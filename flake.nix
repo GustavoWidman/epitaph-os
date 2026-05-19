@@ -16,7 +16,12 @@
         };
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "clippy" "rust-src" "rustfmt" ];
-          targets = [ "x86_64-unknown-none" "aarch64-unknown-none" ];
+          targets = [
+            "x86_64-unknown-none"
+            "aarch64-unknown-none"
+            "x86_64-unknown-uefi"
+            "aarch64-unknown-uefi"
+          ];
         };
         qemuFirmware = pkgs.symlinkJoin {
           name = "epitaph-qemu-firmware";
@@ -34,8 +39,10 @@
             just
             qemu
             qemuFirmware
-            xorriso
+            systemd
+            dosfstools
             mtools
+            parted
           ];
 
           shellHook = ''
@@ -44,6 +51,8 @@
             export EPITAPH_OVMF_VARS="${pkgs.OVMF.fd}/FV/OVMF_VARS.fd"
             export EPITAPH_AAVMF_CODE="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_CODE.fd"
             export EPITAPH_AAVMF_VARS="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_VARS.fd"
+            export EPITAPH_SYSTEMD_BOOT_X64="${pkgs.systemd}/lib/systemd/boot/efi/systemd-bootx64.efi"
+            export EPITAPH_SYSTEMD_BOOT_AA64="${pkgs.pkgsCross.aarch64-multiplatform.systemd}/lib/systemd/boot/efi/systemd-bootaa64.efi"
           '';
         };
       });
