@@ -43,7 +43,7 @@ enum CommandLine {
     Run { target: Target },
     #[command(
         name = "test-boot",
-        about = "Boot in QEMU and wait for the loader hello"
+        about = "Boot in QEMU and wait for the target boot marker"
     )]
     TestBoot { target: Target },
 }

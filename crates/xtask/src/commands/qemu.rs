@@ -39,7 +39,7 @@ pub(crate) fn test_boot(target: Target) -> Result<(), String> {
         )
     })?;
 
-    wait_for_boot_message(child, Duration::from_secs(8))
+    wait_for_boot_message(target, child, Duration::from_secs(8))
 }
 
 fn ensure_image_exists(target: Target) -> Result<(), String> {
@@ -163,8 +163,13 @@ fn qemu_command(
     }
 }
 
-fn wait_for_boot_message(mut child: Child, timeout: Duration) -> Result<(), String> {
+fn wait_for_boot_message(
+    target: Target,
+    mut child: Child,
+    timeout: Duration,
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
+    let expected = expected_boot_marker(target);
 
     loop {
         if let Some(status) = child
@@ -175,11 +180,11 @@ fn wait_for_boot_message(mut child: Child, timeout: Duration) -> Result<(), Stri
                 .wait_with_output()
                 .map_err(|err| format!("failed to collect qemu output: {err}"))?;
             let text = qemu_output_text(&output.stdout, &output.stderr);
-            return if text.contains("Epitaph loader hello from UEFI") {
+            return if text.contains(expected) {
                 Ok(())
             } else {
                 Err(format!(
-                    "qemu exited with {status} before loader hello\n{text}"
+                    "qemu exited with {status} before marker {expected:?}\n{text}"
                 ))
             };
         }
@@ -192,17 +197,24 @@ fn wait_for_boot_message(mut child: Child, timeout: Duration) -> Result<(), Stri
                 .wait_with_output()
                 .map_err(|err| format!("failed to collect qemu output: {err}"))?;
             let text = qemu_output_text(&output.stdout, &output.stderr);
-            return if text.contains("Epitaph loader hello from UEFI") {
-                println!("qemu boot test observed loader hello");
+            return if text.contains(expected) {
+                println!("qemu boot test observed {expected}");
                 Ok(())
             } else {
                 Err(format!(
-                    "qemu boot test timed out before loader hello\n{text}"
+                    "qemu boot test timed out before marker {expected:?}\n{text}"
                 ))
             };
         }
 
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn expected_boot_marker(target: Target) -> &'static str {
+    match target {
+        Target::X86_64 => "Epitaph kernel entered",
+        Target::Aarch64 => "Epitaph loader hello from UEFI",
     }
 }
 
