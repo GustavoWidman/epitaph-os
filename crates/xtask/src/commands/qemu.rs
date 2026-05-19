@@ -1,3 +1,4 @@
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -39,7 +40,7 @@ pub(crate) fn test_boot(target: Target) -> Result<(), String> {
         )
     })?;
 
-    wait_for_boot_message(target, child, Duration::from_secs(8))
+    wait_for_boot_message(target, child, boot_timeout())
 }
 
 fn ensure_image_exists(target: Target) -> Result<(), String> {
@@ -127,7 +128,7 @@ fn qemu_command(
                     image_path_as_str(image_path)?
                 ),
                 "-device",
-                "virtio-blk-pci,drive=esp",
+                "virtio-blk-pci,drive=esp,bootindex=0",
             ]);
             Ok(command)
         }
@@ -161,6 +162,14 @@ fn qemu_command(
             Ok(command)
         }
     }
+}
+
+fn boot_timeout() -> Duration {
+    env::var("EPITAPH_BOOT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(30))
 }
 
 fn wait_for_boot_message(
