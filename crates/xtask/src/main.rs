@@ -1,7 +1,6 @@
 mod cli;
-mod image;
-mod ops;
-mod qemu;
+mod commands;
+mod disk_image;
 mod targets;
 mod util;
 

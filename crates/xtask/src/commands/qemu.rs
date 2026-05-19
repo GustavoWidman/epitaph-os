@@ -1,13 +1,61 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::targets::Target;
 use crate::util::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
 
-pub(crate) fn prepare_runtime_image(target: Target) -> Result<PathBuf, String> {
+pub(crate) fn run_qemu(target: Target) -> Result<(), String> {
+    ensure_image_exists(target)?;
+
+    let firmware_vars = prepare_firmware_vars(target)?;
+    let runtime_image = prepare_runtime_image(target)?;
+    let status = qemu_command(target, &firmware_vars, &runtime_image)?
+        .status()
+        .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("qemu exited with {status}"))
+    }
+}
+
+pub(crate) fn test_boot(target: Target) -> Result<(), String> {
+    ensure_image_exists(target)?;
+
+    let firmware_vars = prepare_firmware_vars(target)?;
+    let runtime_image = prepare_runtime_image(target)?;
+    let mut command = qemu_command(target, &firmware_vars, &runtime_image)?;
+    command.args(["-display", "none", "-no-reboot", "-no-shutdown"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let child = command.spawn().map_err(|err| {
+        format!(
+            "failed to start qemu boot test for {}: {err}",
+            target.as_str()
+        )
+    })?;
+
+    wait_for_boot_message(child, Duration::from_secs(8))
+}
+
+fn ensure_image_exists(target: Target) -> Result<(), String> {
+    let image_path = target.image_path();
+    if image_path.exists() {
+        Ok(())
+    } else {
+        Err(format!(
+            "missing boot image: {}; run image {} first",
+            image_path.display(),
+            target.as_str()
+        ))
+    }
+}
+
+fn prepare_runtime_image(target: Target) -> Result<PathBuf, String> {
     let source = target.image_path();
     let destination = build_dir(target).join("qemu-epitaph.img");
     if destination.exists() {
@@ -24,7 +72,7 @@ pub(crate) fn prepare_runtime_image(target: Target) -> Result<PathBuf, String> {
     Ok(destination)
 }
 
-pub(crate) fn prepare_firmware_vars(target: Target) -> Result<PathBuf, String> {
+fn prepare_firmware_vars(target: Target) -> Result<PathBuf, String> {
     let destination = build_dir(target).join(target.firmware_vars_name());
     let source = required_env(target.firmware_vars_env())?;
     fs::create_dir_all(build_dir(target))
@@ -48,7 +96,7 @@ pub(crate) fn prepare_firmware_vars(target: Target) -> Result<PathBuf, String> {
     Ok(destination)
 }
 
-pub(crate) fn qemu_command(
+fn qemu_command(
     target: Target,
     firmware_vars: &Path,
     image_path: &Path,
@@ -115,7 +163,7 @@ pub(crate) fn qemu_command(
     }
 }
 
-pub(crate) fn wait_for_boot_message(mut child: Child, timeout: Duration) -> Result<(), String> {
+fn wait_for_boot_message(mut child: Child, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
 
     loop {

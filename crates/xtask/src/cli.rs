@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 
-use crate::ops;
+use crate::commands;
 use crate::targets::Target;
 
 #[derive(Parser)]
@@ -13,15 +13,15 @@ pub(crate) struct Cli {
 impl Cli {
     pub(crate) fn run(self) -> Result<(), String> {
         match self.command {
-            CommandLine::Build { target } => ops::build(target),
-            CommandLine::Image { target } => ops::image(target),
+            CommandLine::Build { target } => commands::build(target),
+            CommandLine::Image { target } => commands::image(target),
             CommandLine::Flash {
                 target,
                 destination,
                 force,
-            } => ops::flash(target, &destination, force),
-            CommandLine::Run { target } => ops::run_qemu(target),
-            CommandLine::TestBoot { target } => ops::test_boot(target),
+            } => commands::flash(target, &destination, force),
+            CommandLine::Run { target } => commands::run_qemu(target),
+            CommandLine::TestBoot { target } => commands::test_boot(target),
         }
     }
 }

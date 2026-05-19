@@ -1,6 +1,6 @@
 use std::fs;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::targets::Target;
@@ -95,7 +95,7 @@ pub(crate) fn copy_into_image(
     )
 }
 
-pub(crate) fn systemd_boot_path(target: Target) -> Result<std::path::PathBuf, String> {
+pub(crate) fn systemd_boot_path(target: Target) -> Result<PathBuf, String> {
     required_env(target.systemd_boot_env())
 }
 
