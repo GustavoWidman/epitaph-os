@@ -16,6 +16,21 @@ check-kernel:
 build target="x86_64":
     nu scripts/build.nu {{target}}
 
+image target="x86_64":
+    nu scripts/image.nu {{target}}
+
+flash target destination:
+    nu scripts/flash.nu {{target}} {{destination}}
+
+flash-force target destination:
+    nu scripts/flash.nu {{target}} {{destination}} --force
+
+image-x86_64:
+    nu scripts/image.nu x86_64
+
+image-aarch64:
+    nu scripts/image.nu aarch64
+
 run-x86_64:
     nu scripts/run.nu x86_64
 
