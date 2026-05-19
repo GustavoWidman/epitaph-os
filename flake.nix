@@ -30,6 +30,8 @@
           name = "epitaph-qemu-firmware";
           paths = [ pkgs.OVMF pkgs.pkgsCross.aarch64-multiplatform.OVMF ];
         };
+        ovmfCode = if pkgs.stdenv.hostPlatform.isDarwin then "QEMU_EFI.fd" else "OVMF_CODE.fd";
+        ovmfVars = if pkgs.stdenv.hostPlatform.isDarwin then "QEMU_VARS.fd" else "OVMF_VARS.fd";
         bootAssets = systemd-boot-assets.packages.${system}.default;
         imagePackages = [
           pkgs.qemu
@@ -39,8 +41,8 @@
           pkgs.mtools
         ];
         imageShellHook = ''
-          export EPITAPH_OVMF_CODE="${pkgs.OVMF.fd}/FV/OVMF_CODE.fd"
-          export EPITAPH_OVMF_VARS="${pkgs.OVMF.fd}/FV/OVMF_VARS.fd"
+          export EPITAPH_OVMF_CODE="${pkgs.OVMF.fd}/FV/${ovmfCode}"
+          export EPITAPH_OVMF_VARS="${pkgs.OVMF.fd}/FV/${ovmfVars}"
           export EPITAPH_AAVMF_CODE="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_CODE.fd"
           export EPITAPH_AAVMF_VARS="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_VARS.fd"
           export EPITAPH_SYSTEMD_BOOT_X64="${bootAssets}/systemd-bootx64.efi"
