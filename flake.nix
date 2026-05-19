@@ -37,8 +37,6 @@
           bootAssets
           pkgs.dosfstools
           pkgs.mtools
-        ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-          pkgs.parted
         ];
         imageShellHook = ''
           export EPITAPH_OVMF_CODE="${pkgs.OVMF.fd}/FV/OVMF_CODE.fd"
