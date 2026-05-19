@@ -5,9 +5,12 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay.url = "github:oxalica/rust-overlay";
+    systemd-boot-assets.url = "github:GustavoWidman/systemd-boot-assets";
+    systemd-boot-assets.inputs.nixpkgs.follows = "nixpkgs";
+    systemd-boot-assets.inputs.flake-utils.follows = "flake-utils";
   };
 
-  outputs = { nixpkgs, flake-utils, rust-overlay, ... }:
+  outputs = { nixpkgs, flake-utils, rust-overlay, systemd-boot-assets, ... }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [ rust-overlay.overlays.default ];
@@ -23,13 +26,31 @@
             "aarch64-unknown-uefi"
           ];
         };
+        isLinux = pkgs.stdenv.hostPlatform.isLinux;
         qemuFirmware = pkgs.symlinkJoin {
           name = "epitaph-qemu-firmware";
           paths = [ pkgs.OVMF pkgs.pkgsCross.aarch64-multiplatform.OVMF ];
         };
+        bootAssets = systemd-boot-assets.packages.${system}.default;
+        linuxPackages = pkgs.lib.optionals isLinux [
+          pkgs.qemu
+          qemuFirmware
+          bootAssets
+          pkgs.dosfstools
+          pkgs.mtools
+          pkgs.parted
+        ];
+        linuxShellHook = pkgs.lib.optionalString isLinux ''
+          export EPITAPH_OVMF_CODE="${pkgs.OVMF.fd}/FV/OVMF_CODE.fd"
+          export EPITAPH_OVMF_VARS="${pkgs.OVMF.fd}/FV/OVMF_VARS.fd"
+          export EPITAPH_AAVMF_CODE="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_CODE.fd"
+          export EPITAPH_AAVMF_VARS="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_VARS.fd"
+          export EPITAPH_SYSTEMD_BOOT_X64="${bootAssets}/systemd-bootx64.efi"
+          export EPITAPH_SYSTEMD_BOOT_AA64="${bootAssets}/systemd-bootaa64.efi"
+        '';
       in {
         devShells.default = pkgs.mkShell {
-          packages = with pkgs; [
+          packages = (with pkgs; [
             rustToolchain
             llvmPackages.lld
             llvmPackages.llvm
@@ -37,23 +58,11 @@
             nasm
             nushell
             just
-            qemu
-            qemuFirmware
-            systemd
-            dosfstools
-            mtools
-            parted
-          ];
+          ]) ++ linuxPackages;
 
           shellHook = ''
             export RUST_SRC_PATH="${rustToolchain}/lib/rustlib/src/rust/library"
-            export EPITAPH_OVMF_CODE="${pkgs.OVMF.fd}/FV/OVMF_CODE.fd"
-            export EPITAPH_OVMF_VARS="${pkgs.OVMF.fd}/FV/OVMF_VARS.fd"
-            export EPITAPH_AAVMF_CODE="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_CODE.fd"
-            export EPITAPH_AAVMF_VARS="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_VARS.fd"
-            export EPITAPH_SYSTEMD_BOOT_X64="${pkgs.systemd}/lib/systemd/boot/efi/systemd-bootx64.efi"
-            export EPITAPH_SYSTEMD_BOOT_AA64="${pkgs.pkgsCross.aarch64-multiplatform.systemd}/lib/systemd/boot/efi/systemd-bootaa64.efi"
-          '';
+          '' + linuxShellHook;
         };
       });
 }
