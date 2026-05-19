@@ -54,7 +54,8 @@
       "inputs": {
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
-        "rust-overlay": "rust-overlay"
+        "rust-overlay": "rust-overlay",
+        "systemd-boot-assets": "systemd-boot-assets"
       }
     },
     "rust-overlay": {
@@ -72,6 +73,29 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "systemd-boot-assets": {
+      "inputs": {
+        "flake-utils": [
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1779231761,
+        "narHash": "sha256-5aKGD9cjC4zzZ4Gzz0Yhce+67RZ3W0cU/iAo9Hglixc=",
+        "owner": "GustavoWidman",
+        "repo": "systemd-boot-assets",
+        "rev": "b62a39beee947570b38addd514f4dd85f62bbffd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "GustavoWidman",
+        "repo": "systemd-boot-assets",
         "type": "github"
       }
     },
