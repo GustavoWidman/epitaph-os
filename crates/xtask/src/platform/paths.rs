@@ -14,4 +14,18 @@ impl Target {
             .join("release")
             .join("loader.efi")
     }
+
+    pub(crate) fn kernel_output_path(self) -> PathBuf {
+        PathBuf::from("target")
+            .join(self.kernel_target())
+            .join("debug")
+            .join("kernel")
+    }
+
+    pub(crate) fn kernel_binary_name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "kernel-x86_64.elf",
+            Self::Aarch64 => "kernel-aarch64.elf",
+        }
+    }
 }
