@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 
 use crate::ops;
-use crate::target::Target;
+use crate::targets::Target;
 
 #[derive(Parser)]
 #[command(disable_version_flag = true, arg_required_else_help = true)]

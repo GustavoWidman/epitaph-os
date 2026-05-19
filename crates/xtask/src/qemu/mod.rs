@@ -4,7 +4,7 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::target::Target;
+use crate::targets::Target;
 use crate::util::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
 
 pub(crate) fn prepare_runtime_image(target: Target) -> Result<PathBuf, String> {

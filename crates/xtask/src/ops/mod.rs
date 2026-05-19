@@ -9,7 +9,7 @@ use crate::image::{
 use crate::qemu::{
     prepare_firmware_vars, prepare_runtime_image, qemu_command, wait_for_boot_message,
 };
-use crate::target::Target;
+use crate::targets::Target;
 use crate::util::{build_dir, run_command};
 
 pub(crate) fn build(target: Target) -> Result<(), String> {

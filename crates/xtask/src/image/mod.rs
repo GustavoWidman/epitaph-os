@@ -3,7 +3,7 @@ use std::fs::File;
 use std::path::Path;
 use std::process::Command;
 
-use crate::target::Target;
+use crate::targets::Target;
 use crate::util::{image_path_as_str, path_as_str, required_env, run_command};
 
 const ESP_OFFSET_BYTES: u64 = 1024 * 1024;

@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::target::Target;
+use crate::targets::Target;
 
 pub(crate) fn run_command(command: &mut Command, action: &str) -> Result<(), String> {
     let status = command

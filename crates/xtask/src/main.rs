@@ -2,7 +2,7 @@ mod cli;
 mod image;
 mod ops;
 mod qemu;
-mod target;
+mod targets;
 mod util;
 
 use clap::Parser;
