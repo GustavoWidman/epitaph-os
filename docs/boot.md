@@ -2,14 +2,19 @@
 
 QEMU is the first supported platform for both architectures.
 
-## x86_64
+## UEFI path
 
-Use Limine for BIOS and UEFI. The first bootable artifact should be an ISO that loads the kernel through Limine, writes to serial, and exits only by halting.
+Use systemd-boot only. Both `x86_64` and `aarch64` boot from a FAT EFI system partition stored in `build/<arch>/epitaph.img`.
 
-## aarch64
+The image layout is:
 
-Start with QEMU `virt` and UEFI firmware. The first artifact should be a raw disk image with an EFI system partition and a kernel entry path that can print over serial.
+- `/EFI/BOOT/BOOTX64.EFI` or `/EFI/BOOT/BOOTAA64.EFI`: systemd-boot
+- `/EFI/epitaph/loader-<arch>.efi`: Epitaph loader
+- `/loader/loader.conf`
+- `/loader/entries/epitaph.conf`
+
+The first milestone is a small Rust UEFI app that prints a hello message to the UEFI console and then waits forever.
 
 ## Real hardware
 
-Real desktop hardware comes after image generation and QEMU boot tests are repeatable. Start UEFI-only, then add only the hardware discovery needed for the actual machine.
+Real hardware comes after image generation and QEMU boot tests are repeatable. Keep the path UEFI-only and add hardware-specific work after the boot image flow is stable.
