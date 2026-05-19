@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/kernel",
+  "crates/loader",
   "crates/xtask",
 ]
 resolver = "2"

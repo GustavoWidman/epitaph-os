@@ -4,6 +4,12 @@ target-dir = "target"
 [alias]
 xtask = "run -p xtask --"
 
+[target.x86_64-unknown-uefi]
+rustflags = []
+
+[target.aarch64-unknown-uefi]
+rustflags = []
+
 [target.x86_64-unknown-none]
 rustflags = [
   "-C", "link-arg=-nostdlib",
