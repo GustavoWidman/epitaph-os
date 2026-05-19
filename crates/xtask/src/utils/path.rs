@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::targets::Target;
+use crate::platform::Target;
 
 pub(crate) fn build_dir(target: Target) -> PathBuf {
     PathBuf::from("build").join(target.as_str())

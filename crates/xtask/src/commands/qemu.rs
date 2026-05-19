@@ -4,8 +4,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::targets::Target;
-use crate::util::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
+use crate::platform::Target;
+use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
 
 pub(crate) fn run_qemu(target: Target) -> Result<(), String> {
     ensure_image_exists(target)?;

@@ -1,7 +1,7 @@
 use std::process::Command;
 
-use crate::targets::Target;
-use crate::util::run_command;
+use crate::platform::Target;
+use crate::utils::run_command;
 
 pub(crate) fn build(target: Target) -> Result<(), String> {
     run_command(

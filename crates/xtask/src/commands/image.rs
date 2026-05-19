@@ -1,11 +1,11 @@
 use std::fs;
 
 use super::build::build_loader;
-use crate::disk_image::{
+use crate::image::{
     copy_into_image, create_esp_layout, create_fat_image, systemd_boot_path, write_loader_configs,
 };
-use crate::targets::Target;
-use crate::util::build_dir;
+use crate::platform::Target;
+use crate::utils::build_dir;
 
 pub(crate) fn image(target: Target) -> Result<(), String> {
     build_loader(target)?;

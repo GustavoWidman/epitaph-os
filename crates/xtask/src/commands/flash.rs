@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::targets::Target;
+use crate::platform::Target;
 
 pub(crate) fn flash(target: Target, destination: &str, force: bool) -> Result<(), String> {
     let image_path = target.image_path();

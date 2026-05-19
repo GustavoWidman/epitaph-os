@@ -3,7 +3,7 @@ mod flash;
 mod image;
 mod qemu;
 
-use crate::targets::Target;
+use crate::platform::Target;
 
 pub(crate) use self::flash::flash;
 pub(crate) use self::image::image;

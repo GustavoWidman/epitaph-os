@@ -1,8 +1,10 @@
+pub(crate) mod cli;
 mod command;
 mod env;
 mod fs;
 mod path;
 
+pub(crate) use self::cli::Cli;
 pub(crate) use self::command::run_command;
 pub(crate) use self::env::required_env;
 pub(crate) use self::fs::make_writable;

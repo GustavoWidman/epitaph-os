@@ -1,14 +1,13 @@
-mod cli;
 mod commands;
-mod disk_image;
-mod targets;
-mod util;
+mod image;
+mod platform;
+mod utils;
 
 use clap::Parser;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match cli::Cli::try_parse() {
+    match utils::Cli::try_parse() {
         Ok(cli) => match cli.run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
