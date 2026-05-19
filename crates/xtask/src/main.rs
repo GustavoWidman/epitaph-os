@@ -1,3 +1,4 @@
+use clap::{Parser, Subcommand, ValueEnum};
 use std::env;
 use std::fs;
 use std::fs::File;
@@ -9,57 +10,77 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn main() -> ExitCode {
-    match run(env::args().skip(1).collect()) {
-        Ok(()) => ExitCode::SUCCESS,
+    match Cli::try_parse() {
+        Ok(cli) => match run(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
+            let code = match err.kind() {
+                clap::error::ErrorKind::DisplayHelp
+                | clap::error::ErrorKind::DisplayVersion
+                | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                    ExitCode::SUCCESS
+                }
+                _ => ExitCode::FAILURE,
+            };
+            err.print().expect("failed to print clap error");
+            code
         }
     }
 }
 
-fn run(args: Vec<String>) -> Result<(), String> {
-    let Some(command) = args.first().map(String::as_str) else {
-        print_usage();
-        return Ok(());
-    };
-
-    match command {
-        "build" => {
-            let target = parse_target(args.get(1).map(String::as_str))?;
-            build(target)
-        }
-        "image" => {
-            let target = parse_target(args.get(1).map(String::as_str))?;
-            image(target)
-        }
-        "flash" => {
-            let target = parse_target(args.get(1).map(String::as_str))?;
-            let destination = args
-                .get(2)
-                .ok_or_else(|| "missing destination path for flash".to_string())?;
-            let force = parse_force_flag(args.get(3).map(String::as_str))?;
-            flash(target, destination, force)
-        }
-        "run" => {
-            let target = parse_target(args.get(1).map(String::as_str))?;
-            run_qemu(target)
-        }
-        "test-boot" => {
-            let target = parse_target(args.get(1).map(String::as_str))?;
-            test_boot(target)
-        }
-        "help" | "--help" | "-h" => {
-            print_usage();
-            Ok(())
-        }
-        other => Err(format!("unknown command: {other}")),
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        CommandLine::Build { target } => build(target),
+        CommandLine::Image { target } => image(target),
+        CommandLine::Flash {
+            target,
+            destination,
+            force,
+        } => flash(target, &destination, force),
+        CommandLine::Run { target } => run_qemu(target),
+        CommandLine::TestBoot { target } => test_boot(target),
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Parser)]
+#[command(disable_version_flag = true, arg_required_else_help = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: CommandLine,
+}
+
+#[derive(Subcommand)]
+enum CommandLine {
+    #[command(about = "Build the kernel for an architecture")]
+    Build { target: Target },
+    #[command(about = "Build a bootable systemd-boot disk image")]
+    Image { target: Target },
+    #[command(about = "Copy a built disk image to a file or block device")]
+    Flash {
+        target: Target,
+        destination: String,
+        #[arg(long)]
+        force: bool,
+    },
+    #[command(about = "Run a bootable disk image in QEMU")]
+    Run { target: Target },
+    #[command(
+        name = "test-boot",
+        about = "Boot in QEMU and wait for the loader hello"
+    )]
+    TestBoot { target: Target },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Target {
+    #[value(name = "x86_64")]
     X86_64,
+    #[value(name = "aarch64")]
     Aarch64,
 }
 
@@ -136,25 +157,6 @@ impl Target {
             Self::X86_64 => "OVMF_VARS.fd",
             Self::Aarch64 => "AAVMF_VARS.fd",
         }
-    }
-}
-
-fn parse_target(value: Option<&str>) -> Result<Target, String> {
-    match value {
-        Some("x86_64") => Ok(Target::X86_64),
-        Some("aarch64") => Ok(Target::Aarch64),
-        Some(other) => Err(format!("unsupported target: {other}")),
-        None => Err("missing target: use x86_64 or aarch64".to_string()),
-    }
-}
-
-fn parse_force_flag(value: Option<&str>) -> Result<bool, String> {
-    match value {
-        None => Ok(false),
-        Some("--force") => Ok(true),
-        Some(other) => Err(format!(
-            "unsupported flag: {other}; only --force is accepted"
-        )),
     }
 }
 
@@ -620,8 +622,4 @@ fn required_env(name: &str) -> Result<PathBuf, String> {
     env::var_os(name)
         .map(PathBuf::from)
         .ok_or_else(|| format!("missing ${name}; enter the Nix dev shell"))
-}
-
-fn print_usage() {
-    eprintln!("usage: cargo run -p xtask -- <build|image|flash|run|test-boot> <x86_64|aarch64> [dest] [--force]");
 }
