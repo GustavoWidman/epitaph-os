@@ -7,6 +7,8 @@ pub extern "C" fn arch_entry() -> ! {
 
 pub fn halt() -> ! {
     loop {
-        core::hint::spin_loop();
+        unsafe {
+            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
     }
 }

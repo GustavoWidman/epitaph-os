@@ -1,10 +1,10 @@
-global _start
-extern arch_entry
+.global _start
+.extern arch_entry
 
-section .text
-bits 64
+.text
+.code64
 _start:
     call arch_entry
-.hang:
+1:
     hlt
-    jmp .hang
+    jmp 1b
