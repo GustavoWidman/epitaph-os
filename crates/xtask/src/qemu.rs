@@ -1,0 +1,165 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::target::Target;
+use crate::util::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
+
+pub(crate) fn prepare_runtime_image(target: Target) -> Result<PathBuf, String> {
+    let source = target.image_path();
+    let destination = build_dir(target).join("qemu-epitaph.img");
+    if destination.exists() {
+        fs::remove_file(&destination)
+            .map_err(|err| format!("failed to remove {}: {err}", destination.display()))?;
+    }
+    fs::copy(&source, &destination).map_err(|err| {
+        format!(
+            "failed to copy {} to {}: {err}",
+            source.display(),
+            destination.display()
+        )
+    })?;
+    Ok(destination)
+}
+
+pub(crate) fn prepare_firmware_vars(target: Target) -> Result<PathBuf, String> {
+    let destination = build_dir(target).join(target.firmware_vars_name());
+    let source = required_env(target.firmware_vars_env())?;
+    fs::create_dir_all(build_dir(target))
+        .map_err(|err| format!("failed to create {}: {err}", build_dir(target).display()))?;
+
+    if destination.exists() {
+        make_writable(&destination)?;
+        fs::remove_file(&destination)
+            .map_err(|err| format!("failed to remove {}: {err}", destination.display()))?;
+    }
+
+    fs::copy(&source, &destination).map_err(|err| {
+        format!(
+            "failed to copy firmware vars from {} to {}: {err}",
+            source.display(),
+            destination.display()
+        )
+    })?;
+    make_writable(&destination)?;
+
+    Ok(destination)
+}
+
+pub(crate) fn qemu_command(
+    target: Target,
+    firmware_vars: &Path,
+    image_path: &Path,
+) -> Result<Command, String> {
+    match target {
+        Target::X86_64 => {
+            let mut command = Command::new("qemu-system-x86_64");
+            let firmware_code = required_env(target.firmware_code_env())?;
+            command.args([
+                "-machine",
+                "q35",
+                "-cpu",
+                "qemu64",
+                "-m",
+                "512M",
+                "-serial",
+                "stdio",
+                "-drive",
+                &format!(
+                    "if=pflash,format=raw,readonly=on,file={}",
+                    path_as_str(&firmware_code)?
+                ),
+                "-drive",
+                &format!("if=pflash,format=raw,file={}", path_as_str(firmware_vars)?),
+                "-drive",
+                &format!(
+                    "if=none,format=raw,file={},id=esp",
+                    image_path_as_str(image_path)?
+                ),
+                "-device",
+                "virtio-blk-pci,drive=esp",
+            ]);
+            Ok(command)
+        }
+        Target::Aarch64 => {
+            let mut command = Command::new("qemu-system-aarch64");
+            let firmware_code = required_env(target.firmware_code_env())?;
+            command.args([
+                "-machine",
+                "virt",
+                "-cpu",
+                "cortex-a72",
+                "-m",
+                "512M",
+                "-serial",
+                "stdio",
+                "-drive",
+                &format!(
+                    "if=pflash,format=raw,readonly=on,file={}",
+                    path_as_str(&firmware_code)?
+                ),
+                "-drive",
+                &format!("if=pflash,format=raw,file={}", path_as_str(firmware_vars)?),
+                "-drive",
+                &format!(
+                    "if=none,format=raw,file={},id=esp",
+                    image_path_as_str(image_path)?
+                ),
+                "-device",
+                "virtio-blk-device,drive=esp,bootindex=0",
+            ]);
+            Ok(command)
+        }
+    }
+}
+
+pub(crate) fn wait_for_boot_message(mut child: Child, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|err| format!("failed to poll qemu process: {err}"))?
+        {
+            let output = child
+                .wait_with_output()
+                .map_err(|err| format!("failed to collect qemu output: {err}"))?;
+            let text = qemu_output_text(&output.stdout, &output.stderr);
+            return if text.contains("Epitaph loader hello from UEFI") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "qemu exited with {status} before loader hello\n{text}"
+                ))
+            };
+        }
+
+        if Instant::now() >= deadline {
+            child
+                .kill()
+                .map_err(|err| format!("failed to stop qemu after timeout: {err}"))?;
+            let output = child
+                .wait_with_output()
+                .map_err(|err| format!("failed to collect qemu output: {err}"))?;
+            let text = qemu_output_text(&output.stdout, &output.stderr);
+            return if text.contains("Epitaph loader hello from UEFI") {
+                println!("qemu boot test observed loader hello");
+                Ok(())
+            } else {
+                Err(format!(
+                    "qemu boot test timed out before loader hello\n{text}"
+                ))
+            };
+        }
+
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn qemu_output_text(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(stderr));
+    text
+}
