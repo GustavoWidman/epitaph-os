@@ -26,21 +26,21 @@
             "aarch64-unknown-uefi"
           ];
         };
-        isLinux = pkgs.stdenv.hostPlatform.isLinux;
         qemuFirmware = pkgs.symlinkJoin {
           name = "epitaph-qemu-firmware";
           paths = [ pkgs.OVMF pkgs.pkgsCross.aarch64-multiplatform.OVMF ];
         };
         bootAssets = systemd-boot-assets.packages.${system}.default;
-        linuxPackages = pkgs.lib.optionals isLinux [
+        imagePackages = [
           pkgs.qemu
           qemuFirmware
           bootAssets
           pkgs.dosfstools
           pkgs.mtools
+        ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.parted
         ];
-        linuxShellHook = pkgs.lib.optionalString isLinux ''
+        imageShellHook = ''
           export EPITAPH_OVMF_CODE="${pkgs.OVMF.fd}/FV/OVMF_CODE.fd"
           export EPITAPH_OVMF_VARS="${pkgs.OVMF.fd}/FV/OVMF_VARS.fd"
           export EPITAPH_AAVMF_CODE="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_CODE.fd"
@@ -58,11 +58,11 @@
             nasm
             nushell
             just
-          ]) ++ linuxPackages;
+          ]) ++ imagePackages;
 
           shellHook = ''
             export RUST_SRC_PATH="${rustToolchain}/lib/rustlib/src/rust/library"
-          '' + linuxShellHook;
+          '' + imageShellHook;
         };
       });
 }
