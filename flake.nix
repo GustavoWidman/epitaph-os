@@ -1,0 +1,50 @@
+{
+  description = "Epitaph OS development shell";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+    rust-overlay.url = "github:oxalica/rust-overlay";
+  };
+
+  outputs = { nixpkgs, flake-utils, rust-overlay, ... }:
+    flake-utils.lib.eachDefaultSystem (system:
+      let
+        overlays = [ rust-overlay.overlays.default ];
+        pkgs = import nixpkgs {
+          inherit overlays system;
+        };
+        rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+          extensions = [ "clippy" "rust-src" "rustfmt" ];
+          targets = [ "x86_64-unknown-none" "aarch64-unknown-none" ];
+        };
+        qemuFirmware = pkgs.symlinkJoin {
+          name = "epitaph-qemu-firmware";
+          paths = [ pkgs.OVMF pkgs.pkgsCross.aarch64-multiplatform.OVMF ];
+        };
+      in {
+        devShells.default = pkgs.mkShell {
+          packages = with pkgs; [
+            rustToolchain
+            llvmPackages.lld
+            llvmPackages.llvm
+            cargo-binutils
+            nasm
+            nushell
+            just
+            qemu
+            qemuFirmware
+            xorriso
+            mtools
+          ];
+
+          shellHook = ''
+            export RUST_SRC_PATH="${rustToolchain}/lib/rustlib/src/rust/library"
+            export EPITAPH_OVMF_CODE="${pkgs.OVMF.fd}/FV/OVMF_CODE.fd"
+            export EPITAPH_OVMF_VARS="${pkgs.OVMF.fd}/FV/OVMF_VARS.fd"
+            export EPITAPH_AAVMF_CODE="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_CODE.fd"
+            export EPITAPH_AAVMF_VARS="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_VARS.fd"
+          '';
+        };
+      });
+}
