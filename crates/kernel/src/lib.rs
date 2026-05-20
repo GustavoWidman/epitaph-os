@@ -3,18 +3,14 @@
 pub mod arch;
 pub mod exception;
 pub mod serial;
+#[cfg(feature = "zombie-test")]
+pub mod zombie;
 
 use core::mem;
-use core::panic::PanicInfo;
 
 use epitaph_boot::{
     BootInfo, EfiMemoryDescriptor, BOOT_INFO_VERSION, UEFI_MEMORY_TYPE_CONVENTIONAL,
 };
-
-#[panic_handler]
-fn panic(_info: &PanicInfo<'_>) -> ! {
-    arch::halt()
-}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
@@ -22,12 +18,17 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     report_boot_info(boot_info);
 
-    #[cfg(feature = "exception-test")]
+    #[cfg(feature = "zombie-test")]
+    {
+        zombie::run();
+    }
+
+    #[cfg(all(not(feature = "zombie-test"), feature = "exception-test"))]
     {
         arch::exception_self_test();
     }
 
-    #[cfg(not(feature = "exception-test"))]
+    #[cfg(all(not(feature = "zombie-test"), not(feature = "exception-test")))]
     {
         arch::halt()
     }
