@@ -23,6 +23,7 @@ impl Cli {
             CommandLine::Run { target } => commands::run_qemu(target),
             CommandLine::TestBoot { target } => commands::test_boot(target),
             CommandLine::TestException { target } => commands::test_exception(target),
+            CommandLine::TestZombie { target } => commands::test_zombie(target),
         }
     }
 }
@@ -52,4 +53,9 @@ enum CommandLine {
         about = "Boot in QEMU with exception-test and wait for the exception marker"
     )]
     TestException { target: Target },
+    #[command(
+        name = "test-zombie",
+        about = "Boot in QEMU with zombie-test and complete the serial handshake"
+    )]
+    TestZombie { target: Target },
 }
