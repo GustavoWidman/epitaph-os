@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod arch;
+pub mod exception;
 pub mod serial;
 
 use core::mem;
@@ -21,7 +22,15 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     report_boot_info(boot_info);
 
-    arch::halt()
+    #[cfg(feature = "exception-test")]
+    {
+        arch::exception_self_test();
+    }
+
+    #[cfg(not(feature = "exception-test"))]
+    {
+        arch::halt()
+    }
 }
 
 fn report_boot_info(boot_info: *const BootInfo) {

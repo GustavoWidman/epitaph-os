@@ -9,5 +9,8 @@ build = "build.rs"
 name = "kernel"
 path = "src/main.rs"
 
+[features]
+exception-test = []
+
 [dependencies]
 epitaph-boot.workspace = true
