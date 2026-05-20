@@ -11,3 +11,7 @@ Feature: Epitaph boot smoke tests
   Scenario: x86_64 exception test reaches the breakpoint marker
     When I run "just test-exception-x86_64"
     Then the command output contains "Epitaph exception kind=breakpoint"
+
+  Scenario: x86_64 zombie test completes the serial handshake
+    When I run "just test-zombie-x86_64"
+    Then the command output contains "OK pong"
