@@ -8,6 +8,10 @@ impl Target {
         build_dir(self).join("epitaph.img")
     }
 
+    pub(crate) fn exception_image_path(self) -> PathBuf {
+        build_dir(self).join("epitaph-exception.img")
+    }
+
     pub(crate) fn loader_output_path(self) -> PathBuf {
         PathBuf::from("target")
             .join(self.loader_target())

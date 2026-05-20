@@ -22,6 +22,7 @@ impl Cli {
             } => commands::flash(target, &destination, force),
             CommandLine::Run { target } => commands::run_qemu(target),
             CommandLine::TestBoot { target } => commands::test_boot(target),
+            CommandLine::TestException { target } => commands::test_exception(target),
         }
     }
 }
@@ -46,4 +47,9 @@ enum CommandLine {
         about = "Boot in QEMU and wait for the target boot marker"
     )]
     TestBoot { target: Target },
+    #[command(
+        name = "test-exception",
+        about = "Boot in QEMU with exception-test and wait for the exception marker"
+    )]
+    TestException { target: Target },
 }

@@ -5,14 +5,16 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::image::image_with_features;
 use crate::platform::Target;
 use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
 
 pub(crate) fn run_qemu(target: Target) -> Result<(), String> {
-    ensure_image_exists(target)?;
+    let image_path = target.image_path();
+    ensure_image_exists(&image_path, target)?;
 
     let firmware_vars = prepare_firmware_vars(target)?;
-    let runtime_image = prepare_runtime_image(target)?;
+    let runtime_image = prepare_runtime_image(target, &image_path)?;
     let status = qemu_command(target, &firmware_vars, &runtime_image)?
         .status()
         .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;
@@ -25,26 +27,18 @@ pub(crate) fn run_qemu(target: Target) -> Result<(), String> {
 }
 
 pub(crate) fn test_boot(target: Target) -> Result<(), String> {
-    ensure_image_exists(target)?;
-
-    let firmware_vars = prepare_firmware_vars(target)?;
-    let runtime_image = prepare_runtime_image(target)?;
-    let mut command = qemu_command(target, &firmware_vars, &runtime_image)?;
-    command.args(["-display", "none", "-no-reboot", "-no-shutdown"]);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let child = command.spawn().map_err(|err| {
-        format!(
-            "failed to start qemu boot test for {}: {err}",
-            target.as_str()
-        )
-    })?;
-
-    wait_for_boot_message(target, child, boot_timeout())
+    let image_path = target.image_path();
+    ensure_image_exists(&image_path, target)?;
+    test_qemu_marker(target, &image_path, expected_boot_marker(target))
 }
 
-fn ensure_image_exists(target: Target) -> Result<(), String> {
-    let image_path = target.image_path();
+pub(crate) fn test_exception(target: Target) -> Result<(), String> {
+    let image_path = target.exception_image_path();
+    image_with_features(target, image_path.clone(), &["exception-test"])?;
+    test_qemu_marker(target, &image_path, "Epitaph exception kind=breakpoint")
+}
+
+fn ensure_image_exists(image_path: &Path, target: Target) -> Result<(), String> {
     if image_path.exists() {
         Ok(())
     } else {
@@ -56,14 +50,13 @@ fn ensure_image_exists(target: Target) -> Result<(), String> {
     }
 }
 
-fn prepare_runtime_image(target: Target) -> Result<PathBuf, String> {
-    let source = target.image_path();
+fn prepare_runtime_image(target: Target, source: &Path) -> Result<PathBuf, String> {
     let destination = build_dir(target).join("qemu-epitaph.img");
     if destination.exists() {
         fs::remove_file(&destination)
             .map_err(|err| format!("failed to remove {}: {err}", destination.display()))?;
     }
-    fs::copy(&source, &destination).map_err(|err| {
+    fs::copy(source, &destination).map_err(|err| {
         format!(
             "failed to copy {} to {}: {err}",
             source.display(),
@@ -172,13 +165,33 @@ fn boot_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(30))
 }
 
-fn wait_for_boot_message(
+fn test_qemu_marker(
     target: Target,
+    image_path: &Path,
+    expected: &'static str,
+) -> Result<(), String> {
+    let firmware_vars = prepare_firmware_vars(target)?;
+    let runtime_image = prepare_runtime_image(target, image_path)?;
+    let mut command = qemu_command(target, &firmware_vars, &runtime_image)?;
+    command.args(["-display", "none", "-no-reboot", "-no-shutdown"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let child = command.spawn().map_err(|err| {
+        format!(
+            "failed to start qemu boot test for {}: {err}",
+            target.as_str()
+        )
+    })?;
+
+    wait_for_marker(child, boot_timeout(), expected)
+}
+
+fn wait_for_marker(
     mut child: Child,
     timeout: Duration,
+    expected: &'static str,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let expected = expected_boot_marker(target);
 
     loop {
         if let Some(status) = child

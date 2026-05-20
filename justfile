@@ -42,3 +42,6 @@ test-boot-x86_64:
 
 test-boot-aarch64:
     nu scripts/test-boot.nu aarch64
+
+test-exception-x86_64:
+    cargo xtask test-exception x86_64

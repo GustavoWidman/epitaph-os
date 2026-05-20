@@ -1,6 +1,6 @@
 use std::fs;
 
-use super::build::{build, build_loader};
+use super::build::{build, build_kernel, build_loader};
 use crate::image::{
     copy_into_image, create_esp_layout, create_fat_image, systemd_boot_path, write_loader_configs,
 };
@@ -8,14 +8,25 @@ use crate::platform::Target;
 use crate::utils::build_dir;
 
 pub(crate) fn image(target: Target) -> Result<(), String> {
-    build(target)?;
+    image_with_features(target, target.image_path(), &[])
+}
+
+pub(crate) fn image_with_features(
+    target: Target,
+    image_path: std::path::PathBuf,
+    features: &[&str],
+) -> Result<(), String> {
+    if features.is_empty() {
+        build(target)?;
+    } else {
+        build_kernel(target, features)?;
+    }
     build_loader(target)?;
 
     let build_dir = build_dir(target);
     fs::create_dir_all(&build_dir)
         .map_err(|err| format!("failed to create {}: {err}", build_dir.display()))?;
 
-    let image_path = target.image_path();
     create_fat_image(&image_path)?;
     create_esp_layout(&image_path)?;
 

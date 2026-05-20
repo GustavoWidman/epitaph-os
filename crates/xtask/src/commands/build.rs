@@ -4,8 +4,17 @@ use crate::platform::Target;
 use crate::utils::run_command;
 
 pub(crate) fn build(target: Target) -> Result<(), String> {
+    build_kernel(target, &[])
+}
+
+pub(crate) fn build_kernel(target: Target, features: &[&str]) -> Result<(), String> {
+    let mut command = Command::new("cargo");
+    command.args(["build", "-p", "kernel", "--target", target.kernel_target()]);
+    if !features.is_empty() {
+        command.args(["--features", &features.join(",")]);
+    }
     run_command(
-        Command::new("cargo").args(["build", "-p", "kernel", "--target", target.kernel_target()]),
+        &mut command,
         &format!("build kernel for {}", target.as_str()),
     )
 }
