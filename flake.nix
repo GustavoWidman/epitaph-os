@@ -60,6 +60,7 @@
             nasm
             nushell
             just
+            python3Packages.behave
           ]) ++ imagePackages;
 
           shellHook = ''
