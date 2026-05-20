@@ -17,6 +17,10 @@
         pkgs = import nixpkgs {
           inherit overlays system;
         };
+        firmwarePkgs = {
+          x86_64 = import nixpkgs { system = "x86_64-linux"; };
+          aarch64 = import nixpkgs { system = "aarch64-linux"; };
+        };
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "clippy" "rust-src" "rustfmt" ];
           targets = [
@@ -28,10 +32,8 @@
         };
         qemuFirmware = pkgs.symlinkJoin {
           name = "epitaph-qemu-firmware";
-          paths = [ pkgs.OVMF pkgs.pkgsCross.aarch64-multiplatform.OVMF ];
+          paths = [ firmwarePkgs.x86_64.OVMF firmwarePkgs.aarch64.OVMF ];
         };
-        ovmfCode = if pkgs.stdenv.hostPlatform.isDarwin then "QEMU_EFI.fd" else "OVMF_CODE.fd";
-        ovmfVars = if pkgs.stdenv.hostPlatform.isDarwin then "QEMU_VARS.fd" else "OVMF_VARS.fd";
         bootAssets = systemd-boot-assets.packages.${system}.default;
         imagePackages = [
           pkgs.qemu
@@ -41,10 +43,10 @@
           pkgs.mtools
         ];
         imageShellHook = ''
-          export EPITAPH_OVMF_CODE="${pkgs.OVMF.fd}/FV/${ovmfCode}"
-          export EPITAPH_OVMF_VARS="${pkgs.OVMF.fd}/FV/${ovmfVars}"
-          export EPITAPH_AAVMF_CODE="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_CODE.fd"
-          export EPITAPH_AAVMF_VARS="${pkgs.pkgsCross.aarch64-multiplatform.OVMF.fd}/FV/AAVMF_VARS.fd"
+          export EPITAPH_OVMF_CODE="${firmwarePkgs.x86_64.OVMF.fd}/FV/OVMF_CODE.fd"
+          export EPITAPH_OVMF_VARS="${firmwarePkgs.x86_64.OVMF.fd}/FV/OVMF_VARS.fd"
+          export EPITAPH_AAVMF_CODE="${firmwarePkgs.aarch64.OVMF.fd}/FV/AAVMF_CODE.fd"
+          export EPITAPH_AAVMF_VARS="${firmwarePkgs.aarch64.OVMF.fd}/FV/AAVMF_VARS.fd"
           export EPITAPH_SYSTEMD_BOOT_X64="${bootAssets}/systemd-bootx64.efi"
           export EPITAPH_SYSTEMD_BOOT_AA64="${bootAssets}/systemd-bootaa64.efi"
         '';
