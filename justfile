@@ -38,16 +38,19 @@ run-aarch64:
     nu scripts/run.nu aarch64
 
 test-boot-x86_64:
-    nu scripts/test-boot.nu x86_64
+    cargo xtask test boot::x86_64
 
 test-boot-aarch64:
-    nu scripts/test-boot.nu aarch64
+    cargo xtask test boot::aarch64
 
 test-exception-x86_64:
-    cargo xtask test-exception x86_64
+    cargo xtask test exception::x86_64
 
 test-zombie-x86_64:
-    nu scripts/test-zombie.nu x86_64
+    cargo xtask test zombie::named-call::x86_64
+
+test-zombie-aarch64:
+    cargo xtask test zombie::named-call::aarch64
 
 e2e:
-    behave e2e/behave/features
+    cargo xtask test

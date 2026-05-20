@@ -4,7 +4,7 @@ use std::process::Command;
 
 use super::config::mtools_image_arg;
 use crate::platform::Target;
-use crate::utils::run_command;
+use crate::utils::{run_command, workspace_root};
 
 pub(crate) fn create_esp_layout(image_path: &Path) -> Result<(), String> {
     let mtools_image = mtools_image_arg(image_path)?;
@@ -29,10 +29,15 @@ pub(crate) fn write_loader_configs(
     loader_conf_path: &Path,
     entry_conf_path: &Path,
 ) -> Result<(), String> {
-    let loader_conf = fs::read_to_string("loader/loader.conf")
+    let loader_conf = fs::read_to_string(workspace_root().join("loader").join("loader.conf"))
         .map_err(|err| format!("failed to read loader/loader.conf: {err}"))?;
-    let entry_template = fs::read_to_string("loader/entries/epitaph.conf")
-        .map_err(|err| format!("failed to read loader/entries/epitaph.conf: {err}"))?;
+    let entry_template = fs::read_to_string(
+        workspace_root()
+            .join("loader")
+            .join("entries")
+            .join("epitaph.conf"),
+    )
+    .map_err(|err| format!("failed to read loader/entries/epitaph.conf: {err}"))?;
     let entry_conf = entry_template.replace("$arch", target.as_str());
 
     fs::write(loader_conf_path, loader_conf)

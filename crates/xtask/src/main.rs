@@ -1,6 +1,8 @@
 mod commands;
+mod elf;
 mod image;
 mod platform;
+mod tests;
 mod utils;
 
 use clap::Parser;

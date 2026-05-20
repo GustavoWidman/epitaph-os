@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand};
 
+use crate::tests;
+
 use crate::commands;
 use crate::platform::Target;
 
@@ -21,9 +23,10 @@ impl Cli {
                 force,
             } => commands::flash(target, &destination, force),
             CommandLine::Run { target } => commands::run_qemu(target),
-            CommandLine::TestBoot { target } => commands::test_boot(target),
-            CommandLine::TestException { target } => commands::test_exception(target),
-            CommandLine::TestZombie { target } => commands::test_zombie(target),
+            CommandLine::Test { filters, list } => tests::run(&filters, list),
+            CommandLine::TestBoot { target } => tests::run_boot_alias(target),
+            CommandLine::TestException { target } => tests::run_exception_alias(target),
+            CommandLine::TestZombie { target } => tests::run_zombie_alias(target),
         }
     }
 }
@@ -43,19 +46,19 @@ enum CommandLine {
     },
     #[command(about = "Run a bootable disk image in QEMU")]
     Run { target: Target },
-    #[command(
-        name = "test-boot",
-        about = "Boot in QEMU and wait for the target boot marker"
-    )]
+    #[command(about = "Run the QEMU end-to-end test suite")]
+    Test {
+        #[arg(long)]
+        list: bool,
+        filters: Vec<String>,
+    },
+    #[command(name = "test-boot", about = "Alias for `test boot::<target>`")]
     TestBoot { target: Target },
     #[command(
         name = "test-exception",
-        about = "Boot in QEMU with exception-test and wait for the exception marker"
+        about = "Alias for `test exception::<target>`"
     )]
     TestException { target: Target },
-    #[command(
-        name = "test-zombie",
-        about = "Boot in QEMU with zombie-test and complete the serial handshake"
-    )]
+    #[command(name = "test-zombie", about = "Alias for `test zombie::named-call`")]
     TestZombie { target: Target },
 }

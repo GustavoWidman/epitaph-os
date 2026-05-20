@@ -8,4 +8,4 @@ pub(crate) use self::cli::Cli;
 pub(crate) use self::command::run_command;
 pub(crate) use self::env::required_env;
 pub(crate) use self::fs::make_writable;
-pub(crate) use self::path::{build_dir, image_path_as_str, path_as_str};
+pub(crate) use self::path::{build_dir, image_path_as_str, path_as_str, workspace_root};

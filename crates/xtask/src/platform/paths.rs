@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::Target;
-use crate::utils::build_dir;
+use crate::utils::{build_dir, workspace_root};
 
 impl Target {
     pub(crate) fn image_path(self) -> PathBuf {
@@ -17,14 +17,16 @@ impl Target {
     }
 
     pub(crate) fn loader_output_path(self) -> PathBuf {
-        PathBuf::from("target")
+        workspace_root()
+            .join("target")
             .join(self.loader_target())
             .join("release")
             .join("loader.efi")
     }
 
     pub(crate) fn kernel_output_path(self) -> PathBuf {
-        PathBuf::from("target")
+        workspace_root()
+            .join("target")
             .join(self.kernel_target())
             .join("debug")
             .join("kernel")

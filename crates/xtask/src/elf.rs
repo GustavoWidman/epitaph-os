@@ -1,0 +1,169 @@
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const ELF_CLASS_64: u8 = 2;
+const ELF_DATA_LE: u8 = 1;
+const ET_EXEC: u16 = 2;
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+const SHT_SYMTAB: u32 = 2;
+const STT_FUNC: u8 = 2;
+const ELF_HEADER_SIZE: usize = 64;
+const SECTION_HEADER_SIZE: usize = 64;
+const SYMBOL_SIZE: usize = 24;
+
+pub(crate) fn resolve_kernel_symbol(data: &[u8], name: &str) -> Result<u64, String> {
+    validate_kernel_elf(data)?;
+
+    let shoff = to_usize(read_u64(data, 40)?)?;
+    let shentsize = usize::from(read_u16(data, 58)?);
+    let shnum = usize::from(read_u16(data, 60)?);
+
+    if shentsize != SECTION_HEADER_SIZE {
+        return Err("kernel ELF has unexpected section header size".to_string());
+    }
+
+    let section_table_size = shentsize
+        .checked_mul(shnum)
+        .ok_or_else(|| "kernel ELF section header table overflow".to_string())?;
+    checked_range(data.len(), shoff, section_table_size)?;
+
+    for index in 0..shnum {
+        let section_offset = shoff + index * shentsize;
+        let section = &data[section_offset..section_offset + shentsize];
+        let section_type = read_u32(section, 4)?;
+        if section_type != SHT_SYMTAB {
+            continue;
+        }
+
+        let symtab_offset = to_usize(read_u64(section, 24)?)?;
+        let symtab_size = to_usize(read_u64(section, 32)?)?;
+        let link = usize::try_from(read_u32(section, 40)?)
+            .map_err(|_| "kernel ELF string table index does not fit usize".to_string())?;
+        let entry_size = to_usize(read_u64(section, 56)?)?;
+
+        if entry_size != SYMBOL_SIZE {
+            return Err("kernel ELF has unexpected symbol size".to_string());
+        }
+        if symtab_size % entry_size != 0 {
+            return Err("kernel ELF symbol table is misaligned".to_string());
+        }
+        checked_range(data.len(), symtab_offset, symtab_size)?;
+
+        let strtab = section_data(data, shoff, shentsize, shnum, link)?;
+        let symbol_count = symtab_size / entry_size;
+        for symbol_index in 0..symbol_count {
+            let symbol_offset = symtab_offset + symbol_index * entry_size;
+            let symbol = &data[symbol_offset..symbol_offset + entry_size];
+            let name_offset = usize::try_from(read_u32(symbol, 0)?)
+                .map_err(|_| "kernel ELF symbol name offset does not fit usize".to_string())?;
+            let info = read_u8(symbol, 4)?;
+            let value = read_u64(symbol, 8)?;
+            let size = read_u64(symbol, 16)?;
+
+            if info & 0x0f != STT_FUNC || size == 0 {
+                continue;
+            }
+
+            if read_c_string(strtab, name_offset)? == name {
+                return Ok(value);
+            }
+        }
+    }
+
+    Err(format!("kernel ELF symbol not found: {name}"))
+}
+
+fn section_data(
+    data: &[u8],
+    shoff: usize,
+    shentsize: usize,
+    shnum: usize,
+    index: usize,
+) -> Result<&[u8], String> {
+    if index >= shnum {
+        return Err("kernel ELF string table index is out of range".to_string());
+    }
+    let section_offset = shoff + index * shentsize;
+    let section = &data[section_offset..section_offset + shentsize];
+    let offset = to_usize(read_u64(section, 24)?)?;
+    let size = to_usize(read_u64(section, 32)?)?;
+    checked_range(data.len(), offset, size)?;
+    Ok(&data[offset..offset + size])
+}
+
+fn read_c_string(data: &[u8], offset: usize) -> Result<&str, String> {
+    let bytes = data
+        .get(offset..)
+        .ok_or_else(|| "kernel ELF string offset exceeds file size".to_string())?;
+    let len = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or_else(|| "kernel ELF string is not null-terminated".to_string())?;
+    std::str::from_utf8(&bytes[..len])
+        .map_err(|err| format!("kernel ELF symbol name is not utf-8: {err}"))
+}
+
+fn validate_kernel_elf(data: &[u8]) -> Result<(), String> {
+    if data.len() < ELF_HEADER_SIZE {
+        return Err("kernel ELF too small".to_string());
+    }
+    if &data[0..4] != ELF_MAGIC {
+        return Err("kernel ELF has invalid magic".to_string());
+    }
+    if data[4] != ELF_CLASS_64 {
+        return Err("kernel ELF is not ELF64".to_string());
+    }
+    if data[5] != ELF_DATA_LE {
+        return Err("kernel ELF is not little-endian".to_string());
+    }
+    if read_u16(data, 16)? != ET_EXEC {
+        return Err("kernel ELF is not ET_EXEC".to_string());
+    }
+    let machine = read_u16(data, 18)?;
+    if !matches!(machine, EM_X86_64 | EM_AARCH64) {
+        return Err("kernel ELF machine is unsupported".to_string());
+    }
+    Ok(())
+}
+
+fn checked_range(len: usize, offset: usize, size: usize) -> Result<(), String> {
+    let end = offset
+        .checked_add(size)
+        .ok_or_else(|| "kernel ELF range overflow".to_string())?;
+    if end > len {
+        return Err("kernel ELF range exceeds file size".to_string());
+    }
+    Ok(())
+}
+
+fn read_u8(data: &[u8], offset: usize) -> Result<u8, String> {
+    data.get(offset)
+        .copied()
+        .ok_or_else(|| "kernel ELF header is truncated".to_string())
+}
+
+fn read_u16(data: &[u8], offset: usize) -> Result<u16, String> {
+    let bytes = data
+        .get(offset..offset + 2)
+        .ok_or_else(|| "kernel ELF header is truncated".to_string())?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32(data: &[u8], offset: usize) -> Result<u32, String> {
+    let bytes = data
+        .get(offset..offset + 4)
+        .ok_or_else(|| "kernel ELF header is truncated".to_string())?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_u64(data: &[u8], offset: usize) -> Result<u64, String> {
+    let bytes = data
+        .get(offset..offset + 8)
+        .ok_or_else(|| "kernel ELF header is truncated".to_string())?;
+    Ok(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn to_usize(value: u64) -> Result<usize, String> {
+    usize::try_from(value).map_err(|_| "kernel ELF value does not fit usize".to_string())
+}
