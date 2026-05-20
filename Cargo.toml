@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/boot",
   "crates/kernel",
   "crates/loader",
   "crates/xtask",
@@ -12,6 +13,7 @@ license = "MIT OR Apache-2.0"
 version = "0.1.0"
 
 [workspace.dependencies]
+epitaph-boot = { path = "crates/boot" }
 
 [profile.dev]
 panic = "abort"
