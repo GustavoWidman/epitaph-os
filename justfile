@@ -45,3 +45,6 @@ test-boot-aarch64:
 
 test-exception-x86_64:
     cargo xtask test-exception x86_64
+
+e2e:
+    behave e2e/behave/features
