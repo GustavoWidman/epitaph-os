@@ -8,3 +8,6 @@ build = "build.rs"
 [[bin]]
 name = "kernel"
 path = "src/main.rs"
+
+[dependencies]
+epitaph-boot.workspace = true
