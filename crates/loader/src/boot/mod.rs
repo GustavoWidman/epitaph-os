@@ -10,6 +10,7 @@ use uefi::{cstr16, Status};
 use crate::elf::KernelImage;
 
 const PAGE_SIZE: usize = 4096;
+const KERNEL_IMAGE_BASE: u64 = 0x0200_0000;
 const KERNEL_PATH: &uefi::CStr16 = cstr16!(r"\EFI\epitaph\kernel-x86_64.elf");
 
 pub(crate) fn boot_x86_64() -> Result<Infallible, Status> {
@@ -28,8 +29,12 @@ pub(crate) fn boot_x86_64() -> Result<Infallible, Status> {
     let file_len = usize::try_from(info.file_size()).map_err(|_| Status::LOAD_ERROR)?;
 
     let pages = page_count(file_len).ok_or(Status::LOAD_ERROR)?;
-    let file_buffer = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
-        .map_err(|err| err.status())?;
+    let file_buffer = boot::allocate_pages(
+        AllocateType::MaxAddress(KERNEL_IMAGE_BASE - 1),
+        MemoryType::LOADER_DATA,
+        pages,
+    )
+    .map_err(|err| err.status())?;
     let file_bytes = unsafe { slice::from_raw_parts_mut(file_buffer.as_ptr(), pages * PAGE_SIZE) };
 
     read_exact(&mut file, &mut file_bytes[..file_len])?;
@@ -37,33 +42,26 @@ pub(crate) fn boot_x86_64() -> Result<Infallible, Status> {
     let image =
         KernelImage::parse_x86_64(&file_bytes[..file_len]).map_err(|_| Status::LOAD_ERROR)?;
     let entry = image.entry();
-    let mut kernel_image_start: Option<u64> = None;
-    let mut kernel_image_end: Option<u64> = None;
+    let kernel_span = kernel_span(image.segments())?;
+    let kernel_image_start = kernel_span.start;
+    let kernel_image_end = kernel_span.end;
+    let kernel_image_len =
+        usize::try_from(kernel_image_end - kernel_image_start).map_err(|_| Status::LOAD_ERROR)?;
+    let kernel_pages = page_count(kernel_image_len).ok_or(Status::LOAD_ERROR)?;
+    let kernel_allocation = boot::allocate_pages(
+        AllocateType::Address(kernel_image_start),
+        MemoryType::LOADER_DATA,
+        kernel_pages,
+    )
+    .map_err(|err| err.status())?;
+    let kernel_bytes =
+        unsafe { slice::from_raw_parts_mut(kernel_allocation.as_ptr(), kernel_pages * PAGE_SIZE) };
+    kernel_bytes.fill(0);
 
     for segment in image.segments() {
         let segment = segment.map_err(|_| Status::LOAD_ERROR)?;
-        load_segment(&segment)?;
-
-        let segment_start = segment.load_address();
-        let segment_len = u64::try_from(segment.memory_size()).map_err(|_| Status::LOAD_ERROR)?;
-        let segment_end = segment_start
-            .checked_add(segment_len)
-            .ok_or(Status::LOAD_ERROR)?;
-
-        kernel_image_start = Some(match kernel_image_start {
-            Some(current) => current.min(segment_start),
-            None => segment_start,
-        });
-        kernel_image_end = Some(match kernel_image_end {
-            Some(current) => current.max(segment_end),
-            None => segment_end,
-        });
+        load_segment(&segment, kernel_image_start, kernel_bytes)?;
     }
-
-    let kernel_image_start = kernel_image_start.ok_or(Status::LOAD_ERROR)?;
-    let kernel_image_end = kernel_image_end.ok_or(Status::LOAD_ERROR)?;
-    let kernel_image_len =
-        usize::try_from(kernel_image_end - kernel_image_start).map_err(|_| Status::LOAD_ERROR)?;
 
     drop(file);
     drop(root);
@@ -102,23 +100,57 @@ fn read_exact(
     Ok(())
 }
 
-fn load_segment(segment: &crate::elf::LoadSegment<'_>) -> Result<(), Status> {
-    let start = align_down(segment.load_address(), PAGE_SIZE as u64);
-    let offset = usize::try_from(segment.load_address() - start).map_err(|_| Status::LOAD_ERROR)?;
-    let total = offset
+struct KernelSpan {
+    start: u64,
+    end: u64,
+}
+
+fn kernel_span(segments: crate::elf::ProgramHeaders<'_>) -> Result<KernelSpan, Status> {
+    let mut start: Option<u64> = None;
+    let mut end: Option<u64> = None;
+
+    for segment in segments {
+        let segment = segment.map_err(|_| Status::LOAD_ERROR)?;
+        let segment_start = align_down(segment.load_address(), PAGE_SIZE as u64);
+        let segment_len = u64::try_from(segment.memory_size()).map_err(|_| Status::LOAD_ERROR)?;
+        let segment_end = segment
+            .load_address()
+            .checked_add(segment_len)
+            .ok_or(Status::LOAD_ERROR)?;
+        let segment_end = align_up(segment_end, PAGE_SIZE as u64).ok_or(Status::LOAD_ERROR)?;
+
+        start = Some(match start {
+            Some(current) => current.min(segment_start),
+            None => segment_start,
+        });
+        end = Some(match end {
+            Some(current) => current.max(segment_end),
+            None => segment_end,
+        });
+    }
+
+    Ok(KernelSpan {
+        start: start.ok_or(Status::LOAD_ERROR)?,
+        end: end.ok_or(Status::LOAD_ERROR)?,
+    })
+}
+
+fn load_segment(
+    segment: &crate::elf::LoadSegment<'_>,
+    kernel_image_start: u64,
+    kernel_bytes: &mut [u8],
+) -> Result<(), Status> {
+    let offset = usize::try_from(segment.load_address() - kernel_image_start)
+        .map_err(|_| Status::LOAD_ERROR)?;
+    let end = offset
         .checked_add(segment.memory_size())
         .ok_or(Status::LOAD_ERROR)?;
-    let pages = page_count(total).ok_or(Status::LOAD_ERROR)?;
-
-    let allocation =
-        boot::allocate_pages(AllocateType::Address(start), MemoryType::LOADER_DATA, pages)
-            .map_err(|err| err.status())?;
-    let bytes = unsafe { slice::from_raw_parts_mut(allocation.as_ptr(), pages * PAGE_SIZE) };
-    let segment_bytes = &mut bytes[offset..offset + segment.memory_size()];
+    let segment_bytes = kernel_bytes
+        .get_mut(offset..end)
+        .ok_or(Status::LOAD_ERROR)?;
 
     let file_data = segment.file_data();
     segment_bytes[..file_data.len()].copy_from_slice(file_data);
-    segment_bytes[file_data.len()..].fill(0);
     Ok(())
 }
 
@@ -134,4 +166,10 @@ fn page_count(len: usize) -> Option<usize> {
 
 fn align_down(value: u64, align: u64) -> u64 {
     value & !(align - 1)
+}
+
+fn align_up(value: u64, align: u64) -> Option<u64> {
+    value
+        .checked_add(align - 1)
+        .map(|value| align_down(value, align))
 }
