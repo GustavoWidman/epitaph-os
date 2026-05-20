@@ -9,4 +9,5 @@ name = "loader"
 path = "src/main.rs"
 
 [target.'cfg(target_os = "uefi")'.dependencies]
+epitaph-boot.workspace = true
 uefi = { version = "0.33", features = ["panic_handler"] }

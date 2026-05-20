@@ -1,7 +1,9 @@
 use core::convert::Infallible;
 use core::slice;
 
+use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
 use uefi::boot::{self, AllocateType, MemoryType};
+use uefi::mem::memory_map::MemoryMap as _;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
 use uefi::{cstr16, Status};
 
@@ -35,19 +37,54 @@ pub(crate) fn boot_x86_64() -> Result<Infallible, Status> {
     let image =
         KernelImage::parse_x86_64(&file_bytes[..file_len]).map_err(|_| Status::LOAD_ERROR)?;
     let entry = image.entry();
+    let mut kernel_image_start: Option<u64> = None;
+    let mut kernel_image_end: Option<u64> = None;
 
     for segment in image.segments() {
         let segment = segment.map_err(|_| Status::LOAD_ERROR)?;
         load_segment(&segment)?;
+
+        let segment_start = segment.load_address();
+        let segment_len = u64::try_from(segment.memory_size()).map_err(|_| Status::LOAD_ERROR)?;
+        let segment_end = segment_start
+            .checked_add(segment_len)
+            .ok_or(Status::LOAD_ERROR)?;
+
+        kernel_image_start = Some(match kernel_image_start {
+            Some(current) => current.min(segment_start),
+            None => segment_start,
+        });
+        kernel_image_end = Some(match kernel_image_end {
+            Some(current) => current.max(segment_end),
+            None => segment_end,
+        });
     }
+
+    let kernel_image_start = kernel_image_start.ok_or(Status::LOAD_ERROR)?;
+    let kernel_image_end = kernel_image_end.ok_or(Status::LOAD_ERROR)?;
+    let kernel_image_len =
+        usize::try_from(kernel_image_end - kernel_image_start).map_err(|_| Status::LOAD_ERROR)?;
 
     drop(file);
     drop(root);
     drop(fs);
 
-    let _memory_map = unsafe { boot::exit_boot_services(MemoryType::LOADER_DATA) };
-    let entry_fn: extern "C" fn() -> ! = unsafe { core::mem::transmute(entry as usize) };
-    entry_fn()
+    let memory_map = unsafe { boot::exit_boot_services(MemoryType::LOADER_DATA) };
+    let meta = memory_map.meta();
+    let boot_info = BootInfo {
+        version: BOOT_INFO_VERSION,
+        memory_map_desc_version: meta.desc_version,
+        memory_map_ptr: memory_map.buffer().as_ptr() as usize,
+        memory_map_len: meta.map_size,
+        memory_map_desc_size: meta.desc_size,
+        kernel_image_start,
+        kernel_image_len,
+        ..BootInfo::default()
+    };
+
+    let entry_fn: unsafe extern "C" fn(*const BootInfo) -> ! =
+        unsafe { core::mem::transmute(entry as usize) };
+    unsafe { entry_fn(&boot_info) }
 }
 
 fn read_exact(
