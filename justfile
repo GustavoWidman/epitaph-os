@@ -14,28 +14,28 @@ check-kernel:
     cargo check -p kernel --target aarch64-unknown-none
 
 build target="x86_64":
-    nu scripts/build.nu {{target}}
+    cargo xtask build {{target}}
 
 image target="x86_64":
-    nu scripts/image.nu {{target}}
+    cargo xtask image {{target}}
 
 flash target destination:
-    nu scripts/flash.nu {{target}} {{destination}}
+    cargo xtask flash {{target}} {{destination}}
 
 flash-force target destination:
-    nu scripts/flash.nu {{target}} {{destination}} --force
+    cargo xtask flash {{target}} {{destination}} --force
 
 image-x86_64:
-    nu scripts/image.nu x86_64
+    cargo xtask image x86_64
 
 image-aarch64:
-    nu scripts/image.nu aarch64
+    cargo xtask image aarch64
 
 run-x86_64:
-    nu scripts/run.nu x86_64
+    cargo xtask run x86_64
 
 run-aarch64:
-    nu scripts/run.nu aarch64
+    cargo xtask run aarch64
 
 test-boot-x86_64:
     cargo xtask test boot::x86_64

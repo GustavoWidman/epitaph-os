@@ -29,7 +29,7 @@ just test-boot-aarch64
 just flash x86_64 build/x86_64/epitaph-copy.img
 ```
 
-`just image <arch>` builds a UEFI loader, assembles `build/<arch>/epitaph.img`, installs systemd-boot, and writes the loader entry. `just flash` copies that image to another file by default. Writing to `/dev/...` requires `--force` through `cargo xtask flash` or `nu scripts/flash.nu`.
+`just image <arch>` builds a UEFI loader, assembles `build/<arch>/epitaph.img`, installs systemd-boot, and writes the loader entry. `just flash` copies that image to another file by default. Writing to `/dev/...` requires `--force` through `just flash-force <arch> <destination>` or `cargo xtask flash <arch> <destination> --force`.
 
 ## Layout
 
