@@ -15,15 +15,21 @@ use epitaph_boot::{
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     serial::write_str("Epitaph kernel entered\r\n");
+    arch::install_exception_handlers();
 
     report_boot_info(boot_info);
+
+    #[cfg(feature = "gdbstub-breakpoint-test")]
+    {
+        arch::run_gdbstub_breakpoint_test();
+    }
 
     #[cfg(feature = "zombie-test")]
     {
         zombie::run();
     }
 
-    #[cfg(not(feature = "zombie-test"))]
+    #[cfg(not(any(feature = "gdbstub-breakpoint-test", feature = "zombie-test")))]
     arch::halt()
 }
 
