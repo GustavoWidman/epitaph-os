@@ -1,9 +1,9 @@
 #![cfg_attr(target_os = "uefi", no_main)]
 #![cfg_attr(target_os = "uefi", no_std)]
 
-#[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
+#[cfg(target_os = "uefi")]
 mod boot;
-#[cfg(all(target_os = "uefi", target_arch = "x86_64"))]
+#[cfg(target_os = "uefi")]
 mod elf;
 #[cfg(target_os = "uefi")]
 mod serial;
@@ -17,17 +17,9 @@ fn main() -> Status {
     println!("Epitaph loader hello from UEFI");
     serial::write_str(serial::HELLO_MESSAGE);
 
-    #[cfg(target_arch = "x86_64")]
-    {
-        match boot::boot_x86_64() {
-            Ok(never) => match never {},
-            Err(status) => status,
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    loop {
-        core::hint::spin_loop();
+    match boot::boot() {
+        Ok(never) => match never {},
+        Err(status) => status,
     }
 }
 

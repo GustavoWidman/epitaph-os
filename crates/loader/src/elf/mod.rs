@@ -3,6 +3,7 @@ const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LE: u8 = 1;
 const ET_EXEC: u16 = 2;
 const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const ELF_HEADER_SIZE: usize = 64;
@@ -14,7 +15,7 @@ pub(crate) struct KernelImage<'a> {
 }
 
 impl<'a> KernelImage<'a> {
-    pub(crate) fn parse_x86_64(data: &'a [u8]) -> Result<Self, &'static str> {
+    pub(crate) fn parse(data: &'a [u8]) -> Result<Self, &'static str> {
         if data.len() < ELF_HEADER_SIZE {
             return Err("kernel ELF too small");
         }
@@ -34,8 +35,8 @@ impl<'a> KernelImage<'a> {
         }
 
         let machine = read_u16(data, 18)?;
-        if machine != EM_X86_64 {
-            return Err("kernel ELF is not EM_X86_64");
+        if !matches!(machine, EM_X86_64 | EM_AARCH64) {
+            return Err("kernel ELF machine is unsupported");
         }
 
         let entry = read_u64(data, 24)?;

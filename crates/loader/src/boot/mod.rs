@@ -10,10 +10,16 @@ use uefi::{cstr16, Status};
 use crate::elf::KernelImage;
 
 const PAGE_SIZE: usize = 4096;
-const KERNEL_IMAGE_BASE: u64 = 0x0200_0000;
+#[cfg(target_arch = "x86_64")]
+const FILE_BUFFER_MAX_ADDRESS: u64 = 0x0200_0000 - 1;
+#[cfg(target_arch = "aarch64")]
+const FILE_BUFFER_MAX_ADDRESS: u64 = 0x4800_0000 - 1;
+#[cfg(target_arch = "x86_64")]
 const KERNEL_PATH: &uefi::CStr16 = cstr16!(r"\EFI\epitaph\kernel-x86_64.elf");
+#[cfg(target_arch = "aarch64")]
+const KERNEL_PATH: &uefi::CStr16 = cstr16!(r"\EFI\epitaph\kernel-aarch64.elf");
 
-pub(crate) fn boot_x86_64() -> Result<Infallible, Status> {
+pub(crate) fn boot() -> Result<Infallible, Status> {
     let image_handle = boot::image_handle();
     let mut fs = boot::get_image_file_system(image_handle).map_err(|err| err.status())?;
     let mut root = fs.open_volume().map_err(|err| err.status())?;
@@ -30,7 +36,7 @@ pub(crate) fn boot_x86_64() -> Result<Infallible, Status> {
 
     let pages = page_count(file_len).ok_or(Status::LOAD_ERROR)?;
     let file_buffer = boot::allocate_pages(
-        AllocateType::MaxAddress(KERNEL_IMAGE_BASE - 1),
+        AllocateType::MaxAddress(FILE_BUFFER_MAX_ADDRESS),
         MemoryType::LOADER_DATA,
         pages,
     )
@@ -39,8 +45,7 @@ pub(crate) fn boot_x86_64() -> Result<Infallible, Status> {
 
     read_exact(&mut file, &mut file_bytes[..file_len])?;
 
-    let image =
-        KernelImage::parse_x86_64(&file_bytes[..file_len]).map_err(|_| Status::LOAD_ERROR)?;
+    let image = KernelImage::parse(&file_bytes[..file_len]).map_err(|_| Status::LOAD_ERROR)?;
     let entry = image.entry();
     let kernel_span = kernel_span(image.segments())?;
     let kernel_image_start = kernel_span.start;
@@ -50,7 +55,7 @@ pub(crate) fn boot_x86_64() -> Result<Infallible, Status> {
     let kernel_pages = page_count(kernel_image_len).ok_or(Status::LOAD_ERROR)?;
     let kernel_allocation = boot::allocate_pages(
         AllocateType::Address(kernel_image_start),
-        MemoryType::LOADER_DATA,
+        MemoryType::LOADER_CODE,
         kernel_pages,
     )
     .map_err(|err| err.status())?;
