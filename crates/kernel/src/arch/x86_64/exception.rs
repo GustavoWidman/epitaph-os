@@ -1,18 +1,9 @@
-use crate::arch::contract::exception::{self, ExceptionClassifier, ExceptionSelfTest};
+use crate::arch::contract::exception::ExceptionClassifier;
 use crate::exception::ExceptionKind;
 
 use super::Arch;
 
 const BREAKPOINT_VECTOR: u8 = 3;
-
-impl ExceptionSelfTest for Arch {
-    fn exception_self_test() -> ! {
-        exception::run_self_test::<Self>(
-            BREAKPOINT_VECTOR,
-            <Self as ExceptionSelfTest>::exception_self_test as *const () as usize,
-        )
-    }
-}
 
 impl ExceptionClassifier for Arch {
     type Code = u8;

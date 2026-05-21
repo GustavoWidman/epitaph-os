@@ -21,10 +21,6 @@ pub extern "C" fn arch_entry(boot_info: *const BootInfo) -> ! {
     contract::boot::arch_entry::<Arch>(boot_info)
 }
 
-pub fn exception_self_test() -> ! {
-    contract::exception::exception_self_test::<Arch>()
-}
-
 pub fn classify_exception_vector(vector: u8) -> ExceptionKind {
     contract::exception::classify::<Arch>(vector)
 }

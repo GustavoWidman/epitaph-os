@@ -1,6 +1,4 @@
-use crate::commands::{
-    test_boot, test_exception, test_zombie_exec_breakpoint, test_zombie_named_call,
-};
+use crate::commands::{test_boot, test_zombie_exec_breakpoint, test_zombie_named_call};
 use crate::platform::Target;
 
 pub(crate) fn run(filters: &[String], list: bool) -> Result<(), String> {
@@ -31,10 +29,6 @@ pub(crate) fn run_boot_alias(target: Target) -> Result<(), String> {
     run(&[format!("boot::{}", target.as_str())], false)
 }
 
-pub(crate) fn run_exception_alias(target: Target) -> Result<(), String> {
-    run(&[format!("exception::{}", target.as_str())], false)
-}
-
 pub(crate) fn run_zombie_alias(target: Target) -> Result<(), String> {
     run(&[format!("zombie::named-call::{}", target.as_str())], false)
 }
@@ -53,10 +47,6 @@ fn catalog() -> Vec<TestCase> {
         TestCase {
             id: "boot::aarch64",
             run: test_boot_aarch64,
-        },
-        TestCase {
-            id: "exception::x86_64",
-            run: test_exception_x86_64,
         },
         TestCase {
             id: "zombie::named-call::x86_64",
@@ -113,10 +103,6 @@ fn test_boot_x86_64() -> Result<(), String> {
 
 fn test_boot_aarch64() -> Result<(), String> {
     test_boot(Target::Aarch64)
-}
-
-fn test_exception_x86_64() -> Result<(), String> {
-    test_exception(Target::X86_64)
 }
 
 fn test_zombie_named_call_x86_64_case() -> Result<(), String> {

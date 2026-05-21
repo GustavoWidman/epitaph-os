@@ -39,12 +39,6 @@ pub(crate) fn test_boot(target: Target) -> Result<(), String> {
     test_qemu_marker(target, &image_path, expected_boot_marker(target))
 }
 
-pub(crate) fn test_exception(target: Target) -> Result<(), String> {
-    let image_path = target.exception_image_path();
-    image_with_features(target, image_path.clone(), &["exception-test"])?;
-    test_qemu_marker(target, &image_path, "Epitaph exception kind=breakpoint")
-}
-
 pub(crate) fn test_zombie_named_call(target: Target) -> Result<(), String> {
     let image_path = target.zombie_image_path();
     image_with_features(target, image_path.clone(), &["zombie-test"])?;

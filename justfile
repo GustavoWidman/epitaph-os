@@ -43,9 +43,6 @@ test-boot-x86_64:
 test-boot-aarch64:
     cargo xtask test boot::aarch64
 
-test-exception-x86_64:
-    cargo xtask test exception::x86_64
-
 test-zombie-x86_64:
     cargo xtask test zombie::named-call::x86_64
 

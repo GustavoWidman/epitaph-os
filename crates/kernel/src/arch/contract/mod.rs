@@ -7,11 +7,7 @@ pub(crate) mod zombie;
 
 pub const fn assert_arch<A>()
 where
-    A: boot::BootEntry
-        + cpu::Cpu
-        + exception::ExceptionClassifier
-        + exception::ExceptionSelfTest
-        + serial::Serial,
+    A: boot::BootEntry + cpu::Cpu + exception::ExceptionClassifier + serial::Serial,
 {
 }
 

@@ -10,7 +10,6 @@ name = "kernel"
 path = "src/main.rs"
 
 [features]
-exception-test = []
 zombie-test = []
 
 [dependencies]

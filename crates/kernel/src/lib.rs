@@ -23,15 +23,8 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         zombie::run();
     }
 
-    #[cfg(all(not(feature = "zombie-test"), feature = "exception-test"))]
-    {
-        arch::exception_self_test();
-    }
-
-    #[cfg(all(not(feature = "zombie-test"), not(feature = "exception-test")))]
-    {
-        arch::halt()
-    }
+    #[cfg(not(feature = "zombie-test"))]
+    arch::halt()
 }
 
 fn report_boot_info(boot_info: *const BootInfo) {

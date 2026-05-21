@@ -8,10 +8,6 @@ impl Target {
         build_dir(self).join("epitaph.img")
     }
 
-    pub(crate) fn exception_image_path(self) -> PathBuf {
-        build_dir(self).join("epitaph-exception.img")
-    }
-
     pub(crate) fn zombie_image_path(self) -> PathBuf {
         build_dir(self).join("epitaph-zombie.img")
     }
