@@ -8,10 +8,6 @@ impl Target {
         build_dir(self).join("epitaph.img")
     }
 
-    pub(crate) fn zombie_image_path(self) -> PathBuf {
-        build_dir(self).join("epitaph-zombie.img")
-    }
-
     pub(crate) fn gdbstub_breakpoint_image_path(self) -> PathBuf {
         build_dir(self).join("epitaph-gdbstub-breakpoint.img")
     }

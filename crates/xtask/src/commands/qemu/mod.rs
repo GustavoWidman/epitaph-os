@@ -1,8 +1,8 @@
 mod boot;
 mod command;
+mod exception;
 mod output;
 mod symbol;
-mod zombie;
 
 use crate::platform::Target;
 
@@ -14,10 +14,6 @@ pub(crate) fn test_boot(target: Target) -> Result<(), String> {
     boot::test_boot(target)
 }
 
-pub(crate) fn test_zombie_named_call(target: Target) -> Result<(), String> {
-    zombie::test_zombie_named_call(target)
-}
-
-pub(crate) fn test_zombie_exec_breakpoint(target: Target) -> Result<(), String> {
-    zombie::test_zombie_exec_breakpoint(target)
+pub(crate) fn test_exception_breakpoint(target: Target) -> Result<(), String> {
+    exception::test_exception_breakpoint(target)
 }

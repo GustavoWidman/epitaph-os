@@ -25,7 +25,6 @@ impl Cli {
             CommandLine::Run { target } => commands::run_qemu(target),
             CommandLine::Test { filters, list } => tests::run(&filters, list),
             CommandLine::TestBoot { target } => tests::run_boot_alias(target),
-            CommandLine::TestZombie { target } => tests::run_zombie_alias(target),
         }
     }
 }
@@ -53,6 +52,4 @@ enum CommandLine {
     },
     #[command(name = "test-boot", about = "Alias for `test boot::<target>`")]
     TestBoot { target: Target },
-    #[command(name = "test-zombie", about = "Alias for `test zombie::named-call`")]
-    TestZombie { target: Target },
 }
