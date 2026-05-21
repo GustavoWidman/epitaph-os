@@ -6,6 +6,7 @@ use crate::exception::ExceptionKind;
 mod boot;
 mod cpu;
 mod exception;
+mod idt;
 mod serial;
 #[cfg(feature = "zombie-test")]
 mod zombie;
@@ -27,4 +28,13 @@ pub fn classify_exception_vector(vector: u8) -> ExceptionKind {
 
 pub fn halt() -> ! {
     contract::cpu::halt::<Arch>()
+}
+
+pub(crate) fn install_exception_handlers() {
+    exception::install()
+}
+
+#[cfg(feature = "gdbstub-breakpoint-test")]
+pub(crate) fn run_gdbstub_breakpoint_test() -> ! {
+    exception::run_breakpoint_test_loop()
 }

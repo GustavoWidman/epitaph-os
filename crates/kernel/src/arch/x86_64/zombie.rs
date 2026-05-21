@@ -6,11 +6,8 @@ use core::cell::UnsafeCell;
 use crate::arch::contract;
 use crate::exception::{ExceptionContext, ExceptionSink};
 
+use super::idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell};
 use super::Arch;
-
-struct SyncUnsafeCell<T>(UnsafeCell<T>);
-
-unsafe impl<T> Sync for SyncUnsafeCell<T> {}
 
 static EXEC_STATE: SyncUnsafeCell<ExecState> = SyncUnsafeCell(UnsafeCell::new(ExecState::new()));
 
@@ -58,17 +55,10 @@ fn install() {
     let idt = unsafe { &mut *ZOMBIE_IDT.0.get() };
     idt[3] = IdtEntry::new(
         zombie_breakpoint_stub as *const () as usize,
-        code_segment_selector(),
+        idt::code_segment_selector(),
+        0x8e,
     );
-
-    let descriptor = DescriptorTablePointer {
-        limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
-        base: idt.as_ptr() as u64,
-    };
-
-    unsafe {
-        core::arch::asm!("lidt [{0}]", in(reg) &descriptor, options(readonly, nostack, preserves_flags));
-    }
+    idt::load(idt);
 }
 
 fn exec(bytes: &[u8]) -> crate::zombie::TrapReply {
@@ -144,83 +134,4 @@ extern "C" fn zombie_breakpoint_entry(_registers: *mut SavedRegisters, frame: *m
     let mut context = ExceptionContext::new(crate::exception::ExceptionKind::Breakpoint);
     context.instruction_pointer = Some(trapped_ip as usize);
     sink.handle(&context)
-}
-
-fn code_segment_selector() -> u16 {
-    let segment: u16;
-    unsafe {
-        core::arch::asm!("mov {0:x}, cs", out(reg) segment, options(nomem, nostack, preserves_flags));
-    }
-    segment
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct IdtEntry {
-    offset_low: u16,
-    selector: u16,
-    ist: u8,
-    attributes: u8,
-    offset_mid: u16,
-    offset_high: u32,
-    zero: u32,
-}
-
-impl IdtEntry {
-    const fn missing() -> Self {
-        Self {
-            offset_low: 0,
-            selector: 0,
-            ist: 0,
-            attributes: 0,
-            offset_mid: 0,
-            offset_high: 0,
-            zero: 0,
-        }
-    }
-
-    fn new(handler: usize, selector: u16) -> Self {
-        let offset = handler as u64;
-        Self {
-            offset_low: offset as u16,
-            selector,
-            ist: 0,
-            attributes: 0x8e,
-            offset_mid: (offset >> 16) as u16,
-            offset_high: (offset >> 32) as u32,
-            zero: 0,
-        }
-    }
-}
-
-#[repr(C, packed)]
-struct DescriptorTablePointer {
-    limit: u16,
-    base: u64,
-}
-
-#[repr(C)]
-struct SavedRegisters {
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    r11: u64,
-    r10: u64,
-    r9: u64,
-    r8: u64,
-    rdi: u64,
-    rsi: u64,
-    rbp: u64,
-    rbx: u64,
-    rdx: u64,
-    rcx: u64,
-    rax: u64,
-}
-
-#[repr(C)]
-struct InterruptFrame {
-    rip: u64,
-    cs: u64,
-    rflags: u64,
 }
