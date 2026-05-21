@@ -1,10 +1,29 @@
+use crate::arch::contract::serial::Serial;
+#[cfg(feature = "zombie-test")]
+use crate::arch::contract::serial::SerialInput;
+
+use super::Arch;
+
 const COM1_DATA: u16 = 0x3f8;
 #[cfg(feature = "zombie-test")]
 const COM1_LINE_STATUS: u16 = 0x3fd;
 #[cfg(feature = "zombie-test")]
 const LINE_STATUS_DATA_READY: u8 = 1;
 
-pub(crate) fn write_byte(byte: u8) {
+impl Serial for Arch {
+    fn write_byte(byte: u8) {
+        write_byte(byte)
+    }
+}
+
+#[cfg(feature = "zombie-test")]
+impl SerialInput for Arch {
+    fn read_byte() -> Option<u8> {
+        read_byte()
+    }
+}
+
+fn write_byte(byte: u8) {
     unsafe {
         core::arch::asm!(
             "out dx, al",
@@ -16,7 +35,7 @@ pub(crate) fn write_byte(byte: u8) {
 }
 
 #[cfg(feature = "zombie-test")]
-pub(crate) fn read_byte() -> Option<u8> {
+fn read_byte() -> Option<u8> {
     let mut status = 0u8;
     unsafe {
         core::arch::asm!(

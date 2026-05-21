@@ -1,4 +1,4 @@
-pub mod contract;
+pub(crate) mod contract;
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;

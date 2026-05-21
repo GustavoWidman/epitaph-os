@@ -1,6 +1,12 @@
+#[cfg(not(test))]
+core::arch::global_asm!(include_str!("../../asm/x86_64_zombie.asm"));
+
 use core::cell::UnsafeCell;
 
+use crate::arch::contract;
 use crate::exception::{ExceptionContext, ExceptionSink};
+
+use super::Arch;
 
 struct SyncUnsafeCell<T>(UnsafeCell<T>);
 
@@ -38,7 +44,17 @@ unsafe extern "C" {
 static ZOMBIE_IDT: SyncUnsafeCell<[IdtEntry; 256]> =
     SyncUnsafeCell(UnsafeCell::new([IdtEntry::missing(); 256]));
 
-pub(crate) fn install() {
+impl contract::zombie::Zombie for Arch {
+    fn install() {
+        install()
+    }
+
+    fn exec(bytes: &[u8]) -> crate::zombie::TrapReply {
+        exec(bytes)
+    }
+}
+
+fn install() {
     let idt = unsafe { &mut *ZOMBIE_IDT.0.get() };
     idt[3] = IdtEntry::new(
         zombie_breakpoint_stub as *const () as usize,
@@ -55,7 +71,7 @@ pub(crate) fn install() {
     }
 }
 
-pub(crate) fn exec(bytes: &[u8]) -> crate::zombie::TrapReply {
+fn exec(bytes: &[u8]) -> crate::zombie::TrapReply {
     let scratch = core::ptr::addr_of_mut!(zombie_exec_scratch);
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), scratch, bytes.len());
@@ -125,8 +141,7 @@ extern "C" fn zombie_breakpoint_entry(_registers: *mut SavedRegisters, frame: *m
     }
 
     let sink = crate::exception::serial_exception_sink();
-    let mut context =
-        ExceptionContext::new(super::classify_exception_vector(super::BREAKPOINT_VECTOR));
+    let mut context = ExceptionContext::new(crate::exception::ExceptionKind::Breakpoint);
     context.instruction_pointer = Some(trapped_ip as usize);
     sink.handle(&context)
 }
