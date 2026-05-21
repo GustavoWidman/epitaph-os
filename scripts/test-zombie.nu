@@ -6,7 +6,7 @@ def main [target: string] {
 }
 
 def validate-target [target: string] {
-    if not ($target in [x86_64 aarch64]) {
+    if $target != x86_64 and $target != aarch64 {
         error make { msg: $"unsupported target: ($target); use x86_64 or aarch64" }
     }
 }
