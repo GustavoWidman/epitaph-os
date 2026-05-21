@@ -3,7 +3,15 @@ use core::cell::UnsafeCell;
 
 use epitaph_boot::BootInfo;
 
-use crate::exception::{ExceptionContext, ExceptionKind, ExceptionSink};
+use crate::arch::contract::{
+    self,
+    boot::BootEntry,
+    cpu::Cpu,
+    exception::{ExceptionClassifier, ExceptionSelfTest},
+};
+use crate::exception::ExceptionKind;
+#[cfg(feature = "zombie-test")]
+use crate::exception::{ExceptionContext, ExceptionSink};
 use crate::kernel_main;
 
 #[cfg(feature = "zombie-test")]
@@ -23,26 +31,66 @@ unsafe impl<T> Sync for SyncUnsafeCell<T> {}
 static ZOMBIE_IDT: SyncUnsafeCell<[IdtEntry; 256]> =
     SyncUnsafeCell(UnsafeCell::new([IdtEntry::missing(); 256]));
 
+pub struct Arch;
+
+const _: () = contract::assert_arch::<Arch>();
+
+const BREAKPOINT_VECTOR: u8 = 3;
+
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_entry(boot_info: *const BootInfo) -> ! {
-    kernel_main(boot_info)
+    contract::boot::arch_entry::<Arch>(boot_info)
 }
 
 pub fn exception_self_test() -> ! {
-    let sink = crate::exception::serial_exception_sink();
-    let mut context = ExceptionContext::new(classify_exception_vector(3));
-    context.instruction_pointer = Some(exception_self_test as *const () as usize);
-    sink.handle(&context)
+    contract::exception::exception_self_test::<Arch>()
 }
 
 pub fn classify_exception_vector(vector: u8) -> ExceptionKind {
-    match vector {
-        3 => ExceptionKind::Breakpoint,
-        14 => ExceptionKind::PageFault,
-        6 => ExceptionKind::UndefinedInstruction,
-        13 => ExceptionKind::GeneralProtection,
-        8 => ExceptionKind::DoubleFault,
-        _ => ExceptionKind::Unknown,
+    contract::exception::classify::<Arch>(vector)
+}
+
+pub fn halt() -> ! {
+    contract::cpu::halt::<Arch>()
+}
+
+impl BootEntry for Arch {
+    fn arch_entry(boot_info: *const BootInfo) -> ! {
+        kernel_main(boot_info)
+    }
+}
+
+impl ExceptionSelfTest for Arch {
+    fn exception_self_test() -> ! {
+        contract::exception::run_self_test::<Self>(
+            BREAKPOINT_VECTOR,
+            exception_self_test as *const () as usize,
+        )
+    }
+}
+
+impl ExceptionClassifier for Arch {
+    type Code = u8;
+
+    fn classify_exception(vector: Self::Code) -> ExceptionKind {
+        match vector {
+            BREAKPOINT_VECTOR => ExceptionKind::Breakpoint,
+            14 => ExceptionKind::PageFault,
+            6 => ExceptionKind::UndefinedInstruction,
+            13 => ExceptionKind::GeneralProtection,
+            8 => ExceptionKind::DoubleFault,
+            _ => ExceptionKind::Unknown,
+        }
+    }
+}
+
+impl Cpu for Arch {
+    fn halt() -> ! {
+        loop {
+            unsafe {
+                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
+        }
     }
 }
 
@@ -98,14 +146,6 @@ fn code_segment_selector() -> u16 {
         core::arch::asm!("mov {0:x}, cs", out(reg) segment, options(nomem, nostack, preserves_flags));
     }
     segment
-}
-
-pub fn halt() -> ! {
-    loop {
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
-    }
 }
 
 #[cfg(feature = "zombie-test")]
