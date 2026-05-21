@@ -1,4 +1,6 @@
-use crate::commands::{test_boot, test_zombie_exec_breakpoint, test_zombie_named_call};
+use crate::commands::{
+    test_boot, test_exception_breakpoint, test_zombie_exec_breakpoint, test_zombie_named_call,
+};
 use crate::platform::Target;
 
 pub(crate) fn run(filters: &[String], list: bool) -> Result<(), String> {
@@ -57,6 +59,10 @@ fn catalog() -> Vec<TestCase> {
             run: test_zombie_named_call_aarch64_case,
         },
         TestCase {
+            id: "exception::breakpoint::x86_64",
+            run: test_exception_breakpoint_x86_64_case,
+        },
+        TestCase {
             id: "zombie::exec-breakpoint",
             run: test_zombie_exec_breakpoint_case,
         },
@@ -111,6 +117,10 @@ fn test_zombie_named_call_x86_64_case() -> Result<(), String> {
 
 fn test_zombie_named_call_aarch64_case() -> Result<(), String> {
     test_zombie_named_call(Target::Aarch64)
+}
+
+fn test_exception_breakpoint_x86_64_case() -> Result<(), String> {
+    test_exception_breakpoint(Target::X86_64)
 }
 
 fn test_zombie_exec_breakpoint_case() -> Result<(), String> {

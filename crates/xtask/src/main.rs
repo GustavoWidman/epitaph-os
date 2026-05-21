@@ -1,5 +1,6 @@
 mod commands;
 mod elf;
+mod gdbstub;
 mod image;
 mod platform;
 mod tests;
