@@ -1,20 +1,29 @@
 #[cfg(not(test))]
-core::arch::global_asm!(include_str!("../asm/aarch64_entry.S"));
+core::arch::global_asm!(include_str!("../../asm/aarch64_entry.S"));
 
 use epitaph_boot::BootInfo;
 
+#[cfg(feature = "zombie-test")]
+use crate::arch::contract::serial::SerialInput;
 use crate::arch::contract::{
     self,
     boot::BootEntry,
     cpu::Cpu,
     exception::{ExceptionClassifier, ExceptionSelfTest},
+    serial::Serial,
 };
 use crate::exception::ExceptionKind;
 use crate::kernel_main;
 
+mod serial;
+#[cfg(feature = "zombie-test")]
+mod zombie;
+
 pub struct Arch;
 
 const _: () = contract::assert_arch::<Arch>();
+#[cfg(feature = "zombie-test")]
+const _: () = contract::assert_zombie_arch::<Arch>();
 
 const BREAKPOINT_EXCEPTION_CLASS: u8 = 0b111100;
 
@@ -72,42 +81,26 @@ impl Cpu for Arch {
     }
 }
 
-pub(crate) mod serial {
-    const UART_BASE: usize = 0x0900_0000;
-    const UART_DR: *mut u32 = UART_BASE as *mut u32;
-    #[cfg(feature = "zombie-test")]
-    const UART_FR: *const u32 = (UART_BASE + 0x18) as *const u32;
-    #[cfg(feature = "zombie-test")]
-    const UART_FR_RXFE: u32 = 1 << 4;
-
-    pub(crate) fn write_str(message: &str) {
-        for byte in message.bytes() {
-            write_byte(byte);
-        }
-    }
-
-    pub(crate) fn write_byte(byte: u8) {
-        unsafe {
-            core::ptr::write_volatile(UART_DR, byte as u32);
-        }
-    }
-
-    #[cfg(feature = "zombie-test")]
-    pub(crate) fn read_byte() -> Option<u8> {
-        let flags = unsafe { core::ptr::read_volatile(UART_FR) };
-        if flags & UART_FR_RXFE != 0 {
-            return None;
-        }
-
-        Some(unsafe { core::ptr::read_volatile(UART_DR) as u8 })
+impl Serial for Arch {
+    fn write_byte(byte: u8) {
+        serial::write_byte(byte)
     }
 }
 
 #[cfg(feature = "zombie-test")]
-pub(crate) mod zombie {
-    pub(crate) fn install() {}
+impl SerialInput for Arch {
+    fn read_byte() -> Option<u8> {
+        serial::read_byte()
+    }
+}
 
-    pub(crate) fn exec(_bytes: &[u8]) -> crate::zombie::TrapReply {
-        crate::zombie::TrapReply::new(3, crate::exception::ExceptionKind::Unknown, 0, None, 0)
+#[cfg(feature = "zombie-test")]
+impl contract::zombie::Zombie for Arch {
+    fn install() {
+        zombie::install()
+    }
+
+    fn exec(bytes: &[u8]) -> crate::zombie::TrapReply {
+        zombie::exec(bytes)
     }
 }
