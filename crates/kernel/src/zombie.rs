@@ -1,3 +1,5 @@
+mod probe;
+
 use crate::exception::ExceptionKind;
 use crate::serial;
 
@@ -49,14 +51,8 @@ impl TrapReply {
     }
 }
 
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub extern "C" fn zombie_test_add(a: u64, b: u64) -> u64 {
-    a + b
-}
-
 pub(crate) fn run() -> ! {
-    let _ = core::hint::black_box(zombie_test_add as extern "C" fn(u64, u64) -> u64);
+    probe::keep_exports();
     crate::arch::zombie::install();
     serial::write_str(READY);
 

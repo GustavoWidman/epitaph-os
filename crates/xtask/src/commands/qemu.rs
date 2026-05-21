@@ -403,7 +403,7 @@ fn test_qemu_zombie(
 }
 
 fn zombie_named_call_request(target: Target) -> Result<ZombieRequest, String> {
-    let symbol = "zombie_test_add";
+    let symbol = "zombie_named_call_probe_add_u64";
     let args = [20, 22, 0, 0];
     let kernel_elf = target.kernel_output_path();
     let kernel_bytes = fs::read(&kernel_elf)
