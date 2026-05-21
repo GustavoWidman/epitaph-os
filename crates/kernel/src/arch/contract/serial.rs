@@ -8,11 +8,6 @@ pub trait Serial {
     }
 }
 
-#[cfg(feature = "zombie-test")]
-pub trait SerialInput {
-    fn read_byte() -> Option<u8>;
-}
-
 pub fn write_byte<S>(byte: u8)
 where
     S: Serial,
@@ -25,12 +20,4 @@ where
     S: Serial,
 {
     S::write_str(message)
-}
-
-#[cfg(feature = "zombie-test")]
-pub fn read_byte<S>() -> Option<u8>
-where
-    S: SerialInput,
-{
-    S::read_byte()
 }

@@ -3,8 +3,6 @@
 pub mod arch;
 pub mod exception;
 pub mod serial;
-#[cfg(feature = "zombie-test")]
-pub mod zombie;
 
 use core::mem;
 
@@ -24,12 +22,7 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         arch::run_gdbstub_breakpoint_test();
     }
 
-    #[cfg(feature = "zombie-test")]
-    {
-        zombie::run();
-    }
-
-    #[cfg(not(any(feature = "gdbstub-breakpoint-test", feature = "zombie-test")))]
+    #[cfg(not(feature = "gdbstub-breakpoint-test"))]
     arch::halt()
 }
 

@@ -7,14 +7,10 @@ mod boot;
 mod cpu;
 mod exception;
 mod serial;
-#[cfg(feature = "zombie-test")]
-mod zombie;
 
 pub struct Arch;
 
 const _: () = contract::assert_arch::<Arch>();
-#[cfg(feature = "zombie-test")]
-const _: () = contract::assert_zombie_arch::<Arch>();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_entry(boot_info: *const BootInfo) -> ! {

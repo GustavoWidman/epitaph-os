@@ -39,20 +39,4 @@ pub(crate) mod serial {
     pub(crate) fn write_str(message: &str) {
         super::contract::serial::write_str::<super::Arch>(message)
     }
-
-    #[cfg(feature = "zombie-test")]
-    pub(crate) fn read_byte() -> Option<u8> {
-        super::contract::serial::read_byte::<super::Arch>()
-    }
-}
-
-#[cfg(feature = "zombie-test")]
-pub(crate) mod zombie {
-    pub(crate) fn install() {
-        super::contract::zombie::install::<super::Arch>()
-    }
-
-    pub(crate) fn exec(bytes: &[u8]) -> crate::zombie::TrapReply {
-        super::contract::zombie::exec::<super::Arch>(bytes)
-    }
 }
