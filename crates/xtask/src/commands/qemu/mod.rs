@@ -14,6 +14,8 @@ pub(crate) fn test_boot(target: Target) -> Result<(), String> {
     boot::test_boot(target)
 }
 
-pub(crate) fn test_exception_breakpoint(target: Target) -> Result<(), String> {
-    exception::test_exception_breakpoint(target)
+pub(crate) use exception::ExceptionCase;
+
+pub(crate) fn test_exception(case: ExceptionCase) -> Result<(), String> {
+    exception::test_exception_case(case)
 }

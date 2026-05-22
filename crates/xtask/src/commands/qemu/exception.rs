@@ -12,19 +12,60 @@ use super::output::{
 use super::symbol::resolve_kernel_symbol_for_target;
 use crate::commands::image::image_with_features;
 use crate::gdbstub::GdbClient;
-use crate::platform::Target;
+use crate::platform::{ExceptionKind, Target};
 
-pub(super) fn test_exception_breakpoint(target: Target) -> Result<(), String> {
-    let image_path = target.gdbstub_breakpoint_image_path();
-    image_with_features(target, image_path.clone(), &["gdbstub-breakpoint-test"])?;
-    test_qemu_gdbstub_breakpoint(target, &image_path)
+pub(super) fn test_exception_case(case: ExceptionCase) -> Result<(), String> {
+    let image_path = case.image_path();
+    image_with_features(case.target, image_path.clone(), &["gdbstub-exception-test"])?;
+    test_qemu_gdbstub_exception(case, &image_path)
 }
 
-fn test_qemu_gdbstub_breakpoint(target: Target, image_path: &Path) -> Result<(), String> {
-    let firmware_vars = prepare_firmware_vars(target)?;
-    let runtime_image = prepare_runtime_image(target, image_path)?;
+#[derive(Clone, Copy)]
+pub(crate) struct ExceptionCase {
+    pub id: &'static str,
+    pub target: Target,
+    pub kind: ExceptionKind,
+}
+
+impl ExceptionCase {
+    pub(crate) const BREAKPOINT_X86_64: Self = Self {
+        id: "exception::breakpoint::x86_64",
+        target: Target::X86_64,
+        kind: ExceptionKind::Breakpoint,
+    };
+
+    pub(crate) const BREAKPOINT_AARCH64: Self = Self {
+        id: "exception::breakpoint::aarch64",
+        target: Target::Aarch64,
+        kind: ExceptionKind::Breakpoint,
+    };
+
+    pub(crate) const UNDEFINED_INSTRUCTION_X86_64: Self = Self {
+        id: "exception::undefined_instruction::x86_64",
+        target: Target::X86_64,
+        kind: ExceptionKind::UndefinedInstruction,
+    };
+
+    pub(crate) const UNDEFINED_INSTRUCTION_AARCH64: Self = Self {
+        id: "exception::undefined_instruction::aarch64",
+        target: Target::Aarch64,
+        kind: ExceptionKind::UndefinedInstruction,
+    };
+
+    fn image_path(self) -> std::path::PathBuf {
+        self.target.gdbstub_exception_image_path(self.kind)
+    }
+
+    fn patch_bytes(self) -> Vec<u8> {
+        self.kind.patch_bytes_for_target(self.target)
+    }
+}
+
+fn test_qemu_gdbstub_exception(case: ExceptionCase, image_path: &Path) -> Result<(), String> {
+    let firmware_vars = prepare_firmware_vars(case.target)?;
+    let runtime_image = prepare_runtime_image(case.target, image_path)?;
     let gdbstub_addr = reserve_local_addr()?;
-    let mut command = qemu_command(target, &firmware_vars, &runtime_image)?;
+    let mut command = qemu_command(case.target, &firmware_vars, &runtime_image)?;
     command.args([
         "-display",
         "none",
@@ -37,8 +78,8 @@ fn test_qemu_gdbstub_breakpoint(target: Target, image_path: &Path) -> Result<(),
 
     let mut child = command.spawn().map_err(|err| {
         format!(
-            "failed to start qemu breakpoint test for {}: {err}",
-            target.as_str()
+            "failed to start qemu exception test for {}: {err}",
+            case.target.as_str()
         )
     })?;
 
@@ -70,7 +111,7 @@ fn test_qemu_gdbstub_breakpoint(target: Target, image_path: &Path) -> Result<(),
             "kernel entry",
         )?;
 
-        let patch_point = resolve_patch_point(target)?;
+        let patch_point = resolve_patch_point(case.target)?;
         let mut client = GdbClient::connect(gdbstub_addr, Duration::from_secs(5))?;
         let stop_reply = client.interrupt()?;
         if !stop_reply.starts_with('T') && !stop_reply.starts_with('S') {
@@ -78,11 +119,13 @@ fn test_qemu_gdbstub_breakpoint(target: Target, image_path: &Path) -> Result<(),
                 "gdbstub returned unexpected stop reply: {stop_reply}"
             ));
         }
-        client.write_memory(patch_point, breakpoint_patch_bytes(target))?;
+        client.write_memory(patch_point, &case.patch_bytes())?;
         client.continue_exec()?;
 
-        let expected_report =
-            format!("Epitaph exception kind=breakpoint ip=0x{patch_point:016x}\r\n");
+        let expected_report = format!(
+            "Epitaph exception kind={} ip=0x{patch_point:016x}\r\n",
+            case.kind.as_str()
+        );
         wait_for_serial_contains(
             &mut child,
             &rx,
@@ -90,7 +133,7 @@ fn test_qemu_gdbstub_breakpoint(target: Target, image_path: &Path) -> Result<(),
             &mut stdout_bytes,
             &mut stderr_text,
             expected_report.as_bytes(),
-            "breakpoint exception report",
+            "exception report",
         )?;
 
         Ok(())
@@ -101,14 +144,7 @@ fn test_qemu_gdbstub_breakpoint(target: Target, image_path: &Path) -> Result<(),
 }
 
 fn resolve_patch_point(target: Target) -> Result<u64, String> {
-    resolve_kernel_symbol_for_target(target, "gdbstub_breakpoint_patch_point")
-}
-
-fn breakpoint_patch_bytes(target: Target) -> &'static [u8] {
-    match target {
-        Target::X86_64 => &[0xcc],
-        Target::Aarch64 => &[0x00, 0x00, 0x20, 0xd4],
-    }
+    resolve_kernel_symbol_for_target(target, "gdbstub_exception_patch_point")
 }
 
 fn reserve_local_addr() -> Result<SocketAddr, String> {

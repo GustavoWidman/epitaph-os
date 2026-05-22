@@ -1,4 +1,4 @@
-use crate::commands::{test_boot, test_exception_breakpoint};
+use crate::commands::{test_boot, test_exception, ExceptionCase};
 use crate::platform::Target;
 
 pub(crate) fn run(filters: &[String], list: bool) -> Result<(), String> {
@@ -44,15 +44,27 @@ fn catalog() -> Vec<TestCase> {
             id: "boot::aarch64",
             run: test_boot_aarch64,
         },
-        TestCase {
-            id: "exception::breakpoint::x86_64",
-            run: test_exception_breakpoint_x86_64_case,
-        },
-        TestCase {
-            id: "exception::breakpoint::aarch64",
-            run: test_exception_breakpoint_aarch64_case,
-        },
+        exception_test_case(
+            ExceptionCase::BREAKPOINT_X86_64,
+            test_exception_breakpoint_x86_64_case,
+        ),
+        exception_test_case(
+            ExceptionCase::BREAKPOINT_AARCH64,
+            test_exception_breakpoint_aarch64_case,
+        ),
+        exception_test_case(
+            ExceptionCase::UNDEFINED_INSTRUCTION_X86_64,
+            test_exception_undefined_instruction_x86_64_case,
+        ),
+        exception_test_case(
+            ExceptionCase::UNDEFINED_INSTRUCTION_AARCH64,
+            test_exception_undefined_instruction_aarch64_case,
+        ),
     ]
+}
+
+const fn exception_test_case(id: ExceptionCase, run: fn() -> Result<(), String>) -> TestCase {
+    TestCase { id: id.id, run }
 }
 
 fn select_tests<'a>(
@@ -98,9 +110,17 @@ fn test_boot_aarch64() -> Result<(), String> {
 }
 
 fn test_exception_breakpoint_x86_64_case() -> Result<(), String> {
-    test_exception_breakpoint(Target::X86_64)
+    test_exception(ExceptionCase::BREAKPOINT_X86_64)
 }
 
 fn test_exception_breakpoint_aarch64_case() -> Result<(), String> {
-    test_exception_breakpoint(Target::Aarch64)
+    test_exception(ExceptionCase::BREAKPOINT_AARCH64)
+}
+
+fn test_exception_undefined_instruction_x86_64_case() -> Result<(), String> {
+    test_exception(ExceptionCase::UNDEFINED_INSTRUCTION_X86_64)
+}
+
+fn test_exception_undefined_instruction_aarch64_case() -> Result<(), String> {
+    test_exception(ExceptionCase::UNDEFINED_INSTRUCTION_AARCH64)
 }
