@@ -10,10 +10,16 @@ use crate::platform::Target;
 pub(super) fn test_boot(target: Target) -> Result<(), String> {
     let image_path = target.image_path();
     image_with_features(target, image_path.clone(), &[])?;
-    test_qemu_marker(target, &image_path, expected_boot_marker())
+    test_qemu_image_marker(target, &image_path, boot_marker())
 }
 
-fn test_qemu_marker(
+pub(super) fn test_memory(target: Target) -> Result<(), String> {
+    let image_path = target.image_path();
+    image_with_features(target, image_path.clone(), &[])?;
+    test_qemu_image_marker(target, &image_path, memory_marker())
+}
+
+fn test_qemu_image_marker(
     target: Target,
     image_path: &Path,
     expected: &'static str,
@@ -26,7 +32,7 @@ fn test_qemu_marker(
 
     let child = command.spawn().map_err(|err| {
         format!(
-            "failed to start qemu boot test for {}: {err}",
+            "failed to start qemu marker test for {}: {err}",
             target.as_str()
         )
     })?;
@@ -68,11 +74,11 @@ fn wait_for_marker(
                 .map_err(|err| format!("failed to collect qemu output: {err}"))?;
             let text = qemu_output_text(&output.stdout, &output.stderr);
             return if text.contains(expected) {
-                println!("qemu boot test observed {expected}");
+                println!("qemu marker test observed {expected}");
                 Ok(())
             } else {
                 Err(format!(
-                    "qemu boot test timed out before marker {expected:?}\n{text}"
+                    "qemu marker test timed out before marker {expected:?}\n{text}"
                 ))
             };
         }
@@ -81,8 +87,12 @@ fn wait_for_marker(
     }
 }
 
-fn expected_boot_marker() -> &'static str {
+fn boot_marker() -> &'static str {
     "Epitaph kernel entered"
+}
+
+fn memory_marker() -> &'static str {
+    "Epitaph pmm smoke alloc=ok"
 }
 
 fn qemu_output_text(stdout: &[u8], stderr: &[u8]) -> String {
