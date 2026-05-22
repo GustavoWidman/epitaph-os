@@ -7,9 +7,12 @@ pub mod sync;
 
 use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
 
-use crate::memory::{
-    physical::{AllocateError, InitError},
-    pmm::{self, GlobalInitError, PhysicalMemory},
+use crate::{
+    arch::contract::mmu::TranslationState,
+    memory::{
+        physical::{AllocateError, InitError, PhysicalAddress},
+        pmm::{self, GlobalInitError, PhysicalMemory},
+    },
 };
 
 #[unsafe(no_mangle)]
@@ -33,6 +36,7 @@ fn report_boot_info(boot_info: *const BootInfo) {
         if boot_info.version == BOOT_INFO_VERSION {
             report_memory_map(boot_info);
             report_physical_memory(boot_info);
+            report_mmu();
         } else {
             arch::Arch::serial().write_str("Epitaph boot info version mismatch\r\n");
         }
@@ -167,6 +171,34 @@ fn run_pmm_smoke(physical_memory: PhysicalMemory) {
     }
 }
 
+fn report_mmu() {
+    let state = arch::Arch::mmu().translation_state();
+
+    arch::Arch::serial().write_str("Epitaph mmu enabled=");
+    write_bool(state.enabled);
+    arch::Arch::serial().write_str(" root=");
+    match state.root_table {
+        Some(root_table) => write_physical_address(root_table),
+        None => arch::Arch::serial().write_str("none"),
+    }
+    arch::Arch::serial().write_str("\r\n");
+
+    if has_active_translation(state) {
+        arch::Arch::serial().write_str("Epitaph mmu smoke introspect=ok\r\n");
+    }
+}
+
+fn has_active_translation(state: TranslationState) -> bool {
+    match state.root_table {
+        Some(root_table) => {
+            state.enabled
+                && root_table.as_u64() != 0
+                && root_table.as_u64() % memory::physical::PAGE_SIZE as u64 == 0
+        }
+        None => false,
+    }
+}
+
 fn smoke_allocate(physical_memory: PhysicalMemory) -> Option<memory::physical::PhysicalAddress> {
     match physical_memory.allocate_one() {
         Ok(Some(page)) => Some(page),
@@ -215,6 +247,15 @@ fn write_pmm_init_error(err: InitError) {
 
 fn write_usize(value: usize) {
     write_u64(value as u64);
+}
+
+fn write_bool(value: bool) {
+    arch::Arch::serial().write_str(if value { "true" } else { "false" });
+}
+
+fn write_physical_address(address: PhysicalAddress) {
+    arch::Arch::serial().write_str("0x");
+    crate::exception::write_u64_hex(address.as_u64(), 16);
 }
 
 fn write_u64(mut value: u64) {
