@@ -10,7 +10,7 @@ impl KernelTest for MmuTest {
         "mmu"
     }
 
-    fn run(&self) -> TestStatus {
+    fn run(&self, _boot_info: &epitaph_boot::BootInfo) -> TestStatus {
         let state = crate::arch::Arch::mmu().translation_state();
         if self.has_active_translation(state) {
             write_event(self.name(), "marker");

@@ -7,7 +7,7 @@ impl KernelTest for VmTablesTest {
         "vm_tables"
     }
 
-    fn run(&self) -> TestStatus {
+    fn run(&self, _boot_info: &epitaph_boot::BootInfo) -> TestStatus {
         let state = crate::arch::Arch::mmu().translation_state();
         if state.has_active_root() {
             write_event(self.name(), "marker");

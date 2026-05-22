@@ -35,8 +35,8 @@ fn checked_boot_info(boot_info: *const BootInfo) -> Option<&'static BootInfo> {
 }
 
 #[cfg(feature = "ktest")]
-fn finish_boot(_boot_info: &BootInfo) -> ! {
-    test::run()
+fn finish_boot(boot_info: &BootInfo) -> ! {
+    test::run(boot_info)
 }
 
 #[cfg(all(not(feature = "ktest"), feature = "probe"))]

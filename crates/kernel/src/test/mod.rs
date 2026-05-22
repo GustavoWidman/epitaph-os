@@ -1,8 +1,10 @@
 mod mmu;
+mod page_tables;
 mod pmm;
 mod vm_tables;
 
-use self::{mmu::MmuTest, pmm::PmmTest, vm_tables::VmTablesTest};
+use self::{mmu::MmuTest, page_tables::PageTablesTest, pmm::PmmTest, vm_tables::VmTablesTest};
+use epitaph_boot::BootInfo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TestStatus {
@@ -21,7 +23,7 @@ impl TestStatus {
 
 pub(crate) trait KernelTest: Sync {
     fn name(&self) -> &'static str;
-    fn run(&self) -> TestStatus;
+    fn run(&self, boot_info: &BootInfo) -> TestStatus;
 }
 
 pub(crate) struct KernelTestCatalog {
@@ -33,10 +35,10 @@ impl KernelTestCatalog {
         Self { tests }
     }
 
-    pub(crate) fn run(&self) -> TestStatus {
+    pub(crate) fn run(&self, boot_info: &BootInfo) -> TestStatus {
         for test in self.tests {
             write_event(test.name(), "begin");
-            let status = test.run();
+            let status = test.run(boot_info);
             write_result(test.name(), status);
             if status == TestStatus::Failed {
                 return TestStatus::Failed;
@@ -50,11 +52,12 @@ impl KernelTestCatalog {
 static PMM_TEST: PmmTest = PmmTest;
 static MMU_TEST: MmuTest = MmuTest;
 static VM_TABLES_TEST: VmTablesTest = VmTablesTest;
-static TESTS: [&dyn KernelTest; 3] = [&PMM_TEST, &MMU_TEST, &VM_TABLES_TEST];
+static PAGE_TABLES_TEST: PageTablesTest = PageTablesTest;
+static TESTS: [&dyn KernelTest; 4] = [&PMM_TEST, &MMU_TEST, &VM_TABLES_TEST, &PAGE_TABLES_TEST];
 
-pub(crate) fn run() -> ! {
+pub(crate) fn run(boot_info: &BootInfo) -> ! {
     write_event("catalog", "begin");
-    let status = KernelTestCatalog::new(&TESTS).run();
+    let status = KernelTestCatalog::new(&TESTS).run(boot_info);
     write_result("catalog", status);
     crate::arch::Arch::cpu().halt()
 }

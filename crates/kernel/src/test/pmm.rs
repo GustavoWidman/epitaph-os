@@ -5,6 +5,7 @@ use crate::{
     },
     test::{write_event, KernelTest, TestStatus},
 };
+use epitaph_boot::BootInfo;
 
 pub(crate) struct PmmTest;
 
@@ -13,7 +14,7 @@ impl KernelTest for PmmTest {
         "pmm"
     }
 
-    fn run(&self) -> TestStatus {
+    fn run(&self, _boot_info: &BootInfo) -> TestStatus {
         let Some(physical_memory) = crate::memory::pmm::global() else {
             crate::arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
             return TestStatus::Failed;
