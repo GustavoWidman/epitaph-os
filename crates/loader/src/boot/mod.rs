@@ -1,4 +1,5 @@
 use core::convert::Infallible;
+use core::mem::size_of;
 use core::slice;
 
 use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
@@ -72,22 +73,36 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     drop(root);
     drop(fs);
 
+    let boot_info_allocation = boot::allocate_pages(
+        AllocateType::AnyPages,
+        MemoryType::LOADER_DATA,
+        page_count(size_of::<BootInfo>()).ok_or(Status::LOAD_ERROR)?,
+    )
+    .map_err(|err| err.status())?;
+
     let memory_map = unsafe { boot::exit_boot_services(MemoryType::LOADER_DATA) };
     let meta = memory_map.meta();
-    let boot_info = BootInfo {
-        version: BOOT_INFO_VERSION,
-        memory_map_desc_version: meta.desc_version,
-        memory_map_ptr: memory_map.buffer().as_ptr() as usize,
-        memory_map_len: meta.map_size,
-        memory_map_desc_size: meta.desc_size,
-        kernel_image_start,
-        kernel_image_len,
-        ..BootInfo::default()
-    };
+    let boot_info = boot_info_allocation.as_ptr().cast::<BootInfo>();
+    unsafe {
+        boot_info.write(BootInfo {
+            version: BOOT_INFO_VERSION,
+            memory_map_desc_version: meta.desc_version,
+            memory_map_ptr: memory_map.buffer().as_ptr() as usize,
+            memory_map_len: meta.map_size,
+            memory_map_desc_size: meta.desc_size,
+            kernel_image_start,
+            kernel_image_len,
+            ..BootInfo::default()
+        });
+    }
 
+    #[cfg(target_arch = "x86_64")]
+    let entry_fn: unsafe extern "sysv64" fn(*const BootInfo) -> ! =
+        unsafe { core::mem::transmute(entry as usize) };
+    #[cfg(target_arch = "aarch64")]
     let entry_fn: unsafe extern "C" fn(*const BootInfo) -> ! =
         unsafe { core::mem::transmute(entry as usize) };
-    unsafe { entry_fn(&boot_info) }
+    unsafe { entry_fn(boot_info) }
 }
 
 fn read_exact(
