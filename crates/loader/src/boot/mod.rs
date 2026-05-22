@@ -2,7 +2,7 @@ use core::convert::Infallible;
 use core::mem::size_of;
 use core::slice;
 
-use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
+use epitaph_boot::{BootInfo, BOOT_INFO_VERSION, PAGE_TABLE_OWNERSHIP_UNKNOWN};
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::MemoryMap as _;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
@@ -92,6 +92,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             memory_map_desc_size: meta.desc_size,
             kernel_image_start,
             kernel_image_len,
+            page_table_ownership: PAGE_TABLE_OWNERSHIP_UNKNOWN,
             ..BootInfo::default()
         });
     }

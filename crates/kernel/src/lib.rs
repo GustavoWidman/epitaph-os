@@ -21,21 +21,31 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     report_boot_info(boot_info);
 
-    finish_boot()
+    let boot_info = match checked_boot_info(boot_info) {
+        Some(boot_info) => boot_info,
+        None => arch::Arch::cpu().halt(),
+    };
+
+    finish_boot(boot_info)
+}
+
+fn checked_boot_info(boot_info: *const BootInfo) -> Option<&'static BootInfo> {
+    let boot_info = unsafe { boot_info.as_ref() }?;
+    (boot_info.version == BOOT_INFO_VERSION).then_some(boot_info)
 }
 
 #[cfg(feature = "ktest")]
-fn finish_boot() -> ! {
+fn finish_boot(_boot_info: &BootInfo) -> ! {
     test::run()
 }
 
 #[cfg(all(not(feature = "ktest"), feature = "probe"))]
-fn finish_boot() -> ! {
+fn finish_boot(_boot_info: &BootInfo) -> ! {
     arch::run_probe()
 }
 
 #[cfg(all(not(feature = "ktest"), not(feature = "probe")))]
-fn finish_boot() -> ! {
+fn finish_boot(_boot_info: &BootInfo) -> ! {
     arch::Arch::cpu().halt()
 }
 
