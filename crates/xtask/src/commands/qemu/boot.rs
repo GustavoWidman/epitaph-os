@@ -7,22 +7,64 @@ use super::command::{boot_timeout, prepare_firmware_vars, prepare_runtime_image,
 use crate::commands::image::image_with_features;
 use crate::platform::Target;
 
-pub(super) fn test_boot(target: Target) -> Result<(), String> {
-    let image_path = target.image_path();
-    image_with_features(target, image_path.clone(), &[])?;
-    test_qemu_image_marker(target, &image_path, boot_marker())
+pub(crate) const MARKER_CASES: &[BootMarkerCase] = &[
+    BootMarkerCase::BOOT_X86_64,
+    BootMarkerCase::BOOT_AARCH64,
+    BootMarkerCase::MEMORY_X86_64,
+    BootMarkerCase::MEMORY_AARCH64,
+    BootMarkerCase::MMU_X86_64,
+    BootMarkerCase::MMU_AARCH64,
+];
+
+#[derive(Clone, Copy)]
+pub(crate) struct BootMarkerCase {
+    pub id: &'static str,
+    pub target: Target,
+    marker: &'static str,
 }
 
-pub(super) fn test_memory(target: Target) -> Result<(), String> {
-    let image_path = target.image_path();
-    image_with_features(target, image_path.clone(), &[])?;
-    test_qemu_image_marker(target, &image_path, memory_marker())
+impl BootMarkerCase {
+    pub(crate) const BOOT_X86_64: Self = Self {
+        id: "boot::x86_64",
+        target: Target::X86_64,
+        marker: "Epitaph kernel entered",
+    };
+
+    pub(crate) const BOOT_AARCH64: Self = Self {
+        id: "boot::aarch64",
+        target: Target::Aarch64,
+        marker: "Epitaph kernel entered",
+    };
+
+    pub(crate) const MEMORY_X86_64: Self = Self {
+        id: "memory::x86_64",
+        target: Target::X86_64,
+        marker: "Epitaph pmm smoke free=ok",
+    };
+
+    pub(crate) const MEMORY_AARCH64: Self = Self {
+        id: "memory::aarch64",
+        target: Target::Aarch64,
+        marker: "Epitaph pmm smoke free=ok",
+    };
+
+    pub(crate) const MMU_X86_64: Self = Self {
+        id: "mmu::x86_64",
+        target: Target::X86_64,
+        marker: "Epitaph mmu smoke introspect=ok",
+    };
+
+    pub(crate) const MMU_AARCH64: Self = Self {
+        id: "mmu::aarch64",
+        target: Target::Aarch64,
+        marker: "Epitaph mmu smoke introspect=ok",
+    };
 }
 
-pub(super) fn test_mmu(target: Target) -> Result<(), String> {
-    let image_path = target.image_path();
-    image_with_features(target, image_path.clone(), &[])?;
-    test_qemu_image_marker(target, &image_path, mmu_marker())
+pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
+    let image_path = case.target.image_path();
+    image_with_features(case.target, image_path.clone(), &[])?;
+    test_qemu_image_marker(case.target, &image_path, case.marker)
 }
 
 fn test_qemu_image_marker(
@@ -91,18 +133,6 @@ fn wait_for_marker(
 
         thread::sleep(std::time::Duration::from_millis(100));
     }
-}
-
-fn boot_marker() -> &'static str {
-    "Epitaph kernel entered"
-}
-
-fn memory_marker() -> &'static str {
-    "Epitaph pmm smoke free=ok"
-}
-
-fn mmu_marker() -> &'static str {
-    "Epitaph mmu smoke introspect=ok"
 }
 
 fn qemu_output_text(stdout: &[u8], stderr: &[u8]) -> String {

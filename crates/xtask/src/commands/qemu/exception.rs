@@ -14,6 +14,15 @@ use crate::commands::image::image_with_features;
 use crate::gdbstub::GdbClient;
 use crate::platform::{ExceptionKind, Target};
 
+pub(crate) const CASES: &[ExceptionCase] = &[
+    ExceptionCase::BREAKPOINT_X86_64,
+    ExceptionCase::BREAKPOINT_AARCH64,
+    ExceptionCase::PAGE_FAULT_X86_64,
+    ExceptionCase::PAGE_FAULT_AARCH64,
+    ExceptionCase::UNDEFINED_INSTRUCTION_X86_64,
+    ExceptionCase::UNDEFINED_INSTRUCTION_AARCH64,
+];
+
 pub(super) fn test_exception_case(case: ExceptionCase) -> Result<(), String> {
     let image_path = case.image_path();
     image_with_features(case.target, image_path.clone(), &["gdbstub-exception-test"])?;

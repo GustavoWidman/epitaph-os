@@ -1,4 +1,6 @@
-use crate::commands::{test_boot, test_exception, test_memory, test_mmu, ExceptionCase};
+use crate::commands::{
+    test_exception, test_marker, BootMarkerCase, ExceptionCase, EXCEPTION_CASES, MARKER_CASES,
+};
 use crate::platform::Target;
 
 pub(crate) fn run(filters: &[String], list: bool) -> Result<(), String> {
@@ -6,7 +8,7 @@ pub(crate) fn run(filters: &[String], list: bool) -> Result<(), String> {
 
     if list {
         for test in &tests {
-            println!("{}", test.id);
+            println!("{}", test.id());
         }
         return Ok(());
     }
@@ -16,9 +18,9 @@ pub(crate) fn run(filters: &[String], list: bool) -> Result<(), String> {
     println!("running {total} test(s)");
 
     for test in selected {
-        println!("test {}", test.id);
-        (test.run)()?;
-        println!("ok {}", test.id);
+        println!("test {}", test.id());
+        test.run()?;
+        println!("ok {}", test.id());
     }
 
     println!("ok {total} test(s)");
@@ -29,66 +31,51 @@ pub(crate) fn run_boot_alias(target: Target) -> Result<(), String> {
     run(&[format!("boot::{}", target.as_str())], false)
 }
 
+#[derive(Clone, Copy)]
 struct TestCase {
-    id: &'static str,
-    run: fn() -> Result<(), String>,
+    kind: TestKind,
+}
+
+impl TestCase {
+    fn id(self) -> &'static str {
+        self.kind.id()
+    }
+
+    fn run(self) -> Result<(), String> {
+        self.kind.run()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TestKind {
+    Marker(BootMarkerCase),
+    Exception(ExceptionCase),
+}
+
+impl TestKind {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Marker(case) => case.id,
+            Self::Exception(case) => case.id,
+        }
+    }
+
+    fn run(self) -> Result<(), String> {
+        match self {
+            Self::Marker(case) => test_marker(case),
+            Self::Exception(case) => test_exception(case),
+        }
+    }
 }
 
 fn catalog() -> Vec<TestCase> {
-    vec![
-        TestCase {
-            id: "boot::x86_64",
-            run: test_boot_x86_64,
-        },
-        TestCase {
-            id: "boot::aarch64",
-            run: test_boot_aarch64,
-        },
-        TestCase {
-            id: "memory::x86_64",
-            run: test_memory_x86_64,
-        },
-        TestCase {
-            id: "memory::aarch64",
-            run: test_memory_aarch64,
-        },
-        TestCase {
-            id: "mmu::x86_64",
-            run: test_mmu_x86_64,
-        },
-        TestCase {
-            id: "mmu::aarch64",
-            run: test_mmu_aarch64,
-        },
-        exception_test_case(
-            ExceptionCase::BREAKPOINT_X86_64,
-            test_exception_breakpoint_x86_64_case,
-        ),
-        exception_test_case(
-            ExceptionCase::BREAKPOINT_AARCH64,
-            test_exception_breakpoint_aarch64_case,
-        ),
-        exception_test_case(
-            ExceptionCase::PAGE_FAULT_X86_64,
-            test_exception_page_fault_x86_64_case,
-        ),
-        exception_test_case(
-            ExceptionCase::PAGE_FAULT_AARCH64,
-            test_exception_page_fault_aarch64_case,
-        ),
-        exception_test_case(
-            ExceptionCase::UNDEFINED_INSTRUCTION_X86_64,
-            test_exception_undefined_instruction_x86_64_case,
-        ),
-        exception_test_case(
-            ExceptionCase::UNDEFINED_INSTRUCTION_AARCH64,
-            test_exception_undefined_instruction_aarch64_case,
-        ),
-    ]
-}
-
-const fn exception_test_case(id: ExceptionCase, run: fn() -> Result<(), String>) -> TestCase {
-    TestCase { id: id.id, run }
+    MARKER_CASES
+        .iter()
+        .copied()
+        .map(TestKind::Marker)
+        .chain(EXCEPTION_CASES.iter().copied().map(TestKind::Exception))
+        .map(|kind| TestCase { kind })
+        .collect()
 }
 
 fn select_tests<'a>(
@@ -101,7 +88,10 @@ fn select_tests<'a>(
 
     let mut selected = Vec::new();
     for test in tests {
-        if filters.iter().any(|filter| matches_filter(test.id, filter)) {
+        if filters
+            .iter()
+            .any(|filter| matches_filter(test.id(), filter))
+        {
             selected.push(test);
         }
     }
@@ -123,52 +113,4 @@ fn matches_filter(test_id: &str, filter: &str) -> bool {
     }
 
     test_id.split("::").any(|segment| segment == filter)
-}
-
-fn test_boot_x86_64() -> Result<(), String> {
-    test_boot(Target::X86_64)
-}
-
-fn test_boot_aarch64() -> Result<(), String> {
-    test_boot(Target::Aarch64)
-}
-
-fn test_memory_x86_64() -> Result<(), String> {
-    test_memory(Target::X86_64)
-}
-
-fn test_memory_aarch64() -> Result<(), String> {
-    test_memory(Target::Aarch64)
-}
-
-fn test_mmu_x86_64() -> Result<(), String> {
-    test_mmu(Target::X86_64)
-}
-
-fn test_mmu_aarch64() -> Result<(), String> {
-    test_mmu(Target::Aarch64)
-}
-
-fn test_exception_breakpoint_x86_64_case() -> Result<(), String> {
-    test_exception(ExceptionCase::BREAKPOINT_X86_64)
-}
-
-fn test_exception_breakpoint_aarch64_case() -> Result<(), String> {
-    test_exception(ExceptionCase::BREAKPOINT_AARCH64)
-}
-
-fn test_exception_page_fault_x86_64_case() -> Result<(), String> {
-    test_exception(ExceptionCase::PAGE_FAULT_X86_64)
-}
-
-fn test_exception_page_fault_aarch64_case() -> Result<(), String> {
-    test_exception(ExceptionCase::PAGE_FAULT_AARCH64)
-}
-
-fn test_exception_undefined_instruction_x86_64_case() -> Result<(), String> {
-    test_exception(ExceptionCase::UNDEFINED_INSTRUCTION_X86_64)
-}
-
-fn test_exception_undefined_instruction_aarch64_case() -> Result<(), String> {
-    test_exception(ExceptionCase::UNDEFINED_INSTRUCTION_AARCH64)
 }
