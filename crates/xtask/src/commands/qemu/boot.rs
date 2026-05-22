@@ -23,7 +23,18 @@ pub(crate) struct BootMarkerCase {
     marker: &'static str,
 }
 
+const NO_FEATURES: &[&str] = &[];
+const KTEST_FEATURES: &[&str] = &["ktest"];
+
 impl BootMarkerCase {
+    fn features(self) -> &'static [&'static str] {
+        match self.id {
+            "boot::x86_64" | "boot::aarch64" => NO_FEATURES,
+            "memory::x86_64" | "memory::aarch64" | "mmu::x86_64" | "mmu::aarch64" => KTEST_FEATURES,
+            _ => NO_FEATURES,
+        }
+    }
+
     pub(crate) const BOOT_X86_64: Self = Self {
         id: "boot::x86_64",
         target: Target::X86_64,
@@ -63,7 +74,7 @@ impl BootMarkerCase {
 
 pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
     let image_path = case.target.image_path();
-    image_with_features(case.target, image_path.clone(), &[])?;
+    image_with_features(case.target, image_path.clone(), case.features())?;
     test_qemu_image_marker(case.target, &image_path, case.marker)
 }
 
