@@ -1,7 +1,7 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_exception.asm"));
-#[cfg(all(not(test), feature = "gdbstub-breakpoint-test"))]
-core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_breakpoint_test.asm"));
+#[cfg(all(not(test), feature = "gdbstub-exception-test"))]
+core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_exception_test.asm"));
 
 use crate::arch::contract::exception as contract;
 use crate::exception::{ExceptionContext, ExceptionKind, ExceptionSink, SerialExceptionSink};
@@ -9,14 +9,16 @@ use crate::exception::{ExceptionContext, ExceptionKind, ExceptionSink, SerialExc
 use super::idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell};
 
 const BREAKPOINT_VECTOR: u8 = 3;
+const INVALID_OPCODE_VECTOR: u8 = 6;
 const INTERRUPT_GATE_ATTRIBUTES: u8 = 0x8e;
 
 pub struct Exceptions;
 
 unsafe extern "C" {
-    fn breakpoint_stub();
-    #[cfg(feature = "gdbstub-breakpoint-test")]
-    fn gdbstub_breakpoint_test_loop() -> !;
+    fn exception_stub_breakpoint();
+    fn exception_stub_invalid_opcode();
+    #[cfg(feature = "gdbstub-exception-test")]
+    fn gdbstub_exception_test_loop() -> !;
 }
 
 static IDT: SyncUnsafeCell<[IdtEntry; 256]> =
@@ -38,7 +40,12 @@ impl contract::Exceptions for Exceptions {
     fn install(self) {
         let idt = unsafe { &mut *IDT.0.get() };
         idt[usize::from(BREAKPOINT_VECTOR)] = IdtEntry::new(
-            breakpoint_stub as *const () as usize,
+            exception_stub_breakpoint as *const () as usize,
+            idt::code_segment_selector(),
+            INTERRUPT_GATE_ATTRIBUTES,
+        );
+        idt[usize::from(INVALID_OPCODE_VECTOR)] = IdtEntry::new(
+            exception_stub_invalid_opcode as *const () as usize,
             idt::code_segment_selector(),
             INTERRUPT_GATE_ATTRIBUTES,
         );
@@ -49,7 +56,7 @@ impl contract::Exceptions for Exceptions {
         match vector {
             BREAKPOINT_VECTOR => ExceptionKind::Breakpoint,
             14 => ExceptionKind::PageFault,
-            6 => ExceptionKind::UndefinedInstruction,
+            INVALID_OPCODE_VECTOR => ExceptionKind::UndefinedInstruction,
             13 => ExceptionKind::GeneralProtection,
             8 => ExceptionKind::DoubleFault,
             _ => ExceptionKind::Unknown,
@@ -57,15 +64,27 @@ impl contract::Exceptions for Exceptions {
     }
 }
 
-#[cfg(feature = "gdbstub-breakpoint-test")]
-pub(crate) fn run_breakpoint_test_loop() -> ! {
-    unsafe { gdbstub_breakpoint_test_loop() }
+#[cfg(feature = "gdbstub-exception-test")]
+pub(crate) fn run_exception_test_loop() -> ! {
+    unsafe { gdbstub_exception_test_loop() }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn breakpoint_entry(_registers: *mut SavedRegisters, frame: *mut InterruptFrame) {
+extern "C" fn x86_64_exception_entry(
+    vector: u64,
+    _registers: *mut SavedRegisters,
+    frame: *mut InterruptFrame,
+) {
     let frame = unsafe { &mut *frame };
-    let mut context = ExceptionContext::new(ExceptionKind::Breakpoint);
-    context.instruction_pointer = Some(frame.rip.saturating_sub(1) as usize);
+    let vector = vector as u8;
+    let mut context = ExceptionContext::new(Exceptions.classify(vector));
+    context.instruction_pointer = Some(adjusted_instruction_pointer(vector, frame.rip) as usize);
     SerialExceptionSink::new().handle(&context)
+}
+
+fn adjusted_instruction_pointer(vector: u8, instruction_pointer: u64) -> u64 {
+    match vector {
+        BREAKPOINT_VECTOR => instruction_pointer.saturating_sub(1),
+        _ => instruction_pointer,
+    }
 }

@@ -16,12 +16,12 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     report_boot_info(boot_info);
 
-    #[cfg(feature = "gdbstub-breakpoint-test")]
+    #[cfg(feature = "gdbstub-exception-test")]
     {
-        arch::run_gdbstub_breakpoint_test();
+        arch::run_gdbstub_exception_test();
     }
 
-    #[cfg(not(feature = "gdbstub-breakpoint-test"))]
+    #[cfg(not(feature = "gdbstub-exception-test"))]
     arch::Arch::cpu().halt()
 }
 

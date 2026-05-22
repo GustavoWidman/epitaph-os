@@ -1,13 +1,14 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/aarch64_exception.S"));
-#[cfg(all(not(test), feature = "gdbstub-breakpoint-test"))]
-core::arch::global_asm!(include_str!("../../asm/aarch64_gdbstub_breakpoint_test.S"));
+#[cfg(all(not(test), feature = "gdbstub-exception-test"))]
+core::arch::global_asm!(include_str!("../../asm/aarch64_gdbstub_exception_test.S"));
 
 use core::arch::asm;
 
 use crate::arch::contract::exception as contract;
 use crate::exception::{ExceptionContext, ExceptionKind, ExceptionSink, SerialExceptionSink};
 
+const UNKNOWN_REASON_EXCEPTION_CLASS: u8 = 0b000000;
 const BREAKPOINT_EXCEPTION_CLASS: u8 = 0b111100;
 const INSTRUCTION_ABORT_LOWER_EL_EXCEPTION_CLASS: u8 = 0b100000;
 const INSTRUCTION_ABORT_CURRENT_EL_EXCEPTION_CLASS: u8 = 0b100001;
@@ -18,8 +19,8 @@ pub struct Exceptions;
 
 unsafe extern "C" {
     fn aarch64_exception_vectors();
-    #[cfg(feature = "gdbstub-breakpoint-test")]
-    fn gdbstub_breakpoint_test_loop() -> !;
+    #[cfg(feature = "gdbstub-exception-test")]
+    fn gdbstub_exception_test_loop() -> !;
 }
 
 impl Exceptions {
@@ -48,6 +49,7 @@ impl contract::Exceptions for Exceptions {
 
     fn classify(self, exception_class: Self::Code) -> ExceptionKind {
         match exception_class {
+            UNKNOWN_REASON_EXCEPTION_CLASS => ExceptionKind::UndefinedInstruction,
             BREAKPOINT_EXCEPTION_CLASS => ExceptionKind::Breakpoint,
             INSTRUCTION_ABORT_LOWER_EL_EXCEPTION_CLASS
             | INSTRUCTION_ABORT_CURRENT_EL_EXCEPTION_CLASS
@@ -58,9 +60,9 @@ impl contract::Exceptions for Exceptions {
     }
 }
 
-#[cfg(feature = "gdbstub-breakpoint-test")]
-pub(crate) fn run_breakpoint_test_loop() -> ! {
-    unsafe { gdbstub_breakpoint_test_loop() }
+#[cfg(feature = "gdbstub-exception-test")]
+pub(crate) fn run_exception_test_loop() -> ! {
+    unsafe { gdbstub_exception_test_loop() }
 }
 
 #[unsafe(no_mangle)]

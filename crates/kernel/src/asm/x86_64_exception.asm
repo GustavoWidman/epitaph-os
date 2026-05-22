@@ -1,9 +1,6 @@
-.extern breakpoint_entry
+.extern x86_64_exception_entry
 
-.text
-.code64
-.global breakpoint_stub
-breakpoint_stub:
+.macro push_registers
     push rax
     push rcx
     push rdx
@@ -19,11 +16,9 @@ breakpoint_stub:
     push r13
     push r14
     push r15
-    mov rdi, rsp
-    lea rsi, [rsp + 15 * 8]
-    sub rsp, 8
-    call breakpoint_entry
-    add rsp, 8
+.endm
+
+.macro pop_registers
     pop r15
     pop r14
     pop r13
@@ -39,5 +34,23 @@ breakpoint_stub:
     pop rdx
     pop rcx
     pop rax
-    iretq
+.endm
 
+.macro exception_stub name, vector
+    .text
+    .code64
+    .global \name
+\name:
+    push_registers
+    mov edi, \vector
+    mov rsi, rsp
+    lea rdx, [rsp + 15 * 8]
+    sub rsp, 8
+    call x86_64_exception_entry
+    add rsp, 8
+    pop_registers
+    iretq
+.endm
+
+exception_stub exception_stub_breakpoint, 3
+exception_stub exception_stub_invalid_opcode, 6

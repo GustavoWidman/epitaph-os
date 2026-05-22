@@ -49,7 +49,7 @@ pub extern "C" fn arch_entry(boot_info: *const BootInfo) -> ! {
     <Arch as contract::boot::BootEntry>::arch_entry(boot_info)
 }
 
-#[cfg(feature = "gdbstub-breakpoint-test")]
-pub(crate) fn run_gdbstub_breakpoint_test() -> ! {
-    exception::run_breakpoint_test_loop()
+#[cfg(feature = "gdbstub-exception-test")]
+pub(crate) fn run_gdbstub_exception_test() -> ! {
+    exception::run_exception_test_loop()
 }
