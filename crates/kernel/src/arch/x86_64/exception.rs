@@ -1,6 +1,6 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_exception.asm"));
-#[cfg(all(not(test), feature = "gdbstub-exception-test"))]
+#[cfg(all(not(test), feature = "probe"))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_exception_test.asm"));
 
 use crate::arch::contract::exception as contract;
@@ -37,7 +37,7 @@ unsafe extern "C" {
     fn exception_stub_breakpoint();
     fn exception_stub_invalid_opcode();
     fn exception_stub_page_fault();
-    #[cfg(feature = "gdbstub-exception-test")]
+    #[cfg(feature = "probe")]
     fn gdbstub_exception_test_loop() -> !;
 }
 
@@ -89,8 +89,8 @@ impl contract::Exceptions for Exceptions {
     }
 }
 
-#[cfg(feature = "gdbstub-exception-test")]
-pub(crate) fn run_exception_test_loop() -> ! {
+#[cfg(feature = "probe")]
+pub(crate) fn run_probe_loop() -> ! {
     unsafe { gdbstub_exception_test_loop() }
 }
 

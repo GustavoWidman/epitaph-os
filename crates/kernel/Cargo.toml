@@ -10,7 +10,10 @@ name = "kernel"
 path = "src/main.rs"
 
 [features]
-gdbstub-exception-test = []
+# Enables kernel-only smoke coverage used by xtask memory/mmu tests.
+ktest = []
+# Enables architecture exception probe entrypoints used by xtask exception tests.
+probe = []
 
 [dependencies]
 epitaph-boot.workspace = true

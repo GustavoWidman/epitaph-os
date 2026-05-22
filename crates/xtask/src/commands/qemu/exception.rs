@@ -25,7 +25,7 @@ pub(crate) const CASES: &[ExceptionCase] = &[
 
 pub(super) fn test_exception_case(case: ExceptionCase) -> Result<(), String> {
     let image_path = case.image_path();
-    image_with_features(case.target, image_path.clone(), &["gdbstub-exception-test"])?;
+    image_with_features(case.target, image_path.clone(), &["probe"])?;
     test_qemu_gdbstub_exception(case, &image_path)
 }
 

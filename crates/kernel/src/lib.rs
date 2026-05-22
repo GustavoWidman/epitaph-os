@@ -22,12 +22,12 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     report_boot_info(boot_info);
 
-    #[cfg(feature = "gdbstub-exception-test")]
+    #[cfg(feature = "probe")]
     {
-        arch::run_gdbstub_exception_test();
+        arch::run_probe();
     }
 
-    #[cfg(not(feature = "gdbstub-exception-test"))]
+    #[cfg(not(feature = "probe"))]
     arch::Arch::cpu().halt()
 }
 

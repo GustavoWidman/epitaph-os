@@ -1,6 +1,6 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/aarch64_exception.S"));
-#[cfg(all(not(test), feature = "gdbstub-exception-test"))]
+#[cfg(all(not(test), feature = "probe"))]
 core::arch::global_asm!(include_str!("../../asm/aarch64_gdbstub_exception_test.S"));
 
 use core::arch::asm;
@@ -49,7 +49,7 @@ impl Aarch64ExceptionMetadata {
 
 unsafe extern "C" {
     fn aarch64_exception_vectors();
-    #[cfg(feature = "gdbstub-exception-test")]
+    #[cfg(feature = "probe")]
     fn gdbstub_exception_test_loop() -> !;
 }
 
@@ -90,8 +90,8 @@ impl contract::Exceptions for Exceptions {
     }
 }
 
-#[cfg(feature = "gdbstub-exception-test")]
-pub(crate) fn run_exception_test_loop() -> ! {
+#[cfg(feature = "probe")]
+pub(crate) fn run_probe_loop() -> ! {
     unsafe { gdbstub_exception_test_loop() }
 }
 
