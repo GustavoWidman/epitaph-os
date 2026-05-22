@@ -6,6 +6,7 @@ mod boot;
 mod cpu;
 mod exception;
 mod idt;
+mod mmu;
 mod serial;
 
 pub struct Arch;
@@ -24,12 +25,17 @@ impl Arch {
     pub fn exceptions() -> exception::Exceptions {
         <Self as contract::Arch>::exceptions()
     }
+
+    pub fn mmu() -> mmu::Mmu {
+        <Self as contract::Arch>::mmu()
+    }
 }
 
 impl contract::Arch for Arch {
     type Cpu = cpu::Cpu;
     type Serial = serial::SerialPort;
     type Exceptions = exception::Exceptions;
+    type Mmu = mmu::Mmu;
 
     fn cpu() -> Self::Cpu {
         cpu::Cpu
@@ -41,6 +47,10 @@ impl contract::Arch for Arch {
 
     fn exceptions() -> Self::Exceptions {
         exception::Exceptions
+    }
+
+    fn mmu() -> Self::Mmu {
+        mmu::Mmu
     }
 }
 
