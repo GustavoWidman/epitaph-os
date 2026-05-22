@@ -3,7 +3,7 @@ core::arch::global_asm!(include_str!("../../asm/x86_64_exception.asm"));
 #[cfg(all(not(test), feature = "probe"))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_exception_test.asm"));
 
-use crate::arch::contract::exception as contract;
+use crate::arch::{contract::exception as contract, Arch};
 use crate::exception::{
     write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
 };
@@ -24,10 +24,10 @@ struct X86ExceptionMetadata {
 
 impl RawExceptionMetadata for X86ExceptionMetadata {
     fn write_raw(&self) {
-        crate::arch::Arch::serial().write_str(" x86_vector=0x");
+        crate::arch::CurrentArch::serial().write_str(" x86_vector=0x");
         write_u64_hex(u64::from(self.vector), 2);
         if let Some(error_code) = self.error_code {
-            crate::arch::Arch::serial().write_str(" x86_error_code=0x");
+            crate::arch::CurrentArch::serial().write_str(" x86_error_code=0x");
             write_u64_hex(error_code, 16);
         }
     }

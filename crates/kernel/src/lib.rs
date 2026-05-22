@@ -9,21 +9,24 @@ pub mod test;
 
 use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
 
-use crate::memory::{
-    physical::{InitError, PhysicalAddress},
-    pmm::{self, GlobalInitError},
+use crate::{
+    arch::Arch,
+    memory::{
+        physical::{InitError, PhysicalAddress},
+        pmm::{self, GlobalInitError},
+    },
 };
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
-    arch::Arch::serial().write_str("Epitaph kernel entered\r\n");
-    arch::Arch::exceptions().install();
+    arch::CurrentArch::serial().write_str("Epitaph kernel entered\r\n");
+    arch::CurrentArch::exceptions().install();
 
     report_boot_info(boot_info);
 
     let boot_info = match checked_boot_info(boot_info) {
         Some(boot_info) => boot_info,
-        None => arch::Arch::cpu().halt(),
+        None => arch::CurrentArch::cpu().halt(),
     };
 
     finish_boot(boot_info)
@@ -46,7 +49,7 @@ fn finish_boot(_boot_info: &BootInfo) -> ! {
 
 #[cfg(all(not(feature = "ktest"), not(feature = "probe")))]
 fn finish_boot(_boot_info: &BootInfo) -> ! {
-    arch::Arch::cpu().halt()
+    arch::CurrentArch::cpu().halt()
 }
 
 fn report_boot_info(boot_info: *const BootInfo) {
@@ -56,10 +59,10 @@ fn report_boot_info(boot_info: *const BootInfo) {
             report_physical_memory(boot_info);
             report_mmu();
         } else {
-            arch::Arch::serial().write_str("Epitaph boot info version mismatch\r\n");
+            arch::CurrentArch::serial().write_str("Epitaph boot info version mismatch\r\n");
         }
     } else {
-        arch::Arch::serial().write_str("Epitaph boot info pointer null\r\n");
+        arch::CurrentArch::serial().write_str("Epitaph boot info pointer null\r\n");
     }
 }
 
@@ -80,23 +83,24 @@ fn report_memory_map(boot_info: &BootInfo) {
                         }
                     }
                     Err(_) => {
-                        arch::Arch::serial().write_str("Epitaph boot info memory map invalid\r\n");
+                        arch::CurrentArch::serial()
+                            .write_str("Epitaph boot info memory map invalid\r\n");
                         return;
                     }
                 }
             }
 
-            arch::Arch::serial().write_str("Epitaph boot info mmap_descs=");
+            arch::CurrentArch::serial().write_str("Epitaph boot info mmap_descs=");
             write_usize(descriptor_count);
-            arch::Arch::serial().write_str(" usable=");
+            arch::CurrentArch::serial().write_str(" usable=");
             write_usize(usable);
-            arch::Arch::serial().write_str(" reserved=");
+            arch::CurrentArch::serial().write_str(" reserved=");
             write_usize(reserved);
-            arch::Arch::serial().write_str(" bytes=");
+            arch::CurrentArch::serial().write_str(" bytes=");
             write_usize(boot_info.memory_map_len);
-            arch::Arch::serial().write_str("\r\n");
+            arch::CurrentArch::serial().write_str("\r\n");
         }
-        Err(_) => arch::Arch::serial().write_str("Epitaph boot info memory map invalid\r\n"),
+        Err(_) => arch::CurrentArch::serial().write_str("Epitaph boot info memory map invalid\r\n"),
     }
 }
 
@@ -106,7 +110,8 @@ fn report_physical_memory(boot_info: &BootInfo) {
         Err(GlobalInitError::AlreadyInitialized) => match pmm::global() {
             Some(physical_memory) => physical_memory,
             None => {
-                arch::Arch::serial().write_str("Epitaph pmm init=err kind=not-initialized\r\n");
+                arch::CurrentArch::serial()
+                    .write_str("Epitaph pmm init=err kind=not-initialized\r\n");
                 return;
             }
         },
@@ -124,47 +129,47 @@ fn report_physical_memory(boot_info: &BootInfo) {
         }
     };
 
-    arch::Arch::serial().write_str("Epitaph pmm ranges=");
+    arch::CurrentArch::serial().write_str("Epitaph pmm ranges=");
     write_usize(physical_memory.range_count());
-    arch::Arch::serial().write_str(" pages=");
+    arch::CurrentArch::serial().write_str(" pages=");
     write_usize(pages);
-    arch::Arch::serial().write_str("\r\n");
+    arch::CurrentArch::serial().write_str("\r\n");
 }
 
 fn report_mmu() {
-    let state = arch::Arch::mmu().translation_state();
+    let state = arch::CurrentArch::mmu().translation_state();
 
-    arch::Arch::serial().write_str("Epitaph mmu enabled=");
+    arch::CurrentArch::serial().write_str("Epitaph mmu enabled=");
     write_bool(state.enabled);
-    arch::Arch::serial().write_str(" root=");
+    arch::CurrentArch::serial().write_str(" root=");
     match state.root_table {
         Some(root_table) => write_physical_address(root_table.address()),
-        None => arch::Arch::serial().write_str("none"),
+        None => arch::CurrentArch::serial().write_str("none"),
     }
-    arch::Arch::serial().write_str("\r\n");
+    arch::CurrentArch::serial().write_str("\r\n");
 }
 
 fn write_pmm_global_init_error(err: GlobalInitError) {
-    arch::Arch::serial().write_str("Epitaph pmm init=err kind=");
+    arch::CurrentArch::serial().write_str("Epitaph pmm init=err kind=");
     let label = match err {
         GlobalInitError::AlreadyInitialized => "already-initialized",
         GlobalInitError::InvalidMemoryMap => "invalid-memory-map",
         GlobalInitError::AddressOverflow => "address-overflow",
         GlobalInitError::TooManyRanges => "too-many-ranges",
     };
-    arch::Arch::serial().write_str(label);
-    arch::Arch::serial().write_str("\r\n");
+    arch::CurrentArch::serial().write_str(label);
+    arch::CurrentArch::serial().write_str("\r\n");
 }
 
 fn write_pmm_init_error(err: InitError) {
-    arch::Arch::serial().write_str("Epitaph pmm init=err kind=");
+    arch::CurrentArch::serial().write_str("Epitaph pmm init=err kind=");
     let label = match err {
         InitError::InvalidMemoryMap => "invalid-memory-map",
         InitError::AddressOverflow => "address-overflow",
         InitError::TooManyRanges => "too-many-ranges",
     };
-    arch::Arch::serial().write_str(label);
-    arch::Arch::serial().write_str("\r\n");
+    arch::CurrentArch::serial().write_str(label);
+    arch::CurrentArch::serial().write_str("\r\n");
 }
 
 fn write_usize(value: usize) {
@@ -172,17 +177,17 @@ fn write_usize(value: usize) {
 }
 
 fn write_bool(value: bool) {
-    arch::Arch::serial().write_str(if value { "true" } else { "false" });
+    arch::CurrentArch::serial().write_str(if value { "true" } else { "false" });
 }
 
 fn write_physical_address(address: PhysicalAddress) {
-    arch::Arch::serial().write_str("0x");
+    arch::CurrentArch::serial().write_str("0x");
     crate::exception::write_u64_hex(address.as_u64(), 16);
 }
 
 fn write_u64(mut value: u64) {
     if value == 0 {
-        arch::Arch::serial().write_byte(b'0');
+        arch::CurrentArch::serial().write_byte(b'0');
         return;
     }
 
@@ -197,6 +202,6 @@ fn write_u64(mut value: u64) {
 
     while len != 0 {
         len -= 1;
-        arch::Arch::serial().write_byte(buffer[len]);
+        arch::CurrentArch::serial().write_byte(buffer[len]);
     }
 }

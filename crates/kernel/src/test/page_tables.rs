@@ -1,5 +1,5 @@
 use crate::{
-    arch::contract::mmu::TranslationState,
+    arch::{contract::mmu::TranslationState, Arch},
     memory::page_table::{PageTableOwnership, PageTableOwnershipKind},
     test::{write_event, KernelTest, TestStatus},
 };
@@ -13,7 +13,7 @@ impl KernelTest for PageTablesTest {
     }
 
     fn run(&self, boot_info: &BootInfo) -> TestStatus {
-        let translation_state = crate::arch::Arch::mmu().translation_state();
+        let translation_state = crate::arch::CurrentArch::mmu().translation_state();
         let ownership = PageTableOwnership::from_boot_info(boot_info, translation_state);
 
         if self.refuses_mutation(ownership, translation_state) {
@@ -37,15 +37,15 @@ impl PageTablesTest {
     }
 
     fn write_refused_marker(&self, ownership: PageTableOwnership) {
-        crate::arch::Arch::serial().write_str("Epitaph page tables ownership=");
+        crate::arch::CurrentArch::serial().write_str("Epitaph page tables ownership=");
         self.write_kind(ownership.kind());
-        crate::arch::Arch::serial().write_str(" mutate=refused\r\n");
+        crate::arch::CurrentArch::serial().write_str(" mutate=refused\r\n");
     }
 
     fn write_error_marker(&self, ownership: PageTableOwnership) {
-        crate::arch::Arch::serial().write_str("Epitaph page tables ownership=");
+        crate::arch::CurrentArch::serial().write_str("Epitaph page tables ownership=");
         self.write_kind(ownership.kind());
-        crate::arch::Arch::serial().write_str(" mutate=err\r\n");
+        crate::arch::CurrentArch::serial().write_str(" mutate=err\r\n");
     }
 
     fn write_kind(&self, kind: PageTableOwnershipKind) {
@@ -54,6 +54,6 @@ impl PageTablesTest {
             PageTableOwnershipKind::FirmwareActiveReserved => "firmware-reserved",
             PageTableOwnershipKind::LoaderBuiltKernelOwned => "kernel-owned",
         };
-        crate::arch::Arch::serial().write_str(label);
+        crate::arch::CurrentArch::serial().write_str(label);
     }
 }

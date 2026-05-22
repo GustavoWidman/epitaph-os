@@ -5,10 +5,10 @@
 use core::panic::PanicInfo;
 
 #[cfg(not(test))]
-use kernel as _;
+use kernel::{self as _, arch::Arch};
 
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    kernel::arch::Arch::cpu().halt()
+    kernel::arch::CurrentArch::cpu().halt()
 }

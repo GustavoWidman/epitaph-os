@@ -4,6 +4,7 @@ mod pmm;
 mod vm_tables;
 
 use self::{mmu::MmuTest, page_tables::PageTablesTest, pmm::PmmTest, vm_tables::VmTablesTest};
+use crate::arch::Arch;
 use epitaph_boot::BootInfo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,21 +60,21 @@ pub(crate) fn run(boot_info: &BootInfo) -> ! {
     write_event("catalog", "begin");
     let status = KernelTestCatalog::new(&TESTS).run(boot_info);
     write_result("catalog", status);
-    crate::arch::Arch::cpu().halt()
+    crate::arch::CurrentArch::cpu().halt()
 }
 
 pub(crate) fn write_event(name: &str, stage: &str) {
-    crate::arch::Arch::serial().write_str("Epitaph ktest name=");
-    crate::arch::Arch::serial().write_str(name);
-    crate::arch::Arch::serial().write_str(" stage=");
-    crate::arch::Arch::serial().write_str(stage);
-    crate::arch::Arch::serial().write_str("\r\n");
+    crate::arch::CurrentArch::serial().write_str("Epitaph ktest name=");
+    crate::arch::CurrentArch::serial().write_str(name);
+    crate::arch::CurrentArch::serial().write_str(" stage=");
+    crate::arch::CurrentArch::serial().write_str(stage);
+    crate::arch::CurrentArch::serial().write_str("\r\n");
 }
 
 fn write_result(name: &str, status: TestStatus) {
-    crate::arch::Arch::serial().write_str("Epitaph ktest name=");
-    crate::arch::Arch::serial().write_str(name);
-    crate::arch::Arch::serial().write_str(" result=");
-    crate::arch::Arch::serial().write_str(status.as_str());
-    crate::arch::Arch::serial().write_str("\r\n");
+    crate::arch::CurrentArch::serial().write_str("Epitaph ktest name=");
+    crate::arch::CurrentArch::serial().write_str(name);
+    crate::arch::CurrentArch::serial().write_str(" result=");
+    crate::arch::CurrentArch::serial().write_str(status.as_str());
+    crate::arch::CurrentArch::serial().write_str("\r\n");
 }

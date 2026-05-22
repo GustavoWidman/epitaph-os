@@ -1,5 +1,5 @@
 use crate::{
-    arch::contract::mmu::TranslationState,
+    arch::{contract::mmu::TranslationState, Arch},
     test::{write_event, KernelTest, TestStatus},
 };
 
@@ -11,13 +11,13 @@ impl KernelTest for MmuTest {
     }
 
     fn run(&self, _boot_info: &epitaph_boot::BootInfo) -> TestStatus {
-        let state = crate::arch::Arch::mmu().translation_state();
+        let state = crate::arch::CurrentArch::mmu().translation_state();
         if self.has_active_translation(state) {
             write_event(self.name(), "marker");
-            crate::arch::Arch::serial().write_str("Epitaph mmu smoke introspect=ok\r\n");
+            crate::arch::CurrentArch::serial().write_str("Epitaph mmu smoke introspect=ok\r\n");
             TestStatus::Passed
         } else {
-            crate::arch::Arch::serial().write_str("Epitaph mmu smoke introspect=err\r\n");
+            crate::arch::CurrentArch::serial().write_str("Epitaph mmu smoke introspect=err\r\n");
             TestStatus::Failed
         }
     }

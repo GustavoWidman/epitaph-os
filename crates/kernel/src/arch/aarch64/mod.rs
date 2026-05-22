@@ -8,54 +8,47 @@ mod exception;
 mod mmu;
 mod serial;
 
-pub struct Arch;
+pub struct Aarch64;
 
-const _: () = contract::assert_arch::<Arch>();
+const _: () = contract::assert_arch::<Aarch64>();
 
-impl Arch {
-    pub fn cpu() -> cpu::Cpu {
-        <Self as contract::Arch>::cpu()
-    }
-
-    pub fn serial() -> &'static serial::SerialPort {
-        <Self as contract::Arch>::serial()
-    }
-
-    pub fn exceptions() -> exception::Exceptions {
-        <Self as contract::Arch>::exceptions()
-    }
-
-    pub fn mmu() -> mmu::Mmu {
-        <Self as contract::Arch>::mmu()
-    }
-}
-
-impl contract::Arch for Arch {
+impl contract::HasCpu for Aarch64 {
     type Cpu = cpu::Cpu;
-    type Serial = serial::SerialPort;
-    type Exceptions = exception::Exceptions;
-    type Mmu = mmu::Mmu;
 
     fn cpu() -> Self::Cpu {
         cpu::Cpu
     }
+}
+
+impl contract::HasSerial for Aarch64 {
+    type Serial = serial::SerialPort;
 
     fn serial() -> &'static Self::Serial {
         serial::serial()
     }
+}
+
+impl contract::HasExceptions for Aarch64 {
+    type Exceptions = exception::Exceptions;
 
     fn exceptions() -> Self::Exceptions {
         exception::Exceptions
     }
+}
+
+impl contract::HasMmu for Aarch64 {
+    type Mmu = mmu::Mmu;
 
     fn mmu() -> Self::Mmu {
         mmu::Mmu
     }
 }
 
+impl contract::Arch for Aarch64 {}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_entry(boot_info: *const BootInfo) -> ! {
-    <Arch as contract::boot::BootEntry>::arch_entry(boot_info)
+    <Aarch64 as contract::boot::BootEntry>::arch_entry(boot_info)
 }
 
 #[cfg(feature = "probe")]

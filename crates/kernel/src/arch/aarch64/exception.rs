@@ -5,7 +5,7 @@ core::arch::global_asm!(include_str!("../../asm/aarch64_gdbstub_exception_test.S
 
 use core::arch::asm;
 
-use crate::arch::contract::exception as contract;
+use crate::arch::{contract::exception as contract, Arch};
 use crate::exception::{
     write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
 };
@@ -28,11 +28,11 @@ struct Aarch64ExceptionMetadata {
 
 impl RawExceptionMetadata for Aarch64ExceptionMetadata {
     fn write_raw(&self) {
-        crate::arch::Arch::serial().write_str(" aarch64_esr_el1=0x");
+        crate::arch::CurrentArch::serial().write_str(" aarch64_esr_el1=0x");
         write_u64_hex(self.esr_el1, 16);
-        crate::arch::Arch::serial().write_str(" aarch64_ec=0x");
+        crate::arch::CurrentArch::serial().write_str(" aarch64_ec=0x");
         write_u64_hex(u64::from(self.exception_class()), 2);
-        crate::arch::Arch::serial().write_str(" aarch64_iss=0x");
+        crate::arch::CurrentArch::serial().write_str(" aarch64_iss=0x");
         write_u64_hex(self.iss(), 7);
     }
 }

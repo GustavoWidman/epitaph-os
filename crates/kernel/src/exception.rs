@@ -1,4 +1,4 @@
-use crate::arch::Arch;
+use crate::arch::{Arch, CurrentArch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExceptionKind {
@@ -64,19 +64,19 @@ impl SerialExceptionSink {
         context: &ExceptionContext,
         metadata: &impl RawExceptionMetadata,
     ) -> ! {
-        Arch::serial().write_str("Epitaph exception kind=");
-        Arch::serial().write_str(context.kind.as_str());
+        CurrentArch::serial().write_str("Epitaph exception kind=");
+        CurrentArch::serial().write_str(context.kind.as_str());
         if let Some(address) = context.faulting_address {
-            Arch::serial().write_str(" fault_addr=");
+            CurrentArch::serial().write_str(" fault_addr=");
             write_usize_hex(address);
         }
         if let Some(address) = context.instruction_pointer {
-            Arch::serial().write_str(" ip=");
+            CurrentArch::serial().write_str(" ip=");
             write_usize_hex(address);
         }
         metadata.write_raw();
-        Arch::serial().write_str("\r\n");
-        Arch::cpu().halt()
+        CurrentArch::serial().write_str("\r\n");
+        CurrentArch::cpu().halt()
     }
 }
 
@@ -93,14 +93,14 @@ impl ExceptionSink for SerialExceptionSink {
 }
 
 pub(crate) fn write_usize_hex(value: usize) {
-    Arch::serial().write_str("0x");
+    CurrentArch::serial().write_str("0x");
     write_u64_hex(value as u64, 16);
 }
 
 pub(crate) fn write_u64_hex(value: u64, digits: usize) {
     for index in (0..digits).rev() {
         let digit = ((value >> (index * 4)) & 0xf) as u8;
-        Arch::serial().write_byte(match digit {
+        CurrentArch::serial().write_byte(match digit {
             0..=9 => b'0' + digit,
             _ => b'a' + (digit - 10),
         });

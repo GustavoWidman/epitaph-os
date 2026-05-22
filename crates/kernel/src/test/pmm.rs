@@ -1,4 +1,5 @@
 use crate::{
+    arch::Arch,
     memory::{
         physical::{AllocateError, PhysicalAddress},
         pmm,
@@ -16,7 +17,7 @@ impl KernelTest for PmmTest {
 
     fn run(&self, _boot_info: &BootInfo) -> TestStatus {
         let Some(physical_memory) = crate::memory::pmm::global() else {
-            crate::arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+            crate::arch::CurrentArch::serial().write_str("Epitaph pmm smoke free=err\r\n");
             return TestStatus::Failed;
         };
 
@@ -38,7 +39,7 @@ impl KernelTest for PmmTest {
         };
 
         if !self.free_all(physical_memory, &[second, first]) {
-            crate::arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+            crate::arch::CurrentArch::serial().write_str("Epitaph pmm smoke free=err\r\n");
             return TestStatus::Failed;
         }
 
@@ -57,10 +58,10 @@ impl KernelTest for PmmTest {
 
         if order_ok && cleanup_ok {
             write_event(self.name(), "marker");
-            crate::arch::Arch::serial().write_str("Epitaph pmm smoke free=ok\r\n");
+            crate::arch::CurrentArch::serial().write_str("Epitaph pmm smoke free=ok\r\n");
             TestStatus::Passed
         } else {
-            crate::arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+            crate::arch::CurrentArch::serial().write_str("Epitaph pmm smoke free=err\r\n");
             TestStatus::Failed
         }
     }
@@ -71,7 +72,7 @@ impl PmmTest {
         match physical_memory.allocate_one() {
             Ok(Some(page)) => Some(page),
             Ok(None) => {
-                crate::arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+                crate::arch::CurrentArch::serial().write_str("Epitaph pmm smoke free=err\r\n");
                 None
             }
             Err(err) => {
@@ -87,7 +88,7 @@ impl PmmTest {
         pages: &[PhysicalAddress],
     ) -> TestStatus {
         let _ = self.free_all(physical_memory, pages);
-        crate::arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+        crate::arch::CurrentArch::serial().write_str("Epitaph pmm smoke free=err\r\n");
         TestStatus::Failed
     }
 
@@ -100,11 +101,11 @@ impl PmmTest {
     }
 
     fn write_allocate_error(&self, err: AllocateError) {
-        crate::arch::Arch::serial().write_str("Epitaph pmm alloc=err kind=");
+        crate::arch::CurrentArch::serial().write_str("Epitaph pmm alloc=err kind=");
         let label = match err {
             AllocateError::TrackingCapacityExceeded => "tracking-capacity-exceeded",
         };
-        crate::arch::Arch::serial().write_str(label);
-        crate::arch::Arch::serial().write_str("\r\n");
+        crate::arch::CurrentArch::serial().write_str(label);
+        crate::arch::CurrentArch::serial().write_str("\r\n");
     }
 }

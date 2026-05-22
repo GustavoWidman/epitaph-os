@@ -7,13 +7,14 @@ pub mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::arch_entry;
+pub use contract::Arch;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::arch_entry;
 
 #[cfg(target_arch = "aarch64")]
-pub type Arch = aarch64::Arch;
+pub type CurrentArch = aarch64::Aarch64;
 #[cfg(target_arch = "x86_64")]
-pub type Arch = x86_64::Arch;
+pub type CurrentArch = x86_64::X86_64;
 
 #[cfg(all(target_arch = "aarch64", feature = "probe"))]
 pub(crate) fn run_probe() -> ! {
