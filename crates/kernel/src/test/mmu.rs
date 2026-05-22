@@ -1,6 +1,5 @@
 use crate::{
     arch::contract::mmu::TranslationState,
-    memory::physical::PAGE_SIZE,
     test::{write_event, KernelTest, TestStatus},
 };
 
@@ -26,13 +25,6 @@ impl KernelTest for MmuTest {
 
 impl MmuTest {
     fn has_active_translation(&self, state: TranslationState) -> bool {
-        match state.root_table {
-            Some(root_table) => {
-                state.enabled
-                    && root_table.as_u64() != 0
-                    && root_table.as_u64() % PAGE_SIZE as u64 == 0
-            }
-            None => false,
-        }
+        state.has_active_root()
     }
 }

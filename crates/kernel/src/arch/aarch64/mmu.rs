@@ -20,10 +20,7 @@ impl mmu::Mmu for Mmu {
         let enabled = sctlr_el1 & SCTLR_EL1_M_BIT != 0;
         let root_table = enabled.then(|| PhysicalAddress::new(mask_ttbr0_el1(read_ttbr0_el1())));
 
-        TranslationState {
-            enabled,
-            root_table,
-        }
+        TranslationState::with_root_table(enabled, root_table)
     }
 }
 

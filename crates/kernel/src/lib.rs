@@ -128,7 +128,7 @@ fn report_mmu() {
     write_bool(state.enabled);
     arch::Arch::serial().write_str(" root=");
     match state.root_table {
-        Some(root_table) => write_physical_address(root_table),
+        Some(root_table) => write_physical_address(root_table.address()),
         None => arch::Arch::serial().write_str("none"),
     }
     arch::Arch::serial().write_str("\r\n");
