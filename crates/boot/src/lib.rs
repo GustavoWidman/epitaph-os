@@ -1,6 +1,7 @@
 #![no_std]
 
 pub const BOOT_INFO_VERSION: u32 = 1;
+pub const UEFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
 pub const UEFI_MEMORY_TYPE_CONVENTIONAL: u32 = 7;
 
 #[repr(C)]

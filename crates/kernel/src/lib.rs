@@ -2,12 +2,11 @@
 
 pub mod arch;
 pub mod exception;
+pub mod memory;
 
-use core::mem;
+use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
 
-use epitaph_boot::{
-    BootInfo, EfiMemoryDescriptor, BOOT_INFO_VERSION, UEFI_MEMORY_TYPE_CONVENTIONAL,
-};
+use crate::memory::physical::{InitError, PhysicalPageAllocator};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
@@ -29,6 +28,7 @@ fn report_boot_info(boot_info: *const BootInfo) {
     if let Some(boot_info) = unsafe { boot_info.as_ref() } {
         if boot_info.version == BOOT_INFO_VERSION {
             report_memory_map(boot_info);
+            report_physical_memory(boot_info);
         } else {
             arch::Arch::serial().write_str("Epitaph boot info version mismatch\r\n");
         }
@@ -38,45 +38,76 @@ fn report_boot_info(boot_info: *const BootInfo) {
 }
 
 fn report_memory_map(boot_info: &BootInfo) {
-    if boot_info.memory_map_ptr == 0
-        || boot_info.memory_map_desc_size < mem::size_of::<EfiMemoryDescriptor>()
-        || !boot_info
-            .memory_map_len
-            .is_multiple_of(boot_info.memory_map_desc_size)
-    {
-        arch::Arch::serial().write_str("Epitaph boot info memory map invalid\r\n");
-        return;
-    }
+    match memory::physical::BootMemoryMap::from_boot_info(boot_info) {
+        Ok(memory_map) => {
+            let descriptor_count = memory_map.descriptor_count();
+            let mut usable = 0usize;
+            let mut reserved = 0usize;
 
-    let descriptor_count = boot_info.memory_map_len / boot_info.memory_map_desc_size;
-    let mut usable = 0usize;
-    let mut reserved = 0usize;
+            for descriptor in memory_map.descriptors() {
+                match descriptor {
+                    Ok(descriptor) => {
+                        if descriptor.memory_type == epitaph_boot::UEFI_MEMORY_TYPE_CONVENTIONAL {
+                            usable += 1;
+                        } else {
+                            reserved += 1;
+                        }
+                    }
+                    Err(_) => {
+                        arch::Arch::serial().write_str("Epitaph boot info memory map invalid\r\n");
+                        return;
+                    }
+                }
+            }
 
-    for index in 0..descriptor_count {
-        let Some(offset) = index.checked_mul(boot_info.memory_map_desc_size) else {
-            arch::Arch::serial().write_str("Epitaph boot info memory map invalid\r\n");
-            return;
-        };
-        let descriptor = unsafe {
-            &*((boot_info.memory_map_ptr as *const u8)
-                .add(offset)
-                .cast::<EfiMemoryDescriptor>())
-        };
-        if descriptor.memory_type == UEFI_MEMORY_TYPE_CONVENTIONAL {
-            usable += 1;
-        } else {
-            reserved += 1;
+            arch::Arch::serial().write_str("Epitaph boot info mmap_descs=");
+            write_usize(descriptor_count);
+            arch::Arch::serial().write_str(" usable=");
+            write_usize(usable);
+            arch::Arch::serial().write_str(" reserved=");
+            write_usize(reserved);
+            arch::Arch::serial().write_str(" bytes=");
+            write_usize(boot_info.memory_map_len);
+            arch::Arch::serial().write_str("\r\n");
         }
+        Err(_) => arch::Arch::serial().write_str("Epitaph boot info memory map invalid\r\n"),
     }
+}
 
-    arch::Arch::serial().write_str("Epitaph boot info mmap_descs=");
-    write_usize(descriptor_count);
-    arch::Arch::serial().write_str(" usable=");
-    write_usize(usable);
-    arch::Arch::serial().write_str(" reserved=");
-    write_usize(reserved);
-    arch::Arch::serial().write_str(" bytes=");
-    write_usize(boot_info.memory_map_len);
+fn report_physical_memory(boot_info: &BootInfo) {
+    match PhysicalPageAllocator::from_boot_info(boot_info) {
+        Ok(mut allocator) => {
+            let pages = match allocator.available_pages() {
+                Ok(pages) => pages,
+                Err(err) => {
+                    write_pmm_init_error(err);
+                    return;
+                }
+            };
+
+            arch::Arch::serial().write_str("Epitaph pmm ranges=");
+            write_usize(allocator.range_count());
+            arch::Arch::serial().write_str(" pages=");
+            write_usize(pages);
+            arch::Arch::serial().write_str("\r\n");
+
+            match allocator.allocate_one() {
+                Some(_) => arch::Arch::serial().write_str("Epitaph pmm smoke alloc=ok\r\n"),
+                None => arch::Arch::serial().write_str("Epitaph pmm smoke alloc=err\r\n"),
+            }
+        }
+        Err(err) => write_pmm_init_error(err),
+    }
+}
+
+fn write_pmm_init_error(err: InitError) {
+    arch::Arch::serial().write_str("Epitaph pmm init=err kind=");
+    let label = match err {
+        InitError::InvalidMemoryMap => "invalid-memory-map",
+        InitError::AddressOverflow => "address-overflow",
+        InitError::TooManyRanges => "too-many-ranges",
+    };
+    arch::Arch::serial().write_str(label);
     arch::Arch::serial().write_str("\r\n");
 }
 
