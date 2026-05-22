@@ -8,6 +8,7 @@ pub const PAGE_SIZE: usize = 4096;
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
 const MAX_PAGE_RANGES: usize = 128;
 const MAX_TRACKED_ALLOCATIONS: usize = 256;
+const MAX_EXCLUSION_RANGES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhysicalAddress(u64);
@@ -210,10 +211,7 @@ pub struct PhysicalPageAllocator {
 impl PhysicalPageAllocator {
     pub fn from_boot_info(boot_info: &BootInfo) -> Result<Self, InitError> {
         let memory_map = BootMemoryMap::from_boot_info(boot_info)?;
-        let exclusions = [
-            reserved_range(boot_info.kernel_image_start, boot_info.kernel_image_len)?,
-            reserved_range(boot_info.memory_map_ptr as u64, boot_info.memory_map_len)?,
-        ];
+        let exclusions = exclusion_ranges(boot_info)?;
 
         let mut allocator = Self {
             free_ranges: [PageRange::empty(); MAX_PAGE_RANGES],
@@ -233,7 +231,7 @@ impl PhysicalPageAllocator {
             let Some(range) = conventional_range(descriptor)? else {
                 continue;
             };
-            allocator.push_split_range(range, exclusions)?;
+            allocator.push_split_range(range, &exclusions)?;
         }
 
         allocator.managed_ranges = allocator.free_ranges;
@@ -303,29 +301,27 @@ impl PhysicalPageAllocator {
     fn push_split_range(
         &mut self,
         range: PageRange,
-        exclusions: [PageRange; 2],
+        exclusions: &[PageRange],
     ) -> Result<(), InitError> {
-        let mut pending = [
-            range,
-            PageRange::empty(),
-            PageRange::empty(),
-            PageRange::empty(),
-        ];
+        let mut pending = [PageRange::empty(); MAX_EXCLUSION_RANGES + 1];
         let mut pending_count = 1usize;
+        pending[0] = range;
 
         for exclusion in exclusions {
-            let mut next = [
-                PageRange::empty(),
-                PageRange::empty(),
-                PageRange::empty(),
-                PageRange::empty(),
-            ];
+            if exclusion.is_empty() {
+                continue;
+            }
+
+            let mut next = [PageRange::empty(); MAX_EXCLUSION_RANGES + 1];
             let mut next_count = 0usize;
 
             for current in &pending[..pending_count] {
-                for piece in current.split_excluding(exclusion) {
+                for piece in current.split_excluding(*exclusion) {
                     if piece.is_empty() {
                         continue;
+                    }
+                    if next_count == next.len() {
+                        return Err(InitError::TooManyRanges);
                     }
                     next[next_count] = piece;
                     next_count += 1;
@@ -472,6 +468,77 @@ fn conventional_range(descriptor: EfiMemoryDescriptor) -> Result<Option<PageRang
     Ok(start.map(|start| PageRange::from_aligned_bounds(start, end)))
 }
 
+fn exclusion_ranges(boot_info: &BootInfo) -> Result<[PageRange; MAX_EXCLUSION_RANGES], InitError> {
+    let mut exclusions = [PageRange::empty(); MAX_EXCLUSION_RANGES];
+    let mut count = 0usize;
+
+    push_exclusion_range(
+        &mut exclusions,
+        &mut count,
+        reserved_range(boot_info.kernel_image_start, boot_info.kernel_image_len)?,
+    )?;
+    push_exclusion_range(
+        &mut exclusions,
+        &mut count,
+        reserved_range(boot_info.memory_map_ptr as u64, boot_info.memory_map_len)?,
+    )?;
+
+    if (boot_info.page_table_pages_ptr == 0) != (boot_info.page_table_pages_len == 0) {
+        return Err(InitError::InvalidMemoryMap);
+    }
+
+    if boot_info.page_table_pages_ptr != 0 {
+        if boot_info.page_table_page_size != PAGE_SIZE_U64 {
+            return Err(InitError::InvalidMemoryMap);
+        }
+
+        let bytes = boot_info
+            .page_table_pages_len
+            .checked_mul(mem::size_of::<u64>())
+            .ok_or(InitError::AddressOverflow)?;
+        let end = boot_info
+            .page_table_pages_ptr
+            .checked_add(bytes)
+            .ok_or(InitError::AddressOverflow)?;
+        if end <= boot_info.page_table_pages_ptr {
+            return Err(InitError::InvalidMemoryMap);
+        }
+
+        let page_starts = unsafe {
+            core::slice::from_raw_parts(
+                boot_info.page_table_pages_ptr as *const u64,
+                boot_info.page_table_pages_len,
+            )
+        };
+        for page_start in page_starts {
+            push_exclusion_range(
+                &mut exclusions,
+                &mut count,
+                reserved_range(*page_start, PAGE_SIZE)?,
+            )?;
+        }
+    }
+
+    Ok(exclusions)
+}
+
+fn push_exclusion_range(
+    exclusions: &mut [PageRange; MAX_EXCLUSION_RANGES],
+    count: &mut usize,
+    range: PageRange,
+) -> Result<(), InitError> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    if *count == exclusions.len() {
+        return Err(InitError::TooManyRanges);
+    }
+
+    exclusions[*count] = range;
+    *count += 1;
+    Ok(())
+}
+
 fn reserved_range(start: u64, len: usize) -> Result<PageRange, InitError> {
     if len == 0 {
         return Ok(PageRange::empty());
@@ -614,6 +681,73 @@ mod tests {
 
         assert_eq!(range.start().as_u64(), 0x1000);
         assert_eq!(range.end().as_u64(), 0x3000);
+    }
+
+    #[test]
+    fn excludes_page_table_pages() {
+        let descriptors = [descriptor(UEFI_MEMORY_TYPE_CONVENTIONAL, 0x1000, 8)];
+        let page_table_pages = [0x3000_u64, 0x6000_u64];
+        let mut boot_info =
+            boot_info_for_slice(&descriptors, core::mem::size_of::<EfiMemoryDescriptor>());
+        boot_info.page_table_pages_ptr = page_table_pages.as_ptr() as usize;
+        boot_info.page_table_pages_len = page_table_pages.len();
+        boot_info.page_table_page_size = PAGE_SIZE_U64;
+
+        let allocator = PhysicalPageAllocator::from_boot_info(&boot_info).unwrap();
+
+        assert_eq!(allocator.range_count(), 3);
+        assert_eq!(allocator.available_pages().unwrap(), 6);
+        assert_eq!(allocator.free_ranges[0].start().as_u64(), 0x1000);
+        assert_eq!(allocator.free_ranges[0].end().as_u64(), 0x3000);
+        assert_eq!(allocator.free_ranges[1].start().as_u64(), 0x4000);
+        assert_eq!(allocator.free_ranges[1].end().as_u64(), 0x6000);
+        assert_eq!(allocator.free_ranges[2].start().as_u64(), 0x7000);
+        assert_eq!(allocator.free_ranges[2].end().as_u64(), 0x9000);
+    }
+
+    #[test]
+    fn rejects_page_table_pages_with_wrong_page_size() {
+        let descriptors = [descriptor(UEFI_MEMORY_TYPE_CONVENTIONAL, 0x1000, 4)];
+        let page_table_pages = [0x3000_u64];
+        let mut boot_info =
+            boot_info_for_slice(&descriptors, core::mem::size_of::<EfiMemoryDescriptor>());
+        boot_info.page_table_pages_ptr = page_table_pages.as_ptr() as usize;
+        boot_info.page_table_pages_len = page_table_pages.len();
+        boot_info.page_table_page_size = 0x2000;
+
+        assert_eq!(
+            PhysicalPageAllocator::from_boot_info(&boot_info).unwrap_err(),
+            InitError::InvalidMemoryMap
+        );
+    }
+
+    #[test]
+    fn rejects_page_table_pages_with_missing_pointer() {
+        let descriptors = [descriptor(UEFI_MEMORY_TYPE_CONVENTIONAL, 0x1000, 4)];
+        let mut boot_info =
+            boot_info_for_slice(&descriptors, core::mem::size_of::<EfiMemoryDescriptor>());
+        boot_info.page_table_pages_len = 1;
+        boot_info.page_table_page_size = PAGE_SIZE_U64;
+
+        assert_eq!(
+            PhysicalPageAllocator::from_boot_info(&boot_info).unwrap_err(),
+            InitError::InvalidMemoryMap
+        );
+    }
+
+    #[test]
+    fn rejects_page_table_pages_with_missing_length() {
+        let descriptors = [descriptor(UEFI_MEMORY_TYPE_CONVENTIONAL, 0x1000, 4)];
+        let page_table_pages = [0x3000_u64];
+        let mut boot_info =
+            boot_info_for_slice(&descriptors, core::mem::size_of::<EfiMemoryDescriptor>());
+        boot_info.page_table_pages_ptr = page_table_pages.as_ptr() as usize;
+        boot_info.page_table_page_size = PAGE_SIZE_U64;
+
+        assert_eq!(
+            PhysicalPageAllocator::from_boot_info(&boot_info).unwrap_err(),
+            InitError::InvalidMemoryMap
+        );
     }
 
     #[test]
