@@ -18,6 +18,10 @@ pub(crate) fn test_memory(target: Target) -> Result<(), String> {
     boot::test_memory(target)
 }
 
+pub(crate) fn test_mmu(target: Target) -> Result<(), String> {
+    boot::test_mmu(target)
+}
+
 pub(crate) use exception::ExceptionCase;
 
 pub(crate) fn test_exception(case: ExceptionCase) -> Result<(), String> {

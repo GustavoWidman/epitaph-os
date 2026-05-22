@@ -7,7 +7,9 @@ use crate::platform::Target;
 
 pub(crate) use self::flash::flash;
 pub(crate) use self::image::image;
-pub(crate) use self::qemu::{run_qemu, test_boot, test_exception, test_memory, ExceptionCase};
+pub(crate) use self::qemu::{
+    run_qemu, test_boot, test_exception, test_memory, test_mmu, ExceptionCase,
+};
 
 pub(crate) fn build(target: Target) -> Result<(), String> {
     build::build(target)

@@ -1,4 +1,4 @@
-use crate::commands::{test_boot, test_exception, test_memory, ExceptionCase};
+use crate::commands::{test_boot, test_exception, test_memory, test_mmu, ExceptionCase};
 use crate::platform::Target;
 
 pub(crate) fn run(filters: &[String], list: bool) -> Result<(), String> {
@@ -51,6 +51,14 @@ fn catalog() -> Vec<TestCase> {
         TestCase {
             id: "memory::aarch64",
             run: test_memory_aarch64,
+        },
+        TestCase {
+            id: "mmu::x86_64",
+            run: test_mmu_x86_64,
+        },
+        TestCase {
+            id: "mmu::aarch64",
+            run: test_mmu_aarch64,
         },
         exception_test_case(
             ExceptionCase::BREAKPOINT_X86_64,
@@ -131,6 +139,14 @@ fn test_memory_x86_64() -> Result<(), String> {
 
 fn test_memory_aarch64() -> Result<(), String> {
     test_memory(Target::Aarch64)
+}
+
+fn test_mmu_x86_64() -> Result<(), String> {
+    test_mmu(Target::X86_64)
+}
+
+fn test_mmu_aarch64() -> Result<(), String> {
+    test_mmu(Target::Aarch64)
 }
 
 fn test_exception_breakpoint_x86_64_case() -> Result<(), String> {

@@ -19,6 +19,12 @@ pub(super) fn test_memory(target: Target) -> Result<(), String> {
     test_qemu_image_marker(target, &image_path, memory_marker())
 }
 
+pub(super) fn test_mmu(target: Target) -> Result<(), String> {
+    let image_path = target.image_path();
+    image_with_features(target, image_path.clone(), &[])?;
+    test_qemu_image_marker(target, &image_path, mmu_marker())
+}
+
 fn test_qemu_image_marker(
     target: Target,
     image_path: &Path,
@@ -93,6 +99,10 @@ fn boot_marker() -> &'static str {
 
 fn memory_marker() -> &'static str {
     "Epitaph pmm smoke free=ok"
+}
+
+fn mmu_marker() -> &'static str {
+    "Epitaph mmu smoke introspect=ok"
 }
 
 fn qemu_output_text(stdout: &[u8], stderr: &[u8]) -> String {
