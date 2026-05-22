@@ -1,4 +1,4 @@
-use epitaph_boot::PAGE_TABLE_OWNERSHIP_UNKNOWN;
+use epitaph_boot::{BootInfo, PAGE_TABLE_OWNERSHIP_UNKNOWN};
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -6,11 +6,40 @@ mod aarch64;
 mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
-use self::aarch64 as backend;
+pub(crate) type CurrentArch = aarch64::Aarch64;
 #[cfg(target_arch = "x86_64")]
-use self::x86_64 as backend;
+pub(crate) type CurrentArch = x86_64::X86_64;
 
-pub(crate) struct Arch;
+pub(crate) trait BootImage {
+    fn file_buffer_max_address() -> u64;
+    fn kernel_path() -> &'static uefi::CStr16;
+}
+
+pub(crate) trait PageTableReporting {
+    fn page_table_report() -> PageTableReport;
+}
+
+pub(crate) trait KernelEntry {
+    fn enter_kernel(entry: u64, boot_info: *const BootInfo) -> !;
+}
+
+pub(crate) trait Arch: BootImage + PageTableReporting + KernelEntry {
+    fn file_buffer_max_address() -> u64 {
+        <Self as BootImage>::file_buffer_max_address()
+    }
+
+    fn kernel_path() -> &'static uefi::CStr16 {
+        <Self as BootImage>::kernel_path()
+    }
+
+    fn page_table_report() -> PageTableReport {
+        <Self as PageTableReporting>::page_table_report()
+    }
+
+    fn enter_kernel(entry: u64, boot_info: *const BootInfo) -> ! {
+        <Self as KernelEntry>::enter_kernel(entry, boot_info)
+    }
+}
 
 pub(crate) struct PageTableReport {
     pub root: u64,
@@ -29,27 +58,5 @@ impl PageTableReport {
             page_size: 0,
             ownership: PAGE_TABLE_OWNERSHIP_UNKNOWN,
         }
-    }
-}
-
-pub(crate) trait PageTableReporter {
-    fn report(&self) -> PageTableReport;
-}
-
-impl Arch {
-    pub(crate) fn file_buffer_max_address() -> u64 {
-        backend::file_buffer_max_address()
-    }
-
-    pub(crate) fn kernel_path() -> &'static uefi::CStr16 {
-        backend::kernel_path()
-    }
-
-    pub(crate) fn page_table_report() -> PageTableReport {
-        backend::page_tables().report()
-    }
-
-    pub(crate) fn enter_kernel(&self, entry: u64, boot_info: *const epitaph_boot::BootInfo) -> ! {
-        backend::enter_kernel(entry, boot_info)
     }
 }

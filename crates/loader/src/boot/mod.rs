@@ -8,7 +8,10 @@ use uefi::mem::memory_map::MemoryMap as _;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
 use uefi::Status;
 
-use crate::{arch::Arch, elf::KernelImage};
+use crate::{
+    arch::{Arch, CurrentArch},
+    elf::KernelImage,
+};
 
 const PAGE_SIZE: usize = 4096;
 
@@ -17,7 +20,11 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let mut fs = boot::get_image_file_system(image_handle).map_err(|err| err.status())?;
     let mut root = fs.open_volume().map_err(|err| err.status())?;
     let handle = root
-        .open(Arch::kernel_path(), FileMode::Read, FileAttribute::empty())
+        .open(
+            CurrentArch::kernel_path(),
+            FileMode::Read,
+            FileAttribute::empty(),
+        )
         .map_err(|err| err.status())?;
     let mut file = handle.into_regular_file().ok_or(Status::UNSUPPORTED)?;
 
@@ -29,7 +36,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
 
     let pages = page_count(file_len).ok_or(Status::LOAD_ERROR)?;
     let file_buffer = boot::allocate_pages(
-        AllocateType::MaxAddress(Arch::file_buffer_max_address()),
+        AllocateType::MaxAddress(CurrentArch::file_buffer_max_address()),
         MemoryType::LOADER_DATA,
         pages,
     )
@@ -74,7 +81,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
 
     let memory_map = unsafe { boot::exit_boot_services(MemoryType::LOADER_DATA) };
     let meta = memory_map.meta();
-    let page_tables = Arch::page_table_report();
+    let page_tables = CurrentArch::page_table_report();
     let boot_info = boot_info_allocation.as_ptr().cast::<BootInfo>();
     unsafe {
         boot_info.write(BootInfo {
@@ -94,7 +101,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
         });
     }
 
-    Arch.enter_kernel(entry, boot_info)
+    CurrentArch::enter_kernel(entry, boot_info)
 }
 
 fn read_exact(
