@@ -72,9 +72,9 @@ checksum = "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3"
 
 [[package]]
 name = "bumpalo"
-version = "3.20.2"
+version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
+checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
 name = "cfg-if"
@@ -145,7 +145,7 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "epitaph-boot"
-version = "0.8.0"
+version = "0.8.1"
 
 [[package]]
 name = "equivalent"
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "epitaph-boot",
 ]
@@ -292,7 +292,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "loader"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "epitaph-boot",
  "uefi",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "clap",
  "gpt",
