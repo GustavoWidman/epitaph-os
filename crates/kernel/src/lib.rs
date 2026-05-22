@@ -3,10 +3,14 @@
 pub mod arch;
 pub mod exception;
 pub mod memory;
+pub mod sync;
 
 use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
 
-use crate::memory::physical::{AllocateError, InitError, PhysicalPageAllocator};
+use crate::memory::{
+    physical::{AllocateError, InitError},
+    pmm::{self, GlobalInitError, PhysicalMemory},
+};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
@@ -75,56 +79,105 @@ fn report_memory_map(boot_info: &BootInfo) {
 }
 
 fn report_physical_memory(boot_info: &BootInfo) {
-    match PhysicalPageAllocator::from_boot_info(boot_info) {
-        Ok(mut allocator) => {
-            let pages = match allocator.available_pages() {
-                Ok(pages) => pages,
-                Err(err) => {
-                    write_pmm_init_error(err);
-                    return;
-                }
-            };
-
-            arch::Arch::serial().write_str("Epitaph pmm ranges=");
-            write_usize(allocator.range_count());
-            arch::Arch::serial().write_str(" pages=");
-            write_usize(pages);
-            arch::Arch::serial().write_str("\r\n");
-
-            let first = match allocator.allocate_one() {
-                Ok(Some(page)) => page,
-                Ok(None) => {
-                    arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
-                    return;
-                }
-                Err(err) => {
-                    write_pmm_allocate_error(err);
-                    return;
-                }
-            };
-            let second = match allocator.allocate_one() {
-                Ok(Some(page)) => page,
-                Ok(None) => {
-                    arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
-                    return;
-                }
-                Err(err) => {
-                    write_pmm_allocate_error(err);
-                    return;
-                }
-            };
-
-            if allocator.free(second).is_ok()
-                && allocator.free(first).is_ok()
-                && matches!(allocator.allocate_one(), Ok(Some(page)) if page == first)
-                && matches!(allocator.allocate_one(), Ok(Some(page)) if page == second)
-            {
-                arch::Arch::serial().write_str("Epitaph pmm smoke free=ok\r\n");
-            } else {
-                arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+    let physical_memory = match pmm::init(boot_info) {
+        Ok(physical_memory) => physical_memory,
+        Err(GlobalInitError::AlreadyInitialized) => match pmm::global() {
+            Some(physical_memory) => physical_memory,
+            None => {
+                arch::Arch::serial().write_str("Epitaph pmm init=err kind=not-initialized\r\n");
+                return;
             }
+        },
+        Err(err) => {
+            write_pmm_global_init_error(err);
+            return;
         }
-        Err(err) => write_pmm_init_error(err),
+    };
+
+    let pages = match physical_memory.available_pages() {
+        Ok(pages) => pages,
+        Err(err) => {
+            write_pmm_init_error(err);
+            return;
+        }
+    };
+
+    arch::Arch::serial().write_str("Epitaph pmm ranges=");
+    write_usize(physical_memory.range_count());
+    arch::Arch::serial().write_str(" pages=");
+    write_usize(pages);
+    arch::Arch::serial().write_str("\r\n");
+
+    run_pmm_smoke(physical_memory);
+}
+
+fn run_pmm_smoke(physical_memory: PhysicalMemory) {
+    let before_pages = match physical_memory.available_pages() {
+        Ok(pages) => pages,
+        Err(err) => {
+            write_pmm_init_error(err);
+            return;
+        }
+    };
+
+    let first = match smoke_allocate(physical_memory) {
+        Some(page) => page,
+        None => return,
+    };
+    let second = match smoke_allocate(physical_memory) {
+        Some(page) => page,
+        None => {
+            let _ = physical_memory.free(first);
+            arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+            return;
+        }
+    };
+
+    let free_second_ok = physical_memory.free(second).is_ok();
+    let free_first_ok = physical_memory.free(first).is_ok();
+    if !free_second_ok || !free_first_ok {
+        arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+        return;
+    }
+
+    let verify_first = match smoke_allocate(physical_memory) {
+        Some(page) => page,
+        None => return,
+    };
+    let verify_second = match smoke_allocate(physical_memory) {
+        Some(page) => page,
+        None => {
+            let _ = physical_memory.free(verify_first);
+            arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+            return;
+        }
+    };
+
+    let order_ok = verify_first == first && verify_second == second;
+    let cleanup_second_ok = physical_memory.free(verify_second).is_ok();
+    let cleanup_first_ok = physical_memory.free(verify_first).is_ok();
+    let cleanup_ok = cleanup_second_ok
+        && cleanup_first_ok
+        && matches!(physical_memory.available_pages(), Ok(pages) if pages == before_pages);
+
+    if order_ok && cleanup_ok {
+        arch::Arch::serial().write_str("Epitaph pmm smoke free=ok\r\n");
+    } else {
+        arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+    }
+}
+
+fn smoke_allocate(physical_memory: PhysicalMemory) -> Option<memory::physical::PhysicalAddress> {
+    match physical_memory.allocate_one() {
+        Ok(Some(page)) => Some(page),
+        Ok(None) => {
+            arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
+            None
+        }
+        Err(err) => {
+            write_pmm_allocate_error(err);
+            None
+        }
     }
 }
 
@@ -132,6 +185,18 @@ fn write_pmm_allocate_error(err: AllocateError) {
     arch::Arch::serial().write_str("Epitaph pmm alloc=err kind=");
     let label = match err {
         AllocateError::TrackingCapacityExceeded => "tracking-capacity-exceeded",
+    };
+    arch::Arch::serial().write_str(label);
+    arch::Arch::serial().write_str("\r\n");
+}
+
+fn write_pmm_global_init_error(err: GlobalInitError) {
+    arch::Arch::serial().write_str("Epitaph pmm init=err kind=");
+    let label = match err {
+        GlobalInitError::AlreadyInitialized => "already-initialized",
+        GlobalInitError::InvalidMemoryMap => "invalid-memory-map",
+        GlobalInitError::AddressOverflow => "address-overflow",
+        GlobalInitError::TooManyRanges => "too-many-ranges",
     };
     arch::Arch::serial().write_str(label);
     arch::Arch::serial().write_str("\r\n");
