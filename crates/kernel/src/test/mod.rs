@@ -1,7 +1,8 @@
 mod mmu;
 mod pmm;
+mod vm_tables;
 
-use self::{mmu::MmuTest, pmm::PmmTest};
+use self::{mmu::MmuTest, pmm::PmmTest, vm_tables::VmTablesTest};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TestStatus {
@@ -48,7 +49,8 @@ impl KernelTestCatalog {
 
 static PMM_TEST: PmmTest = PmmTest;
 static MMU_TEST: MmuTest = MmuTest;
-static TESTS: [&dyn KernelTest; 2] = [&PMM_TEST, &MMU_TEST];
+static VM_TABLES_TEST: VmTablesTest = VmTablesTest;
+static TESTS: [&dyn KernelTest; 3] = [&PMM_TEST, &MMU_TEST, &VM_TABLES_TEST];
 
 pub(crate) fn run() -> ! {
     write_event("catalog", "begin");
