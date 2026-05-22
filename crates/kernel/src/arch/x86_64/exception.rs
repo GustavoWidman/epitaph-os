@@ -4,7 +4,9 @@ core::arch::global_asm!(include_str!("../../asm/x86_64_exception.asm"));
 core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_exception_test.asm"));
 
 use crate::arch::contract::exception as contract;
-use crate::exception::{ExceptionContext, ExceptionKind, ExceptionSink, SerialExceptionSink};
+use crate::exception::{
+    write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
+};
 
 use super::idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell};
 
@@ -14,6 +16,22 @@ const PAGE_FAULT_VECTOR: u8 = 14;
 const INTERRUPT_GATE_ATTRIBUTES: u8 = 0x8e;
 
 pub struct Exceptions;
+
+struct X86ExceptionMetadata {
+    vector: u8,
+    error_code: Option<u64>,
+}
+
+impl RawExceptionMetadata for X86ExceptionMetadata {
+    fn write_raw(&self) {
+        crate::arch::Arch::serial().write_str(" x86_vector=0x");
+        write_u64_hex(u64::from(self.vector), 2);
+        if let Some(error_code) = self.error_code {
+            crate::arch::Arch::serial().write_str(" x86_error_code=0x");
+            write_u64_hex(error_code, 16);
+        }
+    }
+}
 
 unsafe extern "C" {
     fn exception_stub_breakpoint();
@@ -81,6 +99,7 @@ extern "C" fn x86_64_exception_entry(
     vector: u64,
     _registers: *mut SavedRegisters,
     frame: *mut InterruptFrame,
+    error_code: u64,
 ) {
     let frame = unsafe { &mut *frame };
     let vector = vector as u8;
@@ -89,7 +108,11 @@ extern "C" fn x86_64_exception_entry(
         context.faulting_address = Some(read_cr2() as usize);
     }
     context.instruction_pointer = Some(adjusted_instruction_pointer(vector, frame.rip) as usize);
-    SerialExceptionSink::new().handle(&context)
+    let metadata = X86ExceptionMetadata {
+        vector,
+        error_code: error_code_for_vector(vector, error_code),
+    };
+    SerialExceptionSink::new().handle_with_metadata(&context, &metadata)
 }
 
 fn read_cr2() -> u64 {
@@ -104,5 +127,12 @@ fn adjusted_instruction_pointer(vector: u8, instruction_pointer: u64) -> u64 {
     match vector {
         BREAKPOINT_VECTOR => instruction_pointer.saturating_sub(1),
         _ => instruction_pointer,
+    }
+}
+
+fn error_code_for_vector(vector: u8, error_code: u64) -> Option<u64> {
+    match vector {
+        PAGE_FAULT_VECTOR => Some(error_code),
+        _ => None,
     }
 }

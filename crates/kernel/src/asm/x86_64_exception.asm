@@ -45,6 +45,7 @@
     mov edi, \vector
     mov rsi, rsp
     lea rdx, [rsp + 15 * 8]
+    xor ecx, ecx
     sub rsp, 8
     call x86_64_exception_entry
     add rsp, 8
@@ -58,6 +59,7 @@
     .global \name
 \name:
     push_registers
+    mov rcx, [rsp + 15 * 8]
     mov edi, \vector
     mov rsi, rsp
     lea rdx, [rsp + 16 * 8]
