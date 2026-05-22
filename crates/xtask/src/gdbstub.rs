@@ -52,10 +52,19 @@ impl GdbClient {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn write_byte(&mut self, address: u64, value: u8) -> Result<(), String> {
+        self.write_memory(address, &[value])
+    }
+
+    pub(crate) fn write_memory(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
         let mut body = String::new();
-        write!(&mut body, "M{address:x},1:{value:02x}")
+        write!(&mut body, "M{address:x},{:x}:", bytes.len())
             .map_err(|err| format!("failed to format gdbstub memory write packet: {err}"))?;
+        for byte in bytes {
+            write!(&mut body, "{byte:02x}")
+                .map_err(|err| format!("failed to format gdbstub memory write packet: {err}"))?;
+        }
         let reply = self.send_packet(&body)?;
         if reply == "OK" {
             Ok(())

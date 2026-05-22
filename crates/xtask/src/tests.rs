@@ -48,6 +48,10 @@ fn catalog() -> Vec<TestCase> {
             id: "exception::breakpoint::x86_64",
             run: test_exception_breakpoint_x86_64_case,
         },
+        TestCase {
+            id: "exception::breakpoint::aarch64",
+            run: test_exception_breakpoint_aarch64_case,
+        },
     ]
 }
 
@@ -95,4 +99,8 @@ fn test_boot_aarch64() -> Result<(), String> {
 
 fn test_exception_breakpoint_x86_64_case() -> Result<(), String> {
     test_exception_breakpoint(Target::X86_64)
+}
+
+fn test_exception_breakpoint_aarch64_case() -> Result<(), String> {
+    test_exception_breakpoint(Target::Aarch64)
 }

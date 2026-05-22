@@ -15,13 +15,6 @@ use crate::gdbstub::GdbClient;
 use crate::platform::Target;
 
 pub(super) fn test_exception_breakpoint(target: Target) -> Result<(), String> {
-    if !matches!(target, Target::X86_64) {
-        return Err(format!(
-            "breakpoint exception test is unsupported for {}",
-            target.as_str()
-        ));
-    }
-
     let image_path = target.gdbstub_breakpoint_image_path();
     image_with_features(target, image_path.clone(), &["gdbstub-breakpoint-test"])?;
     test_qemu_gdbstub_breakpoint(target, &image_path)
@@ -85,7 +78,7 @@ fn test_qemu_gdbstub_breakpoint(target: Target, image_path: &Path) -> Result<(),
                 "gdbstub returned unexpected stop reply: {stop_reply}"
             ));
         }
-        client.write_byte(patch_point, 0xcc)?;
+        client.write_memory(patch_point, breakpoint_patch_bytes(target))?;
         client.continue_exec()?;
 
         let expected_report =
@@ -109,6 +102,13 @@ fn test_qemu_gdbstub_breakpoint(target: Target, image_path: &Path) -> Result<(),
 
 fn resolve_patch_point(target: Target) -> Result<u64, String> {
     resolve_kernel_symbol_for_target(target, "gdbstub_breakpoint_patch_point")
+}
+
+fn breakpoint_patch_bytes(target: Target) -> &'static [u8] {
+    match target {
+        Target::X86_64 => &[0xcc],
+        Target::Aarch64 => &[0x00, 0x00, 0x20, 0xd4],
+    }
 }
 
 fn reserve_local_addr() -> Result<SocketAddr, String> {
