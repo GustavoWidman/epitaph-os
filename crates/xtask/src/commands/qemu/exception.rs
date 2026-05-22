@@ -40,6 +40,18 @@ impl ExceptionCase {
         kind: ExceptionKind::Breakpoint,
     };
 
+    pub(crate) const PAGE_FAULT_X86_64: Self = Self {
+        id: "exception::page_fault::x86_64",
+        target: Target::X86_64,
+        kind: ExceptionKind::PageFault,
+    };
+
+    pub(crate) const PAGE_FAULT_AARCH64: Self = Self {
+        id: "exception::page_fault::aarch64",
+        target: Target::Aarch64,
+        kind: ExceptionKind::PageFault,
+    };
+
     pub(crate) const UNDEFINED_INSTRUCTION_X86_64: Self = Self {
         id: "exception::undefined_instruction::x86_64",
         target: Target::X86_64,
@@ -58,6 +70,23 @@ impl ExceptionCase {
 
     fn patch_bytes(self) -> Vec<u8> {
         self.kind.patch_bytes_for_target(self.target)
+    }
+
+    fn expected_report(self, patch_point: u64) -> String {
+        let mut report = format!("Epitaph exception kind={}", self.kind.as_str());
+        if let Some(fault_address) = self.expected_fault_address() {
+            report.push_str(&format!(" fault_addr=0x{fault_address:016x}"));
+        }
+        report.push_str(&format!(" ip=0x{patch_point:016x}\r\n"));
+        report
+    }
+
+    fn expected_fault_address(self) -> Option<u64> {
+        match (self.kind, self.target) {
+            (ExceptionKind::PageFault, Target::X86_64) => Some(0xffff_8000_0000_0000),
+            (ExceptionKind::PageFault, Target::Aarch64) => Some(0),
+            _ => None,
+        }
     }
 }
 
@@ -122,10 +151,7 @@ fn test_qemu_gdbstub_exception(case: ExceptionCase, image_path: &Path) -> Result
         client.write_memory(patch_point, &case.patch_bytes())?;
         client.continue_exec()?;
 
-        let expected_report = format!(
-            "Epitaph exception kind={} ip=0x{patch_point:016x}\r\n",
-            case.kind.as_str()
-        );
+        let expected_report = case.expected_report(patch_point);
         wait_for_serial_contains(
             &mut child,
             &rx,
@@ -133,7 +159,7 @@ fn test_qemu_gdbstub_exception(case: ExceptionCase, image_path: &Path) -> Result
             &mut stdout_bytes,
             &mut stderr_text,
             expected_report.as_bytes(),
-            "exception report",
+            &expected_report,
         )?;
 
         Ok(())

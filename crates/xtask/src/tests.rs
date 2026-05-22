@@ -53,6 +53,14 @@ fn catalog() -> Vec<TestCase> {
             test_exception_breakpoint_aarch64_case,
         ),
         exception_test_case(
+            ExceptionCase::PAGE_FAULT_X86_64,
+            test_exception_page_fault_x86_64_case,
+        ),
+        exception_test_case(
+            ExceptionCase::PAGE_FAULT_AARCH64,
+            test_exception_page_fault_aarch64_case,
+        ),
+        exception_test_case(
             ExceptionCase::UNDEFINED_INSTRUCTION_X86_64,
             test_exception_undefined_instruction_x86_64_case,
         ),
@@ -115,6 +123,14 @@ fn test_exception_breakpoint_x86_64_case() -> Result<(), String> {
 
 fn test_exception_breakpoint_aarch64_case() -> Result<(), String> {
     test_exception(ExceptionCase::BREAKPOINT_AARCH64)
+}
+
+fn test_exception_page_fault_x86_64_case() -> Result<(), String> {
+    test_exception(ExceptionCase::PAGE_FAULT_X86_64)
+}
+
+fn test_exception_page_fault_aarch64_case() -> Result<(), String> {
+    test_exception(ExceptionCase::PAGE_FAULT_AARCH64)
 }
 
 fn test_exception_undefined_instruction_x86_64_case() -> Result<(), String> {

@@ -10,6 +10,7 @@ use super::idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell}
 
 const BREAKPOINT_VECTOR: u8 = 3;
 const INVALID_OPCODE_VECTOR: u8 = 6;
+const PAGE_FAULT_VECTOR: u8 = 14;
 const INTERRUPT_GATE_ATTRIBUTES: u8 = 0x8e;
 
 pub struct Exceptions;
@@ -17,6 +18,7 @@ pub struct Exceptions;
 unsafe extern "C" {
     fn exception_stub_breakpoint();
     fn exception_stub_invalid_opcode();
+    fn exception_stub_page_fault();
     #[cfg(feature = "gdbstub-exception-test")]
     fn gdbstub_exception_test_loop() -> !;
 }
@@ -49,13 +51,18 @@ impl contract::Exceptions for Exceptions {
             idt::code_segment_selector(),
             INTERRUPT_GATE_ATTRIBUTES,
         );
+        idt[usize::from(PAGE_FAULT_VECTOR)] = IdtEntry::new(
+            exception_stub_page_fault as *const () as usize,
+            idt::code_segment_selector(),
+            INTERRUPT_GATE_ATTRIBUTES,
+        );
         idt::load(idt);
     }
 
     fn classify(self, vector: Self::Code) -> ExceptionKind {
         match vector {
             BREAKPOINT_VECTOR => ExceptionKind::Breakpoint,
-            14 => ExceptionKind::PageFault,
+            PAGE_FAULT_VECTOR => ExceptionKind::PageFault,
             INVALID_OPCODE_VECTOR => ExceptionKind::UndefinedInstruction,
             13 => ExceptionKind::GeneralProtection,
             8 => ExceptionKind::DoubleFault,
@@ -78,8 +85,19 @@ extern "C" fn x86_64_exception_entry(
     let frame = unsafe { &mut *frame };
     let vector = vector as u8;
     let mut context = ExceptionContext::new(Exceptions.classify(vector));
+    if vector == PAGE_FAULT_VECTOR {
+        context.faulting_address = Some(read_cr2() as usize);
+    }
     context.instruction_pointer = Some(adjusted_instruction_pointer(vector, frame.rip) as usize);
     SerialExceptionSink::new().handle(&context)
+}
+
+fn read_cr2() -> u64 {
+    let cr2: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+    }
+    cr2
 }
 
 fn adjusted_instruction_pointer(vector: u8, instruction_pointer: u64) -> u64 {

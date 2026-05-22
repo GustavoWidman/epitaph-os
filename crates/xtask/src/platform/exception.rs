@@ -3,6 +3,7 @@ use super::Target;
 #[derive(Clone, Copy)]
 pub(crate) enum ExceptionKind {
     Breakpoint,
+    PageFault,
     UndefinedInstruction,
 }
 
@@ -10,6 +11,7 @@ impl ExceptionKind {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Breakpoint => "breakpoint",
+            Self::PageFault => "page_fault",
             Self::UndefinedInstruction => "undefined_instruction",
         }
     }
@@ -18,6 +20,8 @@ impl ExceptionKind {
         match (self, target) {
             (Self::Breakpoint, Target::X86_64) => vec![0xcc],
             (Self::Breakpoint, Target::Aarch64) => vec![0x00, 0x00, 0x20, 0xd4],
+            (Self::PageFault, Target::X86_64) => vec![0x8b, 0x00],
+            (Self::PageFault, Target::Aarch64) => vec![0x01, 0x00, 0x40, 0xf9],
             (Self::UndefinedInstruction, Target::X86_64) => vec![0x0f, 0x0b],
             (Self::UndefinedInstruction, Target::Aarch64) => vec![0x00, 0x00, 0x00, 0x00],
         }

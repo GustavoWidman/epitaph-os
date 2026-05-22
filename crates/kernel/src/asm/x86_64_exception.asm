@@ -52,5 +52,21 @@
     iretq
 .endm
 
+.macro exception_stub_with_error_code name, vector
+    .text
+    .code64
+    .global \name
+\name:
+    push_registers
+    mov edi, \vector
+    mov rsi, rsp
+    lea rdx, [rsp + 16 * 8]
+    call x86_64_exception_entry
+    pop_registers
+    add rsp, 8
+    iretq
+.endm
+
 exception_stub exception_stub_breakpoint, 3
 exception_stub exception_stub_invalid_opcode, 6
+exception_stub_with_error_code exception_stub_page_fault, 14

@@ -101,10 +101,6 @@ fn far_is_valid(exception_class: u8) -> bool {
     )
 }
 
-fn handle_exception(mut context: ExceptionContext) -> ! {
-    if context.faulting_address == Some(0) {
-        context.faulting_address = None;
-    }
-
+fn handle_exception(context: ExceptionContext) -> ! {
     SerialExceptionSink::new().handle(&context)
 }
