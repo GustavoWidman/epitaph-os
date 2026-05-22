@@ -2,6 +2,8 @@
 #![cfg_attr(target_os = "uefi", no_std)]
 
 #[cfg(target_os = "uefi")]
+mod arch;
+#[cfg(target_os = "uefi")]
 mod boot;
 #[cfg(target_os = "uefi")]
 mod elf;

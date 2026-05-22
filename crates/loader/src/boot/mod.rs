@@ -2,30 +2,22 @@ use core::convert::Infallible;
 use core::mem::size_of;
 use core::slice;
 
-use epitaph_boot::{BootInfo, BOOT_INFO_VERSION, PAGE_TABLE_OWNERSHIP_UNKNOWN};
+use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::MemoryMap as _;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
-use uefi::{cstr16, Status};
+use uefi::Status;
 
-use crate::elf::KernelImage;
+use crate::{arch::Arch, elf::KernelImage};
 
 const PAGE_SIZE: usize = 4096;
-#[cfg(target_arch = "x86_64")]
-const FILE_BUFFER_MAX_ADDRESS: u64 = 0x0200_0000 - 1;
-#[cfg(target_arch = "aarch64")]
-const FILE_BUFFER_MAX_ADDRESS: u64 = 0x4800_0000 - 1;
-#[cfg(target_arch = "x86_64")]
-const KERNEL_PATH: &uefi::CStr16 = cstr16!(r"\EFI\epitaph\kernel-x86_64.elf");
-#[cfg(target_arch = "aarch64")]
-const KERNEL_PATH: &uefi::CStr16 = cstr16!(r"\EFI\epitaph\kernel-aarch64.elf");
 
 pub(crate) fn boot() -> Result<Infallible, Status> {
     let image_handle = boot::image_handle();
     let mut fs = boot::get_image_file_system(image_handle).map_err(|err| err.status())?;
     let mut root = fs.open_volume().map_err(|err| err.status())?;
     let handle = root
-        .open(KERNEL_PATH, FileMode::Read, FileAttribute::empty())
+        .open(Arch::kernel_path(), FileMode::Read, FileAttribute::empty())
         .map_err(|err| err.status())?;
     let mut file = handle.into_regular_file().ok_or(Status::UNSUPPORTED)?;
 
@@ -37,7 +29,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
 
     let pages = page_count(file_len).ok_or(Status::LOAD_ERROR)?;
     let file_buffer = boot::allocate_pages(
-        AllocateType::MaxAddress(FILE_BUFFER_MAX_ADDRESS),
+        AllocateType::MaxAddress(Arch::file_buffer_max_address()),
         MemoryType::LOADER_DATA,
         pages,
     )
@@ -82,6 +74,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
 
     let memory_map = unsafe { boot::exit_boot_services(MemoryType::LOADER_DATA) };
     let meta = memory_map.meta();
+    let page_tables = Arch::page_table_report();
     let boot_info = boot_info_allocation.as_ptr().cast::<BootInfo>();
     unsafe {
         boot_info.write(BootInfo {
@@ -92,18 +85,16 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             memory_map_desc_size: meta.desc_size,
             kernel_image_start,
             kernel_image_len,
-            page_table_ownership: PAGE_TABLE_OWNERSHIP_UNKNOWN,
+            page_table_root: page_tables.root,
+            page_table_pages_ptr: page_tables.pages_ptr,
+            page_table_pages_len: page_tables.pages_len,
+            page_table_page_size: page_tables.page_size,
+            page_table_ownership: page_tables.ownership,
             ..BootInfo::default()
         });
     }
 
-    #[cfg(target_arch = "x86_64")]
-    let entry_fn: unsafe extern "sysv64" fn(*const BootInfo) -> ! =
-        unsafe { core::mem::transmute(entry as usize) };
-    #[cfg(target_arch = "aarch64")]
-    let entry_fn: unsafe extern "C" fn(*const BootInfo) -> ! =
-        unsafe { core::mem::transmute(entry as usize) };
-    unsafe { entry_fn(boot_info) }
+    Arch.enter_kernel(entry, boot_info)
 }
 
 fn read_exact(
