@@ -17,7 +17,7 @@ pub type Arch = x86_64::Arch;
 
 #[cfg(all(target_arch = "aarch64", feature = "gdbstub-breakpoint-test"))]
 pub(crate) fn run_gdbstub_breakpoint_test() -> ! {
-    Arch::cpu().halt()
+    aarch64::run_gdbstub_breakpoint_test()
 }
 #[cfg(all(target_arch = "x86_64", feature = "gdbstub-breakpoint-test"))]
 pub(crate) fn run_gdbstub_breakpoint_test() -> ! {
