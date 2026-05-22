@@ -92,7 +92,7 @@ fn boot_marker() -> &'static str {
 }
 
 fn memory_marker() -> &'static str {
-    "Epitaph pmm smoke alloc=ok"
+    "Epitaph pmm smoke free=ok"
 }
 
 fn qemu_output_text(stdout: &[u8], stderr: &[u8]) -> String {

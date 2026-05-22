@@ -7,6 +7,7 @@ use epitaph_boot::{
 pub const PAGE_SIZE: usize = 4096;
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
 const MAX_PAGE_RANGES: usize = 128;
+const MAX_TRACKED_ALLOCATIONS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhysicalAddress(u64);
@@ -74,6 +75,10 @@ impl PageRange {
         usize::try_from(bytes / PAGE_SIZE_U64).map_err(|_| InitError::AddressOverflow)
     }
 
+    fn contains(self, page: PhysicalAddress) -> bool {
+        self.start.as_u64() <= page.as_u64() && page.as_u64() < self.end.as_u64()
+    }
+
     fn from_aligned_bounds(start: PhysicalAddress, end: PhysicalAddress) -> Self {
         if start.as_u64() >= end.as_u64() {
             Self::empty()
@@ -105,6 +110,19 @@ impl PageRange {
 pub enum InitError {
     InvalidMemoryMap,
     AddressOverflow,
+    TooManyRanges,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocateError {
+    TrackingCapacityExceeded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreeError {
+    Unaligned,
+    NotOwned,
+    NotAllocated,
     TooManyRanges,
 }
 
@@ -181,8 +199,12 @@ impl Iterator for BootMemoryMapIter {
 
 #[derive(Debug)]
 pub struct PhysicalPageAllocator {
-    ranges: [PageRange; MAX_PAGE_RANGES],
-    range_count: usize,
+    free_ranges: [PageRange; MAX_PAGE_RANGES],
+    free_range_count: usize,
+    managed_ranges: [PageRange; MAX_PAGE_RANGES],
+    managed_range_count: usize,
+    allocated_pages: [PhysicalAddress; MAX_TRACKED_ALLOCATIONS],
+    allocated_count: usize,
 }
 
 impl PhysicalPageAllocator {
@@ -194,8 +216,12 @@ impl PhysicalPageAllocator {
         ];
 
         let mut allocator = Self {
-            ranges: [PageRange::empty(); MAX_PAGE_RANGES],
-            range_count: 0,
+            free_ranges: [PageRange::empty(); MAX_PAGE_RANGES],
+            free_range_count: 0,
+            managed_ranges: [PageRange::empty(); MAX_PAGE_RANGES],
+            managed_range_count: 0,
+            allocated_pages: [PhysicalAddress::new(0); MAX_TRACKED_ALLOCATIONS],
+            allocated_count: 0,
         };
 
         for descriptor in memory_map.descriptors() {
@@ -210,18 +236,17 @@ impl PhysicalPageAllocator {
             allocator.push_split_range(range, exclusions)?;
         }
 
+        allocator.managed_ranges = allocator.free_ranges;
+        allocator.managed_range_count = allocator.free_range_count;
         Ok(allocator)
     }
 
     pub fn range_count(&self) -> usize {
-        self.ranges[..self.range_count]
-            .iter()
-            .filter(|range| !range.is_empty())
-            .count()
+        self.free_range_count
     }
 
     pub fn available_pages(&self) -> Result<usize, InitError> {
-        self.ranges[..self.range_count]
+        self.free_ranges[..self.free_range_count]
             .iter()
             .try_fold(0usize, |pages, range| {
                 let range_pages = range.page_count()?;
@@ -231,18 +256,48 @@ impl PhysicalPageAllocator {
             })
     }
 
-    pub fn allocate_one(&mut self) -> Option<PhysicalAddress> {
-        for range in &mut self.ranges[..self.range_count] {
-            if range.is_empty() {
-                continue;
-            }
-
-            let page = range.start;
-            range.start = range.start.checked_add(PAGE_SIZE_U64)?;
-            return Some(page);
+    pub fn allocate_one(&mut self) -> Result<Option<PhysicalAddress>, AllocateError> {
+        if self.free_range_count == 0 {
+            return Ok(None);
         }
 
-        None
+        if self.allocated_count == MAX_TRACKED_ALLOCATIONS {
+            return Err(AllocateError::TrackingCapacityExceeded);
+        }
+
+        let page = self.free_ranges[0].start;
+        let Some(next) = self.free_ranges[0].start.checked_add(PAGE_SIZE_U64) else {
+            return Ok(None);
+        };
+        self.free_ranges[0].start = next;
+        let range_empty = self.free_ranges[0].is_empty();
+
+        self.track_allocation(page);
+        if range_empty {
+            self.remove_free_range(0);
+        }
+        Ok(Some(page))
+    }
+
+    pub fn free(&mut self, page: PhysicalAddress) -> Result<(), FreeError> {
+        if !page.is_page_aligned() {
+            return Err(FreeError::Unaligned);
+        }
+
+        if !self.is_managed_page(page) {
+            return Err(FreeError::NotOwned);
+        }
+
+        let Some(index) = self.allocated_pages[..self.allocated_count]
+            .iter()
+            .position(|allocated| *allocated == page)
+        else {
+            return Err(FreeError::NotAllocated);
+        };
+
+        self.preflight_insert_free_page(page)?;
+        self.remove_tracked_allocation(index);
+        self.insert_free_page(page)
     }
 
     fn push_split_range(
@@ -282,32 +337,124 @@ impl PhysicalPageAllocator {
         }
 
         for piece in &pending[..pending_count] {
-            self.push_range(*piece)?;
+            self.push_free_range(*piece)?;
         }
 
         Ok(())
     }
 
-    fn push_range(&mut self, range: PageRange) -> Result<(), InitError> {
+    fn push_free_range(&mut self, range: PageRange) -> Result<(), InitError> {
         if range.is_empty() {
             return Ok(());
         }
 
-        if self.range_count > 0 {
-            let previous = &mut self.ranges[self.range_count - 1];
+        if self.free_range_count > 0 {
+            let previous = &mut self.free_ranges[self.free_range_count - 1];
             if previous.end == range.start {
                 previous.end = range.end;
                 return Ok(());
             }
         }
 
-        if self.range_count == MAX_PAGE_RANGES {
+        if self.free_range_count == MAX_PAGE_RANGES {
             return Err(InitError::TooManyRanges);
         }
 
-        self.ranges[self.range_count] = range;
-        self.range_count += 1;
+        self.free_ranges[self.free_range_count] = range;
+        self.free_range_count += 1;
         Ok(())
+    }
+
+    fn track_allocation(&mut self, page: PhysicalAddress) {
+        let mut index = self.allocated_count;
+        while index > 0 && self.allocated_pages[index - 1] > page {
+            self.allocated_pages[index] = self.allocated_pages[index - 1];
+            index -= 1;
+        }
+        self.allocated_pages[index] = page;
+        self.allocated_count += 1;
+    }
+
+    fn remove_tracked_allocation(&mut self, index: usize) {
+        self.allocated_pages
+            .copy_within(index + 1..self.allocated_count, index);
+        self.allocated_count -= 1;
+        self.allocated_pages[self.allocated_count] = PhysicalAddress::new(0);
+    }
+
+    fn remove_free_range(&mut self, index: usize) {
+        self.free_ranges
+            .copy_within(index + 1..self.free_range_count, index);
+        self.free_range_count -= 1;
+        self.free_ranges[self.free_range_count] = PageRange::empty();
+    }
+
+    fn preflight_insert_free_page(&self, page: PhysicalAddress) -> Result<(), FreeError> {
+        let Some(page_end) = page.checked_add(PAGE_SIZE_U64) else {
+            return Err(FreeError::NotOwned);
+        };
+        let index = self.free_page_insert_index(page);
+        let merge_prev = index > 0 && self.free_ranges[index - 1].end() == page;
+        let merge_next =
+            index < self.free_range_count && self.free_ranges[index].start() == page_end;
+
+        if !merge_prev && !merge_next && self.free_range_count == MAX_PAGE_RANGES {
+            return Err(FreeError::TooManyRanges);
+        }
+
+        Ok(())
+    }
+
+    fn insert_free_page(&mut self, page: PhysicalAddress) -> Result<(), FreeError> {
+        let Some(page_end) = page.checked_add(PAGE_SIZE_U64) else {
+            return Err(FreeError::NotOwned);
+        };
+        let index = self.free_page_insert_index(page);
+
+        let merge_prev = index > 0 && self.free_ranges[index - 1].end() == page;
+        let merge_next =
+            index < self.free_range_count && self.free_ranges[index].start() == page_end;
+
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                self.free_ranges[index - 1].end = self.free_ranges[index].end();
+                self.remove_free_range(index);
+                Ok(())
+            }
+            (true, false) => {
+                self.free_ranges[index - 1].end = page_end;
+                Ok(())
+            }
+            (false, true) => {
+                self.free_ranges[index].start = page;
+                Ok(())
+            }
+            (false, false) => {
+                if self.free_range_count == MAX_PAGE_RANGES {
+                    return Err(FreeError::TooManyRanges);
+                }
+
+                self.free_ranges
+                    .copy_within(index..self.free_range_count, index + 1);
+                self.free_ranges[index] = PageRange::from_aligned_bounds(page, page_end);
+                self.free_range_count += 1;
+                Ok(())
+            }
+        }
+    }
+
+    fn free_page_insert_index(&self, page: PhysicalAddress) -> usize {
+        let mut index = 0usize;
+        while index < self.free_range_count && self.free_ranges[index].start() < page {
+            index += 1;
+        }
+        index
+    }
+
+    fn is_managed_page(&self, page: PhysicalAddress) -> bool {
+        self.managed_ranges[..self.managed_range_count]
+            .iter()
+            .any(|range| range.contains(page))
     }
 }
 
@@ -371,6 +518,13 @@ mod tests {
         }
     }
 
+    fn conventional_allocator(start: u64, page_count: u64) -> PhysicalPageAllocator {
+        let descriptors = [descriptor(UEFI_MEMORY_TYPE_CONVENTIONAL, start, page_count)];
+        let boot_info =
+            boot_info_for_slice(&descriptors, core::mem::size_of::<EfiMemoryDescriptor>());
+        PhysicalPageAllocator::from_boot_info(&boot_info).unwrap()
+    }
+
     #[test]
     fn rejects_unsupported_descriptor_version() {
         let descriptors = [descriptor(UEFI_MEMORY_TYPE_CONVENTIONAL, 0x1000, 1)];
@@ -419,10 +573,10 @@ mod tests {
 
         assert_eq!(allocator.range_count(), 2);
         assert_eq!(allocator.available_pages().unwrap(), 7);
-        assert_eq!(allocator.ranges[0].start().as_u64(), 0x1000);
-        assert_eq!(allocator.ranges[0].end().as_u64(), 0x3000);
-        assert_eq!(allocator.ranges[1].start().as_u64(), 0x4000);
-        assert_eq!(allocator.ranges[1].end().as_u64(), 0x9000);
+        assert_eq!(allocator.free_ranges[0].start().as_u64(), 0x1000);
+        assert_eq!(allocator.free_ranges[0].end().as_u64(), 0x3000);
+        assert_eq!(allocator.free_ranges[1].start().as_u64(), 0x4000);
+        assert_eq!(allocator.free_ranges[1].end().as_u64(), 0x9000);
     }
 
     #[test]
@@ -440,16 +594,16 @@ mod tests {
         assert_eq!(allocator.range_count(), 2);
         assert_eq!(allocator.available_pages().unwrap(), 2);
         assert_eq!(
-            allocator.ranges[0].start().as_u64(),
+            allocator.free_ranges[0].start().as_u64(),
             map_page - PAGE_SIZE_U64
         );
-        assert_eq!(allocator.ranges[0].end().as_u64(), map_page);
+        assert_eq!(allocator.free_ranges[0].end().as_u64(), map_page);
         assert_eq!(
-            allocator.ranges[1].start().as_u64(),
+            allocator.free_ranges[1].start().as_u64(),
             map_page + PAGE_SIZE_U64
         );
         assert_eq!(
-            allocator.ranges[1].end().as_u64(),
+            allocator.free_ranges[1].end().as_u64(),
             map_page + PAGE_SIZE_U64 * 2
         );
     }
@@ -472,9 +626,133 @@ mod tests {
 
         let mut allocator = PhysicalPageAllocator::from_boot_info(&boot_info).unwrap();
 
-        assert_eq!(allocator.allocate_one().unwrap().as_u64(), 0x1000);
-        assert_eq!(allocator.allocate_one().unwrap().as_u64(), 0x3000);
-        assert_eq!(allocator.allocate_one().unwrap().as_u64(), 0x4000);
-        assert!(allocator.allocate_one().is_none());
+        assert_eq!(allocator.allocate_one().unwrap().unwrap().as_u64(), 0x1000);
+        assert_eq!(allocator.allocate_one().unwrap().unwrap().as_u64(), 0x3000);
+        assert_eq!(allocator.allocate_one().unwrap().unwrap().as_u64(), 0x4000);
+        assert!(allocator.allocate_one().unwrap().is_none());
+    }
+
+    #[test]
+    fn frees_allocated_page() {
+        let mut allocator = conventional_allocator(0x1000, 2);
+        let page = allocator.allocate_one().unwrap().unwrap();
+
+        allocator.free(page).unwrap();
+
+        assert_eq!(allocator.allocate_one().unwrap().unwrap(), page);
+        assert_eq!(allocator.allocate_one().unwrap().unwrap().as_u64(), 0x2000);
+        assert!(allocator.allocate_one().unwrap().is_none());
+    }
+
+    #[test]
+    fn supports_out_of_order_frees() {
+        let mut allocator = conventional_allocator(0x1000, 3);
+        let first = allocator.allocate_one().unwrap().unwrap();
+        let second = allocator.allocate_one().unwrap().unwrap();
+        let third = allocator.allocate_one().unwrap().unwrap();
+
+        allocator.free(third).unwrap();
+        allocator.free(first).unwrap();
+        allocator.free(second).unwrap();
+
+        assert_eq!(allocator.allocate_one().unwrap().unwrap(), first);
+        assert_eq!(allocator.allocate_one().unwrap().unwrap(), second);
+        assert_eq!(allocator.allocate_one().unwrap().unwrap(), third);
+        assert!(allocator.allocate_one().unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_double_free() {
+        let mut allocator = conventional_allocator(0x1000, 1);
+        let page = allocator.allocate_one().unwrap().unwrap();
+
+        allocator.free(page).unwrap();
+
+        assert_eq!(allocator.free(page).unwrap_err(), FreeError::NotAllocated);
+    }
+
+    #[test]
+    fn rejects_unaligned_free() {
+        let mut allocator = conventional_allocator(0x1000, 1);
+
+        assert_eq!(
+            allocator.free(PhysicalAddress::new(0x1001)).unwrap_err(),
+            FreeError::Unaligned
+        );
+    }
+
+    #[test]
+    fn rejects_free_of_reserved_or_non_owned_page() {
+        let descriptors = [descriptor(UEFI_MEMORY_TYPE_CONVENTIONAL, 0x1000, 4)];
+        let mut boot_info =
+            boot_info_for_slice(&descriptors, core::mem::size_of::<EfiMemoryDescriptor>());
+        boot_info.kernel_image_start = 0x2000;
+        boot_info.kernel_image_len = PAGE_SIZE;
+        let mut allocator = PhysicalPageAllocator::from_boot_info(&boot_info).unwrap();
+
+        assert_eq!(
+            allocator.free(PhysicalAddress::new(0x2000)).unwrap_err(),
+            FreeError::NotOwned
+        );
+        assert_eq!(
+            allocator.free(PhysicalAddress::new(0x9000)).unwrap_err(),
+            FreeError::NotOwned
+        );
+    }
+
+    #[test]
+    fn coalesces_sorted_free_ranges() {
+        let mut allocator = conventional_allocator(0x1000, 4);
+        let first = allocator.allocate_one().unwrap().unwrap();
+        let second = allocator.allocate_one().unwrap().unwrap();
+        let third = allocator.allocate_one().unwrap().unwrap();
+
+        allocator.free(first).unwrap();
+        allocator.free(third).unwrap();
+        allocator.free(second).unwrap();
+
+        assert_eq!(allocator.range_count(), 1);
+        assert_eq!(allocator.free_ranges[0].start().as_u64(), 0x1000);
+        assert_eq!(allocator.free_ranges[0].end().as_u64(), 0x5000);
+    }
+
+    #[test]
+    fn failed_free_keeps_allocation_tracked() {
+        let page = PhysicalAddress::new(0x2000);
+        let mut allocator = PhysicalPageAllocator {
+            free_ranges: [PageRange::empty(); MAX_PAGE_RANGES],
+            free_range_count: MAX_PAGE_RANGES,
+            managed_ranges: [PageRange::empty(); MAX_PAGE_RANGES],
+            managed_range_count: 1,
+            allocated_pages: [PhysicalAddress::new(0); MAX_TRACKED_ALLOCATIONS],
+            allocated_count: 1,
+        };
+        allocator.managed_ranges[0] = PageRange::from_aligned_bounds(
+            PhysicalAddress::new(0x1000),
+            PhysicalAddress::new(0x200000),
+        );
+        allocator.allocated_pages[0] = page;
+        for index in 0..MAX_PAGE_RANGES {
+            let start = 0x4000 + (index as u64 * PAGE_SIZE_U64 * 2);
+            allocator.free_ranges[index] = PageRange::from_aligned_bounds(
+                PhysicalAddress::new(start),
+                PhysicalAddress::new(start + PAGE_SIZE_U64),
+            );
+        }
+
+        assert_eq!(allocator.free(page).unwrap_err(), FreeError::TooManyRanges);
+        assert_eq!(allocator.allocated_count, 1);
+        assert_eq!(allocator.allocated_pages[0], page);
+        assert_eq!(allocator.free(page).unwrap_err(), FreeError::TooManyRanges);
+    }
+
+    #[test]
+    fn exhausted_allocator_reports_none_before_tracking_capacity() {
+        let mut allocator = conventional_allocator(0x1000, MAX_TRACKED_ALLOCATIONS as u64);
+        for _ in 0..MAX_TRACKED_ALLOCATIONS {
+            assert!(allocator.allocate_one().unwrap().is_some());
+        }
+
+        assert_eq!(allocator.allocate_one().unwrap(), None);
     }
 }
