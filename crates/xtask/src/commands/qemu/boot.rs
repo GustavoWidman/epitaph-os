@@ -14,6 +14,8 @@ pub(crate) const MARKER_CASES: &[BootMarkerCase] = &[
     BootMarkerCase::MEMORY_AARCH64,
     BootMarkerCase::MMU_X86_64,
     BootMarkerCase::MMU_AARCH64,
+    BootMarkerCase::VM_TABLES_X86_64,
+    BootMarkerCase::VM_TABLES_AARCH64,
 ];
 
 #[derive(Clone, Copy)]
@@ -30,7 +32,8 @@ impl BootMarkerCase {
     fn features(self) -> &'static [&'static str] {
         match self.id {
             "boot::x86_64" | "boot::aarch64" => NO_FEATURES,
-            "memory::x86_64" | "memory::aarch64" | "mmu::x86_64" | "mmu::aarch64" => KTEST_FEATURES,
+            "memory::x86_64" | "memory::aarch64" | "mmu::x86_64" | "mmu::aarch64"
+            | "vm_tables::x86_64" | "vm_tables::aarch64" => KTEST_FEATURES,
             _ => NO_FEATURES,
         }
     }
@@ -69,6 +72,18 @@ impl BootMarkerCase {
         id: "mmu::aarch64",
         target: Target::Aarch64,
         marker: "Epitaph mmu smoke introspect=ok",
+    };
+
+    pub(crate) const VM_TABLES_X86_64: Self = Self {
+        id: "vm_tables::x86_64",
+        target: Target::X86_64,
+        marker: "Epitaph vm tables introspect=ok",
+    };
+
+    pub(crate) const VM_TABLES_AARCH64: Self = Self {
+        id: "vm_tables::aarch64",
+        target: Target::Aarch64,
+        marker: "Epitaph vm tables introspect=ok",
     };
 }
 
