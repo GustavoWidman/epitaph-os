@@ -1,14 +1,8 @@
 use crate::exception::ExceptionKind;
 
-pub trait ExceptionClassifier {
+pub trait Exceptions {
     type Code: Copy;
 
-    fn classify_exception(code: Self::Code) -> ExceptionKind;
-}
-
-pub fn classify<C>(code: C::Code) -> ExceptionKind
-where
-    C: ExceptionClassifier,
-{
-    C::classify_exception(code)
+    fn install(self);
+    fn classify(self, code: Self::Code) -> ExceptionKind;
 }

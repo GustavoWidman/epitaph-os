@@ -1,5 +1,4 @@
-use crate::arch;
-use crate::serial;
+use crate::arch::Arch;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExceptionKind {
@@ -47,36 +46,44 @@ pub trait ExceptionSink {
 
 pub struct SerialExceptionSink;
 
-impl ExceptionSink for SerialExceptionSink {
-    fn handle(&self, context: &ExceptionContext) -> ! {
-        serial::write_str("Epitaph exception kind=");
-        serial::write_str(context.kind.as_str());
-        if let Some(address) = context.faulting_address {
-            serial::write_str(" fault_addr=");
-            write_usize_hex(address);
-        }
-        if let Some(address) = context.instruction_pointer {
-            serial::write_str(" ip=");
-            write_usize_hex(address);
-        }
-        serial::write_str("\r\n");
-        arch::halt()
+impl SerialExceptionSink {
+    pub const fn new() -> Self {
+        Self
     }
 }
 
-pub fn serial_exception_sink() -> SerialExceptionSink {
-    SerialExceptionSink
+impl Default for SerialExceptionSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExceptionSink for SerialExceptionSink {
+    fn handle(&self, context: &ExceptionContext) -> ! {
+        Arch::serial().write_str("Epitaph exception kind=");
+        Arch::serial().write_str(context.kind.as_str());
+        if let Some(address) = context.faulting_address {
+            Arch::serial().write_str(" fault_addr=");
+            write_usize_hex(address);
+        }
+        if let Some(address) = context.instruction_pointer {
+            Arch::serial().write_str(" ip=");
+            write_usize_hex(address);
+        }
+        Arch::serial().write_str("\r\n");
+        Arch::cpu().halt()
+    }
 }
 
 fn write_usize_hex(value: usize) {
-    serial::write_str("0x");
+    Arch::serial().write_str("0x");
     write_u64_hex(value as u64);
 }
 
 fn write_u64_hex(value: u64) {
     for index in (0..16).rev() {
         let digit = ((value >> (index * 4)) & 0xf) as u8;
-        serial::write_byte(match digit {
+        Arch::serial().write_byte(match digit {
             0..=9 => b'0' + digit,
             _ => b'a' + (digit - 10),
         });

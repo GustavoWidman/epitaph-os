@@ -2,7 +2,6 @@
 
 pub mod arch;
 pub mod exception;
-pub mod serial;
 
 use core::mem;
 
@@ -12,8 +11,8 @@ use epitaph_boot::{
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
-    serial::write_str("Epitaph kernel entered\r\n");
-    arch::install_exception_handlers();
+    arch::Arch::serial().write_str("Epitaph kernel entered\r\n");
+    arch::Arch::exceptions().install();
 
     report_boot_info(boot_info);
 
@@ -23,7 +22,7 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     }
 
     #[cfg(not(feature = "gdbstub-breakpoint-test"))]
-    arch::halt()
+    arch::Arch::cpu().halt()
 }
 
 fn report_boot_info(boot_info: *const BootInfo) {
@@ -31,10 +30,10 @@ fn report_boot_info(boot_info: *const BootInfo) {
         if boot_info.version == BOOT_INFO_VERSION {
             report_memory_map(boot_info);
         } else {
-            serial::write_str("Epitaph boot info version mismatch\r\n");
+            arch::Arch::serial().write_str("Epitaph boot info version mismatch\r\n");
         }
     } else {
-        serial::write_str("Epitaph boot info pointer null\r\n");
+        arch::Arch::serial().write_str("Epitaph boot info pointer null\r\n");
     }
 }
 
@@ -45,7 +44,7 @@ fn report_memory_map(boot_info: &BootInfo) {
             .memory_map_len
             .is_multiple_of(boot_info.memory_map_desc_size)
     {
-        serial::write_str("Epitaph boot info memory map invalid\r\n");
+        arch::Arch::serial().write_str("Epitaph boot info memory map invalid\r\n");
         return;
     }
 
@@ -55,7 +54,7 @@ fn report_memory_map(boot_info: &BootInfo) {
 
     for index in 0..descriptor_count {
         let Some(offset) = index.checked_mul(boot_info.memory_map_desc_size) else {
-            serial::write_str("Epitaph boot info memory map invalid\r\n");
+            arch::Arch::serial().write_str("Epitaph boot info memory map invalid\r\n");
             return;
         };
         let descriptor = unsafe {
@@ -70,15 +69,15 @@ fn report_memory_map(boot_info: &BootInfo) {
         }
     }
 
-    serial::write_str("Epitaph boot info mmap_descs=");
+    arch::Arch::serial().write_str("Epitaph boot info mmap_descs=");
     write_usize(descriptor_count);
-    serial::write_str(" usable=");
+    arch::Arch::serial().write_str(" usable=");
     write_usize(usable);
-    serial::write_str(" reserved=");
+    arch::Arch::serial().write_str(" reserved=");
     write_usize(reserved);
-    serial::write_str(" bytes=");
+    arch::Arch::serial().write_str(" bytes=");
     write_usize(boot_info.memory_map_len);
-    serial::write_str("\r\n");
+    arch::Arch::serial().write_str("\r\n");
 }
 
 fn write_usize(value: usize) {
@@ -87,7 +86,7 @@ fn write_usize(value: usize) {
 
 fn write_u64(mut value: u64) {
     if value == 0 {
-        serial::write_byte(b'0');
+        arch::Arch::serial().write_byte(b'0');
         return;
     }
 
@@ -102,6 +101,6 @@ fn write_u64(mut value: u64) {
 
     while len != 0 {
         len -= 1;
-        serial::write_byte(buffer[len]);
+        arch::Arch::serial().write_byte(buffer[len]);
     }
 }

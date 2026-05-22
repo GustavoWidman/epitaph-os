@@ -6,37 +6,20 @@ pub mod aarch64;
 pub mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
-pub use aarch64::{arch_entry, halt};
+pub use aarch64::arch_entry;
 #[cfg(target_arch = "x86_64")]
-pub use x86_64::{arch_entry, halt};
+pub use x86_64::arch_entry;
 
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn install_exception_handlers() {}
+pub type Arch = aarch64::Arch;
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn install_exception_handlers() {
-    x86_64::install_exception_handlers()
-}
+pub type Arch = x86_64::Arch;
 
 #[cfg(all(target_arch = "aarch64", feature = "gdbstub-breakpoint-test"))]
 pub(crate) fn run_gdbstub_breakpoint_test() -> ! {
-    halt()
+    Arch::cpu().halt()
 }
 #[cfg(all(target_arch = "x86_64", feature = "gdbstub-breakpoint-test"))]
 pub(crate) fn run_gdbstub_breakpoint_test() -> ! {
     x86_64::run_gdbstub_breakpoint_test()
-}
-
-#[cfg(target_arch = "aarch64")]
-type Arch = aarch64::Arch;
-#[cfg(target_arch = "x86_64")]
-type Arch = x86_64::Arch;
-
-pub(crate) mod serial {
-    pub(crate) fn write_byte(byte: u8) {
-        super::contract::serial::write_byte::<super::Arch>(byte)
-    }
-
-    pub(crate) fn write_str(message: &str) {
-        super::contract::serial::write_str::<super::Arch>(message)
-    }
 }

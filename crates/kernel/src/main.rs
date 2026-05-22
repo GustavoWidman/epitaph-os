@@ -10,5 +10,5 @@ use kernel as _;
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    kernel::arch::halt()
+    kernel::arch::Arch::cpu().halt()
 }
