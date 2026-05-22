@@ -4,15 +4,14 @@ pub mod arch;
 pub mod exception;
 pub mod memory;
 pub mod sync;
+#[cfg(feature = "ktest")]
+pub mod test;
 
 use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
 
-use crate::{
-    arch::contract::mmu::TranslationState,
-    memory::{
-        physical::{AllocateError, InitError, PhysicalAddress},
-        pmm::{self, GlobalInitError, PhysicalMemory},
-    },
+use crate::memory::{
+    physical::{InitError, PhysicalAddress},
+    pmm::{self, GlobalInitError},
 };
 
 #[unsafe(no_mangle)]
@@ -22,12 +21,21 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     report_boot_info(boot_info);
 
-    #[cfg(feature = "probe")]
-    {
-        arch::run_probe();
-    }
+    finish_boot()
+}
 
-    #[cfg(not(feature = "probe"))]
+#[cfg(feature = "ktest")]
+fn finish_boot() -> ! {
+    test::run()
+}
+
+#[cfg(all(not(feature = "ktest"), feature = "probe"))]
+fn finish_boot() -> ! {
+    arch::run_probe()
+}
+
+#[cfg(all(not(feature = "ktest"), not(feature = "probe")))]
+fn finish_boot() -> ! {
     arch::Arch::cpu().halt()
 }
 
@@ -111,64 +119,6 @@ fn report_physical_memory(boot_info: &BootInfo) {
     arch::Arch::serial().write_str(" pages=");
     write_usize(pages);
     arch::Arch::serial().write_str("\r\n");
-
-    run_pmm_smoke(physical_memory);
-}
-
-fn run_pmm_smoke(physical_memory: PhysicalMemory) {
-    let before_pages = match physical_memory.available_pages() {
-        Ok(pages) => pages,
-        Err(err) => {
-            write_pmm_init_error(err);
-            return;
-        }
-    };
-
-    let first = match smoke_allocate(physical_memory) {
-        Some(page) => page,
-        None => return,
-    };
-    let second = match smoke_allocate(physical_memory) {
-        Some(page) => page,
-        None => {
-            let _ = physical_memory.free(first);
-            arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
-            return;
-        }
-    };
-
-    let free_second_ok = physical_memory.free(second).is_ok();
-    let free_first_ok = physical_memory.free(first).is_ok();
-    if !free_second_ok || !free_first_ok {
-        arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
-        return;
-    }
-
-    let verify_first = match smoke_allocate(physical_memory) {
-        Some(page) => page,
-        None => return,
-    };
-    let verify_second = match smoke_allocate(physical_memory) {
-        Some(page) => page,
-        None => {
-            let _ = physical_memory.free(verify_first);
-            arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
-            return;
-        }
-    };
-
-    let order_ok = verify_first == first && verify_second == second;
-    let cleanup_second_ok = physical_memory.free(verify_second).is_ok();
-    let cleanup_first_ok = physical_memory.free(verify_first).is_ok();
-    let cleanup_ok = cleanup_second_ok
-        && cleanup_first_ok
-        && matches!(physical_memory.available_pages(), Ok(pages) if pages == before_pages);
-
-    if order_ok && cleanup_ok {
-        arch::Arch::serial().write_str("Epitaph pmm smoke free=ok\r\n");
-    } else {
-        arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
-    }
 }
 
 fn report_mmu() {
@@ -181,44 +131,6 @@ fn report_mmu() {
         Some(root_table) => write_physical_address(root_table),
         None => arch::Arch::serial().write_str("none"),
     }
-    arch::Arch::serial().write_str("\r\n");
-
-    if has_active_translation(state) {
-        arch::Arch::serial().write_str("Epitaph mmu smoke introspect=ok\r\n");
-    }
-}
-
-fn has_active_translation(state: TranslationState) -> bool {
-    match state.root_table {
-        Some(root_table) => {
-            state.enabled
-                && root_table.as_u64() != 0
-                && root_table.as_u64() % memory::physical::PAGE_SIZE as u64 == 0
-        }
-        None => false,
-    }
-}
-
-fn smoke_allocate(physical_memory: PhysicalMemory) -> Option<memory::physical::PhysicalAddress> {
-    match physical_memory.allocate_one() {
-        Ok(Some(page)) => Some(page),
-        Ok(None) => {
-            arch::Arch::serial().write_str("Epitaph pmm smoke free=err\r\n");
-            None
-        }
-        Err(err) => {
-            write_pmm_allocate_error(err);
-            None
-        }
-    }
-}
-
-fn write_pmm_allocate_error(err: AllocateError) {
-    arch::Arch::serial().write_str("Epitaph pmm alloc=err kind=");
-    let label = match err {
-        AllocateError::TrackingCapacityExceeded => "tracking-capacity-exceeded",
-    };
-    arch::Arch::serial().write_str(label);
     arch::Arch::serial().write_str("\r\n");
 }
 
