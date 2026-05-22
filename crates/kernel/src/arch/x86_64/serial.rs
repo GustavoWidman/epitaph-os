@@ -1,22 +1,33 @@
-use crate::arch::contract::serial::Serial;
+use crate::arch::contract::serial;
 
-use super::Arch;
+pub struct SerialPort;
 
 const COM1_DATA: u16 = 0x3f8;
+static SERIAL: SerialPort = SerialPort;
 
-impl Serial for Arch {
-    fn write_byte(byte: u8) {
-        write_byte(byte)
+pub(super) fn serial() -> &'static SerialPort {
+    &SERIAL
+}
+
+impl SerialPort {
+    pub fn write_byte(&self, byte: u8) {
+        <Self as serial::Serial>::write_byte(self, byte)
+    }
+
+    pub fn write_str(&self, message: &str) {
+        <Self as serial::Serial>::write_str(self, message)
     }
 }
 
-fn write_byte(byte: u8) {
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") COM1_DATA,
-            in("al") byte,
-            options(nomem, nostack, preserves_flags)
-        );
+impl serial::Serial for SerialPort {
+    fn write_byte(&self, byte: u8) {
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") COM1_DATA,
+                in("al") byte,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
     }
 }

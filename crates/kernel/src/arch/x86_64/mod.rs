@@ -1,7 +1,6 @@
 use epitaph_boot::BootInfo;
 
 use crate::arch::contract;
-use crate::exception::ExceptionKind;
 
 mod boot;
 mod cpu;
@@ -13,21 +12,41 @@ pub struct Arch;
 
 const _: () = contract::assert_arch::<Arch>();
 
+impl Arch {
+    pub fn cpu() -> cpu::Cpu {
+        <Self as contract::Arch>::cpu()
+    }
+
+    pub fn serial() -> &'static serial::SerialPort {
+        <Self as contract::Arch>::serial()
+    }
+
+    pub fn exceptions() -> exception::Exceptions {
+        <Self as contract::Arch>::exceptions()
+    }
+}
+
+impl contract::Arch for Arch {
+    type Cpu = cpu::Cpu;
+    type Serial = serial::SerialPort;
+    type Exceptions = exception::Exceptions;
+
+    fn cpu() -> Self::Cpu {
+        cpu::Cpu
+    }
+
+    fn serial() -> &'static Self::Serial {
+        serial::serial()
+    }
+
+    fn exceptions() -> Self::Exceptions {
+        exception::Exceptions
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_entry(boot_info: *const BootInfo) -> ! {
-    contract::boot::arch_entry::<Arch>(boot_info)
-}
-
-pub fn classify_exception_vector(vector: u8) -> ExceptionKind {
-    contract::exception::classify::<Arch>(vector)
-}
-
-pub fn halt() -> ! {
-    contract::cpu::halt::<Arch>()
-}
-
-pub(crate) fn install_exception_handlers() {
-    exception::install()
+    <Arch as contract::boot::BootEntry>::arch_entry(boot_info)
 }
 
 #[cfg(feature = "gdbstub-breakpoint-test")]
