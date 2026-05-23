@@ -9,11 +9,12 @@ use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
 use uefi::Status;
 
 use crate::{
-    arch::{Arch, CurrentArch},
+    arch::{Arch, CurrentArch, MAX_PAGE_TABLE_REPORT_PAGES},
     elf::KernelImage,
 };
 
 const PAGE_SIZE: usize = 4096;
+const PAGE_TABLE_PAGE_BYTES: usize = size_of::<u64>();
 
 pub(crate) fn boot() -> Result<Infallible, Status> {
     let image_handle = boot::image_handle();
@@ -72,17 +73,34 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     drop(root);
     drop(fs);
 
+    let handoff_len = size_of::<BootInfo>()
+        .checked_add(MAX_PAGE_TABLE_REPORT_PAGES * PAGE_TABLE_PAGE_BYTES)
+        .ok_or(Status::LOAD_ERROR)?;
     let boot_info_allocation = boot::allocate_pages(
         AllocateType::AnyPages,
         MemoryType::LOADER_DATA,
-        page_count(size_of::<BootInfo>()).ok_or(Status::LOAD_ERROR)?,
+        page_count(handoff_len).ok_or(Status::LOAD_ERROR)?,
     )
     .map_err(|err| err.status())?;
 
     let memory_map = unsafe { boot::exit_boot_services(MemoryType::LOADER_DATA) };
     let meta = memory_map.meta();
     let page_tables = CurrentArch::page_table_report();
+    let page_table_pages = page_tables.pages();
     let boot_info = boot_info_allocation.as_ptr().cast::<BootInfo>();
+    let page_table_pages_ptr = if page_table_pages.is_empty() {
+        0
+    } else {
+        let pages_ptr = unsafe { boot_info.byte_add(size_of::<BootInfo>()).cast::<u64>() };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                page_table_pages.as_ptr(),
+                pages_ptr,
+                page_table_pages.len(),
+            );
+        }
+        pages_ptr as usize
+    };
     unsafe {
         boot_info.write(BootInfo {
             version: BOOT_INFO_VERSION,
@@ -93,8 +111,8 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             kernel_image_start,
             kernel_image_len,
             page_table_root: page_tables.root,
-            page_table_pages_ptr: page_tables.pages_ptr,
-            page_table_pages_len: page_tables.pages_len,
+            page_table_pages_ptr,
+            page_table_pages_len: page_table_pages.len(),
             page_table_page_size: page_tables.page_size,
             page_table_ownership: page_tables.ownership,
             ..BootInfo::default()
@@ -178,9 +196,12 @@ fn file_info_status(err: uefi::Error<Option<usize>>) -> Status {
 }
 
 fn page_count(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+
     len.checked_add(PAGE_SIZE - 1)
         .map(|value| value / PAGE_SIZE)
-        .filter(|pages| *pages > 0)
 }
 
 fn align_down(value: u64, align: u64) -> u64 {

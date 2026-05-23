@@ -97,7 +97,7 @@ impl BootMarkerCase {
     pub(crate) const PAGE_TABLES_X86_64: Self = Self {
         id: "page_tables::x86_64",
         target: Target::X86_64,
-        marker: "Epitaph page tables ownership=unknown mutate=refused",
+        marker: "Epitaph page tables ownership=firmware-reserved mutate=refused",
     };
 
     pub(crate) const PAGE_TABLES_AARCH64: Self = Self {

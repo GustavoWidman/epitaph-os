@@ -41,22 +41,41 @@ pub(crate) trait Arch: BootImage + PageTableReporting + KernelEntry {
     }
 }
 
+pub(crate) const MAX_PAGE_TABLE_REPORT_PAGES: usize = 1;
+
 pub(crate) struct PageTableReport {
     pub root: u64,
-    pub pages_ptr: usize,
-    pub pages_len: usize,
+    pages: [u64; MAX_PAGE_TABLE_REPORT_PAGES],
+    pages_len: usize,
     pub page_size: u64,
     pub ownership: u32,
 }
 
 impl PageTableReport {
-    const fn unknown() -> Self {
+    pub const fn unknown() -> Self {
         Self {
             root: 0,
-            pages_ptr: 0,
+            pages: [0; MAX_PAGE_TABLE_REPORT_PAGES],
             pages_len: 0,
             page_size: 0,
             ownership: PAGE_TABLE_OWNERSHIP_UNKNOWN,
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn with_page(root: u64, page_size: u64, ownership: u32) -> Self {
+        let mut pages = [0; MAX_PAGE_TABLE_REPORT_PAGES];
+        pages[0] = root;
+        Self {
+            root,
+            pages,
+            pages_len: 1,
+            page_size,
+            ownership,
+        }
+    }
+
+    pub fn pages(&self) -> &[u64] {
+        &self.pages[..self.pages_len]
     }
 }
