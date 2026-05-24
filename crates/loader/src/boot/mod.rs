@@ -83,27 +83,23 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     )
     .map_err(|err| err.status())?;
 
-    let memory_map = unsafe { boot::exit_boot_services(MemoryType::LOADER_DATA) };
-    let meta = memory_map.meta();
-    let page_tables = CurrentArch::page_table_report();
+    let boot_info = boot_info_allocation.as_ptr().cast::<BootInfo>();
+    let page_table_pages_ptr = unsafe { boot_info.byte_add(size_of::<BootInfo>()).cast::<u64>() };
+    let page_table_page_storage =
+        unsafe { slice::from_raw_parts_mut(page_table_pages_ptr, MAX_PAGE_TABLE_REPORT_PAGES) };
+    let pre_exit_memory_map =
+        boot::memory_map(MemoryType::LOADER_DATA).map_err(|err| err.status())?;
+    let max_physical_address = max_physical_address(&pre_exit_memory_map)?;
+    let page_tables =
+        CurrentArch::build_kernel_page_tables(max_physical_address, page_table_page_storage)?;
     if page_tables.failed() {
         return Err(Status::LOAD_ERROR);
     }
+    drop(pre_exit_memory_map);
+
+    let memory_map = unsafe { boot::exit_boot_services(MemoryType::LOADER_DATA) };
+    let meta = memory_map.meta();
     let page_table_pages = page_tables.pages();
-    let boot_info = boot_info_allocation.as_ptr().cast::<BootInfo>();
-    let page_table_pages_ptr = if page_table_pages.is_empty() {
-        0
-    } else {
-        let pages_ptr = unsafe { boot_info.byte_add(size_of::<BootInfo>()).cast::<u64>() };
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                page_table_pages.as_ptr(),
-                pages_ptr,
-                page_table_pages.len(),
-            );
-        }
-        pages_ptr as usize
-    };
     unsafe {
         boot_info.write(BootInfo {
             version: BOOT_INFO_VERSION,
@@ -114,7 +110,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             kernel_image_start,
             kernel_image_len,
             page_table_root: page_tables.root,
-            page_table_pages_ptr,
+            page_table_pages_ptr: page_table_pages_ptr as usize,
             page_table_pages_len: page_table_pages.len(),
             page_table_page_size: page_tables.page_size,
             page_table_ownership: page_tables.ownership,
@@ -122,7 +118,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
         });
     }
 
-    CurrentArch::enter_kernel(entry, boot_info)
+    CurrentArch::enter_kernel(entry, boot_info, &page_tables)
 }
 
 fn read_exact(
@@ -215,4 +211,20 @@ fn align_up(value: u64, align: u64) -> Option<u64> {
     value
         .checked_add(align - 1)
         .map(|value| align_down(value, align))
+}
+
+fn max_physical_address(memory_map: &impl uefi::mem::memory_map::MemoryMap) -> Result<u64, Status> {
+    let mut max_end = 0_u64;
+    for descriptor in memory_map.entries() {
+        let bytes = descriptor
+            .page_count
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(Status::LOAD_ERROR)?;
+        let end = descriptor
+            .phys_start
+            .checked_add(bytes)
+            .ok_or(Status::LOAD_ERROR)?;
+        max_end = max_end.max(end);
+    }
+    Ok(max_end)
 }

@@ -1,13 +1,19 @@
-use core::{arch::asm, slice};
+use core::{arch::asm, ptr, slice};
 
-use epitaph_boot::{BootInfo, PAGE_TABLE_OWNERSHIP_FIRMWARE_ACTIVE_RESERVED};
-use uefi::cstr16;
+use epitaph_boot::{BootInfo, PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED};
+use uefi::{
+    boot::{self, AllocateType, MemoryType},
+    cstr16, Status,
+};
 
-use super::{BootImage, KernelEntry, PageTablePageInsert, PageTableReport, PageTableReporting};
+use super::{BootImage, KernelEntry, LoaderPageTables, PageTablePageInsert, PageTableReport};
 
 const PAGE_SIZE_4K: u64 = 4096;
 const ENTRIES_PER_TABLE: usize = 512;
 const TTBR0_EL1_BADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
+const TTBR0_EL1_ASID_MASK: u64 = 0xffff_0000_0000_0000;
+const TTBR0_EL1_CNP_BIT: u64 = 1 << 0;
+const TTBR0_EL1_METADATA_MASK: u64 = TTBR0_EL1_ASID_MASK | TTBR0_EL1_CNP_BIT;
 const PAGE_TABLE_ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 const DESCRIPTOR_VALID_BIT: u64 = 1 << 0;
 const DESCRIPTOR_TABLE_OR_PAGE_BIT: u64 = 1 << 1;
@@ -27,53 +33,108 @@ impl BootImage for Aarch64 {
     }
 }
 
-impl PageTableReporting for Aarch64 {
-    fn page_table_report() -> PageTableReport {
+impl LoaderPageTables for Aarch64 {
+    fn build_kernel_page_tables<'a>(
+        max_physical_address: u64,
+        page_storage: &'a mut [u64],
+    ) -> Result<PageTableReport<'a>, Status> {
         let root = active_root_page();
         let Some(root_level) = root_level(read_tcr_el1()) else {
-            return PageTableReport::unknown();
+            return Err(Status::UNSUPPORTED);
         };
         if root == 0 {
-            return PageTableReport::unknown();
+            return Err(Status::LOAD_ERROR);
         }
 
+        let new_root = allocate_table_page(max_physical_address)?;
         let mut report = PageTableReport::new(
-            root,
+            new_root,
             PAGE_SIZE_4K,
-            PAGE_TABLE_OWNERSHIP_FIRMWARE_ACTIVE_RESERVED,
+            PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED,
+            page_storage,
         );
-        walk_page_tables(root, root_level, &mut report);
-        report
+        clone_table(
+            new_root,
+            root,
+            root_level,
+            max_physical_address,
+            &mut report,
+        )?;
+        if report.failed() {
+            return Err(Status::LOAD_ERROR);
+        }
+        Ok(report)
     }
 }
 
-fn walk_page_tables(table: u64, level: usize, report: &mut PageTableReport) {
-    if level == 3 || report.root == 0 {
-        return;
+fn clone_table(
+    dst_table: u64,
+    src_table: u64,
+    level: usize,
+    max_physical_address: u64,
+    report: &mut PageTableReport,
+) -> Result<(), Status> {
+    if level > 3 {
+        report.fail();
+        return Err(Status::LOAD_ERROR);
     }
 
-    for entry in table_entries(table) {
+    let src_entries = table_entries(src_table);
+    let dst_entries = table_entries_mut(dst_table);
+    dst_entries.copy_from_slice(src_entries);
+
+    if level == 3 {
+        return Ok(());
+    }
+
+    for entry in dst_entries.iter_mut() {
         if !descriptor_valid(*entry) || !is_table_descriptor(*entry, level) {
             continue;
         }
 
-        let child = descriptor_address(*entry);
-        match report.push_page(child) {
-            PageTablePageInsert::Inserted => walk_page_tables(child, level + 1, report),
-            PageTablePageInsert::AlreadyPresent => continue,
-            PageTablePageInsert::Failed => {
+        let src_child = descriptor_address(*entry);
+        let dst_child = allocate_table_page(max_physical_address)?;
+        match report.push_page(dst_child) {
+            PageTablePageInsert::Inserted => {}
+            PageTablePageInsert::AlreadyPresent => {
                 report.fail();
-                return;
+                return Err(Status::LOAD_ERROR);
             }
+            PageTablePageInsert::Failed => return Err(Status::LOAD_ERROR),
         }
-        if report.root == 0 {
-            return;
-        }
+        clone_table(
+            dst_child,
+            src_child,
+            level + 1,
+            max_physical_address,
+            report,
+        )?;
+        *entry = descriptor_with_address(*entry, dst_child);
     }
+
+    Ok(())
+}
+
+fn allocate_table_page(max_physical_address: u64) -> Result<u64, Status> {
+    let page = boot::allocate_pages(
+        AllocateType::MaxAddress(max_physical_address),
+        MemoryType::LOADER_DATA,
+        1,
+    )
+    .map_err(|err| err.status())?;
+    let address = page.as_ptr() as u64;
+    unsafe {
+        ptr::write_bytes(address as *mut u8, 0, PAGE_SIZE_4K as usize);
+    }
+    Ok(address)
 }
 
 fn table_entries(table: u64) -> &'static [u64] {
     unsafe { slice::from_raw_parts(table as *const u64, ENTRIES_PER_TABLE) }
+}
+
+fn table_entries_mut(table: u64) -> &'static mut [u64] {
+    unsafe { slice::from_raw_parts_mut(table as *mut u64, ENTRIES_PER_TABLE) }
 }
 
 fn active_root_page() -> u64 {
@@ -136,11 +197,16 @@ const fn descriptor_address(descriptor: u64) -> u64 {
     descriptor & PAGE_TABLE_ADDRESS_MASK
 }
 
+const fn descriptor_with_address(descriptor: u64, address: u64) -> u64 {
+    address | (descriptor & !PAGE_TABLE_ADDRESS_MASK) | DESCRIPTOR_VALID_BIT
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        descriptor_address, descriptor_valid, is_table_descriptor, mask_ttbr0_root, root_level,
-        DESCRIPTOR_TABLE_OR_PAGE_BIT, DESCRIPTOR_VALID_BIT, TCR_TG0_4KIB,
+        descriptor_address, descriptor_valid, descriptor_with_address, is_table_descriptor,
+        mask_ttbr0_root, root_level, DESCRIPTOR_TABLE_OR_PAGE_BIT, DESCRIPTOR_VALID_BIT,
+        TCR_TG0_4KIB,
     };
 
     #[test]
@@ -176,13 +242,41 @@ mod tests {
         assert!(!is_table_descriptor(table, 3));
         assert_eq!(descriptor_address(table), 0x0000_0000_1234_5000);
     }
+
+    #[test]
+    fn rewrites_descriptor_address_and_keeps_flags() {
+        let descriptor = DESCRIPTOR_VALID_BIT | DESCRIPTOR_TABLE_OR_PAGE_BIT | 0x1234_5000;
+
+        assert_eq!(
+            descriptor_with_address(descriptor, 0xabcd_e000),
+            DESCRIPTOR_VALID_BIT | DESCRIPTOR_TABLE_OR_PAGE_BIT | 0x0000_0000_abcd_e000
+        );
+    }
 }
 
 impl KernelEntry for Aarch64 {
-    fn enter_kernel(entry: u64, boot_info: *const BootInfo) -> ! {
-        let entry_fn: unsafe extern "C" fn(*const BootInfo) -> ! =
-            unsafe { core::mem::transmute(entry as usize) };
-        unsafe { entry_fn(boot_info) }
+    fn enter_kernel(entry: u64, boot_info: *const BootInfo, page_tables: &PageTableReport) -> ! {
+        if page_tables.root == 0 {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        let ttbr0 = page_tables.root | (read_ttbr0_el1() & TTBR0_EL1_METADATA_MASK);
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "msr ttbr0_el1, {ttbr0}",
+                "isb",
+                "tlbi vmalle1",
+                "dsb ish",
+                "isb",
+                "br {entry}",
+                entry = in(reg) entry,
+                ttbr0 = in(reg) ttbr0,
+                in("x0") boot_info,
+                options(noreturn, nostack)
+            );
+        }
     }
 }
 

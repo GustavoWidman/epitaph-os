@@ -1,4 +1,5 @@
 use epitaph_boot::{BootInfo, PAGE_TABLE_OWNERSHIP_UNKNOWN};
+use uefi::Status;
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -15,15 +16,19 @@ pub(crate) trait BootImage {
     fn kernel_path() -> &'static uefi::CStr16;
 }
 
-pub(crate) trait PageTableReporting {
-    fn page_table_report() -> PageTableReport;
+pub(crate) trait LoaderPageTables {
+    fn build_kernel_page_tables<'a>(
+        max_physical_address: u64,
+        page_storage: &'a mut [u64],
+    ) -> Result<PageTableReport<'a>, Status>;
 }
 
 pub(crate) trait KernelEntry {
-    fn enter_kernel(entry: u64, boot_info: *const BootInfo) -> !;
+    fn enter_kernel(entry: u64, boot_info: *const BootInfo, page_tables: &PageTableReport<'_>)
+        -> !;
 }
 
-pub(crate) trait Arch: BootImage + PageTableReporting + KernelEntry {
+pub(crate) trait Arch: BootImage + LoaderPageTables + KernelEntry {
     fn file_buffer_max_address() -> u64 {
         <Self as BootImage>::file_buffer_max_address()
     }
@@ -32,12 +37,19 @@ pub(crate) trait Arch: BootImage + PageTableReporting + KernelEntry {
         <Self as BootImage>::kernel_path()
     }
 
-    fn page_table_report() -> PageTableReport {
-        <Self as PageTableReporting>::page_table_report()
+    fn build_kernel_page_tables<'a>(
+        max_physical_address: u64,
+        page_storage: &'a mut [u64],
+    ) -> Result<PageTableReport<'a>, Status> {
+        <Self as LoaderPageTables>::build_kernel_page_tables(max_physical_address, page_storage)
     }
 
-    fn enter_kernel(entry: u64, boot_info: *const BootInfo) -> ! {
-        <Self as KernelEntry>::enter_kernel(entry, boot_info)
+    fn enter_kernel(
+        entry: u64,
+        boot_info: *const BootInfo,
+        page_tables: &PageTableReport<'_>,
+    ) -> ! {
+        <Self as KernelEntry>::enter_kernel(entry, boot_info, page_tables)
     }
 }
 
@@ -49,31 +61,20 @@ pub(crate) enum PageTablePageInsert {
     Failed,
 }
 
-pub(crate) struct PageTableReport {
+pub(crate) struct PageTableReport<'a> {
     pub root: u64,
-    pages: [u64; MAX_PAGE_TABLE_REPORT_PAGES],
+    pages: &'a mut [u64],
     pages_len: usize,
     pub page_size: u64,
     pub ownership: u32,
     failed: bool,
 }
 
-impl PageTableReport {
-    pub const fn unknown() -> Self {
-        Self {
-            root: 0,
-            pages: [0; MAX_PAGE_TABLE_REPORT_PAGES],
-            pages_len: 0,
-            page_size: 0,
-            ownership: PAGE_TABLE_OWNERSHIP_UNKNOWN,
-            failed: false,
-        }
-    }
-
-    pub fn new(root: u64, page_size: u64, ownership: u32) -> Self {
+impl<'a> PageTableReport<'a> {
+    pub fn new(root: u64, page_size: u64, ownership: u32, pages: &'a mut [u64]) -> Self {
         let mut report = Self {
             root,
-            pages: [0; MAX_PAGE_TABLE_REPORT_PAGES],
+            pages,
             pages_len: 0,
             page_size,
             ownership,
@@ -101,7 +102,10 @@ impl PageTableReport {
     }
 
     pub fn fail(&mut self) {
-        *self = Self::unknown();
+        self.root = 0;
+        self.pages_len = 0;
+        self.page_size = 0;
+        self.ownership = PAGE_TABLE_OWNERSHIP_UNKNOWN;
         self.failed = true;
     }
 
@@ -120,7 +124,8 @@ mod tests {
 
     #[test]
     fn deduplicates_pages() {
-        let mut report = PageTableReport::new(0x1000, 4096, 1);
+        let mut pages = [0; super::MAX_PAGE_TABLE_REPORT_PAGES];
+        let mut report = PageTableReport::new(0x1000, 4096, 1, &mut pages);
 
         assert!(matches!(
             report.push_page(0x1000),
@@ -139,7 +144,8 @@ mod tests {
 
     #[test]
     fn fail_resets_to_unknown() {
-        let mut report = PageTableReport::new(0x1000, 4096, 1);
+        let mut pages = [0; super::MAX_PAGE_TABLE_REPORT_PAGES];
+        let mut report = PageTableReport::new(0x1000, 4096, 1, &mut pages);
         report.fail();
 
         assert_eq!(report.root, 0);
@@ -150,7 +156,8 @@ mod tests {
 
     #[test]
     fn overflow_fails_closed() {
-        let mut report = PageTableReport::new(0x1000, 4096, 1);
+        let mut pages = [0; super::MAX_PAGE_TABLE_REPORT_PAGES];
+        let mut report = PageTableReport::new(0x1000, 4096, 1, &mut pages);
         for index in 1..super::MAX_PAGE_TABLE_REPORT_PAGES {
             assert!(matches!(
                 report.push_page(((index + 1) as u64) << 12),
