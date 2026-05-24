@@ -200,16 +200,14 @@ impl Marker {
     fn description(self) -> &'static str {
         match self {
             Self::Text(expected) => expected,
-            Self::PageTables => {
-                "Epitaph page tables ownership=firmware-reserved pages>1 mutate=refused"
-            }
+            Self::PageTables => "Epitaph page tables ownership=kernel-owned pages>1 mutate=refused",
         }
     }
 }
 
 fn page_tables_marker_matches(line: &str) -> bool {
     let Some(pages) = line
-        .strip_prefix("Epitaph page tables ownership=firmware-reserved pages=")
+        .strip_prefix("Epitaph page tables ownership=kernel-owned pages=")
         .and_then(|line| line.strip_suffix(" mutate=refused"))
     else {
         return false;
