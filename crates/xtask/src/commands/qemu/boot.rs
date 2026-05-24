@@ -24,7 +24,13 @@ pub(crate) const MARKER_CASES: &[BootMarkerCase] = &[
 pub(crate) struct BootMarkerCase {
     pub id: &'static str,
     pub target: Target,
-    marker: &'static str,
+    marker: Marker,
+}
+
+#[derive(Clone, Copy)]
+enum Marker {
+    Text(&'static str),
+    PageTables,
 }
 
 const NO_FEATURES: &[&str] = &[];
@@ -49,61 +55,61 @@ impl BootMarkerCase {
     pub(crate) const BOOT_X86_64: Self = Self {
         id: "boot::x86_64",
         target: Target::X86_64,
-        marker: "Epitaph kernel entered",
+        marker: Marker::Text("Epitaph kernel entered"),
     };
 
     pub(crate) const BOOT_AARCH64: Self = Self {
         id: "boot::aarch64",
         target: Target::Aarch64,
-        marker: "Epitaph kernel entered",
+        marker: Marker::Text("Epitaph kernel entered"),
     };
 
     pub(crate) const MEMORY_X86_64: Self = Self {
         id: "memory::x86_64",
         target: Target::X86_64,
-        marker: "Epitaph pmm smoke free=ok",
+        marker: Marker::Text("Epitaph pmm smoke free=ok"),
     };
 
     pub(crate) const MEMORY_AARCH64: Self = Self {
         id: "memory::aarch64",
         target: Target::Aarch64,
-        marker: "Epitaph pmm smoke free=ok",
+        marker: Marker::Text("Epitaph pmm smoke free=ok"),
     };
 
     pub(crate) const MMU_X86_64: Self = Self {
         id: "mmu::x86_64",
         target: Target::X86_64,
-        marker: "Epitaph mmu smoke introspect=ok",
+        marker: Marker::Text("Epitaph mmu smoke introspect=ok"),
     };
 
     pub(crate) const MMU_AARCH64: Self = Self {
         id: "mmu::aarch64",
         target: Target::Aarch64,
-        marker: "Epitaph mmu smoke introspect=ok",
+        marker: Marker::Text("Epitaph mmu smoke introspect=ok"),
     };
 
     pub(crate) const VM_TABLES_X86_64: Self = Self {
         id: "vm_tables::x86_64",
         target: Target::X86_64,
-        marker: "Epitaph vm tables introspect=ok",
+        marker: Marker::Text("Epitaph vm tables introspect=ok"),
     };
 
     pub(crate) const VM_TABLES_AARCH64: Self = Self {
         id: "vm_tables::aarch64",
         target: Target::Aarch64,
-        marker: "Epitaph vm tables introspect=ok",
+        marker: Marker::Text("Epitaph vm tables introspect=ok"),
     };
 
     pub(crate) const PAGE_TABLES_X86_64: Self = Self {
         id: "page_tables::x86_64",
         target: Target::X86_64,
-        marker: "Epitaph page tables ownership=firmware-reserved mutate=refused",
+        marker: Marker::PageTables,
     };
 
     pub(crate) const PAGE_TABLES_AARCH64: Self = Self {
         id: "page_tables::aarch64",
         target: Target::Aarch64,
-        marker: "Epitaph page tables ownership=unknown mutate=refused",
+        marker: Marker::PageTables,
     };
 }
 
@@ -116,7 +122,7 @@ pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
 fn test_qemu_image_marker(
     target: Target,
     image_path: &Path,
-    expected: &'static str,
+    expected: Marker,
 ) -> Result<(), String> {
     let firmware_vars = prepare_firmware_vars(target)?;
     let runtime_image = prepare_runtime_image(target, image_path)?;
@@ -137,7 +143,7 @@ fn test_qemu_image_marker(
 fn wait_for_marker(
     mut child: Child,
     timeout: std::time::Duration,
-    expected: &'static str,
+    expected: Marker,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
 
@@ -150,11 +156,12 @@ fn wait_for_marker(
                 .wait_with_output()
                 .map_err(|err| format!("failed to collect qemu output: {err}"))?;
             let text = qemu_output_text(&output.stdout, &output.stderr);
-            return if text.contains(expected) {
+            return if expected.matches(&text) {
                 Ok(())
             } else {
                 Err(format!(
-                    "qemu exited with {status} before marker {expected:?}\n{text}"
+                    "qemu exited with {status} before marker {}\n{text}",
+                    expected.description()
                 ))
             };
         }
@@ -167,18 +174,48 @@ fn wait_for_marker(
                 .wait_with_output()
                 .map_err(|err| format!("failed to collect qemu output: {err}"))?;
             let text = qemu_output_text(&output.stdout, &output.stderr);
-            return if text.contains(expected) {
-                println!("qemu marker test observed {expected}");
+            return if expected.matches(&text) {
+                println!("qemu marker test observed {}", expected.description());
                 Ok(())
             } else {
                 Err(format!(
-                    "qemu marker test timed out before marker {expected:?}\n{text}"
+                    "qemu marker test timed out before marker {}\n{text}",
+                    expected.description()
                 ))
             };
         }
 
         thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+impl Marker {
+    fn matches(self, text: &str) -> bool {
+        match self {
+            Self::Text(expected) => text.contains(expected),
+            Self::PageTables => text.lines().any(page_tables_marker_matches),
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Text(expected) => expected,
+            Self::PageTables => {
+                "Epitaph page tables ownership=firmware-reserved pages>1 mutate=refused"
+            }
+        }
+    }
+}
+
+fn page_tables_marker_matches(line: &str) -> bool {
+    let Some(pages) = line
+        .strip_prefix("Epitaph page tables ownership=firmware-reserved pages=")
+        .and_then(|line| line.strip_suffix(" mutate=refused"))
+    else {
+        return false;
+    };
+
+    pages.parse::<usize>().is_ok_and(|pages| pages > 1)
 }
 
 fn qemu_output_text(stdout: &[u8], stderr: &[u8]) -> String {

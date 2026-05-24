@@ -18,10 +18,10 @@ impl KernelTest for PageTablesTest {
 
         if self.refuses_mutation(ownership, translation_state) {
             write_event(self.name(), "marker");
-            self.write_refused_marker(ownership);
+            self.write_refused_marker(ownership, boot_info);
             TestStatus::Passed
         } else {
-            self.write_error_marker(ownership);
+            self.write_error_marker(ownership, boot_info);
             TestStatus::Failed
         }
     }
@@ -36,15 +36,19 @@ impl PageTablesTest {
         !ownership.is_safe_to_mutate() && translation_state.has_active_root()
     }
 
-    fn write_refused_marker(&self, ownership: PageTableOwnership) {
+    fn write_refused_marker(&self, ownership: PageTableOwnership, boot_info: &BootInfo) {
         crate::arch::CurrentArch::serial().write_str("Epitaph page tables ownership=");
         self.write_kind(ownership.kind());
+        crate::arch::CurrentArch::serial().write_str(" pages=");
+        crate::write_usize(boot_info.page_table_pages_len);
         crate::arch::CurrentArch::serial().write_str(" mutate=refused\r\n");
     }
 
-    fn write_error_marker(&self, ownership: PageTableOwnership) {
+    fn write_error_marker(&self, ownership: PageTableOwnership, boot_info: &BootInfo) {
         crate::arch::CurrentArch::serial().write_str("Epitaph page tables ownership=");
         self.write_kind(ownership.kind());
+        crate::arch::CurrentArch::serial().write_str(" pages=");
+        crate::write_usize(boot_info.page_table_pages_len);
         crate::arch::CurrentArch::serial().write_str(" mutate=err\r\n");
     }
 
