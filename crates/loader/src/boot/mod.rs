@@ -86,6 +86,9 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let memory_map = unsafe { boot::exit_boot_services(MemoryType::LOADER_DATA) };
     let meta = memory_map.meta();
     let page_tables = CurrentArch::page_table_report();
+    if page_tables.failed() {
+        return Err(Status::LOAD_ERROR);
+    }
     let page_table_pages = page_tables.pages();
     let boot_info = boot_info_allocation.as_ptr().cast::<BootInfo>();
     let page_table_pages_ptr = if page_table_pages.is_empty() {
