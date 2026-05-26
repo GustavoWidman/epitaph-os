@@ -1,4 +1,5 @@
 mod alloc;
+mod alloc_bench;
 mod mmu;
 mod page_tables;
 mod pmm;
@@ -6,8 +7,8 @@ mod scratch_mapping;
 mod vm_tables;
 
 use self::{
-    alloc::AllocTest, mmu::MmuTest, page_tables::PageTablesTest, pmm::PmmTest,
-    scratch_mapping::ScratchMappingTest, vm_tables::VmTablesTest,
+    alloc::AllocTest, alloc_bench::AllocBenchTest, mmu::MmuTest, page_tables::PageTablesTest,
+    pmm::PmmTest, scratch_mapping::ScratchMappingTest, vm_tables::VmTablesTest,
 };
 use crate::arch::Arch;
 use epitaph_boot::BootInfo;
@@ -61,13 +62,15 @@ static VM_TABLES_TEST: VmTablesTest = VmTablesTest;
 static PAGE_TABLES_TEST: PageTablesTest = PageTablesTest;
 static SCRATCH_MAPPING_TEST: ScratchMappingTest = ScratchMappingTest;
 static ALLOC_TEST: AllocTest = AllocTest;
-static TESTS: [&dyn KernelTest; 6] = [
+static ALLOC_BENCH_TEST: AllocBenchTest = AllocBenchTest;
+static TESTS: [&dyn KernelTest; 7] = [
     &PMM_TEST,
     &MMU_TEST,
     &VM_TABLES_TEST,
     &PAGE_TABLES_TEST,
     &SCRATCH_MAPPING_TEST,
     &ALLOC_TEST,
+    &ALLOC_BENCH_TEST,
 ];
 
 pub(crate) fn run(boot_info: &BootInfo) -> ! {

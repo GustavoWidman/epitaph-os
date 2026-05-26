@@ -24,6 +24,8 @@ pub(crate) const MARKER_CASES: &[BootMarkerCase] = &[
     BootMarkerCase::ALLOC_AARCH64,
     BootMarkerCase::ALLOC_STATS_X86_64,
     BootMarkerCase::ALLOC_STATS_AARCH64,
+    BootMarkerCase::ALLOC_BENCH_X86_64,
+    BootMarkerCase::ALLOC_BENCH_AARCH64,
 ];
 
 #[derive(Clone, Copy)]
@@ -38,6 +40,7 @@ enum Marker {
     Text(&'static str),
     PageTables,
     AllocStats,
+    AllocBench,
 }
 
 const NO_FEATURES: &[&str] = &[];
@@ -60,7 +63,9 @@ impl BootMarkerCase {
             | "alloc::x86_64"
             | "alloc::aarch64"
             | "alloc_stats::x86_64"
-            | "alloc_stats::aarch64" => KTEST_FEATURES,
+            | "alloc_stats::aarch64"
+            | "alloc_bench::x86_64"
+            | "alloc_bench::aarch64" => KTEST_FEATURES,
             _ => NO_FEATURES,
         }
     }
@@ -160,6 +165,18 @@ impl BootMarkerCase {
         target: Target::Aarch64,
         marker: Marker::AllocStats,
     };
+
+    pub(crate) const ALLOC_BENCH_X86_64: Self = Self {
+        id: "alloc_bench::x86_64",
+        target: Target::X86_64,
+        marker: Marker::AllocBench,
+    };
+
+    pub(crate) const ALLOC_BENCH_AARCH64: Self = Self {
+        id: "alloc_bench::aarch64",
+        target: Target::Aarch64,
+        marker: Marker::AllocBench,
+    };
 }
 
 pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
@@ -244,6 +261,7 @@ impl Marker {
             Self::Text(expected) => text.contains(expected),
             Self::PageTables => text.lines().any(page_tables_marker_matches),
             Self::AllocStats => text.lines().any(alloc_stats_marker_matches),
+            Self::AllocBench => text.lines().any(alloc_bench_marker_matches),
         }
     }
 
@@ -254,6 +272,7 @@ impl Marker {
             Self::AllocStats => {
                 "Epitaph alloc stats mapped_pages>0 slab_runs>0 large_reuse=ok small_reuse=ok"
             }
+            Self::AllocBench => "Epitaph alloc bench bounded=ok alloc_ops=1792 small_cycles=1024 large_cycles=256 mixed_cycles=256 mapped_pages>0 slab_runs>0 checksum=parseable",
         }
     }
 }
@@ -298,6 +317,85 @@ fn alloc_stats_marker_matches(line: &str) -> bool {
         && slab_runs.is_some_and(|runs| runs > 0)
         && large_reuse == Some("ok")
         && small_reuse == Some("ok")
+}
+
+fn alloc_bench_marker_matches(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("Epitaph alloc bench ") else {
+        return false;
+    };
+
+    let mut bounded = None;
+    let mut alloc_ops = None;
+    let mut small_cycles = None;
+    let mut large_cycles = None;
+    let mut mixed_cycles = None;
+    let mut mapped_pages = None;
+    let mut free_blocks = None;
+    let mut slab_runs = None;
+    let mut checksum = None;
+    for field in rest.split(' ') {
+        let Some((name, value)) = field.split_once('=') else {
+            return false;
+        };
+        match name {
+            "bounded" => {
+                if bounded.replace(value).is_some() {
+                    return false;
+                }
+            }
+            "alloc_ops" => {
+                if alloc_ops.replace(value.parse::<usize>().ok()).is_some() {
+                    return false;
+                }
+            }
+            "small_cycles" => {
+                if small_cycles.replace(value.parse::<usize>().ok()).is_some() {
+                    return false;
+                }
+            }
+            "large_cycles" => {
+                if large_cycles.replace(value.parse::<usize>().ok()).is_some() {
+                    return false;
+                }
+            }
+            "mixed_cycles" => {
+                if mixed_cycles.replace(value.parse::<usize>().ok()).is_some() {
+                    return false;
+                }
+            }
+            "mapped_pages" => {
+                if mapped_pages.replace(value.parse::<usize>().ok()).is_some() {
+                    return false;
+                }
+            }
+            "free_blocks" => {
+                if free_blocks.replace(value.parse::<usize>().ok()).is_some() {
+                    return false;
+                }
+            }
+            "slab_runs" => {
+                if slab_runs.replace(value.parse::<usize>().ok()).is_some() {
+                    return false;
+                }
+            }
+            "checksum" => {
+                if checksum.replace(value.parse::<usize>().ok()).is_some() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    bounded == Some("ok")
+        && alloc_ops == Some(Some(1792))
+        && small_cycles == Some(Some(1024))
+        && large_cycles == Some(Some(256))
+        && mixed_cycles == Some(Some(256))
+        && mapped_pages.is_some_and(|pages| pages.is_some_and(|pages| pages > 0))
+        && free_blocks.is_some_and(|blocks| blocks.is_some())
+        && slab_runs.is_some_and(|runs| runs.is_some_and(|runs| runs > 0))
+        && checksum.is_some_and(|checksum| checksum.is_some())
 }
 
 fn qemu_output_text(stdout: &[u8], stderr: &[u8]) -> String {
