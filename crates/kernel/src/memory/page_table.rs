@@ -1,3 +1,4 @@
+mod controller;
 mod graph;
 mod state;
 
@@ -6,11 +7,11 @@ use epitaph_boot::BootInfo;
 use crate::arch::contract::mmu::TranslationState;
 
 pub use crate::memory::vm::PageTableRoot;
+pub use controller::{KernelPageTables, KernelPageTablesError};
 pub use graph::{BootPageTableGraph, BootPageTableGraphError};
-pub use state::{BootPageTables, PageTableMutation};
-use state::{
-    FirmwareReservedActiveTables, LoaderOwnedActiveTables, LoaderOwnedInactiveTables,
-    UnknownPageTables,
+pub use state::{
+    BootPageTables, FirmwareReservedActiveTables, LoaderOwnedActiveTables,
+    LoaderOwnedInactiveTables, PageTableMutation, UnknownPageTables,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
