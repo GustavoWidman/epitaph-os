@@ -1,5 +1,7 @@
 #![no_std]
 
+extern crate alloc;
+
 pub mod arch;
 pub mod exception;
 pub mod memory;
@@ -29,6 +31,7 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         None => arch::CurrentArch::cpu().halt(),
     };
 
+    report_heap_init(boot_info);
     finish_boot(boot_info)
 }
 
@@ -155,6 +158,22 @@ fn report_mmu() {
         None => arch::CurrentArch::serial().write_str("none"),
     }
     arch::CurrentArch::serial().write_str("\r\n");
+}
+
+fn report_heap_init(boot_info: &BootInfo) {
+    match memory::heap::init(boot_info) {
+        Ok(()) => {
+            arch::CurrentArch::serial().write_str("Epitaph heap init=ok pages=");
+            write_usize(memory::heap::HEAP_PAGE_COUNT);
+            arch::CurrentArch::serial().write_str("\r\n");
+        }
+        Err(err) => {
+            arch::CurrentArch::serial().write_str("Epitaph heap init=err kind=");
+            arch::CurrentArch::serial().write_str(err.label());
+            arch::CurrentArch::serial().write_str("\r\n");
+            arch::CurrentArch::cpu().halt();
+        }
+    }
 }
 
 fn write_pmm_global_init_error(err: GlobalInitError) {
