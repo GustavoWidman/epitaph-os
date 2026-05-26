@@ -1,9 +1,13 @@
-use core::{
+mod core;
+
+use ::core::{
     alloc::{GlobalAlloc, Layout},
     ptr::null_mut,
 };
 
 use epitaph_boot::BootInfo;
+
+use self::core::{AllocError, ArenaBounds, HeapCore};
 
 use crate::{
     arch::Arch,
@@ -139,16 +143,25 @@ impl HeapGeometry {
         })
     }
 
+    #[cfg(test)]
     const fn start(self) -> usize {
         self.start
     }
 
+    #[cfg(test)]
     const fn end(self) -> usize {
         self.end
     }
 
     const fn page_count(self) -> usize {
         self.page_count
+    }
+
+    const fn bounds(self) -> ArenaBounds {
+        ArenaBounds {
+            start: self.start,
+            end: self.end,
+        }
     }
 
     fn page(self, page_index: usize) -> Result<VirtualPage, HeapInitError> {
@@ -500,59 +513,36 @@ enum HeapState {
 
 #[derive(Clone, Copy)]
 struct HeapMetadata {
-    geometry: HeapGeometry,
-    allocator: BumpAllocator,
+    allocator: HeapCore,
 }
 
 impl HeapMetadata {
     fn new(geometry: HeapGeometry) -> Result<Self, HeapInitError> {
-        Ok(Self {
-            allocator: BumpAllocator::new(geometry.start())?,
-            geometry,
-        })
+        let allocator = HeapCore::new(geometry.bounds()).map_err(map_core_alloc_error)?;
+        Ok(Self { allocator })
     }
 
     fn allocate(&mut self, layout: Layout) -> *mut u8 {
-        self.allocator.allocate(layout, self.geometry)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct BumpAllocator {
-    next: usize,
-}
-
-impl BumpAllocator {
-    fn new(start: usize) -> Result<Self, HeapInitError> {
-        Ok(Self { next: start })
-    }
-
-    fn allocate(&mut self, layout: Layout, geometry: HeapGeometry) -> *mut u8 {
-        let size = layout.size().max(1);
-        let Some(start) = align_up(self.next, layout.align()) else {
-            return null_mut();
-        };
-        let Some(end) = start.checked_add(size) else {
-            return null_mut();
-        };
-        if end > geometry.end() {
-            return null_mut();
+        match self.allocator.allocate(layout) {
+            Ok(allocation) => allocation.ptr.as_ptr(),
+            Err(_) => null_mut(),
         }
-        self.next = end;
-        start as *mut u8
     }
 }
 
-fn align_up(value: usize, align: usize) -> Option<usize> {
-    let mask = align.checked_sub(1)?;
-    value.checked_add(mask).map(|value| value & !mask)
+const fn map_core_alloc_error(err: AllocError) -> HeapInitError {
+    match err {
+        AllocError::InvalidArena => HeapInitError::InvalidGeometry,
+        AllocError::AddressOverflow => HeapInitError::AddressOverflow,
+        AllocError::OutOfMemory => HeapInitError::OutOfMemory,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        align_up, cleanup_unrecorded_mapping, heap_page, kernel_heap_geometry, map_heap_page_run,
-        BumpAllocator, GlobalKernelAllocator, HeapGeometry, HeapInitError, HeapPageRunMappingOps,
+        cleanup_unrecorded_mapping, heap_page, kernel_heap_geometry, map_heap_page_run,
+        GlobalKernelAllocator, HeapGeometry, HeapInitError, HeapPageRunMappingOps,
         HeapPageRunTransaction, KernelHeap, HEAP_BASE, HEAP_PAGE_COUNT, HEAP_SIZE,
     };
     use crate::memory::{
@@ -692,11 +682,6 @@ mod tests {
     }
 
     #[test]
-    fn aligns_addresses_up() {
-        assert_eq!(align_up(0x1003, 0x1000), Some(0x2000));
-    }
-
-    #[test]
     fn heap_geometry_matches_static_kernel_heap() {
         let geometry = kernel_heap_geometry();
 
@@ -731,15 +716,6 @@ mod tests {
             HeapGeometry::new(HEAP_BASE + 1, crate::memory::physical::PAGE_SIZE),
             Err(HeapInitError::InvalidGeometry)
         );
-    }
-
-    #[test]
-    fn bump_allocator_returns_null_when_exhausted() {
-        let mut allocator = BumpAllocator::new(0x1000).unwrap();
-        let geometry = HeapGeometry::new(0x1000, 0x1000).unwrap();
-        let layout = Layout::from_size_align(0x1001, 1).unwrap();
-
-        assert!(allocator.allocate(layout, geometry).is_null());
     }
 
     #[test]
