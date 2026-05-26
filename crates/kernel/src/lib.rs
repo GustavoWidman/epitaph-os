@@ -187,6 +187,11 @@ fn write_pmm_global_init_error(err: GlobalInitError) {
         GlobalInitError::AddressOverflow => "address-overflow",
         GlobalInitError::TooManyRanges => "too-many-ranges",
         GlobalInitError::TrackingCapacityExceeded => "tracking-capacity-exceeded",
+        GlobalInitError::AccessFailed(err) => match err {
+            pmm::AccessError::ForbiddenContext => "access-forbidden-context",
+            pmm::AccessError::Busy => "access-busy",
+            pmm::AccessError::Uninitialized => "access-uninitialized",
+        },
     };
     arch::CurrentArch::serial().write_str(label);
     arch::CurrentArch::serial().write_str("\r\n");

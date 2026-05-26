@@ -24,15 +24,19 @@ impl<T> KernelLock<T> {
     }
 
     pub fn lock(&self) -> KernelLockGuard<'_, T> {
-        while self
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        loop {
+            if let Some(guard) = self.try_lock() {
+                return guard;
+            }
             spin_loop();
         }
+    }
 
-        KernelLockGuard { lock: self }
+    pub fn try_lock(&self) -> Option<KernelLockGuard<'_, T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| KernelLockGuard { lock: self })
     }
 }
 
@@ -84,5 +88,24 @@ mod tests {
         }
 
         assert_eq!(*lock.lock(), 7);
+    }
+
+    #[test]
+    fn try_lock_returns_none_when_already_locked() {
+        let lock = KernelLock::new(0usize);
+        let _guard = lock.lock();
+
+        assert!(lock.try_lock().is_none());
+    }
+
+    #[test]
+    fn try_lock_acquires_after_guard_drop() {
+        let lock = KernelLock::new(0usize);
+        {
+            let mut guard = lock.try_lock().unwrap();
+            *guard = 11;
+        }
+
+        assert_eq!(*lock.try_lock().unwrap(), 11);
     }
 }

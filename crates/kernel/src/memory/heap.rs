@@ -11,7 +11,7 @@ use crate::{
         allocation_context,
         page_table::{BootPageTables, KernelPageTables, MapError, MapFlags, UnmapError},
         physical::{FreeError, PhysicalAddress},
-        pmm,
+        pmm::{self, AccessError, AllocateError, PmmFreeError},
         vm::{PageSize, VirtualAddress, VirtualPage},
     },
     sync::KernelLock,
@@ -38,10 +38,12 @@ pub enum HeapInitError {
     AddressOverflow,
     PageTablesUnavailable,
     PhysicalMemoryUnavailable,
+    PhysicalMemoryAccessFailed(AccessError),
     OutOfMemory,
     AllocationFailed,
     MappingFailed(MapError),
     RollbackFreeFailed(FreeError),
+    RollbackPmmAccessFailed(AccessError),
     RollbackUnmappingFailed(UnmapError),
 }
 
@@ -53,6 +55,11 @@ impl HeapInitError {
             Self::AddressOverflow => "address-overflow",
             Self::PageTablesUnavailable => "page-tables-unavailable",
             Self::PhysicalMemoryUnavailable => "physical-memory-unavailable",
+            Self::PhysicalMemoryAccessFailed(err) => match err {
+                AccessError::ForbiddenContext => "physical-memory-forbidden-context",
+                AccessError::Busy => "physical-memory-busy",
+                AccessError::Uninitialized => "physical-memory-uninitialized",
+            },
             Self::OutOfMemory => "out-of-memory",
             Self::AllocationFailed => "allocation-failed",
             Self::MappingFailed(err) => match err {
@@ -69,6 +76,11 @@ impl HeapInitError {
                 FreeError::NotOwned => "rollback-free-not-owned",
                 FreeError::NotAllocated => "rollback-free-not-allocated",
                 FreeError::TooManyRanges => "rollback-free-too-many-ranges",
+            },
+            Self::RollbackPmmAccessFailed(err) => match err {
+                AccessError::ForbiddenContext => "rollback-pmm-forbidden-context",
+                AccessError::Busy => "rollback-pmm-busy",
+                AccessError::Uninitialized => "rollback-pmm-uninitialized",
             },
             Self::RollbackUnmappingFailed(err) => match err {
                 UnmapError::UnsupportedPageSize => "rollback-unmap-unsupported-page-size",
@@ -103,7 +115,7 @@ fn map_heap_pages(boot_info: &BootInfo) -> Result<(), HeapInitError> {
     let tables = BootPageTables::from_boot_info(boot_info, translation_state);
     let page_tables = KernelPageTables::try_from_boot(tables)
         .map_err(|_| HeapInitError::PageTablesUnavailable)?;
-    let physical_memory = pmm::global().ok_or(HeapInitError::PhysicalMemoryUnavailable)?;
+    let physical_memory = pmm::try_global().map_err(map_physical_memory_access_error)?;
 
     let mut mapping = HeapPageRunMapping {
         page_tables,
@@ -128,9 +140,12 @@ fn map_heap_page_run(mapping: &mut impl HeapPageRunMappingOps) -> Result<(), Hea
             }
         };
 
-        let Some(frame) = mapping.allocate_frame() else {
-            transaction.rollback(mapping)?;
-            return Err(HeapInitError::OutOfMemory);
+        let frame = match mapping.allocate_frame() {
+            Ok(frame) => frame,
+            Err(err) => {
+                transaction.rollback(mapping)?;
+                return Err(map_allocate_error(err));
+            }
         };
 
         match mapping.map_page(page, frame) {
@@ -139,7 +154,7 @@ fn map_heap_page_run(mapping: &mut impl HeapPageRunMappingOps) -> Result<(), Hea
                 let rollback_result = transaction.rollback(mapping);
                 let free_result = mapping.free_frame(frame);
                 rollback_result?;
-                free_result.map_err(HeapInitError::RollbackFreeFailed)?;
+                free_result.map_err(map_rollback_free_error)?;
                 return Err(HeapInitError::MappingFailed(err));
             }
         }
@@ -150,10 +165,31 @@ fn map_heap_page_run(mapping: &mut impl HeapPageRunMappingOps) -> Result<(), Hea
 }
 
 trait HeapPageRunMappingOps {
-    fn allocate_frame(&mut self) -> Option<PhysicalAddress>;
-    fn free_frame(&mut self, frame: PhysicalAddress) -> Result<(), FreeError>;
+    fn allocate_frame(&mut self) -> Result<PhysicalAddress, AllocateError>;
+    fn free_frame(&mut self, frame: PhysicalAddress) -> Result<(), PmmFreeError>;
     fn map_page(&mut self, page: VirtualPage, frame: PhysicalAddress) -> Result<(), MapError>;
     fn unmap_page(&mut self, page: VirtualPage) -> Result<PhysicalAddress, UnmapError>;
+}
+
+const fn map_physical_memory_access_error(err: AccessError) -> HeapInitError {
+    match err {
+        AccessError::Uninitialized => HeapInitError::PhysicalMemoryUnavailable,
+        err => HeapInitError::PhysicalMemoryAccessFailed(err),
+    }
+}
+
+const fn map_allocate_error(err: AllocateError) -> HeapInitError {
+    match err {
+        AllocateError::Access(err) => HeapInitError::PhysicalMemoryAccessFailed(err),
+        AllocateError::OutOfMemory => HeapInitError::OutOfMemory,
+    }
+}
+
+const fn map_rollback_free_error(err: PmmFreeError) -> HeapInitError {
+    match err {
+        PmmFreeError::Access(err) => HeapInitError::RollbackPmmAccessFailed(err),
+        PmmFreeError::Free(err) => HeapInitError::RollbackFreeFailed(err),
+    }
 }
 
 struct HeapPageRunMapping {
@@ -162,11 +198,11 @@ struct HeapPageRunMapping {
 }
 
 impl HeapPageRunMappingOps for HeapPageRunMapping {
-    fn allocate_frame(&mut self) -> Option<PhysicalAddress> {
-        self.physical_memory.allocate_one()
+    fn allocate_frame(&mut self) -> Result<PhysicalAddress, AllocateError> {
+        self.physical_memory.try_allocate_one()
     }
 
-    fn free_frame(&mut self, frame: PhysicalAddress) -> Result<(), FreeError> {
+    fn free_frame(&mut self, frame: PhysicalAddress) -> Result<(), PmmFreeError> {
         self.physical_memory.free(frame)
     }
 
@@ -221,9 +257,7 @@ impl HeapPageRunTransaction {
                 .unmap_page(entry.page)
                 .map_err(HeapInitError::RollbackUnmappingFailed)?;
             debug_assert_eq!(frame, entry.frame);
-            mapping
-                .free_frame(frame)
-                .map_err(HeapInitError::RollbackFreeFailed)?;
+            mapping.free_frame(frame).map_err(map_rollback_free_error)?;
         }
 
         Ok(())
@@ -366,6 +400,7 @@ mod tests {
         allocation_context::{self, AllocationContext},
         page_table::{MapError, UnmapError},
         physical::{FreeError, PhysicalAddress, PhysicalPageAllocator},
+        pmm::{AllocateError, PmmFreeError},
         vm::VirtualPage,
     };
     use core::alloc::{GlobalAlloc, Layout};
@@ -425,23 +460,24 @@ mod tests {
     }
 
     impl HeapPageRunMappingOps for TestHeapPageRunMapping {
-        fn allocate_frame(&mut self) -> Option<PhysicalAddress> {
+        fn allocate_frame(&mut self) -> Result<PhysicalAddress, AllocateError> {
             if self.fail_after_allocations == Some(self.allocation_count) {
-                return None;
+                return Err(AllocateError::OutOfMemory);
             }
-            let frame = self.allocator.allocate_one();
-            if frame.is_some() {
-                self.allocation_count += 1;
-            }
-            frame
+            let frame = self
+                .allocator
+                .allocate_one()
+                .ok_or(AllocateError::OutOfMemory)?;
+            self.allocation_count += 1;
+            Ok(frame)
         }
 
-        fn free_frame(&mut self, frame: PhysicalAddress) -> Result<(), FreeError> {
+        fn free_frame(&mut self, frame: PhysicalAddress) -> Result<(), PmmFreeError> {
             if self.fail_after_frees == Some(self.free_count) {
-                return Err(FreeError::NotAllocated);
+                return Err(PmmFreeError::Free(FreeError::NotAllocated));
             }
             self.free_count += 1;
-            self.allocator.free(frame)
+            self.allocator.free(frame).map_err(PmmFreeError::Free)
         }
 
         fn map_page(&mut self, page: VirtualPage, frame: PhysicalAddress) -> Result<(), MapError> {
