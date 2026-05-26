@@ -88,10 +88,8 @@ fn map_heap_pages(boot_info: &BootInfo) -> Result<(), HeapInitError> {
 
     for page_index in 0..HEAP_PAGE_COUNT {
         let page = heap_page(page_index)?;
-        let frame = match physical_memory.allocate_one() {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return Err(HeapInitError::OutOfMemory),
-            Err(_) => return Err(HeapInitError::AllocationFailed),
+        let Some(frame) = physical_memory.allocate_one() else {
+            return Err(HeapInitError::OutOfMemory);
         };
         let flush = unsafe { page_tables.map_page(page, frame, MapFlags::WRITABLE) }
             .map_err(HeapInitError::MappingFailed)?;

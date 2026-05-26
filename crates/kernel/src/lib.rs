@@ -183,6 +183,7 @@ fn write_pmm_global_init_error(err: GlobalInitError) {
         GlobalInitError::InvalidMemoryMap => "invalid-memory-map",
         GlobalInitError::AddressOverflow => "address-overflow",
         GlobalInitError::TooManyRanges => "too-many-ranges",
+        GlobalInitError::TrackingCapacityExceeded => "tracking-capacity-exceeded",
     };
     arch::CurrentArch::serial().write_str(label);
     arch::CurrentArch::serial().write_str("\r\n");
@@ -194,6 +195,7 @@ fn write_pmm_init_error(err: InitError) {
         InitError::InvalidMemoryMap => "invalid-memory-map",
         InitError::AddressOverflow => "address-overflow",
         InitError::TooManyRanges => "too-many-ranges",
+        InitError::TrackingCapacityExceeded => "tracking-capacity-exceeded",
     };
     arch::CurrentArch::serial().write_str(label);
     arch::CurrentArch::serial().write_str("\r\n");

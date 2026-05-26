@@ -1,9 +1,6 @@
 use crate::{
     arch::Arch,
-    memory::{
-        physical::{AllocateError, PhysicalAddress},
-        pmm,
-    },
+    memory::{physical::PhysicalAddress, pmm},
     test::{write_event, KernelTest, TestStatus},
 };
 use epitaph_boot::BootInfo;
@@ -69,17 +66,11 @@ impl KernelTest for PmmTest {
 
 impl PmmTest {
     fn allocate_one(&self, physical_memory: pmm::PhysicalMemory) -> Option<PhysicalAddress> {
-        match physical_memory.allocate_one() {
-            Ok(Some(page)) => Some(page),
-            Ok(None) => {
-                crate::arch::CurrentArch::serial().write_str("Epitaph pmm smoke free=err\r\n");
-                None
-            }
-            Err(err) => {
-                self.write_allocate_error(err);
-                None
-            }
+        let page = physical_memory.allocate_one();
+        if page.is_none() {
+            crate::arch::CurrentArch::serial().write_str("Epitaph pmm smoke free=err\r\n");
         }
+        page
     }
 
     fn fail_after_freeing(
@@ -98,14 +89,5 @@ impl PmmTest {
             ok &= physical_memory.free(*page).is_ok();
         }
         ok
-    }
-
-    fn write_allocate_error(&self, err: AllocateError) {
-        crate::arch::CurrentArch::serial().write_str("Epitaph pmm alloc=err kind=");
-        let label = match err {
-            AllocateError::TrackingCapacityExceeded => "tracking-capacity-exceeded",
-        };
-        crate::arch::CurrentArch::serial().write_str(label);
-        crate::arch::CurrentArch::serial().write_str("\r\n");
     }
 }

@@ -1,13 +1,26 @@
 use epitaph_boot::BootInfo;
 
 use crate::{
-    memory::physical::{
-        AllocateError, FreeError, InitError, PhysicalAddress, PhysicalPageAllocator,
-    },
+    memory::physical::{FreeError, InitError, PhysicalAddress, PhysicalPageAllocator},
     sync::KernelLock,
 };
 
-static PHYSICAL_MEMORY: KernelLock<Option<PhysicalPageAllocator>> = KernelLock::new(None);
+struct PhysicalMemoryState {
+    initialized: bool,
+    allocator: PhysicalPageAllocator,
+}
+
+impl PhysicalMemoryState {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            allocator: PhysicalPageAllocator::empty(),
+        }
+    }
+}
+
+static PHYSICAL_MEMORY: KernelLock<PhysicalMemoryState> =
+    KernelLock::new(PhysicalMemoryState::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysicalMemory {
@@ -20,6 +33,7 @@ pub enum GlobalInitError {
     InvalidMemoryMap,
     AddressOverflow,
     TooManyRanges,
+    TrackingCapacityExceeded,
 }
 
 impl From<InitError> for GlobalInitError {
@@ -28,6 +42,7 @@ impl From<InitError> for GlobalInitError {
             InitError::InvalidMemoryMap => Self::InvalidMemoryMap,
             InitError::AddressOverflow => Self::AddressOverflow,
             InitError::TooManyRanges => Self::TooManyRanges,
+            InitError::TrackingCapacityExceeded => Self::TrackingCapacityExceeded,
         }
     }
 }
@@ -37,20 +52,20 @@ pub fn init(
     reserved_frames: &'static [u64],
 ) -> Result<PhysicalMemory, GlobalInitError> {
     let mut global = PHYSICAL_MEMORY.lock();
-    if global.is_some() {
+    if global.initialized {
         return Err(GlobalInitError::AlreadyInitialized);
     }
 
-    *global = Some(PhysicalPageAllocator::from_boot_info(
-        boot_info,
-        reserved_frames,
-    )?);
+    global
+        .allocator
+        .init_from_boot_info(boot_info, reserved_frames)?;
+    global.initialized = true;
     Ok(PhysicalMemory { _private: () })
 }
 
 pub fn global() -> Option<PhysicalMemory> {
     let global = PHYSICAL_MEMORY.lock();
-    if global.is_some() {
+    if global.initialized {
         Some(PhysicalMemory { _private: () })
     } else {
         None
@@ -58,7 +73,7 @@ pub fn global() -> Option<PhysicalMemory> {
 }
 
 impl PhysicalMemory {
-    pub fn allocate_one(self) -> Result<Option<PhysicalAddress>, AllocateError> {
+    pub fn allocate_one(self) -> Option<PhysicalAddress> {
         self.with_allocator(|allocator| allocator.allocate_one())
     }
 
@@ -76,10 +91,11 @@ impl PhysicalMemory {
 
     fn with_allocator<R>(self, f: impl FnOnce(&mut PhysicalPageAllocator) -> R) -> R {
         let mut global = PHYSICAL_MEMORY.lock();
-        let allocator = global
-            .as_mut()
-            .expect("physical memory manager must be initialized before use");
-        f(allocator)
+        assert!(
+            global.initialized,
+            "physical memory manager must be initialized before use"
+        );
+        f(&mut global.allocator)
     }
 }
 
@@ -109,6 +125,14 @@ mod tests {
         assert_eq!(
             GlobalInitError::from(InitError::TooManyRanges),
             GlobalInitError::TooManyRanges
+        );
+    }
+
+    #[test]
+    fn global_init_error_maps_tracking_capacity_exceeded() {
+        assert_eq!(
+            GlobalInitError::from(InitError::TrackingCapacityExceeded),
+            GlobalInitError::TrackingCapacityExceeded
         );
     }
 }

@@ -66,7 +66,7 @@ impl contract::PageTable for PageTable {
 
 fn allocate_table_page(physical_memory: PhysicalMemory) -> Result<u64, MapError> {
     let page = physical_memory
-        .allocate_one()?
+        .allocate_one()
         .ok_or(MapError::OutOfMemory)?;
     unsafe {
         core::ptr::write_bytes(page.as_u64() as *mut u8, 0, 4096);

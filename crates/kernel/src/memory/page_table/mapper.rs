@@ -6,7 +6,7 @@ use crate::{
         CurrentArch,
     },
     memory::{
-        physical::{AllocateError, PhysicalAddress},
+        physical::PhysicalAddress,
         pmm,
         vm::{PageSize, VirtualPage},
     },
@@ -59,12 +59,6 @@ pub enum MapError {
     PhysicalMemoryUnavailable,
     OutOfMemory,
     AllocationFailed,
-}
-
-impl From<AllocateError> for MapError {
-    fn from(_: AllocateError) -> Self {
-        Self::AllocationFailed
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

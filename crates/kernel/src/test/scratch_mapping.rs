@@ -35,12 +35,9 @@ impl KernelTest for ScratchMappingTest {
             return TestStatus::Failed;
         };
 
-        let page = match physical_memory.allocate_one() {
-            Ok(Some(page)) => page,
-            Ok(None) | Err(_) => {
-                self.write_error_marker();
-                return TestStatus::Failed;
-            }
+        let Some(page) = physical_memory.allocate_one() else {
+            self.write_error_marker();
+            return TestStatus::Failed;
         };
 
         let scratch_page = Self::scratch_page();
