@@ -8,6 +8,7 @@ use epitaph_boot::BootInfo;
 use crate::{
     arch::Arch,
     memory::{
+        allocation_context,
         page_table::{BootPageTables, KernelPageTables, MapError, MapFlags, UnmapError},
         physical::{FreeError, PhysicalAddress},
         pmm,
@@ -298,6 +299,10 @@ impl LockedHeap {
 
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !allocation_context::current_context().may_acquire_kernel_lock() {
+            return null_mut();
+        }
+
         let mut state = self.state.lock();
         match &mut *state {
             HeapState::Ready(allocator) => allocator.allocate(layout),
@@ -355,14 +360,15 @@ fn align_up(value: usize, align: usize) -> Option<usize> {
 mod tests {
     use super::{
         align_up, heap_page, map_heap_page_run, BumpAllocator, HeapInitError,
-        HeapPageRunMappingOps, HeapPageRunTransaction, HEAP_PAGE_COUNT,
+        HeapPageRunMappingOps, HeapPageRunTransaction, LockedHeap, HEAP_PAGE_COUNT,
     };
     use crate::memory::{
+        allocation_context::{self, AllocationContext},
         page_table::{MapError, UnmapError},
         physical::{FreeError, PhysicalAddress, PhysicalPageAllocator},
         vm::VirtualPage,
     };
-    use core::alloc::Layout;
+    use core::alloc::{GlobalAlloc, Layout};
     use epitaph_boot::{
         BootInfo, EfiMemoryDescriptor, UEFI_MEMORY_DESCRIPTOR_VERSION,
         UEFI_MEMORY_TYPE_CONVENTIONAL,
@@ -575,5 +581,39 @@ mod tests {
 
         assert_eq!(mapping.allocator.available_pages().unwrap(), before_pages);
         assert_eq!(mapping.mapped_count, 0);
+    }
+
+    #[test]
+    fn locked_heap_allocates_in_normal_kernel_context() {
+        allocation_context::with_test_context(|| {
+            let heap = LockedHeap::new();
+            heap.begin_init().unwrap();
+            heap.finish_init(0x1000, 0x2000).unwrap();
+            let layout = Layout::from_size_align(16, 8).unwrap();
+
+            let ptr = unsafe { heap.alloc(layout) };
+
+            assert!(!ptr.is_null());
+        });
+    }
+
+    #[test]
+    fn locked_heap_returns_null_when_context_forbids_kernel_lock() {
+        allocation_context::with_test_context(|| {
+            let heap = LockedHeap::new();
+            heap.begin_init().unwrap();
+            heap.finish_init(0x1000, 0x2000).unwrap();
+            let layout = Layout::from_size_align(16, 8).unwrap();
+
+            for context in [
+                AllocationContext::AllocatorInternal,
+                AllocationContext::NoKernelLock,
+                AllocationContext::PanicOrHalt,
+            ] {
+                let _guard = allocation_context::enter(context);
+                let ptr = unsafe { heap.alloc(layout) };
+                assert!(ptr.is_null(), "expected null allocation in {context:?}");
+            }
+        });
     }
 }

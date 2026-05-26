@@ -1,5 +1,6 @@
 use epitaph_boot::BootInfo;
 
+pub mod allocation_context;
 pub mod heap;
 pub mod page_table;
 pub mod physical;

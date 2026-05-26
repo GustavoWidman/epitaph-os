@@ -1,6 +1,8 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod arch;
 pub mod exception;
@@ -32,6 +34,7 @@ pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     };
 
     report_heap_init(boot_info);
+    memory::allocation_context::finish_bootstrap();
     finish_boot(boot_info)
 }
 

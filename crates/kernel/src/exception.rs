@@ -1,4 +1,7 @@
-use crate::arch::{Arch, CurrentArch};
+use crate::{
+    arch::{Arch, CurrentArch},
+    memory::allocation_context::{self, AllocationContext},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExceptionKind {
@@ -64,6 +67,7 @@ impl SerialExceptionSink {
         context: &ExceptionContext,
         metadata: &impl RawExceptionMetadata,
     ) -> ! {
+        let _context = allocation_context::enter(AllocationContext::PanicOrHalt);
         CurrentArch::serial().write_str("Epitaph exception kind=");
         CurrentArch::serial().write_str(context.kind.as_str());
         if let Some(address) = context.faulting_address {
