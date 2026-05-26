@@ -1,4 +1,4 @@
-use super::{PageTableKind, PageTableReport};
+use super::{BootPageTableGraph, PageTableKind, PageTableReport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnknownPageTables {
@@ -17,46 +17,58 @@ impl UnknownPageTables {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirmwareReservedActiveTables {
-    report: PageTableReport,
+    graph: BootPageTableGraph,
 }
 
 impl FirmwareReservedActiveTables {
-    pub(super) const fn new(report: PageTableReport) -> Self {
-        Self { report }
+    pub(super) const fn new(graph: BootPageTableGraph) -> Self {
+        Self { graph }
+    }
+
+    pub const fn graph(self) -> BootPageTableGraph {
+        self.graph
     }
 
     pub const fn report(self) -> PageTableReport {
-        self.report
+        PageTableReport::from_graph(self.graph)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoaderOwnedActiveTables {
-    report: PageTableReport,
+    graph: BootPageTableGraph,
 }
 
 impl LoaderOwnedActiveTables {
-    pub(super) const fn new(report: PageTableReport) -> Self {
-        Self { report }
+    pub(super) const fn new(graph: BootPageTableGraph) -> Self {
+        Self { graph }
+    }
+
+    pub const fn graph(self) -> BootPageTableGraph {
+        self.graph
     }
 
     pub const fn report(self) -> PageTableReport {
-        self.report
+        PageTableReport::from_graph(self.graph)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoaderOwnedInactiveTables {
-    report: PageTableReport,
+    graph: BootPageTableGraph,
 }
 
 impl LoaderOwnedInactiveTables {
-    pub(super) const fn new(report: PageTableReport) -> Self {
-        Self { report }
+    pub(super) const fn new(graph: BootPageTableGraph) -> Self {
+        Self { graph }
+    }
+
+    pub const fn graph(self) -> BootPageTableGraph {
+        self.graph
     }
 
     pub const fn report(self) -> PageTableReport {
-        self.report
+        PageTableReport::from_graph(self.graph)
     }
 }
 

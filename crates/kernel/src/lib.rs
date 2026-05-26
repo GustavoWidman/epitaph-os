@@ -105,7 +105,15 @@ fn report_memory_map(boot_info: &BootInfo) {
 }
 
 fn report_physical_memory(boot_info: &BootInfo) {
-    let physical_memory = match pmm::init(boot_info) {
+    let reserved_frames = match memory::reserved_boot_frames(boot_info) {
+        Ok(reserved_frames) => reserved_frames,
+        Err(err) => {
+            write_pmm_global_init_error(err);
+            return;
+        }
+    };
+
+    let physical_memory = match pmm::init(boot_info, reserved_frames) {
         Ok(physical_memory) => physical_memory,
         Err(GlobalInitError::AlreadyInitialized) => match pmm::global() {
             Some(physical_memory) => physical_memory,

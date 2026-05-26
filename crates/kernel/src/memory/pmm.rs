@@ -32,13 +32,19 @@ impl From<InitError> for GlobalInitError {
     }
 }
 
-pub fn init(boot_info: &BootInfo) -> Result<PhysicalMemory, GlobalInitError> {
+pub fn init(
+    boot_info: &BootInfo,
+    reserved_frames: &'static [u64],
+) -> Result<PhysicalMemory, GlobalInitError> {
     let mut global = PHYSICAL_MEMORY.lock();
     if global.is_some() {
         return Err(GlobalInitError::AlreadyInitialized);
     }
 
-    *global = Some(PhysicalPageAllocator::from_boot_info(boot_info)?);
+    *global = Some(PhysicalPageAllocator::from_boot_info(
+        boot_info,
+        reserved_frames,
+    )?);
     Ok(PhysicalMemory { _private: () })
 }
 

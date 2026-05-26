@@ -1,16 +1,12 @@
+mod graph;
 mod state;
 
-use epitaph_boot::{
-    BootInfo, PAGE_TABLE_OWNERSHIP_FIRMWARE_ACTIVE_RESERVED,
-    PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED,
-};
+use epitaph_boot::BootInfo;
 
-use crate::{
-    arch::contract::mmu::TranslationState,
-    memory::{physical::PhysicalAddress, vm::PageSize},
-};
+use crate::arch::contract::mmu::TranslationState;
 
 pub use crate::memory::vm::PageTableRoot;
+pub use graph::{BootPageTableGraph, BootPageTableGraphError};
 pub use state::{BootPageTables, PageTableMutation};
 use state::{
     FirmwareReservedActiveTables, LoaderOwnedActiveTables, LoaderOwnedInactiveTables,
@@ -41,8 +37,16 @@ pub struct PageTableReport {
 }
 
 impl PageTableReport {
+    const fn empty() -> Self {
+        Self::new(None, None)
+    }
+
     const fn new(root: Option<PageTableRoot>, page_count: Option<usize>) -> Self {
         Self { root, page_count }
+    }
+
+    pub const fn from_graph(graph: BootPageTableGraph) -> Self {
+        Self::new(Some(graph.root()), Some(graph.page_count()))
     }
 
     pub const fn root(self) -> Option<PageTableRoot> {
@@ -72,52 +76,38 @@ fn classify_page_tables(
     boot_info: &BootInfo,
     translation_state: TranslationState,
 ) -> BootPageTables {
-    let report = PageTableReport::new(page_table_root(boot_info), page_table_page_count(boot_info));
+    let graph = match BootPageTableGraph::from_boot_info(boot_info) {
+        Ok(Some(graph)) => graph,
+        Ok(None) | Err(_) => {
+            return BootPageTables::Unknown(UnknownPageTables::new(PageTableReport::empty()));
+        }
+    };
 
-    match boot_info.page_table_ownership {
-        PAGE_TABLE_OWNERSHIP_FIRMWARE_ACTIVE_RESERVED => match report.root() {
-            Some(_) => {
-                BootPageTables::FirmwareReservedActive(FirmwareReservedActiveTables::new(report))
+    match graph.kind() {
+        PageTableKind::FirmwareReserved => {
+            BootPageTables::FirmwareReservedActive(FirmwareReservedActiveTables::new(graph))
+        }
+        PageTableKind::KernelOwned => {
+            if translation_state.root_table == Some(graph.root()) {
+                BootPageTables::LoaderOwnedActive(LoaderOwnedActiveTables::new(graph))
+            } else {
+                BootPageTables::LoaderOwnedInactive(LoaderOwnedInactiveTables::new(graph))
             }
-            None => BootPageTables::Unknown(UnknownPageTables::new(report)),
-        },
-        PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED => match report.root() {
-            Some(_) if translation_state.has_active_root() => {
-                BootPageTables::LoaderOwnedActive(LoaderOwnedActiveTables::new(report))
-            }
-            Some(_) => BootPageTables::LoaderOwnedInactive(LoaderOwnedInactiveTables::new(report)),
-            None => BootPageTables::Unknown(UnknownPageTables::new(report)),
-        },
-        _ => BootPageTables::Unknown(UnknownPageTables::new(report)),
-    }
-}
-
-fn page_table_root(boot_info: &BootInfo) -> Option<PageTableRoot> {
-    if boot_info.page_table_root == 0
-        || boot_info.page_table_page_size != PageSize::Size4KiB.bytes()
-    {
-        return None;
-    }
-
-    let root = PageTableRoot::new(
-        PhysicalAddress::new(boot_info.page_table_root),
-        PageSize::Size4KiB,
-    );
-    root.is_valid().then_some(root)
-}
-
-const fn page_table_page_count(boot_info: &BootInfo) -> Option<usize> {
-    if boot_info.page_table_pages_ptr == 0 || boot_info.page_table_pages_len == 0 {
-        None
-    } else {
-        Some(boot_info.page_table_pages_len)
+        }
+        PageTableKind::Unknown => {
+            BootPageTables::Unknown(UnknownPageTables::new(PageTableReport::from_graph(graph)))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use epitaph_boot::PAGE_TABLE_OWNERSHIP_UNKNOWN;
+    use crate::{memory::physical::PhysicalAddress, memory::vm::PageSize};
+    use epitaph_boot::{
+        PAGE_TABLE_OWNERSHIP_FIRMWARE_ACTIVE_RESERVED,
+        PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED, PAGE_TABLE_OWNERSHIP_UNKNOWN,
+    };
 
     fn boot_info_with_ownership(ownership: u32) -> BootInfo {
         BootInfo {
@@ -162,7 +152,7 @@ mod tests {
 
         assert!(matches!(tables, BootPageTables::FirmwareReservedActive(_)));
         assert_eq!(tables.kind(), PageTableKind::FirmwareReserved);
-        assert_eq!(tables.root(), page_table_root(&boot_info));
+        assert_eq!(tables.root().unwrap().address().as_u64(), 0x4000);
         assert_eq!(tables.page_count(), Some(2));
         assert_eq!(tables.mutation(), PageTableMutation::Refused);
     }
@@ -190,12 +180,40 @@ mod tests {
         ));
         let tables = BootPageTables::from_boot_info(
             &boot_info,
-            TranslationState::with_root_table(false, None),
+            TranslationState::with_root_table(true, Some(PhysicalAddress::new(0x8000))),
         );
 
         assert!(matches!(tables, BootPageTables::LoaderOwnedInactive(_)));
         assert_eq!(tables.kind(), PageTableKind::KernelOwned);
         assert_eq!(tables.mutation(), PageTableMutation::Allowed);
-        assert_eq!(tables.root(), page_table_root(&boot_info));
+        assert_eq!(tables.root().unwrap().address().as_u64(), 0x4000);
+    }
+
+    #[test]
+    fn loader_owned_tables_stay_active_when_root_matches_even_if_translation_is_disabled() {
+        let boot_info = with_page_table_report(boot_info_with_ownership(
+            PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED,
+        ));
+        let tables = BootPageTables::from_boot_info(
+            &boot_info,
+            TranslationState::with_root_table(false, Some(PhysicalAddress::new(0x4000))),
+        );
+
+        assert!(matches!(tables, BootPageTables::LoaderOwnedActive(_)));
+        assert_eq!(tables.mutation(), PageTableMutation::Refused);
+    }
+
+    #[test]
+    fn malformed_known_handoff_reports_unknown_without_page_counts() {
+        let tables = BootPageTables::from_boot_info(
+            &boot_info_with_ownership(PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED),
+            TranslationState::with_root_table(true, Some(PhysicalAddress::new(0x4000))),
+        );
+
+        assert!(matches!(tables, BootPageTables::Unknown(_)));
+        assert_eq!(tables.kind(), PageTableKind::Unknown);
+        assert_eq!(tables.root(), None);
+        assert_eq!(tables.page_count(), None);
+        assert_eq!(tables.mutation(), PageTableMutation::Refused);
     }
 }
