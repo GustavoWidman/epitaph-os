@@ -6,6 +6,7 @@ mod boot;
 mod cpu;
 mod exception;
 mod mmu;
+mod page_table;
 mod serial;
 
 pub struct Aarch64;
@@ -41,6 +42,14 @@ impl contract::HasMmu for Aarch64 {
 
     fn mmu() -> Self::Mmu {
         mmu::Mmu
+    }
+}
+
+impl contract::HasPageTable for Aarch64 {
+    type PageTable = page_table::PageTable;
+
+    fn page_table() -> Self::PageTable {
+        page_table::PageTable
     }
 }
 

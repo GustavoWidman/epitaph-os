@@ -2,6 +2,7 @@ pub mod boot;
 pub mod cpu;
 pub mod exception;
 pub mod mmu;
+pub mod page_table;
 pub mod serial;
 
 pub trait HasCpu {
@@ -28,7 +29,15 @@ pub trait HasMmu {
     fn mmu() -> Self::Mmu;
 }
 
-pub trait Arch: boot::BootEntry + HasCpu + HasSerial + HasExceptions + HasMmu {
+pub trait HasPageTable {
+    type PageTable: page_table::PageTable;
+
+    fn page_table() -> Self::PageTable;
+}
+
+pub trait Arch:
+    boot::BootEntry + HasCpu + HasSerial + HasExceptions + HasMmu + HasPageTable
+{
     fn cpu() -> Self::Cpu {
         <Self as HasCpu>::cpu()
     }
@@ -43,6 +52,10 @@ pub trait Arch: boot::BootEntry + HasCpu + HasSerial + HasExceptions + HasMmu {
 
     fn mmu() -> Self::Mmu {
         <Self as HasMmu>::mmu()
+    }
+
+    fn page_table() -> Self::PageTable {
+        <Self as HasPageTable>::page_table()
     }
 }
 

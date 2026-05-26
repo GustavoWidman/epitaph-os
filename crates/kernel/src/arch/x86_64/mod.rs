@@ -7,6 +7,7 @@ mod cpu;
 mod exception;
 mod idt;
 mod mmu;
+mod page_table;
 mod serial;
 
 pub struct X86_64;
@@ -42,6 +43,14 @@ impl contract::HasMmu for X86_64 {
 
     fn mmu() -> Self::Mmu {
         mmu::Mmu
+    }
+}
+
+impl contract::HasPageTable for X86_64 {
+    type PageTable = page_table::PageTable;
+
+    fn page_table() -> Self::PageTable {
+        page_table::PageTable
     }
 }
 

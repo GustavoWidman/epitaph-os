@@ -1,8 +1,15 @@
 use super::{
-    BootPageTableGraph, BootPageTables, FirmwareReservedActiveTables, LoaderOwnedActiveTables,
-    LoaderOwnedInactiveTables, PageTableKind, PageTableReport, PageTableRoot, UnknownPageTables,
+    map_page_for_arch, BootPageTableGraph, BootPageTables, FirmwareReservedActiveTables,
+    LoaderOwnedActiveTables, LoaderOwnedInactiveTables, MapError, MapFlags, MapFlush,
+    PageTableKind, PageTableReport, PageTableRoot, UnknownPageTables,
 };
-use crate::memory::vm::PageSize;
+use crate::{
+    arch::{contract::Arch, CurrentArch},
+    memory::{
+        physical::PhysicalAddress,
+        vm::{PageSize, VirtualPage},
+    },
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelPageTables {
@@ -57,6 +64,30 @@ impl KernelPageTables {
 
     pub const fn report(self) -> PageTableReport {
         PageTableReport::from_graph(self.graph)
+    }
+
+    /// # Safety
+    ///
+    /// The page-table graph and any PMM-allocated table frames must be writable through their physical addresses.
+    pub unsafe fn map_page_for<A: Arch>(
+        &mut self,
+        page: VirtualPage,
+        frame: PhysicalAddress,
+        flags: MapFlags,
+    ) -> Result<MapFlush, MapError> {
+        unsafe { map_page_for_arch::<A>(self.root(), page, frame, flags) }
+    }
+
+    /// # Safety
+    ///
+    /// The page-table graph and any PMM-allocated table frames must be writable through their physical addresses.
+    pub unsafe fn map_page(
+        &mut self,
+        page: VirtualPage,
+        frame: PhysicalAddress,
+        flags: MapFlags,
+    ) -> Result<MapFlush, MapError> {
+        unsafe { self.map_page_for::<CurrentArch>(page, frame, flags) }
     }
 }
 

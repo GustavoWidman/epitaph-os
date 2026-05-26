@@ -1,5 +1,6 @@
 mod controller;
 mod graph;
+mod mapper;
 mod state;
 
 use epitaph_boot::BootInfo;
@@ -9,6 +10,8 @@ use crate::arch::contract::mmu::TranslationState;
 pub use crate::memory::vm::PageTableRoot;
 pub use controller::{KernelPageTables, KernelPageTablesError};
 pub use graph::{BootPageTableGraph, BootPageTableGraphError};
+pub(crate) use mapper::map_page_for_arch;
+pub use mapper::{MapError, MapFlags, MapFlush};
 pub use state::{
     BootPageTables, FirmwareReservedActiveTables, LoaderOwnedActiveTables,
     LoaderOwnedInactiveTables, PageTableMutation, UnknownPageTables,
