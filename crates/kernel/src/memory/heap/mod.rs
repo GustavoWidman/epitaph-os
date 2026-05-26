@@ -9,6 +9,8 @@ use epitaph_boot::BootInfo;
 
 use self::core::{AllocError, ArenaBounds, HeapCore};
 
+const INITIAL_HEAP_PAGE_COUNT: usize = 1;
+
 use crate::{
     arch::Arch,
     memory::{
@@ -143,6 +145,50 @@ impl HeapGeometry {
         })
     }
 
+    const fn initial_page_count(self) -> usize {
+        if self.page_count < INITIAL_HEAP_PAGE_COUNT {
+            self.page_count
+        } else {
+            INITIAL_HEAP_PAGE_COUNT
+        }
+    }
+
+    fn mapped_end_for_pages(self, page_count: usize) -> Result<usize, HeapInitError> {
+        if page_count > self.page_count {
+            return Err(HeapInitError::InvalidGeometry);
+        }
+
+        let byte_count = page_count
+            .checked_mul(crate::memory::physical::PAGE_SIZE)
+            .ok_or(HeapInitError::AddressOverflow)?;
+        self.start
+            .checked_add(byte_count)
+            .ok_or(HeapInitError::AddressOverflow)
+    }
+
+    fn page_index_for_address(self, address: usize) -> Result<usize, HeapInitError> {
+        if address < self.start || address > self.end {
+            return Err(HeapInitError::AddressOverflow);
+        }
+        let offset = address - self.start;
+        if !offset.is_multiple_of(crate::memory::physical::PAGE_SIZE) {
+            return Err(HeapInitError::InvalidGeometry);
+        }
+        Ok(offset / crate::memory::physical::PAGE_SIZE)
+    }
+
+    fn page_rounded_end(self, required_end: usize) -> Result<usize, HeapInitError> {
+        if required_end < self.start || required_end > self.end {
+            return Err(HeapInitError::AddressOverflow);
+        }
+        let rounded = round_up(required_end, crate::memory::physical::PAGE_SIZE)
+            .ok_or(HeapInitError::AddressOverflow)?;
+        if rounded > self.end {
+            return Err(HeapInitError::AddressOverflow);
+        }
+        Ok(rounded)
+    }
+
     #[cfg(test)]
     const fn start(self) -> usize {
         self.start
@@ -191,39 +237,79 @@ const fn kernel_heap_geometry() -> HeapGeometry {
 
 pub fn init(boot_info: &BootInfo) -> Result<(), HeapInitError> {
     KERNEL_HEAP.begin_init()?;
-    let result = map_heap_pages(boot_info).and_then(|()| KERNEL_HEAP.finish_init());
+    let result = prepare_heap_runtime(boot_info).and_then(|runtime| {
+        let geometry = KERNEL_HEAP.geometry();
+        let initial_page_count = geometry.initial_page_count();
+        let mut mapping = HeapPageRunMapping::new(runtime.page_tables, runtime.physical_memory);
+        map_heap_page_run(geometry, 0, initial_page_count, &mut mapping)?;
+        KERNEL_HEAP.finish_init(runtime, initial_page_count)
+    });
     if result.is_err() {
         KERNEL_HEAP.fail_init();
     }
     result
 }
 
-fn map_heap_pages(boot_info: &BootInfo) -> Result<(), HeapInitError> {
+fn prepare_heap_runtime(boot_info: &BootInfo) -> Result<HeapRuntime, HeapInitError> {
     let translation_state = crate::arch::CurrentArch::mmu().translation_state();
     let tables = BootPageTables::from_boot_info(boot_info, translation_state);
     let page_tables = KernelPageTables::try_from_boot(tables)
         .map_err(|_| HeapInitError::PageTablesUnavailable)?;
     let physical_memory = pmm::try_global().map_err(map_physical_memory_access_error)?;
-    let geometry = KERNEL_HEAP.geometry();
-
-    let mut mapping = HeapPageRunMapping {
+    Ok(HeapRuntime {
         page_tables,
         physical_memory,
-    };
-    map_heap_page_run(geometry, &mut mapping)
+        mapped_end: 0,
+    })
 }
 
 pub fn is_initialized() -> bool {
     KERNEL_HEAP.is_initialized()
 }
 
+#[derive(Clone, Copy)]
+struct HeapRuntime {
+    page_tables: KernelPageTables,
+    physical_memory: pmm::PhysicalMemory,
+    mapped_end: usize,
+}
+
+impl HeapRuntime {
+    const fn mapped_end(self) -> usize {
+        self.mapped_end
+    }
+
+    const fn with_mapped_end(self, mapped_end: usize) -> Self {
+        Self {
+            page_tables: self.page_tables,
+            physical_memory: self.physical_memory,
+            mapped_end,
+        }
+    }
+
+    #[cfg(test)]
+    fn for_tests(mapped_end: usize) -> Self {
+        Self {
+            page_tables: unsafe { ::core::mem::MaybeUninit::zeroed().assume_init() },
+            physical_memory: unsafe { ::core::mem::MaybeUninit::zeroed().assume_init() },
+            mapped_end,
+        }
+    }
+}
+
 fn map_heap_page_run(
     geometry: HeapGeometry,
+    start_page_index: usize,
+    end_page_index: usize,
     mapping: &mut impl HeapPageRunMappingOps,
 ) -> Result<(), HeapInitError> {
-    let mut transaction = HeapPageRunTransaction::new(geometry)?;
+    if start_page_index > end_page_index || end_page_index > geometry.page_count() {
+        return Err(HeapInitError::InvalidGeometry);
+    }
 
-    for page_index in 0..geometry.page_count() {
+    let mut transaction = HeapPageRunTransaction::new(end_page_index - start_page_index)?;
+
+    for page_index in start_page_index..end_page_index {
         let page = match heap_page(geometry, page_index) {
             Ok(page) => page,
             Err(err) => {
@@ -319,6 +405,15 @@ struct HeapPageRunMapping {
     physical_memory: pmm::PhysicalMemory,
 }
 
+impl HeapPageRunMapping {
+    const fn new(page_tables: KernelPageTables, physical_memory: pmm::PhysicalMemory) -> Self {
+        Self {
+            page_tables,
+            physical_memory,
+        }
+    }
+}
+
 impl HeapPageRunMappingOps for HeapPageRunMapping {
     fn allocate_frame(&mut self) -> Result<PhysicalAddress, AllocateError> {
         self.physical_memory.try_allocate_one()
@@ -344,6 +439,11 @@ fn heap_page(geometry: HeapGeometry, page_index: usize) -> Result<VirtualPage, H
     geometry.page(page_index)
 }
 
+fn round_up(value: usize, align: usize) -> Option<usize> {
+    let mask = align.checked_sub(1)?;
+    value.checked_add(mask).map(|value| value & !mask)
+}
+
 #[derive(Clone, Copy)]
 struct HeapPageRunTransaction {
     entries: [HeapPageRunEntry; HEAP_PAGE_COUNT],
@@ -352,8 +452,7 @@ struct HeapPageRunTransaction {
 }
 
 impl HeapPageRunTransaction {
-    const fn new(geometry: HeapGeometry) -> Result<Self, HeapInitError> {
-        let capacity = geometry.page_count();
+    const fn new(capacity: usize) -> Result<Self, HeapInitError> {
         if capacity > HEAP_PAGE_COUNT {
             return Err(HeapInitError::InvalidGeometry);
         }
@@ -463,11 +562,34 @@ impl KernelHeap {
         }
     }
 
-    fn finish_init(&self) -> Result<(), HeapInitError> {
+    fn finish_init(
+        &self,
+        runtime: HeapRuntime,
+        initial_page_count: usize,
+    ) -> Result<(), HeapInitError> {
         let mut state = self.state.lock();
         match *state {
             HeapState::Initializing => {
-                *state = HeapState::Ready(HeapMetadata::new(self.geometry)?);
+                *state = HeapState::Ready(HeapMetadata::new(
+                    self.geometry,
+                    runtime,
+                    initial_page_count,
+                )?);
+                Ok(())
+            }
+            HeapState::Uninitialized | HeapState::Ready(_) => {
+                Err(HeapInitError::AlreadyInitialized)
+            }
+            HeapState::Failed => Err(HeapInitError::InitializationFailed),
+        }
+    }
+
+    #[cfg(test)]
+    fn finish_init_for_tests(&self) -> Result<(), HeapInitError> {
+        let mut state = self.state.lock();
+        match *state {
+            HeapState::Initializing => {
+                *state = HeapState::Ready(HeapMetadata::new_for_tests(self.geometry)?);
                 Ok(())
             }
             HeapState::Uninitialized | HeapState::Ready(_) => {
@@ -489,13 +611,13 @@ impl KernelHeap {
     }
 
     fn allocate(&self, layout: Layout) -> *mut u8 {
-        if !allocation_context::current_context().may_acquire_kernel_lock() {
+        if !allocation_context::current_context().may_allocate_from_global_heap() {
             return null_mut();
         }
 
         let mut state = self.state.lock();
         match &mut *state {
-            HeapState::Ready(metadata) => metadata.allocate(layout),
+            HeapState::Ready(metadata) => metadata.allocate(self.geometry, layout),
             HeapState::Uninitialized | HeapState::Initializing | HeapState::Failed => null_mut(),
         }
     }
@@ -514,27 +636,112 @@ enum HeapState {
 #[derive(Clone, Copy)]
 struct HeapMetadata {
     allocator: HeapCore,
+    runtime: HeapRuntime,
 }
 
 impl HeapMetadata {
-    fn new(geometry: HeapGeometry) -> Result<Self, HeapInitError> {
-        let allocator = HeapCore::new(geometry.bounds()).map_err(map_core_alloc_error)?;
-        Ok(Self { allocator })
+    fn new(
+        geometry: HeapGeometry,
+        runtime: HeapRuntime,
+        initial_page_count: usize,
+    ) -> Result<Self, HeapInitError> {
+        let mapped_end = geometry.mapped_end_for_pages(initial_page_count)?;
+        let allocator =
+            HeapCore::new(geometry.bounds(), mapped_end).map_err(map_core_alloc_error)?;
+        Ok(Self {
+            allocator,
+            runtime: runtime.with_mapped_end(mapped_end),
+        })
     }
 
-    fn allocate(&mut self, layout: Layout) -> *mut u8 {
+    #[cfg(test)]
+    fn new_for_tests(geometry: HeapGeometry) -> Result<Self, HeapInitError> {
+        let mapped_end = geometry.mapped_end_for_pages(geometry.initial_page_count())?;
+        let allocator =
+            HeapCore::new(geometry.bounds(), mapped_end).map_err(map_core_alloc_error)?;
+        Ok(Self {
+            allocator,
+            runtime: HeapRuntime::for_tests(mapped_end),
+        })
+    }
+
+    fn allocate(&mut self, geometry: HeapGeometry, layout: Layout) -> *mut u8 {
+        self.allocate_with_growth(geometry, layout, |metadata, geometry, required_end| {
+            metadata.grow(geometry, required_end)
+        })
+    }
+
+    #[cfg(test)]
+    fn allocate_with_mapping_for_tests(
+        &mut self,
+        geometry: HeapGeometry,
+        layout: Layout,
+        mapping: &mut impl HeapPageRunMappingOps,
+    ) -> *mut u8 {
+        self.allocate_with_growth(geometry, layout, |metadata, geometry, required_end| {
+            metadata.grow_with_mapping(geometry, required_end, mapping)
+        })
+    }
+
+    fn allocate_with_growth<F>(
+        &mut self,
+        geometry: HeapGeometry,
+        layout: Layout,
+        mut grow: F,
+    ) -> *mut u8
+    where
+        F: FnMut(&mut Self, HeapGeometry, usize) -> Result<(), HeapInitError>,
+    {
         match self.allocator.allocate(layout) {
             Ok(allocation) => allocation.ptr.as_ptr(),
+            Err(AllocError::NeedsGrowth { required_end }) => {
+                if grow(self, geometry, required_end).is_err() {
+                    return null_mut();
+                }
+                match self.allocator.allocate(layout) {
+                    Ok(allocation) => allocation.ptr.as_ptr(),
+                    Err(_) => null_mut(),
+                }
+            }
             Err(_) => null_mut(),
         }
+    }
+
+    fn grow(&mut self, geometry: HeapGeometry, required_end: usize) -> Result<(), HeapInitError> {
+        let mut mapping =
+            HeapPageRunMapping::new(self.runtime.page_tables, self.runtime.physical_memory);
+        self.grow_with_mapping(geometry, required_end, &mut mapping)
+    }
+
+    fn grow_with_mapping(
+        &mut self,
+        geometry: HeapGeometry,
+        required_end: usize,
+        mapping: &mut impl HeapPageRunMappingOps,
+    ) -> Result<(), HeapInitError> {
+        let _context =
+            allocation_context::enter(allocation_context::AllocationContext::AllocatorGrowth);
+        let mapped_end = geometry.page_rounded_end(required_end)?;
+        let start_page_index = geometry.page_index_for_address(self.runtime.mapped_end())?;
+        let end_page_index = geometry.page_index_for_address(mapped_end)?;
+        if start_page_index != end_page_index {
+            map_heap_page_run(geometry, start_page_index, end_page_index, mapping)?;
+        }
+        self.allocator
+            .commit_growth(mapped_end)
+            .map_err(map_core_alloc_error)?;
+        self.runtime = self.runtime.with_mapped_end(mapped_end);
+        Ok(())
     }
 }
 
 const fn map_core_alloc_error(err: AllocError) -> HeapInitError {
     match err {
-        AllocError::InvalidArena => HeapInitError::InvalidGeometry,
+        AllocError::InvalidArena | AllocError::InvalidMappedExtent => {
+            HeapInitError::InvalidGeometry
+        }
         AllocError::AddressOverflow => HeapInitError::AddressOverflow,
-        AllocError::OutOfMemory => HeapInitError::OutOfMemory,
+        AllocError::OutOfMemory | AllocError::NeedsGrowth { .. } => HeapInitError::OutOfMemory,
     }
 }
 
@@ -542,7 +749,7 @@ const fn map_core_alloc_error(err: AllocError) -> HeapInitError {
 mod tests {
     use super::{
         cleanup_unrecorded_mapping, heap_page, kernel_heap_geometry, map_heap_page_run,
-        GlobalKernelAllocator, HeapGeometry, HeapInitError, HeapPageRunMappingOps,
+        GlobalKernelAllocator, HeapGeometry, HeapInitError, HeapMetadata, HeapPageRunMappingOps,
         HeapPageRunTransaction, KernelHeap, HEAP_BASE, HEAP_PAGE_COUNT, HEAP_SIZE,
     };
     use crate::memory::{
@@ -725,7 +932,7 @@ mod tests {
             let layout = Layout::from_size_align(16, 8).unwrap();
 
             heap.begin_init().unwrap();
-            heap.finish_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
 
             let ptr = heap.allocate(layout);
 
@@ -754,7 +961,7 @@ mod tests {
             let layout = Layout::from_size_align(16, 8).unwrap();
 
             heap.begin_init().unwrap();
-            heap.finish_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
 
             let ptr = allocator.alloc_from(&heap, layout);
 
@@ -768,7 +975,12 @@ mod tests {
             TestHeapPageRunMapping::with_mapping_failure(HEAP_PAGE_COUNT as u64 + 4, 3);
         let before_pages = mapping.allocator.available_pages().unwrap();
 
-        let result = map_heap_page_run(kernel_heap_geometry(), &mut mapping);
+        let result = map_heap_page_run(
+            kernel_heap_geometry(),
+            0,
+            kernel_heap_geometry().page_count(),
+            &mut mapping,
+        );
 
         assert_eq!(
             result,
@@ -784,7 +996,12 @@ mod tests {
             TestHeapPageRunMapping::with_allocation_failure(HEAP_PAGE_COUNT as u64 + 4, 3);
         let before_pages = mapping.allocator.available_pages().unwrap();
 
-        let result = map_heap_page_run(kernel_heap_geometry(), &mut mapping);
+        let result = map_heap_page_run(
+            kernel_heap_geometry(),
+            0,
+            kernel_heap_geometry().page_count(),
+            &mut mapping,
+        );
 
         assert_eq!(result, Err(HeapInitError::OutOfMemory));
         assert_eq!(mapping.allocator.available_pages().unwrap(), before_pages);
@@ -797,7 +1014,12 @@ mod tests {
             TestHeapPageRunMapping::with_mapping_and_free_failure(HEAP_PAGE_COUNT as u64 + 4, 3, 3);
         let before_pages = mapping.allocator.available_pages().unwrap();
 
-        let result = map_heap_page_run(kernel_heap_geometry(), &mut mapping);
+        let result = map_heap_page_run(
+            kernel_heap_geometry(),
+            0,
+            kernel_heap_geometry().page_count(),
+            &mut mapping,
+        );
 
         assert_eq!(
             result,
@@ -815,7 +1037,7 @@ mod tests {
         let mut mapping = TestHeapPageRunMapping::new(HEAP_PAGE_COUNT as u64 + 4);
         let before_pages = mapping.allocator.available_pages().unwrap();
         let geometry = kernel_heap_geometry();
-        let mut transaction = HeapPageRunTransaction::new(geometry).unwrap();
+        let mut transaction = HeapPageRunTransaction::new(geometry.page_count()).unwrap();
 
         for page_index in 0..2 {
             let page = heap_page(geometry, page_index).unwrap();
@@ -842,7 +1064,7 @@ mod tests {
         let mut mapping = TestHeapPageRunMapping::new(HEAP_PAGE_COUNT as u64 + 4);
         let before_pages = mapping.allocator.available_pages().unwrap();
         let geometry = HeapGeometry::new(0x4000, crate::memory::physical::PAGE_SIZE).unwrap();
-        let mut transaction = HeapPageRunTransaction::new(geometry).unwrap();
+        let mut transaction = HeapPageRunTransaction::new(geometry.page_count()).unwrap();
         let recorded_page = heap_page(geometry, 0).unwrap();
         let recorded_frame = mapping.allocate_frame().unwrap();
         mapping.map_page(recorded_page, recorded_frame).unwrap();
@@ -862,7 +1084,7 @@ mod tests {
     #[test]
     fn rollback_transaction_capacity_uses_supplied_geometry() {
         let geometry = HeapGeometry::new(0x4000, crate::memory::physical::PAGE_SIZE * 2).unwrap();
-        let mut transaction = HeapPageRunTransaction::new(geometry).unwrap();
+        let mut transaction = HeapPageRunTransaction::new(geometry.page_count()).unwrap();
 
         for page_index in 0..geometry.page_count() {
             let page = heap_page(geometry, page_index).unwrap();
@@ -889,7 +1111,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            HeapPageRunTransaction::new(geometry),
+            HeapPageRunTransaction::new(geometry.page_count()),
             Err(HeapInitError::InvalidGeometry)
         ));
     }
@@ -899,7 +1121,7 @@ mod tests {
         allocation_context::with_test_context(|| {
             let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
             heap.begin_init().unwrap();
-            heap.finish_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
             let layout = Layout::from_size_align(16, 8).unwrap();
 
             let ptr = heap.allocate(layout);
@@ -909,15 +1131,16 @@ mod tests {
     }
 
     #[test]
-    fn kernel_heap_returns_null_when_context_forbids_kernel_lock() {
+    fn kernel_heap_returns_null_when_context_forbids_global_heap() {
         allocation_context::with_test_context(|| {
             let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
             heap.begin_init().unwrap();
-            heap.finish_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
             let layout = Layout::from_size_align(16, 8).unwrap();
 
             for context in [
                 AllocationContext::AllocatorInternal,
+                AllocationContext::AllocatorGrowth,
                 AllocationContext::NoKernelLock,
                 AllocationContext::PanicOrHalt,
             ] {
@@ -925,6 +1148,44 @@ mod tests {
                 let ptr = heap.allocate(layout);
                 assert!(ptr.is_null(), "expected null allocation in {context:?}");
             }
+        });
+    }
+
+    #[test]
+    fn runtime_growth_maps_additional_pages_without_global_heap_recursion() {
+        allocation_context::with_test_context(|| {
+            let geometry = HeapGeometry::new(HEAP_BASE, HEAP_SIZE).unwrap();
+            let heap = KernelHeap::new(geometry);
+            let layout =
+                Layout::from_size_align(crate::memory::physical::PAGE_SIZE + 16, 8).unwrap();
+
+            heap.begin_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
+
+            let _guard = allocation_context::enter(AllocationContext::AllocatorGrowth);
+            let ptr = heap.allocate(layout);
+
+            assert!(ptr.is_null());
+        });
+
+        allocation_context::with_test_context(|| {
+            let geometry = HeapGeometry::new(HEAP_BASE, HEAP_SIZE).unwrap();
+            let mut metadata = HeapMetadata::new_for_tests(geometry).unwrap();
+            let mut mapping = TestHeapPageRunMapping::new(HEAP_PAGE_COUNT as u64 + 4);
+            let layout =
+                Layout::from_size_align(crate::memory::physical::PAGE_SIZE + 16, 8).unwrap();
+            let initial_pages = mapping.allocator.available_pages().unwrap();
+
+            let ptr = metadata.allocate_with_mapping_for_tests(geometry, layout, &mut mapping);
+
+            assert!(!ptr.is_null());
+            assert_eq!(mapping.mapped_count, 1);
+            assert_eq!(
+                mapping.allocator.available_pages().unwrap(),
+                initial_pages - 1
+            );
+            let expected_page = heap_page(geometry, geometry.initial_page_count()).unwrap();
+            assert_eq!(mapping.mapped_pages[0], Some(expected_page));
         });
     }
 }

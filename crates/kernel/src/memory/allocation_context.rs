@@ -9,13 +9,21 @@ use core::cell::Cell;
 pub enum AllocationContext {
     NormalKernel = 0,
     AllocatorInternal = 1,
-    NoKernelLock = 2,
-    Bootstrapping = 3,
-    PanicOrHalt = 4,
+    AllocatorGrowth = 2,
+    NoKernelLock = 3,
+    Bootstrapping = 4,
+    PanicOrHalt = 5,
 }
 
 impl AllocationContext {
     pub const fn may_acquire_kernel_lock(self) -> bool {
+        matches!(
+            self,
+            Self::NormalKernel | Self::AllocatorGrowth | Self::Bootstrapping
+        )
+    }
+
+    pub const fn may_allocate_from_global_heap(self) -> bool {
         matches!(self, Self::NormalKernel | Self::Bootstrapping)
     }
 
@@ -27,9 +35,10 @@ impl AllocationContext {
         match value {
             0 => Self::NormalKernel,
             1 => Self::AllocatorInternal,
-            2 => Self::NoKernelLock,
-            3 => Self::Bootstrapping,
-            4 => Self::PanicOrHalt,
+            2 => Self::AllocatorGrowth,
+            3 => Self::NoKernelLock,
+            4 => Self::Bootstrapping,
+            5 => Self::PanicOrHalt,
             _ => Self::PanicOrHalt,
         }
     }
@@ -133,6 +142,16 @@ mod tests {
 
             finish_bootstrap();
             assert_eq!(current_context(), AllocationContext::NormalKernel);
+        });
+    }
+
+    #[test]
+    fn allocator_growth_may_acquire_kernel_lock_without_heap_recursion() {
+        with_test_context(|| {
+            let _guard = enter(AllocationContext::AllocatorGrowth);
+
+            assert!(current_context().may_acquire_kernel_lock());
+            assert!(!current_context().may_allocate_from_global_heap());
         });
     }
 }
