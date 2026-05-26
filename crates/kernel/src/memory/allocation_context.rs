@@ -133,6 +133,22 @@ mod tests {
     }
 
     #[test]
+    fn nested_guards_restore_outer_then_previous_context() {
+        with_test_context(|| {
+            let previous = current_context();
+            let outer = enter(AllocationContext::AllocatorGrowth);
+            assert_eq!(current_context(), AllocationContext::AllocatorGrowth);
+            {
+                let _inner = enter(AllocationContext::NoKernelLock);
+                assert_eq!(current_context(), AllocationContext::NoKernelLock);
+            }
+            assert_eq!(current_context(), AllocationContext::AllocatorGrowth);
+            drop(outer);
+            assert_eq!(current_context(), previous);
+        });
+    }
+
+    #[test]
     fn finish_bootstrap_sets_normal_kernel() {
         with_test_context(|| {
             {
@@ -153,5 +169,26 @@ mod tests {
             assert!(current_context().may_acquire_kernel_lock());
             assert!(!current_context().may_allocate_from_global_heap());
         });
+    }
+
+    #[test]
+    fn context_predicates_match_expected_truth_table() {
+        let cases = [
+            (AllocationContext::NormalKernel, true, true),
+            (AllocationContext::AllocatorInternal, false, false),
+            (AllocationContext::AllocatorGrowth, true, false),
+            (AllocationContext::NoKernelLock, false, false),
+            (AllocationContext::Bootstrapping, true, true),
+            (AllocationContext::PanicOrHalt, false, false),
+        ];
+
+        for (context, may_lock, may_alloc) in cases {
+            assert_eq!(context.may_acquire_kernel_lock(), may_lock, "{context:?}");
+            assert_eq!(
+                context.may_allocate_from_global_heap(),
+                may_alloc,
+                "{context:?}"
+            );
+        }
     }
 }

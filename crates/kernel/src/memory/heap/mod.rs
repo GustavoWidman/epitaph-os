@@ -639,8 +639,11 @@ impl KernelHeap {
         if ptr.is_null() {
             return;
         }
-        if !allocation_context::current_context().may_acquire_kernel_lock() {
-            return;
+        let context = allocation_context::current_context();
+        if !context.may_acquire_kernel_lock() {
+            panic!(
+                "kernel heap deallocation requires kernel lock context for ptr={ptr:p}, layout={layout:?}, context={context:?}"
+            );
         }
 
         let Some(ptr) = ::core::ptr::NonNull::new(ptr) else {
@@ -778,6 +781,9 @@ impl HeapMetadata {
         let _context =
             allocation_context::enter(allocation_context::AllocationContext::AllocatorGrowth);
         let mapped_end = geometry.page_rounded_end(required_end)?;
+        self.allocator
+            .validate_growth(mapped_end)
+            .map_err(map_core_alloc_error)?;
         let start_page_index = geometry.page_index_for_address(self.runtime.mapped_end())?;
         let end_page_index = geometry.page_index_for_address(mapped_end)?;
         if start_page_index != end_page_index {
@@ -1084,7 +1090,8 @@ mod tests {
     }
 
     #[test]
-    fn deallocate_respects_forbidden_contexts() {
+    #[should_panic(expected = "kernel heap deallocation requires kernel lock context")]
+    fn deallocate_panics_in_forbidden_contexts() {
         allocation_context::with_test_context(|| {
             let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
             let layout = Layout::from_size_align(16, 8).unwrap();
@@ -1093,13 +1100,22 @@ mod tests {
             heap.finish_init_for_tests().unwrap();
 
             let first = heap.allocate(layout);
-            {
-                let _guard = allocation_context::enter(AllocationContext::NoKernelLock);
-                heap.deallocate(first, layout);
-            }
-            let second = heap.allocate(layout);
+            let _guard = allocation_context::enter(AllocationContext::NoKernelLock);
+            heap.deallocate(first, layout);
+        });
+    }
 
-            assert_ne!(second, first);
+    #[test]
+    fn deallocate_null_pointer_is_noop_in_forbidden_contexts() {
+        allocation_context::with_test_context(|| {
+            let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
+            let layout = Layout::from_size_align(16, 8).unwrap();
+
+            heap.begin_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
+
+            let _guard = allocation_context::enter(AllocationContext::NoKernelLock);
+            heap.deallocate(::core::ptr::null_mut(), layout);
         });
     }
 
@@ -1393,6 +1409,32 @@ mod tests {
             let grown = metadata.allocate_with_mapping_for_tests(geometry, layout, &mut mapping);
             assert_eq!(grown as usize, HEAP_BASE as usize + SLAB_RUN_SIZE);
             assert_eq!(mapping.mapped_count, 1);
+        });
+    }
+
+    #[test]
+    fn growth_prevalidation_avoids_mapping_when_commit_would_fail() {
+        allocation_context::with_test_context(|| {
+            let geometry = HeapGeometry::new(HEAP_BASE, HEAP_SIZE).unwrap();
+            let mut metadata = HeapMetadata::new_for_tests(geometry).unwrap();
+            let before_runtime_end = metadata.runtime.mapped_end();
+            metadata.allocator.commit_growth(geometry.end()).unwrap();
+            let mut mapping = TestHeapPageRunMapping::new(HEAP_PAGE_COUNT as u64 + 4);
+            let before_available = mapping.allocator.available_pages().unwrap();
+
+            let result = metadata.grow_with_mapping(
+                geometry,
+                before_runtime_end + crate::memory::physical::PAGE_SIZE,
+                &mut mapping,
+            );
+
+            assert_eq!(result, Err(HeapInitError::InvalidGeometry));
+            assert_eq!(mapping.mapped_count, 0);
+            assert_eq!(
+                mapping.allocator.available_pages().unwrap(),
+                before_available
+            );
+            assert_eq!(metadata.runtime.mapped_end(), before_runtime_end);
         });
     }
 

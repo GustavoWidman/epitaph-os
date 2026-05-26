@@ -2,6 +2,8 @@ use core::{alloc::Layout, ptr::NonNull};
 
 pub(super) const FREE_LIST_CAPACITY: usize = 32;
 const SLAB_RUN_CAPACITY: usize = 16;
+const MIN_LARGE_ALLOCATION_SIZE: usize = SLAB_CLASSES[SLAB_CLASSES.len() - 1] + 1;
+const LARGE_ALLOCATION_CAPACITY: usize = super::HEAP_SIZE / MIN_LARGE_ALLOCATION_SIZE + 1;
 pub(super) const SLAB_RUN_SIZE: usize = 4096;
 const SLAB_CLASSES: [usize; 5] = [16, 32, 64, 128, 256];
 const SLAB_BITMAP_WORDS: usize = (SLAB_RUN_SIZE / SLAB_CLASSES[0]).div_ceil(64);
@@ -27,6 +29,23 @@ struct SlabRun {
     start: usize,
     class_size: usize,
     allocated: [u64; SLAB_BITMAP_WORDS],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LargeAllocation {
+    start: usize,
+    size: usize,
+    align: usize,
+    user_owned: bool,
+}
+
+impl LargeAllocation {
+    const EMPTY: Self = Self {
+        start: 0,
+        size: 0,
+        align: 0,
+        user_owned: false,
+    };
 }
 
 impl SlabRun {
@@ -113,6 +132,8 @@ pub struct HeapCore {
     free_len: usize,
     slab_runs: [SlabRun; SLAB_RUN_CAPACITY],
     slab_run_len: usize,
+    large_allocations: [LargeAllocation; LARGE_ALLOCATION_CAPACITY],
+    large_allocation_len: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +179,8 @@ impl HeapCore {
             free_len: 0,
             slab_runs: [SlabRun::EMPTY; SLAB_RUN_CAPACITY],
             slab_run_len: 0,
+            large_allocations: [LargeAllocation::EMPTY; LARGE_ALLOCATION_CAPACITY],
+            large_allocation_len: 0,
         })
     }
 
@@ -165,7 +188,7 @@ impl HeapCore {
         if let Some(class_size) = slab_class_size(layout) {
             return self.allocate_slab(class_size);
         }
-        self.allocate_large(layout.align(), layout.size().max(1))
+        self.allocate_large(layout.align(), layout.size().max(1), true)
     }
 
     pub fn deallocate(&mut self, ptr: NonNull<u8>, layout: Layout) -> Result<(), AllocError> {
@@ -174,7 +197,7 @@ impl HeapCore {
             self.slab_runs[index].deallocate_slot(start, layout)?;
             if self.slab_runs[index].allocated_count() == 0 {
                 let run_start = self.slab_runs[index].start;
-                match self.deallocate_large(run_start, SLAB_RUN_SIZE) {
+                match self.deallocate_internal_large(run_start, SLAB_RUN_SIZE, SLAB_RUN_SIZE) {
                     Ok(()) => self.remove_slab_run(index),
                     Err(AllocError::FreeListFull) => return Ok(()),
                     Err(error) => return Err(error),
@@ -186,13 +209,18 @@ impl HeapCore {
             return Err(AllocError::InvalidFree);
         }
         let size = layout.size().max(1);
-        self.deallocate_large(start, size)
+        self.deallocate_large(start, layout.align(), size)
     }
 
-    pub fn commit_growth(&mut self, new_mapped_end: usize) -> Result<(), AllocError> {
+    pub fn validate_growth(&self, new_mapped_end: usize) -> Result<(), AllocError> {
         if new_mapped_end < self.mapped_end || new_mapped_end > self.reserved.end {
             return Err(AllocError::InvalidMappedExtent);
         }
+        Ok(())
+    }
+
+    pub fn commit_growth(&mut self, new_mapped_end: usize) -> Result<(), AllocError> {
+        self.validate_growth(new_mapped_end)?;
         self.mapped_end = new_mapped_end;
         Ok(())
     }
@@ -218,7 +246,7 @@ impl HeapCore {
             return Err(AllocError::OutOfMemory);
         }
 
-        let page = self.allocate_large(SLAB_RUN_SIZE, SLAB_RUN_SIZE)?;
+        let page = self.allocate_large(SLAB_RUN_SIZE, SLAB_RUN_SIZE, false)?;
         let run_index = self.slab_run_len;
         self.slab_runs[run_index] = SlabRun {
             start: page.ptr.as_ptr() as usize,
@@ -229,23 +257,34 @@ impl HeapCore {
         self.slab_runs[run_index].allocate_slot()
     }
 
-    fn allocate_large(&mut self, align: usize, size: usize) -> Result<Allocation, AllocError> {
-        if let Some(allocation) = self.allocate_from_free_list(align, size)? {
-            return Ok(allocation);
-        }
-
-        let start = align_up(self.cursor, align).ok_or(AllocError::AddressOverflow)?;
-        let end = start.checked_add(size).ok_or(AllocError::AddressOverflow)?;
-        if end > self.reserved.end {
+    fn allocate_large(
+        &mut self,
+        align: usize,
+        size: usize,
+        user_owned: bool,
+    ) -> Result<Allocation, AllocError> {
+        if self.large_allocation_len == LARGE_ALLOCATION_CAPACITY {
             return Err(AllocError::OutOfMemory);
         }
-        if end > self.mapped_end {
-            return Err(AllocError::NeedsGrowth { required_end: end });
-        }
 
-        let ptr = NonNull::new(start as *mut u8).ok_or(AllocError::AddressOverflow)?;
-        self.cursor = end;
-        Ok(Allocation { ptr, size, align })
+        let allocation = if let Some(allocation) = self.allocate_from_free_list(align, size)? {
+            allocation
+        } else {
+            let start = align_up(self.cursor, align).ok_or(AllocError::AddressOverflow)?;
+            let end = start.checked_add(size).ok_or(AllocError::AddressOverflow)?;
+            if end > self.reserved.end {
+                return Err(AllocError::OutOfMemory);
+            }
+            if end > self.mapped_end {
+                return Err(AllocError::NeedsGrowth { required_end: end });
+            }
+
+            let ptr = NonNull::new(start as *mut u8).ok_or(AllocError::AddressOverflow)?;
+            self.cursor = end;
+            Allocation { ptr, size, align }
+        };
+        self.record_large_allocation(allocation, user_owned);
+        Ok(allocation)
     }
 
     fn allocate_from_free_list(
@@ -288,7 +327,35 @@ impl HeapCore {
         Ok(None)
     }
 
-    fn deallocate_large(&mut self, start: usize, size: usize) -> Result<(), AllocError> {
+    fn deallocate_large(
+        &mut self,
+        start: usize,
+        align: usize,
+        size: usize,
+    ) -> Result<(), AllocError> {
+        let index = self
+            .user_large_allocation_index(start, align, size)
+            .ok_or(AllocError::InvalidFree)?;
+        self.release_large_range(start, size)?;
+        self.remove_large_allocation(index);
+        Ok(())
+    }
+
+    fn deallocate_internal_large(
+        &mut self,
+        start: usize,
+        align: usize,
+        size: usize,
+    ) -> Result<(), AllocError> {
+        let index = self
+            .internal_large_allocation_index(start, align, size)
+            .ok_or(AllocError::InvalidFree)?;
+        self.release_large_range(start, size)?;
+        self.remove_large_allocation(index);
+        Ok(())
+    }
+
+    fn release_large_range(&mut self, start: usize, size: usize) -> Result<(), AllocError> {
         let end = start.checked_add(size).ok_or(AllocError::AddressOverflow)?;
         if start < self.reserved.start || start >= self.cursor || end > self.cursor || start >= end
         {
@@ -326,6 +393,71 @@ impl HeapCore {
 
         self.insert_free_block(insert_at, FreeBlock { start, end });
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn large_allocation_len(&self) -> usize {
+        self.large_allocation_len
+    }
+
+    fn record_large_allocation(&mut self, allocation: Allocation, user_owned: bool) {
+        self.large_allocations[self.large_allocation_len] = LargeAllocation {
+            start: allocation.ptr.as_ptr() as usize,
+            size: allocation.size,
+            align: allocation.align,
+            user_owned,
+        };
+        self.large_allocation_len += 1;
+    }
+
+    fn user_large_allocation_index(
+        &self,
+        start: usize,
+        align: usize,
+        size: usize,
+    ) -> Option<usize> {
+        self.large_allocation_index(start, align, size, true)
+    }
+
+    fn internal_large_allocation_index(
+        &self,
+        start: usize,
+        align: usize,
+        size: usize,
+    ) -> Option<usize> {
+        self.large_allocation_index(start, align, size, false)
+    }
+
+    fn large_allocation_index(
+        &self,
+        start: usize,
+        align: usize,
+        size: usize,
+        user_owned: bool,
+    ) -> Option<usize> {
+        let mut index = 0;
+        while index < self.large_allocation_len {
+            let allocation = self.large_allocations[index];
+            if allocation.start == start
+                && allocation.size == size
+                && allocation.align == align
+                && allocation.user_owned == user_owned
+            {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn remove_large_allocation(&mut self, index: usize) {
+        let mut current = index;
+        while current + 1 < self.large_allocation_len {
+            self.large_allocations[current] = self.large_allocations[current + 1];
+            current += 1;
+        }
+        self.large_allocation_len -= 1;
+        self.large_allocations[self.large_allocation_len] = LargeAllocation::EMPTY;
     }
 
     fn slab_run_index(&self, address: usize) -> Option<usize> {
@@ -847,7 +979,7 @@ mod tests {
         heap.deallocate(allocation.ptr, layout).unwrap();
         assert_eq!(
             heap.deallocate(allocation.ptr, layout),
-            Err(AllocError::OverlappingFree)
+            Err(AllocError::InvalidFree)
         );
         let overlap = NonNull::new((allocation.ptr.as_ptr() as usize + 16) as *mut u8).unwrap();
         assert_eq!(
@@ -861,6 +993,31 @@ mod tests {
                 end: allocation.ptr.as_ptr() as usize + 512,
             }]
         );
+    }
+
+    #[test]
+    fn deallocate_rejects_interior_pointer_and_wrong_layout_for_large_allocations() {
+        let mut heap = HeapCore::new(
+            ArenaBounds {
+                start: START,
+                end: START + SLAB_RUN_SIZE * 2,
+            },
+            START + SLAB_RUN_SIZE * 2,
+        )
+        .unwrap();
+        let layout = Layout::from_size_align(512, 512).unwrap();
+        let allocation = heap.allocate(layout).unwrap();
+        let interior = NonNull::new((allocation.ptr.as_ptr() as usize + 16) as *mut u8).unwrap();
+
+        assert_eq!(
+            heap.deallocate(interior, layout),
+            Err(AllocError::InvalidFree)
+        );
+        assert_eq!(
+            heap.deallocate(allocation.ptr, Layout::from_size_align(256, 256).unwrap()),
+            Err(AllocError::InvalidFree)
+        );
+        assert_eq!(heap.large_allocation_len(), 1);
     }
 
     #[test]
@@ -984,6 +1141,30 @@ mod tests {
         let allocation = heap.allocate(larger).unwrap();
         assert_eq!(allocation.size, 32);
         assert_eq!(allocation.align, 32);
+    }
+
+    #[test]
+    fn reclaimed_slab_page_can_back_following_large_allocation() {
+        let arena_end = START + SLAB_RUN_SIZE * 3;
+        let mut heap = HeapCore::new(
+            ArenaBounds {
+                start: START,
+                end: arena_end,
+            },
+            arena_end,
+        )
+        .unwrap();
+        let slab_layout = Layout::from_size_align(16, 8).unwrap();
+        let large_layout = Layout::from_size_align(SLAB_RUN_SIZE, SLAB_RUN_SIZE).unwrap();
+        let first = heap.allocate(slab_layout).unwrap();
+
+        heap.deallocate(first.ptr, slab_layout).unwrap();
+        assert_eq!(heap.slab_run_len(), 0);
+
+        let large = heap.allocate(large_layout).unwrap();
+        assert_eq!(large.ptr.as_ptr() as usize, START);
+        assert_eq!(large.size, SLAB_RUN_SIZE);
+        assert_eq!(heap.large_allocation_len(), 1);
     }
 
     #[test]
