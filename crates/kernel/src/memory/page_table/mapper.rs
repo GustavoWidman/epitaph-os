@@ -62,11 +62,45 @@ pub enum MapError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmapError {
+    UnsupportedPageSize,
+    UnsupportedAddress,
+    NotMapped,
+    NotLeaf,
+    PhysicalMemoryUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapFlush {
     page: VirtualPage,
 }
 
 impl MapFlush {
+    // Flush before reusing the mapped virtual page.
+    pub(crate) const fn new(page: VirtualPage) -> Self {
+        Self { page }
+    }
+
+    pub fn page(self) -> VirtualPage {
+        self.page
+    }
+
+    pub fn flush_for<A: Arch>(self) {
+        <A as Arch>::page_table().flush_page(self.page)
+    }
+
+    pub fn flush(self) {
+        self.flush_for::<CurrentArch>()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnmapFlush {
+    page: VirtualPage,
+}
+
+impl UnmapFlush {
+    // Flush before reusing the unmapped virtual page or returned frame.
     pub(crate) const fn new(page: VirtualPage) -> Self {
         Self { page }
     }
@@ -102,6 +136,19 @@ pub(crate) unsafe fn map_page_for_arch<A: Arch>(
         <A as Arch>::page_table().map_page(root, page, frame, flags, pmm)?;
     }
     Ok(MapFlush::new(page))
+}
+
+pub(crate) unsafe fn unmap_page_for_arch<A: Arch>(
+    root: crate::memory::vm::PageTableRoot,
+    page: VirtualPage,
+) -> Result<(PhysicalAddress, UnmapFlush), UnmapError> {
+    if page.size() != PageSize::Size4KiB {
+        return Err(UnmapError::UnsupportedPageSize);
+    }
+
+    let _ = pmm::global().ok_or(UnmapError::PhysicalMemoryUnavailable)?;
+    let frame = unsafe { <A as Arch>::page_table().unmap_page(root, page)? };
+    Ok((frame, UnmapFlush::new(page)))
 }
 
 #[cfg(test)]

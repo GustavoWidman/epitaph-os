@@ -1,7 +1,8 @@
 use super::{
-    map_page_for_arch, BootPageTableGraph, BootPageTables, FirmwareReservedActiveTables,
-    LoaderOwnedActiveTables, LoaderOwnedInactiveTables, MapError, MapFlags, MapFlush,
-    PageTableKind, PageTableReport, PageTableRoot, UnknownPageTables,
+    map_page_for_arch, unmap_page_for_arch, BootPageTableGraph, BootPageTables,
+    FirmwareReservedActiveTables, LoaderOwnedActiveTables, LoaderOwnedInactiveTables, MapError,
+    MapFlags, MapFlush, PageTableKind, PageTableReport, PageTableRoot, UnknownPageTables,
+    UnmapError, UnmapFlush,
 };
 use crate::{
     arch::{contract::Arch, CurrentArch},
@@ -88,6 +89,26 @@ impl KernelPageTables {
         flags: MapFlags,
     ) -> Result<MapFlush, MapError> {
         unsafe { self.map_page_for::<CurrentArch>(page, frame, flags) }
+    }
+
+    /// # Safety
+    ///
+    /// The page-table graph and any traversed table frames must be readable and writable through their physical addresses.
+    pub unsafe fn unmap_page_for<A: Arch>(
+        &mut self,
+        page: VirtualPage,
+    ) -> Result<(PhysicalAddress, UnmapFlush), UnmapError> {
+        unsafe { unmap_page_for_arch::<A>(self.root(), page) }
+    }
+
+    /// # Safety
+    ///
+    /// The page-table graph and any traversed table frames must be readable and writable through their physical addresses.
+    pub unsafe fn unmap_page(
+        &mut self,
+        page: VirtualPage,
+    ) -> Result<(PhysicalAddress, UnmapFlush), UnmapError> {
+        unsafe { self.unmap_page_for::<CurrentArch>(page) }
     }
 }
 

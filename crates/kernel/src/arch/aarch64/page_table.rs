@@ -1,7 +1,7 @@
 use crate::{
     arch::contract::page_table as contract,
     memory::{
-        page_table::{MapError, MapFlags},
+        page_table::{MapError, MapFlags, UnmapError},
         physical::PhysicalAddress,
         pmm::PhysicalMemory,
         vm::{PageTableRoot, VirtualPage},
@@ -60,6 +60,21 @@ impl contract::PageTable for PageTable {
 
         *entry = page_descriptor(frame, flags);
         Ok(())
+    }
+
+    unsafe fn unmap_page(
+        self,
+        root: PageTableRoot,
+        page: VirtualPage,
+    ) -> Result<PhysicalAddress, UnmapError> {
+        let address = page.start().as_u64();
+        let tcr_el1 = read_tcr_el1();
+        let va_bits = ttbr0_va_bits(tcr_el1).ok_or(UnmapError::UnsupportedPageSize)?;
+        if !uses_ttbr0(address, va_bits) {
+            return Err(UnmapError::UnsupportedAddress);
+        }
+        let root_level = root_level(tcr_el1).ok_or(UnmapError::UnsupportedPageSize)?;
+        unmap_4k_leaf(root.address().as_u64(), address, root_level)
     }
 
     fn flush_page(self, page: VirtualPage) {
@@ -140,6 +155,44 @@ const fn table_descriptor(address: u64) -> u64 {
     address | DESCRIPTOR_VALID_BIT | DESCRIPTOR_TABLE_OR_PAGE_BIT
 }
 
+fn walk_to_leaf_table(mut table: u64, address: u64, root_level: usize) -> Result<u64, UnmapError> {
+    for level in root_level..3 {
+        let entry = table_entries_mut(table)[index_for_level(address, level)];
+        if !descriptor_valid(entry) {
+            return Err(UnmapError::NotMapped);
+        }
+        if !is_table_descriptor(entry, level) {
+            return Err(UnmapError::NotLeaf);
+        }
+        table = descriptor_address(entry);
+    }
+
+    Ok(table)
+}
+
+fn unmap_4k_leaf(
+    table: u64,
+    address: u64,
+    root_level: usize,
+) -> Result<PhysicalAddress, UnmapError> {
+    let table = walk_to_leaf_table(table, address, root_level)?;
+    let entry = &mut table_entries_mut(table)[index_for_level(address, 3)];
+    if !descriptor_valid(*entry) {
+        return Err(UnmapError::NotMapped);
+    }
+    if !is_page_descriptor(*entry) {
+        return Err(UnmapError::NotLeaf);
+    }
+
+    let frame = PhysicalAddress::new(descriptor_address(*entry));
+    *entry = 0;
+    Ok(frame)
+}
+
+const fn is_page_descriptor(descriptor: u64) -> bool {
+    descriptor_valid(descriptor) && descriptor & DESCRIPTOR_TABLE_OR_PAGE_BIT != 0
+}
+
 const fn page_descriptor(frame: PhysicalAddress, flags: MapFlags) -> u64 {
     let mut descriptor = frame.as_u64()
         | DESCRIPTOR_VALID_BIT
@@ -159,13 +212,25 @@ const fn page_descriptor(frame: PhysicalAddress, flags: MapFlags) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        descriptor_address, descriptor_valid, index_for_level, is_table_descriptor,
-        page_descriptor, root_level, table_descriptor, ttbr0_va_bits, uses_ttbr0,
-        DESCRIPTOR_AF_BIT, DESCRIPTOR_AP_READ_ONLY_BIT, DESCRIPTOR_PXN_BIT,
-        DESCRIPTOR_SH_INNER_SHAREABLE, DESCRIPTOR_TABLE_OR_PAGE_BIT, DESCRIPTOR_UXN_BIT,
-        DESCRIPTOR_VALID_BIT, TCR_TG0_4KIB,
+        descriptor_address, descriptor_valid, index_for_level, is_page_descriptor,
+        is_table_descriptor, page_descriptor, root_level, table_descriptor, ttbr0_va_bits,
+        unmap_4k_leaf, uses_ttbr0, DESCRIPTOR_AF_BIT, DESCRIPTOR_AP_READ_ONLY_BIT,
+        DESCRIPTOR_PXN_BIT, DESCRIPTOR_SH_INNER_SHAREABLE, DESCRIPTOR_TABLE_OR_PAGE_BIT,
+        DESCRIPTOR_UXN_BIT, DESCRIPTOR_VALID_BIT, ENTRIES_PER_TABLE, TCR_TG0_4KIB,
     };
-    use crate::memory::{page_table::MapFlags, physical::PhysicalAddress};
+    use crate::memory::{
+        page_table::{MapFlags, UnmapError},
+        physical::PhysicalAddress,
+    };
+
+    #[repr(align(4096))]
+    struct TestTable([u64; ENTRIES_PER_TABLE]);
+
+    impl TestTable {
+        fn new() -> Self {
+            Self([0; ENTRIES_PER_TABLE])
+        }
+    }
 
     #[test]
     fn root_level_accepts_supported_4kib_tcr_values() {
@@ -238,6 +303,52 @@ mod tests {
                 | DESCRIPTOR_TABLE_OR_PAGE_BIT
                 | DESCRIPTOR_SH_INNER_SHAREABLE
                 | DESCRIPTOR_AF_BIT
+        );
+    }
+
+    #[test]
+    fn unmaps_leaf_and_returns_frame() {
+        let mut level0 = TestTable::new();
+        let mut level1 = TestTable::new();
+        let mut level2 = TestTable::new();
+        let mut level3 = TestTable::new();
+        let address = 0x0000_0123_4567_8000_u64;
+        let frame = PhysicalAddress::new(0x1234_5000);
+
+        level0.0[index_for_level(address, 0)] = table_descriptor(level1.0.as_ptr() as u64);
+        level1.0[index_for_level(address, 1)] = table_descriptor(level2.0.as_ptr() as u64);
+        level2.0[index_for_level(address, 2)] = table_descriptor(level3.0.as_ptr() as u64);
+        level3.0[index_for_level(address, 3)] = page_descriptor(frame, MapFlags::WRITABLE);
+
+        let unmapped = unmap_4k_leaf(level0.0.as_ptr() as u64, address, 0).unwrap();
+
+        assert_eq!(unmapped, frame);
+        assert_eq!(level3.0[index_for_level(address, 3)], 0);
+    }
+
+    #[test]
+    fn unmap_reports_missing_leaf() {
+        let root = TestTable::new();
+        let address = 0x0000_0123_4567_8000_u64;
+
+        assert_eq!(
+            unmap_4k_leaf(root.0.as_ptr() as u64, address, 0),
+            Err(UnmapError::NotMapped)
+        );
+    }
+
+    #[test]
+    fn unmap_reports_block_mapping_as_not_leaf() {
+        let mut level0 = TestTable::new();
+        let mut level1 = TestTable::new();
+        let address = 0x0000_0123_4567_8000_u64;
+
+        level0.0[index_for_level(address, 0)] = table_descriptor(level1.0.as_ptr() as u64);
+        level1.0[index_for_level(address, 1)] = DESCRIPTOR_VALID_BIT | 0x2000_0000;
+
+        assert_eq!(
+            unmap_4k_leaf(level0.0.as_ptr() as u64, address, 0),
+            Err(UnmapError::NotLeaf)
         );
     }
 }
