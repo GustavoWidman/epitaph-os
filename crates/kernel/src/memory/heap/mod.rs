@@ -7,6 +7,7 @@ use ::core::{
 
 use epitaph_boot::BootInfo;
 
+pub use self::core::HeapCoreStats;
 use self::core::{AllocError, ArenaBounds, HeapCore};
 
 const INITIAL_HEAP_PAGE_COUNT: usize = 1;
@@ -265,6 +266,10 @@ fn prepare_heap_runtime(boot_info: &BootInfo) -> Result<HeapRuntime, HeapInitErr
 
 pub fn is_initialized() -> bool {
     KERNEL_HEAP.is_initialized()
+}
+
+pub fn stats() -> Option<HeapCoreStats> {
+    KERNEL_HEAP.stats()
 }
 
 #[derive(Clone, Copy)]
@@ -603,6 +608,18 @@ impl KernelHeap {
 
     fn is_initialized(&self) -> bool {
         matches!(self.state.lock().phase, HeapPhase::Ready)
+    }
+
+    fn stats(&self) -> Option<HeapCoreStats> {
+        if !allocation_context::current_context().may_acquire_kernel_lock() {
+            return None;
+        }
+
+        let state = self.state.lock();
+        match (state.metadata, state.phase) {
+            (Some(metadata), HeapPhase::Ready) => Some(metadata.allocator.stats()),
+            _ => None,
+        }
     }
 
     fn allocate(&self, layout: Layout) -> *mut u8 {

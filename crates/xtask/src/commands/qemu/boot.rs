@@ -22,6 +22,8 @@ pub(crate) const MARKER_CASES: &[BootMarkerCase] = &[
     BootMarkerCase::SCRATCH_MAPPING_AARCH64,
     BootMarkerCase::ALLOC_X86_64,
     BootMarkerCase::ALLOC_AARCH64,
+    BootMarkerCase::ALLOC_STATS_X86_64,
+    BootMarkerCase::ALLOC_STATS_AARCH64,
 ];
 
 #[derive(Clone, Copy)]
@@ -35,6 +37,7 @@ pub(crate) struct BootMarkerCase {
 enum Marker {
     Text(&'static str),
     PageTables,
+    AllocStats,
 }
 
 const NO_FEATURES: &[&str] = &[];
@@ -55,7 +58,9 @@ impl BootMarkerCase {
             | "scratch_mapping::x86_64"
             | "scratch_mapping::aarch64"
             | "alloc::x86_64"
-            | "alloc::aarch64" => KTEST_FEATURES,
+            | "alloc::aarch64"
+            | "alloc_stats::x86_64"
+            | "alloc_stats::aarch64" => KTEST_FEATURES,
             _ => NO_FEATURES,
         }
     }
@@ -143,6 +148,18 @@ impl BootMarkerCase {
         target: Target::Aarch64,
         marker: Marker::Text("Epitaph alloc smoke vec=ok"),
     };
+
+    pub(crate) const ALLOC_STATS_X86_64: Self = Self {
+        id: "alloc_stats::x86_64",
+        target: Target::X86_64,
+        marker: Marker::AllocStats,
+    };
+
+    pub(crate) const ALLOC_STATS_AARCH64: Self = Self {
+        id: "alloc_stats::aarch64",
+        target: Target::Aarch64,
+        marker: Marker::AllocStats,
+    };
 }
 
 pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
@@ -226,6 +243,7 @@ impl Marker {
         match self {
             Self::Text(expected) => text.contains(expected),
             Self::PageTables => text.lines().any(page_tables_marker_matches),
+            Self::AllocStats => text.lines().any(alloc_stats_marker_matches),
         }
     }
 
@@ -233,6 +251,9 @@ impl Marker {
         match self {
             Self::Text(expected) => expected,
             Self::PageTables => "Epitaph page tables ownership=kernel-owned pages>1 mutate=refused",
+            Self::AllocStats => {
+                "Epitaph alloc stats mapped_pages>0 slab_runs>0 large_reuse=ok small_reuse=ok"
+            }
         }
     }
 }
@@ -246,6 +267,37 @@ fn page_tables_marker_matches(line: &str) -> bool {
     };
 
     pages.parse::<usize>().is_ok_and(|pages| pages > 1)
+}
+
+fn alloc_stats_marker_matches(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("Epitaph alloc stats ") else {
+        return false;
+    };
+
+    let mut mapped_pages = None;
+    let mut free_blocks = None;
+    let mut slab_runs = None;
+    let mut large_reuse = None;
+    let mut small_reuse = None;
+    for field in rest.split(' ') {
+        let Some((name, value)) = field.split_once('=') else {
+            return false;
+        };
+        match name {
+            "mapped_pages" => mapped_pages = value.parse::<usize>().ok(),
+            "free_blocks" => free_blocks = value.parse::<usize>().ok(),
+            "slab_runs" => slab_runs = value.parse::<usize>().ok(),
+            "large_reuse" => large_reuse = Some(value),
+            "small_reuse" => small_reuse = Some(value),
+            _ => return false,
+        }
+    }
+
+    mapped_pages.is_some_and(|pages| pages > 0)
+        && free_blocks.is_some()
+        && slab_runs.is_some_and(|runs| runs > 0)
+        && large_reuse == Some("ok")
+        && small_reuse == Some("ok")
 }
 
 fn qemu_output_text(stdout: &[u8], stderr: &[u8]) -> String {

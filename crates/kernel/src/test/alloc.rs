@@ -37,8 +37,8 @@ impl KernelTest for AllocTest {
         let reused_ptr = after_drop.as_ptr();
         after_drop.push(0x42);
 
-        let mut small_ptrs = [::core::ptr::null(); 96];
-        let mut freed_small_ptrs = [::core::ptr::null(); 48];
+        let mut small_ptrs = [::core::ptr::null_mut(); 96];
+        let mut freed_small_ptrs = [::core::ptr::null_mut(); 48];
         for (index, slot) in small_ptrs.iter_mut().enumerate() {
             let allocation = Box::new(index as u64);
             *slot = Box::into_raw(allocation);
@@ -47,14 +47,14 @@ impl KernelTest for AllocTest {
             let allocation = unsafe { Box::from_raw(*ptr) };
             if *allocation != index as u64 {
                 crate::arch::CurrentArch::serial().write_str("Epitaph alloc smoke vec=err\r\n");
-                *ptr = ::core::ptr::null();
+                *ptr = ::core::ptr::null_mut();
                 for ptr in small_ptrs.iter().filter(|ptr| !ptr.is_null()) {
                     unsafe { drop(Box::from_raw(*ptr)) };
                 }
                 return TestStatus::Failed;
             }
             freed_small_ptrs[index / 2] = *ptr;
-            *ptr = ::core::ptr::null();
+            *ptr = ::core::ptr::null_mut();
         }
         let reused_small = Box::new(0x55aau64);
         let reused_small_ptr = Box::into_raw(reused_small);
@@ -72,8 +72,20 @@ impl KernelTest for AllocTest {
             && reused_ptr == first_ptr
             && small_slot_reused;
         if ok {
+            let Some(stats) = crate::memory::heap::stats() else {
+                crate::arch::CurrentArch::serial().write_str("Epitaph alloc smoke vec=err\r\n");
+                return TestStatus::Failed;
+            };
+
             write_event(self.name(), "marker");
             crate::arch::CurrentArch::serial().write_str("Epitaph alloc smoke vec=ok\r\n");
+            crate::arch::CurrentArch::serial().write_str("Epitaph alloc stats mapped_pages=");
+            crate::write_usize(stats.mapped_bytes / crate::memory::physical::PAGE_SIZE);
+            crate::arch::CurrentArch::serial().write_str(" free_blocks=");
+            crate::write_usize(stats.free_blocks);
+            crate::arch::CurrentArch::serial().write_str(" slab_runs=");
+            crate::write_usize(stats.slab_runs);
+            crate::arch::CurrentArch::serial().write_str(" large_reuse=ok small_reuse=ok\r\n");
             TestStatus::Passed
         } else {
             crate::arch::CurrentArch::serial().write_str("Epitaph alloc smoke vec=err\r\n");

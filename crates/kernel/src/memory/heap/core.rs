@@ -116,6 +116,13 @@ pub struct HeapCore {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapCoreStats {
+    pub mapped_bytes: usize,
+    pub free_blocks: usize,
+    pub slab_runs: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allocation {
     pub ptr: NonNull<u8>,
     pub size: usize,
@@ -188,6 +195,14 @@ impl HeapCore {
         }
         self.mapped_end = new_mapped_end;
         Ok(())
+    }
+
+    pub const fn stats(&self) -> HeapCoreStats {
+        HeapCoreStats {
+            mapped_bytes: self.mapped_end - self.reserved.start,
+            free_blocks: self.free_len,
+            slab_runs: self.slab_run_len,
+        }
     }
 
     fn allocate_slab(&mut self, class_size: usize) -> Result<Allocation, AllocError> {
