@@ -18,6 +18,8 @@ pub(crate) const MARKER_CASES: &[BootMarkerCase] = &[
     BootMarkerCase::VM_TABLES_AARCH64,
     BootMarkerCase::PAGE_TABLES_X86_64,
     BootMarkerCase::PAGE_TABLES_AARCH64,
+    BootMarkerCase::SCRATCH_MAPPING_X86_64,
+    BootMarkerCase::SCRATCH_MAPPING_AARCH64,
 ];
 
 #[derive(Clone, Copy)]
@@ -47,7 +49,9 @@ impl BootMarkerCase {
             | "vm_tables::x86_64"
             | "vm_tables::aarch64"
             | "page_tables::x86_64"
-            | "page_tables::aarch64" => KTEST_FEATURES,
+            | "page_tables::aarch64"
+            | "scratch_mapping::x86_64"
+            | "scratch_mapping::aarch64" => KTEST_FEATURES,
             _ => NO_FEATURES,
         }
     }
@@ -110,6 +114,18 @@ impl BootMarkerCase {
         id: "page_tables::aarch64",
         target: Target::Aarch64,
         marker: Marker::PageTables,
+    };
+
+    pub(crate) const SCRATCH_MAPPING_X86_64: Self = Self {
+        id: "scratch_mapping::x86_64",
+        target: Target::X86_64,
+        marker: Marker::Text("Epitaph scratch mapping smoke write=ok"),
+    };
+
+    pub(crate) const SCRATCH_MAPPING_AARCH64: Self = Self {
+        id: "scratch_mapping::aarch64",
+        target: Target::Aarch64,
+        marker: Marker::Text("Epitaph scratch mapping smoke write=ok"),
     };
 }
 
