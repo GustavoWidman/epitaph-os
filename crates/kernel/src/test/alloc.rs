@@ -31,15 +31,18 @@ impl KernelTest for AllocTest {
             words.push(index as u64 ^ 0xa5a5_a5a5_a5a5_a5a5);
         }
 
+        let first_ptr = bytes.as_ptr();
         drop(bytes);
-        let mut after_drop = Vec::with_capacity(128);
+        let mut after_drop = Vec::with_capacity(len);
+        let reused_ptr = after_drop.as_ptr();
         after_drop.push(0x42);
 
         let ok = *boxed == 0xfeed_cafe_dead_beefu64
             && words.len() == 512
             && words[511] == (511 ^ 0xa5a5_a5a5_a5a5_a5a5)
             && after_drop.len() == 1
-            && after_drop[0] == 0x42;
+            && after_drop[0] == 0x42
+            && reused_ptr == first_ptr;
         if ok {
             write_event(self.name(), "marker");
             crate::arch::CurrentArch::serial().write_str("Epitaph alloc smoke vec=ok\r\n");

@@ -542,7 +542,7 @@ impl KernelHeap {
     const fn new(geometry: HeapGeometry) -> Self {
         Self {
             geometry,
-            state: KernelLock::new(HeapState::Uninitialized),
+            state: KernelLock::new(HeapState::new()),
         }
     }
 
@@ -552,13 +552,13 @@ impl KernelHeap {
 
     fn begin_init(&self) -> Result<(), HeapInitError> {
         let mut state = self.state.lock();
-        match *state {
-            HeapState::Uninitialized => {
-                *state = HeapState::Initializing;
+        match state.phase {
+            HeapPhase::Uninitialized => {
+                state.phase = HeapPhase::Initializing;
                 Ok(())
             }
-            HeapState::Initializing | HeapState::Ready(_) => Err(HeapInitError::AlreadyInitialized),
-            HeapState::Failed => Err(HeapInitError::InitializationFailed),
+            HeapPhase::Initializing | HeapPhase::Ready => Err(HeapInitError::AlreadyInitialized),
+            HeapPhase::Failed => Err(HeapInitError::InitializationFailed),
         }
     }
 
@@ -568,46 +568,41 @@ impl KernelHeap {
         initial_page_count: usize,
     ) -> Result<(), HeapInitError> {
         let mut state = self.state.lock();
-        match *state {
-            HeapState::Initializing => {
-                *state = HeapState::Ready(HeapMetadata::new(
-                    self.geometry,
-                    runtime,
-                    initial_page_count,
-                )?);
+        match state.phase {
+            HeapPhase::Initializing => {
+                let metadata = HeapMetadata::new(self.geometry, runtime, initial_page_count)?;
+                state.metadata = Some(metadata);
+                state.phase = HeapPhase::Ready;
                 Ok(())
             }
-            HeapState::Uninitialized | HeapState::Ready(_) => {
-                Err(HeapInitError::AlreadyInitialized)
-            }
-            HeapState::Failed => Err(HeapInitError::InitializationFailed),
+            HeapPhase::Uninitialized | HeapPhase::Ready => Err(HeapInitError::AlreadyInitialized),
+            HeapPhase::Failed => Err(HeapInitError::InitializationFailed),
         }
     }
 
     #[cfg(test)]
     fn finish_init_for_tests(&self) -> Result<(), HeapInitError> {
         let mut state = self.state.lock();
-        match *state {
-            HeapState::Initializing => {
-                *state = HeapState::Ready(HeapMetadata::new_for_tests(self.geometry)?);
+        match state.phase {
+            HeapPhase::Initializing => {
+                state.metadata = Some(HeapMetadata::new_for_tests(self.geometry)?);
+                state.phase = HeapPhase::Ready;
                 Ok(())
             }
-            HeapState::Uninitialized | HeapState::Ready(_) => {
-                Err(HeapInitError::AlreadyInitialized)
-            }
-            HeapState::Failed => Err(HeapInitError::InitializationFailed),
+            HeapPhase::Uninitialized | HeapPhase::Ready => Err(HeapInitError::AlreadyInitialized),
+            HeapPhase::Failed => Err(HeapInitError::InitializationFailed),
         }
     }
 
     fn fail_init(&self) {
         let mut state = self.state.lock();
-        if matches!(*state, HeapState::Initializing) {
-            *state = HeapState::Failed;
+        if matches!(state.phase, HeapPhase::Initializing) {
+            state.phase = HeapPhase::Failed;
         }
     }
 
     fn is_initialized(&self) -> bool {
-        matches!(*self.state.lock(), HeapState::Ready(_))
+        matches!(self.state.lock().phase, HeapPhase::Ready)
     }
 
     fn allocate(&self, layout: Layout) -> *mut u8 {
@@ -616,20 +611,56 @@ impl KernelHeap {
         }
 
         let mut state = self.state.lock();
-        match &mut *state {
-            HeapState::Ready(metadata) => metadata.allocate(self.geometry, layout),
-            HeapState::Uninitialized | HeapState::Initializing | HeapState::Failed => null_mut(),
+        let phase = state.phase;
+        match (&mut state.metadata, phase) {
+            (Some(metadata), HeapPhase::Ready) => metadata.allocate(self.geometry, layout),
+            _ => null_mut(),
         }
     }
 
-    fn deallocate(&self, _ptr: *mut u8, _layout: Layout) {}
+    fn deallocate(&self, ptr: *mut u8, layout: Layout) {
+        if ptr.is_null() {
+            return;
+        }
+        if !allocation_context::current_context().may_acquire_kernel_lock() {
+            return;
+        }
+
+        let Some(ptr) = ::core::ptr::NonNull::new(ptr) else {
+            return;
+        };
+        let mut state = self.state.lock();
+        let phase = state.phase;
+        if let (Some(metadata), HeapPhase::Ready) = (&mut state.metadata, phase) {
+            if let Err(err) = metadata.deallocate(ptr, layout) {
+                panic!(
+                    "kernel heap deallocation failed for ptr={ptr:p}, layout={layout:?}: {err:?}"
+                );
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
-enum HeapState {
+struct HeapState {
+    phase: HeapPhase,
+    metadata: Option<HeapMetadata>,
+}
+
+impl HeapState {
+    const fn new() -> Self {
+        Self {
+            phase: HeapPhase::Uninitialized,
+            metadata: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HeapPhase {
     Uninitialized,
     Initializing,
-    Ready(HeapMetadata),
+    Ready,
     Failed,
 }
 
@@ -669,6 +700,14 @@ impl HeapMetadata {
         self.allocate_with_growth(geometry, layout, |metadata, geometry, required_end| {
             metadata.grow(geometry, required_end)
         })
+    }
+
+    fn deallocate(
+        &mut self,
+        ptr: ::core::ptr::NonNull<u8>,
+        layout: Layout,
+    ) -> Result<(), AllocError> {
+        self.allocator.deallocate(ptr, layout)
     }
 
     #[cfg(test)]
@@ -736,21 +775,25 @@ impl HeapMetadata {
 }
 
 const fn map_core_alloc_error(err: AllocError) -> HeapInitError {
-    match err {
-        AllocError::InvalidArena | AllocError::InvalidMappedExtent => {
-            HeapInitError::InvalidGeometry
-        }
-        AllocError::AddressOverflow => HeapInitError::AddressOverflow,
-        AllocError::OutOfMemory | AllocError::NeedsGrowth { .. } => HeapInitError::OutOfMemory,
+    if matches!(
+        err,
+        AllocError::InvalidArena | AllocError::InvalidMappedExtent
+    ) {
+        HeapInitError::InvalidGeometry
+    } else if matches!(err, AllocError::AddressOverflow) {
+        HeapInitError::AddressOverflow
+    } else {
+        HeapInitError::OutOfMemory
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup_unrecorded_mapping, heap_page, kernel_heap_geometry, map_heap_page_run,
-        GlobalKernelAllocator, HeapGeometry, HeapInitError, HeapMetadata, HeapPageRunMappingOps,
-        HeapPageRunTransaction, KernelHeap, HEAP_BASE, HEAP_PAGE_COUNT, HEAP_SIZE,
+        cleanup_unrecorded_mapping, core::FREE_LIST_CAPACITY, heap_page, kernel_heap_geometry,
+        map_heap_page_run, GlobalKernelAllocator, HeapGeometry, HeapInitError, HeapMetadata,
+        HeapPageRunMappingOps, HeapPageRunTransaction, KernelHeap, HEAP_BASE, HEAP_PAGE_COUNT,
+        HEAP_SIZE,
     };
     use crate::memory::{
         allocation_context::{self, AllocationContext},
@@ -966,6 +1009,124 @@ mod tests {
             let ptr = allocator.alloc_from(&heap, layout);
 
             assert!(!ptr.is_null());
+        });
+    }
+
+    #[test]
+    fn kernel_heap_reuses_freed_allocation() {
+        allocation_context::with_test_context(|| {
+            let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
+            let layout = Layout::from_size_align(32, 8).unwrap();
+
+            heap.begin_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
+
+            let first = heap.allocate(layout);
+            heap.deallocate(first, layout);
+            let second = heap.allocate(layout);
+
+            assert_eq!(second, first);
+        });
+    }
+
+    #[test]
+    fn global_allocator_wrapper_deallocates_from_initialized_heap() {
+        allocation_context::with_test_context(|| {
+            let geometry = HeapGeometry::new(0x2000, 0x2000).unwrap();
+            let heap = KernelHeap::new(geometry);
+            let allocator = GlobalKernelAllocator::new();
+            let layout = Layout::from_size_align(16, 8).unwrap();
+
+            heap.begin_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
+
+            let first = allocator.alloc_from(&heap, layout);
+            allocator.dealloc_from(&heap, first, layout);
+            let second = allocator.alloc_from(&heap, layout);
+
+            assert_eq!(second, first);
+        });
+    }
+
+    #[test]
+    fn deallocate_before_init_and_null_pointer_are_noops() {
+        allocation_context::with_test_context(|| {
+            let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
+            let layout = Layout::from_size_align(16, 8).unwrap();
+
+            heap.deallocate(::core::ptr::null_mut(), layout);
+            heap.deallocate(0x1000 as *mut u8, layout);
+
+            heap.begin_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
+            let ptr = heap.allocate(layout);
+
+            assert_eq!(ptr as usize, 0x1000);
+        });
+    }
+
+    #[test]
+    fn deallocate_respects_forbidden_contexts() {
+        allocation_context::with_test_context(|| {
+            let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
+            let layout = Layout::from_size_align(16, 8).unwrap();
+
+            heap.begin_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
+
+            let first = heap.allocate(layout);
+            {
+                let _guard = allocation_context::enter(AllocationContext::NoKernelLock);
+                heap.deallocate(first, layout);
+            }
+            let second = heap.allocate(layout);
+
+            assert_ne!(second, first);
+        });
+    }
+
+    #[test]
+    fn deallocate_in_allocator_growth_context_reuses_memory() {
+        allocation_context::with_test_context(|| {
+            let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
+            let layout = Layout::from_size_align(16, 8).unwrap();
+
+            heap.begin_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
+
+            let first = heap.allocate(layout);
+            {
+                let _guard = allocation_context::enter(AllocationContext::AllocatorGrowth);
+                heap.deallocate(first, layout);
+            }
+            let second = heap.allocate(layout);
+
+            assert_eq!(second, first);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "kernel heap deallocation failed")]
+    fn global_allocator_deallocate_panics_when_free_list_is_full() {
+        allocation_context::with_test_context(|| {
+            let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
+            let allocator = GlobalKernelAllocator::new();
+            let layout = Layout::from_size_align(1, 1).unwrap();
+            let mut allocations = [::core::ptr::null_mut(); FREE_LIST_CAPACITY * 2 + 1];
+
+            heap.begin_init().unwrap();
+            heap.finish_init_for_tests().unwrap();
+
+            for slot in &mut allocations {
+                *slot = allocator.alloc_from(&heap, layout);
+                assert!(!slot.is_null());
+            }
+
+            for ptr in allocations.iter().step_by(2).take(FREE_LIST_CAPACITY) {
+                allocator.dealloc_from(&heap, *ptr, layout);
+            }
+
+            allocator.dealloc_from(&heap, allocations[FREE_LIST_CAPACITY * 2], layout);
         });
     }
 
