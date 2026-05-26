@@ -37,12 +37,40 @@ impl KernelTest for AllocTest {
         let reused_ptr = after_drop.as_ptr();
         after_drop.push(0x42);
 
+        let mut small_ptrs = [::core::ptr::null(); 96];
+        let mut freed_small_ptrs = [::core::ptr::null(); 48];
+        for (index, slot) in small_ptrs.iter_mut().enumerate() {
+            let allocation = Box::new(index as u64);
+            *slot = Box::into_raw(allocation);
+        }
+        for (index, ptr) in small_ptrs.iter_mut().enumerate().step_by(2) {
+            let allocation = unsafe { Box::from_raw(*ptr) };
+            if *allocation != index as u64 {
+                crate::arch::CurrentArch::serial().write_str("Epitaph alloc smoke vec=err\r\n");
+                *ptr = ::core::ptr::null();
+                for ptr in small_ptrs.iter().filter(|ptr| !ptr.is_null()) {
+                    unsafe { drop(Box::from_raw(*ptr)) };
+                }
+                return TestStatus::Failed;
+            }
+            freed_small_ptrs[index / 2] = *ptr;
+            *ptr = ::core::ptr::null();
+        }
+        let reused_small = Box::new(0x55aau64);
+        let reused_small_ptr = Box::into_raw(reused_small);
+        let small_slot_reused = freed_small_ptrs.iter().any(|ptr| *ptr == reused_small_ptr);
+        unsafe { drop(Box::from_raw(reused_small_ptr)) };
+        for ptr in small_ptrs.iter().filter(|ptr| !ptr.is_null()) {
+            unsafe { drop(Box::from_raw(*ptr)) };
+        }
+
         let ok = *boxed == 0xfeed_cafe_dead_beefu64
             && words.len() == 512
             && words[511] == (511 ^ 0xa5a5_a5a5_a5a5_a5a5)
             && after_drop.len() == 1
             && after_drop[0] == 0x42
-            && reused_ptr == first_ptr;
+            && reused_ptr == first_ptr
+            && small_slot_reused;
         if ok {
             write_event(self.name(), "marker");
             crate::arch::CurrentArch::serial().write_str("Epitaph alloc smoke vec=ok\r\n");

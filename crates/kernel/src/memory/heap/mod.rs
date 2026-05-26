@@ -790,10 +790,11 @@ const fn map_core_alloc_error(err: AllocError) -> HeapInitError {
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup_unrecorded_mapping, core::FREE_LIST_CAPACITY, heap_page, kernel_heap_geometry,
-        map_heap_page_run, GlobalKernelAllocator, HeapGeometry, HeapInitError, HeapMetadata,
-        HeapPageRunMappingOps, HeapPageRunTransaction, KernelHeap, HEAP_BASE, HEAP_PAGE_COUNT,
-        HEAP_SIZE,
+        cleanup_unrecorded_mapping,
+        core::{FREE_LIST_CAPACITY, SLAB_RUN_SIZE},
+        heap_page, kernel_heap_geometry, map_heap_page_run, GlobalKernelAllocator, HeapGeometry,
+        HeapInitError, HeapMetadata, HeapPageRunMappingOps, HeapPageRunTransaction, KernelHeap,
+        HEAP_BASE, HEAP_PAGE_COUNT, HEAP_SIZE,
     };
     use crate::memory::{
         allocation_context::{self, AllocationContext},
@@ -1109,13 +1110,19 @@ mod tests {
     #[should_panic(expected = "kernel heap deallocation failed")]
     fn global_allocator_deallocate_panics_when_free_list_is_full() {
         allocation_context::with_test_context(|| {
-            let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1000).unwrap());
+            let heap = KernelHeap::new(HeapGeometry::new(0x1000, 0x1_f000).unwrap());
+            let geometry = heap.geometry();
             let allocator = GlobalKernelAllocator::new();
-            let layout = Layout::from_size_align(1, 1).unwrap();
+            let layout = Layout::from_size_align(1, 512).unwrap();
             let mut allocations = [::core::ptr::null_mut(); FREE_LIST_CAPACITY * 2 + 1];
 
             heap.begin_init().unwrap();
             heap.finish_init_for_tests().unwrap();
+            {
+                let mut state = heap.state.lock();
+                let metadata = state.metadata.as_mut().unwrap();
+                metadata.allocator.commit_growth(geometry.end()).unwrap();
+            }
 
             for slot in &mut allocations {
                 *slot = allocator.alloc_from(&heap, layout);
@@ -1309,6 +1316,66 @@ mod tests {
                 let ptr = heap.allocate(layout);
                 assert!(ptr.is_null(), "expected null allocation in {context:?}");
             }
+        });
+    }
+
+    #[test]
+    fn small_slab_allocation_triggers_runtime_page_growth() {
+        allocation_context::with_test_context(|| {
+            let geometry = HeapGeometry::new(HEAP_BASE, HEAP_SIZE).unwrap();
+            let mut metadata = HeapMetadata::new_for_tests(geometry).unwrap();
+            let mut mapping = TestHeapPageRunMapping::new(HEAP_PAGE_COUNT as u64 + 4);
+            let layout = Layout::from_size_align(16, 8).unwrap();
+            let initial_pages = mapping.allocator.available_pages().unwrap();
+
+            let ptr = metadata.allocate_with_mapping_for_tests(geometry, layout, &mut mapping);
+
+            assert!(!ptr.is_null());
+            assert_eq!(ptr as usize, HEAP_BASE as usize);
+            assert_eq!(mapping.mapped_count, 0);
+
+            for _ in 1..(SLAB_RUN_SIZE / 16) {
+                assert!(!metadata
+                    .allocate_with_mapping_for_tests(geometry, layout, &mut mapping)
+                    .is_null());
+            }
+
+            let grown = metadata.allocate_with_mapping_for_tests(geometry, layout, &mut mapping);
+            assert_eq!(grown as usize, HEAP_BASE as usize + SLAB_RUN_SIZE);
+            assert_eq!(mapping.mapped_count, 1);
+            assert_eq!(
+                mapping.allocator.available_pages().unwrap(),
+                initial_pages - 1
+            );
+            let expected_page = heap_page(geometry, geometry.initial_page_count()).unwrap();
+            assert_eq!(mapping.mapped_pages[0], Some(expected_page));
+        });
+    }
+
+    #[test]
+    fn failed_small_slab_growth_does_not_register_or_reuse_unmapped_page() {
+        allocation_context::with_test_context(|| {
+            let geometry = HeapGeometry::new(HEAP_BASE, HEAP_SIZE).unwrap();
+            let mut metadata = HeapMetadata::new_for_tests(geometry).unwrap();
+            let mut failing_mapping =
+                TestHeapPageRunMapping::with_allocation_failure(HEAP_PAGE_COUNT as u64 + 4, 0);
+            let layout = Layout::from_size_align(16, 8).unwrap();
+
+            for _ in 0..(SLAB_RUN_SIZE / 16) {
+                assert!(!metadata
+                    .allocate_with_mapping_for_tests(geometry, layout, &mut failing_mapping)
+                    .is_null());
+            }
+
+            let failed =
+                metadata.allocate_with_mapping_for_tests(geometry, layout, &mut failing_mapping);
+            assert!(failed.is_null());
+            assert_eq!(failing_mapping.mapped_count, 0);
+
+            let mut mapping = TestHeapPageRunMapping::new(HEAP_PAGE_COUNT as u64 + 4);
+            let grown = metadata.allocate_with_mapping_for_tests(geometry, layout, &mut mapping);
+            assert_eq!(grown as usize, HEAP_BASE as usize + SLAB_RUN_SIZE);
+            assert_eq!(mapping.mapped_count, 1);
         });
     }
 
