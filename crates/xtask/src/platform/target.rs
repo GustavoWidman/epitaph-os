@@ -1,6 +1,6 @@
 use clap::ValueEnum;
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ValueEnum)]
 pub(crate) enum Target {
     #[value(name = "x86_64")]
     X86_64,
@@ -34,6 +34,20 @@ impl Target {
         match self {
             Self::X86_64 => "loader-x86_64.efi",
             Self::Aarch64 => "loader-aarch64.efi",
+        }
+    }
+
+    pub(crate) fn linux_target(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64-unknown-linux-musl",
+            Self::Aarch64 => "aarch64-unknown-linux-musl",
+        }
+    }
+
+    pub(crate) fn linux_kernel_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_LINUX_X86_64",
+            Self::Aarch64 => "EPITAPH_LINUX_AARCH64",
         }
     }
 

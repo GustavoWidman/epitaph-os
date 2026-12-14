@@ -1,6 +1,6 @@
 use super::Target;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExceptionKind {
     Breakpoint,
     PageFault,
@@ -8,6 +8,12 @@ pub(crate) enum ExceptionKind {
 }
 
 impl ExceptionKind {
+    pub(crate) const ALL: [Self; 3] = [
+        Self::Breakpoint,
+        Self::PageFault,
+        Self::UndefinedInstruction,
+    ];
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Breakpoint => "breakpoint",

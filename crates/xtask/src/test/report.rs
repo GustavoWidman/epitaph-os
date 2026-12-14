@@ -1,0 +1,314 @@
+//! Results: the expected-failure list, one line per test, the summary, the
+//! kernel comparison and the JSON file.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::catalog::Kernel;
+use crate::platform::Target;
+use crate::utils::workspace_root;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Pass,
+    Fail,
+    Skip,
+}
+
+/// A result as a boot reports it.
+pub(crate) struct Raw {
+    pub(crate) name: String,
+    pub(crate) status: Status,
+    pub(crate) duration: Option<Duration>,
+    pub(crate) reason: Option<String>,
+}
+
+impl Raw {
+    pub(crate) fn pass(name: String, duration: Duration) -> Self {
+        Self {
+            name,
+            status: Status::Pass,
+            duration: Some(duration),
+            reason: None,
+        }
+    }
+
+    pub(crate) fn fail(name: String, duration: Option<Duration>, reason: String) -> Self {
+        Self {
+            name,
+            status: Status::Fail,
+            duration,
+            reason: Some(reason),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Pass,
+    Fail,
+    Skip,
+    XFail,
+    XPass,
+}
+
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "FAIL",
+            Self::Skip => "skip",
+            Self::XFail => "xfail",
+            Self::XPass => "XPASS",
+        }
+    }
+
+    pub(crate) fn failed(self) -> bool {
+        matches!(self, Self::Fail | Self::XPass)
+    }
+}
+
+/// A result with where it ran and what it means against the list.
+pub(crate) struct Entry {
+    pub(crate) kernel: Kernel,
+    pub(crate) target: Target,
+    pub(crate) raw: Raw,
+    pub(crate) outcome: Outcome,
+    pub(crate) log: PathBuf,
+    /// The end of the log, for a boot that went wrong.
+    pub(crate) tail: Option<String>,
+}
+
+/// `tests/expected-failures`: `<kernel> <arch or *> <test>` per line.
+pub(crate) struct ExpectedFailures(Vec<(Kernel, Option<Target>, String)>);
+
+impl ExpectedFailures {
+    pub(crate) fn path() -> PathBuf {
+        workspace_root().join("tests").join("expected-failures")
+    }
+
+    pub(crate) fn load() -> Result<Self, String> {
+        let path = Self::path();
+        let text = fs::read_to_string(&path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        let mut entries = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let error = || {
+                format!(
+                    "{}:{}: expected `<kernel> <arch|*> <test>`",
+                    path.display(),
+                    index + 1
+                )
+            };
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [kernel, arch, name] = fields[..] else {
+                return Err(error());
+            };
+            let kernel = Kernel::parse(kernel).ok_or_else(error)?;
+            let target = match arch {
+                "*" => None,
+                "x86_64" => Some(Target::X86_64),
+                "aarch64" => Some(Target::Aarch64),
+                _ => return Err(error()),
+            };
+            entries.push((kernel, target, name.to_string()));
+        }
+        Ok(Self(entries))
+    }
+
+    pub(crate) fn outcome(&self, kernel: Kernel, target: Target, raw: &Raw) -> Outcome {
+        let listed = self
+            .0
+            .iter()
+            .any(|(k, t, name)| *k == kernel && t.is_none_or(|t| t == target) && *name == raw.name);
+        match (raw.status, listed) {
+            (Status::Skip, _) => Outcome::Skip,
+            (Status::Pass, false) => Outcome::Pass,
+            (Status::Pass, true) => Outcome::XPass,
+            (Status::Fail, false) => Outcome::Fail,
+            (Status::Fail, true) => Outcome::XFail,
+        }
+    }
+}
+
+const NAME_WIDTH: usize = 36;
+
+pub(crate) fn line(entry: &Entry) -> String {
+    let mut line = format!(
+        "{:<6} {:<7} {:<7} {:<NAME_WIDTH$} {:>8}",
+        entry.outcome.as_str(),
+        entry.kernel.as_str(),
+        entry.target.as_str(),
+        entry.raw.name,
+        entry
+            .raw
+            .duration
+            .map(|duration| format!("{} ms", duration.as_millis()))
+            .unwrap_or_default(),
+    );
+    match (entry.outcome, &entry.raw.reason) {
+        (Outcome::XPass, _) => line.push_str("  passes: delete it from tests/expected-failures"),
+        (_, Some(reason)) => {
+            let _ = write!(line, "  {reason}");
+        }
+        _ => {}
+    }
+    line.trim_end().to_string()
+}
+
+pub(crate) fn summary(entries: &[Entry], elapsed: Duration, boots: usize) -> String {
+    let mut out = String::new();
+    let failures: Vec<&Entry> = entries.iter().filter(|e| e.outcome.failed()).collect();
+    if !failures.is_empty() {
+        out.push_str("\nfailures:\n");
+        for entry in &failures {
+            let _ = writeln!(out, "  {}", line(entry));
+            let _ = writeln!(out, "      log: {}", relative(&entry.log));
+            for tail in entry.tail.iter().flat_map(|tail| tail.lines()) {
+                let _ = writeln!(out, "      | {tail}");
+            }
+        }
+    }
+    out.push_str(&comparison(entries));
+    let count = |outcome| entries.iter().filter(|e| e.outcome == outcome).count();
+    let _ = write!(
+        out,
+        "\n{} passed, {} failed, {} skipped, {} xfail, {} xpass; {boots} boots in {:.1} s",
+        count(Outcome::Pass),
+        count(Outcome::Fail),
+        count(Outcome::Skip),
+        count(Outcome::XFail),
+        count(Outcome::XPass),
+        elapsed.as_secs_f64(),
+    );
+    out
+}
+
+/// The tests that ran on more than one kernel, each kernel in a column.
+fn comparison(entries: &[Entry]) -> String {
+    let mut rows: BTreeMap<(&str, Target), BTreeMap<Kernel, Outcome>> = BTreeMap::new();
+    for entry in entries {
+        rows.entry((&entry.raw.name, entry.target))
+            .or_default()
+            .insert(entry.kernel, entry.outcome);
+    }
+    rows.retain(|_, kernels| kernels.len() > 1);
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "\n{:<NAME_WIDTH$} {:<7}  {:<6} {:<6}\n",
+        "linux vs epitaph", "arch", "linux", "epitaph"
+    );
+    for ((name, target), kernels) in rows {
+        let cell = |kernel| {
+            kernels
+                .get(&kernel)
+                .map_or("-", |outcome: &Outcome| outcome.as_str())
+        };
+        let _ = writeln!(
+            out,
+            "{name:<NAME_WIDTH$} {:<7}  {:<6} {:<6}",
+            target.as_str(),
+            cell(Kernel::Linux),
+            cell(Kernel::Epitaph),
+        );
+    }
+    out
+}
+
+pub(crate) fn write_json(entries: &[Entry], path: &Path) -> Result<(), String> {
+    let mut out = String::from("[\n");
+    for (index, entry) in entries.iter().enumerate() {
+        let duration = entry
+            .raw
+            .duration
+            .map_or("null".to_string(), |d| d.as_millis().to_string());
+        let reason = entry
+            .raw
+            .reason
+            .as_deref()
+            .map_or("null".to_string(), json_string);
+        let _ = write!(
+            out,
+            "  {{\"kernel\": {}, \"arch\": {}, \"name\": {}, \"outcome\": {}, \"duration_ms\": {duration}, \"reason\": {reason}, \"log\": {}}}",
+            json_string(entry.kernel.as_str()),
+            json_string(entry.target.as_str()),
+            json_string(&entry.raw.name),
+            json_string(&entry.outcome.as_str().to_lowercase()),
+            json_string(&relative(&entry.log)),
+        );
+        out.push_str(if index + 1 < entries.len() {
+            ",\n"
+        } else {
+            "\n"
+        });
+    }
+    out.push_str("]\n");
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    fs::write(path, out).map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn relative(path: &Path) -> String {
+    let root = workspace_root();
+    let root = root.canonicalize().unwrap_or(root);
+    path.strip_prefix(&root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_strings_escape_control_characters() {
+        assert_eq!(json_string("a\"b\\c\nd\x1e"), "\"a\\\"b\\\\c\\nd\\u001e\"");
+    }
+
+    #[test]
+    fn listed_tests_flip_their_outcome() {
+        let list = ExpectedFailures(vec![(Kernel::Epitaph, None, "user::a".into())]);
+        let raw = |status| Raw {
+            name: "user::a".into(),
+            status,
+            duration: None,
+            reason: None,
+        };
+        let outcome = |kernel, status| list.outcome(kernel, Target::X86_64, &raw(status));
+        assert!(outcome(Kernel::Epitaph, Status::Fail) == Outcome::XFail);
+        assert!(outcome(Kernel::Epitaph, Status::Pass) == Outcome::XPass);
+        assert!(outcome(Kernel::Linux, Status::Fail) == Outcome::Fail);
+    }
+}

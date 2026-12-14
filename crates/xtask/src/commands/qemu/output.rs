@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 const OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-pub(super) enum QemuOutput {
+pub(crate) enum QemuOutput {
     Stdout(Vec<u8>),
     Stderr(String),
 }
 
-pub(super) fn wait_for_serial_contains(
+pub(crate) fn wait_for_serial_contains(
     child: &mut Child,
     rx: &mpsc::Receiver<QemuOutput>,
     deadline: Instant,
@@ -27,11 +27,11 @@ pub(super) fn wait_for_serial_contains(
     {
         wait_for_output(child, rx, deadline, stdout_bytes, stderr_text)?;
     }
-    println!("OK observed {label}");
+    let _ = label;
     Ok(())
 }
 
-pub(super) fn wait_for_output(
+pub(crate) fn wait_for_output(
     child: &mut Child,
     rx: &mpsc::Receiver<QemuOutput>,
     deadline: Instant,
@@ -86,14 +86,14 @@ pub(super) fn wait_for_output(
     }
 }
 
-pub(super) fn stop_spawned_qemu(child: &mut Child) {
+pub(crate) fn stop_spawned_qemu(child: &mut Child) {
     if child.try_wait().ok().flatten().is_none() {
         let _ = child.kill();
         let _ = child.wait();
     }
 }
 
-pub(super) fn stop_qemu(
+pub(crate) fn stop_qemu(
     child: &mut Child,
     rx: &mpsc::Receiver<QemuOutput>,
     stdout_bytes: &mut Vec<u8>,
@@ -103,7 +103,7 @@ pub(super) fn stop_qemu(
     drain_output_until_closed(rx, stdout_bytes, stderr_text);
 }
 
-pub(super) fn drain_output_until_closed(
+pub(crate) fn drain_output_until_closed(
     rx: &mpsc::Receiver<QemuOutput>,
     stdout_bytes: &mut Vec<u8>,
     stderr_text: &mut String,
@@ -117,13 +117,13 @@ pub(super) fn drain_output_until_closed(
     }
 }
 
-pub(super) fn qemu_output_text(stdout: &[u8], stderr: &str) -> String {
+pub(crate) fn qemu_output_text(stdout: &[u8], stderr: &str) -> String {
     let mut text = String::from_utf8_lossy(stdout).into_owned();
     text.push_str(stderr);
     text
 }
 
-pub(super) fn spawn_stdout_reader<R>(mut reader: R, tx: mpsc::Sender<QemuOutput>)
+pub(crate) fn spawn_stdout_reader<R>(mut reader: R, tx: mpsc::Sender<QemuOutput>)
 where
     R: Read + Send + 'static,
 {
@@ -141,7 +141,7 @@ where
     });
 }
 
-pub(super) fn spawn_stderr_reader<R>(mut reader: R, tx: mpsc::Sender<QemuOutput>)
+pub(crate) fn spawn_stderr_reader<R>(mut reader: R, tx: mpsc::Sender<QemuOutput>)
 where
     R: Read + Send + 'static,
 {

@@ -1,0 +1,4 @@
+# /init runs as the first process.
+boot default
+timeout 45
+expect ^epitaph init started$

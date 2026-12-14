@@ -1,0 +1,245 @@
+//! What can run: the boots, and the tests xtask knows of before booting.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use clap::ValueEnum;
+
+use super::expect::{self, Script};
+use crate::platform::{ExceptionKind, Target};
+use crate::utils::workspace_root;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ValueEnum)]
+pub(crate) enum Kernel {
+    Linux,
+    Epitaph,
+}
+
+impl Kernel {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Epitaph => "epitaph",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        Self::value_variants()
+            .iter()
+            .copied()
+            .find(|kernel| kernel.as_str() == text)
+    }
+}
+
+/// What a boot runs: a kernel build and an initramfs, as one image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Image {
+    /// The `ktest` kernel, which runs the kernel tests and powers off.
+    Ktest,
+    /// The test initramfs, whose `/init` runs the userspace tests and powers
+    /// off.
+    User,
+    /// What a user boots.
+    Default,
+}
+
+impl Image {
+    const ALL: [Self; 3] = [Self::Ktest, Self::User, Self::Default];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ktest => "ktest",
+            Self::User => "user",
+            Self::Default => "default",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|image| image.as_str() == text)
+    }
+
+    /// The protocol suite the image reports, after which it powers off.
+    pub(crate) fn suite(self) -> Option<&'static str> {
+        match self {
+            Self::Ktest => Some("ktest"),
+            Self::User => Some("user"),
+            Self::Default => None,
+        }
+    }
+
+    fn runs_on(self, kernel: Kernel) -> bool {
+        self != Self::Ktest || kernel == Kernel::Epitaph
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BootKind {
+    Image(Image),
+    Exception(ExceptionKind),
+}
+
+/// One QEMU instance.
+pub(crate) struct Boot<'a> {
+    pub(crate) kernel: Kernel,
+    pub(crate) target: Target,
+    pub(crate) kind: BootKind,
+    /// The console scripts that drive it, in name order.
+    pub(crate) scripts: Vec<&'a Script>,
+    /// The protocol tests it must report, beyond any it reports unasked.
+    pub(crate) expected: Vec<String>,
+}
+
+impl Boot<'_> {
+    /// The result that says whether the boot itself went right.
+    pub(crate) fn name(&self) -> String {
+        match self.kind {
+            BootKind::Image(image) => format!("boot::{}", image.as_str()),
+            BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
+        }
+    }
+
+    pub(crate) fn id(&self) -> String {
+        format!(
+            "{}-{}-{}",
+            self.kernel.as_str(),
+            self.target.as_str(),
+            self.name().replace("::", "-")
+        )
+    }
+
+    /// Every test name known before the boot runs.
+    pub(crate) fn known_names(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::once(self.name())
+            .chain(self.expected.iter().cloned())
+            .chain(self.scripts.iter().map(|script| script.name.clone()))
+    }
+
+    /// Whether it reports tests that only the guest knows of.
+    pub(crate) fn reports_unknown(&self) -> bool {
+        matches!(self.kind, BootKind::Image(Image::Ktest))
+    }
+}
+
+/// A userspace test and the file it is built from.
+pub(crate) enum UserTest {
+    /// `userspace/tests/cases/src/bin/<name>.rs`.
+    Program(String),
+    /// `userspace/tests/scripts/<name>.sh`.
+    Script(String, PathBuf),
+}
+
+impl UserTest {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Program(name) | Self::Script(name, _) => name,
+        }
+    }
+}
+
+pub(crate) fn userspace_dir() -> PathBuf {
+    workspace_root().join("userspace").join("tests")
+}
+
+pub(crate) fn user_tests() -> Result<Vec<UserTest>, String> {
+    let dir = userspace_dir();
+    let mut tests: Vec<UserTest> = files(&dir.join("cases/src/bin"), "rs")?
+        .into_iter()
+        .map(|(name, _)| UserTest::Program(name))
+        .chain(
+            files(&dir.join("scripts"), "sh")?
+                .into_iter()
+                .map(|(name, path)| UserTest::Script(name, path)),
+        )
+        .collect();
+    tests.sort_by(|a, b| a.name().cmp(b.name()));
+    if let Some(pair) = tests
+        .windows(2)
+        .find(|pair| pair[0].name() == pair[1].name())
+    {
+        return Err(format!(
+            "two userspace tests are named {}: a program and a script",
+            pair[0].name()
+        ));
+    }
+    Ok(tests)
+}
+
+pub(crate) fn scripts() -> Result<Vec<Script>, String> {
+    let dir = workspace_root().join("tests").join("console");
+    files(&dir, "expect")?
+        .into_iter()
+        .map(|(stem, path)| {
+            let text = fs::read_to_string(&path)
+                .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+            expect::parse(&stem, &text).map_err(|err| format!("{}: {err}", path.display()))
+        })
+        .collect()
+}
+
+pub(crate) fn boots<'a>(
+    targets: &[Target],
+    kernels: &[Kernel],
+    scripts: &'a [Script],
+    user_tests: &[UserTest],
+) -> Vec<Boot<'a>> {
+    let mut boots = Vec::new();
+    for &kernel in kernels {
+        for &target in targets {
+            for image in Image::ALL.into_iter().filter(|image| image.runs_on(kernel)) {
+                let scripts: Vec<&Script> = scripts
+                    .iter()
+                    .filter(|script| script.image == image)
+                    .filter(|script| script.kernel.is_none_or(|only| only == kernel))
+                    .collect();
+                let expected = match image {
+                    Image::User => user_tests
+                        .iter()
+                        .map(|test| format!("user::{}", test.name()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if image.suite().is_none() && scripts.is_empty() {
+                    continue;
+                }
+                boots.push(Boot {
+                    kernel,
+                    target,
+                    kind: BootKind::Image(image),
+                    scripts,
+                    expected,
+                });
+            }
+            if kernel == Kernel::Epitaph {
+                boots.extend(ExceptionKind::ALL.into_iter().map(|kind| Boot {
+                    kernel,
+                    target,
+                    kind: BootKind::Exception(kind),
+                    scripts: Vec::new(),
+                    expected: Vec::new(),
+                }));
+            }
+        }
+    }
+    boots
+}
+
+/// `(stem, path)` of the files in `dir` with `extension`, sorted.
+fn files(dir: &Path, extension: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    let entries =
+        fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|err| format!("failed to list {}: {err}", dir.display()))?
+            .path();
+        if path.extension().is_some_and(|ext| ext == extension) {
+            let stem = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .ok_or_else(|| format!("file name is not UTF-8: {}", path.display()))?;
+            files.push((stem.to_string(), path.clone()));
+        }
+    }
+    files.sort();
+    Ok(files)
+}

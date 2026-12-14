@@ -1,15 +1,11 @@
 use std::path::PathBuf;
 
-use super::{ExceptionKind, Target};
+use super::Target;
 use crate::utils::{build_dir, workspace_root};
 
 impl Target {
     pub(crate) fn image_path(self) -> PathBuf {
         build_dir(self).join("epitaph.img")
-    }
-
-    pub(crate) fn gdbstub_exception_image_path(self, kind: ExceptionKind) -> PathBuf {
-        build_dir(self).join(format!("epitaph-gdbstub-exception-{}.img", kind.as_str()))
     }
 
     pub(crate) fn loader_output_path(self) -> PathBuf {

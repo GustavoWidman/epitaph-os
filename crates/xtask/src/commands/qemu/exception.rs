@@ -1,82 +1,49 @@
+use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::command::{boot_timeout, prepare_firmware_vars, prepare_runtime_image, qemu_command};
+use super::command::{prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled};
 use super::output::{
-    spawn_stderr_reader, spawn_stdout_reader, stop_qemu, stop_spawned_qemu,
+    qemu_output_text, spawn_stderr_reader, spawn_stdout_reader, stop_qemu, stop_spawned_qemu,
     wait_for_serial_contains,
 };
-use super::symbol::resolve_kernel_symbol_for_target;
-use crate::commands::image::image_with_features;
+use crate::elf::resolve_kernel_symbol;
 use crate::gdbstub::GdbClient;
 use crate::platform::{ExceptionKind, Target};
 
-pub(crate) const CASES: &[ExceptionCase] = &[
-    ExceptionCase::BREAKPOINT_X86_64,
-    ExceptionCase::BREAKPOINT_AARCH64,
-    ExceptionCase::PAGE_FAULT_X86_64,
-    ExceptionCase::PAGE_FAULT_AARCH64,
-    ExceptionCase::UNDEFINED_INSTRUCTION_X86_64,
-    ExceptionCase::UNDEFINED_INSTRUCTION_AARCH64,
-];
-
-pub(super) fn test_exception_case(case: ExceptionCase) -> Result<(), String> {
-    let image_path = case.image_path();
-    image_with_features(case.target, image_path.clone(), &["probe"])?;
-    test_qemu_gdbstub_exception(case, &image_path)
+/// Boots the `probe` kernel in `image`, patches a faulting instruction in
+/// through the gdbstub and waits for the kernel's exception report. Returns
+/// the outcome and the console output.
+pub(crate) fn run_exception_test(
+    target: Target,
+    kind: ExceptionKind,
+    image: &Path,
+    kernel: &Path,
+    work_dir: &Path,
+) -> (Result<(), String>, String) {
+    let case = ExceptionCase { target, kind };
+    let mut output = String::new();
+    let result = (|| {
+        let firmware_vars = prepare_firmware_vars(target, work_dir)?;
+        let runtime_image = prepare_runtime_image(work_dir, image)?;
+        test_qemu_gdbstub_exception(case, kernel, &firmware_vars, &runtime_image, &mut output)
+    })();
+    // The QEMU helpers append the whole console to their errors; the log
+    // keeps it, the reason needs only the first line.
+    let result = result.map_err(|err| err.lines().next().unwrap_or_default().to_string());
+    (result, output)
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ExceptionCase {
-    pub id: &'static str,
-    pub target: Target,
-    pub kind: ExceptionKind,
+struct ExceptionCase {
+    target: Target,
+    kind: ExceptionKind,
 }
 
 impl ExceptionCase {
-    pub(crate) const BREAKPOINT_X86_64: Self = Self {
-        id: "exception::breakpoint::x86_64",
-        target: Target::X86_64,
-        kind: ExceptionKind::Breakpoint,
-    };
-
-    pub(crate) const BREAKPOINT_AARCH64: Self = Self {
-        id: "exception::breakpoint::aarch64",
-        target: Target::Aarch64,
-        kind: ExceptionKind::Breakpoint,
-    };
-
-    pub(crate) const PAGE_FAULT_X86_64: Self = Self {
-        id: "exception::page_fault::x86_64",
-        target: Target::X86_64,
-        kind: ExceptionKind::PageFault,
-    };
-
-    pub(crate) const PAGE_FAULT_AARCH64: Self = Self {
-        id: "exception::page_fault::aarch64",
-        target: Target::Aarch64,
-        kind: ExceptionKind::PageFault,
-    };
-
-    pub(crate) const UNDEFINED_INSTRUCTION_X86_64: Self = Self {
-        id: "exception::undefined_instruction::x86_64",
-        target: Target::X86_64,
-        kind: ExceptionKind::UndefinedInstruction,
-    };
-
-    pub(crate) const UNDEFINED_INSTRUCTION_AARCH64: Self = Self {
-        id: "exception::undefined_instruction::aarch64",
-        target: Target::Aarch64,
-        kind: ExceptionKind::UndefinedInstruction,
-    };
-
-    fn image_path(self) -> std::path::PathBuf {
-        self.target.gdbstub_exception_image_path(self.kind)
-    }
-
     fn patch_bytes(self) -> Vec<u8> {
         self.kind.patch_bytes_for_target(self.target)
     }
@@ -120,11 +87,15 @@ impl ExceptionCase {
     }
 }
 
-fn test_qemu_gdbstub_exception(case: ExceptionCase, image_path: &Path) -> Result<(), String> {
-    let firmware_vars = prepare_firmware_vars(case.target)?;
-    let runtime_image = prepare_runtime_image(case.target, image_path)?;
+fn test_qemu_gdbstub_exception(
+    case: ExceptionCase,
+    kernel: &Path,
+    firmware_vars: &Path,
+    runtime_image: &Path,
+    output: &mut String,
+) -> Result<(), String> {
     let gdbstub_addr = reserve_local_addr()?;
-    let mut command = qemu_command(case.target, &firmware_vars, &runtime_image)?;
+    let mut command = qemu_command(case.target, firmware_vars, runtime_image)?;
     command.args([
         "-display",
         "none",
@@ -155,7 +126,7 @@ fn test_qemu_gdbstub_exception(case: ExceptionCase, image_path: &Path) -> Result
     spawn_stdout_reader(stdout, tx.clone());
     spawn_stderr_reader(stderr, tx);
 
-    let deadline = Instant::now() + boot_timeout();
+    let deadline = Instant::now() + scaled(Duration::from_secs(60));
     let mut stdout_bytes = Vec::new();
     let mut stderr_text = String::new();
 
@@ -170,7 +141,7 @@ fn test_qemu_gdbstub_exception(case: ExceptionCase, image_path: &Path) -> Result
             "kernel entry",
         )?;
 
-        let patch_point = resolve_patch_point(case.target)?;
+        let patch_point = resolve_patch_point(kernel)?;
         let mut client = GdbClient::connect(gdbstub_addr, Duration::from_secs(5))?;
         let stop_reply = client.interrupt()?;
         if !stop_reply.starts_with('T') && !stop_reply.starts_with('S') {
@@ -196,11 +167,14 @@ fn test_qemu_gdbstub_exception(case: ExceptionCase, image_path: &Path) -> Result
     })();
 
     stop_qemu(&mut child, &rx, &mut stdout_bytes, &mut stderr_text);
+    *output = qemu_output_text(&stdout_bytes, &stderr_text);
     result
 }
 
-fn resolve_patch_point(target: Target) -> Result<u64, String> {
-    resolve_kernel_symbol_for_target(target, "gdbstub_exception_patch_point")
+fn resolve_patch_point(kernel: &Path) -> Result<u64, String> {
+    let bytes =
+        fs::read(kernel).map_err(|err| format!("failed to read {}: {err}", kernel.display()))?;
+    resolve_kernel_symbol(&bytes, "gdbstub_exception_patch_point")
 }
 
 fn reserve_local_addr() -> Result<SocketAddr, String> {
