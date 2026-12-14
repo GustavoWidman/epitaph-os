@@ -14,7 +14,27 @@ The image layout is:
 - `/loader/loader.conf`
 - `/loader/entries/epitaph.conf`
 
-The first milestone is a small Rust UEFI app that prints a hello message to the UEFI console and then waits forever.
+## Loader handoff
+
+The loader reads `/EFI/epitaph/kernel-<arch>.elf`, copies its `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
+
+- the kernel image at its link address, `0xffff_ffff_8000_0000`, with each segment's permissions;
+- every RAM range of the firmware memory map at `PHYS_OFFSET` (`0xffff_8000_0000_0000`), read-write and never executable, with 1 GiB or 2 MiB blocks where alignment allows;
+- an identity map of the same RAM, read-only and executable, used only by the instructions that switch tables and jump.
+
+On `x86_64` the loader enables `EFER.NXE` and loads `CR3`. On `aarch64` it requires EL1, programs `MAIR_EL1` (attribute 0 normal write-back, attribute 1 Device-nGnRE), `TCR_EL1` (48-bit halves, 4 KiB granules), `TTBR0_EL1` with the identity map and `TTBR1_EL1` with the kernel tables, with translation off for the switch.
+
+The loader tags its own allocations with OS-loader memory types so the kernel can read ownership off the memory map:
+
+| Type | Contents |
+| --- | --- |
+| `0x8000_0000` | Kernel image |
+| `0x8000_0001` | Page tables built by the loader |
+| `0x8000_0002` | `BootInfo` and the final memory map |
+
+It then exits boot services and jumps to the kernel entry with the direct-map address of `BootInfo` in the first argument register. `BootInfo` fields that name loader buffers hold physical addresses.
+
+The kernel hands conventional, boot-services and loader memory to its frame allocator. Once it can allocate frames it removes the identity map and frees the identity tables; the kernel tables stay reserved.
 
 ## Real hardware
 

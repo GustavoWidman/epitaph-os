@@ -10,7 +10,7 @@ name = "kernel"
 path = "src/main.rs"
 
 [features]
-# Enables kernel-only smoke coverage used by xtask memory/mmu tests.
+# Runs the in-kernel behaviour tests that `cargo xtask test mm` checks.
 ktest = []
 # Enables architecture exception probe entrypoints used by xtask exception tests.
 probe = []
