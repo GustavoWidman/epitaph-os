@@ -1,0 +1,413 @@
+use alloc::{vec, vec::Vec};
+
+use abi::Errno;
+
+use crate::mm::{
+    self,
+    user::{
+        Access, AddressSpace, Backing, Fault, Placement, Protection, Sharing, VmaName, MMAP_BASE,
+    },
+    VirtAddr, PAGE_SIZE,
+};
+
+type TestResult = Result<(), &'static str>;
+
+const PAGE: u64 = PAGE_SIZE as u64;
+const RW: Protection = Protection::READ.union(Protection::WRITE);
+
+pub(super) fn run() -> TestResult {
+    let baseline = mm::stats().free_bytes;
+    {
+        let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
+        demand_zero(&mut space)?;
+        unmap_splits(&mut space)?;
+        protect_splits(&mut space)?;
+        brk(&mut space)?;
+        copies(&mut space)?;
+    }
+    fork()?;
+    check(
+        mm::stats().free_bytes == baseline,
+        "free memory did not return to its starting value",
+    )
+}
+
+fn check(condition: bool, reason: &'static str) -> TestResult {
+    if condition {
+        Ok(())
+    } else {
+        Err(reason)
+    }
+}
+
+fn at(base: VirtAddr, offset: u64) -> VirtAddr {
+    VirtAddr::new(base.as_u64() + offset)
+}
+
+fn before(base: VirtAddr, offset: u64) -> VirtAddr {
+    VirtAddr::new(base.as_u64() - offset)
+}
+
+fn anonymous(
+    space: &mut AddressSpace,
+    placement: Placement,
+    pages: u64,
+    protection: Protection,
+    sharing: Sharing,
+) -> Result<VirtAddr, &'static str> {
+    space
+        .map(
+            placement,
+            (pages * PAGE) as usize,
+            protection,
+            sharing,
+            Backing::Anonymous,
+            VmaName::Anonymous,
+        )
+        .map_err(|_| "mmap failed")
+}
+
+fn read<const N: usize>(space: &mut AddressSpace, addr: VirtAddr) -> Result<[u8; N], Errno> {
+    let mut bytes = [0u8; N];
+    space.copy_from_user(addr, &mut bytes).map(|()| bytes)
+}
+
+/// The `(start, end, protection)` of every mapping in `start..end`.
+fn layout(space: &AddressSpace, start: VirtAddr, end: VirtAddr) -> Vec<(u64, u64, Protection)> {
+    space
+        .vmas()
+        .filter(|vma| vma.end > start && vma.start < end)
+        .map(|vma| (vma.start.as_u64(), vma.end.as_u64(), vma.protection))
+        .collect()
+}
+
+fn demand_zero(space: &mut AddressSpace) -> TestResult {
+    let base = anonymous(space, Placement::Anywhere, 3, RW, Sharing::Private)?;
+    check(
+        base.is_page_aligned() && base.as_u64() + 3 * PAGE <= MMAP_BASE,
+        "anywhere mapping is misplaced",
+    )?;
+    let mut zeroes = vec![0xffu8; 3 * PAGE_SIZE];
+    space
+        .copy_from_user(base, &mut zeroes)
+        .map_err(|_| "reading new memory failed")?;
+    check(zeroes.iter().all(|&b| b == 0), "new memory is not zeroed")?;
+
+    let message = b"across a page";
+    space
+        .copy_to_user(at(base, PAGE - 6), message)
+        .map_err(|_| "cross-page write failed")?;
+    check(
+        read::<13>(space, at(base, PAGE - 6)) == Ok(*message),
+        "cross-page write did not read back",
+    )?;
+    check(
+        read::<1>(space, at(base, 2 * PAGE)) == Ok([0]),
+        "untouched page is not zeroed",
+    )?;
+
+    let second = anonymous(space, Placement::Anywhere, 1, RW, Sharing::Private)?;
+    check(
+        second.as_u64() + PAGE <= base.as_u64(),
+        "second anywhere mapping is not below the first",
+    )?;
+
+    let read_only = anonymous(
+        space,
+        Placement::Anywhere,
+        1,
+        Protection::READ,
+        Sharing::Private,
+    )?;
+    check(
+        space.handle_fault(read_only, Access::Write) == Err(Fault::Forbidden),
+        "write to a read-only mapping did not fault as forbidden",
+    )?;
+    check(
+        space.handle_fault(read_only, Access::Read) == Ok(()),
+        "read of a read-only mapping faulted",
+    )?;
+    check(
+        space.handle_fault(VirtAddr::new(MMAP_BASE + PAGE), Access::Read) == Err(Fault::Unmapped),
+        "fault outside every mapping was not reported as unmapped",
+    )
+}
+
+fn unmap_splits(space: &mut AddressSpace) -> TestResult {
+    let base = VirtAddr::new(0x4000_0000);
+    anonymous(space, Placement::Fixed(base), 4, RW, Sharing::Private)?;
+    for page in 0..4u8 {
+        space
+            .copy_to_user(at(base, u64::from(page) * PAGE), &[page + 1])
+            .map_err(|_| "writing a page marker failed")?;
+    }
+
+    space
+        .unmap(at(base, PAGE), PAGE_SIZE)
+        .map_err(|_| "munmap failed")?;
+    check(
+        layout(space, base, at(base, 4 * PAGE))
+            == [
+                (base.as_u64(), base.as_u64() + PAGE, RW),
+                (base.as_u64() + 2 * PAGE, base.as_u64() + 4 * PAGE, RW),
+            ],
+        "munmap in the middle did not split the mapping in two",
+    )?;
+    check(
+        read::<1>(space, at(base, PAGE)) == Err(Errno::EFAULT),
+        "unmapped page is still readable",
+    )?;
+    check(
+        read::<1>(space, base) == Ok([1]) && read::<1>(space, at(base, 3 * PAGE)) == Ok([4]),
+        "pages around the hole lost their contents",
+    )?;
+    check(
+        space.map(
+            Placement::FixedNoReplace(at(base, 2 * PAGE)),
+            PAGE_SIZE,
+            RW,
+            Sharing::Private,
+            Backing::Anonymous,
+            VmaName::Anonymous,
+        ) == Err(Errno::EEXIST),
+        "MAP_FIXED_NOREPLACE over a mapping did not fail with EEXIST",
+    )?;
+
+    anonymous(
+        space,
+        Placement::Fixed(at(base, 3 * PAGE)),
+        1,
+        RW,
+        Sharing::Private,
+    )?;
+    check(
+        read::<1>(space, at(base, 3 * PAGE)) == Ok([0]),
+        "MAP_FIXED did not replace the old page",
+    )
+}
+
+fn protect_splits(space: &mut AddressSpace) -> TestResult {
+    let base = VirtAddr::new(0x5000_0000);
+    anonymous(space, Placement::Fixed(base), 3, RW, Sharing::Private)?;
+    space
+        .copy_to_user(at(base, PAGE), b"kept")
+        .map_err(|_| "writing the middle page failed")?;
+
+    space
+        .protect(at(base, PAGE), PAGE_SIZE, Protection::READ)
+        .map_err(|_| "mprotect failed")?;
+    check(
+        layout(space, base, at(base, 3 * PAGE))
+            == [
+                (base.as_u64(), base.as_u64() + PAGE, RW),
+                (
+                    base.as_u64() + PAGE,
+                    base.as_u64() + 2 * PAGE,
+                    Protection::READ,
+                ),
+                (base.as_u64() + 2 * PAGE, base.as_u64() + 3 * PAGE, RW),
+            ],
+        "mprotect of the middle page did not split the mapping in three",
+    )?;
+    check(
+        space.copy_to_user(at(base, PAGE), b"x") == Err(Errno::EFAULT),
+        "write to a page made read-only succeeded",
+    )?;
+    check(
+        space.handle_fault(at(base, PAGE), Access::Write) == Err(Fault::Forbidden),
+        "write fault on a page made read-only was not forbidden",
+    )?;
+    check(
+        read::<4>(space, at(base, PAGE)) == Ok(*b"kept"),
+        "read-only page lost its contents",
+    )?;
+    check(
+        space.copy_to_user(at(base, 2 * PAGE), b"x").is_ok(),
+        "write to the writable page after the split failed",
+    )?;
+
+    space
+        .protect(base, 3 * PAGE_SIZE, Protection::NONE)
+        .map_err(|_| "mprotect to PROT_NONE failed")?;
+    check(
+        read::<1>(space, at(base, PAGE)) == Err(Errno::EFAULT),
+        "PROT_NONE page is readable",
+    )?;
+    space
+        .protect(base, 3 * PAGE_SIZE, RW)
+        .map_err(|_| "mprotect back to read-write failed")?;
+    check(
+        read::<4>(space, at(base, PAGE)) == Ok(*b"kept"),
+        "page lost its contents across PROT_NONE",
+    )?;
+    check(
+        space.copy_to_user(at(base, PAGE), b"new!").is_ok()
+            && read::<4>(space, at(base, PAGE)) == Ok(*b"new!"),
+        "page made writable again does not take writes",
+    )?;
+
+    check(
+        space.protect(at(base, 2 * PAGE), 2 * PAGE_SIZE, RW) == Err(Errno::ENOMEM),
+        "mprotect over a hole did not fail with ENOMEM",
+    )
+}
+
+fn brk(space: &mut AddressSpace) -> TestResult {
+    let start = VirtAddr::new(0x6000_0000);
+    space.init_brk(start);
+    check(space.brk() == start, "initial break is not the heap start")?;
+
+    let grown = at(start, 3 * PAGE + 10);
+    check(space.set_brk(grown) == grown, "brk did not grow")?;
+    check(
+        read::<1>(space, at(start, 3 * PAGE + 5)) == Ok([0]),
+        "new heap memory is not zeroed",
+    )?;
+    space
+        .copy_to_user(at(start, 50), b"heap")
+        .map_err(|_| "writing the heap failed")?;
+    check(
+        space
+            .vma_at(start)
+            .map(|vma| (vma.end.as_u64(), vma.name.clone()))
+            == Some((start.as_u64() + 4 * PAGE, VmaName::Heap)),
+        "heap mapping does not end at the rounded break",
+    )?;
+
+    let shrunk = at(start, 100);
+    check(space.set_brk(shrunk) == shrunk, "brk did not shrink")?;
+    check(
+        read::<1>(space, at(start, 2 * PAGE)) == Err(Errno::EFAULT),
+        "memory above a shrunk break is still mapped",
+    )?;
+    check(
+        read::<4>(space, at(start, 50)) == Ok(*b"heap"),
+        "heap below a shrunk break lost its contents",
+    )?;
+    check(
+        space.set_brk(VirtAddr::new(start.as_u64() - PAGE)) == shrunk,
+        "brk below the heap start moved the break",
+    )?;
+
+    anonymous(
+        space,
+        Placement::Fixed(at(start, 8 * PAGE)),
+        1,
+        RW,
+        Sharing::Private,
+    )?;
+    check(
+        space.set_brk(at(start, 16 * PAGE)) == shrunk,
+        "brk grew over another mapping",
+    )
+}
+
+fn copies(space: &mut AddressSpace) -> TestResult {
+    let base = anonymous(
+        space,
+        Placement::Fixed(VirtAddr::new(0x7000_0000)),
+        2,
+        RW,
+        Sharing::Private,
+    )?;
+    let boundary = at(base, PAGE);
+
+    space
+        .copy_to_user(before(boundary, 3), b"hello\0")
+        .map_err(|_| "writing a string failed")?;
+    check(
+        space.read_c_string(before(boundary, 3), 64).as_deref() == Ok(b"hello".as_slice()),
+        "string across a page boundary read back wrong",
+    )?;
+    check(
+        space.read_c_string(before(boundary, 3), 5) == Err(Errno::ENAMETOOLONG),
+        "string longer than its cap was not ENAMETOOLONG",
+    )?;
+
+    space
+        .copy_to_user(before(boundary, 8), &[0xaa; 16])
+        .map_err(|_| "filling across the boundary failed")?;
+    space
+        .clear_user(before(boundary, 4), 8)
+        .map_err(|_| "clear_user failed")?;
+    check(
+        read::<16>(space, before(boundary, 8))
+            == Ok([
+                0xaa, 0xaa, 0xaa, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa,
+            ]),
+        "clear_user across a page boundary cleared the wrong bytes",
+    )?;
+
+    let unmapped = VirtAddr::new(MMAP_BASE + 16 * PAGE);
+    check(
+        read::<8>(space, unmapped) == Err(Errno::EFAULT),
+        "copy_from_user of an unmapped address did not fail with EFAULT",
+    )?;
+    check(
+        space.copy_to_user(unmapped, b"x") == Err(Errno::EFAULT),
+        "copy_to_user to an unmapped address did not fail with EFAULT",
+    )?;
+    check(
+        read::<16>(space, at(base, 2 * PAGE - 8)) == Err(Errno::EFAULT),
+        "copy running off the end of a mapping did not fail with EFAULT",
+    )?;
+    check(
+        space.read_c_string(VirtAddr::new(0xffff_8000_0000_0000), 16) == Err(Errno::EFAULT),
+        "reading a kernel address did not fail with EFAULT",
+    )
+}
+
+fn fork() -> TestResult {
+    let mut parent = AddressSpace::new().map_err(|_| "no memory for an address space")?;
+    let private = anonymous(&mut parent, Placement::Anywhere, 2, RW, Sharing::Private)?;
+    let shared = anonymous(&mut parent, Placement::Anywhere, 1, RW, Sharing::Shared)?;
+    let untouched = anonymous(&mut parent, Placement::Anywhere, 1, RW, Sharing::Private)?;
+    let spot = at(private, PAGE - 3);
+    parent
+        .copy_to_user(spot, b"parent")
+        .map_err(|_| "writing the parent failed")?;
+    parent
+        .copy_to_user(shared, b"before")
+        .map_err(|_| "writing the shared page failed")?;
+
+    let mut child = parent.fork().map_err(|_| "fork failed")?;
+    child
+        .copy_to_user(spot, b"child!")
+        .map_err(|_| "writing the child failed")?;
+    check(
+        read::<6>(&mut parent, spot) == Ok(*b"parent"),
+        "child's write reached the parent",
+    )?;
+    check(
+        read::<6>(&mut child, spot) == Ok(*b"child!"),
+        "child does not see its own write",
+    )?;
+
+    parent
+        .copy_to_user(at(private, PAGE + 100), b"later")
+        .map_err(|_| "writing the parent after the fork failed")?;
+    check(
+        read::<5>(&mut child, at(private, PAGE + 100)) == Ok([0; 5]),
+        "parent's write after the fork reached the child",
+    )?;
+    child
+        .copy_to_user(untouched, b"own")
+        .map_err(|_| "writing an untouched page in the child failed")?;
+    check(
+        read::<3>(&mut parent, untouched) == Ok([0; 3]),
+        "child's write to an untouched page reached the parent",
+    )?;
+
+    child
+        .copy_to_user(shared, b"after!")
+        .map_err(|_| "writing the shared page in the child failed")?;
+    check(
+        read::<6>(&mut parent, shared) == Ok(*b"after!"),
+        "shared page is not shared after fork",
+    )?;
+    drop(child);
+    check(
+        read::<6>(&mut parent, spot) == Ok(*b"parent"),
+        "parent lost its page when the child went away",
+    )
+}
