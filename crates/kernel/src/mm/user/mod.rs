@@ -289,10 +289,10 @@ impl AddressSpace {
 
     /// Moves the program break to `requested` and returns the break, which
     /// stays where it was if the request is below the heap start or would
-    /// run into another mapping.
+    /// run into another mapping, or if no `exec` has placed the heap.
     pub fn set_brk(&mut self, requested: VirtAddr) -> VirtAddr {
         let requested = requested.as_u64();
-        if requested < self.brk_start {
+        if self.brk_start == 0 || requested < self.brk_start {
             return self.brk();
         }
         let Some(new_end) = page_ceil(requested).filter(|&end| end <= MMAP_BASE) else {

@@ -43,8 +43,9 @@ pub(super) enum Role {
 pub(super) struct LoadedElf {
     pub personality: Personality,
     pub entry: VirtAddr,
-    /// The address of its lowest page.
-    pub base: VirtAddr,
+    /// What it loaded at: the difference between its addresses in memory
+    /// and in the file.
+    pub bias: u64,
     /// The end of its highest segment, rounded up to a page.
     pub end: VirtAddr,
     pub phdr: VirtAddr,
@@ -74,15 +75,13 @@ pub(super) fn load(
         return Err(Errno::ENOEXEC);
     }
     let kind = u16_at(&header, 16);
-    let personality = Personality::from_elf_machine(u16_at(&header, 18));
+    let personality = Personality::from_elf_machine(u16_at(&header, 18))
+        .filter(|&personality| personality == HOST_PERSONALITY)
+        .ok_or(Errno::ENOEXEC)?;
     let entry = u64_at(&header, 24);
     let phoff = u64_at(&header, 32);
     let phnum = usize::from(u16_at(&header, 56));
-    if personality != Some(HOST_PERSONALITY)
-        || usize::from(u16_at(&header, 54)) != PHDR_SIZE
-        || phnum == 0
-        || phnum > PHDRS_MAX
-    {
+    if usize::from(u16_at(&header, 54)) != PHDR_SIZE || phnum == 0 || phnum > PHDRS_MAX {
         return Err(Errno::ENOEXEC);
     }
 
@@ -169,9 +168,9 @@ pub(super) fn load(
         .is_some_and(|ph| ph.flags & PF_X != 0);
 
     Ok(LoadedElf {
-        personality: HOST_PERSONALITY,
+        personality,
         entry: VirtAddr::new(entry + bias),
-        base: VirtAddr::new(low + bias),
+        bias,
         end: VirtAddr::new(high + bias),
         phdr: VirtAddr::new(if phdr == 0 { 0 } else { phdr + bias }),
         phnum,

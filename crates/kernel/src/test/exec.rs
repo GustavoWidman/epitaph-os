@@ -388,8 +388,8 @@ fn pie_with_interpreter(busybox: &'static [u8]) -> TestResult {
         "AT_PHDR of a PIE does not follow PT_PHDR at the load bias",
     )?;
     check(
-        aux(AuxType::AT_BASE) == Some(0x40_0000),
-        "AT_BASE is not where the interpreter loaded",
+        aux(AuxType::AT_BASE) == Some(0),
+        "AT_BASE is not the load bias of a fixed-address interpreter",
     )?;
     check(
         read(&mut image.address_space, ET_DYN_BASE + CODE, 0x100)? == file[CODE as usize..],
