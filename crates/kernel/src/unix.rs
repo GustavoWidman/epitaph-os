@@ -16,7 +16,10 @@
 //! after one that carried descriptors, so they arrive with their bytes.
 //!
 //! A connected socket and its peer hold each other; closing either breaks
-//! the pair. A socket in flight inside its own queue is not collected.
+//! the pair. A socket in flight inside its own queue is not collected;
+//! instead, as on Linux, a user other than root may not send more files
+//! once it has more in flight than its descriptor limit, which bounds what
+//! such cycles can pin.
 
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -48,6 +51,54 @@ pub const MAX_BUFFER: usize = 212_992;
 pub const MIN_BUFFER: usize = 4_608;
 /// What a message costs in a queue besides its bytes.
 const MESSAGE_OVERHEAD: usize = 256;
+
+/// Files in flight in `SCM_RIGHTS` messages, per sending user.
+static IN_FLIGHT: IrqSpinLock<BTreeMap<u32, usize>> = IrqSpinLock::new(BTreeMap::new());
+
+/// One message's share of its sender's files in flight, given back when
+/// the message leaves its queue.
+#[derive(Default)]
+pub struct InFlight {
+    uid: u32,
+    count: usize,
+}
+
+impl InFlight {
+    /// Counts `count` more files in flight for the calling user. A user
+    /// other than root that already has more in flight than its descriptor
+    /// limit gets `ETOOMANYREFS`, as on Linux.
+    fn charge(count: usize) -> Result<InFlight, Errno> {
+        if count == 0 {
+            return Ok(InFlight::default());
+        }
+        let current = current();
+        let cred = current.process().cred();
+        let limit = current.thread().files().limit() as usize;
+        let uid = cred.uid;
+        let mut in_flight = IN_FLIGHT.lock();
+        let held = in_flight.entry(uid).or_insert(0);
+        if *held > limit && cred.euid != 0 {
+            return Err(Errno::ETOOMANYREFS);
+        }
+        *held += count;
+        Ok(InFlight { uid, count })
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        let mut in_flight = IN_FLIGHT.lock();
+        if let Some(held) = in_flight.get_mut(&self.uid) {
+            *held -= self.count;
+            if *held == 0 {
+                in_flight.remove(&self.uid);
+            }
+        }
+    }
+}
 /// The most bytes one stream message carries.
 const STREAM_CHUNK: usize = 64 * 1024;
 
@@ -123,6 +174,8 @@ struct Message {
     /// How much of `data` a stream reader has taken.
     taken: usize,
     rights: Vec<Arc<OpenFile>>,
+    /// Gives back the sender's count of files in flight when dropped.
+    _in_flight: InFlight,
     cred: Ucred,
     from: Address,
 }
@@ -187,6 +240,8 @@ pub struct Ancillary {
     pub rights: Vec<Arc<OpenFile>>,
     /// `SCM_CREDENTIALS`, checked by the caller.
     pub cred: Option<Ucred>,
+    /// The count `rights` holds against the sender.
+    in_flight: InFlight,
 }
 
 /// What a receive got.
@@ -483,6 +538,8 @@ impl Socket {
         nonblocking: bool,
     ) -> Result<usize, Errno> {
         let nonblocking = nonblocking || flags.dont_wait;
+        let mut ancillary = ancillary;
+        ancillary.in_flight = InFlight::charge(ancillary.rights.len())?;
         let result = match self.kind {
             Kind::Stream => self.send_stream(data, ancillary, nonblocking),
             Kind::SeqPacket => {
@@ -522,6 +579,7 @@ impl Socket {
             data: data.to_vec(),
             taken: 0,
             rights: ancillary.rights,
+            _in_flight: ancillary.in_flight,
             cred: ancillary.cred.unwrap_or_else(caller_scm_cred),
             from: self.address(),
         }
