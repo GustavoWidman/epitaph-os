@@ -72,7 +72,9 @@ fn expect_segv(what: &str, child: impl FnOnce() -> c_int) {
         (_, Some(LAYOUT_MISMATCH)) => fail(format!(
             "{what}: the saved stack pointer is not at offset {SP_OFFSET} of the ucontext"
         )),
-        (Some(signal), _) => fail(format!("{what}: killed by signal {signal}, expected SIGSEGV")),
+        (Some(signal), _) => fail(format!(
+            "{what}: killed by signal {signal}, expected SIGSEGV"
+        )),
         (_, Some(code)) => fail(format!("{what}: exited with {code}, expected SIGSEGV")),
         _ => fail(format!("{what}: wait status {status:#x}")),
     }

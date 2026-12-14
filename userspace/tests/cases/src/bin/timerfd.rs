@@ -45,7 +45,10 @@ fn duration(spec: Timespec) -> Duration {
 
 fn timer(clock: i32, flags: i32) -> i32 {
     // SAFETY: plain call.
-    must(unsafe { timerfd_create(clock, flags) } as isize, "timerfd_create") as i32
+    must(
+        unsafe { timerfd_create(clock, flags) } as isize,
+        "timerfd_create",
+    ) as i32
 }
 
 fn set(fd: i32, flags: i32, value: Duration, interval: Duration) {

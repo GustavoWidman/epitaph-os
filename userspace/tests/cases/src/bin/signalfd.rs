@@ -42,7 +42,10 @@ fn main() {
         "sigprocmask",
     );
     // SAFETY: as above.
-    let fd = must(unsafe { signalfd(-1, &set, SFD_NONBLOCK) } as isize, "signalfd") as i32;
+    let fd = must(
+        unsafe { signalfd(-1, &set, SFD_NONBLOCK) } as isize,
+        "signalfd",
+    ) as i32;
     match record(fd) {
         Err(err) if err.raw_os_error() == Some(EAGAIN) => {}
         other => fail(format!(

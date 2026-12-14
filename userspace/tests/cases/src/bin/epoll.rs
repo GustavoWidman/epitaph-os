@@ -18,13 +18,18 @@ fn main() {
 
 fn epoll() -> i32 {
     // SAFETY: plain call.
-    must(unsafe { epoll_create1(O_CLOEXEC) } as isize, "epoll_create1") as i32
+    must(
+        unsafe { epoll_create1(O_CLOEXEC) } as isize,
+        "epoll_create1",
+    ) as i32
 }
 
 fn expect(epfd: i32, timeout: i32, want: &[(u32, u64)], what: &str) {
     let got = epoll_events(epfd, timeout);
     if got != want {
-        fail(format!("{what}: epoll_wait gave {got:x?}, expected {want:x?}"));
+        fail(format!(
+            "{what}: epoll_wait gave {got:x?}, expected {want:x?}"
+        ));
     }
 }
 
@@ -88,7 +93,12 @@ fn closed_descriptor() {
     }
     epoll_add(ep, r2, EPOLLIN, 5);
     write_bytes(w2, b"b");
-    expect(ep, 0, &[(EPOLLIN, 5)], "closed: the new file at the same number");
+    expect(
+        ep,
+        0,
+        &[(EPOLLIN, 5)],
+        "closed: the new file at the same number",
+    );
     let mut event = EpollEvent::default();
     // SAFETY: `event` is a valid epoll_event.
     must(
@@ -112,7 +122,12 @@ fn nested() {
     epoll_add(outer, inner, EPOLLIN, 20);
     expect(outer, 0, &[], "nested: idle");
     write_bytes(w, b"a");
-    expect(outer, 0, &[(EPOLLIN, 20)], "nested: outer sees the inner epoll");
+    expect(
+        outer,
+        0,
+        &[(EPOLLIN, 20)],
+        "nested: outer sees the inner epoll",
+    );
     expect(inner, 0, &[(EPOLLIN, 10)], "nested: inner sees the pipe");
     let mut event = EpollEvent {
         events: EPOLLIN,
@@ -145,8 +160,10 @@ fn refused() {
     let ep = epoll();
     std::fs::write("/tmp/epoll-file", b"x").unwrap_or_else(|err| fail(err));
     // SAFETY: the path is NUL-terminated.
-    let file = must(unsafe { ev::open(c"/tmp/epoll-file".as_ptr().cast(), 0) } as isize, "open")
-        as i32;
+    let file = must(
+        unsafe { ev::open(c"/tmp/epoll-file".as_ptr().cast(), 0) } as isize,
+        "open",
+    ) as i32;
     let mut event = EpollEvent {
         events: EPOLLIN,
         data: 0,

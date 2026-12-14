@@ -44,8 +44,10 @@ fn main() {
     expect_value(counter, u64::MAX - 1, "the full counter");
 
     // SAFETY: plain call.
-    let semaphore =
-        must(unsafe { eventfd(3, O_NONBLOCK | EFD_SEMAPHORE) } as isize, "eventfd") as i32;
+    let semaphore = must(
+        unsafe { eventfd(3, O_NONBLOCK | EFD_SEMAPHORE) } as isize,
+        "eventfd",
+    ) as i32;
     for _ in 0..3 {
         expect_value(semaphore, 1, "semaphore");
     }
