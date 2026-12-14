@@ -22,7 +22,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--jobs N` | CPU count | QEMU instances at once |
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
-| `--release` | | Boot optimized kernels, for timings such as `user::bench`, `nix::bench` and the `disk::bench_*` tests |
+| `--release` | | Boot optimized kernels, for timings such as `user::bench`, `user::net_bench`, `nix::bench`, `nix::bench_http` and the `disk::bench_*` tests |
 
 A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
