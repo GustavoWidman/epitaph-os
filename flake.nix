@@ -25,7 +25,7 @@
           extensions = [ "clippy" "rust-src" "rustfmt" ];
           targets = [
             "x86_64-unknown-none"
-            "aarch64-unknown-none"
+            "aarch64-unknown-none-softfloat"
             "x86_64-unknown-uefi"
             "aarch64-unknown-uefi"
           ];
