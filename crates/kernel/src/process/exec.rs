@@ -59,6 +59,7 @@ pub fn execve(
     thread.set_clear_child_tid(0);
     thread.set_robust_list(0);
     thread.finish_vfork();
+    thread.set_comm(path.rsplit(|&byte| byte == b'/').next().unwrap_or(path));
     let fresh = CurrentArch::new_user_context();
     unsafe { CurrentArch::restore_user_context(&fresh) };
     *frame = TrapFrame::new_user(image.entry.as_u64(), image.stack_pointer.as_u64());
@@ -108,7 +109,10 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Image
                 argv = script_argv;
                 path = script.interpreter;
             }
-            Loaded::Image(image) => return Ok(image),
+            Loaded::Image(mut image) => {
+                image.address_space.image_mut().exe = file.0.path().cloned();
+                return Ok(image);
+            }
         }
     }
     Err(Errno::ELOOP)

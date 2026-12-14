@@ -7,6 +7,7 @@ mod file;
 mod object;
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::ops::Range;
 
 use abi::{Errno, ProtFlags};
 
@@ -128,6 +129,18 @@ pub struct AddressSpace {
     brk: u64,
     /// Where a signal handler returns when its action names no restorer.
     sigreturn: Option<VirtAddr>,
+    image: Image,
+}
+
+/// What `execve` put in an address space, as `/proc/<pid>` shows it.
+#[derive(Clone, Default)]
+pub struct Image {
+    /// The program file, `/proc/<pid>/exe`.
+    pub exe: Option<vfs::Path>,
+    /// Where the argument strings lie, `/proc/<pid>/cmdline`.
+    pub args: Range<u64>,
+    /// Where the environment strings lie, `/proc/<pid>/environ`.
+    pub env: Range<u64>,
 }
 
 impl AddressSpace {
@@ -138,7 +151,16 @@ impl AddressSpace {
             brk_start: 0,
             brk: 0,
             sigreturn: None,
+            image: Image::default(),
         })
+    }
+
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+
+    pub fn image_mut(&mut self) -> &mut Image {
+        &mut self.image
     }
 
     /// Maps `trampoline` read-only and executable, and makes its start the
@@ -366,6 +388,7 @@ impl AddressSpace {
         child.brk_start = self.brk_start;
         child.brk = self.brk;
         child.sigreturn = self.sigreturn;
+        child.image = self.image.clone();
         let (root, child_root) = (self.root, child.root);
         let mut result = Ok(());
         for vma in self.vmas.values() {

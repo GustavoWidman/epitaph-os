@@ -159,6 +159,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
         context,
     );
+    child.set_comm(&super::current().thread().comm());
     if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
         child.set_clear_child_tid(args.child_tid);
     }
