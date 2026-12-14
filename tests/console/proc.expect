@@ -1,0 +1,5 @@
+# /init mounts procfs before it starts the shell.
+boot default
+expect # $
+send head -n 1 /proc/meminfo
+expect ^MemTotal: +[1-9][0-9]* kB$
