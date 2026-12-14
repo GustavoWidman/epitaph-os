@@ -13,6 +13,7 @@ epitaph * user::fork_wait
 epitaph * user::ls_root
 epitaph * user::pipe_echo
 epitaph * user::sh_exit_status
+epitaph * user::spawn_piped
 epitaph * user::tmp_file
 epitaph * user::trap_usr1
 epitaph * user::uname_machine
