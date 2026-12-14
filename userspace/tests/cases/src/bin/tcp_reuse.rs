@@ -1,7 +1,7 @@
 //! Port reuse: a port bound twice, a port held by a connection in
 //! `TIME_WAIT` with and without `SO_REUSEADDR`, `SO_REUSEPORT` listeners
-//! sharing the connections to one port, and the range a port 0 bind picks
-//! from.
+//! sharing the connections to one port, the range a port 0 bind picks
+//! from, and a connection that takes the addresses of one in `TIME_WAIT`.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -22,6 +22,7 @@ fn main() {
     time_wait();
     reuseport();
     ephemeral_range();
+    time_wait_recycled();
 }
 
 fn localhost(port: u16) -> SocketAddr {
@@ -175,5 +176,51 @@ fn ephemeral_range() {
                 "a bind to port 0 picked {port}, outside {low}..={high}"
             ));
         }
+    }
+}
+
+const PORT_RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+
+/// With one ephemeral port, a client that closed first holds it in
+/// `TIME_WAIT`. A new connection to the same server takes the port and
+/// the addresses back once the old one has waited a second, as Linux's
+/// `tcp_tw_reuse` lets connections over loopback.
+fn time_wait_recycled() {
+    let listener = tcp_socket();
+    must(bind(&listener, localhost(0)), "bind");
+    must(listen(&listener, 4), "listen");
+    let addr = must(local_addr(&listener), "getsockname");
+    let range = must(
+        std::fs::read_to_string(PORT_RANGE),
+        "reading the port range",
+    );
+    let port = if addr.port() == 45000 { 45001 } else { 45000 };
+    must(
+        std::fs::write(PORT_RANGE, format!("{port} {port}")),
+        "narrowing the port range",
+    );
+    let client = must(TcpStream::connect(addr), "connect");
+    let first = must(client.local_addr(), "getsockname").port();
+    let (server, _) = must(accept(&listener, 0), "accept4");
+    drop(client);
+    let mut server = TcpStream::from(server);
+    let mut rest = Vec::new();
+    must(server.read_to_end(&mut rest), "the server reading to EOF");
+    drop(server);
+    std::thread::sleep(Duration::from_millis(1100));
+    let again = TcpStream::connect(addr);
+    must(
+        std::fs::write(PORT_RANGE, range),
+        "restoring the port range",
+    );
+    let again = must(
+        again,
+        &format!("a connect while the only port, {port}, waits in TIME_WAIT"),
+    );
+    let second = must(again.local_addr(), "getsockname").port();
+    if first != port || second != port {
+        fail(format!(
+            "the connections took ports {first} and {second}, the range holds only {port}"
+        ));
     }
 }
