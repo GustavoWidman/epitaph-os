@@ -1,0 +1,436 @@
+//! Open file descriptions.
+
+use alloc::sync::Arc;
+use core::ops::BitOr;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use abi::{Dirent64, OpenFlags, Pod};
+use spin::Mutex;
+
+use crate::path::{self, Path};
+use crate::{Dev, Errno, FileType, Inode, Result, WriteAt};
+
+/// What the kernel implements for a file whose data does not live in an
+/// inode: character devices, FIFOs, pipes, sockets, and ttys.
+///
+/// Blocking and wakeups are the implementation's business; `file` carries
+/// the status flags, `O_NONBLOCK` among them.
+pub trait FileOps: Send + Sync {
+    fn read(&self, file: &OpenFile, buf: &mut [u8]) -> Result<usize>;
+
+    fn write(&self, file: &OpenFile, buf: &[u8]) -> Result<usize>;
+
+    /// `arg` is the raw argument, often a user pointer.
+    fn ioctl(&self, _file: &OpenFile, _cmd: u32, _arg: u64) -> Result<u64> {
+        Err(Errno::ENOTTY)
+    }
+
+    /// The events the file is ready for now.
+    fn poll(&self, file: &OpenFile) -> PollEvents;
+
+    /// Runs once, when the last descriptor and reference to `file` goes.
+    fn release(&self, _file: &OpenFile) {}
+}
+
+/// How the VFS reaches the kernel's [`FileOps`] when a path opens a special
+/// file.
+pub trait SpecialFiles: Send + Sync {
+    /// Opens the character device `rdev`; `ENXIO` if no driver has it.
+    fn open_char_device(&self, rdev: Dev, flags: OpenFlags) -> Result<Arc<dyn FileOps>>;
+
+    /// Opens the FIFO at `fifo`: one end of the pipe object the kernel keeps
+    /// for that inode.
+    fn open_fifo(&self, fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>>;
+}
+
+/// `poll` and `epoll` event bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollEvents(pub u32);
+
+impl PollEvents {
+    pub const IN: PollEvents = PollEvents(0x1);
+    pub const PRI: PollEvents = PollEvents(0x2);
+    pub const OUT: PollEvents = PollEvents(0x4);
+    pub const ERR: PollEvents = PollEvents(0x8);
+    pub const HUP: PollEvents = PollEvents(0x10);
+    pub const NVAL: PollEvents = PollEvents(0x20);
+    pub const RDNORM: PollEvents = PollEvents(0x40);
+    pub const WRNORM: PollEvents = PollEvents(0x100);
+
+    pub const fn contains(self, other: PollEvents) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for PollEvents {
+    type Output = PollEvents;
+    fn bitor(self, other: PollEvents) -> PollEvents {
+        PollEvents(self.0 | other.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl AccessMode {
+    /// The access mode of `open` flags; `EINVAL` for the unused value 3.
+    pub fn from_flags(flags: OpenFlags) -> Result<AccessMode> {
+        match (flags & OpenFlags::O_ACCMODE).0 {
+            0 => Ok(AccessMode::Read),
+            1 => Ok(AccessMode::Write),
+            2 => Ok(AccessMode::ReadWrite),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub fn readable(self) -> bool {
+        self != AccessMode::Write
+    }
+
+    pub fn writable(self) -> bool {
+        self != AccessMode::Read
+    }
+}
+
+/// `lseek` origins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whence {
+    Set,
+    Cur,
+    End,
+    Data,
+    Hole,
+}
+
+impl Whence {
+    pub fn from_raw(whence: u32) -> Result<Whence> {
+        Ok(match whence {
+            0 => Whence::Set,
+            1 => Whence::Cur,
+            2 => Whence::End,
+            3 => Whence::Data,
+            4 => Whence::Hole,
+            _ => return Err(Errno::EINVAL),
+        })
+    }
+}
+
+enum Io {
+    /// `O_PATH`: the description only names a location.
+    Path,
+    /// Data and directory entries come from the inode of the path.
+    Inode(AccessMode),
+    Ops(AccessMode, Arc<dyn FileOps>),
+}
+
+/// The status flags `F_SETFL` may change.
+const SETFL_MASK: u32 = OpenFlags::O_APPEND.0
+    | OpenFlags::O_NONBLOCK.0
+    | OpenFlags::FASYNC.0
+    | OpenFlags::O_DIRECT.0
+    | OpenFlags::O_NOATIME.0;
+
+/// Flags that only matter while opening.
+const OPEN_ONLY: u32 = OpenFlags::O_CREAT.0
+    | OpenFlags::O_EXCL.0
+    | OpenFlags::O_NOCTTY.0
+    | OpenFlags::O_TRUNC.0
+    | OpenFlags::O_CLOEXEC.0;
+
+/// An open file description: what `open` creates and `dup` and `fork`
+/// share. It holds the offset, the status flags, and the path it was opened
+/// by.
+pub struct OpenFile {
+    path: Option<Path>,
+    io: Io,
+    flags: AtomicU32,
+    offset: Mutex<u64>,
+}
+
+impl OpenFile {
+    pub(crate) fn open_path(path: Path, flags: OpenFlags) -> OpenFile {
+        OpenFile::new(Some(path), Io::Path, flags)
+    }
+
+    pub(crate) fn open_inode(path: Path, access: AccessMode, flags: OpenFlags) -> OpenFile {
+        OpenFile::new(Some(path), Io::Inode(access), flags)
+    }
+
+    pub(crate) fn open_ops(
+        path: Option<Path>,
+        access: AccessMode,
+        ops: Arc<dyn FileOps>,
+        flags: OpenFlags,
+    ) -> OpenFile {
+        OpenFile::new(path, Io::Ops(access, ops), flags)
+    }
+
+    /// A description with no name, such as either end of a `pipe`.
+    pub fn anonymous(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        let access = AccessMode::from_flags(flags)?;
+        Ok(Arc::new(OpenFile::open_ops(None, access, ops, flags)))
+    }
+
+    fn new(path: Option<Path>, io: Io, flags: OpenFlags) -> OpenFile {
+        OpenFile {
+            path,
+            io,
+            flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
+            offset: Mutex::new(0),
+        }
+    }
+
+    /// The location it was opened by; `None` for an anonymous description.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_ref()
+    }
+
+    /// `None` for `O_PATH`.
+    pub fn access(&self) -> Option<AccessMode> {
+        match self.io {
+            Io::Path => None,
+            Io::Inode(access) | Io::Ops(access, _) => Some(access),
+        }
+    }
+
+    pub fn is_path_only(&self) -> bool {
+        matches!(self.io, Io::Path)
+    }
+
+    /// The `F_GETFL` flags: the access mode and the status flags.
+    pub fn flags(&self) -> OpenFlags {
+        OpenFlags(self.flags.load(Ordering::Relaxed))
+    }
+
+    /// `F_SETFL`: changes only the status flags Linux lets it change.
+    pub fn set_status_flags(&self, flags: OpenFlags) {
+        let _ = self
+            .flags
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                Some(old & !SETFL_MASK | flags.0 & SETFL_MASK)
+            });
+    }
+
+    pub fn nonblocking(&self) -> bool {
+        self.flags().contains(OpenFlags::O_NONBLOCK)
+    }
+
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
+        match &self.io {
+            Io::Path => Err(Errno::EBADF),
+            Io::Inode(access) | Io::Ops(access, _) if !access.readable() => Err(Errno::EBADF),
+            Io::Inode(_) => {
+                let inode = self.data_inode()?;
+                let mut offset = self.offset.lock();
+                let read = inode.read_at(*offset, buf)?;
+                *offset += read as u64;
+                Ok(read)
+            }
+            Io::Ops(_, ops) => ops.read(self, buf),
+        }
+    }
+
+    pub fn write(&self, buf: &[u8]) -> Result<usize> {
+        match &self.io {
+            Io::Path => Err(Errno::EBADF),
+            Io::Inode(access) | Io::Ops(access, _) if !access.writable() => Err(Errno::EBADF),
+            Io::Inode(_) => {
+                let inode = self.data_inode()?;
+                let mut offset = self.offset.lock();
+                let at = if self.flags().contains(OpenFlags::O_APPEND) {
+                    WriteAt::End
+                } else {
+                    WriteAt::Offset(*offset)
+                };
+                let (written, end) = inode.write_at(at, buf)?;
+                *offset = end;
+                Ok(written)
+            }
+            Io::Ops(_, ops) => ops.write(self, buf),
+        }
+    }
+
+    /// `pread64`: reads at `offset` without moving the file offset.
+    pub fn pread(&self, buf: &mut [u8], offset: i64) -> Result<usize> {
+        let inode = self.positional(offset, |access| access.readable())?;
+        inode.read_at(offset as u64, buf)
+    }
+
+    /// `pwrite64`: writes at `offset`, or at the end with `O_APPEND` as
+    /// Linux does, without moving the file offset.
+    pub fn pwrite(&self, buf: &[u8], offset: i64) -> Result<usize> {
+        let inode = self.positional(offset, |access| access.writable())?;
+        let at = if self.flags().contains(OpenFlags::O_APPEND) {
+            WriteAt::End
+        } else {
+            WriteAt::Offset(offset as u64)
+        };
+        Ok(inode.write_at(at, buf)?.0)
+    }
+
+    fn positional(&self, offset: i64, allowed: fn(AccessMode) -> bool) -> Result<&Arc<dyn Inode>> {
+        match &self.io {
+            Io::Path => Err(Errno::EBADF),
+            Io::Inode(access) | Io::Ops(access, _) if !allowed(*access) => Err(Errno::EBADF),
+            Io::Ops(..) => Err(Errno::ESPIPE),
+            Io::Inode(_) if offset < 0 => Err(Errno::EINVAL),
+            Io::Inode(_) => self.data_inode(),
+        }
+    }
+
+    /// The inode of a regular file opened for data.
+    fn data_inode(&self) -> Result<&Arc<dyn Inode>> {
+        let inode = self.inode_of_path()?;
+        if inode.metadata().is_dir() {
+            return Err(Errno::EISDIR);
+        }
+        Ok(inode)
+    }
+
+    fn inode_of_path(&self) -> Result<&Arc<dyn Inode>> {
+        self.path.as_ref().map(Path::inode).ok_or(Errno::EBADF)
+    }
+
+    /// `lseek`. Directories accept the offsets `getdents64` reported.
+    pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
+        match &self.io {
+            Io::Path => return Err(Errno::EBADF),
+            Io::Ops(..) => return Err(Errno::ESPIPE),
+            Io::Inode(_) => {}
+        }
+        let size = self.inode_of_path()?.metadata().size as i64;
+        let mut position = self.offset.lock();
+        let new = match whence {
+            Whence::Set => Some(offset),
+            Whence::Cur => (*position as i64).checked_add(offset),
+            Whence::End => size.checked_add(offset),
+            Whence::Data if offset < 0 => None,
+            Whence::Data if offset >= size => return Err(Errno::ENXIO),
+            Whence::Data => Some(offset),
+            Whence::Hole if offset < 0 => None,
+            Whence::Hole if offset >= size => return Err(Errno::ENXIO),
+            Whence::Hole => Some(size),
+        };
+        let new = new
+            .and_then(|new| u64::try_from(new).ok())
+            .ok_or(Errno::EINVAL)?;
+        *position = new;
+        Ok(new)
+    }
+
+    /// `getdents64`: fills `buf` with `linux_dirent64` records, `.` and `..`
+    /// first, and returns the bytes written, 0 at the end.
+    pub fn getdents64(&self, buf: &mut [u8]) -> Result<usize> {
+        if let Io::Path = self.io {
+            return Err(Errno::EBADF);
+        }
+        let path = self.path.as_ref().ok_or(Errno::ENOTDIR)?;
+        let meta = path.metadata();
+        if !meta.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        let mut position = self.offset.lock();
+        let mut out = DirentWriter {
+            buf,
+            written: 0,
+            position: *position,
+            full: false,
+        };
+        // Offsets 0 and 1 are `.` and `..`; offset `n + 2` is cookie `n`.
+        if out.position == 0 {
+            out.push(meta.ino, FileType::Directory, b".", 1);
+        }
+        if out.position == 1 && !out.full {
+            let parent = path
+                .dentry
+                .parent()
+                .map_or(meta.ino, |parent| parent.inode().metadata().ino);
+            out.push(parent, FileType::Directory, b"..", 2);
+        }
+        if !out.full {
+            path.inode().readdir(out.position - 2, &mut |entry| {
+                out.push(entry.ino, entry.file_type, entry.name, entry.next + 2)
+            })?;
+        }
+        if out.written == 0 && out.full {
+            return Err(Errno::EINVAL);
+        }
+        *position = out.position;
+        Ok(out.written)
+    }
+
+    /// `ftruncate`: only for a regular file open for writing.
+    pub fn truncate(&self, size: i64) -> Result<()> {
+        match &self.io {
+            Io::Path => Err(Errno::EBADF),
+            Io::Inode(access) if access.writable() => {
+                let inode = self.inode_of_path()?;
+                if inode.metadata().file_type != FileType::Regular {
+                    return Err(Errno::EINVAL);
+                }
+                path::truncate(inode, size)
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    pub fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64> {
+        match &self.io {
+            Io::Path => Err(Errno::EBADF),
+            Io::Inode(_) => Err(Errno::ENOTTY),
+            Io::Ops(_, ops) => ops.ioctl(self, cmd, arg),
+        }
+    }
+
+    pub fn poll(&self) -> PollEvents {
+        match &self.io {
+            Io::Path => PollEvents::NVAL,
+            Io::Inode(_) => {
+                PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
+            }
+            Io::Ops(_, ops) => ops.poll(self),
+        }
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if let Io::Ops(_, ops) = &self.io {
+            ops.release(self);
+        }
+    }
+}
+
+struct DirentWriter<'a> {
+    buf: &'a mut [u8],
+    written: usize,
+    /// The offset that resumes after the last record written.
+    position: u64,
+    full: bool,
+}
+
+impl DirentWriter<'_> {
+    fn push(&mut self, ino: u64, file_type: FileType, name: &[u8], next: u64) -> bool {
+        let len = Dirent64::record_len(name.len());
+        let Some(record) = self.buf.get_mut(self.written..self.written + len) else {
+            self.full = true;
+            return false;
+        };
+        let head = Dirent64 {
+            d_ino: ino,
+            d_off: next as i64,
+            d_reclen: len as u16,
+            d_type: file_type.dirent_type(),
+        };
+        record.fill(0);
+        record[..Dirent64::NAME_OFFSET].copy_from_slice(head.as_bytes());
+        record[Dirent64::NAME_OFFSET..][..name.len()].copy_from_slice(name);
+        self.written += len;
+        self.position = next;
+        true
+    }
+}

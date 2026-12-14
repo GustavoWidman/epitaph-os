@@ -1,0 +1,191 @@
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use abi::OpenFlags;
+use spin::Mutex;
+
+use crate::{Errno, OpenFile, Result};
+
+/// The `RLIMIT_NOFILE` soft limit a new table starts with.
+pub const DEFAULT_NOFILE: u32 = 1024;
+
+/// A file descriptor table. The kernel holds one in an `Arc` and shares it
+/// per `CLONE_FILES`.
+///
+/// Every method that removes a file drops it after releasing the table
+/// lock, so a [`crate::FileOps::release`] may use the table.
+pub struct FdTable {
+    inner: Mutex<Table>,
+}
+
+struct Table {
+    slots: Vec<Option<Slot>>,
+    /// Descriptors must stay below this: the `RLIMIT_NOFILE` soft limit.
+    limit: u32,
+}
+
+#[derive(Clone)]
+struct Slot {
+    file: Arc<OpenFile>,
+    cloexec: bool,
+}
+
+impl Table {
+    fn slot(&self, fd: i32) -> Result<&Slot> {
+        usize::try_from(fd)
+            .ok()
+            .and_then(|fd| self.slots.get(fd)?.as_ref())
+            .ok_or(Errno::EBADF)
+    }
+
+    fn lowest_free(&self, min: usize) -> Result<usize> {
+        let fd = (min..self.slots.len())
+            .find(|&fd| self.slots[fd].is_none())
+            .unwrap_or(self.slots.len().max(min));
+        if fd >= self.limit as usize {
+            return Err(Errno::EMFILE);
+        }
+        Ok(fd)
+    }
+
+    /// Puts `slot` at `fd` and returns what was there.
+    fn put(&mut self, fd: usize, slot: Slot) -> Option<Slot> {
+        if fd >= self.slots.len() {
+            self.slots.resize(fd + 1, None);
+        }
+        self.slots[fd].replace(slot)
+    }
+}
+
+impl FdTable {
+    pub fn new(limit: u32) -> FdTable {
+        FdTable {
+            inner: Mutex::new(Table {
+                slots: Vec::new(),
+                limit,
+            }),
+        }
+    }
+
+    /// An unshared copy for `fork` without `CLONE_FILES`. Both tables
+    /// share the open file descriptions.
+    pub fn fork(&self) -> FdTable {
+        let table = self.inner.lock();
+        FdTable {
+            inner: Mutex::new(Table {
+                slots: table.slots.clone(),
+                limit: table.limit,
+            }),
+        }
+    }
+
+    pub fn get(&self, fd: i32) -> Result<Arc<OpenFile>> {
+        Ok(self.inner.lock().slot(fd)?.file.clone())
+    }
+
+    /// Installs `file` at the lowest free descriptor.
+    pub fn insert(&self, file: Arc<OpenFile>, cloexec: bool) -> Result<i32> {
+        let mut table = self.inner.lock();
+        let fd = table.lowest_free(0)?;
+        table.put(fd, Slot { file, cloexec });
+        Ok(fd as i32)
+    }
+
+    pub fn close(&self, fd: i32) -> Result<()> {
+        let removed = {
+            let mut table = self.inner.lock();
+            table.slot(fd)?;
+            table.slots[fd as usize].take()
+        };
+        drop(removed);
+        Ok(())
+    }
+
+    pub fn dup(&self, fd: i32) -> Result<i32> {
+        self.dup_min(fd, 0, false)
+    }
+
+    /// `F_DUPFD` and `F_DUPFD_CLOEXEC`: the lowest free descriptor at or
+    /// above `min`.
+    pub fn dup_min(&self, fd: i32, min: i32, cloexec: bool) -> Result<i32> {
+        let mut table = self.inner.lock();
+        let file = table.slot(fd)?.file.clone();
+        let min = u32::try_from(min)
+            .ok()
+            .filter(|&min| min < table.limit)
+            .ok_or(Errno::EINVAL)?;
+        let new = table.lowest_free(min as usize)?;
+        table.put(new, Slot { file, cloexec });
+        Ok(new as i32)
+    }
+
+    /// `dup2`: returns `new` untouched when it equals a valid `old`.
+    pub fn dup2(&self, old: i32, new: i32) -> Result<i32> {
+        if old == new {
+            self.inner.lock().slot(old)?;
+            return Ok(new);
+        }
+        self.replace(old, new, false)
+    }
+
+    /// `dup3`: `EINVAL` when the descriptors are equal or `flags` holds
+    /// anything but `O_CLOEXEC`.
+    pub fn dup3(&self, old: i32, new: i32, flags: OpenFlags) -> Result<i32> {
+        if old == new || flags.0 & !OpenFlags::O_CLOEXEC.0 != 0 {
+            return Err(Errno::EINVAL);
+        }
+        self.replace(old, new, flags.contains(OpenFlags::O_CLOEXEC))
+    }
+
+    fn replace(&self, old: i32, new: i32, cloexec: bool) -> Result<i32> {
+        let replaced = {
+            let mut table = self.inner.lock();
+            let file = table.slot(old)?.file.clone();
+            let new_index = u32::try_from(new)
+                .ok()
+                .filter(|&new| new < table.limit)
+                .ok_or(Errno::EBADF)?;
+            table.put(new_index as usize, Slot { file, cloexec })
+        };
+        drop(replaced);
+        Ok(new)
+    }
+
+    /// `F_GETFD`.
+    pub fn cloexec(&self, fd: i32) -> Result<bool> {
+        Ok(self.inner.lock().slot(fd)?.cloexec)
+    }
+
+    /// `F_SETFD`.
+    pub fn set_cloexec(&self, fd: i32, cloexec: bool) -> Result<()> {
+        let mut table = self.inner.lock();
+        table.slot(fd)?;
+        if let Some(slot) = &mut table.slots[fd as usize] {
+            slot.cloexec = cloexec;
+        }
+        Ok(())
+    }
+
+    /// Closes every close-on-exec descriptor, for `execve`.
+    pub fn close_on_exec(&self) {
+        let closed: Vec<Slot> = {
+            let mut table = self.inner.lock();
+            table
+                .slots
+                .iter_mut()
+                .filter(|slot| slot.as_ref().is_some_and(|slot| slot.cloexec))
+                .filter_map(Option::take)
+                .collect()
+        };
+        drop(closed);
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.inner.lock().limit
+    }
+
+    /// Sets the `RLIMIT_NOFILE` soft limit. Open descriptors above it stay.
+    pub fn set_limit(&self, limit: u32) {
+        self.inner.lock().limit = limit;
+    }
+}
