@@ -169,6 +169,64 @@ impl Cache {
         result
     }
 
+    /// Writes each `(offset, bytes)` of `writes`, whole pages or parts of
+    /// one that start and end on sector boundaries, in one batch, and
+    /// returns once the disk has them all. A page the cache holds takes
+    /// the new bytes and is written from; any other is written from a page
+    /// of its own and stays out of the cache, so a journal written once
+    /// and never read costs no cache.
+    pub fn write_many(&self, device: &BlockDevice, writes: &[(u64, &[u8])]) -> Result<(), Errno> {
+        if device.read_only() {
+            return Err(Errno::EROFS);
+        }
+        let mut batch = Batch::new(device);
+        let mut pages = Vec::with_capacity(writes.len());
+        for &(offset, data) in writes {
+            let (index, within) = (offset / PAGE, (offset % PAGE) as usize);
+            if within + data.len() > PAGE_SIZE
+                || !offset.is_multiple_of(SECTOR_SIZE)
+                || !(data.len() as u64).is_multiple_of(SECTOR_SIZE)
+                || offset + data.len() as u64 > device.bytes()
+            {
+                return Err(Errno::EINVAL);
+            }
+            let page = match self.shard(index).get(index) {
+                Lookup::Ready(page) => page,
+                Lookup::Loading(page, done) => self.shard(index).wait(index, page, &done)?,
+                Lookup::Absent => Arc::new(Page::uninit()?),
+            };
+            // SAFETY: the range lies inside the page. Readers of a cached
+            // page see the old bytes or the new; the filesystem keeps its
+            // own readers out while it writes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    page.as_ptr().add(within),
+                    data.len(),
+                );
+            }
+            let segment = Segment {
+                phys: page_address(&page, within),
+                len: data.len() as u32,
+            };
+            batch.write(offset / SECTOR_SIZE, segment)?;
+            pages.push(page);
+        }
+        let result = batch.submit().wait();
+        drop(pages);
+        result
+    }
+
+    /// Sweeps the cache for pages to drop under memory pressure; see
+    /// [`Pages::reclaim`]. Returns how many it dropped.
+    pub fn reclaim(&self, scan: usize) -> usize {
+        let each = scan.div_ceil(SHARDS);
+        self.shards
+            .iter()
+            .map(|shard| shard.reclaim(each, &|_| false))
+            .sum()
+    }
+
     /// Drops the pages nobody else holds, as `BLKFLSBUF` and
     /// `drop_caches` do. Returns how many it dropped.
     pub fn drop_unused(&self) -> usize {
