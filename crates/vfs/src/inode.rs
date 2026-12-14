@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::ops::Range;
 
 use abi::Timespec;
 
@@ -210,10 +211,25 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EINVAL)
     }
 
-    /// The page that holds file bytes `index * PAGE_SIZE ..`, created zeroed
-    /// when `create` is set, or `None` for a hole. Fails with `ENODEV` for a
-    /// file whose data does not live in pages.
-    fn page(&self, _index: u64, _create: bool) -> Result<Option<Arc<Page>>> {
+    /// Hands `visit` the page that holds file bytes `index * PAGE_SIZE ..`,
+    /// or `None` for a hole, under the file's lock, so that no truncate
+    /// drops the page while `visit` holds it. `create` fills a hole with a
+    /// zeroed page first. Fails with `ENXIO` for a page wholly past the end
+    /// of the file, and with `ENODEV` for a file whose data does not live in
+    /// pages.
+    fn with_page(
+        &self,
+        _index: u64,
+        _create: bool,
+        _visit: &mut dyn FnMut(Option<&Page>),
+    ) -> Result<()> {
+        Err(Errno::ENODEV)
+    }
+
+    /// Hands `visit` every page the file holds in `range` of page indexes,
+    /// in order, under the file's lock. Holes and the range past the end of
+    /// the file yield nothing.
+    fn with_pages(&self, _range: Range<u64>, _visit: &mut dyn FnMut(u64, &Page)) -> Result<()> {
         Err(Errno::ENODEV)
     }
 

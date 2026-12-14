@@ -1,5 +1,4 @@
 use alloc::alloc::{alloc_zeroed, dealloc};
-use alloc::sync::Arc;
 use core::alloc::Layout;
 use core::ptr::NonNull;
 
@@ -15,10 +14,12 @@ const LAYOUT: Layout = match Layout::from_size_align(PAGE_SIZE, PAGE_SIZE) {
 /// One page of file data: `PAGE_SIZE` bytes, `PAGE_SIZE`-aligned, from the
 /// global allocator.
 ///
-/// In the kernel the heap hands out direct-map addresses, so [`Page::as_ptr`]
-/// is a physical page the kernel can map into user space. A mapping holds an
-/// `Arc<Page>`, which keeps the page alive after a truncate drops it from its
-/// file.
+/// In the kernel the heap hands out a whole frame for it, at its direct-map
+/// address, so [`Page::as_ptr`] names a frame the kernel can map into user
+/// space. The page is the file's reference to that frame: a mapping counts a
+/// reference of its own in the frame's `PageInfo`, and the heap frees the
+/// frame only when the last one goes, so a page a truncate drops lives on
+/// in the mappings that still hold it.
 pub struct Page {
     ptr: NonNull<u8>,
 }
@@ -31,10 +32,10 @@ unsafe impl Send for Page {}
 unsafe impl Sync for Page {}
 
 impl Page {
-    pub fn new() -> Result<Arc<Page>> {
+    pub fn new() -> Result<Page> {
         // SAFETY: the layout has a non-zero size.
         let ptr = NonNull::new(unsafe { alloc_zeroed(LAYOUT) }).ok_or(Errno::ENOMEM)?;
-        Ok(Arc::new(Page { ptr }))
+        Ok(Page { ptr })
     }
 
     /// The address of the first byte.
