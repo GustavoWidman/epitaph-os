@@ -40,6 +40,9 @@ pub(crate) struct Options {
     /// QEMU instances at once; the number of CPUs by default.
     #[arg(long)]
     jobs: Option<usize>,
+    /// Run only the boots whose machine has this many CPUs.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    cpus: Option<u32>,
     /// Boot optimized kernels, as for timing.
     #[arg(long)]
     release: bool,
@@ -77,12 +80,17 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     let user_tests = catalog::user_tests()?;
     let nix_tests = catalog::nix_tests()?;
     let expected_failures = ExpectedFailures::load()?;
-    let all = catalog::boots(&targets, &kernels, &scripts, &user_tests, &nix_tests);
+    let mut all = catalog::boots(&targets, &kernels, &scripts, &user_tests, &nix_tests);
+    all.retain(|boot| options.cpus.is_none_or(|cpus| boot.cpus == cpus));
     let boots = select(all, &options.filters);
     if boots.is_empty() {
         return Err(format!(
-            "no tests matched filters: {}",
-            options.filters.join(", ")
+            "no tests matched filters: {}{}",
+            options.filters.join(", "),
+            options
+                .cpus
+                .map(|cpus| format!(" with {cpus} CPUs"))
+                .unwrap_or_default()
         ));
     }
 
@@ -148,6 +156,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
                 let entry = Entry {
                     kernel: boot.kernel,
                     target: boot.target,
+                    cpus: boot.cpus,
                     raw,
                     outcome,
                     log: log.clone(),
@@ -159,8 +168,9 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         }
     });
 
-    entries
-        .sort_by(|a, b| (a.kernel, a.target, &a.raw.name).cmp(&(b.kernel, b.target, &b.raw.name)));
+    entries.sort_by(|a, b| {
+        (a.kernel, a.target, a.cpus, &a.raw.name).cmp(&(b.kernel, b.target, b.cpus, &b.raw.name))
+    });
     if let Some(path) = &options.json {
         report::write_json(&entries, path)?;
     }

@@ -1,7 +1,8 @@
 //! Results: the expected-failure list, one line per test, the summary, the
 //! kernel comparison and the JSON file.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,6 +76,7 @@ impl Outcome {
 pub(crate) struct Entry {
     pub(crate) kernel: Kernel,
     pub(crate) target: Target,
+    pub(crate) cpus: u32,
     pub(crate) raw: Raw,
     pub(crate) outcome: Outcome,
     pub(crate) log: PathBuf,
@@ -142,10 +144,11 @@ const NAME_WIDTH: usize = 36;
 
 pub(crate) fn line(entry: &Entry) -> String {
     let mut line = format!(
-        "{:<6} {:<7} {:<7} {:<NAME_WIDTH$} {:>8}",
+        "{:<6} {:<7} {:<7} {:<5} {:<NAME_WIDTH$} {:>8}",
         entry.outcome.as_str(),
         entry.kernel.as_str(),
         entry.target.as_str(),
+        smp(entry.cpus),
         entry.raw.name,
         entry
             .raw
@@ -191,35 +194,52 @@ pub(crate) fn summary(entries: &[Entry], elapsed: Duration, boots: usize) -> Str
     out
 }
 
-/// The tests that ran on more than one kernel, each kernel in a column.
+/// `smp4` for a machine with four CPUs.
+fn smp(cpus: u32) -> String {
+    format!("smp{cpus}")
+}
+
+/// The tests that ran on more than one kernel, each kernel and CPU count in
+/// a column.
 fn comparison(entries: &[Entry]) -> String {
-    let mut rows: BTreeMap<(&str, Target), BTreeMap<Kernel, Outcome>> = BTreeMap::new();
+    type Column = (Kernel, Reverse<u32>);
+    let mut columns: BTreeSet<Column> = BTreeSet::new();
+    let mut rows: BTreeMap<(&str, Target), BTreeMap<Column, Outcome>> = BTreeMap::new();
     for entry in entries {
+        let column = (entry.kernel, Reverse(entry.cpus));
+        columns.insert(column);
         rows.entry((&entry.raw.name, entry.target))
             .or_default()
-            .insert(entry.kernel, entry.outcome);
+            .insert(column, entry.outcome);
     }
-    rows.retain(|_, kernels| kernels.len() > 1);
+    rows.retain(|_, cells| {
+        let mut kernels = cells.keys().map(|(kernel, _)| kernel);
+        let first = kernels.next();
+        kernels.any(|kernel| Some(kernel) != first)
+    });
     if rows.is_empty() {
         return String::new();
     }
-    let mut out = format!(
-        "\n{:<NAME_WIDTH$} {:<7}  {:<6} {:<6}\n",
-        "linux vs epitaph", "arch", "linux", "epitaph"
-    );
-    for ((name, target), kernels) in rows {
-        let cell = |kernel| {
-            kernels
-                .get(&kernel)
-                .map_or("-", |outcome: &Outcome| outcome.as_str())
-        };
-        let _ = writeln!(
-            out,
-            "{name:<NAME_WIDTH$} {:<7}  {:<6} {:<6}",
-            target.as_str(),
-            cell(Kernel::Linux),
-            cell(Kernel::Epitaph),
-        );
+    let label = |(kernel, Reverse(cpus)): &Column| format!("{} {}", kernel.as_str(), smp(*cpus));
+    let row = |name: &str, target: &str, cells: Vec<String>| {
+        let mut row = format!("{name:<NAME_WIDTH$} {target:<7}");
+        for cell in cells {
+            let _ = write!(row, "  {cell:<12}");
+        }
+        format!("{}\n", row.trim_end())
+    };
+    let mut out = String::from("\n");
+    out.push_str(&row(
+        "linux vs epitaph",
+        "arch",
+        columns.iter().map(label).collect(),
+    ));
+    for ((name, target), cells) in rows {
+        let cells = columns
+            .iter()
+            .map(|column| cells.get(column).map_or("-", |o| o.as_str()).to_string())
+            .collect();
+        out.push_str(&row(name, target.as_str(), cells));
     }
     out
 }
@@ -238,9 +258,10 @@ pub(crate) fn write_json(entries: &[Entry], path: &Path) -> Result<(), String> {
             .map_or("null".to_string(), json_string);
         let _ = write!(
             out,
-            "  {{\"kernel\": {}, \"arch\": {}, \"name\": {}, \"outcome\": {}, \"duration_ms\": {duration}, \"reason\": {reason}, \"log\": {}}}",
+            "  {{\"kernel\": {}, \"arch\": {}, \"cpus\": {}, \"name\": {}, \"outcome\": {}, \"duration_ms\": {duration}, \"reason\": {reason}, \"log\": {}}}",
             json_string(entry.kernel.as_str()),
             json_string(entry.target.as_str()),
+            entry.cpus,
             json_string(&entry.raw.name),
             json_string(&entry.outcome.as_str().to_lowercase()),
             json_string(&relative(&entry.log)),
@@ -310,5 +331,40 @@ mod tests {
         assert!(outcome(Kernel::Epitaph, Status::Fail) == Outcome::XFail);
         assert!(outcome(Kernel::Epitaph, Status::Pass) == Outcome::XPass);
         assert!(outcome(Kernel::Linux, Status::Fail) == Outcome::Fail);
+    }
+
+    #[test]
+    fn the_comparison_has_a_column_per_kernel_and_cpu_count() {
+        let entry = |kernel, cpus, name: &str, outcome| Entry {
+            kernel,
+            target: Target::X86_64,
+            cpus,
+            raw: Raw::pass(name.into(), Duration::ZERO),
+            outcome,
+            log: PathBuf::new(),
+            tail: None,
+        };
+        let table = comparison(&[
+            entry(Kernel::Linux, 4, "user::a", Outcome::Pass),
+            entry(Kernel::Epitaph, 4, "user::a", Outcome::XFail),
+            entry(Kernel::Epitaph, 1, "user::a", Outcome::Pass),
+            entry(Kernel::Epitaph, 4, "ktest::b", Outcome::Pass),
+            entry(Kernel::Epitaph, 1, "ktest::b", Outcome::Pass),
+        ]);
+        let lines: Vec<Vec<&str>> = table
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                vec![
+                    "linux", "vs", "epitaph", "arch", "linux", "smp4", "epitaph", "smp4",
+                    "epitaph", "smp1"
+                ],
+                vec!["user::a", "x86_64", "pass", "xfail", "pass"],
+            ]
+        );
     }
 }

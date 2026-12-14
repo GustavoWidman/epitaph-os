@@ -53,6 +53,7 @@ pub(crate) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             &image_path(boot.target, boot.kind),
             &kernel_path(boot.target, boot.kind),
             work_dir,
+            boot.cpus,
         ),
         BootKind::Image(_) => {
             return match Session::start(boot, work_dir) {
@@ -95,12 +96,13 @@ impl Session {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
                 let disk = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
-                qemu_command(boot.target, &vars, &disk, image.memory())?
+                qemu_command(boot.target, &vars, &disk, image.memory(), boot.cpus)?
             }
             Kernel::Linux => linux_command(
                 boot.target,
                 &initramfs_path(boot.target, boot.kind),
                 image.memory(),
+                boot.cpus,
             )?,
         };
         command

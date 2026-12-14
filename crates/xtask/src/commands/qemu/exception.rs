@@ -25,8 +25,9 @@ pub(crate) fn run_exception_test(
     image: &Path,
     kernel: &Path,
     work_dir: &Path,
+    cpus: u32,
 ) -> (Result<(), String>, String) {
-    let case = ExceptionCase { target, kind };
+    let case = ExceptionCase { target, kind, cpus };
     let mut output = String::new();
     let result = (|| {
         let firmware_vars = prepare_firmware_vars(target, work_dir)?;
@@ -43,6 +44,7 @@ pub(crate) fn run_exception_test(
 struct ExceptionCase {
     target: Target,
     kind: ExceptionKind,
+    cpus: u32,
 }
 
 impl ExceptionCase {
@@ -97,7 +99,13 @@ fn test_qemu_gdbstub_exception(
     output: &mut String,
 ) -> Result<(), String> {
     let gdbstub_addr = reserve_local_addr()?;
-    let mut command = qemu_command(case.target, firmware_vars, runtime_image, DEFAULT_MEMORY)?;
+    let mut command = qemu_command(
+        case.target,
+        firmware_vars,
+        runtime_image,
+        DEFAULT_MEMORY,
+        case.cpus,
+    )?;
     command.args([
         "-display",
         "none",

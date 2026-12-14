@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use super::expect::{self, Script};
-use crate::commands::DEFAULT_MEMORY;
+use crate::commands::{DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::platform::{ExceptionKind, Target};
 use crate::utils::workspace_root;
 
@@ -77,6 +77,15 @@ impl Image {
         self != Self::Ktest || kernel == Kernel::Epitaph
     }
 
+    /// The CPU counts it boots with on `kernel`. Epitaph also boots its
+    /// tests on one CPU, to keep the uniprocessor path tested.
+    fn cpu_counts(self, kernel: Kernel) -> &'static [u32] {
+        match (self, kernel) {
+            (Self::Ktest | Self::User, Kernel::Epitaph) => &[DEFAULT_CPUS, 1],
+            _ => &[DEFAULT_CPUS],
+        }
+    }
+
     /// The memory of its machine, as QEMU's `-m` takes it. The nix image
     /// holds its store twice while booting: once as the archive and once
     /// unpacked.
@@ -98,6 +107,8 @@ pub(crate) enum BootKind {
 pub(crate) struct Boot<'a> {
     pub(crate) kernel: Kernel,
     pub(crate) target: Target,
+    /// The machine's CPUs, as QEMU's `-smp` takes it.
+    pub(crate) cpus: u32,
     pub(crate) kind: BootKind,
     /// The console scripts that drive it, in name order.
     pub(crate) scripts: Vec<&'a Script>,
@@ -116,9 +127,10 @@ impl Boot<'_> {
 
     pub(crate) fn id(&self) -> String {
         format!(
-            "{}-{}-{}",
+            "{}-{}-smp{}-{}",
             self.kernel.as_str(),
             self.target.as_str(),
+            self.cpus,
             self.name().replace("::", "-")
         )
     }
@@ -222,25 +234,27 @@ pub(crate) fn boots<'a>(
                     Image::Nix => nix_tests,
                     _ => &[],
                 };
-                let expected = tests
+                let expected: Vec<String> = tests
                     .iter()
                     .map(|test| format!("{}::{}", image.as_str(), test.name()))
                     .collect();
                 if image.suite().is_none() && scripts.is_empty() {
                     continue;
                 }
-                boots.push(Boot {
+                boots.extend(image.cpu_counts(kernel).iter().map(|&cpus| Boot {
                     kernel,
                     target,
+                    cpus,
                     kind: BootKind::Image(image),
-                    scripts,
-                    expected,
-                });
+                    scripts: scripts.clone(),
+                    expected: expected.clone(),
+                }));
             }
             if kernel == Kernel::Epitaph {
                 boots.extend(ExceptionKind::ALL.into_iter().map(|kind| Boot {
                     kernel,
                     target,
+                    cpus: DEFAULT_CPUS,
                     kind: BootKind::Exception(kind),
                     scripts: Vec::new(),
                     expected: Vec::new(),
