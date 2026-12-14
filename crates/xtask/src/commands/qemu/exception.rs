@@ -94,8 +94,8 @@ impl ExceptionCase {
 
     fn expected_fault_address(self) -> Option<u64> {
         match (self.kind, self.target) {
-            (ExceptionKind::PageFault, Target::X86_64) => Some(0xffff_8000_0000_0000),
-            (ExceptionKind::PageFault, Target::Aarch64) => Some(0),
+            (ExceptionKind::PageFault, Target::X86_64) => Some(0x10_0000),
+            (ExceptionKind::PageFault, Target::Aarch64) => Some(0x4000_0000),
             _ => None,
         }
     }
@@ -111,7 +111,7 @@ impl ExceptionCase {
                 " aarch64_esr_el1=0x00000000f2000000 aarch64_ec=0x3c aarch64_iss=0x0000000"
             }
             (ExceptionKind::PageFault, Target::Aarch64) => {
-                " aarch64_esr_el1=0x0000000096000007 aarch64_ec=0x25 aarch64_iss=0x0000007"
+                " aarch64_esr_el1=0x0000000096000004 aarch64_ec=0x25 aarch64_iss=0x0000004"
             }
             (ExceptionKind::UndefinedInstruction, Target::Aarch64) => {
                 " aarch64_esr_el1=0x0000000002000000 aarch64_ec=0x00 aarch64_iss=0x0000000"
