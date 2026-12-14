@@ -26,14 +26,15 @@ const GRACE: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(20);
 const TAIL_LINES: usize = 15;
 
-/// Console lines after which the boot cannot go on.
+/// Console lines after which the boot cannot go on. A user process the
+/// kernel kills is not one: tests kill their own children on purpose, and
+/// PID 1 dying prints `Epitaph init exited`.
 const FATAL: &[(Kernel, &str)] = &[
     (Kernel::Epitaph, "Epitaph panic:"),
     (Kernel::Epitaph, "Epitaph boot failed:"),
     (Kernel::Epitaph, "Epitaph exception kind="),
     (Kernel::Epitaph, "Epitaph init failed:"),
     (Kernel::Epitaph, "Epitaph init exited"),
-    (Kernel::Epitaph, "Epitaph process killed"),
     (Kernel::Linux, "Kernel panic - not syncing"),
 ];
 
