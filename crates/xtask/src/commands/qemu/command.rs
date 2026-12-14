@@ -11,17 +11,21 @@ use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, req
 /// more.
 pub(crate) const DEFAULT_MEMORY: &str = "512M";
 
+/// The CPUs of a machine, as QEMU's `-smp` takes it, unless a boot asks for
+/// another count.
+pub(crate) const DEFAULT_CPUS: u32 = 4;
+
 /// The x86_64 CPU of both kernels' machines. RDRAND lets Linux seed its
 /// random pool at boot; without it, getrandom blocks for seconds after boot.
 const X86_64_CPU: &str = "qemu64,+rdrand";
 
-pub(super) fn run_qemu(target: Target) -> Result<(), String> {
+pub(super) fn run_qemu(target: Target, cpus: u32) -> Result<(), String> {
     let image_path = target.image_path();
     ensure_image_exists(&image_path, target)?;
 
     let firmware_vars = prepare_firmware_vars(target, &build_dir(target))?;
     let runtime_image = prepare_runtime_image(&build_dir(target), &image_path)?;
-    let status = qemu_command(target, &firmware_vars, &runtime_image, DEFAULT_MEMORY)?
+    let status = qemu_command(target, &firmware_vars, &runtime_image, DEFAULT_MEMORY, cpus)?
         .status()
         .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;
 
@@ -73,14 +77,15 @@ pub(crate) fn prepare_firmware_vars(target: Target, dir: &Path) -> Result<PathBu
 }
 
 /// QEMU booting `image_path` through the firmware, with `memory` as `-m`
-/// takes it.
+/// takes it and `cpus` CPUs.
 pub(crate) fn qemu_command(
     target: Target,
     firmware_vars: &Path,
     image_path: &Path,
     memory: &str,
+    cpus: u32,
 ) -> Result<Command, String> {
-    match target {
+    let mut command = match target {
         Target::X86_64 => {
             let mut command = Command::new("qemu-system-x86_64");
             let firmware_code = required_env(target.firmware_code_env())?;
@@ -108,7 +113,7 @@ pub(crate) fn qemu_command(
                 "-device",
                 "virtio-blk-pci,drive=esp,bootindex=0",
             ]);
-            Ok(command)
+            command
         }
         Target::Aarch64 => {
             let mut command = Command::new("qemu-system-aarch64");
@@ -137,9 +142,22 @@ pub(crate) fn qemu_command(
                 "-device",
                 "virtio-blk-device,drive=esp,bootindex=0",
             ]);
-            Ok(command)
+            command
         }
-    }
+    };
+    command.args(cpu_args(cpus));
+    Ok(command)
+}
+
+/// `cpus` vCPUs, each on its own host thread, so that guest threads on
+/// different CPUs run in parallel.
+fn cpu_args(cpus: u32) -> [String; 4] {
+    [
+        "-smp".into(),
+        cpus.to_string(),
+        "-accel".into(),
+        "tcg,thread=multi".into(),
+    ]
 }
 
 /// Every test timeout is multiplied by `EPITAPH_TIMEOUT_SCALE`, for hosts
@@ -153,12 +171,13 @@ pub(crate) fn scaled(duration: Duration) -> Duration {
     duration.mul_f64(scale)
 }
 
-/// QEMU booting Linux directly, with `initramfs` as its root and `memory` as
-/// `-m` takes it.
+/// QEMU booting Linux directly, with `initramfs` as its root, `memory` as
+/// `-m` takes it and `cpus` CPUs.
 pub(crate) fn linux_command(
     target: Target,
     initramfs: &Path,
     memory: &str,
+    cpus: u32,
 ) -> Result<Command, String> {
     let kernel = required_env(target.linux_kernel_env())?;
     let (mut command, console) = match target {
@@ -186,6 +205,7 @@ pub(crate) fn linux_command(
         // A panic reboots at once, which `-no-reboot` turns into an exit.
         &format!("console={console} panic=-1 quiet"),
     ]);
+    command.args(cpu_args(cpus));
     Ok(command)
 }
 

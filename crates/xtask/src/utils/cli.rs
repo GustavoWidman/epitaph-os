@@ -24,7 +24,7 @@ impl Cli {
                 destination,
                 force,
             } => commands::flash(target, &destination, force),
-            CommandLine::Run { target } => commands::run_qemu(target),
+            CommandLine::Run { target, smp } => commands::run_qemu(target, smp),
             CommandLine::Test(options) => test::run(options),
             CommandLine::GenAbi => gen_abi::gen_abi(),
         }
@@ -47,7 +47,12 @@ enum CommandLine {
         force: bool,
     },
     #[command(about = "Run a bootable disk image in QEMU")]
-    Run { target: Target },
+    Run {
+        target: Target,
+        /// CPUs of the machine.
+        #[arg(long, default_value_t = commands::DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..))]
+        smp: u32,
+    },
     #[command(about = "Run the QEMU test suites on Epitaph and Linux")]
     Test(test::Options),
     #[command(
