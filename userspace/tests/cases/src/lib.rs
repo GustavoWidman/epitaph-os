@@ -302,3 +302,155 @@ pub mod ev {
         unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) }
     }
 }
+
+/// CPU affinity, the CPU a thread runs on, and the compute work the
+/// multiprocessor tests and benchmarks time.
+pub mod cpu {
+    use std::ffi::c_int;
+    use std::hint::black_box;
+    use std::io;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::fail;
+
+    /// musl's `cpu_set_t`: 1024 CPUs.
+    pub type Mask = [u64; 16];
+
+    extern "C" {
+        fn sched_getaffinity(pid: c_int, size: usize, mask: *mut Mask) -> c_int;
+        fn sched_setaffinity(pid: c_int, size: usize, mask: *const Mask) -> c_int;
+        fn sched_getcpu() -> c_int;
+    }
+
+    /// The exit status that makes the runner report a skip.
+    const SKIP: i32 = 77;
+
+    /// The calling thread's affinity mask.
+    pub fn affinity() -> io::Result<Mask> {
+        let mut mask = [0; 16];
+        // SAFETY: `mask` is a valid out pointer of the size passed.
+        if unsafe { sched_getaffinity(0, size_of::<Mask>(), &mut mask) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(mask)
+    }
+
+    /// Sets the calling thread's affinity mask.
+    pub fn set_affinity(mask: &Mask) -> io::Result<()> {
+        // SAFETY: `mask` is valid for the size passed.
+        if unsafe { sched_setaffinity(0, size_of::<Mask>(), mask) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The mask that holds `cpus`.
+    pub fn mask_of(cpus: &[usize]) -> Mask {
+        let mut mask = [0; 16];
+        for &cpu in cpus {
+            mask[cpu / 64] |= 1 << (cpu % 64);
+        }
+        mask
+    }
+
+    /// The CPUs in `mask`, in order.
+    pub fn cpus_in(mask: &Mask) -> Vec<usize> {
+        (0..mask.len() * 64)
+            .filter(|cpu| mask[cpu / 64] & (1 << (cpu % 64)) != 0)
+            .collect()
+    }
+
+    /// The CPUs this thread may run on; fails the test if the kernel cannot
+    /// say.
+    pub fn usable() -> Vec<usize> {
+        let mask =
+            affinity().unwrap_or_else(|err| fail(format!("sched_getaffinity failed: {err}")));
+        cpus_in(&mask)
+    }
+
+    /// Keeps the calling thread on `cpu`; fails the test if it cannot.
+    pub fn pin(cpu: usize) {
+        if let Err(err) = set_affinity(&mask_of(&[cpu])) {
+            fail(format!("sched_setaffinity to CPU {cpu} failed: {err}"));
+        }
+    }
+
+    /// The CPU the calling thread runs on; fails the test if the kernel
+    /// cannot say.
+    pub fn current() -> usize {
+        // SAFETY: plain libc call.
+        let cpu = unsafe { sched_getcpu() };
+        if cpu < 0 {
+            fail(format!(
+                "sched_getcpu failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        cpu as usize
+    }
+
+    /// Ends the test as skipped unless `usable()` holds at least `needed`
+    /// CPUs, and returns them.
+    pub fn need(needed: usize) -> Vec<usize> {
+        let cpus = usable();
+        if cpus.len() < needed {
+            eprintln!("needs {needed} CPUs, has {}", cpus.len());
+            std::process::exit(SKIP);
+        }
+        cpus
+    }
+
+    /// `iterations` rounds of xorshift: work that touches no memory and
+    /// makes no system call.
+    pub fn spin(iterations: u64) -> u64 {
+        let mut x = black_box(0x9e37_79b9_7f4a_7c15u64);
+        for _ in 0..iterations {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+        }
+        black_box(x)
+    }
+
+    /// Iterations of `spin` that take at least `target` on one thread.
+    pub fn calibrate(target: Duration) -> u64 {
+        let mut iterations = 1 << 16;
+        loop {
+            let start = Instant::now();
+            spin(iterations);
+            if start.elapsed() >= target {
+                return iterations;
+            }
+            iterations *= 2;
+        }
+    }
+
+    /// The wall time of `threads` threads that each run `spin(iterations)`,
+    /// each kept on the CPUs of `mask`, from the moment all of them are
+    /// ready until the last one ends.
+    pub fn timed_spin(threads: usize, mask: Mask, iterations: u64) -> Duration {
+        let ready = Arc::new(Barrier::new(threads + 1));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let ready = Arc::clone(&ready);
+                thread::spawn(move || {
+                    if let Err(err) = set_affinity(&mask) {
+                        fail(format!("sched_setaffinity failed: {err}"));
+                    }
+                    ready.wait();
+                    spin(iterations)
+                })
+            })
+            .collect();
+        ready.wait();
+        let start = Instant::now();
+        for handle in handles {
+            handle
+                .join()
+                .unwrap_or_else(|_| fail("a spinning thread panicked"));
+        }
+        start.elapsed()
+    }
+}
