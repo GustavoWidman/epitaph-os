@@ -1152,8 +1152,8 @@ impl TcpSocket {
         child.arm(&mut state);
     }
 
-    /// The last descriptor closed.
-    fn release(&self) {
+    /// The last descriptor closed, or an accepted connection dropped.
+    pub fn release(&self) {
         let mut out = Queue::new();
         let mut children = VecDeque::new();
         let after = {
