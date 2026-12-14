@@ -28,6 +28,8 @@
             "aarch64-unknown-none-softfloat"
             "x86_64-unknown-uefi"
             "aarch64-unknown-uefi"
+            "x86_64-unknown-linux-musl"
+            "aarch64-unknown-linux-musl"
           ];
         };
         qemuFirmware = pkgs.symlinkJoin {
@@ -42,6 +44,10 @@
         busybox = {
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.pkgsStatic.busybox;
           aarch64 = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.busybox;
+        };
+        linuxKernel = {
+          x86_64 = nixpkgs.legacyPackages.x86_64-linux.linuxPackages_latest.kernel;
+          aarch64 = nixpkgs.legacyPackages.aarch64-linux.linuxPackages_latest.kernel;
         };
         imagePackages = [
           pkgs.qemu
@@ -59,6 +65,8 @@
           export EPITAPH_SYSTEMD_BOOT_AA64="${bootAssets}/systemd-bootaa64.efi"
           export EPITAPH_BUSYBOX_X86_64="${busybox.x86_64}"
           export EPITAPH_BUSYBOX_AARCH64="${busybox.aarch64}"
+          export EPITAPH_LINUX_X86_64="${linuxKernel.x86_64}/bzImage"
+          export EPITAPH_LINUX_AARCH64="${linuxKernel.aarch64}/Image"
         '';
       in {
         devShells.default = pkgs.mkShell {
