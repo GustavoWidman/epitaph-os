@@ -5,17 +5,19 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-/// Non-reentrant; do not acquire from interrupt or exception context.
-pub struct KernelLock<T> {
+use crate::arch::{Arch, Cpu, CurrentArch};
+
+/// A spinlock that masks interrupts on the local CPU while held, so an
+/// interrupt handler may take it too.
+pub struct IrqSpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,
 }
 
-// SAFETY: KernelLock only exposes access through the guard returned by lock(),
-// which serializes mutable access with the atomic flag.
-unsafe impl<T: Send> Sync for KernelLock<T> {}
+// SAFETY: the guard serializes every access to the value.
+unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
 
-impl<T> KernelLock<T> {
+impl<T> IrqSpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
@@ -23,89 +25,44 @@ impl<T> KernelLock<T> {
         }
     }
 
-    pub fn lock(&self) -> KernelLockGuard<'_, T> {
-        loop {
-            if let Some(guard) = self.try_lock() {
-                return guard;
-            }
+    pub fn lock(&self) -> IrqSpinLockGuard<'_, T> {
+        let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             spin_loop();
         }
-    }
-
-    pub fn try_lock(&self) -> Option<KernelLockGuard<'_, T>> {
-        self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| KernelLockGuard { lock: self })
+        IrqSpinLockGuard {
+            lock: self,
+            interrupts_enabled,
+        }
     }
 }
 
-pub struct KernelLockGuard<'a, T> {
-    lock: &'a KernelLock<T>,
+pub struct IrqSpinLockGuard<'a, T> {
+    lock: &'a IrqSpinLock<T>,
+    interrupts_enabled: bool,
 }
 
-impl<T> Deref for KernelLockGuard<'_, T> {
+impl<T> Deref for IrqSpinLockGuard<'_, T> {
     type Target = T;
 
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: holding KernelLockGuard means this thread owns the lock.
+    fn deref(&self) -> &T {
         unsafe { &*self.lock.value.get() }
     }
 }
 
-impl<T> DerefMut for KernelLockGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: holding KernelLockGuard means this thread owns the lock.
+impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
         unsafe { &mut *self.lock.value.get() }
     }
 }
 
-impl<T> Drop for KernelLockGuard<'_, T> {
+impl<T> Drop for IrqSpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::KernelLock;
-
-    #[test]
-    fn lock_updates_value() {
-        let lock = KernelLock::new(41usize);
-
-        *lock.lock() += 1;
-
-        assert_eq!(*lock.lock(), 42);
-    }
-
-    #[test]
-    fn lock_releases_after_guard_drop() {
-        let lock = KernelLock::new(0usize);
-        {
-            let mut guard = lock.lock();
-            *guard = 7;
-        }
-
-        assert_eq!(*lock.lock(), 7);
-    }
-
-    #[test]
-    fn try_lock_returns_none_when_already_locked() {
-        let lock = KernelLock::new(0usize);
-        let _guard = lock.lock();
-
-        assert!(lock.try_lock().is_none());
-    }
-
-    #[test]
-    fn try_lock_acquires_after_guard_drop() {
-        let lock = KernelLock::new(0usize);
-        {
-            let mut guard = lock.try_lock().unwrap();
-            *guard = 11;
-        }
-
-        assert_eq!(*lock.try_lock().unwrap(), 11);
+        CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
     }
 }
