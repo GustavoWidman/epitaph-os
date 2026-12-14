@@ -46,7 +46,7 @@ enum CommandLine {
         #[arg(long)]
         force: bool,
     },
-    #[command(about = "Run a bootable disk image in QEMU")]
+    #[command(about = "Build the boot image and run it in QEMU")]
     Run {
         target: Target,
         /// CPUs of the machine.
