@@ -608,10 +608,15 @@ fn ext4_read_write() -> TestResult {
 
     // Clean pages go back under pressure and read back from the disk.
     check(ext4fs::reclaim(usize::MAX) > 0, "reclaim let go of no page")?;
+    ram.served.lock().clear();
     let mut back = vec![0u8; LEN];
     check(
         file.read_at(0, &mut back) == Ok(LEN) && back == data,
         "a reclaimed page read back otherwise than written",
+    )?;
+    check(
+        ram.served.lock().iter().any(|&(op, ..)| op == Op::Read),
+        "reclaim kept the file's pages",
     )?;
     drop((file, inline, many, dir, root));
     fs.unmounted();
