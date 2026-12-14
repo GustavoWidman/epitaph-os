@@ -75,6 +75,15 @@ impl MemoryObject for FileObject {
         });
         match found {
             Ok(()) => Ok(frame.unwrap_or_else(|| shared_ref(zero_page()))),
+            Err(Errno::EAGAIN) => Err(Fault::Missing),
+            Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
+            Err(_) => Err(Fault::Bus),
+        }
+    }
+
+    fn load(&self, index: u64) -> Result<(), Fault> {
+        match self.path.inode().load_page(index) {
+            Ok(()) => Ok(()),
             Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
             Err(_) => Err(Fault::Bus),
         }

@@ -18,11 +18,19 @@ use crate::{
 /// drops it with `frame::put_frames` when the page stops belonging to it.
 /// A mapping holds a reference of its own for every page it maps.
 pub trait MemoryObject: Send + Sync {
-    /// Page `index`, with a new reference for the caller, or `Fault::Bus`
-    /// past the object's end. Without `create`, a page the object does not
-    /// hold may come back as the shared zero page, which only a private
-    /// mapping may map, and only read-only.
+    /// Page `index`, with a new reference for the caller. Without
+    /// `create`, a page the object does not hold may come back as the
+    /// shared zero page, which only a private mapping may map, and only
+    /// read-only. Fails with `Fault::Bus`
+    /// past the object's end, or `Fault::Missing` when the page is not in
+    /// memory and reading it would sleep: [`MemoryObject::load`] reads it.
     fn frame(&self, index: u64, create: bool) -> Result<PhysAddr, Fault>;
+
+    /// Brings page `index` into memory, sleeping if it must, so that the
+    /// next [`MemoryObject::frame`] finds it. Never called under a lock.
+    fn load(&self, _index: u64) -> Result<(), Fault> {
+        Ok(())
+    }
 
     /// Hands `visit` the frames the object already holds in `range`, which
     /// stay the object's while `visit` runs: it takes a reference of its own

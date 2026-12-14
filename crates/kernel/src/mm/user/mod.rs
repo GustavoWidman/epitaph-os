@@ -130,6 +130,9 @@ pub struct AddressSpace {
     /// Where a signal handler returns when its action names no restorer.
     sigreturn: Option<VirtAddr>,
     image: Image,
+    /// The page the last fault found missing from its object's memory,
+    /// for the caller to load once it holds no lock: see [`Fault::Missing`].
+    missing: Option<(Arc<dyn MemoryObject>, u64)>,
 }
 
 /// What `execve` put in an address space, as `/proc/<pid>` shows it.
@@ -152,7 +155,14 @@ impl AddressSpace {
             brk: 0,
             sigreturn: None,
             image: Image::default(),
+            missing: None,
         })
+    }
+
+    /// Takes the page the last fault returned [`Fault::Missing`] for: its
+    /// object and index, for [`MemoryObject::load`].
+    pub fn take_missing(&mut self) -> Option<(Arc<dyn MemoryObject>, u64)> {
+        self.missing.take()
     }
 
     pub fn image(&self) -> &Image {

@@ -68,18 +68,28 @@ impl AddressSpace {
     }
 
     /// Writes `src` at `dst` whatever the mapping's protection, for `exec`
-    /// to fill the segments of a new image.
+    /// to fill the segments of a new image. The address space is not yet
+    /// any task's, so no lock is held and pages missing from a file's
+    /// memory are read in place, which may sleep.
     pub(crate) fn write_ignoring_protection(
         &mut self,
         dst: VirtAddr,
         src: &[u8],
     ) -> Result<(), Errno> {
-        let mut copied = 0;
-        self.for_each_chunk(dst, src.len(), Access::Write, false, |chunk| {
-            chunk.copy_from_slice(&src[copied..copied + chunk.len()]);
-            copied += chunk.len();
-            true
-        })
+        loop {
+            let mut copied = 0;
+            let result = self.for_each_chunk(dst, src.len(), Access::Write, false, |chunk| {
+                chunk.copy_from_slice(&src[copied..copied + chunk.len()]);
+                copied += chunk.len();
+                true
+            });
+            match self.take_missing() {
+                Some((object, index)) if result.is_err() => {
+                    object.load(index).map_err(|_| Errno::EFAULT)?
+                }
+                _ => return result,
+            }
+        }
     }
 
     /// Hands `visit` the bytes of `addr..addr + len` one page at a time,
@@ -132,7 +142,7 @@ impl AddressSpace {
         self.resolve(page, access, check_protection)
             .map_err(|fault| match fault {
                 Fault::OutOfMemory => Errno::ENOMEM,
-                Fault::Unmapped | Fault::Forbidden | Fault::Bus => Errno::EFAULT,
+                Fault::Unmapped | Fault::Forbidden | Fault::Bus | Fault::Missing => Errno::EFAULT,
             })
     }
 }

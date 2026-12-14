@@ -32,13 +32,13 @@ pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Acces
     CurrentArch::cpu().enable_interrupts();
     let resolved = if address < USER_END {
         let mm = process::current().thread().mm();
-        mm.with(|space| space.handle_fault(VirtAddr::new(address), access))
+        mm.with_faults(|space| space.handle_fault(VirtAddr::new(address), access))
     } else {
         Err(Fault::Unmapped)
     };
     let fault = match resolved {
         Ok(()) => None,
-        Err(Fault::Bus) => Some((Signal::SIGBUS, BUS_ADRERR)),
+        Err(Fault::Bus | Fault::Missing) => Some((Signal::SIGBUS, BUS_ADRERR)),
         Err(Fault::OutOfMemory) => Some((Signal::SIGKILL, signal::SI_KERNEL)),
         Err(Fault::Unmapped) => Some((Signal::SIGSEGV, SEGV_MAPERR)),
         Err(Fault::Forbidden) => Some((Signal::SIGSEGV, SEGV_ACCERR)),
