@@ -6,6 +6,7 @@
 nix develop -c cargo xtask test                        # everything, both arches, both kernels
 nix develop -c cargo xtask test ktest --arch aarch64   # kernel tests on one arch
 nix develop -c cargo xtask test user --kernel linux    # prove the userspace suite on Linux
+nix develop -c cargo xtask test nix --release          # glibc programs, with timings
 nix develop -c cargo xtask test --list                 # what would run
 nix develop -c cargo xtask test --json build/results.json
 ```
@@ -18,7 +19,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--jobs N` | CPU count | QEMU instances at once |
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
-| `--release` | | Boot optimized kernels, for timings such as `user::bench` |
+| `--release` | | Boot optimized kernels, for timings such as `user::bench` and `nix::bench` |
 
 A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots.
 
@@ -30,10 +31,11 @@ Every test runs in a boot. A boot is one QEMU instance of one image on one kerne
 | --- | --- | --- |
 | `ktest` | Epitaph | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. |
 | `user` | Epitaph, Linux | The test initramfs: `/init` is the test runner, which runs everything under `/tests`, then powers off. |
+| `nix` | Epitaph, Linux | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils and python3 and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
 | `default` | Epitaph, Linux | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
 | `exception::<kind>` | Epitaph | The `probe` kernel. xtask patches a faulting instruction in through the QEMU gdbstub and checks the exception report. |
 
-Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`. A userspace test that fails on Linux is a broken test.
+Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`. A userspace test that fails on Linux is a broken test. Both kernels' `x86_64` machines have a `qemu64` CPU with RDRAND, so Linux seeds its random pool at boot and `getrandom` does not block.
 
 Each boot reports `boot::<image>`: it passes when the boot ended the way it should, a powered-off machine after a finished suite or a finished last script. A boot fails when QEMU exits early, when the kernel prints a fatal line (`Epitaph panic:`, `Epitaph init exited`, `Kernel panic - not syncing` and the like), when the console stays silent for the idle timeout while a suite runs or nothing else waits, when the machine does not power off after its suite, or when the boot outlives its timeout. The summary prints the tail of its log.
 
@@ -110,6 +112,12 @@ fn main() {
 
 Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails; the last line of output becomes the reason, so print what went wrong to stderr (`cases::fail` does that for programs). The runner gives each test 10 seconds and prints the output of a test that does not pass. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
 
+### A nix test
+
+A shell script `userspace/tests/nix/<name>.sh` is the test `nix::<name>`, run by busybox `sh` like any userspace script, in the `nix` boot. The programs' commands are linked from `/nix/profile/bin`, so a script starts with `PATH=/nix/profile/bin:/bin`.
+
+The dev shell names the store paths of bash, coreutils and python3 from the flake's nixpkgs for each arch, in `EPITAPH_NIX_X86_64` and `EPITAPH_NIX_AARCH64`, without fetching them. Building the `nix` boot runs `nix build --max-jobs 0` on them, which fetches them and their closure from the binary cache and never builds, and packs the closure as it is, modes and links kept. The closure is about 220 MiB per arch.
+
 ### A console test
 
 A console script is `tests/console/<name>.expect` and reports `console::<name>`. It types into the serial console and waits for output:
@@ -124,7 +132,7 @@ expect ^hello-42$
 
 | Directive | Meaning |
 | --- | --- |
-| `boot <image>` | Required, first: `ktest`, `user` or `default` |
+| `boot <image>` | Required, first: `ktest`, `user`, `nix` or `default` |
 | `kernel <kernel>` | Run only on `epitaph` or `linux` |
 | `timeout <seconds>` | Time each later `expect` may wait; 20 by default |
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |
