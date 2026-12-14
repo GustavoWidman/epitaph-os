@@ -1,2 +1,5 @@
 # Tests that fail today, as `<kernel> <arch or *> <test>`. A listed test that
 # passes fails the run as XPASS: delete its line in the change that fixes it.
+# Linux loses a write past the end of an inline_data file that a truncate
+# grew within the page.
+linux * disk::inline_grow

@@ -36,6 +36,9 @@ const MIB: u64 = 1024 * 1024;
 const GPT_BYTES: u64 = MIB;
 const BLOCK_SIZE: u64 = 4096;
 const FEATURES: &str = "metadata_csum,64bit,extents,huge_file,dir_index,inline_data";
+/// What `debugfs` dumps of a file shorter than this that keeps its data in
+/// the inode: the whole `i_block`.
+const INLINE_DUMP: usize = 60;
 /// The inode flag of a file that keeps its data in the inode.
 const INLINE_DATA: u32 = 0x1000_0000;
 
@@ -164,6 +167,103 @@ pub(crate) fn build_disk(
     let _ = fs::remove_file(&staged);
     e2fsck(&fs, "-fn", &[0])?;
     Ok(image)
+}
+
+/// The ext4 filesystem on the disk at `image`, as e2fsprogs takes it.
+fn filesystem(image: &Path) -> Result<String, String> {
+    Ok(format!("{}?offset={GPT_BYTES}", path_as_str(image)?))
+}
+
+/// `e2fsck -fn` of the filesystem on the disk at `image`, which passes if
+/// it finds nothing to fix.
+pub(crate) fn fsck(image: &Path) -> Result<(), String> {
+    e2fsck(&filesystem(image)?, "-fn", &[0])
+}
+
+/// The 64-bit FNV-1a hash of `data`, as `userspace/tests/disk` computes it.
+pub(crate) fn fnv64(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Checks the files the guest wrote under each directory of `dir` against
+/// the `MANIFEST` there, one `hash size path` line a file: each holds the
+/// bytes it hashes to, and no other file is there. `scratch` is an empty
+/// directory to copy them out to.
+pub(crate) fn check_written(image: &Path, dir: &str, scratch: &Path) -> Result<(), String> {
+    fs::create_dir_all(scratch)
+        .map_err(|err| format!("failed to create {}: {err}", scratch.display()))?;
+    debugfs(
+        &filesystem(image)?,
+        false,
+        &format!("rdump {dir} {}\n", path_as_str(scratch)?),
+    )?;
+    let local = |path: &str| scratch.join(path.trim_start_matches('/'));
+    let top = local(dir);
+    let mut tests = fs::read_dir(&top)
+        .map_err(|err| format!("{dir} did not reach the disk: {err}"))?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("failed to list {}: {err}", top.display()))?;
+    tests.sort();
+    if tests.is_empty() {
+        return Err(format!("no test left files under {dir}"));
+    }
+    for test in tests {
+        let manifest = format!("{dir}/{test}/MANIFEST");
+        let text = fs::read_to_string(local(&manifest))
+            .map_err(|err| format!("{manifest} did not reach the disk: {err}"))?;
+        let mut listed = 0;
+        for line in text.lines() {
+            let mut fields = line.splitn(3, ' ');
+            let (Some(hash), Some(size), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(format!("{manifest} has a bad line: {line}"));
+            };
+            let mut data = fs::read(local(path)).map_err(|err| format!("{path}: {err}"))?;
+            // debugfs dumps a file its inode holds as all 60 bytes of the
+            // inode's block array, whatever its size.
+            if let Ok(size) = size.parse::<usize>() {
+                if size < INLINE_DUMP && data.len() == INLINE_DUMP {
+                    data.truncate(size);
+                }
+            }
+            let got = format!("{:016x} {}", fnv64(&data), data.len());
+            if got != format!("{hash} {size}") {
+                return Err(format!(
+                    "{path} on the disk has hash and size {got}, the guest wrote {hash} {size}"
+                ));
+            }
+            listed += 1;
+        }
+        let found = count_files(&local(&format!("{dir}/{test}")))?;
+        if found != listed + 1 {
+            return Err(format!(
+                "{dir}/{test} holds {} files besides MANIFEST, which lists {listed}",
+                found - 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn count_files(dir: &Path) -> Result<usize, String> {
+    let mut count = 0;
+    for entry in
+        fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?
+    {
+        let path = entry
+            .map_err(|err| format!("failed to list {}: {err}", dir.display()))?
+            .path();
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            count += count_files(&path)?;
+        } else {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn write_fixtures(root: &Path) -> Result<(), String> {
@@ -430,7 +530,12 @@ fn debugfs(fs: &str, write: bool, commands: &str) -> Result<String, String> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let errors: Vec<&str> = stderr
         .lines()
+        // `rdump` keeps owners only where the host lets it.
         .filter(|line| !line.starts_with("debugfs ") && !line.trim().is_empty())
+        .filter(|line| {
+            !line.ends_with("while changing ownership of")
+                && !line.contains("while changing ownership of ")
+        })
         .collect();
     if !output.status.success() || !errors.is_empty() {
         return Err(format!(
@@ -446,7 +551,8 @@ fn debugfs(fs: &str, write: bool, commands: &str) -> Result<String, String> {
 /// `statuses`. Status 1 means it changed the filesystem, as `-D` asks it to.
 fn e2fsck(fs: &str, flags: &str, statuses: &[i32]) -> Result<(), String> {
     let output = Command::new("e2fsck")
-        .args([flags, fs])
+        .args(flags.split(' '))
+        .arg(fs)
         .output()
         .map_err(|err| format!("failed to start e2fsck: {err}"))?;
     if output
@@ -456,10 +562,15 @@ fn e2fsck(fs: &str, flags: &str, statuses: &[i32]) -> Result<(), String> {
     {
         return Ok(());
     }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     Err(format!(
         "e2fsck {flags} {fs} failed with {}: {}",
         output.status,
-        String::from_utf8_lossy(&output.stdout).trim()
+        lines[..lines.len().min(12)].join("; ")
     ))
 }
 
