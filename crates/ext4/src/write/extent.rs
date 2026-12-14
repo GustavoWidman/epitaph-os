@@ -1,0 +1,510 @@
+//! Changing extent trees.
+//!
+//! A change works on the file's whole list of extents and writes the tree
+//! back from it: leaves packed full from the left, index levels over them,
+//! and the root in `i_block`, reusing the tree's blocks and allocating or
+//! freeing the difference. Every index key then equals its child's first
+//! key, as e2fsck wants. Appending to the last leaf, the common case of a
+//! growing file, changes that leaf in place instead.
+
+use alloc::vec::Vec;
+
+use crate::crc::crc32c;
+use crate::data::{EXTENT_LEN, EXTENT_MAGIC, INIT_MAX_LEN};
+use crate::inode::Inode;
+use crate::{le16, le32, set16, set32, BlockSource, Error, Filesystem};
+
+/// The longest unwritten extent; an initialized one may be one longer.
+const UNWRITTEN_MAX_LEN: u64 = INIT_MAX_LEN as u64 - 1;
+const ROOT_MAX: usize = 4;
+const MAX_DEPTH: u16 = 5;
+
+/// One extent: logical blocks `logical..logical + len` at `physical`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Extent {
+    pub logical: u64,
+    pub len: u64,
+    pub physical: u64,
+    pub unwritten: bool,
+}
+
+impl Extent {
+    pub(crate) fn end(&self) -> u64 {
+        self.logical + self.len
+    }
+
+    fn max_len(&self) -> u64 {
+        if self.unwritten {
+            UNWRITTEN_MAX_LEN
+        } else {
+            INIT_MAX_LEN as u64
+        }
+    }
+
+    /// Whether `next` continues this extent on disk and in the file.
+    fn joins(&self, next: &Extent) -> bool {
+        self.end() == next.logical
+            && self.physical + self.len == next.physical
+            && self.unwritten == next.unwritten
+            && self.len + next.len <= self.max_len()
+    }
+}
+
+/// Merges the neighbours of `extents` that continue each other.
+pub(crate) fn coalesce(extents: &mut Vec<Extent>) {
+    let mut out: Vec<Extent> = Vec::with_capacity(extents.len());
+    for &extent in extents.iter() {
+        match out.last_mut() {
+            Some(last) if last.joins(&extent) => last.len += extent.len,
+            Some(last)
+                if last.end() == extent.logical
+                    && last.physical + last.len == extent.physical
+                    && last.unwritten == extent.unwritten
+                    && last.len < last.max_len() =>
+            {
+                // Fill the first up to its limit, carry the rest.
+                let moved = last.max_len() - last.len;
+                last.len += moved;
+                out.push(Extent {
+                    logical: extent.logical + moved,
+                    len: extent.len - moved,
+                    physical: extent.physical + moved,
+                    unwritten: extent.unwritten,
+                });
+            }
+            _ => out.push(extent),
+        }
+    }
+    *extents = out;
+}
+
+/// Splits `extent` into pieces no longer than an extent may be.
+pub(crate) fn pieces(extent: Extent) -> impl Iterator<Item = Extent> {
+    let max = extent.max_len();
+    (0..extent.len.div_ceil(max)).map(move |i| {
+        let at = i * max;
+        Extent {
+            logical: extent.logical + at,
+            len: (extent.len - at).min(max),
+            physical: extent.physical + at,
+            unwritten: extent.unwritten,
+        }
+    })
+}
+
+fn leaf_entry(extent: &Extent) -> [u8; EXTENT_LEN] {
+    let mut entry = [0u8; EXTENT_LEN];
+    set32(&mut entry, 0, extent.logical as u32);
+    let len = if extent.unwritten {
+        extent.len as u16 + INIT_MAX_LEN as u16
+    } else {
+        extent.len as u16
+    };
+    set16(&mut entry, 4, len);
+    set16(&mut entry, 6, (extent.physical >> 32) as u16);
+    set32(&mut entry, 8, extent.physical as u32);
+    entry
+}
+
+fn index_entry(logical: u64, child: u64) -> [u8; EXTENT_LEN] {
+    let mut entry = [0u8; EXTENT_LEN];
+    set32(&mut entry, 0, logical as u32);
+    set32(&mut entry, 4, child as u32);
+    set16(&mut entry, 8, (child >> 32) as u16);
+    entry
+}
+
+fn header(node: &mut [u8], entries: usize, max: usize, depth: u16) {
+    set16(node, 0, EXTENT_MAGIC);
+    set16(node, 2, entries as u16);
+    set16(node, 4, max as u16);
+    set16(node, 6, depth);
+    set32(node, 8, 0);
+}
+
+fn parse_leaf(e: &[u8]) -> Extent {
+    let raw_len = le16(e, 4) as u64;
+    let (len, unwritten) = if raw_len > INIT_MAX_LEN as u64 {
+        (raw_len - INIT_MAX_LEN as u64, true)
+    } else {
+        (raw_len, false)
+    };
+    Extent {
+        logical: le32(e, 0) as u64,
+        len,
+        physical: (le16(e, 6) as u64) << 32 | le32(e, 8) as u64,
+        unwritten,
+    }
+}
+
+fn index_child(e: &[u8]) -> u64 {
+    le32(e, 4) as u64 | (le16(e, 8) as u64) << 32
+}
+
+impl<S: BlockSource> Filesystem<S> {
+    /// Entries a tree block holds.
+    fn node_max(&self) -> usize {
+        (self.sb.block_size as usize - EXTENT_LEN) / EXTENT_LEN
+    }
+
+    /// Checks a tree block's header and checksum.
+    fn check_node(&self, inode: &Inode, node: &[u8], depth: u16) -> Result<usize, Error> {
+        let entries = le16(node, 2) as usize;
+        let max = le16(node, 4) as usize;
+        if le16(node, 0) != EXTENT_MAGIC
+            || le16(node, 6) != depth
+            || max > self.node_max()
+            || entries > max
+            || entries == 0
+        {
+            return Err(Error::Corrupt("extent block header"));
+        }
+        if self.sb.csum_seed.is_some() {
+            let tail = EXTENT_LEN * (max + 1);
+            if crc32c(inode.csum_seed, &node[..tail]) != le32(node, tail) {
+                return Err(Error::Checksum("extent block"));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Every extent of `inode` in order, and every block of its tree.
+    pub(crate) fn load_extents(&self, inode: &Inode) -> Result<(Vec<Extent>, Vec<u64>), Error> {
+        let root = &inode.block;
+        if le16(root, 0) != EXTENT_MAGIC {
+            return Err(Error::Corrupt("extent header"));
+        }
+        let entries = le16(root, 2) as usize;
+        let depth = le16(root, 6);
+        if entries > ROOT_MAX || depth > MAX_DEPTH {
+            return Err(Error::Corrupt("extent header"));
+        }
+        let mut extents = Vec::new();
+        let mut nodes = Vec::new();
+        self.collect(inode, &root[..], entries, depth, &mut extents, &mut nodes)?;
+        let mut end = 0;
+        for extent in &extents {
+            if extent.len == 0 || extent.logical < end {
+                return Err(Error::Corrupt("extent order"));
+            }
+            if extent.physical <= self.sb.first_data_block as u64
+                || extent.physical + extent.len > self.sb.blocks_count
+            {
+                return Err(Error::Corrupt("block location"));
+            }
+            end = extent.end();
+        }
+        Ok((extents, nodes))
+    }
+
+    fn collect(
+        &self,
+        inode: &Inode,
+        node: &[u8],
+        entries: usize,
+        depth: u16,
+        extents: &mut Vec<Extent>,
+        nodes: &mut Vec<u64>,
+    ) -> Result<(), Error> {
+        for i in 0..entries {
+            let e = &node[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)];
+            if depth == 0 {
+                extents.push(parse_leaf(e));
+                continue;
+            }
+            let child = index_child(e);
+            if child <= self.sb.first_data_block as u64 || child >= self.sb.blocks_count {
+                return Err(Error::Corrupt("extent index"));
+            }
+            if nodes.len() > self.sb.blocks_count as usize {
+                return Err(Error::Corrupt("extent tree loop"));
+            }
+            nodes.push(child);
+            let block = self.read_block(child)?;
+            let count = self.check_node(inode, &block, depth - 1)?;
+            let copy = block.to_vec();
+            drop(block);
+            self.collect(inode, &copy, count, depth - 1, extents, nodes)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `extents` as `inode`'s tree, reusing the blocks `old` of the
+    /// tree it replaces and allocating or freeing the difference near
+    /// `goal`. Updates `i_block` and `i_blocks`; the caller writes the
+    /// inode.
+    pub(crate) fn store_extents(
+        &mut self,
+        inode: &mut Inode,
+        extents: &[Extent],
+        mut old: Vec<u64>,
+    ) -> Result<(), Error> {
+        let per = self.node_max();
+        // Count the tree's levels below the root.
+        let mut levels: Vec<usize> = Vec::new();
+        let mut count = extents.len();
+        while count > ROOT_MAX {
+            count = count.div_ceil(per);
+            levels.push(count);
+        }
+        let needed: usize = levels.iter().sum();
+        let depth = levels.len() as u16;
+        if depth > MAX_DEPTH {
+            return Err(Error::FileTooBig);
+        }
+        old.sort_unstable();
+        let goal = old
+            .first()
+            .copied()
+            .or_else(|| extents.first().map(|e| e.physical + e.len))
+            .unwrap_or(0);
+        let mut blocks: Vec<u64> = Vec::with_capacity(needed);
+        while blocks.len() < needed && !old.is_empty() {
+            blocks.push(old.remove(0));
+        }
+        let new_blocks = needed - blocks.len();
+        let mut next_goal = blocks.last().map_or(goal, |b| b + 1);
+        while blocks.len() < needed {
+            let (block, _) = self.alloc_blocks(next_goal, 1)?;
+            blocks.push(block);
+            next_goal = block + 1;
+        }
+        let spb = self.sectors_per_block();
+        let freed = old.len() as u64;
+        for block in old {
+            self.free_blocks(block, 1)?;
+        }
+        inode.blocks = inode.blocks + new_blocks as u64 * spb - freed * spb;
+
+        // Entries of the level being written: first key and contents.
+        let mut keys: Vec<u64> = extents.iter().map(|e| e.logical).collect();
+        let mut entries: Vec<[u8; EXTENT_LEN]> = extents.iter().map(leaf_entry).collect();
+        let mut next_block = 0;
+        for (level, &nodes) in levels.iter().enumerate() {
+            let mut upper_keys = Vec::with_capacity(nodes);
+            let mut upper = Vec::with_capacity(nodes);
+            for chunk in 0..nodes {
+                let range = chunk * per..((chunk + 1) * per).min(entries.len());
+                let block = blocks[next_block];
+                next_block += 1;
+                let seed = inode.csum_seed;
+                let csum = self.sb.csum_seed.is_some();
+                let node = self.block_new(block)?;
+                header(node, range.len(), per, level as u16);
+                for (i, entry) in entries[range.clone()].iter().enumerate() {
+                    node[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)].copy_from_slice(entry);
+                }
+                if csum {
+                    let tail = EXTENT_LEN * (per + 1);
+                    let sum = crc32c(seed, &node[..tail]);
+                    set32(node, tail, sum);
+                }
+                upper_keys.push(keys[range.start]);
+                upper.push(index_entry(keys[range.start], block));
+            }
+            keys = upper_keys;
+            entries = upper;
+        }
+        let mut root = [0u8; crate::inode::BLOCK_LEN];
+        header(&mut root, entries.len(), ROOT_MAX, depth);
+        for (i, entry) in entries.iter().enumerate() {
+            root[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)].copy_from_slice(entry);
+        }
+        inode.block = root;
+        Ok(())
+    }
+
+    /// Appends `extent`, which starts past every extent of `inode`, by
+    /// merging it into the last extent or adding it to the last leaf, when
+    /// that changes one block or the root only. `false` when it does not
+    /// fit that way.
+    fn append_extent(&mut self, inode: &mut Inode, extent: Extent) -> Result<bool, Error> {
+        let depth = le16(&inode.block, 6);
+        let mut path_block = None;
+        let mut node = inode.block.to_vec();
+        for level in (0..depth).rev() {
+            let entries = le16(&node, 2) as usize;
+            if entries == 0 {
+                return Ok(false);
+            }
+            let child = index_child(&node[EXTENT_LEN * entries..EXTENT_LEN * (entries + 1)]);
+            if child <= self.sb.first_data_block as u64 || child >= self.sb.blocks_count {
+                return Err(Error::Corrupt("extent index"));
+            }
+            let block = self.read_block(child)?;
+            self.check_node(inode, &block, level)?;
+            node = block.to_vec();
+            path_block = Some(child);
+        }
+        let entries = le16(&node, 2) as usize;
+        let max = le16(&node, 4) as usize;
+        let at = EXTENT_LEN * entries;
+        if entries > 0 {
+            let last = parse_leaf(&node[at..at + EXTENT_LEN]);
+            if extent.logical < last.end() {
+                return Ok(false);
+            }
+            if last.joins(&extent) {
+                let merged = Extent {
+                    len: last.len + extent.len,
+                    ..last
+                };
+                node[at..at + EXTENT_LEN].copy_from_slice(&leaf_entry(&merged));
+                return self.put_leaf(inode, path_block, node).map(|()| true);
+            }
+        }
+        if entries == max {
+            return Ok(false);
+        }
+        node[at + EXTENT_LEN..at + 2 * EXTENT_LEN].copy_from_slice(&leaf_entry(&extent));
+        set16(&mut node, 2, entries as u16 + 1);
+        self.put_leaf(inode, path_block, node).map(|()| true)
+    }
+
+    fn put_leaf(
+        &mut self,
+        inode: &mut Inode,
+        block: Option<u64>,
+        mut node: Vec<u8>,
+    ) -> Result<(), Error> {
+        match block {
+            None => inode
+                .block
+                .copy_from_slice(&node[..crate::inode::BLOCK_LEN]),
+            Some(block) => {
+                if self.sb.csum_seed.is_some() {
+                    let tail = EXTENT_LEN * (self.node_max() + 1);
+                    let sum = crc32c(inode.csum_seed, &node[..tail]);
+                    set32(&mut node, tail, sum);
+                }
+                self.block_mut(block)?.copy_from_slice(&node);
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps the hole `extent` covers in `inode`, merging with neighbours.
+    /// The caller has updated `i_blocks` for the data blocks.
+    pub(crate) fn insert_extent(&mut self, inode: &mut Inode, extent: Extent) -> Result<(), Error> {
+        if extent.len <= extent.max_len() && self.append_extent(inode, extent)? {
+            return Ok(());
+        }
+        let (mut extents, nodes) = self.load_extents(inode)?;
+        let at = extents.partition_point(|e| e.logical < extent.logical);
+        if extents
+            .get(at)
+            .is_some_and(|next| next.logical < extent.end())
+            || at > 0 && extents[at - 1].end() > extent.logical
+        {
+            return Err(Error::Corrupt("extent overlap"));
+        }
+        let new: Vec<Extent> = pieces(extent).collect();
+        extents.splice(at..at, new);
+        coalesce(&mut extents);
+        self.store_extents(inode, &extents, nodes)
+    }
+
+    /// Unmaps logical blocks `start..end` of `inode` and frees the blocks
+    /// they mapped. Updates `i_blocks`.
+    pub(crate) fn remove_extents(
+        &mut self,
+        inode: &mut Inode,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Error> {
+        let (extents, nodes) = self.load_extents(inode)?;
+        if !extents.iter().any(|e| e.logical < end && e.end() > start) {
+            return Ok(());
+        }
+        let mut kept = Vec::with_capacity(extents.len() + 1);
+        let mut freed = Vec::new();
+        for e in extents {
+            if e.end() <= start || e.logical >= end {
+                kept.push(e);
+                continue;
+            }
+            if e.logical < start {
+                kept.push(Extent {
+                    len: start - e.logical,
+                    ..e
+                });
+            }
+            let cut_from = start.max(e.logical);
+            let cut_to = end.min(e.end());
+            freed.push((e.physical + (cut_from - e.logical), cut_to - cut_from));
+            if e.end() > end {
+                kept.push(Extent {
+                    logical: end,
+                    len: e.end() - end,
+                    physical: e.physical + (end - e.logical),
+                    unwritten: e.unwritten,
+                });
+            }
+        }
+        if kept.is_empty() {
+            // An empty tree goes back to an empty root.
+            let spb = self.sectors_per_block();
+            for &node in &nodes {
+                self.free_blocks(node, 1)?;
+            }
+            inode.blocks -= nodes.len() as u64 * spb;
+            inode.block = super::inode::empty_extent_root();
+        } else {
+            self.store_extents(inode, &kept, nodes)?;
+        }
+        let spb = self.sectors_per_block();
+        for (physical, len) in freed {
+            self.free_blocks(physical, len)?;
+            inode.blocks = inode.blocks.saturating_sub(len * spb);
+        }
+        Ok(())
+    }
+
+    /// Marks logical blocks `start..end` of `inode` written where unwritten
+    /// extents map them.
+    pub(crate) fn mark_written(
+        &mut self,
+        inode: &mut Inode,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Error> {
+        let (extents, nodes) = self.load_extents(inode)?;
+        if !extents
+            .iter()
+            .any(|e| e.unwritten && e.logical < end && e.end() > start)
+        {
+            return Ok(());
+        }
+        let mut out = Vec::with_capacity(extents.len() + 2);
+        for e in extents {
+            if !e.unwritten || e.end() <= start || e.logical >= end {
+                out.push(e);
+                continue;
+            }
+            let from = start.max(e.logical);
+            let to = end.min(e.end());
+            if e.logical < from {
+                out.push(Extent {
+                    len: from - e.logical,
+                    ..e
+                });
+            }
+            out.push(Extent {
+                logical: from,
+                len: to - from,
+                physical: e.physical + (from - e.logical),
+                unwritten: false,
+            });
+            if e.end() > to {
+                out.push(Extent {
+                    logical: to,
+                    len: e.end() - to,
+                    physical: e.physical + (to - e.logical),
+                    unwritten: true,
+                });
+            }
+        }
+        coalesce(&mut out);
+        self.store_extents(inode, &out, nodes)
+    }
+}

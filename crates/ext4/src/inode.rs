@@ -63,6 +63,11 @@ pub struct Inode {
     /// The seed of this inode's metadata checksums; 0 without
     /// `metadata_csum`.
     pub(crate) csum_seed: u32,
+    /// `i_dtime`: when it was deleted, or the next inode of the orphan
+    /// list while it is on it.
+    pub(crate) dtime: u32,
+    /// `i_extra_isize`: bytes of fields past the first 128.
+    pub(crate) extra_isize: u16,
 }
 
 impl Inode {
@@ -120,8 +125,10 @@ pub(crate) fn has_checksum_hi(extra_isize: usize) -> bool {
     GOOD_OLD_SIZE + extra_isize >= CHECKSUM_HI_AT + 2
 }
 
-/// Parses inode `ino` from its `inode_size` bytes.
-pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8]) -> Result<Inode, Error> {
+/// Parses inode `ino` from its `inode_size` bytes. An inode without links
+/// is `Corrupt("unused inode")` unless `unlinked` allows it, as the writer
+/// does for an inode on the orphan list.
+pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8], unlinked: bool) -> Result<Inode, Error> {
     let extra_isize = if raw.len() > GOOD_OLD_SIZE {
         le16(raw, 0x80) as usize
     } else {
@@ -154,7 +161,7 @@ pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8]) -> Result<Inode, Erro
 
     let mode = le16(raw, 0x00);
     let links = le16(raw, 0x1A);
-    if links == 0 {
+    if links == 0 && !unlinked {
         return Err(Error::Corrupt("unused inode"));
     }
     let file_type = FileType::from_mode(mode).ok_or(Error::Corrupt("inode mode"))?;
@@ -231,6 +238,8 @@ pub(crate) fn parse(sb: &Superblock, ino: u32, raw: &[u8]) -> Result<Inode, Erro
         file_acl,
         ibody,
         csum_seed,
+        dtime: le32(raw, 0x14),
+        extra_isize: extra_isize as u16,
     })
 }
 
