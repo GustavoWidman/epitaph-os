@@ -54,7 +54,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
         BootKind::Image(Image::Ktest) => (KernelBuild::Ktest, Initramfs::Default),
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
-        BootKind::Image(Image::Disk | Image::Pressure) | BootKind::Crash(_) => {
+        BootKind::Image(Image::Disk | Image::Pressure | Image::Bench) | BootKind::Crash(_) => {
             (KernelBuild::Default, Initramfs::Disk)
         }
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
@@ -127,8 +127,16 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     build_test_initramfs(target, "nix", &runner, &tests, Some(&store))?;
                 }
                 if disk {
-                    let programs =
-                        ["crash", "pressure"].map(|name| (name.to_string(), binaries.join(name)));
+                    let mut programs: Vec<(String, PathBuf)> = ["crash", "pressure"]
+                        .iter()
+                        .map(|name| (name.to_string(), binaries.join(name)))
+                        .collect();
+                    programs.extend(suites.bench.iter().filter_map(|test| match test {
+                        UserTest::Script(name, path) => {
+                            Some((format!("fsbench/{name}.sh"), path.clone()))
+                        }
+                        UserTest::Program(_) => None,
+                    }));
                     build_disk(
                         target,
                         &runner,

@@ -102,7 +102,7 @@ impl Session {
             .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
         let data_disk = if image.uses_disk() {
             let disk = copy_disk(boot.target, work_dir)?;
-            let etc = image.etc();
+            let etc = image.etc(&boot.expected);
             let etc: Vec<(&str, &[u8])> = etc
                 .iter()
                 .map(|(name, text)| (*name, text.as_bytes()))
