@@ -121,6 +121,11 @@ impl contract::Exceptions for Exceptions {
     }
 }
 
+/// Loads the IDT that `install` filled, on a CPU that came up after it.
+pub(super) fn load() {
+    idt::load(unsafe { &*IDT.0.get() });
+}
+
 /// Moves double faults and NMIs onto their own stacks, once this CPU's
 /// TSS is loaded.
 pub(super) fn use_interrupt_stacks() {

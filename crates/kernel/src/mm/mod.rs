@@ -1,11 +1,15 @@
 //! Memory management: the virtual layout, the frame allocator, the kernel
 //! heap and the page-table mapper.
 
+mod cache;
 pub mod frame;
 mod heap;
 pub mod paging;
 pub mod stack;
+pub mod tlb;
 pub mod user;
+
+pub use cache::{drain_if_asked, CpuCaches};
 
 use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
 
@@ -95,6 +99,13 @@ pub fn init(boot_info: &BootInfo) -> Result<(), InitError> {
 }
 
 pub fn stats() -> MemoryStats {
+    frame::stats()
+}
+
+/// `stats` after every CPU has emptied its allocation caches, for a
+/// caller that compares free memory before and after some work.
+pub fn settled_stats() -> MemoryStats {
+    cache::drain_all();
     frame::stats()
 }
 

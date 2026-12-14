@@ -1,6 +1,13 @@
 //! The page-table mapper: maps and unmaps 4 KiB pages in any four-level
 //! root, reaching every table through the direct map.
+//!
+//! A user root's tables change only under its address space's lock. The
+//! kernel half is shared by every CPU, so changes to it take
+//! `KERNEL_TABLES`. Removing or narrowing a mapping does not flush any
+//! TLB: the caller collects the pages in a `tlb::Batch`, which flushes
+//! every CPU that may hold them before the frames are freed.
 
+use alloc::vec::Vec;
 use core::{
     ops::BitOr,
     slice,
@@ -8,9 +15,12 @@ use core::{
 };
 
 use super::{
-    frame, PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE, USER_END,
+    frame, tlb, PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE, USER_END,
 };
-use crate::arch::{CurrentArch, Paging};
+use crate::{
+    arch::{CurrentArch, Paging},
+    sync::IrqSpinLock,
+};
 
 const ENTRIES_PER_TABLE: usize = 512;
 const LEVELS: usize = 4;
@@ -59,6 +69,11 @@ pub enum UnmapError {
 
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 static NEXT_DYNAMIC: AtomicU64 = AtomicU64::new(KERNEL_DYNAMIC_START);
+/// Serializes changes to the kernel half's tables.
+static KERNEL_TABLES: IrqSpinLock<()> = IrqSpinLock::new(());
+/// Ranges of the kernel dynamic region that were mapped, unmapped and
+/// flushed from every CPU: start and size in pages, guard included.
+static FREE_DYNAMIC: IrqSpinLock<Vec<(u64, usize)>> = IrqSpinLock::new(Vec::new());
 
 pub(super) fn init() {
     let root = CurrentArch::active_kernel_root();
@@ -80,6 +95,7 @@ pub fn map(
     flags: PageFlags,
 ) -> Result<(), MapError> {
     debug_assert!(virt.is_page_aligned() && frame.as_u64().is_multiple_of(PAGE_SIZE as u64));
+    let _kernel = (root == kernel_root()).then(|| KERNEL_TABLES.lock());
     let mut current = root;
     for level in (2..=LEVELS).rev() {
         let entry = &mut table(current)[index(virt, level)];
@@ -100,13 +116,13 @@ pub fn map(
     Ok(())
 }
 
-/// Removes the 4 KiB mapping at `virt`, flushes it from this CPU's TLB and
-/// returns the frame it mapped. Intermediate tables stay.
+/// Removes the 4 KiB mapping at `virt` and returns the frame it mapped.
+/// Intermediate tables stay. The caller flushes the page.
 pub fn unmap(root: PhysAddr, virt: VirtAddr) -> Result<PhysAddr, UnmapError> {
+    let _kernel = (root == kernel_root()).then(|| KERNEL_TABLES.lock());
     let entry = leaf(root, virt)?;
     let frame = CurrentArch::entry_address(*entry);
     *entry = 0;
-    CurrentArch::flush_page(virt);
     Ok(frame)
 }
 
@@ -119,17 +135,21 @@ pub fn query(root: PhysAddr, virt: VirtAddr) -> Option<(PhysAddr, PageFlags)> {
     ))
 }
 
-/// Changes the access rights of the page at `virt`, keeping its frame.
+/// Changes the access rights of the page at `virt`, keeping its frame. A
+/// change that takes a right away needs a flush, which the caller does; a
+/// CPU that still uses the old rights after one that grants more faults,
+/// finds the new entry and goes on, so only this CPU flushes then.
 pub fn protect(root: PhysAddr, virt: VirtAddr, flags: PageFlags) -> Result<(), UnmapError> {
     let entry = leaf(root, virt)?;
     *entry = CurrentArch::leaf_entry(CurrentArch::entry_address(*entry), flags);
-    CurrentArch::flush_page(virt);
     Ok(())
 }
 
 /// Points the page at `virt` at another frame and returns the old one. The
-/// entry is cleared and flushed before the new one is written, which
-/// `aarch64` requires when the output address changes.
+/// entry is cleared and flushed from every CPU before the new one is
+/// written, which `aarch64` requires when the output address changes, and
+/// which keeps another CPU from reading the old frame after the caller
+/// writes the new one.
 pub fn remap(
     root: PhysAddr,
     virt: VirtAddr,
@@ -139,7 +159,7 @@ pub fn remap(
     let entry = leaf(root, virt)?;
     let old = CurrentArch::entry_address(*entry);
     *entry = 0;
-    CurrentArch::flush_page(virt);
+    tlb::flush_page(root, virt);
     *entry = CurrentArch::leaf_entry(frame, flags);
     CurrentArch::publish_entries();
     Ok(old)
@@ -236,12 +256,24 @@ pub fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
 /// Reserves `pages` pages of the kernel dynamic region, followed by an
 /// unmapped guard page.
 pub fn reserve_kernel_pages(pages: usize) -> Result<VirtAddr, MapError> {
+    {
+        let mut free = FREE_DYNAMIC.lock();
+        if let Some(at) = free.iter().position(|&(_, size)| size == pages + 1) {
+            return Ok(VirtAddr::new(free.swap_remove(at).0));
+        }
+    }
     let bytes = ((pages + 1) * PAGE_SIZE) as u64;
     let start = NEXT_DYNAMIC.fetch_add(bytes, Ordering::Relaxed);
     if start + bytes > KERNEL_DYNAMIC_END {
         return Err(MapError::OutOfVirtualSpace);
     }
     Ok(VirtAddr::new(start))
+}
+
+/// Returns `pages` pages from `reserve_kernel_pages` for reuse. Nothing
+/// may be mapped there any more, and no CPU may still translate it.
+pub fn free_kernel_pages(start: VirtAddr, pages: usize) {
+    FREE_DYNAMIC.lock().push((start.as_u64(), pages + 1));
 }
 
 /// Maps `len` bytes of device memory at `phys` into the kernel dynamic

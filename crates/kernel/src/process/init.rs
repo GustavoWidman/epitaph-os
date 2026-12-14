@@ -9,7 +9,9 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, User},
-    exec, fs, kprintln, sched,
+    exec, fs, kprintln,
+    percpu::CpuSet,
+    sched,
 };
 
 const INIT_PATH: &[u8] = b"/init";
@@ -53,8 +55,11 @@ pub fn start_init() {
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),
     );
-    match sched::spawn_user("init", thread, run_init) {
-        Ok(task) => process.threads.lock().push(task),
+    match sched::new_user_task("init", thread, CpuSet::ALL, run_init) {
+        Ok(task) => {
+            process.threads.lock().push(task.clone());
+            sched::wake(&task);
+        }
         Err(err) => kprintln!("Epitaph init failed: no kernel stack: {err:?}"),
     }
 }

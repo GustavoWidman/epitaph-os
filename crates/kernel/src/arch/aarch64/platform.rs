@@ -1,6 +1,6 @@
 use core::arch::asm;
 
-use super::{gic, serial, timer, Aarch64};
+use super::{gic, serial, smp, timer, Aarch64};
 use crate::{
     acpi::{Fadt, Madt, PsciConduit},
     arch::contract::platform::Platform,
@@ -13,6 +13,27 @@ impl Platform for Aarch64 {
         gic::init(madt);
         serial::serial().enable_receive_interrupt();
         gic::enable_uart_interrupt();
+    }
+
+    fn init_secondary_platform() {
+        timer::disarm();
+        gic::init_cpu();
+    }
+
+    fn hardware_id() -> u64 {
+        gic::affinity()
+    }
+
+    fn send_kick(hardware_id: u64) {
+        gic::send_kick(hardware_id);
+    }
+
+    unsafe fn start_cpu(
+        hardware_id: u64,
+        stack_top: usize,
+        arg: usize,
+    ) -> Result<(), &'static str> {
+        unsafe { smp::start_cpu(hardware_id, stack_top, arg) }
     }
 
     fn clock_ticks() -> u64 {
@@ -36,24 +57,28 @@ impl Platform for Aarch64 {
 
     fn reset(fadt: &Fadt) {
         const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
-        psci_call(fadt, PSCI_SYSTEM_RESET);
+        psci_call(fadt, PSCI_SYSTEM_RESET, 0, 0, 0);
     }
 
     fn power_off(fadt: &Fadt) {
         const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
-        psci_call(fadt, PSCI_SYSTEM_OFF);
+        psci_call(fadt, PSCI_SYSTEM_OFF, 0, 0, 0);
     }
 }
 
-/// Makes the PSCI call `function` through the conduit the FADT names.
-fn psci_call(fadt: &Fadt, function: u64) {
+/// Makes the PSCI call `function` with up to three arguments through the
+/// conduit the FADT names, and returns its result; -1 (`NOT_SUPPORTED`)
+/// without a conduit.
+pub(super) fn psci_call(fadt: &Fadt, function: u64, a: u64, b: u64, c: u64) -> i64 {
+    let mut result = function;
     match fadt.psci {
         Some(PsciConduit::Hvc) => unsafe {
-            asm!("hvc #0", inout("x0") function => _, clobber_abi("C"), options(nostack))
+            asm!("hvc #0", inout("x0") result, inout("x1") a => _, inout("x2") b => _, inout("x3") c => _, clobber_abi("C"), options(nostack))
         },
         Some(PsciConduit::Smc) => unsafe {
-            asm!("smc #0", inout("x0") function => _, clobber_abi("C"), options(nostack))
+            asm!("smc #0", inout("x0") result, inout("x1") a => _, inout("x2") b => _, inout("x3") c => _, clobber_abi("C"), options(nostack))
         },
-        None => {}
+        None => return -1,
     }
+    result as i64
 }

@@ -1,6 +1,9 @@
 //! The kernel heap: slab caches for small objects, whole buddy blocks for
 //! everything else. Every address it returns is in the direct map.
 //!
+//! A small object comes from this CPU's magazine for its size class, which
+//! refills from and drains to the shared slab caches in batches.
+//!
 //! A whole block starts with one reference in its `PageInfo`, the heap's.
 //! Freeing it drops that reference, so a block someone else took a
 //! reference to, such as a file page mapped into user space, stays
@@ -12,6 +15,7 @@ use core::{
 };
 
 use super::{
+    cache,
     frame::{self, MAX_ORDER},
     PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
 };
@@ -35,6 +39,7 @@ struct FreeObject {
 }
 
 const _: () = assert!(size_of::<FreeObject>() <= SIZE_CLASSES[0]);
+const _: () = assert!(SIZE_CLASSES.len() == cache::CLASSES);
 
 /// Slabs with at least one free object. Full slabs belong to no list and
 /// empty ones go back to the frame allocator.
@@ -67,7 +72,22 @@ static ALLOCATOR: KernelAllocator = KernelAllocator;
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         match size_class(layout) {
-            Some(class) => HEAP.lock().allocate(class),
+            Some(class) => cache::with_objects(class, |magazine| {
+                if let Some(object) = magazine.pop() {
+                    return object;
+                }
+                let mut heap = HEAP.lock();
+                for _ in 0..magazine.refill_count() {
+                    let object = heap.allocate(class);
+                    if object.is_null() {
+                        break;
+                    }
+                    magazine.push(object);
+                }
+                drop(heap);
+                magazine.pop().unwrap_or(null_mut())
+            })
+            .unwrap_or_else(|| HEAP.lock().allocate(class)),
             None => match large_order(layout) {
                 Some(order) => frame::alloc_frames(order)
                     .map_or(null_mut(), |frames| frames.to_virt().as_ptr()),
@@ -78,7 +98,19 @@ unsafe impl GlobalAlloc for KernelAllocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         match size_class(layout) {
-            Some(class) => unsafe { HEAP.lock().free(class, ptr) },
+            Some(class) => {
+                let cached = cache::with_objects(class, |magazine| {
+                    if !magazine.push(ptr) {
+                        let mut heap = HEAP.lock();
+                        magazine.drain_half(|object| unsafe { heap.free(class, object) });
+                        drop(heap);
+                        magazine.push(ptr);
+                    }
+                });
+                if cached.is_none() {
+                    unsafe { HEAP.lock().free(class, ptr) }
+                }
+            }
             None => {
                 large_order(layout).expect("freeing an impossible allocation");
                 frame::put_frames(direct_map_phys(ptr));
@@ -207,4 +239,13 @@ fn large_order(layout: Layout) -> Option<usize> {
 
 fn direct_map_phys(ptr: *mut u8) -> PhysAddr {
     PhysAddr::new(ptr as u64 - PHYS_OFFSET)
+}
+
+/// Returns an object from a CPU's magazine to its slab.
+///
+/// # Safety
+///
+/// `object` came from `Heap::allocate(class)` and is not in use.
+pub(super) unsafe fn free_to_slab(class: usize, object: *mut u8) {
+    unsafe { HEAP.lock().free(class, object) }
 }

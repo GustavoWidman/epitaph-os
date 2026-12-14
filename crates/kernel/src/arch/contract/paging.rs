@@ -15,9 +15,15 @@ pub trait Paging {
     /// The root that translates kernel addresses on the boot CPU.
     fn active_kernel_root() -> PhysAddr;
 
+    /// Whether `flush_page` and `flush_all` reach every CPU by
+    /// themselves; otherwise they act on this CPU only.
+    const FLUSH_BROADCASTS: bool;
+
     /// Orders new entries before any access that may walk them.
     fn publish_entries();
     fn flush_page(virt: VirtAddr);
+    /// Drops every non-global translation.
+    fn flush_all();
 
     /// Leaves the kernel half fully populated at the root level and the user
     /// half empty, dropping the loader's identity map.

@@ -27,13 +27,13 @@ pub(super) const TESTS: &[Test] = &[
 
 fn returns_memory() -> TestResult {
     let busybox = find_busybox()?;
-    let baseline = mm::stats().free_bytes;
+    let baseline = mm::settled_stats().free_bytes;
     static_busybox(busybox)?;
     pie_with_interpreter(busybox)?;
     script()?;
     foreign_machine(busybox)?;
     check(
-        mm::stats().free_bytes == baseline,
+        mm::settled_stats().free_bytes == baseline,
         "free memory did not return to its starting value",
     )
 }
@@ -203,7 +203,7 @@ fn static_busybox(busybox: &[u8]) -> TestResult {
         "bytes at the entry point differ from the file",
     )?;
     // The same bytes through the CPU's own translation of the user half.
-    unsafe { image.address_space.activate() };
+    image.address_space.activate();
     let seen = unsafe { core::slice::from_raw_parts(elf.entry as *const u8, 64) } == expected;
     user::deactivate();
     check(

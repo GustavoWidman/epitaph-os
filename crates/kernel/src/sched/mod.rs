@@ -2,9 +2,20 @@
 //!
 //! Kernel code is not preempted. The timer only sets `need_resched` when a
 //! time slice ends; a task switches when it blocks, yields or exits, and
-//! later on its way back to user space. A task runs only on its home CPU,
-//! so only that CPU pops its run queue and nothing runs a task while
-//! another CPU is still switching off its stack.
+//! later on its way back to user space.
+//!
+//! Each CPU has its own run queue under its own lock, and pops only its
+//! own. A woken task goes back to the CPU it ran on last unless that CPU is
+//! busy and another is idle. An idle CPU steals a runnable task from the
+//! back of another CPU's queue before it halts, and a CPU that queues work
+//! for another sends it a reschedule IPI when that queue was empty, which
+//! wakes it from its halt or starts the time slice of the task it runs.
+//!
+//! A task's stack is in use from the switch to it until the switch away
+//! has finished, which `on_cpu` marks; a CPU about to run a task another
+//! CPU has just left waits for that to clear. Lock order: a task's
+//! `wake_lock`, then one CPU's scheduler lock; no code holds two scheduler
+//! locks.
 
 mod task;
 pub mod timer;
@@ -15,21 +26,33 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
-use core::{ptr, sync::atomic::Ordering, time::Duration};
+use core::{
+    hint::spin_loop,
+    ptr,
+    sync::atomic::{fence, AtomicU64, Ordering},
+    time::Duration,
+};
 
 pub use task::{State, Task, TaskId};
 pub use wait::WaitQueue;
 
 use crate::{
     arch::{Arch, Context, Cpu, CurrentArch, Platform, User},
-    mm::{paging::MapError, stack::KernelStack},
-    percpu::{self, PerCpu},
+    mm::{
+        paging::MapError,
+        stack::{KernelStack, TASK_STACK_PAGES},
+        tlb,
+    },
+    percpu::{self, CpuSet, PerCpu, MAX_CPUS},
     process::Thread,
+    smp,
     time::{self, Instant},
 };
 
 const TIME_SLICE: Duration = Duration::from_millis(10);
-const KERNEL_STACK_PAGES: usize = 8;
+
+/// The CPUs whose current task is their idle task.
+static IDLE: AtomicU64 = AtomicU64::new(0);
 
 /// One CPU's scheduling state, under its lock in the per-CPU block.
 pub(crate) struct CpuSched {
@@ -43,6 +66,11 @@ pub(crate) struct CpuSched {
     /// The task this CPU just switched away from, held until the next one
     /// runs on its own stack.
     previous: Option<Arc<Task>>,
+    /// A runnable task switched away from because it may no longer run
+    /// here, to queue elsewhere once its stack is free.
+    leaving: Option<Arc<Task>>,
+    /// When this CPU last switched tasks.
+    switched_at: Instant,
 }
 
 impl CpuSched {
@@ -54,6 +82,8 @@ impl CpuSched {
             slice_end: None,
             idle: None,
             previous: None,
+            leaving: None,
+            switched_at: Instant::from_nanos(0),
         }
     }
 
@@ -78,9 +108,14 @@ impl CpuSched {
 pub fn init_cpu() {
     let cpu = percpu::this();
     let idle = Arc::new(Task::bootstrap("idle", cpu.id));
-    cpu.sched.lock().idle = Some(idle.clone());
+    {
+        let mut sched = cpu.sched.lock();
+        sched.idle = Some(idle.clone());
+        sched.switched_at = time::now();
+    }
     cpu.current
         .store(Arc::into_raw(idle).cast_mut(), Ordering::Release);
+    IDLE.fetch_or(1 << cpu.id, Ordering::AcqRel);
 }
 
 /// The task running on this CPU.
@@ -92,30 +127,53 @@ pub fn current() -> Arc<Task> {
     }
 }
 
-/// Starts a kernel thread on this CPU running `body`, then `exit`.
+/// Starts a kernel thread running `body`, then `exit`.
 pub fn spawn(
     name: &'static str,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    spawn_task(name, None, body)
+    spawn_task(name, None, CpuSet::ALL, body)
 }
 
-/// Starts a task with a user side. `body` runs in the kernel on the new
-/// task and is expected to enter user mode.
-pub fn spawn_user(
+/// Starts a kernel thread that runs only on `cpus`.
+pub fn spawn_on(
     name: &'static str,
-    thread: Thread,
+    cpus: CpuSet,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    spawn_task(name, Some(thread), body)
+    spawn_task(name, None, cpus, body)
+}
+
+/// Makes a task with a user side, which starts once it is passed to
+/// `wake`. `body` runs in the kernel on the new task and is expected to
+/// enter user mode.
+pub fn new_user_task(
+    name: &'static str,
+    thread: Thread,
+    cpus: CpuSet,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<Arc<Task>, MapError> {
+    new_task(name, Some(thread), cpus, body)
 }
 
 fn spawn_task(
     name: &'static str,
     thread: Option<Thread>,
+    cpus: CpuSet,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
-    let stack = KernelStack::new(KERNEL_STACK_PAGES)?;
+    let task = new_task(name, thread, cpus, body)?;
+    wake(&task);
+    Ok(task)
+}
+
+fn new_task(
+    name: &'static str,
+    thread: Option<Thread>,
+    cpus: CpuSet,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<Arc<Task>, MapError> {
+    let stack = KernelStack::new(TASK_STACK_PAGES)?;
     let body: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(body));
     let task = Arc::new(Task::new(
         name,
@@ -125,7 +183,7 @@ fn spawn_task(
         Box::into_raw(body) as usize,
         thread,
     ));
-    wake(&task);
+    task.store_affinity(cpus);
     Ok(task)
 }
 
@@ -161,58 +219,116 @@ pub fn reschedule_if_needed() {
 /// alone, so a wakeup can arrive after the task stopped waiting; every
 /// waiter re-checks what it waits for.
 pub fn wake(task: &Arc<Task>) {
-    let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
-    let mut sched = cpu.sched.lock();
-    if wake_locked(cpu, &mut sched, task) && ptr::eq(cpu, percpu::this()) {
-        // A remote CPU needs an IPI to rearm; nothing wakes remotely yet.
-        CurrentArch::arm_timer(sched.next_deadline());
+    let _waking = task.wake_lock.lock();
+    // Orders the waker's change to what the task waits for before this
+    // read of its state; `prepare_to_block` has the matching barrier.
+    fence(Ordering::SeqCst);
+    if task.state() != State::Blocked {
+        return;
     }
+    let home = task.cpu();
+    {
+        let cpu = percpu::get(home).expect("task belongs to a CPU that is not up");
+        let _sched = cpu.sched.lock();
+        if ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task)) {
+            // It has not switched away yet, and will not now.
+            task.set_state(State::Running);
+            return;
+        }
+    }
+    let target = percpu::get(choose_cpu(task, home)).expect("chose a CPU that is not up");
+    enqueue(target, task.clone());
 }
 
-/// Reports whether the task went into the run queue.
-fn wake_locked(cpu: &PerCpu, sched: &mut CpuSched, task: &Arc<Task>) -> bool {
-    if task.state() != State::Blocked {
-        return false;
+/// Where a woken task runs: the CPU it ran on last if that one is idle or
+/// no other is, else an idle CPU, looking from this CPU on so that wakers
+/// spread their tasks.
+fn choose_cpu(task: &Task, home: usize) -> usize {
+    let allowed = task.affinity().intersect(percpu::online());
+    let idle = CpuSet(IDLE.load(Ordering::Acquire)).intersect(allowed);
+    if idle.contains(home) {
+        return home;
     }
-    if ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task)) {
-        // It has not switched away yet, and will not now.
-        task.set_state(State::Running);
-        false
-    } else {
-        task.set_state(State::Runnable);
-        sched.queue.push_back(task.clone());
-        true
+    let me = percpu::this().id;
+    let from_me = |set: CpuSet| {
+        (0..MAX_CPUS)
+            .map(|step| (me + step) % MAX_CPUS)
+            .find(|&cpu| set.contains(cpu))
+    };
+    if let Some(cpu) = from_me(idle) {
+        return cpu;
+    }
+    if allowed.contains(home) {
+        return home;
+    }
+    from_me(allowed).unwrap_or(me)
+}
+
+/// Puts a runnable task at the back of `cpu`'s queue, and tells that CPU
+/// when its queue was empty: it may be halted, or running a task whose
+/// slice does not count while nothing waits.
+fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
+    let mut sched = cpu.sched.lock();
+    task.set_cpu(cpu.id);
+    task.set_state(State::Runnable);
+    let was_empty = sched.queue.is_empty();
+    sched.queue.push_back(task);
+    if ptr::eq(cpu, percpu::this()) {
+        CurrentArch::arm_timer(sched.next_deadline());
+    } else if was_empty {
+        drop(sched);
+        smp::kick(cpu);
     }
 }
 
 /// Marks the current task blocked; the next `schedule` switches away
-/// unless a `wake` comes first.
+/// unless a `wake` comes first. The full barrier orders the mark before
+/// the task's next look at what it waits for, against a waker that changes
+/// that and then reads the mark.
 fn prepare_to_block(task: &Task) {
-    task.set_state(State::Blocked);
+    task.set_state_fenced(State::Blocked);
 }
 
 /// Undoes `prepare_to_block` when the task found its condition after all.
 fn cancel_block(task: &Task) {
-    let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
-    let _sched = cpu.sched.lock();
+    let _waking = task.wake_lock.lock();
     if task.state() == State::Blocked {
         task.set_state(State::Running);
+    }
+}
+
+/// A task's place in one CPU's sleepers, taken back from that CPU however
+/// the task moved since.
+struct Sleeper {
+    cpu: usize,
+    key: (Instant, TaskId),
+}
+
+impl Sleeper {
+    fn add(task: &Arc<Task>, deadline: Instant) -> Sleeper {
+        let cpu = percpu::this();
+        let key = (deadline, task.id());
+        let mut sched = cpu.sched.lock();
+        sched.sleepers.insert(key, task.clone());
+        CurrentArch::arm_timer(sched.next_deadline());
+        Sleeper { cpu: cpu.id, key }
+    }
+
+    fn remove(self) {
+        let cpu = percpu::get(self.cpu).expect("a sleeper's CPU is up");
+        cpu.sched.lock().sleepers.remove(&self.key);
     }
 }
 
 /// Blocks the current task until `deadline` on the monotonic clock.
 pub fn sleep_until(deadline: Instant) {
     let task = current();
-    let key = (deadline, task.id());
     while time::now() < deadline {
-        let mut sched = percpu::this().sched.lock();
         prepare_to_block(&task);
-        sched.sleepers.insert(key, task.clone());
-        CurrentArch::arm_timer(sched.next_deadline());
-        drop(sched);
+        let sleeper = Sleeper::add(&task, deadline);
         schedule();
+        sleeper.remove();
     }
-    percpu::this().sched.lock().sleepers.remove(&key);
 }
 
 pub fn sleep(duration: Duration) {
@@ -225,30 +341,27 @@ pub fn sleep(duration: Duration) {
 /// marked blocked, so that wakeup is never lost.
 pub fn sleep_until_woken(deadline: Option<Instant>, mut woken: impl FnMut() -> bool) -> bool {
     let task = current();
-    let key = deadline.map(|deadline| (deadline, task.id()));
-    let result = loop {
+    loop {
         if woken() {
-            break true;
+            return true;
         }
         if deadline.is_some_and(|deadline| time::now() >= deadline) {
-            break false;
+            return false;
         }
         prepare_to_block(&task);
-        if let Some(key) = key {
-            let mut sched = percpu::this().sched.lock();
-            sched.sleepers.insert(key, task.clone());
-            CurrentArch::arm_timer(sched.next_deadline());
-        }
+        let sleeper = deadline.map(|deadline| Sleeper::add(&task, deadline));
         if woken() {
             cancel_block(&task);
-            break true;
+            if let Some(sleeper) = sleeper {
+                sleeper.remove();
+            }
+            return true;
         }
         schedule();
-    };
-    if let Some(key) = key {
-        percpu::this().sched.lock().sleepers.remove(&key);
+        if let Some(sleeper) = sleeper {
+            sleeper.remove();
+        }
     }
-    result
 }
 
 /// The timer interrupt: wakes due sleepers, runs due timers, ends the
@@ -257,14 +370,20 @@ pub(crate) fn on_timer_interrupt() {
     let cpu = percpu::this();
     let now = time::now();
     timer::run_due(now);
-    let mut sched = cpu.sched.lock();
-    while let Some(entry) = sched.sleepers.first_entry() {
-        if entry.key().0 > now {
-            break;
+    loop {
+        let due = {
+            let mut sched = cpu.sched.lock();
+            match sched.sleepers.first_entry() {
+                Some(entry) if entry.key().0 <= now => Some(entry.remove()),
+                _ => None,
+            }
+        };
+        match due {
+            Some(task) => wake(&task),
+            None => break,
         }
-        let task = entry.remove();
-        wake_locked(cpu, &mut sched, &task);
     }
+    let mut sched = cpu.sched.lock();
     if sched.slice_end.is_some_and(|end| end <= now) {
         sched.slice_end = None;
         cpu.need_resched.store(true, Ordering::Relaxed);
@@ -272,10 +391,46 @@ pub(crate) fn on_timer_interrupt() {
     CurrentArch::arm_timer(sched.next_deadline());
 }
 
+/// The reschedule IPI: serves TLB shootdowns, rearms the timer for a queue
+/// that may have filled, and moves the current task on if it may no longer
+/// run here.
+pub(crate) fn on_kick() {
+    tlb::poll();
+    crate::mm::drain_if_asked();
+    let cpu = percpu::this();
+    let sched = cpu.sched.lock();
+    let current = cpu.current.load(Ordering::Relaxed);
+    if !sched.is_idle(current) && !unsafe { (*current).affinity() }.contains(cpu.id) {
+        cpu.need_resched.store(true, Ordering::Relaxed);
+    }
+    CurrentArch::arm_timer(sched.next_deadline());
+}
+
+/// Lets `task` run only on `cpus`, which hold a CPU that is up. A task
+/// running elsewhere moves at its next switch, which its CPU is told to
+/// make soon; a queued one may be stolen by a CPU it was not allowed on.
+pub fn set_affinity(task: &Task, cpus: CpuSet) {
+    task.store_affinity(cpus);
+    let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
+    if cpus.contains(cpu.id) {
+        if task.state() == State::Runnable {
+            // An idle CPU it may now run on takes it from the queue.
+            kick_idle_cpu(cpus);
+        }
+        return;
+    }
+    if ptr::eq(cpu, percpu::this()) {
+        cpu.need_resched.store(true, Ordering::Relaxed);
+    } else {
+        smp::kick(cpu);
+    }
+}
+
 /// Switches to the next task in the queue, or the idle task. What happens
 /// to the current task follows its state: a running one goes to the back
 /// of the queue (and keeps the CPU if the queue is empty), a blocked one
-/// waits for `wake`, a dead one is reaped.
+/// waits for `wake`, a dead one is reaped. A running task that may no
+/// longer run here goes to a CPU it may run on.
 fn schedule() {
     let interrupts = CurrentArch::cpu().disable_interrupts();
     let cpu = percpu::this();
@@ -284,83 +439,194 @@ fn schedule() {
 
     let prev = cpu.current.load(Ordering::Relaxed);
     let prev_state = unsafe { (*prev).state() };
-    if prev_state == State::Running && sched.queue.is_empty() {
+    let prev_idle = sched.is_idle(prev);
+    let stays = prev_idle || unsafe { (*prev).affinity() }.contains(cpu.id);
+    if prev_state == State::Running && stays && sched.queue.is_empty() {
         drop(sched);
         CurrentArch::cpu().restore_interrupts(interrupts);
         return;
     }
     debug_assert!(prev_state != State::Runnable);
-    debug_assert!(prev_state == State::Running || !sched.is_idle(prev));
+    debug_assert!(prev_state == State::Running || !prev_idle);
 
     // The CPU's reference to the current task moves to the queue (if it
     // stays runnable) and to `previous`.
     let prev = unsafe { Arc::from_raw(prev) };
-    if prev_state == State::Running && !sched.is_idle(Arc::as_ptr(&prev)) {
+    if prev_state == State::Running && !prev_idle {
         prev.set_state(State::Runnable);
-        sched.queue.push_back(prev.clone());
+        if stays {
+            sched.queue.push_back(prev.clone());
+        } else {
+            sched.leaving = Some(prev.clone());
+        }
     }
     let next = match sched.queue.pop_front() {
         Some(next) => next,
         None => sched.idle.clone().expect("scheduler not initialized"),
     };
     next.set_state(State::Running);
-    sched.slice_end = (!sched.is_idle(Arc::as_ptr(&next))).then(|| time::now() + TIME_SLICE);
+    let next_idle = sched.is_idle(Arc::as_ptr(&next));
+    if !next_idle && !next.affinity().contains(cpu.id) {
+        // Stolen or queued before its affinity changed: it moves on at
+        // its next switch.
+        cpu.need_resched.store(true, Ordering::Relaxed);
+    }
+    let now = time::now();
+    let spent = now.saturating_duration_since(sched.switched_at).as_nanos() as u64;
+    let account = if prev_idle {
+        &cpu.idle_nanos
+    } else {
+        &cpu.busy_nanos
+    };
+    account.fetch_add(spent, Ordering::Relaxed);
+    sched.switched_at = now;
+    if next_idle {
+        IDLE.fetch_or(1 << cpu.id, Ordering::AcqRel);
+    } else if prev_idle {
+        IDLE.fetch_and(!(1 << cpu.id), Ordering::AcqRel);
+    }
+    sched.slice_end = (!next_idle).then(|| now + TIME_SLICE);
     cpu.kernel_stack_top
         .store(next.kernel_stack_top(), Ordering::Relaxed);
     CurrentArch::set_kernel_stack(&cpu.arch, next.kernel_stack_top());
     CurrentArch::arm_timer(sched.next_deadline());
-
-    switch_user_state(&prev, &next);
+    let waiting = !sched.queue.is_empty();
 
     let save = prev.saved_sp();
     let next = Arc::into_raw(next);
     cpu.current.store(next.cast_mut(), Ordering::Relaxed);
-    sched.previous = Some(prev);
+    sched.previous = Some(prev.clone());
     drop(sched);
+    if waiting {
+        kick_idle_cpu(CpuSet::ALL);
+    }
 
-    unsafe { CurrentArch::switch(save, *(*next).saved_sp()) };
+    let next = unsafe { &*next };
+    // The CPU that ran `next` last may still be switching off its stack.
+    while next.on_cpu.load(Ordering::Acquire) {
+        tlb::poll();
+        spin_loop();
+    }
+    next.on_cpu.store(true, Ordering::Relaxed);
+    switch_user_state(&prev, next);
+    // Nothing may stay on a stack that a dead task never comes back to.
+    drop(prev);
+
+    unsafe { CurrentArch::switch(save, *next.saved_sp()) };
 
     finish_switch();
     CurrentArch::cpu().restore_interrupts(interrupts);
 }
 
+/// How long `cpu` has run tasks and how long it has idled since it came
+/// up, in nanoseconds.
+pub fn cpu_times(cpu: &PerCpu) -> (u64, u64) {
+    let sched = cpu.sched.lock();
+    let mut busy = cpu.busy_nanos.load(Ordering::Relaxed);
+    let mut idle = cpu.idle_nanos.load(Ordering::Relaxed);
+    let since = time::now()
+        .saturating_duration_since(sched.switched_at)
+        .as_nanos() as u64;
+    if sched.is_idle(cpu.current.load(Ordering::Relaxed)) {
+        idle += since;
+    } else {
+        busy += since;
+    }
+    (busy, idle)
+}
+
+/// Wakes an idle CPU of `cpus`, which then steals from a queue that has
+/// work waiting.
+fn kick_idle_cpu(cpus: CpuSet) {
+    let me = percpu::this().id;
+    let idle = IDLE.load(Ordering::Acquire) & cpus.0 & !(1 << me);
+    if idle != 0 {
+        if let Some(cpu) = percpu::get(idle.trailing_zeros() as usize) {
+            smp::kick(cpu);
+        }
+    }
+}
+
 /// Parks the user registers of `prev` and loads those of `next`, and
-/// makes the CPU translate `next`'s user addresses. The kernel never
-/// touches FPU, SIMD or TLS registers, so they can change before the
-/// stack does.
+/// makes the CPU translate `next`'s user addresses. A kernel thread keeps
+/// whatever address space the CPU has. The kernel never touches FPU, SIMD
+/// or TLS registers, so they can change before the stack does.
 fn switch_user_state(prev: &Task, next: &Task) {
     if let Some(thread) = prev.user() {
         unsafe { CurrentArch::save_user_context(thread.context()) };
     }
-    match next.user() {
-        Some(thread) => {
-            unsafe { CurrentArch::restore_user_context(thread.context()) };
-            thread.activate_address_space();
-        }
-        None => crate::mm::user::deactivate(),
+    if let Some(thread) = next.user() {
+        unsafe { CurrentArch::restore_user_context(thread.context()) };
+        thread.activate_address_space();
     }
 }
 
 /// Runs on the new task's stack right after a switch, with interrupts
-/// masked.
+/// masked: frees the previous task's stack for other CPUs, or for good if
+/// it died, and queues a task that had to leave this CPU.
 fn finish_switch() {
-    let previous = percpu::this().sched.lock().previous.take();
+    let (previous, leaving) = {
+        let mut sched = percpu::this().sched.lock();
+        (sched.previous.take(), sched.leaving.take())
+    };
     if let Some(task) = previous {
+        task.on_cpu.store(false, Ordering::Release);
         if task.state() == State::Dead {
             task.release_stack();
         }
     }
+    if let Some(task) = leaving {
+        let home = task.cpu();
+        let target = percpu::get(choose_cpu(&task, home)).expect("chose a CPU that is not up");
+        enqueue(target, task);
+    }
 }
 
-/// The idle task's loop: run whatever is runnable, else sleep until an
-/// interrupt makes something runnable.
+/// Takes a runnable task that may run on `cpu` from the back of another
+/// CPU's queue.
+fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
+    let online = percpu::online();
+    for step in 1..MAX_CPUS {
+        let id = (cpu.id + step) % MAX_CPUS;
+        if !online.contains(id) {
+            continue;
+        }
+        let Some(other) = percpu::get(id) else {
+            continue;
+        };
+        let Some(mut sched) = other.sched.try_lock() else {
+            continue;
+        };
+        if let Some(at) = sched
+            .queue
+            .iter()
+            .rposition(|task| task.affinity().contains(cpu.id))
+        {
+            let task = sched.queue.remove(at).expect("found above");
+            task.set_cpu(cpu.id);
+            return Some(task);
+        }
+    }
+    None
+}
+
+/// The idle task's loop: run whatever is runnable here or can be taken
+/// from another CPU, else sleep until an interrupt makes something
+/// runnable.
 pub fn idle() -> ! {
     loop {
         CurrentArch::cpu().disable_interrupts();
-        if percpu::this().sched.lock().queue.is_empty() {
-            CurrentArch::cpu().wait_for_interrupt();
-        } else {
-            schedule();
+        let cpu = percpu::this();
+        let empty = cpu.sched.lock().queue.is_empty();
+        if empty {
+            match steal(cpu) {
+                Some(task) => cpu.sched.lock().queue.push_back(task),
+                None => {
+                    CurrentArch::cpu().wait_for_interrupt();
+                    continue;
+                }
+            }
         }
+        schedule();
     }
 }

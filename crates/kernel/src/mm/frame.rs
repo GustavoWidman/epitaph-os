@@ -3,7 +3,7 @@
 
 use core::{
     ptr, slice,
-    sync::atomic::{AtomicU32, AtomicU8, Ordering},
+    sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering},
 };
 
 use epitaph_boot::{
@@ -11,7 +11,7 @@ use epitaph_boot::{
     UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE, UEFI_MEMORY_TYPE_LOADER_CODE,
 };
 
-use super::{InitError, MemoryStats, PhysAddr, PAGE_SIZE};
+use super::{cache, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
 use crate::sync::IrqSpinLock;
 
 /// Largest block is `2^MAX_ORDER` frames (4 MiB).
@@ -104,6 +104,21 @@ static FRAMES: IrqSpinLock<FreeLists> = IrqSpinLock::new(FreeLists {
     free_pages: 0,
 });
 
+/// Pages below 1 MiB the allocator never hands out, for code a CPU runs
+/// in real mode.
+pub const LOW_PAGES: usize = 4;
+const LOW_END_PFN: usize = 0x100;
+static LOW_RUN: AtomicUsize = AtomicUsize::new(0);
+
+/// The first of `LOW_PAGES` free pages below 1 MiB that the allocator
+/// kept back, if the firmware left any.
+pub fn low_pages() -> Option<PhysAddr> {
+    match LOW_RUN.load(Ordering::Relaxed) {
+        0 => None,
+        pfn => Some(PhysAddr::from_pfn(pfn)),
+    }
+}
+
 /// Read-only after `init`, so `page_info` needs no lock.
 static mut PAGES: &[PageInfo] = &[];
 static mut BASE_PFN: usize = 0;
@@ -149,18 +164,39 @@ pub(super) fn init(
     }
     let pages: &'static [PageInfo] = unsafe { slice::from_raw_parts(array, frame_count) };
 
+    let low = usable.clone().find_map(|descriptor| {
+        let start = PhysAddr::new(descriptor.physical_start).pfn().max(1);
+        let end = PhysAddr::new(descriptor.end()).pfn().min(LOW_END_PFN);
+        [start, array_pfns.end]
+            .into_iter()
+            .map(|first| first..first + LOW_PAGES)
+            .find(|run| {
+                run.start >= start
+                    && run.end <= end
+                    && (run.end <= array_pfns.start || run.start >= array_pfns.end)
+            })
+    });
+    let mut holes = [array_pfns.clone(), low.clone().unwrap_or(0..0)];
+    holes.sort_by_key(|hole| hole.start);
+
     let mut frames = FRAMES.lock();
     frames.pages = pages;
     frames.base_pfn = base_pfn;
     for descriptor in usable {
-        let start = PhysAddr::new(descriptor.physical_start).pfn();
+        let mut start = PhysAddr::new(descriptor.physical_start).pfn();
         let end = PhysAddr::new(descriptor.end()).pfn();
-        frames.add_range(start.max(array_pfns.end).min(end), end);
-        frames.add_range(start, end.min(array_pfns.start));
+        for hole in &holes {
+            frames.add_range(start, end.min(hole.start).max(start));
+            start = start.max(hole.end).min(end);
+        }
+        frames.add_range(start, end);
     }
     unsafe {
         PAGES = pages;
         BASE_PFN = base_pfn;
+    }
+    if let Some(low) = low {
+        LOW_RUN.store(low.start, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -179,9 +215,72 @@ fn clear_firmware_code(descriptor: &EfiMemoryDescriptor) {
 }
 
 /// Allocates `2^order` contiguous frames with a reference count of one.
+/// A single frame comes from this CPU's cache when it has one.
 pub fn alloc_frames(order: usize) -> Option<PhysAddr> {
+    if order == 0 {
+        if let Some(pfn) = cache::with_frames(take_cached).flatten() {
+            let frame = PhysAddr::from_pfn(pfn as usize);
+            page_info(frame).refcount.store(1, Ordering::Release);
+            return Some(frame);
+        }
+    }
     let pfn = FRAMES.lock().allocate(order)?;
     Some(PhysAddr::from_pfn(pfn))
+}
+
+/// A frame from the cache, which refills from the free lists when empty.
+/// Cached frames are allocated blocks of order 0 that nobody owns.
+fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>) -> Option<u32> {
+    if let Some(pfn) = frames.pop() {
+        cache::count_cached(-1);
+        return Some(pfn);
+    }
+    let wanted = frames.refill_count();
+    let mut lists = FRAMES.lock();
+    let mut added = 0;
+    for _ in 0..wanted {
+        let Some(pfn) = lists.allocate(0) else {
+            break;
+        };
+        lists
+            .info(pfn)
+            .unwrap()
+            .refcount
+            .store(0, Ordering::Relaxed);
+        frames.push(pfn as u32);
+        added += 1;
+    }
+    drop(lists);
+    cache::count_cached(added);
+    let pfn = frames.pop()?;
+    cache::count_cached(-1);
+    Some(pfn)
+}
+
+/// Gives a frame from a CPU's cache back to the free lists.
+pub(super) fn free_cached(pfn: usize) {
+    FRAMES.lock().free(pfn, 0);
+}
+
+/// Puts a frame nobody owns any more back, into this CPU's cache when it
+/// is a single frame.
+fn release(pfn: usize, order: usize) {
+    if order == 0 {
+        let cached = cache::with_frames(|frames| {
+            if !frames.push(pfn as u32) {
+                let mut lists = FRAMES.lock();
+                frames.drain_half(|pfn| lists.free(pfn as usize, 0));
+                drop(lists);
+                cache::count_cached(-(cache::FRAMES as isize / 2));
+                frames.push(pfn as u32);
+            }
+            cache::count_cached(1);
+        });
+        if cached.is_some() {
+            return;
+        }
+    }
+    FRAMES.lock().free(pfn, order);
 }
 
 /// Like `alloc_frames`, with the frames filled with zeroes.
@@ -193,8 +292,13 @@ pub fn alloc_zeroed_frames(order: usize) -> Option<PhysAddr> {
 
 /// Returns a block from `alloc_frames` regardless of its reference count.
 pub fn free_frames(frames: PhysAddr, order: usize) {
-    page_info(frames).refcount.store(0, Ordering::Release);
-    FRAMES.lock().free(frames.pfn(), order);
+    let info = page_info(frames);
+    assert!(
+        info.state() == FrameState::Allocated && info.order() == order,
+        "freeing a frame that is not an allocated block of this order"
+    );
+    info.refcount.store(0, Ordering::Release);
+    release(frames.pfn(), order);
 }
 
 /// Drops one owner of an allocated block and frees it when none remain.
@@ -203,7 +307,7 @@ pub fn put_frames(frames: PhysAddr) {
     let previous = info.refcount.fetch_sub(1, Ordering::AcqRel);
     assert!(previous != 0, "reference count underflow");
     if previous == 1 {
-        FRAMES.lock().free(frames.pfn(), info.order());
+        release(frames.pfn(), info.order());
     }
 }
 
@@ -226,9 +330,10 @@ pub fn page_info(frame: PhysAddr) -> &'static PageInfo {
 
 pub fn stats() -> MemoryStats {
     let frames = FRAMES.lock();
+    let cached = cache::CACHED_FRAMES.load(Ordering::Relaxed);
     MemoryStats {
         total_bytes: (frames.total_pages * PAGE_SIZE) as u64,
-        free_bytes: (frames.free_pages * PAGE_SIZE) as u64,
+        free_bytes: ((frames.free_pages + cached) * PAGE_SIZE) as u64,
     }
 }
 

@@ -57,10 +57,18 @@ impl Paging for X86_64 {
         PhysAddr::new(read_cr3() & ADDRESS_MASK)
     }
 
+    const FLUSH_BROADCASTS: bool = false;
+
     fn publish_entries() {}
 
     fn flush_page(virt: VirtAddr) {
         unsafe { asm!("invlpg [{}]", in(reg) virt.as_u64(), options(nostack, preserves_flags)) };
+    }
+
+    /// No entry is global, so reloading CR3 drops them all.
+    fn flush_all() {
+        let root = read_cr3();
+        unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
     }
 
     fn init_kernel_address_space() {

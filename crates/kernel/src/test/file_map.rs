@@ -175,11 +175,11 @@ fn returns_memory() -> TestResult {
     // stay for good, so they come before the baseline.
     shared_and_private()?;
     page_outlives_its_file()?;
-    let baseline = mm::stats().free_bytes;
+    let baseline = mm::settled_stats().free_bytes;
     shared_and_private()?;
     page_outlives_its_file()?;
     check(
-        mm::stats().free_bytes == baseline,
+        mm::settled_stats().free_bytes == baseline,
         "free memory did not return to its starting value",
     )
 }

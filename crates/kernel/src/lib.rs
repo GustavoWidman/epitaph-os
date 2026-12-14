@@ -25,6 +25,7 @@ pub mod procfs;
 pub mod random;
 pub mod sched;
 pub mod signalfd;
+pub mod smp;
 pub mod sync;
 mod syscall;
 #[cfg(feature = "ktest")]
@@ -76,7 +77,9 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     );
 
     dev::console::init();
-    percpu::init_cpu(0);
+    let boot_cpu = percpu::create(0, CurrentArch::hardware_id());
+    percpu::install(boot_cpu);
+    percpu::set_online(boot_cpu);
     let madt = match acpi::Madt::read(boot_info.rsdp_addr) {
         Ok(madt) => madt,
         Err(err) => fail(format_args!("cannot read the ACPI MADT: {err:?}")),
@@ -86,11 +89,13 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     time::init();
     sched::init_cpu();
     kprintln!(
-        "Epitaph cpu {} up clock_hz={} realtime_s={}",
+        "Epitaph cpu {} up hardware_id={:#x} clock_hz={} realtime_s={}",
         percpu::this().id,
+        percpu::this().hardware_id,
         CurrentArch::clock_hz(),
         time::realtime().as_secs(),
     );
+    smp::start_secondary_cpus(&madt);
 
     if let Err(err) = sched::spawn("init", finish_boot) {
         fail(format_args!("cannot start the init thread: {err:?}"));

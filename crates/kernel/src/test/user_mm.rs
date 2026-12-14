@@ -26,7 +26,7 @@ pub(super) const TESTS: &[Test] = &[
 ];
 
 fn returns_memory() -> TestResult {
-    let baseline = mm::stats().free_bytes;
+    let baseline = mm::settled_stats().free_bytes;
     {
         let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
         demand_zero(&mut space)?;
@@ -37,7 +37,7 @@ fn returns_memory() -> TestResult {
     }
     fork()?;
     check(
-        mm::stats().free_bytes == baseline,
+        mm::settled_stats().free_bytes == baseline,
         "free memory did not return to its starting value",
     )
 }
@@ -426,7 +426,7 @@ fn cow_returns_memory() -> TestResult {
     // A first fork allocates the intermediate tables of the dynamic region
     // that stay for good, so it runs before the baseline is taken.
     drop(AddressSpace::new().map_err(|_| "no memory for an address space")?);
-    let baseline = mm::stats().free_bytes;
+    let baseline = mm::settled_stats().free_bytes;
     {
         let mut parent = AddressSpace::new().map_err(|_| "no memory for an address space")?;
         let pages = anonymous(&mut parent, Placement::Anywhere, 4, RW, Sharing::Private)?;
@@ -456,7 +456,7 @@ fn cow_returns_memory() -> TestResult {
             .map_err(|_| "writing the last holder of a shared page failed")?;
     }
     check(
-        mm::stats().free_bytes == baseline,
+        mm::settled_stats().free_bytes == baseline,
         "free memory did not return to its starting value after the forks",
     )
 }
