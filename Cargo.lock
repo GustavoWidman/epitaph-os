@@ -646,6 +646,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtio"
+version = "0.43.0"
+
+[[package]]
 name = "wasip2"
 version = "1.0.3+wasi-0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
