@@ -24,3 +24,5 @@ epitaph * user::threads
 epitaph * user::tmp_file
 epitaph * user::trap_usr1
 epitaph * user::uname_machine
+epitaph * console::tty_ctrl_c
+epitaph * console::tty_ctrl_z
