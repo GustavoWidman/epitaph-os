@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::ValueEnum;
 
@@ -127,6 +128,15 @@ impl Image {
             Self::Nix | Self::Disk | Self::Bench => "2G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
+        }
+    }
+
+    /// How long a boot of it may run. The disk boot runs the most tests,
+    /// each of which may drop the page cache and read the disk again.
+    pub(crate) fn boot_timeout(self) -> Duration {
+        match self {
+            Self::Disk => Duration::from_secs(90),
+            _ => Duration::from_secs(60),
         }
     }
 
