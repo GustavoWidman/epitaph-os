@@ -9,6 +9,7 @@ use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded},
     fs,
+    mm::user::{FileObject, MemoryObject},
     sched::Task,
 };
 
@@ -154,5 +155,10 @@ impl ExecFile for VfsFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         let offset = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
         self.0.pread(buf, offset)
+    }
+
+    fn memory_object(&self) -> Option<Arc<dyn MemoryObject>> {
+        let object = FileObject::new(self.0.path()?.clone())?;
+        Some(Arc::new(object))
     }
 }

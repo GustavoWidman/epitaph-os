@@ -57,7 +57,10 @@ fn fork_exit_wait() {
 }
 
 fn spawn_true_wait() {
-    let _ = Command::new("/bin/true").status();
+    match Command::new("/bin/true").status() {
+        Ok(status) if status.success() => {}
+        other => cases::fail(format!("/bin/true did not run: {other:?}")),
+    }
 }
 
 fn pipe_throughput() -> f64 {
