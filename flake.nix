@@ -34,6 +34,10 @@
           name = "epitaph-qemu-firmware";
           paths = [ firmwarePkgs.x86_64.OVMF firmwarePkgs.aarch64.OVMF ];
         };
+        linuxHeaders = {
+          x86_64 = nixpkgs.legacyPackages.x86_64-linux.linuxHeaders;
+          aarch64 = nixpkgs.legacyPackages.aarch64-linux.linuxHeaders;
+        };
         bootAssets = systemd-boot-assets.packages.${system}.default;
         busybox = {
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.pkgsStatic.busybox;
@@ -70,6 +74,9 @@
 
           shellHook = ''
             export RUST_SRC_PATH="${rustToolchain}/lib/rustlib/src/rust/library"
+            export EPITAPH_LINUX_HEADERS_X86_64="${linuxHeaders.x86_64}"
+            export EPITAPH_LINUX_HEADERS_AARCH64="${linuxHeaders.aarch64}"
+            export EPITAPH_CLANG="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
           '' + imageShellHook;
         };
       });
