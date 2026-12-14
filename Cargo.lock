@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.30.0"
+version = "0.32.0"
 
 [[package]]
 name = "anstream"
@@ -134,7 +134,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "cpio"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "cpio",
 ]
@@ -156,7 +156,7 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "epitaph-boot"
-version = "0.31.0"
+version = "0.32.0"
 
 [[package]]
 name = "equivalent"
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "epitaph-boot",
 ]
@@ -303,7 +303,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "loader"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "epitaph-boot",
  "uefi",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "clap",
  "cpio",
