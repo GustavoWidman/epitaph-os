@@ -1,5 +1,6 @@
 //! `prctl` names the thread, reports and sets dumpability and kills a child
-//! whose parent ends; the scheduling and id calls describe one CPU and root;
+//! whose parent ends; the thread runs on a CPU its affinity holds, and the
+//! id calls describe root;
 //! `close_range` closes or marks a range of descriptors.
 
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
@@ -128,7 +129,7 @@ fn death_signal() {
     }
 }
 
-fn one_cpu_and_root() {
+fn cpu_and_root() {
     let mut mask = [0u64; 2];
     // SAFETY: `mask` has the 16 bytes passed.
     let got = unsafe { sched_getaffinity(0, 16, mask.as_mut_ptr()) };
@@ -138,8 +139,15 @@ fn one_cpu_and_root() {
     }
     // SAFETY: no arguments.
     let cpu = unsafe { sched_getcpu() };
-    if cpu != 0 {
-        fail(format!("sched_getcpu returned {cpu}"));
+    let allowed = usize::try_from(cpu)
+        .ok()
+        .filter(|&cpu| cpu < 128)
+        .is_some_and(|cpu| mask[cpu / 64] & (1 << (cpu % 64)) != 0);
+    if !allowed {
+        fail(format!(
+            "sched_getcpu returned {cpu}, outside the affinity mask {:#x}{:016x}",
+            mask[1], mask[0]
+        ));
     }
     let mut ids = [7u32; 3];
     // SAFETY: each pointer names one element of `ids`.
@@ -192,6 +200,6 @@ fn main() {
     names_itself();
     dumpable();
     death_signal();
-    one_cpu_and_root();
+    cpu_and_root();
     close_range();
 }
