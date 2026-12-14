@@ -14,7 +14,11 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{net::SocketAddr, time::Duration};
+use core::{
+    net::SocketAddr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use abi::{Errno, Ioctl};
 use net::{
@@ -70,14 +74,25 @@ fn find(key: Key) -> Option<Arc<TcpSocket>> {
         .map(|(_, socket)| socket.clone())
 }
 
-fn hash(key: Key, socket: Arc<TcpSocket>) -> Result<(), Errno> {
+/// Puts `socket` in the table under `key`. A connection in `TIME_WAIT`
+/// long enough under the same key gives its place up, as Linux's
+/// `tcp_tw_reuse` lets it on loopback, and comes back for the caller to
+/// finish once it holds no lock.
+fn hash(key: Key, socket: Arc<TcpSocket>) -> Result<Option<Arc<TcpSocket>>, Errno> {
     let mut bucket = bucket(key).lock();
-    if bucket.iter().any(|(held, _)| *held == key) {
+    let Some(index) = bucket.iter().position(|(held, _)| *held == key) else {
+        bucket.push((key, socket));
+        return Ok(None);
+    };
+    if !bucket[index].1.recyclable() {
         return Err(Errno::EADDRNOTAVAIL);
     }
-    bucket.push((key, socket));
-    Ok(())
+    Ok(Some(core::mem::replace(&mut bucket[index].1, socket)))
 }
+
+/// How long a connection waits in `TIME_WAIT` before a new connection
+/// may take its addresses, as Linux's `tcp_tw_reuse` has it.
+const RECYCLE_AFTER: Duration = Duration::from_secs(1);
 
 fn unhash(key: Key, socket: *const TcpSocket) {
     bucket(key)
@@ -197,6 +212,10 @@ pub struct TcpSocket {
     pub family: Family,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
+    /// When the connection, closed by the program, entered `TIME_WAIT`,
+    /// in nanoseconds of the stack's clock; 0 before. Read without the
+    /// lock when a new connection looks for addresses.
+    time_wait_since: AtomicU64,
 }
 
 /// What a send copies from.
@@ -269,7 +288,14 @@ impl TcpSocket {
                 released: false,
             }),
             head: Arc::new(Head::new()),
+            time_wait_since: AtomicU64::new(0),
         })
+    }
+
+    /// Whether a new connection may take this one's addresses.
+    fn recyclable(&self) -> bool {
+        let since = self.time_wait_since.load(Ordering::Relaxed);
+        since != 0 && now().since(net::Instant(since)) >= RECYCLE_AFTER
     }
 
     fn this(&self) -> Arc<TcpSocket> {
@@ -303,7 +329,7 @@ impl TcpSocket {
             return Err(Errno::EINVAL);
         }
         let entry = self.entry(&state, addr, false, None);
-        let port = PORTS.bind(entry, false)?;
+        let port = PORTS.bind(entry, None)?;
         state.local = Some(SocketAddr::new(addr.ip(), port));
         state.bound = true;
         Ok(())
@@ -322,7 +348,7 @@ impl TcpSocket {
         if !state.bound {
             let addr = SocketAddr::new(self.family.any(), 0);
             let entry = self.entry(&state, addr, false, None);
-            let port = PORTS.bind(entry, false)?;
+            let port = PORTS.bind(entry, None)?;
             state.local = Some(SocketAddr::new(addr.ip(), port));
             state.bound = true;
         }
@@ -340,20 +366,27 @@ impl TcpSocket {
     /// family after unmapping.
     pub fn connect(&self, remote: SocketAddr, nonblocking: bool) -> Result<(), Errno> {
         let mut out = Queue::new();
-        let result = self.start_connect(remote, &mut out);
-        out.flush();
-        match result? {
-            true => {}
-            false => return Ok(()),
+        let mut recycled = None;
+        let result = self.start_connect(remote, &mut recycled, &mut out);
+        if let Some(old) = recycled {
+            old.abort();
         }
+        out.flush();
+        result?;
         if nonblocking {
             return Err(Errno::EINPROGRESS);
         }
         self.wait_connected()
     }
 
-    /// Sends the SYN; true when the connection must still be waited for.
-    fn start_connect(&self, remote: SocketAddr, out: &mut Queue) -> Result<bool, Errno> {
+    /// Sends the SYN. A connection in `TIME_WAIT` whose addresses the new
+    /// one takes goes in `recycled`.
+    fn start_connect(
+        &self,
+        remote: SocketAddr,
+        recycled: &mut Option<Arc<TcpSocket>>,
+        out: &mut Queue,
+    ) -> Result<(), Errno> {
         let mut state = self.state.lock();
         match &state.phase {
             Phase::Listening(_) => return Err(Errno::EISCONN),
@@ -376,23 +409,45 @@ impl TcpSocket {
             }
             _ => super::source_for(remote.ip())?,
         };
+        let automatic = state.local.is_none();
         let port = match state.local {
             Some(local) => local.port(),
             None => {
+                // A port other connections hold is shared unless one of
+                // them has the same addresses and cannot give them up.
+                let shares = |held: &Entry<TcpSocket>| {
+                    held.remote.is_some()
+                        && !held.listening
+                        && (held.remote != Some(remote)
+                            || held.addr != src
+                            || held.socket.upgrade().is_some_and(|held| held.recyclable()))
+                };
                 let entry = self.entry(&state, SocketAddr::new(src, 0), false, Some(remote));
-                let port = PORTS.bind(entry, true)?;
+                // Linux reports running out of ports to connect from so.
+                let port = PORTS
+                    .bind(entry, Some(&shares))
+                    .map_err(|_| Errno::EADDRNOTAVAIL)?;
                 state.bound = true;
                 port
             }
         };
         let local = SocketAddr::new(src, port);
+        let key = (local, remote);
+        match hash(key, self.this()) {
+            Ok(old) => *recycled = old,
+            Err(err) => {
+                if automatic {
+                    PORTS.remove(port, self);
+                    state.bound = false;
+                }
+                return Err(err);
+            }
+        }
         state.local = Some(
             state
                 .local
                 .map_or(local, |bound| SocketAddr::new(bound.ip(), port)),
         );
-        let key = (local, remote);
-        hash(key, self.this())?;
         state.hashed = Some(key);
         PORTS.update(port, self, |entry| entry.remote = Some(remote))?;
         let iss = initial_sequence(local, remote);
@@ -403,7 +458,7 @@ impl TcpSocket {
         state.phase = Phase::Connected(connection);
         state.error = None;
         self.arm(&mut state);
-        Ok(true)
+        Ok(())
     }
 
     fn wait_connected(&self) -> Result<(), Errno> {
@@ -922,6 +977,14 @@ impl TcpSocket {
 
     /// What a change of the connection leaves to do outside the lock.
     fn after(&self, state: &mut State, events: Events) -> After {
+        if let Phase::Connected(connection) = &state.phase {
+            if state.released
+                && connection.state() == TcpState::TimeWait
+                && self.time_wait_since.load(Ordering::Relaxed) == 0
+            {
+                self.time_wait_since.store(now().nanos(), Ordering::Relaxed);
+            }
+        }
         let mut after = After {
             notify: poll_events(events),
             ..After::default()
@@ -1082,7 +1145,11 @@ impl TcpSocket {
             }
             child
         };
-        if hash((local, remote), child.clone()).is_err() {
+        let hashed = hash((local, remote), child.clone());
+        if let Ok(Some(old)) = &hashed {
+            old.abort();
+        }
+        if hashed.is_err() {
             if let Phase::Listening(listen) = &mut self.state.lock().phase {
                 listen.half_open = listen.half_open.saturating_sub(1);
             }

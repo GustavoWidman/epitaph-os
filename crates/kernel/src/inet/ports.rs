@@ -97,6 +97,9 @@ impl<S> Entry<S> {
     }
 }
 
+/// Whether a connection may share a port with a held entry.
+pub type Shares<'a, S> = &'a dyn Fn(&Entry<S>) -> bool;
+
 pub struct Ports<S> {
     shards: [IrqSpinLock<Vec<Entry<S>>>; SHARDS],
     /// Where the next ephemeral search starts.
@@ -122,9 +125,10 @@ impl<S> Ports<S> {
     }
 
     /// Takes `entry.port`, or with port 0 an ephemeral port, for the
-    /// entry. `exclusive` asks for a port no socket holds at all, as an
-    /// automatic bind for `connect` does.
-    pub fn bind(&self, mut entry: Entry<S>, exclusive: bool) -> Result<u16, Errno> {
+    /// entry. An automatic bind for `connect` passes `shares`, which says
+    /// whether the new connection may share a port with a held entry; a
+    /// port is taken only when it may share it with every one.
+    pub fn bind(&self, mut entry: Entry<S>, shares: Option<Shares<'_, S>>) -> Result<u16, Errno> {
         if entry.port != 0 {
             let mut shard = self.shard(entry.port).lock();
             let port = entry.port;
@@ -148,8 +152,8 @@ impl<S> Ports<S> {
         for step in 0..count {
             let port = low + ((start.wrapping_add(step)) % count) as u16;
             let mut shard = self.shard(port).lock();
-            let free = if exclusive {
-                !shard.iter().any(|held| held.port == port)
+            let free = if let Some(shares) = shares {
+                shard.iter().filter(|held| held.port == port).all(shares)
             } else {
                 entry.port = port;
                 !shard

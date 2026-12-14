@@ -206,7 +206,7 @@ impl UdpSocket {
 
     /// Takes a port for `addr`, an ephemeral one for port 0.
     fn take_port(&self, state: &mut State, addr: SocketAddr) -> Result<(), Errno> {
-        let port = PORTS.bind(self.entry(state, addr), false)?;
+        let port = PORTS.bind(self.entry(state, addr), None)?;
         state.local = Some(SocketAddr::new(addr.ip(), port));
         Ok(())
     }
