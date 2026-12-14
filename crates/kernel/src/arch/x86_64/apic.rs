@@ -1,24 +1,31 @@
 //! The legacy PIC (masked), the local APIC and the I/O APIC.
 //!
 //! Vectors: 0x20-0x2f the remapped, masked PIC (only its spurious IRQs 7
-//! and 15 can land there), 0x30 + n I/O APIC input n, 0xf0 the local
-//! APIC timer, 0xf1 the reschedule IPI, 0xff the local APIC spurious
-//! vector.
+//! and 15 can land there), 0x30 + n I/O APIC input n, 0x50-0xef device
+//! MSIs, 0xf0 the local APIC timer, 0xf1 the reschedule IPI, 0xff the
+//! local APIC spurious vector.
 
 use alloc::vec::Vec;
 use core::{
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
 use super::cpu::{self, outb, read_msr, write_msr};
 use crate::{
     acpi::{IoApic, Madt},
+    irq::Msi,
     mm::{paging::map_mmio, PhysAddr},
+    percpu,
 };
 
 const PIC_VECTORS: RangeInclusive<u8> = 0x20..=0x2f;
 const GSI_VECTOR_BASE: u8 = 0x30;
+/// Vectors for message-signalled interrupts, past the I/O APIC inputs.
+const MSI_VECTORS: Range<u8> = 0x50..0xf0;
+/// Where a message to the local APIC goes; the destination APIC ID sits
+/// in bits 12 to 19.
+const MSI_ADDRESS: u64 = 0xfee0_0000;
 const TIMER_VECTOR: u8 = 0xf0;
 const KICK_VECTOR: u8 = 0xf1;
 const SPURIOUS_VECTOR: u8 = 0xff;
@@ -62,6 +69,7 @@ const REDIRECT_MASKED: u32 = 1 << 16;
 /// The local APIC's MMIO mapping, or zero in x2APIC mode.
 static XAPIC_BASE: AtomicUsize = AtomicUsize::new(0);
 static CONSOLE_VECTOR: AtomicU8 = AtomicU8::new(0);
+static NEXT_MSI_VECTOR: AtomicU8 = AtomicU8::new(MSI_VECTORS.start);
 
 pub(super) fn init(madt: &Madt) {
     mask_pic();
@@ -223,8 +231,37 @@ pub(super) fn handle_irq(vector: u8) {
         return;
     } else if vector == CONSOLE_VECTOR.load(Ordering::Relaxed) {
         crate::console::on_input_interrupt();
+    } else if MSI_VECTORS.contains(&vector) {
+        crate::irq::dispatch(usize::from(vector));
     }
     write(EOI, 0);
+}
+
+/// A vector for each CPU in `cpus`, as the message that raises it there:
+/// fixed delivery, edge triggered, physical destination. The slot of each
+/// is its vector.
+pub(super) fn allocate_msi(cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str> {
+    let count = u8::try_from(cpus.len()).map_err(|_| "too many MSI vectors")?;
+    let first = NEXT_MSI_VECTOR
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(count)
+                .filter(|&end| end <= MSI_VECTORS.end)
+        })
+        .map_err(|_| "out of MSI vectors")?;
+    cpus.iter()
+        .zip(first..)
+        .map(|(&cpu, vector)| {
+            let apic_id = percpu::get(cpu).ok_or("no such CPU")?.hardware_id;
+            if apic_id > 0xff {
+                return Err("an MSI cannot reach an APIC ID above 255");
+            }
+            let message = Msi {
+                address: MSI_ADDRESS | apic_id << 12,
+                data: u32::from(vector),
+            };
+            Ok((message, usize::from(vector)))
+        })
+        .collect()
 }
 
 /// Sends the reschedule IPI to the CPU whose local APIC is `apic_id`.

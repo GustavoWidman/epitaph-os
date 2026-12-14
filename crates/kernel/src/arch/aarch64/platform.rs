@@ -1,9 +1,11 @@
+use alloc::vec::Vec;
 use core::arch::asm;
 
-use super::{gic, serial, smp, timer, Aarch64};
+use super::{gic, its, serial, smp, timer, Aarch64};
 use crate::{
     acpi::{Fadt, Madt, PsciConduit},
     arch::contract::platform::Platform,
+    irq::Msi,
     time::{self, Instant},
 };
 
@@ -34,6 +36,14 @@ impl Platform for Aarch64 {
         arg: usize,
     ) -> Result<(), &'static str> {
         unsafe { smp::start_cpu(hardware_id, stack_top, arg) }
+    }
+
+    fn allocate_msi(requester_id: u32, cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str> {
+        its::allocate_msi(requester_id, cpus)
+    }
+
+    fn io_barrier() {
+        unsafe { asm!("dmb oshst", options(nostack, preserves_flags)) };
     }
 
     fn clock_ticks() -> u64 {

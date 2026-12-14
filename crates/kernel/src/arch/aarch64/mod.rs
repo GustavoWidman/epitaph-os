@@ -7,6 +7,7 @@ mod context;
 mod cpu;
 mod exception;
 mod gic;
+mod its;
 mod paging;
 mod platform;
 mod serial;

@@ -15,6 +15,7 @@ pub mod exec;
 pub mod fs;
 pub mod futex;
 pub mod initrd;
+pub mod irq;
 pub mod mm;
 pub mod percpu;
 pub mod pipe;
