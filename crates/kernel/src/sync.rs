@@ -9,6 +9,7 @@ use crate::{
     arch::{Arch, Cpu, CurrentArch},
     mm::tlb,
     percpu,
+    sched::WaitQueue,
 };
 
 /// A spinlock that masks interrupts on the local CPU while held, so an
@@ -93,5 +94,176 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
+    }
+}
+
+/// A lock whose waiters sleep, for state held across disk I/O. Only a
+/// task may take it, never an interrupt handler.
+pub struct Mutex<T> {
+    locked: AtomicBool,
+    waiters: WaitQueue,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: the guard serializes every access to the value.
+unsafe impl<T: Send> Sync for Mutex<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Send for Mutex<T> {}
+
+impl<T> Mutex<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            waiters: WaitQueue::new(),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        self.waiters.wait_until(|| {
+            self.locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+                .then_some(())
+        });
+        MutexGuard { lock: self }
+    }
+}
+
+pub struct MutexGuard<'a, T> {
+    lock: &'a Mutex<T>,
+}
+
+impl<T> Deref for MutexGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: the guard holds the lock.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the guard holds the lock.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for MutexGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+        self.lock.waiters.wake_one();
+    }
+}
+
+#[derive(Default)]
+struct RwState {
+    readers: usize,
+    writer: bool,
+    /// Writers waiting: new readers wait behind them, so a stream of
+    /// readers never starves a writer.
+    queued_writers: usize,
+}
+
+/// A readers-writer lock whose waiters sleep. A task must not take it for
+/// reading twice: a writer queued in between makes the second wait
+/// forever.
+pub struct RwLock<T> {
+    state: IrqSpinLock<RwState>,
+    waiters: WaitQueue,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: the guards give shared access only to readers and exclusive
+// access only to the one writer.
+unsafe impl<T: Send + Sync> Sync for RwLock<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Send for RwLock<T> {}
+
+impl<T> RwLock<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            state: IrqSpinLock::new(RwState {
+                readers: 0,
+                writer: false,
+                queued_writers: 0,
+            }),
+            waiters: WaitQueue::new(),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    pub fn read(&self) -> ReadGuard<'_, T> {
+        self.waiters.wait_until(|| {
+            let mut state = self.state.lock();
+            (!state.writer && state.queued_writers == 0).then(|| state.readers += 1)
+        });
+        ReadGuard { lock: self }
+    }
+
+    pub fn write(&self) -> WriteGuard<'_, T> {
+        self.state.lock().queued_writers += 1;
+        self.waiters.wait_until(|| {
+            let mut state = self.state.lock();
+            (!state.writer && state.readers == 0).then(|| {
+                state.writer = true;
+                state.queued_writers -= 1;
+            })
+        });
+        WriteGuard { lock: self }
+    }
+}
+
+pub struct ReadGuard<'a, T> {
+    lock: &'a RwLock<T>,
+}
+
+impl<T> Deref for ReadGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: no writer holds the lock while a reader does.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for ReadGuard<'_, T> {
+    fn drop(&mut self) {
+        let last = {
+            let mut state = self.lock.state.lock();
+            state.readers -= 1;
+            state.readers == 0
+        };
+        if last {
+            self.lock.waiters.wake_all();
+        }
+    }
+}
+
+pub struct WriteGuard<'a, T> {
+    lock: &'a RwLock<T>,
+}
+
+impl<T> Deref for WriteGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: the writer holds the lock alone.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for WriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the writer holds the lock alone.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for WriteGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.state.lock().writer = false;
+        self.lock.waiters.wake_all();
     }
 }
