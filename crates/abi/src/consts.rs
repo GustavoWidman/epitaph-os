@@ -441,3 +441,110 @@ constants! {
     AT_SYSINFO_EHDR = 33;
     AT_MINSIGSTKSZ = 51;
 }
+
+constants! {
+    /// `termios.c_iflag` input modes.
+    pub struct InputFlags(u32);
+    IGNBRK = 0o1;
+    BRKINT = 0o2;
+    IGNPAR = 0o4;
+    PARMRK = 0o10;
+    INPCK = 0o20;
+    ISTRIP = 0o40;
+    INLCR = 0o100;
+    IGNCR = 0o200;
+    ICRNL = 0o400;
+    IUCLC = 0o1000;
+    IXON = 0o2000;
+    IXANY = 0o4000;
+    IXOFF = 0o10000;
+    IMAXBEL = 0o20000;
+    IUTF8 = 0o40000;
+}
+bitflags!(InputFlags);
+
+constants! {
+    /// `termios.c_oflag` output modes.
+    pub struct OutputFlags(u32);
+    OPOST = 0o1;
+    OLCUC = 0o2;
+    ONLCR = 0o4;
+    OCRNL = 0o10;
+    ONOCR = 0o20;
+    ONLRET = 0o40;
+    OFILL = 0o100;
+    OFDEL = 0o200;
+}
+bitflags!(OutputFlags);
+
+constants! {
+    /// `termios.c_cflag` control modes.
+    pub struct ControlFlags(u32);
+    CBAUD = 0o10017;
+    B38400 = 0o17;
+    CSIZE = 0o60;
+    CS5 = 0o0;
+    CS6 = 0o20;
+    CS7 = 0o40;
+    CS8 = 0o60;
+    CSTOPB = 0o100;
+    CREAD = 0o200;
+    PARENB = 0o400;
+    PARODD = 0o1000;
+    HUPCL = 0o2000;
+    CLOCAL = 0o4000;
+}
+bitflags!(ControlFlags);
+
+constants! {
+    /// `termios.c_lflag` local modes.
+    pub struct LocalFlags(u32);
+    ISIG = 0o1;
+    ICANON = 0o2;
+    XCASE = 0o4;
+    ECHO = 0o10;
+    ECHOE = 0o20;
+    ECHOK = 0o40;
+    ECHONL = 0o100;
+    NOFLSH = 0o200;
+    TOSTOP = 0o400;
+    ECHOCTL = 0o1000;
+    ECHOPRT = 0o2000;
+    ECHOKE = 0o4000;
+    FLUSHO = 0o10000;
+    PENDIN = 0o40000;
+    IEXTEN = 0o100000;
+    EXTPROC = 0o200000;
+}
+bitflags!(LocalFlags);
+
+constants! {
+    /// Indices into `termios.c_cc`, and `NCCS`, its length.
+    pub struct ControlChar(usize);
+    VINTR = 0;
+    VQUIT = 1;
+    VERASE = 2;
+    VKILL = 3;
+    VEOF = 4;
+    VTIME = 5;
+    VMIN = 6;
+    VSWTC = 7;
+    VSTART = 8;
+    VSTOP = 9;
+    VSUSP = 10;
+    VEOL = 11;
+    VREPRINT = 12;
+    VDISCARD = 13;
+    VWERASE = 14;
+    VLNEXT = 15;
+    VEOL2 = 16;
+    NCCS = 19;
+}
+
+constants! {
+    /// `TCFLSH` and `tcflush` queue selectors.
+    pub struct FlushQueue(u32);
+    TCIFLUSH = 0;
+    TCOFLUSH = 1;
+    TCIOFLUSH = 2;
+}
