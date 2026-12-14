@@ -15,7 +15,7 @@ pub(crate) fn image(target: Target) -> Result<(), String> {
     let initramfs = build_initramfs(target)?;
     assemble(
         target,
-        &target.kernel_output_path(),
+        &target.kernel_output_path(false),
         &initramfs,
         &target.image_path(),
     )
