@@ -8,6 +8,8 @@ mod boot;
 #[cfg(target_os = "uefi")]
 mod elf;
 #[cfg(target_os = "uefi")]
+mod paging;
+#[cfg(target_os = "uefi")]
 mod serial;
 
 #[cfg(target_os = "uefi")]
@@ -21,7 +23,10 @@ fn main() -> Status {
 
     match boot::boot() {
         Ok(never) => match never {},
-        Err(status) => status,
+        Err(status) => {
+            println!("Epitaph loader failed: {status:?}");
+            status
+        }
     }
 }
 

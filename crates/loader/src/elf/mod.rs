@@ -6,6 +6,7 @@ const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
+const PF_W: u32 = 2;
 const ELF_HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
 
@@ -109,10 +110,6 @@ impl<'a> Iterator for ProgramHeaders<'a> {
                 Ok(value) => value,
                 Err(err) => return Some(Err(err)),
             };
-            let physical_address = match read_u64(header, 24) {
-                Ok(value) => value,
-                Err(err) => return Some(Err(err)),
-            };
             let file_size = match read_u64(header, 32).and_then(to_usize_u64) {
                 Ok(value) => value,
                 Err(err) => return Some(Err(err)),
@@ -130,16 +127,12 @@ impl<'a> Iterator for ProgramHeaders<'a> {
             }
 
             let file_data = &self.data[file_offset..file_offset + file_size];
-            let load_address = if physical_address != 0 {
-                physical_address
-            } else {
-                virtual_address
-            };
 
             return Some(Ok(LoadSegment {
-                load_address,
+                virtual_address,
                 file_data,
                 memory_size,
+                writable: flags & PF_W != 0,
                 executable: flags & PF_X != 0,
             }));
         }
@@ -149,15 +142,16 @@ impl<'a> Iterator for ProgramHeaders<'a> {
 }
 
 pub(crate) struct LoadSegment<'a> {
-    load_address: u64,
+    virtual_address: u64,
     file_data: &'a [u8],
     memory_size: usize,
+    writable: bool,
     executable: bool,
 }
 
 impl<'a> LoadSegment<'a> {
-    pub(crate) fn load_address(&self) -> u64 {
-        self.load_address
+    pub(crate) fn virtual_address(&self) -> u64 {
+        self.virtual_address
     }
 
     pub(crate) fn file_data(&self) -> &'a [u8] {
@@ -172,11 +166,15 @@ impl<'a> LoadSegment<'a> {
         let Ok(memory_size) = u64::try_from(self.memory_size) else {
             return false;
         };
-        let Some(end) = self.load_address.checked_add(memory_size) else {
+        let Some(end) = self.virtual_address.checked_add(memory_size) else {
             return false;
         };
 
-        self.load_address <= address && address < end
+        self.virtual_address <= address && address < end
+    }
+
+    pub(crate) fn is_writable(&self) -> bool {
+        self.writable
     }
 
     pub(crate) fn is_executable(&self) -> bool {

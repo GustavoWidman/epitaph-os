@@ -1,283 +1,147 @@
-use core::{arch::asm, ptr, slice};
+use core::arch::{asm, global_asm};
 
-use epitaph_boot::{BootInfo, PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED};
-use uefi::{
-    boot::{self, AllocateType, MemoryType},
-    cstr16, Status,
-};
+use uefi::{cstr16, CStr16, Status};
 
-use super::{BootImage, KernelEntry, LoaderPageTables, PageTablePageInsert, PageTableReport};
+use crate::paging::{allocate_table, Access};
 
-const PAGE_SIZE_4K: u64 = 4096;
-const ENTRIES_PER_TABLE: usize = 512;
-const TTBR0_EL1_BADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
-const TTBR0_EL1_ASID_MASK: u64 = 0xffff_0000_0000_0000;
-const TTBR0_EL1_CNP_BIT: u64 = 1 << 0;
-const TTBR0_EL1_METADATA_MASK: u64 = TTBR0_EL1_ASID_MASK | TTBR0_EL1_CNP_BIT;
-const PAGE_TABLE_ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
-const DESCRIPTOR_VALID_BIT: u64 = 1 << 0;
-const DESCRIPTOR_TABLE_OR_PAGE_BIT: u64 = 1 << 1;
-const TCR_TG0_MASK: u64 = 0b11 << 14;
-const TCR_TG0_4KIB: u64 = 0b00 << 14;
-const TCR_T0SZ_MASK: u64 = 0b11_1111;
+pub(crate) const KERNEL_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\kernel-aarch64.elf");
 
-pub(crate) struct Aarch64;
+const VALID: u64 = 1 << 0;
+const TABLE_OR_PAGE: u64 = 1 << 1;
+const ATTR_INDEX_NORMAL: u64 = 0 << 2;
+const AP_READ_ONLY: u64 = 1 << 7;
+const SH_INNER: u64 = 0b11 << 8;
+const ACCESS_FLAG: u64 = 1 << 10;
+const PXN: u64 = 1 << 53;
+const UXN: u64 = 1 << 54;
+const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 
-impl BootImage for Aarch64 {
-    fn file_buffer_max_address() -> u64 {
-        0x4800_0000 - 1
-    }
+const MAIR_NORMAL_WB: u64 = 0xff;
+const MAIR_DEVICE_NGNRE: u64 = 0x04;
+const MAIR: u64 = MAIR_NORMAL_WB | (MAIR_DEVICE_NGNRE << 8);
 
-    fn kernel_path() -> &'static uefi::CStr16 {
-        cstr16!(r"\EFI\epitaph\kernel-aarch64.elf")
-    }
-}
+const TCR_T0SZ: u64 = 16;
+const TCR_T1SZ: u64 = 16 << 16;
+const TCR_IRGN0_WBWA: u64 = 0b01 << 8;
+const TCR_ORGN0_WBWA: u64 = 0b01 << 10;
+const TCR_SH0_INNER: u64 = 0b11 << 12;
+const TCR_TG0_4K: u64 = 0b00 << 14;
+const TCR_IRGN1_WBWA: u64 = 0b01 << 24;
+const TCR_ORGN1_WBWA: u64 = 0b01 << 26;
+const TCR_SH1_INNER: u64 = 0b11 << 28;
+const TCR_TG1_4K: u64 = 0b10 << 30;
+const TCR_IPS_SHIFT: u64 = 32;
+const TCR_BASE: u64 = TCR_T0SZ
+    | TCR_T1SZ
+    | TCR_IRGN0_WBWA
+    | TCR_ORGN0_WBWA
+    | TCR_SH0_INNER
+    | TCR_TG0_4K
+    | TCR_IRGN1_WBWA
+    | TCR_ORGN1_WBWA
+    | TCR_SH1_INNER
+    | TCR_TG1_4K;
+/// The highest PARange the 48-bit descriptor format can express.
+const PA_RANGE_48_BITS: u64 = 0b101;
+const TGRAN4_UNSUPPORTED: u64 = 0xf;
 
-impl LoaderPageTables for Aarch64 {
-    fn build_kernel_page_tables<'a>(
-        max_physical_address: u64,
-        page_storage: &'a mut [u64],
-    ) -> Result<PageTableReport<'a>, Status> {
-        let root = active_root_page();
-        let Some(root_level) = root_level(read_tcr_el1()) else {
-            return Err(Status::UNSUPPORTED);
-        };
-        if root == 0 {
-            return Err(Status::LOAD_ERROR);
-        }
-
-        let new_root = allocate_table_page(max_physical_address)?;
-        let mut report = PageTableReport::new(
-            new_root,
-            PAGE_SIZE_4K,
-            PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED,
-            page_storage,
-        );
-        clone_table(
-            new_root,
-            root,
-            root_level,
-            max_physical_address,
-            &mut report,
-        )?;
-        if report.failed() {
-            return Err(Status::LOAD_ERROR);
-        }
-        Ok(report)
-    }
-}
-
-fn clone_table(
-    dst_table: u64,
-    src_table: u64,
-    level: usize,
-    max_physical_address: u64,
-    report: &mut PageTableReport,
-) -> Result<(), Status> {
-    if level > 3 {
-        report.fail();
-        return Err(Status::LOAD_ERROR);
-    }
-
-    let src_entries = table_entries(src_table);
-    let dst_entries = table_entries_mut(dst_table);
-    dst_entries.copy_from_slice(src_entries);
-
-    if level == 3 {
-        return Ok(());
-    }
-
-    for entry in dst_entries.iter_mut() {
-        if !descriptor_valid(*entry) || !is_table_descriptor(*entry, level) {
-            continue;
-        }
-
-        let src_child = descriptor_address(*entry);
-        let dst_child = allocate_table_page(max_physical_address)?;
-        match report.push_page(dst_child) {
-            PageTablePageInsert::Inserted => {}
-            PageTablePageInsert::AlreadyPresent => {
-                report.fail();
-                return Err(Status::LOAD_ERROR);
-            }
-            PageTablePageInsert::Failed => return Err(Status::LOAD_ERROR),
-        }
-        clone_table(
-            dst_child,
-            src_child,
-            level + 1,
-            max_physical_address,
-            report,
-        )?;
-        *entry = descriptor_with_address(*entry, dst_child);
-    }
-
-    Ok(())
-}
-
-fn allocate_table_page(max_physical_address: u64) -> Result<u64, Status> {
-    let page = boot::allocate_pages(
-        AllocateType::MaxAddress(max_physical_address),
-        MemoryType::LOADER_DATA,
-        1,
-    )
-    .map_err(|err| err.status())?;
-    let address = page.as_ptr() as u64;
+/// Checks that the loader runs at EL1 with 4 KiB granules. 1 GiB blocks are
+/// always available with a 4 KiB granule.
+pub(crate) fn prepare() -> Result<bool, Status> {
+    let current_el: u64;
     unsafe {
-        ptr::write_bytes(address as *mut u8, 0, PAGE_SIZE_4K as usize);
-    }
-    Ok(address)
-}
-
-fn table_entries(table: u64) -> &'static [u64] {
-    unsafe { slice::from_raw_parts(table as *const u64, ENTRIES_PER_TABLE) }
-}
-
-fn table_entries_mut(table: u64) -> &'static mut [u64] {
-    unsafe { slice::from_raw_parts_mut(table as *mut u64, ENTRIES_PER_TABLE) }
-}
-
-fn active_root_page() -> u64 {
-    mask_ttbr0_root(read_ttbr0_el1())
-}
-
-fn read_ttbr0_el1() -> u64 {
-    let ttbr0_el1: u64;
-    unsafe {
-        asm!(
-            "mrs {}, ttbr0_el1",
-            out(reg) ttbr0_el1,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    ttbr0_el1
-}
-
-fn read_tcr_el1() -> u64 {
-    let tcr_el1: u64;
-    unsafe {
-        asm!(
-            "mrs {}, tcr_el1",
-            out(reg) tcr_el1,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    tcr_el1
-}
-
-const fn mask_ttbr0_root(ttbr0_el1: u64) -> u64 {
-    ttbr0_el1 & TTBR0_EL1_BADDR_MASK
-}
-
-fn root_level(tcr_el1: u64) -> Option<usize> {
-    if tcr_el1 & TCR_TG0_MASK != TCR_TG0_4KIB {
-        return None;
-    }
-
-    let t0sz = (tcr_el1 & TCR_T0SZ_MASK) as usize;
-    let va_bits = 64usize.checked_sub(t0sz)?;
-    if !(25..=48).contains(&va_bits) {
-        return None;
-    }
-
-    let index_bits = va_bits.checked_sub(12)?;
-    let levels = index_bits.div_ceil(9);
-    Some(4usize.checked_sub(levels)?)
-}
-
-const fn descriptor_valid(descriptor: u64) -> bool {
-    descriptor & DESCRIPTOR_VALID_BIT != 0
-}
-
-const fn is_table_descriptor(descriptor: u64, level: usize) -> bool {
-    level < 3 && descriptor & DESCRIPTOR_TABLE_OR_PAGE_BIT != 0
-}
-
-const fn descriptor_address(descriptor: u64) -> u64 {
-    descriptor & PAGE_TABLE_ADDRESS_MASK
-}
-
-const fn descriptor_with_address(descriptor: u64, address: u64) -> u64 {
-    address | (descriptor & !PAGE_TABLE_ADDRESS_MASK) | DESCRIPTOR_VALID_BIT
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        descriptor_address, descriptor_valid, descriptor_with_address, is_table_descriptor,
-        mask_ttbr0_root, root_level, DESCRIPTOR_TABLE_OR_PAGE_BIT, DESCRIPTOR_VALID_BIT,
-        TCR_TG0_4KIB,
+        asm!("mrs {}, CurrentEL", out(reg) current_el, options(nomem, nostack, preserves_flags))
     };
-
-    #[test]
-    fn mask_ttbr0_root_clears_metadata_bits() {
-        assert_eq!(
-            mask_ttbr0_root(0xabcd_1234_5678_9fff),
-            0x0000_1234_5678_9000
-        );
+    if (current_el >> 2) & 0b11 != 1 {
+        return Err(Status::UNSUPPORTED);
     }
-
-    #[test]
-    fn root_level_accepts_supported_4kib_tcr_values() {
-        assert_eq!(root_level(TCR_TG0_4KIB | 16), Some(0));
-        assert_eq!(root_level(TCR_TG0_4KIB | 25), Some(1));
-        assert_eq!(root_level(TCR_TG0_4KIB | 34), Some(2));
+    if (read_mmfr0() >> 28) & 0xf == TGRAN4_UNSUPPORTED {
+        return Err(Status::UNSUPPORTED);
     }
-
-    #[test]
-    fn root_level_rejects_unsupported_tcr_values() {
-        assert_eq!(root_level((0b10 << 14) | 16), None);
-        assert_eq!(root_level(TCR_TG0_4KIB | 39), None);
-    }
-
-    #[test]
-    fn classifies_table_descriptors() {
-        let table = DESCRIPTOR_VALID_BIT | DESCRIPTOR_TABLE_OR_PAGE_BIT | 0x1234_5000;
-        let block = DESCRIPTOR_VALID_BIT | 0x1234_5000;
-
-        assert!(descriptor_valid(table));
-        assert!(is_table_descriptor(table, 0));
-        assert!(is_table_descriptor(table, 2));
-        assert!(!is_table_descriptor(block, 1));
-        assert!(!is_table_descriptor(table, 3));
-        assert_eq!(descriptor_address(table), 0x0000_0000_1234_5000);
-    }
-
-    #[test]
-    fn rewrites_descriptor_address_and_keeps_flags() {
-        let descriptor = DESCRIPTOR_VALID_BIT | DESCRIPTOR_TABLE_OR_PAGE_BIT | 0x1234_5000;
-
-        assert_eq!(
-            descriptor_with_address(descriptor, 0xabcd_e000),
-            DESCRIPTOR_VALID_BIT | DESCRIPTOR_TABLE_OR_PAGE_BIT | 0x0000_0000_abcd_e000
-        );
-    }
+    Ok(true)
 }
 
-impl KernelEntry for Aarch64 {
-    fn enter_kernel(entry: u64, boot_info: *const BootInfo, page_tables: &PageTableReport) -> ! {
-        if page_tables.root == 0 {
-            loop {
-                core::hint::spin_loop();
-            }
-        }
-        let ttbr0 = page_tables.root | (read_ttbr0_el1() & TTBR0_EL1_METADATA_MASK);
-        unsafe {
-            asm!(
-                "dsb ishst",
-                "msr ttbr0_el1, {ttbr0}",
-                "isb",
-                "tlbi vmalle1",
-                "dsb ish",
-                "isb",
-                "br {entry}",
-                entry = in(reg) entry,
-                ttbr0 = in(reg) ttbr0,
-                in("x0") boot_info,
-                options(noreturn, nostack)
-            );
-        }
-    }
+/// TTBR0 gets its own root; its slots point at the direct map's tables.
+pub(crate) fn identity_root(_kernel_root: u64) -> Result<u64, Status> {
+    allocate_table()
 }
 
-impl super::Arch for Aarch64 {}
+pub(crate) const fn table_entry(table: u64) -> u64 {
+    table | VALID | TABLE_OR_PAGE
+}
+
+pub(crate) const fn leaf_entry(phys: u64, level: usize, access: Access) -> u64 {
+    let mut entry = phys | VALID | ATTR_INDEX_NORMAL | SH_INNER | ACCESS_FLAG | UXN;
+    if level == 1 {
+        entry |= TABLE_OR_PAGE;
+    }
+    if !access.writable {
+        entry |= AP_READ_ONLY;
+    }
+    if !access.executable {
+        entry |= PXN;
+    }
+    entry
+}
+
+pub(crate) const fn is_present(entry: u64) -> bool {
+    entry & VALID != 0
+}
+
+pub(crate) const fn is_table(entry: u64, level: usize) -> bool {
+    is_present(entry) && level > 1 && entry & TABLE_OR_PAGE != 0
+}
+
+pub(crate) const fn entry_address(entry: u64) -> u64 {
+    entry & ADDRESS_MASK
+}
+
+// Translation is switched off while MAIR, TCR and both TTBRs change, so the
+// firmware's attribute encoding never applies to the new tables. The loader
+// runs identity mapped, so the next instruction is the same with the MMU off.
+global_asm!(
+    ".global loader_enter_kernel",
+    "loader_enter_kernel:",
+    "msr daifset, #0xf",
+    "dsb sy",
+    "mrs x6, sctlr_el1",
+    "bic x7, x6, #1",
+    "msr sctlr_el1, x7",
+    "isb",
+    "msr mair_el1, x5",
+    "msr tcr_el1, x4",
+    "msr ttbr0_el1, x2",
+    "msr ttbr1_el1, x3",
+    "isb",
+    "tlbi vmalle1",
+    "dsb nsh",
+    "isb",
+    "msr sctlr_el1, x6",
+    "isb",
+    "br x1",
+);
+
+unsafe extern "C" {
+    fn loader_enter_kernel(
+        boot_info: u64,
+        entry: u64,
+        ttbr0: u64,
+        ttbr1: u64,
+        tcr: u64,
+        mair: u64,
+    ) -> !;
+}
+
+pub(crate) fn enter_kernel(entry: u64, boot_info: u64, kernel_root: u64, identity_root: u64) -> ! {
+    let ips = (read_mmfr0() & 0xf).min(PA_RANGE_48_BITS);
+    let tcr = TCR_BASE | (ips << TCR_IPS_SHIFT);
+    unsafe { loader_enter_kernel(boot_info, entry, identity_root, kernel_root, tcr, MAIR) }
+}
+
+fn read_mmfr0() -> u64 {
+    let value: u64;
+    unsafe {
+        asm!("mrs {}, id_aa64mmfr0_el1", out(reg) value, options(nomem, nostack, preserves_flags))
+    };
+    value
+}
