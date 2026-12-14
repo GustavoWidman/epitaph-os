@@ -3,12 +3,18 @@ core::arch::global_asm!(include_str!("../../asm/x86_64_entry.asm"));
 
 use crate::arch::contract;
 
+mod apic;
+mod clock;
+mod context;
 mod cpu;
 mod exception;
 mod gdt;
 mod idt;
 mod paging;
+mod platform;
 mod serial;
+
+pub use gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 
 pub struct X86_64;
 

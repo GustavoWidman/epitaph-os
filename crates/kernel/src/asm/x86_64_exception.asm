@@ -69,6 +69,9 @@
     iretq
 .endm
 
+exception_stub exception_stub_nmi, 2
 exception_stub exception_stub_breakpoint, 3
 exception_stub exception_stub_invalid_opcode, 6
+exception_stub_with_error_code exception_stub_double_fault, 8
+exception_stub_with_error_code exception_stub_general_protection, 13
 exception_stub_with_error_code exception_stub_page_fault, 14

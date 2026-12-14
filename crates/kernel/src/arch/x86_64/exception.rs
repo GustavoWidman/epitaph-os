@@ -1,5 +1,7 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_exception.asm"));
+#[cfg(not(test))]
+core::arch::global_asm!(include_str!("../../asm/x86_64_interrupt.asm"));
 #[cfg(all(not(test), feature = "probe"))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_exception_test.asm"));
 
@@ -13,9 +15,14 @@ use super::{
     idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell},
 };
 
+const NMI_VECTOR: u8 = 2;
 const BREAKPOINT_VECTOR: u8 = 3;
 const INVALID_OPCODE_VECTOR: u8 = 6;
+const DOUBLE_FAULT_VECTOR: u8 = 8;
+const GENERAL_PROTECTION_VECTOR: u8 = 13;
 const PAGE_FAULT_VECTOR: u8 = 14;
+const FIRST_IRQ_VECTOR: usize = 32;
+const IRQ_STUB_SIZE: usize = 16;
 const INTERRUPT_GATE_ATTRIBUTES: u8 = 0x8e;
 
 pub struct Exceptions;
@@ -37,9 +44,13 @@ impl RawExceptionMetadata for X86ExceptionMetadata {
 }
 
 unsafe extern "C" {
+    fn exception_stub_nmi();
     fn exception_stub_breakpoint();
     fn exception_stub_invalid_opcode();
+    fn exception_stub_double_fault();
+    fn exception_stub_general_protection();
     fn exception_stub_page_fault();
+    fn x86_64_irq_stubs();
     #[cfg(feature = "probe")]
     fn gdbstub_exception_test_loop() -> !;
 }
@@ -61,23 +72,30 @@ impl contract::Exceptions for Exceptions {
     type Code = u8;
 
     fn install(self) {
-        gdt::load();
+        gdt::load_early();
         let idt = unsafe { &mut *IDT.0.get() };
-        idt[usize::from(BREAKPOINT_VECTOR)] = IdtEntry::new(
-            exception_stub_breakpoint as *const () as usize,
-            gdt::KERNEL_CODE_SELECTOR,
-            INTERRUPT_GATE_ATTRIBUTES,
-        );
-        idt[usize::from(INVALID_OPCODE_VECTOR)] = IdtEntry::new(
-            exception_stub_invalid_opcode as *const () as usize,
-            gdt::KERNEL_CODE_SELECTOR,
-            INTERRUPT_GATE_ATTRIBUTES,
-        );
-        idt[usize::from(PAGE_FAULT_VECTOR)] = IdtEntry::new(
-            exception_stub_page_fault as *const () as usize,
-            gdt::KERNEL_CODE_SELECTOR,
-            INTERRUPT_GATE_ATTRIBUTES,
-        );
+        let stubs: [(u8, unsafe extern "C" fn()); 6] = [
+            (NMI_VECTOR, exception_stub_nmi),
+            (BREAKPOINT_VECTOR, exception_stub_breakpoint),
+            (INVALID_OPCODE_VECTOR, exception_stub_invalid_opcode),
+            (DOUBLE_FAULT_VECTOR, exception_stub_double_fault),
+            (GENERAL_PROTECTION_VECTOR, exception_stub_general_protection),
+            (PAGE_FAULT_VECTOR, exception_stub_page_fault),
+        ];
+        for (vector, stub) in stubs {
+            idt[usize::from(vector)] = IdtEntry::new(
+                stub as *const () as usize,
+                gdt::KERNEL_CODE_SELECTOR,
+                INTERRUPT_GATE_ATTRIBUTES,
+            );
+        }
+        for (index, entry) in idt[FIRST_IRQ_VECTOR..].iter_mut().enumerate() {
+            *entry = IdtEntry::new(
+                x86_64_irq_stubs as *const () as usize + index * IRQ_STUB_SIZE,
+                gdt::KERNEL_CODE_SELECTOR,
+                INTERRUPT_GATE_ATTRIBUTES,
+            );
+        }
         idt::load(idt);
     }
 
@@ -86,11 +104,19 @@ impl contract::Exceptions for Exceptions {
             BREAKPOINT_VECTOR => ExceptionKind::Breakpoint,
             PAGE_FAULT_VECTOR => ExceptionKind::PageFault,
             INVALID_OPCODE_VECTOR => ExceptionKind::UndefinedInstruction,
-            13 => ExceptionKind::GeneralProtection,
-            8 => ExceptionKind::DoubleFault,
+            GENERAL_PROTECTION_VECTOR => ExceptionKind::GeneralProtection,
+            DOUBLE_FAULT_VECTOR => ExceptionKind::DoubleFault,
             _ => ExceptionKind::Unknown,
         }
     }
+}
+
+/// Moves double faults and NMIs onto their own stacks, once this CPU's
+/// TSS is loaded.
+pub(super) fn use_interrupt_stacks() {
+    let idt = unsafe { &mut *IDT.0.get() };
+    idt[usize::from(DOUBLE_FAULT_VECTOR)].set_ist(gdt::DOUBLE_FAULT_IST);
+    idt[usize::from(NMI_VECTOR)].set_ist(gdt::NMI_IST);
 }
 
 #[cfg(feature = "probe")]
@@ -136,7 +162,7 @@ fn adjusted_instruction_pointer(vector: u8, instruction_pointer: u64) -> u64 {
 
 fn error_code_for_vector(vector: u8, error_code: u64) -> Option<u64> {
     match vector {
-        PAGE_FAULT_VECTOR => Some(error_code),
+        DOUBLE_FAULT_VECTOR | GENERAL_PROTECTION_VECTOR | PAGE_FAULT_VECTOR => Some(error_code),
         _ => None,
     }
 }

@@ -27,7 +27,24 @@ impl cpu::Cpu for Cpu {
 
     fn restore_interrupts(self, enabled: bool) {
         if enabled {
-            unsafe { asm!("msr daifclr, #3", options(nomem, nostack)) };
+            self.enable_interrupts();
         }
+    }
+
+    fn enable_interrupts(self) {
+        unsafe { asm!("msr daifclr, #3", options(nomem, nostack)) };
+    }
+
+    fn wait_for_interrupt(self) {
+        // `wfi` wakes on a pending interrupt even while it is masked, which
+        // is then taken as soon as the mask clears.
+        unsafe {
+            asm!(
+                "msr daifset, #3",
+                "wfi",
+                "msr daifclr, #3",
+                options(nomem, nostack)
+            )
+        };
     }
 }
