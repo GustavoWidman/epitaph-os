@@ -338,8 +338,8 @@ impl RawSocket {
             return Err(Errno::EMSGSIZE);
         }
         if data.len() < icmp::HEADER {
-            // Too short to carry a checksum: nothing would take it.
-            return Ok(data.len());
+            // Too short to carry the checksum the stack fills in.
+            return Err(Errno::EINVAL);
         }
         let mut header = Header::parse(data).expect("a whole header");
         header.checksum = 0;
@@ -467,6 +467,11 @@ impl FileOps for RawSocket {
 
     fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
         Some(self.head.clone())
+    }
+
+    fn release(&self, _file: &OpenFile) {
+        RAW.lock()
+            .retain(|socket| socket.strong_count() > 0 && !core::ptr::eq(socket.as_ptr(), self));
     }
 
     fn name(&self) -> Vec<u8> {
