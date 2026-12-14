@@ -237,6 +237,21 @@ pod! {
 }
 
 pod! {
+    /// `struct clone_args` of `clone3`, as far as `CLONE_ARGS_SIZE_VER0`.
+    pub struct CloneArgs {
+        pub flags: u64,
+        pub pidfd: u64,
+        pub child_tid: u64,
+        pub parent_tid: u64,
+        pub exit_signal: u64,
+        pub stack: u64,
+        pub stack_size: u64,
+        pub tls: u64,
+    }
+    size = 64;
+}
+
+pod! {
     /// `siginfo_t`. The union that follows the three header words depends on
     /// `si_signo` and `si_code`; it starts at offset 16.
     pub struct Siginfo {

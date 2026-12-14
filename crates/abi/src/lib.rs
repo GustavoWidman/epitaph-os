@@ -30,6 +30,6 @@ pub use self::personality::{Personality, EM_AARCH64, EM_X86_64};
 pub use self::pod::Pod;
 pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{
-    Dirent64, EpollEvent, Iovec, KernelSigaction, Pollfd, Rlimit, Rusage, SigaltStack, Siginfo,
-    Stat, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname, Winsize,
+    CloneArgs, Dirent64, EpollEvent, Iovec, KernelSigaction, Pollfd, Rlimit, Rusage, SigaltStack,
+    Siginfo, Stat, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname, Winsize,
 };

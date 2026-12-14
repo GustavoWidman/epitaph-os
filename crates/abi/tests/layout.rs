@@ -1,13 +1,13 @@
 mod common;
 
 use abi::{
-    aarch64, x86_64, Dirent64, EpollEvent, Iovec, KernelSigaction, Personality, Pod, Pollfd,
-    Rlimit, Rusage, SigaltStack, Siginfo, Stat, Statx, StatxTimestamp, Sysinfo, Termios, Timespec,
-    Timeval, Utsname, Winsize,
+    aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Iovec, KernelSigaction, Personality, Pod,
+    Pollfd, Rlimit, Rusage, SigaltStack, Siginfo, Stat, Statx, StatxTimestamp, Sysinfo, Termios,
+    Timespec, Timeval, Utsname, Winsize,
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 16] = [
+const INCLUDES: [&str; 17] = [
     "linux/types.h",
     "linux/time_types.h",
     "asm/stat.h",
@@ -24,6 +24,7 @@ const INCLUDES: [&str; 16] = [
     "asm/siginfo.h",
     "asm/sigcontext.h",
     "asm/ucontext.h",
+    "linux/sched.h",
 ];
 
 fn shared_layouts(file: &mut CheckFile) {
@@ -178,6 +179,20 @@ fn shared_layouts(file: &mut CheckFile) {
             ss_size
         }
     );
+    // Only the first version of `struct clone_args`: the kernel reads the
+    // fields after it, which later headers add, as zeroes.
+    for (field, offset) in [
+        ("flags", core::mem::offset_of!(CloneArgs, flags)),
+        ("pidfd", core::mem::offset_of!(CloneArgs, pidfd)),
+        ("child_tid", core::mem::offset_of!(CloneArgs, child_tid)),
+        ("parent_tid", core::mem::offset_of!(CloneArgs, parent_tid)),
+        ("exit_signal", core::mem::offset_of!(CloneArgs, exit_signal)),
+        ("stack", core::mem::offset_of!(CloneArgs, stack)),
+        ("stack_size", core::mem::offset_of!(CloneArgs, stack_size)),
+        ("tls", core::mem::offset_of!(CloneArgs, tls)),
+    ] {
+        file.offset("struct clone_args", field, offset);
+    }
     layout!(
         file,
         "siginfo_t",
