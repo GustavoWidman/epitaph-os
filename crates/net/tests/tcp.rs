@@ -706,3 +706,47 @@ fn many_seeds_through_a_hostile_link() {
         );
     }
 }
+
+/// Loopback's sizes: a 64 KiB MTU, 1 MiB buffers, and a reader that takes
+/// 64 KiB at a time while the writer keeps its queue full. The stream must
+/// move without a timer ever firing.
+#[test]
+fn bulk_at_loopback_sizes() {
+    let config = Config {
+        mtu: 65536,
+        ..Config::default()
+    };
+    let mut net = Net::new(v4(1), v4(2), config, Faults::default(), 5);
+    net.delay = Duration::from_micros(1);
+    let (client, server) = handshake(&mut net);
+    let data = pattern(32 << 20, 9);
+    let mut written = 0;
+    let mut got: Vec<u8> = Vec::new();
+    let start = net.now;
+    let done = net.run(Duration::from_secs(60), |net| {
+        net.act(true, |host, now, out| {
+            let connection = host.conn(client);
+            while written < data.len() {
+                let end = (written + (64 << 10)).min(data.len());
+                let taken = connection.write(&data[written..end], false);
+                written += taken;
+                connection.output(now, out);
+                if taken == 0 {
+                    break;
+                }
+            }
+        });
+        net.act(false, |host, now, out| {
+            let connection = host.conn(server);
+            while let Some(bytes) = connection.read(64 << 10) {
+                got.extend_from_slice(bytes.as_slice());
+                connection.output(now, out);
+            }
+        });
+        got.len() == data.len()
+    });
+    assert!(done && got == data, "got {} of {}", got.len(), data.len());
+    let took = net.now.since(start);
+    assert!(took < Duration::from_millis(1), "took {took:?}");
+    assert_eq!(net.a.conn(client).info(net.now).total_retrans, 0);
+}
