@@ -1,0 +1,32 @@
+#!/bin/sh
+# The script busybox udhcpc runs on each event of a lease, as `-s` names
+# it. It applies the lease to the interface with busybox ip: the address,
+# the MTU and the default route, and writes the DNS servers to
+# /etc/resolv.conf. udhcpc passes the event as $1 and the lease in the
+# environment: interface, ip, mask (the prefix length), broadcast, router,
+# dns, domain and mtu.
+case "$1" in
+deconfig)
+    ip link set "$interface" up
+    ip -4 addr flush dev "$interface"
+    ;;
+bound | renew)
+    if ! ip -4 addr show dev "$interface" | grep -q " inet $ip/$mask "; then
+        ip -4 addr flush dev "$interface"
+        ip addr add "$ip/$mask" ${broadcast:+broadcast "$broadcast"} dev "$interface"
+    fi
+    [ -n "$mtu" ] && ip link set "$interface" mtu "$mtu"
+    ip -4 route flush exact 0.0.0.0/0 dev "$interface"
+    for gateway in $router; do
+        ip route add default via "$gateway" dev "$interface"
+        break
+    done
+    {
+        [ -n "$domain" ] && echo "search $domain"
+        for server in $dns; do
+            echo "nameserver $server"
+        done
+    } > /etc/resolv.conf
+    ;;
+esac
+exit 0
