@@ -10,15 +10,19 @@
 //! pass through the caches of one CPU, which the warm-up fills. Spread over
 //! four CPUs, free memory on Linux falls by 2.5-3 MiB, held in the caches
 //! of CPUs the warm-up did not reach. A kernel that cannot pin runs the
-//! rounds where it likes.
+//! rounds where it likes. Some frees land after the child is reaped, later
+//! on a busy host, so a loss over the threshold gets a second to come back.
 
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use cases::fail;
 
 const WARM_UP: usize = 100;
 const ROUNDS: usize = 250;
 const THRESHOLD_KIB: i64 = 768;
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// `struct sysinfo` on 64-bit Linux.
 #[repr(C)]
@@ -75,9 +79,18 @@ fn main() {
     rounds(WARM_UP);
     let before = free_kib();
     rounds(ROUNDS);
-    let after = free_kib();
-    let lost = before - after;
-    println!("free memory before={before} KiB after={after} KiB lost={lost} KiB");
+    // Some frees finish after the parent reaps the child, later on a busy
+    // host: give them `SETTLE`. Leaked pages never come back.
+    let settle = Instant::now();
+    let mut lost = before - free_kib();
+    while lost > THRESHOLD_KIB && settle.elapsed() < SETTLE {
+        thread::sleep(Duration::from_millis(20));
+        lost = before - free_kib();
+    }
+    println!(
+        "free memory before={before} KiB, lost={lost} KiB after {} ms",
+        settle.elapsed().as_millis()
+    );
     if lost > THRESHOLD_KIB {
         fail(format!(
             "{ROUNDS} rounds of /bin/true lost {lost} KiB, more than {THRESHOLD_KIB}"
