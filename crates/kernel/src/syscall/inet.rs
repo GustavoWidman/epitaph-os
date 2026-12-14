@@ -890,7 +890,7 @@ impl Source {
     fn len(&self) -> usize {
         match self {
             Source::Buffer(_, length) => *length,
-            Source::Vectors(vectors) => vectors.iter().map(|v| v.iov_len as usize).sum(),
+            Source::Vectors(vectors) => total(vectors),
         }
     }
 
@@ -1002,8 +1002,28 @@ pub fn sendto(
     )
 }
 
+/// A message's vectors. A length that is negative as an `ssize_t` is
+/// `EINVAL`, as on Linux; their sum saturates where it is taken.
+fn message_vectors(header: &Msghdr) -> Result<Vec<Iovec>> {
+    let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
+    if vectors
+        .iter()
+        .any(|vector| vector.iov_len > isize::MAX as u64)
+    {
+        return Err(Errno::EINVAL);
+    }
+    Ok(vectors)
+}
+
+/// The bytes `vectors` hold together.
+fn total(vectors: &[Iovec]) -> usize {
+    vectors.iter().fold(0usize, |sum, vector| {
+        sum.saturating_add(vector.iov_len as usize)
+    })
+}
+
 fn send_message(file: &OpenFile, socket: &Socket, header: &Msghdr, raw_flags: u32) -> Result {
-    let source = Source::Vectors(iovecs(header.msg_iov, header.msg_iovlen)?);
+    let source = Source::Vectors(message_vectors(header)?);
     send(
         file,
         socket,
@@ -1064,7 +1084,7 @@ impl Sink {
     }
 
     fn room(&self) -> usize {
-        self.vectors.iter().map(|v| v.iov_len as usize).sum()
+        total(&self.vectors)
     }
 
     fn put(&mut self, mut bytes: &[u8]) -> core::result::Result<usize, Errno> {
@@ -1167,7 +1187,7 @@ pub fn recvfrom(
 /// updates `header` for the caller to write back.
 fn receive_message(file: &OpenFile, socket: &Socket, header: &mut Msghdr, flags: Flags) -> Result {
     let stream = matches!(socket, Socket::Tcp(_));
-    let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
+    let vectors = message_vectors(header)?;
     let mut sink = Sink::new(vectors, stream && flags.trunc);
     let got = receive(file, socket, &mut sink, flags)?;
     let mut out_flags = 0;

@@ -1,14 +1,17 @@
 //! UDP datagrams over 127.0.0.1, then over ::1: boundaries kept for every
 //! size up to the largest, truncation reported by `MSG_TRUNC`, `MSG_PEEK`,
-//! the sender's address, `sendmmsg` and `recvmmsg`, and the port-unreachable
-//! error a connected socket reports.
+//! the sender's address, `sendmmsg` and `recvmmsg`, the port-unreachable
+//! error a connected socket reports, and `EINVAL` for an iovec whose length
+//! is negative as an `ssize_t`.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
+use cases::ev::EINVAL;
 use cases::fail;
 use cases::net::*;
+use cases::sys::errno;
 
 /// From 1 byte to the largest payload of a UDP datagram over IPv4.
 const SIZES: [usize; 4] = [1, 100, 1472, 65507];
@@ -28,6 +31,7 @@ fn main() {
         peek(&a, &b);
         batches(&a, &b);
         refused(any);
+        negative_length(&b);
     }
 }
 
@@ -89,6 +93,23 @@ fn truncation(a: &UdpSocket, b: &UdpSocket) {
     if got != 100 || short[..] != message[..10] {
         fail(format!(
             "recv with MSG_TRUNC of a 100-byte datagram into 10 bytes returned {got}, expected 100"
+        ));
+    }
+}
+
+fn negative_length(b: &UdpSocket) {
+    let mut buf = [0u8; 16];
+    let mut iov = Iovec {
+        base: buf.as_mut_ptr().cast(),
+        len: 1 << 63,
+    };
+    let mut msg = MsgHdr::new(&mut iov, None);
+    // SAFETY: the kernel refuses the iovec before it touches `buf`.
+    let got = unsafe { raw::recvmsg(b.as_raw_fd(), &mut msg, MSG_DONTWAIT) };
+    let err = errno();
+    if got != -1 || err != EINVAL {
+        fail(format!(
+            "recvmsg into an iovec of 2^63 bytes returned {got} with errno {err}, expected EINVAL"
         ));
     }
 }
