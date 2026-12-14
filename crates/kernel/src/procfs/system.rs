@@ -8,9 +8,9 @@ use abi::Timespec;
 
 use super::{Entry, Table};
 use crate::{
-    fs, mm,
+    fs, mm, percpu,
     process::{self, current},
-    random, time,
+    random, sched, time,
 };
 
 /// The release `uname` reports.
@@ -134,21 +134,38 @@ fn meminfo() -> String {
     out
 }
 
+/// CPU time in the clock ticks of `/proc/stat`, 100 a second. Time spent
+/// running tasks counts as user time.
 fn stat() -> String {
-    let ticks = time::now().as_nanos() / 10_000_000;
+    const NANOS_PER_TICK: u64 = 10_000_000;
     let boot = time::realtime().as_secs() - time::now().as_nanos() / 1_000_000_000;
     let mut processes = 0;
     process::for_each(|_| processes += 1);
-    format!(
-        "cpu  0 0 0 {ticks} 0 0 0 0 0 0\n\
-         cpu0 0 0 0 {ticks} 0 0 0 0 0 0\n\
-         intr 0\n\
+    let online = percpu::online();
+    let times: alloc::vec::Vec<_> = online
+        .iter()
+        .filter_map(percpu::get)
+        .map(|cpu| {
+            let (busy, idle) = sched::cpu_times(cpu);
+            (cpu.id, busy / NANOS_PER_TICK, idle / NANOS_PER_TICK)
+        })
+        .collect();
+    let busy: u64 = times.iter().map(|&(_, busy, _)| busy).sum();
+    let idle: u64 = times.iter().map(|&(_, _, idle)| idle).sum();
+    let mut out = format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n");
+    for (id, busy, idle) in times {
+        let _ = writeln!(out, "cpu{id} {busy} 0 0 {idle} 0 0 0 0 0 0");
+    }
+    let _ = write!(
+        out,
+        "intr 0\n\
          ctxt 0\n\
          btime {boot}\n\
          processes {processes}\n\
          procs_running 1\n\
          procs_blocked 0\n"
-    )
+    );
+    out
 }
 
 fn uptime() -> String {
@@ -302,22 +319,32 @@ fn cpuinfo() -> String {
             }
         }
     }
-    format!(
-        "processor\t: 0\n\
-         vendor_id\t: {}\n\
-         cpu family\t: {family}\n\
-         model\t\t: {model}\n\
-         model name\t: {brand}\n\
-         stepping\t: {stepping}\n\
-         physical id\t: 0\n\
-         siblings\t: 1\n\
-         core id\t\t: 0\n\
-         cpu cores\t: 1\n\
-         flags\t\t: {flags}\n\
-         bogomips\t: 2000.00\n\
-         \n",
-        String::from_utf8_lossy(&vendor)
-    )
+    let vendor = String::from_utf8_lossy(&vendor);
+    let cpus = percpu::online();
+    let count = cpus.len();
+    let mut out = String::new();
+    for cpu in cpus.iter().filter_map(percpu::get) {
+        let id = cpu.id;
+        let _ = write!(
+            out,
+            "processor\t: {id}\n\
+             vendor_id\t: {vendor}\n\
+             cpu family\t: {family}\n\
+             model\t\t: {model}\n\
+             model name\t: {brand}\n\
+             stepping\t: {stepping}\n\
+             physical id\t: 0\n\
+             siblings\t: {count}\n\
+             core id\t\t: {id}\n\
+             cpu cores\t: {count}\n\
+             apicid\t\t: {}\n\
+             flags\t\t: {flags}\n\
+             bogomips\t: 2000.00\n\
+             \n",
+            cpu.hardware_id
+        );
+    }
+    out
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -341,19 +368,24 @@ fn cpuinfo() -> String {
             features.push_str(name);
         }
     }
-    format!(
-        "processor\t: 0\n\
-         BogoMIPS\t: 125.00\n\
-         Features\t: {features}\n\
-         CPU implementer\t: {:#04x}\n\
-         CPU architecture: 8\n\
-         CPU variant\t: {:#x}\n\
-         CPU part\t: {:#05x}\n\
-         CPU revision\t: {}\n\
-         \n",
-        (midr >> 24) & 0xff,
-        (midr >> 20) & 0xf,
-        (midr >> 4) & 0xfff,
-        midr & 0xf,
-    )
+    let mut out = String::new();
+    for id in percpu::online().iter() {
+        let _ = write!(
+            out,
+            "processor\t: {id}\n\
+             BogoMIPS\t: 125.00\n\
+             Features\t: {features}\n\
+             CPU implementer\t: {:#04x}\n\
+             CPU architecture: 8\n\
+             CPU variant\t: {:#x}\n\
+             CPU part\t: {:#05x}\n\
+             CPU revision\t: {}\n\
+             \n",
+            (midr >> 24) & 0xff,
+            (midr >> 20) & 0xf,
+            (midr >> 4) & 0xfff,
+            midr & 0xf,
+        );
+    }
+    out
 }
