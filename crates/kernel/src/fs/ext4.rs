@@ -421,7 +421,7 @@ impl Node {
         &self,
         offset: u64,
         len: usize,
-        sink: &mut dyn FnMut(&[u8]) -> Result<(), Errno>,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
     ) -> Result<usize, Errno> {
         self.data()?;
         let size = self.raw.size;
@@ -448,7 +448,12 @@ impl Node {
                 sink(piece)
             });
             match piece {
-                Ok(()) => done += chunk,
+                Ok(taken) => {
+                    done += taken;
+                    if taken < chunk {
+                        break;
+                    }
+                }
                 Err(err) if done == 0 => return Err(err),
                 Err(_) => break,
             }
@@ -517,7 +522,7 @@ impl Inode for Node {
         self.read_pieces(offset, buf.len(), &mut |piece| {
             buf[done..done + piece.len()].copy_from_slice(piece);
             done += piece.len();
-            Ok(())
+            Ok(piece.len())
         })
     }
 
@@ -525,7 +530,7 @@ impl Inode for Node {
         &self,
         offset: u64,
         len: usize,
-        sink: &mut dyn FnMut(&[u8]) -> vfs::Result<()>,
+        sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
     ) -> vfs::Result<usize> {
         self.read_pieces(offset, len, sink)
     }
