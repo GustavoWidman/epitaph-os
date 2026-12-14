@@ -7,6 +7,7 @@ nix develop -c cargo xtask test                        # everything, both arches
 nix develop -c cargo xtask test ktest --arch aarch64   # kernel tests on one arch
 nix develop -c cargo xtask test user --kernel linux    # prove the userspace suite on Linux
 nix develop -c cargo xtask test nix --release          # glibc programs, with timings
+nix develop -c cargo xtask test disk --kernel linux    # the ext4 disk boot on Linux
 nix develop -c cargo xtask test user --cpus 1          # only the boots with one CPU
 nix develop -c cargo xtask test --list                 # what would run
 nix develop -c cargo xtask test --json build/results.json
@@ -21,7 +22,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--jobs N` | CPU count | QEMU instances at once |
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
-| `--release` | | Boot optimized kernels, for timings such as `user::bench` and `nix::bench` |
+| `--release` | | Boot optimized kernels, for timings such as `user::bench`, `nix::bench` and the `disk::bench_*` tests |
 
 A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
@@ -36,10 +37,21 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4` with `-accel tcg,thread=mul
 | `ktest` | Epitaph | 4, 1 | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. |
 | `user` | Epitaph, Linux | 4; Epitaph also 1 | The test initramfs: `/init` is the test runner, which runs everything under `/tests`, then powers off. |
 | `nix` | Epitaph, Linux | 4 | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils and python3 and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
+| `disk` | Epitaph, Linux | 4 | A data disk with an ext4 root that holds the test runner, the scripts and programs of `userspace/tests/disk`, the nix image's store and fixtures, and an initramfs that mounts it and switches to it. The runner then runs the disk tests and powers off. The machine has 2 GiB. |
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
 | `exception::<kind>` | Epitaph | 4 | The `probe` kernel. xtask patches a faulting instruction in through the QEMU gdbstub and checks the exception report. |
 
 Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`. A userspace test that fails on Linux is a broken test. Both kernels' `x86_64` machines have a `qemu64` CPU with RDRAND, so Linux seeds its random pool at boot and `getrandom` does not block.
+
+### The disk boot
+
+xtask builds the disk as `build/<arch>/disk.img`: a protective MBR and a GPT, primary and backup, with one partition, `Epitaph root`, of the Linux filesystem type, from 1 MiB to 1 MiB before the end. It stages the root as a directory, the files of the nix image's initramfs and the fixtures, and makes the filesystem from it with `mke2fs -t ext4 -b 4096 -O metadata_csum,64bit,extents,huge_file,dir_index,inline_data -d`. `debugfs` then sets what an unprivileged host cannot stage or `mke2fs` does not keep: the owner and nanosecond mtime of a file and `user.*` extended attributes. `e2fsck -D` indexes the large directory, and xtask fails the build if a fixture is not laid out as the tests assume. Under `nix develop`, `SOURCE_DATE_EPOCH` gives every other file the same mtime, and files keep the host user's uid.
+
+The fixtures under `/fixtures` are a 100 MiB file of pseudo-random words, an 8 MiB sparse file with three islands between holes, a directory of 10,000 files, a chain of ten links, a relative link and links whose targets the inode cannot hold, files small enough to keep their data in the inode, files and a directory with extended attributes, and a file of known mode, owner and mtime. After building the filesystem xtask records what the tests check in `/etc/fixtures`: `md5` the fixtures' hashes, `stat` the fields `debugfs` reads back (inode number, mode, owner, size, links, blocks as Linux counts them, mtime with nanoseconds) and `disk` the sizes of the disk and the partition. MD5 is the fastest hash busybox has. It hashes the 100 MiB file in about 1.2 s under TCG on x86_64 and 0.3 s on aarch64, where SHA-256 takes 2.0 s and 0.75 s.
+
+QEMU attaches the disk read-only, `-drive if=none,format=raw,readonly=on` on a `virtio-blk-pci` device placed before every other one, so every boot of an arch shares the file and the disk is `/dev/vda` on both kernels; Linux numbers it 254:0 and its partition 254:1. Epitaph boots the default kernel with the disk boot's initramfs on its ESP; Linux boots it with `-kernel` and `-initrd`. The initramfs's `/init`, `userspace/disk-initramfs/init`, mounts devtmpfs and proc, loads the modules under `/lib/modules` in name order when the kernel has `/proc/modules`, waits up to 5 s for `/dev/vda1`, mounts it with `mount -t ext4 -o ro` at `/newroot` with a tmpfs on its `/tmp`, and runs `switch_root` to the runner. A step that fails aborts the `disk` suite with its reason and powers off.
+
+Linux's initramfs carries the modules that read the disk: `virtio_pci`, `virtio_blk` and `ext4` with every module they depend on, from the `modules.dep` of the kernel's modules, decompressed and named so that name order loads each after its dependencies. The aarch64 kernel builds them all in, so its list is empty. The dev shell names the modules' store path in `EPITAPH_LINUX_MODULES_X86_64` and `EPITAPH_LINUX_MODULES_AARCH64` without fetching it; building the Linux disk boot fetches it with `nix build --max-jobs 0`. Epitaph's initramfs carries no modules.
 
 Each boot reports `boot::<image>`: it passes when the boot ended the way it should, a powered-off machine after a finished suite or a finished last script. A boot fails when QEMU exits early, when the kernel prints a fatal line (`Epitaph panic:`, `Epitaph init exited`, `Kernel panic - not syncing` and the like), when the console stays silent for the idle timeout while a suite runs or nothing else waits, when the machine does not power off after its suite, or when the boot outlives its timeout. The summary prints the tail of its log.
 
@@ -122,6 +134,10 @@ A shell script `userspace/tests/nix/<name>.sh` is the test `nix::<name>`, run by
 
 The dev shell names the store paths of bash, coreutils and python3 from the flake's nixpkgs for each arch, in `EPITAPH_NIX_X86_64` and `EPITAPH_NIX_AARCH64`, without fetching them. Building the `nix` boot runs `nix build --max-jobs 0` on them, which fetches them and their closure from the binary cache and never builds, and packs the closure as it is, modes and links kept. The closure is about 220 MiB per arch.
 
+### A disk test
+
+A shell script `userspace/tests/disk/<name>.sh` or a Rust program `userspace/tests/disk/src/bin/<name>.rs` is the test `disk::<name>`, run in the `disk` boot from the ext4 root. The programs share the content of `/fixtures/random` through the `disk` crate. A test reads what it checks from `/etc/fixtures` or names it as xtask writes it in `crates/xtask/src/disk.rs`. `disk::bench_read`, `disk::bench_find`, `disk::bench_python` and `disk::random_reads` print `bench` lines like `nix::bench`, measured from a cold page cache, which they drop through `/proc/sys/vm/drop_caches`.
+
 ### A console test
 
 A console script is `tests/console/<name>.expect` and reports `console::<name>`. It types into the serial console and waits for output:
@@ -136,7 +152,7 @@ expect ^hello-42$
 
 | Directive | Meaning |
 | --- | --- |
-| `boot <image>` | Required, first: `ktest`, `user`, `nix` or `default` |
+| `boot <image>` | Required, first: `ktest`, `user`, `nix`, `disk` or `default` |
 | `kernel <kernel>` | Run only on `epitaph` or `linux` |
 | `timeout <seconds>` | Time each later `expect` may wait; 20 by default |
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |
