@@ -15,8 +15,10 @@
 extern crate alloc;
 
 mod cred;
+mod dentry;
 mod inode;
 mod page;
+mod path;
 pub mod tmpfs;
 
 pub use abi::Errno;
@@ -27,6 +29,7 @@ pub use self::inode::{
     SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX,
 };
 pub use self::page::{Page, PAGE_SIZE};
+pub use self::path::{FsContext, Path};
 
 pub type Result<T> = core::result::Result<T, Errno>;
 
