@@ -1,0 +1,302 @@
+//! Builds the initramfs: static busybox with its applet links, a skeleton of
+//! empty directories, and the files under `userspace/rootfs/` on top.
+//!
+//! Every entry has uid and gid 0, mtime 0 and an inode number given by its
+//! position in path order, so the archive depends only on its inputs.
+
+use std::collections::BTreeMap;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use cpio::{Device, Entry, FileType, Writer};
+
+use crate::platform::Target;
+use crate::utils::{build_dir, required_env, workspace_root};
+
+const SKELETON: [(&str, u32); 8] = [
+    ("bin", 0o755),
+    ("dev", 0o755),
+    ("etc", 0o755),
+    ("home", 0o755),
+    ("proc", 0o555),
+    ("root", 0o700),
+    ("sys", 0o555),
+    ("tmp", 0o1777),
+];
+
+/// The busybox package directories that hold applet links, as nixpkgs lays
+/// them out.
+const APPLET_DIRS: [&str; 2] = ["bin", "sbin"];
+
+enum Node {
+    Directory { permissions: u32 },
+    File { permissions: u32, data: Vec<u8> },
+    Symlink { target: String },
+}
+
+/// Archive path, relative to the root, to node. Path order puts every
+/// directory before its contents.
+type Tree = BTreeMap<String, Node>;
+
+pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
+    let archive = archive(&required_env(target.busybox_env())?, &overlay_dir())?;
+    let path = target.initramfs_path();
+    fs::create_dir_all(build_dir(target))
+        .map_err(|err| format!("failed to create {}: {err}", build_dir(target).display()))?;
+    fs::write(&path, archive)
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    Ok(path)
+}
+
+fn overlay_dir() -> PathBuf {
+    workspace_root().join("userspace").join("rootfs")
+}
+
+fn archive(busybox_root: &Path, overlay: &Path) -> Result<Vec<u8>, String> {
+    let mut tree = Tree::new();
+    for (path, permissions) in SKELETON {
+        tree.insert(path.to_string(), Node::Directory { permissions });
+    }
+    add_busybox(&mut tree, busybox_root)?;
+    add_overlay(&mut tree, overlay, "")?;
+    check_parents(&tree)?;
+    write_archive(&tree).map_err(|err| format!("failed to encode initramfs: {err}"))
+}
+
+fn add_busybox(tree: &mut Tree, root: &Path) -> Result<(), String> {
+    let binary = root.join("bin").join("busybox");
+    let data = read(&binary)?;
+    tree.insert(
+        "bin/busybox".to_string(),
+        Node::File {
+            permissions: 0o755,
+            data,
+        },
+    );
+    let binary = canonical(&binary)?;
+
+    for dir in APPLET_DIRS {
+        let source = root.join(dir);
+        let Ok(metadata) = fs::symlink_metadata(&source) else {
+            continue;
+        };
+        if metadata.is_symlink() {
+            tree.insert(
+                dir.to_string(),
+                Node::Symlink {
+                    target: link_target(&source)?,
+                },
+            );
+            continue;
+        }
+        tree.entry(dir.to_string())
+            .or_insert(Node::Directory { permissions: 0o755 });
+        let target = if dir == "bin" {
+            "busybox"
+        } else {
+            "../bin/busybox"
+        };
+        for applet in read_dir(&source)? {
+            let applet_path = source.join(&applet);
+            if applet != "busybox"
+                && is_symlink(&applet_path)?
+                && canonical(&applet_path)? == binary
+            {
+                tree.insert(
+                    format!("{dir}/{applet}"),
+                    Node::Symlink {
+                        target: target.to_string(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_overlay(tree: &mut Tree, dir: &Path, prefix: &str) -> Result<(), String> {
+    for name in read_dir(dir)? {
+        let source = dir.join(&name);
+        let path = format!("{prefix}{name}");
+        let metadata = fs::symlink_metadata(&source)
+            .map_err(|err| format!("failed to stat {}: {err}", source.display()))?;
+        if metadata.is_symlink() {
+            tree.insert(
+                path,
+                Node::Symlink {
+                    target: link_target(&source)?,
+                },
+            );
+        } else if metadata.is_dir() {
+            tree.entry(path.clone())
+                .or_insert(Node::Directory { permissions: 0o755 });
+            add_overlay(tree, &source, &format!("{path}/"))?;
+        } else {
+            let permissions = if is_executable(&metadata) {
+                0o755
+            } else {
+                0o644
+            };
+            tree.insert(
+                path,
+                Node::File {
+                    permissions,
+                    data: read(&source)?,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_parents(tree: &Tree) -> Result<(), String> {
+    for path in tree.keys() {
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            if !matches!(tree.get(parent), Some(Node::Directory { .. })) {
+                return Err(format!(
+                    "initramfs entry /{path} has no parent directory /{parent}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_archive(tree: &Tree) -> std::io::Result<Vec<u8>> {
+    let mut writer = Writer::new(Vec::new());
+    for (ino, (path, node)) in (1..).zip(tree) {
+        let (file_type, permissions, nlink, data) = match node {
+            Node::Directory { permissions } => (FileType::Directory, *permissions, 2, &[][..]),
+            Node::File { permissions, data } => (FileType::Regular, *permissions, 1, &data[..]),
+            Node::Symlink { target } => (FileType::Symlink, 0o777, 1, target.as_bytes()),
+        };
+        writer.append(&Entry {
+            name: path.as_bytes(),
+            file_type,
+            permissions,
+            ino,
+            uid: 0,
+            gid: 0,
+            nlink,
+            mtime: 0,
+            dev: Device::default(),
+            rdev: Device::default(),
+            data,
+        })?;
+    }
+    writer.finish()
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))
+}
+
+fn read_dir(dir: &Path) -> Result<Vec<String>, String> {
+    let entries =
+        fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?;
+    entries
+        .map(|entry| {
+            let entry = entry.map_err(|err| format!("failed to list {}: {err}", dir.display()))?;
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|name| format!("file name is not UTF-8: {name:?}"))
+        })
+        .collect()
+}
+
+fn is_symlink(path: &Path) -> Result<bool, String> {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.is_symlink())
+        .map_err(|err| format!("failed to stat {}: {err}", path.display()))
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path).map_err(|err| format!("failed to resolve {}: {err}", path.display()))
+}
+
+fn link_target(path: &Path) -> Result<String, String> {
+    let target = fs::read_link(path)
+        .map_err(|err| format!("failed to read link {}: {err}", path.display()))?;
+    target
+        .into_os_string()
+        .into_string()
+        .map_err(|target| format!("link target is not UTF-8: {target:?}"))
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &fs::Metadata) -> bool {
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpio::Reader;
+
+    const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
+
+    fn build(target: Target) -> Vec<u8> {
+        let busybox = required_env(target.busybox_env()).unwrap();
+        archive(&busybox, &overlay_dir()).unwrap()
+    }
+
+    fn check_archive(target: Target, machine: u16) {
+        let archive = build(target);
+        let entries: Vec<Entry<'_>> = Reader::new(&archive).collect::<Result<_, _>>().unwrap();
+        let find = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name.as_bytes())
+                .unwrap_or_else(|| panic!("/{name} is missing"))
+        };
+
+        let init = find("init");
+        assert_eq!(init.file_type, FileType::Regular);
+        assert_eq!(init.permissions, 0o755);
+        assert!(init.data.starts_with(b"#!/bin/sh\n"));
+
+        let busybox = find("bin/busybox");
+        assert_eq!(busybox.file_type, FileType::Regular);
+        assert_eq!(&busybox.data[..4], b"\x7fELF");
+        assert_eq!(
+            u16::from_le_bytes([busybox.data[18], busybox.data[19]]),
+            machine
+        );
+
+        assert_eq!(find("bin/sh").symlink_target(), Some(&b"busybox"[..]));
+        assert_eq!(find("etc/hostname").data, b"epitaph\n");
+        for (dir, permissions) in SKELETON {
+            let entry = find(dir);
+            assert_eq!(
+                (entry.file_type, entry.permissions),
+                (FileType::Directory, permissions)
+            );
+        }
+
+        let names: Vec<_> = entries.iter().map(|entry| entry.name).collect();
+        assert!(names.is_sorted(), "entries are not in path order");
+        assert!(entries
+            .iter()
+            .all(|entry| entry.uid == 0 && entry.gid == 0 && entry.mtime == 0));
+        assert_eq!(build(target), archive, "two builds differ");
+    }
+
+    #[test]
+    fn x86_64_archive_holds_init_and_busybox() {
+        check_archive(Target::X86_64, EM_X86_64);
+    }
+
+    #[test]
+    fn aarch64_archive_holds_init_and_busybox() {
+        check_archive(Target::Aarch64, EM_AARCH64);
+    }
+}

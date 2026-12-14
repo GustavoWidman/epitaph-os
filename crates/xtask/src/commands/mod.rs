@@ -15,3 +15,9 @@ pub(crate) use self::qemu::{
 pub(crate) fn build(target: Target) -> Result<(), String> {
     build::build(target)
 }
+
+pub(crate) fn initramfs(target: Target) -> Result<(), String> {
+    let path = crate::initramfs::build_initramfs(target)?;
+    println!("wrote {}", path.display());
+    Ok(())
+}

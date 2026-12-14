@@ -28,6 +28,14 @@ impl Target {
             .join("kernel")
     }
 
+    pub(crate) fn initramfs_path(self) -> PathBuf {
+        build_dir(self).join("initramfs.cpio")
+    }
+
+    pub(crate) fn initramfs_binary_name(self) -> String {
+        format!("initramfs-{}.cpio", self.as_str())
+    }
+
     pub(crate) fn kernel_binary_name(self) -> &'static str {
         match self {
             Self::X86_64 => "kernel-x86_64.elf",

@@ -2,6 +2,7 @@ mod commands;
 mod elf;
 mod gdbstub;
 mod image;
+mod initramfs;
 mod platform;
 mod tests;
 mod utils;

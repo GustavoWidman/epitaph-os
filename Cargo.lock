@@ -776,6 +776,7 @@ name = "xtask"
 version = "0.30.0"
 dependencies = [
  "clap",
+ "cpio",
  "gpt",
 ]
 
