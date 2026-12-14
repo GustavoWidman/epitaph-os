@@ -57,12 +57,19 @@
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.linuxPackages_latest.kernel;
           aarch64 = nixpkgs.legacyPackages.aarch64-linux.linuxPackages_latest.kernel;
         };
+        # The modules of those kernels, by store path only, like the nix
+        # image's programs: `cargo xtask` substitutes them when it builds the
+        # disk boot's initramfs for Linux.
+        linuxModules = kernel:
+          builtins.unsafeDiscardStringContext (toString kernel.modules);
         imagePackages = [
           pkgs.qemu
           qemuFirmware
           bootAssets
           pkgs.dosfstools
           pkgs.mtools
+          pkgs.e2fsprogs
+          pkgs.xz
         ];
         imageShellHook = ''
           export EPITAPH_OVMF_CODE="${firmwarePkgs.x86_64.OVMF.fd}/FV/OVMF_CODE.fd"
@@ -77,6 +84,8 @@
           export EPITAPH_NIX_AARCH64="${nixPrograms "aarch64-linux"}"
           export EPITAPH_LINUX_X86_64="${linuxKernel.x86_64}/bzImage"
           export EPITAPH_LINUX_AARCH64="${linuxKernel.aarch64}/Image"
+          export EPITAPH_LINUX_MODULES_X86_64="${linuxModules linuxKernel.x86_64}"
+          export EPITAPH_LINUX_MODULES_AARCH64="${linuxModules linuxKernel.aarch64}"
         '';
       in {
         devShells.default = pkgs.mkShell {
