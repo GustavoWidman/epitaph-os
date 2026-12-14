@@ -1,5 +1,10 @@
 //! The kernel heap: slab caches for small objects, whole buddy blocks for
 //! everything else. Every address it returns is in the direct map.
+//!
+//! A whole block starts with one reference in its `PageInfo`, the heap's.
+//! Freeing it drops that reference, so a block someone else took a
+//! reference to, such as a file page mapped into user space, stays
+//! allocated until they drop theirs.
 
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -75,8 +80,8 @@ unsafe impl GlobalAlloc for KernelAllocator {
         match size_class(layout) {
             Some(class) => unsafe { HEAP.lock().free(class, ptr) },
             None => {
-                let order = large_order(layout).expect("freeing an impossible allocation");
-                frame::free_frames(direct_map_phys(ptr), order);
+                large_order(layout).expect("freeing an impossible allocation");
+                frame::put_frames(direct_map_phys(ptr));
             }
         }
     }
