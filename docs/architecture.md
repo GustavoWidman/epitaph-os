@@ -63,13 +63,32 @@ The kernel never uses floating point or SIMD registers. `x86_64` builds for `x86
 
 ## CPUs, traps, and scheduling
 
-Per-CPU data lives behind `GS` on `x86_64` (with `swapgs` on entry from user space) and `TPIDR_EL1` on `aarch64`. User TLS uses `FS` and `TPIDR_EL0`.
+Per-CPU data lives behind `GS` on `x86_64` (with `swapgs` on entry from user space) and `TPIDR_EL1` on `aarch64`. User TLS uses `FS` and `TPIDR_EL0`. In the kernel, `GS_BASE` holds the per-CPU block and `KERNEL_GS_BASE` holds the user value. The block starts with its own address at offset 0, a slot for the user stack pointer at offset 8, and the running task's kernel stack top at offset 16, so the entry assembly reaches them with fixed offsets.
+
+The `x86_64` GDT is per CPU: kernel code `0x08`, kernel data `0x10`, user data `0x18`, user code `0x20`, and the TSS at `0x28`. `STAR[63:48]` is `0x10`, so `sysret` loads the user selectors. Double faults run on IST 1 and NMIs on IST 2.
 
 User space enters the kernel through `syscall` on `x86_64` and `svc #0` on `aarch64`. Every entry from user space builds one `TrapFrame` at the top of the task's kernel stack. The architecture code exposes the frame through accessors for the instruction pointer, the stack pointer, the syscall number, six arguments, and the return value.
 
 The kernel does not preempt kernel code. A timer interrupt sets a reschedule flag, and the switch happens on the way back to user space or when a task blocks. That rule keeps locking simple: a spinlock that an interrupt handler also takes must disable interrupts, and every other lock may assume it is not interrupted by a task switch.
 
-Each CPU has its own run queue. Tasks block on wait queues.
+Each CPU has its own run queue. Tasks block on wait queues. A task runs only on its home CPU, so only that CPU pops its queue. Moving tasks between CPUs needs a handshake that keeps a task off a second CPU until the first has switched off its stack. Round-robin slices last 10 ms. The boot thread of each CPU becomes its idle task, which halts with interrupts enabled. Kernel stacks are 32 KiB in the kernel dynamic region, with an unmapped page on each side.
+
+A wait queue re-checks its condition after it queues the task, so a wakeup that comes between the check and the sleep is not lost. A wakeup can also reach a task after it stopped waiting, so every waiter loops on its condition.
+
+## Time and interrupts
+
+The monotonic clock counts nanoseconds from the TSC on `x86_64` and from `CNTVCT_EL0` on `aarch64`. The kernel measures the TSC against PIT channel 2 at boot. The wall clock is the monotonic clock plus a base that the kernel reads once from the CMOS RTC or the PL031.
+
+Each CPU has one one-shot timer: the local APIC timer on `x86_64` and the EL1 virtual timer on `aarch64`. It fires at the earlier of the next sleeper's deadline and the end of the current slice, and the slice counts only while another task waits to run. A CPU with nothing to wait for has no timer interrupt.
+
+| `x86_64` vector | Source |
+| --- | --- |
+| `0x20` to `0x2f` | The legacy PIC, remapped and masked. Only its spurious IRQs 7 and 15 can arrive. |
+| `0x30 + n` | I/O APIC input `n`. COM1 uses ISA IRQ 4 through any MADT override. |
+| `0xf0` | Local APIC timer |
+| `0xff` | Local APIC spurious interrupt |
+
+On `aarch64` the GICv3 delivers INTID 27 for the virtual timer and INTID 33 for the PL011, which is SPI 1 on QEMU `virt`. The kernel finds the I/O APICs, the GIC distributor, and the GIC redistributors in the ACPI MADT.
 
 ## Processes
 
