@@ -157,6 +157,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::copy_file_range => splice::copy_file_range(fd(a0), a1, fd(a2), a3, a4, a5 as u32),
         Sysno::futex => futex::futex(a0, a1 as u32, a2 as u32, a3, a4, a5 as u32),
         Sysno::clock_gettime => time::clock_gettime(a0 as i32, a1),
+        Sysno::clock_getres => time::clock_getres(a0 as i32, a1),
         Sysno::gettimeofday => time::gettimeofday(a0, a1),
         Sysno::nanosleep => time::nanosleep(a0, a1),
         Sysno::clock_nanosleep => time::clock_nanosleep(a0 as i32, a1 as u32, a2, a3),

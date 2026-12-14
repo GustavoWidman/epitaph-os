@@ -71,6 +71,16 @@ pub fn clock_gettime(id: i32, buf: u64) -> Result {
     Ok(0)
 }
 
+/// `clock_getres`: every clock reads the same nanosecond counter, coarse
+/// ones included, so each resolves to one nanosecond.
+pub fn clock_getres(id: i32, buf: u64) -> Result {
+    Clock::from_id(id)?;
+    if buf != 0 {
+        uaccess::write(buf, &timespec(Duration::from_nanos(1)))?;
+    }
+    Ok(0)
+}
+
 /// `time`, which x86_64 has: the seconds of the realtime clock.
 pub fn time(tloc: u64) -> Result {
     let seconds = time::realtime().as_secs();
