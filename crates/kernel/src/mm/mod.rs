@@ -4,6 +4,7 @@
 pub mod frame;
 mod heap;
 pub mod paging;
+pub mod stack;
 pub mod user;
 
 use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
