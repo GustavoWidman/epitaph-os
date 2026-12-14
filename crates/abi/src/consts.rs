@@ -292,7 +292,6 @@ constants! {
     SIGWINCH = 28;
     SIGIO = 29;
     SIGPOLL = 29;
-    SIGLOST = 29;
     SIGPWR = 30;
     SIGSYS = 31;
     SIGRTMIN = 32;
