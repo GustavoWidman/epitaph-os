@@ -84,6 +84,26 @@ pub fn for_each(mut f: impl FnMut(&Arc<Process>)) {
     }
 }
 
+/// Calls `f` once on every address space a living thread uses, outside
+/// the process table's lock.
+pub fn for_each_mm(mut f: impl FnMut(&Arc<Mm>)) {
+    let mut spaces: Vec<Arc<Mm>> = Vec::new();
+    for_each(|process| {
+        process.with_threads(|threads| {
+            for thread in threads.iter().filter_map(|task| task.user()) {
+                if let Some(mm) = thread.resources.lock().mm.clone() {
+                    if !spaces.iter().any(|known| Arc::ptr_eq(known, &mm)) {
+                        spaces.push(mm);
+                    }
+                }
+            }
+        })
+    });
+    for mm in &spaces {
+        f(mm);
+    }
+}
+
 /// How many processes exist, zombies included.
 pub fn count() -> usize {
     PROCESSES
