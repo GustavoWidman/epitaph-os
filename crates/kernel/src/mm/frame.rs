@@ -6,7 +6,10 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU8, Ordering},
 };
 
-use epitaph_boot::{memory_type_is_ram, memory_type_is_usable, EfiMemoryDescriptor};
+use epitaph_boot::{
+    memory_type_is_ram, memory_type_is_usable, EfiMemoryDescriptor,
+    UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE, UEFI_MEMORY_TYPE_LOADER_CODE,
+};
 
 use super::{InitError, MemoryStats, PhysAddr, PAGE_SIZE};
 use crate::sync::IrqSpinLock;
@@ -124,6 +127,14 @@ pub(super) fn init(
     let frame_count = end_pfn - base_pfn;
     let array_pages = (frame_count * size_of::<PageInfo>()).div_ceil(PAGE_SIZE);
     let usable = memory_map.filter(|descriptor| memory_type_is_usable(descriptor.memory_type));
+    for descriptor in usable.clone() {
+        if matches!(
+            descriptor.memory_type,
+            UEFI_MEMORY_TYPE_LOADER_CODE | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
+        ) {
+            clear_firmware_code(&descriptor);
+        }
+    }
     let array_start = usable
         .clone()
         .find(|descriptor| descriptor.page_count as usize >= array_pages)
@@ -152,6 +163,19 @@ pub(super) fn init(
         BASE_PFN = base_pfn;
     }
     Ok(())
+}
+
+/// Zeroes frames the firmware or the loader ran code from, before they
+/// become free. An emulator such as QEMU keeps its translations of the
+/// code a frame last held, and while any remain, every store to the page
+/// takes its self-modifying-code path: a kernel stack on such a frame runs
+/// tens of times slower. Overwriting the whole page drops them all.
+fn clear_firmware_code(descriptor: &EfiMemoryDescriptor) {
+    let start = PhysAddr::new(descriptor.physical_start).to_virt();
+    let len = descriptor.page_count as usize * PAGE_SIZE;
+    // SAFETY: the range is RAM the firmware no longer uses, reached
+    // through the direct map, and nothing has been placed in it yet.
+    unsafe { ptr::write_bytes(start.as_ptr::<u8>(), 0, len) };
 }
 
 /// Allocates `2^order` contiguous frames with a reference count of one.
