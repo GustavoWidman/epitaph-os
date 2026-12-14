@@ -50,6 +50,9 @@ behind that sit the pieces a linux program expects to find:
   maps cache pages instead of copying them.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
+- **tcp/ip** over the loopback device: tcp, udp and icmp sockets for ipv4 and ipv6, with no lock
+  shared by every packet. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and
+  `localhost` unmodified.
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
   virtio-blk with a queue per cpu when the device offers several, gpt partitions, and a 16550 or
@@ -149,8 +152,9 @@ add each kind of test.
 
 ## sharp edges
 
-- **there is no network.** no network driver, no tcp/ip, no `AF_INET`. sockets are unix sockets
-  only.
+- **the network ends at `lo`.** tcp, udp and icmp over ipv4 and ipv6 work between programs on the
+  same machine, through `127.0.0.1` and `::1`, but there is no network card driver, so nothing
+  leaves it.
 - **ext4 is read-only.** writes go to tmpfs and are gone at power off.
 - **a binary runs only on its own architecture.** both personalities are compiled into every
   kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
@@ -176,6 +180,7 @@ add each kind of test.
 │   ├── ext4/          # the ext4 reader, tested against images mke2fs writes
 │   ├── gpt/           # gpt partition tables
 │   ├── virtio/        # virtqueues
+│   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links
 │   ├── cpio/          # the initramfs format
 │   └── xtask/         # images, qemu, the test runner and the abi generator
 ├── userspace/
