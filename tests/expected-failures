@@ -19,6 +19,7 @@ epitaph * user::sa_restart
 epitaph * user::sh_exit_status
 epitaph * user::siginfo
 epitaph * user::spawn_piped
+epitaph * user::threads
 epitaph * user::tmp_file
 epitaph * user::trap_usr1
 epitaph * user::uname_machine
