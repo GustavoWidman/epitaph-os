@@ -311,6 +311,7 @@ dependencies = [
  "epitaph-boot",
  "ext4",
  "gpt 0.46.0",
+ "net",
  "spin",
  "tty",
  "vfs",

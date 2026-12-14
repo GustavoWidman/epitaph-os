@@ -1,0 +1,1338 @@
+//! TCP sockets: listeners with their queues, connections with their
+//! timer, and the table that finds a connection by its addresses.
+//!
+//! A socket's state sits under its own lock. The connection table and the
+//! port table are sharded, each shard under a lock of its own, and a
+//! socket's lock may be held while taking a shard's but never the other
+//! way round. No path holds two sockets' locks at once: a connection that
+//! completes its handshake is handed to its listener after its own lock
+//! is let go.
+
+use alloc::{
+    collections::VecDeque,
+    format,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{net::SocketAddr, time::Duration};
+
+use abi::{Errno, Ioctl};
+use net::{
+    ip::Datagram,
+    tcp::{self, Config, Connection, Events, Segment, State as TcpState},
+    wire::tcp::Flags,
+    Bytes,
+};
+use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
+
+use super::{
+    errno, flow_hash, initial_sequence, inode_number, now,
+    ports::{Entry, Ports},
+    Common, Family, Queue, LOOPBACK_MTU,
+};
+use crate::{
+    poll::Head,
+    process::signal::Restart,
+    sched::timer::{self, Expiry, TimerKey},
+    sync::IrqSpinLock,
+    uaccess,
+};
+
+/// Linux's `somaxconn`, the longest accept queue.
+pub const MAX_BACKLOG: usize = 4096;
+/// The most connections a listener keeps half open, Linux's
+/// `tcp_max_syn_backlog`.
+const MAX_HALF_OPEN: usize = 4096;
+/// Writes up to this size are copied into the send queue, where small
+/// writes share buffers; larger ones keep the buffer they arrived in.
+const COPY_LIMIT: usize = 4096;
+/// The most slices one receive takes under the lock at a time.
+const PIECES: usize = 16;
+
+pub static PORTS: Ports<TcpSocket> = Ports::new();
+
+type Key = (SocketAddr, SocketAddr);
+type Bucket = IrqSpinLock<Vec<(Key, Arc<TcpSocket>)>>;
+const BUCKETS: usize = 256;
+
+/// Connections by their addresses, local first.
+static CONNECTIONS: [Bucket; BUCKETS] = [const { IrqSpinLock::new(Vec::new()) }; BUCKETS];
+
+fn bucket(key: Key) -> &'static Bucket {
+    &CONNECTIONS[flow_hash(key.0, key.1, 3) as usize % BUCKETS]
+}
+
+fn find(key: Key) -> Option<Arc<TcpSocket>> {
+    bucket(key)
+        .lock()
+        .iter()
+        .find(|(held, _)| *held == key)
+        .map(|(_, socket)| socket.clone())
+}
+
+fn hash(key: Key, socket: Arc<TcpSocket>) -> Result<(), Errno> {
+    let mut bucket = bucket(key).lock();
+    if bucket.iter().any(|(held, _)| *held == key) {
+        return Err(Errno::EADDRNOTAVAIL);
+    }
+    bucket.push((key, socket));
+    Ok(())
+}
+
+fn unhash(key: Key, socket: *const TcpSocket) {
+    bucket(key)
+        .lock()
+        .retain(|(held, held_socket)| !(*held == key && Arc::as_ptr(held_socket) == socket));
+}
+
+/// Every connection, for `/proc/net/tcp`.
+pub fn connections() -> Vec<Arc<TcpSocket>> {
+    let mut all = Vec::new();
+    for bucket in &CONNECTIONS {
+        all.extend(bucket.lock().iter().map(|(_, socket)| socket.clone()));
+    }
+    all
+}
+
+/// The TCP options of a socket besides the common ones.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub common: Common,
+    pub nodelay: bool,
+    pub cork: bool,
+    pub keep_idle: Duration,
+    pub keep_interval: Duration,
+    pub keep_count: u32,
+    pub defer_accept: u32,
+    pub syn_count: u32,
+    pub max_segment: u32,
+    pub user_timeout: u32,
+    pub quickack: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        let config = Config::default();
+        Options {
+            common: Common::default(),
+            nodelay: false,
+            cork: false,
+            keep_idle: config.keep_idle,
+            keep_interval: config.keep_interval,
+            keep_count: config.keep_count,
+            defer_accept: 0,
+            syn_count: config.syn_retries,
+            max_segment: 0,
+            user_timeout: 0,
+            quickack: true,
+        }
+    }
+}
+
+impl Options {
+    fn config(&self) -> Config {
+        Config {
+            mtu: LOOPBACK_MTU,
+            send_buffer: self.common.send_buffer.unwrap_or(tcp::DEFAULT_SEND_BUFFER),
+            receive_buffer: self
+                .common
+                .receive_buffer
+                .unwrap_or(tcp::DEFAULT_RECEIVE_BUFFER),
+            nodelay: self.nodelay,
+            cork: self.cork,
+            keepalive: self.common.keepalive,
+            keep_idle: self.keep_idle,
+            keep_interval: self.keep_interval,
+            keep_count: self.keep_count,
+            syn_retries: self.syn_count,
+            ttl: self.common.ttl,
+            tos: self.common.tos,
+            trusted: true,
+        }
+    }
+}
+
+struct Listen {
+    backlog: usize,
+    /// Connections that finished their handshake, for `accept`.
+    queue: VecDeque<Arc<TcpSocket>>,
+    /// Connections still in their handshake.
+    half_open: usize,
+}
+
+// Most sockets are connections, which keep their state inline rather
+// than behind one more pointer on every packet.
+#[allow(clippy::large_enum_variant)]
+enum Phase {
+    /// Not listening and never connected.
+    Idle,
+    Listening(Listen),
+    Connected(Connection),
+}
+
+struct State {
+    phase: Phase,
+    /// The bound address, in its own family: an IPv6 socket bound to an
+    /// IPv4-mapped address holds the IPv4 one.
+    local: Option<SocketAddr>,
+    /// The socket holds a port table entry for `local`.
+    bound: bool,
+    /// The socket is in the connection table under this key.
+    hashed: Option<Key>,
+    options: Options,
+    /// What `SO_ERROR` reports next.
+    error: Option<Errno>,
+    read_shut: bool,
+    /// A writer found no room: the next room made is announced.
+    no_space: bool,
+    timer: Option<TimerKey>,
+    /// The listener of a connection not accepted yet.
+    parent: Option<Weak<TcpSocket>>,
+    /// The program's last descriptor is gone.
+    released: bool,
+}
+
+pub struct TcpSocket {
+    me: Weak<TcpSocket>,
+    pub family: Family,
+    state: IrqSpinLock<State>,
+    head: Arc<Head>,
+}
+
+/// What a send copies from.
+pub enum Data<'a> {
+    Slice(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl Data<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Data::Slice(data) => data.len(),
+            Data::Owned(data) => data.len(),
+        }
+    }
+}
+
+const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
+const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
+
+/// What a change of the connection may have made ready.
+fn poll_events(events: Events) -> PollEvents {
+    let mut ready = PollEvents(0);
+    if events.has(Events::READABLE) {
+        ready = ready | READABLE | PollEvents::RDHUP;
+    }
+    if events.has(Events::WRITABLE) || events.has(Events::ESTABLISHED) {
+        ready = ready | WRITABLE;
+    }
+    if events.has(Events::ERROR) || events.has(Events::CLOSED) {
+        ready = ready | READABLE | WRITABLE | PollEvents::ERR | PollEvents::HUP;
+    }
+    ready
+}
+
+/// Work left for after a socket's lock is let go.
+#[derive(Default)]
+struct After {
+    notify: PollEvents,
+    /// The handshake completed: hand the connection to its listener.
+    to_parent: Option<Arc<TcpSocket>>,
+    /// The handshake failed: the listener has one fewer half open.
+    parent_lost: Option<Arc<TcpSocket>>,
+    /// The handshake completed after its listener closed.
+    orphaned: bool,
+}
+
+impl TcpSocket {
+    pub fn new(family: Family, uid: u32) -> Arc<TcpSocket> {
+        let mut options = Options::default();
+        options.common.uid = uid;
+        TcpSocket::with(family, Phase::Idle, options)
+    }
+
+    fn with(family: Family, phase: Phase, options: Options) -> Arc<TcpSocket> {
+        Arc::new_cyclic(|me| TcpSocket {
+            me: me.clone(),
+            family,
+            state: IrqSpinLock::new(State {
+                phase,
+                local: None,
+                bound: false,
+                hashed: None,
+                options,
+                error: None,
+                read_shut: false,
+                no_space: false,
+                timer: None,
+                parent: None,
+                released: false,
+            }),
+            head: Arc::new(Head::new()),
+        })
+    }
+
+    fn this(&self) -> Arc<TcpSocket> {
+        self.me.upgrade().expect("a socket is alive while in use")
+    }
+
+    fn entry(
+        &self,
+        state: &State,
+        addr: SocketAddr,
+        listening: bool,
+        remote: Option<SocketAddr>,
+    ) -> Entry<TcpSocket> {
+        Entry {
+            addr: addr.ip(),
+            port: addr.port(),
+            family: self.family,
+            v6only: state.options.common.v6only,
+            reuseaddr: state.options.common.reuseaddr,
+            reuseport: state.options.common.reuseport,
+            listening,
+            uid: state.options.common.uid,
+            remote,
+            socket: self.me.clone(),
+        }
+    }
+
+    pub fn bind(&self, addr: SocketAddr) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        if state.local.is_some() || !matches!(state.phase, Phase::Idle) {
+            return Err(Errno::EINVAL);
+        }
+        let entry = self.entry(&state, addr, false, None);
+        let port = PORTS.bind(entry, false)?;
+        state.local = Some(SocketAddr::new(addr.ip(), port));
+        state.bound = true;
+        Ok(())
+    }
+
+    pub fn listen(&self, backlog: usize) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        match &mut state.phase {
+            Phase::Listening(listen) => {
+                listen.backlog = backlog;
+                return Ok(());
+            }
+            Phase::Connected(_) => return Err(Errno::EINVAL),
+            Phase::Idle => {}
+        }
+        if !state.bound {
+            let addr = SocketAddr::new(self.family.any(), 0);
+            let entry = self.entry(&state, addr, false, None);
+            let port = PORTS.bind(entry, false)?;
+            state.local = Some(SocketAddr::new(addr.ip(), port));
+            state.bound = true;
+        }
+        let local = state.local.expect("bound");
+        PORTS.update(local.port(), self, |entry| entry.listening = true)?;
+        state.phase = Phase::Listening(Listen {
+            backlog,
+            queue: VecDeque::new(),
+            half_open: 0,
+        });
+        Ok(())
+    }
+
+    /// `connect` to `remote`, a reachable address of the socket's own
+    /// family after unmapping.
+    pub fn connect(&self, remote: SocketAddr, nonblocking: bool) -> Result<(), Errno> {
+        let mut out = Queue::new();
+        let result = self.start_connect(remote, &mut out);
+        out.flush();
+        match result? {
+            true => {}
+            false => return Ok(()),
+        }
+        if nonblocking {
+            return Err(Errno::EINPROGRESS);
+        }
+        self.wait_connected()
+    }
+
+    /// Sends the SYN; true when the connection must still be waited for.
+    fn start_connect(&self, remote: SocketAddr, out: &mut Queue) -> Result<bool, Errno> {
+        let mut state = self.state.lock();
+        match &state.phase {
+            Phase::Listening(_) => return Err(Errno::EISCONN),
+            Phase::Connected(connection) => match connection.state() {
+                TcpState::SynSent | TcpState::SynReceived => return Err(Errno::EALREADY),
+                TcpState::Closed => {}
+                _ => return Err(Errno::EISCONN),
+            },
+            Phase::Idle => {}
+        }
+        if let Some(key) = state.hashed.take() {
+            unhash(key, self);
+        }
+        let src = match state.local {
+            Some(local) if !local.ip().is_unspecified() => {
+                if local.is_ipv4() != remote.is_ipv4() {
+                    return Err(Errno::ENETUNREACH);
+                }
+                local.ip()
+            }
+            _ => super::source_for(remote.ip())?,
+        };
+        let port = match state.local {
+            Some(local) => local.port(),
+            None => {
+                let entry = self.entry(&state, SocketAddr::new(src, 0), false, Some(remote));
+                let port = PORTS.bind(entry, true)?;
+                state.bound = true;
+                port
+            }
+        };
+        let local = SocketAddr::new(src, port);
+        state.local = Some(
+            state
+                .local
+                .map_or(local, |bound| SocketAddr::new(bound.ip(), port)),
+        );
+        let key = (local, remote);
+        hash(key, self.this())?;
+        state.hashed = Some(key);
+        PORTS.update(port, self, |entry| entry.remote = Some(remote))?;
+        let iss = initial_sequence(local, remote);
+        let ts_offset = flow_hash(local, remote, 4) as u32;
+        let mut connection =
+            Connection::connect(state.options.config(), local, remote, iss, ts_offset, now());
+        connection.output(now(), out);
+        state.phase = Phase::Connected(connection);
+        state.error = None;
+        self.arm(&mut state);
+        Ok(true)
+    }
+
+    fn wait_connected(&self) -> Result<(), Errno> {
+        let check = || -> Option<Result<(), Errno>> {
+            let mut state = self.state.lock();
+            let Phase::Connected(connection) = &mut state.phase else {
+                return Some(Err(Errno::ECONNREFUSED));
+            };
+            match connection.state() {
+                TcpState::SynSent | TcpState::SynReceived => None,
+                TcpState::Closed => {
+                    let error = connection.take_error().map_or(Errno::ECONNREFUSED, errno);
+                    Some(Err(error))
+                }
+                _ => Some(Ok(())),
+            }
+        };
+        self.head
+            .wait(WRITABLE, None, Restart::Sys, check)?
+            .expect("an untimed wait ends with a value")
+    }
+
+    pub fn accept(&self, nonblocking: bool) -> Result<Arc<TcpSocket>, Errno> {
+        let take = || -> Option<Result<Arc<TcpSocket>, Errno>> {
+            let mut state = self.state.lock();
+            let Phase::Listening(listen) = &mut state.phase else {
+                return Some(Err(Errno::EINVAL));
+            };
+            listen.queue.pop_front().map(Ok)
+        };
+        let child = match take() {
+            Some(result) => result?,
+            None if nonblocking => return Err(Errno::EAGAIN),
+            None => {
+                let deadline = self.timeout(false);
+                self.head
+                    .wait(READABLE, deadline, Restart::Sys, take)?
+                    .ok_or(Errno::EAGAIN)??
+            }
+        };
+        child.state.lock().released = false;
+        Ok(child)
+    }
+
+    fn timeout(&self, send: bool) -> Option<crate::time::Instant> {
+        let state = self.state.lock();
+        let timeout = if send {
+            state.options.common.send_timeout
+        } else {
+            state.options.common.receive_timeout
+        };
+        timeout.map(|timeout| crate::time::now() + timeout)
+    }
+
+    /// Queues `data`, waiting for room unless `nonblocking`, and returns
+    /// the bytes queued. A large buffer the call owns is queued as it is.
+    pub fn send(
+        &self,
+        data: Data<'_>,
+        flags: SendFlags,
+        nonblocking: bool,
+    ) -> Result<usize, Errno> {
+        let total = data.len();
+        let shared;
+        let owned;
+        let source = match data {
+            Data::Owned(vec) if vec.len() > COPY_LIMIT => {
+                shared = Bytes::from_vec(vec);
+                Source::Shared(&shared)
+            }
+            Data::Owned(vec) => {
+                owned = vec;
+                Source::Copied(&owned)
+            }
+            Data::Slice(slice) => Source::Copied(slice),
+        };
+        let nonblocking = nonblocking || flags.dont_wait;
+        let deadline = self.timeout(true);
+        let mut sent = 0;
+        loop {
+            let mut out = Queue::new();
+            let step = {
+                let mut state = self.state.lock();
+                let step = self.queue_some(&mut state, &source, sent, total, flags.more, &mut out);
+                if step.is_ok_and(|taken| sent + taken < total) {
+                    // The queue is full: the room acknowledgments make is
+                    // announced to this writer.
+                    state.no_space = true;
+                }
+                step
+            };
+            out.flush();
+            match step {
+                Ok(taken) => {
+                    sent += taken;
+                    if sent == total {
+                        return Ok(sent);
+                    }
+                }
+                Err(err) => return if sent > 0 { Ok(sent) } else { Err(err) },
+            }
+            if nonblocking {
+                return if sent > 0 {
+                    Ok(sent)
+                } else {
+                    Err(Errno::EAGAIN)
+                };
+            }
+            let ready = || {
+                let state = self.state.lock();
+                match &state.phase {
+                    Phase::Connected(connection) => (connection.send_space() > 0
+                        || !connection.can_send() && connection.state().synchronized()
+                        || connection.state() == TcpState::Closed)
+                        .then_some(()),
+                    _ => Some(()),
+                }
+            };
+            match self.head.wait(WRITABLE, deadline, Restart::Sys, ready) {
+                Ok(Some(())) => {}
+                Ok(None) => {
+                    return if sent > 0 {
+                        Ok(sent)
+                    } else {
+                        Err(Errno::EAGAIN)
+                    }
+                }
+                Err(err) => return if sent > 0 { Ok(sent) } else { Err(err) },
+            }
+        }
+    }
+
+    /// Queues what fits of `source[sent..total]`; 0 when nothing fits yet.
+    fn queue_some(
+        &self,
+        state: &mut State,
+        source: &Source<'_>,
+        sent: usize,
+        total: usize,
+        more: bool,
+        out: &mut Queue,
+    ) -> Result<usize, Errno> {
+        if let Some(error) = state.error.take() {
+            return Err(error);
+        }
+        let Phase::Connected(connection) = &mut state.phase else {
+            return Err(Errno::EPIPE);
+        };
+        if let Some(error) = connection.take_error() {
+            return Err(errno(error));
+        }
+        match connection.state() {
+            TcpState::SynSent | TcpState::SynReceived => return Ok(0),
+            _ if !connection.can_send() => return Err(Errno::EPIPE),
+            _ => {}
+        }
+        let take = connection.send_space().min(total - sent);
+        if take == 0 && total > 0 {
+            return Ok(0);
+        }
+        match source {
+            Source::Shared(bytes) => connection.write_bytes(bytes.slice(sent..sent + take), more),
+            Source::Copied(slice) => {
+                connection.write(&slice[sent..sent + take], more);
+            }
+        }
+        connection.output(now(), out);
+        self.arm(state);
+        Ok(take)
+    }
+
+    /// Receives up to `length` bytes into `sink`.
+    pub fn recv(
+        &self,
+        length: usize,
+        flags: RecvFlags,
+        nonblocking: bool,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        let nonblocking = nonblocking || flags.dont_wait;
+        let deadline = self.timeout(false);
+        let mut copied = 0;
+        loop {
+            let mut out = Queue::new();
+            let mut pieces: [Bytes; PIECES] = Default::default();
+            let taken = {
+                let mut state = self.state.lock();
+                self.take(
+                    &mut state,
+                    length - copied,
+                    flags.peek,
+                    &mut pieces,
+                    &mut out,
+                )
+            };
+            out.flush();
+            match taken {
+                Ok(Take::Data(count)) => {
+                    for piece in &pieces[..count] {
+                        match sink(piece.as_slice()) {
+                            Ok(written) => {
+                                copied += written;
+                                if written < piece.len() {
+                                    return Ok(copied);
+                                }
+                            }
+                            Err(err) => return if copied > 0 { Ok(copied) } else { Err(err) },
+                        }
+                    }
+                    if copied == length || flags.peek {
+                        return Ok(copied);
+                    }
+                    continue;
+                }
+                Ok(Take::End) => return Ok(copied),
+                Ok(Take::Empty) if length == 0 => return Ok(0),
+                Ok(Take::Empty) if copied > 0 && !flags.wait_all => return Ok(copied),
+                Ok(Take::Empty) => {}
+                Err(err) => return if copied > 0 { Ok(copied) } else { Err(err) },
+            }
+            if nonblocking {
+                return if copied > 0 {
+                    Ok(copied)
+                } else {
+                    Err(Errno::EAGAIN)
+                };
+            }
+            let ready = || {
+                let state = self.state.lock();
+                match &state.phase {
+                    Phase::Connected(connection) => (connection.readable() > 0
+                        || connection.fin_received()
+                        || connection.state() == TcpState::Closed
+                        || state.read_shut)
+                        .then_some(()),
+                    _ => Some(()),
+                }
+            };
+            match self.head.wait(READABLE, deadline, Restart::Sys, ready) {
+                Ok(Some(())) => {}
+                Ok(None) => {
+                    return if copied > 0 {
+                        Ok(copied)
+                    } else {
+                        Err(Errno::EAGAIN)
+                    }
+                }
+                Err(err) => return if copied > 0 { Ok(copied) } else { Err(err) },
+            }
+        }
+    }
+
+    fn take(
+        &self,
+        state: &mut State,
+        length: usize,
+        peek: bool,
+        pieces: &mut [Bytes; PIECES],
+        out: &mut Queue,
+    ) -> Result<Take, Errno> {
+        let read_shut = state.read_shut;
+        let Phase::Connected(connection) = &mut state.phase else {
+            return Err(Errno::ENOTCONN);
+        };
+        if connection.readable() > 0 && length > 0 {
+            let mut count = 0;
+            let mut taken = 0;
+            while count < PIECES && taken < length {
+                let piece = if peek {
+                    connection.peek(taken, length - taken)
+                } else {
+                    connection.read(length - taken)
+                };
+                let Some(piece) = piece else {
+                    break;
+                };
+                taken += piece.len();
+                pieces[count] = piece;
+                count += 1;
+            }
+            if !peek {
+                connection.output(now(), out);
+                self.arm(state);
+            }
+            return Ok(Take::Data(count));
+        }
+        if connection.read_closed() || read_shut {
+            return Ok(Take::End);
+        }
+        if let Some(error) = connection.take_error() {
+            return Err(errno(error));
+        }
+        match connection.state() {
+            TcpState::Closed => Ok(Take::End),
+            _ => Ok(Take::Empty),
+        }
+    }
+
+    pub fn shutdown(&self, how: u32) -> Result<(), Errno> {
+        use abi::socket::{SHUT_RD, SHUT_RDWR, SHUT_WR};
+        if how > SHUT_RDWR {
+            return Err(Errno::EINVAL);
+        }
+        let mut out = Queue::new();
+        let mut children = VecDeque::new();
+        let result = {
+            let mut state = self.state.lock();
+            match &mut state.phase {
+                Phase::Idle => Err(Errno::ENOTCONN),
+                Phase::Listening(listen) => {
+                    if how != SHUT_WR {
+                        children = core::mem::take(&mut listen.queue);
+                        state.phase = Phase::Idle;
+                        let port = state.local.map_or(0, |local| local.port());
+                        let _ = PORTS.update(port, self, |entry| entry.listening = false);
+                    }
+                    Ok(())
+                }
+                Phase::Connected(connection) => {
+                    if matches!(connection.state(), TcpState::SynSent | TcpState::Closed) {
+                        Err(Errno::ENOTCONN)
+                    } else {
+                        if how != SHUT_RD {
+                            connection.shutdown();
+                            connection.output(now(), &mut out);
+                        }
+                        if how != SHUT_WR {
+                            state.read_shut = true;
+                        }
+                        self.arm(&mut state);
+                        Ok(())
+                    }
+                }
+            }
+        };
+        out.flush();
+        for child in children {
+            child.abort();
+        }
+        self.head
+            .notify(READABLE | WRITABLE | PollEvents::RDHUP | PollEvents::HUP);
+        result
+    }
+
+    /// The address `getsockname` reports.
+    pub fn local_address(&self) -> SocketAddr {
+        let state = self.state.lock();
+        if let Phase::Connected(connection) = &state.phase {
+            return connection.local();
+        }
+        state
+            .local
+            .unwrap_or_else(|| SocketAddr::new(self.family.any(), 0))
+    }
+
+    /// The address `getpeername` reports.
+    pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
+        let state = self.state.lock();
+        match &state.phase {
+            Phase::Connected(connection)
+                if !matches!(connection.state(), TcpState::SynSent | TcpState::Closed) =>
+            {
+                Ok(connection.remote())
+            }
+            _ => Err(Errno::ENOTCONN),
+        }
+    }
+
+    pub fn options(&self) -> Options {
+        self.state.lock().options
+    }
+
+    /// Changes the options and hands the ones a connection uses to it.
+    pub fn set_options(&self, change: impl FnOnce(&mut Options)) {
+        let mut out = Queue::new();
+        {
+            let mut state = self.state.lock();
+            let before = state.options;
+            change(&mut state.options);
+            let options = state.options;
+            if let Phase::Connected(connection) = &mut state.phase {
+                let config = options.config();
+                connection.config.nodelay = config.nodelay;
+                connection.config.cork = config.cork;
+                connection.config.keepalive = config.keepalive;
+                connection.config.keep_idle = config.keep_idle;
+                connection.config.keep_interval = config.keep_interval;
+                connection.config.keep_count = config.keep_count;
+                connection.config.ttl = config.ttl;
+                connection.config.tos = config.tos;
+                if options.common.send_buffer.is_some() {
+                    connection.config.send_buffer = config.send_buffer;
+                }
+                if options.common.receive_buffer.is_some() {
+                    connection.config.receive_buffer = config.receive_buffer;
+                }
+                if before.common.keepalive != options.common.keepalive
+                    || before.keep_idle != options.keep_idle
+                {
+                    connection.keepalive_changed(now());
+                }
+                connection.output(now(), &mut out);
+                self.arm(&mut state);
+            }
+        }
+        out.flush();
+    }
+
+    /// Takes the pending error, for `SO_ERROR`.
+    pub fn take_error(&self) -> Option<Errno> {
+        let mut state = self.state.lock();
+        if let Some(error) = state.error.take() {
+            return Some(error);
+        }
+        match &mut state.phase {
+            Phase::Connected(connection) => connection.take_error().map(errno),
+            _ => None,
+        }
+    }
+
+    pub fn listening(&self) -> bool {
+        matches!(self.state.lock().phase, Phase::Listening(_))
+    }
+
+    /// What `TCP_INFO` reports.
+    pub fn info(&self) -> tcp::Info {
+        let state = self.state.lock();
+        match &state.phase {
+            Phase::Connected(connection) => connection.info(now()),
+            Phase::Listening(listen) => tcp::Info {
+                state: 10,
+                unacked: listen.queue.len() as u32,
+                sacked: listen.backlog as u32,
+                ..tcp::Info::default()
+            },
+            Phase::Idle => tcp::Info {
+                state: TcpState::Closed.linux(),
+                ..tcp::Info::default()
+            },
+        }
+    }
+
+    /// The bytes ready to read, for `FIONREAD`.
+    pub fn readable_bytes(&self) -> usize {
+        match &self.state.lock().phase {
+            Phase::Connected(connection) => connection.readable(),
+            _ => 0,
+        }
+    }
+
+    fn poll_events(&self) -> PollEvents {
+        let mut state = self.state.lock();
+        let read_shut = state.read_shut;
+        let has_error = state.error.is_some();
+        let mut ready = PollEvents(0);
+        let mut no_space = false;
+        match &state.phase {
+            Phase::Idle => ready = WRITABLE | PollEvents::HUP,
+            Phase::Listening(listen) => {
+                if !listen.queue.is_empty() {
+                    ready = READABLE;
+                }
+            }
+            Phase::Connected(connection) => {
+                let closed = connection.state() == TcpState::Closed;
+                if connection.error().is_some() {
+                    ready = ready | PollEvents::ERR;
+                }
+                if closed {
+                    ready = ready | READABLE | WRITABLE | PollEvents::HUP | PollEvents::RDHUP;
+                } else if connection.state().synchronized() {
+                    if connection.readable() > 0 || connection.fin_received() || read_shut {
+                        ready = ready | READABLE;
+                    }
+                    if connection.fin_received() || read_shut {
+                        ready = ready | PollEvents::RDHUP;
+                    }
+                    if connection.writable() || !connection.can_send() {
+                        ready = ready | WRITABLE;
+                    } else {
+                        no_space = true;
+                    }
+                    if (connection.fin_received() || read_shut) && !connection.can_send() {
+                        ready = ready | PollEvents::HUP;
+                    }
+                }
+            }
+        }
+        if has_error {
+            ready = ready | PollEvents::ERR;
+        }
+        if no_space {
+            state.no_space = true;
+        }
+        ready
+    }
+
+    /// Arms the timer for the connection's next deadline, unless one at
+    /// or before it is armed already; an early expiry re-arms.
+    fn arm(&self, state: &mut State) {
+        let Phase::Connected(connection) = &state.phase else {
+            return;
+        };
+        let Some(deadline) = connection.deadline() else {
+            return;
+        };
+        let deadline = super::kernel_instant(deadline);
+        if let Some(key) = state.timer {
+            if key.deadline() <= deadline {
+                return;
+            }
+            timer::cancel(key);
+        }
+        state.timer = Some(timer::arm(deadline, self.this()));
+    }
+
+    /// What a change of the connection leaves to do outside the lock.
+    fn after(&self, state: &mut State, events: Events) -> After {
+        let mut after = After {
+            notify: poll_events(events),
+            ..After::default()
+        };
+        if events.has(Events::WRITABLE) && !events.has(Events::ESTABLISHED) {
+            // Room is announced only to a writer that ran out of it.
+            if state.no_space {
+                state.no_space = false;
+            } else {
+                after.notify = PollEvents(after.notify.0 & !WRITABLE.0);
+            }
+        }
+        if events.has(Events::ESTABLISHED) {
+            if let Some(parent) = state.parent.take() {
+                after.to_parent = parent.upgrade();
+                after.orphaned = after.to_parent.is_none();
+            }
+        }
+        if events.has(Events::CLOSED) {
+            if let Some(parent) = state.parent.take() {
+                if !events.has(Events::ESTABLISHED) {
+                    after.parent_lost = parent.upgrade();
+                }
+            }
+            self.forget(state);
+        }
+        after
+    }
+
+    /// Leaves the tables once the connection is over.
+    fn forget(&self, state: &mut State) {
+        if let Some(key) = state.hashed.take() {
+            unhash(key, self);
+        }
+        if state.bound && state.released {
+            state.bound = false;
+            if let Some(local) = state.local {
+                PORTS.remove(local.port(), self);
+            }
+        }
+        if let Some(key) = state.timer.take() {
+            timer::cancel(key);
+        }
+    }
+
+    fn finish(&self, after: After) {
+        if after.notify.0 != 0 {
+            self.head.notify(after.notify);
+        }
+        if let Some(parent) = after.to_parent {
+            parent.enqueue(self.this());
+        }
+        if after.orphaned {
+            self.abort();
+        }
+        if let Some(parent) = after.parent_lost {
+            if let Phase::Listening(listen) = &mut parent.state.lock().phase {
+                listen.half_open = listen.half_open.saturating_sub(1);
+            }
+        }
+    }
+
+    /// A connection of this listener finished its handshake.
+    fn enqueue(&self, child: Arc<TcpSocket>) {
+        let queued = {
+            let mut state = self.state.lock();
+            match &mut state.phase {
+                Phase::Listening(listen) => {
+                    listen.half_open = listen.half_open.saturating_sub(1);
+                    listen.queue.push_back(child.clone());
+                    true
+                }
+                _ => false,
+            }
+        };
+        if queued {
+            self.head.notify(READABLE);
+        } else {
+            child.abort();
+        }
+    }
+
+    /// Resets the connection, as closing a listener does to the ones it
+    /// had not handed out.
+    fn abort(&self) {
+        let mut out = Queue::new();
+        let after = {
+            let mut state = self.state.lock();
+            state.released = true;
+            let events = match &mut state.phase {
+                Phase::Connected(connection) => connection.abort(&mut out),
+                _ => Events::NONE,
+            };
+            let mut after = self.after(&mut state, events | Events::CLOSED);
+            after.to_parent = None;
+            after.orphaned = false;
+            after
+        };
+        out.flush();
+        self.finish(after);
+    }
+
+    /// A segment for this connection; false when it ended `TIME_WAIT` for
+    /// a new connection, which the listener takes.
+    fn segment(&self, segment: &Segment, syn: bool, out: &mut Queue) -> bool {
+        let after = {
+            let mut state = self.state.lock();
+            let Phase::Connected(connection) = &mut state.phase else {
+                return false;
+            };
+            if syn && connection.time_wait_accepts(segment) {
+                let events = connection.abort(out);
+                let after = self.after(&mut state, events);
+                drop(state);
+                self.finish(after);
+                return false;
+            }
+            let events = connection.input(now(), segment, out);
+            self.arm(&mut state);
+            self.after(&mut state, events)
+        };
+        self.finish(after);
+        true
+    }
+
+    /// A SYN for this listener: a new connection, unless the queues are
+    /// full.
+    fn syn(&self, segment: &Segment, local: SocketAddr, remote: SocketAddr, out: &mut Queue) {
+        let child = {
+            let mut state = self.state.lock();
+            let options = state.options;
+            let Phase::Listening(listen) = &mut state.phase else {
+                return;
+            };
+            if listen.queue.len() > listen.backlog || listen.half_open >= MAX_HALF_OPEN {
+                return;
+            }
+            listen.half_open += 1;
+            let iss = initial_sequence(local, remote);
+            let ts_offset = flow_hash(local, remote, 4) as u32;
+            let connection = Connection::accept(
+                options.config(),
+                local,
+                remote,
+                segment,
+                iss,
+                ts_offset,
+                now(),
+            );
+            let child = TcpSocket::with(self.family, Phase::Connected(connection), options);
+            {
+                let mut child_state = child.state.lock();
+                child_state.local = Some(local);
+                child_state.bound = true;
+                child_state.released = true;
+                child_state.hashed = Some((local, remote));
+                child_state.parent = Some(self.me.clone());
+            }
+            child
+        };
+        if hash((local, remote), child.clone()).is_err() {
+            if let Phase::Listening(listen) = &mut self.state.lock().phase {
+                listen.half_open = listen.half_open.saturating_sub(1);
+            }
+            return;
+        }
+        {
+            let state = child.state.lock();
+            PORTS.add(child.entry(&state, local, false, Some(remote)));
+        }
+        let mut state = child.state.lock();
+        if let Phase::Connected(connection) = &mut state.phase {
+            connection.output(now(), out);
+        }
+        child.arm(&mut state);
+    }
+
+    /// The last descriptor closed.
+    fn release(&self) {
+        let mut out = Queue::new();
+        let mut children = VecDeque::new();
+        let after = {
+            let mut state = self.state.lock();
+            state.released = true;
+            let linger_reset = state.options.common.linger == Some(0);
+            match &mut state.phase {
+                Phase::Idle => {
+                    self.forget(&mut state);
+                    After::default()
+                }
+                Phase::Listening(listen) => {
+                    children = core::mem::take(&mut listen.queue);
+                    state.phase = Phase::Idle;
+                    self.forget(&mut state);
+                    After::default()
+                }
+                Phase::Connected(connection) => {
+                    let events = if linger_reset {
+                        connection.abort(&mut out)
+                    } else {
+                        connection.close(now(), &mut out)
+                    };
+                    let closed = connection.state() == TcpState::Closed;
+                    self.arm(&mut state);
+                    let mut after = self.after(&mut state, events);
+                    if closed {
+                        self.forget(&mut state);
+                    }
+                    after.to_parent = None;
+                    after
+                }
+            }
+        };
+        out.flush();
+        self.finish(after);
+        for child in children {
+            child.abort();
+        }
+    }
+
+    /// A line of `/proc/net/tcp`: the addresses, state, queues, timer and
+    /// inode.
+    pub fn proc_entry(&self) -> super::proc::SocketLine {
+        let state = self.state.lock();
+        let (local, remote, linux_state, send_queue, receive_queue) = match &state.phase {
+            Phase::Connected(connection) => {
+                let info = connection.info(now());
+                (
+                    connection.local(),
+                    connection.remote(),
+                    info.state,
+                    info.send_queue,
+                    info.receive_queue,
+                )
+            }
+            Phase::Listening(listen) => (
+                state
+                    .local
+                    .unwrap_or_else(|| SocketAddr::new(self.family.any(), 0)),
+                SocketAddr::new(self.family.any(), 0),
+                10,
+                0,
+                listen.queue.len() as u32,
+            ),
+            Phase::Idle => (
+                state
+                    .local
+                    .unwrap_or_else(|| SocketAddr::new(self.family.any(), 0)),
+                SocketAddr::new(self.family.any(), 0),
+                TcpState::Closed.linux(),
+                0,
+                0,
+            ),
+        };
+        super::proc::SocketLine {
+            local,
+            remote,
+            state: linux_state,
+            send_queue,
+            receive_queue,
+            uid: state.options.common.uid,
+            inode: if state.released {
+                0
+            } else {
+                inode_number(self)
+            },
+            v6: self.family == Family::V6,
+        }
+    }
+}
+
+/// What a send takes its bytes from.
+enum Source<'a> {
+    /// A buffer of its own, queued in slices without a copy.
+    Shared(&'a Bytes),
+    /// Bytes copied into the send queue.
+    Copied(&'a [u8]),
+}
+
+/// What one receive step got.
+enum Take {
+    Data(usize),
+    /// The end of the stream.
+    End,
+    /// Nothing yet.
+    Empty,
+}
+
+/// `send` flags TCP acts on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SendFlags {
+    pub dont_wait: bool,
+    pub more: bool,
+}
+
+/// `recv` flags TCP acts on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecvFlags {
+    pub peek: bool,
+    pub dont_wait: bool,
+    pub wait_all: bool,
+}
+
+impl Expiry for TcpSocket {
+    fn expire(self: Arc<Self>, key: TimerKey) {
+        let mut out = Queue::new();
+        let after = {
+            let mut state = self.state.lock();
+            if state.timer == Some(key) {
+                state.timer = None;
+            }
+            let Phase::Connected(connection) = &mut state.phase else {
+                return;
+            };
+            let events = connection.on_timer(now(), &mut out);
+            self.arm(&mut state);
+            self.after(&mut state, events)
+        };
+        out.flush();
+        self.finish(after);
+    }
+}
+
+/// A segment arriving for TCP.
+pub fn input(datagram: &Datagram, out: &mut Queue) {
+    let Ok(segment) = Segment::parse(datagram) else {
+        return;
+    };
+    let local = SocketAddr::new(datagram.dst, segment.header.dst_port);
+    let remote = SocketAddr::new(datagram.src, segment.header.src_port);
+    if remote.port() == 0 {
+        return;
+    }
+    let syn = segment.has(Flags::SYN) && !segment.has(Flags::ACK) && !segment.has(Flags::RST);
+    if let Some(socket) = find((local, remote)) {
+        if socket.segment(&segment, syn, out) {
+            return;
+        }
+    }
+    if syn {
+        let listener = PORTS.lookup(local.port(), local.ip(), remote, |entry| entry.listening);
+        if let Some(listener) = listener {
+            listener.syn(&segment, local, remote, out);
+            return;
+        }
+    }
+    if let Some(reset) = tcp::reset_for(&segment, local, remote, true) {
+        use net::tcp::Output;
+        out.send(reset);
+    }
+}
+
+impl FileOps for TcpSocket {
+    fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        let mut at = 0;
+        self.recv(
+            buf.len(),
+            RecvFlags::default(),
+            file.nonblocking(),
+            &mut |bytes| {
+                buf[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len();
+                Ok(bytes.len())
+            },
+        )
+    }
+
+    fn read_to(
+        &self,
+        file: &OpenFile,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
+    ) -> vfs::Result<usize> {
+        self.recv(len, RecvFlags::default(), file.nonblocking(), sink)
+    }
+
+    fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        let result = self.send(Data::Slice(buf), SendFlags::default(), file.nonblocking());
+        if result == Err(Errno::EPIPE) {
+            crate::unix::raise_sigpipe();
+        }
+        result
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        self.poll_events()
+    }
+
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        match Ioctl(cmd) {
+            Ioctl::FIONREAD => {
+                uaccess::write(arg, &(self.readable_bytes() as i32))?;
+                Ok(0)
+            }
+            _ => super::interface_ioctl(cmd, arg),
+        }
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.head.clone())
+    }
+
+    fn release(&self, _file: &OpenFile) {
+        TcpSocket::release(self);
+    }
+
+    fn name(&self) -> Vec<u8> {
+        format!("socket:[{}]", inode_number(self)).into_bytes()
+    }
+
+    fn inode(&self) -> AnonymousInode {
+        super::socket_inode(inode_number(self))
+    }
+}

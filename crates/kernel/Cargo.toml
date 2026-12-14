@@ -22,6 +22,7 @@ epitaph-boot.workspace = true
 spin = { version = "0.9", default-features = false, features = ["once"] }
 ext4 = { path = "../ext4" }
 gpt = { path = "../gpt" }
+net = { path = "../net" }
 tty = { path = "../tty" }
 vfs = { path = "../vfs" }
 virtio = { path = "../virtio" }
