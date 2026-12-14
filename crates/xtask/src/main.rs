@@ -1,6 +1,7 @@
 mod commands;
 mod elf;
 mod gdbstub;
+mod gen_abi;
 mod image;
 mod initramfs;
 mod platform;

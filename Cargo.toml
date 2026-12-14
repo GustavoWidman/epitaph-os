@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/abi",
   "crates/boot",
   "crates/cpio",
   "crates/kernel",
@@ -14,6 +15,7 @@ license = "MIT OR Apache-2.0"
 version = "0.31.0"
 
 [workspace.dependencies]
+abi = { path = "crates/abi" }
 epitaph-boot = { path = "crates/boot" }
 
 [profile.dev]

@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use crate::tests;
 
 use crate::commands;
+use crate::gen_abi;
 use crate::platform::Target;
 
 #[derive(Parser)]
@@ -26,6 +27,7 @@ impl Cli {
             CommandLine::Run { target } => commands::run_qemu(target),
             CommandLine::Test { filters, list } => tests::run(&filters, list),
             CommandLine::TestBoot { target } => tests::run_boot_alias(target),
+            CommandLine::GenAbi => gen_abi::gen_abi(),
         }
     }
 }
@@ -55,4 +57,9 @@ enum CommandLine {
     },
     #[command(name = "test-boot", about = "Alias for `test boot::<target>`")]
     TestBoot { target: Target },
+    #[command(
+        name = "gen-abi",
+        about = "Generate the abi crate tables from the Linux headers"
+    )]
+    GenAbi,
 }
