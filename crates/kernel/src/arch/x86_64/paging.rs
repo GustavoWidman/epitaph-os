@@ -82,6 +82,33 @@ impl Paging for X86_64 {
             }
         }
     }
+
+    fn leaf_flags(entry: u64) -> PageFlags {
+        let mut flags = PageFlags::READ;
+        if entry & WRITABLE != 0 {
+            flags = flags | PageFlags::WRITE;
+        }
+        if entry & USER != 0 {
+            flags = flags | PageFlags::USER;
+        }
+        if entry & NO_EXECUTE == 0 {
+            flags = flags | PageFlags::EXECUTE;
+        }
+        if entry & CACHE_DISABLE != 0 {
+            flags = flags | PageFlags::DEVICE;
+        }
+        flags
+    }
+
+    fn init_user_root(root: PhysAddr) {
+        table(root)[KERNEL_FIRST_SLOT..]
+            .copy_from_slice(&table(kernel_root())[KERNEL_FIRST_SLOT..]);
+    }
+
+    fn switch_user_root(root: Option<PhysAddr>) {
+        let root = root.unwrap_or_else(kernel_root);
+        unsafe { asm!("mov cr3, {}", in(reg) root.as_u64(), options(nostack, preserves_flags)) };
+    }
 }
 
 fn read_cr3() -> u64 {

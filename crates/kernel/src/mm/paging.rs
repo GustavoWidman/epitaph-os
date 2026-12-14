@@ -7,11 +7,15 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::{frame, PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE};
+use super::{
+    frame, PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE, USER_END,
+};
 use crate::arch::{CurrentArch, Paging};
 
 const ENTRIES_PER_TABLE: usize = 512;
 const LEVELS: usize = 4;
+/// Root slots below `USER_END`; the rest belong to the kernel.
+const USER_ROOT_SLOTS: usize = (USER_END >> 39) as usize;
 
 /// Access rights of a mapping. Every mapping is readable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +108,122 @@ pub fn unmap(root: PhysAddr, virt: VirtAddr) -> Result<PhysAddr, UnmapError> {
     *entry = 0;
     CurrentArch::flush_page(virt);
     Ok(frame)
+}
+
+/// The frame and access rights of the 4 KiB page at `virt`.
+pub fn query(root: PhysAddr, virt: VirtAddr) -> Option<(PhysAddr, PageFlags)> {
+    let entry = *leaf(root, virt).ok()?;
+    Some((
+        CurrentArch::entry_address(entry),
+        CurrentArch::leaf_flags(entry),
+    ))
+}
+
+/// Changes the access rights of the page at `virt`, keeping its frame.
+pub fn protect(root: PhysAddr, virt: VirtAddr, flags: PageFlags) -> Result<(), UnmapError> {
+    let entry = leaf(root, virt)?;
+    *entry = CurrentArch::leaf_entry(CurrentArch::entry_address(*entry), flags);
+    CurrentArch::flush_page(virt);
+    Ok(())
+}
+
+/// Points the page at `virt` at another frame and returns the old one. The
+/// entry is cleared and flushed before the new one is written, which
+/// `aarch64` requires when the output address changes.
+pub fn remap(
+    root: PhysAddr,
+    virt: VirtAddr,
+    frame: PhysAddr,
+    flags: PageFlags,
+) -> Result<PhysAddr, UnmapError> {
+    let entry = leaf(root, virt)?;
+    let old = CurrentArch::entry_address(*entry);
+    *entry = 0;
+    CurrentArch::flush_page(virt);
+    *entry = CurrentArch::leaf_entry(frame, flags);
+    CurrentArch::publish_entries();
+    Ok(old)
+}
+
+/// A present 4 KiB mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leaf {
+    pub virt: VirtAddr,
+    pub frame: PhysAddr,
+    pub flags: PageFlags,
+}
+
+/// Calls `visit` for every present page in `start..end`, in address order,
+/// skipping missing tables. `visit` may change or remove the page it is
+/// given.
+pub fn leaves(root: PhysAddr, start: VirtAddr, end: VirtAddr, mut visit: impl FnMut(Leaf)) {
+    walk(root, LEVELS, 0, start.as_u64()..end.as_u64(), &mut visit);
+}
+
+fn walk(
+    table_frame: PhysAddr,
+    level: usize,
+    base: u64,
+    range: core::ops::Range<u64>,
+    visit: &mut impl FnMut(Leaf),
+) {
+    let span = 1u64 << (12 + 9 * (level - 1));
+    for slot in 0..ENTRIES_PER_TABLE {
+        let low = base + slot as u64 * span;
+        if low + span <= range.start || low >= range.end {
+            continue;
+        }
+        let entry = table(table_frame)[slot];
+        if !CurrentArch::is_present(entry) {
+            continue;
+        }
+        if level == 1 {
+            visit(Leaf {
+                virt: VirtAddr::new(low),
+                frame: CurrentArch::entry_address(entry),
+                flags: CurrentArch::leaf_flags(entry),
+            });
+        } else if CurrentArch::is_table(entry) {
+            walk(
+                CurrentArch::entry_address(entry),
+                level - 1,
+                low,
+                range.clone(),
+                visit,
+            );
+        }
+    }
+}
+
+/// A new root for a user address space: an empty user half and the shared
+/// kernel half.
+pub fn new_user_root() -> Option<PhysAddr> {
+    let root = allocate_table()?;
+    CurrentArch::init_user_root(root);
+    Some(root)
+}
+
+/// Frees a user root and every table of its user half. The frames those
+/// tables map are the caller's to release first.
+pub fn free_user_root(root: PhysAddr) {
+    for slot in 0..USER_ROOT_SLOTS {
+        let entry = table(root)[slot];
+        if CurrentArch::is_present(entry) && CurrentArch::is_table(entry) {
+            free_tables(CurrentArch::entry_address(entry), LEVELS - 1);
+        }
+    }
+    frame::free_frames(root, 0);
+}
+
+fn free_tables(table_frame: PhysAddr, level: usize) {
+    if level > 1 {
+        for &entry in table(table_frame).iter() {
+            if CurrentArch::is_present(entry) && CurrentArch::is_table(entry) {
+                free_tables(CurrentArch::entry_address(entry), level - 1);
+            }
+        }
+    }
+    frame::free_frames(table_frame, 0);
 }
 
 pub fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {

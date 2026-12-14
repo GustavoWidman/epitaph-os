@@ -22,4 +22,15 @@ pub trait Paging {
     /// Leaves the kernel half fully populated at the root level and the user
     /// half empty, dropping the loader's identity map.
     fn init_kernel_address_space();
+
+    /// The access rights a present leaf entry grants.
+    fn leaf_flags(entry: u64) -> PageFlags;
+
+    /// Turns a zeroed table into the root of a user address space, giving it
+    /// whatever the kernel half needs at the root level.
+    fn init_user_root(root: PhysAddr);
+
+    /// Makes `root` translate user addresses on this CPU, or, with `None`,
+    /// leaves no user address mapped.
+    fn switch_user_root(root: Option<PhysAddr>);
 }
