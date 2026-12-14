@@ -148,7 +148,13 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Checks a tree block's header and checksum.
-    fn check_node(&self, inode: &Inode, node: &[u8], depth: u16) -> Result<usize, Error> {
+    fn check_node(
+        &self,
+        inode: &Inode,
+        bytes: &crate::Bytes<'_, S::Bytes>,
+        depth: u16,
+    ) -> Result<usize, Error> {
+        let node: &[u8] = bytes;
         let entries = le16(node, 2) as usize;
         let max = le16(node, 4) as usize;
         if le16(node, 0) != EXTENT_MAGIC
@@ -161,9 +167,10 @@ impl<S: BlockSource> Filesystem<S> {
         }
         if self.sb.csum_seed.is_some() {
             let tail = EXTENT_LEN * (max + 1);
-            if crc32c(inode.csum_seed, &node[..tail]) != le32(node, tail) {
-                return Err(Error::Checksum("extent block"));
-            }
+            let sum = le32(node, tail);
+            self.verify(bytes, "extent block", |node| {
+                crc32c(inode.csum_seed, &node[..tail]) == sum
+            })?;
         }
         Ok(entries)
     }

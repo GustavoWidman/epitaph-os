@@ -27,6 +27,8 @@
 
 extern crate alloc;
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 #[cfg(feature = "craft")]
 pub mod craft;
 mod crc;
@@ -231,12 +233,64 @@ pub struct Filesystem<S: BlockSource> {
     ///
     /// [`open`]: Filesystem::open
     state: Option<write::State>,
+    verified: Verified,
 }
 
-/// Bytes the reader holds: from the source, or from a block the running
-/// transaction changed.
+/// Slots of [`Verified`]: enough for the leaves of a directory of some
+/// tens of thousands of names.
+const VERIFIED_SLOTS: usize = 4096;
+
+/// Blocks whose checksum held when they were read from the source, in a
+/// table indexed by block number where a block evicts the one before it:
+/// a block found here skips the check, any other is checked again. Only
+/// this filesystem writes its blocks, each with its checksum, so a block
+/// that passed stays good until it is freed.
+pub(crate) struct Verified(alloc::boxed::Box<[AtomicU64]>);
+
+impl Verified {
+    fn new() -> Self {
+        Self((0..VERIFIED_SLOTS).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn slot(&self, block: u64) -> &AtomicU64 {
+        &self.0[block as usize % VERIFIED_SLOTS]
+    }
+
+    fn contains(&self, block: u64) -> bool {
+        self.slot(block).load(Ordering::Relaxed) == block + 1
+    }
+
+    fn insert(&self, block: u64) {
+        self.slot(block).store(block + 1, Ordering::Relaxed);
+    }
+
+    /// Forgets blocks `start..start + len`, which were freed.
+    pub(crate) fn forget(&self, start: u64, len: u64) {
+        let end = start.saturating_add(len);
+        if len < VERIFIED_SLOTS as u64 {
+            for block in start..end {
+                let _ = self.slot(block).compare_exchange(
+                    block + 1,
+                    0,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+            return;
+        }
+        for slot in self.0.iter() {
+            let held = slot.load(Ordering::Relaxed);
+            if (start + 1..=end).contains(&held) {
+                let _ = slot.compare_exchange(held, 0, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Bytes the reader holds: from the source, with the number of the block
+/// they lie in, or from a block the running transaction changed.
 pub(crate) enum Bytes<'a, B> {
-    Source(B),
+    Source(B, u64),
     Txn(&'a [u8]),
 }
 
@@ -245,9 +299,32 @@ impl<B: core::ops::Deref<Target = [u8]>> core::ops::Deref for Bytes<'_, B> {
 
     fn deref(&self) -> &[u8] {
         match self {
-            Self::Source(bytes) => bytes,
+            Self::Source(bytes, _) => bytes,
             Self::Txn(bytes) => bytes,
         }
+    }
+}
+
+impl<S: BlockSource> Filesystem<S> {
+    /// Checks a block's checksum with `holds` unless the block is known
+    /// good: one the running transaction made, or one whose check passed
+    /// before. `Checksum(what)` when it fails.
+    pub(crate) fn verify<B: core::ops::Deref<Target = [u8]>>(
+        &self,
+        bytes: &Bytes<'_, B>,
+        what: &'static str,
+        holds: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<(), Error> {
+        let block = match bytes {
+            Bytes::Txn(_) => return Ok(()),
+            Bytes::Source(_, block) if self.verified.contains(*block) => return Ok(()),
+            Bytes::Source(_, block) => *block,
+        };
+        if !holds(bytes) {
+            return Err(Error::Checksum(what));
+        }
+        self.verified.insert(block);
+        Ok(())
     }
 }
 
@@ -272,6 +349,7 @@ impl<S: BlockSource> Filesystem<S> {
             free_blocks: 0,
             free_inodes: 0,
             state: None,
+            verified: Verified::new(),
         };
         for group in 0..fs.sb.groups {
             let group = fs.group(group)?;
@@ -372,7 +450,8 @@ impl<S: BlockSource> Filesystem<S> {
                 return Ok(Bytes::Txn(&bytes[start..start + len]));
             }
         }
-        read_exact(&self.source, offset, len).map(Bytes::Source)
+        let block = offset >> self.sb.block_shift;
+        read_exact(&self.source, offset, len).map(|bytes| Bytes::Source(bytes, block))
     }
 
     /// Filesystem block `block`.

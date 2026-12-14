@@ -312,6 +312,7 @@ impl<S: BlockSource> Filesystem<S> {
             at = stop;
         }
         self.free_blocks += len;
+        self.verified.forget(start, len);
         let state = self.state()?;
         let stale: Vec<u64> = state
             .txn

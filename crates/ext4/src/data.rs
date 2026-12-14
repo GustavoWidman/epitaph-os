@@ -205,7 +205,8 @@ impl<S: BlockSource> Filesystem<S> {
         if block >= LOGICAL_LIMIT {
             return Ok(hole(block, u64::MAX, end));
         }
-        let mut step = self.extent_node(inode, &inode.block, None, (0, LOGICAL_LIMIT), block)?;
+        let mut step =
+            self.extent_node(inode, &inode.block, None, None, (0, LOGICAL_LIMIT), block)?;
         // Each child is one level shallower, so this descends at most
         // MAX_DEPTH times.
         loop {
@@ -218,7 +219,8 @@ impl<S: BlockSource> Filesystem<S> {
                     range,
                 } => {
                     let node = self.read_block(child)?;
-                    step = self.extent_node(inode, &node, Some(depth), range, block)?;
+                    step =
+                        self.extent_node(inode, &node, Some(&node), Some(depth), range, block)?;
                 }
             }
         }
@@ -231,6 +233,7 @@ impl<S: BlockSource> Filesystem<S> {
         &self,
         inode: &Inode,
         node: &[u8],
+        bytes: Option<&crate::Bytes<'_, S::Bytes>>,
         depth: Option<u16>,
         range: (u64, u64),
         block: u64,
@@ -253,11 +256,12 @@ impl<S: BlockSource> Filesystem<S> {
         if (depth.is_some() || node_depth > 0) && entries == 0 {
             return Err(Error::Corrupt("empty extent node"));
         }
-        if depth.is_some() && self.sb.csum_seed.is_some() {
+        if let Some(bytes) = bytes.filter(|_| self.sb.csum_seed.is_some()) {
             let tail = EXTENT_LEN * (max + 1);
-            if crc32c(inode.csum_seed, &node[..tail]) != le32(node, tail) {
-                return Err(Error::Checksum("extent block"));
-            }
+            let sum = le32(node, tail);
+            self.verify(bytes, "extent block", |node| {
+                crc32c(inode.csum_seed, &node[..tail]) == sum
+            })?;
         }
         let entry = |i: usize| &node[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)];
 

@@ -331,7 +331,12 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// The entry region of leaf block `block`, its checksum verified: the
     /// whole block, or all but its tail with `metadata_csum`.
-    pub(crate) fn leaf_entries<'b>(&self, dir: &Inode, block: &'b [u8]) -> Result<&'b [u8], Error> {
+    pub(crate) fn leaf_entries<'b>(
+        &self,
+        dir: &Inode,
+        bytes: &'b crate::Bytes<'_, S::Bytes>,
+    ) -> Result<&'b [u8], Error> {
+        let block: &'b [u8] = bytes;
         if self.sb.csum_seed.is_none() {
             return Ok(block);
         }
@@ -343,9 +348,10 @@ impl<S: BlockSource> Filesystem<S> {
         {
             return Err(Error::Corrupt("directory block tail"));
         }
-        if leaf_checksum(dir.csum_seed, entries) != le32(tail, 8) {
-            return Err(Error::Checksum("directory block"));
-        }
+        let sum = le32(tail, 8);
+        self.verify(bytes, "directory block", |_| {
+            leaf_checksum(dir.csum_seed, entries) == sum
+        })?;
         Ok(entries)
     }
 
@@ -390,7 +396,13 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Checks an index block's count, limit and checksum, with its entries
     /// at `at`, and returns the count.
-    fn dx_entries(&self, dir: &Inode, block: &[u8], at: usize) -> Result<usize, Error> {
+    fn dx_entries(
+        &self,
+        dir: &Inode,
+        bytes: &crate::Bytes<'_, S::Bytes>,
+        at: usize,
+    ) -> Result<usize, Error> {
+        let block: &[u8] = bytes;
         let csum = self.sb.csum_seed.is_some();
         let limit = le16(block, at) as usize;
         let count = le16(block, at + 2) as usize;
@@ -399,9 +411,10 @@ impl<S: BlockSource> Filesystem<S> {
         }
         if csum {
             let tail = at + limit * DX_ENTRY_LEN;
-            if dx_checksum(dir.csum_seed, block, at, count, limit) != le32(block, tail + 4) {
-                return Err(Error::Checksum("htree block"));
-            }
+            let sum = le32(block, tail + 4);
+            self.verify(bytes, "htree block", |block| {
+                dx_checksum(dir.csum_seed, block, at, count, limit) == sum
+            })?;
         }
         Ok(count)
     }
@@ -411,8 +424,9 @@ impl<S: BlockSource> Filesystem<S> {
     pub(crate) fn dx_root(
         &self,
         dir: &Inode,
-        block: &[u8],
+        bytes: &crate::Bytes<'_, S::Bytes>,
     ) -> Result<(HashKind, usize, usize), Error> {
+        let block: &[u8] = bytes;
         let bs = block.len();
         let info = &block[24..ROOT_ENTRIES_AT];
         if le16(block, 4) as usize != entry_len(1)
@@ -433,7 +447,7 @@ impl<S: BlockSource> Filesystem<S> {
         {
             return Err(Error::Corrupt("htree depth"));
         }
-        Ok((kind, levels, self.dx_entries(dir, block, ROOT_ENTRIES_AT)?))
+        Ok((kind, levels, self.dx_entries(dir, bytes, ROOT_ENTRIES_AT)?))
     }
 
     /// Checks the `dx_node` at directory block `number` and returns it with
