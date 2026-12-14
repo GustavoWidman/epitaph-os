@@ -31,7 +31,7 @@ pub fn read_header(personality: Personality, path: &str) -> String {
 }
 
 /// Names of the `#define`s in `text` that `keep` accepts, with their raw values.
-pub fn defines<'a>(text: &'a str, keep: impl Fn(&str) -> bool) -> Vec<(&'a str, &'a str)> {
+pub fn defines(text: &str, keep: impl Fn(&str) -> bool) -> Vec<(&str, &str)> {
     text.lines()
         .filter_map(|line| {
             let mut words = line
