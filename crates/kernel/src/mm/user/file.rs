@@ -21,14 +21,18 @@ use crate::mm::{PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET};
 /// The pages of one file, as a mapping sees them.
 pub struct FileObject {
     path: Path,
+    /// Whether the descriptor it was mapped through could write the file.
+    writable: bool,
 }
 
 impl FileObject {
     /// The file `path` names, if its data lives in pages a mapping can map.
-    pub fn new(path: Path) -> Option<FileObject> {
+    /// `writable` says whether the descriptor behind the mapping may write
+    /// the file, which bounds what a shared mapping may ever store.
+    pub fn new(path: Path, writable: bool) -> Option<FileObject> {
         match path.inode().with_page(0, false, &mut |_| {}) {
             Err(Errno::ENODEV) => None,
-            _ => Some(FileObject { path }),
+            _ => Some(FileObject { path, writable }),
         }
     }
 }
@@ -55,6 +59,10 @@ impl MemoryObject for FileObject {
 
     fn file(&self) -> Option<&Path> {
         Some(&self.path)
+    }
+
+    fn writable(&self) -> bool {
+        self.writable
     }
 }
 

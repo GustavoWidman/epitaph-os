@@ -162,7 +162,8 @@ impl ExecFile for VfsFile {
     }
 
     fn memory_object(&self) -> Option<Arc<dyn MemoryObject>> {
-        let object = FileObject::new(self.0.path()?.clone())?;
+        // Program segments are private mappings; they never store to the file.
+        let object = FileObject::new(self.0.path()?.clone(), false)?;
         Some(Arc::new(object))
     }
 }

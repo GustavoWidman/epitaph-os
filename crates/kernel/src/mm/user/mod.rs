@@ -305,6 +305,9 @@ impl AddressSpace {
         if !self.covers(start, end) {
             return Err(Errno::ENOMEM);
         }
+        if protection.contains(Protection::WRITE) && self.has_unwritable_shared(start, end) {
+            return Err(Errno::EACCES);
+        }
 
         self.split_at(start);
         self.split_at(end);
@@ -321,6 +324,19 @@ impl AddressSpace {
             });
         }
         Ok(())
+    }
+
+    /// Whether a shared mapping in `start..end` maps pages it may not store
+    /// to, so that no change of protection can make it writable.
+    fn has_unwritable_shared(&self, start: u64, end: u64) -> bool {
+        self.vmas
+            .range(..end)
+            .rev()
+            .take_while(|(_, vma)| vma.end.as_u64() > start)
+            .any(|(_, vma)| {
+                vma.sharing == Sharing::Shared
+                    && matches!(&vma.backing, Backing::Object { object, .. } if !object.writable())
+            })
     }
 
     /// The current program break.
