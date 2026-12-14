@@ -8,7 +8,7 @@ use abi::Timespec;
 
 use super::{Entry, Table};
 use crate::{
-    fs, mm, percpu,
+    fs, inet, mm, percpu,
     process::{self, current},
     random, sched, time,
 };
@@ -26,6 +26,7 @@ pub(super) static ROOT: Table = Table {
         ("loadavg", Entry::File(loadavg)),
         ("meminfo", Entry::File(meminfo)),
         ("mounts", Entry::File(mounts)),
+        ("net", Entry::Dir(&NET)),
         ("stat", Entry::File(stat)),
         ("sys", Entry::Dir(&SYS)),
         ("uptime", Entry::File(uptime)),
@@ -38,8 +39,33 @@ static SYS: Table = Table {
     entries: &[
         ("fs", Entry::Dir(&SYS_FS)),
         ("kernel", Entry::Dir(&SYS_KERNEL)),
+        ("net", Entry::Dir(&SYS_NET)),
         ("vm", Entry::Dir(&SYS_VM)),
     ],
+};
+
+static NET: Table = Table {
+    id: 7,
+    entries: &[
+        ("dev", Entry::File(inet::proc::dev)),
+        ("tcp", Entry::File(inet::proc::tcp4)),
+        ("tcp6", Entry::File(inet::proc::tcp6)),
+        ("udp", Entry::File(inet::proc::udp4)),
+        ("udp6", Entry::File(inet::proc::udp6)),
+    ],
+};
+
+static SYS_NET: Table = Table {
+    id: 8,
+    entries: &[("ipv4", Entry::Dir(&SYS_NET_IPV4))],
+};
+
+static SYS_NET_IPV4: Table = Table {
+    id: 9,
+    entries: &[(
+        "ip_local_port_range",
+        Entry::Control(inet::proc::port_range, inet::proc::set_port_range),
+    )],
 };
 
 static SYS_FS: Table = Table {
