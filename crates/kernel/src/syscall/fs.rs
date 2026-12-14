@@ -2,7 +2,10 @@
 
 use alloc::{sync::Arc, vec, vec::Vec};
 
-use abi::{AtFlags, Errno, FcntlCmd, Ioctl, Iovec, OpenFlags, Personality, Pod, Stat, AT_FDCWD};
+use abi::{
+    AtFlags, Errno, FcntlCmd, Ioctl, Iovec, MemfdFlags, OpenFlags, Personality, Pod, Seals, Stat,
+    AT_FDCWD,
+};
 use vfs::{Access, OpenFile, Whence};
 
 use super::{read_path, with_caller, Result};
@@ -295,6 +298,32 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
             Ok(0)
         }
         FcntlCmd::F_GETFL => Ok(files.get(fd)?.flags().encode(personality).into()),
+        FcntlCmd::F_GET_SEALS => {
+            let file = files.get(fd)?;
+            Ok(sealable(&file)?.seals()?.0.into())
+        }
+        FcntlCmd::F_ADD_SEALS => {
+            let file = files.get(fd)?;
+            let seals = Seals(arg as u32);
+            if seals.0 & !SEALS.0 != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let inode = sealable(&file)?;
+            if !file.access().is_some_and(|access| access.writable()) {
+                return Err(Errno::EPERM);
+            }
+            inode.add_seals(seals)?;
+            Ok(0)
+        }
+        FcntlCmd::F_GETPIPE_SZ => {
+            let file = files.get(fd)?;
+            crate::pipe::size(&file).map(|size| size as u64)
+        }
+        FcntlCmd::F_SETPIPE_SZ => {
+            let file = files.get(fd)?;
+            let root = current().process().cred().euid == 0;
+            crate::pipe::set_size(&file, arg, root).map(|size| size as u64)
+        }
         FcntlCmd::F_SETFL => {
             files
                 .get(fd)?
@@ -303,6 +332,58 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
         }
         _ => Err(Errno::EINVAL),
     }
+}
+
+/// Every seal `F_ADD_SEALS` knows.
+const SEALS: Seals = Seals(
+    Seals::F_SEAL_SEAL.0
+        | Seals::F_SEAL_SHRINK.0
+        | Seals::F_SEAL_GROW.0
+        | Seals::F_SEAL_WRITE.0
+        | Seals::F_SEAL_FUTURE_WRITE.0
+        | Seals::F_SEAL_EXEC.0,
+);
+
+/// The inode of a regular file for the seal commands.
+fn sealable(file: &OpenFile) -> Result<&Arc<dyn vfs::Inode>> {
+    match file.path() {
+        Some(path) if file.ops().is_none() && path.file_type() == vfs::FileType::Regular => {
+            Ok(path.inode())
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// The longest memfd name, without the `memfd:` prefix.
+const MEMFD_NAME_MAX: usize = 249;
+
+/// `memfd_create`: an anonymous regular file in memory, which can be
+/// mapped shared and, with `MFD_ALLOW_SEALING`, sealed.
+pub fn memfd_create(name: u64, flags: u32) -> Result {
+    let known = MemfdFlags::MFD_CLOEXEC
+        | MemfdFlags::MFD_ALLOW_SEALING
+        | MemfdFlags::MFD_NOEXEC_SEAL
+        | MemfdFlags::MFD_EXEC;
+    let flags = MemfdFlags(flags);
+    if flags.0 & !known.0 != 0 || flags.contains(MemfdFlags::MFD_EXEC | MemfdFlags::MFD_NOEXEC_SEAL)
+    {
+        return Err(Errno::EINVAL);
+    }
+    let name = match uaccess::read_c_string(name, MEMFD_NAME_MAX + 1) {
+        Err(Errno::ENAMETOOLONG) => return Err(Errno::EINVAL),
+        other => other?,
+    };
+    let (perm, sealable, seals) = if flags.contains(MemfdFlags::MFD_NOEXEC_SEAL) {
+        (0o666, true, Seals::F_SEAL_EXEC)
+    } else {
+        let sealable = flags.contains(MemfdFlags::MFD_ALLOW_SEALING);
+        (0o777, sealable, Seals::empty())
+    };
+    let cred = current().process().cred();
+    let path = crate::fs::memfd(&name, perm, &cred, sealable, seals);
+    let file = OpenFile::regular(path, OpenFlags::O_RDWR | OpenFlags::O_LARGEFILE)?;
+    let cloexec = flags.contains(MemfdFlags::MFD_CLOEXEC);
+    Ok(current().thread().files().insert(file, cloexec)? as u64)
 }
 
 pub fn dup(fd: i32) -> Result {
