@@ -1,5 +1,8 @@
 //! The kernel's one VFS: a tmpfs root filled from the initramfs, with a
-//! devfs on `/dev`, and a tmpfs mounted nowhere for `memfd_create`.
+//! devfs on `/dev`, and a tmpfs mounted nowhere for `memfd_create`. Disks
+//! mount as [`ext4`].
+
+pub mod ext4;
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -11,7 +14,10 @@ use vfs::{
     NewNode, NodeKind, Path, Vfs,
 };
 
-use crate::{dev, initrd, kprintln, procfs, time};
+use crate::{block, dev, initrd, kprintln, procfs, time};
+
+/// The group Linux gives disk device nodes.
+const DISK_GID: u32 = 6;
 
 static VFS: Once<Vfs> = Once::new();
 /// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
@@ -77,6 +83,17 @@ fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
             },
         )?;
     }
+    for device in block::devices() {
+        root.create(
+            device.name.as_bytes(),
+            NewNode {
+                kind: NodeKind::BlockDevice(device.dev),
+                perm: 0o660,
+                uid: 0,
+                gid: DISK_GID,
+            },
+        )?;
+    }
     let cred = Cred::root();
     let files = FdTable::new(0);
     let fs = FsContext::new(vfs.root());
@@ -101,6 +118,17 @@ pub fn filesystem(name: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         _ => return Err(Errno::ENODEV),
     })
+}
+
+/// Drops the cached pages no one maps or reads, of every mounted
+/// filesystem and every block device, as `/proc/sys/vm/drop_caches` asks.
+pub fn drop_caches() {
+    for root in vfs().mount_roots() {
+        root.filesystem().drop_caches();
+    }
+    for device in block::devices() {
+        device.cache.drop_unused();
+    }
 }
 
 /// A new memfd: a regular file in a tmpfs mounted nowhere, which prints

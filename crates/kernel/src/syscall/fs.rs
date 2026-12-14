@@ -20,11 +20,19 @@ fn file(fd: i32) -> Result<Arc<OpenFile>> {
     current().thread().files().get(fd)
 }
 
+/// A sink for [`OpenFile::read_to`] that copies each piece to the user
+/// buffer at `buf`, one after the other.
+fn to_user(mut buf: u64) -> impl FnMut(&[u8]) -> vfs::Result<()> {
+    move |bytes| {
+        uaccess::copy_to_user(buf, bytes)?;
+        buf += bytes.len() as u64;
+        Ok(())
+    }
+}
+
 pub fn read(fd: i32, buf: u64, count: u64) -> Result {
     let file = file(fd)?;
-    let mut data = vec![0u8; (count as usize).min(IO_CHUNK)];
-    let read = file.read(&mut data)?;
-    uaccess::copy_to_user(buf, &data[..read])?;
+    let read = file.read_to((count as usize).min(IO_CHUNK), &mut to_user(buf))?;
     Ok(read as u64)
 }
 
@@ -108,9 +116,7 @@ pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
 
 pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     let file = file(fd)?;
-    let mut data = vec![0u8; (count as usize).min(IO_CHUNK)];
-    let read = file.pread(&mut data, offset)?;
-    uaccess::copy_to_user(buf, &data[..read])?;
+    let read = file.pread_to((count as usize).min(IO_CHUNK), offset, &mut to_user(buf))?;
     Ok(read as u64)
 }
 
@@ -257,6 +263,15 @@ pub fn chdir(path: u64) -> Result {
     with_caller(|caller| {
         let to = vfs().lookup(caller, AT_FDCWD, &path, AtFlags::empty())?;
         caller.fs.chdir(caller.cred, to)
+    })?;
+    Ok(0)
+}
+
+pub fn chroot(path: u64) -> Result {
+    let path = read_path(path)?;
+    with_caller(|caller| {
+        let to = vfs().lookup(caller, AT_FDCWD, &path, AtFlags::empty())?;
+        caller.fs.chroot(caller.cred, to)
     })?;
     Ok(0)
 }
