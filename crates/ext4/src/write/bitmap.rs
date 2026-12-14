@@ -383,7 +383,7 @@ impl<S: BlockSource> Filesystem<S> {
             let g = self.ready_inode_bitmap(group)?;
             let index = {
                 let bitmap = self.read_block(g.inode_bitmap)?;
-                (0..ipg as usize).find(|&i| !bit(&bitmap, i))
+                first_clear(&bitmap[..(ipg as usize).div_ceil(8)]).filter(|&i| i < ipg as usize)
             };
             let Some(index) = index else {
                 continue;
@@ -431,4 +431,23 @@ impl<S: BlockSource> Filesystem<S> {
         self.free_inodes += 1;
         Ok(())
     }
+}
+
+/// The index of the first clear bit of `bitmap`, if it has one.
+fn first_clear(bitmap: &[u8]) -> Option<usize> {
+    let mut words = bitmap.chunks_exact(8);
+    let mut base = 0;
+    for word in &mut words {
+        let word = u64::from_le_bytes(word.try_into().expect("8 bytes"));
+        if word != u64::MAX {
+            return Some(base + (!word).trailing_zeros() as usize);
+        }
+        base += 64;
+    }
+    words
+        .remainder()
+        .iter()
+        .enumerate()
+        .find(|(_, &byte)| byte != 0xFF)
+        .map(|(at, &byte)| base + at * 8 + (!byte).trailing_zeros() as usize)
 }
