@@ -85,7 +85,9 @@ A wait queue re-checks its condition after it queues the task, so a wakeup that 
 
 The monotonic clock counts nanoseconds from the TSC on `x86_64` and from `CNTVCT_EL0` on `aarch64`. The kernel measures the TSC against PIT channel 2 at boot. The wall clock is the monotonic clock plus a base that the kernel reads once from the CMOS RTC or the PL031.
 
-Each CPU has one one-shot timer: the local APIC timer on `x86_64` and the EL1 virtual timer on `aarch64`. It fires at the earlier of the next sleeper's deadline and the end of the current slice, and the slice counts only while another task waits to run. A CPU with nothing to wait for has no timer interrupt.
+Each CPU has one one-shot timer: the local APIC timer on `x86_64` and the EL1 virtual timer on `aarch64`. It fires at the earliest of the next sleeper's deadline, the next kernel timer, and the end of the current slice, and the slice counts only while another task waits to run. A CPU with nothing to wait for has no timer interrupt.
+
+A kernel timer is an object with an `Expiry` callback, armed for a monotonic deadline on the current CPU's sorted list and run from the timer interrupt once its deadline passes. `timerfd` is its user: the callback counts expirations, re-arms a periodic timer, and wakes the file's readers.
 
 | `x86_64` vector | Source |
 | --- | --- |
@@ -118,7 +120,7 @@ A signal goes to one thread (`tkill`, `tgkill`, a fault) or to the process (`kil
 
 A thread takes its signals on the way back to user mode: thread-pending first, faults before anything else, then process-pending. The default action ignores the signal, stops the process (and tells the parent with `CLD_STOPPED` unless `SA_NOCLDSTOP`), or kills it, with the core bit in the wait status for the signals Linux dumps core for. A handler gets the personality's exact Linux `rt_sigframe`: on `x86_64` the return address, `ucontext` with `sigcontext` and the signal mask, `siginfo`, and a 64-byte aligned FXSAVE area that `sigcontext.fpstate` points at; on `aarch64` `siginfo`, then `ucontext` whose `sigcontext.__reserved` holds an `fpsimd_context` record and an end marker, then a frame record for unwinders. The handler returns through `SA_RESTORER` on `x86_64`, where libc always sets it, and on `aarch64` through the restorer or else a one-page trampoline (`mov x8, #139; svc #0`) that `execve` maps, as Linux returns through its vDSO. `SA_SIGINFO`, `SA_ONSTACK` with `SS_AUTODISARM`, `SA_NODEFER`, and `SA_RESETHAND` act as on Linux, and `rt_sigreturn` restores registers, mask, and alternate stack from the frame, keeping only the flag bits user code owns.
 
-A blocking wait (a pipe, the console, `wait4`, `nanosleep`, `poll`, `futex`, `pause`) also wakes for a pending unblocked signal, a stop, or an exit, and fails with `EINTR`, recording how the call restarts. On the way out the kernel restarts it when no handler runs, or when the handler has `SA_RESTART` and the call is one Linux restarts, by putting the original syscall number or first argument back and moving the instruction pointer back over the syscall instruction. A relative `nanosleep` or `clock_nanosleep` cut short by a stop resumes through `restart_syscall` with the same end time. `rt_sigsuspend` and `ppoll` replace the mask for the wait and restore it after the handler is set up.
+A blocking wait (a pipe, a socket, the console, `wait4`, `nanosleep`, `poll`, `epoll_wait`, `futex`, `pause`) also wakes for a pending unblocked signal, a stop, or an exit, and fails with `EINTR`, recording how the call restarts. On the way out the kernel restarts it when no handler runs, or when the handler has `SA_RESTART` and the call is one Linux restarts, by putting the original syscall number or first argument back and moving the instruction pointer back over the syscall instruction. The `epoll_wait` family is never restarted, as on Linux. A relative `nanosleep` or `clock_nanosleep` cut short by a stop resumes through `restart_syscall` with the same end time. `rt_sigsuspend` and `ppoll` replace the mask for the wait and restore it after the handler is set up.
 
 ## Job control
 
@@ -128,7 +130,9 @@ The console starts as nobody's controlling terminal, because Linux never makes `
 
 A futex word is known by its address space and address, or by its physical address when it lies in a shared mapping and the call is not `FUTEX_PRIVATE_FLAG`. Waiters sit in one list in wait order with their bitset. `FUTEX_WAIT` reads the word under the list's lock, so a waker that changes the word and then wakes cannot slip between the check and the sleep. `FUTEX_WAIT` takes a relative monotonic timeout, `FUTEX_WAIT_BITSET` an absolute one on either clock, and `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` move waiters between words by changing their key.
 
-A pipe is a 64 KiB ring shared by its two ends. A write of up to `PIPE_BUF` (4 KiB) bytes goes in whole or waits; a larger one goes in pieces as room appears. Reading with no writers left gives end of file; writing with no readers left raises `SIGPIPE` and fails with `EPIPE`. Each change bumps the `poll` generation.
+A pipe is a ring shared by its two ends, 64 KiB until `F_SETPIPE_SZ` resizes it to a power-of-two number of pages (up to 1 MiB without privilege, never below what it holds). A write of up to `PIPE_BUF` (4 KiB) bytes goes in whole or waits; a larger one goes in pieces as room appears. Reading with no writers left gives end of file; writing with no readers left raises `SIGPIPE` and fails with `EPIPE`. Each change notifies the pipe's readiness head, below.
+
+`splice`, `tee`, `sendfile` and `copy_file_range` copy through a 64 KiB kernel buffer rather than moving pages. A pipe on the reading side is peeked and gives up only the bytes the writing side took, so a short write loses nothing, and a pipe on the writing side is offered only what it has room for.
 
 ## Files
 
@@ -136,11 +140,29 @@ The VFS uses inodes, open file descriptions, and a mount table. The root filesys
 
 procfs is read-only and keeps no state: each file is written whole from the current state of the kernel when it is read. `/proc/self` links to the reader's PID. A PID directory holds `cmdline`, `comm`, `environ`, `maps`, `stat`, `statm` and `status`, the `cwd`, `exe` and `root` links, and `fd`, with a link per open descriptor to its path or to a name such as `pipe:[N]`. The root also holds `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`, `version`, and `sys/kernel`, `sys/vm` and `sys/fs` files that libc and Python read.
 
+`memfd_create` makes a regular file in a tmpfs that is mounted nowhere, so its pages are the page cache and map shared like any tmpfs file; its `/proc` link reads `/memfd:<name> (deleted)`. A tmpfs regular file carries `F_SEAL_*` seals, which `F_ADD_SEALS` adds to a memfd made with `MFD_ALLOW_SEALING`; every other file starts sealed with `F_SEAL_SEAL`. Shrink, grow, write, future-write and exec seals refuse the change they name with `EPERM`. Each shared mapping that may write the file holds a count on it: `F_SEAL_WRITE` fails with `EBUSY` while the count is not zero, and a write-sealed file maps shared only read-only, never to be made writable by `mprotect`.
+
 A file without a path, such as a pipe end, still has an inode for `fstat` and `statx` on its descriptor: a pipe is a FIFO with mode 0600 and the inode number its `/proc` link shows. glibc programs stat their standard streams before they use them.
 
 The serial console is a tty with a line discipline: canonical mode, echo, and `^C`, `^Z`, and `^\` signals. The `tty` crate holds that state machine; the kernel feeds it from the UART receive interrupt, drains its transmit queue to the UART, and blocks readers on a wait queue. Its job control is described above.
 
-`poll` and `ppoll` wait on one global generation counter that every source of readiness bumps. A waiter records the counter, checks its descriptors, and sleeps until the counter moves or its deadline passes, which is simple and correct while few tasks poll.
+## Readiness and events
+
+Every file whose readiness changes (a pipe, a socket, the console, an eventfd, a timerfd, a signalfd, an epoll instance) has a readiness head: a list of watchers, each with the events it cares about. A change notifies the head with the events it may have caused, which wakes only the watchers whose events intersect, outside the file's own lock. A file whose `FileOps` has no head is always ready, as a regular file is. Notifying allocates nothing.
+
+`poll`, `ppoll`, `select` and `pselect6` check each descriptor first and return at once when any is ready. Otherwise the calling task becomes a watcher on the head of every descriptor it waits on, checks again, sleeps until a head wakes it, its deadline passes or a signal arrives, and leaves every head before it returns. `select` reports its sets the way Linux maps `POLLIN`, `POLLOUT` and `POLLPRI` onto them and writes back the time left.
+
+An epoll instance keeps its interest list in a map keyed by descriptor and open file, and a ready list of interests. Each interest is a watcher on its file's head, so a wakeup queues the interest on the ready list and wakes the epoll's own head; `epoll_wait` checks only the queued interests, so its cost follows the ready descriptors, not the watched ones. A level-triggered interest that is still ready goes back on the list after it is reported, an edge-triggered one waits for the next notification, and `EPOLLONESHOT` disables an interest until `EPOLL_CTL_MOD` re-arms it. Closing the last descriptor of a file removes it from every interest list through a release hook on the open file. An epoll instance can watch another one up to four levels deep; a loop fails with `ELOOP`. `EPOLLEXCLUSIVE` is accepted and wakes every waiter.
+
+An eventfd holds a 64-bit counter, read whole or, with `EFD_SEMAPHORE`, one at a time. A timerfd counts the expirations of its kernel timer on the realtime or monotonic clock (`CLOCK_BOOTTIME` reads the monotonic clock, since the machine never suspends); an absolute realtime deadline is converted to the monotonic clock when it is set, and `TFD_TIMER_CANCEL_ON_SET` is accepted but never fires. A signalfd dequeues pending signals in its mask as `signalfd_siginfo` records and watches the head each process has for newly queued signals.
+
+## Unix sockets
+
+`AF_UNIX` sockets come in stream, datagram and sequenced-packet kinds; every other family fails with `EAFNOSUPPORT`. A name is a path, where `bind` makes a socket inode that `connect` finds by inode, or an abstract name in one kernel-wide table; `bind` with only the address family picks an abstract name of five hex digits, as Linux does.
+
+A listening stream socket makes the server end of each connection when the client connects and queues it until `accept4` takes it; a full backlog makes the client wait. Each socket's receive queue holds messages: a stream reads across message boundaries, stopping before a message that carries descriptors, while datagram and sequenced-packet reads take one message at a time and cut it to the buffer (`MSG_TRUNC` reports the whole length). `MSG_PEEK`, `MSG_DONTWAIT`, `MSG_WAITALL`, `MSG_NOSIGNAL` and `MSG_CMSG_CLOEXEC` act as on Linux, and a write to a closed peer raises `SIGPIPE` unless `MSG_NOSIGNAL`.
+
+`SCM_RIGHTS` messages carry references to open files, which the kernel holds until the receiver installs them as new descriptors or the message is dropped; `SCM_CREDENTIALS` carries a checked `ucred`, which a receiver with `SO_PASSCRED` gets on every message. `SO_PEERCRED` reports the peer's credentials from `connect`, `listen` or `socketpair`. The bytes a socket has queued at its peer, plus a fixed 256 bytes per message, may not pass the sender's `SO_SNDBUF`, so no process pins unbounded kernel memory. Nothing collects cycles of sockets in flight: a socket sent into its own queue lives until the kernel stops.
 
 ## Hardware discovery
 
