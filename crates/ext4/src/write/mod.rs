@@ -291,6 +291,7 @@ impl<S: BlockDevice> Filesystem<S> {
         fs.finish_transaction()?;
         fs.write_in_place()?;
         fs.release_orphans()?;
+        fs.release_orphan_file()?;
         fs.commit()?;
         Ok(fs)
     }
