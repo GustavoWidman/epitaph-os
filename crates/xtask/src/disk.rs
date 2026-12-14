@@ -35,6 +35,10 @@ const MIB: u64 = 1024 * 1024;
 /// Where the partition starts, and the room after it for the backup GPT.
 const GPT_BYTES: u64 = MIB;
 const BLOCK_SIZE: u64 = 4096;
+/// Free space beyond what the files take, for the tests that write: a
+/// file larger than the memory of the pressure boot, the crash tests and
+/// the benchmarks.
+const ROOM: u64 = 1024 * MIB;
 const FEATURES: &str = "metadata_csum,64bit,extents,huge_file,dir_index,inline_data";
 /// What `debugfs` dumps of a file shorter than this that keeps its data in
 /// the inode: the whole `i_block`.
@@ -95,11 +99,13 @@ pub(crate) fn disk_image_path(target: Target) -> PathBuf {
 }
 
 /// Builds the disk of `target`: `runner` is its `/init`, each `(name, file)`
-/// of `tests` is at `/tests/<name>`, and `store` is under `/nix/store`.
+/// of `tests` is at `/tests/<name>`, each of `programs` likewise at
+/// `/libexec/<name>`, and `store` is under `/nix/store`.
 pub(crate) fn build_disk(
     target: Target,
     runner: &Path,
     tests: &[(String, PathBuf)],
+    programs: &[(String, PathBuf)],
     store: &Store,
 ) -> Result<PathBuf, String> {
     let image = disk_image_path(target);
@@ -107,9 +113,22 @@ pub(crate) fn build_disk(
     remove_tree(&root)?;
     write_test_root(target, "disk", runner, tests, Some(store), &root)?;
     write_fixtures(&root)?;
+    let libexec = root.join("libexec");
+    fs::create_dir(&libexec)
+        .map_err(|err| format!("failed to create {}: {err}", libexec.display()))?;
+    for (name, file) in programs {
+        let to = libexec.join(name);
+        fs::copy(file, &to).map_err(|err| {
+            format!(
+                "failed to copy {} to {}: {err}",
+                file.display(),
+                to.display()
+            )
+        })?;
+    }
 
     let (files, bytes) = measure(&root)?;
-    let fs_bytes = (bytes + bytes / 4 + 64 * MIB).next_multiple_of(MIB);
+    let fs_bytes = (bytes + bytes / 4 + ROOM).next_multiple_of(MIB);
     let disk_bytes = GPT_BYTES + fs_bytes + GPT_BYTES;
     let records = root.join("etc").join("fixtures");
     fs::create_dir(&records)
@@ -178,6 +197,101 @@ fn filesystem(image: &Path) -> Result<String, String> {
 /// it finds nothing to fix.
 pub(crate) fn fsck(image: &Path) -> Result<(), String> {
     e2fsck(&filesystem(image)?, "-fn", &[0])
+}
+
+/// Recovers a copy of the filesystem on the disk at `image` with
+/// `e2fsck -fy`, as after a crash, in `scratch`: replays its journal and
+/// frees its orphans. Anything else it would fix, any question it answers
+/// yes to, is damage, and fails, as does anything `e2fsck -fn` then finds.
+/// The copy is the partition alone: e2fsck reopens the filesystem after a
+/// replay without the offset into the disk.
+pub(crate) fn recover_copy(image: &Path, scratch: &Path) -> Result<(), String> {
+    let partition = scratch.join("partition.img");
+    extract_partition(image, &partition)?;
+    let fs = path_as_str(&partition)?.to_string();
+    let output = Command::new("e2fsck")
+        .args(["-fy", &fs])
+        .output()
+        .map_err(|err| format!("failed to start e2fsck: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Linux keeps the superblock's free counts only roughly and has them
+    // from the group descriptors at mount: e2fsck correcting those totals
+    // is no damage. Counts of a group are.
+    let lines: Vec<&str> = stdout.lines().collect();
+    let fixed: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(at, line)| {
+            line.contains("? yes")
+                && !(*at > 0
+                    && ["Free blocks count wrong (", "Free inodes count wrong ("]
+                        .iter()
+                        .any(|total| lines[at - 1].starts_with(total)))
+        })
+        .map(|(_, line)| *line)
+        .collect();
+    let checked = if output.status.code().is_none_or(|code| code > 1) || !fixed.is_empty() {
+        let lines: Vec<&str> = stdout
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        Err(format!(
+            "e2fsck -fy failed with {}: {}",
+            output.status,
+            lines[..lines.len().min(12)].join("; ")
+        ))
+    } else {
+        e2fsck(&fs, "-fn", &[0])
+    };
+    let _ = fs::remove_file(&partition);
+    checked
+}
+
+/// Copies the partition of the disk at `image` to `to`, leaving holes
+/// where it is zeros.
+fn extract_partition(image: &Path, to: &Path) -> Result<(), String> {
+    let from =
+        File::open(image).map_err(|err| format!("failed to open {}: {err}", image.display()))?;
+    let len = from
+        .metadata()
+        .map_err(|err| format!("failed to stat {}: {err}", image.display()))?
+        .len()
+        - 2 * GPT_BYTES;
+    let out = File::create(to)
+        .and_then(|file| file.set_len(len).map(|()| file))
+        .map_err(|err| format!("failed to create {}: {err}", to.display()))?;
+    let mut chunk = vec![0u8; MIB as usize];
+    let mut at = 0;
+    while at < len {
+        let n = chunk.len().min((len - at) as usize);
+        from.read_exact_at(&mut chunk[..n], GPT_BYTES + at)
+            .map_err(|err| format!("failed to read {}: {err}", image.display()))?;
+        if chunk[..n].iter().any(|&byte| byte != 0) {
+            out.write_all_at(&chunk[..n], at)
+                .map_err(|err| format!("failed to write {}: {err}", to.display()))?;
+        }
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// Puts `files`, `(name, contents)`, in `/etc` of the filesystem on the
+/// disk at `image`, in place of any there, before a boot that reads them.
+/// `scratch` is a directory to stage them in.
+pub(crate) fn set_etc(image: &Path, scratch: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
+    let fs = filesystem(image)?;
+    for (name, contents) in files {
+        let staged = scratch.join(name);
+        write_file(&staged, contents)?;
+        // `rm` fails for a name that is not there yet, which is fine.
+        let _ = debugfs(&fs, true, &format!("rm /etc/{name}\n"));
+        debugfs(
+            &fs,
+            true,
+            &format!("cd /etc\nwrite {} {name}\n", path_as_str(&staged)?),
+        )?;
+    }
+    Ok(())
 }
 
 /// The 64-bit FNV-1a hash of `data`, as `userspace/tests/disk` computes it.

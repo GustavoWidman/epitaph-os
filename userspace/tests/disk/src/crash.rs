@@ -1,0 +1,207 @@
+//! The guest side of xtask's crash tests. On a disk without `/crash` it
+//! writes there until xtask kills the machine: new files, overwrites,
+//! appends, truncates, renames and removals, some of them made durable with
+//! `fsync` of the file and its directory. After each durable one it prints
+//! `crash: synced <path> <hash> <size>` on the console, and it never
+//! touches that file again. On a disk that has `/crash`, after the crash,
+//! it prints `crash: file <path> <hash> <size>` for every file there and
+//! writes one more, so xtask can check that every synced file survived
+//! and that the replayed filesystem takes changes.
+//!
+//! The hash is the 64-bit FNV-1a of the contents in hex; the first
+//! argument seeds what it writes.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
+
+use disk::fnv64;
+use disk::written::{must, Rng};
+
+const ROOT: &str = "/crash";
+const DIRS: usize = 4;
+/// How long it writes before it stops on its own.
+const WRITING: Duration = Duration::from_secs(8);
+
+fn console() -> File {
+    OpenOptions::new()
+        .write(true)
+        .open("/dev/console")
+        .unwrap_or_else(|err| cases::fail(format!("cannot open the console: {err}")))
+}
+
+fn say(console: &mut File, line: &str) {
+    let _ = console.write_all(format!("{line}\n").as_bytes());
+}
+
+fn sync_dir(dir: &str) {
+    must(
+        File::open(dir).and_then(|dir| dir.sync_all()),
+        &format!("fsync of {dir}"),
+    );
+}
+
+/// A file the run may still change: it was never synced.
+struct Loose {
+    path: String,
+    data: Vec<u8>,
+}
+
+fn write(rng: &mut Rng, console: &mut File) {
+    for d in 0..DIRS {
+        must(
+            fs::create_dir_all(format!("{ROOT}/d{d}")),
+            "creating a directory",
+        );
+    }
+    must(
+        fs::write(format!("{ROOT}/started"), b"started"),
+        "creating the marker",
+    );
+    for d in 0..DIRS {
+        sync_dir(&format!("{ROOT}/d{d}"));
+    }
+    sync_dir(ROOT);
+    sync_dir("/");
+    say(console, "crash: ready");
+
+    let synced = |console: &mut File, path: &str, data: &[u8]| {
+        let file = must(File::open(path), "opening a written file");
+        must(file.sync_all(), &format!("fsync of {path}"));
+        sync_dir(&path[..path.rfind('/').expect("an absolute path")]);
+        say(
+            console,
+            &format!("crash: synced {path} {:016x} {}", fnv64(data), data.len()),
+        );
+    };
+    let mut loose: Vec<Loose> = Vec::new();
+    let start = Instant::now();
+    let mut n = 0;
+    while start.elapsed() < WRITING {
+        n += 1;
+        let dir = format!("{ROOT}/d{}", rng.below(DIRS));
+        match rng.below(10) {
+            0..=4 => {
+                let len = match rng.below(3) {
+                    0 => rng.below(100),
+                    1 => rng.below(20_000),
+                    _ => rng.below(300_000),
+                };
+                let data = rng.bytes(len);
+                let path = format!("{dir}/f{n}");
+                must(fs::write(&path, &data), &format!("writing {path}"));
+                if rng.below(2) == 0 {
+                    synced(console, &path, &data);
+                } else {
+                    loose.push(Loose { path, data });
+                }
+            }
+            5 if !loose.is_empty() => {
+                let pick = rng.below(loose.len());
+                let file = &mut loose[pick];
+                let at = rng.below(file.data.len() + 1);
+                let len = 1 + rng.below(30_000);
+                let data = rng.bytes(len);
+                let handle = must(OpenOptions::new().write(true).open(&file.path), "opening");
+                must(handle.write_all_at(&data, at as u64), "overwriting");
+                if file.data.len() < at + data.len() {
+                    file.data.resize(at + data.len(), 0);
+                }
+                file.data[at..at + data.len()].copy_from_slice(&data);
+            }
+            6 if !loose.is_empty() => {
+                let file = loose.swap_remove(rng.below(loose.len()));
+                must(fs::remove_file(&file.path), "removing");
+            }
+            7 if !loose.is_empty() => {
+                // Write, sync, rename into place and sync the directory: the
+                // new name is durable with its contents.
+                let file = loose.swap_remove(rng.below(loose.len()));
+                let handle = must(File::open(&file.path), "opening");
+                must(handle.sync_all(), "fsync before a rename");
+                let to = format!("{dir}/r{n}");
+                must(fs::rename(&file.path, &to), "renaming");
+                sync_dir(&dir);
+                sync_dir(&file.path[..file.path.rfind('/').expect("an absolute path")]);
+                say(
+                    console,
+                    &format!(
+                        "crash: synced {to} {:016x} {}",
+                        fnv64(&file.data),
+                        file.data.len()
+                    ),
+                );
+            }
+            8 => {
+                let path = format!("{dir}/big{n}");
+                let data = rng.bytes(1 << 20);
+                let handle = must(File::create(&path), "creating");
+                for at in (0..4).map(|i| i * data.len()) {
+                    must(handle.write_all_at(&data, at as u64), "appending");
+                }
+                let mut all = Vec::with_capacity(4 * data.len());
+                for _ in 0..4 {
+                    all.extend_from_slice(&data);
+                }
+                loose.push(Loose { path, data: all });
+            }
+            9 if !loose.is_empty() => {
+                let pick = rng.below(loose.len());
+                let file = &mut loose[pick];
+                let len = rng.below(file.data.len() + 10_000);
+                let handle = must(OpenOptions::new().write(true).open(&file.path), "opening");
+                must(handle.set_len(len as u64), "truncating");
+                file.data.resize(len, 0);
+            }
+            _ => {}
+        }
+    }
+    say(console, "crash: done");
+}
+
+fn walk(dir: &str, console: &mut File) {
+    let mut entries: Vec<_> = must(fs::read_dir(dir), &format!("listing {dir}"))
+        .map(|entry| must(entry, &format!("listing {dir}")))
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
+        if must(entry.file_type(), "stat").is_dir() {
+            walk(&path, console);
+        } else {
+            let data = must(fs::read(&path), &format!("reading {path}"));
+            say(
+                console,
+                &format!("crash: file {path} {:016x} {}", fnv64(&data), data.len()),
+            );
+        }
+    }
+}
+
+fn check(console: &mut File) {
+    walk(ROOT, console);
+    let path = format!("{ROOT}/after");
+    must(
+        fs::write(&path, b"the replayed filesystem takes changes"),
+        "writing after the crash",
+    );
+    must(
+        File::open(&path).and_then(|file| file.sync_all()),
+        "fsync after the crash",
+    );
+    say(console, "crash: checked");
+}
+
+fn main() {
+    let seed = std::env::args()
+        .nth(1)
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(1);
+    let mut console = console();
+    if fs::metadata(format!("{ROOT}/started")).is_ok() {
+        check(&mut console);
+    } else {
+        write(&mut Rng(0x6372_6173_6800 + seed), &mut console);
+    }
+}
