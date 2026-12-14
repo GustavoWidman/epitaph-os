@@ -3,5 +3,9 @@ mount -t proc proc /proc
 mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
 ip link set lo up 2>/dev/null || true
+# A network card takes its address over DHCP in the background, quietly.
+if ip link show eth0 >/dev/null 2>&1; then
+    udhcpc -i eth0 -s /etc/udhcpc.script >/dev/null 2>&1 &
+fi
 echo "epitaph init started"
 exec /bin/sh -i
