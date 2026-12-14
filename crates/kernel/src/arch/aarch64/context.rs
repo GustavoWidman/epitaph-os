@@ -3,7 +3,7 @@ core::arch::global_asm!(include_str!("../../asm/aarch64_switch.S"));
 
 use core::arch::asm;
 
-use super::Aarch64;
+use super::{user, Aarch64};
 use crate::arch::contract::context::Context;
 
 unsafe extern "C" {
@@ -20,6 +20,7 @@ impl Context for Aarch64 {
         unsafe {
             asm!("msr tpidr_el1, {}", in(reg) percpu, options(nomem, nostack, preserves_flags))
         };
+        user::init_cpu();
     }
 
     fn percpu_base() -> usize {

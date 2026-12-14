@@ -7,17 +7,24 @@ extern crate std;
 pub mod acpi;
 pub mod arch;
 pub mod console;
+pub mod dev;
 pub mod exception;
 pub mod exec;
+pub mod fs;
 pub mod initrd;
 pub mod mm;
 pub mod percpu;
+pub mod poll;
+pub mod process;
 pub mod random;
 pub mod sched;
 pub mod sync;
+mod syscall;
 #[cfg(feature = "ktest")]
 mod test;
 pub mod time;
+mod trap;
+pub mod uaccess;
 
 use core::panic::PanicInfo;
 
@@ -59,6 +66,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         initrd::archive().len(),
     );
 
+    dev::console::init();
     percpu::init_cpu(0);
     let madt = match acpi::Madt::read(boot_info.rsdp_addr) {
         Ok(madt) => madt,
@@ -91,7 +99,9 @@ fn finish_boot() {
 }
 
 #[cfg(all(not(feature = "ktest"), not(feature = "probe")))]
-fn finish_boot() {}
+fn finish_boot() {
+    process::start_init()
+}
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {
     console::print_unlocked(format_args!("Epitaph panic: {}", info.message()));

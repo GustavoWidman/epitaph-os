@@ -1,0 +1,326 @@
+//! Descriptors, file I/O and names.
+
+use alloc::{sync::Arc, vec, vec::Vec};
+
+use abi::{AtFlags, Errno, FcntlCmd, Ioctl, Iovec, OpenFlags, Personality, Pod, Stat, AT_FDCWD};
+use vfs::{Access, OpenFile, Whence};
+
+use super::{read_path, with_caller, Result};
+use crate::{fs::vfs, process::current, uaccess};
+
+/// The most one `read` or `write` moves through a kernel buffer at a time.
+const IO_CHUNK: usize = 1 << 20;
+/// `UIO_MAXIOV`.
+const IOV_MAX: u64 = 1024;
+
+fn file(fd: i32) -> Result<Arc<OpenFile>> {
+    current().thread().files().get(fd)
+}
+
+pub fn read(fd: i32, buf: u64, count: u64) -> Result {
+    let file = file(fd)?;
+    let mut data = vec![0u8; (count as usize).min(IO_CHUNK)];
+    let read = file.read(&mut data)?;
+    uaccess::copy_to_user(buf, &data[..read])?;
+    Ok(read as u64)
+}
+
+/// Writes the whole buffer unless the file takes less, one chunk at a
+/// time. An error after some bytes went out reports those bytes.
+fn write_all(
+    file: &OpenFile,
+    buf: u64,
+    count: u64,
+    write: impl Fn(&OpenFile, &[u8]) -> Result<usize>,
+) -> Result {
+    let mut done = 0u64;
+    let mut data = vec![0u8; (count as usize).min(IO_CHUNK)];
+    while done < count {
+        let chunk = &mut data[..((count - done) as usize).min(IO_CHUNK)];
+        uaccess::copy_from_user(buf + done, chunk)?;
+        match write(file, chunk) {
+            Ok(written) => {
+                done += written as u64;
+                if written < chunk.len() {
+                    break;
+                }
+            }
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+
+pub fn write(fd: i32, buf: u64, count: u64) -> Result {
+    write_all(&*file(fd)?, buf, count, |file, data| file.write(data))
+}
+
+fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
+    if count > IOV_MAX {
+        return Err(Errno::EINVAL);
+    }
+    let mut bytes = vec![0u8; count as usize * size_of::<Iovec>()];
+    uaccess::copy_from_user(iov, &mut bytes)?;
+    Ok(bytes
+        .chunks_exact(size_of::<Iovec>())
+        .map(|chunk| Iovec::read_from(chunk).expect("whole iovec"))
+        .collect())
+}
+
+/// Reads once into a buffer as large as all the vectors, then scatters it.
+pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
+    let file = file(fd)?;
+    let vectors = iovecs(iov, count)?;
+    let total = vectors.iter().map(|v| v.iov_len).sum::<u64>() as usize;
+    let mut data = vec![0u8; total.min(IO_CHUNK)];
+    let read = file.read(&mut data)?;
+    let mut rest = &data[..read];
+    for vector in vectors {
+        if rest.is_empty() {
+            break;
+        }
+        let take = rest.len().min(vector.iov_len as usize);
+        uaccess::copy_to_user(vector.iov_base, &rest[..take])?;
+        rest = &rest[take..];
+    }
+    Ok(read as u64)
+}
+
+/// Gathers the vectors and writes them as one buffer, so a terminal sees
+/// them in one piece.
+pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
+    let file = file(fd)?;
+    let mut data = Vec::new();
+    for vector in iovecs(iov, count)? {
+        let start = data.len();
+        data.resize(start + vector.iov_len as usize, 0);
+        uaccess::copy_from_user(vector.iov_base, &mut data[start..])?;
+    }
+    if data.is_empty() {
+        return Ok(0);
+    }
+    Ok(file.write(&data)? as u64)
+}
+
+pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
+    let file = file(fd)?;
+    let mut data = vec![0u8; (count as usize).min(IO_CHUNK)];
+    let read = file.pread(&mut data, offset)?;
+    uaccess::copy_to_user(buf, &data[..read])?;
+    Ok(read as u64)
+}
+
+pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
+    let count = count.min(IO_CHUNK as u64);
+    let mut data = vec![0u8; count as usize];
+    uaccess::copy_from_user(buf, &mut data)?;
+    Ok(file(fd)?.pwrite(&data, offset)? as u64)
+}
+
+pub fn openat(personality: Personality, dirfd: i32, path: u64, flags: u32, mode: u32) -> Result {
+    let path = read_path(path)?;
+    let flags = OpenFlags::decode(personality, flags);
+    with_caller(|caller| vfs().openat(caller, dirfd, &path, flags, mode)).map(|fd| fd as u64)
+}
+
+pub fn close(fd: i32) -> Result {
+    current().thread().files().close(fd)?;
+    Ok(0)
+}
+
+pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result {
+    file(fd)?.seek(offset, Whence::from_raw(whence)?)
+}
+
+fn write_stat(personality: Personality, address: u64, stat: Stat) -> Result {
+    let mut bytes = [0u8; 256];
+    let len = stat.encode(personality, &mut bytes);
+    uaccess::copy_to_user(address, &bytes[..len])?;
+    Ok(0)
+}
+
+pub fn newfstatat(personality: Personality, dirfd: i32, path: u64, buf: u64, flags: u32) -> Result {
+    let flags = AtFlags(flags);
+    let allowed = AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT;
+    if flags.0 & !allowed.0 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let path = read_path(path)?;
+    let location = with_caller(|caller| vfs().lookup(caller, dirfd, &path, flags))?;
+    write_stat(personality, buf, location.stat())
+}
+
+pub fn fstat(personality: Personality, fd: i32, buf: u64) -> Result {
+    let file = file(fd)?;
+    let location = file.path().ok_or(Errno::EBADF)?;
+    write_stat(personality, buf, location.stat())
+}
+
+pub fn statx(dirfd: i32, path: u64, flags: u32, buf: u64) -> Result {
+    let flags = AtFlags(flags);
+    let allowed = AtFlags::AT_SYMLINK_NOFOLLOW
+        | AtFlags::AT_EMPTY_PATH
+        | AtFlags::AT_NO_AUTOMOUNT
+        | AtFlags::AT_STATX_SYNC_TYPE;
+    if flags.0 & !allowed.0 != 0
+        || flags.0 & AtFlags::AT_STATX_SYNC_TYPE.0 == AtFlags::AT_STATX_SYNC_TYPE.0
+    {
+        return Err(Errno::EINVAL);
+    }
+    let path = read_path(path)?;
+    let location = with_caller(|caller| vfs().lookup(caller, dirfd, &path, flags))?;
+    uaccess::write(buf, &location.statx())?;
+    Ok(0)
+}
+
+pub fn getdents64(fd: i32, buf: u64, count: u64) -> Result {
+    let file = file(fd)?;
+    let mut data = vec![0u8; (count as usize).min(IO_CHUNK)];
+    let written = file.getdents64(&mut data)?;
+    uaccess::copy_to_user(buf, &data[..written])?;
+    Ok(written as u64)
+}
+
+pub fn readlinkat(dirfd: i32, path: u64, buf: u64, size: i64) -> Result {
+    if size <= 0 {
+        return Err(Errno::EINVAL);
+    }
+    let path = read_path(path)?;
+    let location = with_caller(|caller| {
+        vfs().lookup(
+            caller,
+            dirfd,
+            &path,
+            AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH,
+        )
+    })?;
+    let target = location.readlink()?;
+    let len = target.len().min(size as usize);
+    uaccess::copy_to_user(buf, &target[..len])?;
+    Ok(len as u64)
+}
+
+pub fn getcwd(buf: u64, size: u64) -> Result {
+    let mut name = current().thread().fs().getcwd()?;
+    name.push(0);
+    if name.len() as u64 > size {
+        return Err(Errno::ERANGE);
+    }
+    uaccess::copy_to_user(buf, &name)?;
+    Ok(name.len() as u64)
+}
+
+pub fn chdir(path: u64) -> Result {
+    let path = read_path(path)?;
+    with_caller(|caller| {
+        let to = vfs().lookup(caller, AT_FDCWD, &path, AtFlags::empty())?;
+        caller.fs.chdir(caller.cred, to)
+    })?;
+    Ok(0)
+}
+
+pub fn fchdir(fd: i32) -> Result {
+    let to = file(fd)?.path().cloned().ok_or(Errno::ENOTDIR)?;
+    with_caller(|caller| caller.fs.chdir(caller.cred, to))?;
+    Ok(0)
+}
+
+/// `faccessat` and `faccessat2`; `faccessat` passes no flags.
+pub fn faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> Result {
+    let flags = AtFlags(flags);
+    let allowed = AtFlags::AT_EACCESS | AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH;
+    if flags.0 & !allowed.0 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let access = Access::from_bits(mode).ok_or(Errno::EINVAL)?;
+    let path = read_path(path)?;
+    with_caller(|caller| {
+        let location = vfs().lookup(caller, dirfd, &path, flags & !AtFlags::AT_EACCESS)?;
+        if flags.contains(AtFlags::AT_EACCESS) {
+            location.access(caller.cred, access)
+        } else {
+            location.access(&caller.cred.for_access(), access)
+        }
+    })?;
+    Ok(0)
+}
+
+pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
+    let files = current().thread().files();
+    match FcntlCmd(cmd) {
+        FcntlCmd::F_DUPFD => files.dup_min(fd, arg as i32, false).map(|fd| fd as u64),
+        FcntlCmd::F_DUPFD_CLOEXEC => files.dup_min(fd, arg as i32, true).map(|fd| fd as u64),
+        FcntlCmd::F_GETFD => Ok(u64::from(files.cloexec(fd)?)),
+        FcntlCmd::F_SETFD => {
+            files.set_cloexec(fd, arg & u64::from(FcntlCmd::FD_CLOEXEC.0) != 0)?;
+            Ok(0)
+        }
+        FcntlCmd::F_GETFL => Ok(files.get(fd)?.flags().encode(personality).into()),
+        FcntlCmd::F_SETFL => {
+            files
+                .get(fd)?
+                .set_status_flags(OpenFlags::decode(personality, arg as u32));
+            Ok(0)
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+pub fn dup(fd: i32) -> Result {
+    current().thread().files().dup(fd).map(|fd| fd as u64)
+}
+
+pub fn dup2(old: i32, new: i32) -> Result {
+    current()
+        .thread()
+        .files()
+        .dup2(old, new)
+        .map(|fd| fd as u64)
+}
+
+pub fn dup3(personality: Personality, old: i32, new: i32, flags: u32) -> Result {
+    let flags = OpenFlags::decode(personality, flags);
+    current()
+        .thread()
+        .files()
+        .dup3(old, new, flags)
+        .map(|fd| fd as u64)
+}
+
+pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
+    let files = current().thread().files();
+    let file = files.get(fd)?;
+    match Ioctl(cmd) {
+        Ioctl::FIOCLEX => files.set_cloexec(fd, true).map(|()| 0),
+        Ioctl::FIONCLEX => files.set_cloexec(fd, false).map(|()| 0),
+        Ioctl::FIONBIO => {
+            let on: i32 = uaccess::read(arg)?;
+            let mut flags = file.flags();
+            flags = if on != 0 {
+                flags | OpenFlags::O_NONBLOCK
+            } else {
+                flags & !OpenFlags::O_NONBLOCK
+            };
+            file.set_status_flags(flags);
+            Ok(0)
+        }
+        _ => file.ioctl(cmd, arg),
+    }
+}
+
+pub fn mkdirat(dirfd: i32, path: u64, mode: u32) -> Result {
+    let path = read_path(path)?;
+    with_caller(|caller| vfs().mkdirat(caller, dirfd, &path, mode))?;
+    Ok(0)
+}
+
+pub fn unlinkat(dirfd: i32, path: u64, flags: u32) -> Result {
+    let path = read_path(path)?;
+    with_caller(|caller| vfs().unlinkat(caller, dirfd, &path, AtFlags(flags)))?;
+    Ok(0)
+}
+
+pub fn umask(mask: u32) -> Result {
+    Ok(current().thread().fs().set_umask(mask).into())
+}

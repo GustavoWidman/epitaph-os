@@ -1,0 +1,59 @@
+//! `/dev/null`, `/dev/zero`, `/dev/random` and `/dev/urandom`.
+
+use vfs::{FileOps, OpenFile, PollEvents};
+
+use crate::random;
+
+const ALWAYS_READY: PollEvents =
+    PollEvents(PollEvents::IN.0 | PollEvents::OUT.0 | PollEvents::RDNORM.0 | PollEvents::WRNORM.0);
+
+pub struct Null;
+
+impl FileOps for Null {
+    fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> vfs::Result<usize> {
+        Ok(0)
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        ALWAYS_READY
+    }
+}
+
+pub struct Zero;
+
+impl FileOps for Zero {
+    fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        buf.fill(0);
+        Ok(buf.len())
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        ALWAYS_READY
+    }
+}
+
+/// Both random devices: the kernel generator never blocks.
+pub struct Random;
+
+impl FileOps for Random {
+    fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        random::fill(buf);
+        Ok(buf.len())
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        ALWAYS_READY
+    }
+}

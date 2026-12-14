@@ -178,6 +178,11 @@ fn write8(address: usize, value: u8) {
 
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_irq_entry() {
+    handle_irq();
+}
+
+/// Acknowledges, handles and ends one pending interrupt.
+pub(super) fn handle_irq() {
     let intid: u64;
     unsafe {
         asm!("mrs {}, icc_iar1_el1", out(reg) intid, options(nomem, nostack, preserves_flags))
