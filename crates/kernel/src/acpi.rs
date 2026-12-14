@@ -1,6 +1,7 @@
-//! Reads the interrupt controller layout out of the ACPI MADT and the
-//! power-off method out of the FADT. The firmware keeps its tables in RAM,
-//! so they are read through the direct map.
+//! Reads the interrupt controller layout out of the ACPI MADT, the PCI
+//! configuration windows out of the MCFG, and the power-off method out of
+//! the FADT. The firmware keeps its tables in RAM, so they are read through
+//! the direct map.
 
 use alloc::vec::Vec;
 
@@ -22,6 +23,9 @@ pub struct Madt {
     pub gic_distributor: Option<u64>,
     /// Redistributor discovery ranges: base and length.
     pub gic_redistributors: Vec<(u64, u64)>,
+    /// The physical bases of the GIC interrupt translation services, which
+    /// turn a device's message-signalled interrupts into LPIs.
+    pub gic_its: Vec<u64>,
     /// The processors the firmware lists as usable, in table order: local
     /// APIC IDs on `x86_64`, MPIDR affinity values on `aarch64`.
     pub cpus: Vec<u64>,
@@ -85,12 +89,42 @@ impl Madt {
                 0xe => madt
                     .gic_redistributors
                     .push((entry.u64(4), u64::from(entry.u32(12)))),
+                0xf => madt.gic_its.push(entry.u64(8)),
                 _ => {}
             }
             offset += len;
         }
         madt
     }
+}
+
+/// One PCI segment's enhanced configuration window: the configuration
+/// space of bus `b`, device `d`, function `f` lies at
+/// `base + ((b - first_bus) << 20 | d << 15 | f << 12)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EcamWindow {
+    pub base: u64,
+    pub segment: u16,
+    pub first_bus: u8,
+    pub last_bus: u8,
+}
+
+/// The windows the MCFG lists.
+pub fn ecam_windows(rsdp: u64) -> Result<Vec<EcamWindow>, AcpiError> {
+    const ENTRIES: usize = SDT_HEADER_LEN + 8;
+    const ENTRY_LEN: usize = 16;
+    let mcfg = find_table(rsdp, b"MCFG")?;
+    Ok((ENTRIES..mcfg.len)
+        .step_by(ENTRY_LEN)
+        .filter(|offset| offset + ENTRY_LEN <= mcfg.len)
+        .map(|offset| EcamWindow {
+            base: mcfg.u64(offset),
+            segment: mcfg.u16(offset + 8),
+            first_bus: mcfg.u8(offset + 10),
+            last_bus: mcfg.u8(offset + 11),
+        })
+        .filter(|window| window.first_bus <= window.last_bus)
+        .collect())
 }
 
 /// What the kernel needs from the FADT to turn the machine off or reset
