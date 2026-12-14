@@ -15,6 +15,7 @@ pub mod futex;
 pub mod initrd;
 pub mod mm;
 pub mod percpu;
+pub mod pipe;
 pub mod poll;
 pub mod power;
 pub mod process;

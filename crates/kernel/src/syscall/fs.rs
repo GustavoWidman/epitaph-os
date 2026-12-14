@@ -324,3 +324,34 @@ pub fn unlinkat(dirfd: i32, path: u64, flags: u32) -> Result {
 pub fn umask(mask: u32) -> Result {
     Ok(current().thread().fs().set_umask(mask).into())
 }
+
+/// `pipe2`: a pipe whose read end goes in `fds[0]` and write end in
+/// `fds[1]`. `O_DIRECT` (packet mode) is accepted and behaves as a byte
+/// stream.
+pub fn pipe2(personality: Personality, fds: u64, raw_flags: u32) -> Result {
+    let flags = OpenFlags::decode(personality, raw_flags);
+    let allowed = OpenFlags::O_CLOEXEC | OpenFlags::O_NONBLOCK | OpenFlags::O_DIRECT;
+    if flags.0 & !allowed.0 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let status = OpenFlags(flags.0 & OpenFlags::O_NONBLOCK.0);
+    let cloexec = flags.contains(OpenFlags::O_CLOEXEC);
+    let (reader, writer) = crate::pipe::new();
+    let reader = OpenFile::anonymous(reader, status | OpenFlags::O_RDONLY)?;
+    let writer = OpenFile::anonymous(writer, status | OpenFlags::O_WRONLY)?;
+    let files = current().thread().files();
+    let read_fd = files.insert(reader, cloexec)?;
+    let write_fd = match files.insert(writer, cloexec) {
+        Ok(fd) => fd,
+        Err(err) => {
+            let _ = files.close(read_fd);
+            return Err(err);
+        }
+    };
+    if let Err(err) = uaccess::write(fds, &[read_fd, write_fd]) {
+        let _ = files.close(read_fd);
+        let _ = files.close(write_fd);
+        return Err(err);
+    }
+    Ok(0)
+}
