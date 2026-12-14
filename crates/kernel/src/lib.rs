@@ -15,6 +15,7 @@ pub mod exception;
 pub mod exec;
 pub mod fs;
 pub mod futex;
+pub mod inet;
 pub mod initrd;
 pub mod irq;
 pub mod mm;

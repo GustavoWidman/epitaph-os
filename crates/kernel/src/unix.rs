@@ -1053,7 +1053,7 @@ fn autobind_name() -> Vec<u8> {
     }
 }
 
-fn raise_sigpipe() {
+pub(crate) fn raise_sigpipe() {
     let current = current();
     let process = current.process();
     let info = signal::info_from(Signal::SIGPIPE, SI_USER, process.pid(), process.cred().uid);

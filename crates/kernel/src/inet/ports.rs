@@ -1,0 +1,271 @@
+//! Port tables: which sockets hold which local ports, for `bind`, for
+//! picking ephemeral ports, and for finding the socket a packet is for.
+//!
+//! A table is split into shards by port, each under its own lock, so
+//! binding or looking up one port never waits for another.
+
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
+    net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
+
+use abi::Errno;
+
+use super::{flow_hash, Family};
+use crate::sync::IrqSpinLock;
+
+const SHARDS: usize = 64;
+
+/// The ephemeral range, Linux's `ip_local_port_range`: low in the high
+/// half, high in the low half.
+static RANGE: AtomicU32 = AtomicU32::new((32768 << 16) | 60999);
+
+pub fn range() -> (u16, u16) {
+    let packed = RANGE.load(Ordering::Relaxed);
+    ((packed >> 16) as u16, packed as u16)
+}
+
+/// Sets the ephemeral range, as writing `ip_local_port_range` does.
+pub fn set_range(low: u16, high: u16) -> Result<(), Errno> {
+    if low == 0 || low > high {
+        return Err(Errno::EINVAL);
+    }
+    RANGE.store((u32::from(low) << 16) | u32::from(high), Ordering::Relaxed);
+    Ok(())
+}
+
+/// One socket's hold on a port.
+pub struct Entry<S> {
+    /// The bound address: a wildcard, or an address of `lo`. An IPv6
+    /// socket bound to an IPv4-mapped address holds the IPv4 address.
+    pub addr: IpAddr,
+    pub port: u16,
+    pub family: Family,
+    pub v6only: bool,
+    pub reuseaddr: bool,
+    pub reuseport: bool,
+    pub listening: bool,
+    pub uid: u32,
+    /// The peer of a connected socket.
+    pub remote: Option<SocketAddr>,
+    pub socket: Weak<S>,
+}
+
+impl<S> Entry<S> {
+    /// Whether the entry takes traffic to `dst`, and how closely: 2 for
+    /// its own address, 1 for a wildcard.
+    fn takes(&self, dst: IpAddr) -> Option<u32> {
+        match self.addr {
+            IpAddr::V4(v4) if v4.is_unspecified() => dst.is_ipv4().then_some(1),
+            IpAddr::V6(v6) if v6.is_unspecified() => (dst.is_ipv6() || !self.v6only).then_some(1),
+            addr => (addr == dst).then_some(2),
+        }
+    }
+
+    /// Whether two entries' addresses can take the same traffic.
+    fn overlaps(&self, other: &Entry<S>) -> bool {
+        let wild = |entry: &Entry<S>| entry.addr.is_unspecified();
+        match (self.addr, other.addr) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => a == b || wild(self) || wild(other),
+            (IpAddr::V6(a), IpAddr::V6(b)) => a == b || wild(self) || wild(other),
+            (IpAddr::V4(_), IpAddr::V6(_)) => wild(other) && !other.v6only,
+            (IpAddr::V6(_), IpAddr::V4(_)) => wild(self) && !self.v6only,
+        }
+    }
+
+    /// Whether `self`, being bound, may not share the port with `held`,
+    /// as Linux's `inet_bind_conflict` rules.
+    fn conflicts(&self, held: &Entry<S>) -> bool {
+        if !self.overlaps(held) {
+            return false;
+        }
+        if self.reuseaddr && held.reuseaddr && !held.listening && !self.listening {
+            return false;
+        }
+        if self.reuseport && held.reuseport && self.uid == held.uid {
+            return false;
+        }
+        true
+    }
+
+    fn is(&self, socket: *const S) -> bool {
+        Weak::as_ptr(&self.socket) == socket
+    }
+}
+
+pub struct Ports<S> {
+    shards: [IrqSpinLock<Vec<Entry<S>>>; SHARDS],
+    /// Where the next ephemeral search starts.
+    hint: AtomicU64,
+}
+
+impl<S> Default for Ports<S> {
+    fn default() -> Ports<S> {
+        Ports::new()
+    }
+}
+
+impl<S> Ports<S> {
+    pub const fn new() -> Ports<S> {
+        Ports {
+            shards: [const { IrqSpinLock::new(Vec::new()) }; SHARDS],
+            hint: AtomicU64::new(0),
+        }
+    }
+
+    fn shard(&self, port: u16) -> &IrqSpinLock<Vec<Entry<S>>> {
+        &self.shards[usize::from(port) % SHARDS]
+    }
+
+    /// Takes `entry.port`, or with port 0 an ephemeral port, for the
+    /// entry. `exclusive` asks for a port no socket holds at all, as an
+    /// automatic bind for `connect` does.
+    pub fn bind(&self, mut entry: Entry<S>, exclusive: bool) -> Result<u16, Errno> {
+        if entry.port != 0 {
+            let mut shard = self.shard(entry.port).lock();
+            let port = entry.port;
+            if shard
+                .iter()
+                .any(|held| held.port == port && entry.conflicts(held))
+            {
+                return Err(Errno::EADDRINUSE);
+            }
+            shard.push(entry);
+            return Ok(port);
+        }
+        let (low, high) = range();
+        let count = u64::from(high - low) + 1;
+        let start = self.hint.fetch_add(1, Ordering::Relaxed)
+            ^ flow_hash(
+                SocketAddr::new(entry.addr, 0),
+                SocketAddr::new(entry.addr, 0),
+                self as *const Self as u64,
+            );
+        for step in 0..count {
+            let port = low + ((start.wrapping_add(step)) % count) as u16;
+            let mut shard = self.shard(port).lock();
+            let free = if exclusive {
+                !shard.iter().any(|held| held.port == port)
+            } else {
+                entry.port = port;
+                !shard
+                    .iter()
+                    .any(|held| held.port == port && entry.conflicts(held))
+            };
+            if free {
+                entry.port = port;
+                shard.push(entry);
+                self.hint.fetch_add(step, Ordering::Relaxed);
+                return Ok(port);
+            }
+        }
+        Err(Errno::EADDRINUSE)
+    }
+
+    /// Adds an entry without checking for conflicts: a connection a
+    /// listener accepted shares the listener's port.
+    pub fn add(&self, entry: Entry<S>) {
+        self.shard(entry.port).lock().push(entry);
+    }
+
+    pub fn remove(&self, port: u16, socket: *const S) {
+        self.shard(port).lock().retain(|held| !held.is(socket));
+    }
+
+    /// Changes the entry of `socket`; fails with `EADDRINUSE` when the
+    /// changed entry would conflict with another.
+    pub fn update(
+        &self,
+        port: u16,
+        socket: *const S,
+        change: impl FnOnce(&mut Entry<S>),
+    ) -> Result<(), Errno> {
+        let mut shard = self.shard(port).lock();
+        let Some(index) = shard.iter().position(|held| held.is(socket)) else {
+            return Ok(());
+        };
+        let mut entry = shard.swap_remove(index);
+        let old = (entry.listening, entry.remote);
+        change(&mut entry);
+        if entry.listening
+            && !old.0
+            && shard
+                .iter()
+                .any(|held| held.port == port && held.listening && entry.conflicts(held))
+        {
+            entry.listening = old.0;
+            entry.remote = old.1;
+            shard.push(entry);
+            return Err(Errno::EADDRINUSE);
+        }
+        shard.push(entry);
+        Ok(())
+    }
+
+    /// The socket on `port` that takes traffic from `src` to `dst` best,
+    /// among the entries `eligible` accepts. Sockets that share the port
+    /// through `SO_REUSEPORT` take turns by a hash of the addresses.
+    pub fn lookup(
+        &self,
+        port: u16,
+        dst: IpAddr,
+        src: SocketAddr,
+        eligible: impl Fn(&Entry<S>) -> bool,
+    ) -> Option<Arc<S>> {
+        let shard = self.shard(port).lock();
+        let mut best = 0;
+        let mut group = 0u64;
+        let score = |held: &Entry<S>| -> Option<u32> {
+            if held.port != port || !eligible(held) {
+                return None;
+            }
+            let mut score = held.takes(dst)?;
+            match held.remote {
+                Some(remote) if remote != src => return None,
+                Some(_) => score += 4,
+                None => {}
+            }
+            Some(score)
+        };
+        for held in shard.iter() {
+            match score(held) {
+                Some(score) if score > best => {
+                    best = score;
+                    group = 1;
+                }
+                Some(score) if score == best => group += 1,
+                _ => {}
+            }
+        }
+        if best == 0 {
+            return None;
+        }
+        let pick = flow_hash(SocketAddr::new(dst, port), src, 2) % group;
+        let mut index = 0;
+        for held in shard.iter() {
+            if score(held) != Some(best) {
+                continue;
+            }
+            if index == pick || !held.reuseport {
+                if let Some(socket) = held.socket.upgrade() {
+                    return Some(socket);
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Every socket in the table, for `/proc/net`.
+    pub fn sockets(&self) -> Vec<Arc<S>> {
+        let mut sockets = Vec::new();
+        for shard in &self.shards {
+            sockets.extend(shard.lock().iter().filter_map(|held| held.socket.upgrade()));
+        }
+        sockets
+    }
+}

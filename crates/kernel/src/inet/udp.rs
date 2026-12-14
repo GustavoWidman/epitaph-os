@@ -1,0 +1,550 @@
+//! UDP sockets, and the queue of received datagrams that UDP and raw
+//! sockets share.
+//!
+//! A datagram is delivered under the lock of the one socket it is for,
+//! found through the sharded port table; sending takes the sender's lock
+//! only to read its addresses.
+
+use alloc::{
+    collections::VecDeque,
+    format,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::net::{IpAddr, SocketAddr};
+
+use abi::{Errno, Ioctl};
+use net::{
+    ip::{self, Datagram, Route},
+    tcp::Output,
+    wire::udp,
+    Bytes, Payload,
+};
+use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
+
+use super::{
+    destination, inode_number,
+    ports::{Entry, Ports},
+    Common, Family, Queue,
+};
+use crate::{poll::Head, process::signal::Restart, sync::IrqSpinLock, uaccess};
+
+pub static PORTS: Ports<UdpSocket> = Ports::new();
+
+/// Linux's `rmem_default` and `wmem_default`, the buffers a datagram
+/// socket has until `SO_RCVBUF` or `SO_SNDBUF` changes them.
+pub const DEFAULT_BUFFER: usize = 212_992;
+/// What a queued datagram costs besides its bytes, so that a flood of
+/// empty datagrams fills the queue too.
+const OVERHEAD: usize = 256;
+
+/// The largest payload of one datagram: what fits in an IPv4 datagram,
+/// and in the 16-bit length of an IPv6 payload.
+pub fn max_payload(dst: IpAddr) -> usize {
+    match dst {
+        IpAddr::V4(_) => 65_535 - 20 - udp::HEADER,
+        IpAddr::V6(_) => 65_535 - udp::HEADER,
+    }
+}
+
+const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
+const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
+
+/// A received datagram.
+pub struct Message {
+    pub from: SocketAddr,
+    pub data: Payload,
+}
+
+/// Datagrams waiting to be read, within a byte limit.
+#[derive(Default)]
+pub struct Inbox {
+    messages: VecDeque<Message>,
+    bytes: usize,
+}
+
+impl Inbox {
+    /// Queues `message` unless that passes `limit`; false when dropped.
+    pub fn push(&mut self, message: Message, limit: usize) -> bool {
+        let cost = message.data.len() + OVERHEAD;
+        if self.bytes + cost > limit && !self.messages.is_empty() {
+            return false;
+        }
+        self.bytes += cost;
+        self.messages.push_back(message);
+        true
+    }
+
+    pub fn take(&mut self, peek: bool) -> Option<Message> {
+        if peek {
+            return self.messages.front().map(|message| Message {
+                from: message.from,
+                data: message.data.clone(),
+            });
+        }
+        let message = self.messages.pop_front()?;
+        self.bytes -= message.data.len() + OVERHEAD;
+        Some(message)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// The length of the next datagram, for `FIONREAD`.
+    pub fn next_len(&self) -> usize {
+        self.messages
+            .front()
+            .map_or(0, |message| message.data.len())
+    }
+
+    /// The bytes queued, as `/proc/net/udp` counts them.
+    pub fn queued(&self) -> usize {
+        self.messages.iter().map(|message| message.data.len()).sum()
+    }
+}
+
+/// What a datagram receive got.
+#[derive(Clone, Copy, Debug)]
+pub struct Received {
+    pub from: Option<SocketAddr>,
+    /// The bytes handed to the sink.
+    pub copied: usize,
+    /// The datagram's whole length.
+    pub length: usize,
+}
+
+/// Hands up to `max` bytes of `data` to `sink`.
+pub fn copy_out(
+    data: &Payload,
+    max: usize,
+    sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    let mut copied = 0;
+    for piece in data.pieces() {
+        if copied == max {
+            break;
+        }
+        let take = piece.len().min(max - copied);
+        let written = sink(&piece.as_slice()[..take])?;
+        copied += written;
+        if written < take {
+            break;
+        }
+    }
+    Ok(copied)
+}
+
+/// Flags a datagram receive acts on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecvFlags {
+    pub peek: bool,
+    pub dont_wait: bool,
+}
+
+/// The buffer a set `SO_RCVBUF` or the default gives.
+fn limit(options: &Common) -> usize {
+    options.receive_buffer.unwrap_or(DEFAULT_BUFFER)
+}
+
+struct State {
+    /// The bound address, in its own family: an IPv6 socket bound to an
+    /// IPv4-mapped address holds the IPv4 one.
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    options: Common,
+    inbox: Inbox,
+    error: Option<Errno>,
+    read_shut: bool,
+    write_shut: bool,
+    drops: u64,
+}
+
+pub struct UdpSocket {
+    me: Weak<UdpSocket>,
+    pub family: Family,
+    state: IrqSpinLock<State>,
+    head: Arc<Head>,
+}
+
+impl UdpSocket {
+    pub fn new(family: Family, uid: u32) -> Arc<UdpSocket> {
+        Arc::new_cyclic(|me| UdpSocket {
+            me: me.clone(),
+            family,
+            state: IrqSpinLock::new(State {
+                local: None,
+                remote: None,
+                options: Common {
+                    uid,
+                    ..Common::default()
+                },
+                inbox: Inbox::default(),
+                error: None,
+                read_shut: false,
+                write_shut: false,
+                drops: 0,
+            }),
+            head: Arc::new(Head::new()),
+        })
+    }
+
+    fn entry(&self, state: &State, addr: SocketAddr) -> Entry<UdpSocket> {
+        Entry {
+            addr: addr.ip(),
+            port: addr.port(),
+            family: self.family,
+            v6only: state.options.v6only,
+            reuseaddr: state.options.reuseaddr,
+            reuseport: state.options.reuseport,
+            listening: false,
+            uid: state.options.uid,
+            remote: state.remote,
+            socket: self.me.clone(),
+        }
+    }
+
+    /// Takes a port for `addr`, an ephemeral one for port 0.
+    fn take_port(&self, state: &mut State, addr: SocketAddr) -> Result<(), Errno> {
+        let port = PORTS.bind(self.entry(state, addr), false)?;
+        state.local = Some(SocketAddr::new(addr.ip(), port));
+        Ok(())
+    }
+
+    pub fn bind(&self, addr: SocketAddr) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        if state.local.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        self.take_port(&mut state, addr)
+    }
+
+    /// `connect`: `None` dissolves the association, as `AF_UNSPEC` does.
+    pub fn connect(&self, remote: Option<SocketAddr>) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        let Some(remote) = remote else {
+            state.remote = None;
+            if let Some(local) = state.local {
+                let _ = PORTS.update(local.port(), self, |entry| entry.remote = None);
+            }
+            return Ok(());
+        };
+        let remote = destination(remote);
+        let source = super::source_for(remote.ip())?;
+        if state.local.is_none() {
+            let any = SocketAddr::new(self.family.any(), 0);
+            self.take_port(&mut state, any)?;
+        }
+        let local = state.local.expect("bound");
+        if local.ip().is_unspecified() || local.is_ipv4() != remote.is_ipv4() {
+            // The address the connection sends from, as `getsockname`
+            // then reports it; the port table keeps the bound one.
+            state.local = Some(SocketAddr::new(source, local.port()));
+        }
+        state.remote = Some(remote);
+        state.error = None;
+        PORTS.update(local.port(), self, |entry| entry.remote = Some(remote))
+    }
+
+    /// Sends one datagram of `data` to `to`, or to the connected peer.
+    pub fn send(&self, data: Bytes, to: Option<SocketAddr>) -> Result<usize, Errno> {
+        let length = data.len();
+        let route;
+        let (src_port, dst_port);
+        {
+            let mut state = self.state.lock();
+            if let Some(error) = state.error.take() {
+                return Err(error);
+            }
+            if state.write_shut {
+                return Err(Errno::EPIPE);
+            }
+            let dst = match to {
+                Some(to) => destination(to),
+                None => state.remote.ok_or(Errno::EDESTADDRREQ)?,
+            };
+            if dst.port() == 0 {
+                return Err(Errno::EINVAL);
+            }
+            if length > max_payload(dst.ip()) {
+                return Err(Errno::EMSGSIZE);
+            }
+            let source = super::source_for(dst.ip())?;
+            if state.local.is_none() {
+                let any = SocketAddr::new(self.family.any(), 0);
+                self.take_port(&mut state, any)?;
+            }
+            let local = state.local.expect("bound");
+            let src = match local.ip() {
+                ip if !ip.is_unspecified() && ip.is_ipv4() == dst.is_ipv4() => ip,
+                ip if !ip.is_unspecified() => return Err(Errno::ENETUNREACH),
+                _ => source,
+            };
+            route = Route {
+                src,
+                dst: dst.ip(),
+                ttl: state.options.ttl,
+                tos: state.options.tos,
+                trusted: true,
+            };
+            src_port = local.port();
+            dst_port = dst.port();
+        }
+        let mut header = [0u8; udp::HEADER];
+        udp::Header {
+            src_port,
+            dst_port,
+            length: udp::HEADER + length,
+            checksum: 0,
+        }
+        .emit(&mut header);
+        let packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
+        let mut out = Queue::new();
+        out.send(packet);
+        out.flush();
+        Ok(length)
+    }
+
+    /// Receives one datagram, handing up to `max` bytes of it to `sink`.
+    pub fn recv(
+        &self,
+        max: usize,
+        flags: RecvFlags,
+        nonblocking: bool,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
+    ) -> Result<Received, Errno> {
+        let take = || -> Option<Result<Option<Message>, Errno>> {
+            let mut state = self.state.lock();
+            if let Some(error) = state.error.take() {
+                return Some(Err(error));
+            }
+            if let Some(message) = state.inbox.take(flags.peek) {
+                return Some(Ok(Some(message)));
+            }
+            state.read_shut.then_some(Ok(None))
+        };
+        let message = match take() {
+            Some(result) => result?,
+            None if nonblocking || flags.dont_wait => return Err(Errno::EAGAIN),
+            None => {
+                let deadline = self.receive_deadline();
+                self.head
+                    .wait(READABLE, deadline, Restart::Sys, take)?
+                    .ok_or(Errno::EAGAIN)??
+            }
+        };
+        let Some(message) = message else {
+            return Ok(Received {
+                from: None,
+                copied: 0,
+                length: 0,
+            });
+        };
+        let copied = copy_out(&message.data, max, sink)?;
+        Ok(Received {
+            from: Some(message.from),
+            copied,
+            length: message.data.len(),
+        })
+    }
+
+    fn receive_deadline(&self) -> Option<crate::time::Instant> {
+        let timeout = self.state.lock().options.receive_timeout;
+        timeout.map(|timeout| crate::time::now() + timeout)
+    }
+
+    /// A datagram for this socket.
+    fn deliver(&self, message: Message) {
+        let queued = {
+            let mut state = self.state.lock();
+            let limit = limit(&state.options);
+            let queued = !state.read_shut && state.inbox.push(message, limit);
+            if !queued {
+                state.drops += 1;
+            }
+            queued
+        };
+        if queued {
+            self.head.notify(READABLE);
+        }
+    }
+
+    /// An ICMP error about a datagram this socket sent: a connected
+    /// socket reports it, as on Linux.
+    fn error(&self, error: Errno) {
+        self.state.lock().error = Some(error);
+        self.head.notify(PollEvents::ERR);
+    }
+
+    pub fn shutdown(&self, how: u32) -> Result<(), Errno> {
+        use abi::socket::{SHUT_RD, SHUT_RDWR, SHUT_WR};
+        let mut state = self.state.lock();
+        if how > SHUT_RDWR {
+            return Err(Errno::EINVAL);
+        }
+        if state.remote.is_none() {
+            return Err(Errno::ENOTCONN);
+        }
+        state.read_shut |= how != SHUT_WR;
+        state.write_shut |= how != SHUT_RD;
+        drop(state);
+        self.head.notify(READABLE | WRITABLE | PollEvents::RDHUP);
+        Ok(())
+    }
+
+    pub fn local_address(&self) -> SocketAddr {
+        let state = self.state.lock();
+        state
+            .local
+            .unwrap_or_else(|| SocketAddr::new(self.family.any(), 0))
+    }
+
+    pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
+        self.state.lock().remote.ok_or(Errno::ENOTCONN)
+    }
+
+    pub fn options(&self) -> Common {
+        self.state.lock().options
+    }
+
+    pub fn set_options(&self, change: impl FnOnce(&mut Common)) {
+        change(&mut self.state.lock().options);
+    }
+
+    pub fn take_error(&self) -> Option<Errno> {
+        self.state.lock().error.take()
+    }
+
+    fn poll_events(&self) -> PollEvents {
+        let state = self.state.lock();
+        let mut ready = PollEvents(0);
+        if !state.inbox.is_empty() || state.read_shut {
+            ready = ready | READABLE;
+        }
+        if state.read_shut {
+            ready = ready | PollEvents::RDHUP;
+        }
+        if state.read_shut && state.write_shut {
+            ready = ready | PollEvents::HUP;
+        }
+        if state.error.is_some() {
+            ready = ready | PollEvents::ERR;
+        }
+        ready | WRITABLE
+    }
+
+    fn release(&self) {
+        let state = self.state.lock();
+        if let Some(local) = state.local {
+            PORTS.remove(local.port(), self);
+        }
+    }
+
+    /// A line of `/proc/net/udp`.
+    pub fn proc_entry(&self) -> super::proc::SocketLine {
+        let state = self.state.lock();
+        super::proc::SocketLine {
+            local: state
+                .local
+                .unwrap_or_else(|| SocketAddr::new(self.family.any(), 0)),
+            remote: state
+                .remote
+                .unwrap_or_else(|| SocketAddr::new(self.family.any(), 0)),
+            // `TCP_ESTABLISHED` for a connected socket, `TCP_CLOSE` else.
+            state: if state.remote.is_some() { 1 } else { 7 },
+            send_queue: 0,
+            receive_queue: state.inbox.queued() as u32,
+            uid: state.options.uid,
+            inode: inode_number(self),
+            v6: self.family == Family::V6,
+        }
+    }
+}
+
+/// A datagram arriving for UDP.
+pub fn input(datagram: &Datagram, out: &mut Queue) {
+    let Ok((header, data)) = datagram.udp() else {
+        return;
+    };
+    if header.dst_port == 0 {
+        return;
+    }
+    let from = SocketAddr::new(datagram.src, header.src_port);
+    match PORTS.lookup(header.dst_port, datagram.dst, from, |_| true) {
+        Some(socket) => socket.deliver(Message { from, data }),
+        None => super::icmp::unreachable(datagram, super::icmp::Unreachable::Port, out),
+    }
+}
+
+/// An ICMP error says a datagram from `local` to `remote` was refused.
+pub fn refused(local: SocketAddr, remote: SocketAddr) {
+    let socket = PORTS.lookup(local.port(), local.ip(), remote, |entry| {
+        entry.remote.is_some()
+    });
+    if let Some(socket) = socket {
+        socket.error(Errno::ECONNREFUSED);
+    }
+}
+
+impl FileOps for UdpSocket {
+    fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        let mut at = 0;
+        let received = self.recv(
+            buf.len(),
+            RecvFlags::default(),
+            file.nonblocking(),
+            &mut |bytes| {
+                buf[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len();
+                Ok(bytes.len())
+            },
+        )?;
+        Ok(received.copied)
+    }
+
+    fn read_to(
+        &self,
+        file: &OpenFile,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
+    ) -> vfs::Result<usize> {
+        Ok(self
+            .recv(len, RecvFlags::default(), file.nonblocking(), sink)?
+            .copied)
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        self.send(Bytes::copy_from(buf), None)
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        self.poll_events()
+    }
+
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        match Ioctl(cmd) {
+            Ioctl::FIONREAD => {
+                let next = self.state.lock().inbox.next_len();
+                uaccess::write(arg, &(next as i32))?;
+                Ok(0)
+            }
+            _ => super::interface_ioctl(cmd, arg),
+        }
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.head.clone())
+    }
+
+    fn release(&self, _file: &OpenFile) {
+        UdpSocket::release(self);
+    }
+
+    fn name(&self) -> Vec<u8> {
+        format!("socket:[{}]", inode_number(self)).into_bytes()
+    }
+
+    fn inode(&self) -> AnonymousInode {
+        super::socket_inode(inode_number(self))
+    }
+}
