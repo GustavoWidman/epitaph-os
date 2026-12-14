@@ -21,8 +21,8 @@ mod types;
 pub mod x86_64;
 
 pub use self::consts::{
-    AtFlags, CloneFlags, FcntlCmd, Ioctl, MapFlags, OpenFlags, ProtFlags, SigactionFlags, Signal,
-    AT_FDCWD,
+    AtFlags, AuxType, CloneFlags, FcntlCmd, Ioctl, MapFlags, OpenFlags, ProtFlags, SigactionFlags,
+    Signal, AT_FDCWD,
 };
 pub use self::generated::{Errno, Sysno};
 pub use self::personality::{Personality, EM_AARCH64, EM_X86_64};

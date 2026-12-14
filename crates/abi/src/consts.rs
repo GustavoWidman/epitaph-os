@@ -410,3 +410,34 @@ constants! {
     FIOCLEX = 0x5451;
     FIOASYNC = 0x5452;
 }
+
+constants! {
+    /// Auxiliary vector entry types: the `a_type` of each `(a_type, a_val)`
+    /// pair the kernel puts on a new program's stack after `envp`.
+    pub struct AuxType(u64);
+    AT_NULL = 0;
+    AT_IGNORE = 1;
+    AT_EXECFD = 2;
+    AT_PHDR = 3;
+    AT_PHENT = 4;
+    AT_PHNUM = 5;
+    AT_PAGESZ = 6;
+    AT_BASE = 7;
+    AT_FLAGS = 8;
+    AT_ENTRY = 9;
+    AT_NOTELF = 10;
+    AT_UID = 11;
+    AT_EUID = 12;
+    AT_GID = 13;
+    AT_EGID = 14;
+    AT_PLATFORM = 15;
+    AT_HWCAP = 16;
+    AT_CLKTCK = 17;
+    AT_SECURE = 23;
+    AT_BASE_PLATFORM = 24;
+    AT_RANDOM = 25;
+    AT_HWCAP2 = 26;
+    AT_EXECFN = 31;
+    AT_SYSINFO_EHDR = 33;
+    AT_MINSIGSTKSZ = 51;
+}
