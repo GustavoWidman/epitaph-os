@@ -19,7 +19,7 @@ pub(crate) const ROOT_ENTRIES_AT: usize = 32;
 pub(crate) const NODE_ENTRIES_AT: usize = 8;
 pub(crate) const DX_ENTRY_LEN: usize = 8;
 /// The deepest htree, counted in index levels below the root, plus one.
-const MAX_LEVELS: usize = 3;
+pub(crate) const MAX_LEVELS: usize = 3;
 
 /// What a lookup finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,17 +45,17 @@ pub(crate) fn entry_len(name_len: usize) -> usize {
 }
 
 /// One directory entry as stored. `ino` 0 marks a free one.
-struct Raw<'a> {
-    ino: u32,
-    len: usize,
-    name: &'a [u8],
-    file_type: u8,
+pub(crate) struct Raw<'a> {
+    pub(crate) ino: u32,
+    pub(crate) len: usize,
+    pub(crate) name: &'a [u8],
+    pub(crate) file_type: u8,
 }
 
 /// Calls `f` with the offset of each entry of `region`, which the entries
 /// must cover exactly, until it returns `false`. Returns whether it ran to
 /// the end.
-fn walk<'a>(
+pub(crate) fn walk<'a>(
     region: &'a [u8],
     inodes: u32,
     mut f: impl FnMut(usize, Raw<'a>) -> Result<bool, Error>,
@@ -122,16 +122,16 @@ pub(crate) fn dx_limit(bs: usize, at: usize, csum: bool) -> usize {
 
 /// The hash of index entry `i` of a block whose entries start at `at`; entry
 /// 0 holds the count and limit instead and covers every hash below entry 1.
-fn dx_hash_at(block: &[u8], at: usize, i: usize) -> u32 {
+pub(crate) fn dx_hash_at(block: &[u8], at: usize, i: usize) -> u32 {
     le32(block, at + i * DX_ENTRY_LEN)
 }
 
-fn dx_child(block: &[u8], at: usize, i: usize) -> u64 {
+pub(crate) fn dx_child(block: &[u8], at: usize, i: usize) -> u64 {
     (le32(block, at + i * DX_ENTRY_LEN + 4) & 0x0FFF_FFFF) as u64
 }
 
 /// The last index entry whose hash is at most `hash`.
-fn dx_search(block: &[u8], at: usize, count: usize, hash: u32) -> usize {
+pub(crate) fn dx_search(block: &[u8], at: usize, count: usize, hash: u32) -> usize {
     let (mut low, mut high) = (1, count);
     while low < high {
         let middle = (low + high) / 2;
@@ -147,10 +147,10 @@ fn dx_search(block: &[u8], at: usize, count: usize, hash: u32) -> usize {
 /// One level of an htree walk: the index block at directory block `block`,
 /// and the entry `at` of its `count` that the walk followed.
 #[derive(Clone, Copy, Default)]
-struct Level {
-    block: u64,
-    at: usize,
-    count: usize,
+pub(crate) struct Level {
+    pub(crate) block: u64,
+    pub(crate) at: usize,
+    pub(crate) count: usize,
 }
 
 impl<S: BlockSource> Filesystem<S> {
@@ -268,13 +268,13 @@ impl<S: BlockSource> Filesystem<S> {
         }
     }
 
-    fn indexed(&self, dir: &Inode) -> bool {
+    pub(crate) fn indexed(&self, dir: &Inode) -> bool {
         self.sb.dir_index && dir.is_indexed()
     }
 
     /// The `..` entry of `dir`: the second entry of its first block, or the
     /// first word of an inline directory.
-    fn parent(&self, dir: &Inode) -> Result<u32, Error> {
+    pub(crate) fn parent(&self, dir: &Inode) -> Result<u32, Error> {
         let parent = if dir.is_inline() {
             le32(&dir.block, 0)
         } else {
@@ -307,7 +307,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// The entry regions of an inline directory with the cookie of their
     /// first byte: `i_block` after the parent's inode number, then the
     /// `system.data` value.
-    fn inline_regions<'a>(&self, dir: &'a Inode) -> Result<[(&'a [u8], u64); 2], Error> {
+    pub(crate) fn inline_regions<'a>(&self, dir: &'a Inode) -> Result<[(&'a [u8], u64); 2], Error> {
         Ok([
             (&dir.block[4..BLOCK_LEN], 4),
             (xattr::inline_tail(dir)?, BLOCK_LEN as u64),
@@ -315,7 +315,11 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Directory block `block`, which must be mapped.
-    fn dir_block(&self, dir: &Inode, block: u64) -> Result<S::Bytes, Error> {
+    pub(crate) fn dir_block(
+        &self,
+        dir: &Inode,
+        block: u64,
+    ) -> Result<crate::Bytes<'_, S::Bytes>, Error> {
         if block >= dir.size.div_ceil(self.sb.block_size as u64) {
             return Err(Error::Corrupt("directory block"));
         }
@@ -327,7 +331,7 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// The entry region of leaf block `block`, its checksum verified: the
     /// whole block, or all but its tail with `metadata_csum`.
-    fn leaf_entries<'b>(&self, dir: &Inode, block: &'b [u8]) -> Result<&'b [u8], Error> {
+    pub(crate) fn leaf_entries<'b>(&self, dir: &Inode, block: &'b [u8]) -> Result<&'b [u8], Error> {
         if self.sb.csum_seed.is_none() {
             return Ok(block);
         }
@@ -348,7 +352,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Whether block `number` of an indexed directory is an index block,
     /// which holds no entries: the root, or a node, whose fake first entry
     /// is free and spans the block.
-    fn is_index_block(&self, dir: &Inode, number: u64, block: &[u8]) -> bool {
+    pub(crate) fn is_index_block(&self, dir: &Inode, number: u64, block: &[u8]) -> bool {
         self.indexed(dir)
             && (number == 0 || (le32(block, 0) == 0 && le16(block, 4) as usize == block.len()))
     }
@@ -356,7 +360,7 @@ impl<S: BlockSource> Filesystem<S> {
     /// Calls `f` with each leaf block's number and verified entries from
     /// block `first` on, skipping holes and index blocks, until it returns
     /// `false`.
-    fn for_each_leaf(
+    pub(crate) fn for_each_leaf(
         &self,
         dir: &Inode,
         first: u64,
@@ -404,7 +408,11 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Checks a `dx_root` and returns its hash kind, depth below the root
     /// and entry count.
-    fn dx_root(&self, dir: &Inode, block: &[u8]) -> Result<(HashKind, usize, usize), Error> {
+    pub(crate) fn dx_root(
+        &self,
+        dir: &Inode,
+        block: &[u8],
+    ) -> Result<(HashKind, usize, usize), Error> {
         let bs = block.len();
         let info = &block[24..ROOT_ENTRIES_AT];
         if le16(block, 4) as usize != entry_len(1)
@@ -430,7 +438,11 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// Checks the `dx_node` at directory block `number` and returns it with
     /// its entry count.
-    fn dx_node(&self, dir: &Inode, number: u64) -> Result<(S::Bytes, usize), Error> {
+    pub(crate) fn dx_node(
+        &self,
+        dir: &Inode,
+        number: u64,
+    ) -> Result<(crate::Bytes<'_, S::Bytes>, usize), Error> {
         let block = self.dir_block(dir, number)?;
         if !self.is_index_block(dir, number, &block) || number == 0 {
             return Err(Error::Corrupt("htree node"));
@@ -496,7 +508,12 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Moves `path` to the next leaf when that leaf continues `hash`.
-    fn dx_next(&self, dir: &Inode, path: &mut [Level], hash: u32) -> Result<Option<u64>, Error> {
+    pub(crate) fn dx_next(
+        &self,
+        dir: &Inode,
+        path: &mut [Level],
+        hash: u32,
+    ) -> Result<Option<u64>, Error> {
         let Some(level) = path.iter().rposition(|level| level.at + 1 < level.count) else {
             return Ok(None);
         };

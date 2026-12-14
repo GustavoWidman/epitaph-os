@@ -7,9 +7,21 @@
 //! is checked before it is used, so a hostile image yields an [`Error`],
 //! never a panic, an overflow, an unbounded allocation or an endless loop.
 //!
-//! The reader keeps no cache and no mutable state: a call costs the
-//! [`BlockSource`] reads it makes, and a `Filesystem` is `Sync` when its
-//! source is. The `craft` feature adds [`craft`], a writer of test images.
+//! The reader keeps no cache: a call costs the [`BlockSource`] reads it
+//! makes, and a `Filesystem` is `Sync` when its source is.
+//!
+//! Over a [`BlockDevice`], [`Filesystem::mount`] opens the filesystem to
+//! write it: it replays a journal that needs recovery, then takes changes
+//! (`create`, `unlink`, `rename`, `truncate`, block allocation for file
+//! data...) as `&mut self` calls. Each call changes metadata blocks in a
+//! running transaction held in memory, which every read sees first, so the
+//! filesystem reads as it will be once the transaction is on disk.
+//! [`Filesystem::commit`] writes the transaction to the jbd2 journal,
+//! then to its places; a crash at any point leaves either all of it or
+//! none after replay. File data never goes through the journal: the caller
+//! writes it to the blocks [`Filesystem::allocate`] hands out before it
+//! commits, which is the journal's ordered mode. The `craft` feature adds
+//! [`craft`], a writer of test images.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -22,7 +34,9 @@ mod data;
 mod dir;
 mod hash;
 mod inode;
+mod journal;
 mod superblock;
+mod write;
 mod xattr;
 
 use core::fmt;
@@ -30,6 +44,7 @@ use core::fmt;
 pub use data::Mapping;
 pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Time};
+pub use write::{Attr, NewNode, NodeKind, Rename, Run, XattrSet};
 pub use xattr::Xattr;
 
 use superblock::Superblock;
@@ -48,6 +63,21 @@ pub enum Error {
     NotDir,
     /// A name longer than 255 bytes.
     NameTooLong,
+    /// No free blocks or inodes are left.
+    NoSpace,
+    /// The name or attribute exists already.
+    Exists,
+    /// The name or attribute does not exist.
+    NotFound,
+    /// A directory to remove or replace holds entries.
+    NotEmpty,
+    IsDir,
+    /// An inode or directory would pass the link count limit.
+    TooManyLinks,
+    /// An offset or size past what the inode can address.
+    FileTooBig,
+    /// An argument the call does not take.
+    Invalid,
 }
 
 impl fmt::Display for Error {
@@ -59,6 +89,14 @@ impl fmt::Display for Error {
             Self::Unsupported(feature) => write!(f, "ext4: unsupported feature {feature}"),
             Self::NotDir => f.write_str("ext4: not a directory"),
             Self::NameTooLong => f.write_str("ext4: name too long"),
+            Self::NoSpace => f.write_str("ext4: no space left"),
+            Self::Exists => f.write_str("ext4: exists"),
+            Self::NotFound => f.write_str("ext4: not found"),
+            Self::NotEmpty => f.write_str("ext4: directory not empty"),
+            Self::IsDir => f.write_str("ext4: is a directory"),
+            Self::TooManyLinks => f.write_str("ext4: too many links"),
+            Self::FileTooBig => f.write_str("ext4: file too big"),
+            Self::Invalid => f.write_str("ext4: invalid argument"),
         }
     }
 }
@@ -72,6 +110,23 @@ pub trait BlockSource {
     /// `len` bytes at byte `offset` of the filesystem. Both are multiples
     /// of 1024 and the range never crosses a 4096-byte boundary.
     fn read(&self, offset: u64, len: usize) -> Result<Self::Bytes, Error>;
+}
+
+/// A source the filesystem can also write: metadata through the journal
+/// and to its places, and the journal itself.
+pub trait BlockDevice: BlockSource {
+    /// Writes each `(offset, bytes)`, whole filesystem blocks at a byte
+    /// offset, and returns once the device holds them all. Later reads of
+    /// the source return the new bytes. Nothing is durable before `flush`.
+    fn write(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error>;
+
+    /// Returns once every write that returned is durable.
+    fn flush(&self) -> Result<(), Error>;
+
+    /// Tells the device that blocks `start..start + len` hold nothing worth
+    /// keeping. Freed blocks are discarded after the transaction that freed
+    /// them commits; a device without discard ignores it.
+    fn discard(&self, _start: u64, _len: u64) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +188,6 @@ impl FileType {
         })
     }
 
-    #[cfg(feature = "craft")]
     pub(crate) const fn dirent_code(self) -> u8 {
         match self {
             Self::Regular => 1,
@@ -165,13 +219,36 @@ pub struct Stats {
     pub label: [u8; 16],
 }
 
-/// An open ext4 filesystem. Every method reads through the source; none
-/// caches or mutates anything.
+/// An open ext4 filesystem. Every read goes through the running
+/// transaction, then the source; only the `&mut self` calls of a mounted
+/// filesystem change anything.
 pub struct Filesystem<S: BlockSource> {
     source: S,
     sb: Superblock,
     free_blocks: u64,
     free_inodes: u32,
+    /// What a mounted filesystem keeps to write; `None` for [`open`].
+    ///
+    /// [`open`]: Filesystem::open
+    state: Option<write::State>,
+}
+
+/// Bytes the reader holds: from the source, or from a block the running
+/// transaction changed.
+pub(crate) enum Bytes<'a, B> {
+    Source(B),
+    Txn(&'a [u8]),
+}
+
+impl<B: core::ops::Deref<Target = [u8]>> core::ops::Deref for Bytes<'_, B> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Source(bytes) => bytes,
+            Self::Txn(bytes) => bytes,
+        }
+    }
 }
 
 impl<S: BlockSource> Filesystem<S> {
@@ -194,6 +271,7 @@ impl<S: BlockSource> Filesystem<S> {
             sb,
             free_blocks: 0,
             free_inodes: 0,
+            state: None,
         };
         for group in 0..fs.sb.groups {
             let group = fs.group(group)?;
@@ -242,6 +320,11 @@ impl<S: BlockSource> Filesystem<S> {
     /// Inode `ino`, with its checksum verified. An inode that is not in use
     /// is `Corrupt("unused inode")`: only a corrupt directory names one.
     pub fn inode(&self, ino: u32) -> Result<Inode, Error> {
+        self.read_inode(ino, false)
+    }
+
+    /// Inode `ino`; with `unlinked`, also one without links.
+    pub(crate) fn read_inode(&self, ino: u32, unlinked: bool) -> Result<Inode, Error> {
         let sb = &self.sb;
         if ino == 0 || ino > sb.inodes_count {
             return Err(Error::Corrupt("inode number"));
@@ -257,16 +340,30 @@ impl<S: BlockSource> Filesystem<S> {
         let base = offset & !(chunk as u64 - 1);
         let bytes = self.read_bytes(base, chunk as usize)?;
         let start = (offset - base) as usize;
-        inode::parse(sb, ino, &bytes[start..start + sb.inode_size as usize])
+        inode::parse(
+            sb,
+            ino,
+            &bytes[start..start + sb.inode_size as usize],
+            unlinked,
+        )
     }
 
-    /// `len` bytes at byte `offset`, as the source contract allows.
-    fn read_bytes(&self, offset: u64, len: usize) -> Result<S::Bytes, Error> {
-        read_exact(&self.source, offset, len)
+    /// `len` bytes at byte `offset`, as the source contract allows, which
+    /// keeps them inside one filesystem block: from the running
+    /// transaction if it changed that block.
+    fn read_bytes(&self, offset: u64, len: usize) -> Result<Bytes<'_, S::Bytes>, Error> {
+        if let Some(state) = &self.state {
+            let block = offset >> self.sb.block_shift;
+            if let Some(bytes) = state.txn.get(block) {
+                let start = (offset - (block << self.sb.block_shift)) as usize;
+                return Ok(Bytes::Txn(&bytes[start..start + len]));
+            }
+        }
+        read_exact(&self.source, offset, len).map(Bytes::Source)
     }
 
     /// Filesystem block `block`.
-    fn read_block(&self, block: u64) -> Result<S::Bytes, Error> {
+    fn read_block(&self, block: u64) -> Result<Bytes<'_, S::Bytes>, Error> {
         if block >= self.sb.blocks_count {
             return Err(Error::Corrupt("block number"));
         }
@@ -274,7 +371,11 @@ impl<S: BlockSource> Filesystem<S> {
     }
 }
 
-fn read_exact<S: BlockSource>(source: &S, offset: u64, len: usize) -> Result<S::Bytes, Error> {
+pub(crate) fn read_exact<S: BlockSource>(
+    source: &S,
+    offset: u64,
+    len: usize,
+) -> Result<S::Bytes, Error> {
     let bytes = source.read(offset, len)?;
     if bytes.len() != len {
         return Err(Error::Io);
@@ -290,4 +391,12 @@ pub(crate) fn le16(bytes: &[u8], at: usize) -> u16 {
 /// The little-endian `u32` at `at`; callers check the bounds.
 pub(crate) fn le32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+pub(crate) fn set16(bytes: &mut [u8], at: usize, value: u16) {
+    bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+pub(crate) fn set32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }

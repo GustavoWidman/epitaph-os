@@ -1,0 +1,893 @@
+//! The changes a mounted filesystem takes. Each one leaves the transaction
+//! consistent, so a commit between any two of them is safe.
+
+use alloc::vec::Vec;
+
+use super::extent::Extent;
+use super::{Attr, NewNode, NodeKind, Rename, Run, XattrSet};
+use crate::inode::{Inode, BLOCK_LEN, EXTENTS_FL, INLINE_DATA_FL};
+use crate::xattr::{inline_tail, INDEX_SYSTEM, INLINE_DATA_NAME};
+use crate::{le32, set32, BlockSource, Error, FileType, Filesystem, Time};
+
+/// The most links an inode takes; a directory with `dir_nlink` counts as
+/// 1 past it.
+const LINK_MAX: u16 = 65_000;
+const RO_COMPAT_DIR_NLINK: u32 = 0x20;
+/// Logical blocks are 32-bit.
+const LOGICAL_LIMIT: u64 = 1 << 32;
+
+impl<S: BlockSource> Filesystem<S> {
+    /// An inode to change: in use, links or not.
+    fn load(&self, ino: u32) -> Result<Inode, Error> {
+        self.read_inode(ino, true)
+    }
+
+    fn directory(&self, ino: u32) -> Result<Inode, Error> {
+        let dir = self.read_inode(ino, false)?;
+        if dir.file_type() != FileType::Directory {
+            return Err(Error::NotDir);
+        }
+        Ok(dir)
+    }
+
+    fn check_name(name: &[u8]) -> Result<(), Error> {
+        if name.len() > crate::dir::NAME_MAX {
+            return Err(Error::NameTooLong);
+        }
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Counts one more link to directory `dir`: past the limit a directory
+    /// with `dir_nlink` stays at 1, which means "many".
+    fn add_dir_link(&self, dir: &mut Inode) -> Result<(), Error> {
+        if dir.links == 1 && self.sb.ro_compat & RO_COMPAT_DIR_NLINK != 0 {
+            return Ok(());
+        }
+        if dir.links >= LINK_MAX - 1 {
+            if self.sb.ro_compat & RO_COMPAT_DIR_NLINK == 0 {
+                return Err(Error::TooManyLinks);
+            }
+            dir.links = 1;
+            return Ok(());
+        }
+        dir.links += 1;
+        Ok(())
+    }
+
+    fn drop_dir_link(dir: &mut Inode) {
+        if dir.links > 2 {
+            dir.links -= 1;
+        }
+    }
+
+    /// Creates `node` as entry `name` of directory `dir` and returns it.
+    pub fn create(
+        &mut self,
+        dir: u32,
+        name: &[u8],
+        node: NewNode<'_>,
+        now: Time,
+    ) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        Self::check_name(name)?;
+        let mut parent = self.directory(dir)?;
+        if self.lookup(&parent, name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        let file_type = match node.kind {
+            NodeKind::Regular => FileType::Regular,
+            NodeKind::Directory => FileType::Directory,
+            NodeKind::Symlink(_) => FileType::Symlink,
+            NodeKind::CharDevice(..) => FileType::CharDevice,
+            NodeKind::BlockDevice(..) => FileType::BlockDevice,
+            NodeKind::Fifo => FileType::Fifo,
+            NodeKind::Socket => FileType::Socket,
+        };
+        let is_dir = file_type == FileType::Directory;
+        if is_dir {
+            self.add_dir_link(&mut parent)?;
+        }
+        let ino = self.alloc_inode(dir, is_dir)?;
+        let mut inode = self.fresh_inode(ino, file_type, node.perm, node.uid, node.gid, now)?;
+        inode.links = 1;
+        match node.kind {
+            NodeKind::Directory => {
+                inode.links = 2;
+                self.dir_init(&mut inode, dir)?;
+            }
+            NodeKind::Symlink(target) => self.set_symlink(&mut inode, target)?,
+            NodeKind::CharDevice(major, minor) | NodeKind::BlockDevice(major, minor) => {
+                encode_dev(&mut inode.block, major, minor);
+                inode.rdev = (major, minor);
+            }
+            _ => {}
+        }
+        self.write_inode(&inode)?;
+        let kind = self.dirent_type(file_type);
+        self.dir_add(&mut parent, name, ino, kind)?;
+        parent.mtime = now;
+        parent.ctime = now;
+        self.write_inode(&parent)?;
+        Ok(inode)
+    }
+
+    /// Stores a symlink's target: in `i_block` when it fits, else in a
+    /// block of its own.
+    fn set_symlink(&mut self, inode: &mut Inode, target: &[u8]) -> Result<(), Error> {
+        let bs = self.sb.block_size as usize;
+        if target.is_empty() || target.len() >= bs {
+            return Err(Error::NameTooLong);
+        }
+        inode.size = target.len() as u64;
+        if target.len() < BLOCK_LEN {
+            inode.flags &= !EXTENTS_FL;
+            inode.block = [0; BLOCK_LEN];
+            inode.block[..target.len()].copy_from_slice(target);
+            return Ok(());
+        }
+        inode.flags |= EXTENTS_FL;
+        inode.block = super::inode::empty_extent_root();
+        let goal = self.inode_goal(inode.ino);
+        let (physical, _) = self.alloc_blocks(goal, 1)?;
+        inode.blocks += self.sectors_per_block();
+        self.insert_extent(
+            inode,
+            Extent {
+                logical: 0,
+                len: 1,
+                physical,
+                unwritten: false,
+            },
+        )?;
+        self.block_new(physical)?[..target.len()].copy_from_slice(target);
+        Ok(())
+    }
+
+    /// Adds entry `name` of directory `dir` for inode `ino`, which is not
+    /// a directory.
+    pub fn link(&mut self, dir: u32, name: &[u8], ino: u32, now: Time) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        Self::check_name(name)?;
+        let mut parent = self.directory(dir)?;
+        let mut inode = self.read_inode(ino, false)?;
+        if inode.file_type() == FileType::Directory {
+            return Err(Error::IsDir);
+        }
+        if inode.links >= LINK_MAX {
+            return Err(Error::TooManyLinks);
+        }
+        if self.lookup(&parent, name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        let kind = self.dirent_type(inode.file_type());
+        self.dir_add(&mut parent, name, ino, kind)?;
+        parent.mtime = now;
+        parent.ctime = now;
+        self.write_inode(&parent)?;
+        inode.links += 1;
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    /// Removes entry `name`, not a directory, from `dir` and returns the
+    /// inode it named with one link fewer. At no links the caller frees it
+    /// with [`Filesystem::release`] once nothing uses it, after putting it
+    /// on the orphan list with [`Filesystem::orphan`] if that may take a
+    /// commit.
+    pub fn unlink(&mut self, dir: u32, name: &[u8], now: Time) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut parent = self.directory(dir)?;
+        let entry = self.lookup(&parent, name)?.ok_or(Error::NotFound)?;
+        let mut inode = self.read_inode(entry.ino, false)?;
+        if inode.file_type() == FileType::Directory {
+            return Err(Error::IsDir);
+        }
+        self.dir_remove(&mut parent, name)?;
+        parent.mtime = now;
+        parent.ctime = now;
+        self.write_inode(&parent)?;
+        inode.links -= 1;
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    /// Removes the empty directory `name` from `dir` and returns it, with
+    /// no links left; the caller frees it as after `unlink`.
+    pub fn rmdir(&mut self, dir: u32, name: &[u8], now: Time) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut parent = self.directory(dir)?;
+        let entry = self.lookup(&parent, name)?.ok_or(Error::NotFound)?;
+        let mut child = self.read_inode(entry.ino, false)?;
+        if child.file_type() != FileType::Directory {
+            return Err(Error::NotDir);
+        }
+        if !self.dir_is_empty(&child)? {
+            return Err(Error::NotEmpty);
+        }
+        self.dir_remove(&mut parent, name)?;
+        Self::drop_dir_link(&mut parent);
+        parent.mtime = now;
+        parent.ctime = now;
+        self.write_inode(&parent)?;
+        child.links = 0;
+        child.ctime = now;
+        self.write_inode(&child)?;
+        Ok(child)
+    }
+
+    /// Renames entry `old_name` of `old_dir` to `new_name` of `new_dir`.
+    /// Returns the inode a replace took the name from, with its links
+    /// lowered, for the caller to free as after `unlink` when it has none.
+    /// The caller has ruled out moving a directory into itself.
+    pub fn rename(
+        &mut self,
+        old_dir: u32,
+        old_name: &[u8],
+        new_dir: u32,
+        new_name: &[u8],
+        mode: Rename,
+        now: Time,
+    ) -> Result<Option<Inode>, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        Self::check_name(new_name)?;
+        let same = old_dir == new_dir;
+        let mut from = self.directory(old_dir)?;
+        let mut to = if same {
+            from.clone()
+        } else {
+            self.directory(new_dir)?
+        };
+        let source = self.lookup(&from, old_name)?.ok_or(Error::NotFound)?;
+        let target = self.lookup(&to, new_name)?;
+        let mut moved = self.read_inode(source.ino, false)?;
+        let moved_dir = moved.file_type() == FileType::Directory;
+        if let Some(target) = target {
+            if target.ino == source.ino {
+                return match mode {
+                    Rename::NoReplace => Err(Error::Exists),
+                    _ => Ok(None),
+                };
+            }
+        }
+        match (mode, target) {
+            (Rename::NoReplace, Some(_)) => return Err(Error::Exists),
+            (Rename::Exchange, None) => return Err(Error::NotFound),
+            _ => {}
+        }
+        let moved_kind = self.dirent_type(moved.file_type());
+
+        if mode == Rename::Exchange {
+            let target = target.expect("checked");
+            let mut other = self.read_inode(target.ino, false)?;
+            let other_dir = other.file_type() == FileType::Directory;
+            let other_kind = self.dirent_type(other.file_type());
+            if same {
+                self.dir_retarget(&mut from, old_name, other.ino, other_kind)?;
+                self.dir_retarget(&mut from, new_name, moved.ino, moved_kind)?;
+            } else {
+                self.dir_retarget(&mut from, old_name, other.ino, other_kind)?;
+                self.dir_retarget(&mut to, new_name, moved.ino, moved_kind)?;
+                if moved_dir {
+                    self.dir_set_parent(&mut moved, new_dir)?;
+                }
+                if other_dir {
+                    self.dir_set_parent(&mut other, old_dir)?;
+                }
+                match (moved_dir, other_dir) {
+                    (true, false) => {
+                        Self::drop_dir_link(&mut from);
+                        self.add_dir_link(&mut to)?;
+                    }
+                    (false, true) => {
+                        Self::drop_dir_link(&mut to);
+                        self.add_dir_link(&mut from)?;
+                    }
+                    _ => {}
+                }
+            }
+            other.ctime = now;
+            self.write_inode(&other)?;
+            moved.ctime = now;
+            self.write_inode(&moved)?;
+            from.mtime = now;
+            from.ctime = now;
+            self.write_inode(&from)?;
+            if !same {
+                to.mtime = now;
+                to.ctime = now;
+                self.write_inode(&to)?;
+            }
+            return Ok(None);
+        }
+
+        let mut replaced = None;
+        if let Some(target) = target {
+            let mut victim = self.read_inode(target.ino, false)?;
+            let victim_dir = victim.file_type() == FileType::Directory;
+            match (moved_dir, victim_dir) {
+                (true, false) => return Err(Error::NotDir),
+                (false, true) => return Err(Error::IsDir),
+                (true, true) if !self.dir_is_empty(&victim)? => return Err(Error::NotEmpty),
+                _ => {}
+            }
+            if same {
+                self.dir_retarget(&mut from, new_name, moved.ino, moved_kind)?;
+            } else {
+                self.dir_retarget(&mut to, new_name, moved.ino, moved_kind)?;
+            }
+            if victim_dir {
+                victim.links = 0;
+                // The victim's `..` no longer counts toward its parent.
+                if same {
+                    Self::drop_dir_link(&mut from);
+                } else {
+                    Self::drop_dir_link(&mut to);
+                }
+            } else {
+                victim.links -= 1;
+            }
+            victim.ctime = now;
+            self.write_inode(&victim)?;
+            replaced = Some(victim);
+        } else if same {
+            self.dir_add(&mut from, new_name, moved.ino, moved_kind)?;
+        } else {
+            self.dir_add(&mut to, new_name, moved.ino, moved_kind)?;
+        }
+        self.dir_remove(&mut from, old_name)?;
+        if moved_dir && !same {
+            self.dir_set_parent(&mut moved, new_dir)?;
+            Self::drop_dir_link(&mut from);
+            self.add_dir_link(&mut to)?;
+        }
+        moved.ctime = now;
+        self.write_inode(&moved)?;
+        from.mtime = now;
+        from.ctime = now;
+        self.write_inode(&from)?;
+        if !same {
+            to.mtime = now;
+            to.ctime = now;
+            self.write_inode(&to)?;
+        }
+        Ok(replaced)
+    }
+
+    /// Changes `ino`'s permissions, owner or times, and sets its `ctime`.
+    pub fn set_attr(&mut self, ino: u32, attr: Attr, now: Time) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        if let Some(perm) = attr.perm {
+            inode.mode = (inode.mode & 0o170000) | (perm & 0o7777);
+        }
+        if let Some(uid) = attr.uid {
+            inode.uid = uid;
+        }
+        if let Some(gid) = attr.gid {
+            inode.gid = gid;
+        }
+        if let Some(atime) = attr.atime {
+            inode.atime = atime;
+        }
+        if let Some(mtime) = attr.mtime {
+            inode.mtime = mtime;
+        }
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    /// Sets `ino`'s size to `size`, as on disk: a shrink frees the blocks
+    /// past the new end, a growth leaves a hole. Sets `mtime` and `ctime`.
+    /// The caller zeroes the rest of the last block in the file's data.
+    pub fn truncate(&mut self, ino: u32, size: u64, now: Time) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        self.truncate_inode(&mut inode, size)?;
+        inode.mtime = now;
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    fn truncate_inode(&mut self, inode: &mut Inode, size: u64) -> Result<(), Error> {
+        let bs = self.sb.block_size as u64;
+        if size.div_ceil(bs) > LOGICAL_LIMIT {
+            return Err(Error::FileTooBig);
+        }
+        if inode.is_inline() {
+            let capacity = (BLOCK_LEN + inline_tail(inode)?.len()) as u64;
+            if size > capacity {
+                return Err(Error::FileTooBig);
+            }
+            let mut data = alloc::vec![0u8; capacity as usize];
+            self.read_inline(inode, 0, &mut data)?;
+            data[size.min(inode.size) as usize..].fill(0);
+            data.truncate(size as usize);
+            inode.size = size;
+            return self.put_inline(inode, &data);
+        }
+        if size < inode.size && self.has_data_blocks(inode) {
+            let first = size.div_ceil(bs);
+            if inode.has_extents() {
+                self.remove_extents(inode, first, LOGICAL_LIMIT)?;
+            } else if first == 0 {
+                self.free_block_map(inode)?;
+            } else {
+                return Err(Error::Unsupported("block map truncate"));
+            }
+        }
+        inode.size = size;
+        Ok(())
+    }
+
+    /// Whether `inode` maps data blocks: not a fast symlink, a device or
+    /// inline data.
+    fn has_data_blocks(&self, inode: &Inode) -> bool {
+        matches!(
+            inode.file_type(),
+            FileType::Regular | FileType::Directory | FileType::Symlink
+        ) && !inode.is_inline()
+            && (inode.has_extents() || inode.file_type() != FileType::Symlink || inode.blocks > 0)
+            && !(inode.file_type() == FileType::Symlink
+                && !inode.has_extents()
+                && inode.size < BLOCK_LEN as u64)
+    }
+
+    /// Frees every block of a file mapped by a block map, the indirect
+    /// blocks included.
+    fn free_block_map(&mut self, inode: &mut Inode) -> Result<(), Error> {
+        let mut blocks = Vec::new();
+        for i in 0..15 {
+            let pointer = le32(&inode.block, 4 * i) as u64;
+            if pointer != 0 {
+                let depth = i.saturating_sub(11);
+                self.collect_map(pointer, depth, &mut blocks)?;
+            }
+        }
+        for block in blocks {
+            self.free_blocks(block, 1)?;
+        }
+        inode.block = [0; BLOCK_LEN];
+        inode.blocks = 0;
+        Ok(())
+    }
+
+    fn collect_map(&self, pointer: u64, depth: usize, out: &mut Vec<u64>) -> Result<(), Error> {
+        if pointer <= self.sb.first_data_block as u64 || pointer >= self.sb.blocks_count {
+            return Err(Error::Corrupt("block location"));
+        }
+        if out.len() as u64 > self.sb.blocks_count {
+            return Err(Error::Corrupt("block map loop"));
+        }
+        out.push(pointer);
+        if depth == 0 {
+            return Ok(());
+        }
+        let node = self.read_block(pointer)?.to_vec();
+        for i in 0..node.len() / 4 {
+            let child = le32(&node, 4 * i) as u64;
+            if child != 0 {
+                self.collect_map(child, depth - 1, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes `data` as `inode`'s inline data: `i_block`, then
+    /// `system.data`.
+    fn put_inline(&mut self, inode: &mut Inode, data: &[u8]) -> Result<(), Error> {
+        let head = data.len().min(BLOCK_LEN);
+        inode.block = [0; BLOCK_LEN];
+        inode.block[..head].copy_from_slice(&data[..head]);
+        let mut attrs = self.ibody_attrs(inode)?;
+        let tail = &data[head..];
+        match attrs
+            .iter_mut()
+            .find(|a| a.index == INDEX_SYSTEM && a.name == INLINE_DATA_NAME)
+        {
+            Some(attr) => attr.value = tail.to_vec(),
+            None => attrs.insert(
+                0,
+                super::xattr::Stored {
+                    index: INDEX_SYSTEM,
+                    name: INLINE_DATA_NAME.to_vec(),
+                    value: tail.to_vec(),
+                },
+            ),
+        }
+        self.put_ibody(inode, &attrs)
+    }
+
+    /// Moves the inline data of regular file `ino` out of the inode, into
+    /// a block of its own, and returns that block and the bytes the caller
+    /// must write there before the next commit. `None` if the file has no
+    /// inline data.
+    pub fn uninline(&mut self, ino: u32, now: Time) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        if !inode.is_inline() {
+            return Ok(None);
+        }
+        let mut data = alloc::vec![0u8; inode.size as usize];
+        self.read_inline(&inode, 0, &mut data)?;
+        self.drop_inline_data(&mut inode)?;
+        inode.flags = (inode.flags & !INLINE_DATA_FL) | EXTENTS_FL;
+        inode.block = super::inode::empty_extent_root();
+        if data.is_empty() {
+            self.write_inode(&inode)?;
+            return Ok(None);
+        }
+        let goal = self.inode_goal(ino);
+        let (physical, _) = self.alloc_blocks(goal, 1)?;
+        inode.blocks += self.sectors_per_block();
+        self.insert_extent(
+            &mut inode,
+            Extent {
+                logical: 0,
+                len: 1,
+                physical,
+                unwritten: false,
+            },
+        )?;
+        self.write_inode(&inode)?;
+        data.resize(self.sb.block_size as usize, 0);
+        Ok(Some((physical, data)))
+    }
+
+    /// Makes logical blocks `first..first + count` of regular file `ino`
+    /// ready to take data: maps the holes to newly allocated blocks, kept
+    /// together near the blocks before them, and marks unwritten blocks
+    /// written. Raises the size on disk to `size` if it is less. Returns
+    /// where the blocks are; the caller writes their data before the next
+    /// commit.
+    pub fn allocate(
+        &mut self,
+        ino: u32,
+        first: u64,
+        count: u64,
+        size: u64,
+    ) -> Result<Vec<Run>, Error> {
+        self.state()?;
+        let mut inode = self.read_inode(ino, true)?;
+        if inode.file_type() != FileType::Regular || inode.is_inline() {
+            return Err(Error::Invalid);
+        }
+        if !inode.has_extents() {
+            return Err(Error::Unsupported("block map writes"));
+        }
+        let end = first
+            .checked_add(count)
+            .filter(|&end| end <= LOGICAL_LIMIT)
+            .ok_or(Error::FileTooBig)?;
+        let (extents, _) = self.load_extents(&inode)?;
+        let mut runs = Vec::new();
+        let mut block = first;
+        let mut to_write = Vec::new();
+        while block < end {
+            let at = extents.partition_point(|e| e.end() <= block);
+            match extents.get(at) {
+                Some(e) if e.logical <= block => {
+                    let len = e.end().min(end) - block;
+                    if e.unwritten {
+                        to_write.push((block, block + len));
+                    }
+                    runs.push(Run {
+                        logical: block,
+                        physical: e.physical + (block - e.logical),
+                        len,
+                    });
+                    block += len;
+                }
+                next => {
+                    let hole_end = next.map_or(end, |e| e.logical.min(end));
+                    let goal = match at.checked_sub(1).and_then(|i| extents.get(i)) {
+                        Some(before) => before.physical + before.len + (block - before.end()),
+                        None => runs
+                            .last()
+                            .map_or(self.inode_goal(ino), |r: &Run| r.physical + r.len),
+                    };
+                    let goal = goal.min(self.sb.blocks_count - 1);
+                    let mut at_block = block;
+                    let mut goal = goal;
+                    while at_block < hole_end {
+                        let (physical, len) = self.alloc_blocks(goal, hole_end - at_block)?;
+                        inode.blocks += len * self.sectors_per_block();
+                        self.insert_extent(
+                            &mut inode,
+                            Extent {
+                                logical: at_block,
+                                len,
+                                physical,
+                                unwritten: false,
+                            },
+                        )?;
+                        runs.push(Run {
+                            logical: at_block,
+                            physical,
+                            len,
+                        });
+                        at_block += len;
+                        goal = physical + len;
+                    }
+                    block = hole_end;
+                }
+            }
+        }
+        for (start, stop) in to_write {
+            self.mark_written(&mut inode, start, stop)?;
+        }
+        if size > inode.size {
+            inode.size = size;
+        }
+        self.write_inode(&inode)?;
+        Ok(runs)
+    }
+
+    /// Allocates unwritten blocks for the holes of regular file `ino` in
+    /// bytes `offset..offset + len`, which read as zeros until written.
+    /// Without `keep_size` the size grows to cover the range.
+    pub fn fallocate(
+        &mut self,
+        ino: u32,
+        offset: u64,
+        len: u64,
+        keep_size: bool,
+        now: Time,
+    ) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        if inode.file_type() != FileType::Regular {
+            return Err(Error::Invalid);
+        }
+        if inode.is_inline() {
+            return Err(Error::Invalid);
+        }
+        let end_byte = offset.checked_add(len).ok_or(Error::FileTooBig)?;
+        let bs = self.sb.block_size as u64;
+        let first = offset / bs;
+        let end = end_byte.div_ceil(bs);
+        if end > LOGICAL_LIMIT {
+            return Err(Error::FileTooBig);
+        }
+        let (extents, _) = self.load_extents(&inode)?;
+        let mut holes = Vec::new();
+        let mut block = first;
+        for e in extents
+            .iter()
+            .filter(|e| e.end() > first && e.logical < end)
+        {
+            if e.logical > block {
+                holes.push((block, e.logical));
+            }
+            block = block.max(e.end());
+        }
+        if block < end {
+            holes.push((block, end));
+        }
+        let wanted: u64 = holes.iter().map(|(a, b)| b - a).sum();
+        if wanted > self.free_blocks {
+            return Err(Error::NoSpace);
+        }
+        for (start, stop) in holes {
+            let mut at = start;
+            let mut goal = self.goal_before(&inode, start)?;
+            while at < stop {
+                let (physical, got) = self.alloc_blocks(goal, stop - at)?;
+                inode.blocks += got * self.sectors_per_block();
+                self.insert_extent(
+                    &mut inode,
+                    Extent {
+                        logical: at,
+                        len: got,
+                        physical,
+                        unwritten: true,
+                    },
+                )?;
+                at += got;
+                goal = physical + got;
+            }
+        }
+        if !keep_size && end_byte > inode.size {
+            inode.size = end_byte;
+        }
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    /// Where data for logical block `block` of `inode` should go: after
+    /// the blocks mapped before it, or the start of its group.
+    fn goal_before(&self, inode: &Inode, block: u64) -> Result<u64, Error> {
+        let (extents, _) = self.load_extents(inode)?;
+        let at = extents.partition_point(|e| e.logical < block);
+        Ok(match at.checked_sub(1).and_then(|i| extents.get(i)) {
+            Some(e) => {
+                (e.physical + e.len + (block - e.end().min(block))).min(self.sb.blocks_count - 1)
+            }
+            None => self.inode_goal(inode.ino),
+        })
+    }
+
+    /// Frees the blocks wholly inside bytes `offset..offset + len` of
+    /// regular file `ino`, leaving a hole; the size stays. The caller
+    /// zeroes the partial blocks at the edges in the file's data.
+    pub fn punch(&mut self, ino: u32, offset: u64, len: u64, now: Time) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        if inode.file_type() != FileType::Regular || inode.is_inline() {
+            return Err(Error::Invalid);
+        }
+        let bs = self.sb.block_size as u64;
+        let first = offset.div_ceil(bs);
+        let end = (offset.saturating_add(len) / bs).min(LOGICAL_LIMIT);
+        if first < end && inode.has_extents() {
+            self.remove_extents(&mut inode, first, end)?;
+        }
+        inode.mtime = now;
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    /// Sets attribute `name` of `ino` to `value`.
+    pub fn set_xattr(
+        &mut self,
+        ino: u32,
+        name: &[u8],
+        value: &[u8],
+        how: XattrSet,
+        now: Time,
+    ) -> Result<(), Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        self.change_xattr(&mut inode, name, Some(value), how)?;
+        inode.ctime = now;
+        self.write_inode(&inode)
+    }
+
+    /// Removes attribute `name` of `ino`; `NotFound` if it has none.
+    pub fn remove_xattr(&mut self, ino: u32, name: &[u8], now: Time) -> Result<(), Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        self.change_xattr(&mut inode, name, None, XattrSet::Any)?;
+        inode.ctime = now;
+        self.write_inode(&inode)
+    }
+
+    /// Puts inode `ino`, which has no links but is still in use, on the
+    /// orphan list, so a crash before [`Filesystem::release`] frees it at
+    /// the next mount.
+    pub fn orphan(&mut self, ino: u32) -> Result<(), Error> {
+        let state = self.state()?;
+        if state.orphans.contains(&ino) {
+            return Ok(());
+        }
+        let head = state.orphans.first().copied().unwrap_or(0);
+        let mut inode = self.load(ino)?;
+        inode.dtime = head;
+        self.write_inode(&inode)?;
+        set32(self.sb_mut()?, 0xE8, ino);
+        self.state()?.orphans.insert(0, ino);
+        Ok(())
+    }
+
+    /// Takes `ino` off the orphan list if it is on it.
+    fn unorphan(&mut self, ino: u32) -> Result<(), Error> {
+        let state = self.state()?;
+        let Some(at) = state.orphans.iter().position(|&o| o == ino) else {
+            return Ok(());
+        };
+        let next = state.orphans.get(at + 1).copied().unwrap_or(0);
+        state.orphans.remove(at);
+        if at == 0 {
+            set32(self.sb_mut()?, 0xE8, next);
+        } else {
+            let previous = self.state()?.orphans[at - 1];
+            let mut inode = self.load(previous)?;
+            inode.dtime = next;
+            self.write_inode(&inode)?;
+        }
+        Ok(())
+    }
+
+    /// Frees inode `ino`, which has no links: its blocks, its attribute
+    /// block and the inode itself, and takes it off the orphan list.
+    pub fn release(&mut self, ino: u32, now: Time) -> Result<(), Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        if inode.links != 0 {
+            return Err(Error::Invalid);
+        }
+        self.unorphan(ino)?;
+        self.free_contents(&mut inode)?;
+        inode.dtime = now.sec as u32;
+        inode.size = 0;
+        self.write_inode(&inode)?;
+        self.free_inode(ino, inode.file_type() == FileType::Directory)
+    }
+
+    fn free_contents(&mut self, inode: &mut Inode) -> Result<(), Error> {
+        if self.has_data_blocks(inode) {
+            if inode.has_extents() {
+                self.remove_extents(inode, 0, LOGICAL_LIMIT)?;
+            } else {
+                self.free_block_map(inode)?;
+            }
+        }
+        self.release_xattr_block(inode)?;
+        Ok(())
+    }
+
+    /// The orphan list on disk, head first.
+    pub(crate) fn orphan_chain(&self) -> Result<Vec<u32>, Error> {
+        let mut chain = Vec::new();
+        let mut ino = self.sb.last_orphan;
+        while ino != 0 {
+            if ino > self.sb.inodes_count
+                || chain.len() as u32 >= self.sb.inodes_count
+                || chain.contains(&ino)
+            {
+                return Err(Error::Corrupt("orphan list"));
+            }
+            chain.push(ino);
+            ino = self.load(ino)?.dtime;
+        }
+        Ok(chain)
+    }
+
+    /// Frees the inodes a crash left on the orphan list, or cuts those
+    /// that still have links to their size, as Linux does at mount.
+    pub(crate) fn release_orphans(&mut self) -> Result<(), Error> {
+        let orphans = self.state()?.orphans.clone();
+        let now = self.state()?.now;
+        for ino in orphans {
+            let inode = self.load(ino)?;
+            if inode.links == 0 {
+                self.release(ino, now)?;
+            } else {
+                let mut inode = inode;
+                let size = inode.size;
+                self.unorphan(ino)?;
+                inode = self.load(ino)?;
+                self.truncate_inode(&mut inode, size)?;
+                inode.dtime = 0;
+                self.write_inode(&inode)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Stores device number `major:minor` in `i_block` as Linux does: the old
+/// 16-bit encoding when both fit a byte, else the new one in word 1.
+fn encode_dev(block: &mut [u8; BLOCK_LEN], major: u32, minor: u32) {
+    *block = [0; BLOCK_LEN];
+    if major < 256 && minor < 256 {
+        set32(block, 0, (major << 8) | minor);
+    } else {
+        set32(
+            block,
+            4,
+            (minor & 0xFF) | (major << 8) | ((minor & !0xFF) << 12),
+        );
+    }
+}

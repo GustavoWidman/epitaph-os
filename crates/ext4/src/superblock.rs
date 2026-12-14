@@ -112,6 +112,16 @@ pub(crate) struct Superblock {
     pub hash_seed: [u32; 4],
     pub unsigned_hash: bool,
     pub needs_recovery: bool,
+    pub compat: u32,
+    pub incompat: u32,
+    pub ro_compat: u32,
+    /// The first inode number a file may have; those below are reserved.
+    pub first_ino: u32,
+    pub reserved_gdt_blocks: u32,
+    pub journal_inum: u32,
+    pub last_orphan: u32,
+    pub def_hash_version: u8,
+    pub want_extra_isize: u16,
 }
 
 impl Superblock {
@@ -274,6 +284,15 @@ impl Superblock {
             hash_seed: core::array::from_fn(|i| le32(b, 0xEC + 4 * i)),
             unsigned_hash: le32(b, 0x160) & 2 != 0,
             needs_recovery,
+            compat,
+            incompat,
+            ro_compat,
+            first_ino: if dynamic { le32(b, 0x54) } else { 11 },
+            reserved_gdt_blocks: le16(b, 0xCE) as u32,
+            journal_inum: le32(b, 0xE0),
+            last_orphan: le32(b, 0xE8),
+            def_hash_version: b[0xFC],
+            want_extra_isize: le16(b, 0x15E),
         })
     }
 
@@ -321,7 +340,7 @@ pub(crate) fn sparse_has_super(group: u64) -> bool {
     group <= 1 || (group % 2 == 1 && [3, 5, 7].into_iter().any(is_power_of))
 }
 
-fn check_features(incompat: u32, ro_compat: u32, options: Options) -> Result<(), Error> {
+pub(crate) fn check_features(incompat: u32, ro_compat: u32, options: Options) -> Result<(), Error> {
     for (bit, name) in INCOMPAT_REFUSED {
         if incompat & bit != 0 {
             return Err(Error::Unsupported(name));
@@ -356,13 +375,18 @@ pub(crate) const BG_INODE_UNINIT: u16 = 0x1;
 /// Offset of `bg_checksum` in a group descriptor.
 pub(crate) const DESC_CHECKSUM_AT: usize = 0x1E;
 
-/// The descriptor fields the reader uses.
-#[derive(Debug)]
+pub(crate) const BG_BLOCK_UNINIT: u16 = 0x2;
+
+/// The descriptor fields the reader and the writer use.
+#[derive(Clone, Debug)]
 pub(crate) struct Group {
+    pub block_bitmap: u64,
+    pub inode_bitmap: u64,
     pub inode_table: u64,
     pub flags: u16,
     pub free_blocks: u32,
     pub free_inodes: u32,
+    pub used_dirs: u32,
     pub itable_unused: u32,
 }
 
@@ -397,16 +421,25 @@ pub(crate) fn desc_checksum(sb: &Superblock, group: u32, desc: &[u8]) -> Option<
     }
 }
 
+impl Superblock {
+    /// The block that holds group `group`'s descriptor and the descriptor's
+    /// byte offset in it.
+    pub(crate) fn desc_location(&self, group: u32) -> Result<(u64, usize), Error> {
+        let per_block = self.block_size / self.desc_size;
+        let block = self.gdt_block(group / per_block);
+        if block >= self.blocks_count {
+            return Err(Error::Corrupt("group descriptor location"));
+        }
+        Ok((block, ((group % per_block) * self.desc_size) as usize))
+    }
+}
+
 impl<S: BlockSource> Filesystem<S> {
     /// Group descriptor `group`, its checksum and table locations checked.
     pub(crate) fn group(&self, group: u32) -> Result<Group, Error> {
         let sb = &self.sb;
-        let per_block = sb.block_size / sb.desc_size;
-        let block = sb.gdt_block(group / per_block);
-        if block >= sb.blocks_count {
-            return Err(Error::Corrupt("group descriptor location"));
-        }
-        let offset = (block << sb.block_shift) + ((group % per_block) * sb.desc_size) as u64;
+        let (block, within) = sb.desc_location(group)?;
+        let offset = (block << sb.block_shift) + within as u64;
         let base = offset & !1023;
         let bytes = self.read_bytes(base, 1024)?;
         let start = (offset - base) as usize;
@@ -425,6 +458,7 @@ impl<S: BlockSource> Filesystem<S> {
         let inode_table = le32(d, 0x08) as u64 | high32(0x28);
         let free_blocks = le16(d, 0x0C) as u32 | high16(0x2C);
         let free_inodes = le16(d, 0x0E) as u32 | high16(0x2E);
+        let used_dirs = le16(d, 0x10) as u32 | high16(0x30);
         let itable_unused = le16(d, 0x1C) as u32 | high16(0x32);
 
         // Without flex_bg a group's tables live inside the group.
@@ -455,10 +489,13 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::Corrupt("group descriptor counts"));
         }
         Ok(Group {
+            block_bitmap,
+            inode_bitmap,
             inode_table,
             flags: le16(d, 0x12),
             free_blocks,
             free_inodes,
+            used_dirs,
             itable_unused,
         })
     }

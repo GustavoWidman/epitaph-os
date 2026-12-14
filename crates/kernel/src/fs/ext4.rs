@@ -90,6 +90,14 @@ fn errno(err: Error) -> Errno {
         Error::Unsupported(_) => Errno::EINVAL,
         Error::NotDir => Errno::ENOTDIR,
         Error::NameTooLong => Errno::ENAMETOOLONG,
+        Error::NoSpace => Errno::ENOSPC,
+        Error::Exists => Errno::EEXIST,
+        Error::NotFound => Errno::ENOENT,
+        Error::NotEmpty => Errno::ENOTEMPTY,
+        Error::IsDir => Errno::EISDIR,
+        Error::TooManyLinks => Errno::EMLINK,
+        Error::FileTooBig => Errno::EFBIG,
+        Error::Invalid => Errno::EINVAL,
     }
 }
 
