@@ -1,0 +1,217 @@
+//! UDP datagrams over 127.0.0.1, then over ::1: boundaries kept for every
+//! size up to the largest, truncation reported by `MSG_TRUNC`, `MSG_PEEK`,
+//! the sender's address, `sendmmsg` and `recvmmsg`, and the port-unreachable
+//! error a connected socket reports.
+
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::time::Duration;
+
+use cases::fail;
+use cases::net::*;
+
+/// From 1 byte to the largest payload of a UDP datagram over IPv4.
+const SIZES: [usize; 4] = [1, 100, 1472, 65507];
+const BATCH: usize = 8;
+
+fn main() {
+    for any in [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+    ] {
+        let a = must(UdpSocket::bind(any), &format!("bind to {any}"));
+        let b = must(UdpSocket::bind(any), &format!("bind to {any}"));
+        // Room for the largest datagrams queued at once.
+        must(set_int(&b, SOL_SOCKET, SO_RCVBUF, 1 << 20), "SO_RCVBUF");
+        boundaries(&a, &b);
+        truncation(&a, &b);
+        peek(&a, &b);
+        batches(&a, &b);
+        refused(any);
+    }
+}
+
+fn addr_of(socket: &UdpSocket) -> SocketAddr {
+    must(socket.local_addr(), "getsockname")
+}
+
+fn boundaries(a: &UdpSocket, b: &UdpSocket) {
+    let to = addr_of(b);
+    for (n, size) in SIZES.into_iter().enumerate() {
+        let sent = must(
+            a.send_to(&pattern(n as u64, size), to),
+            &format!("sendto of {size} bytes to {to}"),
+        );
+        if sent != size {
+            fail(format!("sendto of {size} bytes to {to} sent {sent}"));
+        }
+    }
+    let mut buf = vec![0u8; 1 << 17];
+    for (n, size) in SIZES.into_iter().enumerate() {
+        let (got, from) = must(b.recv_from(&mut buf), "recvfrom");
+        if got != size || buf[..got] != pattern(n as u64, size)[..] {
+            fail(format!(
+                "{to}: datagram {n} of {size} bytes was received as {got} bytes{}",
+                if got == size { " that differ" } else { "" }
+            ));
+        }
+        if from != addr_of(a) {
+            fail(format!(
+                "recvfrom reported the sender {from}, expected {}",
+                addr_of(a)
+            ));
+        }
+    }
+}
+
+/// A datagram longer than the buffer loses its tail and says so.
+fn truncation(a: &UdpSocket, b: &UdpSocket) {
+    let to = addr_of(b);
+    let message = pattern(100, 100);
+    must(a.send_to(&message, to), "sendto");
+    let mut short = [0u8; 10];
+    let mut iov = Iovec {
+        base: short.as_mut_ptr().cast(),
+        len: short.len(),
+    };
+    let mut msg = MsgHdr::new(&mut iov, None);
+    // SAFETY: `msg` points at one iovec over `short`.
+    let got = unsafe { raw::recvmsg(b.as_raw_fd(), &mut msg, 0) };
+    if got != 10 || msg.flags & MSG_TRUNC == 0 || short[..] != message[..10] {
+        fail(format!(
+            "recvmsg of a 100-byte datagram into 10 bytes returned {got} with msg_flags {:#x}, expected 10 with MSG_TRUNC {MSG_TRUNC:#x}",
+            msg.flags
+        ));
+    }
+
+    must(a.send_to(&message, to), "sendto");
+    let got = must(recv(b, &mut short, MSG_TRUNC), "recv with MSG_TRUNC");
+    if got != 100 || short[..] != message[..10] {
+        fail(format!(
+            "recv with MSG_TRUNC of a 100-byte datagram into 10 bytes returned {got}, expected 100"
+        ));
+    }
+}
+
+fn peek(a: &UdpSocket, b: &UdpSocket) {
+    must(a.send_to(b"peek me", addr_of(b)), "sendto");
+    let mut buf = [0u8; 64];
+    for (flags, what) in [(MSG_PEEK, "recv with MSG_PEEK"), (0, "recv after a peek")] {
+        let got = must(recv(b, &mut buf, flags), what);
+        if &buf[..got] != b"peek me" {
+            fail(format!(
+                "{what} read {:?}, expected \"peek me\"",
+                &buf[..got]
+            ));
+        }
+    }
+    must_fail(
+        recv(b, &mut buf, MSG_DONTWAIT),
+        EAGAIN,
+        "recv with MSG_DONTWAIT after the one datagram was read",
+    );
+}
+
+/// Eight datagrams sent by one `sendmmsg` and received by one `recvmmsg`.
+fn batches(a: &UdpSocket, b: &UdpSocket) {
+    let messages: Vec<Vec<u8>> = (0..BATCH)
+        .map(|n| pattern(200 + n as u64, 10 * (n + 1)))
+        .collect();
+    let mut to = Addr::new(addr_of(b));
+    let mut send_iov: Vec<Iovec> = messages
+        .iter()
+        .map(|message| Iovec {
+            base: message.as_ptr().cast_mut().cast(),
+            len: message.len(),
+        })
+        .collect();
+    let mut send_msgs: Vec<MMsgHdr> = send_iov
+        .iter_mut()
+        .map(|iov| MMsgHdr {
+            hdr: MsgHdr::new(iov, Some(&mut to)),
+            len: 0,
+        })
+        .collect();
+    // SAFETY: each header points at a live iovec and address.
+    let sent = unsafe { raw::sendmmsg(a.as_raw_fd(), send_msgs.as_mut_ptr(), BATCH as u32, 0) };
+    if sent != BATCH as i32 {
+        fail(format!(
+            "sendmmsg of {BATCH} datagrams returned {sent}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut bufs = vec![[0u8; 256]; BATCH];
+    let mut names = vec![Addr::empty(); BATCH];
+    let mut recv_iov: Vec<Iovec> = bufs
+        .iter_mut()
+        .map(|buf| Iovec {
+            base: buf.as_mut_ptr().cast(),
+            len: buf.len(),
+        })
+        .collect();
+    let mut recv_msgs: Vec<MMsgHdr> = recv_iov
+        .iter_mut()
+        .zip(names.iter_mut())
+        .map(|(iov, name)| MMsgHdr {
+            hdr: MsgHdr::new(iov, Some(name)),
+            len: 0,
+        })
+        .collect();
+    // SAFETY: each header points at a live iovec and address.
+    let got = unsafe {
+        raw::recvmmsg(
+            b.as_raw_fd(),
+            recv_msgs.as_mut_ptr(),
+            BATCH as u32,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if got != BATCH as i32 {
+        fail(format!(
+            "recvmmsg of {BATCH} queued datagrams returned {got}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    for (n, msg) in recv_msgs.iter().enumerate() {
+        let len = msg.len as usize;
+        if bufs[n][..len] != messages[n][..] {
+            fail(format!(
+                "recvmmsg entry {n} holds {len} bytes, expected the {} of datagram {n}",
+                messages[n].len()
+            ));
+        }
+        let mut name = names[n];
+        name.len = msg.hdr.namelen;
+        if name.get() != Some(addr_of(a)) {
+            fail(format!(
+                "recvmmsg entry {n} names the sender {:?}, expected {}",
+                name.get(),
+                addr_of(a)
+            ));
+        }
+    }
+}
+
+/// A connected socket that sends to a port nothing is bound to receives the
+/// ICMP port unreachable as `ECONNREFUSED` on its next receive.
+fn refused(any: SocketAddr) {
+    let gone = {
+        let socket = must(UdpSocket::bind(any), "bind");
+        addr_of(&socket)
+    };
+    let socket = must(UdpSocket::bind(any), "bind");
+    must(socket.connect(gone), &format!("connect to {gone}"));
+    must(
+        socket.set_read_timeout(Some(Duration::from_secs(2))),
+        "SO_RCVTIMEO",
+    );
+    must(socket.send(b"anyone?"), &format!("send to {gone}"));
+    let mut buf = [0u8; 16];
+    must_fail(
+        socket.recv(&mut buf),
+        ECONNREFUSED,
+        &format!("recv after a send to {gone}, where nothing is bound"),
+    );
+}
