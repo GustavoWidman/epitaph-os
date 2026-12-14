@@ -75,7 +75,7 @@ pub fn map(
     frame: PhysAddr,
     flags: PageFlags,
 ) -> Result<(), MapError> {
-    debug_assert!(virt.is_page_aligned() && frame.as_u64() % PAGE_SIZE as u64 == 0);
+    debug_assert!(virt.is_page_aligned() && frame.as_u64().is_multiple_of(PAGE_SIZE as u64));
     let mut current = root;
     for level in (2..=LEVELS).rev() {
         let entry = &mut table(current)[index(virt, level)];
