@@ -24,9 +24,11 @@ const X86_64_CPU: &str = "qemu64,+rdrand,+smep,+smap";
 /// Privileged Access Never.
 const AARCH64_CPU: &str = "neoverse-n1";
 
+/// Builds the boot image from the current tree, then boots it with the
+/// serial console on this terminal.
 pub(super) fn run_qemu(target: Target, cpus: u32) -> Result<(), String> {
+    crate::commands::image(target)?;
     let image_path = target.image_path();
-    ensure_image_exists(&image_path, target)?;
 
     let firmware_vars = prepare_firmware_vars(target, &build_dir(target))?;
     let runtime_image = prepare_runtime_image(&build_dir(target), &image_path)?;
@@ -246,18 +248,6 @@ pub(crate) fn linux_command(
     command.args(data_disk_args(data_disk)?);
     command.args(cpu_args(cpus));
     Ok(command)
-}
-
-fn ensure_image_exists(image_path: &Path, target: Target) -> Result<(), String> {
-    if image_path.exists() {
-        Ok(())
-    } else {
-        Err(format!(
-            "missing boot image: {}; run image {} first",
-            image_path.display(),
-            target.as_str()
-        ))
-    }
 }
 
 #[cfg(test)]
