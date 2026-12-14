@@ -35,6 +35,10 @@
           paths = [ firmwarePkgs.x86_64.OVMF firmwarePkgs.aarch64.OVMF ];
         };
         bootAssets = systemd-boot-assets.packages.${system}.default;
+        busybox = {
+          x86_64 = nixpkgs.legacyPackages.x86_64-linux.pkgsStatic.busybox;
+          aarch64 = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.busybox;
+        };
         imagePackages = [
           pkgs.qemu
           qemuFirmware
@@ -49,6 +53,8 @@
           export EPITAPH_AAVMF_VARS="${firmwarePkgs.aarch64.OVMF.fd}/FV/AAVMF_VARS.fd"
           export EPITAPH_SYSTEMD_BOOT_X64="${bootAssets}/systemd-bootx64.efi"
           export EPITAPH_SYSTEMD_BOOT_AA64="${bootAssets}/systemd-bootaa64.efi"
+          export EPITAPH_BUSYBOX_X86_64="${busybox.x86_64}"
+          export EPITAPH_BUSYBOX_AARCH64="${busybox.aarch64}"
         '';
       in {
         devShells.default = pkgs.mkShell {
