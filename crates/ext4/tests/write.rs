@@ -349,3 +349,59 @@ fn crafted_images_take_changes() {
     rig.check_live();
     rig.finish();
 }
+
+/// Writeback's order: blocks given room unwritten and committed, the data
+/// written to them, then marked written. A crash before the last step
+/// leaves zeros where the data was going, never what the blocks held.
+#[test]
+fn writeback_marks_blocks_written_after_their_data() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let ino = rig.create(ROOT, b"f", NodeKind::Regular).unwrap();
+    // Garbage where the file's blocks will go, as freed blocks hold.
+    let runs = rig.fs.allocate_unwritten(ino, 0, 64).unwrap();
+    assert!(runs.iter().all(|run| run.unwritten && run.fresh));
+    assert_eq!(runs.iter().map(|run| run.len).sum::<u64>(), 64);
+    for run in &runs {
+        rig.dev.put(
+            run.physical * 4096,
+            &rw::pattern(9, run.len as usize * 4096),
+        );
+    }
+    rig.commit();
+    let before = rig.dev.bytes();
+    // A mount replays the log, as after a crash here.
+    let fs = ext4::Filesystem::mount(rw::Mem::new(before), rig.now()).unwrap();
+    let mut buf = vec![1u8; 64 * 4096];
+    let read = fs.read(&fs.inode(ino).unwrap(), 0, &mut buf).unwrap();
+    assert_eq!(read, 0, "the size grew before the data was written");
+
+    // Again with a size: the blocks read as zeros until marked written.
+    let data = rw::pattern(3, 64 * 4096 - 100);
+    let runs = rig.fs.allocate_unwritten(ino, 0, 64).unwrap();
+    assert!(runs.iter().all(|run| run.unwritten && !run.fresh));
+    let now = rig.now();
+    rig.fs
+        .written(ino, 0, 0, data.len() as u64, Some(now))
+        .unwrap();
+    let view = rig.fs.inode(ino).unwrap();
+    let read = rig.fs.read(&view, 0, &mut buf).unwrap();
+    assert_eq!(read, data.len());
+    assert!(
+        buf[..read].iter().all(|&b| b == 0),
+        "unwritten blocks read garbage"
+    );
+
+    let mut at = 0;
+    for run in &runs {
+        let len = (run.len as usize * 4096).min(data.len() - at);
+        rig.dev.put(run.physical * 4096, &data[at..at + len]);
+        at += len;
+    }
+    rig.fs
+        .written(ino, 0, 64, data.len() as u64, Some(now))
+        .unwrap();
+    rig.model.nodes.insert(ino, rw::Node::File(data));
+    rig.check_live();
+    rig.commit();
+    rig.finish();
+}
