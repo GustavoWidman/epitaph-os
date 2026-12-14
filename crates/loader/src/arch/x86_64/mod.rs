@@ -1,247 +1,115 @@
-use core::{arch::asm, ptr, slice};
+use core::arch::{asm, global_asm, x86_64::__cpuid};
 
-use epitaph_boot::{BootInfo, PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED};
-use uefi::{
-    boot::{self, AllocateType, MemoryType},
-    cstr16, Status,
-};
+use uefi::{cstr16, CStr16, Status};
 
-use super::{BootImage, KernelEntry, LoaderPageTables, PageTablePageInsert, PageTableReport};
+use crate::paging::Access;
 
-const PAGE_SIZE_4K: u64 = 4096;
-const ENTRIES_PER_TABLE: usize = 512;
-const ENTRY_PRESENT_BIT: u64 = 1 << 0;
-const ENTRY_PS_BIT: u64 = 1 << 7;
-const CR4_LA57_BIT: u64 = 1 << 12;
-const PAGE_TABLE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+pub(crate) const KERNEL_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\kernel-x86_64.elf");
 
-pub(crate) struct X86_64;
+const PRESENT: u64 = 1 << 0;
+const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
+const HUGE: u64 = 1 << 7;
+const NO_EXECUTE: u64 = 1 << 63;
+const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
-impl BootImage for X86_64 {
-    fn file_buffer_max_address() -> u64 {
-        0x0200_0000 - 1
+const CR4_LA57: u64 = 1 << 12;
+const CR0_WP: u64 = 1 << 16;
+const IA32_EFER: u32 = 0xc000_0080;
+const EFER_NXE: u64 = 1 << 11;
+const CPUID_EXT_FEATURES: u32 = 0x8000_0001;
+const CPUID_EDX_PDPE1GB: u32 = 1 << 26;
+
+/// Checks that the CPU can run the kernel's tables and reports whether
+/// 1 GiB pages are available.
+pub(crate) fn prepare() -> Result<bool, Status> {
+    if read_cr4() & CR4_LA57 != 0 {
+        return Err(Status::UNSUPPORTED);
     }
-
-    fn kernel_path() -> &'static uefi::CStr16 {
-        cstr16!(r"\EFI\epitaph\kernel-x86_64.elf")
-    }
+    let features = __cpuid(CPUID_EXT_FEATURES);
+    Ok(features.edx & CPUID_EDX_PDPE1GB != 0)
 }
 
-impl LoaderPageTables for X86_64 {
-    fn build_kernel_page_tables<'a>(
-        max_physical_address: u64,
-        page_storage: &'a mut [u64],
-    ) -> Result<PageTableReport<'a>, Status> {
-        let root = allocate_table_page(max_physical_address)?;
-        let mut report = PageTableReport::new(
-            root,
-            PAGE_SIZE_4K,
-            PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED,
-            page_storage,
-        );
-        clone_table(
-            root,
-            active_root_page(),
-            active_root_level(),
-            max_physical_address,
-            &mut report,
-        )?;
-        if report.failed() {
-            return Err(Status::LOAD_ERROR);
-        }
-        Ok(report)
-    }
+/// The identity map lives in the low slots of the kernel root itself.
+pub(crate) fn identity_root(kernel_root: u64) -> Result<u64, Status> {
+    Ok(kernel_root)
 }
 
-impl KernelEntry for X86_64 {
-    fn enter_kernel(entry: u64, boot_info: *const BootInfo, page_tables: &PageTableReport) -> ! {
-        if page_tables.root == 0 {
-            loop {
-                core::hint::spin_loop();
-            }
-        }
-        let entry_fn: unsafe extern "sysv64" fn(*const BootInfo) -> ! =
-            unsafe { core::mem::transmute(entry as usize) };
-        write_cr3(page_tables.root);
-        unsafe { entry_fn(boot_info) }
-    }
+pub(crate) const fn table_entry(table: u64) -> u64 {
+    table | PRESENT | WRITABLE | USER
 }
 
-impl super::Arch for X86_64 {}
-
-fn clone_table(
-    dst_table: u64,
-    src_table: u64,
-    level: usize,
-    max_physical_address: u64,
-    report: &mut PageTableReport,
-) -> Result<(), Status> {
-    if level == 0 {
-        report.fail();
-        return Err(Status::LOAD_ERROR);
+pub(crate) const fn leaf_entry(phys: u64, level: usize, access: Access) -> u64 {
+    let mut entry = phys | PRESENT;
+    if level > 1 {
+        entry |= HUGE;
     }
-
-    let src_entries = table_entries(src_table);
-    let dst_entries = table_entries_mut(dst_table);
-    dst_entries.copy_from_slice(src_entries);
-
-    if level <= 1 {
-        return Ok(());
+    if access.writable {
+        entry |= WRITABLE;
     }
-
-    for entry in dst_entries.iter_mut() {
-        if !entry_present(*entry) || is_leaf_entry(*entry, level) {
-            continue;
-        }
-
-        let src_child = entry_address(*entry);
-        let dst_child = allocate_table_page(max_physical_address)?;
-        match report.push_page(dst_child) {
-            PageTablePageInsert::Inserted => {}
-            PageTablePageInsert::AlreadyPresent => {
-                report.fail();
-                return Err(Status::LOAD_ERROR);
-            }
-            PageTablePageInsert::Failed => return Err(Status::LOAD_ERROR),
-        }
-        clone_table(
-            dst_child,
-            src_child,
-            level - 1,
-            max_physical_address,
-            report,
-        )?;
-        *entry = table_entry_with_flags(*entry, dst_child);
+    if !access.executable {
+        entry |= NO_EXECUTE;
     }
-
-    Ok(())
+    entry
 }
 
-fn allocate_table_page(max_physical_address: u64) -> Result<u64, Status> {
-    let page = boot::allocate_pages(
-        AllocateType::MaxAddress(max_physical_address),
-        MemoryType::LOADER_DATA,
-        1,
-    )
-    .map_err(|err| err.status())?;
-    let address = page.as_ptr() as u64;
+pub(crate) const fn is_present(entry: u64) -> bool {
+    entry & PRESENT != 0
+}
+
+pub(crate) const fn is_table(entry: u64, level: usize) -> bool {
+    is_present(entry) && level > 1 && entry & HUGE == 0
+}
+
+pub(crate) const fn entry_address(entry: u64) -> u64 {
+    entry & ADDRESS_MASK
+}
+
+global_asm!(
+    ".global loader_enter_kernel",
+    "loader_enter_kernel:",
+    "mov cr3, rdx",
+    "jmp rsi",
+);
+
+unsafe extern "sysv64" {
+    fn loader_enter_kernel(boot_info: u64, entry: u64, root: u64) -> !;
+}
+
+pub(crate) fn enter_kernel(entry: u64, boot_info: u64, kernel_root: u64, _identity_root: u64) -> ! {
     unsafe {
-        ptr::write_bytes(address as *mut u8, 0, PAGE_SIZE_4K as usize);
-    }
-    Ok(address)
-}
-
-fn table_entries(table: u64) -> &'static [u64] {
-    unsafe { slice::from_raw_parts(table as *const u64, ENTRIES_PER_TABLE) }
-}
-
-fn table_entries_mut(table: u64) -> &'static mut [u64] {
-    unsafe { slice::from_raw_parts_mut(table as *mut u64, ENTRIES_PER_TABLE) }
-}
-
-fn active_root_page() -> u64 {
-    mask_cr3_root(read_cr3())
-}
-
-fn read_cr3() -> u64 {
-    let cr3: u64;
-    unsafe {
-        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-    }
-    cr3
-}
-
-fn write_cr3(root: u64) {
-    unsafe {
-        asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+        asm!("cli", options(nomem, nostack));
+        let efer = rdmsr(IA32_EFER);
+        wrmsr(IA32_EFER, efer | EFER_NXE);
+        let cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        asm!("mov cr0, {}", in(reg) cr0 | CR0_WP, options(nostack, preserves_flags));
+        loader_enter_kernel(boot_info, entry, kernel_root)
     }
 }
 
 fn read_cr4() -> u64 {
     let cr4: u64;
-    unsafe {
-        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-    }
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
     cr4
 }
 
-fn active_root_level() -> usize {
-    root_level(read_cr4())
-}
-
-const fn root_level(cr4: u64) -> usize {
-    if cr4 & CR4_LA57_BIT == 0 {
-        4
-    } else {
-        5
+unsafe fn rdmsr(msr: u32) -> u64 {
+    let (low, high): (u32, u32);
+    unsafe {
+        asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
     }
+    (u64::from(high) << 32) | u64::from(low)
 }
 
-const fn mask_cr3_root(cr3: u64) -> u64 {
-    cr3 & PAGE_TABLE_ADDRESS_MASK
-}
-
-const fn entry_present(entry: u64) -> bool {
-    entry & ENTRY_PRESENT_BIT != 0
-}
-
-const fn is_leaf_entry(entry: u64, level: usize) -> bool {
-    (level == 3 || level == 2) && entry & ENTRY_PS_BIT != 0
-}
-
-const fn entry_address(entry: u64) -> u64 {
-    entry & PAGE_TABLE_ADDRESS_MASK
-}
-
-const fn table_entry_with_flags(entry: u64, child: u64) -> u64 {
-    child | (entry & !PAGE_TABLE_ADDRESS_MASK)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        entry_address, entry_present, is_leaf_entry, mask_cr3_root, root_level,
-        table_entry_with_flags, CR4_LA57_BIT, ENTRY_PRESENT_BIT, ENTRY_PS_BIT,
-    };
-
-    #[test]
-    fn mask_cr3_root_clears_metadata_bits() {
-        assert_eq!(mask_cr3_root(0x1234_5000), 0x1234_5000);
-        assert_eq!(mask_cr3_root(0x1234_5abc), 0x1234_5000);
-    }
-
-    #[test]
-    fn root_level_follows_la57() {
-        assert_eq!(root_level(0), 4);
-        assert_eq!(root_level(CR4_LA57_BIT), 5);
-    }
-
-    #[test]
-    fn classifies_non_leaf_entries() {
-        let table = ENTRY_PRESENT_BIT | 0x1234_5000;
-        let huge = ENTRY_PRESENT_BIT | ENTRY_PS_BIT | 0x1234_5000;
-
-        assert!(entry_present(table));
-        assert!(!is_leaf_entry(table, 4));
-        assert!(!is_leaf_entry(table, 3));
-        assert!(!is_leaf_entry(table, 2));
-        assert!(is_leaf_entry(huge, 3));
-        assert_eq!(entry_address(huge), 0x1234_5000);
-    }
-
-    #[test]
-    fn rewrites_table_entry_address_and_keeps_flags() {
-        let writable_bit = 1 << 1;
-        let entry = ENTRY_PRESENT_BIT | writable_bit | 0x1234_5000;
-        let readonly_entry = ENTRY_PRESENT_BIT | 0x1234_5000;
-
-        assert_eq!(
-            table_entry_with_flags(entry, 0xabcd_e000),
-            ENTRY_PRESENT_BIT | writable_bit | 0xabcd_e000
-        );
-        assert_eq!(
-            table_entry_with_flags(readonly_entry, 0xabcd_e000),
-            ENTRY_PRESENT_BIT | 0xabcd_e000
+unsafe fn wrmsr(msr: u32, value: u64) {
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nostack, preserves_flags)
         );
     }
 }
