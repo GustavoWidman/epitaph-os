@@ -136,7 +136,7 @@ The dev shell names the store paths of bash, coreutils and python3 from the flak
 
 ### A disk test
 
-A shell script `userspace/tests/disk/<name>.sh` or a Rust program `userspace/tests/disk/src/bin/<name>.rs` is the test `disk::<name>`, run in the `disk` boot from the ext4 root. The programs share the content of `/fixtures/random` through the `disk` crate. A test reads what it checks from `/etc/fixtures` or names it as xtask writes it in `crates/xtask/src/disk.rs`. `disk::bench_read`, `disk::bench_find`, `disk::bench_python` and `disk::random_reads` print `bench` lines like `nix::bench`, measured from a cold page cache, which they drop through `/proc/sys/vm/drop_caches`.
+A shell script `userspace/tests/disk/<name>.sh` or a Rust program `userspace/tests/disk/src/bin/<name>.rs` is the test `disk::<name>`, run in the `disk` boot from the ext4 root. The programs share the content of `/fixtures/random` through the `disk` crate. A test reads what it checks from `/etc/fixtures` or names it as xtask writes it in `crates/xtask/src/disk.rs`. `disk::bench_read`, `disk::bench_find`, `disk::bench_python` and `disk::random_reads` print `bench` lines like `nix::bench`, measured from a cold page cache, which they drop through `/proc/sys/vm/drop_caches`. `disk::bench_read` then times warm reads of the same file with `cat`, `dd bs=1M` and busybox `cat` (which uses `sendfile`), and `disk::bench_tmpfs` times a warm `dd bs=1M` of a 100 MiB file in `/tmp`.
 
 ### A console test
 
