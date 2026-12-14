@@ -74,6 +74,7 @@ fn unknown_ro_compat_features_only_bar_writing() {
         (0x8000_0000, "unknown ro_compat feature"),
         (0x1000, "read-only"),
         (0x4000, "shared_blocks"),
+        (0x8000, "verity"),
     ] {
         let image = with_superblock(or_word(0x64, bit));
         assert!(open_with(&image, true).is_ok());
