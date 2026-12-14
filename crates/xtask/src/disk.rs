@@ -375,6 +375,61 @@ pub(crate) fn check_written(image: &Path, dir: &str, scratch: &Path) -> Result<(
     Ok(())
 }
 
+/// Checks the inodes `/meta/META` lists, one `path mode uid gid mtime
+/// nanoseconds extra` line each, against what the filesystem on the disk
+/// at `image` holds: `extra` is a symlink's target, a device's
+/// `major:minor`, or `-`. `scratch` takes a dump of `/meta` for the
+/// targets.
+pub(crate) fn check_meta(image: &Path, scratch: &Path) -> Result<(), String> {
+    let fs = filesystem(image)?;
+    let list = debugfs(&fs, false, "cat /meta/META\n")?;
+    // debugfs echoes each command it reads.
+    let list: Vec<&str> = list
+        .lines()
+        .filter(|line| !line.starts_with("debugfs: "))
+        .collect();
+    if list.is_empty() {
+        return Err("/meta/META did not reach the disk".to_string());
+    }
+    fs::create_dir_all(scratch)
+        .map_err(|err| format!("failed to create {}: {err}", scratch.display()))?;
+    debugfs(
+        &fs,
+        false,
+        &format!("rdump /meta {}\n", path_as_str(scratch)?),
+    )?;
+    for line in list {
+        let fields: Vec<&str> = line.splitn(7, ' ').collect();
+        let [path, mode, uid, gid, mtime, nanos, extra] = fields[..] else {
+            return Err(format!("/meta/META has a bad line: {line}"));
+        };
+        let stat = stat(&fs, path)?;
+        let got = format!(
+            "{:o} {} {} {} {}",
+            stat.mode, stat.uid, stat.gid, stat.mtime, stat.mtime_nanos
+        );
+        if got != format!("{mode} {uid} {gid} {mtime} {nanos}") {
+            return Err(format!(
+                "{path} on the disk has mode, owner and mtime {got}, the guest set {mode} {uid} {gid} {mtime} {nanos}"
+            ));
+        }
+        let got = match stat.mode & 0o170000 {
+            0o120000 => fs::read_link(scratch.join(path.trim_start_matches('/')))
+                .map_err(|err| format!("{path}: {err}"))?
+                .to_string_lossy()
+                .into_owned(),
+            0o020000 | 0o060000 => stat.device.clone().unwrap_or_default(),
+            _ => "-".to_string(),
+        };
+        if got != extra {
+            return Err(format!(
+                "{path} on the disk has {got}, the guest made {extra}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn count_files(dir: &Path) -> Result<usize, String> {
     let mut count = 0;
     for entry in
@@ -599,6 +654,8 @@ struct Stat {
     blocks: u64,
     mtime: i64,
     mtime_nanos: u32,
+    /// `major:minor` of a device inode.
+    device: Option<String>,
 }
 
 impl Stat {
@@ -630,11 +687,16 @@ fn stat(fs: &str, path: &str) -> Result<Stat, String> {
     let number = |text: &str, radix| {
         u64::from_str_radix(text, radix).map_err(|err| format!("debugfs stat {path}: {err}"))
     };
-    let head = field(r"Inode: (\d+)\s+Type: (\w+)\s+Mode:\s+(\d+)\s+Flags: 0x([0-9a-f]+)")?;
+    let head =
+        field(r"Inode: (\d+)\s+Type: (\w+(?: special)?)\s+Mode:\s+(\d+)\s+Flags: 0x([0-9a-f]+)")?;
     let kind = match &head[2] {
         "regular" => 0o100000,
         "directory" => 0o040000,
         "symlink" => 0o120000,
+        "FIFO" => 0o010000,
+        "character special" => 0o020000,
+        "block special" => 0o060000,
+        "socket" => 0o140000,
         other => return Err(format!("{path} is a {other}")),
     };
     let owner = field(r"User:\s+(\d+)\s+Group:\s+(\d+).*Size: (\d+)")?;
@@ -642,6 +704,17 @@ fn stat(fs: &str, path: &str) -> Result<Stat, String> {
     let mtime = field(r"mtime: 0x([0-9a-f]+):([0-9a-f]+)")?;
     let extra = number(&mtime[2], 16)? as u32;
     let flags = number(&head[4], 16)? as u32;
+    let device = Regex::new(r"Device major/minor number: (\d+):(\d+)")
+        .expect("a valid pattern")
+        .captures(&text)
+        .map(|numbers| -> Result<String, String> {
+            Ok(format!(
+                "{}:{}",
+                number(&numbers[1], 10)?,
+                number(&numbers[2], 10)?
+            ))
+        })
+        .transpose()?;
     let size = number(&owner[3], 10)?;
     let inline = if flags & INLINE_DATA != 0 {
         size.div_ceil(512)
@@ -661,6 +734,7 @@ fn stat(fs: &str, path: &str) -> Result<Stat, String> {
         // The low two bits of the extra field extend the signed seconds.
         mtime: i64::from(number(&mtime[1], 16)? as u32 as i32) + (i64::from(extra & 3) << 32),
         mtime_nanos: extra >> 2,
+        device,
     })
 }
 

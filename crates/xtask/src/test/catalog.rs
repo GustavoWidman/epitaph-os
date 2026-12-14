@@ -139,7 +139,7 @@ impl Image {
     /// of the disk the boot leaves.
     pub(crate) fn host_checks(self) -> &'static [&'static str] {
         match self {
-            Self::Disk => &["disk::fsck", "disk::written"],
+            Self::Disk => &["disk::fsck", "disk::written", "disk::metadata"],
             Self::Pressure => &["pressure::fsck"],
             Self::Bench => &["fsbench::fsck"],
             _ => &[],
