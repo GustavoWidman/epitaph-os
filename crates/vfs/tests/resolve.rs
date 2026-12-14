@@ -273,6 +273,13 @@ fn open_errors() {
         world.open("/a/missing", RDONLY, 0).err(),
         Some(Errno::ENOENT)
     );
+    assert_eq!(
+        world
+            .open("/a/new", CREAT | OpenFlags::O_DIRECTORY, 0o755)
+            .err(),
+        Some(Errno::EINVAL)
+    );
+    assert_eq!(world.stat("/a/new").err(), Some(Errno::ENOENT));
     let fd = world.open("/a", RDONLY, 0).unwrap();
     assert_eq!(world.file(fd).read(&mut [0; 4]), Err(Errno::EISDIR));
 }
