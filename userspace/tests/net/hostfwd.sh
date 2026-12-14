@@ -6,28 +6,25 @@
 PATH=/nix/profile/bin:/bin
 . /etc/test-net
 fail() { echo "$*" >&2; exit 1; }
+uptime_ms() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }
+# The test gives up 2 s before the runner's deadline.
+read -r deadline_ms < /etc/test-deadline-ms
+give_up=$(( $(uptime_ms) + deadline_ms - 2000 ))
 dir=/tmp/hostfwd
 log=/tmp/hostfwd.log
 mkdir -p "$dir"
-cp /etc/test-net "$dir${hostfwd_page}"
+cp /etc/test-net "$dir$hostfwd_page"
 python3 -u -m http.server "$guest_port" --bind 0.0.0.0 --directory "$dir" 2> "$log" &
 server=$!
 trap 'kill $server 2>/dev/null; wait $server 2>/dev/null; rm -rf "$dir" "$log"' EXIT
 
-tries=100
 until curl -s -o /dev/null "http://127.0.0.1:$guest_port/"; do
-    tries=$((tries - 1))
-    [ "$tries" -gt 0 ] || fail "http.server did not answer on port $guest_port: $(cat "$log")"
+    [ "$(uptime_ms)" -lt "$give_up" ] || fail "http.server did not answer on port $guest_port: $(cat "$log")"
     sleep 0.05
 done
 echo "$hostfwd_ready" > /dev/console
-
-# Wait for xtask until 2 s before the runner's deadline.
-read -r deadline_ms < /etc/test-deadline-ms
-tries=$(( (deadline_ms - 2000) / 100 ))
 until grep -q "\"GET $hostfwd_done " "$log"; do
-    tries=$((tries - 1))
-    [ "$tries" -gt 0 ] || fail "xtask never asked for $hostfwd_done; the server saw $(grep -c "\"GET $hostfwd_page " "$log") requests"
+    [ "$(uptime_ms)" -lt "$give_up" ] || fail "xtask never asked for $hostfwd_done; the server saw $(grep -c "\"GET $hostfwd_page " "$log") requests"
     sleep 0.1
 done
 got=$(grep -c "\"GET $hostfwd_page " "$log")
