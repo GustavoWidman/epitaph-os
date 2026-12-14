@@ -121,7 +121,13 @@ pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
 pub fn openat(personality: Personality, dirfd: i32, path: u64, flags: u32, mode: u32) -> Result {
     let path = read_path(path)?;
     let flags = OpenFlags::decode(personality, flags);
-    with_caller(|caller| vfs().openat(caller, dirfd, &path, flags, mode)).map(|fd| fd as u64)
+    let fd = with_caller(|caller| vfs().openat(caller, dirfd, &path, flags, mode))?;
+    if flags.contains(OpenFlags::O_TRUNC) {
+        if let Some(location) = file(fd)?.path() {
+            super::attr::unmap_truncated(location);
+        }
+    }
+    Ok(fd as u64)
 }
 
 pub fn close(fd: i32) -> Result {

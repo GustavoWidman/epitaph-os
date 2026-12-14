@@ -2,6 +2,7 @@
 //! into a canonical `Sysno` and arguments; each call has one handler, on
 //! canonical types, in the module for its area.
 
+mod attr;
 mod fs;
 mod futex;
 mod mm;
@@ -71,6 +72,23 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::mkdirat => fs::mkdirat(fd(a0), a1, a2 as u32),
         Sysno::unlinkat => fs::unlinkat(fd(a0), a1, a2 as u32),
         Sysno::umask => fs::umask(a0 as u32),
+        Sysno::renameat => attr::renameat2(fd(a0), a1, fd(a2), a3, 0),
+        Sysno::renameat2 => attr::renameat2(fd(a0), a1, fd(a2), a3, a4 as u32),
+        Sysno::linkat => attr::linkat(fd(a0), a1, fd(a2), a3, a4 as u32),
+        Sysno::symlinkat => attr::symlinkat(a0, fd(a1), a2),
+        Sysno::mknodat => attr::mknodat(fd(a0), a1, a2 as u32, a3),
+        Sysno::fchmodat => attr::fchmodat(fd(a0), a1, a2 as u32, 0),
+        Sysno::fchmodat2 => attr::fchmodat(fd(a0), a1, a2 as u32, a3 as u32),
+        Sysno::fchmod => attr::fchmod(fd(a0), a1 as u32),
+        Sysno::fchownat => attr::fchownat(fd(a0), a1, a2 as u32, a3 as u32, a4 as u32),
+        Sysno::fchown => attr::fchown(fd(a0), a1 as u32, a2 as u32),
+        Sysno::utimensat => attr::utimensat(fd(a0), a1, a2, a3 as u32),
+        Sysno::truncate => attr::truncate(a0, a1 as i64),
+        Sysno::ftruncate => attr::ftruncate(fd(a0), a1 as i64),
+        Sysno::fsync | Sysno::fdatasync | Sysno::syncfs => attr::fsync(fd(a0)),
+        Sysno::statfs => attr::statfs(a0, a1),
+        Sysno::fstatfs => attr::fstatfs(fd(a0), a1),
+        Sysno::fadvise64 => attr::fadvise64(fd(a0), a3 as u32),
         Sysno::brk => mm::brk(a0),
         Sysno::mmap => mm::mmap(a0, a1, a2 as u32, a3 as u32, fd(a4), a5),
         Sysno::munmap => mm::munmap(a0, a1),
