@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -43,7 +44,38 @@ pub(crate) const MARKER_CASES: &[BootMarkerCase] = &[
         &["ktest"],
         Marker::EXEC_PASSED,
     ),
+    BootMarkerCase::new(
+        "sched::x86_64",
+        Target::X86_64,
+        &["ktest"],
+        Marker::SCHED_PASSED,
+    ),
+    BootMarkerCase::new(
+        "sched::aarch64",
+        Target::Aarch64,
+        &["ktest"],
+        Marker::SCHED_PASSED,
+    ),
+    BootMarkerCase::new(
+        "console_input::x86_64",
+        Target::X86_64,
+        &["ktest"],
+        Marker::CONSOLE_ECHO,
+    )
+    .with_input(CONSOLE_INPUT),
+    BootMarkerCase::new(
+        "console_input::aarch64",
+        Target::Aarch64,
+        &["ktest"],
+        Marker::CONSOLE_ECHO,
+    )
+    .with_input(CONSOLE_INPUT),
 ];
+
+const CONSOLE_INPUT: SerialInput = SerialInput {
+    after: "Epitaph ktest console ready",
+    send: "hello from xtask\n",
+};
 
 /// Serial output that ends a test early as a failure.
 const FAILURE_LINES: &[&str] = &[
@@ -53,6 +85,8 @@ const FAILURE_LINES: &[&str] = &[
     "Epitaph ktest mm failed:",
     "Epitaph ktest user_mm failed:",
     "Epitaph ktest exec failed:",
+    "Epitaph ktest sched failed:",
+    "Epitaph ktest console failed:",
 ];
 
 #[derive(Clone, Copy)]
@@ -61,6 +95,14 @@ pub(crate) struct BootMarkerCase {
     pub target: Target,
     features: &'static [&'static str],
     marker: Marker,
+    input: Option<SerialInput>,
+}
+
+/// Bytes written to the serial console once the kernel prints a line.
+#[derive(Clone, Copy)]
+struct SerialInput {
+    after: &'static str,
+    send: &'static str,
 }
 
 impl BootMarkerCase {
@@ -75,6 +117,14 @@ impl BootMarkerCase {
             target,
             features,
             marker,
+            input: None,
+        }
+    }
+
+    const fn with_input(self, input: SerialInput) -> Self {
+        Self {
+            input: Some(input),
+            ..self
         }
     }
 }
@@ -92,6 +142,8 @@ impl Marker {
     const MM_PASSED: Self = Self::Line("Epitaph ktest mm passed");
     const USER_MM_PASSED: Self = Self::Line("Epitaph ktest user_mm passed");
     const EXEC_PASSED: Self = Self::Line("Epitaph ktest exec passed");
+    const SCHED_PASSED: Self = Self::Line("Epitaph ktest sched passed");
+    const CONSOLE_ECHO: Self = Self::Line("Epitaph console echo: hello from xtask");
 
     fn matches(self, line: &str) -> bool {
         match self {
@@ -147,10 +199,14 @@ pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
     let mut command = qemu_command(case.target, &firmware_vars, &runtime_image)?;
     command.args(["-display", "none", "-no-reboot", "-no-shutdown"]);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if case.input.is_some() {
+        command.stdin(Stdio::piped());
+    }
 
     let mut child = command
         .spawn()
         .map_err(|err| format!("failed to start qemu for {}: {err}", case.target.as_str()))?;
+    let mut pending_input = case.input.zip(child.stdin.take());
     let (tx, rx) = mpsc::channel();
     spawn_stdout_reader(child.stdout.take().expect("piped stdout"), tx.clone());
     spawn_stderr_reader(child.stderr.take().expect("piped stderr"), tx);
@@ -168,9 +224,18 @@ pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
         {
             break Err(format!("kernel reported failure: {failure}"));
         }
-        if lines.any(|line| case.marker.matches(line)) {
+        if lines.clone().any(|line| case.marker.matches(line)) {
             println!("OK observed {}", case.marker.description());
             break Ok(());
+        }
+        if let Some((input, stdin)) = &mut pending_input {
+            if lines.any(|line| line == input.after) {
+                if let Err(err) = stdin.write_all(input.send.as_bytes()).and(stdin.flush()) {
+                    break Err(format!("failed to write to the serial console: {err}"));
+                }
+                println!("OK sent {:?} after {}", input.send, input.after);
+                pending_input = None;
+            }
         }
         if let Err(err) = wait_for_output(
             &mut child,

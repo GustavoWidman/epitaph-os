@@ -1,0 +1,159 @@
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use super::{check, TestResult};
+use crate::{
+    mm::{self, PAGE_SIZE},
+    sched::{self, WaitQueue},
+    sync::IrqSpinLock,
+    time,
+};
+
+const PING_PONG_ROUNDS: u64 = 1000;
+const YIELDERS: usize = 4;
+const YIELD_ROUNDS: usize = 50;
+const SLEEP: Duration = Duration::from_millis(50);
+const SLEEP_LIMIT: Duration = Duration::from_millis(200);
+const SHORT_LIVED: usize = 200;
+/// Room for page tables and slab pages that new threads leave behind.
+const LEAK_SLACK_PAGES: u64 = 64;
+
+/// Collects the results of threads and wakes the thread joining them.
+struct Join {
+    results: IrqSpinLock<Vec<TestResult>>,
+    finished: WaitQueue,
+}
+
+impl Join {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            results: IrqSpinLock::new(Vec::new()),
+            finished: WaitQueue::new(),
+        })
+    }
+
+    fn spawn(self: &Arc<Self>, body: impl FnOnce() -> TestResult + Send + 'static) -> TestResult {
+        let join = self.clone();
+        sched::spawn("ktest", move || {
+            let result = body();
+            join.results.lock().push(result);
+            join.finished.wake_all();
+        })
+        .map(drop)
+        .map_err(|_| "cannot spawn a thread")
+    }
+
+    fn wait(&self, threads: usize) -> TestResult {
+        self.finished.wait_until(|| {
+            let results = self.results.lock();
+            (results.len() == threads).then(|| results.iter().copied().collect::<TestResult>())
+        })
+    }
+}
+
+pub(super) fn run() -> TestResult {
+    let join = Join::new();
+    let mut threads = 0;
+
+    let game = Arc::new(PingPong {
+        turn: AtomicU64::new(0),
+        players: [WaitQueue::new(), WaitQueue::new()],
+    });
+    for side in 0..2 {
+        let game = game.clone();
+        join.spawn(move || game.play(side))?;
+        threads += 1;
+    }
+
+    join.spawn(|| {
+        let start = time::now();
+        sched::sleep(SLEEP);
+        let slept = time::now().saturating_duration_since(start);
+        check(
+            (SLEEP..=SLEEP_LIMIT).contains(&slept),
+            "a 50 ms sleep took less than 50 or more than 200 ms",
+        )
+    })?;
+    threads += 1;
+
+    let order = Arc::new(IrqSpinLock::new(Vec::new()));
+    for id in 0..YIELDERS {
+        let order = order.clone();
+        join.spawn(move || {
+            let mut work = 0u64;
+            for round in 0..YIELD_ROUNDS {
+                for step in 0..1_000u64 {
+                    work = work.wrapping_mul(31).wrapping_add(step ^ round as u64);
+                }
+                order.lock().push(id);
+                sched::yield_now();
+            }
+            core::hint::black_box(work);
+            Ok(())
+        })?;
+        threads += 1;
+    }
+
+    join.wait(threads)?;
+    check(
+        game.turn.load(Ordering::Acquire) == 2 * PING_PONG_ROUNDS,
+        "ping-pong stopped early",
+    )?;
+    let order = order.lock();
+    check(
+        order.len() == YIELDERS * YIELD_ROUNDS,
+        "a yielding thread lost rounds",
+    )?;
+    check(
+        order.windows(2).all(|pair| pair[0] != pair[1]),
+        "a yield went back to the same thread while others were runnable",
+    )?;
+    drop(order);
+
+    exits_free_stacks()
+}
+
+struct PingPong {
+    turn: AtomicU64,
+    players: [WaitQueue; 2],
+}
+
+impl PingPong {
+    /// Side 0 moves on even turns, side 1 on odd ones; each wakes the other.
+    fn play(&self, side: usize) -> TestResult {
+        for round in 0..PING_PONG_ROUNDS {
+            let mine = round * 2 + side as u64;
+            self.players[side]
+                .wait_until(|| (self.turn.load(Ordering::Acquire) == mine).then_some(()));
+            self.turn.store(mine + 1, Ordering::Release);
+            self.players[1 - side].wake_one();
+        }
+        Ok(())
+    }
+}
+
+fn exits_free_stacks() -> TestResult {
+    let baseline = mm::stats().free_bytes;
+    let join = Join::new();
+    let ran = Arc::new(AtomicUsize::new(0));
+    for _ in 0..SHORT_LIVED {
+        let ran = ran.clone();
+        join.spawn(move || {
+            ran.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
+    }
+    join.wait(SHORT_LIVED)?;
+    drop(join);
+    check(
+        ran.load(Ordering::Relaxed) == SHORT_LIVED,
+        "a short-lived thread did not run",
+    )?;
+    check(
+        mm::stats().free_bytes + LEAK_SLACK_PAGES * PAGE_SIZE as u64 >= baseline,
+        "exited threads kept their stacks",
+    )
+}
