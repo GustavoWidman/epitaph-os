@@ -6,8 +6,14 @@ use core::time::Duration;
 use abi::{Errno, Pod, Pollfd};
 use vfs::{FdTable, PollEvents};
 
-use super::{time::deadline_after, time::read_duration, Result};
-use crate::{poll, process::current, time, time::Instant, uaccess};
+use super::{signal::check_set_size, time::deadline_after, time::read_duration, Result};
+use crate::{
+    poll,
+    process::{current, signal::UNBLOCKABLE},
+    time,
+    time::Instant,
+    uaccess,
+};
 
 /// Events reported whether or not they were asked for.
 const ALWAYS: u32 = PollEvents::ERR.0 | PollEvents::HUP.0 | PollEvents::NVAL.0;
@@ -18,13 +24,36 @@ pub fn poll(fds: u64, count: u64, timeout_ms: i32) -> Result {
     wait(fds, count, deadline)
 }
 
-/// The signal mask argument waits for signal delivery to mean something.
-pub fn ppoll(fds: u64, count: u64, timeout: u64) -> Result {
+/// `ppoll`: `poll` with a `timespec` timeout, under the signal mask at
+/// `sigmask` for the duration of the call. A signal that interrupts it is
+/// delivered under that mask, and the old mask comes back on the way out.
+pub fn ppoll(fds: u64, count: u64, timeout: u64, sigmask: u64, set_size: u64) -> Result {
     let deadline = match timeout {
         0 => None,
         address => Some(deadline_after(read_duration(address)?)),
     };
-    wait(fds, count, deadline)
+    if sigmask == 0 {
+        return wait(fds, count, deadline);
+    }
+    check_set_size(set_size)?;
+    let mask: u64 = uaccess::read(sigmask)?;
+    let current = current();
+    let thread = current.thread();
+    thread.with_signals(|signals| {
+        signals.saved_mask = Some(signals.mask);
+        signals.mask = mask & !UNBLOCKABLE;
+    });
+    let result = wait(fds, count, deadline);
+    if result != Err(Errno::EINTR) {
+        // The handler of the signal that interrupts the call runs under the
+        // call's mask; delivery puts the saved mask back afterwards.
+        thread.with_signals(|signals| {
+            if let Some(saved) = signals.saved_mask.take() {
+                signals.mask = saved;
+            }
+        });
+    }
+    result
 }
 
 fn wait(address: u64, count: u64, deadline: Option<Instant>) -> Result {
@@ -44,7 +73,7 @@ fn wait(address: u64, count: u64, deadline: Option<Instant>) -> Result {
         if ready > 0 || deadline.is_some_and(|deadline| time::now() >= deadline) {
             break ready;
         }
-        poll::wait(seen, deadline);
+        poll::wait(seen, deadline)?;
     };
     let bytes: Vec<u8> = fds.iter().flat_map(|fd| fd.as_bytes().to_vec()).collect();
     uaccess::copy_to_user(address, &bytes)?;

@@ -11,7 +11,7 @@ pub use contract::{
     paging::Paging,
     platform::Platform,
     serial::Serial,
-    user::{TrapFrame as UserFrame, User},
+    user::{SignalDelivery, SignalReturn, TrapFrame as UserFrame, User},
     Arch,
 };
 

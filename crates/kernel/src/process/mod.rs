@@ -1,39 +1,54 @@
 //! Processes and the user side of tasks.
 //!
-//! A [`Process`] is a thread group: one pid, its parent, its ids, its
-//! credentials and its personality. A [`Thread`] is the user side of one
-//! task: the process it belongs to, the per-thread signal state and saved
-//! FPU and TLS registers, and the shared parts `clone` chooses between
-//! sharing and copying: the address space ([`Mm`]), the descriptor table,
-//! the filesystem context and the signal handler table.
+//! A [`Process`] is a thread group: one pid, its place in the process tree,
+//! its ids, credentials, personality and signal handlers, the signals sent
+//! to the whole group, and where it is in its life. A [`Thread`] is the user
+//! side of one task: the process it belongs to, the per-thread signal state,
+//! saved FPU and TLS registers, and the parts `clone` chooses between
+//! sharing and copying: the address space ([`Mm`]), the descriptor table and
+//! the filesystem context.
 //!
 //! A system call reaches all of it from [`sched::current`]: the task's
 //! `user()` is the calling thread, and its `process()` the caller's
 //! process.
 
+mod clone;
 mod exec;
+mod exit;
 mod init;
+pub mod signal;
+mod wait;
 
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
+    vec::Vec,
 };
-use core::{cell::UnsafeCell, fmt, sync::atomic::AtomicI32, sync::atomic::Ordering};
+use core::{
+    cell::UnsafeCell,
+    fmt,
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+};
 
 use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use vfs::{Cred, FdTable, FsContext};
 
+pub use self::clone::{clone, CloneArgs};
 pub use self::exec::execve;
+pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
+use self::signal::Pending;
+pub use self::signal::Restart;
+pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
-    arch::{CurrentArch, Paging, User, UserContext},
-    kprintln,
+    arch::{CurrentArch, Paging, UserContext},
     mm::{
         user::{self, AddressSpace},
         PhysAddr,
     },
-    sched::{self, Task},
+    sched::{self, Task, WaitQueue},
     sync::IrqSpinLock,
+    time::Instant,
 };
 
 /// A process or thread id. Thread ids and process ids share one space;
@@ -61,6 +76,14 @@ pub fn find(pid: Pid) -> Option<Arc<Process>> {
     PROCESSES.lock().get(&pid)?.upgrade()
 }
 
+/// Calls `f` on every process that has not been reaped, in pid order,
+/// under the table's lock. `f` must not create or reap a process.
+pub fn for_each(mut f: impl FnMut(&Arc<Process>)) {
+    for process in PROCESSES.lock().values().filter_map(Weak::upgrade) {
+        f(&process);
+    }
+}
+
 /// How many processes exist, zombies included.
 pub fn count() -> usize {
     PROCESSES
@@ -73,22 +96,29 @@ pub fn count() -> usize {
 /// Whether a live process is in group `pgid`, within session `sid` if
 /// given.
 pub fn group_exists(pgid: Pid, sid: Option<Pid>) -> bool {
-    let processes: alloc::vec::Vec<Arc<Process>> = PROCESSES
-        .lock()
-        .values()
-        .filter_map(Weak::upgrade)
-        .collect();
-    processes.iter().any(|process| {
+    let mut exists = false;
+    for_each(|process| {
         let group = process.group();
-        group.pgid == pgid && sid.is_none_or(|sid| group.sid == sid)
-    })
+        exists |= group.pgid == pgid && sid.is_none_or(|sid| group.sid == sid);
+    });
+    exists
+}
+
+/// Forgets a reaped process: its pid no longer names anything.
+fn release(process: &Process) {
+    PROCESSES.lock().remove(&process.pid);
 }
 
 /// How a process ended, as `wait4` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitStatus {
     Exited(u8),
-    Killed(Signal),
+    /// Killed by a signal; `core` when its default action dumps core,
+    /// which only sets the bit, since no core file is written.
+    Killed {
+        signal: Signal,
+        core: bool,
+    },
 }
 
 impl ExitStatus {
@@ -96,7 +126,7 @@ impl ExitStatus {
     pub fn wait_status(self) -> u32 {
         match self {
             ExitStatus::Exited(code) => u32::from(code) << 8,
-            ExitStatus::Killed(signal) => signal.0,
+            ExitStatus::Killed { signal, core } => signal.0 | if core { 0x80 } else { 0 },
         }
     }
 }
@@ -106,7 +136,7 @@ impl fmt::Display for ExitStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ExitStatus::Exited(code) => write!(f, "{code}"),
-            ExitStatus::Killed(signal) => write!(f, "{}", 128 + signal.0),
+            ExitStatus::Killed { signal, .. } => write!(f, "{}", 128 + signal.0),
         }
     }
 }
@@ -118,26 +148,107 @@ pub struct Group {
     pub sid: Pid,
 }
 
+/// Where a process is in its life. Every thread acts on it on its way back
+/// to user mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Life {
+    Running,
+    /// Stopped by this signal: its threads sleep until `SIGCONT` or
+    /// `SIGKILL`.
+    Stopped(Signal),
+    /// Its threads are on their way out, and the process ends with this
+    /// status: `exit_group`, or a fatal signal.
+    Exiting(ExitStatus),
+    /// Every thread has exited; the parent has not reaped it yet.
+    Zombie(ExitStatus),
+}
+
+/// A stop or continue the parent has not collected with `wait4` yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Stopped(Signal),
+    Continued,
+}
+
+struct State {
+    life: Life,
+    notice: Option<Notice>,
+}
+
+struct Family {
+    /// Init's parent is no process.
+    parent: Weak<Process>,
+    /// Living children and zombies the process has not reaped.
+    children: Vec<Arc<Process>>,
+}
+
 /// A thread group.
 pub struct Process {
     pid: Pid,
-    /// `None` for init.
-    parent: Option<Weak<Process>>,
+    /// What the parent hears when the process ends: the low byte of the
+    /// `clone` flags, usually `SIGCHLD`.
+    exit_signal: Option<Signal>,
+    family: IrqSpinLock<Family>,
     group: IrqSpinLock<Group>,
     cred: IrqSpinLock<Arc<Cred>>,
     personality: IrqSpinLock<Personality>,
     rlimits: IrqSpinLock<[Rlimit; RLIMIT_COUNT]>,
-    /// Set once the last thread has exited: the process is a zombie.
-    exit_status: IrqSpinLock<Option<ExitStatus>>,
+    /// Shared with other processes only through `CLONE_SIGHAND` without
+    /// `CLONE_THREAD`.
+    signal_handlers: IrqSpinLock<Arc<SignalHandlers>>,
+    threads: IrqSpinLock<Vec<Arc<Task>>>,
+    state: IrqSpinLock<State>,
+    /// Signals sent to the process rather than to one of its threads.
+    pending: IrqSpinLock<Pending>,
+    /// `wait4` callers sleep here; children wake it when they stop,
+    /// continue or end.
+    child_events: WaitQueue,
+    /// The threads of a stopped process sleep here.
+    resumed: WaitQueue,
+    /// `execve` waits here for the other threads to go.
+    thread_exited: WaitQueue,
 }
 
 impl Process {
     fn new(
-        parent: Option<&Arc<Process>>,
+        parent: Weak<Process>,
+        exit_signal: Option<Signal>,
         group: Group,
-        cred: Cred,
+        cred: Arc<Cred>,
         personality: Personality,
+        rlimits: [Rlimit; RLIMIT_COUNT],
+        signal_handlers: Arc<SignalHandlers>,
     ) -> Arc<Process> {
+        let process = Arc::new(Process {
+            pid: allocate_pid(),
+            exit_signal,
+            family: IrqSpinLock::new(Family {
+                parent,
+                children: Vec::new(),
+            }),
+            group: IrqSpinLock::new(group),
+            cred: IrqSpinLock::new(cred),
+            personality: IrqSpinLock::new(personality),
+            rlimits: IrqSpinLock::new(rlimits),
+            signal_handlers: IrqSpinLock::new(signal_handlers),
+            threads: IrqSpinLock::new(Vec::new()),
+            state: IrqSpinLock::new(State {
+                life: Life::Running,
+                notice: None,
+            }),
+            pending: IrqSpinLock::new(Pending::default()),
+            child_events: WaitQueue::new(),
+            resumed: WaitQueue::new(),
+            thread_exited: WaitQueue::new(),
+        });
+        PROCESSES
+            .lock()
+            .insert(process.pid, Arc::downgrade(&process));
+        process
+    }
+
+    /// The resource limits a process starts with.
+    fn default_rlimits() -> [Rlimit; RLIMIT_COUNT] {
         let infinite = Rlimit {
             rlim_cur: RLIM_INFINITY,
             rlim_max: RLIM_INFINITY,
@@ -148,31 +259,29 @@ impl Process {
             rlim_cur: vfs::DEFAULT_NOFILE.into(),
             rlim_max: 4096,
         };
-        let process = Arc::new(Process {
-            pid: allocate_pid(),
-            parent: parent.map(Arc::downgrade),
-            group: IrqSpinLock::new(group),
-            cred: IrqSpinLock::new(Arc::new(cred)),
-            personality: IrqSpinLock::new(personality),
-            rlimits: IrqSpinLock::new(rlimits),
-            exit_status: IrqSpinLock::new(None),
-        });
-        PROCESSES
-            .lock()
-            .insert(process.pid, Arc::downgrade(&process));
-        process
+        rlimits
     }
 
     pub fn pid(&self) -> Pid {
         self.pid
     }
 
+    pub fn parent(&self) -> Option<Arc<Process>> {
+        self.family.lock().parent.upgrade()
+    }
+
     /// The parent's pid, 0 for init.
     pub fn ppid(&self) -> Pid {
-        self.parent
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map_or(0, |parent| parent.pid)
+        self.parent().map_or(0, |parent| parent.pid)
+    }
+
+    /// Whether `child` is one of this process's children.
+    pub fn is_parent_of(&self, child: &Process) -> bool {
+        self.family
+            .lock()
+            .children
+            .iter()
+            .any(|candidate| core::ptr::eq(&**candidate, child))
     }
 
     pub fn group(&self) -> Group {
@@ -198,6 +307,19 @@ impl Process {
 
     pub fn set_rlimit(&self, resource: usize, limit: Rlimit) {
         self.rlimits.lock()[resource] = limit;
+    }
+
+    pub fn signal_handlers(&self) -> Arc<SignalHandlers> {
+        self.signal_handlers.lock().clone()
+    }
+
+    pub fn life(&self) -> Life {
+        self.state.lock().life
+    }
+
+    /// Runs `f` on the tasks of the living threads.
+    pub fn with_threads<R>(&self, f: impl FnOnce(&[Arc<Task>]) -> R) -> R {
+        f(&self.threads.lock())
     }
 }
 
@@ -238,21 +360,27 @@ impl SignalHandlers {
         })
     }
 
-    /// The action of `signal`, numbered from 1.
-    pub fn action(&self, signal: usize) -> KernelSigaction {
-        self.actions.lock()[signal - 1]
+    /// An unshared copy, for `clone` without `CLONE_SIGHAND`.
+    fn copy(&self) -> Arc<SignalHandlers> {
+        Arc::new(SignalHandlers {
+            actions: IrqSpinLock::new(*self.actions.lock()),
+        })
     }
 
-    pub fn set_action(&self, signal: usize, action: KernelSigaction) {
-        self.actions.lock()[signal - 1] = action;
+    /// The action of `signal`.
+    pub fn action(&self, signal: Signal) -> KernelSigaction {
+        self.actions.lock()[signal.0 as usize - 1]
+    }
+
+    pub fn set_action(&self, signal: Signal, action: KernelSigaction) {
+        self.actions.lock()[signal.0 as usize - 1] = action;
     }
 
     /// What `execve` does: caught signals go back to their default action,
     /// ignored ones stay ignored.
     fn reset_caught(&self) {
-        const SIG_IGN: u64 = 1;
         for action in self.actions.lock().iter_mut() {
-            if action.sa_handler != SIG_IGN {
+            if action.sa_handler != signal::SIG_IGN {
                 *action = KernelSigaction::zeroed();
             }
         }
@@ -260,11 +388,26 @@ impl SignalHandlers {
 }
 
 /// The signal state of one thread.
-#[derive(Clone, Copy)]
 pub struct ThreadSignals {
     /// Blocked signals, bit `n - 1` for signal `n`.
     pub mask: u64,
     pub altstack: SigaltStack,
+    /// Signals sent to this thread.
+    pending: Pending,
+    /// The mask to restore once a handler is set up or the call returns:
+    /// `rt_sigsuspend` and `ppoll` replace the mask for their wait only.
+    pub saved_mask: Option<u64>,
+}
+
+impl ThreadSignals {
+    fn new(mask: u64, altstack: SigaltStack) -> ThreadSignals {
+        ThreadSignals {
+            mask,
+            altstack,
+            pending: Pending::default(),
+            saved_mask: None,
+        }
+    }
 }
 
 /// The parts of a thread `clone` shares or copies, and `execve` and `exit`
@@ -273,7 +416,40 @@ struct Resources {
     mm: Option<Arc<Mm>>,
     files: Option<Arc<FdTable>>,
     fs: Option<Arc<FsContext>>,
-    signal_handlers: Arc<SignalHandlers>,
+}
+
+impl Resources {
+    fn new(mm: Option<Arc<Mm>>, files: Arc<FdTable>, fs: Arc<FsContext>) -> Resources {
+        Resources {
+            mm,
+            files: Some(files),
+            fs: Some(fs),
+        }
+    }
+}
+
+/// Something one task waits for and another finishes once.
+pub struct Completion {
+    done: AtomicBool,
+    finished: WaitQueue,
+}
+
+impl Completion {
+    pub fn new() -> Arc<Completion> {
+        Arc::new(Completion {
+            done: AtomicBool::new(false),
+            finished: WaitQueue::new(),
+        })
+    }
+
+    pub fn complete(&self) {
+        self.done.store(true, Ordering::Release);
+        self.finished.wake_all();
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
 }
 
 /// The user side of a task.
@@ -282,10 +458,21 @@ pub struct Thread {
     process: Arc<Process>,
     resources: IrqSpinLock<Resources>,
     signals: IrqSpinLock<ThreadSignals>,
+    /// Set when the thread may have something to do on its way back to
+    /// user mode: a signal to take, a stop, or an exit.
+    notify: AtomicBool,
+    /// Another thread's `execve` ends this one.
+    exit_requested: AtomicBool,
+    /// How to restart the system call a signal interrupts.
+    restart: IrqSpinLock<Option<Restart>>,
+    /// Where `restart_syscall` resumes an interrupted sleep.
+    restart_deadline: IrqSpinLock<Option<Instant>>,
     /// `set_tid_address`: where to clear the tid and wake a futex at exit.
-    clear_child_tid: IrqSpinLock<u64>,
+    clear_child_tid: AtomicU64,
     /// `set_robust_list`: the head of the robust futex list.
-    robust_list: IrqSpinLock<u64>,
+    robust_list: AtomicU64,
+    /// The `vfork` parent waits for this until the thread execs or exits.
+    vfork: IrqSpinLock<Option<Arc<Completion>>>,
     /// FPU, SIMD and TLS registers while the task is switched out. Only
     /// the scheduler of the home CPU and the task itself touch it.
     context: UnsafeCell<UserContext>,
@@ -299,31 +486,23 @@ impl Thread {
     fn new(
         tid: Pid,
         process: Arc<Process>,
-        files: Arc<FdTable>,
-        fs: Arc<FsContext>,
-        signal_handlers: Arc<SignalHandlers>,
+        resources: Resources,
+        signals: ThreadSignals,
+        context: UserContext,
     ) -> Thread {
         Thread {
             tid,
             process,
-            resources: IrqSpinLock::new(Resources {
-                mm: None,
-                files: Some(files),
-                fs: Some(fs),
-                signal_handlers,
-            }),
-            signals: IrqSpinLock::new(ThreadSignals {
-                mask: 0,
-                altstack: SigaltStack {
-                    ss_sp: 0,
-                    ss_flags: SS_DISABLE,
-                    _pad: 0,
-                    ss_size: 0,
-                },
-            }),
-            clear_child_tid: IrqSpinLock::new(0),
-            robust_list: IrqSpinLock::new(0),
-            context: UnsafeCell::new(CurrentArch::new_user_context()),
+            resources: IrqSpinLock::new(resources),
+            signals: IrqSpinLock::new(signals),
+            notify: AtomicBool::new(false),
+            exit_requested: AtomicBool::new(false),
+            restart: IrqSpinLock::new(None),
+            restart_deadline: IrqSpinLock::new(None),
+            clear_child_tid: AtomicU64::new(0),
+            robust_list: AtomicU64::new(0),
+            vfork: IrqSpinLock::new(None),
+            context: UnsafeCell::new(context),
         }
     }
 
@@ -351,24 +530,48 @@ impl Thread {
         self.resources.lock().fs.clone().expect("thread has exited")
     }
 
-    pub fn signal_handlers(&self) -> Arc<SignalHandlers> {
-        self.resources.lock().signal_handlers.clone()
+    /// Runs `f` on the thread's signal state. A change that may unblock a
+    /// pending signal must call `notify`.
+    pub fn with_signals<R>(&self, f: impl FnOnce(&mut ThreadSignals) -> R) -> R {
+        f(&mut self.signals.lock())
     }
 
-    pub fn signals(&self) -> ThreadSignals {
-        *self.signals.lock()
+    /// Makes the thread look for signals, stops and exits on its way back
+    /// to user mode.
+    pub fn notify(&self) {
+        self.notify.store(true, Ordering::Release);
     }
 
-    pub fn set_signals(&self, signals: ThreadSignals) {
-        *self.signals.lock() = signals;
+    pub(crate) fn take_notify(&self) -> bool {
+        self.notify.swap(false, Ordering::AcqRel)
+    }
+
+    /// Records how to restart the call a signal is interrupting.
+    pub fn set_restart(&self, restart: Restart) {
+        *self.restart.lock() = Some(restart);
+    }
+
+    pub fn take_restart(&self) -> Option<Restart> {
+        self.restart.lock().take()
+    }
+
+    pub fn take_restart_deadline(&self) -> Option<Instant> {
+        self.restart_deadline.lock().take()
     }
 
     pub fn set_clear_child_tid(&self, address: u64) {
-        *self.clear_child_tid.lock() = address;
+        self.clear_child_tid.store(address, Ordering::Relaxed);
     }
 
     pub fn set_robust_list(&self, head: u64) {
-        *self.robust_list.lock() = head;
+        self.robust_list.store(head, Ordering::Relaxed);
+    }
+
+    /// Lets the `vfork` parent go, once.
+    fn finish_vfork(&self) {
+        if let Some(completion) = self.vfork.lock().take() {
+            completion.complete();
+        }
     }
 
     pub(crate) fn context(&self) -> *mut UserContext {
@@ -387,6 +590,14 @@ impl Thread {
 
 /// `SS_DISABLE`: no alternate signal stack.
 pub const SS_DISABLE: i32 = 2;
+
+/// An alternate signal stack setting that names no stack.
+pub const NO_ALTSTACK: SigaltStack = SigaltStack {
+    ss_sp: 0,
+    ss_flags: SS_DISABLE,
+    _pad: 0,
+    ss_size: 0,
+};
 
 /// The calling task and its user side.
 pub struct Current {
@@ -412,29 +623,4 @@ pub fn current() -> Current {
     let task = sched::current();
     assert!(task.user().is_some(), "a kernel thread has no user side");
     Current { task }
-}
-
-/// Ends the calling thread, and with it the process: every process has a
-/// single thread until `clone` exists. Closes its files, frees its address
-/// space and leaves a zombie for the parent to reap.
-pub fn exit(status: ExitStatus) -> ! {
-    let current = current();
-    let thread = current.thread();
-    let process = thread.process();
-    let released = {
-        let mut resources = thread.resources.lock();
-        (
-            resources.mm.take(),
-            resources.files.take(),
-            resources.fs.take(),
-        )
-    };
-    user::deactivate();
-    drop(released);
-    *process.exit_status.lock() = Some(status);
-    if process.pid == 1 {
-        kprintln!("Epitaph init exited status={status}");
-    }
-    drop(current);
-    sched::exit()
 }

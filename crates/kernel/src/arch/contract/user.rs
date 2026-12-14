@@ -1,3 +1,27 @@
+use abi::{Errno, KernelSigaction, SigaltStack, Siginfo};
+
+use crate::mm::user::AddressSpace;
+
+/// A signal about to be handled: what the signal frame records and where
+/// it goes.
+pub struct SignalDelivery {
+    pub info: Siginfo,
+    pub action: KernelSigaction,
+    /// The mask the frame saves, which `rt_sigreturn` restores.
+    pub mask: u64,
+    /// The alternate signal stack setting the frame saves.
+    pub altstack: SigaltStack,
+    /// The top of the alternate signal stack when the frame goes there;
+    /// `None` puts it below the interrupted stack pointer.
+    pub stack_top: Option<u64>,
+}
+
+/// What `rt_sigreturn` found in a signal frame besides the registers.
+pub struct SignalReturn {
+    pub mask: u64,
+    pub altstack: SigaltStack,
+}
+
 /// Entering user mode, and the user state a task carries between entries.
 pub trait User {
     /// The registers an entry from user space saves at the top of the
@@ -30,6 +54,25 @@ pub trait User {
 
     fn set_tls(value: u64);
 
+    /// Sets the TLS base `context` restores.
+    fn set_context_tls(context: &mut Self::UserContext, tls: u64);
+
+    /// Builds the process personality's signal frame for `delivery` on the
+    /// user stack in `space`, saving `frame` and the running task's FPU and
+    /// SIMD registers, and points `frame` at the handler.
+    fn push_signal_frame(
+        frame: &mut Self::TrapFrame,
+        space: &mut AddressSpace,
+        delivery: &SignalDelivery,
+    ) -> Result<(), Errno>;
+
+    /// `rt_sigreturn`: restores `frame` and the FPU and SIMD registers from
+    /// the signal frame at the user stack pointer.
+    fn pop_signal_frame(
+        frame: &mut Self::TrapFrame,
+        space: &mut AddressSpace,
+    ) -> Result<SignalReturn, Errno>;
+
     /// Restores `frame` and drops to user mode, with this stack empty above
     /// the frame.
     ///
@@ -55,4 +98,16 @@ pub trait TrapFrame: Sized {
     fn syscall_args(&self) -> [u64; 6];
 
     fn set_return(&mut self, value: u64);
+
+    fn return_value(&self) -> u64;
+
+    fn set_sp(&mut self, sp: u64);
+
+    /// Rewinds to the system call instruction with the call's number and
+    /// first argument back in place, so the call runs again.
+    fn restart_syscall(&mut self);
+
+    /// Rewinds to the system call instruction to make call `number`
+    /// instead.
+    fn redirect_syscall(&mut self, number: u64);
 }

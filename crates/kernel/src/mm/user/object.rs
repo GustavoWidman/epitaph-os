@@ -86,3 +86,37 @@ pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
     };
     Some(copy)
 }
+
+/// One page of code, shared read-only by every address space that maps
+/// it, such as the signal return trampoline.
+pub struct Trampoline {
+    frame: PhysAddr,
+}
+
+impl Trampoline {
+    /// A page that starts with `code` and is zero after it.
+    pub fn new(code: &[u8]) -> Option<Trampoline> {
+        let frame = frame::alloc_zeroed_frames(0)?;
+        let len = code.len().min(PAGE_SIZE);
+        unsafe {
+            ptr::copy_nonoverlapping(code.as_ptr(), frame.to_virt().as_ptr::<u8>(), len);
+        }
+        Some(Trampoline { frame })
+    }
+}
+
+impl MemoryObject for Trampoline {
+    fn frame(&self, index: u64) -> Result<PhysAddr, Fault> {
+        if index == 0 {
+            Ok(self.frame)
+        } else {
+            Err(Fault::Bus)
+        }
+    }
+}
+
+impl Drop for Trampoline {
+    fn drop(&mut self) {
+        frame::put_frames(self.frame);
+    }
+}

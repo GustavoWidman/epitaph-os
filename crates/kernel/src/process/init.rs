@@ -3,22 +3,34 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use abi::{OpenFlags, AT_FDCWD};
 use vfs::{Caller, Cred, FdTable, FsContext};
 
-use super::{exit, ExitStatus, Group, Process, SignalHandlers, Thread};
+use super::{
+    exit_thread, ExitStatus, Group, Process, Resources, SignalHandlers, Thread, ThreadSignals,
+    NO_ALTSTACK,
+};
 use crate::{
     arch::{CurrentArch, User},
-    dev, exec, fs, kprintln, sched,
+    exec, fs, kprintln, sched,
 };
 
 const INIT_PATH: &[u8] = b"/init";
 const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 
 /// Mounts the root filesystem and starts `/init` as pid 1 on a new task,
-/// with descriptors 0, 1 and 2 open on the console, which is the
-/// controlling terminal of its session.
+/// with descriptors 0, 1 and 2 open on the console. As on Linux, the
+/// console is nobody's controlling terminal until a session leader asks
+/// for it with `TIOCSCTTY`.
 pub fn start_init() {
     let vfs = fs::init();
     let group = Group { pgid: 1, sid: 1 };
-    let process = Process::new(None, group, Cred::root(), exec::HOST_PERSONALITY);
+    let process = Process::new(
+        alloc::sync::Weak::new(),
+        None,
+        group,
+        Arc::new(Cred::root()),
+        exec::HOST_PERSONALITY,
+        Process::default_rlimits(),
+        SignalHandlers::new(),
+    );
     debug_assert_eq!(process.pid(), 1);
     let files = Arc::new(FdTable::new(vfs::DEFAULT_NOFILE));
     let fs_context = Arc::new(FsContext::new(vfs.root()));
@@ -34,16 +46,16 @@ pub fn start_init() {
             return;
         }
     }
-    dev::console::set_session(group);
     let thread = Thread::new(
         process.pid(),
-        process,
-        files,
-        fs_context,
-        SignalHandlers::new(),
+        process.clone(),
+        Resources::new(None, files, fs_context),
+        ThreadSignals::new(0, NO_ALTSTACK),
+        CurrentArch::new_user_context(),
     );
-    if let Err(err) = sched::spawn_user("init", thread, run_init) {
-        kprintln!("Epitaph init failed: no kernel stack: {err:?}");
+    match sched::spawn_user("init", thread, run_init) {
+        Ok(task) => process.threads.lock().push(task),
+        Err(err) => kprintln!("Epitaph init failed: no kernel stack: {err:?}"),
     }
 }
 
@@ -55,7 +67,7 @@ fn run_init() {
     let envp: Vec<Vec<u8>> = INIT_ENV.iter().map(|var| var.to_vec()).collect();
     if let Err(err) = super::execve(INIT_PATH, argv, envp, frame) {
         kprintln!("Epitaph init failed: cannot run /init: {err:?}");
-        exit(ExitStatus::Exited(127));
+        exit_thread(ExitStatus::Exited(127));
     }
     crate::trap::return_to_user(frame);
     unsafe { CurrentArch::enter_user(frame) }

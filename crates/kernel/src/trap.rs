@@ -1,30 +1,33 @@
 //! What follows an entry from user space, on any architecture: system
-//! calls, page faults, fatal exceptions, and the checks on the way back.
+//! calls, page faults, fatal exceptions, and the work on the way back:
+//! rescheduling and signals.
 
 use core::sync::atomic::Ordering;
 
 use abi::Signal;
 
 use crate::{
-    arch::{Arch, Cpu, CurrentArch, TrapFrame, UserFrame},
-    kprintln,
+    arch::{Arch, Cpu, CurrentArch, TrapFrame},
     mm::{
         user::{Access, Fault},
         VirtAddr, USER_END,
     },
     percpu,
-    process::{self, ExitStatus},
+    process::{
+        self,
+        signal::{self, Restart, BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR},
+    },
     sched,
 };
 
 pub(crate) fn syscall(frame: &mut TrapFrame) {
     CurrentArch::cpu().enable_interrupts();
-    crate::syscall::dispatch(frame);
-    return_to_user(frame);
+    let restart = crate::syscall::dispatch(frame);
+    exit_to_user(frame, restart);
 }
 
 /// A fault on a user address from user mode: resolved through the address
-/// space, or fatal.
+/// space, or a signal.
 pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Access) {
     CurrentArch::cpu().enable_interrupts();
     let resolved = if address < USER_END {
@@ -33,50 +36,52 @@ pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Acces
     } else {
         Err(Fault::Unmapped)
     };
-    match resolved {
-        Ok(()) => return_to_user(frame),
-        Err(Fault::Bus) => kill(frame, Signal::SIGBUS, Some(address)),
-        Err(Fault::OutOfMemory) => kill(frame, Signal::SIGKILL, Some(address)),
-        Err(Fault::Unmapped | Fault::Forbidden) => kill(frame, Signal::SIGSEGV, Some(address)),
+    let fault = match resolved {
+        Ok(()) => None,
+        Err(Fault::Bus) => Some((Signal::SIGBUS, BUS_ADRERR)),
+        Err(Fault::OutOfMemory) => Some((Signal::SIGKILL, signal::SI_KERNEL)),
+        Err(Fault::Unmapped) => Some((Signal::SIGSEGV, SEGV_MAPERR)),
+        Err(Fault::Forbidden) => Some((Signal::SIGSEGV, SEGV_ACCERR)),
+    };
+    if let Some((signal, code)) = fault {
+        signal::force(signal::info_fault(signal, code, address));
     }
+    return_to_user(frame);
 }
 
-/// An exception user code cannot continue from. Until signals are
-/// delivered, it ends the process.
-pub(crate) fn user_exception(frame: &mut TrapFrame, signal: Signal, address: Option<u64>) -> ! {
+/// An exception user code cannot continue from without help: raises
+/// `signal` with `code` for the fault at `address`.
+pub(crate) fn user_exception(frame: &mut TrapFrame, signal: Signal, code: i32, address: u64) {
     CurrentArch::cpu().enable_interrupts();
-    kill(frame, signal, address)
+    signal::force(signal::info_fault(signal, code, address));
+    return_to_user(frame);
 }
 
-fn kill(frame: &TrapFrame, signal: Signal, address: Option<u64>) -> ! {
-    let pid = process::current().process().pid();
-    let name = Signal::ALL
-        .iter()
-        .find(|&&(_, value)| value == signal)
-        .map_or("?", |&(name, _)| name);
-    match address {
-        Some(address) => kprintln!(
-            "Epitaph process killed pid={pid} signal={name} ip={:#x} addr={address:#x}",
-            frame.pc()
-        ),
-        None => kprintln!(
-            "Epitaph process killed pid={pid} signal={name} ip={:#x}",
-            frame.pc()
-        ),
-    }
-    process::exit(ExitStatus::Killed(signal))
+/// The way back to user mode from an interrupt or exception.
+pub(crate) fn return_to_user(frame: &mut TrapFrame) {
+    exit_to_user(frame, None);
 }
 
-/// The last step before user mode: switches away while the time slice is
-/// over (signal delivery will join it here), and returns with interrupts
-/// masked so nothing new can come up before the return.
-pub(crate) fn return_to_user(_frame: &mut TrapFrame) {
+/// The last steps before user mode: switches away while the time slice is
+/// over, takes signals and restarts an interrupted system call, and
+/// returns with interrupts masked so nothing new can come up before the
+/// return.
+fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>) {
     loop {
         CurrentArch::cpu().disable_interrupts();
-        if !percpu::this().need_resched.load(Ordering::Relaxed) {
+        if percpu::this().need_resched.load(Ordering::Relaxed) {
+            CurrentArch::cpu().enable_interrupts();
+            sched::reschedule_if_needed();
+            continue;
+        }
+        let notified = sched::current()
+            .user()
+            .expect("only a user task returns to user mode")
+            .take_notify();
+        if !notified && restart.is_none() {
             return;
         }
         CurrentArch::cpu().enable_interrupts();
-        sched::reschedule_if_needed();
+        signal::deliver(frame, restart.take());
     }
 }

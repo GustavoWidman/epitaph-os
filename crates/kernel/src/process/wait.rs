@@ -1,0 +1,128 @@
+//! `wait4` and `waitid`: a parent collects the end, stop or continue of a
+//! child.
+
+use alloc::sync::Arc;
+
+use abi::{Errno, Signal};
+
+use super::{current, release, signal, ExitStatus, Life, Notice, Pid, Process};
+
+/// Which children a wait looks at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selector {
+    Any,
+    Pid(Pid),
+    Group(Pid),
+}
+
+impl Selector {
+    fn matches(self, child: &Process) -> bool {
+        match self {
+            Selector::Any => true,
+            Selector::Pid(pid) => child.pid == pid,
+            Selector::Group(pgid) => child.group().pgid == pgid,
+        }
+    }
+}
+
+/// What a wait reports, and whether it may block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WaitOptions {
+    pub exited: bool,
+    pub stopped: bool,
+    pub continued: bool,
+    pub nohang: bool,
+    /// Leave the child as it is, so another wait reports it again.
+    pub nowait: bool,
+}
+
+/// What happened to a child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Exited(ExitStatus),
+    Stopped(Signal),
+    Continued,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Waited {
+    pub pid: Pid,
+    pub uid: u32,
+    pub event: Event,
+}
+
+/// Waits for a child `selector` names to do something `options` asks
+/// about, and reaps it if it ended. `Ok(None)` with `nohang` when none has
+/// yet; `ECHILD` when no child matches.
+pub fn wait(selector: Selector, options: WaitOptions) -> Result<Option<Waited>, Errno> {
+    let process = current().process().clone();
+    let outcome = signal::wait(
+        &process.child_events,
+        None,
+        signal::Restart::Sys,
+        || match scan(&process, selector, options) {
+            Err(err) => Some(Err(err)),
+            Ok(Some(waited)) => Some(Ok(Some(waited))),
+            Ok(None) if options.nohang => Some(Ok(None)),
+            Ok(None) => None,
+        },
+    )?;
+    outcome.expect("a wait without a deadline ends with a result")
+}
+
+/// Looks through the children once.
+fn scan(
+    process: &Process,
+    selector: Selector,
+    options: WaitOptions,
+) -> Result<Option<Waited>, Errno> {
+    let mut any = false;
+    let mut found = None;
+    {
+        let family = process.family.lock();
+        for child in family.children.iter() {
+            if !selector.matches(child) {
+                continue;
+            }
+            any = true;
+            let mut state = child.state.lock();
+            let event = match (state.life, state.notice) {
+                (Life::Zombie(status), _) if options.exited => Event::Exited(status),
+                (Life::Stopped(_), Some(Notice::Stopped(signal))) if options.stopped => {
+                    if !options.nowait {
+                        state.notice = None;
+                    }
+                    Event::Stopped(signal)
+                }
+                (Life::Running, Some(Notice::Continued)) if options.continued => {
+                    if !options.nowait {
+                        state.notice = None;
+                    }
+                    Event::Continued
+                }
+                _ => continue,
+            };
+            found = Some((child.clone(), event));
+            break;
+        }
+    }
+    if !any {
+        return Err(Errno::ECHILD);
+    }
+    let Some((child, event)) = found else {
+        return Ok(None);
+    };
+    if matches!(event, Event::Exited(_)) && !options.nowait {
+        process
+            .family
+            .lock()
+            .children
+            .retain(|candidate| !Arc::ptr_eq(candidate, &child));
+        release(&child);
+    }
+    Ok(Some(Waited {
+        pid: child.pid,
+        uid: child.cred().uid,
+        event,
+    }))
+}

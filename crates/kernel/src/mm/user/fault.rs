@@ -36,6 +36,18 @@ impl AddressSpace {
         self.resolve(addr, access, true).map(|_| ())
     }
 
+    /// The frame that backs `addr` if its mapping is shared, faulting it in;
+    /// `None` for a private mapping. `EFAULT` if nothing maps `addr`.
+    pub fn shared_frame(&mut self, addr: VirtAddr) -> Result<Option<PhysAddr>, abi::Errno> {
+        let vma = self.vma_at(addr).ok_or(abi::Errno::EFAULT)?;
+        if vma.sharing != Sharing::Shared {
+            return Ok(None);
+        }
+        self.resolve(addr, Access::Read, true)
+            .map(Some)
+            .map_err(|_| abi::Errno::EFAULT)
+    }
+
     /// Like `handle_fault`, and returns the frame now at `addr`. Without
     /// `check_protection`, a write leaves a private page this address space
     /// owns alone but keeps the mapping's protection, which is how `exec`

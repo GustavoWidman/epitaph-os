@@ -10,6 +10,7 @@ use crate::exception::{
     write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
 };
 use crate::mm::user::Access;
+use crate::process::signal;
 
 use super::{
     apic, gdt,
@@ -159,19 +160,24 @@ extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
             };
             crate::trap::user_page_fault(frame, read_cr2(), access)
         }
-        _ => crate::trap::user_exception(frame, user_signal(vector), None),
+        _ => {
+            let (signal, code) = user_signal(vector);
+            crate::trap::user_exception(frame, signal, code, frame.rip)
+        }
     }
 }
 
-fn user_signal(vector: u8) -> Signal {
+/// The signal and `si_code` Linux raises for an exception from user mode.
+fn user_signal(vector: u8) -> (Signal, i32) {
     match vector {
-        DIVIDE_ERROR_VECTOR | X87_FLOATING_POINT_VECTOR | SIMD_FLOATING_POINT_VECTOR => {
-            Signal::SIGFPE
+        DIVIDE_ERROR_VECTOR => (Signal::SIGFPE, signal::FPE_INTDIV),
+        X87_FLOATING_POINT_VECTOR | SIMD_FLOATING_POINT_VECTOR => {
+            (Signal::SIGFPE, signal::FPE_FLTINV)
         }
-        DEBUG_VECTOR | BREAKPOINT_VECTOR => Signal::SIGTRAP,
-        INVALID_OPCODE_VECTOR => Signal::SIGILL,
-        ALIGNMENT_CHECK_VECTOR => Signal::SIGBUS,
-        _ => Signal::SIGSEGV,
+        DEBUG_VECTOR | BREAKPOINT_VECTOR => (Signal::SIGTRAP, signal::TRAP_BRKPT),
+        INVALID_OPCODE_VECTOR => (Signal::SIGILL, signal::ILL_ILLOPC),
+        ALIGNMENT_CHECK_VECTOR => (Signal::SIGBUS, signal::BUS_ADRALN),
+        _ => (Signal::SIGSEGV, signal::SI_KERNEL),
     }
 }
 

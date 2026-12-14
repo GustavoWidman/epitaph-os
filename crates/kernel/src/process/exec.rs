@@ -1,13 +1,15 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::sync::atomic::Ordering;
 
 use abi::{Errno, OpenFlags, AT_FDCWD};
 use vfs::{Access, Caller, FileType, OpenFile};
 
-use super::{current, Mm};
+use super::{current, signal, Mm, Process};
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
-    exec::{self, Credentials, ExecArgs, ExecFile, Loaded},
+    exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded},
     fs,
+    sched::Task,
 };
 
 /// How many `#!` interpreters one `execve` follows, as Linux allows.
@@ -18,14 +20,56 @@ const MAX_INTERPRETERS: usize = 4;
 /// image is untouched.
 pub fn execve(
     path: &[u8],
-    mut argv: Vec<Vec<u8>>,
+    argv: Vec<Vec<u8>>,
     envp: Vec<Vec<u8>>,
     frame: &mut TrapFrame,
 ) -> Result<(), Errno> {
+    let image = load(path, argv, envp)?;
     let current = current();
     let thread = current.thread();
     let process = thread.process();
-    let cred = process.cred();
+    end_other_threads(process, current.task());
+
+    let mm = Mm::new(image.address_space);
+    mm.activate();
+    let (old, files) = {
+        let mut resources = thread.resources.lock();
+        let old = resources.mm.replace(mm);
+        let files = resources
+            .files
+            .as_mut()
+            .expect("a running thread has files");
+        if Arc::strong_count(files) > 1 {
+            *files = Arc::new(files.fork());
+        }
+        (old, files.clone())
+    };
+    drop(old);
+    files.close_on_exec();
+    *process.personality.lock() = image.personality;
+    {
+        let mut handlers = process.signal_handlers.lock();
+        if Arc::strong_count(&handlers) > 1 {
+            *handlers = handlers.copy();
+        }
+        handlers.reset_caught();
+    }
+    thread.with_signals(|signals| signals.altstack = super::NO_ALTSTACK);
+    thread.set_clear_child_tid(0);
+    thread.set_robust_list(0);
+    thread.finish_vfork();
+    let fresh = CurrentArch::new_user_context();
+    unsafe { CurrentArch::restore_user_context(&fresh) };
+    *frame = TrapFrame::new_user(image.entry.as_u64(), image.stack_pointer.as_u64());
+    Ok(())
+}
+
+/// Loads the program at `path` into a new address space, following `#!`
+/// interpreters.
+fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Image, Errno> {
+    let current = current();
+    let thread = current.thread();
+    let cred = thread.process().cred();
     let (files, fs_context) = (thread.files(), thread.fs());
     let caller = Caller {
         fs: &fs_context,
@@ -63,27 +107,29 @@ pub fn execve(
                 argv = script_argv;
                 path = script.interpreter;
             }
-            Loaded::Image(image) => {
-                let mm = Mm::new(image.address_space);
-                mm.activate();
-                let old = thread.resources.lock().mm.replace(mm);
-                drop(old);
-                *process.personality.lock() = image.personality;
-                files.close_on_exec();
-                thread.signal_handlers().reset_caught();
-                let mut signals = thread.signals();
-                signals.altstack.ss_flags = super::SS_DISABLE;
-                thread.set_signals(signals);
-                thread.set_clear_child_tid(0);
-                thread.set_robust_list(0);
-                let fresh = CurrentArch::new_user_context();
-                unsafe { CurrentArch::restore_user_context(&fresh) };
-                *frame = TrapFrame::new_user(image.entry.as_u64(), image.stack_pointer.as_u64());
-                return Ok(());
-            }
+            Loaded::Image(image) => return Ok(image),
         }
     }
     Err(Errno::ELOOP)
+}
+
+/// Ends every other thread of `process` and waits until they are gone, so
+/// the new image starts with the caller alone.
+fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) {
+    if process.with_threads(|threads| threads.len()) == 1 {
+        return;
+    }
+    process.with_threads(|threads| {
+        for task in threads.iter().filter(|task| !Arc::ptr_eq(task, caller)) {
+            if let Some(thread) = task.user() {
+                thread.exit_requested.store(true, Ordering::Release);
+            }
+        }
+    });
+    signal::wake_others(process, caller);
+    process
+        .thread_exited
+        .wait_until(|| (process.with_threads(|threads| threads.len()) == 1).then_some(()));
 }
 
 /// Opens a regular file the caller may execute.

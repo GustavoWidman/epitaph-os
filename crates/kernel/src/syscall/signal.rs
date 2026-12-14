@@ -1,45 +1,57 @@
-//! Signal dispositions, masks and alternate stacks. The calls keep the
-//! state that delivery will act on.
+//! Signal dispositions, masks and alternate stacks; sending signals;
+//! waiting for them; and coming back from a handler.
 
-use abi::{Errno, KernelSigaction, Personality, SigaltStack, Signal};
+use alloc::sync::Arc;
 
-use super::Result;
+use abi::{Errno, KernelSigaction, Personality, SigaltStack, Siginfo, Signal};
+
+use super::{time::deadline_after, time::read_duration, Result};
 use crate::{
-    process::{current, NSIG, SS_DISABLE},
+    arch::{TrapFrame, UserFrame},
+    process::{
+        self, current,
+        signal::{self, bit, Restart, SIG_DFL, SIG_IGN, SI_TKILL, SI_USER, UNBLOCKABLE},
+        Life, Pid, Process,
+    },
+    sched::{self, Task},
     uaccess,
 };
 
 const SIG_BLOCK: u32 = 0;
 const SIG_UNBLOCK: u32 = 1;
 const SIG_SETMASK: u32 = 2;
-const SS_ONSTACK: i32 = 1;
-const SS_AUTODISARM: i32 = 1 << 31;
-/// `SIGKILL` and `SIGSTOP` can be neither caught nor blocked.
-const UNBLOCKABLE: u64 = bit(Signal::SIGKILL) | bit(Signal::SIGSTOP);
+const SIGNAL_SET_SIZE: u64 = (process::NSIG / 8) as u64;
 
-const fn bit(signal: Signal) -> u64 {
-    1 << (signal.0 - 1)
-}
-
-fn check_set_size(size: u64) -> Result<()> {
-    if size == (NSIG / 8) as u64 {
+/// `EINVAL` unless `size` is the size of the kernel signal set.
+pub(super) fn check_set_size(size: u64) -> Result<()> {
+    if size == SIGNAL_SET_SIZE {
         Ok(())
     } else {
         Err(Errno::EINVAL)
     }
 }
 
-pub fn rt_sigaction(signal: u32, act: u64, old: u64, set_size: u64) -> Result {
+/// A signal number from user space, 0 included for the existence checks
+/// of `kill`.
+fn signal_number(number: u32) -> Result<Option<Signal>> {
+    match number {
+        0 => Ok(None),
+        n if signal::valid(n) => Ok(Some(Signal(n))),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+pub fn rt_sigaction(number: u32, act: u64, old: u64, set_size: u64) -> Result {
     check_set_size(set_size)?;
-    let number = signal as usize;
-    if !(1..=NSIG).contains(&number) {
+    let Some(signal) = signal_number(number)? else {
+        return Err(Errno::EINVAL);
+    };
+    if act != 0 && UNBLOCKABLE & bit(signal) != 0 {
         return Err(Errno::EINVAL);
     }
-    if act != 0 && UNBLOCKABLE & bit(Signal(signal)) != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let handlers = current().thread().signal_handlers();
-    let previous = handlers.action(number);
+    let process = current().process().clone();
+    let handlers = process.signal_handlers();
+    let previous = handlers.action(signal);
     let new = match act {
         0 => None,
         address => {
@@ -52,7 +64,20 @@ pub fn rt_sigaction(signal: u32, act: u64, old: u64, set_size: u64) -> Result {
         uaccess::write(old, &previous)?;
     }
     if let Some(action) = new {
-        handlers.set_action(number, action);
+        handlers.set_action(signal, action);
+        // A signal that is now ignored stops being pending, as on Linux.
+        let ignored = action.sa_handler == SIG_IGN
+            || (action.sa_handler == SIG_DFL
+                && [
+                    Signal::SIGCHLD,
+                    Signal::SIGCONT,
+                    Signal::SIGURG,
+                    Signal::SIGWINCH,
+                ]
+                .contains(&signal));
+        if ignored {
+            signal::discard(&process, bit(signal));
+        }
     }
     Ok(0)
 }
@@ -60,53 +85,246 @@ pub fn rt_sigaction(signal: u32, act: u64, old: u64, set_size: u64) -> Result {
 pub fn rt_sigprocmask(how: u32, set: u64, old: u64, set_size: u64) -> Result {
     check_set_size(set_size)?;
     let current = current();
-    let mut signals = current.thread().signals();
-    let previous = signals.mask;
-    if set != 0 {
-        let set: u64 = uaccess::read(set)?;
-        signals.mask = match how {
-            SIG_BLOCK => previous | set,
-            SIG_UNBLOCK => previous & !set,
-            SIG_SETMASK => set,
-            _ => return Err(Errno::EINVAL),
-        } & !UNBLOCKABLE;
+    let thread = current.thread();
+    let set = match set {
+        0 => None,
+        address => Some(uaccess::read::<u64>(address)?),
+    };
+    if set.is_some() && !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
+        return Err(Errno::EINVAL);
     }
+    let previous = thread.with_signals(|signals| {
+        let previous = signals.mask;
+        if let Some(set) = set {
+            signals.mask = match how {
+                SIG_BLOCK => previous | set,
+                SIG_UNBLOCK => previous & !set,
+                _ => set,
+            } & !UNBLOCKABLE;
+        }
+        previous
+    });
+    thread.notify();
     if old != 0 {
         uaccess::write(old, &previous)?;
     }
-    current.thread().set_signals(signals);
     Ok(0)
 }
 
-/// No handler runs yet, so the thread is never on its alternate stack.
-pub fn sigaltstack(personality: Personality, new: u64, old: u64) -> Result {
+pub fn rt_sigpending(set: u64, set_size: u64) -> Result {
+    if set_size > SIGNAL_SET_SIZE {
+        return Err(Errno::EINVAL);
+    }
+    let mask = current().thread().with_signals(|signals| signals.mask);
+    let pending = signal::pending_set() & mask;
+    uaccess::copy_to_user(set, &pending.to_ne_bytes()[..set_size as usize])?;
+    Ok(0)
+}
+
+/// `rt_sigsuspend`: waits with `mask` in place until a signal is taken.
+/// The handler's frame saves the mask from before the call.
+pub fn rt_sigsuspend(mask: u64, set_size: u64) -> Result {
+    check_set_size(set_size)?;
+    let mask: u64 = uaccess::read(mask)?;
+    current().thread().with_signals(|signals| {
+        signals.saved_mask = Some(signals.mask);
+        signals.mask = mask & !UNBLOCKABLE;
+    });
+    pause()
+}
+
+/// `pause`: waits until a signal is taken.
+pub fn pause() -> Result {
+    sched::sleep_until_woken(None, signal::pending);
+    Err(signal::interrupted(Restart::NoHandler))
+}
+
+/// `rt_sigtimedwait`: takes a pending signal in `set` without running its
+/// handler, waiting up to `timeout` for one.
+pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> Result {
+    check_set_size(set_size)?;
+    let set = uaccess::read::<u64>(set)? & !UNBLOCKABLE;
+    let deadline = match timeout {
+        0 => None,
+        address => Some(deadline_after(read_duration(address)?)),
+    };
+    let thread_signals = |f: &mut dyn FnMut(&mut process::ThreadSignals)| {
+        current().thread().with_signals(|signals| f(signals));
+    };
+    loop {
+        if let Some(taken) = signal::dequeue(!set) {
+            if info != 0 {
+                uaccess::write(info, &taken)?;
+            }
+            return Ok(taken.si_signo as u64);
+        }
+        if deadline.is_some_and(|deadline| crate::time::now() >= deadline) {
+            return Err(Errno::EAGAIN);
+        }
+        // Unblock the awaited signals for the wait only, so sending one
+        // wakes the thread.
+        let mut saved = 0;
+        thread_signals(&mut |signals| {
+            saved = signals.mask;
+            signals.mask &= !set;
+        });
+        sched::sleep_until_woken(deadline, signal::pending);
+        thread_signals(&mut |signals| signals.mask = saved);
+        if signal::pending_set() & set == 0 && signal::pending() {
+            return Err(Errno::EINTR);
+        }
+    }
+}
+
+pub fn rt_sigreturn(frame: &mut TrapFrame) -> Result {
+    Ok(signal::sigreturn(frame))
+}
+
+pub fn sigaltstack(personality: Personality, frame: &TrapFrame, new: u64, old: u64) -> Result {
     let current = current();
-    let mut signals = current.thread().signals();
+    let thread = current.thread();
+    let sp = frame.sp();
+    let stack = thread.with_signals(|signals| signals.altstack);
     if old != 0 {
-        uaccess::write(old, &signals.altstack)?;
+        let reported = SigaltStack {
+            ss_flags: signal::stack_flags(&stack, sp),
+            ..stack
+        };
+        uaccess::write(old, &reported)?;
     }
     if new != 0 {
-        let stack: SigaltStack = uaccess::read(new)?;
-        let mode = stack.ss_flags & !SS_AUTODISARM;
-        if mode == SS_DISABLE {
-            signals.altstack = SigaltStack {
-                ss_sp: 0,
-                ss_flags: SS_DISABLE,
-                _pad: 0,
-                ss_size: 0,
-            };
-        } else if mode == 0 || mode == SS_ONSTACK {
-            if stack.ss_size < personality.min_sigstksz() as u64 {
-                return Err(Errno::ENOMEM);
-            }
-            signals.altstack = SigaltStack {
-                ss_flags: stack.ss_flags & SS_AUTODISARM,
-                ..stack
-            };
-        } else {
-            return Err(Errno::EINVAL);
+        let requested: SigaltStack = uaccess::read(new)?;
+        if signal::on_stack(&stack, sp) {
+            return Err(Errno::EPERM);
         }
-        current.thread().set_signals(signals);
+        let setting = signal::valid_altstack(requested).ok_or(Errno::EINVAL)?;
+        if setting.ss_flags & process::SS_DISABLE == 0
+            && setting.ss_size < personality.min_sigstksz() as u64
+        {
+            return Err(Errno::ENOMEM);
+        }
+        thread.with_signals(|signals| signals.altstack = setting);
     }
     Ok(0)
+}
+
+/// The `siginfo_t` of a signal the caller sends.
+fn sent_by_caller(signal: Signal, code: i32) -> Siginfo {
+    let current = current();
+    let process = current.process();
+    signal::info_from(signal, code, process.pid(), process.cred().uid)
+}
+
+pub fn kill(pid: Pid, number: u32) -> Result {
+    let signal = signal_number(number)?;
+    let info = signal.map(|signal| sent_by_caller(signal, SI_USER));
+    let check_only = Signal(0);
+    match pid {
+        pid if pid > 0 => {
+            let target = process::find(pid).ok_or(Errno::ESRCH)?;
+            if !signal::may_signal(&target, signal.unwrap_or(check_only)) {
+                return Err(Errno::EPERM);
+            }
+            if let Some(info) = info {
+                signal::send_process(&target, info)?;
+            }
+            Ok(0)
+        }
+        -1 => match info {
+            Some(info) => signal::send_all(info).map(|()| 0),
+            None => Ok(0),
+        },
+        pid if pid == i32::MIN => Err(Errno::ESRCH),
+        pid => {
+            let pgid = if pid == 0 {
+                current().process().group().pgid
+            } else {
+                -pid
+            };
+            let info = info.unwrap_or_else(|| signal::info(check_only, SI_USER));
+            match signal {
+                Some(_) => signal::send_group(pgid, info, true),
+                None if process::group_exists(pgid, None) => Ok(()),
+                None => Err(Errno::ESRCH),
+            }
+            .map(|()| 0)
+        }
+    }
+}
+
+/// The thread `tid`, in process `tgid` when given.
+fn find_thread(tgid: Option<Pid>, tid: Pid) -> Result<(Arc<Process>, Arc<Task>)> {
+    if tid <= 0 || tgid.is_some_and(|tgid| tgid <= 0) {
+        return Err(Errno::EINVAL);
+    }
+    let search = |process: &Arc<Process>| {
+        process.with_threads(|threads| {
+            threads
+                .iter()
+                .find(|task| task.user().is_some_and(|thread| thread.tid() == tid))
+                .cloned()
+        })
+    };
+    if let Some(tgid) = tgid {
+        let process = process::find(tgid).ok_or(Errno::ESRCH)?;
+        let task = search(&process).ok_or(Errno::ESRCH)?;
+        return Ok((process, task));
+    }
+    let mut found = None;
+    process::for_each(|process| {
+        if found.is_none() && !matches!(process.life(), Life::Zombie(_)) {
+            found = search(process).map(|task| (process.clone(), task));
+        }
+    });
+    found.ok_or(Errno::ESRCH)
+}
+
+fn send_to_thread(tgid: Option<Pid>, tid: Pid, number: u32, info: Option<Siginfo>) -> Result {
+    let signal = signal_number(number)?;
+    let (process, task) = find_thread(tgid, tid)?;
+    if !signal::may_signal(&process, signal.unwrap_or(Signal(0))) {
+        return Err(Errno::EPERM);
+    }
+    if let Some(signal) = signal {
+        let info = info.unwrap_or_else(|| sent_by_caller(signal, SI_TKILL));
+        signal::send_thread(&task, info)?;
+    }
+    Ok(0)
+}
+
+pub fn tkill(tid: Pid, number: u32) -> Result {
+    send_to_thread(None, tid, number, None)
+}
+
+pub fn tgkill(tgid: Pid, tid: Pid, number: u32) -> Result {
+    send_to_thread(Some(tgid), tid, number, None)
+}
+
+/// The `siginfo_t` a caller of `rt_sigqueueinfo` passes. Only a process
+/// signalling itself may claim the codes the kernel uses.
+fn queued_info(tgid: Pid, number: u32, address: u64) -> Result<Siginfo> {
+    let mut info: Siginfo = uaccess::read(address)?;
+    if (info.si_code >= 0 || info.si_code == SI_TKILL) && tgid != current().process().pid() {
+        return Err(Errno::EPERM);
+    }
+    info.si_signo = number as i32;
+    Ok(info)
+}
+
+pub fn rt_sigqueueinfo(tgid: Pid, number: u32, info: u64) -> Result {
+    let signal = signal_number(number)?;
+    let info = queued_info(tgid, number, info)?;
+    let target = process::find(tgid).ok_or(Errno::ESRCH)?;
+    if !signal::may_signal(&target, signal.unwrap_or(Signal(0))) {
+        return Err(Errno::EPERM);
+    }
+    if signal.is_some() {
+        signal::send_process(&target, info)?;
+    }
+    Ok(0)
+}
+
+pub fn rt_tgsigqueueinfo(tgid: Pid, tid: Pid, number: u32, info: u64) -> Result {
+    let info = queued_info(tgid, number, info)?;
+    send_to_thread(Some(tgid), tid, number, Some(info))
 }

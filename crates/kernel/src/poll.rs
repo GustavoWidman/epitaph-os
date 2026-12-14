@@ -5,7 +5,13 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{sched::WaitQueue, time::Instant};
+use abi::Errno;
+
+use crate::{
+    process::signal::{self, Restart},
+    sched::WaitQueue,
+    time::Instant,
+};
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static POLLERS: WaitQueue = WaitQueue::new();
@@ -21,10 +27,12 @@ pub fn notify() {
     POLLERS.wake_all();
 }
 
-/// Blocks until a `notify` after `seen` was read, or `deadline` passes.
-/// Reports whether a notification came.
-pub fn wait(seen: u64, deadline: Option<Instant>) -> bool {
-    POLLERS
-        .wait_until_deadline(deadline, || (generation() != seen).then_some(()))
-        .is_some()
+/// Blocks until a `notify` after `seen` was read, or `deadline` passes,
+/// and reports whether a notification came. A signal interrupts the wait
+/// with `EINTR`; the call restarts only when no handler runs.
+pub fn wait(seen: u64, deadline: Option<Instant>) -> Result<bool, Errno> {
+    let woke = signal::wait(&POLLERS, deadline, Restart::NoHandler, || {
+        (generation() != seen).then_some(())
+    })?;
+    Ok(woke.is_some())
 }

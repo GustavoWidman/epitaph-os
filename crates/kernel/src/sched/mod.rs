@@ -212,6 +212,38 @@ pub fn sleep(duration: Duration) {
     sleep_until(time::now() + duration);
 }
 
+/// Blocks the current task until `woken` holds, or `deadline` passes, and
+/// reports whether `woken` held. A waker changes what `woken` reads, then
+/// calls `wake` on the task; `woken` is checked again after the task is
+/// marked blocked, so that wakeup is never lost.
+pub fn sleep_until_woken(deadline: Option<Instant>, mut woken: impl FnMut() -> bool) -> bool {
+    let task = current();
+    let key = deadline.map(|deadline| (deadline, task.id()));
+    let result = loop {
+        if woken() {
+            break true;
+        }
+        if deadline.is_some_and(|deadline| time::now() >= deadline) {
+            break false;
+        }
+        prepare_to_block(&task);
+        if let Some(key) = key {
+            let mut sched = percpu::this().sched.lock();
+            sched.sleepers.insert(key, task.clone());
+            CurrentArch::arm_timer(sched.next_deadline());
+        }
+        if woken() {
+            cancel_block(&task);
+            break true;
+        }
+        schedule();
+    };
+    if let Some(key) = key {
+        percpu::this().sched.lock().sleepers.remove(&key);
+    }
+    result
+}
+
 /// The timer interrupt: wakes due sleepers, ends the slice, rearms.
 pub(crate) fn on_timer_interrupt() {
     let cpu = percpu::this();
