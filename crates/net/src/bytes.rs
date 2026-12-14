@@ -239,6 +239,10 @@ pub struct Packet {
     pub payload: Payload,
     /// The checksums need no checking: the packet never left the machine.
     pub trusted: bool,
+    /// A TCP super-segment's MSS: the output path splits the packet into
+    /// segments of this many payload bytes, by device segmentation offload
+    /// or `gso::segment`.
+    pub gso: Option<u16>,
 }
 
 impl Packet {
@@ -249,6 +253,7 @@ impl Packet {
             head_len: head.len(),
             payload,
             trusted,
+            gso: None,
         };
         packet.head[..head.len()].copy_from_slice(head);
         packet
@@ -261,6 +266,7 @@ impl Packet {
             head_len: 0,
             payload: Payload::from_bytes(bytes),
             trusted: false,
+            gso: None,
         }
     }
 

@@ -58,6 +58,12 @@ pub struct Config {
     pub tos: u8,
     /// The packets never leave the machine, so checksums are skipped.
     pub trusted: bool,
+    /// The most payload one packet may carry when the output path segments
+    /// it: whole segments of the MSS, the packet marked with the MSS in
+    /// `Packet::gso`. Below one MSS, every packet is one segment.
+    /// Congestion control, Nagle, retransmission and SACK count in MSS
+    /// either way.
+    pub segment_limit: usize,
 }
 
 impl Default for Config {
@@ -76,6 +82,7 @@ impl Default for Config {
             ttl: 64,
             tos: 0,
             trusted: false,
+            segment_limit: 0,
         }
     }
 }

@@ -1148,9 +1148,10 @@ impl Connection {
             }
         }
         let length = payload.len();
+        let segments = length.div_ceil(self.mss).max(1) as u32;
         let end = seq + length + usize::from(syn) + usize::from(flags.has(Flags::FIN));
         if length > 0 {
-            self.stats.data_segs_out += 1;
+            self.stats.data_segs_out += segments;
             self.stats.last_data_sent = now;
             if seq < self.snd_max {
                 self.stats.retransmitted += 1;
@@ -1182,8 +1183,12 @@ impl Connection {
             self.ack_at = None;
             self.unacked_segments = 0;
         }
-        self.stats.segs_out += 1;
-        out.send(build(&self.route(), &header, payload));
+        self.stats.segs_out += segments;
+        let mut packet = build(&self.route(), &header, payload);
+        if length > self.mss {
+            packet.gso = Some(self.mss as u16);
+        }
+        out.send(packet);
     }
 
     /// Sends what may be sent now: the SYN, data the windows allow, a FIN,
@@ -1282,7 +1287,8 @@ impl Connection {
             let unsent = self.snd_end.since(self.snd_nxt);
             let window = self.snd_wnd.min(self.cwnd);
             let room = (self.snd_una + window).since(self.snd_nxt);
-            let mut length = self.mss.min(unsent).min(room);
+            let limit = self.mss.max(self.config.segment_limit);
+            let mut length = limit.min(unsent).min(room);
             if self.snd_nxt < self.snd_max {
                 if let Some((hole_start, hole_end)) = self.scoreboard.next_hole(self.snd_nxt) {
                     if hole_start == self.snd_nxt {
@@ -1312,7 +1318,10 @@ impl Connection {
                     break;
                 }
             }
-            let payload = self.send.payload(self.snd_nxt.since(self.snd_una), length);
+            let mut payload = self.send.payload(self.snd_nxt.since(self.snd_una), length);
+            // A super-segment carries whole segments: a partial one goes
+            // alone, through the checks above.
+            payload.truncate(whole_segments(payload.len(), self.mss));
             let length = payload.len();
             let fin = fin && self.snd_nxt + length == self.snd_end;
             if length == 0 && !fin {
@@ -1328,7 +1337,7 @@ impl Connection {
             let seq = self.snd_nxt;
             self.transmit(now, seq, flags, payload, out);
             self.snd_nxt = seq + length + usize::from(fin);
-            if length == self.mss.min(unsent) || fin {
+            if length >= self.mss.min(unsent) || fin {
                 self.cork_at = None;
             }
             if fin {
@@ -1422,6 +1431,16 @@ fn advertised_mss(remote: SocketAddr, mtu: usize) -> usize {
     ip::max_payload(remote.ip(), mtu)
         .saturating_sub(tcp::HEADER)
         .clamp(64, 65535)
+}
+
+/// `length` cut to a multiple of `mss` when it spans more than one
+/// segment.
+fn whole_segments(length: usize, mss: usize) -> usize {
+    if length > mss {
+        length - length % mss
+    } else {
+        length
+    }
 }
 
 fn default_mss(remote: SocketAddr) -> usize {
