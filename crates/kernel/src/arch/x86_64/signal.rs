@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     arch::{contract::user::User, SignalDelivery, SignalReturn},
-    mm::{user::AddressSpace, VirtAddr},
+    mm::{user::AddressSpace, VirtAddr, USER_END},
 };
 
 const RED_ZONE: u64 = 128;
@@ -44,6 +44,17 @@ const UC_FLAGS: u64 = 0x2 | 0x4;
 const RFLAGS_USER: u64 = 0x5_0dd5;
 /// The `MXCSR_MASK` of a CPU whose FXSAVE image leaves the field zero.
 const MXCSR_MASK_DEFAULT: u32 = 0xffbf;
+
+/// Refuses a program counter past the user half. `iretq` to one that is
+/// not canonical faults in the kernel, after the switch back to the user
+/// GS base, so no frame may carry one to user mode.
+fn check_user_pc(pc: u64) -> Result<(), Errno> {
+    if pc < USER_END {
+        Ok(())
+    } else {
+        Err(Errno::EFAULT)
+    }
+}
 
 fn copy_out(space: &mut AddressSpace, address: u64, bytes: &[u8]) -> Result<(), Errno> {
     space.copy_to_user(VirtAddr::new(address), bytes)
@@ -69,6 +80,7 @@ pub(super) fn push(
     if action.sa_flags & SigactionFlags::SA_RESTORER.0 == 0 {
         return Err(Errno::EFAULT);
     }
+    check_user_pc(action.sa_handler)?;
     let top = delivery
         .stack_top
         .unwrap_or(frame.rsp.wrapping_sub(RED_ZONE));
@@ -144,6 +156,7 @@ pub(super) fn pop(frame: &mut TrapFrame, space: &mut AddressSpace) -> Result<Sig
     let base = frame.rsp.wrapping_sub(8);
     let ucontext: Ucontext = read(space, base + UCONTEXT_OFFSET)?;
     let sc = ucontext.uc_mcontext;
+    check_user_pc(sc.rip)?;
 
     let mut context = X86_64::new_user_context();
     if sc.fpstate != 0 {

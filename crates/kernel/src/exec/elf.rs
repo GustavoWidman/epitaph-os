@@ -146,6 +146,12 @@ pub(super) fn load(
     if high + bias > USER_END {
         return Err(Errno::ENOEXEC);
     }
+    // The first instruction must be a user address: on x86_64 a
+    // non-canonical one would fault in the kernel's return to user mode.
+    let entry = entry
+        .checked_add(bias)
+        .filter(|&entry| entry < USER_END)
+        .ok_or(Errno::ENOEXEC)?;
 
     let name: Arc<[u8]> = Arc::from(path);
     for ph in loads() {
@@ -169,10 +175,15 @@ pub(super) fn load(
 
     Ok(LoadedElf {
         personality,
-        entry: VirtAddr::new(entry + bias),
+        entry: VirtAddr::new(entry),
         bias,
         end: VirtAddr::new(high + bias),
-        phdr: VirtAddr::new(if phdr == 0 { 0 } else { phdr + bias }),
+        // `PT_PHDR` is unchecked, as on Linux: `AT_PHDR` only reports it.
+        phdr: VirtAddr::new(if phdr == 0 {
+            0
+        } else {
+            phdr.wrapping_add(bias)
+        }),
         phnum,
         interpreter,
         executable_stack,
