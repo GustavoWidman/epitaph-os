@@ -19,7 +19,7 @@ use net::{
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
-    inode_number,
+    next_inode,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
     Common, Family, Queue, DEFAULT_TTL,
 };
@@ -250,6 +250,7 @@ pub struct RawSocket {
     pub family: Family,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
+    ino: u64,
 }
 
 impl RawSocket {
@@ -268,6 +269,7 @@ impl RawSocket {
                 error: None,
             }),
             head: Arc::new(Head::new()),
+            ino: next_inode(),
         });
         let mut raw = RAW.lock();
         raw.retain(|socket| socket.strong_count() > 0);
@@ -468,10 +470,10 @@ impl FileOps for RawSocket {
     }
 
     fn name(&self) -> Vec<u8> {
-        format!("socket:[{}]", inode_number(self)).into_bytes()
+        format!("socket:[{}]", self.ino).into_bytes()
     }
 
     fn inode(&self) -> AnonymousInode {
-        super::socket_inode(inode_number(self))
+        super::socket_inode(self.ino)
     }
 }

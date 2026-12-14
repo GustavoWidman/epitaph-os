@@ -30,7 +30,7 @@ use net::{
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
-    errno, flow_hash, initial_sequence, inode_number, now,
+    errno, flow_hash, initial_sequence, next_inode, now,
     ports::{Entry, Ports},
     Common, Family, Queue, LOOPBACK_MTU,
 };
@@ -216,6 +216,7 @@ pub struct TcpSocket {
     /// in nanoseconds of the stack's clock; 0 before. Read without the
     /// lock when a new connection looks for addresses.
     time_wait_since: AtomicU64,
+    ino: u64,
 }
 
 /// What a send copies from.
@@ -289,6 +290,7 @@ impl TcpSocket {
             }),
             head: Arc::new(Head::new()),
             time_wait_since: AtomicU64::new(0),
+            ino: next_inode(),
         })
     }
 
@@ -1250,11 +1252,7 @@ impl TcpSocket {
             send_queue,
             receive_queue,
             uid: state.options.common.uid,
-            inode: if state.released {
-                0
-            } else {
-                inode_number(self)
-            },
+            inode: if state.released { 0 } else { self.ino },
             v6: self.family == Family::V6,
         }
     }
@@ -1396,10 +1394,10 @@ impl FileOps for TcpSocket {
     }
 
     fn name(&self) -> Vec<u8> {
-        format!("socket:[{}]", inode_number(self)).into_bytes()
+        format!("socket:[{}]", self.ino).into_bytes()
     }
 
     fn inode(&self) -> AnonymousInode {
-        super::socket_inode(inode_number(self))
+        super::socket_inode(self.ino)
     }
 }

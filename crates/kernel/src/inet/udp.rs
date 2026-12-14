@@ -23,7 +23,7 @@ use net::{
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
-    destination, inode_number,
+    destination, next_inode,
     ports::{Entry, Ports},
     Common, Family, Queue,
 };
@@ -165,6 +165,7 @@ pub struct UdpSocket {
     pub family: Family,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
+    ino: u64,
 }
 
 impl UdpSocket {
@@ -186,6 +187,7 @@ impl UdpSocket {
                 drops: 0,
             }),
             head: Arc::new(Head::new()),
+            ino: next_inode(),
         })
     }
 
@@ -455,7 +457,7 @@ impl UdpSocket {
             send_queue: 0,
             receive_queue: state.inbox.queued() as u32,
             uid: state.options.uid,
-            inode: inode_number(self),
+            inode: self.ino,
             v6: self.family == Family::V6,
         }
     }
@@ -541,10 +543,10 @@ impl FileOps for UdpSocket {
     }
 
     fn name(&self) -> Vec<u8> {
-        format!("socket:[{}]", inode_number(self)).into_bytes()
+        format!("socket:[{}]", self.ino).into_bytes()
     }
 
     fn inode(&self) -> AnonymousInode {
-        super::socket_inode(inode_number(self))
+        super::socket_inode(self.ino)
     }
 }
