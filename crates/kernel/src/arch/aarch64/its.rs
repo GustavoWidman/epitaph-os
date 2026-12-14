@@ -1,0 +1,322 @@
+//! LPIs and the GICv3 interrupt translation service, which turn a PCI
+//! device's MSI-X writes into interrupts.
+//!
+//! A device writes its event number to the ITS's `GITS_TRANSLATER`, and the
+//! bus tags the write with the device's ID, which on QEMU `virt` (whose IORT
+//! maps root-complex requester IDs one to one) is its PCI requester ID. The
+//! ITS looks the device up in its device table, the event in that device's
+//! interrupt translation table, and raises the LPI found there on the
+//! redistributor of the collection the event belongs to. The kernel keeps
+//! one collection per CPU, numbered like the CPU.
+//!
+//! Every redistributor shares one LPI configuration table, a byte per LPI
+//! with its priority and enable bit, and has a pending table of its own.
+//! The kernel hands out LPIs from 8192 up, and names each by its distance
+//! from 8192 as its `irq` slot.
+
+use alloc::{collections::BTreeMap, vec::Vec};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+
+use spin::Once;
+
+use crate::{
+    irq::{Msi, SLOTS},
+    mm::{frame, paging::map_mmio, PhysAddr},
+    percpu::MAX_CPUS,
+    sync::IrqSpinLock,
+};
+
+pub(super) const FIRST_LPI: u32 = 8192;
+/// LPI IDs have this many bits, so the configuration table covers
+/// `FIRST_LPI..1 << LPI_ID_BITS`.
+const LPI_ID_BITS: u32 = 14;
+const LPI_COUNT: usize = (1 << LPI_ID_BITS) - FIRST_LPI as usize;
+const LPI_PRIORITY: u8 = 0xa0;
+const LPI_ENABLE: u8 = 1;
+/// Bit 1 of a configuration byte is reserved, one.
+const LPI_RES1: u8 = 1 << 1;
+
+pub(super) const GICD_TYPER_LPIS: u32 = 1 << 17;
+const GICR_CTLR_ENABLE_LPIS: u32 = 1;
+const GICR_PROPBASER: usize = 0x70;
+const GICR_PENDBASER: usize = 0x78;
+const PENDBASER_PTZ: u64 = 1 << 62;
+
+const GITS_SIZE: usize = 0x2_0000;
+const GITS_CTLR: usize = 0x0000;
+const GITS_TYPER: usize = 0x0008;
+const GITS_CBASER: usize = 0x0080;
+const GITS_CWRITER: usize = 0x0088;
+const GITS_CREADR: usize = 0x0090;
+const GITS_BASER: usize = 0x0100;
+const GITS_TRANSLATER: u64 = 0x1_0040;
+const GITS_CTLR_ENABLED: u32 = 1;
+const GITS_TYPER_PTA: u64 = 1 << 19;
+const BASER_TYPE_DEVICES: u64 = 1;
+const BASER_TYPE_COLLECTIONS: u64 = 4;
+
+const VALID: u64 = 1 << 63;
+/// Normal memory, inner write-back read- and write-allocate, inner
+/// shareable: the attributes of every table the GIC reads, in the field
+/// layout of the redistributor registers (`PROPBASER`, `PENDBASER`) and of
+/// the ITS registers (`CBASER`, `BASER`).
+const REDIST_CACHEABLE: u64 = (0b111 << 7) | (0b01 << 10);
+const ITS_CACHEABLE: u64 = (0b111 << 59) | (0b01 << 10);
+
+const PAGE: usize = 4096;
+/// The command queue: one page of 32-byte commands.
+const COMMANDS: usize = PAGE / 32;
+/// Events each device may have: its translation table's size.
+const EVENTS_PER_DEVICE: u32 = 64;
+/// The device table covers device IDs below this, bus 0 to 31.
+const DEVICE_IDS: u64 = 1 << 13;
+
+/// The physical address of the LPI configuration table, zero while the
+/// kernel uses no LPIs.
+static PROPERTIES: AtomicU64 = AtomicU64::new(0);
+/// Each CPU's redistributor as an ITS command may name it: its physical
+/// address and its processor number. `GITS_TYPER.PTA` says which.
+static REDISTRIBUTORS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
+static PROCESSORS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
+static ITS: Once<Its> = Once::new();
+
+struct Its {
+    mmio: usize,
+    phys: u64,
+    physical_targets: bool,
+    itt_entry_size: usize,
+    /// The command queue page, through the direct map.
+    queue: IrqSpinLock<usize>,
+    state: IrqSpinLock<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Events handed out so far per mapped device.
+    devices: BTreeMap<u32, u32>,
+    /// The collections already mapped to their CPU, a bit each.
+    collections: u64,
+}
+
+static NEXT_LPI: AtomicU32 = AtomicU32::new(FIRST_LPI);
+
+/// Allocates the LPI configuration table every redistributor shares, all
+/// LPIs disabled, when the distributor supports LPIs and an ITS exists.
+pub(super) fn init_lpis(gicd_typer: u32, its_bases: &[u64]) {
+    if gicd_typer & GICD_TYPER_LPIS == 0 || its_bases.is_empty() {
+        return;
+    }
+    let order = LPI_COUNT
+        .div_ceil(PAGE)
+        .next_power_of_two()
+        .trailing_zeros() as usize;
+    let Some(table) = frame::alloc_zeroed_frames(order) else {
+        return;
+    };
+    PROPERTIES.store(table.as_u64(), Ordering::Relaxed);
+}
+
+/// Points this CPU's redistributor at the configuration table and a new
+/// pending table, enables its LPIs, and records how the ITS names it.
+/// `gicr` is its mapping and `phys` its physical address.
+pub(super) fn init_cpu(gicr: usize, phys: u64, typer: u64) {
+    let properties = PROPERTIES.load(Ordering::Relaxed);
+    if properties == 0 {
+        return;
+    }
+    // The pending table holds a bit per interrupt ID and is 64 KiB aligned,
+    // which a block of 16 frames from the buddy allocator is.
+    let Some(pending) = frame::alloc_zeroed_frames(4) else {
+        return;
+    };
+    write64(
+        gicr + GICR_PROPBASER,
+        properties | REDIST_CACHEABLE | u64::from(LPI_ID_BITS - 1),
+    );
+    write64(
+        gicr + GICR_PENDBASER,
+        pending.as_u64() | REDIST_CACHEABLE | PENDBASER_PTZ,
+    );
+    write32(gicr, read32(gicr) | GICR_CTLR_ENABLE_LPIS);
+    let cpu = crate::percpu::this().id;
+    PROCESSORS[cpu].store((typer >> 8) & 0xffff, Ordering::Release);
+    REDISTRIBUTORS[cpu].store(phys, Ordering::Release);
+}
+
+/// Brings up the first ITS: its device and collection tables and its
+/// command queue.
+pub(super) fn init_its(its_bases: &[u64]) {
+    if PROPERTIES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(&phys) = its_bases.first() else {
+        return;
+    };
+    let Ok(mmio) = map_mmio(PhysAddr::new(phys), GITS_SIZE) else {
+        return;
+    };
+    let mmio = mmio.as_u64() as usize;
+    let typer = read64(mmio + GITS_TYPER);
+    for index in 0..8 {
+        let register = mmio + GITS_BASER + index * 8;
+        let baser = read64(register);
+        let entry_size = ((baser >> 48) & 0x1f) + 1;
+        let entries = match (baser >> 56) & 0b111 {
+            BASER_TYPE_DEVICES => DEVICE_IDS.min(1 << (((typer >> 13) & 0x1f) + 1)),
+            BASER_TYPE_COLLECTIONS => MAX_CPUS as u64,
+            _ => continue,
+        };
+        let pages = (entries * entry_size).div_ceil(PAGE as u64).max(1);
+        let order = pages.next_power_of_two().trailing_zeros() as usize;
+        let Some(table) = frame::alloc_zeroed_frames(order) else {
+            return;
+        };
+        let pages = 1u64 << order;
+        write64(
+            register,
+            VALID | ITS_CACHEABLE | table.as_u64() | (pages - 1),
+        );
+    }
+    let Some(queue) = frame::alloc_zeroed_frames(0) else {
+        return;
+    };
+    write64(mmio + GITS_CBASER, VALID | ITS_CACHEABLE | queue.as_u64());
+    write64(mmio + GITS_CWRITER, 0);
+    write32(
+        mmio + GITS_CTLR,
+        read32(mmio + GITS_CTLR) | GITS_CTLR_ENABLED,
+    );
+    ITS.call_once(|| Its {
+        mmio,
+        phys,
+        physical_targets: typer & GITS_TYPER_PTA != 0,
+        itt_entry_size: (((typer >> 4) & 0xf) + 1) as usize,
+        queue: IrqSpinLock::new(queue.to_virt().as_u64() as usize),
+        state: IrqSpinLock::new(State::default()),
+    });
+}
+
+/// LPIs for the device `device_id`, one per entry of `cpus`, each in the
+/// collection of that CPU: the messages that raise them and their slots.
+pub(super) fn allocate_msi(
+    device_id: u32,
+    cpus: &[usize],
+) -> Result<Vec<(Msi, usize)>, &'static str> {
+    let its = ITS.get().ok_or("no GIC ITS")?;
+    if u64::from(device_id) >= DEVICE_IDS {
+        return Err("device ID past the ITS device table");
+    }
+    let mut state = its.state.lock();
+    let first_event = match state.devices.get(&device_id) {
+        Some(&used) => used,
+        None => {
+            let itt_bytes = EVENTS_PER_DEVICE as usize * its.itt_entry_size;
+            let order = itt_bytes
+                .div_ceil(PAGE)
+                .next_power_of_two()
+                .trailing_zeros() as usize;
+            let itt = frame::alloc_zeroed_frames(order).ok_or("out of memory for an ITT")?;
+            let event_bits = EVENTS_PER_DEVICE.trailing_zeros();
+            its.command([
+                0x08 | u64::from(device_id) << 32,
+                u64::from(event_bits - 1),
+                VALID | itt.as_u64(),
+                0,
+            ]);
+            0
+        }
+    };
+    let count = u32::try_from(cpus.len()).map_err(|_| "too many MSIs")?;
+    if first_event + count > EVENTS_PER_DEVICE {
+        return Err("too many MSIs for one device");
+    }
+    let first_lpi = NEXT_LPI
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(count)
+                .filter(|&end| (end - FIRST_LPI) as usize <= SLOTS)
+        })
+        .map_err(|_| "out of LPIs")?;
+    let properties = PhysAddr::new(PROPERTIES.load(Ordering::Relaxed)).to_virt();
+    let mut vectors = Vec::new();
+    for (index, &cpu) in cpus.iter().enumerate() {
+        let target = its.target(cpu).ok_or("an MSI targets a CPU without LPIs")?;
+        if state.collections & (1 << cpu) == 0 {
+            its.command([0x09, 0, VALID | target << 16 | cpu as u64, 0]);
+            state.collections |= 1 << cpu;
+        }
+        let lpi = first_lpi + index as u32;
+        let event = first_event + index as u32;
+        // SAFETY: the configuration table holds a byte for every LPI below
+        // `1 << LPI_ID_BITS`, which `SLOTS` keeps `lpi` under.
+        unsafe {
+            properties
+                .as_ptr::<u8>()
+                .add((lpi - FIRST_LPI) as usize)
+                .write_volatile(LPI_PRIORITY | LPI_RES1 | LPI_ENABLE)
+        };
+        fence(Ordering::SeqCst);
+        its.command([
+            0x0a | u64::from(device_id) << 32,
+            u64::from(event) | u64::from(lpi) << 32,
+            cpu as u64,
+            0,
+        ]);
+        its.command([0x0c | u64::from(device_id) << 32, u64::from(event), 0, 0]);
+        its.command([0x05, 0, target << 16, 0]);
+        let message = Msi {
+            address: its.phys + GITS_TRANSLATER,
+            data: event,
+        };
+        vectors.push((message, (lpi - FIRST_LPI) as usize));
+    }
+    state.devices.insert(device_id, first_event + count);
+    Ok(vectors)
+}
+
+impl Its {
+    /// How a command names the redistributor of `cpu`, in the field that
+    /// starts at bit 16.
+    fn target(&self, cpu: usize) -> Option<u64> {
+        let phys = REDISTRIBUTORS.get(cpu)?.load(Ordering::Acquire);
+        if phys == u64::MAX {
+            return None;
+        }
+        Some(match self.physical_targets {
+            true => phys >> 16,
+            false => PROCESSORS[cpu].load(Ordering::Acquire),
+        })
+    }
+
+    /// Queues one command and waits until the ITS has read it.
+    fn command(&self, words: [u64; 4]) {
+        let queue = self.queue.lock();
+        let offset = read64(self.mmio + GITS_CWRITER) as usize & (PAGE - 1);
+        let slot = *queue + offset;
+        for (index, word) in words.into_iter().enumerate() {
+            // SAFETY: the slot is one 32-byte command inside the queue page.
+            unsafe { ((slot + index * 8) as *mut u64).write_volatile(word) };
+        }
+        fence(Ordering::SeqCst);
+        let next = (offset + 32) % (COMMANDS * 32);
+        write64(self.mmio + GITS_CWRITER, next as u64);
+        while read64(self.mmio + GITS_CREADR) as usize & (PAGE - 1) != next {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn read32(address: usize) -> u32 {
+    unsafe { (address as *const u32).read_volatile() }
+}
+
+fn write32(address: usize, value: u32) {
+    unsafe { (address as *mut u32).write_volatile(value) };
+}
+
+fn read64(address: usize) -> u64 {
+    unsafe { (address as *const u64).read_volatile() }
+}
+
+fn write64(address: usize, value: u64) {
+    unsafe { (address as *mut u64).write_volatile(value) };
+}

@@ -1,5 +1,8 @@
+use alloc::vec::Vec;
+
 use crate::{
     acpi::{Fadt, Madt},
+    irq::Msi,
     time::Instant,
 };
 
@@ -33,6 +36,17 @@ pub trait Platform {
     /// the CPU is not running.
     unsafe fn start_cpu(hardware_id: u64, stack_top: usize, arg: usize)
         -> Result<(), &'static str>;
+
+    /// Message-signalled interrupts for the PCI function `requester_id`,
+    /// one per entry of `cpus`, each delivered to the CPU it names by its
+    /// kernel number. Each comes with the slot `irq::dispatch` runs when it
+    /// arrives.
+    fn allocate_msi(requester_id: u32, cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str>;
+
+    /// Orders this CPU's earlier stores to memory before its next store
+    /// to a device register, such as the doorbell that tells a device to
+    /// read what was just written.
+    fn io_barrier();
 
     /// A free-running counter that never goes backwards.
     fn clock_ticks() -> u64;

@@ -1,9 +1,11 @@
+use alloc::vec::Vec;
 use core::arch::x86_64::__cpuid;
 
 use super::{apic, clock, cpu, serial, smp, X86_64};
 use crate::{
     acpi::{Fadt, Madt},
     arch::contract::platform::Platform,
+    irq::Msi,
     time::{self, Instant},
 };
 
@@ -38,6 +40,15 @@ impl Platform for X86_64 {
         arg: usize,
     ) -> Result<(), &'static str> {
         unsafe { smp::start_cpu(hardware_id, stack_top, arg) }
+    }
+
+    fn allocate_msi(_requester_id: u32, cpus: &[usize]) -> Result<Vec<(Msi, usize)>, &'static str> {
+        apic::allocate_msi(cpus)
+    }
+
+    /// Stores reach memory and devices in program order on x86_64.
+    fn io_barrier() {
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 
     fn clock_ticks() -> u64 {

@@ -2,7 +2,8 @@
 //! CPU interface.
 //!
 //! INTIDs: 0 the reschedule IPI (an SGI), 27 the EL1 virtual timer (a
-//! PPI), 33 the PL011 on QEMU `virt` (SPI 1).
+//! PPI), 33 the PL011 on QEMU `virt` (SPI 1), 8192 and up device MSIs as
+//! LPIs (see `its`).
 
 use alloc::vec::Vec;
 use core::{
@@ -10,7 +11,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use super::timer;
+use super::{its, timer};
 use crate::{
     acpi::{Madt, MPIDR_AFFINITY},
     mm::{paging::map_mmio, PhysAddr},
@@ -21,7 +22,8 @@ pub(super) const VIRTUAL_TIMER_INTID: u32 = 27;
 const KICK_INTID: u32 = 0;
 const UART_INTID: u32 = 33;
 const PRIORITY: u8 = 0xa0;
-const SPURIOUS_INTID: u32 = 1020;
+/// INTIDs 1020 to 1023 are special: no interrupt to handle.
+const SPECIAL_INTIDS: core::ops::Range<u32> = 1020..1024;
 
 const GICD_SIZE: usize = 0x1_0000;
 const GICD_CTLR: usize = 0x0000;
@@ -54,8 +56,8 @@ const GICR_IPRIORITYR: usize = GICR_FRAME + 0x0400;
 
 static DISTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
 /// The MADT's redistributor ranges, mapped whole once for every CPU to
-/// find its own in: virtual address and length.
-static REDISTRIBUTORS: IrqSpinLock<Vec<(usize, usize)>> = IrqSpinLock::new(Vec::new());
+/// find its own in: virtual address, physical address and length.
+static REDISTRIBUTORS: IrqSpinLock<Vec<(usize, u64, usize)>> = IrqSpinLock::new(Vec::new());
 
 pub(super) fn init(madt: &Madt) {
     let gicd = map_mmio(
@@ -68,8 +70,9 @@ pub(super) fn init(madt: &Madt) {
     .expect("cannot map the GIC distributor")
     .as_u64() as usize;
     DISTRIBUTOR.store(gicd, Ordering::Relaxed);
+    let typer = read32(gicd + GICD_TYPER);
     // Start with every SPI disabled; the console enables its own.
-    let lines = ((read32(gicd + GICD_TYPER) & 0x1f) + 1) * 32;
+    let lines = ((typer & 0x1f) + 1) * 32;
     for word in 1..lines / 32 {
         write32(gicd + GICD_ICENABLER + word as usize * 4, u32::MAX);
     }
@@ -84,16 +87,18 @@ pub(super) fn init(madt: &Madt) {
         .map(|&(base, length)| {
             let mapped = map_mmio(PhysAddr::new(base), length as usize)
                 .expect("cannot map the GIC redistributors");
-            (mapped.as_u64() as usize, length as usize)
+            (mapped.as_u64() as usize, base, length as usize)
         })
         .collect();
+    its::init_lpis(typer, &madt.gic_its);
     init_cpu();
+    its::init_its(&madt.gic_its);
 }
 
 /// Wakes this CPU's redistributor, enables its reschedule SGI and timer
 /// PPI, and turns on its CPU interface.
 pub(super) fn init_cpu() {
-    let gicr = find_redistributor();
+    let (gicr, phys) = find_redistributor();
     write32(
         gicr + GICR_WAKER,
         read32(gicr + GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP,
@@ -107,6 +112,8 @@ pub(super) fn init_cpu() {
         write8(gicr + GICR_IPRIORITYR + intid as usize, PRIORITY);
     }
     write32(gicr + GICR_ISENABLER0, bits);
+    let typer = unsafe { ((gicr + GICR_TYPER) as *const u64).read_volatile() };
+    its::init_cpu(gicr, phys, typer);
 
     enable_cpu_interface();
 }
@@ -127,17 +134,18 @@ pub(super) fn enable_uart_interrupt() {
     write32(gicd + GICD_ISENABLER + word, bit);
 }
 
-fn find_redistributor() -> usize {
+/// This CPU's redistributor: its mapping and its physical address.
+fn find_redistributor() -> (usize, u64) {
     let affinity = affinity();
     let wanted = ((affinity >> 32) << 24) | (affinity & 0xff_ffff);
     let ranges = REDISTRIBUTORS.lock().clone();
-    for (base, length) in ranges {
+    for (base, phys, length) in ranges {
         let mut offset = 0;
         while offset < length {
             let frame = base + offset;
             let typer = unsafe { ((frame + GICR_TYPER) as *const u64).read_volatile() };
             if typer >> 32 == wanted {
-                return frame;
+                return (frame, phys + offset as u64);
             }
             if typer & GICR_TYPER_LAST != 0 {
                 break;
@@ -227,7 +235,7 @@ pub(super) fn handle_irq() {
         asm!("mrs {}, icc_iar1_el1", out(reg) intid, options(nomem, nostack, preserves_flags))
     };
     let intid = (intid & 0xff_ffff) as u32;
-    if intid >= SPURIOUS_INTID {
+    if SPECIAL_INTIDS.contains(&intid) {
         return;
     }
     match intid {
@@ -242,6 +250,7 @@ pub(super) fn handle_irq() {
             crate::smp::on_kick();
             return;
         }
+        its::FIRST_LPI.. => crate::irq::dispatch((intid - its::FIRST_LPI) as usize),
         _ => {}
     }
     end(intid);
