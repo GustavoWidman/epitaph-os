@@ -54,7 +54,7 @@ pub fn init() -> &'static Vfs {
 }
 
 fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
-    let devfs = Tmpfs::new(DEVFS_DEV, clock, 0o755);
+    let devfs = Tmpfs::named("devtmpfs", DEVFS_DEV, clock, 0o755);
     let root = devfs.root();
     for node in dev::NODES {
         root.create(

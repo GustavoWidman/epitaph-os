@@ -80,6 +80,18 @@ impl Vfs {
         Ok(())
     }
 
+    /// The root of every mount, in the order they were made.
+    pub fn mount_roots(&self) -> Vec<Path> {
+        self.mounts
+            .read()
+            .iter()
+            .map(|mount| Path {
+                dentry: mount.root.clone(),
+                mount: mount.clone(),
+            })
+            .collect()
+    }
+
     /// The location after descending through every mount stacked on `path`.
     pub(crate) fn cover(&self, mut path: Path) -> Path {
         loop {

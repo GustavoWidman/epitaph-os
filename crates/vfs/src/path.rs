@@ -61,6 +61,11 @@ impl Path {
         self.mount.id
     }
 
+    /// The type name of the filesystem the location is in.
+    pub fn filesystem_name(&self) -> &'static str {
+        self.mount.fs.name()
+    }
+
     pub(crate) fn is_mount_root(&self) -> bool {
         Arc::ptr_eq(&self.dentry, &self.mount.root)
     }

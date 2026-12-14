@@ -36,6 +36,7 @@ pub struct Tmpfs {
 }
 
 struct Shared {
+    name: &'static str,
     dev: Dev,
     clock: Arc<dyn Clock>,
     next_ino: AtomicU64,
@@ -45,7 +46,19 @@ struct Shared {
 impl Tmpfs {
     /// A filesystem with an empty root directory owned by root.
     pub fn new(dev: Dev, clock: Arc<dyn Clock>, root_perm: u32) -> Arc<Tmpfs> {
+        Tmpfs::named("tmpfs", dev, clock, root_perm)
+    }
+
+    /// Like `new`, for a tmpfs that goes by another type name, such as
+    /// `devtmpfs`.
+    pub fn named(
+        name: &'static str,
+        dev: Dev,
+        clock: Arc<dyn Clock>,
+        root_perm: u32,
+    ) -> Arc<Tmpfs> {
         let shared = Arc::new(Shared {
+            name,
             dev,
             clock,
             next_ino: AtomicU64::new(1),
@@ -71,6 +84,10 @@ impl FileSystem for Tmpfs {
 
     fn dev(&self) -> Dev {
         self.shared.dev
+    }
+
+    fn name(&self) -> &'static str {
+        self.shared.name
     }
 }
 
