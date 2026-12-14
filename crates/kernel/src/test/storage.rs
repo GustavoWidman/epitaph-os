@@ -30,6 +30,8 @@ pub(super) const TESTS: &[Test] = &[
     ("ext4_extents_and_holes", ext4_extents_and_holes),
     ("ext4_mapped_pages", ext4_mapped_pages),
     ("ext4_read_only", ext4_read_only),
+    ("ext4_read_write", ext4_read_write),
+    ("ext4_unlinked_while_open", ext4_unlinked_while_open),
     ("ext4_corrupt_metadata", ext4_corrupt_metadata),
 ];
 
@@ -510,15 +512,16 @@ fn ext4_mapped_pages() -> TestResult {
     )
 }
 
-/// A read-write mount and every change fail with `EROFS`.
+/// A read-write mount of 1 KiB blocks fails with `EINVAL`, and on a
+/// read-only mount every change fails with `EROFS`.
 fn ext4_read_only() -> TestResult {
     let (device, _) = ram_device(image(), 128);
     check(
         matches!(
             ext4fs::mount(device, String::from("ram"), false),
-            Err(Errno::EROFS)
+            Err(Errno::EINVAL)
         ),
-        "a read-write mount was taken",
+        "a read-write mount of 1 KiB blocks was taken",
     )?;
     let fs = mount(image()).map_err(|_| "the crafted image did not mount")?;
     let root = fs.root();
@@ -531,6 +534,159 @@ fn ext4_read_only() -> TestResult {
     check(
         stats.magic == 0xef53 && stats.block_size == BLOCK as u64,
         "statfs reports another filesystem",
+    )
+}
+
+/// An image of 4 KiB blocks, which mounts read-write.
+fn writable_image() -> Vec<u8> {
+    let mut builder = Builder::new(Options {
+        blocks: 768,
+        ..Options::default()
+    });
+    let dir = builder.dir(ROOT, b"many", DirFormat::Htree { levels: 1 });
+    for i in 0..200 {
+        builder.file(dir, format!("name-{i}").as_bytes(), b"x");
+    }
+    builder.inline_file(ROOT, b"inline", b"kept in the inode");
+    builder.finish()
+}
+
+fn new_node(kind: vfs::NodeKind<'_>) -> vfs::NewNode<'_> {
+    vfs::NewNode {
+        kind,
+        perm: 0o644,
+        uid: 0,
+        gid: 0,
+    }
+}
+
+/// Files written, renamed, linked, truncated and removed on a read-write
+/// mount are on the disk as written once it unmounts, and pages the cache
+/// let go of read back from the disk.
+fn ext4_read_write() -> TestResult {
+    const LEN: usize = 5 * PAGE_SIZE + 300;
+    let (device, ram) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    let before = fs.stats().ok_or("no statfs counts")?;
+    let dir = root
+        .create(b"dir", new_node(vfs::NodeKind::Directory))
+        .map_err(|_| "mkdir failed")?;
+    let file = dir
+        .create(b"data", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "creating a file failed")?;
+    let data = pattern(3, LEN);
+    file.write_at(vfs::WriteAt::Offset(0), &data)
+        .map_err(|_| "writing failed")?;
+    file.fsync(false).map_err(|_| "fsync failed")?;
+    let after = fs.stats().ok_or("no statfs counts")?;
+    check(
+        after.free_blocks + 6 <= before.free_blocks,
+        "statfs did not count the blocks the file took",
+    )?;
+    dir.link(b"again", &file).map_err(|_| "link failed")?;
+    dir.rename(b"data", &root, b"moved", vfs::RenameMode::NoReplace)
+        .map_err(|_| "rename failed")?;
+    let inline = root.lookup(b"inline").map_err(|_| "no inline file")?;
+    inline
+        .write_at(vfs::WriteAt::End, &pattern(4, 2 * PAGE_SIZE))
+        .map_err(|_| "growing the inline file failed")?;
+    inline
+        .setattr(&vfs::SetAttr {
+            size: Some(100),
+            ..vfs::SetAttr::default()
+        })
+        .map_err(|_| "truncate failed")?;
+    let many = root.lookup(b"many").map_err(|_| "no htree directory")?;
+    for i in 0..200 {
+        many.unlink(format!("name-{i}").as_bytes())
+            .map_err(|_| "unlink failed")?;
+    }
+    root.rmdir(b"many").map_err(|_| "rmdir failed")?;
+    fs.sync().map_err(|_| "sync failed")?;
+
+    // Clean pages go back under pressure and read back from the disk.
+    check(ext4fs::reclaim(usize::MAX) > 0, "reclaim let go of no page")?;
+    let mut back = vec![0u8; LEN];
+    check(
+        file.read_at(0, &mut back) == Ok(LEN) && back == data,
+        "a reclaimed page read back otherwise than written",
+    )?;
+    drop((file, inline, many, dir, root));
+    fs.unmounted();
+    drop(fs);
+
+    let image = core::mem::take(&mut *ram.bytes.lock());
+    let fs = ext4::Filesystem::open(ImageSource(&image), ext4::Options { read_only: true })
+        .map_err(|_| "the image did not open after unmounting")?;
+    let read = |path: &[&[u8]]| -> Result<Vec<u8>, &'static str> {
+        let mut inode = fs.root().map_err(|_| "no root")?;
+        for name in path {
+            let entry = fs
+                .lookup(&inode, name)
+                .map_err(|_| "a lookup failed")?
+                .ok_or("a name is missing on disk")?;
+            inode = fs.inode(entry.ino).map_err(|_| "no inode")?;
+        }
+        let mut buf = vec![0u8; inode.size as usize];
+        fs.read(&inode, 0, &mut buf).map_err(|_| "a read failed")?;
+        Ok(buf)
+    };
+    check(
+        read(&[b"moved"])? == data,
+        "the renamed file differs on disk",
+    )?;
+    check(
+        read(&[b"dir", b"again"])? == data,
+        "the link differs on disk",
+    )?;
+    let mut inline = b"kept in the inode".to_vec();
+    inline.extend_from_slice(&pattern(4, 2 * PAGE_SIZE));
+    inline.truncate(100);
+    check(
+        read(&[b"inline"])? == inline,
+        "the truncated file differs on disk",
+    )?;
+    let root = fs.root().map_err(|_| "no root")?;
+    check(
+        fs.lookup(&root, b"many").ok().flatten().is_none(),
+        "a removed directory is still on disk",
+    )
+}
+
+/// A file unlinked while open keeps its data until the last reference
+/// goes, and its inode and blocks are free once it does.
+fn ext4_unlinked_while_open() -> TestResult {
+    let (device, _) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device, String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    fs.sync().map_err(|_| "sync failed")?;
+    let before = fs.stats().ok_or("no statfs counts")?;
+    let file = root
+        .create(b"doomed", new_node(vfs::NodeKind::Regular))
+        .map_err(|_| "creating a file failed")?;
+    let data = pattern(9, 8 * PAGE_SIZE);
+    file.write_at(vfs::WriteAt::Offset(0), &data)
+        .map_err(|_| "writing failed")?;
+    root.unlink(b"doomed").map_err(|_| "unlink failed")?;
+    fs.sync().map_err(|_| "sync failed")?;
+    let mut back = vec![0u8; data.len()];
+    check(
+        file.read_at(0, &mut back) == Ok(data.len()) && back == data,
+        "an unlinked open file lost its data",
+    )?;
+    check(
+        fs.stats().ok_or("no statfs counts")?.free_blocks < before.free_blocks,
+        "an unlinked open file's blocks went back early",
+    )?;
+    drop(file);
+    fs.sync().map_err(|_| "sync failed")?;
+    let after = fs.stats().ok_or("no statfs counts")?;
+    check(
+        after.free_blocks == before.free_blocks && after.free_files == before.free_files,
+        "the last reference went and the file's space did not come back",
     )
 }
 
