@@ -1,5 +1,6 @@
-//! Reads the interrupt controller layout out of the ACPI MADT. The firmware
-//! keeps its tables in RAM, so they are read through the direct map.
+//! Reads the interrupt controller layout out of the ACPI MADT and the
+//! power-off method out of the FADT. The firmware keeps its tables in RAM,
+//! so they are read through the direct map.
 
 use alloc::vec::Vec;
 
@@ -10,7 +11,7 @@ pub enum AcpiError {
     NoRsdp,
     BadRsdp,
     BadChecksum(&'static [u8; 4]),
-    NoMadt,
+    NoTable(&'static [u8; 4]),
 }
 
 /// The parts of the MADT the kernel uses.
@@ -42,28 +43,7 @@ const SDT_HEADER_LEN: usize = 36;
 
 impl Madt {
     pub fn read(rsdp: u64) -> Result<Self, AcpiError> {
-        if rsdp == 0 {
-            return Err(AcpiError::NoRsdp);
-        }
-        let rsdp = Bytes::at(rsdp, 36);
-        if rsdp.slice(0, 8) != b"RSD PTR " {
-            return Err(AcpiError::BadRsdp);
-        }
-        let (root, entry_len) = if rsdp.u8(15) >= 2 && rsdp.u64(24) != 0 {
-            (rsdp.u64(24), 8)
-        } else {
-            (u64::from(rsdp.u32(16)), 4)
-        };
-        let root = table(root, b"XSDT")?;
-        let madt = (SDT_HEADER_LEN..root.len)
-            .step_by(entry_len)
-            .map(|offset| match entry_len {
-                8 => root.u64(offset),
-                _ => u64::from(root.u32(offset)),
-            })
-            .find(|&address| Bytes::at(address, 4).slice(0, 4) == b"APIC")
-            .ok_or(AcpiError::NoMadt)?;
-        Ok(Self::parse(table(madt, b"APIC")?))
+        Ok(Self::parse(find_table(rsdp, b"APIC")?))
     }
 
     fn parse(table: Bytes) -> Self {
@@ -100,6 +80,141 @@ impl Madt {
     }
 }
 
+/// What the kernel needs from the FADT to turn the machine off.
+#[derive(Clone, Copy, Debug)]
+pub struct Fadt {
+    pub soft_off: Option<SoftOff>,
+    pub psci: Option<PsciConduit>,
+}
+
+/// Entering the S5 (soft off) sleep state through the PM1 control
+/// registers.
+#[derive(Clone, Copy, Debug)]
+pub struct SoftOff {
+    /// I/O ports of the PM1a and PM1b control registers.
+    pub pm1a_control: u16,
+    pub pm1b_control: Option<u16>,
+    /// SLP_TYPa and SLP_TYPb from the DSDT's `_S5_` package.
+    pub sleep_type_a: u16,
+    pub sleep_type_b: u16,
+    /// The SMI command port and the value that makes the firmware hand
+    /// ACPI to the OS, when the firmware has a handover.
+    pub acpi_enable: Option<(u16, u8)>,
+}
+
+/// The instruction that makes PSCI calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsciConduit {
+    Smc,
+    Hvc,
+}
+
+impl Fadt {
+    pub fn read(rsdp: u64) -> Result<Self, AcpiError> {
+        let fadt = find_table(rsdp, b"FACP")?;
+        const PSCI_COMPLIANT: u16 = 1 << 0;
+        const PSCI_USE_HVC: u16 = 1 << 1;
+        let psci = fadt
+            .get::<u16>(129)
+            .filter(|flags| flags & PSCI_COMPLIANT != 0)
+            .map(|flags| match flags & PSCI_USE_HVC {
+                0 => PsciConduit::Smc,
+                _ => PsciConduit::Hvc,
+            });
+        Ok(Self {
+            soft_off: soft_off(fadt),
+            psci,
+        })
+    }
+}
+
+fn soft_off(fadt: Bytes) -> Option<SoftOff> {
+    let pm1a_control = io_port(fadt, 172, 64)?;
+    let dsdt = match fadt.get::<u64>(140) {
+        Some(address) if address != 0 => address,
+        _ => u64::from(fadt.get::<u32>(40)?),
+    };
+    let dsdt = table(dsdt, b"DSDT").ok()?;
+    let (sleep_type_a, sleep_type_b) =
+        s5_sleep_types(dsdt.slice(SDT_HEADER_LEN, dsdt.len - SDT_HEADER_LEN))?;
+    let smi_command = u16::try_from(fadt.get::<u32>(48)?).unwrap_or(0);
+    let acpi_enable = fadt.get::<u8>(52)?;
+    Some(SoftOff {
+        pm1a_control,
+        pm1b_control: io_port(fadt, 184, 68),
+        sleep_type_a,
+        sleep_type_b,
+        acpi_enable: (smi_command != 0 && acpi_enable != 0).then_some((smi_command, acpi_enable)),
+    })
+}
+
+/// The I/O port of a FADT register block: the extended address when it is
+/// a nonzero SystemIO one, else the 32-bit legacy field. None when absent.
+fn io_port(fadt: Bytes, extended: usize, legacy: usize) -> Option<u16> {
+    const SYSTEM_IO: u8 = 1;
+    let port = match (fadt.get::<u8>(extended), fadt.get::<u64>(extended + 4)) {
+        (Some(SYSTEM_IO), Some(address)) if address != 0 => address,
+        _ => u64::from(fadt.get::<u32>(legacy)?),
+    };
+    u16::try_from(port).ok().filter(|&port| port != 0)
+}
+
+/// SLP_TYPa and SLP_TYPb of the `_S5_` object in DSDT AML:
+/// `NameOp [\] _S5_ PackageOp PkgLength NumElements` and then the two
+/// values.
+fn s5_sleep_types(aml: &[u8]) -> Option<(u16, u16)> {
+    const NAME_OP: u8 = 0x08;
+    const PACKAGE_OP: u8 = 0x12;
+    let name = aml.windows(6).position(|w| {
+        matches!(w[0], NAME_OP | b'\\') && w[1..5] == *b"_S5_" && w[5] == PACKAGE_OP
+    })?;
+    let package = &aml[name + 6..];
+    // The top two bits of PkgLength's lead byte count the bytes after it.
+    let length_bytes = usize::from(*package.first()? >> 6);
+    let elements = package.get(1 + length_bytes + 1..)?;
+    let (a, rest) = aml_integer(elements)?;
+    let (b, _) = aml_integer(rest)?;
+    Some((a, b))
+}
+
+/// The constant integer at the start of `aml`, and the bytes after it.
+fn aml_integer(aml: &[u8]) -> Option<(u16, &[u8])> {
+    match *aml {
+        [0x00, ref rest @ ..] => Some((0, rest)),
+        [0x01, ref rest @ ..] => Some((1, rest)),
+        [0x0a, value, ref rest @ ..] => Some((u16::from(value), rest)),
+        [0x0b, low, high, ref rest @ ..] => Some((u16::from_le_bytes([low, high]), rest)),
+        _ => None,
+    }
+}
+
+/// The table with `signature`, found through the XSDT, or the RSDT on ACPI
+/// 1.0 firmware.
+fn find_table(rsdp: u64, signature: &'static [u8; 4]) -> Result<Bytes, AcpiError> {
+    if rsdp == 0 {
+        return Err(AcpiError::NoRsdp);
+    }
+    let rsdp = Bytes::at(rsdp, 36);
+    if rsdp.slice(0, 8) != b"RSD PTR " {
+        return Err(AcpiError::BadRsdp);
+    }
+    let (root, entry_len) = if rsdp.u8(15) >= 2 && rsdp.u64(24) != 0 {
+        (rsdp.u64(24), 8)
+    } else {
+        (u64::from(rsdp.u32(16)), 4)
+    };
+    let root = table(root, b"XSDT")?;
+    let address = (SDT_HEADER_LEN..root.len)
+        .step_by(entry_len)
+        .map(|offset| match entry_len {
+            8 => root.u64(offset),
+            _ => u64::from(root.u32(offset)),
+        })
+        .find(|&address| Bytes::at(address, 4).slice(0, 4) == signature)
+        .ok_or(AcpiError::NoTable(signature))?;
+    table(address, signature)
+}
+
 /// Checks the header of the table at `address`. `signature` names the
 /// table in errors; the RSDT/XSDT caller passes `XSDT` for either.
 fn table(address: u64, signature: &'static [u8; 4]) -> Result<Bytes, AcpiError> {
@@ -133,8 +248,14 @@ impl Bytes {
     }
 
     fn read<T: Copy>(self, offset: usize) -> T {
-        assert!(offset + size_of::<T>() <= self.len);
-        unsafe { ((self.base + offset as u64) as *const T).read_unaligned() }
+        self.get(offset).unwrap()
+    }
+
+    /// The value at `offset`, or None past the end, for fields that newer
+    /// table revisions added.
+    fn get<T: Copy>(self, offset: usize) -> Option<T> {
+        (offset + size_of::<T>() <= self.len)
+            .then(|| unsafe { ((self.base + offset as u64) as *const T).read_unaligned() })
     }
 
     fn u8(self, offset: usize) -> u8 {

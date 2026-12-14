@@ -1,6 +1,9 @@
-use crate::{acpi::Madt, time::Instant};
+use crate::{
+    acpi::{Fadt, Madt},
+    time::Instant,
+};
 
-/// Interrupt controllers, the clock and the per-CPU timer.
+/// Interrupt controllers, the clock, the per-CPU timer and power.
 pub trait Platform {
     /// Brings up the boot CPU's interrupt controllers, the clock and timer,
     /// and the console receive interrupt. Interrupts stay masked.
@@ -17,4 +20,8 @@ pub trait Platform {
 
     /// The wall clock, read from the real-time clock.
     fn rtc_unix_seconds() -> u64;
+
+    /// Turns the machine off with the method `fadt` names. Returns when it
+    /// names none or the machine stayed on.
+    fn power_off(fadt: &Fadt);
 }
