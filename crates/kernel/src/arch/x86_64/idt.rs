@@ -29,6 +29,10 @@ impl IdtEntry {
         }
     }
 
+    pub(super) fn set_ist(&mut self, index: u8) {
+        self.ist = index;
+    }
+
     pub(super) fn new(handler: usize, selector: u16, attributes: u8) -> Self {
         let offset = handler as u64;
         Self {

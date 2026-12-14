@@ -11,16 +11,19 @@ pub mod exception;
 pub mod exec;
 pub mod initrd;
 pub mod mm;
+pub mod percpu;
 pub mod random;
+pub mod sched;
 pub mod sync;
 #[cfg(feature = "ktest")]
 mod test;
+pub mod time;
 
 use core::panic::PanicInfo;
 
 use epitaph_boot::{BootInfo, BOOT_INFO_VERSION};
 
-use crate::arch::{Arch, CurrentArch, Paging, Serial};
+use crate::arch::{Arch, CurrentArch, Paging, Platform, Serial};
 
 /// The kernel's high entry. The loader jumps to `_start` with the
 /// direct-map address of the boot info; `_start` switches to the boot stack
@@ -56,23 +59,39 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         initrd::archive().len(),
     );
 
-    finish_boot()
+    percpu::init_cpu(0);
+    let madt = match acpi::Madt::read(boot_info.rsdp_addr) {
+        Ok(madt) => madt,
+        Err(err) => fail(format_args!("cannot read the ACPI MADT: {err:?}")),
+    };
+    CurrentArch::init_platform(&madt);
+    time::init();
+    sched::init_cpu();
+    kprintln!(
+        "Epitaph cpu {} up clock_hz={} realtime_s={}",
+        percpu::this().id,
+        CurrentArch::clock_hz(),
+        time::realtime().as_secs(),
+    );
+
+    if let Err(err) = sched::spawn("init", finish_boot) {
+        fail(format_args!("cannot start the init thread: {err:?}"));
+    }
+    sched::idle()
 }
 
 #[cfg(feature = "ktest")]
-fn finish_boot() -> ! {
+fn finish_boot() {
     test::run()
 }
 
 #[cfg(all(not(feature = "ktest"), feature = "probe"))]
-fn finish_boot() -> ! {
+fn finish_boot() {
     arch::run_probe()
 }
 
 #[cfg(all(not(feature = "ktest"), not(feature = "probe")))]
-fn finish_boot() -> ! {
-    CurrentArch::cpu().halt()
-}
+fn finish_boot() {}
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {
     console::print_unlocked(format_args!("Epitaph panic: {}", info.message()));
@@ -83,7 +102,7 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
     CurrentArch::cpu().halt()
 }
 
-fn fail(reason: &str) -> ! {
+fn fail(reason: impl core::fmt::Display) -> ! {
     console::print_unlocked(format_args!("Epitaph boot failed: {reason}\n"));
     CurrentArch::cpu().halt()
 }

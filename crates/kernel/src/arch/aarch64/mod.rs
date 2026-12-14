@@ -3,10 +3,14 @@ core::arch::global_asm!(include_str!("../../asm/aarch64_entry.S"));
 
 use crate::arch::contract;
 
+mod context;
 mod cpu;
 mod exception;
+mod gic;
 mod paging;
+mod platform;
 mod serial;
+mod timer;
 
 pub struct Aarch64;
 

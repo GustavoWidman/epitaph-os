@@ -5,6 +5,13 @@ use crate::{arch::contract::serial, mm::paging::map_mmio, mm::PhysAddr};
 /// PL011 on QEMU `virt`.
 const UART_PHYS: u64 = 0x0900_0000;
 const UART_DR: usize = 0x000;
+const UART_FR: usize = 0x018;
+const UART_IMSC: usize = 0x038;
+const UART_ICR: usize = 0x044;
+const FR_RX_EMPTY: u32 = 1 << 4;
+const FR_TX_FULL: u32 = 1 << 5;
+/// Receive, and receive timeout for bytes left below the FIFO level.
+const IMSC_RX: u32 = (1 << 4) | (1 << 6);
 
 pub struct SerialPort {
     base: AtomicUsize,
@@ -26,6 +33,22 @@ impl SerialPort {
     pub fn write_str(&self, message: &str) {
         <Self as serial::Serial>::write_str(self, message)
     }
+
+    pub(super) fn enable_receive_interrupt(&self) {
+        let base = self.base.load(Ordering::Acquire);
+        unsafe {
+            ((base + UART_ICR) as *mut u32).write_volatile(0x7ff);
+            let mask = (base + UART_IMSC) as *mut u32;
+            mask.write_volatile(mask.read_volatile() | IMSC_RX);
+        }
+    }
+
+    fn register(&self, offset: usize) -> Option<*mut u32> {
+        match self.base.load(Ordering::Acquire) {
+            0 => None,
+            base => Some((base + offset) as *mut u32),
+        }
+    }
 }
 
 impl serial::Serial for SerialPort {
@@ -37,9 +60,20 @@ impl serial::Serial for SerialPort {
     /// Output before `init` is dropped: the kernel has no device mapping for
     /// the UART until the page allocator exists.
     fn write_byte(&self, byte: u8) {
-        let base = self.base.load(Ordering::Acquire);
-        if base != 0 {
-            unsafe { core::ptr::write_volatile((base + UART_DR) as *mut u32, u32::from(byte)) };
+        let (Some(flags), Some(data)) = (self.register(UART_FR), self.register(UART_DR)) else {
+            return;
+        };
+        unsafe {
+            while flags.read_volatile() & FR_TX_FULL != 0 {
+                core::hint::spin_loop();
+            }
+            data.write_volatile(u32::from(byte));
         }
+    }
+
+    fn read_byte(&self) -> Option<u8> {
+        let flags = self.register(UART_FR)?;
+        let data = self.register(UART_DR)?;
+        unsafe { (flags.read_volatile() & FR_RX_EMPTY == 0).then(|| data.read_volatile() as u8) }
     }
 }

@@ -1,9 +1,11 @@
-//! The kernel console on the boot serial port.
+//! The kernel console on the boot serial port: formatted output from any
+//! context, and input that the receive interrupt buffers for readers.
 
 use core::fmt::{self, Write};
 
 use crate::{
-    arch::{Arch, CurrentArch},
+    arch::{Arch, CurrentArch, Serial},
+    sched::WaitQueue,
     sync::IrqSpinLock,
 };
 
@@ -51,5 +53,69 @@ impl Write for SerialWriter {
             serial.write_byte(byte);
         }
         Ok(())
+    }
+}
+
+const INPUT_CAPACITY: usize = 4096;
+
+/// Received bytes not yet read. Bytes that arrive while it is full are
+/// dropped.
+struct InputBuffer {
+    bytes: [u8; INPUT_CAPACITY],
+    start: usize,
+    len: usize,
+}
+
+impl InputBuffer {
+    fn push(&mut self, byte: u8) {
+        if self.len < INPUT_CAPACITY {
+            self.bytes[(self.start + self.len) % INPUT_CAPACITY] = byte;
+            self.len += 1;
+        }
+    }
+
+    fn pop_into(&mut self, buffer: &mut [u8]) -> usize {
+        let count = self.len.min(buffer.len());
+        for slot in &mut buffer[..count] {
+            *slot = self.bytes[self.start];
+            self.start = (self.start + 1) % INPUT_CAPACITY;
+        }
+        self.len -= count;
+        count
+    }
+}
+
+static INPUT: IrqSpinLock<InputBuffer> = IrqSpinLock::new(InputBuffer {
+    bytes: [0; INPUT_CAPACITY],
+    start: 0,
+    len: 0,
+});
+static READERS: WaitQueue = WaitQueue::new();
+
+/// Blocks until input is available, then moves up to `buffer.len()` bytes
+/// into `buffer` and returns how many.
+pub fn read(buffer: &mut [u8]) -> usize {
+    if buffer.is_empty() {
+        return 0;
+    }
+    READERS.wait_until(|| match INPUT.lock().pop_into(buffer) {
+        0 => None,
+        count => Some(count),
+    })
+}
+
+/// The receive interrupt: drains the device into the buffer.
+pub(crate) fn on_input_interrupt() {
+    let serial = CurrentArch::serial();
+    let mut received = false;
+    {
+        let mut input = INPUT.lock();
+        while let Some(byte) = serial.read_byte() {
+            input.push(byte);
+            received = true;
+        }
+    }
+    if received {
+        READERS.wake_all();
     }
 }

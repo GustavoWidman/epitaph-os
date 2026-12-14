@@ -1,0 +1,186 @@
+//! GICv3: the distributor, this CPU's redistributor and the system-register
+//! CPU interface.
+//!
+//! INTIDs: 27 the EL1 virtual timer (a PPI), 33 the PL011 on QEMU `virt`
+//! (SPI 1).
+
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use super::timer;
+use crate::{
+    acpi::Madt,
+    mm::{paging::map_mmio, PhysAddr},
+};
+
+pub(super) const VIRTUAL_TIMER_INTID: u32 = 27;
+const UART_INTID: u32 = 33;
+const PRIORITY: u8 = 0xa0;
+const SPURIOUS_INTID: u32 = 1020;
+
+const GICD_SIZE: usize = 0x1_0000;
+const GICD_CTLR: usize = 0x0000;
+const GICD_IGROUPR: usize = 0x0080;
+const GICD_ISENABLER: usize = 0x0100;
+const GICD_IPRIORITYR: usize = 0x0400;
+const GICD_ICFGR: usize = 0x0c00;
+const GICD_IROUTER: usize = 0x6000;
+const GICD_CTLR_RWP: u32 = 1 << 31;
+/// Affinity routing and group 1 enable, in either security view.
+const GICD_CTLR_ARE_GRP1: u32 = (1 << 4) | (1 << 1);
+
+/// Each redistributor is an RD frame and an SGI frame, 64 KiB each, plus
+/// two more frames when it supports virtual LPIs.
+const GICR_FRAME: usize = 0x1_0000;
+const GICR_TYPER: usize = 0x0008;
+const GICR_WAKER: usize = 0x0014;
+const GICR_TYPER_VLPIS: u64 = 1 << 1;
+const GICR_TYPER_LAST: u64 = 1 << 4;
+const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
+const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
+const GICR_IGROUPR0: usize = GICR_FRAME + 0x0080;
+const GICR_ISENABLER0: usize = GICR_FRAME + 0x0100;
+const GICR_IPRIORITYR: usize = GICR_FRAME + 0x0400;
+
+static DISTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn init(madt: &Madt) {
+    let gicd = map_mmio(
+        PhysAddr::new(
+            madt.gic_distributor
+                .expect("the MADT lists no GIC distributor"),
+        ),
+        GICD_SIZE,
+    )
+    .expect("cannot map the GIC distributor")
+    .as_u64() as usize;
+    DISTRIBUTOR.store(gicd, Ordering::Relaxed);
+    write32(
+        gicd + GICD_CTLR,
+        read32(gicd + GICD_CTLR) | GICD_CTLR_ARE_GRP1,
+    );
+    while read32(gicd + GICD_CTLR) & GICD_CTLR_RWP != 0 {
+        core::hint::spin_loop();
+    }
+
+    let gicr = find_redistributor(madt);
+    write32(
+        gicr + GICR_WAKER,
+        read32(gicr + GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP,
+    );
+    while read32(gicr + GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP != 0 {
+        core::hint::spin_loop();
+    }
+    let bit = 1 << VIRTUAL_TIMER_INTID;
+    write32(gicr + GICR_IGROUPR0, read32(gicr + GICR_IGROUPR0) | bit);
+    write8(
+        gicr + GICR_IPRIORITYR + VIRTUAL_TIMER_INTID as usize,
+        PRIORITY,
+    );
+    write32(gicr + GICR_ISENABLER0, bit);
+
+    enable_cpu_interface();
+}
+
+/// Routes the UART's level-triggered SPI to this CPU.
+pub(super) fn enable_uart_interrupt() {
+    let gicd = DISTRIBUTOR.load(Ordering::Relaxed);
+    let (word, bit) = ((UART_INTID / 32) as usize * 4, 1 << (UART_INTID % 32));
+    write32(
+        gicd + GICD_IGROUPR + word,
+        read32(gicd + GICD_IGROUPR + word) | bit,
+    );
+    write8(gicd + GICD_IPRIORITYR + UART_INTID as usize, PRIORITY);
+    let config = gicd + GICD_ICFGR + (UART_INTID / 16) as usize * 4;
+    write32(config, read32(config) & !(0b11 << ((UART_INTID % 16) * 2)));
+    let router = gicd + GICD_IROUTER + UART_INTID as usize * 8;
+    unsafe { (router as *mut u64).write_volatile(affinity()) };
+    write32(gicd + GICD_ISENABLER + word, bit);
+}
+
+fn find_redistributor(madt: &Madt) -> usize {
+    let affinity = affinity();
+    let wanted = ((affinity >> 32) << 24) | (affinity & 0xff_ffff);
+    for &(base, length) in &madt.gic_redistributors {
+        let mut offset = 0;
+        while offset < length {
+            let frame = map_mmio(PhysAddr::new(base + offset), 2 * GICR_FRAME)
+                .expect("cannot map a GIC redistributor")
+                .as_u64() as usize;
+            let typer = unsafe { ((frame + GICR_TYPER) as *const u64).read_volatile() };
+            if typer >> 32 == wanted {
+                return frame;
+            }
+            if typer & GICR_TYPER_LAST != 0 {
+                break;
+            }
+            let frames = if typer & GICR_TYPER_VLPIS != 0 { 4 } else { 2 };
+            offset += (frames * GICR_FRAME) as u64;
+        }
+    }
+    panic!("no GIC redistributor for this CPU");
+}
+
+/// MPIDR_EL1 affinity in the GICD_IROUTER layout: Aff3 at bits 32-39,
+/// Aff2 to Aff0 at bits 0-23.
+fn affinity() -> u64 {
+    let mpidr: u64;
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack, preserves_flags)) };
+    mpidr & 0xff_00ff_ffff
+}
+
+fn enable_cpu_interface() {
+    unsafe {
+        asm!(
+            "mrs {tmp}, icc_sre_el1",
+            "orr {tmp}, {tmp}, #1",
+            "msr icc_sre_el1, {tmp}",
+            "isb",
+            "mov {tmp}, #0xff",
+            "msr icc_pmr_el1, {tmp}",
+            "msr icc_bpr1_el1, xzr",
+            "mov {tmp}, #1",
+            "msr icc_igrpen1_el1, {tmp}",
+            "isb",
+            tmp = out(reg) _,
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+}
+
+fn read32(address: usize) -> u32 {
+    unsafe { (address as *const u32).read_volatile() }
+}
+
+fn write32(address: usize, value: u32) {
+    unsafe { (address as *mut u32).write_volatile(value) };
+}
+
+fn write8(address: usize, value: u8) {
+    unsafe { (address as *mut u8).write_volatile(value) };
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aarch64_irq_entry() {
+    let intid: u64;
+    unsafe {
+        asm!("mrs {}, icc_iar1_el1", out(reg) intid, options(nomem, nostack, preserves_flags))
+    };
+    let intid = (intid & 0xff_ffff) as u32;
+    if intid >= SPURIOUS_INTID {
+        return;
+    }
+    match intid {
+        VIRTUAL_TIMER_INTID => {
+            timer::disarm();
+            crate::sched::on_timer_interrupt();
+        }
+        UART_INTID => crate::console::on_input_interrupt(),
+        _ => {}
+    }
+    unsafe {
+        asm!("msr icc_eoir1_el1, {}", in(reg) u64::from(intid), options(nomem, nostack, preserves_flags))
+    };
+}
