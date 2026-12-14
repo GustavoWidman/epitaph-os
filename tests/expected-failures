@@ -6,6 +6,7 @@
 epitaph * boot::user
 epitaph * user::cwd
 epitaph * user::exit_status
+epitaph * user::ls_root
 epitaph * user::pipe_echo
 epitaph * user::tmp_file
 epitaph * user::uname_machine
