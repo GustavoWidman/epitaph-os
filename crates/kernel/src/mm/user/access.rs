@@ -84,9 +84,7 @@ impl AddressSpace {
                 true
             });
             match self.take_missing() {
-                Some((object, index)) if result.is_err() => {
-                    object.load(index).map_err(|_| Errno::EFAULT)?
-                }
+                Some(missing) if result.is_err() => missing.resolve().map_err(|_| Errno::EFAULT)?,
                 _ => return result,
             }
         }

@@ -6,7 +6,7 @@
 //! write; a shared mapping maps it writable, so its writes are the file's
 //! contents.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use abi::Errno;
@@ -14,9 +14,12 @@ use vfs::{Inode, Page, Path};
 
 use super::{
     object::{shared_ref, zero_page},
-    AddressSpace, Backing, Fault, MemoryObject,
+    page_flags, AddressSpace, Backing, Fault, MemoryObject, Sharing,
 };
-use crate::mm::{PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET};
+use crate::mm::{
+    paging::{self, PageFlags},
+    tlb, PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
+};
 
 /// The pages of one file, as a mapping sees them.
 pub struct FileObject {
@@ -96,6 +99,22 @@ impl MemoryObject for FileObject {
             .with_pages(range, &mut |index, page| visit(index, page_frame(page)));
     }
 
+    fn tracks_writes(&self) -> bool {
+        self.path.inode().tracks_writes()
+    }
+
+    fn page_writable(&self, index: u64) -> bool {
+        self.path.inode().page_writable(index)
+    }
+
+    fn prepare_write(&self, index: u64) -> Result<(), Fault> {
+        match self.path.inode().page_mkwrite(index) {
+            Ok(()) => Ok(()),
+            Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
+            Err(_) => Err(Fault::Bus),
+        }
+    }
+
     fn file(&self) -> Option<&Path> {
         Some(&self.path)
     }
@@ -134,6 +153,39 @@ impl AddressSpace {
         }
         for (start, end) in ranges {
             super::release_pages(self.root(), VirtAddr::new(start), end);
+        }
+    }
+}
+
+impl AddressSpace {
+    /// Maps the pages of `indexes` of `inode` read-only in every shared
+    /// mapping of it here, so the next store to one faults and readies it
+    /// again: writeback calls it before it writes the pages.
+    pub fn write_protect_file(&mut self, inode: &Arc<dyn Inode>, indexes: &BTreeSet<u64>) {
+        let mut batch = tlb::Batch::new(self.root());
+        for vma in self.vmas() {
+            let Backing::Object { object, first_page } = &vma.backing else {
+                continue;
+            };
+            if vma.sharing != Sharing::Shared
+                || !object
+                    .file()
+                    .is_some_and(|file| same_inode(file.inode(), inode))
+            {
+                continue;
+            }
+            let pages = (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+            for &index in indexes.range(*first_page..first_page + pages) {
+                let virt =
+                    VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
+                if let Some((_, flags)) = paging::query(self.root(), virt) {
+                    if flags.contains(PageFlags::WRITE) {
+                        let _ =
+                            paging::protect(self.root(), virt, page_flags(vma.protection, false));
+                        batch.page(virt);
+                    }
+                }
+            }
         }
     }
 }
