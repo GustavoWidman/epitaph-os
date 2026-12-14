@@ -11,7 +11,10 @@ epitaph * user::fork_leak
 epitaph * user::fork_loop
 epitaph * user::fork_wait
 epitaph * user::ls_root
+epitaph * user::pipe_atomic
+epitaph * user::pipe_bulk
 epitaph * user::pipe_echo
+epitaph * user::pipe_epipe
 epitaph * user::sh_exit_status
 epitaph * user::spawn_piped
 epitaph * user::tmp_file
