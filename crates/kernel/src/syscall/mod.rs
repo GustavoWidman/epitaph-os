@@ -12,6 +12,7 @@ mod poll;
 mod process;
 mod sched;
 mod signal;
+mod splice;
 mod system;
 mod time;
 
@@ -150,6 +151,10 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::rt_tgsigqueueinfo => signal::rt_tgsigqueueinfo(a0 as i32, a1 as i32, a2 as u32, a3),
         Sysno::pipe2 => fs::pipe2(personality, a0, a1 as u32),
         Sysno::memfd_create => fs::memfd_create(a0, a1 as u32),
+        Sysno::splice => splice::splice(fd(a0), a1, fd(a2), a3, a4, a5 as u32),
+        Sysno::tee => splice::tee(fd(a0), fd(a1), a2, a3 as u32),
+        Sysno::sendfile => splice::sendfile(fd(a0), fd(a1), a2, a3),
+        Sysno::copy_file_range => splice::copy_file_range(fd(a0), a1, fd(a2), a3, a4, a5 as u32),
         Sysno::futex => futex::futex(a0, a1 as u32, a2 as u32, a3, a4, a5 as u32),
         Sysno::clock_gettime => time::clock_gettime(a0 as i32, a1),
         Sysno::gettimeofday => time::gettimeofday(a0, a1),
