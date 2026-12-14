@@ -28,14 +28,14 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let mut tables = PageTables::new(gib_blocks)?;
     let mut memory_map = boot::memory_map(MemoryType::LOADER_DATA).map_err(|err| err.status())?;
     memory_map.sort();
-    let direct_map_slots = tables.map_direct(&memory_map)?;
-    drop(memory_map);
+    tables.map_ram(&memory_map, PHYS_OFFSET, Access::DATA)?;
     for segment in image.segments() {
         let segment = segment.map_err(|_| Status::LOAD_ERROR)?;
         kernel.map_segment(&mut tables, &segment)?;
     }
-    let identity_root = arch::identity_root(tables.root)?;
-    tables.share_direct_map_as_identity(identity_root, direct_map_slots);
+    let mut identity = PageTables::with_root(arch::identity_root(tables.root)?, gib_blocks);
+    identity.map_ram(&memory_map, 0, Access::LOADER)?;
+    drop(memory_map);
 
     let memory_map = unsafe { boot::exit_boot_services(MemoryType(MEMORY_TYPE_BOOT_DATA)) };
     let meta = memory_map.meta();
@@ -62,7 +62,7 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
         image.entry(),
         PHYS_OFFSET + boot_info_page,
         tables.root,
-        identity_root,
+        identity.root,
     )
 }
 
