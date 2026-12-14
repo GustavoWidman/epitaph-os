@@ -10,6 +10,7 @@ mod exec;
 mod file_map;
 mod mm;
 mod sched;
+mod smp;
 mod user_mm;
 
 use core::{
@@ -28,6 +29,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("file_map", file_map::TESTS),
     ("exec", exec::TESTS),
     ("sched", sched::TESTS),
+    ("smp", smp::TESTS),
     ("console", console::TESTS),
 ];
 

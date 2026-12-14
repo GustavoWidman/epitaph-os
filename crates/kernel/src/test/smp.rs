@@ -1,0 +1,207 @@
+//! Several CPUs at once: bring-up, a lock under contention from every CPU,
+//! TLB shootdown and work stealing. On one CPU the tests that need a
+//! second pass without checking anything.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    hint::spin_loop,
+    ptr,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use super::{check, sched::Join, Test, TestResult};
+use crate::{
+    mm::{
+        frame,
+        paging::{self, PageFlags},
+        tlb, VirtAddr,
+    },
+    percpu::{self, CpuSet},
+    sched, smp,
+    sync::IrqSpinLock,
+    time,
+};
+
+/// Threads per CPU that share the counter, and increments by each.
+const COUNTERS_PER_CPU: usize = 2;
+const INCREMENTS: u64 = 20_000;
+/// How long the test thread waits for other CPUs before it fails.
+const PATIENCE: Duration = Duration::from_secs(1);
+const OLD: u64 = 0x01d_f4a3e;
+const NEW: u64 = 0x9e3_f4a3e;
+
+pub(super) const TESTS: &[Test] = &[
+    ("every_cpu_up", every_cpu_up),
+    ("locked_counter", locked_counter),
+    ("tlb_shootdown", tlb_shootdown),
+    ("work_stealing", work_stealing),
+];
+
+fn only(cpu: usize) -> CpuSet {
+    CpuSet(1 << cpu)
+}
+
+/// Spins without blocking until `done` holds or `PATIENCE` runs out, and
+/// reports whether it held.
+fn spin_until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = time::now() + PATIENCE;
+    while !done() {
+        if time::now() >= deadline {
+            return false;
+        }
+        spin_loop();
+    }
+    true
+}
+
+fn every_cpu_up() -> TestResult {
+    let online = percpu::online();
+    check(
+        online.len() == smp::listed_cpus(),
+        "a CPU the firmware lists is not online",
+    )?;
+    let join = Join::new();
+    let ran = Arc::new(AtomicU64::new(0));
+    for cpu in online.iter() {
+        let ran = ran.clone();
+        join.spawn_on(only(cpu), move || {
+            ran.fetch_or(1 << percpu::this().id, Ordering::AcqRel);
+            Ok(())
+        })?;
+    }
+    join.wait(online.len())?;
+    check(
+        ran.load(Ordering::Acquire) == online.0,
+        "a thread pinned to a CPU ran on another",
+    )
+}
+
+fn locked_counter() -> TestResult {
+    let online = percpu::online();
+    let counter = Arc::new(IrqSpinLock::new(0u64));
+    let join = Join::new();
+    for cpu in online.iter() {
+        for _ in 0..COUNTERS_PER_CPU {
+            let counter = counter.clone();
+            join.spawn_on(only(cpu), move || {
+                for _ in 0..INCREMENTS {
+                    let mut count = counter.lock();
+                    // A read and a separate write, which another CPU's
+                    // increment between them would undo.
+                    let seen = unsafe { ptr::read_volatile(&*count) };
+                    unsafe { ptr::write_volatile(&mut *count, seen + 1) };
+                }
+                Ok(())
+            })?;
+        }
+    }
+    let threads = online.len() * COUNTERS_PER_CPU;
+    join.wait(threads)?;
+    let total = *counter.lock();
+    check(
+        total == threads as u64 * INCREMENTS,
+        "increments under the lock were lost",
+    )
+}
+
+/// A kernel page that every other CPU reads, then points at another
+/// frame: each must read the new frame afterwards, not the one its TLB
+/// cached.
+fn tlb_shootdown() -> TestResult {
+    let me = percpu::this().id;
+    let others: Vec<usize> = percpu::online().iter().filter(|&cpu| cpu != me).collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    let old = frame::alloc_frames(0).ok_or("frame allocation failed")?;
+    let new = frame::alloc_frames(0).ok_or("frame allocation failed")?;
+    unsafe {
+        old.to_virt().as_ptr::<u64>().write(OLD);
+        new.to_virt().as_ptr::<u64>().write(NEW);
+    }
+    let root = paging::kernel_root();
+    let virt = paging::reserve_kernel_pages(1).map_err(|_| "dynamic region exhausted")?;
+    paging::map(root, virt, old, PageFlags::READ | PageFlags::WRITE).map_err(|_| "map failed")?;
+
+    let shared = Arc::new(Shootdown {
+        page: virt.as_u64(),
+        cached: AtomicUsize::new(0),
+        remapped: AtomicBool::new(false),
+    });
+    let join = Join::new();
+    for &cpu in &others {
+        let shared = shared.clone();
+        join.spawn_on(only(cpu), move || shared.read_twice())?;
+    }
+    let cached = spin_until(|| shared.cached.load(Ordering::Acquire) == others.len());
+    if cached {
+        let replaced = paging::remap(root, virt, new, PageFlags::READ | PageFlags::WRITE);
+        check(replaced == Ok(old), "remap replaced another frame")?;
+    }
+    shared.remapped.store(true, Ordering::Release);
+    let result = join.wait(others.len());
+
+    let unmapped = paging::unmap(root, virt).map_err(|_| "unmap failed")?;
+    tlb::flush_page(root, virt);
+    paging::free_kernel_pages(virt, 1);
+    frame::free_frames(old, 0);
+    frame::free_frames(unmapped, 0);
+    if !cached {
+        frame::free_frames(new, 0);
+    }
+    check(cached, "a pinned reader did not start")?;
+    result
+}
+
+struct Shootdown {
+    page: u64,
+    cached: AtomicUsize,
+    remapped: AtomicBool,
+}
+
+impl Shootdown {
+    fn read(&self) -> u64 {
+        unsafe { VirtAddr::new(self.page).as_ptr::<u64>().read_volatile() }
+    }
+
+    fn read_twice(&self) -> TestResult {
+        let before = self.read();
+        self.cached.fetch_add(1, Ordering::AcqRel);
+        check(before == OLD, "the page read wrong before the remap")?;
+        if !spin_until(|| self.remapped.load(Ordering::Acquire)) {
+            return Err("the page was not remapped");
+        }
+        check(
+            self.read() == NEW,
+            "a CPU read the old frame through a stale translation",
+        )
+    }
+}
+
+/// A task queued on a busy CPU, which another CPU becomes allowed to run,
+/// moves there while this CPU keeps busy.
+fn work_stealing() -> TestResult {
+    let me = percpu::this().id;
+    if percpu::online().len() < 2 {
+        return Ok(());
+    }
+    let ran_on = Arc::new(AtomicUsize::new(usize::MAX));
+    let join = Join::new();
+    let task = {
+        let ran_on = ran_on.clone();
+        join.spawn_on(only(me), move || {
+            ran_on.store(percpu::this().id, Ordering::Release);
+            Ok(())
+        })?
+    };
+    sched::set_affinity(&task, CpuSet::ALL);
+    // This thread does not block, so the task runs only if another CPU
+    // takes it.
+    let stolen = spin_until(|| ran_on.load(Ordering::Acquire) != usize::MAX);
+    join.wait(1)?;
+    check(
+        stolen && ran_on.load(Ordering::Acquire) != me,
+        "a queued task stayed on a busy CPU while others were idle",
+    )
+}
