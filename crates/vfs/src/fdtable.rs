@@ -20,6 +20,9 @@ pub struct FdTable {
 
 struct Table {
     slots: Vec<Option<Slot>>,
+    /// Every descriptor below this is open, so the search for the lowest
+    /// free one starts here and stays short however many are open.
+    free_from: usize,
     /// Descriptors must stay below this: the `RLIMIT_NOFILE` soft limit.
     limit: u32,
 }
@@ -38,10 +41,14 @@ impl Table {
             .ok_or(Errno::EBADF)
     }
 
-    fn lowest_free(&self, min: usize) -> Result<usize> {
-        let fd = (min..self.slots.len())
+    fn lowest_free(&mut self, min: usize) -> Result<usize> {
+        let start = min.max(self.free_from);
+        let fd = (start..self.slots.len())
             .find(|&fd| self.slots[fd].is_none())
-            .unwrap_or(self.slots.len().max(min));
+            .unwrap_or(self.slots.len().max(start));
+        if min <= self.free_from {
+            self.free_from = fd;
+        }
         if fd >= self.limit as usize {
             return Err(Errno::EMFILE);
         }
@@ -55,6 +62,12 @@ impl Table {
         }
         self.slots[fd].replace(slot)
     }
+
+    /// Empties `fd`, which must be in range.
+    fn take(&mut self, fd: usize) -> Option<Slot> {
+        self.free_from = self.free_from.min(fd);
+        self.slots[fd].take()
+    }
 }
 
 impl FdTable {
@@ -62,6 +75,7 @@ impl FdTable {
         FdTable {
             inner: Mutex::new(Table {
                 slots: Vec::new(),
+                free_from: 0,
                 limit,
             }),
         }
@@ -74,6 +88,7 @@ impl FdTable {
         FdTable {
             inner: Mutex::new(Table {
                 slots: table.slots.clone(),
+                free_from: table.free_from,
                 limit: table.limit,
             }),
         }
@@ -106,7 +121,7 @@ impl FdTable {
         let removed = {
             let mut table = self.inner.lock();
             table.slot(fd)?;
-            table.slots[fd as usize].take()
+            table.take(fd as usize)
         };
         drop(removed);
         Ok(())
@@ -125,6 +140,7 @@ impl FdTable {
                 }
                 Vec::new()
             } else {
+                table.free_from = table.free_from.min(range.start);
                 table.slots[range]
                     .iter_mut()
                     .filter_map(Option::take)
@@ -204,6 +220,7 @@ impl FdTable {
     pub fn close_on_exec(&self) {
         let closed: Vec<Slot> = {
             let mut table = self.inner.lock();
+            table.free_from = 0;
             table
                 .slots
                 .iter_mut()

@@ -39,6 +39,31 @@ fn descriptors_are_allocated_lowest_first() {
 }
 
 #[test]
+fn freed_descriptors_below_the_open_ones_come_back_first() {
+    let world = world();
+    for fd in 0..8 {
+        assert_eq!(world.open("/f", RDONLY, 0), Ok(fd));
+    }
+    assert_eq!(world.files.dup_min(0, 20, false), Ok(20));
+    assert_eq!(
+        world.open("/f", RDONLY, 0),
+        Ok(8),
+        "dup_min left 8..20 free"
+    );
+    world.files.close_range(2, 4, false).unwrap();
+    assert_eq!(world.open("/f", RDONLY, 0), Ok(2));
+    world.files.close(0).unwrap();
+    assert_eq!(world.open("/f", RDONLY, 0), Ok(0));
+    assert_eq!(world.open("/f", RDONLY, 0), Ok(3));
+    assert_eq!(world.files.dup2(0, 5), Ok(5));
+    world.files.set_cloexec(1, true).unwrap();
+    world.files.close_on_exec();
+    assert_eq!(world.open("/f", RDONLY, 0), Ok(1));
+    assert_eq!(world.open("/f", RDONLY, 0), Ok(4));
+    assert_eq!(world.open("/f", RDONLY, 0), Ok(9));
+}
+
+#[test]
 fn dup_shares_the_open_file_description() {
     let world = world();
     let fd = world.open("/f", RDONLY, 0).unwrap();
