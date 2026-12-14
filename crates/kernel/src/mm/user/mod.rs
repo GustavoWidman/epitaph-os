@@ -3,6 +3,7 @@
 
 mod access;
 mod fault;
+mod file;
 mod object;
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
@@ -11,6 +12,7 @@ use abi::{Errno, ProtFlags};
 
 pub use self::{
     fault::{Access, Fault},
+    file::FileObject,
     object::{MemoryObject, SharedAnonymous, Trampoline},
 };
 use super::{

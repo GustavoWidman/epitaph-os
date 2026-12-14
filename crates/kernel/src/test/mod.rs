@@ -7,6 +7,7 @@
 
 mod console;
 mod exec;
+mod file_map;
 mod mm;
 mod sched;
 mod user_mm;
@@ -24,6 +25,7 @@ type Test = (&'static str, fn() -> TestResult);
 const SUITES: &[(&str, &[Test])] = &[
     ("mm", mm::TESTS),
     ("user_mm", user_mm::TESTS),
+    ("file_map", file_map::TESTS),
     ("exec", exec::TESTS),
     ("sched", sched::TESTS),
     ("console", console::TESTS),

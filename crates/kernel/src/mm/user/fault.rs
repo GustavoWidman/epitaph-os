@@ -1,6 +1,8 @@
+use alloc::sync::Arc;
+
 use super::{
-    object::{copy_frame, zero_page},
-    page_flags, page_floor, AddressSpace, Backing, Protection, Sharing,
+    object::{copy_frame, shared_ref, zero_page},
+    page_flags, page_floor, AddressSpace, Backing, MemoryObject, Protection, Sharing, Vma,
 };
 use crate::mm::{
     frame,
@@ -90,13 +92,17 @@ impl AddressSpace {
             Backing::Anonymous => (shared_ref(zero_page()), false),
             Backing::Object { object, first_page } => {
                 let index = first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
-                let frame = object.frame(index)?;
+                // A shared mapping must map the object's own page, never
+                // the zero page in its place.
+                let frame = object.frame(index, shared)?;
                 if shared {
-                    (shared_ref(frame), may_write)
+                    (frame, may_write)
                 } else if write {
-                    (copy_frame(frame).ok_or(Fault::OutOfMemory)?, may_write)
+                    let copy = copy_frame(frame);
+                    frame::put_frames(frame);
+                    (copy.ok_or(Fault::OutOfMemory)?, may_write)
                 } else {
-                    (shared_ref(frame), false)
+                    (frame, false)
                 }
             }
         };
@@ -104,11 +110,44 @@ impl AddressSpace {
             frame::put_frames(frame);
             return Err(Fault::OutOfMemory);
         }
+        if let (Backing::Object { object, first_page }, false) = (&vma.backing, write) {
+            if protection != Protection::NONE {
+                map_around(self.root, vma, object, *first_page, page);
+            }
+        }
         Ok(frame)
     }
 }
 
-fn shared_ref(frame: PhysAddr) -> PhysAddr {
-    frame::page_info(frame).get();
-    frame
+/// How many pages a read fault on an object mapping maps at once: the
+/// aligned group around the faulting page.
+const FAULT_AROUND: u64 = 16;
+
+/// Maps the pages `object` already holds in the aligned group around
+/// `page`, within `vma`, where nothing is mapped yet. A private mapping
+/// gets them read-only, to copy on write.
+fn map_around(
+    root: PhysAddr,
+    vma: &Vma,
+    object: &Arc<dyn MemoryObject>,
+    first_page: u64,
+    page: VirtAddr,
+) {
+    let group = FAULT_AROUND * PAGE_SIZE as u64;
+    let start = (page.as_u64() & !(group - 1)).max(vma.start.as_u64());
+    let end = (page.as_u64() & !(group - 1))
+        .saturating_add(group)
+        .min(vma.end.as_u64());
+    let index_of = |addr: u64| first_page + (addr - vma.start.as_u64()) / PAGE_SIZE as u64;
+    let writable = vma.sharing == Sharing::Shared && vma.protection.contains(Protection::WRITE);
+    let flags = page_flags(vma.protection, writable);
+    object.frames_in(index_of(start)..index_of(end), &mut |index, frame| {
+        let virt = VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
+        if paging::query(root, virt).is_some() {
+            return;
+        }
+        if paging::map(root, virt, shared_ref(frame), flags).is_err() {
+            frame::put_frames(frame);
+        }
+    });
 }
