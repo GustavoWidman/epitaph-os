@@ -1,6 +1,7 @@
 //! Open file descriptions.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::ops::BitOr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -30,6 +31,12 @@ pub trait FileOps: Send + Sync {
 
     /// Runs once, when the last descriptor and reference to `file` goes.
     fn release(&self, _file: &OpenFile) {}
+
+    /// What `/proc/<pid>/fd` shows for a file without a path, such as
+    /// `pipe:[1234]`.
+    fn name(&self) -> Vec<u8> {
+        b"anon_inode:[unknown]".to_vec()
+    }
 }
 
 /// How the VFS reaches the kernel's [`FileOps`] when a path opens a special
@@ -187,6 +194,14 @@ impl OpenFile {
     /// The location it was opened by; `None` for an anonymous description.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_ref()
+    }
+
+    /// What a file without a path calls itself, as `/proc/<pid>/fd` shows.
+    pub fn anonymous_name(&self) -> Vec<u8> {
+        match &self.io {
+            Io::Ops(_, ops) => ops.name(),
+            _ => b"anon_inode:[unknown]".to_vec(),
+        }
     }
 
     /// `None` for `O_PATH`.

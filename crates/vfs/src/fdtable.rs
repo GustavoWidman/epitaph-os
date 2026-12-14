@@ -79,6 +79,17 @@ impl FdTable {
         }
     }
 
+    /// Every open descriptor and its file, in descriptor order.
+    pub fn open_files(&self) -> Vec<(i32, Arc<OpenFile>)> {
+        let table = self.inner.lock();
+        table
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(fd, slot)| Some((fd as i32, slot.as_ref()?.file.clone())))
+            .collect()
+    }
+
     pub fn get(&self, fd: i32) -> Result<Arc<OpenFile>> {
         Ok(self.inner.lock().slot(fd)?.file.clone())
     }
