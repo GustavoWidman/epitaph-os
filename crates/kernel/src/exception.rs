@@ -64,18 +64,25 @@ impl SerialExceptionSink {
         context: &ExceptionContext,
         metadata: &impl RawExceptionMetadata,
     ) -> ! {
-        CurrentArch::serial().write_str("Epitaph exception kind=");
-        CurrentArch::serial().write_str(context.kind.as_str());
-        if let Some(address) = context.faulting_address {
-            CurrentArch::serial().write_str(" fault_addr=");
-            write_usize_hex(address);
-        }
-        if let Some(address) = context.instruction_pointer {
-            CurrentArch::serial().write_str(" ip=");
-            write_usize_hex(address);
-        }
-        metadata.write_raw();
+        let write_report = || {
+            CurrentArch::serial().write_str("exception kind=");
+            CurrentArch::serial().write_str(context.kind.as_str());
+            if let Some(address) = context.faulting_address {
+                CurrentArch::serial().write_str(" fault_addr=");
+                write_usize_hex(address);
+            }
+            if let Some(address) = context.instruction_pointer {
+                CurrentArch::serial().write_str(" ip=");
+                write_usize_hex(address);
+            }
+            metadata.write_raw();
+        };
+        CurrentArch::serial().write_str("Epitaph ");
+        write_report();
         CurrentArch::serial().write_str("\r\n");
+        #[cfg(feature = "ktest")]
+        crate::test::abort_on_exception(&write_report);
+        #[cfg(not(feature = "ktest"))]
         CurrentArch::cpu().halt()
     }
 }

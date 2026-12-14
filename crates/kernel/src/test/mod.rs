@@ -2,7 +2,8 @@
 //! thread runs them as the suite `ktest`: every test of every module in
 //! `SUITES`, in order, each reported as `<module>::<test>` through the result
 //! protocol in `docs/testing.md`. The machine powers off after the last one.
-//! The console test waits for input and comes last.
+//! A panic or a fatal exception fails the running test, aborts the suite and
+//! powers off too. The console test waits for input and comes last.
 
 mod console;
 mod exec;
@@ -10,9 +11,12 @@ mod mm;
 mod sched;
 mod user_mm;
 
-use core::fmt::{self, Display, Write};
+use core::{
+    fmt::{self, Display, Write},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
 
-use crate::{kprintln, power, time};
+use crate::{console::print_unlocked, kprintln, power, time};
 
 type TestResult = Result<(), &'static str>;
 type Test = (&'static str, fn() -> TestResult);
@@ -25,14 +29,26 @@ const SUITES: &[(&str, &[Test])] = &[
     ("console", console::TESTS),
 ];
 
+/// Set while the suite runs, for a panic or a fatal exception to report
+/// into.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The running test, counted from 1 in `tests()` order, or 0 between tests.
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+/// When the running test started, in `time::now()` nanoseconds.
+static CURRENT_SINCE: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn run() -> ! {
     let start = time::now().as_nanos();
     record(format_args!("suite ktest start"));
+    RUNNING.store(true, Ordering::Release);
     let (mut passed, mut failed) = (0, 0);
-    for (name, test) in tests() {
+    for (index, (name, test)) in tests().enumerate() {
         record(format_args!("test {name} start"));
         let since = time::now().as_nanos();
+        CURRENT_SINCE.store(since, Ordering::Relaxed);
+        CURRENT.store(index + 1, Ordering::Release);
         let result = test();
+        CURRENT.store(0, Ordering::Release);
         let ms = millis_since(since);
         match result {
             Ok(()) => {
@@ -48,10 +64,50 @@ pub(crate) fn run() -> ! {
             }
         }
     }
+    RUNNING.store(false, Ordering::Release);
     record(format_args!(
         "suite ktest end pass={passed} fail={failed} skip=0 ms={}",
         millis_since(start)
     ));
+    power::power_off()
+}
+
+/// The panic path: fails the running test with the panic, aborts the suite
+/// and powers off.
+pub(crate) fn abort_on_panic(panic: &dyn Display) -> ! {
+    abort("panic", &|| {
+        print_unlocked(format_args!("panic: {}", OneLine(panic)))
+    })
+}
+
+/// The fatal exception path: like `abort_on_panic`, with the reason that
+/// `write_report` writes to the console without a line break.
+pub(crate) fn abort_on_exception(write_report: &dyn Fn()) -> ! {
+    abort("exception", write_report)
+}
+
+/// Writes without the console lock, since the panic or exception may have
+/// interrupted a message. Clearing `RUNNING` first keeps a fault in here
+/// from reporting twice.
+fn abort(cause: &str, write_reason: &dyn Fn()) -> ! {
+    if RUNNING.swap(false, Ordering::AcqRel) {
+        let current = CURRENT.load(Ordering::Acquire).checked_sub(1);
+        match current.and_then(|index| tests().nth(index)) {
+            Some((name, _)) => {
+                let ms = millis_since(CURRENT_SINCE.load(Ordering::Relaxed));
+                print_unlocked(format_args!("{RECORD}test {name} fail ms={ms} reason="));
+                write_reason();
+                print_unlocked(format_args!(
+                    "\n{RECORD}suite ktest abort reason={cause} in {name}\n"
+                ));
+            }
+            None => {
+                print_unlocked(format_args!("{RECORD}suite ktest abort reason="));
+                write_reason();
+                print_unlocked(format_args!("\n"));
+            }
+        }
+    }
     power::power_off()
 }
 
