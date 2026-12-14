@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 
-use super::{check, TestResult};
+use super::{check, Test, TestResult};
 use crate::mm::{
     self,
     frame::{self, FrameState},
@@ -8,7 +8,14 @@ use crate::mm::{
     PhysAddr, VirtAddr, PAGE_SIZE,
 };
 
-pub(super) fn run() -> TestResult {
+pub(super) const TESTS: &[Test] = &[
+    ("heap_churn", heap_churn),
+    ("frame_blocks", frame_blocks),
+    ("map_round_trip", map_round_trip),
+    ("returns_memory", returns_memory),
+];
+
+fn returns_memory() -> TestResult {
     // The first mapping in the dynamic region allocates intermediate tables
     // that stay for good, so it runs before the baseline is taken.
     map_round_trip()?;

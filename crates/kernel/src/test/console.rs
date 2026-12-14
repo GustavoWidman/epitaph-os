@@ -1,10 +1,12 @@
 use alloc::vec::Vec;
 
-use super::TestResult;
+use super::{Test, TestResult};
 use crate::{console, kprintln};
 
+pub(super) const TESTS: &[Test] = &[("echo", echo)];
+
 /// Reads one line from the console and echoes it back for xtask to match.
-pub(super) fn run() -> TestResult {
+fn echo() -> TestResult {
     kprintln!("Epitaph ktest console ready");
     let mut line = Vec::new();
     loop {

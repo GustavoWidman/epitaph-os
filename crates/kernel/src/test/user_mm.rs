@@ -2,6 +2,7 @@ use alloc::{vec, vec::Vec};
 
 use abi::Errno;
 
+use super::{check, Test, TestResult};
 use crate::mm::{
     self,
     user::{
@@ -10,12 +11,20 @@ use crate::mm::{
     VirtAddr, PAGE_SIZE,
 };
 
-type TestResult = Result<(), &'static str>;
-
 const PAGE: u64 = PAGE_SIZE as u64;
 const RW: Protection = Protection::READ.union(Protection::WRITE);
 
-pub(super) fn run() -> TestResult {
+pub(super) const TESTS: &[Test] = &[
+    ("demand_zero", || in_new_space(demand_zero)),
+    ("unmap_splits", || in_new_space(unmap_splits)),
+    ("protect_splits", || in_new_space(protect_splits)),
+    ("brk", || in_new_space(brk)),
+    ("copies", || in_new_space(copies)),
+    ("fork", fork),
+    ("returns_memory", returns_memory),
+];
+
+fn returns_memory() -> TestResult {
     let baseline = mm::stats().free_bytes;
     {
         let mut space = AddressSpace::new().map_err(|_| "no memory for an address space")?;
@@ -32,12 +41,8 @@ pub(super) fn run() -> TestResult {
     )
 }
 
-fn check(condition: bool, reason: &'static str) -> TestResult {
-    if condition {
-        Ok(())
-    } else {
-        Err(reason)
-    }
+fn in_new_space(test: fn(&mut AddressSpace) -> TestResult) -> TestResult {
+    test(&mut AddressSpace::new().map_err(|_| "no memory for an address space")?)
 }
 
 fn at(base: VirtAddr, offset: u64) -> VirtAddr {
