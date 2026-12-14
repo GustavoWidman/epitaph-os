@@ -4,9 +4,13 @@
 # Epitaph has no fork, clone or wait4 yet, so the runner cannot start a test
 # and cannot power the machine off.
 epitaph * boot::user
+epitaph * user::background_wait
 epitaph * user::cwd
 epitaph * user::exit_status
+epitaph * user::fork_loop
 epitaph * user::ls_root
 epitaph * user::pipe_echo
+epitaph * user::sh_exit_status
 epitaph * user::tmp_file
+epitaph * user::trap_usr1
 epitaph * user::uname_machine
