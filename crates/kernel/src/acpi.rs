@@ -80,11 +80,14 @@ impl Madt {
     }
 }
 
-/// What the kernel needs from the FADT to turn the machine off.
+/// What the kernel needs from the FADT to turn the machine off or reset
+/// it.
 #[derive(Clone, Copy, Debug)]
 pub struct Fadt {
     pub soft_off: Option<SoftOff>,
     pub psci: Option<PsciConduit>,
+    /// The I/O port and value of the reset register.
+    pub reset: Option<(u16, u8)>,
 }
 
 /// Entering the S5 (soft off) sleep state through the PM1 control
@@ -124,6 +127,7 @@ impl Fadt {
         Ok(Self {
             soft_off: soft_off(fadt),
             psci,
+            reset: reset_register(fadt),
         })
     }
 }
@@ -146,6 +150,17 @@ fn soft_off(fadt: Bytes) -> Option<SoftOff> {
         sleep_type_b,
         acpi_enable: (smi_command != 0 && acpi_enable != 0).then_some((smi_command, acpi_enable)),
     })
+}
+
+/// The reset register, when the FADT flags say it has one in I/O space.
+fn reset_register(fadt: Bytes) -> Option<(u16, u8)> {
+    const RESET_REG_SUP: u32 = 1 << 10;
+    const SYSTEM_IO: u8 = 1;
+    if fadt.get::<u32>(112)? & RESET_REG_SUP == 0 || fadt.get::<u8>(116)? != SYSTEM_IO {
+        return None;
+    }
+    let port = u16::try_from(fadt.get::<u64>(120)?).ok()?;
+    Some((port, fadt.get::<u8>(128)?))
 }
 
 /// The I/O port of a FADT register block: the extended address when it is

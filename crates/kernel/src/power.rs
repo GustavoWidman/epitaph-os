@@ -1,4 +1,5 @@
-//! Turning the machine off, by the method the ACPI FADT names.
+//! Turning the machine off or resetting it, by the methods the ACPI FADT
+//! names.
 
 use crate::{
     acpi::Fadt,
@@ -10,6 +11,7 @@ use crate::{
 static FADT: IrqSpinLock<Fadt> = IrqSpinLock::new(Fadt {
     soft_off: None,
     psci: None,
+    reset: None,
 });
 
 /// Reads the power-off method out of the FADT. Without one, `power_off`
@@ -26,5 +28,13 @@ pub fn init(rsdp: u64) {
 pub fn power_off() -> ! {
     let fadt = *FADT.lock();
     CurrentArch::power_off(&fadt);
+    CurrentArch::cpu().halt()
+}
+
+/// Resets the machine, or halts this CPU when the firmware gave no way to
+/// or the machine kept running.
+pub fn reset() -> ! {
+    let fadt = *FADT.lock();
+    CurrentArch::reset(&fadt);
     CurrentArch::cpu().halt()
 }
