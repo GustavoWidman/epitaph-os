@@ -22,6 +22,7 @@ pub mod frag;
 pub mod ip;
 pub mod neighbor;
 pub mod route;
+pub mod slaac;
 pub mod tcp;
 pub mod time;
 pub mod wire;
