@@ -1,0 +1,367 @@
+//! The virtio block device over PCI.
+//!
+//! The disk gets one request queue per CPU, up to what the device offers,
+//! each with an MSI-X vector of its own delivered to the CPU that submits
+//! on it. A request goes out as a header, its data segments and a status
+//! byte, through an indirect table when the device takes one, so a request
+//! of many pages uses one ring entry. The pages are the caller's: data is
+//! never copied.
+
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
+
+use spin::Once;
+use virtio::{fill_indirect, Descriptor, Segment as Buffer};
+
+use super::{Disk, Driver, Features, Limits, Op, Request};
+use crate::{
+    irq::{self, Handler},
+    kprintln,
+    pci::Function,
+    percpu,
+    sync::IrqSpinLock,
+    virtio_pci::{self, bus_address, Queue, Transport},
+};
+
+const DEVICE_LEGACY: u16 = 0x1001;
+const DEVICE_MODERN: u16 = 0x1042;
+
+const F_SIZE_MAX: u64 = 1 << 1;
+const F_SEG_MAX: u64 = 1 << 2;
+const F_RO: u64 = 1 << 5;
+const F_BLK_SIZE: u64 = 1 << 6;
+const F_FLUSH: u64 = 1 << 9;
+const F_MQ: u64 = 1 << 12;
+const F_DISCARD: u64 = 1 << 13;
+const F_WRITE_ZEROES: u64 = 1 << 14;
+
+// The device configuration structure.
+const CAPACITY: usize = 0x00;
+const SIZE_MAX: usize = 0x08;
+const SEG_MAX: usize = 0x0c;
+const BLK_SIZE: usize = 0x14;
+const NUM_QUEUES: usize = 0x22;
+const MAX_DISCARD_SECTORS: usize = 0x24;
+const MAX_DISCARD_SEG: usize = 0x28;
+const MAX_WRITE_ZEROES_SECTORS: usize = 0x30;
+const MAX_WRITE_ZEROES_SEG: usize = 0x34;
+
+const T_IN: u32 = 0;
+const T_OUT: u32 = 1;
+const T_FLUSH: u32 = 4;
+const T_DISCARD: u32 = 11;
+const T_WRITE_ZEROES: u32 = 13;
+
+const S_OK: u8 = 0;
+/// A status the device never writes, to tell a request it never finished.
+const S_PENDING: u8 = 0xff;
+
+/// The most entries a queue gets, and the most segments a request carries.
+const QUEUE_SIZE: u16 = 256;
+const MAX_SEGMENTS: usize = 128;
+/// The largest read or write, in sectors: 512 KiB.
+const MAX_SECTORS: u64 = 1024;
+
+/// Whether `function` is a virtio block device.
+pub fn matches(function: &Function) -> bool {
+    function.vendor == virtio_pci::VENDOR
+        && matches!(function.device, DEVICE_LEGACY | DEVICE_MODERN)
+}
+
+#[repr(C)]
+struct Header {
+    kind: u32,
+    reserved: u32,
+    sector: u64,
+}
+
+#[repr(C)]
+struct Range {
+    sector: u64,
+    sectors: u32,
+    flags: u32,
+}
+
+/// What the device reads and writes for one request besides its data,
+/// kept at a fixed address until the request comes back.
+struct InFlight {
+    header: Header,
+    range: Range,
+    status: u8,
+    table: Vec<Descriptor>,
+    request: Request,
+}
+
+struct HwQueue {
+    queue: Queue,
+    /// Requests by the head of their chain.
+    inflight: Vec<Option<Box<InFlight>>>,
+    /// Requests that found the ring full.
+    waiting: VecDeque<Request>,
+}
+
+struct Blk {
+    transport: Transport,
+    indirect: bool,
+    queues: Once<Vec<IrqSpinLock<HwQueue>>>,
+}
+
+/// Brings up the virtio block device `function` and adds its disk.
+pub fn probe(function: Function) {
+    let address = function.address;
+    if let Err(err) = setup(function) {
+        kprintln!("Epitaph virtio-blk {address}: {err}");
+    }
+}
+
+fn setup(function: Function) -> Result<(), &'static str> {
+    let transport = Transport::new(function)?;
+    let wanted = virtio_pci::F_VERSION_1
+        | virtio_pci::F_INDIRECT_DESC
+        | virtio_pci::F_EVENT_IDX
+        | F_SIZE_MAX
+        | F_SEG_MAX
+        | F_RO
+        | F_BLK_SIZE
+        | F_FLUSH
+        | F_MQ
+        | F_DISCARD
+        | F_WRITE_ZEROES;
+    let features = transport.negotiate(wanted)?;
+    let has = |bit: u64| features & bit != 0;
+    let config = transport.config(|c| Config {
+        capacity: c.u64(CAPACITY),
+        size_max: c.u32(SIZE_MAX),
+        seg_max: c.u32(SEG_MAX),
+        blk_size: c.u32(BLK_SIZE),
+        num_queues: c.u16(NUM_QUEUES),
+        max_discard_sectors: c.u32(MAX_DISCARD_SECTORS),
+        max_discard_seg: c.u32(MAX_DISCARD_SEG),
+        max_write_zeroes_sectors: c.u32(MAX_WRITE_ZEROES_SECTORS),
+        max_write_zeroes_seg: c.u32(MAX_WRITE_ZEROES_SEG),
+    });
+    let cpus: Vec<usize> = percpu::online().iter().collect();
+    let offered = if has(F_MQ) {
+        config.num_queues.max(1)
+    } else {
+        1
+    };
+    let count = usize::from(offered).min(cpus.len()).max(1);
+    let indirect = has(virtio_pci::F_INDIRECT_DESC);
+    let event_index = has(virtio_pci::F_EVENT_IDX);
+    let requester_id = transport.function.requester_id();
+    let blk = Arc::new(Blk {
+        transport,
+        indirect,
+        queues: Once::new(),
+    });
+    let targets = (0..count)
+        .map(|queue| {
+            let blk = blk.clone();
+            let handler: Handler = Box::new(move || blk.interrupt(queue));
+            (cpus[queue], handler)
+        })
+        .collect();
+    let messages = irq::allocate_msi(requester_id, targets)?;
+    blk.transport.function.enable_msix(&messages)?;
+    let mut queues = Vec::with_capacity(count);
+    for index in 0..count as u16 {
+        let queue = blk
+            .transport
+            .setup_queue(index, QUEUE_SIZE, index, event_index)?;
+        let size = usize::from(queue.ring.size());
+        queues.push(IrqSpinLock::new(HwQueue {
+            queue,
+            inflight: (0..size).map(|_| None).collect(),
+            waiting: VecDeque::new(),
+        }));
+    }
+    let ring = usize::from(queues[0].lock().queue.ring.size());
+    blk.queues.call_once(|| queues);
+    blk.transport.driver_ok();
+
+    let mut max_segments = MAX_SEGMENTS;
+    if has(F_SEG_MAX) && config.seg_max > 0 {
+        max_segments = max_segments.min(config.seg_max as usize);
+    }
+    if !indirect {
+        // A direct chain also holds the header and the status.
+        max_segments = max_segments.min(ring.saturating_sub(2)).max(1);
+    }
+    let max_segment_bytes = match has(F_SIZE_MAX) && config.size_max >= 4096 {
+        true => config.size_max,
+        false => u32::MAX,
+    };
+    let sector_size = match has(F_BLK_SIZE) && config.blk_size.is_power_of_two() {
+        true => config.blk_size.clamp(512, 4096),
+        false => 512,
+    };
+    let discard = has(F_DISCARD) && config.max_discard_sectors > 0 && config.max_discard_seg > 0;
+    let write_zeroes = has(F_WRITE_ZEROES)
+        && config.max_write_zeroes_sectors > 0
+        && config.max_write_zeroes_seg > 0;
+    super::add_disk(Disk {
+        name: Default::default(),
+        sectors: config.capacity,
+        sector_size,
+        features: Features {
+            read_only: has(F_RO),
+            flush: has(F_FLUSH),
+            discard,
+            write_zeroes,
+        },
+        limits: Limits {
+            max_segments,
+            max_segment_bytes,
+            max_sectors: MAX_SECTORS,
+            max_discard_sectors: u64::from(config.max_discard_sectors),
+            max_write_zeroes_sectors: u64::from(config.max_write_zeroes_sectors),
+        },
+        driver: blk,
+    });
+    Ok(())
+}
+
+struct Config {
+    capacity: u64,
+    size_max: u32,
+    seg_max: u32,
+    blk_size: u32,
+    num_queues: u16,
+    max_discard_sectors: u32,
+    max_discard_seg: u32,
+    max_write_zeroes_sectors: u32,
+    max_write_zeroes_seg: u32,
+}
+
+impl Driver for Blk {
+    fn submit(&self, requests: Vec<Request>) {
+        let Some(queues) = self.queues.get() else {
+            requests.into_iter().for_each(|r| r.done.complete(false));
+            return;
+        };
+        let queue = &queues[percpu::this().id % queues.len()];
+        let mut queue = queue.lock();
+        queue.waiting.extend(requests);
+        self.start(&mut queue);
+    }
+}
+
+impl Blk {
+    /// Puts waiting requests on the ring while it has room, and rings the
+    /// doorbell once for all of them.
+    fn start(&self, queue: &mut HwQueue) {
+        let mut added = false;
+        while let Some(request) = queue.waiting.pop_front() {
+            match self.add(queue, request) {
+                Ok(()) => added = true,
+                Err(request) => {
+                    queue.waiting.push_front(request);
+                    break;
+                }
+            }
+        }
+        if added {
+            queue.queue.kick();
+        }
+    }
+
+    fn add(&self, queue: &mut HwQueue, request: Request) -> Result<(), Request> {
+        let (kind, writes) = match request.op {
+            Op::Read => (T_IN, true),
+            Op::Write => (T_OUT, false),
+            Op::Flush => (T_FLUSH, false),
+            Op::Discard => (T_DISCARD, false),
+            Op::WriteZeroes => (T_WRITE_ZEROES, false),
+        };
+        let ranged = matches!(request.op, Op::Discard | Op::WriteZeroes);
+        let parts = 2 + request.segments.len() + usize::from(ranged);
+        let use_table = self.indirect && parts > 2;
+        let needed = if use_table { 1 } else { parts };
+        if usize::from(queue.queue.ring.free()) < needed {
+            return Err(request);
+        }
+        let mut inflight = Box::new(InFlight {
+            header: Header {
+                kind,
+                reserved: 0,
+                sector: request.sector,
+            },
+            range: Range {
+                sector: request.sector,
+                sectors: request.sectors as u32,
+                flags: 0,
+            },
+            status: S_PENDING,
+            table: Vec::new(),
+            request,
+        });
+        let mut buffers = Vec::with_capacity(parts);
+        buffers.push(Buffer {
+            addr: bus_address(&inflight.header),
+            len: core::mem::size_of::<Header>() as u32,
+            device_writes: false,
+        });
+        if ranged {
+            buffers.push(Buffer {
+                addr: bus_address(&inflight.range),
+                len: core::mem::size_of::<Range>() as u32,
+                device_writes: false,
+            });
+        }
+        buffers.extend(inflight.request.segments.iter().map(|segment| Buffer {
+            addr: segment.phys,
+            len: segment.len,
+            device_writes: writes,
+        }));
+        buffers.push(Buffer {
+            addr: bus_address(&inflight.status),
+            len: 1,
+            device_writes: true,
+        });
+        let head = if use_table {
+            inflight.table = vec![Descriptor::default(); buffers.len()];
+            let len = fill_indirect(&mut inflight.table, &buffers);
+            queue
+                .queue
+                .ring
+                .add_indirect(bus_address(inflight.table.as_ptr()), len)
+        } else {
+            queue.queue.ring.add(&buffers)
+        };
+        match head {
+            Some(head) => {
+                queue.inflight[usize::from(head)] = Some(inflight);
+                Ok(())
+            }
+            None => Err(inflight.request),
+        }
+    }
+
+    /// Takes the finished requests off queue `index`, refills it, and
+    /// signals the requests' completions once the queue is unlocked.
+    fn interrupt(&self, index: usize) {
+        let Some(queue) = self.queues.get().and_then(|queues| queues.get(index)) else {
+            return;
+        };
+        let mut finished = Vec::new();
+        {
+            let mut queue = queue.lock();
+            loop {
+                while let Some((head, _)) = queue.queue.ring.pop_used() {
+                    if let Some(done) = queue.inflight[usize::from(head)].take() {
+                        finished.push(done);
+                    }
+                }
+                if !queue.queue.ring.enable_interrupts() {
+                    break;
+                }
+            }
+            self.start(&mut queue);
+        }
+        for done in finished {
+            // SAFETY: the device is done with the status byte.
+            let status = unsafe { core::ptr::read_volatile(&done.status) };
+            done.request.done.complete(status == S_OK);
+        }
+    }
+}

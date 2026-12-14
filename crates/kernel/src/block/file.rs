@@ -1,0 +1,117 @@
+//! Block device files: `/dev/vda` and its partitions, read and written by
+//! position through the device's page cache.
+
+use alloc::{sync::Arc, vec::Vec};
+
+use abi::Errno;
+use vfs::{FileOps, OpenFile, PollEvents, PAGE_SIZE};
+
+use super::{BlockDevice, Op, SECTOR_SIZE};
+use crate::uaccess;
+
+const BLKROGET: u32 = 0x125e;
+const BLKGETSIZE: u32 = 0x1260;
+const BLKFLSBUF: u32 = 0x1261;
+const BLKSSZGET: u32 = 0x1268;
+const BLKDISCARD: u32 = 0x1277;
+const BLKPBSZGET: u32 = 0x127b;
+const BLKZEROOUT: u32 = 0x127f;
+const BLKGETSIZE64: u32 = 0x8008_1272;
+
+pub struct BlockFile {
+    pub device: Arc<BlockDevice>,
+}
+
+impl BlockFile {
+    /// Discards or zeroes the byte range `arg` points at, a `u64` start and
+    /// length, which must be whole logical blocks.
+    fn erase(&self, op: Op, arg: u64) -> Result<(), Errno> {
+        let [start, len]: [u64; 2] = uaccess::read(arg)?;
+        let block = u64::from(self.device.disk.sector_size);
+        if start % block != 0 || len % block != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let end = start.checked_add(len).ok_or(Errno::EINVAL)?;
+        if end > self.device.bytes() {
+            return Err(Errno::EINVAL);
+        }
+        if self.device.read_only() {
+            return Err(Errno::EPERM);
+        }
+        let pages = start / PAGE_SIZE as u64..end.div_ceil(PAGE_SIZE as u64);
+        self.device.cache.forget(pages.clone());
+        let result = self
+            .device
+            .erase(op, start / SECTOR_SIZE, len / SECTOR_SIZE);
+        self.device.cache.forget(pages);
+        result
+    }
+}
+
+impl FileOps for BlockFile {
+    fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> vfs::Result<usize> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn write(&self, _file: &OpenFile, _buf: &[u8]) -> vfs::Result<usize> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn size(&self) -> Option<u64> {
+        Some(self.device.bytes())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> vfs::Result<usize> {
+        let size = self.device.bytes();
+        if offset >= size {
+            return Ok(0);
+        }
+        let len = buf.len().min((size - offset) as usize);
+        self.device
+            .cache
+            .read(&self.device, offset, &mut buf[..len])?;
+        Ok(len)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> vfs::Result<usize> {
+        if self.device.read_only() {
+            return Err(Errno::EPERM);
+        }
+        let size = self.device.bytes();
+        if offset >= size && !buf.is_empty() {
+            return Err(Errno::ENOSPC);
+        }
+        let len = buf.len().min((size - offset.min(size)) as usize);
+        self.device.cache.write(&self.device, offset, &buf[..len])?;
+        Ok(len)
+    }
+
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        let device = &self.device;
+        match cmd {
+            BLKGETSIZE64 => uaccess::write(arg, &device.bytes())?,
+            BLKGETSIZE => uaccess::write(arg, &device.sectors)?,
+            BLKSSZGET => uaccess::write(arg, &(device.disk.sector_size as i32))?,
+            BLKPBSZGET => uaccess::write(arg, &device.disk.sector_size)?,
+            BLKROGET => uaccess::write(arg, &i32::from(device.read_only()))?,
+            BLKFLSBUF => {
+                device.flush()?;
+                device.cache.drop_unused();
+            }
+            BLKDISCARD => self.erase(Op::Discard, arg)?,
+            BLKZEROOUT => self.erase(Op::WriteZeroes, arg)?,
+            _ => return Err(Errno::ENOTTY),
+        }
+        Ok(0)
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        PollEvents::IN | PollEvents::RDNORM | PollEvents::OUT | PollEvents::WRNORM
+    }
+
+    fn name(&self) -> Vec<u8> {
+        let mut name = b"/dev/".to_vec();
+        name.extend_from_slice(self.device.name.as_bytes());
+        name
+    }
+}

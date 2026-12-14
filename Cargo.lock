@@ -309,6 +309,7 @@ dependencies = [
  "abi",
  "cpio",
  "epitaph-boot",
+ "gpt 0.43.0",
  "spin",
  "tty",
  "vfs",
