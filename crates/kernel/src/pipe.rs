@@ -6,7 +6,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{Errno, Signal};
-use vfs::{FileOps, OpenFile, PollEvents};
+use vfs::{AnonymousInode, Dev, FileOps, OpenFile, PollEvents};
 
 use crate::{
     poll,
@@ -101,11 +101,28 @@ pub fn new() -> (Arc<dyn FileOps>, Arc<dyn FileOps>) {
     )
 }
 
+/// The device of every pipe's inode, an anonymous one as on Linux.
+const PIPE_DEV: Dev = Dev::new(0, 14);
+const S_IFIFO: u32 = 0o010000;
+
+impl End {
+    /// The pipe's inode number. Its address is as unique while it lives.
+    fn ino(&self) -> u64 {
+        Arc::as_ptr(&self.pipe) as u64 / 64
+    }
+}
+
 impl FileOps for End {
     fn name(&self) -> Vec<u8> {
-        // Linux shows the pipe's inode number; the pipe's address is as
-        // unique while it lives.
-        alloc::format!("pipe:[{}]", Arc::as_ptr(&self.pipe) as usize / 64).into_bytes()
+        alloc::format!("pipe:[{}]", self.ino()).into_bytes()
+    }
+
+    fn inode(&self) -> AnonymousInode {
+        AnonymousInode {
+            mode: S_IFIFO | 0o600,
+            dev: PIPE_DEV,
+            ino: self.ino(),
+        }
     }
 
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {

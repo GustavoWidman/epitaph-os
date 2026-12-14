@@ -30,7 +30,9 @@ pub use abi::Errno;
 
 pub use self::cred::{Access, Cred};
 pub use self::fdtable::{FdTable, DEFAULT_NOFILE};
-pub use self::file::{AccessMode, FileOps, OpenFile, PollEvents, SpecialFiles, Whence};
+pub use self::file::{
+    AccessMode, AnonymousInode, FileOps, OpenFile, PollEvents, SpecialFiles, Whence,
+};
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
     Clock, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode,

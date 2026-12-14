@@ -26,7 +26,7 @@ pub struct Path {
     pub(crate) dentry: Arc<Dentry>,
 }
 
-const STATX_BASIC_STATS: u32 = 0x7ff;
+pub(crate) const STATX_BASIC_STATS: u32 = 0x7ff;
 const STATX_MNT_ID: u32 = 0x1000;
 
 impl Path {

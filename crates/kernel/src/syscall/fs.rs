@@ -153,14 +153,25 @@ pub fn newfstatat(personality: Personality, dirfd: i32, path: u64, buf: u64, fla
         return Err(Errno::EINVAL);
     }
     let path = read_path(path)?;
+    if let Some(file) = descriptor_itself(dirfd, &path, flags)? {
+        return write_stat(personality, buf, file.stat());
+    }
     let location = with_caller(|caller| vfs().lookup(caller, dirfd, &path, flags))?;
     write_stat(personality, buf, location.stat())
 }
 
 pub fn fstat(personality: Personality, fd: i32, buf: u64) -> Result {
-    let file = file(fd)?;
-    let location = file.path().ok_or(Errno::EBADF)?;
-    write_stat(personality, buf, location.stat())
+    write_stat(personality, buf, file(fd)?.stat())
+}
+
+/// The open file an `AT_EMPTY_PATH` call with an empty path names, which
+/// may have no path to look up, such as a pipe.
+fn descriptor_itself(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Option<Arc<OpenFile>>> {
+    if path.is_empty() && flags.0 & AtFlags::AT_EMPTY_PATH.0 != 0 && dirfd != AT_FDCWD {
+        Ok(Some(file(dirfd)?))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn statx(dirfd: i32, path: u64, flags: u32, buf: u64) -> Result {
@@ -175,8 +186,11 @@ pub fn statx(dirfd: i32, path: u64, flags: u32, buf: u64) -> Result {
         return Err(Errno::EINVAL);
     }
     let path = read_path(path)?;
-    let location = with_caller(|caller| vfs().lookup(caller, dirfd, &path, flags))?;
-    uaccess::write(buf, &location.statx())?;
+    let statx = match descriptor_itself(dirfd, &path, flags)? {
+        Some(file) => file.statx(),
+        None => with_caller(|caller| vfs().lookup(caller, dirfd, &path, flags))?.statx(),
+    };
+    uaccess::write(buf, &statx)?;
     Ok(0)
 }
 
