@@ -195,8 +195,6 @@ struct State {
     /// The socket is in the connection table under this key.
     hashed: Option<Key>,
     options: Options,
-    /// What `SO_ERROR` reports next.
-    error: Option<Errno>,
     read_shut: bool,
     /// A writer found no room: the next room made is announced.
     no_space: bool,
@@ -281,7 +279,6 @@ impl TcpSocket {
                 bound: false,
                 hashed: None,
                 options,
-                error: None,
                 read_shut: false,
                 no_space: false,
                 timer: None,
@@ -458,7 +455,6 @@ impl TcpSocket {
             Connection::connect(state.options.config(), local, remote, iss, ts_offset, now());
         connection.output(now(), out);
         state.phase = Phase::Connected(connection);
-        state.error = None;
         self.arm(&mut state);
         Ok(())
     }
@@ -603,9 +599,6 @@ impl TcpSocket {
         more: bool,
         out: &mut Queue,
     ) -> Result<usize, Errno> {
-        if let Some(error) = state.error.take() {
-            return Err(error);
-        }
         let Phase::Connected(connection) = &mut state.phase else {
             return Err(Errno::EPIPE);
         };
@@ -871,11 +864,7 @@ impl TcpSocket {
 
     /// Takes the pending error, for `SO_ERROR`.
     pub fn take_error(&self) -> Option<Errno> {
-        let mut state = self.state.lock();
-        if let Some(error) = state.error.take() {
-            return Some(error);
-        }
-        match &mut state.phase {
+        match &mut self.state.lock().phase {
             Phase::Connected(connection) => connection.take_error().map(errno),
             _ => None,
         }
@@ -914,7 +903,6 @@ impl TcpSocket {
     fn poll_events(&self) -> PollEvents {
         let mut state = self.state.lock();
         let read_shut = state.read_shut;
-        let has_error = state.error.is_some();
         let mut ready = PollEvents(0);
         let mut no_space = false;
         match &state.phase {
@@ -948,9 +936,6 @@ impl TcpSocket {
                     }
                 }
             }
-        }
-        if has_error {
-            ready = ready | PollEvents::ERR;
         }
         if no_space {
             state.no_space = true;
@@ -1136,17 +1121,16 @@ impl TcpSocket {
                 ts_offset,
                 now(),
             );
-            let child = TcpSocket::with(self.family, Phase::Connected(connection), options);
-            {
-                let mut child_state = child.state.lock();
-                child_state.local = Some(local);
-                child_state.bound = true;
-                child_state.released = true;
-                child_state.hashed = Some((local, remote));
-                child_state.parent = Some(self.me.clone());
-            }
-            child
+            TcpSocket::with(self.family, Phase::Connected(connection), options)
         };
+        {
+            let mut child_state = child.state.lock();
+            child_state.local = Some(local);
+            child_state.bound = true;
+            child_state.released = true;
+            child_state.hashed = Some((local, remote));
+            child_state.parent = Some(self.me.clone());
+        }
         let hashed = hash((local, remote), child.clone());
         if let Ok(Some(old)) = &hashed {
             old.abort();
