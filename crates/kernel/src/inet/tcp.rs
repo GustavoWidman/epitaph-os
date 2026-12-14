@@ -163,6 +163,7 @@ impl Options {
             ttl: self.common.ttl,
             tos: self.common.tos,
             trusted: true,
+            segment_limit: 0,
         }
     }
 }

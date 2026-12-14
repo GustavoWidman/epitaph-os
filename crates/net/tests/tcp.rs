@@ -718,6 +718,43 @@ fn many_seeds_through_a_hostile_link() {
     }
 }
 
+/// A sender that hands its output path super-segments of up to 64 KiB,
+/// split before a lossy link: the stream arrives whole, each super-segment
+/// carries whole segments, and none on the wire carries more than the
+/// MSS.
+#[test]
+fn super_segments_through_a_lossy_link() {
+    let config = Config {
+        segment_limit: 64 << 10,
+        ..config()
+    };
+    for (a, b, mss) in [(v4(1), v4(2), 1448), (v6(1), v6(2), 1428)] {
+        let faults = Faults {
+            loss: 0.01,
+            jitter: Duration::from_millis(2),
+            ..Faults::default()
+        };
+        let mut net = Net::new(a, b, config, faults, 31);
+        let (client, server) = handshake(&mut net);
+        exchange(
+            &mut net,
+            client,
+            server,
+            pattern(4 << 20, 32),
+            pattern(100_000, 33),
+            Duration::from_secs(3600),
+        );
+        assert!(net.super_segments.len() > 100);
+        for &(length, segment) in &net.super_segments {
+            assert_eq!(segment, mss);
+            assert!(length > mss && length <= 64 << 10 && length % mss == 0);
+        }
+        assert!(net.dropped > 0);
+        let largest = net.trace.iter().map(|&(_, _, len, _, _)| len).max();
+        assert_eq!(largest, Some(mss));
+    }
+}
+
 /// Loopback's sizes: a 64 KiB MTU, 1 MiB buffers, and a reader that takes
 /// 64 KiB at a time while the writer keeps its queue full. The stream must
 /// move without a timer ever firing.

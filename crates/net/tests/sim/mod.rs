@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use net::gso::{self, Checksum};
 use net::ip::{self, Parsed};
 use net::tcp::{self, Config, Connection, Events, Segment, Seq, State};
 use net::wire::tcp::Flags;
@@ -278,6 +279,9 @@ pub struct Net {
     pub trace: Vec<(bool, u32, usize, u8, Instant)>,
     /// Drops the packets for which this returns true, before the faults.
     pub filter: Option<Filter>,
+    /// The payload length and MSS of every super-segment split before the
+    /// link.
+    pub super_segments: Vec<(usize, usize)>,
 }
 
 pub mod tcp_trace {
@@ -313,11 +317,26 @@ impl Net {
             dropped: 0,
             trace: Vec::new(),
             filter: None,
+            super_segments: Vec::new(),
         }
     }
 
+    /// Puts packets on the link, splitting super-segments first as a
+    /// device without segmentation offload needs.
     pub fn send(&mut self, from_a: bool, packets: Vec<Packet>) {
+        let mut segments = Vec::with_capacity(packets.len());
         for packet in packets {
+            match packet.gso {
+                Some(mss) => {
+                    let mss = usize::from(mss);
+                    self.super_segments.push((packet.payload.len(), mss));
+                    let split = gso::segment(&packet, mss, Checksum::Full);
+                    segments.extend(split.expect("a TCP super-segment"));
+                }
+                None => segments.push(packet),
+            }
+        }
+        for packet in segments {
             let bytes = packet.to_wire();
             let seen = seen(&bytes);
             self.trace
