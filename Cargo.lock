@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.46.0"
+version = "0.47.0"
 
 [[package]]
 name = "aho-corasick"
@@ -143,7 +143,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "cpio"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "cpio",
 ]
@@ -165,7 +165,7 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "epitaph-boot"
-version = "0.46.0"
+version = "0.47.0"
 
 [[package]]
 name = "equivalent"
@@ -175,7 +175,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "ext4"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ext4",
 ]
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "gpt"
-version = "0.46.0"
+version = "0.47.0"
 
 [[package]]
 name = "gpt"
@@ -304,13 +304,13 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "abi",
  "cpio",
  "epitaph-boot",
  "ext4",
- "gpt 0.46.0",
+ "gpt 0.47.0",
  "net",
  "spin",
  "tty",
@@ -332,7 +332,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "loader"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "epitaph-boot",
  "uefi",
@@ -352,7 +352,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "net"
-version = "0.46.0"
+version = "0.47.0"
 
 [[package]]
 name = "once_cell"
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "tty"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "abi",
 ]
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "vfs"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "abi",
  "cpio",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "virtio"
-version = "0.46.0"
+version = "0.47.0"
 
 [[package]]
 name = "wasip2"
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "clap",
  "cpio",
