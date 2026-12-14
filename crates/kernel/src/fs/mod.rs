@@ -36,6 +36,20 @@ pub fn vfs() -> &'static Vfs {
     VFS.get().expect("the VFS is not mounted yet")
 }
 
+/// What a task does while it waits for a VFS lock a filesystem call may
+/// hold across disk I/O: lets the holder run, unless interrupts are off,
+/// where it cannot switch.
+fn relax() {
+    use crate::arch::{Arch, Cpu, CurrentArch};
+    let enabled = CurrentArch::cpu().disable_interrupts();
+    CurrentArch::cpu().restore_interrupts(enabled);
+    if enabled {
+        crate::sched::yield_now();
+    } else {
+        core::hint::spin_loop();
+    }
+}
+
 struct WallClock;
 
 impl Clock for WallClock {
@@ -59,6 +73,7 @@ pub fn init() -> &'static Vfs {
         }
         // SAFETY: the archive was only read by the unpacking above.
         unsafe { initrd::release() };
+        vfs::set_relax(relax);
         let vfs = Vfs::new(root, Arc::new(dev::Devices));
         if let Err(err) = mount_devfs(&vfs, clock) {
             kprintln!("Epitaph devfs mount failed: {err:?}");

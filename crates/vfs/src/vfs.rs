@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{AtFlags, OpenFlags, AT_FDCWD};
-use spin::{Mutex, RwLock};
+use spin::RwLock;
 
 use crate::dentry::Dentry;
 use crate::file::{AccessMode, OpenFile, SpecialFiles};
@@ -14,7 +14,7 @@ use crate::path::{Mount, Path};
 use crate::walk::{Last, Parent, Walk};
 use crate::{
     Access, Cred, Dev, Errno, FdTable, FileSystem, FileType, FsContext, NewNode, NodeKind,
-    RenameMode, Result, SetAttr, TimeSet, PATH_MAX, S_ISGID, S_ISVTX,
+    RenameMode, Result, SetAttr, SleepyMutex, TimeSet, PATH_MAX, S_ISGID, S_ISVTX,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -37,7 +37,7 @@ pub struct Vfs {
     /// Serializes the calls that remove or move names, so a name cannot
     /// change between its lookup and the change, and no rename can race
     /// another into a loop.
-    namespace: Mutex<()>,
+    namespace: SleepyMutex<()>,
 }
 
 impl Vfs {
@@ -53,7 +53,7 @@ impl Vfs {
             mounts: RwLock::new(alloc::vec![mount]),
             next_mount_id: AtomicU64::new(2),
             special,
-            namespace: Mutex::new(()),
+            namespace: SleepyMutex::new(()),
         }
     }
 
@@ -113,6 +113,48 @@ impl Vfs {
             let mount = mounts.remove(index);
             mounts.push(mount);
         }
+        Ok(())
+    }
+
+    /// `umount2`: takes the mount whose root is `at` out of the tree.
+    /// Fails with `EINVAL` if `at` is no mount's root or is the root of
+    /// the tree, and with `EBUSY` while something else is mounted inside
+    /// it or anything but `at` holds a place in it, such as an open file
+    /// or a working directory. With `detach` (`MNT_DETACH`) it goes out of
+    /// the tree at once, with the mounts inside it, and the filesystem
+    /// learns it is unmounted once the last place in it goes.
+    pub fn unmount(&self, at: Path, detach: bool) -> Result<()> {
+        if !at.is_mount_root() || at.mount.mountpoint().is_none() {
+            return Err(Errno::EINVAL);
+        }
+        let mut mounts = self.mounts.write();
+        let inside = |mount: &Arc<Mount>, outer: &Arc<Mount>| {
+            let mut below = mount.mountpoint();
+            while let Some(path) = below {
+                if Arc::ptr_eq(&path.mount, outer) {
+                    return true;
+                }
+                below = path.mount.mountpoint();
+            }
+            false
+        };
+        let nested: Vec<Arc<Mount>> = mounts
+            .iter()
+            .filter(|mount| inside(mount, &at.mount))
+            .cloned()
+            .collect();
+        if !detach {
+            // The table and `at` hold the mount; anything more is a user.
+            if !nested.is_empty() || Arc::strong_count(&at.mount) > 2 {
+                return Err(Errno::EBUSY);
+            }
+        }
+        mounts.retain(|mount| {
+            !Arc::ptr_eq(mount, &at.mount) && !nested.iter().any(|gone| Arc::ptr_eq(gone, mount))
+        });
+        drop(mounts);
+        drop(nested);
+        drop(at);
         Ok(())
     }
 

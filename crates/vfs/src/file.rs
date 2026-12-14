@@ -10,7 +10,7 @@ use abi::{Dirent64, OpenFlags, Pod, Stat, Statx};
 use spin::Mutex;
 
 use crate::path::{self, Path, STATX_BASIC_STATS};
-use crate::{Dev, Errno, FileType, Inode, Result, WriteAt, PAGE_SIZE};
+use crate::{Dev, Errno, FileType, Inode, Result, SleepyMutex, WriteAt, PAGE_SIZE};
 
 /// What the kernel implements for a file whose data does not live in an
 /// inode: character devices, FIFOs, pipes, sockets, and ttys.
@@ -291,7 +291,7 @@ pub struct OpenFile {
     path: Option<Path>,
     io: Io,
     flags: AtomicU32,
-    offset: Mutex<u64>,
+    offset: SleepyMutex<u64>,
     /// What hears of the description going away: `epoll` interests in it.
     release_hooks: Mutex<Vec<Arc<dyn Watcher>>>,
 }
@@ -335,7 +335,7 @@ impl OpenFile {
             path,
             io,
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
-            offset: Mutex::new(0),
+            offset: SleepyMutex::new(0),
             release_hooks: Mutex::new(Vec::new()),
         }
     }
@@ -520,6 +520,8 @@ impl OpenFile {
                 };
                 let (written, end) = inode.write_at(at, buf)?;
                 *offset = end;
+                drop(offset);
+                self.sync_written(inode)?;
                 Ok(written)
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
@@ -553,7 +555,24 @@ impl OpenFile {
         } else {
             WriteAt::Offset(offset as u64)
         };
-        Ok(inode.write_at(at, buf)?.0)
+        let written = inode.write_at(at, buf)?.0;
+        self.sync_written(inode)?;
+        Ok(written)
+    }
+
+    /// Makes a write durable before it returns when the description asks:
+    /// `O_SYNC` with the metadata, `O_DSYNC` the data. `O_DIRECT` is taken
+    /// as `O_DSYNC`: the data goes through the page cache, but is on the
+    /// disk when the write returns.
+    fn sync_written(&self, inode: &Arc<dyn Inode>) -> Result<()> {
+        let flags = self.flags();
+        if flags.contains(OpenFlags::O_SYNC) {
+            inode.fsync(false)
+        } else if flags.contains(OpenFlags::O_DSYNC) || flags.contains(OpenFlags::O_DIRECT) {
+            inode.fsync(true)
+        } else {
+            Ok(())
+        }
     }
 
     /// The ops of a description read by position, checked for `offset` and

@@ -37,13 +37,40 @@ pub use self::file::{
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
     Clock, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, NodeKind,
-    RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX,
+    RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::path::{FsContext, Path};
 pub use self::vfs::{Caller, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 
 pub type Result<T> = core::result::Result<T, Errno>;
+
+/// What a task waiting for a lock held across disk I/O does meanwhile:
+/// the kernel sets it to give the CPU to another task, so the holder can
+/// run and finish. Until it is set, a waiter spins.
+static RELAX: spin::Once<fn()> = spin::Once::new();
+
+/// Sets what a task waiting for a VFS lock held across I/O does between
+/// tries.
+pub fn set_relax(relax: fn()) {
+    RELAX.call_once(|| relax);
+}
+
+/// The relax strategy of the locks a filesystem call may hold while it
+/// sleeps on a disk: the namespace lock and a description's offset.
+pub(crate) struct Yield;
+
+impl spin::RelaxStrategy for Yield {
+    fn relax() {
+        match RELAX.get() {
+            Some(relax) => relax(),
+            None => core::hint::spin_loop(),
+        }
+    }
+}
+
+/// A lock held across calls into a filesystem that may sleep.
+pub(crate) type SleepyMutex<T> = spin::mutex::Mutex<T, Yield>;
 
 /// The longest path a caller may pass, counting the terminating NUL.
 pub const PATH_MAX: usize = 4096;
