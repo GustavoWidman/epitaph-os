@@ -8,6 +8,7 @@ mod futex;
 mod mm;
 mod poll;
 mod process;
+mod sched;
 mod signal;
 mod system;
 mod time;
@@ -16,6 +17,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{syscall_return, Errno, Personality, Syscall, Sysno};
 use vfs::Caller;
+
+use self::attr::XattrTarget;
 
 use crate::{
     arch::{TrapFrame, UserFrame},
@@ -44,6 +47,7 @@ pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
 fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Result {
     let [a0, a1, a2, a3, a4, a5] = call.args;
     let fd = |raw: u64| raw as i32;
+    let path_xattr = |path: u64, follow: bool| XattrTarget::Path { path, follow };
     match call.sysno {
         Sysno::read => fs::read(fd(a0), a1, a2),
         Sysno::write => fs::write(fd(a0), a1, a2),
@@ -151,6 +155,32 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::restart_syscall => time::restart_syscall(),
         Sysno::poll => poll::poll(a0, a1, a2 as i32),
         Sysno::ppoll => poll::ppoll(a0, a1, a2, a3, a4),
+        Sysno::getresuid => process::getresuid(a0, a1, a2),
+        Sysno::getresgid => process::getresgid(a0, a1, a2),
+        Sysno::prctl => process::prctl(a0 as u32, a1, a2),
+        Sysno::sched_getaffinity => sched::sched_getaffinity(a0 as i32, a1, a2),
+        Sysno::sched_setaffinity => sched::sched_setaffinity(a0 as i32, a1, a2),
+        Sysno::sched_getscheduler => sched::sched_getscheduler(a0 as i32),
+        Sysno::sched_getparam => sched::sched_getparam(a0 as i32, a1),
+        Sysno::sched_get_priority_max => sched::sched_get_priority_max(a0 as u32),
+        Sysno::sched_get_priority_min => sched::sched_get_priority_min(a0 as u32),
+        Sysno::getcpu => sched::getcpu(a0, a1),
+        Sysno::time => time::time(a0),
+        Sysno::close_range => fs::close_range(a0 as u32, a1 as u32, a2 as u32),
+        Sysno::getxattr => attr::getxattr(path_xattr(a0, true)),
+        Sysno::lgetxattr => attr::getxattr(path_xattr(a0, false)),
+        Sysno::fgetxattr => attr::getxattr(XattrTarget::Fd(fd(a0))),
+        Sysno::listxattr => attr::listxattr(path_xattr(a0, true)),
+        Sysno::llistxattr => attr::listxattr(path_xattr(a0, false)),
+        Sysno::flistxattr => attr::listxattr(XattrTarget::Fd(fd(a0))),
+        Sysno::setxattr => attr::setxattr(path_xattr(a0, true)),
+        Sysno::lsetxattr => attr::setxattr(path_xattr(a0, false)),
+        Sysno::fsetxattr => attr::setxattr(XattrTarget::Fd(fd(a0))),
+        Sysno::removexattr => attr::removexattr(path_xattr(a0, true)),
+        Sysno::lremovexattr => attr::removexattr(path_xattr(a0, false)),
+        Sysno::fremovexattr => attr::removexattr(XattrTarget::Fd(fd(a0))),
+        // Restartable sequences are optional: glibc goes on without them.
+        Sysno::rseq => Err(Errno::ENOSYS),
         sysno => unimplemented(sysno),
     }
 }

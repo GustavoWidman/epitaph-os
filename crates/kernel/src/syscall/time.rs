@@ -71,6 +71,15 @@ pub fn clock_gettime(id: i32, buf: u64) -> Result {
     Ok(0)
 }
 
+/// `time`, which x86_64 has: the seconds of the realtime clock.
+pub fn time(tloc: u64) -> Result {
+    let seconds = time::realtime().as_secs();
+    if tloc != 0 {
+        uaccess::write(tloc, &(seconds as i64))?;
+    }
+    Ok(seconds)
+}
+
 pub fn gettimeofday(tv: u64, tz: u64) -> Result {
     if tv != 0 {
         let now = time::realtime();

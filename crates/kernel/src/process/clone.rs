@@ -2,6 +2,7 @@
 //! `pthread_create` all arrive here.
 
 use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 
 use abi::{CloneFlags, Errno, Signal};
 
@@ -126,7 +127,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             let signal = (args.exit_signal != 0).then_some(Signal(args.exit_signal as u32));
             (parent.clone(), signal)
         };
-        Process::new(
+        let child = Process::new(
             Arc::downgrade(&family_parent),
             exit_signal,
             parent.group(),
@@ -134,7 +135,14 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             parent.personality(),
             *parent.rlimits.lock(),
             handlers,
-        )
+        );
+        // The death signal and dumpability start afresh; no_new_privs stays.
+        let no_new_privs = parent.controls.no_new_privs.load(Ordering::Relaxed);
+        child
+            .controls
+            .no_new_privs
+            .store(no_new_privs, Ordering::Relaxed);
+        child
     };
     let tid = if args.has(CloneFlags::CLONE_THREAD) {
         allocate_pid()
