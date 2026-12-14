@@ -22,6 +22,9 @@ pub struct Madt {
     pub gic_distributor: Option<u64>,
     /// Redistributor discovery ranges: base and length.
     pub gic_redistributors: Vec<(u64, u64)>,
+    /// The processors the firmware lists as usable, in table order: local
+    /// APIC IDs on `x86_64`, MPIDR affinity values on `aarch64`.
+    pub cpus: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +43,8 @@ pub struct IsaOverride {
 }
 
 const SDT_HEADER_LEN: usize = 36;
+/// Aff3 at bits 32-39 and Aff2 to Aff0 at bits 0-23 of MPIDR_EL1.
+pub const MPIDR_AFFINITY: u64 = 0xff_00ff_ffff;
 
 impl Madt {
     pub fn read(rsdp: u64) -> Result<Self, AcpiError> {
@@ -68,6 +73,14 @@ impl Madt {
                     gsi: entry.u32(4),
                     flags: entry.u16(8),
                 }),
+                // Processor local APIC and local x2APIC: enabled, or
+                // online capable.
+                0 if entry.u32(4) & 0b11 != 0 => madt.cpus.push(u64::from(entry.u8(3))),
+                9 if entry.u32(8) & 0b11 != 0 => madt.cpus.push(u64::from(entry.u32(4))),
+                // GICC: enabled, or online capable; the MPIDR at offset 68.
+                0xb if entry.u32(12) & 0b1001 != 0 => {
+                    madt.cpus.push(entry.u64(68) & MPIDR_AFFINITY)
+                }
                 0xc => madt.gic_distributor = Some(entry.u64(8)),
                 0xe => madt
                     .gic_redistributors
