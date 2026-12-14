@@ -16,6 +16,9 @@ check-kernel:
 build target="x86_64":
     cargo xtask build {{target}}
 
+initramfs target="x86_64":
+    cargo xtask initramfs {{target}}
+
 image target="x86_64":
     cargo xtask image {{target}}
 
