@@ -288,6 +288,12 @@ impl<S: BlockSource> Filesystem<S> {
         &self.source
     }
 
+    /// Whether the filesystem was opened to write, by
+    /// [`Filesystem::mount`].
+    pub fn writable(&self) -> bool {
+        self.state.is_some()
+    }
+
     pub fn block_size(&self) -> u32 {
         self.sb.block_size
     }
@@ -321,6 +327,13 @@ impl<S: BlockSource> Filesystem<S> {
     /// is `Corrupt("unused inode")`: only a corrupt directory names one.
     pub fn inode(&self, ino: u32) -> Result<Inode, Error> {
         self.read_inode(ino, false)
+    }
+
+    /// Inode `ino` like [`Filesystem::inode`], and also one whose last
+    /// link went while it is still in use, before
+    /// [`Filesystem::release`] frees it.
+    pub fn unlinked_inode(&self, ino: u32) -> Result<Inode, Error> {
+        self.read_inode(ino, true)
     }
 
     /// Inode `ino`; with `unlinked`, also one without links.
