@@ -173,6 +173,9 @@ impl Vfs {
         if flags.contains(OpenFlags::__O_TMPFILE) {
             return Err(Errno::EOPNOTSUPP);
         }
+        if flags.contains(OpenFlags::O_CREAT | OpenFlags::O_DIRECTORY) {
+            return Err(Errno::EINVAL);
+        }
         let start = self.start(caller, dirfd, path, false)?;
         let (target, created) = if flags.contains(OpenFlags::O_CREAT) {
             self.open_create(caller, start, path, flags, mode)?
