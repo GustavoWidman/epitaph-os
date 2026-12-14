@@ -23,7 +23,15 @@ if [[ "$old" == "$new" ]] || [[ $(printf '%s\n%s\n' "$old" "$new" | sort -V | ta
 	exit 1
 fi
 
-stale=$(awk -v v="$new" '/^name = /{n=$3} /^version = /{ if (n ~ /^"(abi|boot|cpio|kernel|loader|tty|vfs|xtask|epitaph-boot)"$/ && $3 != "\"" v "\"") print n }' Cargo.lock)
+# Every crate of this workspace is a lockfile entry without a `source`.
+stale=$(awk -v v="$new" '
+	function check() { if (name != "" && !sourced && version != "\"" v "\"") print name }
+	/^\[\[package\]\]/ { check(); name = ""; version = ""; sourced = 0; next }
+	/^name = / { name = $3 }
+	/^version = / { version = $3 }
+	/^source = / { sourced = 1 }
+	END { check() }
+' Cargo.lock)
 if [[ -n "$stale" ]]; then
 	echo "Cargo.lock still lists old versions for: $stale" >&2
 	exit 1
