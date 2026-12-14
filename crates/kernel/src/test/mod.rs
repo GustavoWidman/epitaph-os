@@ -2,6 +2,7 @@
 //! `cargo xtask test` through the serial console. Every suite runs in one
 //! boot and reports `Epitaph ktest <suite> passed` or `failed: <reason>`.
 
+mod exec;
 mod mm;
 mod user_mm;
 
@@ -9,7 +10,11 @@ use crate::arch::{Arch, CurrentArch};
 
 type Suite = fn() -> Result<(), &'static str>;
 
-const SUITES: &[(&str, Suite)] = &[("mm", mm::run), ("user_mm", user_mm::run)];
+const SUITES: &[(&str, Suite)] = &[
+    ("mm", mm::run),
+    ("user_mm", user_mm::run),
+    ("exec", exec::run),
+];
 
 pub(crate) fn run() -> ! {
     let serial = CurrentArch::serial();

@@ -31,6 +31,18 @@ pub(crate) const MARKER_CASES: &[BootMarkerCase] = &[
         &["ktest"],
         Marker::USER_MM_PASSED,
     ),
+    BootMarkerCase::new(
+        "exec::x86_64",
+        Target::X86_64,
+        &["ktest"],
+        Marker::EXEC_PASSED,
+    ),
+    BootMarkerCase::new(
+        "exec::aarch64",
+        Target::Aarch64,
+        &["ktest"],
+        Marker::EXEC_PASSED,
+    ),
 ];
 
 /// Serial output that ends a test early as a failure.
@@ -40,6 +52,7 @@ const FAILURE_LINES: &[&str] = &[
     "Epitaph exception kind=",
     "Epitaph ktest mm failed:",
     "Epitaph ktest user_mm failed:",
+    "Epitaph ktest exec failed:",
 ];
 
 #[derive(Clone, Copy)]
@@ -78,6 +91,7 @@ enum Marker {
 impl Marker {
     const MM_PASSED: Self = Self::Line("Epitaph ktest mm passed");
     const USER_MM_PASSED: Self = Self::Line("Epitaph ktest user_mm passed");
+    const EXEC_PASSED: Self = Self::Line("Epitaph ktest exec passed");
 
     fn matches(self, line: &str) -> bool {
         match self {

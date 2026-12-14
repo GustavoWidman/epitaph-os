@@ -17,6 +17,7 @@ version = "0.34.0"
 
 [workspace.dependencies]
 abi = { path = "crates/abi" }
+cpio = { path = "crates/cpio" }
 epitaph-boot = { path = "crates/boot" }
 
 [profile.dev]

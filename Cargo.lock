@@ -287,6 +287,7 @@ name = "kernel"
 version = "0.34.0"
 dependencies = [
  "abi",
+ "cpio",
  "epitaph-boot",
 ]
 
