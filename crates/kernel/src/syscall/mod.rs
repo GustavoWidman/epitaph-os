@@ -7,6 +7,7 @@ mod event;
 mod fs;
 mod futex;
 mod mm;
+mod net;
 mod poll;
 mod process;
 mod sched;
@@ -168,6 +169,24 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::timerfd_settime => event::timerfd_settime(fd(a0), a1 as u32, a2, a3),
         Sysno::timerfd_gettime => event::timerfd_gettime(fd(a0), a1),
         Sysno::signalfd4 => event::signalfd4(fd(a0), a1, a2, a3 as u32),
+        Sysno::socket => net::socket(a0 as u32, a1 as u32, a2 as u32),
+        Sysno::socketpair => net::socketpair(a0 as u32, a1 as u32, a2 as u32, a3),
+        Sysno::bind => net::bind(fd(a0), a1, a2 as u32),
+        Sysno::listen => net::listen(fd(a0), a1 as i32),
+        Sysno::connect => net::connect(fd(a0), a1, a2 as u32),
+        Sysno::accept => net::accept4(fd(a0), a1, a2, 0),
+        Sysno::accept4 => net::accept4(fd(a0), a1, a2, a3 as u32),
+        Sysno::getsockname => net::getsockname(fd(a0), a1, a2),
+        Sysno::getpeername => net::getpeername(fd(a0), a1, a2),
+        Sysno::shutdown => net::shutdown(fd(a0), a1 as u32),
+        Sysno::getsockopt => net::getsockopt(fd(a0), a1 as u32, a2 as u32, a3, a4),
+        Sysno::setsockopt => net::setsockopt(fd(a0), a1 as u32, a2 as u32, a3, a4 as u32),
+        Sysno::sendto => net::sendto(fd(a0), a1, a2, a3 as u32, a4, a5 as u32),
+        Sysno::recvfrom => net::recvfrom(fd(a0), a1, a2, a3 as u32, a4, a5),
+        Sysno::sendmsg => net::sendmsg(fd(a0), a1, a2 as u32),
+        Sysno::recvmsg => net::recvmsg(fd(a0), a1, a2 as u32),
+        Sysno::sendmmsg => net::sendmmsg(fd(a0), a1, a2 as u32, a3 as u32),
+        Sysno::recvmmsg => net::recvmmsg(fd(a0), a1, a2 as u32, a3 as u32, a4),
         Sysno::select => poll::select(a0 as i32, [a1, a2, a3], a4),
         Sysno::pselect6 => poll::pselect6(a0 as i32, [a1, a2, a3], a4, a5),
         Sysno::getresuid => process::getresuid(a0, a1, a2),

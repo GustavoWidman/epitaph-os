@@ -56,7 +56,7 @@ pub fn write(fd: i32, buf: u64, count: u64) -> Result {
     write_all(&*file(fd)?, buf, count, |file, data| file.write(data))
 }
 
-fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
+pub(super) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
     if count > IOV_MAX {
         return Err(Errno::EINVAL);
     }
