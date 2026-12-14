@@ -66,7 +66,7 @@ fn map(
     path: &vfs::Path,
     sharing: Sharing,
 ) -> Result<VirtAddr, &'static str> {
-    let object = FileObject::new(path.clone()).ok_or("a tmpfs file has no pages to map")?;
+    let object = FileObject::new(path.clone(), true).ok_or("a tmpfs file has no pages to map")?;
     space
         .map(
             Placement::Anywhere,

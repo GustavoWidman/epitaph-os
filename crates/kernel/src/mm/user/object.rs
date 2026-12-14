@@ -34,6 +34,12 @@ pub trait MemoryObject: Send + Sync {
     fn file(&self) -> Option<&vfs::Path> {
         None
     }
+
+    /// Whether a shared mapping may store to these pages: not when they are
+    /// a file mapped through a descriptor opened without write access.
+    fn writable(&self) -> bool {
+        true
+    }
 }
 
 /// The pages of a `MAP_SHARED | MAP_ANONYMOUS` mapping, allocated zeroed on

@@ -73,7 +73,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     if location.file_type() != FileType::Regular {
         return Err(Errno::ENODEV);
     }
-    let object = FileObject::new(location.clone()).ok_or(Errno::ENODEV)?;
+    let object = FileObject::new(location.clone(), access.writable()).ok_or(Errno::ENODEV)?;
     let name = location.name_from(&thread.thread().fs().root());
     let start = mm.with(|space| {
         space.map(
