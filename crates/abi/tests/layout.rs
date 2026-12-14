@@ -1,0 +1,491 @@
+mod common;
+
+use abi::{
+    aarch64, x86_64, Dirent64, EpollEvent, Iovec, KernelSigaction, Personality, Pod, Pollfd,
+    Rlimit, Rusage, SigaltStack, Siginfo, Stat, Statx, StatxTimestamp, Sysinfo, Termios, Timespec,
+    Timeval, Utsname, Winsize,
+};
+use common::CheckFile;
+
+const INCLUDES: [&str; 16] = [
+    "linux/types.h",
+    "linux/time_types.h",
+    "asm/stat.h",
+    "linux/stat.h",
+    "linux/eventpoll.h",
+    "linux/utsname.h",
+    "linux/uio.h",
+    "asm/termbits.h",
+    "asm/termios.h",
+    "linux/resource.h",
+    "linux/sysinfo.h",
+    "asm/poll.h",
+    "asm/signal.h",
+    "asm/siginfo.h",
+    "asm/sigcontext.h",
+    "asm/ucontext.h",
+];
+
+fn shared_layouts(file: &mut CheckFile) {
+    layout!(
+        file,
+        "struct __kernel_timespec",
+        Timespec { tv_sec, tv_nsec }
+    );
+    layout!(
+        file,
+        "struct __kernel_old_timeval",
+        Timeval { tv_sec, tv_usec }
+    );
+    layout!(
+        file,
+        "struct statx_timestamp",
+        StatxTimestamp {
+            tv_sec,
+            tv_nsec,
+            __reserved
+        }
+    );
+    layout!(
+        file,
+        "struct statx",
+        Statx {
+            stx_mask,
+            stx_blksize,
+            stx_attributes,
+            stx_nlink,
+            stx_uid,
+            stx_gid,
+            stx_mode,
+            __spare0,
+            stx_ino,
+            stx_size,
+            stx_blocks,
+            stx_attributes_mask,
+            stx_atime,
+            stx_btime,
+            stx_ctime,
+            stx_mtime,
+            stx_rdev_major,
+            stx_rdev_minor,
+            stx_dev_major,
+            stx_dev_minor,
+            stx_mnt_id,
+            stx_dio_mem_align,
+            stx_dio_offset_align,
+            stx_subvol,
+            stx_atomic_write_unit_min,
+            stx_atomic_write_unit_max,
+            stx_atomic_write_segments_max,
+            stx_dio_read_offset_align,
+            stx_atomic_write_unit_max_opt,
+            __spare2,
+            __spare3,
+        }
+    );
+    layout!(
+        file,
+        "struct new_utsname",
+        Utsname {
+            sysname,
+            nodename,
+            release,
+            version,
+            machine,
+            domainname,
+        }
+    );
+    layout!(file, "struct iovec", Iovec { iov_base, iov_len });
+    layout!(
+        file,
+        "struct termios",
+        Termios {
+            c_iflag,
+            c_oflag,
+            c_cflag,
+            c_lflag,
+            c_line,
+            c_cc,
+        }
+    );
+    layout!(
+        file,
+        "struct winsize",
+        Winsize {
+            ws_row,
+            ws_col,
+            ws_xpixel,
+            ws_ypixel
+        }
+    );
+    layout!(file, "struct rlimit", Rlimit { rlim_cur, rlim_max });
+    layout!(
+        file,
+        "struct sysinfo",
+        Sysinfo {
+            uptime,
+            loads,
+            totalram,
+            freeram,
+            sharedram,
+            bufferram,
+            totalswap,
+            freeswap,
+            procs,
+            pad,
+            totalhigh,
+            freehigh,
+            mem_unit,
+        }
+    );
+    layout!(
+        file,
+        "struct rusage",
+        Rusage {
+            ru_utime,
+            ru_stime,
+            ru_maxrss,
+            ru_ixrss,
+            ru_idrss,
+            ru_isrss,
+            ru_minflt,
+            ru_majflt,
+            ru_nswap,
+            ru_inblock,
+            ru_oublock,
+            ru_msgsnd,
+            ru_msgrcv,
+            ru_nsignals,
+            ru_nvcsw,
+            ru_nivcsw,
+        }
+    );
+    layout!(
+        file,
+        "struct pollfd",
+        Pollfd {
+            fd,
+            events,
+            revents
+        }
+    );
+    layout!(
+        file,
+        "stack_t",
+        SigaltStack {
+            ss_sp,
+            ss_flags,
+            ss_size
+        }
+    );
+    layout!(
+        file,
+        "siginfo_t",
+        Siginfo {
+            si_signo,
+            si_errno,
+            si_code,
+            _sifields
+        }
+    );
+}
+
+#[test]
+fn x86_64_layouts_match_the_headers() {
+    let mut file = CheckFile::new(Personality::LinuxX86_64, &INCLUDES);
+    shared_layouts(&mut file);
+    layout!(
+        file,
+        "struct stat",
+        x86_64::Stat {
+            st_dev,
+            st_ino,
+            st_nlink,
+            st_mode,
+            st_uid,
+            st_gid,
+            __pad0,
+            st_rdev,
+            st_size,
+            st_blksize,
+            st_blocks,
+            st_atime,
+            st_atime_nsec,
+            st_mtime,
+            st_mtime_nsec,
+            st_ctime,
+            st_ctime_nsec,
+            __unused,
+        }
+    );
+    layout!(
+        file,
+        "struct epoll_event",
+        x86_64::EpollEvent { events, data }
+    );
+    layout!(
+        file,
+        "struct _fpx_sw_bytes",
+        x86_64::FpxSwBytes {
+            magic1,
+            extended_size,
+            xfeatures,
+            xstate_size,
+            padding,
+        }
+    );
+    layout!(
+        file,
+        "struct _fpstate_64",
+        x86_64::Fpstate {
+            cwd,
+            swd,
+            twd,
+            fop,
+            rip,
+            rdp,
+            mxcsr,
+            mxcsr_mask,
+            st_space,
+            xmm_space,
+            reserved2,
+            sw_reserved,
+        }
+    );
+    layout!(
+        file,
+        "struct sigcontext",
+        x86_64::Sigcontext {
+            r8,
+            r9,
+            r10,
+            r11,
+            r12,
+            r13,
+            r14,
+            r15,
+            rdi,
+            rsi,
+            rbp,
+            rbx,
+            rdx,
+            rax,
+            rcx,
+            rsp,
+            rip,
+            eflags,
+            cs,
+            gs,
+            fs,
+            ss,
+            err,
+            trapno,
+            oldmask,
+            cr2,
+            fpstate,
+            reserved1,
+        }
+    );
+    layout!(
+        file,
+        "struct ucontext",
+        x86_64::Ucontext {
+            uc_flags,
+            uc_link,
+            uc_stack,
+            uc_mcontext,
+            uc_sigmask,
+        }
+    );
+    file.check();
+}
+
+#[test]
+fn aarch64_layouts_match_the_headers() {
+    let mut file = CheckFile::new(Personality::LinuxAarch64, &INCLUDES);
+    shared_layouts(&mut file);
+    layout!(
+        file,
+        "struct stat",
+        aarch64::Stat {
+            st_dev,
+            st_ino,
+            st_mode,
+            st_nlink,
+            st_uid,
+            st_gid,
+            st_rdev,
+            __pad1,
+            st_size,
+            st_blksize,
+            __pad2,
+            st_blocks,
+            st_atime,
+            st_atime_nsec,
+            st_mtime,
+            st_mtime_nsec,
+            st_ctime,
+            st_ctime_nsec,
+            __unused4,
+            __unused5,
+        }
+    );
+    layout!(
+        file,
+        "struct epoll_event",
+        aarch64::EpollEvent { events, data }
+    );
+    layout!(
+        file,
+        "struct sigaction",
+        KernelSigaction {
+            sa_handler,
+            sa_flags,
+            sa_restorer,
+            sa_mask,
+        }
+    );
+    layout!(
+        file,
+        "struct _aarch64_ctx",
+        aarch64::Aarch64Ctx { magic, size }
+    );
+    layout!(
+        file,
+        "struct fpsimd_context",
+        aarch64::FpsimdContext {
+            head,
+            fpsr,
+            fpcr,
+            vregs
+        }
+    );
+    layout!(
+        file,
+        "struct esr_context",
+        aarch64::EsrContext { head, esr }
+    );
+    layout!(
+        file,
+        "struct sigcontext",
+        aarch64::Sigcontext {
+            fault_address,
+            regs,
+            sp,
+            pc,
+            pstate,
+            __reserved,
+        }
+    );
+    layout!(
+        file,
+        "struct ucontext",
+        aarch64::Ucontext {
+            uc_flags,
+            uc_link,
+            uc_stack,
+            uc_sigmask,
+            __unused,
+            uc_mcontext,
+        }
+    );
+    file.check();
+}
+
+fn sample_stat() -> Stat {
+    Stat {
+        dev: 0x803,
+        ino: 0x1234_5678_9abc,
+        nlink: 3,
+        mode: 0o100644,
+        uid: 1000,
+        gid: 100,
+        rdev: 0,
+        size: 4097,
+        blksize: 4096,
+        blocks: 16,
+        atime: Timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 1,
+        },
+        mtime: Timespec {
+            tv_sec: 1_700_000_001,
+            tv_nsec: 2,
+        },
+        ctime: Timespec {
+            tv_sec: 1_700_000_002,
+            tv_nsec: 3,
+        },
+    }
+}
+
+#[test]
+fn stat_encodes_into_each_layout() {
+    let stat = sample_stat();
+    let mut buf = [0xffu8; 256];
+
+    assert_eq!(stat.encode(Personality::LinuxX86_64, &mut buf), 144);
+    assert_eq!(Stat::size(Personality::LinuxX86_64), 144);
+    let x = x86_64::Stat::read_from(&buf).unwrap();
+    assert_eq!(
+        (x.st_ino, x.st_nlink, x.st_mode, x.st_size),
+        (stat.ino, 3, stat.mode, 4097)
+    );
+    assert_eq!(
+        (x.st_blksize, x.st_mtime, x.st_ctime_nsec),
+        (4096, 1_700_000_001, 3)
+    );
+    assert_eq!((x.__pad0, x.__unused), (0, [0; 3]));
+
+    let mut buf = [0xffu8; 256];
+    assert_eq!(stat.encode(Personality::LinuxAarch64, &mut buf), 128);
+    assert_eq!(Stat::size(Personality::LinuxAarch64), 128);
+    let a = aarch64::Stat::read_from(&buf).unwrap();
+    assert_eq!(
+        (a.st_ino, a.st_nlink, a.st_mode, a.st_size),
+        (stat.ino, 3, stat.mode, 4097)
+    );
+    assert_eq!(
+        (a.st_blksize, a.st_mtime, a.st_ctime_nsec),
+        (4096, 1_700_000_001, 3)
+    );
+    assert_eq!((a.__pad1, a.__pad2, a.__unused4, a.__unused5), (0, 0, 0, 0));
+    assert_eq!(buf[128], 0xff, "wrote past the structure");
+}
+
+#[test]
+fn epoll_event_round_trips_through_each_layout() {
+    let event = EpollEvent {
+        events: 0x8000_0001,
+        data: 0x0102_0304_0506_0708,
+    };
+    for (personality, size, data_offset) in [
+        (Personality::LinuxX86_64, 12, 4),
+        (Personality::LinuxAarch64, 16, 8),
+    ] {
+        let mut buf = [0u8; 16];
+        assert_eq!(EpollEvent::size(personality), size);
+        assert_eq!(event.encode(personality, &mut buf), size);
+        assert_eq!(
+            &buf[data_offset..data_offset + 8],
+            &event.data.to_le_bytes()
+        );
+        assert_eq!(EpollEvent::decode(personality, &buf[..size]), Some(event));
+        assert_eq!(EpollEvent::decode(personality, &buf[..size - 1]), None);
+    }
+}
+
+#[test]
+fn dirent64_records_pad_to_eight_bytes() {
+    assert_eq!(Dirent64::NAME_OFFSET, 19);
+    assert_eq!(Dirent64::record_len(1), 24);
+    assert_eq!(Dirent64::record_len(4), 24);
+    assert_eq!(Dirent64::record_len(5), 32);
+    let head = Dirent64 {
+        d_ino: 7,
+        d_off: 8,
+        d_reclen: 24,
+        d_type: 4,
+    };
+    assert_eq!(head.as_bytes()[16..19], [24, 0, 4]);
+}
