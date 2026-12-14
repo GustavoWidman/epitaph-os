@@ -1,34 +1,53 @@
 #![no_std]
 
-pub const BOOT_INFO_VERSION: u32 = 2;
-pub const UEFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
-pub const UEFI_MEMORY_TYPE_CONVENTIONAL: u32 = 7;
-pub const PAGE_TABLE_OWNERSHIP_UNKNOWN: u32 = 0;
-pub const PAGE_TABLE_OWNERSHIP_FIRMWARE_ACTIVE_RESERVED: u32 = 1;
-pub const PAGE_TABLE_OWNERSHIP_LOADER_BUILT_KERNEL_OWNED: u32 = 2;
+pub const BOOT_INFO_VERSION: u32 = 3;
 
+/// Virtual address of physical address 0 in the direct map.
+pub const PHYS_OFFSET: u64 = 0xffff_8000_0000_0000;
+
+pub const UEFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
+
+pub const UEFI_MEMORY_TYPE_RESERVED: u32 = 0;
+pub const UEFI_MEMORY_TYPE_LOADER_CODE: u32 = 1;
+pub const UEFI_MEMORY_TYPE_LOADER_DATA: u32 = 2;
+pub const UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE: u32 = 3;
+pub const UEFI_MEMORY_TYPE_BOOT_SERVICES_DATA: u32 = 4;
+pub const UEFI_MEMORY_TYPE_RUNTIME_SERVICES_CODE: u32 = 5;
+pub const UEFI_MEMORY_TYPE_RUNTIME_SERVICES_DATA: u32 = 6;
+pub const UEFI_MEMORY_TYPE_CONVENTIONAL: u32 = 7;
+pub const UEFI_MEMORY_TYPE_UNUSABLE: u32 = 8;
+pub const UEFI_MEMORY_TYPE_ACPI_RECLAIM: u32 = 9;
+pub const UEFI_MEMORY_TYPE_ACPI_NVS: u32 = 10;
+pub const UEFI_MEMORY_TYPE_MMIO: u32 = 11;
+pub const UEFI_MEMORY_TYPE_MMIO_PORT_SPACE: u32 = 12;
+pub const UEFI_MEMORY_TYPE_PAL_CODE: u32 = 13;
+pub const UEFI_MEMORY_TYPE_PERSISTENT: u32 = 14;
+
+/// OS-loader memory types (UEFI reserves 0x8000_0000 and up for OS loaders).
+/// The kernel never hands these frames to its allocator.
+pub const MEMORY_TYPE_KERNEL_IMAGE: u32 = 0x8000_0000;
+pub const MEMORY_TYPE_PAGE_TABLES: u32 = 0x8000_0001;
+pub const MEMORY_TYPE_BOOT_DATA: u32 = 0x8000_0002;
+
+/// Handoff from the loader to the kernel.
+///
+/// The loader passes the direct-map address of this structure. Every `*_phys`
+/// field is a physical address; the kernel reaches it at `phys + phys_offset`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BootInfo {
     pub version: u32,
     pub memory_map_desc_version: u32,
-    pub memory_map_ptr: usize,
-    pub memory_map_len: usize,
-    pub memory_map_desc_size: usize,
-    pub kernel_image_start: u64,
-    pub kernel_image_len: usize,
-    pub framebuffer_ptr: usize,
-    pub framebuffer_len: usize,
-    pub framebuffer_width: u32,
-    pub framebuffer_height: u32,
-    pub framebuffer_stride: u32,
-    pub framebuffer_format: u32,
+    pub memory_map_phys: u64,
+    pub memory_map_len: u64,
+    pub memory_map_desc_size: u64,
+    pub phys_offset: u64,
+    pub kernel_phys_base: u64,
+    pub kernel_virt_base: u64,
+    pub kernel_size: u64,
     pub rsdp_addr: u64,
-    pub page_table_root: u64,
-    pub page_table_pages_ptr: usize,
-    pub page_table_pages_len: usize,
-    pub page_table_page_size: u64,
-    pub page_table_ownership: u32,
+    pub initrd_phys: u64,
+    pub initrd_len: u64,
 }
 
 #[repr(C)]
@@ -40,4 +59,35 @@ pub struct EfiMemoryDescriptor {
     pub virtual_start: u64,
     pub page_count: u64,
     pub attributes: u64,
+}
+
+impl EfiMemoryDescriptor {
+    pub const fn end(&self) -> u64 {
+        self.physical_start + self.page_count * 4096
+    }
+}
+
+/// Whether a range of this type is RAM that belongs in the direct map.
+pub const fn memory_type_is_ram(memory_type: u32) -> bool {
+    !matches!(
+        memory_type,
+        UEFI_MEMORY_TYPE_RESERVED
+            | UEFI_MEMORY_TYPE_UNUSABLE
+            | UEFI_MEMORY_TYPE_MMIO
+            | UEFI_MEMORY_TYPE_MMIO_PORT_SPACE
+            | UEFI_MEMORY_TYPE_PAL_CODE
+    )
+}
+
+/// Whether the kernel may hand a range of this type to its page allocator
+/// once the loader has jumped to it.
+pub const fn memory_type_is_usable(memory_type: u32) -> bool {
+    matches!(
+        memory_type,
+        UEFI_MEMORY_TYPE_CONVENTIONAL
+            | UEFI_MEMORY_TYPE_LOADER_CODE
+            | UEFI_MEMORY_TYPE_LOADER_DATA
+            | UEFI_MEMORY_TYPE_BOOT_SERVICES_CODE
+            | UEFI_MEMORY_TYPE_BOOT_SERVICES_DATA
+    )
 }
