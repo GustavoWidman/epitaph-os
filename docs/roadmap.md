@@ -1,0 +1,73 @@
+# Roadmap
+
+Epitaph's target is concrete: replace NixOS on a real fleet host, starting with `oracle-1`. That host is an aarch64 UEFI virtual machine with virtio-pci devices, a virtio-scsi disk, an ext4 root, and a NixOS configuration that runs PostgreSQL, a JVM service, Podman, a Rust reverse proxy, Tailscale, and a handful of small daemons. Every milestone below moves toward booting that configuration on Epitaph, faster than Linux boots it, with every program taken unmodified from nixpkgs.
+
+Each milestone ends in a test that runs in `cargo xtask test`. A milestone is done when its test passes on both architectures in CI.
+
+## Milestones
+
+### 1. Shell
+
+Static busybox from nixpkgs boots as `/init` and serves an interactive shell on the serial console.
+
+Done when the QEMU test runs `echo`, `ls /`, a pipe, and `sh -c 'exit 3'; echo $?` and reads `3`.
+
+Needs user mode, syscall dispatch through the `abi` personalities, `fork`, `execve`, `wait4`, pipes, signals, the console tty, and tmpfs from the initramfs.
+
+### 2. Nixpkgs userland
+
+Dynamically linked glibc programs run from a real `/nix/store`. xtask copies a closure of nixpkgs packages for the target system (bash, coreutils, python3) out of the binary cache into the boot image, so no Linux builder is involved.
+
+Done when the test runs `bash -c 'ls --color=never /nix/store | wc -l'` with GNU coreutils and `python3 -c 'print(sum(range(10**6)))'`, both from the store.
+
+Needs `PT_INTERP` loading of `ld-linux`, file-backed `mmap` that shares tmpfs pages, `futex`, threads through `clone`, `/proc/self`, `epoll`, Unix sockets, and the vDSO.
+
+### 3. Hardware a fleet host has
+
+All CPUs run, and the kernel drives the devices `oracle-1` and the lab machine use.
+
+Done when a QEMU test boots with a disk and a network card, mounts an ext4 root, gets an address over DHCP, and fetches a page with `curl` from nixpkgs.
+
+Needs SMP bring-up and TLB shootdown, virtio-pci, virtio-blk, virtio-scsi, NVMe, ext4 read and write, virtio-net, a TCP/IP stack, `AF_INET`, `AF_INET6`, `AF_NETLINK` for address and route setup, and `io_uring`.
+
+### 4. NixOS services
+
+An init and service manager reads the systemd unit files that NixOS modules already generate and runs them: `ExecStart`, `Environment`, `User`, `Restart`, ordering, `Type=simple`, `notify`, and `oneshot`, then socket activation. Logs go to a kernel ring buffer that `journalctl`-style tools can read.
+
+Done when a NixOS configuration with `sshd`, Tailscale, and the reverse proxy boots on Epitaph in QEMU and the proxy answers a request, with time from firmware handoff to the proxy listening reported by the test.
+
+### 5. Nix on Epitaph
+
+`nix-daemon` runs and `nix build` works inside a sandbox that Epitaph provides natively instead of through Linux namespaces. An Epitaph system switches generations the way `nixos-rebuild switch` does.
+
+Done when Epitaph builds GNU hello from source with its own `nix build`.
+
+### 6. Fleet
+
+`oracle-1` runs Epitaph with its full configuration, PostgreSQL and the JVM service included, and stays up under the monitoring it already has.
+
+## Performance rules
+
+Speed claims come from one harness. It boots the same nixpkgs binaries in the same virtual machine, once on the nixpkgs Linux kernel and once on Epitaph, with identical CPU count, memory, and devices, and reports both numbers side by side.
+
+The harness measures:
+
+- firmware handoff to the first user instruction, and to a service listening
+- null syscall, `getpid`, and `clock_gettime` latency
+- `fork` plus `exit`, `fork` plus `execve`, and `posix_spawn`
+- page faults per second on anonymous and file-backed memory
+- pipe and Unix socket latency and bandwidth
+- file create, `stat`, and unlink rates on tmpfs and ext4
+- TCP loopback latency and bandwidth
+- whole-program times: a C compile, a Python start-up, `nix eval` of a NixOS system
+
+A number without the Linux number next to it is not reported.
+
+## What Epitaph does differently from Linux
+
+- **One ABI layer.** Linux syscalls are a translation at the boundary. Inside, the kernel has one set of typed calls, so a second personality, such as `x86_64` binaries on an `aarch64` host, adds a decoder, not a second implementation.
+- **Boot is a function call, not a pipeline.** Drivers for the hardware we target are built in, so there is no initramfs stage that loads modules to find the root disk. The kernel mounts the root and starts the service manager directly.
+- **Configuration is the Nix closure.** The system generation is the only source of configuration. There is no mutable `/etc` to drift from it.
+- **Tracing is always on.** Every task can be traced at syscall granularity with no setup and no extra privileges for its owner, and the kernel log is structured.
+- **Asynchronous I/O is the default path.** `io_uring` is a first-class interface, and the blocking calls run on the same machinery.
+- **Unsafe code lives in two places.** Architecture code and the memory manager hold the `unsafe` blocks. Everything above them, the VFS, the network stack, and the syscall handlers, is safe Rust.
