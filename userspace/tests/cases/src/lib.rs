@@ -486,10 +486,14 @@ pub mod net {
 
     use super::fail;
 
+    pub const AF_UNSPEC: c_int = 0;
     pub const AF_INET: c_int = 2;
     pub const AF_INET6: c_int = 10;
+    pub const AF_NETLINK: c_int = 16;
+    pub const AF_PACKET: c_int = 17;
     pub const SOCK_STREAM: c_int = 1;
     pub const SOCK_DGRAM: c_int = 2;
+    pub const SOCK_RAW: c_int = 3;
     pub const SOCK_NONBLOCK: c_int = 0o4000;
     pub const SOCK_CLOEXEC: c_int = 0o2000000;
 
@@ -554,6 +558,29 @@ pub mod net {
     pub const ENOTCONN: i32 = 107;
     pub const ECONNREFUSED: i32 = 111;
     pub const EINPROGRESS: i32 = 115;
+
+    /// Interface ioctls, from `linux/sockios.h`.
+    pub const SIOCADDRT: c_int = 0x890b;
+    pub const SIOCDELRT: c_int = 0x890c;
+    pub const SIOCGIFNAME: c_int = 0x8910;
+    pub const SIOCGIFCONF: c_int = 0x8912;
+    pub const SIOCGIFFLAGS: c_int = 0x8913;
+    pub const SIOCGIFADDR: c_int = 0x8915;
+    pub const SIOCGIFNETMASK: c_int = 0x891b;
+    pub const SIOCGIFMTU: c_int = 0x8921;
+    pub const SIOCSIFMTU: c_int = 0x8922;
+    pub const SIOCGIFHWADDR: c_int = 0x8927;
+    pub const SIOCGIFINDEX: c_int = 0x8933;
+
+    /// Interface flags, from `linux/if.h`.
+    pub const IFF_UP: u32 = 0x1;
+    pub const IFF_LOOPBACK: u32 = 0x8;
+    pub const IFF_RUNNING: u32 = 0x40;
+
+    /// The hardware type of the loopback interface, from `linux/if_arp.h`.
+    pub const ARPHRD_LOOPBACK: u16 = 772;
+    /// The MTU Linux gives `lo`.
+    pub const LOOPBACK_MTU: i32 = 65536;
 
     /// `struct sockaddr_in`; the port and address are in network order.
     #[repr(C)]
@@ -793,6 +820,75 @@ pub mod net {
     const _: () = assert!(std::mem::offset_of!(TcpInfo, snd_cwnd) == 80);
     const _: () = assert!(size_of::<TcpInfo>() == 104);
 
+    /// `struct ifreq`: an interface name and a union of 24 bytes, which
+    /// holds an address, flags, an index or an MTU.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct IfReq {
+        pub name: [u8; 16],
+        pub data: [u8; 24],
+    }
+
+    const _: () = assert!(size_of::<IfReq>() == 40);
+
+    impl IfReq {
+        pub fn named(name: &str) -> Self {
+            let mut request = Self {
+                name: [0; 16],
+                data: [0; 24],
+            };
+            request.name[..name.len()].copy_from_slice(name.as_bytes());
+            request
+        }
+
+        pub fn name(&self) -> String {
+            let end = self.name.iter().position(|&b| b == 0).unwrap_or(16);
+            String::from_utf8_lossy(&self.name[..end]).into_owned()
+        }
+
+        /// `ifr_ifindex`, `ifr_mtu` and the like.
+        pub fn int(&self) -> i32 {
+            i32::from_ne_bytes(self.data[..4].try_into().unwrap())
+        }
+
+        pub fn set_int(&mut self, value: i32) {
+            self.data[..4].copy_from_slice(&value.to_ne_bytes());
+        }
+
+        /// `ifr_flags`, a `short`.
+        pub fn flags(&self) -> u32 {
+            u32::from(u16::from_ne_bytes(self.data[..2].try_into().unwrap()))
+        }
+
+        /// The `struct sockaddr` of `ifr_addr` and the like: its family and
+        /// its 14 bytes of data.
+        pub fn addr(&self) -> (u16, [u8; 14]) {
+            let family = u16::from_ne_bytes(self.data[..2].try_into().unwrap());
+            (family, self.data[2..16].try_into().unwrap())
+        }
+
+        /// The IPv4 address of a `struct sockaddr_in` in `ifr_addr`, if it
+        /// is one.
+        pub fn ipv4(&self) -> Option<Ipv4Addr> {
+            let (family, data) = self.addr();
+            (family == AF_INET as u16).then(|| Ipv4Addr::new(data[2], data[3], data[4], data[5]))
+        }
+    }
+
+    /// An ioctl that takes a `struct ifreq` on a socket.
+    pub fn ioctl_ifreq(fd: &impl AsRawFd, request: c_int, ifreq: &mut IfReq) -> io::Result<()> {
+        // SAFETY: `ifreq` is a `struct ifreq` the kernel reads and writes.
+        check(unsafe { raw::ioctl(fd.as_raw_fd(), request, ifreq as *mut IfReq) }).map(drop)
+    }
+
+    /// The index of the interface `name`, as `SIOCGIFINDEX` gives it.
+    pub fn if_index(name: &str) -> c_int {
+        let fd = must(socket(AF_INET, SOCK_DGRAM), "socket");
+        let mut ifreq = IfReq::named(name);
+        must(ioctl_ifreq(&fd, SIOCGIFINDEX, &mut ifreq), "SIOCGIFINDEX");
+        ifreq.int()
+    }
+
     pub mod raw {
         use std::ffi::{c_int, c_uint, c_void};
 
@@ -849,6 +945,8 @@ pub mod net {
                 timeout: *mut c_void,
             ) -> c_int;
             pub fn poll(fds: *mut PollFd, count: u64, timeout: c_int) -> c_int;
+            pub fn ioctl(fd: c_int, request: c_int, ...) -> c_int;
+            pub fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
             pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         }
     }
@@ -886,10 +984,77 @@ pub mod net {
     /// A new close-on-exec socket of `domain` and `kind`, which may carry
     /// `SOCK_NONBLOCK`.
     pub fn socket(domain: c_int, kind: c_int) -> io::Result<OwnedFd> {
+        socket_of(domain, kind, 0)
+    }
+
+    /// A new close-on-exec socket of `domain`, `kind` and `protocol`.
+    pub fn socket_of(domain: c_int, kind: c_int, protocol: c_int) -> io::Result<OwnedFd> {
         // SAFETY: plain call.
-        let fd = check(unsafe { raw::socket(domain, kind | SOCK_CLOEXEC, 0) })?;
+        let fd = check(unsafe { raw::socket(domain, kind | SOCK_CLOEXEC, protocol) })?;
         // SAFETY: the descriptor is new and nothing else owns it.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// `bind` to the raw address `addr`, a `struct sockaddr_*` of any
+    /// family.
+    pub fn bind_raw<T>(fd: &impl AsRawFd, addr: &T) -> io::Result<()> {
+        // SAFETY: `addr` is valid for `size_of::<T>()` bytes.
+        check(unsafe {
+            raw::bind(
+                fd.as_raw_fd(),
+                (addr as *const T).cast(),
+                size_of::<T>() as u32,
+            )
+        })
+        .map(drop)
+    }
+
+    /// `getsockname` into a raw address of type `T`.
+    pub fn local_raw<T: Default>(fd: &impl AsRawFd) -> io::Result<T> {
+        let mut addr = T::default();
+        let mut len = size_of::<T>() as u32;
+        // SAFETY: `addr` has room for `len` bytes.
+        check(unsafe { raw::getsockname(fd.as_raw_fd(), (&mut addr as *mut T).cast(), &mut len) })?;
+        Ok(addr)
+    }
+
+    /// `sendto` of `data` to the raw address `addr`.
+    pub fn send_to_raw<T>(fd: &impl AsRawFd, data: &[u8], addr: &T) -> io::Result<usize> {
+        // SAFETY: `data` and `addr` are valid for their lengths.
+        let n = unsafe {
+            raw::sendto(
+                fd.as_raw_fd(),
+                data.as_ptr().cast(),
+                data.len(),
+                0,
+                (addr as *const T).cast(),
+                size_of::<T>() as u32,
+            )
+        };
+        check_len(n)
+    }
+
+    /// `recvfrom` into `buf` with a raw address of type `T`: the count and
+    /// the address.
+    pub fn recv_from_raw<T: Default>(
+        fd: &impl AsRawFd,
+        buf: &mut [u8],
+        flags: c_int,
+    ) -> io::Result<(usize, T)> {
+        let mut addr = T::default();
+        let mut len = size_of::<T>() as u32;
+        // SAFETY: `buf` and `addr` are valid for their lengths.
+        let n = unsafe {
+            raw::recvfrom(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                flags,
+                (&mut addr as *mut T).cast(),
+                &mut len,
+            )
+        };
+        Ok((check_len(n)?, addr))
     }
 
     pub fn bind(fd: &impl AsRawFd, addr: SocketAddr) -> io::Result<()> {
