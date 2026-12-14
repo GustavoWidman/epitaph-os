@@ -7,13 +7,21 @@ use std::time::Duration;
 use crate::platform::Target;
 use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
 
+/// The memory of a machine, as QEMU's `-m` takes it, unless its image needs
+/// more.
+pub(crate) const DEFAULT_MEMORY: &str = "512M";
+
+/// The x86_64 CPU of both kernels' machines. RDRAND lets Linux seed its
+/// random pool at boot; without it, getrandom blocks for seconds after boot.
+const X86_64_CPU: &str = "qemu64,+rdrand";
+
 pub(super) fn run_qemu(target: Target) -> Result<(), String> {
     let image_path = target.image_path();
     ensure_image_exists(&image_path, target)?;
 
     let firmware_vars = prepare_firmware_vars(target, &build_dir(target))?;
     let runtime_image = prepare_runtime_image(&build_dir(target), &image_path)?;
-    let status = qemu_command(target, &firmware_vars, &runtime_image)?
+    let status = qemu_command(target, &firmware_vars, &runtime_image, DEFAULT_MEMORY)?
         .status()
         .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;
 
@@ -64,10 +72,13 @@ pub(crate) fn prepare_firmware_vars(target: Target, dir: &Path) -> Result<PathBu
     Ok(destination)
 }
 
+/// QEMU booting `image_path` through the firmware, with `memory` as `-m`
+/// takes it.
 pub(crate) fn qemu_command(
     target: Target,
     firmware_vars: &Path,
     image_path: &Path,
+    memory: &str,
 ) -> Result<Command, String> {
     match target {
         Target::X86_64 => {
@@ -77,9 +88,9 @@ pub(crate) fn qemu_command(
                 "-machine",
                 "q35",
                 "-cpu",
-                "qemu64",
+                X86_64_CPU,
                 "-m",
-                "512M",
+                memory,
                 "-serial",
                 "stdio",
                 "-drive",
@@ -108,7 +119,7 @@ pub(crate) fn qemu_command(
                 "-cpu",
                 "cortex-a72",
                 "-m",
-                "512M",
+                memory,
                 "-serial",
                 "stdio",
                 "-drive",
@@ -142,13 +153,18 @@ pub(crate) fn scaled(duration: Duration) -> Duration {
     duration.mul_f64(scale)
 }
 
-/// QEMU booting Linux directly, with `initramfs` as its root.
-pub(crate) fn linux_command(target: Target, initramfs: &Path) -> Result<Command, String> {
+/// QEMU booting Linux directly, with `initramfs` as its root and `memory` as
+/// `-m` takes it.
+pub(crate) fn linux_command(
+    target: Target,
+    initramfs: &Path,
+    memory: &str,
+) -> Result<Command, String> {
     let kernel = required_env(target.linux_kernel_env())?;
     let (mut command, console) = match target {
         Target::X86_64 => {
             let mut command = Command::new("qemu-system-x86_64");
-            command.args(["-machine", "q35", "-cpu", "qemu64"]);
+            command.args(["-machine", "q35", "-cpu", X86_64_CPU]);
             (command, "ttyS0")
         }
         Target::Aarch64 => {
@@ -159,7 +175,7 @@ pub(crate) fn linux_command(target: Target, initramfs: &Path) -> Result<Command,
     };
     command.args([
         "-m",
-        "512M",
+        memory,
         "-serial",
         "stdio",
         "-kernel",

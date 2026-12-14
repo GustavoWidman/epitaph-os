@@ -47,7 +47,7 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
             "boot" if image.is_none() => {
                 image = Some(Image::parse(argument).ok_or_else(|| {
                     error(format!(
-                        "unknown image `{argument}`; use ktest, user or default"
+                        "unknown image `{argument}`; use ktest, user, nix or default"
                     ))
                 })?)
             }

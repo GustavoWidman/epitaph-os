@@ -86,15 +86,22 @@ struct Session {
 
 impl Session {
     fn start(boot: &Boot, work_dir: &Path) -> Result<Self, String> {
+        let BootKind::Image(image) = boot.kind else {
+            unreachable!("exception boots have their own driver")
+        };
         fs::create_dir_all(work_dir)
             .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
         let mut command = match boot.kernel {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
-                let image = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
-                qemu_command(boot.target, &vars, &image)?
+                let disk = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
+                qemu_command(boot.target, &vars, &disk, image.memory())?
             }
-            Kernel::Linux => linux_command(boot.target, &initramfs_path(boot.target, boot.kind))?,
+            Kernel::Linux => linux_command(
+                boot.target,
+                &initramfs_path(boot.target, boot.kind),
+                image.memory(),
+            )?,
         };
         command
             .args(["-display", "none", "-no-reboot"])

@@ -45,6 +45,14 @@
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.pkgsStatic.busybox;
           aarch64 = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.busybox;
         };
+        # The glibc programs of the nix image, by store path only: the dev
+        # shell does not download them, `cargo xtask` substitutes them when
+        # it builds that image.
+        nixPrograms = system:
+          let p = nixpkgs.legacyPackages.${system};
+          in builtins.concatStringsSep " "
+            (map (pkg: builtins.unsafeDiscardStringContext (toString pkg))
+              [ p.bash p.coreutils p.python3 ]);
         linuxKernel = {
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.linuxPackages_latest.kernel;
           aarch64 = nixpkgs.legacyPackages.aarch64-linux.linuxPackages_latest.kernel;
@@ -65,6 +73,8 @@
           export EPITAPH_SYSTEMD_BOOT_AA64="${bootAssets}/systemd-bootaa64.efi"
           export EPITAPH_BUSYBOX_X86_64="${busybox.x86_64}"
           export EPITAPH_BUSYBOX_AARCH64="${busybox.aarch64}"
+          export EPITAPH_NIX_X86_64="${nixPrograms "x86_64-linux"}"
+          export EPITAPH_NIX_AARCH64="${nixPrograms "aarch64-linux"}"
           export EPITAPH_LINUX_X86_64="${linuxKernel.x86_64}/bzImage"
           export EPITAPH_LINUX_AARCH64="${linuxKernel.aarch64}/Image"
         '';

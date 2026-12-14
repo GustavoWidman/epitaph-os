@@ -1,7 +1,9 @@
 //! Builds the initramfs: static busybox with its applet links, a skeleton of
 //! empty directories and `/dev/console`, and the files under
 //! `userspace/rootfs/` on top. The test initramfs adds the test runner as
-//! `/init` and the userspace tests under `/tests`.
+//! `/init`, the userspace tests under `/tests` and the name of their suite in
+//! `/etc/test-suite`; the nix image's adds a nix store under `/nix/store`,
+//! with the programs' commands linked from `/nix/profile/bin`.
 //!
 //! Every entry has uid and gid 0, mtime 0 and an inode number given by its
 //! position in path order, so the archive depends only on its inputs.
@@ -14,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use cpio::{Device, Entry, FileType, Writer};
 
+use crate::nix_store::Store;
 use crate::platform::Target;
 use crate::utils::{build_dir, required_env, workspace_root};
 
@@ -55,12 +58,15 @@ pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
     write(target, target.initramfs_path(), archive)
 }
 
-/// The initramfs whose `/init` is `runner`, with each `(name, file)` of
-/// `tests` at `/tests/<name>`.
+/// The initramfs of the test suite `suite`: its `/init` is `runner`, each
+/// `(name, file)` of `tests` is at `/tests/<name>`, and `store`, if any, is
+/// under `/nix/store`.
 pub(crate) fn build_test_initramfs(
     target: Target,
+    suite: &str,
     runner: &Path,
     tests: &[(String, PathBuf)],
+    store: Option<&Store>,
 ) -> Result<PathBuf, String> {
     let mut extra = Tree::new();
     extra.insert(
@@ -68,6 +74,13 @@ pub(crate) fn build_test_initramfs(
         Node::File {
             permissions: 0o755,
             data: read(runner)?,
+        },
+    );
+    extra.insert(
+        "etc/test-suite".to_string(),
+        Node::File {
+            permissions: 0o644,
+            data: format!("{suite}\n").into_bytes(),
         },
     );
     extra.insert("tests".to_string(), Node::Directory { permissions: 0o755 });
@@ -80,12 +93,15 @@ pub(crate) fn build_test_initramfs(
             },
         );
     }
+    if let Some(store) = store {
+        add_store(&mut extra, store)?;
+    }
     let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
-    write(
-        target,
-        build_dir(target).join("initramfs-user.cpio"),
-        archive,
-    )
+    write(target, test_initramfs_path(target, suite), archive)
+}
+
+pub(crate) fn test_initramfs_path(target: Target, suite: &str) -> PathBuf {
+    build_dir(target).join(format!("initramfs-{suite}.cpio"))
 }
 
 fn write(target: Target, path: PathBuf, archive: Vec<u8>) -> Result<PathBuf, String> {
@@ -205,6 +221,66 @@ fn add_overlay(tree: &mut Tree, dir: &Path, prefix: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Copies every path of the store's closure as it is, modes and links
+/// included, and links each command of its programs from `/nix/profile/bin`.
+fn add_store(tree: &mut Tree, store: &Store) -> Result<(), String> {
+    for dir in ["nix", "nix/store", "nix/profile", "nix/profile/bin"] {
+        tree.insert(dir.to_string(), Node::Directory { permissions: 0o755 });
+    }
+    for path in &store.closure {
+        let name = path
+            .strip_prefix("/")
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|name| name.starts_with("nix/store/"))
+            .ok_or_else(|| format!("not a store path: {}", path.display()))?;
+        add_verbatim(tree, path, name)?;
+    }
+    for program in &store.programs {
+        let bin = program.join("bin");
+        for command in read_dir(&bin)? {
+            let target = bin.join(&command);
+            let target = target
+                .to_str()
+                .ok_or_else(|| format!("path is not UTF-8: {}", target.display()))?;
+            tree.entry(format!("nix/profile/bin/{command}"))
+                .or_insert(Node::Symlink {
+                    target: target.to_string(),
+                });
+        }
+    }
+    Ok(())
+}
+
+/// Adds `source` at archive path `path`, with its own modes and links.
+fn add_verbatim(tree: &mut Tree, source: &Path, path: &str) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(source)
+        .map_err(|err| format!("failed to stat {}: {err}", source.display()))?;
+    let permissions = permissions(&metadata);
+    if metadata.is_symlink() {
+        tree.insert(
+            path.to_string(),
+            Node::Symlink {
+                target: link_target(source)?,
+            },
+        );
+    } else if metadata.is_dir() {
+        tree.insert(path.to_string(), Node::Directory { permissions });
+        for name in read_dir(source)? {
+            add_verbatim(tree, &source.join(&name), &format!("{path}/{name}"))?;
+        }
+    } else {
+        tree.insert(
+            path.to_string(),
+            Node::File {
+                permissions,
+                data: read(source)?,
+            },
+        );
+    }
+    Ok(())
+}
+
 fn check_parents(tree: &Tree) -> Result<(), String> {
     for path in tree.keys() {
         if let Some((parent, _)) = path.rsplit_once('/') {
@@ -295,6 +371,20 @@ fn is_executable(metadata: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(unix)]
+fn permissions(metadata: &fs::Metadata) -> u32 {
+    metadata.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn permissions(metadata: &fs::Metadata) -> u32 {
+    if metadata.is_dir() {
+        0o555
+    } else {
+        0o444
+    }
 }
 
 #[cfg(test)]
