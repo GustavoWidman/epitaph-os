@@ -17,7 +17,12 @@ pub(crate) const DEFAULT_CPUS: u32 = 4;
 
 /// The x86_64 CPU of both kernels' machines. RDRAND lets Linux seed its
 /// random pool at boot; without it, getrandom blocks for seconds after boot.
-const X86_64_CPU: &str = "qemu64,+rdrand";
+/// SMEP and SMAP keep each kernel from running or touching user pages
+/// outside its user-access routines.
+const X86_64_CPU: &str = "qemu64,+rdrand,+smep,+smap";
+/// The aarch64 CPU of both kernels' machines: an Armv8.2 core, which has
+/// Privileged Access Never.
+const AARCH64_CPU: &str = "neoverse-n1";
 
 pub(super) fn run_qemu(target: Target, cpus: u32) -> Result<(), String> {
     let image_path = target.image_path();
@@ -133,7 +138,7 @@ pub(crate) fn qemu_command(
                 "-machine",
                 "virt,gic-version=3",
                 "-cpu",
-                "cortex-a72",
+                AARCH64_CPU,
                 "-m",
                 memory,
                 "-serial",
@@ -221,7 +226,7 @@ pub(crate) fn linux_command(
         }
         Target::Aarch64 => {
             let mut command = Command::new("qemu-system-aarch64");
-            command.args(["-machine", "virt,gic-version=3", "-cpu", "cortex-a72"]);
+            command.args(["-machine", "virt,gic-version=3", "-cpu", AARCH64_CPU]);
             (command, "ttyAMA0")
         }
     };
