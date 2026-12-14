@@ -5,6 +5,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod arch;
+pub mod console;
 pub mod exception;
 pub mod exec;
 pub mod initrd;
@@ -46,16 +47,13 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     CurrentArch::init_kernel_address_space();
 
     let stats = mm::stats();
-    let serial = CurrentArch::serial();
-    serial.write_str("Epitaph kernel entered entry=");
-    exception::write_usize_hex(kernel_main as *const () as usize);
-    serial.write_str(" memory_total_kib=");
-    write_decimal(stats.total_bytes / 1024);
-    serial.write_str(" memory_free_kib=");
-    write_decimal(stats.free_bytes / 1024);
-    serial.write_str(" initrd_bytes=");
-    write_decimal(initrd::archive().len() as u64);
-    serial.write_str("\r\n");
+    kprintln!(
+        "Epitaph kernel entered entry={:#018x} memory_total_kib={} memory_free_kib={} initrd_bytes={}",
+        kernel_main as *const () as usize,
+        stats.total_bytes / 1024,
+        stats.free_bytes / 1024,
+        initrd::archive().len(),
+    );
 
     finish_boot()
 }
@@ -76,41 +74,15 @@ fn finish_boot() -> ! {
 }
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {
-    let serial = CurrentArch::serial();
-    serial.write_str("Epitaph panic: ");
-    if let Some(message) = info.message().as_str() {
-        serial.write_str(message);
-    }
+    console::print_unlocked(format_args!("Epitaph panic: {}", info.message()));
     if let Some(location) = info.location() {
-        serial.write_str(" at ");
-        serial.write_str(location.file());
-        serial.write_str(":");
-        write_decimal(u64::from(location.line()));
+        console::print_unlocked(format_args!(" at {}:{}", location.file(), location.line()));
     }
-    serial.write_str("\r\n");
+    console::print_unlocked(format_args!("\n"));
     CurrentArch::cpu().halt()
 }
 
 fn fail(reason: &str) -> ! {
-    let serial = CurrentArch::serial();
-    serial.write_str("Epitaph boot failed: ");
-    serial.write_str(reason);
-    serial.write_str("\r\n");
+    console::print_unlocked(format_args!("Epitaph boot failed: {reason}\n"));
     CurrentArch::cpu().halt()
-}
-
-pub(crate) fn write_decimal(mut value: u64) {
-    let mut digits = [0u8; 20];
-    let mut len = 0;
-    loop {
-        digits[len] = b'0' + (value % 10) as u8;
-        value /= 10;
-        len += 1;
-        if value == 0 {
-            break;
-        }
-    }
-    for &digit in digits[..len].iter().rev() {
-        CurrentArch::serial().write_byte(digit);
-    }
 }
