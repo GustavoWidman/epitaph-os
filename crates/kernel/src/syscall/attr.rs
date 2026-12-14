@@ -226,3 +226,52 @@ pub fn fadvise64(fd: i32, advice: u32) -> Result {
     }
     Ok(0)
 }
+
+const MS_RDONLY: u64 = 1;
+const MS_NOSUID: u64 = 2;
+const MS_NODEV: u64 = 4;
+const MS_NOEXEC: u64 = 8;
+const MS_REMOUNT: u64 = 32;
+const MS_NOATIME: u64 = 1024;
+const MS_NODIRATIME: u64 = 2048;
+const MS_BIND: u64 = 4096;
+const MS_SILENT: u64 = 32768;
+const MS_RELATIME: u64 = 1 << 21;
+const MS_STRICTATIME: u64 = 1 << 24;
+const MS_MGC_VAL: u64 = 0xc0ed_0000;
+/// The flags that only qualify a mount, which every mount here takes and
+/// ignores: everything is read-write, and access times follow `relatime`.
+const QUALIFIERS: u64 = MS_RDONLY
+    | MS_NOSUID
+    | MS_NODEV
+    | MS_NOEXEC
+    | MS_NOATIME
+    | MS_NODIRATIME
+    | MS_SILENT
+    | MS_RELATIME
+    | MS_STRICTATIME;
+
+/// `mount` of a new tmpfs or procfs, or of the devtmpfs, on a directory.
+/// A remount changes nothing; bind mounts and other filesystems fail.
+pub fn mount(_source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> Result {
+    let flags = if flags & 0xffff_0000 == MS_MGC_VAL {
+        flags & 0xffff
+    } else {
+        flags
+    };
+    if !current().process().cred().is_root() {
+        return Err(Errno::EPERM);
+    }
+    let target = read_path(target)?;
+    let at = with_caller(|caller| lookup(caller, AT_FDCWD, &target, AtFlags::empty()))?;
+    if flags & MS_REMOUNT != 0 {
+        return Ok(0);
+    }
+    if flags & MS_BIND != 0 || flags & !QUALIFIERS != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let fstype = read_path(fstype)?;
+    let filesystem = crate::fs::filesystem(&fstype)?;
+    vfs().mount(&at, filesystem)?;
+    Ok(0)
+}
