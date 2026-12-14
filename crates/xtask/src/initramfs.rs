@@ -53,6 +53,10 @@ pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
 /// under `/nix/store`. `/etc/test-deadline-ms` holds `deadline`, the time
 /// each test may take, scaled, and `/etc/test-shared-host` exists when
 /// `EPITAPH_SHARED_HOST` is set.
+///
+/// Given `linux_modules`, it is Linux's, `initramfs-<suite>-linux.cpio`, with
+/// them as `(file name, contents)` under `/lib/modules`, where the runner
+/// loads them in name order.
 pub(crate) fn build_test_initramfs(
     target: Target,
     suite: &str,
@@ -60,10 +64,16 @@ pub(crate) fn build_test_initramfs(
     runner: &Path,
     tests: &[(String, PathBuf)],
     store: Option<&Store>,
+    linux_modules: Option<&[(String, Vec<u8>)]>,
 ) -> Result<PathBuf, String> {
-    let extra = test_files(suite, deadline, runner, tests, store)?;
+    let mut extra = test_files(suite, deadline, runner, tests, store)?;
+    add_modules(&mut extra, linux_modules.unwrap_or_default());
     let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
-    write(target, test_initramfs_path(target, suite), archive)
+    let name = match linux_modules {
+        Some(_) => format!("{suite}-linux"),
+        None => suite.to_string(),
+    };
+    write(target, test_initramfs_path(target, &name), archive)
 }
 
 /// The files of a disk that boots straight into the test suite `suite`:
@@ -91,18 +101,24 @@ pub(crate) fn build_disk_initramfs(
     modules: &[(String, Vec<u8>)],
 ) -> Result<PathBuf, String> {
     let mut extra = Tree::new();
-    for dir in ["newroot", "lib", "lib/modules"] {
-        extra.insert(dir.to_string(), Node::directory(0o755));
+    extra.insert("newroot".to_string(), Node::directory(0o755));
+    add_modules(&mut extra, modules);
+    let overlay = workspace_root().join("userspace").join("disk-initramfs");
+    let archive = archive(&required_env(target.busybox_env())?, &overlay, extra)?;
+    write(target, test_initramfs_path(target, name), archive)
+}
+
+/// `/lib/modules` with `modules`, `(file name, contents)`.
+fn add_modules(tree: &mut Tree, modules: &[(String, Vec<u8>)]) {
+    for dir in ["lib", "lib/modules"] {
+        tree.insert(dir.to_string(), Node::directory(0o755));
     }
     for (file, data) in modules {
-        extra.insert(
+        tree.insert(
             format!("lib/modules/{file}"),
             Node::file(0o644, data.clone()),
         );
     }
-    let overlay = workspace_root().join("userspace").join("disk-initramfs");
-    let archive = archive(&required_env(target.busybox_env())?, &overlay, extra)?;
-    write(target, test_initramfs_path(target, name), archive)
 }
 
 /// What the test initramfs of `suite` adds to the default one.

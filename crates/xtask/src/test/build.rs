@@ -77,12 +77,14 @@ pub(crate) fn kernel_path(target: Target, kind: BootKind) -> PathBuf {
     test_dir(target).join(format!("kernel-{}.elf", parts(kind).0.as_str()))
 }
 
-/// The initramfs `kernel` boots for `kind`. The disk boot's differs by
-/// kernel: Linux's holds the modules that read the disk.
+/// The initramfs `kernel` boots for `kind`. The user and disk boots' differ
+/// by kernel: Linux's hold the modules their tests need, such as those that
+/// read the disk.
 pub(crate) fn initramfs_path(target: Target, kernel: Kernel, kind: BootKind) -> PathBuf {
     match (parts(kind).1, kernel) {
         (Initramfs::Default, _) => target.initramfs_path(),
-        (Initramfs::User, _) => test_initramfs_path(target, "user"),
+        (Initramfs::User, Kernel::Linux) => test_initramfs_path(target, "user-linux"),
+        (Initramfs::User, Kernel::Epitaph) => test_initramfs_path(target, "user"),
         (Initramfs::Nix, _) => test_initramfs_path(target, "nix"),
         (Initramfs::Disk, Kernel::Linux) => test_initramfs_path(target, "disk-linux"),
         (Initramfs::Disk, Kernel::Epitaph) => test_initramfs_path(target, "disk"),
@@ -127,14 +129,29 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
             let runner = binaries.join("runner");
             if user {
                 let tests = files(&suites.user, &binaries);
-                build_test_initramfs(
-                    target,
-                    "user",
-                    Image::User.test_deadline(),
-                    &runner,
-                    &tests,
-                    None,
-                )?;
+                if needs(Initramfs::User, Some(Kernel::Linux)) {
+                    let modules = linux_modules::modules(target, &linux_modules::USER)?;
+                    build_test_initramfs(
+                        target,
+                        "user",
+                        Image::User.test_deadline(),
+                        &runner,
+                        &tests,
+                        None,
+                        Some(&modules),
+                    )?;
+                }
+                if needs(Initramfs::User, Some(Kernel::Epitaph)) {
+                    build_test_initramfs(
+                        target,
+                        "user",
+                        Image::User.test_deadline(),
+                        &runner,
+                        &tests,
+                        None,
+                        None,
+                    )?;
+                }
             }
             if nix || disk {
                 let store = nix_store::fetch(target.nix_programs_env())?;
@@ -147,6 +164,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                         &runner,
                         &tests,
                         Some(&store),
+                        None,
                     )?;
                 }
                 if disk {
