@@ -135,8 +135,28 @@ pub struct AddressSpace {
     sigreturn: Option<VirtAddr>,
     image: Image,
     /// The page the last fault found missing from its object's memory,
-    /// for the caller to load once it holds no lock: see [`Fault::Missing`].
-    missing: Option<(Arc<dyn MemoryObject>, u64)>,
+    /// or not yet ready for stores, for the caller to deal with once it
+    /// holds no lock: see [`Fault::Missing`].
+    missing: Option<Missing>,
+}
+
+/// A page a fault could not map without sleeping: one to read into
+/// memory, or one a store needs readied first.
+pub struct Missing {
+    object: Arc<dyn MemoryObject>,
+    index: u64,
+    write: bool,
+}
+
+impl Missing {
+    /// Reads the page in, or readies it for stores, sleeping if it must.
+    /// Never called under a lock.
+    pub fn resolve(&self) -> Result<(), Fault> {
+        match self.write {
+            true => self.object.prepare_write(self.index),
+            false => self.object.load(self.index),
+        }
+    }
 }
 
 /// What `execve` put in an address space, as `/proc/<pid>` shows it.
@@ -164,9 +184,9 @@ impl AddressSpace {
         })
     }
 
-    /// Takes the page the last fault returned [`Fault::Missing`] for: its
-    /// object and index, for [`MemoryObject::load`].
-    pub fn take_missing(&mut self) -> Option<(Arc<dyn MemoryObject>, u64)> {
+    /// Takes the page the last fault returned [`Fault::Missing`] for, for
+    /// [`Missing::resolve`].
+    pub fn take_missing(&mut self) -> Option<Missing> {
         self.missing.take()
     }
 

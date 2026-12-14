@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 
 use super::{
     object::{copy_frame, shared_ref, zero_page},
-    page_flags, page_floor, AddressSpace, Backing, MemoryObject, Protection, Sharing, Vma,
+    page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Protection, Sharing, Vma,
 };
 use crate::{
     arch::{CurrentArch, Paging},
@@ -82,6 +82,20 @@ impl AddressSpace {
             if !write || flags.contains(PageFlags::WRITE) {
                 return Ok(frame);
             }
+            if shared {
+                if let Backing::Object { object, first_page } = &vma.backing {
+                    let index =
+                        first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+                    if object.tracks_writes() && !object.page_writable(index) {
+                        self.missing = Some(Missing {
+                            object: object.clone(),
+                            index,
+                            write: true,
+                        });
+                        return Err(Fault::Missing);
+                    }
+                }
+            }
             if shared || frame::page_info(frame).refcount() == 1 {
                 // Granting a right: another CPU that still holds the
                 // read-only entry faults, finds this one and goes on.
@@ -107,13 +121,29 @@ impl AddressSpace {
                 // the zero page in its place.
                 let frame = match object.frame(index, shared) {
                     Err(Fault::Missing) => {
-                        self.missing = Some((object.clone(), index));
+                        self.missing = Some(Missing {
+                            object: object.clone(),
+                            index,
+                            write: false,
+                        });
                         return Err(Fault::Missing);
                     }
                     other => other?,
                 };
                 if shared {
-                    (frame, may_write)
+                    // A page whose stores the object tracks is mapped
+                    // read-only until it is readied for them.
+                    let ready = !object.tracks_writes() || object.page_writable(index);
+                    if write && may_write && !ready {
+                        frame::put_frames(frame);
+                        self.missing = Some(Missing {
+                            object: object.clone(),
+                            index,
+                            write: true,
+                        });
+                        return Err(Fault::Missing);
+                    }
+                    (frame, may_write && ready)
                 } else if write {
                     let copy = copy_frame(frame);
                     frame::put_frames(frame);
@@ -157,12 +187,14 @@ fn map_around(
         .min(vma.end.as_u64());
     let index_of = |addr: u64| first_page + (addr - vma.start.as_u64()) / PAGE_SIZE as u64;
     let writable = vma.sharing == Sharing::Shared && vma.protection.contains(Protection::WRITE);
-    let flags = page_flags(vma.protection, writable);
+    let tracked = object.tracks_writes();
     object.frames_in(index_of(start)..index_of(end), &mut |index, frame| {
         let virt = VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
         if paging::query(root, virt).is_some() {
             return;
         }
+        let writable = writable && (!tracked || object.page_writable(index));
+        let flags = page_flags(vma.protection, writable);
         if paging::map(root, virt, shared_ref(frame), flags).is_err() {
             frame::put_frames(frame);
         }

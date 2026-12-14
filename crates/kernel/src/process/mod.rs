@@ -405,7 +405,7 @@ impl Mm {
                 (result, space.take_missing())
             };
             match missing {
-                Some((object, index)) if object.load(index).is_ok() => continue,
+                Some(missing) if missing.resolve().is_ok() => continue,
                 _ => return result,
             }
         }
