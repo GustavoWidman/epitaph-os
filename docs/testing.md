@@ -19,7 +19,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
 
-A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted.
+A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots.
 
 ## What runs
 
@@ -34,16 +34,16 @@ Every test runs in a boot. A boot is one QEMU instance of one image on one kerne
 
 Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`. A userspace test that fails on Linux is a broken test.
 
-Each boot reports `boot::<image>`: it passes when the boot ended the way it should, a powered-off machine after a finished suite or a finished last script. A boot fails when QEMU exits early, when the kernel panics, when the console stays silent for the idle timeout while xtask waits for a record, or when the boot outlives its timeout. Its reason carries the tail of the log.
+Each boot reports `boot::<image>`: it passes when the boot ended the way it should, a powered-off machine after a finished suite or a finished last script. A boot fails when QEMU exits early, when the kernel prints a fatal line (`Epitaph panic:`, `Epitaph init exited`, `Kernel panic - not syncing` and the like), when the console stays silent for the idle timeout while a suite runs or nothing else waits, when the machine does not power off after its suite, or when the boot outlives its timeout. The summary prints the tail of its log.
 
 ## Results
 
 Each result prints on one line:
 
 ```
-pass   epitaph aarch64 ktest::mm::heap_churn          31 ms
-FAIL   epitaph x86_64  ktest::sched::sleep            212 ms  a 50 ms sleep took less than 50 or more than 200 ms
-xfail  epitaph x86_64  user::pipe_echo                        not run: the suite never reported it
+pass   epitaph aarch64 ktest::mm::heap_churn                  164 ms
+FAIL   epitaph x86_64  ktest::sched::sleep                    212 ms  a 50 ms sleep took less than 50 or more than 200 ms
+xfail  epitaph x86_64  user::pipe_echo                          0 ms  could not run: Function not implemented (os error 38)
 ```
 
 Outcomes are `pass`, `FAIL`, `skip`, `xfail` and `XPASS`. The summary lists every failure with its reason and log. When both kernels ran, a table puts each test's Linux and Epitaph outcomes side by side. xtask exits nonzero on any `FAIL` or `XPASS`.
@@ -107,40 +107,35 @@ fn main() {
 }
 ```
 
-Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails. The runner gives each test 10 seconds and prints the output of a test that does not pass. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
+Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails; the last line of output becomes the reason, so print what went wrong to stderr (`cases::fail` does that for programs). The runner gives each test 10 seconds and prints the output of a test that does not pass. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
 
 ### A console test
 
 A console script is `tests/console/<name>.expect` and reports `console::<name>`. It types into the serial console and waits for output:
 
 ```
-# tests/console/shell_echo.expect
+# tests/console/shell.expect
 boot default
-expect epitaph init started
-send echo $((6 * 7))
-expect ^42$
+expect # $
+send echo hello-$((6*7))
+expect ^hello-42$
 ```
 
 | Directive | Meaning |
 | --- | --- |
 | `boot <image>` | Required, first: `ktest`, `user` or `default` |
 | `kernel <kernel>` | Run only on `epitaph` or `linux` |
-| `timeout <seconds>` | Time each later `expect` may wait; 10 by default |
+| `timeout <seconds>` | Time each later `expect` may wait; 20 by default |
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |
 | `send <text>` | Type the text and a newline |
 | `sendraw <text>` | Type the text alone |
 
-Lines starting with `#` are comments. The regex is multi-line, so `^` and `$` match at line breaks; carriage returns are dropped first. `send` and `sendraw` understand `\n`, `\r`, `\t`, `\\` and `\xNN`. All scripts for one boot run in that boot, in name order, and each one starts reading where the previous one stopped.
+Lines starting with `#` are comments. The regex is multi-line, so `^` and `$` match at line breaks and `$` also at the end of output, which matches a prompt; carriage returns are dropped first. `send` and `sendraw` understand `\n`, `\r`, `\t`, `\\` and `\xNN`. An `expect` waits from the moment the step before it ended, so the first one of a boot includes firmware and kernel start. All scripts for one boot run in that boot, in name order, and each one starts reading where the previous one stopped. A script that fails hands the console to the next one.
 
 ### An exception test
 
-Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs`: an `ExceptionKind`, the bytes to patch in per arch, and the report the kernel must print.
+Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs` and `crates/xtask/src/platform/exception.rs`: add an `ExceptionKind` to `ALL`, the bytes to patch in per arch, and the report the kernel must print.
 
 ## Timeouts
 
-| Variable | Default | Limit |
-| --- | --- | --- |
-| `EPITAPH_BOOT_TIMEOUT_SECS` | 60 | One boot from start to end |
-| `EPITAPH_IDLE_TIMEOUT_SECS` | 15 | Console silence while xtask waits for a protocol record |
-
-CI raises both, because its QEMU runs without acceleration.
+A boot may run for 60 seconds, its console may stay silent for 15 while records are due, and an `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its QEMU runs without acceleration.
