@@ -1,0 +1,146 @@
+# Testing
+
+`cargo xtask test` builds every image it needs, boots them in QEMU in parallel, and reports one result per test. Host unit tests for the pure crates still run through `cargo test`.
+
+```sh
+nix develop -c cargo xtask test                        # everything, both arches, both kernels
+nix develop -c cargo xtask test ktest --arch aarch64   # kernel tests on one arch
+nix develop -c cargo xtask test user --kernel linux    # prove the userspace suite on Linux
+nix develop -c cargo xtask test --list                 # what would run
+nix develop -c cargo xtask test --json build/results.json
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `FILTERS...` | all | Keep tests whose name contains the filter's `::` segments in a row: `mm`, `ktest::mm`, `mm::heap_churn` |
+| `--arch` | `all` | `x86_64`, `aarch64` or `all` |
+| `--kernel` | `both` | `epitaph`, `linux` or `both` |
+| `--jobs N` | CPU count | QEMU instances at once |
+| `--json PATH` | none | Write every result as JSON |
+| `--list` | | Print the boots and tests that would run, then exit |
+
+A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted.
+
+## What runs
+
+Every test runs in a boot. A boot is one QEMU instance of one image on one kernel and arch.
+
+| Boot | Kernels | What it holds |
+| --- | --- | --- |
+| `ktest` | Epitaph | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. |
+| `user` | Epitaph, Linux | The test initramfs: `/init` is the test runner, which runs everything under `/tests`, then powers off. |
+| `default` | Epitaph, Linux | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
+| `exception::<kind>` | Epitaph | The `probe` kernel. xtask patches a faulting instruction in through the QEMU gdbstub and checks the exception report. |
+
+Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`. A userspace test that fails on Linux is a broken test.
+
+Each boot reports `boot::<image>`: it passes when the boot ended the way it should, a powered-off machine after a finished suite or a finished last script. A boot fails when QEMU exits early, when the kernel panics, when the console stays silent for the idle timeout while xtask waits for a record, or when the boot outlives its timeout. Its reason carries the tail of the log.
+
+## Results
+
+Each result prints on one line:
+
+```
+pass   epitaph aarch64 ktest::mm::heap_churn          31 ms
+FAIL   epitaph x86_64  ktest::sched::sleep            212 ms  a 50 ms sleep took less than 50 or more than 200 ms
+xfail  epitaph x86_64  user::pipe_echo                        not run: the suite never reported it
+```
+
+Outcomes are `pass`, `FAIL`, `skip`, `xfail` and `XPASS`. The summary lists every failure with its reason and log. When both kernels ran, a table puts each test's Linux and Epitaph outcomes side by side. xtask exits nonzero on any `FAIL` or `XPASS`.
+
+The full console log of every boot is in `build/test-logs/<kernel>-<arch>-<boot>.log`. `--json` writes an array of objects with `kernel`, `arch`, `name`, `outcome`, `duration_ms`, `reason` and `log`.
+
+### Expected failures
+
+`tests/expected-failures` lists tests that fail today on a kernel, one per line: kernel, arch (`*` for both), test name. A listed test that fails reports `xfail`. A listed test that passes reports `XPASS` and fails the run, so the change that makes it pass also deletes its line. The list only shrinks.
+
+## Result protocol
+
+Every guest test reports through line records on the console. A record starts with the ASCII record separator `0x1e` and `EPT `, and ends at the end of the line. Everything else on the console is human output that the parser ignores, so a record can follow other text on the same line.
+
+```
+\x1eEPT suite ktest start
+\x1eEPT test mm::heap_churn start
+\x1eEPT test mm::heap_churn pass ms=31
+\x1eEPT test sched::sleep fail ms=212 reason=a 50 ms sleep took less than 50 or more than 200 ms
+\x1eEPT test fs::xattr skip ms=0 reason=no xattr support
+\x1eEPT suite ktest end pass=11 fail=1 skip=1 ms=1840
+\x1eEPT suite ktest abort reason=panic in mm::heap_churn
+```
+
+Fields are `key=value` and separated by one space. `reason` is always the last field and runs to the end of the line, so it may hold spaces. Parsers skip fields they do not know. Names hold letters, digits, `_`, `-`, `.` and `:`. A test's full name is its suite and its name: `ktest::mm::heap_churn`.
+
+A suite starts once and then ends or aborts once. A test that started and has no result when its suite aborts failed with the abort's reason.
+
+## Adding tests
+
+### A kernel test
+
+Kernel tests live in `crates/kernel/src/test/`. A test is a `fn() -> TestResult` that returns `Err(reason)` on failure. Add it to its suite's `TESTS` table, or add a suite module and list it in `SUITES` in `test/mod.rs`:
+
+```rust
+pub(super) const TESTS: &[Test] = &[
+    ("heap_churn", heap_churn),
+    ("frame_blocks", frame_blocks),
+];
+```
+
+The tests run in order on the init thread of one boot. A failing test does not stop the next one. A panic or a fatal exception fails the running test, aborts the suite and powers off.
+
+### A userspace test
+
+Userspace tests run under any Linux-compatible kernel. They live in the `userspace/tests` workspace, and xtask builds them for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, linked statically by `rust-lld`.
+
+A shell script is `userspace/tests/scripts/<name>.sh`, run by busybox `sh`:
+
+```sh
+# userspace/tests/scripts/pipe_echo.sh
+[ "$(echo hello | cat)" = hello ]
+```
+
+A Rust program is `userspace/tests/cases/src/bin/<name>.rs`:
+
+```rust
+fn main() {
+    std::fs::write("/tmp/probe", b"data").unwrap();
+    assert_eq!(std::fs::read("/tmp/probe").unwrap(), b"data");
+}
+```
+
+Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails. The runner gives each test 10 seconds and prints the output of a test that does not pass. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
+
+### A console test
+
+A console script is `tests/console/<name>.expect` and reports `console::<name>`. It types into the serial console and waits for output:
+
+```
+# tests/console/shell_echo.expect
+boot default
+expect epitaph init started
+send echo $((6 * 7))
+expect ^42$
+```
+
+| Directive | Meaning |
+| --- | --- |
+| `boot <image>` | Required, first: `ktest`, `user` or `default` |
+| `kernel <kernel>` | Run only on `epitaph` or `linux` |
+| `timeout <seconds>` | Time each later `expect` may wait; 10 by default |
+| `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |
+| `send <text>` | Type the text and a newline |
+| `sendraw <text>` | Type the text alone |
+
+Lines starting with `#` are comments. The regex is multi-line, so `^` and `$` match at line breaks; carriage returns are dropped first. `send` and `sendraw` understand `\n`, `\r`, `\t`, `\\` and `\xNN`. All scripts for one boot run in that boot, in name order, and each one starts reading where the previous one stopped.
+
+### An exception test
+
+Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs`: an `ExceptionKind`, the bytes to patch in per arch, and the report the kernel must print.
+
+## Timeouts
+
+| Variable | Default | Limit |
+| --- | --- | --- |
+| `EPITAPH_BOOT_TIMEOUT_SECS` | 60 | One boot from start to end |
+| `EPITAPH_IDLE_TIMEOUT_SECS` | 15 | Console silence while xtask waits for a protocol record |
+
+CI raises both, because its QEMU runs without acceleration.
