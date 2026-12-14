@@ -50,8 +50,11 @@ pub struct Reassembler {
 }
 
 impl Reassembler {
-    pub fn new() -> Reassembler {
-        Reassembler::default()
+    pub const fn new() -> Reassembler {
+        Reassembler {
+            datagrams: Vec::new(),
+            held: 0,
+        }
     }
 
     /// Bytes of fragment data held.
