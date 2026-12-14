@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec::Vec};
 use core::{
     ops::Range,
     ptr,
@@ -125,36 +125,42 @@ pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
     Some(copy)
 }
 
-/// One page of code, shared read-only by every address space that maps
-/// it, such as the signal return trampoline.
-pub struct Trampoline {
-    frame: PhysAddr,
+/// Pages the kernel fills and every address space maps read-only, such as
+/// the vDSO and its data page.
+pub struct KernelPages {
+    frames: Vec<PhysAddr>,
 }
 
-impl Trampoline {
-    /// A page that starts with `code` and is zero after it.
-    pub fn new(code: &[u8]) -> Option<Trampoline> {
-        let frame = frame::alloc_zeroed_frames(0)?;
-        let len = code.len().min(PAGE_SIZE);
-        unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), frame.to_virt().as_ptr::<u8>(), len);
+impl KernelPages {
+    /// `count` zeroed pages.
+    pub fn new(count: usize) -> Option<KernelPages> {
+        let mut pages = KernelPages { frames: Vec::new() };
+        for _ in 0..count {
+            pages.frames.push(frame::alloc_zeroed_frames(0)?);
         }
-        Some(Trampoline { frame })
+        Some(pages)
+    }
+
+    /// The frame of page `index`, for the kernel to write through the
+    /// direct map.
+    pub fn frame(&self, index: usize) -> PhysAddr {
+        self.frames[index]
     }
 }
 
-impl MemoryObject for Trampoline {
+impl MemoryObject for KernelPages {
     fn frame(&self, index: u64, _create: bool) -> Result<PhysAddr, Fault> {
-        if index == 0 {
-            Ok(shared_ref(self.frame))
-        } else {
-            Err(Fault::Bus)
+        match self.frames.get(index as usize) {
+            Some(&frame) => Ok(shared_ref(frame)),
+            None => Err(Fault::Bus),
         }
     }
 }
 
-impl Drop for Trampoline {
+impl Drop for KernelPages {
     fn drop(&mut self) {
-        frame::put_frames(self.frame);
+        for &frame in &self.frames {
+            frame::put_frames(frame);
+        }
     }
 }

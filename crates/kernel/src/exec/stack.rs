@@ -102,6 +102,9 @@ pub(super) fn build(
         (AuxType::AT_EXECFN, execfn),
         (AuxType::AT_PLATFORM, platform),
     ]);
+    if let Some(vdso) = stack.space.vdso() {
+        auxv.push((AuxType::AT_SYSINFO_EHDR, vdso.as_u64()));
+    }
     if program.personality == Personality::LinuxAarch64 {
         auxv.push((
             AuxType::AT_MINSIGSTKSZ,

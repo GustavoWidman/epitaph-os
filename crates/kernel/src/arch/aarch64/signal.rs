@@ -10,8 +10,7 @@
 //! ```
 //!
 //! Every boundary is 16-byte aligned. The handler returns to the action's
-//! restorer, or to the address space's sigreturn trampoline, as Linux
-//! returns to the one in its vDSO.
+//! restorer, or to `__kernel_rt_sigreturn` in the vDSO, as on Linux.
 
 use core::mem::offset_of;
 

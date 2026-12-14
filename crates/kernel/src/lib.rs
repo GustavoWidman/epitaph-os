@@ -38,6 +38,7 @@ pub mod timerfd;
 mod trap;
 pub mod uaccess;
 pub mod unix;
+pub mod vdso;
 pub mod virtio_pci;
 
 use core::panic::PanicInfo;
@@ -92,6 +93,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     pci::init(boot_info.rsdp_addr);
     CurrentArch::init_platform(&madt);
     time::init();
+    vdso::init();
     sched::init_cpu();
     kprintln!(
         "Epitaph cpu {} up hardware_id={:#x} clock_hz={} realtime_s={}",

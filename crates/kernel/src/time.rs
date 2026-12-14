@@ -58,6 +58,18 @@ pub fn init() {
     );
 }
 
+/// What turns the clock counter into time: the counter at boot,
+/// nanoseconds per tick in 32.32 fixed point, and the realtime clock at
+/// boot in nanoseconds. `now` and `realtime` compute from these alone, and
+/// the vDSO does too.
+pub fn params() -> (u64, u64, u64) {
+    (
+        BASE_TICKS.load(Ordering::Relaxed),
+        NANOS_PER_TICK.load(Ordering::Relaxed),
+        REALTIME_AT_BOOT.load(Ordering::Relaxed),
+    )
+}
+
 pub fn now() -> Instant {
     let ticks = CurrentArch::clock_ticks().saturating_sub(BASE_TICKS.load(Ordering::Relaxed));
     let nanos = (u128::from(ticks) * u128::from(NANOS_PER_TICK.load(Ordering::Relaxed))) >> 32;
