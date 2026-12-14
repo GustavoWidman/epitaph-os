@@ -104,6 +104,52 @@ pub fn mprotect(address: u64, len: u64, prot: u32) -> Result {
     Ok(0)
 }
 
+const MREMAP_MAYMOVE: u32 = 1;
+const MREMAP_FIXED: u32 = 2;
+
+pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_address: u64) -> Result {
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0
+        || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0)
+    {
+        return Err(Errno::EINVAL);
+    }
+    let to = if flags & MREMAP_FIXED != 0 {
+        Some(Placement::Fixed(VirtAddr::new(new_address)))
+    } else if flags & MREMAP_MAYMOVE != 0 {
+        Some(Placement::Anywhere)
+    } else {
+        None
+    };
+    let old_len = usize::try_from(old_len).map_err(|_| Errno::EINVAL)?;
+    let new_len = usize::try_from(new_len).map_err(|_| Errno::ENOMEM)?;
+    let mm = current().thread().mm();
+    let start = mm.with(|space| space.remap(VirtAddr::new(old), old_len, new_len, to))?;
+    Ok(start.as_u64())
+}
+
+const MS_ASYNC: u32 = 1;
+const MS_INVALIDATE: u32 = 2;
+const MS_SYNC: u32 = 4;
+
+/// `msync`: a shared mapping of a tmpfs file is the file's own memory, so
+/// there is nothing to write back once the range is known to be mapped.
+pub fn msync(address: u64, len: u64, flags: u32) -> Result {
+    if !address.is_multiple_of(PAGE_SIZE as u64)
+        || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+        || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
+    {
+        return Err(Errno::EINVAL);
+    }
+    let end = address
+        .checked_add(len.next_multiple_of(PAGE_SIZE as u64))
+        .ok_or(Errno::ENOMEM)?;
+    let mm = current().thread().mm();
+    if !mm.with(|space| space.covers(address, end)) {
+        return Err(Errno::ENOMEM);
+    }
+    Ok(0)
+}
+
 /// Advice changes nothing a program can observe here.
 pub fn madvise() -> Result {
     Ok(0)

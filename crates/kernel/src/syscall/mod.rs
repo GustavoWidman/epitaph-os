@@ -94,6 +94,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::munmap => mm::munmap(a0, a1),
         Sysno::mprotect => mm::mprotect(a0, a1, a2 as u32),
         Sysno::madvise => mm::madvise(),
+        Sysno::mremap => mm::mremap(a0, a1, a2, a3 as u32, a4),
+        Sysno::msync => mm::msync(a0, a1, a2 as u32),
         Sysno::uname => system::uname(personality, a0),
         Sysno::sysinfo => system::sysinfo(a0),
         Sysno::getrandom => system::getrandom(a0, a1, a2 as u32),
