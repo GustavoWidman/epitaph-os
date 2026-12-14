@@ -340,9 +340,11 @@ pub fn errno(error: net::tcp::Error) -> Errno {
     }
 }
 
-/// The inode number `/proc/net` and `/proc/<pid>/fd` show for a socket.
-pub fn inode_number<T>(socket: &T) -> u64 {
-    socket as *const T as u64 / 64
+/// A new socket's inode number, which `/proc/net` and `/proc/<pid>/fd`
+/// show. Numbered in order, as nothing about a socket's memory may leak.
+pub fn next_inode() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The inode `fstat` shows for a socket: a socket file on the anonymous
