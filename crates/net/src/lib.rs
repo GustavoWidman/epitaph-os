@@ -1,0 +1,26 @@
+//! TCP/IP as pure state machines: the wire formats of IPv4, IPv6, ICMP,
+//! ICMPv6, UDP and TCP, and IPv4 fragment reassembly.
+//!
+//! Nothing here locks, sleeps or reads a clock. The kernel owns the sockets,
+//! their locks and the timers, and calls in with the time; the host tests
+//! drive two hosts against each other through simulated links.
+//!
+//! Packet payloads are [`Bytes`]: shared, immutable slices of one buffer, so
+//! a segment carries the bytes a program wrote without copying them, and a
+//! receiver on the same machine keeps them in its queue as they are.
+
+#![no_std]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+pub mod bytes;
+pub mod checksum;
+pub mod frag;
+pub mod ip;
+pub mod time;
+pub mod wire;
+
+pub use bytes::{Bytes, Packet, Payload};
+pub use time::Instant;

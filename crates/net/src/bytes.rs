@@ -1,0 +1,342 @@
+//! Packet memory: shared byte slices, payloads made of a few of them, and
+//! packets that carry their headers inline.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::ops::Range;
+
+/// A shared, immutable slice of a buffer. Cloning one takes a reference,
+/// not a copy. The buffer's owner may still append to it while nothing
+/// else refers to it, which is how a send queue grows its last buffer.
+#[derive(Clone, Default)]
+pub struct Bytes {
+    buffer: Option<Arc<Vec<u8>>>,
+    start: usize,
+    end: usize,
+}
+
+impl Bytes {
+    pub fn from_vec(data: Vec<u8>) -> Bytes {
+        let end = data.len();
+        if end == 0 {
+            return Bytes::default();
+        }
+        Bytes {
+            buffer: Some(Arc::new(data)),
+            start: 0,
+            end,
+        }
+    }
+
+    pub fn copy_from(data: &[u8]) -> Bytes {
+        Bytes::from_vec(data.to_vec())
+    }
+
+    pub fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.buffer {
+            Some(buffer) => &buffer[self.start..self.end],
+            None => &[],
+        }
+    }
+
+    /// The bytes at `range` of this slice, sharing the buffer.
+    pub fn slice(&self, range: Range<usize>) -> Bytes {
+        assert!(range.start <= range.end && range.end <= self.len());
+        if range.start == range.end {
+            return Bytes::default();
+        }
+        Bytes {
+            buffer: self.buffer.clone(),
+            start: self.start + range.start,
+            end: self.start + range.end,
+        }
+    }
+
+    /// Drops the first `count` bytes.
+    pub fn advance(&mut self, count: usize) {
+        assert!(count <= self.len());
+        self.start += count;
+        if self.start == self.end {
+            *self = Bytes::default();
+        }
+    }
+
+    /// Keeps the first `count` bytes.
+    pub fn truncate(&mut self, count: usize) {
+        if count < self.len() {
+            self.end = self.start + count;
+        }
+    }
+
+    /// Appends `data` in place when this slice ends at its buffer's end,
+    /// nothing else refers to the buffer, and it has room without growing.
+    /// Returns how many bytes it took.
+    pub fn append(&mut self, data: &[u8]) -> usize {
+        let Some(buffer) = self.buffer.as_mut() else {
+            return 0;
+        };
+        let end = self.end;
+        let Some(vec) = Arc::get_mut(buffer) else {
+            return 0;
+        };
+        if vec.len() != end {
+            return 0;
+        }
+        let take = data.len().min(vec.capacity() - vec.len());
+        vec.extend_from_slice(&data[..take]);
+        self.end += take;
+        take
+    }
+}
+
+impl core::fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Bytes({})", self.len())
+    }
+}
+
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Bytes) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+/// The most slices one payload holds.
+pub const PIECES: usize = 4;
+
+/// A packet's data: up to [`PIECES`] slices, read in order.
+#[derive(Clone, Default, Debug)]
+pub struct Payload {
+    pieces: [Bytes; PIECES],
+    count: usize,
+    len: usize,
+}
+
+impl Payload {
+    pub fn new() -> Payload {
+        Payload::default()
+    }
+
+    pub fn from_bytes(bytes: Bytes) -> Payload {
+        let mut payload = Payload::new();
+        payload.push(bytes);
+        payload
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.count == PIECES
+    }
+
+    /// Adds `bytes` at the end; false when the payload has no slot left.
+    pub fn push(&mut self, bytes: Bytes) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if self.count == PIECES {
+            return false;
+        }
+        self.len += bytes.len();
+        self.pieces[self.count] = bytes;
+        self.count += 1;
+        true
+    }
+
+    pub fn pieces(&self) -> &[Bytes] {
+        &self.pieces[..self.count]
+    }
+
+    pub fn into_pieces(self) -> impl Iterator<Item = Bytes> {
+        let count = self.count;
+        self.pieces.into_iter().take(count)
+    }
+
+    /// The payload's bytes from `offset` on, sharing its slices.
+    pub fn split_off_front(&self, offset: usize) -> Payload {
+        let mut rest = Payload::new();
+        let mut skip = offset;
+        for piece in self.pieces() {
+            if skip >= piece.len() {
+                skip -= piece.len();
+                continue;
+            }
+            rest.push(piece.slice(skip..piece.len()));
+            skip = 0;
+        }
+        rest
+    }
+
+    /// Keeps the first `count` bytes.
+    pub fn truncate(&mut self, count: usize) {
+        let mut left = count;
+        for index in 0..self.count {
+            let piece = &mut self.pieces[index];
+            if left >= piece.len() {
+                left -= piece.len();
+                continue;
+            }
+            piece.truncate(left);
+            let keep = if piece.is_empty() { index } else { index + 1 };
+            for dropped in &mut self.pieces[keep..self.count] {
+                *dropped = Bytes::default();
+            }
+            self.count = keep;
+            break;
+        }
+        self.len = self.len.min(count);
+    }
+
+    /// Copies the payload into `out`, which must hold at least its length.
+    pub fn copy_to(&self, out: &mut [u8]) {
+        let mut at = 0;
+        for piece in self.pieces() {
+            out[at..at + piece.len()].copy_from_slice(piece.as_slice());
+            at += piece.len();
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut out = alloc::vec![0; self.len];
+        self.copy_to(&mut out);
+        out
+    }
+
+    /// The payload as one slice, copying only when it spans several.
+    pub fn contiguous(&self) -> Bytes {
+        match self.count {
+            0 => Bytes::default(),
+            1 => self.pieces[0].clone(),
+            _ => Bytes::from_vec(self.to_vec()),
+        }
+    }
+}
+
+/// The most header bytes a packet carries inline: an IPv6 header and a
+/// TCP header with every option.
+pub const HEAD: usize = 104;
+
+/// A packet: its network and transport headers inline, its payload in
+/// shared slices. A packet from the wire keeps everything in its payload
+/// and no head.
+#[derive(Clone)]
+pub struct Packet {
+    head: [u8; HEAD],
+    head_len: usize,
+    pub payload: Payload,
+    /// The checksums need no checking: the packet never left the machine.
+    pub trusted: bool,
+}
+
+impl Packet {
+    /// A packet with `head` as its headers.
+    pub fn new(head: &[u8], payload: Payload, trusted: bool) -> Packet {
+        let mut packet = Packet {
+            head: [0; HEAD],
+            head_len: head.len(),
+            payload,
+            trusted,
+        };
+        packet.head[..head.len()].copy_from_slice(head);
+        packet
+    }
+
+    /// A packet as it came off a link: every byte in its payload.
+    pub fn from_wire(bytes: Bytes) -> Packet {
+        Packet {
+            head: [0; HEAD],
+            head_len: 0,
+            payload: Payload::from_bytes(bytes),
+            trusted: false,
+        }
+    }
+
+    pub fn head(&self) -> &[u8] {
+        &self.head[..self.head_len]
+    }
+
+    pub fn head_mut(&mut self) -> &mut [u8] {
+        &mut self.head[..self.head_len]
+    }
+
+    pub fn len(&self) -> usize {
+        self.head_len + self.payload.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The bytes headers are parsed from: the head, or the first slice of
+    /// a packet from the wire.
+    pub fn front(&self) -> &[u8] {
+        if self.head_len > 0 {
+            self.head()
+        } else {
+            self.payload.pieces().first().map_or(&[], Bytes::as_slice)
+        }
+    }
+
+    /// The packet's bytes from `offset` on, where `offset` is past the
+    /// head. `None` when it is inside the head.
+    pub fn tail(&self, offset: usize) -> Option<Payload> {
+        let into_payload = offset.checked_sub(self.head_len)?;
+        Some(self.payload.split_off_front(into_payload))
+    }
+
+    /// The whole packet as one buffer, as a link sends it.
+    pub fn to_wire(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend_from_slice(self.head());
+        for piece in self.payload.pieces() {
+            out.extend_from_slice(piece.as_slice());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_only_to_an_unshared_tail() {
+        let mut vec = Vec::with_capacity(8);
+        vec.extend_from_slice(b"ab");
+        let mut bytes = Bytes::from_vec(vec);
+        assert_eq!(bytes.append(b"cd"), 2);
+        assert_eq!(bytes.as_slice(), b"abcd");
+        let shared = bytes.clone();
+        assert_eq!(bytes.append(b"ef"), 0);
+        drop(shared);
+        assert_eq!(bytes.append(b"efghij"), 4);
+        assert_eq!(bytes.as_slice(), b"abcdefgh");
+    }
+
+    #[test]
+    fn payload_split_and_truncate() {
+        let mut payload = Payload::new();
+        payload.push(Bytes::copy_from(b"abc"));
+        payload.push(Bytes::copy_from(b"defg"));
+        assert_eq!(payload.split_off_front(2).to_vec(), b"cdefg");
+        assert_eq!(payload.split_off_front(3).to_vec(), b"defg");
+        payload.truncate(4);
+        assert_eq!(payload.to_vec(), b"abcd");
+        payload.truncate(3);
+        assert_eq!(payload.pieces().len(), 1);
+        assert_eq!(payload.len(), 3);
+    }
+}
