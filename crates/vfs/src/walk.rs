@@ -173,9 +173,9 @@ impl<'a> Walk<'a> {
                 return at;
             }
             if at.is_mount_root() {
-                match &at.mount.mountpoint {
+                match at.mount.mountpoint() {
                     Some(mountpoint) => {
-                        at = mountpoint.clone();
+                        at = mountpoint;
                         continue;
                     }
                     None => return at,

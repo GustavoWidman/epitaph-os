@@ -22,6 +22,24 @@ pub trait FileOps: Send + Sync + Any {
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> Result<usize>;
 
+    /// The size of a file read and written by position, such as a block
+    /// device, through [`FileOps::read_at`] and [`FileOps::write_at`] at
+    /// the description's offset; `None` for a stream, which `read` and
+    /// `write` serve and `lseek` refuses.
+    fn size(&self) -> Option<u64> {
+        None
+    }
+
+    /// Reads at `offset` of a file that has a [`FileOps::size`].
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
+        Err(Errno::ESPIPE)
+    }
+
+    /// Writes at `offset` of a file that has a [`FileOps::size`].
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize> {
+        Err(Errno::ESPIPE)
+    }
+
     /// `arg` is the raw argument, often a user pointer.
     fn ioctl(&self, _file: &OpenFile, _cmd: u32, _arg: u64) -> Result<u64> {
         Err(Errno::ENOTTY)
@@ -126,6 +144,11 @@ pub fn same_watcher(a: &Arc<dyn Watcher>, b: &Arc<dyn Watcher>) -> bool {
 pub trait SpecialFiles: Send + Sync {
     /// Opens the character device `rdev`; `ENXIO` if no driver has it.
     fn open_char_device(&self, rdev: Dev, flags: OpenFlags) -> Result<Arc<dyn FileOps>>;
+
+    /// Opens the block device `rdev`; `ENXIO` if no disk has it.
+    fn open_block_device(&self, _rdev: Dev, _flags: OpenFlags) -> Result<Arc<dyn FileOps>> {
+        Err(Errno::ENXIO)
+    }
 
     /// Opens the FIFO at `fifo`: one end of the pipe object the kernel keeps
     /// for that inode.
@@ -398,15 +421,65 @@ impl OpenFile {
         match &self.io {
             Io::Path => Err(Errno::EBADF),
             Io::Inode(access) | Io::Ops(access, _) if !access.readable() => Err(Errno::EBADF),
+            // The offset is not held across the read, which may sleep on a
+            // disk; reads that share a description race as threads would.
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
-                let mut offset = self.offset.lock();
-                let read = inode.read_at(*offset, buf)?;
-                *offset += read as u64;
+                let offset = *self.offset.lock();
+                let read = inode.read_at(offset, buf)?;
+                *self.offset.lock() = offset + read as u64;
+                Ok(read)
+            }
+            Io::Ops(_, ops) if ops.size().is_some() => {
+                let offset = *self.offset.lock();
+                let read = ops.read_at(offset, buf)?;
+                *self.offset.lock() = offset + read as u64;
                 Ok(read)
             }
             Io::Ops(_, ops) => ops.read(self, buf),
         }
+    }
+
+    /// Reads like [`OpenFile::read`], up to `len` bytes, handing them to
+    /// `sink` as [`Inode::read_to`] does: a regular file hands them from
+    /// its pages with no lock held.
+    pub fn read_to(&self, len: usize, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<usize> {
+        match &self.io {
+            Io::Inode(access) if access.readable() => {
+                let inode = self.data_inode()?;
+                let offset = *self.offset.lock();
+                let read = inode.read_to(offset, len, sink)?;
+                *self.offset.lock() = offset + read as u64;
+                Ok(read)
+            }
+            _ => {
+                let mut buf = alloc::vec![0u8; len];
+                let read = self.read(&mut buf)?;
+                if read > 0 {
+                    sink(&buf[..read])?;
+                }
+                Ok(read)
+            }
+        }
+    }
+
+    /// `pread64` as [`OpenFile::read_to`] reads.
+    pub fn pread_to(
+        &self,
+        len: usize,
+        offset: i64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        if let Io::Inode(_) = &self.io {
+            let inode = self.positional(offset, |access| access.readable())?;
+            return inode.read_to(offset as u64, len, sink);
+        }
+        let mut buf = alloc::vec![0u8; len];
+        let read = self.pread(&mut buf, offset)?;
+        if read > 0 {
+            sink(&buf[..read])?;
+        }
+        Ok(read)
     }
 
     pub fn write(&self, buf: &[u8]) -> Result<usize> {
@@ -425,12 +498,21 @@ impl OpenFile {
                 *offset = end;
                 Ok(written)
             }
+            Io::Ops(_, ops) if ops.size().is_some() => {
+                let offset = *self.offset.lock();
+                let written = ops.write_at(offset, buf)?;
+                *self.offset.lock() = offset + written as u64;
+                Ok(written)
+            }
             Io::Ops(_, ops) => ops.write(self, buf),
         }
     }
 
     /// `pread64`: reads at `offset` without moving the file offset.
     pub fn pread(&self, buf: &mut [u8], offset: i64) -> Result<usize> {
+        if let Some(ops) = self.positional_ops(offset, |access| access.readable())? {
+            return ops.read_at(offset as u64, buf);
+        }
         let inode = self.positional(offset, |access| access.readable())?;
         inode.read_at(offset as u64, buf)
     }
@@ -438,6 +520,9 @@ impl OpenFile {
     /// `pwrite64`: writes at `offset`, or at the end with `O_APPEND` as
     /// Linux does, without moving the file offset.
     pub fn pwrite(&self, buf: &[u8], offset: i64) -> Result<usize> {
+        if let Some(ops) = self.positional_ops(offset, |access| access.writable())? {
+            return ops.write_at(offset as u64, buf);
+        }
         let inode = self.positional(offset, |access| access.writable())?;
         let at = if self.flags().contains(OpenFlags::O_APPEND) {
             WriteAt::End
@@ -445,6 +530,27 @@ impl OpenFile {
             WriteAt::Offset(offset as u64)
         };
         Ok(inode.write_at(at, buf)?.0)
+    }
+
+    /// The ops of a description read by position, checked for `offset` and
+    /// access; `None` for any other description.
+    fn positional_ops(
+        &self,
+        offset: i64,
+        allowed: fn(AccessMode) -> bool,
+    ) -> Result<Option<&Arc<dyn FileOps>>> {
+        match &self.io {
+            Io::Ops(access, ops) if ops.size().is_some() => {
+                if !allowed(*access) {
+                    return Err(Errno::EBADF);
+                }
+                if offset < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(Some(ops))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn positional(&self, offset: i64, allowed: fn(AccessMode) -> bool) -> Result<&Arc<dyn Inode>> {
@@ -472,12 +578,11 @@ impl OpenFile {
 
     /// `lseek`. Directories accept the offsets `getdents64` reported.
     pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
-        match &self.io {
+        let size = match &self.io {
             Io::Path => return Err(Errno::EBADF),
-            Io::Ops(..) => return Err(Errno::ESPIPE),
-            Io::Inode(_) => {}
-        }
-        let size = self.inode_of_path()?.metadata().size as i64;
+            Io::Ops(_, ops) => ops.size().ok_or(Errno::ESPIPE)? as i64,
+            Io::Inode(_) => self.inode_of_path()?.metadata().size as i64,
+        };
         let mut position = self.offset.lock();
         let new = match whence {
             Whence::Set => Some(offset),
@@ -508,11 +613,13 @@ impl OpenFile {
         if !meta.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        let mut position = self.offset.lock();
+        // The offset is not held across the listing, which may sleep on a
+        // disk.
+        let position = *self.offset.lock();
         let mut out = DirentWriter {
             buf,
             written: 0,
-            position: *position,
+            position,
             full: false,
         };
         // Offsets 0 and 1 are `.` and `..`; offset `n + 2` is cookie `n`.
@@ -534,7 +641,7 @@ impl OpenFile {
         if out.written == 0 && out.full {
             return Err(Errno::EINVAL);
         }
-        *position = out.position;
+        *self.offset.lock() = out.position;
         Ok(out.written)
     }
 
