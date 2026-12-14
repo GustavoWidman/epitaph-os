@@ -91,7 +91,9 @@ fn main() {
     }
     let offset = file.stream_position().unwrap();
     if offset != PAGE as u64 {
-        fail(format!("a partial read of {PAGE} bytes moved the offset to {offset}"));
+        fail(format!(
+            "a partial read of {PAGE} bytes moved the offset to {offset}"
+        ));
     }
 
     // SAFETY: 128 bytes before the hole lie in the first page.
@@ -100,7 +102,9 @@ fn main() {
     // SAFETY: as above; the hole starts 128 bytes past `near_hole`.
     let read = unsafe { sys::read(fd, near_hole.cast(), PAGE) };
     if read != 128 {
-        fail(format!("read of a page into 128 bytes before a hole returned {read}"));
+        fail(format!(
+            "read of a page into 128 bytes before a hole returned {read}"
+        ));
     }
 
     // SAFETY: the third page is part of the mapping.
