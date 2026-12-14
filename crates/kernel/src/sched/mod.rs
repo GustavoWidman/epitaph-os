@@ -7,6 +7,7 @@
 //! another CPU is still switching off its stack.
 
 mod task;
+pub mod timer;
 mod wait;
 
 use alloc::{
@@ -34,6 +35,7 @@ const KERNEL_STACK_PAGES: usize = 8;
 pub(crate) struct CpuSched {
     queue: VecDeque<Arc<Task>>,
     sleepers: BTreeMap<(Instant, TaskId), Arc<Task>>,
+    timers: timer::Timers,
     /// When the current task's slice ends. It matters only while another
     /// task is waiting in the queue.
     slice_end: Option<Instant>,
@@ -48,6 +50,7 @@ impl CpuSched {
         Self {
             queue: VecDeque::new(),
             sleepers: BTreeMap::new(),
+            timers: timer::Timers::new(),
             slice_end: None,
             idle: None,
             previous: None,
@@ -63,7 +66,11 @@ impl CpuSched {
     fn next_deadline(&self) -> Option<Instant> {
         let slice = self.slice_end.filter(|_| !self.queue.is_empty());
         let sleeper = self.sleepers.keys().next().map(|&(deadline, _)| deadline);
-        slice.into_iter().chain(sleeper).min()
+        slice
+            .into_iter()
+            .chain(sleeper)
+            .chain(self.timers.next())
+            .min()
     }
 }
 
@@ -244,10 +251,12 @@ pub fn sleep_until_woken(deadline: Option<Instant>, mut woken: impl FnMut() -> b
     result
 }
 
-/// The timer interrupt: wakes due sleepers, ends the slice, rearms.
+/// The timer interrupt: wakes due sleepers, runs due timers, ends the
+/// slice, rearms.
 pub(crate) fn on_timer_interrupt() {
     let cpu = percpu::this();
     let now = time::now();
+    timer::run_due(now);
     let mut sched = cpu.sched.lock();
     while let Some(entry) = sched.sleepers.first_entry() {
         if entry.key().0 > now {
