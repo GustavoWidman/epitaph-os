@@ -67,7 +67,8 @@ const TEST_DEADLINE: Duration = Duration::from_secs(10);
 /// The initramfs of the test suite `suite`: its `/init` is `runner`, each
 /// `(name, file)` of `tests` is at `/tests/<name>`, and `store`, if any, is
 /// under `/nix/store`. `/etc/test-deadline-ms` holds the scaled time each
-/// test may take.
+/// test may take, and `/etc/test-shared-host` exists when
+/// `EPITAPH_SHARED_HOST` is set.
 pub(crate) fn build_test_initramfs(
     target: Target,
     suite: &str,
@@ -97,6 +98,15 @@ pub(crate) fn build_test_initramfs(
             data: format!("{}\n", scaled(TEST_DEADLINE).as_millis()).into_bytes(),
         },
     );
+    if shared_host() {
+        extra.insert(
+            "etc/test-shared-host".to_string(),
+            Node::File {
+                permissions: 0o644,
+                data: Vec::new(),
+            },
+        );
+    }
     extra.insert("tests".to_string(), Node::Directory { permissions: 0o755 });
     for (name, file) in tests {
         extra.insert(
@@ -112,6 +122,12 @@ pub(crate) fn build_test_initramfs(
     }
     let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
     write(target, test_initramfs_path(target, suite), archive)
+}
+
+/// Whether `EPITAPH_SHARED_HOST` says other work shares this host's cores,
+/// so that tests comparing wall-clock times cannot judge the kernel.
+fn shared_host() -> bool {
+    std::env::var("EPITAPH_SHARED_HOST").is_ok_and(|value| !value.is_empty() && value != "0")
 }
 
 pub(crate) fn test_initramfs_path(target: Target, suite: &str) -> PathBuf {

@@ -152,3 +152,5 @@ Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs` and `crates
 ## Timeouts
 
 A boot may run for 60 seconds, its console may stay silent for 15 while records are due, a userspace test may run for 10, and an `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its QEMU runs without acceleration.
+
+`EPITAPH_SHARED_HOST=1` tells the tests that the host's cores are shared, as on a CI runner with fewer cores than the boots it runs at once have vCPUs. xtask then puts `/etc/test-shared-host` in the test images, and a test that compares wall-clock times, such as `user::smp_speedup`, skips with its measurements instead of failing (`cases::shared_host`). CI sets it.
