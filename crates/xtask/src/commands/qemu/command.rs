@@ -104,7 +104,7 @@ pub(super) fn qemu_command(
             let firmware_code = required_env(target.firmware_code_env())?;
             command.args([
                 "-machine",
-                "virt",
+                "virt,gic-version=3",
                 "-cpu",
                 "cortex-a72",
                 "-m",
