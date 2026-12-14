@@ -2,17 +2,22 @@
 //! devfs on `/dev`.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, Ordering};
 
-use abi::{AtFlags, Timespec, AT_FDCWD};
+use abi::{AtFlags, Errno, Timespec, AT_FDCWD};
 use spin::Once;
 use vfs::{
     tmpfs::Tmpfs, unpack_initramfs, Caller, Clock, Cred, Dev, FdTable, FileSystem, FsContext,
     NewNode, NodeKind, Vfs,
 };
 
-use crate::{dev, initrd, kprintln, time};
+use crate::{dev, initrd, kprintln, procfs, time};
 
 static VFS: Once<Vfs> = Once::new();
+/// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
+static DEVFS: Once<Arc<Tmpfs>> = Once::new();
+/// The device numbers of tmpfs mounts after the root and devtmpfs.
+static NEXT_TMPFS_MINOR: AtomicU32 = AtomicU32::new(16);
 
 const ROOT_DEV: Dev = Dev::new(0, 1);
 const DEVFS_DEV: Dev = Dev::new(0, 2);
@@ -54,7 +59,9 @@ pub fn init() -> &'static Vfs {
 }
 
 fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
-    let devfs = Tmpfs::named("devtmpfs", DEVFS_DEV, clock, 0o755);
+    let devfs = DEVFS
+        .call_once(|| Tmpfs::named("devtmpfs", DEVFS_DEV, clock, 0o755))
+        .clone();
     let root = devfs.root();
     for node in dev::NODES {
         root.create(
@@ -77,4 +84,18 @@ fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
     };
     let at = vfs.lookup(&caller, AT_FDCWD, b"/dev", AtFlags::empty())?;
     vfs.mount(&at, devfs)
+}
+
+/// A filesystem of type `name` for `mount`: a new tmpfs or procfs, or the
+/// one devtmpfs. `ENODEV` for a type the kernel does not have.
+pub fn filesystem(name: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
+    Ok(match name {
+        b"tmpfs" => {
+            let minor = NEXT_TMPFS_MINOR.fetch_add(1, Ordering::Relaxed);
+            Tmpfs::new(Dev::new(0, minor), Arc::new(WallClock), 0o1777)
+        }
+        b"proc" => procfs::ProcFs::new(),
+        b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
+        _ => return Err(Errno::ENODEV),
+    })
 }

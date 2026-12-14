@@ -89,6 +89,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::statfs => attr::statfs(a0, a1),
         Sysno::fstatfs => attr::fstatfs(fd(a0), a1),
         Sysno::fadvise64 => attr::fadvise64(fd(a0), a3 as u32),
+        Sysno::mount => attr::mount(a0, a1, a2, a3, a4),
         Sysno::brk => mm::brk(a0),
         Sysno::mmap => mm::mmap(a0, a1, a2 as u32, a3 as u32, fd(a4), a5),
         Sysno::munmap => mm::munmap(a0, a1),
