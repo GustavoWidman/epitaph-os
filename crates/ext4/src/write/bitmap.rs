@@ -1,6 +1,7 @@
 //! Block and inode allocation: the bitmaps, the group descriptors' counts
 //! and flags, and the filesystem's free totals.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::crc::crc32c;
@@ -25,6 +26,42 @@ fn set_bit(bitmap: &mut [u8], index: usize, value: bool) {
 fn set_padding(bitmap: &mut [u8], from: usize) {
     for index in from..bitmap.len() * 8 {
         set_bit(bitmap, index, true);
+    }
+}
+
+/// Runs of freed blocks, start to length, merged where they touch.
+#[derive(Default)]
+pub(crate) struct Runs(BTreeMap<u64, u64>);
+
+impl Runs {
+    fn insert(&mut self, start: u64, len: u64) {
+        let mut new_start = start;
+        let mut new_end = start + len;
+        if let Some((&before, &before_len)) = self.0.range(..start).next_back() {
+            if before + before_len == start {
+                new_start = before;
+                self.0.remove(&before);
+            }
+        }
+        if let Some(after_len) = self.0.remove(&new_end) {
+            new_end += after_len;
+        }
+        self.0.insert(new_start, new_end - new_start);
+    }
+
+    /// Where the run `block` is in ends, if it is in one.
+    fn until(&self, block: u64) -> Option<u64> {
+        let (&start, &len) = self.0.range(..=block).next_back()?;
+        (block < start + len).then_some(start + len)
+    }
+
+    /// The first block of the first run at or after `block`, if any.
+    fn next(&self, block: u64) -> Option<u64> {
+        self.0.range(block..).next().map(|(&start, _)| start)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.0.iter().map(|(&start, &len)| (start, len))
     }
 }
 
@@ -188,24 +225,33 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(g)
     }
 
-    /// Whether `block` was freed by the running transaction, and where the
-    /// freed run it is in ends.
-    fn freed_until(&self, block: u64) -> Option<u64> {
-        let state = self.state.as_ref()?;
-        let (&start, &len) = state.freed.range(..=block).next_back()?;
-        (block < start + len).then_some(start + len)
+    /// The runs of blocks freed by transactions that have not committed:
+    /// the running one, and the one being committed, if any.
+    fn uncommitted_frees(&self) -> impl Iterator<Item = &Runs> {
+        let state = self.state.as_ref();
+        let running = state.map(|state| &state.freed);
+        let committing = state.and_then(|state| state.committing_freed());
+        running.into_iter().chain(committing)
     }
 
-    /// The first freed block at or after `block`, if any.
+    /// Whether `block` was freed by a transaction that has not committed,
+    /// and where the freed run it is in ends.
+    fn freed_until(&self, block: u64) -> Option<u64> {
+        self.uncommitted_frees().find_map(|runs| runs.until(block))
+    }
+
+    /// The first block at or after `block` freed by a transaction that has
+    /// not committed, if any.
     fn next_freed(&self, block: u64) -> u64 {
-        self.state
-            .as_ref()
-            .and_then(|state| state.freed.range(block..).next().map(|(&start, _)| start))
+        self.uncommitted_frees()
+            .filter_map(|runs| runs.next(block))
+            .min()
             .unwrap_or(u64::MAX)
     }
 
     /// Takes the first free run in group `group` at or after index `from`,
-    /// up to `want` blocks, skipping blocks the transaction freed.
+    /// up to `want` blocks, skipping blocks freed by transactions that have
+    /// not committed.
     fn take_run(&mut self, group: u32, from: u32, want: u64) -> Result<Option<(u64, u64)>, Error> {
         let g = self.ready_block_bitmap(group)?;
         let first = self.group_first_block(group);
@@ -280,8 +326,8 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Frees blocks `start..start + len`, which must be in use. They stay
-    /// out of reach of the allocator until the transaction commits, and any
-    /// copy of them in the transaction is dropped.
+    /// out of reach of the allocator until the transaction has committed,
+    /// and any copy of them in the transaction is dropped.
     pub(crate) fn free_blocks(&mut self, start: u64, len: u64) -> Result<(), Error> {
         if len == 0 {
             return Ok(());
@@ -323,20 +369,7 @@ impl<S: BlockSource> Filesystem<S> {
         for block in stale {
             state.txn.blocks.remove(&block);
         }
-        // Keep the freed runs merged.
-        let mut new_start = start;
-        let mut new_end = end;
-        if let Some((&before, &before_len)) = state.freed.range(..start).next_back() {
-            if before + before_len == start {
-                new_start = before;
-                state.freed.remove(&before);
-            }
-        }
-        if let Some(&after_len) = state.freed.get(&end) {
-            new_end = end + after_len;
-            state.freed.remove(&end);
-        }
-        state.freed.insert(new_start, new_end - new_start);
+        state.freed.insert(start, len);
         Ok(())
     }
 

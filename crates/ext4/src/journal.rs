@@ -9,13 +9,21 @@
 //! copies, and a commit block. Revoke blocks list filesystem blocks whose
 //! copies in this and earlier transactions must not be replayed.
 //!
-//! This writer checkpoints each transaction right after its commit, so the
-//! log never holds more than the last one, and it never journals a block it
-//! later writes outside the journal: it needs no revoke records. Replay
-//! reads everything jbd2 writes: revoke records, 32- and 64-bit tags, and
-//! version 2 and 3 checksums, which it verifies.
+//! This writer appends each transaction at the log head, after the ones
+//! before it, and leaves the blocks it logged to be written to their
+//! places later, by a checkpoint, once the log runs short of room or at
+//! unmount. The journal superblock changes only when the log's tail moves:
+//! when the log goes from empty to holding a transaction, written with that
+//! transaction's blocks, and after a checkpoint, which writes every logged
+//! block to its place and then marks the log empty. A transaction that
+//! frees a block an earlier transaction still in the log holds a copy of
+//! carries a revoke record for it, so replay never writes that copy over
+//! whatever the block holds next. Replay reads everything jbd2 writes:
+//! revoke records, 32- and 64-bit tags, and version 2 and 3 checksums,
+//! which it verifies.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::crc::crc32c;
@@ -67,8 +75,18 @@ pub(crate) struct Journal {
     maxlen: u32,
     /// The sequence the next transaction takes.
     pub(crate) sequence: u32,
-    /// The log start the superblock holds.
+    /// The sequence of the last transaction whose commit finished.
+    pub(crate) committed: u32,
+    /// The log start the superblock holds, or will once the transaction
+    /// being committed is written: the first block of the oldest
+    /// transaction in the log, 0 when the log is empty.
     start: u32,
+    /// The log block the next transaction starts at.
+    head: u32,
+    /// The log blocks the transactions in the log take, from `start` to
+    /// `head`: counted, since a full log has `head == start` as an empty
+    /// one does.
+    used: u32,
     compat: u32,
     incompat: u32,
     /// The superblock block as read, kept to rewrite it.
@@ -141,6 +159,42 @@ impl Journal {
     /// Blocks the log has room for.
     pub(crate) fn capacity(&self) -> u32 {
         self.maxlen - self.first
+    }
+
+    /// Blocks of the log no transaction in it takes.
+    pub(crate) fn free(&self) -> u32 {
+        self.capacity() - self.used
+    }
+
+    /// Whether the log holds no transaction.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.used == 0
+    }
+
+    /// Tags one descriptor block holds: the first carries the UUID too.
+    fn per_descriptor(&self) -> usize {
+        (self.block_size - HEADER - self.tail_bytes() - 16) / self.tag_bytes()
+    }
+
+    /// Bytes of one revoke record.
+    fn revoke_bytes(&self) -> usize {
+        if self.is_64bit() {
+            8
+        } else {
+            4
+        }
+    }
+
+    /// Records one revoke block holds after its 16-byte header.
+    fn per_revoke(&self) -> usize {
+        (self.block_size - 16 - self.tail_bytes()) / self.revoke_bytes()
+    }
+
+    /// The log blocks a transaction of `blocks` blocks and `revokes`
+    /// revoke records takes: revoke blocks, descriptors, copies and the
+    /// commit block.
+    pub(crate) fn log_blocks(&self, blocks: usize, revokes: usize) -> usize {
+        revokes.div_ceil(self.per_revoke()) + blocks.div_ceil(self.per_descriptor()) + blocks + 1
     }
 
     /// Whether `block`'s checksum tail (the last four bytes) is right.
@@ -262,13 +316,17 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::Corrupt("journal start"));
         }
         let uuid = &raw[0x30..0x40];
+        let sequence = be32(&raw, 0x18);
         Ok(Some(Journal {
             runs,
             block_size: block_size as usize,
             first: first_log,
             maxlen,
-            sequence: be32(&raw, 0x18),
+            sequence,
+            committed: sequence.wrapping_sub(1),
             start,
+            head: first_log,
+            used: 0,
             compat,
             incompat,
             superblock: raw.to_vec(),
@@ -479,10 +537,12 @@ impl<S: BlockDevice> Filesystem<S> {
         self.source.flush()
     }
 
-    /// Turns on the checksums and block numbers this writer uses: version
-    /// 3 checksums when the filesystem has `metadata_csum`, as Linux does
-    /// at mount, and 64-bit tags on a 64-bit filesystem.
+    /// Turns on the records, checksums and block numbers this writer uses:
+    /// revoke records, version 3 checksums when the filesystem has
+    /// `metadata_csum`, as Linux does at mount, and 64-bit tags on a 64-bit
+    /// filesystem.
     pub(crate) fn set_journal_features(&self, journal: &mut Journal) -> Result<(), Error> {
+        journal.incompat |= INCOMPAT_REVOKE;
         if self.sb.csum_seed.is_some() {
             journal.compat &= !COMPAT_CHECKSUM;
             journal.incompat &= !INCOMPAT_CSUM_V2;
@@ -496,44 +556,97 @@ impl<S: BlockDevice> Filesystem<S> {
         }
         Ok(())
     }
+}
 
-    /// Writes one transaction of `blocks` (filesystem block, contents) to
-    /// the log and its commit block, each step flushed: once this returns,
-    /// replay reproduces every block. The caller then writes the blocks to
-    /// their places.
-    pub(crate) fn journal_transaction(
-        &self,
-        journal: &mut Journal,
-        blocks: &[(u64, &[u8])],
+/// A write of one whole block: its byte offset on the device and its bytes,
+/// shared so that a write made without the filesystem's lock can hold them.
+pub(crate) type BlockWrite = (u64, Arc<[u8]>);
+
+/// One transaction laid out in the log: the blocks to write and flush
+/// before the commit block, which hold the journal superblock too when the
+/// log was empty, and the commit block, which makes it count.
+pub(crate) struct Logged {
+    pub(crate) sequence: u32,
+    pub(crate) blocks: Vec<BlockWrite>,
+    pub(crate) commit: BlockWrite,
+}
+
+impl Journal {
+    /// The byte offset of log block `logical`.
+    fn offset(&self, logical: u32) -> Result<u64, Error> {
+        Ok(self.physical(logical)? * self.block_size as u64)
+    }
+
+    /// Lays out the next transaction at the log head: revoke blocks for
+    /// `revokes`, descriptors tagging `blocks` (filesystem block,
+    /// contents) with their copies, the first word of a copy that starts
+    /// with the journal magic escaped, and the commit block stamped `now`.
+    /// The transaction takes the next sequence and its blocks of the log.
+    /// `NoSpace` when the log has no room for it: the caller checkpoints
+    /// first.
+    pub(crate) fn log(
+        &mut self,
+        blocks: &[(u64, Arc<[u8]>)],
+        revokes: &[u64],
         now: (i64, u32),
-    ) -> Result<(), Error> {
-        let bs = journal.block_size;
-        let sequence = journal.sequence;
-        let tag_bytes = journal.tag_bytes();
-        let per_descriptor = (bs - HEADER - journal.tail_bytes() - 16) / tag_bytes;
-        let needed = blocks.len() + blocks.len().div_ceil(per_descriptor) + 1;
-        if needed as u64 > journal.capacity() as u64 {
+    ) -> Result<Logged, Error> {
+        let needed = self.log_blocks(blocks.len(), revokes.len());
+        if needed > self.free() as usize {
             return Err(Error::NoSpace);
         }
-        let v3 = journal.incompat & INCOMPAT_CSUM_V3 != 0;
-        let mut log: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut position = journal.first;
-        for chunk in blocks.chunks(per_descriptor) {
+        let bs = self.block_size;
+        let sequence = self.sequence;
+        let mut log: Vec<BlockWrite> = Vec::with_capacity(needed + 1);
+        if self.is_empty() {
+            let at = self.offset(0)?;
+            let superblock = self.superblock_with(self.head, sequence);
+            log.push((at, superblock.into()));
+        }
+        let mut position = self.head;
+        let width = self.revoke_bytes();
+        for chunk in revokes.chunks(self.per_revoke()) {
+            let mut block = alloc::vec![0u8; bs];
+            put32(&mut block, 0, MAGIC);
+            put32(&mut block, 4, REVOKE);
+            put32(&mut block, 8, sequence);
+            let mut at = 16;
+            for &target in chunk {
+                if width == 8 {
+                    put32(&mut block, at, (target >> 32) as u32);
+                    put32(&mut block, at + 4, target as u32);
+                } else {
+                    put32(&mut block, at, target as u32);
+                }
+                at += width;
+            }
+            put32(&mut block, 12, at as u32);
+            self.set_tail(&mut block);
+            log.push((self.offset(position)?, block.into()));
+            position = self.next(position);
+        }
+        let tag_bytes = self.tag_bytes();
+        let v3 = self.incompat & INCOMPAT_CSUM_V3 != 0;
+        let uuid: [u8; 16] = self.superblock[0x30..0x40].try_into().expect("16 bytes");
+        for chunk in blocks.chunks(self.per_descriptor()) {
             let mut descriptor = alloc::vec![0u8; bs];
             put32(&mut descriptor, 0, MAGIC);
             put32(&mut descriptor, 4, DESCRIPTOR);
             put32(&mut descriptor, 8, sequence);
             let descriptor_at = position;
-            position = journal.next(position);
+            position = self.next(position);
             let mut at = HEADER;
             let mut copies = Vec::with_capacity(chunk.len());
-            for (index, &(target, contents)) in chunk.iter().enumerate() {
-                let mut copy = contents.to_vec();
+            for (index, (target, contents)) in chunk.iter().enumerate() {
+                let target = *target;
                 let mut flags = 0;
-                if be32(&copy, 0) == MAGIC {
-                    put32(&mut copy, 0, 0);
+                let copy: Arc<[u8]> = if be32(contents, 0) == MAGIC {
+                    let mut escaped = contents.to_vec();
+                    put32(&mut escaped, 0, 0);
                     flags |= FLAG_ESCAPE;
-                }
+                    escaped.into()
+                } else {
+                    contents.clone()
+                };
                 if index > 0 {
                     flags |= FLAG_SAME_UUID;
                 }
@@ -545,52 +658,54 @@ impl<S: BlockDevice> Filesystem<S> {
                 if v3 {
                     put32(tag, 4, flags);
                     put32(tag, 8, (target >> 32) as u32);
-                    let crc = crc32c(crc32c(journal.csum_seed, &sequence.to_be_bytes()), &copy);
+                    let crc = crc32c(crc32c(self.csum_seed, &sequence.to_be_bytes()), &copy);
                     put32(tag, 12, crc);
                 } else {
                     tag[6..8].copy_from_slice(&(flags as u16).to_be_bytes());
-                    if journal.is_64bit() {
+                    if self.is_64bit() {
                         put32(tag, 8, (target >> 32) as u32);
                     }
                 }
                 at += tag_bytes;
                 if index == 0 {
-                    let uuid = journal.superblock[0x30..0x40].to_vec();
                     descriptor[at..at + 16].copy_from_slice(&uuid);
                     at += 16;
                 }
-                copies.push((position, copy));
-                position = journal.next(position);
+                copies.push((self.offset(position)?, copy));
+                position = self.next(position);
             }
-            journal.set_tail(&mut descriptor);
-            log.push((journal.physical(descriptor_at)?, descriptor));
-            for (logical, copy) in copies {
-                log.push((journal.physical(logical)?, copy));
-            }
+            self.set_tail(&mut descriptor);
+            log.push((self.offset(descriptor_at)?, descriptor.into()));
+            log.extend(copies);
         }
-        let sb_bytes = journal.superblock_with(journal.first, sequence);
-        let sb_at = journal.physical(0)?;
-        let bsu = bs as u64;
-        let mut list: Vec<(u64, &[u8])> = Vec::with_capacity(log.len() + 1);
-        list.push((sb_at * bsu, &sb_bytes));
-        list.extend(log.iter().map(|(block, bytes)| (block * bsu, &bytes[..])));
-        self.source.write(&list)?;
-        self.source.flush()?;
-
         let mut commit = alloc::vec![0u8; bs];
         put32(&mut commit, 0, MAGIC);
         put32(&mut commit, 4, COMMIT);
         put32(&mut commit, 8, sequence);
         commit[0x30..0x38].copy_from_slice(&(now.0 as u64).to_be_bytes());
         put32(&mut commit, 0x38, now.1);
-        if journal.csum_v2v3() {
-            let crc = crc32c(journal.csum_seed, &commit);
+        if self.csum_v2v3() {
+            let crc = crc32c(self.csum_seed, &commit);
             put32(&mut commit, 16, crc);
         }
-        let commit_at = journal.physical(position)?;
-        self.source.write(&[(commit_at * bsu, &commit)])?;
-        self.source.flush()?;
-        journal.sequence = sequence.wrapping_add(1);
-        Ok(())
+        let commit = (self.offset(position)?, commit.into());
+        self.head = self.next(position);
+        self.used += needed as u32;
+        self.sequence = sequence.wrapping_add(1);
+        Ok(Logged {
+            sequence,
+            blocks: log,
+            commit,
+        })
+    }
+
+    /// Marks the log empty once every block in it is in its place: the
+    /// journal superblock that says so, with the sequence the next
+    /// transaction takes. The log head stays where it is.
+    pub(crate) fn checkpointed(&mut self) -> Result<BlockWrite, Error> {
+        let at = self.offset(0)?;
+        let superblock = self.superblock_with(0, self.sequence);
+        self.used = 0;
+        Ok((at, superblock.into()))
     }
 }

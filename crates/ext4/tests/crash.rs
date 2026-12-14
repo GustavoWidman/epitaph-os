@@ -127,7 +127,9 @@ fn a_cut_frees_unlinked_inodes_still_open() {
     rig.fs.orphan(ino).unwrap();
     rig.commit();
     let image = rig.dev.bytes();
-    let orphans = rw::debugfs(&image, "stats");
+    // The orphan list is in the log; debugfs sees it once it is in place.
+    rig.fs.checkpoint().unwrap();
+    let orphans = rw::debugfs(&rig.dev.bytes(), "stats");
     assert!(
         orphans.contains("First orphan inode"),
         "no orphan list:\n{orphans}"
