@@ -5,6 +5,7 @@ members = [
   "crates/cpio",
   "crates/kernel",
   "crates/loader",
+  "crates/vfs",
   "crates/xtask",
 ]
 resolver = "2"
