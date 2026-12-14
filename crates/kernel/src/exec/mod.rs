@@ -5,11 +5,15 @@
 mod elf;
 mod stack;
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use abi::{Errno, Personality};
+use spin::Once;
 
-use crate::mm::{user::AddressSpace, VirtAddr};
+use crate::mm::{
+    user::{AddressSpace, Trampoline},
+    VirtAddr,
+};
 
 use self::elf::Role;
 pub use self::elf::ET_DYN_BASE;
@@ -120,6 +124,9 @@ pub fn load(
     };
     address_space.init_brk(program.end);
 
+    if let Some(trampoline) = sigreturn_trampoline(program.personality) {
+        address_space.map_sigreturn(trampoline)?;
+    }
     let stack_pointer = stack::build(&mut address_space, &program, interpreter.as_ref(), args)?;
     let entry = interpreter
         .as_ref()
@@ -130,6 +137,27 @@ pub fn load(
         stack_pointer,
         personality: program.personality,
     }))
+}
+
+/// The page a signal handler returns through when its action names no
+/// restorer, for the personalities whose C libraries rely on the kernel
+/// for one: `aarch64` Linux puts `mov x8, #139; svc #0` in its vDSO, and
+/// glibc's handlers return there.
+fn sigreturn_trampoline(personality: Personality) -> Option<Arc<Trampoline>> {
+    const AARCH64_RT_SIGRETURN: [u32; 2] = [0xd280_1168, 0xd400_0001];
+    static AARCH64: Once<Option<Arc<Trampoline>>> = Once::new();
+    match personality {
+        Personality::LinuxX86_64 => None,
+        Personality::LinuxAarch64 => AARCH64
+            .call_once(|| {
+                let mut code = [0u8; 8];
+                for (bytes, word) in code.chunks_exact_mut(4).zip(AARCH64_RT_SIGRETURN) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+                Trampoline::new(&code).map(Arc::new)
+            })
+            .clone(),
+    }
 }
 
 /// `BINPRM_BUF_SIZE`: how much of a script's first line counts.

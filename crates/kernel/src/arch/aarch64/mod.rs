@@ -10,6 +10,7 @@ mod gic;
 mod paging;
 mod platform;
 mod serial;
+mod signal;
 mod timer;
 mod user;
 

@@ -1,14 +1,18 @@
 //! Ids, credentials, limits, and the life of a process.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
-use abi::{Errno, Rlimit};
+use abi::{CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal};
 
 use super::{read_path, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
     mm::USER_END,
-    process::{self, current, ExitStatus, Group, Pid, Process, RLIMIT_COUNT, RLIMIT_NOFILE},
+    power,
+    process::{
+        self, current, signal, CloneArgs, Event, ExitStatus, Group, Pid, Process, Selector,
+        WaitOptions, RLIMIT_COUNT, RLIMIT_NOFILE,
+    },
     sched, uaccess,
 };
 
@@ -101,7 +105,226 @@ pub fn arch_prctl(code: u32, address: u64) -> Result {
 }
 
 pub fn exit(code: i32) -> Result {
-    process::exit(ExitStatus::Exited(code as u8))
+    process::exit_thread(ExitStatus::Exited(code as u8))
+}
+
+pub fn exit_group(code: i32) -> Result {
+    process::exit_group(ExitStatus::Exited(code as u8))
+}
+
+/// `clone(flags, stack, parent_tid, child_tid, tls)`, the low byte of
+/// `flags` being the exit signal.
+pub fn clone(
+    frame: &TrapFrame,
+    flags: u64,
+    stack: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    tls: u64,
+) -> Result {
+    let args = CloneArgs {
+        flags: flags & !CloneFlags::CSIGNAL.0,
+        exit_signal: flags & CloneFlags::CSIGNAL.0,
+        stack,
+        parent_tid,
+        child_tid,
+        tls,
+    };
+    Ok(process::clone(frame, args)? as u64)
+}
+
+const CLONE_ARGS_SIZE_VER0: u64 = size_of::<UserCloneArgs>() as u64;
+/// The largest `struct clone_args` read; later fields must be zero.
+const CLONE_ARGS_SIZE_MAX: u64 = 4096;
+
+pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
+    if !(CLONE_ARGS_SIZE_VER0..=CLONE_ARGS_SIZE_MAX).contains(&size) {
+        return Err(Errno::EINVAL);
+    }
+    let mut bytes = vec![0u8; size as usize];
+    uaccess::copy_from_user(address, &mut bytes)?;
+    // `set_tid`, `set_tid_size` and `cgroup` ask for what the kernel does
+    // not have; so does anything past them.
+    if bytes[CLONE_ARGS_SIZE_VER0 as usize..]
+        .iter()
+        .any(|&byte| byte != 0)
+    {
+        return Err(Errno::EINVAL);
+    }
+    let args = UserCloneArgs::read_from(&bytes).expect("at least the first version");
+    if args.flags & CloneFlags::CSIGNAL.0 != 0 || args.exit_signal > 64 {
+        return Err(Errno::EINVAL);
+    }
+    if (args.stack == 0) != (args.stack_size == 0) {
+        return Err(Errno::EINVAL);
+    }
+    let clone_args = CloneArgs {
+        flags: args.flags,
+        exit_signal: args.exit_signal,
+        stack: args.stack + args.stack_size,
+        parent_tid: args.parent_tid,
+        child_tid: args.child_tid,
+        tls: args.tls,
+    };
+    Ok(process::clone(frame, clone_args)? as u64)
+}
+
+const WNOHANG: u32 = 1;
+const WUNTRACED: u32 = 2;
+const WEXITED: u32 = 4;
+const WCONTINUED: u32 = 8;
+const WNOWAIT: u32 = 0x0100_0000;
+const WNOTHREAD: u32 = 0x2000_0000;
+const WALL: u32 = 0x4000_0000;
+const WCLONE: u32 = 0x8000_0000;
+const P_ALL: u32 = 0;
+const P_PID: u32 = 1;
+const P_PGID: u32 = 2;
+
+/// The `wait4` status word of `event`.
+fn wait_status(event: Event) -> u32 {
+    match event {
+        Event::Exited(status) => status.wait_status(),
+        Event::Stopped(signal) => (signal.0 << 8) | 0x7f,
+        Event::Continued => 0xffff,
+    }
+}
+
+pub fn wait4(pid: Pid, status: u64, options: u32, rusage: u64) -> Result {
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WALL | WCLONE) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let selector = match pid {
+        i32::MIN => return Err(Errno::ESRCH),
+        -1 => Selector::Any,
+        0 => Selector::Group(current().process().group().pgid),
+        pid if pid < 0 => Selector::Group(-pid),
+        pid => Selector::Pid(pid),
+    };
+    let options = WaitOptions {
+        exited: true,
+        stopped: options & WUNTRACED != 0,
+        continued: options & WCONTINUED != 0,
+        nohang: options & WNOHANG != 0,
+        nowait: false,
+    };
+    let Some(waited) = process::wait(selector, options)? else {
+        return Ok(0);
+    };
+    if status != 0 {
+        uaccess::write(status, &wait_status(waited.event))?;
+    }
+    if rusage != 0 {
+        uaccess::write(rusage, &Rusage::zeroed())?;
+    }
+    Ok(waited.pid as u64)
+}
+
+pub fn waitid(id_type: u32, id: Pid, info: u64, options: u32, rusage: u64) -> Result {
+    let known = WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | WNOTHREAD | WALL | WCLONE;
+    if options & !known != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let selector = match id_type {
+        P_ALL => Selector::Any,
+        P_PID if id > 0 => Selector::Pid(id),
+        P_PGID if id == 0 => Selector::Group(current().process().group().pgid),
+        P_PGID if id > 0 => Selector::Group(id),
+        _ => return Err(Errno::EINVAL),
+    };
+    let options = WaitOptions {
+        exited: options & WEXITED != 0,
+        stopped: options & WUNTRACED != 0,
+        continued: options & WCONTINUED != 0,
+        nohang: options & WNOHANG != 0,
+        nowait: options & WNOWAIT != 0,
+    };
+    let waited = process::wait(selector, options)?;
+    if info != 0 {
+        let siginfo = match waited {
+            None => Siginfo::zeroed(),
+            Some(waited) => {
+                let (code, status) = match waited.event {
+                    Event::Exited(ExitStatus::Exited(code)) => {
+                        (signal::CLD_EXITED, i32::from(code))
+                    }
+                    Event::Exited(ExitStatus::Killed { signal, core }) => (
+                        if core {
+                            signal::CLD_DUMPED
+                        } else {
+                            signal::CLD_KILLED
+                        },
+                        signal.0 as i32,
+                    ),
+                    Event::Stopped(signal) => (signal::CLD_STOPPED, signal.0 as i32),
+                    Event::Continued => (signal::CLD_CONTINUED, Signal::SIGCONT.0 as i32),
+                };
+                signal::info_child(Signal::SIGCHLD, code, waited.pid, waited.uid, status)
+            }
+        };
+        uaccess::write(info, &siginfo)?;
+    }
+    if rusage != 0 {
+        uaccess::write(rusage, &Rusage::zeroed())?;
+    }
+    Ok(0)
+}
+
+const RUSAGE_SELF: i32 = 0;
+const RUSAGE_CHILDREN: i32 = -1;
+const RUSAGE_THREAD: i32 = 1;
+
+/// No times or counts are kept yet, so every field is zero.
+pub fn getrusage(who: i32, usage: u64) -> Result {
+    if !matches!(who, RUSAGE_SELF | RUSAGE_CHILDREN | RUSAGE_THREAD) {
+        return Err(Errno::EINVAL);
+    }
+    uaccess::write(usage, &Rusage::zeroed())?;
+    Ok(0)
+}
+
+/// `USER_HZ`, the unit of `clock_t`.
+const USER_HZ: u64 = 100;
+
+/// `times`: the clock ticks since boot. CPU times are not kept, so the
+/// `struct tms` is all zero.
+pub fn times(buf: u64) -> Result {
+    if buf != 0 {
+        uaccess::write(buf, &[0u64; 4])?;
+    }
+    Ok(crate::time::now().as_nanos() / (1_000_000_000 / USER_HZ))
+}
+
+const REBOOT_MAGIC1: u32 = 0xfee1_dead;
+const REBOOT_MAGIC2: [u32; 4] = [672_274_793, 85_072_278, 369_367_448, 537_993_216];
+const REBOOT_CMD_RESTART: u32 = 0x0123_4567;
+const REBOOT_CMD_HALT: u32 = 0xcdef_0123;
+const REBOOT_CMD_CAD_ON: u32 = 0x89ab_cdef;
+const REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
+const REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
+const REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
+
+/// `reboot`, for the superuser: power off, halt or reset the machine.
+/// Ctrl-Alt-Del has no meaning on a serial console, so its setting is
+/// accepted and ignored.
+pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
+    if magic1 != REBOOT_MAGIC1 || !REBOOT_MAGIC2.contains(&magic2) {
+        return Err(Errno::EINVAL);
+    }
+    if current().process().cred().euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    match cmd {
+        REBOOT_CMD_CAD_ON | REBOOT_CMD_CAD_OFF => Ok(0),
+        REBOOT_CMD_POWER_OFF | REBOOT_CMD_HALT => power::power_off(),
+        REBOOT_CMD_RESTART | REBOOT_CMD_RESTART2 => power::reset(),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// `sync`: tmpfs and devfs hold everything in memory already.
+pub fn sync() -> Result {
+    Ok(0)
 }
 
 /// Reads a null-terminated array of string pointers.
@@ -143,11 +366,13 @@ fn process_or_self(pid: Pid) -> Result<Arc<Process>> {
     }
 }
 
-/// Only the caller can move itself until there are children to move.
+/// `setpgid`, with Linux's rules: the caller moves itself or a child in
+/// its session that leads no session, into a new group or one of its
+/// session.
 pub fn setpgid(pid: Pid, pgid: Pid) -> Result {
     let caller = current().process().clone();
     let target = process_or_self(pid)?;
-    if !Arc::ptr_eq(&target, &caller) {
+    if !Arc::ptr_eq(&target, &caller) && !caller.is_parent_of(&target) {
         return Err(Errno::ESRCH);
     }
     if pgid < 0 {
@@ -155,10 +380,11 @@ pub fn setpgid(pid: Pid, pgid: Pid) -> Result {
     }
     let pgid = if pgid == 0 { target.pid() } else { pgid };
     let group = target.group();
-    if group.sid == target.pid() {
+    let session = caller.group().sid;
+    if group.sid != session || group.sid == target.pid() {
         return Err(Errno::EPERM);
     }
-    if pgid != target.pid() && !process::group_exists(pgid, Some(group.sid)) {
+    if pgid != target.pid() && !process::group_exists(pgid, Some(session)) {
         return Err(Errno::EPERM);
     }
     target.set_group(Group { pgid, ..group });

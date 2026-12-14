@@ -11,7 +11,7 @@ use abi::{Errno, ProtFlags};
 
 pub use self::{
     fault::{Access, Fault},
-    object::{MemoryObject, SharedAnonymous},
+    object::{MemoryObject, SharedAnonymous, Trampoline},
 };
 use super::{
     frame,
@@ -89,6 +89,8 @@ pub enum VmaName {
     Anonymous,
     Heap,
     Stack,
+    /// The page of code the kernel maps into every process, `[vdso]`.
+    Vdso,
     Path(Arc<[u8]>),
 }
 
@@ -122,6 +124,8 @@ pub struct AddressSpace {
     vmas: BTreeMap<u64, Vma>,
     brk_start: u64,
     brk: u64,
+    /// Where a signal handler returns when its action names no restorer.
+    sigreturn: Option<VirtAddr>,
 }
 
 impl AddressSpace {
@@ -131,7 +135,30 @@ impl AddressSpace {
             vmas: BTreeMap::new(),
             brk_start: 0,
             brk: 0,
+            sigreturn: None,
         })
+    }
+
+    /// Maps `trampoline` read-only and executable, and makes its start the
+    /// return address of signal handlers whose action names no restorer.
+    pub fn map_sigreturn(&mut self, trampoline: Arc<Trampoline>) -> Result<VirtAddr, Errno> {
+        let start = self.map(
+            Placement::Anywhere,
+            PAGE_SIZE,
+            Protection::READ.union(Protection::EXEC),
+            Sharing::Private,
+            Backing::Object {
+                object: trampoline,
+                first_page: 0,
+            },
+            VmaName::Vdso,
+        )?;
+        self.sigreturn = Some(start);
+        Ok(start)
+    }
+
+    pub fn sigreturn(&self) -> Option<VirtAddr> {
+        self.sigreturn
     }
 
     /// The root table: what `CR3` or `TTBR0_EL1` holds while this address
@@ -346,6 +373,7 @@ impl AddressSpace {
         child.vmas = self.vmas.clone();
         child.brk_start = self.brk_start;
         child.brk = self.brk;
+        child.sigreturn = self.sigreturn;
         let (root, child_root) = (self.root, child.root);
         let mut result = Ok(());
         for vma in self.vmas.values() {

@@ -1,0 +1,824 @@
+//! Signals: generation, the pending sets, delivery on the way back to user
+//! mode, the default actions, job-control stops, and the waits a signal
+//! interrupts.
+//!
+//! A signal is generated into the pending set of a thread (`tkill`, faults)
+//! or of its process (`kill`). Generation acts on `SIGKILL`, `SIGCONT` and
+//! the stop signals at once, the way Linux does, and wakes one thread that
+//! does not block the signal. That thread takes it on its way back to user
+//! mode, in `deliver`: it ignores it, stops, ends the process, or builds
+//! the personality's signal frame for the handler.
+
+use alloc::{collections::VecDeque, sync::Arc};
+
+use abi::{Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack, Siginfo, Signal, Sysno};
+
+use super::{current, exit, Life, Notice, Pid, Process, SignalHandlers, Thread, NSIG, SS_DISABLE};
+use crate::{
+    arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
+    kprintln,
+    sched::{self, Task, WaitQueue},
+    time::Instant,
+};
+
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+
+/// `si_code` values.
+pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 0x80;
+pub const SI_QUEUE: i32 = -1;
+pub const SI_TKILL: i32 = -6;
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
+pub const SEGV_MAPERR: i32 = 1;
+pub const SEGV_ACCERR: i32 = 2;
+pub const BUS_ADRALN: i32 = 1;
+pub const BUS_ADRERR: i32 = 2;
+pub const ILL_ILLOPC: i32 = 1;
+pub const FPE_INTDIV: i32 = 1;
+pub const FPE_FLTINV: i32 = 7;
+pub const TRAP_BRKPT: i32 = 1;
+
+const SS_ONSTACK: i32 = 1;
+const SS_AUTODISARM: i32 = 1 << 31;
+
+/// Signal `signal`'s bit in a set.
+pub const fn bit(signal: Signal) -> u64 {
+    1 << (signal.0 - 1)
+}
+
+/// `SIGKILL` and `SIGSTOP` can be neither caught nor blocked.
+pub const UNBLOCKABLE: u64 = bit(Signal::SIGKILL) | bit(Signal::SIGSTOP);
+const STOP_SIGNALS: u64 =
+    bit(Signal::SIGSTOP) | bit(Signal::SIGTSTP) | bit(Signal::SIGTTIN) | bit(Signal::SIGTTOU);
+/// Signals a fault raises; they go before any other pending signal.
+const SYNCHRONOUS: u64 = bit(Signal::SIGSEGV)
+    | bit(Signal::SIGBUS)
+    | bit(Signal::SIGILL)
+    | bit(Signal::SIGTRAP)
+    | bit(Signal::SIGFPE)
+    | bit(Signal::SIGSYS);
+const CORE_DUMPING: u64 = SYNCHRONOUS
+    | bit(Signal::SIGQUIT)
+    | bit(Signal::SIGABRT)
+    | bit(Signal::SIGXCPU)
+    | bit(Signal::SIGXFSZ);
+const IGNORED_BY_DEFAULT: u64 =
+    bit(Signal::SIGCHLD) | bit(Signal::SIGCONT) | bit(Signal::SIGURG) | bit(Signal::SIGWINCH);
+/// Real-time signals queue each instance; the others collapse into one.
+const FIRST_REALTIME: u32 = 32;
+/// The most real-time signals one pending set queues.
+const QUEUE_LIMIT: usize = 1024;
+
+/// Whether `number` is a signal number.
+pub fn valid(number: u32) -> bool {
+    (1..=NSIG as u32).contains(&number)
+}
+
+/// How to restart a system call that a signal interrupted, as Linux's
+/// `-ERESTART*` codes say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    /// Restart unless a handler without `SA_RESTART` runs
+    /// (`ERESTARTSYS`): reads, writes, `wait4`, `futex`.
+    Sys,
+    /// Restart only when no handler runs (`ERESTARTNOHAND`): `poll`,
+    /// `rt_sigsuspend`, `pause`.
+    NoHandler,
+    /// Continue the sleep through `restart_syscall` when no handler runs
+    /// (`ERESTART_RESTARTBLOCK`): `nanosleep`.
+    Sleep(Instant),
+}
+
+/// The signals sent to a thread or a process that it has not taken yet.
+#[derive(Default)]
+pub struct Pending {
+    set: u64,
+    queue: VecDeque<Siginfo>,
+}
+
+impl Pending {
+    pub fn set(&self) -> u64 {
+        self.set
+    }
+
+    /// Queues `info`; a standard signal already pending absorbs it.
+    fn add(&mut self, info: Siginfo) -> Result<(), Errno> {
+        let signal = signal_of(&info);
+        if signal.0 < FIRST_REALTIME && self.set & bit(signal) != 0 {
+            return Ok(());
+        }
+        if self.queue.len() >= QUEUE_LIMIT {
+            return Err(Errno::EAGAIN);
+        }
+        self.queue.push_back(info);
+        self.set |= bit(signal);
+        Ok(())
+    }
+
+    /// Takes the lowest pending signal outside `blocked`, a fault first.
+    fn take(&mut self, blocked: u64) -> Option<Siginfo> {
+        let ready = self.set & !blocked;
+        if ready == 0 {
+            return None;
+        }
+        let pick = if ready & SYNCHRONOUS != 0 {
+            ready & SYNCHRONOUS
+        } else {
+            ready
+        };
+        let signal = Signal(pick.trailing_zeros() + 1);
+        let index = self
+            .queue
+            .iter()
+            .position(|info| signal_of(info) == signal)
+            .expect("a pending signal has its siginfo queued");
+        let info = self.queue.remove(index).expect("index in range");
+        if !self.queue.iter().any(|info| signal_of(info) == signal) {
+            self.set &= !bit(signal);
+        }
+        Some(info)
+    }
+
+    fn discard(&mut self, signals: u64) {
+        if self.set & signals != 0 {
+            self.set &= !signals;
+            self.queue
+                .retain(|info| bit(signal_of(info)) & signals == 0);
+        }
+    }
+}
+
+fn signal_of(info: &Siginfo) -> Signal {
+    Signal(info.si_signo as u32)
+}
+
+/// A `siginfo_t` with the header and nothing else.
+pub fn info(signal: Signal, code: i32) -> Siginfo {
+    let mut info = Siginfo::zeroed();
+    info.si_signo = signal.0 as i32;
+    info.si_code = code;
+    info
+}
+
+/// The `siginfo_t` of a signal a process sent: `kill`, `tgkill`.
+pub fn info_from(signal: Signal, code: i32, pid: Pid, uid: u32) -> Siginfo {
+    let mut info = info(signal, code);
+    info._sifields[0] = pid_uid(pid, uid);
+    info
+}
+
+/// The `siginfo_t` of a `SIGCHLD`: the child, and its status or signal.
+pub fn info_child(signal: Signal, code: i32, pid: Pid, uid: u32, status: i32) -> Siginfo {
+    let mut info = info_from(signal, code, pid, uid);
+    info._sifields[1] = status as u32 as u64;
+    info
+}
+
+/// The `siginfo_t` of a fault at `address`.
+pub fn info_fault(signal: Signal, code: i32, address: u64) -> Siginfo {
+    let mut info = info(signal, code);
+    info._sifields[0] = address;
+    info
+}
+
+/// `si_pid` and `si_uid`, which share the first word of the union.
+fn pid_uid(pid: Pid, uid: u32) -> u64 {
+    u64::from(pid as u32) | (u64::from(uid) << 32)
+}
+
+/// What taking a signal does.
+#[derive(Clone, Copy)]
+enum Action {
+    Ignore,
+    Terminate { core: bool },
+    Stop,
+    Handler(KernelSigaction),
+}
+
+fn action(handlers: &SignalHandlers, signal: Signal) -> Action {
+    let action = handlers.action(signal);
+    match action.sa_handler {
+        SIG_IGN => Action::Ignore,
+        SIG_DFL if IGNORED_BY_DEFAULT & bit(signal) != 0 => Action::Ignore,
+        SIG_DFL if STOP_SIGNALS & bit(signal) != 0 => Action::Stop,
+        SIG_DFL => Action::Terminate {
+            core: CORE_DUMPING & bit(signal) != 0,
+        },
+        _ => Action::Handler(action),
+    }
+}
+
+/// Whether `process` ignores `signal` outright: it is neither caught nor
+/// blocked, and its action does nothing.
+fn ignored(process: &Process, signal: Signal, blocked: u64) -> bool {
+    blocked & bit(signal) == 0
+        && matches!(action(&process.signal_handlers(), signal), Action::Ignore)
+}
+
+/// Whether the caller may signal `target`: root, or the same real or
+/// effective user as the target's real user. `SIGCONT` also reaches any
+/// process in the caller's session.
+pub fn may_signal(target: &Process, signal: Signal) -> bool {
+    let sender = current();
+    let cred = sender.process().cred();
+    let target_cred = target.cred();
+    cred.euid == 0
+        || cred.uid == target_cred.uid
+        || cred.euid == target_cred.uid
+        || (signal == Signal::SIGCONT && sender.process().group().sid == target.group().sid)
+}
+
+/// Sends `info` to `process` as a whole: `kill`.
+pub fn send_process(process: &Arc<Process>, info: Siginfo) -> Result<(), Errno> {
+    generate(process, None, info)
+}
+
+/// Sends `info` to one thread: `tgkill`, and faults.
+pub fn send_thread(task: &Arc<Task>, info: Siginfo) -> Result<(), Errno> {
+    let thread = task.user().expect("a signal goes to a user thread");
+    generate(thread.process(), Some(task), info)
+}
+
+/// Sends `info` to every process in group `pgid` that the caller may
+/// signal; `ESRCH` if there is none, `EPERM` if it may signal none.
+pub fn send_group(pgid: Pid, info: Siginfo, check: bool) -> Result<(), Errno> {
+    let signal = signal_of(&info);
+    let (mut found, mut sent, mut result) = (false, false, Ok(()));
+    super::for_each(|process| {
+        if process.group().pgid != pgid || matches!(process.life(), Life::Zombie(_)) {
+            return;
+        }
+        found = true;
+        if check && !may_signal(process, signal) {
+            return;
+        }
+        sent = true;
+        if let Err(err) = send_process(process, info) {
+            result = Err(err);
+        }
+    });
+    match (found, sent) {
+        (false, _) => Err(Errno::ESRCH),
+        (true, false) => Err(Errno::EPERM),
+        (true, true) => result,
+    }
+}
+
+/// `kill(-1, ...)`: every process but init and the caller.
+pub fn send_all(info: Siginfo) -> Result<(), Errno> {
+    let caller = current().process().pid();
+    let signal = signal_of(&info);
+    let mut sent = false;
+    super::for_each(|process| {
+        if process.pid() > 1
+            && process.pid() != caller
+            && !matches!(process.life(), Life::Zombie(_))
+            && may_signal(process, signal)
+        {
+            sent = true;
+            let _ = send_process(process, info);
+        }
+    });
+    if sent {
+        Ok(())
+    } else {
+        Err(Errno::ESRCH)
+    }
+}
+
+/// Raises a fault signal in the calling thread. A fault the thread blocks
+/// or ignores still ends it, as on Linux: the action goes back to the
+/// default and the signal is unblocked.
+pub fn force(info: Siginfo) {
+    let current = current();
+    let signal = signal_of(&info);
+    let handlers = current.process().signal_handlers();
+    let blocked = current
+        .thread()
+        .with_signals(|signals| signals.mask & bit(signal) != 0);
+    if blocked || handlers.action(signal).sa_handler == SIG_IGN {
+        handlers.set_action(signal, KernelSigaction::zeroed());
+        current
+            .thread()
+            .with_signals(|signals| signals.mask &= !bit(signal));
+    }
+    let _ = generate(current.process(), Some(current.task()), info);
+}
+
+/// Acts on a new signal and queues it. `thread` is the target thread of a
+/// thread-directed signal.
+fn generate(
+    process: &Arc<Process>,
+    thread: Option<&Arc<Task>>,
+    info: Siginfo,
+) -> Result<(), Errno> {
+    let signal = signal_of(&info);
+    let mut continued = false;
+    {
+        let mut state = process.state.lock();
+        if matches!(state.life, Life::Exiting(_) | Life::Zombie(_)) {
+            return Ok(());
+        }
+        if signal == Signal::SIGKILL {
+            state.life = Life::Exiting(super::ExitStatus::Killed {
+                signal,
+                core: false,
+            });
+            drop(state);
+            process.resumed.wake_all();
+            wake_all(process);
+            return Ok(());
+        }
+        if signal == Signal::SIGCONT {
+            if let Life::Stopped(_) = state.life {
+                state.life = Life::Running;
+                state.notice = Some(Notice::Continued);
+                continued = true;
+            }
+        }
+    }
+    if STOP_SIGNALS & bit(signal) != 0 {
+        discard(process, bit(Signal::SIGCONT));
+    } else if signal == Signal::SIGCONT {
+        discard(process, STOP_SIGNALS);
+        if continued {
+            process.resumed.wake_all();
+            notify_parent_of_stop(process, CLD_CONTINUED, Signal::SIGCONT);
+        }
+    }
+
+    let thread = thread.cloned();
+    let blocked = |task: &Task| {
+        task.user()
+            .expect("a process's tasks are user tasks")
+            .with_signals(|signals| signals.mask & bit(signal) != 0)
+    };
+    match thread {
+        Some(task) => {
+            let blocking = blocked(&task);
+            if ignored(process, signal, if blocking { bit(signal) } else { 0 }) {
+                return Ok(());
+            }
+            let user = task.user().expect("a process's tasks are user tasks");
+            user.with_signals(|signals| signals.pending.add(info))?;
+            if !blocking {
+                wake(&task);
+            }
+        }
+        None => {
+            let target =
+                process.with_threads(|threads| threads.iter().find(|task| !blocked(task)).cloned());
+            if ignored(
+                process,
+                signal,
+                if target.is_none() { bit(signal) } else { 0 },
+            ) {
+                return Ok(());
+            }
+            process.pending.lock().add(info)?;
+            if let Some(task) = target {
+                wake(&task);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Makes the thread of `task` look at its signals and interrupts its wait.
+fn wake(task: &Arc<Task>) {
+    task.user()
+        .expect("a process's tasks are user tasks")
+        .notify();
+    sched::wake(task);
+}
+
+fn wake_all(process: &Process) {
+    process.with_threads(|threads| threads.iter().for_each(wake));
+}
+
+/// Wakes every thread of `process` but the caller, which ends them or
+/// stops them on their way back to user mode.
+pub(super) fn wake_others(process: &Process, caller: &Arc<Task>) {
+    process.with_threads(|threads| {
+        threads
+            .iter()
+            .filter(|task| !Arc::ptr_eq(task, caller))
+            .for_each(wake);
+    });
+}
+
+/// Takes the calling thread's lowest pending signal outside `blocked`,
+/// its own before its process's.
+pub fn dequeue(blocked: u64) -> Option<Siginfo> {
+    let current = current();
+    let thread = current.thread();
+    thread
+        .with_signals(|signals| signals.pending.take(blocked))
+        .or_else(|| thread.process().pending.lock().take(blocked))
+}
+
+/// The signals pending for the calling thread or its process.
+pub fn pending_set() -> u64 {
+    let current = current();
+    let thread = current.thread();
+    let set = thread.with_signals(|signals| signals.pending.set())
+        | thread.process().pending.lock().set();
+    set
+}
+
+/// Drops pending `signals` from the process and each of its threads.
+pub fn discard(process: &Process, signals: u64) {
+    process.pending.lock().discard(signals);
+    process.with_threads(|threads| {
+        for task in threads {
+            if let Some(thread) = task.user() {
+                thread.with_signals(|state| state.pending.discard(signals));
+            }
+        }
+    });
+}
+
+/// Tells the parent that `child` stopped or continued: a `SIGCHLD` unless
+/// the parent asked for none with `SA_NOCLDSTOP`, and a wakeup for
+/// `wait4`.
+fn notify_parent_of_stop(child: &Process, code: i32, signal: Signal) {
+    let Some(parent) = child.parent() else {
+        return;
+    };
+    let action = parent.signal_handlers().action(Signal::SIGCHLD);
+    if action.sa_flags & SigactionFlags::SA_NOCLDSTOP.0 == 0 {
+        let uid = child.cred().uid;
+        let info = info_child(Signal::SIGCHLD, code, child.pid(), uid, signal.0 as i32);
+        let _ = send_process(&parent, info);
+    }
+    parent.child_events.wake_all();
+}
+
+/// Whether the calling thread has something that must interrupt a wait:
+/// a signal it does not block, a stop, or an exit.
+pub fn pending() -> bool {
+    let current = current();
+    let thread = current.thread();
+    if thread
+        .exit_requested
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        return true;
+    }
+    let process = thread.process();
+    if !matches!(process.life(), Life::Running) {
+        return true;
+    }
+    let (mask, own) = thread.with_signals(|signals| (signals.mask, signals.pending.set()));
+    let shared = process.pending.lock().set();
+    (own | shared) & !mask != 0
+}
+
+/// The error a wait returns when a signal interrupts it, recording how
+/// the call restarts.
+pub fn interrupted(restart: Restart) -> Errno {
+    current().thread().set_restart(restart);
+    Errno::EINTR
+}
+
+/// Waits on `queue` until `ready` returns a value or `deadline` passes
+/// (`Ok(None)`), or a signal interrupts the wait (`EINTR`, restarting as
+/// `restart` says).
+pub fn wait<T>(
+    queue: &WaitQueue,
+    deadline: Option<Instant>,
+    restart: Restart,
+    mut ready: impl FnMut() -> Option<T>,
+) -> Result<Option<T>, Errno> {
+    let outcome = queue.wait_until_deadline(deadline, || {
+        if let Some(value) = ready() {
+            return Some(Ok(value));
+        }
+        pending().then_some(Err(()))
+    });
+    match outcome {
+        None => Ok(None),
+        Some(Ok(value)) => Ok(Some(value)),
+        Some(Err(())) => Err(interrupted(restart)),
+    }
+}
+
+/// Sleeps until `deadline`, or until a signal interrupts the sleep.
+pub fn sleep(deadline: Instant, restart: Restart) -> Result<(), Errno> {
+    if sched::sleep_until_woken(Some(deadline), pending) {
+        Err(interrupted(restart))
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether `sp` is on the alternate signal stack `stack`.
+pub fn on_stack(stack: &SigaltStack, sp: u64) -> bool {
+    stack.ss_flags & SS_DISABLE == 0 && sp > stack.ss_sp && sp - stack.ss_sp <= stack.ss_size
+}
+
+/// The `ss_flags` the alternate stack setting reports at `sp`.
+pub fn stack_flags(stack: &SigaltStack, sp: u64) -> i32 {
+    if stack.ss_flags & SS_DISABLE != 0 {
+        SS_DISABLE
+    } else if on_stack(stack, sp) {
+        SS_ONSTACK | (stack.ss_flags & SS_AUTODISARM)
+    } else {
+        stack.ss_flags & SS_AUTODISARM
+    }
+}
+
+/// The work on the way back to user mode: ends or stops the thread when
+/// its process says so, takes pending signals and sets up a handler for
+/// the first one that has one, and restarts or fails the interrupted
+/// system call `restart` describes.
+pub(crate) fn deliver(frame: &mut TrapFrame, restart: Option<Restart>) {
+    // The exits run after `take_signals` has dropped every reference it
+    // held, since they do not return.
+    match take_signals(frame, restart) {
+        Outcome::Continue => {}
+        Outcome::ExitThread(status) => exit::exit_thread(status),
+        Outcome::ExitGroup(status) => exit::exit_group(status),
+    }
+}
+
+/// What the thread does after taking its signals.
+enum Outcome {
+    Continue,
+    ExitThread(super::ExitStatus),
+    ExitGroup(super::ExitStatus),
+}
+
+fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome {
+    let current = current();
+    let thread = current.thread();
+    let process = thread.process();
+    loop {
+        if thread
+            .exit_requested
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            return Outcome::ExitThread(super::ExitStatus::Exited(0));
+        }
+        match process.life() {
+            Life::Exiting(status) => return Outcome::ExitThread(status),
+            Life::Stopped(_) => {
+                wait_while_stopped(process);
+                continue;
+            }
+            Life::Running | Life::Zombie(_) => {}
+        }
+        let mask = thread.with_signals(|signals| signals.mask);
+        let taken = thread
+            .with_signals(|signals| signals.pending.take(mask))
+            .or_else(|| process.pending.lock().take(mask));
+        let Some(info) = taken else {
+            break;
+        };
+        let signal = signal_of(&info);
+        match action(&process.signal_handlers(), signal) {
+            Action::Ignore => {}
+            Action::Stop => {
+                if signal == Signal::SIGSTOP || !orphaned(process.group().pgid) {
+                    stop(process, current.task(), signal);
+                }
+            }
+            Action::Terminate { core } => {
+                if SYNCHRONOUS & bit(signal) != 0 {
+                    report_fault(frame, process, signal, &info);
+                }
+                return Outcome::ExitGroup(super::ExitStatus::Killed { signal, core });
+            }
+            Action::Handler(action) => {
+                finish_restart(frame, restart.take(), Some(action.sa_flags));
+                return match run_handler(frame, thread, process, info, action) {
+                    Ok(()) => Outcome::Continue,
+                    Err(()) => Outcome::ExitGroup(SEGV_KILL),
+                };
+            }
+        }
+    }
+    finish_restart(frame, restart.take(), None);
+    thread.with_signals(|signals| {
+        if let Some(saved) = signals.saved_mask.take() {
+            signals.mask = saved;
+        }
+    });
+    Outcome::Continue
+}
+
+/// How a process ends when it cannot take a signal it must take.
+const SEGV_KILL: super::ExitStatus = super::ExitStatus::Killed {
+    signal: Signal::SIGSEGV,
+    core: true,
+};
+
+/// Restarts the interrupted system call or leaves its `EINTR`, given the
+/// flags of the handler about to run, if any.
+fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Option<u64>) {
+    let Some(restart) = restart else {
+        return;
+    };
+    let restarts = match (restart, handler) {
+        (_, None) => true,
+        (Restart::Sys, Some(flags)) => flags & SigactionFlags::SA_RESTART.0 != 0,
+        (Restart::NoHandler | Restart::Sleep(_), Some(_)) => false,
+    };
+    if !restarts {
+        return;
+    }
+    match restart {
+        Restart::Sleep(deadline) => {
+            let personality = current().process().personality();
+            let number = personality
+                .syscall_number(Sysno::restart_syscall)
+                .expect("every personality has restart_syscall");
+            *current().thread().restart_deadline.lock() = Some(deadline);
+            frame.redirect_syscall(u64::from(number));
+        }
+        Restart::Sys | Restart::NoHandler => frame.restart_syscall(),
+    }
+}
+
+/// Builds the signal frame for `action` and enters the handler with the
+/// handler's mask, or kills the process with `SIGSEGV` when the frame
+/// does not fit.
+fn run_handler(
+    frame: &mut TrapFrame,
+    thread: &Thread,
+    process: &Arc<Process>,
+    info: Siginfo,
+    action: KernelSigaction,
+) -> Result<(), ()> {
+    let signal = signal_of(&info);
+    let flags = action.sa_flags;
+    let sp = frame.sp();
+    let (mask, altstack) = thread.with_signals(|signals| {
+        (
+            signals.saved_mask.take().unwrap_or(signals.mask),
+            signals.altstack,
+        )
+    });
+    let use_altstack = flags & SigactionFlags::SA_ONSTACK.0 != 0
+        && altstack.ss_flags & SS_DISABLE == 0
+        && !on_stack(&altstack, sp);
+    let delivery = SignalDelivery {
+        info,
+        action,
+        mask,
+        altstack: SigaltStack {
+            ss_flags: stack_flags(&altstack, sp),
+            ..altstack
+        },
+        stack_top: use_altstack.then(|| altstack.ss_sp + altstack.ss_size),
+    };
+    let mm = thread.mm();
+    if mm
+        .with(|space| CurrentArch::push_signal_frame(frame, space, &delivery))
+        .is_err()
+    {
+        kprintln!(
+            "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: no room for a signal frame",
+            process.pid(),
+            frame.pc()
+        );
+        return Err(());
+    }
+    thread.with_signals(|signals| {
+        let mut blocked = mask | action.sa_mask;
+        if flags & SigactionFlags::SA_NODEFER.0 == 0 {
+            blocked |= bit(signal);
+        }
+        signals.mask = blocked & !UNBLOCKABLE;
+        if use_altstack && altstack.ss_flags & SS_AUTODISARM != 0 {
+            signals.altstack = super::NO_ALTSTACK;
+        }
+    });
+    if flags & SigactionFlags::SA_RESETHAND.0 != 0 {
+        process
+            .signal_handlers()
+            .set_action(signal, KernelSigaction::zeroed());
+    }
+    // More pending signals stack their frames on this one before the
+    // handler runs, as on Linux.
+    thread.notify();
+    Ok(())
+}
+
+/// `rt_sigreturn`: restores the registers, mask and alternate stack the
+/// signal frame at the user stack pointer saved, and returns the restored
+/// return register. A frame that cannot be read ends the process with
+/// `SIGSEGV`.
+pub fn sigreturn(frame: &mut TrapFrame) -> u64 {
+    match restore_frame(frame) {
+        Ok(value) => value,
+        Err(()) => exit::exit_group(SEGV_KILL),
+    }
+}
+
+fn restore_frame(frame: &mut TrapFrame) -> Result<u64, ()> {
+    let current = current();
+    let thread = current.thread();
+    let restored = thread
+        .mm()
+        .with(|space| CurrentArch::pop_signal_frame(frame, space));
+    let Ok(saved) = restored else {
+        kprintln!(
+            "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: bad signal frame",
+            current.process().pid(),
+            frame.pc()
+        );
+        return Err(());
+    };
+    let sp = frame.sp();
+    thread.with_signals(|signals| {
+        signals.mask = saved.mask & !UNBLOCKABLE;
+        if !on_stack(&signals.altstack, sp) {
+            signals.altstack = valid_altstack(saved.altstack).unwrap_or(signals.altstack);
+        }
+    });
+    thread.notify();
+    Ok(frame.return_value())
+}
+
+/// The setting `sigaltstack` stores for `stack`, or `None` if it would
+/// refuse it.
+pub fn valid_altstack(stack: SigaltStack) -> Option<SigaltStack> {
+    let mode = stack.ss_flags & !SS_AUTODISARM;
+    if mode == SS_DISABLE {
+        Some(super::NO_ALTSTACK)
+    } else if mode == 0 || mode == SS_ONSTACK {
+        Some(SigaltStack {
+            ss_flags: stack.ss_flags & SS_AUTODISARM,
+            ..stack
+        })
+    } else {
+        None
+    }
+}
+
+/// Stops the process with `signal` and sleeps until it continues.
+fn stop(process: &Arc<Process>, caller: &Arc<Task>, signal: Signal) {
+    {
+        let mut state = process.state.lock();
+        if state.life != Life::Running {
+            return;
+        }
+        state.life = Life::Stopped(signal);
+        state.notice = Some(Notice::Stopped(signal));
+    }
+    wake_others(process, caller);
+    notify_parent_of_stop(process, CLD_STOPPED, signal);
+    wait_while_stopped(process);
+}
+
+fn wait_while_stopped(process: &Process) {
+    process
+        .resumed
+        .wait_until(|| (!matches!(process.life(), Life::Stopped(_))).then_some(()));
+}
+
+/// Whether process group `pgid` is orphaned: no member has a parent in
+/// another group of the same session, so no shell will continue it. The
+/// terminal stop signals do nothing to such a group.
+pub fn orphaned(pgid: Pid) -> bool {
+    let mut orphaned = true;
+    super::for_each(|process| {
+        let group = process.group();
+        if group.pgid != pgid || matches!(process.life(), Life::Zombie(_)) {
+            return;
+        }
+        if let Some(parent) = process.parent() {
+            let parent_group = parent.group();
+            if parent_group.pgid != pgid && parent_group.sid == group.sid {
+                orphaned = false;
+            }
+        }
+    });
+    orphaned
+}
+
+/// The console line Linux would log for a fault that kills.
+fn report_fault(frame: &TrapFrame, process: &Process, signal: Signal, info: &Siginfo) {
+    let name = Signal::ALL
+        .iter()
+        .find(|&&(_, value)| value == signal)
+        .map_or("?", |&(name, _)| name);
+    let pid = process.pid();
+    match signal {
+        Signal::SIGSEGV | Signal::SIGBUS => kprintln!(
+            "Epitaph process killed pid={pid} signal={name} ip={:#x} addr={:#x}",
+            frame.pc(),
+            info._sifields[0]
+        ),
+        _ => kprintln!(
+            "Epitaph process killed pid={pid} signal={name} ip={:#x}",
+            frame.pc()
+        ),
+    }
+}

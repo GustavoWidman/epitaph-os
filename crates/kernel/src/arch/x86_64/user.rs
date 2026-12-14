@@ -8,7 +8,12 @@ use super::{
     gdt::{KERNEL_CODE_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR},
     X86_64,
 };
-use crate::{arch::contract::user, mm::USER_END};
+use abi::Errno;
+
+use crate::{
+    arch::{contract::user, SignalDelivery, SignalReturn},
+    mm::{user::AddressSpace, USER_END},
+};
 
 const IA32_EFER: u32 = 0xc000_0080;
 const IA32_STAR: u32 = 0xc000_0081;
@@ -18,12 +23,12 @@ const IA32_FS_BASE: u32 = 0xc000_0100;
 const EFER_SCE: u64 = 1 << 0;
 
 const RFLAGS_RESERVED: u64 = 1 << 1;
-const RFLAGS_TF: u64 = 1 << 8;
+pub(super) const RFLAGS_TF: u64 = 1 << 8;
 const RFLAGS_IF: u64 = 1 << 9;
-const RFLAGS_DF: u64 = 1 << 10;
+pub(super) const RFLAGS_DF: u64 = 1 << 10;
 const RFLAGS_IOPL: u64 = 3 << 12;
 const RFLAGS_NT: u64 = 1 << 14;
-const RFLAGS_RF: u64 = 1 << 16;
+pub(super) const RFLAGS_RF: u64 = 1 << 16;
 const RFLAGS_AC: u64 = 1 << 18;
 
 const CR0_MP: u64 = 1 << 1;
@@ -80,13 +85,16 @@ impl TrapFrame {
     }
 
     /// Whether `sysret` restores this frame exactly: it can only return
-    /// to a user address with the selectors `syscall` came in with, and
-    /// it drops RF.
+    /// to a user address with the selectors `syscall` came in with, it
+    /// drops RF, and it loads `rip` from `rcx` and `rflags` from `r11`,
+    /// so those must already match, as after any plain system call.
     fn sysret_restores(&self) -> bool {
         self.rip < USER_END
             && self.cs == u64::from(USER_CODE_SELECTOR)
             && self.ss == u64::from(USER_DATA_SELECTOR)
             && self.rflags & (RFLAGS_TF | RFLAGS_RF) == 0
+            && self.rcx == self.rip
+            && self.r11 == self.rflags
     }
 }
 
@@ -122,6 +130,25 @@ impl user::TrapFrame for TrapFrame {
     fn set_return(&mut self, value: u64) {
         self.rax = value;
     }
+
+    fn return_value(&self) -> u64 {
+        self.rax
+    }
+
+    fn set_sp(&mut self, sp: u64) {
+        self.rsp = sp;
+    }
+
+    /// `syscall` is two bytes long.
+    fn restart_syscall(&mut self) {
+        self.rax = self.orig_rax;
+        self.rip -= 2;
+    }
+
+    fn redirect_syscall(&mut self, number: u64) {
+        self.rax = number;
+        self.rip -= 2;
+    }
 }
 
 /// The FXSAVE image of the x87, MMX and SSE registers, and `FS_BASE`.
@@ -129,8 +156,8 @@ impl user::TrapFrame for TrapFrame {
 /// the vector state there is.
 #[repr(C, align(16))]
 pub struct UserContext {
-    fxsave: [u8; 512],
-    tls: u64,
+    pub(super) fxsave: [u8; 512],
+    pub(super) tls: u64,
 }
 
 impl user::User for X86_64 {
@@ -164,6 +191,25 @@ impl user::User for X86_64 {
 
     fn set_tls(value: u64) {
         write_msr(IA32_FS_BASE, value);
+    }
+
+    fn set_context_tls(context: &mut UserContext, tls: u64) {
+        context.tls = tls;
+    }
+
+    fn push_signal_frame(
+        frame: &mut TrapFrame,
+        space: &mut AddressSpace,
+        delivery: &SignalDelivery,
+    ) -> Result<(), Errno> {
+        super::signal::push(frame, space, delivery)
+    }
+
+    fn pop_signal_frame(
+        frame: &mut TrapFrame,
+        space: &mut AddressSpace,
+    ) -> Result<SignalReturn, Errno> {
+        super::signal::pop(frame, space)
     }
 
     unsafe fn enter_user(frame: *const TrapFrame) -> ! {

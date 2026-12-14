@@ -18,7 +18,7 @@ use vfs::Caller;
 use crate::{
     arch::{TrapFrame, UserFrame},
     kprintln,
-    process::current,
+    process::{current, Restart},
 };
 
 pub(crate) type Result<T = u64> = core::result::Result<T, Errno>;
@@ -26,12 +26,17 @@ pub(crate) type Result<T = u64> = core::result::Result<T, Errno>;
 /// The longest string `execve` takes, `MAX_ARG_STRLEN`.
 const ARG_MAX: usize = 32 * 4096;
 
-pub(crate) fn dispatch(frame: &mut TrapFrame) {
+/// Runs the system call `frame` holds and sets its return value. A call a
+/// signal interrupted returns how it restarts, which signal delivery acts
+/// on.
+pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
     let personality = current().process().personality();
     let result = personality
         .decode_syscall(frame.syscall_number(), frame.syscall_args())
         .and_then(|call| handle(personality, frame, call));
     frame.set_return(syscall_return(result));
+    let restart = current().thread().take_restart();
+    restart.filter(|_| result == Err(Errno::EINTR))
 }
 
 fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Result {
@@ -84,8 +89,17 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::set_tid_address => process::set_tid_address(a0),
         Sysno::set_robust_list => process::set_robust_list(a0, a1),
         Sysno::arch_prctl => process::arch_prctl(a0 as u32, a1),
-        Sysno::exit | Sysno::exit_group => process::exit(a0 as i32),
+        Sysno::exit => process::exit(a0 as i32),
+        Sysno::exit_group => process::exit_group(a0 as i32),
+        Sysno::clone => process::clone(frame, a0, a1, a2, a3, a4),
+        Sysno::clone3 => process::clone3(frame, a0, a1),
         Sysno::execve => process::execve(frame, a0, a1, a2),
+        Sysno::wait4 => process::wait4(a0 as i32, a1, a2 as u32, a3),
+        Sysno::waitid => process::waitid(a0 as u32, a1 as i32, a2, a3 as u32, a4),
+        Sysno::getrusage => process::getrusage(a0 as i32, a1),
+        Sysno::times => process::times(a0),
+        Sysno::reboot => process::reboot(a0 as u32, a1 as u32, a2 as u32),
+        Sysno::sync => process::sync(),
         Sysno::setpgid => process::setpgid(a0 as i32, a1 as i32),
         Sysno::getpgid => process::getpgid(a0 as i32),
         Sysno::getsid => process::getsid(a0 as i32),
@@ -95,13 +109,24 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::sched_yield => process::sched_yield(),
         Sysno::rt_sigaction => signal::rt_sigaction(a0 as u32, a1, a2, a3),
         Sysno::rt_sigprocmask => signal::rt_sigprocmask(a0 as u32, a1, a2, a3),
-        Sysno::sigaltstack => signal::sigaltstack(personality, a0, a1),
+        Sysno::rt_sigpending => signal::rt_sigpending(a0, a1),
+        Sysno::rt_sigsuspend => signal::rt_sigsuspend(a0, a1),
+        Sysno::rt_sigtimedwait => signal::rt_sigtimedwait(a0, a1, a2, a3),
+        Sysno::rt_sigreturn => signal::rt_sigreturn(frame),
+        Sysno::pause => signal::pause(),
+        Sysno::sigaltstack => signal::sigaltstack(personality, frame, a0, a1),
+        Sysno::kill => signal::kill(a0 as i32, a1 as u32),
+        Sysno::tkill => signal::tkill(a0 as i32, a1 as u32),
+        Sysno::tgkill => signal::tgkill(a0 as i32, a1 as i32, a2 as u32),
+        Sysno::rt_sigqueueinfo => signal::rt_sigqueueinfo(a0 as i32, a1 as u32, a2),
+        Sysno::rt_tgsigqueueinfo => signal::rt_tgsigqueueinfo(a0 as i32, a1 as i32, a2 as u32, a3),
         Sysno::clock_gettime => time::clock_gettime(a0 as i32, a1),
         Sysno::gettimeofday => time::gettimeofday(a0, a1),
-        Sysno::nanosleep => time::nanosleep(a0),
-        Sysno::clock_nanosleep => time::clock_nanosleep(a0 as i32, a1 as u32, a2),
+        Sysno::nanosleep => time::nanosleep(a0, a1),
+        Sysno::clock_nanosleep => time::clock_nanosleep(a0 as i32, a1 as u32, a2, a3),
+        Sysno::restart_syscall => time::restart_syscall(),
         Sysno::poll => poll::poll(a0, a1, a2 as i32),
-        Sysno::ppoll => poll::ppoll(a0, a1, a2),
+        Sysno::ppoll => poll::ppoll(a0, a1, a2, a3, a4),
         sysno => unimplemented(sysno),
     }
 }

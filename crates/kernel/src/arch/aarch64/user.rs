@@ -1,9 +1,13 @@
 use core::arch::asm;
 
-use abi::Signal;
+use abi::{Errno, Signal};
 
 use super::Aarch64;
-use crate::{arch::contract::user, mm::user::Access};
+use crate::{
+    arch::{contract::user, SignalDelivery, SignalReturn},
+    mm::user::{Access, AddressSpace},
+    process::signal,
+};
 
 const EC_SVC64: u64 = 0x15;
 const EC_INSTRUCTION_ABORT_LOWER: u64 = 0x20;
@@ -87,16 +91,36 @@ impl user::TrapFrame for TrapFrame {
     fn set_return(&mut self, value: u64) {
         self.x[0] = value;
     }
+
+    fn return_value(&self) -> u64 {
+        self.x[0]
+    }
+
+    fn set_sp(&mut self, sp: u64) {
+        self.sp = sp;
+    }
+
+    /// `svc` is four bytes long; the number stays in `x8`.
+    fn restart_syscall(&mut self) {
+        self.x[0] = self.orig_x0;
+        self.pc -= 4;
+    }
+
+    fn redirect_syscall(&mut self, number: u64) {
+        self.x[0] = self.orig_x0;
+        self.x[8] = number;
+        self.pc -= 4;
+    }
 }
 
 /// The FP/SIMD registers and `TPIDR_EL0`. The layout is the one
 /// `aarch64_fpsimd_save` writes.
 #[repr(C, align(16))]
 pub struct UserContext {
-    v: [u128; 32],
-    fpsr: u64,
-    fpcr: u64,
-    tls: u64,
+    pub(super) v: [u128; 32],
+    pub(super) fpsr: u64,
+    pub(super) fpcr: u64,
+    pub(super) tls: u64,
 }
 
 impl user::User for Aarch64 {
@@ -138,6 +162,25 @@ impl user::User for Aarch64 {
         unsafe {
             asm!("msr tpidr_el0, {}", in(reg) value, options(nomem, nostack, preserves_flags))
         };
+    }
+
+    fn set_context_tls(context: &mut UserContext, tls: u64) {
+        context.tls = tls;
+    }
+
+    fn push_signal_frame(
+        frame: &mut TrapFrame,
+        space: &mut AddressSpace,
+        delivery: &SignalDelivery,
+    ) -> Result<(), Errno> {
+        super::signal::push(frame, space, delivery)
+    }
+
+    fn pop_signal_frame(
+        frame: &mut TrapFrame,
+        space: &mut AddressSpace,
+    ) -> Result<SignalReturn, Errno> {
+        super::signal::pop(frame, space)
     }
 
     unsafe fn enter_user(frame: *const TrapFrame) -> ! {
@@ -197,13 +240,15 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
             crate::trap::user_page_fault(frame, far, access)
         }
         EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER | EC_PC_ALIGNMENT | EC_SP_ALIGNMENT => {
-            crate::trap::user_exception(frame, Signal::SIGBUS, Some(far))
+            crate::trap::user_exception(frame, Signal::SIGBUS, signal::BUS_ADRALN, far)
         }
-        EC_FP_EXCEPTION => crate::trap::user_exception(frame, Signal::SIGFPE, None),
+        EC_FP_EXCEPTION => {
+            crate::trap::user_exception(frame, Signal::SIGFPE, signal::FPE_FLTINV, frame.pc)
+        }
         EC_BREAKPOINT_LOWER | EC_SOFTWARE_STEP_LOWER | EC_WATCHPOINT_LOWER | EC_BRK => {
-            crate::trap::user_exception(frame, Signal::SIGTRAP, None)
+            crate::trap::user_exception(frame, Signal::SIGTRAP, signal::TRAP_BRKPT, frame.pc)
         }
-        _ => crate::trap::user_exception(frame, Signal::SIGILL, None),
+        _ => crate::trap::user_exception(frame, Signal::SIGILL, signal::ILL_ILLOPC, frame.pc),
     }
 }
 

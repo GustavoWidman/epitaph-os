@@ -67,7 +67,7 @@ pub(crate) fn write_raw(bytes: &[u8]) {
 /// Blocks until the console tty has input, then reads up to
 /// `buffer.len()` bytes of it and returns how many.
 pub fn read(buffer: &mut [u8]) -> usize {
-    crate::dev::console::read(buffer, false).unwrap_or(0)
+    crate::dev::console::read(buffer)
 }
 
 /// The receive interrupt.

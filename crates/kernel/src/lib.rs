@@ -11,6 +11,7 @@ pub mod dev;
 pub mod exception;
 pub mod exec;
 pub mod fs;
+pub mod futex;
 pub mod initrd;
 pub mod mm;
 pub mod percpu;

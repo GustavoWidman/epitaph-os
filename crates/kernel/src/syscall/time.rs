@@ -6,7 +6,10 @@ use abi::{Errno, Timespec, Timeval};
 
 use super::Result;
 use crate::{
-    sched,
+    process::{
+        current,
+        signal::{self, Restart},
+    },
     time::{self, Instant},
     uaccess,
 };
@@ -84,22 +87,46 @@ pub fn gettimeofday(tv: u64, tz: u64) -> Result {
     Ok(0)
 }
 
-pub fn nanosleep(request: u64) -> Result {
+pub fn nanosleep(request: u64, remaining: u64) -> Result {
     let duration = read_duration(request)?;
-    sched::sleep_until(time::now() + duration);
+    sleep(time::now() + duration, remaining)
+}
+
+pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Result {
+    let clock = Clock::from_id(id)?;
+    let request = read_duration(request)?;
+    if flags & TIMER_ABSTIME == 0 {
+        return sleep(time::now() + request, remaining);
+    }
+    // An absolute sleep restarts as it was, with the same end.
+    let deadline = time::now() + request.saturating_sub(clock.now());
+    signal::sleep(deadline, Restart::NoHandler)?;
     Ok(0)
 }
 
-pub fn clock_nanosleep(id: i32, flags: u32, request: u64) -> Result {
-    let clock = Clock::from_id(id)?;
-    let request = read_duration(request)?;
-    let deadline = if flags & TIMER_ABSTIME != 0 {
-        let remaining = request.saturating_sub(clock.now());
-        time::now() + remaining
-    } else {
-        time::now() + request
+/// A relative sleep until `deadline`. A signal with a handler ends it with
+/// `EINTR` and the time left in `remaining`; one without, such as a stop
+/// and continue, resumes it through `restart_syscall` with the same end.
+fn sleep(deadline: Instant, remaining: u64) -> Result {
+    match signal::sleep(deadline, Restart::Sleep(deadline)) {
+        Ok(()) => Ok(0),
+        Err(errno) => {
+            if remaining != 0 {
+                let left = deadline.saturating_duration_since(time::now());
+                uaccess::write(remaining, &timespec(left))?;
+            }
+            Err(errno)
+        }
+    }
+}
+
+/// `restart_syscall`: resumes the sleep a signal without a handler
+/// interrupted. With nothing to resume it fails with `EINTR`, as on Linux.
+pub fn restart_syscall() -> Result {
+    let Some(deadline) = current().thread().take_restart_deadline() else {
+        return Err(Errno::EINTR);
     };
-    sched::sleep_until(deadline);
+    signal::sleep(deadline, Restart::Sleep(deadline))?;
     Ok(0)
 }
 
