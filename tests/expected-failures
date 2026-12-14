@@ -5,6 +5,7 @@
 # and cannot power the machine off.
 epitaph * boot::user
 epitaph * user::background_wait
+epitaph * user::bench
 epitaph * user::cwd
 epitaph * user::exit_status
 epitaph * user::fork_leak
