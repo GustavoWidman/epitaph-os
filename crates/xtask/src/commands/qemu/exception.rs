@@ -103,6 +103,7 @@ fn test_qemu_gdbstub_exception(
         case.target,
         firmware_vars,
         runtime_image,
+        None,
         DEFAULT_MEMORY,
         case.cpus,
     )?;

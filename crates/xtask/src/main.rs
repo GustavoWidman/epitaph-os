@@ -1,9 +1,11 @@
 mod commands;
+mod disk;
 mod elf;
 mod gdbstub;
 mod gen_abi;
 mod image;
 mod initramfs;
+mod linux_modules;
 mod nix_store;
 mod platform;
 mod test;

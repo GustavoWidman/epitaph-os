@@ -18,8 +18,6 @@ pub(crate) struct Store {
 }
 
 /// Fetches the programs of `target` and their closure into the local store.
-/// Nothing is built: `--max-jobs 0` makes a path missing from the binary
-/// cache an error.
 pub(crate) fn fetch(target: Target) -> Result<Store, String> {
     let name = target.nix_programs_env();
     let programs: Vec<String> = env::var(name)
@@ -30,11 +28,9 @@ pub(crate) fn fetch(target: Target) -> Result<Store, String> {
     if programs.is_empty() {
         return Err(format!("${name} names no store paths"));
     }
-    run_command(
-        Command::new("nix")
-            .args(["build", "--max-jobs", "0", "--no-link"])
-            .args(&programs),
-        &format!("fetch the nix image programs for {}", target.as_str()),
+    realize(
+        &programs,
+        &format!("the nix image programs for {}", target.as_str()),
     )?;
     let output = Command::new("nix")
         .args(["path-info", "--recursive"])
@@ -57,4 +53,16 @@ pub(crate) fn fetch(target: Target) -> Result<Store, String> {
         programs: programs.into_iter().map(PathBuf::from).collect(),
         closure,
     })
+}
+
+/// Fetches `paths` into the local store, naming them `what` in an error.
+/// Nothing is built: `--max-jobs 0` makes a path missing from the binary
+/// cache an error.
+pub(crate) fn realize(paths: &[String], what: &str) -> Result<(), String> {
+    run_command(
+        Command::new("nix")
+            .args(["build", "--max-jobs", "0", "--no-link"])
+            .args(paths),
+        &format!("fetch {what}"),
+    )
 }

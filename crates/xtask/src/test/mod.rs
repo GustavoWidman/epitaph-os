@@ -77,10 +77,9 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         KernelChoice::Both => vec![Kernel::Linux, Kernel::Epitaph],
     };
     let scripts = catalog::scripts()?;
-    let user_tests = catalog::user_tests()?;
-    let nix_tests = catalog::nix_tests()?;
+    let suites = catalog::Suites::load()?;
     let expected_failures = ExpectedFailures::load()?;
-    let mut all = catalog::boots(&targets, &kernels, &scripts, &user_tests, &nix_tests);
+    let mut all = catalog::boots(&targets, &kernels, &scripts, &suites);
     all.retain(|boot| options.cpus.is_none_or(|cpus| boot.cpus == cpus));
     let boots = select(all, &options.filters);
     if boots.is_empty() {
@@ -107,7 +106,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         return Ok(());
     }
 
-    build::build(&boots, &user_tests, &nix_tests, options.release)?;
+    build::build(&boots, &suites, options.release)?;
     let root = workspace_root()
         .canonicalize()
         .map_err(|err| format!("failed to resolve the workspace root: {err}"))?;

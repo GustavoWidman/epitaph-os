@@ -1,0 +1,525 @@
+//! The data disk of the disk boot: a GPT whose one partition holds an ext4
+//! filesystem with what the nix image's initramfs holds (busybox, the test
+//! runner as `/init`, the tests under `/tests` and the nix store) and the
+//! fixtures under `/fixtures` that the tests read.
+//!
+//! `/etc/fixtures` records what the tests check: `md5` the fixtures' hashes,
+//! one `hash path` a line; `stat` the fields `mke2fs` gave some of them, one
+//! path a line, as `path inode mode-in-hex uid gid size links blocks
+//! mtime-seconds mtime-nanoseconds`, the nanoseconds in nine digits; and
+//! `disk` the bytes of the disk and of its partition. MD5 is the fastest
+//! hash busybox has, about a second for the 100 MiB fixture under TCG.
+//!
+//! `mke2fs -d` copies the staged files and their modes; `debugfs` then sets
+//! what an unprivileged host cannot stage or `mke2fs` does not keep (an
+//! owner, an mtime with nanoseconds, `user.*` extended attributes) and
+//! `e2fsck -D` indexes the large directory.
+
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use regex::Regex;
+
+use crate::image::write_gpt;
+use crate::initramfs::write_test_root;
+use crate::nix_store::Store;
+use crate::platform::Target;
+use crate::utils::{build_dir, path_as_str, run_command};
+
+const MIB: u64 = 1024 * 1024;
+/// Where the partition starts, and the room after it for the backup GPT.
+const GPT_BYTES: u64 = MIB;
+const BLOCK_SIZE: u64 = 4096;
+const FEATURES: &str = "metadata_csum,64bit,extents,huge_file,dir_index,inline_data";
+/// The inode flag of a file that keeps its data in the inode.
+const INLINE_DATA: u32 = 0x1000_0000;
+
+/// The words of `/fixtures/random`: the `index`th little-endian `u64` of the
+/// file is `splitmix64(RANDOM_SEED + index)`. `userspace/tests/disk` computes
+/// the same words.
+const RANDOM_SEED: u64 = 0x6570_6974_6170_6800;
+const RANDOM_BYTES: u64 = 100 * MIB;
+
+/// `/fixtures/sparse`: holes, with islands of one repeated byte at
+/// `(offset, length, byte)`.
+const SPARSE_BYTES: u64 = 8 * MIB;
+const ISLANDS: [(u64, u64, u8); 3] = [
+    (0, 4096, b'H'),
+    (3 * MIB + 100, 10_000, b'M'),
+    (SPARSE_BYTES - 4096, 4096, b'T'),
+];
+
+/// Files in `/fixtures/dir`, each named `entry-<n>` and holding its name.
+const DIR_ENTRIES: u32 = 10_000;
+/// Links in the chain `/fixtures/links/hop-<n>`.
+const HOPS: usize = 10;
+
+/// `/fixtures/stat/known` and what `debugfs` sets on it.
+const KNOWN_MODE: u32 = 0o640;
+const KNOWN_UID: u32 = 1234;
+const KNOWN_GID: u32 = 5678;
+const KNOWN_MTIME: Duration = Duration::new(1_700_000_000, 123_456_789);
+
+/// The fixtures `/etc/fixtures/md5` holds the hash of.
+const HASHED: [&str; 7] = [
+    "fixtures/random",
+    "fixtures/sparse",
+    "fixtures/files/empty",
+    "fixtures/files/small",
+    "fixtures/files/inline",
+    "fixtures/files/block",
+    "fixtures/stat/known",
+];
+
+/// The fixtures `/etc/fixtures/stat` holds the fields of.
+const STATTED: [&str; 7] = [
+    "fixtures",
+    "fixtures/dir",
+    "fixtures/random",
+    "fixtures/sparse",
+    "fixtures/links/slow",
+    "fixtures/xattr/file",
+    "fixtures/stat/known",
+];
+
+pub(crate) fn disk_image_path(target: Target) -> PathBuf {
+    build_dir(target).join("disk.img")
+}
+
+/// Builds the disk of `target`: `runner` is its `/init`, each `(name, file)`
+/// of `tests` is at `/tests/<name>`, and `store` is under `/nix/store`.
+pub(crate) fn build_disk(
+    target: Target,
+    runner: &Path,
+    tests: &[(String, PathBuf)],
+    store: &Store,
+) -> Result<PathBuf, String> {
+    let image = disk_image_path(target);
+    let root = build_dir(target).join("disk-root");
+    remove_tree(&root)?;
+    write_test_root(target, "disk", runner, tests, Some(store), &root)?;
+    write_fixtures(&root)?;
+
+    let (files, bytes) = measure(&root)?;
+    let fs_bytes = (bytes + bytes / 4 + 64 * MIB).next_multiple_of(MIB);
+    let disk_bytes = GPT_BYTES + fs_bytes + GPT_BYTES;
+    let records = root.join("etc").join("fixtures");
+    fs::create_dir(&records)
+        .map_err(|err| format!("failed to create {}: {err}", records.display()))?;
+    write_file(
+        &records.join("disk"),
+        format!("{disk_bytes} {fs_bytes}\n").as_bytes(),
+    )?;
+    write_file(&records.join("md5"), &hashes(&root)?)?;
+
+    let _ = fs::remove_file(&image);
+    File::create(&image)
+        .and_then(|file| file.set_len(disk_bytes))
+        .map_err(|err| format!("failed to create {}: {err}", image.display()))?;
+    write_gpt(
+        &image,
+        "Epitaph root",
+        gpt::partition_types::LINUX_FS,
+        GPT_BYTES,
+        GPT_BYTES + fs_bytes,
+    )?;
+    let fs = format!("{}?offset={GPT_BYTES}", path_as_str(&image)?);
+    run_command(
+        Command::new("mke2fs")
+            .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
+            .args(["-O", FEATURES])
+            .args(["-N", &(files + files / 4 + 1024).to_string()])
+            .args(["-E", &format!("offset={GPT_BYTES},root_owner=0:0")])
+            .arg("-d")
+            .arg(&root)
+            .arg(&image)
+            .arg(format!("{}k", fs_bytes / 1024)),
+        &format!("make the ext4 filesystem of {}", image.display()),
+    )?;
+    remove_tree(&root)?;
+
+    debugfs(&fs, true, &edits())?;
+    e2fsck(&fs, "-fyD", &[0, 1])?;
+    let stats = STATTED
+        .iter()
+        .map(|path| stat(&fs, &format!("/{path}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    check(&stats)?;
+    let mut text = String::new();
+    for stat in &stats {
+        let _ = writeln!(text, "{}", stat.record());
+    }
+    let staged = build_dir(target).join("disk-stat");
+    write_file(&staged, text.as_bytes())?;
+    debugfs(
+        &fs,
+        true,
+        &format!("cd /etc/fixtures\nwrite {} stat\n", path_as_str(&staged)?),
+    )?;
+    let _ = fs::remove_file(&staged);
+    e2fsck(&fs, "-fn", &[0])?;
+    Ok(image)
+}
+
+fn write_fixtures(root: &Path) -> Result<(), String> {
+    let fixtures = root.join("fixtures");
+    for dir in ["", "dir", "files", "links", "xattr", "xattr/dir", "stat"] {
+        let dir = fixtures.join(dir);
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+    }
+
+    let random: Vec<u8> = (0..RANDOM_BYTES / 8)
+        .flat_map(|index| splitmix64(RANDOM_SEED.wrapping_add(index)).to_le_bytes())
+        .collect();
+    write_file(&fixtures.join("random"), &random)?;
+
+    // Only the islands are written: the rest stays a hole in the staged
+    // file, and `mke2fs` keeps a block of zeros a hole too.
+    let path = fixtures.join("sparse");
+    let sparse = File::create(&path)
+        .and_then(|file| file.set_len(SPARSE_BYTES).map(|()| file))
+        .map_err(|err| format!("failed to create {}: {err}", path.display()))?;
+    for (offset, length, byte) in ISLANDS {
+        sparse
+            .write_all_at(&vec![byte; length as usize], offset)
+            .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    }
+
+    for n in 0..DIR_ENTRIES {
+        let name = format!("entry-{n}");
+        write_file(&fixtures.join("dir").join(&name), name.as_bytes())?;
+    }
+
+    // Sizes that `inline_data` keeps in the inode, in the inode and an
+    // extended attribute, and in a block.
+    let files = fixtures.join("files");
+    write_file(&files.join("empty"), b"")?;
+    write_file(&files.join("small"), b"hello, ext4\n")?;
+    write_file(&files.join("inline"), &pattern(100))?;
+    write_file(&files.join("block"), &pattern(5000))?;
+
+    // A chain from `hop-9` to an absolute target, a relative link, and links
+    // whose targets are too long for the inode: `medium` keeps its target as
+    // inline data, `slow` in a block.
+    let links = fixtures.join("links");
+    symlink("/fixtures/files/small", &links.join("hop-0"))?;
+    for hop in 1..HOPS {
+        symlink(
+            &format!("hop-{}", hop - 1),
+            &links.join(format!("hop-{hop}")),
+        )?;
+    }
+    symlink("../files/small", &links.join("relative"))?;
+    symlink(&padded_target(100), &links.join("medium"))?;
+    symlink(&padded_target(300), &links.join("slow"))?;
+
+    write_file(&fixtures.join("xattr").join("file"), b"xattr\n")?;
+    symlink("file", &fixtures.join("xattr").join("link"))?;
+
+    let known = fixtures.join("stat").join("known");
+    write_file(&known, b"known\n")?;
+    set_mode(&known, KNOWN_MODE)
+}
+
+/// What `debugfs` sets after `mke2fs`: the owner and mtime of the known
+/// file (`mke2fs` drops the nanoseconds on some hosts, and stamps every
+/// inode with `SOURCE_DATE_EPOCH` when it is set), and the extended
+/// attributes: one in the inode, one too large for it, and one on a
+/// directory. The xattr test of `userspace/tests/disk` checks these.
+fn edits() -> String {
+    let seconds = KNOWN_MTIME.as_secs();
+    let extra = KNOWN_MTIME.subsec_nanos() << 2;
+    let long = "0123456789".repeat(30);
+    format!(
+        "set_inode_field /fixtures/stat/known uid {KNOWN_UID}\n\
+         set_inode_field /fixtures/stat/known gid {KNOWN_GID}\n\
+         set_inode_field /fixtures/stat/known mtime @{seconds}\n\
+         set_inode_field /fixtures/stat/known mtime_extra {extra}\n\
+         ea_set /fixtures/xattr/file user.color blue\n\
+         ea_set /fixtures/xattr/file user.empty \"\"\n\
+         ea_set /fixtures/xattr/file user.long {long}\n\
+         ea_set /fixtures/xattr/dir user.kind directory\n"
+    )
+}
+
+/// Whether the filesystem holds the fixtures as the tests assume.
+fn check(stats: &[Stat]) -> Result<(), String> {
+    let find = |path: &str| stats.iter().find(|stat| stat.path == path).unwrap();
+    const INDEX: u32 = 0x1000;
+    if find("/fixtures/dir").flags & INDEX == 0 {
+        return Err("e2fsck did not index /fixtures/dir".into());
+    }
+    if find("/fixtures/links/slow").flags & INLINE_DATA != 0 {
+        return Err("/fixtures/links/slow keeps its target inline".into());
+    }
+    let known = find("/fixtures/stat/known");
+    let want = (
+        KNOWN_MODE,
+        KNOWN_UID,
+        KNOWN_GID,
+        KNOWN_MTIME.as_secs() as i64,
+        KNOWN_MTIME.subsec_nanos(),
+    );
+    let got = (
+        known.mode & 0o7777,
+        known.uid,
+        known.gid,
+        known.mtime,
+        known.mtime_nanos,
+    );
+    if got != want {
+        return Err(format!(
+            "/fixtures/stat/known has mode, uid, gid and mtime {got:?}, not {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// `len` bytes of printable text that tell their offsets apart.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| b'a' + (i % 26) as u8).collect()
+}
+
+/// A link target of `len` bytes that names `../files/small`.
+fn padded_target(len: usize) -> String {
+    let tail = "../files/small";
+    format!("{}{tail}", "./".repeat((len - tail.len()) / 2))
+}
+
+fn splitmix64(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// `hash path` of each hashed fixture, with absolute guest paths.
+fn hashes(root: &Path) -> Result<Vec<u8>, String> {
+    let output = Command::new("md5sum")
+        .current_dir(root)
+        .args(HASHED)
+        .output()
+        .map_err(|err| format!("failed to start md5sum: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "md5sum failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text
+        .lines()
+        .map(|line| line.replacen("  ", " /", 1) + "\n")
+        .collect::<String>()
+        .into_bytes())
+}
+
+/// The fields `debugfs` shows of one inode.
+struct Stat {
+    path: String,
+    inode: u64,
+    /// The type and permission bits, as `st_mode` holds them.
+    mode: u32,
+    flags: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    links: u64,
+    /// 512-byte units, as `st_blocks` counts them on Linux: the inode's
+    /// blocks and, for an inode that keeps its data inline, a unit for each
+    /// 512 bytes of that data, so that the file does not look like a hole.
+    blocks: u64,
+    mtime: i64,
+    mtime_nanos: u32,
+}
+
+impl Stat {
+    fn record(&self) -> String {
+        format!(
+            "{} {} {:x} {} {} {} {} {} {} {:09}",
+            self.path,
+            self.inode,
+            self.mode,
+            self.uid,
+            self.gid,
+            self.size,
+            self.links,
+            self.blocks,
+            self.mtime,
+            self.mtime_nanos
+        )
+    }
+}
+
+fn stat(fs: &str, path: &str) -> Result<Stat, String> {
+    let text = debugfs(fs, false, &format!("stat {path}\n"))?;
+    let field = |pattern: &str| -> Result<regex::Captures<'_>, String> {
+        Regex::new(pattern)
+            .expect("a valid pattern")
+            .captures(&text)
+            .ok_or_else(|| format!("debugfs stat {path} shows no /{pattern}/: {text}"))
+    };
+    let number = |text: &str, radix| {
+        u64::from_str_radix(text, radix).map_err(|err| format!("debugfs stat {path}: {err}"))
+    };
+    let head = field(r"Inode: (\d+)\s+Type: (\w+)\s+Mode:\s+(\d+)\s+Flags: 0x([0-9a-f]+)")?;
+    let kind = match &head[2] {
+        "regular" => 0o100000,
+        "directory" => 0o040000,
+        "symlink" => 0o120000,
+        other => return Err(format!("{path} is a {other}")),
+    };
+    let owner = field(r"User:\s+(\d+)\s+Group:\s+(\d+).*Size: (\d+)")?;
+    let links = field(r"Links: (\d+)\s+Blockcount: (\d+)")?;
+    let mtime = field(r"mtime: 0x([0-9a-f]+):([0-9a-f]+)")?;
+    let extra = number(&mtime[2], 16)? as u32;
+    let flags = number(&head[4], 16)? as u32;
+    let size = number(&owner[3], 10)?;
+    let inline = if flags & INLINE_DATA != 0 {
+        size.div_ceil(512)
+    } else {
+        0
+    };
+    Ok(Stat {
+        path: path.to_string(),
+        inode: number(&head[1], 10)?,
+        mode: kind | number(&head[3], 8)? as u32,
+        flags,
+        uid: number(&owner[1], 10)? as u32,
+        gid: number(&owner[2], 10)? as u32,
+        size,
+        links: number(&links[1], 10)?,
+        blocks: number(&links[2], 10)? + inline,
+        // The low two bits of the extra field extend the signed seconds.
+        mtime: i64::from(number(&mtime[1], 16)? as u32 as i32) + (i64::from(extra & 3) << 32),
+        mtime_nanos: extra >> 2,
+    })
+}
+
+/// Runs the `debugfs` commands `commands` on the filesystem `fs`, writable
+/// if `write`, and returns what they print. `debugfs` exits 0 even when a
+/// command fails, so anything on stderr past its banner is the error.
+fn debugfs(fs: &str, write: bool, commands: &str) -> Result<String, String> {
+    let mut command = Command::new("debugfs");
+    if write {
+        command.arg("-w");
+    }
+    let mut child = command
+        .args(["-f", "-", fs])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to start debugfs: {err}"))?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(commands.as_bytes())
+        .map_err(|err| format!("failed to send debugfs its commands: {err}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("failed to wait for debugfs: {err}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|line| !line.starts_with("debugfs ") && !line.trim().is_empty())
+        .collect();
+    if !output.status.success() || !errors.is_empty() {
+        return Err(format!(
+            "debugfs on {fs} failed with {}: {}",
+            output.status,
+            errors.join("; ")
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs `e2fsck` with `flags` on `fs`, which passes if it exits with one of
+/// `statuses`. Status 1 means it changed the filesystem, as `-D` asks it to.
+fn e2fsck(fs: &str, flags: &str, statuses: &[i32]) -> Result<(), String> {
+    let output = Command::new("e2fsck")
+        .args([flags, fs])
+        .output()
+        .map_err(|err| format!("failed to start e2fsck: {err}"))?;
+    if output
+        .status
+        .code()
+        .is_some_and(|code| statuses.contains(&code))
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "e2fsck {flags} {fs} failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout).trim()
+    ))
+}
+
+/// The entries under `dir` and the bytes their contents take in whole
+/// blocks, holes included.
+fn measure(dir: &Path) -> Result<(u64, u64), String> {
+    let (mut files, mut bytes) = (0, 0);
+    for entry in
+        fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?
+    {
+        let path = entry
+            .map_err(|err| format!("failed to list {}: {err}", dir.display()))?
+            .path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
+        files += 1;
+        bytes += metadata.len().next_multiple_of(BLOCK_SIZE);
+        if metadata.is_dir() {
+            let (more_files, more_bytes) = measure(&path)?;
+            files += more_files;
+            bytes += more_bytes;
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// Removes `dir`, whose staged store directories may be read-only.
+fn remove_tree(dir: &Path) -> Result<(), String> {
+    fn open_up(dir: &Path) -> Result<(), String> {
+        set_mode(dir, 0o700)?;
+        for entry in
+            fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?
+        {
+            let path = entry
+                .map_err(|err| format!("failed to list {}: {err}", dir.display()))?
+                .path();
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+                open_up(&path)?;
+            }
+        }
+        Ok(())
+    }
+    if fs::symlink_metadata(dir).is_err() {
+        return Ok(());
+    }
+    open_up(dir)?;
+    fs::remove_dir_all(dir).map_err(|err| format!("failed to remove {}: {err}", dir.display()))
+}
+
+fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    fs::write(path, data).map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+fn symlink(target: &str, path: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, path)
+        .map_err(|err| format!("failed to link {} to {target}: {err}", path.display()))
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|err| format!("failed to set the mode of {}: {err}", path.display()))
+}

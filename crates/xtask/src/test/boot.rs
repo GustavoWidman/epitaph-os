@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path};
-use super::catalog::{Boot, BootKind, Kernel};
+use super::catalog::{Boot, BootKind, Image, Kernel};
 use super::expect::{Script, Step};
 use super::protocol::{self, End, Suite};
 use super::report::Raw;
@@ -17,6 +17,7 @@ use crate::commands::{
     linux_command, prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test,
     scaled, spawn_stderr_reader, spawn_stdout_reader, QemuOutput,
 };
+use crate::disk::disk_image_path;
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -92,15 +93,24 @@ impl Session {
         };
         fs::create_dir_all(work_dir)
             .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
+        let data_disk = (image == Image::Disk).then(|| disk_image_path(boot.target));
         let mut command = match boot.kernel {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
                 let disk = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
-                qemu_command(boot.target, &vars, &disk, image.memory(), boot.cpus)?
+                qemu_command(
+                    boot.target,
+                    &vars,
+                    &disk,
+                    data_disk.as_deref(),
+                    image.memory(),
+                    boot.cpus,
+                )?
             }
             Kernel::Linux => linux_command(
                 boot.target,
-                &initramfs_path(boot.target, boot.kind),
+                &initramfs_path(boot.target, boot.kernel, boot.kind),
+                data_disk.as_deref(),
                 image.memory(),
                 boot.cpus,
             )?,

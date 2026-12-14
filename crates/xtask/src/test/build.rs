@@ -4,10 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, UserTest};
+use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
 use crate::commands::build::{build_kernel, build_loader};
 use crate::commands::image::assemble;
-use crate::initramfs::{build_initramfs, build_test_initramfs, test_initramfs_path};
+use crate::disk::build_disk;
+use crate::initramfs::{
+    build_disk_initramfs, build_initramfs, build_test_initramfs, test_initramfs_path,
+};
+use crate::linux_modules::disk_modules;
 use crate::nix_store;
 use crate::platform::Target;
 use crate::utils::{build_dir, run_command};
@@ -42,6 +46,7 @@ enum Initramfs {
     Default,
     User,
     Nix,
+    Disk,
 }
 
 fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
@@ -49,6 +54,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
         BootKind::Image(Image::Ktest) => (KernelBuild::Ktest, Initramfs::Default),
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
+        BootKind::Image(Image::Disk) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
         BootKind::Exception(_) => (KernelBuild::Probe, Initramfs::Default),
     }
@@ -62,11 +68,15 @@ pub(crate) fn kernel_path(target: Target, kind: BootKind) -> PathBuf {
     test_dir(target).join(format!("kernel-{}.elf", parts(kind).0.as_str()))
 }
 
-pub(crate) fn initramfs_path(target: Target, kind: BootKind) -> PathBuf {
-    match parts(kind).1 {
-        Initramfs::Default => target.initramfs_path(),
-        Initramfs::User => test_initramfs_path(target, "user"),
-        Initramfs::Nix => test_initramfs_path(target, "nix"),
+/// The initramfs `kernel` boots for `kind`. The disk boot's differs by
+/// kernel: Linux's holds the modules that read the disk.
+pub(crate) fn initramfs_path(target: Target, kernel: Kernel, kind: BootKind) -> PathBuf {
+    match (parts(kind).1, kernel) {
+        (Initramfs::Default, _) => target.initramfs_path(),
+        (Initramfs::User, _) => test_initramfs_path(target, "user"),
+        (Initramfs::Nix, _) => test_initramfs_path(target, "nix"),
+        (Initramfs::Disk, Kernel::Linux) => test_initramfs_path(target, "disk-linux"),
+        (Initramfs::Disk, Kernel::Epitaph) => test_initramfs_path(target, "disk"),
     }
 }
 
@@ -76,35 +86,53 @@ pub(crate) fn image_path(target: Target, kind: BootKind) -> PathBuf {
         Initramfs::Default => "default",
         Initramfs::User => "user",
         Initramfs::Nix => "nix",
+        Initramfs::Disk => "disk",
     };
     test_dir(target).join(format!("{}-{initramfs}.img", kernel.as_str()))
 }
 
 /// Builds every image `boots` need, with optimized kernels when `release`
 /// is set.
-pub(crate) fn build(
-    boots: &[Boot],
-    user_tests: &[UserTest],
-    nix_tests: &[UserTest],
-    release: bool,
-) -> Result<(), String> {
+pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<(), String> {
     let mut targets: Vec<Target> = boots.iter().map(|boot| boot.target).collect();
     targets.sort();
     targets.dedup();
     for target in targets {
         let boots: Vec<&Boot> = boots.iter().filter(|boot| boot.target == target).collect();
         build_initramfs(target)?;
-        let needs = |initramfs| boots.iter().any(|boot| parts(boot.kind).1 == initramfs);
-        let (user, nix) = (needs(Initramfs::User), needs(Initramfs::Nix));
-        if user || nix {
+        let needs = |initramfs, kernel: Option<Kernel>| {
+            boots.iter().any(|boot| {
+                parts(boot.kind).1 == initramfs && kernel.is_none_or(|kernel| kernel == boot.kernel)
+            })
+        };
+        let (user, nix, disk) = (
+            needs(Initramfs::User, None),
+            needs(Initramfs::Nix, None),
+            needs(Initramfs::Disk, None),
+        );
+        if user || nix || disk {
             let binaries = build_userspace(target)?;
+            let runner = binaries.join("runner");
             if user {
-                pack(target, "user", &binaries, user_tests, None)?;
+                let tests = files(&suites.user, &binaries);
+                build_test_initramfs(target, "user", &runner, &tests, None)?;
             }
-            if nix {
+            if nix || disk {
                 let store = nix_store::fetch(target)?;
-                pack(target, "nix", &binaries, nix_tests, Some(&store))?;
+                if nix {
+                    let tests = files(&suites.nix, &binaries);
+                    build_test_initramfs(target, "nix", &runner, &tests, Some(&store))?;
+                }
+                if disk {
+                    build_disk(target, &runner, &files(&suites.disk, &binaries), &store)?;
+                }
             }
+        }
+        if needs(Initramfs::Disk, Some(Kernel::Linux)) {
+            build_disk_initramfs(target, "disk-linux", &disk_modules(target)?)?;
+        }
+        if needs(Initramfs::Disk, Some(Kernel::Epitaph)) {
+            build_disk_initramfs(target, "disk", &[])?;
         }
 
         let epitaph: Vec<BootKind> = boots
@@ -139,7 +167,7 @@ pub(crate) fn build(
                 assemble(
                     target,
                     &kernel_path(target, kind),
-                    &initramfs_path(target, kind),
+                    &initramfs_path(target, Kernel::Epitaph, kind),
                     &image,
                 )?;
                 images.push(image);
@@ -169,23 +197,16 @@ fn build_userspace(target: Target) -> Result<PathBuf, String> {
         .join("release"))
 }
 
-/// Packs the runner and `tests` into the initramfs of `suite`.
-fn pack(
-    target: Target,
-    suite: &str,
-    binaries: &Path,
-    tests: &[UserTest],
-    store: Option<&nix_store::Store>,
-) -> Result<(), String> {
-    let files: Vec<(String, PathBuf)> = tests
+/// `(name in the image, file)` of each of `tests`, whose programs are in
+/// `binaries`.
+fn files(tests: &[UserTest], binaries: &Path) -> Vec<(String, PathBuf)> {
+    tests
         .iter()
         .map(|test| match test {
             UserTest::Program(name) => (name.clone(), binaries.join(name)),
             UserTest::Script(name, path) => (format!("{name}.sh"), path.clone()),
         })
-        .collect();
-    build_test_initramfs(target, suite, &binaries.join("runner"), &files, store)?;
-    Ok(())
+        .collect()
 }
 
 fn copy(from: &Path, to: &Path) -> Result<(), String> {
