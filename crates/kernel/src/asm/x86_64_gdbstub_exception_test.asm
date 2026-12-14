@@ -1,6 +1,6 @@
 .text
 .code64
-.equ GDBSTUB_EXCEPTION_PAGE_FAULT_ADDR, 0xffff800000000000
+.equ GDBSTUB_EXCEPTION_PAGE_FAULT_ADDR, 0x100000
 .global gdbstub_exception_test_loop
 .type gdbstub_exception_test_loop, @function
 gdbstub_exception_test_loop:

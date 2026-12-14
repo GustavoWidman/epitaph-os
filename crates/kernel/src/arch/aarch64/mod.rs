@@ -1,12 +1,11 @@
-use epitaph_boot::BootInfo;
+#[cfg(not(test))]
+core::arch::global_asm!(include_str!("../../asm/aarch64_entry.S"));
 
 use crate::arch::contract;
 
-mod boot;
 mod cpu;
 mod exception;
-mod mmu;
-mod page_table;
+mod paging;
 mod serial;
 
 pub struct Aarch64;
@@ -37,28 +36,7 @@ impl contract::HasExceptions for Aarch64 {
     }
 }
 
-impl contract::HasMmu for Aarch64 {
-    type Mmu = mmu::Mmu;
-
-    fn mmu() -> Self::Mmu {
-        mmu::Mmu
-    }
-}
-
-impl contract::HasPageTable for Aarch64 {
-    type PageTable = page_table::PageTable;
-
-    fn page_table() -> Self::PageTable {
-        page_table::PageTable
-    }
-}
-
 impl contract::Arch for Aarch64 {}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_entry(boot_info: *const BootInfo) -> ! {
-    <Aarch64 as contract::boot::BootEntry>::arch_entry(boot_info)
-}
 
 #[cfg(feature = "probe")]
 pub(crate) fn run_probe() -> ! {

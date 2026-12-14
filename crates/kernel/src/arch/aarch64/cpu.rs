@@ -1,4 +1,8 @@
+use core::arch::asm;
+
 use crate::arch::contract::cpu;
+
+const DAIF_IRQ: u64 = 1 << 7;
 
 pub struct Cpu;
 
@@ -11,9 +15,19 @@ impl Cpu {
 impl cpu::Cpu for Cpu {
     fn halt(self) -> ! {
         loop {
-            unsafe {
-                core::arch::asm!("wfe", options(nomem, nostack, preserves_flags));
-            }
+            unsafe { asm!("wfe", options(nomem, nostack, preserves_flags)) };
+        }
+    }
+
+    fn disable_interrupts(self) -> bool {
+        let daif: u64;
+        unsafe { asm!("mrs {}, daif", "msr daifset, #3", out(reg) daif, options(nomem, nostack)) };
+        daif & DAIF_IRQ == 0
+    }
+
+    fn restore_interrupts(self, enabled: bool) {
+        if enabled {
+            unsafe { asm!("msr daifclr, #3", options(nomem, nostack)) };
         }
     }
 }
