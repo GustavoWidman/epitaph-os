@@ -1,0 +1,383 @@
+//! `/proc/<pid>`: one directory per process.
+
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use core::fmt::Write;
+
+use abi::{Errno, Signal};
+use vfs::{FdTable, Result};
+
+use super::{Dir, File as ProcFile, Link as ProcLink, Node};
+use crate::{
+    mm::{
+        user::{Backing, Protection, Sharing, VmaName},
+        VirtAddr, PAGE_SIZE,
+    },
+    process::{self, current, Life, Mm, Pid, Process, Thread},
+    sched::Task,
+};
+
+/// The generated files of a process directory.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum File {
+    Cmdline,
+    Comm,
+    Environ,
+    Maps,
+    Stat,
+    Statm,
+    Status,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum Link {
+    Cwd,
+    Exe,
+    Root,
+}
+
+/// The entries of `/proc/<pid>`, in name order.
+fn names(pid: Pid) -> [(&'static str, Node); 11] {
+    [
+        ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
+        ("comm", Node::File(ProcFile::Pid(pid, File::Comm))),
+        ("cwd", Node::Link(ProcLink::Pid(pid, Link::Cwd))),
+        ("environ", Node::File(ProcFile::Pid(pid, File::Environ))),
+        ("exe", Node::Link(ProcLink::Pid(pid, Link::Exe))),
+        ("fd", Node::Dir(Dir::Fds(pid))),
+        ("maps", Node::File(ProcFile::Pid(pid, File::Maps))),
+        ("root", Node::Link(ProcLink::Pid(pid, Link::Root))),
+        ("stat", Node::File(ProcFile::Pid(pid, File::Stat))),
+        ("statm", Node::File(ProcFile::Pid(pid, File::Statm))),
+        ("status", Node::File(ProcFile::Pid(pid, File::Status))),
+    ]
+}
+
+pub(super) fn lookup(pid: Pid, name: &[u8]) -> Result<Node> {
+    names(pid)
+        .into_iter()
+        .find(|(entry, _)| entry.as_bytes() == name)
+        .map(|(_, node)| node)
+        .ok_or(Errno::ENOENT)
+}
+
+pub(super) fn entries(pid: Pid) -> impl Iterator<Item = (Vec<u8>, Node)> {
+    names(pid)
+        .into_iter()
+        .map(|(name, node)| (name.as_bytes().to_vec(), node))
+}
+
+fn process(pid: Pid) -> Result<Arc<Process>> {
+    process::find(pid).ok_or(Errno::ENOENT)
+}
+
+/// The process's first living thread, which speaks for it.
+fn leader(process: &Process) -> Result<Arc<Task>> {
+    process
+        .with_threads(|threads| threads.first().cloned())
+        .ok_or(Errno::ENOENT)
+}
+
+fn with_thread<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> Result<R> {
+    let process = process(pid)?;
+    let task = leader(&process)?;
+    let thread = task.user().ok_or(Errno::ENOENT)?;
+    f(&process, thread)
+}
+
+fn mm(pid: Pid) -> Result<Arc<Mm>> {
+    with_thread(pid, |_, thread| Ok(thread.mm()))
+}
+
+pub(super) fn files(pid: Pid) -> Result<Arc<FdTable>> {
+    with_thread(pid, |_, thread| Ok(thread.files()))
+}
+
+/// What the caller sees as the root, to name paths from.
+fn caller_root() -> vfs::Path {
+    current().thread().fs().root()
+}
+
+pub(super) fn readlink(pid: Pid, link: Link) -> Result<Vec<u8>> {
+    let root = caller_root();
+    let target = with_thread(pid, |_, thread| {
+        Ok(match link {
+            Link::Cwd => thread.fs().cwd(),
+            Link::Root => thread.fs().root(),
+            Link::Exe => thread
+                .mm()
+                .with(|space| space.image().exe.clone())
+                .ok_or(Errno::ENOENT)?,
+        })
+    })?;
+    Ok(path_name(&target, &root))
+}
+
+fn path_name(path: &vfs::Path, root: &vfs::Path) -> Vec<u8> {
+    let mut name = path.name_from(root);
+    if path.is_unlinked() {
+        name.extend_from_slice(b" (deleted)");
+    }
+    name
+}
+
+pub(super) fn fd_target(pid: Pid, fd: i32) -> Result<Vec<u8>> {
+    let file = files(pid)?.get(fd).map_err(|_| Errno::ENOENT)?;
+    Ok(match file.path() {
+        Some(path) => path_name(path, &caller_root()),
+        None => file.anonymous_name(),
+    })
+}
+
+pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
+    match file {
+        File::Cmdline => {
+            let mm = mm(pid)?;
+            Ok(user_bytes(&mm, |image| image.args.clone()))
+        }
+        File::Environ => {
+            let mm = mm(pid)?;
+            Ok(user_bytes(&mm, |image| image.env.clone()))
+        }
+        File::Comm => with_thread(pid, |_, thread| {
+            let mut comm = thread.comm();
+            comm.push(b'\n');
+            Ok(comm)
+        }),
+        File::Maps => maps(pid).map(String::into_bytes),
+        File::Stat => stat(pid).map(String::into_bytes),
+        File::Statm => {
+            let (size, resident) = memory_pages(&*mm(pid)?);
+            Ok(format!("{size} {resident} 0 0 0 0 0\n").into_bytes())
+        }
+        File::Status => status(pid).map(String::into_bytes),
+    }
+}
+
+/// The bytes of the range `range` picks out of the image, read from the
+/// process's memory as it is now.
+fn user_bytes(
+    mm: &Mm,
+    range: impl FnOnce(&crate::mm::user::Image) -> core::ops::Range<u64>,
+) -> Vec<u8> {
+    mm.with(|space| {
+        let range = range(space.image());
+        let mut bytes = vec![0u8; (range.end.saturating_sub(range.start)) as usize];
+        match space.copy_from_user(VirtAddr::new(range.start), &mut bytes) {
+            Ok(()) => bytes,
+            Err(_) => Vec::new(),
+        }
+    })
+}
+
+/// The pages mapped and the pages present.
+fn memory_pages(mm: &Mm) -> (u64, u64) {
+    mm.with(|space| {
+        let mut size = 0;
+        let mut resident = 0;
+        for vma in space.vmas() {
+            size += (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+            crate::mm::paging::leaves(space.root(), vma.start, vma.end, |_| resident += 1);
+        }
+        (size, resident)
+    })
+}
+
+fn maps(pid: Pid) -> Result<String> {
+    let root = caller_root();
+    let mm = mm(pid)?;
+    let mut out = String::new();
+    mm.with(|space| {
+        for vma in space.vmas() {
+            let protection = vma.protection;
+            let flag = |right: Protection, letter: char| {
+                if protection.contains(right) && protection != Protection::NONE {
+                    letter
+                } else {
+                    '-'
+                }
+            };
+            let (offset, dev, ino, file_name) = match &vma.backing {
+                Backing::Object { object, first_page } => match object.file() {
+                    Some(file) => {
+                        let stat = file.stat();
+                        let dev = vfs::Dev::decode(stat.dev);
+                        (
+                            first_page * PAGE_SIZE as u64,
+                            dev,
+                            stat.ino,
+                            Some(path_name(file, &root)),
+                        )
+                    }
+                    None => (0, vfs::Dev::default(), 0, None),
+                },
+                Backing::Anonymous => (0, vfs::Dev::default(), 0, None),
+            };
+            let name = match (&vma.name, file_name) {
+                (_, Some(name)) => name,
+                (VmaName::Path(name), None) => name.to_vec(),
+                (VmaName::Heap, None) => b"[heap]".to_vec(),
+                (VmaName::Stack, None) => b"[stack]".to_vec(),
+                (VmaName::Vdso, None) => b"[vdso]".to_vec(),
+                (VmaName::Anonymous, None) => Vec::new(),
+            };
+            let line = format!(
+                "{:08x}-{:08x} {}{}{}{} {offset:08x} {:02x}:{:02x} {ino}",
+                vma.start.as_u64(),
+                vma.end.as_u64(),
+                flag(Protection::READ, 'r'),
+                flag(Protection::WRITE, 'w'),
+                flag(Protection::EXEC, 'x'),
+                if vma.sharing == Sharing::Shared {
+                    's'
+                } else {
+                    'p'
+                },
+                dev.major,
+                dev.minor,
+            );
+            out.push_str(&line);
+            if !name.is_empty() {
+                for _ in line.len()..73 {
+                    out.push(' ');
+                }
+                out.push_str(&String::from_utf8_lossy(&name));
+            }
+            out.push('\n');
+        }
+    });
+    Ok(out)
+}
+
+/// The one-letter state `stat` and `status` show.
+fn state(process: &Process) -> (char, &'static str) {
+    match process.life() {
+        Life::Running => ('S', "S (sleeping)"),
+        Life::Stopped(_) => ('T', "T (stopped)"),
+        Life::Exiting(_) => ('R', "R (running)"),
+        Life::Zombie(_) => ('Z', "Z (zombie)"),
+    }
+}
+
+fn stat(pid: Pid) -> Result<String> {
+    with_thread(pid, |process, thread| {
+        let group = process.group();
+        let threads = process.with_threads(|threads| threads.len());
+        let comm = String::from_utf8_lossy(&thread.comm()).into_owned();
+        let (size, resident) = memory_pages(&thread.mm());
+        let (args, env) = thread
+            .mm()
+            .with(|space| (space.image().args.clone(), space.image().env.clone()));
+        let exit_signal = Signal::SIGCHLD.0;
+        let mut out = format!(
+            "{pid} ({comm}) {} {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {} {resident}",
+            state(process).0,
+            process.ppid(),
+            group.pgid,
+            group.sid,
+            size * PAGE_SIZE as u64,
+        );
+        let _ = writeln!(
+            out,
+            " {} 0 0 0 0 0 0 0 0 0 0 0 0 {exit_signal} 0 0 0 0 0 0 0 0 0 {} {} {} {} 0",
+            u64::MAX,
+            args.start,
+            args.end,
+            env.start,
+            env.end,
+        );
+        Ok(out)
+    })
+}
+
+fn status(pid: Pid) -> Result<String> {
+    with_thread(pid, |process, thread| {
+        let cred = process.cred();
+        let group = process.group();
+        let threads = process.with_threads(|threads| threads.len());
+        let (size, resident) = memory_pages(&thread.mm());
+        let kib = |pages: u64| pages * PAGE_SIZE as u64 / 1024;
+        let blocked = thread.with_signals(|signals| signals.mask);
+        let handlers = process.signal_handlers();
+        let (mut ignored, mut caught) = (0u64, 0u64);
+        for number in 1..=64u32 {
+            let action = handlers.action(Signal(number));
+            match action.sa_handler {
+                crate::process::signal::SIG_DFL => {}
+                crate::process::signal::SIG_IGN => ignored |= 1 << (number - 1),
+                _ => caught |= 1 << (number - 1),
+            }
+        }
+        let groups: String = cred.groups.iter().map(|gid| format!("{gid} ")).collect();
+        let umask = thread.fs().umask();
+        let fd_size = thread
+            .files()
+            .open_files()
+            .last()
+            .map_or(0, |(fd, _)| fd + 1)
+            .max(64);
+        Ok(format!(
+            "Name:\t{}\n\
+             Umask:\t{umask:04o}\n\
+             State:\t{}\n\
+             Tgid:\t{pid}\n\
+             Ngid:\t0\n\
+             Pid:\t{pid}\n\
+             PPid:\t{}\n\
+             TracerPid:\t0\n\
+             Uid:\t{}\t{}\t{}\t{}\n\
+             Gid:\t{}\t{}\t{}\t{}\n\
+             FDSize:\t{fd_size}\n\
+             Groups:\t{groups}\n\
+             NStgid:\t{pid}\n\
+             NSpid:\t{pid}\n\
+             NSpgid:\t{}\n\
+             NSsid:\t{}\n\
+             VmPeak:\t{:8} kB\n\
+             VmSize:\t{:8} kB\n\
+             VmRSS:\t{:8} kB\n\
+             Threads:\t{threads}\n\
+             SigQ:\t0/0\n\
+             SigPnd:\t0000000000000000\n\
+             ShdPnd:\t0000000000000000\n\
+             SigBlk:\t{blocked:016x}\n\
+             SigIgn:\t{ignored:016x}\n\
+             SigCgt:\t{caught:016x}\n\
+             CapInh:\t0000000000000000\n\
+             CapPrm:\t{caps:016x}\n\
+             CapEff:\t{caps:016x}\n\
+             CapBnd:\t000001ffffffffff\n\
+             CapAmb:\t0000000000000000\n\
+             NoNewPrivs:\t0\n\
+             Seccomp:\t0\n\
+             Cpus_allowed:\t1\n\
+             Cpus_allowed_list:\t0\n\
+             Mems_allowed:\t1\n\
+             Mems_allowed_list:\t0\n\
+             voluntary_ctxt_switches:\t0\n\
+             nonvoluntary_ctxt_switches:\t0\n",
+            String::from_utf8_lossy(&thread.comm()),
+            state(process).1,
+            process.ppid(),
+            cred.uid,
+            cred.euid,
+            cred.euid,
+            cred.fsuid,
+            cred.gid,
+            cred.egid,
+            cred.egid,
+            cred.fsgid,
+            group.pgid,
+            group.sid,
+            kib(size),
+            kib(size),
+            kib(resident),
+            caps = if cred.euid == 0 {
+                0x1ff_ffff_ffffu64
+            } else {
+                0
+            },
+        ))
+    })
+}

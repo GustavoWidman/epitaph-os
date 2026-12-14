@@ -19,6 +19,7 @@ pub mod pipe;
 pub mod poll;
 pub mod power;
 pub mod process;
+pub mod procfs;
 pub mod random;
 pub mod sched;
 pub mod sync;

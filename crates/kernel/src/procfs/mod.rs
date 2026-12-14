@@ -1,0 +1,292 @@
+//! procfs: a read-only filesystem whose files the kernel writes when they
+//! are read.
+//!
+//! Every node is a [`Node`] value, made afresh by each lookup: the root
+//! lists the system files, `self`, and one directory per process;
+//! `/proc/self` is a link whose target is the caller's pid. The text of a
+//! file is generated whole on every read, from the state at that moment.
+
+mod pid;
+mod system;
+
+pub use self::system::{HOSTNAME, RELEASE, VERSION};
+
+use alloc::{format, string::String, sync::Arc, vec::Vec};
+
+use abi::{Errno, Timespec};
+use vfs::{Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Result, SetAttr};
+
+use crate::process::{self, current, Pid};
+
+const PROC_DEV: Dev = Dev::new(0, 3);
+
+/// One mount of procfs. Every mount shows the same files.
+pub struct ProcFs;
+
+impl ProcFs {
+    pub fn new() -> Arc<ProcFs> {
+        Arc::new(ProcFs)
+    }
+}
+
+impl FileSystem for ProcFs {
+    fn root(&self) -> Arc<dyn Inode> {
+        Arc::new(ProcInode(Node::Dir(Dir::Root)))
+    }
+
+    fn dev(&self) -> Dev {
+        PROC_DEV
+    }
+
+    fn name(&self) -> &'static str {
+        "proc"
+    }
+}
+
+/// What a procfs inode is.
+#[derive(Clone, Copy)]
+enum Node {
+    Dir(Dir),
+    File(File),
+    Link(Link),
+}
+
+#[derive(Clone, Copy)]
+enum Dir {
+    Root,
+    /// A directory of fixed system files, such as `/proc/sys/kernel`.
+    Table(&'static Table),
+    Pid(Pid),
+    Fds(Pid),
+}
+
+#[derive(Clone, Copy)]
+enum File {
+    System { text: fn() -> String, ino: u64 },
+    Pid(Pid, pid::File),
+}
+
+#[derive(Clone, Copy)]
+enum Link {
+    /// `/proc/self`: the caller's pid directory.
+    SelfDir,
+    Pid(Pid, pid::Link),
+    Fd(Pid, i32),
+}
+
+/// A directory of fixed entries.
+struct Table {
+    /// Distinguishes the inode numbers of the table's entries.
+    id: u64,
+    entries: &'static [(&'static str, Entry)],
+}
+
+#[derive(Clone, Copy)]
+enum Entry {
+    File(fn() -> String),
+    Dir(&'static Table),
+}
+
+impl Table {
+    /// The node of entry `index`.
+    fn node(&self, index: usize) -> Node {
+        match self.entries[index].1 {
+            Entry::File(text) => Node::File(File::System {
+                text,
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Dir(table) => Node::Dir(Dir::Table(table)),
+        }
+    }
+}
+
+struct ProcInode(Node);
+
+impl Node {
+    fn file_type(self) -> FileType {
+        match self {
+            Node::Dir(_) => FileType::Directory,
+            Node::File(_) => FileType::Regular,
+            Node::Link(_) => FileType::Symlink,
+        }
+    }
+
+    /// A number that names the node for as long as what it shows lives.
+    fn ino(self) -> u64 {
+        let pid_ino = |pid: Pid, kind: u64| (u64::from(pid as u32) << 20) | kind;
+        match self {
+            Node::Dir(Dir::Root) => 1,
+            Node::Link(Link::SelfDir) => 2,
+            Node::Dir(Dir::Table(table)) => table.id << 8,
+            Node::File(File::System { ino, .. }) => ino,
+            Node::Dir(Dir::Pid(pid)) => pid_ino(pid, 1),
+            Node::Dir(Dir::Fds(pid)) => pid_ino(pid, 2),
+            Node::File(File::Pid(pid, file)) => pid_ino(pid, 0x10 + file as u64),
+            Node::Link(Link::Pid(pid, link)) => pid_ino(pid, 0x40 + link as u64),
+            Node::Link(Link::Fd(pid, fd)) => pid_ino(pid, 0x1000 + fd as u64),
+        }
+    }
+
+    /// The process the node belongs to.
+    fn pid(self) -> Option<Pid> {
+        match self {
+            Node::Dir(Dir::Pid(pid) | Dir::Fds(pid))
+            | Node::File(File::Pid(pid, _))
+            | Node::Link(Link::Pid(pid, _) | Link::Fd(pid, _)) => Some(pid),
+            _ => None,
+        }
+    }
+
+    fn text(self) -> Result<Vec<u8>> {
+        match self {
+            Node::File(File::System { text, .. }) => Ok(text().into_bytes()),
+            Node::File(File::Pid(pid, file)) => pid::read(pid, file),
+            _ => Err(Errno::EISDIR),
+        }
+    }
+}
+
+impl Inode for ProcInode {
+    fn metadata(&self) -> Metadata {
+        let node = self.0;
+        let (perm, nlink) = match node {
+            Node::Dir(Dir::Fds(_)) => (0o500, 2),
+            Node::Dir(_) => (0o555, 2),
+            Node::File(File::Pid(_, pid::File::Environ)) => (0o400, 1),
+            Node::File(_) => (0o444, 1),
+            Node::Link(_) => (0o777, 1),
+        };
+        let (uid, gid) = node
+            .pid()
+            .and_then(process::find)
+            .map(|process| {
+                let cred = process.cred();
+                (cred.euid, cred.egid)
+            })
+            .unwrap_or_default();
+        let now = system::now();
+        Metadata {
+            ino: node.ino(),
+            file_type: node.file_type(),
+            perm,
+            nlink,
+            uid,
+            gid,
+            rdev: Dev::default(),
+            size: 0,
+            blocks: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+        }
+    }
+
+    fn setattr(&self, _attr: &SetAttr) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let text = self.0.text()?;
+        let start = usize::try_from(offset).map_or(text.len(), |offset| offset.min(text.len()));
+        let len = buf.len().min(text.len() - start);
+        buf[..len].copy_from_slice(&text[start..start + len]);
+        Ok(len)
+    }
+
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        let node = match self.0 {
+            Node::Dir(Dir::Root) => match name {
+                b"self" => Node::Link(Link::SelfDir),
+                _ => match parse_pid(name) {
+                    Some(pid) if process::find(pid).is_some() => Node::Dir(Dir::Pid(pid)),
+                    _ => table_entry(&system::ROOT, name)?,
+                },
+            },
+            Node::Dir(Dir::Table(table)) => table_entry(table, name)?,
+            Node::Dir(Dir::Pid(pid)) => pid::lookup(pid, name)?,
+            Node::Dir(Dir::Fds(pid)) => {
+                let fd = parse_pid(name).ok_or(Errno::ENOENT)?;
+                pid::files(pid)?.get(fd).map_err(|_| Errno::ENOENT)?;
+                Node::Link(Link::Fd(pid, fd))
+            }
+            _ => return Err(Errno::ENOTDIR),
+        };
+        Ok(Arc::new(ProcInode(node)))
+    }
+
+    fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        let mut entries: Vec<(Vec<u8>, Node)> = Vec::new();
+        match self.0 {
+            Node::Dir(Dir::Root) => {
+                entries.push((b"self".to_vec(), Node::Link(Link::SelfDir)));
+                entries.extend(table_entries(&system::ROOT));
+                process::for_each(|process| {
+                    let pid = process.pid();
+                    entries.push((format!("{pid}").into_bytes(), Node::Dir(Dir::Pid(pid))));
+                });
+            }
+            Node::Dir(Dir::Table(table)) => entries.extend(table_entries(table)),
+            Node::Dir(Dir::Pid(pid)) => entries.extend(pid::entries(pid)),
+            Node::Dir(Dir::Fds(pid)) => {
+                for (fd, _) in pid::files(pid)?.open_files() {
+                    entries.push((format!("{fd}").into_bytes(), Node::Link(Link::Fd(pid, fd))));
+                }
+            }
+            _ => return Err(Errno::ENOTDIR),
+        }
+        for (index, (name, node)) in entries.iter().enumerate().skip(cookie as usize) {
+            let more = emit(DirEntry {
+                ino: node.ino(),
+                file_type: node.file_type(),
+                name,
+                next: index as u64 + 1,
+            });
+            if !more {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn readlink(&self) -> Result<Vec<u8>> {
+        match self.0 {
+            Node::Link(Link::SelfDir) => Ok(format!("{}", current().process().pid()).into_bytes()),
+            Node::Link(Link::Pid(pid, link)) => pid::readlink(pid, link),
+            Node::Link(Link::Fd(pid, fd)) => pid::fd_target(pid, fd),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+}
+
+fn parse_pid(name: &[u8]) -> Option<Pid> {
+    if name.is_empty() || name.len() > 10 || name[0] == b'0' && name.len() > 1 {
+        return None;
+    }
+    core::str::from_utf8(name).ok()?.parse().ok()
+}
+
+fn table_entry(table: &Table, name: &[u8]) -> Result<Node> {
+    table
+        .entries
+        .iter()
+        .position(|(entry, _)| entry.as_bytes() == name)
+        .map(|index| table.node(index))
+        .ok_or(Errno::ENOENT)
+}
+
+fn table_entries(table: &'static Table) -> impl Iterator<Item = (Vec<u8>, Node)> {
+    (0..table.entries.len()).map(|index| {
+        (
+            table.entries[index].0.as_bytes().to_vec(),
+            table.node(index),
+        )
+    })
+}
+
+/// A wall-clock time from nanoseconds since the epoch.
+fn timespec(nanos: u64) -> Timespec {
+    Timespec {
+        tv_sec: (nanos / 1_000_000_000) as i64,
+        tv_nsec: (nanos % 1_000_000_000) as i64,
+    }
+}

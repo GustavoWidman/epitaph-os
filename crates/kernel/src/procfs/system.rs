@@ -1,0 +1,359 @@
+//! The files about the whole system: `/proc/meminfo`, `/proc/cpuinfo`,
+//! `/proc/stat`, `/proc/mounts`, and the `/proc/sys` tree.
+
+use alloc::{format, string::String};
+use core::fmt::Write;
+
+use abi::Timespec;
+
+use super::{Entry, Table};
+use crate::{
+    fs, mm,
+    process::{self, current},
+    random, time,
+};
+
+/// The release `uname` reports.
+pub const RELEASE: &str = "6.18.0-epitaph";
+pub const VERSION: &str = "#1 SMP Epitaph";
+pub const HOSTNAME: &str = "epitaph";
+
+pub(super) static ROOT: Table = Table {
+    id: 1,
+    entries: &[
+        ("cpuinfo", Entry::File(cpuinfo)),
+        ("filesystems", Entry::File(filesystems)),
+        ("loadavg", Entry::File(loadavg)),
+        ("meminfo", Entry::File(meminfo)),
+        ("mounts", Entry::File(mounts)),
+        ("stat", Entry::File(stat)),
+        ("sys", Entry::Dir(&SYS)),
+        ("uptime", Entry::File(uptime)),
+        ("version", Entry::File(version)),
+    ],
+};
+
+static SYS: Table = Table {
+    id: 2,
+    entries: &[
+        ("fs", Entry::Dir(&SYS_FS)),
+        ("kernel", Entry::Dir(&SYS_KERNEL)),
+        ("vm", Entry::Dir(&SYS_VM)),
+    ],
+};
+
+static SYS_FS: Table = Table {
+    id: 3,
+    entries: &[
+        ("file-max", Entry::File(|| line(u64::MAX >> 1))),
+        ("nr_open", Entry::File(|| line(1 << 20))),
+    ],
+};
+
+static SYS_KERNEL: Table = Table {
+    id: 4,
+    entries: &[
+        ("cap_last_cap", Entry::File(|| line(40))),
+        ("domainname", Entry::File(|| text("(none)"))),
+        ("hostname", Entry::File(|| text(HOSTNAME))),
+        ("ngroups_max", Entry::File(|| line(65536))),
+        ("osrelease", Entry::File(|| text(RELEASE))),
+        ("ostype", Entry::File(|| text("Linux"))),
+        ("pid_max", Entry::File(|| line(4_194_304))),
+        ("random", Entry::Dir(&SYS_KERNEL_RANDOM)),
+        ("threads-max", Entry::File(|| line(65536))),
+        ("version", Entry::File(|| text(VERSION))),
+    ],
+};
+
+static SYS_KERNEL_RANDOM: Table = Table {
+    id: 5,
+    entries: &[
+        ("boot_id", Entry::File(boot_id)),
+        ("entropy_avail", Entry::File(|| line(256))),
+        ("poolsize", Entry::File(|| line(256))),
+        ("uuid", Entry::File(uuid)),
+    ],
+};
+
+static SYS_VM: Table = Table {
+    id: 6,
+    entries: &[
+        ("max_map_count", Entry::File(|| line(65530))),
+        ("overcommit_memory", Entry::File(|| line(0))),
+    ],
+};
+
+fn line(value: u64) -> String {
+    format!("{value}\n")
+}
+
+fn text(value: &str) -> String {
+    format!("{value}\n")
+}
+
+/// The wall-clock time, which every procfs inode reports as its times.
+pub(super) fn now() -> Timespec {
+    super::timespec(time::realtime().as_nanos() as u64)
+}
+
+fn uptime_seconds() -> (u64, u64) {
+    let nanos = time::now().as_nanos();
+    (nanos / 1_000_000_000, nanos % 1_000_000_000 / 10_000_000)
+}
+
+fn meminfo() -> String {
+    let stats = mm::stats();
+    let kib = |bytes: u64| bytes / 1024;
+    let mut out = String::new();
+    for (name, value) in [
+        ("MemTotal", kib(stats.total_bytes)),
+        ("MemFree", kib(stats.free_bytes)),
+        ("MemAvailable", kib(stats.free_bytes)),
+        ("Buffers", 0),
+        ("Cached", 0),
+        ("SwapCached", 0),
+        ("Active", 0),
+        ("Inactive", 0),
+        ("SwapTotal", 0),
+        ("SwapFree", 0),
+        ("Dirty", 0),
+        ("Shmem", 0),
+        ("CommitLimit", kib(stats.total_bytes)),
+        ("Committed_AS", kib(stats.total_bytes - stats.free_bytes)),
+        ("HugePages_Total", 0),
+        ("Hugepagesize", 2048),
+    ] {
+        let unit = if name.starts_with("HugePages_") {
+            ""
+        } else {
+            " kB"
+        };
+        let _ = writeln!(out, "{:<16}{value:>8}{unit}", format!("{name}:"));
+    }
+    out
+}
+
+fn stat() -> String {
+    let ticks = time::now().as_nanos() / 10_000_000;
+    let boot = time::realtime().as_secs() - time::now().as_nanos() / 1_000_000_000;
+    let mut processes = 0;
+    process::for_each(|_| processes += 1);
+    format!(
+        "cpu  0 0 0 {ticks} 0 0 0 0 0 0\n\
+         cpu0 0 0 0 {ticks} 0 0 0 0 0 0\n\
+         intr 0\n\
+         ctxt 0\n\
+         btime {boot}\n\
+         processes {processes}\n\
+         procs_running 1\n\
+         procs_blocked 0\n"
+    )
+}
+
+fn uptime() -> String {
+    let (seconds, hundredths) = uptime_seconds();
+    format!("{seconds}.{hundredths:02} {seconds}.{hundredths:02}\n")
+}
+
+fn loadavg() -> String {
+    let (mut count, mut last) = (0, 0);
+    process::for_each(|process| {
+        count += 1;
+        last = last.max(process.pid());
+    });
+    format!("0.00 0.00 0.00 1/{count} {last}\n")
+}
+
+fn version() -> String {
+    format!("Linux version {RELEASE} (epitaph) {VERSION}\n")
+}
+
+fn filesystems() -> String {
+    String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\n")
+}
+
+/// The mounts as the caller sees them from its root.
+fn mounts() -> String {
+    let root = current().thread().fs().root();
+    let mut out = String::new();
+    for mount in fs::vfs().mount_roots() {
+        let name = mount.filesystem_name();
+        let at = mount.name_from(&root);
+        let _ = writeln!(
+            out,
+            "{name} {} {name} rw,relatime 0 0",
+            String::from_utf8_lossy(&at)
+        );
+    }
+    out
+}
+
+/// A random UUID in its text form, as `uuid` gives a new one per read.
+fn uuid() -> String {
+    let mut bytes = [0u8; 16];
+    random::fill(&mut bytes);
+    format_uuid(bytes)
+}
+
+/// The boot's UUID, the same on every read.
+fn boot_id() -> String {
+    static BOOT_ID: spin::Once<String> = spin::Once::new();
+    BOOT_ID.call_once(uuid).clone()
+}
+
+fn format_uuid(mut bytes: [u8; 16]) -> String {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut out = String::new();
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let _ = write!(out, "{byte:02x}");
+    }
+    out.push('\n');
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cpuinfo() -> String {
+    use core::arch::x86_64::__cpuid;
+
+    let leaf0 = __cpuid(0);
+    let mut vendor = [0u8; 12];
+    for (chunk, word) in vendor
+        .chunks_exact_mut(4)
+        .zip([leaf0.ebx, leaf0.edx, leaf0.ecx])
+    {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    let leaf1 = __cpuid(1);
+    let family = (leaf1.eax >> 8) & 0xf;
+    let family = if family == 0xf {
+        family + ((leaf1.eax >> 20) & 0xff)
+    } else {
+        family
+    };
+    let model = ((leaf1.eax >> 4) & 0xf) | (((leaf1.eax >> 16) & 0xf) << 4);
+    let stepping = leaf1.eax & 0xf;
+    let mut brand = [0u8; 48];
+    if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
+        for (index, leaf) in (0x8000_0002..=0x8000_0004).enumerate() {
+            let regs = __cpuid(leaf);
+            for (offset, word) in [regs.eax, regs.ebx, regs.ecx, regs.edx]
+                .into_iter()
+                .enumerate()
+            {
+                let at = index * 16 + offset * 4;
+                brand[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    let brand = String::from_utf8_lossy(&brand);
+    let brand = brand.trim_end_matches('\0').trim();
+    const EDX: [&str; 32] = [
+        "fpu", "vme", "de", "pse", "tsc", "msr", "pae", "mce", "cx8", "apic", "", "sep", "mtrr",
+        "pge", "mca", "cmov", "pat", "pse36", "pn", "clflush", "", "dts", "acpi", "mmx", "fxsr",
+        "sse", "sse2", "ss", "ht", "tm", "ia64", "pbe",
+    ];
+    const ECX: [&str; 32] = [
+        "pni",
+        "pclmulqdq",
+        "dtes64",
+        "monitor",
+        "ds_cpl",
+        "vmx",
+        "smx",
+        "est",
+        "tm2",
+        "ssse3",
+        "cid",
+        "sdbg",
+        "fma",
+        "cx16",
+        "xtpr",
+        "pdcm",
+        "",
+        "pcid",
+        "dca",
+        "sse4_1",
+        "sse4_2",
+        "x2apic",
+        "movbe",
+        "popcnt",
+        "tsc_deadline_timer",
+        "aes",
+        "xsave",
+        "",
+        "avx",
+        "f16c",
+        "rdrand",
+        "hypervisor",
+    ];
+    let mut flags = String::new();
+    for (names, register) in [(&EDX, leaf1.edx), (&ECX, leaf1.ecx)] {
+        for (bit, name) in names.iter().enumerate() {
+            if register & (1 << bit) != 0 && !name.is_empty() {
+                if !flags.is_empty() {
+                    flags.push(' ');
+                }
+                flags.push_str(name);
+            }
+        }
+    }
+    format!(
+        "processor\t: 0\n\
+         vendor_id\t: {}\n\
+         cpu family\t: {family}\n\
+         model\t\t: {model}\n\
+         model name\t: {brand}\n\
+         stepping\t: {stepping}\n\
+         physical id\t: 0\n\
+         siblings\t: 1\n\
+         core id\t\t: 0\n\
+         cpu cores\t: 1\n\
+         flags\t\t: {flags}\n\
+         bogomips\t: 2000.00\n\
+         \n",
+        String::from_utf8_lossy(&vendor)
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+fn cpuinfo() -> String {
+    use core::arch::asm;
+
+    const FEATURES: [&str; 11] = [
+        "fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
+        "asimdhp",
+    ];
+    let midr: u64;
+    // SAFETY: MIDR_EL1 is readable at EL1 and has no side effects.
+    unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags)) };
+    let hwcap = crate::exec::hwcap();
+    let mut features = String::new();
+    for (bit, name) in FEATURES.iter().enumerate() {
+        if hwcap & (1 << bit) != 0 {
+            if !features.is_empty() {
+                features.push(' ');
+            }
+            features.push_str(name);
+        }
+    }
+    format!(
+        "processor\t: 0\n\
+         BogoMIPS\t: 125.00\n\
+         Features\t: {features}\n\
+         CPU implementer\t: {:#04x}\n\
+         CPU architecture: 8\n\
+         CPU variant\t: {:#x}\n\
+         CPU part\t: {:#05x}\n\
+         CPU revision\t: {}\n\
+         \n",
+        (midr >> 24) & 0xff,
+        (midr >> 20) & 0xf,
+        (midr >> 4) & 0xfff,
+        midr & 0xf,
+    )
+}
