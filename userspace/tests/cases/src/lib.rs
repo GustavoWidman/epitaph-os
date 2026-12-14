@@ -190,3 +190,110 @@ pub mod sys {
         }
     }
 }
+
+/// The event, socket and memfd calls their tests share. musl lays out
+/// `struct epoll_event` packed on x86_64, as the kernel does.
+pub mod ev {
+    use std::ffi::{c_int, c_uint, c_void};
+    use std::io;
+
+    use super::fail;
+
+    #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+    #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+    #[derive(Clone, Copy, Default)]
+    pub struct EpollEvent {
+        pub events: u32,
+        pub data: u64,
+    }
+
+    pub const EPOLLIN: u32 = 0x1;
+    pub const EPOLLOUT: u32 = 0x4;
+    pub const EPOLLERR: u32 = 0x8;
+    pub const EPOLLHUP: u32 = 0x10;
+    pub const EPOLLRDHUP: u32 = 0x2000;
+    pub const EPOLLONESHOT: u32 = 1 << 30;
+    pub const EPOLLET: u32 = 1 << 31;
+    pub const EPOLL_CTL_ADD: c_int = 1;
+    pub const EPOLL_CTL_DEL: c_int = 2;
+    pub const EPOLL_CTL_MOD: c_int = 3;
+
+    pub const O_NONBLOCK: c_int = 0o4000;
+    pub const O_CLOEXEC: c_int = 0o2000000;
+
+    pub const EAGAIN: i32 = 11;
+    pub const EBADF: i32 = 9;
+    pub const EEXIST: i32 = 17;
+    pub const EINVAL: i32 = 22;
+    pub const ENOENT: i32 = 2;
+    pub const EPERM: i32 = 1;
+    pub const ELOOP: i32 = 40;
+
+    extern "C" {
+        pub fn epoll_create1(flags: c_int) -> c_int;
+        pub fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
+        pub fn epoll_wait(epfd: c_int, events: *mut EpollEvent, max: c_int, timeout: c_int) -> c_int;
+        pub fn eventfd(value: c_uint, flags: c_int) -> c_int;
+        pub fn open(path: *const u8, flags: c_int, ...) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        pub fn close(fd: c_int) -> c_int;
+        pub fn dup(fd: c_int) -> c_int;
+        pub fn usleep(micros: c_uint) -> c_int;
+    }
+
+    /// The call's result, or the error it set.
+    pub fn check(ret: isize) -> io::Result<isize> {
+        if ret < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(ret)
+        }
+    }
+
+    /// The call's result; fails the test, naming `what`, on an error.
+    pub fn must(ret: isize, what: &str) -> isize {
+        check(ret).unwrap_or_else(|err| fail(format!("{what} failed: {err}")))
+    }
+
+    /// Asserts that the call failed with `errno`.
+    pub fn must_fail(ret: isize, errno: i32, what: &str) {
+        match check(ret) {
+            Err(err) if err.raw_os_error() == Some(errno) => {}
+            other => fail(format!("{what} returned {other:?}, expected errno {errno}")),
+        }
+    }
+
+    pub fn epoll_add(epfd: c_int, fd: c_int, events: u32, data: u64) {
+        let mut event = EpollEvent { events, data };
+        // SAFETY: `event` is a valid epoll_event.
+        must(
+            unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut event) } as isize,
+            "EPOLL_CTL_ADD",
+        );
+    }
+
+    /// Waits up to `timeout` ms and returns the events as `(events, data)`.
+    pub fn epoll_events(epfd: c_int, timeout: c_int) -> Vec<(u32, u64)> {
+        let mut events = [EpollEvent::default(); 64];
+        // SAFETY: `events` has room for 64 entries.
+        let n = must(
+            unsafe { epoll_wait(epfd, events.as_mut_ptr(), 64, timeout) } as isize,
+            "epoll_wait",
+        );
+        events[..n as usize]
+            .iter()
+            .map(|event| (event.events, event.data))
+            .collect()
+    }
+
+    pub fn write_bytes(fd: c_int, data: &[u8]) -> isize {
+        // SAFETY: `data` is valid for its length.
+        unsafe { write(fd, data.as_ptr().cast(), data.len()) }
+    }
+
+    pub fn read_bytes(fd: c_int, buf: &mut [u8]) -> isize {
+        // SAFETY: `buf` is valid for its length.
+        unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) }
+    }
+}
