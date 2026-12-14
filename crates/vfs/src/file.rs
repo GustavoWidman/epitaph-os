@@ -2,7 +2,8 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::BitOr;
+use core::any::Any;
+use core::ops::{BitAnd, BitOr};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx};
@@ -16,7 +17,7 @@ use crate::{Dev, Errno, FileType, Inode, Result, WriteAt, PAGE_SIZE};
 ///
 /// Blocking and wakeups are the implementation's business; `file` carries
 /// the status flags, `O_NONBLOCK` among them.
-pub trait FileOps: Send + Sync {
+pub trait FileOps: Send + Sync + Any {
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> Result<usize>;
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> Result<usize>;
@@ -28,6 +29,12 @@ pub trait FileOps: Send + Sync {
 
     /// The events the file is ready for now.
     fn poll(&self, file: &OpenFile) -> PollEvents;
+
+    /// Where the file announces changes to what `poll` returns. `None` for
+    /// a file that is always ready, which `epoll` refuses with `EPERM`.
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        None
+    }
 
     /// Runs once, when the last descriptor and reference to `file` goes.
     fn release(&self, _file: &OpenFile) {}
@@ -86,6 +93,34 @@ impl AnonymousInode {
     }
 }
 
+/// The list of [`Watcher`]s of one file's readiness, which the kernel keeps
+/// and the VFS only hands out.
+pub trait PollHead: Send + Sync {
+    /// Calls `watcher` whenever one of `events`, or `ERR` or `HUP`, may have
+    /// become ready, until `unwatch`.
+    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents);
+
+    /// Stops every call to `watcher`, known by its address.
+    fn unwatch(&self, watcher: &Arc<dyn Watcher>);
+}
+
+/// Something that waits for readiness: a task in `poll` or a blocking
+/// call, or an `epoll` interest.
+pub trait Watcher: Send + Sync {
+    /// Some of `events` may have become ready. It runs under the head's
+    /// lock, maybe in an interrupt handler, so it must not block.
+    fn wake(self: Arc<Self>, events: PollEvents);
+
+    /// The open file description it was hooked to with
+    /// [`OpenFile::on_release`] is going away.
+    fn released(self: Arc<Self>) {}
+}
+
+/// Whether `a` and `b` are the same watcher.
+pub fn same_watcher(a: &Arc<dyn Watcher>, b: &Arc<dyn Watcher>) -> bool {
+    core::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
+
 /// How the VFS reaches the kernel's [`FileOps`] when a path opens a special
 /// file.
 pub trait SpecialFiles: Send + Sync {
@@ -109,10 +144,24 @@ impl PollEvents {
     pub const HUP: PollEvents = PollEvents(0x10);
     pub const NVAL: PollEvents = PollEvents(0x20);
     pub const RDNORM: PollEvents = PollEvents(0x40);
+    pub const RDBAND: PollEvents = PollEvents(0x80);
     pub const WRNORM: PollEvents = PollEvents(0x100);
+    pub const WRBAND: PollEvents = PollEvents(0x200);
+    pub const RDHUP: PollEvents = PollEvents(0x2000);
 
     pub const fn contains(self, other: PollEvents) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    pub const fn intersects(self, other: PollEvents) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+impl BitAnd for PollEvents {
+    type Output = PollEvents;
+    fn bitand(self, other: PollEvents) -> PollEvents {
+        PollEvents(self.0 & other.0)
     }
 }
 
@@ -203,6 +252,8 @@ pub struct OpenFile {
     io: Io,
     flags: AtomicU32,
     offset: Mutex<u64>,
+    /// What hears of the description going away: `epoll` interests in it.
+    release_hooks: Mutex<Vec<Arc<dyn Watcher>>>,
 }
 
 impl OpenFile {
@@ -235,7 +286,41 @@ impl OpenFile {
             io,
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
             offset: Mutex::new(0),
+            release_hooks: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The kernel object behind a file without inode data, such as a pipe
+    /// end or a socket.
+    pub fn ops(&self) -> Option<&Arc<dyn FileOps>> {
+        match &self.io {
+            Io::Ops(_, ops) => Some(ops),
+            _ => None,
+        }
+    }
+
+    /// The kernel object behind the file if it is a `T`.
+    pub fn ops_as<T: FileOps>(&self) -> Option<Arc<T>> {
+        let ops: Arc<dyn Any + Send + Sync> = self.ops()?.clone();
+        ops.downcast::<T>().ok()
+    }
+
+    /// Where the file announces readiness changes; `None` for a file that
+    /// is always ready.
+    pub fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        self.ops()?.poll_head()
+    }
+
+    /// Calls `hook.released()` when the description goes away, unless
+    /// `forget_release` takes the hook back first.
+    pub fn on_release(&self, hook: Arc<dyn Watcher>) {
+        self.release_hooks.lock().push(hook);
+    }
+
+    pub fn forget_release(&self, hook: &Arc<dyn Watcher>) {
+        self.release_hooks
+            .lock()
+            .retain(|other| !same_watcher(other, hook));
     }
 
     /// The location it was opened by; `None` for an anonymous description.
@@ -479,6 +564,9 @@ impl OpenFile {
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        for hook in core::mem::take(&mut *self.release_hooks.lock()) {
+            hook.released();
+        }
         if let Io::Ops(_, ops) = &self.io {
             ops.release(self);
         }
