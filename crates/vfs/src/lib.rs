@@ -17,6 +17,7 @@ extern crate alloc;
 mod cred;
 mod inode;
 mod page;
+pub mod tmpfs;
 
 pub use abi::Errno;
 
