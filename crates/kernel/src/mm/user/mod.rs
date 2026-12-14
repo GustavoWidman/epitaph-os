@@ -280,17 +280,7 @@ impl AddressSpace {
         if end > USER_END {
             return Err(Errno::ENOMEM);
         }
-        let mut covered = start;
-        for vma in self.vmas.range(..end).map(|(_, vma)| vma) {
-            if vma.end.as_u64() <= covered {
-                continue;
-            }
-            if vma.start.as_u64() > covered {
-                return Err(Errno::ENOMEM);
-            }
-            covered = vma.end.as_u64();
-        }
-        if covered < end {
+        if !self.covers(start, end) {
             return Err(Errno::ENOMEM);
         }
 
@@ -397,6 +387,132 @@ impl AddressSpace {
             });
         }
         result.map(|()| child)
+    }
+
+    /// Whether mappings cover `start..end` without a hole.
+    pub fn covers(&self, start: u64, end: u64) -> bool {
+        let mut covered = start;
+        for vma in self.vmas.range(..end).map(|(_, vma)| vma) {
+            if vma.end.as_u64() <= covered {
+                continue;
+            }
+            if vma.start.as_u64() > covered {
+                return false;
+            }
+            covered = vma.end.as_u64();
+        }
+        covered >= end
+    }
+
+    /// `mremap`: resizes the mapping at `old` from `old_len` to `new_len`
+    /// bytes, growing it in place when the pages after it are free and
+    /// otherwise moving it, with its pages, where `to` says. The old range
+    /// must lie in one mapping.
+    pub fn remap(
+        &mut self,
+        old: VirtAddr,
+        old_len: usize,
+        new_len: usize,
+        to: Option<Placement>,
+    ) -> Result<VirtAddr, Errno> {
+        if !old.is_page_aligned() {
+            return Err(Errno::EINVAL);
+        }
+        let old_len = page_ceil(old_len as u64).ok_or(Errno::EINVAL)?;
+        let new_len = page_ceil(new_len as u64).ok_or(Errno::EINVAL)?;
+        if old_len == 0 || new_len == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let start = old.as_u64();
+        let old_end = start.checked_add(old_len).ok_or(Errno::EFAULT)?;
+        let vma = self.vma_at(old).ok_or(Errno::EFAULT)?;
+        if vma.end.as_u64() < old_end {
+            return Err(Errno::EFAULT);
+        }
+        let growable = match &vma.backing {
+            Backing::Anonymous => true,
+            Backing::Object { object, .. } => object.file().is_some(),
+        };
+        let fixed = matches!(to, Some(Placement::Fixed(_)));
+
+        if new_len <= old_len && !fixed {
+            if new_len < old_len {
+                self.remove_range(start + new_len, old_end);
+            }
+            return Ok(old);
+        }
+        let new_end = start.checked_add(new_len).filter(|&end| end <= USER_END);
+        if !fixed && growable {
+            if let Some(new_end) = new_end {
+                if !self.overlaps(old_end, new_end) {
+                    self.split_at(start);
+                    self.split_at(old_end);
+                    let vma = self.vmas.get_mut(&start).expect("split at the start");
+                    vma.end = VirtAddr::new(new_end);
+                    return Ok(old);
+                }
+            }
+        }
+        let Some(placement) = to else {
+            return Err(Errno::ENOMEM);
+        };
+        if !growable && new_len > old_len {
+            return Err(Errno::ENOMEM);
+        }
+        self.move_range(start, old_end, new_len, placement)
+    }
+
+    /// Moves the mapping `start..end` and its pages to a place for
+    /// `new_len` bytes, which `placement` picks, and returns that place.
+    fn move_range(
+        &mut self,
+        start: u64,
+        end: u64,
+        new_len: u64,
+        placement: Placement,
+    ) -> Result<VirtAddr, Errno> {
+        self.split_at(start);
+        self.split_at(end);
+        let mut moved = self.vmas.remove(&start).expect("split at the start");
+        let target = match placement {
+            Placement::Fixed(addr) => {
+                let target = checked_range(addr, new_len)?;
+                if target < end && start < target + new_len {
+                    self.vmas.insert(start, moved);
+                    return Err(Errno::EINVAL);
+                }
+                self.remove_range(target, target + new_len);
+                Some(target)
+            }
+            _ => self.find_gap(new_len, MMAP_BASE),
+        };
+        let Some(target) = target else {
+            self.vmas.insert(start, moved);
+            return Err(Errno::ENOMEM);
+        };
+        let root = self.root;
+        let kept = (end - start).min(new_len);
+        let mut leaves = Vec::new();
+        paging::leaves(root, VirtAddr::new(start), VirtAddr::new(end), |leaf| {
+            leaves.push(leaf)
+        });
+        let mut failed = false;
+        for leaf in leaves {
+            let _ = paging::unmap(root, leaf.virt);
+            let offset = leaf.virt.as_u64() - start;
+            let moved_to = VirtAddr::new(target + offset);
+            if offset >= kept || paging::map(root, moved_to, leaf.frame, leaf.flags).is_err() {
+                failed |= offset < kept;
+                frame::put_frames(leaf.frame);
+            }
+        }
+        moved.start = VirtAddr::new(target);
+        moved.end = VirtAddr::new(target + new_len);
+        self.vmas.insert(target, moved);
+        if failed {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(VirtAddr::new(target))
     }
 
     fn overlaps(&self, start: u64, end: u64) -> bool {
