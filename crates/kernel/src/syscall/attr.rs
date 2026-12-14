@@ -164,10 +164,104 @@ pub(super) fn unmap_truncated(location: &Path) {
     process::for_each_mm(|mm| mm.with(|space| space.file_truncated(location.inode(), pages)));
 }
 
-/// `fsync`, `fdatasync` and `syncfs`: every file lives in memory, so there
-/// is nothing to write back once the descriptor is valid.
-pub fn fsync(fd: i32) -> Result {
-    file(fd)?;
+/// `fsync`, and `fdatasync` with `datasync`: makes the file's data, and
+/// its metadata, durable. A file whose data lives in memory has nothing
+/// to write.
+pub fn fsync(fd: i32, datasync: bool) -> Result {
+    if let Some(location) = file(fd)?.path() {
+        location.inode().fsync(datasync)?;
+    }
+    Ok(0)
+}
+
+/// `syncfs`: makes everything the filesystem of `fd` holds durable.
+pub fn syncfs(fd: i32) -> Result {
+    if let Some(location) = file(fd)?.path() {
+        location.filesystem().sync()?;
+    }
+    Ok(0)
+}
+
+const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
+const SYNC_FILE_RANGE_WRITE: u32 = 2;
+const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
+
+/// `sync_file_range`: a write that waits for the disk makes the file's
+/// data durable, which is all of it here; the other requests change
+/// nothing a caller can see.
+pub fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> Result {
+    let all = SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER;
+    if flags & !all != 0 || offset < 0 || len < 0 || offset.checked_add(len).is_none() {
+        return Err(Errno::EINVAL);
+    }
+    let file = file(fd)?;
+    let location = file.path().ok_or(Errno::ESPIPE)?;
+    match location.file_type() {
+        vfs::FileType::Regular | vfs::FileType::Directory | vfs::FileType::BlockDevice => {}
+        _ => return Err(Errno::ESPIPE),
+    }
+    let wait = SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER;
+    if flags & wait == wait {
+        location.inode().fsync(true)?;
+    }
+    Ok(0)
+}
+
+/// `fallocate`: room for a range of a regular file, a hole punched in it,
+/// or a range zeroed, as the file's filesystem supports.
+pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
+    if offset < 0 || len <= 0 {
+        return Err(Errno::EINVAL);
+    }
+    let file = file(fd)?;
+    if !file.access().is_some_and(|access| access.writable()) {
+        return Err(Errno::EBADF);
+    }
+    let location = file.path().ok_or(Errno::ESPIPE)?;
+    match location.file_type() {
+        vfs::FileType::Regular => {}
+        vfs::FileType::Directory => return Err(Errno::EISDIR),
+        vfs::FileType::Fifo | vfs::FileType::Socket => return Err(Errno::ESPIPE),
+        _ => return Err(Errno::ENODEV),
+    }
+    if location.read_only() {
+        return Err(Errno::EROFS);
+    }
+    location
+        .inode()
+        .fallocate(mode, offset as u64, len as u64)?;
+    if mode & 0x2 != 0 || mode & 0x10 != 0 {
+        unmap_truncated(location);
+    }
+    Ok(0)
+}
+
+const MNT_FORCE: u32 = 1;
+const MNT_DETACH: u32 = 2;
+const MNT_EXPIRE: u32 = 4;
+const UMOUNT_NOFOLLOW: u32 = 8;
+
+/// `umount2`: takes the mount at `target` out of the tree; `EBUSY` while
+/// it is in use, unless `MNT_DETACH` lets it go once it no longer is.
+pub fn umount2(target: u64, flags: u32) -> Result {
+    if flags & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0
+        || flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0
+    {
+        return Err(Errno::EINVAL);
+    }
+    if !current().process().cred().is_root() {
+        return Err(Errno::EPERM);
+    }
+    if flags & MNT_EXPIRE != 0 {
+        return Err(Errno::EAGAIN);
+    }
+    let target = read_path(target)?;
+    let follow = match flags & UMOUNT_NOFOLLOW {
+        0 => AtFlags::empty(),
+        _ => AtFlags::AT_SYMLINK_NOFOLLOW,
+    };
+    let at = with_caller(|caller| lookup(caller, AT_FDCWD, &target, follow))?;
+    vfs().unmount(at, flags & MNT_DETACH != 0)?;
     Ok(0)
 }
 
@@ -261,8 +355,8 @@ const MS_RELATIME: u64 = 1 << 21;
 const MS_STRICTATIME: u64 = 1 << 24;
 const MS_MGC_VAL: u64 = 0xc0ed_0000;
 /// The flags that only qualify a mount, which every mount here takes and
-/// ignores but `MS_RDONLY`: a disk filesystem mounts only read-only, the
-/// others read-write, and access times follow `relatime`.
+/// ignores but `MS_RDONLY`, which a disk filesystem follows: the others
+/// mount read-write, and access times follow `relatime`.
 const QUALIFIERS: u64 = MS_RDONLY
     | MS_NOSUID
     | MS_NODEV
@@ -274,8 +368,9 @@ const QUALIFIERS: u64 = MS_RDONLY
     | MS_STRICTATIME;
 
 /// `mount` of a new tmpfs or procfs, of the devtmpfs, or of the ext4 on
-/// the block device `source`, on a directory; and `MS_MOVE` of a mount to
-/// another directory. A remount changes nothing; bind mounts and other
+/// the block device `source`, on a directory; `MS_MOVE` of a mount to
+/// another directory; and `MS_REMOUNT`, which makes an ext4 read-only or
+/// read-write and changes nothing for the others. Bind mounts and other
 /// filesystems fail.
 pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> Result {
     let flags = if flags & 0xffff_0000 == MS_MGC_VAL {
@@ -289,6 +384,7 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R
     let target = read_path(target)?;
     let at = with_caller(|caller| lookup(caller, AT_FDCWD, &target, AtFlags::empty()))?;
     if flags & MS_REMOUNT != 0 {
+        at.filesystem().remount(flags & MS_RDONLY != 0)?;
         return Ok(0);
     }
     if flags & MS_MOVE != 0 {
@@ -400,24 +496,51 @@ pub fn listxattr(target: XattrTarget, list: u64, size: u64) -> Result {
     xattr_out(&names, list, size)
 }
 
-/// Setting an extended attribute is not supported: `EROFS` on a
-/// read-only filesystem, as there, and `EOPNOTSUPP` elsewhere.
-pub fn setxattr(target: XattrTarget) -> Result {
-    if target
-        .resolve()?
-        .is_some_and(|location| location.read_only())
-    {
+/// Whether the caller may change attribute `name` of `location`: a
+/// `user.` attribute needs write permission on a regular file or a
+/// directory, the others root.
+fn may_change_xattr(location: &Path, name: &[u8]) -> Result<()> {
+    if location.read_only() {
         return Err(Errno::EROFS);
     }
-    Err(Errno::EOPNOTSUPP)
+    let meta = location.metadata();
+    with_caller(|caller| {
+        if name.starts_with(b"user.") {
+            if !matches!(
+                meta.file_type,
+                vfs::FileType::Regular | vfs::FileType::Directory
+            ) {
+                return Err(Errno::EPERM);
+            }
+            return caller.cred.check(&meta, vfs::Access::WRITE);
+        }
+        match caller.cred.is_root() {
+            true => Ok(()),
+            false => Err(Errno::EPERM),
+        }
+    })
 }
 
-pub fn removexattr(target: XattrTarget) -> Result {
-    if target
-        .resolve()?
-        .is_some_and(|location| location.read_only())
-    {
-        return Err(Errno::EROFS);
+/// `setxattr`: `flags` is `XATTR_CREATE`, `XATTR_REPLACE` or 0.
+pub fn setxattr(target: XattrTarget, name: u64, value: u64, size: u64, flags: u32) -> Result {
+    let location = target.resolve()?.ok_or(Errno::EOPNOTSUPP)?;
+    let name = xattr_name(name)?;
+    if flags & !(vfs::XATTR_CREATE | vfs::XATTR_REPLACE) != 0 {
+        return Err(Errno::EINVAL);
     }
-    Err(Errno::ENODATA)
+    if size as usize > XATTR_SIZE_MAX {
+        return Err(Errno::E2BIG);
+    }
+    let value = uaccess::read_vec(value, size as usize)?;
+    may_change_xattr(&location, &name)?;
+    location.inode().setxattr(&name, &value, flags)?;
+    Ok(0)
+}
+
+pub fn removexattr(target: XattrTarget, name: u64) -> Result {
+    let location = target.resolve()?.ok_or(Errno::EOPNOTSUPP)?;
+    let name = xattr_name(name)?;
+    may_change_xattr(&location, &name)?;
+    location.inode().removexattr(&name)?;
+    Ok(0)
 }

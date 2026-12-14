@@ -341,8 +341,10 @@ pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
     }
 }
 
-/// `sync`: tmpfs and devfs hold everything in memory already.
+/// `sync`: commits every disk filesystem; the others hold everything in
+/// memory already.
 pub fn sync() -> Result {
+    crate::fs::ext4::sync_all();
     Ok(0)
 }
 
