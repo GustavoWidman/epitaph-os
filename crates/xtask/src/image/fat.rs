@@ -5,13 +5,14 @@ use std::process::Command;
 
 use gpt::disk::LogicalBlockSize;
 
-use super::config::{mtools_image_arg, ESP_OFFSET_BYTES, IMAGE_SIZE_BYTES};
+use super::config::{layout, mtools_image_arg, ESP_OFFSET_BYTES};
 use crate::utils::run_command;
 
 const SECTOR_SIZE: u64 = 512;
-const ESP_END_BYTES: u64 = 65 * 1024 * 1024;
-
-pub(crate) fn create_fat_image(image_path: &Path) -> Result<(), String> {
+/// Creates a GPT image with one FAT ESP large enough for files of
+/// `content_bytes` in all.
+pub(crate) fn create_fat_image(image_path: &Path, content_bytes: u64) -> Result<(), String> {
+    let (esp_end, image_size) = layout(content_bytes);
     if let Some(parent) = image_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
@@ -20,11 +21,11 @@ pub(crate) fn create_fat_image(image_path: &Path) -> Result<(), String> {
     let image = File::create(image_path)
         .map_err(|err| format!("failed to create {}: {err}", image_path.display()))?;
     image
-        .set_len(IMAGE_SIZE_BYTES)
+        .set_len(image_size)
         .map_err(|err| format!("failed to size {}: {err}", image_path.display()))?;
     drop(image);
 
-    write_gpt(image_path)?;
+    write_gpt(image_path, esp_end, image_size)?;
 
     let mtools_image = mtools_image_arg(image_path)?;
     run_command(
@@ -33,7 +34,7 @@ pub(crate) fn create_fat_image(image_path: &Path) -> Result<(), String> {
     )
 }
 
-fn write_gpt(image_path: &Path) -> Result<(), String> {
+fn write_gpt(image_path: &Path, esp_end: u64, image_size: u64) -> Result<(), String> {
     let mut image = OpenOptions::new()
         .read(true)
         .write(true)
@@ -41,9 +42,9 @@ fn write_gpt(image_path: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to open {}: {err}", image_path.display()))?;
 
     let esp_first_lba = ESP_OFFSET_BYTES / SECTOR_SIZE;
-    let esp_length_lba = (ESP_END_BYTES - ESP_OFFSET_BYTES) / SECTOR_SIZE;
+    let esp_length_lba = (esp_end - ESP_OFFSET_BYTES) / SECTOR_SIZE;
     let protective_mbr = gpt::mbr::ProtectiveMBR::with_lb_size(
-        u32::try_from((IMAGE_SIZE_BYTES / SECTOR_SIZE) - 1).unwrap_or(u32::MAX),
+        u32::try_from((image_size / SECTOR_SIZE) - 1).unwrap_or(u32::MAX),
     );
     protective_mbr.overwrite_lba0(&mut image).map_err(|err| {
         format!(
