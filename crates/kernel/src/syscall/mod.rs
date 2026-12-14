@@ -155,6 +155,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::restart_syscall => time::restart_syscall(),
         Sysno::poll => poll::poll(a0, a1, a2 as i32),
         Sysno::ppoll => poll::ppoll(a0, a1, a2, a3, a4),
+        Sysno::select => poll::select(a0 as i32, [a1, a2, a3], a4),
+        Sysno::pselect6 => poll::pselect6(a0 as i32, [a1, a2, a3], a4, a5),
         Sysno::getresuid => process::getresuid(a0, a1, a2),
         Sysno::getresgid => process::getresgid(a0, a1, a2),
         Sysno::prctl => process::prctl(a0 as u32, a1, a2),

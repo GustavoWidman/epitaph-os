@@ -1,38 +1,147 @@
-//! Readiness changes for `poll`. Every file whose readiness can change
-//! calls `notify`; a poller re-checks its files whenever the generation
-//! moves. One queue for all files keeps the files free of poller lists, at
-//! the price of waking pollers that wait on other files.
+//! Readiness. Every file whose readiness changes owns a `Head`: the
+//! watchers of that file, each with the events it asked about. A change
+//! calls `notify` with the events it may have made ready, which reaches
+//! only the watchers of that file that asked about one of them.
+//!
+//! A watcher is a task that blocks in `poll`, `select` or a call on the
+//! file itself, or an `epoll` interest. A task watches with itself, so a
+//! wait allocates nothing once its head has room for it.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
+use vfs::{same_watcher, PollEvents, PollHead, Watcher};
 
 use crate::{
     process::signal::{self, Restart},
-    sched::WaitQueue,
-    time::Instant,
+    sched::{self, Task},
+    sync::IrqSpinLock,
+    time::{self, Instant},
 };
 
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-static POLLERS: WaitQueue = WaitQueue::new();
+/// What every watcher hears whether or not it asked.
+pub const ALWAYS: PollEvents = PollEvents(PollEvents::ERR.0 | PollEvents::HUP.0);
 
-/// The value `wait` compares against: read it before checking the files.
-pub fn generation() -> u64 {
-    GENERATION.load(Ordering::Acquire)
+struct Entry {
+    watcher: Arc<dyn Watcher>,
+    events: PollEvents,
 }
 
-/// Some file may have become ready.
-pub fn notify() {
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-    POLLERS.wake_all();
+/// The watchers of one file.
+pub struct Head {
+    watchers: IrqSpinLock<Vec<Entry>>,
 }
 
-/// Blocks until a `notify` after `seen` was read, or `deadline` passes,
-/// and reports whether a notification came. A signal interrupts the wait
-/// with `EINTR`; the call restarts only when no handler runs.
-pub fn wait(seen: u64, deadline: Option<Instant>) -> Result<bool, Errno> {
-    let woke = signal::wait(&POLLERS, deadline, Restart::NoHandler, || {
-        (generation() != seen).then_some(())
-    })?;
-    Ok(woke.is_some())
+impl Head {
+    pub const fn new() -> Head {
+        Head {
+            watchers: IrqSpinLock::new(Vec::new()),
+        }
+    }
+
+    /// `events` may have become ready: wakes the watchers that asked about
+    /// any of them. Call it after the change, outside the file's own lock.
+    pub fn notify(&self, events: PollEvents) {
+        let watchers = self.watchers.lock();
+        for entry in watchers.iter() {
+            if entry.events.intersects(events) {
+                entry.watcher.clone().wake(events);
+            }
+        }
+    }
+
+    /// Blocks the calling user thread until `ready` returns a value, and
+    /// checks it again whenever one of `events` is announced. `Ok(None)`
+    /// once `deadline` passes; a signal interrupts the wait with `EINTR`,
+    /// restarting as `restart` says.
+    pub fn wait<T>(
+        &self,
+        events: PollEvents,
+        deadline: Option<Instant>,
+        restart: Restart,
+        ready: impl FnMut() -> Option<T>,
+    ) -> Result<Option<T>, Errno> {
+        self.wait_as(events, deadline, Some(restart), ready)
+    }
+
+    /// `wait` for a kernel thread, which no signal interrupts.
+    pub fn wait_kernel<T>(
+        &self,
+        events: PollEvents,
+        deadline: Option<Instant>,
+        ready: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        self.wait_as(events, deadline, None, ready)
+            .expect("only a signal fails a wait")
+    }
+
+    fn wait_as<T>(
+        &self,
+        events: PollEvents,
+        deadline: Option<Instant>,
+        restart: Option<Restart>,
+        mut ready: impl FnMut() -> Option<T>,
+    ) -> Result<Option<T>, Errno> {
+        if let Some(value) = ready() {
+            return Ok(Some(value));
+        }
+        let watcher: Arc<dyn Watcher> = sched::current();
+        self.watch(watcher.clone(), events);
+        let result = block(deadline, restart, ready);
+        self.unwatch(&watcher);
+        result
+    }
+}
+
+impl Default for Head {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PollHead for Head {
+    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
+        let events = events | ALWAYS;
+        self.watchers.lock().push(Entry { watcher, events });
+    }
+
+    fn unwatch(&self, watcher: &Arc<dyn Watcher>) {
+        self.watchers
+            .lock()
+            .retain(|entry| !same_watcher(&entry.watcher, watcher));
+    }
+}
+
+impl Watcher for Task {
+    fn wake(self: Arc<Self>, _events: PollEvents) {
+        self.set_woken();
+        sched::wake(&self);
+    }
+}
+
+/// Blocks the calling task, which already watches every head that can
+/// make `ready` change, until `ready` returns a value. `Ok(None)` once
+/// `deadline` passes. With `restart`, a signal interrupts the wait with
+/// `EINTR`; without, only for a kernel thread, nothing does.
+pub fn block<T>(
+    deadline: Option<Instant>,
+    restart: Option<Restart>,
+    mut ready: impl FnMut() -> Option<T>,
+) -> Result<Option<T>, Errno> {
+    let task = sched::current();
+    let interrupted = || restart.is_some() && signal::pending();
+    loop {
+        // Cleared before the check, so a wake during the check is kept.
+        task.take_woken();
+        if let Some(value) = ready() {
+            return Ok(Some(value));
+        }
+        if deadline.is_some_and(|deadline| time::now() >= deadline) {
+            return Ok(None);
+        }
+        if let Some(restart) = restart.filter(|_| interrupted()) {
+            return Err(signal::interrupted(restart));
+        }
+        sched::sleep_until_woken(deadline, || task.is_woken() || interrupted());
+    }
 }

@@ -8,22 +8,23 @@
 //! foreground process group, and a background group that reads, or writes
 //! under `TOSTOP`, gets `SIGTTIN` or `SIGTTOU`.
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{Errno, FlushQueue, Ioctl, LocalFlags, Signal, Termios, Winsize};
 use spin::Once;
 use tty::{Read, Tty};
-use vfs::{FileOps, OpenFile, PollEvents};
+use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{
     arch::{Arch, CurrentArch, Serial},
-    console, poll,
+    console,
+    poll::Head,
     process::{
         self,
         signal::{self, Restart, SIG_IGN, SI_KERNEL},
         Pid,
     },
-    sched::WaitQueue,
     sync::IrqSpinLock,
     time, uaccess,
 };
@@ -38,10 +39,14 @@ static CONSOLE: Once<IrqSpinLock<Console>> = Once::new();
 /// Moves whenever readers may find new input, or must restart a `VTIME`
 /// timer.
 static INPUT: AtomicU64 = AtomicU64::new(0);
-static READERS: WaitQueue = WaitQueue::new();
+/// Readers and pollers wait here for `IN`; output never waits.
+static HEAD: Once<Arc<Head>> = Once::new();
+
+const INPUT_READY: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 
 /// Sets up the line discipline. Runs before the receive interrupt is on.
 pub fn init() {
+    HEAD.call_once(|| Arc::new(Head::new()));
     CONSOLE.call_once(|| {
         IrqSpinLock::new(Console {
             tty: Tty::new(),
@@ -52,6 +57,10 @@ pub fn init() {
 
 fn console() -> &'static IrqSpinLock<Console> {
     CONSOLE.get().expect("console tty not initialized")
+}
+
+fn head() -> &'static Arc<Head> {
+    HEAD.get().expect("console tty not initialized")
 }
 
 /// The leader of session `sid` has exited: the console stops being its
@@ -154,8 +163,7 @@ pub(crate) fn receive() {
     }
     if wake {
         INPUT.fetch_add(1, Ordering::AcqRel);
-        READERS.wake_all();
-        poll::notify();
+        head().notify(INPUT_READY);
     }
 }
 
@@ -175,8 +183,8 @@ fn transmit(tty: &mut Tty) {
 /// input, honoring canonical mode, `VMIN` and `VTIME`.
 pub fn read(buf: &mut [u8]) -> usize {
     read_input(buf, false, |seen, deadline| {
-        Ok(READERS
-            .wait_until_deadline(deadline, || woken(seen))
+        Ok(head()
+            .wait_kernel(INPUT_READY, deadline, || woken(seen))
             .is_some())
     })
     .unwrap_or(0)
@@ -187,7 +195,9 @@ pub fn read(buf: &mut [u8]) -> usize {
 fn read_user(buf: &mut [u8], nonblocking: bool) -> Result<usize, Errno> {
     check_foreground(Signal::SIGTTIN)?;
     read_input(buf, nonblocking, |seen, deadline| {
-        Ok(signal::wait(&READERS, deadline, Restart::Sys, || woken(seen))?.is_some())
+        Ok(head()
+            .wait(INPUT_READY, deadline, Restart::Sys, || woken(seen))?
+            .is_some())
     })
 }
 
@@ -237,8 +247,7 @@ fn write_unchecked(buf: &[u8]) -> usize {
 /// Input became readable without a new byte, as after a mode change.
 fn input_changed() {
     INPUT.fetch_add(1, Ordering::AcqRel);
-    READERS.wake_all();
-    poll::notify();
+    head().notify(INPUT_READY);
 }
 
 fn ioctl(cmd: u32, arg: u64) -> Result<u64, Errno> {
@@ -371,6 +380,10 @@ impl FileOps for ConsoleFile {
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         ioctl(cmd, arg)
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(head().clone())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
