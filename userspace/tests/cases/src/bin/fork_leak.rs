@@ -1,17 +1,18 @@
 //! Starting a program and reaping it gives back every page the kernel took
 //! for it. The free memory `sysinfo` reports must not fall by more than the
-//! threshold across 400 rounds of `/bin/true`, measured after a warm-up that
-//! fills caches. Leaking one 4 KiB page per round loses 1600 KiB, and one
-//! 32 KiB kernel stack per round 12.5 MiB. Free memory on Linux moves by a
-//! few hundred KiB either way over the same rounds.
+//! threshold across 250 rounds of `/bin/true`, measured after a warm-up that
+//! fills caches. Leaking one 4 KiB page per round loses 1000 KiB, and one
+//! 32 KiB kernel stack per round 7.8 MiB. Free memory on Linux moves by a
+//! few hundred KiB either way over the same rounds. The rounds fit the
+//! runner's 10 s limit on an unoptimized kernel under emulation.
 
 use std::process::Command;
 
 use cases::fail;
 
-const WARM_UP: usize = 200;
-const ROUNDS: usize = 400;
-const THRESHOLD_KIB: i64 = 1024;
+const WARM_UP: usize = 100;
+const ROUNDS: usize = 250;
+const THRESHOLD_KIB: i64 = 768;
 
 /// `struct sysinfo` on 64-bit Linux.
 #[repr(C)]
