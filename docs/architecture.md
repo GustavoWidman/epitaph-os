@@ -120,4 +120,4 @@ Both architectures discover hardware through ACPI, which OVMF and AAVMF provide.
 
 ## Tests
 
-`cargo xtask test` boots each test in QEMU for both architectures and checks the serial output. Tests check behavior that a user can see: the kernel boots, a program runs, a shell pipeline prints the right line. Pure crates, such as `abi`, also have host unit tests through `cargo test`.
+`cargo xtask test` boots QEMU for both architectures and reads one result per test from the serial console, in the record protocol of [testing.md](testing.md). Kernel tests run in one boot of the `ktest` kernel. Userspace tests run under the nixpkgs Linux kernel first and then under Epitaph, so a test proves what Linux does before Epitaph has to match it. Tests check behavior that a user can see: the kernel boots, a program runs, a shell pipeline prints the right line. Pure crates, such as `abi`, also have host unit tests through `cargo test`.
