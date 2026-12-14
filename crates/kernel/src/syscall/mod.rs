@@ -163,6 +163,11 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
             event::epoll_pwait(personality, fd(a0), a1, a2 as i32, a3 as i32, a4, a5)
         }
         Sysno::epoll_pwait2 => event::epoll_pwait2(personality, fd(a0), a1, a2 as i32, a3, a4, a5),
+        Sysno::eventfd2 => event::eventfd2(a0 as u32, a1 as u32),
+        Sysno::timerfd_create => event::timerfd_create(a0 as i32, a1 as u32),
+        Sysno::timerfd_settime => event::timerfd_settime(fd(a0), a1 as u32, a2, a3),
+        Sysno::timerfd_gettime => event::timerfd_gettime(fd(a0), a1),
+        Sysno::signalfd4 => event::signalfd4(fd(a0), a1, a2, a3 as u32),
         Sysno::select => poll::select(a0 as i32, [a1, a2, a3], a4),
         Sysno::pselect6 => poll::pselect6(a0 as i32, [a1, a2, a3], a4, a5),
         Sysno::getresuid => process::getresuid(a0, a1, a2),

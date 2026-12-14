@@ -3,18 +3,21 @@
 use alloc::sync::Arc;
 use core::time::Duration;
 
-use abi::{EpollCtl, EpollEvent, Errno, EventFlags, OpenFlags, Personality};
+use abi::{EpollCtl, EpollEvent, Errno, EventFlags, Itimerspec, OpenFlags, Personality};
 use vfs::{FileOps, OpenFile, PollEvents};
 
 use super::{
     poll::with_sigmask,
-    time::{deadline_after, read_duration},
+    time::{deadline_after, read_duration, timespec},
     Result,
 };
 use crate::{
     epoll::{Control, Epoll},
+    eventfd::EventFd,
     process::{current, signal::Restart},
+    signalfd::SignalFd,
     time::Instant,
+    timerfd::{Setting, TimerClock, TimerFd},
     uaccess,
 };
 
@@ -169,4 +172,102 @@ fn wait(
         .head()
         .wait(PollEvents::IN, deadline, Restart::Never, harvest)?;
     ready.unwrap_or(Ok(0))
+}
+
+/// The descriptor flags of an event file, `EINVAL` for any other bit than
+/// `extra` allows.
+fn descriptor_flags(flags: u32, extra: u32) -> Result<(bool, bool)> {
+    let cloexec = OpenFlags::O_CLOEXEC.0;
+    let nonblock = OpenFlags::O_NONBLOCK.0;
+    if flags & !(cloexec | nonblock | extra) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok((flags & nonblock != 0, flags & cloexec != 0))
+}
+
+pub fn eventfd2(initial: u32, flags: u32) -> Result {
+    let (nonblocking, cloexec) = descriptor_flags(flags, EventFlags::EFD_SEMAPHORE.0)?;
+    let semaphore = flags & EventFlags::EFD_SEMAPHORE.0 != 0;
+    install(
+        EventFd::new(u64::from(initial), semaphore),
+        nonblocking,
+        cloexec,
+    )
+}
+
+const CLOCK_REALTIME: i32 = 0;
+const CLOCK_MONOTONIC: i32 = 1;
+const CLOCK_BOOTTIME: i32 = 7;
+const CLOCK_REALTIME_ALARM: i32 = 8;
+const CLOCK_BOOTTIME_ALARM: i32 = 9;
+
+pub fn timerfd_create(clock: i32, flags: u32) -> Result {
+    let clock = match clock {
+        CLOCK_REALTIME | CLOCK_REALTIME_ALARM => TimerClock::Realtime,
+        CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => TimerClock::Monotonic,
+        _ => return Err(Errno::EINVAL),
+    };
+    let (nonblocking, cloexec) = descriptor_flags(flags, 0)?;
+    install(TimerFd::new(clock), nonblocking, cloexec)
+}
+
+fn timerfd(fd: i32) -> Result<Arc<TimerFd>> {
+    let file = current().thread().files().get(fd)?;
+    file.ops_as::<TimerFd>().ok_or(Errno::EINVAL)
+}
+
+fn write_setting(address: u64, setting: Setting) -> Result<()> {
+    let spec = Itimerspec {
+        it_interval: timespec(setting.interval),
+        it_value: timespec(setting.value),
+    };
+    uaccess::write(address, &spec)
+}
+
+pub fn timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> Result {
+    let known = EventFlags::TFD_TIMER_ABSTIME.0 | EventFlags::TFD_TIMER_CANCEL_ON_SET.0;
+    if flags & !known != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let timer = timerfd(fd)?;
+    let spec: Itimerspec = uaccess::read(new)?;
+    let duration = |spec: abi::Timespec| {
+        if spec.tv_sec < 0 || !(0..1_000_000_000).contains(&spec.tv_nsec) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Duration::new(spec.tv_sec as u64, spec.tv_nsec as u32))
+    };
+    let setting = Setting {
+        value: duration(spec.it_value)?,
+        interval: duration(spec.it_interval)?,
+    };
+    let absolute = flags & EventFlags::TFD_TIMER_ABSTIME.0 != 0;
+    let previous = timer.set(setting, absolute);
+    if old != 0 {
+        write_setting(old, previous)?;
+    }
+    Ok(0)
+}
+
+pub fn timerfd_gettime(fd: i32, current_value: u64) -> Result {
+    write_setting(current_value, timerfd(fd)?.get())?;
+    Ok(0)
+}
+
+/// `signalfd4`: a new signalfd for the signals at `mask`, or a new mask
+/// for the one at `fd`.
+pub fn signalfd4(fd: i32, mask: u64, set_size: u64, flags: u32) -> Result {
+    if set_size != 8 {
+        return Err(Errno::EINVAL);
+    }
+    let (nonblocking, cloexec) = descriptor_flags(flags, 0)?;
+    let set: u64 = uaccess::read(mask)?;
+    if fd == -1 {
+        return install(SignalFd::new(set), nonblocking, cloexec);
+    }
+    let file = current().thread().files().get(fd)?;
+    file.ops_as::<SignalFd>()
+        .ok_or(Errno::EINVAL)?
+        .set_mask(set);
+    Ok(fd as u64)
 }

@@ -12,6 +12,7 @@
 use alloc::{collections::VecDeque, sync::Arc};
 
 use abi::{Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack, Siginfo, Signal, Sysno};
+use vfs::PollEvents;
 
 use super::{current, exit, Life, Notice, Pid, Process, SignalHandlers, Thread, NSIG, SS_DISABLE};
 use crate::{
@@ -158,6 +159,9 @@ impl Pending {
 fn signal_of(info: &Siginfo) -> Signal {
     Signal(info.si_signo as u32)
 }
+
+/// What a process's signal head announces when a signal is queued.
+const QUEUED: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 
 /// A `siginfo_t` with the header and nothing else.
 pub fn info(signal: Signal, code: i32) -> Siginfo {
@@ -368,6 +372,7 @@ fn generate(
             }
             let user = task.user().expect("a process's tasks are user tasks");
             user.with_signals(|signals| signals.pending.add(info))?;
+            process.signal_head().notify(QUEUED);
             if !blocking {
                 wake(&task);
             }
@@ -383,6 +388,7 @@ fn generate(
                 return Ok(());
             }
             process.pending.lock().add(info)?;
+            process.signal_head().notify(QUEUED);
             if let Some(task) = target {
                 wake(&task);
             }
