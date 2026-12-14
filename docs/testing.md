@@ -35,7 +35,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4` with `-accel tcg,thread=mul
 | Boot | Kernels | CPUs | What it holds |
 | --- | --- | --- | --- |
 | `ktest` | Epitaph | 4, 1 | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. |
-| `user` | Epitaph, Linux | 4; Epitaph also 1 | The test initramfs: `/init` is the test runner, which runs everything under `/tests`, then powers off. |
+| `user` | Epitaph, Linux | 4; Epitaph also 1 | The test initramfs: `/init` is the test runner, which brings the loopback interface up, runs everything under `/tests`, then powers off. |
 | `nix` | Epitaph, Linux | 4 | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils and python3 and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
 | `disk` | Epitaph, Linux | 4 | A data disk with an ext4 root that holds the test runner, the scripts and programs of `userspace/tests/disk`, the nix image's store and fixtures, and an initramfs that mounts it and switches to it. The runner then runs the disk tests and powers off. The machine has 2 GiB. |
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
@@ -126,7 +126,7 @@ fn main() {
 }
 ```
 
-Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails; the last line of output becomes the reason, so print what went wrong to stderr (`cases::fail` does that for programs). A program that needs several CPUs calls `cases::cpu::need(n)`, which skips it on a smaller machine. The runner gives each test 10 seconds, times `EPITAPH_TIMEOUT_SCALE` (xtask writes the scaled limit to `/etc/test-deadline-ms` in the image), and prints the output of a test that does not pass. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
+Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails; the last line of output becomes the reason, so print what went wrong to stderr (`cases::fail` does that for programs). A program that needs several CPUs calls `cases::cpu::need(n)`, which skips it on a smaller machine. The runner gives each test 10 seconds, times `EPITAPH_TIMEOUT_SCALE` (xtask writes the scaled limit to `/etc/test-deadline-ms` in the image), and prints the output of a test that does not pass. Before the first test the runner brings `lo` up, which Linux leaves down until asked, and every image's `/etc/hosts` names 127.0.0.1 and ::1 `localhost`, so a test may use either loopback address; `cases::net` holds the socket calls and kernel structures the network tests share. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
 
 ### A nix test
 
