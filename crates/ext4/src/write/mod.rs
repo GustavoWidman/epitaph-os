@@ -1,28 +1,46 @@
-//! Writing: the running transaction, mount, commit and unmount, and the
-//! types of the calls that change the filesystem.
+//! Writing: the running transaction, mount, commit, checkpoint and
+//! unmount, and the types of the calls that change the filesystem.
 //!
 //! A change reads blocks through the transaction and copies each block it
 //! changes into it, so later reads see the change. Bitmap checksums, group
 //! descriptor checksums of those groups and the superblock's free counts and
 //! checksum are brought up to date once, when the transaction commits.
-//! Blocks freed by the running transaction are not handed out again before
-//! it commits: until then a crash would leave them with their old owner.
+//!
+//! A commit appends the transaction to the journal's log and keeps its
+//! blocks in memory, as the latest committed contents of blocks not yet in
+//! their places, which every read and every change looks at after the
+//! running transaction and before the disk. A checkpoint writes them to
+//! their places once the log runs short of room, and at unmount. A commit
+//! splits into a part that needs the filesystem ([`Filesystem::prepare_commit`]
+//! and [`Filesystem::finish_commit`]) and the writes between them
+//! ([`Commit::write`]), which do not, so changes can go on into a new
+//! running transaction while the last one reaches the disk.
+//!
+//! Blocks freed by a transaction are not handed out again before it has
+//! committed: until then a crash would leave them with their old owner.
+//! When the log still holds a copy of a block the transaction frees, the
+//! transaction revokes it, and the copy leaves memory once the transaction
+//! has committed, so neither replay nor a checkpoint writes it over what
+//! the block holds next.
 
 mod bitmap;
+mod commit;
 mod dir;
 mod extent;
 mod inode;
 mod ops;
 mod xattr;
 
-use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::crc::crc32c;
 use crate::journal::Journal;
 use crate::superblock::{self, INCOMPAT_RECOVER};
 use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Options, Time};
+use bitmap::Runs;
+pub use commit::{Checkpoint, Commit};
 
 /// What a new inode is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,22 +104,37 @@ pub struct Run {
 }
 
 /// The metadata blocks the running transaction changed, by block number.
+/// Each is the transaction's own until it commits, so a change edits it
+/// without a copy; a commit then shares it with the committed blocks and
+/// with the commit's writes.
 #[derive(Default)]
 pub(crate) struct Txn {
-    blocks: BTreeMap<u64, Box<[u8]>>,
+    blocks: BTreeMap<u64, Arc<[u8]>>,
 }
 
-impl Txn {
-    pub(crate) fn get(&self, block: u64) -> Option<&[u8]> {
-        self.blocks.get(&block).map(|bytes| &bytes[..])
-    }
+/// A commit or checkpoint taken out of the filesystem and not yet handed
+/// back.
+enum InFlight {
+    /// The commit of the transaction with this sequence (`None` without a
+    /// journal), and the blocks it freed, which stay out of the allocator's
+    /// reach until it has finished.
+    Commit {
+        sequence: Option<u32>,
+        freed: Runs,
+    },
+    Checkpoint,
 }
 
 /// What a mounted filesystem keeps besides the transaction.
 pub(crate) struct State {
     pub(crate) txn: Txn,
-    /// Blocks the running transaction freed: start and length.
-    freed: BTreeMap<u64, u64>,
+    /// The latest committed contents of blocks not yet in their places:
+    /// those of transactions in the log, and without a journal those of the
+    /// commit being written.
+    committed: BTreeMap<u64, Arc<[u8]>>,
+    /// Blocks the running transaction freed.
+    freed: Runs,
+    in_flight: Option<InFlight>,
     /// Groups whose bitmaps changed, for their checksums.
     dirty_groups: BTreeSet<u32>,
     journal: Option<Journal>,
@@ -121,6 +154,27 @@ pub(crate) struct State {
     clean: bool,
 }
 
+impl State {
+    /// Block `block` as the next commit would leave it, if it differs from
+    /// the disk: from the running transaction, else from the blocks
+    /// committed but not yet in place.
+    pub(crate) fn latest(&self, block: u64) -> Option<&[u8]> {
+        self.txn
+            .blocks
+            .get(&block)
+            .or_else(|| self.committed.get(&block))
+            .map(|bytes| &bytes[..])
+    }
+
+    /// The blocks freed by the commit in flight, if one is.
+    fn committing_freed(&self) -> Option<&Runs> {
+        match &self.in_flight {
+            Some(InFlight::Commit { freed, .. }) => Some(freed),
+            _ => None,
+        }
+    }
+}
+
 impl<S: BlockSource> Filesystem<S> {
     pub(crate) fn state(&mut self) -> Result<&mut State, Error> {
         let state = self.state.as_mut().ok_or(Error::Invalid)?;
@@ -130,8 +184,8 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(state)
     }
 
-    /// Block `block`, in the transaction, to change: copied there from the
-    /// source the first time.
+    /// Block `block`, in the transaction, to change: copied there the first
+    /// time from its committed contents, or the source.
     pub(crate) fn block_mut(&mut self, block: u64) -> Result<&mut [u8], Error> {
         if block >= self.sb.blocks_count {
             return Err(Error::Corrupt("block number"));
@@ -139,13 +193,18 @@ impl<S: BlockSource> Filesystem<S> {
         let shift = self.sb.block_shift;
         let len = self.sb.block_size as usize;
         let state = self.state.as_mut().ok_or(Error::Invalid)?;
-        Ok(match state.txn.blocks.entry(block) {
+        let bytes = match state.txn.blocks.entry(block) {
             alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             alloc::collections::btree_map::Entry::Vacant(entry) => {
-                let bytes = crate::read_exact(&self.source, block << shift, len)?;
-                entry.insert(bytes.to_vec().into_boxed_slice())
+                let bytes = match state.committed.get(&block) {
+                    Some(committed) => committed.clone(),
+                    None => Arc::from(&crate::read_exact(&self.source, block << shift, len)?[..]),
+                };
+                entry.insert(bytes)
             }
-        })
+        };
+        // A block shared with the committed ones is copied here.
+        Ok(Arc::make_mut(bytes))
     }
 
     /// Block `block` in the transaction, zeroed, for a block that held
@@ -156,9 +215,12 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let len = self.sb.block_size as usize;
         let state = self.state.as_mut().ok_or(Error::Invalid)?;
-        let bytes = alloc::vec![0u8; len].into_boxed_slice();
-        state.txn.blocks.insert(block, bytes);
-        Ok(state.txn.blocks.get_mut(&block).expect("just inserted"))
+        state
+            .txn
+            .blocks
+            .insert(block, Arc::from(alloc::vec![0u8; len]));
+        let bytes = state.txn.blocks.get_mut(&block).expect("just inserted");
+        Ok(Arc::make_mut(bytes))
     }
 
     /// The superblock's 1024 bytes, in the transaction.
@@ -266,7 +328,9 @@ impl<S: BlockDevice> Filesystem<S> {
         let orphans = fs.orphan_chain()?;
         fs.state = Some(State {
             txn: Txn::default(),
-            freed: BTreeMap::new(),
+            committed: BTreeMap::new(),
+            freed: Runs::default(),
+            in_flight: None,
             dirty_groups: BTreeSet::new(),
             journal,
             orphans,
@@ -294,100 +358,5 @@ impl<S: BlockDevice> Filesystem<S> {
         fs.release_orphan_file()?;
         fs.commit()?;
         Ok(fs)
-    }
-
-    /// Writes the running transaction to the journal and then to its
-    /// places. Once it returns, the changes survive a crash. A failure
-    /// leaves the filesystem failed: every later change fails with `Io`,
-    /// and a remount replays what the journal holds.
-    pub fn commit(&mut self) -> Result<(), Error> {
-        if self.state()?.txn.blocks.is_empty() {
-            return Ok(());
-        }
-        let state = self.state()?;
-        if state.clean && state.journal.is_some() {
-            state.clean = false;
-            let sb = self.sb_mut()?;
-            let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
-            set32(sb, 0x60, incompat);
-        }
-        self.finish_transaction()?;
-        let result = self.commit_transaction();
-        if result.is_err() {
-            if let Some(state) = self.state.as_mut() {
-                state.failed = true;
-            }
-        }
-        result
-    }
-
-    fn commit_transaction(&mut self) -> Result<(), Error> {
-        let state = self.state.as_mut().ok_or(Error::Invalid)?;
-        let mut journal = state.journal.take();
-        let now = (state.now.sec, state.now.nsec);
-        let result = match &mut journal {
-            Some(journal) => {
-                let state = self.state.as_ref().ok_or(Error::Invalid)?;
-                let blocks: Vec<(u64, &[u8])> = state
-                    .txn
-                    .blocks
-                    .iter()
-                    .map(|(&block, bytes)| (block, &bytes[..]))
-                    .collect();
-                self.journal_transaction(journal, &blocks, now)
-            }
-            None => Ok(()),
-        };
-        self.state.as_mut().ok_or(Error::Invalid)?.journal = journal;
-        result?;
-        self.write_in_place()
-    }
-
-    /// Writes the transaction's blocks to their places, flushes, and starts
-    /// an empty one. Safe on its own only while the log is empty or holds
-    /// the same blocks.
-    fn write_in_place(&mut self) -> Result<(), Error> {
-        let bs = self.sb.block_size as u64;
-        let state = self.state.as_ref().ok_or(Error::Invalid)?;
-        let list: Vec<(u64, &[u8])> = state
-            .txn
-            .blocks
-            .iter()
-            .map(|(&block, bytes)| (block * bs, &bytes[..]))
-            .collect();
-        if !list.is_empty() {
-            self.source.write(&list)?;
-        }
-        self.source.flush()?;
-        let state = self.state.as_mut().ok_or(Error::Invalid)?;
-        state.txn.blocks.clear();
-        let freed = core::mem::take(&mut state.freed);
-        for (start, len) in freed {
-            self.source.discard(start, len);
-        }
-        Ok(())
-    }
-
-    /// Commits, marks the journal empty and the filesystem cleanly
-    /// unmounted. The filesystem stays usable: a later change marks it in
-    /// use again when it commits.
-    pub fn unmount(&mut self) -> Result<(), Error> {
-        self.commit()?;
-        let state = self.state.as_mut().ok_or(Error::Invalid)?;
-        let mut journal = state.journal.take();
-        if let Some(journal) = &mut journal {
-            self.write_journal_superblock(journal, 0)?;
-        }
-        let has_journal = journal.is_some();
-        self.state.as_mut().ok_or(Error::Invalid)?.journal = journal;
-        if has_journal {
-            let sb = self.sb_mut()?;
-            let incompat = le32(sb, 0x60) & !INCOMPAT_RECOVER;
-            set32(sb, 0x60, incompat);
-        }
-        self.finish_transaction()?;
-        self.write_in_place()?;
-        self.state()?.clean = true;
-        Ok(())
     }
 }

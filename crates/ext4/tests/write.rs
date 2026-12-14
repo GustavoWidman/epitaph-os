@@ -298,6 +298,8 @@ fn deep_extent_trees_grow_and_shrink() {
     }
     rig.check_live();
     rig.commit();
+    // debugfs reads the blocks in place, not the log.
+    rig.fs.checkpoint().unwrap();
     let stat = rw::debugfs(&rig.dev.bytes(), "ex /sparse");
     assert!(
         stat.lines().any(|l| l.trim_start().starts_with("1/ 2")),

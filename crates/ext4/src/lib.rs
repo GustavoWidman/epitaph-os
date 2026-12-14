@@ -16,11 +16,14 @@
 //! data...) as `&mut self` calls. Each call changes metadata blocks in a
 //! running transaction held in memory, which every read sees first, so the
 //! filesystem reads as it will be once the transaction is on disk.
-//! [`Filesystem::commit`] writes the transaction to the jbd2 journal,
-//! then to its places; a crash at any point leaves either all of it or
-//! none after replay. File data never goes through the journal: the caller
-//! writes it to the blocks [`Filesystem::allocate`] hands out before it
-//! commits, which is the journal's ordered mode. The `craft` feature adds
+//! [`Filesystem::commit`] writes the transaction to the jbd2 journal's
+//! log, where it joins the transactions committed before it; a crash at
+//! any point leaves either all of it or none after replay. A checkpoint
+//! writes the logged blocks to their places when the log runs short of
+//! room, and at unmount; until then reads find them in memory. File data
+//! never goes through the journal: the caller writes it to the blocks
+//! [`Filesystem::allocate`] hands out before it commits, which is the
+//! journal's ordered mode. The `craft` feature adds
 //! [`craft`], a writer of test images.
 
 #![cfg_attr(not(test), no_std)]
@@ -46,7 +49,7 @@ use core::fmt;
 pub use data::Mapping;
 pub use dir::{DirEntry, Entry};
 pub use inode::{Inode, Time};
-pub use write::{Attr, NewNode, NodeKind, Rename, Run, XattrSet};
+pub use write::{Attr, Checkpoint, Commit, NewNode, NodeKind, Rename, Run, XattrSet};
 pub use xattr::Xattr;
 
 use superblock::Superblock;
@@ -222,8 +225,9 @@ pub struct Stats {
 }
 
 /// An open ext4 filesystem. Every read goes through the running
-/// transaction, then the source; only the `&mut self` calls of a mounted
-/// filesystem change anything.
+/// transaction, then the blocks committed but not yet in their places,
+/// then the source; only the `&mut self` calls of a mounted filesystem
+/// change anything.
 pub struct Filesystem<S: BlockSource> {
     source: S,
     sb: Superblock,
@@ -288,7 +292,8 @@ impl Verified {
 }
 
 /// Bytes the reader holds: from the source, with the number of the block
-/// they lie in, or from a block the running transaction changed.
+/// they lie in, or from a block this writer changed that is not yet in its
+/// place, in the running transaction or committed.
 pub(crate) enum Bytes<'a, B> {
     Source(B, u64),
     Txn(&'a [u8]),
@@ -307,8 +312,8 @@ impl<B: core::ops::Deref<Target = [u8]>> core::ops::Deref for Bytes<'_, B> {
 
 impl<S: BlockSource> Filesystem<S> {
     /// Checks a block's checksum with `holds` unless the block is known
-    /// good: one the running transaction made, or one whose check passed
-    /// before. `Checksum(what)` when it fails.
+    /// good: one this writer made, or one whose check passed before.
+    /// `Checksum(what)` when it fails.
     pub(crate) fn verify<B: core::ops::Deref<Target = [u8]>>(
         &self,
         bytes: &Bytes<'_, B>,
@@ -441,11 +446,12 @@ impl<S: BlockSource> Filesystem<S> {
 
     /// `len` bytes at byte `offset`, as the source contract allows, which
     /// keeps them inside one filesystem block: from the running
-    /// transaction if it changed that block.
+    /// transaction if it changed that block, else from the blocks committed
+    /// but not yet in their places.
     fn read_bytes(&self, offset: u64, len: usize) -> Result<Bytes<'_, S::Bytes>, Error> {
         if let Some(state) = &self.state {
             let block = offset >> self.sb.block_shift;
-            if let Some(bytes) = state.txn.get(block) {
+            if let Some(bytes) = state.latest(block) {
                 let start = (offset - (block << self.sb.block_shift)) as usize;
                 return Ok(Bytes::Txn(&bytes[start..start + len]));
             }
