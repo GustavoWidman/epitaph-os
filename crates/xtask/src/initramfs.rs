@@ -13,9 +13,11 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use cpio::{Device, Entry, FileType, Writer};
 
+use crate::commands::scaled;
 use crate::nix_store::Store;
 use crate::platform::Target;
 use crate::utils::{build_dir, required_env, workspace_root};
@@ -58,9 +60,14 @@ pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
     write(target, target.initramfs_path(), archive)
 }
 
+/// How long the runner gives one userspace test before it kills it, before
+/// `EPITAPH_TIMEOUT_SCALE`.
+const TEST_DEADLINE: Duration = Duration::from_secs(10);
+
 /// The initramfs of the test suite `suite`: its `/init` is `runner`, each
 /// `(name, file)` of `tests` is at `/tests/<name>`, and `store`, if any, is
-/// under `/nix/store`.
+/// under `/nix/store`. `/etc/test-deadline-ms` holds the scaled time each
+/// test may take.
 pub(crate) fn build_test_initramfs(
     target: Target,
     suite: &str,
@@ -81,6 +88,13 @@ pub(crate) fn build_test_initramfs(
         Node::File {
             permissions: 0o644,
             data: format!("{suite}\n").into_bytes(),
+        },
+    );
+    extra.insert(
+        "etc/test-deadline-ms".to_string(),
+        Node::File {
+            permissions: 0o644,
+            data: format!("{}\n", scaled(TEST_DEADLINE).as_millis()).into_bytes(),
         },
     );
     extra.insert("tests".to_string(), Node::Directory { permissions: 0o755 });
