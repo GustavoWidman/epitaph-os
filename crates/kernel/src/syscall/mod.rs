@@ -3,6 +3,7 @@
 //! canonical types, in the module for its area.
 
 mod attr;
+mod event;
 mod fs;
 mod futex;
 mod mm;
@@ -155,6 +156,13 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::restart_syscall => time::restart_syscall(),
         Sysno::poll => poll::poll(a0, a1, a2 as i32),
         Sysno::ppoll => poll::ppoll(a0, a1, a2, a3, a4),
+        Sysno::epoll_create1 => event::epoll_create1(a0 as u32),
+        Sysno::epoll_ctl => event::epoll_ctl(personality, fd(a0), a1 as u32, fd(a2), a3),
+        Sysno::epoll_wait => event::epoll_wait(personality, fd(a0), a1, a2 as i32, a3 as i32),
+        Sysno::epoll_pwait => {
+            event::epoll_pwait(personality, fd(a0), a1, a2 as i32, a3 as i32, a4, a5)
+        }
+        Sysno::epoll_pwait2 => event::epoll_pwait2(personality, fd(a0), a1, a2 as i32, a3, a4, a5),
         Sysno::select => poll::select(a0 as i32, [a1, a2, a3], a4),
         Sysno::pselect6 => poll::pselect6(a0 as i32, [a1, a2, a3], a4, a5),
         Sysno::getresuid => process::getresuid(a0, a1, a2),

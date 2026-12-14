@@ -31,7 +31,7 @@ pub(super) enum Clock {
 }
 
 impl Clock {
-    fn from_id(id: i32) -> Result<Clock> {
+    pub(super) fn from_id(id: i32) -> Result<Clock> {
         match id {
             CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Ok(Clock::Realtime),
             CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
@@ -49,7 +49,7 @@ impl Clock {
     }
 }
 
-fn timespec(duration: Duration) -> Timespec {
+pub(super) fn timespec(duration: Duration) -> Timespec {
     Timespec {
         tv_sec: duration.as_secs() as i64,
         tv_nsec: i64::from(duration.subsec_nanos()),

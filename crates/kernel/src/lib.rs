@@ -8,6 +8,7 @@ pub mod acpi;
 pub mod arch;
 pub mod console;
 pub mod dev;
+pub mod epoll;
 pub mod exception;
 pub mod exec;
 pub mod fs;
