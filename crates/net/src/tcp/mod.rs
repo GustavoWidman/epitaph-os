@@ -1,0 +1,319 @@
+//! TCP as RFC 9293 describes it, one connection at a time.
+//!
+//! A [`Connection`] is the transmission control block of one connection,
+//! from the first SYN to the end of `TIME_WAIT`. It never blocks and owns
+//! no timer: the caller feeds it segments and the time, calls
+//! [`Connection::on_timer`] once [`Connection::deadline`] passes, and
+//! sends the packets it hands to an [`Output`].
+//!
+//! Loss recovery is NewReno (RFC 5681, RFC 6582) with SACK (RFC 2018):
+//! three duplicate acknowledgments, or SACKed data three segments past a
+//! hole, start fast retransmit, and the scoreboard steers retransmissions
+//! to the holes. The retransmission timeout follows RFC 6298 with Linux's
+//! 200 ms floor.
+
+mod conn;
+pub mod recv;
+pub mod send;
+pub mod seq;
+
+use core::{net::SocketAddr, time::Duration};
+
+pub use conn::Connection;
+pub use seq::Seq;
+
+use crate::{
+    bytes::{Packet, Payload},
+    ip::{self, Datagram, Route},
+    wire::{tcp, Result},
+};
+
+/// The send and receive buffers a connection starts with: what Linux's
+/// autotuning grows them to on a loopback transfer, short of its maximum.
+pub const DEFAULT_SEND_BUFFER: usize = 1 << 20;
+pub const DEFAULT_RECEIVE_BUFFER: usize = 1 << 20;
+/// The smallest buffers, Linux's `SOCK_MIN_SNDBUF` and `SOCK_MIN_RCVBUF`.
+pub const MIN_SEND_BUFFER: usize = 4608;
+pub const MIN_RECEIVE_BUFFER: usize = 2304;
+
+/// What a connection lets a program change.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// The MTU of the link the connection runs over.
+    pub mtu: usize,
+    pub send_buffer: usize,
+    pub receive_buffer: usize,
+    /// `TCP_NODELAY`: no Nagle.
+    pub nodelay: bool,
+    /// `TCP_CORK`: only full segments until uncorked.
+    pub cork: bool,
+    pub keepalive: bool,
+    pub keep_idle: Duration,
+    pub keep_interval: Duration,
+    pub keep_count: u32,
+    /// Retransmissions of a SYN before connecting fails, Linux's
+    /// `tcp_syn_retries`.
+    pub syn_retries: u32,
+    pub ttl: u8,
+    pub tos: u8,
+    /// The packets never leave the machine, so checksums are skipped.
+    pub trusted: bool,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            mtu: 1500,
+            send_buffer: DEFAULT_SEND_BUFFER,
+            receive_buffer: DEFAULT_RECEIVE_BUFFER,
+            nodelay: false,
+            cork: false,
+            keepalive: false,
+            keep_idle: Duration::from_secs(7200),
+            keep_interval: Duration::from_secs(75),
+            keep_count: 9,
+            syn_retries: 6,
+            ttl: 64,
+            tos: 0,
+            trusted: false,
+        }
+    }
+}
+
+/// The states of RFC 9293 section 3.3.2, without `LISTEN`, which belongs
+/// to the socket that listens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    SynSent,
+    SynReceived,
+    Established,
+    FinWait1,
+    FinWait2,
+    CloseWait,
+    Closing,
+    LastAck,
+    TimeWait,
+    Closed,
+}
+
+impl State {
+    /// The number Linux gives the state in `TCP_INFO` and `/proc/net/tcp`.
+    pub fn linux(self) -> u8 {
+        match self {
+            State::Established => 1,
+            State::SynSent => 2,
+            State::SynReceived => 3,
+            State::FinWait1 => 4,
+            State::FinWait2 => 5,
+            State::TimeWait => 6,
+            State::Closed => 7,
+            State::CloseWait => 8,
+            State::LastAck => 9,
+            State::Closing => 11,
+        }
+    }
+
+    /// Whether the handshake is over, so data may flow.
+    pub fn synchronized(self) -> bool {
+        !matches!(self, State::SynSent | State::SynReceived | State::Closed)
+    }
+}
+
+/// Why a connection failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// A reset answered the SYN: `ECONNREFUSED`.
+    Refused,
+    /// The peer reset the connection: `ECONNRESET`.
+    Reset,
+    /// Retransmissions or keepalive probes went unanswered: `ETIMEDOUT`.
+    TimedOut,
+}
+
+/// What a call changed that the socket's waiters may care about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Events(pub u8);
+
+impl Events {
+    pub const NONE: Events = Events(0);
+    /// Data or the end of the stream arrived.
+    pub const READABLE: Events = Events(1);
+    /// Room opened in the send queue, or the connection became writable.
+    pub const WRITABLE: Events = Events(2);
+    /// The handshake completed.
+    pub const ESTABLISHED: Events = Events(4);
+    /// The connection failed; the error is pending.
+    pub const ERROR: Events = Events(8);
+    /// The connection reached `CLOSED` and may be forgotten.
+    pub const CLOSED: Events = Events(16);
+
+    pub fn has(self, other: Events) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+impl core::ops::BitOr for Events {
+    type Output = Events;
+
+    fn bitor(self, other: Events) -> Events {
+        Events(self.0 | other.0)
+    }
+}
+
+impl core::ops::BitOrAssign for Events {
+    fn bitor_assign(&mut self, other: Events) {
+        self.0 |= other.0;
+    }
+}
+
+/// Where a connection's packets go.
+pub trait Output {
+    fn send(&mut self, packet: Packet);
+}
+
+impl Output for alloc::vec::Vec<Packet> {
+    fn send(&mut self, packet: Packet) {
+        self.push(packet);
+    }
+}
+
+impl Output for alloc::collections::VecDeque<Packet> {
+    fn send(&mut self, packet: Packet) {
+        self.push_back(packet);
+    }
+}
+
+/// A segment as it arrived.
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub header: tcp::Header,
+    pub payload: Payload,
+}
+
+impl Segment {
+    /// The TCP segment a datagram carries.
+    pub fn parse(datagram: &Datagram) -> Result<Segment> {
+        let (header, payload) = datagram.tcp()?;
+        Ok(Segment { header, payload })
+    }
+
+    pub fn seq(&self) -> Seq {
+        Seq(self.header.seq)
+    }
+
+    pub fn ack(&self) -> Seq {
+        Seq(self.header.ack)
+    }
+
+    pub fn has(&self, flag: tcp::Flags) -> bool {
+        self.header.flags.has(flag)
+    }
+
+    /// The sequence space the segment takes: its data, SYN and FIN.
+    pub fn len(&self) -> usize {
+        self.payload.len()
+            + usize::from(self.has(tcp::Flags::SYN))
+            + usize::from(self.has(tcp::Flags::FIN))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The reset RFC 9293 sends for a segment that reached no connection,
+/// from `local` to `remote`; none for a reset.
+pub fn reset_for(
+    segment: &Segment,
+    local: SocketAddr,
+    remote: SocketAddr,
+    trusted: bool,
+) -> Option<Packet> {
+    if segment.has(tcp::Flags::RST) {
+        return None;
+    }
+    let (seq, ack, flags) = if segment.has(tcp::Flags::ACK) {
+        (segment.ack(), Seq(0), tcp::Flags::RST)
+    } else {
+        (
+            Seq(0),
+            segment.seq() + segment.len(),
+            tcp::Flags::RST | tcp::Flags::ACK,
+        )
+    };
+    let header = tcp::Header {
+        src_port: local.port(),
+        dst_port: remote.port(),
+        seq: seq.0,
+        ack: ack.0,
+        flags,
+        ..tcp::Header::default()
+    };
+    Some(build(
+        &Route {
+            src: local.ip(),
+            dst: remote.ip(),
+            ttl: 64,
+            tos: 0,
+            trusted,
+        },
+        &header,
+        Payload::new(),
+    ))
+}
+
+/// Builds the packet of one segment.
+pub(crate) fn build(route: &Route, header: &tcp::Header, payload: Payload) -> Packet {
+    let mut bytes = [0u8; tcp::MAX_HEADER];
+    let length = header.emit(&mut bytes);
+    ip::build(route, ip::TCP, &bytes[..length], 16, payload)
+}
+
+/// What `TCP_INFO` and `/proc/net/tcp` report about a connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Info {
+    pub state: u8,
+    /// Linux's congestion avoidance state: 0 open, 3 recovery, 4 loss.
+    pub ca_state: u8,
+    pub retransmits: u8,
+    pub probes: u8,
+    pub backoff: u8,
+    /// `TCPI_OPT_*`: timestamps 1, SACK 2, window scale 4.
+    pub options: u8,
+    pub snd_wscale: u8,
+    pub rcv_wscale: u8,
+    pub rto_us: u32,
+    pub ato_us: u32,
+    pub snd_mss: u32,
+    pub rcv_mss: u32,
+    pub unacked: u32,
+    pub sacked: u32,
+    pub lost: u32,
+    pub retrans: u32,
+    pub last_data_sent_ms: u32,
+    pub last_data_recv_ms: u32,
+    pub last_ack_recv_ms: u32,
+    pub pmtu: u32,
+    pub rcv_ssthresh: u32,
+    pub rtt_us: u32,
+    pub rttvar_us: u32,
+    pub snd_ssthresh: u32,
+    pub snd_cwnd: u32,
+    pub advmss: u32,
+    pub reordering: u32,
+    pub rcv_space: u32,
+    pub total_retrans: u32,
+    pub bytes_acked: u64,
+    pub bytes_received: u64,
+    pub segs_out: u32,
+    pub segs_in: u32,
+    pub data_segs_in: u32,
+    pub data_segs_out: u32,
+    pub snd_wnd: u32,
+    pub bytes_sent: u64,
+    pub bytes_retrans: u64,
+    /// Bytes queued to send and not yet acknowledged.
+    pub send_queue: u32,
+    /// Bytes received and not yet read.
+    pub receive_queue: u32,
+}

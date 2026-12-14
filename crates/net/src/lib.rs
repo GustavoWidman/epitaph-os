@@ -1,5 +1,6 @@
 //! TCP/IP as pure state machines: the wire formats of IPv4, IPv6, ICMP,
-//! ICMPv6, UDP and TCP, and IPv4 fragment reassembly.
+//! ICMPv6, UDP and TCP, IPv4 fragment reassembly, and the TCP connection of
+//! RFC 9293 with its timers, congestion control and loss recovery.
 //!
 //! Nothing here locks, sleeps or reads a clock. The kernel owns the sockets,
 //! their locks and the timers, and calls in with the time; the host tests
@@ -19,6 +20,7 @@ pub mod bytes;
 pub mod checksum;
 pub mod frag;
 pub mod ip;
+pub mod tcp;
 pub mod time;
 pub mod wire;
 
