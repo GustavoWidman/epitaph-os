@@ -7,6 +7,7 @@ nix develop -c cargo xtask test                        # everything, both arches
 nix develop -c cargo xtask test ktest --arch aarch64   # kernel tests on one arch
 nix develop -c cargo xtask test user --kernel linux    # prove the userspace suite on Linux
 nix develop -c cargo xtask test nix --release          # glibc programs, with timings
+nix develop -c cargo xtask test user --cpus 1          # only the boots with one CPU
 nix develop -c cargo xtask test --list                 # what would run
 nix develop -c cargo xtask test --json build/results.json
 ```
@@ -16,24 +17,27 @@ nix develop -c cargo xtask test --json build/results.json
 | `FILTERS...` | all | Keep tests whose name contains the filter's `::` segments in a row: `mm`, `ktest::mm`, `mm::heap_churn` |
 | `--arch` | `all` | `x86_64`, `aarch64` or `all` |
 | `--kernel` | `both` | `epitaph`, `linux` or `both` |
+| `--cpus N` | all | Run only the boots whose machine has N CPUs |
 | `--jobs N` | CPU count | QEMU instances at once |
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
 | `--release` | | Boot optimized kernels, for timings such as `user::bench` and `nix::bench` |
 
-A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots.
+A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 ## What runs
 
-Every test runs in a boot. A boot is one QEMU instance of one image on one kernel and arch.
+Every test runs in a boot. A boot is one QEMU instance of one image on one kernel, arch and CPU count.
 
-| Boot | Kernels | What it holds |
-| --- | --- | --- |
-| `ktest` | Epitaph | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. |
-| `user` | Epitaph, Linux | The test initramfs: `/init` is the test runner, which runs everything under `/tests`, then powers off. |
-| `nix` | Epitaph, Linux | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils and python3 and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
-| `default` | Epitaph, Linux | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
-| `exception::<kind>` | Epitaph | The `probe` kernel. xtask patches a faulting instruction in through the QEMU gdbstub and checks the exception report. |
+Every machine has 4 CPUs, passed to QEMU as `-smp 4` with `-accel tcg,thread=multi`, so each vCPU runs on a host thread of its own and guest threads on different CPUs run in parallel. Epitaph also boots `ktest` and `user` with one CPU, to keep the uniprocessor path tested; Linux boots only with 4. `cargo xtask run` boots 4 CPUs as well, and `--smp N` changes the count.
+
+| Boot | Kernels | CPUs | What it holds |
+| --- | --- | --- | --- |
+| `ktest` | Epitaph | 4, 1 | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. |
+| `user` | Epitaph, Linux | 4; Epitaph also 1 | The test initramfs: `/init` is the test runner, which runs everything under `/tests`, then powers off. |
+| `nix` | Epitaph, Linux | 4 | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils and python3 and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
+| `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
+| `exception::<kind>` | Epitaph | 4 | The `probe` kernel. xtask patches a faulting instruction in through the QEMU gdbstub and checks the exception report. |
 
 Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`. A userspace test that fails on Linux is a broken test. Both kernels' `x86_64` machines have a `qemu64` CPU with RDRAND, so Linux seeds its random pool at boot and `getrandom` does not block.
 
@@ -44,18 +48,18 @@ Each boot reports `boot::<image>`: it passes when the boot ended the way it shou
 Each result prints on one line:
 
 ```
-pass   epitaph aarch64 ktest::mm::heap_churn                  164 ms
-FAIL   epitaph x86_64  ktest::sched::sleep                    212 ms  a 50 ms sleep took less than 50 or more than 200 ms
-xfail  epitaph x86_64  user::pipe_echo                          0 ms  could not run: Function not implemented (os error 38)
+pass   epitaph aarch64 smp4  ktest::mm::heap_churn                  164 ms
+FAIL   epitaph x86_64  smp1  ktest::sched::sleep                    212 ms  a 50 ms sleep took less than 50 or more than 200 ms
+xfail  epitaph x86_64  smp4  user::pipe_echo                          0 ms  could not run: Function not implemented (os error 38)
 ```
 
-Outcomes are `pass`, `FAIL`, `skip`, `xfail` and `XPASS`. The summary lists every failure with its reason and log. When both kernels ran, a table puts each test's Linux and Epitaph outcomes side by side. xtask exits nonzero on any `FAIL` or `XPASS`.
+Outcomes are `pass`, `FAIL`, `skip`, `xfail` and `XPASS`. The summary lists every failure with its reason and log. The `smpN` column is the CPU count of the boot. When both kernels ran, a table puts each test's outcomes side by side, a column per kernel and CPU count: `linux smp4`, `epitaph smp4`, `epitaph smp1`. xtask exits nonzero on any `FAIL` or `XPASS`.
 
-The full console log of every boot is in `build/test-logs/<kernel>-<arch>-<boot>.log`. `--json` writes an array of objects with `kernel`, `arch`, `name`, `outcome`, `duration_ms`, `reason` and `log`.
+The full console log of every boot is in `build/test-logs/<kernel>-<arch>-smp<N>-<boot>.log`, such as `epitaph-x86_64-smp1-boot-user.log`. `--json` writes an array of objects with `kernel`, `arch`, `cpus`, `name`, `outcome`, `duration_ms`, `reason` and `log`.
 
 ### Expected failures
 
-`tests/expected-failures` lists tests that fail today on a kernel, one per line: kernel, arch (`*` for both), test name. A listed test that fails reports `xfail`. A listed test that passes reports `XPASS` and fails the run, so the change that makes it pass also deletes its line. The list only shrinks.
+`tests/expected-failures` lists tests that fail today on a kernel, one per line: kernel, arch (`*` for both), test name. A line holds for every CPU count. A listed test that fails reports `xfail`. A listed test that passes reports `XPASS` and fails the run, so the change that makes it pass also deletes its line. The list only shrinks.
 
 ## Result protocol
 
@@ -110,7 +114,7 @@ fn main() {
 }
 ```
 
-Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails; the last line of output becomes the reason, so print what went wrong to stderr (`cases::fail` does that for programs). The runner gives each test 10 seconds, times `EPITAPH_TIMEOUT_SCALE` (xtask writes the scaled limit to `/etc/test-deadline-ms` in the image), and prints the output of a test that does not pass. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
+Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails; the last line of output becomes the reason, so print what went wrong to stderr (`cases::fail` does that for programs). A program that needs several CPUs calls `cases::cpu::need(n)`, which skips it on a smaller machine. The runner gives each test 10 seconds, times `EPITAPH_TIMEOUT_SCALE` (xtask writes the scaled limit to `/etc/test-deadline-ms` in the image), and prints the output of a test that does not pass. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
 
 ### A nix test
 
