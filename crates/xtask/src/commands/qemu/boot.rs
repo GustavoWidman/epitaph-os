@@ -55,8 +55,9 @@ impl BootMarkerCase {
 
 #[derive(Clone, Copy)]
 enum Marker {
-    /// `Epitaph kernel entered entry=0x.. memory_total_kib=N memory_free_kib=N`
-    /// with the entry in the kernel image half and plausible memory figures.
+    /// `Epitaph kernel entered entry=0x.. memory_total_kib=N memory_free_kib=N
+    /// initrd_bytes=N` with the entry in the kernel image half, plausible
+    /// memory figures and the initramfs the image carries.
     BootLine,
     Line(&'static str),
 }
@@ -74,7 +75,7 @@ impl Marker {
     fn description(self) -> &'static str {
         match self {
             Self::BootLine => {
-                "Epitaph kernel entered entry=0xffffffff8... memory_total_kib=N memory_free_kib=N"
+                "Epitaph kernel entered entry=0xffffffff8... memory_total_kib=N memory_free_kib=N initrd_bytes=N"
             }
             Self::Line(expected) => expected,
         }
@@ -88,6 +89,7 @@ fn boot_line_matches(line: &str) -> bool {
     let mut entry = None;
     let mut total = None;
     let mut free = None;
+    let mut initrd = None;
     for field in rest.split(' ') {
         match field.split_once('=') {
             Some(("entry", value)) => {
@@ -97,13 +99,14 @@ fn boot_line_matches(line: &str) -> bool {
             }
             Some(("memory_total_kib", value)) => total = value.parse::<u64>().ok(),
             Some(("memory_free_kib", value)) => free = value.parse::<u64>().ok(),
+            Some(("initrd_bytes", value)) => initrd = value.parse::<u64>().ok(),
             _ => return false,
         }
     }
     matches!(
-        (entry, total, free),
-        (Some(entry), Some(total), Some(free))
-            if entry >= 0xffff_ffff_8000_0000 && free > 0 && free <= total
+        (entry, total, free, initrd),
+        (Some(entry), Some(total), Some(free), Some(initrd))
+            if entry >= 0xffff_ffff_8000_0000 && free > 0 && free <= total && initrd > 0
     )
 }
 

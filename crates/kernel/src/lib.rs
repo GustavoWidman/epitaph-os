@@ -6,6 +6,7 @@ extern crate std;
 
 pub mod arch;
 pub mod exception;
+pub mod initrd;
 pub mod mm;
 pub mod sync;
 #[cfg(feature = "ktest")]
@@ -38,6 +39,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
             mm::InitError::NoMemoryForPageInfo => "no memory for the page info array",
         });
     }
+    initrd::init(boot_info);
     CurrentArch::serial().init();
     CurrentArch::init_kernel_address_space();
 
@@ -49,6 +51,8 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     write_decimal(stats.total_bytes / 1024);
     serial.write_str(" memory_free_kib=");
     write_decimal(stats.free_bytes / 1024);
+    serial.write_str(" initrd_bytes=");
+    write_decimal(initrd::archive().len() as u64);
     serial.write_str("\r\n");
 
     finish_boot()

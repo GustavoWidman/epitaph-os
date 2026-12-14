@@ -31,6 +31,9 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | `0x8000_0000` | Kernel image |
 | `0x8000_0001` | Page tables built by the loader |
 | `0x8000_0002` | `BootInfo` and the final memory map |
+| `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
+
+A missing initramfs leaves `initrd_phys` and `initrd_len` zero. The kernel reads the archive through the direct map and can hand its frames to the allocator once nothing reads it.
 
 It then exits boot services and jumps to the kernel entry with the direct-map address of `BootInfo` in the first argument register. `BootInfo` fields that name loader buffers hold physical addresses.
 

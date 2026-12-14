@@ -2,12 +2,14 @@ use core::convert::Infallible;
 use core::slice;
 
 use epitaph_boot::{
-    BootInfo, BOOT_INFO_VERSION, MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_KERNEL_IMAGE, PHYS_OFFSET,
+    BootInfo, BOOT_INFO_VERSION, MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_INITRD,
+    MEMORY_TYPE_KERNEL_IMAGE, PHYS_OFFSET,
 };
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
 use uefi::table::cfg::{ACPI2_GUID, ACPI_GUID};
+use uefi::CStr16;
 use uefi::Status;
 
 use crate::{
@@ -18,7 +20,8 @@ use crate::{
 
 pub(crate) fn boot() -> Result<Infallible, Status> {
     let gib_blocks = arch::prepare()?;
-    let file = read_kernel_file()?;
+    let file = read_file(arch::KERNEL_PATH, MemoryType::LOADER_DATA)?.ok_or(Status::NOT_FOUND)?;
+    let initrd = read_file(arch::INITRAMFS_PATH, MemoryType(MEMORY_TYPE_INITRD))?.unwrap_or(&[]);
     let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
     let kernel = load_kernel(&image)?;
 
@@ -52,8 +55,12 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             kernel_virt_base: kernel.virt_base,
             kernel_size: kernel.size,
             rsdp_addr,
-            initrd_phys: 0,
-            initrd_len: 0,
+            initrd_phys: if initrd.is_empty() {
+                0
+            } else {
+                initrd.as_ptr() as u64
+            },
+            initrd_len: initrd.len() as u64,
         });
     }
     core::mem::forget(memory_map);
@@ -66,12 +73,16 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     )
 }
 
-fn read_kernel_file() -> Result<&'static [u8], Status> {
+/// Reads a file of the boot volume into pages of `memory_type`, or `None`
+/// when the file does not exist.
+fn read_file(path: &CStr16, memory_type: MemoryType) -> Result<Option<&'static [u8]>, Status> {
     let mut fs = boot::get_image_file_system(boot::image_handle()).map_err(|err| err.status())?;
     let mut root = fs.open_volume().map_err(|err| err.status())?;
-    let handle = root
-        .open(arch::KERNEL_PATH, FileMode::Read, FileAttribute::empty())
-        .map_err(|err| err.status())?;
+    let handle = match root.open(path, FileMode::Read, FileAttribute::empty()) {
+        Ok(handle) => handle,
+        Err(err) if err.status() == Status::NOT_FOUND => return Ok(None),
+        Err(err) => return Err(err.status()),
+    };
     let mut file = handle.into_regular_file().ok_or(Status::UNSUPPORTED)?;
 
     let mut info_buf = [0_u8; 512];
@@ -79,10 +90,13 @@ fn read_kernel_file() -> Result<&'static [u8], Status> {
         .get_info::<FileInfo>(&mut info_buf)
         .map_err(|err| err.status())?;
     let len = usize::try_from(info.file_size()).map_err(|_| Status::LOAD_ERROR)?;
-    let buffer = allocate(MemoryType::LOADER_DATA, page_count(len as u64))?;
+    if len == 0 {
+        return Ok(Some(&[]));
+    }
+    let buffer = allocate(memory_type, page_count(len as u64))?;
     let bytes = unsafe { slice::from_raw_parts_mut(buffer as *mut u8, len) };
     read_exact(&mut file, bytes)?;
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 /// The kernel image copied into one physically contiguous allocation, laid

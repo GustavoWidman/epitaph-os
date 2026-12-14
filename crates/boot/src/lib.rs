@@ -28,6 +28,7 @@ pub const UEFI_MEMORY_TYPE_PERSISTENT: u32 = 14;
 pub const MEMORY_TYPE_KERNEL_IMAGE: u32 = 0x8000_0000;
 pub const MEMORY_TYPE_PAGE_TABLES: u32 = 0x8000_0001;
 pub const MEMORY_TYPE_BOOT_DATA: u32 = 0x8000_0002;
+pub const MEMORY_TYPE_INITRD: u32 = 0x8000_0003;
 
 /// Handoff from the loader to the kernel.
 ///
@@ -46,6 +47,7 @@ pub struct BootInfo {
     pub kernel_virt_base: u64,
     pub kernel_size: u64,
     pub rsdp_addr: u64,
+    /// The initramfs archive, or zero for both when there is none.
     pub initrd_phys: u64,
     pub initrd_len: u64,
 }
