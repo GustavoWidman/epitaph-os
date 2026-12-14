@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 const TESTS_DIR: &str = "/tests";
 const SUITE_PATH: &str = "/etc/test-suite";
 const OUTPUT_PATH: &str = "/tmp/.ept-test-output";
-const DEADLINE: Duration = Duration::from_secs(10);
+const DEADLINE_PATH: &str = "/etc/test-deadline-ms";
+/// How long a test may run when the image does not say.
+const DEFAULT_DEADLINE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const SKIP_STATUS: i32 = 77;
 const LINUX_REBOOT_CMD_POWER_OFF: c_int = 0x4321_fedc;
@@ -175,8 +177,17 @@ fn run(mut command: Command) -> End {
     }
 }
 
+/// The time each test may take: `/etc/test-deadline-ms`, which xtask scales
+/// for slow hosts, or the default.
+fn deadline() -> Duration {
+    fs::read_to_string(DEADLINE_PATH)
+        .ok()
+        .and_then(|ms| ms.trim().parse().ok())
+        .map_or(DEFAULT_DEADLINE, Duration::from_millis)
+}
+
 fn wait(mut child: Child) -> End {
-    let deadline = Instant::now() + DEADLINE;
+    let deadline = Instant::now() + deadline();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return End::Exited(status),
@@ -211,7 +222,7 @@ fn judge(end: End, output: &str) -> Outcome {
             (None, Some(signal)) => format!("killed by signal {signal}"),
             (None, None) => format!("{status}"),
         },
-        End::TimedOut => format!("timed out after {} s", DEADLINE.as_secs()),
+        End::TimedOut => format!("timed out after {} ms", deadline().as_millis()),
         End::SpawnFailed(err) => format!("could not run: {err}"),
     };
     Outcome::Fail(match last_line {

@@ -110,7 +110,7 @@ fn main() {
 }
 ```
 
-Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails; the last line of output becomes the reason, so print what went wrong to stderr (`cases::fail` does that for programs). The runner gives each test 10 seconds and prints the output of a test that does not pass. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
+Either is the test `user::<name>`. Exit status 0 passes, 77 skips, and anything else fails; the last line of output becomes the reason, so print what went wrong to stderr (`cases::fail` does that for programs). The runner gives each test 10 seconds, times `EPITAPH_TIMEOUT_SCALE` (xtask writes the scaled limit to `/etc/test-deadline-ms` in the image), and prints the output of a test that does not pass. A new test runs on both kernels: if it cannot pass on Epitaph yet, list it in `tests/expected-failures`.
 
 ### A nix test
 
@@ -147,4 +147,4 @@ Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs` and `crates
 
 ## Timeouts
 
-A boot may run for 60 seconds, its console may stay silent for 15 while records are due, and an `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its QEMU runs without acceleration.
+A boot may run for 60 seconds, its console may stay silent for 15 while records are due, a userspace test may run for 10, and an `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its QEMU runs without acceleration.
