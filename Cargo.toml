@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/boot",
+  "crates/cpio",
   "crates/kernel",
   "crates/loader",
   "crates/xtask",
