@@ -20,8 +20,12 @@ use crate::arch::{Arch, CurrentArch, Paging, Serial};
 /// The kernel's high entry. The loader jumps to `_start` with the
 /// direct-map address of the boot info; `_start` switches to the boot stack
 /// and calls this.
+///
+/// # Safety
+///
+/// Called once, by `_start`, with the pointer the loader passed.
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
+pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     CurrentArch::exceptions().install();
 
     let boot_info = match unsafe { boot_info.as_ref() } {

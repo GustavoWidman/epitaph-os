@@ -218,7 +218,7 @@ impl FreeLists {
         while start < end {
             let order = (0..=MAX_ORDER)
                 .rev()
-                .find(|&order| start % (1 << order) == 0 && start + (1 << order) <= end)
+                .find(|&order| start.is_multiple_of(1 << order) && start + (1 << order) <= end)
                 .unwrap_or(0);
             self.total_pages += 1 << order;
             self.release(start, order);
