@@ -23,6 +23,7 @@ use crate::{
     sched::{self, Task},
     sync::IrqSpinLock,
     time::Instant,
+    uaccess,
 };
 
 /// `FUTEX_BITSET_MATCH_ANY`.
@@ -91,10 +92,8 @@ pub fn key(mm: &Arc<Mm>, address: u64, private: bool) -> Result<Key, Errno> {
 /// Reads the word under a bucket lock, so it does not read a file page in
 /// from disk: `key` already brought in the page of a shared mapping, and a
 /// private one holds the page its owner wrote.
-fn read_word(mm: &Mm, address: u64) -> Result<u32, Errno> {
-    let mut bytes = [0u8; 4];
-    mm.with(|space| space.copy_from_user(VirtAddr::new(address), &mut bytes))?;
-    Ok(u32::from_ne_bytes(bytes))
+fn read_word(address: u64) -> Result<u32, Errno> {
+    uaccess::read_atomic(address)
 }
 
 /// `FUTEX_WAIT`: sleeps while the word at `address` holds `expected`,
@@ -102,7 +101,6 @@ fn read_word(mm: &Mm, address: u64) -> Result<u32, Errno> {
 /// restarts an untimed wait under `SA_RESTART`, and a timed one only when
 /// no handler runs.
 pub fn wait(
-    mm: &Arc<Mm>,
     address: u64,
     key: Key,
     expected: u32,
@@ -122,7 +120,7 @@ pub fn wait(
         // The word is read under the lock a waker takes, so a waker that
         // changes it and then wakes cannot slip in between.
         let mut waiters = WAITERS[bucket].lock();
-        if read_word(mm, address)? != expected {
+        if read_word(address)? != expected {
             return Err(Errno::EAGAIN);
         }
         waiters.push(Waiter {
@@ -206,7 +204,6 @@ fn wake_locked(waiters: &mut Vec<Waiter>, key: Key, count: u32, bitset: u32) -> 
 /// `expected`, fails with `EAGAIN` unless the word at `address` holds it.
 /// Returns how many were woken or moved.
 pub fn requeue(
-    mm: &Mm,
     address: u64,
     from: Key,
     to: Key,
@@ -224,7 +221,7 @@ pub fn requeue(
         high => (&mut low, high),
     };
     if let Some(expected) = expected {
-        if read_word(mm, address)? != expected {
+        if read_word(address)? != expected {
             return Err(Errno::EAGAIN);
         }
     }

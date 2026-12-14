@@ -1,0 +1,158 @@
+//! The routines that touch user memory through its own addresses. Each
+//! keeps the bytes it has left in `rcx`, so a page fault inside one resumes
+//! at a fixup that returns them with the faulting address. With SMAP on,
+//! `stac` opens user pages for the copy and `clac` closes them after.
+
+use core::{
+    arch::{
+        asm,
+        x86_64::{__cpuid, __cpuid_count},
+    },
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use super::user::TrapFrame;
+use crate::uaccess::Copied;
+
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+const CPUID_SMEP: u32 = 1 << 7;
+const CPUID_SMAP: u32 = 1 << 20;
+const RFLAGS_AC: u64 = 1 << 18;
+
+/// Whether this machine has SMAP, so the routines bracket their accesses.
+#[unsafe(no_mangle)]
+static X86_64_SMAP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(test))]
+core::arch::global_asm!(
+    r#"
+    .text
+    .global x86_64_uaccess_start
+x86_64_uaccess_start:
+
+// x86_64_user_copy(dst, src, len) -> (left, fault): 32 bytes a round, then
+// the tail a byte at a time.
+    .global x86_64_user_copy
+x86_64_user_copy:
+    mov rcx, rdx
+    cmp byte ptr [rip + X86_64_SMAP], 0
+    je 2f
+    stac
+2:  cmp rcx, 32
+    jb 4f
+3:  mov rax, [rsi]
+    mov r8, [rsi + 8]
+    mov r9, [rsi + 16]
+    mov r10, [rsi + 24]
+    mov [rdi], rax
+    mov [rdi + 8], r8
+    mov [rdi + 16], r9
+    mov [rdi + 24], r10
+    add rsi, 32
+    add rdi, 32
+    sub rcx, 32
+    cmp rcx, 32
+    jae 3b
+4:  rep movsb
+    jmp x86_64_uaccess_done
+
+// x86_64_user_copy_bytes(dst, src, len) -> (left, fault): a byte at a
+// time, so a fault stops it at the first byte it cannot reach.
+    .global x86_64_user_copy_bytes
+x86_64_user_copy_bytes:
+    mov rcx, rdx
+    cmp byte ptr [rip + X86_64_SMAP], 0
+    je 2f
+    stac
+2:  rep movsb
+
+x86_64_uaccess_done:
+    xor edx, edx
+    mov rax, rcx
+    cmp byte ptr [rip + X86_64_SMAP], 0
+    je 2f
+    clac
+2:  ret
+
+    .global x86_64_uaccess_end
+x86_64_uaccess_end:
+
+// Where a fault in the routines above resumes, with the faulting address
+// in rdx and AC already clear.
+    .global x86_64_uaccess_fault
+x86_64_uaccess_fault:
+    mov rax, rcx
+    ret
+"#
+);
+
+unsafe extern "C" {
+    static x86_64_uaccess_start: u8;
+    static x86_64_uaccess_end: u8;
+    fn x86_64_uaccess_fault();
+    fn x86_64_user_copy(dst: *mut u8, src: *const u8, len: usize) -> Copied;
+    fn x86_64_user_copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied;
+}
+
+/// Turns on SMEP and SMAP when the CPU has them. Runs on each CPU.
+pub(super) fn init_cpu() {
+    if __cpuid(0).eax < 7 {
+        return;
+    }
+    let features = __cpuid_count(7, 0).ebx;
+    let mut enable = 0;
+    if features & CPUID_SMEP != 0 {
+        enable |= CR4_SMEP;
+    }
+    if features & CPUID_SMAP != 0 {
+        enable |= CR4_SMAP;
+        X86_64_SMAP.store(true, Ordering::Relaxed);
+    }
+    unsafe {
+        let mut cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        asm!("mov cr4, {}", in(reg) cr4 | enable, options(nostack, preserves_flags));
+    }
+}
+
+/// Closes user pages again on an entry from user mode, whose `AC` flag
+/// user code controls.
+pub(super) fn close_user_pages() {
+    if X86_64_SMAP.load(Ordering::Relaxed) {
+        unsafe { asm!("clac", options(nomem, nostack)) };
+    }
+}
+
+/// Copies `len` bytes, 32 at a time, from `src` to `dst`.
+///
+/// # Safety
+///
+/// The kernel side of the copy must be valid for `len` bytes, and the user
+/// side must lie below `USER_END`.
+pub unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> Copied {
+    unsafe { x86_64_user_copy(dst, src, len) }
+}
+
+/// Copies like [`copy`], a byte at a time.
+///
+/// # Safety
+///
+/// As for [`copy`].
+pub unsafe fn copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> Copied {
+    unsafe { x86_64_user_copy_bytes(dst, src, len) }
+}
+
+/// Sends a page fault at `address` inside a user-access routine to its
+/// fixup. Returns whether `frame` was in one.
+pub(super) fn fixup(frame: &mut TrapFrame, address: u64) -> bool {
+    let start = &raw const x86_64_uaccess_start as u64;
+    let end = &raw const x86_64_uaccess_end as u64;
+    if !(start..end).contains(&frame.rip) {
+        return false;
+    }
+    frame.rip = x86_64_uaccess_fault as *const () as u64;
+    frame.rdx = address;
+    frame.rflags &= !RFLAGS_AC;
+    true
+}

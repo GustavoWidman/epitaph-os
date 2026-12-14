@@ -14,6 +14,7 @@ mod serial;
 mod signal;
 mod smp;
 mod timer;
+pub mod uaccess;
 mod user;
 
 pub use user::{TrapFrame, UserContext};

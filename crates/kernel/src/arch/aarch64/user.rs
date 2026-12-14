@@ -210,6 +210,7 @@ pub(super) fn init_cpu() {
             options(nostack, preserves_flags)
         );
     }
+    super::uaccess::init_cpu();
 }
 
 #[unsafe(no_mangle)]

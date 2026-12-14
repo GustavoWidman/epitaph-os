@@ -12,6 +12,7 @@ mod mm;
 mod sched;
 mod smp;
 mod storage;
+mod uaccess;
 mod user_mm;
 
 use core::{
@@ -27,6 +28,7 @@ type Test = (&'static str, fn() -> TestResult);
 const SUITES: &[(&str, &[Test])] = &[
     ("mm", mm::TESTS),
     ("user_mm", user_mm::TESTS),
+    ("uaccess", uaccess::TESTS),
     ("file_map", file_map::TESTS),
     ("exec", exec::TESTS),
     ("sched", sched::TESTS),
