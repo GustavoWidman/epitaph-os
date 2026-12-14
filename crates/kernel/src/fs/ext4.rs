@@ -278,14 +278,17 @@ impl Shared {
         }
     }
 
-    /// Holds back a writer while dirty pages pass a fifth of memory, by
-    /// having it write them, and wakes the flusher past a tenth.
+    /// Holds back a writer while dirty pages pass a fifth of the memory
+    /// they could take, free memory and themselves, by having it write
+    /// them, and wakes the flusher past a tenth. Dirty pages cannot be
+    /// dropped for room, so memory that programs hold does not count.
     fn throttle(&self) {
-        let total = (crate::mm::stats().total_bytes / PAGE) as usize;
+        let free = (crate::mm::stats().free_bytes / PAGE) as usize;
         let dirty = DIRTY.load(Ordering::Relaxed);
-        if dirty > total / 5 {
+        let dirtyable = free + dirty;
+        if dirty > dirtyable / 5 {
             let _ = self.commit();
-        } else if dirty > total / 10 {
+        } else if dirty > dirtyable / 10 {
             self.kick();
         }
         make_room();
@@ -423,22 +426,26 @@ impl Shared {
         }
     }
 
-    /// Drops clean pages no one holds or maps, up to `scan` looked at per
-    /// file, and the device's. Takes no lock it would wait for.
-    fn reclaim(&self, scan: usize) -> usize {
-        let nodes: Vec<Arc<Node>> = match self.nodes.try_lock() {
-            Some(nodes) => nodes.values().cloned().collect(),
-            None => return 0,
+    /// Drops up to `want` clean pages no one holds or maps, of files
+    /// first, then of the device. Takes no lock it would wait for and
+    /// allocates nothing; see [`reclaim`].
+    fn reclaim(&self, want: usize) -> usize {
+        let Some(nodes) = self.nodes.try_lock() else {
+            return 0;
         };
-        let mut dropped = self.device.cache.reclaim(scan);
-        for node in nodes {
-            dropped += node.pages.reclaim(scan, &|index| {
+        let mut dropped = 0;
+        for node in nodes.values() {
+            if dropped >= want {
+                return dropped;
+            }
+            dropped += node.pages.reclaim(want - dropped, &|index| {
                 node.dirty
                     .try_lock()
                     .is_none_or(|dirty| dirty.contains(&index))
             });
         }
-        dropped
+        drop(nodes);
+        dropped + self.device.cache.reclaim(want.saturating_sub(dropped))
     }
 
     /// Stops the flusher, writes everything out, frees every unlinked
@@ -507,19 +514,15 @@ fn make_room() {
 /// mounted filesystem. Never waits for a lock, so it may run where an
 /// allocation failed. Returns how many it dropped.
 pub fn reclaim(want: usize) -> usize {
-    let mounted: Vec<Arc<Shared>> = match MOUNTED.try_lock() {
-        Some(mounted) => mounted.iter().filter_map(Weak::upgrade).collect(),
-        None => return 0,
+    let Some(mounted) = MOUNTED.try_lock() else {
+        return 0;
     };
     let mut dropped = 0;
-    // Each pass gives used pages a second chance; two passes find them.
-    for _ in 0..2 {
-        for shared in &mounted {
-            dropped += shared.reclaim(want.max(64));
-            if dropped >= want {
-                return dropped;
-            }
+    for shared in mounted.iter().filter_map(|shared| shared.upgrade()) {
+        if dropped >= want {
+            break;
         }
+        dropped += shared.reclaim(want - dropped);
     }
     dropped
 }
@@ -855,8 +858,7 @@ impl Node {
     /// Drops every clean page no one holds or maps; returns how many.
     fn drop_clean(&self) -> usize {
         let keep = |index| self.dirty.lock().contains(&index);
-        // The first sweep spares the pages used since the last one.
-        self.pages.reclaim(usize::MAX, &keep) + self.pages.reclaim(usize::MAX, &keep)
+        self.pages.reclaim(usize::MAX, &keep)
     }
 
     /// Maps the pages of `indexes` read-only in every shared mapping, so

@@ -214,9 +214,73 @@ fn clear_firmware_code(descriptor: &EfiMemoryDescriptor) {
     unsafe { ptr::write_bytes(start.as_ptr::<u8>(), 0, len) };
 }
 
+/// What frees memory when an allocation finds none: drops up to that many
+/// clean cache pages and returns how many it dropped. It may only try its
+/// locks, never wait for them, since it runs inside the allocation.
+pub type Reclaim = fn(usize) -> usize;
+
+static RECLAIM: AtomicUsize = AtomicUsize::new(0);
+/// The CPU running a reclaim, plus one, or zero. An allocation the reclaim
+/// itself makes, or an interrupt on its CPU makes, fails rather than
+/// reclaiming again; one on another CPU waits for it and tries again.
+static RECLAIMING: AtomicUsize = AtomicUsize::new(0);
+
+/// Installs what frees memory when an allocation finds none.
+pub fn set_reclaim(reclaim: Reclaim) {
+    RECLAIM.store(reclaim as usize, Ordering::Release);
+}
+
+/// Runs the reclaim hook for an allocation of `2^order` frames that found
+/// none; returns whether trying again may succeed. Callers must hold
+/// neither the frame lists nor the heap, which freeing takes.
+pub(super) fn reclaim_for(order: usize) -> bool {
+    let hook = RECLAIM.load(Ordering::Acquire);
+    if hook == 0 || !crate::percpu::ready() {
+        return false;
+    }
+    let me = crate::percpu::this().id + 1;
+    match RECLAIMING.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
+        Ok(_) => {}
+        Err(owner) if owner == me => return false,
+        Err(_) => {
+            // Another CPU frees memory; the caller tries what it freed.
+            while RECLAIMING.load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+            }
+            return true;
+        }
+    }
+    // SAFETY: only `set_reclaim` stores a non-zero value, a `Reclaim`.
+    let hook: Reclaim = unsafe { core::mem::transmute::<usize, Reclaim>(hook) };
+    // Enough for the request and some slack, so the next allocations do
+    // not land here at once.
+    let freed = hook((1usize << order).max(256));
+    RECLAIMING.store(0, Ordering::Release);
+    freed > 0
+}
+
 /// Allocates `2^order` contiguous frames with a reference count of one.
-/// A single frame comes from this CPU's cache when it has one.
+/// A single frame comes from this CPU's cache when it has one. When there
+/// are none, the cache gives clean pages back and the allocation tries
+/// once more.
 pub fn alloc_frames(order: usize) -> Option<PhysAddr> {
+    for _ in 0..RECLAIM_TRIES {
+        if let Some(frames) = alloc_frames_once(order) {
+            return Some(frames);
+        }
+        if !reclaim_for(order) {
+            return None;
+        }
+    }
+    alloc_frames_once(order)
+}
+
+/// How many reclaims an allocation waits for before it fails.
+pub(super) const RECLAIM_TRIES: usize = 4;
+
+/// Like `alloc_frames` without reclaiming, for the heap, which holds its
+/// lock while it asks for a frame.
+pub(super) fn alloc_frames_once(order: usize) -> Option<PhysAddr> {
     if order == 0 {
         if let Some(pfn) = cache::with_frames(take_cached).flatten() {
             let frame = PhysAddr::from_pfn(pfn as usize);
