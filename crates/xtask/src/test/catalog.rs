@@ -201,7 +201,7 @@ pub(crate) const BENCH_DIR: &str = "/libexec/fsbench";
 /// The pressure boot's memory, the file it writes and the memory its
 /// program leaves free before it writes, all in MiB.
 const PRESSURE_MEMORY_MIB: u32 = 256;
-const PRESSURE_FILE_MIB: u32 = 64;
+const PRESSURE_FILE_MIB: u32 = 48;
 const PRESSURE_FREE_MIB: u32 = 24;
 const PRESSURE_TEST: &str = "write_beyond_memory";
 

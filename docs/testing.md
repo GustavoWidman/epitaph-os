@@ -40,7 +40,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4` with `-accel tcg,thread=mul
 | `user` | Epitaph, Linux | 4; Epitaph also 1 | The test initramfs: `/init` is the test runner, which brings the loopback interface up, runs everything under `/tests`, then powers off. |
 | `nix` | Epitaph, Linux | 4 | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils and python3 and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
 | `disk` | Epitaph, Linux | 4 | A data disk with an ext4 root that holds the test runner, the scripts and programs of `userspace/tests/disk`, the nix image's store and fixtures, and an initramfs that mounts it read-write and switches to it. The runner then runs the disk tests, remounts the root read-only and powers off, and xtask checks the disk the boot leaves. The machine has 2 GiB. |
-| `pressure` | Epitaph, Linux | 4 | The disk boot on a 256 MiB machine, whose one test takes all but 24 MiB of the free memory and writes, syncs and reads back a 64 MiB file. |
+| `pressure` | Epitaph, Linux | 4 | The disk boot on a 256 MiB machine, whose one test takes all but 24 MiB of the free memory and writes, syncs and reads back a 48 MiB file. |
 | `crash::<writer>-<checker>::seed-<n>` | Epitaph, Linux | 4 | Two boots of one disk with a power cut between them; see [crash tests](#crash-tests). |
 | `fsbench` | Epitaph, Linux | 4 | The disk boot running the timings of `userspace/tests/fsbench`. Only on request. |
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
