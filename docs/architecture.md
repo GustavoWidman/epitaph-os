@@ -59,7 +59,7 @@ The kernel heap is a size-class slab allocator for small objects and the buddy a
 
 ## Kernel code and floating point
 
-The kernel never uses floating point or SIMD registers. `x86_64` builds for `x86_64-unknown-none`, which is soft-float. `aarch64` builds for `aarch64-unknown-none-softfloat`. Because of that, a trap from user space saves only general registers. The scheduler saves and restores the user FPU state on a context switch.
+The kernel never uses floating point or SIMD registers. `x86_64` builds for `x86_64-unknown-none`, which is soft-float. `aarch64` builds for `aarch64-unknown-none-softfloat`. Because of that, a trap from user space saves only general registers. Each user task keeps a `UserContext` with its FPU and SIMD registers (`FXSAVE64` on `x86_64`; `q0` to `q31`, `FPSR`, and `FPCR` on `aarch64`) and its TLS pointer, and the scheduler saves and restores it on a context switch. While a task runs, the CPU registers hold the truth, so a syscall that reads or sets TLS goes to the register, not to the trap frame.
 
 ## CPUs, traps, and scheduling
 
@@ -67,7 +67,11 @@ Per-CPU data lives behind `GS` on `x86_64` (with `swapgs` on entry from user spa
 
 The `x86_64` GDT is per CPU: kernel code `0x08`, kernel data `0x10`, user data `0x18`, user code `0x20`, and the TSS at `0x28`. `STAR[63:48]` is `0x10`, so `sysret` loads the user selectors. Double faults run on IST 1 and NMIs on IST 2.
 
-User space enters the kernel through `syscall` on `x86_64` and `svc #0` on `aarch64`. Every entry from user space builds one `TrapFrame` at the top of the task's kernel stack. The architecture code exposes the frame through accessors for the instruction pointer, the stack pointer, the syscall number, six arguments, and the return value.
+User space enters the kernel through `syscall` on `x86_64` and `svc #0` on `aarch64`. Every entry from user space, whether a syscall, an exception, or an interrupt, builds one `TrapFrame` in a slot reserved at the top of the task's kernel stack. The architecture code exposes the frame through accessors for the instruction pointer, the stack pointer, the syscall number, six arguments, and the return value. On `x86_64` all 256 IDT vectors share one entry that pushes the same frame as `syscall`; a syscall returns with `sysret` unless the frame now holds state that only `iretq` restores, such as a non-canonical `rip`. On `aarch64` the lower-EL vectors save the frame and `SP_EL1` points at the stack top. The frame keeps a copy of the register that the return value overwrites, the syscall number in `orig_rax` and the first argument in `orig_x0`, so that a restarted syscall can recover it.
+
+Before it returns to user space, the kernel disables interrupts and switches tasks while a reschedule is pending, so a slice that ends during a syscall or interrupt takes effect there. That return path is where signal delivery will rewrite the frame.
+
+A user page fault goes to `AddressSpace::handle_fault`. When the fault does not resolve, or a user instruction raises any other exception, the kernel prints `Epitaph process killed pid=N signal=NAME ip=0x...` and ends the process as if killed by that signal. A fault in kernel code is still a kernel exception report.
 
 The kernel does not preempt kernel code. A timer interrupt sets a reschedule flag, and the switch happens on the way back to user space or when a task blocks. That rule keeps locking simple: a spinlock that an interrupt handler also takes must disable interrupts, and every other lock may assume it is not interrupted by a task switch.
 
@@ -92,15 +96,23 @@ On `aarch64` the GICv3 delivers INTID 27 for the virtual timer and INTID 33 for 
 
 ## Processes
 
-A task is one thread. A thread group is one process with one PID. Tasks point at shared, reference-counted parts: the address space, the file descriptor table, the filesystem context (root, working directory, umask), and the signal handler table. `clone` flags decide which parts a new task shares. `fork`, `vfork`, and `pthread_create` are all `clone`.
+A task is one thread. A thread group is one process with one PID. A scheduler task that runs user code owns a `Thread`, which holds its TID, its `Process`, its signal mask and alternate stack, `clear_child_tid`, the robust list head, and its `UserContext`. The `Process` holds what every thread in the group shares and nothing can unshare: the PID, the parent, the process group and session, the credentials, the personality, the resource limits, and the exit status.
 
-`execve` loads static and dynamic ELF files. A dynamic file loads its `PT_INTERP` interpreter at a separate base. `#!` scripts run their interpreter.
+Each thread also points at `Resources`, the parts `clone` decides to share or copy: the address space (`Mm`), the file descriptor table, the filesystem context (root, working directory, umask), and the signal handler table. Each part is reference-counted on its own. `fork`, `vfork`, and `pthread_create` are all `clone`.
+
+`execve` loads static and dynamic ELF files through the VFS. A dynamic file loads its `PT_INTERP` interpreter at a separate base. `#!` scripts run their interpreter, up to four levels deep. A successful `execve` gives the thread a new address space, closes close-on-exec descriptors, resets caught signals to their defaults, and rewrites the trap frame to the new entry point and stack.
+
+At boot the kernel unpacks the initramfs into a tmpfs root, frees the initramfs frames, mounts devfs at `/dev`, and runs `/init` as PID 1 with descriptors 0, 1, and 2 open on `/dev/console`. If PID 1 exits, the kernel prints `Epitaph init exited status=N`, where `N` is the exit code, or 128 plus the signal number for a killed process.
+
+The syscall entry asks the process personality to decode the number into a `Sysno`, and one handler per `Sysno` lives in a module for its area under `syscall/`. A syscall without a handler returns `ENOSYS` and prints `Epitaph syscall unimplemented <name>` the first time each name appears.
 
 ## Files
 
 The VFS uses inodes, open file descriptions, and a mount table. The root filesystem is a tmpfs that the kernel fills from the initramfs, a `newc` cpio archive that the loader reads from the EFI system partition. devfs provides `/dev/console`, `/dev/tty`, `/dev/null`, `/dev/zero`, and `/dev/urandom`. procfs provides the `/proc` files that libc and busybox read.
 
-The serial console is a tty with a line discipline: canonical mode, echo, and `^C`, `^Z`, and `^\` signals.
+The serial console is a tty with a line discipline: canonical mode, echo, and `^C`, `^Z`, and `^\` signals. The `tty` crate holds that state machine; the kernel feeds it from the UART receive interrupt, drains its transmit queue to the UART, and blocks readers on a wait queue. The console's foreground process group starts as PID 1's group so that an interactive shell's job control sees itself in the foreground.
+
+`poll` and `ppoll` wait on one global generation counter that every source of readiness bumps. A waiter records the counter, checks its descriptors, and sleeps until the counter moves or its deadline passes, which is simple and correct while few tasks poll.
 
 ## Hardware discovery
 
