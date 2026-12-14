@@ -31,7 +31,8 @@ pub use abi::Errno;
 pub use self::cred::{Access, Cred};
 pub use self::fdtable::{FdTable, DEFAULT_NOFILE};
 pub use self::file::{
-    AccessMode, AnonymousInode, FileOps, OpenFile, PollEvents, SpecialFiles, Whence,
+    same_watcher, AccessMode, AnonymousInode, FileOps, OpenFile, PollEvents, PollHead,
+    SpecialFiles, Watcher, Whence,
 };
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
