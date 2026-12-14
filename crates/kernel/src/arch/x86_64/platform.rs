@@ -1,6 +1,6 @@
 use super::{apic, clock, cpu, serial, X86_64};
 use crate::{
-    acpi::Madt,
+    acpi::{Fadt, Madt},
     arch::contract::platform::Platform,
     time::{self, Instant},
 };
@@ -32,5 +32,37 @@ impl Platform for X86_64 {
 
     fn rtc_unix_seconds() -> u64 {
         clock::rtc_unix_seconds()
+    }
+
+    fn power_off(fadt: &Fadt) {
+        const SCI_EN: u16 = 1 << 0;
+        const SLP_TYP: u16 = 0b111 << 10;
+        const SLP_EN: u16 = 1 << 13;
+        let Some(soft_off) = fadt.soft_off else {
+            return;
+        };
+        let control = soft_off.pm1a_control;
+        let handover = soft_off
+            .acpi_enable
+            .filter(|_| cpu::inw(control) & SCI_EN == 0);
+        if let Some((smi_command, acpi_enable)) = handover {
+            cpu::outb(smi_command, acpi_enable);
+            // The firmware sets SCI_EN once it has handed ACPI over. This
+            // counts reads rather than time, which may not run yet.
+            for _ in 0..1_000_000 {
+                if cpu::inw(control) & SCI_EN != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        let enter = |port: u16, sleep_type: u16| {
+            let kept = cpu::inw(port) & !(SLP_TYP | SLP_EN);
+            cpu::outw(port, kept | (sleep_type << 10 & SLP_TYP) | SLP_EN);
+        };
+        enter(control, soft_off.sleep_type_a);
+        if let Some(port) = soft_off.pm1b_control {
+            enter(port, soft_off.sleep_type_b);
+        }
     }
 }

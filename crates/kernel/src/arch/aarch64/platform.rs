@@ -1,6 +1,8 @@
+use core::arch::asm;
+
 use super::{gic, serial, timer, Aarch64};
 use crate::{
-    acpi::Madt,
+    acpi::{Fadt, Madt, PsciConduit},
     arch::contract::platform::Platform,
     time::{self, Instant},
 };
@@ -30,5 +32,18 @@ impl Platform for Aarch64 {
 
     fn rtc_unix_seconds() -> u64 {
         timer::rtc_unix_seconds()
+    }
+
+    fn power_off(fadt: &Fadt) {
+        const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+        match fadt.psci {
+            Some(PsciConduit::Hvc) => unsafe {
+                asm!("hvc #0", inout("x0") PSCI_SYSTEM_OFF => _, clobber_abi("C"), options(nostack))
+            },
+            Some(PsciConduit::Smc) => unsafe {
+                asm!("smc #0", inout("x0") PSCI_SYSTEM_OFF => _, clobber_abi("C"), options(nostack))
+            },
+            None => {}
+        }
     }
 }
