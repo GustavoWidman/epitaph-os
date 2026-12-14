@@ -1,10 +1,11 @@
 //! `splice`, `tee`, `sendfile` and `copy_file_range`.
 //!
-//! Each copies through a kernel buffer rather than moving pages: the bytes
-//! are read from one file and written to the other, a chunk at a time. A
-//! pipe on the reading side is only peeked, and gives up exactly the bytes
-//! the other side took, so nothing is lost to a short write; a pipe on the
-//! writing side is offered no more than it has room for.
+//! A file on the reading side hands its pages' bytes straight to the
+//! writing side, which copies them once, or not at all for `/dev/null`. A
+//! pipe on the reading side is only peeked into a kernel buffer, and gives
+//! up exactly the bytes the other side took, so nothing is lost to a short
+//! write; a pipe on the writing side is offered no more than it has room
+//! for.
 
 use alloc::{sync::Arc, vec};
 
@@ -115,6 +116,9 @@ impl End<'_> {
 /// some bytes moved reports those bytes.
 fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Result<usize> {
     let len = len.min(MAX_COUNT);
+    if !input.pipe {
+        return copy_from_file(input, output, len, nonblocking);
+    }
     let mut buf = vec![0u8; len.min(CHUNK)];
     let mut done = 0;
     while done < len {
@@ -133,6 +137,42 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
             Ok((read, written)) => {
                 done += written;
                 if read == 0 || written < read {
+                    break;
+                }
+            }
+            Err(Errno::EAGAIN) if done > 0 => break,
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+
+/// Copies from a file that is not a pipe: the output writes each piece
+/// straight from the file's pages, with no buffer between them, and
+/// `/dev/null` takes them without a copy at all.
+fn copy_from_file(
+    input: &mut End,
+    output: &mut End,
+    len: usize,
+    nonblocking: bool,
+) -> Result<usize> {
+    let mut done = 0;
+    while done < len {
+        let blocking_ends = nonblocking || done > 0;
+        let step = output.room(len - done, blocking_ends).and_then(|want| {
+            let mut sink = |bytes: &[u8]| output.write(bytes);
+            let taken = match &input.offset {
+                Some(offset) => input.file.pread_to(want, offset.value, &mut sink)?,
+                None => input.file.read_to(want, &mut sink)?,
+            };
+            input.taken(taken, taken)?;
+            Ok((want, taken))
+        });
+        match step {
+            Ok((want, taken)) => {
+                done += taken;
+                if taken < want {
                     break;
                 }
             }
