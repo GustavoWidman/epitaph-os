@@ -46,6 +46,7 @@ impl Personality {
             Sysno::lstat => call(Sysno::newfstatat, [FDCWD, a0, a1, nofollow, 0, 0]),
             Sysno::access => call(Sysno::faccessat, [FDCWD, a0, a1, 0, 0, 0]),
             Sysno::mkdir => call(Sysno::mkdirat, [FDCWD, a0, a1, 0, 0, 0]),
+            Sysno::mknod => call(Sysno::mknodat, [FDCWD, a0, a1, a2, 0, 0]),
             Sysno::rmdir => {
                 let removedir = AtFlags::AT_REMOVEDIR.0 as u64;
                 call(Sysno::unlinkat, [FDCWD, a0, removedir, 0, 0, 0])

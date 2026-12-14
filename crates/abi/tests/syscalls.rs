@@ -70,7 +70,7 @@ fn legacy_x86_64_calls_fold_into_their_modern_form() {
     let vfork_flags = (CloneFlags::CLONE_VM | CloneFlags::CLONE_VFORK).0 | sigchld;
     let raw = [11, 22, 33, 44, 55, 66];
 
-    let cases: [(Sysno, Sysno, [u64; 6]); 24] = [
+    let cases: [(Sysno, Sysno, [u64; 6]); 25] = [
         (Sysno::open, Sysno::openat, [FDCWD, 11, 22, 33, 0, 0]),
         (
             Sysno::creat,
@@ -85,6 +85,7 @@ fn legacy_x86_64_calls_fold_into_their_modern_form() {
         ),
         (Sysno::access, Sysno::faccessat, [FDCWD, 11, 22, 0, 0, 0]),
         (Sysno::mkdir, Sysno::mkdirat, [FDCWD, 11, 22, 0, 0, 0]),
+        (Sysno::mknod, Sysno::mknodat, [FDCWD, 11, 22, 33, 0, 0]),
         (
             Sysno::rmdir,
             Sysno::unlinkat,
