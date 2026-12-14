@@ -7,6 +7,7 @@ members = [
   "crates/gpt",
   "crates/kernel",
   "crates/loader",
+  "crates/net",
   "crates/tty",
   "crates/vfs",
   "crates/virtio",
@@ -31,4 +32,7 @@ panic = "abort"
 panic = "abort"
 
 [profile.dev.package.ext4]
+opt-level = 2
+
+[profile.dev.package.net]
 opt-level = 2
