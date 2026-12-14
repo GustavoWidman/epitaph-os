@@ -92,7 +92,7 @@ pub(super) const TESTS: &[Test] = &[
 ];
 ```
 
-The tests run in order on the init thread of one boot. A failing test does not stop the next one. A panic or a fatal exception fails the running test, aborts the suite and powers off.
+The tests run in order on the init thread of one boot. A failing test does not stop the next one. A panic or a fatal exception fails the running test, aborts the suite and powers off. Other CPUs keep running while a test runs: a test that needs threads on given CPUs starts them with `Join::spawn_on` (in `test/sched.rs`), and a test that compares free memory reads `mm::settled_stats`, which first has every CPU empty its allocation caches. The `smp` suite checks that every CPU the MADT lists comes up, that a lock keeps an exact count under threads on every CPU, that a remapped kernel page reads the new frame on every other CPU, and that an idle CPU steals a task queued on a busy one; on one CPU, the tests that need a second pass without checking.
 
 ### A userspace test
 
