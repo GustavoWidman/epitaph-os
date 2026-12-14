@@ -58,6 +58,9 @@ pub type Pid = i32;
 /// The highest signal number, and the size of a signal set in bits.
 pub const NSIG: usize = 64;
 
+/// `TASK_COMM_LEN`: a thread name and its NUL.
+pub const COMM_LEN: usize = 16;
+
 /// `RLIMIT_NLIMITS`.
 pub const RLIMIT_COUNT: usize = 16;
 pub const RLIMIT_STACK: usize = 3;
@@ -493,6 +496,9 @@ pub struct Thread {
     robust_list: AtomicU64,
     /// The `vfork` parent waits for this until the thread execs or exits.
     vfork: IrqSpinLock<Option<Arc<Completion>>>,
+    /// The thread's name, `PR_SET_NAME` and `/proc/<pid>/comm`: up to 15
+    /// bytes and a NUL.
+    comm: IrqSpinLock<[u8; COMM_LEN]>,
     /// FPU, SIMD and TLS registers while the task is switched out. Only
     /// the scheduler of the home CPU and the task itself touch it.
     context: UnsafeCell<UserContext>,
@@ -522,12 +528,29 @@ impl Thread {
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
             vfork: IrqSpinLock::new(None),
+            comm: IrqSpinLock::new([0; COMM_LEN]),
             context: UnsafeCell::new(context),
         }
     }
 
     pub fn tid(&self) -> Pid {
         self.tid
+    }
+
+    /// The thread's name, without its NUL.
+    pub fn comm(&self) -> Vec<u8> {
+        let comm = *self.comm.lock();
+        let len = comm.iter().position(|&byte| byte == 0).unwrap_or(COMM_LEN);
+        comm[..len].to_vec()
+    }
+
+    /// Names the thread with the first 15 bytes of `name`, up to a NUL.
+    pub fn set_comm(&self, name: &[u8]) {
+        let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
+        let mut comm = [0; COMM_LEN];
+        let len = name.len().min(COMM_LEN - 1);
+        comm[..len].copy_from_slice(&name[..len]);
+        *self.comm.lock() = comm;
     }
 
     pub fn process(&self) -> &Arc<Process> {

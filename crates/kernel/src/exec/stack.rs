@@ -21,6 +21,11 @@ use crate::{
     random,
 };
 
+/// The `AT_HWCAP` bits of this CPU, which `/proc/cpuinfo` names too.
+pub fn hwcap() -> u64 {
+    hwcap::hwcap()
+}
+
 /// `USER_HZ`, the unit of `times`.
 const CLOCK_TICKS: u64 = 100;
 
@@ -61,7 +66,12 @@ pub(super) fn build(
     };
     let execfn = stack.push_string(args.path)?;
     let envp = stack.push_strings(args.envp)?;
+    let env_start = stack.top;
     let argv = stack.push_strings(args.argv)?;
+    let arg_start = stack.top;
+    let image = stack.space.image_mut();
+    image.args = arg_start..env_start;
+    image.env = env_start..execfn;
     let platform = stack.push_string(platform(program.personality))?;
     let mut random_bytes = [0u8; 16];
     random::fill(&mut random_bytes);

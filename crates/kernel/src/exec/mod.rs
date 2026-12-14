@@ -17,6 +17,7 @@ use crate::mm::{
 
 use self::elf::Role;
 pub use self::elf::ET_DYN_BASE;
+pub use self::stack::hwcap;
 
 /// The personality of the binaries this CPU runs natively.
 #[cfg(target_arch = "x86_64")]
