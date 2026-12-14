@@ -1,0 +1,352 @@
+mod common;
+
+use abi::{AtFlags, OpenFlags, AT_FDCWD};
+use common::*;
+use vfs::{Access, Cred, Errno, FileType};
+
+fn tree() -> World {
+    let world = World::new();
+    world.mkdir("/a").unwrap();
+    world.mkdir("/a/b").unwrap();
+    world.write_file("/a/b/file", b"data");
+    world
+}
+
+#[test]
+fn dot_and_dotdot_components_resolve_like_linux() {
+    let world = tree();
+    let ino = world.stat("/a/b/file").unwrap().ino;
+    assert_eq!(world.stat("/a/./b/../b/file").unwrap().ino, ino);
+    assert_eq!(world.stat("//a//b///file").unwrap().ino, ino);
+    assert_eq!(world.stat("/../../a/b/file").unwrap().ino, ino);
+    world.chdir("/a/b").unwrap();
+    assert_eq!(world.stat("file").unwrap().ino, ino);
+    assert_eq!(world.stat("../b/./file").unwrap().ino, ino);
+    assert_eq!(world.stat("..").unwrap().ino, world.stat("/a").unwrap().ino);
+}
+
+#[test]
+fn missing_and_non_directory_components() {
+    let world = tree();
+    assert_eq!(world.stat("/a/missing").err(), Some(Errno::ENOENT));
+    assert_eq!(world.stat("/a/missing/x").err(), Some(Errno::ENOENT));
+    assert_eq!(world.stat("/a/b/file/x").err(), Some(Errno::ENOTDIR));
+    assert_eq!(world.stat("/a/b/file/.").err(), Some(Errno::ENOTDIR));
+    assert_eq!(world.stat("/a/b/file/..").err(), Some(Errno::ENOTDIR));
+}
+
+#[test]
+fn trailing_slash_demands_a_directory() {
+    let world = tree();
+    assert_eq!(world.stat("/a/b/file/").err(), Some(Errno::ENOTDIR));
+    assert!(world.stat("/a/b/").is_ok());
+    world.symlink("/a/b", "/dirlink").unwrap();
+    world.symlink("/a/b/file", "/filelink").unwrap();
+    // A trailing slash follows a final symlink even with AT_SYMLINK_NOFOLLOW.
+    let through = world.lstat("/dirlink/").unwrap();
+    assert_eq!(through.ino, world.stat("/a/b").unwrap().ino);
+    assert_eq!(world.lstat("/filelink/").err(), Some(Errno::ENOTDIR));
+    assert_eq!(
+        world.open("/a/b/file/", RDONLY, 0).err(),
+        Some(Errno::ENOTDIR)
+    );
+    assert_eq!(world.open("/a/new/", CREAT | WRONLY, 0o644).err(), Some(Errno::EISDIR));
+}
+
+#[test]
+fn empty_path_needs_at_empty_path() {
+    let world = tree();
+    let caller = world.caller();
+    assert_eq!(
+        world
+            .vfs
+            .lookup(&caller, AT_FDCWD, b"", AtFlags::empty())
+            .err(),
+        Some(Errno::ENOENT)
+    );
+    let fd = world.open("/a/b/file", RDONLY, 0).unwrap();
+    let same = world
+        .vfs
+        .lookup(&caller, fd, b"", AtFlags::AT_EMPTY_PATH)
+        .unwrap();
+    assert_eq!(same.stat().ino, world.stat("/a/b/file").unwrap().ino);
+    let cwd = world
+        .vfs
+        .lookup(&caller, AT_FDCWD, b"", AtFlags::AT_EMPTY_PATH)
+        .unwrap();
+    assert_eq!(cwd.stat().ino, world.stat("/").unwrap().ino);
+}
+
+#[test]
+fn relative_names_start_at_dirfd() {
+    let world = tree();
+    let caller = world.caller();
+    let dir = world.open("/a", RDONLY | OpenFlags::O_DIRECTORY, 0).unwrap();
+    let file = world.open("/a/b/file", RDONLY, 0).unwrap();
+    let found = world
+        .vfs
+        .lookup(&caller, dir, b"b/file", AtFlags::empty())
+        .unwrap();
+    assert_eq!(found.stat().ino, world.stat("/a/b/file").unwrap().ino);
+    assert_eq!(
+        world
+            .vfs
+            .lookup(&caller, file, b"x", AtFlags::empty())
+            .err(),
+        Some(Errno::ENOTDIR)
+    );
+    assert_eq!(
+        world.vfs.lookup(&caller, 77, b"x", AtFlags::empty()).err(),
+        Some(Errno::EBADF)
+    );
+    // An absolute name ignores dirfd, even a bad one.
+    assert!(world
+        .vfs
+        .lookup(&caller, 77, b"/a/b/file", AtFlags::empty())
+        .is_ok());
+    // An O_PATH descriptor works as a dirfd.
+    let path_fd = world
+        .open("/a/b", OpenFlags::O_PATH | OpenFlags::O_DIRECTORY, 0)
+        .unwrap();
+    let opened = world
+        .vfs
+        .openat(&caller, path_fd, b"file", RDONLY, 0)
+        .unwrap();
+    assert_eq!(read_to_end(&world.file(opened)), b"data");
+}
+
+#[test]
+fn names_too_long() {
+    let world = tree();
+    let longest = "n".repeat(255);
+    assert_eq!(
+        world.stat(&format!("/a/{longest}")).err(),
+        Some(Errno::ENOENT)
+    );
+    assert_eq!(
+        world.stat(&format!("/a/{longest}n")).err(),
+        Some(Errno::ENAMETOOLONG)
+    );
+    assert_eq!(
+        world.stat(&format!("/a/{longest}n/file")).err(),
+        Some(Errno::ENAMETOOLONG)
+    );
+    assert_eq!(world.mkdir(&format!("/{longest}n")).err(), Some(Errno::ENAMETOOLONG));
+    let path = |len: usize| format!("{}a/b/file", "/".repeat(len - 8));
+    assert_eq!(path(4095).len(), 4095);
+    assert!(world.stat(&path(4095)).is_ok());
+    assert_eq!(world.stat(&path(4096)).err(), Some(Errno::ENAMETOOLONG));
+}
+
+#[test]
+fn symlinks_resolve_from_their_directory_or_the_root() {
+    let world = tree();
+    world.symlink("b/file", "/a/rel").unwrap();
+    world.symlink("/a/b", "/abs").unwrap();
+    world.symlink("../rel", "/a/b/up").unwrap();
+    world.symlink("nowhere", "/dangling").unwrap();
+    let ino = world.stat("/a/b/file").unwrap().ino;
+    assert_eq!(world.stat("/a/rel").unwrap().ino, ino);
+    assert_eq!(world.stat("/abs/file").unwrap().ino, ino);
+    assert_eq!(world.stat("/a/b/up").unwrap().ino, ino);
+    assert_eq!(world.read_file("/abs/up").unwrap(), b"data");
+    assert_eq!(world.stat("/dangling").err(), Some(Errno::ENOENT));
+    let link = world.lstat("/dangling").unwrap();
+    assert_eq!(FileType::from_mode(link.mode), Some(FileType::Symlink));
+    assert_eq!(link.size, 7);
+    let path = world
+        .vfs
+        .lookup(
+            &world.caller(),
+            AT_FDCWD,
+            b"/a/rel",
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+    assert_eq!(path.readlink().unwrap(), b"b/file");
+    assert_eq!(world.lookup("/a").unwrap().readlink().err(), Some(Errno::EINVAL));
+}
+
+#[test]
+fn symlink_loops_fail_with_eloop() {
+    let world = tree();
+    world.symlink("loop2", "/loop1").unwrap();
+    world.symlink("loop1", "/loop2").unwrap();
+    world.symlink("self", "/self").unwrap();
+    assert_eq!(world.stat("/loop1").err(), Some(Errno::ELOOP));
+    assert_eq!(world.stat("/self/x").err(), Some(Errno::ELOOP));
+    assert_eq!(world.open("/loop1", RDONLY, 0).err(), Some(Errno::ELOOP));
+}
+
+#[test]
+fn forty_links_resolve_and_forty_one_do_not() {
+    let world = tree();
+    world.symlink("/a/b/file", "/l0").unwrap();
+    for i in 1..=40 {
+        world.symlink(&format!("l{}", i - 1), &format!("/l{i}")).unwrap();
+    }
+    // /l39 takes 40 links to reach the file, /l40 takes 41.
+    assert_eq!(world.read_file("/l39").unwrap(), b"data");
+    assert_eq!(world.stat("/l40").err(), Some(Errno::ELOOP));
+}
+
+#[test]
+fn o_nofollow_refuses_only_a_final_symlink() {
+    let world = tree();
+    world.symlink("/a/b/file", "/link").unwrap();
+    world.symlink("/a/b", "/dir").unwrap();
+    let nofollow = RDONLY | OpenFlags::O_NOFOLLOW;
+    assert_eq!(world.open("/link", nofollow, 0).err(), Some(Errno::ELOOP));
+    let fd = world.open("/dir/file", nofollow, 0).unwrap();
+    assert_eq!(read_to_end(&world.file(fd)), b"data");
+    // O_PATH | O_NOFOLLOW opens the link itself.
+    let fd = world
+        .open("/link", OpenFlags::O_PATH | OpenFlags::O_NOFOLLOW, 0)
+        .unwrap();
+    let file = world.file(fd);
+    assert!(file.is_path_only());
+    assert_eq!(file.read(&mut [0; 4]), Err(Errno::EBADF));
+    let mode = file.path().unwrap().stat().mode;
+    assert_eq!(FileType::from_mode(mode), Some(FileType::Symlink));
+}
+
+#[test]
+fn creating_through_a_dangling_symlink_creates_its_target() {
+    let world = tree();
+    world.symlink("/a/b/target", "/dangling").unwrap();
+    assert_eq!(
+        world
+            .open("/dangling", CREAT | WRONLY | OpenFlags::O_EXCL, 0o644)
+            .err(),
+        Some(Errno::EEXIST)
+    );
+    let fd = world.open("/dangling", CREAT | WRONLY, 0o644).unwrap();
+    world.file(fd).write(b"made").unwrap();
+    assert_eq!(world.read_file("/a/b/target").unwrap(), b"made");
+    assert_eq!(
+        world
+            .open("/dangling", CREAT | WRONLY | OpenFlags::O_NOFOLLOW, 0o644)
+            .err(),
+        Some(Errno::ELOOP)
+    );
+}
+
+#[test]
+fn open_errors() {
+    let world = tree();
+    assert_eq!(
+        world
+            .open("/a/b/file", CREAT | OpenFlags::O_EXCL | WRONLY, 0o644)
+            .err(),
+        Some(Errno::EEXIST)
+    );
+    assert_eq!(
+        world
+            .open("/a/b/file", RDONLY | OpenFlags::O_DIRECTORY, 0)
+            .err(),
+        Some(Errno::ENOTDIR)
+    );
+    assert_eq!(world.open("/a", WRONLY, 0).err(), Some(Errno::EISDIR));
+    assert_eq!(world.open("/a", RDWR, 0).err(), Some(Errno::EISDIR));
+    assert_eq!(world.open("/a", CREAT | RDONLY, 0).err(), Some(Errno::EISDIR));
+    assert_eq!(world.open("/", CREAT | RDONLY, 0).err(), Some(Errno::EISDIR));
+    assert_eq!(world.open("/a/missing", RDONLY, 0).err(), Some(Errno::ENOENT));
+    let fd = world.open("/a", RDONLY, 0).unwrap();
+    assert_eq!(world.file(fd).read(&mut [0; 4]), Err(Errno::EISDIR));
+}
+
+#[test]
+fn umask_applies_at_create_time() {
+    let world = tree();
+    assert_eq!(world.fs.set_umask(0o027), 0o022);
+    let fd = world.open("/a/new", CREAT | WRONLY, 0o666).unwrap();
+    world.files.close(fd).unwrap();
+    assert_eq!(world.stat("/a/new").unwrap().mode, 0o100640);
+    world
+        .vfs
+        .mkdirat(&world.caller(), AT_FDCWD, b"/a/dir", 0o1777)
+        .unwrap();
+    assert_eq!(world.stat("/a/dir").unwrap().mode, 0o41750);
+    // Opening an existing file ignores the mode.
+    let fd = world.open("/a/new", CREAT | WRONLY, 0o600).unwrap();
+    world.files.close(fd).unwrap();
+    assert_eq!(world.stat("/a/new").unwrap().mode, 0o100640);
+}
+
+#[test]
+fn mkdir_rmdir_and_unlink_errors() {
+    let world = tree();
+    assert_eq!(world.mkdir("/a").err(), Some(Errno::EEXIST));
+    assert_eq!(world.mkdir("/a/..").err(), Some(Errno::EEXIST));
+    assert_eq!(world.mkdir("/").err(), Some(Errno::EEXIST));
+    world.symlink("nowhere", "/dangling").unwrap();
+    assert_eq!(world.mkdir("/dangling").err(), Some(Errno::EEXIST));
+    assert!(world.mkdir("/a/c/").is_ok());
+    assert_eq!(world.mkdir("/a/missing/c").err(), Some(Errno::ENOENT));
+    assert_eq!(world.rmdir("/a/.").err(), Some(Errno::EINVAL));
+    assert_eq!(world.rmdir("/a/..").err(), Some(Errno::ENOTEMPTY));
+    assert_eq!(world.rmdir("/a").err(), Some(Errno::ENOTEMPTY));
+    assert_eq!(world.rmdir("/a/b/file").err(), Some(Errno::ENOTDIR));
+    assert_eq!(world.unlink("/a/b").err(), Some(Errno::EISDIR));
+    assert_eq!(world.unlink("/a/b/file/").err(), Some(Errno::ENOTDIR));
+    assert_eq!(world.unlink("/a/b/missing").err(), Some(Errno::ENOENT));
+    assert!(world.rmdir("/a/c").is_ok());
+    assert_eq!(world.stat("/a/c").err(), Some(Errno::ENOENT));
+    assert_eq!(world.stat("/a").unwrap().nlink, 3);
+}
+
+#[test]
+fn search_permission_gates_traversal_and_root_bypasses_it() {
+    let world = tree();
+    let alice = user(1000);
+    let caller = world.as_user(&alice);
+    let lookup = |path: &[u8]| world.vfs.lookup(&caller, AT_FDCWD, path, AtFlags::empty());
+    world.lookup("/a").unwrap().chmod(&world.cred, 0o700).unwrap();
+    assert_eq!(lookup(b"/a/b/file").err(), Some(Errno::EACCES));
+    assert!(world.stat("/a/b/file").is_ok());
+
+    world.lookup("/a").unwrap().chmod(&world.cred, 0o751).unwrap();
+    assert!(lookup(b"/a/b/file").is_ok());
+    let file = world.lookup("/a/b/file").unwrap();
+    file.chmod(&world.cred, 0o600).unwrap();
+    assert_eq!(
+        world.vfs.open(&caller, AT_FDCWD, b"/a/b/file", RDONLY, 0).err(),
+        Some(Errno::EACCES)
+    );
+    assert_eq!(
+        world
+            .vfs
+            .openat(&caller, AT_FDCWD, b"/a/new", CREAT | WRONLY, 0o644)
+            .err(),
+        Some(Errno::EACCES)
+    );
+
+    // Group permission through a supplementary group.
+    file.chown(&world.cred, None, Some(50)).unwrap();
+    file.chmod(&world.cred, 0o640).unwrap();
+    let member = Cred {
+        groups: vec![50],
+        ..user(1000)
+    };
+    assert!(world
+        .vfs
+        .open(&world.as_user(&member), AT_FDCWD, b"/a/b/file", RDONLY, 0)
+        .is_ok());
+
+    // Root reads anything but executes only what has an execute bit.
+    assert!(file.access(&Cred::root(), Access::READ | Access::WRITE).is_ok());
+    assert_eq!(file.access(&Cred::root(), Access::EXEC), Err(Errno::EACCES));
+    file.chmod(&world.cred, 0o610).unwrap();
+    assert!(file.access(&Cred::root(), Access::EXEC).is_ok());
+    // access() checks the real ids.
+    let setuid = Cred {
+        fsuid: 0,
+        euid: 0,
+        ..user(1000)
+    };
+    assert!(file.access(&setuid, Access::READ).is_ok());
+    assert_eq!(
+        file.access(&setuid.for_access(), Access::READ),
+        Err(Errno::EACCES)
+    );
+}
