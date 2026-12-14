@@ -287,6 +287,10 @@ pub trait FileSystem: Send + Sync {
 
     /// The `st_dev` of every inode in this filesystem.
     fn dev(&self) -> Dev;
+
+    /// The type name `/proc/mounts` and `/proc/filesystems` show, such as
+    /// `tmpfs`.
+    fn name(&self) -> &'static str;
 }
 
 pub(crate) fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
