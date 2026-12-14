@@ -1,0 +1,625 @@
+//! The mount table and the system calls that work on names.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use abi::{AtFlags, OpenFlags, AT_FDCWD};
+use spin::{Mutex, RwLock};
+
+use crate::dentry::Dentry;
+use crate::file::{AccessMode, OpenFile, SpecialFiles};
+use crate::inode::same_inode;
+use crate::path::{Mount, Path};
+use crate::walk::{Last, Parent, Walk};
+use crate::{
+    Access, Cred, Dev, Errno, FdTable, FileSystem, FileType, FsContext, NewNode, NodeKind,
+    RenameMode, Result, SetAttr, TimeSet, PATH_MAX, S_ISGID, S_ISVTX,
+};
+
+pub const RENAME_NOREPLACE: u32 = 1;
+pub const RENAME_EXCHANGE: u32 = 2;
+pub const RENAME_WHITEOUT: u32 = 4;
+
+/// The parts of the calling task a name lookup needs.
+#[derive(Clone, Copy)]
+pub struct Caller<'a> {
+    pub fs: &'a FsContext,
+    pub files: &'a FdTable,
+    pub cred: &'a Cred,
+}
+
+/// The mount table and the kernel's special-file provider.
+pub struct Vfs {
+    mounts: RwLock<Vec<Arc<Mount>>>,
+    next_mount_id: AtomicU64,
+    special: Arc<dyn SpecialFiles>,
+    /// Serializes the calls that remove or move names, so a name cannot
+    /// change between its lookup and the change, and no rename can race
+    /// another into a loop.
+    namespace: Mutex<()>,
+}
+
+impl Vfs {
+    pub fn new(root: Arc<dyn FileSystem>, special: Arc<dyn SpecialFiles>) -> Vfs {
+        let mount = Arc::new(Mount {
+            id: 1,
+            root: Dentry::root(root.root()),
+            fs: root,
+            mountpoint: None,
+        });
+        Vfs {
+            mounts: RwLock::new(alloc::vec![mount]),
+            next_mount_id: AtomicU64::new(2),
+            special,
+            namespace: Mutex::new(()),
+        }
+    }
+
+    /// The root of the root filesystem, for the first [`FsContext`].
+    pub fn root(&self) -> Path {
+        let mount = self.mounts.read()[0].clone();
+        Path {
+            dentry: mount.root.clone(),
+            mount,
+        }
+    }
+
+    /// Attaches `fs` on the directory `at`, over whatever is mounted there.
+    pub fn mount(&self, at: &Path, fs: Arc<dyn FileSystem>) -> Result<()> {
+        if !at.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        let mount = Arc::new(Mount {
+            id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
+            root: Dentry::root(fs.root()),
+            fs,
+            mountpoint: Some(at.clone()),
+        });
+        self.mounts.write().push(mount);
+        Ok(())
+    }
+
+    /// The location after descending through every mount stacked on `path`.
+    pub(crate) fn cover(&self, mut path: Path) -> Path {
+        loop {
+            let covering = self
+                .mounts
+                .read()
+                .iter()
+                .rev()
+                .find(|mount| mount.mountpoint.as_ref().is_some_and(|at| at.same(&path)))
+                .cloned();
+            match covering {
+                Some(mount) => {
+                    path = Path {
+                        dentry: mount.root.clone(),
+                        mount,
+                    }
+                }
+                None => return path,
+            }
+        }
+    }
+
+    fn is_mountpoint(&self, path: &Path) -> bool {
+        self.mounts
+            .read()
+            .iter()
+            .any(|mount| mount.mountpoint.as_ref().is_some_and(|at| at.same(path)))
+    }
+
+    /// Where a relative `path` starts: the working directory for `AT_FDCWD`,
+    /// otherwise the directory open as `dirfd`. With `empty_path` an empty
+    /// `path` names `dirfd` itself, of any type.
+    fn start(&self, caller: &Caller, dirfd: i32, path: &[u8], empty_path: bool) -> Result<Path> {
+        if path.first() == Some(&b'/') {
+            return Ok(caller.fs.root());
+        }
+        if path.is_empty() && !empty_path {
+            return Err(Errno::ENOENT);
+        }
+        let start = if dirfd == AT_FDCWD {
+            caller.fs.cwd()
+        } else {
+            let file = caller.files.get(dirfd)?;
+            file.path().cloned().ok_or(Errno::ENOTDIR)?
+        };
+        if !path.is_empty() && !start.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(start)
+    }
+
+    fn walk<'a>(&'a self, caller: &Caller<'a>) -> Walk<'a> {
+        Walk::new(self, caller.cred, caller.fs.root())
+    }
+
+    fn parent(&self, caller: &Caller, dirfd: i32, path: &[u8]) -> Result<Parent> {
+        let start = self.start(caller, dirfd, path, false)?;
+        self.walk(caller).parent(start, path)
+    }
+
+    /// Resolves a name for `stat`, `statx`, `faccessat`, `execve`, `chdir`,
+    /// and the other calls that act on an existing file. Honors
+    /// `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH`.
+    pub fn lookup(&self, caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
+        let start = self.start(caller, dirfd, path, flags.contains(AtFlags::AT_EMPTY_PATH))?;
+        if path.is_empty() {
+            return Ok(start);
+        }
+        let follow = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
+        self.walk(caller).resolve(start, path, follow)
+    }
+
+    /// `openat` without installing a descriptor: for `execve` and the like.
+    pub fn open(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<Arc<OpenFile>> {
+        let flags = if flags.contains(OpenFlags::O_PATH) {
+            flags
+                & (OpenFlags::O_PATH
+                    | OpenFlags::O_DIRECTORY
+                    | OpenFlags::O_NOFOLLOW
+                    | OpenFlags::O_CLOEXEC)
+        } else {
+            flags
+        };
+        if flags.contains(OpenFlags::__O_TMPFILE) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let start = self.start(caller, dirfd, path, false)?;
+        let (target, created) = if flags.contains(OpenFlags::O_CREAT) {
+            self.open_create(caller, start, path, flags, mode)?
+        } else {
+            let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
+            (self.walk(caller).resolve(start, path, follow)?, false)
+        };
+        let meta = target.metadata();
+        if flags.contains(OpenFlags::O_DIRECTORY) && !meta.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        if flags.contains(OpenFlags::O_PATH) {
+            return Ok(Arc::new(OpenFile::open_path(target, flags)));
+        }
+        if meta.file_type == FileType::Symlink {
+            return Err(Errno::ELOOP);
+        }
+        let access = AccessMode::from_flags(flags)?;
+        let truncate = flags.contains(OpenFlags::O_TRUNC);
+        if meta.is_dir() && (access.writable() || truncate || flags.contains(OpenFlags::O_CREAT)) {
+            return Err(Errno::EISDIR);
+        }
+        if !created {
+            let mut wanted = Access::NONE;
+            if access.readable() {
+                wanted = wanted | Access::READ;
+            }
+            if access.writable() || truncate {
+                wanted = wanted | Access::WRITE;
+            }
+            caller.cred.check(&meta, wanted)?;
+        }
+        let file = match meta.file_type {
+            FileType::Regular => {
+                if truncate && !created {
+                    target.inode().setattr(&SetAttr {
+                        size: Some(0),
+                        mtime: Some(TimeSet::Now),
+                        ..SetAttr::default()
+                    })?;
+                }
+                OpenFile::open_inode(target, access, flags)
+            }
+            FileType::Directory => OpenFile::open_inode(target, access, flags),
+            FileType::CharDevice => {
+                let ops = self.special.open_char_device(meta.rdev, flags)?;
+                OpenFile::open_ops(Some(target), access, ops, flags)
+            }
+            FileType::Fifo => {
+                let ops = self.special.open_fifo(&target, flags)?;
+                OpenFile::open_ops(Some(target), access, ops, flags)
+            }
+            FileType::BlockDevice | FileType::Socket | FileType::Symlink => {
+                return Err(Errno::ENXIO)
+            }
+        };
+        Ok(Arc::new(file))
+    }
+
+    /// `openat`: opens and installs the lowest free descriptor.
+    pub fn openat(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<i32> {
+        let file = self.open(caller, dirfd, path, flags, mode)?;
+        caller
+            .files
+            .insert(file, flags.contains(OpenFlags::O_CLOEXEC))
+    }
+
+    /// The `O_CREAT` part of `open`: finds or creates the last component,
+    /// following a final symlink to create its target as Linux does.
+    fn open_create(
+        &self,
+        caller: &Caller,
+        start: Path,
+        path: &[u8],
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<(Path, bool)> {
+        let mut walk = self.walk(caller);
+        let mut parent = walk.parent(start, path)?;
+        loop {
+            let Last::Name(name) = &parent.last else {
+                return Err(Errno::EISDIR);
+            };
+            if parent.trailing_slash {
+                return Err(Errno::EISDIR);
+            }
+            match walk.step(&parent.dir, name) {
+                Ok(_) if flags.contains(OpenFlags::O_EXCL) => return Err(Errno::EEXIST),
+                Ok(existing) if existing.file_type() == FileType::Symlink => {
+                    if flags.contains(OpenFlags::O_NOFOLLOW) {
+                        return Err(Errno::ELOOP);
+                    }
+                    parent = walk.follow(&parent.dir, &existing)?;
+                }
+                Ok(existing) => return Ok((existing, false)),
+                Err(Errno::ENOENT) => {
+                    let perm = mode & 0o7777 & !caller.fs.umask();
+                    match self.create(caller, &parent.dir, name, NodeKind::Regular, perm) {
+                        Ok(created) => return Ok((created, true)),
+                        Err(Errno::EEXIST) if !flags.contains(OpenFlags::O_EXCL) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Creates entry `name` in `dir` owned by the caller, after the
+    /// permission check, with the group inherited from a setgid directory.
+    fn create(
+        &self,
+        caller: &Caller,
+        dir: &Path,
+        name: &[u8],
+        kind: NodeKind,
+        mut perm: u32,
+    ) -> Result<Path> {
+        let dir_meta = dir.metadata();
+        caller.cred.check(&dir_meta, Access::WRITE | Access::EXEC)?;
+        if dir.is_unlinked() || dir_meta.nlink == 0 {
+            return Err(Errno::ENOENT);
+        }
+        let gid = if dir_meta.perm & S_ISGID != 0 {
+            if kind == NodeKind::Directory {
+                perm |= S_ISGID;
+            }
+            dir_meta.gid
+        } else {
+            caller.cred.fsgid
+        };
+        if perm & S_ISGID != 0
+            && kind != NodeKind::Directory
+            && !caller.cred.is_root()
+            && !caller.cred.in_group(gid)
+        {
+            perm &= !S_ISGID;
+        }
+        let inode = dir.inode().create(
+            name,
+            NewNode {
+                kind,
+                perm,
+                uid: caller.cred.fsuid,
+                gid,
+            },
+        )?;
+        Ok(Path {
+            mount: dir.mount.clone(),
+            dentry: dir.dentry.instantiate(name, inode),
+        })
+    }
+
+    /// The parent and new name for a call that creates an entry: `EEXIST`
+    /// when the name is taken (even by a dangling symlink), `ENOENT` for a
+    /// trailing slash unless `directory`.
+    fn new_entry(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        directory: bool,
+    ) -> Result<(Path, Vec<u8>)> {
+        let parent = self.parent(caller, dirfd, path)?;
+        let Last::Name(name) = parent.last else {
+            return Err(Errno::EEXIST);
+        };
+        match self.walk(caller).step(&parent.dir, &name) {
+            Ok(_) => return Err(Errno::EEXIST),
+            Err(Errno::ENOENT) => {}
+            Err(err) => return Err(err),
+        }
+        if parent.trailing_slash && !directory {
+            return Err(Errno::ENOENT);
+        }
+        Ok((parent.dir, name))
+    }
+
+    pub fn mkdirat(&self, caller: &Caller, dirfd: i32, path: &[u8], mode: u32) -> Result<()> {
+        let (dir, name) = self.new_entry(caller, dirfd, path, true)?;
+        let perm = mode & 0o1777 & !caller.fs.umask();
+        self.create(caller, &dir, &name, NodeKind::Directory, perm)?;
+        Ok(())
+    }
+
+    /// `mknodat`: regular files, FIFOs, sockets, and (for root) device nodes.
+    pub fn mknodat(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        mode: u32,
+        dev: Dev,
+    ) -> Result<()> {
+        let kind = match FileType::from_mode(mode) {
+            _ if mode & 0o170000 == 0 => NodeKind::Regular,
+            Some(FileType::Regular) => NodeKind::Regular,
+            Some(FileType::Fifo) => NodeKind::Fifo,
+            Some(FileType::Socket) => NodeKind::Socket,
+            Some(FileType::CharDevice) => NodeKind::CharDevice(dev),
+            Some(FileType::BlockDevice) => NodeKind::BlockDevice(dev),
+            Some(FileType::Directory) => return Err(Errno::EPERM),
+            Some(FileType::Symlink) | None => return Err(Errno::EINVAL),
+        };
+        let device = matches!(kind, NodeKind::CharDevice(_) | NodeKind::BlockDevice(_));
+        if device && !caller.cred.is_root() {
+            return Err(Errno::EPERM);
+        }
+        let (dir, name) = self.new_entry(caller, dirfd, path, false)?;
+        let perm = mode & 0o7777 & !caller.fs.umask();
+        self.create(caller, &dir, &name, kind, perm)?;
+        Ok(())
+    }
+
+    pub fn symlinkat(&self, caller: &Caller, target: &[u8], dirfd: i32, path: &[u8]) -> Result<()> {
+        if target.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        if target.len() >= PATH_MAX {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        let (dir, name) = self.new_entry(caller, dirfd, path, false)?;
+        self.create(caller, &dir, &name, NodeKind::Symlink { target }, 0o777)?;
+        Ok(())
+    }
+
+    /// `linkat`, with `AT_SYMLINK_FOLLOW` and `AT_EMPTY_PATH`.
+    pub fn linkat(
+        &self,
+        caller: &Caller,
+        old_dirfd: i32,
+        old_path: &[u8],
+        new_dirfd: i32,
+        new_path: &[u8],
+        flags: AtFlags,
+    ) -> Result<()> {
+        if flags.0 & !(AtFlags::AT_SYMLINK_FOLLOW | AtFlags::AT_EMPTY_PATH).0 != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let follow = if flags.contains(AtFlags::AT_SYMLINK_FOLLOW) {
+            AtFlags::empty()
+        } else {
+            AtFlags::AT_SYMLINK_NOFOLLOW
+        };
+        let old = self.lookup(
+            caller,
+            old_dirfd,
+            old_path,
+            follow | (flags & AtFlags::AT_EMPTY_PATH),
+        )?;
+        if old.is_dir() {
+            return Err(Errno::EPERM);
+        }
+        let (dir, name) = self.new_entry(caller, new_dirfd, new_path, false)?;
+        if !Arc::ptr_eq(&old.mount, &dir.mount) {
+            return Err(Errno::EXDEV);
+        }
+        caller
+            .cred
+            .check(&dir.metadata(), Access::WRITE | Access::EXEC)?;
+        let _namespace = self.namespace.lock();
+        dir.inode().link(&name, old.inode())?;
+        dir.dentry.instantiate(&name, old.inode().clone());
+        Ok(())
+    }
+
+    /// `unlinkat`, and `rmdir` with `AT_REMOVEDIR`.
+    pub fn unlinkat(&self, caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<()> {
+        if flags.0 & !AtFlags::AT_REMOVEDIR.0 != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let remove_dir = flags.contains(AtFlags::AT_REMOVEDIR);
+        let parent = self.parent(caller, dirfd, path)?;
+        let name = match parent.last {
+            Last::Name(name) => name,
+            Last::Dot if remove_dir => return Err(Errno::EINVAL),
+            Last::DotDot if remove_dir => return Err(Errno::ENOTEMPTY),
+            _ if remove_dir => return Err(Errno::EBUSY),
+            _ => return Err(Errno::EISDIR),
+        };
+        let walk = self.walk(caller);
+        let _namespace = self.namespace.lock();
+        let child = walk.step(&parent.dir, &name)?;
+        let is_dir = child.is_dir();
+        if remove_dir && !is_dir {
+            return Err(Errno::ENOTDIR);
+        }
+        if !remove_dir && (is_dir || parent.trailing_slash) {
+            return Err(if is_dir {
+                Errno::EISDIR
+            } else {
+                Errno::ENOTDIR
+            });
+        }
+        self.may_delete(caller.cred, &parent.dir, &child)?;
+        if !Arc::ptr_eq(&child.mount, &parent.dir.mount) || self.is_mountpoint(&child) {
+            return Err(Errno::EBUSY);
+        }
+        if remove_dir {
+            parent.dir.inode().rmdir(&name)?;
+        } else {
+            parent.dir.inode().unlink(&name)?;
+        }
+        parent.dir.dentry.detach(&child.dentry);
+        Ok(())
+    }
+
+    /// Write and search permission on `dir`, and the sticky-bit rule: in a
+    /// sticky directory only the owner of the entry or of the directory (or
+    /// root) may remove or rename it.
+    fn may_delete(&self, cred: &Cred, dir: &Path, child: &Path) -> Result<()> {
+        let dir_meta = dir.metadata();
+        cred.check(&dir_meta, Access::WRITE | Access::EXEC)?;
+        if dir_meta.perm & S_ISVTX != 0
+            && !cred.is_root()
+            && cred.fsuid != dir_meta.uid
+            && cred.fsuid != child.metadata().uid
+        {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
+    /// `renameat2` with `RENAME_NOREPLACE` and `RENAME_EXCHANGE`.
+    pub fn renameat2(
+        &self,
+        caller: &Caller,
+        old_dirfd: i32,
+        old_path: &[u8],
+        new_dirfd: i32,
+        new_path: &[u8],
+        flags: u32,
+    ) -> Result<()> {
+        let mode = match flags {
+            0 => RenameMode::Replace,
+            RENAME_NOREPLACE => RenameMode::NoReplace,
+            RENAME_EXCHANGE => RenameMode::Exchange,
+            _ => return Err(Errno::EINVAL),
+        };
+        let old = self.parent(caller, old_dirfd, old_path)?;
+        let new = self.parent(caller, new_dirfd, new_path)?;
+        if !Arc::ptr_eq(&old.dir.mount, &new.dir.mount) {
+            return Err(Errno::EXDEV);
+        }
+        let Last::Name(old_name) = &old.last else {
+            return Err(Errno::EBUSY);
+        };
+        let Last::Name(new_name) = &new.last else {
+            return Err(if mode == RenameMode::NoReplace {
+                Errno::EEXIST
+            } else {
+                Errno::EBUSY
+            });
+        };
+        let walk = self.walk(caller);
+        let _namespace = self.namespace.lock();
+        let source = walk.step(&old.dir, old_name)?;
+        let target = match walk.step(&new.dir, new_name) {
+            Ok(target) => Some(target),
+            Err(Errno::ENOENT) => None,
+            Err(err) => return Err(err),
+        };
+        match (&target, mode) {
+            (Some(_), RenameMode::NoReplace) => return Err(Errno::EEXIST),
+            (None, RenameMode::Exchange) => return Err(Errno::ENOENT),
+            _ => {}
+        }
+        let source_dir = source.is_dir();
+        let target_dir = target.as_ref().is_some_and(Path::is_dir);
+        let wants_dir = |trailing_slash: bool, is_dir: bool| !trailing_slash || is_dir;
+        if !wants_dir(old.trailing_slash, source_dir)
+            || mode == RenameMode::Exchange && !wants_dir(new.trailing_slash, target_dir)
+            || mode != RenameMode::Exchange && new.trailing_slash && !source_dir
+        {
+            return Err(Errno::ENOTDIR);
+        }
+        if let Some(target) = &target {
+            if same_inode(target.inode(), source.inode()) {
+                return Ok(());
+            }
+        }
+        // Moving a directory under itself would cut it loose from the tree.
+        if source_dir && new.dir.dentry.is_within(&source.dentry) {
+            return Err(Errno::EINVAL);
+        }
+        if let Some(target) = &target {
+            if old.dir.dentry.is_within(&target.dentry) {
+                return Err(if mode == RenameMode::Exchange {
+                    Errno::EINVAL
+                } else {
+                    Errno::ENOTEMPTY
+                });
+            }
+            if mode != RenameMode::Exchange && source_dir != target_dir {
+                return Err(if source_dir {
+                    Errno::ENOTDIR
+                } else {
+                    Errno::EISDIR
+                });
+            }
+        }
+        self.may_delete(caller.cred, &old.dir, &source)?;
+        match &target {
+            Some(target) => self.may_delete(caller.cred, &new.dir, target)?,
+            None => caller
+                .cred
+                .check(&new.dir.metadata(), Access::WRITE | Access::EXEC)?,
+        }
+        let moves_dir_across = !Arc::ptr_eq(&old.dir.dentry, &new.dir.dentry);
+        if moves_dir_across {
+            // A moved directory's `..` entry changes.
+            if source_dir {
+                caller.cred.check(&source.metadata(), Access::WRITE)?;
+            }
+            if let Some(target) = target.as_ref().filter(|_| mode == RenameMode::Exchange) {
+                if target_dir {
+                    caller.cred.check(&target.metadata(), Access::WRITE)?;
+                }
+            }
+        }
+        let busy =
+            |path: &Path| !Arc::ptr_eq(&path.mount, &old.dir.mount) || self.is_mountpoint(path);
+        if busy(&source) || target.as_ref().is_some_and(busy) {
+            return Err(Errno::EBUSY);
+        }
+        old.dir
+            .inode()
+            .rename(old_name, new.dir.inode(), new_name, mode)?;
+        match (target, mode) {
+            (Some(target), RenameMode::Exchange) => {
+                new.dir.dentry.adopt(&source.dentry, new_name);
+                old.dir.dentry.adopt(&target.dentry, old_name);
+            }
+            (target, _) => {
+                if let Some(target) = target {
+                    new.dir.dentry.detach(&target.dentry);
+                }
+                new.dir.dentry.adopt(&source.dentry, new_name);
+            }
+        }
+        Ok(())
+    }
+}

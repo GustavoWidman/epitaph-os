@@ -22,6 +22,8 @@ mod inode;
 mod page;
 mod path;
 pub mod tmpfs;
+mod vfs;
+mod walk;
 
 pub use abi::Errno;
 
@@ -34,6 +36,7 @@ pub use self::inode::{
 };
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::path::{FsContext, Path};
+pub use self::vfs::{Caller, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 
 pub type Result<T> = core::result::Result<T, Errno>;
 
