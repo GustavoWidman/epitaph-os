@@ -5,7 +5,7 @@ mod gen_abi;
 mod image;
 mod initramfs;
 mod platform;
-mod tests;
+mod test;
 mod utils;
 
 use clap::Parser;

@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 
-use crate::tests;
+use crate::test;
 
 use crate::commands;
 use crate::gen_abi;
@@ -25,8 +25,7 @@ impl Cli {
                 force,
             } => commands::flash(target, &destination, force),
             CommandLine::Run { target } => commands::run_qemu(target),
-            CommandLine::Test { filters, list } => tests::run(&filters, list),
-            CommandLine::TestBoot { target } => tests::run_boot_alias(target),
+            CommandLine::Test(options) => test::run(options),
             CommandLine::GenAbi => gen_abi::gen_abi(),
         }
     }
@@ -49,14 +48,8 @@ enum CommandLine {
     },
     #[command(about = "Run a bootable disk image in QEMU")]
     Run { target: Target },
-    #[command(about = "Run the QEMU end-to-end test suite")]
-    Test {
-        #[arg(long)]
-        list: bool,
-        filters: Vec<String>,
-    },
-    #[command(name = "test-boot", about = "Alias for `test boot::<target>`")]
-    TestBoot { target: Target },
+    #[command(about = "Run the QEMU test suites on Epitaph and Linux")]
+    Test(test::Options),
     #[command(
         name = "gen-abi",
         about = "Generate the abi crate tables from the Linux headers"

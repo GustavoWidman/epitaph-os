@@ -1,0 +1,11 @@
+# Tests that fail today, as `<kernel> <arch or *> <test>`. A listed test that
+# passes fails the run as XPASS: delete its line in the change that fixes it.
+
+# Epitaph has no fork, clone or wait4 yet, so the runner cannot start a test
+# and cannot power the machine off.
+epitaph * boot::user
+epitaph * user::cwd
+epitaph * user::exit_status
+epitaph * user::pipe_echo
+epitaph * user::tmp_file
+epitaph * user::uname_machine

@@ -8,3 +8,4 @@ license.workspace = true
 cpio = { path = "../cpio", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 gpt = "4.1.0"
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }

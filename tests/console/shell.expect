@@ -1,0 +1,10 @@
+# busybox sh as PID 1 reads lines from the console tty. Builtins only: the
+# shell evaluates arithmetic and changes directory without starting another
+# program.
+boot default
+expect # $
+send echo hello-$((6*7))
+expect ^hello-42$
+expect # $
+send cd /etc; pwd
+expect ^/etc$

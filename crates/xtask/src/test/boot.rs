@@ -1,0 +1,396 @@
+//! One boot: QEMU with the serial console on stdio, its protocol records
+//! parsed and its console scripts driven as output arrives.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use super::build::{image_path, initramfs_path, kernel_path};
+use super::catalog::{Boot, BootKind, Kernel};
+use super::expect::{Script, Step};
+use super::protocol::{self, End, Suite};
+use super::report::Raw;
+use crate::commands::{
+    linux_command, prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test,
+    scaled, spawn_stderr_reader, spawn_stdout_reader, QemuOutput,
+};
+
+const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a machine may take to power off after its suite ends, and to
+/// finish printing after a fatal line.
+const GRACE: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_millis(20);
+const TAIL_LINES: usize = 15;
+
+/// Console lines after which the boot cannot go on.
+const FATAL: &[(Kernel, &str)] = &[
+    (Kernel::Epitaph, "Epitaph panic:"),
+    (Kernel::Epitaph, "Epitaph boot failed:"),
+    (Kernel::Epitaph, "Epitaph exception kind="),
+    (Kernel::Epitaph, "Epitaph init failed:"),
+    (Kernel::Epitaph, "Epitaph init exited"),
+    (Kernel::Epitaph, "Epitaph process killed"),
+    (Kernel::Linux, "Kernel panic - not syncing"),
+];
+
+pub(crate) struct Report {
+    pub(crate) results: Vec<Raw>,
+    /// The end of the log, when the boot failed.
+    pub(crate) tail: Option<String>,
+}
+
+pub(crate) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
+    let start = Instant::now();
+    let (result, output) = match boot.kind {
+        BootKind::Exception(kind) => run_exception_test(
+            boot.target,
+            kind,
+            &image_path(boot.target, boot.kind),
+            &kernel_path(boot.target, boot.kind),
+            work_dir,
+        ),
+        BootKind::Image(_) => {
+            return match Session::start(boot, work_dir) {
+                Ok(session) => session.run(boot, log),
+                Err(reason) => Report {
+                    results: vec![Raw::fail(boot.name(), None, reason)],
+                    tail: None,
+                },
+            }
+        }
+    };
+    let _ = fs::write(log, &output);
+    let elapsed = start.elapsed();
+    match result {
+        Ok(()) => Report {
+            results: vec![Raw::pass(boot.name(), elapsed)],
+            tail: None,
+        },
+        Err(reason) => Report {
+            results: vec![Raw::fail(boot.name(), Some(elapsed), reason)],
+            tail: Some(tail(&output)),
+        },
+    }
+}
+
+struct Session {
+    child: Child,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<QemuOutput>,
+}
+
+impl Session {
+    fn start(boot: &Boot, work_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(work_dir)
+            .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
+        let mut command = match boot.kernel {
+            Kernel::Epitaph => {
+                let vars = prepare_firmware_vars(boot.target, work_dir)?;
+                let image = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
+                qemu_command(boot.target, &vars, &image)?
+            }
+            Kernel::Linux => linux_command(boot.target, &initramfs_path(boot.target, boot.kind))?,
+        };
+        command
+            .args(["-display", "none", "-no-reboot"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("failed to start qemu: {err}"))?;
+        let (tx, rx) = mpsc::channel();
+        spawn_stdout_reader(child.stdout.take().expect("piped stdout"), tx.clone());
+        spawn_stderr_reader(child.stderr.take().expect("piped stderr"), tx);
+        let stdin = child.stdin.take().expect("piped stdin");
+        Ok(Self { child, stdin, rx })
+    }
+
+    fn run(mut self, boot: &Boot, log: &Path) -> Report {
+        let start = Instant::now();
+        let BootKind::Image(image) = boot.kind else {
+            unreachable!("exception boots have their own driver")
+        };
+        let mut suite = image.suite().map(Suite::new);
+        let mut driver = Driver::new(&boot.scripts, start);
+        let mut console = Vec::new();
+        let mut stderr = String::new();
+        let mut parsed = 0;
+        let mut last_output = start;
+        let mut fatal: Option<(String, Instant)> = None;
+        let mut done_at = None;
+
+        let stopped: Result<(), String> = loop {
+            match self.rx.recv_timeout(POLL) {
+                Ok(QemuOutput::Stdout(chunk)) => {
+                    console.extend_from_slice(&chunk);
+                    last_output = Instant::now();
+                }
+                Ok(QemuOutput::Stderr(text)) => stderr.push_str(&text),
+                Err(_) => {}
+            }
+            let now = Instant::now();
+            let text = String::from_utf8_lossy(&console).replace('\r', "");
+            let complete = text.rfind('\n').map_or(0, |end| end + 1);
+            for line in text[parsed.min(complete)..complete].lines() {
+                if let (Some(suite), Some(record)) = (suite.as_mut(), protocol::parse(line)) {
+                    match record {
+                        Ok(record) => suite.apply(record),
+                        Err(err) => suite.errors.push(err),
+                    }
+                }
+                if fatal.is_none() && is_fatal(boot.kernel, line) {
+                    fatal = Some((line.trim().to_string(), now));
+                }
+            }
+            parsed = complete;
+            driver.poll(&text, &mut self.stdin, now);
+
+            if let Ok(Some(status)) = self.child.try_wait() {
+                let finished = suite.as_ref().is_none_or(|suite| suite.end().is_some());
+                break if finished && driver.done() {
+                    Ok(())
+                } else {
+                    Err(format!("QEMU exited ({status}) before the boot finished"))
+                };
+            }
+            if let Some((line, at)) = &fatal {
+                if now.duration_since(*at) > scaled(GRACE) {
+                    break Err(line.clone());
+                }
+                continue;
+            }
+            if driver.done() && suite.as_ref().is_none_or(|suite| suite.end().is_some()) {
+                if suite.is_none() {
+                    break Ok(());
+                }
+                let since = *done_at.get_or_insert(now);
+                if now.duration_since(since) > scaled(GRACE) {
+                    break Err("the machine did not power off after the suite ended".into());
+                }
+            }
+            if now.duration_since(start) > scaled(BOOT_TIMEOUT) {
+                break Err(format!(
+                    "the boot took longer than {} s",
+                    scaled(BOOT_TIMEOUT).as_secs()
+                ));
+            }
+            let records_due = suite.as_ref().is_some_and(Suite::in_progress);
+            if (records_due || !driver.waiting(now))
+                && done_at.is_none()
+                && now.duration_since(last_output) > scaled(IDLE_TIMEOUT)
+            {
+                break Err(format!(
+                    "the console was silent for {} s",
+                    scaled(IDLE_TIMEOUT).as_secs()
+                ));
+            }
+        };
+
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        while let Ok(output) = self.rx.recv_timeout(POLL) {
+            match output {
+                QemuOutput::Stdout(chunk) => console.extend_from_slice(&chunk),
+                QemuOutput::Stderr(text) => stderr.push_str(&text),
+            }
+        }
+        let mut output = String::from_utf8_lossy(&console).into_owned();
+        output.push_str(&stderr);
+        let _ = fs::write(log, &output);
+
+        let stopped = stopped.and_then(|()| match suite.as_ref().and_then(Suite::end) {
+            Some(End::Aborted(reason)) => Err(format!("suite aborted: {reason}")),
+            _ => match suite.as_ref().and_then(|suite| suite.errors.first()) {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            },
+        });
+        let why = stopped.as_ref().err().cloned().unwrap_or_default();
+        let mut results = Vec::new();
+        if let Some(suite) = suite {
+            results.extend(suite.finish(&why));
+        }
+        for name in &boot.expected {
+            if !results.iter().any(|result| &result.name == name) {
+                results.push(Raw::fail(
+                    name.clone(),
+                    None,
+                    format!("not run: {}", or_unreported(&why)),
+                ));
+            }
+        }
+        results.extend(driver.finish(&why));
+        let elapsed = start.elapsed();
+        let tail = stopped.is_err().then(|| tail(&output));
+        results.push(match stopped {
+            Ok(()) => Raw::pass(boot.name(), elapsed),
+            Err(reason) => Raw::fail(boot.name(), Some(elapsed), reason),
+        });
+        Report { results, tail }
+    }
+}
+
+fn or_unreported(why: &str) -> &str {
+    if why.is_empty() {
+        "the suite never reported it"
+    } else {
+        why
+    }
+}
+
+fn is_fatal(kernel: Kernel, line: &str) -> bool {
+    FATAL
+        .iter()
+        .any(|&(k, pattern)| k == kernel && line.contains(pattern))
+}
+
+fn tail(output: &str) -> String {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(TAIL_LINES)..]
+        .iter()
+        .map(|line| line.replace('\x1e', ""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Runs the boot's scripts one after another against the console.
+struct Driver<'a> {
+    scripts: &'a [&'a Script],
+    script: usize,
+    step: usize,
+    /// When the current step became current, and when the script started.
+    step_since: Instant,
+    script_since: Instant,
+    /// Console text that earlier `expect` steps matched.
+    consumed: usize,
+    failure: Option<String>,
+    results: Vec<Raw>,
+}
+
+impl<'a> Driver<'a> {
+    fn new(scripts: &'a [&'a Script], now: Instant) -> Self {
+        Self {
+            scripts,
+            script: 0,
+            step: 0,
+            step_since: now,
+            script_since: now,
+            consumed: 0,
+            failure: None,
+            results: Vec::new(),
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.script == self.scripts.len()
+    }
+
+    /// Whether an `expect` is waiting within its own timeout, which then
+    /// governs instead of the idle timeout.
+    fn waiting(&self, now: Instant) -> bool {
+        match self.current() {
+            Some(Step::Expect { timeout, .. }) => {
+                now.duration_since(self.step_since) <= scaled(*timeout)
+            }
+            _ => false,
+        }
+    }
+
+    fn current(&self) -> Option<&Step> {
+        self.scripts.get(self.script)?.steps.get(self.step)
+    }
+
+    fn poll(&mut self, text: &str, stdin: &mut ChildStdin, now: Instant) {
+        while let Some(step) = self.current() {
+            match step {
+                Step::Send(bytes) => {
+                    if let Err(err) = stdin.write_all(bytes).and_then(|()| stdin.flush()) {
+                        self.failure = Some(format!("cannot type into the console: {err}"));
+                    }
+                }
+                Step::Expect {
+                    regex,
+                    timeout,
+                    line,
+                } => {
+                    let unread = &text[self.consumed.min(text.len())..];
+                    match regex.find(unread) {
+                        Some(found) => self.consumed += found.end(),
+                        None if now.duration_since(self.step_since) > scaled(*timeout) => {
+                            self.failure = Some(format!(
+                                "line {line}: no output matched /{}/ within {} s{}",
+                                regex.as_str().trim_start_matches("(?m)"),
+                                scaled(*timeout).as_secs_f64(),
+                                last_line(unread)
+                            ));
+                        }
+                        None => return,
+                    }
+                }
+            }
+            self.advance(now);
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        self.step += 1;
+        self.step_since = now;
+        let script = self.scripts[self.script];
+        if let Some(reason) = self.failure.take() {
+            self.results.push(Raw::fail(
+                script.name.clone(),
+                Some(now.duration_since(self.script_since)),
+                reason,
+            ));
+        } else if self.step < script.steps.len() {
+            return;
+        } else {
+            self.results.push(Raw::pass(
+                script.name.clone(),
+                now.duration_since(self.script_since),
+            ));
+        }
+        self.script += 1;
+        self.step = 0;
+        self.script_since = now;
+    }
+
+    /// The results, with scripts the boot did not get to failed by `why`.
+    fn finish(mut self, why: &str) -> Vec<Raw> {
+        for (index, script) in self.scripts.iter().enumerate().skip(self.script) {
+            let reason = if index == self.script {
+                format!("did not finish: {}", or_ended(why))
+            } else {
+                format!("not run: {}", or_ended(why))
+            };
+            self.results
+                .push(Raw::fail(script.name.clone(), None, reason));
+        }
+        self.results
+    }
+}
+
+fn or_ended(why: &str) -> &str {
+    if why.is_empty() {
+        "the boot ended"
+    } else {
+        why
+    }
+}
+
+fn last_line(text: &str) -> String {
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| format!("; last line: {}", line.trim().replace('\x1e', "")))
+        .unwrap_or_default()
+}

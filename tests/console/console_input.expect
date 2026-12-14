@@ -1,0 +1,7 @@
+# The kernel's console test reads one line through the receive interrupt
+# and echoes it back.
+boot ktest
+timeout 45
+expect ^Epitaph ktest console ready$
+send hello from xtask
+expect ^Epitaph console echo: hello from xtask$

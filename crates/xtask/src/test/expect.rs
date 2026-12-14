@@ -1,0 +1,148 @@
+//! Console scripts: `tests/console/<name>.expect`, a list of directives that
+//! type into a boot's serial console and wait for its output.
+
+use std::time::Duration;
+
+use regex::Regex;
+
+use super::catalog::{Image, Kernel};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(crate) struct Script {
+    /// The test name, `console::<file stem>`.
+    pub(crate) name: String,
+    pub(crate) image: Image,
+    /// The one kernel it runs on, or None for every kernel of its image.
+    pub(crate) kernel: Option<Kernel>,
+    pub(crate) steps: Vec<Step>,
+}
+
+pub(crate) enum Step {
+    Expect {
+        regex: Regex,
+        timeout: Duration,
+        line: usize,
+    },
+    Send(Vec<u8>),
+}
+
+pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
+    let mut image = None;
+    let mut kernel = None;
+    let mut timeout = DEFAULT_TIMEOUT;
+    let mut steps = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        let line = line.trim_start().trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (directive, argument) = line.split_once(' ').unwrap_or((line, ""));
+        let error = |message: String| format!("line {number}: {message}");
+        if image.is_none() && directive != "boot" {
+            return Err(error("the first directive must be `boot <image>`".into()));
+        }
+        match directive {
+            "boot" if image.is_none() => {
+                image = Some(Image::parse(argument).ok_or_else(|| {
+                    error(format!(
+                        "unknown image `{argument}`; use ktest, user or default"
+                    ))
+                })?)
+            }
+            "kernel" => {
+                kernel = Some(Kernel::parse(argument).ok_or_else(|| {
+                    error(format!("unknown kernel `{argument}`; use epitaph or linux"))
+                })?)
+            }
+            "timeout" => {
+                let seconds = argument
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|seconds| *seconds > 0.0)
+                    .ok_or_else(|| error(format!("bad timeout `{argument}`")))?;
+                timeout = Duration::from_secs_f64(seconds);
+            }
+            "expect" => steps.push(Step::Expect {
+                regex: Regex::new(&format!("(?m){argument}"))
+                    .map_err(|err| error(format!("bad regex: {err}")))?,
+                timeout,
+                line: number,
+            }),
+            "send" => {
+                let mut bytes = unescape(argument).map_err(error)?;
+                bytes.push(b'\n');
+                steps.push(Step::Send(bytes));
+            }
+            "sendraw" => steps.push(Step::Send(unescape(argument).map_err(error)?)),
+            _ => return Err(error(format!("unknown directive `{directive}`"))),
+        }
+    }
+    Ok(Script {
+        name: format!("console::{stem}"),
+        image: image.ok_or("the script is empty")?,
+        kernel,
+        steps,
+    })
+}
+
+fn unescape(text: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buffer = [0; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('n') => bytes.push(b'\n'),
+            Some('r') => bytes.push(b'\r'),
+            Some('t') => bytes.push(b'\t'),
+            Some('\\') => bytes.push(b'\\'),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                bytes.push(
+                    u8::from_str_radix(&hex, 16).map_err(|_| format!("bad escape `\\x{hex}`"))?,
+                );
+            }
+            other => return Err(format!("bad escape `\\{}`", other.unwrap_or(' '))),
+        }
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_script() {
+        let script = parse(
+            "shell",
+            "# comment\nboot default\nkernel linux\ntimeout 2\nexpect # $\nsend echo $((6*7))\nsendraw \\x03\\\\\nexpect ^42$\n",
+        )
+        .unwrap();
+        assert_eq!(script.name, "console::shell");
+        assert_eq!(script.image, Image::Default);
+        assert_eq!(script.kernel, Some(Kernel::Linux));
+        assert_eq!(script.steps.len(), 4);
+        assert!(matches!(&script.steps[1], Step::Send(bytes) if bytes == b"echo $((6*7))\n"));
+        assert!(matches!(&script.steps[2], Step::Send(bytes) if bytes == b"\x03\\"));
+        match &script.steps[3] {
+            Step::Expect { regex, timeout, .. } => {
+                assert!(regex.is_match("$ echo\n42\n/ # "));
+                assert_eq!(*timeout, Duration::from_secs(2));
+            }
+            Step::Send(_) => panic!("expected an expect step"),
+        }
+    }
+
+    #[test]
+    fn rejects_scripts_without_boot() {
+        assert!(parse("x", "expect a\n").is_err());
+        assert!(parse("x", "boot nowhere\n").is_err());
+        assert!(parse("x", "boot default\nwait 3\n").is_err());
+    }
+}
