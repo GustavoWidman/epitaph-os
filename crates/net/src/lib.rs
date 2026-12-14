@@ -19,6 +19,7 @@ extern crate std;
 pub mod bytes;
 pub mod checksum;
 pub mod frag;
+pub mod gso;
 pub mod ip;
 pub mod neighbor;
 pub mod route;
