@@ -1,4 +1,5 @@
-//! `/init` of a test initramfs: brings the loopback interface up, runs every
+//! `/init` of a test initramfs: loads the kernel modules under
+//! `/lib/modules`, brings the loopback interface up, runs every
 //! test under `/tests`, or the ones `/etc/test-run` lists as
 //! `name program args...` lines, reports each one on the console in the
 //! result protocol of `docs/testing.md` as part of the suite
@@ -15,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TESTS_DIR: &str = "/tests";
+const MODULES_DIR: &str = "/lib/modules";
 const SUITE_PATH: &str = "/etc/test-suite";
 const RUN_PATH: &str = "/etc/test-run";
 const OUTPUT_PATH: &str = "/tmp/.ept-test-output";
@@ -89,7 +91,6 @@ fn main() {
         );
     }
     try_mount(c"proc", c"/proc", c"proc");
-    loopback_up();
 
     let (mut console, console_fd): (Box<dyn Write>, Option<RawFd>) =
         match OpenOptions::new().write(true).open("/dev/console") {
@@ -99,6 +100,8 @@ fn main() {
             }
             Err(_) => (Box::new(io::stdout()), None),
         };
+    load_modules(&mut console);
+    loopback_up();
 
     let suite = fs::read_to_string(SUITE_PATH).unwrap_or_default();
     let suite = match suite.trim() {
@@ -183,6 +186,33 @@ fn try_mount(source: &CStr, target: &CStr, fstype: &CStr) {
             0,
             std::ptr::null(),
         );
+    }
+}
+
+/// Loads the modules under `/lib/modules` in name order with busybox
+/// `insmod`, when the kernel takes modules: Linux's test initramfs carries
+/// those its tests need that the kernel does not build in. A module that
+/// does not load is reported, and the tests that need it fail.
+fn load_modules(console: &mut dyn Write) {
+    if fs::metadata("/proc/modules").is_err() {
+        return;
+    }
+    let mut modules: Vec<String> = fs::read_dir(MODULES_DIR)
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.ends_with(".ko"))
+                .collect()
+        })
+        .unwrap_or_default();
+    modules.sort();
+    for module in modules {
+        let loaded = Command::new("/bin/insmod")
+            .arg(format!("{MODULES_DIR}/{module}"))
+            .status();
+        if !loaded.is_ok_and(|status| status.success()) {
+            line_out(console, &format!("runner: cannot load {module}"));
+        }
     }
 }
 

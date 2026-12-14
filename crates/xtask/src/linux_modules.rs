@@ -24,6 +24,8 @@ pub(crate) const DISK: [&str; 8] = [
     "virtio_net",
     "af_packet",
 ];
+/// What the user boot loads: the packet sockets its tests open.
+pub(crate) const USER: [&str; 1] = ["af_packet"];
 
 /// Fetches the modules of the Linux kernel of `target` and returns those
 /// that load `wanted`, decompressed, as `(file name, contents)`, named so
