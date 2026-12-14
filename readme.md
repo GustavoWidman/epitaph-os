@@ -45,9 +45,10 @@ behind that sit the pieces a linux program expects to find:
 - **processes** with copy-on-write `fork`, `vfork`, `clone` threads, `execve` of static elf
   files and of dynamic ones through ld-linux, `wait4`, futexes, process groups and sessions, and
   signals delivered with the exact frame layout linux uses.
-- **files** through a vfs with tmpfs, procfs, devtmpfs and read-only ext4. file data lives in a
-  page cache that `read`, `mmap` and `execve` share, so mapping a library or starting a program
-  maps cache pages instead of copying them.
+- **files** through a vfs with tmpfs, procfs, devtmpfs and ext4, read-write through a jbd2
+  journal that replays what linux leaves behind. file data lives in a page cache that `read`,
+  `mmap` and `execve` share, so mapping a library or starting a program maps cache pages instead
+  of copying them, and a flusher writes it back.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
 - **tcp/ip** over the loopback device: tcp, udp and icmp sockets for ipv4 and ipv6, with no lock
@@ -124,8 +125,10 @@ a boot is one qemu machine with one image on one kernel. the kernel tests run in
 build of the kernel. the userspace tests, busybox scripts and rust programs in
 `userspace/tests`, run under a small runner that is `/init` of their image and powers the
 machine off when it's done. the `nix` image adds the glibc bash, coreutils and python3 closure,
-and the `disk` image puts that closure on an ext4 partition of a virtio disk and switches root
-into it. console scripts in `tests/console` type into the serial console and wait for regexes.
+and the `disk` image puts that closure on an ext4 partition of a virtio disk, switches root into
+it read-write, and has `e2fsck` look at what's left once the machine is off. the crash tests pull
+the plug on qemu mid-write, on either kernel, and boot the other one to check that every fsync'd
+file is still there. console scripts in `tests/console` type into the serial console and wait for regexes.
 every userspace test, and every console script not marked `kernel epitaph`, also runs on the
 nixpkgs `linuxPackages_latest` kernel, so a test that fails on linux is a broken test, not an
 epitaph bug.
@@ -155,7 +158,9 @@ add each kind of test.
 - **the network ends at `lo`.** tcp, udp and icmp over ipv4 and ipv6 work between programs on the
   same machine, through `127.0.0.1` and `::1`, but there is no network card driver, so nothing
   leaves it.
-- **ext4 is read-only.** writes go to tmpfs and are gone at power off.
+- **ext4 writes need 4 KiB blocks.** a filesystem with smaller blocks mounts read-only, and
+  quota, `meta_bg`, encryption, verity and casefold are refused. the journal runs in ordered mode
+  only, and an `fsync` commits the whole filesystem, not just the one file.
 - **a binary runs only on its own architecture.** both personalities are compiled into every
   kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
   instructions yet.
@@ -177,7 +182,7 @@ add each kind of test.
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
 │   ├── tty/           # the linux tty line discipline as a pure state machine
-│   ├── ext4/          # the ext4 reader, tested against images mke2fs writes
+│   ├── ext4/          # ext4 and its jbd2 journal, tested against e2fsck and linux
 │   ├── gpt/           # gpt partition tables
 │   ├── virtio/        # virtqueues
 │   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links

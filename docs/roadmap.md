@@ -34,7 +34,7 @@ Done when a QEMU test boots with a disk and a network card, mounts an ext4 root,
 
 Needs SMP bring-up and TLB shootdown, virtio-pci, virtio-blk, virtio-scsi, NVMe, ext4 read and write, virtio-net, a TCP/IP stack, `AF_INET`, `AF_INET6`, `AF_NETLINK` for address and route setup, and `io_uring`.
 
-Status: SMP with TLB shootdown, PCI with MSI-X, virtio-blk, a read-only ext4 root (`disk::*`), and TCP/IP with `AF_INET` and `AF_INET6` over the loopback device (`user::tcp_*`, `user::udp_datagrams`, `nix::python_http`) run. ext4 writes, virtio-scsi, NVMe, virtio-net, `AF_NETLINK`, DHCP and `io_uring` do not exist yet.
+Status: SMP with TLB shootdown, PCI with MSI-X, virtio-blk, a read-write ext4 root with a jbd2 journal that survives power cuts and replays Linux's (`disk::*`, `crash::*`), and TCP/IP with `AF_INET` and `AF_INET6` over the loopback device (`user::tcp_*`, `user::udp_datagrams`, `nix::python_http`) run. virtio-scsi, NVMe, virtio-net, `AF_NETLINK`, DHCP and `io_uring` do not exist yet.
 
 ### 4. NixOS services
 
