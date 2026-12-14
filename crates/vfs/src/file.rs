@@ -5,11 +5,11 @@ use alloc::vec::Vec;
 use core::ops::BitOr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use abi::{Dirent64, OpenFlags, Pod};
+use abi::{Dirent64, OpenFlags, Pod, Stat, Statx};
 use spin::Mutex;
 
-use crate::path::{self, Path};
-use crate::{Dev, Errno, FileType, Inode, Result, WriteAt};
+use crate::path::{self, Path, STATX_BASIC_STATS};
+use crate::{Dev, Errno, FileType, Inode, Result, WriteAt, PAGE_SIZE};
 
 /// What the kernel implements for a file whose data does not live in an
 /// inode: character devices, FIFOs, pipes, sockets, and ttys.
@@ -36,6 +36,53 @@ pub trait FileOps: Send + Sync {
     /// `pipe:[1234]`.
     fn name(&self) -> Vec<u8> {
         b"anon_inode:[unknown]".to_vec()
+    }
+
+    /// The inode `fstat` shows for a file without a path.
+    fn inode(&self) -> AnonymousInode {
+        AnonymousInode::ANON
+    }
+}
+
+/// The inode of a file without a path, which `fstat` shows: owned by root,
+/// with one link, no size, and no times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnonymousInode {
+    /// The file type and permission bits.
+    pub mode: u32,
+    pub dev: Dev,
+    pub ino: u64,
+}
+
+impl AnonymousInode {
+    /// What Linux shows for an anonymous inode: mode 0600 without a type.
+    pub const ANON: AnonymousInode = AnonymousInode {
+        mode: 0o600,
+        dev: Dev::new(0, 15),
+        ino: 1,
+    };
+
+    fn stat(self) -> Stat {
+        Stat {
+            dev: self.dev.encode(),
+            ino: self.ino,
+            nlink: 1,
+            mode: self.mode,
+            blksize: PAGE_SIZE as u32,
+            ..Stat::default()
+        }
+    }
+
+    fn statx(self) -> Statx {
+        let mut statx = <Statx as Pod>::zeroed();
+        statx.stx_mask = STATX_BASIC_STATS;
+        statx.stx_blksize = PAGE_SIZE as u32;
+        statx.stx_nlink = 1;
+        statx.stx_mode = self.mode as u16;
+        statx.stx_ino = self.ino;
+        statx.stx_dev_major = self.dev.major;
+        statx.stx_dev_minor = self.dev.minor;
+        statx
     }
 }
 
@@ -194,6 +241,24 @@ impl OpenFile {
     /// The location it was opened by; `None` for an anonymous description.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_ref()
+    }
+
+    /// The file's metadata, as `fstat` shows it.
+    pub fn stat(&self) -> Stat {
+        match (&self.path, &self.io) {
+            (Some(path), _) => path.stat(),
+            (None, Io::Ops(_, ops)) => ops.inode().stat(),
+            (None, _) => AnonymousInode::ANON.stat(),
+        }
+    }
+
+    /// The file's metadata, as `statx` on the descriptor shows it.
+    pub fn statx(&self) -> Statx {
+        match (&self.path, &self.io) {
+            (Some(path), _) => path.statx(),
+            (None, Io::Ops(_, ops)) => ops.inode().statx(),
+            (None, _) => AnonymousInode::ANON.statx(),
+        }
     }
 
     /// What a file without a path calls itself, as `/proc/<pid>/fd` shows.

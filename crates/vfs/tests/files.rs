@@ -436,3 +436,33 @@ fn device_numbers_encode_like_glibc() {
     assert_eq!(big.encode(), 0x0001_2000_6783_459a);
     assert_eq!(vfs::Dev::decode(big.encode()), big);
 }
+
+#[test]
+fn files_without_a_path_stat_as_their_inode() {
+    struct Fifo;
+    impl vfs::FileOps for Fifo {
+        fn read(&self, _: &vfs::OpenFile, _: &mut [u8]) -> vfs::Result<usize> {
+            Ok(0)
+        }
+        fn write(&self, _: &vfs::OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+            Ok(buf.len())
+        }
+        fn poll(&self, _: &vfs::OpenFile) -> vfs::PollEvents {
+            vfs::PollEvents::OUT
+        }
+        fn inode(&self) -> vfs::AnonymousInode {
+            vfs::AnonymousInode {
+                mode: 0o010600,
+                dev: vfs::Dev::new(0, 14),
+                ino: 7,
+            }
+        }
+    }
+    let fifo = vfs::OpenFile::anonymous(std::sync::Arc::new(Fifo), abi::OpenFlags::O_RDWR).unwrap();
+    let stat = fifo.stat();
+    assert_eq!((stat.mode, stat.ino, stat.nlink), (0o010600, 7, 1));
+    assert_eq!(stat.dev, vfs::Dev::new(0, 14).encode());
+    let statx = fifo.statx();
+    assert_eq!((statx.stx_mode, statx.stx_ino), (0o010600, 7));
+    assert_eq!((statx.stx_dev_major, statx.stx_dev_minor), (0, 14));
+}
