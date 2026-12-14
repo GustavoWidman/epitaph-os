@@ -3,7 +3,7 @@
 use abi::{Errno, Personality, Pod, Sysinfo, Utsname};
 
 use super::Result;
-use crate::{mm, process, random, time, uaccess};
+use crate::{mm, process, procfs, random, time, uaccess};
 
 const GRND_NONBLOCK: u32 = 1;
 const GRND_RANDOM: u32 = 2;
@@ -24,9 +24,9 @@ pub fn uname(personality: Personality, buf: u64) -> Result {
     };
     let name = Utsname {
         sysname: field(b"Linux"),
-        nodename: field(b"epitaph"),
-        release: field(b"6.18.0-epitaph"),
-        version: field(b"#1 SMP Epitaph"),
+        nodename: field(procfs::HOSTNAME.as_bytes()),
+        release: field(procfs::RELEASE.as_bytes()),
+        version: field(procfs::VERSION.as_bytes()),
         machine: field(machine),
         domainname: field(b"(none)"),
     };
