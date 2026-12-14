@@ -1,5 +1,4 @@
 use alloc::{collections::VecDeque, sync::Arc};
-use core::mem;
 
 use super::{cancel_block, current, percpu, prepare_to_block, schedule, wake, Task};
 use crate::{
@@ -96,11 +95,17 @@ impl WaitQueue {
         waiter.inspect(wake).is_some()
     }
 
-    /// Wakes every waiter and returns how many there were.
+    /// Wakes every waiter and returns how many there were. The queue keeps
+    /// its room, so the next wait does not allocate.
     pub fn wake_all(&self) -> usize {
-        let waiters = mem::take(&mut *self.waiters.lock());
-        waiters.iter().for_each(wake);
-        waiters.len()
+        let count = self.waiters.lock().len();
+        for _ in 0..count {
+            match self.waiters.lock().pop_front() {
+                Some(waiter) => wake(&waiter),
+                None => return count,
+            }
+        }
+        count
     }
 
     fn remove(&self, task: &Arc<Task>) {
