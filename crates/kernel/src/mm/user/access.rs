@@ -1,0 +1,123 @@
+//! Copies between kernel buffers and user memory. Every page goes through
+//! the address space's own tables and the direct map, so the address space
+//! need not be active, and a page that is missing or copy-on-write is
+//! resolved the way a fault from user mode would resolve it.
+
+use alloc::vec::Vec;
+use core::slice;
+
+use abi::Errno;
+
+use super::{page_floor, Access, AddressSpace, Fault};
+use crate::mm::{
+    paging::{self, PageFlags},
+    PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
+};
+
+impl AddressSpace {
+    pub fn copy_from_user(&mut self, src: VirtAddr, dst: &mut [u8]) -> Result<(), Errno> {
+        let mut copied = 0;
+        self.for_each_chunk(src, dst.len(), Access::Read, true, |chunk| {
+            dst[copied..copied + chunk.len()].copy_from_slice(chunk);
+            copied += chunk.len();
+            true
+        })
+    }
+
+    pub fn copy_to_user(&mut self, dst: VirtAddr, src: &[u8]) -> Result<(), Errno> {
+        let mut copied = 0;
+        self.for_each_chunk(dst, src.len(), Access::Write, true, |chunk| {
+            chunk.copy_from_slice(&src[copied..copied + chunk.len()]);
+            copied += chunk.len();
+            true
+        })
+    }
+
+    /// Fills `len` bytes at `dst` with zeroes.
+    pub fn clear_user(&mut self, dst: VirtAddr, len: usize) -> Result<(), Errno> {
+        self.for_each_chunk(dst, len, Access::Write, true, |chunk| {
+            chunk.fill(0);
+            true
+        })
+    }
+
+    /// The NUL-terminated string at `src`, without its NUL. Fails with
+    /// `ENAMETOOLONG` when the first `max` bytes hold no NUL.
+    pub fn read_c_string(&mut self, src: VirtAddr, max: usize) -> Result<Vec<u8>, Errno> {
+        let mut string = Vec::new();
+        let mut terminated = false;
+        let len = max.min(USER_END.saturating_sub(src.as_u64()) as usize);
+        self.for_each_chunk(src, len, Access::Read, true, |chunk| {
+            match chunk.iter().position(|&byte| byte == 0) {
+                Some(nul) => {
+                    string.extend_from_slice(&chunk[..nul]);
+                    terminated = true;
+                    false
+                }
+                None => {
+                    string.extend_from_slice(chunk);
+                    true
+                }
+            }
+        })?;
+        match terminated {
+            true => Ok(string),
+            false if len < max => Err(Errno::EFAULT),
+            false => Err(Errno::ENAMETOOLONG),
+        }
+    }
+
+    /// Hands `visit` the bytes of `addr..addr + len` one page at a time,
+    /// through the direct map, until it returns `false`.
+    fn for_each_chunk(
+        &mut self,
+        addr: VirtAddr,
+        len: usize,
+        access: Access,
+        check_protection: bool,
+        mut visit: impl FnMut(&mut [u8]) -> bool,
+    ) -> Result<(), Errno> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr
+            .as_u64()
+            .checked_add(len as u64)
+            .filter(|&end| end <= USER_END)
+            .ok_or(Errno::EFAULT)?;
+        let mut at = addr.as_u64();
+        while at < end {
+            let page = page_floor(at);
+            let offset = (at - page) as usize;
+            let chunk_len = (PAGE_SIZE - offset).min((end - at) as usize);
+            let frame = self.user_frame(VirtAddr::new(page), access, check_protection)?;
+            let chunk = unsafe {
+                slice::from_raw_parts_mut(frame.to_virt().as_ptr::<u8>().add(offset), chunk_len)
+            };
+            if !visit(chunk) {
+                break;
+            }
+            at += chunk_len as u64;
+        }
+        Ok(())
+    }
+
+    fn user_frame(
+        &mut self,
+        page: VirtAddr,
+        access: Access,
+        check_protection: bool,
+    ) -> Result<PhysAddr, Errno> {
+        if let Some((frame, flags)) = paging::query(self.root, page) {
+            let allowed = flags.contains(PageFlags::USER) || !check_protection;
+            if allowed && (access != Access::Write || flags.contains(PageFlags::WRITE)) {
+                return Ok(frame);
+            }
+        }
+        self.resolve(page, access, check_protection)
+            .map_err(|fault| match fault {
+                Fault::OutOfMemory => Errno::ENOMEM,
+                Fault::Unmapped | Fault::Forbidden | Fault::Bus => Errno::EFAULT,
+            })
+    }
+}
