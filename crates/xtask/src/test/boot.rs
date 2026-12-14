@@ -20,7 +20,6 @@ use crate::commands::{
 use crate::disk::{self, disk_image_path};
 use crate::platform::Target;
 
-const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a machine may take to power off after its suite ends, and to
 /// finish printing after a fatal line.
@@ -163,6 +162,7 @@ impl Session {
         let BootKind::Image(image) = boot.kind else {
             unreachable!("exception and crash boots have their own drivers")
         };
+        let limit = scaled(image.boot_timeout());
         let mut suite = image.suite().map(Suite::new);
         let mut driver = Driver::new(&boot.scripts, start);
         let mut console = Vec::new();
@@ -204,7 +204,7 @@ impl Session {
                 // QEMU may exit with console output its readers have not
                 // passed on yet: judge the boot once they reach the end of
                 // its pipes.
-                if !drained && now.duration_since(start) <= scaled(BOOT_TIMEOUT) {
+                if !drained && now.duration_since(start) <= limit {
                     continue;
                 }
                 let finished = suite.as_ref().is_none_or(|suite| suite.end().is_some());
@@ -229,11 +229,8 @@ impl Session {
                     break Err("the machine did not power off after the suite ended".into());
                 }
             }
-            if now.duration_since(start) > scaled(BOOT_TIMEOUT) {
-                break Err(format!(
-                    "the boot took longer than {} s",
-                    scaled(BOOT_TIMEOUT).as_secs()
-                ));
+            if now.duration_since(start) > limit {
+                break Err(format!("the boot took longer than {} s", limit.as_secs()));
             }
             let records_due = suite.as_ref().is_some_and(Suite::in_progress);
             if (records_due || !driver.waiting(now))
