@@ -40,11 +40,5 @@ run-x86_64:
 run-aarch64:
     cargo xtask run aarch64
 
-test-boot-x86_64:
-    cargo xtask test boot::x86_64
-
-test-boot-aarch64:
-    cargo xtask test boot::aarch64
-
-e2e:
-    cargo xtask test
+test *args:
+    cargo xtask test {{args}}
