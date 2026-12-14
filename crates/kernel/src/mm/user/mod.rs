@@ -1,0 +1,486 @@
+//! User address spaces: a root table and the VMAs that say what each user
+//! address may hold. Pages appear on first touch, through `handle_fault`.
+
+mod access;
+mod fault;
+mod object;
+
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+
+use abi::{Errno, ProtFlags};
+
+pub use self::{
+    fault::{Access, Fault},
+    object::{MemoryObject, SharedAnonymous},
+};
+use super::{
+    frame,
+    paging::{self, PageFlags},
+    PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
+};
+use crate::arch::{CurrentArch, Paging};
+
+/// The lowest address a mapping may take, Linux's default `mmap_min_addr`.
+pub const MMAP_MIN: u64 = 0x1_0000;
+/// The top of the initial stack.
+pub const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
+/// The size of the stack mapping, the default `RLIMIT_STACK`.
+pub const STACK_SIZE: u64 = 8 << 20;
+/// Mappings placed anywhere go top-down from here.
+pub const MMAP_BASE: u64 = STACK_TOP - (256 << 20);
+
+pub(super) fn init() {
+    object::init_zero_page();
+}
+
+/// Who may do what with a mapping, with the `PROT_*` bit values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Protection(u8);
+
+impl Protection {
+    pub const NONE: Self = Self(0);
+    pub const READ: Self = Self(1);
+    pub const WRITE: Self = Self(2);
+    pub const EXEC: Self = Self(4);
+
+    pub const fn from_prot(prot: ProtFlags) -> Self {
+        Self((prot.0 & 7) as u8)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    fn allows(self, access: Access) -> bool {
+        match access {
+            Access::Read => self != Self::NONE,
+            Access::Write => self.contains(Self::WRITE),
+            Access::Execute => self.contains(Self::EXEC),
+        }
+    }
+}
+
+/// Whether writes reach other mappings of the same pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// Writes go to a private copy of the page.
+    Private,
+    Shared,
+}
+
+#[derive(Clone)]
+pub enum Backing {
+    /// Zero-filled pages that belong to this mapping.
+    Anonymous,
+    /// Page `first_page + n` of `object` backs page `n` of the mapping.
+    Object {
+        object: Arc<dyn MemoryObject>,
+        first_page: u64,
+    },
+}
+
+/// What `/proc/<pid>/maps` shows in the last column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmaName {
+    Anonymous,
+    Heap,
+    Stack,
+    Path(Arc<[u8]>),
+}
+
+/// One mapping: page-aligned `start..end` with uniform attributes.
+#[derive(Clone)]
+pub struct Vma {
+    pub start: VirtAddr,
+    pub end: VirtAddr,
+    pub protection: Protection,
+    pub sharing: Sharing,
+    pub backing: Backing,
+    pub name: VmaName,
+}
+
+/// Where `map` puts a new mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Below `MMAP_BASE`, in the highest gap that fits.
+    Anywhere,
+    /// At the address if the range is free, otherwise anywhere.
+    Hint(VirtAddr),
+    /// At the address, replacing whatever was there (`MAP_FIXED`).
+    Fixed(VirtAddr),
+    /// At the address, failing with `EEXIST` if anything is there.
+    FixedNoReplace(VirtAddr),
+}
+
+pub struct AddressSpace {
+    root: PhysAddr,
+    /// Keyed by start address; the ranges never overlap.
+    vmas: BTreeMap<u64, Vma>,
+    brk_start: u64,
+    brk: u64,
+}
+
+impl AddressSpace {
+    pub fn new() -> Result<Self, Errno> {
+        Ok(Self {
+            root: paging::new_user_root().ok_or(Errno::ENOMEM)?,
+            vmas: BTreeMap::new(),
+            brk_start: 0,
+            brk: 0,
+        })
+    }
+
+    /// The root table: what `CR3` or `TTBR0_EL1` holds while this address
+    /// space runs.
+    pub fn root(&self) -> PhysAddr {
+        self.root
+    }
+
+    /// Makes this address space translate user addresses on this CPU.
+    ///
+    /// # Safety
+    ///
+    /// The address space outlives its activation: the CPU switches to
+    /// another address space, or calls `deactivate`, before it is dropped.
+    pub unsafe fn activate(&self) {
+        CurrentArch::switch_user_root(Some(self.root));
+    }
+
+    pub fn vmas(&self) -> impl Iterator<Item = &Vma> {
+        self.vmas.values()
+    }
+
+    /// The mapping that contains `addr`.
+    pub fn vma_at(&self, addr: VirtAddr) -> Option<&Vma> {
+        self.vmas
+            .range(..=addr.as_u64())
+            .next_back()
+            .map(|(_, vma)| vma)
+            .filter(|vma| addr < vma.end)
+    }
+
+    /// Maps `len` bytes, rounded up to whole pages, and returns the start.
+    /// A shared anonymous mapping gets its own `SharedAnonymous` object, so
+    /// a forked child shares its pages too.
+    pub fn map(
+        &mut self,
+        placement: Placement,
+        len: usize,
+        protection: Protection,
+        sharing: Sharing,
+        backing: Backing,
+        name: VmaName,
+    ) -> Result<VirtAddr, Errno> {
+        if len == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let len = page_ceil(len as u64).ok_or(Errno::ENOMEM)?;
+        let start = match placement {
+            Placement::Fixed(addr) => {
+                let start = checked_range(addr, len)?;
+                self.remove_range(start, start + len);
+                start
+            }
+            Placement::FixedNoReplace(addr) => {
+                let start = checked_range(addr, len)?;
+                if self.overlaps(start, start + len) {
+                    return Err(Errno::EEXIST);
+                }
+                start
+            }
+            Placement::Hint(addr) => {
+                let hint = page_floor(addr.as_u64());
+                match checked_range(VirtAddr::new(hint), len) {
+                    Ok(start) if !self.overlaps(start, start + len) => start,
+                    _ => self.find_gap(len, MMAP_BASE).ok_or(Errno::ENOMEM)?,
+                }
+            }
+            Placement::Anywhere => self.find_gap(len, MMAP_BASE).ok_or(Errno::ENOMEM)?,
+        };
+        let backing = match (sharing, backing) {
+            (Sharing::Shared, Backing::Anonymous) => Backing::Object {
+                object: Arc::new(SharedAnonymous::new(len / PAGE_SIZE as u64)),
+                first_page: 0,
+            },
+            (_, backing) => backing,
+        };
+        self.vmas.insert(
+            start,
+            Vma {
+                start: VirtAddr::new(start),
+                end: VirtAddr::new(start + len),
+                protection,
+                sharing,
+                backing,
+                name,
+            },
+        );
+        Ok(VirtAddr::new(start))
+    }
+
+    /// Removes every mapping in `start..start + len`, splitting the ones
+    /// that straddle its ends.
+    pub fn unmap(&mut self, start: VirtAddr, len: usize) -> Result<(), Errno> {
+        let len = page_ceil(len as u64).ok_or(Errno::EINVAL)?;
+        if len == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let start = checked_range(start, len).map_err(|_| Errno::EINVAL)?;
+        self.remove_range(start, start + len);
+        Ok(())
+    }
+
+    /// Changes the protection of `start..start + len`, which mappings must
+    /// cover without a hole.
+    pub fn protect(
+        &mut self,
+        start: VirtAddr,
+        len: usize,
+        protection: Protection,
+    ) -> Result<(), Errno> {
+        let len = page_ceil(len as u64).ok_or(Errno::ENOMEM)?;
+        if !start.is_page_aligned() {
+            return Err(Errno::EINVAL);
+        }
+        let start = start.as_u64();
+        let end = start.checked_add(len).ok_or(Errno::ENOMEM)?;
+        if end > USER_END {
+            return Err(Errno::ENOMEM);
+        }
+        let mut covered = start;
+        for vma in self.vmas.range(..end).map(|(_, vma)| vma) {
+            if vma.end.as_u64() <= covered {
+                continue;
+            }
+            if vma.start.as_u64() > covered {
+                return Err(Errno::ENOMEM);
+            }
+            covered = vma.end.as_u64();
+        }
+        if covered < end {
+            return Err(Errno::ENOMEM);
+        }
+
+        self.split_at(start);
+        self.split_at(end);
+        let root = self.root;
+        for vma in self.vmas.range_mut(start..end).map(|(_, vma)| vma) {
+            vma.protection = protection;
+            let shared = vma.sharing == Sharing::Shared;
+            paging::leaves(root, vma.start, vma.end, |leaf| {
+                // A private page keeps its write right only if it already has
+                // it: a read-only private page may be shared copy-on-write.
+                let writable = protection.contains(Protection::WRITE)
+                    && (shared || leaf.flags.contains(PageFlags::WRITE));
+                let _ = paging::protect(root, leaf.virt, page_flags(protection, writable));
+            });
+        }
+        Ok(())
+    }
+
+    /// The current program break.
+    pub fn brk(&self) -> VirtAddr {
+        VirtAddr::new(self.brk)
+    }
+
+    /// Moves the program break to `requested` and returns the break, which
+    /// stays where it was if the request is below the heap start or would
+    /// run into another mapping.
+    pub fn set_brk(&mut self, requested: VirtAddr) -> VirtAddr {
+        let requested = requested.as_u64();
+        if requested < self.brk_start {
+            return self.brk();
+        }
+        let Some(new_end) = page_ceil(requested).filter(|&end| end <= MMAP_BASE) else {
+            return self.brk();
+        };
+        let old_end = page_ceil(self.brk).expect("break below the user end");
+        if new_end < old_end {
+            self.remove_range(new_end, old_end);
+        } else if new_end > old_end {
+            if self.overlaps(old_end, new_end) {
+                return self.brk();
+            }
+            let heap = self
+                .vmas
+                .range_mut(..old_end)
+                .next_back()
+                .map(|(_, vma)| vma)
+                .filter(|vma| vma.end.as_u64() == old_end && vma.name == VmaName::Heap);
+            match heap {
+                Some(vma) => vma.end = VirtAddr::new(new_end),
+                None => {
+                    self.vmas.insert(
+                        old_end,
+                        Vma {
+                            start: VirtAddr::new(old_end),
+                            end: VirtAddr::new(new_end),
+                            protection: Protection::READ.union(Protection::WRITE),
+                            sharing: Sharing::Private,
+                            backing: Backing::Anonymous,
+                            name: VmaName::Heap,
+                        },
+                    );
+                }
+            }
+        }
+        self.brk = requested;
+        self.brk()
+    }
+
+    /// Starts an empty heap at `start`, which `exec` puts past the image.
+    pub(crate) fn init_brk(&mut self, start: VirtAddr) {
+        self.brk_start = start.as_u64();
+        self.brk = start.as_u64();
+    }
+
+    /// A copy-on-write copy for `fork`. Private pages turn read-only in both
+    /// address spaces and gain a reference; the first write to one copies it.
+    /// Shared pages stay shared.
+    pub fn fork(&mut self) -> Result<AddressSpace, Errno> {
+        let mut child = AddressSpace::new()?;
+        child.vmas = self.vmas.clone();
+        child.brk_start = self.brk_start;
+        child.brk = self.brk;
+        let (root, child_root) = (self.root, child.root);
+        let mut result = Ok(());
+        for vma in self.vmas.values() {
+            let private = vma.sharing == Sharing::Private;
+            paging::leaves(root, vma.start, vma.end, |leaf| {
+                if result.is_err() {
+                    return;
+                }
+                let mut flags = leaf.flags;
+                if private && flags.contains(PageFlags::WRITE) {
+                    flags = page_flags(vma.protection, false);
+                    let _ = paging::protect(root, leaf.virt, flags);
+                }
+                frame::page_info(leaf.frame).get();
+                if paging::map(child_root, leaf.virt, leaf.frame, flags).is_err() {
+                    frame::put_frames(leaf.frame);
+                    result = Err(Errno::ENOMEM);
+                }
+            });
+        }
+        result.map(|()| child)
+    }
+
+    fn overlaps(&self, start: u64, end: u64) -> bool {
+        self.vmas
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, vma)| vma.end.as_u64() > start)
+    }
+
+    /// The highest page-aligned `len` bytes below `limit` that no mapping
+    /// touches.
+    fn find_gap(&self, len: u64, limit: u64) -> Option<u64> {
+        let mut top = limit;
+        for vma in self.vmas.range(..limit).rev().map(|(_, vma)| vma) {
+            let end = vma.end.as_u64();
+            if end <= top && top - end >= len {
+                return Some(top - len);
+            }
+            top = top.min(vma.start.as_u64());
+        }
+        top.checked_sub(len).filter(|&start| start >= MMAP_MIN)
+    }
+
+    /// Cuts the mapping that contains `addr` in two at `addr`.
+    fn split_at(&mut self, addr: u64) {
+        let Some(vma) = self
+            .vmas
+            .range_mut(..addr)
+            .next_back()
+            .map(|(_, vma)| vma)
+            .filter(|vma| vma.end.as_u64() > addr)
+        else {
+            return;
+        };
+        let mut upper = vma.clone();
+        vma.end = VirtAddr::new(addr);
+        upper.start = VirtAddr::new(addr);
+        if let Backing::Object { first_page, .. } = &mut upper.backing {
+            *first_page += (addr - vma.start.as_u64()) / PAGE_SIZE as u64;
+        }
+        self.vmas.insert(addr, upper);
+    }
+
+    fn remove_range(&mut self, start: u64, end: u64) {
+        self.split_at(start);
+        self.split_at(end);
+        let starts: Vec<u64> = self.vmas.range(start..end).map(|(&key, _)| key).collect();
+        for key in starts {
+            let vma = self.vmas.remove(&key).expect("listed mapping");
+            release_pages(self.root, vma.start, vma.end);
+        }
+    }
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        paging::leaves(
+            self.root,
+            VirtAddr::new(0),
+            VirtAddr::new(USER_END),
+            |leaf| frame::put_frames(leaf.frame),
+        );
+        paging::free_user_root(self.root);
+    }
+}
+
+/// Leaves no user address mapped on this CPU.
+pub fn deactivate() {
+    CurrentArch::switch_user_root(None);
+}
+
+fn release_pages(root: PhysAddr, start: VirtAddr, end: VirtAddr) {
+    paging::leaves(root, start, end, |leaf| {
+        let _ = paging::unmap(root, leaf.virt);
+        frame::put_frames(leaf.frame);
+    });
+}
+
+/// The entry flags of a user page. A page of a `PROT_NONE` mapping stays
+/// mapped, for the kernel only, so it keeps its contents.
+fn page_flags(protection: Protection, writable: bool) -> PageFlags {
+    let mut flags = PageFlags::READ;
+    if protection != Protection::NONE {
+        flags = flags | PageFlags::USER;
+    }
+    if writable {
+        flags = flags | PageFlags::WRITE;
+    }
+    if protection.contains(Protection::EXEC) {
+        flags = flags | PageFlags::EXECUTE;
+    }
+    flags
+}
+
+/// The page-aligned start of `len` bytes at `addr` if they fit between
+/// `MMAP_MIN` and the user end.
+fn checked_range(addr: VirtAddr, len: u64) -> Result<u64, Errno> {
+    if !addr.is_page_aligned() {
+        return Err(Errno::EINVAL);
+    }
+    let start = addr.as_u64();
+    if start < MMAP_MIN {
+        return Err(Errno::EPERM);
+    }
+    match start.checked_add(len) {
+        Some(end) if end <= USER_END => Ok(start),
+        _ => Err(Errno::ENOMEM),
+    }
+}
+
+const fn page_floor(addr: u64) -> u64 {
+    addr & !(PAGE_SIZE as u64 - 1)
+}
+
+fn page_ceil(addr: u64) -> Option<u64> {
+    Some(addr.checked_add(PAGE_SIZE as u64 - 1)? & !(PAGE_SIZE as u64 - 1))
+}

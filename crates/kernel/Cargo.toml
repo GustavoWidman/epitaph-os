@@ -16,4 +16,5 @@ ktest = []
 probe = []
 
 [dependencies]
+abi.workspace = true
 epitaph-boot.workspace = true

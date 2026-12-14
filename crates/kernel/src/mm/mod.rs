@@ -4,6 +4,7 @@
 pub mod frame;
 mod heap;
 pub mod paging;
+pub mod user;
 
 use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
 
@@ -88,6 +89,7 @@ pub fn init(boot_info: &BootInfo) -> Result<(), InitError> {
     }
     frame::init(memory_map(boot_info))?;
     paging::init();
+    user::init();
     Ok(())
 }
 
