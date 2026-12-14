@@ -1,5 +1,7 @@
 //! Builds the initramfs: static busybox with its applet links, a skeleton of
-//! empty directories, and the files under `userspace/rootfs/` on top.
+//! empty directories and `/dev/console`, and the files under
+//! `userspace/rootfs/` on top. The test initramfs adds the test runner as
+//! `/init` and the userspace tests under `/tests`.
 //!
 //! Every entry has uid and gid 0, mtime 0 and an inode number given by its
 //! position in path order, so the archive depends only on its inputs.
@@ -30,10 +32,14 @@ const SKELETON: [(&str, u32); 8] = [
 /// them out.
 const APPLET_DIRS: [&str; 2] = ["bin", "sbin"];
 
+/// Linux opens it for the first process before any devtmpfs is mounted.
+const CONSOLE: Device = Device { major: 5, minor: 1 };
+
 enum Node {
     Directory { permissions: u32 },
     File { permissions: u32, data: Vec<u8> },
     Symlink { target: String },
+    CharDevice { permissions: u32, device: Device },
 }
 
 /// Archive path, relative to the root, to node. Path order puts every
@@ -41,8 +47,48 @@ enum Node {
 type Tree = BTreeMap<String, Node>;
 
 pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
-    let archive = archive(&required_env(target.busybox_env())?, &overlay_dir())?;
-    let path = target.initramfs_path();
+    let archive = archive(
+        &required_env(target.busybox_env())?,
+        &overlay_dir(),
+        Tree::new(),
+    )?;
+    write(target, target.initramfs_path(), archive)
+}
+
+/// The initramfs whose `/init` is `runner`, with each `(name, file)` of
+/// `tests` at `/tests/<name>`.
+pub(crate) fn build_test_initramfs(
+    target: Target,
+    runner: &Path,
+    tests: &[(String, PathBuf)],
+) -> Result<PathBuf, String> {
+    let mut extra = Tree::new();
+    extra.insert(
+        "init".to_string(),
+        Node::File {
+            permissions: 0o755,
+            data: read(runner)?,
+        },
+    );
+    extra.insert("tests".to_string(), Node::Directory { permissions: 0o755 });
+    for (name, file) in tests {
+        extra.insert(
+            format!("tests/{name}"),
+            Node::File {
+                permissions: 0o755,
+                data: read(file)?,
+            },
+        );
+    }
+    let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
+    write(
+        target,
+        build_dir(target).join("initramfs-user.cpio"),
+        archive,
+    )
+}
+
+fn write(target: Target, path: PathBuf, archive: Vec<u8>) -> Result<PathBuf, String> {
     fs::create_dir_all(build_dir(target))
         .map_err(|err| format!("failed to create {}: {err}", build_dir(target).display()))?;
     fs::write(&path, archive)
@@ -54,13 +100,21 @@ fn overlay_dir() -> PathBuf {
     workspace_root().join("userspace").join("rootfs")
 }
 
-fn archive(busybox_root: &Path, overlay: &Path) -> Result<Vec<u8>, String> {
+fn archive(busybox_root: &Path, overlay: &Path, extra: Tree) -> Result<Vec<u8>, String> {
     let mut tree = Tree::new();
     for (path, permissions) in SKELETON {
         tree.insert(path.to_string(), Node::Directory { permissions });
     }
+    tree.insert(
+        "dev/console".to_string(),
+        Node::CharDevice {
+            permissions: 0o600,
+            device: CONSOLE,
+        },
+    );
     add_busybox(&mut tree, busybox_root)?;
     add_overlay(&mut tree, overlay, "")?;
+    tree.extend(extra);
     check_parents(&tree)?;
     write_archive(&tree).map_err(|err| format!("failed to encode initramfs: {err}"))
 }
@@ -171,6 +225,13 @@ fn write_archive(tree: &Tree) -> std::io::Result<Vec<u8>> {
             Node::Directory { permissions } => (FileType::Directory, *permissions, 2, &[][..]),
             Node::File { permissions, data } => (FileType::Regular, *permissions, 1, &data[..]),
             Node::Symlink { target } => (FileType::Symlink, 0o777, 1, target.as_bytes()),
+            Node::CharDevice { permissions, .. } => {
+                (FileType::CharDevice, *permissions, 1, &[][..])
+            }
+        };
+        let rdev = match node {
+            Node::CharDevice { device, .. } => *device,
+            _ => Device::default(),
         };
         writer.append(&Entry {
             name: path.as_bytes(),
@@ -182,7 +243,7 @@ fn write_archive(tree: &Tree) -> std::io::Result<Vec<u8>> {
             nlink,
             mtime: 0,
             dev: Device::default(),
-            rdev: Device::default(),
+            rdev,
             data,
         })?;
     }
@@ -246,7 +307,7 @@ mod tests {
 
     fn build(target: Target) -> Vec<u8> {
         let busybox = required_env(target.busybox_env()).unwrap();
-        archive(&busybox, &overlay_dir()).unwrap()
+        archive(&busybox, &overlay_dir(), Tree::new()).unwrap()
     }
 
     fn check_archive(target: Target, machine: u16) {
@@ -274,6 +335,9 @@ mod tests {
 
         assert_eq!(find("bin/sh").symlink_target(), Some(&b"busybox"[..]));
         assert_eq!(find("etc/hostname").data, b"epitaph\n");
+        let console = find("dev/console");
+        assert_eq!(console.file_type, FileType::CharDevice);
+        assert_eq!(console.rdev, CONSOLE);
         for (dir, permissions) in SKELETON {
             let entry = find(dir);
             assert_eq!(
