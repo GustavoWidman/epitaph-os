@@ -106,12 +106,25 @@ fn finish_boot() {
 }
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {
-    console::print_unlocked(format_args!("Epitaph panic: {}", info.message()));
-    if let Some(location) = info.location() {
-        console::print_unlocked(format_args!(" at {}:{}", location.file(), location.line()));
-    }
-    console::print_unlocked(format_args!("\n"));
+    let panic = Panic(info);
+    console::print_unlocked(format_args!("Epitaph panic: {panic}\n"));
+    #[cfg(feature = "ktest")]
+    test::abort_on_panic(&panic);
+    #[cfg(not(feature = "ktest"))]
     CurrentArch::cpu().halt()
+}
+
+/// A panic's message and where it was raised.
+struct Panic<'a>(&'a PanicInfo<'a>);
+
+impl core::fmt::Display for Panic<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.0.message())?;
+        if let Some(location) = self.0.location() {
+            write!(f, " at {}:{}", location.file(), location.line())?;
+        }
+        Ok(())
+    }
 }
 
 fn fail(reason: impl core::fmt::Display) -> ! {
