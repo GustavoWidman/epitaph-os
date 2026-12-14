@@ -295,8 +295,9 @@ impl Session {
 }
 
 /// The host's checks of the disk a boot of `image` leaves, as
-/// `Image::host_checks` names them: that `e2fsck -fn` finds it clean, and
-/// that the files the tests wrote under `/written` hold what they say.
+/// `Image::host_checks` names them: that `e2fsck -fn` finds it clean,
+/// that the files the tests wrote under `/written` hold what they say, and
+/// that the inodes under `/meta` show what they were set to.
 fn check_disk(image: Image, work_dir: &Path) -> Vec<Raw> {
     let disk = work_dir.join(DISK);
     image
@@ -306,6 +307,8 @@ fn check_disk(image: Image, work_dir: &Path) -> Vec<Raw> {
             let start = Instant::now();
             let checked = if name.ends_with("::fsck") {
                 disk::fsck(&disk)
+            } else if name.ends_with("::metadata") {
+                disk::check_meta(&disk, &work_dir.join("meta"))
             } else {
                 disk::check_written(&disk, "/written", &work_dir.join("written"))
             };
