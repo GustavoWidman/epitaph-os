@@ -101,6 +101,10 @@ pub struct Run {
     pub logical: u64,
     pub physical: u64,
     pub len: u64,
+    /// The blocks read as zeros until marked written.
+    pub unwritten: bool,
+    /// The blocks were allocated by the call that returned the run.
+    pub fresh: bool,
 }
 
 /// The metadata blocks the running transaction changed, by block number.

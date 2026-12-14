@@ -563,79 +563,146 @@ impl<S: BlockSource> Filesystem<S> {
         count: u64,
         size: u64,
     ) -> Result<Vec<Run>, Error> {
+        let mut inode = self.writable_file(ino)?;
+        let runs = self.map_range(&mut inode, first, count, false)?;
+        for run in runs.iter().filter(|run| run.unwritten) {
+            self.mark_written(&mut inode, run.logical, run.logical + run.len)?;
+        }
+        if size > inode.size {
+            inode.size = size;
+        }
+        self.write_inode(&inode)?;
+        Ok(runs)
+    }
+
+    /// Maps the holes of logical blocks `first..first + count` of regular
+    /// file `ino` to newly allocated blocks as unwritten extents, which
+    /// read as zeros, and returns where every block of the range is. A
+    /// commit may come before the data reaches those blocks: until
+    /// [`Filesystem::written`] marks them, a crash leaves zeros there and
+    /// never what the blocks held before. The size stays.
+    pub fn allocate_unwritten(
+        &mut self,
+        ino: u32,
+        first: u64,
+        count: u64,
+    ) -> Result<Vec<Run>, Error> {
+        let mut inode = self.writable_file(ino)?;
+        let runs = self.map_range(&mut inode, first, count, true)?;
+        if runs.iter().any(|run| run.fresh) {
+            self.write_inode(&inode)?;
+        }
+        Ok(runs)
+    }
+
+    /// Records that the data of logical blocks `first..first + count` of
+    /// regular file `ino` reached the disk: marks the unwritten blocks
+    /// among them written, raises the size on disk to `size` if it is
+    /// less, and sets the modification and change times to `mtime` if
+    /// given.
+    pub fn written(
+        &mut self,
+        ino: u32,
+        first: u64,
+        count: u64,
+        size: u64,
+        mtime: Option<Time>,
+    ) -> Result<Inode, Error> {
+        let mut inode = self.writable_file(ino)?;
+        let end = first.checked_add(count).ok_or(Error::FileTooBig)?;
+        if count > 0 {
+            self.mark_written(&mut inode, first, end)?;
+        }
+        if size > inode.size {
+            inode.size = size;
+        }
+        if let Some(now) = mtime {
+            self.stamp(now)?;
+            inode.mtime = now;
+            inode.ctime = now;
+        }
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
+    /// Regular file `ino`, which keeps its data in extents, to change.
+    fn writable_file(&mut self, ino: u32) -> Result<Inode, Error> {
         self.state()?;
-        let mut inode = self.read_inode(ino, true)?;
+        let inode = self.read_inode(ino, true)?;
         if inode.file_type() != FileType::Regular || inode.is_inline() {
             return Err(Error::Invalid);
         }
         if !inode.has_extents() {
             return Err(Error::Unsupported("block map writes"));
         }
+        Ok(inode)
+    }
+
+    /// Where logical blocks `first..first + count` of `inode` live, the
+    /// holes among them given new blocks, unwritten ones if `unwritten`.
+    /// The caller writes `inode`.
+    fn map_range(
+        &mut self,
+        inode: &mut Inode,
+        first: u64,
+        count: u64,
+        unwritten: bool,
+    ) -> Result<Vec<Run>, Error> {
         let end = first
             .checked_add(count)
             .filter(|&end| end <= LOGICAL_LIMIT)
             .ok_or(Error::FileTooBig)?;
-        let (extents, _) = self.load_extents(&inode)?;
+        let (extents, _) = self.load_extents(inode)?;
         let mut runs = Vec::new();
         let mut block = first;
-        let mut to_write = Vec::new();
         while block < end {
             let at = extents.partition_point(|e| e.end() <= block);
             match extents.get(at) {
                 Some(e) if e.logical <= block => {
                     let len = e.end().min(end) - block;
-                    if e.unwritten {
-                        to_write.push((block, block + len));
-                    }
                     runs.push(Run {
                         logical: block,
                         physical: e.physical + (block - e.logical),
                         len,
+                        unwritten: e.unwritten,
+                        fresh: false,
                     });
                     block += len;
                 }
                 next => {
                     let hole_end = next.map_or(end, |e| e.logical.min(end));
-                    let goal = match at.checked_sub(1).and_then(|i| extents.get(i)) {
+                    let mut goal = match at.checked_sub(1).and_then(|i| extents.get(i)) {
                         Some(before) => before.physical + before.len + (block - before.end()),
                         None => runs
                             .last()
-                            .map_or(self.inode_goal(ino), |r: &Run| r.physical + r.len),
-                    };
-                    let goal = goal.min(self.sb.blocks_count - 1);
-                    let mut at_block = block;
-                    let mut goal = goal;
-                    while at_block < hole_end {
-                        let (physical, len) = self.alloc_blocks(goal, hole_end - at_block)?;
+                            .map_or(self.inode_goal(inode.ino), |r: &Run| r.physical + r.len),
+                    }
+                    .min(self.sb.blocks_count - 1);
+                    while block < hole_end {
+                        let (physical, len) = self.alloc_blocks(goal, hole_end - block)?;
                         inode.blocks += len * self.sectors_per_block();
                         self.insert_extent(
-                            &mut inode,
+                            inode,
                             Extent {
-                                logical: at_block,
+                                logical: block,
                                 len,
                                 physical,
-                                unwritten: false,
+                                unwritten,
                             },
                         )?;
                         runs.push(Run {
-                            logical: at_block,
+                            logical: block,
                             physical,
                             len,
+                            unwritten,
+                            fresh: true,
                         });
-                        at_block += len;
+                        block += len;
                         goal = physical + len;
                     }
-                    block = hole_end;
                 }
             }
         }
-        for (start, stop) in to_write {
-            self.mark_written(&mut inode, start, stop)?;
-        }
-        if size > inode.size {
-            inode.size = size;
-        }
-        self.write_inode(&inode)?;
         Ok(runs)
     }
 
