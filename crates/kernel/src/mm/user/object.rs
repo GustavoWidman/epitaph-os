@@ -1,5 +1,6 @@
 use alloc::collections::BTreeMap;
 use core::{
+    ops::Range,
     ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -13,12 +14,26 @@ use crate::{
 /// Something that supplies the frames of a mapping by page index, such as
 /// the pages of a file.
 ///
-/// The object owns one reference to each frame it hands out for as long as
-/// the page belongs to it, and drops it with `frame::put_frames`. A mapping
-/// takes a reference of its own for every page it maps.
+/// The object owns one reference to each frame that belongs to it, and
+/// drops it with `frame::put_frames` when the page stops belonging to it.
+/// A mapping holds a reference of its own for every page it maps.
 pub trait MemoryObject: Send + Sync {
-    /// The frame of page `index`, or `Fault::Bus` past the object's end.
-    fn frame(&self, index: u64) -> Result<PhysAddr, Fault>;
+    /// Page `index`, with a new reference for the caller, or `Fault::Bus`
+    /// past the object's end. Without `create`, a page the object does not
+    /// hold may come back as the shared zero page, which only a private
+    /// mapping may map, and only read-only.
+    fn frame(&self, index: u64, create: bool) -> Result<PhysAddr, Fault>;
+
+    /// Hands `visit` the frames the object already holds in `range`, which
+    /// stay the object's while `visit` runs: it takes a reference of its own
+    /// to keep one. A fault maps them around the page it resolves, so that
+    /// reading through a mapping does not fault on every page.
+    fn frames_in(&self, _range: Range<u64>, _visit: &mut dyn FnMut(u64, PhysAddr)) {}
+
+    /// The file whose pages these are.
+    fn file(&self) -> Option<&vfs::Path> {
+        None
+    }
 }
 
 /// The pages of a `MAP_SHARED | MAP_ANONYMOUS` mapping, allocated zeroed on
@@ -38,17 +53,20 @@ impl SharedAnonymous {
 }
 
 impl MemoryObject for SharedAnonymous {
-    fn frame(&self, index: u64) -> Result<PhysAddr, Fault> {
+    fn frame(&self, index: u64, _create: bool) -> Result<PhysAddr, Fault> {
         if index >= self.pages {
             return Err(Fault::Bus);
         }
         let mut frames = self.frames.lock();
-        if let Some(&frame) = frames.get(&index) {
-            return Ok(frame);
-        }
-        let frame = frame::alloc_zeroed_frames(0).ok_or(Fault::OutOfMemory)?;
-        frames.insert(index, frame);
-        Ok(frame)
+        let frame = match frames.get(&index) {
+            Some(&frame) => frame,
+            None => {
+                let frame = frame::alloc_zeroed_frames(0).ok_or(Fault::OutOfMemory)?;
+                frames.insert(index, frame);
+                frame
+            }
+        };
+        Ok(shared_ref(frame))
     }
 }
 
@@ -72,6 +90,12 @@ pub(super) fn init_zero_page() {
 
 pub(super) fn zero_page() -> PhysAddr {
     PhysAddr::new(ZERO_PAGE.load(Ordering::Relaxed))
+}
+
+/// Takes a reference to `frame` and returns it.
+pub(super) fn shared_ref(frame: PhysAddr) -> PhysAddr {
+    frame::page_info(frame).get();
+    frame
 }
 
 /// A new frame with the contents of `frame`.
@@ -106,9 +130,9 @@ impl Trampoline {
 }
 
 impl MemoryObject for Trampoline {
-    fn frame(&self, index: u64) -> Result<PhysAddr, Fault> {
+    fn frame(&self, index: u64, _create: bool) -> Result<PhysAddr, Fault> {
         if index == 0 {
-            Ok(self.frame)
+            Ok(shared_ref(self.frame))
         } else {
             Err(Fault::Bus)
         }
