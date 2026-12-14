@@ -1,0 +1,421 @@
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+
+use abi::{OpenFlags, Timespec, AT_FDCWD};
+use common::*;
+use vfs::{Errno, PollEvents, TimeSet, Whence, PAGE_SIZE};
+
+#[test]
+fn holes_read_as_zeros() {
+    let world = World::new();
+    let fd = world.open("/sparse", CREAT | RDWR, 0o644).unwrap();
+    let file = world.file(fd);
+    let far = 1 << 20;
+    assert_eq!(file.pwrite(b"end", far), Ok(3));
+    let stat = file.path().unwrap().stat();
+    assert_eq!(stat.size, far + 3);
+    assert_eq!(stat.blocks, 8, "only the written page is allocated");
+    let mut buf = vec![0xff; 8192];
+    assert_eq!(file.pread(&mut buf, 4096), Ok(8192));
+    assert!(buf.iter().all(|&byte| byte == 0));
+    let mut tail = [0xff; 16];
+    assert_eq!(file.pread(&mut tail, far - 2), Ok(5));
+    assert_eq!(&tail[..5], b"\0\0end");
+    assert_eq!(file.pread(&mut tail, far + 3), Ok(0));
+}
+
+#[test]
+fn truncation_drops_and_zeroes_data() {
+    let world = World::new();
+    world.write_file("/f", &vec![b'x'; PAGE_SIZE * 2 + 100]);
+    let fd = world.open("/f", RDWR, 0).unwrap();
+    let file = world.file(fd);
+    file.truncate(5).unwrap();
+    assert_eq!(file.path().unwrap().stat().blocks, 8);
+    file.truncate(PAGE_SIZE as i64 + 10).unwrap();
+    let mut buf = vec![0xff; PAGE_SIZE + 10];
+    assert_eq!(file.pread(&mut buf, 0), Ok(PAGE_SIZE + 10));
+    assert_eq!(&buf[..5], b"xxxxx");
+    assert!(buf[5..].iter().all(|&byte| byte == 0));
+    assert_eq!(file.truncate(-1), Err(Errno::EINVAL));
+
+    let read_only = world.file(world.open("/f", RDONLY, 0).unwrap());
+    assert_eq!(read_only.truncate(0), Err(Errno::EINVAL));
+    let by_name = world.lookup("/f").unwrap();
+    by_name.truncate(&world.cred, 0).unwrap();
+    assert_eq!(by_name.stat().size, 0);
+    assert_eq!(
+        world.lookup("/").unwrap().truncate(&world.cred, 0),
+        Err(Errno::EISDIR)
+    );
+}
+
+#[test]
+fn o_trunc_empties_an_existing_file() {
+    let world = World::new();
+    world.write_file("/f", b"contents");
+    let fd = world.open("/f", WRONLY | OpenFlags::O_TRUNC, 0).unwrap();
+    world.files.close(fd).unwrap();
+    assert_eq!(world.read_file("/f").unwrap(), b"");
+}
+
+#[test]
+fn o_append_writes_at_the_end() {
+    let world = World::new();
+    world.write_file("/log", b"start;");
+    let append = WRONLY | OpenFlags::O_APPEND;
+    let first = world.file(world.open("/log", append, 0).unwrap());
+    let second = world.file(world.open("/log", append, 0).unwrap());
+    first.write(b"one;").unwrap();
+    second.write(b"two;").unwrap();
+    first.seek(0, Whence::Set).unwrap();
+    first.write(b"three;").unwrap();
+    assert_eq!(first.seek(0, Whence::Cur), Ok(20));
+    second.pwrite(b"four;", 0).unwrap();
+    assert_eq!(
+        world.read_file("/log").unwrap(),
+        b"start;one;two;three;four;"
+    );
+
+    let plain = world.file(world.open("/log", WRONLY, 0).unwrap());
+    plain.write(b"START").unwrap();
+    assert_eq!(
+        world.read_file("/log").unwrap(),
+        b"START;one;two;three;four;"
+    );
+}
+
+#[test]
+fn reads_and_writes_share_the_offset() {
+    let world = World::new();
+    let file = world.file(world.open("/f", CREAT | RDWR, 0o644).unwrap());
+    file.write(b"hello world").unwrap();
+    assert_eq!(file.seek(-5, Whence::End), Ok(6));
+    let mut buf = [0; 5];
+    assert_eq!(file.read(&mut buf), Ok(5));
+    assert_eq!(&buf, b"world");
+    assert_eq!(file.read(&mut buf), Ok(0));
+    assert_eq!(file.seek(-100, Whence::Cur), Err(Errno::EINVAL));
+    assert_eq!(file.seek(3, Whence::Data), Ok(3));
+    assert_eq!(file.seek(3, Whence::Hole), Ok(11));
+    assert_eq!(file.seek(11, Whence::Data), Err(Errno::ENXIO));
+    assert_eq!(Whence::from_raw(5), Err(Errno::EINVAL));
+}
+
+#[test]
+fn access_modes_gate_reads_and_writes() {
+    let world = World::new();
+    world.write_file("/f", b"data");
+    let read_only = world.file(world.open("/f", RDONLY, 0).unwrap());
+    let write_only = world.file(world.open("/f", WRONLY, 0).unwrap());
+    assert_eq!(read_only.write(b"x"), Err(Errno::EBADF));
+    assert_eq!(write_only.read(&mut [0; 4]), Err(Errno::EBADF));
+    assert_eq!(read_only.pwrite(b"x", 0), Err(Errno::EBADF));
+    assert_eq!(read_only.pread(&mut [0; 4], -1), Err(Errno::EINVAL));
+}
+
+#[test]
+fn f_setfl_changes_only_status_flags() {
+    let world = World::new();
+    world.write_file("/f", b"");
+    let file = world.file(world.open("/f", WRONLY | OpenFlags::O_CLOEXEC, 0).unwrap());
+    assert_eq!(file.flags(), WRONLY);
+    file.set_status_flags(
+        OpenFlags::O_APPEND | OpenFlags::O_NONBLOCK | OpenFlags::O_RDWR | OpenFlags::O_TRUNC,
+    );
+    assert_eq!(
+        file.flags(),
+        WRONLY | OpenFlags::O_APPEND | OpenFlags::O_NONBLOCK
+    );
+    assert!(file.nonblocking());
+    file.set_status_flags(OpenFlags::empty());
+    assert_eq!(file.flags(), WRONLY);
+}
+
+#[test]
+fn getdents_lists_dot_dotdot_and_entries() {
+    let world = World::new();
+    world.mkdir("/d").unwrap();
+    world.mkdir("/d/sub").unwrap();
+    world.write_file("/d/file", b"");
+    world.symlink("file", "/d/link").unwrap();
+    let file = world.file(
+        world
+            .open("/d", RDONLY | OpenFlags::O_DIRECTORY, 0)
+            .unwrap(),
+    );
+    let records = getdents(&file, 4096).unwrap();
+    let summary: Vec<_> = records
+        .iter()
+        .map(|record| (record.name.as_str(), record.file_type, record.ino))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (".", 4, world.stat("/d").unwrap().ino),
+            ("..", 4, world.stat("/").unwrap().ino),
+            ("sub", 4, world.stat("/d/sub").unwrap().ino),
+            ("file", 8, world.stat("/d/file").unwrap().ino),
+            ("link", 10, world.lstat("/d/link").unwrap().ino),
+        ]
+    );
+    assert_eq!(getdents(&file, 4096).unwrap(), []);
+    // Seeking back to a reported offset resumes after that record.
+    file.seek(records[2].off, Whence::Set).unwrap();
+    let rest: Vec<_> = getdents(&file, 4096)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.name)
+        .collect();
+    assert_eq!(rest, ["file", "link"]);
+    file.seek(0, Whence::Set).unwrap();
+    assert_eq!(getdents(&file, 8).err(), Some(Errno::EINVAL));
+    let regular = world.file(world.open("/d/file", RDONLY, 0).unwrap());
+    assert_eq!(regular.getdents64(&mut [0; 64]), Err(Errno::ENOTDIR));
+}
+
+#[test]
+fn a_mount_root_lists_itself_as_dotdot() {
+    let world = World::new();
+    world.mkdir("/mnt").unwrap();
+    let at = world.lookup("/mnt").unwrap();
+    world.vfs.mount(&at, world.tmpfs(2)).unwrap();
+    let file = world.file(world.open("/mnt", RDONLY, 0).unwrap());
+    let records = getdents(&file, 4096).unwrap();
+    assert_eq!(records[0].ino, records[1].ino);
+}
+
+#[test]
+fn a_listing_resumes_while_entries_come_and_go() {
+    let world = World::new();
+    world.mkdir("/d").unwrap();
+    for i in 0..10 {
+        world.write_file(&format!("/d/f{i}"), b"");
+    }
+    let file = world.file(world.open("/d", RDONLY, 0).unwrap());
+    // Room for `.`, `..`, and three entries of 24 bytes each.
+    let mut seen: Vec<String> = getdents(&file, 120)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.name)
+        .collect();
+    assert_eq!(seen, [".", "..", "f0", "f1", "f2"]);
+
+    world.unlink("/d/f1").unwrap();
+    world.unlink("/d/f7").unwrap();
+    world.write_file("/d/new", b"");
+    world.rename("/d/f8", "/d/f8-renamed", 0).unwrap();
+
+    loop {
+        let records = getdents(&file, 120).unwrap();
+        if records.is_empty() {
+            break;
+        }
+        seen.extend(records.into_iter().map(|record| record.name));
+    }
+    let unique: BTreeSet<_> = seen.iter().cloned().collect();
+    assert_eq!(unique.len(), seen.len(), "no entry repeats: {seen:?}");
+    for kept in ["f0", "f2", "f3", "f4", "f5", "f6", "f9"] {
+        assert!(unique.contains(kept), "{kept} is listed: {seen:?}");
+    }
+    assert!(!unique.contains("f7"), "a removed unread entry is gone");
+    assert!(
+        unique.contains("new"),
+        "an entry added before the end shows"
+    );
+}
+
+#[test]
+fn timestamps_follow_linux() {
+    let world = World::new();
+    world.mkdir("/d").unwrap();
+    let t0 = world.stat("/d").unwrap();
+    world.clock.advance(10);
+    world.write_file("/d/f", b"");
+    let dir = world.stat("/d").unwrap();
+    let file = world.stat("/d/f").unwrap();
+    let now = |stat: &abi::Stat| (stat.atime.tv_sec, stat.mtime.tv_sec, stat.ctime.tv_sec);
+    assert_eq!(dir.mtime.tv_sec, t0.mtime.tv_sec + 10);
+    assert_eq!(dir.atime, t0.atime);
+    let created = file.mtime.tv_sec;
+    assert_eq!(now(&file), (created, created, created));
+
+    world.clock.advance(10);
+    let fd = world.open("/d/f", RDWR, 0).unwrap();
+    world.file(fd).write(b"data").unwrap();
+    let written = world.stat("/d/f").unwrap();
+    assert_eq!(now(&written), (created, created + 10, created + 10));
+
+    // relatime: a read after a write updates atime, a second read does not.
+    world.clock.advance(10);
+    world.file(fd).pread(&mut [0; 4], 0).unwrap();
+    assert_eq!(world.stat("/d/f").unwrap().atime.tv_sec, created + 20);
+    world.clock.advance(10);
+    world.file(fd).pread(&mut [0; 4], 0).unwrap();
+    assert_eq!(world.stat("/d/f").unwrap().atime.tv_sec, created + 20);
+
+    world.clock.advance(10);
+    world
+        .lookup("/d/f")
+        .unwrap()
+        .chmod(&world.cred, 0o600)
+        .unwrap();
+    let changed = world.stat("/d/f").unwrap();
+    assert_eq!(now(&changed), (created + 20, created + 10, created + 40));
+
+    world.clock.advance(10);
+    world.link("/d/f", "/d/g").unwrap();
+    assert_eq!(world.stat("/d/f").unwrap().ctime.tv_sec, created + 50);
+    assert_eq!(world.stat("/d").unwrap().mtime.tv_sec, created + 50);
+}
+
+#[test]
+fn utimensat_permissions() {
+    let world = World::new();
+    world.write_file("/f", b"");
+    let file = world.lookup("/f").unwrap();
+    file.chmod(&world.cred, 0o666).unwrap();
+    let when = Timespec {
+        tv_sec: 42,
+        tv_nsec: 7,
+    };
+    let alice = user(1000);
+    assert_eq!(
+        file.set_times(&alice, Some(TimeSet::At(when)), None),
+        Err(Errno::EPERM)
+    );
+    file.set_times(&alice, Some(TimeSet::Now), Some(TimeSet::Now))
+        .unwrap();
+    file.set_times(&world.cred, Some(TimeSet::At(when)), None)
+        .unwrap();
+    assert_eq!(file.stat().atime, when);
+    file.chmod(&world.cred, 0o644).unwrap();
+    assert_eq!(
+        file.set_times(&alice, Some(TimeSet::Now), None),
+        Err(Errno::EACCES)
+    );
+}
+
+#[test]
+fn character_devices_open_through_the_kernel() {
+    let world = World::new();
+    let caller = world.caller();
+    world
+        .vfs
+        .mknodat(&caller, AT_FDCWD, b"/null", 0o020666, NULL_DEV)
+        .unwrap();
+    world
+        .vfs
+        .mknodat(
+            &caller,
+            AT_FDCWD,
+            b"/nodriver",
+            0o020666,
+            vfs::Dev::new(9, 9),
+        )
+        .unwrap();
+    let fd = world.open("/null", RDWR, 0).unwrap();
+    let null = world.file(fd);
+    assert_eq!(null.write(b"discarded"), Ok(9));
+    assert_eq!(null.read(&mut [0; 8]), Ok(0));
+    assert_eq!(null.pread(&mut [0; 8], 0), Err(Errno::ESPIPE));
+    assert_eq!(null.seek(0, Whence::Set), Err(Errno::ESPIPE));
+    assert_eq!(null.ioctl(0x5401, 0), Err(Errno::ENOTTY));
+    assert_eq!(null.poll(), PollEvents::IN | PollEvents::OUT);
+    assert_eq!(world.open("/nodriver", RDONLY, 0).err(), Some(Errno::ENXIO));
+
+    // The driver hears of the last close, not of each descriptor's.
+    let dup = world.files.dup(fd).unwrap();
+    drop(null);
+    world.files.close(fd).unwrap();
+    assert_eq!(world.special.releases.load(Ordering::Relaxed), 0);
+    world.files.close(dup).unwrap();
+    assert_eq!(world.special.releases.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn fifos_open_the_kernels_pipe() {
+    let world = World::new();
+    world
+        .vfs
+        .mknodat(&world.caller(), AT_FDCWD, b"/fifo", 0o010644, NULL_DEV)
+        .unwrap();
+    let writer = world.file(world.open("/fifo", WRONLY, 0).unwrap());
+    let reader = world.file(
+        world
+            .open("/fifo", RDONLY | OpenFlags::O_NONBLOCK, 0)
+            .unwrap(),
+    );
+    assert_eq!(reader.read(&mut [0; 4]), Err(Errno::EAGAIN));
+    writer.write(b"through").unwrap();
+    let mut buf = [0; 16];
+    assert_eq!(reader.read(&mut buf), Ok(7));
+    assert_eq!(&buf[..7], b"through");
+    // O_TRUNC does not apply to a FIFO, and a socket cannot be opened.
+    assert!(world.open("/fifo", WRONLY | OpenFlags::O_TRUNC, 0).is_ok());
+    world
+        .vfs
+        .mknodat(&world.caller(), AT_FDCWD, b"/sock", 0o140644, NULL_DEV)
+        .unwrap();
+    assert_eq!(world.open("/sock", RDONLY, 0).err(), Some(Errno::ENXIO));
+}
+
+#[test]
+fn file_pages_back_reads_and_writes() {
+    let world = World::new();
+    let file = world.file(world.open("/f", CREAT | RDWR, 0o644).unwrap());
+    file.pwrite(b"page two", 2 * PAGE_SIZE as i64).unwrap();
+    let inode = file.path().unwrap().inode().clone();
+    assert!(inode.page(0, false).unwrap().is_none());
+    let page = inode.page(2, false).unwrap().unwrap();
+    assert_eq!(page.as_ptr() as usize % PAGE_SIZE, 0);
+    // SAFETY: the page is PAGE_SIZE bytes and nothing else writes it here.
+    let bytes = unsafe { std::slice::from_raw_parts(page.as_ptr(), 8) };
+    assert_eq!(bytes, b"page two");
+
+    // A write through a page, as a shared mapping makes, shows in reads.
+    let first = inode.page(0, true).unwrap().unwrap();
+    // SAFETY: as above.
+    unsafe { first.as_ptr().copy_from(b"mapped".as_ptr(), 6) };
+    let mut buf = [0; 6];
+    file.pread(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"mapped");
+    assert!(std::sync::Arc::ptr_eq(
+        &first,
+        &inode.page(0, false).unwrap().unwrap()
+    ));
+
+    let dir = world.lookup("/").unwrap();
+    assert_eq!(dir.inode().page(0, false).err(), Some(Errno::ENODEV));
+}
+
+#[test]
+fn stat_and_statx_describe_the_file() {
+    let world = World::new();
+    world.write_file("/f", b"twelve bytes");
+    let path = world.lookup("/f").unwrap();
+    let stat = path.stat();
+    assert_eq!(stat.mode, 0o100644);
+    assert_eq!((stat.size, stat.nlink, stat.uid, stat.gid), (12, 1, 0, 0));
+    assert_eq!((stat.blksize, stat.blocks), (4096, 8));
+    assert_eq!(stat.dev, vfs::Dev::new(0, 1).encode());
+    let statx = path.statx();
+    assert_eq!(statx.stx_mask & 0x7ff, 0x7ff);
+    assert_eq!(statx.stx_mode as u32, stat.mode);
+    assert_eq!(statx.stx_ino, stat.ino);
+    assert_eq!(statx.stx_size, 12);
+    assert_eq!(statx.stx_mnt_id, path.mount_id());
+    assert_eq!((statx.stx_dev_major, statx.stx_dev_minor), (0, 1));
+    assert_eq!(statx.stx_mtime.tv_sec, stat.mtime.tv_sec);
+}
+
+#[test]
+fn device_numbers_encode_like_glibc() {
+    assert_eq!(vfs::Dev::new(1, 3).encode(), 0x103);
+    assert_eq!(vfs::Dev::new(4, 64).encode(), 0x440);
+    let big = vfs::Dev::new(0x12345, 0x6789a);
+    assert_eq!(big.encode(), 0x0001_2000_6783_459a);
+    assert_eq!(vfs::Dev::decode(big.encode()), big);
+}
