@@ -30,6 +30,11 @@ pub enum Fault {
     /// The backing object has no page there: `SIGBUS`.
     Bus,
     OutOfMemory,
+    /// The backing object's page is not in memory, and reading it may
+    /// sleep, which a fault under the address space's lock must not. The
+    /// address space keeps the page for [`AddressSpace::take_missing`]; the
+    /// caller loads it with the lock dropped and tries again.
+    Missing,
 }
 
 impl AddressSpace {
@@ -100,7 +105,13 @@ impl AddressSpace {
                 let index = first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
                 // A shared mapping must map the object's own page, never
                 // the zero page in its place.
-                let frame = object.frame(index, shared)?;
+                let frame = match object.frame(index, shared) {
+                    Err(Fault::Missing) => {
+                        self.missing = Some((object.clone(), index));
+                        return Err(Fault::Missing);
+                    }
+                    other => other?,
+                };
                 if shared {
                     (frame, may_write)
                 } else if write {

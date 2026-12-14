@@ -80,7 +80,7 @@ pub fn key(mm: &Arc<Mm>, address: u64, private: bool) -> Result<Key, Errno> {
     if private {
         return Ok(private_key);
     }
-    match mm.with(|space| space.shared_frame(VirtAddr::new(address)))? {
+    match mm.with_faults(|space| space.shared_frame(VirtAddr::new(address)))? {
         Some(frame) => Ok(Key::Shared {
             physical: frame.as_u64() + address % crate::mm::PAGE_SIZE as u64,
         }),
@@ -88,6 +88,9 @@ pub fn key(mm: &Arc<Mm>, address: u64, private: bool) -> Result<Key, Errno> {
     }
 }
 
+/// Reads the word under a bucket lock, so it does not read a file page in
+/// from disk: `key` already brought in the page of a shared mapping, and a
+/// private one holds the page its owner wrote.
 fn read_word(mm: &Mm, address: u64) -> Result<u32, Errno> {
     let mut bytes = [0u8; 4];
     mm.with(|space| space.copy_from_user(VirtAddr::new(address), &mut bytes))?;

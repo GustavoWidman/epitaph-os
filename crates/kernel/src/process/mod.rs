@@ -392,6 +392,25 @@ impl Mm {
         f(&mut self.space.lock())
     }
 
+    /// Runs `f` on the address space like [`Mm::with`], and when a fault in
+    /// it found a file page missing from memory, reads the page with the
+    /// lock dropped and runs `f` again. `f` must not block, and must be
+    /// safe to run again from the start. A page that cannot be read leaves
+    /// `f`'s result as it was.
+    pub fn with_faults<R>(&self, mut f: impl FnMut(&mut AddressSpace) -> R) -> R {
+        loop {
+            let (result, missing) = {
+                let mut space = self.space.lock();
+                let result = f(&mut space);
+                (result, space.take_missing())
+            };
+            match missing {
+                Some((object, index)) if object.load(index).is_ok() => continue,
+                _ => return result,
+            }
+        }
+    }
+
     fn activate(&self) {
         tlb::activate(self.root);
     }
