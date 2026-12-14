@@ -50,7 +50,10 @@ fn trailing_slash_demands_a_directory() {
         world.open("/a/b/file/", RDONLY, 0).err(),
         Some(Errno::ENOTDIR)
     );
-    assert_eq!(world.open("/a/new/", CREAT | WRONLY, 0o644).err(), Some(Errno::EISDIR));
+    assert_eq!(
+        world.open("/a/new/", CREAT | WRONLY, 0o644).err(),
+        Some(Errno::EISDIR)
+    );
 }
 
 #[test]
@@ -81,7 +84,9 @@ fn empty_path_needs_at_empty_path() {
 fn relative_names_start_at_dirfd() {
     let world = tree();
     let caller = world.caller();
-    let dir = world.open("/a", RDONLY | OpenFlags::O_DIRECTORY, 0).unwrap();
+    let dir = world
+        .open("/a", RDONLY | OpenFlags::O_DIRECTORY, 0)
+        .unwrap();
     let file = world.open("/a/b/file", RDONLY, 0).unwrap();
     let found = world
         .vfs
@@ -131,7 +136,10 @@ fn names_too_long() {
         world.stat(&format!("/a/{longest}n/file")).err(),
         Some(Errno::ENAMETOOLONG)
     );
-    assert_eq!(world.mkdir(&format!("/{longest}n")).err(), Some(Errno::ENAMETOOLONG));
+    assert_eq!(
+        world.mkdir(&format!("/{longest}n")).err(),
+        Some(Errno::ENAMETOOLONG)
+    );
     let path = |len: usize| format!("{}a/b/file", "/".repeat(len - 8));
     assert_eq!(path(4095).len(), 4095);
     assert!(world.stat(&path(4095)).is_ok());
@@ -164,7 +172,10 @@ fn symlinks_resolve_from_their_directory_or_the_root() {
         )
         .unwrap();
     assert_eq!(path.readlink().unwrap(), b"b/file");
-    assert_eq!(world.lookup("/a").unwrap().readlink().err(), Some(Errno::EINVAL));
+    assert_eq!(
+        world.lookup("/a").unwrap().readlink().err(),
+        Some(Errno::EINVAL)
+    );
 }
 
 #[test]
@@ -183,7 +194,9 @@ fn forty_links_resolve_and_forty_one_do_not() {
     let world = tree();
     world.symlink("/a/b/file", "/l0").unwrap();
     for i in 1..=40 {
-        world.symlink(&format!("l{}", i - 1), &format!("/l{i}")).unwrap();
+        world
+            .symlink(&format!("l{}", i - 1), &format!("/l{i}"))
+            .unwrap();
     }
     // /l39 takes 40 links to reach the file, /l40 takes 41.
     assert_eq!(world.read_file("/l39").unwrap(), b"data");
@@ -248,9 +261,18 @@ fn open_errors() {
     );
     assert_eq!(world.open("/a", WRONLY, 0).err(), Some(Errno::EISDIR));
     assert_eq!(world.open("/a", RDWR, 0).err(), Some(Errno::EISDIR));
-    assert_eq!(world.open("/a", CREAT | RDONLY, 0).err(), Some(Errno::EISDIR));
-    assert_eq!(world.open("/", CREAT | RDONLY, 0).err(), Some(Errno::EISDIR));
-    assert_eq!(world.open("/a/missing", RDONLY, 0).err(), Some(Errno::ENOENT));
+    assert_eq!(
+        world.open("/a", CREAT | RDONLY, 0).err(),
+        Some(Errno::EISDIR)
+    );
+    assert_eq!(
+        world.open("/", CREAT | RDONLY, 0).err(),
+        Some(Errno::EISDIR)
+    );
+    assert_eq!(
+        world.open("/a/missing", RDONLY, 0).err(),
+        Some(Errno::ENOENT)
+    );
     let fd = world.open("/a", RDONLY, 0).unwrap();
     assert_eq!(world.file(fd).read(&mut [0; 4]), Err(Errno::EISDIR));
 }
@@ -301,16 +323,27 @@ fn search_permission_gates_traversal_and_root_bypasses_it() {
     let alice = user(1000);
     let caller = world.as_user(&alice);
     let lookup = |path: &[u8]| world.vfs.lookup(&caller, AT_FDCWD, path, AtFlags::empty());
-    world.lookup("/a").unwrap().chmod(&world.cred, 0o700).unwrap();
+    world
+        .lookup("/a")
+        .unwrap()
+        .chmod(&world.cred, 0o700)
+        .unwrap();
     assert_eq!(lookup(b"/a/b/file").err(), Some(Errno::EACCES));
     assert!(world.stat("/a/b/file").is_ok());
 
-    world.lookup("/a").unwrap().chmod(&world.cred, 0o751).unwrap();
+    world
+        .lookup("/a")
+        .unwrap()
+        .chmod(&world.cred, 0o751)
+        .unwrap();
     assert!(lookup(b"/a/b/file").is_ok());
     let file = world.lookup("/a/b/file").unwrap();
     file.chmod(&world.cred, 0o600).unwrap();
     assert_eq!(
-        world.vfs.open(&caller, AT_FDCWD, b"/a/b/file", RDONLY, 0).err(),
+        world
+            .vfs
+            .open(&caller, AT_FDCWD, b"/a/b/file", RDONLY, 0)
+            .err(),
         Some(Errno::EACCES)
     );
     assert_eq!(
@@ -334,7 +367,9 @@ fn search_permission_gates_traversal_and_root_bypasses_it() {
         .is_ok());
 
     // Root reads anything but executes only what has an execute bit.
-    assert!(file.access(&Cred::root(), Access::READ | Access::WRITE).is_ok());
+    assert!(file
+        .access(&Cred::root(), Access::READ | Access::WRITE)
+        .is_ok());
     assert_eq!(file.access(&Cred::root(), Access::EXEC), Err(Errno::EACCES));
     file.chmod(&world.cred, 0o610).unwrap();
     assert!(file.access(&Cred::root(), Access::EXEC).is_ok());

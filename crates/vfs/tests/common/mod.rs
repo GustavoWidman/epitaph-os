@@ -123,7 +123,8 @@ pub struct World {
 }
 
 pub fn flags(bits: &[OpenFlags]) -> OpenFlags {
-    bits.iter().fold(OpenFlags::empty(), |all, &flag| all | flag)
+    bits.iter()
+        .fold(OpenFlags::empty(), |all, &flag| all | flag)
 }
 
 pub const RDONLY: OpenFlags = OpenFlags::O_RDONLY;
@@ -198,12 +199,8 @@ impl World {
     }
 
     pub fn symlink(&self, target: &str, path: &str) -> Result<()> {
-        self.vfs.symlinkat(
-            &self.caller(),
-            target.as_bytes(),
-            AT_FDCWD,
-            path.as_bytes(),
-        )
+        self.vfs
+            .symlinkat(&self.caller(), target.as_bytes(), AT_FDCWD, path.as_bytes())
     }
 
     pub fn lookup(&self, path: &str) -> Result<Path> {
@@ -269,9 +266,7 @@ impl World {
 
     /// The names a full `getdents64` listing of `path` returns.
     pub fn list(&self, path: &str) -> Vec<String> {
-        let fd = self
-            .open(path, RDONLY | OpenFlags::O_DIRECTORY, 0)
-            .unwrap();
+        let fd = self.open(path, RDONLY | OpenFlags::O_DIRECTORY, 0).unwrap();
         let file = self.file(fd);
         let mut names = Vec::new();
         loop {
