@@ -15,8 +15,11 @@ pub(crate) struct Mount {
     pub(crate) id: u64,
     pub(crate) fs: Arc<dyn FileSystem>,
     pub(crate) root: Arc<Dentry>,
-    /// Where it is attached; `None` for the root mount.
+    /// Where it is attached; `None` for the root mount and detached ones.
     pub(crate) mountpoint: Option<Path>,
+    /// Held by the kernel outside the tree, such as the filesystem behind
+    /// `memfd_create`: its names print from its own root.
+    pub(crate) detached: bool,
 }
 
 /// A location in the tree: a dentry as seen through a mount.
@@ -66,6 +69,16 @@ impl Path {
         self.mount.fs.name()
     }
 
+    /// A location under this directory for `inode`, which no entry of the
+    /// directory names: it prints as `name` and reads as unlinked from the
+    /// start.
+    pub fn unnamed(&self, name: &[u8], inode: Arc<dyn Inode>) -> Path {
+        Path {
+            mount: self.mount.clone(),
+            dentry: Dentry::unnamed(&self.dentry, name, inode),
+        }
+    }
+
     pub(crate) fn is_mount_root(&self) -> bool {
         Arc::ptr_eq(&self.dentry, &self.mount.root)
     }
@@ -88,7 +101,7 @@ impl Path {
                         continue;
                     }
                     None => {
-                        reachable = false;
+                        reachable = at.mount.detached;
                         break;
                     }
                 }

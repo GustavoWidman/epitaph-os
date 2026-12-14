@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::Range;
 
-use abi::Timespec;
+use abi::{Seals, Timespec};
 
 use crate::{Errno, Page, Result};
 
@@ -232,6 +232,26 @@ pub trait Inode: Any + Send + Sync {
     fn with_pages(&self, _range: Range<u64>, _visit: &mut dyn FnMut(u64, &Page)) -> Result<()> {
         Err(Errno::ENODEV)
     }
+
+    /// The seals `F_GET_SEALS` reports, for a file that can carry them.
+    fn seals(&self) -> Result<Seals> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Adds seals: `EPERM` once `F_SEAL_SEAL` is on, and `EBUSY` for
+    /// `F_SEAL_WRITE` while a shared mapping may write the file.
+    fn add_seals(&self, _seals: Seals) -> Result<()> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Counts a new shared mapping that may write the file, or fails with
+    /// `EPERM` if writes are sealed. Each success is paired with one
+    /// [`Inode::unmap_writable`] when the mapping goes away.
+    fn map_writable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn unmap_writable(&self) {}
 
     fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
         Err(Errno::ENOTDIR)

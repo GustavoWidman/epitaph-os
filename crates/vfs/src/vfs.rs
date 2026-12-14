@@ -47,6 +47,7 @@ impl Vfs {
             root: Dentry::root(root.root()),
             fs: root,
             mountpoint: None,
+            detached: false,
         });
         Vfs {
             mounts: RwLock::new(alloc::vec![mount]),
@@ -75,9 +76,26 @@ impl Vfs {
             root: Dentry::root(fs.root()),
             fs,
             mountpoint: Some(at.clone()),
+            detached: false,
         });
         self.mounts.write().push(mount);
         Ok(())
+    }
+
+    /// The root of `fs` mounted nowhere in the tree, for files the kernel
+    /// makes without a name, such as those of `memfd_create`.
+    pub fn detached(&self, fs: Arc<dyn FileSystem>) -> Path {
+        let mount = Arc::new(Mount {
+            id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
+            root: Dentry::root(fs.root()),
+            fs,
+            mountpoint: None,
+            detached: true,
+        });
+        Path {
+            dentry: mount.root.clone(),
+            mount,
+        }
     }
 
     /// The root of every mount, in the order they were made.

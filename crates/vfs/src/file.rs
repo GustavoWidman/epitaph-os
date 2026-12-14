@@ -274,6 +274,16 @@ impl OpenFile {
         OpenFile::new(path, Io::Ops(access, ops), flags)
     }
 
+    /// A description of the regular file at `path`, which the kernel made
+    /// itself rather than through a name, such as a `memfd`.
+    pub fn regular(path: Path, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        if path.file_type() != FileType::Regular {
+            return Err(Errno::EINVAL);
+        }
+        let access = AccessMode::from_flags(flags)?;
+        Ok(Arc::new(OpenFile::open_inode(path, access, flags)))
+    }
+
     /// A description with no name, such as either end of a `pipe`.
     pub fn anonymous(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         let access = AccessMode::from_flags(flags)?;

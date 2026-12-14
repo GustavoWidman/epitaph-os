@@ -16,7 +16,7 @@ use core::any::Any;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::Timespec;
+use abi::{Seals, Timespec};
 use spin::Mutex;
 
 use crate::{
@@ -77,6 +77,32 @@ impl Tmpfs {
     }
 }
 
+impl Tmpfs {
+    /// A regular file that no directory names, for `memfd_create`. With
+    /// `sealable` it takes seals until `F_SEAL_SEAL`; `seals` start on it.
+    pub fn unnamed_file(
+        &self,
+        perm: u32,
+        uid: u32,
+        gid: u32,
+        sealable: bool,
+        seals: Seals,
+    ) -> Arc<dyn Inode> {
+        let mut data = Data::default();
+        if sealable {
+            data.seals = seals;
+        }
+        Node::new(
+            &self.shared,
+            FileType::Regular,
+            Body::Regular(data),
+            perm & 0o7777,
+            uid,
+            gid,
+        )
+    }
+}
+
 impl FileSystem for Tmpfs {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
@@ -118,10 +144,26 @@ enum Body {
     Special,
 }
 
-#[derive(Default)]
 struct Data {
     size: u64,
     pages: BTreeMap<u64, Page>,
+    /// The `F_SEAL_*` seals. A file starts sealed against more seals
+    /// unless it was made by [`Tmpfs::unnamed_file`] to take them.
+    seals: Seals,
+    /// Shared mappings that may write the file, which `F_SEAL_WRITE`
+    /// waits out.
+    writable_maps: usize,
+}
+
+impl Default for Data {
+    fn default() -> Data {
+        Data {
+            size: 0,
+            pages: BTreeMap::new(),
+            seals: Seals::F_SEAL_SEAL,
+            writable_maps: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -365,6 +407,11 @@ impl Inode for Node {
             }
             match &mut state.body {
                 Body::Regular(data) => {
+                    if (size < data.size && data.seals.contains(Seals::F_SEAL_SHRINK))
+                        || (size > data.size && data.seals.contains(Seals::F_SEAL_GROW))
+                    {
+                        return Err(Errno::EPERM);
+                    }
                     if data.size != size {
                         data.truncate(size);
                         state.mtime = now;
@@ -375,6 +422,11 @@ impl Inode for Node {
             }
         }
         if let Some(perm) = attr.perm {
+            let exec_sealed = matches!(&state.body, Body::Regular(data)
+                if data.seals.contains(Seals::F_SEAL_EXEC));
+            if exec_sealed && (perm ^ state.perm) & 0o111 != 0 {
+                return Err(Errno::EPERM);
+            }
             state.perm = perm & 0o7777;
         }
         if let Some(uid) = attr.uid {
@@ -422,6 +474,17 @@ impl Inode for Node {
         if buf.is_empty() {
             return Ok((0, offset));
         }
+        if data
+            .seals
+            .intersects(Seals::F_SEAL_WRITE | Seals::F_SEAL_FUTURE_WRITE)
+        {
+            return Err(Errno::EPERM);
+        }
+        if data.seals.contains(Seals::F_SEAL_GROW)
+            && offset.saturating_add(buf.len() as u64) > data.size
+        {
+            return Err(Errno::EPERM);
+        }
         let end = data.write(offset, buf)?;
         state.mtime = now;
         state.ctime = now;
@@ -461,6 +524,49 @@ impl Inode for Node {
             }
         }
         Ok(())
+    }
+
+    fn seals(&self) -> Result<Seals> {
+        match &self.state.lock().body {
+            Body::Regular(data) => Ok(data.seals),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn add_seals(&self, seals: Seals) -> Result<()> {
+        let mut state = self.state.lock();
+        let Body::Regular(data) = &mut state.body else {
+            return Err(Errno::EINVAL);
+        };
+        if data.seals.contains(Seals::F_SEAL_SEAL) {
+            return Err(Errno::EPERM);
+        }
+        if seals.contains(Seals::F_SEAL_WRITE) && data.writable_maps > 0 {
+            return Err(Errno::EBUSY);
+        }
+        data.seals |= seals;
+        Ok(())
+    }
+
+    fn map_writable(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        let Body::Regular(data) = &mut state.body else {
+            return Err(Errno::ENODEV);
+        };
+        if data
+            .seals
+            .intersects(Seals::F_SEAL_WRITE | Seals::F_SEAL_FUTURE_WRITE)
+        {
+            return Err(Errno::EPERM);
+        }
+        data.writable_maps += 1;
+        Ok(())
+    }
+
+    fn unmap_writable(&self) {
+        if let Body::Regular(data) = &mut self.state.lock().body {
+            data.writable_maps -= 1;
+        }
     }
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
