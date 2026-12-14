@@ -496,6 +496,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tty"
+version = "0.34.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "ucs2"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

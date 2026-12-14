@@ -5,6 +5,7 @@ members = [
   "crates/cpio",
   "crates/kernel",
   "crates/loader",
+  "crates/tty",
   "crates/vfs",
   "crates/xtask",
 ]
