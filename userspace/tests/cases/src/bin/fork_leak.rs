@@ -5,6 +5,12 @@
 //! 32 KiB kernel stack per round 7.8 MiB. Free memory on Linux moves by a
 //! few hundred KiB either way over the same rounds. The rounds fit the
 //! runner's 10 s limit on an unoptimized kernel under emulation.
+//!
+//! The test and the programs it starts stay on CPU 0, so the pages they free
+//! pass through the caches of one CPU, which the warm-up fills. Spread over
+//! four CPUs, free memory on Linux falls by 2.5-3 MiB, held in the caches
+//! of CPUs the warm-up did not reach. A kernel that cannot pin runs the
+//! rounds where it likes.
 
 use std::process::Command;
 
@@ -37,6 +43,7 @@ const _: () = assert!(size_of::<SysInfo>() == 112);
 
 extern "C" {
     fn sysinfo(info: *mut SysInfo) -> i32;
+    fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
 }
 
 fn free_kib() -> i64 {
@@ -63,6 +70,8 @@ fn rounds(count: usize) {
 }
 
 fn main() {
+    // SAFETY: the mask is one valid word. Children inherit it.
+    unsafe { sched_setaffinity(0, size_of::<u64>(), &1) };
     rounds(WARM_UP);
     let before = free_kib();
     rounds(ROUNDS);
