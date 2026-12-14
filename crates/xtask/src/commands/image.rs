@@ -4,6 +4,7 @@ use super::build::{build, build_kernel, build_loader};
 use crate::image::{
     copy_into_image, create_esp_layout, create_fat_image, systemd_boot_path, write_loader_configs,
 };
+use crate::initramfs::build_initramfs;
 use crate::platform::Target;
 use crate::utils::build_dir;
 
@@ -22,6 +23,7 @@ pub(crate) fn image_with_features(
         build_kernel(target, features)?;
     }
     build_loader(target)?;
+    let initramfs = build_initramfs(target)?;
 
     let build_dir = build_dir(target);
     fs::create_dir_all(&build_dir)
@@ -45,6 +47,11 @@ pub(crate) fn image_with_features(
         &image_path,
         &target.kernel_output_path(),
         &format!("::/EFI/epitaph/{}", target.kernel_binary_name()),
+    )?;
+    copy_into_image(
+        &image_path,
+        &initramfs,
+        &format!("::/EFI/epitaph/{}", target.initramfs_binary_name()),
     )?;
 
     let generated_loader_conf = build_dir.join("loader.conf");
