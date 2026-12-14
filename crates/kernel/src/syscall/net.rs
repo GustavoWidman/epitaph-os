@@ -1,6 +1,7 @@
-//! The socket calls. Only `AF_UNIX` exists; other families fail with
-//! `EAFNOSUPPORT`. These handlers move addresses, messages and control
-//! data between user memory and the canonical types of `unix`.
+//! The socket calls. `AF_INET` and `AF_INET6` sockets go to `inet`;
+//! `AF_UNIX` is here, and other families fail with `EAFNOSUPPORT`. These
+//! handlers move addresses, messages and control data between user memory
+//! and the canonical types of `unix`.
 
 use alloc::{sync::Arc, vec, vec::Vec};
 
@@ -9,7 +10,7 @@ use abi::{
 };
 use vfs::{Access, Dev, OpenFile};
 
-use super::{event::install, fs::iovecs, with_caller, Result};
+use super::{event::install, fs::iovecs, inet, with_caller, Result};
 use crate::{
     fs::vfs,
     process::current,
@@ -61,12 +62,18 @@ fn check_family(domain: u32, protocol: u32) -> Result<()> {
 }
 
 pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
+    if inet::is_inet(domain) {
+        return inet::socket(domain, raw_type, protocol);
+    }
     check_family(domain, protocol)?;
     let (kind, nonblocking, cloexec) = kind_and_flags(raw_type)?;
     install(Socket::new(kind), nonblocking, cloexec)
 }
 
 pub fn socketpair(domain: u32, raw_type: u32, protocol: u32, fds: u64) -> Result {
+    if inet::is_inet(domain) {
+        return Err(Errno::EOPNOTSUPP);
+    }
     check_family(domain, protocol)?;
     let (kind, nonblocking, cloexec) = kind_and_flags(raw_type)?;
     let (a, b) = Socket::pair(kind);
@@ -142,6 +149,9 @@ fn find(address: &Address) -> Result<Arc<Socket>> {
 }
 
 pub fn bind(fd: i32, address: u64, length: u32) -> Result {
+    if let Some((_, socket)) = inet::socket_of(fd) {
+        return inet::bind(socket, address, length);
+    }
     let (_, socket) = socket_of(fd)?;
     let name = read_address(address, length)?;
     socket.bind(name, |path| {
@@ -155,6 +165,9 @@ pub fn bind(fd: i32, address: u64, length: u32) -> Result {
 }
 
 pub fn listen(fd: i32, backlog: i32) -> Result {
+    if let Some((_, socket)) = inet::socket_of(fd) {
+        return inet::listen(socket, backlog);
+    }
     let (_, socket) = socket_of(fd)?;
     let backlog = usize::try_from(backlog).map_or(MAX_BACKLOG, |b| b.min(MAX_BACKLOG));
     socket.listen(backlog)?;
@@ -162,6 +175,9 @@ pub fn listen(fd: i32, backlog: i32) -> Result {
 }
 
 pub fn connect(fd: i32, address: u64, length: u32) -> Result {
+    if let Some((file, socket)) = inet::socket_of(fd) {
+        return inet::connect(&file, socket, address, length);
+    }
     let (file, socket) = socket_of(fd)?;
     let name = read_address(address, length)?;
     let target = find(&name)?;
@@ -170,6 +186,9 @@ pub fn connect(fd: i32, address: u64, length: u32) -> Result {
 }
 
 pub fn accept4(fd: i32, address: u64, length: u64, flags: u32) -> Result {
+    if let Some((file, socket)) = inet::socket_of(fd) {
+        return inet::accept4(&file, socket, address, length, flags);
+    }
     if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -189,18 +208,27 @@ pub fn accept4(fd: i32, address: u64, length: u64, flags: u32) -> Result {
 }
 
 pub fn getsockname(fd: i32, address: u64, length: u64) -> Result {
+    if let Some((_, socket)) = inet::socket_of(fd) {
+        return inet::getsockname(socket, address, length);
+    }
     let (_, socket) = socket_of(fd)?;
     write_address(address, length, &socket.address())?;
     Ok(0)
 }
 
 pub fn getpeername(fd: i32, address: u64, length: u64) -> Result {
+    if let Some((_, socket)) = inet::socket_of(fd) {
+        return inet::getpeername(socket, address, length);
+    }
     let (_, socket) = socket_of(fd)?;
     write_address(address, length, &socket.peer_address()?)?;
     Ok(0)
 }
 
 pub fn shutdown(fd: i32, how: u32) -> Result {
+    if let Some((_, socket)) = inet::socket_of(fd) {
+        return inet::shutdown(socket, how);
+    }
     let (_, socket) = socket_of(fd)?;
     socket.shutdown(how)?;
     Ok(0)
@@ -220,6 +248,9 @@ fn write_option(value: u64, length: u64, bytes: &[u8]) -> Result {
 }
 
 pub fn getsockopt(fd: i32, level: u32, name: u32, value: u64, length: u64) -> Result {
+    if let Some((_, socket)) = inet::socket_of(fd) {
+        return inet::getsockopt(socket, level, name, value, length);
+    }
     let (_, socket) = socket_of(fd)?;
     if level != SocketOption::SOL_SOCKET.0 {
         return Err(Errno::EOPNOTSUPP);
@@ -258,6 +289,9 @@ pub fn getsockopt(fd: i32, level: u32, name: u32, value: u64, length: u64) -> Re
 }
 
 pub fn setsockopt(fd: i32, level: u32, name: u32, value: u64, length: u32) -> Result {
+    if let Some((_, socket)) = inet::socket_of(fd) {
+        return inet::setsockopt(socket, level, name, value, length);
+    }
     let (_, socket) = socket_of(fd)?;
     if level != SocketOption::SOL_SOCKET.0 {
         return Err(Errno::EOPNOTSUPP);
@@ -332,6 +366,17 @@ pub fn sendto(
     address: u64,
     address_length: u32,
 ) -> Result {
+    if let Some((file, socket)) = inet::socket_of(fd) {
+        return inet::sendto(
+            &file,
+            socket,
+            buf,
+            length,
+            raw_flags,
+            address,
+            address_length,
+        );
+    }
     let (file, socket) = socket_of(fd)?;
     let to = match address {
         0 => None,
@@ -357,6 +402,17 @@ pub fn recvfrom(
     address: u64,
     address_length: u64,
 ) -> Result {
+    if let Some((file, socket)) = inet::socket_of(fd) {
+        return inet::recvfrom(
+            &file,
+            socket,
+            buf,
+            length,
+            raw_flags,
+            address,
+            address_length,
+        );
+    }
     let (file, socket) = socket_of(fd)?;
     let mut data = vec![0u8; (length as usize).min(CHUNK)];
     let received = socket.recv(&mut data, flags(raw_flags)?, file.nonblocking())?;
@@ -474,12 +530,18 @@ fn send_message(file: &OpenFile, socket: &Socket, header: &Msghdr, raw_flags: u3
 }
 
 pub fn sendmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
+    if let Some((file, socket)) = inet::socket_of(fd) {
+        return inet::sendmsg(&file, socket, message, raw_flags);
+    }
     let (file, socket) = socket_of(fd)?;
     let header: Msghdr = uaccess::read(message)?;
     send_message(&file, &socket, &header, raw_flags)
 }
 
 pub fn sendmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32) -> Result {
+    if let Some((file, socket)) = inet::socket_of(fd) {
+        return inet::sendmmsg(&file, socket, messages, count, raw_flags);
+    }
     let (file, socket) = socket_of(fd)?;
     let mut sent = 0;
     for index in 0..count.min(MAX_MESSAGES) {
@@ -619,6 +681,9 @@ fn address_bytes(name: &Address, out: &mut [u8; SOCKADDR_UN]) -> usize {
 }
 
 pub fn recvmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
+    if let Some((file, socket)) = inet::socket_of(fd) {
+        return inet::recvmsg(&file, socket, message, raw_flags);
+    }
     let (file, socket) = socket_of(fd)?;
     let mut header: Msghdr = uaccess::read(message)?;
     let length = receive_message(&file, &socket, &mut header, raw_flags, flags(raw_flags)?)?;
@@ -629,6 +694,9 @@ pub fn recvmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
 /// `recvmmsg`. With `MSG_WAITFORONE`, only the first message is waited
 /// for. The timeout is checked between messages, as on Linux.
 pub fn recvmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32, timeout: u64) -> Result {
+    if let Some((file, socket)) = inet::socket_of(fd) {
+        return inet::recvmmsg(&file, socket, messages, count, raw_flags, timeout);
+    }
     let (file, socket) = socket_of(fd)?;
     let deadline = match timeout {
         0 => None,
