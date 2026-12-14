@@ -210,20 +210,22 @@ pub trait Inode: Any + Send + Sync {
     /// hands them to `sink` a piece at a time, in order. A file that keeps
     /// its bytes in pages it can hand out without a lock hands them
     /// straight from there, so `sink` may copy them to user memory and
-    /// fault. Returns the bytes `sink` took; when `sink` fails after some,
-    /// those, and its error when it took none.
+    /// fault. `sink` returns how many of a piece's bytes it took, and
+    /// taking fewer than all ends the read. Returns the bytes `sink` took;
+    /// when `sink` fails after some, those, and its error when it took
+    /// none.
     fn read_to(
         &self,
         offset: u64,
         len: usize,
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
         let mut buf = alloc::vec![0u8; len];
         let read = self.read_at(offset, &mut buf)?;
-        if read > 0 {
-            sink(&buf[..read])?;
+        if read == 0 {
+            return Ok(0);
         }
-        Ok(read)
+        sink(&buf[..read])
     }
 
     /// Writes a regular file and returns the bytes written and the offset

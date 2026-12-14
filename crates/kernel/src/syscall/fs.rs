@@ -21,12 +21,16 @@ fn file(fd: i32) -> Result<Arc<OpenFile>> {
 }
 
 /// A sink for [`OpenFile::read_to`] that copies each piece to the user
-/// buffer at `buf`, one after the other.
-fn to_user(mut buf: u64) -> impl FnMut(&[u8]) -> vfs::Result<()> {
+/// buffer at `buf`, one after the other, up to the first byte it cannot
+/// write, as Linux does.
+fn to_user(mut buf: u64) -> impl FnMut(&[u8]) -> vfs::Result<usize> {
     move |bytes| {
-        uaccess::copy_to_user(buf, bytes)?;
-        buf += bytes.len() as u64;
-        Ok(())
+        let copied = uaccess::copy_to_user_partial(buf, bytes);
+        if copied == 0 && !bytes.is_empty() {
+            return Err(Errno::EFAULT);
+        }
+        buf += copied as u64;
+        Ok(copied)
     }
 }
 
@@ -37,19 +41,21 @@ pub fn read(fd: i32, buf: u64, count: u64) -> Result {
 }
 
 /// Writes the whole buffer unless the file takes less, one chunk at a
-/// time. An error after some bytes went out reports those bytes.
+/// time. An error after some bytes went out reports those bytes. A write
+/// to `/dev/null` takes every byte without reading one, as on Linux.
 fn write_all(
     file: &OpenFile,
     buf: u64,
     count: u64,
     write: impl Fn(&OpenFile, &[u8]) -> Result<usize>,
 ) -> Result {
+    if discards(file) {
+        return Ok(count);
+    }
     let mut done = 0u64;
-    let mut data = vec![0u8; (count as usize).min(IO_CHUNK)];
     while done < count {
-        let chunk = &mut data[..((count - done) as usize).min(IO_CHUNK)];
-        uaccess::copy_from_user(buf + done, chunk)?;
-        match write(file, chunk) {
+        let chunk = uaccess::read_vec(buf + done, ((count - done) as usize).min(IO_CHUNK))?;
+        match write(file, &chunk) {
             Ok(written) => {
                 done += written as u64;
                 if written < chunk.len() {
@@ -121,10 +127,16 @@ pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
 }
 
 pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
-    let count = count.min(IO_CHUNK as u64);
-    let mut data = vec![0u8; count as usize];
-    uaccess::copy_from_user(buf, &mut data)?;
-    Ok(file(fd)?.pwrite(&data, offset)? as u64)
+    let file = file(fd)?;
+    let data = uaccess::read_vec(buf, count.min(IO_CHUNK as u64) as usize)?;
+    Ok(file.pwrite(&data, offset)? as u64)
+}
+
+/// Whether `file` is `/dev/null` open for writing, which takes any write
+/// whole and never looks at its bytes.
+fn discards(file: &OpenFile) -> bool {
+    file.access().is_some_and(|access| access.writable())
+        && file.ops_as::<crate::dev::mem::Null>().is_some()
 }
 
 pub fn openat(personality: Personality, dirfd: i32, path: u64, flags: u32, mode: u32) -> Result {

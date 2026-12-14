@@ -443,7 +443,11 @@ impl OpenFile {
     /// Reads like [`OpenFile::read`], up to `len` bytes, handing them to
     /// `sink` as [`Inode::read_to`] does: a regular file hands them from
     /// its pages with no lock held.
-    pub fn read_to(&self, len: usize, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<usize> {
+    pub fn read_to(
+        &self,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
         match &self.io {
             Io::Inode(access) if access.readable() => {
                 let inode = self.data_inode()?;
@@ -455,10 +459,10 @@ impl OpenFile {
             _ => {
                 let mut buf = alloc::vec![0u8; len];
                 let read = self.read(&mut buf)?;
-                if read > 0 {
-                    sink(&buf[..read])?;
+                if read == 0 {
+                    return Ok(0);
                 }
-                Ok(read)
+                sink(&buf[..read])
             }
         }
     }
@@ -468,7 +472,7 @@ impl OpenFile {
         &self,
         len: usize,
         offset: i64,
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
         if let Io::Inode(_) = &self.io {
             let inode = self.positional(offset, |access| access.readable())?;
@@ -476,10 +480,10 @@ impl OpenFile {
         }
         let mut buf = alloc::vec![0u8; len];
         let read = self.pread(&mut buf, offset)?;
-        if read > 0 {
-            sink(&buf[..read])?;
+        if read == 0 {
+            return Ok(0);
         }
-        Ok(read)
+        sink(&buf[..read])
     }
 
     pub fn write(&self, buf: &[u8]) -> Result<usize> {
