@@ -1,0 +1,1233 @@
+//! The socket calls of `AF_INET` and `AF_INET6`. These handlers move
+//! `sockaddr_in` and `sockaddr_in6`, messages and options between user
+//! memory and the sockets of `inet`.
+
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+
+use abi::{socket::*, Errno, Iovec, Mmsghdr, Msghdr, SocketOption, Timeval};
+use net::{tcp::Info, Bytes};
+use vfs::OpenFile;
+
+use super::{event::install, fs::iovecs, Result};
+use crate::{
+    inet::{
+        self,
+        icmp::RawSocket,
+        tcp::{self, Data, TcpSocket},
+        udp::{self, UdpSocket},
+        Common, Family, Socket,
+    },
+    process::current,
+    uaccess,
+};
+
+const SOCKADDR_IN: usize = 16;
+const SOCKADDR_IN6: usize = 28;
+/// The shortest `sockaddr_in6` Linux takes, RFC 2133's without a scope.
+const SOCKADDR_IN6_SHORT: usize = 24;
+/// `sizeof(struct sockaddr_storage)`.
+const SOCKADDR_STORAGE: u32 = 128;
+/// The most bytes a call gathers from user memory at a time.
+const CHUNK: usize = 1 << 20;
+/// `UIO_MAXIOV`, also the most messages `sendmmsg` and `recvmmsg` take.
+const MAX_MESSAGES: u32 = 1024;
+/// Ports below this one take root, as Linux's
+/// `ip_unprivileged_port_start` has it.
+const PRIVILEGED_PORTS: u16 = 1024;
+
+const IPPROTO_IP: u32 = 0;
+const IPPROTO_ICMP: u32 = 1;
+const IPPROTO_TCP: u32 = 6;
+const IPPROTO_UDP: u32 = 17;
+const IPPROTO_IPV6: u32 = 41;
+const IPPROTO_ICMPV6: u32 = 58;
+const SOL_RAW: u32 = 255;
+
+const MSG_ERRQUEUE: u32 = 0x2000;
+const MSG_MORE: u32 = 0x8000;
+
+/// `SO_RCVTIMEO` and `SO_SNDTIMEO` with the `timeval` of 64-bit
+/// programs; `SO_PRIORITY`, `SO_BINDTODEVICE` and `SO_TIMESTAMP` are
+/// accepted.
+const SO_PRIORITY: u32 = 12;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+const SO_BINDTODEVICE: u32 = 25;
+const SO_TIMESTAMP: u32 = 29;
+
+const TCP_NODELAY: u32 = 1;
+const TCP_MAXSEG: u32 = 2;
+const TCP_CORK: u32 = 3;
+const TCP_KEEPIDLE: u32 = 4;
+const TCP_KEEPINTVL: u32 = 5;
+const TCP_KEEPCNT: u32 = 6;
+const TCP_SYNCNT: u32 = 7;
+const TCP_LINGER2: u32 = 8;
+const TCP_DEFER_ACCEPT: u32 = 9;
+const TCP_WINDOW_CLAMP: u32 = 10;
+const TCP_INFO: u32 = 11;
+const TCP_QUICKACK: u32 = 12;
+const TCP_CONGESTION: u32 = 13;
+const TCP_USER_TIMEOUT: u32 = 18;
+const TCP_FASTOPEN: u32 = 23;
+const TCP_NOTSENT_LOWAT: u32 = 25;
+
+const IP_TOS: u32 = 1;
+const IP_TTL: u32 = 2;
+const IP_HDRINCL: u32 = 3;
+const IP_PKTINFO: u32 = 8;
+const IP_MTU_DISCOVER: u32 = 10;
+const IP_RECVERR: u32 = 11;
+const IP_RECVTTL: u32 = 12;
+const IP_RECVTOS: u32 = 13;
+const IP_MTU: u32 = 14;
+const IP_FREEBIND: u32 = 15;
+const IP_BIND_ADDRESS_NO_PORT: u32 = 24;
+const IP_MULTICAST_IF: u32 = 32;
+const IP_MULTICAST_TTL: u32 = 33;
+const IP_MULTICAST_LOOP: u32 = 34;
+const IP_ADD_MEMBERSHIP: u32 = 35;
+const IP_DROP_MEMBERSHIP: u32 = 36;
+
+const IPV6_UNICAST_HOPS: u32 = 16;
+const IPV6_MULTICAST_IF: u32 = 17;
+const IPV6_MULTICAST_HOPS: u32 = 18;
+const IPV6_MULTICAST_LOOP: u32 = 19;
+const IPV6_JOIN_GROUP: u32 = 20;
+const IPV6_LEAVE_GROUP: u32 = 21;
+const IPV6_MTU_DISCOVER: u32 = 23;
+const IPV6_MTU: u32 = 24;
+const IPV6_RECVERR: u32 = 25;
+const IPV6_V6ONLY: u32 = 26;
+const IPV6_RECVPKTINFO: u32 = 49;
+const IPV6_RECVHOPLIMIT: u32 = 51;
+const IPV6_RECVTCLASS: u32 = 66;
+const IPV6_TCLASS: u32 = 67;
+
+/// `ICMP_FILTER` at `SOL_RAW` and `ICMP6_FILTER` at `IPPROTO_ICMPV6`.
+const ICMP_FILTER: u32 = 1;
+
+/// Linux's `rmem_max` and `wmem_max`: the most `SO_RCVBUF` and
+/// `SO_SNDBUF` give without the `FORCE` variants.
+const BUFFER_MAX: usize = 212_992;
+
+/// `sizeof(struct tcp_info)`.
+const TCP_INFO_SIZE: usize = 248;
+
+fn euid() -> u32 {
+    current().process().cred().euid
+}
+
+pub fn is_inet(domain: u32) -> bool {
+    domain == AF_INET || domain == AF_INET6
+}
+
+pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
+    if raw_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let family = if domain == AF_INET {
+        Family::V4
+    } else {
+        Family::V6
+    };
+    let icmp = match family {
+        Family::V4 => IPPROTO_ICMP,
+        Family::V6 => IPPROTO_ICMPV6,
+    };
+    let uid = euid();
+    let ops: Arc<dyn vfs::FileOps> = match raw_type & SOCK_TYPE_MASK {
+        SOCK_STREAM => match protocol {
+            0 | IPPROTO_TCP => TcpSocket::new(family, uid),
+            _ => return Err(Errno::EPROTONOSUPPORT),
+        },
+        SOCK_DGRAM => match protocol {
+            0 | IPPROTO_UDP => UdpSocket::new(family, uid),
+            // Ping sockets, which `ping_group_range` lets no group open
+            // by default.
+            protocol if protocol == icmp => return Err(Errno::EACCES),
+            _ => return Err(Errno::EPROTONOSUPPORT),
+        },
+        SOCK_RAW => {
+            if uid != 0 {
+                return Err(Errno::EPERM);
+            }
+            if protocol != icmp {
+                return Err(Errno::EPROTONOSUPPORT);
+            }
+            RawSocket::new(family, uid)
+        }
+        _ => return Err(Errno::ESOCKTNOSUPPORT),
+    };
+    install(
+        ops,
+        raw_type & SOCK_NONBLOCK != 0,
+        raw_type & SOCK_CLOEXEC != 0,
+    )
+}
+
+/// The internet socket behind `fd`, if it is one.
+pub fn socket_of(fd: i32) -> Option<(Arc<OpenFile>, Socket)> {
+    let file = current().thread().files().get(fd).ok()?;
+    let socket = Socket::of(&file)?;
+    Some((file, socket))
+}
+
+/// What an address argument names.
+enum Target {
+    Address(SocketAddr),
+    /// `AF_UNSPEC`, which dissolves a datagram socket's association.
+    Unspecified,
+}
+
+/// A `sockaddr_in` or `sockaddr_in6` from user memory, for a socket of
+/// `family`. An IPv4-mapped address comes back as the IPv4 one.
+fn read_address(family: Family, address: u64, length: u32, datagram: bool) -> Result<Target> {
+    if length > SOCKADDR_STORAGE {
+        return Err(Errno::EINVAL);
+    }
+    let length = length as usize;
+    if length < 2 {
+        return Err(Errno::EINVAL);
+    }
+    let mut bytes = [0u8; SOCKADDR_IN6];
+    let take = length.min(SOCKADDR_IN6);
+    uaccess::copy_from_user(address, &mut bytes[..take])?;
+    let raw_family = u32::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
+    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    if raw_family == AF_UNSPEC {
+        return Ok(Target::Unspecified);
+    }
+    let v4 = |bytes: &[u8; SOCKADDR_IN6]| -> Result<SocketAddr> {
+        if length < SOCKADDR_IN {
+            return Err(Errno::EINVAL);
+        }
+        let ip = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+        Ok(SocketAddr::new(IpAddr::V4(ip), port))
+    };
+    match (family, raw_family) {
+        (Family::V4, AF_INET) => Ok(Target::Address(v4(&bytes)?)),
+        // An IPv6 datagram socket takes IPv4 peers too, as on Linux.
+        (Family::V6, AF_INET) if datagram => Ok(Target::Address(v4(&bytes)?)),
+        (Family::V6, AF_INET6) => {
+            if length < SOCKADDR_IN6_SHORT {
+                return Err(Errno::EINVAL);
+            }
+            let octets: [u8; 16] = bytes[8..24].try_into().expect("16 bytes");
+            let ip = net::ip::unmap(IpAddr::V6(Ipv6Addr::from(octets)));
+            Ok(Target::Address(SocketAddr::new(ip, port)))
+        }
+        _ => Err(Errno::EAFNOSUPPORT),
+    }
+}
+
+/// Encodes `address` as the socket's family names addresses: an IPv6
+/// socket shows an IPv4 address mapped.
+fn encode(family: Family, address: SocketAddr) -> ([u8; SOCKADDR_IN6], usize) {
+    let mut bytes = [0u8; SOCKADDR_IN6];
+    bytes[2..4].copy_from_slice(&address.port().to_be_bytes());
+    match (family, address.ip()) {
+        (Family::V4, IpAddr::V4(v4)) => {
+            bytes[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+            bytes[4..8].copy_from_slice(&v4.octets());
+            (bytes, SOCKADDR_IN)
+        }
+        (_, ip) => {
+            bytes[..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
+            bytes[8..24].copy_from_slice(&net::ip::map(ip).octets());
+            (bytes, SOCKADDR_IN6)
+        }
+    }
+}
+
+/// Writes `address` to `buffer`, cut to the length at `length`, and the
+/// whole length back to `length`. Nothing for a null `buffer`.
+fn write_address(family: Family, buffer: u64, length: u64, address: SocketAddr) -> Result<()> {
+    if buffer == 0 {
+        return Ok(());
+    }
+    let room: i32 = uaccess::read(length)?;
+    if room < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let (bytes, whole) = encode(family, address);
+    uaccess::copy_to_user(buffer, &bytes[..whole.min(room as usize)])?;
+    uaccess::write(length, &(whole as u32))
+}
+
+/// Checks an address to bind: one of `lo`'s or the wildcard, and a port
+/// below 1024 only for root.
+fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
+    if let (Socket::Tcp(_) | Socket::Udp(_), IpAddr::V4(_)) = (socket, address.ip()) {
+        if socket.family() == Family::V6 && v6only(socket) {
+            return Err(Errno::EINVAL);
+        }
+    }
+    if !inet::bindable(address.ip()) {
+        return Err(Errno::EADDRNOTAVAIL);
+    }
+    if address.port() != 0 && address.port() < PRIVILEGED_PORTS && euid() != 0 {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
+}
+
+fn common(socket: &Socket) -> Common {
+    match socket {
+        Socket::Tcp(socket) => socket.options().common,
+        Socket::Udp(socket) => socket.options(),
+        Socket::Raw(socket) => socket.options(),
+    }
+}
+
+fn set_common(socket: &Socket, change: impl FnOnce(&mut Common)) {
+    match socket {
+        Socket::Tcp(socket) => socket.set_options(|options| change(&mut options.common)),
+        Socket::Udp(socket) => socket.set_options(change),
+        Socket::Raw(socket) => socket.set_options(change),
+    }
+}
+
+fn v6only(socket: &Socket) -> bool {
+    common(socket).v6only
+}
+
+fn local_address(socket: &Socket) -> SocketAddr {
+    match socket {
+        Socket::Tcp(socket) => socket.local_address(),
+        Socket::Udp(socket) => socket.local_address(),
+        Socket::Raw(socket) => socket.local_address(),
+    }
+}
+
+pub fn bind(socket: Socket, address: u64, length: u32) -> Result {
+    let family = socket.family();
+    let address = match read_address(family, address, length, false)? {
+        Target::Address(address) => address,
+        // Linux takes `AF_UNSPEC` for the IPv4 wildcard, for old programs.
+        Target::Unspecified if family == Family::V4 => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        }
+        Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
+    };
+    check_bind(&socket, address)?;
+    match socket {
+        Socket::Tcp(socket) => socket.bind(address)?,
+        Socket::Udp(socket) => socket.bind(address)?,
+        Socket::Raw(socket) => socket.bind(address)?,
+    }
+    Ok(0)
+}
+
+pub fn listen(socket: Socket, backlog: i32) -> Result {
+    let Socket::Tcp(socket) = socket else {
+        return Err(Errno::EOPNOTSUPP);
+    };
+    let backlog = usize::try_from(backlog).map_or(tcp::MAX_BACKLOG, |b| b.min(tcp::MAX_BACKLOG));
+    socket.listen(backlog)?;
+    Ok(0)
+}
+
+/// The peer a socket may reach: an address of `lo`, the wildcard meaning
+/// this machine.
+fn reachable(socket: &Socket, address: SocketAddr) -> Result<SocketAddr> {
+    if socket.family() == Family::V6 && address.is_ipv4() && v6only(socket) {
+        return Err(Errno::ENETUNREACH);
+    }
+    let address = inet::destination(address);
+    if !inet::is_local(address.ip()) {
+        return Err(Errno::ENETUNREACH);
+    }
+    Ok(address)
+}
+
+pub fn connect(file: &OpenFile, socket: Socket, address: u64, length: u32) -> Result {
+    let datagram = !matches!(socket, Socket::Tcp(_));
+    let target = read_address(socket.family(), address, length, datagram)?;
+    let address = match target {
+        Target::Address(address) => Some(reachable(&socket, address)?),
+        Target::Unspecified => None,
+    };
+    match (socket, address) {
+        (Socket::Tcp(socket), Some(address)) => socket.connect(address, file.nonblocking())?,
+        // A stream socket that is not connected stays so.
+        (Socket::Tcp(_), None) => {}
+        (Socket::Udp(socket), address) => socket.connect(address)?,
+        (Socket::Raw(socket), address) => socket.connect(address)?,
+    }
+    Ok(0)
+}
+
+pub fn accept4(file: &OpenFile, socket: Socket, address: u64, length: u64, flags: u32) -> Result {
+    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let Socket::Tcp(socket) = socket else {
+        return Err(Errno::EOPNOTSUPP);
+    };
+    let child = socket.accept(file.nonblocking())?;
+    let peer = child
+        .peer_address()
+        .unwrap_or_else(|_| SocketAddr::new(socket.family.any(), 0));
+    let family = socket.family;
+    let fd = install(child, flags & SOCK_NONBLOCK != 0, flags & SOCK_CLOEXEC != 0)?;
+    if let Err(err) = write_address(family, address, length, peer) {
+        let _ = current().thread().files().close(fd as i32);
+        return Err(err);
+    }
+    Ok(fd)
+}
+
+pub fn getsockname(socket: Socket, address: u64, length: u64) -> Result {
+    write_address(socket.family(), address, length, local_address(&socket))?;
+    Ok(0)
+}
+
+pub fn getpeername(socket: Socket, address: u64, length: u64) -> Result {
+    let peer = match &socket {
+        Socket::Tcp(socket) => socket.peer_address()?,
+        Socket::Udp(socket) => socket.peer_address()?,
+        Socket::Raw(socket) => socket.peer_address()?,
+    };
+    write_address(socket.family(), address, length, peer)?;
+    Ok(0)
+}
+
+pub fn shutdown(socket: Socket, how: u32) -> Result {
+    match socket {
+        Socket::Tcp(socket) => socket.shutdown(how)?,
+        Socket::Udp(socket) => socket.shutdown(how)?,
+        Socket::Raw(_) => return Err(Errno::ENOTCONN),
+    }
+    Ok(0)
+}
+
+/// Writes an option value cut to the length at `length`, and the length
+/// written back.
+fn write_option(value: u64, length: u64, bytes: &[u8]) -> Result {
+    let room: i32 = uaccess::read(length)?;
+    if room < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let copied = bytes.len().min(room as usize);
+    uaccess::copy_to_user(value, &bytes[..copied])?;
+    uaccess::write(length, &(copied as u32))?;
+    Ok(0)
+}
+
+fn int(value: i64) -> Vec<u8> {
+    (value as i32).to_ne_bytes().to_vec()
+}
+
+fn timeval(timeout: Option<Duration>) -> Vec<u8> {
+    let timeout = timeout.unwrap_or_default();
+    let value = Timeval {
+        tv_sec: timeout.as_secs() as i64,
+        tv_usec: i64::from(timeout.subsec_micros()),
+    };
+    abi::Pod::as_bytes(&value).to_vec()
+}
+
+fn kind(socket: &Socket) -> u32 {
+    match socket {
+        Socket::Tcp(_) => SOCK_STREAM,
+        Socket::Udp(_) => SOCK_DGRAM,
+        Socket::Raw(_) => SOCK_RAW,
+    }
+}
+
+fn protocol(socket: &Socket) -> u32 {
+    match socket {
+        Socket::Tcp(_) => IPPROTO_TCP,
+        Socket::Udp(_) => IPPROTO_UDP,
+        Socket::Raw(raw) => u32::from(raw.protocol()),
+    }
+}
+
+fn buffers(socket: &Socket) -> (usize, usize) {
+    let options = common(socket);
+    let (send, receive) = match socket {
+        Socket::Tcp(_) => (
+            net::tcp::DEFAULT_SEND_BUFFER,
+            net::tcp::DEFAULT_RECEIVE_BUFFER,
+        ),
+        _ => (udp::DEFAULT_BUFFER, udp::DEFAULT_BUFFER),
+    };
+    (
+        options.send_buffer.unwrap_or(send),
+        options.receive_buffer.unwrap_or(receive),
+    )
+}
+
+pub fn getsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u64) -> Result {
+    let options = common(&socket);
+    let bytes = match (level, &socket) {
+        (level, _) if level == SocketOption::SOL_SOCKET.0 => match name {
+            SO_RCVTIMEO => timeval(options.receive_timeout),
+            SO_SNDTIMEO => timeval(options.send_timeout),
+            SO_PRIORITY | SO_TIMESTAMP => int(0),
+            SO_BINDTODEVICE => Vec::new(),
+            name => match SocketOption(name) {
+                SocketOption::SO_TYPE => int(kind(&socket).into()),
+                SocketOption::SO_DOMAIN => int(socket.family().raw().into()),
+                SocketOption::SO_PROTOCOL => int(protocol(&socket).into()),
+                SocketOption::SO_ERROR => {
+                    let error = match &socket {
+                        Socket::Tcp(socket) => socket.take_error(),
+                        Socket::Udp(socket) => socket.take_error(),
+                        Socket::Raw(socket) => socket.take_error(),
+                    };
+                    int(error.map_or(0, |error| error as i64))
+                }
+                SocketOption::SO_SNDBUF => int(buffers(&socket).0 as i64),
+                SocketOption::SO_RCVBUF => int(buffers(&socket).1 as i64),
+                SocketOption::SO_REUSEADDR => int(options.reuseaddr.into()),
+                SocketOption::SO_REUSEPORT => int(options.reuseport.into()),
+                SocketOption::SO_KEEPALIVE => int(options.keepalive.into()),
+                SocketOption::SO_BROADCAST => int(options.broadcast.into()),
+                SocketOption::SO_ACCEPTCONN => int(match &socket {
+                    Socket::Tcp(socket) => socket.listening().into(),
+                    _ => 0,
+                }),
+                SocketOption::SO_DONTROUTE | SocketOption::SO_OOBINLINE => int(0),
+                SocketOption::SO_RCVLOWAT | SocketOption::SO_SNDLOWAT => int(1),
+                SocketOption::SO_LINGER => {
+                    let mut linger = int(options.linger.is_some().into());
+                    linger.extend(int(options.linger.unwrap_or(0).into()));
+                    linger
+                }
+                _ => return Err(Errno::ENOPROTOOPT),
+            },
+        },
+        (IPPROTO_TCP, Socket::Tcp(tcp)) => {
+            let options = tcp.options();
+            match name {
+                TCP_NODELAY => int(options.nodelay.into()),
+                TCP_CORK => int(options.cork.into()),
+                TCP_KEEPIDLE => int(options.keep_idle.as_secs() as i64),
+                TCP_KEEPINTVL => int(options.keep_interval.as_secs() as i64),
+                TCP_KEEPCNT => int(options.keep_count.into()),
+                TCP_SYNCNT => int(options.syn_count.into()),
+                TCP_DEFER_ACCEPT => int(options.defer_accept.into()),
+                TCP_USER_TIMEOUT => int(options.user_timeout.into()),
+                TCP_QUICKACK => int(options.quickack.into()),
+                TCP_MAXSEG => int(tcp.info().snd_mss.max(536).into()),
+                TCP_LINGER2 => int(60),
+                TCP_WINDOW_CLAMP | TCP_FASTOPEN | TCP_NOTSENT_LOWAT => int(0),
+                TCP_INFO => tcp_info(&tcp.info()),
+                TCP_CONGESTION => b"reno\0\0\0\0\0\0\0\0\0\0\0\0".to_vec(),
+                _ => return Err(Errno::ENOPROTOOPT),
+            }
+        }
+        (IPPROTO_IP, _) => match name {
+            IP_TOS => int(options.tos.into()),
+            IP_TTL => int(options.ttl.into()),
+            IP_MTU => int(inet::LOOPBACK_MTU as i64),
+            IP_MTU_DISCOVER
+            | IP_RECVERR
+            | IP_RECVTTL
+            | IP_RECVTOS
+            | IP_PKTINFO
+            | IP_FREEBIND
+            | IP_HDRINCL
+            | IP_BIND_ADDRESS_NO_PORT => int(0),
+            IP_MULTICAST_TTL | IP_MULTICAST_LOOP => int(1),
+            _ => return Err(Errno::ENOPROTOOPT),
+        },
+        (IPPROTO_IPV6, _) if socket.family() == Family::V6 => match name {
+            IPV6_V6ONLY => int(options.v6only.into()),
+            IPV6_UNICAST_HOPS => int(options.ttl.into()),
+            IPV6_TCLASS => int(options.tos.into()),
+            IPV6_MTU => int(inet::LOOPBACK_MTU as i64),
+            IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP => int(1),
+            IPV6_MTU_DISCOVER | IPV6_RECVERR | IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT
+            | IPV6_RECVTCLASS | IPV6_MULTICAST_IF => int(0),
+            _ => return Err(Errno::ENOPROTOOPT),
+        },
+        (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V6 => {
+            raw.filter()
+                .iter()
+                .flat_map(|word| word.to_ne_bytes())
+                .collect()
+        }
+        (SOL_RAW, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V4 => {
+            raw.filter()[0].to_ne_bytes().to_vec()
+        }
+        (IPPROTO_TCP, _) | (IPPROTO_IPV6, _) | (IPPROTO_ICMPV6, _) | (SOL_RAW, _) => {
+            return Err(Errno::ENOPROTOOPT)
+        }
+        _ => return Err(Errno::EOPNOTSUPP),
+    };
+    write_option(value, length, &bytes)
+}
+
+/// `struct tcp_info` of Linux 6.x.
+fn tcp_info(info: &Info) -> Vec<u8> {
+    let mut out = vec![0u8; TCP_INFO_SIZE];
+    out[0] = info.state;
+    out[1] = info.ca_state;
+    out[2] = info.retransmits;
+    out[3] = info.probes;
+    out[4] = info.backoff;
+    out[5] = info.options;
+    out[6] = (info.snd_wscale & 0xf) | (info.rcv_wscale << 4);
+    let words: [(usize, u32); 24] = [
+        (8, info.rto_us),
+        (12, info.ato_us),
+        (16, info.snd_mss),
+        (20, info.rcv_mss),
+        (24, info.unacked),
+        (28, info.sacked),
+        (32, info.lost),
+        (36, info.retrans),
+        (44, info.last_data_sent_ms),
+        (52, info.last_data_recv_ms),
+        (56, info.last_ack_recv_ms),
+        (60, info.pmtu),
+        (64, info.rcv_ssthresh),
+        (68, info.rtt_us),
+        (72, info.rttvar_us),
+        (76, info.snd_ssthresh),
+        (80, info.snd_cwnd),
+        (84, info.advmss),
+        (88, info.reordering),
+        (96, info.rcv_space),
+        (100, info.total_retrans),
+        (136, info.segs_out),
+        (140, info.segs_in),
+        (228, info.snd_wnd),
+    ];
+    for (at, value) in words {
+        out[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    for (at, value) in [(152, info.data_segs_in), (156, info.data_segs_out)] {
+        out[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    for (at, value) in [
+        (120, info.bytes_acked),
+        (128, info.bytes_received),
+        (200, info.bytes_sent),
+        (208, info.bytes_retrans),
+    ] {
+        out[at..at + 8].copy_from_slice(&value.to_ne_bytes());
+    }
+    out
+}
+
+/// Reads an `int` option, which Linux takes from a shorter value too.
+fn read_int(value: u64, length: u32) -> Result<i32> {
+    match length {
+        0 => Err(Errno::EINVAL),
+        1..=3 => Ok(i32::from(uaccess::read::<u8>(value)?)),
+        _ => uaccess::read(value),
+    }
+}
+
+fn read_timeval(value: u64, length: u32) -> Result<Option<Duration>> {
+    if (length as usize) < size_of::<Timeval>() {
+        return Err(Errno::EINVAL);
+    }
+    let timeval: Timeval = uaccess::read(value)?;
+    if timeval.tv_usec < 0 || timeval.tv_usec >= 1_000_000 {
+        return Err(Errno::EDOM);
+    }
+    if timeval.tv_sec < 0 {
+        return Ok(None);
+    }
+    let timeout = Duration::new(timeval.tv_sec as u64, timeval.tv_usec as u32 * 1000);
+    Ok((!timeout.is_zero()).then_some(timeout))
+}
+
+/// What `SO_SNDBUF` or `SO_RCVBUF` set to `value` gives: doubled for the
+/// bookkeeping, as Linux does, within its bounds.
+fn buffer_size(value: i32, force: bool, minimum: usize) -> usize {
+    let value = value.max(0) as usize;
+    let value = if force { value } else { value.min(BUFFER_MAX) };
+    (value * 2).max(minimum)
+}
+
+pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32) -> Result {
+    let flag = || read_int(value, length).map(|value| value != 0);
+    match (level, &socket) {
+        (level, _) if level == SocketOption::SOL_SOCKET.0 => match name {
+            SO_RCVTIMEO => {
+                let timeout = read_timeval(value, length)?;
+                set_common(&socket, |options| options.receive_timeout = timeout);
+            }
+            SO_SNDTIMEO => {
+                let timeout = read_timeval(value, length)?;
+                set_common(&socket, |options| options.send_timeout = timeout);
+            }
+            SO_PRIORITY | SO_TIMESTAMP => {
+                read_int(value, length)?;
+            }
+            SO_BINDTODEVICE => {
+                let mut name = [0u8; 16];
+                let take = (length as usize).min(name.len());
+                uaccess::copy_from_user(value, &mut name[..take])?;
+                let end = name.iter().position(|&byte| byte == 0).unwrap_or(take);
+                if !matches!(&name[..end], b"" | b"lo") {
+                    return Err(Errno::ENODEV);
+                }
+            }
+            name => match SocketOption(name) {
+                SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE => {
+                    let force = SocketOption(name) == SocketOption::SO_SNDBUFFORCE;
+                    let size = buffer_size(read_int(value, length)?, force, 4608);
+                    set_common(&socket, |options| options.send_buffer = Some(size));
+                }
+                SocketOption::SO_RCVBUF | SocketOption::SO_RCVBUFFORCE => {
+                    let force = SocketOption(name) == SocketOption::SO_RCVBUFFORCE;
+                    let size = buffer_size(read_int(value, length)?, force, 2304);
+                    set_common(&socket, |options| options.receive_buffer = Some(size));
+                }
+                SocketOption::SO_REUSEADDR => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.reuseaddr = on);
+                }
+                SocketOption::SO_REUSEPORT => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.reuseport = on);
+                }
+                SocketOption::SO_KEEPALIVE => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.keepalive = on);
+                }
+                SocketOption::SO_BROADCAST => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.broadcast = on);
+                }
+                SocketOption::SO_LINGER => {
+                    if length < 8 {
+                        return Err(Errno::EINVAL);
+                    }
+                    let [on, seconds]: [i32; 2] = uaccess::read(value)?;
+                    let linger = (on != 0).then_some(seconds.max(0) as u32);
+                    set_common(&socket, |options| options.linger = linger);
+                }
+                SocketOption::SO_DONTROUTE
+                | SocketOption::SO_OOBINLINE
+                | SocketOption::SO_RCVLOWAT
+                | SocketOption::SO_SNDLOWAT => {
+                    read_int(value, length)?;
+                }
+                _ => return Err(Errno::ENOPROTOOPT),
+            },
+        },
+        (IPPROTO_TCP, Socket::Tcp(tcp)) => {
+            let number = read_int(value, length)?;
+            let seconds = |low: i32, high: i32| -> Result<Duration> {
+                if !(low..=high).contains(&number) {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(Duration::from_secs(number as u64))
+            };
+            match name {
+                TCP_NODELAY => tcp.set_options(|options| options.nodelay = number != 0),
+                TCP_CORK => tcp.set_options(|options| options.cork = number != 0),
+                TCP_KEEPIDLE => {
+                    let idle = seconds(1, 32767)?;
+                    tcp.set_options(|options| options.keep_idle = idle);
+                }
+                TCP_KEEPINTVL => {
+                    let interval = seconds(1, 32767)?;
+                    tcp.set_options(|options| options.keep_interval = interval);
+                }
+                TCP_KEEPCNT => {
+                    seconds(1, 127)?;
+                    tcp.set_options(|options| options.keep_count = number as u32);
+                }
+                TCP_SYNCNT => {
+                    seconds(1, 127)?;
+                    tcp.set_options(|options| options.syn_count = number as u32);
+                }
+                TCP_DEFER_ACCEPT => {
+                    tcp.set_options(|options| options.defer_accept = number.max(0) as u32)
+                }
+                TCP_USER_TIMEOUT => {
+                    if number < 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    tcp.set_options(|options| options.user_timeout = number as u32);
+                }
+                TCP_QUICKACK => tcp.set_options(|options| options.quickack = number != 0),
+                TCP_MAXSEG => {
+                    if number != 0 && !(88..=32767).contains(&number) {
+                        return Err(Errno::EINVAL);
+                    }
+                    tcp.set_options(|options| options.max_segment = number as u32);
+                }
+                TCP_LINGER2 | TCP_WINDOW_CLAMP | TCP_FASTOPEN | TCP_NOTSENT_LOWAT => {}
+                _ => return Err(Errno::ENOPROTOOPT),
+            }
+        }
+        (IPPROTO_IP, _) => {
+            let number = || read_int(value, length);
+            match name {
+                IP_TOS => {
+                    let tos = number()? as u8;
+                    set_common(&socket, |options| options.tos = tos);
+                }
+                IP_TTL => {
+                    let ttl = match number()? {
+                        -1 => inet::DEFAULT_TTL,
+                        ttl @ 1..=255 => ttl as u8,
+                        _ => return Err(Errno::EINVAL),
+                    };
+                    set_common(&socket, |options| options.ttl = ttl);
+                }
+                IP_MTU_DISCOVER
+                | IP_RECVERR
+                | IP_RECVTTL
+                | IP_RECVTOS
+                | IP_PKTINFO
+                | IP_FREEBIND
+                | IP_HDRINCL
+                | IP_BIND_ADDRESS_NO_PORT
+                | IP_MULTICAST_TTL
+                | IP_MULTICAST_LOOP
+                | IP_MULTICAST_IF
+                | IP_ADD_MEMBERSHIP
+                | IP_DROP_MEMBERSHIP => {}
+                _ => return Err(Errno::ENOPROTOOPT),
+            }
+        }
+        (IPPROTO_IPV6, _) if socket.family() == Family::V6 => match name {
+            IPV6_V6ONLY => {
+                let on = flag()?;
+                if local_address(&socket).port() != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                set_common(&socket, |options| options.v6only = on);
+            }
+            IPV6_UNICAST_HOPS => {
+                let hops = match read_int(value, length)? {
+                    -1 => inet::DEFAULT_TTL,
+                    hops @ 0..=255 => hops as u8,
+                    _ => return Err(Errno::EINVAL),
+                };
+                set_common(&socket, |options| options.ttl = hops);
+            }
+            IPV6_TCLASS => {
+                let class = read_int(value, length)?;
+                let class = if class == -1 { 0 } else { class as u8 };
+                set_common(&socket, |options| options.tos = class);
+            }
+            IPV6_MULTICAST_IF | IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP | IPV6_JOIN_GROUP
+            | IPV6_LEAVE_GROUP | IPV6_MTU_DISCOVER | IPV6_RECVERR | IPV6_RECVPKTINFO
+            | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {}
+            _ => return Err(Errno::ENOPROTOOPT),
+        },
+        (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V6 => {
+            if length < 32 {
+                return Err(Errno::EINVAL);
+            }
+            let filter: [u32; 8] = uaccess::read(value)?;
+            raw.set_filter(filter);
+        }
+        (SOL_RAW, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V4 => {
+            if length < 4 {
+                return Err(Errno::EINVAL);
+            }
+            let mut filter = [0u32; 8];
+            filter[0] = uaccess::read(value)?;
+            raw.set_filter(filter);
+        }
+        (IPPROTO_TCP, _) | (IPPROTO_IPV6, _) | (IPPROTO_ICMPV6, _) | (SOL_RAW, _) => {
+            return Err(Errno::ENOPROTOOPT)
+        }
+        _ => return Err(Errno::EOPNOTSUPP),
+    }
+    Ok(0)
+}
+
+/// The flags of a send or receive.
+#[derive(Clone, Copy, Debug, Default)]
+struct Flags {
+    peek: bool,
+    dont_wait: bool,
+    wait_all: bool,
+    no_signal: bool,
+    more: bool,
+    trunc: bool,
+}
+
+fn flags(raw: u32) -> Result<Flags> {
+    if raw & MSG_OOB != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    if raw & MSG_ERRQUEUE != 0 {
+        return Err(Errno::EAGAIN);
+    }
+    Ok(Flags {
+        peek: raw & MSG_PEEK != 0,
+        dont_wait: raw & MSG_DONTWAIT != 0,
+        wait_all: raw & MSG_WAITALL != 0,
+        no_signal: raw & MSG_NOSIGNAL != 0,
+        more: raw & MSG_MORE != 0,
+        trunc: raw & MSG_TRUNC != 0,
+    })
+}
+
+/// Where a message's bytes come from: one buffer, or the vectors of a
+/// `sendmsg`.
+enum Source {
+    Buffer(u64, usize),
+    Vectors(Vec<Iovec>),
+}
+
+impl Source {
+    fn len(&self) -> usize {
+        match self {
+            Source::Buffer(_, length) => *length,
+            Source::Vectors(vectors) => vectors.iter().map(|v| v.iov_len as usize).sum(),
+        }
+    }
+
+    /// Gathers `length` bytes from `offset` on.
+    fn gather(&self, offset: usize, length: usize) -> Result<Vec<u8>> {
+        match self {
+            Source::Buffer(address, _) => uaccess::read_vec(address + offset as u64, length),
+            Source::Vectors(vectors) => {
+                let mut data = Vec::with_capacity(length);
+                let mut skip = offset;
+                for vector in vectors {
+                    if data.len() == length {
+                        break;
+                    }
+                    let size = vector.iov_len as usize;
+                    if skip >= size {
+                        skip -= size;
+                        continue;
+                    }
+                    let take = (size - skip).min(length - data.len());
+                    data.extend(uaccess::read_vec(vector.iov_base + skip as u64, take)?);
+                    skip = 0;
+                }
+                Ok(data)
+            }
+        }
+    }
+}
+
+/// Sends what `source` holds, to `to` when given.
+fn send(
+    file: &OpenFile,
+    socket: &Socket,
+    source: &Source,
+    to: u64,
+    to_length: u32,
+    flags: Flags,
+) -> Result {
+    let nonblocking = file.nonblocking();
+    let total = source.len();
+    let to = match to {
+        0 => None,
+        _ if matches!(socket, Socket::Tcp(_)) => None,
+        to => match read_address(socket.family(), to, to_length, true)? {
+            Target::Address(address) => Some(reachable(socket, address)?),
+            Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
+        },
+    };
+    let result = match socket {
+        Socket::Tcp(tcp) => {
+            let send_flags = tcp::SendFlags {
+                dont_wait: flags.dont_wait,
+                more: flags.more,
+            };
+            let mut done = 0;
+            loop {
+                let take = (total - done).min(CHUNK);
+                let chunk = source.gather(done, take)?;
+                match tcp.send(Data::Owned(chunk), send_flags, nonblocking) {
+                    Ok(sent) => {
+                        done += sent;
+                        if done == total || sent < take {
+                            break Ok(done);
+                        }
+                    }
+                    Err(err) if done == 0 => break Err(err),
+                    Err(_) => break Ok(done),
+                }
+            }
+        }
+        Socket::Udp(udp) => {
+            if total > udp::max_payload(to.map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |to| to.ip()))
+            {
+                return Err(Errno::EMSGSIZE);
+            }
+            let data = Bytes::from_vec(source.gather(0, total)?);
+            udp.send(data, to)
+        }
+        Socket::Raw(raw) => {
+            if total > CHUNK {
+                return Err(Errno::EMSGSIZE);
+            }
+            raw.send(&source.gather(0, total)?, to)
+        }
+    };
+    if result == Err(Errno::EPIPE) && !flags.no_signal {
+        crate::unix::raise_sigpipe();
+    }
+    Ok(result? as u64)
+}
+
+pub fn sendto(
+    file: &OpenFile,
+    socket: Socket,
+    buf: u64,
+    length: u64,
+    raw_flags: u32,
+    address: u64,
+    address_length: u32,
+) -> Result {
+    let source = Source::Buffer(buf, length as usize);
+    send(
+        file,
+        &socket,
+        &source,
+        address,
+        address_length,
+        flags(raw_flags)?,
+    )
+}
+
+fn send_message(file: &OpenFile, socket: &Socket, header: &Msghdr, raw_flags: u32) -> Result {
+    let source = Source::Vectors(iovecs(header.msg_iov, header.msg_iovlen)?);
+    send(
+        file,
+        socket,
+        &source,
+        header.msg_name,
+        header.msg_namelen,
+        flags(raw_flags)?,
+    )
+}
+
+pub fn sendmsg(file: &OpenFile, socket: Socket, message: u64, raw_flags: u32) -> Result {
+    let header: Msghdr = uaccess::read(message)?;
+    send_message(file, &socket, &header, raw_flags)
+}
+
+pub fn sendmmsg(
+    file: &OpenFile,
+    socket: Socket,
+    messages: u64,
+    count: u32,
+    raw_flags: u32,
+) -> Result {
+    let mut sent = 0;
+    for index in 0..count.min(MAX_MESSAGES) {
+        let at = messages + u64::from(index) * size_of::<Mmsghdr>() as u64;
+        let result = uaccess::read::<Mmsghdr>(at)
+            .and_then(|entry| send_message(file, &socket, &entry.msg_hdr, raw_flags));
+        match result {
+            Ok(length) => {
+                uaccess::write(at + size_of::<Msghdr>() as u64, &(length as u32))?;
+                sent += 1;
+            }
+            Err(err) if sent == 0 => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok(sent)
+}
+
+/// Where a received message's bytes go: one buffer or a message's
+/// vectors, each filled up to the first byte that cannot be written.
+struct Sink {
+    vectors: Vec<Iovec>,
+    index: usize,
+    offset: usize,
+    /// `MSG_TRUNC` on a stream: the bytes are taken and dropped.
+    discard: bool,
+}
+
+impl Sink {
+    fn new(vectors: Vec<Iovec>, discard: bool) -> Sink {
+        Sink {
+            vectors,
+            index: 0,
+            offset: 0,
+            discard,
+        }
+    }
+
+    fn room(&self) -> usize {
+        self.vectors.iter().map(|v| v.iov_len as usize).sum()
+    }
+
+    fn put(&mut self, mut bytes: &[u8]) -> core::result::Result<usize, Errno> {
+        if self.discard {
+            return Ok(bytes.len());
+        }
+        let mut written = 0;
+        while !bytes.is_empty() && self.index < self.vectors.len() {
+            let vector = self.vectors[self.index];
+            let left = vector.iov_len as usize - self.offset;
+            if left == 0 {
+                self.index += 1;
+                self.offset = 0;
+                continue;
+            }
+            let take = left.min(bytes.len());
+            let copied =
+                uaccess::copy_to_user_partial(vector.iov_base + self.offset as u64, &bytes[..take]);
+            written += copied;
+            self.offset += copied;
+            if copied < take {
+                return if written == 0 {
+                    Err(Errno::EFAULT)
+                } else {
+                    Ok(written)
+                };
+            }
+            bytes = &bytes[take..];
+        }
+        Ok(written)
+    }
+}
+
+/// What a receive got: the bytes, the whole message's length, and its
+/// sender.
+struct Got {
+    copied: usize,
+    length: usize,
+    from: Option<SocketAddr>,
+}
+
+fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> Result<Got> {
+    let nonblocking = file.nonblocking();
+    let room = sink.room();
+    let mut put = |bytes: &[u8]| sink.put(bytes);
+    let datagram = |received: udp::Received| Got {
+        copied: received.copied,
+        length: received.length,
+        from: received.from,
+    };
+    let datagram_flags = udp::RecvFlags {
+        peek: flags.peek,
+        dont_wait: flags.dont_wait,
+    };
+    Ok(match socket {
+        Socket::Tcp(tcp) => {
+            let recv_flags = tcp::RecvFlags {
+                peek: flags.peek,
+                dont_wait: flags.dont_wait,
+                wait_all: flags.wait_all,
+            };
+            let copied = tcp.recv(room, recv_flags, nonblocking, &mut put)?;
+            Got {
+                copied,
+                length: copied,
+                from: tcp.peer_address().ok(),
+            }
+        }
+        Socket::Udp(udp) => datagram(udp.recv(room, datagram_flags, nonblocking, &mut put)?),
+        Socket::Raw(raw) => datagram(raw.recv(room, datagram_flags, nonblocking, &mut put)?),
+    })
+}
+
+pub fn recvfrom(
+    file: &OpenFile,
+    socket: Socket,
+    buf: u64,
+    length: u64,
+    raw_flags: u32,
+    address: u64,
+    address_length: u64,
+) -> Result {
+    let flags = flags(raw_flags)?;
+    let stream = matches!(socket, Socket::Tcp(_));
+    let vector = Iovec {
+        iov_base: buf,
+        iov_len: length,
+    };
+    let mut sink = Sink::new(vec![vector], stream && flags.trunc);
+    let got = receive(file, &socket, &mut sink, flags)?;
+    if !stream {
+        if let Some(from) = got.from {
+            write_address(socket.family(), address, address_length, from)?;
+        }
+    }
+    Ok(if flags.trunc { got.length } else { got.copied } as u64)
+}
+
+/// Receives one message into the vectors and name `header` names, and
+/// updates `header` for the caller to write back.
+fn receive_message(file: &OpenFile, socket: &Socket, header: &mut Msghdr, flags: Flags) -> Result {
+    let stream = matches!(socket, Socket::Tcp(_));
+    let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
+    let mut sink = Sink::new(vectors, stream && flags.trunc);
+    let got = receive(file, socket, &mut sink, flags)?;
+    let mut out_flags = 0;
+    if got.length > got.copied {
+        out_flags |= MSG_TRUNC;
+    }
+    if header.msg_name != 0 {
+        match got.from.filter(|_| !stream) {
+            Some(from) => {
+                let (bytes, whole) = encode(socket.family(), from);
+                let copied = whole.min(header.msg_namelen as usize);
+                uaccess::copy_to_user(header.msg_name, &bytes[..copied])?;
+                header.msg_namelen = whole as u32;
+            }
+            None => header.msg_namelen = 0,
+        }
+    }
+    header.msg_controllen = 0;
+    header.msg_flags = out_flags;
+    Ok(if flags.trunc { got.length } else { got.copied } as u64)
+}
+
+pub fn recvmsg(file: &OpenFile, socket: Socket, message: u64, raw_flags: u32) -> Result {
+    let mut header: Msghdr = uaccess::read(message)?;
+    let length = receive_message(file, &socket, &mut header, flags(raw_flags)?)?;
+    uaccess::write(message, &header)?;
+    Ok(length)
+}
+
+/// `recvmmsg`. With `MSG_WAITFORONE`, only the first message is waited
+/// for. The timeout is checked between messages, as on Linux.
+pub fn recvmmsg(
+    file: &OpenFile,
+    socket: Socket,
+    messages: u64,
+    count: u32,
+    raw_flags: u32,
+    timeout: u64,
+) -> Result {
+    let deadline = match timeout {
+        0 => None,
+        address => Some(super::time::deadline_after(super::time::read_duration(
+            address,
+        )?)),
+    };
+    let mut flags = flags(raw_flags)?;
+    let mut received = 0;
+    for index in 0..count.min(MAX_MESSAGES) {
+        let at = messages + u64::from(index) * size_of::<Mmsghdr>() as u64;
+        let result = uaccess::read::<Mmsghdr>(at).and_then(|mut entry| {
+            let length = receive_message(file, &socket, &mut entry.msg_hdr, flags)?;
+            entry.msg_len = length as u32;
+            uaccess::write(at, &entry)?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => received += 1,
+            Err(err) if received == 0 => return Err(err),
+            Err(_) => break,
+        }
+        if raw_flags & MSG_WAITFORONE != 0 {
+            flags.dont_wait = true;
+        }
+        if deadline.is_some_and(|deadline| crate::time::now() >= deadline) {
+            break;
+        }
+    }
+    Ok(received)
+}

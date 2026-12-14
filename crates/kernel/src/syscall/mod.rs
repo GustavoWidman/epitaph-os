@@ -6,6 +6,7 @@ mod attr;
 mod event;
 mod fs;
 mod futex;
+mod inet;
 mod mm;
 mod net;
 mod poll;
