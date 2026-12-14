@@ -14,6 +14,8 @@ Done when the QEMU test runs `echo`, `ls /`, a pipe, and `sh -c 'exit 3'; echo $
 
 Needs user mode, syscall dispatch through the `abi` personalities, `fork`, `execve`, `wait4`, pipes, signals, the console tty, and tmpfs from the initramfs.
 
+Status: reached. `console::shell`, `user::ls_root`, `user::pipe_echo` and `user::sh_exit_status` pass on both architectures in CI, on Epitaph and on Linux.
+
 ### 2. Nixpkgs userland
 
 Dynamically linked glibc programs run from a real `/nix/store`. xtask copies a closure of nixpkgs packages for the target system (bash, coreutils, python3) out of the binary cache into the boot image, so no Linux builder is involved.
@@ -22,6 +24,8 @@ Done when the test runs `bash -c 'ls --color=never /nix/store | wc -l'` with GNU
 
 Needs `PT_INTERP` loading of `ld-linux`, file-backed `mmap` that shares tmpfs pages, `futex`, threads through `clone`, `/proc/self`, `epoll`, Unix sockets, and the vDSO.
 
+Status: reached. The `nix` boot runs glibc bash, coreutils and python3 from the store, python's asyncio over Unix sockets included (`nix::*`), on both architectures in CI, on Epitaph and on Linux.
+
 ### 3. Hardware a fleet host has
 
 All CPUs run, and the kernel drives the devices `oracle-1` and the lab machine use.
@@ -29,6 +33,8 @@ All CPUs run, and the kernel drives the devices `oracle-1` and the lab machine u
 Done when a QEMU test boots with a disk and a network card, mounts an ext4 root, gets an address over DHCP, and fetches a page with `curl` from nixpkgs.
 
 Needs SMP bring-up and TLB shootdown, virtio-pci, virtio-blk, virtio-scsi, NVMe, ext4 read and write, virtio-net, a TCP/IP stack, `AF_INET`, `AF_INET6`, `AF_NETLINK` for address and route setup, and `io_uring`.
+
+Status: SMP with TLB shootdown, PCI with MSI-X, virtio-blk and a read-only ext4 root (`disk::*`) run. ext4 writes, virtio-scsi, NVMe, networking and `io_uring` do not exist yet.
 
 ### 4. NixOS services
 
