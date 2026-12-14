@@ -1,6 +1,7 @@
 mod config;
 mod copy;
 mod fat;
+mod gpt;
 mod layout;
 
 pub(crate) use self::copy::{copy_into_image, systemd_boot_path};
