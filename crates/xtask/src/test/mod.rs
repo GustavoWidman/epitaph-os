@@ -9,6 +9,7 @@ mod crash;
 mod expect;
 mod hang;
 mod names;
+mod net;
 mod protocol;
 mod report;
 

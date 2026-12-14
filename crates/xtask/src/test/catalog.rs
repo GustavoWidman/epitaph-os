@@ -59,6 +59,11 @@ pub(crate) enum Image {
     /// `/libexec/pressure`, takes most of its memory and then writes and
     /// reads back a file larger than what is left.
     Pressure,
+    /// The disk image with a network card on QEMU's user network, whose
+    /// tests under `userspace/tests/net` lease an address over DHCP and
+    /// reach the host's HTTP and DNS servers, and a server of their own
+    /// through a forwarded port.
+    Net,
     /// The disk image running the benchmarks of `userspace/tests/fsbench`
     /// against its ext4 root. Only runs when a filter names it, and is
     /// meant for `--release` kernels.
@@ -71,7 +76,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
@@ -79,6 +84,7 @@ impl Image {
         Self::Scsi,
         Self::Nvme,
         Self::Pressure,
+        Self::Net,
         Self::Bench,
         Self::Store,
         Self::Default,
@@ -93,6 +99,7 @@ impl Image {
             Self::Scsi => "scsi",
             Self::Nvme => "nvme",
             Self::Pressure => "pressure",
+            Self::Net => "net",
             Self::Bench => "fsbench",
             Self::Store => "store",
             Self::Default => "default",
@@ -113,6 +120,7 @@ impl Image {
             Self::Scsi => Some("scsi"),
             Self::Nvme => Some("nvme"),
             Self::Pressure => Some("pressure"),
+            Self::Net => Some("net"),
             Self::Bench => Some("fsbench"),
             Self::Store => Some("store"),
             Self::Default => None,
@@ -142,9 +150,13 @@ impl Image {
     /// unpacked. The disk image caches what it reads of its disk.
     pub(crate) fn memory(self) -> String {
         match self {
-            Self::Nix | Self::Disk | Self::Scsi | Self::Nvme | Self::Bench | Self::Store => {
-                "2G".to_string()
-            }
+            Self::Nix
+            | Self::Disk
+            | Self::Scsi
+            | Self::Nvme
+            | Self::Net
+            | Self::Bench
+            | Self::Store => "2G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
         }
@@ -176,7 +188,7 @@ impl Image {
 
     /// Whether it boots from a copy of the data disk.
     pub(crate) fn uses_disk(self) -> bool {
-        self.has_spare() || matches!(self, Self::Pressure | Self::Bench | Self::Store)
+        self.has_spare() || matches!(self, Self::Pressure | Self::Net | Self::Bench | Self::Store)
     }
 
     /// Whether the spare disk, with its bad blocks, comes before its data
@@ -209,22 +221,39 @@ impl Image {
         }
     }
 
+    /// The results the host makes while the boot runs, from what it does
+    /// when the console says so.
+    pub(crate) fn host_tests(self) -> &'static [&'static str] {
+        match self {
+            Self::Net => &[super::net::HOSTFWD_TEST],
+            _ => &[],
+        }
+    }
+
     /// Files the host puts in `/etc` of the boot's disk before it boots:
     /// the suite and the tests the runner runs in place of `/tests`, of
     /// the `expected` ones.
     pub(crate) fn etc(self, expected: &[String]) -> Vec<(&'static str, String)> {
+        let suite = self.as_str();
         match self {
-            Self::Bench => {
-                let run: String = expected
+            Self::Bench | Self::Net => {
+                let mut scripts: Vec<&str> = expected
                     .iter()
-                    .filter(|name| !self.host_checks().contains(&name.as_str()))
-                    .filter_map(|name| name.strip_prefix("fsbench::"))
-                    .map(|test| format!("{test} /bin/sh {BENCH_DIR}/{test}.sh\n"))
+                    .map(String::as_str)
+                    .filter(|name| {
+                        !self.host_checks().contains(name) && !self.host_tests().contains(name)
+                    })
+                    .filter_map(|name| name.strip_prefix(suite)?.strip_prefix("::"))
                     .collect();
-                vec![
-                    ("test-suite", "fsbench\n".to_string()),
-                    ("test-run", run),
-                ]
+                // The net boot's first test leases the address the others
+                // use; the rest run in name order.
+                scripts.sort_by_key(|&test| self == Self::Net && test != super::net::FIRST_TEST);
+                let dir = self.scripts_dir();
+                let run: String = scripts
+                    .iter()
+                    .map(|test| format!("{test} /bin/sh {dir}/{test}.sh\n"))
+                    .collect();
+                vec![("test-suite", format!("{suite}\n")), ("test-run", run)]
             }
             Self::Scsi | Self::Nvme => {
                 let run: String = DEVICE_TESTS
@@ -250,6 +279,11 @@ impl Image {
             ],
             _ => Vec::new(),
         }
+    }
+
+    /// Where its disk holds the scripts it runs through `/etc/test-run`.
+    pub(crate) fn scripts_dir(self) -> String {
+        format!("/libexec/{}", self.as_str())
     }
 
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
@@ -278,9 +312,6 @@ const DEVICE_TESTS: [&str; 9] = [
     "write_data",
     "write_sync",
 ];
-
-/// Where the disk holds the scripts of `userspace/tests/fsbench`.
-pub(crate) const BENCH_DIR: &str = "/libexec/fsbench";
 
 /// The pressure boot's memory, the file it writes and the memory its
 /// program leaves free before it writes, all in MiB.
@@ -461,6 +492,8 @@ pub(crate) struct Suites {
     pub(crate) nix: Vec<UserTest>,
     /// The programs and scripts of `userspace/tests/disk`.
     pub(crate) disk: Vec<UserTest>,
+    /// The scripts of `userspace/tests/net`.
+    pub(crate) net: Vec<UserTest>,
     /// The scripts of `userspace/tests/fsbench`.
     pub(crate) bench: Vec<UserTest>,
     /// The scripts of `userspace/tests/store`.
@@ -474,6 +507,7 @@ impl Suites {
             user: suite(Some(&dir.join("cases/src/bin")), &dir.join("scripts"))?,
             nix: suite(None, &dir.join("nix"))?,
             disk: suite(Some(&dir.join("disk/src/bin")), &dir.join("disk"))?,
+            net: suite(None, &dir.join("net"))?,
             bench: suite(None, &dir.join("fsbench"))?,
             store: suite(None, &dir.join("store"))?,
         })
@@ -484,6 +518,7 @@ impl Suites {
             Image::User => &self.user,
             Image::Nix => &self.nix,
             Image::Disk => &self.disk,
+            Image::Net => &self.net,
             Image::Bench => &self.bench,
             Image::Store => &self.store,
             Image::Ktest | Image::Scsi | Image::Nvme | Image::Pressure | Image::Default => &[],
@@ -552,6 +587,7 @@ pub(crate) fn boots<'a>(
                     .map(|test| format!("{}::{}", image.as_str(), test.name()))
                     .collect();
                 expected.extend(image.own_tests());
+                expected.extend(image.host_tests().iter().map(|name| name.to_string()));
                 expected.extend(image.host_checks().iter().map(|name| name.to_string()));
                 if image.suite().is_none() && scripts.is_empty() {
                     continue;

@@ -1,6 +1,5 @@
-//! The Linux modules the disk boot loads before it mounts its disk: the PCI
-//! transport of virtio, the drivers of every disk a test boots from and
-//! ext4, with every module they depend on. A module the kernel has built in needs nothing.
+//! The Linux modules a boot's initramfs loads, with every module they
+//! depend on. A module the kernel has built in needs nothing.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,19 +10,25 @@ use crate::nix_store;
 use crate::platform::Target;
 use crate::utils::{path_as_str, required_env};
 
-const WANTED: [&str; 6] = [
+/// What the disk boots load before they mount their disk: the PCI transport
+/// of virtio, the drivers of every disk a test boots from and ext4; and for
+/// the network boot, which boots the same initramfs, the virtio network
+/// driver and the packet sockets DHCP uses.
+pub(crate) const DISK: [&str; 8] = [
     "virtio_pci",
     "virtio_blk",
     "virtio_scsi",
     "sd_mod",
     "nvme",
     "ext4",
+    "virtio_net",
+    "af_packet",
 ];
 
-/// Fetches the modules of the Linux kernel of `target` and returns those the
-/// disk boot loads, decompressed, as `(file name, contents)`, named so that
-/// name order loads each one after the modules it needs.
-pub(crate) fn disk_modules(target: Target) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// Fetches the modules of the Linux kernel of `target` and returns those
+/// that load `wanted`, decompressed, as `(file name, contents)`, named so
+/// that name order loads each one after the modules it needs.
+pub(crate) fn modules(target: Target, wanted: &[&str]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let store = required_env(target.linux_modules_env())?;
     nix_store::realize(
         &[path_as_str(&store)?.to_string()],
@@ -34,7 +39,7 @@ pub(crate) fn disk_modules(target: Target) -> Result<Vec<(String, Vec<u8>)>, Str
         fs::read_to_string(dir.join(name))
             .map_err(|err| format!("failed to read {}: {err}", dir.join(name).display()))
     };
-    let order = load_order(&read("modules.dep")?, &read("modules.builtin")?, &WANTED)?;
+    let order = load_order(&read("modules.dep")?, &read("modules.builtin")?, wanted)?;
     order
         .iter()
         .enumerate()

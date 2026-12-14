@@ -121,7 +121,7 @@ fn write_until_killed(
     output: &mut String,
 ) -> Result<Files, String> {
     let disks = drive_args(boot.disk, &[data_drive(image)])?;
-    let mut session = Session::spawn(kernel, boot, disks, MEMORY, work_dir)?;
+    let mut session = Session::spawn(kernel, boot, disks, None, MEMORY, work_dir)?;
     let mut console = Console::default();
     let start = Instant::now();
     let mut kill_at = None;
@@ -168,7 +168,7 @@ fn check(
     output: &mut String,
 ) -> Result<Files, String> {
     let disks = drive_args(boot.disk, &[data_drive(image)])?;
-    let mut session = Session::spawn(kernel, boot, disks, MEMORY, work_dir)?;
+    let mut session = Session::spawn(kernel, boot, disks, None, MEMORY, work_dir)?;
     let mut console = Console::default();
     let start = Instant::now();
     let stopped = loop {

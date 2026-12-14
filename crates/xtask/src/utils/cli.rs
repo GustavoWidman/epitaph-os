@@ -24,7 +24,12 @@ impl Cli {
                 destination,
                 force,
             } => commands::flash(target, &destination, force),
-            CommandLine::Run { target, smp, disk } => commands::run_qemu(target, smp, disk),
+            CommandLine::Run {
+                target,
+                smp,
+                disk,
+                net,
+            } => commands::run_qemu(target, smp, disk, net),
             CommandLine::Test(options) => test::run(options),
             CommandLine::GenAbi => gen_abi::gen_abi(),
         }
@@ -55,6 +60,9 @@ enum CommandLine {
         /// The device the boot disk is on, when not the machine's own.
         #[arg(long, value_enum)]
         disk: Option<commands::DiskDevice>,
+        /// Give the machine a network card on QEMU's user network.
+        #[arg(long)]
+        net: bool,
     },
     #[command(about = "Run the QEMU test suites on Epitaph and Linux")]
     Test(test::Options),

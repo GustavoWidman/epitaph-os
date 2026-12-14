@@ -6,12 +6,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path};
 use super::catalog::{Boot, BootKind, Image, Kernel};
 use super::expect::{Script, Step};
 use super::hang::{self, Description};
+use super::net::Host;
 use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
 use crate::commands::{
@@ -25,6 +27,7 @@ use crate::disk::{
 };
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
+use crate::net::Card;
 
 /// How long a machine may take to power off after its suite ends, and to
 /// finish printing after a fatal line.
@@ -127,6 +130,9 @@ pub(super) struct Session {
     pub(super) rx: mpsc::Receiver<QemuOutput>,
     /// The machine's gdbstub, when it runs Epitaph.
     gdb: Option<GdbSocket>,
+    hooks: Vec<Hook>,
+    /// The servers its network card reaches, until the boot ends.
+    _host: Option<Host>,
 }
 
 /// Why a boot did not go to its end.
@@ -143,6 +149,7 @@ impl Session {
         };
         fs::create_dir_all(work_dir)
             .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
+        let host = (image == Image::Net).then(Host::start).transpose()?;
         let mut disks = Vec::new();
         if image == Image::Ktest {
             disks = null_drive_args();
@@ -151,6 +158,9 @@ impl Session {
             let disk = copy_disk(boot, work_dir)?;
             let mut etc = image.etc(&boot.expected);
             etc.push(("logical-block", format!("{}\n", boot.disk.logical_block())));
+            if let Some(host) = &host {
+                etc.push(("test-net", host.etc()));
+            }
             let etc: Vec<(&str, &[u8])> = etc
                 .iter()
                 .map(|(name, text)| (*name, text.as_bytes()))
@@ -171,15 +181,27 @@ impl Session {
             drives.push(data_drive(&disk));
             disks = drive_args(boot.disk, &drives)?;
         }
-        Self::spawn(boot.kernel, boot, disks, &image.memory(), work_dir)
+        let card = host.as_ref().map(Host::card);
+        let mut session = Self::spawn(
+            boot.kernel,
+            boot,
+            disks,
+            card.as_ref(),
+            &image.memory(),
+            work_dir,
+        )?;
+        session.hooks = host.as_ref().map(Host::hooks).unwrap_or_default();
+        session._host = host;
+        Ok(session)
     }
 
-    /// Boots `kernel` with the image `boot` runs, and the disks `disks`
-    /// attaches before its own.
+    /// Boots `kernel` with the image `boot` runs, the disks `disks` attaches
+    /// before its own, and `card` if any.
     pub(super) fn spawn(
         kernel: Kernel,
         boot: &Boot,
         mut disks: Vec<String>,
+        card: Option<&Card>,
         memory: &str,
         work_dir: &Path,
     ) -> Result<Self, String> {
@@ -207,6 +229,9 @@ impl Session {
         if let Some(gdb) = &gdb {
             command.args(gdb.args()?);
         }
+        if let Some(card) = card {
+            command.args(card.args());
+        }
         command
             .args(HEADLESS)
             .stdin(Stdio::piped())
@@ -224,6 +249,8 @@ impl Session {
             stdin,
             rx,
             gdb,
+            hooks: Vec::new(),
+            _host: None,
         })
     }
 
@@ -264,6 +291,7 @@ impl Session {
         let kernel = kernel_path(boot.target, boot.kind);
         let mut suite = image.suite().map(Suite::new);
         let mut driver = Driver::new(&boot.scripts, start);
+        let mut hooks = Hooks::new(std::mem::take(&mut self.hooks));
         let mut console = Vec::new();
         let mut stderr = String::new();
         let mut parsed = 0;
@@ -295,6 +323,7 @@ impl Session {
                 if fatal.is_none() && is_fatal(boot.kernel, line) {
                     fatal = Some((line.trim().to_string(), now));
                 }
+                hooks.see(line);
             }
             parsed = complete;
             if driver.poll(&text, &mut self.stdin, now) {
@@ -375,6 +404,10 @@ impl Session {
             }
         }
         let mut output = String::from_utf8_lossy(&console).into_owned();
+        let hooked = hooks.finish();
+        for (_, note) in hooked.iter().filter(|(_, note)| !note.is_empty()) {
+            output.push_str(&format!("{note}\n"));
+        }
         output.push_str(&stderr);
         let (mut tail, heading, description) = match hung {
             Some((tail, description)) => (tail, "The machine hung:", Some(description)),
@@ -401,7 +434,7 @@ impl Session {
             },
         });
         let why = stopped.as_ref().err().cloned().unwrap_or_default();
-        let mut results = Vec::new();
+        let mut results: Vec<Raw> = hooked.into_iter().map(|(raw, _)| raw).collect();
         if let Some(suite) = suite {
             results.extend(suite.finish(&why));
         }
@@ -425,6 +458,82 @@ impl Session {
             Err(reason) => Raw::fail(boot.name(), Some(elapsed), reason),
         });
         Report { results, tail }
+    }
+}
+
+/// A host action that a console line starts while the boot runs, reported
+/// as the test `name`.
+pub(super) struct Hook {
+    pub(super) name: &'static str,
+    /// Text of the console line that starts it.
+    pub(super) line: &'static str,
+    /// The action, on a thread of its own: a line for the boot's log, or
+    /// why it failed.
+    pub(super) action: Box<dyn FnOnce() -> Result<String, String> + Send>,
+}
+
+/// A boot's hooks: those waiting for their line, and the threads of those
+/// it started, each of which returns the hook's result and a line for the
+/// log.
+struct Hooks {
+    waiting: Vec<Hook>,
+    started: Vec<(&'static str, JoinHandle<(Raw, String)>)>,
+}
+
+impl Hooks {
+    fn new(hooks: Vec<Hook>) -> Self {
+        Self {
+            waiting: hooks,
+            started: Vec::new(),
+        }
+    }
+
+    /// Starts each waiting hook whose line `line` is.
+    fn see(&mut self, line: &str) {
+        while let Some(at) = self
+            .waiting
+            .iter()
+            .position(|hook| line.contains(hook.line))
+        {
+            let Hook { name, action, .. } = self.waiting.remove(at);
+            let thread = thread::spawn(move || {
+                let start = Instant::now();
+                match action() {
+                    Ok(note) => (Raw::pass(name.to_string(), start.elapsed()), note),
+                    Err(reason) => {
+                        let note = format!("host: {name} failed: {reason}");
+                        (
+                            Raw::fail(name.to_string(), Some(start.elapsed()), reason),
+                            note,
+                        )
+                    }
+                }
+            });
+            self.started.push((name, thread));
+        }
+    }
+
+    /// Each hook's result and the line it adds to the log, once the
+    /// threads end. A hook whose line never came failed.
+    fn finish(self) -> Vec<(Raw, String)> {
+        let mut results: Vec<(Raw, String)> = self
+            .waiting
+            .into_iter()
+            .map(|hook| {
+                let reason = format!("not run: the console never said `{}`", hook.line);
+                (
+                    Raw::fail(hook.name.to_string(), None, reason),
+                    String::new(),
+                )
+            })
+            .collect();
+        results.extend(self.started.into_iter().map(|(name, thread)| {
+            thread.join().unwrap_or_else(|_| {
+                let reason = "the host's action panicked".to_string();
+                (Raw::fail(name.to_string(), None, reason), String::new())
+            })
+        }));
+        results
     }
 }
 
