@@ -15,6 +15,10 @@ const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
 const HUGE: u64 = 1 << 7;
+/// Marks a leaf the CPU sees as not present that still maps a frame: a
+/// `PROT_NONE` page, which no access may reach, but whose frame the
+/// kernel's own walks still find.
+const NO_ACCESS: u64 = 1 << 9;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const KERNEL_FIRST_SLOT: usize = 256;
@@ -25,6 +29,9 @@ impl Paging for X86_64 {
     }
 
     fn leaf_entry(frame: PhysAddr, flags: PageFlags) -> u64 {
+        if flags.contains(PageFlags::NO_ACCESS) {
+            return frame.as_u64() | NO_ACCESS | NO_EXECUTE;
+        }
         let mut entry = frame.as_u64() | PRESENT;
         if flags.contains(PageFlags::WRITE) {
             entry |= WRITABLE;
@@ -42,7 +49,7 @@ impl Paging for X86_64 {
     }
 
     fn is_present(entry: u64) -> bool {
-        entry & PRESENT != 0
+        entry & (PRESENT | NO_ACCESS) != 0
     }
 
     fn is_table(entry: u64) -> bool {
@@ -92,6 +99,9 @@ impl Paging for X86_64 {
     }
 
     fn leaf_flags(entry: u64) -> PageFlags {
+        if entry & PRESENT == 0 {
+            return PageFlags::READ | PageFlags::NO_ACCESS;
+        }
         let mut flags = PageFlags::READ;
         if entry & WRITABLE != 0 {
             flags = flags | PageFlags::WRITE;

@@ -38,6 +38,9 @@ impl PageFlags {
     pub const USER: Self = Self(1 << 2);
     /// Uncached device memory, for MMIO.
     pub const DEVICE: Self = Self(1 << 3);
+    /// A `PROT_NONE` user page: kept for its contents, out of reach of
+    /// every access through its user address, the kernel's included.
+    pub const NO_ACCESS: Self = Self(1 << 4);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

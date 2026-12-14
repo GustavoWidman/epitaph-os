@@ -659,7 +659,9 @@ fn release_pages(root: PhysAddr, start: VirtAddr, end: VirtAddr) {
 /// mapped, for the kernel only, so it keeps its contents.
 fn page_flags(protection: Protection, writable: bool) -> PageFlags {
     let mut flags = PageFlags::READ;
-    if protection != Protection::NONE {
+    if protection == Protection::NONE {
+        flags = flags | PageFlags::NO_ACCESS;
+    } else {
         flags = flags | PageFlags::USER;
     }
     if writable {
