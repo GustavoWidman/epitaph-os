@@ -4,6 +4,7 @@
 //! and 15 can land there), 0x30 + n I/O APIC input n, 0xf0 the local
 //! APIC timer, 0xff the local APIC spurious vector.
 
+use alloc::vec::Vec;
 use core::{
     ops::RangeInclusive,
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
@@ -11,7 +12,7 @@ use core::{
 
 use super::cpu::{self, outb, read_msr, write_msr};
 use crate::{
-    acpi::Madt,
+    acpi::{IoApic, Madt},
     mm::{paging::map_mmio, PhysAddr},
 };
 
@@ -47,6 +48,7 @@ const IOAPIC_VERSION: u32 = 0x01;
 const IOREDTBL: u32 = 0x10;
 const REDIRECT_ACTIVE_LOW: u32 = 1 << 13;
 const REDIRECT_LEVEL: u32 = 1 << 15;
+const REDIRECT_MASKED: u32 = 1 << 16;
 
 /// The local APIC's MMIO mapping, or zero in x2APIC mode.
 static XAPIC_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -55,7 +57,32 @@ static CONSOLE_VECTOR: AtomicU8 = AtomicU8::new(0);
 pub(super) fn init(madt: &Madt) {
     mask_pic();
     init_local_apic();
-    route_console(madt);
+    let io_apics: Vec<MappedIoApic> = madt.io_apics.iter().map(MappedIoApic::new).collect();
+    route_console(madt, &io_apics);
+}
+
+/// An I/O APIC with every input masked until something routes it.
+struct MappedIoApic {
+    mmio: usize,
+    gsi_base: u32,
+    inputs: u32,
+}
+
+impl MappedIoApic {
+    fn new(io_apic: &IoApic) -> Self {
+        let mmio = map_mmio(PhysAddr::new(io_apic.address), 0x20)
+            .expect("cannot map an I/O APIC")
+            .as_u64() as usize;
+        let inputs = ((io_apic_read(mmio, IOAPIC_VERSION) >> 16) & 0xff) + 1;
+        for input in 0..inputs {
+            io_apic_write(mmio, IOREDTBL + 2 * input, REDIRECT_MASKED);
+        }
+        Self {
+            mmio,
+            gsi_base: io_apic.gsi_base,
+            inputs,
+        }
+    }
 }
 
 fn mask_pic() {
@@ -86,23 +113,17 @@ fn init_local_apic() {
 }
 
 /// Sends the console's ISA IRQ, through any MADT override, to this CPU.
-fn route_console(madt: &Madt) {
+fn route_console(madt: &Madt, io_apics: &[MappedIoApic]) {
     let (gsi, flags) = madt
         .isa_overrides
         .iter()
         .find(|o| o.source == COM1_ISA_IRQ)
         .map_or((u32::from(COM1_ISA_IRQ), 0), |o| (o.gsi, o.flags));
-    let io_apic = madt
-        .io_apics
+    let io_apic = io_apics
         .iter()
-        .filter(|io_apic| io_apic.gsi_base <= gsi)
-        .max_by_key(|io_apic| io_apic.gsi_base)
+        .find(|io_apic| (io_apic.gsi_base..io_apic.gsi_base + io_apic.inputs).contains(&gsi))
         .expect("no I/O APIC serves the console IRQ");
-    let mmio = map_mmio(PhysAddr::new(io_apic.address), 0x20)
-        .expect("cannot map the I/O APIC")
-        .as_u64() as usize;
-    let input = gsi - io_apic.gsi_base;
-    assert!(input <= (io_apic_read(mmio, IOAPIC_VERSION) >> 16) & 0xff);
+    let (mmio, input) = (io_apic.mmio, gsi - io_apic.gsi_base);
 
     // MPS INTI flags: polarity 0b11 is active low and trigger 0b11 is
     // level; anything else keeps the ISA default, active high and edge.
