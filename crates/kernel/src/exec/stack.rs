@@ -78,7 +78,7 @@ pub(super) fn build(
         (AuxType::AT_PHNUM, program.phnum as u64),
         (
             AuxType::AT_BASE,
-            interpreter.map_or(0, |interpreter| interpreter.base.as_u64()),
+            interpreter.map_or(0, |interpreter| interpreter.bias),
         ),
         (AuxType::AT_FLAGS, 0),
         (AuxType::AT_ENTRY, program.entry.as_u64()),
