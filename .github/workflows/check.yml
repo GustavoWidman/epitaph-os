@@ -54,6 +54,7 @@ jobs:
       - name: Every test on Epitaph and the userspace suite on Linux, both architectures
         env:
           EPITAPH_TIMEOUT_SCALE: "4"
+          EPITAPH_SHARED_HOST: "1"
         run: nix develop -c cargo xtask test --json build/test-results.json
       - name: Keep the boot logs
         if: always()

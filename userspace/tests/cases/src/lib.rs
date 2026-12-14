@@ -9,6 +9,19 @@ pub fn fail(message: impl Display) -> ! {
     std::process::exit(1);
 }
 
+/// Ends the test as skipped, with `message` as the reason.
+pub fn skip(message: impl Display) -> ! {
+    eprintln!("{message}");
+    std::process::exit(77);
+}
+
+/// Whether the image runs on a host that other work shares, where `xtask`
+/// wrote `/etc/test-shared-host`: wall-clock comparisons there measure the
+/// host as much as the kernel.
+pub fn shared_host() -> bool {
+    std::path::Path::new("/etc/test-shared-host").exists()
+}
+
 /// The libc calls and constants the process, pipe and signal tests share. The
 /// constants have the same values on x86_64 and aarch64.
 pub mod sys {

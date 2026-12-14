@@ -11,10 +11,14 @@
 //! on an idle host, 2.8-3.9 over 18 with every host core busy, and 2.1-8.8
 //! over 12 with three busy loops per host core. Kept on one CPU the threads
 //! take 185-240 ms, not 160, from switching between them.
+//!
+//! On a shared host, such as a CI runner with fewer cores than the boots it
+//! runs at once have vCPUs, no host core is free to run a second vCPU, and
+//! Linux shows no speedup either: there a miss skips with the numbers.
 
 use std::time::Duration;
 
-use cases::{cpu, fail};
+use cases::{cpu, fail, shared_host, skip};
 
 const MAX_THREADS: usize = 4;
 /// The work of one thread.
@@ -44,9 +48,13 @@ fn main() {
             return;
         }
     }
-    fail(format!(
+    let message = format!(
         "{threads} threads spread over {} CPUs ran {} times as fast as on one, expected {min_speedup:.2}",
         cpus.len(),
         speedups.join(", ")
-    ));
+    );
+    if shared_host() {
+        skip(format!("shared host: {message}"));
+    }
+    fail(message);
 }
