@@ -1,6 +1,7 @@
 //! Header formats: parsing that checks every length against the bytes
 //! present, and encoding into a caller's buffer.
 
+pub mod arp;
 pub mod ethernet;
 pub mod icmp;
 pub mod ipv4;
