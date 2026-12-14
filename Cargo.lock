@@ -225,6 +225,10 @@ dependencies = [
 
 [[package]]
 name = "gpt"
+version = "0.43.0"
+
+[[package]]
+name = "gpt"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3696fafb1ecdcc2ae3ce337de73e9202806068594b77d22fdf2f3573c5ec2219"
@@ -853,7 +857,7 @@ version = "0.43.0"
 dependencies = [
  "clap",
  "cpio",
- "gpt",
+ "gpt 4.1.0",
  "regex",
 ]
 

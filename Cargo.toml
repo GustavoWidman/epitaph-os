@@ -4,6 +4,7 @@ members = [
   "crates/boot",
   "crates/cpio",
   "crates/ext4",
+  "crates/gpt",
   "crates/kernel",
   "crates/loader",
   "crates/tty",
