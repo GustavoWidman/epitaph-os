@@ -419,7 +419,9 @@ impl<S: BlockSource> Filesystem<S> {
             inode.size = size;
             return self.put_inline(inode, &data);
         }
-        if size < inode.size && self.has_data_blocks(inode) {
+        // Like Linux, a size no larger than the file's also drops blocks
+        // past it, such as `fallocate` with `KEEP_SIZE` left there.
+        if size <= inode.size && self.has_data_blocks(inode) {
             let first = size.div_ceil(bs);
             if inode.has_extents() {
                 self.remove_extents(inode, first, LOGICAL_LIMIT)?;
@@ -873,6 +875,87 @@ impl<S: BlockSource> Filesystem<S> {
                 self.write_inode(&inode)?;
             }
         }
+        Ok(())
+    }
+}
+
+/// `orphan_file`: Linux keeps orphans in a file of inode-number slots.
+const COMPAT_ORPHAN_FILE: u32 = 0x1000;
+/// `orphan_present`: the orphan file may hold entries.
+const RO_COMPAT_ORPHAN_PRESENT: u32 = 0x10000;
+/// `s_orphan_file_inum`.
+const ORPHAN_FILE_INUM_AT: usize = 0x280;
+/// The magic of the 8-byte tail of each orphan file block, before its
+/// checksum.
+const ORPHAN_BLOCK_MAGIC: u32 = 0x0b10_ca04;
+const ORPHAN_TAIL_LEN: usize = 8;
+
+impl<S: BlockSource> Filesystem<S> {
+    /// Frees the inodes Linux left in the orphan file when it crashed, or
+    /// cuts those that still have links to their size, empties the file
+    /// and clears `orphan_present`, as Linux does at mount. This writer
+    /// keeps its own orphans on the superblock's list.
+    pub(crate) fn release_orphan_file(&mut self) -> Result<(), Error> {
+        if self.sb.compat & COMPAT_ORPHAN_FILE == 0 {
+            return Ok(());
+        }
+        let ino = le32(self.sb_mut()?, ORPHAN_FILE_INUM_AT);
+        if ino == 0 || ino > self.sb.inodes_count {
+            return Err(Error::Corrupt("orphan file inode"));
+        }
+        let file = self.load(ino)?;
+        let block_size = self.sb.block_size as usize;
+        let slots = (block_size - ORPHAN_TAIL_LEN) / 4;
+        let blocks = file.size / block_size as u64;
+        if blocks > 1024 {
+            return Err(Error::Corrupt("orphan file size"));
+        }
+        let mut orphans = Vec::new();
+        for logical in 0..blocks {
+            let physical = self
+                .map(&file, logical)?
+                .physical
+                .ok_or(Error::Corrupt("orphan file hole"))?;
+            let found: Vec<u32> = {
+                let block = self.read_block(physical)?;
+                if le32(&block, block_size - ORPHAN_TAIL_LEN) != ORPHAN_BLOCK_MAGIC {
+                    return Err(Error::Corrupt("orphan file block magic"));
+                }
+                (0..slots)
+                    .map(|slot| le32(&block, slot * 4))
+                    .filter(|&orphan| orphan != 0)
+                    .collect()
+            };
+            if found.is_empty() {
+                continue;
+            }
+            orphans.extend(found);
+            let block = self.block_mut(physical)?;
+            block[..slots * 4].fill(0);
+            if self.sb.csum_seed.is_some() {
+                let mut sum = crate::crc::crc32c(file.csum_seed, &physical.to_le_bytes());
+                let block = self.block_mut(physical)?;
+                sum = crate::crc::crc32c(sum, &block[..slots * 4]);
+                set32(block, block_size - 4, sum);
+            }
+        }
+        let now = self.state()?.now;
+        for orphan in orphans {
+            if orphan > self.sb.inodes_count || orphan == ino {
+                return Err(Error::Corrupt("orphan file entry"));
+            }
+            let mut inode = self.load(orphan)?;
+            if inode.links == 0 {
+                self.release(orphan, now)?;
+            } else {
+                let size = inode.size;
+                self.truncate_inode(&mut inode, size)?;
+                self.write_inode(&inode)?;
+            }
+        }
+        let sb = self.sb_mut()?;
+        let ro_compat = le32(sb, 0x64) & !RO_COMPAT_ORPHAN_PRESENT;
+        set32(sb, 0x64, ro_compat);
         Ok(())
     }
 }

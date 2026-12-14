@@ -376,7 +376,7 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Filesystem block `block`.
-    fn read_block(&self, block: u64) -> Result<Bytes<'_, S::Bytes>, Error> {
+    pub(crate) fn read_block(&self, block: u64) -> Result<Bytes<'_, S::Bytes>, Error> {
         if block >= self.sb.blocks_count {
             return Err(Error::Corrupt("block number"));
         }

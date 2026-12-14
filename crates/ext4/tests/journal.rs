@@ -181,3 +181,61 @@ fn hostile(logged: Vec<u8>) {
         }
     }
 }
+
+/// The inode number `debugfs` shows for `path`.
+fn ino_of(image: &[u8], path: &str) -> u32 {
+    let text = rw::debugfs(image, &format!("stat {path}"));
+    let at = text.find("Inode: ").expect("debugfs shows the inode") + 7;
+    text[at..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Inodes Linux left in its orphan file when it crashed are released at
+/// mount: one without links is freed, one with links loses the blocks
+/// past its size. The emptied orphan file block keeps a valid checksum
+/// and `orphan_present` goes, so e2fsck finds the image clean.
+#[test]
+fn releases_the_orphan_file() {
+    let features = format!("none,{}", rw::EXT4);
+    let image = rw::mkfs_tree(
+        32 * MIB,
+        &["-b", "4096", "-I", "256", "-O", &features],
+        &[
+            ("gone", &rw::pattern(1, 50_000)),
+            ("cut", &rw::pattern(2, 50_000)),
+        ],
+    );
+    let (gone, cut) = (ino_of(&image, "/gone"), ino_of(&image, "/cut"));
+    let mut image = rw::debugfs_script(
+        &image,
+        &format!("unlink /gone\nsif <{gone}> links_count 0\nsif /cut size 5000\nfeature orphan_present\n"),
+        &[],
+    );
+    let orphan_file = u32::from_le_bytes(image[1024 + 0x280..1024 + 0x284].try_into().unwrap());
+    assert_ne!(orphan_file, 0, "mke2fs made no orphan file");
+    let text = rw::debugfs(&image, &format!("bmap <{orphan_file}> 0"));
+    let block: usize = text.trim().parse().expect("debugfs maps the orphan file");
+    image[block * 4096..block * 4096 + 4].copy_from_slice(&gone.to_le_bytes());
+    image[block * 4096 + 4..block * 4096 + 8].copy_from_slice(&cut.to_le_bytes());
+    assert!(
+        !rw::fsck(&image).0,
+        "e2fsck finds nothing to do in the orphan file"
+    );
+
+    let dev = Mem::new(image);
+    let mut fs = Filesystem::mount(dev.clone(), rw::at(1_800_000_000)).expect("mount");
+    fs.unmount().unwrap();
+    drop(fs);
+    let image = dev.bytes();
+    rw::assert_clean(&image);
+    let fs = Filesystem::open(Mem::new(image), Options { read_only: true }).unwrap();
+    assert_eq!(fs.inode(cut).unwrap().size, 5000);
+    assert!(
+        fs.inode(gone).is_err(),
+        "the orphan without links is still in use"
+    );
+}
