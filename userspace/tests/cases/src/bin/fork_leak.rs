@@ -44,7 +44,10 @@ fn free_kib() -> i64 {
     let mut info: SysInfo = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is a valid out pointer of the kernel's layout.
     if unsafe { sysinfo(&mut info) } != 0 {
-        fail(format!("sysinfo failed: {}", std::io::Error::last_os_error()));
+        fail(format!(
+            "sysinfo failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     (info.freeram * u64::from(info.mem_unit.max(1)) / 1024) as i64
 }
