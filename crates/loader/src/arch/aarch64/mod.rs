@@ -5,6 +5,7 @@ use uefi::{cstr16, CStr16, Status};
 use crate::paging::{allocate_table, Access};
 
 pub(crate) const KERNEL_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\kernel-aarch64.elf");
+pub(crate) const INITRAMFS_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\initramfs-aarch64.cpio");
 
 const VALID: u64 = 1 << 0;
 const TABLE_OR_PAGE: u64 = 1 << 1;

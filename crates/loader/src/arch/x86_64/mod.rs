@@ -5,6 +5,7 @@ use uefi::{cstr16, CStr16, Status};
 use crate::paging::Access;
 
 pub(crate) const KERNEL_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\kernel-x86_64.elf");
+pub(crate) const INITRAMFS_PATH: &CStr16 = cstr16!(r"\EFI\epitaph\initramfs-x86_64.cpio");
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
