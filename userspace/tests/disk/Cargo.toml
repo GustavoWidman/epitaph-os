@@ -7,3 +7,13 @@ publish.workspace = true
 
 [dependencies]
 cases = { path = "../cases" }
+
+# Programs xtask runs in boots of their own, not in the disk suite: they
+# live outside src/bin, where every program is a test of the suite.
+[[bin]]
+name = "crash"
+path = "src/crash.rs"
+
+[[bin]]
+name = "pressure"
+path = "src/pressure.rs"

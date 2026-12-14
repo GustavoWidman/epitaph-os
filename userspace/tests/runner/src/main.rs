@@ -1,8 +1,9 @@
 //! `/init` of a test initramfs: brings the loopback interface up, runs every
-//! test under `/tests`, reports each one on the console in the result
-//! protocol of `docs/testing.md` as part of the suite `/etc/test-suite`
-//! names, and powers the machine off, with a disk root remounted read-only
-//! first so that it is clean.
+//! test under `/tests`, or the ones `/etc/test-run` lists as
+//! `name program args...` lines, reports each one on the console in the
+//! result protocol of `docs/testing.md` as part of the suite
+//! `/etc/test-suite` names, and powers the machine off, with a disk root
+//! remounted read-only first so that it is clean.
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
 use std::fs::{self, File, OpenOptions};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 const TESTS_DIR: &str = "/tests";
 const SUITE_PATH: &str = "/etc/test-suite";
+const RUN_PATH: &str = "/etc/test-run";
 const OUTPUT_PATH: &str = "/tmp/.ept-test-output";
 const DEADLINE_PATH: &str = "/etc/test-deadline-ms";
 /// How long a test may run when the image does not say.
@@ -198,8 +200,21 @@ fn loopback_up() {
     }
 }
 
-/// Every file under `/tests` in name order, with the command that runs it.
+/// The tests `/etc/test-run` lists, or else every file under `/tests` in
+/// name order, with the command that runs each.
 fn discover() -> Vec<(String, Command)> {
+    if let Ok(text) = fs::read_to_string(RUN_PATH) {
+        return text
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                let name = words.next()?;
+                let mut command = Command::new(words.next()?);
+                command.args(words);
+                Some((name.to_owned(), command))
+            })
+            .collect();
+    }
     let mut files: Vec<String> = fs::read_dir(TESTS_DIR)
         .map(|dir| {
             dir.filter_map(Result::ok)

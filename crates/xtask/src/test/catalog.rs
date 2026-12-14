@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 
-use super::boot::DISK_CHECKS;
 use super::expect::{self, Script};
 use crate::commands::{DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::platform::{ExceptionKind, Target};
@@ -50,16 +49,21 @@ pub(crate) enum Image {
     /// writes a copy of its own, which the host checks with `e2fsck` and
     /// against what the tests say they wrote once the machine is off.
     Disk,
+    /// The disk image on a small machine whose one program,
+    /// `/libexec/pressure`, takes most of its memory and then writes and
+    /// reads back a file larger than what is left.
+    Pressure,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
         Self::Disk,
+        Self::Pressure,
         Self::Default,
     ];
 
@@ -69,6 +73,7 @@ impl Image {
             Self::User => "user",
             Self::Nix => "nix",
             Self::Disk => "disk",
+            Self::Pressure => "pressure",
             Self::Default => "default",
         }
     }
@@ -84,6 +89,7 @@ impl Image {
             Self::User => Some("user"),
             Self::Nix => Some("nix"),
             Self::Disk => Some("disk"),
+            Self::Pressure => Some("pressure"),
             Self::Default => None,
         }
     }
@@ -104,18 +110,88 @@ impl Image {
     /// The memory of its machine, as QEMU's `-m` takes it. The nix image
     /// holds its store twice while booting: once as the archive and once
     /// unpacked. The disk image caches what it reads of its disk.
-    pub(crate) fn memory(self) -> &'static str {
+    pub(crate) fn memory(self) -> String {
         match self {
-            Self::Nix | Self::Disk => "2G",
-            _ => DEFAULT_MEMORY,
+            Self::Nix | Self::Disk => "2G".to_string(),
+            Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
+            _ => DEFAULT_MEMORY.to_string(),
+        }
+    }
+
+    /// Whether it boots from a copy of the data disk.
+    pub(crate) fn uses_disk(self) -> bool {
+        matches!(self, Self::Disk | Self::Pressure)
+    }
+
+    /// The results the host adds once the machine is off, from its checks
+    /// of the disk the boot leaves.
+    pub(crate) fn host_checks(self) -> &'static [&'static str] {
+        match self {
+            Self::Disk => &["disk::fsck", "disk::written"],
+            Self::Pressure => &["pressure::fsck"],
+            _ => &[],
+        }
+    }
+
+    /// Files the host puts in `/etc` of the boot's disk before it boots:
+    /// the suite and the tests the runner runs in place of `/tests`.
+    pub(crate) fn etc(self) -> Vec<(&'static str, String)> {
+        match self {
+            Self::Pressure => vec![
+                ("test-suite", "pressure\n".to_string()),
+                (
+                    "test-run",
+                    format!(
+                        "{PRESSURE_TEST} /libexec/pressure {PRESSURE_FILE_MIB} {PRESSURE_FREE_MIB}\n"
+                    ),
+                ),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The protocol tests it runs that no suite of `userspace/tests` lists.
+    fn own_tests(self) -> Vec<String> {
+        match self {
+            Self::Pressure => vec![format!("pressure::{PRESSURE_TEST}")],
+            _ => Vec::new(),
         }
     }
 }
+
+/// The pressure boot's memory, the file it writes and the memory its
+/// program leaves free before it writes, all in MiB.
+const PRESSURE_MEMORY_MIB: u32 = 256;
+const PRESSURE_FILE_MIB: u32 = 64;
+const PRESSURE_FREE_MIB: u32 = 24;
+const PRESSURE_TEST: &str = "write_beyond_memory";
+
+/// A crash test: `writer` runs `/libexec/crash` on a copy of the disk
+/// until the host kills the machine at a point `seed` picks; `checker`
+/// then boots the same disk, which replays the journal, and lists what
+/// survived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Crash {
+    pub(crate) writer: Kernel,
+    pub(crate) checker: Kernel,
+    pub(crate) seed: u64,
+}
+
+/// The crash tests of each kernel pair, by seed: each kernel's own crashes,
+/// each replaying the other's, and Linux's own as a baseline.
+const CRASHES: [(Kernel, Kernel, u64); 4] = [
+    (Kernel::Epitaph, Kernel::Epitaph, 3),
+    (Kernel::Epitaph, Kernel::Linux, 2),
+    (Kernel::Linux, Kernel::Epitaph, 2),
+    (Kernel::Linux, Kernel::Linux, 1),
+];
 
 #[derive(Clone, Copy)]
 pub(crate) enum BootKind {
     Image(Image),
     Exception(ExceptionKind),
+    /// Two boots of one disk with a kill between them.
+    Crash(Crash),
 }
 
 /// One QEMU instance.
@@ -137,6 +213,12 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Image(image) => format!("boot::{}", image.as_str()),
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
+            BootKind::Crash(crash) => format!(
+                "crash::{}-{}::seed-{}",
+                crash.writer.as_str(),
+                crash.checker.as_str(),
+                crash.seed
+            ),
         }
     }
 
@@ -155,6 +237,14 @@ impl Boot<'_> {
         std::iter::once(self.name())
             .chain(self.expected.iter().cloned())
             .chain(self.scripts.iter().map(|script| script.name.clone()))
+    }
+
+    /// The kernels it boots.
+    pub(crate) fn kernels(&self) -> Vec<Kernel> {
+        match self.kind {
+            BootKind::Crash(crash) => vec![crash.writer, crash.checker],
+            _ => vec![self.kernel],
+        }
     }
 
     /// Whether it reports tests that only the guest knows of.
@@ -210,7 +300,7 @@ impl Suites {
             Image::User => &self.user,
             Image::Nix => &self.nix,
             Image::Disk => &self.disk,
-            Image::Ktest | Image::Default => &[],
+            Image::Ktest | Image::Pressure | Image::Default => &[],
         }
     }
 }
@@ -275,9 +365,8 @@ pub(crate) fn boots<'a>(
                     .iter()
                     .map(|test| format!("{}::{}", image.as_str(), test.name()))
                     .collect();
-                if image == Image::Disk {
-                    expected.extend(DISK_CHECKS.map(String::from));
-                }
+                expected.extend(image.own_tests());
+                expected.extend(image.host_checks().iter().map(|name| name.to_string()));
                 if image.suite().is_none() && scripts.is_empty() {
                     continue;
                 }
@@ -288,6 +377,29 @@ pub(crate) fn boots<'a>(
                     kind: BootKind::Image(image),
                     scripts: scripts.clone(),
                     expected: expected.clone(),
+                }));
+            }
+            for (writer, checker, seeds) in CRASHES {
+                // A pair runs once, under Epitaph's name if it boots Epitaph.
+                let owner = if writer == Kernel::Epitaph || checker == Kernel::Epitaph {
+                    Kernel::Epitaph
+                } else {
+                    Kernel::Linux
+                };
+                if owner != kernel || !kernels.contains(&writer) || !kernels.contains(&checker) {
+                    continue;
+                }
+                boots.extend((1..=seeds).map(|seed| Boot {
+                    kernel,
+                    target,
+                    cpus: DEFAULT_CPUS,
+                    kind: BootKind::Crash(Crash {
+                        writer,
+                        checker,
+                        seed,
+                    }),
+                    scripts: Vec::new(),
+                    expected: Vec::new(),
                 }));
             }
             if kernel == Kernel::Epitaph {

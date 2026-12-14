@@ -54,7 +54,9 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
         BootKind::Image(Image::Ktest) => (KernelBuild::Ktest, Initramfs::Default),
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
-        BootKind::Image(Image::Disk) => (KernelBuild::Default, Initramfs::Disk),
+        BootKind::Image(Image::Disk | Image::Pressure) | BootKind::Crash(_) => {
+            (KernelBuild::Default, Initramfs::Disk)
+        }
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
         BootKind::Exception(_) => (KernelBuild::Probe, Initramfs::Default),
     }
@@ -102,7 +104,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
         build_initramfs(target)?;
         let needs = |initramfs, kernel: Option<Kernel>| {
             boots.iter().any(|boot| {
-                parts(boot.kind).1 == initramfs && kernel.is_none_or(|kernel| kernel == boot.kernel)
+                parts(boot.kind).1 == initramfs
+                    && kernel.is_none_or(|kernel| boot.kernels().contains(&kernel))
             })
         };
         let (user, nix, disk) = (
@@ -124,7 +127,15 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     build_test_initramfs(target, "nix", &runner, &tests, Some(&store))?;
                 }
                 if disk {
-                    build_disk(target, &runner, &files(&suites.disk, &binaries), &store)?;
+                    let programs =
+                        ["crash", "pressure"].map(|name| (name.to_string(), binaries.join(name)));
+                    build_disk(
+                        target,
+                        &runner,
+                        &files(&suites.disk, &binaries),
+                        &programs,
+                        &store,
+                    )?;
                 }
             }
         }
@@ -137,7 +148,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
 
         let epitaph: Vec<BootKind> = boots
             .iter()
-            .filter(|boot| boot.kernel == Kernel::Epitaph)
+            .filter(|boot| boot.kernels().contains(&Kernel::Epitaph))
             .map(|boot| boot.kind)
             .collect();
         if epitaph.is_empty() {

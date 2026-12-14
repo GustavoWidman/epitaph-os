@@ -5,6 +5,7 @@
 mod boot;
 mod build;
 mod catalog;
+mod crash;
 mod expect;
 mod protocol;
 mod report;

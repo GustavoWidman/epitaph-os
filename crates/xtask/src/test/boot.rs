@@ -65,11 +65,12 @@ pub(crate) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
                     tail: None,
                 },
             };
-            if image == Image::Disk {
-                report.results.extend(check_disk(work_dir));
+            if image.uses_disk() {
+                report.results.extend(check_disk(image, work_dir));
             }
             return report;
         }
+        BootKind::Crash(crash) => return super::crash::run(boot, crash, work_dir, log),
     };
     let _ = fs::write(log, &output);
     let elapsed = start.elapsed();
@@ -85,41 +86,60 @@ pub(crate) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     }
 }
 
-struct Session {
-    child: Child,
+/// A running QEMU, its console and stderr arriving on `rx`.
+pub(super) struct Session {
+    pub(super) child: Child,
     stdin: ChildStdin,
-    rx: mpsc::Receiver<QemuOutput>,
+    pub(super) rx: mpsc::Receiver<QemuOutput>,
 }
 
 impl Session {
     fn start(boot: &Boot, work_dir: &Path) -> Result<Self, String> {
         let BootKind::Image(image) = boot.kind else {
-            unreachable!("exception boots have their own driver")
+            unreachable!("exception and crash boots have their own drivers")
         };
         fs::create_dir_all(work_dir)
             .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
-        let data_disk = match image {
-            Image::Disk => Some(copy_disk(boot.target, work_dir)?),
-            _ => None,
+        let data_disk = if image.uses_disk() {
+            let disk = copy_disk(boot.target, work_dir)?;
+            let etc = image.etc();
+            let etc: Vec<(&str, &[u8])> = etc
+                .iter()
+                .map(|(name, text)| (*name, text.as_bytes()))
+                .collect();
+            disk::set_etc(&disk, work_dir, &etc)?;
+            Some(disk)
+        } else {
+            None
         };
-        let mut command = match boot.kernel {
+        Self::spawn(
+            boot.kernel,
+            boot,
+            data_disk.as_deref(),
+            &image.memory(),
+            work_dir,
+        )
+    }
+
+    /// Boots `kernel` with the image `boot` runs, and `data_disk` if any.
+    pub(super) fn spawn(
+        kernel: Kernel,
+        boot: &Boot,
+        data_disk: Option<&Path>,
+        memory: &str,
+        work_dir: &Path,
+    ) -> Result<Self, String> {
+        let mut command = match kernel {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
                 let disk = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
-                qemu_command(
-                    boot.target,
-                    &vars,
-                    &disk,
-                    data_disk.as_deref(),
-                    image.memory(),
-                    boot.cpus,
-                )?
+                qemu_command(boot.target, &vars, &disk, data_disk, memory, boot.cpus)?
             }
             Kernel::Linux => linux_command(
                 boot.target,
-                &initramfs_path(boot.target, boot.kernel, boot.kind),
-                data_disk.as_deref(),
-                image.memory(),
+                &initramfs_path(boot.target, kernel, boot.kind),
+                data_disk,
+                memory,
                 boot.cpus,
             )?,
         };
@@ -141,7 +161,7 @@ impl Session {
     fn run(mut self, boot: &Boot, log: &Path) -> Report {
         let start = Instant::now();
         let BootKind::Image(image) = boot.kind else {
-            unreachable!("exception boots have their own driver")
+            unreachable!("exception and crash boots have their own drivers")
         };
         let mut suite = image.suite().map(Suite::new);
         let mut driver = Driver::new(&boot.scripts, start);
@@ -252,7 +272,7 @@ impl Session {
             results.extend(suite.finish(&why));
         }
         for name in &boot.expected {
-            if DISK_CHECKS.contains(&name.as_str()) {
+            if image.host_checks().contains(&name.as_str()) {
                 continue;
             }
             if !results.iter().any(|result| &result.name == name) {
@@ -274,28 +294,27 @@ impl Session {
     }
 }
 
-/// The results the host adds to a disk boot's once the machine is off.
-pub(crate) const DISK_CHECKS: [&str; 2] = ["disk::fsck", "disk::written"];
-
-/// The host's checks of the disk a disk boot leaves: `disk::fsck`, that
-/// `e2fsck -fn` finds it clean, and `disk::written`, that the files the
-/// tests wrote under `/written` hold what they say.
-fn check_disk(work_dir: &Path) -> Vec<Raw> {
-    let image = work_dir.join(DISK);
-    let checked = |name: &str, check: &dyn Fn() -> Result<(), String>| {
-        let start = Instant::now();
-        match check() {
-            Ok(()) => Raw::pass(name.to_string(), start.elapsed()),
-            Err(reason) => Raw::fail(name.to_string(), Some(start.elapsed()), reason),
-        }
-    };
-    let [fsck, written] = DISK_CHECKS;
-    vec![
-        checked(fsck, &|| disk::fsck(&image)),
-        checked(written, &|| {
-            disk::check_written(&image, "/written", &work_dir.join("written"))
-        }),
-    ]
+/// The host's checks of the disk a boot of `image` leaves, as
+/// `Image::host_checks` names them: that `e2fsck -fn` finds it clean, and
+/// that the files the tests wrote under `/written` hold what they say.
+fn check_disk(image: Image, work_dir: &Path) -> Vec<Raw> {
+    let disk = work_dir.join(DISK);
+    image
+        .host_checks()
+        .iter()
+        .map(|&name| {
+            let start = Instant::now();
+            let checked = if name.ends_with("::fsck") {
+                disk::fsck(&disk)
+            } else {
+                disk::check_written(&disk, "/written", &work_dir.join("written"))
+            };
+            match checked {
+                Ok(()) => Raw::pass(name.to_string(), start.elapsed()),
+                Err(reason) => Raw::fail(name.to_string(), Some(start.elapsed()), reason),
+            }
+        })
+        .collect()
 }
 
 /// The disk image's file in a boot's work directory.
