@@ -7,7 +7,8 @@
 . /etc/test-net
 console=/dev/console
 [ -w "$console" ] || console=/dev/stderr
-fail() { echo "$*" >&2; exit 1; }
+# The reason is the last line of output: the outputs it quotes go on one.
+fail() { echo "$*" | tr "\n" " " >&2; echo >&2; exit 1; }
 
 cat > /tmp/udhcpc-timed.sh <<'SCRIPT'
 #!/bin/sh
