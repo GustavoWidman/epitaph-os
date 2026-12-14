@@ -3,7 +3,10 @@
 //! `userspace/rootfs/` on top. The test initramfs adds the test runner as
 //! `/init`, the userspace tests under `/tests` and the name of their suite in
 //! `/etc/test-suite`; the nix image's adds a nix store under `/nix/store`,
-//! with the programs' commands linked from `/nix/profile/bin`.
+//! with the programs' commands linked from `/nix/profile/bin`. The disk boot
+//! keeps the test files on its disk instead, written out as a directory tree
+//! for `mke2fs`, and boots an initramfs whose `/init` mounts that disk and
+//! switches to it.
 //!
 //! Every entry has uid and gid 0, mtime 0 and an inode number given by its
 //! position in path order, so the archive depends only on its inputs.
@@ -76,6 +79,62 @@ pub(crate) fn build_test_initramfs(
     tests: &[(String, PathBuf)],
     store: Option<&Store>,
 ) -> Result<PathBuf, String> {
+    let extra = test_files(suite, runner, tests, store)?;
+    let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
+    write(target, test_initramfs_path(target, suite), archive)
+}
+
+/// Writes the files of the test initramfs of `suite` as a directory tree
+/// under `dir`, which must not exist. `/dev` is left empty: an unprivileged
+/// host cannot make device nodes, and the guest mounts devtmpfs there.
+pub(crate) fn write_test_root(
+    target: Target,
+    suite: &str,
+    runner: &Path,
+    tests: &[(String, PathBuf)],
+    store: Option<&Store>,
+    dir: &Path,
+) -> Result<(), String> {
+    let extra = test_files(suite, runner, tests, store)?;
+    let tree = tree(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
+    write_dir(&tree, dir)
+}
+
+/// The initramfs of the disk boot: busybox and the `/init` of
+/// `userspace/disk-initramfs`, which mounts the disk at `/newroot` and
+/// switches to it, with `modules` as `(file name, contents)` under
+/// `/lib/modules`, where `/init` loads them in name order. It is written as
+/// `initramfs-<name>.cpio`.
+pub(crate) fn build_disk_initramfs(
+    target: Target,
+    name: &str,
+    modules: &[(String, Vec<u8>)],
+) -> Result<PathBuf, String> {
+    let mut extra = Tree::new();
+    for dir in ["newroot", "lib", "lib/modules"] {
+        extra.insert(dir.to_string(), Node::Directory { permissions: 0o755 });
+    }
+    for (file, data) in modules {
+        extra.insert(
+            format!("lib/modules/{file}"),
+            Node::File {
+                permissions: 0o644,
+                data: data.clone(),
+            },
+        );
+    }
+    let overlay = workspace_root().join("userspace").join("disk-initramfs");
+    let archive = archive(&required_env(target.busybox_env())?, &overlay, extra)?;
+    write(target, test_initramfs_path(target, name), archive)
+}
+
+/// What the test initramfs of `suite` adds to the default one.
+fn test_files(
+    suite: &str,
+    runner: &Path,
+    tests: &[(String, PathBuf)],
+    store: Option<&Store>,
+) -> Result<Tree, String> {
     let mut extra = Tree::new();
     extra.insert(
         "init".to_string(),
@@ -120,8 +179,7 @@ pub(crate) fn build_test_initramfs(
     if let Some(store) = store {
         add_store(&mut extra, store)?;
     }
-    let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
-    write(target, test_initramfs_path(target, suite), archive)
+    Ok(extra)
 }
 
 /// Whether `EPITAPH_SHARED_HOST` says other work shares this host's cores,
@@ -147,6 +205,11 @@ fn overlay_dir() -> PathBuf {
 }
 
 fn archive(busybox_root: &Path, overlay: &Path, extra: Tree) -> Result<Vec<u8>, String> {
+    let tree = tree(busybox_root, overlay, extra)?;
+    write_archive(&tree).map_err(|err| format!("failed to encode initramfs: {err}"))
+}
+
+fn tree(busybox_root: &Path, overlay: &Path, extra: Tree) -> Result<Tree, String> {
     let mut tree = Tree::new();
     for (path, permissions) in SKELETON {
         tree.insert(path.to_string(), Node::Directory { permissions });
@@ -162,7 +225,7 @@ fn archive(busybox_root: &Path, overlay: &Path, extra: Tree) -> Result<Vec<u8>, 
     add_overlay(&mut tree, overlay, "")?;
     tree.extend(extra);
     check_parents(&tree)?;
-    write_archive(&tree).map_err(|err| format!("failed to encode initramfs: {err}"))
+    Ok(tree)
 }
 
 fn add_busybox(tree: &mut Tree, root: &Path) -> Result<(), String> {
@@ -322,6 +385,53 @@ fn check_parents(tree: &Tree) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Writes `tree` under `root`, leaving out device nodes. Directory modes are
+/// set last, deepest first, so that a read-only directory is filled before it
+/// closes.
+fn write_dir(tree: &Tree, root: &Path) -> Result<(), String> {
+    fs::create_dir(root).map_err(|err| format!("failed to create {}: {err}", root.display()))?;
+    for (path, node) in tree {
+        let path = root.join(path);
+        let written = match node {
+            Node::Directory { .. } => fs::create_dir(&path),
+            Node::File { permissions, data } => {
+                fs::write(&path, data).and_then(|()| set_mode(&path, *permissions))
+            }
+            Node::Symlink { target } => symlink(target, &path),
+            Node::CharDevice { .. } => Ok(()),
+        };
+        written.map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    }
+    for (path, node) in tree.iter().rev() {
+        if let Node::Directory { permissions } = node {
+            let path = root.join(path);
+            set_mode(&path, *permissions)
+                .map_err(|err| format!("failed to set the mode of {}: {err}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, permissions: u32) -> std::io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(permissions))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symlink(target: &str, path: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, path)
+}
+
+#[cfg(not(unix))]
+fn symlink(_: &str, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("symbolic links need a Unix host"))
 }
 
 fn write_archive(tree: &Tree) -> std::io::Result<Vec<u8>> {

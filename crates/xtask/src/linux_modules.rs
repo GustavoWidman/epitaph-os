@@ -1,0 +1,162 @@
+//! The Linux modules the disk boot loads before it mounts its disk: the PCI
+//! transport of virtio, the virtio block driver and ext4, with every module
+//! they depend on. A module the kernel has built in needs nothing.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::nix_store;
+use crate::platform::Target;
+use crate::utils::{path_as_str, required_env};
+
+const WANTED: [&str; 3] = ["virtio_pci", "virtio_blk", "ext4"];
+
+/// Fetches the modules of the Linux kernel of `target` and returns those the
+/// disk boot loads, decompressed, as `(file name, contents)`, named so that
+/// name order loads each one after the modules it needs.
+pub(crate) fn disk_modules(target: Target) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let store = required_env(target.linux_modules_env())?;
+    nix_store::realize(
+        &[path_as_str(&store)?.to_string()],
+        &format!("the Linux modules for {}", target.as_str()),
+    )?;
+    let dir = release_dir(&store.join("lib").join("modules"))?;
+    let read = |name: &str| {
+        fs::read_to_string(dir.join(name))
+            .map_err(|err| format!("failed to read {}: {err}", dir.join(name).display()))
+    };
+    let order = load_order(&read("modules.dep")?, &read("modules.builtin")?, &WANTED)?;
+    order
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            let name = format!("{index:02}-{}.ko", module_name(file));
+            Ok((name, decompress(&dir.join(file))?))
+        })
+        .collect()
+}
+
+/// The one directory under `lib/modules`, named after the kernel release.
+fn release_dir(modules: &Path) -> Result<PathBuf, String> {
+    let entries: Vec<PathBuf> = fs::read_dir(modules)
+        .map_err(|err| format!("failed to list {}: {err}", modules.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    match entries.as_slice() {
+        [dir] => Ok(dir.clone()),
+        _ => Err(format!(
+            "expected one kernel release under {}, found {}",
+            modules.display(),
+            entries.len()
+        )),
+    }
+}
+
+/// The module files of `modules.dep` that load `wanted`, each after the
+/// modules it needs. `builtin` is `modules.builtin`: a wanted module listed
+/// there loads nothing.
+fn load_order(dep: &str, builtin: &str, wanted: &[&str]) -> Result<Vec<String>, String> {
+    let needs: BTreeMap<&str, Vec<&str>> = dep
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(file, deps)| (file.trim(), deps.split_whitespace().collect()))
+        .collect();
+    let mut order = Vec::new();
+    for &name in wanted {
+        if let Some(file) = needs.keys().find(|file| module_name(file) == name) {
+            visit(file, &needs, &mut order);
+        } else if !builtin.lines().any(|file| module_name(file) == name) {
+            return Err(format!(
+                "the Linux kernel has no module {name}, built in or not"
+            ));
+        }
+    }
+    Ok(order)
+}
+
+fn visit(file: &str, needs: &BTreeMap<&str, Vec<&str>>, order: &mut Vec<String>) {
+    if order.iter().any(|done| done == file) {
+        return;
+    }
+    for dep in needs.get(file).into_iter().flatten() {
+        visit(dep, needs, order);
+    }
+    order.push(file.to_string());
+}
+
+/// The name of the module in `file`, as `insmod` and `modules.dep` know it:
+/// `kernel/drivers/block/virtio_blk.ko.xz` is `virtio_blk`. A `-` in a file
+/// name is a `_` in the module's.
+fn module_name(file: &str) -> String {
+    let base = file.trim().rsplit('/').next().unwrap_or_default();
+    let stem = base.split_once(".ko").map_or(base, |(stem, _)| stem);
+    stem.replace('-', "_")
+}
+
+fn decompress(file: &Path) -> Result<Vec<u8>, String> {
+    if file.extension().is_none_or(|ext| ext != "xz") {
+        return fs::read(file).map_err(|err| format!("failed to read {}: {err}", file.display()));
+    }
+    let output = Command::new("xz")
+        .arg("-dc")
+        .arg(file)
+        .output()
+        .map_err(|err| format!("failed to start xz: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "xz -dc {} failed with {}: {}",
+            file.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_order;
+
+    const DEP: &str = "\
+kernel/fs/mbcache.ko.xz:
+kernel/fs/ext4/ext4.ko.xz: kernel/lib/crc/crc16.ko.xz kernel/fs/mbcache.ko.xz kernel/fs/jbd2/jbd2.ko.xz
+kernel/fs/jbd2/jbd2.ko.xz:
+kernel/lib/crc/crc16.ko.xz:
+kernel/drivers/virtio/virtio.ko.xz:
+kernel/drivers/virtio/virtio_ring.ko.xz:
+kernel/drivers/virtio/virtio_pci.ko.xz: kernel/drivers/virtio/virtio_pci_legacy_dev.ko.xz kernel/drivers/virtio/virtio.ko.xz kernel/drivers/virtio/virtio_ring.ko.xz
+kernel/drivers/virtio/virtio_pci_legacy_dev.ko.xz:
+kernel/drivers/block/virtio_blk.ko.xz: kernel/drivers/virtio/virtio.ko.xz kernel/drivers/virtio/virtio_ring.ko.xz
+";
+
+    #[test]
+    fn each_module_loads_after_the_modules_it_needs_and_once() {
+        let order = load_order(DEP, "", &["virtio_pci", "virtio_blk", "ext4"]).unwrap();
+        let at = |name: &str| {
+            order
+                .iter()
+                .position(|file| file.ends_with(&format!("/{name}.ko.xz")))
+                .unwrap_or_else(|| panic!("{name} is not loaded: {order:?}"))
+        };
+        assert_eq!(order.len(), 9, "{order:?}");
+        assert!(at("virtio") < at("virtio_pci") && at("virtio_ring") < at("virtio_pci"));
+        assert!(at("virtio_pci_legacy_dev") < at("virtio_pci"));
+        assert!(at("virtio") < at("virtio_blk"));
+        for dep in ["crc16", "mbcache", "jbd2"] {
+            assert!(at(dep) < at("ext4"), "{dep} after ext4: {order:?}");
+        }
+    }
+
+    #[test]
+    fn a_built_in_module_loads_nothing_and_a_missing_one_is_an_error() {
+        let builtin = "kernel/fs/ext4/ext4.ko\nkernel/fs/jbd2/jbd2.ko\n";
+        assert_eq!(
+            load_order("", builtin, &["ext4"]).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(load_order("", builtin, &["virtio_blk"]).is_err());
+    }
+}

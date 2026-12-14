@@ -43,18 +43,29 @@ pub(crate) enum Image {
     /// The test initramfs with a nix store of glibc programs from nixpkgs,
     /// whose `/init` runs the tests under `userspace/tests/nix`.
     Nix,
+    /// A data disk with an ext4 root that holds the test runner, the tests
+    /// under `userspace/tests/disk`, the nix store and fixtures, and an
+    /// initramfs that mounts it read-only and switches to it.
+    Disk,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 4] = [Self::Ktest, Self::User, Self::Nix, Self::Default];
+    const ALL: [Self; 5] = [
+        Self::Ktest,
+        Self::User,
+        Self::Nix,
+        Self::Disk,
+        Self::Default,
+    ];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Ktest => "ktest",
             Self::User => "user",
             Self::Nix => "nix",
+            Self::Disk => "disk",
             Self::Default => "default",
         }
     }
@@ -69,6 +80,7 @@ impl Image {
             Self::Ktest => Some("ktest"),
             Self::User => Some("user"),
             Self::Nix => Some("nix"),
+            Self::Disk => Some("disk"),
             Self::Default => None,
         }
     }
@@ -88,10 +100,10 @@ impl Image {
 
     /// The memory of its machine, as QEMU's `-m` takes it. The nix image
     /// holds its store twice while booting: once as the archive and once
-    /// unpacked.
+    /// unpacked. The disk image caches what it reads of its disk.
     pub(crate) fn memory(self) -> &'static str {
         match self {
-            Self::Nix => "2G",
+            Self::Nix | Self::Disk => "2G",
             _ => DEFAULT_MEMORY,
         }
     }
@@ -150,10 +162,10 @@ impl Boot<'_> {
 
 /// A userspace test and the file it is built from.
 pub(crate) enum UserTest {
-    /// `userspace/tests/cases/src/bin/<name>.rs`.
+    /// `<crate>/src/bin/<name>.rs` of a crate of the `userspace/tests`
+    /// workspace.
     Program(String),
-    /// `userspace/tests/scripts/<name>.sh`, or `userspace/tests/nix/<name>.sh`
-    /// for the nix image.
+    /// `<name>.sh`, run by busybox `sh`.
     Script(String, PathBuf),
 }
 
@@ -169,17 +181,52 @@ pub(crate) fn userspace_dir() -> PathBuf {
     workspace_root().join("userspace").join("tests")
 }
 
-pub(crate) fn user_tests() -> Result<Vec<UserTest>, String> {
-    let dir = userspace_dir();
-    let mut tests: Vec<UserTest> = files(&dir.join("cases/src/bin"), "rs")?
-        .into_iter()
-        .map(|(name, _)| UserTest::Program(name))
-        .chain(
-            files(&dir.join("scripts"), "sh")?
-                .into_iter()
-                .map(|(name, path)| UserTest::Script(name, path)),
-        )
-        .collect();
+/// The userspace tests of each image that runs them.
+pub(crate) struct Suites {
+    /// The programs of `userspace/tests/cases` and the scripts of
+    /// `userspace/tests/scripts`.
+    pub(crate) user: Vec<UserTest>,
+    /// The scripts of `userspace/tests/nix`.
+    pub(crate) nix: Vec<UserTest>,
+    /// The programs and scripts of `userspace/tests/disk`.
+    pub(crate) disk: Vec<UserTest>,
+}
+
+impl Suites {
+    pub(crate) fn load() -> Result<Self, String> {
+        let dir = userspace_dir();
+        Ok(Self {
+            user: suite(Some(&dir.join("cases/src/bin")), &dir.join("scripts"))?,
+            nix: suite(None, &dir.join("nix"))?,
+            disk: suite(Some(&dir.join("disk/src/bin")), &dir.join("disk"))?,
+        })
+    }
+
+    pub(crate) fn of(&self, image: Image) -> &[UserTest] {
+        match image {
+            Image::User => &self.user,
+            Image::Nix => &self.nix,
+            Image::Disk => &self.disk,
+            Image::Ktest | Image::Default => &[],
+        }
+    }
+}
+
+/// The programs `<name>.rs` in `programs` and the scripts `<name>.sh` in
+/// `scripts`, by name.
+fn suite(programs: Option<&Path>, scripts: &Path) -> Result<Vec<UserTest>, String> {
+    let mut tests: Vec<UserTest> = match programs {
+        Some(dir) => files(dir, "rs")?,
+        None => Vec::new(),
+    }
+    .into_iter()
+    .map(|(name, _)| UserTest::Program(name))
+    .chain(
+        files(scripts, "sh")?
+            .into_iter()
+            .map(|(name, path)| UserTest::Script(name, path)),
+    )
+    .collect();
     tests.sort_by(|a, b| a.name().cmp(b.name()));
     if let Some(pair) = tests
         .windows(2)
@@ -191,14 +238,6 @@ pub(crate) fn user_tests() -> Result<Vec<UserTest>, String> {
         ));
     }
     Ok(tests)
-}
-
-/// The tests of the nix image: the scripts under `userspace/tests/nix`.
-pub(crate) fn nix_tests() -> Result<Vec<UserTest>, String> {
-    Ok(files(&userspace_dir().join("nix"), "sh")?
-        .into_iter()
-        .map(|(name, path)| UserTest::Script(name, path))
-        .collect())
 }
 
 pub(crate) fn scripts() -> Result<Vec<Script>, String> {
@@ -217,8 +256,7 @@ pub(crate) fn boots<'a>(
     targets: &[Target],
     kernels: &[Kernel],
     scripts: &'a [Script],
-    user_tests: &[UserTest],
-    nix_tests: &[UserTest],
+    suites: &Suites,
 ) -> Vec<Boot<'a>> {
     let mut boots = Vec::new();
     for &kernel in kernels {
@@ -229,12 +267,8 @@ pub(crate) fn boots<'a>(
                     .filter(|script| script.image == image)
                     .filter(|script| script.kernel.is_none_or(|only| only == kernel))
                     .collect();
-                let tests = match image {
-                    Image::User => user_tests,
-                    Image::Nix => nix_tests,
-                    _ => &[],
-                };
-                let expected: Vec<String> = tests
+                let expected: Vec<String> = suites
+                    .of(image)
                     .iter()
                     .map(|test| format!("{}::{}", image.as_str(), test.name()))
                     .collect();

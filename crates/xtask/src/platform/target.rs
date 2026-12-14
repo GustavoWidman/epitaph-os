@@ -51,6 +51,15 @@ impl Target {
         }
     }
 
+    /// The variable naming the store path of the modules of the Linux
+    /// kernel of `linux_kernel_env`.
+    pub(crate) fn linux_modules_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_LINUX_MODULES_X86_64",
+            Self::Aarch64 => "EPITAPH_LINUX_MODULES_AARCH64",
+        }
+    }
+
     pub(crate) fn busybox_env(self) -> &'static str {
         match self {
             Self::X86_64 => "EPITAPH_BUSYBOX_X86_64",
