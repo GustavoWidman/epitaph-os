@@ -1,0 +1,224 @@
+//! `/init` of the test initramfs: runs every test under `/tests`, reports each
+//! one on the console in the result protocol of `docs/testing.md`, and powers
+//! the machine off.
+
+use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TESTS_DIR: &str = "/tests";
+const OUTPUT_PATH: &str = "/tmp/.ept-test-output";
+const DEADLINE: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const SKIP_STATUS: i32 = 77;
+const LINUX_REBOOT_CMD_POWER_OFF: c_int = 0x4321_fedc;
+
+extern "C" {
+    fn mount(
+        source: *const c_char,
+        target: *const c_char,
+        fstype: *const c_char,
+        flags: c_ulong,
+        data: *const c_void,
+    ) -> c_int;
+    fn reboot(cmd: c_int) -> c_int;
+    fn sync();
+}
+
+enum Outcome {
+    Pass,
+    Skip(String),
+    Fail(String),
+}
+
+/// How a test process ended, before it is judged.
+enum End {
+    Exited(ExitStatus),
+    TimedOut,
+    SpawnFailed(io::Error),
+}
+
+fn main() {
+    // Mount errors are ignored: a kernel without devtmpfs or procfs still runs
+    // the tests that need neither.
+    try_mount(c"devtmpfs", c"/dev", c"devtmpfs");
+    try_mount(c"proc", c"/proc", c"proc");
+
+    let mut console: Box<dyn Write> = match OpenOptions::new().write(true).open("/dev/console") {
+        Ok(file) => Box::new(file),
+        Err(_) => Box::new(io::stdout()),
+    };
+
+    let suite_start = Instant::now();
+    record(&mut console, "suite user start");
+    let (mut pass, mut fail, mut skip) = (0, 0, 0);
+    for (name, command) in discover() {
+        record(&mut console, &format!("test {name} start"));
+        let start = Instant::now();
+        let end = run(command);
+        let ms = start.elapsed().as_millis();
+        let output = fs::read(OUTPUT_PATH).unwrap_or_default();
+        let output = String::from_utf8_lossy(&output);
+        let outcome = judge(end, &output);
+        if !matches!(outcome, Outcome::Pass) {
+            for line in output.lines() {
+                line_out(&mut console, &format!("    | {line}"));
+            }
+        }
+        let result = match outcome {
+            Outcome::Pass => {
+                pass += 1;
+                format!("pass ms={ms}")
+            }
+            Outcome::Skip(reason) => {
+                skip += 1;
+                format!("skip ms={ms} reason={reason}")
+            }
+            Outcome::Fail(reason) => {
+                fail += 1;
+                format!("fail ms={ms} reason={reason}")
+            }
+        };
+        record(&mut console, &format!("test {name} {result}"));
+    }
+    let _ = fs::remove_file(OUTPUT_PATH);
+    let ms = suite_start.elapsed().as_millis();
+    record(
+        &mut console,
+        &format!("suite user end pass={pass} fail={fail} skip={skip} ms={ms}"),
+    );
+
+    // SAFETY: plain libc calls with no pointer arguments.
+    unsafe {
+        sync();
+        reboot(LINUX_REBOOT_CMD_POWER_OFF);
+    }
+    line_out(
+        &mut console,
+        &format!("runner: power off failed: {}", io::Error::last_os_error()),
+    );
+    std::process::exit(1);
+}
+
+fn try_mount(source: &CStr, target: &CStr, fstype: &CStr) {
+    // SAFETY: every pointer is a NUL-terminated string that outlives the call.
+    unsafe {
+        mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            fstype.as_ptr(),
+            0,
+            std::ptr::null(),
+        );
+    }
+}
+
+/// Every file under `/tests` in name order, with the command that runs it.
+fn discover() -> Vec<(String, Command)> {
+    let mut files: Vec<String> = fs::read_dir(TESTS_DIR)
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+        .into_iter()
+        .map(|file| {
+            let path = format!("{TESTS_DIR}/{file}");
+            match file.strip_suffix(".sh") {
+                Some(name) => {
+                    let mut command = Command::new("/bin/sh");
+                    command.arg(path);
+                    (name.to_owned(), command)
+                }
+                None => (file, Command::new(path)),
+            }
+        })
+        .collect()
+}
+
+fn run(mut command: Command) -> End {
+    let output = match File::create(OUTPUT_PATH) {
+        Ok(file) => file,
+        Err(err) => return End::SpawnFailed(err),
+    };
+    let stderr = match output.try_clone() {
+        Ok(file) => file,
+        Err(err) => return End::SpawnFailed(err),
+    };
+    let stdin = File::open("/dev/null").map_or_else(|_| Stdio::inherit(), Stdio::from);
+    let child = command
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", "/bin:/sbin")
+        .env("HOME", "/")
+        .env("TMPDIR", "/tmp")
+        .stdin(stdin)
+        .stdout(output)
+        .stderr(stderr)
+        .spawn();
+    match child {
+        Ok(child) => wait(child),
+        Err(err) => End::SpawnFailed(err),
+    }
+}
+
+fn wait(mut child: Child) -> End {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return End::Exited(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return End::TimedOut;
+            }
+            Ok(None) => thread::sleep(POLL_INTERVAL),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return End::SpawnFailed(err);
+            }
+        }
+    }
+}
+
+fn judge(end: End, output: &str) -> Outcome {
+    let last_line = output
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map(|line| line.replace(|c: char| c.is_control(), " "));
+    let why = match end {
+        End::Exited(status) if status.success() => return Outcome::Pass,
+        End::Exited(status) if status.code() == Some(SKIP_STATUS) => {
+            return Outcome::Skip(last_line.unwrap_or_else(|| "exit status 77".to_owned()));
+        }
+        End::Exited(status) => match (status.code(), status.signal()) {
+            (Some(code), _) => format!("exit status {code}"),
+            (None, Some(signal)) => format!("killed by signal {signal}"),
+            (None, None) => format!("{status}"),
+        },
+        End::TimedOut => format!("timed out after {} s", DEADLINE.as_secs()),
+        End::SpawnFailed(err) => format!("could not run: {err}"),
+    };
+    Outcome::Fail(match last_line {
+        Some(line) => format!("{why}: {line}"),
+        None => why,
+    })
+}
+
+fn record(console: &mut dyn Write, record: &str) {
+    line_out(console, &format!("\x1eEPT {record}"));
+}
+
+fn line_out(console: &mut dyn Write, line: &str) {
+    let _ = console.write_all(format!("{line}\n").as_bytes());
+    let _ = console.flush();
+}
