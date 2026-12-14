@@ -22,6 +22,7 @@ pub(super) const TESTS: &[Test] = &[
     ("copies", || in_new_space(copies)),
     ("fork", fork),
     ("returns_memory", returns_memory),
+    ("cow_returns_memory", cow_returns_memory),
 ];
 
 fn returns_memory() -> TestResult {
@@ -414,5 +415,48 @@ fn fork() -> TestResult {
     check(
         read::<6>(&mut parent, spot) == Ok(*b"parent"),
         "parent lost its page when the child went away",
+    )
+}
+
+/// Copy-on-write accounting across a chain of forks: each generation
+/// copies some shared pages and leaves others shared, and the parent goes
+/// away before its children, as when a forking process exits before the
+/// children it leaves to init. Every frame comes back once all are gone.
+fn cow_returns_memory() -> TestResult {
+    // A first fork allocates the intermediate tables of the dynamic region
+    // that stay for good, so it runs before the baseline is taken.
+    drop(AddressSpace::new().map_err(|_| "no memory for an address space")?);
+    let baseline = mm::stats().free_bytes;
+    {
+        let mut parent = AddressSpace::new().map_err(|_| "no memory for an address space")?;
+        let pages = anonymous(&mut parent, Placement::Anywhere, 4, RW, Sharing::Private)?;
+        for page in 0..4 {
+            parent
+                .copy_to_user(at(pages, page * PAGE), b"parent")
+                .map_err(|_| "writing the parent failed")?;
+        }
+        let mut child = parent.fork().map_err(|_| "fork failed")?;
+        for page in 0..2 {
+            child
+                .copy_to_user(at(pages, page * PAGE), b"child!")
+                .map_err(|_| "writing the child failed")?;
+        }
+        let mut grandchild = child.fork().map_err(|_| "second fork failed")?;
+        grandchild
+            .copy_to_user(at(pages, 2 * PAGE), b"grand!")
+            .map_err(|_| "writing the grandchild failed")?;
+        drop(parent);
+        drop(child);
+        check(
+            read::<6>(&mut grandchild, at(pages, 3 * PAGE)) == Ok(*b"parent"),
+            "the last holder of a shared page lost it",
+        )?;
+        grandchild
+            .copy_to_user(at(pages, 3 * PAGE), b"mine!!")
+            .map_err(|_| "writing the last holder of a shared page failed")?;
+    }
+    check(
+        mm::stats().free_bytes == baseline,
+        "free memory did not return to its starting value after the forks",
     )
 }
