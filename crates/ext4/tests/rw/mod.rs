@@ -307,7 +307,7 @@ pub struct Rig {
     pub model: Model,
     pub clock: i64,
     /// The model at each commit, with the count of device events once
-    /// it returned.
+    /// it was durable.
     pub commits: Vec<(usize, Model)>,
 }
 
@@ -316,7 +316,9 @@ impl Rig {
         let dev = Mem::new(image);
         let fs = Filesystem::mount(dev.clone(), at(1_700_000_100)).expect("mount");
         let model = Model::read(&fs);
-        let commits = vec![(dev.events.borrow().len(), model.clone())];
+        // The mount changes no file or directory: the image held this
+        // tree before it.
+        let commits = vec![(0, model.clone())];
         Self {
             dev,
             fs,
