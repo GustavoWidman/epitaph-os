@@ -38,8 +38,7 @@ impl SerialPort {
         let base = self.base.load(Ordering::Acquire);
         unsafe {
             ((base + UART_ICR) as *mut u32).write_volatile(0x7ff);
-            let mask = (base + UART_IMSC) as *mut u32;
-            mask.write_volatile(mask.read_volatile() | IMSC_RX);
+            ((base + UART_IMSC) as *mut u32).write_volatile(IMSC_RX);
         }
     }
 

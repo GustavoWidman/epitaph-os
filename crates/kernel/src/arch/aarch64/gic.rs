@@ -22,6 +22,8 @@ const SPURIOUS_INTID: u32 = 1020;
 
 const GICD_SIZE: usize = 0x1_0000;
 const GICD_CTLR: usize = 0x0000;
+const GICD_TYPER: usize = 0x0004;
+const GICD_ICENABLER: usize = 0x0180;
 const GICD_IGROUPR: usize = 0x0080;
 const GICD_ISENABLER: usize = 0x0100;
 const GICD_IPRIORITYR: usize = 0x0400;
@@ -42,6 +44,9 @@ const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
 const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
 const GICR_IGROUPR0: usize = GICR_FRAME + 0x0080;
 const GICR_ISENABLER0: usize = GICR_FRAME + 0x0100;
+const GICR_ICENABLER0: usize = GICR_FRAME + 0x0180;
+const GICR_CTLR: usize = 0x0000;
+const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_IPRIORITYR: usize = GICR_FRAME + 0x0400;
 
 static DISTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
@@ -57,22 +62,25 @@ pub(super) fn init(madt: &Madt) {
     .expect("cannot map the GIC distributor")
     .as_u64() as usize;
     DISTRIBUTOR.store(gicd, Ordering::Relaxed);
+    // Start with every SPI disabled; the console enables its own.
+    let lines = ((read32(gicd + GICD_TYPER) & 0x1f) + 1) * 32;
+    for word in 1..lines / 32 {
+        write32(gicd + GICD_ICENABLER + word as usize * 4, u32::MAX);
+    }
     write32(
         gicd + GICD_CTLR,
         read32(gicd + GICD_CTLR) | GICD_CTLR_ARE_GRP1,
     );
-    while read32(gicd + GICD_CTLR) & GICD_CTLR_RWP != 0 {
-        core::hint::spin_loop();
-    }
+    wait_while_set(gicd + GICD_CTLR, GICD_CTLR_RWP);
 
     let gicr = find_redistributor(madt);
     write32(
         gicr + GICR_WAKER,
         read32(gicr + GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP,
     );
-    while read32(gicr + GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP != 0 {
-        core::hint::spin_loop();
-    }
+    wait_while_set(gicr + GICR_WAKER, GICR_WAKER_CHILDREN_ASLEEP);
+    write32(gicr + GICR_ICENABLER0, u32::MAX);
+    wait_while_set(gicr + GICR_CTLR, GICR_CTLR_RWP);
     let bit = 1 << VIRTUAL_TIMER_INTID;
     write32(gicr + GICR_IGROUPR0, read32(gicr + GICR_IGROUPR0) | bit);
     write8(
@@ -148,6 +156,12 @@ fn enable_cpu_interface() {
             options(nomem, nostack, preserves_flags)
         )
     };
+}
+
+fn wait_while_set(register: usize, bits: u32) {
+    while read32(register) & bits != 0 {
+        core::hint::spin_loop();
+    }
 }
 
 fn read32(address: usize) -> u32 {

@@ -69,9 +69,9 @@ pub fn realtime() -> Duration {
     Duration::from_nanos(REALTIME_AT_BOOT.load(Ordering::Relaxed) + now().as_nanos())
 }
 
-/// The clock counter value at `instant`.
+/// The first clock counter value at which `now` reads `instant` or later.
 pub fn ticks_at(instant: Instant) -> u64 {
-    let ticks = u128::from(instant.as_nanos()) * u128::from(CurrentArch::clock_hz())
-        / u128::from(NANOS_PER_SECOND);
+    let nanos_per_tick = u128::from(NANOS_PER_TICK.load(Ordering::Relaxed));
+    let ticks = (u128::from(instant.as_nanos()) << 32).div_ceil(nanos_per_tick);
     BASE_TICKS.load(Ordering::Relaxed) + ticks as u64
 }
