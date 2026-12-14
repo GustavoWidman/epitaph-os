@@ -220,6 +220,8 @@ struct Shared {
     committing: Mutex<()>,
     /// The files with dirty pages.
     dirty: IrqSpinLock<BTreeMap<u32, Arc<Node>>>,
+    /// The inodes on the orphan list: unlinked while something held them.
+    orphans: IrqSpinLock<BTreeSet<u32>>,
     /// Wakes the flusher before its interval ends.
     kick: AtomicBool,
     flusher: sched::WaitQueue,
@@ -360,19 +362,28 @@ impl Shared {
         result.and(written).map(|()| any)
     }
 
-    /// Frees the inodes without links that nothing holds any more.
+    /// Frees the orphans that nothing holds any more.
     fn reap(&self) {
         let doomed: Vec<Arc<Node>> = {
+            let mut orphans = self.orphans.lock();
+            if orphans.is_empty() {
+                return;
+            }
             let mut nodes = self.nodes.lock();
             let mut dirty = self.dirty.lock();
-            let doomed: Vec<u32> = nodes
+            let doomed: Vec<u32> = orphans
                 .iter()
-                .filter(|(ino, node)| {
-                    let holders = 1 + usize::from(dirty.contains_key(ino));
-                    node.raw.lock().links == 0 && Arc::strong_count(node) == holders
+                .copied()
+                .filter(|ino| {
+                    nodes.get(ino).is_some_and(|node| {
+                        let holders = 1 + usize::from(dirty.contains_key(ino));
+                        node.raw.lock().links == 0 && Arc::strong_count(node) == holders
+                    })
                 })
-                .map(|(&ino, _)| ino)
                 .collect();
+            for ino in &doomed {
+                orphans.remove(ino);
+            }
             doomed
                 .iter()
                 .filter_map(|ino| {
@@ -406,7 +417,9 @@ impl Shared {
         };
         if in_use {
             // The next commit frees it if nothing holds it by then.
-            return fs.orphan(ino).map_err(report);
+            fs.orphan(ino).map_err(report)?;
+            self.orphans.lock().insert(ino);
+            return Ok(());
         }
         if let Some(node) = self.nodes.lock().remove(&ino) {
             self.dirty.lock().remove(&ino);
@@ -620,6 +633,7 @@ pub fn mount(
         changes: RwLock::new(()),
         committing: Mutex::new(()),
         dirty: IrqSpinLock::new(BTreeMap::new()),
+        orphans: IrqSpinLock::new(BTreeSet::new()),
         kick: AtomicBool::new(false),
         flusher: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
