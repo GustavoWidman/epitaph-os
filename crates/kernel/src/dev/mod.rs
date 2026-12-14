@@ -70,6 +70,11 @@ impl SpecialFiles for Devices {
         })
     }
 
+    fn open_block_device(&self, rdev: Dev, _flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {
+        let device = crate::block::device(rdev).ok_or(Errno::ENXIO)?;
+        Ok(Arc::new(crate::block::BlockFile { device }))
+    }
+
     fn open_fifo(&self, _fifo: &Path, _flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {
         Err(Errno::ENXIO)
     }

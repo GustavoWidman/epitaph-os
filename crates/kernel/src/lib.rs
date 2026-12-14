@@ -6,6 +6,7 @@ extern crate std;
 
 pub mod acpi;
 pub mod arch;
+pub mod block;
 pub mod console;
 pub mod dev;
 pub mod epoll;
@@ -109,6 +110,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
 #[cfg(feature = "ktest")]
 fn finish_boot() {
+    probe_devices();
     test::run()
 }
 
@@ -119,7 +121,19 @@ fn finish_boot() {
 
 #[cfg(all(not(feature = "ktest"), not(feature = "probe")))]
 fn finish_boot() {
+    probe_devices();
     process::start_init()
+}
+
+/// Brings up the PCI devices the kernel has drivers for. Runs on the init
+/// thread, which may sleep while a driver reads a disk.
+#[cfg(any(feature = "ktest", not(feature = "probe")))]
+fn probe_devices() {
+    for function in pci::functions() {
+        if block::virtio_blk::matches(&function) {
+            block::virtio_blk::probe(function);
+        }
+    }
 }
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {
