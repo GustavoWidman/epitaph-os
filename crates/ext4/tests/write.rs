@@ -1,0 +1,318 @@
+//! The writer against e2fsck: each test changes an image mke2fs made,
+//! unmounts it, and has `e2fsck -fn` find it clean and the reader find
+//! what the test wrote.
+
+mod rw;
+
+use ext4::{NodeKind, Rename, XattrSet};
+use rw::churn::churn;
+use rw::{ext4_image, Rig};
+
+const ROOT: u32 = 2;
+const MIB: u64 = 1 << 20;
+
+#[test]
+fn mount_and_unmount_leave_the_image_clean() {
+    let rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    rig.finish();
+}
+
+#[test]
+fn creates_files_directories_and_links() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let file = rig.create(ROOT, b"hello.txt", NodeKind::Regular).unwrap();
+    rig.write(file, 0, b"hello, ext4\n").unwrap();
+    let dir = rig.create(ROOT, b"sub", NodeKind::Directory).unwrap();
+    let nested = rig.create(dir, b"nested", NodeKind::Regular).unwrap();
+    rig.write(nested, 0, &rw::pattern(1, 100_000)).unwrap();
+    rig.create(dir, b"short", NodeKind::Symlink(b"nested"))
+        .unwrap();
+    rig.create(dir, b"long", NodeKind::Symlink(&[b'x'; 200]))
+        .unwrap();
+    rig.create(ROOT, b"fifo", NodeKind::Fifo).unwrap();
+    rig.link(ROOT, b"again", nested).unwrap();
+    rig.rename(ROOT, b"hello.txt", dir, b"moved.txt", Rename::NoReplace)
+        .unwrap();
+    rig.check_live();
+    rig.finish();
+}
+
+fn churn_image(image: Vec<u8>, seeds: std::ops::RangeInclusive<u64>, steps: usize, max_write: u64) {
+    for seed in seeds {
+        let mut rig = Rig::mount(image.clone());
+        churn(&mut rig, seed, steps, max_write);
+        rig.check_live();
+        rig.finish();
+    }
+}
+
+#[test]
+fn random_operations_match_the_model() {
+    churn_image(ext4_image(64 * MIB, &[]), 1..=4, 1500, 40_000);
+}
+
+#[test]
+fn random_operations_on_1k_blocks() {
+    let features = format!("none,{}", rw::EXT4);
+    let image = rw::mkfs(32 * MIB, &["-b", "1024", "-I", "256", "-O", &features]);
+    churn_image(image, 1..=3, 1500, 20_000);
+}
+
+#[test]
+fn random_operations_with_inline_data() {
+    churn_image(
+        ext4_image(32 * MIB, &["-O", "inline_data"]),
+        1..=3,
+        1500,
+        6_000,
+    );
+}
+
+#[test]
+fn random_operations_without_metadata_csum() {
+    let image = rw::mkfs(
+        32 * MIB,
+        &[
+            "-b",
+            "4096",
+            "-O",
+            "none,has_journal,ext_attr,dir_index,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,uninit_bg",
+        ],
+    );
+    churn_image(image, 1..=2, 1500, 20_000);
+}
+
+#[test]
+fn random_operations_without_a_journal_on_small_inodes() {
+    let image = rw::mkfs(
+        32 * MIB,
+        &["-b", "4096", "-I", "128", "-O", "none,ext_attr,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,metadata_csum"],
+    );
+    churn_image(image, 1..=2, 1500, 20_000);
+}
+
+#[test]
+fn large_directories_grow_an_htree_and_shrink() {
+    let mut rig = Rig::mount(ext4_image(64 * MIB, &["-N", "12000"]));
+    let dir = rig.create(ROOT, b"big", NodeKind::Directory).unwrap();
+    for i in 0..10_000 {
+        let name = format!("a-file-with-a-longish-name-{i:05}");
+        rig.create(dir, name.as_bytes(), NodeKind::Regular).unwrap();
+        rig.maybe_commit();
+    }
+    rig.check_live();
+    rig.fs.commit().unwrap();
+    for i in (0..10_000).step_by(3) {
+        let name = format!("a-file-with-a-longish-name-{i:05}");
+        rig.unlink(dir, name.as_bytes()).unwrap();
+        rig.maybe_commit();
+    }
+    rig.check_live();
+    let image = rig.finish();
+    let inode = rw::debugfs(&image, "stat /big");
+    assert!(
+        inode.contains("Flags: 0x81000"),
+        "the directory is not indexed:\n{inode}"
+    );
+}
+
+#[test]
+fn inline_files_and_directories_grow_out_of_the_inode() {
+    let mut tree: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..12 {
+        tree.push((format!("small-{i}"), rw::pattern(i, 20 + 10 * i as usize)));
+        tree.push((format!("dir-{i}/"), Vec::new()));
+        for j in 0..i {
+            tree.push((
+                format!("dir-{i}/f{j}"),
+                rw::pattern(100 + j, j as usize * 7),
+            ));
+        }
+    }
+    let tree: Vec<(&str, &[u8])> = tree
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_slice()))
+        .collect();
+    let image = rw::mkfs_tree(
+        32 * MIB,
+        &[
+            "-b",
+            "4096",
+            "-I",
+            "256",
+            "-O",
+            &format!("none,{},inline_data", rw::EXT4),
+        ],
+        &tree,
+    );
+    let listing = rw::debugfs(&image, "stat /small-3");
+    assert!(
+        listing.contains("Size of inline data"),
+        "mke2fs made no inline file:\n{listing}"
+    );
+    for seed in 1..=3 {
+        let mut rig = Rig::mount(image.clone());
+        churn(&mut rig, seed, 800, 3_000);
+        rig.check_live();
+        rig.finish();
+    }
+    // Fill an inline directory until it moves to a block, then empty it.
+    let mut rig = Rig::mount(image);
+    let dir = rig.model_lookup(ROOT, b"dir-2");
+    for i in 0..200 {
+        rig.create(dir, format!("entry-{i}").as_bytes(), NodeKind::Regular)
+            .unwrap();
+    }
+    for i in 0..200 {
+        rig.unlink(dir, format!("entry-{i}").as_bytes()).unwrap();
+    }
+    let small = rig.model_lookup(ROOT, b"small-5");
+    rig.truncate(small, 10).unwrap();
+    rig.truncate(small, 100).unwrap();
+    rig.truncate(small, 5000).unwrap();
+    rig.finish();
+}
+
+#[test]
+fn extended_attributes_in_the_inode_and_a_block() {
+    let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
+    let now = rig.now();
+    let a = rig.create(ROOT, b"a", NodeKind::Regular).unwrap();
+    let b = rig.create(ROOT, b"b", NodeKind::Directory).unwrap();
+    let mut want: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for i in 0..40u32 {
+        let name = format!("user.attr-{i}").into_bytes();
+        let value = rw::pattern(i, (i as usize * 37) % 120);
+        rig.fs
+            .set_xattr(a, &name, &value, XattrSet::Create, now)
+            .unwrap();
+        want.push((name, value));
+    }
+    rig.fs
+        .set_xattr(b, b"trusted.small", b"x", XattrSet::Any, now)
+        .unwrap();
+    assert_eq!(
+        rig.fs
+            .set_xattr(a, b"user.attr-3", b"again", XattrSet::Create, now),
+        Err(ext4::Error::Exists)
+    );
+    assert_eq!(
+        rig.fs
+            .set_xattr(a, b"user.missing", b"v", XattrSet::Replace, now),
+        Err(ext4::Error::NotFound)
+    );
+    rig.fs
+        .set_xattr(a, b"user.attr-5", b"replaced", XattrSet::Replace, now)
+        .unwrap();
+    want[5].1 = b"replaced".to_vec();
+    for i in (0..40).step_by(3) {
+        rig.fs.remove_xattr(a, &want[i].0.clone(), now).unwrap();
+    }
+    want = want
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| i % 3 != 0)
+        .map(|(_, w)| w)
+        .collect();
+    let check = |fs: &ext4::Filesystem<rw::Mem>| {
+        let inode = fs.inode(a).unwrap();
+        let mut have: Vec<_> = fs
+            .xattrs(&inode)
+            .unwrap()
+            .into_iter()
+            .map(|x| (x.name, x.value))
+            .collect();
+        have.sort();
+        let mut sorted = want.clone();
+        sorted.sort();
+        assert_eq!(have, sorted);
+    };
+    check(&rig.fs);
+    rig.commit();
+    let image = rig.finish();
+    let fs = ext4::Filesystem::open(
+        rw::Mem::new(image.clone()),
+        ext4::Options { read_only: true },
+    )
+    .unwrap();
+    check(&fs);
+    let listing = rw::debugfs(&image, "ea_list /a");
+    assert!(
+        listing.contains("user.attr-5 (8) = \"replaced\""),
+        "{listing}"
+    );
+    // Remove them all: the block goes.
+    let mut rig = Rig::mount(image);
+    let now = rig.now();
+    for (name, _) in &want {
+        rig.fs.remove_xattr(a, name, now).unwrap();
+    }
+    let image = rig.finish();
+    let stat = rw::debugfs(&image, "stat /a");
+    assert!(stat.contains("File ACL: 0"), "{stat}");
+}
+
+#[test]
+fn fallocate_punch_and_unwritten_extents() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let now = rig.now();
+    let ino = rig.create(ROOT, b"f", NodeKind::Regular).unwrap();
+    // Reserve 4 MiB without changing the size, then 1 MiB past the end.
+    rig.fs.fallocate(ino, 0, 4 * MIB, true, now).unwrap();
+    assert_eq!(rig.fs.inode(ino).unwrap().size, 0);
+    rig.fs.fallocate(ino, 4 * MIB, MIB, false, now).unwrap();
+    rig.model
+        .nodes
+        .insert(ino, rw::Node::File(vec![0; 5 * MIB as usize]));
+    rig.check_live();
+    // Writes into the unwritten blocks turn them written.
+    rig.write(ino, 100_000, &rw::pattern(4, 300_000)).unwrap();
+    rig.write(ino, 4 * MIB + 5, &rw::pattern(5, 10)).unwrap();
+    rig.check_live();
+    // A hole punched through written and unwritten blocks.
+    rig.fs.punch(ino, 200_000, 2 * MIB, now).unwrap();
+    let rw::Node::File(content) = rig.model.nodes.get_mut(&ino).unwrap() else {
+        unreachable!()
+    };
+    let bs = 4096u64;
+    let (first, end) = (200_000u64.div_ceil(bs) * bs, (200_000 + 2 * MIB) / bs * bs);
+    content[first as usize..end as usize].fill(0);
+    rig.check_live();
+    rig.commit();
+    let image = rig.finish();
+    let stat = rw::debugfs(&image, "stat /f");
+    assert!(stat.contains("[u]"), "no unwritten extent left:\n{stat}");
+}
+
+#[test]
+fn deep_extent_trees_grow_and_shrink() {
+    let features = format!("none,{}", rw::EXT4);
+    let image = rw::mkfs(64 * MIB, &["-b", "1024", "-I", "256", "-O", &features]);
+    let mut rig = Rig::mount(image);
+    let ino = rig.create(ROOT, b"sparse", NodeKind::Regular).unwrap();
+    // Every other block: one extent each, enough for a tree of depth 2.
+    for i in 0..3000u64 {
+        rig.write(ino, i * 2048, &rw::pattern(i as u32, 1024))
+            .unwrap();
+        rig.maybe_commit();
+    }
+    rig.check_live();
+    rig.commit();
+    let stat = rw::debugfs(&rig.dev.bytes(), "ex /sparse");
+    assert!(
+        stat.lines().any(|l| l.trim_start().starts_with("1/ 2")),
+        "no depth-2 tree:\n{}",
+        &stat[..stat.len().min(2000)]
+    );
+    // Fill the holes: the extents merge.
+    for i in 0..3000u64 {
+        rig.write(ino, i * 2048 + 1024, &rw::pattern(i as u32 + 7, 1024))
+            .unwrap();
+        rig.maybe_commit();
+    }
+    rig.check_live();
+    rig.truncate(ino, 1_000_000).unwrap();
+    rig.truncate(ino, 1_000).unwrap();
+    rig.check_live();
+    rig.finish();
+}
