@@ -5,15 +5,10 @@
 use core::panic::PanicInfo;
 
 #[cfg(not(test))]
-use kernel::{
-    self as _,
-    arch::Arch,
-    memory::allocation_context::{self, AllocationContext},
-};
+use kernel as _;
 
 #[cfg(not(test))]
 #[panic_handler]
-fn panic(_info: &PanicInfo<'_>) -> ! {
-    let _context = allocation_context::enter(AllocationContext::PanicOrHalt);
-    kernel::arch::CurrentArch::cpu().halt()
+fn panic(info: &PanicInfo<'_>) -> ! {
+    kernel::panic(info)
 }

@@ -1,10 +1,18 @@
 .global _start
-.extern arch_entry
+.extern kernel_main
 
 .text
 .code64
 _start:
-    call arch_entry
+    lea rsp, [rip + boot_stack_top]
+    xor ebp, ebp
+    call kernel_main
 1:
     hlt
     jmp 1b
+
+.section .bss.boot_stack, "aw", @nobits
+.balign 16
+boot_stack:
+    .skip 65536
+boot_stack_top:

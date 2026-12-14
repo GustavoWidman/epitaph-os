@@ -60,14 +60,6 @@ pub(super) fn load(idt: &[IdtEntry; 256]) {
     }
 }
 
-pub(super) fn code_segment_selector() -> u16 {
-    let segment: u16;
-    unsafe {
-        core::arch::asm!("mov {0:x}, cs", out(reg) segment, options(nomem, nostack, preserves_flags));
-    }
-    segment
-}
-
 #[repr(C)]
 pub(super) struct SavedRegisters {
     pub(super) r15: u64,

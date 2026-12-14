@@ -5,11 +5,7 @@ pub mod aarch64;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 
-#[cfg(target_arch = "aarch64")]
-pub use aarch64::arch_entry;
-pub use contract::Arch;
-#[cfg(target_arch = "x86_64")]
-pub use x86_64::arch_entry;
+pub use contract::{cpu::Cpu, paging::Paging, serial::Serial, Arch};
 
 #[cfg(target_arch = "aarch64")]
 pub type CurrentArch = aarch64::Aarch64;

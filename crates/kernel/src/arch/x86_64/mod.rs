@@ -1,13 +1,13 @@
-use epitaph_boot::BootInfo;
+#[cfg(not(test))]
+core::arch::global_asm!(include_str!("../../asm/x86_64_entry.asm"));
 
 use crate::arch::contract;
 
-mod boot;
 mod cpu;
 mod exception;
+mod gdt;
 mod idt;
-mod mmu;
-mod page_table;
+mod paging;
 mod serial;
 
 pub struct X86_64;
@@ -38,28 +38,7 @@ impl contract::HasExceptions for X86_64 {
     }
 }
 
-impl contract::HasMmu for X86_64 {
-    type Mmu = mmu::Mmu;
-
-    fn mmu() -> Self::Mmu {
-        mmu::Mmu
-    }
-}
-
-impl contract::HasPageTable for X86_64 {
-    type PageTable = page_table::PageTable;
-
-    fn page_table() -> Self::PageTable {
-        page_table::PageTable
-    }
-}
-
 impl contract::Arch for X86_64 {}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_entry(boot_info: *const BootInfo) -> ! {
-    <X86_64 as contract::boot::BootEntry>::arch_entry(boot_info)
-}
 
 #[cfg(feature = "probe")]
 pub(crate) fn run_probe() -> ! {

@@ -8,7 +8,10 @@ use crate::exception::{
     write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
 };
 
-use super::idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell};
+use super::{
+    gdt,
+    idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell},
+};
 
 const BREAKPOINT_VECTOR: u8 = 3;
 const INVALID_OPCODE_VECTOR: u8 = 6;
@@ -58,20 +61,21 @@ impl contract::Exceptions for Exceptions {
     type Code = u8;
 
     fn install(self) {
+        gdt::load();
         let idt = unsafe { &mut *IDT.0.get() };
         idt[usize::from(BREAKPOINT_VECTOR)] = IdtEntry::new(
             exception_stub_breakpoint as *const () as usize,
-            idt::code_segment_selector(),
+            gdt::KERNEL_CODE_SELECTOR,
             INTERRUPT_GATE_ATTRIBUTES,
         );
         idt[usize::from(INVALID_OPCODE_VECTOR)] = IdtEntry::new(
             exception_stub_invalid_opcode as *const () as usize,
-            idt::code_segment_selector(),
+            gdt::KERNEL_CODE_SELECTOR,
             INTERRUPT_GATE_ATTRIBUTES,
         );
         idt[usize::from(PAGE_FAULT_VECTOR)] = IdtEntry::new(
             exception_stub_page_fault as *const () as usize,
-            idt::code_segment_selector(),
+            gdt::KERNEL_CODE_SELECTOR,
             INTERRUPT_GATE_ATTRIBUTES,
         );
         idt::load(idt);

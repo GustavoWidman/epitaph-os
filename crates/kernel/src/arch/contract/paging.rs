@@ -1,0 +1,25 @@
+use crate::mm::{paging::PageFlags, PhysAddr, VirtAddr};
+
+/// The per-architecture page-table entry encoding. Both architectures use
+/// four levels of 512 eight-byte entries over 4 KiB pages, so the walker in
+/// `mm::paging` is shared and only the bits differ.
+pub trait Paging {
+    fn table_entry(table: PhysAddr) -> u64;
+    fn leaf_entry(frame: PhysAddr, flags: PageFlags) -> u64;
+    fn is_present(entry: u64) -> bool;
+    /// Whether a present entry above the last level points at a table rather
+    /// than mapping a block.
+    fn is_table(entry: u64) -> bool;
+    fn entry_address(entry: u64) -> PhysAddr;
+
+    /// The root that translates kernel addresses on the boot CPU.
+    fn active_kernel_root() -> PhysAddr;
+
+    /// Orders new entries before any access that may walk them.
+    fn publish_entries();
+    fn flush_page(virt: VirtAddr);
+
+    /// Leaves the kernel half fully populated at the root level and the user
+    /// half empty, dropping the loader's identity map.
+    fn init_kernel_address_space();
+}
