@@ -1,7 +1,8 @@
 //! `/init` of a test initramfs: brings the loopback interface up, runs every
 //! test under `/tests`, reports each one on the console in the result
 //! protocol of `docs/testing.md` as part of the suite `/etc/test-suite`
-//! names, and powers the machine off.
+//! names, and powers the machine off, with a disk root remounted read-only
+//! first so that it is clean.
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
 use std::fs::{self, File, OpenOptions};
@@ -27,6 +28,8 @@ const SOCK_CLOEXEC: c_int = 0o2000000;
 const SIOCGIFFLAGS: c_int = 0x8913;
 const SIOCSIFFLAGS: c_int = 0x8914;
 const IFF_UP: i16 = 1;
+const MS_RDONLY: c_ulong = 1;
+const MS_REMOUNT: c_ulong = 32;
 
 /// The head of `struct ifreq`: the interface name and `ifr_flags`, padded to
 /// the 40 bytes the kernel copies.
@@ -131,13 +134,23 @@ fn main() {
     // A console write returns once the tty has queued the bytes, and the
     // kernel's own power-off message would cut into the last record if it
     // were still being sent, so wait until the tty has sent everything.
-    // SAFETY: plain libc calls with no pointer arguments; the descriptor
-    // belongs to `console`, which is still open.
+    // SAFETY: plain libc calls whose pointers are NUL-terminated literals
+    // or null, as `mount` takes them; the descriptor belongs to `console`,
+    // which is still open.
     unsafe {
         if let Some(fd) = console_fd {
             tcdrain(fd);
         }
         sync();
+        // A disk root then needs no journal recovery at the next mount,
+        // and the host checks it as it stands. Other roots ignore it.
+        mount(
+            c"none".as_ptr(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            MS_REMOUNT | MS_RDONLY,
+            std::ptr::null(),
+        );
         reboot(LINUX_REBOOT_CMD_POWER_OFF);
     }
     line_out(

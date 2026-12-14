@@ -1,5 +1,6 @@
 //! What the disk tests share: the content of `/fixtures/random`, which
-//! xtask writes from the same words.
+//! xtask writes from the same words, and the hash xtask checks written
+//! files with.
 
 /// The length of `/fixtures/random`.
 pub const RANDOM_BYTES: u64 = 100 * 1024 * 1024;
@@ -18,4 +19,127 @@ fn splitmix64(seed: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+/// The 64-bit FNV-1a hash of `data`, which xtask computes the same way to
+/// check what the tests wrote.
+pub fn fnv64(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// What the tests that write share: a model of the files they leave under
+/// `/written/<test>`, checked against the files and written out as
+/// `/written/<test>/MANIFEST`, one `hash size path` line a file, `hash` the
+/// 64-bit FNV-1a of its contents in hex, for xtask to check on the host
+/// once the machine is off.
+pub mod written {
+    use std::collections::BTreeMap;
+    use std::fs::{self, File};
+    use std::io;
+    use std::os::unix::fs::FileExt;
+
+    use cases::fail;
+
+    use super::fnv64;
+
+    pub const PAGE: usize = 4096;
+
+    /// A splitmix64 stream, so every run writes the same bytes.
+    pub struct Rng(pub u64);
+
+    impl Rng {
+        pub fn word(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        pub fn below(&mut self, n: usize) -> usize {
+            (self.word() % n as u64) as usize
+        }
+
+        pub fn bytes(&mut self, len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len + 8);
+            while out.len() < len {
+                out.extend_from_slice(&self.word().to_le_bytes());
+            }
+            out.truncate(len);
+            out
+        }
+    }
+
+    /// Every file a test leaves, by path, with what it must hold.
+    pub type Model = BTreeMap<String, Vec<u8>>;
+
+    pub fn must<T>(result: io::Result<T>, what: &str) -> T {
+        result.unwrap_or_else(|err| fail(format!("{what} failed: {err}")))
+    }
+
+    pub fn write_new(model: &mut Model, path: String, data: Vec<u8>) {
+        must(fs::write(&path, &data), &format!("writing {path}"));
+        model.insert(path, data);
+    }
+
+    pub fn write_at(model: &mut Model, file: &File, path: &str, offset: usize, data: &[u8]) {
+        must(
+            file.write_all_at(data, offset as u64),
+            &format!("writing {path}"),
+        );
+        let content = model.get_mut(path).expect("modelled file");
+        if content.len() < offset + data.len() {
+            content.resize(offset + data.len(), 0);
+        }
+        content[offset..offset + data.len()].copy_from_slice(data);
+    }
+
+    pub fn set_len(model: &mut Model, file: &File, path: &str, len: usize) {
+        must(file.set_len(len as u64), &format!("truncating {path}"));
+        model.get_mut(path).expect("modelled file").resize(len, 0);
+    }
+
+    fn verify(model: &Model, when: &str) {
+        for (path, want) in model {
+            let got = must(fs::read(path), &format!("reading {path} {when}"));
+            if &got != want {
+                let at = got.iter().zip(want).position(|(a, b)| a != b);
+                fail(format!(
+                    "{path} {when}: {} bytes, {} expected, first difference at {at:?}",
+                    got.len(),
+                    want.len()
+                ));
+            }
+        }
+    }
+
+    extern "C" {
+        fn sync();
+    }
+
+    /// Checks every file of `model` from the page cache, writes it all
+    /// out, checks again from the disk, and leaves the manifest in `dir`.
+    pub fn finish(model: &Model, dir: &str) {
+        verify(model, "from the page cache");
+        // SAFETY: a plain call.
+        unsafe { sync() };
+        must(
+            fs::write("/proc/sys/vm/drop_caches", "3"),
+            "dropping caches",
+        );
+        verify(model, "after dropping the cache");
+        let mut manifest = String::new();
+        for (path, data) in model {
+            manifest += &format!("{:016x} {} {}\n", fnv64(data), data.len(), path);
+        }
+        let path = format!("{dir}/MANIFEST");
+        let file = must(File::create(&path), "creating the manifest");
+        must(
+            file.write_all_at(manifest.as_bytes(), 0),
+            "writing the manifest",
+        );
+        must(file.sync_all(), "fsync of the manifest");
+    }
 }

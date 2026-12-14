@@ -170,8 +170,8 @@ pub(crate) fn qemu_command(
     Ok(command)
 }
 
-/// `disk` read-only on a virtio-blk PCI device, which boots of one image
-/// share. Placed before every other virtio-blk PCI device, it enumerates
+/// `disk` read-write on a virtio-blk PCI device: each boot has a copy of
+/// its own, which the host checks once the machine is off. Placed before every other virtio-blk PCI device, it enumerates
 /// first and is `/dev/vda`.
 fn data_disk_args(disk: Option<&Path>) -> Result<Vec<String>, String> {
     let Some(disk) = disk else {
@@ -180,7 +180,7 @@ fn data_disk_args(disk: Option<&Path>) -> Result<Vec<String>, String> {
     Ok(vec![
         "-drive".into(),
         format!(
-            "if=none,id=data,format=raw,readonly=on,file={}",
+            "if=none,id=data,format=raw,file={}",
             image_path_as_str(disk)?
         ),
         "-device".into(),
@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn the_data_disk_is_the_first_virtio_blk_pci_device_and_read_only() {
+    fn the_data_disk_is_the_first_virtio_blk_pci_device_and_writable() {
         for target in [Target::X86_64, Target::Aarch64] {
             let data = Some(Path::new("data.img"));
             let epitaph = qemu_command(
@@ -278,9 +278,7 @@ mod tests {
             for args in [args(&epitaph), args(&linux)] {
                 let first = args.iter().find(|arg| arg.starts_with("virtio-blk-pci"));
                 assert_eq!(first.map(String::as_str), Some("virtio-blk-pci,drive=data"));
-                assert!(
-                    args.contains(&"if=none,id=data,format=raw,readonly=on,file=data.img".into())
-                );
+                assert!(args.contains(&"if=none,id=data,format=raw,file=data.img".into()));
             }
         }
     }

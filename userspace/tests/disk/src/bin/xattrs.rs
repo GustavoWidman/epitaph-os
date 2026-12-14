@@ -1,8 +1,8 @@
 //! Extended attributes on ext4: those debugfs set on `/fixtures/xattr/file`
 //! (one in the inode, an empty one, and one too large for the inode) and on
 //! a directory list and read back, a link is followed by `getxattr` and not
-//! by `lgetxattr`, and a missing name, a short buffer and a write fail as
-//! Linux fails them.
+//! by `lgetxattr`, a missing name and a short buffer fail as Linux fails
+//! them, and a name set on a new file reads back.
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::io;
@@ -11,7 +11,6 @@ use cases::fail;
 
 const ERANGE: i32 = 34;
 const ENODATA: i32 = 61;
-const EROFS: i32 = 30;
 
 extern "C" {
     fn getxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: usize)
@@ -151,20 +150,25 @@ fn main() {
         fail(format!("the link itself lists {got:?}"));
     }
 
+    // The root takes new names, which read back and go again.
+    let probe = "/xattr-probe";
+    std::fs::write(probe, b"probe").unwrap_or_else(|err| fail(format!("creating {probe}: {err}")));
     // SAFETY: both strings are NUL-terminated and the value is 1 byte.
     let set = unsafe {
         setxattr(
-            c(file).as_ptr(),
+            c(probe).as_ptr(),
             c("user.new").as_ptr(),
             b"x".as_ptr().cast(),
             1,
             0,
         )
     };
-    let err = io::Error::last_os_error();
-    if set != -1 || err.raw_os_error() != Some(EROFS) {
+    if set != 0 {
         fail(format!(
-            "setxattr on the read-only root returned {set} ({err}), not EROFS"
+            "setxattr on the root failed: {}",
+            io::Error::last_os_error()
         ));
     }
+    expect_value(getxattr, probe, "user.new", b"x");
+    std::fs::remove_file(probe).unwrap_or_else(|err| fail(format!("removing {probe}: {err}")));
 }

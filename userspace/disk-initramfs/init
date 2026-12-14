@@ -1,7 +1,7 @@
 #!/bin/sh
 # /init of the disk boot's initramfs. It loads the modules under
 # /lib/modules when the kernel takes modules, mounts the root partition of
-# the first virtio disk read-only, and switches to it, where /init is the
+# the first virtio disk read-write, and switches to it, where /init is the
 # test runner. A step that fails aborts the disk suite in the result
 # protocol of docs/testing.md and powers off, so the boot fails at once with
 # the reason.
@@ -29,7 +29,7 @@ while [ ! -b /dev/vda1 ]; do
     sleep 0.1
 done
 
-mount -t ext4 -o ro /dev/vda1 /newroot || abort "cannot mount /dev/vda1 as ext4"
+mount -t ext4 /dev/vda1 /newroot || abort "cannot mount /dev/vda1 as ext4"
 mount -t tmpfs tmpfs /newroot/tmp || abort "cannot mount a tmpfs on /newroot/tmp"
 umount /proc
 exec switch_root /newroot /init

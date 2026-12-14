@@ -1,4 +1,4 @@
-//! Mappings of files on the read-only ext4 root: a shared mapping of all of
+//! Mappings of files on the ext4 root: a shared mapping of all of
 //! `/fixtures/random` holds what `read` returns, a private writable mapping
 //! takes stores that neither the file nor another mapping sees, a mapping
 //! of a file kept inline in its inode holds the file and zeros after it, and

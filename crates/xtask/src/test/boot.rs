@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -17,7 +17,8 @@ use crate::commands::{
     linux_command, prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test,
     scaled, spawn_stderr_reader, spawn_stdout_reader, QemuOutput,
 };
-use crate::disk::disk_image_path;
+use crate::disk::{self, disk_image_path};
+use crate::platform::Target;
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -56,14 +57,18 @@ pub(crate) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
             work_dir,
             boot.cpus,
         ),
-        BootKind::Image(_) => {
-            return match Session::start(boot, work_dir) {
+        BootKind::Image(image) => {
+            let mut report = match Session::start(boot, work_dir) {
                 Ok(session) => session.run(boot, log),
                 Err(reason) => Report {
                     results: vec![Raw::fail(boot.name(), None, reason)],
                     tail: None,
                 },
+            };
+            if image == Image::Disk {
+                report.results.extend(check_disk(work_dir));
             }
+            return report;
         }
     };
     let _ = fs::write(log, &output);
@@ -93,7 +98,10 @@ impl Session {
         };
         fs::create_dir_all(work_dir)
             .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
-        let data_disk = (image == Image::Disk).then(|| disk_image_path(boot.target));
+        let data_disk = match image {
+            Image::Disk => Some(copy_disk(boot.target, work_dir)?),
+            _ => None,
+        };
         let mut command = match boot.kernel {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
@@ -244,6 +252,9 @@ impl Session {
             results.extend(suite.finish(&why));
         }
         for name in &boot.expected {
+            if DISK_CHECKS.contains(&name.as_str()) {
+                continue;
+            }
             if !results.iter().any(|result| &result.name == name) {
                 results.push(Raw::fail(
                     name.clone(),
@@ -261,6 +272,48 @@ impl Session {
         });
         Report { results, tail }
     }
+}
+
+/// The results the host adds to a disk boot's once the machine is off.
+pub(crate) const DISK_CHECKS: [&str; 2] = ["disk::fsck", "disk::written"];
+
+/// The host's checks of the disk a disk boot leaves: `disk::fsck`, that
+/// `e2fsck -fn` finds it clean, and `disk::written`, that the files the
+/// tests wrote under `/written` hold what they say.
+fn check_disk(work_dir: &Path) -> Vec<Raw> {
+    let image = work_dir.join(DISK);
+    let checked = |name: &str, check: &dyn Fn() -> Result<(), String>| {
+        let start = Instant::now();
+        match check() {
+            Ok(()) => Raw::pass(name.to_string(), start.elapsed()),
+            Err(reason) => Raw::fail(name.to_string(), Some(start.elapsed()), reason),
+        }
+    };
+    let [fsck, written] = DISK_CHECKS;
+    vec![
+        checked(fsck, &|| disk::fsck(&image)),
+        checked(written, &|| {
+            disk::check_written(&image, "/written", &work_dir.join("written"))
+        }),
+    ]
+}
+
+/// The disk image's file in a boot's work directory.
+const DISK: &str = "disk.img";
+
+/// A copy of the disk of `target` in `work_dir`, for one boot to write.
+/// `fs::copy` clones the file where the host filesystem can.
+pub(crate) fn copy_disk(target: Target, work_dir: &Path) -> Result<PathBuf, String> {
+    let from = disk_image_path(target);
+    let to = work_dir.join(DISK);
+    fs::copy(&from, &to).map_err(|err| {
+        format!(
+            "failed to copy {} to {}: {err}",
+            from.display(),
+            to.display()
+        )
+    })?;
+    Ok(to)
 }
 
 fn or_unreported(why: &str) -> &str {

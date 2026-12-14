@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 
+use super::boot::DISK_CHECKS;
 use super::expect::{self, Script};
 use crate::commands::{DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::platform::{ExceptionKind, Target};
@@ -45,7 +46,9 @@ pub(crate) enum Image {
     Nix,
     /// A data disk with an ext4 root that holds the test runner, the tests
     /// under `userspace/tests/disk`, the nix store and fixtures, and an
-    /// initramfs that mounts it read-only and switches to it.
+    /// initramfs that mounts it read-write and switches to it. Each boot
+    /// writes a copy of its own, which the host checks with `e2fsck` and
+    /// against what the tests say they wrote once the machine is off.
     Disk,
     /// What a user boots.
     Default,
@@ -267,11 +270,14 @@ pub(crate) fn boots<'a>(
                     .filter(|script| script.image == image)
                     .filter(|script| script.kernel.is_none_or(|only| only == kernel))
                     .collect();
-                let expected: Vec<String> = suites
+                let mut expected: Vec<String> = suites
                     .of(image)
                     .iter()
                     .map(|test| format!("{}::{}", image.as_str(), test.name()))
                     .collect();
+                if image == Image::Disk {
+                    expected.extend(DISK_CHECKS.map(String::from));
+                }
                 if image.suite().is_none() && scripts.is_empty() {
                     continue;
                 }
