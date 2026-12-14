@@ -370,9 +370,15 @@ pub fn accept4(file: &OpenFile, socket: Socket, address: u64, length: u64, flags
         return Err(Errno::EOPNOTSUPP);
     };
     let child = socket.accept(file.nonblocking())?;
-    let peer = child
-        .peer_address()
-        .unwrap_or_else(|_| SocketAddr::new(socket.family.any(), 0));
+    // A connection reset while it waited has no peer left to name.
+    let peer = match child.peer_address() {
+        Ok(peer) => peer,
+        Err(_) if address != 0 => {
+            child.release();
+            return Err(Errno::ECONNABORTED);
+        }
+        Err(_) => SocketAddr::new(socket.family.any(), 0),
+    };
     let family = socket.family;
     let fd = install(child, flags & SOCK_NONBLOCK != 0, flags & SOCK_CLOEXEC != 0)?;
     if let Err(err) = write_address(family, address, length, peer) {
