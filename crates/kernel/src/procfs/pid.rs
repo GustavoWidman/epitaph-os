@@ -220,6 +220,7 @@ fn maps(pid: Pid) -> Result<String> {
                 (VmaName::Heap, None) => b"[heap]".to_vec(),
                 (VmaName::Stack, None) => b"[stack]".to_vec(),
                 (VmaName::Vdso, None) => b"[vdso]".to_vec(),
+                (VmaName::Vvar, None) => b"[vvar]".to_vec(),
                 (VmaName::Anonymous, None) => Vec::new(),
             };
             let line = format!(

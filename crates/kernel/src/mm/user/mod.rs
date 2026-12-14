@@ -14,7 +14,7 @@ use abi::{Errno, ProtFlags};
 pub use self::{
     fault::{Access, Fault},
     file::FileObject,
-    object::{MemoryObject, SharedAnonymous, Trampoline},
+    object::{KernelPages, MemoryObject, SharedAnonymous},
 };
 use super::{
     frame,
@@ -92,8 +92,10 @@ pub enum VmaName {
     Anonymous,
     Heap,
     Stack,
-    /// The page of code the kernel maps into every process, `[vdso]`.
+    /// The code the kernel maps into every process, `[vdso]`.
     Vdso,
+    /// The data page the vDSO reads, `[vvar]`.
+    Vvar,
     Path(Arc<[u8]>),
 }
 
@@ -127,6 +129,8 @@ pub struct AddressSpace {
     vmas: BTreeMap<u64, Vma>,
     brk_start: u64,
     brk: u64,
+    /// Where the vDSO's image starts, `AT_SYSINFO_EHDR`.
+    vdso: Option<VirtAddr>,
     /// Where a signal handler returns when its action names no restorer.
     sigreturn: Option<VirtAddr>,
     image: Image,
@@ -153,6 +157,7 @@ impl AddressSpace {
             vmas: BTreeMap::new(),
             brk_start: 0,
             brk: 0,
+            vdso: None,
             sigreturn: None,
             image: Image::default(),
             missing: None,
@@ -173,22 +178,49 @@ impl AddressSpace {
         &mut self.image
     }
 
-    /// Maps `trampoline` read-only and executable, and makes its start the
-    /// return address of signal handlers whose action names no restorer.
-    pub fn map_sigreturn(&mut self, trampoline: Arc<Trampoline>) -> Result<VirtAddr, Errno> {
-        let start = self.map(
-            Placement::Anywhere,
-            PAGE_SIZE,
+    /// Maps the vDSO's data page read-only at `hint` or, when that is
+    /// taken, anywhere, with its image after it, read-only and executable.
+    /// Page 0 of `pages` is the data page and the rest the image;
+    /// `sigreturn` is where in the image a signal handler whose action names
+    /// no restorer returns. Returns the start of the image.
+    pub fn map_vdso(
+        &mut self,
+        pages: Arc<KernelPages>,
+        image_pages: u64,
+        sigreturn: Option<u64>,
+        hint: VirtAddr,
+    ) -> Result<VirtAddr, Errno> {
+        let page = PAGE_SIZE as u64;
+        let data = self.map(
+            Placement::Hint(hint),
+            ((1 + image_pages) * page) as usize,
+            Protection::READ,
+            Sharing::Private,
+            Backing::Object {
+                object: pages.clone(),
+                first_page: 0,
+            },
+            VmaName::Vvar,
+        )?;
+        let image = VirtAddr::new(data.as_u64() + page);
+        self.map(
+            Placement::Fixed(image),
+            (image_pages * page) as usize,
             Protection::READ.union(Protection::EXEC),
             Sharing::Private,
             Backing::Object {
-                object: trampoline,
-                first_page: 0,
+                object: pages,
+                first_page: 1,
             },
             VmaName::Vdso,
         )?;
-        self.sigreturn = Some(start);
-        Ok(start)
+        self.vdso = Some(image);
+        self.sigreturn = sigreturn.map(|offset| VirtAddr::new(image.as_u64() + offset));
+        Ok(image)
+    }
+
+    pub fn vdso(&self) -> Option<VirtAddr> {
+        self.vdso
     }
 
     pub fn sigreturn(&self) -> Option<VirtAddr> {
@@ -414,6 +446,7 @@ impl AddressSpace {
         child.vmas = self.vmas.clone();
         child.brk_start = self.brk_start;
         child.brk = self.brk;
+        child.vdso = self.vdso;
         child.sigreturn = self.sigreturn;
         child.image = self.image.clone();
         let (root, child_root) = (self.root, child.root);
