@@ -538,7 +538,18 @@ fn zero_window_probes_until_the_reader_reads() {
     assert!(info.probes > 0, "no zero window probes");
     // Full, short of less than one window scale unit.
     assert!(net.b.conn(server).readable() > (16 << 10) - 128);
+    // The update that reading the window open sends is lost: only a probe
+    // learns that the window opened.
+    let mut lost = false;
+    net.filter = Some(Box::new(move |from_a, seen| {
+        let drop = !from_a && !lost && seen.len == 0;
+        lost |= drop;
+        drop
+    }));
     let mut got = Vec::new();
+    net.act(false, |host, now, out| {
+        host.read(now, server, &mut got, out)
+    });
     let done = net.run(Duration::from_secs(120), |net| {
         net.act(true, |host, now, out| {
             host.write(now, client, &data, &mut written, out)
