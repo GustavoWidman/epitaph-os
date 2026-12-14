@@ -565,6 +565,15 @@ mod tests {
 
         assert_eq!(find("bin/sh").symlink_target(), Some(&b"busybox"[..]));
         assert_eq!(find("etc/hostname").data, b"epitaph\n");
+        let hosts = String::from_utf8_lossy(find("etc/hosts").data);
+        for address in ["127.0.0.1", "::1"] {
+            assert!(
+                hosts
+                    .lines()
+                    .any(|line| line.split_whitespace().take(2).eq([address, "localhost"])),
+                "/etc/hosts does not name {address} localhost"
+            );
+        }
         let console = find("dev/console");
         assert_eq!(console.file_type, FileType::CharDevice);
         assert_eq!(console.rdev, CONSOLE);

@@ -1,4 +1,5 @@
 #!/bin/sh
 mount -t proc proc /proc
+ip link set lo up 2>/dev/null || true
 echo "epitaph init started"
 exec /bin/sh -i
