@@ -215,26 +215,33 @@ impl Pages {
         }
     }
 
-    /// Sweeps up to `scan` slots from where the last sweep stopped and
-    /// drops the ready pages that were not used since the hand last
-    /// passed, that no one else holds or maps, and that `keep` does not
-    /// claim, such as pages changed since the disk last had them. Gives up
-    /// at once if the map is locked, since it may run under the lock of
-    /// an allocation that failed. Returns how many it dropped.
-    pub fn reclaim(&self, scan: usize, keep: &dyn Fn(u64) -> bool) -> usize {
+    /// Drops up to `want` ready pages, sweeping from where the last sweep
+    /// stopped, at most twice around: pages used since the hand last
+    /// passed get a second chance, and pages no one else holds or maps and
+    /// that `keep` does not claim, such as pages changed since the disk
+    /// last had them, go. Gives up at once if the map is locked, since it
+    /// may run under the lock of an allocation that failed. Returns how
+    /// many it dropped.
+    pub fn reclaim(&self, want: usize, keep: &dyn Fn(u64) -> bool) -> usize {
         let Some(mut slots) = self.slots.try_lock() else {
             return 0;
         };
-        let hand = self.hand.load(Ordering::Relaxed);
-        let order: Vec<u64> = slots
-            .range(hand..)
-            .chain(slots.range(..hand))
-            .take(scan)
-            .map(|(&index, _)| index)
-            .collect();
-        let next = order.last().map_or(0, |&index| index + 1);
-        let mut doomed = Vec::new();
-        for index in order {
+        // Twice around at most, one slot at a time, so that it allocates
+        // nothing: it may run because an allocation failed.
+        let mut cursor = self.hand.load(Ordering::Relaxed);
+        let mut visits = 2 * slots.len();
+        let mut dropped = 0;
+        while dropped < want && visits > 0 {
+            visits -= 1;
+            let Some(index) = slots
+                .range(cursor..)
+                .next()
+                .or_else(|| slots.iter().next())
+                .map(|(&index, _)| index)
+            else {
+                break;
+            };
+            cursor = index + 1;
             let Some(Slot::Ready(page, used)) = slots.get_mut(&index) else {
                 continue;
             };
@@ -242,14 +249,12 @@ impl Pages {
                 continue;
             }
             if Arc::strong_count(page) == 1 && !mapped(page) && !keep(index) {
-                doomed.push(index);
+                slots.remove(&index);
+                dropped += 1;
             }
         }
-        self.hand.store(next, Ordering::Relaxed);
-        for index in &doomed {
-            slots.remove(index);
-        }
-        doomed.len()
+        self.hand.store(cursor, Ordering::Relaxed);
+        dropped
     }
 
     pub fn len(&self) -> usize {

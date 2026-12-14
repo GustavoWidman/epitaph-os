@@ -69,8 +69,9 @@ struct KernelAllocator;
 #[global_allocator]
 static ALLOCATOR: KernelAllocator = KernelAllocator;
 
-unsafe impl GlobalAlloc for KernelAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+impl KernelAllocator {
+    /// One try at an allocation, without reclaiming for a slab.
+    unsafe fn alloc_once(&self, layout: Layout) -> *mut u8 {
         match size_class(layout) {
             Some(class) => cache::with_objects(class, |magazine| {
                 if let Some(object) = magazine.pop() {
@@ -94,6 +95,24 @@ unsafe impl GlobalAlloc for KernelAllocator {
                 None => null_mut(),
             },
         }
+    }
+}
+
+unsafe impl GlobalAlloc for KernelAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let mut object = unsafe { self.alloc_once(layout) };
+        // A slab that found no frame held the heap's lock; reclaim and try
+        // again now that nothing here holds it. A large allocation has
+        // reclaimed already, in `alloc_frames`.
+        if size_class(layout).is_some() {
+            for _ in 0..frame::RECLAIM_TRIES {
+                if !object.is_null() || !frame::reclaim_for(0) {
+                    break;
+                }
+                object = unsafe { self.alloc_once(layout) };
+            }
+        }
+        object
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -123,7 +142,7 @@ impl Heap {
     fn allocate(&mut self, class: usize) -> *mut u8 {
         let cache = &mut self.caches[class];
         if cache.partial.is_null() {
-            let Some(page) = frame::alloc_frames(0) else {
+            let Some(page) = frame::alloc_frames_once(0) else {
                 return null_mut();
             };
             let slab = unsafe { Slab::create(page.to_virt(), SIZE_CLASSES[class]) };

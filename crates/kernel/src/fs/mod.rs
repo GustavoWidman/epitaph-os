@@ -74,6 +74,7 @@ pub fn init() -> &'static Vfs {
         // SAFETY: the archive was only read by the unpacking above.
         unsafe { initrd::release() };
         vfs::set_relax(relax);
+        crate::mm::frame::set_reclaim(ext4::reclaim);
         let vfs = Vfs::new(root, Arc::new(dev::Devices));
         if let Err(err) = mount_devfs(&vfs, clock) {
             kprintln!("Epitaph devfs mount failed: {err:?}");

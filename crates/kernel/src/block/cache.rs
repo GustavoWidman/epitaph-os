@@ -219,12 +219,15 @@ impl Cache {
 
     /// Sweeps the cache for pages to drop under memory pressure; see
     /// [`Pages::reclaim`]. Returns how many it dropped.
-    pub fn reclaim(&self, scan: usize) -> usize {
-        let each = scan.div_ceil(SHARDS);
-        self.shards
-            .iter()
-            .map(|shard| shard.reclaim(each, &|_| false))
-            .sum()
+    pub fn reclaim(&self, want: usize) -> usize {
+        let mut dropped = 0;
+        for shard in &self.shards {
+            if dropped >= want {
+                break;
+            }
+            dropped += shard.reclaim(want - dropped, &|_| false);
+        }
+        dropped
     }
 
     /// Drops the pages nobody else holds, as `BLKFLSBUF` and
