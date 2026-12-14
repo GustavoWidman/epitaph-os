@@ -47,6 +47,14 @@ impl Dentry {
         })
     }
 
+    /// A child of `parent` that its directory does not list, unlinked from
+    /// the start.
+    pub(crate) fn unnamed(parent: &Arc<Dentry>, name: &[u8], inode: Arc<dyn Inode>) -> Arc<Dentry> {
+        let dentry = Dentry::new(name.to_vec(), Some(parent.clone()), inode);
+        dentry.unlinked.store(true, Ordering::Relaxed);
+        dentry
+    }
+
     pub(crate) fn inode(&self) -> &Arc<dyn Inode> {
         &self.inode
     }

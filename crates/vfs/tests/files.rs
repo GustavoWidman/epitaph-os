@@ -466,3 +466,48 @@ fn files_without_a_path_stat_as_their_inode() {
     assert_eq!((statx.stx_mode, statx.stx_ino), (0o010600, 7));
     assert_eq!((statx.stx_dev_major, statx.stx_dev_minor), (0, 14));
 }
+
+#[test]
+fn an_unnamed_file_takes_seals_and_keeps_them() {
+    use abi::Seals;
+    let world = World::new();
+    let fs = world.tmpfs(9);
+    let root = world.vfs.detached(fs.clone());
+    let inode = fs.unnamed_file(0o777, 0, 0, true, Seals::empty());
+    let path = root.unnamed(b"memfd:test", inode.clone());
+    assert_eq!(path.name_from(&world.vfs.root()), b"/memfd:test");
+    assert!(path.is_unlinked());
+    let file = vfs::OpenFile::regular(path, RDWR).unwrap();
+    assert_eq!(file.write(b"sealed"), Ok(6));
+
+    assert_eq!(inode.map_writable(), Ok(()));
+    assert_eq!(inode.add_seals(Seals::F_SEAL_WRITE), Err(Errno::EBUSY));
+    inode.unmap_writable();
+    inode
+        .add_seals(Seals::F_SEAL_SHRINK | Seals::F_SEAL_GROW)
+        .unwrap();
+    assert_eq!(file.truncate(2), Err(Errno::EPERM));
+    assert_eq!(file.truncate(100), Err(Errno::EPERM));
+    assert_eq!(
+        file.pwrite(b"!", 6),
+        Err(Errno::EPERM),
+        "a write past the end grows"
+    );
+    assert_eq!(
+        file.pwrite(b"S", 0),
+        Ok(1),
+        "a write inside the file is fine"
+    );
+    inode
+        .add_seals(Seals::F_SEAL_WRITE | Seals::F_SEAL_SEAL)
+        .unwrap();
+    assert_eq!(file.pwrite(b"s", 0), Err(Errno::EPERM));
+    assert_eq!(inode.map_writable(), Err(Errno::EPERM));
+    assert_eq!(inode.add_seals(Seals::F_SEAL_EXEC), Err(Errno::EPERM));
+    assert_eq!(inode.seals().map(|seals| seals.0), Ok(0xf));
+
+    let named = world.file(world.open("/plain", CREAT | RDWR, 0o644).unwrap());
+    let plain = named.path().unwrap().inode();
+    assert_eq!(plain.seals(), Ok(Seals::F_SEAL_SEAL));
+    assert_eq!(plain.add_seals(Seals::F_SEAL_GROW), Err(Errno::EPERM));
+}
