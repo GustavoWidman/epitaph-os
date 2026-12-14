@@ -1,0 +1,49 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: check-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+        with:
+          extra-conf: |
+            access-tokens = github.com=${{ github.token }}
+      - name: Format
+        run: nix develop -c cargo fmt --all --check
+      - name: Check the workspace with the locked dependencies
+        run: nix develop -c cargo check --workspace --locked
+      - name: Build the initramfs the vfs tests unpack
+        run: nix develop -c cargo xtask initramfs x86_64
+      - name: Host tests
+        run: nix develop -c cargo test --workspace --exclude kernel --exclude loader --locked
+
+  qemu:
+    name: qemu tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+        with:
+          extra-conf: |
+            access-tokens = github.com=${{ github.token }}
+      - name: Boot every test on both architectures
+        env:
+          EPITAPH_BOOT_TIMEOUT_SECS: "120"
+        run: nix develop -c cargo xtask test
