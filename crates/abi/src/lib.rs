@@ -31,5 +31,6 @@ pub use self::pod::Pod;
 pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{
     CloneArgs, Dirent64, EpollEvent, Iovec, KernelSigaction, Pollfd, Rlimit, Rusage, SigaltStack,
-    Siginfo, Stat, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname, Winsize,
+    Siginfo, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname,
+    Winsize,
 };
