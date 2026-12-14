@@ -3,8 +3,9 @@ mod common;
 use std::collections::BTreeSet;
 
 use abi::{
-    aarch64, x86_64, AtFlags, AuxType, CloneFlags, Errno, FcntlCmd, Ioctl, MapFlags, OpenFlags,
-    Personality, ProtFlags, SigactionFlags, Signal, AT_FDCWD,
+    aarch64, x86_64, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, Errno, FcntlCmd,
+    FlushQueue, InputFlags, Ioctl, LocalFlags, MapFlags, OpenFlags, OutputFlags, Personality,
+    ProtFlags, SigactionFlags, Signal, AT_FDCWD,
 };
 use common::{defines, read_header, CheckFile};
 
@@ -158,6 +159,12 @@ fn shared_constants_match_both_headers() {
         check_group(&mut file, personality, FcntlCmd::ALL, |v| v.0.into());
         check_group(&mut file, personality, Ioctl::ALL, |v| v.0.into());
         check_group(&mut file, personality, AuxType::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, InputFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, OutputFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, ControlFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, LocalFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, ControlChar::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, FlushQueue::ALL, |v| v.0.into());
         file.value("MINSIGSTKSZ", personality.min_sigstksz() as i64);
         file.value("SIGSTKSZ", personality.sigstksz() as i64);
         match personality {
