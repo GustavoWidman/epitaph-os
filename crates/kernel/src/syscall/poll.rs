@@ -91,7 +91,7 @@ pub fn ppoll(fds: u64, count: u64, timeout: u64, sigmask: u64, set_size: u64) ->
 /// Runs `call` under the signal mask at `sigmask`, if any. A signal that
 /// interrupts it is delivered under that mask, and the old mask comes back
 /// on the way out.
-fn with_sigmask(sigmask: u64, set_size: u64, call: impl FnOnce() -> Result) -> Result {
+pub(super) fn with_sigmask(sigmask: u64, set_size: u64, call: impl FnOnce() -> Result) -> Result {
     if sigmask == 0 {
         return call();
     }

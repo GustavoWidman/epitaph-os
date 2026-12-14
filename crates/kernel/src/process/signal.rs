@@ -92,6 +92,8 @@ pub enum Restart {
     /// Continue the sleep through `restart_syscall` when no handler runs
     /// (`ERESTART_RESTARTBLOCK`): `nanosleep`.
     Sleep(Instant),
+    /// Never restart, even after a stop (`EINTR`): `epoll_wait`.
+    Never,
 }
 
 /// The signals sent to a thread or a process that it has not taken yet.
@@ -625,6 +627,7 @@ fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Opti
         return;
     };
     let restarts = match (restart, handler) {
+        (Restart::Never, _) => false,
         (_, None) => true,
         (Restart::Sys, Some(flags)) => flags & SigactionFlags::SA_RESTART.0 != 0,
         (Restart::NoHandler | Restart::Sleep(_), Some(_)) => false,
@@ -642,6 +645,7 @@ fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Opti
             frame.redirect_syscall(u64::from(number));
         }
         Restart::Sys | Restart::NoHandler => frame.restart_syscall(),
+        Restart::Never => unreachable!("a call that never restarts kept its EINTR"),
     }
 }
 
