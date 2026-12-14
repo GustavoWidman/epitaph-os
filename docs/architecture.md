@@ -59,6 +59,8 @@ A buddy allocator owns every usable frame. Frames the firmware or the loader ran
 
 The kernel heap is a size-class slab allocator for small objects and the buddy allocator for large ones. Both hand out direct-map addresses.
 
+Each CPU keeps a cache of up to 64 free single frames and, for each slab size class, a magazine of up to 32 free objects, which it uses with interrupts masked and without a lock. An empty cache refills half of itself from the shared allocator under its lock, and a full one gives half back, so a CPU takes the shared lock once per many allocations. Cached frames count as free. A caller that compares free memory exactly, as the kernel tests do, first has every CPU empty its caches through the reschedule IPI.
+
 ## Kernel code and floating point
 
 The kernel never uses floating point or SIMD registers. `x86_64` builds for `x86_64-unknown-none`, which is soft-float. `aarch64` builds for `aarch64-unknown-none-softfloat`. Because of that, a trap from user space saves only general registers. Each user task keeps a `UserContext` with its FPU and SIMD registers (`FXSAVE64` on `x86_64`; `q0` to `q31`, `FPSR`, and `FPCR` on `aarch64`) and its TLS pointer, and the scheduler saves and restores it on a context switch. While a task runs, the CPU registers hold the truth, so a syscall that reads or sets TLS goes to the register, not to the trap frame.
@@ -77,13 +79,23 @@ A user page fault goes to `AddressSpace::handle_fault`. When the fault does not 
 
 The kernel does not preempt kernel code. A timer interrupt sets a reschedule flag, and the switch happens on the way back to user space or when a task blocks. That rule keeps locking simple: a spinlock that an interrupt handler also takes must disable interrupts, and every other lock may assume it is not interrupted by a task switch.
 
-Each CPU has its own run queue. Tasks block on wait queues. A task runs only on its home CPU, so only that CPU pops its queue. Moving tasks between CPUs needs a handshake that keeps a task off a second CPU until the first has switched off its stack. Round-robin slices last 10 ms. The boot thread of each CPU becomes its idle task, which halts with interrupts enabled. Kernel stacks are 32 KiB in the kernel dynamic region, with an unmapped page on each side.
+The boot CPU starts every other CPU the MADT lists, one at a time. On `x86_64` it copies a real-mode trampoline into one of four pages below 1 MiB that the frame allocator holds back, and sends INIT and two STARTUP IPIs through the x2APIC when the CPU has one, else the xAPIC. On `aarch64` it calls PSCI `CPU_ON` over the conduit the FADT names, with an identity-mapped page that turns the MMU on with the kernel's translation registers. Each new CPU gets its per-CPU block, a kernel stack, its GDT and TSS or vector base, its local APIC or GIC redistributor and CPU interface, and its timer; its boot thread becomes its idle task, and it prints `Epitaph cpu N up`. CPUs are numbered from 0 in start order; up to 64 run.
 
-A wait queue re-checks its condition after it queues the task, so a wakeup that comes between the check and the sleep is not lost. A wakeup can also reach a task after it stopped waiting, so every waiter loops on its condition.
+Each CPU has its own run queue under its own lock, and pops only its own. A woken task goes back to the CPU it ran on last unless that CPU is busy and another it may run on is idle, so a task keeps its cache and a burst of wakeups spreads. A CPU that queues a task on an empty remote queue sends that CPU the reschedule IPI. An idle CPU steals a runnable task from the back of another CPU's queue before it halts, and a CPU that switches with work still queued wakes an idle CPU to steal it. A task's affinity mask (`sched_setaffinity`) limits where it is queued, stolen to and woken; a running task whose mask no longer holds its CPU moves at its next switch. A task's stack stays in use from the switch to it until the switch away has finished, which its `on_cpu` flag marks, and a CPU about to run a task another CPU has just left waits for that flag to clear. Round-robin slices last 10 ms. The idle task halts with interrupts enabled and wakes on the reschedule IPI or its timer. Kernel stacks are 32 KiB in the kernel dynamic region, with an unmapped page on each side; each CPU's stack cache keeps freed stacks mapped for reuse.
+
+Locks are spinlocks that mask interrupts while held, so an interrupt handler on the same CPU never spins on a lock its task holds. A CPU that spins on a lock still serves TLB shootdowns sent to it, so two CPUs that each wait on the other through a lock and a shootdown both make progress. The lock order is: a futex bucket (the lower-numbered one first when `requeue` holds two); a wait queue's or file's own lock; a task's `wake_lock`; one CPU's scheduler lock. No code holds two scheduler locks; stealing only tries the other CPU's lock. Below all of them, and never held while taking one above: the kernel page-table lock, the dynamic-region free list, the heap and the frame allocator.
+
+A wait queue re-checks its condition after it queues the task, so a wakeup that comes between the check and the sleep is not lost. A wakeup can also reach a task after it stopped waiting, so every waiter loops on its condition. Across CPUs, the waiter marks itself blocked with a full barrier before its last check, and the waker issues one before it reads that mark, so one of the two always sees the other.
+
+## TLB shootdown
+
+Each CPU records the user root it has loaded. A kernel thread keeps whatever user root the CPU had, so switching to it costs no TLB flush. A change that takes a translation away (unmap, a protection that removes a right, copy-on-write at `fork`, a remap) collects its pages in a batch, which flushes them on this CPU and on every other CPU that has the root loaded, then frees the pages' frames: no CPU can reach a frame through a stale entry after it is reused. A change to the kernel half goes to every CPU. A batch of more than 16 pages flushes the whole TLB instead, and one that holds 512 frames flushes early to free them. The sender writes its request to a per-sender slot of each target, sends the reschedule IPI, and spins until every target has flushed, serving shootdowns sent to it meanwhile. On `aarch64` the flush instructions broadcast to every CPU in the inner shareable domain, so only the request that makes CPUs drop a root sends IPIs. Before an address space is freed, every CPU that still has its root loaded switches to the kernel's.
+
+
 
 ## Time and interrupts
 
-The monotonic clock counts nanoseconds from the TSC on `x86_64` and from `CNTVCT_EL0` on `aarch64`. The kernel measures the TSC against PIT channel 2 at boot. The wall clock is the monotonic clock plus a base that the kernel reads once from the CMOS RTC or the PL031.
+The monotonic clock counts nanoseconds from the TSC on `x86_64` and from `CNTVCT_EL0` on `aarch64`. The kernel measures the TSC against PIT channel 2 at boot. Each new CPU and the boot CPU then take turns reading their clocks for 2000 rounds; the most one read behind a value the other had already read is printed as `clock_skew_ns` in the CPU's line. The kernel relies on the firmware for synchronized counters and does not correct them. The wall clock is the monotonic clock plus a base that the kernel reads once from the CMOS RTC or the PL031.
 
 Each CPU has one one-shot timer: the local APIC timer on `x86_64` and the EL1 virtual timer on `aarch64`. It fires at the earliest of the next sleeper's deadline, the next kernel timer, and the end of the current slice, and the slice counts only while another task waits to run. A CPU with nothing to wait for has no timer interrupt.
 
@@ -94,9 +106,10 @@ A kernel timer is an object with an `Expiry` callback, armed for a monotonic dea
 | `0x20` to `0x2f` | The legacy PIC, remapped and masked. Only its spurious IRQs 7 and 15 can arrive. |
 | `0x30 + n` | I/O APIC input `n`. COM1 uses ISA IRQ 4 through any MADT override. |
 | `0xf0` | Local APIC timer |
+| `0xf1` | Reschedule IPI: a queue filled, a TLB shootdown, a cache drain |
 | `0xff` | Local APIC spurious interrupt |
 
-On `aarch64` the GICv3 delivers INTID 27 for the virtual timer and INTID 33 for the PL011, which is SPI 1 on QEMU `virt`. The kernel finds the I/O APICs, the GIC distributor, and the GIC redistributors in the ACPI MADT.
+On `aarch64` the GICv3 delivers INTID 27 for the virtual timer, SGI 0 for the reschedule IPI, and INTID 33 for the PL011, which is SPI 1 on QEMU `virt`. The kernel finds the I/O APICs, the GIC distributor, and the GIC redistributors in the ACPI MADT.
 
 ## Processes
 
@@ -108,7 +121,7 @@ A process is `Running`, `Stopped` by a job-control signal, `Exiting` once a thre
 
 `execve` loads static and dynamic ELF files through the VFS. A dynamic file loads its `PT_INTERP` interpreter at a separate base. `#!` scripts run their interpreter, up to four levels deep. A successful `execve` in a multithreaded process first ends every other thread and waits for them, then gives the caller a new address space, a descriptor table of its own if it shared one, and a handler table of its own with caught signals reset to their defaults; it closes close-on-exec descriptors, wakes a `vfork` parent, and rewrites the trap frame to the new entry point and stack. Each `PT_LOAD` segment maps its file's pages as a private file mapping, and anonymous zero pages cover the part of the segment past the file's bytes; the tail of the last file page past those bytes, the start of the bss, is zeroed in the process's private copy of that page. An `execve` of a file that ran before costs page table entries, not copies. The new address space remembers the program and where its argument and environment strings lie, for `/proc/<pid>/exe`, `cmdline` and `environ`, and each thread is named after the program it ran, up to 15 bytes, as `PR_SET_NAME` and `/proc/<pid>/comm` show. There is no vDSO: `AT_SYSINFO_EHDR` is absent from the auxiliary vector, and libc makes its time calls as system calls.
 
-`prctl` keeps a process's death signal, which the process gets when its parent ends, its dumpability and its `no_new_privs` flag, and lets root move the argument and environment ranges, as `PR_SET_MM` does. Other options fail with `EINVAL`. The scheduling calls describe one CPU and `SCHED_OTHER`.
+`prctl` keeps a process's death signal, which the process gets when its parent ends, its dumpability and its `no_new_privs` flag, and lets root move the argument and environment ranges, as `PR_SET_MM` does. Other options fail with `EINVAL`. `sched_setaffinity` and `sched_getaffinity` set and report a thread's mask of the CPUs that are up, `getcpu` the CPU it runs on, and the other scheduling calls describe `SCHED_OTHER`.
 
 At boot the kernel unpacks the initramfs into a tmpfs root, frees the initramfs frames, mounts devfs at `/dev`, and runs `/init` as PID 1 with descriptors 0, 1, and 2 open on `/dev/console`. If PID 1 exits, the kernel prints `Epitaph init exited status=N`, where `N` is the exit code, or 128 plus the signal number for a killed process. `reboot` with the Linux magic numbers powers off (`POWER_OFF`, `HALT`) or resets the machine (`RESTART`, through the ACPI reset register or the keyboard controller on `x86_64` and PSCI `SYSTEM_RESET` on `aarch64`), for root only.
 
@@ -128,7 +141,7 @@ The console starts as nobody's controlling terminal, because Linux never makes `
 
 ## Futexes and pipes
 
-A futex word is known by its address space and address, or by its physical address when it lies in a shared mapping and the call is not `FUTEX_PRIVATE_FLAG`. Waiters sit in one list in wait order with their bitset. `FUTEX_WAIT` reads the word under the list's lock, so a waker that changes the word and then wakes cannot slip between the check and the sleep. `FUTEX_WAIT` takes a relative monotonic timeout, `FUTEX_WAIT_BITSET` an absolute one on either clock, and `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` move waiters between words by changing their key.
+A futex word is known by its address space and address, or by its physical address when it lies in a shared mapping and the call is not `FUTEX_PRIVATE_FLAG`. Waiters sit in 256 buckets by the hash of their key, each a list in wait order under its own lock, so futexes on different words do not contend. `FUTEX_WAIT` reads the word under its bucket's lock, so a waker that changes the word and then wakes cannot slip between the check and the sleep. `FUTEX_WAIT` takes a relative monotonic timeout, `FUTEX_WAIT_BITSET` an absolute one on either clock, and `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE` move waiters between words by changing their key and, under both buckets' locks, their bucket.
 
 A pipe is a ring shared by its two ends, 64 KiB until `F_SETPIPE_SZ` resizes it to a power-of-two number of pages (up to 1 MiB without privilege, never below what it holds). A write of up to `PIPE_BUF` (4 KiB) bytes goes in whole or waits; a larger one goes in pieces as room appears. Reading with no writers left gives end of file; writing with no readers left raises `SIGPIPE` and fails with `EPIPE`. Each change notifies the pipe's readiness head, below.
 
@@ -138,7 +151,7 @@ A pipe is a ring shared by its two ends, 64 KiB until `F_SETPIPE_SZ` resizes it 
 
 The VFS uses inodes, open file descriptions, and a mount table. The root filesystem is a tmpfs that the kernel fills from the initramfs, a `newc` cpio archive that the loader reads from the EFI system partition. devfs provides `/dev/console`, `/dev/tty`, `/dev/null`, `/dev/zero`, and `/dev/urandom`. `mount` attaches a new tmpfs or procfs, or the one devfs, for root.
 
-procfs is read-only and keeps no state: each file is written whole from the current state of the kernel when it is read. `/proc/self` links to the reader's PID. A PID directory holds `cmdline`, `comm`, `environ`, `maps`, `stat`, `statm` and `status`, the `cwd`, `exe` and `root` links, and `fd`, with a link per open descriptor to its path or to a name such as `pipe:[N]`. The root also holds `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`, `version`, and `sys/kernel`, `sys/vm` and `sys/fs` files that libc and Python read.
+procfs is read-only and keeps no state: each file is written whole from the current state of the kernel when it is read. `/proc/self` links to the reader's PID. A PID directory holds `cmdline`, `comm`, `environ`, `maps`, `stat`, `statm` and `status`, the `cwd`, `exe` and `root` links, and `fd`, with a link per open descriptor to its path or to a name such as `pipe:[N]`. `cpuinfo` and `stat` list every CPU that is up, with `stat` counting the time each ran tasks as user time and the rest as idle. The root also holds `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`, `version`, and `sys/kernel`, `sys/vm` and `sys/fs` files that libc and Python read.
 
 `memfd_create` makes a regular file in a tmpfs that is mounted nowhere, so its pages are the page cache and map shared like any tmpfs file; its `/proc` link reads `/memfd:<name> (deleted)`. A tmpfs regular file carries `F_SEAL_*` seals, which `F_ADD_SEALS` adds to a memfd made with `MFD_ALLOW_SEALING`; every other file starts sealed with `F_SEAL_SEAL`. Shrink, grow, write, future-write and exec seals refuse the change they name with `EPERM`. Each shared mapping that may write the file holds a count on it: `F_SEAL_WRITE` fails with `EBUSY` while the count is not zero, and a write-sealed file maps shared only read-only, never to be made writable by `mprotect`.
 
@@ -166,7 +179,7 @@ A listening stream socket makes the server end of each connection when the clien
 
 ## Hardware discovery
 
-Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART. `aarch64` uses GICv3, the generic timer, and a PL011 UART.
+Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. The MADT lists the CPUs: enabled or online-capable local APIC and x2APIC entries on `x86_64`, GIC CPU interface entries with their MPIDR on `aarch64`. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART. `aarch64` uses GICv3, the generic timer, and a PL011 UART.
 
 ## Tests
 
