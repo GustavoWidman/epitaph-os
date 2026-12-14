@@ -2,13 +2,14 @@ mod common;
 
 use abi::{
     aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Iovec, KernelSigaction, Personality, Pod,
-    Pollfd, Rlimit, Rusage, SigaltStack, Siginfo, Stat, Statx, StatxTimestamp, Sysinfo, Termios,
-    Timespec, Timeval, Utsname, Winsize,
+    Pollfd, Rlimit, Rusage, SigaltStack, Siginfo, Stat, Statfs, Statx, StatxTimestamp, Sysinfo,
+    Termios, Timespec, Timeval, Utsname, Winsize,
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 17] = [
+const INCLUDES: [&str; 18] = [
     "linux/types.h",
+    "asm/statfs.h",
     "linux/time_types.h",
     "asm/stat.h",
     "linux/stat.h",
@@ -120,6 +121,24 @@ fn shared_layouts(file: &mut CheckFile) {
         }
     );
     layout!(file, "struct rlimit", Rlimit { rlim_cur, rlim_max });
+    layout!(
+        file,
+        "struct statfs",
+        Statfs {
+            f_type,
+            f_bsize,
+            f_blocks,
+            f_bfree,
+            f_bavail,
+            f_files,
+            f_ffree,
+            f_fsid,
+            f_namelen,
+            f_frsize,
+            f_flags,
+            f_spare,
+        }
+    );
     layout!(
         file,
         "struct sysinfo",
