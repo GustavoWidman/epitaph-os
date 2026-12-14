@@ -1,0 +1,413 @@
+//! Flag and command values that the personalities share or translate.
+//!
+//! Each type lists its named values, under their C names, in `ALL`.
+
+use core::ops::{BitAnd, BitOr, BitOrAssign, Not};
+
+use crate::Personality;
+
+macro_rules! constants {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident($repr:ty);
+        $($(#[$const_meta:meta])* $constant:ident = $value:expr;)*
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[repr(transparent)]
+        pub struct $name(pub $repr);
+
+        impl $name {
+            $($(#[$const_meta])* pub const $constant: $name = $name($value);)*
+
+            pub const ALL: &'static [(&'static str, $name)] =
+                &[$((stringify!($constant), $name::$constant)),*];
+        }
+    };
+}
+
+macro_rules! bitflags {
+    ($name:ident) => {
+        impl $name {
+            pub const fn empty() -> $name {
+                $name(0)
+            }
+
+            pub const fn contains(self, other: $name) -> bool {
+                self.0 & other.0 == other.0
+            }
+
+            pub const fn intersects(self, other: $name) -> bool {
+                self.0 & other.0 != 0
+            }
+        }
+
+        impl BitOr for $name {
+            type Output = $name;
+            fn bitor(self, other: $name) -> $name {
+                $name(self.0 | other.0)
+            }
+        }
+
+        impl BitOrAssign for $name {
+            fn bitor_assign(&mut self, other: $name) {
+                self.0 |= other.0;
+            }
+        }
+
+        impl BitAnd for $name {
+            type Output = $name;
+            fn bitand(self, other: $name) -> $name {
+                $name(self.0 & other.0)
+            }
+        }
+
+        impl Not for $name {
+            type Output = $name;
+            fn not(self) -> $name {
+                $name(!self.0)
+            }
+        }
+    };
+}
+
+/// `AT_FDCWD`: the directory file descriptor that means the working directory.
+pub const AT_FDCWD: i32 = -100;
+
+constants! {
+    /// `open` flags in canonical form.
+    ///
+    /// The canonical values are the asm-generic ones, which `x86_64` uses as is.
+    /// `aarch64` permutes `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT`, and `O_LARGEFILE`;
+    /// use [`OpenFlags::decode`] and [`OpenFlags::encode`] at the user boundary.
+    pub struct OpenFlags(u32);
+    O_ACCMODE = 0o3;
+    O_RDONLY = 0o0;
+    O_WRONLY = 0o1;
+    O_RDWR = 0o2;
+    O_CREAT = 0o100;
+    O_EXCL = 0o200;
+    O_NOCTTY = 0o400;
+    O_TRUNC = 0o1000;
+    O_APPEND = 0o2000;
+    O_NONBLOCK = 0o4000;
+    O_NDELAY = 0o4000;
+    O_DSYNC = 0o10000;
+    FASYNC = 0o20000;
+    O_DIRECT = 0o40000;
+    O_LARGEFILE = 0o100000;
+    O_DIRECTORY = 0o200000;
+    O_NOFOLLOW = 0o400000;
+    O_NOATIME = 0o1000000;
+    O_CLOEXEC = 0o2000000;
+    __O_SYNC = 0o4000000;
+    O_SYNC = 0o4000000 | 0o10000;
+    O_PATH = 0o10000000;
+    __O_TMPFILE = 0o20000000;
+    O_TMPFILE = 0o20000000 | 0o200000;
+}
+bitflags!(OpenFlags);
+
+/// `(canonical, aarch64)` bit pairs. The canonical bits and the `aarch64` bits
+/// are the same set, so the mapping is a permutation of four bits.
+const AARCH64_OPEN_BITS: [(u32, u32); 4] = [
+    (OpenFlags::O_DIRECT.0, 0o200000),
+    (OpenFlags::O_LARGEFILE.0, 0o400000),
+    (OpenFlags::O_DIRECTORY.0, 0o40000),
+    (OpenFlags::O_NOFOLLOW.0, 0o100000),
+];
+
+impl OpenFlags {
+    /// Converts flags as the personality passes them into canonical flags.
+    /// Unknown bits pass through unchanged.
+    pub const fn decode(personality: Personality, raw: u32) -> OpenFlags {
+        match personality {
+            Personality::LinuxX86_64 => OpenFlags(raw),
+            Personality::LinuxAarch64 => OpenFlags(permute(raw, false)),
+        }
+    }
+
+    /// Converts canonical flags into the personality's encoding.
+    pub const fn encode(self, personality: Personality) -> u32 {
+        match personality {
+            Personality::LinuxX86_64 => self.0,
+            Personality::LinuxAarch64 => permute(self.0, true),
+        }
+    }
+}
+
+const fn permute(raw: u32, to_aarch64: bool) -> u32 {
+    let mut out = raw;
+    let mut i = 0;
+    while i < AARCH64_OPEN_BITS.len() {
+        out &= !AARCH64_OPEN_BITS[i].0;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < AARCH64_OPEN_BITS.len() {
+        let (canonical, aarch64) = AARCH64_OPEN_BITS[i];
+        let (from, to) = if to_aarch64 {
+            (canonical, aarch64)
+        } else {
+            (aarch64, canonical)
+        };
+        if raw & from != 0 {
+            out |= to;
+        }
+        i += 1;
+    }
+    out
+}
+
+constants! {
+    /// `*at` call flags.
+    pub struct AtFlags(u32);
+    AT_SYMLINK_NOFOLLOW = 0x100;
+    AT_REMOVEDIR = 0x200;
+    AT_EACCESS = 0x200;
+    AT_SYMLINK_FOLLOW = 0x400;
+    AT_NO_AUTOMOUNT = 0x800;
+    AT_EMPTY_PATH = 0x1000;
+    AT_STATX_SYNC_TYPE = 0x6000;
+    AT_STATX_SYNC_AS_STAT = 0x0000;
+    AT_STATX_FORCE_SYNC = 0x2000;
+    AT_STATX_DONT_SYNC = 0x4000;
+    AT_RECURSIVE = 0x8000;
+    AT_EXECVE_CHECK = 0x10000;
+}
+bitflags!(AtFlags);
+
+constants! {
+    /// `mmap` and `mprotect` protection flags.
+    pub struct ProtFlags(u32);
+    PROT_NONE = 0x0;
+    PROT_READ = 0x1;
+    PROT_WRITE = 0x2;
+    PROT_EXEC = 0x4;
+    PROT_SEM = 0x8;
+    /// `aarch64` only.
+    PROT_BTI = 0x10;
+    /// `aarch64` only.
+    PROT_MTE = 0x20;
+    PROT_GROWSDOWN = 0x0100_0000;
+    PROT_GROWSUP = 0x0200_0000;
+}
+bitflags!(ProtFlags);
+
+constants! {
+    /// `mmap` flags.
+    pub struct MapFlags(u32);
+    MAP_SHARED = 0x01;
+    MAP_PRIVATE = 0x02;
+    MAP_SHARED_VALIDATE = 0x03;
+    MAP_TYPE = 0x0f;
+    MAP_DROPPABLE = 0x08;
+    MAP_FIXED = 0x10;
+    MAP_ANONYMOUS = 0x20;
+    /// `x86_64` only.
+    MAP_32BIT = 0x40;
+    /// `x86_64` only.
+    MAP_ABOVE4G = 0x80;
+    MAP_GROWSDOWN = 0x0100;
+    MAP_DENYWRITE = 0x0800;
+    MAP_EXECUTABLE = 0x1000;
+    MAP_LOCKED = 0x2000;
+    MAP_NORESERVE = 0x4000;
+    MAP_POPULATE = 0x8000;
+    MAP_NONBLOCK = 0x1_0000;
+    MAP_STACK = 0x2_0000;
+    MAP_HUGETLB = 0x4_0000;
+    MAP_SYNC = 0x8_0000;
+    MAP_FIXED_NOREPLACE = 0x10_0000;
+    MAP_UNINITIALIZED = 0x400_0000;
+}
+bitflags!(MapFlags);
+
+constants! {
+    /// `clone`, `clone3`, and `unshare` flags. The low byte of a `clone` flags
+    /// word (`CSIGNAL`) is the exit signal, not a flag.
+    pub struct CloneFlags(u64);
+    CSIGNAL = 0xff;
+    CLONE_NEWTIME = 0x80;
+    CLONE_VM = 0x100;
+    CLONE_FS = 0x200;
+    CLONE_FILES = 0x400;
+    CLONE_SIGHAND = 0x800;
+    CLONE_PIDFD = 0x1000;
+    CLONE_PTRACE = 0x2000;
+    CLONE_VFORK = 0x4000;
+    CLONE_PARENT = 0x8000;
+    CLONE_THREAD = 0x1_0000;
+    CLONE_NEWNS = 0x2_0000;
+    CLONE_SYSVSEM = 0x4_0000;
+    CLONE_SETTLS = 0x8_0000;
+    CLONE_PARENT_SETTID = 0x10_0000;
+    CLONE_CHILD_CLEARTID = 0x20_0000;
+    CLONE_DETACHED = 0x40_0000;
+    CLONE_UNTRACED = 0x80_0000;
+    CLONE_CHILD_SETTID = 0x100_0000;
+    CLONE_NEWCGROUP = 0x200_0000;
+    CLONE_NEWUTS = 0x400_0000;
+    CLONE_NEWIPC = 0x800_0000;
+    CLONE_NEWUSER = 0x1000_0000;
+    CLONE_NEWPID = 0x2000_0000;
+    CLONE_NEWNET = 0x4000_0000;
+    CLONE_IO = 0x8000_0000;
+    CLONE_CLEAR_SIGHAND = 0x1_0000_0000;
+    CLONE_INTO_CGROUP = 0x2_0000_0000;
+}
+bitflags!(CloneFlags);
+
+constants! {
+    /// Signal numbers.
+    pub struct Signal(u32);
+    SIGHUP = 1;
+    SIGINT = 2;
+    SIGQUIT = 3;
+    SIGILL = 4;
+    SIGTRAP = 5;
+    SIGABRT = 6;
+    SIGIOT = 6;
+    SIGBUS = 7;
+    SIGFPE = 8;
+    SIGKILL = 9;
+    SIGUSR1 = 10;
+    SIGSEGV = 11;
+    SIGUSR2 = 12;
+    SIGPIPE = 13;
+    SIGALRM = 14;
+    SIGTERM = 15;
+    SIGSTKFLT = 16;
+    SIGCHLD = 17;
+    SIGCONT = 18;
+    SIGSTOP = 19;
+    SIGTSTP = 20;
+    SIGTTIN = 21;
+    SIGTTOU = 22;
+    SIGURG = 23;
+    SIGXCPU = 24;
+    SIGXFSZ = 25;
+    SIGVTALRM = 26;
+    SIGPROF = 27;
+    SIGWINCH = 28;
+    SIGIO = 29;
+    SIGPOLL = 29;
+    SIGLOST = 29;
+    SIGPWR = 30;
+    SIGSYS = 31;
+    SIGRTMIN = 32;
+    SIGRTMAX = 64;
+}
+
+constants! {
+    /// `sigaction` flags.
+    pub struct SigactionFlags(u64);
+    SA_NOCLDSTOP = 0x1;
+    SA_NOCLDWAIT = 0x2;
+    SA_SIGINFO = 0x4;
+    SA_UNSUPPORTED = 0x400;
+    SA_EXPOSE_TAGBITS = 0x800;
+    SA_RESTORER = 0x0400_0000;
+    SA_ONSTACK = 0x0800_0000;
+    SA_RESTART = 0x1000_0000;
+    SA_NODEFER = 0x4000_0000;
+    SA_NOMASK = 0x4000_0000;
+    SA_RESETHAND = 0x8000_0000;
+    SA_ONESHOT = 0x8000_0000;
+}
+bitflags!(SigactionFlags);
+
+constants! {
+    /// `fcntl` commands, plus the `FD_CLOEXEC` descriptor flag.
+    pub struct FcntlCmd(u32);
+    F_DUPFD = 0;
+    F_GETFD = 1;
+    F_SETFD = 2;
+    F_GETFL = 3;
+    F_SETFL = 4;
+    F_GETLK = 5;
+    F_SETLK = 6;
+    F_SETLKW = 7;
+    F_SETOWN = 8;
+    F_GETOWN = 9;
+    F_SETSIG = 10;
+    F_GETSIG = 11;
+    F_SETOWN_EX = 15;
+    F_GETOWN_EX = 16;
+    F_GETOWNER_UIDS = 17;
+    F_OFD_GETLK = 36;
+    F_OFD_SETLK = 37;
+    F_OFD_SETLKW = 38;
+    F_SETLEASE = 1024;
+    F_GETLEASE = 1025;
+    F_NOTIFY = 1026;
+    F_DUPFD_QUERY = 1027;
+    F_CREATED_QUERY = 1028;
+    F_CANCELLK = 1029;
+    F_DUPFD_CLOEXEC = 1030;
+    F_SETPIPE_SZ = 1031;
+    F_GETPIPE_SZ = 1032;
+    F_ADD_SEALS = 1033;
+    F_GET_SEALS = 1034;
+    F_GET_RW_HINT = 1035;
+    F_SET_RW_HINT = 1036;
+    F_GET_FILE_RW_HINT = 1037;
+    F_SET_FILE_RW_HINT = 1038;
+    FD_CLOEXEC = 1;
+}
+
+constants! {
+    /// Terminal and generic file `ioctl` request numbers.
+    pub struct Ioctl(u32);
+    TCGETS = 0x5401;
+    TCSETS = 0x5402;
+    TCSETSW = 0x5403;
+    TCSETSF = 0x5404;
+    TCGETA = 0x5405;
+    TCSETA = 0x5406;
+    TCSETAW = 0x5407;
+    TCSETAF = 0x5408;
+    TCSBRK = 0x5409;
+    TCXONC = 0x540a;
+    TCFLSH = 0x540b;
+    TIOCEXCL = 0x540c;
+    TIOCNXCL = 0x540d;
+    TIOCSCTTY = 0x540e;
+    TIOCGPGRP = 0x540f;
+    TIOCSPGRP = 0x5410;
+    TIOCOUTQ = 0x5411;
+    TIOCSTI = 0x5412;
+    TIOCGWINSZ = 0x5413;
+    TIOCSWINSZ = 0x5414;
+    TIOCMGET = 0x5415;
+    TIOCMBIS = 0x5416;
+    TIOCMBIC = 0x5417;
+    TIOCMSET = 0x5418;
+    FIONREAD = 0x541b;
+    TIOCINQ = 0x541b;
+    TIOCPKT = 0x5420;
+    FIONBIO = 0x5421;
+    TIOCNOTTY = 0x5422;
+    TIOCSETD = 0x5423;
+    TIOCGETD = 0x5424;
+    TCSBRKP = 0x5425;
+    TIOCSBRK = 0x5427;
+    TIOCCBRK = 0x5428;
+    TIOCGSID = 0x5429;
+    TCGETS2 = 0x802c_542a;
+    TCSETS2 = 0x402c_542b;
+    TCSETSW2 = 0x402c_542c;
+    TCSETSF2 = 0x402c_542d;
+    TIOCGPTN = 0x8004_5430;
+    TIOCSPTLCK = 0x4004_5431;
+    TIOCGDEV = 0x8004_5432;
+    TIOCSIG = 0x4004_5436;
+    TIOCVHANGUP = 0x5437;
+    TIOCGPKT = 0x8004_5438;
+    TIOCGPTLCK = 0x8004_5439;
+    TIOCGEXCL = 0x8004_5440;
+    TIOCGPTPEER = 0x5441;
+    FIONCLEX = 0x5450;
+    FIOCLEX = 0x5451;
+    FIOASYNC = 0x5452;
+}
