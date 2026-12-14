@@ -23,6 +23,12 @@ pub(crate) struct Mount {
     pub(crate) detached: bool,
 }
 
+impl Drop for Mount {
+    fn drop(&mut self) {
+        self.fs.unmounted();
+    }
+}
+
 impl Mount {
     pub(crate) fn mountpoint(&self) -> Option<Path> {
         self.mountpoint.read().clone()

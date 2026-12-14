@@ -284,6 +284,41 @@ pub trait Inode: Any + Send + Sync {
 
     fn unmap_writable(&self) {}
 
+    /// Whether a shared mapping must call [`Inode::page_mkwrite`] before
+    /// its first store to a page, because the file writes its pages back
+    /// to a disk and must learn which ones changed. A file whose pages
+    /// are its only copy never needs to.
+    fn tracks_writes(&self) -> bool {
+        false
+    }
+
+    /// Whether page `index` takes stores through a shared mapping as it
+    /// is: it is in memory and the file counts it as changed. Never
+    /// sleeps; a mapping that finds `false` calls [`Inode::page_mkwrite`]
+    /// with no lock held, then asks again.
+    fn page_writable(&self, _index: u64) -> bool {
+        true
+    }
+
+    /// Readies page `index` for stores through a shared mapping: gives it
+    /// room on the disk and counts it as changed, so that writeback writes
+    /// it. May sleep. Fails with `ENOSPC` when the disk is full and with
+    /// `ENXIO` past the end of the file.
+    fn page_mkwrite(&self, _index: u64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Makes the file's data and metadata durable. With `datasync`, only
+    /// the metadata needed to read the data back, as `fdatasync` asks.
+    fn fsync(&self, _datasync: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// `fallocate`: `mode` is Linux's `FALLOC_FL_*` bits.
+    fn fallocate(&self, _mode: u32, _offset: u64, _len: u64) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
     fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
         Err(Errno::ENOTDIR)
     }
@@ -341,7 +376,22 @@ pub trait Inode: Any + Send + Sync {
     fn listxattr(&self) -> Result<Vec<u8>> {
         Ok(Vec::new())
     }
+
+    /// Sets attribute `name` to `value`. `flags` is `XATTR_CREATE` (fail
+    /// with `EEXIST` if it exists), `XATTR_REPLACE` (fail with `ENODATA`
+    /// unless it exists), or 0.
+    fn setxattr(&self, _name: &[u8], _value: &[u8], _flags: u32) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    /// Removes attribute `name`; `ENODATA` if the inode has none.
+    fn removexattr(&self, _name: &[u8]) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
 }
+
+pub const XATTR_CREATE: u32 = 1;
+pub const XATTR_REPLACE: u32 = 2;
 
 /// What `statfs` reports about a filesystem that keeps its own counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -393,6 +443,23 @@ pub trait FileSystem: Send + Sync {
     fn drop_caches(&self) -> usize {
         0
     }
+
+    /// Writes everything the filesystem holds in memory for its disk out
+    /// and makes it durable, as `sync` and `syncfs` ask.
+    fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// `MS_REMOUNT`: takes changes again, or stops taking them after
+    /// writing everything out.
+    fn remount(&self, _read_only: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// The last mount of the filesystem went away: nothing reaches it
+    /// through the tree any more. A disk filesystem writes everything out
+    /// and leaves its disk clean.
+    fn unmounted(&self) {}
 }
 
 pub(crate) fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
