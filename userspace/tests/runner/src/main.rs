@@ -1,6 +1,7 @@
-//! `/init` of a test initramfs: runs every test under `/tests`, reports each
-//! one on the console in the result protocol of `docs/testing.md` as part of
-//! the suite `/etc/test-suite` names, and powers the machine off.
+//! `/init` of a test initramfs: brings the loopback interface up, runs every
+//! test under `/tests`, reports each one on the console in the result
+//! protocol of `docs/testing.md` as part of the suite `/etc/test-suite`
+//! names, and powers the machine off.
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
 use std::fs::{self, File, OpenOptions};
@@ -20,6 +21,23 @@ const DEFAULT_DEADLINE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const SKIP_STATUS: i32 = 77;
 const LINUX_REBOOT_CMD_POWER_OFF: c_int = 0x4321_fedc;
+const AF_INET: c_int = 2;
+const SOCK_DGRAM: c_int = 2;
+const SOCK_CLOEXEC: c_int = 0o2000000;
+const SIOCGIFFLAGS: c_int = 0x8913;
+const SIOCSIFFLAGS: c_int = 0x8914;
+const IFF_UP: i16 = 1;
+
+/// The head of `struct ifreq`: the interface name and `ifr_flags`, padded to
+/// the 40 bytes the kernel copies.
+#[repr(C)]
+struct IfReq {
+    name: [u8; 16],
+    flags: i16,
+    _rest: [u8; 22],
+}
+
+const _: () = assert!(size_of::<IfReq>() == 40);
 
 extern "C" {
     fn mount(
@@ -32,6 +50,9 @@ extern "C" {
     fn reboot(cmd: c_int) -> c_int;
     fn sync();
     fn tcdrain(fd: c_int) -> c_int;
+    fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+    fn ioctl(fd: c_int, request: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
 }
 
 enum Outcome {
@@ -52,6 +73,7 @@ fn main() {
     // the tests that need neither.
     try_mount(c"devtmpfs", c"/dev", c"devtmpfs");
     try_mount(c"proc", c"/proc", c"proc");
+    loopback_up();
 
     let (mut console, console_fd): (Box<dyn Write>, Option<RawFd>) =
         match OpenOptions::new().write(true).open("/dev/console") {
@@ -135,6 +157,31 @@ fn try_mount(source: &CStr, target: &CStr, fstype: &CStr) {
             0,
             std::ptr::null(),
         );
+    }
+}
+
+/// Sets `IFF_UP` on `lo`, which Linux leaves down until asked and then gives
+/// 127.0.0.1 and ::1. Errors are ignored: a kernel whose loopback is always up
+/// may not take the ioctls, and a kernel without `AF_INET` has no loopback.
+fn loopback_up() {
+    // SAFETY: plain call.
+    let fd = unsafe { socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return;
+    }
+    let mut request = IfReq {
+        name: [0; 16],
+        flags: 0,
+        _rest: [0; 22],
+    };
+    request.name[..2].copy_from_slice(b"lo");
+    // SAFETY: `request` is a `struct ifreq` the kernel reads and writes.
+    unsafe {
+        if ioctl(fd, SIOCGIFFLAGS, &mut request) == 0 {
+            request.flags |= IFF_UP;
+            ioctl(fd, SIOCSIFFLAGS, &request);
+        }
+        close(fd);
     }
 }
 
