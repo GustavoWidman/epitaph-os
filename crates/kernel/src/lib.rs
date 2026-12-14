@@ -37,6 +37,7 @@ pub mod timerfd;
 mod trap;
 pub mod uaccess;
 pub mod unix;
+pub mod virtio_pci;
 
 use core::panic::PanicInfo;
 

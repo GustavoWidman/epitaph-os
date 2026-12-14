@@ -45,6 +45,13 @@ impl PhysAddr {
     pub const fn to_virt(self) -> VirtAddr {
         VirtAddr(self.0 + PHYS_OFFSET)
     }
+
+    /// The physical address of the byte at `virt` in the direct map, where
+    /// the heap and the frame allocator hand out memory.
+    pub fn from_direct(virt: u64) -> Self {
+        debug_assert!((PHYS_OFFSET..KERNEL_DYNAMIC_START).contains(&virt));
+        Self(virt - PHYS_OFFSET)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

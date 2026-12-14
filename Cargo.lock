@@ -312,6 +312,7 @@ dependencies = [
  "spin",
  "tty",
  "vfs",
+ "virtio",
 ]
 
 [[package]]
