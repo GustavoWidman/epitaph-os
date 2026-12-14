@@ -29,3 +29,6 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+[profile.dev.package.ext4]
+opt-level = 2

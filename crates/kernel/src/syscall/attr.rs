@@ -173,17 +173,37 @@ pub fn fsync(fd: i32) -> Result {
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+const ST_RDONLY: i64 = 1;
+const ST_VALID: i64 = 0x20;
 
-/// What `statfs` reports for the filesystem holding `location`: tmpfs
-/// counts free memory as its free blocks.
+/// What `statfs` reports for the filesystem holding `location`: its own
+/// counts for a disk filesystem, and free memory as the free blocks of the
+/// ones in memory.
 fn statfs_of(location: &Path) -> Statfs {
+    let dev = location.stat().dev;
+    let flags = ST_VALID | if location.read_only() { ST_RDONLY } else { 0 };
+    if let Some(stats) = location.filesystem().stats() {
+        return Statfs {
+            f_type: stats.magic,
+            f_bsize: stats.block_size as i64,
+            f_blocks: stats.blocks,
+            f_bfree: stats.free_blocks,
+            f_bavail: stats.available_blocks,
+            f_files: stats.files,
+            f_ffree: stats.free_files,
+            f_fsid: stats.fsid,
+            f_namelen: stats.name_max as i64,
+            f_frsize: stats.block_size as i64,
+            f_flags: flags,
+            f_spare: [0; 4],
+        };
+    }
     let memory = crate::mm::stats();
     let page = PAGE_SIZE as u64;
     let magic = match location.filesystem_name() {
         "proc" => PROC_SUPER_MAGIC,
         _ => TMPFS_MAGIC,
     };
-    let dev = location.stat().dev;
     Statfs {
         f_type: magic,
         f_bsize: page as i64,
@@ -195,7 +215,7 @@ fn statfs_of(location: &Path) -> Statfs {
         f_fsid: [dev as i32, (dev >> 32) as i32],
         f_namelen: vfs::NAME_MAX as i64,
         f_frsize: page as i64,
-        f_flags: 0x20, // ST_VALID
+        f_flags: flags,
         f_spare: [0; 4],
     }
 }
@@ -235,12 +255,14 @@ const MS_REMOUNT: u64 = 32;
 const MS_NOATIME: u64 = 1024;
 const MS_NODIRATIME: u64 = 2048;
 const MS_BIND: u64 = 4096;
+const MS_MOVE: u64 = 8192;
 const MS_SILENT: u64 = 32768;
 const MS_RELATIME: u64 = 1 << 21;
 const MS_STRICTATIME: u64 = 1 << 24;
 const MS_MGC_VAL: u64 = 0xc0ed_0000;
 /// The flags that only qualify a mount, which every mount here takes and
-/// ignores: everything is read-write, and access times follow `relatime`.
+/// ignores but `MS_RDONLY`: a disk filesystem mounts only read-only, the
+/// others read-write, and access times follow `relatime`.
 const QUALIFIERS: u64 = MS_RDONLY
     | MS_NOSUID
     | MS_NODEV
@@ -251,9 +273,11 @@ const QUALIFIERS: u64 = MS_RDONLY
     | MS_RELATIME
     | MS_STRICTATIME;
 
-/// `mount` of a new tmpfs or procfs, or of the devtmpfs, on a directory.
-/// A remount changes nothing; bind mounts and other filesystems fail.
-pub fn mount(_source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> Result {
+/// `mount` of a new tmpfs or procfs, of the devtmpfs, or of the ext4 on
+/// the block device `source`, on a directory; and `MS_MOVE` of a mount to
+/// another directory. A remount changes nothing; bind mounts and other
+/// filesystems fail.
+pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> Result {
     let flags = if flags & 0xffff_0000 == MS_MGC_VAL {
         flags & 0xffff
     } else {
@@ -267,11 +291,30 @@ pub fn mount(_source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
     if flags & MS_REMOUNT != 0 {
         return Ok(0);
     }
+    if flags & MS_MOVE != 0 {
+        let source = read_path(source)?;
+        let from = with_caller(|caller| lookup(caller, AT_FDCWD, &source, AtFlags::empty()))?;
+        vfs().move_mount(&from, &at)?;
+        return Ok(0);
+    }
     if flags & MS_BIND != 0 || flags & !QUALIFIERS != 0 {
         return Err(Errno::EINVAL);
     }
     let fstype = read_path(fstype)?;
-    let filesystem = crate::fs::filesystem(&fstype)?;
+    let filesystem = match fstype.as_slice() {
+        b"ext4" => {
+            let source = read_path(source)?;
+            let device = with_caller(|caller| lookup(caller, AT_FDCWD, &source, AtFlags::empty()))?;
+            let meta = device.metadata();
+            if meta.file_type != vfs::FileType::BlockDevice {
+                return Err(Errno::ENOTBLK);
+            }
+            let device = crate::block::device(meta.rdev).ok_or(Errno::ENXIO)?;
+            let name = alloc::string::String::from_utf8_lossy(&source).into_owned();
+            crate::fs::ext4::mount(device, name, flags & MS_RDONLY != 0)?
+        }
+        _ => crate::fs::filesystem(&fstype)?,
+    };
     vfs().mount(&at, filesystem)?;
     Ok(0)
 }
@@ -284,8 +327,9 @@ pub enum XattrTarget {
 }
 
 impl XattrTarget {
-    /// Finds the file, for the errors a missing one gives.
-    fn resolve(&self) -> Result<()> {
+    /// The location it names; `None` for a descriptor without a path,
+    /// which holds no attributes.
+    fn resolve(&self) -> Result<Option<Path>> {
         match *self {
             XattrTarget::Path { path, follow } => {
                 let path = read_path(path)?;
@@ -294,36 +338,86 @@ impl XattrTarget {
                 } else {
                     AtFlags::AT_SYMLINK_NOFOLLOW
                 };
-                with_caller(|caller| lookup(caller, AT_FDCWD, &path, flags))?;
+                Ok(Some(with_caller(|caller| {
+                    lookup(caller, AT_FDCWD, &path, flags)
+                })?))
             }
-            XattrTarget::Fd(fd) => {
-                file(fd)?;
-            }
+            XattrTarget::Fd(fd) => Ok(file(fd)?.path().cloned()),
         }
-        Ok(())
     }
 }
 
-/// No file holds extended attributes: every one is missing, as on a tmpfs
-/// that has none set.
-pub fn getxattr(target: XattrTarget) -> Result {
-    target.resolve()?;
-    Err(Errno::ENODATA)
+/// `XATTR_NAME_MAX` and `XATTR_LIST_MAX`.
+const XATTR_NAME_MAX: usize = 255;
+const XATTR_SIZE_MAX: usize = 65536;
+
+/// The name of an attribute call: `ERANGE` past 255 bytes, and
+/// `EOPNOTSUPP` outside the namespaces Linux knows.
+fn xattr_name(name: u64) -> Result<alloc::vec::Vec<u8>> {
+    let name = match uaccess::read_c_string(name, XATTR_NAME_MAX + 1) {
+        Err(Errno::ENAMETOOLONG) => return Err(Errno::ERANGE),
+        other => other?,
+    };
+    if name.is_empty() || name.len() > XATTR_NAME_MAX {
+        return Err(Errno::ERANGE);
+    }
+    let known = [&b"user."[..], b"trusted.", b"security.", b"system."];
+    if !known.iter().any(|prefix| name.starts_with(prefix)) {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    Ok(name)
 }
 
-/// The list of a file's extended attributes, which is empty.
-pub fn listxattr(target: XattrTarget) -> Result {
-    target.resolve()?;
-    Ok(0)
+/// Hands back `bytes` the way the attribute calls do: their length for a
+/// zero `size`, `ERANGE` if they do not fit, or copied to `buf`.
+fn xattr_out(bytes: &[u8], buf: u64, size: u64) -> Result {
+    if size == 0 {
+        return Ok(bytes.len() as u64);
+    }
+    if (size as usize) < bytes.len() {
+        return Err(Errno::ERANGE);
+    }
+    uaccess::copy_to_user(buf, bytes)?;
+    Ok(bytes.len() as u64)
 }
 
-/// Setting an extended attribute is not supported.
+pub fn getxattr(target: XattrTarget, name: u64, value: u64, size: u64) -> Result {
+    let inode = target.resolve()?;
+    let name = xattr_name(name)?;
+    let value_bytes = inode.ok_or(Errno::ENODATA)?.inode().getxattr(&name)?;
+    if value_bytes.len() > XATTR_SIZE_MAX {
+        return Err(Errno::E2BIG);
+    }
+    xattr_out(&value_bytes, value, size)
+}
+
+/// The names of a file's extended attributes, each ended by a NUL.
+pub fn listxattr(target: XattrTarget, list: u64, size: u64) -> Result {
+    let names = match target.resolve()? {
+        Some(location) => location.inode().listxattr()?,
+        None => alloc::vec::Vec::new(),
+    };
+    xattr_out(&names, list, size)
+}
+
+/// Setting an extended attribute is not supported: `EROFS` on a
+/// read-only filesystem, as there, and `EOPNOTSUPP` elsewhere.
 pub fn setxattr(target: XattrTarget) -> Result {
-    target.resolve()?;
+    if target
+        .resolve()?
+        .is_some_and(|location| location.read_only())
+    {
+        return Err(Errno::EROFS);
+    }
     Err(Errno::EOPNOTSUPP)
 }
 
 pub fn removexattr(target: XattrTarget) -> Result {
-    target.resolve()?;
+    if target
+        .resolve()?
+        .is_some_and(|location| location.read_only())
+    {
+        return Err(Errno::EROFS);
+    }
     Err(Errno::ENODATA)
 }

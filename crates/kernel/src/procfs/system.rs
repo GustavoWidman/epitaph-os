@@ -79,10 +79,24 @@ static SYS_KERNEL_RANDOM: Table = Table {
 static SYS_VM: Table = Table {
     id: 6,
     entries: &[
+        ("drop_caches", Entry::Control(|| line(0), drop_caches)),
         ("max_map_count", Entry::File(|| line(65530))),
         ("overcommit_memory", Entry::File(|| line(0))),
     ],
 };
+
+/// `/proc/sys/vm/drop_caches`: 1, 2 or 3 drops the cached pages no one
+/// uses. Inodes go with their pages, so every value does the same.
+fn drop_caches(text: &[u8]) -> vfs::Result<()> {
+    let text = core::str::from_utf8(text).map_err(|_| abi::Errno::EINVAL)?;
+    match text.trim().parse::<u32>() {
+        Ok(1..=3) => {
+            fs::drop_caches();
+            Ok(())
+        }
+        _ => Err(abi::Errno::EINVAL),
+    }
+}
 
 fn line(value: u64) -> String {
     format!("{value}\n")
@@ -187,7 +201,7 @@ fn version() -> String {
 }
 
 fn filesystems() -> String {
-    String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\n")
+    String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\n\text4\n")
 }
 
 /// The mounts as the caller sees them from its root.
@@ -195,11 +209,19 @@ fn mounts() -> String {
     let root = current().thread().fs().root();
     let mut out = String::new();
     for mount in fs::vfs().mount_roots() {
-        let name = mount.filesystem_name();
         let at = mount.name_from(&root);
+        // A mount outside the caller's root, such as the initramfs after
+        // `switch_root`, is not shown.
+        if !at.starts_with(b"/") {
+            continue;
+        }
+        let name = mount.filesystem_name();
+        let source = mount.filesystem().source();
+        let mode = if mount.read_only() { "ro" } else { "rw" };
         let _ = writeln!(
             out,
-            "{name} {} {name} rw,relatime 0 0",
+            "{} {} {name} {mode},relatime 0 0",
+            source.as_deref().unwrap_or(name),
             String::from_utf8_lossy(&at)
         );
     }

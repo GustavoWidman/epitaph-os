@@ -14,7 +14,7 @@ pub use self::system::{HOSTNAME, RELEASE, VERSION};
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 
 use abi::{Errno, Timespec};
-use vfs::{Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Result, SetAttr};
+use vfs::{Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Result, SetAttr, WriteAt};
 
 use crate::process::{self, current, Pid};
 
@@ -60,9 +60,17 @@ enum Dir {
     Fds(Pid),
 }
 
+/// What a write to a control file does with the bytes written.
+type Control = fn(&[u8]) -> Result<()>;
+
 #[derive(Clone, Copy)]
 enum File {
-    System { text: fn() -> String, ino: u64 },
+    System {
+        text: fn() -> String,
+        /// What a write does, for a file root may write.
+        write: Option<Control>,
+        ino: u64,
+    },
     Pid(Pid, pid::File),
 }
 
@@ -84,6 +92,8 @@ struct Table {
 #[derive(Clone, Copy)]
 enum Entry {
     File(fn() -> String),
+    /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
+    Control(fn() -> String, Control),
     Dir(&'static Table),
 }
 
@@ -93,6 +103,12 @@ impl Table {
         match self.entries[index].1 {
             Entry::File(text) => Node::File(File::System {
                 text,
+                write: None,
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Control(text, write) => Node::File(File::System {
+                text,
+                write: Some(write),
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::Dir(table) => Node::Dir(Dir::Table(table)),
@@ -153,6 +169,7 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Fds(_)) => (0o500, 2),
             Node::Dir(_) => (0o555, 2),
             Node::File(File::Pid(_, pid::File::Environ)) => (0o400, 1),
+            Node::File(File::System { write: Some(_), .. }) => (0o644, 1),
             Node::File(_) => (0o444, 1),
             Node::Link(_) => (0o777, 1),
         };
@@ -181,8 +198,33 @@ impl Inode for ProcInode {
         }
     }
 
-    fn setattr(&self, _attr: &SetAttr) -> Result<()> {
-        Err(Errno::EPERM)
+    /// Only the truncation of opening a control file for writing, which
+    /// changes nothing.
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        let truncation = SetAttr {
+            size: attr.size,
+            mtime: attr.mtime,
+            ..SetAttr::default()
+        };
+        match self.0 {
+            Node::File(File::System { write: Some(_), .. }) if *attr == truncation => Ok(()),
+            _ => Err(Errno::EPERM),
+        }
+    }
+
+    fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        let Node::File(File::System {
+            write: Some(write), ..
+        }) = self.0
+        else {
+            return Err(Errno::EINVAL);
+        };
+        write(buf)?;
+        let offset = match at {
+            WriteAt::Offset(offset) => offset,
+            WriteAt::End => 0,
+        };
+        Ok((buf.len(), offset + buf.len() as u64))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
