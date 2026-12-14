@@ -2,6 +2,7 @@ use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 
 use abi::{AuxType, Errno};
 
+use super::{check, Test, TestResult};
 use crate::{
     exec::{
         self, Credentials, ExecArgs, ExecFile, Image, Loaded, Script, ET_DYN_BASE, HOST_PERSONALITY,
@@ -10,13 +11,21 @@ use crate::{
     mm::{self, user, VirtAddr},
 };
 
-type TestResult = Result<(), &'static str>;
-
 const PATH: &[u8] = b"/bin/busybox";
 const ARGV: &[&[u8]] = &[b"busybox", b"sh", b"-c", b"echo hello from a long argument"];
 const ENVP: &[&[u8]] = &[b"HOME=/", b"TERM=linux", b"PATH=/bin:/sbin"];
 
-pub(super) fn run() -> TestResult {
+pub(super) const TESTS: &[Test] = &[
+    ("static_busybox", || static_busybox(find_busybox()?)),
+    ("pie_with_interpreter", || {
+        pie_with_interpreter(find_busybox()?)
+    }),
+    ("script", script),
+    ("foreign_machine", || foreign_machine(find_busybox()?)),
+    ("returns_memory", returns_memory),
+];
+
+fn returns_memory() -> TestResult {
     let busybox = find_busybox()?;
     let baseline = mm::stats().free_bytes;
     static_busybox(busybox)?;
@@ -27,14 +36,6 @@ pub(super) fn run() -> TestResult {
         mm::stats().free_bytes == baseline,
         "free memory did not return to its starting value",
     )
-}
-
-fn check(condition: bool, reason: &'static str) -> TestResult {
-    if condition {
-        Ok(())
-    } else {
-        Err(reason)
-    }
 }
 
 fn find_busybox() -> Result<&'static [u8], &'static str> {

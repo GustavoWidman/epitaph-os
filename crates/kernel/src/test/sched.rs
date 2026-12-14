@@ -4,7 +4,7 @@ use core::{
     time::Duration,
 };
 
-use super::{check, TestResult};
+use super::{check, Test, TestResult};
 use crate::{
     mm::{self, PAGE_SIZE},
     sched::{self, WaitQueue},
@@ -54,10 +54,15 @@ impl Join {
     }
 }
 
-pub(super) fn run() -> TestResult {
-    let join = Join::new();
-    let mut threads = 0;
+pub(super) const TESTS: &[Test] = &[
+    ("ping_pong", ping_pong),
+    ("sleep", sleep),
+    ("yield_order", yield_order),
+    ("exits_free_stacks", exits_free_stacks),
+];
 
+fn ping_pong() -> TestResult {
+    let join = Join::new();
     let game = Arc::new(PingPong {
         turn: AtomicU64::new(0),
         players: [WaitQueue::new(), WaitQueue::new()],
@@ -65,20 +70,26 @@ pub(super) fn run() -> TestResult {
     for side in 0..2 {
         let game = game.clone();
         join.spawn(move || game.play(side))?;
-        threads += 1;
     }
+    join.wait(2)?;
+    check(
+        game.turn.load(Ordering::Acquire) == 2 * PING_PONG_ROUNDS,
+        "ping-pong stopped early",
+    )
+}
 
-    join.spawn(|| {
-        let start = time::now();
-        sched::sleep(SLEEP);
-        let slept = time::now().saturating_duration_since(start);
-        check(
-            (SLEEP..=SLEEP_LIMIT).contains(&slept),
-            "a 50 ms sleep took less than 50 or more than 200 ms",
-        )
-    })?;
-    threads += 1;
+fn sleep() -> TestResult {
+    let start = time::now();
+    sched::sleep(SLEEP);
+    let slept = time::now().saturating_duration_since(start);
+    check(
+        (SLEEP..=SLEEP_LIMIT).contains(&slept),
+        "a 50 ms sleep took less than 50 or more than 200 ms",
+    )
+}
 
+fn yield_order() -> TestResult {
+    let join = Join::new();
     let order = Arc::new(IrqSpinLock::new(Vec::new()));
     for id in 0..YIELDERS {
         let order = order.clone();
@@ -94,14 +105,8 @@ pub(super) fn run() -> TestResult {
             core::hint::black_box(work);
             Ok(())
         })?;
-        threads += 1;
     }
-
-    join.wait(threads)?;
-    check(
-        game.turn.load(Ordering::Acquire) == 2 * PING_PONG_ROUNDS,
-        "ping-pong stopped early",
-    )?;
+    join.wait(YIELDERS)?;
     let order = order.lock();
     check(
         order.len() == YIELDERS * YIELD_ROUNDS,
@@ -110,10 +115,7 @@ pub(super) fn run() -> TestResult {
     check(
         order.windows(2).all(|pair| pair[0] != pair[1]),
         "a yield went back to the same thread while others were runnable",
-    )?;
-    drop(order);
-
-    exits_free_stacks()
+    )
 }
 
 struct PingPong {
