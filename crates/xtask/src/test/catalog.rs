@@ -53,17 +53,22 @@ pub(crate) enum Image {
     /// `/libexec/pressure`, takes most of its memory and then writes and
     /// reads back a file larger than what is left.
     Pressure,
+    /// The disk image running the benchmarks of `userspace/tests/fsbench`
+    /// against its ext4 root. Only runs when a filter names it, and is
+    /// meant for `--release` kernels.
+    Bench,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
         Self::Disk,
         Self::Pressure,
+        Self::Bench,
         Self::Default,
     ];
 
@@ -74,6 +79,7 @@ impl Image {
             Self::Nix => "nix",
             Self::Disk => "disk",
             Self::Pressure => "pressure",
+            Self::Bench => "fsbench",
             Self::Default => "default",
         }
     }
@@ -90,8 +96,14 @@ impl Image {
             Self::Nix => Some("nix"),
             Self::Disk => Some("disk"),
             Self::Pressure => Some("pressure"),
+            Self::Bench => Some("fsbench"),
             Self::Default => None,
         }
+    }
+
+    /// Whether it runs only when a filter names one of its tests.
+    pub(crate) fn on_request(self) -> bool {
+        self == Self::Bench
     }
 
     fn runs_on(self, kernel: Kernel) -> bool {
@@ -112,7 +124,7 @@ impl Image {
     /// unpacked. The disk image caches what it reads of its disk.
     pub(crate) fn memory(self) -> String {
         match self {
-            Self::Nix | Self::Disk => "2G".to_string(),
+            Self::Nix | Self::Disk | Self::Bench => "2G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
         }
@@ -120,7 +132,7 @@ impl Image {
 
     /// Whether it boots from a copy of the data disk.
     pub(crate) fn uses_disk(self) -> bool {
-        matches!(self, Self::Disk | Self::Pressure)
+        matches!(self, Self::Disk | Self::Pressure | Self::Bench)
     }
 
     /// The results the host adds once the machine is off, from its checks
@@ -129,14 +141,28 @@ impl Image {
         match self {
             Self::Disk => &["disk::fsck", "disk::written"],
             Self::Pressure => &["pressure::fsck"],
+            Self::Bench => &["fsbench::fsck"],
             _ => &[],
         }
     }
 
     /// Files the host puts in `/etc` of the boot's disk before it boots:
-    /// the suite and the tests the runner runs in place of `/tests`.
-    pub(crate) fn etc(self) -> Vec<(&'static str, String)> {
+    /// the suite and the tests the runner runs in place of `/tests`, of
+    /// the `expected` ones.
+    pub(crate) fn etc(self, expected: &[String]) -> Vec<(&'static str, String)> {
         match self {
+            Self::Bench => {
+                let run: String = expected
+                    .iter()
+                    .filter(|name| !self.host_checks().contains(&name.as_str()))
+                    .filter_map(|name| name.strip_prefix("fsbench::"))
+                    .map(|test| format!("{test} /bin/sh {BENCH_DIR}/{test}.sh\n"))
+                    .collect();
+                vec![
+                    ("test-suite", "fsbench\n".to_string()),
+                    ("test-run", run),
+                ]
+            }
             Self::Pressure => vec![
                 ("test-suite", "pressure\n".to_string()),
                 (
@@ -158,6 +184,9 @@ impl Image {
         }
     }
 }
+
+/// Where the disk holds the scripts of `userspace/tests/fsbench`.
+pub(crate) const BENCH_DIR: &str = "/libexec/fsbench";
 
 /// The pressure boot's memory, the file it writes and the memory its
 /// program leaves free before it writes, all in MiB.
@@ -283,6 +312,8 @@ pub(crate) struct Suites {
     pub(crate) nix: Vec<UserTest>,
     /// The programs and scripts of `userspace/tests/disk`.
     pub(crate) disk: Vec<UserTest>,
+    /// The scripts of `userspace/tests/fsbench`.
+    pub(crate) bench: Vec<UserTest>,
 }
 
 impl Suites {
@@ -292,6 +323,7 @@ impl Suites {
             user: suite(Some(&dir.join("cases/src/bin")), &dir.join("scripts"))?,
             nix: suite(None, &dir.join("nix"))?,
             disk: suite(Some(&dir.join("disk/src/bin")), &dir.join("disk"))?,
+            bench: suite(None, &dir.join("fsbench"))?,
         })
     }
 
@@ -300,6 +332,7 @@ impl Suites {
             Image::User => &self.user,
             Image::Nix => &self.nix,
             Image::Disk => &self.disk,
+            Image::Bench => &self.bench,
             Image::Ktest | Image::Pressure | Image::Default => &[],
         }
     }

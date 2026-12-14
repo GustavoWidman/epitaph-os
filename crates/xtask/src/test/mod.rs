@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use clap::{Args, ValueEnum};
 
-use self::catalog::{Boot, Kernel};
+use self::catalog::{Boot, BootKind, Kernel};
 use self::report::{Entry, ExpectedFailures, Outcome};
 use crate::platform::Target;
 use crate::utils::workspace_root;
@@ -198,6 +198,16 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
 /// and those whose tests only the guest names when a filter matches no
 /// known name at all.
 fn select<'a>(boots: Vec<Boot<'a>>, filters: &[String]) -> Vec<Boot<'a>> {
+    // A boot that runs on request needs a filter that names its image.
+    let boots: Vec<Boot> = boots
+        .into_iter()
+        .filter(|boot| match boot.kind {
+            BootKind::Image(image) if image.on_request() => filters
+                .iter()
+                .any(|filter| filter.split("::").any(|part| part == image.as_str())),
+            _ => true,
+        })
+        .collect();
     if filters.is_empty() {
         return boots;
     }

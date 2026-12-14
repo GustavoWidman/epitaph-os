@@ -39,6 +39,13 @@ const BLOCK_SIZE: u64 = 4096;
 /// file larger than the memory of the pressure boot, the crash tests and
 /// the benchmarks.
 const ROOM: u64 = 1024 * MIB;
+/// Inodes beyond what the files take, for the tests that create files:
+/// the benchmark that makes 10,000 of them, among others.
+const SPARE_INODES: u64 = 16_384;
+/// The tarball in `/fixtures` of the closure of the first program named
+/// [`CLOSURE_PROGRAM`], which `disk::bench_untar` unpacks.
+const CLOSURE_ARCHIVE: &str = "closure.tar";
+const CLOSURE_PROGRAM: &str = "-coreutils-";
 const FEATURES: &str = "metadata_csum,64bit,extents,huge_file,dir_index,inline_data";
 /// What `debugfs` dumps of a file shorter than this that keeps its data in
 /// the inode: the whole `i_block`.
@@ -113,11 +120,16 @@ pub(crate) fn build_disk(
     remove_tree(&root)?;
     write_test_root(target, "disk", runner, tests, Some(store), &root)?;
     write_fixtures(&root)?;
+    write_closure_archive(&root.join("fixtures").join(CLOSURE_ARCHIVE), store)?;
     let libexec = root.join("libexec");
     fs::create_dir(&libexec)
         .map_err(|err| format!("failed to create {}: {err}", libexec.display()))?;
     for (name, file) in programs {
         let to = libexec.join(name);
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+        }
         fs::copy(file, &to).map_err(|err| {
             format!(
                 "failed to copy {} to {}: {err}",
@@ -155,7 +167,7 @@ pub(crate) fn build_disk(
         Command::new("mke2fs")
             .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
             .args(["-O", FEATURES])
-            .args(["-N", &(files + files / 4 + 1024).to_string()])
+            .args(["-N", &(files + files / 4 + SPARE_INODES).to_string()])
             .args(["-E", &format!("offset={GPT_BYTES},root_owner=0:0")])
             .arg("-d")
             .arg(&root)
@@ -378,6 +390,41 @@ fn count_files(dir: &Path) -> Result<usize, String> {
         }
     }
     Ok(count)
+}
+
+/// Writes to `archive` a tarball of the store closure of the coreutils
+/// program, with fixed owners and times so that each build is the same.
+fn write_closure_archive(archive: &Path, store: &Store) -> Result<(), String> {
+    let program = store
+        .programs
+        .iter()
+        .find(|path| path.to_string_lossy().contains(CLOSURE_PROGRAM))
+        .ok_or_else(|| format!("no nix program is named *{CLOSURE_PROGRAM}*"))?;
+    let output = Command::new("nix")
+        .args(["path-info", "--recursive"])
+        .arg(program)
+        .output()
+        .map_err(|err| format!("failed to start nix path-info: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "nix path-info failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let members: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|path| path.trim_start_matches('/').to_string())
+        .collect();
+    run_command(
+        Command::new("tar")
+            .args(["--create", "--file"])
+            .arg(archive)
+            .args(["--sort=name", "--owner=0", "--group=0", "--numeric-owner"])
+            .args(["--mtime=@1", "--format=gnu", "--directory=/"])
+            .args(&members),
+        &format!("archive the closure of {}", program.display()),
+    )
 }
 
 fn write_fixtures(root: &Path) -> Result<(), String> {
