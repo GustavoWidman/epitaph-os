@@ -1,0 +1,206 @@
+# epitaph
+
+a kernel in rust that speaks linux's system call abi, so linux programs never find out.
+
+epitaph boots on x86_64 and aarch64 under uefi and runs unmodified linux binaries: static
+busybox, rust programs built for musl, and dynamically linked glibc programs (bash, coreutils,
+python3) pulled straight from the nixpkgs binary cache. one kernel source tree serves both
+architectures, and its tests run headlessly in qemu next to a real linux kernel running the same
+programs.
+
+an epitaph is what gets carved on a tombstone. this one is still deciding whose.
+
+## why
+
+my machines run nixos. nixos is a good way to describe a machine and linux is the part of it i
+can't describe at all: a scheduler, a page cache, cgroups and decades of compatibility knobs i
+inherit whether i want them or not. epitaph keeps the nixpkgs binaries and the abi they were
+built against, and replaces the kernel underneath with one small enough to read, written in
+rust and measured against linux at every step.
+
+the target is one of my fleet hosts, a small aarch64 vm, booting epitaph instead of nixos and
+running its services unchanged. `docs/roadmap.md` lists what stands between here and there.
+
+## how it boots
+
+`cargo xtask image <arch>` writes `build/<arch>/epitaph.img`, a fat disk image with
+systemd-boot as the firmware's boot entry. systemd-boot starts `/EFI/epitaph/loader-<arch>.efi`,
+epitaph's own uefi loader. the loader reads the kernel elf and the initramfs, builds the kernel's
+page tables, takes the memory map as it exits boot services, and jumps to the kernel at its
+high-half address. the kernel brings up every cpu the acpi tables list, unpacks the
+initramfs into tmpfs, mounts devtmpfs on `/dev`, and runs `/init` as pid 1. in the default image
+`/init` is a short shell script that mounts `/proc` and execs busybox `sh` on the serial
+console.
+
+## how linux programs run on it
+
+a program's system calls go through a personality: the `abi` crate decodes the raw call number
+and arguments for `x86_64` or `aarch64` linux into one canonical call, and the kernel implements
+each call once. the tables come from the linux 6.18.7 uapi headers through `cargo xtask gen-abi`.
+structures that differ between architectures (`stat`, signal frames, `sigaction`) are encoded
+back per personality.
+
+behind that sit the pieces a linux program expects to find:
+
+- **processes** with copy-on-write `fork`, `vfork`, `clone` threads, `execve` of static elf
+  files and of dynamic ones through ld-linux, `wait4`, futexes, process groups and sessions, and
+  signals delivered with the exact frame layout linux uses.
+- **files** through a vfs with tmpfs, procfs, devtmpfs and read-only ext4. file data lives in a
+  page cache that `read`, `mmap` and `execve` share, so mapping a library or starting a program
+  maps cache pages instead of copying them.
+- **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, pipes and unix
+  sockets with descriptor passing. python's asyncio runs on them unmodified.
+- **a vdso**, so glibc and musl read the clock without entering the kernel.
+- **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
+  virtio-blk with a queue per cpu when the device offers several, gpt partitions, and a 16550 or
+  pl011 serial console with a linux tty line discipline.
+
+in the same qemu, with the same nixpkgs binaries, epitaph starts `bash -c true` in 4.4 ms where
+linux takes 6.1 on x86_64, and in 3.3 ms where linux takes 10.7 on aarch64. both numbers are
+release kernels under qemu's emulator, which flatters nobody in particular.
+
+## commands
+
+```bash
+# the toolchain, qemu, uefi firmware, systemd-boot and e2fsprogs
+nix develop
+
+# build the image and boot it, serial console on this terminal.
+# `poweroff -f` in the guest powers it off, ctrl-c here kills qemu
+cargo xtask run x86_64
+cargo xtask run aarch64 --smp 2
+
+# just the image, to boot somewhere else
+cargo xtask image aarch64
+
+# copy an image to a file, or to a disk with --force
+cargo xtask flash x86_64 /tmp/epitaph.img
+
+# every test, both architectures, epitaph and linux
+cargo xtask test
+```
+
+a session on the default image looks like this:
+
+```text
+Epitaph kernel entered entry=0xffffffff800131d0 memory_total_kib=512576 memory_free_kib=511556 initrd_bytes=1467892
+Epitaph cpu 0 up hardware_id=0x0 clock_hz=999450000 realtime_s=1797250878
+Epitaph cpu 1 up hardware_id=0x1 clock_skew_ns=0
+Epitaph cpu 2 up hardware_id=0x2 clock_skew_ns=0
+Epitaph cpu 3 up hardware_id=0x3 clock_skew_ns=0
+epitaph init started
+/bin/sh: can't access tty; job control turned off
+/ # uname -sm
+Linux x86_64
+/ # echo hello | tr a-z A-Z
+HELLO
+```
+
+yes, `uname` says linux. programs ask, and lying is the polite thing to do.
+
+## testing
+
+`cargo xtask test` builds every image it needs, boots them in qemu in parallel and prints one
+line per test. nothing needs a display or a person at the keyboard. macos works as well as
+linux, because the nixpkgs closures the tests use for both architectures come from the binary
+cache and no linux builder is involved.
+
+```bash
+# kernel tests only, one architecture
+cargo xtask test ktest --arch aarch64
+
+# the userspace suite on the real linux kernel, to check a test before blaming epitaph
+cargo xtask test user --kernel linux
+
+# what would run, and every result as json
+cargo xtask test --list
+cargo xtask test --json build/results.json
+```
+
+a boot is one qemu machine with one image on one kernel. the kernel tests run inside a `ktest`
+build of the kernel. the userspace tests, busybox scripts and rust programs in
+`userspace/tests`, run under a small runner that is `/init` of their image and powers the
+machine off when it's done. the `nix` image adds the glibc bash, coreutils and python3 closure,
+and the `disk` image puts that closure on an ext4 partition of a virtio disk and switches root
+into it. console scripts in `tests/console` type into the serial console and wait for regexes.
+every userspace test, and every console script not marked `kernel epitaph`, also runs on the
+nixpkgs `linuxPackages_latest` kernel, so a test that fails on linux is a broken test, not an
+epitaph bug.
+
+```text
+running 2 boots, 2 at a time
+pass   linux   x86_64  smp4  console::shell                           2 ms
+pass   linux   x86_64  smp4  boot::default                         3431 ms
+pass   epitaph x86_64  smp4  console::shell                           8 ms
+pass   epitaph x86_64  smp4  boot::default                         3955 ms
+
+linux vs epitaph                     arch     linux smp4    epitaph smp4
+boot::default                        x86_64   pass          pass
+console::shell                       x86_64   pass          pass
+
+4 passed, 0 failed, 0 skipped, 0 xfail, 0 xpass; 2 boots in 4.1 s
+```
+
+guest tests report through line records on the console (`\x1eEPT test <name> pass ms=...`), and
+every boot's full log lands in `build/test-logs/`. a test that fails today goes in
+`tests/expected-failures`, and a listed test that starts passing fails the run until its line is
+deleted, so the list only shrinks. `docs/testing.md` has the protocol, the timeouts and how to
+add each kind of test.
+
+## sharp edges
+
+- **there is no network.** no network driver, no tcp/ip, no `AF_INET`. sockets are unix sockets
+  only.
+- **ext4 is read-only.** writes go to tmpfs and are gone at power off.
+- **a binary runs only on its own architecture.** both personalities are compiled into every
+  kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
+  instructions yet.
+- **everything runs as root.** processes carry credentials, but there is no `setuid` to become
+  anyone else.
+- **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
+  `virt` machine uses, and no real hardware has booted it.
+- **the console shell has no job control.** the serial console is nobody's controlling terminal
+  until a session leader claims it, as on linux. run `setsid -c sh` for one that has it.
+
+## file structure
+
+```text
+.
+├── crates/
+│   ├── kernel/        # the kernel, with arch/x86_64 and arch/aarch64 beside the shared code
+│   ├── loader/        # the uefi loader systemd-boot starts
+│   ├── boot/          # what the loader hands the kernel
+│   ├── abi/           # the linux abi as personalities, tables generated from the headers
+│   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
+│   ├── tty/           # the linux tty line discipline as a pure state machine
+│   ├── ext4/          # the ext4 reader, tested against images mke2fs writes
+│   ├── gpt/           # gpt partition tables
+│   ├── virtio/        # virtqueues
+│   ├── cpio/          # the initramfs format
+│   └── xtask/         # images, qemu, the test runner and the abi generator
+├── userspace/
+│   ├── rootfs/        # files laid over busybox in the default image, /init among them
+│   ├── disk-initramfs/ # the init that mounts the disk and switches root
+│   └── tests/         # the userspace tests, their runner, and the nix and disk suites
+├── tests/
+│   ├── console/       # console scripts
+│   └── expected-failures
+├── loader/            # systemd-boot configuration
+├── targets/           # custom target specs, kept for reference
+└── docs/              # architecture, boot, testing and the roadmap
+```
+
+## hacking on it
+
+`nix develop` has everything: the rust toolchain with the kernel, uefi and musl targets, qemu,
+the uefi firmware for both architectures, systemd-boot, e2fsprogs, and the linux kernel the
+tests compare against. `docs/architecture.md` explains how the kernel is put together, from the
+memory layout to the lock order.
+
+every pull request runs `cargo fmt --check`, the host tests of the pure crates and the whole
+qemu suite on both architectures, and it has to raise the workspace version in `Cargo.toml` and
+`Cargo.lock` unless it's labeled `no-release`.
+
+---
+
+it isn't linux, but it's been asked to impersonate it so often that it's starting to believe it.
