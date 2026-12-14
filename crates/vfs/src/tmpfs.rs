@@ -13,6 +13,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Timespec;
@@ -103,7 +104,7 @@ enum Body {
 #[derive(Default)]
 struct Data {
     size: u64,
-    pages: BTreeMap<u64, Arc<Page>>,
+    pages: BTreeMap<u64, Page>,
 }
 
 #[derive(Default)]
@@ -190,7 +191,7 @@ impl Data {
         Ok(end)
     }
 
-    fn page(&mut self, index: u64) -> Result<&Arc<Page>> {
+    fn page(&mut self, index: u64) -> Result<&Page> {
         Ok(match self.pages.entry(index) {
             alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             alloc::collections::btree_map::Entry::Vacant(entry) => entry.insert(Page::new()?),
@@ -410,16 +411,39 @@ impl Inode for Node {
         Ok((buf.len(), end))
     }
 
-    fn page(&self, index: u64, create: bool) -> Result<Option<Arc<Page>>> {
+    fn with_page(
+        &self,
+        index: u64,
+        create: bool,
+        visit: &mut dyn FnMut(Option<&Page>),
+    ) -> Result<()> {
         let mut state = self.state.lock();
         let Body::Regular(data) = &mut state.body else {
             return Err(Errno::ENODEV);
         };
-        if create {
-            Ok(Some(data.page(index)?.clone()))
-        } else {
-            Ok(data.pages.get(&index).cloned())
+        if index >= data.size.div_ceil(PAGE_SIZE as u64) {
+            return Err(Errno::ENXIO);
         }
+        if create {
+            visit(Some(data.page(index)?));
+        } else {
+            visit(data.pages.get(&index));
+        }
+        Ok(())
+    }
+
+    fn with_pages(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) -> Result<()> {
+        let state = self.state.lock();
+        let Body::Regular(data) = &state.body else {
+            return Err(Errno::ENODEV);
+        };
+        let end = range.end.min(data.size.div_ceil(PAGE_SIZE as u64));
+        if range.start < end {
+            for (&index, page) in data.pages.range(range.start..end) {
+                visit(index, page);
+            }
+        }
+        Ok(())
     }
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {

@@ -368,27 +368,44 @@ fn file_pages_back_reads_and_writes() {
     let file = world.file(world.open("/f", CREAT | RDWR, 0o644).unwrap());
     file.pwrite(b"page two", 2 * PAGE_SIZE as i64).unwrap();
     let inode = file.path().unwrap().inode().clone();
-    assert!(inode.page(0, false).unwrap().is_none());
-    let page = inode.page(2, false).unwrap().unwrap();
-    assert_eq!(page.as_ptr() as usize % PAGE_SIZE, 0);
+    let page_at = |index: u64, create: bool| {
+        let mut address = None;
+        inode
+            .with_page(index, create, &mut |page| {
+                address = page.map(|page| page.as_ptr() as usize)
+            })
+            .map(|()| address)
+    };
+    assert_eq!(page_at(0, false), Ok(None));
+    let page = page_at(2, false).unwrap().unwrap();
+    assert_eq!(page % PAGE_SIZE, 0);
     // SAFETY: the page is PAGE_SIZE bytes and nothing else writes it here.
-    let bytes = unsafe { std::slice::from_raw_parts(page.as_ptr(), 8) };
+    let bytes = unsafe { std::slice::from_raw_parts(page as *const u8, 8) };
     assert_eq!(bytes, b"page two");
+    assert_eq!(page_at(3, true), Err(Errno::ENXIO));
 
     // A write through a page, as a shared mapping makes, shows in reads.
-    let first = inode.page(0, true).unwrap().unwrap();
+    let first = page_at(0, true).unwrap().unwrap();
     // SAFETY: as above.
-    unsafe { first.as_ptr().copy_from(b"mapped".as_ptr(), 6) };
+    unsafe { (first as *mut u8).copy_from(b"mapped".as_ptr(), 6) };
     let mut buf = [0; 6];
     file.pread(&mut buf, 0).unwrap();
     assert_eq!(&buf, b"mapped");
-    assert!(std::sync::Arc::ptr_eq(
-        &first,
-        &inode.page(0, false).unwrap().unwrap()
-    ));
+    assert_eq!(page_at(0, false), Ok(Some(first)));
+
+    let mut present = Vec::new();
+    inode
+        .with_pages(0..8, &mut |index, _| present.push(index))
+        .unwrap();
+    assert_eq!(present, [0, 2]);
+    file.truncate(PAGE_SIZE as i64).unwrap();
+    assert_eq!(page_at(2, false), Err(Errno::ENXIO));
 
     let dir = world.lookup("/").unwrap();
-    assert_eq!(dir.inode().page(0, false).err(), Some(Errno::ENODEV));
+    assert_eq!(
+        dir.inode().with_page(0, false, &mut |_| {}),
+        Err(Errno::ENODEV)
+    );
 }
 
 #[test]
