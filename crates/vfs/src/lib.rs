@@ -48,3 +48,16 @@ pub const PATH_MAX: usize = 4096;
 pub const NAME_MAX: usize = 255;
 /// How many symbolic links one resolution follows before it fails with `ELOOP`.
 pub const MAX_SYMLINKS: u32 = 40;
+
+// The kernel shares all of these between CPUs.
+const _: () = {
+    const fn shareable<T: Send + Sync + ?Sized>() {}
+    shareable::<Vfs>();
+    shareable::<FsContext>();
+    shareable::<FdTable>();
+    shareable::<OpenFile>();
+    shareable::<Path>();
+    shareable::<Cred>();
+    shareable::<tmpfs::Tmpfs>();
+    shareable::<dyn Inode>();
+};
