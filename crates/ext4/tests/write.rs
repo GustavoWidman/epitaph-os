@@ -316,3 +316,34 @@ fn deep_extent_trees_grow_and_shrink() {
     rig.check_live();
     rig.finish();
 }
+
+/// The images the crafting builder lays out, which carry no journal, take
+/// changes as well as mke2fs's do.
+#[test]
+fn crafted_images_take_changes() {
+    use ext4::craft::{Builder, DirFormat, Options};
+    let mut builder = Builder::new(Options {
+        blocks: 8192,
+        inodes_per_group: 1024,
+        ..Options::default()
+    });
+    let dir = builder.dir(ROOT, b"many", DirFormat::Htree { levels: 1 });
+    for i in 0..300 {
+        builder.file(dir, format!("name-{i}").as_bytes(), b"x");
+    }
+    builder.inline_file(ROOT, b"inline", b"kept in the inode");
+    let image = builder.finish();
+    rw::assert_clean(&image);
+    let mut rig = Rig::mount(image);
+    let many = rig.model_lookup(ROOT, b"many");
+    for i in 0..300 {
+        rig.unlink(many, format!("name-{i}").as_bytes()).unwrap();
+    }
+    let file = rig.create(ROOT, b"big", NodeKind::Regular).unwrap();
+    rig.write(file, 0, &rw::pattern(4, 3 * MIB as usize))
+        .unwrap();
+    let inline = rig.model_lookup(ROOT, b"inline");
+    rig.write(inline, 0, &rw::pattern(5, 9000)).unwrap();
+    rig.check_live();
+    rig.finish();
+}
