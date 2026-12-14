@@ -1,0 +1,278 @@
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::Any;
+
+use abi::Timespec;
+
+use crate::{Errno, Page, Result};
+
+pub const S_ISUID: u32 = 0o4000;
+pub const S_ISGID: u32 = 0o2000;
+pub const S_ISVTX: u32 = 0o1000;
+const S_IFMT: u32 = 0o170000;
+
+/// The time source a filesystem stamps inodes with.
+pub trait Clock: Send + Sync {
+    /// The current wall-clock time.
+    fn now(&self) -> Timespec;
+}
+
+/// A device number, as `stat` reports in `st_dev` and `st_rdev`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Dev {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl Dev {
+    pub const fn new(major: u32, minor: u32) -> Dev {
+        Dev { major, minor }
+    }
+
+    /// The `dev_t` encoding of `stat`, `statx`, and `mknod`.
+    pub const fn encode(self) -> u64 {
+        let (major, minor) = (self.major as u64, self.minor as u64);
+        ((major & 0xfff) << 8)
+            | ((major & 0xffff_f000) << 32)
+            | (minor & 0xff)
+            | ((minor & 0xffff_ff00) << 12)
+    }
+
+    pub const fn decode(dev: u64) -> Dev {
+        Dev {
+            major: (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)) as u32,
+            minor: ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)) as u32,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileType {
+    Fifo,
+    CharDevice,
+    Directory,
+    BlockDevice,
+    Regular,
+    Symlink,
+    Socket,
+}
+
+impl FileType {
+    /// The `S_IFMT` bits of this type in a mode.
+    pub const fn mode_bits(self) -> u32 {
+        match self {
+            FileType::Fifo => 0o010000,
+            FileType::CharDevice => 0o020000,
+            FileType::Directory => 0o040000,
+            FileType::BlockDevice => 0o060000,
+            FileType::Regular => 0o100000,
+            FileType::Symlink => 0o120000,
+            FileType::Socket => 0o140000,
+        }
+    }
+
+    pub const fn from_mode(mode: u32) -> Option<FileType> {
+        Some(match mode & S_IFMT {
+            0o010000 => FileType::Fifo,
+            0o020000 => FileType::CharDevice,
+            0o040000 => FileType::Directory,
+            0o060000 => FileType::BlockDevice,
+            0o100000 => FileType::Regular,
+            0o120000 => FileType::Symlink,
+            0o140000 => FileType::Socket,
+            _ => return None,
+        })
+    }
+
+    /// The `d_type` of a `linux_dirent64` record.
+    pub const fn dirent_type(self) -> u8 {
+        (self.mode_bits() >> 12) as u8
+    }
+}
+
+/// What `stat` reports about an inode, less the device of its filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Metadata {
+    pub ino: u64,
+    pub file_type: FileType,
+    /// Permission bits with setuid, setgid, and sticky: `mode & 0o7777`.
+    pub perm: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// The device a character or block device node stands for.
+    pub rdev: Dev,
+    pub size: u64,
+    /// Allocated storage in 512-byte units.
+    pub blocks: u64,
+    pub atime: Timespec,
+    pub mtime: Timespec,
+    pub ctime: Timespec,
+}
+
+impl Metadata {
+    pub const fn mode(&self) -> u32 {
+        self.file_type.mode_bits() | self.perm
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.file_type == FileType::Directory
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeSet {
+    Now,
+    At(Timespec),
+}
+
+/// A metadata change. Every change also sets `ctime` to now, and a size
+/// change sets `mtime` to now unless `mtime` is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetAttr {
+    pub perm: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub size: Option<u64>,
+    pub atime: Option<TimeSet>,
+    pub mtime: Option<TimeSet>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind<'a> {
+    Regular,
+    Directory,
+    Symlink { target: &'a [u8] },
+    CharDevice(Dev),
+    BlockDevice(Dev),
+    Fifo,
+    Socket,
+}
+
+/// A node to create in a directory, with its final permissions and owner.
+/// The caller has applied the umask and the setgid inheritance rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewNode<'a> {
+    pub kind: NodeKind<'a>,
+    pub perm: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// One directory entry. `next` is the cookie that resumes a listing after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirEntry<'a> {
+    pub ino: u64,
+    pub file_type: FileType,
+    pub name: &'a [u8],
+    pub next: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteAt {
+    Offset(u64),
+    /// At the end of the file, as one step with finding the end.
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameMode {
+    /// Replace the target if it exists.
+    Replace,
+    /// Fail with `EEXIST` if the target exists.
+    NoReplace,
+    /// Swap source and target; both must exist.
+    Exchange,
+}
+
+/// A filesystem object. The VFS checks permissions, resolves names, and
+/// handles `.` and `..`; an inode sees only plain names of its own entries.
+///
+/// A filesystem must hand out the same `Arc` for the same object while it
+/// lives: the VFS compares inodes by address.
+///
+/// Every method has a default that fails the way Linux does for an object
+/// that does not support it, so an inode implements only what it is.
+pub trait Inode: Any + Send + Sync {
+    fn metadata(&self) -> Metadata;
+
+    fn setattr(&self, attr: &SetAttr) -> Result<()>;
+
+    /// Reads a regular file. Holes and the range past the end read as
+    /// zeros and nothing, respectively.
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Writes a regular file and returns the bytes written and the offset
+    /// just past them.
+    fn write_at(&self, _at: WriteAt, _buf: &[u8]) -> Result<(usize, u64)> {
+        Err(Errno::EINVAL)
+    }
+
+    /// The page that holds file bytes `index * PAGE_SIZE ..`, created zeroed
+    /// when `create` is set, or `None` for a hole. Fails with `ENODEV` for a
+    /// file whose data does not live in pages.
+    fn page(&self, _index: u64, _create: bool) -> Result<Option<Arc<Page>>> {
+        Err(Errno::ENODEV)
+    }
+
+    fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
+        Err(Errno::ENOTDIR)
+    }
+
+    fn create(&self, _name: &[u8], _node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Adds `name` as another link to `inode`, which is not a directory.
+    fn link(&self, _name: &[u8], _inode: &Arc<dyn Inode>) -> Result<()> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Removes the non-directory entry `name`.
+    fn unlink(&self, _name: &[u8]) -> Result<()> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Removes the empty directory entry `name`.
+    fn rmdir(&self, _name: &[u8]) -> Result<()> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Moves entry `old_name` of this directory to `new_name` in `new_dir`.
+    /// The VFS has ruled out moving a directory into its own subtree.
+    fn rename(
+        &self,
+        _old_name: &[u8],
+        _new_dir: &Arc<dyn Inode>,
+        _new_name: &[u8],
+        _mode: RenameMode,
+    ) -> Result<()> {
+        Err(Errno::ENOTDIR)
+    }
+
+    /// Lists entries from `cookie` on, without `.` and `..`, until `emit`
+    /// returns `false`. Cookie 0 starts the listing. A listing resumed from a
+    /// cookie yields every entry that existed for the whole listing exactly
+    /// once, whatever was added or removed in between.
+    fn readdir(&self, _cookie: u64, _emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        Err(Errno::ENOTDIR)
+    }
+
+    fn readlink(&self) -> Result<Vec<u8>> {
+        Err(Errno::EINVAL)
+    }
+}
+
+/// A mounted or mountable filesystem.
+pub trait FileSystem: Send + Sync {
+    fn root(&self) -> Arc<dyn Inode>;
+
+    /// The `st_dev` of every inode in this filesystem.
+    fn dev(&self) -> Dev;
+}
+
+pub(crate) fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
+    core::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}

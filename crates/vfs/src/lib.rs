@@ -1,0 +1,37 @@
+//! The virtual filesystem: inodes, dentries, mounts, path resolution, open
+//! file descriptions, descriptor tables, tmpfs, and initramfs unpacking.
+//!
+//! The crate holds no global state. The kernel owns one [`Vfs`], shares an
+//! [`FsContext`] and an [`FdTable`] between the tasks that `clone` says share
+//! them, and implements [`Clock`], [`SpecialFiles`], and [`FileOps`] for what
+//! only it can provide: time, device drivers, and pipes.
+//!
+//! A system call handler resolves names through [`Vfs`] with a [`Caller`],
+//! which bundles the calling task's filesystem context, descriptor table, and
+//! credentials.
+
+#![no_std]
+
+extern crate alloc;
+
+mod cred;
+mod inode;
+mod page;
+
+pub use abi::Errno;
+
+pub use self::cred::{Access, Cred};
+pub use self::inode::{
+    Clock, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode,
+    SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX,
+};
+pub use self::page::{Page, PAGE_SIZE};
+
+pub type Result<T> = core::result::Result<T, Errno>;
+
+/// The longest path a caller may pass, counting the terminating NUL.
+pub const PATH_MAX: usize = 4096;
+/// The longest name of one directory entry.
+pub const NAME_MAX: usize = 255;
+/// How many symbolic links one resolution follows before it fails with `ELOOP`.
+pub const MAX_SYMLINKS: u32 = 40;
