@@ -1,13 +1,12 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 
+use super::{check, TestResult};
 use crate::mm::{
     self,
     frame::{self, FrameState},
     paging::{self, PageFlags},
     PhysAddr, VirtAddr, PAGE_SIZE,
 };
-
-type TestResult = Result<(), &'static str>;
 
 pub(super) fn run() -> TestResult {
     // The first mapping in the dynamic region allocates intermediate tables
@@ -23,14 +22,6 @@ pub(super) fn run() -> TestResult {
         return Err("free memory did not return to its starting value");
     }
     Ok(())
-}
-
-fn check(condition: bool, reason: &'static str) -> TestResult {
-    if condition {
-        Ok(())
-    } else {
-        Err(reason)
-    }
 }
 
 fn heap_churn() -> TestResult {
