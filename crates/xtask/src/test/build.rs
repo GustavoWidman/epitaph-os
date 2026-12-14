@@ -11,7 +11,7 @@ use crate::disk::{build_disk, build_spare, build_store_disk};
 use crate::initramfs::{
     build_disk_initramfs, build_initramfs, build_test_initramfs, test_initramfs_path,
 };
-use crate::linux_modules::disk_modules;
+use crate::linux_modules;
 use crate::nix_store;
 use crate::platform::Target;
 use crate::utils::{build_dir, run_command};
@@ -55,7 +55,13 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
         BootKind::Image(
-            Image::Disk | Image::Scsi | Image::Nvme | Image::Pressure | Image::Bench | Image::Store,
+            Image::Disk
+            | Image::Scsi
+            | Image::Nvme
+            | Image::Pressure
+            | Image::Net
+            | Image::Bench
+            | Image::Store,
         )
         | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
@@ -149,12 +155,15 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                             .iter()
                             .map(|name| (name.to_string(), binaries.join(name)))
                             .collect();
-                    programs.extend(suites.bench.iter().filter_map(|test| match test {
-                        UserTest::Script(name, path) => {
-                            Some((format!("fsbench/{name}.sh"), path.clone()))
-                        }
-                        UserTest::Program(_) => None,
-                    }));
+                    for (image, tests) in [(Image::Net, &suites.net), (Image::Bench, &suites.bench)]
+                    {
+                        programs.extend(tests.iter().filter_map(|test| match test {
+                            UserTest::Script(name, path) => {
+                                Some((format!("{}/{name}.sh", image.as_str()), path.clone()))
+                            }
+                            UserTest::Program(_) => None,
+                        }));
+                    }
                     build_disk(
                         target,
                         Image::Disk.test_deadline(),
@@ -181,7 +190,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
             }
         }
         if needs(Initramfs::Disk, Some(Kernel::Linux)) {
-            build_disk_initramfs(target, "disk-linux", &disk_modules(target)?)?;
+            let modules = linux_modules::modules(target, &linux_modules::DISK)?;
+            build_disk_initramfs(target, "disk-linux", &modules)?;
         }
         if needs(Initramfs::Disk, Some(Kernel::Epitaph)) {
             build_disk_initramfs(target, "disk", &[])?;

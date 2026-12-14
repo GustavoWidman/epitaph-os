@@ -13,6 +13,11 @@ pub(crate) use disk::{drive_args, null_drive_args, DiskDevice, Drive};
 pub(crate) use exception::run_exception_test;
 pub(crate) use output::{spawn_stderr_reader, spawn_stdout_reader, QemuOutput};
 
-pub(crate) fn run_qemu(target: Target, cpus: u32, disk: Option<DiskDevice>) -> Result<(), String> {
-    command::run_qemu(target, cpus, disk)
+pub(crate) fn run_qemu(
+    target: Target,
+    cpus: u32,
+    disk: Option<DiskDevice>,
+    net: bool,
+) -> Result<(), String> {
+    command::run_qemu(target, cpus, disk, net)
 }

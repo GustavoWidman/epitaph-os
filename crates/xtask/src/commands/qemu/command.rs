@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use super::disk::{drive_args, DiskDevice, Drive};
+use crate::net::Card;
 use crate::platform::Target;
 use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
 
@@ -35,11 +36,13 @@ const INTERACTIVE: [&str; 4] = ["-display", "none", "-serial", "mon:stdio"];
 pub(crate) const HEADLESS: [&str; 5] = ["-display", "none", "-serial", "stdio", "-no-reboot"];
 
 /// Builds the boot image from the current tree, then boots it with the
-/// serial console on this terminal, from a disk on `device` if given.
+/// serial console on this terminal, from a disk on `device` if given, and
+/// with a network card on QEMU's user network if `net` is set.
 pub(super) fn run_qemu(
     target: Target,
     cpus: u32,
     device: Option<DiskDevice>,
+    net: bool,
 ) -> Result<(), String> {
     crate::commands::image(target)?;
     let image_path = target.image_path();
@@ -58,7 +61,11 @@ pub(super) fn run_qemu(
             drive_args(device, &[boot])?
         }
     };
-    let status = qemu_command(target, &firmware_vars, &disks, DEFAULT_MEMORY, cpus)?
+    let mut command = qemu_command(target, &firmware_vars, &disks, DEFAULT_MEMORY, cpus)?;
+    if net {
+        command.args(Card::default().args());
+    }
+    let status = command
         .args(INTERACTIVE)
         .status()
         .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;
