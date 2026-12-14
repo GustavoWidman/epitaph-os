@@ -17,6 +17,7 @@ pub mod futex;
 pub mod initrd;
 pub mod irq;
 pub mod mm;
+pub mod pci;
 pub mod percpu;
 pub mod pipe;
 pub mod poll;
@@ -86,6 +87,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         Err(err) => fail(format_args!("cannot read the ACPI MADT: {err:?}")),
     };
     power::init(boot_info.rsdp_addr);
+    pci::init(boot_info.rsdp_addr);
     CurrentArch::init_platform(&madt);
     time::init();
     sched::init_cpu();
