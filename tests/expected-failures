@@ -3,5 +3,3 @@
 
 # fork_leak reads free memory with busybox free, which needs /proc/meminfo.
 epitaph * user::fork_leak
-# Epitaph has no futex syscall yet, so threads cannot join or wait.
-epitaph * user::threads

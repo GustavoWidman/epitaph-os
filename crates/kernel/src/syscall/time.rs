@@ -25,7 +25,7 @@ const TIMER_ABSTIME: u32 = 1;
 /// The clocks a program can read: the wall clock, or time since boot, which
 /// never pauses because nothing suspends.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Clock {
+pub(super) enum Clock {
     Realtime,
     Monotonic,
 }
@@ -41,7 +41,7 @@ impl Clock {
         }
     }
 
-    fn now(self) -> Duration {
+    pub(super) fn now(self) -> Duration {
         match self {
             Clock::Realtime => time::realtime(),
             Clock::Monotonic => Duration::from_nanos(time::now().as_nanos()),
