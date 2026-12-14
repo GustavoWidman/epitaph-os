@@ -1,4 +1,7 @@
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::Aarch64;
 use crate::{
@@ -21,6 +24,9 @@ const NOT_GLOBAL: u64 = 1 << 11;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
+
+/// The table `TTBR0_EL1` holds while no user address space is active.
+static EMPTY_USER_ROOT: AtomicU64 = AtomicU64::new(0);
 
 impl Paging for Aarch64 {
     fn table_entry(table: PhysAddr) -> u64 {
@@ -90,6 +96,7 @@ impl Paging for Aarch64 {
 
     fn init_kernel_address_space() {
         let empty = allocate_table().expect("no memory for the empty user table");
+        EMPTY_USER_ROOT.store(empty.as_u64(), Ordering::Relaxed);
         let identity: u64;
         unsafe {
             asm!("mrs {}, ttbr0_el1", out(reg) identity, options(nomem, nostack, preserves_flags))
@@ -106,5 +113,43 @@ impl Paging for Aarch64 {
             );
         }
         release_boot_tables(PhysAddr::new(identity & ADDRESS_MASK), 4);
+    }
+
+    fn leaf_flags(entry: u64) -> PageFlags {
+        let mut flags = PageFlags::READ;
+        if entry & AP_READ_ONLY == 0 {
+            flags = flags | PageFlags::WRITE;
+        }
+        let user = entry & AP_EL0 != 0;
+        if user {
+            flags = flags | PageFlags::USER;
+        }
+        if entry & (if user { UXN } else { PXN }) == 0 {
+            flags = flags | PageFlags::EXECUTE;
+        }
+        if entry & ATTR_INDEX_DEVICE != 0 {
+            flags = flags | PageFlags::DEVICE;
+        }
+        flags
+    }
+
+    fn init_user_root(_root: PhysAddr) {}
+
+    /// Every user entry is non-global under ASID 0, so dropping that ASID's
+    /// entries forgets the previous address space and keeps the kernel's.
+    fn switch_user_root(root: Option<PhysAddr>) {
+        let root = root.map_or(EMPTY_USER_ROOT.load(Ordering::Relaxed), PhysAddr::as_u64);
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "msr ttbr0_el1, {}",
+                "isb",
+                "tlbi aside1, xzr",
+                "dsb nsh",
+                "isb",
+                in(reg) root,
+                options(nostack, preserves_flags)
+            );
+        }
     }
 }
