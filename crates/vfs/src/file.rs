@@ -22,6 +22,23 @@ pub trait FileOps: Send + Sync + Any {
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> Result<usize>;
 
+    /// Reads like [`FileOps::read`], up to `len` bytes, handing them to
+    /// `sink` in pieces, so a file that holds its data in buffers of its
+    /// own, such as a socket, hands them without a copy in between.
+    fn read_to(
+        &self,
+        file: &OpenFile,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        let mut buf = alloc::vec![0u8; len];
+        let read = self.read(file, &mut buf)?;
+        if read == 0 {
+            return Ok(0);
+        }
+        sink(&buf[..read])
+    }
+
     /// The size of a file read and written by position, such as a block
     /// device, through [`FileOps::read_at`] and [`FileOps::write_at`] at
     /// the description's offset; `None` for a stream, which `read` and
@@ -455,6 +472,9 @@ impl OpenFile {
                 let read = inode.read_to(offset, len, sink)?;
                 *self.offset.lock() = offset + read as u64;
                 Ok(read)
+            }
+            Io::Ops(access, ops) if access.readable() && ops.size().is_none() => {
+                ops.read_to(self, len, sink)
             }
             _ => {
                 let mut buf = alloc::vec![0u8; len];
