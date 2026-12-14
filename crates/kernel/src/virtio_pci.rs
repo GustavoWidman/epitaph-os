@@ -1,0 +1,300 @@
+//! The virtio 1.x PCI transport, modern interface only: the common,
+//! notification and device configuration structures that vendor
+//! capabilities point into BARs, feature negotiation, and split queues
+//! whose areas live in frames the kernel allocates.
+
+use core::ptr::NonNull;
+
+use virtio::{Layout, SplitQueue};
+
+use crate::{
+    arch::{CurrentArch, Platform},
+    mm::{frame, PhysAddr},
+    pci::{Function, CAP_VENDOR},
+};
+
+pub const VENDOR: u16 = 0x1af4;
+/// Feature bits every device has the same meaning for.
+pub const F_INDIRECT_DESC: u64 = 1 << 28;
+pub const F_EVENT_IDX: u64 = 1 << 29;
+pub const F_VERSION_1: u64 = 1 << 32;
+/// Tells the device a queue or the configuration has no interrupt.
+pub const NO_VECTOR: u16 = 0xffff;
+
+const CFG_COMMON: u8 = 1;
+const CFG_NOTIFY: u8 = 2;
+const CFG_DEVICE: u8 = 4;
+
+const STATUS_ACKNOWLEDGE: u8 = 1;
+const STATUS_DRIVER: u8 = 2;
+const STATUS_DRIVER_OK: u8 = 4;
+const STATUS_FEATURES_OK: u8 = 8;
+
+// The common configuration structure.
+const DEVICE_FEATURE_SELECT: usize = 0x00;
+const DEVICE_FEATURE: usize = 0x04;
+const DRIVER_FEATURE_SELECT: usize = 0x08;
+const DRIVER_FEATURE: usize = 0x0c;
+const CONFIG_MSIX_VECTOR: usize = 0x10;
+const NUM_QUEUES: usize = 0x12;
+const DEVICE_STATUS: usize = 0x14;
+const CONFIG_GENERATION: usize = 0x15;
+const QUEUE_SELECT: usize = 0x16;
+const QUEUE_SIZE: usize = 0x18;
+const QUEUE_MSIX_VECTOR: usize = 0x1a;
+const QUEUE_ENABLE: usize = 0x1c;
+const QUEUE_NOTIFY_OFF: usize = 0x1e;
+const QUEUE_DESC: usize = 0x20;
+const QUEUE_DRIVER: usize = 0x28;
+const QUEUE_DEVICE: usize = 0x30;
+const COMMON_LEN: usize = 0x38;
+
+/// A device's register windows.
+pub struct Transport {
+    pub function: Function,
+    common: usize,
+    notify: usize,
+    notify_len: usize,
+    notify_multiplier: u32,
+    device: usize,
+}
+
+/// Where a vendor capability points: BAR, offset, length.
+struct Window {
+    bar: u8,
+    offset: u32,
+    len: u32,
+}
+
+impl Transport {
+    /// Maps the structures the modern capabilities point at; fails for a
+    /// device that has only the legacy interface.
+    pub fn new(function: Function) -> Result<Transport, &'static str> {
+        let mut common = None;
+        let mut notify = None;
+        let mut device = None;
+        for (id, cap) in function.capabilities() {
+            if id != CAP_VENDOR {
+                continue;
+            }
+            let window = Window {
+                bar: function.read8(cap + 4),
+                offset: function.read32(cap + 8),
+                len: function.read32(cap + 12),
+            };
+            match function.read8(cap + 3) {
+                CFG_COMMON if common.is_none() => common = Some(window),
+                CFG_NOTIFY if notify.is_none() => {
+                    notify = Some((window, function.read32(cap + 16)));
+                }
+                CFG_DEVICE if device.is_none() => device = Some(window),
+                _ => {}
+            }
+        }
+        let common = common.ok_or("no virtio common configuration")?;
+        let (notify, notify_multiplier) = notify.ok_or("no virtio notification structure")?;
+        let device = device.ok_or("no virtio device configuration")?;
+        if (common.len as usize) < COMMON_LEN {
+            return Err("a short virtio common configuration");
+        }
+        function.enable();
+        let map = |window: &Window| {
+            function.map_bar(window.bar, u64::from(window.offset), window.len as usize)
+        };
+        Ok(Transport {
+            common: map(&common)?,
+            notify: map(&notify)?,
+            notify_len: notify.len as usize,
+            notify_multiplier,
+            device: map(&device)?,
+            function,
+        })
+    }
+
+    fn read8(&self, offset: usize) -> u8 {
+        unsafe { ((self.common + offset) as *const u8).read_volatile() }
+    }
+
+    fn write8(&self, offset: usize, value: u8) {
+        unsafe { ((self.common + offset) as *mut u8).write_volatile(value) }
+    }
+
+    fn read16(&self, offset: usize) -> u16 {
+        unsafe { ((self.common + offset) as *const u16).read_volatile() }
+    }
+
+    fn write16(&self, offset: usize, value: u16) {
+        unsafe { ((self.common + offset) as *mut u16).write_volatile(value) }
+    }
+
+    fn read32(&self, offset: usize) -> u32 {
+        unsafe { ((self.common + offset) as *const u32).read_volatile() }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        unsafe { ((self.common + offset) as *mut u32).write_volatile(value) }
+    }
+
+    fn write64(&self, offset: usize, value: u64) {
+        self.write32(offset, value as u32);
+        self.write32(offset + 4, (value >> 32) as u32);
+    }
+
+    /// Resets the device, then offers it the features of `wanted` it has,
+    /// which must include `VIRTIO_F_VERSION_1`. Returns the features both
+    /// sides now use.
+    pub fn negotiate(&self, wanted: u64) -> Result<u64, &'static str> {
+        self.write8(DEVICE_STATUS, 0);
+        while self.read8(DEVICE_STATUS) != 0 {
+            core::hint::spin_loop();
+        }
+        self.write8(DEVICE_STATUS, STATUS_ACKNOWLEDGE);
+        self.write8(DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        let mut offered = 0u64;
+        for half in 0..2 {
+            self.write32(DEVICE_FEATURE_SELECT, half);
+            offered |= u64::from(self.read32(DEVICE_FEATURE)) << (32 * half);
+        }
+        let accepted = offered & wanted;
+        if accepted & F_VERSION_1 == 0 {
+            return Err("the device does not offer VIRTIO_F_VERSION_1");
+        }
+        for half in 0..2 {
+            self.write32(DRIVER_FEATURE_SELECT, half);
+            self.write32(DRIVER_FEATURE, (accepted >> (32 * half)) as u32);
+        }
+        let status = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK;
+        self.write8(DEVICE_STATUS, status);
+        if self.read8(DEVICE_STATUS) & STATUS_FEATURES_OK == 0 {
+            return Err("the device refused the features");
+        }
+        self.write16(CONFIG_MSIX_VECTOR, NO_VECTOR);
+        Ok(accepted)
+    }
+
+    pub fn queue_count(&self) -> u16 {
+        self.read16(NUM_QUEUES)
+    }
+
+    /// Sets up queue `index` with at most `max_size` entries, interrupting
+    /// through MSI-X entry `vector`, and enables it.
+    pub fn setup_queue(
+        &self,
+        index: u16,
+        max_size: u16,
+        vector: u16,
+        event_index: bool,
+    ) -> Result<Queue, &'static str> {
+        self.write16(QUEUE_SELECT, index);
+        let offered = self.read16(QUEUE_SIZE);
+        if offered == 0 {
+            return Err("the device has no such queue");
+        }
+        // Split queue sizes need not be powers of two, but every device the
+        // kernel meets offers one; halve down to fit `max_size`.
+        let mut size = offered;
+        while size > max_size {
+            size /= 2;
+        }
+        self.write16(QUEUE_SIZE, size);
+        let layout = Layout::new(size);
+        let available = layout.descriptors;
+        let used = (available + layout.available).next_multiple_of(Layout::ALIGN[2]);
+        let bytes = used + layout.used;
+        let order = bytes.div_ceil(4096).next_power_of_two().trailing_zeros() as usize;
+        let memory = frame::alloc_zeroed_frames(order).ok_or("out of memory for a virtqueue")?;
+        let base = memory.to_virt().as_u64();
+        self.write64(QUEUE_DESC, memory.as_u64());
+        self.write64(QUEUE_DRIVER, memory.as_u64() + available as u64);
+        self.write64(QUEUE_DEVICE, memory.as_u64() + used as u64);
+        self.write16(QUEUE_MSIX_VECTOR, vector);
+        if self.read16(QUEUE_MSIX_VECTOR) != vector {
+            frame::free_frames(memory, order);
+            return Err("the device refused a queue's MSI-X vector");
+        }
+        let notify_off =
+            u64::from(self.read16(QUEUE_NOTIFY_OFF)) * u64::from(self.notify_multiplier);
+        if notify_off + 2 > self.notify_len as u64 {
+            frame::free_frames(memory, order);
+            return Err("a queue's doorbell lies past the notification structure");
+        }
+        let at = |offset: usize| NonNull::new((base as usize + offset) as *mut u8).unwrap();
+        // SAFETY: the areas lie in frames this queue owns for good, sized
+        // and aligned as the layout says.
+        let ring =
+            unsafe { SplitQueue::new(size, at(0).cast(), at(available), at(used), event_index) };
+        self.write16(QUEUE_ENABLE, 1);
+        Ok(Queue {
+            ring,
+            index,
+            doorbell: self.notify + notify_off as usize,
+        })
+    }
+
+    /// Tells the device the driver is ready: queues set up, it may start.
+    pub fn driver_ok(&self) {
+        let status = self.read8(DEVICE_STATUS);
+        self.write8(DEVICE_STATUS, status | STATUS_DRIVER_OK);
+    }
+
+    /// Reads device configuration fields as one consistent snapshot,
+    /// retrying while the device changes them. `read` gets a reader that
+    /// takes each field at its natural width.
+    pub fn config<T>(&self, read: impl Fn(&Config) -> T) -> T {
+        let config = Config(self.device);
+        loop {
+            let before = self.read8(CONFIG_GENERATION);
+            let value = read(&config);
+            if self.read8(CONFIG_GENERATION) == before {
+                return value;
+            }
+        }
+    }
+}
+
+/// The device configuration structure, read a field at a time.
+pub struct Config(usize);
+
+impl Config {
+    pub fn u8(&self, offset: usize) -> u8 {
+        unsafe { ((self.0 + offset) as *const u8).read_volatile() }
+    }
+
+    pub fn u16(&self, offset: usize) -> u16 {
+        unsafe { ((self.0 + offset) as *const u16).read_volatile() }
+    }
+
+    pub fn u32(&self, offset: usize) -> u32 {
+        unsafe { ((self.0 + offset) as *const u32).read_volatile() }
+    }
+
+    pub fn u64(&self, offset: usize) -> u64 {
+        u64::from(self.u32(offset)) | u64::from(self.u32(offset + 4)) << 32
+    }
+}
+
+/// One virtqueue of a device: the ring and its doorbell.
+pub struct Queue {
+    pub ring: SplitQueue,
+    pub index: u16,
+    doorbell: usize,
+}
+
+impl Queue {
+    /// Publishes what was added and rings the doorbell if the device asked
+    /// to be told.
+    pub fn kick(&mut self) {
+        if self.ring.publish() {
+            CurrentArch::io_barrier();
+            // SAFETY: the doorbell lies in the mapped notification
+            // structure.
+            unsafe { (self.doorbell as *mut u16).write_volatile(self.index) };
+        }
+    }
+}
+
+/// The bus address of a buffer in the direct map, which is its physical
+/// address: the machines the kernel runs on have no IOMMU in the way.
+pub fn bus_address<T>(pointer: *const T) -> u64 {
+    PhysAddr::from_direct(pointer as u64).as_u64()
+}
