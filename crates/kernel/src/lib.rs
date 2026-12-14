@@ -6,6 +6,7 @@ extern crate std;
 
 pub mod arch;
 pub mod exception;
+pub mod exec;
 pub mod initrd;
 pub mod mm;
 pub mod random;
