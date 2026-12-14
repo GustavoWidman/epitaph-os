@@ -4,5 +4,5 @@
 out=$(ping -c 1 -W 2 "$host" 2>&1)
 case "$out" in
 *"1 packets received"*) ;;
-*) echo "ping -c 1 -W 2 $host printed: $out" >&2; exit 1 ;;
+*) echo "ping -c 1 -W 2 $host printed:" $out >&2; exit 1 ;;
 esac
