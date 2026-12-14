@@ -11,71 +11,55 @@ use crate::commands::image::image_with_features;
 use crate::platform::Target;
 
 pub(crate) const MARKER_CASES: &[BootMarkerCase] = &[
-    BootMarkerCase::new("boot::x86_64", Target::X86_64, &[], Marker::BootLine),
-    BootMarkerCase::new("boot::aarch64", Target::Aarch64, &[], Marker::BootLine),
-    BootMarkerCase::new("mm::x86_64", Target::X86_64, &["ktest"], Marker::MM_PASSED),
-    BootMarkerCase::new(
-        "mm::aarch64",
-        Target::Aarch64,
-        &["ktest"],
-        Marker::MM_PASSED,
-    ),
-    BootMarkerCase::new(
-        "user_mm::x86_64",
-        Target::X86_64,
-        &["ktest"],
-        Marker::USER_MM_PASSED,
-    ),
-    BootMarkerCase::new(
-        "user_mm::aarch64",
-        Target::Aarch64,
-        &["ktest"],
-        Marker::USER_MM_PASSED,
-    ),
-    BootMarkerCase::new(
-        "exec::x86_64",
-        Target::X86_64,
-        &["ktest"],
-        Marker::EXEC_PASSED,
-    ),
-    BootMarkerCase::new(
-        "exec::aarch64",
-        Target::Aarch64,
-        &["ktest"],
-        Marker::EXEC_PASSED,
-    ),
-    BootMarkerCase::new(
-        "sched::x86_64",
-        Target::X86_64,
-        &["ktest"],
-        Marker::SCHED_PASSED,
-    ),
-    BootMarkerCase::new(
-        "sched::aarch64",
-        Target::Aarch64,
-        &["ktest"],
-        Marker::SCHED_PASSED,
-    ),
+    BootMarkerCase::new("boot::x86_64", Target::X86_64, &[], BOOT),
+    BootMarkerCase::new("boot::aarch64", Target::Aarch64, &[], BOOT),
+    BootMarkerCase::new("mm::x86_64", Target::X86_64, &["ktest"], MM),
+    BootMarkerCase::new("mm::aarch64", Target::Aarch64, &["ktest"], MM),
+    BootMarkerCase::new("user_mm::x86_64", Target::X86_64, &["ktest"], USER_MM),
+    BootMarkerCase::new("user_mm::aarch64", Target::Aarch64, &["ktest"], USER_MM),
+    BootMarkerCase::new("exec::x86_64", Target::X86_64, &["ktest"], EXEC),
+    BootMarkerCase::new("exec::aarch64", Target::Aarch64, &["ktest"], EXEC),
+    BootMarkerCase::new("sched::x86_64", Target::X86_64, &["ktest"], SCHED),
+    BootMarkerCase::new("sched::aarch64", Target::Aarch64, &["ktest"], SCHED),
     BootMarkerCase::new(
         "console_input::x86_64",
         Target::X86_64,
         &["ktest"],
-        Marker::CONSOLE_ECHO,
-    )
-    .with_input(CONSOLE_INPUT),
+        CONSOLE_INPUT,
+    ),
     BootMarkerCase::new(
         "console_input::aarch64",
         Target::Aarch64,
         &["ktest"],
-        Marker::CONSOLE_ECHO,
-    )
-    .with_input(CONSOLE_INPUT),
+        CONSOLE_INPUT,
+    ),
+    BootMarkerCase::new("init::x86_64", Target::X86_64, &[], INIT),
+    BootMarkerCase::new("init::aarch64", Target::Aarch64, &[], INIT),
+    BootMarkerCase::new("shell::x86_64", Target::X86_64, &[], SHELL),
+    BootMarkerCase::new("shell::aarch64", Target::Aarch64, &[], SHELL),
 ];
 
-const CONSOLE_INPUT: SerialInput = SerialInput {
-    after: "Epitaph ktest console ready",
-    send: "hello from xtask\n",
-};
+const BOOT: &[Step] = &[Step::Expect(Marker::BootLine)];
+const MM: &[Step] = &[Step::Expect(Marker::Line("Epitaph ktest mm passed"))];
+const USER_MM: &[Step] = &[Step::Expect(Marker::Line("Epitaph ktest user_mm passed"))];
+const EXEC: &[Step] = &[Step::Expect(Marker::Line("Epitaph ktest exec passed"))];
+const SCHED: &[Step] = &[Step::Expect(Marker::Line("Epitaph ktest sched passed"))];
+const CONSOLE_INPUT: &[Step] = &[
+    Step::Expect(Marker::Line("Epitaph ktest console ready")),
+    Step::Send("hello from xtask\n"),
+    Step::Expect(Marker::Line("Epitaph console echo: hello from xtask")),
+];
+const INIT: &[Step] = &[Step::Expect(Marker::Line("epitaph init started"))];
+/// Builtins only: the shell evaluates arithmetic and changes directory
+/// without starting another program.
+const SHELL: &[Step] = &[
+    Step::Expect(Marker::Prompt),
+    Step::Send("echo hello-$((6*7))\n"),
+    Step::Expect(Marker::Line("hello-42")),
+    Step::Expect(Marker::Prompt),
+    Step::Send("cd /etc; pwd\n"),
+    Step::Expect(Marker::Line("/etc")),
+];
 
 /// Serial output that ends a test early as a failure.
 const FAILURE_LINES: &[&str] = &[
@@ -87,6 +71,9 @@ const FAILURE_LINES: &[&str] = &[
     "Epitaph ktest exec failed:",
     "Epitaph ktest sched failed:",
     "Epitaph ktest console failed:",
+    "Epitaph init failed:",
+    "Epitaph init exited",
+    "Epitaph process killed",
 ];
 
 #[derive(Clone, Copy)]
@@ -94,15 +81,15 @@ pub(crate) struct BootMarkerCase {
     pub id: &'static str,
     pub target: Target,
     features: &'static [&'static str],
-    marker: Marker,
-    input: Option<SerialInput>,
+    script: &'static [Step],
 }
 
-/// Bytes written to the serial console once the kernel prints a line.
+/// One step of a test: wait for output past what earlier steps matched,
+/// or write to the serial console.
 #[derive(Clone, Copy)]
-struct SerialInput {
-    after: &'static str,
-    send: &'static str,
+enum Step {
+    Expect(Marker),
+    Send(&'static str),
 }
 
 impl BootMarkerCase {
@@ -110,21 +97,13 @@ impl BootMarkerCase {
         id: &'static str,
         target: Target,
         features: &'static [&'static str],
-        marker: Marker,
+        script: &'static [Step],
     ) -> Self {
         Self {
             id,
             target,
             features,
-            marker,
-            input: None,
-        }
-    }
-
-    const fn with_input(self, input: SerialInput) -> Self {
-        Self {
-            input: Some(input),
-            ..self
+            script,
         }
     }
 }
@@ -136,20 +115,35 @@ enum Marker {
     /// memory figures and the initramfs the image carries.
     BootLine,
     Line(&'static str),
+    /// A shell prompt: output that ends in `# ` with no newline after it.
+    Prompt,
 }
 
 impl Marker {
-    const MM_PASSED: Self = Self::Line("Epitaph ktest mm passed");
-    const USER_MM_PASSED: Self = Self::Line("Epitaph ktest user_mm passed");
-    const EXEC_PASSED: Self = Self::Line("Epitaph ktest exec passed");
-    const SCHED_PASSED: Self = Self::Line("Epitaph ktest sched passed");
-    const CONSOLE_ECHO: Self = Self::Line("Epitaph console echo: hello from xtask");
-
-    fn matches(self, line: &str) -> bool {
-        match self {
-            Self::BootLine => boot_line_matches(line),
-            Self::Line(expected) => line == expected,
+    /// Where the match ends in `output`, which starts where the last step
+    /// stopped.
+    fn find(self, output: &str) -> Option<usize> {
+        if let Self::Prompt = self {
+            let line_start = output.rfind('\n').map_or(0, |newline| newline + 1);
+            return output[line_start..].ends_with("# ").then_some(output.len());
         }
+        let mut offset = 0;
+        for line in output.split_inclusive('\n') {
+            offset += line.len();
+            let Some(line) = line.strip_suffix('\n') else {
+                break;
+            };
+            let line = line.trim_end_matches('\r');
+            let matched = match self {
+                Self::BootLine => boot_line_matches(line),
+                Self::Line(expected) => line == expected,
+                Self::Prompt => false,
+            };
+            if matched {
+                return Some(offset);
+            }
+        }
+        None
     }
 
     fn description(self) -> &'static str {
@@ -158,6 +152,7 @@ impl Marker {
                 "Epitaph kernel entered entry=0xffffffff8... memory_total_kib=N memory_free_kib=N initrd_bytes=N"
             }
             Self::Line(expected) => expected,
+            Self::Prompt => "a shell prompt ending in '# '",
         }
     }
 }
@@ -199,14 +194,15 @@ pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
     let mut command = qemu_command(case.target, &firmware_vars, &runtime_image)?;
     command.args(["-display", "none", "-no-reboot", "-no-shutdown"]);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if case.input.is_some() {
+    let sends = case.script.iter().any(|step| matches!(step, Step::Send(_)));
+    if sends {
         command.stdin(Stdio::piped());
     }
 
     let mut child = command
         .spawn()
         .map_err(|err| format!("failed to start qemu for {}: {err}", case.target.as_str()))?;
-    let mut pending_input = case.input.zip(child.stdin.take());
+    let mut stdin = child.stdin.take();
     let (tx, rx) = mpsc::channel();
     spawn_stdout_reader(child.stdout.take().expect("piped stdout"), tx.clone());
     spawn_stderr_reader(child.stderr.take().expect("piped stderr"), tx);
@@ -214,27 +210,37 @@ pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
     let deadline = Instant::now() + boot_timeout();
     let mut stdout_bytes = Vec::new();
     let mut stderr_text = String::new();
+    let mut steps = case.script.iter();
+    let mut step = steps.next();
+    let mut matched = 0;
     let result = loop {
         let text = String::from_utf8_lossy(&stdout_bytes);
         let complete = &text[..text.rfind('\n').map_or(0, |end| end + 1)];
-        let mut lines = complete.lines().map(|line| line.trim_end_matches('\r'));
-        if let Some(failure) = lines
-            .clone()
+        if let Some(failure) = complete
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
             .find(|line| FAILURE_LINES.iter().any(|prefix| line.starts_with(prefix)))
         {
             break Err(format!("kernel reported failure: {failure}"));
         }
-        if lines.clone().any(|line| case.marker.matches(line)) {
-            println!("OK observed {}", case.marker.description());
-            break Ok(());
-        }
-        if let Some((input, stdin)) = &mut pending_input {
-            if lines.any(|line| line == input.after) {
-                if let Err(err) = stdin.write_all(input.send.as_bytes()).and(stdin.flush()) {
+        match step {
+            None => break Ok(()),
+            Some(Step::Send(input)) => {
+                let stdin = stdin.as_mut().expect("piped stdin");
+                if let Err(err) = stdin.write_all(input.as_bytes()).and(stdin.flush()) {
                     break Err(format!("failed to write to the serial console: {err}"));
                 }
-                println!("OK sent {:?} after {}", input.send, input.after);
-                pending_input = None;
+                println!("OK sent {input:?}");
+                step = steps.next();
+                continue;
+            }
+            Some(Step::Expect(marker)) => {
+                if let Some(end) = marker.find(&text[matched.min(text.len())..]) {
+                    println!("OK observed {}", marker.description());
+                    matched += end;
+                    step = steps.next();
+                    continue;
+                }
             }
         }
         if let Err(err) = wait_for_output(
@@ -244,7 +250,11 @@ pub(super) fn test_marker_case(case: BootMarkerCase) -> Result<(), String> {
             &mut stdout_bytes,
             &mut stderr_text,
         ) {
-            break Err(format!("{err}\nexpected {}", case.marker.description()));
+            let expected = match step {
+                Some(Step::Expect(marker)) => marker.description(),
+                _ => "more output",
+            };
+            break Err(format!("{err}\nexpected {expected}"));
         }
     };
 
