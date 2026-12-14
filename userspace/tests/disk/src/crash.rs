@@ -1,9 +1,10 @@
 //! The guest side of xtask's crash tests. On a disk without `/crash` it
 //! writes there until xtask kills the machine: new files, overwrites,
 //! appends, truncates, renames and removals, some of them made durable with
-//! `fsync` of the file and its directory. After each durable one it prints
-//! `crash: synced <path> <hash> <size>` on the console, and it never
-//! touches that file again. On a disk that has `/crash`, after the crash,
+//! `fsync` of the file and its directory, or written through an `O_SYNC`
+//! or `O_DSYNC` descriptor to a file whose name is already durable. After
+//! each durable one it prints `crash: synced <path> <hash> <size>` on the
+//! console, and it never touches that file again. On a disk that has `/crash`, after the crash,
 //! it prints `crash: file <path> <hash> <size>` for every file there and
 //! writes one more, so xtask can check that every synced file survived
 //! and that the replayed filesystem takes changes.
@@ -13,7 +14,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::time::{Duration, Instant};
 
 use disk::fnv64;
@@ -21,6 +22,8 @@ use disk::written::{must, Rng};
 
 const ROOT: &str = "/crash";
 const DIRS: usize = 4;
+const O_DSYNC: i32 = 0o10000;
+const O_SYNC: i32 = 0o4010000;
 /// How long it writes before it stops on its own.
 const WRITING: Duration = Duration::from_secs(8);
 
@@ -40,6 +43,15 @@ fn sync_dir(dir: &str) {
         File::open(dir).and_then(|dir| dir.sync_all()),
         &format!("fsync of {dir}"),
     );
+}
+
+/// Makes the new, empty file at `path` and its name durable.
+fn synced_empty(path: &str) {
+    must(
+        File::open(path).and_then(|file| file.sync_all()),
+        &format!("fsync of {path}"),
+    );
+    sync_dir(&path[..path.rfind('/').expect("an absolute path")]);
 }
 
 /// A file the run may still change: it was never synced.
@@ -90,11 +102,35 @@ fn write(rng: &mut Rng, console: &mut File) {
                 };
                 let data = rng.bytes(len);
                 let path = format!("{dir}/f{n}");
-                must(fs::write(&path, &data), &format!("writing {path}"));
-                if rng.below(2) == 0 {
-                    synced(console, &path, &data);
-                } else {
-                    loose.push(Loose { path, data });
+                match rng.below(4) {
+                    0 => {
+                        must(fs::write(&path, &data), &format!("writing {path}"));
+                        synced(console, &path, &data);
+                    }
+                    1 => {
+                        // The name is made durable first, empty; the
+                        // descriptor then makes the data durable as each
+                        // write returns, with no fsync after it.
+                        must(File::create(&path), &format!("creating {path}"));
+                        synced_empty(&path);
+                        let flags = if rng.below(2) == 0 { O_SYNC } else { O_DSYNC };
+                        let mut file = must(
+                            OpenOptions::new()
+                                .write(true)
+                                .custom_flags(flags)
+                                .open(&path),
+                            &format!("opening {path}"),
+                        );
+                        must(file.write_all(&data), &format!("writing {path}"));
+                        say(
+                            console,
+                            &format!("crash: synced {path} {:016x} {}", fnv64(&data), data.len()),
+                        );
+                    }
+                    _ => {
+                        must(fs::write(&path, &data), &format!("writing {path}"));
+                        loose.push(Loose { path, data });
+                    }
                 }
             }
             5 if !loose.is_empty() => {
