@@ -15,7 +15,7 @@ rustflags = [
   "-C", "relocation-model=static",
 ]
 
-[target.aarch64-unknown-none]
+[target.aarch64-unknown-none-softfloat]
 rustflags = [
   "-C", "relocation-model=static",
 ]

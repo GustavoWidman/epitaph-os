@@ -19,7 +19,7 @@ impl Target {
     pub(crate) fn kernel_target(self) -> &'static str {
         match self {
             Self::X86_64 => "x86_64-unknown-none",
-            Self::Aarch64 => "aarch64-unknown-none",
+            Self::Aarch64 => "aarch64-unknown-none-softfloat",
         }
     }
 

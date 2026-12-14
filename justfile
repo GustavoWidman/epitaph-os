@@ -11,7 +11,7 @@ check:
 
 check-kernel:
     cargo check -p kernel --target x86_64-unknown-none
-    cargo check -p kernel --target aarch64-unknown-none
+    cargo check -p kernel --target aarch64-unknown-none-softfloat
 
 build target="x86_64":
     cargo xtask build {{target}}
