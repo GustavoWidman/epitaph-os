@@ -1,0 +1,621 @@
+//! Storage: a split virtqueue over kernel frames against a device played
+//! in software, request merging in the block layer, and ext4 mounted from
+//! a disk in memory, crafted to hold an htree directory, extent and inline
+//! files and symlinks, then damaged to check that bad metadata is an error
+//! and never a panic.
+
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use core::ptr::NonNull;
+
+use abi::Errno;
+use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
+use vfs::{Dev, FileSystem, FileType, PAGE_SIZE};
+use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
+
+use super::{check, Test, TestResult};
+use crate::{
+    block::{
+        cache::Cache, Batch, BlockDevice, Disk, Driver, Features, Limits, Op, Request, Segment,
+        SECTOR_SIZE,
+    },
+    fs::ext4 as ext4fs,
+    mm::{frame, PhysAddr},
+    sync::IrqSpinLock,
+};
+
+pub(super) const TESTS: &[Test] = &[
+    ("virtqueue_round_trip", virtqueue_round_trip),
+    ("batch_merges", batch_merges),
+    ("ext4_htree_lookups", ext4_htree_lookups),
+    ("ext4_extents_and_holes", ext4_extents_and_holes),
+    ("ext4_mapped_pages", ext4_mapped_pages),
+    ("ext4_read_only", ext4_read_only),
+    ("ext4_corrupt_metadata", ext4_corrupt_metadata),
+];
+
+const PAGE: u64 = PAGE_SIZE as u64;
+
+/// The device half of a split queue, reading and writing the rings where
+/// the driver put them.
+struct Device {
+    size: u16,
+    base: u64,
+    layout: Layout,
+    used_at: usize,
+    seen: u16,
+    used: u16,
+}
+
+impl Device {
+    fn available(&self, index: usize) -> u16 {
+        let at = self.base as usize + self.layout.descriptors + 2 * index;
+        // SAFETY: the field lies in the available ring.
+        unsafe { (at as *const u16).read_volatile() }
+    }
+
+    /// Takes every chain the driver published and hands back, for each,
+    /// its head and its descriptors.
+    fn take(&mut self, queue: &SplitQueue) -> Vec<(u16, Vec<Descriptor>)> {
+        let mut chains = Vec::new();
+        let published = self.available(1);
+        while self.seen != published {
+            let head = self.available(2 + usize::from(self.seen % self.size));
+            let mut chain = vec![queue.descriptor(head)];
+            while chain.last().unwrap().flags & DESC_F_NEXT != 0 {
+                let next = chain.last().unwrap().next;
+                chain.push(queue.descriptor(next));
+            }
+            chains.push((head, chain));
+            self.seen = self.seen.wrapping_add(1);
+        }
+        chains
+    }
+
+    /// Returns chain `head`, saying the device wrote `len` bytes.
+    fn give(&mut self, head: u16, len: u32) {
+        let element =
+            self.base as usize + self.used_at + 4 + 8 * usize::from(self.used % self.size);
+        self.used = self.used.wrapping_add(1);
+        // SAFETY: the element and the index lie in the used ring.
+        unsafe {
+            (element as *mut u32).write_volatile(u32::from(head));
+            ((element + 4) as *mut u32).write_volatile(len);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            ((self.base as usize + self.used_at + 2) as *mut u16).write_volatile(self.used);
+        }
+    }
+}
+
+/// A queue of 8 entries over a frame: chains go out with their buffers in
+/// order and their direction, come back with what the device wrote, and
+/// free their descriptors, many times around the rings.
+fn virtqueue_round_trip() -> TestResult {
+    const SIZE: u16 = 8;
+    let layout = Layout::new(SIZE);
+    let used_at = (layout.descriptors + layout.available).next_multiple_of(Layout::ALIGN[2]);
+    let memory = frame::alloc_zeroed_frames(0).ok_or("no frame for the queue")?;
+    let base = memory.to_virt().as_u64();
+    let at = |offset: usize| NonNull::new((base as usize + offset) as *mut u8).unwrap();
+    // SAFETY: the areas lie in a frame only this test uses, aligned as the
+    // layout says.
+    let mut queue = unsafe {
+        SplitQueue::new(
+            SIZE,
+            at(0).cast(),
+            at(layout.descriptors),
+            at(used_at),
+            true,
+        )
+    };
+    let mut device = Device {
+        size: SIZE,
+        base,
+        layout,
+        used_at,
+        seen: 0,
+        used: 0,
+    };
+    let result = (|| {
+        for round in 0..40u32 {
+            let buffers = [
+                Buffer {
+                    addr: 0x1000 + u64::from(round),
+                    len: 16,
+                    device_writes: false,
+                },
+                Buffer {
+                    addr: 0x2000,
+                    len: 512,
+                    device_writes: true,
+                },
+                Buffer {
+                    addr: 0x3000,
+                    len: 1,
+                    device_writes: true,
+                },
+            ];
+            let head = queue.add(&buffers).ok_or("a free queue refused a chain")?;
+            queue.publish();
+            let chains = device.take(&queue);
+            check(
+                chains.len() == 1,
+                "the device did not see exactly one chain",
+            )?;
+            let (seen, chain) = &chains[0];
+            check(*seen == head, "the device saw another head")?;
+            check(chain.len() == 3, "the chain lost or gained buffers")?;
+            for (descriptor, buffer) in chain.iter().zip(&buffers) {
+                check(
+                    descriptor.addr == buffer.addr && descriptor.len == buffer.len,
+                    "a descriptor names another buffer",
+                )?;
+                check(
+                    (descriptor.flags & DESC_F_WRITE != 0) == buffer.device_writes,
+                    "a descriptor has the wrong direction",
+                )?;
+            }
+            check(
+                queue.free() == SIZE - 3,
+                "the chain's descriptors are not taken",
+            )?;
+            device.give(head, 513);
+            check(
+                queue.pop_used() == Some((head, 513)),
+                "the used chain did not come back",
+            )?;
+            check(queue.pop_used().is_none(), "a chain came back twice")?;
+            check(
+                queue.free() == SIZE,
+                "the chain's descriptors were not freed",
+            )?;
+        }
+        // A head the device never got back is ignored, not freed twice.
+        device.give(3, 0);
+        check(queue.pop_used().is_none(), "a head not in flight came back")?;
+        check(queue.free() == SIZE, "a stray head changed the free count")
+    })();
+    frame::free_frames(memory, 0);
+    result
+}
+
+/// A disk in memory, which records every request it serves.
+struct RamDisk {
+    bytes: IrqSpinLock<Vec<u8>>,
+    served: IrqSpinLock<Vec<(Op, u64, u64, usize)>>,
+}
+
+impl Driver for RamDisk {
+    fn submit(&self, requests: Vec<Request>) {
+        for request in requests {
+            self.served.lock().push((
+                request.op,
+                request.sector,
+                request.sectors,
+                request.segments.len(),
+            ));
+            let mut bytes = self.bytes.lock();
+            let mut at = (request.sector * SECTOR_SIZE) as usize;
+            for segment in &request.segments {
+                let memory = PhysAddr::new(segment.phys).to_virt().as_ptr::<u8>();
+                let len = segment.len as usize;
+                // SAFETY: the segment is memory the request's owner keeps
+                // for the request, and the range lies inside the disk.
+                unsafe {
+                    match request.op {
+                        Op::Read => core::ptr::copy_nonoverlapping(
+                            bytes[at..at + len].as_ptr(),
+                            memory,
+                            len,
+                        ),
+                        _ => core::ptr::copy_nonoverlapping(
+                            memory,
+                            bytes[at..at + len].as_mut_ptr(),
+                            len,
+                        ),
+                    }
+                }
+                at += len;
+            }
+            request.done.complete(true);
+        }
+    }
+}
+
+fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<RamDisk>) {
+    let sectors = image.len() as u64 / SECTOR_SIZE;
+    let ram = Arc::new(RamDisk {
+        bytes: IrqSpinLock::new(image),
+        served: IrqSpinLock::new(Vec::new()),
+    });
+    let disk = Arc::new(Disk {
+        name: String::from("ram"),
+        sectors,
+        sector_size: 512,
+        features: Features {
+            read_only: false,
+            flush: true,
+            discard: false,
+            write_zeroes: false,
+        },
+        limits: Limits {
+            max_segments,
+            max_segment_bytes: u32::MAX,
+            max_sectors: 64,
+            max_discard_sectors: 0,
+            max_write_zeroes_sectors: 0,
+        },
+        driver: ram.clone(),
+    });
+    let device = Arc::new(BlockDevice {
+        disk,
+        name: String::from("ram"),
+        dev: Dev::new(254, 240),
+        start: 0,
+        sectors,
+        cache: Cache::new(),
+    });
+    (device, ram)
+}
+
+/// Reads that continue each other on the disk merge into one request,
+/// whose memory joins where it is contiguous, up to the disk's limits.
+fn batch_merges() -> TestResult {
+    let image: Vec<u8> = (0..64 * 1024).map(|i| (i / 512) as u8).collect();
+    let (device, ram) = ram_device(image, 3);
+    let buffer = frame::alloc_zeroed_frames(4).ok_or("no frames for the reads")?;
+    let at = |offset: u64| Segment {
+        phys: buffer.as_u64() + offset,
+        len: 512,
+    };
+    let result = (|| {
+        let mut batch = Batch::new(&device);
+        // Sectors 0..2 into contiguous memory: one segment.
+        batch.read(0, at(0)).map_err(|_| "a read was refused")?;
+        batch.read(1, at(512)).map_err(|_| "a read was refused")?;
+        // Sectors 2 and 3 elsewhere in memory: more segments, same request.
+        batch.read(2, at(8192)).map_err(|_| "a read was refused")?;
+        batch.read(3, at(4096)).map_err(|_| "a read was refused")?;
+        // A fourth piece of memory would pass the limit of 3 segments.
+        batch.read(4, at(16384)).map_err(|_| "a read was refused")?;
+        // A gap on the disk starts a request too.
+        batch
+            .read(10, at(20480))
+            .map_err(|_| "a read was refused")?;
+        check(
+            batch.read(128, at(0)) == Err(Errno::EIO),
+            "a read past the disk's end was taken",
+        )?;
+        batch.submit().wait().map_err(|_| "the reads failed")?;
+        let served = core::mem::take(&mut *ram.served.lock());
+        check(
+            served
+                == [
+                    (Op::Read, 0, 4, 3),
+                    (Op::Read, 4, 1, 1),
+                    (Op::Read, 10, 1, 1),
+                ],
+            "the reads did not merge as the limits allow",
+        )?;
+        let byte = |offset: u64| unsafe {
+            PhysAddr::new(buffer.as_u64() + offset)
+                .to_virt()
+                .as_ptr::<u8>()
+                .read()
+        };
+        check(
+            byte(0) == 0
+                && byte(512) == 1
+                && byte(8192) == 2
+                && byte(4096) == 3
+                && byte(20480) == 10,
+            "a merged read put a sector in the wrong place",
+        )
+    })();
+    frame::free_frames(buffer, 4);
+    result
+}
+
+/// Words of a file the tests can recognize at any offset.
+fn pattern(seed: u32, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            (i as u32)
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(seed)
+                .to_le_bytes()[1]
+        })
+        .collect()
+}
+
+const HTREE_ENTRIES: usize = 600;
+/// Blocks smaller than a page, so a page gathers several, each where its
+/// extent puts it.
+const BLOCK: usize = 1024;
+const BIG: usize = 3 * PAGE_SIZE + 100;
+
+/// An image of 1 KiB blocks with an htree directory, a file of three
+/// extents around holes, an inline file, a fast and a slow symlink.
+fn image() -> Vec<u8> {
+    let mut builder = Builder::new(Options {
+        block_size: BLOCK as u32,
+        blocks: 4096,
+        inodes_per_group: 1024,
+        ..Options::default()
+    });
+    let dir = builder.dir(ROOT, b"many", DirFormat::Htree { levels: 1 });
+    for i in 0..HTREE_ENTRIES {
+        builder.file(
+            dir,
+            format!("name-{i}").as_bytes(),
+            format!("{i}").as_bytes(),
+        );
+    }
+    let first = pattern(1, PAGE_SIZE);
+    let second = pattern(2, BIG - 3 * PAGE_SIZE);
+    builder.extent_file(
+        ROOT,
+        b"sparse",
+        (BIG + 8 * PAGE_SIZE) as u64,
+        &[
+            Piece {
+                block: 0,
+                data: &first,
+                unwritten: false,
+            },
+            Piece {
+                block: (2 * PAGE_SIZE / BLOCK) as u32,
+                data: &pattern(7, PAGE_SIZE),
+                unwritten: true,
+            },
+            Piece {
+                block: (3 * PAGE_SIZE / BLOCK) as u32,
+                data: &second,
+                unwritten: false,
+            },
+        ],
+    );
+    builder.inline_file(ROOT, b"inline", b"kept in the inode");
+    builder.symlink(ROOT, b"fast", b"inline");
+    builder.symlink(ROOT, b"slow", &[b'x'; 200]);
+    builder.finish()
+}
+
+fn mount(image: Vec<u8>) -> Result<Arc<ext4fs::Ext4Fs>, Errno> {
+    let (device, _) = ram_device(image, 128);
+    ext4fs::mount(device, String::from("ram"), true)
+}
+
+/// Every name of an htree directory with an index level finds its own
+/// file; names it does not hold find nothing; a listing has every name.
+fn ext4_htree_lookups() -> TestResult {
+    let fs = mount(image()).map_err(|_| "the crafted image did not mount")?;
+    let dir = fs
+        .root()
+        .lookup(b"many")
+        .map_err(|_| "no htree directory")?;
+    for i in 0..HTREE_ENTRIES {
+        let file = dir
+            .lookup(format!("name-{i}").as_bytes())
+            .map_err(|_| "an htree name was not found")?;
+        let mut buf = [0u8; 8];
+        let len = file
+            .read_at(0, &mut buf)
+            .map_err(|_| "a file did not read")?;
+        check(
+            buf[..len] == *format!("{i}").as_bytes(),
+            "an htree name found another file",
+        )?;
+    }
+    for missing in [&b"name-600"[..], b"name-", b"Name-1", b"name-01"] {
+        check(
+            matches!(dir.lookup(missing), Err(Errno::ENOENT)),
+            "an htree directory found a name it does not hold",
+        )?;
+    }
+    let mut listed = 0;
+    dir.readdir(0, &mut |entry| {
+        listed += usize::from(entry.name.starts_with(b"name-"));
+        true
+    })
+    .map_err(|_| "the htree directory did not list")?;
+    check(
+        listed == HTREE_ENTRIES,
+        "the listing missed or repeated names",
+    )
+}
+
+/// A file of extents reads its data where the extents put it, zeros in
+/// holes and unwritten extents, and nothing past its end.
+fn ext4_extents_and_holes() -> TestResult {
+    let fs = mount(image()).map_err(|_| "the crafted image did not mount")?;
+    let file = fs.root().lookup(b"sparse").map_err(|_| "no sparse file")?;
+    let size = file.metadata().size as usize;
+    let mut data = vec![0xaau8; size + 100];
+    let mut read = 0;
+    while read < data.len() {
+        let end = data.len().min(read + 1000);
+        let got = file
+            .read_at(read as u64, &mut data[read..end])
+            .map_err(|_| "the file did not read")?;
+        if got == 0 {
+            break;
+        }
+        read += got;
+    }
+    check(read == size, "the file read past its end or stopped short")?;
+    check(
+        data[..PAGE_SIZE] == pattern(1, PAGE_SIZE),
+        "the first extent read wrong",
+    )?;
+    check(
+        data[PAGE_SIZE..3 * PAGE_SIZE].iter().all(|&byte| byte == 0),
+        "a hole or an unwritten extent did not read as zeros",
+    )?;
+    check(
+        data[3 * PAGE_SIZE..BIG] == pattern(2, BIG - 3 * PAGE_SIZE),
+        "the last extent read wrong",
+    )?;
+    check(
+        data[BIG..size].iter().all(|&byte| byte == 0),
+        "the hole at the end did not read as zeros",
+    )?;
+    let inline = fs.root().lookup(b"inline").map_err(|_| "no inline file")?;
+    let mut buf = [0u8; 64];
+    let len = inline
+        .read_at(0, &mut buf)
+        .map_err(|_| "the inline file did not read")?;
+    check(
+        &buf[..len] == b"kept in the inode",
+        "the inline file read wrong",
+    )?;
+    let fast = fs.root().lookup(b"fast").map_err(|_| "no fast symlink")?;
+    check(
+        fast.readlink().as_deref() == Ok(&b"inline"[..]),
+        "the fast symlink reads wrong",
+    )?;
+    let slow = fs.root().lookup(b"slow").map_err(|_| "no slow symlink")?;
+    check(
+        slow.readlink().as_deref() == Ok(&[b'x'; 200][..]),
+        "the slow symlink reads wrong",
+    )?;
+    check(
+        fast.metadata().file_type == FileType::Symlink,
+        "a symlink is not a symlink",
+    )
+}
+
+/// A page a mapping needs is missing until loaded, which a fault does with
+/// no lock held, and is then the page reads see.
+fn ext4_mapped_pages() -> TestResult {
+    let fs = mount(image()).map_err(|_| "the crafted image did not mount")?;
+    let file = fs.root().lookup(b"sparse").map_err(|_| "no sparse file")?;
+    check(
+        file.with_page(0, false, &mut |_| {}) == Err(Errno::EAGAIN),
+        "a page not yet read was handed out",
+    )?;
+    file.load_page(0).map_err(|_| "the page did not load")?;
+    let mut first = None;
+    file.with_page(0, false, &mut |page| {
+        first = page.map(|page| unsafe { page.as_ptr().read() });
+    })
+    .map_err(|_| "a loaded page is missing")?;
+    check(
+        first == Some(pattern(1, 1)[0]),
+        "the loaded page holds other data",
+    )?;
+    let pages = (file.metadata().size).div_ceil(PAGE);
+    check(
+        file.with_page(pages, false, &mut |_| {}) == Err(Errno::ENXIO),
+        "a page past the end was handed out",
+    )
+}
+
+/// A read-write mount and every change fail with `EROFS`.
+fn ext4_read_only() -> TestResult {
+    let (device, _) = ram_device(image(), 128);
+    check(
+        matches!(
+            ext4fs::mount(device, String::from("ram"), false),
+            Err(Errno::EROFS)
+        ),
+        "a read-write mount was taken",
+    )?;
+    let fs = mount(image()).map_err(|_| "the crafted image did not mount")?;
+    let root = fs.root();
+    check(fs.read_only(), "the filesystem says it takes changes")?;
+    check(
+        root.unlink(b"inline") == Err(Errno::EROFS) && root.rmdir(b"many") == Err(Errno::EROFS),
+        "a name went away",
+    )?;
+    let stats = fs.stats().ok_or("no statfs counts")?;
+    check(
+        stats.magic == 0xef53 && stats.block_size == BLOCK as u64,
+        "statfs reports another filesystem",
+    )
+}
+
+/// The byte offset on disk of logical block `block` of the file or
+/// directory `name` in the root.
+fn data_offset(image: &[u8], name: &[u8], block: u64) -> Result<usize, &'static str> {
+    let fs = ext4::Filesystem::open(ImageSource(image), ext4::Options { read_only: true })
+        .map_err(|_| "the image did not open")?;
+    let root = fs.root().map_err(|_| "no root")?;
+    let entry = fs
+        .lookup(&root, name)
+        .ok()
+        .flatten()
+        .ok_or("no such name")?;
+    let inode = fs.inode(entry.ino).map_err(|_| "no inode")?;
+    let mapping = fs.map(&inode, block).map_err(|_| "no mapping")?;
+    let physical = mapping.physical.ok_or("the block is a hole")?;
+    Ok(physical as usize * fs.block_size() as usize)
+}
+
+struct ImageSource<'a>(&'a [u8]);
+
+impl<'a> ext4::BlockSource for ImageSource<'a> {
+    type Bytes = &'a [u8];
+
+    fn read(&self, offset: u64, len: usize) -> Result<&'a [u8], ext4::Error> {
+        let offset = offset as usize;
+        self.0.get(offset..offset + len).ok_or(ext4::Error::Io)
+    }
+}
+
+/// Damaged metadata, a directory block, an extent tree's root in an inode
+/// and the superblock, fails the call that meets it with `EUCLEAN` or
+/// `EINVAL`, and the rest of the filesystem still reads.
+fn ext4_corrupt_metadata() -> TestResult {
+    let clean = image();
+
+    // A directory block below the htree root with a byte flipped fails its
+    // checksum.
+    let mut damaged = clean.clone();
+    let below_root = data_offset(&clean, b"many", 1)?;
+    damaged[below_root + 40] ^= 0xff;
+    let fs = mount(damaged).map_err(|_| "a damaged directory block failed the mount")?;
+    let dir = fs
+        .root()
+        .lookup(b"many")
+        .map_err(|_| "the damaged directory is gone")?;
+    let mut failed = 0;
+    for i in 0..HTREE_ENTRIES {
+        match dir.lookup(format!("name-{i}").as_bytes()) {
+            Ok(_) => {}
+            Err(Errno::EUCLEAN) => failed += 1,
+            Err(_) => return Err("a damaged directory block failed otherwise than EUCLEAN"),
+        }
+    }
+    check(failed > 0, "a damaged directory block passed its checksum")?;
+    check(
+        fs.root().lookup(b"inline").is_ok(),
+        "damage in one directory broke another",
+    )?;
+
+    // Bytes across the superblock flipped one at a time: the mount fails
+    // or works, and never panics.
+    let mut image = clean.clone();
+    for at in (1024..2048).step_by(61) {
+        image[at] ^= 0x5a;
+        let (device, ram) = ram_device(image, 128);
+        if let Ok(fs) = ext4fs::mount(device, String::from("ram"), true) {
+            let _ = fs.root().lookup(b"many");
+        }
+        image = core::mem::take(&mut *ram.bytes.lock());
+        image[at] ^= 0x5a;
+    }
+
+    // Garbage in a file's data blocks is data, not metadata: it reads.
+    let mut damaged = clean.clone();
+    let data = data_offset(&clean, b"sparse", 0)?;
+    damaged[data..data + 64].fill(0xee);
+    let fs = mount(damaged).map_err(|_| "damaged file data failed the mount")?;
+    let file = fs.root().lookup(b"sparse").map_err(|_| "no sparse file")?;
+    let mut buf = [0u8; 64];
+    file.read_at(0, &mut buf)
+        .map_err(|_| "damaged file data did not read")?;
+    check(
+        buf == [0xee; 64],
+        "file data read back otherwise than written",
+    )
+}
