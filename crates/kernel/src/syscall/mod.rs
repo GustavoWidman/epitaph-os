@@ -120,6 +120,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::tgkill => signal::tgkill(a0 as i32, a1 as i32, a2 as u32),
         Sysno::rt_sigqueueinfo => signal::rt_sigqueueinfo(a0 as i32, a1 as u32, a2),
         Sysno::rt_tgsigqueueinfo => signal::rt_tgsigqueueinfo(a0 as i32, a1 as i32, a2 as u32, a3),
+        Sysno::pipe2 => fs::pipe2(personality, a0, a1 as u32),
         Sysno::clock_gettime => time::clock_gettime(a0 as i32, a1),
         Sysno::gettimeofday => time::gettimeofday(a0, a1),
         Sysno::nanosleep => time::nanosleep(a0, a1),
