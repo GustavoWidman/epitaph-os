@@ -40,6 +40,9 @@ pub(crate) struct Options {
     /// QEMU instances at once; the number of CPUs by default.
     #[arg(long)]
     jobs: Option<usize>,
+    /// Boot optimized kernels, as for timing.
+    #[arg(long)]
+    release: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -95,7 +98,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         return Ok(());
     }
 
-    build::build(&boots, &user_tests)?;
+    build::build(&boots, &user_tests, options.release)?;
     let root = workspace_root()
         .canonicalize()
         .map_err(|err| format!("failed to resolve the workspace root: {err}"))?;

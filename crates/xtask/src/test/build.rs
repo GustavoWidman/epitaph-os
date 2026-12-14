@@ -75,7 +75,9 @@ pub(crate) fn image_path(target: Target, kind: BootKind) -> PathBuf {
     test_dir(target).join(format!("{}-{initramfs}.img", kernel.as_str()))
 }
 
-pub(crate) fn build(boots: &[Boot], user_tests: &[UserTest]) -> Result<(), String> {
+/// Builds every image `boots` need, with optimized kernels when `release`
+/// is set.
+pub(crate) fn build(boots: &[Boot], user_tests: &[UserTest], release: bool) -> Result<(), String> {
     let mut targets: Vec<Target> = boots.iter().map(|boot| boot.target).collect();
     targets.sort();
     targets.dedup();
@@ -106,8 +108,11 @@ pub(crate) fn build(boots: &[Boot], user_tests: &[UserTest]) -> Result<(), Strin
             if !built.contains(&kernel) {
                 // Every feature set builds to the same output path, so each
                 // build is copied away before the next.
-                build_kernel(target, kernel.features())?;
-                copy(&target.kernel_output_path(), &kernel_path(target, kind))?;
+                build_kernel(target, kernel.features(), release)?;
+                copy(
+                    &target.kernel_output_path(release),
+                    &kernel_path(target, kind),
+                )?;
                 built.push(kernel);
             }
         }

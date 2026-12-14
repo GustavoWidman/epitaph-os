@@ -16,11 +16,11 @@ impl Target {
             .join("loader.efi")
     }
 
-    pub(crate) fn kernel_output_path(self) -> PathBuf {
+    pub(crate) fn kernel_output_path(self, release: bool) -> PathBuf {
         workspace_root()
             .join("target")
             .join(self.kernel_target())
-            .join("debug")
+            .join(if release { "release" } else { "debug" })
             .join("kernel")
     }
 

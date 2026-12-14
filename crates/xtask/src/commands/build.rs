@@ -4,13 +4,18 @@ use crate::platform::Target;
 use crate::utils::{run_command, workspace_root};
 
 pub(crate) fn build(target: Target) -> Result<(), String> {
-    build_kernel(target, &[])
+    build_kernel(target, &[], false)
 }
 
-pub(crate) fn build_kernel(target: Target, features: &[&str]) -> Result<(), String> {
+/// Builds the kernel with `features`, optimized when `release` is set,
+/// into `Target::kernel_output_path(release)`.
+pub(crate) fn build_kernel(target: Target, features: &[&str], release: bool) -> Result<(), String> {
     let mut command = Command::new("cargo");
     command.current_dir(workspace_root());
     command.args(["build", "-p", "kernel", "--target", target.kernel_target()]);
+    if release {
+        command.arg("--release");
+    }
     if !features.is_empty() {
         command.args(["--features", &features.join(",")]);
     }
