@@ -8,3 +8,184 @@ pub fn fail(message: impl Display) -> ! {
     eprintln!("{message}");
     std::process::exit(1);
 }
+
+/// The libc calls and constants the process, pipe and signal tests share. The
+/// constants have the same values on x86_64 and aarch64.
+pub mod sys {
+    use std::ffi::{c_int, c_void};
+    use std::io;
+
+    use super::fail;
+
+    pub type Pid = c_int;
+
+    pub const SIGKILL: c_int = 9;
+    pub const SIGUSR1: c_int = 10;
+    pub const SIGPIPE: c_int = 13;
+    pub const SIGTERM: c_int = 15;
+    pub const SIGCHLD: c_int = 17;
+
+    pub const SIG_DFL: usize = 0;
+    pub const SIG_IGN: usize = 1;
+    pub const SA_SIGINFO: c_int = 4;
+    pub const SA_RESTART: c_int = 0x1000_0000;
+
+    pub const SI_USER: c_int = 0;
+    pub const CLD_EXITED: c_int = 1;
+
+    pub const WNOHANG: c_int = 1;
+
+    pub const EINTR: i32 = 4;
+    pub const ECHILD: i32 = 10;
+    pub const EPIPE: i32 = 32;
+
+    /// musl's `struct sigaction`.
+    #[repr(C)]
+    pub struct SigAction {
+        pub handler: usize,
+        pub mask: [u64; 16],
+        pub flags: c_int,
+        pub restorer: usize,
+    }
+
+    /// The head of musl's 128-byte `siginfo_t`: `pid` and `uid` are the
+    /// sender for a kill, `status` the exit code for a `SIGCHLD`.
+    #[repr(C)]
+    pub struct SigInfo {
+        pub signo: c_int,
+        pub errno: c_int,
+        pub code: c_int,
+        _align: c_int,
+        pub pid: c_int,
+        pub uid: u32,
+        pub status: c_int,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(SigInfo, pid) == 16);
+    const _: () = assert!(std::mem::offset_of!(SigInfo, status) == 24);
+
+    extern "C" {
+        pub fn fork() -> Pid;
+        pub fn _exit(status: c_int) -> !;
+        pub fn waitpid(pid: Pid, status: *mut c_int, options: c_int) -> Pid;
+        pub fn getpid() -> Pid;
+        pub fn getppid() -> Pid;
+        pub fn kill(pid: Pid, signal: c_int) -> c_int;
+        pub fn pause() -> c_int;
+        pub fn pipe(fds: *mut c_int) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        pub fn close(fd: c_int) -> c_int;
+        pub fn sigaction(signal: c_int, action: *const SigAction, old: *mut SigAction) -> c_int;
+    }
+
+    pub fn errno() -> i32 {
+        io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+
+    /// Forks and runs `child` in the child, which exits with its result.
+    pub fn spawn(child: impl FnOnce() -> c_int) -> Pid {
+        // SAFETY: the caller is single-threaded, so the child may run any code.
+        match unsafe { fork() } {
+            -1 => fail(format!("fork failed: {}", io::Error::last_os_error())),
+            // SAFETY: `_exit` ends the child without running the parent's
+            // atexit handlers or flushing its buffers twice.
+            0 => unsafe { _exit(child()) },
+            pid => pid,
+        }
+    }
+
+    /// Waits for `pid` and returns its raw wait status.
+    pub fn wait(pid: Pid) -> c_int {
+        let mut status = 0;
+        loop {
+            // SAFETY: `status` is a valid out pointer.
+            let got = unsafe { waitpid(pid, &mut status, 0) };
+            if got == pid {
+                return status;
+            }
+            if got == -1 && errno() == EINTR {
+                continue;
+            }
+            fail(format!(
+                "waitpid({pid}) returned {got}: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+
+    /// The exit code of a wait status, if the process exited.
+    pub fn exit_code(status: c_int) -> Option<c_int> {
+        (status & 0x7f == 0).then_some((status >> 8) & 0xff)
+    }
+
+    /// The signal that killed the process, if one did.
+    pub fn term_signal(status: c_int) -> Option<c_int> {
+        let signal = status & 0x7f;
+        (signal != 0 && signal != 0x7f).then_some(signal)
+    }
+
+    /// A pipe as `(read end, write end)`.
+    pub fn pipe_pair() -> (c_int, c_int) {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors.
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            fail(format!("pipe failed: {}", io::Error::last_os_error()));
+        }
+        (fds[0], fds[1])
+    }
+
+    /// Installs `handler` for `signal` with `flags` and an empty mask.
+    pub fn set_handler(signal: c_int, handler: usize, flags: c_int) {
+        let action = SigAction {
+            handler,
+            mask: [0; 16],
+            flags,
+            restorer: 0,
+        };
+        // SAFETY: `action` is a valid musl `struct sigaction`.
+        if unsafe { sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+            fail(format!(
+                "sigaction({signal}) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+
+    /// Writes all of `data` to `fd`, retrying short writes.
+    pub fn write_all(fd: c_int, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            // SAFETY: `data` is valid for `data.len()` bytes.
+            let n = unsafe { write(fd, data.as_ptr().cast(), data.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            data = &data[n as usize..];
+        }
+        Ok(())
+    }
+
+    /// Reads from `fd` until end of file.
+    pub fn read_to_end(fd: c_int) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            // SAFETY: `buf` is valid for `buf.len()` bytes.
+            let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            match n {
+                0 => return Ok(out),
+                n if n > 0 => out.extend_from_slice(&buf[..n as usize]),
+                _ => {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(EINTR) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+}

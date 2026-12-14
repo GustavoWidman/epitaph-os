@@ -9,6 +9,7 @@ epitaph * user::cwd
 epitaph * user::exit_status
 epitaph * user::fork_leak
 epitaph * user::fork_loop
+epitaph * user::fork_wait
 epitaph * user::ls_root
 epitaph * user::pipe_echo
 epitaph * user::sh_exit_status
