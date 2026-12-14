@@ -43,7 +43,16 @@ jobs:
         with:
           extra-conf: |
             access-tokens = github.com=${{ github.token }}
-      - name: Boot every test on both architectures
+      - name: Every test on Epitaph and the userspace suite on Linux, both architectures
         env:
-          EPITAPH_BOOT_TIMEOUT_SECS: "120"
-        run: nix develop -c cargo xtask test
+          EPITAPH_TIMEOUT_SCALE: "4"
+        run: nix develop -c cargo xtask test --json build/test-results.json
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs
+          path: |
+            build/test-logs/
+            build/test-results.json
+          if-no-files-found: ignore
