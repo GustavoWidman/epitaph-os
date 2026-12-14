@@ -138,7 +138,6 @@ fn test_qemu_gdbstub_exception(
             &mut stdout_bytes,
             &mut stderr_text,
             b"Epitaph kernel entered",
-            "kernel entry",
         )?;
 
         let patch_point = resolve_patch_point(kernel)?;
@@ -160,7 +159,6 @@ fn test_qemu_gdbstub_exception(
             &mut stdout_bytes,
             &mut stderr_text,
             expected_report.as_bytes(),
-            &expected_report,
         )?;
 
         Ok(())

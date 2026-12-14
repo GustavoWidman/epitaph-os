@@ -19,7 +19,6 @@ pub(crate) fn wait_for_serial_contains(
     stdout_bytes: &mut Vec<u8>,
     stderr_text: &mut String,
     needle: &[u8],
-    label: &str,
 ) -> Result<(), String> {
     while !stdout_bytes
         .windows(needle.len())
@@ -27,7 +26,6 @@ pub(crate) fn wait_for_serial_contains(
     {
         wait_for_output(child, rx, deadline, stdout_bytes, stderr_text)?;
     }
-    let _ = label;
     Ok(())
 }
 
