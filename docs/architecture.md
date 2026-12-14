@@ -38,6 +38,19 @@ On `x86_64`, PML4 slots 256 to 511 belong to the kernel. The kernel allocates th
 
 The loader builds the first tables. It maps the kernel image at its link address, maps the direct map, and keeps an identity map of low memory for the jump into the kernel. The kernel removes the identity map before it starts the first process.
 
+## User address spaces
+
+A user address space is a root table and an ordered map of VMAs. Each VMA covers whole pages with one protection, private or shared, and is either anonymous or backed by a memory object that supplies frames by page index, such as a tmpfs file. On `x86_64` the root is a PML4 whose slots 256 to 511 copy the kernel's; on `aarch64` it is a `TTBR0_EL1` table with user mappings only, all non-global under ASID 0, and a switch drops that ASID's TLB entries.
+
+Pages appear on first touch. A read of untouched private anonymous memory maps one shared zero page read-only; a write maps a zeroed page. `fork` makes private pages read-only in both copies and adds a reference in `PageInfo`; a write fault copies a page that still has other owners and takes back write access to one that does not. A `PROT_NONE` page stays mapped for the kernel only, so it keeps its contents. The kernel copies to and from user memory by walking the address space's tables and going through the direct map, resolving faults on the way, so the address space need not be active.
+
+| Address | Use |
+| --- | --- |
+| `0x0000_7fff_ffff_f000` | Top of the 8 MiB initial stack |
+| 256 MiB below the stack top | `mmap` base: mappings placed anywhere go top-down from here |
+| `0x5555_5555_4000` | Load address of a position-independent executable |
+| Past the executable's last segment | Program break |
+
 ## Physical memory
 
 A buddy allocator owns every usable frame. A `PageInfo` array, indexed by frame number, holds a reference count and flags for each frame. Copy-on-write, shared file mappings, and page cache pages all count references there. The kernel reaches any frame through the direct map, so it never maps a page only to touch it.
