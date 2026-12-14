@@ -1,4 +1,4 @@
-//! Process, pipe and signal timings. Each prints one line
+//! Process, pipe, signal, epoll, socket and clock timings. Each prints one line
 //! `bench <name> <value> <unit>` to /dev/console, where it lands in the boot's
 //! log on any kernel. The numbers are not judged: the test passes whenever it
 //! runs to the end.
@@ -10,13 +10,39 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use cases::sys;
+use cases::{ev, sys};
 
 const FORKS: u32 = 100;
 const SPAWNS: u32 = 30;
 const PIPE_BYTES: usize = 8 << 20;
 const PIPE_CHUNK: usize = 64 << 10;
 const SIGNALS: u32 = 2000;
+const WAKES: u32 = 1000;
+/// Idle descriptors in the epoll set beside the busy pipe, to show that
+/// the cost of a wakeup does not grow with the set. Bounded by the
+/// descriptor limit the process can raise itself to.
+const IDLE: usize = 10_000;
+const CLOCK_READS: u32 = 20_000;
+const RLIMIT_NOFILE: c_int = 7;
+
+#[repr(C)]
+struct Rlimit {
+    current: u64,
+    max: u64,
+}
+
+#[repr(C)]
+struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+
+extern "C" {
+    fn getrlimit(resource: c_int, limit: *mut Rlimit) -> c_int;
+    fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_int;
+    fn socketpair(domain: c_int, kind: c_int, protocol: c_int, fds: *mut [c_int; 2]) -> c_int;
+    fn clock_gettime(clock: c_int, now: *mut Timespec) -> c_int;
+}
 
 static HANDLED: AtomicU32 = AtomicU32::new(0);
 
@@ -41,6 +67,130 @@ fn main() {
         micros_per(SIGNALS, signal_roundtrip()),
         "us",
     );
+    report("epoll_wake_pipe", epoll_wake(0), "us");
+    let idle = raise_fd_limit(IDLE + 64).saturating_sub(64).min(IDLE);
+    report(
+        &format!("epoll_wake_pipe_idle{idle}"),
+        epoll_wake(idle),
+        "us",
+    );
+    report("unix_stream_throughput", unix_stream_throughput(), "MiB/s");
+    report("clock_gettime_monotonic", clock_cost(), "ns");
+}
+
+/// Raises the descriptor limit toward `want`: both limits as root, or else
+/// the soft one up to the hard one. Returns the limit it ends at.
+fn raise_fd_limit(want: usize) -> usize {
+    let mut limit = Rlimit { current: 0, max: 0 };
+    // SAFETY: `limit` is a valid rlimit.
+    unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) };
+    let raised = Rlimit {
+        current: want as u64,
+        max: limit.max.max(want as u64),
+    };
+    // SAFETY: `raised` is a valid rlimit.
+    if unsafe { setrlimit(RLIMIT_NOFILE, &raised) } != 0 {
+        limit.current = limit.max.min(want as u64).max(limit.current);
+        // SAFETY: `limit` is a valid rlimit.
+        unsafe { setrlimit(RLIMIT_NOFILE, &limit) };
+    }
+    // SAFETY: `limit` is a valid rlimit.
+    unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) };
+    limit.current as usize
+}
+
+/// Half the round trip of a byte bounced between two processes over two
+/// pipes, each side waiting in `epoll_wait` on an epoll set that holds its
+/// read end and `idle` eventfds that never fire.
+fn epoll_wake(idle: usize) -> f64 {
+    let (ping_read, ping_write) = sys::pipe_pair();
+    let (pong_read, pong_write) = sys::pipe_pair();
+    let bounce = |read_end: c_int, write_end: c_int, serve: bool| {
+        // SAFETY: plain call.
+        let epoll = unsafe { ev::epoll_create1(0) };
+        ev::epoll_add(epoll, read_end, ev::EPOLLIN, 0);
+        let idle_fds: Vec<c_int> = (0..idle)
+            .map(|i| {
+                // SAFETY: plain call.
+                let fd = unsafe { ev::eventfd(0, 0) };
+                ev::epoll_add(epoll, fd, ev::EPOLLIN, i as u64 + 1);
+                fd
+            })
+            .collect();
+        let mut byte = [0u8; 1];
+        let mut event = ev::EpollEvent::default();
+        let mut step = |send_first: bool| {
+            if send_first {
+                ev::write_bytes(write_end, b"x");
+            }
+            // SAFETY: `event` has room for the one event asked for.
+            while unsafe { ev::epoll_wait(epoll, &mut event, 1, -1) } != 1 {}
+            ev::read_bytes(read_end, &mut byte);
+            if !send_first {
+                ev::write_bytes(write_end, b"x");
+            }
+        };
+        let start = Instant::now();
+        for _ in 0..WAKES {
+            step(!serve);
+        }
+        let elapsed = start.elapsed();
+        for fd in idle_fds.into_iter().chain([epoll]) {
+            // SAFETY: closes descriptors this program owns.
+            unsafe { sys::close(fd) };
+        }
+        elapsed
+    };
+    let child = sys::spawn(|| {
+        bounce(ping_read, pong_write, true);
+        0
+    });
+    let elapsed = bounce(pong_read, ping_write, false);
+    sys::wait(child);
+    for fd in [ping_read, ping_write, pong_read, pong_write] {
+        // SAFETY: closes descriptors this program owns.
+        unsafe { sys::close(fd) };
+    }
+    elapsed.as_secs_f64() * 1e6 / f64::from(WAKES) / 2.0
+}
+
+fn unix_stream_throughput() -> f64 {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for two descriptors.
+    unsafe { socketpair(1, 1, 0, &mut fds) };
+    let [ours, theirs] = fds;
+    let start = Instant::now();
+    let child = sys::spawn(|| {
+        // SAFETY: closes the child's copy of the parent's end.
+        unsafe { sys::close(ours) };
+        let chunk = vec![0x5au8; PIPE_CHUNK];
+        for _ in 0..PIPE_BYTES / PIPE_CHUNK {
+            if sys::write_all(theirs, &chunk).is_err() {
+                return 1;
+            }
+        }
+        0
+    });
+    // SAFETY: closes the parent's copy of the child's end.
+    unsafe { sys::close(theirs) };
+    let got = sys::read_to_end(ours).map_or(0, |data| data.len());
+    let elapsed = start.elapsed();
+    sys::wait(child);
+    // SAFETY: closes a descriptor this program owns.
+    unsafe { sys::close(ours) };
+    mib_per_second(got, elapsed)
+}
+
+/// Nanoseconds per `clock_gettime(CLOCK_MONOTONIC)` through libc, which
+/// takes the vDSO where the kernel offers one.
+fn clock_cost() -> f64 {
+    let mut now = Timespec { sec: 0, nsec: 0 };
+    let start = Instant::now();
+    for _ in 0..CLOCK_READS {
+        // SAFETY: `now` is a valid timespec.
+        unsafe { clock_gettime(1, &mut now) };
+    }
+    start.elapsed().as_secs_f64() * 1e9 / f64::from(CLOCK_READS)
 }
 
 fn micros_per(rounds: u32, mut round: impl FnMut()) -> f64 {
