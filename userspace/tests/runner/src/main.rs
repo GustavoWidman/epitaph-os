@@ -5,6 +5,7 @@
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -30,6 +31,7 @@ extern "C" {
     ) -> c_int;
     fn reboot(cmd: c_int) -> c_int;
     fn sync();
+    fn tcdrain(fd: c_int) -> c_int;
 }
 
 enum Outcome {
@@ -51,10 +53,14 @@ fn main() {
     try_mount(c"devtmpfs", c"/dev", c"devtmpfs");
     try_mount(c"proc", c"/proc", c"proc");
 
-    let mut console: Box<dyn Write> = match OpenOptions::new().write(true).open("/dev/console") {
-        Ok(file) => Box::new(file),
-        Err(_) => Box::new(io::stdout()),
-    };
+    let (mut console, console_fd): (Box<dyn Write>, Option<RawFd>) =
+        match OpenOptions::new().write(true).open("/dev/console") {
+            Ok(file) => {
+                let fd = file.as_raw_fd();
+                (Box::new(file), Some(fd))
+            }
+            Err(_) => (Box::new(io::stdout()), None),
+        };
 
     let suite = fs::read_to_string(SUITE_PATH).unwrap_or_default();
     let suite = match suite.trim() {
@@ -100,8 +106,15 @@ fn main() {
         &format!("suite {suite} end pass={pass} fail={fail} skip={skip} ms={ms}"),
     );
 
-    // SAFETY: plain libc calls with no pointer arguments.
+    // A console write returns once the tty has queued the bytes, and the
+    // kernel's own power-off message would cut into the last record if it
+    // were still being sent, so wait until the tty has sent everything.
+    // SAFETY: plain libc calls with no pointer arguments; the descriptor
+    // belongs to `console`, which is still open.
     unsafe {
+        if let Some(fd) = console_fd {
+            tcdrain(fd);
+        }
         sync();
         reboot(LINUX_REBOOT_CMD_POWER_OFF);
     }
