@@ -105,11 +105,14 @@ A kernel timer is an object with an `Expiry` callback, armed for a monotonic dea
 | --- | --- |
 | `0x20` to `0x2f` | The legacy PIC, remapped and masked. Only its spurious IRQs 7 and 15 can arrive. |
 | `0x30 + n` | I/O APIC input `n`. COM1 uses ISA IRQ 4 through any MADT override. |
+| `0x50` to `0xef` | Message-signalled interrupts, handed out in order |
 | `0xf0` | Local APIC timer |
 | `0xf1` | Reschedule IPI: a queue filled, a TLB shootdown, a cache drain |
 | `0xff` | Local APIC spurious interrupt |
 
 On `aarch64` the GICv3 delivers INTID 27 for the virtual timer, SGI 0 for the reschedule IPI, and INTID 33 for the PL011, which is SPI 1 on QEMU `virt`. The kernel finds the I/O APICs, the GIC distributor, and the GIC redistributors in the ACPI MADT.
+
+A device that signals interrupts by message, a PCI function with MSI-X, asks `irq::allocate_msi` for one message per target CPU. On `x86_64` each message is a local APIC vector, written to `0xfee00000` with the target's APIC ID in bits 12 to 19. On `aarch64` each is an LPI from 8192 up, translated by the GIC ITS that the MADT names: the kernel gives every redistributor a property and a pending table, maps the function's requester ID as the ITS DeviceID with room for 64 events, maps each event to the LPI and the target CPU's collection, and the device writes the event number to `GITS_TRANSLATER`. Either way the interrupt runs its handler on the CPU it targets, from one table of 256 handlers set once before the device learns the message.
 
 ## Processes
 
@@ -149,7 +152,7 @@ A pipe is a ring shared by its two ends, 64 KiB until `F_SETPIPE_SZ` resizes it 
 
 ## Files
 
-The VFS uses inodes, open file descriptions, and a mount table. The root filesystem is a tmpfs that the kernel fills from the initramfs, a `newc` cpio archive that the loader reads from the EFI system partition. devfs provides `/dev/console`, `/dev/tty`, `/dev/null`, `/dev/zero`, and `/dev/urandom`. `mount` attaches a new tmpfs or procfs, or the one devfs, for root.
+The VFS uses inodes, open file descriptions, and a mount table. The root filesystem is a tmpfs that the kernel fills from the initramfs, a `newc` cpio archive that the loader reads from the EFI system partition. devfs provides `/dev/console`, `/dev/tty`, `/dev/null`, `/dev/zero`, `/dev/urandom` and the block devices. `mount` attaches a new tmpfs or procfs, the one devfs, or an ext4 filesystem from a block device, for root; `MS_MOVE` moves a mount, and `chroot` changes a process's root, which an initramfs's `switch_root` uses to hand over to a root on disk. A read-only mount refuses changes with `EROFS`.
 
 procfs is read-only and keeps no state: each file is written whole from the current state of the kernel when it is read. `/proc/self` links to the reader's PID. A PID directory holds `cmdline`, `comm`, `environ`, `maps`, `stat`, `statm` and `status`, the `cwd`, `exe` and `root` links, and `fd`, with a link per open descriptor to its path or to a name such as `pipe:[N]`. `cpuinfo` and `stat` list every CPU that is up, with `stat` counting the time each ran tasks as user time and the rest as idle. The root also holds `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`, `stat`, `uptime`, `version`, and `sys/kernel`, `sys/vm` and `sys/fs` files that libc and Python read.
 
@@ -158,6 +161,26 @@ procfs is read-only and keeps no state: each file is written whole from the curr
 A file without a path, such as a pipe end, still has an inode for `fstat` and `statx` on its descriptor: a pipe is a FIFO with mode 0600 and the inode number its `/proc` link shows. glibc programs stat their standard streams before they use them.
 
 The serial console is a tty with a line discipline: canonical mode, echo, and `^C`, `^Z`, and `^\` signals. The `tty` crate holds that state machine; the kernel feeds it from the UART receive interrupt, drains its transmit queue to the UART, and blocks readers on a wait queue. Its job control is described above.
+
+## PCI and virtio
+
+The kernel finds PCI functions through the ECAM windows the ACPI MCFG lists, walking each window's first bus and the buses behind its bridges. A driver claims a function by vendor and device ID, sizes and maps its memory BARs, enables memory decoding and bus mastering, disables INTx and programs the MSI-X table with the messages `irq::allocate_msi` gave it.
+
+virtio devices use the modern PCI transport only: the common, notification, ISR and device configuration structures come from vendor capabilities, and the driver refuses a device without `VIRTIO_F_VERSION_1`. Each queue is a split virtqueue in frames the driver allocates, with its own MSI-X vector and doorbell. The virtqueue code is the `virtio` crate, which keeps descriptor chains and indirect tables, and with event index suppresses notifications both ways; it only sees bus addresses, which on both machines are physical addresses, since there is no IOMMU.
+
+## Block devices
+
+A block device is a disk or one of its partitions. Its driver takes batches of requests: an operation (read, write, flush, discard or write-zeroes), a start sector and segments, each a physical range of memory. Reads and writes go straight between the device and page cache frames, with no bounce buffer. A `Batch` merges a request with the one before it when they are contiguous on disk and, inside a request, coalesces segments contiguous in memory, within the driver's segment and size limits. A `Completion` counts a batch's outstanding requests and wakes the tasks that wait for it; a request that fails fails the whole batch with `EIO`.
+
+virtio-blk negotiates indirect descriptors, event index, multiqueue, flush, discard, write-zeroes, read-only and the segment limits, and runs one queue per CPU, up to the device's count. A task submits on the queue of the CPU it runs on, under that queue's own lock, and the queue's vector is steered to that CPU, so a request completes on the CPU that sent it and no lock covers the whole device. The interrupt takes finished requests off the queue and completes them after it drops the lock.
+
+Each disk has a page cache of 4 KiB pages keyed by page index, in 32 shards with a lock each. A page is either loading, with the completion of its read, or ready; a reader that finds a page loading waits for it. A miss reads up to 8 pages ahead in one batch. Partitions come from the GPT, read through the cache by the `gpt` crate, which accepts the protective MBR. Disks appear in devtmpfs as `/dev/vda`, `/dev/vdb` and on, and partitions as `/dev/vda1` and on, with Linux's numbers: major 254 and 16 minors a disk. Opening one gives a file that reads and writes at any byte offset through the cache and answers `BLKGETSIZE64`, `BLKGETSIZE`, `BLKSSZGET`, `BLKPBSZGET`, `BLKROGET`, `BLKFLSBUF`, `BLKDISCARD` and `BLKZEROOUT`. A device the host attached read-only refuses writes with `EPERM`.
+
+## ext4
+
+`mount -t ext4 -o ro` mounts an ext4 filesystem from a block device; a read-write mount fails with `EROFS`, since the kernel does not write ext4 or replay its journal, and a filesystem that needs recovery mounts with a warning. The `ext4` crate parses the filesystem with no state and no cache: superblock and group descriptors, inodes with nanosecond times, extent trees and block maps, linear, htree and inline directories, symlinks and extended attributes. It verifies every metadata checksum, refuses by e2fsprogs name the features it does not read (`compression`, `journal_dev`, `ea_inode`, `dirdata`, `encrypt`, `casefold`), and bounds every on-disk length, offset and count before use, so a hostile image yields an error, never a panic or an endless loop. The kernel reports corrupt metadata and bad checksums as `EUCLEAN` and device errors as `EIO`. The crate reads through a `BlockSource`, which the kernel implements over the disk's page cache, so a metadata read borrows the cached page. It builds at `opt-level = 2` in debug profiles, since unoptimized CRC32C dominates its cost.
+
+The kernel keeps each inode it has looked up, with its own page cache, until `/proc/sys/vm/drop_caches` empties the caches. A file's pages are read from the extents straight into the file's pages; holes and uninitialized extents read as zeros. Sequential reads trigger readahead in a window that starts at 32 pages, doubles to 256, and is read in the background ahead of the reader. `read` copies from cached pages directly to user memory. Mappings fault in clusters of 32 pages, so `execve` and `mmap` of programs and libraries on the disk work like tmpfs files. A fault runs under the address space's spin lock and cannot wait for a disk: the file answers that its page is missing, the address space records the page, and the faulting path loads it with the lock dropped and retries. Each directory keeps a cache of the names looked up in it, negative entries included. `statfs`, `getxattr` and `listxattr` answer from the filesystem, and `/proc/mounts` shows each mount's device and `ro`.
 
 ## Readiness and events
 
@@ -179,7 +202,7 @@ A listening stream socket makes the server end of each connection when the clien
 
 ## Hardware discovery
 
-Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. The MADT lists the CPUs: enabled or online-capable local APIC and x2APIC entries on `x86_64`, GIC CPU interface entries with their MPIDR on `aarch64`. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART. `aarch64` uses GICv3, the generic timer, and a PL011 UART.
+Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. The MADT lists the CPUs: enabled or online-capable local APIC and x2APIC entries on `x86_64`, GIC CPU interface entries with their MPIDR on `aarch64`. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART. `aarch64` uses GICv3, the generic timer, and a PL011 UART. The MCFG lists the PCI ECAM windows, and on `aarch64` the MADT also names the GIC ITS that translates message-signalled interrupts.
 
 ## Tests
 
