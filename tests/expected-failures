@@ -15,7 +15,9 @@ epitaph * user::pipe_atomic
 epitaph * user::pipe_bulk
 epitaph * user::pipe_echo
 epitaph * user::pipe_epipe
+epitaph * user::sa_restart
 epitaph * user::sh_exit_status
+epitaph * user::siginfo
 epitaph * user::spawn_piped
 epitaph * user::tmp_file
 epitaph * user::trap_usr1
