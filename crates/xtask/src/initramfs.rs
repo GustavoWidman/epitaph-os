@@ -252,8 +252,16 @@ fn add_overlay(tree: &mut Tree, dir: &Path, prefix: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Where glibc programs look for the CA certificates they trust: nixpkgs'
+/// OpenSSL falls back to it, as NixOS lays it out.
+const CA_CERTIFICATES: &str = "etc/ssl/certs/ca-certificates.crt";
+/// Where nixpkgs' `cacert` keeps them.
+const CA_BUNDLE: &str = "etc/ssl/certs/ca-bundle.crt";
+
 /// Copies every path of the store's closure as it is, modes and links
-/// included, and links each command of its programs from `/nix/profile/bin`.
+/// included, links each command of its programs from `/nix/profile/bin`,
+/// and links the CA certificates of a program that has them from
+/// `/etc/ssl/certs`.
 fn add_store(tree: &mut Tree, store: &Store) -> Result<(), String> {
     for dir in ["nix", "nix/store", "nix/profile", "nix/profile/bin"] {
         tree.insert(dir.to_string(), Node::directory(0o755));
@@ -268,7 +276,25 @@ fn add_store(tree: &mut Tree, store: &Store) -> Result<(), String> {
         add_store_path(tree, path, name)?;
     }
     for program in &store.programs {
+        let bundle = program.join(CA_BUNDLE);
+        if bundle.exists() {
+            for dir in ["etc/ssl", "etc/ssl/certs"] {
+                tree.insert(dir.to_string(), Node::Directory { permissions: 0o755 });
+            }
+            let target = bundle
+                .to_str()
+                .ok_or_else(|| format!("path is not UTF-8: {}", bundle.display()))?;
+            tree.insert(
+                CA_CERTIFICATES.to_string(),
+                Node::Symlink {
+                    target: target.to_string(),
+                },
+            );
+        }
         let bin = program.join("bin");
+        if !bin.exists() {
+            continue;
+        }
         for command in read_dir(&bin)? {
             let target = bin.join(&command);
             let target = target

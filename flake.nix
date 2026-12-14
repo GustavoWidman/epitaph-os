@@ -45,11 +45,12 @@
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.pkgsStatic.busybox;
           aarch64 = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.busybox;
         };
-        # The glibc programs of the nix image, by store path only: the dev
-        # shell does not download them, `cargo xtask` substitutes them when
-        # it builds that image.
+        # The glibc programs of the nix image, and the CA certificates its
+        # curl checks servers against, by store path only: the dev shell
+        # does not download them, `cargo xtask` substitutes them when it
+        # builds that image.
         nixPrograms = system:
-          storePaths (p: [ p.bash p.coreutils p.python3 p.openssh ]) system;
+          storePaths (p: [ p.bash p.coreutils p.python3 p.openssh p.curl p.cacert ]) system;
         # What the store image's disk holds, likewise: nix, and what its
         # tests build with.
         storePrograms = storePaths (p: [ p.nix p.bash p.coreutils ]);
