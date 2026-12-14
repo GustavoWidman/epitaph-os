@@ -1,5 +1,2 @@
 # Tests that fail today, as `<kernel> <arch or *> <test>`. A listed test that
 # passes fails the run as XPASS: delete its line in the change that fixes it.
-
-# fork_leak reads free memory with busybox free, which needs /proc/meminfo.
-epitaph * user::fork_leak

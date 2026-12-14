@@ -1,0 +1,73 @@
+//! Starting a program and reaping it gives back every page the kernel took
+//! for it. The free memory `sysinfo` reports must not fall by more than the
+//! threshold across 400 rounds of `/bin/true`, measured after a warm-up that
+//! fills caches. Leaking one 4 KiB page per round loses 1600 KiB, and one
+//! 32 KiB kernel stack per round 12.5 MiB. Free memory on Linux moves by a
+//! few hundred KiB either way over the same rounds.
+
+use std::process::Command;
+
+use cases::fail;
+
+const WARM_UP: usize = 200;
+const ROUNDS: usize = 400;
+const THRESHOLD_KIB: i64 = 1024;
+
+/// `struct sysinfo` on 64-bit Linux.
+#[repr(C)]
+struct SysInfo {
+    uptime: i64,
+    loads: [u64; 3],
+    totalram: u64,
+    freeram: u64,
+    sharedram: u64,
+    bufferram: u64,
+    totalswap: u64,
+    freeswap: u64,
+    procs: u16,
+    pad: u16,
+    totalhigh: u64,
+    freehigh: u64,
+    mem_unit: u32,
+    reserved: [u8; 4],
+}
+
+const _: () = assert!(size_of::<SysInfo>() == 112);
+
+extern "C" {
+    fn sysinfo(info: *mut SysInfo) -> i32;
+}
+
+fn free_kib() -> i64 {
+    // SAFETY: `SysInfo` is plain data, valid when zeroed.
+    let mut info: SysInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid out pointer of the kernel's layout.
+    if unsafe { sysinfo(&mut info) } != 0 {
+        fail(format!("sysinfo failed: {}", std::io::Error::last_os_error()));
+    }
+    (info.freeram * u64::from(info.mem_unit.max(1)) / 1024) as i64
+}
+
+fn rounds(count: usize) {
+    for _ in 0..count {
+        match Command::new("/bin/true").status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => fail(format!("/bin/true ended with {status}")),
+            Err(err) => fail(format!("cannot run /bin/true: {err}")),
+        }
+    }
+}
+
+fn main() {
+    rounds(WARM_UP);
+    let before = free_kib();
+    rounds(ROUNDS);
+    let after = free_kib();
+    let lost = before - after;
+    println!("free memory before={before} KiB after={after} KiB lost={lost} KiB");
+    if lost > THRESHOLD_KIB {
+        fail(format!(
+            "{ROUNDS} rounds of /bin/true lost {lost} KiB, more than {THRESHOLD_KIB}"
+        ));
+    }
+}
