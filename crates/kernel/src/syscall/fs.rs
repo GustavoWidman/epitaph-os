@@ -135,6 +135,24 @@ pub fn close(fd: i32) -> Result {
     Ok(0)
 }
 
+const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+
+pub fn close_range(first: u32, last: u32, flags: u32) -> Result {
+    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+        return Err(Errno::EINVAL);
+    }
+    let current = current();
+    if flags & CLOSE_RANGE_UNSHARE != 0 {
+        current.thread().unshare_files();
+    }
+    current
+        .thread()
+        .files()
+        .close_range(first, last, flags & CLOSE_RANGE_CLOEXEC != 0)?;
+    Ok(0)
+}
+
 pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result {
     file(fd)?.seek(offset, Whence::from_raw(whence)?)
 }

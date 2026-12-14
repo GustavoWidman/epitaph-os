@@ -27,7 +27,7 @@ use alloc::{
 use core::{
     cell::UnsafeCell,
     fmt,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
 use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
@@ -230,6 +230,21 @@ pub struct Process {
     resumed: WaitQueue,
     /// `execve` waits here for the other threads to go.
     thread_exited: WaitQueue,
+    /// What `prctl` sets.
+    pub controls: Controls,
+}
+
+/// The process attributes `prctl` sets and reads.
+#[derive(Default)]
+pub struct Controls {
+    /// The signal the process gets when its parent ends, or 0.
+    pub death_signal: AtomicU32,
+    /// Whether the process could dump core, which `PR_SET_DUMPABLE`
+    /// clears; nothing here dumps core.
+    pub undumpable: AtomicBool,
+    /// Kept across `fork` and `execve` once set; nothing here grants
+    /// privileges on `execve` for it to deny.
+    pub no_new_privs: AtomicBool,
 }
 
 impl Process {
@@ -263,6 +278,7 @@ impl Process {
             child_events: WaitQueue::new(),
             resumed: WaitQueue::new(),
             thread_exited: WaitQueue::new(),
+            controls: Controls::default(),
         });
         PROCESSES
             .lock()
@@ -567,6 +583,15 @@ impl Thread {
             .files
             .clone()
             .expect("thread has exited")
+    }
+
+    /// Gives the thread a descriptor table of its own, a copy of the one it
+    /// shares.
+    pub fn unshare_files(&self) {
+        let mut resources = self.resources.lock();
+        if let Some(files) = &resources.files {
+            resources.files = Some(Arc::new(files.fork()));
+        }
     }
 
     pub fn fs(&self) -> Arc<FsContext> {

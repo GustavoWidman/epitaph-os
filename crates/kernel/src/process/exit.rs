@@ -93,6 +93,15 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
         dev::console::session_ended(group.sid);
     }
     let children: Vec<Arc<Process>> = core::mem::take(&mut process.family.lock().children);
+    for child in &children {
+        let death_signal = child.controls.death_signal.load(Ordering::Relaxed);
+        if death_signal != 0 {
+            // As if the parent sent it, as Linux reports it.
+            let uid = process.cred().uid;
+            let info = signal::info_from(Signal(death_signal), signal::SI_USER, process.pid, uid);
+            let _ = signal::send_process(child, info);
+        }
+    }
     if !children.is_empty() {
         adopt(children);
     }

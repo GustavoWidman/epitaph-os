@@ -1,6 +1,7 @@
 //! Ids, credentials, limits, and the life of a process.
 
 use alloc::{sync::Arc, vec, vec::Vec};
+use core::sync::atomic::Ordering;
 
 use abi::{CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal};
 
@@ -51,6 +52,24 @@ pub fn getgid() -> Result {
 
 pub fn getegid() -> Result {
     Ok(current().process().cred().egid.into())
+}
+
+/// There are no saved ids apart from the effective ones.
+pub fn getresuid(real: u64, effective: u64, saved: u64) -> Result {
+    let cred = current().process().cred();
+    write_ids([real, effective, saved], [cred.uid, cred.euid, cred.euid])
+}
+
+pub fn getresgid(real: u64, effective: u64, saved: u64) -> Result {
+    let cred = current().process().cred();
+    write_ids([real, effective, saved], [cred.gid, cred.egid, cred.egid])
+}
+
+fn write_ids(addresses: [u64; 3], ids: [u32; 3]) -> Result {
+    for (address, id) in addresses.into_iter().zip(ids) {
+        uaccess::write(address, &id)?;
+    }
+    Ok(0)
 }
 
 pub fn getgroups(size: i32, list: u64) -> Result {
@@ -358,7 +377,7 @@ pub fn execve(frame: &mut TrapFrame, path: u64, argv: u64, envp: u64) -> Result 
 }
 
 /// The process `pid` names for the calls where 0 means the caller.
-fn process_or_self(pid: Pid) -> Result<Arc<Process>> {
+pub(super) fn process_or_self(pid: Pid) -> Result<Arc<Process>> {
     match pid {
         0 => Ok(current().process().clone()),
         pid if pid < 0 => Err(Errno::ESRCH),
@@ -441,6 +460,119 @@ pub fn prlimit64(pid: Pid, resource: u32, new: u64, old: u64) -> Result {
         }
     }
     Ok(0)
+}
+
+const PR_SET_PDEATHSIG: u32 = 1;
+const PR_GET_PDEATHSIG: u32 = 2;
+const PR_GET_DUMPABLE: u32 = 3;
+const PR_SET_DUMPABLE: u32 = 4;
+const PR_SET_NAME: u32 = 15;
+const PR_GET_NAME: u32 = 16;
+const PR_SET_MM: u32 = 35;
+const PR_SET_NO_NEW_PRIVS: u32 = 38;
+const PR_GET_NO_NEW_PRIVS: u32 = 39;
+const PR_SET_MM_ARG_START: u64 = 8;
+const PR_SET_MM_ARG_END: u64 = 9;
+const PR_SET_MM_ENV_START: u64 = 10;
+const PR_SET_MM_ENV_END: u64 = 11;
+/// The highest signal number.
+const SIGRTMAX: u64 = 64;
+
+/// The process controls Linux programs use. Every other option fails with
+/// `EINVAL`, as an option Linux does not know does.
+pub fn prctl(option: u32, arg2: u64, arg3: u64) -> Result {
+    let thread = current();
+    let process = thread.process();
+    let controls = &process.controls;
+    match option {
+        PR_SET_PDEATHSIG => {
+            if arg2 > SIGRTMAX {
+                return Err(Errno::EINVAL);
+            }
+            controls.death_signal.store(arg2 as u32, Ordering::Relaxed);
+            Ok(0)
+        }
+        PR_GET_PDEATHSIG => {
+            let signal = controls.death_signal.load(Ordering::Relaxed);
+            uaccess::write(arg2, &(signal as i32))?;
+            Ok(0)
+        }
+        PR_GET_DUMPABLE => {
+            let undumpable = controls.undumpable.load(Ordering::Relaxed);
+            Ok(u64::from(!undumpable))
+        }
+        PR_SET_DUMPABLE => match arg2 {
+            0 | 1 => {
+                controls.undumpable.store(arg2 == 0, Ordering::Relaxed);
+                Ok(0)
+            }
+            _ => Err(Errno::EINVAL),
+        },
+        PR_SET_NAME => {
+            let mut name = [0u8; process::COMM_LEN];
+            read_name(arg2, &mut name)?;
+            thread.thread().set_comm(&name);
+            Ok(0)
+        }
+        PR_GET_NAME => {
+            let mut name = [0u8; process::COMM_LEN];
+            let comm = thread.thread().comm();
+            name[..comm.len()].copy_from_slice(&comm);
+            uaccess::copy_to_user(arg2, &name)?;
+            Ok(0)
+        }
+        PR_SET_MM => set_mm(arg2, arg3),
+        PR_SET_NO_NEW_PRIVS => {
+            if arg2 != 1 {
+                return Err(Errno::EINVAL);
+            }
+            controls.no_new_privs.store(true, Ordering::Relaxed);
+            Ok(0)
+        }
+        PR_GET_NO_NEW_PRIVS => Ok(u64::from(controls.no_new_privs.load(Ordering::Relaxed))),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// Reads up to `name.len() - 1` bytes of the string at `address`, stopping
+/// at its NUL or at the first unreadable byte after the first.
+fn read_name(address: u64, name: &mut [u8]) -> Result<()> {
+    let room = name.len() - 1;
+    for (index, slot) in name[..room].iter_mut().enumerate() {
+        let mut byte = 0u8;
+        match uaccess::copy_from_user(address + index as u64, core::slice::from_mut(&mut byte)) {
+            Ok(()) => *slot = byte,
+            Err(err) if index == 0 => return Err(err),
+            Err(_) => break,
+        }
+        if byte == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// `PR_SET_MM` for where the argument and environment strings lie, which
+/// `/proc/<pid>/cmdline` and `environ` read. Moving them takes root, as
+/// `CAP_SYS_RESOURCE` does on Linux.
+fn set_mm(which: u64, address: u64) -> Result {
+    if current().process().cred().euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    if address >= USER_END {
+        return Err(Errno::EINVAL);
+    }
+    current().thread().mm().with(|space| {
+        let image = space.image_mut();
+        match which {
+            PR_SET_MM_ARG_START => image.args.start = address,
+            PR_SET_MM_ARG_END => image.args.end = address,
+            PR_SET_MM_ENV_START => image.env.start = address,
+            PR_SET_MM_ENV_END => image.env.end = address,
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(0)
+    })
 }
 
 pub fn sched_yield() -> Result {

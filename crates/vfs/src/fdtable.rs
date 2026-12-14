@@ -112,6 +112,29 @@ impl FdTable {
         Ok(())
     }
 
+    /// Closes every open descriptor from `first` to `last`, both included,
+    /// or with `cloexec_only` marks them close-on-exec instead.
+    pub fn close_range(&self, first: u32, last: u32, cloexec_only: bool) -> Result<()> {
+        let removed: Vec<Slot> = {
+            let mut table = self.inner.lock();
+            let end = table.slots.len().min(last as usize + 1);
+            let range = (first as usize).min(end)..end;
+            if cloexec_only {
+                for slot in table.slots[range].iter_mut().flatten() {
+                    slot.cloexec = true;
+                }
+                Vec::new()
+            } else {
+                table.slots[range]
+                    .iter_mut()
+                    .filter_map(Option::take)
+                    .collect()
+            }
+        };
+        drop(removed);
+        Ok(())
+    }
+
     pub fn dup(&self, fd: i32) -> Result<i32> {
         self.dup_min(fd, 0, false)
     }

@@ -275,3 +275,55 @@ pub fn mount(_source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> 
     vfs().mount(&at, filesystem)?;
     Ok(0)
 }
+
+/// Which file an extended attribute call names: a path, followed or not,
+/// or a descriptor.
+pub enum XattrTarget {
+    Path { path: u64, follow: bool },
+    Fd(i32),
+}
+
+impl XattrTarget {
+    /// Finds the file, for the errors a missing one gives.
+    fn resolve(&self) -> Result<()> {
+        match *self {
+            XattrTarget::Path { path, follow } => {
+                let path = read_path(path)?;
+                let flags = if follow {
+                    AtFlags::empty()
+                } else {
+                    AtFlags::AT_SYMLINK_NOFOLLOW
+                };
+                with_caller(|caller| lookup(caller, AT_FDCWD, &path, flags))?;
+            }
+            XattrTarget::Fd(fd) => {
+                file(fd)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// No file holds extended attributes: every one is missing, as on a tmpfs
+/// that has none set.
+pub fn getxattr(target: XattrTarget) -> Result {
+    target.resolve()?;
+    Err(Errno::ENODATA)
+}
+
+/// The list of a file's extended attributes, which is empty.
+pub fn listxattr(target: XattrTarget) -> Result {
+    target.resolve()?;
+    Ok(0)
+}
+
+/// Setting an extended attribute is not supported.
+pub fn setxattr(target: XattrTarget) -> Result {
+    target.resolve()?;
+    Err(Errno::EOPNOTSUPP)
+}
+
+pub fn removexattr(target: XattrTarget) -> Result {
+    target.resolve()?;
+    Err(Errno::ENODATA)
+}
