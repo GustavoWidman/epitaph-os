@@ -1,3 +1,4 @@
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -205,6 +206,26 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// Reads a regular file like [`Inode::read_at`], up to `len` bytes, and
+    /// hands them to `sink` a piece at a time, in order. A file that keeps
+    /// its bytes in pages it can hand out without a lock hands them
+    /// straight from there, so `sink` may copy them to user memory and
+    /// fault. Returns the bytes `sink` took; when `sink` fails after some,
+    /// those, and its error when it took none.
+    fn read_to(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let mut buf = alloc::vec![0u8; len];
+        let read = self.read_at(offset, &mut buf)?;
+        if read > 0 {
+            sink(&buf[..read])?;
+        }
+        Ok(read)
+    }
+
     /// Writes a regular file and returns the bytes written and the offset
     /// just past them.
     fn write_at(&self, _at: WriteAt, _buf: &[u8]) -> Result<(usize, u64)> {
@@ -224,6 +245,14 @@ pub trait Inode: Any + Send + Sync {
         _visit: &mut dyn FnMut(Option<&Page>),
     ) -> Result<()> {
         Err(Errno::ENODEV)
+    }
+
+    /// Brings the page at `index` into the file's cache, sleeping on the
+    /// disk if it must, so that a later [`Inode::with_page`] finds it.
+    /// [`Inode::with_page`] fails with `EAGAIN` for a page it must not
+    /// sleep to read; a file whose pages are all in memory never does.
+    fn load_page(&self, _index: u64) -> Result<()> {
+        Ok(())
     }
 
     /// Hands `visit` every page the file holds in `range` of page indexes,
@@ -299,6 +328,32 @@ pub trait Inode: Any + Send + Sync {
     fn readlink(&self) -> Result<Vec<u8>> {
         Err(Errno::EINVAL)
     }
+
+    /// The value of the extended attribute `name`, such as `user.note`.
+    fn getxattr(&self, _name: &[u8]) -> Result<Vec<u8>> {
+        Err(Errno::ENODATA)
+    }
+
+    /// The names of the inode's extended attributes, each followed by a
+    /// NUL, as `listxattr` returns them.
+    fn listxattr(&self) -> Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+}
+
+/// What `statfs` reports about a filesystem that keeps its own counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FsStats {
+    pub magic: i64,
+    pub block_size: u64,
+    pub blocks: u64,
+    pub free_blocks: u64,
+    /// Free blocks an unprivileged user may take.
+    pub available_blocks: u64,
+    pub files: u64,
+    pub free_files: u64,
+    pub name_max: u64,
+    pub fsid: [i32; 2],
 }
 
 /// A mounted or mountable filesystem.
@@ -311,6 +366,31 @@ pub trait FileSystem: Send + Sync {
     /// The type name `/proc/mounts` and `/proc/filesystems` show, such as
     /// `tmpfs`.
     fn name(&self) -> &'static str;
+
+    /// Whether the filesystem takes no changes: opening a file to write it
+    /// and removing or renaming names fail with `EROFS`.
+    fn read_only(&self) -> bool {
+        false
+    }
+
+    /// The counts `statfs` reports, for a filesystem that keeps its own;
+    /// `None` lets the kernel describe it.
+    fn stats(&self) -> Option<FsStats> {
+        None
+    }
+
+    /// The source `/proc/mounts` shows, such as the device it was mounted
+    /// from; `None` shows the type name.
+    fn source(&self) -> Option<String> {
+        None
+    }
+
+    /// Drops the cached file pages no one maps or reads, as
+    /// `/proc/sys/vm/drop_caches` asks; returns how many. A filesystem
+    /// whose pages are its only copy of the data keeps them.
+    fn drop_caches(&self) -> usize {
+        0
+    }
 }
 
 pub(crate) fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {

@@ -36,8 +36,8 @@ pub use self::file::{
 };
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
-    Clock, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode,
-    SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX,
+    Clock, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, NodeKind,
+    RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX,
 };
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::path::{FsContext, Path};

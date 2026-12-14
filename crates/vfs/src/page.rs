@@ -1,4 +1,4 @@
-use alloc::alloc::{alloc_zeroed, dealloc};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc};
 use core::alloc::Layout;
 use core::ptr::NonNull;
 
@@ -35,6 +35,15 @@ impl Page {
     pub fn new() -> Result<Page> {
         // SAFETY: the layout has a non-zero size.
         let ptr = NonNull::new(unsafe { alloc_zeroed(LAYOUT) }).ok_or(Errno::ENOMEM)?;
+        Ok(Page { ptr })
+    }
+
+    /// A page whose bytes are whatever its memory last held, for a caller
+    /// that fills every byte before anyone reads them, such as a page a
+    /// disk reads into.
+    pub fn uninit() -> Result<Page> {
+        // SAFETY: the layout has a non-zero size.
+        let ptr = NonNull::new(unsafe { alloc(LAYOUT) }).ok_or(Errno::ENOMEM)?;
         Ok(Page { ptr })
     }
 
