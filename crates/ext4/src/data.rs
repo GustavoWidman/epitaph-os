@@ -1,0 +1,415 @@
+//! File data: extent trees, block maps, inline data and symlink targets.
+
+use alloc::vec::Vec;
+
+use crate::crc::crc32c;
+use crate::inode::{Inode, BLOCK_LEN};
+use crate::{le16, le32, xattr, BlockSource, Error, FileType, Filesystem};
+
+pub(crate) const EXTENT_MAGIC: u16 = 0xF30A;
+pub(crate) const EXTENT_LEN: usize = 12;
+const MAX_DEPTH: u16 = 5;
+/// An extent longer than this is unwritten, and this much longer than its
+/// length.
+pub(crate) const INIT_MAX_LEN: u32 = 32768;
+/// Logical blocks are 32-bit.
+const LOGICAL_LIMIT: u64 = 1 << 32;
+/// `i_block` words of a block map: twelve direct blocks, then the single,
+/// double and triple indirect ones.
+const DIRECT_BLOCKS: usize = 12;
+
+/// Where a run of a file's logical blocks lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    /// The filesystem block of the first logical block, or `None` for a hole
+    /// or an unwritten extent, which read as zeros.
+    pub physical: Option<u64>,
+    /// Blocks in the run, at least 1. A mapped run continues on disk
+    /// block by block.
+    pub len: u64,
+}
+
+/// What one extent tree node says about the logical block sought.
+enum Step {
+    Found(Mapping),
+    /// Nothing maps it; `next` is the first logical block mapped after it,
+    /// as far as this node knows.
+    Hole {
+        next: u64,
+    },
+    /// Descend to the node at `block`, which must have `depth` and cover the
+    /// logical blocks `range`.
+    Child {
+        block: u64,
+        depth: u16,
+        range: (u64, u64),
+    },
+}
+
+impl<S: BlockSource> Filesystem<S> {
+    /// The mapping of logical block `block` of a regular file, directory or
+    /// slow symlink: where it lives on disk and how many blocks after it
+    /// continue the same way, so a caller reads a run with one request. A
+    /// hole or an unwritten extent maps to `physical: None`, with `len` up to
+    /// the next mapped block, capped at the end of the file. A block past the
+    /// end maps as a hole of one block unless an extent covers it.
+    ///
+    /// Costs one source read per extent tree level or indirect block.
+    pub fn map(&self, inode: &Inode, block: u64) -> Result<Mapping, Error> {
+        if !self.has_blocks(inode) {
+            return Err(Error::Corrupt("inode without a block map"));
+        }
+        let end = inode.size.div_ceil(self.sb.block_size as u64);
+        if inode.has_extents() {
+            self.map_extents(inode, block, end)
+        } else {
+            self.map_indirect(inode, block, end)
+        }
+    }
+
+    /// Reads `buf.len()` bytes of `inode` from byte `offset`, or fewer at the
+    /// end of the file. Holes read as zeros. For host tests and small reads:
+    /// the kernel maps runs itself and reads them through its page cache.
+    pub fn read(&self, inode: &Inode, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        if inode.is_inline() {
+            return self.read_inline(inode, offset, buf);
+        }
+        if offset >= inode.size {
+            return Ok(0);
+        }
+        let want = buf
+            .len()
+            .min((inode.size - offset).min(usize::MAX as u64) as usize);
+        let bs = self.sb.block_size as u64;
+        let mut done = 0;
+        while done < want {
+            let position = offset + done as u64;
+            let block = position / bs;
+            let within = (position % bs) as usize;
+            let mapping = self.map(inode, block)?;
+            let run = (mapping.len.min(LOGICAL_LIMIT) * bs - within as u64)
+                .min((want - done) as u64) as usize;
+            let out = &mut buf[done..done + run];
+            match mapping.physical {
+                None => out.fill(0),
+                Some(physical) => {
+                    // The run spans whole blocks of the mapping, the first
+                    // from `within`.
+                    let (mut copied, mut start, mut block) = (0, within, physical);
+                    while copied < run {
+                        let bytes = self.read_block(block)?;
+                        let n = (bytes.len() - start).min(run - copied);
+                        out[copied..copied + n].copy_from_slice(&bytes[start..start + n]);
+                        copied += n;
+                        start = 0;
+                        block += 1;
+                    }
+                }
+            }
+            done += run;
+        }
+        Ok(want)
+    }
+
+    /// Reads bytes of a file whose data lives in the inode (`inline_data`):
+    /// the 60 bytes of `i_block`, continued by the `system.data` attribute.
+    pub fn read_inline(&self, inode: &Inode, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        if !inode.is_inline() {
+            return Err(Error::Corrupt("inode without inline data"));
+        }
+        let tail = xattr::inline_tail(inode)?;
+        if inode.size > (BLOCK_LEN + tail.len()) as u64 {
+            return Err(Error::Corrupt("inline data size"));
+        }
+        let size = inode.size as usize;
+        let Ok(offset) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        let mut done = 0;
+        let mut position = offset;
+        while position < size && done < buf.len() {
+            let (source, at) = if position < BLOCK_LEN {
+                (&inode.block[..], position)
+            } else {
+                (tail, position - BLOCK_LEN)
+            };
+            let source_end = if position < BLOCK_LEN {
+                BLOCK_LEN.min(size)
+            } else {
+                size - BLOCK_LEN
+            };
+            let n = (source_end - at).min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&source[at..at + n]);
+            done += n;
+            position += n;
+        }
+        Ok(done)
+    }
+
+    /// A symlink's target: from `i_block` for a fast symlink, from inline
+    /// data, or from the first block of a slow one.
+    pub fn read_link(&self, inode: &Inode) -> Result<Vec<u8>, Error> {
+        if inode.file_type() != FileType::Symlink {
+            return Err(Error::Corrupt("not a symlink"));
+        }
+        let size = inode.size;
+        if size == 0 || size >= self.sb.block_size as u64 {
+            return Err(Error::Corrupt("symlink size"));
+        }
+        let mut target = alloc::vec![0; size as usize];
+        if self.is_fast_symlink(inode) {
+            if size >= BLOCK_LEN as u64 {
+                return Err(Error::Corrupt("symlink size"));
+            }
+            target.copy_from_slice(&inode.block[..size as usize]);
+        } else {
+            self.read(inode, 0, &mut target)?;
+        }
+        Ok(target)
+    }
+
+    /// A symlink whose target fills `i_block`: no blocks besides an
+    /// extended attribute block.
+    fn is_fast_symlink(&self, inode: &Inode) -> bool {
+        let xattr_sectors = if inode.file_acl != 0 {
+            self.sb.block_size as u64 / 512
+        } else {
+            0
+        };
+        inode.file_type() == FileType::Symlink
+            && !inode.is_inline()
+            && inode.blocks == xattr_sectors
+    }
+
+    /// Whether `inode`'s data lives in blocks it maps.
+    fn has_blocks(&self, inode: &Inode) -> bool {
+        matches!(
+            inode.file_type(),
+            FileType::Regular | FileType::Directory | FileType::Symlink
+        ) && !inode.is_inline()
+            && !self.is_fast_symlink(inode)
+    }
+
+    /// A data block number: inside the filesystem and past its first
+    /// superblock.
+    fn data_block(&self, block: u64, len: u64) -> Result<u64, Error> {
+        if block <= self.sb.first_data_block as u64
+            || block.saturating_add(len) > self.sb.blocks_count
+        {
+            return Err(Error::Corrupt("block location"));
+        }
+        Ok(block)
+    }
+
+    fn map_extents(&self, inode: &Inode, block: u64, end: u64) -> Result<Mapping, Error> {
+        if block >= LOGICAL_LIMIT {
+            return Ok(hole(block, u64::MAX, end));
+        }
+        let mut step = self.extent_node(inode, &inode.block, None, (0, LOGICAL_LIMIT), block)?;
+        // Each child is one level shallower, so this descends at most
+        // MAX_DEPTH times.
+        loop {
+            match step {
+                Step::Found(mapping) => return Ok(mapping),
+                Step::Hole { next } => return Ok(hole(block, next, end)),
+                Step::Child {
+                    block: child,
+                    depth,
+                    range,
+                } => {
+                    let node = self.read_block(child)?;
+                    step = self.extent_node(inode, &node, Some(depth), range, block)?;
+                }
+            }
+        }
+    }
+
+    /// Checks extent tree node `node` (the root in `i_block` when `depth` is
+    /// `None`) and finds `block` in it. Every entry must lie inside `range`,
+    /// in order, so a node reached through two parents fails under one.
+    fn extent_node(
+        &self,
+        inode: &Inode,
+        node: &[u8],
+        depth: Option<u16>,
+        range: (u64, u64),
+        block: u64,
+    ) -> Result<Step, Error> {
+        let (low, high) = range;
+        if le16(node, 0) != EXTENT_MAGIC {
+            return Err(Error::Corrupt("extent header"));
+        }
+        let entries = le16(node, 2) as usize;
+        let max = le16(node, 4) as usize;
+        let node_depth = le16(node, 6);
+        if max > (node.len() - EXTENT_LEN) / EXTENT_LEN || entries > max {
+            return Err(Error::Corrupt("extent header"));
+        }
+        match depth {
+            None if node_depth > MAX_DEPTH => return Err(Error::Corrupt("extent depth")),
+            Some(depth) if node_depth != depth => return Err(Error::Corrupt("extent depth")),
+            _ => {}
+        }
+        if (depth.is_some() || node_depth > 0) && entries == 0 {
+            return Err(Error::Corrupt("empty extent node"));
+        }
+        if depth.is_some() && self.sb.csum_seed.is_some() {
+            let tail = EXTENT_LEN * (max + 1);
+            if crc32c(inode.csum_seed, &node[..tail]) != le32(node, tail) {
+                return Err(Error::Checksum("extent block"));
+            }
+        }
+        let entry = |i: usize| &node[EXTENT_LEN * (i + 1)..EXTENT_LEN * (i + 2)];
+
+        if node_depth > 0 {
+            let mut chosen = None;
+            let mut previous = None;
+            for i in 0..entries {
+                let start = le32(entry(i), 0) as u64;
+                if start < low
+                    || start >= high
+                    || previous.is_some_and(|previous| start <= previous)
+                {
+                    return Err(Error::Corrupt("extent index order"));
+                }
+                previous = Some(start);
+                if start <= block {
+                    chosen = Some(i);
+                }
+            }
+            let Some(i) = chosen else {
+                return Ok(Step::Hole {
+                    next: le32(entry(0), 0) as u64,
+                });
+            };
+            let e = entry(i);
+            let child = le32(e, 4) as u64 | (le16(e, 8) as u64) << 32;
+            let child_high = if i + 1 < entries {
+                le32(entry(i + 1), 0) as u64
+            } else {
+                high
+            };
+            return Ok(Step::Child {
+                block: self.data_block(child, 1)?,
+                depth: node_depth - 1,
+                range: (le32(e, 0) as u64, child_high),
+            });
+        }
+
+        let mut found = None;
+        let mut next = high;
+        let mut previous_end = low;
+        for i in 0..entries {
+            let e = entry(i);
+            let start = le32(e, 0) as u64;
+            let raw_len = le16(e, 4) as u32;
+            let (len, unwritten) = if raw_len > INIT_MAX_LEN {
+                ((raw_len - INIT_MAX_LEN) as u64, true)
+            } else {
+                (raw_len as u64, false)
+            };
+            if len == 0 || start < previous_end || start + len > high {
+                return Err(Error::Corrupt("extent order"));
+            }
+            previous_end = start + len;
+            let physical = self.data_block((le16(e, 6) as u64) << 32 | le32(e, 8) as u64, len)?;
+            if found.is_none() && next == high {
+                if (start..start + len).contains(&block) {
+                    found = Some(Mapping {
+                        physical: (!unwritten).then_some(physical + (block - start)),
+                        len: start + len - block,
+                    });
+                } else if start > block {
+                    next = start;
+                }
+            }
+        }
+        Ok(match found {
+            Some(mapping) => Step::Found(mapping),
+            None => Step::Hole { next },
+        })
+    }
+
+    fn map_indirect(&self, inode: &Inode, block: u64, end: u64) -> Result<Mapping, Error> {
+        if block < DIRECT_BLOCKS as u64 {
+            return self.indirect_run(
+                &inode.block[..4 * DIRECT_BLOCKS],
+                block as usize,
+                block,
+                end,
+            );
+        }
+        let per_block = self.sb.block_size as u64 / 4;
+        // Find the tree that holds the block: single, double or triple
+        // indirect, covering `span` blocks from `first`.
+        let mut first = DIRECT_BLOCKS as u64;
+        let mut span = per_block;
+        let mut level = 0;
+        while block - first >= span {
+            first += span;
+            span *= per_block;
+            level += 1;
+            if level == 3 {
+                return Ok(hole(block, u64::MAX, end));
+            }
+        }
+        let mut pointer = le32(&inode.block, 4 * (DIRECT_BLOCKS + level)) as u64;
+        let mut within = block - first;
+        if pointer == 0 {
+            return Ok(hole(block, block + (span - within), end));
+        }
+        // Descend: each level splits `span` among the block's pointers. A
+        // hole spans the zero pointers that follow at the level it starts.
+        loop {
+            let node = self.read_block(self.data_block(pointer, 1)?)?;
+            span /= per_block;
+            let index = (within / span) as usize;
+            within %= span;
+            if span == 1 {
+                return self.indirect_run(&node, index, block, end);
+            }
+            pointer = le32(&node, 4 * index) as u64;
+            if pointer == 0 {
+                let zeros = (index..per_block as usize)
+                    .take_while(|&i| le32(&node, 4 * i) == 0)
+                    .count() as u64;
+                return Ok(hole(block, block + (zeros * span - within), end));
+            }
+        }
+    }
+
+    /// The run starting at entry `index` of the block pointers `words`.
+    fn indirect_run(
+        &self,
+        words: &[u8],
+        index: usize,
+        block: u64,
+        end: u64,
+    ) -> Result<Mapping, Error> {
+        let pointer = |i: usize| le32(words, 4 * i) as u64;
+        let count = words.len() / 4;
+        let first = pointer(index);
+        if first == 0 {
+            let zeros = (index..count).take_while(|&i| pointer(i) == 0).count() as u64;
+            return Ok(hole(block, block + zeros, end));
+        }
+        let mut len = 1;
+        while index + (len as usize) < count && pointer(index + len as usize) == first + len {
+            len += 1;
+        }
+        Ok(Mapping {
+            physical: Some(self.data_block(first, len)?),
+            len,
+        })
+    }
+}
+
+/// A hole at `block` up to `next`, capped at the file's `end`, and at least
+/// one block long.
+fn hole(block: u64, next: u64, end: u64) -> Mapping {
+    let stop = next.min(end);
+    Mapping {
+        physical: None,
+        len: if stop > block { stop - block } else { 1 },
+    }
+}
