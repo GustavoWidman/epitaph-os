@@ -55,16 +55,18 @@ const INCOMPAT_REFUSED: [(u32, &str); 6] = [
 
 /// Ro_compat features a writable open accepts: sparse_super, large_file,
 /// btree_dir, huge_file, gdt_csum, dir_nlink, extra_isize, quota,
-/// metadata_csum, project, verity and orphan_present.
+/// metadata_csum, project and orphan_present.
 const RO_COMPAT_KNOWN: u32 =
-    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x100 | 0x400 | 0x2000 | 0x8000 | 0x10000;
+    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x100 | 0x400 | 0x2000 | 0x10000;
 
-/// Ro_compat features a writable open refuses by name.
-const RO_COMPAT_REFUSED: [(u32, &str); 4] = [
+/// Ro_compat features a writable open refuses by name. A `verity` file
+/// keeps its Merkle tree past its end, which no write here may touch.
+const RO_COMPAT_REFUSED: [(u32, &str); 5] = [
     (0x80, "snapshot_bitmap"),
     (0x800, "replica"),
     (0x1000, "read-only"),
     (0x4000, "shared_blocks"),
+    (0x8000, "verity"),
 ];
 
 /// How group descriptors are checksummed.
