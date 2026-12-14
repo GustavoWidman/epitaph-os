@@ -1,14 +1,16 @@
-#![cfg_attr(not(test), no_std)]
-#![cfg_attr(not(test), no_main)]
+// Built for a hosted target, as `cargo check --workspace` does, the binary is
+// an empty program: host-only features such as `cpio/std` link `std` into the
+// dependency graph, and its panic handler would collide with the kernel's.
+#![cfg_attr(target_os = "none", no_std, no_main)]
 
-#[cfg(not(test))]
-use core::panic::PanicInfo;
-
-#[cfg(not(test))]
+#[cfg(target_os = "none")]
 use kernel as _;
 
-#[cfg(not(test))]
+#[cfg(target_os = "none")]
 #[panic_handler]
-fn panic(info: &PanicInfo<'_>) -> ! {
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     kernel::panic(info)
 }
+
+#[cfg(not(any(target_os = "none", test)))]
+fn main() {}
