@@ -4,8 +4,9 @@ use core::{
 };
 
 use crate::{
-    arch::{Context, CurrentArch},
+    arch::{Context, CurrentArch, TrapFrame},
     mm::stack::KernelStack,
+    process::Thread,
     sync::IrqSpinLock,
 };
 
@@ -39,9 +40,9 @@ pub enum State {
     Dead,
 }
 
-/// One kernel thread. Later parts of a process (address space, files,
-/// signals, personality) become fields here, each an `Arc` that `clone`
-/// shares or copies.
+/// One schedulable thread: a kernel thread, or the kernel side of a user
+/// thread. The top of every kernel stack is kept for the `TrapFrame` an
+/// entry from user space saves there.
 pub struct Task {
     id: TaskId,
     name: &'static str,
@@ -51,6 +52,7 @@ pub struct Task {
     saved_sp: UnsafeCell<usize>,
     kernel_stack_top: usize,
     kernel_stack: IrqSpinLock<Option<KernelStack>>,
+    user: Option<Thread>,
 }
 
 // SAFETY: `saved_sp` is written only by the home CPU while it switches away
@@ -64,9 +66,11 @@ impl Task {
         stack: KernelStack,
         entry: extern "C" fn(usize) -> !,
         arg: usize,
+        user: Option<Thread>,
     ) -> Self {
         let top = stack.top();
-        let saved_sp = unsafe { CurrentArch::initial_frame(top, entry, arg) };
+        let below_frame = (top - size_of::<TrapFrame>()) & !15;
+        let saved_sp = unsafe { CurrentArch::initial_frame(below_frame, entry, arg) };
         Self {
             id: TaskId::allocate(),
             name,
@@ -75,6 +79,7 @@ impl Task {
             saved_sp: UnsafeCell::new(saved_sp),
             kernel_stack_top: top,
             kernel_stack: IrqSpinLock::new(Some(stack)),
+            user,
         }
     }
 
@@ -88,6 +93,7 @@ impl Task {
             saved_sp: UnsafeCell::new(0),
             kernel_stack_top: 0,
             kernel_stack: IrqSpinLock::new(None),
+            user: None,
         }
     }
 
@@ -119,6 +125,16 @@ impl Task {
 
     pub fn kernel_stack_top(&self) -> usize {
         self.kernel_stack_top
+    }
+
+    /// The user side of the task; `None` for a kernel thread.
+    pub fn user(&self) -> Option<&Thread> {
+        self.user.as_ref()
+    }
+
+    /// Where an entry from user space saves the user registers.
+    pub fn trap_frame(&self) -> *mut TrapFrame {
+        (self.kernel_stack_top - size_of::<TrapFrame>()) as *mut TrapFrame
     }
 
     pub(super) fn saved_sp(&self) -> *mut usize {

@@ -20,9 +20,10 @@ pub use task::{State, Task, TaskId};
 pub use wait::WaitQueue;
 
 use crate::{
-    arch::{Arch, Context, Cpu, CurrentArch, Platform},
+    arch::{Arch, Context, Cpu, CurrentArch, Platform, User},
     mm::{paging::MapError, stack::KernelStack},
     percpu::{self, PerCpu},
+    process::Thread,
     time::{self, Instant},
 };
 
@@ -89,6 +90,24 @@ pub fn spawn(
     name: &'static str,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
+    spawn_task(name, None, body)
+}
+
+/// Starts a task with a user side. `body` runs in the kernel on the new
+/// task and is expected to enter user mode.
+pub fn spawn_user(
+    name: &'static str,
+    thread: Thread,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<Arc<Task>, MapError> {
+    spawn_task(name, Some(thread), body)
+}
+
+fn spawn_task(
+    name: &'static str,
+    thread: Option<Thread>,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<Arc<Task>, MapError> {
     let stack = KernelStack::new(KERNEL_STACK_PAGES)?;
     let body: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(body));
     let task = Arc::new(Task::new(
@@ -97,6 +116,7 @@ pub fn spawn(
         stack,
         kernel_thread_entry,
         Box::into_raw(body) as usize,
+        thread,
     ));
     wake(&task);
     Ok(task)
@@ -249,6 +269,8 @@ fn schedule() {
     CurrentArch::set_kernel_stack(&cpu.arch, next.kernel_stack_top());
     CurrentArch::arm_timer(sched.next_deadline());
 
+    switch_user_state(&prev, &next);
+
     let save = prev.saved_sp();
     let next = Arc::into_raw(next);
     cpu.current.store(next.cast_mut(), Ordering::Relaxed);
@@ -259,6 +281,23 @@ fn schedule() {
 
     finish_switch();
     CurrentArch::cpu().restore_interrupts(interrupts);
+}
+
+/// Parks the user registers of `prev` and loads those of `next`, and
+/// makes the CPU translate `next`'s user addresses. The kernel never
+/// touches FPU, SIMD or TLS registers, so they can change before the
+/// stack does.
+fn switch_user_state(prev: &Task, next: &Task) {
+    if let Some(thread) = prev.user() {
+        unsafe { CurrentArch::save_user_context(thread.context()) };
+    }
+    match next.user() {
+        Some(thread) => {
+            unsafe { CurrentArch::restore_user_context(thread.context()) };
+            thread.activate_address_space();
+        }
+        None => crate::mm::user::deactivate(),
+    }
 }
 
 /// Runs on the new task's stack right after a switch, with interrupts

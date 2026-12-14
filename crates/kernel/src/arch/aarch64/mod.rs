@@ -11,6 +11,9 @@ mod paging;
 mod platform;
 mod serial;
 mod timer;
+mod user;
+
+pub use user::{TrapFrame, UserContext};
 
 pub struct Aarch64;
 

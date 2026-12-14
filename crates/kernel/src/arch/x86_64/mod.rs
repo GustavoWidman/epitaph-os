@@ -13,8 +13,10 @@ mod idt;
 mod paging;
 mod platform;
 mod serial;
+mod user;
 
 pub use gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
+pub use user::{TrapFrame, UserContext};
 
 pub struct X86_64;
 

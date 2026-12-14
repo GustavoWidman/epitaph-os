@@ -1,0 +1,135 @@
+//! System call dispatch. The process personality decodes the raw call
+//! into a canonical `Sysno` and arguments; each call has one handler, on
+//! canonical types, in the module for its area.
+
+mod fs;
+mod mm;
+mod poll;
+mod process;
+mod signal;
+mod system;
+mod time;
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use abi::{syscall_return, Errno, Personality, Syscall, Sysno};
+use vfs::Caller;
+
+use crate::{
+    arch::{TrapFrame, UserFrame},
+    kprintln,
+    process::current,
+};
+
+pub(crate) type Result<T = u64> = core::result::Result<T, Errno>;
+
+/// The longest string `execve` takes, `MAX_ARG_STRLEN`.
+const ARG_MAX: usize = 32 * 4096;
+
+pub(crate) fn dispatch(frame: &mut TrapFrame) {
+    let personality = current().process().personality();
+    let result = personality
+        .decode_syscall(frame.syscall_number(), frame.syscall_args())
+        .and_then(|call| handle(personality, frame, call));
+    frame.set_return(syscall_return(result));
+}
+
+fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Result {
+    let [a0, a1, a2, a3, a4, a5] = call.args;
+    let fd = |raw: u64| raw as i32;
+    match call.sysno {
+        Sysno::read => fs::read(fd(a0), a1, a2),
+        Sysno::write => fs::write(fd(a0), a1, a2),
+        Sysno::readv => fs::readv(fd(a0), a1, a2),
+        Sysno::writev => fs::writev(fd(a0), a1, a2),
+        Sysno::pread64 => fs::pread64(fd(a0), a1, a2, a3 as i64),
+        Sysno::pwrite64 => fs::pwrite64(fd(a0), a1, a2, a3 as i64),
+        Sysno::openat => fs::openat(personality, fd(a0), a1, a2 as u32, a3 as u32),
+        Sysno::close => fs::close(fd(a0)),
+        Sysno::lseek => fs::lseek(fd(a0), a1 as i64, a2 as u32),
+        Sysno::newfstatat => fs::newfstatat(personality, fd(a0), a1, a2, a3 as u32),
+        Sysno::fstat => fs::fstat(personality, fd(a0), a1),
+        Sysno::statx => fs::statx(fd(a0), a1, a2 as u32, a4),
+        Sysno::getdents64 => fs::getdents64(fd(a0), a1, a2),
+        Sysno::readlinkat => fs::readlinkat(fd(a0), a1, a2, a3 as i64),
+        Sysno::getcwd => fs::getcwd(a0, a1),
+        Sysno::chdir => fs::chdir(a0),
+        Sysno::fchdir => fs::fchdir(fd(a0)),
+        Sysno::faccessat => fs::faccessat(fd(a0), a1, a2 as u32, 0),
+        Sysno::faccessat2 => fs::faccessat(fd(a0), a1, a2 as u32, a3 as u32),
+        Sysno::fcntl => fs::fcntl(personality, fd(a0), a1 as u32, a2),
+        Sysno::dup => fs::dup(fd(a0)),
+        Sysno::dup2 => fs::dup2(fd(a0), fd(a1)),
+        Sysno::dup3 => fs::dup3(personality, fd(a0), fd(a1), a2 as u32),
+        Sysno::ioctl => fs::ioctl(fd(a0), a1 as u32, a2),
+        Sysno::mkdirat => fs::mkdirat(fd(a0), a1, a2 as u32),
+        Sysno::unlinkat => fs::unlinkat(fd(a0), a1, a2 as u32),
+        Sysno::umask => fs::umask(a0 as u32),
+        Sysno::brk => mm::brk(a0),
+        Sysno::mmap => mm::mmap(a0, a1, a2 as u32, a3 as u32, fd(a4), a5),
+        Sysno::munmap => mm::munmap(a0, a1),
+        Sysno::mprotect => mm::mprotect(a0, a1, a2 as u32),
+        Sysno::madvise => mm::madvise(),
+        Sysno::uname => system::uname(personality, a0),
+        Sysno::sysinfo => system::sysinfo(a0),
+        Sysno::getrandom => system::getrandom(a0, a1, a2 as u32),
+        Sysno::getpid => process::getpid(),
+        Sysno::getppid => process::getppid(),
+        Sysno::gettid => process::gettid(),
+        Sysno::getuid => process::getuid(),
+        Sysno::geteuid => process::geteuid(),
+        Sysno::getgid => process::getgid(),
+        Sysno::getegid => process::getegid(),
+        Sysno::getgroups => process::getgroups(a0 as i32, a1),
+        Sysno::set_tid_address => process::set_tid_address(a0),
+        Sysno::set_robust_list => process::set_robust_list(a0, a1),
+        Sysno::arch_prctl => process::arch_prctl(a0 as u32, a1),
+        Sysno::exit | Sysno::exit_group => process::exit(a0 as i32),
+        Sysno::execve => process::execve(frame, a0, a1, a2),
+        Sysno::setpgid => process::setpgid(a0 as i32, a1 as i32),
+        Sysno::getpgid => process::getpgid(a0 as i32),
+        Sysno::getsid => process::getsid(a0 as i32),
+        Sysno::setsid => process::setsid(),
+        Sysno::prlimit64 => process::prlimit64(a0 as i32, a1 as u32, a2, a3),
+        Sysno::getrlimit => process::prlimit64(0, a0 as u32, 0, a1),
+        Sysno::sched_yield => process::sched_yield(),
+        Sysno::rt_sigaction => signal::rt_sigaction(a0 as u32, a1, a2, a3),
+        Sysno::rt_sigprocmask => signal::rt_sigprocmask(a0 as u32, a1, a2, a3),
+        Sysno::sigaltstack => signal::sigaltstack(personality, a0, a1),
+        Sysno::clock_gettime => time::clock_gettime(a0 as i32, a1),
+        Sysno::gettimeofday => time::gettimeofday(a0, a1),
+        Sysno::nanosleep => time::nanosleep(a0),
+        Sysno::clock_nanosleep => time::clock_nanosleep(a0 as i32, a1 as u32, a2),
+        Sysno::poll => poll::poll(a0, a1, a2 as i32),
+        Sysno::ppoll => poll::ppoll(a0, a1, a2),
+        sysno => unimplemented(sysno),
+    }
+}
+
+/// Fails with `ENOSYS` and names the call on the console the first time.
+fn unimplemented(sysno: Sysno) -> Result {
+    static REPORTED: [AtomicU64; Sysno::COUNT.div_ceil(64)] =
+        [const { AtomicU64::new(0) }; Sysno::COUNT.div_ceil(64)];
+    let (word, bit) = (sysno as usize / 64, 1u64 << (sysno as usize % 64));
+    if REPORTED[word].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        kprintln!("Epitaph syscall unimplemented {}", sysno.name());
+    }
+    Err(Errno::ENOSYS)
+}
+
+/// Runs `f` with the calling thread's filesystem context, descriptor table
+/// and credentials.
+fn with_caller<R>(f: impl FnOnce(&Caller) -> R) -> R {
+    let current = current();
+    let thread = current.thread();
+    let (fs, files, cred) = (thread.fs(), thread.files(), thread.process().cred());
+    f(&Caller {
+        fs: &fs,
+        files: &files,
+        cred: &cred,
+    })
+}
+
+fn read_path(address: u64) -> Result<alloc::vec::Vec<u8>> {
+    crate::uaccess::read_c_string(address, vfs::PATH_MAX)
+}

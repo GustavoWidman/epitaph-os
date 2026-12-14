@@ -4,6 +4,7 @@ pub mod exception;
 pub mod paging;
 pub mod platform;
 pub mod serial;
+pub mod user;
 
 pub trait HasCpu {
     type Cpu: cpu::Cpu;
@@ -24,7 +25,13 @@ pub trait HasExceptions {
 }
 
 pub trait Arch:
-    HasCpu + HasSerial + HasExceptions + paging::Paging + context::Context + platform::Platform
+    HasCpu
+    + HasSerial
+    + HasExceptions
+    + paging::Paging
+    + context::Context
+    + platform::Platform
+    + user::User
 {
     fn cpu() -> Self::Cpu {
         <Self as HasCpu>::cpu()

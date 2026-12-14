@@ -1,0 +1,62 @@
+use alloc::{sync::Arc, vec, vec::Vec};
+
+use abi::{OpenFlags, AT_FDCWD};
+use vfs::{Caller, Cred, FdTable, FsContext};
+
+use super::{exit, ExitStatus, Group, Process, SignalHandlers, Thread};
+use crate::{
+    arch::{CurrentArch, User},
+    dev, exec, fs, kprintln, sched,
+};
+
+const INIT_PATH: &[u8] = b"/init";
+const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
+
+/// Mounts the root filesystem and starts `/init` as pid 1 on a new task,
+/// with descriptors 0, 1 and 2 open on the console, which is the
+/// controlling terminal of its session.
+pub fn start_init() {
+    let vfs = fs::init();
+    let group = Group { pgid: 1, sid: 1 };
+    let process = Process::new(None, group, Cred::root(), exec::HOST_PERSONALITY);
+    debug_assert_eq!(process.pid(), 1);
+    let files = Arc::new(FdTable::new(vfs::DEFAULT_NOFILE));
+    let fs_context = Arc::new(FsContext::new(vfs.root()));
+    let cred = process.cred();
+    let caller = Caller {
+        fs: &fs_context,
+        files: &files,
+        cred: &cred,
+    };
+    for _ in 0..3 {
+        if let Err(err) = vfs.openat(&caller, AT_FDCWD, b"/dev/console", OpenFlags::O_RDWR, 0) {
+            kprintln!("Epitaph init failed: cannot open /dev/console: {err:?}");
+            return;
+        }
+    }
+    dev::console::set_session(group);
+    let thread = Thread::new(
+        process.pid(),
+        process,
+        files,
+        fs_context,
+        SignalHandlers::new(),
+    );
+    if let Err(err) = sched::spawn_user("init", thread, run_init) {
+        kprintln!("Epitaph init failed: no kernel stack: {err:?}");
+    }
+}
+
+fn run_init() {
+    // The task's own reference would never drop: entering user mode does
+    // not return.
+    let frame = unsafe { &mut *sched::current().trap_frame() };
+    let argv: Vec<Vec<u8>> = vec![INIT_PATH.to_vec()];
+    let envp: Vec<Vec<u8>> = INIT_ENV.iter().map(|var| var.to_vec()).collect();
+    if let Err(err) = super::execve(INIT_PATH, argv, envp, frame) {
+        kprintln!("Epitaph init failed: cannot run /init: {err:?}");
+        exit(ExitStatus::Exited(127));
+    }
+    crate::trap::return_to_user(frame);
+    unsafe { CurrentArch::enter_user(frame) }
+}

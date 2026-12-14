@@ -196,9 +196,7 @@ pub(super) fn stop_timer() {
     write(TIMER_INITIAL_COUNT, 0);
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn x86_64_irq_entry(vector: u64) {
-    let vector = vector as u8;
+pub(super) fn handle_irq(vector: u8) {
     if vector == SPURIOUS_VECTOR || PIC_VECTORS.contains(&vector) {
         return;
     }

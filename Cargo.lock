@@ -289,6 +289,9 @@ dependencies = [
  "abi",
  "cpio",
  "epitaph-boot",
+ "spin",
+ "tty",
+ "vfs",
 ]
 
 [[package]]

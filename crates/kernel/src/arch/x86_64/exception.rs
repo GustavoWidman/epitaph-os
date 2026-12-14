@@ -1,29 +1,41 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_exception.asm"));
-#[cfg(not(test))]
-core::arch::global_asm!(include_str!("../../asm/x86_64_interrupt.asm"));
 #[cfg(all(not(test), feature = "probe"))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_gdbstub_exception_test.asm"));
+
+use abi::Signal;
 
 use crate::arch::{contract::exception as contract, Arch};
 use crate::exception::{
     write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
 };
+use crate::mm::user::Access;
 
 use super::{
-    gdt,
+    apic, gdt,
     idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell},
+    user::TrapFrame,
 };
 
+const DIVIDE_ERROR_VECTOR: u8 = 0;
+const DEBUG_VECTOR: u8 = 1;
 const NMI_VECTOR: u8 = 2;
 const BREAKPOINT_VECTOR: u8 = 3;
 const INVALID_OPCODE_VECTOR: u8 = 6;
 const DOUBLE_FAULT_VECTOR: u8 = 8;
 const GENERAL_PROTECTION_VECTOR: u8 = 13;
 const PAGE_FAULT_VECTOR: u8 = 14;
-const FIRST_IRQ_VECTOR: usize = 32;
-const IRQ_STUB_SIZE: usize = 16;
+const X87_FLOATING_POINT_VECTOR: u8 = 16;
+const ALIGNMENT_CHECK_VECTOR: u8 = 17;
+const SIMD_FLOATING_POINT_VECTOR: u8 = 19;
+const FIRST_IRQ_VECTOR: u8 = 32;
+const TRAP_STUB_SIZE: usize = 16;
 const INTERRUPT_GATE_ATTRIBUTES: u8 = 0x8e;
+/// A gate user code may reach with `int3`.
+const USER_INTERRUPT_GATE_ATTRIBUTES: u8 = 0xee;
+
+const PAGE_FAULT_WRITE: u64 = 1 << 1;
+const PAGE_FAULT_INSTRUCTION: u64 = 1 << 4;
 
 pub struct Exceptions;
 
@@ -45,12 +57,8 @@ impl RawExceptionMetadata for X86ExceptionMetadata {
 
 unsafe extern "C" {
     fn exception_stub_nmi();
-    fn exception_stub_breakpoint();
-    fn exception_stub_invalid_opcode();
     fn exception_stub_double_fault();
-    fn exception_stub_general_protection();
-    fn exception_stub_page_fault();
-    fn x86_64_irq_stubs();
+    fn x86_64_trap_stubs();
     #[cfg(feature = "probe")]
     fn gdbstub_exception_test_loop() -> !;
 }
@@ -74,24 +82,25 @@ impl contract::Exceptions for Exceptions {
     fn install(self) {
         gdt::load_early();
         let idt = unsafe { &mut *IDT.0.get() };
-        let stubs: [(u8, unsafe extern "C" fn()); 6] = [
-            (NMI_VECTOR, exception_stub_nmi),
-            (BREAKPOINT_VECTOR, exception_stub_breakpoint),
-            (INVALID_OPCODE_VECTOR, exception_stub_invalid_opcode),
-            (DOUBLE_FAULT_VECTOR, exception_stub_double_fault),
-            (GENERAL_PROTECTION_VECTOR, exception_stub_general_protection),
-            (PAGE_FAULT_VECTOR, exception_stub_page_fault),
-        ];
-        for (vector, stub) in stubs {
-            idt[usize::from(vector)] = IdtEntry::new(
-                stub as *const () as usize,
+        for (vector, entry) in idt.iter_mut().enumerate() {
+            let attributes = if vector == usize::from(BREAKPOINT_VECTOR) {
+                USER_INTERRUPT_GATE_ATTRIBUTES
+            } else {
+                INTERRUPT_GATE_ATTRIBUTES
+            };
+            *entry = IdtEntry::new(
+                x86_64_trap_stubs as *const () as usize + vector * TRAP_STUB_SIZE,
                 gdt::KERNEL_CODE_SELECTOR,
-                INTERRUPT_GATE_ATTRIBUTES,
+                attributes,
             );
         }
-        for (index, entry) in idt[FIRST_IRQ_VECTOR..].iter_mut().enumerate() {
-            *entry = IdtEntry::new(
-                x86_64_irq_stubs as *const () as usize + index * IRQ_STUB_SIZE,
+        let own_stack: [(u8, unsafe extern "C" fn()); 2] = [
+            (NMI_VECTOR, exception_stub_nmi),
+            (DOUBLE_FAULT_VECTOR, exception_stub_double_fault),
+        ];
+        for (vector, stub) in own_stack {
+            idt[usize::from(vector)] = IdtEntry::new(
+                stub as *const () as usize,
                 gdt::KERNEL_CODE_SELECTOR,
                 INTERRUPT_GATE_ATTRIBUTES,
             );
@@ -122,6 +131,62 @@ pub(super) fn use_interrupt_stacks() {
 #[cfg(feature = "probe")]
 pub(crate) fn run_probe_loop() -> ! {
     unsafe { gdbstub_exception_test_loop() }
+}
+
+/// Every vector but NMI and double fault: interrupts, and exceptions from
+/// user space or the kernel.
+#[unsafe(no_mangle)]
+extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
+    let vector = frame.vector as u8;
+    if vector >= FIRST_IRQ_VECTOR {
+        apic::handle_irq(vector);
+        if frame.is_from_user() {
+            crate::trap::return_to_user(frame);
+        }
+        return;
+    }
+    if !frame.is_from_user() {
+        report_kernel_exception(frame);
+    }
+    match vector {
+        PAGE_FAULT_VECTOR => {
+            let access = if frame.error_code & PAGE_FAULT_INSTRUCTION != 0 {
+                Access::Execute
+            } else if frame.error_code & PAGE_FAULT_WRITE != 0 {
+                Access::Write
+            } else {
+                Access::Read
+            };
+            crate::trap::user_page_fault(frame, read_cr2(), access)
+        }
+        _ => crate::trap::user_exception(frame, user_signal(vector), None),
+    }
+}
+
+fn user_signal(vector: u8) -> Signal {
+    match vector {
+        DIVIDE_ERROR_VECTOR | X87_FLOATING_POINT_VECTOR | SIMD_FLOATING_POINT_VECTOR => {
+            Signal::SIGFPE
+        }
+        DEBUG_VECTOR | BREAKPOINT_VECTOR => Signal::SIGTRAP,
+        INVALID_OPCODE_VECTOR => Signal::SIGILL,
+        ALIGNMENT_CHECK_VECTOR => Signal::SIGBUS,
+        _ => Signal::SIGSEGV,
+    }
+}
+
+fn report_kernel_exception(frame: &TrapFrame) -> ! {
+    let vector = frame.vector as u8;
+    let mut context = ExceptionContext::new(Exceptions.classify(vector));
+    if vector == PAGE_FAULT_VECTOR {
+        context.faulting_address = Some(read_cr2() as usize);
+    }
+    context.instruction_pointer = Some(adjusted_instruction_pointer(vector, frame.rip) as usize);
+    let metadata = X86ExceptionMetadata {
+        vector,
+        error_code: error_code_for_vector(vector, frame.error_code),
+    };
+    SerialExceptionSink::new().handle_with_metadata(&context, &metadata)
 }
 
 #[unsafe(no_mangle)]
