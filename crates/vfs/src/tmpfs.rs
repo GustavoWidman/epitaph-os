@@ -1,0 +1,651 @@
+//! A filesystem that lives in memory: the root filesystem and `/tmp`.
+//!
+//! Regular file data lives in [`Page`]s keyed by page index, so a file is
+//! sparse and the kernel can map its pages. Directory entries carry a cookie
+//! from a counter that only grows, which makes `readdir` resumable while the
+//! directory changes.
+//!
+//! Locking: each node has one lock. Calls that change directory entries
+//! also hold the filesystem's `namespace` lock, under which entries cannot
+//! change, so they lock one node at a time and never two at once.
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use abi::Timespec;
+use spin::Mutex;
+
+use crate::{
+    Clock, Dev, DirEntry, Errno, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, Page,
+    RenameMode, Result, SetAttr, TimeSet, WriteAt, PAGE_SIZE,
+};
+
+/// `MAX_LFS_FILESIZE` on 64-bit Linux.
+const MAX_FILE_SIZE: u64 = i64::MAX as u64;
+/// The size tmpfs reports per directory entry, as Linux's `BOGO_DIRENT_SIZE`.
+const DIRENT_SIZE: u64 = 20;
+const RELATIME_INTERVAL: i64 = 24 * 60 * 60;
+
+pub struct Tmpfs {
+    shared: Arc<Shared>,
+    root: Arc<Node>,
+}
+
+struct Shared {
+    dev: Dev,
+    clock: Arc<dyn Clock>,
+    next_ino: AtomicU64,
+    namespace: Mutex<()>,
+}
+
+impl Tmpfs {
+    /// A filesystem with an empty root directory owned by root.
+    pub fn new(dev: Dev, clock: Arc<dyn Clock>, root_perm: u32) -> Arc<Tmpfs> {
+        let shared = Arc::new(Shared {
+            dev,
+            clock,
+            next_ino: AtomicU64::new(1),
+            namespace: Mutex::new(()),
+        });
+        let root = Node::new(
+            &shared,
+            FileType::Directory,
+            Body::Directory(Directory::default()),
+            root_perm & 0o7777,
+            0,
+            0,
+        );
+        root.state.lock().nlink = 2;
+        Arc::new(Tmpfs { shared, root })
+    }
+}
+
+impl FileSystem for Tmpfs {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.clone()
+    }
+
+    fn dev(&self) -> Dev {
+        self.shared.dev
+    }
+}
+
+struct Node {
+    ino: u64,
+    file_type: FileType,
+    fs: Arc<Shared>,
+    state: Mutex<State>,
+}
+
+struct State {
+    perm: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    atime: Timespec,
+    mtime: Timespec,
+    ctime: Timespec,
+    body: Body,
+}
+
+enum Body {
+    Regular(Data),
+    Directory(Directory),
+    Symlink(Vec<u8>),
+    Device(Dev),
+    /// FIFOs and sockets, whose contents live in the kernel.
+    Special,
+}
+
+#[derive(Default)]
+struct Data {
+    size: u64,
+    pages: BTreeMap<u64, Arc<Page>>,
+}
+
+#[derive(Default)]
+struct Directory {
+    cookies: BTreeMap<Vec<u8>, u64>,
+    entries: BTreeMap<u64, Entry>,
+    next_cookie: u64,
+}
+
+struct Entry {
+    name: Vec<u8>,
+    node: Arc<Node>,
+}
+
+impl Directory {
+    fn get(&self, name: &[u8]) -> Option<&Arc<Node>> {
+        let cookie = self.cookies.get(name)?;
+        Some(&self.entries[cookie].node)
+    }
+
+    /// Adds or replaces entry `name`. A new entry sorts after every cookie
+    /// handed out so far; a replaced one keeps its place.
+    fn insert(&mut self, name: &[u8], node: Arc<Node>) {
+        let cookie = match self.cookies.get(name) {
+            Some(&cookie) => cookie,
+            None => {
+                let cookie = self.next_cookie;
+                self.next_cookie += 1;
+                self.cookies.insert(name.to_vec(), cookie);
+                cookie
+            }
+        };
+        self.entries.insert(
+            cookie,
+            Entry {
+                name: name.to_vec(),
+                node,
+            },
+        );
+    }
+
+    fn remove(&mut self, name: &[u8]) -> Option<Arc<Node>> {
+        let cookie = self.cookies.remove(name)?;
+        self.entries.remove(&cookie).map(|entry| entry.node)
+    }
+}
+
+impl Data {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> usize {
+        if offset >= self.size {
+            return 0;
+        }
+        let len = buf.len().min((self.size - offset) as usize);
+        let mut done = 0;
+        while done < len {
+            let at = offset + done as u64;
+            let in_page = (at % PAGE_SIZE as u64) as usize;
+            let chunk = (PAGE_SIZE - in_page).min(len - done);
+            let out = &mut buf[done..done + chunk];
+            match self.pages.get(&(at / PAGE_SIZE as u64)) {
+                Some(page) => page.read(in_page, out),
+                None => out.fill(0),
+            }
+            done += chunk;
+        }
+        len
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<u64> {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|&end| end <= MAX_FILE_SIZE)
+            .ok_or(Errno::EFBIG)?;
+        let mut done = 0;
+        while done < data.len() {
+            let at = offset + done as u64;
+            let in_page = (at % PAGE_SIZE as u64) as usize;
+            let chunk = (PAGE_SIZE - in_page).min(data.len() - done);
+            self.page(at / PAGE_SIZE as u64)?
+                .write(in_page, &data[done..done + chunk]);
+            done += chunk;
+        }
+        self.size = self.size.max(end);
+        Ok(end)
+    }
+
+    fn page(&mut self, index: u64) -> Result<&Arc<Page>> {
+        Ok(match self.pages.entry(index) {
+            alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            alloc::collections::btree_map::Entry::Vacant(entry) => entry.insert(Page::new()?),
+        })
+    }
+
+    fn truncate(&mut self, size: u64) {
+        if size < self.size {
+            let page_size = PAGE_SIZE as u64;
+            self.pages.split_off(&size.div_ceil(page_size));
+            if !size.is_multiple_of(page_size) {
+                if let Some(page) = self.pages.get(&(size / page_size)) {
+                    page.zero_from((size % page_size) as usize);
+                }
+            }
+        }
+        self.size = size;
+    }
+}
+
+impl Node {
+    fn new(
+        fs: &Arc<Shared>,
+        file_type: FileType,
+        body: Body,
+        perm: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Arc<Node> {
+        let now = fs.clock.now();
+        Arc::new(Node {
+            ino: fs.next_ino.fetch_add(1, Ordering::Relaxed),
+            file_type,
+            fs: fs.clone(),
+            state: Mutex::new(State {
+                perm,
+                nlink: 1,
+                uid,
+                gid,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                body,
+            }),
+        })
+    }
+
+    fn now(&self) -> Timespec {
+        self.fs.clock.now()
+    }
+
+    /// The child `name` of this directory.
+    fn child(&self, name: &[u8]) -> Result<Arc<Node>> {
+        match &self.state.lock().body {
+            Body::Directory(dir) => dir.get(name).cloned().ok_or(Errno::ENOENT),
+            _ => Err(Errno::ENOTDIR),
+        }
+    }
+
+    fn with_dir<T>(&self, f: impl FnOnce(&mut Directory) -> T) -> Result<T> {
+        match &mut self.state.lock().body {
+            Body::Directory(dir) => Ok(f(dir)),
+            _ => Err(Errno::ENOTDIR),
+        }
+    }
+
+    /// Records a change to this directory's entries: `nlink_delta` for
+    /// subdirectories gained or lost, and new `mtime` and `ctime`.
+    fn dir_changed(&self, nlink_delta: i32, now: Timespec) {
+        let mut state = self.state.lock();
+        state.nlink = state.nlink.wrapping_add_signed(nlink_delta);
+        state.mtime = now;
+        state.ctime = now;
+    }
+
+    /// Records a lost or gained name for this node.
+    fn link_changed(&self, nlink: impl FnOnce(u32) -> u32, now: Timespec) {
+        let mut state = self.state.lock();
+        state.nlink = nlink(state.nlink);
+        state.ctime = now;
+    }
+
+    fn is_empty_dir(&self) -> bool {
+        match &self.state.lock().body {
+            Body::Directory(dir) => dir.entries.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// The `relatime` rule: update `atime` only when it is not newer than
+    /// `mtime` or `ctime`, or is a day old.
+    fn touch_atime(state: &mut State, now: Timespec) {
+        let stale = |time: Timespec| {
+            (state.atime.tv_sec, state.atime.tv_nsec) <= (time.tv_sec, time.tv_nsec)
+        };
+        if stale(state.mtime)
+            || stale(state.ctime)
+            || now.tv_sec - state.atime.tv_sec >= RELATIME_INTERVAL
+        {
+            state.atime = now;
+        }
+    }
+
+    fn downcast(&self, inode: &Arc<dyn Inode>) -> Result<Arc<Node>> {
+        let any: Arc<dyn Any + Send + Sync> = inode.clone();
+        let node = any.downcast::<Node>().map_err(|_| Errno::EXDEV)?;
+        if !Arc::ptr_eq(&node.fs, &self.fs) {
+            return Err(Errno::EXDEV);
+        }
+        Ok(node)
+    }
+}
+
+impl Inode for Node {
+    fn metadata(&self) -> Metadata {
+        let state = self.state.lock();
+        let (size, blocks, rdev) = match &state.body {
+            Body::Regular(data) => (
+                data.size,
+                data.pages.len() as u64 * (PAGE_SIZE as u64 / 512),
+                Dev::default(),
+            ),
+            Body::Directory(dir) => (
+                (dir.entries.len() as u64 + 2) * DIRENT_SIZE,
+                0,
+                Dev::default(),
+            ),
+            Body::Symlink(target) => (target.len() as u64, 0, Dev::default()),
+            Body::Device(rdev) => (0, 0, *rdev),
+            Body::Special => (0, 0, Dev::default()),
+        };
+        Metadata {
+            ino: self.ino,
+            file_type: self.file_type,
+            perm: state.perm,
+            nlink: state.nlink,
+            uid: state.uid,
+            gid: state.gid,
+            rdev,
+            size,
+            blocks,
+            atime: state.atime,
+            mtime: state.mtime,
+            ctime: state.ctime,
+        }
+    }
+
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        let now = self.now();
+        let mut state = self.state.lock();
+        if let Some(size) = attr.size {
+            if size > MAX_FILE_SIZE {
+                return Err(Errno::EFBIG);
+            }
+            match &mut state.body {
+                Body::Regular(data) => {
+                    if data.size != size {
+                        data.truncate(size);
+                        state.mtime = now;
+                    }
+                }
+                Body::Directory(_) => return Err(Errno::EISDIR),
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+        if let Some(perm) = attr.perm {
+            state.perm = perm & 0o7777;
+        }
+        if let Some(uid) = attr.uid {
+            state.uid = uid;
+        }
+        if let Some(gid) = attr.gid {
+            state.gid = gid;
+        }
+        let time = |set: TimeSet| match set {
+            TimeSet::Now => now,
+            TimeSet::At(time) => time,
+        };
+        if let Some(atime) = attr.atime {
+            state.atime = time(atime);
+        }
+        if let Some(mtime) = attr.mtime {
+            state.mtime = time(mtime);
+        }
+        state.ctime = now;
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let now = self.now();
+        let mut state = self.state.lock();
+        let read = match &state.body {
+            Body::Regular(data) => data.read(offset, buf),
+            Body::Directory(_) => return Err(Errno::EISDIR),
+            _ => return Err(Errno::EINVAL),
+        };
+        Node::touch_atime(&mut state, now);
+        Ok(read)
+    }
+
+    fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        let now = self.now();
+        let mut state = self.state.lock();
+        let Body::Regular(data) = &mut state.body else {
+            return Err(Errno::EINVAL);
+        };
+        let offset = match at {
+            WriteAt::Offset(offset) => offset,
+            WriteAt::End => data.size,
+        };
+        if buf.is_empty() {
+            return Ok((0, offset));
+        }
+        let end = data.write(offset, buf)?;
+        state.mtime = now;
+        state.ctime = now;
+        Ok((buf.len(), end))
+    }
+
+    fn page(&self, index: u64, create: bool) -> Result<Option<Arc<Page>>> {
+        let mut state = self.state.lock();
+        let Body::Regular(data) = &mut state.body else {
+            return Err(Errno::ENODEV);
+        };
+        if create {
+            Ok(Some(data.page(index)?.clone()))
+        } else {
+            Ok(data.pages.get(&index).cloned())
+        }
+    }
+
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        Ok(self.child(name)?)
+    }
+
+    fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        let _namespace = self.fs.namespace.lock();
+        let parent = self.metadata();
+        if !parent.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        if parent.nlink == 0 {
+            return Err(Errno::ENOENT);
+        }
+        if self.child(name).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        let NewNode {
+            kind,
+            perm,
+            uid,
+            gid,
+        } = node;
+        let perm = perm & 0o7777;
+        let child = match kind {
+            NodeKind::Regular => {
+                let data = Body::Regular(Data::default());
+                Node::new(&self.fs, FileType::Regular, data, perm, uid, gid)
+            }
+            NodeKind::Directory => {
+                let dir = Body::Directory(Directory::default());
+                let dir = Node::new(&self.fs, FileType::Directory, dir, perm, uid, gid);
+                dir.state.lock().nlink = 2;
+                dir
+            }
+            NodeKind::Symlink { target } => {
+                let link = Body::Symlink(target.to_vec());
+                Node::new(&self.fs, FileType::Symlink, link, perm, uid, gid)
+            }
+            NodeKind::CharDevice(rdev) => Node::new(
+                &self.fs,
+                FileType::CharDevice,
+                Body::Device(rdev),
+                perm,
+                uid,
+                gid,
+            ),
+            NodeKind::BlockDevice(rdev) => Node::new(
+                &self.fs,
+                FileType::BlockDevice,
+                Body::Device(rdev),
+                perm,
+                uid,
+                gid,
+            ),
+            NodeKind::Fifo => Node::new(&self.fs, FileType::Fifo, Body::Special, perm, uid, gid),
+            NodeKind::Socket => {
+                Node::new(&self.fs, FileType::Socket, Body::Special, perm, uid, gid)
+            }
+        };
+        self.with_dir(|dir| dir.insert(name, child.clone()))?;
+        let subdir = i32::from(child.file_type == FileType::Directory);
+        let created = child.state.lock().ctime;
+        self.dir_changed(subdir, created);
+        Ok(child)
+    }
+
+    fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> Result<()> {
+        let _namespace = self.fs.namespace.lock();
+        let node = self.downcast(inode)?;
+        if node.file_type == FileType::Directory {
+            return Err(Errno::EPERM);
+        }
+        if self.child(name).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        if node.state.lock().nlink == 0 {
+            return Err(Errno::ENOENT);
+        }
+        self.with_dir(|dir| dir.insert(name, node.clone()))?;
+        let now = self.now();
+        node.link_changed(|nlink| nlink + 1, now);
+        self.dir_changed(0, now);
+        Ok(())
+    }
+
+    fn unlink(&self, name: &[u8]) -> Result<()> {
+        let _namespace = self.fs.namespace.lock();
+        let node = self.child(name)?;
+        if node.file_type == FileType::Directory {
+            return Err(Errno::EISDIR);
+        }
+        self.with_dir(|dir| dir.remove(name))?;
+        let now = self.now();
+        node.link_changed(|nlink| nlink - 1, now);
+        self.dir_changed(0, now);
+        Ok(())
+    }
+
+    fn rmdir(&self, name: &[u8]) -> Result<()> {
+        let _namespace = self.fs.namespace.lock();
+        let node = self.child(name)?;
+        if node.file_type != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        if !node.is_empty_dir() {
+            return Err(Errno::ENOTEMPTY);
+        }
+        self.with_dir(|dir| dir.remove(name))?;
+        let now = self.now();
+        node.link_changed(|_| 0, now);
+        self.dir_changed(-1, now);
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        old_name: &[u8],
+        new_dir: &Arc<dyn Inode>,
+        new_name: &[u8],
+        mode: RenameMode,
+    ) -> Result<()> {
+        let _namespace = self.fs.namespace.lock();
+        let new_dir = self.downcast(new_dir)?;
+        if new_dir.file_type != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        let source = self.child(old_name)?;
+        let target = match new_dir.child(new_name) {
+            Ok(target) => Some(target),
+            Err(Errno::ENOENT) => None,
+            Err(err) => return Err(err),
+        };
+        match (&target, mode) {
+            (Some(_), RenameMode::NoReplace) => return Err(Errno::EEXIST),
+            (None, RenameMode::Exchange) => return Err(Errno::ENOENT),
+            (Some(target), _) if Arc::ptr_eq(target, &source) => return Ok(()),
+            _ => {}
+        }
+        if Arc::ptr_eq(&source, &new_dir) {
+            return Err(Errno::EINVAL);
+        }
+        let same_dir = core::ptr::eq(self, Arc::as_ptr(&new_dir));
+        let source_dir = source.file_type == FileType::Directory;
+        let target_dir = target
+            .as_ref()
+            .is_some_and(|target| target.file_type == FileType::Directory);
+        let now = self.now();
+
+        if mode == RenameMode::Exchange {
+            let target = target.expect("exchange checked the target exists");
+            if core::ptr::eq(Arc::as_ptr(&target), self) {
+                return Err(Errno::EINVAL);
+            }
+            new_dir.with_dir(|dir| dir.insert(new_name, source.clone()))?;
+            self.with_dir(|dir| dir.insert(old_name, target.clone()))?;
+            let moved = i32::from(source_dir) - i32::from(target_dir);
+            if !same_dir {
+                self.dir_changed(-moved, now);
+                new_dir.dir_changed(moved, now);
+            } else {
+                self.dir_changed(0, now);
+            }
+            source.link_changed(|nlink| nlink, now);
+            target.link_changed(|nlink| nlink, now);
+            return Ok(());
+        }
+
+        if let Some(target) = &target {
+            if core::ptr::eq(Arc::as_ptr(target), self) {
+                return Err(Errno::ENOTEMPTY);
+            }
+            match (source_dir, target_dir) {
+                (true, false) => return Err(Errno::ENOTDIR),
+                (false, true) => return Err(Errno::EISDIR),
+                (true, true) if !target.is_empty_dir() => return Err(Errno::ENOTEMPTY),
+                _ => {}
+            }
+        }
+        // Insert before removing, so the new name never stops existing.
+        new_dir.with_dir(|dir| dir.insert(new_name, source.clone()))?;
+        self.with_dir(|dir| dir.remove(old_name))?;
+        if let Some(target) = &target {
+            target.link_changed(|nlink| if target_dir { 0 } else { nlink - 1 }, now);
+        }
+        let gained = i32::from(source_dir) - i32::from(target_dir);
+        if same_dir {
+            self.dir_changed(-i32::from(target_dir), now);
+        } else {
+            self.dir_changed(-i32::from(source_dir), now);
+            new_dir.dir_changed(gained, now);
+        }
+        source.link_changed(|nlink| nlink, now);
+        Ok(())
+    }
+
+    fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        let now = self.now();
+        let mut state = self.state.lock();
+        let Body::Directory(dir) = &state.body else {
+            return Err(Errno::ENOTDIR);
+        };
+        for (&at, entry) in dir.entries.range(cookie..) {
+            let more = emit(DirEntry {
+                ino: entry.node.ino,
+                file_type: entry.node.file_type,
+                name: &entry.name,
+                next: at + 1,
+            });
+            if !more {
+                break;
+            }
+        }
+        Node::touch_atime(&mut state, now);
+        Ok(())
+    }
+
+    fn readlink(&self) -> Result<Vec<u8>> {
+        let now = self.now();
+        let mut state = self.state.lock();
+        let Body::Symlink(target) = &state.body else {
+            return Err(Errno::EINVAL);
+        };
+        let target = target.clone();
+        Node::touch_atime(&mut state, now);
+        Ok(target)
+    }
+}
