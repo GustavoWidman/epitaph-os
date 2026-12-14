@@ -1,39 +1,58 @@
-//! Scheduling policy and CPU placement, for the one CPU there is.
+//! Scheduling policy and CPU placement.
+
+use alloc::sync::Arc;
 
 use abi::Errno;
 
-use super::{process::process_or_self, Result};
-use crate::{process::Pid, uaccess};
+use super::{process::process_or_self, signal::find_thread, Result};
+use crate::{
+    percpu::{self, CpuSet},
+    process::{current, Pid},
+    sched::{self, Task},
+    uaccess,
+};
 
 const SCHED_OTHER: u32 = 0;
 const SCHED_FIFO: u32 = 1;
 const SCHED_RR: u32 = 2;
 const SCHED_BATCH: u32 = 3;
 const SCHED_IDLE: u32 = 5;
-/// The size of the kernel's CPU mask: one `unsigned long`.
+/// The size of the kernel's CPU mask: one `unsigned long`, which holds
+/// every CPU the kernel can run.
 const CPU_MASK_BYTES: u64 = 8;
 
-/// Every task runs on CPU 0, which is all the mask holds.
-pub fn sched_getaffinity(pid: Pid, len: u64, mask: u64) -> Result {
-    process_or_self(pid)?;
+/// The thread `tid` names, the caller for 0.
+fn thread(tid: Pid) -> Result<Arc<Task>> {
+    match tid {
+        0 => Ok(current().task().clone()),
+        tid => find_thread(None, tid).map(|(_, task)| task),
+    }
+}
+
+/// The CPUs the thread may run on, of those that are up.
+pub fn sched_getaffinity(tid: Pid, len: u64, mask: u64) -> Result {
+    let task = thread(tid)?;
     if len < CPU_MASK_BYTES || !len.is_multiple_of(CPU_MASK_BYTES) {
         return Err(Errno::EINVAL);
     }
-    uaccess::write(mask, &1u64)?;
+    let cpus = task.affinity().intersect(percpu::online());
+    uaccess::write(mask, &cpus.0)?;
     Ok(CPU_MASK_BYTES)
 }
 
-/// Accepts any mask that holds CPU 0.
-pub fn sched_setaffinity(pid: Pid, len: u64, mask: u64) -> Result {
-    process_or_self(pid)?;
-    if len == 0 {
+/// Restricts the thread to the CPUs of the mask that are up, which must
+/// be at least one. Bits past the kernel's mask name CPUs that do not
+/// exist.
+pub fn sched_setaffinity(tid: Pid, len: u64, mask: u64) -> Result {
+    let task = thread(tid)?;
+    let mut bytes = [0u8; CPU_MASK_BYTES as usize];
+    let read = len.min(CPU_MASK_BYTES) as usize;
+    uaccess::copy_from_user(mask, &mut bytes[..read])?;
+    let cpus = CpuSet(u64::from_le_bytes(bytes)).intersect(percpu::online());
+    if cpus.is_empty() {
         return Err(Errno::EINVAL);
     }
-    let mut first = 0u8;
-    uaccess::copy_from_user(mask, core::slice::from_mut(&mut first))?;
-    if first & 1 == 0 {
-        return Err(Errno::EINVAL);
-    }
+    sched::set_affinity(&task, cpus);
     Ok(0)
 }
 
@@ -71,10 +90,10 @@ pub fn sched_get_priority_min(policy: u32) -> Result {
     }
 }
 
-/// CPU 0 on NUMA node 0.
+/// The CPU the caller runs on, on NUMA node 0.
 pub fn getcpu(cpu: u64, node: u64) -> Result {
     if cpu != 0 {
-        uaccess::write(cpu, &0u32)?;
+        uaccess::write(cpu, &(percpu::this().id as u32))?;
     }
     if node != 0 {
         uaccess::write(node, &0u32)?;

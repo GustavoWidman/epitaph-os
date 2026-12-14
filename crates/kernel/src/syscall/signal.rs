@@ -253,7 +253,7 @@ pub fn kill(pid: Pid, number: u32) -> Result {
 }
 
 /// The thread `tid`, in process `tgid` when given.
-fn find_thread(tgid: Option<Pid>, tid: Pid) -> Result<(Arc<Process>, Arc<Task>)> {
+pub(super) fn find_thread(tgid: Option<Pid>, tid: Pid) -> Result<(Arc<Process>, Arc<Task>)> {
     if tid <= 0 || tgid.is_some_and(|tgid| tgid <= 0) {
         return Err(Errno::EINVAL);
     }
