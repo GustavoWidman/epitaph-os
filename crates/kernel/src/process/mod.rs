@@ -46,6 +46,7 @@ use crate::{
         user::{self, AddressSpace},
         PhysAddr,
     },
+    poll::Head,
     sched::{self, Task, WaitQueue},
     sync::IrqSpinLock,
     time::Instant,
@@ -230,6 +231,9 @@ pub struct Process {
     resumed: WaitQueue,
     /// `execve` waits here for the other threads to go.
     thread_exited: WaitQueue,
+    /// Announces `IN` whenever a signal is queued for the process or one
+    /// of its threads; signalfd readers and pollers watch it.
+    signal_head: Arc<Head>,
     /// What `prctl` sets.
     pub controls: Controls,
 }
@@ -278,6 +282,7 @@ impl Process {
             child_events: WaitQueue::new(),
             resumed: WaitQueue::new(),
             thread_exited: WaitQueue::new(),
+            signal_head: Arc::new(Head::new()),
             controls: Controls::default(),
         });
         PROCESSES
@@ -350,6 +355,10 @@ impl Process {
 
     pub fn signal_handlers(&self) -> Arc<SignalHandlers> {
         self.signal_handlers.lock().clone()
+    }
+
+    pub fn signal_head(&self) -> &Arc<Head> {
+        &self.signal_head
     }
 
     pub fn life(&self) -> Life {

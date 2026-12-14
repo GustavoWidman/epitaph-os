@@ -9,6 +9,7 @@ pub mod arch;
 pub mod console;
 pub mod dev;
 pub mod epoll;
+pub mod eventfd;
 pub mod exception;
 pub mod exec;
 pub mod fs;
@@ -23,11 +24,13 @@ pub mod process;
 pub mod procfs;
 pub mod random;
 pub mod sched;
+pub mod signalfd;
 pub mod sync;
 mod syscall;
 #[cfg(feature = "ktest")]
 mod test;
 pub mod time;
+pub mod timerfd;
 mod trap;
 pub mod uaccess;
 
