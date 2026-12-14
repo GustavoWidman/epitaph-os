@@ -37,6 +37,13 @@ impl Target {
         }
     }
 
+    pub(crate) fn busybox_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_BUSYBOX_X86_64",
+            Self::Aarch64 => "EPITAPH_BUSYBOX_AARCH64",
+        }
+    }
+
     pub(crate) fn boot_binary_name(self) -> &'static str {
         match self {
             Self::X86_64 => "BOOTX64.EFI",

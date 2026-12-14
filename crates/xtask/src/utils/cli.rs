@@ -16,6 +16,7 @@ impl Cli {
     pub(crate) fn run(self) -> Result<(), String> {
         match self.command {
             CommandLine::Build { target } => commands::build(target),
+            CommandLine::Initramfs { target } => commands::initramfs(target),
             CommandLine::Image { target } => commands::image(target),
             CommandLine::Flash {
                 target,
@@ -33,6 +34,8 @@ impl Cli {
 enum CommandLine {
     #[command(about = "Build the kernel for an architecture")]
     Build { target: Target },
+    #[command(about = "Build the initramfs archive for an architecture")]
+    Initramfs { target: Target },
     #[command(about = "Build a bootable systemd-boot disk image")]
     Image { target: Target },
     #[command(about = "Copy a built disk image to a file or block device")]
