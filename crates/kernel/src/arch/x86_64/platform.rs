@@ -34,6 +34,17 @@ impl Platform for X86_64 {
         clock::rtc_unix_seconds()
     }
 
+    /// The FADT reset register, then the keyboard controller's reset line,
+    /// which every PC chipset QEMU emulates still wires up.
+    fn reset(fadt: &Fadt) {
+        const KEYBOARD_CONTROLLER: u16 = 0x64;
+        const PULSE_RESET: u8 = 0xfe;
+        if let Some((port, value)) = fadt.reset {
+            cpu::outb(port, value);
+        }
+        cpu::outb(KEYBOARD_CONTROLLER, PULSE_RESET);
+    }
+
     fn power_off(fadt: &Fadt) {
         const SCI_EN: u16 = 1 << 0;
         const SLP_TYP: u16 = 0b111 << 10;

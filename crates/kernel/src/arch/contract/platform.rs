@@ -24,4 +24,8 @@ pub trait Platform {
     /// Turns the machine off with the method `fadt` names. Returns when it
     /// names none or the machine stayed on.
     fn power_off(fadt: &Fadt);
+
+    /// Resets the machine with the method `fadt` names, or the
+    /// architecture's usual one. Returns when the machine kept running.
+    fn reset(fadt: &Fadt);
 }
