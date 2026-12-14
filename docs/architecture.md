@@ -1,0 +1,79 @@
+# Architecture
+
+Epitaph is a monolithic kernel for `x86_64` and `aarch64` that runs unmodified Linux binaries. Linux compatibility is the Unix story: busybox, coreutils, and anything nixpkgs builds for `x86_64-linux` or `aarch64-linux` should run without a recompile.
+
+This page records the decisions every subsystem builds on. Change a decision here before you change the code that depends on it.
+
+## Goals
+
+1. Run static and dynamic Linux ELF binaries for both architectures.
+2. Keep the user-visible ABI layer independent of the CPU the kernel runs on, so the same syscall code serves an `x86_64` process and an `aarch64` process.
+3. Beat Linux on the paths we measure: syscall entry, `fork` and `exec`, page faults, pipes, and file metadata. Every speed claim comes from a benchmark that runs the same binary on Linux and on Epitaph in the same virtual machine.
+
+Running Mach-O binaries is not a goal. A macOS binary needs `libSystem`, `dyld`, and Apple's frameworks, and Apple does not license those for redistribution.
+
+## Personalities
+
+A personality is one user ABI: a syscall number table, an argument register convention, flag encodings, structure layouts, a signal frame layout, and an ELF machine type. The `abi` crate defines two:
+
+- `LinuxX86_64`: `EM_X86_64`, the `syscall_64.tbl` numbers, the `x86_64` `struct stat`, and `O_DIRECTORY = 0o200000`.
+- `LinuxAarch64`: `EM_AARCH64`, the `asm-generic` numbers, the generic `struct stat`, and `O_DIRECTORY = 0o40000`.
+
+Each process carries its personality. A syscall arrives as raw registers, the personality decodes it into a canonical `Sysno` and canonical argument types, the handler runs on canonical types only, and the personality encodes any structure the handler writes back. Legacy calls fold into their modern form at decode time: `x86_64` `open` becomes `openat(AT_FDCWD, ...)`, and `fork` becomes `clone(SIGCHLD)`.
+
+Both personalities compile into every kernel. A process whose personality uses a different instruction set than the host CPU needs a binary translator, which does not exist yet. `execve` returns `ENOEXEC` for such a binary until it does. The translator will feed decoded syscalls into the same dispatcher, so it adds no second syscall implementation.
+
+## Virtual memory layout
+
+Both architectures use 4 KiB pages, four translation levels, and 48-bit virtual addresses. The kernel uses the same constants on both.
+
+| Range | Use |
+| --- | --- |
+| `0x0000_0000_0000_0000` to `0x0000_7fff_ffff_ffff` | User space |
+| `0xffff_8000_0000_0000` to `0xffff_bfff_ffff_ffff` | Direct map of all physical memory, `virt = phys + PHYS_OFFSET` |
+| `0xffff_c000_0000_0000` to `0xffff_dfff_ffff_ffff` | Kernel dynamic mappings: kernel stacks with guard pages, device MMIO |
+| `0xffff_ffff_8000_0000` to the top | Kernel image |
+
+On `x86_64`, PML4 slots 256 to 511 belong to the kernel. The kernel allocates their next-level tables at boot and copies the 256 entries into every new address space, so later kernel mappings appear everywhere without a sync step. On `aarch64`, `TTBR1_EL1` holds the kernel tables and `TTBR0_EL1` holds the current process tables.
+
+The loader builds the first tables. It maps the kernel image at its link address, maps the direct map, and keeps an identity map of low memory for the jump into the kernel. The kernel removes the identity map before it starts the first process.
+
+## Physical memory
+
+A buddy allocator owns every usable frame. A `PageInfo` array, indexed by frame number, holds a reference count and flags for each frame. Copy-on-write, shared file mappings, and page cache pages all count references there. The kernel reaches any frame through the direct map, so it never maps a page only to touch it.
+
+The kernel heap is a size-class slab allocator for small objects and the buddy allocator for large ones. Both hand out direct-map addresses.
+
+## Kernel code and floating point
+
+The kernel never uses floating point or SIMD registers. `x86_64` builds for `x86_64-unknown-none`, which is soft-float. `aarch64` builds for `aarch64-unknown-none-softfloat`. Because of that, a trap from user space saves only general registers. The scheduler saves and restores the user FPU state on a context switch.
+
+## CPUs, traps, and scheduling
+
+Per-CPU data lives behind `GS` on `x86_64` (with `swapgs` on entry from user space) and `TPIDR_EL1` on `aarch64`. User TLS uses `FS` and `TPIDR_EL0`.
+
+User space enters the kernel through `syscall` on `x86_64` and `svc #0` on `aarch64`. Every entry from user space builds one `TrapFrame` at the top of the task's kernel stack. The architecture code exposes the frame through accessors for the instruction pointer, the stack pointer, the syscall number, six arguments, and the return value.
+
+The kernel does not preempt kernel code. A timer interrupt sets a reschedule flag, and the switch happens on the way back to user space or when a task blocks. That rule keeps locking simple: a spinlock that an interrupt handler also takes must disable interrupts, and every other lock may assume it is not interrupted by a task switch.
+
+Each CPU has its own run queue. Tasks block on wait queues.
+
+## Processes
+
+A task is one thread. A thread group is one process with one PID. Tasks point at shared, reference-counted parts: the address space, the file descriptor table, the filesystem context (root, working directory, umask), and the signal handler table. `clone` flags decide which parts a new task shares. `fork`, `vfork`, and `pthread_create` are all `clone`.
+
+`execve` loads static and dynamic ELF files. A dynamic file loads its `PT_INTERP` interpreter at a separate base. `#!` scripts run their interpreter.
+
+## Files
+
+The VFS uses inodes, open file descriptions, and a mount table. The root filesystem is a tmpfs that the kernel fills from the initramfs, a `newc` cpio archive that the loader reads from the EFI system partition. devfs provides `/dev/console`, `/dev/tty`, `/dev/null`, `/dev/zero`, and `/dev/urandom`. procfs provides the `/proc` files that libc and busybox read.
+
+The serial console is a tty with a line discipline: canonical mode, echo, and `^C`, `^Z`, and `^\` signals.
+
+## Hardware discovery
+
+Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART. `aarch64` uses GICv3, the generic timer, and a PL011 UART.
+
+## Tests
+
+`cargo xtask test` boots each test in QEMU for both architectures and checks the serial output. Tests check behavior that a user can see: the kernel boots, a program runs, a shell pipeline prints the right line. Pure crates, such as `abi`, also have host unit tests through `cargo test`.
