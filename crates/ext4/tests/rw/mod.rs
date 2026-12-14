@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod churn;
+pub mod cut;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -237,6 +238,26 @@ pub fn debugfs(image: &[u8], request: &str) -> String {
         .output()
         .expect("debugfs runs");
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The log blocks of `image`'s journal, which debugfs's `bmap` finds.
+pub fn journal_blocks(image: &[u8]) -> Vec<u64> {
+    let out = debugfs(image, "stat <8>");
+    let extents = out.split("EXTENTS:").nth(1).expect("journal extents");
+    let mut blocks = Vec::new();
+    for part in extents.split(',') {
+        let Some((_, phys)) = part.trim().split_once(':') else {
+            continue;
+        };
+        let phys = phys.trim();
+        match phys.split_once('-') {
+            Some((a, b)) => {
+                blocks.extend(a.parse::<u64>().unwrap()..=b.trim().parse::<u64>().unwrap())
+            }
+            None => blocks.push(phys.parse().unwrap()),
+        }
+    }
+    blocks
 }
 
 pub fn at(sec: i64) -> Time {

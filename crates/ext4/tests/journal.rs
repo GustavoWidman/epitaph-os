@@ -107,30 +107,10 @@ fn replays_a_log_on_a_64bit_filesystem_without_csum() {
     check_crafted(&crafted(image, ""));
 }
 
-/// The log blocks of `image`'s journal, which debugfs's `bmap` finds.
-fn journal_blocks(image: &[u8]) -> Vec<u64> {
-    let out = rw::debugfs(image, "stat <8>");
-    let extents = out.split("EXTENTS:").nth(1).expect("journal extents");
-    let mut blocks = Vec::new();
-    for part in extents.split(',') {
-        let Some((_, phys)) = part.trim().split_once(':') else {
-            continue;
-        };
-        let phys = phys.trim();
-        match phys.split_once('-') {
-            Some((a, b)) => {
-                blocks.extend(a.parse::<u64>().unwrap()..=b.trim().parse::<u64>().unwrap())
-            }
-            None => blocks.push(phys.parse().unwrap()),
-        }
-    }
-    blocks
-}
-
 #[test]
 fn a_damaged_transaction_ends_the_replay() {
     let logged = crafted(ext4_image(16 * MIB, &[]), "-c");
-    let log = journal_blocks(&logged);
+    let log = rw::journal_blocks(&logged);
     // Log block 1 is the first descriptor; damage the copy it tags, so
     // the checksum of the tag fails, and with it the first transaction.
     let mut damaged = logged.clone();
@@ -164,7 +144,7 @@ fn hostile_logs_never_crash_the_mount() {
 }
 
 fn hostile(logged: Vec<u8>) {
-    let log = journal_blocks(&logged);
+    let log = rw::journal_blocks(&logged);
     let mut rng = rw::churn::Rng(5);
     for _ in 0..300 {
         let mut image = logged.clone();
