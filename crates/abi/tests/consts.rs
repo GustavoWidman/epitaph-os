@@ -1,0 +1,173 @@
+mod common;
+
+use std::collections::BTreeSet;
+
+use abi::{
+    aarch64, x86_64, AtFlags, CloneFlags, Errno, FcntlCmd, Ioctl, MapFlags, OpenFlags, Personality,
+    ProtFlags, SigactionFlags, Signal, AT_FDCWD,
+};
+use common::{defines, read_header, CheckFile};
+
+const X86_64_ONLY: [&str; 2] = ["MAP_32BIT", "MAP_ABOVE4G"];
+const AARCH64_ONLY: [&str; 2] = ["PROT_BTI", "PROT_MTE"];
+/// Defined in terms of `_NSIG`, which the `x86_64` uapi headers keep kernel-only.
+/// The `aarch64` headers define `_NSIG` and so check the shared value.
+const X86_64_UNEVALUABLE: [&str; 1] = ["SIGRTMAX"];
+
+fn check_group<T: Copy>(
+    file: &mut CheckFile,
+    personality: Personality,
+    all: &[(&str, T)],
+    value: impl Fn(T) -> i64,
+) {
+    let other_only = match personality {
+        Personality::LinuxX86_64 => AARCH64_ONLY,
+        Personality::LinuxAarch64 => X86_64_ONLY,
+    };
+    for (name, constant) in all {
+        if other_only.contains(name) {
+            file.undefined(name);
+        } else if personality == Personality::LinuxX86_64 && X86_64_UNEVALUABLE.contains(name) {
+            continue;
+        } else {
+            file.value(name, value(*constant));
+        }
+    }
+}
+
+#[test]
+fn open_flags_match_the_headers() {
+    for personality in Personality::ALL {
+        let mut names = BTreeSet::new();
+        for header in ["asm/fcntl.h", "asm-generic/fcntl.h"] {
+            let text = read_header(personality, header);
+            let is_open_flag = |name: &str| name.trim_start_matches('_').starts_with("O_");
+            names.extend(
+                defines(&text, is_open_flag)
+                    .into_iter()
+                    .map(|(name, _)| name.to_owned()),
+            );
+        }
+        names.insert("FASYNC".to_owned());
+        let ours: BTreeSet<String> = OpenFlags::ALL
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        assert_eq!(ours, names, "{personality:?}");
+
+        let mut file = CheckFile::new(personality, &["asm/fcntl.h"]);
+        check_group(&mut file, personality, OpenFlags::ALL, |flags| {
+            flags.encode(personality).into()
+        });
+        file.check();
+    }
+}
+
+#[test]
+fn open_flags_round_trip() {
+    let permuted = [0o40000, 0o100000, 0o200000, 0o400000];
+    for personality in Personality::ALL {
+        for bit in 0..32 {
+            let flags = OpenFlags(1 << bit);
+            assert_eq!(
+                OpenFlags::decode(personality, flags.encode(personality)),
+                flags
+            );
+            assert_eq!(
+                OpenFlags::decode(personality, 1 << bit).encode(personality),
+                1 << bit
+            );
+        }
+        for subset in 0..16u32 {
+            let raw = (0..4)
+                .filter(|i| subset & (1 << i) != 0)
+                .fold(0o2003, |raw, i| raw | permuted[i]);
+            let flags = OpenFlags::decode(personality, raw);
+            assert_eq!(flags.encode(personality), raw);
+            assert_eq!(flags.0 & 0o2003, 0o2003);
+        }
+    }
+    let directory = OpenFlags::decode(Personality::LinuxAarch64, 0o40000);
+    assert_eq!(directory, OpenFlags::O_DIRECTORY);
+    assert_eq!(
+        OpenFlags::O_DIRECTORY.encode(Personality::LinuxX86_64),
+        0o200000
+    );
+}
+
+#[test]
+fn errno_matches_both_headers() {
+    for personality in Personality::ALL {
+        let mut names = BTreeSet::new();
+        for header in [
+            "asm/errno.h",
+            "asm-generic/errno.h",
+            "asm-generic/errno-base.h",
+        ] {
+            let text = read_header(personality, header);
+            let is_errno = |name: &str| name.starts_with('E') && name.len() > 1;
+            names.extend(
+                defines(&text, is_errno)
+                    .into_iter()
+                    .map(|(name, _)| name.to_owned()),
+            );
+        }
+        let mut ours: BTreeSet<String> = Errno::ALL
+            .iter()
+            .map(|errno| errno.name().to_owned())
+            .collect();
+        ours.extend(["EWOULDBLOCK".to_owned(), "EDEADLOCK".to_owned()]);
+        assert_eq!(ours, names, "{personality:?}");
+
+        let mut file = CheckFile::new(personality, &["asm/errno.h"]);
+        for errno in Errno::ALL {
+            file.value(errno.name(), errno as i64);
+            assert_eq!(Errno::from_raw(errno as u16), Some(errno));
+        }
+        file.value("EWOULDBLOCK", Errno::EWOULDBLOCK as i64);
+        file.value("EDEADLOCK", Errno::EDEADLOCK as i64);
+        file.check();
+    }
+}
+
+#[test]
+fn shared_constants_match_both_headers() {
+    for personality in Personality::ALL {
+        let mut file = CheckFile::new(
+            personality,
+            &[
+                "linux/types.h",
+                "asm/fcntl.h",
+                "linux/fcntl.h",
+                "linux/mman.h",
+                "linux/sched.h",
+                "asm/signal.h",
+                "asm/termbits.h",
+                "asm/ioctls.h",
+                "asm/sigcontext.h",
+            ],
+        );
+        file.value("AT_FDCWD", AT_FDCWD.into());
+        check_group(&mut file, personality, AtFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, ProtFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, MapFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, CloneFlags::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, Signal::ALL, |v| v.0.into());
+        check_group(&mut file, personality, SigactionFlags::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, FcntlCmd::ALL, |v| v.0.into());
+        check_group(&mut file, personality, Ioctl::ALL, |v| v.0.into());
+        file.value("MINSIGSTKSZ", personality.min_sigstksz() as i64);
+        file.value("SIGSTKSZ", personality.sigstksz() as i64);
+        match personality {
+            Personality::LinuxX86_64 => {
+                file.value("FP_XSTATE_MAGIC1", x86_64::FP_XSTATE_MAGIC1.into());
+                file.value("FP_XSTATE_MAGIC2", x86_64::FP_XSTATE_MAGIC2.into());
+            }
+            Personality::LinuxAarch64 => {
+                file.value("FPSIMD_MAGIC", aarch64::FPSIMD_MAGIC.into());
+                file.value("ESR_MAGIC", aarch64::ESR_MAGIC.into());
+            }
+        }
+        file.check();
+    }
+}
