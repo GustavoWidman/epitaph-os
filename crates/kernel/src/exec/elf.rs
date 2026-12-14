@@ -1,0 +1,266 @@
+//! ELF64 executables: the file header, the program headers that matter to
+//! a loader, and their segments copied into an address space.
+
+use alloc::{sync::Arc, vec, vec::Vec};
+
+use abi::{Errno, Personality};
+
+use super::{ExecFile, HOST_PERSONALITY};
+use crate::mm::{
+    user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
+    VirtAddr, PAGE_SIZE, USER_END,
+};
+
+/// Where a position-independent executable loads, as on Linux: two thirds
+/// of the way up the user half, clear of the heap below and the mappings
+/// above.
+pub const ET_DYN_BASE: u64 = 0x5555_5555_4000;
+
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+const HEADER_SIZE: usize = 64;
+pub(super) const PHDR_SIZE: usize = 56;
+const PHDRS_MAX: usize = 65536 / PHDR_SIZE;
+const PATH_MAX: u64 = 4096;
+const PAGE: u64 = PAGE_SIZE as u64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    /// The executable itself: a PIE loads at `ET_DYN_BASE`.
+    Program,
+    /// The `PT_INTERP` interpreter: a PIE loads wherever there is room.
+    Interpreter,
+}
+
+/// An ELF file mapped into an address space.
+pub(super) struct LoadedElf {
+    pub personality: Personality,
+    pub entry: VirtAddr,
+    /// The address of its lowest page.
+    pub base: VirtAddr,
+    /// The end of its highest segment, rounded up to a page.
+    pub end: VirtAddr,
+    pub phdr: VirtAddr,
+    pub phnum: usize,
+    pub interpreter: Option<Vec<u8>>,
+    pub executable_stack: bool,
+}
+
+struct ProgramHeader {
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+}
+
+pub(super) fn load(
+    space: &mut AddressSpace,
+    file: &dyn ExecFile,
+    path: &[u8],
+    role: Role,
+) -> Result<LoadedElf, Errno> {
+    let mut header = [0u8; HEADER_SIZE];
+    read_exact(file, 0, &mut header)?;
+    if header[..7] != *b"\x7fELF\x02\x01\x01" {
+        return Err(Errno::ENOEXEC);
+    }
+    let kind = u16_at(&header, 16);
+    let personality = Personality::from_elf_machine(u16_at(&header, 18));
+    let entry = u64_at(&header, 24);
+    let phoff = u64_at(&header, 32);
+    let phnum = usize::from(u16_at(&header, 56));
+    if personality != Some(HOST_PERSONALITY)
+        || usize::from(u16_at(&header, 54)) != PHDR_SIZE
+        || phnum == 0
+        || phnum > PHDRS_MAX
+    {
+        return Err(Errno::ENOEXEC);
+    }
+
+    let mut table = vec![0u8; phnum * PHDR_SIZE];
+    read_exact(file, phoff, &mut table)?;
+    let headers: Vec<ProgramHeader> = table
+        .chunks_exact(PHDR_SIZE)
+        .map(|raw| ProgramHeader {
+            kind: u32_at(raw, 0),
+            flags: u32_at(raw, 4),
+            offset: u64_at(raw, 8),
+            vaddr: u64_at(raw, 16),
+            filesz: u64_at(raw, 32),
+            memsz: u64_at(raw, 40),
+        })
+        .collect();
+
+    let loads = || {
+        headers
+            .iter()
+            .filter(|ph| ph.kind == PT_LOAD && ph.memsz > 0)
+    };
+    let mut low = u64::MAX;
+    let mut high = 0;
+    for ph in loads() {
+        let fits_file = ph
+            .offset
+            .checked_add(ph.filesz)
+            .is_some_and(|end| end <= file.size());
+        let mem_end = ph
+            .vaddr
+            .checked_add(ph.memsz)
+            .filter(|&end| end <= USER_END);
+        if !fits_file || ph.filesz > ph.memsz || ph.vaddr % PAGE != ph.offset % PAGE {
+            return Err(Errno::ENOEXEC);
+        }
+        low = low.min(page_floor(ph.vaddr));
+        high = high.max(page_ceil(mem_end.ok_or(Errno::ENOEXEC)?));
+    }
+    if low >= high {
+        return Err(Errno::ENOEXEC);
+    }
+
+    let bias = match (kind, role) {
+        (ET_EXEC, _) => 0,
+        (ET_DYN, Role::Program) => ET_DYN_BASE.checked_sub(low).ok_or(Errno::ENOEXEC)?,
+        (ET_DYN, Role::Interpreter) => {
+            let span = (high - low) as usize;
+            let base = space.map(
+                Placement::Anywhere,
+                span,
+                Protection::NONE,
+                Sharing::Private,
+                Backing::Anonymous,
+                VmaName::Anonymous,
+            )?;
+            space.unmap(base, span)?;
+            base.as_u64() - low
+        }
+        _ => return Err(Errno::ENOEXEC),
+    };
+    if high + bias > USER_END {
+        return Err(Errno::ENOEXEC);
+    }
+
+    let name: Arc<[u8]> = Arc::from(path);
+    for ph in loads() {
+        load_segment(space, file, ph, bias, &name)?;
+    }
+
+    let phdr = match headers.iter().find(|ph| ph.kind == PT_PHDR) {
+        Some(ph) => ph.vaddr,
+        None => loads()
+            .find(|ph| ph.offset <= phoff && phoff < ph.offset + ph.filesz)
+            .map_or(0, |ph| ph.vaddr + (phoff - ph.offset)),
+    };
+    let interpreter = match headers.iter().find(|ph| ph.kind == PT_INTERP) {
+        Some(ph) => Some(interpreter_path(file, ph)?),
+        None => None,
+    };
+    let executable_stack = headers
+        .iter()
+        .find(|ph| ph.kind == PT_GNU_STACK)
+        .is_some_and(|ph| ph.flags & PF_X != 0);
+
+    Ok(LoadedElf {
+        personality: HOST_PERSONALITY,
+        entry: VirtAddr::new(entry + bias),
+        base: VirtAddr::new(low + bias),
+        end: VirtAddr::new(high + bias),
+        phdr: VirtAddr::new(if phdr == 0 { 0 } else { phdr + bias }),
+        phnum,
+        interpreter,
+        executable_stack,
+    })
+}
+
+/// Maps one `PT_LOAD` segment and copies in the file pages it covers. The
+/// pages past the file bytes, the tail of the last file page included, stay
+/// zero.
+fn load_segment(
+    space: &mut AddressSpace,
+    file: &dyn ExecFile,
+    ph: &ProgramHeader,
+    bias: u64,
+    name: &Arc<[u8]>,
+) -> Result<(), Errno> {
+    let start = page_floor(ph.vaddr + bias);
+    let end = page_ceil(ph.vaddr + bias + ph.memsz);
+    let mut protection = Protection::NONE;
+    for (flag, right) in [
+        (PF_R, Protection::READ),
+        (PF_W, Protection::WRITE),
+        (PF_X, Protection::EXEC),
+    ] {
+        if ph.flags & flag != 0 {
+            protection = protection.union(right);
+        }
+    }
+    space.map(
+        Placement::Fixed(VirtAddr::new(start)),
+        (end - start) as usize,
+        protection,
+        Sharing::Private,
+        Backing::Anonymous,
+        VmaName::Path(name.clone()),
+    )?;
+
+    let mut buffer = vec![0u8; PAGE_SIZE];
+    let file_end = ph.offset + ph.filesz;
+    let mut offset = page_floor(ph.offset);
+    let mut at = start;
+    while offset < file_end {
+        let chunk = &mut buffer[..(file_end - offset).min(PAGE) as usize];
+        read_exact(file, offset, chunk)?;
+        space.write_ignoring_protection(VirtAddr::new(at), chunk)?;
+        offset += chunk.len() as u64;
+        at += chunk.len() as u64;
+    }
+    Ok(())
+}
+
+fn interpreter_path(file: &dyn ExecFile, ph: &ProgramHeader) -> Result<Vec<u8>, Errno> {
+    if ph.filesz < 2 || ph.filesz > PATH_MAX {
+        return Err(Errno::ENOEXEC);
+    }
+    let mut path = vec![0u8; ph.filesz as usize];
+    read_exact(file, ph.offset, &mut path)?;
+    if path.pop() != Some(0) || path.contains(&0) {
+        return Err(Errno::ENOEXEC);
+    }
+    Ok(path)
+}
+
+fn read_exact(file: &dyn ExecFile, offset: u64, buf: &mut [u8]) -> Result<(), Errno> {
+    if file.read_at(offset, buf)? == buf.len() {
+        Ok(())
+    } else {
+        Err(Errno::ENOEXEC)
+    }
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+const fn page_floor(addr: u64) -> u64 {
+    addr & !(PAGE - 1)
+}
+
+const fn page_ceil(addr: u64) -> u64 {
+    (addr + PAGE - 1) & !(PAGE - 1)
+}
