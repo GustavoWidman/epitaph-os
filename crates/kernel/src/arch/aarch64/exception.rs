@@ -5,6 +5,7 @@ core::arch::global_asm!(include_str!("../../asm/aarch64_gdbstub_exception_test.S
 
 use core::arch::asm;
 
+use super::uaccess::{self, KernelFrame};
 use crate::arch::{contract::exception as contract, Arch};
 use crate::exception::{
     write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
@@ -93,6 +94,27 @@ impl contract::Exceptions for Exceptions {
 #[cfg(feature = "probe")]
 pub(crate) fn run_probe_loop() -> ! {
     unsafe { gdbstub_exception_test_loop() }
+}
+
+/// A synchronous exception at EL1: a data abort inside a user-access
+/// routine resumes at its fixup, and anything else is fatal.
+#[unsafe(no_mangle)]
+extern "C" fn aarch64_kernel_sync_entry(frame: &mut KernelFrame) {
+    let (esr, far): (u64, u64);
+    unsafe {
+        asm!(
+            "mrs {}, esr_el1",
+            "mrs {}, far_el1",
+            out(reg) esr,
+            out(reg) far,
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+    let class = ((esr >> ESR_EXCEPTION_CLASS_SHIFT) & ESR_EXCEPTION_CLASS_MASK) as u8;
+    if class == DATA_ABORT_CURRENT_EL_EXCEPTION_CLASS && uaccess::fixup(frame, far) {
+        return;
+    }
+    aarch64_current_el_sync_entry(esr, frame.elr, far)
 }
 
 #[unsafe(no_mangle)]

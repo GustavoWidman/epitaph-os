@@ -45,7 +45,7 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
                 timeout if command == FUTEX_WAIT => Some(deadline_after(read_duration(timeout)?)),
                 timeout => Some(absolute_deadline(timeout, realtime)?),
             };
-            futex::wait(&mm, address, key, val, bitset, deadline)
+            futex::wait(address, key, val, bitset, deadline)
         }
         FUTEX_WAKE => futex::wake(key, val, MATCH_ANY),
         FUTEX_WAKE_BITSET => futex::wake(key, val, val3),
@@ -56,7 +56,7 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
             }
             let to = futex::key(&mm, address2, private)?;
             let expected = (command == FUTEX_CMP_REQUEUE).then_some(val3);
-            futex::requeue(&mm, address, key, to, val, requeue_count, expected)
+            futex::requeue(address, key, to, val, requeue_count, expected)
         }
         _ => Err(Errno::ENOSYS),
     }

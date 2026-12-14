@@ -1,0 +1,156 @@
+//! Copies through user addresses with the address space loaded on the
+//! CPU: a fault inside one resolves as a fault from user mode would, or
+//! ends the copy at the first byte out of reach.
+
+use super::{check, Test, TestResult};
+use crate::{
+    mm::user::{self, AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
+    mm::{VirtAddr, PAGE_SIZE},
+    uaccess,
+};
+
+const PAGE: u64 = PAGE_SIZE as u64;
+const RW: Protection = Protection::READ.union(Protection::WRITE);
+
+pub(super) const TESTS: &[Test] = &[
+    ("partial_copy", partial_copy),
+    ("read_only", read_only),
+    ("no_access", no_access),
+    ("copy_on_write", copy_on_write),
+];
+
+/// Runs `test` with `space` loaded on this CPU.
+fn loaded(
+    mut space: AddressSpace,
+    test: impl FnOnce(&mut AddressSpace) -> TestResult,
+) -> TestResult {
+    space.activate();
+    let result = test(&mut space);
+    user::deactivate();
+    result
+}
+
+fn map(space: &mut AddressSpace, pages: u64, protection: Protection) -> Result<u64, &'static str> {
+    space
+        .map(
+            Placement::Anywhere,
+            (pages * PAGE) as usize,
+            protection,
+            Sharing::Private,
+            Backing::Anonymous,
+            VmaName::Anonymous,
+        )
+        .map(VirtAddr::as_u64)
+        .map_err(|_| "mmap failed")
+}
+
+fn new_space() -> Result<AddressSpace, &'static str> {
+    AddressSpace::new().map_err(|_| "no memory for an address space")
+}
+
+/// A copy that runs into an unmapped page stops at it, both ways, and a
+/// copy that starts there copies nothing.
+fn partial_copy() -> TestResult {
+    let mut space = new_space()?;
+    let base = map(&mut space, 2, RW)?;
+    space
+        .unmap(VirtAddr::new(base + PAGE), PAGE_SIZE)
+        .map_err(|_| "munmap failed")?;
+    loaded(space, |mm| {
+        let data = [0x5a; 3 * PAGE_SIZE];
+        check(
+            uaccess::copy_to_user_in(mm, base + PAGE - 100, &data) == 100,
+            "a copy to user memory across an unmapped page did not stop at it",
+        )?;
+        let mut back = [0u8; 3 * PAGE_SIZE];
+        check(
+            uaccess::copy_from_user_in(mm, base + PAGE - 100, &mut back) == 100,
+            "a copy from user memory across an unmapped page did not stop at it",
+        )?;
+        check(
+            back[..100] == data[..100],
+            "the bytes before the hole came back wrong",
+        )?;
+        check(
+            uaccess::copy_to_user_in(mm, base + PAGE, &data[..10]) == 0,
+            "a copy into an unmapped page copied something",
+        )
+    })
+}
+
+/// A read-only page takes no write, and still reads.
+fn read_only() -> TestResult {
+    let mut space = new_space()?;
+    let base = map(&mut space, 1, Protection::READ)?;
+    loaded(space, |mm| {
+        check(
+            uaccess::copy_to_user_in(mm, base, b"x") == 0,
+            "a copy into a read-only page succeeded",
+        )?;
+        let mut byte = [1u8];
+        check(
+            uaccess::copy_from_user_in(mm, base, &mut byte) == 1 && byte == [0],
+            "a read-only page did not read as zero",
+        )
+    })
+}
+
+/// A `PROT_NONE` page that holds data keeps it from the kernel's copies
+/// too, and gives it back once readable again.
+fn no_access() -> TestResult {
+    let mut space = new_space()?;
+    let base = map(&mut space, 1, RW)?;
+    space
+        .copy_to_user(VirtAddr::new(base), b"kept")
+        .map_err(|_| "writing the page failed")?;
+    space
+        .protect(VirtAddr::new(base), PAGE_SIZE, Protection::NONE)
+        .map_err(|_| "mprotect failed")?;
+    loaded(space, |mm| {
+        let mut bytes = [0u8; 4];
+        check(
+            uaccess::copy_from_user_in(mm, base, &mut bytes) == 0,
+            "a copy from a PROT_NONE page succeeded",
+        )?;
+        check(
+            uaccess::copy_to_user_in(mm, base, b"lost") == 0,
+            "a copy into a PROT_NONE page succeeded",
+        )?;
+        mm.protect(VirtAddr::new(base), PAGE_SIZE, Protection::READ)
+            .map_err(|_| "mprotect back failed")?;
+        check(
+            uaccess::copy_from_user_in(mm, base, &mut bytes) == 4 && bytes == *b"kept",
+            "a PROT_NONE page lost its contents",
+        )
+    })
+}
+
+/// A copy into a page that `fork` made copy-on-write gives the loaded
+/// address space its own copy and leaves the other one's alone.
+fn copy_on_write() -> TestResult {
+    let mut parent = new_space()?;
+    let base = map(&mut parent, 1, RW)?;
+    parent
+        .copy_to_user(VirtAddr::new(base), b"parent")
+        .map_err(|_| "writing the parent failed")?;
+    let mut child = parent.fork().map_err(|_| "fork failed")?;
+    loaded(parent, |mm| {
+        check(
+            uaccess::copy_to_user_in(mm, base, b"after!") == 6,
+            "a copy into a copy-on-write page failed",
+        )?;
+        let mut bytes = [0u8; 6];
+        check(
+            uaccess::copy_from_user_in(mm, base, &mut bytes) == 6 && bytes == *b"after!",
+            "the loaded address space does not see its own copy",
+        )
+    })?;
+    let mut bytes = [0u8; 6];
+    child
+        .copy_from_user(VirtAddr::new(base), &mut bytes)
+        .map_err(|_| "reading the child failed")?;
+    check(
+        bytes == *b"parent",
+        "a copy after fork reached the other address space",
+    )
+}

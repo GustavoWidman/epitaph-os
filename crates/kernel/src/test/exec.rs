@@ -9,6 +9,7 @@ use crate::{
     },
     initrd,
     mm::{self, user, VirtAddr},
+    uaccess,
 };
 
 const PATH: &[u8] = b"/bin/busybox";
@@ -204,8 +205,10 @@ fn static_busybox(busybox: &[u8]) -> TestResult {
     )?;
     // The same bytes through the CPU's own translation of the user half.
     image.address_space.activate();
-    let seen = unsafe { core::slice::from_raw_parts(elf.entry as *const u8, 64) } == expected;
+    let mut seen = [0u8; 64];
+    let copied = uaccess::copy_from_user_in(&mut image.address_space, elf.entry, &mut seen);
     user::deactivate();
+    let seen = copied == seen.len() && seen == expected;
     check(
         seen,
         "the active address space shows other bytes at the entry",

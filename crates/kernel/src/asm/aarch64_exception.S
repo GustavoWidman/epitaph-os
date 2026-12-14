@@ -1,6 +1,7 @@
 .arch_extension fp
 .arch_extension simd
 .extern aarch64_current_el_sync_entry
+.extern aarch64_kernel_sync_entry
 .extern aarch64_unhandled_exception_entry
 .extern aarch64_irq_entry
 .extern aarch64_el0_sync_entry
@@ -38,8 +39,7 @@ aarch64_exception_vectors:
     b aarch64_unhandled_exception_entry
 
     .balign 128
-    save_exception_registers x0, x1, x2
-    b aarch64_current_el_sync_entry
+    b aarch64_kernel_sync
     .balign 128
     b aarch64_irq_from_kernel
     .balign 128
@@ -98,6 +98,7 @@ aarch64_irq_from_kernel:
     mrs x1, spsr_el1
     stp x0, x1, [sp, #160]
     bl aarch64_irq_entry
+aarch64_return_to_el1:
     ldp x0, x1, [sp, #160]
     msr elr_el1, x0
     msr spsr_el1, x1
@@ -113,6 +114,28 @@ aarch64_irq_from_kernel:
     ldp x0, x1, [sp, #0]
     add sp, sp, #176
     eret
+
+// A synchronous exception taken at EL1 on SP_EL1. Saves what the call may
+// clobber, plus ELR and SPSR, in the layout of `uaccess::KernelFrame`, so
+// that a fault in a user-access routine can resume at its fixup.
+aarch64_kernel_sync:
+    sub sp, sp, #176
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x30, [sp, #144]
+    mrs x0, elr_el1
+    mrs x1, spsr_el1
+    stp x0, x1, [sp, #160]
+    mov x0, sp
+    bl aarch64_kernel_sync_entry
+    b aarch64_return_to_el1
 
 // An exception from EL0 lands on SP_EL1, the top of the task's kernel
 // stack, and saves the whole user register file there.

@@ -15,6 +15,7 @@ mod platform;
 mod serial;
 mod signal;
 mod smp;
+pub mod uaccess;
 mod user;
 
 pub use gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};

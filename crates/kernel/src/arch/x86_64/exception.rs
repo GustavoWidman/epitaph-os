@@ -15,6 +15,7 @@ use crate::process::signal;
 use super::{
     apic, gdt,
     idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell},
+    uaccess,
     user::TrapFrame,
 };
 
@@ -145,6 +146,9 @@ pub(crate) fn run_probe_loop() -> ! {
 extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
     let vector = frame.vector as u8;
     if vector >= FIRST_IRQ_VECTOR {
+        if frame.is_from_user() {
+            uaccess::close_user_pages();
+        }
         apic::handle_irq(vector);
         if frame.is_from_user() {
             crate::trap::return_to_user(frame);
@@ -152,8 +156,12 @@ extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
         return;
     }
     if !frame.is_from_user() {
+        if vector == PAGE_FAULT_VECTOR && uaccess::fixup(frame, read_cr2()) {
+            return;
+        }
         report_kernel_exception(frame);
     }
+    uaccess::close_user_pages();
     match vector {
         PAGE_FAULT_VECTOR => {
             let access = if frame.error_code & PAGE_FAULT_INSTRUCTION != 0 {

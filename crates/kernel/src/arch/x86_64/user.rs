@@ -230,6 +230,7 @@ pub(super) fn init_cpu() {
         cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
         asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
     }
+    super::uaccess::init_cpu();
     write_msr(IA32_EFER, read_msr(IA32_EFER) | EFER_SCE);
     // `syscall` loads CS from STAR[47:32] and SS from that plus 8; `sysret`
     // loads them from STAR[63:48] plus 16 and plus 8.

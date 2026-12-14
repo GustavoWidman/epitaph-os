@@ -1,27 +1,214 @@
 //! Copies between the kernel and the calling thread's user memory. Each
-//! goes through the address space's tables, so a bad pointer is `EFAULT`
-//! and never a kernel fault.
+//! goes straight through the user address, with the thread's address
+//! space loaded, in an architecture routine whose faults resume at a fixup
+//! instead of stopping the kernel. The fault then resolves the way one
+//! from user mode would, through the address space, and the copy goes on
+//! from where it stopped; a fault that does not resolve ends the copy at
+//! the first byte it could not reach.
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
+use core::slice;
 
 use abi::{Errno, Pod};
 
-use crate::{mm::VirtAddr, process};
+#[cfg(feature = "ktest")]
+use crate::mm::user::AddressSpace;
+use crate::{
+    mm::{user::Access, VirtAddr, PAGE_SIZE, USER_END},
+    process,
+};
+
+/// What an architecture routine returns: the bytes it did not copy and,
+/// when that is not zero, the address it faulted on.
+#[repr(C)]
+pub struct Copied {
+    pub left: usize,
+    pub fault: u64,
+}
+
+/// How a copy resolves a fault on a user page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolve {
+    /// As a fault from user mode would, reading a file page in if it must.
+    Sleeping,
+    /// Without sleeping, for a caller that holds a spin lock: a page that
+    /// must be read in ends the copy.
+    Atomic,
+}
+
+/// The bytes `copy` moved before the first it could not reach, out of
+/// `len`. `copy(done, bytewise)` copies from byte `done` on, a byte at a
+/// time when `bytewise`, which finds the exact end of what is reachable
+/// once a fault does not resolve.
+fn run(
+    len: usize,
+    resolve: &mut dyn FnMut(VirtAddr) -> bool,
+    mut copy: impl FnMut(usize, bool) -> Copied,
+) -> usize {
+    let mut done = 0;
+    let mut bytewise = false;
+    let mut last_fault = None;
+    loop {
+        let copied = copy(done, bytewise);
+        done = len - copied.left;
+        if copied.left == 0 {
+            return len;
+        }
+        assert!(
+            copied.fault < USER_END,
+            "a user copy faulted on kernel address {:#x}",
+            copied.fault
+        );
+        if last_fault != Some(copied.fault) && resolve(VirtAddr::new(copied.fault)) {
+            last_fault = Some(copied.fault);
+            continue;
+        }
+        if bytewise {
+            return done;
+        }
+        bytewise = true;
+        last_fault = None;
+    }
+}
+
+/// Resolves a fault in the calling thread's address space as a fault from
+/// user mode would. It looks the address space up only once a copy faults.
+fn resolve_current(access: Access, resolve: Resolve) -> impl FnMut(VirtAddr) -> bool {
+    let mut mm = None;
+    move |address| {
+        let mm = mm.get_or_insert_with(|| process::current().thread().mm());
+        match resolve {
+            Resolve::Sleeping => mm.with_faults(|space| space.handle_fault(address, access)),
+            Resolve::Atomic => mm.with(|space| {
+                let resolved = space.handle_fault(address, access);
+                space.take_missing();
+                resolved
+            }),
+        }
+        .is_ok()
+    }
+}
+
+fn user_range(address: u64, len: usize) -> bool {
+    address
+        .checked_add(len as u64)
+        .is_some_and(|end| end <= USER_END)
+}
+
+/// Copies `dst.len()` bytes from user memory at `src`, and returns how many
+/// it copied before the first it could not read.
+fn copy_from_user_with(
+    src: u64,
+    dst: &mut [u8],
+    resolve: &mut dyn FnMut(VirtAddr) -> bool,
+) -> usize {
+    let len = dst.len();
+    if len == 0 || !user_range(src, len) {
+        return 0;
+    }
+    let dst = dst.as_mut_ptr();
+    run(len, resolve, |done, bytewise| {
+        let (to, from, left) = unsafe { (dst.add(done), (src as *const u8).add(done), len - done) };
+        unsafe { raw_copy_from(to, from, left, bytewise) }
+    })
+}
+
+/// Copies `src` to user memory at `dst`, and returns how many bytes it
+/// copied before the first it could not write.
+pub fn copy_to_user_partial(dst: u64, src: &[u8]) -> usize {
+    if src.is_empty() || !user_range(dst, src.len()) {
+        return 0;
+    }
+    copy_to_user_with(
+        dst,
+        src,
+        &mut resolve_current(Access::Write, Resolve::Sleeping),
+    )
+}
+
+fn copy_to_user_with(dst: u64, src: &[u8], resolve: &mut dyn FnMut(VirtAddr) -> bool) -> usize {
+    let len = src.len();
+    if len == 0 || !user_range(dst, len) {
+        return 0;
+    }
+    let src = src.as_ptr();
+    run(len, resolve, |done, bytewise| {
+        let (to, from, left) = unsafe { ((dst as *mut u8).add(done), src.add(done), len - done) };
+        unsafe { raw_copy_to(to, from, left, bytewise) }
+    })
+}
 
 pub fn copy_from_user(src: u64, dst: &mut [u8]) -> Result<(), Errno> {
-    let mm = process::current().thread().mm();
-    mm.with_faults(|space| space.copy_from_user(VirtAddr::new(src), dst))
+    copy_from_current(src, dst, Resolve::Sleeping)
+}
+
+fn copy_from_current(src: u64, dst: &mut [u8], resolve: Resolve) -> Result<(), Errno> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    if !user_range(src, dst.len()) {
+        return Err(Errno::EFAULT);
+    }
+    let mut resolve = resolve_current(Access::Read, resolve);
+    whole(copy_from_user_with(src, dst, &mut resolve), dst.len())
 }
 
 pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), Errno> {
-    let mm = process::current().thread().mm();
-    mm.with_faults(|space| space.copy_to_user(VirtAddr::new(dst), src))
+    whole(copy_to_user_partial(dst, src), src.len())
+}
+
+fn whole(copied: usize, len: usize) -> Result<(), Errno> {
+    if copied == len {
+        Ok(())
+    } else {
+        Err(Errno::EFAULT)
+    }
+}
+
+/// `len` bytes from user memory at `src`, in a buffer the copy fills
+/// without zeroing it first.
+pub fn read_vec(src: u64, len: usize) -> Result<Vec<u8>, Errno> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
+    let spare = unsafe { slice::from_raw_parts_mut(bytes.as_mut_ptr(), len) };
+    copy_from_user(src, spare)?;
+    unsafe { bytes.set_len(len) };
+    Ok(bytes)
 }
 
 pub fn read<T: Pod>(src: u64) -> Result<T, Errno> {
-    let mut bytes = vec![0u8; size_of::<T>()];
-    copy_from_user(src, &mut bytes)?;
-    Ok(T::read_from(&bytes).expect("buffer holds a whole value"))
+    read_with(src, Resolve::Sleeping)
+}
+
+/// Reads a value like [`read`], from a caller that holds a spin lock: a
+/// page that is not in memory fails with `EFAULT` rather than sleep.
+pub fn read_atomic<T: Pod>(src: u64) -> Result<T, Errno> {
+    read_with(src, Resolve::Atomic)
+}
+
+fn read_with<T: Pod>(src: u64, resolve: Resolve) -> Result<T, Errno> {
+    let mut value = T::zeroed();
+    let bytes = unsafe { slice::from_raw_parts_mut((&raw mut value).cast::<u8>(), size_of::<T>()) };
+    copy_from_current(src, bytes, resolve)?;
+    Ok(value)
+}
+
+/// Copies to user memory like [`copy_to_user_partial`], with `space`
+/// loaded on this CPU but not the calling thread's.
+#[cfg(feature = "ktest")]
+pub fn copy_to_user_in(space: &mut AddressSpace, dst: u64, src: &[u8]) -> usize {
+    copy_to_user_with(dst, src, &mut |address| {
+        space.handle_fault(address, Access::Write).is_ok()
+    })
+}
+
+/// Copies from user memory like [`copy_from_user`], with `space` loaded on
+/// this CPU but not the calling thread's, and returns the bytes copied.
+#[cfg(feature = "ktest")]
+pub fn copy_from_user_in(space: &mut AddressSpace, src: u64, dst: &mut [u8]) -> usize {
+    copy_from_user_with(src, dst, &mut |address| {
+        space.handle_fault(address, Access::Read).is_ok()
+    })
 }
 
 pub fn write<T: Pod>(dst: u64, value: &T) -> Result<(), Errno> {
@@ -29,7 +216,62 @@ pub fn write<T: Pod>(dst: u64, value: &T) -> Result<(), Errno> {
 }
 
 /// The NUL-terminated string at `src`, `ENAMETOOLONG` past `max` bytes.
+/// It reads a piece at a time, never across a page boundary, so it never
+/// reads past the page that holds the NUL.
 pub fn read_c_string(src: u64, max: usize) -> Result<Vec<u8>, Errno> {
-    let mm = process::current().thread().mm();
-    mm.with_faults(|space| space.read_c_string(VirtAddr::new(src), max))
+    let len = max.min(USER_END.saturating_sub(src) as usize);
+    let mut string = Vec::new();
+    let mut page = [0u8; 256];
+    while string.len() < len {
+        let at = src + string.len() as u64;
+        let chunk = (PAGE_SIZE - (at as usize % PAGE_SIZE))
+            .min(page.len())
+            .min(len - string.len());
+        copy_from_user(at, &mut page[..chunk])?;
+        if let Some(nul) = page[..chunk].iter().position(|&byte| byte == 0) {
+            string.extend_from_slice(&page[..nul]);
+            return Ok(string);
+        }
+        string.extend_from_slice(&page[..chunk]);
+    }
+    if len < max {
+        Err(Errno::EFAULT)
+    } else {
+        Err(Errno::ENAMETOOLONG)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn raw_copy_from(dst: *mut u8, src: *const u8, len: usize, bytewise: bool) -> Copied {
+    use crate::arch::x86_64::uaccess;
+    if bytewise {
+        unsafe { uaccess::copy_bytes(dst, src, len) }
+    } else {
+        unsafe { uaccess::copy(dst, src, len) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn raw_copy_to(dst: *mut u8, src: *const u8, len: usize, bytewise: bool) -> Copied {
+    unsafe { raw_copy_from(dst, src, len, bytewise) }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn raw_copy_from(dst: *mut u8, src: *const u8, len: usize, bytewise: bool) -> Copied {
+    use crate::arch::aarch64::uaccess;
+    if bytewise {
+        unsafe { uaccess::copy_from_bytes(dst, src, len) }
+    } else {
+        unsafe { uaccess::copy_from(dst, src, len) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn raw_copy_to(dst: *mut u8, src: *const u8, len: usize, bytewise: bool) -> Copied {
+    use crate::arch::aarch64::uaccess;
+    if bytewise {
+        unsafe { uaccess::copy_to_bytes(dst, src, len) }
+    } else {
+        unsafe { uaccess::copy_to(dst, src, len) }
+    }
 }
