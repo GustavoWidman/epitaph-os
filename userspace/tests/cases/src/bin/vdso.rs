@@ -20,8 +20,6 @@ const CLOCK_MONOTONIC: c_int = 1;
 const SYS_CLOCK_GETTIME: c_long = 228;
 #[cfg(target_arch = "aarch64")]
 const SYS_CLOCK_GETTIME: c_long = 113;
-/// How far apart the vDSO and the system call may read the realtime clock.
-const REALTIME_SLACK_NS: i128 = 1_000_000;
 
 #[repr(C)]
 #[derive(Default)]
@@ -72,21 +70,18 @@ fn main() {
         fail(format!("/proc/self/maps shows no [vdso]:\n{maps}"));
     }
 
+    // Each libc read falls between two system calls: a bound on how far
+    // apart they may be would also measure how long the host stalls a vCPU.
     for _ in 0..1000 {
-        let before = syscall_now(CLOCK_MONOTONIC);
-        let vdso = libc_now(CLOCK_MONOTONIC);
-        let after = syscall_now(CLOCK_MONOTONIC);
-        if !(before <= vdso && vdso <= after) {
-            fail(format!(
-                "the monotonic clock read {vdso} between system calls that read {before} and {after}"
-            ));
-        }
-        let realtime = libc_now(CLOCK_REALTIME);
-        let system = syscall_now(CLOCK_REALTIME);
-        if (system - realtime).abs() > REALTIME_SLACK_NS {
-            fail(format!(
-                "the realtime clock read {realtime} and the system call {system}"
-            ));
+        for (clock, name) in [(CLOCK_MONOTONIC, "monotonic"), (CLOCK_REALTIME, "realtime")] {
+            let before = syscall_now(clock);
+            let vdso = libc_now(clock);
+            let after = syscall_now(clock);
+            if !(before <= vdso && vdso <= after) {
+                fail(format!(
+                    "the {name} clock read {vdso} between system calls that read {before} and {after}"
+                ));
+            }
         }
     }
 
