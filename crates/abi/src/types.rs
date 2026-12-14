@@ -283,6 +283,102 @@ pod! {
     size = 128;
 }
 
+pod! {
+    /// `struct __kernel_itimerspec`, as `timerfd_settime` takes it.
+    pub struct Itimerspec {
+        pub it_interval: Timespec,
+        pub it_value: Timespec,
+    }
+    size = 32;
+}
+
+pod! {
+    /// `struct signalfd_siginfo`, what a `read` of a signalfd returns per
+    /// signal.
+    pub struct SignalfdSiginfo {
+        pub ssi_signo: u32,
+        pub ssi_errno: i32,
+        pub ssi_code: i32,
+        pub ssi_pid: u32,
+        pub ssi_uid: u32,
+        pub ssi_fd: i32,
+        pub ssi_tid: u32,
+        pub ssi_band: u32,
+        pub ssi_overrun: u32,
+        pub ssi_trapno: u32,
+        pub ssi_status: i32,
+        pub ssi_int: i32,
+        pub ssi_ptr: u64,
+        pub ssi_utime: u64,
+        pub ssi_stime: u64,
+        pub ssi_addr: u64,
+        pub ssi_addr_lsb: u16,
+        pub __pad2: u16,
+        pub ssi_syscall: i32,
+        pub ssi_call_addr: u64,
+        pub ssi_arch: u32,
+        pub __pad: [u8; 28],
+    }
+    size = 128;
+}
+
+pod! {
+    /// `struct sockaddr_un`.
+    pub struct SockaddrUn {
+        pub sun_family: u16,
+        pub sun_path: [u8; 108],
+    }
+    size = 110;
+}
+
+pod! {
+    /// `struct ucred`: the credentials of `SO_PEERCRED` and
+    /// `SCM_CREDENTIALS`.
+    pub struct Ucred {
+        pub pid: i32,
+        pub uid: u32,
+        pub gid: u32,
+    }
+    size = 12;
+}
+
+pod! {
+    /// `struct user_msghdr`, the message of `sendmsg` and `recvmsg`.
+    pub struct Msghdr {
+        pub msg_name: u64,
+        pub msg_namelen: u32,
+        pub _pad0: u32,
+        pub msg_iov: u64,
+        pub msg_iovlen: u64,
+        pub msg_control: u64,
+        pub msg_controllen: u64,
+        pub msg_flags: u32,
+        pub _pad1: u32,
+    }
+    size = 56;
+}
+
+pod! {
+    /// `struct mmsghdr` of `sendmmsg` and `recvmmsg`.
+    pub struct Mmsghdr {
+        pub msg_hdr: Msghdr,
+        pub msg_len: u32,
+        pub _pad: u32,
+    }
+    size = 64;
+}
+
+pod! {
+    /// `struct cmsghdr`, the header of one control message. Its data
+    /// follows at the next 8-byte boundary.
+    pub struct Cmsghdr {
+        pub cmsg_len: u64,
+        pub cmsg_level: i32,
+        pub cmsg_type: i32,
+    }
+    size = 16;
+}
+
 /// File metadata in canonical form. Each personality encodes it into its own
 /// `struct stat` with [`Stat::encode`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

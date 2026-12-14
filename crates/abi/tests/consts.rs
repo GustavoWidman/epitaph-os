@@ -3,9 +3,10 @@ mod common;
 use std::collections::BTreeSet;
 
 use abi::{
-    aarch64, x86_64, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, Errno, FcntlCmd,
-    FlushQueue, InputFlags, Ioctl, LocalFlags, MapFlags, OpenFlags, OutputFlags, Personality,
-    ProtFlags, SigactionFlags, Signal, AT_FDCWD,
+    aarch64, x86_64, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
+    Errno, EventFlags, FcntlCmd, FlushQueue, InputFlags, Ioctl, LocalFlags, MapFlags, MemfdFlags,
+    OpenFlags, OutputFlags, Personality, ProtFlags, Seals, SigactionFlags, Signal, SocketOption,
+    AT_FDCWD,
 };
 use common::{defines, read_header, CheckFile};
 
@@ -147,6 +148,12 @@ fn shared_constants_match_both_headers() {
                 "asm/termbits.h",
                 "asm/ioctls.h",
                 "asm/sigcontext.h",
+                "linux/eventpoll.h",
+                "linux/eventfd.h",
+                "linux/timerfd.h",
+                "linux/signalfd.h",
+                "linux/memfd.h",
+                "asm/socket.h",
             ],
         );
         file.value("AT_FDCWD", AT_FDCWD.into());
@@ -165,6 +172,12 @@ fn shared_constants_match_both_headers() {
         check_group(&mut file, personality, LocalFlags::ALL, |v| v.0.into());
         check_group(&mut file, personality, ControlChar::ALL, |v| v.0 as i64);
         check_group(&mut file, personality, FlushQueue::ALL, |v| v.0.into());
+        check_group(&mut file, personality, EpollFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, EpollCtl::ALL, |v| v.0.into());
+        check_group(&mut file, personality, EventFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, MemfdFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, Seals::ALL, |v| v.0.into());
+        check_group(&mut file, personality, SocketOption::ALL, |v| v.0.into());
         file.value("MINSIGSTKSZ", personality.min_sigstksz() as i64);
         file.value("SIGSTKSZ", personality.sigstksz() as i64);
         match personality {
