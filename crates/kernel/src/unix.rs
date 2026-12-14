@@ -1,0 +1,1064 @@
+//! `AF_UNIX` sockets: stream, datagram and sequenced-packet sockets on
+//! one machine, named by a socket inode in the filesystem or by a name in
+//! the abstract namespace.
+//!
+//! Every socket owns a receive queue of messages. A sender puts a message
+//! on its peer's queue, or on the queue of the socket a datagram is
+//! addressed to, and announces `IN` there; a reader takes from its own
+//! queue and announces `OUT` to itself and its peer, whose writability the
+//! queue's room decides. A message carries its bytes, the open files of
+//! `SCM_RIGHTS`, which it holds by reference until they are received, and
+//! the sender's credentials.
+//!
+//! A queue holds at most the sender's send buffer, counting a fixed
+//! overhead per message, so no process pins more kernel memory than that
+//! per socket it can reach. A stream reader joins messages, but stops
+//! after one that carried descriptors, so they arrive with their bytes.
+//!
+//! A connected socket and its peer hold each other; closing either breaks
+//! the pair. A socket in flight inside its own queue is not collected.
+
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    format,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use abi::{Errno, Ioctl, Signal, Ucred};
+use vfs::{AnonymousInode, Dev, FileOps, OpenFile, Path, PollEvents, PollHead};
+
+use crate::{
+    poll::Head,
+    process::{
+        current,
+        signal::{self, Restart, SI_USER},
+    },
+    sync::IrqSpinLock,
+    uaccess,
+};
+
+/// Linux's default `SO_SNDBUF` and `SO_RCVBUF`.
+pub const DEFAULT_BUFFER: usize = 212_992;
+/// The largest `SO_SNDBUF` and `SO_RCVBUF` before doubling, Linux's
+/// `wmem_max`.
+pub const MAX_BUFFER: usize = 212_992;
+/// The smallest send buffer, Linux's `SOCK_MIN_SNDBUF`.
+pub const MIN_BUFFER: usize = 4_608;
+/// What a message costs in a queue besides its bytes.
+const MESSAGE_OVERHEAD: usize = 256;
+/// The most bytes one stream message carries.
+const STREAM_CHUNK: usize = 64 * 1024;
+
+const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
+const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
+const HANGUP: PollEvents = PollEvents(
+    PollEvents::IN.0
+        | PollEvents::RDNORM.0
+        | PollEvents::OUT.0
+        | PollEvents::WRNORM.0
+        | PollEvents::RDHUP.0
+        | PollEvents::HUP.0,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Stream,
+    Datagram,
+    SeqPacket,
+}
+
+impl Kind {
+    pub fn from_raw(raw: u32) -> Option<Kind> {
+        match raw {
+            abi::socket::SOCK_STREAM => Some(Kind::Stream),
+            abi::socket::SOCK_DGRAM => Some(Kind::Datagram),
+            abi::socket::SOCK_SEQPACKET => Some(Kind::SeqPacket),
+            _ => None,
+        }
+    }
+
+    pub fn raw(self) -> u32 {
+        match self {
+            Kind::Stream => abi::socket::SOCK_STREAM,
+            Kind::Datagram => abi::socket::SOCK_DGRAM,
+            Kind::SeqPacket => abi::socket::SOCK_SEQPACKET,
+        }
+    }
+
+    fn connected(self) -> bool {
+        self != Kind::Datagram
+    }
+}
+
+/// A socket name as a program spells it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Address {
+    #[default]
+    Unnamed,
+    /// A filesystem path, without its NUL.
+    Path(Vec<u8>),
+    /// A name in the abstract namespace, without the leading NUL.
+    Abstract(Vec<u8>),
+}
+
+/// Where a bound socket is found.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    /// The socket inode's address, which the bound socket keeps alive.
+    Inode(usize),
+    Abstract(Vec<u8>),
+}
+
+static NAMES: IrqSpinLock<BTreeMap<Key, Weak<Socket>>> = IrqSpinLock::new(BTreeMap::new());
+
+fn inode_key(path: &Path) -> Key {
+    Key::Inode(Arc::as_ptr(path.inode()) as *const () as usize)
+}
+
+/// One message in a receive queue.
+struct Message {
+    data: Vec<u8>,
+    /// How much of `data` a stream reader has taken.
+    taken: usize,
+    rights: Vec<Arc<OpenFile>>,
+    cred: Ucred,
+    from: Address,
+}
+
+impl Message {
+    fn charge(&self) -> usize {
+        self.data.len() + MESSAGE_OVERHEAD
+    }
+
+    fn left(&self) -> &[u8] {
+        &self.data[self.taken..]
+    }
+}
+
+enum Role {
+    /// Not connected: a new socket, or a datagram socket without a default
+    /// peer.
+    Unconnected,
+    Listening {
+        backlog: usize,
+        /// Server ends of connections, waiting for `accept`.
+        pending: VecDeque<Arc<Socket>>,
+    },
+    /// A stream or sequenced-packet socket's peer, or a datagram socket's
+    /// default destination.
+    Connected(Arc<Socket>),
+    /// A connection whose peer has gone.
+    Disconnected,
+}
+
+struct State {
+    role: Role,
+    address: Address,
+    /// The socket inode of a path the socket is bound to.
+    bound: Option<Path>,
+    queue: VecDeque<Message>,
+    /// What the queue's messages cost.
+    queued: usize,
+    send_buffer: usize,
+    receive_buffer: usize,
+    pass_cred: bool,
+    /// No more to read: `SHUT_RD`, or the peer's `SHUT_WR` or close.
+    read_shut: bool,
+    /// No more to write: `SHUT_WR`, or the peer's `SHUT_RD` or close.
+    write_shut: bool,
+    peer_cred: Option<Ucred>,
+    /// What `SO_ERROR` takes.
+    error: Option<Errno>,
+    closed: bool,
+}
+
+pub struct Socket {
+    me: Weak<Socket>,
+    kind: Kind,
+    state: IrqSpinLock<State>,
+    head: Arc<Head>,
+}
+
+/// What a sender attaches to its bytes.
+#[derive(Default)]
+pub struct Ancillary {
+    pub rights: Vec<Arc<OpenFile>>,
+    /// `SCM_CREDENTIALS`, checked by the caller.
+    pub cred: Option<Ucred>,
+}
+
+/// What a receive got.
+pub struct Received {
+    /// Bytes copied to the buffer.
+    pub copied: usize,
+    /// The whole message's length, larger than `copied` when it was cut.
+    pub length: usize,
+    pub rights: Vec<Arc<OpenFile>>,
+    /// The sender's credentials, when the socket passes them.
+    pub cred: Option<Ucred>,
+    pub from: Address,
+}
+
+/// `send` and `recv` flags the sockets act on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Flags {
+    pub peek: bool,
+    pub dont_wait: bool,
+    pub no_signal: bool,
+    pub wait_all: bool,
+}
+
+/// The credentials of the calling process, as a socket records them.
+pub fn caller_cred() -> Ucred {
+    let current = current();
+    let process = current.process();
+    let cred = process.cred();
+    Ucred {
+        pid: process.pid(),
+        uid: cred.euid,
+        gid: cred.egid,
+    }
+}
+
+fn caller_scm_cred() -> Ucred {
+    let current = current();
+    let process = current.process();
+    let cred = process.cred();
+    Ucred {
+        pid: process.pid(),
+        uid: cred.uid,
+        gid: cred.gid,
+    }
+}
+
+impl Socket {
+    pub fn new(kind: Kind) -> Arc<Socket> {
+        Arc::new_cyclic(|me| Socket {
+            me: me.clone(),
+            kind,
+            state: IrqSpinLock::new(State {
+                role: Role::Unconnected,
+                address: Address::Unnamed,
+                bound: None,
+                queue: VecDeque::new(),
+                queued: 0,
+                send_buffer: DEFAULT_BUFFER,
+                receive_buffer: DEFAULT_BUFFER,
+                pass_cred: false,
+                read_shut: false,
+                write_shut: false,
+                peer_cred: None,
+                error: None,
+                closed: false,
+            }),
+            head: Arc::new(Head::new()),
+        })
+    }
+
+    /// Two sockets connected to each other, as `socketpair` makes.
+    pub fn pair(kind: Kind) -> (Arc<Socket>, Arc<Socket>) {
+        let (a, b) = (Socket::new(kind), Socket::new(kind));
+        let cred = caller_cred();
+        {
+            let mut state = a.state.lock();
+            state.role = Role::Connected(b.clone());
+            state.peer_cred = Some(cred);
+        }
+        {
+            let mut state = b.state.lock();
+            state.role = Role::Connected(a.clone());
+            state.peer_cred = Some(cred);
+        }
+        (a, b)
+    }
+
+    fn this(&self) -> Arc<Socket> {
+        self.me.upgrade().expect("a socket is alive while in use")
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    fn peer(&self) -> Option<Arc<Socket>> {
+        match &self.state.lock().role {
+            Role::Connected(peer) => Some(peer.clone()),
+            _ => None,
+        }
+    }
+
+    /// `bind`. A path makes a socket inode through `make_node`, which
+    /// fails with `EEXIST` when the name is taken.
+    pub fn bind(
+        &self,
+        address: Address,
+        make_node: impl FnOnce(&[u8]) -> Result<Path, Errno>,
+    ) -> Result<(), Errno> {
+        if !matches!(self.state.lock().address, Address::Unnamed) {
+            return Err(Errno::EINVAL);
+        }
+        let address = match address {
+            Address::Unnamed => Address::Abstract(autobind_name()),
+            named => named,
+        };
+        let (key, bound) = match &address {
+            Address::Path(path) => {
+                let node = make_node(path).map_err(|err| match err {
+                    Errno::EEXIST => Errno::EADDRINUSE,
+                    other => other,
+                })?;
+                (inode_key(&node), Some(node))
+            }
+            Address::Abstract(name) => (Key::Abstract(name.clone()), None),
+            Address::Unnamed => unreachable!("an unnamed bind picks a name"),
+        };
+        {
+            let mut names = NAMES.lock();
+            if names
+                .get(&key)
+                .is_some_and(|other| other.strong_count() > 0)
+            {
+                return Err(Errno::EADDRINUSE);
+            }
+            names.insert(key, self.me.clone());
+        }
+        let mut state = self.state.lock();
+        state.address = address;
+        state.bound = bound;
+        Ok(())
+    }
+
+    pub fn address(&self) -> Address {
+        self.state.lock().address.clone()
+    }
+
+    pub fn peer_address(&self) -> Result<Address, Errno> {
+        let peer = self.peer().ok_or(Errno::ENOTCONN)?;
+        let address = peer.address();
+        Ok(address)
+    }
+
+    pub fn listen(&self, backlog: usize) -> Result<(), Errno> {
+        if !self.kind.connected() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let mut state = self.state.lock();
+        if matches!(state.address, Address::Unnamed) {
+            return Err(Errno::EINVAL);
+        }
+        match &mut state.role {
+            Role::Unconnected => {
+                state.role = Role::Listening {
+                    backlog,
+                    pending: VecDeque::new(),
+                };
+                // A client that connects sees the listener's credentials.
+                state.peer_cred = Some(caller_cred());
+            }
+            Role::Listening { backlog: old, .. } => *old = backlog,
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(())
+    }
+
+    /// `connect`: to the socket bound at `target`, found by `find`.
+    pub fn connect(&self, target: Arc<Socket>, nonblocking: bool) -> Result<(), Errno> {
+        if target.kind != self.kind {
+            return Err(Errno::EPROTOTYPE);
+        }
+        if !self.kind.connected() {
+            if target.state.lock().closed {
+                return Err(Errno::ECONNREFUSED);
+            }
+            self.state.lock().role = Role::Connected(target);
+            return Ok(());
+        }
+        match self.state.lock().role {
+            Role::Unconnected => {}
+            Role::Listening { .. } => return Err(Errno::EINVAL),
+            Role::Connected(_) | Role::Disconnected => return Err(Errno::EISCONN),
+        }
+        let client_cred = caller_cred();
+        let server = Socket::new(self.kind);
+        {
+            let mut state = server.state.lock();
+            state.role = Role::Connected(self.this());
+            state.peer_cred = Some(client_cred);
+        }
+        let queued = |target: &Socket| -> Result<Option<Ucred>, Errno> {
+            let mut state = target.state.lock();
+            let (listener_cred, closed) = (state.peer_cred, state.closed);
+            match &mut state.role {
+                Role::Listening { backlog, pending } if !closed => {
+                    if pending.len() > *backlog {
+                        return Ok(None);
+                    }
+                    pending.push_back(server.clone());
+                    Ok(Some(listener_cred.unwrap_or(client_cred)))
+                }
+                _ => Err(Errno::ECONNREFUSED),
+            }
+        };
+        let listener_cred = match queued(&target)? {
+            Some(cred) => cred,
+            None if nonblocking => return Err(Errno::EAGAIN),
+            None => target
+                .head
+                .wait(WRITABLE, None, Restart::Sys, || queued(&target).transpose())?
+                .expect("an untimed wait ends with a value")?,
+        };
+        server.state.lock().address = target.address();
+        {
+            let mut state = self.state.lock();
+            state.role = Role::Connected(server);
+            state.peer_cred = Some(listener_cred);
+        }
+        target.head.notify(READABLE);
+        Ok(())
+    }
+
+    /// `accept`: the server end of the next connection.
+    pub fn accept(&self, nonblocking: bool) -> Result<Arc<Socket>, Errno> {
+        let next = || -> Result<Option<Arc<Socket>>, Errno> {
+            match &mut self.state.lock().role {
+                Role::Listening { pending, .. } => Ok(pending.pop_front()),
+                _ => Err(Errno::EINVAL),
+            }
+        };
+        let server = match next()? {
+            Some(server) => server,
+            None if nonblocking => return Err(Errno::EAGAIN),
+            None => self
+                .head
+                .wait(READABLE, None, Restart::Sys, || next().transpose())?
+                .expect("an untimed wait ends with a value")?,
+        };
+        self.head.notify(WRITABLE);
+        Ok(server)
+    }
+
+    pub fn shutdown(&self, how: u32) -> Result<(), Errno> {
+        let (read, write) = match how {
+            abi::socket::SHUT_RD => (true, false),
+            abi::socket::SHUT_WR => (false, true),
+            abi::socket::SHUT_RDWR => (true, true),
+            _ => return Err(Errno::EINVAL),
+        };
+        let peer = {
+            let mut state = self.state.lock();
+            match &state.role {
+                Role::Connected(peer) => {
+                    let peer = peer.clone();
+                    state.read_shut |= read;
+                    state.write_shut |= write;
+                    peer
+                }
+                _ if self.kind.connected() => return Err(Errno::ENOTCONN),
+                _ => {
+                    state.read_shut |= read;
+                    state.write_shut |= write;
+                    return Ok(());
+                }
+            }
+        };
+        if self.kind.connected() {
+            let mut state = peer.state.lock();
+            state.read_shut |= write;
+            state.write_shut |= read;
+        }
+        self.head.notify(HANGUP);
+        peer.head.notify(HANGUP);
+        Ok(())
+    }
+
+    /// `send`: `data` to the peer, or to `to` for a datagram socket.
+    pub fn send(
+        &self,
+        data: &[u8],
+        ancillary: Ancillary,
+        to: Option<Arc<Socket>>,
+        flags: Flags,
+        nonblocking: bool,
+    ) -> Result<usize, Errno> {
+        let nonblocking = nonblocking || flags.dont_wait;
+        let result = match self.kind {
+            Kind::Stream => self.send_stream(data, ancillary, nonblocking),
+            Kind::SeqPacket => {
+                let peer = self.connected_peer()?;
+                self.send_message(&peer, data, ancillary, nonblocking)
+            }
+            Kind::Datagram => {
+                let target = match to {
+                    Some(target) => target,
+                    None => self.peer().ok_or(Errno::ENOTCONN)?,
+                };
+                self.send_message(&target, data, ancillary, nonblocking)
+            }
+        };
+        if result == Err(Errno::EPIPE) && !flags.no_signal {
+            raise_sigpipe();
+        }
+        result
+    }
+
+    /// The peer a connected socket sends to; `EPIPE` once it has gone or
+    /// writing is shut down.
+    fn connected_peer(&self) -> Result<Arc<Socket>, Errno> {
+        let state = self.state.lock();
+        if state.write_shut {
+            return Err(Errno::EPIPE);
+        }
+        match &state.role {
+            Role::Connected(peer) => Ok(peer.clone()),
+            Role::Disconnected => Err(Errno::EPIPE),
+            _ => Err(Errno::ENOTCONN),
+        }
+    }
+
+    fn message(&self, data: &[u8], ancillary: Ancillary) -> Message {
+        Message {
+            data: data.to_vec(),
+            taken: 0,
+            rights: ancillary.rights,
+            cred: ancillary.cred.unwrap_or_else(caller_scm_cred),
+            from: self.address(),
+        }
+    }
+
+    /// How much of the send buffer a message to `target` may use.
+    fn limit(&self) -> usize {
+        self.state.lock().send_buffer
+    }
+
+    fn send_stream(
+        &self,
+        data: &[u8],
+        mut ancillary: Ancillary,
+        nonblocking: bool,
+    ) -> Result<usize, Errno> {
+        let peer = self.connected_peer()?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let limit = self.limit();
+        let mut sent = 0;
+        while sent < data.len() {
+            // Takes as much of the rest as the peer's queue has room for.
+            let mut push = || -> Result<Option<usize>, Errno> {
+                if self.state.lock().write_shut {
+                    return Err(Errno::EPIPE);
+                }
+                let mut state = peer.state.lock();
+                if state.closed || state.read_shut {
+                    return Err(Errno::EPIPE);
+                }
+                let room = limit.saturating_sub(state.queued + MESSAGE_OVERHEAD);
+                let chunk = (data.len() - sent).min(STREAM_CHUNK).min(room);
+                if chunk == 0 {
+                    return Ok(None);
+                }
+                let mut message =
+                    self.message(&data[sent..sent + chunk], core::mem::take(&mut ancillary));
+                message.from = Address::Unnamed;
+                state.queued += message.charge();
+                state.queue.push_back(message);
+                Ok(Some(chunk))
+            };
+            let pushed = match push() {
+                Ok(None) if !nonblocking => self
+                    .head
+                    .wait(WRITABLE, None, Restart::Sys, || push().transpose())
+                    .and_then(|pushed| pushed.transpose()),
+                other => other,
+            };
+            match pushed {
+                Ok(Some(chunk)) => {
+                    sent += chunk;
+                    peer.head.notify(READABLE);
+                }
+                Ok(None) if sent == 0 => return Err(Errno::EAGAIN),
+                Err(err) if sent == 0 => return Err(err),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Sends one whole message to `target`, waiting for room for all of it.
+    fn send_message(
+        &self,
+        target: &Arc<Socket>,
+        data: &[u8],
+        ancillary: Ancillary,
+        nonblocking: bool,
+    ) -> Result<usize, Errno> {
+        let limit = self.limit();
+        if data.len() + MESSAGE_OVERHEAD > limit {
+            return Err(Errno::EMSGSIZE);
+        }
+        let mut message = Some(self.message(data, ancillary));
+        let me = self.this();
+        let mut push = || -> Result<Option<()>, Errno> {
+            if self.kind.connected() && self.state.lock().write_shut {
+                return Err(Errno::EPIPE);
+            }
+            let mut state = target.state.lock();
+            if state.closed {
+                return Err(if self.kind.connected() {
+                    Errno::EPIPE
+                } else {
+                    Errno::ECONNREFUSED
+                });
+            }
+            if self.kind.connected() && state.read_shut {
+                return Err(Errno::EPIPE);
+            }
+            if let Role::Connected(peer) = &state.role {
+                if !self.kind.connected() && !Arc::ptr_eq(peer, &me) {
+                    return Err(Errno::EPERM);
+                }
+            }
+            let charge = data.len() + MESSAGE_OVERHEAD;
+            if state.queued + charge > limit && !state.queue.is_empty() {
+                return Ok(None);
+            }
+            state.queued += charge;
+            state
+                .queue
+                .push_back(message.take().expect("a message is sent once"));
+            Ok(Some(()))
+        };
+        match push()? {
+            Some(()) => {}
+            None if nonblocking => return Err(Errno::EAGAIN),
+            None => {
+                // Room in `target`'s queue is announced on its head.
+                target
+                    .head
+                    .wait(WRITABLE, None, Restart::Sys, || push().transpose())?
+                    .expect("an untimed wait ends with a value")?;
+            }
+        }
+        target.head.notify(READABLE);
+        Ok(data.len())
+    }
+
+    /// `recv` into `buf`.
+    pub fn recv(&self, buf: &mut [u8], flags: Flags, nonblocking: bool) -> Result<Received, Errno> {
+        let nonblocking = nonblocking || flags.dont_wait;
+        let mut take = || -> Result<Option<Received>, Errno> {
+            let mut state = self.state.lock();
+            if matches!(state.role, Role::Listening { .. }) {
+                return Err(Errno::EINVAL);
+            }
+            if state.queue.is_empty() {
+                if let Some(err) = state.error.take() {
+                    return Err(err);
+                }
+                let ended = state.read_shut
+                    || (self.kind.connected() && matches!(state.role, Role::Disconnected));
+                if ended || buf.is_empty() {
+                    return Ok(Some(Received {
+                        copied: 0,
+                        length: 0,
+                        rights: Vec::new(),
+                        cred: None,
+                        from: Address::Unnamed,
+                    }));
+                }
+                return Ok(None);
+            }
+            let pass_cred = state.pass_cred;
+            let received = match self.kind {
+                Kind::Stream => take_stream(&mut state, buf, flags.peek),
+                Kind::Datagram | Kind::SeqPacket => take_message(&mut state, buf, flags.peek),
+            };
+            Ok(Some(Received {
+                cred: received.cred.filter(|_| pass_cred),
+                ..received
+            }))
+        };
+        let mut received = match take()? {
+            Some(received) => received,
+            None if nonblocking => return Err(Errno::EAGAIN),
+            None => self
+                .head
+                .wait(READABLE, None, Restart::Sys, || take().transpose())?
+                .expect("an untimed wait ends with a value")?,
+        };
+        // `MSG_WAITALL` on a stream keeps reading until the buffer is full.
+        while flags.wait_all
+            && !flags.peek
+            && self.kind == Kind::Stream
+            && received.copied > 0
+            && received.copied < buf.len()
+            && received.rights.is_empty()
+        {
+            self.drained();
+            let rest = &mut buf[received.copied..];
+            let more = match self.recv(
+                rest,
+                Flags {
+                    wait_all: false,
+                    ..flags
+                },
+                nonblocking,
+            ) {
+                Ok(more) => more,
+                Err(_) => break,
+            };
+            if more.copied == 0 {
+                break;
+            }
+            received.copied += more.copied;
+            received.length = received.copied;
+            received.rights = more.rights;
+        }
+        if !flags.peek {
+            self.drained();
+        }
+        Ok(received)
+    }
+
+    /// The queue shrank: senders waiting for room in it may go on.
+    fn drained(&self) {
+        self.head.notify(WRITABLE);
+        if let Some(peer) = self.peer() {
+            peer.head.notify(WRITABLE);
+        }
+    }
+
+    /// Bytes waiting to be read, as `FIONREAD` reports them: the whole
+    /// stream, or the next message.
+    pub fn readable_bytes(&self) -> usize {
+        let state = self.state.lock();
+        match self.kind {
+            Kind::Stream => state.queue.iter().map(|message| message.left().len()).sum(),
+            _ => state.queue.front().map_or(0, |message| message.data.len()),
+        }
+    }
+
+    pub fn take_error(&self) -> Option<Errno> {
+        self.state.lock().error.take()
+    }
+
+    pub fn buffers(&self) -> (usize, usize) {
+        let state = self.state.lock();
+        (state.send_buffer, state.receive_buffer)
+    }
+
+    /// Sets the send or receive buffer to twice `size`, within Linux's
+    /// limits.
+    pub fn set_buffer(&self, send: bool, size: usize) {
+        let size = (size.min(MAX_BUFFER) * 2).max(MIN_BUFFER);
+        let mut state = self.state.lock();
+        if send {
+            state.send_buffer = size;
+        } else {
+            state.receive_buffer = size;
+        }
+        drop(state);
+        self.head.notify(WRITABLE);
+    }
+
+    pub fn pass_cred(&self) -> bool {
+        self.state.lock().pass_cred
+    }
+
+    pub fn set_pass_cred(&self, on: bool) {
+        self.state.lock().pass_cred = on;
+    }
+
+    /// `SO_PEERCRED`: the peer's credentials when it connected, or the
+    /// creator's for a socket pair.
+    pub fn peer_cred(&self) -> Option<Ucred> {
+        self.state.lock().peer_cred
+    }
+
+    pub fn listening(&self) -> bool {
+        matches!(self.state.lock().role, Role::Listening { .. })
+    }
+
+    fn poll_events(&self) -> PollEvents {
+        let state = self.state.lock();
+        let mut events = PollEvents(0);
+        if state.error.is_some() {
+            events = events | PollEvents::ERR;
+        }
+        if state.read_shut && state.write_shut {
+            events = events | PollEvents::HUP;
+        }
+        if state.read_shut {
+            events = events | PollEvents::RDHUP | READABLE;
+        }
+        let peer = match &state.role {
+            Role::Listening { pending, .. } => {
+                if !pending.is_empty() {
+                    events = events | READABLE;
+                }
+                return events;
+            }
+            Role::Connected(peer) => Some(peer.clone()),
+            Role::Disconnected => {
+                return events | PollEvents::HUP | READABLE;
+            }
+            Role::Unconnected if self.kind.connected() => {
+                return events | PollEvents::HUP;
+            }
+            Role::Unconnected => None,
+        };
+        if !state.queue.is_empty() {
+            events = events | READABLE;
+        }
+        let limit = state.send_buffer;
+        let write_shut = state.write_shut;
+        drop(state);
+        let writable = peer.is_none_or(|peer| {
+            let peer = peer.state.lock();
+            peer.closed || peer.queued + MESSAGE_OVERHEAD <= limit
+        });
+        if writable && !write_shut {
+            events = events | WRITABLE;
+        }
+        events
+    }
+
+    /// The socket's file is closed: it leaves its name, its peer sees the
+    /// connection end, and pending connections are reset. `reset` resets
+    /// the peer's connection too, as for a connection never accepted.
+    fn close(&self, reset: bool) {
+        let (role, queue, bound_key) = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            state.read_shut = true;
+            state.write_shut = true;
+            let key = match (&state.address, &state.bound) {
+                (_, Some(path)) => Some(inode_key(path)),
+                (Address::Abstract(name), None) => Some(Key::Abstract(name.clone())),
+                _ => None,
+            };
+            state.queued = 0;
+            (
+                core::mem::replace(&mut state.role, Role::Unconnected),
+                core::mem::take(&mut state.queue),
+                key,
+            )
+        };
+        if let Some(key) = bound_key {
+            let mut names = NAMES.lock();
+            if names
+                .get(&key)
+                .is_some_and(|socket| core::ptr::eq(socket.as_ptr(), self))
+            {
+                names.remove(&key);
+            }
+        }
+        // Unread data resets the connection, as on Linux.
+        let reset = reset || !queue.is_empty();
+        // Descriptors in flight close here, outside every lock.
+        drop(queue);
+        match role {
+            Role::Connected(peer) if self.kind.connected() => peer.disconnected(reset),
+            Role::Connected(_) | Role::Unconnected | Role::Disconnected => {}
+            Role::Listening { pending, .. } => {
+                for server in pending {
+                    server.close(true);
+                }
+            }
+        }
+        self.head.notify(HANGUP);
+    }
+
+    /// The peer closed: no more to read once the queue is empty, and
+    /// nothing more to write. `reset` makes the next read fail with
+    /// `ECONNRESET` once the queue is empty.
+    fn disconnected(&self, reset: bool) {
+        {
+            let mut state = self.state.lock();
+            if matches!(state.role, Role::Connected(_)) {
+                state.role = Role::Disconnected;
+            }
+            state.read_shut = true;
+            state.write_shut = true;
+            if reset {
+                state.error = Some(Errno::ECONNRESET);
+            }
+        }
+        self.head.notify(HANGUP);
+    }
+}
+
+/// Takes stream bytes into `buf` from the front of the queue, across
+/// messages, stopping after one that carried descriptors.
+fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
+    let mut copied = 0;
+    let mut rights = Vec::new();
+    let mut cred = None;
+    let mut index = 0;
+    while copied < buf.len() {
+        let Some(message) = state.queue.get_mut(index) else {
+            break;
+        };
+        if cred.is_some_and(|cred: Ucred| cred != message.cred) {
+            break;
+        }
+        cred = Some(message.cred);
+        let left = message.left();
+        let count = left.len().min(buf.len() - copied);
+        buf[copied..copied + count].copy_from_slice(&left[..count]);
+        copied += count;
+        let carried = !message.rights.is_empty();
+        if peek {
+            if carried {
+                break;
+            }
+            index += 1;
+            continue;
+        }
+        rights.append(&mut message.rights);
+        message.taken += count;
+        if message.left().is_empty() {
+            let message = state
+                .queue
+                .pop_front()
+                .expect("the message is at the front");
+            state.queued -= message.charge();
+        }
+        if carried {
+            break;
+        }
+    }
+    Received {
+        copied,
+        length: copied,
+        rights,
+        cred,
+        from: Address::Unnamed,
+    }
+}
+
+/// Takes the first message into `buf`, cut to its size.
+fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
+    let message = state.queue.front().expect("the queue is not empty");
+    let copied = message.data.len().min(buf.len());
+    buf[..copied].copy_from_slice(&message.data[..copied]);
+    let (length, cred, from) = (message.data.len(), message.cred, message.from.clone());
+    let rights = if peek {
+        Vec::new()
+    } else {
+        let message = state.queue.pop_front().expect("the queue is not empty");
+        state.queued -= message.charge();
+        message.rights
+    };
+    Received {
+        copied,
+        length,
+        rights,
+        cred: Some(cred),
+        from,
+    }
+}
+
+/// The socket bound at `address`, for `connect` and `sendto`.
+pub fn find(
+    address: &Address,
+    lookup: impl FnOnce(&[u8]) -> Result<Path, Errno>,
+) -> Result<Arc<Socket>, Errno> {
+    let key = match address {
+        Address::Unnamed => return Err(Errno::EINVAL),
+        Address::Path(path) => {
+            let node = lookup(path)?;
+            if node.file_type() != vfs::FileType::Socket {
+                return Err(Errno::ECONNREFUSED);
+            }
+            inode_key(&node)
+        }
+        Address::Abstract(name) => Key::Abstract(name.clone()),
+    };
+    let found = NAMES.lock().get(&key).and_then(Weak::upgrade);
+    found
+        .filter(|socket| !socket.state.lock().closed)
+        .ok_or(Errno::ECONNREFUSED)
+}
+
+/// An abstract name for a socket bound without one: five hex digits, as
+/// Linux picks.
+fn autobind_name() -> Vec<u8> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let name = format!("{:05x}", NEXT.fetch_add(1, Ordering::Relaxed) & 0xfffff).into_bytes();
+        if !NAMES.lock().contains_key(&Key::Abstract(name.clone())) {
+            return name;
+        }
+    }
+}
+
+fn raise_sigpipe() {
+    let current = current();
+    let process = current.process();
+    let info = signal::info_from(Signal::SIGPIPE, SI_USER, process.pid(), process.cred().uid);
+    let _ = signal::send_thread(current.task(), info);
+}
+
+/// The device of every socket's inode, an anonymous one as on Linux.
+const SOCKET_DEV: Dev = Dev::new(0, 8);
+const S_IFSOCK: u32 = 0o140000;
+
+impl Socket {
+    fn ino(&self) -> u64 {
+        self as *const Socket as u64 / 64
+    }
+}
+
+impl FileOps for Socket {
+    fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        let received = self.recv(buf, Flags::default(), file.nonblocking())?;
+        Ok(received.copied)
+    }
+
+    fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        self.send(
+            buf,
+            Ancillary::default(),
+            None,
+            Flags::default(),
+            file.nonblocking(),
+        )
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        self.poll_events()
+    }
+
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        match Ioctl(cmd) {
+            Ioctl::FIONREAD => {
+                uaccess::write(arg, &(self.readable_bytes() as i32))?;
+                Ok(0)
+            }
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.head.clone())
+    }
+
+    fn release(&self, _file: &OpenFile) {
+        self.close(false);
+    }
+
+    fn name(&self) -> Vec<u8> {
+        format!("socket:[{}]", self.ino()).into_bytes()
+    }
+
+    fn inode(&self) -> AnonymousInode {
+        AnonymousInode {
+            mode: S_IFSOCK | 0o777,
+            dev: SOCKET_DEV,
+            ino: self.ino(),
+        }
+    }
+}
