@@ -33,10 +33,22 @@ pub(crate) fn assemble(
     fs::create_dir_all(&build_dir)
         .map_err(|err| format!("failed to create {}: {err}", build_dir.display()))?;
 
-    create_fat_image(image_path)?;
+    let systemd_boot = systemd_boot_path(target)?;
+    let files = [
+        systemd_boot.as_path(),
+        &target.loader_output_path(),
+        kernel,
+        initramfs,
+    ];
+    let mut content_bytes = 0;
+    for file in files {
+        content_bytes += fs::metadata(file)
+            .map_err(|err| format!("failed to stat {}: {err}", file.display()))?
+            .len();
+    }
+    create_fat_image(image_path, content_bytes)?;
     create_esp_layout(image_path)?;
 
-    let systemd_boot = systemd_boot_path(target)?;
     copy_into_image(
         image_path,
         &systemd_boot,
