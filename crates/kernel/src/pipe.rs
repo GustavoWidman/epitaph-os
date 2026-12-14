@@ -3,7 +3,7 @@
 //! longer one goes in pieces as room frees up. Writing with no reader left
 //! raises `SIGPIPE` and fails with `EPIPE`.
 
-use alloc::{sync::Arc, vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{Errno, Signal};
 use vfs::{FileOps, OpenFile, PollEvents};
@@ -102,6 +102,12 @@ pub fn new() -> (Arc<dyn FileOps>, Arc<dyn FileOps>) {
 }
 
 impl FileOps for End {
+    fn name(&self) -> Vec<u8> {
+        // Linux shows the pipe's inode number; the pipe's address is as
+        // unique while it lives.
+        alloc::format!("pipe:[{}]", Arc::as_ptr(&self.pipe) as usize / 64).into_bytes()
+    }
+
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         loop {
             {
