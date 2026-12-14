@@ -73,7 +73,16 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     if location.file_type() != FileType::Regular {
         return Err(Errno::ENODEV);
     }
-    let object = FileObject::new(location.clone(), access.writable()).ok_or(Errno::ENODEV)?;
+    let mut object = FileObject::new(location.clone(), access.writable()).ok_or(Errno::ENODEV)?;
+    if sharing == Sharing::Shared {
+        // A file sealed against writes maps shared only read-only, and
+        // can never be made writable by mprotect.
+        match object.hold_writes() {
+            Ok(()) => {}
+            Err(err) if protection.contains(Protection::WRITE) => return Err(err),
+            Err(_) => object.read_only(),
+        }
+    }
     let name = location.name_from(&thread.thread().fs().root());
     let start = mm.with(|space| {
         space.map(

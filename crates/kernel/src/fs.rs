@@ -1,14 +1,14 @@
 //! The kernel's one VFS: a tmpfs root filled from the initramfs, with a
-//! devfs on `/dev`.
+//! devfs on `/dev`, and a tmpfs mounted nowhere for `memfd_create`.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use abi::{AtFlags, Errno, Timespec, AT_FDCWD};
+use abi::{AtFlags, Errno, Seals, Timespec, AT_FDCWD};
 use spin::Once;
 use vfs::{
     tmpfs::Tmpfs, unpack_initramfs, Caller, Clock, Cred, Dev, FdTable, FileSystem, FsContext,
-    NewNode, NodeKind, Vfs,
+    NewNode, NodeKind, Path, Vfs,
 };
 
 use crate::{dev, initrd, kprintln, procfs, time};
@@ -16,11 +16,14 @@ use crate::{dev, initrd, kprintln, procfs, time};
 static VFS: Once<Vfs> = Once::new();
 /// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
 static DEVFS: Once<Arc<Tmpfs>> = Once::new();
+/// The tmpfs that holds every memfd, and its root.
+static MEMFD: Once<(Arc<Tmpfs>, Path)> = Once::new();
 /// The device numbers of tmpfs mounts after the root and devtmpfs.
 static NEXT_TMPFS_MINOR: AtomicU32 = AtomicU32::new(16);
 
 const ROOT_DEV: Dev = Dev::new(0, 1);
 const DEVFS_DEV: Dev = Dev::new(0, 2);
+const MEMFD_DEV: Dev = Dev::new(0, 4);
 
 /// The VFS; `init` must have run.
 pub fn vfs() -> &'static Vfs {
@@ -98,4 +101,19 @@ pub fn filesystem(name: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         _ => return Err(Errno::ENODEV),
     })
+}
+
+/// A new memfd: a regular file in a tmpfs mounted nowhere, which prints
+/// as `/memfd:<name>`. With `sealable` it takes seals, starting with
+/// `seals`; otherwise it is sealed against them.
+pub fn memfd(name: &[u8], perm: u32, cred: &Cred, sealable: bool, seals: Seals) -> Path {
+    let (fs, root) = MEMFD.call_once(|| {
+        let fs = Tmpfs::new(MEMFD_DEV, Arc::new(WallClock), 0o1777);
+        let root = vfs().detached(fs.clone());
+        (fs, root)
+    });
+    let inode = fs.unnamed_file(perm, cred.fsuid, cred.fsgid, sealable, seals);
+    let mut full = b"memfd:".to_vec();
+    full.extend_from_slice(name);
+    root.unnamed(&full, inode)
 }

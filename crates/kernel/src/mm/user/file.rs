@@ -23,6 +23,9 @@ pub struct FileObject {
     path: Path,
     /// Whether the descriptor it was mapped through could write the file.
     writable: bool,
+    /// Whether it counts as a shared mapping that may write the file, which
+    /// keeps `F_SEAL_WRITE` off until it goes away.
+    holds_writes: bool,
 }
 
 impl FileObject {
@@ -32,7 +35,34 @@ impl FileObject {
     pub fn new(path: Path, writable: bool) -> Option<FileObject> {
         match path.inode().with_page(0, false, &mut |_| {}) {
             Err(Errno::ENODEV) => None,
-            _ => Some(FileObject { path, writable }),
+            _ => Some(FileObject {
+                path,
+                writable,
+                holds_writes: false,
+            }),
+        }
+    }
+
+    /// Makes this object the pages of a shared mapping that may write the
+    /// file. A file sealed against writes refuses with `EPERM`.
+    pub fn hold_writes(&mut self) -> Result<(), Errno> {
+        if self.writable && !self.holds_writes {
+            self.path.inode().map_writable()?;
+            self.holds_writes = true;
+        }
+        Ok(())
+    }
+
+    /// Makes this object one that can never write the file.
+    pub fn read_only(&mut self) {
+        self.writable = false;
+    }
+}
+
+impl Drop for FileObject {
+    fn drop(&mut self) {
+        if self.holds_writes {
+            self.path.inode().unmap_writable();
         }
     }
 }

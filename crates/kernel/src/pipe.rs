@@ -19,6 +19,11 @@ use crate::{
 
 /// 16 pages, Linux's default pipe size.
 pub const CAPACITY: usize = 16 * 4096;
+/// The most `F_SETPIPE_SZ` gives a process without privilege, Linux's
+/// default `/proc/sys/fs/pipe-max-size`.
+pub const MAX_SIZE: usize = 1 << 20;
+/// The most it gives root, which bounds the kernel memory one pipe holds.
+const ROOT_MAX_SIZE: usize = 1 << 26;
 /// The longest write that never interleaves with another.
 pub const PIPE_BUF: usize = 4096;
 
@@ -37,13 +42,37 @@ impl Ring {
     }
 
     fn pop(&mut self, out: &mut [u8]) -> usize {
+        let count = self.peek(out);
+        self.discard(count);
+        count
+    }
+
+    /// Moves the contents into a buffer of `size` bytes, which holds them.
+    fn resize(&mut self, size: usize) -> Result<(), Errno> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
+        buf.resize(size, 0);
+        let len = self.peek(&mut buf);
+        self.buf = buf.into_boxed_slice();
+        self.head = 0;
+        self.len = len;
+        Ok(())
+    }
+
+    /// Copies up to `out.len()` of the oldest bytes without taking them.
+    fn peek(&self, out: &mut [u8]) -> usize {
         let count = out.len().min(self.len);
         let first = count.min(self.buf.len() - self.head);
         out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
         out[first..count].copy_from_slice(&self.buf[..count - first]);
+        count
+    }
+
+    /// Drops the `count` oldest bytes.
+    fn discard(&mut self, count: usize) {
+        let count = count.min(self.len);
         self.head = (self.head + count) % self.buf.len();
         self.len -= count;
-        count
     }
 
     fn push(&mut self, data: &[u8]) -> usize {
@@ -234,4 +263,103 @@ fn raise_sigpipe() {
     let process = current.process();
     let info = signal::info_from(Signal::SIGPIPE, SI_USER, process.pid(), process.cred().uid);
     let _ = signal::send_thread(current.task(), info);
+}
+
+/// The pipe end behind `file`, or `None` for any other file.
+fn end(file: &OpenFile) -> Option<Arc<End>> {
+    file.ops_as::<End>()
+}
+
+/// `F_GETPIPE_SZ`: the capacity of the pipe behind `file`.
+pub fn size(file: &OpenFile) -> Result<usize, Errno> {
+    let end = end(file).ok_or(Errno::EBADF)?;
+    let size = end.pipe.ring.lock().buf.len();
+    Ok(size)
+}
+
+/// `F_SETPIPE_SZ`: gives the pipe behind `file` room for at least `size`
+/// bytes, rounded up to a power-of-two number of pages, and returns the
+/// new capacity. `EBUSY` if the pipe holds more than that.
+pub fn set_size(file: &OpenFile, size: u64, root: bool) -> Result<usize, Errno> {
+    let end = end(file).ok_or(Errno::EBADF)?;
+    let limit = if root { ROOT_MAX_SIZE } else { MAX_SIZE };
+    let size = usize::try_from(size).map_err(|_| Errno::EINVAL)?;
+    if size > ROOT_MAX_SIZE {
+        return Err(if root { Errno::EINVAL } else { Errno::EPERM });
+    }
+    let size = size.div_ceil(4096).max(1).next_power_of_two() * 4096;
+    if size > limit {
+        return Err(Errno::EPERM);
+    }
+    let mut ring = end.pipe.ring.lock();
+    if ring.len > size {
+        return Err(Errno::EBUSY);
+    }
+    if ring.buf.len() != size {
+        ring.resize(size)?;
+    }
+    drop(ring);
+    end.pipe.head.notify(DRAINED);
+    Ok(size)
+}
+
+/// Whether `file` is a pipe end.
+pub fn is_pipe(file: &OpenFile) -> bool {
+    end(file).is_some()
+}
+
+/// Waits until the pipe behind the read end `file` holds bytes, then
+/// copies up to `buf.len()` of them without taking them. `Ok(0)` once no
+/// writer is left.
+pub fn peek(file: &OpenFile, buf: &mut [u8], nonblocking: bool) -> Result<usize, Errno> {
+    let end = end(file).ok_or(Errno::EINVAL)?;
+    loop {
+        {
+            let ring = end.pipe.ring.lock();
+            if ring.len > 0 || ring.writers == 0 || buf.is_empty() {
+                return Ok(ring.peek(buf));
+            }
+        }
+        if nonblocking {
+            return Err(Errno::EAGAIN);
+        }
+        end.pipe.head.wait(FILLED, None, Restart::Sys, || {
+            let ring = end.pipe.ring.lock();
+            (ring.len > 0 || ring.writers == 0).then_some(())
+        })?;
+    }
+}
+
+/// Takes the `count` oldest bytes that [`peek`] showed.
+pub fn consume(file: &OpenFile, count: usize) {
+    if let Some(end) = end(file) {
+        end.pipe.ring.lock().discard(count);
+        end.pipe.head.notify(DRAINED);
+    }
+}
+
+/// Waits until the pipe behind the write end `file` has room, and returns
+/// how much. `EPIPE`, with `SIGPIPE`, once no reader is left.
+pub fn room(file: &OpenFile, nonblocking: bool) -> Result<usize, Errno> {
+    let end = end(file).ok_or(Errno::EINVAL)?;
+    loop {
+        {
+            let ring = end.pipe.ring.lock();
+            if ring.readers == 0 {
+                drop(ring);
+                raise_sigpipe();
+                return Err(Errno::EPIPE);
+            }
+            if ring.free() > 0 {
+                return Ok(ring.free());
+            }
+        }
+        if nonblocking {
+            return Err(Errno::EAGAIN);
+        }
+        end.pipe.head.wait(DRAINED, None, Restart::Sys, || {
+            let ring = end.pipe.ring.lock();
+            (ring.readers == 0 || ring.free() > 0).then_some(())
+        })?;
+    }
 }
