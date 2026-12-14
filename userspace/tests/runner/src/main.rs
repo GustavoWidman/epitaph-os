@@ -1,6 +1,6 @@
-//! `/init` of the test initramfs: runs every test under `/tests`, reports each
-//! one on the console in the result protocol of `docs/testing.md`, and powers
-//! the machine off.
+//! `/init` of a test initramfs: runs every test under `/tests`, reports each
+//! one on the console in the result protocol of `docs/testing.md` as part of
+//! the suite `/etc/test-suite` names, and powers the machine off.
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
 use std::fs::{self, File, OpenOptions};
@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TESTS_DIR: &str = "/tests";
+const SUITE_PATH: &str = "/etc/test-suite";
 const OUTPUT_PATH: &str = "/tmp/.ept-test-output";
 const DEADLINE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -53,8 +54,13 @@ fn main() {
         Err(_) => Box::new(io::stdout()),
     };
 
+    let suite = fs::read_to_string(SUITE_PATH).unwrap_or_default();
+    let suite = match suite.trim() {
+        "" => "user",
+        name => name,
+    };
     let suite_start = Instant::now();
-    record(&mut console, "suite user start");
+    record(&mut console, &format!("suite {suite} start"));
     let (mut pass, mut fail, mut skip) = (0, 0, 0);
     for (name, command) in discover() {
         record(&mut console, &format!("test {name} start"));
@@ -89,7 +95,7 @@ fn main() {
     let ms = suite_start.elapsed().as_millis();
     record(
         &mut console,
-        &format!("suite user end pass={pass} fail={fail} skip={skip} ms={ms}"),
+        &format!("suite {suite} end pass={pass} fail={fail} skip={skip} ms={ms}"),
     );
 
     // SAFETY: plain libc calls with no pointer arguments.

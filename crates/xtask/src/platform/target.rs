@@ -58,6 +58,14 @@ impl Target {
         }
     }
 
+    /// The variable naming the store paths of the nix image's programs.
+    pub(crate) fn nix_programs_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_NIX_X86_64",
+            Self::Aarch64 => "EPITAPH_NIX_AARCH64",
+        }
+    }
+
     pub(crate) fn boot_binary_name(self) -> &'static str {
         match self {
             Self::X86_64 => "BOOTX64.EFI",

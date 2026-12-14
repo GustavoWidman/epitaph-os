@@ -75,8 +75,9 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     };
     let scripts = catalog::scripts()?;
     let user_tests = catalog::user_tests()?;
+    let nix_tests = catalog::nix_tests()?;
     let expected_failures = ExpectedFailures::load()?;
-    let all = catalog::boots(&targets, &kernels, &scripts, &user_tests);
+    let all = catalog::boots(&targets, &kernels, &scripts, &user_tests, &nix_tests);
     let boots = select(all, &options.filters);
     if boots.is_empty() {
         return Err(format!(
@@ -98,7 +99,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         return Ok(());
     }
 
-    build::build(&boots, &user_tests, options.release)?;
+    build::build(&boots, &user_tests, &nix_tests, options.release)?;
     let root = workspace_root()
         .canonicalize()
         .map_err(|err| format!("failed to resolve the workspace root: {err}"))?;

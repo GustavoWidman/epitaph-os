@@ -5,7 +5,9 @@ use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::command::{prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled};
+use super::command::{
+    prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled, DEFAULT_MEMORY,
+};
 use super::output::{
     qemu_output_text, spawn_stderr_reader, spawn_stdout_reader, stop_qemu, stop_spawned_qemu,
     wait_for_serial_contains,
@@ -95,7 +97,7 @@ fn test_qemu_gdbstub_exception(
     output: &mut String,
 ) -> Result<(), String> {
     let gdbstub_addr = reserve_local_addr()?;
-    let mut command = qemu_command(case.target, firmware_vars, runtime_image)?;
+    let mut command = qemu_command(case.target, firmware_vars, runtime_image, DEFAULT_MEMORY)?;
     command.args([
         "-display",
         "none",

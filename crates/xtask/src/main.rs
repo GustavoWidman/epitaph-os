@@ -4,6 +4,7 @@ mod gdbstub;
 mod gen_abi;
 mod image;
 mod initramfs;
+mod nix_store;
 mod platform;
 mod test;
 mod utils;

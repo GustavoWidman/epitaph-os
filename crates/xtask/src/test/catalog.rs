@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 
 use super::expect::{self, Script};
+use crate::commands::DEFAULT_MEMORY;
 use crate::platform::{ExceptionKind, Target};
 use crate::utils::workspace_root;
 
@@ -39,17 +40,21 @@ pub(crate) enum Image {
     /// The test initramfs, whose `/init` runs the userspace tests and powers
     /// off.
     User,
+    /// The test initramfs with a nix store of glibc programs from nixpkgs,
+    /// whose `/init` runs the tests under `userspace/tests/nix`.
+    Nix,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 3] = [Self::Ktest, Self::User, Self::Default];
+    const ALL: [Self; 4] = [Self::Ktest, Self::User, Self::Nix, Self::Default];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Ktest => "ktest",
             Self::User => "user",
+            Self::Nix => "nix",
             Self::Default => "default",
         }
     }
@@ -63,12 +68,23 @@ impl Image {
         match self {
             Self::Ktest => Some("ktest"),
             Self::User => Some("user"),
+            Self::Nix => Some("nix"),
             Self::Default => None,
         }
     }
 
     fn runs_on(self, kernel: Kernel) -> bool {
         self != Self::Ktest || kernel == Kernel::Epitaph
+    }
+
+    /// The memory of its machine, as QEMU's `-m` takes it. The nix image
+    /// holds its store twice while booting: once as the archive and once
+    /// unpacked.
+    pub(crate) fn memory(self) -> &'static str {
+        match self {
+            Self::Nix => "2G",
+            _ => DEFAULT_MEMORY,
+        }
     }
 }
 
@@ -124,7 +140,8 @@ impl Boot<'_> {
 pub(crate) enum UserTest {
     /// `userspace/tests/cases/src/bin/<name>.rs`.
     Program(String),
-    /// `userspace/tests/scripts/<name>.sh`.
+    /// `userspace/tests/scripts/<name>.sh`, or `userspace/tests/nix/<name>.sh`
+    /// for the nix image.
     Script(String, PathBuf),
 }
 
@@ -164,6 +181,14 @@ pub(crate) fn user_tests() -> Result<Vec<UserTest>, String> {
     Ok(tests)
 }
 
+/// The tests of the nix image: the scripts under `userspace/tests/nix`.
+pub(crate) fn nix_tests() -> Result<Vec<UserTest>, String> {
+    Ok(files(&userspace_dir().join("nix"), "sh")?
+        .into_iter()
+        .map(|(name, path)| UserTest::Script(name, path))
+        .collect())
+}
+
 pub(crate) fn scripts() -> Result<Vec<Script>, String> {
     let dir = workspace_root().join("tests").join("console");
     files(&dir, "expect")?
@@ -181,6 +206,7 @@ pub(crate) fn boots<'a>(
     kernels: &[Kernel],
     scripts: &'a [Script],
     user_tests: &[UserTest],
+    nix_tests: &[UserTest],
 ) -> Vec<Boot<'a>> {
     let mut boots = Vec::new();
     for &kernel in kernels {
@@ -191,13 +217,15 @@ pub(crate) fn boots<'a>(
                     .filter(|script| script.image == image)
                     .filter(|script| script.kernel.is_none_or(|only| only == kernel))
                     .collect();
-                let expected = match image {
-                    Image::User => user_tests
-                        .iter()
-                        .map(|test| format!("user::{}", test.name()))
-                        .collect(),
-                    _ => Vec::new(),
+                let tests = match image {
+                    Image::User => user_tests,
+                    Image::Nix => nix_tests,
+                    _ => &[],
                 };
+                let expected = tests
+                    .iter()
+                    .map(|test| format!("{}::{}", image.as_str(), test.name()))
+                    .collect();
                 if image.suite().is_none() && scripts.is_empty() {
                     continue;
                 }
