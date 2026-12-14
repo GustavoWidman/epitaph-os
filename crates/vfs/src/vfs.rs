@@ -46,7 +46,7 @@ impl Vfs {
             id: 1,
             root: Dentry::root(root.root()),
             fs: root,
-            mountpoint: None,
+            mountpoint: RwLock::new(None),
             detached: false,
         });
         Vfs {
@@ -75,10 +75,44 @@ impl Vfs {
             id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
             root: Dentry::root(fs.root()),
             fs,
-            mountpoint: Some(at.clone()),
+            mountpoint: RwLock::new(Some(at.clone())),
             detached: false,
         });
         self.mounts.write().push(mount);
+        Ok(())
+    }
+
+    /// `MS_MOVE`: attaches the mount whose root is `from` on the directory
+    /// `to` instead, on top of whatever is mounted there. Fails with
+    /// `EINVAL` if `from` is not the root of a mount, or is the root of the
+    /// tree, and with `ELOOP` if `to` lies inside the mount it moves.
+    pub fn move_mount(&self, from: &Path, to: &Path) -> Result<()> {
+        if !to.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        if !from.is_mount_root() || from.mount.mountpoint().is_none() {
+            return Err(Errno::EINVAL);
+        }
+        let mut at = to.clone();
+        while let Some(below) = at.mount.mountpoint() {
+            if Arc::ptr_eq(&at.mount, &from.mount) {
+                return Err(Errno::ELOOP);
+            }
+            at = below;
+        }
+        if Arc::ptr_eq(&at.mount, &from.mount) {
+            return Err(Errno::ELOOP);
+        }
+        let mut mounts = self.mounts.write();
+        *from.mount.mountpoint.write() = Some(to.clone());
+        // The moved mount goes on top of the mounts already on `to`.
+        if let Some(index) = mounts
+            .iter()
+            .position(|mount| Arc::ptr_eq(mount, &from.mount))
+        {
+            let mount = mounts.remove(index);
+            mounts.push(mount);
+        }
         Ok(())
     }
 
@@ -89,7 +123,7 @@ impl Vfs {
             id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
             root: Dentry::root(fs.root()),
             fs,
-            mountpoint: None,
+            mountpoint: RwLock::new(None),
             detached: true,
         });
         Path {
@@ -118,7 +152,7 @@ impl Vfs {
                 .read()
                 .iter()
                 .rev()
-                .find(|mount| mount.mountpoint.as_ref().is_some_and(|at| at.same(&path)))
+                .find(|mount| mount.is_on(&path))
                 .cloned();
             match covering {
                 Some(mount) => {
@@ -133,10 +167,7 @@ impl Vfs {
     }
 
     fn is_mountpoint(&self, path: &Path) -> bool {
-        self.mounts
-            .read()
-            .iter()
-            .any(|mount| mount.mountpoint.as_ref().is_some_and(|at| at.same(path)))
+        self.mounts.read().iter().any(|mount| mount.is_on(path))
     }
 
     /// Where a relative `path` starts: the working directory for `AT_FDCWD`,
@@ -228,6 +259,12 @@ impl Vfs {
         if meta.is_dir() && (access.writable() || truncate || flags.contains(OpenFlags::O_CREAT)) {
             return Err(Errno::EISDIR);
         }
+        if meta.file_type == FileType::Regular
+            && (access.writable() || truncate)
+            && target.read_only()
+        {
+            return Err(Errno::EROFS);
+        }
         if !created {
             let mut wanted = Access::NONE;
             if access.readable() {
@@ -258,9 +295,11 @@ impl Vfs {
                 let ops = self.special.open_fifo(&target, flags)?;
                 OpenFile::open_ops(Some(target), access, ops, flags)
             }
-            FileType::BlockDevice | FileType::Socket | FileType::Symlink => {
-                return Err(Errno::ENXIO)
+            FileType::BlockDevice => {
+                let ops = self.special.open_block_device(meta.rdev, flags)?;
+                OpenFile::open_ops(Some(target), access, ops, flags)
             }
+            FileType::Socket | FileType::Symlink => return Err(Errno::ENXIO),
         };
         Ok(Arc::new(file))
     }
@@ -493,6 +532,9 @@ impl Vfs {
             _ if remove_dir => return Err(Errno::EBUSY),
             _ => return Err(Errno::EISDIR),
         };
+        if parent.dir.read_only() {
+            return Err(Errno::EROFS);
+        }
         let walk = self.walk(caller);
         let _namespace = self.namespace.lock();
         let child = walk.step(&parent.dir, &name)?;
@@ -567,6 +609,9 @@ impl Vfs {
                 Errno::EBUSY
             });
         };
+        if old.dir.read_only() {
+            return Err(Errno::EROFS);
+        }
         let walk = self.walk(caller);
         let _namespace = self.namespace.lock();
         let source = walk.step(&old.dir, old_name)?;

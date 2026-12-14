@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use abi::{Stat, Statx, StatxTimestamp, Timespec};
-use spin::Mutex;
+use spin::{Mutex, RwLock};
 
 use crate::dentry::Dentry;
 use crate::{
@@ -16,10 +16,24 @@ pub(crate) struct Mount {
     pub(crate) fs: Arc<dyn FileSystem>,
     pub(crate) root: Arc<Dentry>,
     /// Where it is attached; `None` for the root mount and detached ones.
-    pub(crate) mountpoint: Option<Path>,
+    /// `MS_MOVE` changes it.
+    pub(crate) mountpoint: RwLock<Option<Path>>,
     /// Held by the kernel outside the tree, such as the filesystem behind
     /// `memfd_create`: its names print from its own root.
     pub(crate) detached: bool,
+}
+
+impl Mount {
+    pub(crate) fn mountpoint(&self) -> Option<Path> {
+        self.mountpoint.read().clone()
+    }
+
+    pub(crate) fn is_on(&self, path: &Path) -> bool {
+        self.mountpoint
+            .read()
+            .as_ref()
+            .is_some_and(|at| at.same(path))
+    }
 }
 
 /// A location in the tree: a dentry as seen through a mount.
@@ -64,6 +78,16 @@ impl Path {
         self.mount.id
     }
 
+    /// The filesystem the location is in.
+    pub fn filesystem(&self) -> &Arc<dyn FileSystem> {
+        &self.mount.fs
+    }
+
+    /// Whether the filesystem the location is in takes no changes.
+    pub fn read_only(&self) -> bool {
+        self.mount.fs.read_only()
+    }
+
     /// The type name of the filesystem the location is in.
     pub fn filesystem_name(&self) -> &'static str {
         self.mount.fs.name()
@@ -95,9 +119,9 @@ impl Path {
                 break;
             }
             if at.is_mount_root() {
-                match &at.mount.mountpoint {
+                match at.mount.mountpoint() {
                     Some(mountpoint) => {
-                        at = mountpoint.clone();
+                        at = mountpoint;
                         continue;
                     }
                     None => {
