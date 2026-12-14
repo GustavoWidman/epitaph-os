@@ -1,9 +1,10 @@
 //! GICv3: the distributor, this CPU's redistributor and the system-register
 //! CPU interface.
 //!
-//! INTIDs: 27 the EL1 virtual timer (a PPI), 33 the PL011 on QEMU `virt`
-//! (SPI 1).
+//! INTIDs: 0 the reschedule IPI (an SGI), 27 the EL1 virtual timer (a
+//! PPI), 33 the PL011 on QEMU `virt` (SPI 1).
 
+use alloc::vec::Vec;
 use core::{
     arch::asm,
     sync::atomic::{AtomicUsize, Ordering},
@@ -11,11 +12,13 @@ use core::{
 
 use super::timer;
 use crate::{
-    acpi::Madt,
+    acpi::{Madt, MPIDR_AFFINITY},
     mm::{paging::map_mmio, PhysAddr},
+    sync::IrqSpinLock,
 };
 
 pub(super) const VIRTUAL_TIMER_INTID: u32 = 27;
+const KICK_INTID: u32 = 0;
 const UART_INTID: u32 = 33;
 const PRIORITY: u8 = 0xa0;
 const SPURIOUS_INTID: u32 = 1020;
@@ -50,6 +53,9 @@ const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_IPRIORITYR: usize = GICR_FRAME + 0x0400;
 
 static DISTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
+/// The MADT's redistributor ranges, mapped whole once for every CPU to
+/// find its own in: virtual address and length.
+static REDISTRIBUTORS: IrqSpinLock<Vec<(usize, usize)>> = IrqSpinLock::new(Vec::new());
 
 pub(super) fn init(madt: &Madt) {
     let gicd = map_mmio(
@@ -72,8 +78,22 @@ pub(super) fn init(madt: &Madt) {
         read32(gicd + GICD_CTLR) | GICD_CTLR_ARE_GRP1,
     );
     wait_while_set(gicd + GICD_CTLR, GICD_CTLR_RWP);
+    *REDISTRIBUTORS.lock() = madt
+        .gic_redistributors
+        .iter()
+        .map(|&(base, length)| {
+            let mapped = map_mmio(PhysAddr::new(base), length as usize)
+                .expect("cannot map the GIC redistributors");
+            (mapped.as_u64() as usize, length as usize)
+        })
+        .collect();
+    init_cpu();
+}
 
-    let gicr = find_redistributor(madt);
+/// Wakes this CPU's redistributor, enables its reschedule SGI and timer
+/// PPI, and turns on its CPU interface.
+pub(super) fn init_cpu() {
+    let gicr = find_redistributor();
     write32(
         gicr + GICR_WAKER,
         read32(gicr + GICR_WAKER) & !GICR_WAKER_PROCESSOR_SLEEP,
@@ -81,13 +101,12 @@ pub(super) fn init(madt: &Madt) {
     wait_while_set(gicr + GICR_WAKER, GICR_WAKER_CHILDREN_ASLEEP);
     write32(gicr + GICR_ICENABLER0, u32::MAX);
     wait_while_set(gicr + GICR_CTLR, GICR_CTLR_RWP);
-    let bit = 1 << VIRTUAL_TIMER_INTID;
-    write32(gicr + GICR_IGROUPR0, read32(gicr + GICR_IGROUPR0) | bit);
-    write8(
-        gicr + GICR_IPRIORITYR + VIRTUAL_TIMER_INTID as usize,
-        PRIORITY,
-    );
-    write32(gicr + GICR_ISENABLER0, bit);
+    let bits = (1 << VIRTUAL_TIMER_INTID) | (1 << KICK_INTID);
+    write32(gicr + GICR_IGROUPR0, read32(gicr + GICR_IGROUPR0) | bits);
+    for intid in [VIRTUAL_TIMER_INTID, KICK_INTID] {
+        write8(gicr + GICR_IPRIORITYR + intid as usize, PRIORITY);
+    }
+    write32(gicr + GICR_ISENABLER0, bits);
 
     enable_cpu_interface();
 }
@@ -108,15 +127,14 @@ pub(super) fn enable_uart_interrupt() {
     write32(gicd + GICD_ISENABLER + word, bit);
 }
 
-fn find_redistributor(madt: &Madt) -> usize {
+fn find_redistributor() -> usize {
     let affinity = affinity();
     let wanted = ((affinity >> 32) << 24) | (affinity & 0xff_ffff);
-    for &(base, length) in &madt.gic_redistributors {
+    let ranges = REDISTRIBUTORS.lock().clone();
+    for (base, length) in ranges {
         let mut offset = 0;
         while offset < length {
-            let frame = map_mmio(PhysAddr::new(base + offset), 2 * GICR_FRAME)
-                .expect("cannot map a GIC redistributor")
-                .as_u64() as usize;
+            let frame = base + offset;
             let typer = unsafe { ((frame + GICR_TYPER) as *const u64).read_volatile() };
             if typer >> 32 == wanted {
                 return frame;
@@ -125,7 +143,7 @@ fn find_redistributor(madt: &Madt) -> usize {
                 break;
             }
             let frames = if typer & GICR_TYPER_VLPIS != 0 { 4 } else { 2 };
-            offset += (frames * GICR_FRAME) as u64;
+            offset += frames * GICR_FRAME;
         }
     }
     panic!("no GIC redistributor for this CPU");
@@ -133,10 +151,31 @@ fn find_redistributor(madt: &Madt) -> usize {
 
 /// MPIDR_EL1 affinity in the GICD_IROUTER layout: Aff3 at bits 32-39,
 /// Aff2 to Aff0 at bits 0-23.
-fn affinity() -> u64 {
+pub(super) fn affinity() -> u64 {
     let mpidr: u64;
     unsafe { asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack, preserves_flags)) };
-    mpidr & 0xff_00ff_ffff
+    mpidr & MPIDR_AFFINITY
+}
+
+/// Sends the reschedule SGI to the CPU with MPIDR affinity `affinity`.
+/// ICC_SGI1R_EL1 names a cluster by Aff3 to Aff1 and CPUs in it by a bit
+/// per Aff0 below 16.
+pub(super) fn send_kick(affinity: u64) {
+    let aff0 = affinity & 0xff;
+    let aff1 = (affinity >> 8) & 0xff;
+    let aff2 = (affinity >> 16) & 0xff;
+    let aff3 = (affinity >> 32) & 0xff;
+    let value =
+        (aff3 << 48) | (aff2 << 32) | (u64::from(KICK_INTID) << 24) | (aff1 << 16) | (1 << aff0);
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "msr icc_sgi1r_el1, {}",
+            "isb",
+            in(reg) value,
+            options(nostack, preserves_flags)
+        )
+    };
 }
 
 fn enable_cpu_interface() {
@@ -197,8 +236,18 @@ pub(super) fn handle_irq() {
             crate::sched::on_timer_interrupt();
         }
         UART_INTID => crate::console::on_input_interrupt(),
+        KICK_INTID => {
+            // Ended first: the handler may kick back.
+            end(intid);
+            crate::smp::on_kick();
+            return;
+        }
         _ => {}
     }
+    end(intid);
+}
+
+fn end(intid: u32) {
     unsafe {
         asm!("msr icc_eoir1_el1, {}", in(reg) u64::from(intid), options(nomem, nostack, preserves_flags))
     };

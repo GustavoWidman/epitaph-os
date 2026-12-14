@@ -202,9 +202,18 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             .children
             .push(process.clone());
     }
-    let task = sched::spawn_user("user", child, move || enter_child(child_frame))
-        .map_err(|_| Errno::ENOMEM)?;
-    process.threads.lock().push(task);
+    let task = sched::new_user_task("user", child, current.task().affinity(), move || {
+        enter_child(child_frame)
+    })
+    .map_err(|_| Errno::ENOMEM)?;
+    // The thread joins its process before it can run on another CPU. An
+    // `exit_group` that went over the threads before this one joined left
+    // it to see the exit on its way to user mode.
+    process.threads.lock().push(task.clone());
+    if matches!(process.life(), Life::Exiting(_)) {
+        task.user().expect("a user task").notify();
+    }
+    sched::wake(&task);
 
     if let Some(vfork) = vfork {
         // Signals wait until the child lets go of the address space; only

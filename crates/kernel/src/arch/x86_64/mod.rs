@@ -14,6 +14,7 @@ mod paging;
 mod platform;
 mod serial;
 mod signal;
+mod smp;
 mod user;
 
 pub use gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};

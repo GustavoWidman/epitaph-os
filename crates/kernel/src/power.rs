@@ -23,6 +23,11 @@ pub fn init(rsdp: u64) {
     }
 }
 
+/// What the FADT says about power and, on aarch64, PSCI.
+pub fn fadt() -> Fadt {
+    *FADT.lock()
+}
+
 /// Turns the machine off, or halts this CPU when the firmware gave no way
 /// to or the machine stayed on.
 pub fn power_off() -> ! {

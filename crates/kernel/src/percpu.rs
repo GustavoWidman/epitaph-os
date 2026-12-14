@@ -8,15 +8,17 @@ use alloc::boxed::Box;
 use core::{
     mem::offset_of,
     ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::{
     arch::{Context, CurrentArch},
+    mm::{self, tlb},
     sched::{CpuSched, Task},
     sync::IrqSpinLock,
 };
 
+/// The most CPUs the kernel runs; a CPU set is one `u64`.
 pub const MAX_CPUS: usize = 64;
 
 /// One CPU's block. Assembly reaches the first fields at fixed offsets.
@@ -28,12 +30,26 @@ pub struct PerCpu {
     pub user_stack_scratch: AtomicUsize,
     /// The top of the running task's kernel stack.
     pub kernel_stack_top: AtomicUsize,
+    /// The kernel's number for the CPU, counted from 0 in the order the
+    /// CPUs came up.
     pub id: usize,
+    /// The interrupt controller's name for the CPU: its local APIC ID on
+    /// x86_64, its MPIDR affinity on aarch64.
+    pub hardware_id: u64,
     /// Set by the timer when the time slice ends; checked at the points
     /// where the kernel may switch tasks.
     pub need_resched: AtomicBool,
     pub(crate) current: AtomicPtr<Task>,
     pub(crate) sched: IrqSpinLock<CpuSched>,
+    /// TLB shootdown requests from other CPUs, and the user root this CPU
+    /// translates through.
+    pub(crate) tlb: tlb::CpuTlb,
+    /// Frames and small heap objects this CPU keeps for itself; touched
+    /// only by this CPU with interrupts masked.
+    pub(crate) caches: mm::CpuCaches,
+    /// Nanoseconds spent running tasks and idling, for `/proc/stat`.
+    pub busy_nanos: AtomicU64,
+    pub idle_nanos: AtomicU64,
     pub(crate) arch: <CurrentArch as Context>::CpuLocal,
 }
 
@@ -43,14 +59,22 @@ const _: () = assert!(offset_of!(PerCpu, this) == 0);
 const _: () = assert!(PERCPU_USER_STACK_SCRATCH == 8 && PERCPU_KERNEL_STACK_TOP == 16);
 
 // SAFETY: the owning CPU is the only one that touches the fields without a
-// lock or an atomic; others only take `sched` or read atomics.
+// lock or an atomic; others only take `sched` or use atomics.
 unsafe impl Sync for PerCpu {}
 
 static CPUS: [AtomicPtr<PerCpu>; MAX_CPUS] = [const { AtomicPtr::new(null_mut()) }; MAX_CPUS];
+/// The CPUs that have come up, one bit each.
+static ONLINE: AtomicU64 = AtomicU64::new(0);
 
 /// The calling CPU's block.
 pub fn this() -> &'static PerCpu {
     unsafe { &*(CurrentArch::percpu_base() as *const PerCpu) }
+}
+
+/// Whether the calling CPU has installed its block. Only early boot on the
+/// first CPU runs without one.
+pub fn ready() -> bool {
+    ONLINE.load(Ordering::Relaxed) != 0
 }
 
 pub fn get(id: usize) -> Option<&'static PerCpu> {
@@ -58,21 +82,76 @@ pub fn get(id: usize) -> Option<&'static PerCpu> {
     unsafe { cpu.as_ref() }
 }
 
-/// Builds the block for the CPU running this and installs it.
-pub fn init_cpu(id: usize) -> &'static PerCpu {
+/// The CPUs that are up.
+pub fn online() -> CpuSet {
+    CpuSet(ONLINE.load(Ordering::Acquire))
+}
+
+/// Every block of a CPU that is up.
+pub fn all() -> impl Iterator<Item = &'static PerCpu> {
+    online().iter().filter_map(get)
+}
+
+/// Builds the block of CPU `id`, whose interrupt controller calls it
+/// `hardware_id`. The CPU itself installs it with `install`.
+pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
+    assert!(id < MAX_CPUS, "too many CPUs");
     let cpu: &'static mut PerCpu = Box::leak(Box::new(PerCpu {
         this: null_mut(),
         user_stack_scratch: AtomicUsize::new(0),
         kernel_stack_top: AtomicUsize::new(0),
         id,
+        hardware_id,
         need_resched: AtomicBool::new(false),
         current: AtomicPtr::new(null_mut()),
         sched: IrqSpinLock::new(CpuSched::new()),
+        tlb: tlb::CpuTlb::new(),
+        caches: mm::CpuCaches::new(),
+        busy_nanos: AtomicU64::new(0),
+        idle_nanos: AtomicU64::new(0),
         arch: CurrentArch::new_cpu_local(),
     }));
     cpu.this = cpu;
     let cpu: &'static PerCpu = cpu;
-    unsafe { CurrentArch::install_cpu_local(&cpu.arch, cpu as *const PerCpu as usize) };
     CPUS[id].store(cpu as *const PerCpu as *mut PerCpu, Ordering::Release);
     cpu
+}
+
+/// Points the calling CPU's per-CPU register at `cpu` and loads its
+/// tables. Runs on that CPU with interrupts masked, before it allocates.
+pub fn install(cpu: &'static PerCpu) {
+    unsafe { CurrentArch::install_cpu_local(&cpu.arch, cpu as *const PerCpu as usize) };
+}
+
+/// Counts the calling CPU as up: it takes tasks, IPIs and shootdowns.
+pub fn set_online(cpu: &PerCpu) {
+    ONLINE.fetch_or(1 << cpu.id, Ordering::AcqRel);
+}
+
+/// A set of CPUs by kernel number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuSet(pub u64);
+
+impl CpuSet {
+    pub const ALL: CpuSet = CpuSet(u64::MAX);
+
+    pub const fn contains(self, cpu: usize) -> bool {
+        cpu < MAX_CPUS && self.0 & (1 << cpu) != 0
+    }
+
+    pub const fn intersect(self, other: CpuSet) -> CpuSet {
+        CpuSet(self.0 & other.0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = usize> {
+        (0..MAX_CPUS).filter(move |&cpu| self.contains(cpu))
+    }
 }

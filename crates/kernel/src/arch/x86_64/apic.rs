@@ -2,7 +2,8 @@
 //!
 //! Vectors: 0x20-0x2f the remapped, masked PIC (only its spurious IRQs 7
 //! and 15 can land there), 0x30 + n I/O APIC input n, 0xf0 the local
-//! APIC timer, 0xff the local APIC spurious vector.
+//! APIC timer, 0xf1 the reschedule IPI, 0xff the local APIC spurious
+//! vector.
 
 use alloc::vec::Vec;
 use core::{
@@ -19,6 +20,7 @@ use crate::{
 const PIC_VECTORS: RangeInclusive<u8> = 0x20..=0x2f;
 const GSI_VECTOR_BASE: u8 = 0x30;
 const TIMER_VECTOR: u8 = 0xf0;
+const KICK_VECTOR: u8 = 0xf1;
 const SPURIOUS_VECTOR: u8 = 0xff;
 const COM1_ISA_IRQ: u8 = 4;
 
@@ -31,6 +33,13 @@ const X2APIC_MSR_BASE: u32 = 0x800;
 
 const ID: u32 = 0x20;
 const EOI: u32 = 0xb0;
+const ICR_LOW: u32 = 0x300;
+const ICR_HIGH: u32 = 0x310;
+const ICR_DELIVERY_PENDING: u32 = 1 << 12;
+const ICR_ASSERT: u32 = 1 << 14;
+const ICR_LEVEL: u32 = 1 << 15;
+const ICR_INIT: u32 = 0b101 << 8;
+const ICR_STARTUP: u32 = 0b110 << 8;
 const SPURIOUS: u32 = 0xf0;
 const LVT_TIMER: u32 = 0x320;
 const LVT_LINT0: u32 = 0x350;
@@ -95,15 +104,20 @@ fn mask_pic() {
     }
 }
 
-fn init_local_apic() {
+/// Enables this CPU's local APIC, in x2APIC mode when the CPU has it,
+/// with its timer and error interrupts masked.
+pub(super) fn init_local_apic() {
     let base = read_msr(IA32_APIC_BASE);
     if cpu::feature_ecx() & CPUID_X2APIC != 0 {
         write_msr(IA32_APIC_BASE, base | APIC_BASE_ENABLE | APIC_BASE_X2APIC);
     } else {
         write_msr(IA32_APIC_BASE, base | APIC_BASE_ENABLE);
-        let mmio = map_mmio(PhysAddr::new(base & APIC_BASE_ADDRESS), 4096)
-            .expect("cannot map the local APIC");
-        XAPIC_BASE.store(mmio.as_u64() as usize, Ordering::Relaxed);
+        // Every CPU's local APIC answers at the same address.
+        if XAPIC_BASE.load(Ordering::Relaxed) == 0 {
+            let mmio = map_mmio(PhysAddr::new(base & APIC_BASE_ADDRESS), 4096)
+                .expect("cannot map the local APIC");
+            XAPIC_BASE.store(mmio.as_u64() as usize, Ordering::Relaxed);
+        }
     }
     write(LVT_LINT0, LVT_MASKED);
     write(LVT_ERROR, LVT_MASKED);
@@ -202,8 +216,49 @@ pub(super) fn handle_irq(vector: u8) {
     }
     if vector == TIMER_VECTOR {
         crate::sched::on_timer_interrupt();
+    } else if vector == KICK_VECTOR {
+        // Acknowledged first: the handler may kick back.
+        write(EOI, 0);
+        crate::smp::on_kick();
+        return;
     } else if vector == CONSOLE_VECTOR.load(Ordering::Relaxed) {
         crate::console::on_input_interrupt();
     }
     write(EOI, 0);
+}
+
+/// Sends the reschedule IPI to the CPU whose local APIC is `apic_id`.
+pub(super) fn send_kick(apic_id: u32) {
+    send(apic_id, u32::from(KICK_VECTOR) | ICR_ASSERT);
+}
+
+/// Sends INIT, which resets the CPU into waiting for a startup IPI.
+pub(super) fn send_init(apic_id: u32) {
+    send(apic_id, ICR_INIT | ICR_ASSERT | ICR_LEVEL);
+}
+
+/// Sends a startup IPI: the CPU starts in real mode at `page * 4096`.
+pub(super) fn send_startup(apic_id: u32, page: u8) {
+    send(apic_id, ICR_STARTUP | ICR_ASSERT | u32::from(page));
+}
+
+/// Writes the interrupt command register: one 64-bit write in x2APIC
+/// mode, the destination then the command in xAPIC mode, which no
+/// interrupt on this CPU may split.
+fn send(apic_id: u32, command: u32) {
+    match XAPIC_BASE.load(Ordering::Relaxed) {
+        0 => write_msr(
+            X2APIC_MSR_BASE + (ICR_LOW >> 4),
+            (u64::from(apic_id) << 32) | u64::from(command),
+        ),
+        _ => {
+            let interrupts = <cpu::Cpu as crate::arch::Cpu>::disable_interrupts(cpu::Cpu);
+            write(ICR_HIGH, apic_id << 24);
+            write(ICR_LOW, command);
+            while read(ICR_LOW) & ICR_DELIVERY_PENDING != 0 {
+                core::hint::spin_loop();
+            }
+            <cpu::Cpu as crate::arch::Cpu>::restore_interrupts(cpu::Cpu, interrupts);
+        }
+    }
 }

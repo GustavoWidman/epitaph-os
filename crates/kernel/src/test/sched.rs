@@ -7,7 +7,8 @@ use core::{
 use super::{check, Test, TestResult};
 use crate::{
     mm::{self, PAGE_SIZE},
-    sched::{self, WaitQueue},
+    percpu::{self, CpuSet},
+    sched::{self, Task, WaitQueue},
     sync::IrqSpinLock,
     time,
 };
@@ -22,31 +23,42 @@ const SHORT_LIVED: usize = 200;
 const LEAK_SLACK_PAGES: u64 = 64;
 
 /// Collects the results of threads and wakes the thread joining them.
-struct Join {
+pub(super) struct Join {
     results: IrqSpinLock<Vec<TestResult>>,
     finished: WaitQueue,
 }
 
 impl Join {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             results: IrqSpinLock::new(Vec::new()),
             finished: WaitQueue::new(),
         })
     }
 
-    fn spawn(self: &Arc<Self>, body: impl FnOnce() -> TestResult + Send + 'static) -> TestResult {
+    pub(super) fn spawn(
+        self: &Arc<Self>,
+        body: impl FnOnce() -> TestResult + Send + 'static,
+    ) -> TestResult {
+        self.spawn_on(CpuSet::ALL, body).map(drop)
+    }
+
+    /// Starts a thread that runs only on `cpus`.
+    pub(super) fn spawn_on(
+        self: &Arc<Self>,
+        cpus: CpuSet,
+        body: impl FnOnce() -> TestResult + Send + 'static,
+    ) -> Result<Arc<Task>, &'static str> {
         let join = self.clone();
-        sched::spawn("ktest", move || {
+        sched::spawn_on("ktest", cpus, move || {
             let result = body();
             join.results.lock().push(result);
             join.finished.wake_all();
         })
-        .map(drop)
         .map_err(|_| "cannot spawn a thread")
     }
 
-    fn wait(&self, threads: usize) -> TestResult {
+    pub(super) fn wait(&self, threads: usize) -> TestResult {
         self.finished.wait_until(|| {
             let results = self.results.lock();
             (results.len() == threads).then(|| results.iter().copied().collect::<TestResult>())
@@ -91,9 +103,11 @@ fn sleep() -> TestResult {
 fn yield_order() -> TestResult {
     let join = Join::new();
     let order = Arc::new(IrqSpinLock::new(Vec::new()));
+    // On one CPU, so that each yield has the others to go to.
+    let here = CpuSet(1 << percpu::this().id);
     for id in 0..YIELDERS {
         let order = order.clone();
-        join.spawn(move || {
+        join.spawn_on(here, move || {
             let mut work = 0u64;
             for round in 0..YIELD_ROUNDS {
                 for step in 0..1_000u64 {
@@ -138,7 +152,7 @@ impl PingPong {
 }
 
 fn exits_free_stacks() -> TestResult {
-    let baseline = mm::stats().free_bytes;
+    let baseline = mm::settled_stats().free_bytes;
     let join = Join::new();
     let ran = Arc::new(AtomicUsize::new(0));
     for _ in 0..SHORT_LIVED {
@@ -155,7 +169,7 @@ fn exits_free_stacks() -> TestResult {
         "a short-lived thread did not run",
     )?;
     check(
-        mm::stats().free_bytes + LEAK_SLACK_PAGES * PAGE_SIZE as u64 >= baseline,
+        mm::settled_stats().free_bytes + LEAK_SLACK_PAGES * PAGE_SIZE as u64 >= baseline,
         "exited threads kept their stacks",
     )
 }

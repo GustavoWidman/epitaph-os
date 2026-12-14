@@ -41,8 +41,9 @@ use self::signal::Pending;
 pub use self::signal::Restart;
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
-    arch::{CurrentArch, Paging, UserContext},
+    arch::UserContext,
     mm::{
+        tlb,
         user::{self, AddressSpace},
         PhysAddr,
     },
@@ -392,7 +393,7 @@ impl Mm {
     }
 
     fn activate(&self) {
-        CurrentArch::switch_user_root(Some(self.root));
+        tlb::activate(self.root);
     }
 }
 
@@ -525,12 +526,14 @@ pub struct Thread {
     /// bytes and a NUL.
     comm: IrqSpinLock<[u8; COMM_LEN]>,
     /// FPU, SIMD and TLS registers while the task is switched out. Only
-    /// the scheduler of the home CPU and the task itself touch it.
+    /// the scheduler switching the task and the task itself touch it.
     context: UnsafeCell<UserContext>,
 }
 
 // SAFETY: `context` is reached only by the task itself while it runs and by
-// its home CPU's scheduler while it switches; never both at once.
+// the scheduler of the CPU that switches it out or in; a CPU switches a
+// task in only after the one that switched it out has cleared its
+// `on_cpu`.
 unsafe impl Sync for Thread {}
 
 impl Thread {

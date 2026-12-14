@@ -9,6 +9,31 @@ pub trait Platform {
     /// and the console receive interrupt. Interrupts stay masked.
     fn init_platform(madt: &Madt);
 
+    /// Brings up the calling CPU's part of the interrupt controller and its
+    /// timer, after the boot CPU ran `init_platform`. Interrupts stay
+    /// masked.
+    fn init_secondary_platform();
+
+    /// The interrupt controller's name for the calling CPU, as the MADT
+    /// lists it: the local APIC ID, or the MPIDR affinity fields.
+    fn hardware_id() -> u64;
+
+    /// Sends the reschedule IPI to the CPU named `hardware_id`, whose
+    /// handler calls `smp::on_kick`.
+    fn send_kick(hardware_id: u64);
+
+    /// Starts the CPU named `hardware_id`, which loads the kernel's
+    /// exception vectors, address space and stack `stack_top` and calls
+    /// `smp::secondary_main(arg)` with interrupts masked. Returns once the
+    /// start is under way.
+    ///
+    /// # Safety
+    ///
+    /// `stack_top` is the top of a mapped stack that nothing else uses, and
+    /// the CPU is not running.
+    unsafe fn start_cpu(hardware_id: u64, stack_top: usize, arg: usize)
+        -> Result<(), &'static str>;
+
     /// A free-running counter that never goes backwards.
     fn clock_ticks() -> u64;
 

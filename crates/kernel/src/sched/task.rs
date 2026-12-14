@@ -1,11 +1,12 @@
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
 use crate::{
     arch::{Context, CurrentArch, TrapFrame},
     mm::stack::KernelStack,
+    percpu::CpuSet,
     process::Thread,
     sync::IrqSpinLock,
 };
@@ -24,14 +25,15 @@ impl TaskId {
     }
 }
 
-/// Where a task is. Changes to and from `Runnable` happen under the home
-/// CPU's scheduler lock.
+/// Where a task is. A task makes itself `Blocked`; a waker makes it
+/// `Runnable` again under its `wake_lock`, and a CPU's scheduler moves it
+/// between `Runnable` and `Running` under that CPU's lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum State {
     /// Current on its CPU and in no run queue.
     Running,
-    /// In its CPU's run queue.
+    /// In its CPU's run queue, or being moved to another CPU's.
     Runnable,
     /// Waiting for `wake`. A task sets this on itself before it switches
     /// away, so a blocked task may still be current for a moment.
@@ -46,7 +48,17 @@ pub enum State {
 pub struct Task {
     id: TaskId,
     name: &'static str,
-    cpu: usize,
+    /// The CPU whose run queue holds the task, or that runs it or ran it
+    /// last.
+    cpu: AtomicUsize,
+    /// The CPUs the task may run on.
+    affinity: AtomicU64,
+    /// Set while a CPU runs on the task's stack, from the switch to it
+    /// until the switch away from it has finished; another CPU waits for
+    /// it to clear before it switches to the task.
+    pub(super) on_cpu: AtomicBool,
+    /// Serializes wakeups of the task, so one waker decides where it goes.
+    pub(super) wake_lock: IrqSpinLock<()>,
     state: AtomicU8,
     /// The stack pointer `switch` saved; meaningful only while switched out.
     saved_sp: UnsafeCell<usize>,
@@ -58,8 +70,9 @@ pub struct Task {
     user: Option<Thread>,
 }
 
-// SAFETY: `saved_sp` is written only by the home CPU while it switches away
-// from the task and read only by it while switching back.
+// SAFETY: `saved_sp` is written by the CPU that switches away from the
+// task, before it clears `on_cpu`, and read by the CPU that switches to it,
+// after it has seen `on_cpu` clear.
 unsafe impl Sync for Task {}
 
 impl Task {
@@ -77,7 +90,10 @@ impl Task {
         Self {
             id: TaskId::allocate(),
             name,
-            cpu,
+            cpu: AtomicUsize::new(cpu),
+            affinity: AtomicU64::new(CpuSet::ALL.0),
+            on_cpu: AtomicBool::new(false),
+            wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Blocked as u8),
             saved_sp: UnsafeCell::new(saved_sp),
             kernel_stack_top: top,
@@ -92,7 +108,10 @@ impl Task {
         Self {
             id: TaskId::allocate(),
             name,
-            cpu,
+            cpu: AtomicUsize::new(cpu),
+            affinity: AtomicU64::new(1 << cpu),
+            on_cpu: AtomicBool::new(true),
+            wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Running as u8),
             saved_sp: UnsafeCell::new(0),
             kernel_stack_top: 0,
@@ -110,9 +129,23 @@ impl Task {
         self.name
     }
 
-    /// The CPU whose run queue the task belongs to.
+    /// The CPU whose run queue holds the task, or that runs it or ran it
+    /// last.
     pub fn cpu(&self) -> usize {
-        self.cpu
+        self.cpu.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_cpu(&self, cpu: usize) {
+        self.cpu.store(cpu, Ordering::Release);
+    }
+
+    /// The CPUs the task may run on.
+    pub fn affinity(&self) -> CpuSet {
+        CpuSet(self.affinity.load(Ordering::Acquire))
+    }
+
+    pub(super) fn store_affinity(&self, cpus: CpuSet) {
+        self.affinity.store(cpus.0, Ordering::Release);
     }
 
     pub fn state(&self) -> State {
@@ -126,6 +159,12 @@ impl Task {
 
     pub(super) fn set_state(&self, state: State) {
         self.state.store(state as u8, Ordering::Release);
+    }
+
+    /// Sets the state with a full barrier, so loads after it cannot pass
+    /// it.
+    pub(super) fn set_state_fenced(&self, state: State) {
+        self.state.swap(state as u8, Ordering::SeqCst);
     }
 
     pub fn kernel_stack_top(&self) -> usize {

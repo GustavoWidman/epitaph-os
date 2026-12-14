@@ -4,10 +4,13 @@ use super::{
     object::{copy_frame, shared_ref, zero_page},
     page_flags, page_floor, AddressSpace, Backing, MemoryObject, Protection, Sharing, Vma,
 };
-use crate::mm::{
-    frame,
-    paging::{self, PageFlags},
-    PhysAddr, VirtAddr, PAGE_SIZE,
+use crate::{
+    arch::{CurrentArch, Paging},
+    mm::{
+        frame,
+        paging::{self, PageFlags},
+        PhysAddr, VirtAddr, PAGE_SIZE,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +78,10 @@ impl AddressSpace {
                 return Ok(frame);
             }
             if shared || frame::page_info(frame).refcount() == 1 {
+                // Granting a right: another CPU that still holds the
+                // read-only entry faults, finds this one and goes on.
                 let _ = paging::protect(self.root, page, page_flags(protection, may_write));
+                CurrentArch::flush_page(page);
                 return Ok(frame);
             }
             let copy = copy_frame(frame).ok_or(Fault::OutOfMemory)?;

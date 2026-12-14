@@ -1,8 +1,7 @@
 use alloc::{collections::VecDeque, sync::Arc};
 
-use super::{cancel_block, current, percpu, prepare_to_block, schedule, wake, Task};
+use super::{cancel_block, current, prepare_to_block, schedule, wake, Sleeper, Task};
 use crate::{
-    arch::{CurrentArch, Platform},
     sync::IrqSpinLock,
     time::{self, Instant},
 };
@@ -58,35 +57,29 @@ impl WaitQueue {
             return Some(self.wait_until(condition));
         };
         let task = current();
-        let key = (deadline, task.id());
-        let result = loop {
+        loop {
             if let Some(value) = condition() {
-                break Some(value);
+                return Some(value);
             }
             if time::now() >= deadline {
-                break None;
+                return None;
             }
             {
                 let mut waiters = self.waiters.lock();
                 prepare_to_block(&task);
                 waiters.push_back(task.clone());
             }
-            {
-                let mut sched = percpu::this().sched.lock();
-                sched.sleepers.insert(key, task.clone());
-                CurrentArch::arm_timer(sched.next_deadline());
-            }
+            let sleeper = Sleeper::add(&task, deadline);
             if let Some(value) = condition() {
                 self.remove(&task);
-                percpu::this().sched.lock().sleepers.remove(&key);
+                sleeper.remove();
                 cancel_block(&task);
-                break Some(value);
+                return Some(value);
             }
             schedule();
             self.remove(&task);
-            percpu::this().sched.lock().sleepers.remove(&key);
-        };
-        result
+            sleeper.remove();
+        }
     }
 
     /// Wakes the longest waiter; reports whether there was one.

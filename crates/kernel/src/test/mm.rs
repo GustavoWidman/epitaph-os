@@ -19,13 +19,13 @@ fn returns_memory() -> TestResult {
     // The first mapping in the dynamic region allocates intermediate tables
     // that stay for good, so it runs before the baseline is taken.
     map_round_trip()?;
-    let baseline = mm::stats().free_bytes;
+    let baseline = mm::settled_stats().free_bytes;
 
     heap_churn()?;
     frame_blocks()?;
     map_round_trip()?;
 
-    if mm::stats().free_bytes != baseline {
+    if mm::settled_stats().free_bytes != baseline {
         return Err("free memory did not return to its starting value");
     }
     Ok(())

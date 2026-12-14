@@ -19,9 +19,9 @@ pub use self::{
 use super::{
     frame,
     paging::{self, PageFlags},
+    tlb::{self, Batch},
     PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
 };
-use crate::arch::{CurrentArch, Paging};
 
 /// The lowest address a mapping may take, Linux's default `mmap_min_addr`.
 pub const MMAP_MIN: u64 = 0x1_0000;
@@ -192,13 +192,9 @@ impl AddressSpace {
     }
 
     /// Makes this address space translate user addresses on this CPU.
-    ///
-    /// # Safety
-    ///
-    /// The address space outlives its activation: the CPU switches to
-    /// another address space, or calls `deactivate`, before it is dropped.
-    pub unsafe fn activate(&self) {
-        CurrentArch::switch_user_root(Some(self.root));
+    /// Dropping it makes every CPU leave it first.
+    pub fn activate(&self) {
+        tlb::activate(self.root);
     }
 
     pub fn vmas(&self) -> impl Iterator<Item = &Vma> {
@@ -312,6 +308,7 @@ impl AddressSpace {
         self.split_at(start);
         self.split_at(end);
         let root = self.root;
+        let mut batch = Batch::new(root);
         for vma in self.vmas.range_mut(start..end).map(|(_, vma)| vma) {
             vma.protection = protection;
             let shared = vma.sharing == Sharing::Shared;
@@ -320,7 +317,11 @@ impl AddressSpace {
                 // it: a read-only private page may be shared copy-on-write.
                 let writable = protection.contains(Protection::WRITE)
                     && (shared || leaf.flags.contains(PageFlags::WRITE));
-                let _ = paging::protect(root, leaf.virt, page_flags(protection, writable));
+                let flags = page_flags(protection, writable);
+                if flags != leaf.flags {
+                    let _ = paging::protect(root, leaf.virt, flags);
+                    batch.page(leaf.virt);
+                }
             });
         }
         Ok(())
@@ -407,6 +408,9 @@ impl AddressSpace {
         child.image = self.image.clone();
         let (root, child_root) = (self.root, child.root);
         let mut result = Ok(());
+        // Other threads of this process may still write through the old
+        // entries until every CPU has flushed them.
+        let mut batch = Batch::new(root);
         for vma in self.vmas.values() {
             let private = vma.sharing == Sharing::Private;
             paging::leaves(root, vma.start, vma.end, |leaf| {
@@ -417,6 +421,7 @@ impl AddressSpace {
                 if private && flags.contains(PageFlags::WRITE) {
                     flags = page_flags(vma.protection, false);
                     let _ = paging::protect(root, leaf.virt, flags);
+                    batch.page(leaf.virt);
                 }
                 frame::page_info(leaf.frame).get();
                 if paging::map(child_root, leaf.virt, leaf.frame, flags).is_err() {
@@ -536,15 +541,18 @@ impl AddressSpace {
             leaves.push(leaf)
         });
         let mut failed = false;
+        let mut batch = Batch::new(root);
         for leaf in leaves {
             let _ = paging::unmap(root, leaf.virt);
+            batch.page(leaf.virt);
             let offset = leaf.virt.as_u64() - start;
             let moved_to = VirtAddr::new(target + offset);
             if offset >= kept || paging::map(root, moved_to, leaf.frame, leaf.flags).is_err() {
                 failed |= offset < kept;
-                frame::put_frames(leaf.frame);
+                batch.release(leaf.frame);
             }
         }
+        drop(batch);
         moved.start = VirtAddr::new(target);
         moved.end = VirtAddr::new(target + new_len);
         self.vmas.insert(target, moved);
@@ -607,7 +615,10 @@ impl AddressSpace {
 }
 
 impl Drop for AddressSpace {
+    /// No CPU translates through the root afterwards, so the tables and
+    /// pages go without a flush.
     fn drop(&mut self) {
+        tlb::release_root(self.root);
         paging::leaves(
             self.root,
             VirtAddr::new(0),
@@ -620,13 +631,17 @@ impl Drop for AddressSpace {
 
 /// Leaves no user address mapped on this CPU.
 pub fn deactivate() {
-    CurrentArch::switch_user_root(None);
+    tlb::deactivate();
 }
 
+/// Unmaps every page in `start..end` and drops its frame once no CPU can
+/// reach it.
 fn release_pages(root: PhysAddr, start: VirtAddr, end: VirtAddr) {
+    let mut batch = Batch::new(root);
     paging::leaves(root, start, end, |leaf| {
         let _ = paging::unmap(root, leaf.virt);
-        frame::put_frames(leaf.frame);
+        batch.page(leaf.virt);
+        batch.release(leaf.frame);
     });
 }
 

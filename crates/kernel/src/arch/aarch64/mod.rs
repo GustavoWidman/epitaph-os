@@ -11,6 +11,7 @@ mod paging;
 mod platform;
 mod serial;
 mod signal;
+mod smp;
 mod timer;
 mod user;
 

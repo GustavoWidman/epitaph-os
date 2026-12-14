@@ -77,8 +77,22 @@ impl Paging for Aarch64 {
         PhysAddr::new(ttbr1 & ADDRESS_MASK)
     }
 
+    const FLUSH_BROADCASTS: bool = true;
+
     fn publish_entries() {
         unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
+    }
+
+    fn flush_all() {
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                options(nostack, preserves_flags)
+            )
+        };
     }
 
     fn flush_page(virt: VirtAddr) {

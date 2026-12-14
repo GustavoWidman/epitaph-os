@@ -5,10 +5,16 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use crate::arch::{Arch, Cpu, CurrentArch};
+use crate::{
+    arch::{Arch, Cpu, CurrentArch},
+    mm::tlb,
+    percpu,
+};
 
 /// A spinlock that masks interrupts on the local CPU while held, so an
-/// interrupt handler may take it too.
+/// interrupt handler may take it too. A CPU that spins for it serves the
+/// TLB shootdowns other CPUs send it meanwhile, since the holder may be
+/// waiting for exactly that.
 pub struct IrqSpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,
@@ -32,11 +38,34 @@ impl<T> IrqSpinLock<T> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            spin_loop();
+            while self.locked.load(Ordering::Relaxed) {
+                if percpu::ready() {
+                    tlb::poll();
+                }
+                spin_loop();
+            }
         }
         IrqSpinLockGuard {
             lock: self,
             interrupts_enabled,
+        }
+    }
+
+    /// Takes the lock if it is free.
+    pub fn try_lock(&self) -> Option<IrqSpinLockGuard<'_, T>> {
+        let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
+        match self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        {
+            Ok(_) => Some(IrqSpinLockGuard {
+                lock: self,
+                interrupts_enabled,
+            }),
+            Err(_) => {
+                CurrentArch::cpu().restore_interrupts(interrupts_enabled);
+                None
+            }
         }
     }
 }

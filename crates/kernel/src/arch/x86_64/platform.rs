@@ -1,4 +1,6 @@
-use super::{apic, clock, cpu, serial, X86_64};
+use core::arch::x86_64::__cpuid;
+
+use super::{apic, clock, cpu, serial, smp, X86_64};
 use crate::{
     acpi::{Fadt, Madt},
     arch::contract::platform::Platform,
@@ -10,6 +12,32 @@ impl Platform for X86_64 {
         apic::init(madt);
         clock::calibrate();
         serial::serial().enable_receive_interrupt();
+    }
+
+    fn init_secondary_platform() {
+        apic::init_local_apic();
+    }
+
+    /// The x2APIC ID from CPUID leaf 0xb when the CPU has the leaf, else
+    /// the initial APIC ID from leaf 1; neither needs the local APIC
+    /// mapped.
+    fn hardware_id() -> u64 {
+        if __cpuid(0).eax >= 0xb && __cpuid(0xb).ebx != 0 {
+            return u64::from(__cpuid(0xb).edx);
+        }
+        u64::from(__cpuid(1).ebx >> 24)
+    }
+
+    fn send_kick(hardware_id: u64) {
+        apic::send_kick(hardware_id as u32);
+    }
+
+    unsafe fn start_cpu(
+        hardware_id: u64,
+        stack_top: usize,
+        arg: usize,
+    ) -> Result<(), &'static str> {
+        unsafe { smp::start_cpu(hardware_id, stack_top, arg) }
     }
 
     fn clock_ticks() -> u64 {

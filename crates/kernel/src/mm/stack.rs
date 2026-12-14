@@ -1,11 +1,27 @@
 //! Kernel stacks in the kernel dynamic region, with an unmapped guard page
 //! on each side so an overflow faults instead of corrupting a neighbour.
+//!
+//! A freed stack of the common size stays mapped in a small cache for the
+//! next task, so starting and ending threads costs no page-table change and
+//! no TLB shootdown. Past the cache, a stack is unmapped, flushed from
+//! every CPU, and its frames and addresses go back for reuse.
+
+use alloc::vec::Vec;
 
 use super::{
     frame,
     paging::{self, kernel_root, MapError, PageFlags},
+    tlb::Batch,
     VirtAddr, PAGE_SIZE,
 };
+use crate::sync::IrqSpinLock;
+
+/// The size of every task's kernel stack, in pages.
+pub const TASK_STACK_PAGES: usize = 8;
+/// Freed task stacks kept mapped for reuse.
+const CACHED_STACKS: usize = 4;
+
+static CACHE: IrqSpinLock<Vec<VirtAddr>> = IrqSpinLock::new(Vec::new());
 
 pub struct KernelStack {
     bottom: VirtAddr,
@@ -14,24 +30,30 @@ pub struct KernelStack {
 
 impl KernelStack {
     pub fn new(pages: usize) -> Result<Self, MapError> {
+        if pages == TASK_STACK_PAGES {
+            if let Some(bottom) = CACHE.lock().pop() {
+                return Ok(Self { bottom, pages });
+            }
+        }
         // `reserve_kernel_pages` leaves the guard above; the first reserved
         // page stays unmapped as the guard below.
         let reserved = paging::reserve_kernel_pages(pages + 1)?;
-        // Drop unmaps the pages mapped so far if a later page fails.
-        let mut stack = Self {
-            bottom: VirtAddr::new(reserved.as_u64() + PAGE_SIZE as u64),
-            pages: 0,
-        };
-        while stack.pages < pages {
-            let frame = frame::alloc_frames(0).ok_or(MapError::OutOfMemory)?;
-            let page = VirtAddr::new(stack.bottom.as_u64() + (stack.pages * PAGE_SIZE) as u64);
-            if let Err(err) = paging::map(kernel_root(), page, frame, PageFlags::WRITE) {
-                frame::free_frames(frame, 0);
+        let bottom = VirtAddr::new(reserved.as_u64() + PAGE_SIZE as u64);
+        for mapped in 0..pages {
+            let page = VirtAddr::new(bottom.as_u64() + (mapped * PAGE_SIZE) as u64);
+            let result = frame::alloc_frames(0)
+                .ok_or(MapError::OutOfMemory)
+                .and_then(|frame| {
+                    paging::map(kernel_root(), page, frame, PageFlags::WRITE)
+                        .inspect_err(|_| frame::free_frames(frame, 0))
+                });
+            if let Err(err) = result {
+                // The addresses are not reused: they were never all mapped.
+                unmap(bottom, mapped);
                 return Err(err);
             }
-            stack.pages += 1;
         }
-        Ok(stack)
+        Ok(Self { bottom, pages })
     }
 
     /// The address just past the highest byte; the first push lands below.
@@ -42,10 +64,27 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
-        for page in 0..self.pages {
-            let virt = VirtAddr::new(self.bottom.as_u64() + (page * PAGE_SIZE) as u64);
-            let frame = paging::unmap(kernel_root(), virt).expect("kernel stack page went missing");
-            frame::free_frames(frame, 0);
+        if self.pages == TASK_STACK_PAGES {
+            let mut cache = CACHE.lock();
+            if cache.len() < CACHED_STACKS {
+                cache.push(self.bottom);
+                return;
+            }
         }
+        unmap(self.bottom, self.pages);
+        let reserved = VirtAddr::new(self.bottom.as_u64() - PAGE_SIZE as u64);
+        paging::free_kernel_pages(reserved, self.pages + 1);
+    }
+}
+
+/// Unmaps `pages` pages from `bottom`, flushes them from every CPU and
+/// frees their frames.
+fn unmap(bottom: VirtAddr, pages: usize) {
+    let mut batch = Batch::new(kernel_root());
+    for page in 0..pages {
+        let virt = VirtAddr::new(bottom.as_u64() + (page * PAGE_SIZE) as u64);
+        let frame = paging::unmap(kernel_root(), virt).expect("kernel stack page went missing");
+        batch.page(virt);
+        batch.release(frame);
     }
 }
