@@ -7,6 +7,7 @@ epitaph * boot::user
 epitaph * user::background_wait
 epitaph * user::cwd
 epitaph * user::exit_status
+epitaph * user::fork_leak
 epitaph * user::fork_loop
 epitaph * user::ls_root
 epitaph * user::pipe_echo
