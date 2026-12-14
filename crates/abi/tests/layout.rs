@@ -1,13 +1,13 @@
 mod common;
 
 use abi::{
-    aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Iovec, KernelSigaction, Personality, Pod,
-    Pollfd, Rlimit, Rusage, SigaltStack, Siginfo, Stat, Statfs, Statx, StatxTimestamp, Sysinfo,
-    Termios, Timespec, Timeval, Utsname, Winsize,
+    aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Iovec, Itimerspec, KernelSigaction,
+    Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Siginfo, SignalfdSiginfo, SockaddrUn,
+    Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname, Winsize,
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 18] = [
+const INCLUDES: [&str; 20] = [
     "linux/types.h",
     "asm/statfs.h",
     "linux/time_types.h",
@@ -26,6 +26,8 @@ const INCLUDES: [&str; 18] = [
     "asm/sigcontext.h",
     "asm/ucontext.h",
     "linux/sched.h",
+    "linux/signalfd.h",
+    "linux/un.h",
 ];
 
 fn shared_layouts(file: &mut CheckFile) {
@@ -220,6 +222,48 @@ fn shared_layouts(file: &mut CheckFile) {
             si_errno,
             si_code,
             _sifields
+        }
+    );
+    layout!(
+        file,
+        "struct __kernel_itimerspec",
+        Itimerspec {
+            it_interval,
+            it_value
+        }
+    );
+    layout!(
+        file,
+        "struct signalfd_siginfo",
+        SignalfdSiginfo {
+            ssi_signo,
+            ssi_errno,
+            ssi_code,
+            ssi_pid,
+            ssi_uid,
+            ssi_fd,
+            ssi_tid,
+            ssi_band,
+            ssi_overrun,
+            ssi_trapno,
+            ssi_status,
+            ssi_int,
+            ssi_ptr,
+            ssi_utime,
+            ssi_stime,
+            ssi_addr,
+            ssi_addr_lsb,
+            ssi_syscall,
+            ssi_call_addr,
+            ssi_arch,
+        }
+    );
+    layout!(
+        file,
+        "struct sockaddr_un",
+        SockaddrUn {
+            sun_family,
+            sun_path
         }
     );
 }

@@ -548,3 +548,143 @@ constants! {
     TCOFLUSH = 1;
     TCIOFLUSH = 2;
 }
+
+constants! {
+    /// `epoll` event bits and input flags.
+    pub struct EpollFlags(u32);
+    EPOLLIN = 0x1;
+    EPOLLPRI = 0x2;
+    EPOLLOUT = 0x4;
+    EPOLLERR = 0x8;
+    EPOLLHUP = 0x10;
+    EPOLLNVAL = 0x20;
+    EPOLLRDNORM = 0x40;
+    EPOLLRDBAND = 0x80;
+    EPOLLWRNORM = 0x100;
+    EPOLLWRBAND = 0x200;
+    EPOLLMSG = 0x400;
+    EPOLLRDHUP = 0x2000;
+    EPOLL_URING_WAKE = 1 << 27;
+    EPOLLEXCLUSIVE = 1 << 28;
+    EPOLLWAKEUP = 1 << 29;
+    EPOLLONESHOT = 1 << 30;
+    EPOLLET = 1 << 31;
+}
+bitflags!(EpollFlags);
+
+constants! {
+    /// `epoll_ctl` operations.
+    pub struct EpollCtl(u32);
+    EPOLL_CTL_ADD = 1;
+    EPOLL_CTL_DEL = 2;
+    EPOLL_CTL_MOD = 3;
+}
+
+constants! {
+    /// Flags of `epoll_create1`, `eventfd2`, `timerfd_create`, `timerfd_settime`
+    /// and `signalfd4`. The descriptor flags are `O_CLOEXEC` and `O_NONBLOCK`.
+    pub struct EventFlags(u32);
+    EPOLL_CLOEXEC = 0o2000000;
+    EFD_SEMAPHORE = 1;
+    EFD_CLOEXEC = 0o2000000;
+    EFD_NONBLOCK = 0o4000;
+    TFD_TIMER_ABSTIME = 1;
+    TFD_TIMER_CANCEL_ON_SET = 2;
+    TFD_CLOEXEC = 0o2000000;
+    TFD_NONBLOCK = 0o4000;
+    SFD_CLOEXEC = 0o2000000;
+    SFD_NONBLOCK = 0o4000;
+}
+bitflags!(EventFlags);
+
+constants! {
+    /// `memfd_create` flags.
+    pub struct MemfdFlags(u32);
+    MFD_CLOEXEC = 1;
+    MFD_ALLOW_SEALING = 2;
+    MFD_HUGETLB = 4;
+    MFD_NOEXEC_SEAL = 8;
+    MFD_EXEC = 0x10;
+}
+bitflags!(MemfdFlags);
+
+constants! {
+    /// File seals of `F_ADD_SEALS` and `F_GET_SEALS`.
+    pub struct Seals(u32);
+    F_SEAL_SEAL = 1;
+    F_SEAL_SHRINK = 2;
+    F_SEAL_GROW = 4;
+    F_SEAL_WRITE = 8;
+    F_SEAL_FUTURE_WRITE = 0x10;
+    F_SEAL_EXEC = 0x20;
+}
+bitflags!(Seals);
+
+constants! {
+    /// `SOL_SOCKET` and its options, which both personalities take from
+    /// `asm-generic/socket.h`.
+    pub struct SocketOption(u32);
+    SOL_SOCKET = 1;
+    SO_DEBUG = 1;
+    SO_REUSEADDR = 2;
+    SO_TYPE = 3;
+    SO_ERROR = 4;
+    SO_DONTROUTE = 5;
+    SO_BROADCAST = 6;
+    SO_SNDBUF = 7;
+    SO_RCVBUF = 8;
+    SO_KEEPALIVE = 9;
+    SO_OOBINLINE = 10;
+    SO_LINGER = 13;
+    SO_REUSEPORT = 15;
+    SO_PASSCRED = 16;
+    SO_PEERCRED = 17;
+    SO_RCVLOWAT = 18;
+    SO_SNDLOWAT = 19;
+    SO_ACCEPTCONN = 30;
+    SO_PEERSEC = 31;
+    SO_SNDBUFFORCE = 32;
+    SO_RCVBUFFORCE = 33;
+    SO_PROTOCOL = 38;
+    SO_DOMAIN = 39;
+}
+
+/// Socket families, types and message flags. The uapi headers do not carry
+/// them; the values are those of Linux's `include/linux/socket.h` and
+/// `include/linux/net.h`, the same on both personalities.
+pub mod socket {
+    pub const AF_UNSPEC: u32 = 0;
+    pub const AF_UNIX: u32 = 1;
+    pub const AF_INET: u32 = 2;
+    pub const AF_INET6: u32 = 10;
+    pub const AF_NETLINK: u32 = 16;
+
+    pub const SOCK_STREAM: u32 = 1;
+    pub const SOCK_DGRAM: u32 = 2;
+    pub const SOCK_RAW: u32 = 3;
+    pub const SOCK_SEQPACKET: u32 = 5;
+    /// The bits of `socket`'s type argument that name the type.
+    pub const SOCK_TYPE_MASK: u32 = 0xf;
+    pub const SOCK_NONBLOCK: u32 = 0o4000;
+    pub const SOCK_CLOEXEC: u32 = 0o2000000;
+
+    pub const MSG_OOB: u32 = 0x1;
+    pub const MSG_PEEK: u32 = 0x2;
+    pub const MSG_CTRUNC: u32 = 0x8;
+    pub const MSG_TRUNC: u32 = 0x20;
+    pub const MSG_DONTWAIT: u32 = 0x40;
+    pub const MSG_EOR: u32 = 0x80;
+    pub const MSG_WAITALL: u32 = 0x100;
+    pub const MSG_NOSIGNAL: u32 = 0x4000;
+    pub const MSG_WAITFORONE: u32 = 0x10000;
+    pub const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
+
+    pub const SCM_RIGHTS: i32 = 1;
+    pub const SCM_CREDENTIALS: i32 = 2;
+    /// The most descriptors one `SCM_RIGHTS` message carries.
+    pub const SCM_MAX_FD: usize = 253;
+
+    pub const SHUT_RD: u32 = 0;
+    pub const SHUT_WR: u32 = 1;
+    pub const SHUT_RDWR: u32 = 2;
+}
