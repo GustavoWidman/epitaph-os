@@ -1,5 +1,5 @@
 //! ELF64 executables: the file header, the program headers that matter to
-//! a loader, and their segments copied into an address space.
+//! a loader, and their segments mapped into an address space.
 
 use alloc::{sync::Arc, vec, vec::Vec};
 
@@ -7,7 +7,7 @@ use abi::{Errno, Personality};
 
 use super::{ExecFile, HOST_PERSONALITY};
 use crate::mm::{
-    user::{AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
+    user::{AddressSpace, Backing, MemoryObject, Placement, Protection, Sharing, VmaName},
     VirtAddr, PAGE_SIZE, USER_END,
 };
 
@@ -154,8 +154,9 @@ pub(super) fn load(
         .ok_or(Errno::ENOEXEC)?;
 
     let name: Arc<[u8]> = Arc::from(path);
+    let object = file.memory_object();
     for ph in loads() {
-        load_segment(space, file, ph, bias, &name)?;
+        load_segment(space, file, object.as_ref(), ph, bias, &name)?;
     }
 
     let phdr = match headers.iter().find(|ph| ph.kind == PT_PHDR) {
@@ -190,18 +191,26 @@ pub(super) fn load(
     })
 }
 
-/// Maps one `PT_LOAD` segment and copies in the file pages it covers. The
-/// pages past the file bytes, the tail of the last file page included, stay
-/// zero.
+/// Maps one `PT_LOAD` segment. The pages that hold file bytes map the
+/// file's own pages when `object` has them and are copies otherwise; the
+/// rest of the last of them reads as zeros, and the pages past it are
+/// anonymous.
 fn load_segment(
     space: &mut AddressSpace,
     file: &dyn ExecFile,
+    object: Option<&Arc<dyn MemoryObject>>,
     ph: &ProgramHeader,
     bias: u64,
     name: &Arc<[u8]>,
 ) -> Result<(), Errno> {
     let start = page_floor(ph.vaddr + bias);
     let end = page_ceil(ph.vaddr + bias + ph.memsz);
+    let file_bytes_end = ph.vaddr + bias + ph.filesz;
+    let file_pages_end = if ph.filesz == 0 {
+        start
+    } else {
+        page_ceil(file_bytes_end)
+    };
     let mut protection = Protection::NONE;
     for (flag, right) in [
         (PF_R, Protection::READ),
@@ -212,25 +221,52 @@ fn load_segment(
             protection = protection.union(right);
         }
     }
-    space.map(
-        Placement::Fixed(VirtAddr::new(start)),
-        (end - start) as usize,
-        protection,
-        Sharing::Private,
-        Backing::Anonymous,
-        VmaName::Path(name.clone()),
-    )?;
+    let mut map = |from: u64, to: u64, backing: Backing, name: VmaName| {
+        space
+            .map(
+                Placement::Fixed(VirtAddr::new(from)),
+                (to - from) as usize,
+                protection,
+                Sharing::Private,
+                backing,
+                name,
+            )
+            .map(drop)
+    };
 
-    let mut buffer = vec![0u8; PAGE_SIZE];
-    let file_end = ph.offset + ph.filesz;
-    let mut offset = page_floor(ph.offset);
-    let mut at = start;
-    while offset < file_end {
-        let chunk = &mut buffer[..(file_end - offset).min(PAGE) as usize];
-        read_exact(file, offset, chunk)?;
-        space.write_ignoring_protection(VirtAddr::new(at), chunk)?;
-        offset += chunk.len() as u64;
-        at += chunk.len() as u64;
+    match object {
+        Some(object) if file_pages_end > start => {
+            map(
+                start,
+                file_pages_end,
+                Backing::Object {
+                    object: object.clone(),
+                    first_page: ph.offset / PAGE,
+                },
+                VmaName::Path(name.clone()),
+            )?;
+            if end > file_pages_end {
+                map(file_pages_end, end, Backing::Anonymous, VmaName::Anonymous)?;
+            }
+            if ph.memsz > ph.filesz && file_bytes_end < file_pages_end {
+                let zeros = vec![0u8; (file_pages_end - file_bytes_end) as usize];
+                space.write_ignoring_protection(VirtAddr::new(file_bytes_end), &zeros)?;
+            }
+        }
+        _ => {
+            map(start, end, Backing::Anonymous, VmaName::Path(name.clone()))?;
+            let mut buffer = vec![0u8; PAGE_SIZE];
+            let file_end = ph.offset + ph.filesz;
+            let mut offset = page_floor(ph.offset);
+            let mut at = start;
+            while offset < file_end {
+                let chunk = &mut buffer[..(file_end - offset).min(PAGE) as usize];
+                read_exact(file, offset, chunk)?;
+                space.write_ignoring_protection(VirtAddr::new(at), chunk)?;
+                offset += chunk.len() as u64;
+                at += chunk.len() as u64;
+            }
+        }
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ use abi::{Errno, Personality};
 use spin::Once;
 
 use crate::mm::{
-    user::{AddressSpace, Trampoline},
+    user::{AddressSpace, MemoryObject, Trampoline},
     VirtAddr,
 };
 
@@ -31,6 +31,11 @@ pub trait ExecFile {
     /// Reads at most `buf.len()` bytes at `offset` and returns how many it
     /// read, fewer only at the end of the file.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno>;
+
+    /// The file's pages, for a file `exec` maps rather than copies.
+    fn memory_object(&self) -> Option<Arc<dyn MemoryObject>> {
+        None
+    }
 }
 
 impl<T: AsRef<[u8]>> ExecFile for T {
