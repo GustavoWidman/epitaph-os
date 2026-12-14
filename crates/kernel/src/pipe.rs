@@ -6,15 +6,14 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{Errno, Signal};
-use vfs::{AnonymousInode, Dev, FileOps, OpenFile, PollEvents};
+use vfs::{AnonymousInode, Dev, FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{
-    poll,
+    poll::{self, Head},
     process::{
         current,
         signal::{self, Restart, SI_USER},
     },
-    sched::WaitQueue,
     sync::IrqSpinLock,
 };
 
@@ -60,18 +59,14 @@ impl Ring {
 
 struct Pipe {
     ring: IrqSpinLock<Ring>,
-    readable: WaitQueue,
-    writable: WaitQueue,
+    /// Readers watch for `IN`, writers for `OUT`.
+    head: Arc<Head>,
 }
 
-impl Pipe {
-    /// Wakes whoever may proceed after the ring changed.
-    fn changed(&self) {
-        self.readable.wake_all();
-        self.writable.wake_all();
-        poll::notify();
-    }
-}
+/// Bytes arrived.
+const FILLED: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
+/// Room freed up.
+const DRAINED: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
 
 /// One end of a pipe, as the `FileOps` of its open file.
 struct End {
@@ -89,8 +84,7 @@ pub fn new() -> (Arc<dyn FileOps>, Arc<dyn FileOps>) {
             readers: 1,
             writers: 1,
         }),
-        readable: WaitQueue::new(),
-        writable: WaitQueue::new(),
+        head: Arc::new(Head::new()),
     });
     (
         Arc::new(End {
@@ -132,7 +126,7 @@ impl FileOps for End {
                 if ring.len > 0 {
                     let count = ring.pop(buf);
                     drop(ring);
-                    self.pipe.changed();
+                    self.pipe.head.notify(DRAINED);
                     return Ok(count);
                 }
                 if ring.writers == 0 || buf.is_empty() {
@@ -142,7 +136,7 @@ impl FileOps for End {
             if file.nonblocking() {
                 return Err(Errno::EAGAIN);
             }
-            signal::wait(&self.pipe.readable, None, Restart::Sys, || {
+            self.pipe.head.wait(FILLED, None, Restart::Sys, || {
                 let ring = self.pipe.ring.lock();
                 (ring.len > 0 || ring.writers == 0).then_some(())
             })?;
@@ -171,7 +165,7 @@ impl FileOps for End {
                 if ring.free() >= room_needed {
                     written += ring.push(&buf[written..]);
                     drop(ring);
-                    self.pipe.changed();
+                    self.pipe.head.notify(FILLED);
                     if written == buf.len() {
                         return Ok(written);
                     }
@@ -185,7 +179,7 @@ impl FileOps for End {
                     Err(Errno::EAGAIN)
                 };
             }
-            let waited = signal::wait(&self.pipe.writable, None, Restart::Sys, || {
+            let waited = self.pipe.head.wait(DRAINED, None, Restart::Sys, || {
                 let ring = self.pipe.ring.lock();
                 (ring.readers == 0 || ring.free() >= room_needed).then_some(())
             });
@@ -193,6 +187,10 @@ impl FileOps for End {
                 return if written > 0 { Ok(written) } else { Err(err) };
             }
         }
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.pipe.head.clone())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
@@ -225,7 +223,8 @@ impl FileOps for End {
                 ring.writers -= 1;
             }
         }
-        self.pipe.changed();
+        // The other ends see `HUP` or `ERR`, which every watcher hears.
+        self.pipe.head.notify(poll::ALWAYS);
     }
 }
 

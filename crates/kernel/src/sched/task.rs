@@ -1,6 +1,6 @@
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicU64, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
 };
 
 use crate::{
@@ -52,6 +52,9 @@ pub struct Task {
     saved_sp: UnsafeCell<usize>,
     kernel_stack_top: usize,
     kernel_stack: IrqSpinLock<Option<KernelStack>>,
+    /// Set when something the task watches for readiness announced a
+    /// change; see `poll::block`.
+    woken: AtomicBool,
     user: Option<Thread>,
 }
 
@@ -79,6 +82,7 @@ impl Task {
             saved_sp: UnsafeCell::new(saved_sp),
             kernel_stack_top: top,
             kernel_stack: IrqSpinLock::new(Some(stack)),
+            woken: AtomicBool::new(false),
             user,
         }
     }
@@ -93,6 +97,7 @@ impl Task {
             saved_sp: UnsafeCell::new(0),
             kernel_stack_top: 0,
             kernel_stack: IrqSpinLock::new(None),
+            woken: AtomicBool::new(false),
             user: None,
         }
     }
@@ -139,6 +144,18 @@ impl Task {
 
     pub(super) fn saved_sp(&self) -> *mut usize {
         self.saved_sp.get()
+    }
+
+    pub fn set_woken(&self) {
+        self.woken.store(true, Ordering::Release);
+    }
+
+    pub fn is_woken(&self) -> bool {
+        self.woken.load(Ordering::Acquire)
+    }
+
+    pub fn take_woken(&self) -> bool {
+        self.woken.swap(false, Ordering::AcqRel)
     }
 
     pub(super) fn release_stack(&self) {
