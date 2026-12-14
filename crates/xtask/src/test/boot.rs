@@ -143,6 +143,7 @@ impl Session {
         let mut last_output = start;
         let mut fatal: Option<(String, Instant)> = None;
         let mut done_at = None;
+        let mut drained = false;
 
         let stopped: Result<(), String> = loop {
             match self.rx.recv_timeout(POLL) {
@@ -151,7 +152,8 @@ impl Session {
                     last_output = Instant::now();
                 }
                 Ok(QemuOutput::Stderr(text)) => stderr.push_str(&text),
-                Err(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => drained = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
             let text = String::from_utf8_lossy(&console).replace('\r', "");
@@ -171,6 +173,12 @@ impl Session {
             driver.poll(&text, &mut self.stdin, now);
 
             if let Ok(Some(status)) = self.child.try_wait() {
+                // QEMU may exit with console output its readers have not
+                // passed on yet: judge the boot once they reach the end of
+                // its pipes.
+                if !drained && now.duration_since(start) <= scaled(BOOT_TIMEOUT) {
+                    continue;
+                }
                 let finished = suite.as_ref().is_none_or(|suite| suite.end().is_some());
                 break if finished && driver.done() {
                     Ok(())
