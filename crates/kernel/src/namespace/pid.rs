@@ -15,9 +15,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use abi::{Errno, Signal};
 use cred::{Cred, NsCount, NsKind, UserNs};
 use pids::{Numbers, Pid, REAPER};
+use vfs::Dev;
 
-use crate::{process::Process, sync::IrqSpinLock};
+use crate::{fs, process::Process, sync::IrqSpinLock};
 
+/// The device number of the initial namespace's procfs.
+const PROC_DEV: Dev = Dev::new(0, 3);
 /// How deep one may be below the initial one.
 const MAX_LEVEL: usize = 32;
 
@@ -30,6 +33,8 @@ struct Nested {
     /// How many are above it.
     level: usize,
     inode: u32,
+    /// The device number of its procfs.
+    proc_dev: Dev,
     owner: UserNs,
     numbers: IrqSpinLock<Numbers>,
     /// The process that takes the orphans, once there is one.
@@ -65,6 +70,7 @@ impl PidNs {
             parent: self.clone(),
             level: self.level() + 1,
             inode,
+            proc_dev: fs::next_dev(),
             owner: cred.user_ns.clone(),
             numbers: IrqSpinLock::new(Numbers::new()),
             reaper: IrqSpinLock::new(Weak::new()),
@@ -84,6 +90,11 @@ impl PidNs {
 
     pub fn inode(&self) -> u32 {
         self.0.as_ref().map_or(super::INITIAL_PID, |ns| ns.inode)
+    }
+
+    /// The device number of every procfs that shows this namespace.
+    pub fn proc_dev(&self) -> Dev {
+        self.0.as_ref().map_or(PROC_DEV, |ns| ns.proc_dev)
     }
 
     pub fn owner(&self) -> &UserNs {

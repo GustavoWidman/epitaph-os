@@ -147,6 +147,12 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
         };
         let read_only = flags & MS_RDONLY != 0;
         let new = filesystem(&fstype, &source, &options, read_only)?;
+        // Linux does not mount a filesystem on top of itself. The kernel has
+        // put the devtmpfs on `/dev`, where an init mounts it all the same.
+        let there = at.is_mount_root().then(|| at.filesystem().dev());
+        if there == Some(new.dev()) && new.name() != "devtmpfs" {
+            return Err(Errno::EBUSY);
+        }
         let with = may_show(&mounts, &*new, mount_flags(flags), read_only)?;
         mounts.mount(&at, new, with)?;
     }

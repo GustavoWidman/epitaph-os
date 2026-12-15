@@ -38,8 +38,6 @@ use crate::{
     process::{self, current, Pid, Process},
 };
 
-const PROC_DEV: Dev = Dev::new(0, 3);
-
 /// One mount of procfs. It shows the processes of a pid namespace, by the
 /// numbers they have there; the rest is the same in every mount.
 pub struct ProcFs {
@@ -62,7 +60,7 @@ impl FileSystem for ProcFs {
     }
 
     fn dev(&self) -> Dev {
-        PROC_DEV
+        self.view.proc_dev()
     }
 
     fn name(&self) -> &'static str {
