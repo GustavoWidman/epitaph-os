@@ -62,7 +62,8 @@ behind that sit the pieces a linux program expects to find:
 - **tcp/ip** over loopback and virtio-net cards: tcp, udp, icmp and raw sockets for ipv4 and
   ipv6, with arp, neighbor discovery, slaac and a routing table, and no lock shared by every
   packet. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and `localhost`
-  unmodified, and busybox `ifconfig` and `route` bring up `eth0`.
+  unmodified, busybox `udhcpc` leases an address for `eth0` and `ip` shows it, and nixpkgs' `curl`
+  fetches through it.
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
   virtio-blk, virtio-scsi and nvme disks and virtio-net cards with a queue per cpu when the device
@@ -141,8 +142,10 @@ the `nix` image adds the glibc bash, coreutils, python3 and openssh closure, and
 puts that closure on an ext4 partition of a virtio disk, switches root into it read-write, and has
 `e2fsck` look at what's left once the machine is off. the `scsi` and `nvme` boots do it again on
 those disks, beside one with sectors that fail on purpose. the `store` boot gives nix a disk of its
-own and has it build things. the crash tests pull the plug on qemu mid-write, on either kernel, and
-boot the other one to check that every fsync'd file is still there. console scripts in
+own and has it build things. the `net` boot has a virtio network card, leases an address over dhcp,
+fetches files from the host and serves the host one through a forwarded port. the crash tests pull
+the plug on qemu mid-write, on either kernel, and boot the other one to check that every fsync'd
+file is still there. console scripts in
 `tests/console` type into the serial console and wait for regexes. every userspace test, and every
 console script not marked `kernel epitaph`, also runs on the nixpkgs `linuxPackages_latest` kernel,
 so a test that fails on linux is a broken test, not an epitaph bug.
@@ -169,9 +172,10 @@ add each kind of test.
 
 ## sharp edges
 
-- **the network ends at `lo`.** tcp, udp and icmp over ipv4 and ipv6 work between programs on the
-  same machine, through `127.0.0.1` and `::1`, but there is no network card driver, so nothing
-  leaves it.
+- **the network has only met qemu's.** qemu's user network offers one queue and no checksum or
+  segmentation offload, so the driver's code for those has never seen a device. there is no
+  firewall, no network namespaces and no duplicate address detection, the kernel won't forward a
+  packet, and a datagram larger than the mtu gets `EMSGSIZE` instead of fragments.
 - **ext4 writes need 4 KiB blocks.** a filesystem with smaller blocks mounts read-only, and
   quota, `meta_bg`, encryption, verity and casefold are refused. the journal runs in ordered mode
   only.
