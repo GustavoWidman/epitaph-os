@@ -165,26 +165,27 @@ pub(in crate::process) fn trap(
     true
 }
 
-/// Has the calling thread stop before it takes the signal `info`, if it has
-/// a tracer. Returns the signal it goes on with.
+/// Has the calling thread, which had a tracer a moment ago, stop before it
+/// takes the signal `info`. Changes that to the signal the thread goes on
+/// with, and reports whether there is one.
 pub(in crate::process) fn signal_stop(
     task: &Arc<Task>,
     frame: &mut TrapFrame,
     restart: &mut Option<Restart>,
-    info: Siginfo,
-) -> Option<Siginfo> {
+    info: &mut Siginfo,
+) -> bool {
     let thread = task.user().expect("a user task");
-    if !thread.trace().is_attached() {
-        return Some(info);
-    }
     let signal = Signal(info.si_signo as u32);
     let tracer = thread.trace().tracer();
     let answer = show_call(thread, frame, restart, |frame| {
-        stand(task, frame, Stop::Signal(signal), Some(info), 0)
+        stand(task, frame, Stop::Signal(signal), Some(*info), 0)
     });
-    let next = signal_number(answer.signal)?;
+    let Some(next) = signal_number(answer.signal) else {
+        return false;
+    };
     if next == signal {
-        return Some(answer.info.unwrap_or(info));
+        *info = answer.info.unwrap_or(*info);
+        return true;
     }
     let tracer = tracer.as_ref().and_then(|tracer| tracer.user());
     let (tid, uid) = tracer.map_or((0, 0), |tracer| {
@@ -192,7 +193,8 @@ pub(in crate::process) fn signal_stop(
         let tid = thread.process().pid_ns().shown(tracer.tid());
         (tid, own.user_ns.shown_uid(tracer.own_cred().uid))
     });
-    Some(signal::info_from(next, SI_USER, tid, uid))
+    *info = signal::info_from(next, SI_USER, tid, uid);
+    true
 }
 
 /// Runs `stop` with the registers saying how the call that a signal
