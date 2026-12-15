@@ -6,7 +6,7 @@
 //! readers of different pages rarely meet on a lock.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::ops::Range;
+use core::{mem, ops::Range};
 
 use abi::Errno;
 use vfs::{Page, PAGE_SIZE};
@@ -15,13 +15,16 @@ use super::{
     pages::{Lookup, Pages},
     Batch, BlockDevice, Segment, SECTOR_SIZE,
 };
-use crate::mm::{PhysAddr, Row};
+use crate::mm::{self, PhysAddr, Row};
 
 const SHARDS: usize = 32;
 /// Pages read after a missing page, when they are missing too.
 const READAHEAD: u64 = 8;
 const PAGE: u64 = PAGE_SIZE as u64;
 const SECTORS_PER_PAGE: u64 = PAGE / SECTOR_SIZE;
+/// Pages that the writes of one batch may take from the memory kept for the
+/// kernel.
+const KEPT_PAGES: usize = 32;
 
 pub struct Cache {
     shards: [Pages; SHARDS],
@@ -79,6 +82,10 @@ impl Cache {
 
     /// Starts reading the page at `index`, unless another reader did
     /// first, and the missing ones after it up to `end`.
+    ///
+    /// A filesystem reads its metadata here, also to delete the files of a
+    /// program that ends for want of memory. The page at `index` therefore
+    /// comes from what is kept for the kernel when nothing else is left.
     fn load(&self, device: &BlockDevice, index: u64, end: u64) -> Result<(), Errno> {
         let mut batch = Batch::new(device);
         let done = batch.completion();
@@ -92,10 +99,11 @@ impl Cache {
                 _ => Page::new(),
             };
             let page = match page {
-                Ok(page) => Arc::new(page),
-                Err(err) if next == index => return Err(err),
+                Ok(page) => page,
+                Err(_) if next == index => mm::kept_page()?,
                 Err(_) => break,
             };
+            let page = Arc::new(page);
             if !self.shard(next).begin(next, &page, &done) {
                 break;
             }
@@ -181,12 +189,12 @@ impl Cache {
     }
 
     /// Writes each `(offset, bytes)` of `writes`, whole pages or whole
-    /// logical blocks of one, in one batch, and returns once the disk has
-    /// them all. A page the cache holds takes the new bytes and is written
-    /// from; any other is written from a page of its own and stays out of
-    /// the cache, so a journal written once and never read costs no cache.
+    /// logical blocks of one, and returns once the disk has them all. A page
+    /// the cache holds takes the new bytes and is written from; any other is
+    /// written from a page of its own and stays out of the cache, so a
+    /// journal written once and never read costs no cache.
     pub fn write_many(&self, device: &BlockDevice, writes: &[(u64, &[u8])]) -> Result<(), Errno> {
-        self.write_batch(Batch::new(device), device, writes)
+        self.write_batches(|| Batch::new(device), device, writes)
     }
 
     /// Writes as [`Cache::write_many`] does, and returns once these writes,
@@ -197,15 +205,17 @@ impl Cache {
         writes: &[(u64, &[u8])],
     ) -> Result<(), Errno> {
         if device.disk.features.fua {
-            return self.write_batch(Batch::new(device).write_through(), device, writes);
+            return self.write_batches(|| Batch::new(device).write_through(), device, writes);
         }
         self.write_many(device, writes)?;
         device.flush()
     }
 
-    fn write_batch(
+    /// Does `writes` in one batch of `batch`, or in more of them when memory
+    /// is short: [`KEPT_PAGES`] serve one batch after the other then.
+    fn write_batches<'a>(
         &self,
-        mut batch: Batch<'_>,
+        batch: impl Fn() -> Batch<'a>,
         device: &BlockDevice,
         writes: &[(u64, &[u8])],
     ) -> Result<(), Errno> {
@@ -213,7 +223,9 @@ impl Cache {
             return Err(Errno::EROFS);
         }
         let block = u64::from(device.disk.sector_size);
+        let mut writing = batch();
         let mut pages = Vec::with_capacity(writes.len());
+        let mut kept = 0;
         for &(offset, data) in writes {
             let (index, within) = (offset / PAGE, (offset % PAGE) as usize);
             if within + data.len() > PAGE_SIZE
@@ -225,7 +237,25 @@ impl Cache {
             let page = match self.shard(index).get(index) {
                 Lookup::Ready(page) => page,
                 Lookup::Loading(page, done) => self.shard(index).wait(index, page, &done)?,
-                Lookup::Absent => Arc::new(Page::uninit()?),
+                Lookup::Absent => {
+                    let page = match Page::uninit() {
+                        Err(_) if kept < KEPT_PAGES => {
+                            kept += 1;
+                            mm::kept_page()
+                        }
+                        page => page,
+                    };
+                    Arc::new(match page {
+                        Ok(page) => page,
+                        // The pages of the writes so far serve again.
+                        Err(_) => {
+                            mem::replace(&mut writing, batch()).submit().wait()?;
+                            pages.clear();
+                            kept = 1;
+                            mm::kept_page()?
+                        }
+                    })
+                }
             };
             // SAFETY: the range lies inside the page. Readers of a cached
             // page see the old bytes or the new; the filesystem keeps its
@@ -241,10 +271,10 @@ impl Cache {
                 phys: page_address(&page, within),
                 len: data.len() as u32,
             };
-            batch.write(offset / SECTOR_SIZE, segment)?;
+            writing.write(offset / SECTOR_SIZE, segment)?;
             pages.push(page);
         }
-        let result = batch.submit().wait();
+        let result = writing.submit().wait();
         drop(pages);
         result
     }

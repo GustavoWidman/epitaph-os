@@ -58,6 +58,8 @@ use superblock::Superblock;
 pub enum Error {
     /// The block source failed.
     Io,
+    /// The block source found no memory to read or write with.
+    NoMemory,
     /// Metadata contradicts itself or the filesystem's bounds.
     Corrupt(&'static str),
     /// A stored checksum does not match.
@@ -89,6 +91,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io => f.write_str("ext4: I/O error"),
+            Self::NoMemory => f.write_str("ext4: out of memory"),
             Self::Corrupt(what) => write!(f, "ext4: corrupt {what}"),
             Self::Checksum(what) => write!(f, "ext4: bad {what} checksum"),
             Self::Unsupported(feature) => write!(f, "ext4: unsupported feature {feature}"),
