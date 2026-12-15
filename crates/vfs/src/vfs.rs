@@ -406,15 +406,20 @@ impl Vfs {
             perm &= !S_ISGID;
         }
         dir.holds(caller.cred.fsuid, gid)?;
-        let inode = dir.inode().create(
-            name,
-            NewNode {
-                kind,
-                perm,
-                uid: caller.cred.fsuid,
-                gid,
-            },
-        )?;
+        let dentry = {
+            // Nobody moves the file before it has its dentry.
+            let _entries = dir.dentry.keep_entries();
+            let inode = dir.inode().create(
+                name,
+                NewNode {
+                    kind,
+                    perm,
+                    uid: caller.cred.fsuid,
+                    gid,
+                },
+            )?;
+            dir.dentry.instantiate(name, inode)
+        };
         let is_dir = match kind {
             NodeKind::Directory => WatchMask::IN_ISDIR,
             _ => WatchMask::empty(),
@@ -422,7 +427,7 @@ impl Vfs {
         inotify::entry(&**dir.inode(), WatchMask::IN_CREATE | is_dir, name);
         Ok(Path {
             mount: dir.mount.clone(),
-            dentry: dir.dentry.instantiate(name, inode),
+            dentry,
         })
     }
 
@@ -596,13 +601,16 @@ impl Vfs {
         if !Arc::ptr_eq(&child.mount, &parent.dir.mount) || self.is_mountpoint(&child) {
             return Err(Errno::EBUSY);
         }
-        if remove_dir {
-            parent.dir.inode().rmdir(&name)?;
-        } else {
-            parent.dir.inode().unlink(&name)?;
-            inotify::inode(&**child.inode(), WatchMask::IN_ATTRIB);
+        {
+            let _moving = parent.dir.dentry.move_entries();
+            if remove_dir {
+                parent.dir.inode().rmdir(&name)?;
+            } else {
+                parent.dir.inode().unlink(&name)?;
+                inotify::inode(&**child.inode(), WatchMask::IN_ATTRIB);
+            }
+            parent.dir.dentry.detach(&child.dentry);
         }
-        parent.dir.dentry.detach(&child.dentry);
         self.mounts.unmount_from(&child);
         let event = WatchMask::IN_DELETE | inotify::kind(child.file_type());
         // The watches on a file nobody has open end before the directory's
@@ -734,25 +742,28 @@ impl Vfs {
         if busy(&source) || target.as_ref().is_some_and(busy) {
             return Err(Errno::EBUSY);
         }
-        old.dir
-            .inode()
-            .rename(old_name, new.dir.inode(), new_name, mode)?;
+        let exchanged = target.as_ref().filter(|_| mode == RenameMode::Exchange);
+        let replaced = target.as_ref().filter(|_| mode != RenameMode::Exchange);
+        {
+            let _moving = old.dir.dentry.move_entries();
+            let _there = moves_dir_across.then(|| new.dir.dentry.move_entries());
+            let (from, to) = (old.dir.inode(), new.dir.inode());
+            from.rename(old_name, to, new_name, mode)?;
+            if let Some(replaced) = replaced {
+                new.dir.dentry.detach(&replaced.dentry);
+            }
+            new.dir.dentry.adopt(&source.dentry, new_name);
+            if let Some(exchanged) = exchanged {
+                old.dir.dentry.adopt(&exchanged.dentry, old_name);
+            }
+        }
+        if let Some(replaced) = replaced {
+            self.mounts.unmount_from(replaced);
+        }
         let (from, to) = ((&old.dir, &old_name[..]), (&new.dir, &new_name[..]));
-        match (&target, mode) {
-            (Some(target), RenameMode::Exchange) => {
-                new.dir.dentry.adopt(&source.dentry, new_name);
-                old.dir.dentry.adopt(&target.dentry, old_name);
-                tell_move(&source, from, to, None);
-                tell_move(target, to, from, None);
-            }
-            (target, _) => {
-                if let Some(target) = target {
-                    new.dir.dentry.detach(&target.dentry);
-                    self.mounts.unmount_from(target);
-                }
-                new.dir.dentry.adopt(&source.dentry, new_name);
-                tell_move(&source, from, to, target.as_ref());
-            }
+        tell_move(&source, from, to, replaced);
+        if let Some(exchanged) = exchanged {
+            tell_move(exchanged, to, from, None);
         }
         Ok(())
     }
