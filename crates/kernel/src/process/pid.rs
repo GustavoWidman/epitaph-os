@@ -165,6 +165,13 @@ impl Numbers {
             let group = process.group();
             f(group.pgid);
             f(group.sid);
+            process
+                .state
+                .lock()
+                .lingering
+                .iter()
+                .copied()
+                .for_each(&mut f);
             process.with_threads(|threads| {
                 threads
                     .iter()

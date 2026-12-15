@@ -1,17 +1,20 @@
 //! The end of threads and processes: `exit`, `exit_group`, zombies, and
 //! orphans going to init.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::sync::atomic::Ordering;
 
-use abi::{KernelSigaction, Pod, SigactionFlags, Signal};
+use abi::{KernelSigaction, Pod, SigactionFlags, Siginfo, Signal};
 use vfs::PollEvents;
 
 use super::{
     alarm::Setting,
     current, release,
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
-    work, ExitStatus, Life, Process,
+    trace, work, ExitStatus, Life, Pid, Process,
 };
 use crate::{futex, log, mm::user, sched, terminal::job, uring};
 
@@ -44,6 +47,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         let current = current();
         let thread = current.thread();
         let process = thread.process().clone();
+        trace::exit_event(current.task(), status);
         let mm = thread.resources.lock().mm.clone();
         let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
         if let (Some(mm), true) = (&mm, robust_list != 0) {
@@ -79,7 +83,9 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         thread.leave_semaphores();
 
         *process.last_comm.lock() = thread.padded_comm();
-        let last = process.remove_thread(current.task(), thread);
+        trace::retire(current.task());
+        let lingers = trace::end(thread, status);
+        let last = process.remove_thread(current.task(), thread, lingers);
         thread.finish_end();
         let counted = thread.counted.lock().take();
         if last {
@@ -87,10 +93,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         }
         process.thread_exited.wake_all();
         if last {
-            let mut status = match process.life() {
-                Life::Exiting(status) => status,
-                _ => status,
-            };
+            let mut status = process.final_status().unwrap_or(status);
             if process.identity.is_reaper() {
                 end_namespace(&process);
                 if let Some(signal) = process.pid_ns().reboot_signal() {
@@ -100,7 +103,10 @@ pub fn exit_thread(status: ExitStatus) -> ! {
                     };
                 }
             }
-            become_zombie(&process, status);
+            end_process(&process, status);
+        }
+        if lingers {
+            trace::tell_of_end(current.task());
         }
     }
     sched::exit()
@@ -164,18 +170,23 @@ fn end_namespace(process: &Arc<Process>) {
 }
 
 impl Process {
-    /// Takes a child that has ended out of the children, if there is one.
+    /// Takes a child that has ended, and that no tracer has yet to collect,
+    /// out of the children, if there is one.
     fn take_ended(&self) -> Option<Arc<Process>> {
         let mut family = self.family.lock();
-        let ended = |child: &Arc<Process>| matches!(child.life(), Life::Zombie(_));
+        let ended = |child: &Arc<Process>| {
+            let state = child.state.lock();
+            matches!(state.life, Life::Zombie(_)) && state.tracer.is_none()
+        };
         let place = family.children.iter().position(ended)?;
         Some(family.children.remove(place))
     }
 }
 
 /// The last thread of `process` has gone: hands its children on, gives its
-/// terminal up if it led a session, and tells the parent.
-fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
+/// terminal up if it led a session, and makes it a zombie unless a tracer
+/// has yet to collect a thread.
+fn end_process(process: &Arc<Process>, status: ExitStatus) {
     if process.pid == 1 {
         log!(Emergency, "Epitaph init exited status={status}");
     }
@@ -201,25 +212,78 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     if !children.is_empty() {
         adopt(process, children);
     }
-    let parent = {
+    let complete = {
+        let mut state = process.state.lock();
+        state.life = Life::Exiting(status);
+        state.over = true;
+        state.lingering.is_empty()
+    };
+    if complete {
+        become_zombie(process, status);
+    }
+}
+
+/// Forgets thread `tid` of `process`, which has ended and whose tracer has
+/// collected it or let go of it. The last one makes a process that is over a
+/// zombie.
+pub(super) fn forget_thread(process: &Arc<Process>, tid: Pid) {
+    let complete = {
+        let mut state = process.state.lock();
+        if let Some(place) = state.lingering.iter().position(|&other| other == tid) {
+            state.lingering.swap_remove(place);
+            process.pid_ns().let_go(tid);
+        }
+        match state.life {
+            Life::Exiting(status) if state.over && state.lingering.is_empty() => Some(status),
+            _ => None,
+        }
+    };
+    if let Some(status) = complete {
+        become_zombie(process, status);
+    }
+}
+
+/// Nothing of `process` is left: tells its tracer, or else its parent.
+fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
+    let (parent, exit_signal, tracer) = {
         // With the lock that a new parent takes, so that one or the other
         // sees that the process has ended.
         let family = process.family.lock();
         let parent = family.parent.upgrade();
-        let alone = parent
-            .as_ref()
-            .is_some_and(|parent| ends_alone(parent, family.exit_signal));
         let mut state = process.state.lock();
-        state.alone = alone;
+        let tracer = state.tracer.as_ref().and_then(|tracer| tracer.upgrade());
+        state.alone = tracer.is_none()
+            && (parent.as_ref()).is_some_and(|parent| ends_alone(parent, family.exit_signal));
         state.life = Life::Zombie(status);
-        parent
+        (parent, family.exit_signal, tracer)
     };
-    drop(parent);
     process.ended.notify(PollEvents::IN | PollEvents::RDNORM);
+    match (tracer, parent) {
+        (Some(tracer), parent) => {
+            let own = parent.is_some_and(|parent| Arc::ptr_eq(&parent, &tracer));
+            let signal = if own {
+                exit_signal
+            } else {
+                Some(Signal::SIGCHLD)
+            };
+            tell(&tracer, process, signal, status);
+        }
+        (None, Some(parent)) => tell(&parent, process, exit_signal, status),
+        (None, None) => release(process),
+    }
+}
 
+/// Tells the parent of `process`, a zombie that a tracer has let go of.
+pub(super) fn tell_parent(process: &Arc<Process>) {
+    let Life::Zombie(status) = process.life() else {
+        return;
+    };
     let (parent, exit_signal) = {
         let family = process.family.lock();
-        (family.parent.upgrade(), family.exit_signal)
+        let parent = family.parent.upgrade();
+        let alone = (parent.as_ref()).is_some_and(|parent| ends_alone(parent, family.exit_signal));
+        process.state.lock().alone = alone;
+        (parent, family.exit_signal)
     };
     match parent {
         Some(parent) => tell(&parent, process, exit_signal, status),
@@ -247,7 +311,8 @@ fn tell(
     let ignores = action.sa_handler == SIG_IGN;
     if let Some(exit_signal) = exit_signal {
         if !(exit_signal == Signal::SIGCHLD && ignores) {
-            let _ = signal::send_process(parent, child_info(process, exit_signal, status));
+            let ids = (process.pid, process.cred().uid);
+            let _ = signal::send_process(parent, end_info(ids, exit_signal, status));
         }
     }
     let alone = process.state.lock().alone;
@@ -257,15 +322,16 @@ fn tell(
     parent.tell_of_child();
 }
 
-/// The `siginfo_t` a parent gets when `child` ends.
-fn child_info(child: &Process, signal: Signal, status: ExitStatus) -> abi::Siginfo {
+/// The `siginfo_t` of `signal` for the end of process or thread `pid`, which
+/// user `uid` ran.
+pub(super) fn end_info((pid, uid): (Pid, u32), signal: Signal, status: ExitStatus) -> Siginfo {
     let (code, value) = match status {
         ExitStatus::Exited(code) => (CLD_EXITED, i32::from(code)),
         ExitStatus::Killed { signal, core } => {
             (if core { CLD_DUMPED } else { CLD_KILLED }, signal.0 as i32)
         }
     };
-    signal::info_child(signal, code, child.pid, child.cred().uid, value)
+    signal::info_child(signal, code, pid, uid, value)
 }
 
 /// Gives the `orphans` of `process` a new parent, the nearest process above
@@ -288,8 +354,9 @@ fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
                 let mut family = orphan.family.lock();
                 family.parent = Arc::downgrade(&reaper);
                 family.exit_signal = Some(Signal::SIGCHLD);
+                *orphan.mother.lock() = Weak::new();
                 let mut state = orphan.state.lock();
-                if matches!(state.life, Life::Zombie(_)) {
+                if matches!(state.life, Life::Zombie(_)) && state.tracer.is_none() {
                     state.alone = alone;
                 }
             }
@@ -302,8 +369,16 @@ fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
         above = reaper.parent();
     };
     for orphan in &orphans {
-        // One that ends from here on sees its new parent and tells it.
-        if let Life::Zombie(status) = orphan.life() {
+        // One that ends from here on sees its new parent and tells it, and
+        // so does a tracer that lets go of one.
+        let ended = {
+            let state = orphan.state.lock();
+            match state.life {
+                Life::Zombie(status) if state.tracer.is_none() => Some(status),
+                _ => None,
+            }
+        };
+        if let Some(status) = ended {
             tell(&reaper, orphan, Some(Signal::SIGCHLD), status);
         }
     }

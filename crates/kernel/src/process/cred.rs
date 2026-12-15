@@ -278,8 +278,13 @@ impl Process {
 
     /// Whether a caller with `cred` may look into the process.
     pub fn may_be_inspected(&self, cred: &Cred) -> bool {
-        let guard = (!self.dumpable()).then(|| self.program_ns.lock().clone());
-        cred.may_inspect(&self.cred(), guard.as_ref())
+        cred.may_inspect(&self.cred(), self.guard().as_ref())
+    }
+
+    /// The user namespace that guards the process's memory, if that may not
+    /// be dumped.
+    pub(super) fn guard(&self) -> Option<UserNs> {
+        (!self.dumpable()).then(|| self.program_ns.lock().clone())
     }
 
     /// Whether the calling thread may look into the process: its memory

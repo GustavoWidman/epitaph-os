@@ -120,6 +120,9 @@ impl AddressSpace {
         let may_write = protection.contains(Protection::WRITE);
         let shared = vma.sharing == Sharing::Shared;
         let write = access == Access::Write;
+        if write && shared && !may_write {
+            return Err(Fault::Forbidden);
+        }
         let table = self.root.table();
 
         if let Some((frame, flags)) = paging::query(table, page) {

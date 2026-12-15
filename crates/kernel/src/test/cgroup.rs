@@ -179,7 +179,7 @@ impl Still {
 
     /// Exits, and is reaped.
     fn end(self) {
-        self.process.remove_thread(&self.task, self.thread());
+        self.process.remove_thread(&self.task, self.thread(), false);
         process::release(&self.process);
         drop(self.number);
     }

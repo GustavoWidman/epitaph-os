@@ -16,6 +16,9 @@ pub struct ExecFile {
     /// Another process shares the thread's root, working directory and
     /// umask, and could change them under the new program.
     pub shared_fs: bool,
+    /// A tracer that may not take hold of the new program's privileges
+    /// would keep its hold on the thread.
+    pub traced: bool,
 }
 
 /// The credentials a program starts with.
@@ -75,7 +78,8 @@ impl Cred {
 
         let changed = new.euid != self.euid || !self.in_group(new.egid);
         let gained = !new.permitted.is_subset(self.permitted);
-        if (changed || gained) && (file.no_new_privs || file.shared_fs) {
+        let steered = file.no_new_privs || file.shared_fs || file.traced;
+        if (changed || gained) && steered {
             if file.no_new_privs || !self.effective.has(Capability::Setuid) {
                 new.euid = self.uid;
                 new.egid = self.gid;

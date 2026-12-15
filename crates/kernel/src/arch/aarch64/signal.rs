@@ -125,6 +125,7 @@ pub(super) fn pop(frame: &mut TrapFrame) -> Result<SignalReturn, Errno> {
     frame.sp = registers[SP];
     frame.pc = registers[PC];
     frame.pstate = registers[PSTATE] & PSTATE_USER;
+    frame.number = u64::MAX;
     let mut context = Aarch64::new_user_context();
     context.v = fpsimd.vregs;
     context.fpsr = u64::from(fpsimd.fpsr);

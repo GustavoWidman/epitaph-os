@@ -183,7 +183,7 @@ pub(super) fn pop(frame: &mut TrapFrame) -> Result<SignalReturn, Errno> {
 
 /// The `MXCSR` bits this CPU implements, from the `MXCSR_MASK` field of
 /// an FXSAVE image, read once.
-fn mxcsr_mask() -> u32 {
+pub(super) fn mxcsr_mask() -> u32 {
     static MASK: AtomicU32 = AtomicU32::new(0);
     match MASK.load(Ordering::Relaxed) {
         0 => {

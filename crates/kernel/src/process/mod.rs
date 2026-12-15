@@ -27,6 +27,7 @@ pub mod seccomp;
 pub mod signal;
 mod slack;
 pub mod timers;
+pub mod trace;
 mod usage;
 mod wait;
 pub mod work;
@@ -40,8 +41,8 @@ use alloc::{
 use core::{
     cell::UnsafeCell,
     fmt,
-    ops::Bound,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+    ops::{Bound, Range},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering},
 };
 
 use ::cred::{Cred, UserNs};
@@ -69,6 +70,7 @@ use self::signal::Pending;
 pub use self::signal::Restart;
 use self::slack::TimerSlack;
 use self::timers::Timers;
+use self::trace::{access::Exception, Trace};
 use self::usage::FaultCounter;
 pub use self::usage::{Events, Usage};
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
@@ -80,7 +82,7 @@ use crate::{
     mm::{
         tlb::{self, Root, Scope},
         user::{self, Access, AddressSpace, Fault, Missing},
-        VirtAddr,
+        VirtAddr, PAGE_SIZE,
     },
     namespace::{Identity, Namespaces, PidNs},
     poll::Head,
@@ -174,6 +176,30 @@ pub fn find_thread_end(tid: Pid) -> Option<(Arc<Process>, Arc<ThreadEnd>)> {
         found = end.map(|end| (process.clone(), end));
     });
     found
+}
+
+/// The living thread `tid`.
+pub fn find_thread(tid: Pid) -> Option<Arc<Task>> {
+    let mut found = None;
+    for_each(|process| {
+        if found.is_none() {
+            found = process.thread(tid);
+        }
+    });
+    found
+}
+
+/// The thread that stands for the parent of `process`: the one that forked
+/// it, or the first living one of the parent if that has ended.
+fn parent_thread(process: &Process) -> Option<Arc<Task>> {
+    let parent = process.parent()?;
+    let mother = process.mother.lock().upgrade();
+    let living = |task: &Arc<Task>| {
+        parent.with_threads(|threads| threads.iter().any(|thread| Arc::ptr_eq(thread, task)))
+    };
+    mother
+        .filter(living)
+        .or_else(|| parent.with_threads(|threads| threads.first().cloned()))
 }
 
 /// Calls `f` on every process that has not been reaped, in pid order,
@@ -309,8 +335,9 @@ pub enum Life {
     /// Stopped by this signal: its threads sleep until `SIGCONT` or
     /// `SIGKILL`.
     Stopped(Signal),
-    /// Its threads are on their way out, and the process ends with this
-    /// status: `exit_group`, or a fatal signal.
+    /// Its threads are on their way out, or wait for a tracer to collect
+    /// them, and the process ends with this status: `exit_group`, or a fatal
+    /// signal.
     Exiting(ExitStatus),
     /// Every thread has exited; the parent has not reaped it yet.
     Zombie(ExitStatus),
@@ -328,6 +355,20 @@ struct State {
     notice: Option<Notice>,
     /// It ended with a parent that reaps no zombies, so no wait finds it.
     alone: bool,
+    /// How often signals stopped the process, and the last one that did.
+    stops: u64,
+    last_stop: Signal,
+    /// How often a `SIGCONT` came, which undoes a stop signal that a thread
+    /// has taken and not acted on yet.
+    continues: u64,
+    /// The process whose thread traces this one's first thread, which
+    /// stands for the process.
+    tracer: Option<Weak<Process>>,
+    /// The threads that have ended, but for the first, and that their
+    /// tracer has yet to collect. The process is no zombie before that.
+    lingering: Vec<Pid>,
+    /// Every thread has ended.
+    over: bool,
 }
 
 struct Family {
@@ -339,6 +380,9 @@ struct Family {
     /// Living children and zombies nobody has reaped. Whoever takes a zombie
     /// out reaps it, which makes it one alone.
     children: Vec<Arc<Process>>,
+    /// The threads that a thread of this process traces, with those that
+    /// have ended and that it has yet to collect.
+    tracees: Vec<Arc<Task>>,
     /// The process has ended and takes no more children.
     closed: bool,
 }
@@ -363,6 +407,9 @@ pub struct Process {
     /// namespace, but for a kill or stop from outside.
     spared: AtomicBool,
     family: IrqSpinLock<Family>,
+    /// The thread of the parent that forked the process. Nobody in
+    /// particular once that has ended, or the process has another parent.
+    mother: IrqSpinLock<Weak<Task>>,
     group: IrqSpinLock<Group>,
     /// The first thread's credentials.
     cred: cred::Slot,
@@ -421,6 +468,7 @@ pub struct Process {
 /// What a process starts with.
 struct Birth {
     parent: Weak<Process>,
+    mother: Weak<Task>,
     exit_signal: Option<Signal>,
     group: Group,
     cred: Arc<Cred>,
@@ -444,6 +492,8 @@ pub struct Controls {
     /// What `personality` sets besides the ABI, which is that of the
     /// program.
     pub persona: AtomicU32,
+    /// Whom the process lets trace it, `PR_SET_PTRACER`.
+    pub exception: IrqSpinLock<Option<Exception>>,
 }
 
 /// The bit of [`Controls::persona`] that has `execve` put every part of a
@@ -456,6 +506,7 @@ impl Process {
     fn new(identity: Identity, birth: Birth) -> Arc<Process> {
         let Birth {
             parent,
+            mother,
             exit_signal,
             group,
             cred,
@@ -473,8 +524,10 @@ impl Process {
                 parent,
                 exit_signal,
                 children: Vec::new(),
+                tracees: Vec::new(),
                 closed: false,
             }),
+            mother: IrqSpinLock::new(mother),
             group: IrqSpinLock::new(group),
             cred: cred::Slot::new(cred),
             program_ns: IrqSpinLock::new(program_ns),
@@ -489,6 +542,12 @@ impl Process {
                 life: Life::Running,
                 notice: None,
                 alone: false,
+                stops: 0,
+                last_stop: Signal::SIGSTOP,
+                continues: 0,
+                tracer: None,
+                lingering: Vec::new(),
+                over: false,
             }),
             pending: IrqSpinLock::new(Pending::default()),
             child_events: WaitQueue::new(),
@@ -633,6 +692,44 @@ impl Process {
         self.state.lock().life
     }
 
+    /// The signal that stopped the process, if it is stopped, and how often
+    /// that has happened.
+    fn group_stop(&self) -> (Option<Signal>, u64) {
+        let state = self.state.lock();
+        let stopped = matches!(state.life, Life::Stopped(_)).then_some(state.last_stop);
+        (stopped, state.stops)
+    }
+
+    /// Whether `thread`, one of the process's, must not run in user mode for
+    /// now or any more. One with a tracer that heard of the last stop runs
+    /// all the same.
+    fn detains(&self, thread: &Thread) -> bool {
+        let state = self.state.lock();
+        match state.life {
+            Life::Running => false,
+            Life::Stopped(_) => !thread.trace.knows_stop(state.stops),
+            Life::Exiting(_) | Life::Zombie(_) => true,
+        }
+    }
+
+    /// Whether the parent hears of the end with the usual `SIGCHLD`.
+    fn has_usual_signal(&self) -> bool {
+        self.family.lock().exit_signal == Some(Signal::SIGCHLD)
+    }
+
+    /// The process whose thread traces this one's first thread.
+    fn tracer(&self) -> Option<Arc<Process>> {
+        self.state.lock().tracer.as_ref()?.upgrade()
+    }
+
+    /// How the process as a whole ends, once that is settled.
+    fn final_status(&self) -> Option<ExitStatus> {
+        match self.life() {
+            Life::Exiting(status) | Life::Zombie(status) => Some(status),
+            Life::Running | Life::Stopped(_) => None,
+        }
+    }
+
     /// Whether the parent has reaped the process, so that its pid no
     /// longer names it.
     pub fn reaped(&self) -> bool {
@@ -661,6 +758,14 @@ impl Process {
     pub fn comm(&self) -> Vec<u8> {
         let living = self.with_threads(|threads| threads.first()?.user().map(Thread::comm));
         living.unwrap_or_else(|| comm_text(&self.last_comm.lock()))
+    }
+
+    /// The living thread `tid` of the process.
+    pub fn thread(&self, tid: Pid) -> Option<Arc<Task>> {
+        self.with_threads(|threads| {
+            let is = |task: &&Arc<Task>| task.user().is_some_and(|thread| thread.tid() == tid);
+            threads.iter().find(is).cloned()
+        })
     }
 
     /// [`Process::with_threads`] for a report on a kernel that may hang.
@@ -736,6 +841,30 @@ impl Mm {
     /// that `f` mapped are read ahead, and `f` does not wait for them.
     pub fn with_faults<R>(&self, f: impl FnMut(&mut AddressSpace) -> R) -> R {
         self.with_reads(f).0
+    }
+
+    /// Runs `copy` on each page's part of the `len` bytes at `start`, with
+    /// the address and the range of the bytes, until it fails. Returns how
+    /// many bytes that went well for.
+    pub fn by_page(
+        &self,
+        start: u64,
+        len: usize,
+        mut copy: impl FnMut(&mut AddressSpace, u64, Range<usize>) -> Result<(), abi::Errno>,
+    ) -> usize {
+        let mut done = 0;
+        self.with_faults(|space| {
+            while done < len {
+                let at = start.wrapping_add(done as u64);
+                let in_page = PAGE_SIZE - at as usize % PAGE_SIZE;
+                let part = in_page.min(len - done);
+                if copy(space, at, done..done + part).is_err() {
+                    return;
+                }
+                done += part;
+            }
+        });
+        done
     }
 
     /// [`Mm::with_faults`], which also says whether a page was read.
@@ -921,6 +1050,10 @@ pub struct Thread {
     cred: cred::Slot,
     no_new_privs: AtomicBool,
     seccomp: Seccomp,
+    /// Why a system call takes more than the call. A thread without limits
+    /// and without a tracer has none, which is all its calls look at.
+    call_work: AtomicU8,
+    trace: Trace,
     /// The thread in its real user's count.
     counted: IrqSpinLock<Option<Counted>>,
     /// The thread took the user it changed to over `RLIMIT_NPROC`.
@@ -993,6 +1126,8 @@ impl Thread {
             cred: cred::Slot::new(cred),
             no_new_privs: AtomicBool::new(false),
             seccomp: Seccomp::new(),
+            call_work: AtomicU8::new(0),
+            trace: Trace::new(),
             counted: IrqSpinLock::new(counted),
             over_nproc: AtomicBool::new(false),
             resources: IrqSpinLock::new(resources),

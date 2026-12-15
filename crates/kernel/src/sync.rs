@@ -41,6 +41,12 @@ pub struct IrqSpinLock<T> {
 // SAFETY: the guard serializes every access to the value.
 unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
 
+impl<T: Default> Default for IrqSpinLock<T> {
+    fn default() -> Self {
+        IrqSpinLock::new(T::default())
+    }
+}
+
 impl<T> IrqSpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
@@ -103,12 +109,6 @@ impl<T> IrqSpinLock<T> {
             }
             spin_loop();
         }
-    }
-}
-
-impl<T: Default> Default for IrqSpinLock<T> {
-    fn default() -> Self {
-        Self::new(T::default())
     }
 }
 

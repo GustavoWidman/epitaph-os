@@ -17,7 +17,9 @@ use cred::{Cred, OVERFLOW_ID};
 use landlock::Scope;
 use vfs::PollEvents;
 
-use super::{current, exit, timers::Shot, Life, Notice, Pid, Process, Thread, NSIG, SS_DISABLE};
+use super::{
+    current, exit, timers::Shot, trace, Life, Notice, Pid, Process, Thread, NSIG, SS_DISABLE,
+};
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
     kprintln,
@@ -42,6 +44,7 @@ pub const SI_TKILL: i32 = -6;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
 pub const CLD_DUMPED: i32 = 3;
+pub const CLD_TRAPPED: i32 = 4;
 pub const CLD_STOPPED: i32 = 5;
 pub const CLD_CONTINUED: i32 = 6;
 pub const SEGV_MAPERR: i32 = 1;
@@ -52,6 +55,8 @@ pub const ILL_ILLOPC: i32 = 1;
 pub const FPE_INTDIV: i32 = 1;
 pub const FPE_FLTINV: i32 = 7;
 pub const TRAP_BRKPT: i32 = 1;
+pub const TRAP_TRACE: i32 = 2;
+pub const TRAP_HWBKPT: i32 = 4;
 
 const SS_ONSTACK: i32 = 1;
 const SS_AUTODISARM: i32 = 1 << 31;
@@ -96,6 +101,9 @@ pub enum Restart {
     /// Restart unless a handler without `SA_RESTART` runs
     /// (`ERESTARTSYS`): reads, writes, `wait4`, `futex`.
     Sys,
+    /// Restart whatever runs (`ERESTARTNOINTR`). No call asks for it, but a
+    /// tracer may.
+    Always,
     /// Restart only when no handler runs (`ERESTARTNOHAND`): `poll`,
     /// `rt_sigsuspend`, `pause`.
     NoHandler,
@@ -336,9 +344,9 @@ fn action(process: &Process, signal: Signal) -> Action {
 }
 
 /// Whether `process` ignores `signal` outright: it is neither caught nor
-/// blocked, and its action does nothing.
-fn ignored(process: &Process, signal: Signal, blocked: u64) -> bool {
-    blocked & bit(signal) == 0 && matches!(action(process, signal), Action::Ignore)
+/// blocked, its action does nothing, and no tracer is there to see it.
+fn ignored(process: &Process, signal: Signal, blocked: u64, traced: bool) -> bool {
+    blocked & bit(signal) == 0 && !traced && matches!(action(process, signal), Action::Ignore)
 }
 
 /// Whether the caller may send `signal` to `target`: to itself, to a
@@ -368,7 +376,7 @@ fn may_signal_one(target: &Process, theirs: &Cred, signal: Signal) -> bool {
 
 /// Whether a signal sent to `process` does nothing unless it is blocked.
 pub fn ignores(process: &Process, signal: Signal) -> bool {
-    ignored(process, signal, 0)
+    ignored(process, signal, 0, false)
 }
 
 /// Sends `message` to `process` as a whole: `kill`.
@@ -472,7 +480,9 @@ pub fn force(info: Siginfo) {
         .thread()
         .with_signals(|signals| signals.mask & bit(signal) != 0);
     let action = handlers.action(signal).sa_handler;
-    if blocked || action == SIG_IGN || action == SIG_DFL {
+    // A tracer may see to it that the process goes on.
+    let traced = current.thread().trace().is_attached();
+    if (blocked || action == SIG_IGN || action == SIG_DFL) && !traced {
         current.process().spared.store(false, Ordering::Relaxed);
     }
     if blocked || action == SIG_IGN {
@@ -513,6 +523,7 @@ fn generate(
             return Ok(Fate::Ignored);
         }
         if signal == Signal::SIGCONT {
+            state.continues += 1;
             if let Life::Stopped(_) = state.life {
                 state.life = Life::Running;
                 state.notice = Some(Notice::Continued);
@@ -528,6 +539,7 @@ fn generate(
             process.resumed.wake_all();
             notify_parent_of_stop(process, CLD_CONTINUED, Signal::SIGCONT);
         }
+        process.with_threads(|threads| threads.iter().for_each(trace::expect_trap));
     }
 
     let thread = thread.cloned();
@@ -539,10 +551,16 @@ fn generate(
     match thread {
         Some(task) => {
             let blocking = blocked(&task);
-            if ignored(process, signal, if blocking { bit(signal) } else { 0 }) {
+            let user = task.user().expect("a process's tasks are user tasks");
+            let traced = user.trace().is_attached();
+            if ignored(
+                process,
+                signal,
+                if blocking { bit(signal) } else { 0 },
+                traced,
+            ) {
                 return Ok(Fate::Ignored);
             }
-            let user = task.user().expect("a process's tasks are user tasks");
             user.with_signals(|signals| signals.pending.add(message))?;
             process.signal_head().notify(QUEUED);
             // A thread that unblocked the signal meanwhile may have looked
@@ -552,14 +570,18 @@ fn generate(
             }
         }
         None => {
-            let unblocked = || {
-                process.with_threads(|threads| threads.iter().find(|task| !blocked(task)).cloned())
+            // One that stands still for its tracer takes nothing for now.
+            let ready = |task: &&Arc<Task>| {
+                let stands = task.user().is_some_and(|user| user.trace().is_standing());
+                !stands && !blocked(task)
             };
+            let unblocked = || process.with_threads(|threads| threads.iter().find(ready).cloned());
             let target = unblocked();
             if ignored(
                 process,
                 signal,
                 if target.is_none() { bit(signal) } else { 0 },
+                process.tracer().is_some(),
             ) {
                 return Ok(Fate::Ignored);
             }
@@ -575,7 +597,7 @@ fn generate(
 }
 
 /// Makes the thread of `task` look at its signals, whether it waits or runs.
-fn wake(task: &Arc<Task>) {
+pub(super) fn wake(task: &Arc<Task>) {
     task.user()
         .expect("a process's tasks are user tasks")
         .notify();
@@ -601,19 +623,21 @@ pub(super) fn wake_others(process: &Process, caller: &Arc<Task>) {
 /// its own before its process's.
 pub fn dequeue(blocked: u64) -> Option<Siginfo> {
     let current = current();
-    take(current.thread(), blocked)
+    take(current.thread(), blocked).map(|(info, _)| info)
 }
 
-/// [`dequeue`] for the caller's `thread`. A signal of a timer goes back to
-/// it first, which adds its overruns and starts the timer again.
-fn take(thread: &Thread, blocked: u64) -> Option<Siginfo> {
+/// [`dequeue`] for the caller's `thread`, which also says whether the signal
+/// was the process's. One of a timer goes back to it first, which adds its
+/// overruns and starts the timer again.
+fn take(thread: &Thread, blocked: u64) -> Option<(Siginfo, bool)> {
     let process = thread.process();
     loop {
-        let Message { mut info, shot, .. } = thread
-            .with_signals(|signals| signals.pending.take(blocked))
-            .or_else(|| process.pending.lock().take(blocked))?;
+        let own = thread.with_signals(|signals| signals.pending.take(blocked));
+        let for_all = own.is_none();
+        let Message { mut info, shot, .. } =
+            own.or_else(|| process.pending.lock().take(blocked))?;
         if shot.is_none_or(|shot| process.take_shot(shot, &mut info)) {
-            return Some(info);
+            return Some((info, for_all));
         }
     }
 }
@@ -625,6 +649,29 @@ pub fn pending_set() -> u64 {
     let set = thread.with_signals(|signals| signals.pending.set())
         | thread.process().pending.lock().set();
     set
+}
+
+/// Signal number `index` of those that `thread`, or its process if `shared`,
+/// has yet to take, in the order they came.
+pub fn nth_pending(thread: &Thread, shared: bool, index: usize) -> Option<Siginfo> {
+    let nth = |pending: &Pending| pending.queue.get(index).map(|message| message.info);
+    match shared {
+        true => nth(&thread.process().pending.lock()),
+        false => thread.with_signals(|signals| nth(&signals.pending)),
+    }
+}
+
+/// The signals `thread` blocks, or will again once its call returns.
+pub fn mask_to_return_to(thread: &Thread) -> u64 {
+    thread.with_signals(|signals| signals.saved_mask.unwrap_or(signals.mask))
+}
+
+/// Has `thread`, which its tracer holds, block `mask`.
+pub fn set_mask_of(thread: &Thread, mask: u64) {
+    thread.with_signals(|signals| {
+        signals.mask = mask & !UNBLOCKABLE;
+        signals.saved_mask = None;
+    });
 }
 
 /// Drops pending `signals` from the process and each of its threads.
@@ -649,16 +696,37 @@ pub fn discard(process: &Process, signals: u64) {
 /// the parent asked for none with `SA_NOCLDSTOP`, and a wakeup for
 /// `wait4`.
 fn notify_parent_of_stop(child: &Process, code: i32, signal: Signal) {
-    let Some(parent) = child.parent() else {
-        return;
-    };
-    let action = parent.signal_handlers().action(Signal::SIGCHLD);
-    if action.sa_flags & SigactionFlags::SA_NOCLDSTOP.0 == 0 {
-        let uid = child.cred().uid;
-        let info = info_child(Signal::SIGCHLD, code, child.pid(), uid, signal.0 as i32);
-        let _ = send_process(&parent, info);
+    let tracer = child.tracer();
+    let ids = (child.pid(), child.cred().uid);
+    if let Some(parent) = child.parent() {
+        // A parent that traces the child hears of the stop from the thread
+        // that makes it.
+        let traces = (tracer.as_ref()).is_some_and(|tracer| Arc::ptr_eq(tracer, &parent));
+        if !traces || code == CLD_CONTINUED {
+            tell_of_change(&parent, ids, code, signal.0);
+        }
+        if traces {
+            return;
+        }
     }
-    parent.tell_of_child();
+    if let Some(tracer) = tracer.filter(|_| code == CLD_CONTINUED) {
+        tell_of_change(&tracer, ids, code, signal.0);
+    }
+}
+
+/// Tells `tracer`, the process of the calling `thread`'s tracer, that it
+/// stands still.
+pub(super) fn tell_of_stop(tracer: &Arc<Process>, thread: &Thread, code: i32, status: u32) {
+    tell_of_change(tracer, (thread.tid(), thread.cred().uid), code, status);
+}
+
+fn tell_of_change(watcher: &Arc<Process>, (pid, uid): (Pid, u32), code: i32, status: u32) {
+    let action = watcher.signal_handlers().action(Signal::SIGCHLD);
+    if action.sa_flags & SigactionFlags::SA_NOCLDSTOP.0 == 0 && action.sa_handler != SIG_IGN {
+        let info = info_child(Signal::SIGCHLD, code, pid, uid, status as i32);
+        let _ = send_process(watcher, info);
+    }
+    watcher.tell_of_child();
 }
 
 /// Whether the calling thread has something that must interrupt a wait:
@@ -676,7 +744,7 @@ pub fn has_arrived() -> bool {
         return true;
     }
     let process = thread.process();
-    if !matches!(process.life(), Life::Running) || process.membership().freezing() {
+    if process.detains(thread) || process.membership().freezing() || thread.trace().is_due() {
         return true;
     }
     deliverable(thread)
@@ -792,13 +860,15 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
         if thread.exit_requested.load(Ordering::Acquire) {
             return Outcome::ExitThread(super::ExitStatus::Exited(0));
         }
-        match process.life() {
-            Life::Exiting(status) => return Outcome::ExitThread(status),
-            Life::Stopped(_) => {
-                wait_while_stopped(thread);
-                continue;
-            }
-            Life::Running | Life::Zombie(_) => {}
+        if let Life::Exiting(status) = process.life() {
+            return Outcome::ExitThread(status);
+        }
+        if trace::trap(current.task(), frame, &mut restart) {
+            continue;
+        }
+        if process.detains(thread) {
+            wait_while_stopped(thread);
+            continue;
         }
         if process.membership().freezing() {
             // Signals wait for the thaw, but for one that ends the process
@@ -812,16 +882,31 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             wait_while_frozen(thread);
             continue;
         }
+        // A `SIGCONT` from here on undoes a stop signal taken below.
+        let continues = process.state.lock().continues;
         let mask = thread.with_signals(|signals| signals.mask);
-        let Some(info) = take(thread, mask) else {
+        let Some((info, for_all)) = take(thread, mask) else {
             break;
         };
+        let taken = signal_of(&info);
+        let Some(info) = trace::signal_stop(current.task(), frame, &mut restart, info) else {
+            continue;
+        };
         let signal = signal_of(&info);
+        if signal != taken && mask & bit(signal) != 0 {
+            // The tracer's choice waits until the thread lets it through.
+            if for_all {
+                let _ = process.pending.lock().add(info.into());
+            } else {
+                let _ = thread.with_signals(|signals| signals.pending.add(info.into()));
+            }
+            continue;
+        }
         match action(process, signal) {
             Action::Ignore => {}
             Action::Stop => {
                 if signal == Signal::SIGSTOP || !orphaned(process.group().pgid) {
-                    stop(thread, current.task(), signal);
+                    stop(thread, current.task(), signal, continues);
                 }
             }
             Action::Terminate { core } => {
@@ -833,10 +918,11 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             }
             Action::Handler(action) => {
                 finish_restart(frame, restart.take(), Some(action.sa_flags));
-                return match run_handler(frame, thread, process, info, action) {
-                    Ok(()) => Outcome::Continue,
-                    Err(()) => Outcome::ExitGroup(SEGV_KILL),
-                };
+                if run_handler(frame, thread, process, info, action).is_err() {
+                    return Outcome::ExitGroup(SEGV_KILL);
+                }
+                trace::enter_handler(current.task(), frame);
+                return Outcome::Continue;
             }
         }
     }
@@ -851,19 +937,20 @@ const SEGV_KILL: super::ExitStatus = super::ExitStatus::Killed {
     core: true,
 };
 
-/// Restarts the interrupted system call or leaves its `EINTR`, given the
-/// flags of the handler about to run, if any.
+/// Restarts the interrupted system call or has it fail with `EINTR`, given
+/// the flags of the handler about to run, if any.
 fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Option<u64>) {
     let Some(restart) = restart else {
         return;
     };
     let restarts = match (restart, handler) {
         (Restart::Never, _) => false,
-        (_, None) => true,
+        (_, None) | (Restart::Always, _) => true,
         (Restart::Sys, Some(flags)) => flags & SigactionFlags::SA_RESTART.0 != 0,
         (Restart::NoHandler | Restart::Sleep(_), Some(_)) => false,
     };
     if !restarts {
+        frame.set_return(abi::syscall_return(Err(Errno::EINTR)));
         return;
     }
     match restart {
@@ -875,7 +962,7 @@ fn finish_restart(frame: &mut TrapFrame, restart: Option<Restart>, handler: Opti
             *current().thread().restart_deadline.lock() = Some(deadline);
             frame.redirect_syscall(u64::from(number));
         }
-        Restart::Sys | Restart::NoHandler => frame.restart_syscall(),
+        Restart::Sys | Restart::Always | Restart::NoHandler => frame.restart_syscall(),
         Restart::Never => unreachable!("a call that never restarts kept its EINTR"),
     }
 }
@@ -994,25 +1081,44 @@ pub fn valid_altstack(stack: SigaltStack) -> Option<SigaltStack> {
     }
 }
 
-/// Stops the process with `signal` and sleeps until it continues.
-fn stop(thread: &Thread, caller: &Arc<Task>, signal: Signal) {
+/// Stops the process with `signal`, unless a `SIGCONT` came after the first
+/// `continues`. The caller then stands still like its other threads. One
+/// that runs for its tracer though the process is stopped may stop it again,
+/// of which only tracers hear.
+fn stop(thread: &Thread, caller: &Arc<Task>, signal: Signal, continues: u64) {
     let process = thread.process();
-    {
+    let first = {
         let mut state = process.state.lock();
-        if state.life != Life::Running {
+        if state.continues != continues {
             return;
         }
-        state.life = Life::Stopped(signal);
-        state.notice = Some(Notice::Stopped(signal));
-    }
+        let first = match state.life {
+            Life::Running => true,
+            Life::Stopped(_) => false,
+            Life::Exiting(_) | Life::Zombie(_) => return,
+        };
+        if first {
+            state.life = Life::Stopped(signal);
+            state.notice = Some(Notice::Stopped(signal));
+        }
+        state.last_stop = signal;
+        state.stops += 1;
+        first
+    };
     wake_others(process, caller);
-    notify_parent_of_stop(process, CLD_STOPPED, signal);
-    wait_while_stopped(thread);
+    if first {
+        notify_parent_of_stop(process, CLD_STOPPED, signal);
+    }
 }
 
+/// Waits until the process continues, or the thread's tracer wants to hear
+/// that it does not.
 fn wait_while_stopped(thread: &Thread) {
     let process = thread.process();
-    let resumed = || (!matches!(process.life(), Life::Stopped(_))).then_some(());
+    let resumed = || {
+        let stopped = matches!(process.life(), Life::Stopped(_));
+        (!stopped || trace::trap_is_due(thread)).then_some(())
+    };
     thread.while_resting(|| process.resumed.wait_until(resumed));
 }
 
@@ -1027,7 +1133,7 @@ fn wait_while_frozen(thread: &Thread) {
 /// least for now: it or its process ends or stops.
 pub(crate) fn ends(thread: &Thread) -> bool {
     thread.exit_requested.load(Ordering::Acquire)
-        || thread.process().life() != Life::Running
+        || thread.process().detains(thread)
         || deadly(thread).is_some()
 }
 
@@ -1039,8 +1145,11 @@ pub(crate) fn is_ending(process: &Process) -> bool {
 
 /// The pending signal that ends the process the moment `thread`, which is
 /// the caller, takes it: one without a handler, and without a core dump to
-/// write first.
+/// write first. A tracer may keep any from doing so.
 fn deadly(thread: &Thread) -> Option<Signal> {
+    if thread.trace().is_attached() {
+        return None;
+    }
     let (mask, own) = thread.with_signals(|signals| (signals.mask, signals.pending.set()));
     let set = (own | thread.process().pending.lock().set()) & !mask;
     if set == 0 {

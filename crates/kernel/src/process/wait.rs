@@ -1,11 +1,17 @@
 //! `wait4` and `waitid`: a parent collects the end, stop or continue of a
-//! child.
+//! child, and a tracer those of the threads it traces.
 
 use alloc::sync::Arc;
 
 use abi::{Errno, Signal};
 
-use super::{current, release, signal, usage::Usage, ExitStatus, Life, Notice, Pid, Process};
+use super::{
+    current, exit, parent_thread, release, signal,
+    trace::{self, Report},
+    usage::Usage,
+    ExitStatus, Family, Life, Notice, Pid, Process, Thread,
+};
+use crate::sched::Task;
 
 /// Which children a wait looks at.
 #[derive(Clone)]
@@ -26,6 +32,15 @@ impl Selector {
             Selector::Process(ref process) => Arc::ptr_eq(process, child),
         }
     }
+
+    /// Whether a wait for `thread`, which the caller traces, is meant.
+    fn matches_thread(&self, thread: &Thread) -> bool {
+        match *self {
+            Selector::Pid(pid) => thread.tid() == pid,
+            Selector::Process(_) if thread.tid() != thread.process().pid() => false,
+            _ => self.matches(thread.process()),
+        }
+    }
 }
 
 /// What a wait reports, and whether it may block.
@@ -37,6 +52,13 @@ pub struct WaitOptions {
     pub nohang: bool,
     /// Leave the child as it is, so another wait reports it again.
     pub nowait: bool,
+    /// Only children and tracees of the calling thread, not of the others
+    /// of its process.
+    pub own: bool,
+    /// Children with any exit signal. Without it those with `SIGCHLD`, or
+    /// with `clones` all others.
+    pub all: bool,
+    pub clones: bool,
 }
 
 /// What happened to a child.
@@ -45,6 +67,8 @@ pub enum Event {
     Exited(ExitStatus),
     Stopped(Signal),
     Continued,
+    /// A tracee stands still, and [`ptrace::Stop::code`] says why.
+    Trapped(u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,12 +85,13 @@ pub struct Waited {
 /// about, and reaps it if it ended. `Ok(None)` with `nohang` when none has
 /// yet; `ECHILD` when no child matches.
 pub fn wait(selector: Selector, options: WaitOptions) -> Result<Option<Waited>, Errno> {
-    let process = current().process().clone();
+    let current = current();
+    let process = current.process();
     let outcome = signal::wait(
         &process.child_events,
         None,
         signal::Restart::Sys,
-        || match scan(&process, &selector, options) {
+        || match scan(current.task(), &selector, options) {
             Err(err) => Some(Err(err)),
             Ok(Some(waited)) => Some(Ok(Some(waited))),
             Ok(None) if options.nohang => Some(Ok(None)),
@@ -76,63 +101,217 @@ pub fn wait(selector: Selector, options: WaitOptions) -> Result<Option<Waited>, 
     outcome.expect("a wait without a deadline ends with a result")
 }
 
-/// Looks through the children once.
+/// What a wait found.
+enum Found {
+    Child(Arc<Process>),
+    Tracee(Arc<Task>),
+    /// A tracee whose end the wait takes.
+    Ended(Arc<Task>, Remains),
+}
+
+/// What is left of a tracee whose end its tracer took.
+enum Remains {
+    Thread,
+    /// A process that is the tracer's child as well.
+    Child,
+    /// A process whose parent hears of the end only now.
+    Orphan,
+}
+
+/// Looks through the tracees and the children once.
 fn scan(
-    process: &Process,
+    caller: &Arc<Task>,
     selector: &Selector,
     options: WaitOptions,
 ) -> Result<Option<Waited>, Errno> {
-    let reaps = options.exited && !options.nowait;
-    let mut any = false;
-    let mut found = None;
-    {
+    let thread = caller.user().expect("a user task waits");
+    let process = thread.process();
+    let (tracee, child) = {
         let mut family = process.family.lock();
-        for child in family.children.iter() {
-            if !selector.matches(child) {
-                continue;
-            }
-            any = true;
-            let mut state = child.state.lock();
-            if state.alone {
-                continue;
-            }
-            let event = match (state.life, state.notice) {
-                (Life::Zombie(status), _) if options.exited => Event::Exited(status),
-                (Life::Stopped(_), Some(Notice::Stopped(signal))) if options.stopped => {
-                    if !options.nowait {
-                        state.notice = None;
-                    }
-                    Event::Stopped(signal)
-                }
-                (Life::Running, Some(Notice::Continued)) if options.continued => {
-                    if !options.nowait {
-                        state.notice = None;
-                    }
-                    Event::Continued
-                }
-                _ => continue,
-            };
-            found = Some((child.clone(), event));
-            break;
-        }
-        if let Some((child, Event::Exited(_))) = found.as_ref().filter(|_| reaps) {
-            family.remove(child);
-        }
-    }
-    if !any {
-        return Err(Errno::ECHILD);
-    }
-    let Some((child, event)) = found else {
-        return Ok(None);
+        let tracee = scan_tracees(&mut family, caller, selector, options);
+        let child = match tracee {
+            Scanned::Event(..) => Scanned::Nothing,
+            _ => scan_children(&mut family, caller, selector, options),
+        };
+        (tracee, child)
     };
-    if matches!(event, Event::Exited(_)) && reaps {
-        process.inherit_usage(&child);
-        release(&child);
-    }
-    Ok(Some(Waited {
-        pid: child.identity.shown(process.pid_ns()),
-        uid: child.cred().uid,
-        event,
-        usage: child.usage_with_children(),
+    let (found, event) = match (tracee, child) {
+        (Scanned::Event(found, event), _) | (_, Scanned::Event(found, event)) => (found, event),
+        (Scanned::Nothing, Scanned::Nothing) => return Err(Errno::ECHILD),
+        _ => return Ok(None),
+    };
+    let reaps = matches!(event, Event::Exited(_)) && !options.nowait;
+    let ns = process.pid_ns();
+    Ok(Some(match found {
+        Found::Child(child) => {
+            if reaps {
+                process.inherit_usage(&child);
+                release(&child);
+            }
+            waited(child.identity.shown(ns), child.cred().uid, event, &child)
+        }
+        Found::Tracee(task) => {
+            let tracee = task.user().expect("a tracee is a user task");
+            waited(
+                ns.shown(tracee.tid()),
+                tracee.own_cred().uid,
+                event,
+                tracee.process(),
+            )
+        }
+        Found::Ended(task, remains) => {
+            let tracee = task.user().expect("a tracee is a user task");
+            let ended = tracee.process();
+            let number = ns.shown(tracee.tid());
+            match remains {
+                Remains::Thread => exit::forget_thread(ended, tracee.tid()),
+                Remains::Child => {
+                    process.inherit_usage(ended);
+                    release(ended);
+                }
+                Remains::Orphan => exit::tell_parent(ended),
+            }
+            waited(number, tracee.own_cred().uid, event, ended)
+        }
     }))
+}
+
+fn waited(pid: Pid, uid: u32, event: Event, process: &Process) -> Waited {
+    Waited {
+        pid,
+        uid,
+        event,
+        usage: process.usage_with_children(),
+    }
+}
+
+/// What a look through one kind of children came to.
+enum Scanned {
+    /// None is meant.
+    Nothing,
+    /// One is meant, and nothing has happened to it.
+    Quiet,
+    Event(Found, Event),
+}
+
+/// Looks through the tracees. One whose end is reported leaves them, unless
+/// the wait is to leave it.
+fn scan_tracees(
+    family: &mut Family,
+    caller: &Arc<Task>,
+    selector: &Selector,
+    options: WaitOptions,
+) -> Scanned {
+    let mut scanned = Scanned::Nothing;
+    for (index, task) in family.tracees.iter().enumerate() {
+        let thread = task.user().expect("a tracee is a user task");
+        if !selector.matches_thread(thread) || options.own && !trace::is_traced_by(thread, caller) {
+            continue;
+        }
+        scanned = Scanned::Quiet;
+        let event = match trace::report(task, !options.nowait) {
+            Some(Report::Stopped(code)) => Event::Trapped(code),
+            Some(Report::Ended(status)) if options.exited => Event::Exited(status),
+            _ => match take_continue(thread.process(), options) {
+                true => Event::Continued,
+                false => continue,
+            },
+        };
+        let found = match event {
+            Event::Exited(_) if !options.nowait => {
+                let task = family.tracees.remove(index);
+                let remains = take_end(family, &task);
+                Found::Ended(task, remains)
+            }
+            _ => Found::Tracee(task.clone()),
+        };
+        return Scanned::Event(found, event);
+    }
+    scanned
+}
+
+/// Looks through the children. A zombie that is reported leaves them, unless
+/// the wait is to leave it.
+fn scan_children(
+    family: &mut Family,
+    caller: &Arc<Task>,
+    selector: &Selector,
+    options: WaitOptions,
+) -> Scanned {
+    let thread = caller.user().expect("a user task waits");
+    let mut scanned = Scanned::Nothing;
+    for index in 0..family.children.len() {
+        let child = &family.children[index];
+        if !selector.matches(child)
+            || !options.all && child.has_usual_signal() == options.clones
+            || options.own
+                && !parent_thread(child).is_some_and(|parent| Arc::ptr_eq(&parent, caller))
+        {
+            continue;
+        }
+        scanned = Scanned::Quiet;
+        let Some(event) = news_of(child, thread.process(), options) else {
+            continue;
+        };
+        let child = match event {
+            Event::Exited(_) if !options.nowait => family.children.remove(index),
+            _ => child.clone(),
+        };
+        return Scanned::Event(Found::Child(child), event);
+    }
+    scanned
+}
+
+/// What `child` has to tell its parent, `process`, of what a wait asks for.
+fn news_of(child: &Process, process: &Arc<Process>, options: WaitOptions) -> Option<Event> {
+    let mut state = child.state.lock();
+    let tracer = state.tracer.as_ref().and_then(|tracer| tracer.upgrade());
+    // What a tracer in this process hears is all there is to hear, and what
+    // another hears of the end comes first.
+    let ours = (tracer.as_ref()).is_some_and(|tracer| Arc::ptr_eq(tracer, process));
+    if state.alone || ours {
+        return None;
+    }
+    match (state.life, state.notice) {
+        (Life::Zombie(status), _) if options.exited && tracer.is_none() => {
+            Some(Event::Exited(status))
+        }
+        (Life::Stopped(_), Some(Notice::Stopped(signal))) if options.stopped => {
+            if !options.nowait {
+                state.notice = None;
+            }
+            Some(Event::Stopped(signal))
+        }
+        _ => {
+            drop(state);
+            take_continue(child, options).then_some(Event::Continued)
+        }
+    }
+}
+
+/// Whether `process` continued since the last wait that asked.
+fn take_continue(process: &Process, options: WaitOptions) -> bool {
+    let mut state = process.state.lock();
+    let continued =
+        options.continued && state.life == Life::Running && state.notice == Some(Notice::Continued);
+    if continued && !options.nowait {
+        state.notice = None;
+    }
+    continued
+}
+
+/// Takes the link off `task`, a tracee that has ended. All of it happens
+/// under the lock of the tracer's `family`, so that no other wait finds the
+/// process meanwhile.
+fn take_end(family: &mut Family, task: &Arc<Task>) -> Remains {
+    let thread = task.user().expect("a tracee is a user task");
+    let process = thread.process();
+    trace::unlink(task);
+    if thread.tid() != process.pid {
+        Remains::Thread
+    } else if family.remove(process) {
+        Remains::Child
+    } else {
+        Remains::Orphan
+    }
 }

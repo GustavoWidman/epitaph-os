@@ -361,6 +361,7 @@ dependencies = [
  "net",
  "nvme",
  "pids",
+ "ptrace",
  "random",
  "sched",
  "scsi",

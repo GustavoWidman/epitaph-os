@@ -210,7 +210,7 @@ fn set_id_files() {
 }
 
 #[test]
-fn no_new_privs_and_a_shared_filesystem_context_grant_nothing() {
+fn no_new_privs_a_shared_filesystem_context_and_a_tracer_grant_nothing() {
     for file in [
         ExecFile {
             setuid: Some(0),
@@ -222,6 +222,12 @@ fn no_new_privs_and_a_shared_filesystem_context_grant_nothing() {
             setuid: Some(0),
             setgid: Some(0),
             shared_fs: true,
+            ..ExecFile::default()
+        },
+        ExecFile {
+            setuid: Some(0),
+            setgid: Some(0),
+            traced: true,
             ..ExecFile::default()
         },
         ExecFile {

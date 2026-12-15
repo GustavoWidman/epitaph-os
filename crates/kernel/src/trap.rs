@@ -17,7 +17,7 @@ use crate::{
     process::{
         self,
         signal::{self, Restart, BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR},
-        work,
+        trace, work,
     },
     profile::{self, Work},
     sched,
@@ -26,7 +26,7 @@ use crate::{
 pub(crate) fn syscall(frame: &mut TrapFrame) {
     CurrentArch::cpu().enable_interrupts();
     let restart = crate::syscall::dispatch(frame);
-    exit_to_user(frame, restart);
+    exit_to_user(frame, restart, true);
 }
 
 /// A fault on a user address from user mode: resolved through the address
@@ -70,14 +70,14 @@ pub(crate) fn user_exception(frame: &mut TrapFrame, signal: Signal, code: i32, a
 
 /// The way back to user mode from an interrupt or exception.
 pub(crate) fn return_to_user(frame: &mut TrapFrame) {
-    exit_to_user(frame, None);
+    exit_to_user(frame, None, false);
 }
 
 /// The last steps before user mode: switches away while the time slice is
 /// over, takes signals and restarts an interrupted system call, and
 /// returns with interrupts masked so nothing new can come up before the
-/// return.
-fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>) {
+/// return. `from_call` says that the thread leaves a system call.
+fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_call: bool) {
     loop {
         CurrentArch::cpu().disable_interrupts();
         if percpu::this().need_resched.load(Ordering::Relaxed) {
@@ -93,9 +93,14 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>) {
             return;
         }
         CurrentArch::cpu().enable_interrupts();
+        trace::relax(frame);
+        if core::mem::take(&mut from_call) {
+            trace::leave_call(frame, &mut restart);
+        }
         work::run();
         // What cannot be settled waits until the group uses more.
         let _ = memory::settle();
         signal::deliver(frame, restart.take());
+        trace::tense(frame);
     }
 }

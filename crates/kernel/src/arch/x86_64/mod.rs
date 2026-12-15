@@ -9,6 +9,7 @@ mod apic;
 mod clock;
 mod context;
 mod cpu;
+mod debug;
 mod exception;
 mod gdt;
 mod idt;

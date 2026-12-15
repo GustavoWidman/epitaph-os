@@ -1,5 +1,6 @@
 pub mod context;
 pub mod cpu;
+pub mod debug;
 pub mod exception;
 pub mod paging;
 pub mod platform;
@@ -32,6 +33,7 @@ pub trait Arch:
     + context::Context
     + platform::Platform
     + user::User
+    + debug::Debug
 {
     fn cpu() -> Self::Cpu {
         <Self as HasCpu>::cpu()

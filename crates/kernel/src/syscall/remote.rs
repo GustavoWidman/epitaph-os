@@ -7,8 +7,8 @@ use cred::Capability;
 
 use super::{advice, pidfd, rw::iovecs, Result};
 use crate::{
-    mm::{user::AddressSpace, VirtAddr, PAGE_SIZE},
-    process::{self, current, Mm, Pid, Process},
+    mm::{VirtAddr, PAGE_SIZE},
+    process::{self, current, trace::access, Mm, Pid, Process},
     uaccess,
 };
 
@@ -23,13 +23,23 @@ pub enum Direction {
 }
 
 /// The memory of `process`, for a caller that could trace it.
-fn memory_of(process: &Process) -> Result<Arc<Mm>> {
-    if process.pid() != current().process().pid() {
-        let caller = process::cred().for_access();
-        if !process.may_be_inspected(&caller) {
-            return Err(Errno::EPERM);
-        }
+fn memory_to_change(process: &Arc<Process>) -> Result<Arc<Mm>> {
+    if !access::may_attach(process, &process.cred(), access::Ids::Real) {
+        return Err(Errno::EPERM);
     }
+    memory_of(process)
+}
+
+/// The memory of `process`, for a caller that may look at it.
+fn memory_to_see(process: &Process) -> Result<Arc<Mm>> {
+    let own = process.pid() == current().process().pid();
+    if !own && !process.may_be_inspected(&process::cred()) {
+        return Err(Errno::EPERM);
+    }
+    memory_of(process)
+}
+
+fn memory_of(process: &Process) -> Result<Arc<Mm>> {
     process
         .with_threads(|threads| {
             let mut users = threads.iter().filter_map(|task| task.user());
@@ -59,7 +69,7 @@ pub fn process_vm(
     let process = process::find(pid)
         .or_else(|| process::find_thread_end(pid).map(|(process, _)| process))
         .ok_or(Errno::ESRCH)?;
-    let mm = memory_of(&process)?;
+    let mm = memory_to_change(&process)?;
     let (mut local, mut remote) = (Cursor::new(&local), Cursor::new(&remote));
     let mut buf = vec![0u8; CHUNK];
     let mut done = 0;
@@ -68,15 +78,15 @@ pub fn process_vm(
         let part = &mut buf[..len];
         let copied = match direction {
             Direction::Read => {
-                let read = across(&mm, there, len, |space, at, range| {
-                    space.copy_from_user(at, &mut part[range])
+                let read = mm.by_page(there, len, |space, at, range| {
+                    space.copy_from_user(VirtAddr::new(at), &mut part[range])
                 });
                 uaccess::copy_to_user_partial(here, &part[..read])
             }
             Direction::Write => {
                 let read = uaccess::copy_from_user_partial(here, part);
-                across(&mm, there, read, |space, at, range| {
-                    space.copy_to_user(at, &part[range])
+                mm.by_page(there, read, |space, at, range| {
+                    space.copy_to_user(VirtAddr::new(at), &part[range])
                 })
             }
         };
@@ -91,29 +101,6 @@ pub fn process_vm(
         0 if remote.next().is_some() => Err(Errno::EFAULT),
         done => Ok(done),
     }
-}
-
-/// Copies `len` bytes at `start` of `mm` with `copy`, a page at a time, and
-/// returns how many bytes it got to.
-fn across(
-    mm: &Mm,
-    start: u64,
-    len: usize,
-    mut copy: impl FnMut(&mut AddressSpace, VirtAddr, core::ops::Range<usize>) -> Result<()>,
-) -> usize {
-    let mut done = 0;
-    mm.with_faults(|space| {
-        while done < len {
-            let at = start + done as u64;
-            let in_page = PAGE_SIZE - at as usize % PAGE_SIZE;
-            let part = in_page.min(len - done);
-            if copy(space, VirtAddr::new(at), done..done + part).is_err() {
-                return;
-            }
-            done += part;
-        }
-    });
-    done
 }
 
 /// A place in the bytes that vectors name.
@@ -153,7 +140,7 @@ pub fn process_madvise(fd: i32, vector: u64, count: u64, request: u32, flags: u3
     }
     let vectors: Vec<Iovec> = iovecs(vector, count)?;
     let process = pidfd::process_of(fd)?;
-    let mm = memory_of(&process)?;
+    let mm = memory_to_see(&process)?;
     if process.pid() != current().process().pid() {
         // Nothing that changes what the other process reads.
         if !advice::is_harmless(request) {

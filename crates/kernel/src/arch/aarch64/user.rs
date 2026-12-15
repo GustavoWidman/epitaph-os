@@ -1,6 +1,7 @@
 use core::arch::asm;
 
 use abi::{Errno, Signal};
+use ptrace::{CallSide, RestartCode};
 
 use super::Aarch64;
 use crate::{
@@ -27,6 +28,10 @@ const ESR_WNR: u64 = 1 << 6;
 const ESR_CM: u64 = 1 << 8;
 const ESR_FSC_MASK: u64 = 0x3f;
 
+/// The thread has yet to run an instruction before the CPU stops it, if it
+/// steps.
+const PSTATE_SS: u64 = 1 << 21;
+
 const CPACR_FPEN_NO_TRAP: u64 = 0b11 << 20;
 /// EL0 may use `DC ZVA`, read `CTR_EL0`, run cache maintenance, `WFE`
 /// and `WFI`.
@@ -51,7 +56,8 @@ pub struct TrapFrame {
     /// The first argument of a system call, which `x0` loses to the
     /// result.
     pub orig_x0: u64,
-    _reserved: u64,
+    /// The number of the system call, or all ones for any other entry.
+    pub number: u64,
 }
 
 const _: () = assert!(size_of::<TrapFrame>() == 288);
@@ -62,6 +68,7 @@ impl user::TrapFrame for TrapFrame {
         Self {
             pc: entry,
             sp: stack,
+            number: u64::MAX,
             ..Self::default()
         }
     }
@@ -75,7 +82,11 @@ impl user::TrapFrame for TrapFrame {
     }
 
     fn syscall_number(&self) -> u64 {
-        self.x[8]
+        self.number
+    }
+
+    fn set_syscall_number(&mut self, number: u64) {
+        self.number = number;
     }
 
     fn syscall_args(&self) -> [u64; 6] {
@@ -87,6 +98,11 @@ impl user::TrapFrame for TrapFrame {
             self.x[4],
             self.x[5],
         ]
+    }
+
+    fn set_syscall_args(&mut self, args: [u64; 6]) {
+        self.x[..6].copy_from_slice(&args);
+        self.orig_x0 = args[0];
     }
 
     fn set_return(&mut self, value: u64) {
@@ -115,6 +131,49 @@ impl user::TrapFrame for TrapFrame {
         self.x[0] = self.orig_x0;
         self.x[8] = number;
         self.pc -= 4;
+    }
+
+    /// `x0` keeps the first argument until the call is over.
+    fn begin_call(&mut self) {
+        if (self.number as i32) < 0 {
+            self.x[0] = -(Errno::ENOSYS as i64) as u64;
+        }
+    }
+
+    fn resume_call(&mut self) {
+        self.orig_x0 = self.x[0];
+    }
+
+    fn show_side(&mut self, side: CallSide) -> u64 {
+        core::mem::replace(&mut self.x[7], u64::from(side == CallSide::Exit))
+    }
+
+    fn hide_side(&mut self, held: u64) {
+        self.x[7] = held;
+    }
+
+    /// Back at the call with its arguments, as if it had yet to run.
+    fn show_restart(&mut self, _code: RestartCode) {
+        self.restart_syscall();
+    }
+
+    fn hide_restart(&mut self, shown: Option<RestartCode>) -> Option<RestartCode> {
+        if let Some(code) = shown {
+            self.pc += 4;
+            self.x[0] = code.value();
+        }
+        shown
+    }
+
+    fn steps(&self) -> bool {
+        self.pstate & PSTATE_SS != 0
+    }
+
+    fn set_steps(&mut self, steps: bool) {
+        self.pstate &= !PSTATE_SS;
+        if steps {
+            self.pstate |= PSTATE_SS;
+        }
     }
 }
 
@@ -169,6 +228,10 @@ impl user::User for Aarch64 {
         };
     }
 
+    fn context_tls(context: &UserContext) -> u64 {
+        context.tls
+    }
+
     fn set_context_tls(context: &mut UserContext, tls: u64) {
         context.tls = tls;
     }
@@ -209,6 +272,7 @@ pub(super) fn init_cpu() {
         );
     }
     super::uaccess::init_cpu();
+    super::debug::init_cpu();
 }
 
 #[unsafe(no_mangle)]
@@ -223,13 +287,18 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
             options(nomem, nostack, preserves_flags)
         )
     };
-    match esr >> ESR_EC_SHIFT {
+    let class = esr >> ESR_EC_SHIFT;
+    if class != EC_SVC64 {
+        frame.number = u64::MAX;
+    }
+    match class {
         EC_SVC64 => {
             frame.orig_x0 = frame.x[0];
+            frame.number = frame.x[8];
             crate::trap::syscall(frame)
         }
         EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER if is_page_fault(esr) => {
-            let access = if esr >> ESR_EC_SHIFT == EC_INSTRUCTION_ABORT_LOWER {
+            let access = if class == EC_INSTRUCTION_ABORT_LOWER {
                 Access::Execute
             } else if esr & ESR_WNR != 0 && esr & ESR_CM == 0 {
                 Access::Write
@@ -245,7 +314,13 @@ extern "C" fn aarch64_el0_sync_entry(frame: &mut TrapFrame) {
             crate::trap::user_exception(frame, Signal::SIGFPE, signal::FPE_FLTINV, frame.pc)
         }
         EC_BREAKPOINT_LOWER | EC_SOFTWARE_STEP_LOWER | EC_WATCHPOINT_LOWER | EC_BRK => {
-            crate::trap::user_exception(frame, Signal::SIGTRAP, signal::TRAP_BRKPT, frame.pc)
+            let (code, address) = match class {
+                EC_BREAKPOINT_LOWER => (signal::TRAP_HWBKPT, frame.pc),
+                EC_WATCHPOINT_LOWER => (signal::TRAP_HWBKPT, far),
+                EC_SOFTWARE_STEP_LOWER => (signal::TRAP_TRACE, frame.pc),
+                _ => (signal::TRAP_BRKPT, frame.pc),
+            };
+            crate::trap::user_exception(frame, Signal::SIGTRAP, code, address)
         }
         _ => crate::trap::user_exception(frame, Signal::SIGILL, signal::ILL_ILLOPC, frame.pc),
     }
@@ -259,6 +334,7 @@ fn is_page_fault(esr: u64) -> bool {
 
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_el0_irq_entry(frame: &mut TrapFrame) {
+    frame.number = u64::MAX;
     crate::irq::on_interrupt_stack(&Interrupted::User, || super::gic::handle_irq(true));
     crate::trap::return_to_user(frame);
 }

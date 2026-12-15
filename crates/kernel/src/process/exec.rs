@@ -1,14 +1,14 @@
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::{cell::Cell, sync::atomic::Ordering};
 
-use abi::{AtFlags, Errno, Signal, AT_FDCWD};
+use abi::{ptrace::TraceEvent, AtFlags, Errno, Signal, AT_FDCWD};
 use cred::{Cred, Executed, FileCaps, UserNs, FILE_CAPS_XATTR};
 use vfs::{Access, Caller, OpenFile, Path, S_ISGID, S_ISUID};
 
 use super::{
     current,
-    signal::{self, SI_KERNEL},
-    work, Mm, Process, Thread,
+    signal::{self, SI_KERNEL, SI_USER},
+    trace, work, Current, Mm, Pid, Process, Thread,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -45,8 +45,11 @@ pub fn execve(
     let thread = current.thread();
     let process = thread.process();
     end_other_threads(process, current.task());
+    let old_tid = trace::tracer_ns(thread).map_or(0, |ns| ns.shown(thread.tid()));
     if thread.tid() != process.pid() {
+        trace::forget_leader(process);
         process.inherit_pid(thread);
+        trace::adopt_thread(thread);
     }
 
     process.delete_timers();
@@ -126,8 +129,26 @@ pub fn execve(
     thread.set_comm(&comm);
     let fresh = CurrentArch::new_user_context();
     unsafe { CurrentArch::restore_user_context(&fresh) };
+    thread.trace().drop_breakpoints();
+    let number = frame.syscall_number();
     *frame = TrapFrame::new_user(image.entry.as_u64(), image.stack_pointer.as_u64());
+    frame.set_syscall_number(number);
+    tell_tracer(&current, frame, old_tid);
     Ok(())
+}
+
+/// The calling thread, which its tracer knew as `old_tid`, runs a new
+/// program: says so to its tracer, with a signal if that asked for nothing better.
+fn tell_tracer(current: &Current, frame: &mut TrapFrame, old_tid: Pid) {
+    let thread = current.thread();
+    if trace::event(frame, TraceEvent::PTRACE_EVENT_EXEC, old_tid as u64) {
+        return;
+    }
+    if thread.trace().wants_exec_signal() {
+        let (pid, uid) = (thread.process().pid(), thread.cred().uid);
+        let info = signal::info_from(Signal::SIGTRAP, SI_USER, pid, uid);
+        let _ = signal::send_thread(current.task(), info);
+    }
 }
 
 /// A program loaded and ready to run.
@@ -315,6 +336,7 @@ fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Exec
             .filter(|caps| caps.holds_in(&cred.user_ns));
         let own = thread.process().pid();
         program.shared_fs = shares_fs_with(thread, |process| process.pid() != own);
+        program.traced = thread.trace().is_held_by_unprivileged();
     }
     cred.exec(&program)
 }

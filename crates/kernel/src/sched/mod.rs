@@ -749,6 +749,10 @@ fn kick_idle_cpu(cpus: CpuSet) {
 fn switch_user_state(prev: &Task, next: &Task) {
     if let Some(thread) = prev.user() {
         unsafe { CurrentArch::save_user_context(thread.context()) };
+        if thread.trace().disarm() {
+            // It puts its breakpoints back on its way to user mode.
+            thread.notify();
+        }
     }
     if let Some(thread) = next.user() {
         unsafe { CurrentArch::restore_user_context(thread.context()) };

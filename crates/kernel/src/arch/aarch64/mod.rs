@@ -7,6 +7,7 @@ use crate::arch::contract;
 
 mod context;
 mod cpu;
+mod debug;
 mod exception;
 mod gic;
 mod its;
