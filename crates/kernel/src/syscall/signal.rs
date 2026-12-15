@@ -104,7 +104,9 @@ pub fn rt_sigprocmask(how: u32, set: u64, old: u64, set_size: u64) -> Result {
         }
         previous
     });
-    thread.notify();
+    if set.is_some() {
+        signal::mask_changed(thread);
+    }
     if old != 0 {
         uaccess::write(old, &previous)?;
     }

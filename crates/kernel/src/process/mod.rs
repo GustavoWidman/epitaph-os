@@ -827,8 +827,8 @@ impl Thread {
             .is_some_and(|own| Arc::ptr_eq(own, fs))
     }
 
-    /// Runs `f` on the thread's signal state. A change that may unblock a
-    /// pending signal must call `notify`.
+    /// Runs `f` on the thread's signal state. After a change that may
+    /// unblock a pending signal comes `signal::mask_changed`.
     pub fn with_signals<R>(&self, f: impl FnOnce(&mut ThreadSignals) -> R) -> R {
         f(&mut self.signals.lock())
     }
