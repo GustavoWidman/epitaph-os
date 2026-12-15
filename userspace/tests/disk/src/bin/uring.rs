@@ -15,6 +15,8 @@ use disk::{random_byte, RANDOM_BYTES, RANDOM_PATH};
 
 const BLOCK: usize = 4096;
 const DEPTH: usize = 32;
+/// Blocks read one by one that are not in memory.
+const COLD: u64 = 32;
 const EOPNOTSUPP: i32 = 95;
 /// `RWF_NOWAIT`
 const NOWAIT: u32 = 8;
@@ -132,11 +134,19 @@ fn misses() {
     drop_caches();
     let ring = Ring::new(DEPTH as u32);
     let buf = &mut bufs[0];
-    let read = Sqe::new(Op::READ, 1).on(&file).into(buf).off(place(1));
-    expect(ring.run(read.op_flags(NOWAIT)), -EAGAIN, "not in memory");
-    expect(ring.run(read), BLOCK as i32, "fetched");
-    expect(is_right(buf, place(1)), true, "what was fetched");
-    expect(ring.run(read.op_flags(NOWAIT)), BLOCK as i32, "in memory");
+    // A read that must not wait starts the disk and then looks whether the
+    // disk is done, which it may be, but not every time.
+    let mut cold = 0;
+    for at in 1..=COLD {
+        let read = Sqe::new(Op::READ, 1).on(&file).into(buf).off(place(at));
+        if ring.run(read.op_flags(NOWAIT)) == -EAGAIN {
+            cold += 1;
+            expect(ring.run(read), BLOCK as i32, "fetched");
+        }
+        expect(is_right(buf, place(at)), true, "what was fetched");
+        expect(ring.run(read.op_flags(NOWAIT)), BLOCK as i32, "in memory");
+    }
+    expect(cold > 0, true, "some were not in memory");
     drop_caches();
     queue(&ring, "a cold read", &mut bufs, |data, buf| {
         Sqe::new(Op::READ, data).on(&file).into(buf)
