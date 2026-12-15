@@ -271,6 +271,8 @@ pub enum Node {
     Dir(BTreeMap<Vec<u8>, u32>),
     Link(Vec<u8>),
     Fifo,
+    /// A character device with number 0, 0.
+    Whiteout,
 }
 
 /// What a filesystem should hold: inodes by number, with the root at 2.
@@ -301,6 +303,7 @@ impl Model {
             }
             FileType::Symlink => Node::Link(fs.read_link(inode).expect("readlink")),
             FileType::Fifo => Node::Fifo,
+            FileType::CharDevice if inode.rdev == (0, 0) => Node::Whiteout,
             FileType::Directory => {
                 let mut entries = BTreeMap::new();
                 fs.read_dir(inode, 0, &mut |entry| {
@@ -521,6 +524,12 @@ impl Rig {
             self.dir_mut(from).insert(old.to_vec(), other);
         } else {
             self.dir_mut(to).insert(new.to_vec(), moved);
+        }
+        if matches!(mode, ext4::Rename::Whiteout { .. }) {
+            let dir = self.fs.inode(from)?;
+            let left = self.fs.lookup(&dir, old)?.expect("a whiteout");
+            self.dir_mut(from).insert(old.to_vec(), left.ino);
+            self.model.nodes.insert(left.ino, Node::Whiteout);
         }
         if let Some(victim) = replaced {
             if victim.links == 0 {
