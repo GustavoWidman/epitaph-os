@@ -46,6 +46,10 @@ impl Controllers {
         self.0 == 0
     }
 
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        self.named().map(|(_, name)| name)
+    }
+
     /// Each controller of the set with its name.
     pub(crate) fn named(self) -> impl Iterator<Item = (Controllers, &'static str)> {
         Self::NAMED
