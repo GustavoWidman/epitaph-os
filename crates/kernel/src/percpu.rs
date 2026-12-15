@@ -20,6 +20,7 @@ use crate::{
         stack::{KernelStack, TASK_STACK_PAGES},
         tlb,
     },
+    profile::CpuProfile,
     sched::{CpuSched, Task},
     sync::IrqSpinLock,
 };
@@ -58,6 +59,7 @@ pub struct PerCpu {
     pub(crate) caches: mm::CpuCaches,
     /// Pages charged ahead to a control group.
     pub(crate) stock: Stock,
+    pub(crate) profile: CpuProfile,
     /// What interrupts are served on.
     pub(crate) interrupt_stack: KernelStack,
     pub(crate) arch: <CurrentArch as Context>::CpuLocal,
@@ -119,6 +121,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         tlb: tlb::CpuTlb::new(),
         caches: mm::CpuCaches::new(),
         stock: Stock::new(),
+        profile: CpuProfile::new(),
         interrupt_stack: KernelStack::new(TASK_STACK_PAGES)
             .expect("no memory for an interrupt stack"),
         arch: CurrentArch::new_cpu_local(),

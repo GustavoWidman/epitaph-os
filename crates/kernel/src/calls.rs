@@ -107,7 +107,7 @@ fn is_mapped(address: usize) -> bool {
 }
 
 /// The kernel's code.
-fn text() -> Text<'static> {
+pub(crate) fn text() -> Text<'static> {
     extern "C" {
         static __text_start: u8;
         static __text_end: u8;

@@ -98,6 +98,8 @@ aarch64_irq_from_kernel:
     mrs x0, elr_el1
     mrs x1, spsr_el1
     stp x0, x1, [sp, #160]
+    mov x0, sp
+    mov x1, x29
     bl aarch64_irq_entry
 aarch64_return_to_el1:
     ldp x0, x1, [sp, #160]

@@ -11,6 +11,7 @@ use crate::exception::{
 };
 use crate::mm::{paging, user::Access, VirtAddr, PAGE_SIZE};
 use crate::process::signal;
+use crate::profile::Interrupted;
 
 use super::{
     apic, gdt,
@@ -146,11 +147,18 @@ pub(crate) fn run_probe_loop() -> ! {
 extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
     let vector = frame.vector as u8;
     if vector >= FIRST_IRQ_VECTOR {
-        if frame.is_from_user() {
+        let from = if frame.is_from_user() {
             uaccess::close_user_pages();
-        }
+            Interrupted::User
+        } else {
+            Interrupted::Kernel {
+                pc: frame.rip,
+                link: None,
+                frame: frame.rbp,
+            }
+        };
         let user = frame.is_from_user();
-        crate::irq::on_interrupt_stack(|| apic::handle_irq(vector, user));
+        crate::irq::on_interrupt_stack(&from, || apic::handle_irq(vector, user));
         if frame.is_from_user() {
             crate::trap::return_to_user(frame);
         }

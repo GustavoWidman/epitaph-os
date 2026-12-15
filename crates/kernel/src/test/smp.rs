@@ -21,6 +21,7 @@ use crate::{
         tlb, VirtAddr, PAGE_SIZE,
     },
     percpu::{self, CpuSet},
+    profile::Interrupted,
     sched, smp,
     sync::IrqSpinLock,
     time,
@@ -221,7 +222,7 @@ fn interrupt_stack() -> TestResult {
     let mut ran_at = 0;
     let before = time::now();
     let enabled = CurrentArch::cpu().disable_interrupts();
-    irq::on_interrupt_stack(|| {
+    irq::on_interrupt_stack(&Interrupted::User, || {
         let here = 0u8;
         ran_at = ptr::from_ref(&here).addr();
     });

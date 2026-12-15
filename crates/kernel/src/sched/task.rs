@@ -1,4 +1,5 @@
 use core::{
+    array,
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
@@ -8,7 +9,8 @@ use crate::{
     arch::{Context, CurrentArch, TrapFrame},
     mm::stack::KernelStack,
     percpu::CpuSet,
-    process::Thread,
+    process::{Thread, COMM_LEN},
+    profile::TaskWork,
     sync::IrqSpinLock,
 };
 
@@ -80,6 +82,7 @@ pub struct Task {
     /// Whether there is a `place`, so that a task without one takes no
     /// lock to find out.
     placed: AtomicBool,
+    pub(crate) work: TaskWork,
     user: Option<Thread>,
 }
 
@@ -123,6 +126,7 @@ impl Task {
             busy: AtomicBool::new(false),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
+            work: TaskWork::new(),
             user,
         }
     }
@@ -146,6 +150,7 @@ impl Task {
             busy: AtomicBool::new(false),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
+            work: TaskWork::new(),
             user: None,
         }
     }
@@ -156,6 +161,16 @@ impl Task {
 
     pub fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// The thread's name, or the start of the kernel thread's, padded with
+    /// zeros.
+    pub(crate) fn comm(&self) -> [u8; COMM_LEN] {
+        if let Some(thread) = &self.user {
+            return thread.padded_comm();
+        }
+        let name = self.name.as_bytes();
+        array::from_fn(|at| name.get(at).copied().unwrap_or(0))
     }
 
     /// The CPU whose run queue holds the task, or that runs it or ran it

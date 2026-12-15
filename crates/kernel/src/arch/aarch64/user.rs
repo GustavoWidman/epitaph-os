@@ -7,6 +7,7 @@ use crate::{
     arch::{contract::user, SignalDelivery, SignalReturn},
     mm::user::Access,
     process::signal,
+    profile::Interrupted,
 };
 
 const EC_SVC64: u64 = 0x15;
@@ -258,6 +259,6 @@ fn is_page_fault(esr: u64) -> bool {
 
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_el0_irq_entry(frame: &mut TrapFrame) {
-    crate::irq::on_interrupt_stack(|| super::gic::handle_irq(true));
+    crate::irq::on_interrupt_stack(&Interrupted::User, || super::gic::handle_irq(true));
     crate::trap::return_to_user(frame);
 }

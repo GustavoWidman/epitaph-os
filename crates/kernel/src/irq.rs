@@ -14,6 +14,7 @@ use spin::Once;
 use crate::{
     arch::{Context, CurrentArch, Platform},
     percpu,
+    profile::{self, Interrupt, Interrupted},
 };
 
 pub type Handler = Box<dyn Fn() + Send + Sync>;
@@ -52,16 +53,18 @@ pub fn dispatch(slot: usize) {
     }
 }
 
-/// Runs `handle`, which serves one interrupt, on the CPU's interrupt stack.
+/// Runs `handle`, which serves one interrupt that found the CPU where `from`
+/// says, on the CPU's interrupt stack.
 /// A received packet goes all the way to its socket there and what answers
 /// it is sent, as are the segments of a TCP timer, which is more than a
 /// task deep in a system call has room for on its own stack.
-pub(crate) fn on_interrupt_stack<F: FnMut()>(mut handle: F) {
+pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) {
     extern "C" fn enter<F: FnMut()>(handle: usize) {
         // SAFETY: `on_interrupt_stack` holds it until this returns.
         let handle = unsafe { &mut *(handle as *mut F) };
         handle();
     }
+    let interrupt = profile::ON.then(|| Interrupt::enter(from));
     let handle = ptr::from_mut(&mut handle).addr();
     let top = percpu::this().interrupt_stack.top();
     // SAFETY: the stack is the calling CPU's. Interrupts are masked, so no
@@ -72,5 +75,8 @@ pub(crate) fn on_interrupt_stack<F: FnMut()>(mut handle: F) {
         // the CPU's calls from outside. The stack stays 16-byte aligned.
         ptr::with_exposed_provenance_mut::<usize>(top - 8).write_volatile(handle);
         CurrentArch::call_on_stack(top - 16, enter::<F>, handle);
+    }
+    if let Some(interrupt) = interrupt {
+        interrupt.leave();
     }
 }

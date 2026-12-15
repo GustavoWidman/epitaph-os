@@ -26,7 +26,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::{block, cmdline, console::print_unlocked, kprintln, power, time};
+use crate::{block, cmdline, console::print_unlocked, kprintln, power, profile, time};
 
 type TestResult = Result<(), &'static str>;
 type Test = (&'static str, fn() -> TestResult);
@@ -69,9 +69,11 @@ pub(crate) fn run() -> ! {
         let since = time::now().as_nanos();
         CURRENT_SINCE.store(since, Ordering::Relaxed);
         CURRENT.store(index + 1, Ordering::Release);
+        profile::start();
         let result = test();
         CURRENT.store(0, Ordering::Release);
         let ms = millis_since(since);
+        profile::stop();
         match result {
             Ok(()) => {
                 passed += 1;
