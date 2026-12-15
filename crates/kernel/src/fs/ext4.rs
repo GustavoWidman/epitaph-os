@@ -32,6 +32,12 @@
 //! marks the page dirty, and writeback maps it read-only again before it
 //! writes it.
 //!
+//! `O_DIRECT` moves whole sectors between the disk and a page-aligned
+//! bounce buffer: a read writes the file's dirty pages back first, and a
+//! write of whole pages the cache holds none of goes to unwritten blocks
+//! like writeback does; any other direct write goes through the cache and
+//! is written back before it returns.
+//!
 //! Under memory pressure, clean pages no one maps go first, a clock over
 //! each file's pages and the device's.
 //!
