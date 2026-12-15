@@ -12,6 +12,8 @@ use cases::raw::{at, call, text, Sys, CWD, EBUSY, EINVAL, ELOOP, ENODEV, EPERM, 
 const HERE: &str = "/tmp/mount_descriptors";
 
 const OPEN_TREE_CLONE: u64 = 1;
+const MOVE_MOUNT_F_EMPTY_PATH: u64 = 4;
+const MOVE_MOUNT_BENEATH: u64 = 0x200;
 const AT_RECURSIVE: u64 = 0x8000;
 const AT_EMPTY_PATH: u64 = 0x1000;
 
@@ -202,6 +204,65 @@ fn attributes() {
     expect(setattr("to/a", 0, 0, 0, 0), Ok(0), "nothing to do");
 }
 
+/// `move_mount` below what is mounted, which then shows once the mount on
+/// top goes.
+fn beneath() {
+    let put = |fd: u64, name: &str| {
+        let (empty, to) = (text(""), text(&path(name)));
+        let flags = MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_BENEATH;
+        call(Sys::move_mount, [fd, at(&empty), CWD, at(&to), flags])
+    };
+    let new = |text: &str| {
+        let setup = must(fsopen("tmpfs"), "fsopen");
+        must(command(setup, CREATE), "create");
+        let made = must(fsmount(setup, 0), "fsmount");
+        close(setup);
+        must(mount_fds::attach(made, &path("made")), "attach");
+        must(fs::write(path("made/which"), text), "a file");
+        made
+    };
+    let shown = |name: &str| fs::read_to_string(path(name)).unwrap_or_default();
+    must(mount("tmpfs", &path("from"), "tmpfs", 0), "a tmpfs");
+    for name in ["from/on", "from/sub"] {
+        must(fs::create_dir(path(name)), name);
+    }
+    must(mount("tmpfs", &path("from/on"), "tmpfs", 0), "a tmpfs");
+    must(fs::write(path("from/on/which"), "top"), "a file");
+
+    let lower = new("below");
+    expect(put(lower, "from/sub"), Err(EINVAL), "below no mount");
+    must(put(lower, "from/on"), "below one");
+    expect(mount_at(&path("made")), None, "the old place");
+    expect(&*shown("from/on/which"), "top", "what is on top");
+    let mounts = mounts_of("self");
+    let there: Vec<_> = mounts
+        .iter()
+        .filter(|mount| mount.at == path("from/on"))
+        .collect();
+    expect(there.len(), 2, "the mounts there");
+    let stacked = there[0].id == there[1].parent || there[1].id == there[0].parent;
+    expect(stacked, true, "one is on the other");
+    must(umount(&path("from/on"), 0), "umount");
+    expect(&*shown("from/on/which"), "below", "what is left");
+    expect(put(lower, "from/on"), Err(EINVAL), "below itself");
+    close(lower);
+
+    // Where the mount below has the one on top among its peers, a copy of
+    // what goes in between would cover that.
+    must(mount("", &path("from"), "", MS_SHARED), "shared");
+    must(
+        mount(&path("from"), &path("from/sub"), "", MS_BIND),
+        "bound",
+    );
+    let lower = new("below");
+    must(put(lower, "from/on"), "below a mount of a shared one");
+    close(lower);
+    let lower = new("below");
+    must(put(lower, "from/sub"), "below a peer of what it is on");
+    close(lower);
+    must(umount(&path("from"), MNT_DETACH), "umount");
+}
+
 fn unprivileged() {
     cases::identity::isolated(|| {
         become_user(1000, 100, &[]);
@@ -230,6 +291,7 @@ fn main() {
         picked();
         copied();
         attributes();
+        beneath();
         unprivileged();
     });
 }

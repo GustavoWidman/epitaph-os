@@ -384,13 +384,27 @@ impl MountNs {
     pub fn move_mount(&self, from: &Path, to: &Path) -> Result<()> {
         let mut gone = Gone::default();
         let tree = TREE.lock();
-        let moved = self.move_locked(from, to, &mut gone);
+        let moved = self.move_locked(from, cover(to.clone()), &mut gone);
         drop(tree);
         moved
     }
 
-    fn move_locked(&self, from: &Path, to: &Path, gone: &mut Gone) -> Result<()> {
-        let to = cover(to.clone());
+    /// `MOVE_MOUNT_BENEATH`: attaches the mount whose root is `from` below
+    /// the topmost one at `over`, a mount's root, so that it shows once that
+    /// one is unmounted. Fails as [`MountNs::move_mount`] does, and with
+    /// `EINVAL` below the mount with `root`, the caller's root directory,
+    /// below one that must stay, and where what is mounted would come back
+    /// on top of either mount.
+    pub fn move_beneath(&self, from: &Path, over: &Path, root: &Path) -> Result<()> {
+        let mut gone = Gone::default();
+        let tree = TREE.lock();
+        let moved = beneath(from, over, root)
+            .and_then(|place| self.move_locked(from, place, &mut gone));
+        drop(tree);
+        moved
+    }
+
+    fn move_locked(&self, from: &Path, to: Path, gone: &mut Gone) -> Result<()> {
         if to.is_unlinked() {
             return Err(Errno::ENOENT);
         }
@@ -732,6 +746,31 @@ impl Drop for MountNs {
         gone.dissolve(mounts);
         drop(tree);
     }
+}
+
+/// The place of the topmost mount at `over`, for the mount of `from` to go
+/// there below it.
+fn beneath(from: &Path, over: &Path, root: &Path) -> Result<Path> {
+    if !over.is_mount_root() {
+        return Err(Errno::EINVAL);
+    }
+    let top = cover(over.clone()).mount;
+    let place = top.mountpoint().ok_or(Errno::EINVAL)?;
+    let (moved, below) = (&from.mount, &place.mount);
+    let covered = moved.on(&moved.root).is_some();
+    let comes_back = |on: &Arc<Mount>| {
+        Arc::ptr_eq(&on.root, &place.dentry) && propagation::reaches(below, on)
+    };
+    if top.is_locked()
+        || covered
+        || Arc::ptr_eq(&top, &root.mount)
+        || moved.is_on_top_of(&top)
+        || comes_back(&top)
+        || moved.mountpoint().is_some() && comes_back(moved)
+    {
+        return Err(Errno::EINVAL);
+    }
+    Ok(place)
 }
 
 /// Whether whoever has `cred` may give the files of `mount` the owners of

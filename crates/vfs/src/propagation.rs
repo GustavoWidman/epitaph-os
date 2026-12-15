@@ -187,9 +187,24 @@ pub(crate) fn change(mount: &Arc<Mount>, to: Propagation) {
     }
 }
 
-/// Calls `receive` for each mount other than `except` that hears of what
-/// happens on a mount of `group`: first its members, then the slaves and
-/// those that hear from them.
+/// Whether `to` hears of what happens on `from`.
+pub(crate) fn reaches(from: &Mount, to: &Mount) -> bool {
+    let Some(group) = peers(from) else {
+        return false;
+    };
+    let mut heard = peers(to).or_else(|| master(to));
+    while let Some(one) = heard {
+        if Arc::ptr_eq(&one, &group) {
+            return true;
+        }
+        heard = one.members().first().and_then(|member| master(member));
+    }
+    false
+}
+
+/// The mounts other than `except` that hear of what happens on a mount of
+/// `group`: first its members, then the slaves and those that hear from
+/// them.
 fn hearers(group: &Arc<Group>, except: &Arc<Mount>) -> Vec<Arc<Mount>> {
     let mut all = Vec::new();
     let mut groups = alloc::vec![group.clone()];

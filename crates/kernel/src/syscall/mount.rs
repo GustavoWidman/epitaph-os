@@ -358,12 +358,12 @@ const MOVE_MOUNT_F_EMPTY_PATH: u32 = 0x04;
 const MOVE_MOUNT_T_SYMLINKS: u32 = 0x10;
 const MOVE_MOUNT_T_EMPTY_PATH: u32 = 0x40;
 /// `MOVE_MOUNT_F_AUTOMOUNTS` and `MOVE_MOUNT_T_AUTOMOUNTS` change nothing,
-/// as nothing mounts itself. `MOVE_MOUNT_SET_GROUP` and `MOVE_MOUNT_BENEATH`
-/// fail.
-const MOVE_MOUNT_MASK: u32 = 0x77;
+/// as nothing mounts itself. `MOVE_MOUNT_SET_GROUP` fails.
+const MOVE_MOUNT_BENEATH: u32 = 0x200;
+const MOVE_MOUNT_MASK: u32 = 0x77 | MOVE_MOUNT_BENEATH;
 
 /// `move_mount`: attaches the mount at one place, or the tree a descriptor
-/// holds, at another.
+/// holds, at another, on top of what is mounted there or just below it.
 pub fn move_mount(from_dirfd: i32, from: u64, to_dirfd: i32, to: u64, flags: u32) -> Result {
     let mounts = may_mount()?;
     if flags & !MOVE_MOUNT_MASK != 0 {
@@ -387,7 +387,10 @@ pub fn move_mount(from_dirfd: i32, from: u64, to_dirfd: i32, to: u64, flags: u32
     )?;
     let to = find(to_dirfd, to, MOVE_MOUNT_T_SYMLINKS, MOVE_MOUNT_T_EMPTY_PATH)?;
     may_rearrange()?;
-    mounts.move_mount(&from, &to)?;
+    match flags & MOVE_MOUNT_BENEATH {
+        0 => mounts.move_mount(&from, &to)?,
+        _ => mounts.move_beneath(&from, &to, &current().thread().fs().root())?,
+    }
     procfs::mounts_changed();
     Ok(0)
 }
