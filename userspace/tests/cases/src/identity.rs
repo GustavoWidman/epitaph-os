@@ -18,8 +18,18 @@ pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_NET_BIND_SERVICE: u32 = 10;
+pub const CAP_NET_ADMIN: u32 = 12;
 pub const CAP_NET_RAW: u32 = 13;
+pub const CAP_SYS_CHROOT: u32 = 18;
+pub const CAP_SYS_PTRACE: u32 = 19;
 pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_SYS_BOOT: u32 = 22;
+pub const CAP_SYS_NICE: u32 = 23;
+pub const CAP_SYS_RESOURCE: u32 = 24;
+pub const CAP_SYS_TTY_CONFIG: u32 = 26;
+pub const CAP_MKNOD: u32 = 27;
+pub const CAP_SETFCAP: u32 = 31;
+pub const CAP_PERFMON: u32 = 38;
 
 pub const PR_GET_DUMPABLE: u64 = 3;
 pub const PR_SET_KEEPCAPS: u64 = 8;
@@ -235,4 +245,21 @@ pub fn become_user(uid: u32, gid: u32, groups: &[u32]) {
     );
     must(call(Sys::setresgid, ids(gid)), "setresgid");
     must(call(Sys::setresuid, ids(uid)), "setresuid");
+}
+
+/// Sets the calling thread's effective, permitted and inheritable sets.
+pub fn capset(effective: u64, permitted: u64, inheritable: u64) -> Result<u64, i32> {
+    const VERSION_3: u32 = 0x2008_0522;
+    let header = [VERSION_3, 0];
+    let word = |set: u64, half: u32| (set >> (32 * half)) as u32;
+    let data = [0, 1].map(|half| [effective, permitted, inheritable].map(|set| word(set, half)));
+    let args = [header.as_ptr() as u64, data.as_ptr() as u64];
+    call(Sys::capset, args)
+}
+
+/// [`become_user`], keeping the capabilities `kept` in effect.
+pub fn become_user_with(uid: u32, gid: u32, groups: &[u32], kept: u64) {
+    must(call(Sys::prctl, [PR_SET_KEEPCAPS, 1, 0, 0, 0]), "keepcaps");
+    become_user(uid, gid, groups);
+    must(capset(kept, kept, 0), "capset");
 }

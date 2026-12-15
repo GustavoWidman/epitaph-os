@@ -17,6 +17,7 @@ mod cred;
 mod exec;
 mod exit;
 mod init;
+mod limits;
 pub mod signal;
 mod wait;
 
@@ -40,6 +41,10 @@ pub use self::cred::{capable, change_cred, cred, require};
 pub use self::exec::execve;
 pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
+use self::limits::Counted;
+pub use self::limits::{
+    file_size_room, limits_file_size, RLIMIT_COUNT, RLIMIT_NOFILE, RLIM_INFINITY,
+};
 use self::signal::Pending;
 pub use self::signal::Restart;
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
@@ -65,12 +70,6 @@ pub const NSIG: usize = 64;
 
 /// `TASK_COMM_LEN`: a thread name and its NUL.
 pub const COMM_LEN: usize = 16;
-
-/// `RLIMIT_NLIMITS`.
-pub const RLIMIT_COUNT: usize = 16;
-pub const RLIMIT_STACK: usize = 3;
-pub const RLIMIT_NOFILE: usize = 7;
-pub const RLIM_INFINITY: u64 = u64::MAX;
 
 fn allocate_pid() -> Pid {
     static NEXT: AtomicI32 = AtomicI32::new(1);
@@ -132,9 +131,11 @@ pub fn group_exists(pgid: Pid, sid: Option<Pid>) -> bool {
     exists
 }
 
-/// Forgets a reaped process: its pid no longer names anything.
+/// Forgets a reaped process: its pid no longer names anything, and its
+/// user has one thread less.
 fn release(process: &Process) {
     PROCESSES.lock().remove(&process.pid);
+    drop(process.counted.lock().take());
 }
 
 /// How a process ended, as `wait4` reports it.
@@ -226,6 +227,9 @@ pub struct Process {
     /// `CLONE_THREAD`.
     signal_handlers: IrqSpinLock<Arc<SignalHandlers>>,
     threads: IrqSpinLock<Vec<Arc<Task>>>,
+    /// The last thread in its user's count, from its end until the parent
+    /// reaps the process.
+    counted: IrqSpinLock<Option<Counted>>,
     state: IrqSpinLock<State>,
     /// Signals sent to the process rather than to one of its threads.
     pending: IrqSpinLock<Pending>,
@@ -277,6 +281,7 @@ impl Process {
             rlimits: IrqSpinLock::new(rlimits),
             signal_handlers: IrqSpinLock::new(signal_handlers),
             threads: IrqSpinLock::new(Vec::new()),
+            counted: IrqSpinLock::new(None),
             state: IrqSpinLock::new(State {
                 life: Life::Running,
                 notice: None,
@@ -292,21 +297,6 @@ impl Process {
             .lock()
             .insert(process.pid, Arc::downgrade(&process));
         process
-    }
-
-    /// The resource limits a process starts with.
-    fn default_rlimits() -> [Rlimit; RLIMIT_COUNT] {
-        let infinite = Rlimit {
-            rlim_cur: RLIM_INFINITY,
-            rlim_max: RLIM_INFINITY,
-        };
-        let mut rlimits = [infinite; RLIMIT_COUNT];
-        rlimits[RLIMIT_STACK].rlim_cur = user::STACK_SIZE;
-        rlimits[RLIMIT_NOFILE] = Rlimit {
-            rlim_cur: vfs::DEFAULT_NOFILE.into(),
-            rlim_max: 4096,
-        };
-        rlimits
     }
 
     pub fn pid(&self) -> Pid {
@@ -342,14 +332,6 @@ impl Process {
     /// The ABI the process's image speaks, which `execve` sets.
     pub fn personality(&self) -> Personality {
         *self.personality.lock()
-    }
-
-    pub fn rlimit(&self, resource: usize) -> Rlimit {
-        self.rlimits.lock()[resource]
-    }
-
-    pub fn set_rlimit(&self, resource: usize, limit: Rlimit) {
-        self.rlimits.lock()[resource] = limit;
     }
 
     pub fn signal_handlers(&self) -> Arc<SignalHandlers> {
@@ -525,6 +507,10 @@ pub struct Thread {
     process: Arc<Process>,
     cred: IrqSpinLock<Arc<Cred>>,
     no_new_privs: AtomicBool,
+    /// The thread in its real user's count.
+    counted: IrqSpinLock<Option<Counted>>,
+    /// The thread took the user it changed to over `RLIMIT_NPROC`.
+    over_nproc: AtomicBool,
     resources: IrqSpinLock<Resources>,
     signals: IrqSpinLock<ThreadSignals>,
     /// Set when the thread may have something to do on its way back to
@@ -561,6 +547,7 @@ impl Thread {
         tid: Pid,
         process: Arc<Process>,
         cred: Arc<Cred>,
+        counted: Counted,
         resources: Resources,
         signals: ThreadSignals,
         context: UserContext,
@@ -570,6 +557,8 @@ impl Thread {
             process,
             cred: IrqSpinLock::new(cred),
             no_new_privs: AtomicBool::new(false),
+            counted: IrqSpinLock::new(Some(counted)),
+            over_nproc: AtomicBool::new(false),
             resources: IrqSpinLock::new(resources),
             signals: IrqSpinLock::new(signals),
             notify: AtomicBool::new(false),

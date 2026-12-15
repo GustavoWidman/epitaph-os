@@ -56,6 +56,9 @@ impl Thread {
     /// Only the thread itself changes its credentials.
     pub(super) fn set_cred(&self, new: Cred) {
         let new = Arc::new(new);
+        if self.cred().uid != new.uid {
+            self.count_as(new.uid);
+        }
         if self.tid() == self.process().pid() {
             *self.process().cred.lock() = new.clone();
         }
@@ -80,14 +83,18 @@ impl Process {
         self.cred.lock().clone()
     }
 
+    /// Whether others of the process's user may look into it.
+    pub fn dumpable(&self) -> bool {
+        !self.controls.undumpable.load(Ordering::Relaxed)
+    }
+
     /// Whether the calling thread may look into the process: its memory
     /// map, its environment, its descriptors. `EACCES` if not.
     pub fn check_inspect(&self) -> Result<(), Errno> {
         if current().process().pid() == self.pid() {
             return Ok(());
         }
-        let dumpable = !self.controls.undumpable.load(Ordering::Relaxed);
-        if cred().may_inspect(&self.cred(), dumpable) {
+        if cred().may_inspect(&self.cred(), self.dumpable()) {
             Ok(())
         } else {
             Err(Errno::EACCES)

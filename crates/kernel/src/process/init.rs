@@ -5,8 +5,8 @@ use cred::Cred;
 use vfs::{Caller, FdTable, FsContext};
 
 use super::{
-    exit_thread, ExitStatus, Group, Process, Resources, SignalHandlers, Thread, ThreadSignals,
-    NO_ALTSTACK,
+    exit_thread, limits, Counted, ExitStatus, Group, Process, Resources, SignalHandlers, Thread,
+    ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, User},
@@ -31,7 +31,7 @@ pub fn start_init() {
         group,
         Arc::new(Cred::root()),
         exec::HOST_PERSONALITY,
-        Process::default_rlimits(),
+        limits::default_limits(),
         SignalHandlers::new(),
     );
     debug_assert_eq!(process.pid(), 1);
@@ -53,6 +53,7 @@ pub fn start_init() {
         process.pid(),
         process.clone(),
         cred,
+        Counted::new(0),
         Resources::new(None, files, fs_context),
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),

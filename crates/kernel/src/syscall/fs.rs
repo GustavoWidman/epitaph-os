@@ -7,7 +7,7 @@ use abi::{
     AT_FDCWD,
 };
 use cred::Capability;
-use vfs::{Access, OpenFile, Whence};
+use vfs::{Access, FileType, OpenFile, Whence};
 
 use super::{read_path, with_caller, Result};
 use crate::{
@@ -129,9 +129,27 @@ fn shed_privileges(file: &OpenFile) -> Result<()> {
     }
 }
 
+/// How many of `count` bytes may go to `file` at `offset`, or at its own
+/// position: all, unless it is a regular file and they end past
+/// `RLIMIT_FSIZE`.
+pub(super) fn write_room(file: &OpenFile, offset: Option<i64>, count: u64) -> Result {
+    let regular = |path: &vfs::Path| path.file_type() == FileType::Regular;
+    if !process::limits_file_size() || !file.path().is_some_and(regular) {
+        return Ok(count);
+    }
+    let offset = match offset {
+        // The write itself refuses it.
+        Some(offset) if offset < 0 => return Ok(count),
+        Some(offset) => offset as u64,
+        None => file.write_offset(),
+    };
+    process::file_size_room(offset, count)
+}
+
 pub fn write(fd: i32, buf: u64, count: u64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
+    let count = write_room(&file, None, count)?;
     let write = || match write_all_from(&file, buf, count) {
         Some(written) => written,
         None => write_all(&file, buf, count, |file, data| file.write(data)),
@@ -186,6 +204,7 @@ pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
     if data.is_empty() {
         return Ok(0);
     }
+    data.truncate(write_room(&file, None, data.len() as u64)? as usize);
     writing(&file, || Ok(file.write(&data)? as u64))
 }
 
@@ -199,6 +218,7 @@ pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
 pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
+    let count = write_room(&file, Some(offset), count)?;
     let len = count.min(IO_CHUNK as u64) as usize;
     let write = || match file.pwrite_from(len, offset, &mut from_user(buf)) {
         Some(written) => Ok(written? as u64),

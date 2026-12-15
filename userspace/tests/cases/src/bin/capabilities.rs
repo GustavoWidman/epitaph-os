@@ -2,9 +2,9 @@
 //! `capset` and `prctl` allow, and what `execve` leaves of them.
 
 use cases::identity::{
-    all_caps, cap, expect, install, isolated, must, report_if_asked, run, Identity, CAP_CHOWN,
-    CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL, CAP_NET_BIND_SERVICE,
-    CAP_NET_RAW, CAP_SETPCAP, CAP_SETUID, PR_SET_KEEPCAPS,
+    all_caps, cap, capset, expect, install, isolated, must, report_if_asked, run, Identity,
+    CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_KILL,
+    CAP_NET_BIND_SERVICE, CAP_NET_RAW, CAP_SETPCAP, CAP_SETUID, PR_SET_KEEPCAPS,
 };
 use cases::raw::{at, call, text, Sys, EINVAL, EPERM, KEEP};
 
@@ -24,17 +24,6 @@ const SECBIT_NO_SETUID_FIXUP: u64 = 4;
 
 const VERSION_3: u32 = 0x2008_0522;
 const PROGRAM: &str = "/tmp/capabilities-program";
-
-/// `capset` of the calling thread.
-fn capset(effective: u64, permitted: u64, inheritable: u64) -> Result<u64, i32> {
-    let header = [VERSION_3, 0];
-    let sets = [effective, permitted, inheritable];
-    let data: Vec<u32> = [0, 32]
-        .iter()
-        .flat_map(|shift| sets.map(|set| (set >> shift) as u32))
-        .collect();
-    call(Sys::capset, [header.as_ptr() as u64, data.as_ptr() as u64])
-}
 
 fn prctl<const N: usize>(args: [u64; N]) -> Result<u64, i32> {
     call(Sys::prctl, args)

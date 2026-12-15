@@ -27,6 +27,7 @@ pub fn execve(
     envp: Vec<Vec<u8>>,
     frame: &mut TrapFrame,
 ) -> Result<(), Errno> {
+    current().thread().check_exec_limit()?;
     let Program {
         image,
         executed: Executed { cred, secure },
