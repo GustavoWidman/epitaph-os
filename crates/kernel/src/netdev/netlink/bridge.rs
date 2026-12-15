@@ -16,7 +16,6 @@ use net::{
 
 use super::{
     info,
-    link::operational_state,
     request::{check_filter, parse, parse_filter, refuse, with, Answer, Dump, Result},
     tell,
 };
@@ -118,7 +117,7 @@ fn message(
         let of = master.map_or(link.index(), |master| master.index);
         out.u32(ifla::MASTER, of);
         out.u32(ifla::MTU, link.mtu as u32);
-        out.u8(ifla::OPERSTATE, operational_state(link));
+        out.u8(ifla::OPERSTATE, link.operational_state());
         out.bytes(ifla::ADDRESS, &interface.mac.0);
         if master.is_some() {
             out.nested(ifla::PROTINFO | NESTED, |out| {

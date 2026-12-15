@@ -164,6 +164,20 @@ impl Link {
         self.flags | kind | running
     }
 
+    /// Whether the link works, `IF_OPER_*`. Those that know nothing of one
+    /// say so.
+    pub fn operational_state(&self) -> u8 {
+        const UNKNOWN: u8 = 0;
+        const DOWN: u8 = 2;
+        const UP: u8 = 6;
+        match self.interface.what() {
+            _ if self.interface.kind == Kind::Loopback => UNKNOWN,
+            _ if !self.is_up() || !self.interface.carrier() => DOWN,
+            What::Dummy => UNKNOWN,
+            _ => UP,
+        }
+    }
+
     pub fn index(&self) -> u32 {
         self.interface.index
     }

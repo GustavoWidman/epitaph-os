@@ -26,7 +26,7 @@ use crate::{
     ipc::mqueue,
     locks, log,
     mm::{self, PhysAddr, PAGE_SIZE},
-    namespace::CgroupNs,
+    namespace::{CgroupNs, Net},
     process, procfs, sysfs, time,
 };
 
@@ -222,7 +222,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
     Ok(match name {
         b"tmpfs" => Tmpfs::mounted(next_dev(), Arc::new(Kernel), options, &process::cred())?,
         b"ramfs" => Tmpfs::ramfs(next_dev(), Arc::new(Kernel), &process::cred()),
-        b"sysfs" => sysfs::SysFs::new(),
+        b"sysfs" => sysfs::SysFs::new(&Net::current()),
         b"devpts" => devpts::DevPts::new(next_dev(), options)?,
         b"proc" => {
             let namespace = process::current().process().pid_ns().clone();

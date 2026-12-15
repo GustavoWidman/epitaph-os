@@ -387,6 +387,16 @@ impl Port {
         self.link().map(|link| link.interface)
     }
 
+    /// The interface a link leads to, `IFLA_LINK`: the one below, or the
+    /// other end.
+    pub fn counterpart(&self) -> Option<Arc<Interface>> {
+        match self.what() {
+            What::Vlan(vlan) => vlan.lower.interface(),
+            What::Macvlan(macvlan) => macvlan.lower.interface(),
+            _ => self.peer()?.interface(),
+        }
+    }
+
     pub fn is_up(&self) -> bool {
         self.link().is_some_and(|link| link.is_up())
     }
@@ -414,7 +424,7 @@ impl Port {
 
     /// Tells that something about the link changed which its configuration
     /// does not hold.
-    fn announce(&self) {
+    pub fn announce(&self) {
         if let Some(place) = self.place.get() {
             place.net.link_changed(place.index);
         }
