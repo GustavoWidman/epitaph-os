@@ -226,7 +226,8 @@ pub(crate) fn truncate_file(file: &OpenFile, size: i64) -> Result {
 /// address space that maps them, so a later touch raises `SIGBUS`.
 pub(super) fn unmap_truncated(location: &Path) {
     let pages = location.metadata().size.div_ceil(PAGE_SIZE as u64);
-    process::for_each_mm(|mm| mm.with(|space| space.file_truncated(location.inode(), pages)));
+    let inode = vfs::holder_of(location.inode());
+    process::for_each_mm(|mm| mm.with(|space| space.file_truncated(&inode, pages)));
 }
 
 /// `fsync`, and `fdatasync` with `datasync`: makes the file's data, and
@@ -314,9 +315,8 @@ pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Res
         // Whole pages left the file. The rest of it was zeroed in place.
         let page = PAGE_SIZE as u64;
         let pages = (offset as u64).div_ceil(page)..(offset + len) as u64 / page;
-        process::for_each_mm(|mm| {
-            mm.with(|space| space.file_punched(location.inode(), pages.clone()))
-        });
+        let inode = vfs::holder_of(location.inode());
+        process::for_each_mm(|mm| mm.with(|space| space.file_punched(&inode, pages.clone())));
     }
     Ok(0)
 }

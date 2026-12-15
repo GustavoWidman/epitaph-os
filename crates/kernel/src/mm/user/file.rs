@@ -31,6 +31,10 @@ pub struct FileObject {
     /// What it was mapped through, which stays open while the mapping is
     /// there.
     file: Arc<OpenFile>,
+    /// What held the data of the file when it was opened. The pages mapped
+    /// stay those though the file moves elsewhere, as one of an overlay
+    /// does.
+    inode: Arc<dyn Inode>,
     /// Whether the descriptor it was mapped through could write the file.
     writable: bool,
     /// Whether it counts as a shared mapping that may write the file, which
@@ -43,9 +47,11 @@ impl FileObject {
     /// Whether the description may write the file bounds what a shared
     /// mapping may ever store.
     pub fn new(file: Arc<OpenFile>) -> Option<FileObject> {
-        match file.path()?.inode().with_page(0, false, &mut |_| {}) {
+        let inode = file.holder()?;
+        match inode.with_page(0, false, &mut |_| {}) {
             Err(Errno::ENODEV) => None,
             _ => Some(FileObject {
+                inode,
                 writable: file.access().is_some_and(|access| access.writable()),
                 file,
                 holds_writes: false,
@@ -57,15 +63,11 @@ impl FileObject {
         self.file.path().expect("a mapped file has a path")
     }
 
-    fn inode(&self) -> &Arc<dyn Inode> {
-        self.path().inode()
-    }
-
     /// Makes this object the pages of a shared mapping that may write the
     /// file. A file sealed against writes refuses with `EPERM`.
     pub fn hold_writes(&mut self) -> Result<(), Errno> {
         if self.writable && !self.holds_writes {
-            self.inode().map_writable()?;
+            self.inode.map_writable()?;
             self.holds_writes = true;
         }
         Ok(())
@@ -80,7 +82,7 @@ impl FileObject {
 impl Drop for FileObject {
     fn drop(&mut self) {
         if self.holds_writes {
-            self.inode().unmap_writable();
+            self.inode.unmap_writable();
         }
     }
 }
@@ -88,7 +90,7 @@ impl Drop for FileObject {
 impl MemoryObject for FileObject {
     fn frame(&self, index: u64, create: bool) -> Result<PhysAddr, Fault> {
         let mut frame = None;
-        let found = self.inode().with_page(index, create, &mut |page| {
+        let found = self.inode.with_page(index, create, &mut |page| {
             frame = page.map(|page| shared_ref(page_frame(page)));
         });
         match found {
@@ -100,11 +102,11 @@ impl MemoryObject for FileObject {
     }
 
     fn will_run(&self) {
-        self.inode().will_run();
+        self.inode.will_run();
     }
 
     fn load(&self, index: u64, nearby: Nearby) -> Result<(), Fault> {
-        match self.inode().load_page(index, nearby) {
+        match self.inode.load_page(index, nearby) {
             Ok(()) => Ok(()),
             Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
             Err(_) => Err(Fault::Bus),
@@ -112,29 +114,29 @@ impl MemoryObject for FileObject {
     }
 
     fn reads_on(&self, mapped: &Range<u64>) -> bool {
-        self.inode().reads_on(mapped)
+        self.inode.reads_on(mapped)
     }
 
     fn read_on(&self, mapped: &Range<u64>) {
-        self.inode().read_on(mapped);
+        self.inode.read_on(mapped);
     }
 
     fn frames_in(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, PhysAddr)) {
         let _ = self
-            .inode()
+            .inode
             .with_pages(range, &mut |index, page| visit(index, page_frame(page)));
     }
 
     fn tracks_writes(&self) -> bool {
-        self.inode().tracks_writes()
+        self.inode.tracks_writes()
     }
 
     fn page_writable(&self, index: u64) -> bool {
-        self.inode().page_writable(index)
+        self.inode.page_writable(index)
     }
 
     fn prepare_write(&self, index: u64) -> Result<(), Fault> {
-        match self.inode().page_mkwrite(index) {
+        match self.inode.page_mkwrite(index) {
             Ok(()) => Ok(()),
             Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
             Err(_) => Err(Fault::Bus),
@@ -145,15 +147,19 @@ impl MemoryObject for FileObject {
         let page = PAGE_SIZE as u64;
         let len = (range.end - range.start).saturating_mul(page);
         let mode = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
-        self.inode().fallocate(mode, range.start * page, len)
+        self.inode.fallocate(mode, range.start * page, len)
     }
 
     fn will_need(&self, range: Range<u64>) {
-        self.inode().will_need(range);
+        self.inode.will_need(range);
     }
 
     fn file(&self) -> Option<&Path> {
         Some(self.path())
+    }
+
+    fn inode(&self) -> Option<&Arc<dyn Inode>> {
+        Some(&self.inode)
     }
 
     fn writable(&self) -> bool {
@@ -177,8 +183,8 @@ impl AddressSpace {
     /// Unmaps the pages of `range` that the mappings of `object`, or of the
     /// same file, map. Private copies stay: the object never had them.
     pub fn punched(&mut self, object: &Arc<dyn MemoryObject>, range: Range<u64>) {
-        match object.file() {
-            Some(file) => self.file_punched(file.inode(), range),
+        match object.inode() {
+            Some(inode) => self.file_punched(inode, range),
             None => self.forget(
                 |other| core::ptr::addr_eq(Arc::as_ptr(object), Arc::as_ptr(other)),
                 range,
@@ -310,9 +316,7 @@ impl AddressSpace {
 
 /// Whether `object` is the pages of the file `inode`.
 fn is_of(object: &Arc<dyn MemoryObject>, inode: &Arc<dyn Inode>) -> bool {
-    object
-        .file()
-        .is_some_and(|file| same_inode(file.inode(), inode))
+    object.inode().is_some_and(|held| same_inode(held, inode))
 }
 
 fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {

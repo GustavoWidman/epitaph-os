@@ -13,8 +13,8 @@ use crate::mount::Mount;
 use crate::mount_ns::MountNs;
 use crate::propagation;
 use crate::{
-    Access, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags, Result, SetAttr,
-    TimeSet, PAGE_SIZE, S_ISGID,
+    Access, Dev, Errno, FileSystem, FileType, FileUsage, Inode, Metadata, MountFlags, Result,
+    SetAttr, TimeSet, PAGE_SIZE, S_ISGID,
 };
 
 /// A location in the tree: a dentry as seen through a mount.
@@ -309,10 +309,15 @@ impl Path {
         [b"(unreachable)", name.as_slice()].concat()
     }
 
+    /// The `st_dev` of the file.
+    pub fn dev(&self) -> Dev {
+        self.inode().dev().unwrap_or_else(|| self.mount.fs.dev())
+    }
+
     pub fn stat(&self) -> Stat {
         let meta = self.metadata();
         Stat {
-            dev: self.mount.fs.dev().encode(),
+            dev: self.dev().encode(),
             ino: meta.ino,
             nlink: meta.nlink,
             mode: meta.mode(),
@@ -331,7 +336,7 @@ impl Path {
     /// The `statx` result, with every basic field and the mount id filled.
     pub fn statx(&self) -> Statx {
         let meta = self.metadata();
-        let dev = self.mount.fs.dev();
+        let dev = self.dev();
         let mut statx = <Statx as abi::Pod>::zeroed();
         statx.stx_mask = STATX_BASIC_STATS | STATX_MNT_ID;
         statx.stx_blksize = PAGE_SIZE as u32;
