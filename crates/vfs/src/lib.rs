@@ -20,6 +20,7 @@ mod fdtable;
 mod file;
 mod initramfs;
 mod inode;
+mod lock;
 mod page;
 mod page_index;
 mod path;
@@ -31,7 +32,7 @@ pub use abi::Errno;
 pub use cred::Cred;
 
 pub use self::access::Access;
-pub use self::fdtable::{FdTable, DEFAULT_NOFILE};
+pub use self::fdtable::{CloseHook, FdTable, DEFAULT_NOFILE};
 pub use self::file::{
     same_watcher, AccessMode, AnonymousInode, FileOps, OpenFile, PollEvents, PollHead,
     SpecialFiles, Watcher, Whence,
@@ -41,6 +42,7 @@ pub use self::inode::{
     Clock, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, NodeKind,
     RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX, XATTR_CREATE, XATTR_REPLACE,
 };
+pub use self::lock::{Lock, LockKind, Locks, Span, LAST_BYTE};
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet};
 pub use self::path::{FsContext, MountFlags, Path};

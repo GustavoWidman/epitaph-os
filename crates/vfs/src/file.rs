@@ -7,7 +7,7 @@ use core::ops::{BitAnd, BitOr};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx};
-use spin::Mutex;
+use spin::{Mutex, Once};
 
 use crate::path::{self, Path, STATX_BASIC_STATS};
 use crate::{Dev, Errno, FileType, Inode, Result, SleepyMutex, WriteAt, PAGE_SIZE};
@@ -300,6 +300,8 @@ pub struct OpenFile {
     offset: SleepyMutex<u64>,
     /// What hears of the description going away: `epoll` interests in it.
     release_hooks: Mutex<Vec<Arc<dyn Watcher>>>,
+    /// What gives up the locks it holds when it goes away.
+    unlock: Once<fn(&OpenFile)>,
 }
 
 impl OpenFile {
@@ -343,6 +345,7 @@ impl OpenFile {
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
             offset: SleepyMutex::new(0),
             release_hooks: Mutex::new(Vec::new()),
+            unlock: Once::new(),
         }
     }
 
@@ -371,6 +374,12 @@ impl OpenFile {
     /// `forget_release` takes the hook back first.
     pub fn on_release(&self, hook: Arc<dyn Watcher>) {
         self.release_hooks.lock().push(hook);
+    }
+
+    /// Calls `unlock` when the description goes away. The first call sets
+    /// it, for good.
+    pub fn unlock_on_release(&self, unlock: fn(&OpenFile)) {
+        self.unlock.call_once(|| unlock);
     }
 
     pub fn forget_release(&self, hook: &Arc<dyn Watcher>) {
@@ -444,6 +453,11 @@ impl OpenFile {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                 Some(old & !SETFL_MASK | flags.0 & SETFL_MASK)
             });
+    }
+
+    /// The offset the next `read` or `write` starts at.
+    pub fn position(&self) -> u64 {
+        *self.offset.lock()
     }
 
     pub fn nonblocking(&self) -> bool {
@@ -868,6 +882,9 @@ impl Drop for OpenFile {
     fn drop(&mut self) {
         for hook in core::mem::take(&mut *self.release_hooks.lock()) {
             hook.released();
+        }
+        if let Some(unlock) = self.unlock.get() {
+            unlock(self);
         }
         match (&self.io, &self.path) {
             (Io::Ops(_, ops), _) => ops.release(self),

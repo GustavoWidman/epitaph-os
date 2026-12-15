@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use abi::OpenFlags;
-use spin::Mutex;
+use spin::{Mutex, Once};
 
 use crate::{Errno, OpenFile, Result};
 
@@ -16,7 +16,11 @@ pub const DEFAULT_NOFILE: u32 = 1024;
 /// lock, so a [`crate::FileOps::release`] may use the table.
 pub struct FdTable {
     inner: Mutex<Table>,
+    close_hook: Once<CloseHook>,
 }
+
+/// Hears of every descriptor a table closes, with the file it was for.
+pub type CloseHook = fn(&FdTable, &OpenFile);
 
 struct Table {
     slots: Vec<Option<Slot>>,
@@ -78,6 +82,23 @@ impl FdTable {
                 free_from: 0,
                 limit,
             }),
+            close_hook: Once::new(),
+        }
+    }
+
+    /// Calls `hook` from here on for every descriptor the table closes, the
+    /// ones it holds at its end included. The first call sets it, for good.
+    pub fn on_close(&self, hook: CloseHook) {
+        self.close_hook.call_once(|| hook);
+    }
+
+    /// Lets go of files taken out of the table, without its lock held.
+    fn closed(&self, slots: impl IntoIterator<Item = Slot>) {
+        let hook = self.close_hook.get();
+        for slot in slots {
+            if let Some(hook) = hook {
+                hook(self, &slot.file);
+            }
         }
     }
 
@@ -91,6 +112,7 @@ impl FdTable {
                 free_from: table.free_from,
                 limit: table.limit,
             }),
+            close_hook: Once::new(),
         }
     }
 
@@ -123,7 +145,7 @@ impl FdTable {
             table.slot(fd)?;
             table.take(fd as usize)
         };
-        drop(removed);
+        self.closed(removed);
         Ok(())
     }
 
@@ -147,7 +169,7 @@ impl FdTable {
                     .collect()
             }
         };
-        drop(removed);
+        self.closed(removed);
         Ok(())
     }
 
@@ -197,7 +219,7 @@ impl FdTable {
                 .ok_or(Errno::EBADF)?;
             table.put(new_index as usize, Slot { file, cloexec })
         };
-        drop(replaced);
+        self.closed(replaced);
         Ok(new)
     }
 
@@ -228,7 +250,7 @@ impl FdTable {
                 .filter_map(Option::take)
                 .collect()
         };
-        drop(closed);
+        self.closed(closed);
     }
 
     pub fn limit(&self) -> u32 {
@@ -238,5 +260,12 @@ impl FdTable {
     /// Sets the `RLIMIT_NOFILE` soft limit. Open descriptors above it stay.
     pub fn set_limit(&self, limit: u32) {
         self.inner.lock().limit = limit;
+    }
+}
+
+impl Drop for FdTable {
+    fn drop(&mut self) {
+        let slots = core::mem::take(&mut self.inner.get_mut().slots);
+        self.closed(slots.into_iter().flatten());
     }
 }
