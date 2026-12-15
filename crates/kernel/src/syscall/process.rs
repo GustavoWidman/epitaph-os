@@ -33,6 +33,24 @@ const MOST_STRINGS: u64 = 6 << 20;
 /// The highest `RLIMIT_NOFILE` the descriptor table accepts, `nr_open`.
 const NR_OPEN: u64 = 1 << 20;
 
+/// The execution domain of every program here.
+const PER_LINUX: u32 = 0;
+/// Asks what is set.
+const ASK: u32 = u32::MAX;
+
+/// `personality`: returns what was set.
+pub fn personality(persona: u32) -> Result {
+    let current = current();
+    let set = &current.process().controls.persona;
+    match persona {
+        ASK => Ok(set.load(Ordering::Relaxed).into()),
+        _ if persona & !process::ADDR_NO_RANDOMIZE == PER_LINUX => {
+            Ok(set.swap(persona, Ordering::Relaxed).into())
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
 pub fn getpid() -> Result {
     Ok(current().process().pid() as u64)
 }

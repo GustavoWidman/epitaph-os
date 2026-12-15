@@ -186,6 +186,8 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             .controls
             .undumpable
             .store(undumpable, Ordering::Relaxed);
+        let persona = parent.controls.persona.load(Ordering::Relaxed);
+        child.controls.persona.store(persona, Ordering::Relaxed);
         (child, Some(family_parent))
     };
 
