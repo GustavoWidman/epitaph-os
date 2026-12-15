@@ -156,7 +156,10 @@ fn unheard_orphan() {
         );
         expect(reap(0), Err(ECHILD), "a wait for children that end alone");
         let pid = orphan.load(std::sync::atomic::Ordering::Relaxed);
-        expect(call(Sys::kill, [pid, 0]), Err(ESRCH), "the orphan");
+        // Linux lets the wait go on before it gives up the id.
+        until("the orphan to be gone", || {
+            call(Sys::kill, [pid, 0]) == Err(ESRCH)
+        });
     });
 }
 
