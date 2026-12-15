@@ -1,4 +1,5 @@
 use alloc::{collections::VecDeque, sync::Arc};
+use core::sync::atomic::{fence, AtomicUsize, Ordering};
 
 use super::{cancel_block, current, prepare_to_block, schedule, wake, Sleeper, Task};
 use crate::{
@@ -10,12 +11,16 @@ use crate::{
 /// handler makes true.
 pub struct WaitQueue {
     waiters: IrqSpinLock<VecDeque<Arc<Task>>>,
+    /// How many tasks `waiters` holds, so a waker that finds none skips
+    /// the lock, which masks interrupts.
+    queued: AtomicUsize,
 }
 
 impl WaitQueue {
     pub const fn new() -> Self {
         Self {
             waiters: IrqSpinLock::new(VecDeque::new()),
+            queued: AtomicUsize::new(0),
         }
     }
 
@@ -30,11 +35,7 @@ impl WaitQueue {
                 return value;
             }
             let task = current();
-            {
-                let mut waiters = self.waiters.lock();
-                prepare_to_block(&task);
-                waiters.push_back(task.clone());
-            }
+            self.enqueue(&task);
             if let Some(value) = condition() {
                 self.remove(&task);
                 cancel_block(&task);
@@ -64,11 +65,7 @@ impl WaitQueue {
             if time::now() >= deadline {
                 return None;
             }
-            {
-                let mut waiters = self.waiters.lock();
-                prepare_to_block(&task);
-                waiters.push_back(task.clone());
-            }
+            self.enqueue(&task);
             let sleeper = Sleeper::add(&task, deadline);
             if let Some(value) = condition() {
                 self.remove(&task);
@@ -84,16 +81,33 @@ impl WaitQueue {
 
     /// Wakes the longest waiter; reports whether there was one.
     pub fn wake_one(&self) -> bool {
-        let waiter = self.waiters.lock().pop_front();
+        if !self.any_queued() {
+            return false;
+        }
+        let waiter = {
+            let mut waiters = self.waiters.lock();
+            let waiter = waiters.pop_front();
+            self.queued.store(waiters.len(), Ordering::Relaxed);
+            waiter
+        };
         waiter.inspect(wake).is_some()
     }
 
     /// Wakes every waiter and returns how many there were. The queue keeps
     /// its room, so the next wait does not allocate.
     pub fn wake_all(&self) -> usize {
+        if !self.any_queued() {
+            return 0;
+        }
         let count = self.waiters.lock().len();
         for _ in 0..count {
-            match self.waiters.lock().pop_front() {
+            let waiter = {
+                let mut waiters = self.waiters.lock();
+                let waiter = waiters.pop_front();
+                self.queued.store(waiters.len(), Ordering::Relaxed);
+                waiter
+            };
+            match waiter {
                 Some(waiter) => wake(&waiter),
                 None => return count,
             }
@@ -101,10 +115,30 @@ impl WaitQueue {
         count
     }
 
+    /// Queues `task` to block. The fence orders the count before the
+    /// waiter checks its condition again, against the one in
+    /// [`WaitQueue::any_queued`]: either the waker sees the task queued,
+    /// or the task sees the waker's change.
+    fn enqueue(&self, task: &Arc<Task>) {
+        {
+            let mut waiters = self.waiters.lock();
+            prepare_to_block(task);
+            waiters.push_back(task.clone());
+            self.queued.store(waiters.len(), Ordering::Relaxed);
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    /// Whether any task may be queued, read after the waker's change.
+    fn any_queued(&self) -> bool {
+        fence(Ordering::SeqCst);
+        self.queued.load(Ordering::Relaxed) != 0
+    }
+
     fn remove(&self, task: &Arc<Task>) {
-        self.waiters
-            .lock()
-            .retain(|waiter| !Arc::ptr_eq(waiter, task));
+        let mut waiters = self.waiters.lock();
+        waiters.retain(|waiter| !Arc::ptr_eq(waiter, task));
+        self.queued.store(waiters.len(), Ordering::Relaxed);
     }
 }
 
