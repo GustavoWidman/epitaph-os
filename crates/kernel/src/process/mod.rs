@@ -96,6 +96,12 @@ pub const NSIG: usize = 64;
 /// `TASK_COMM_LEN`: a thread name and its NUL.
 pub const COMM_LEN: usize = 16;
 
+/// The name in `comm`, without its NUL.
+fn comm_text(comm: &[u8; COMM_LEN]) -> Vec<u8> {
+    let len = comm.iter().position(|&byte| byte == 0).unwrap_or(COMM_LEN);
+    comm[..len].to_vec()
+}
+
 /// Every process that has not been reaped, by pid.
 static PROCESSES: IrqSpinLock<BTreeMap<Pid, Weak<Process>>> = IrqSpinLock::new(BTreeMap::new());
 
@@ -366,6 +372,8 @@ pub struct Process {
     /// The last thread in its user's count, from its end until the parent
     /// reaps the process.
     counted: IrqSpinLock<Option<Counted>>,
+    /// What its last thread was called, once that has gone.
+    last_comm: IrqSpinLock<[u8; COMM_LEN]>,
     state: IrqSpinLock<State>,
     /// Signals sent to the process rather than to one of its threads.
     pending: IrqSpinLock<Pending>,
@@ -464,6 +472,7 @@ impl Process {
             threads: IrqSpinLock::new(Vec::new()),
             membership: Membership::new(),
             counted: IrqSpinLock::new(None),
+            last_comm: IrqSpinLock::new([0; COMM_LEN]),
             state: IrqSpinLock::new(State {
                 life: Life::Running,
                 notice: None,
@@ -619,6 +628,13 @@ impl Process {
     /// Runs `f` on the tasks of the living threads.
     pub fn with_threads<R>(&self, f: impl FnOnce(&[Arc<Task>]) -> R) -> R {
         f(&self.threads.lock())
+    }
+
+    /// What the process is called: its first living thread, or its last one
+    /// once it has none.
+    pub fn comm(&self) -> Vec<u8> {
+        let living = self.with_threads(|threads| threads.first()?.user().map(Thread::comm));
+        living.unwrap_or_else(|| comm_text(&self.last_comm.lock()))
     }
 
     /// [`Process::with_threads`] for a report on a kernel that may hang.
@@ -971,9 +987,7 @@ impl Thread {
 
     /// The thread's name, without its NUL.
     pub fn comm(&self) -> Vec<u8> {
-        let comm = self.padded_comm();
-        let len = comm.iter().position(|&byte| byte == 0).unwrap_or(COMM_LEN);
-        comm[..len].to_vec()
+        comm_text(&self.padded_comm())
     }
 
     /// The name, then zeros.

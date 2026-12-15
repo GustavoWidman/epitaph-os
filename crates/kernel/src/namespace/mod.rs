@@ -92,6 +92,16 @@ pub const LINKS: [&str; 10] = [
     "uts",
 ];
 
+/// What link `index` of [`LINKS`] stands for, for a `process` without a
+/// thread left that had `cred`.
+pub fn link_of_ended(index: usize, process: &Process, cred: &Cred) -> Option<Namespace> {
+    match LINKS[index] {
+        "pid" => Some(Namespace::Pid(process.pid_ns().clone())),
+        "user" => Some(Namespace::User(cred.user_ns.clone())),
+        _ => None,
+    }
+}
+
 impl Namespaces {
     /// What link `index` of [`LINKS`] stands for, for a thread of `process`
     /// with `cred`. `None` for a pid namespace without a process so far.
