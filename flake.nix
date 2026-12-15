@@ -84,6 +84,9 @@
           qemu-utils
           valkey
         ]);
+        # What the debug image's disk holds, likewise: the debuggers, and
+        # programs to use them on.
+        debugPrograms = storePaths (p: [ p.bash p.coreutils p.python3 p.gdbHostCpuOnly p.strace ]);
         # A derivation the hello image's nix builds, from sources and a
         # compiler `cargo xtask` substitutes.
         helloDerivation = system:
@@ -139,6 +142,8 @@
           export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
           export EPITAPH_APPS_X86_64="${appPrograms "x86_64-linux"}"
           export EPITAPH_APPS_AARCH64="${appPrograms "aarch64-linux"}"
+          export EPITAPH_DEBUG_X86_64="${debugPrograms "x86_64-linux"}"
+          export EPITAPH_DEBUG_AARCH64="${debugPrograms "aarch64-linux"}"
           export EPITAPH_HELLO_X86_64="${helloDerivation "x86_64-linux"}"
           export EPITAPH_HELLO_AARCH64="${helloDerivation "aarch64-linux"}"
           export EPITAPH_LINUX_X86_64="${linuxKernel.x86_64}/bzImage"

@@ -91,6 +91,14 @@ impl Target {
         }
     }
 
+    /// The variable naming the programs of the debug image.
+    pub(crate) fn debug_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_DEBUG_X86_64",
+            Self::Aarch64 => "EPITAPH_DEBUG_AARCH64",
+        }
+    }
+
     /// The variable naming the derivation the hello image builds.
     pub(crate) fn hello_env(self) -> &'static str {
         match self {

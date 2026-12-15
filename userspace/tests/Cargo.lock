@@ -7,6 +7,10 @@ name = "cases"
 version = "0.1.0"
 
 [[package]]
+name = "debug"
+version = "0.1.0"
+
+[[package]]
 name = "disk"
 version = "0.1.0"
 dependencies = [

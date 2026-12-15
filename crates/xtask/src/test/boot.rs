@@ -27,6 +27,7 @@ use crate::disk::{
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::net::Card;
+use crate::platform::Accel;
 use crate::stop::{describe_stop, Description, STOPPED};
 use crate::utils::copy_file;
 
@@ -212,7 +213,10 @@ impl Session {
     ) -> Result<Self, String> {
         let root = boot.uses_disk().then(|| root_option(kernel, boot.disk));
         let tests = (!boot.only.is_empty()).then(|| format!("tests={}", boot.only.join(",")));
-        let options: Vec<String> = root.into_iter().chain(tests).collect();
+        // Some of what QEMU emulates does not work, which a test may want to
+        // know.
+        let emulated = (boot.accel == Accel::Tcg).then(|| "emulated".to_string());
+        let options: Vec<String> = root.into_iter().chain(tests).chain(emulated).collect();
         let options = options.join(" ");
         let mut command = match kernel {
             Kernel::Epitaph => {
