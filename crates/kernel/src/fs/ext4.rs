@@ -4,7 +4,7 @@
 //! borrows pages of without copying. File data has a page cache of its own
 //! per inode: a missing page is read straight from the disk blocks the
 //! extent tree names into the page that `read`, `mmap` and `execve` then
-//! share. Sequential reads grow a read-ahead window up to 1 MiB and keep
+//! share. Sequential reads grow a read-ahead window up to 4 MiB and keep
 //! the next window in flight; a fault reads the aligned 128 KiB around the
 //! page it needs.
 //!

@@ -4,8 +4,9 @@ use core::ops::Range;
 
 /// The first window of a sequential reader.
 const FIRST: u64 = 32;
-/// The largest window of a sequential reader.
-const MOST: u64 = 256;
+/// The largest window of a sequential reader: several requests that the disk
+/// works on at once.
+const MOST: u64 = 1024;
 
 /// Where a sequential reader of a file is.
 #[derive(Default)]
