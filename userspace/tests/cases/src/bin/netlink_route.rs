@@ -2,7 +2,9 @@
 //! socket gets a port id; dumps of links, addresses, routes and neighbors
 //! come as multipart messages that end in `NLMSG_DONE` and list `lo` with
 //! its name, MTU, hardware address, flags and its addresses 127.0.0.1/8 and
-//! ::1/128, and any neighbor of `lo` needs no ARP; an address and a route
+//! ::1/128, and any neighbor of `lo` needs no ARP; the `NLMSG_DONE` of the
+//! links, the IPv4 addresses and the IPv4 routes is a datagram of its own, for
+//! a program that skips the rest of one; an address and a route
 //! added to `lo` are acknowledged, show in dumps and, for the address,
 //! reach a socket that listens to `RTMGRP_IPV4_IFADDR`, until they are
 //! deleted; and a request that cannot be done gets an error with its errno
@@ -33,6 +35,7 @@ fn main() {
 
     links(&fd, lo);
     addresses(&fd, lo);
+    ends(&fd);
     add_address(&fd, lo);
     add_route(&fd, lo);
     errors(&fd);
@@ -81,6 +84,31 @@ fn links(fd: &OwnedFd, lo: c_int) {
         fail(format!(
             "lo's link has name {name:?}, MTU {mtu:?} and address {address:?}"
         ));
+    }
+}
+
+fn ends(fd: &OwnedFd) {
+    let address = ifaddrmsg(AF_INET as u8, 0, 0, 0);
+    let dumps: [(&str, u16, &[u8]); 3] = [
+        ("links", RTM_GETLINK, &ifinfomsg(AF_UNSPEC as u8)),
+        ("addresses", RTM_GETADDR, &address),
+        ("routes", RTM_GETROUTE, &route_dump()),
+    ];
+    for (seq, (what, kind, body)) in (15..).zip(dumps) {
+        Request::new(kind, NLM_F_DUMP, seq, body).send(fd);
+        loop {
+            let messages = receive(fd);
+            if messages.iter().all(|m| m.kind != NLMSG_DONE) {
+                continue;
+            }
+            if messages.len() != 1 {
+                fail(format!(
+                    "the end of a dump of {what} came with {} other messages",
+                    messages.len() - 1
+                ));
+            }
+            break;
+        }
     }
 }
 
