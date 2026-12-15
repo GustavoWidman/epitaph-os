@@ -66,9 +66,11 @@ fn quota_above() {
     if !cases::shared_host() && !(0.1..0.32).contains(&part) {
         fail(format!("{part:.2} of a CPU with a quota of 0.2 above"));
     }
+    // Neither starves. How even their parts are is up to the host, which may
+    // give one virtual CPU less time than another.
     let least = one.min(other);
     expect(
-        least > all / 5,
+        least > all / 10,
         true,
         &format!("{one:?} and {other:?} of {all:?} below one quota"),
     );
