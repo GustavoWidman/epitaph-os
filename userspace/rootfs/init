@@ -1,16 +1,54 @@
 #!/bin/sh
+# /init of the images that boot into a shell: the initramfs of
+# `cargo xtask run`, and the root disk of its `--with`, where the shell is bash
+# and has the commands of the packages. The kernel's command line may have
+# TERM=, the type of the terminal at the other end of the console, and
+# terminal=ROWSxCOLUMNS, its size. The machine powers off when the shell exits.
+
+[ -c /dev/null ] || mount -t devtmpfs devtmpfs /dev
 mount -t proc proc /proc
+mount -t sysfs sysfs /sys
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
-mkdir -p /dev/pts
+mkdir -p /dev/pts /dev/shm
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
-ln -s /proc/self/fd /dev/fd
-ln -s /proc/self/fd/0 /dev/stdin
-ln -s /proc/self/fd/1 /dev/stdout
-ln -s /proc/self/fd/2 /dev/stderr
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
+[ -e /dev/stdin ] || ln -s /proc/self/fd/0 /dev/stdin
+[ -e /dev/stdout ] || ln -s /proc/self/fd/1 /dev/stdout
+[ -e /dev/stderr ] || ln -s /proc/self/fd/2 /dev/stderr
+hostname -F /etc/hostname
 ip link set lo up 2>/dev/null || true
 # A network card takes its address over DHCP in the background, quietly.
 if ip link show eth0 >/dev/null 2>&1; then
     udhcpc -i eth0 -s /etc/udhcpc.script >/dev/null 2>&1 &
 fi
+
+export TERM=vt100
+for option in $(cat /proc/cmdline); do
+    case $option in
+    TERM=*) export "$option" ;;
+    terminal=*x*)
+        size=${option#terminal=}
+        stty rows "${size%x*}" cols "${size#*x}"
+        ;;
+    esac
+done
+
+shell=/bin/sh
+if [ -d /nix/profile/bin ]; then
+    shell=/nix/profile/bin/bash
+    export PATH=/root/.nix-profile/bin:/nix/profile/bin:/bin:/sbin
+    export HOME=/root LANG=C.UTF-8 SHELL="$shell" PS1='\[\e[1;35m\]epitaph\[\e[0m\]:\w# '
+    cd /root
+    # What nix is to know of the paths the disk came with.
+    if [ -e /nix/registration ]; then
+        nix-store --load-db < /nix/registration && rm /nix/registration
+    fi
+fi
+
 echo "epitaph init started"
-exec /bin/sh -i
+# The console that PID 1 has open is the one of the filesystem it started on,
+# which has no name in this /dev. The shell reads and writes one descriptor,
+# as after a login: tmux writes to the one it reads from.
+setsid -c "$shell" -i <>/dev/console >&0 2>&1
+poweroff -f

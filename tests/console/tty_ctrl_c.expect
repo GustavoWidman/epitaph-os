@@ -1,11 +1,10 @@
 # Ctrl-C on the console sends SIGINT to the foreground job, and the shell
-# reports it killed by SIGINT. `setsid -c` runs the shell in a session of its
-# own with the console as its controlling tty, which gives it job control
-# whether or not the shell that typed it had one.
+# reports it killed by SIGINT. A shell of its own, itself a job of the first,
+# has a prompt that no other output looks like.
 boot default
 timeout 10
 expect # $
-send setsid -c env PS1='jc> ' sh
+send PS1='jc> ' sh
 expect ^jc> $
 # The job prints a line once it runs in the foreground, so the Ctrl-C
 # cannot reach the shell before the job owns the tty.
