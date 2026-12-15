@@ -1,29 +1,33 @@
-//! What a machine is doing, for a boot that hangs: the calls each CPU is
-//! in, read from outside through QEMU's gdbstub, and the calls each
-//! sleeping task is in, which the kernel lists on its console when asked
-//! with a break and `t`. Between them they show a CPU that spins with
-//! interrupts masked and a task whose wakeup never came.
+//! What a kernel was doing when its boot came to nothing.
+//!
+//! When it hangs: the calls each CPU is in, read from outside through
+//! QEMU's gdbstub, and the calls each sleeping task is in, which the kernel
+//! lists on its console when asked with a break and `t`. Between them they
+//! show a CPU that spins with interrupts masked and a task whose wakeup
+//! never came. When it stops on a panic or an exception: the calls that led
+//! there, which it prints itself.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::iter;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use backtrace::{Machine, Text};
-use rustc_demangle::demangle;
 
+use super::names::Names;
 use crate::elf::kernel_text;
 use crate::gdbstub::{GdbClient, GdbSocket, MAX_MEMORY};
-use crate::utils::path_as_str;
 
 /// The key that has the kernel list its tasks after a break.
 pub(super) const TASKS_KEY: &[u8] = b"t";
 /// The first and last lines of the kernel's list.
 const TASKS_START: &str = "Epitaph tasks at ";
 const TASKS_END: &str = "Epitaph tasks end";
+/// The line with the calls behind a panic or an exception.
+pub(super) const STOPPED: &str = "Epitaph stopped";
+/// The most of those calls that the summary shows.
+const SUMMARY_CALLS: usize = 12;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most of a CPU's stack that is read: what a task's has, and more than
@@ -34,11 +38,10 @@ const KERNEL_HALF: u64 = 1 << 63;
 
 /// Where a CPU was when the machine was stopped.
 pub(super) struct Cpu {
-    pc: u64,
     masked: bool,
-    /// The return addresses on its stack, innermost first; none in user
-    /// code.
-    calls: Vec<u64>,
+    /// Where it was, then, unless it was in user code, an address in each
+    /// call it was in, innermost first.
+    places: Vec<u64>,
 }
 
 /// The CPUs and QEMU's print of all their registers.
@@ -81,25 +84,29 @@ fn read_cpu(client: &mut GdbClient, text: &Text) -> Result<Cpu, String> {
         Ok::<u64, String>(u64::from_le_bytes(value))
     };
     // The general registers, 8 bytes each, then the program counter and 4
-    // bytes of flags.
-    let (sp, pc, masked) = match text.machine {
+    // bytes of flags. A function that calls nothing has its return address
+    // in aarch64's link register alone.
+    let (sp, pc, masked, link) = match text.machine {
         Machine::X86_64 => {
             let interrupts = register(17 * 8, 4)? & 1 << 9;
-            (register(7 * 8, 8)?, register(16 * 8, 8)?, interrupts == 0)
+            let (sp, pc) = (register(7 * 8, 8)?, register(16 * 8, 8)?);
+            (sp, pc, interrupts == 0, None)
         }
         Machine::Aarch64 => {
             let mask = register(33 * 8, 4)? & 1 << 7;
-            (register(31 * 8, 8)?, register(32 * 8, 8)?, mask != 0)
+            let (sp, pc) = (register(31 * 8, 8)?, register(32 * 8, 8)?);
+            (sp, pc, mask != 0, Some(register(30 * 8, 8)?))
         }
     };
     let words = match pc >= KERNEL_HALF {
         true => read_stack(client, sp)?,
         false => Vec::new(),
     };
+    let link = link.filter(|_| pc >= KERNEL_HALF);
+    let calls = text.calls(link.into_iter().chain(words));
     Ok(Cpu {
-        pc,
         masked,
-        calls: text.calls(words).collect(),
+        places: iter::once(pc).chain(calls.map(|call| call - 1)).collect(),
     })
 }
 
@@ -125,70 +132,43 @@ pub(super) fn has_tasks(console: &str) -> bool {
     console.contains(TASKS_END)
 }
 
-/// What [`describe`] makes of a machine.
+/// What is made of a machine.
 pub(super) struct Description {
-    /// A line for each CPU.
+    /// A few lines.
     pub(super) summary: String,
     pub(super) report: String,
 }
 
-/// The report: where each CPU was, then what the kernel listed on
-/// `console`, with addresses named from the symbols of `kernel`, and the
-/// registers last.
+/// Describes a machine that hangs: where each CPU was, then what the kernel
+/// listed on `console`, with addresses named from the symbols of `kernel`,
+/// and the registers last.
 pub(super) fn describe(
     snapshot: Result<Snapshot, String>,
     console: &str,
     kernel: &Path,
 ) -> Description {
     let tasks = tasks(console);
-    let addresses = snapshot
-        .iter()
-        .flat_map(|snapshot| &snapshot.cpus)
-        .flat_map(|cpu| std::iter::once(cpu.pc).chain(cpu.calls.iter().map(|call| call - 1)))
-        .chain(
-            tasks
-                .iter()
-                .flat_map(|(_, calls)| calls.iter().map(|call| call - 1)),
-        )
-        .collect();
-    let names = match symbolize(kernel, &addresses) {
-        Ok(names) => names,
-        Err(err) => {
-            eprintln!("cannot name the kernel's functions: {err}");
-            BTreeMap::new()
-        }
-    };
+    let cpus = snapshot.iter().flat_map(|snapshot| &snapshot.cpus);
+    let places = cpus
+        .flat_map(|cpu| &cpu.places)
+        .chain(tasks.iter().flat_map(|(_, places)| places));
+    let names = Names::find(kernel, places.copied().collect());
     let mut summary = String::new();
     let mut report = String::new();
-    let frames = |report: &mut String, address: u64| match names.get(&address) {
-        Some(names) => names.iter().for_each(|name| {
-            let _ = writeln!(report, "    {name}");
-        }),
-        None => {
-            let _ = writeln!(report, "    {address:#x}");
-        }
-    };
     match &snapshot {
         Ok(snapshot) => {
             for (index, cpu) in snapshot.cpus.iter().enumerate() {
-                let place = if cpu.pc < KERNEL_HALF {
+                let at = cpu.places[0];
+                let place = if at < KERNEL_HALF {
                     "in user code"
                 } else if cpu.masked {
                     "in the kernel with interrupts masked"
                 } else {
                     "in the kernel"
                 };
+                let _ = writeln!(summary, "CPU {index} {place}: {}", names.function(at));
                 let _ = writeln!(report, "CPU {index} {place}:");
-                frames(&mut report, cpu.pc);
-                // What is inlined into a function says less than its name.
-                let function = names.get(&cpu.pc).and_then(|names| names.last());
-                let _ = match function {
-                    Some(function) => writeln!(summary, "CPU {index} {place}: {function}"),
-                    None => writeln!(summary, "CPU {index} {place}: {:#x}", cpu.pc),
-                };
-                cpu.calls
-                    .iter()
-                    .for_each(|call| frames(&mut report, call - 1));
+                names.write(&mut report, &cpu.places);
             }
         }
         Err(err) => {
@@ -199,9 +179,9 @@ pub(super) fn describe(
     if tasks.is_empty() {
         report.push_str("The kernel did not list its tasks.\n");
     }
-    for (task, calls) in &tasks {
+    for (task, places) in &tasks {
         let _ = writeln!(report, "{task}");
-        calls.iter().for_each(|call| frames(&mut report, call - 1));
+        names.write(&mut report, places);
     }
     if let Ok(snapshot) = &snapshot {
         report.push_str(&snapshot.registers.replace('\r', ""));
@@ -209,8 +189,43 @@ pub(super) fn describe(
     Description { summary, report }
 }
 
+/// Describes the panic or the exception that stopped the kernel, if
+/// `console` shows one.
+pub(super) fn describe_stop(console: &str, kernel: &Path) -> Option<Description> {
+    let places = stop(console)?;
+    let names = Names::find(kernel, places.iter().copied().collect());
+    let mut report = String::new();
+    names.write(&mut report, &places);
+    let mut summary = String::new();
+    names.write(&mut summary, &places[..places.len().min(SUMMARY_CALLS)]);
+    Some(Description { summary, report })
+}
+
+/// The places on the line about the kernel's stop: the instruction that
+/// failed, if it names one, and an address in each call.
+fn stop(console: &str) -> Option<Vec<u64>> {
+    let line = console[console.find(STOPPED)? + STOPPED.len()..]
+        .lines()
+        .next()?;
+    let (at, calls) = line.split_once(" in ").unwrap_or((line, ""));
+    let at = at.trim().strip_prefix("at ").and_then(address);
+    Some(at.into_iter().chain(places(calls)).collect())
+}
+
+/// An address in each call that the return addresses in `calls` follow.
+fn places(calls: &str) -> impl Iterator<Item = u64> + '_ {
+    calls
+        .split_whitespace()
+        .filter_map(address)
+        .map(|call| call - 1)
+}
+
+fn address(text: &str) -> Option<u64> {
+    u64::from_str_radix(text.strip_prefix("0x")?, 16).ok()
+}
+
 /// Each line of the last list of tasks on `console`, without its calls, and
-/// those.
+/// an address in each of those.
 fn tasks(console: &str) -> Vec<(String, Vec<u64>)> {
     let Some(start) = console.rfind(TASKS_START) else {
         return Vec::new();
@@ -220,75 +235,10 @@ fn tasks(console: &str) -> Vec<(String, Vec<u64>)> {
         .take_while(|line| !line.starts_with(TASKS_END))
         .filter_map(|line| line.trim_end().strip_prefix("Epitaph "))
         .map(|line| match line.split_once(" in 0x") {
-            Some((task, calls)) => (
-                task.to_string(),
-                calls
-                    .split(" 0x")
-                    .filter_map(|call| u64::from_str_radix(call, 16).ok())
-                    .collect(),
-            ),
+            Some((task, _)) => (task.to_string(), places(&line[task.len()..]).collect()),
             None => (line.to_string(), Vec::new()),
         })
         .collect()
-}
-
-/// The functions `addresses` of `kernel` lie in, with the place in the
-/// source: for each, the function inlined deepest first.
-fn symbolize(
-    kernel: &Path,
-    addresses: &BTreeSet<u64>,
-) -> Result<BTreeMap<u64, Vec<String>>, String> {
-    let mut child = Command::new("llvm-symbolizer")
-        .args(["--obj", path_as_str(kernel)?, "--no-demangle", "--inlines"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("failed to start llvm-symbolizer: {err}"))?;
-    let asked: String = addresses.iter().map(|at| format!("{at:#x}\n")).collect();
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    // It answers while it reads, so its output is drained meanwhile.
-    let writer = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("failed to run llvm-symbolizer: {err}"))?;
-    let _ = writer.join();
-    let output = String::from_utf8_lossy(&output.stdout);
-    Ok(addresses
-        .iter()
-        .zip(output.split("\n\n"))
-        .map(|(&address, found)| {
-            let lines: Vec<&str> = found.lines().collect();
-            let names = lines
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|[function, place]| {
-                    let function = demangle(function);
-                    match source_line(place) {
-                        Some(place) => format!("{function:#} at {place}"),
-                        None => format!("{function:#}"),
-                    }
-                })
-                .collect();
-            (address, names)
-        })
-        .collect())
-}
-
-/// The place `<path>:<line>:<column>` with a short path. None for code that
-/// belongs to no line, like what the compiler merged from several.
-fn source_line(place: &str) -> Option<&str> {
-    let line = place.rsplit(':').nth(1)?;
-    (line != "0").then(|| short_path(place))
-}
-
-/// The path of a source file from the workspace or the standard library's
-/// sources on, wherever the compiler saw those.
-fn short_path(path: &str) -> &str {
-    ["/crates/", "/library/"]
-        .iter()
-        .find_map(|root| path.rfind(root))
-        .map_or(path, |at| &path[at + 1..])
 }
 
 #[cfg(test)]
@@ -312,7 +262,7 @@ mod tests {
                 ),
                 (
                     "task 4 pid 1 tid 1 \"sh\" blocked on cpu 0".to_string(),
-                    vec![0xffff_ffff_8000_1234, 0xffff_ffff_8000_5678]
+                    vec![0xffff_ffff_8000_1233, 0xffff_ffff_8000_5677]
                 ),
             ]
         );
@@ -320,31 +270,16 @@ mod tests {
     }
 
     #[test]
-    fn code_of_no_line_has_no_place() {
+    fn reads_where_the_kernel_stopped() {
         assert_eq!(
-            source_line("/home/me/epitaph/crates/kernel/src/lib.rs:114:5"),
-            Some("crates/kernel/src/lib.rs:114:5")
+            stop("Epitaph exception kind=page_fault ip=0xff10\r\nEpitaph stopped at 0xff10 in 0xff20 0xff30\r\n"),
+            Some(vec![0xff10, 0xff1f, 0xff2f])
         );
         assert_eq!(
-            source_line("/home/me/epitaph/crates/kernel/src/lib.rs:0:0"),
-            None
+            stop("Epitaph panic: no at lib.rs:3\nEpitaph stopped in 0xff20\n"),
+            Some(vec![0xff1f])
         );
-        assert_eq!(source_line("??:0:0"), None);
-    }
-
-    #[test]
-    fn paths_start_at_the_workspace_or_the_library() {
-        assert_eq!(
-            short_path("/home/me/crates/epitaph/crates/kernel/src/lib.rs:3:5"),
-            "crates/kernel/src/lib.rs:3:5"
-        );
-        assert_eq!(
-            short_path("/rustc/59807616e1fa/library/core/src/hint.rs:1:2"),
-            "library/core/src/hint.rs:1:2"
-        );
-        assert_eq!(
-            short_path("/registry/spin/src/lib.rs"),
-            "/registry/spin/src/lib.rs"
-        );
+        assert_eq!(stop("Epitaph stopped at 0xff10\n"), Some(vec![0xff10]));
+        assert_eq!(stop("/ # "), None);
     }
 }

@@ -80,6 +80,8 @@ CPU 3 in the kernel with interrupts masked: kernel::sync::IrqSpinLock<T>::lock a
 
 An idle CPU is in `wait_for_interrupt`, which `aarch64` runs with interrupts masked.
 
+When a panic or an exception stops the kernel, the log ends with the calls it prints, named the same way, and the summary shows the 12 innermost.
+
 ## Results
 
 Each result prints on one line:

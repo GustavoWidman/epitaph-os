@@ -377,13 +377,18 @@ impl Session {
         }
         let mut output = String::from_utf8_lossy(&console).into_owned();
         output.push_str(&stderr);
-        let tail = match hung {
-            Some((tail, Description { summary, report })) => {
-                output.push_str(&format!("\nThe machine hung:\n{report}"));
-                format!("{tail}\n{}", summary.trim_end())
+        let (mut tail, heading, description) = match hung {
+            Some((tail, description)) => (tail, "The machine hung:", Some(description)),
+            None => {
+                let failed = stopped.is_err() && boot.kernel == Kernel::Epitaph;
+                let stop = failed.then(|| hang::describe_stop(&output, &kernel));
+                (tail(&output), "The kernel stopped in:", stop.flatten())
             }
-            None => tail(&output),
         };
+        if let Some(Description { summary, report }) = description {
+            output.push_str(&format!("\n{heading}\n{report}"));
+            tail.push_str(&format!("\n{}", summary.trim_end()));
+        }
         let _ = fs::write(log, &output);
 
         let stopped = stopped.map_err(|stop| match stop {
@@ -513,11 +518,13 @@ fn is_fatal(kernel: Kernel, line: &str) -> bool {
         .any(|&(k, pattern)| k == kernel && line.contains(pattern))
 }
 
+/// The end of `output`, without the line of addresses that the names of a
+/// stopped kernel's calls stand for.
 fn tail(output: &str) -> String {
     let lines: Vec<&str> = output
         .lines()
         .map(|line| line.trim_end_matches('\r'))
-        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !line.trim().is_empty() && !line.starts_with(hang::STOPPED))
         .collect();
     lines[lines.len().saturating_sub(TAIL_LINES)..]
         .iter()
