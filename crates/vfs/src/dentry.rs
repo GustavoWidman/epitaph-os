@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use abi::WatchMask;
 use spin::Mutex;
 
-use crate::inode::same_inode;
+use crate::inode::{same_inode, same_object};
 use crate::inotify;
 use crate::{FileType, Inode, Result};
 
@@ -195,11 +195,11 @@ impl Dentry {
     }
 
     /// The dentry for `name` now naming `inode`: the cached one if it names
-    /// the same inode, or a new one.
+    /// the same object, or a new one.
     pub(crate) fn instantiate(self: &Arc<Self>, name: &[u8], inode: Arc<dyn Inode>) -> Arc<Dentry> {
         let cached = self.children.lock().get(name).and_then(Weak::upgrade);
         if let Some(cached) = cached {
-            if same_inode(&cached.inode, &inode) {
+            if same_object(&cached.inode, &inode) {
                 return cached;
             }
         }
