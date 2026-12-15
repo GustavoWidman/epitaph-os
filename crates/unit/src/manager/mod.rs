@@ -587,11 +587,12 @@ impl<F: Files> Manager<F> {
     // Units and the graph.
 
     /// The unit called `name`, loaded with everything it refers to if it is
-    /// new.
+    /// new. Files written since the last reload count for what is new.
     fn unit(&mut self, name: &Name) -> UnitId {
         if let Some(&unit) = self.names.get(name) {
             return unit;
         }
+        self.loader.refresh();
         let first = self.units.len();
         let unit = self.add(name);
         // Every dependency needs an entry, for its ordering if nothing else,

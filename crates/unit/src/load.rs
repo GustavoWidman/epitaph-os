@@ -29,6 +29,8 @@ pub trait Files {
     fn list(&self, path: &str) -> Vec<String>;
     /// Where a symbolic link points, if `path` is one.
     fn link(&self, path: &str) -> Option<String>;
+    /// What becomes another number when a directory gets or loses a name.
+    fn stamp(&self, path: &str) -> u128;
 }
 
 pub struct Loader<F> {
@@ -38,8 +40,10 @@ pub struct Loader<F> {
     index: OnceCell<Index>,
 }
 
-/// What the search path holds, read once.
+/// What the search path holds.
 struct Index {
+    /// The stamp of each directory when it was read.
+    stamps: Vec<u128>,
     /// Each name in any directory, with the directories that have it, in
     /// search order.
     entries: HashMap<String, Vec<usize>>,
@@ -72,9 +76,25 @@ impl<F: Files> Loader<F> {
         self.index = OnceCell::new();
     }
 
+    /// Reads the directories again if any of them has changed.
+    pub fn refresh(&mut self) {
+        let changed = |index: &Index| index.stamps != self.stamps();
+        if self.index.get().is_some_and(changed) {
+            self.rescan();
+        }
+    }
+
+    fn stamps(&self) -> Vec<u128> {
+        self.paths
+            .iter()
+            .map(|path| self.files.stamp(path))
+            .collect()
+    }
+
     fn index(&self) -> &Index {
         self.index.get_or_init(|| {
             let mut index = Index {
+                stamps: self.stamps(),
                 entries: HashMap::new(),
                 alias_of: HashMap::new(),
                 aliases: HashMap::new(),

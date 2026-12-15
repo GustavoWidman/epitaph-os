@@ -575,3 +575,26 @@ fn reloading_the_files_keeps_what_runs() {
     world.stop("b.service");
     assert_eq!(world.property("b.service", "LoadState"), "not-found");
 }
+
+#[test]
+fn files_that_appear_count_for_units_that_are_new() {
+    let mut world = World::new(&[("a.service", &service("", "/daemon 1"))]);
+    world.start("a.service");
+    let drop_in = |unit: &str| format!("/run/systemd/system/{unit}.d/more.conf");
+    let setting = "[Service]\nExecStart=\nExecStart=/daemon 2\n";
+    world.tree.unit("b@.service", DAEMON);
+    for unit in ["a.service", "b@x.service"] {
+        world.tree.file(&drop_in(unit), setting);
+    }
+    world.start("b@x.service");
+    world.stop("a.service");
+    world.start("a.service");
+    assert_eq!(
+        world.started,
+        [
+            "a.service: /daemon 1",
+            "b@x.service: /daemon 2",
+            "a.service: /daemon 1",
+        ]
+    );
+}
