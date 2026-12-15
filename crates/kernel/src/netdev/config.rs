@@ -946,6 +946,9 @@ impl Draft {
         if address.addr.is_ipv4() && self.config.primary_of(&address).scope != address.scope {
             return Err(Errno::EINVAL);
         }
+        if address.addr.is_ipv4() {
+            self.link_mut(address.ifindex)?.conf4.settle();
+        }
         let address = self.insert_address(address);
         self.add_address_routes(&link, &address);
         Ok(())

@@ -35,6 +35,12 @@ impl<S, const N: usize> Values<S, N> {
         self.chosen & 1 << setting != 0
     }
 
+    /// Keeps the numbers there are whatever `default` becomes, as Linux does
+    /// for an interface that gets an IPv4 address.
+    pub fn settle(&mut self) {
+        self.chosen = (1 << N) - 1;
+    }
+
     /// The same numbers for an interface that nobody set anything of.
     fn fresh(&self) -> Values<S, N> {
         Values {
@@ -378,6 +384,9 @@ mod tests {
         shared.write(Whose::All, V4::RpFilter, 2, each(&mut links));
         assert_eq!(links[0].get(V4::RpFilter), 1);
         assert_eq!(shared.rp_filter(&links[0]), 2);
+        links[0].settle();
+        shared.write(Whose::Default, V4::RpFilter, 0, each(&mut links));
+        assert_eq!(links[0].get(V4::RpFilter), 1);
     }
 
     #[test]
