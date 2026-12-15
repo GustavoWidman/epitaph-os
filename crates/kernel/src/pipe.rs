@@ -16,8 +16,8 @@ use core::any::Any;
 
 use abi::{Errno, OpenFlags, Signal, Timespec};
 use vfs::{
-    Access, AccessMode, AnonymousInode, Dev, FileOps, FileSystem, FileType, Inode, Metadata,
-    OpenFile, Path, PollEvents, PollHead, SetAttr,
+    AccessMode, AnonymousInode, Dev, FileOps, FileSystem, FileType, Inode, Metadata, OpenFile,
+    Path, PollEvents, PollHead, SetAttr,
 };
 
 use crate::{
@@ -104,16 +104,35 @@ impl Ring {
     }
 }
 
+/// Who a pipe without a name belongs to, and what others may do with it.
+#[derive(Clone, Copy)]
+struct Owner {
+    uid: u32,
+    gid: u32,
+    perm: u32,
+}
+
+impl Owner {
+    /// What a FIFO's inode says counts, and not this.
+    const NONE: Owner = Owner {
+        uid: 0,
+        gid: 0,
+        perm: 0,
+    };
+}
+
 struct Pipe {
     ring: IrqSpinLock<Ring>,
+    owner: IrqSpinLock<Owner>,
     /// Readers watch for `IN`, writers for `OUT`.
     head: Arc<Head>,
 }
 
 impl Pipe {
     /// One with no end open.
-    fn new() -> Arc<Pipe> {
+    fn new(owner: Owner) -> Arc<Pipe> {
         Arc::new(Pipe {
+            owner: IrqSpinLock::new(owner),
             ring: IrqSpinLock::new(Ring {
                 buf: vec![0u8; CAPACITY].into_boxed_slice(),
                 head: 0,
@@ -165,9 +184,14 @@ struct End {
     alone_since: Option<u64>,
 }
 
-/// A new pipe: its read end and its write end.
+/// A new pipe, the caller's: its read end and its write end.
 pub fn new() -> (Arc<dyn FileOps>, Arc<dyn FileOps>) {
-    let pipe = Pipe::new();
+    let cred = process::cred();
+    let pipe = Pipe::new(Owner {
+        uid: cred.fsuid,
+        gid: cred.fsgid,
+        perm: 0o600,
+    });
     let reader = pipe.end(AccessMode::Read);
     let writer = pipe.end(AccessMode::Write);
     (Arc::new(reader), Arc::new(writer))
@@ -193,7 +217,7 @@ pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errn
         let address = Arc::as_ptr(fifo.inode()).cast::<u8>() as usize;
         let open = fifos.get(&address).and_then(Weak::upgrade);
         open.unwrap_or_else(|| {
-            let pipe = Pipe::new();
+            let pipe = Pipe::new(Owner::NONE);
             fifos.insert(address, Arc::downgrade(&pipe));
             pipe
         })
@@ -256,13 +280,14 @@ struct Nameless(Arc<Pipe>);
 
 impl Inode for Nameless {
     fn metadata(&self) -> Metadata {
+        let owner = *self.0.owner.lock();
         Metadata {
             ino: self.0.ino(),
             file_type: FileType::Fifo,
-            perm: 0o600,
+            perm: owner.perm,
             nlink: 1,
-            uid: 0,
-            gid: 0,
+            uid: owner.uid,
+            gid: owner.gid,
             rdev: Dev::default(),
             size: 0,
             blocks: 0,
@@ -272,13 +297,16 @@ impl Inode for Nameless {
         }
     }
 
-    /// Whoever got here could look into a process that has it open.
-    fn grants(&self, _access: Access) -> bool {
-        true
-    }
-
-    fn setattr(&self, _attr: &SetAttr) -> vfs::Result<()> {
-        Err(Errno::EPERM)
+    /// Its times are not kept, and it has no size to set.
+    fn setattr(&self, attr: &SetAttr) -> vfs::Result<()> {
+        if attr.size.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        let mut owner = self.0.owner.lock();
+        owner.uid = attr.uid.unwrap_or(owner.uid);
+        owner.gid = attr.gid.unwrap_or(owner.gid);
+        owner.perm = attr.perm.unwrap_or(owner.perm);
+        Ok(())
     }
 }
 
@@ -315,10 +343,13 @@ impl FileOps for End {
     }
 
     fn inode(&self) -> AnonymousInode {
+        let owner = *self.pipe.owner.lock();
         AnonymousInode {
-            mode: S_IFIFO | 0o600,
+            mode: S_IFIFO | owner.perm,
             dev: PIPE_DEV,
             ino: self.pipe.ino(),
+            uid: owner.uid,
+            gid: owner.gid,
         }
     }
 

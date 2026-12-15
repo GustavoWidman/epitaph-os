@@ -11,6 +11,7 @@ use super::{read_path, with_caller, Result};
 use crate::{
     fs::vfs,
     mm::PAGE_SIZE,
+    pipe,
     process::{self, current},
     uaccess,
 };
@@ -22,9 +23,25 @@ fn file(fd: i32) -> Result<Arc<OpenFile>> {
     current().thread().files().get(fd)
 }
 
+/// The location of the file open as `fd`, that of a pipe without a name too.
+/// `EBADF` for another file without one.
+fn location(fd: i32) -> Result<Path> {
+    let file = file(fd)?;
+    if file.is_path_only() {
+        return Err(Errno::EBADF);
+    }
+    let named = file.path().cloned();
+    named.or_else(|| pipe::nameless(&file)).ok_or(Errno::EBADF)
+}
+
 /// The location `path` names from `dirfd`, or `dirfd` itself for an empty
 /// path under `AT_EMPTY_PATH`.
 fn lookup(caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
+    if path.is_empty() && flags.contains(AtFlags::AT_EMPTY_PATH) {
+        if let Some(pipe) = file(dirfd).ok().and_then(|file| pipe::nameless(&file)) {
+            return Ok(pipe);
+        }
+    }
     vfs().lookup(caller, dirfd, path, flags)
 }
 
@@ -72,8 +89,7 @@ pub fn fchmodat(dirfd: i32, path: u64, mode: u32, flags: u32) -> Result {
 }
 
 pub fn fchmod(fd: i32, mode: u32) -> Result {
-    let file = file(fd)?;
-    let location = file.path().ok_or(Errno::EBADF)?;
+    let location = location(fd)?;
     with_caller(|caller| location.chmod(caller.cred, mode))?;
     Ok(0)
 }
@@ -106,9 +122,8 @@ pub fn fchownat(dirfd: i32, path: u64, uid: u32, gid: u32, flags: u32) -> Result
 }
 
 pub fn fchown(fd: i32, uid: u32, gid: u32) -> Result {
-    let file = file(fd)?;
-    let location = file.path().ok_or(Errno::EBADF)?;
-    with_caller(|caller| chown(caller, location, uid, gid))?;
+    let location = location(fd)?;
+    with_caller(|caller| chown(caller, &location, uid, gid))?;
     Ok(0)
 }
 

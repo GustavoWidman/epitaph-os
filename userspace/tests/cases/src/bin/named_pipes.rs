@@ -10,9 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use cases::fail;
-use cases::identity::expect;
+use cases::identity::{become_user, expect, isolated};
 use cases::net::poll_one;
-use cases::raw::{at, call, text, Sys, CWD, ENXIO};
+use cases::raw::{at, call, text, Sys, CWD, EACCES, ENXIO, EPERM};
 use cases::sys;
 
 const FIFO: &str = "/tmp/fifo";
@@ -103,6 +103,47 @@ fn nameless() {
     expect(read, "again".into(), "what came through");
 }
 
+/// A pipe without a name belongs to who made it, who may give it away: then
+/// only its new owner opens it again.
+fn owned() {
+    isolated(|| {
+        become_user(1000, 1000, &[]);
+        let (read, write) = sys::pipe_pair();
+        // SAFETY: the descriptors are new and nobody else's.
+        let files = unsafe { [File::from_raw_fd(read), File::from_raw_fd(write)] };
+        for file in &files {
+            let stat = must(file.metadata(), "fstat");
+            expect((stat.uid(), stat.gid()), (1000, 1000), "its owner");
+            expect(stat.mode(), S_IFIFO as u32 | 0o600, "its mode");
+        }
+        let given = call(Sys::fchown, [write as u64, 33, u64::MAX]);
+        expect(given, Err(EPERM), "a chown by no root");
+    });
+    isolated(|| {
+        let (read, write) = sys::pipe_pair();
+        must(call(Sys::fchown, [write as u64, 1000, 33]), "fchown");
+        must(call(Sys::fchmod, [read as u64, 0o400]), "fchmod");
+        // SAFETY: the descriptor is new and nobody else's.
+        let file = unsafe { File::from_raw_fd(read) };
+        let stat = must(file.metadata(), "fstat");
+        expect((stat.uid(), stat.gid()), (1000, 33), "its new owner");
+        expect(stat.mode(), S_IFIFO as u32 | 0o400, "its new mode");
+        become_user(1000, 1000, &[]);
+        let again = |fd: i32, writes: bool| {
+            let mut options = OpenOptions::new();
+            options.read(!writes).write(writes);
+            let opened = options.open(format!("/proc/self/fd/{fd}"));
+            opened.map(|_| ()).map_err(|err| err.raw_os_error())
+        };
+        expect(again(read, false), Ok(()), "its owner reading it");
+        expect(
+            again(write, true),
+            Err(Some(EACCES)),
+            "its owner writing it",
+        );
+    });
+}
+
 /// A file that was removed while it is open.
 fn removed() {
     let path = "/tmp/removed";
@@ -128,6 +169,7 @@ fn main() {
     meeting();
     not_waiting();
     nameless();
+    owned();
     removed();
     must(fs::remove_file(FIFO), "unlink");
 }
