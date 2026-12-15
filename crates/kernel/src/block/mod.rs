@@ -18,7 +18,7 @@ pub mod pages;
 pub mod virtio_blk;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use abi::Errno;
 use vfs::Dev;
@@ -94,6 +94,47 @@ pub struct Features {
     pub write_zeroes: bool,
 }
 
+/// The requests a disk or partition was sent, as `/proc/diskstats`
+/// counts them: reads and writes with their sectors, discards with
+/// theirs, and flushes. A write of zeroes counts as a write.
+#[derive(Default)]
+pub struct IoStats {
+    pub reads: AtomicU64,
+    pub read_sectors: AtomicU64,
+    pub writes: AtomicU64,
+    pub write_sectors: AtomicU64,
+    pub discards: AtomicU64,
+    pub discard_sectors: AtomicU64,
+    pub flushes: AtomicU64,
+}
+
+impl IoStats {
+    pub const fn new() -> Self {
+        Self {
+            reads: AtomicU64::new(0),
+            read_sectors: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            write_sectors: AtomicU64::new(0),
+            discards: AtomicU64::new(0),
+            discard_sectors: AtomicU64::new(0),
+            flushes: AtomicU64::new(0),
+        }
+    }
+
+    fn count(&self, op: Op, sectors: u64) {
+        let (requests, covered) = match op {
+            Op::Read => (&self.reads, Some(&self.read_sectors)),
+            Op::Write | Op::WriteZeroes => (&self.writes, Some(&self.write_sectors)),
+            Op::Discard => (&self.discards, Some(&self.discard_sectors)),
+            Op::Flush => (&self.flushes, None),
+        };
+        requests.fetch_add(1, Ordering::Relaxed);
+        if let Some(covered) = covered {
+            covered.fetch_add(sectors, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A disk a driver found.
 pub struct Disk {
     pub name: String,
@@ -103,6 +144,8 @@ pub struct Disk {
     pub features: Features,
     pub limits: Limits,
     pub driver: Arc<dyn Driver>,
+    /// Every request sent to the disk, through any of its devices.
+    pub stats: IoStats,
 }
 
 /// A whole disk or one of its partitions: what a device node opens and a
@@ -115,9 +158,25 @@ pub struct BlockDevice {
     pub start: u64,
     pub sectors: u64,
     pub cache: Cache,
+    /// The requests sent through this device; a whole disk's are the
+    /// disk's.
+    pub stats: IoStats,
 }
 
 impl BlockDevice {
+    /// The requests sent to this device, as `/proc/diskstats` shows them.
+    pub fn stats(&self) -> &IoStats {
+        if self.is_whole() {
+            &self.disk.stats
+        } else {
+            &self.stats
+        }
+    }
+
+    fn is_whole(&self) -> bool {
+        self.name == self.disk.name
+    }
+
     pub fn bytes(&self) -> u64 {
         self.sectors * SECTOR_SIZE
     }
@@ -309,6 +368,13 @@ impl<'a> Batch<'a> {
     /// signals when all are done. An empty batch is done at once.
     pub fn submit(mut self) -> Arc<Completion> {
         let requests = core::mem::take(&mut self.requests);
+        let whole = self.device.is_whole();
+        for request in &requests {
+            self.device.disk.stats.count(request.op, request.sectors);
+            if !whole {
+                self.device.stats.count(request.op, request.sectors);
+            }
+        }
         if !requests.is_empty() {
             self.device.disk.driver.submit(requests);
         }
@@ -370,6 +436,7 @@ pub fn add_disk(mut disk: Disk) {
         start: 0,
         sectors: disk.sectors,
         cache: Cache::new(),
+        stats: IoStats::new(),
     });
     kprintln!(
         "Epitaph disk {} sectors={} sector_size={} read_only={} flush={} discard={} write_zeroes={}",
@@ -423,6 +490,7 @@ fn partitions(whole: &Arc<BlockDevice>) -> Vec<Arc<BlockDevice>> {
                 start: partition.first_lba * per_sector,
                 sectors: partition.sectors() * per_sector,
                 cache: Cache::new(),
+                stats: IoStats::new(),
             })
         })
         .collect()

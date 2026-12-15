@@ -1,5 +1,6 @@
 //! The files about the whole system: `/proc/meminfo`, `/proc/cpuinfo`,
-//! `/proc/stat`, `/proc/mounts`, and the `/proc/sys` tree.
+//! `/proc/stat`, `/proc/mounts`, `/proc/diskstats`, and the `/proc/sys`
+//! tree.
 
 use alloc::{format, string::String};
 use core::fmt::Write;
@@ -8,7 +9,7 @@ use abi::Timespec;
 
 use super::{Entry, Table};
 use crate::{
-    fs, inet, mm, percpu,
+    block, fs, inet, mm, percpu,
     process::{self, current},
     random, sched, time,
 };
@@ -22,6 +23,7 @@ pub(super) static ROOT: Table = Table {
     id: 1,
     entries: &[
         ("cpuinfo", Entry::File(cpuinfo)),
+        ("diskstats", Entry::File(diskstats)),
         ("filesystems", Entry::File(filesystems)),
         ("loadavg", Entry::File(loadavg)),
         ("meminfo", Entry::File(meminfo)),
@@ -249,6 +251,33 @@ fn mounts() -> String {
             "{} {} {name} {mode},relatime 0 0",
             source.as_deref().unwrap_or(name),
             String::from_utf8_lossy(&at)
+        );
+    }
+    out
+}
+
+/// Every block device's requests, in Linux's 17 columns after the name.
+/// Merges, times and requests in flight are not kept, and read 0.
+fn diskstats() -> String {
+    let mut out = String::new();
+    for device in block::devices() {
+        let stats = device.stats();
+        let count = |counter: &core::sync::atomic::AtomicU64| {
+            counter.load(core::sync::atomic::Ordering::Relaxed)
+        };
+        let _ = writeln!(
+            out,
+            "{:4} {:7} {} {} 0 {} 0 {} 0 {} 0 0 0 0 {} 0 {} 0 {} 0",
+            device.dev.major,
+            device.dev.minor,
+            device.name,
+            count(&stats.reads),
+            count(&stats.read_sectors),
+            count(&stats.writes),
+            count(&stats.write_sectors),
+            count(&stats.discards),
+            count(&stats.discard_sectors),
+            count(&stats.flushes),
         );
     }
     out
