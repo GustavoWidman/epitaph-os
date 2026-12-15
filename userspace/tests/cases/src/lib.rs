@@ -19,6 +19,7 @@ pub mod raw;
 pub mod sched;
 pub mod signals;
 pub mod supervise;
+pub mod trace;
 pub mod ucred;
 pub mod uring;
 pub mod vgetrandom;
