@@ -17,7 +17,7 @@ use core::{
 };
 
 use abi::Errno;
-use vfs::MountFlags;
+use vfs::{ahead::Nearby, MountFlags};
 
 pub use self::{
     advice::Advice,
@@ -82,34 +82,54 @@ pub struct AddressSpace {
     sigreturn: Option<VirtAddr>,
     image: Image,
     /// The page the last fault found missing from its object's memory,
-    /// or not yet ready for stores, for the caller to deal with once it
-    /// holds no lock: see [`Fault::Missing`].
+    /// or not yet ready for stores, or the pages after which the object
+    /// reads on, for the caller to deal with once it holds no lock: see
+    /// [`Fault::Missing`].
     missing: Option<Missing>,
     counts: Counts,
     gaps: Gaps,
 }
 
-/// A page a fault could not map without sleeping: one to read into
-/// memory, or one a store needs readied first.
+/// What a fault could not do without sleeping: read a page into memory,
+/// ready one for a store, or read what comes after the pages it mapped.
 pub struct Missing {
     object: Arc<dyn MemoryObject>,
     index: u64,
-    write: bool,
+    need: Need,
+}
+
+enum Need {
+    /// The page, and others near it as they will be used.
+    Read(Nearby),
+    /// To store to it.
+    Store,
+    /// What follows the pages from it to this one, which are mapped.
+    Next(u64),
 }
 
 impl Missing {
     /// Whether the page is in memory and a store is what it is not ready
     /// for.
     pub fn is_write(&self) -> bool {
-        self.write
+        matches!(self.need, Need::Store)
+    }
+
+    /// Whether the fault was resolved, and only what the program may get to
+    /// next is missing.
+    pub fn is_next(&self) -> bool {
+        matches!(self.need, Need::Next(_))
     }
 
     /// Reads the page in, or readies it for stores, sleeping if it must.
     /// Never called under a lock.
     pub fn resolve(&self) -> Result<(), Fault> {
-        match self.write {
-            true => self.object.prepare_write(self.index),
-            false => self.object.load(self.index),
+        match self.need {
+            Need::Store => self.object.prepare_write(self.index),
+            Need::Read(nearby) => self.object.load(self.index, nearby),
+            Need::Next(end) => {
+                self.object.read_on(&(self.index..end));
+                Ok(())
+            }
         }
     }
 }
@@ -274,6 +294,11 @@ impl AddressSpace {
             },
             (_, backing) => backing,
         };
+        if let (Backing::Object { object, .. }, true) =
+            (&backing, protection.contains(Protection::EXEC))
+        {
+            object.will_run();
+        }
         self.vmas.insert(
             start,
             Vma {

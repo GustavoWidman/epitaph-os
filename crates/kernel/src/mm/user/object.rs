@@ -7,6 +7,7 @@ use core::{
 
 use abi::Errno;
 use cgroup::memory::Kind;
+use vfs::ahead::Nearby;
 
 use super::Fault;
 use crate::{
@@ -31,10 +32,24 @@ pub trait MemoryObject: Send + Sync {
     fn frame(&self, index: u64, create: bool) -> Result<PhysAddr, Fault>;
 
     /// Brings page `index` into memory, sleeping if it must, so that the
-    /// next [`MemoryObject::frame`] finds it. Never called under a lock.
-    fn load(&self, _index: u64) -> Result<(), Fault> {
+    /// next [`MemoryObject::frame`] finds it. It may bring in others near
+    /// it, as `nearby` says they will be used. Never called under a lock.
+    fn load(&self, _index: u64, _nearby: Nearby) -> Result<(), Fault> {
         Ok(())
     }
+
+    /// Whether [`MemoryObject::read_on`] has something to read once the
+    /// pages of `mapped` are mapped. Never sleeps.
+    fn reads_on(&self, _mapped: &Range<u64>) -> bool {
+        false
+    }
+
+    /// Starts to read what follows the pages of `mapped`, without waiting for
+    /// it. Never called under a lock.
+    fn read_on(&self, _mapped: &Range<u64>) {}
+
+    /// Somebody maps the pages to run code in them. Never sleeps.
+    fn will_run(&self) {}
 
     /// Hands `visit` the frames the object already holds in `range`, which
     /// stay the object's while `visit` runs: it takes a reference of its own

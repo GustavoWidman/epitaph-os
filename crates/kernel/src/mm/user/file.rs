@@ -11,7 +11,7 @@ use core::ops::Range;
 
 use abi::{Errno, FallocFlags};
 use cgroup::memory::Kind;
-use vfs::{Inode, OpenFile, Page, PageSet, Path};
+use vfs::{ahead::Nearby, Inode, OpenFile, Page, PageSet, Path};
 
 use super::{
     object::{is_guard, shared_ref, zero_page},
@@ -99,12 +99,24 @@ impl MemoryObject for FileObject {
         }
     }
 
-    fn load(&self, index: u64) -> Result<(), Fault> {
-        match self.inode().load_page(index) {
+    fn will_run(&self) {
+        self.inode().will_run();
+    }
+
+    fn load(&self, index: u64, nearby: Nearby) -> Result<(), Fault> {
+        match self.inode().load_page(index, nearby) {
             Ok(()) => Ok(()),
             Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
             Err(_) => Err(Fault::Bus),
         }
+    }
+
+    fn reads_on(&self, mapped: &Range<u64>) -> bool {
+        self.inode().reads_on(mapped)
+    }
+
+    fn read_on(&self, mapped: &Range<u64>) {
+        self.inode().read_on(mapped);
     }
 
     fn frames_in(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, PhysAddr)) {

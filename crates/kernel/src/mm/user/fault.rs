@@ -1,11 +1,12 @@
 use alloc::sync::Arc;
+use core::ops::Range;
 
 use cgroup::memory::Kind;
 
 use super::{
     object::{copy_frame, is_guard, shared_ref, zero_page},
-    page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Protection, Resident,
-    Sharing, Vma,
+    page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Need, Protection,
+    Resident, Sharing, Vma,
 };
 use crate::{
     cgroup::memory,
@@ -101,7 +102,7 @@ impl AddressSpace {
                         self.missing = Some(Missing {
                             object: object.clone(),
                             index,
-                            write: true,
+                            need: Need::Store,
                         });
                         return Err(Fault::Missing);
                     }
@@ -140,7 +141,7 @@ impl AddressSpace {
                         self.missing = Some(Missing {
                             object: object.clone(),
                             index,
-                            write: false,
+                            need: Need::Read(vma.traits.nearby()),
                         });
                         return Err(Fault::Missing);
                     }
@@ -155,7 +156,7 @@ impl AddressSpace {
                         self.missing = Some(Missing {
                             object: object.clone(),
                             index,
-                            write: true,
+                            need: Need::Store,
                         });
                         return Err(Fault::Missing);
                     }
@@ -179,7 +180,14 @@ impl AddressSpace {
             if protection != Protection::NONE {
                 // The page is mapped, so its table is there.
                 if let Ok(leaves) = LeafTable::make(table, page) {
-                    map_around(leaves, vma, object, *first_page, page, &mut come);
+                    let mapped = map_around(leaves, vma, object, *first_page, page, &mut come);
+                    if object.reads_on(&mapped) {
+                        self.missing = Some(Missing {
+                            object: object.clone(),
+                            index: mapped.start,
+                            need: Need::Next(mapped.end),
+                        });
+                    }
                 }
             }
         }
@@ -195,7 +203,7 @@ const FAULT_AROUND: u64 = 16;
 /// Maps the pages `object` already holds in the aligned group around
 /// `page`, within `vma`, where nothing is mapped yet. One table, `table`,
 /// covers the whole group. A private mapping gets them read-only, to copy on
-/// write. Counts them in `mapped`.
+/// write. Counts them in `mapped`. Returns the indexes of the group.
 fn map_around(
     mut table: LeafTable,
     vma: &Vma,
@@ -203,7 +211,7 @@ fn map_around(
     first_page: u64,
     page: VirtAddr,
     mapped: &mut Resident,
-) {
+) -> Range<u64> {
     let group = FAULT_AROUND * PAGE_SIZE as u64;
     let start = (page.as_u64() & !(group - 1)).max(vma.start.as_u64());
     let end = (page.as_u64() & !(group - 1))
@@ -212,7 +220,8 @@ fn map_around(
     let index_of = |addr: u64| first_page + (addr - vma.start.as_u64()) / PAGE_SIZE as u64;
     let writable = vma.sharing == Sharing::Shared && vma.protection.contains(Protection::WRITE);
     let tracked = object.tracks_writes();
-    object.frames_in(index_of(start)..index_of(end), &mut |index, frame| {
+    let group = index_of(start)..index_of(end);
+    object.frames_in(group.clone(), &mut |index, frame| {
         let virt = VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
         let writable = writable && (!tracked || object.page_writable(index));
         let flags = page_flags(vma.protection, writable);
@@ -221,4 +230,5 @@ fn map_around(
             mapped.count(frame);
         }
     });
+    group
 }
