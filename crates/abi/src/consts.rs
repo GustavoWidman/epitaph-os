@@ -388,6 +388,7 @@ constants! {
     /// `ioctl` request numbers: of terminals, of files in general and of
     /// `/dev/random`.
     pub struct Ioctl(u32);
+    FIGETBSZ = 2;
     TCGETS = 0x5401;
     TCSETS = 0x5402;
     TCSETSW = 0x5403;
@@ -439,6 +440,15 @@ constants! {
     FIONCLEX = 0x5450;
     FIOCLEX = 0x5451;
     FIOASYNC = 0x5452;
+    FIOQSIZE = 0x5460;
+    FIFREEZE = 0xc004_5877;
+    FITHAW = 0xc004_5878;
+    FICLONE = 0x4004_9409;
+    FICLONERANGE = 0x4020_940d;
+    FIDEDUPERANGE = 0xc018_9436;
+    FS_IOC_FIEMAP = 0xc020_660b;
+    FS_IOC_GETFSUUID = 0x8011_1500;
+    FS_IOC_GETFSSYSFSPATH = 0x8081_1501;
     RNDGETENTCNT = 0x8004_5200;
     RNDADDTOENTCNT = 0x4004_5201;
     RNDADDENTROPY = 0x4008_5203;
