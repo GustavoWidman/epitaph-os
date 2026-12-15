@@ -9,6 +9,7 @@ use spin::Mutex;
 
 use crate::access::remove_file_caps;
 use crate::dentry::Dentry;
+use crate::idmap::NOBODY;
 use crate::mount::Mount;
 use crate::mount_ns::MountNs;
 use crate::propagation;
@@ -449,7 +450,12 @@ impl Path {
         let owner = cred.fsuid == meta.uid;
         let keeps_owner = uid.is_none_or(|uid| owner && uid == meta.uid);
         let own_group = gid.is_none_or(|gid| owner && (gid == meta.gid || cred.in_group(gid)));
-        let allowed = keeps_owner && own_group || meta.yields_to(cred, Capability::Chown);
+        // An id without a name here is replaced by who rules the filesystem.
+        let rules = || cred.capable_in(self.filesystem_owner(), Capability::Chown);
+        let names_owner = || meta.uid == NOBODY && rules();
+        let names_group = || meta.gid == NOBODY && rules();
+        let allowed = (keeps_owner || names_owner()) && (own_group || names_group())
+            || meta.yields_to(cred, Capability::Chown);
         if !allowed {
             return Err(Errno::EPERM);
         }
