@@ -140,6 +140,13 @@ pub fn put_down(child: sys::Pid) {
     sys::wait(child);
 }
 
+/// Has the calling child killed when its parent ends, which a test that
+/// fails does without putting it down.
+pub fn end_with_parent() {
+    const PR_SET_PDEATHSIG: u64 = 1;
+    must(call(Sys::prctl, [PR_SET_PDEATHSIG, 9, 0, 0, 0]), "prctl");
+}
+
 pub fn close(fd: i32) {
     // SAFETY: the caller is done with the descriptor.
     unsafe { sys::close(fd) };
