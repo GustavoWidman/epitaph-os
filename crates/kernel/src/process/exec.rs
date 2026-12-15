@@ -17,6 +17,7 @@ use crate::{
     mm::user::{layout::Layout, FileObject, MemoryObject},
     sched::{self, Task},
     syscall::mount::may_give_privileges,
+    uring,
 };
 
 /// How many `#!` interpreters one `execve` follows, as Linux allows.
@@ -87,6 +88,7 @@ pub fn execve(
     }
 
     // What is under way for the old address space ends in it.
+    uring::leave(true);
     work::settle();
     let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
     if robust_list != 0 {

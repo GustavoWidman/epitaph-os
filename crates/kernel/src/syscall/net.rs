@@ -27,6 +27,7 @@ use crate::{
     process::{self, current},
     uaccess,
     unix::{self, Address, Ancillary, Flags, Kind, Received, Sender, Socket},
+    uring,
 };
 
 /// `offsetof(struct sockaddr_un, sun_path)`.
@@ -116,6 +117,24 @@ impl AnySocket {
         } else {
             AnySocket::Link(link::of(file).ok_or(Errno::ENOTSOCK)?)
         })
+    }
+
+    /// Whether what is sent through it has no bounds between its pieces.
+    pub fn is_stream(&self) -> bool {
+        match self {
+            AnySocket::Inet(socket) => matches!(socket, crate::inet::Socket::Tcp(_)),
+            AnySocket::Link(_) => false,
+            AnySocket::Unix(socket) => socket.kind() != Kind::Datagram,
+        }
+    }
+
+    /// Waits for a connection that [`AnySocket::connect`] began, and returns
+    /// what became of it.
+    pub fn connected(&self) -> Result<()> {
+        match self {
+            AnySocket::Inet(crate::inet::Socket::Tcp(socket)) => socket.wait_connected(),
+            _ => Ok(()),
+        }
     }
 
     pub fn bind(self, name: &Name) -> Result {
@@ -743,7 +762,11 @@ fn read_control(Control { address, length }: Control) -> Result<Ancillary> {
                     }
                     for fd in data.chunks_exact(4) {
                         let fd = i32::from_ne_bytes(fd.try_into().expect("4 bytes"));
-                        ancillary.rights.push(files.get(fd)?);
+                        let file = files.get(fd)?;
+                        if uring::is_ring(&file) {
+                            return Err(Errno::EINVAL);
+                        }
+                        ancillary.rights.push(file);
                     }
                 }
                 SCM_CREDENTIALS => {

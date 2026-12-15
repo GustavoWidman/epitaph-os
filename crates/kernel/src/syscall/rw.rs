@@ -449,6 +449,20 @@ impl Vectors {
             count => iovecs(iov, count).map(Vectors::Several),
         }
     }
+
+    /// Leaves out the first `bytes` of what they name.
+    pub fn advance(&mut self, mut bytes: u64) {
+        let vectors = match self {
+            Vectors::One(one) => &mut one[..],
+            Vectors::Several(several) => &mut several[..],
+        };
+        for vector in vectors {
+            let skipped = vector.iov_len.min(bytes);
+            vector.iov_base += skipped;
+            vector.iov_len -= skipped;
+            bytes -= skipped;
+        }
+    }
 }
 
 impl Deref for Vectors {

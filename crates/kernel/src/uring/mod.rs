@@ -1,0 +1,409 @@
+//! `io_uring`: rings of requests and of their results that a program shares
+//! with the kernel.
+//!
+//! A request is made in the call that submits it, with the thread marked so
+//! that it fails rather than waits ([`sched::attempt`]). One that is over
+//! then has cost no thread and no memory. One that would wait becomes a
+//! [`Request`](request::Request), which is made again once the file it waits
+//! for is ready, once its pages or its disk blocks have come, or by a worker
+//! of the process (`process::workers`) if only a call that sleeps can do it.
+//!
+//! What a request has left to do in the program's memory, with its files and
+//! its credentials, is the work of the thread that submitted it
+//! (`process::work`). A ring made with `IORING_SETUP_DEFER_TASKRUN` keeps
+//! that work until the thread waits for its results, and a ring with
+//! `IORING_SETUP_SQPOLL` has a kernel thread ([`poller`]) submit and do it.
+//!
+//! The program writes to the rings at any time. The kernel reads an index or
+//! an entry once, checks what it read (the `uring` crate), and keeps to
+//! itself whatever it has to rely on.
+//!
+//! Lock order: the locks of a ring are taken one at a time, except that
+//! whoever holds one may post a completion, and that of the eventfd comes
+//! before that of the work left. Nothing that a ring holds is dropped under
+//! a lock, as the last reference to a file closes it.
+
+mod buffers;
+mod cancel;
+mod completion;
+mod memory;
+mod ops;
+mod poller;
+mod register;
+mod request;
+mod resources;
+mod setup;
+mod submit;
+mod timeout;
+
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use abi::{uring::*, Errno};
+use cred::Cred;
+use uring::{
+    restrict::Restrictions,
+    setup::{at, Layout},
+};
+use vfs::{FileOps, OpenFile, PollEvents, PollHead};
+
+use self::{
+    buffers::Group,
+    completion::Completions,
+    memory::Area,
+    poller::Poller,
+    register::Announcer,
+    request::Pending,
+    resources::{Buffer, Table},
+    submit::{Drain, Submissions},
+    timeout::Counted,
+};
+pub use self::{
+    poller::{stop_all as stop_pollers, Pollers},
+    register::io_uring_register,
+    setup::{io_uring_setup, map, DISABLED, GROUP},
+    submit::io_uring_enter,
+};
+use crate::{
+    mm,
+    poll::Head,
+    process::{
+        current,
+        work::{self, Work},
+    },
+    sched::Task,
+    sync::IrqSpinLock,
+};
+
+type Result<T = u64> = core::result::Result<T, Errno>;
+
+/// The part of the memory that all rings and their requests may take
+/// together.
+const SHARE: u64 = 8;
+
+/// The bytes they have.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Memory of the kernel's that a program had it set aside, counted in
+/// [`TAKEN`].
+struct Room(u64);
+
+impl Room {
+    fn take(bytes: u64) -> Result<Room> {
+        let before = TAKEN.fetch_add(bytes, Ordering::Relaxed);
+        let room = Room(bytes);
+        match before + bytes <= mm::stats().total_bytes / SHARE {
+            true => Ok(room),
+            false => Err(Errno::ENOMEM),
+        }
+    }
+
+    fn grow(&mut self, bytes: u64) -> Result<()> {
+        let more = Room::take(bytes)?;
+        self.0 += more.0;
+        core::mem::forget(more);
+        Ok(())
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        TAKEN.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// What a ring made with `IORING_SETUP_DEFER_TASKRUN` keeps until its thread
+/// waits for results.
+struct Left {
+    work: VecDeque<Arc<dyn Work>>,
+    /// Some of it may end in more than one result or in none, so its thread
+    /// must not wait for more of it to come first.
+    is_urgent: bool,
+    /// The thread has its work left to itself after all, because it or the
+    /// ring is going away.
+    is_closed: bool,
+}
+
+pub struct Ring {
+    layout: Layout,
+    /// Both rings' indexes, the completion entries and the index array.
+    rings: Area,
+    sqes: Area,
+    submissions: IrqSpinLock<Submissions>,
+    completions: Completions,
+    /// Announces `IN` when there is something to take or to do.
+    head: Arc<Head>,
+    /// Somebody has asked for `head`.
+    is_watched: AtomicBool,
+    pending: IrqSpinLock<Pending>,
+    /// Requests that are not over, but for those that wait in `drain`.
+    unfinished: AtomicU32,
+    drain: IrqSpinLock<Drain>,
+    is_draining: AtomicBool,
+    left: IrqSpinLock<Left>,
+    files: IrqSpinLock<Table<Arc<OpenFile>>>,
+    buffers: IrqSpinLock<Table<Buffer>>,
+    groups: IrqSpinLock<BTreeMap<u16, Arc<Group>>>,
+    announcer: IrqSpinLock<Option<Announcer>>,
+    /// What [`Ring::announce`] has to look after besides whoever waits: a
+    /// timeout that counts completions, or an eventfd.
+    has_listeners: AtomicBool,
+    /// What may be submitted and registered once the ring is enabled.
+    limits: IrqSpinLock<Option<Restrictions>>,
+    /// Timeouts that count results, and how many there are to be.
+    counted: IrqSpinLock<Vec<Counted>>,
+    is_enabled: AtomicBool,
+    is_restricted: AtomicBool,
+    personalities: IrqSpinLock<BTreeMap<u16, Arc<Cred>>>,
+    /// The thread that `IORING_SETUP_SINGLE_ISSUER` says is the only one to
+    /// submit.
+    issuer: IrqSpinLock<Weak<Task>>,
+    poller: Option<Arc<Poller>>,
+    is_closed: AtomicBool,
+    _room: Room,
+}
+
+impl Ring {
+    fn has(&self, flag: u32) -> bool {
+        self.layout.flags & flag != 0
+    }
+
+    /// The flags that the program reads at `SQ_FLAGS`.
+    fn raise(&self, flag: u32) {
+        self.rings
+            .word(at::SQ_FLAGS)
+            .fetch_or(flag, Ordering::SeqCst);
+    }
+
+    fn lower(&self, flag: u32) {
+        self.rings
+            .word(at::SQ_FLAGS)
+            .fetch_and(!flag, Ordering::SeqCst);
+    }
+
+    /// Leaves `work` for `owner`, as the ring is made to. `is_plain` says
+    /// that it ends in exactly one result, and `file` is what it works on.
+    fn leave(&self, owner: &Arc<Task>, work: Arc<dyn Work>, is_plain: bool, file: Option<usize>) {
+        if self.has(IORING_SETUP_DEFER_TASKRUN) {
+            let mut left = self.left.lock();
+            if !left.is_closed {
+                left.work.push_back(work);
+                left.is_urgent |= !is_plain;
+                let (count, urgent) = (left.work.len() as u32, left.is_urgent);
+                drop(left);
+                if self.has(IORING_SETUP_TASKRUN_FLAG) {
+                    self.raise(IORING_SQ_TASKRUN);
+                }
+                return self.call_for_work(count, urgent, file);
+            }
+        }
+        match self.has(IORING_SETUP_COOP_TASKRUN) {
+            true => {
+                if self.has(IORING_SETUP_TASKRUN_FLAG) {
+                    self.raise(IORING_SQ_TASKRUN);
+                }
+                work::leave_quietly(owner, work);
+            }
+            false => work::leave(owner, work),
+        }
+    }
+
+    /// Does what was left for the calling thread.
+    fn do_work(&self) {
+        if self.has(IORING_SETUP_TASKRUN_FLAG) {
+            self.lower(IORING_SQ_TASKRUN);
+        }
+        work::run();
+        if !self.has(IORING_SETUP_DEFER_TASKRUN) || !self.is_issuer() {
+            return;
+        }
+        let work = {
+            let mut left = self.left.lock();
+            left.is_urgent = false;
+            core::mem::take(&mut left.work)
+        };
+        work.into_iter().for_each(|work| work.run(work::By::Owner));
+    }
+
+    /// Whether the calling thread is the one that submits.
+    fn is_issuer(&self) -> bool {
+        let issuer = self.issuer.lock();
+        core::ptr::eq(issuer.as_ptr(), Arc::as_ptr(current().task()))
+    }
+
+    /// Keeps no more work to itself: what it has and what comes goes to the
+    /// thread it is for.
+    fn stop_deferring(&self) {
+        let work = {
+            let mut left = self.left.lock();
+            left.is_closed = true;
+            core::mem::take(&mut left.work)
+        };
+        let issuer = self.issuer.lock().upgrade();
+        for work in work {
+            match &issuer {
+                Some(issuer) => work::leave(issuer, work),
+                None => work::orphan(work),
+            }
+        }
+    }
+
+    /// The last descriptor of the ring is gone: ends what would hold it.
+    fn close(self: &Arc<Self>) {
+        self.is_closed.store(true, Ordering::Release);
+        if let Some(poller) = &self.poller {
+            poller.forget(self);
+        }
+        self.stop_deferring();
+        self.fail_deferred(|_| true);
+        self.cancel_everything(|_| true);
+        let files = self.files.lock().clear();
+        let buffers = self.buffers.lock().clear();
+        let groups = core::mem::take(&mut *self.groups.lock());
+        let announcer = self.announcer.lock().take();
+        drop((files, buffers, groups, announcer));
+    }
+
+    /// Whether there is something to take, or to do for whoever asks.
+    fn is_ready(&self) -> bool {
+        self.unread() > 0 || self.completions.has_overflown() || !self.left.lock().work.is_empty()
+    }
+}
+
+/// The open file of a ring, which closes the ring when it goes.
+pub struct RingFile(Arc<Ring>);
+
+impl RingFile {
+    pub(self) fn of(file: &OpenFile) -> Option<Arc<Ring>> {
+        file.ops_as::<RingFile>().map(|file| file.0.clone())
+    }
+}
+
+/// Whether `file` is a ring, which no other ring and no socket may hold.
+pub fn is_ring(file: &OpenFile) -> bool {
+    file.ops_as::<RingFile>().is_some()
+}
+
+impl FileOps for RingFile {
+    fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> vfs::Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn write(&self, _file: &OpenFile, _buf: &[u8]) -> vfs::Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        let ring = &self.0;
+        let mut events = PollEvents(0);
+        if ring.is_ready() {
+            events = events | PollEvents::IN | PollEvents::RDNORM;
+        }
+        if ring.room_to_submit() > 0 {
+            events = events | PollEvents::OUT | PollEvents::WRNORM;
+        }
+        events
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        self.0.is_watched.store(true, Ordering::SeqCst);
+        Some(self.0.head.clone())
+    }
+
+    fn release(&self, _file: &OpenFile) {
+        self.0.close();
+    }
+
+    fn name(&self) -> Vec<u8> {
+        b"anon_inode:[io_uring]".to_vec()
+    }
+
+    fn fdinfo(&self) -> String {
+        self.0.describe()
+    }
+}
+
+impl Ring {
+    /// What `/proc/<pid>/fdinfo` says about it.
+    fn describe(&self) -> String {
+        let taken = self.submissions.lock().head();
+        let task = self.poller.as_ref().and_then(|poller| poller.task());
+        let (tid, cpu) = match task.as_ref().and_then(|task| task.user()) {
+            Some(thread) => (i64::from(thread.tid()), 0),
+            None => (-1, -1),
+        };
+        format!(
+            "SqMask:\t{:#x}\nSqHead:\t{}\nSqTail:\t{}\nCachedSqHead:\t{}\n\
+             CqMask:\t{:#x}\nCqHead:\t{}\nCqTail:\t{}\nCachedCqTail:\t{}\n\
+             SqThread:\t{tid}\nSqThreadCpu:\t{cpu}\nUserFiles:\t{}\nUserBufs:\t{}\n",
+            self.layout.sq_entries - 1,
+            self.rings.word(at::SQ_HEAD).load(Ordering::Relaxed),
+            self.rings.word(at::SQ_TAIL).load(Ordering::Relaxed),
+            taken,
+            self.layout.cq_entries - 1,
+            self.rings.word(at::CQ_HEAD).load(Ordering::Relaxed),
+            self.rings.word(at::CQ_TAIL).load(Ordering::Relaxed),
+            self.completions.posted(),
+            self.files.lock().len(),
+            self.buffers.lock().len(),
+        )
+    }
+}
+
+/// What a thread has to do with rings.
+pub struct Attached {
+    /// The rings it submitted to.
+    rings: IrqSpinLock<Vec<Weak<Ring>>>,
+    /// The rings it registered to name them without a descriptor.
+    registered: IrqSpinLock<Vec<Option<Arc<OpenFile>>>>,
+}
+
+impl Attached {
+    pub(crate) const fn new() -> Attached {
+        Attached {
+            rings: IrqSpinLock::new(Vec::new()),
+            registered: IrqSpinLock::new(Vec::new()),
+        }
+    }
+
+    fn remember(&self, ring: &Arc<Ring>) {
+        let mut rings = self.rings.lock();
+        let known = |one: &Weak<Ring>| core::ptr::eq(one.as_ptr(), Arc::as_ptr(ring));
+        if !rings.iter().any(known) {
+            rings.retain(|one| one.strong_count() > 0);
+            rings.push(Arc::downgrade(ring));
+        }
+    }
+}
+
+/// The calling thread ends, or with `execs` runs another program: its
+/// requests that could hold a ring open for good end, and all of them in the
+/// second case.
+pub fn leave(execs: bool) {
+    let current = current();
+    let attached = &current.thread().rings;
+    let registered = core::mem::take(&mut *attached.registered.lock());
+    drop(registered);
+    let rings = core::mem::take(&mut *attached.rings.lock());
+    for ring in rings.iter().filter_map(Weak::upgrade) {
+        if ring.is_issuer() {
+            ring.stop_deferring();
+        }
+        let is_own = |owner: &Arc<Task>| Arc::ptr_eq(owner, current.task());
+        if execs {
+            ring.fail_deferred(is_own);
+        }
+        ring.cancel_everything(|request| {
+            is_own(request.owner()) && (execs || request.is_on_ring())
+        });
+    }
+    if execs {
+        poller::stop_all(current.process());
+    }
+}

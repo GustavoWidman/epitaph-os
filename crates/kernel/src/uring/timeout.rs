@@ -1,0 +1,266 @@
+//! Requests that are about time: timeouts, those that limit another request,
+//! and their removal.
+
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{sync::atomic::Ordering, time::Duration};
+
+use abi::{uring::*, Errno};
+
+use super::{
+    ops::{Context, Flow, Outcome},
+    request::Request,
+    Result, Ring,
+};
+use crate::{
+    namespace::Clock,
+    syscall::time::{deadline_after, read_duration},
+    time::{self, Instant},
+};
+
+/// When a timeout runs out.
+#[derive(Clone, Copy)]
+struct When {
+    time: Duration,
+    flags: u32,
+}
+
+impl When {
+    /// As `flags` say of the time at `address`.
+    fn read(address: u64, flags: u32) -> Result<When> {
+        let time = read_duration(address)?;
+        Ok(When { time, flags })
+    }
+
+    fn deadline(self) -> Instant {
+        if self.flags & IORING_TIMEOUT_ABS == 0 {
+            return deadline_after(self.time);
+        }
+        match self.flags & CLOCKS {
+            IORING_TIMEOUT_REALTIME => time::instant_of(self.time),
+            IORING_TIMEOUT_BOOTTIME => Clock::Boottime.instant(self.time),
+            _ => Clock::Monotonic.instant(self.time),
+        }
+    }
+}
+
+pub(super) struct Timeout {
+    when: When,
+    /// When it runs out, from when on it is made.
+    deadline: Option<Instant>,
+    /// The results it waits for, from when on it is made, if it counts any.
+    count: Option<Count>,
+    /// How often it is yet to run out, 0 for ever, if it does more than once.
+    repeats: Option<u32>,
+    /// The request it limits.
+    head: Option<Weak<Request>>,
+}
+
+/// How many results a timeout waits for, and how many there had been when it
+/// began to.
+#[derive(Clone, Copy)]
+pub(super) struct Count {
+    from: u32,
+    count: u32,
+}
+
+impl Count {
+    fn is_reached(self, ring: &Ring) -> bool {
+        // Fewer for a moment, when a timeout has been counted as one before
+        // its result is there.
+        let come = ring.completions.counted().wrapping_sub(self.from) as i32;
+        come >= self.count.min(i32::MAX as u32) as i32
+    }
+}
+
+/// A timeout that also ends once there have been enough results.
+pub(super) struct Counted {
+    count: Count,
+    request: Weak<Request>,
+}
+
+const CLOCKS: u32 = IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_REALTIME;
+
+impl Timeout {
+    pub fn read(sqe: &Sqe, is_linked: bool) -> Result<Timeout> {
+        let flags = sqe.op_flags;
+        let known =
+            IORING_TIMEOUT_ABS | CLOCKS | IORING_TIMEOUT_ETIME_SUCCESS | IORING_TIMEOUT_MULTISHOT;
+        let repeats = flags & IORING_TIMEOUT_MULTISHOT != 0;
+        let wrong = flags & !known != 0
+            || flags & CLOCKS == CLOCKS
+            || repeats && flags & IORING_TIMEOUT_ABS != 0
+            || is_linked && sqe.off != 0
+            || sqe.len != 1;
+        if wrong {
+            return Err(Errno::EINVAL);
+        }
+        let off = sqe.off as u32;
+        Ok(Timeout {
+            when: When::read(sqe.addr, flags)?,
+            deadline: None,
+            count: (!repeats && off > 0).then_some(Count {
+                from: 0,
+                count: off,
+            }),
+            repeats: repeats.then_some(off),
+            head: None,
+        })
+    }
+
+    /// The same, as what limits `head`.
+    pub fn for_head(self, head: &Arc<Request>) -> Timeout {
+        Timeout {
+            head: Some(Arc::downgrade(head)),
+            ..self
+        }
+    }
+
+    pub fn run(&mut self, context: &Context) -> Flow {
+        let Some(deadline) = self.deadline else {
+            let deadline = self.when.deadline();
+            self.deadline = Some(deadline);
+            if let Some(count) = &mut self.count {
+                count.from = context.ring.completions.counted();
+            }
+            return Flow::Timer(deadline, self.count);
+        };
+        if self
+            .count
+            .is_some_and(|count| count.is_reached(context.ring))
+        {
+            context.ring.count_timeout();
+            return Flow::Done(Outcome::ok(0));
+        }
+        if time::now() < deadline {
+            return Flow::Timer(deadline, self.count);
+        }
+        if let Some(head) = &self.head {
+            let result = head.upgrade().map_or(Ok(0), |head| head.cancel());
+            let mut outcome = match result {
+                Ok(0) => Outcome::error(Errno::ETIME),
+                result => result.into(),
+            };
+            // It has done what it is for.
+            outcome.has_failed = false;
+            return Flow::Done(outcome);
+        }
+        context.ring.count_timeout();
+        let mut outcome = Outcome::error(Errno::ETIME);
+        outcome.has_failed = self.when.flags & IORING_TIMEOUT_ETIME_SUCCESS == 0;
+        match &mut self.repeats {
+            None | Some(1) => Flow::Done(outcome),
+            Some(left) => {
+                *left = left.saturating_sub(1);
+                if !context.post_more(outcome.res, 0) {
+                    return Flow::Done(outcome);
+                }
+                // From when it was due, so that it does not fall behind.
+                let next = (deadline + self.when.time).max(time::now());
+                self.deadline = Some(next);
+                Flow::Timer(next, None)
+            }
+        }
+    }
+}
+
+/// `TIMEOUT_REMOVE`: ends a timeout, or changes when it runs out.
+pub(super) struct Removal {
+    user_data: u64,
+    when: Option<When>,
+    op: Op,
+}
+
+impl Removal {
+    pub fn read(sqe: &Sqe) -> Result<Removal> {
+        const UPDATES: u32 = IORING_TIMEOUT_UPDATE | IORING_LINK_TIMEOUT_UPDATE;
+        let flags = sqe.op_flags;
+        let is_update = flags & UPDATES != 0;
+        if sqe.flags & IOSQE_FIXED_FILE != 0
+            || !is_update && flags != 0
+            || flags & !(UPDATES | IORING_TIMEOUT_ABS | CLOCKS) != 0
+            || flags & CLOCKS == CLOCKS
+        {
+            return Err(Errno::EINVAL);
+        }
+        let when = is_update.then(|| When::read(sqe.off, flags)).transpose()?;
+        let when = when.filter(|_| flags & IORING_TIMEOUT_UPDATE != 0);
+        Ok(Removal {
+            user_data: sqe.addr,
+            when,
+            op: match flags & UPDATES {
+                UPDATES => Op::LINK_TIMEOUT,
+                _ => Op::TIMEOUT,
+            },
+        })
+    }
+
+    pub fn run(&self, ring: &Arc<Ring>) -> Result {
+        let is_meant = |request: &Request| request.op() == self.op;
+        let request = ring
+            .find(Some(self.user_data), is_meant)
+            .ok_or(Errno::ENOENT)?;
+        let Some(when) = self.when else {
+            return request.cancel();
+        };
+        let mut body = request.seize().ok_or(Errno::EALREADY)?;
+        request.stop_timer();
+        if let super::ops::Action::Timeout(timeout) = &mut body.action {
+            // How it ends stays as it was.
+            let kept = timeout.when.flags & !(IORING_TIMEOUT_ABS | CLOCKS);
+            timeout.when = When {
+                time: when.time,
+                flags: kept | when.flags,
+            };
+            timeout.deadline = None;
+            timeout.count = None;
+        }
+        request.resume(body);
+        Ok(0)
+    }
+}
+
+impl Ring {
+    /// Calls `request` once there have been as many results as `count` says.
+    pub(super) fn count_for(&self, request: &Arc<Request>, count: Count) {
+        self.stop_counting(request);
+        self.counted.lock().push(Counted {
+            count,
+            request: Arc::downgrade(request),
+        });
+        self.look_for_listeners();
+        // They may have come before it was there.
+        self.end_counted_timeouts();
+    }
+
+    pub(super) fn stop_counting(&self, request: &Request) {
+        let is_it = |one: &Counted| core::ptr::eq(one.request.as_ptr(), request);
+        self.counted.lock().retain(|one| !is_it(one));
+        self.look_for_listeners();
+    }
+
+    /// Calls the timeouts that waited for as many results as there are by
+    /// now.
+    pub(super) fn end_counted_timeouts(&self) {
+        let over: Vec<Arc<Request>> = {
+            let mut counted = self.counted.lock();
+            counted
+                .extract_if(.., |one| one.count.is_reached(self))
+                .filter_map(|one| one.request.upgrade())
+                .collect()
+        };
+        for request in over {
+            request.call();
+        }
+    }
+
+    /// Notes whether [`Ring::announce`] has anyone to look after.
+    pub(super) fn look_for_listeners(&self) {
+        // Held to the end, so that the last to look decides.
+        let counted = self.counted.lock();
+        let any = !counted.is_empty() || self.announcer.lock().is_some();
+        self.has_listeners.store(any, Ordering::Release);
+    }
+}

@@ -1,0 +1,309 @@
+//! The completion queue: where results go, and who hears of them.
+//!
+//! A result that finds the ring full is kept until the program has made
+//! room, after those that were kept before it, and a submission is refused
+//! while too many are. So none is ever lost.
+
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+
+use abi::{uring::*, Errno};
+use uring::setup::{at, unread};
+use vfs::PollEvents;
+
+use super::{Result, Ring};
+use crate::{
+    poll,
+    process::{signal::Restart, work},
+    sched::{self, Task},
+    sync::IrqSpinLock,
+    time::Instant,
+};
+
+const READY: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
+
+/// A result, as a completion entry holds it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Completion {
+    pub user_data: u64,
+    pub res: i32,
+    pub flags: u32,
+}
+
+struct State {
+    /// The index of the next entry, which the program gets to see a copy of.
+    tail: u32,
+    overflow: VecDeque<Completion>,
+}
+
+/// A thread that waits for results.
+struct Waiter {
+    task: Arc<Task>,
+    /// The index of the last one it waits for.
+    until: u32,
+    least: u32,
+}
+
+pub(super) struct Completions {
+    state: IrqSpinLock<State>,
+    tail: AtomicU32,
+    /// How many results said that a timeout ran out, after which nobody
+    /// goes on waiting.
+    timeouts: AtomicU32,
+    is_overflown: AtomicBool,
+    waiters: IrqSpinLock<Vec<Waiter>>,
+    waiting: AtomicU32,
+}
+
+impl Completions {
+    pub fn new() -> Completions {
+        Completions {
+            state: IrqSpinLock::new(State {
+                tail: 0,
+                overflow: VecDeque::new(),
+            }),
+            tail: AtomicU32::new(0),
+            timeouts: AtomicU32::new(0),
+            is_overflown: AtomicBool::new(false),
+            waiters: IrqSpinLock::new(Vec::new()),
+            waiting: AtomicU32::new(0),
+        }
+    }
+
+    pub fn has_overflown(&self) -> bool {
+        self.is_overflown.load(Ordering::Acquire)
+    }
+
+    /// How many results there have been, but for those of timeouts.
+    pub fn counted(&self) -> u32 {
+        let tail = self.state.lock().tail;
+        tail.wrapping_sub(self.timeouts.load(Ordering::Relaxed))
+    }
+
+    /// How many results there have been.
+    pub fn posted(&self) -> u32 {
+        self.tail.load(Ordering::Acquire)
+    }
+}
+
+impl Ring {
+    fn cq_head(&self) -> u32 {
+        self.rings.word(at::CQ_HEAD).load(Ordering::Acquire)
+    }
+
+    /// How many results there are to take.
+    pub(super) fn unread(&self) -> u32 {
+        let tail = self.completions.tail.load(Ordering::Acquire);
+        unread(self.cq_head(), tail, self.layout.cq_entries)
+    }
+
+    /// Writes `entry` behind the last, if there is room.
+    fn write(&self, state: &mut State, entry: Completion) -> bool {
+        if unread(self.cq_head(), state.tail, self.layout.cq_entries) == self.layout.cq_entries {
+            return false;
+        }
+        let Completion {
+            user_data,
+            res,
+            flags,
+        } = entry;
+        let cqe = Cqe {
+            user_data,
+            res,
+            flags,
+        };
+        let place = self.layout.cqe(state.tail);
+        self.rings.write(place, cqe);
+        if self.has(IORING_SETUP_CQE32) {
+            self.rings.write(place + 16, [0u64; 2]);
+        }
+        state.tail = state.tail.wrapping_add(1);
+        self.completions.tail.store(state.tail, Ordering::Release);
+        self.rings
+            .word(at::CQ_TAIL)
+            .store(state.tail, Ordering::Release);
+        true
+    }
+
+    /// Posts a result. Whoever does says so afterwards with
+    /// [`Ring::announce`], once for all that it posted.
+    pub(super) fn post(&self, entry: Completion) {
+        let mut state = self.completions.state.lock();
+        if state.overflow.is_empty() && self.write(&mut state, entry) {
+            return;
+        }
+        state.overflow.push_back(entry);
+        self.completions.is_overflown.store(true, Ordering::Release);
+        self.raise(IORING_SQ_CQ_OVERFLOW);
+    }
+
+    /// Posts one of several results of a request, unless the ring is full:
+    /// the request then ends with it.
+    pub(super) fn post_more(&self, entry: Completion) -> bool {
+        let mut state = self.completions.state.lock();
+        state.overflow.is_empty() && self.write(&mut state, entry)
+    }
+
+    /// Moves what found the ring full to where there is room by now.
+    pub(super) fn make_up(&self) {
+        if !self.completions.has_overflown() {
+            return;
+        }
+        let mut state = self.completions.state.lock();
+        while let Some(&entry) = state.overflow.front() {
+            if !self.write(&mut state, entry) {
+                return;
+            }
+            state.overflow.pop_front();
+        }
+        self.completions
+            .is_overflown
+            .store(false, Ordering::Release);
+        self.lower(IORING_SQ_CQ_OVERFLOW);
+    }
+
+    /// `EBUSY` while the program leaves more results untaken than the kernel
+    /// keeps for it.
+    pub(super) fn check_backlog(&self) -> Result<()> {
+        if !self.completions.has_overflown() {
+            return Ok(());
+        }
+        self.make_up();
+        let kept = self.completions.state.lock().overflow.len();
+        match kept < (4 * self.layout.cq_entries as usize).max(16384) {
+            true => Ok(()),
+            false => Err(Errno::EBUSY),
+        }
+    }
+
+    /// Tells whoever waits for results that some were posted, in a call that
+    /// submits or else `from_elsewhere`.
+    pub(super) fn announce(&self, from_elsewhere: bool) {
+        if self.has_listeners.load(Ordering::Acquire) {
+            self.end_counted_timeouts();
+            self.signal(from_elsewhere);
+        }
+        // Orders the tail before the look at who waits, against the one in
+        // `rest`.
+        fence(Ordering::SeqCst);
+        if self.completions.waiting.load(Ordering::Relaxed) > 0 {
+            let tail = self.completions.tail.load(Ordering::Relaxed);
+            self.rouse(|waiter| tail.wrapping_sub(waiter.until) as i32 >= 0);
+        }
+        if self.is_watched.load(Ordering::Relaxed) {
+            self.head.echo(READY | poll::BY_RING);
+        }
+    }
+
+    fn rouse(&self, which: impl Fn(&Waiter) -> bool) {
+        for waiter in self.completions.waiters.lock().iter() {
+            if which(waiter) {
+                waiter.task.set_woken();
+                sched::wake(&waiter.task);
+            }
+        }
+    }
+
+    /// `count` pieces of work are left for whoever waits, the last of them
+    /// for what came of `file`.
+    pub(super) fn call_for_work(&self, count: u32, is_urgent: bool, file: Option<usize>) {
+        if self.has_listeners.load(Ordering::Acquire) && !self.is_announced_by(file) {
+            self.signal(false);
+        }
+        fence(Ordering::SeqCst);
+        if self.completions.waiting.load(Ordering::Relaxed) > 0 {
+            let unread = self.unread();
+            self.rouse(|waiter| is_urgent || unread + count >= waiter.least);
+        }
+        if self.is_watched.load(Ordering::Relaxed) {
+            self.head.echo(READY | poll::BY_RING);
+        }
+    }
+
+    /// A timeout ran out: nobody waits for results beyond it.
+    pub(super) fn count_timeout(&self) {
+        self.completions.timeouts.fetch_add(1, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        if self.completions.waiting.load(Ordering::Relaxed) > 0 {
+            self.rouse(|_| true);
+        }
+    }
+
+    /// Waits until there are `least` results, doing what is left for the
+    /// calling thread. `ETIME` after `deadline`; an error only if there are
+    /// no results at all.
+    pub(super) fn wait(&self, least: u32, deadline: Option<Instant>) -> Result<()> {
+        let least = least.min(self.layout.cq_entries);
+        let timeouts = self.completions.timeouts.load(Ordering::Acquire);
+        loop {
+            self.do_work();
+            self.make_up();
+            let enough = || {
+                self.unread() >= least
+                    || self.completions.timeouts.load(Ordering::Acquire) != timeouts
+            };
+            if enough() {
+                return Ok(());
+            }
+            let ready = || (enough() || self.has_work_for(least)).then_some(());
+            let until = self.cq_head().wrapping_add(least);
+            match self.rest(until, least, deadline, ready) {
+                Ok(Some(())) => {}
+                _ if self.unread() > 0 => return Ok(()),
+                Ok(None) => return Err(Errno::ETIME),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Whether the work left is worth doing for a thread that waits for
+    /// `least` results.
+    fn has_work_for(&self, least: u32) -> bool {
+        let left = self.left.lock();
+        let count = left.work.len() as u32;
+        left.is_urgent || count > 0 && self.unread() + count >= least
+    }
+
+    /// Waits until there are more results than `posted`, or there is work to
+    /// do; `None` after `deadline`.
+    pub(super) fn wait_for_more(
+        &self,
+        posted: u32,
+        deadline: Option<Instant>,
+    ) -> Result<Option<()>> {
+        let ready = || (self.completions.posted() != posted || self.has_work_for(0)).then_some(());
+        self.rest(posted.wrapping_add(1), 0, deadline, ready)
+    }
+
+    /// Waits for `ready`, which is worth another look once the result before
+    /// index `until` has come or there is work for whoever wants `least`.
+    fn rest(
+        &self,
+        until: u32,
+        least: u32,
+        deadline: Option<Instant>,
+        ready: impl Fn() -> Option<()>,
+    ) -> Result<Option<()>> {
+        let task = sched::current();
+        let waiter = Waiter {
+            task: task.clone(),
+            until,
+            least,
+        };
+        {
+            let mut waiters = self.completions.waiters.lock();
+            waiters.push(waiter);
+            self.completions
+                .waiting
+                .store(waiters.len() as u32, Ordering::Relaxed);
+        }
+        fence(Ordering::SeqCst);
+        let result = work::through(|| poll::block(deadline, Some(Restart::Never), &ready));
+        let mut waiters = self.completions.waiters.lock();
+        waiters.retain(|waiter| !Arc::ptr_eq(&waiter.task, &task));
+        self.completions
+            .waiting
+            .store(waiters.len() as u32, Ordering::Relaxed);
+        result
+    }
+}

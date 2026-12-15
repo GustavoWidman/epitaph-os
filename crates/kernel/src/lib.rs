@@ -60,6 +60,7 @@ pub mod timerfd;
 mod trap;
 pub mod uaccess;
 pub mod unix;
+pub mod uring;
 pub mod vdso;
 pub mod virtio_pci;
 

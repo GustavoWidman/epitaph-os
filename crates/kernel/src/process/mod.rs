@@ -89,6 +89,7 @@ use crate::{
     sync::IrqSpinLock,
     terminal::job::Controlling,
     time::Instant,
+    uring,
 };
 
 /// A process or thread id, as the initial pid namespace has it. Thread ids
@@ -386,9 +387,9 @@ pub struct Process {
     /// `wait4` callers sleep here; children wake it when they stop,
     /// continue or end.
     child_events: WaitQueue,
-    /// The threads of a stopped process sleep here.
     /// The same for whoever waits without a thread.
     child_head: Head,
+    /// The threads of a stopped process sleep here.
     resumed: WaitQueue,
     /// `execve` waits here for the other threads to go.
     thread_exited: WaitQueue,
@@ -413,6 +414,8 @@ pub struct Process {
     /// The terminal that controls the process.
     pub controlling: IrqSpinLock<Controlling>,
     workers: Once<workers::Workers>,
+    /// The threads that take submissions out of its rings.
+    pub pollers: uring::Pollers,
 }
 
 /// What a process starts with.
@@ -489,10 +492,10 @@ impl Process {
             }),
             pending: IrqSpinLock::new(Pending::default()),
             child_events: WaitQueue::new(),
+            child_head: Head::new(),
             resumed: WaitQueue::new(),
             thread_exited: WaitQueue::new(),
             signal_head: Arc::new(Head::new()),
-            child_head: Head::new(),
             reaped: AtomicBool::new(false),
             ended: Head::new(),
             serial: AtomicU64::new(0),
@@ -503,6 +506,7 @@ impl Process {
             account: Account::new(rlimits[RLIMIT_CPU]),
             controlling: IrqSpinLock::new(Controlling::default()),
             workers: Once::new(),
+            pollers: uring::Pollers::new(),
         })
     }
 
@@ -609,10 +613,6 @@ impl Process {
         self.signal_handlers.lock().clone()
     }
 
-    pub fn signal_head(&self) -> &Arc<Head> {
-        &self.signal_head
-    }
-
     /// Announces that a child stopped, continued or ended.
     pub fn child_head(&self) -> &Head {
         &self.child_head
@@ -622,6 +622,10 @@ impl Process {
     fn tell_of_child(&self) {
         self.child_events.wake_all();
         self.child_head.notify(PollEvents::IN);
+    }
+
+    pub fn signal_head(&self) -> &Arc<Head> {
+        &self.signal_head
     }
 
     #[inline]
@@ -937,6 +941,10 @@ pub struct Thread {
     resting: AtomicBool,
     /// What others leave for the thread to do.
     work: work::Queue,
+    /// The rings it uses.
+    pub rings: uring::Attached,
+    /// It has begun to end, and needs the process's workers no more.
+    is_leaving: AtomicBool,
     /// How to restart the system call a signal interrupts.
     restart: IrqSpinLock<Option<Restart>>,
     /// Where `restart_syscall` resumes an interrupted sleep.
@@ -994,6 +1002,8 @@ impl Thread {
             exit_requested: AtomicBool::new(false),
             resting: AtomicBool::new(false),
             work: work::Queue::new(),
+            rings: uring::Attached::new(),
+            is_leaving: AtomicBool::new(false),
             restart: IrqSpinLock::new(None),
             restart_deadline: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),

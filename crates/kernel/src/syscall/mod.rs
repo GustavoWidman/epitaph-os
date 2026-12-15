@@ -51,6 +51,7 @@ use crate::{
     log,
     process::{current, seccomp::Mode, Restart},
     profile::{self, Work},
+    uring,
 };
 
 pub(crate) type Result<T = u64> = core::result::Result<T, Errno>;
@@ -310,6 +311,11 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
             event::epoll_pwait(personality, fd(a0), a1, a2 as i32, a3 as i32, a4, a5)
         }
         Sysno::epoll_pwait2 => event::epoll_pwait2(personality, fd(a0), a1, a2 as i32, a3, a4, a5),
+        Sysno::io_uring_setup => uring::io_uring_setup(a0 as u32, a1),
+        Sysno::io_uring_enter => {
+            uring::io_uring_enter(fd(a0), a1 as u32, a2 as u32, a3 as u32, a4, a5)
+        }
+        Sysno::io_uring_register => uring::io_uring_register(fd(a0), a1 as u32, a2, a3 as u32),
         Sysno::io_setup => aio::io_setup(a0 as u32, a1),
         Sysno::io_destroy => aio::io_destroy(a0),
         Sysno::io_submit => aio::io_submit(a0, a1 as i64, a2),
@@ -429,6 +435,6 @@ fn with_caller<R>(f: impl FnOnce(&Caller) -> R) -> R {
     })
 }
 
-fn read_path(address: u64) -> Result<alloc::vec::Vec<u8>> {
+pub(crate) fn read_path(address: u64) -> Result<alloc::vec::Vec<u8>> {
     crate::uaccess::read_c_string(address, vfs::PATH_MAX)
 }
