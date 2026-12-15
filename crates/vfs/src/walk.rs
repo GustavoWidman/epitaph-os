@@ -199,11 +199,15 @@ impl<'a> Walk<'a> {
                     None => return at,
                 }
             }
-            let parent = at.dentry.parent().expect("a non-root dentry has a parent");
-            return self.vfs.cover(Path {
-                mount: at.mount,
-                dentry: parent,
-            });
+            return match at.dentry.parent() {
+                Some(dentry) => self.vfs.cover(Path {
+                    mount: at.mount,
+                    dentry,
+                }),
+                // Moved out of the part a bind mount shows, up to the root
+                // of the filesystem.
+                None => at,
+            };
         }
     }
 }

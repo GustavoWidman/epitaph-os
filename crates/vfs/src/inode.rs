@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use abi::{Seals, Timespec};
 
-use crate::{Access, Errno, Page, Path, Result};
+use crate::{Access, Errno, Page, Path, PollHead, Result};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -219,6 +219,13 @@ pub trait Inode: Any + Send + Sync {
     /// whatever `readlink` says. `None` for a link that is a name.
     fn target(&self) -> Result<Option<Path>> {
         Ok(None)
+    }
+
+    /// For a file whose readers wait to hear that its text changed: how
+    /// often it has, and where a change is announced. `poll` tells an open
+    /// file of one once.
+    fn changes(&self) -> Option<(u64, Arc<dyn PollHead>)> {
+        None
     }
 
     /// Whether running the file may give privileges: it is set-user-ID or
