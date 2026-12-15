@@ -20,7 +20,7 @@ use crate::dentry::Dentry;
 use crate::inotify;
 use crate::mount_ns::MountNs;
 use crate::propagation::{Copied, Sharing};
-use crate::{FileSystem, Path};
+use crate::{FileSystem, Path, Result};
 
 /// What a mount does not let its files do and when it counts reads, with
 /// the values `statfs` shows. They hold for the one mount: another of the
@@ -86,11 +86,28 @@ pub(crate) struct Mounted {
     /// The user namespace it was mounted from, which says whose its files
     /// may be.
     pub(crate) owner: UserNs,
+    /// Whether nothing changes through any mount of it.
+    read_only: AtomicBool,
 }
 
 impl Mounted {
-    pub(crate) fn new(fs: Arc<dyn FileSystem>, owner: UserNs) -> Arc<Mounted> {
-        Arc::new(Mounted { fs, owner })
+    pub(crate) fn new(fs: Arc<dyn FileSystem>, owner: UserNs, read_only: bool) -> Arc<Mounted> {
+        Arc::new(Mounted {
+            fs,
+            owner,
+            read_only: AtomicBool::new(read_only),
+        })
+    }
+
+    pub(crate) fn read_only(&self) -> bool {
+        self.read_only.load(Ordering::Relaxed) || self.fs.read_only()
+    }
+
+    /// Takes changes again, or stops taking them.
+    pub(crate) fn remount(&self, read_only: bool) -> Result<()> {
+        self.fs.remount(read_only)?;
+        self.read_only.store(read_only, Ordering::Relaxed);
+        Ok(())
     }
 }
 

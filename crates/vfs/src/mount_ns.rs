@@ -110,6 +110,8 @@ pub struct NewMount {
     pub flags: MountFlags,
     /// The user namespace it is mounted from.
     pub owner: UserNs,
+    /// Whether the filesystem takes no changes, through any mount.
+    pub read_only: bool,
 }
 
 impl From<MountFlags> for NewMount {
@@ -117,6 +119,7 @@ impl From<MountFlags> for NewMount {
         NewMount {
             flags,
             owner: UserNs::INITIAL,
+            read_only: false,
         }
     }
 }
@@ -674,7 +677,12 @@ impl Drop for MountNs {
 
 fn new_mount(fs: Arc<dyn FileSystem>, with: NewMount) -> Arc<Mount> {
     let root = Dentry::root(fs.root());
-    Mount::new(Mounted::new(fs, with.owner), root, with.flags, false)
+    Mount::new(
+        Mounted::new(fs, with.owner, with.read_only),
+        root,
+        with.flags,
+        false,
+    )
 }
 
 /// `mount` alone, or with all that sit on it.

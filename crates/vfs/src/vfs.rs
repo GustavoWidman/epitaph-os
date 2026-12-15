@@ -72,7 +72,7 @@ impl Vfs {
     pub fn detached(&self, fs: Arc<dyn FileSystem>) -> Path {
         let root = Dentry::root(fs.root());
         let flags = MountFlags::NOSUID | MountFlags::NODEV;
-        Mount::new(Mounted::new(fs, UserNs::INITIAL), root, flags, true).root_path()
+        Mount::new(Mounted::new(fs, UserNs::INITIAL, false), root, flags, true).root_path()
     }
 
     /// A root of every mount of every namespace.

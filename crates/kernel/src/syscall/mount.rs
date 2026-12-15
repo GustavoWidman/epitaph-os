@@ -146,7 +146,7 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
         };
         let read_only = flags & MS_RDONLY != 0;
         let new = filesystem(&fstype, &source, &options, read_only)?;
-        let with = may_show(&mounts, &*new, mount_flags(flags))?;
+        let with = may_show(&mounts, &*new, mount_flags(flags), read_only)?;
         mounts.mount(&at, new, with)?;
     }
     procfs::mounts_changed();
@@ -172,7 +172,7 @@ fn remount(mounts: &MountNs, at: &Path, flags: u64, options: &[u8]) -> Result<()
 fn reconfigure(at: &Path, options: &[u8], read_only: bool) -> Result<()> {
     process::cred().require_in(at.filesystem_owner(), Capability::SysAdmin)?;
     at.filesystem().reconfigure(options)?;
-    at.filesystem().remount(read_only)
+    at.remount_filesystem(read_only)
 }
 
 /// The one way of taking part that `kind`, a set of `MS_*` flags, names.
@@ -237,14 +237,23 @@ fn filesystem(
 /// What `new` is mounted with in `mounts`. A namespace that is not the
 /// host's takes a procfs or sysfs only if it sees a whole one already:
 /// `EPERM` otherwise, as a fresh one would show what is covered in that.
-fn may_show(mounts: &MountNs, new: &dyn FileSystem, flags: MountFlags) -> Result<NewMount> {
+fn may_show(
+    mounts: &MountNs,
+    new: &dyn FileSystem,
+    flags: MountFlags,
+    read_only: bool,
+) -> Result<NewMount> {
     let name = new.name();
     let tells = matches!(name, "proc" | "sysfs") && !mounts.owner().is_initial();
     if tells && !mounts.shows_all_of(name, flags) {
         return Err(Errno::EPERM);
     }
     let owner = process::cred().user_ns.clone();
-    Ok(NewMount { flags, owner })
+    Ok(NewMount {
+        flags,
+        owner,
+        read_only,
+    })
 }
 
 /// `pivot_root`: the mount at `new` becomes the root of every process that
@@ -425,7 +434,7 @@ pub fn fspick(dirfd: i32, path: u64, flags: u32) -> Result {
     }
     let state = SetupState {
         kind: found.filesystem_name().as_bytes().to_vec(),
-        read_only: found.filesystem().read_only(),
+        read_only: found.filesystem_read_only(),
         picked: Some(found),
         ..SetupState::default()
     };
@@ -588,11 +597,16 @@ pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
     let flag = attributes(attrs)? | atime(attrs)?;
     let file = current().thread().files().get(fd)?;
     let setup = setup_of(&file)?;
-    let made = match setup.0.lock().phase.clone() {
-        Phase::Made(made) => made,
-        _ => return Err(Errno::EINVAL),
+    let (phase, read_only) = {
+        let state = setup.0.lock();
+        (state.phase.clone(), state.read_only)
     };
-    let with = may_show(&mounts, &*made, flag)?;
+    let made = match phase {
+        Phase::Made(made) => made,
+        Phase::Open => return Err(Errno::EINVAL),
+        Phase::Over => return Err(Errno::EBUSY),
+    };
+    let with = may_show(&mounts, &*made, flag, read_only)?;
     setup.0.lock().phase = Phase::Over;
     let (root, tree) = mounts.mount_apart(made, with);
     install(root, Some(tree), flags & 1 != 0)
