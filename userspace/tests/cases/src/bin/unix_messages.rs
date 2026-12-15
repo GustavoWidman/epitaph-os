@@ -15,6 +15,7 @@ use cases::raw::{call, Sys, EINVAL};
 
 const AF_UNIX: i32 = 1;
 const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
 const SOCK_SEQPACKET: i32 = 5;
 const MSG_PEEK: i32 = 2;
 const MSG_TRUNC: i32 = 0x20;
@@ -56,6 +57,7 @@ fn recv_bytes(fd: i32, buf: &mut [u8], flags: i32) -> isize {
 fn main() {
     datagrams();
     seqpacket();
+    empty();
     named_datagrams();
     pair_readiness();
     measured();
@@ -197,6 +199,20 @@ fn seqpacket() {
             "a closed seqpacket peer read {n} bytes, not end of file"
         ));
     }
+}
+
+/// A `write` of nothing is a message to a socket that keeps messages apart.
+fn empty() {
+    let nothing = |fd: i32| call(Sys::write, [fd as u64, 0, 0]);
+    let mut room = [0u8; 4];
+    let (a, b) = pair(SOCK_DGRAM);
+    expect(nothing(a), Ok(0), "a write of nothing to a datagram socket");
+    let got = recv_bytes(b, &mut room, MSG_DONTWAIT);
+    expect(must(got, "recv of nothing"), 0, "its length");
+    let (a, b) = pair(SOCK_STREAM);
+    expect(nothing(a), Ok(0), "a write of nothing to a stream");
+    let got = recv_bytes(b, &mut room, MSG_DONTWAIT);
+    must_fail(got, EAGAIN, "a receive from a stream with nothing in it");
 }
 
 fn named_datagrams() {
