@@ -71,6 +71,19 @@ impl Pids {
     }
 }
 
+/// A fork that puts its child in a group.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Start {
+    id: Id,
+    kills: u64,
+}
+
+impl Start {
+    pub fn group(&self) -> Id {
+        self.id
+    }
+}
+
 struct Group<T> {
     handle: T,
     /// `None` only for the root.
@@ -89,6 +102,8 @@ struct Group<T> {
     members: Members,
     /// Forks that made sure they may put their child here.
     starting: u32,
+    /// How often `cgroup.kill` ended everything here.
+    kills: u64,
     populated_children: u32,
     /// What `cgroup.freeze` says.
     freeze: bool,
@@ -142,6 +157,7 @@ impl<T: Clone> Tree<T> {
             max_descendants: i32::MAX,
             members: Members::default(),
             starting: 0,
+            kills: 0,
             populated_children: 0,
             freeze: false,
             freezing,
@@ -502,13 +518,21 @@ impl<T: Clone> Tree<T> {
 
     /// Keeps group `id` from being removed while a fork that puts its child
     /// there goes on, until [`Tree::started`]. `ENODEV` if it is gone.
-    pub fn start(&mut self, id: Id) -> Result<()> {
-        self.live(id)?;
+    pub fn start(&mut self, id: Id) -> Result<Start> {
+        let kills = self.live(id)?.kills;
         self.group_mut(id).starting += 1;
-        Ok(())
+        Ok(Start { id, kills })
     }
 
-    pub fn started(&mut self, id: Id) {
-        self.group_mut(id).starting -= 1;
+    /// Whether a `cgroup.kill` came since, which must reach the child too.
+    pub fn started(&mut self, start: Start) -> bool {
+        let group = self.group_mut(start.id);
+        group.starting -= 1;
+        group.kills != start.kills
+    }
+
+    /// How many groups there are, the root among them.
+    pub fn count(&self) -> usize {
+        self.groups.len()
     }
 }
