@@ -479,9 +479,9 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
-    /// Whether walks keep the dentries of its directories alive between
-    /// them, which pays for a filesystem whose inodes outlive their
-    /// dentries anyway, as a disk filesystem's cached inodes do.
+    /// Whether the dentries that walks look up stay alive between walks,
+    /// which pays for a filesystem whose inodes outlive their dentries
+    /// anyway, as a disk filesystem's cached inodes do.
     fn keeps_dentries(&self) -> bool {
         false
     }

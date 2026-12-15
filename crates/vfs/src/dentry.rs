@@ -7,11 +7,11 @@
 //! from it when dropped. Lookups always ask the inode, so a stale cache entry
 //! is never returned.
 //!
-//! The directories walked through last, on filesystems that ask for it,
-//! stay alive in a ring of [`KEPT`] dentries, so walking the same
-//! directories again finds their dentries instead of making them anew. A dentry leaves the ring when it
-//! is detached, when `drop_caches` or an unmount empties the ring, or when
-//! newer ones push it out.
+//! The dentries looked up last, on filesystems that ask for it, stay alive
+//! in a ring of [`KEPT`], so walking the same names again finds them instead
+//! of making them anew. A dentry leaves the ring when it is detached, when
+//! `drop_caches` or an unmount empties the ring, or when newer ones push it
+//! out.
 //!
 //! Lock order: a directory's `children` lock is never held while a dentry is
 //! dropped, because the drop takes its parent's `children` lock, and
@@ -43,52 +43,71 @@ pub(crate) struct Dentry {
     kept_at: AtomicU64,
 }
 
-/// How many directory dentries the ring keeps.
+/// How many dentries the ring keeps.
 const KEPT: usize = 512;
 
-/// The directory dentries walked through last, in the slot of the count
-/// that took them, modulo [`KEPT`].
+/// The dentries looked up last, each in the slot of the count that took it,
+/// modulo [`KEPT`].
 static RING: Mutex<[Option<Arc<Dentry>>; KEPT]> = Mutex::new([const { None }; KEPT]);
 /// How many dentries the ring took so far.
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 
-/// Keeps `dentry`, a directory walked through, in the ring, unless it
-/// went in recently enough to be there still.
+/// Keeps `dentry`, just looked up, in the ring, unless it went in recently
+/// enough to be there still.
 pub(crate) fn keep(dentry: &Arc<Dentry>) {
     let at = dentry.kept_at.load(Ordering::Relaxed);
-    if at != 0 && TAKEN.load(Ordering::Relaxed) - at < KEPT as u64 / 2 {
+    if at != 0 && TAKEN.load(Ordering::Relaxed).saturating_sub(at) < KEPT as u64 / 2 {
+        return;
+    }
+    // Another task may have removed the file since the lookup found it: the
+    // ring would keep its blocks from being freed.
+    if dentry.inode.metadata().nlink == 0 {
         return;
     }
     let out = {
         let mut ring = RING.lock();
+        if dentry.is_unlinked() {
+            return;
+        }
+        let before = leave(&mut ring, dentry);
         let count = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
         dentry.kept_at.store(count, Ordering::Relaxed);
-        ring[count as usize % KEPT].replace(dentry.clone())
+        let pushed = ring[count as usize % KEPT].replace(dentry.clone());
+        if let Some(pushed) = &pushed {
+            pushed.kept_at.store(0, Ordering::Relaxed);
+        }
+        (before, pushed)
     };
     drop(out);
 }
 
 /// Lets go of every dentry the ring keeps.
 pub(crate) fn forget_kept() {
-    let out: Vec<Arc<Dentry>> = RING.lock().iter_mut().filter_map(Option::take).collect();
-    for dentry in &out {
-        dentry.kept_at.store(0, Ordering::Relaxed);
-    }
+    let out: Vec<Arc<Dentry>> = {
+        let mut ring = RING.lock();
+        let out: Vec<Arc<Dentry>> = ring.iter_mut().filter_map(Option::take).collect();
+        for dentry in &out {
+            dentry.kept_at.store(0, Ordering::Relaxed);
+        }
+        out
+    };
     drop(out);
 }
 
-/// Takes `dentry` out of the ring.
+/// Takes `dentry`, marked unlinked, out of the ring. The ring's lock makes
+/// a [`keep`] that comes later see the mark.
 fn unkeep(dentry: &Arc<Dentry>) {
-    if dentry.kept_at.swap(0, Ordering::Relaxed) == 0 {
-        return;
-    }
-    let out: Vec<Arc<Dentry>> = RING
-        .lock()
-        .iter_mut()
-        .filter(|slot| slot.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, dentry)))
-        .filter_map(Option::take)
-        .collect();
+    let out = leave(&mut RING.lock(), dentry);
     drop(out);
+}
+
+/// Takes `dentry` out of the slot it is in, for the caller to drop once it
+/// let go of the ring.
+fn leave(ring: &mut [Option<Arc<Dentry>>; KEPT], dentry: &Arc<Dentry>) -> Option<Arc<Dentry>> {
+    match dentry.kept_at.swap(0, Ordering::Relaxed) {
+        0 => None,
+        at => ring[at as usize % KEPT].take(),
+    }
 }
 
 struct Link {
