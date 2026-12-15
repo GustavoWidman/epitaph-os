@@ -225,7 +225,7 @@ bitflags!(MapFlags);
 
 constants! {
     /// What `madvise` advises.
-    pub struct Advice(u32);
+    pub struct Madvise(u32);
     MADV_NORMAL = 0;
     MADV_RANDOM = 1;
     MADV_SEQUENTIAL = 2;
@@ -243,6 +243,13 @@ constants! {
     MADV_DODUMP = 17;
     MADV_WIPEONFORK = 18;
     MADV_KEEPONFORK = 19;
+    MADV_COLD = 20;
+    MADV_PAGEOUT = 21;
+    MADV_POPULATE_READ = 22;
+    MADV_POPULATE_WRITE = 23;
+    MADV_DONTNEED_LOCKED = 24;
+    MADV_GUARD_INSTALL = 102;
+    MADV_GUARD_REMOVE = 103;
 }
 
 constants! {

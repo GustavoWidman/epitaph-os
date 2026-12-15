@@ -21,10 +21,10 @@ mod types;
 pub mod x86_64;
 
 pub use self::consts::{
-    socket, Advice, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
+    socket, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
     EventFlags, FallocFlags, FcntlCmd, FlockOp, Flow, FlushQueue, InputFlags, Ioctl, LocalFlags,
-    LockType, MapFlags, MemfdFlags, OpenFlags, OutputFlags, PacketStatus, ProtFlags, Seals,
-    SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
+    LockType, Madvise, MapFlags, MemfdFlags, OpenFlags, OutputFlags, PacketStatus, ProtFlags,
+    Seals, SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
 pub use self::generated::{Errno, Sysno};
 pub use self::personality::{Personality, EM_AARCH64, EM_X86_64};

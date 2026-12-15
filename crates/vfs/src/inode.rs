@@ -421,6 +421,10 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EOPNOTSUPP)
     }
 
+    /// Starts to read the pages of `range` that are not in memory, without
+    /// waiting for them.
+    fn will_need(&self, _range: Range<u64>) {}
+
     fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
         Err(Errno::ENOTDIR)
     }

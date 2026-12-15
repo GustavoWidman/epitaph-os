@@ -1557,13 +1557,18 @@ impl Node {
     /// Unmaps up to `want` clean pages that are charged to `account` or
     /// below it wherever they are mapped, and returns how many.
     fn unmap_of(&self, account: &Account, want: usize) -> usize {
-        let keep = |index| self.unsaved.lock().contains(index);
-        // Holding them, no other page comes to be at their addresses.
-        let pages = self.pages.mapped_of(account, want, &keep);
-        let Some(me) = self.me.upgrade().filter(|_| !pages.is_empty()) else {
+        let Some(me) = self.me.upgrade() else {
             return 0;
         };
         let inode: Arc<dyn Inode> = me;
+        let mut locked = PageSet::new();
+        process::for_each_mm(|mm| mm.with(|space| space.locked_of(&inode, &mut locked)));
+        let keep = |index| locked.contains(index) || self.unsaved.lock().contains(index);
+        // Holding them, no other page comes to be at their addresses.
+        let pages = self.pages.mapped_of(account, want, &keep);
+        if pages.is_empty() {
+            return 0;
+        }
         process::for_each_mm(|mm| mm.with(|space| space.unmap_file(&inode, &pages)));
         pages.len()
     }
@@ -2587,6 +2592,11 @@ impl Inode for Node {
         }
         self.shared.after_change();
         Ok(())
+    }
+
+    fn will_need(&self, range: Range<u64>) {
+        // A page that cannot be read fails its reader later.
+        let _ = self.load(range);
     }
 
     fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {

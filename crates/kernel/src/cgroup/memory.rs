@@ -270,9 +270,37 @@ fn with_paying<R>(f: impl FnOnce(&Thread) -> R) -> Option<R> {
     })
 }
 
-/// Charges the new page at `frame` to the group of the calling process.
+/// What the kernel notes of a page: its kind plus one, and above that the
+/// number of the account it is charged to, or 0.
+const fn note(number: u32, kind: Kind) -> u32 {
+    number << 2 | (kind as u32 + 1)
+}
+
+/// Whether a page with this note is charged to an account.
+#[inline]
+pub const fn is_charge(note: u32) -> bool {
+    note >> 2 != 0
+}
+
+/// What the page at `frame` holds; `None` for memory of the kernel's own.
+pub fn kind_of(frame: PhysAddr) -> Option<Kind> {
+    kind_in(frame::page_info(frame).note())
+}
+
+const fn kind_in(note: u32) -> Option<Kind> {
+    match note & 3 {
+        0 => None,
+        1 => Some(Kind::Private),
+        2 => Some(Kind::File),
+        _ => Some(Kind::Shared),
+    }
+}
+
+/// Notes what the new page at `frame` holds, and charges it to the group of
+/// the calling process.
 #[inline]
 pub fn charge(frame: PhysAddr, kind: Kind) {
+    frame::page_info(frame).set_note(note(0, kind));
     with_paying(|thread| charge_to(thread, frame, kind));
 }
 
@@ -297,17 +325,13 @@ pub(crate) fn charge_to(thread: &Thread, frame: PhysAddr, kind: Kind) {
         }
     }
     held(number).add(cpu.id, kind);
-    frame::page_info(frame).set_charge(number << 2 | kind as u32);
+    frame::page_info(frame).set_note(note(number, kind));
 }
 
 /// Takes back what [`charge`] noted of a page, which is free.
-pub fn uncharge(charge: u32) {
-    let number = charge >> 2;
-    let kind = match charge & 3 {
-        0 => Kind::Private,
-        1 => Kind::File,
-        _ => Kind::Shared,
-    };
+pub fn uncharge(note: u32) {
+    let number = note >> 2;
+    let kind = kind_in(note).expect("a charged page is of some kind");
     let cpu = percpu::this();
     held(number).remove(cpu.id, kind);
     give_back(cpu.stock.put_back(number));
@@ -325,7 +349,7 @@ impl Payers {
     /// Charges the new page at `frame` as one of the file.
     pub fn charge(&self, frame: PhysAddr) {
         charge(frame, Kind::File);
-        let number = frame::page_info(frame).charge() >> 2;
+        let number = frame::page_info(frame).note() >> 2;
         let known = self.0.load(Ordering::Relaxed);
         if number == 0 || known == number || known == MANY {
             return;
@@ -359,7 +383,7 @@ fn give_back(spilled: Option<(u32, u32)>) {
 /// Whether the page at `frame` is charged to `account` or below it. The
 /// caller keeps the page from becoming free.
 pub fn is_charged_to(frame: PhysAddr, account: &Account) -> bool {
-    match frame::page_info(frame).charge() >> 2 {
+    match frame::page_info(frame).note() >> 2 {
         0 => false,
         number => held(number).is_within(account),
     }

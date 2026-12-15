@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use cgroup::memory::Kind;
 
 use super::{
-    object::{copy_frame, shared_ref, zero_page},
+    object::{copy_frame, is_guard, shared_ref, zero_page},
     page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Protection, Sharing, Vma,
 };
 use crate::{
@@ -83,6 +83,9 @@ impl AddressSpace {
         let table = self.root.table();
 
         if let Some((frame, flags)) = paging::query(table, page) {
+            if is_guard(frame) {
+                return Err(Fault::Unmapped);
+            }
             if !write || flags.contains(PageFlags::WRITE) {
                 if write {
                     tlb::flush_grant(&self.root, page);

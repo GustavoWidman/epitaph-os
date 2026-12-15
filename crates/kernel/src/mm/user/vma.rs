@@ -1,0 +1,173 @@
+//! One mapping of an address space: its range, what backs it, who may do
+//! what with it, and what the program asked of it.
+
+use alloc::sync::Arc;
+use core::{ops::BitOr, ptr};
+
+use abi::ProtFlags;
+
+use super::{Access, MemoryObject};
+use crate::mm::{VirtAddr, PAGE_SIZE};
+
+/// Who may do what with a mapping, with the `PROT_*` bit values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Protection(u8);
+
+impl Protection {
+    pub const NONE: Self = Self(0);
+    pub const READ: Self = Self(1);
+    pub const WRITE: Self = Self(2);
+    pub const EXEC: Self = Self(4);
+
+    pub const fn from_prot(prot: ProtFlags) -> Self {
+        Self((prot.0 & 7) as u8)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub(super) fn allows(self, access: Access) -> bool {
+        match access {
+            Access::Read => self != Self::NONE,
+            Access::Write => self.contains(Self::WRITE),
+            Access::Execute => self.contains(Self::EXEC),
+        }
+    }
+}
+
+/// Whether writes reach other mappings of the same pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// Writes go to a private copy of the page.
+    Private,
+    Shared,
+}
+
+#[derive(Clone)]
+pub enum Backing {
+    /// Zero-filled pages that belong to this mapping.
+    Anonymous,
+    /// Page `first_page + n` of `object` backs page `n` of the mapping.
+    Object {
+        object: Arc<dyn MemoryObject>,
+        first_page: u64,
+    },
+}
+
+/// What `/proc/<pid>/maps` shows in the last column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmaName {
+    Anonymous,
+    Heap,
+    Stack,
+    /// The code the kernel maps into every process, `[vdso]`.
+    Vdso,
+    /// The data page the vDSO reads, `[vvar]`.
+    Vvar,
+    Path(Arc<[u8]>),
+}
+
+/// What a program asked of a mapping with `madvise`, `mlock` and `mseal`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traits(u16);
+
+impl Traits {
+    pub const NONE: Self = Self(0);
+    /// A child of `fork` does not get the mapping.
+    pub const DONT_FORK: Self = Self(1);
+    /// A child of `fork` gets the mapping without its pages.
+    pub const WIPE_ON_FORK: Self = Self(1 << 1);
+    pub const DONT_DUMP: Self = Self(1 << 2);
+    /// Its pages stay in memory, and come there at once.
+    pub const LOCKED: Self = Self(1 << 3);
+    /// With `LOCKED`: a page comes with its first use, and stays.
+    pub const ON_FAULT: Self = Self(1 << 4);
+    /// Everything `mlock` sets.
+    pub const LOCK: Self = Self(Self::LOCKED.0 | Self::ON_FAULT.0);
+    pub const RANDOM: Self = Self(1 << 5);
+    pub const SEQUENTIAL: Self = Self(1 << 6);
+    pub const HUGE: Self = Self(1 << 7);
+    pub const NO_HUGE: Self = Self(1 << 8);
+    pub const MERGEABLE: Self = Self(1 << 9);
+    /// `MAP_DROPPABLE`: the kernel may take its pages at any time, which it
+    /// never does. It cannot be locked, and a child always finds it empty.
+    pub const DROPPABLE: Self = Self(1 << 11);
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// With `add`, and without `remove`.
+    #[must_use]
+    pub const fn changed(self, add: Self, remove: Self) -> Self {
+        Self(self.0 & !remove.0 | add.0)
+    }
+}
+
+impl BitOr for Traits {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// One mapping: page-aligned `start..end` with uniform attributes.
+#[derive(Clone)]
+pub struct Vma {
+    pub start: VirtAddr,
+    pub end: VirtAddr,
+    pub protection: Protection,
+    pub sharing: Sharing,
+    pub backing: Backing,
+    pub traits: Traits,
+    pub name: VmaName,
+}
+
+impl Vma {
+    pub fn pages(&self) -> u64 {
+        (self.end.as_u64() - self.start.as_u64()) / PAGE_SIZE as u64
+    }
+
+    /// Whether nobody but this address space has its pages, and no file
+    /// does.
+    pub fn is_anonymous(&self) -> bool {
+        matches!(self.backing, Backing::Anonymous)
+    }
+
+    /// Whether stores through a shared mapping may reach what backs it.
+    pub fn writable(&self) -> bool {
+        match &self.backing {
+            Backing::Anonymous => true,
+            Backing::Object { object, .. } => object.writable(),
+        }
+    }
+
+    /// Whether `next`, which starts where this one ends, goes on with it:
+    /// the two are the same as one mapping over both ranges.
+    pub(super) fn goes_on_in(&self, next: &Vma) -> bool {
+        self.protection == next.protection
+            && self.traits == next.traits
+            && self.sharing == next.sharing
+            && match (&self.backing, &next.backing) {
+                (Backing::Anonymous, Backing::Anonymous) => true,
+                (
+                    Backing::Object { object, first_page },
+                    Backing::Object {
+                        object: next_object,
+                        first_page: next_page,
+                    },
+                ) => {
+                    first_page + self.pages() == *next_page
+                        && ptr::addr_eq(Arc::as_ptr(object), Arc::as_ptr(next_object))
+                }
+                _ => false,
+            }
+            && self.name == next.name
+    }
+}

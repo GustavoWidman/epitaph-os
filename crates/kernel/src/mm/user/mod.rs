@@ -2,24 +2,28 @@
 //! address may hold. Pages appear on first touch, through `handle_fault`.
 
 mod access;
+mod advice;
 mod fault;
 mod file;
 mod object;
+mod vma;
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
-    ops::Range,
+    ops::{Bound, Range},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use abi::{Errno, ProtFlags};
+use abi::Errno;
 use vfs::MountFlags;
 
-use self::object::shared_ref;
+use self::object::{is_guard, shared_ref};
 pub use self::{
+    advice::Advice,
     fault::{Access, Fault},
     file::FileObject,
     object::{KernelPages, MemoryObject, SharedAnonymous},
+    vma::{Backing, Protection, Sharing, Traits, Vma, VmaName},
 };
 use super::{
     frame,
@@ -41,93 +45,7 @@ pub const MMAP_BASE: u64 = STACK_TOP - (256 << 20);
 pub static MAP_COUNT: AtomicUsize = AtomicUsize::new(65530);
 
 pub(super) fn init() {
-    object::init_zero_page();
-}
-
-/// Who may do what with a mapping, with the `PROT_*` bit values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Protection(u8);
-
-impl Protection {
-    pub const NONE: Self = Self(0);
-    pub const READ: Self = Self(1);
-    pub const WRITE: Self = Self(2);
-    pub const EXEC: Self = Self(4);
-
-    pub const fn from_prot(prot: ProtFlags) -> Self {
-        Self((prot.0 & 7) as u8)
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
-    }
-
-    fn allows(self, access: Access) -> bool {
-        match access {
-            Access::Read => self != Self::NONE,
-            Access::Write => self.contains(Self::WRITE),
-            Access::Execute => self.contains(Self::EXEC),
-        }
-    }
-}
-
-/// Whether writes reach other mappings of the same pages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sharing {
-    /// Writes go to a private copy of the page.
-    Private,
-    Shared,
-}
-
-/// What a child gets of a mapping when the process forks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AtFork {
-    /// The same bytes.
-    Keep,
-    /// Zeros, as `MADV_WIPEONFORK` asks for.
-    Wipe,
-    /// Zeros, whatever is asked later: a `MAP_DROPPABLE` mapping.
-    AlwaysWipe,
-}
-
-#[derive(Clone)]
-pub enum Backing {
-    /// Zero-filled pages that belong to this mapping.
-    Anonymous,
-    /// Page `first_page + n` of `object` backs page `n` of the mapping.
-    Object {
-        object: Arc<dyn MemoryObject>,
-        first_page: u64,
-    },
-}
-
-/// What `/proc/<pid>/maps` shows in the last column.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum VmaName {
-    Anonymous,
-    Heap,
-    Stack,
-    /// The code the kernel maps into every process, `[vdso]`.
-    Vdso,
-    /// The data page the vDSO reads, `[vvar]`.
-    Vvar,
-    Path(Arc<[u8]>),
-}
-
-/// One mapping: page-aligned `start..end` with uniform attributes.
-#[derive(Clone)]
-pub struct Vma {
-    pub start: VirtAddr,
-    pub end: VirtAddr,
-    pub protection: Protection,
-    pub sharing: Sharing,
-    pub backing: Backing,
-    pub name: VmaName,
-    pub at_fork: AtFork,
+    object::init_special_pages();
 }
 
 /// Where `map` puts a new mapping.
@@ -147,6 +65,8 @@ pub struct AddressSpace {
     root: Arc<Root>,
     /// Keyed by start address; the ranges never overlap.
     vmas: BTreeMap<u64, Vma>,
+    /// What mappings start out with, which `mlockall` sets.
+    future: Traits,
     brk_start: u64,
     brk: u64,
     /// Where the vDSO's image starts, `AT_SYSINFO_EHDR`.
@@ -195,6 +115,7 @@ impl AddressSpace {
         Ok(Self {
             root: Arc::new(Root::new(paging::new_user_root().ok_or(Errno::ENOMEM)?)),
             vmas: BTreeMap::new(),
+            future: Traits::NONE,
             brk_start: 0,
             brk: 0,
             vdso: None,
@@ -343,10 +264,11 @@ impl AddressSpace {
                 protection,
                 sharing,
                 backing,
+                traits: self.future,
                 name,
-                at_fork: AtFork::Keep,
             },
         );
+        self.join(start, start + len);
         Ok(VirtAddr::new(start))
     }
 
@@ -397,6 +319,9 @@ impl AddressSpace {
             vma.protection = protection;
             let shared = vma.sharing == Sharing::Shared;
             paging::leaves(root, vma.start, vma.end, |mut leaf| {
+                if is_guard(leaf.frame()) {
+                    return;
+                }
                 // A private page keeps its write right only if it already has
                 // it: a read-only private page may be shared copy-on-write.
                 let writable = protection.contains(Protection::WRITE)
@@ -408,43 +333,9 @@ impl AddressSpace {
                 }
             });
         }
+        drop(batch);
+        self.join(start, end);
         Ok(())
-    }
-
-    /// Says what a child gets of the mappings in `start..start + len`.
-    /// `EINVAL` if one of them cannot have it, and `ENOMEM`, after doing the
-    /// rest, if they leave a hole.
-    pub fn set_at_fork(
-        &mut self,
-        start: VirtAddr,
-        len: usize,
-        at_fork: AtFork,
-    ) -> Result<(), Errno> {
-        let len = page_ceil(len as u64).ok_or(Errno::EINVAL)?;
-        if !start.is_page_aligned() {
-            return Err(Errno::EINVAL);
-        }
-        let start = start.as_u64();
-        let end = start.checked_add(len).ok_or(Errno::EINVAL)?;
-        if start == end {
-            return Ok(());
-        }
-        let whole = self.covers(start, end);
-        self.split_at(start);
-        self.split_at(end);
-        for (_, vma) in self.vmas.range_mut(start..end) {
-            let anonymous = matches!(vma.backing, Backing::Anonymous);
-            match at_fork {
-                AtFork::Keep if vma.at_fork == AtFork::AlwaysWipe => return Err(Errno::EINVAL),
-                AtFork::Wipe | AtFork::AlwaysWipe if !anonymous => return Err(Errno::EINVAL),
-                AtFork::Wipe if vma.at_fork == AtFork::AlwaysWipe => {}
-                _ => vma.at_fork = at_fork,
-            }
-        }
-        match whole {
-            true => Ok(()),
-            false => Err(Errno::ENOMEM),
-        }
     }
 
     /// Whether a mapping in `start..end` is of a file on a mount that runs
@@ -461,10 +352,8 @@ impl AddressSpace {
     /// Whether a shared mapping in `start..end` maps pages it may not store
     /// to, so that no change of protection can make it writable.
     fn has_unwritable_shared(&self, start: u64, end: u64) -> bool {
-        self.overlapping(start, end).any(|vma| {
-            vma.sharing == Sharing::Shared
-                && matches!(&vma.backing, Backing::Object { object, .. } if !object.writable())
-        })
+        self.overlapping(start, end)
+            .any(|vma| vma.sharing == Sharing::Shared && !vma.writable())
     }
 
     /// The mappings that have pages in `start..end`, from the last.
@@ -516,8 +405,8 @@ impl AddressSpace {
                             protection: Protection::READ.union(Protection::WRITE),
                             sharing: Sharing::Private,
                             backing: Backing::Anonymous,
+                            traits: self.future,
                             name: VmaName::Heap,
-                            at_fork: AtFork::Keep,
                         },
                     );
                 }
@@ -552,10 +441,19 @@ impl AddressSpace {
         // entries until every CPU has flushed them.
         let mut batch = Batch::new(Scope::User(&self.root));
         for vma in self.vmas.values() {
-            if vma.at_fork != AtFork::Keep {
-                continue;
-            }
             let private = vma.sharing == Sharing::Private;
+            if vma.traits != Traits::NONE {
+                if vma.traits.contains(Traits::DONT_FORK) {
+                    child.vmas.remove(&vma.start.as_u64());
+                    continue;
+                }
+                if let Some(copy) = child.vmas.get_mut(&vma.start.as_u64()) {
+                    copy.traits = copy.traits.changed(Traits::NONE, Traits::LOCK);
+                }
+                if vma.traits.contains(Traits::WIPE_ON_FORK) {
+                    continue;
+                }
+            }
             paging::leaves(root, vma.start, vma.end, |mut leaf| {
                 if result.is_err() {
                     return;
@@ -638,6 +536,7 @@ impl AddressSpace {
                     self.split_at(old_end);
                     let vma = self.vmas.get_mut(&start).expect("split at the start");
                     vma.end = VirtAddr::new(new_end);
+                    self.join(start, new_end);
                     return Ok(old);
                 }
             }
@@ -701,6 +600,7 @@ impl AddressSpace {
         moved.start = VirtAddr::new(target);
         moved.end = VirtAddr::new(target + new_len);
         self.vmas.insert(target, moved);
+        self.join(target, target + new_len);
         if failed {
             return Err(Errno::ENOMEM);
         }
@@ -746,6 +646,28 @@ impl AddressSpace {
             *first_page += (addr - vma.start.as_u64()) / PAGE_SIZE as u64;
         }
         self.vmas.insert(addr, upper);
+    }
+
+    /// Makes one of every two mappings that meet in `start..=end` and go on
+    /// in each other, which keeps their number down where a program changes
+    /// a mapping piece by piece.
+    fn join(&mut self, start: u64, end: u64) {
+        let mut next = self.vmas.range(start..=end).next().map(|(&key, _)| key);
+        while let Some(seam) = next {
+            let after = (Bound::Excluded(seam), Bound::Included(end));
+            next = (seam < end)
+                .then(|| self.vmas.range(after).next().map(|(&key, _)| key))
+                .flatten();
+            let above = &self.vmas[&seam];
+            let below = self.vmas.range(..seam).next_back().map(|(_, vma)| vma);
+            if below.is_some_and(|below| below.end.as_u64() == seam && below.goes_on_in(above)) {
+                let joined = above.end;
+                self.vmas.remove(&seam);
+                if let Some((_, below)) = self.vmas.range_mut(..seam).next_back() {
+                    below.end = joined;
+                }
+            }
+        }
     }
 
     fn remove_range(&mut self, start: u64, end: u64) {

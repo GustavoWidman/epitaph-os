@@ -1,14 +1,17 @@
 //! The program break and memory mappings.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 
-use abi::{Advice, Errno, MapFlags, ProtFlags};
-use vfs::{FileType, MountFlags};
+use abi::{Errno, MapFlags, ProtFlags};
+use vfs::{FileType, Inode, MountFlags};
 
-use super::Result;
+use super::{
+    advice::{may_lock, may_lock_more, populate_new},
+    Result,
+};
 use crate::{
     mm::{
-        user::{AtFork, Backing, FileObject, Placement, Protection, Sharing, VmaName},
+        user::{Backing, FileObject, Placement, Protection, Sharing, Traits, VmaName},
         VirtAddr, PAGE_SIZE,
     },
     process::current,
@@ -16,20 +19,56 @@ use crate::{
 
 pub fn brk(address: u64) -> Result {
     let mm = current().thread().mm();
-    Ok(mm
-        .with(|space| space.set_brk(VirtAddr::new(address)))
-        .as_u64())
+    let (old, new, traits) = mm.with(|space| {
+        let old = space.brk().as_u64();
+        let traits = space.future_traits();
+        let more = address.saturating_sub(old);
+        if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), more) {
+            return (old, old, traits);
+        }
+        let new = space.set_brk(VirtAddr::new(address)).as_u64();
+        (old, new, traits)
+    });
+    if new > old && comes_at_once(traits) {
+        let page = PAGE_SIZE as u64;
+        populate_new(&mm, old.next_multiple_of(page)..new.next_multiple_of(page));
+    }
+    Ok(new)
 }
 
-/// Anonymous mappings, and mappings of a file's pages. The kernel never
-/// drops the pages of a `MAP_DROPPABLE` one, which it may do; only a fork
-/// does, as that has to.
+/// Whether the pages of a mapping with `traits` are to be in memory before
+/// anything touches them.
+fn comes_at_once(traits: Traits) -> bool {
+    traits.contains(Traits::LOCKED) && !traits.contains(Traits::ON_FAULT)
+}
+
+/// The flags that `MAP_SHARED_VALIDATE` knows of.
+const KNOWN_FLAGS: MapFlags = MapFlags(
+    MapFlags::MAP_TYPE.0
+        | MapFlags::MAP_FIXED.0
+        | MapFlags::MAP_ANONYMOUS.0
+        | MapFlags::MAP_32BIT.0
+        | MapFlags::MAP_GROWSDOWN.0
+        | MapFlags::MAP_DENYWRITE.0
+        | MapFlags::MAP_EXECUTABLE.0
+        | MapFlags::MAP_LOCKED.0
+        | MapFlags::MAP_NORESERVE.0
+        | MapFlags::MAP_POPULATE.0
+        | MapFlags::MAP_NONBLOCK.0
+        | MapFlags::MAP_STACK.0
+        | MapFlags::MAP_HUGETLB.0
+        | MapFlags::MAP_FIXED_NOREPLACE.0
+        | MapFlags::MAP_UNINITIALIZED.0,
+);
+
+/// Anonymous mappings, and mappings of a file's pages.
 pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64) -> Result {
     let flags = MapFlags(flags);
     if len == 0 || !offset.is_multiple_of(PAGE_SIZE as u64) {
         return Err(Errno::EINVAL);
     }
-    let mut at_fork = AtFork::Keep;
+    // What the mapping gets besides what every new one does.
+    let mut asked = Traits::NONE;
     let sharing = match MapFlags(flags.0 & MapFlags::MAP_TYPE.0) {
         MapFlags::MAP_PRIVATE => Sharing::Private,
         MapFlags::MAP_SHARED | MapFlags::MAP_SHARED_VALIDATE => Sharing::Shared,
@@ -38,11 +77,19 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             if flags.0 & refused.0 != 0 {
                 return Err(Errno::EINVAL);
             }
-            at_fork = AtFork::AlwaysWipe;
+            asked = Traits::DROPPABLE | Traits::WIPE_ON_FORK | Traits::DONT_DUMP;
             Sharing::Private
         }
         _ => return Err(Errno::EINVAL),
     };
+    let validate = flags & MapFlags::MAP_TYPE == MapFlags::MAP_SHARED_VALIDATE;
+    if validate && flags.intersects(!KNOWN_FLAGS) {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    if flags.contains(MapFlags::MAP_HUGETLB) {
+        // No page of a larger size was set aside.
+        return Err(Errno::ENOMEM);
+    }
     let at = VirtAddr::new(address);
     let placement = if flags.contains(MapFlags::MAP_FIXED_NOREPLACE) {
         Placement::FixedNoReplace(at)
@@ -57,22 +104,37 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     let len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
     let thread = current();
     let mm = thread.thread().mm();
-    if flags.contains(MapFlags::MAP_ANONYMOUS) {
-        let start = mm.with(|space| {
-            let start = space.map(
-                placement,
-                len,
-                protection,
-                sharing,
-                Backing::Anonymous,
-                VmaName::Anonymous,
-            )?;
-            if at_fork != AtFork::Keep {
-                space.set_at_fork(start, len, at_fork)?;
+    if flags.contains(MapFlags::MAP_LOCKED) {
+        may_lock()?;
+        asked = Traits::LOCKED;
+    }
+    let refused = match asked.contains(Traits::DROPPABLE) {
+        true => Traits::LOCK,
+        false => Traits::NONE,
+    };
+    let populate =
+        flags.contains(MapFlags::MAP_POPULATE) && !flags.contains(MapFlags::MAP_NONBLOCK);
+    let map = |backing, name| {
+        let (pages, traits) = mm.with(|space| {
+            let traits = space.future_traits().changed(asked, refused);
+            if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), len as u64) {
+                return Err(Errno::EAGAIN);
             }
-            Ok(start)
+            let start = space.map(placement, len, protection, sharing, backing, name)?;
+            let start = start.as_u64();
+            let pages = start..start + (len as u64).next_multiple_of(PAGE_SIZE as u64);
+            if asked != Traits::NONE {
+                space.change_traits(pages.clone(), asked, refused);
+            }
+            Ok((pages, traits))
         })?;
-        return Ok(start.as_u64());
+        if populate || comes_at_once(traits) {
+            populate_new(&mm, pages.clone());
+        }
+        Ok(pages.start)
+    };
+    if flags.contains(MapFlags::MAP_ANONYMOUS) {
+        return map(Backing::Anonymous, VmaName::Anonymous);
     }
 
     let file = thread.thread().files().get(fd)?;
@@ -103,20 +165,13 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         }
     }
     let name = location.name_from(&thread.thread().fs().root());
-    let start = mm.with(|space| {
-        space.map(
-            placement,
-            len,
-            protection,
-            sharing,
-            Backing::Object {
-                object: Arc::new(object),
-                first_page: offset / PAGE_SIZE as u64,
-            },
-            VmaName::Path(name.into()),
-        )
-    })?;
-    Ok(start.as_u64())
+    map(
+        Backing::Object {
+            object: Arc::new(object),
+            first_page: offset / PAGE_SIZE as u64,
+        },
+        VmaName::Path(name.into()),
+    )
 }
 
 pub fn munmap(address: u64, len: u64) -> Result {
@@ -159,8 +214,9 @@ const MS_ASYNC: u32 = 1;
 const MS_INVALIDATE: u32 = 2;
 const MS_SYNC: u32 = 4;
 
-/// `msync`: a shared mapping of a tmpfs file is the file's own memory, so
-/// there is nothing to write back once the range is known to be mapped.
+/// `msync`: what a shared mapping stores is in the file at once, so all
+/// that is left is to make the file's data durable when `MS_SYNC` asks for
+/// it.
 pub fn msync(address: u64, len: u64, flags: u32) -> Result {
     if !address.is_multiple_of(PAGE_SIZE as u64)
         || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
@@ -172,21 +228,27 @@ pub fn msync(address: u64, len: u64, flags: u32) -> Result {
         .checked_add(len.next_multiple_of(PAGE_SIZE as u64))
         .ok_or(Errno::ENOMEM)?;
     let mm = current().thread().mm();
-    if !mm.with(|space| space.covers(address, end)) {
-        return Err(Errno::ENOMEM);
+    let mut files: Vec<Arc<dyn Inode>> = Vec::new();
+    let result = mm.with(|space| {
+        space.for_mappings(address..end, |space, piece| {
+            let vma = space.vma_at(VirtAddr::new(piece.start)).expect("a mapping");
+            if flags & MS_INVALIDATE != 0 && vma.traits.contains(Traits::LOCKED) {
+                return Err(Errno::EBUSY);
+            }
+            let Backing::Object { object, .. } = &vma.backing else {
+                return Ok(());
+            };
+            let Some(file) = object.file().filter(|_| vma.sharing == Sharing::Shared) else {
+                return Ok(());
+            };
+            if flags & MS_SYNC != 0 && !files.iter().any(|known| Arc::ptr_eq(known, file.inode())) {
+                files.push(file.inode().clone());
+            }
+            Ok(())
+        })
+    });
+    for file in files {
+        file.fsync(true)?;
     }
-    Ok(0)
-}
-
-/// Only the advice about forks changes anything a program can observe here.
-pub fn madvise(address: u64, len: u64, advice: u32) -> Result {
-    let at_fork = match Advice(advice) {
-        Advice::MADV_WIPEONFORK => AtFork::Wipe,
-        Advice::MADV_KEEPONFORK => AtFork::Keep,
-        _ => return Ok(0),
-    };
-    let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
-    let mm = current().thread().mm();
-    mm.with(|space| space.set_at_fork(VirtAddr::new(address), len, at_fork))?;
-    Ok(0)
+    result.map(|()| 0)
 }
