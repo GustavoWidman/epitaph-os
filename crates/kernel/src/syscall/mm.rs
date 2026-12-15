@@ -11,19 +11,23 @@ use super::{
 };
 use crate::{
     mm::{
-        user::{Backing, FileObject, Placement, Protection, Sharing, Traits, VmaName},
+        user::{Backing, FileObject, Placement, Protection, Sharing, Traits, Vma, VmaName},
         VirtAddr, PAGE_SIZE,
     },
     process::current,
 };
 
 pub fn brk(address: u64) -> Result {
-    let mm = current().thread().mm();
+    let current = current();
+    let mm = current.thread().mm();
     let (old, new, traits) = mm.with(|space| {
         let old = space.brk().as_u64();
         let traits = space.future_traits();
         let more = address.saturating_sub(old);
-        if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), more) {
+        let pages = more.div_ceil(PAGE_SIZE as u64);
+        if pages > 0 && !current.process().may_map(space, pages, true)
+            || traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), more)
+        {
             return (old, old, traits);
         }
         let new = space.set_brk(VirtAddr::new(address)).as_u64();
@@ -120,6 +124,21 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), len as u64) {
                 return Err(Errno::EAGAIN);
             }
+            let pages = (len as u64).div_ceil(PAGE_SIZE as u64);
+            let data = sharing == Sharing::Private && protection.contains(Protection::WRITE);
+            let process = thread.process();
+            if !process.may_map(space, pages, data) {
+                let replaced = match placement {
+                    Placement::Fixed(at) => {
+                        let end = at.as_u64().saturating_add(len as u64);
+                        space.pages_within(at.as_u64()..end, |_| true)
+                    }
+                    _ => 0,
+                };
+                if replaced == 0 || !process.may_map(space, pages - replaced, data) {
+                    return Err(Errno::ENOMEM);
+                }
+            }
             let start = space.map(placement, len, protection, sharing, backing, name)?;
             let start = start.as_u64();
             let pages = start..start + (len as u64).next_multiple_of(PAGE_SIZE as u64);
@@ -182,8 +201,20 @@ pub fn munmap(address: u64, len: u64) -> Result {
 
 pub fn mprotect(address: u64, len: u64, prot: u32) -> Result {
     let protection = Protection::from_prot(ProtFlags(prot));
-    let mm = current().thread().mm();
-    mm.with(|space| space.protect(VirtAddr::new(address), len as usize, protection))?;
+    let current = current();
+    current.thread().mm().with(|space| {
+        if protection.contains(Protection::WRITE) {
+            let range = address..address.saturating_add(len);
+            let becomes_data = |vma: &Vma| {
+                vma.sharing == Sharing::Private && vma.name != VmaName::Stack && !vma.is_data()
+            };
+            let more = space.pages_within(range, becomes_data);
+            if more > 0 && !current.process().may_change(space, more) {
+                return Err(Errno::ENOMEM);
+            }
+        }
+        space.protect(VirtAddr::new(address), len as usize, protection)
+    })?;
     Ok(0)
 }
 
@@ -241,9 +272,29 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_address: u64
     };
     let old_len = usize::try_from(old_len).map_err(|_| Errno::EINVAL)?;
     let new_len = usize::try_from(new_len).map_err(|_| Errno::ENOMEM)?;
-    let mm = current().thread().mm();
-    let start = mm.with(|space| space.remap(VirtAddr::new(old), old_len, new_len, to))?;
-    Ok(start.as_u64())
+    let current = current();
+    let mm = current.thread().mm();
+    let more = (new_len as u64).saturating_sub(old_len as u64);
+    let (start, locked) = mm.with(|space| {
+        let old = VirtAddr::new(old);
+        let (data, traits) = space
+            .vma_at(old)
+            .map_or((false, Traits::NONE), |vma| (vma.is_data(), vma.traits));
+        let pages = more.div_ceil(PAGE_SIZE as u64);
+        if pages > 0 && !current.process().may_map(space, pages, data) {
+            return Err(Errno::ENOMEM);
+        }
+        if traits.contains(Traits::LOCKED) && !may_lock_more(space.locked(), more) {
+            return Err(Errno::EAGAIN);
+        }
+        let start = space.remap(old, old_len, new_len, to)?;
+        Ok((start.as_u64(), comes_at_once(traits)))
+    })?;
+    if locked && more > 0 {
+        let end_of = |len: usize| start + (len as u64).next_multiple_of(PAGE_SIZE as u64);
+        populate_new(&mm, end_of(old_len)..end_of(new_len));
+    }
+    Ok(start)
 }
 
 const MS_ASYNC: u32 = 1;
