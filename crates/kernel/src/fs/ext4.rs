@@ -10,22 +10,27 @@
 //!
 //! A read-write mount writes through the crate's journal. Every change to
 //! metadata goes into the crate's running transaction under the
-//! filesystem's lock. A `write` copies into the file's pages, gives the
-//! blocks they cover room on the disk at once and marks the pages dirty;
-//! nothing reaches the disk until a commit. A commit writes every dirty
-//! page to its blocks first, then the transaction through the journal:
-//! ordered mode, so metadata never names a block whose data did not reach
-//! the disk. Writers hold [`Shared::changes`] for reading from the moment
-//! they change metadata until their pages are dirty, and a commit holds it
-//! for writing, so it never sees one half done.
+//! filesystem's lock. A `write` copies into the file's pages, marks them
+//! dirty and sets the file's size and time in memory; a page over a hole
+//! has a block reserved, not allocated, so a write fails with `ENOSPC` at
+//! once when the disk is full, and touches no metadata. Writeback gives
+//! the holes blocks in runs as long as the dirty pages allow, as unwritten
+//! extents, writes the data, then marks the blocks written and grows the
+//! size on disk to cover them: a commit at any moment exposes zeros at
+//! worst, never a block's earlier contents, so commits write no file data.
 //!
-//! A commit happens on `fsync`, `sync`, `syncfs` and unmount, every 5 s
-//! from a flusher thread of the mount, when the transaction nears what the
-//! journal holds, and when dirty pages pass a fifth of memory, which the
-//! writer that passes the mark does itself and so is held back. A shared
-//! writable mapping maps a clean page read-only; its first store faults
-//! and marks the page dirty, and writeback maps it read-only again before
-//! it writes it.
+//! A commit takes the running transaction out under the lock and writes
+//! it to the journal without it, so changes go on meanwhile into the next
+//! one; committed blocks reach their places at a checkpoint, when the log
+//! runs short of room or of memory. The flusher thread writes every dirty
+//! file back and commits every 5 s, as do `sync`, `syncfs` and unmount.
+//! `fsync` writes back its own file, then commits only if a transaction
+//! not yet durable changed the file's inode, `fdatasync` only if it changed
+//! the size or blocks, and otherwise flushes the disk. A writer past a
+//! fifth of memory in dirty pages writes its own file back. A shared
+//! writable mapping maps a clean page read-only; its first store faults and
+//! marks the page dirty, and writeback maps it read-only again before it
+//! writes it.
 //!
 //! Under memory pressure, clean pages no one maps go first, a clock over
 //! each file's pages and the device's.
@@ -42,7 +47,7 @@ use alloc::{
 };
 use core::{
     ops::{Deref, Range},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -194,6 +199,21 @@ fn now() -> ext4::Time {
     }
 }
 
+/// Whether transaction sequence `a` comes after `b`, as jbd2 compares
+/// sequences that wrap.
+fn after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
+/// A transaction sequence a node remembers, in an atomic: 0 for none.
+fn sequence_of(value: u64) -> Option<u32> {
+    (value != 0).then_some(value as u32)
+}
+
+fn sequence_value(sequence: Option<u32>) -> u64 {
+    sequence.map_or(0, |sequence| u64::from(sequence) | 1 << 32)
+}
+
 fn ext4_time(time: Timespec) -> ext4::Time {
     ext4::Time {
         sec: time.tv_sec,
@@ -212,14 +232,19 @@ struct Shared {
     /// The device name `mount` was given, for `/proc/mounts`.
     source: String,
     read_only: AtomicBool,
-    /// Held to read by a change that must reach a commit whole, such as a
-    /// write between giving its pages room and marking them dirty; a
-    /// commit holds it to write.
+    /// Held to read by a change whose data must reach the disk before any
+    /// commit that holds its metadata starts, such as inline data moving
+    /// to a block; a commit holds it to write while it takes the running
+    /// transaction out.
     changes: RwLock<()>,
-    /// One commit at a time.
+    /// One commit or checkpoint on its way to the disk at a time.
     committing: Mutex<()>,
-    /// The files with dirty pages.
+    /// The files with dirty pages or times not yet in the transaction.
     dirty: IrqSpinLock<BTreeMap<u32, Arc<Node>>>,
+    /// Blocks promised to dirty pages that have none yet; they count as
+    /// used, so a write that would not find room at writeback fails at
+    /// once with `ENOSPC`.
+    reserved: AtomicU64,
     /// The inodes on the orphan list: unlinked while something held them.
     orphans: IrqSpinLock<BTreeSet<u32>>,
     /// Wakes the flusher before its interval ends.
@@ -243,29 +268,109 @@ impl Shared {
         self.flusher.wake_all();
     }
 
-    /// Writes every dirty page, then commits the transaction through the
-    /// journal, after freeing the unlinked inodes nothing holds any more.
+    fn source(&self) -> Source {
+        Source {
+            device: self.device.clone(),
+        }
+    }
+
+    /// Commits the running transaction: takes it out under the
+    /// filesystem's lock, so changes go on into a new one, and writes it to
+    /// the journal without the lock. Frees the orphans nothing holds first,
+    /// and checkpoints when the log is short of room or holds more than
+    /// memory can spare. File data is not written: every block a
+    /// transaction maps either got its data before it was marked written,
+    /// or is unwritten and reads as zeros.
     fn commit(&self) -> Result<(), Errno> {
+        self.commit_through(None).map(drop)
+    }
+
+    /// Commits unless the transaction `sequence` is durable already, as a
+    /// commit that ran while this one waited may have made it; returns
+    /// whether this call committed. `None` commits whatever runs.
+    fn commit_through(&self, sequence: Option<u32>) -> Result<bool, Errno> {
+        if self.read_only.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let _one = self.committing.lock();
+        if let Some(sequence) = sequence {
+            let committed = self.fs.read().committed_sequence();
+            if committed.is_some_and(|committed| !after(sequence, committed)) {
+                return Ok(false);
+            }
+        }
+        self.reap();
+        self.checkpoint_if_needed()?;
+        let commit = {
+            let _changes = self.changes.write();
+            let mut fs = self.fs.write();
+            if !fs.writable() {
+                return Ok(false);
+            }
+            fs.prepare_commit().map_err(report)?
+        };
+        let Some(commit) = commit else {
+            return Ok(false);
+        };
+        let written = commit.write(&self.source());
+        self.fs
+            .write()
+            .finish_commit(commit, written)
+            .map_err(report)?;
+        Ok(true)
+    }
+
+    /// Writes the blocks the log holds to their places when the log lacks
+    /// room for the next transaction or they take more memory than a
+    /// sixty-fourth of it. The caller holds `committing`.
+    fn checkpoint_if_needed(&self) -> Result<(), Errno> {
+        let total = (crate::mm::stats().total_bytes / PAGE) as usize;
+        let checkpoint = {
+            let mut fs = self.fs.write();
+            if !fs.needs_checkpoint() && fs.checkpoint_blocks() <= total / 64 {
+                return Ok(());
+            }
+            fs.prepare_checkpoint().map_err(report)?
+        };
+        let Some(checkpoint) = checkpoint else {
+            return Ok(());
+        };
+        let written = checkpoint.write(&self.source());
+        self.fs
+            .write()
+            .finish_checkpoint(checkpoint, written)
+            .map_err(report)
+    }
+
+    /// Writes every file's dirty pages and times, then commits, and flushes
+    /// the disk if the commit did not, so everything written so far is
+    /// durable: `sync`, `syncfs`, the flusher and unmount.
+    fn sync(&self) -> Result<(), Errno> {
         if self.read_only.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let _one = self.committing.lock();
-        self.reap();
-        let _changes = self.changes.write();
-        let written = self.write_back();
-        let mut fs = self.fs.write();
-        if !fs.writable() {
-            return written.map(drop);
-        }
-        // A commit flushes the disk after the data; with nothing to
-        // commit, the data still needs a flush of its own to be durable.
-        let flushed = match written {
-            Ok(true) if fs.pending_blocks() == 0 => self.device.flush(),
-            Ok(_) => Ok(()),
-            Err(err) => Err(err),
+        let written = self.write_back_all();
+        let committed = self.commit_through(None);
+        let flushed = match (&written, &committed) {
+            (Ok(true), Ok(false)) => self.device.flush(),
+            _ => Ok(()),
         };
-        let committed = fs.commit().map_err(report);
-        flushed.and(committed)
+        written.and(committed).and(flushed).map(drop)
+    }
+
+    /// Writes back every file with dirty pages or times; returns whether
+    /// any data went to the disk.
+    fn write_back_all(&self) -> Result<bool, Errno> {
+        let nodes: Vec<Arc<Node>> = self.dirty.lock().values().cloned().collect();
+        let mut any = false;
+        let mut result = Ok(());
+        for node in nodes {
+            match node.write_back() {
+                Ok(wrote) => any |= wrote,
+                Err(err) => result = Err(err),
+            }
+        }
+        result.map(|()| any)
     }
 
     /// Commits when the transaction nears what the journal holds. Called
@@ -280,86 +385,45 @@ impl Shared {
         }
     }
 
-    /// Holds back a writer while dirty pages pass a fifth of the memory
-    /// they could take, free memory and themselves, by having it write
-    /// them, and wakes the flusher past a tenth. Dirty pages cannot be
-    /// dropped for room, so memory that programs hold does not count.
-    fn throttle(&self) {
+    /// Holds back a writer of `node` while dirty pages pass a fifth of the
+    /// memory they could take, free memory and themselves, by having it
+    /// write its own back, and wakes the flusher past a tenth. Dirty pages
+    /// cannot be dropped for room, so memory that programs hold does not
+    /// count.
+    fn throttle(&self, node: &Node) {
         let free = (crate::mm::stats().free_bytes / PAGE) as usize;
         let dirty = DIRTY.load(Ordering::Relaxed);
         let dirtyable = free + dirty;
         if dirty > dirtyable / 5 {
-            let _ = self.commit();
+            let _ = node.write_back();
+            self.kick();
         } else if dirty > dirtyable / 10 {
             self.kick();
         }
         make_room();
     }
 
-    /// Writes the dirty pages of every file to their blocks and waits for
-    /// the disk; returns whether it wrote any. The caller holds `changes`
-    /// for writing.
-    fn write_back(&self) -> Result<bool, Errno> {
-        let nodes: Vec<Arc<Node>> = core::mem::take(&mut *self.dirty.lock())
-            .into_values()
-            .collect();
-        if nodes.is_empty() {
-            return Ok(false);
+    /// Promises `blocks` blocks to pages that have none yet, if the
+    /// filesystem has them beside its other promises and a margin for the
+    /// extent tree blocks their writeback may need, as Linux keeps one.
+    fn reserve(&self, fs: &Filesystem<Source>, blocks: u64) -> Result<(), Errno> {
+        if blocks == 0 {
+            return Ok(());
         }
-        let fs = self.fs.read();
-        let mut batch = Batch::new(&self.device);
-        let mut held = Vec::new();
-        let mut cleaned = 0;
-        let mut result = Ok(());
-        for node in &nodes {
-            let indexes = core::mem::take(&mut *node.dirty.lock());
-            if indexes.is_empty() {
-                continue;
-            }
-            cleaned += indexes.len();
-            node.write_protect(&indexes);
-            let raw = node.raw();
-            let pages = raw.size.div_ceil(PAGE);
-            for index in indexes {
-                if index >= pages {
-                    continue;
-                }
-                let Lookup::Ready(page) = node.pages.get(index) else {
-                    continue;
-                };
-                let physical = match fs.map(&raw, index) {
-                    Ok(mapping) => mapping.physical,
-                    Err(err) => {
-                        result = Err(report(err));
-                        continue;
-                    }
-                };
-                let Some(physical) = physical else {
-                    continue;
-                };
-                let segment = Segment {
-                    phys: page_address(&page, 0),
-                    len: PAGE as u32,
-                };
-                if let Err(err) = batch.write(physical * PAGE / SECTOR_SIZE, segment) {
-                    result = Err(err);
-                    continue;
-                }
-                held.push(page);
-            }
+        let stats = fs.stats();
+        let margin = (stats.blocks / 50).clamp(16, 4096);
+        self.reserved
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
+                (promised + blocks + margin <= stats.free_blocks).then_some(promised + blocks)
+            })
+            .map(drop)
+            .map_err(|_| Errno::ENOSPC)
+    }
+
+    fn unreserve(&self, blocks: u64) {
+        if blocks != 0 {
+            self.reserved.fetch_sub(blocks, Ordering::Relaxed);
         }
-        drop(fs);
-        DIRTY.fetch_sub(cleaned, Ordering::Relaxed);
-        let any = !held.is_empty();
-        let written = batch.submit().wait();
-        drop(held);
-        if written.is_err() {
-            kprintln!(
-                "Epitaph ext4: writing file data to {} failed",
-                self.device.name
-            );
-        }
-        result.and(written).map(|()| any)
     }
 
     /// Frees the orphans that nothing holds any more.
@@ -397,7 +461,7 @@ impl Shared {
         }
         let mut fs = self.fs.write();
         for node in doomed {
-            node.forget_dirty();
+            node.forget_dirty(0..u64::MAX);
             if let Err(err) = fs.release(node.ino, now()) {
                 kprintln!("Epitaph ext4: freeing inode {} failed: {err}", node.ino);
             }
@@ -423,7 +487,7 @@ impl Shared {
         }
         if let Some(node) = self.nodes.lock().remove(&ino) {
             self.dirty.lock().remove(&ino);
-            node.forget_dirty();
+            node.forget_dirty(0..u64::MAX);
         }
         fs.release(ino, now()).map_err(report)
     }
@@ -434,7 +498,7 @@ impl Shared {
         let node = self.nodes.lock().get(&ino).cloned();
         if let Some(node) = node {
             if let Ok(raw) = fs.unlinked_inode(ino) {
-                *node.raw.lock() = raw;
+                node.changed(fs, raw, false);
             }
         }
     }
@@ -467,7 +531,7 @@ impl Shared {
         self.stop.store(true, Ordering::Release);
         self.flusher.wake_all();
         if !self.read_only.load(Ordering::Relaxed) {
-            if let Err(err) = self.commit() {
+            if let Err(err) = self.sync() {
                 kprintln!(
                     "Epitaph ext4: final commit of {} failed: {err:?}",
                     self.device.name
@@ -503,7 +567,7 @@ fn flusher(shared: Arc<Shared>) {
         if shared.read_only.load(Ordering::Relaxed) {
             continue;
         }
-        if let Err(err) = shared.commit() {
+        if let Err(err) = shared.sync() {
             kprintln!(
                 "Epitaph ext4: commit on {} failed: {err:?}",
                 shared.device.name
@@ -540,11 +604,11 @@ pub fn reclaim(want: usize) -> usize {
     dropped
 }
 
-/// Commits every mounted filesystem, as `sync` asks.
+/// Writes back and commits every mounted filesystem, as `sync` asks.
 pub fn sync_all() {
     let mounted: Vec<Arc<Shared>> = MOUNTED.lock().iter().filter_map(Weak::upgrade).collect();
     for shared in mounted {
-        let _ = shared.commit();
+        let _ = shared.sync();
     }
 }
 
@@ -585,6 +649,17 @@ pub fn mount(
     if !read_only && device.read_only() {
         return Err(Errno::EROFS);
     }
+    // Opening and starting are their own functions so that neither frame
+    // stays on the stack under the other: mounting runs on a task's small
+    // kernel stack, and replaying the journal and freeing orphans go deep.
+    let fs = open(&device, read_only)?;
+    start(fs, device, source, read_only)
+}
+
+/// Opens the filesystem on `device` for [`mount`]: replays the journal
+/// and frees orphans if it is to be written or needs recovery.
+#[inline(never)]
+fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>, Errno> {
     let source_of = || Source {
         device: device.clone(),
     };
@@ -624,6 +699,17 @@ pub fn mount(
         }
         opened
     };
+    Ok(fs)
+}
+
+/// Wraps the opened `fs` for [`mount`] and starts its flusher.
+#[inline(never)]
+fn start(
+    fs: Filesystem<Source>,
+    device: Arc<BlockDevice>,
+    source: String,
+    read_only: bool,
+) -> Result<Arc<Ext4Fs>, Errno> {
     let shared = Arc::new(Shared {
         fs: RwLock::new(fs),
         device,
@@ -633,6 +719,7 @@ pub fn mount(
         changes: RwLock::new(()),
         committing: Mutex::new(()),
         dirty: IrqSpinLock::new(BTreeMap::new()),
+        reserved: AtomicU64::new(0),
         orphans: IrqSpinLock::new(BTreeSet::new()),
         kick: AtomicBool::new(false),
         flusher: sched::WaitQueue::new(),
@@ -675,14 +762,17 @@ impl FileSystem for Ext4Fs {
 
     fn stats(&self) -> Option<FsStats> {
         let stats = self.shared.fs.read().stats();
+        let free = stats
+            .free_blocks
+            .saturating_sub(self.shared.reserved.load(Ordering::Relaxed));
         let half = |at: usize| u64::from_le_bytes(stats.uuid[at..at + 8].try_into().unwrap());
         let fsid = half(0) ^ half(8);
         Some(FsStats {
             magic: EXT4_SUPER_MAGIC,
             block_size: u64::from(stats.block_size),
             blocks: stats.blocks,
-            free_blocks: stats.free_blocks,
-            available_blocks: stats.free_blocks.saturating_sub(stats.reserved_blocks),
+            free_blocks: free,
+            available_blocks: free.saturating_sub(stats.reserved_blocks),
             files: u64::from(stats.inodes),
             free_files: u64::from(stats.free_inodes),
             name_max: u64::from(stats.name_max),
@@ -708,7 +798,7 @@ impl FileSystem for Ext4Fs {
     }
 
     fn sync(&self) -> vfs::Result<()> {
-        self.shared.commit()
+        self.shared.sync()
     }
 
     fn remount(&self, read_only: bool) -> vfs::Result<()> {
@@ -717,7 +807,7 @@ impl FileSystem for Ext4Fs {
             return Ok(());
         }
         if read_only {
-            shared.commit()?;
+            shared.sync()?;
             let mut fs = shared.fs.write();
             shared.read_only.store(true, Ordering::Relaxed);
             if fs.writable() {
@@ -766,11 +856,32 @@ struct Readahead {
 struct Node {
     shared: Arc<Shared>,
     ino: u32,
-    /// The inode as the running transaction has it.
+    /// The inode as the running transaction has it. A regular file's size
+    /// there covers only data that reached the disk; `size` is the one
+    /// programs see.
     raw: IrqSpinLock<ext4::Inode>,
+    /// A regular file's size, past `raw`'s while written data waits for
+    /// writeback.
+    size: AtomicU64,
+    /// A modification time not yet in the transaction: writes set it in
+    /// memory and writeback stores it, as Linux keeps the inode dirty.
+    mtime: IrqSpinLock<Option<ext4::Time>>,
     pages: Pages,
     /// Pages changed since the disk had them.
     dirty: IrqSpinLock<BTreeSet<u64>>,
+    /// Dirty pages whose blocks are holes, each with a block reserved:
+    /// writeback gives them blocks, in runs as long as the file's dirty
+    /// pages allow.
+    delayed: IrqSpinLock<BTreeSet<u64>>,
+    /// Held across a writeback of the file, so `fsync` waits for one
+    /// another caller started, and a truncate does not free blocks a
+    /// writeback is writing.
+    writeback: Mutex<()>,
+    /// The transaction that last changed the inode, and the last that
+    /// changed what reading its data needs (size and blocks), so `fsync`
+    /// and `fdatasync` commit only when the file needs it.
+    changed: AtomicU64,
+    data_changed: AtomicU64,
     readahead: IrqSpinLock<Readahead>,
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
@@ -802,9 +913,15 @@ impl Node {
         let node = Arc::new_cyclic(|me| Node {
             shared: shared.clone(),
             ino,
+            size: AtomicU64::new(raw.size),
             raw: IrqSpinLock::new(raw),
+            mtime: IrqSpinLock::new(None),
             pages: Pages::new(),
             dirty: IrqSpinLock::new(BTreeSet::new()),
+            delayed: IrqSpinLock::new(BTreeSet::new()),
+            writeback: Mutex::new(()),
+            changed: AtomicU64::new(0),
+            data_changed: AtomicU64::new(0),
             readahead: IrqSpinLock::new(Readahead::default()),
             names: IrqSpinLock::new(BTreeMap::new()),
             io: Mutex::new(()),
@@ -819,8 +936,25 @@ impl Node {
         self.raw.lock().clone()
     }
 
+    /// The size programs see.
     fn size(&self) -> u64 {
-        self.raw.lock().size
+        let raw = self.raw.lock();
+        match raw.file_type() {
+            ext4::FileType::Regular => self.size.load(Ordering::Acquire),
+            _ => raw.size,
+        }
+    }
+
+    /// Takes `raw`, the inode as a change left it in the transaction that
+    /// runs, and records that transaction as the file's latest change,
+    /// and as its latest change of the data's shape with `data`.
+    fn changed(&self, fs: &Filesystem<Source>, raw: ext4::Inode, data: bool) {
+        let sequence = sequence_value(fs.running_sequence());
+        self.changed.store(sequence, Ordering::Release);
+        if data {
+            self.data_changed.store(sequence, Ordering::Release);
+        }
+        *self.raw.lock() = raw;
     }
 
     fn file_pages(&self) -> u64 {
@@ -848,25 +982,172 @@ impl Node {
         }
     }
 
-    /// Counts page `index` as changed since the disk had it.
-    fn mark_dirty(&self, index: u64) {
-        if self.dirty.lock().insert(index) {
-            DIRTY.fetch_add(1, Ordering::Relaxed);
-        }
+    /// Counts the pages of `range` as changed since the disk had them.
+    fn mark_dirty(&self, range: Range<u64>) {
+        let added = {
+            let mut dirty = self.dirty.lock();
+            range.filter(|&index| dirty.insert(index)).count()
+        };
+        DIRTY.fetch_add(added, Ordering::Relaxed);
+        self.listed();
+    }
+
+    /// Puts the file on the filesystem's list of files to write back.
+    fn listed(&self) {
         if let Some(me) = self.me.upgrade() {
             self.shared.dirty.lock().entry(self.ino).or_insert(me);
         }
     }
 
-    /// Forgets the dirty pages from `first` on, which a truncate cut.
-    fn forget_dirty_from(&self, first: u64) {
-        let mut dirty = self.dirty.lock();
-        let gone = dirty.split_off(&first);
-        DIRTY.fetch_sub(gone.len(), Ordering::Relaxed);
+    /// Forgets the dirty pages in `range`, which a truncate or a punched
+    /// hole cut, and the blocks reserved for them.
+    fn forget_dirty(&self, range: Range<u64>) {
+        let gone = {
+            let mut dirty = self.dirty.lock();
+            let gone: Vec<u64> = dirty.range(range.clone()).copied().collect();
+            for index in &gone {
+                dirty.remove(index);
+            }
+            gone.len()
+        };
+        DIRTY.fetch_sub(gone, Ordering::Relaxed);
+        self.forget_delayed(range);
     }
 
-    fn forget_dirty(&self) {
-        self.forget_dirty_from(0);
+    /// Gives back the blocks reserved for the delayed pages in `range`.
+    fn forget_delayed(&self, range: Range<u64>) {
+        let gone = {
+            let mut delayed = self.delayed.lock();
+            let gone: Vec<u64> = delayed.range(range).copied().collect();
+            for index in &gone {
+                delayed.remove(index);
+            }
+            gone.len()
+        };
+        self.shared.unreserve(gone as u64);
+    }
+
+    /// Writes the file's dirty pages to the disk and its time to the
+    /// transaction; returns whether any data went to the disk. Holes get
+    /// blocks first, as unwritten extents in the running transaction, so a
+    /// commit while the data is on its way exposes zeros at worst; once the
+    /// data is written, the blocks are marked written and the size on disk
+    /// grows to cover them, in whichever transaction runs then.
+    fn write_back(&self) -> Result<bool, Errno> {
+        let _one = self.writeback.lock();
+        // A writer that dirties the file from here on lists it again.
+        self.shared.dirty.lock().remove(&self.ino);
+        let indexes = core::mem::take(&mut *self.dirty.lock());
+        let mtime = self.mtime.lock().take();
+        if indexes.is_empty() && mtime.is_none() {
+            return Ok(false);
+        }
+        DIRTY.fetch_sub(indexes.len(), Ordering::Relaxed);
+        self.write_protect(&indexes);
+        let pages_end = self.file_pages();
+        // Runs of consecutive dirty pages inside the file.
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        for &index in indexes.iter().filter(|&&index| index < pages_end) {
+            match ranges.last_mut() {
+                Some(range) if range.end == index => range.end += 1,
+                _ => ranges.push(index..index + 1),
+            }
+        }
+        let delayed: Vec<u64> = {
+            let mut set = self.delayed.lock();
+            let mut taken = Vec::new();
+            for range in &ranges {
+                let inside: Vec<u64> = set.range(range.clone()).copied().collect();
+                for index in inside {
+                    set.remove(&index);
+                    taken.push(index);
+                }
+            }
+            taken
+        };
+        let mut runs = Vec::new();
+        let mut result = Ok(());
+        if !ranges.is_empty() {
+            let mut fs = self.shared.fs.write();
+            for range in &ranges {
+                match fs.allocate_unwritten(self.ino, range.start, range.end - range.start) {
+                    Ok(found) => runs.extend(found),
+                    Err(err) => {
+                        result = Err(report(err));
+                        break;
+                    }
+                }
+            }
+            if let Ok(raw) = fs.unlinked_inode(self.ino) {
+                *self.raw.lock() = raw;
+            }
+        }
+        self.shared.unreserve(delayed.len() as u64);
+        if let Err(err) = result {
+            // The pages stay dirty, for a later try.
+            self.dirty.lock().extend(indexes.iter().copied());
+            DIRTY.fetch_add(indexes.len(), Ordering::Relaxed);
+            self.listed();
+            return Err(err);
+        }
+        let device = &self.shared.device;
+        let mut batch = Batch::new(device);
+        let mut held = Vec::with_capacity(indexes.len());
+        let mut fresh = false;
+        for run in &runs {
+            fresh |= run.unwritten;
+            for at in 0..run.len {
+                let index = run.logical + at;
+                if !indexes.contains(&index) {
+                    continue;
+                }
+                let Lookup::Ready(page) = self.pages.get(index) else {
+                    continue;
+                };
+                let segment = Segment {
+                    phys: page_address(&page, 0),
+                    len: PAGE as u32,
+                };
+                if let Err(err) = batch.write((run.physical + at) * PAGE / SECTOR_SIZE, segment) {
+                    result = Err(err);
+                    continue;
+                }
+                held.push(page);
+            }
+        }
+        let written = batch.submit().wait();
+        if written.is_err() {
+            kprintln!(
+                "Epitaph ext4: writing file data to {} failed",
+                self.shared.device.name
+            );
+        }
+        let result = result.and(written);
+        let size = self.size();
+        let end = ranges
+            .last()
+            .map_or(0, |range| (range.end * PAGE).min(size));
+        let mut fs = self.shared.fs.write();
+        let raw_size = self.raw.lock().size;
+        let grows = result.is_ok() && end > raw_size;
+        let mut stored = Ok(());
+        if result.is_ok() {
+            for run in runs.iter().filter(|run| run.unwritten) {
+                if let Err(err) = fs.written(self.ino, run.logical, run.len, 0, None) {
+                    stored = Err(report(err));
+                }
+            }
+        }
+        let size = if grows { end } else { 0 };
+        if grows || mtime.is_some() || fresh {
+            match fs.written(self.ino, 0, 0, size, mtime) {
+                Ok(raw) => self.changed(&fs, raw, grows || fresh),
+                Err(err) => stored = Err(report(err)),
+            }
+        }
+        drop(fs);
+        drop(held);
+        result.and(stored).map(|()| !ranges.is_empty())
     }
 
     /// Drops every clean page no one holds or maps; returns how many.
@@ -906,7 +1187,7 @@ impl Node {
         let done = batch.completion();
         let block_size = u64::from(fs.block_size());
         let blocks_per_page = PAGE / block_size;
-        let file_blocks = raw.size.div_ceil(block_size);
+        let file_blocks = self.size().div_ceil(block_size);
         // The last mapping found: logical start, physical start, length.
         let mut run: Option<(u64, Option<u64>, u64)> = None;
         for index in range.clone() {
@@ -1088,25 +1369,65 @@ impl Node {
     }
 
     /// Moves inline data out of the inode into a block of its own, so the
-    /// file can grow past what the inode holds. The data goes to page 0,
-    /// dirty, which the next commit writes before the metadata that names
-    /// its block. The caller holds `changes` for reading.
+    /// file can grow past what the inode holds. The data goes to page 0
+    /// and to its block on the disk before any commit can take the
+    /// transaction that names the block: inline data was durable, and a
+    /// crash must not turn it into zeros.
     fn uninline(&self) -> Result<(), Errno> {
         if !self.raw.lock().is_inline() {
             return Ok(());
         }
-        let mut fs = self.shared.fs.write();
-        if let Some((_, bytes)) = fs.uninline(self.ino, now()).map_err(report)? {
-            self.pages.remove(0..1);
-            let page = Arc::new(Page::new()?);
-            // SAFETY: the page is new and no one else sees it yet.
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), page.as_ptr(), PAGE_SIZE);
-            }
-            self.pages.insert(0, page);
-            self.mark_dirty(0);
+        let _changes = self.shared.changes.read();
+        let moved = {
+            let mut fs = self.shared.fs.write();
+            let moved = fs.uninline(self.ino, now()).map_err(report)?;
+            let raw = fs.unlinked_inode(self.ino).map_err(report)?;
+            self.changed(&fs, raw, true);
+            moved
+        };
+        let Some((physical, bytes)) = moved else {
+            return Ok(());
+        };
+        self.pages.remove(0..1);
+        let page = Arc::new(Page::new()?);
+        // SAFETY: the page is new and no one else sees it yet.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), page.as_ptr(), PAGE_SIZE);
         }
-        *self.raw.lock() = fs.unlinked_inode(self.ino).map_err(report)?;
+        let mut batch = Batch::new(&self.shared.device);
+        let segment = Segment {
+            phys: page_address(&page, 0),
+            len: PAGE as u32,
+        };
+        batch.write(physical * PAGE / SECTOR_SIZE, segment)?;
+        batch.submit().wait()?;
+        self.pages.insert(0, page);
+        Ok(())
+    }
+
+    /// Reserves a block for each page of `range` whose block is a hole and
+    /// has none reserved yet, or fails with `ENOSPC`; writeback gives
+    /// them blocks.
+    fn delay(&self, range: Range<u64>) -> Result<(), Errno> {
+        let raw = self.raw();
+        let fs = self.shared.fs.read();
+        let mut holes = Vec::new();
+        let mut index = range.start;
+        while index < range.end {
+            let mapping = fs.map(&raw, index).map_err(report)?;
+            let len = mapping.len.clamp(1, range.end - index);
+            if mapping.physical.is_none() {
+                holes.extend(index..index + len);
+            }
+            index += len;
+        }
+        if holes.is_empty() {
+            return Ok(());
+        }
+        let mut delayed = self.delayed.lock();
+        holes.retain(|index| !delayed.contains(index));
+        self.shared.reserve(&fs, holes.len() as u64)?;
+        delayed.extend(holes);
         Ok(())
     }
 
@@ -1136,8 +1457,8 @@ impl Node {
             .map_err(report)?
             .physical
             .is_some();
-        if mapped {
-            self.mark_dirty(index);
+        if mapped || self.delayed.lock().contains(&index) {
+            self.mark_dirty(index..index + 1);
         }
         Ok(())
     }
@@ -1153,12 +1474,7 @@ impl Node {
         let end_whole = end / PAGE;
         if first_whole < end_whole {
             self.pages.remove(first_whole..end_whole);
-            let mut dirty = self.dirty.lock();
-            let doomed: Vec<u64> = dirty.range(first_whole..end_whole).copied().collect();
-            for index in &doomed {
-                dirty.remove(index);
-            }
-            DIRTY.fetch_sub(doomed.len(), Ordering::Relaxed);
+            self.forget_dirty(first_whole..end_whole);
         }
         let head_end = end.min(start.next_multiple_of(PAGE));
         if !start.is_multiple_of(PAGE) || head_end < PAGE * first_whole {
@@ -1178,14 +1494,17 @@ impl Node {
         if size > MAX_FILE {
             return Err(Errno::EFBIG);
         }
-        let _changes = self.shared.changes.read();
         let old = self.size();
         let inline = self.raw.lock().is_inline();
         if inline {
-            let truncated = self.shared.fs.write().truncate(self.ino, size, now);
+            let truncated = {
+                let mut fs = self.shared.fs.write();
+                fs.truncate(self.ino, size, now)
+                    .map(|raw| self.changed(&fs, raw, true))
+            };
             match truncated {
-                Ok(raw) => {
-                    *self.raw.lock() = raw;
+                Ok(()) => {
+                    self.size.store(size, Ordering::Release);
                     self.pages.remove(0..1);
                     return Ok(());
                 }
@@ -1193,6 +1512,8 @@ impl Node {
                 Err(err) => return Err(report(err)),
             }
         }
+        // A writeback in flight may be writing the blocks this frees.
+        let _writeback = self.writeback.lock();
         let edge = old.min(size);
         if !edge.is_multiple_of(PAGE) && edge < old {
             self.zero_in_page(edge, edge.next_multiple_of(PAGE))?;
@@ -1200,15 +1521,13 @@ impl Node {
         if size < old {
             let first = size.div_ceil(PAGE);
             self.pages.remove(first..u64::MAX);
-            self.forget_dirty_from(first);
+            self.forget_dirty(first..u64::MAX);
         }
-        let raw = self
-            .shared
-            .fs
-            .write()
-            .truncate(self.ino, size, now)
-            .map_err(report)?;
-        *self.raw.lock() = raw;
+        let mut fs = self.shared.fs.write();
+        let raw = fs.truncate(self.ino, size, now).map_err(report)?;
+        self.changed(&fs, raw, true);
+        self.size.store(size, Ordering::Release);
+        *self.mtime.lock() = None;
         Ok(())
     }
 }
@@ -1234,12 +1553,19 @@ fn file_type(kind: ext4::FileType) -> FileType {
 
 impl Inode for Node {
     fn metadata(&self) -> Metadata {
+        let mtime = *self.mtime.lock();
+        // Blocks promised to pages count as the file's, as on Linux.
+        let delayed = self.delayed.lock().len() as u64 * (PAGE / 512);
         let raw = self.raw.lock();
-        let mut blocks = raw.blocks;
+        let mut blocks = raw.blocks + delayed;
         // Linux counts inline data as allocated storage too.
         if raw.is_inline() {
             blocks += raw.size.div_ceil(512);
         }
+        let size = match raw.file_type() {
+            ext4::FileType::Regular => self.size.load(Ordering::Acquire),
+            _ => raw.size,
+        };
         Metadata {
             ino: u64::from(raw.ino),
             file_type: file_type(raw.file_type()),
@@ -1248,11 +1574,11 @@ impl Inode for Node {
             uid: raw.uid,
             gid: raw.gid,
             rdev: Dev::new(raw.rdev.0, raw.rdev.1),
-            size: raw.size,
+            size,
             blocks,
             atime: timespec(raw.atime),
-            mtime: timespec(raw.mtime),
-            ctime: timespec(raw.ctime),
+            mtime: timespec(mtime.unwrap_or(raw.mtime)),
+            ctime: timespec(mtime.unwrap_or(raw.ctime)),
         }
     }
 
@@ -1278,13 +1604,12 @@ impl Inode for Node {
             mtime: time(attr.mtime),
         };
         if attr.size.is_none() || change != ext4::Attr::default() {
-            let raw = self
-                .shared
-                .fs
-                .write()
-                .set_attr(self.ino, change, now)
-                .map_err(report)?;
-            *self.raw.lock() = raw;
+            let mut fs = self.shared.fs.write();
+            let raw = fs.set_attr(self.ino, change, now).map_err(report)?;
+            if change.mtime.is_some() {
+                *self.mtime.lock() = None;
+            }
+            self.changed(&fs, raw, false);
         }
         self.shared.after_change();
         Ok(())
@@ -1311,8 +1636,8 @@ impl Inode for Node {
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> vfs::Result<(usize, u64)> {
         self.data()?;
         self.shared.writable()?;
-        self.shared.throttle();
-        let io = self.io.lock();
+        self.shared.throttle(self);
+        let _io = self.io.lock();
         let offset = match at {
             WriteAt::Offset(offset) => offset,
             WriteAt::End => self.size(),
@@ -1324,54 +1649,44 @@ impl Inode for Node {
             .checked_add(buf.len() as u64)
             .filter(|&end| end <= MAX_FILE)
             .ok_or(Errno::EFBIG)?;
-        {
-            let _changes = self.shared.changes.read();
-            self.uninline()?;
-            let old_size = self.size();
-            let (first, last) = (offset / PAGE, (end - 1) / PAGE);
-            // The pages go into the cache before the size covers them, so
-            // a reader never reads a block given room but not yet written.
-            let mut pages = Vec::with_capacity((last + 1 - first) as usize);
-            for index in first..=last {
-                let start = index * PAGE;
-                let whole = offset <= start && start + PAGE <= end;
-                let page = if whole || start >= old_size {
-                    self.pages.get_or_zero(index)?
-                } else {
-                    self.page(index, index..last + 1)?
-                };
-                pages.push(page);
-            }
-            let now = now();
-            {
-                let mut fs = self.shared.fs.write();
-                fs.allocate(self.ino, first, last + 1 - first, end.max(old_size))
-                    .map_err(report)?;
-                let change = ext4::Attr {
-                    mtime: Some(now),
-                    ..Default::default()
-                };
-                *self.raw.lock() = fs.set_attr(self.ino, change, now).map_err(report)?;
-            }
-            for (page, index) in pages.iter().zip(first..) {
-                let start = index * PAGE;
-                let from = offset.max(start);
-                let to = end.min(start + PAGE);
-                let bytes = &buf[(from - offset) as usize..(to - offset) as usize];
-                // SAFETY: the range lies inside the page, which the Arc
-                // keeps alive. Readers see the old bytes or the new.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        page.as_ptr().add((from - start) as usize),
-                        bytes.len(),
-                    );
+        self.uninline()?;
+        let old_size = self.size();
+        let (first, last) = (offset / PAGE, (end - 1) / PAGE);
+        self.delay(first..last + 1)?;
+        // The pages are held until they are dirty, so reclaim cannot drop
+        // them in between, and filled before the size covers them, so a
+        // reader never sees a page this write has not reached.
+        let mut pages = Vec::with_capacity((last + 1 - first) as usize);
+        for index in first..=last {
+            let start = index * PAGE;
+            let from = offset.max(start);
+            let to = end.min(start + PAGE);
+            let bytes = &buf[(from - offset) as usize..(to - offset) as usize];
+            if let Ok(whole) = bytes.try_into() {
+                if let Some(page) = self.pages.insert_filled(index, whole)? {
+                    pages.push(page);
+                    continue;
                 }
-                self.mark_dirty(index);
             }
+            let page = if bytes.len() == PAGE_SIZE || start >= old_size {
+                self.pages.get_or_zero(index)?
+            } else {
+                self.page(index, index..last + 1)?
+            };
+            // SAFETY: the range lies inside the page, which the Arc keeps
+            // alive. Readers see the old bytes or the new.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    page.as_ptr().add((from - start) as usize),
+                    bytes.len(),
+                );
+            }
+            pages.push(page);
         }
-        drop(io);
-        self.shared.after_change();
+        *self.mtime.lock() = Some(now());
+        self.mark_dirty(first..last + 1);
+        self.size.fetch_max(end, Ordering::AcqRel);
         Ok((buf.len(), end))
     }
 
@@ -1430,35 +1745,37 @@ impl Inode for Node {
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {
         self.data()?;
         self.shared.writable()?;
-        self.shared.throttle();
-        {
-            let _io = self.io.lock();
-            let _changes = self.shared.changes.read();
-            if index >= self.file_pages() {
-                return Err(Errno::ENXIO);
-            }
-            self.uninline()?;
-            let page = self.page(index, index..index + 1)?;
-            let now = now();
-            {
-                let mut fs = self.shared.fs.write();
-                let size = self.size();
-                fs.allocate(self.ino, index, 1, size).map_err(report)?;
-                let change = ext4::Attr {
-                    mtime: Some(now),
-                    ..Default::default()
-                };
-                *self.raw.lock() = fs.set_attr(self.ino, change, now).map_err(report)?;
-            }
-            self.mark_dirty(index);
-            drop(page);
+        self.shared.throttle(self);
+        let _io = self.io.lock();
+        if index >= self.file_pages() {
+            return Err(Errno::ENXIO);
         }
-        self.shared.after_change();
+        self.uninline()?;
+        let page = self.page(index, index..index + 1)?;
+        self.delay(index..index + 1)?;
+        *self.mtime.lock() = Some(now());
+        self.mark_dirty(index..index + 1);
+        drop(page);
         Ok(())
     }
 
-    fn fsync(&self, _datasync: bool) -> vfs::Result<()> {
-        self.shared.commit()
+    fn fsync(&self, datasync: bool) -> vfs::Result<()> {
+        if self.raw.lock().file_type() != ext4::FileType::Regular {
+            return self.shared.commit();
+        }
+        let wrote = self.write_back()?;
+        let changed = match datasync {
+            true => &self.data_changed,
+            false => &self.changed,
+        };
+        let committed = match sequence_of(changed.load(Ordering::Acquire)) {
+            Some(sequence) => self.shared.commit_through(Some(sequence))?,
+            None => false,
+        };
+        if wrote && !committed {
+            self.shared.device.flush()?;
+        }
+        Ok(())
     }
 
     fn fallocate(&self, mode: u32, offset: u64, len: u64) -> vfs::Result<()> {
@@ -1475,21 +1792,24 @@ impl Inode for Node {
         let now = now();
         {
             let _io = self.io.lock();
-            let _changes = self.shared.changes.read();
             self.uninline()?;
-            let raw = match mode & !FALLOC_FL_KEEP_SIZE {
-                0 => self
-                    .shared
-                    .fs
-                    .write()
-                    .fallocate(self.ino, offset, len, keep_size, now),
+            // A writeback in flight may be writing blocks a punch frees.
+            let _writeback = self.writeback.lock();
+            match mode & !FALLOC_FL_KEEP_SIZE {
+                0 => {}
                 FALLOC_FL_PUNCH_HOLE if keep_size => {
                     self.zero_range(offset, end.min(self.size()))?;
-                    self.shared.fs.write().punch(self.ino, offset, len, now)
                 }
                 FALLOC_FL_ZERO_RANGE => {
                     self.zero_range(offset, end.min(self.size()))?;
-                    let mut fs = self.shared.fs.write();
+                }
+                _ => return Err(Errno::EOPNOTSUPP),
+            }
+            let mut fs = self.shared.fs.write();
+            let raw = match mode & !FALLOC_FL_KEEP_SIZE {
+                0 => fs.fallocate(self.ino, offset, len, keep_size, now),
+                FALLOC_FL_PUNCH_HOLE => fs.punch(self.ino, offset, len, now),
+                _ => {
                     // Whole blocks become unwritten, which read as zeros.
                     let first = offset.next_multiple_of(PAGE);
                     let last = end / PAGE * PAGE;
@@ -1499,9 +1819,17 @@ impl Inode for Node {
                     }
                     fs.fallocate(self.ino, offset, len, keep_size, now)
                 }
-                _ => return Err(Errno::EOPNOTSUPP),
-            };
-            *self.raw.lock() = raw.map_err(report)?;
+            }
+            .map_err(report)?;
+            if !keep_size {
+                self.size.fetch_max(end, Ordering::AcqRel);
+            }
+            self.changed(&fs, raw, true);
+            drop(fs);
+            // Pages waiting for blocks in the range have them now.
+            if mode & !FALLOC_FL_KEEP_SIZE != FALLOC_FL_PUNCH_HOLE {
+                self.forget_delayed(offset / PAGE..end.div_ceil(PAGE));
+            }
         }
         self.shared.after_change();
         Ok(())
@@ -1547,14 +1875,16 @@ impl Inode for Node {
             uid: node.uid,
             gid: node.gid,
         };
-        let raw = {
+        let (raw, sequence) = {
             let mut fs = self.shared.fs.write();
             let raw = fs.create(self.ino, name, new, now()).map_err(report)?;
             self.shared.refresh(&fs, self.ino);
-            raw
+            (raw, sequence_value(fs.running_sequence()))
         };
         self.names.lock().insert(name.to_vec(), Some(raw.ino));
         let child = Node::insert(&self.shared, raw);
+        child.changed.store(sequence, Ordering::Release);
+        child.data_changed.store(sequence, Ordering::Release);
         self.shared.after_change();
         Ok(child)
     }
@@ -1566,7 +1896,7 @@ impl Inode for Node {
         {
             let mut fs = self.shared.fs.write();
             let raw = fs.link(self.ino, name, target.ino, now()).map_err(report)?;
-            *target.raw.lock() = raw;
+            target.changed(&fs, raw, false);
             self.shared.refresh(&fs, self.ino);
         }
         self.names.lock().insert(name.to_vec(), Some(target.ino));

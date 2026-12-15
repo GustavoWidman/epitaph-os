@@ -17,7 +17,7 @@ use core::{
 };
 
 use abi::Errno;
-use vfs::Page;
+use vfs::{Page, PAGE_SIZE};
 
 use super::{cache::page_address, Completion};
 use crate::{
@@ -117,6 +117,26 @@ impl Pages {
         }
         slots.insert(index, Slot::Ready(page, true));
         true
+    }
+
+    /// A new page holding `bytes` put in the empty slot at `index`; `None`
+    /// when the slot is taken. The page is filled before
+    /// anyone can see it, so a writer that overwrites a whole page needs
+    /// no zeroed page first.
+    pub fn insert_filled(
+        &self,
+        index: u64,
+        bytes: &[u8; PAGE_SIZE],
+    ) -> Result<Option<Arc<Page>>, Errno> {
+        if !matches!(self.get(index), Lookup::Absent) {
+            return Ok(None);
+        }
+        let page = Arc::new(Page::uninit()?);
+        // SAFETY: the page is new and no one else sees it yet.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), page.as_ptr(), PAGE_SIZE);
+        }
+        Ok(self.insert(index, page.clone()).then_some(page))
     }
 
     /// The page at `index`: the one the cache holds, once any read of it
