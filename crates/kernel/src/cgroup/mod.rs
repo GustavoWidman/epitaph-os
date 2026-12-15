@@ -12,7 +12,7 @@
 
 pub mod files;
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
 use abi::{Errno, Signal};
@@ -23,11 +23,13 @@ use vfs::{Access, OpenFile};
 
 use self::files::Dir;
 use crate::{
+    percpu,
     process::{
         self,
         signal::{self, SI_KERNEL},
         Pid, Process,
     },
+    sched::{self, Place, Sample, Split},
     sync::IrqSpinLock,
 };
 
@@ -41,8 +43,9 @@ static TREE: Once<IrqSpinLock<Tree>> = Once::new();
 /// that `f` changed.
 pub fn with_tree<R>(f: impl FnOnce(&mut Tree) -> R) -> R {
     let tree = TREE.call_once(|| {
-        let root = Dir::new(ROOT, 0o555, 0, 0);
-        IrqSpinLock::new(Tree::new(root, Controllers::PIDS))
+        let root = Dir::new(ROOT, 0o555, 0, 0, None);
+        let controllers = Controllers::PIDS.with(Controllers::CPU);
+        IrqSpinLock::new(Tree::new(root, controllers))
     });
     let (result, changed) = {
         let mut tree = tree.lock();
@@ -110,7 +113,59 @@ fn members(id: Id, threads: bool) -> String {
 /// What `file` of group `id` says.
 fn read(id: Id, file: File) -> Result<String, Errno> {
     let text = with_tree(|tree| tree.read(id, file))?;
-    Ok(text.unwrap_or_else(|| members(id, file == File::Threads)))
+    Ok(text.unwrap_or_else(|| match file {
+        File::CpuStat => cpu_stat(id),
+        _ => members(id, file == File::Threads),
+    }))
+}
+
+/// `cpu.stat`: what the group and those below it used, or for the root
+/// every task there is, and what its limit did.
+fn cpu_stat(id: Id) -> String {
+    let (used, throttling) = with_tree(|tree| {
+        let group = tree.handle(id);
+        let used = if id == ROOT {
+            let mut sum = Split::default();
+            for times in percpu::all().map(sched::cpu_times) {
+                sum.add(times.busy());
+            }
+            sum
+        } else {
+            let mut sum = Sample::default();
+            for below in tree.within(id) {
+                sum.add(below.cpu().time());
+            }
+            group.cpu().show(sum)
+        };
+        let limits = tree.controllers(id).contains(Controllers::CPU);
+        (used, limits.then(|| group.cpu().throttling()))
+    });
+    let mut text = format!(
+        "usage_usec {}\nuser_usec {}\nsystem_usec {}\nnice_usec 0\n",
+        used.total() / 1000,
+        used.user / 1000,
+        used.system / 1000
+    );
+    if let Some(throttling) = throttling {
+        let _ = writeln!(
+            text,
+            "nr_periods {}\nnr_throttled {}\nthrottled_usec {}\nnr_bursts 0\nburst_usec 0",
+            throttling.periods,
+            throttling.throttled_periods,
+            throttling.throttled_time / 1000
+        );
+    }
+    text
+}
+
+/// Where the scheduler has the tasks of group `id`: nowhere special when it
+/// is the root.
+pub fn place(tree: &Tree, id: Id) -> Option<Place> {
+    let weighed = tree.nearest_with(id, Controllers::CPU);
+    (id != ROOT).then(|| Place {
+        group: tree.handle(id).cpu().clone(),
+        weighed: weighed.map(|id| tree.handle(id).cpu().clone()),
+    })
 }
 
 /// Writes `data` to `file` of group `id`, which whoever has `cred` opened.
@@ -131,11 +186,19 @@ fn write(id: Id, file: File, data: &[u8], cred: &Cred) -> Result<(), Errno> {
                 within = processes_within(tree, id);
                 within.retain(|process| process.membership().condemn(process.pid()));
             }
-            Effect::Enabled(controllers) => {
-                for (_, child) in tree.children(id) {
-                    child.enabled(controllers);
+            Effect::Control(enabled, disabled) => {
+                let children = tree.children(id);
+                for (_, child) in &children {
+                    child.enabled(enabled);
+                }
+                if enabled.with(disabled).contains(Controllers::CPU) {
+                    children.iter().for_each(|(_, child)| child.cpu().reset());
+                    for process in processes_within(tree, id) {
+                        process.place(tree);
+                    }
                 }
             }
+            Effect::Cpu => tree.handle(id).cpu().configure(tree.cpu(id)),
         }
         Ok::<_, Errno>((effect, within))
     })?;

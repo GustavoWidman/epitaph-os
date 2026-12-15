@@ -43,6 +43,9 @@ pub struct PerCpu {
     /// Set by the timer when the time slice ends; checked at the points
     /// where the kernel may switch tasks.
     pub need_resched: AtomicBool,
+    /// Set with `need_resched` when a limit of the running task's groups
+    /// leaves it no time on this CPU.
+    pub(crate) starved: AtomicBool,
     pub(crate) current: AtomicPtr<Task>,
     pub(crate) sched: IrqSpinLock<CpuSched>,
     /// TLB shootdown requests from other CPUs, and the user root this CPU
@@ -106,8 +109,9 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         id,
         hardware_id,
         need_resched: AtomicBool::new(false),
+        starved: AtomicBool::new(false),
         current: AtomicPtr::new(null_mut()),
-        sched: IrqSpinLock::new(CpuSched::new()),
+        sched: IrqSpinLock::new(CpuSched::new(id)),
         tlb: tlb::CpuTlb::new(),
         caches: mm::CpuCaches::new(),
         interrupt_stack: KernelStack::new(TASK_STACK_PAGES)

@@ -4,11 +4,14 @@ use std::fmt::Display;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::thread;
+use std::time::Duration;
 
+use super::cputime::compute;
 use super::identity::must;
 use super::raw::{at, call, text, Sys, EBUSY};
-use super::supervise::{close, poll, until, PATIENCE, POLLPRI};
-use super::{fail, sys};
+use super::supervise::{close, end_with_parent, poll, until, PATIENCE, POLLPRI};
+use super::{cpu, fail, sys};
 
 const ROOT: &str = "/sys/fs/cgroup";
 
@@ -163,4 +166,60 @@ pub fn spawn_in(group: &Group, child: impl FnOnce() -> i32) -> sys::Pid {
     group.set("cgroup.procs", pid);
     close(write);
     pid
+}
+
+/// The CPU time of the group and those below it.
+pub fn usage(group: &Group) -> Duration {
+    Duration::from_micros(group.number("cpu.stat", "usage_usec "))
+}
+
+/// A child in `group` that computes until it is killed.
+pub fn hog(group: &Group, pinned: bool) -> sys::Pid {
+    spawn_in(group, move || {
+        end_with_parent();
+        if pinned {
+            cpu::pin(0);
+        }
+        loop {
+            compute(Duration::from_millis(50));
+        }
+    })
+}
+
+/// What each group used within `time`.
+pub fn used<const N: usize>(groups: [&Group; N], time: Duration) -> [Duration; N] {
+    let before = groups.map(usage);
+    thread::sleep(time);
+    let after = groups.map(usage);
+    std::array::from_fn(|at| after[at] - before[at])
+}
+
+/// How many windows of time `ratios` looks at.
+const WINDOWS: u32 = 5;
+
+/// Waits for a window of `time` in which the first group of each pair uses so
+/// many times as much as the second, give or take a third. Linux takes a while
+/// to forget the CPUs a group had tasks on, and a busy host takes the CPU away
+/// from whoever has it.
+pub fn ratios(pairs: &[(&Group, &Group, f64)], time: Duration, what: &str) {
+    let mut seen = String::new();
+    for _ in 0..WINDOWS {
+        let before: Vec<_> = pairs
+            .iter()
+            .map(|(a, b, _)| [a, b].map(|g| usage(g)))
+            .collect();
+        thread::sleep(time);
+        let mut hold = true;
+        for ((heavy, light, times), [heavy_before, light_before]) in pairs.iter().zip(before) {
+            let heavy = usage(heavy) - heavy_before;
+            let light = usage(light) - light_before;
+            let got = heavy.as_secs_f64() / light.as_secs_f64().max(1e-6);
+            hold &= (times * 0.67..=times * 1.5).contains(&got);
+            seen.push_str(&format!("\n{heavy:?} to {light:?}, {got:.2} for {times}"));
+        }
+        if hold {
+            return;
+        }
+    }
+    fail(format!("{what}: {seen}"));
 }

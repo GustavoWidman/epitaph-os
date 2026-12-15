@@ -13,6 +13,7 @@
 extern crate alloc;
 
 mod control;
+pub mod cpu;
 mod file;
 mod number;
 #[cfg(test)]
@@ -113,6 +114,7 @@ struct Group<T> {
     frozen: bool,
     /// Children whose `frozen` does not hold.
     thawed_children: u32,
+    cpu: cpu::Settings,
     pids: Pids,
 }
 
@@ -163,6 +165,7 @@ impl<T: Clone> Tree<T> {
             freezing,
             frozen: freezing,
             thawed_children: 0,
+            cpu: cpu::Settings::DEFAULT,
             pids: Pids::new(0),
         };
         self.groups.insert(id, group);
@@ -234,6 +237,12 @@ impl<T: Clone> Tree<T> {
         };
         let named = |(name, &child): (&Vec<u8>, &Id)| (name.clone(), self.handle(child));
         group.children.iter().map(named).collect()
+    }
+
+    /// The handles of `id` and of every group below it.
+    pub fn within(&self, id: Id) -> Vec<T> {
+        let below = self.downward(id);
+        below.into_iter().map(|id| self.handle(id)).collect()
     }
 
     /// The path of the group from the root, as `/proc/<pid>/cgroup` has it.

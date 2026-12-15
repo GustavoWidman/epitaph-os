@@ -5,11 +5,13 @@ use core::{
     time::Duration,
 };
 
+use cgroup::cpu::{Limit, Settings};
+
 use super::{check, Test, TestResult};
 use crate::{
     mm::{self, PAGE_SIZE},
     percpu::{self, CpuSet},
-    sched::{self, Sample, Split, Task, WaitQueue},
+    sched::{self, Group, Place, Sample, Split, Task, WaitQueue},
     sync::IrqSpinLock,
     time,
 };
@@ -74,6 +76,7 @@ pub(super) const TESTS: &[Test] = &[
     ("exits_free_stacks", exits_free_stacks),
     ("task_report", task_report),
     ("cpu_time_split", cpu_time_split),
+    ("moves_between_groups", moves_between_groups),
 ];
 
 /// User and system time share what a task ran as its ticks do, add up to it,
@@ -105,6 +108,89 @@ fn cpu_time_split() -> TestResult {
         )?;
     }
     Ok(())
+}
+
+const MOVED: usize = 6;
+const MOVES: u64 = 12_000;
+
+/// Threads that run, wait and sleep while others move them between groups
+/// and change what those may use. Every group counts right in the end, and
+/// has all that ran in it.
+fn moves_between_groups() -> TestResult {
+    let outer = Group::new(u64::MAX - 1, None);
+    let inner = Group::new(u64::MAX, Some(outer.clone()));
+    let place = |group: &Arc<Group>, weighed: &Arc<Group>| {
+        Some(Place {
+            group: group.clone(),
+            weighed: Some(weighed.clone()),
+        })
+    };
+    let places = [
+        place(&inner, &inner),
+        place(&outer, &outer),
+        None,
+        place(&inner, &outer),
+    ];
+    let over = Arc::new(AtomicBool::new(false));
+    let join = Join::new();
+    let mut tasks = Vec::new();
+    for number in 0..MOVED {
+        let over = over.clone();
+        tasks.push(join.spawn_on(CpuSet::ALL, move || {
+            while !over.load(Ordering::Acquire) {
+                (0..20_000 * number as u64).for_each(|step| {
+                    black_box(step);
+                });
+                match number % 3 {
+                    0 => sched::sleep(Duration::from_micros(200)),
+                    _ => sched::yield_now(),
+                }
+            }
+            Ok(())
+        })?);
+    }
+    let ran = || tasks.iter().map(|task| task.time().ran).sum::<u64>();
+    let before = ran();
+    let movers = Join::new();
+    for mover in 0..2 {
+        let (tasks, places, outer, inner) =
+            (tasks.clone(), places.clone(), outer.clone(), inner.clone());
+        movers.spawn(move || {
+            for step in 0..MOVES {
+                let at = (step * (mover + 3)) as usize;
+                sched::set_place(&tasks[at % MOVED], places[at / MOVED % 4].clone());
+                if step.is_multiple_of(64) {
+                    let quota = step.is_multiple_of(128).then_some(1000);
+                    let limit = Limit {
+                        quota,
+                        period: 2000,
+                    };
+                    let shares = 10 + step as u32;
+                    outer.configure(Settings { shares, limit });
+                    inner.configure(Settings { shares, limit });
+                    sched::yield_now();
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let moved = movers.wait(2);
+    tasks.iter().for_each(|task| sched::set_place(task, None));
+    let counts = (outer.tasks(), inner.tasks());
+    let (inside, all) = (outer.time().ran + inner.time().ran, ran() - before);
+    over.store(true, Ordering::Release);
+    join.wait(MOVED)?;
+    moved?;
+    inner.retire();
+    outer.retire();
+    check(
+        counts == ((0, 0), (0, 0)),
+        "a group counts tasks it has not",
+    )?;
+    check(
+        inside > 0 && inside <= all,
+        "the groups have more than the threads ran",
+    )
 }
 
 fn ping_pong() -> TestResult {

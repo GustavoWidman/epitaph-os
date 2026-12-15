@@ -834,15 +834,18 @@ fn wait_while_stopped(thread: &Thread) {
 /// Waits for the thaw of the thread's control group, or for the end.
 fn wait_while_frozen(thread: &Thread) {
     let process = thread.process();
-    let goes_on = || {
-        let ends = thread
-            .exit_requested
-            .load(core::sync::atomic::Ordering::Acquire)
-            || process.life() != Life::Running
-            || deadly(thread).is_some();
-        (ends || !process.membership().freezing()).then_some(())
-    };
+    let goes_on = || (ends(thread) || !process.membership().freezing()).then_some(());
     thread.while_resting(|| process.resumed.wait_until(goes_on));
+}
+
+/// Whether `thread`, which is the caller, has no more to do in user mode, at
+/// least for now: it or its process ends or stops.
+pub(crate) fn ends(thread: &Thread) -> bool {
+    thread
+        .exit_requested
+        .load(core::sync::atomic::Ordering::Acquire)
+        || thread.process().life() != Life::Running
+        || deadly(thread).is_some()
 }
 
 /// The pending signal that ends the process the moment `thread`, which is

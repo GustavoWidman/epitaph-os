@@ -73,17 +73,13 @@ impl Split {
     }
 }
 
-/// The count a task keeps. Only the CPU that runs the task writes it, under
-/// its scheduler's lock.
+/// The count a task keeps, or a CPU for a group. One CPU writes it at a
+/// time, under its scheduler's lock.
 #[derive(Default)]
 pub(super) struct Counter {
     ran: AtomicU64,
     user_ticks: AtomicU64,
     system_ticks: AtomicU64,
-}
-
-fn bump(count: &AtomicU64, by: u64) {
-    count.store(count.load(Ordering::Relaxed) + by, Ordering::Relaxed);
 }
 
 impl Counter {
@@ -95,7 +91,23 @@ impl Counter {
         }
     }
 
-    fn sample(&self) -> Sample {
+    pub(super) fn ran(&self, nanos: u64) {
+        Self::bump(&self.ran, nanos);
+    }
+
+    pub(super) fn ticked(&self, user: bool) {
+        let ticks = match user {
+            true => &self.user_ticks,
+            false => &self.system_ticks,
+        };
+        Self::bump(ticks, 1);
+    }
+
+    fn bump(count: &AtomicU64, by: u64) {
+        count.store(count.load(Ordering::Relaxed) + by, Ordering::Relaxed);
+    }
+
+    pub(super) fn sample(&self) -> Sample {
         Sample {
             ran: self.ran.load(Ordering::Relaxed),
             user_ticks: self.user_ticks.load(Ordering::Relaxed),
@@ -116,6 +128,14 @@ pub struct CpuTimes {
 }
 
 impl CpuTimes {
+    /// What the CPU ran tasks, all of it.
+    pub fn busy(self) -> Split {
+        Split {
+            user: self.user,
+            system: self.system + self.unsampled,
+        }
+    }
+
     pub(super) const ZERO: CpuTimes = CpuTimes {
         user: 0,
         system: 0,
@@ -133,7 +153,8 @@ impl CpuSched {
             self.times.idle += spent;
         } else {
             self.times.unsampled += spent;
-            bump(&current.time.ran, spent);
+            current.time.ran(spent);
+            self.charge_groups(current, spent);
         }
     }
 
@@ -145,17 +166,20 @@ impl CpuSched {
         }
         self.charge(current, now);
         let unsampled = core::mem::take(&mut self.times.unsampled);
-        let (total, ticks) = if user {
-            (&mut self.times.user, &current.time.user_ticks)
-        } else {
-            (&mut self.times.system, &current.time.system_ticks)
-        };
-        *total += unsampled;
+        match user {
+            true => self.times.user += unsampled,
+            false => self.times.system += unsampled,
+        }
         if self.is_idle(current) {
             self.tick = None;
             return false;
         }
-        bump(ticks, 1);
+        current.time.ticked(user);
+        self.tick_group(current, user);
+        if !current.busy.swap(true, Ordering::Relaxed) {
+            self.turn_busy(current);
+        }
+        self.ticks = self.ticks.wrapping_add(1);
         self.tick = Some(now + TICK);
         true
     }

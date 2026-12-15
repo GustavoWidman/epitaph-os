@@ -4,6 +4,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::CpuSched;
 use crate::{percpu, time::Instant};
 
 /// What runs when a timer is due. It runs in the timer interrupt, so it
@@ -60,17 +61,22 @@ impl Timers {
 /// Runs `expiry` at `deadline`, or at the next timer interrupt if that has
 /// passed.
 pub fn arm(deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let cpu = percpu::this();
-    let key = TimerKey {
-        deadline,
-        id: NEXT.fetch_add(1, Ordering::Relaxed),
-        cpu: cpu.id,
-    };
-    let mut sched = cpu.sched.lock();
-    sched.timers.insert(key, expiry);
-    sched.arm();
-    key
+    percpu::this().sched.lock().add_timer(deadline, expiry)
+}
+
+impl CpuSched {
+    /// [`arm`] for the CPU whose state this is, the calling one.
+    pub(super) fn add_timer(&mut self, deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let key = TimerKey {
+            deadline,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            cpu: self.id,
+        };
+        self.timers.insert(key, expiry);
+        self.arm();
+        key
+    }
 }
 
 /// Takes back a timer that has not run; reports whether it was armed.

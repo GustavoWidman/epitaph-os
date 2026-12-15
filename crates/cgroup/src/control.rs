@@ -5,7 +5,7 @@ use alloc::{string::String, vec::Vec};
 
 use abi::Errno;
 
-use super::{Group, Id, Pids, Result, Tree, ROOT};
+use super::{cpu::Settings, Group, Id, Pids, Result, Tree, ROOT};
 
 /// A set of controllers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +96,18 @@ impl<T: Clone> Tree<T> {
         }
     }
 
+    /// The nearest group to `id`, itself or one above it, that has
+    /// `controller` and is not the root.
+    pub fn nearest_with(&self, id: Id, controller: Controllers) -> Option<Id> {
+        self.upward(id)
+            .find(|&id| id != ROOT && self.controllers(id).contains(controller))
+    }
+
+    /// What group `id` gets of the CPUs.
+    pub fn cpu(&self, id: Id) -> Settings {
+        self.group(id).cpu
+    }
+
     /// What `cgroup.type` says.
     pub(crate) fn kind(&self, id: Id) -> &'static str {
         if !self.may_host(id) {
@@ -156,7 +168,13 @@ impl<T: Clone> Tree<T> {
     }
 
     /// A write to `cgroup.subtree_control`: names after `+` and `-`.
-    pub(crate) fn set_subtree_control(&mut self, id: Id, text: &str) -> Result<()> {
+    /// Returns the controllers that are new to the children, and those they
+    /// have no more.
+    pub(crate) fn set_subtree_control(
+        &mut self,
+        id: Id,
+        text: &str,
+    ) -> Result<(Controllers, Controllers)> {
         let (mut enable, mut disable) = (Controllers::NONE, Controllers::NONE);
         for word in text.split(' ').filter(|word| !word.is_empty()) {
             let (on, name) = match word.split_at_checked(1) {
@@ -196,12 +214,16 @@ impl<T: Clone> Tree<T> {
         self.check_enable(id, enable)?;
         let children: Vec<Id> = group.children.values().copied().collect();
         self.group_mut(id).subtree_control = given.with(enable).without(disable);
-        if enable.with(disable).contains(Controllers::PIDS) {
-            for child in children {
-                let pids = &mut self.group_mut(child).pids;
-                *pids = Pids::new(pids.current);
+        let changed = enable.with(disable);
+        for child in children {
+            let group = self.group_mut(child);
+            if changed.contains(Controllers::PIDS) {
+                group.pids = Pids::new(group.pids.current);
+            }
+            if changed.contains(Controllers::CPU) {
+                group.cpu = Settings::DEFAULT;
             }
         }
-        Ok(())
+        Ok((enable, disable))
     }
 }

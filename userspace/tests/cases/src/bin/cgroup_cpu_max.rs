@@ -1,0 +1,86 @@
+//! `cpu.max`: a quota holds a group and those below it to their part of each
+//! period, and what it did is counted.
+
+use std::time::{Duration, Instant};
+
+use cases::groups::{hog, usage, used, Group};
+use cases::identity::expect;
+use cases::supervise::until;
+use cases::{fail, sys};
+
+fn main() {
+    quota();
+    quota_above();
+    ends_without_time();
+}
+
+fn ms(milliseconds: u64) -> Duration {
+    Duration::from_millis(milliseconds)
+}
+
+fn quota() {
+    let group = Group::new("quota", "+cpu");
+    group.set("cpu.max", "20000 100000");
+    for _ in 0..2 {
+        hog(&group, false);
+    }
+    until("it stops", || group.number("cpu.stat", "nr_throttled ") > 0);
+    let counters = || {
+        ["nr_periods ", "nr_throttled ", "throttled_usec "].map(|key| group.number("cpu.stat", key))
+    };
+    let (start, before) = (Instant::now(), counters());
+    let [used_usec] = used([&group], ms(800));
+    let (took, after) = (start.elapsed(), counters());
+    // A fifth of one CPU, and a slice for each CPU at either end.
+    if !cases::shared_host() {
+        let part = used_usec.as_secs_f64() / took.as_secs_f64();
+        if !(0.1..0.3).contains(&part) {
+            fail(format!("{used_usec:?} of {took:?} with a quota of 20%"));
+        }
+    }
+    let [periods, throttled, time] = [0, 1, 2].map(|at| after[at] - before[at]);
+    let most = took.as_millis() as u64 / 100 + 1;
+    expect(
+        periods <= most && periods >= most / 2 && throttled <= periods && throttled > periods / 2,
+        true,
+        &format!("{throttled} of {periods} periods in {took:?}"),
+    );
+    expect(time > 100_000, true, &format!("throttled_usec {time}"));
+
+    group.set("cpu.max", "max");
+    let [free] = used([&group], ms(200));
+    expect(free > ms(120), true, &format!("{free:?} without a quota"));
+}
+
+/// The quota of a group holds for the ones below it together.
+fn quota_above() {
+    let top = Group::new("top", "+cpu");
+    top.set("cgroup.subtree_control", "+cpu");
+    top.set("cpu.max", "10000 50000");
+    let (a, b) = (top.below("a"), top.below("b"));
+    hog(&a, false);
+    hog(&b, false);
+    let start = Instant::now();
+    let [all, one, other] = used([&top, &a, &b], ms(600));
+    let part = all.as_secs_f64() / start.elapsed().as_secs_f64();
+    if !cases::shared_host() && !(0.1..0.32).contains(&part) {
+        fail(format!("{part:.2} of a CPU with a quota of 0.2 above"));
+    }
+    let least = one.min(other);
+    expect(
+        least > all / 5,
+        true,
+        &format!("{one:?} and {other:?} of {all:?} below one quota"),
+    );
+}
+
+/// Nothing that has no time left waits for it to end.
+fn ends_without_time() {
+    let group = Group::new("slow", "+cpu");
+    group.set("cpu.max", "1000 1000000");
+    let child = hog(&group, false);
+    until("it stops", || usage(&group) > ms(0));
+    group.set("cgroup.kill", 1);
+    expect(sys::term_signal(sys::wait(child)), Some(9), "cgroup.kill");
+    group.remove();
+}

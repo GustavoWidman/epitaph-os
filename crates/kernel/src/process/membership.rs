@@ -12,7 +12,7 @@ use super::{Pid, Process, Thread};
 use crate::{
     cgroup::{self, Id, Members, ROOT},
     process::signal,
-    sched::Task,
+    sched::{self, Task},
 };
 
 type Tree = ::cgroup::Tree<Arc<cgroup::files::Dir>>;
@@ -106,6 +106,9 @@ impl Process {
             self.keep_cpu_time(task);
             let last = threads.is_empty();
             if let Some(tree) = place.tree {
+                // What is left of the thread runs outside, so that the group
+                // can go with the last of them.
+                sched::set_place(task, None);
                 let members = Members {
                     processes: u32::from(last),
                     threads: 1,
@@ -162,8 +165,15 @@ impl Process {
         tree.charge_moved(id, charges);
         self.membership.group.store(id, Ordering::Release);
         self.membership.freeze(tree);
+        place_all(&threads, tree, id);
         tree.leave(from, members);
         tree.uncharge(from, charges);
+    }
+
+    /// Has the scheduler run the threads as the hierarchy says now.
+    pub fn place(&self, tree: &Tree) {
+        let threads = self.threads.lock();
+        place_all(&threads, tree, self.membership.group());
     }
 
     /// Makes the threads see whether they must rest.
@@ -245,6 +255,7 @@ impl Birthplace {
         thread.process.with_place(|threads, place| {
             enter(threads, thread, task);
             if let Some(tree) = place.tree {
+                sched::set_place(task, cgroup::place(tree, place.id));
                 let members = Members {
                     threads: 1,
                     ..Members::default()
@@ -277,6 +288,7 @@ impl Birthplace {
                 enter(&mut child.threads.lock(), thread, task);
                 child.membership.group.store(id, Ordering::Release);
                 child.membership.freeze(tree);
+                sched::set_place(task, cgroup::place(tree, id));
                 let members = Members {
                     processes: 1,
                     threads: 1,
@@ -311,6 +323,14 @@ impl Birthplace {
 fn enter(threads: &mut Vec<Arc<Task>>, thread: &Thread, task: &Arc<Task>) {
     task.user().expect("a user task").inherit_limits(thread);
     threads.push(task.clone());
+}
+
+/// Has the scheduler run `threads` as ones of group `id`.
+fn place_all(threads: &[Arc<Task>], tree: &Tree, id: Id) {
+    let place = cgroup::place(tree, id);
+    for task in threads {
+        sched::set_place(task, place.clone());
+    }
 }
 
 impl Drop for Birthplace {

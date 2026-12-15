@@ -1,0 +1,436 @@
+//! Control groups as the scheduler has them: what the tasks of a group ran,
+//! its weight, and the time its `cpu.max` lets it run.
+//!
+//! A task outside the root's own has a [`Place`], which says where its time
+//! counts and whose weight and limits it runs under. The place changes
+//! under the task's `wake_lock` and the lock of the CPU it is on, so either
+//! keeps it as it is.
+//!
+//! Each CPU takes its time from the pool of a limited group in slices and
+//! runs them down. A task that finds no time left stops on its way back to
+//! user mode, where it holds nothing in the kernel that others wait for,
+//! until the pool has some again. What it ran in the kernel beyond that is
+//! taken off the next slice.
+
+use alloc::{boxed::Box, sync::Arc};
+use core::{
+    ptr,
+    sync::atomic::{AtomicBool, AtomicI64, Ordering},
+    time::Duration,
+};
+
+use cgroup::{
+    cpu::{Pool, Settings, Share, Task as _, SLICE},
+    Id,
+};
+
+use super::{
+    cputime::Counter,
+    current, schedule,
+    timer::{self, Expiry, TimerKey},
+    CpuSched, Sample, Split, State, Task, WaitQueue,
+};
+use crate::{
+    percpu::{self, PerCpu},
+    process::signal,
+    sync::IrqSpinLock,
+    time::{self, Instant},
+};
+
+/// What a CPU keeps of a slice that its tasks did not use up, in
+/// nanoseconds.
+const KEEP: i64 = 1_000_000;
+
+pub struct Group {
+    id: Id,
+    /// The group above, unless that is the root.
+    above: Option<Arc<Group>>,
+    share: Share,
+    parts: Box<[Part]>,
+    /// Whether the group has a quota.
+    limited: AtomicBool,
+    budget: IrqSpinLock<Budget>,
+    /// Tasks that stopped until there is time again.
+    stopped: WaitQueue,
+    /// What groups below that are gone used.
+    gone: IrqSpinLock<Sample>,
+    /// What the group was last said to have used.
+    shown: IrqSpinLock<Split>,
+}
+
+/// What a CPU has of a group.
+#[repr(align(64))]
+struct Part {
+    /// What the group's own tasks used here.
+    time: Counter,
+    /// The nanoseconds the group and those below it may still run here.
+    /// Only the CPU takes from it.
+    left: AtomicI64,
+}
+
+struct Budget {
+    pool: Pool,
+    /// When the timer comes that lets tasks go on.
+    armed: Option<u64>,
+}
+
+/// What `cpu.stat` says of a limit: periods, those with a CPU that had to
+/// stop, and for how long in nanoseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Throttling {
+    pub periods: u64,
+    pub throttled_periods: u64,
+    pub throttled_time: u64,
+}
+
+impl Group {
+    pub fn new(id: Id, above: Option<Arc<Group>>) -> Arc<Group> {
+        let cpus = percpu::all().count();
+        let part = |_| Part {
+            time: Counter::new(),
+            left: AtomicI64::new(0),
+        };
+        Arc::new(Group {
+            id,
+            above,
+            share: Share::new(Settings::DEFAULT.shares),
+            parts: (0..cpus).map(part).collect(),
+            limited: AtomicBool::new(false),
+            budget: IrqSpinLock::new(Budget {
+                pool: Pool::new(),
+                armed: None,
+            }),
+            stopped: WaitQueue::new(),
+            gone: IrqSpinLock::new(Sample::default()),
+            shown: IrqSpinLock::new(Split::default()),
+        })
+    }
+
+    /// Runs the group by `settings` from now on. A limit that is set begins
+    /// with its whole quota.
+    pub fn configure(&self, settings: Settings) {
+        self.share.set(settings.shares);
+        let stopped = {
+            let mut budget = self.budget.lock();
+            let limited = settings.limit.quota.is_some();
+            if !limited && !self.limited.load(Ordering::Relaxed) {
+                return;
+            }
+            let was = self.limited.swap(limited, Ordering::Relaxed);
+            if !was {
+                for part in &self.parts {
+                    part.left.store(0, Ordering::Relaxed);
+                }
+            }
+            budget.pool.set(settings.limit, time::now().as_nanos())
+        };
+        if stopped {
+            self.stopped.wake_all();
+        }
+    }
+
+    /// Forgets what the limits did so far.
+    pub fn reset(&self) {
+        self.configure(Settings::DEFAULT);
+        self.budget.lock().pool.reset_counts();
+    }
+
+    pub fn throttling(&self) -> Throttling {
+        let mut budget = self.budget.lock();
+        budget.pool.look(time::now().as_nanos());
+        Throttling {
+            periods: budget.pool.periods,
+            throttled_periods: budget.pool.throttled_periods,
+            throttled_time: budget.pool.throttled_time,
+        }
+    }
+
+    /// How many tasks the group and those below it have to run, and how many
+    /// of them are busy.
+    #[cfg(feature = "ktest")]
+    pub fn tasks(&self) -> (u32, u32) {
+        self.share.tasks()
+    }
+
+    /// What the group's own tasks used, and groups that were below it.
+    pub fn time(&self) -> Sample {
+        let mut sum = *self.gone.lock();
+        self.parts
+            .iter()
+            .for_each(|part| sum.add(part.time.sample()));
+        sum
+    }
+
+    /// The user and system time of the group and those below it, which used
+    /// `sample` together.
+    pub fn show(&self, sample: Sample) -> Split {
+        self.shown.lock().advance(sample)
+    }
+
+    /// Lets go of the group, which is removed: no task is in it or comes to
+    /// be. The group above keeps what it used.
+    pub fn retire(&self) {
+        if let Some(above) = &self.above {
+            above.gone.lock().add(self.time());
+        }
+        for cpu in percpu::all() {
+            cpu.sched.lock().queue.forget(self.id);
+        }
+    }
+
+    /// The groups from this one up that have a quota.
+    fn limits(self: &Arc<Self>) -> impl Iterator<Item = &Arc<Group>> {
+        core::iter::successors(Some(self), |group| group.above.as_ref())
+            .filter(|group| group.limited.load(Ordering::Relaxed))
+    }
+
+    /// Gives the pool what `cpu` has no use for, as no task of the group is
+    /// left there; reports whether another CPU waits for it.
+    fn give_back(&self, cpu: usize) -> bool {
+        let left = &self.parts[cpu].left;
+        let unused = left.load(Ordering::Relaxed) - KEEP;
+        if unused <= 0 {
+            return false;
+        }
+        left.fetch_sub(unused, Ordering::Relaxed);
+        let mut budget = self.budget.lock();
+        budget.pool.give(unused as u64);
+        budget.pool.is_starving()
+    }
+
+    /// Gets this CPU a slice. Without one, returns how often tasks were let
+    /// go on until now.
+    fn refill(self: &Arc<Self>) -> Result<(), u64> {
+        let (end, releases) = {
+            let mut budget = self.budget.lock();
+            let cpu = percpu::this().id;
+            let left = &self.parts[cpu].left;
+            let now = time::now().as_nanos();
+            let has = left.load(Ordering::Relaxed);
+            let got = budget.pool.take((SLICE as i64 - has) as u64, now) as i64;
+            if left.fetch_add(got, Ordering::Relaxed) + got > 0 {
+                return Ok(());
+            }
+            budget.pool.starve(cpu, now);
+            let end = budget.pool.end();
+            let releases = budget.pool.releases();
+            if budget.armed == Some(end) {
+                return Err(releases);
+            }
+            budget.armed = Some(end);
+            (end, releases)
+        };
+        timer::arm(Instant::from_nanos(end), self.clone());
+        Err(releases)
+    }
+}
+
+impl Expiry for Group {
+    /// Lets the tasks go on that stopped, if there is time for them.
+    fn expire(self: Arc<Self>, _key: TimerKey) {
+        let again = {
+            let mut budget = self.budget.lock();
+            let now = time::now().as_nanos();
+            budget.armed = budget.armed.filter(|&armed| armed > now);
+            if !budget.pool.is_starving() {
+                return;
+            }
+            budget.pool.look(now);
+            if budget.pool.can_release() {
+                budget.pool.release(now);
+                None
+            } else {
+                let end = budget.pool.end();
+                let again = budget.armed.is_none().then_some(end);
+                budget.armed = budget.armed.or(again);
+                again
+            }
+        };
+        match again {
+            Some(end) => {
+                timer::arm(Instant::from_nanos(end), self);
+            }
+            None => {
+                self.stopped.wake_all();
+            }
+        }
+    }
+}
+
+impl cgroup::cpu::Group for Group {
+    fn id(&self) -> Id {
+        self.id
+    }
+
+    fn above(&self) -> Option<&Arc<Group>> {
+        self.above.as_ref()
+    }
+
+    fn share(&self) -> &Share {
+        &self.share
+    }
+}
+
+/// The group a task is in, and the nearest one with the `cpu` controller,
+/// itself or above it, whose weight and limits the task runs under.
+#[derive(Clone)]
+pub struct Place {
+    pub group: Arc<Group>,
+    pub weighed: Option<Arc<Group>>,
+}
+
+/// What the run queue knows of a place.
+fn weighed(place: Option<&Place>) -> Option<&Arc<Group>> {
+    place?.weighed.as_ref()
+}
+
+impl CpuSched {
+    /// Queues `task`, which comes to this CPU to run.
+    pub(super) fn add(&mut self, task: Arc<Task>) {
+        task.clone().in_place(|place| {
+            self.queue.join(weighed(place), task.is_busy());
+            self.queue.push(weighed(place), task);
+        });
+    }
+
+    /// Queues `task`, which this CPU ran and will go on with.
+    pub(super) fn requeue(&mut self, task: Arc<Task>) {
+        task.clone()
+            .in_place(|place| self.queue.push(weighed(place), task));
+    }
+
+    /// The current task `task` turns out to be busy.
+    pub(super) fn turn_busy(&mut self, task: &Task) {
+        task.in_place(|place| self.queue.turn_busy(weighed(place)));
+    }
+
+    /// `task`, which this CPU ran, has nothing to run any more, or not
+    /// here.
+    pub(super) fn leave(&mut self, task: &Task, now: Instant) {
+        task.in_place(|place| {
+            let group = weighed(place);
+            self.queue.leave(group, task.is_busy());
+            for group in group.into_iter().flat_map(Group::limits) {
+                if self.queue.count(group) == 0 && group.give_back(self.id) {
+                    self.add_timer(now, group.clone());
+                }
+            }
+        });
+    }
+
+    /// Counts the `spent` nanoseconds of `task` for its groups.
+    pub(super) fn charge_groups(&mut self, task: &Task, spent: u64) {
+        task.in_place(|place| {
+            self.queue.charge(weighed(place), spent);
+            let Some(place) = place else {
+                return;
+            };
+            place.group.parts[self.id].time.ran(spent);
+            for group in place.weighed.iter().flat_map(Group::limits) {
+                let left = &group.parts[self.id].left;
+                left.fetch_sub(spent as i64, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// Counts a tick that hit `task` for its group.
+    pub(super) fn tick_group(&self, task: &Task, user: bool) {
+        task.in_place(|place| {
+            if let Some(place) = place {
+                place.group.parts[self.id].time.ticked(user);
+            }
+        });
+    }
+
+    /// Works out when the time of `current` is over, which this `cpu`
+    /// runs. If it is, the task stops on its way back to user mode.
+    pub(super) fn ration(&mut self, cpu: &PerCpu, current: &Task, now: Instant) {
+        let left = current.in_place(|place| {
+            let limits = weighed(place).into_iter().flat_map(Group::limits);
+            limits
+                .map(|group| group.parts[self.id].left.load(Ordering::Relaxed))
+                .min()
+        });
+        self.runs_out = None;
+        match left {
+            Some(left) if left > 0 => self.runs_out = Some(now + Duration::from_nanos(left as u64)),
+            Some(_) => {
+                cpu.starved.store(true, Ordering::Relaxed);
+                cpu.need_resched.store(true, Ordering::Relaxed);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Makes `task` one of the group that `place` names, or of the root for
+/// `None`.
+pub fn set_place(task: &Arc<Task>, place: Option<Place>) {
+    let _waking = task.wake_lock.lock();
+    loop {
+        let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
+        let mut sched = cpu.sched.lock();
+        if task.cpu() != cpu.id {
+            continue;
+        }
+        let now = time::now();
+        let runs = ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task));
+        let mut queued = None;
+        if runs {
+            sched.charge(task, now);
+            sched.leave(task, now);
+        } else if task.state() == State::Runnable {
+            queued = task.in_place(|place| {
+                let is = |other: &Task| ptr::eq(other, Arc::as_ptr(task));
+                sched.queue.remove(weighed(place), is)
+            });
+        }
+        task.change_place(place);
+        if runs {
+            task.in_place(|place| sched.queue.join(weighed(place), task.is_busy()));
+            // Its next tick finds out what limits the task has now.
+            sched.runs_out = None;
+        } else if let Some(task) = queued {
+            sched.add(task);
+        }
+        return;
+    }
+}
+
+/// Keeps the current task, which is on its way back to user mode, from
+/// going on while a group it is in has no time left here. A task that is
+/// to end does not wait.
+#[cold]
+pub(super) fn stop_if_starved() {
+    let task = current();
+    let ends = || task.user().is_some_and(signal::ends);
+    loop {
+        let cpu = percpu::this().id;
+        let starved = task.in_place(|place| {
+            let mut limits = weighed(place).into_iter().flat_map(Group::limits);
+            limits
+                .find(|group| group.parts[cpu].left.load(Ordering::Relaxed) <= 0)
+                .cloned()
+        });
+        let Some(group) = starved else {
+            break;
+        };
+        let Err(releases) = group.refill() else {
+            continue;
+        };
+        let released = || group.budget.lock().pool.releases() != releases;
+        group
+            .stopped
+            .wait_until(|| (ends() || released()).then_some(()));
+        if ends() {
+            return;
+        }
+    }
+    if !task.affinity().contains(percpu::this().id) {
+        schedule();
+    }
+    let cpu = percpu::this();
+    let mut sched = cpu.sched.lock();
+    sched.ration(cpu, &task, time::now());
+    sched.arm();
+}

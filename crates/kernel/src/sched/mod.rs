@@ -18,16 +18,13 @@
 //! locks.
 
 mod cputime;
+mod group;
 pub(crate) mod report;
 mod task;
 pub mod timer;
 mod wait;
 
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
 use core::{
     hint::spin_loop,
     ptr,
@@ -36,8 +33,11 @@ use core::{
 };
 
 pub use cputime::{cpu_times, Sample, Split, TICK};
+pub use group::{set_place, Group, Place, Throttling};
 pub use task::{State, Task, TaskId};
 pub use wait::WaitQueue;
+
+use ::cgroup::cpu::RunQueue;
 
 use crate::{
     arch::{Arch, Context, Cpu, CurrentArch, Platform, User},
@@ -72,12 +72,18 @@ fn slice(nice: i32) -> Duration {
     Duration::from_nanos(nanos).clamp(SLICES.0, SLICES.1)
 }
 
+/// How many ticks a busy CPU lets pass before it looks for work to take from
+/// a busier one.
+const BALANCE_TICKS: u32 = 4;
+
 /// The CPUs whose current task is their idle task.
 static IDLE: AtomicU64 = AtomicU64::new(0);
 
 /// One CPU's scheduling state, under its lock in the per-CPU block.
 pub(crate) struct CpuSched {
-    queue: VecDeque<Arc<Task>>,
+    /// The number of the CPU.
+    id: usize,
+    queue: RunQueue<Group, Task>,
     sleepers: BTreeMap<(Instant, TaskId), Arc<Task>>,
     timers: timer::Timers,
     /// When the current task's slice ends. It matters only while another
@@ -96,14 +102,19 @@ pub(crate) struct CpuSched {
     /// When the next tick is due. It stays as it is from one task to the
     /// next, and goes out when it finds the CPU idle.
     tick: Option<Instant>,
+    /// The ticks that hit a task.
+    ticks: u32,
+    /// When a group of the current task has no time left to run it.
+    runs_out: Option<Instant>,
     /// When the timer interrupt will come, if it is armed.
     armed: Option<Instant>,
 }
 
 impl CpuSched {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(id: usize) -> Self {
         Self {
-            queue: VecDeque::new(),
+            id,
+            queue: RunQueue::new(),
             sleepers: BTreeMap::new(),
             timers: timer::Timers::new(),
             slice_end: None,
@@ -113,6 +124,8 @@ impl CpuSched {
             switched_at: Instant::from_nanos(0),
             times: cputime::CpuTimes::ZERO,
             tick: None,
+            ticks: 0,
+            runs_out: None,
             armed: None,
         }
     }
@@ -131,6 +144,7 @@ impl CpuSched {
             .chain(sleeper)
             .chain(self.timers.next())
             .chain(self.tick)
+            .chain(self.runs_out)
             .min()
     }
 
@@ -261,9 +275,17 @@ pub fn yield_now() {
     schedule();
 }
 
-/// Yields if the time slice has run out. The return-to-user path calls it.
+/// Yields if the time slice has run out, and stops while the limits of the
+/// task's control groups leave it no time. The return-to-user path calls it.
 pub fn reschedule_if_needed() {
-    if percpu::this().need_resched.load(Ordering::Relaxed) {
+    let cpu = percpu::this();
+    if !cpu.need_resched.load(Ordering::Relaxed) {
+        return;
+    }
+    if cpu.starved.swap(false, Ordering::Relaxed) {
+        cpu.need_resched.store(false, Ordering::Relaxed);
+        group::stop_if_starved();
+    } else {
         schedule();
     }
 }
@@ -353,7 +375,7 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     task.set_cpu(cpu.id);
     task.set_state(State::Runnable);
     let was_empty = sched.queue.is_empty();
-    sched.queue.push_back(task);
+    sched.add(task);
     if ptr::eq(cpu, percpu::this()) {
         sched.arm();
     } else if was_empty {
@@ -465,17 +487,26 @@ pub(crate) fn on_timer_interrupt(user: bool) {
         }
     }
     let mut sched = cpu.sched.lock();
-    // A slice that ends while nothing waits ends once something does.
-    if sched.slice_end.is_some_and(|end| end <= now) && !sched.queue.is_empty() {
-        sched.slice_end = None;
-        cpu.need_resched.store(true, Ordering::Relaxed);
-    }
     // SAFETY: the current task stays this CPU's until it switches.
     let current = unsafe { &*cpu.current.load(Ordering::Relaxed) };
     let ticked = sched.tick(current, now, user);
+    if current.is_placed() {
+        sched.charge(current, now);
+        sched.ration(cpu, current, now);
+    }
+    // A slice that ends while nothing waits ends once something does.
+    if sched.slice_end.is_some_and(|end| end <= now) && !sched.queue.is_empty() {
+        sched.slice_end = None;
+        cpu.starved.store(false, Ordering::Relaxed);
+        cpu.need_resched.store(true, Ordering::Relaxed);
+    }
     sched.armed = None;
     sched.arm();
+    let balances = ticked && sched.ticks.is_multiple_of(BALANCE_TICKS);
     drop(sched);
+    if balances {
+        balance(cpu);
+    }
     if let (true, Some(thread)) = (ticked, current.user()) {
         thread.process().check_cpu_timers();
     }
@@ -526,6 +557,7 @@ fn schedule() {
     let cpu = percpu::this();
     let mut sched = cpu.sched.lock();
     cpu.need_resched.store(false, Ordering::Relaxed);
+    cpu.starved.store(false, Ordering::Relaxed);
 
     let prev = cpu.current.load(Ordering::Relaxed);
     let prev_state = unsafe { (*prev).state() };
@@ -546,15 +578,21 @@ fn schedule() {
     // The CPU's reference to the current task moves to the queue (if it
     // stays runnable) and to `previous`.
     let prev = unsafe { Arc::from_raw(prev) };
+    let now = time::now();
+    sched.charge(&prev, now);
     if prev_state == State::Running && !prev_idle {
         prev.set_state(State::Runnable);
         if stays {
-            sched.queue.push_back(prev.clone());
+            sched.requeue(prev.clone());
         } else {
+            sched.leave(&prev, now);
             sched.leaving = Some(prev.clone());
         }
+    } else if !prev_idle {
+        sched.leave(&prev, now);
+        prev.busy.store(false, Ordering::Relaxed);
     }
-    let next = match sched.queue.pop_front() {
+    let next = match sched.queue.pop() {
         Some(next) => next,
         None => sched.idle.clone().expect("scheduler not initialized"),
     };
@@ -565,8 +603,10 @@ fn schedule() {
         // its next switch.
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
-    let now = time::now();
-    sched.charge(&prev, now);
+    sched.runs_out = None;
+    if next.is_placed() {
+        sched.ration(cpu, &next, now);
+    }
     if next_idle {
         IDLE.fetch_or(1 << cpu.id, Ordering::AcqRel);
     } else if prev_idle {
@@ -582,9 +622,17 @@ fn schedule() {
     sched.arm();
     let waiting = !sched.queue.is_empty();
 
+    let goes_on = Arc::ptr_eq(&prev, &next);
     let save = prev.saved_sp();
     let next = Arc::into_raw(next);
     cpu.current.store(next.cast_mut(), Ordering::Relaxed);
+    if goes_on {
+        // The weights of control groups made it its turn again.
+        drop(sched);
+        drop(prev);
+        CurrentArch::cpu().restore_interrupts(interrupts);
+        return;
+    }
     sched.previous = Some(prev.clone());
     drop(sched);
     if waiting {
@@ -649,9 +697,10 @@ fn finish_switch() {
         }
     }
     if let Some(task) = leaving {
+        let _waking = task.wake_lock.lock();
         let home = task.cpu();
         let target = percpu::get(choose_cpu(&task, home)).expect("chose a CPU that is not up");
-        enqueue(target, task);
+        enqueue(target, task.clone());
     }
 }
 
@@ -670,17 +719,46 @@ fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
         let Some(mut sched) = other.sched.try_lock() else {
             continue;
         };
-        if let Some(at) = sched
-            .queue
-            .iter()
-            .rposition(|task| task.affinity().contains(cpu.id))
-        {
-            let task = sched.queue.remove(at).expect("found above");
+        let fits = |task: &Task| task.affinity().contains(cpu.id);
+        if let Some(task) = sched.queue.steal(fits) {
             task.set_cpu(cpu.id);
             return Some(task);
         }
     }
     None
+}
+
+/// Takes a task from the CPU that has the most to do, when that leaves this
+/// one, `cpu`, with less than it, or else from the next. Only tasks that
+/// keep a CPU busy count and move: one that wakes for a moment is nothing to
+/// spread. Runs every few ticks, so that tasks that never sleep spread over the CPUs and the
+/// weights of groups hold among those that compete on different ones.
+fn balance(cpu: &PerCpu) {
+    let own = cpu.sched.lock().queue.load();
+    let mut loads = [0; MAX_CPUS];
+    for other in percpu::all().filter(|other| other.id != cpu.id) {
+        loads[other.id] = other.sched.lock().queue.load();
+    }
+    loop {
+        let busiest = (0..MAX_CPUS).max_by_key(|&id| loads[id]).unwrap_or(0);
+        let Some(other) = percpu::get(busiest).filter(|_| loads[busiest] > own) else {
+            return;
+        };
+        let taken = {
+            let mut sched = other.sched.lock();
+            let room = sched.queue.load().saturating_sub(own);
+            let fits = |task: &Task| task.affinity().contains(cpu.id);
+            let taken = sched.queue.take_lighter(room, fits);
+            taken.inspect(|task| task.set_cpu(cpu.id))
+        };
+        if let Some(task) = taken {
+            let mut sched = cpu.sched.lock();
+            sched.add(task);
+            sched.arm();
+            return;
+        }
+        loads[busiest] = 0;
+    }
 }
 
 /// The idle task's loop: run whatever is runnable here or can be taken
@@ -693,7 +771,7 @@ pub fn idle() -> ! {
         let empty = cpu.sched.lock().queue.is_empty();
         if empty {
             match steal(cpu) {
-                Some(task) => cpu.sched.lock().queue.push_back(task),
+                Some(task) => cpu.sched.lock().add(task),
                 None => {
                     CurrentArch::cpu().wait_for_interrupt();
                     continue;
