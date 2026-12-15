@@ -344,17 +344,26 @@ fn waits() {
     step(-HOUR);
 }
 
+/// What the monotonic clock and the counter behind it read at one time, to
+/// within 20 us.
+fn both_clocks() -> (i64, i64) {
+    loop {
+        let (before, raw, after) = (read(MONOTONIC), read(RAW), read(MONOTONIC));
+        if after - before < 20_000 {
+            return (before, raw);
+        }
+    }
+}
+
 /// How much faster the monotonic clock runs than the counter behind it, in
 /// thousandths.
 fn speed() -> i64 {
-    let start = (read(MONOTONIC), read(RAW));
+    let start = both_clocks();
     loop {
-        // The second clock is read between two readings of the first that
-        // are close together.
-        let (before, raw, after) = (read(MONOTONIC), read(RAW), read(MONOTONIC));
+        let (monotonic, raw) = both_clocks();
         let passed = raw - start.1;
-        if passed >= 20_000_000 && after - before < passed / 1000 {
-            return (before - start.0) * 1000 / passed - 1000;
+        if passed >= 20_000_000 {
+            return (monotonic - start.0) * 1000 / passed - 1000;
         }
     }
 }
