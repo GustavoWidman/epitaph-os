@@ -66,6 +66,7 @@ enum Source {
     Complaints(OwnedFd),
     Syslog(OwnedFd),
     Native(OwnedFd),
+    Kernel(File),
     Streams(OwnedFd),
     Stream(Box<Stream>),
     Control(OwnedFd),
@@ -275,6 +276,9 @@ impl Init {
         self.log.syslog_token = self.add(Source::Syslog(endpoints.syslog))?;
         self.add(Source::Native(endpoints.native))?;
         self.add(Source::Streams(endpoints.streams))?;
+        if let Some(kernel) = log::open_kernel() {
+            self.add(Source::Kernel(kernel))?;
+        }
         let control = sockets::unix(wire::SOCKET, libc::SOCK_STREAM)?;
         fs::set_permissions(wire::SOCKET, PermissionsExt::from_mode(0o666))?;
         // SAFETY: no pointers.
@@ -303,6 +307,7 @@ impl Init {
             Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
             Source::Client(client) => (&client.socket, libc::EPOLLIN),
             Source::Paths(_, paths) => (paths.descriptor(), libc::EPOLLIN),
+            Source::Kernel(file) => (file, libc::EPOLLIN),
             Source::Mounts(file) => (file, libc::EPOLLPRI),
             // Their owners add them.
             Source::Socket(_) | Source::Group(_) => {
@@ -409,6 +414,12 @@ impl Init {
                     if !any {
                         break;
                     }
+                }
+            }
+            Source::Kernel(file) => {
+                let mut left = 64;
+                while left > 0 && self.log.read_kernel(file) {
+                    left -= 1;
                 }
             }
             Source::Streams(fd) => {

@@ -95,6 +95,7 @@ impl Reading {
                             }
                         }
                     }
+                    "-k" | "--dmesg" => reading.filter.kernel = true,
                     "-f" | "--follow" => {
                         reading.follow = true;
                         reading.lines = reading.lines.or(Some(LAST));

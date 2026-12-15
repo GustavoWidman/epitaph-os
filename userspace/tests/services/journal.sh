@@ -16,6 +16,13 @@ for field in '"MESSAGE":"grave"' '"PRIORITY":"3"' '"_SYSTEMD_UNIT":"talk.service
     grep -q "$field" /tmp/json || fail "journalctl -o json: $(cat /tmp/json)"
 done
 
+# What the kernel says is there too, and what programs write to its log.
+[ -n "$(journalctl -k -t kernel -n 1 -o cat)" ] || fail "nothing of the kernel"
+echo "<3>writer[5]: back\\slash" > /dev/kmsg
+until_ sh -c 'journalctl -k -p err -t writer -o cat | grep -q slash'
+same "a message by /dev/kmsg" "$(journalctl -b --dmesg -t writer -o cat)" 'back\slash'
+[ -z "$(journalctl -k -u talk)" ] || fail "journalctl -k -u"
+
 # It prints what comes once it follows, which may take it a while.
 : > /tmp/followed
 journalctl -f -n 0 -p err -u talk -o cat > /tmp/followed &

@@ -1,13 +1,15 @@
 //! The journal and everything that arrives for it: services' output, the
 //! sockets of `syslog(3)` and of journald, and the manager's own messages.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
 
-use unit::journal::{native, prefixed, syslog, Entry, Journal, Lines, Output, StreamHeader};
+use unit::journal::{
+    kernel, native, prefixed, syslog, Entry, Journal, Lines, Output, StreamHeader, Transport,
+};
 use unit::manager::Pid;
 use unit::name::Name;
 
@@ -31,6 +33,8 @@ pub struct Log {
     echo: bool,
     /// Which source in the event loop is the socket of `syslog(3)`.
     pub syslog_token: u64,
+    /// The number of the kernel's next message.
+    kernel_next: u64,
     /// What the last message of a socket went into.
     buffer: Vec<u8>,
 }
@@ -66,6 +70,21 @@ impl Endpoints {
     }
 }
 
+/// The kernel's log, if it has one to read from. Programs may write to it as
+/// much as they like from then on.
+pub fn open_kernel() -> Option<File> {
+    let log = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/kmsg")
+        .ok()?;
+    // A container may have something else there.
+    let is_log = |found: &Metadata| found.rdev() == libc::makedev(1, 11);
+    log.metadata().ok().filter(is_log)?;
+    let _ = std::fs::write("/proc/sys/kernel/printk_devkmsg", "on\n");
+    Some(log)
+}
+
 impl Log {
     pub fn new(hostname: String, boot_id: String, command_line: &str) -> Log {
         let has = |word: &str| command_line.split_whitespace().any(|held| held == word);
@@ -90,6 +109,7 @@ impl Log {
             },
             echo: on("systemd.journald.forward_to_console"),
             syslog_token: 0,
+            kernel_next: 0,
             buffer: vec![0; 64 << 10],
         }
     }
@@ -97,11 +117,17 @@ impl Log {
     /// Adds an entry as of this moment.
     pub fn add(&mut self, mut entry: Entry) {
         entry.clock = sys::clock();
+        self.keep(entry);
+    }
+
+    fn keep(&mut self, entry: Entry) {
         if !self.journal.admits(&entry) {
             return;
         }
         let is_managers = entry.pid == Some(1);
-        if self.echo || is_managers && entry.priority <= self.status {
+        // The console has what the kernel said.
+        let echo = self.echo && entry.transport != Transport::Kernel;
+        if echo || is_managers && entry.priority <= self.status {
             let mut line = String::new();
             Output::ShortMonotonic.print(&entry, &self.hostname, &self.boot_id, &mut line);
             if let Some(console) = &mut self.console {
@@ -120,6 +146,32 @@ impl Log {
             None => text.into(),
         };
         self.add(Entry::manager(name, priority, text));
+    }
+
+    /// Takes one message of the kernel's log. Returns whether there may be
+    /// more.
+    pub fn read_kernel(&mut self, log: &mut File) -> bool {
+        let length = match log.read(&mut self.buffer) {
+            Ok(length) => length,
+            // The next one is gone. A read goes on with what is left.
+            Err(error) => return error.raw_os_error() == Some(libc::EPIPE),
+        };
+        let Some((number, mut entry)) = kernel(&self.buffer[..length]) else {
+            return length > 0;
+        };
+        let missed = number.saturating_sub(self.kernel_next);
+        self.kernel_next = number + 1;
+        if missed > 0 {
+            self.say(None, 4, format!("missed {missed} messages of the kernel"));
+        }
+        // What this process says is here by another way.
+        if entry.pid != Some(1) {
+            let now = sys::clock();
+            let ago = now.monotonic.saturating_sub(entry.clock.monotonic);
+            entry.clock.realtime = now.realtime.saturating_sub(ago);
+            self.keep(entry);
+        }
+        true
     }
 
     /// Takes one datagram of a socket. `None` if none is left.
@@ -286,6 +338,7 @@ impl Stream {
                 unit: self.unit.clone(),
                 identifier: self.identifier.clone(),
                 pid,
+                transport: Transport::Stdout,
                 message: text.to_string(),
             });
         }

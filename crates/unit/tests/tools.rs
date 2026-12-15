@@ -7,8 +7,8 @@ use common::{host, Tree};
 use unit::config::exec::LogRate;
 use unit::config::{EmergencyAction, JobMode};
 use unit::journal::{
-    matches, native, prefixed, syslog, Entry, Filter, Journal, Lines, Output, StreamHeader,
-    LINE_MAX,
+    kernel, matches, native, prefixed, syslog, Entry, Filter, Journal, Lines, Output, StreamHeader,
+    Transport, LINE_MAX,
 };
 use unit::journalctl::Reading;
 use unit::manager::{Clock, Event, JobResult, Pid, Request};
@@ -28,6 +28,7 @@ fn entry(unit: &str, priority: u8, message: &str) -> Entry {
         unit: Some(unit.into()),
         identifier: Some("prog".into()),
         pid: Some(42),
+        transport: Transport::Stdout,
         message: message.to_string(),
     }
 }
@@ -172,7 +173,8 @@ fn entries_print_as_journalctl_prints_them() {
     assert_eq!(
         print("json", &one),
         "{\"__REALTIME_TIMESTAMP\":\"1797310528000000\",\"__MONOTONIC_TIMESTAMP\":\"1500000\",\
-         \"_BOOT_ID\":\"b00t\",\"_HOSTNAME\":\"box\",\"PRIORITY\":\"4\",\
+         \"_BOOT_ID\":\"b00t\",\"_HOSTNAME\":\"box\",\"_TRANSPORT\":\"stdout\",\
+         \"PRIORITY\":\"4\",\
          \"_SYSTEMD_UNIT\":\"a.service\",\"SYSLOG_IDENTIFIER\":\"prog\",\"_PID\":\"42\",\
          \"MESSAGE\":\"say \\\"hi\\\"\\tnow\"}\n"
     );
@@ -213,6 +215,41 @@ fn syslog_messages_give_their_priority_name_and_process() {
         assert_eq!(prefixed(plain), (None, plain));
     }
     assert_eq!(syslog("<13>Jän: x".as_bytes()).priority, 5);
+}
+
+#[test]
+fn messages_of_the_kernel_say_when_they_came_and_from_whom() {
+    let read = |text: &str| {
+        let (number, entry) = kernel(text.as_bytes())?;
+        assert_eq!(entry.transport, Transport::Kernel);
+        let identifier = entry.identifier.as_deref().map(str::to_string);
+        let who = (identifier, entry.pid);
+        Some((
+            number,
+            entry.clock.monotonic,
+            entry.priority,
+            who,
+            entry.message,
+        ))
+    };
+    let who = |name: &str, pid| (Some(name.to_string()), pid);
+    let said = |text: &str| text.to_string();
+    let device = "4,339,5140900,-;e1000: link\n SUBSYSTEM=pci\n DEVICE=+pci:0000:00:1f.6\n";
+    assert_eq!(
+        read(device),
+        Some((339, 5_140_900, 4, who("kernel", None), said("e1000: link")))
+    );
+    assert_eq!(
+        read("30,7,1,-,caller=T1;udevd[12]: a\\x0ab \\x5cx41 \\xzz\n"),
+        Some((7, 1, 6, who("udevd", Some(12)), said("a\nb \\x41 \\xzz")))
+    );
+    assert_eq!(
+        read("12,0,0,-;no name\n"),
+        Some((0, 0, 4, (None, None), said("no name")))
+    );
+    for wrong in ["", "6,1,2,-", "6,1;x", "six,1,2,-;x"] {
+        assert_eq!(read(wrong), None, "{wrong}");
+    }
 }
 
 #[test]
@@ -288,6 +325,11 @@ fn journalctl_reads_its_options() {
     assert_eq!(reading.filter.identifiers, ["cron"]);
     assert_eq!(read("--lines=all -b 0").unwrap().unwrap().lines, None);
     assert_eq!(read("--flush"), Ok(None));
+    let of_kernel = read("-kb").unwrap().unwrap().filter;
+    let mut message = entry("a.service", 4, "");
+    assert!(!of_kernel.admits(&message));
+    message.transport = Transport::Kernel;
+    assert!(of_kernel.admits(&message));
     for line in [
         "-u", "-b -1", "-p loud", "-o xml", "-n x", "--frob", "_PID=1",
     ] {
