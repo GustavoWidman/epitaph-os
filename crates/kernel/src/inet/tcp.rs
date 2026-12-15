@@ -28,13 +28,14 @@ use net::{
     wire::tcp::Flags,
     Bytes,
 };
-use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
+use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
-    errno, filter::Filter, flow_hash, initial_sequence, next_inode, now, ports::Entry, Common,
-    Family, Path, Queue,
+    errno, filter::Filter, flow_hash, initial_sequence, now, ports::Entry, Common, Family, Path,
+    Queue,
 };
 use crate::{
+    fs::nameless::socket_inode,
     namespace::{Net, NetNs},
     netdev::ioctl,
     poll::Head,
@@ -229,7 +230,7 @@ pub struct TcpSocket {
     /// in nanoseconds of the stack's clock; 0 before. Read without the
     /// lock when a new connection looks for addresses.
     time_wait_since: AtomicU64,
-    ino: u64,
+    inode: OwnedInode,
 }
 
 /// What a send copies from.
@@ -307,7 +308,7 @@ impl TcpSocket {
             }),
             head: Arc::new(Head::new()),
             time_wait_since: AtomicU64::new(0),
-            ino: next_inode(),
+            inode: socket_inode(),
         })
     }
 
@@ -1333,7 +1334,7 @@ impl TcpSocket {
             send_queue,
             receive_queue,
             uid: state.options.common.uid,
-            inode: if state.released { 0 } else { self.ino },
+            inode: if state.released { 0 } else { self.inode.ino },
             v6: self.family == Family::V6,
         }
     }
@@ -1503,10 +1504,10 @@ impl FileOps for TcpSocket {
     }
 
     fn name(&self) -> Vec<u8> {
-        format!("socket:[{}]", self.ino).into_bytes()
+        format!("socket:[{}]", self.inode.ino).into_bytes()
     }
 
-    fn inode(&self) -> AnonymousInode {
-        super::socket_inode(self.ino)
+    fn owned(&self) -> Option<&OwnedInode> {
+        Some(&self.inode)
     }
 }

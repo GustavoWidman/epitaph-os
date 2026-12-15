@@ -16,9 +16,9 @@ use super::{
 };
 use crate::{
     cgroup,
+    fs::nameless,
     mm::{VirtAddr, PAGE_SIZE},
     namespace::{self, Namespace, NetNs, PidNs, TimeNs},
-    pipe,
     process::{self, capable, current, events_of, Events, Mm, Pid, Process, Thread},
     sched::Task,
     terminal::job,
@@ -395,7 +395,7 @@ pub(super) fn fd_file(pid: Pid, fd: i32) -> Result<vfs::Path> {
     let file = open_file(pid, fd)?;
     match file.path() {
         Some(path) => Ok(path.clone()),
-        None => pipe::nameless(&file).ok_or(Errno::ENXIO),
+        None => nameless::location(&file).ok_or(Errno::ENXIO),
     }
 }
 

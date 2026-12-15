@@ -19,10 +19,11 @@ use net::{
     wire::udp,
     Bytes, Payload,
 };
-use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
+use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
-use super::{destination, filter::Filter, next_inode, ports::Entry, Common, Family, Queue};
+use super::{destination, filter::Filter, ports::Entry, Common, Family, Queue};
 use crate::{
+    fs::nameless::socket_inode,
     namespace::{Net, NetNs},
     netdev::ioctl,
     poll::Head,
@@ -167,7 +168,7 @@ pub struct UdpSocket {
     pub net: NetNs,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
-    ino: u64,
+    inode: OwnedInode,
 }
 
 impl UdpSocket {
@@ -191,7 +192,7 @@ impl UdpSocket {
                 filter: Filter::default(),
             }),
             head: Arc::new(Head::new()),
-            ino: next_inode(),
+            inode: socket_inode(),
         })
     }
 
@@ -491,7 +492,7 @@ impl UdpSocket {
             send_queue: 0,
             receive_queue: state.inbox.queued() as u32,
             uid: state.options.uid,
-            inode: self.ino,
+            inode: self.inode.ino,
             v6: self.family == Family::V6,
         }
     }
@@ -579,10 +580,10 @@ impl FileOps for UdpSocket {
     }
 
     fn name(&self) -> Vec<u8> {
-        format!("socket:[{}]", self.ino).into_bytes()
+        format!("socket:[{}]", self.inode.ino).into_bytes()
     }
 
-    fn inode(&self) -> AnonymousInode {
-        super::socket_inode(self.ino)
+    fn owned(&self) -> Option<&OwnedInode> {
+        Some(&self.inode)
     }
 }

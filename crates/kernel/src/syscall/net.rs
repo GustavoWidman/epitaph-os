@@ -145,7 +145,7 @@ impl AnySocket {
         };
         socket.bind(address_in(name)?, |path| {
             with_caller(|caller| {
-                let mode = S_IFSOCK | 0o777;
+                let mode = S_IFSOCK | socket.perm();
                 vfs().mknodat(caller, AT_FDCWD, path, mode, Dev::default())?;
                 vfs().lookup(caller, AT_FDCWD, path, AtFlags::AT_SYMLINK_NOFOLLOW)
             })

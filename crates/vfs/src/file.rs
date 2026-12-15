@@ -16,8 +16,8 @@ use crate::inode::holder_of;
 use crate::inotify;
 use crate::path::{Path, STATX_BASIC_STATS};
 use crate::{
-    Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Result, SetAttr, SleepyMutex, TimeSet,
-    WriteAt, PAGE_SIZE,
+    Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Metadata, Result, SetAttr, SleepyMutex,
+    TimeSet, WriteAt, PAGE_SIZE,
 };
 
 /// What the kernel implements for a file whose data does not live in an
@@ -120,7 +120,13 @@ pub trait FileOps: Send + Sync + Any {
 
     /// The inode `fstat` shows for a file without a path.
     fn inode(&self) -> AnonymousInode {
-        AnonymousInode::ANON
+        self.owned().map_or(AnonymousInode::ANON, OwnedInode::shown)
+    }
+
+    /// The inode of a file without a path whose owner and permissions can
+    /// be changed, as those of a pipe and of a socket.
+    fn owned(&self) -> Option<&OwnedInode> {
+        None
     }
 }
 
@@ -171,6 +177,77 @@ impl AnonymousInode {
         statx.stx_dev_major = self.dev.major;
         statx.stx_dev_minor = self.dev.minor;
         statx
+    }
+}
+
+/// The inode of a file without a path that belongs to someone, with no size
+/// and no times.
+pub struct OwnedInode {
+    pub file_type: FileType,
+    pub dev: Dev,
+    pub ino: u64,
+    uid: AtomicU32,
+    gid: AtomicU32,
+    perm: AtomicU32,
+}
+
+impl OwnedInode {
+    /// One of root's, for a kernel that sets the owner later.
+    pub const fn new(file_type: FileType, dev: Dev, ino: u64, perm: u32) -> OwnedInode {
+        OwnedInode {
+            file_type,
+            dev,
+            ino,
+            uid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
+            perm: AtomicU32::new(perm),
+        }
+    }
+
+    pub fn set_owner(&self, uid: u32, gid: u32) {
+        self.uid.store(uid, Ordering::Relaxed);
+        self.gid.store(gid, Ordering::Relaxed);
+    }
+
+    pub fn perm(&self) -> u32 {
+        self.perm.load(Ordering::Relaxed)
+    }
+
+    pub fn metadata(&self) -> Metadata {
+        Metadata {
+            uid: self.uid.load(Ordering::Relaxed),
+            gid: self.gid.load(Ordering::Relaxed),
+            ..Metadata::kept_by_kernel(self.ino, self.file_type, self.perm())
+        }
+    }
+
+    /// Changes whose it is and its permissions. Times are not kept, and
+    /// there is no size to set.
+    pub fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        if attr.size.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        for (field, value) in [
+            (&self.uid, attr.uid),
+            (&self.gid, attr.gid),
+            (&self.perm, attr.perm),
+        ] {
+            if let Some(value) = value {
+                field.store(value, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn shown(&self) -> AnonymousInode {
+        let meta = self.metadata();
+        AnonymousInode {
+            mode: meta.mode(),
+            dev: self.dev,
+            ino: self.ino,
+            uid: meta.uid,
+            gid: meta.gid,
+        }
     }
 }
 
