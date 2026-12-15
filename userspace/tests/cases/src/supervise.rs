@@ -1,8 +1,9 @@
 //! What a program that looks after others uses: pidfds, `clone3`, and
 //! waiting for readiness with a deadline.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::identity::must;
@@ -119,10 +120,15 @@ pub fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// A child that sleeps until a signal ends it.
 pub fn sleeper() -> sys::Pid {
-    sys::spawn(|| loop {
+    sys::spawn(pause)
+}
+
+/// Sleeps until a signal ends the process.
+pub fn pause() -> c_int {
+    loop {
         // SAFETY: plain libc call.
         unsafe { sys::pause() };
-    })
+    }
 }
 
 /// Kills and reaps a child.
@@ -137,4 +143,58 @@ pub fn put_down(child: sys::Pid) {
 pub fn close(fd: i32) {
     // SAFETY: the caller is done with the descriptor.
     unsafe { sys::close(fd) };
+}
+
+/// Memory that the children of the caller share with it: `N` counters.
+pub fn shared<const N: usize>() -> &'static [AtomicU64; N] {
+    extern "C" {
+        fn mmap(
+            at: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            off: i64,
+        ) -> *mut c_void;
+    }
+    const PROT_READ_WRITE: c_int = 3;
+    const MAP_SHARED_ANONYMOUS: c_int = 0x21;
+    let len = size_of::<[AtomicU64; N]>();
+    // SAFETY: a new mapping, which is never unmapped. It starts zeroed,
+    // aligned to a page.
+    unsafe {
+        let at = mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ_WRITE,
+            MAP_SHARED_ANONYMOUS,
+            -1,
+            0,
+        );
+        if at as isize == -1 {
+            fail(format!("mmap failed with error {}", sys::errno()));
+        }
+        &*at.cast()
+    }
+}
+
+/// Counts in `counter` without end.
+pub fn count(counter: &AtomicU64) -> c_int {
+    loop {
+        counter.fetch_add(1, Ordering::Relaxed);
+        std::hint::spin_loop();
+    }
+}
+
+/// Waits until `counter` goes up.
+pub fn until_counted(what: &str, counter: &AtomicU64) {
+    let before = counter.load(Ordering::Relaxed);
+    until(what, || counter.load(Ordering::Relaxed) > before);
+}
+
+/// Whether `counter` stays as it is for a while.
+pub fn stands(counter: &AtomicU64) -> bool {
+    let before = counter.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(30));
+    counter.load(Ordering::Relaxed) == before
 }
