@@ -1,0 +1,274 @@
+//! The sockets, FIFOs and special files of socket units.
+
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io;
+use std::mem;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{chown, symlink, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use unit::config::socket::{Address, Listen, Socket};
+
+use super::child::make_directories;
+use crate::sys::{self, c_string, check, set_option};
+use crate::users;
+
+/// Opens everything a socket unit listens on, with its names.
+pub fn listen(unit: &str, socket: &Socket) -> io::Result<Vec<(OwnedFd, String)>> {
+    let name = socket.fd_name.as_deref().unwrap_or(unit);
+    let mut open = Vec::new();
+    for listen in &socket.listen {
+        let fd = one(listen, socket).map_err(|error| {
+            io::Error::new(error.kind(), format!("listen on {listen}: {error}"))
+        })?;
+        open.push((fd, name.to_string()));
+    }
+    if let Some(path) = socket.listen.iter().find_map(Listen::path) {
+        for link in &socket.symlinks {
+            let _ = fs::remove_file(link);
+            if let Some(parent) = Path::new(link).parent().and_then(Path::to_str) {
+                make_directories(parent)?;
+            }
+            symlink(path, link)?;
+        }
+    }
+    Ok(open)
+}
+
+fn one(listen: &Listen, socket: &Socket) -> io::Result<OwnedFd> {
+    if let Some(path) = listen.path() {
+        if let Some(parent) = Path::new(path).parent() {
+            fs::DirBuilder::new().recursive(true).create(parent)?;
+            if fs::metadata(parent)?.permissions().mode() & 0o7777 != socket.directory_mode {
+                // Only a directory that was made for the socket.
+                let empty = fs::read_dir(parent)?.next().is_none();
+                if empty && parent != Path::new("/run") {
+                    let mode = Permissions::from_mode(socket.directory_mode);
+                    fs::set_permissions(parent, mode)?;
+                }
+            }
+        }
+    }
+    let fd = match listen {
+        Listen::Stream(address) => bind(address, libc::SOCK_STREAM, socket)?,
+        Listen::Datagram(address) => bind(address, libc::SOCK_DGRAM, socket)?,
+        Listen::Sequential(address) => bind(address, libc::SOCK_SEQPACKET, socket)?,
+        Listen::Fifo(path) => fifo(path)?,
+        Listen::Special(path) => {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(socket.writable)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(path)?;
+            file.into()
+        }
+        Listen::Netlink { family, groups } => netlink(family, *groups)?,
+    };
+    if let Some(path) = listen.path() {
+        let missing = |what: &str, name: &str| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("there is no {what} {name}"),
+            )
+        };
+        let user = match &socket.user {
+            Some(name) => Some(users::user(name).ok_or_else(|| missing("user", name))?),
+            None => None,
+        };
+        let group = match &socket.group {
+            Some(name) => Some(users::group(name).ok_or_else(|| missing("group", name))?),
+            None => user.as_ref().map(|user| user.gid),
+        };
+        fs::set_permissions(path, Permissions::from_mode(socket.mode))?;
+        chown(path, user.map(|user| user.uid), group)?;
+    }
+    Ok(fd)
+}
+
+fn fifo(path: &str) -> io::Result<OwnedFd> {
+    let name = c_string(path);
+    // SAFETY: `name` outlives the call.
+    match check(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    // Open for writing too, so that it never reads as at its end.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_fifo() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "not a FIFO"));
+    }
+    Ok(file.into())
+}
+
+/// The families `ListenNetlink=` names.
+const NETLINK: [(&str, i32); 10] = [
+    ("route", libc::NETLINK_ROUTE),
+    ("inet-diag", libc::NETLINK_INET_DIAG),
+    ("xfrm", libc::NETLINK_XFRM),
+    ("audit", libc::NETLINK_AUDIT),
+    ("fib-lookup", libc::NETLINK_FIB_LOOKUP),
+    ("netfilter", libc::NETLINK_NETFILTER),
+    ("dnrtmsg", libc::NETLINK_DNRTMSG),
+    ("kobject-uevent", libc::NETLINK_KOBJECT_UEVENT),
+    ("generic", libc::NETLINK_GENERIC),
+    ("scsitransport", libc::NETLINK_SCSITRANSPORT),
+];
+
+fn netlink(family: &str, groups: u32) -> io::Result<OwnedFd> {
+    let number = NETLINK
+        .iter()
+        .find(|(name, _)| *name == family)
+        .map(|(_, number)| *number)
+        .or_else(|| family.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no such netlink family"))?;
+    let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: zeroes are a valid address, which outlives the call.
+    unsafe {
+        let fd = sys::owned(libc::socket(libc::AF_NETLINK, kind, number))?;
+        let mut address: libc::sockaddr_nl = mem::zeroed();
+        address.nl_family = libc::AF_NETLINK as _;
+        address.nl_groups = groups;
+        set_option(&fd, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
+        let size = mem::size_of_val(&address) as libc::socklen_t;
+        check(libc::bind(
+            fd.as_raw_fd(),
+            (&raw const address).cast(),
+            size,
+        ))?;
+        Ok(fd)
+    }
+}
+
+fn bind(address: &Address, kind: i32, socket: &Socket) -> io::Result<OwnedFd> {
+    let address = match address {
+        Address::Unix(path) => return bind_unix(path, kind, socket),
+        Address::Ip(address) => *address,
+        Address::Any(port) => {
+            // Where there is no IPv6, any IPv4 address is what is left.
+            let six = bind_ip(SocketAddr::from(([0u16; 8], *port)), kind, socket);
+            match six {
+                Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+                    SocketAddr::from(([0, 0, 0, 0], *port))
+                }
+                result => return result,
+            }
+        }
+    };
+    bind_ip(address, kind, socket)
+}
+
+fn bind_ip(address: SocketAddr, kind: i32, socket: &Socket) -> io::Result<OwnedFd> {
+    let domain = match address {
+        SocketAddr::V4(_) => libc::AF_INET,
+        SocketAddr::V6(_) => libc::AF_INET6,
+    };
+    let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: no pointers.
+    let fd = sys::owned(unsafe { libc::socket(domain, kind | flags, 0) })?;
+    set_option(&fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    for (wanted, level, option) in [
+        (socket.reuse_port, libc::SOL_SOCKET, libc::SO_REUSEPORT),
+        (socket.keep_alive, libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+        (socket.no_delay, libc::IPPROTO_TCP, libc::TCP_NODELAY),
+        (socket.free_bind, libc::IPPROTO_IP, libc::IP_FREEBIND),
+    ] {
+        if wanted {
+            set_option(&fd, level, option, 1)?;
+        }
+    }
+    if let (SocketAddr::V6(_), Some(only)) = (address, socket.v6_only) {
+        let only = i32::from(only);
+        set_option(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, only)?;
+    }
+    match address {
+        SocketAddr::V4(address) => {
+            // SAFETY: zeroes are a valid address.
+            let mut raw: libc::sockaddr_in = unsafe { mem::zeroed() };
+            raw.sin_family = libc::AF_INET as _;
+            raw.sin_port = address.port().to_be();
+            raw.sin_addr.s_addr = u32::from_ne_bytes(address.ip().octets());
+            bind_raw(&fd, &raw, mem::size_of_val(&raw))?;
+        }
+        SocketAddr::V6(address) => {
+            // SAFETY: zeroes are a valid address.
+            let mut raw: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+            raw.sin6_family = libc::AF_INET6 as _;
+            raw.sin6_port = address.port().to_be();
+            raw.sin6_addr.s6_addr = address.ip().octets();
+            raw.sin6_scope_id = address.scope_id();
+            bind_raw(&fd, &raw, mem::size_of_val(&raw))?;
+        }
+    }
+    ready(fd, kind, socket)
+}
+
+fn bind_raw<T>(fd: &OwnedFd, address: &T, size: usize) -> io::Result<()> {
+    // SAFETY: `address` is a socket address of at least `size` bytes and
+    // outlives the call.
+    let result = unsafe { libc::bind(fd.as_raw_fd(), (&raw const *address).cast(), size as _) };
+    check(result).map(drop)
+}
+
+/// Binds a Unix socket to a path, or to an abstract name after an `@`.
+pub fn unix(path: &str, kind: i32) -> io::Result<OwnedFd> {
+    // SAFETY: zeroes are a valid address.
+    let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as _;
+    let name = OsStr::new(path).as_bytes();
+    if name.len() >= address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path is too long",
+        ));
+    }
+    for (to, from) in address.sun_path.iter_mut().zip(name) {
+        *to = *from as libc::c_char;
+    }
+    let mut size = mem::offset_of!(libc::sockaddr_un, sun_path) + name.len();
+    if path.starts_with('@') {
+        address.sun_path[0] = 0;
+    } else {
+        size += 1;
+        // A socket left from before is in the way. Anything else is not ours.
+        if fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket()) {
+            fs::remove_file(path)?;
+        }
+    }
+    let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: no pointers.
+    let fd = sys::owned(unsafe { libc::socket(libc::AF_UNIX, kind | flags, 0) })?;
+    bind_raw(&fd, &address, size)?;
+    Ok(fd)
+}
+
+fn bind_unix(path: &str, kind: i32, socket: &Socket) -> io::Result<OwnedFd> {
+    let fd = unix(path, kind)?;
+    if socket.pass_credentials {
+        set_option(&fd, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
+    }
+    ready(fd, kind, socket)
+}
+
+fn ready(fd: OwnedFd, kind: i32, socket: &Socket) -> io::Result<OwnedFd> {
+    for (size, option) in [
+        (socket.receive_buffer, libc::SO_RCVBUF),
+        (socket.send_buffer, libc::SO_SNDBUF),
+    ] {
+        if let Some(size) = size {
+            let size = i32::try_from(size).unwrap_or(i32::MAX);
+            set_option(&fd, libc::SOL_SOCKET, option, size)?;
+        }
+    }
+    if kind != libc::SOCK_DGRAM {
+        // SAFETY: no pointers.
+        check(unsafe { libc::listen(fd.as_raw_fd(), socket.backlog) })?;
+    }
+    Ok(fd)
+}

@@ -1,0 +1,20 @@
+[package]
+name = "init"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+abi = { path = "../../crates/abi" }
+bpf = { path = "../../crates/bpf" }
+libc = "0.2"
+unit = { path = "../../crates/unit" }
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+strip = true
+lto = true
+codegen-units = 1
