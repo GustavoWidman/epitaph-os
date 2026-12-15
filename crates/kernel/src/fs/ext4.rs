@@ -270,6 +270,8 @@ struct Shared {
     orphans: SpinLock<BTreeSet<u32>>,
     /// Wakes the flusher before its interval ends.
     kick: AtomicBool,
+    /// Files the flusher writes back at once, without a commit.
+    soon: SpinLock<BTreeSet<u32>>,
     flusher: sched::WaitQueue,
     stop: AtomicBool,
     /// The mounts of it in the tree.
@@ -430,13 +432,24 @@ impl Shared {
 
     /// Writes back every file with dirty pages or times, and waits for the
     /// writebacks others have in flight.
+    fn write_back_all(&self) -> Result<(), Errno> {
+        let nodes: Vec<Arc<Node>> = self.dirty.lock().values().cloned().collect();
+        self.write_back_files(&nodes)
+    }
+
+    /// Has the flusher write the file `ino` back now.
+    fn write_back_soon(&self, ino: u32) {
+        self.soon.lock().insert(ino);
+        self.flusher.wake_all();
+    }
+
+    /// Writes back `nodes`, which are in inode order.
     ///
     /// The files go in waves, each file's data sent before the wave waits
     /// for any, so their writes reach the disk together. A wave holds its
     /// files' writeback locks, taken in inode order like every other
     /// holder of more than one.
-    fn write_back_all(&self) -> Result<(), Errno> {
-        let nodes: Vec<Arc<Node>> = self.dirty.lock().values().cloned().collect();
+    fn write_back_files(&self, nodes: &[Arc<Node>]) -> Result<(), Errno> {
         let mut result = Ok(());
         for wave in nodes.chunks(WRITEBACK_WAVE) {
             let mut pending = Vec::with_capacity(wave.len());
@@ -675,18 +688,41 @@ impl Shared {
 }
 
 /// Runs the flusher of `shared`: a commit every [`COMMIT_INTERVAL`] that
-/// something changed, and whenever a writer kicks it.
+/// something changed, and whenever a writer kicks it. Between commits it
+/// writes back the files [`Shared::write_back_soon`] names.
 fn flusher(shared: Arc<Shared>) {
+    let mut deadline = time::now() + COMMIT_INTERVAL;
     loop {
-        let deadline = time::now() + COMMIT_INTERVAL;
-        shared.flusher.wait_until_deadline(Some(deadline), || {
-            (shared.kick.swap(false, Ordering::AcqRel) || shared.stop.load(Ordering::Acquire))
-                .then_some(())
-        });
+        let commit = shared
+            .flusher
+            .wait_until_deadline(Some(deadline), || {
+                if shared.kick.swap(false, Ordering::AcqRel) || shared.stop.load(Ordering::Acquire)
+                {
+                    return Some(true);
+                }
+                (!shared.soon.lock().is_empty()).then_some(false)
+            })
+            .unwrap_or(true);
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
+        let soon = core::mem::take(&mut *shared.soon.lock());
+        let commit = commit || time::now() >= deadline;
+        if commit {
+            deadline = time::now() + COMMIT_INTERVAL;
+        }
         if shared.read_only.load(Ordering::Relaxed) {
+            continue;
+        }
+        if !commit {
+            let nodes: Vec<Arc<Node>> = {
+                let dirty = shared.dirty.lock();
+                soon.iter()
+                    .filter_map(|ino| dirty.get(ino).cloned())
+                    .collect()
+            };
+            // An error is the file's next `fsync`'s to tell.
+            let _ = shared.write_back_files(&nodes);
             continue;
         }
         if let Err(err) = shared.sync() {
@@ -846,6 +882,7 @@ fn start(
         reserved: AtomicU64::new(0),
         orphans: SpinLock::new(BTreeSet::new()),
         kick: AtomicBool::new(false),
+        soon: SpinLock::new(BTreeSet::new()),
         flusher: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
         mounts: AtomicUsize::new(1),
@@ -1174,6 +1211,9 @@ struct Node {
     io: Mutex<()>,
     /// Shared mappings that may store to the file.
     writable_maps: AtomicUsize,
+    /// A truncate to nothing cut contents, and no writer closed the file
+    /// since.
+    emptied: AtomicBool,
     me: Weak<Node>,
 }
 
@@ -1215,6 +1255,7 @@ impl Node {
             names: SpinLock::new(BTreeMap::new()),
             io: Mutex::new(()),
             writable_maps: AtomicUsize::new(0),
+            emptied: AtomicBool::new(false),
             me: me.clone(),
         });
         nodes.insert(ino, node.clone());
@@ -1957,7 +1998,11 @@ impl Inode for Node {
         if let Some(size) = attr.size {
             self.data()?;
             let _io = self.io.lock();
+            let had_contents = self.size() > 0;
             self.truncate(size, now)?;
+            if size == 0 && had_contents {
+                self.emptied.store(true, Ordering::Release);
+            }
         }
         let time = |set: Option<TimeSet>| {
             set.map(|set| match set {
@@ -2289,6 +2334,17 @@ impl Inode for Node {
 
     fn unmap_writable(&self) {
         self.writable_maps.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Starts writing back a file that was emptied and written again.
+    /// Programs replace a file's contents that way without an `fsync`, and
+    /// the next commit, which may be another file's, makes the empty file
+    /// durable: the sooner the new contents follow, the fewer crashes find
+    /// it empty. Linux starts the writeback at the same point.
+    fn writer_closed(&self) {
+        if self.emptied.swap(false, Ordering::AcqRel) {
+            self.shared.write_back_soon(self.ino);
+        }
     }
 
     fn tracks_writes(&self) -> bool {
