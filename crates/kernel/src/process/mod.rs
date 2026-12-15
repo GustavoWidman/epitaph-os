@@ -279,6 +279,12 @@ pub struct Controls {
     /// `CAP_SYS_PTRACE` lets another look into it: `PR_SET_DUMPABLE` says
     /// so, and so does a change of who it acts as.
     pub undumpable: AtomicBool,
+    /// `/proc/<pid>/oom_score_adj`, which children inherit: how willingly
+    /// the process would be killed for memory. The kernel kills none.
+    pub oom_score_adj: AtomicI32,
+    /// The least `oom_score_adj` the process may give itself without
+    /// `CAP_SYS_RESOURCE`: what one with it last set.
+    pub oom_score_adj_min: AtomicI32,
 }
 
 impl Process {

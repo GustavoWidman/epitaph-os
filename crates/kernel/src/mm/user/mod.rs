@@ -7,7 +7,10 @@ mod file;
 mod object;
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::ops::Range;
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use abi::{Errno, ProtFlags};
 use vfs::MountFlags;
@@ -32,6 +35,9 @@ pub const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 pub const STACK_SIZE: u64 = 8 << 20;
 /// Mappings placed anywhere go top-down from here.
 pub const MMAP_BASE: u64 = STACK_TOP - (256 << 20);
+/// How many mappings `mmap` gives an address space, which
+/// `/proc/sys/vm/max_map_count` sets.
+pub static MAP_COUNT: AtomicUsize = AtomicUsize::new(65530);
 
 pub(super) fn init() {
     object::init_zero_page();
@@ -311,6 +317,9 @@ impl AddressSpace {
             }
             Placement::Anywhere => self.find_gap(len, MMAP_BASE).ok_or(Errno::ENOMEM)?,
         };
+        if self.vmas.len() > MAP_COUNT.load(Ordering::Relaxed) {
+            return Err(Errno::ENOMEM);
+        }
         let backing = match (sharing, backing) {
             (Sharing::Shared, Backing::Anonymous) => Backing::Object {
                 object: Arc::new(SharedAnonymous::new(len / PAGE_SIZE as u64)),

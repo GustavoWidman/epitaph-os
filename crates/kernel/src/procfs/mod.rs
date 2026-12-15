@@ -1,5 +1,5 @@
-//! procfs: a read-only filesystem whose files the kernel writes when they
-//! are read.
+//! procfs: a filesystem whose files the kernel writes when they are read. A
+//! few take writes, which change what they show.
 //!
 //! Every node is a [`Node`] value, made afresh by each lookup: the root
 //! lists the system files, `self`, and one directory per process;
@@ -19,8 +19,8 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 
 use abi::{Errno, Timespec};
 use vfs::{
-    Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Path, PollHead, Result, SetAttr,
-    WriteAt,
+    Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, Path, PollHead, Result,
+    SetAttr, WriteAt,
 };
 
 use crate::process::{self, current, Pid};
@@ -163,6 +163,15 @@ impl Node {
         }
     }
 
+    /// Whether it is a file that takes writes.
+    fn writable(self) -> bool {
+        match self {
+            Node::File(File::System { write, .. }) => write.is_some(),
+            Node::File(File::Pid(_, file)) => pid::writable(file),
+            _ => false,
+        }
+    }
+
     fn text(self) -> Result<Vec<u8>> {
         match self {
             Node::File(File::System { text, .. }) => Ok(text().into_bytes()),
@@ -179,7 +188,7 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Fds(_)) => (0o500, 2),
             Node::Dir(_) => (0o555, 2),
             Node::File(File::Pid(_, pid::File::Environ)) => (0o400, 1),
-            Node::File(File::System { write: Some(_), .. }) => (0o644, 1),
+            _ if node.writable() => (0o644, 1),
             Node::File(_) => (0o444, 1),
             Node::Link(_) => (0o777, 1),
         };
@@ -240,19 +249,19 @@ impl Inode for ProcInode {
             ..SetAttr::default()
         };
         match self.0 {
-            Node::File(File::System { write: Some(_), .. }) if *attr == truncation => Ok(()),
+            node if node.writable() && *attr == truncation => Ok(()),
             _ => Err(Errno::EPERM),
         }
     }
 
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
-        let Node::File(File::System {
-            write: Some(write), ..
-        }) = self.0
-        else {
-            return Err(Errno::EINVAL);
-        };
-        write(buf)?;
+        match self.0 {
+            Node::File(File::System {
+                write: Some(write), ..
+            }) => write(buf)?,
+            Node::File(File::Pid(pid, file)) => pid::write(pid, file, buf)?,
+            _ => return Err(Errno::EINVAL),
+        }
         let offset = match at {
             WriteAt::Offset(offset) => offset,
             WriteAt::End => 0,
@@ -288,6 +297,14 @@ impl Inode for ProcInode {
             _ => return Err(Errno::ENOTDIR),
         };
         Ok(Arc::new(ProcInode(node)))
+    }
+
+    /// A name that is not there cannot be made either.
+    fn create(&self, _name: &[u8], _new: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        match self.0 {
+            Node::Dir(_) => Err(Errno::ENOENT),
+            _ => Err(Errno::ENOTDIR),
+        }
     }
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
