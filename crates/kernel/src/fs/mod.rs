@@ -2,6 +2,7 @@
 //! devfs on `/dev`, and a tmpfs mounted nowhere for `memfd_create`. Disks
 //! mount as [`ext4`].
 
+pub mod attributes;
 pub mod devpts;
 pub mod ext4;
 
