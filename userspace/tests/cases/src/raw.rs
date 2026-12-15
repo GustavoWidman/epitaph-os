@@ -90,6 +90,7 @@ numbers! {
     listmount 458 458
     listxattr 194 11
     lsetxattr 189 6
+    lseek 8 62
     madvise 28 233
     mbind 237 235
     membarrier 324 283
