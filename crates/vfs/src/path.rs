@@ -62,7 +62,7 @@ impl Path {
     }
 
     pub fn file_type(&self) -> FileType {
-        self.metadata().file_type
+        self.dentry.file_type()
     }
 
     pub fn is_dir(&self) -> bool {
