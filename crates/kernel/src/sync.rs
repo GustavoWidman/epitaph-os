@@ -106,6 +106,12 @@ impl<T> IrqSpinLock<T> {
     }
 }
 
+impl<T: Default> Default for IrqSpinLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
 pub struct IrqSpinLockGuard<'a, T> {
     lock: &'a IrqSpinLock<T>,
     interrupts_enabled: bool,

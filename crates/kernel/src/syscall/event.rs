@@ -13,7 +13,7 @@ use vfs::{Access, FileOps, OpenFile, PollEvents};
 use super::{
     poll::with_sigmask,
     read_path,
-    time::{deadline_after, read_duration, timespec},
+    time::{deadline_after, duration, read_duration, timespec},
     with_caller, Result,
 };
 use crate::{
@@ -238,12 +238,6 @@ pub fn timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> Result {
     }
     let timer = timerfd(fd)?;
     let spec: Itimerspec = uaccess::read(new)?;
-    let duration = |spec: abi::Timespec| {
-        if spec.tv_sec < 0 || !(0..1_000_000_000).contains(&spec.tv_nsec) {
-            return Err(Errno::EINVAL);
-        }
-        Ok(Duration::new(spec.tv_sec as u64, spec.tv_nsec as u32))
-    };
     let setting = Setting {
         value: duration(spec.it_value)?,
         interval: duration(spec.it_interval)?,

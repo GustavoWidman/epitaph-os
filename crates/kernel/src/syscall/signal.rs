@@ -64,6 +64,7 @@ pub fn rt_sigaction(number: u32, act: u64, old: u64, set_size: u64) -> Result {
         uaccess::write(old, &previous)?;
     }
     if let Some(action) = new {
+        let was_ignored = signal::ignores(&process, signal);
         handlers.set_action(signal, action);
         // A signal that is now ignored stops being pending, as on Linux.
         let ignored = action.sa_handler == SIG_IGN
@@ -77,6 +78,8 @@ pub fn rt_sigaction(number: u32, act: u64, old: u64, set_size: u64) -> Result {
                 .contains(&signal));
         if ignored {
             signal::discard(&process, bit(signal));
+        } else if was_ignored {
+            process.resume_timers(signal);
         }
     }
     Ok(0)

@@ -40,6 +40,7 @@ pub(super) enum File {
     Stat,
     Statm,
     Status,
+    Timers,
 }
 
 #[derive(Clone, Copy)]
@@ -51,7 +52,7 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 19] {
+fn names(pid: Pid) -> [(&'static str, Node); 20] {
     [
         ("cgroup", Node::File(ProcFile::Pid(pid, File::Cgroup))),
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
@@ -78,6 +79,7 @@ fn names(pid: Pid) -> [(&'static str, Node); 19] {
         ("stat", Node::File(ProcFile::Pid(pid, File::Stat))),
         ("statm", Node::File(ProcFile::Pid(pid, File::Statm))),
         ("status", Node::File(ProcFile::Pid(pid, File::Status))),
+        ("timers", Node::File(ProcFile::Pid(pid, File::Timers))),
     ]
 }
 
@@ -267,6 +269,7 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
         File::Stat => stat(pid).map(String::into_bytes),
         File::Statm => Ok(Sizes::of(&*mm(pid)?).statm().into_bytes()),
         File::Status => status(pid).map(String::into_bytes),
+        File::Timers => Ok(process(pid)?.show_timers().into_bytes()),
     }
 }
 

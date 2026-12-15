@@ -25,6 +25,7 @@ mod signal;
 mod splice;
 mod system;
 mod time;
+mod timers;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -228,6 +229,11 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::nanosleep => time::nanosleep(a0, a1),
         Sysno::clock_nanosleep => time::clock_nanosleep(a0 as i32, a1 as u32, a2, a3),
         Sysno::restart_syscall => time::restart_syscall(),
+        Sysno::timer_create => timers::timer_create(a0 as i32, a1, a2),
+        Sysno::timer_settime => timers::timer_settime(a0 as i32, a1 as u32, a2, a3),
+        Sysno::timer_gettime => timers::timer_gettime(a0 as i32, a1),
+        Sysno::timer_getoverrun => timers::timer_getoverrun(a0 as i32),
+        Sysno::timer_delete => timers::timer_delete(a0 as i32),
         Sysno::poll => poll::poll(a0, a1, a2 as i32),
         Sysno::ppoll => poll::ppoll(a0, a1, a2, a3, a4),
         Sysno::epoll_create1 => event::epoll_create1(a0 as u32),

@@ -24,6 +24,7 @@ pub(crate) mod membership;
 pub mod pid;
 pub mod seccomp;
 pub mod signal;
+pub mod timers;
 mod usage;
 mod wait;
 
@@ -60,6 +61,7 @@ pub use self::membership::Membership;
 use self::seccomp::Seccomp;
 use self::signal::Pending;
 pub use self::signal::Restart;
+use self::timers::Timers;
 use self::usage::FaultCounter;
 pub use self::usage::{Events, Usage};
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
@@ -327,6 +329,7 @@ pub struct Process {
     /// Whether it ends before others when memory runs out.
     pub oom: Preference,
     alarm: Alarm,
+    timers: Timers,
     account: Account,
     /// The terminal that controls the process.
     pub controlling: IrqSpinLock<Controlling>,
@@ -400,6 +403,7 @@ impl Process {
             controls: Controls::default(),
             oom: Preference::default(),
             alarm: Alarm::default(),
+            timers: Timers::default(),
             account: Account::new(rlimits[RLIMIT_CPU]),
             controlling: IrqSpinLock::new(Controlling::default()),
         })

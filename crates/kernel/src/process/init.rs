@@ -79,7 +79,7 @@ pub(crate) fn orphan(
         pid,
         process.clone(),
         process.cred(),
-        Counted::new(0),
+        Counted::thread(0),
         Resources::new(None, files, fs),
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),

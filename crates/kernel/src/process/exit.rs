@@ -94,6 +94,7 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     }
     // The timer holds the process until it is taken back.
     process.set_alarm(Setting::default());
+    process.delete_timers();
     let children = {
         let mut family = process.family.lock();
         family.closed = true;
