@@ -4,6 +4,7 @@
 //! whenever it runs to the end.
 
 use std::ffi::c_int;
+use std::hint::black_box;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
@@ -11,7 +12,7 @@ use std::time::Instant;
 use cases::bench::{self, mib_per_second, micros_per};
 use cases::identity::must;
 use cases::raw::{call, Sys};
-use cases::{ev, sys};
+use cases::{cpu, ev, sys};
 
 const FORKS: u32 = 100;
 const SPAWNS: u32 = 30;
@@ -69,6 +70,7 @@ fn main() {
         epoll_wake(idle),
         "us",
     );
+    report("switch_process", switch_process(), "us");
     report("unix_stream_throughput", unix_stream_throughput(), "MiB/s");
     report("clock_gettime_monotonic", clock_cost(), "ns");
     scattered_mappings();
@@ -153,6 +155,46 @@ fn epoll_wake(idle: usize) -> f64 {
         unsafe { sys::close(fd) };
     }
     elapsed.as_secs_f64() * 1e6 / f64::from(WAKES) / 2.0
+}
+
+/// Half the round trip of a byte bounced over two pipes between two processes
+/// that share a CPU, each of which reads a word of 64 pages in its turn: what
+/// a switch costs, with what it forgets of the address space it leaves.
+fn switch_process() -> f64 {
+    const PAGES: usize = 64;
+    const ROUNDS: u32 = 10 * WAKES;
+    let everywhere = cpu::affinity().expect("read the affinity mask");
+    let first = cpu::cpus_in(&everywhere)[0];
+    cpu::set_affinity(&cpu::mask_of(&[first])).expect("stay on one CPU");
+    let memory = vec![1u8; PAGES * 4096];
+    let (ping_read, ping_write) = sys::pipe_pair();
+    let (pong_read, pong_write) = sys::pipe_pair();
+    let turn = |read_end: c_int| {
+        ev::read_bytes(read_end, &mut [0u8; 1]);
+        for page in memory.chunks(4096) {
+            black_box(page[0]);
+        }
+    };
+    let child = sys::spawn(|| {
+        for _ in 0..ROUNDS {
+            turn(ping_read);
+            ev::write_bytes(pong_write, b"x");
+        }
+        0
+    });
+    let start = Instant::now();
+    for _ in 0..ROUNDS {
+        ev::write_bytes(ping_write, b"x");
+        turn(pong_read);
+    }
+    let elapsed = start.elapsed();
+    sys::wait(child);
+    for fd in [ping_read, ping_write, pong_read, pong_write] {
+        // SAFETY: closes descriptors this program owns.
+        unsafe { sys::close(fd) };
+    }
+    cpu::set_affinity(&everywhere).expect("use every CPU again");
+    elapsed.as_secs_f64() * 1e6 / f64::from(ROUNDS) / 2.0
 }
 
 fn unix_stream_throughput() -> f64 {
