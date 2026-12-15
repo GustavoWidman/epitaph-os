@@ -167,6 +167,7 @@ pub(crate) fn qemu_command(
         }
     };
     command.args(cpu_args(cpus));
+    command.args(EXIT_WITH_XTASK);
     Ok(command)
 }
 
@@ -187,6 +188,10 @@ fn data_disk_args(disk: Option<&Path>) -> Result<Vec<String>, String> {
         "virtio-blk-pci,drive=data".into(),
     ])
 }
+
+/// QEMU exits when xtask does, however it dies: a killed xtask runs none of
+/// its own cleanup.
+const EXIT_WITH_XTASK: [&str; 2] = ["-run-with", "exit-with-parent=on"];
 
 /// `cpus` vCPUs, each on its own host thread, so that guest threads on
 /// different CPUs run in parallel.
@@ -247,6 +252,7 @@ pub(crate) fn linux_command(
     ]);
     command.args(data_disk_args(data_disk)?);
     command.args(cpu_args(cpus));
+    command.args(EXIT_WITH_XTASK);
     Ok(command)
 }
 
