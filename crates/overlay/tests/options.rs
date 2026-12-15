@@ -79,7 +79,7 @@ fn the_mount_shows_its_options() {
     let world = world();
     assert_eq!(
         options(&world, r"lowerdir=/a\:b:/b,upperdir=/u,workdir=/w"),
-        r",lowerdir=/a\134:b:/b,upperdir=/u,workdir=/w",
+        r",lowerdir=/a\134:b:/b,upperdir=/u,workdir=/w,uuid=on",
     );
     assert_eq!(
         options(
