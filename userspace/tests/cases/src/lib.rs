@@ -4,6 +4,7 @@ use std::fmt::Display;
 
 pub mod aio;
 pub mod bench;
+pub mod corefile;
 pub mod cputime;
 pub mod filter;
 pub mod groups;
