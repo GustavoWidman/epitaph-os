@@ -1,16 +1,31 @@
-//! The kernel console on the boot serial port: formatted output from any
-//! context. Input goes to the console tty in `terminal::console`.
+//! The kernel console on the boot serial port, and the log that `syslog`
+//! reads: formatted output from any context. Input goes to the console tty in
+//! `terminal::console`.
 
-use core::fmt::{self, Write};
+use core::{
+    fmt::{self, Write},
+    sync::atomic::{AtomicU8, Ordering},
+};
+
+use klog::Ring;
 
 use crate::{
     arch::{Arch, CurrentArch},
     sync::{IrqSpinLock, IrqSpinLockGuard},
+    time,
 };
 
 /// Serializes whole messages, so lines from different CPUs and from
 /// interrupt handlers do not interleave.
 static OUTPUT: IrqSpinLock<()> = IrqSpinLock::new(());
+
+/// How much the log holds.
+pub const LOG_SIZE: usize = 128 << 10;
+/// What [`print`] said. Its lock is the last that anyone takes.
+pub static LOG: IrqSpinLock<Ring<LOG_SIZE>> = IrqSpinLock::new(Ring::new());
+
+/// The console shows messages of a level below this, 1 to 8.
+pub static CONSOLE_LEVEL: AtomicU8 = AtomicU8::new(7);
 
 #[macro_export]
 macro_rules! kprint {
@@ -31,7 +46,10 @@ macro_rules! kprintln {
 
 pub fn print(args: fmt::Arguments<'_>) {
     let _guard = OUTPUT.lock();
-    let _ = SerialWriter.write_fmt(args);
+    let _ = LOG.lock().at(time::now().as_nanos()).write_fmt(args);
+    if klog::LEVEL < CONSOLE_LEVEL.load(Ordering::Relaxed) {
+        let _ = SerialWriter.write_fmt(args);
+    }
 }
 
 /// Hands the serial port to `report`, whose lines nothing else comes

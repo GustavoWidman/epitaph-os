@@ -1,5 +1,11 @@
 //! What the system is and has.
 
+use alloc::vec;
+use core::{
+    sync::atomic::{AtomicU64, AtomicU8, Ordering},
+    time::Duration,
+};
+
 use abi::{Errno, Personality, Pod, Sysinfo, Utsname};
 
 use ::cred::Capability;
@@ -9,7 +15,15 @@ use super::{
     Result,
 };
 use crate::{
-    mm, process, procfs, random, time, uaccess,
+    console::{CONSOLE_LEVEL, LOG, LOG_SIZE},
+    mm,
+    process::{
+        self,
+        signal::{self, Restart},
+    },
+    procfs, random,
+    time::{self, wall::Deadline},
+    uaccess,
     uts::{self, Name},
 };
 
@@ -77,4 +91,107 @@ pub fn getrandom(buf: u64, len: u64, flags: u32) -> Result {
     }
     let len = (len as usize).min(MAX_COUNT);
     Ok(random::give(len, &mut to_user(buf))? as u64)
+}
+
+const SYSLOG_ACTION_CLOSE: i32 = 0;
+const SYSLOG_ACTION_OPEN: i32 = 1;
+const SYSLOG_ACTION_READ: i32 = 2;
+const SYSLOG_ACTION_READ_ALL: i32 = 3;
+const SYSLOG_ACTION_READ_CLEAR: i32 = 4;
+const SYSLOG_ACTION_CLEAR: i32 = 5;
+const SYSLOG_ACTION_CONSOLE_OFF: i32 = 6;
+const SYSLOG_ACTION_CONSOLE_ON: i32 = 7;
+const SYSLOG_ACTION_CONSOLE_LEVEL: i32 = 8;
+const SYSLOG_ACTION_SIZE_UNREAD: i32 = 9;
+const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
+
+/// How often `SYSLOG_ACTION_READ` looks for a message. One may come from
+/// where the kernel can wake nobody.
+const LOG_POLL: Duration = Duration::from_millis(100);
+
+/// Where `SYSLOG_ACTION_READ` goes on, and what `SYSLOG_ACTION_CLEAR` hides.
+static READ: AtomicU64 = AtomicU64::new(0);
+static CLEARED: AtomicU64 = AtomicU64::new(0);
+/// The level of the console while `SYSLOG_ACTION_CONSOLE_OFF` has it at the
+/// lowest, else 0.
+static LEVEL_BEFORE: AtomicU8 = AtomicU8::new(0);
+
+/// Reads the kernel's log, which takes `CAP_SYSLOG`, as on a Linux with
+/// `dmesg_restrict`.
+pub fn syslog(action: i32, buf: u64, len: i32) -> Result {
+    process::require(Capability::Syslog)?;
+    let reads = [
+        SYSLOG_ACTION_READ,
+        SYSLOG_ACTION_READ_ALL,
+        SYSLOG_ACTION_READ_CLEAR,
+    ];
+    let len = match usize::try_from(len) {
+        Ok(_) if reads.contains(&action) && buf == 0 => return Err(Errno::EINVAL),
+        Ok(0) if reads.contains(&action) => return Ok(0),
+        Ok(len) => len,
+        Err(_) if reads.contains(&action) => return Err(Errno::EINVAL),
+        Err(_) => 0,
+    };
+    let relaxed = Ordering::Relaxed;
+    match action {
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => {}
+        SYSLOG_ACTION_READ => return read_log(buf, len),
+        SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {
+            let mut text = vec![0; len.min(LOG_SIZE)];
+            let (read, end) = {
+                let log = LOG.lock();
+                let from = log.last(CLEARED.load(relaxed), text.len());
+                (log.read(from, &mut text), log.end())
+            };
+            uaccess::copy_to_user(buf, &text[..read])?;
+            if action == SYSLOG_ACTION_READ_CLEAR {
+                CLEARED.store(end, relaxed);
+            }
+            return Ok(read as u64);
+        }
+        SYSLOG_ACTION_CLEAR => CLEARED.store(LOG.lock().end(), relaxed),
+        SYSLOG_ACTION_CONSOLE_OFF => {
+            let before = CONSOLE_LEVEL.swap(1, relaxed);
+            let _ = LEVEL_BEFORE.compare_exchange(0, before, relaxed, relaxed);
+        }
+        SYSLOG_ACTION_CONSOLE_ON => match LEVEL_BEFORE.swap(0, relaxed) {
+            0 => {}
+            before => CONSOLE_LEVEL.store(before, relaxed),
+        },
+        SYSLOG_ACTION_CONSOLE_LEVEL => {
+            if !(1..=8).contains(&len) {
+                return Err(Errno::EINVAL);
+            }
+            LEVEL_BEFORE.store(0, relaxed);
+            CONSOLE_LEVEL.store(len as u8, relaxed);
+        }
+        SYSLOG_ACTION_SIZE_UNREAD => {
+            let log = LOG.lock();
+            return Ok(log.end() - log.valid(READ.load(relaxed)));
+        }
+        SYSLOG_ACTION_SIZE_BUFFER => return Ok(LOG_SIZE as u64),
+        _ => return Err(Errno::EINVAL),
+    }
+    Ok(0)
+}
+
+/// Waits for messages that nobody has read and takes as many of them as fit
+/// `len` bytes at `buf`.
+fn read_log(buf: u64, len: usize) -> Result {
+    let mut text = vec![0; len.min(LOG_SIZE)];
+    let read = loop {
+        let read = {
+            let log = LOG.lock();
+            let from = log.valid(READ.load(Ordering::Relaxed));
+            let read = log.read(from, &mut text);
+            READ.store(from + read as u64, Ordering::Relaxed);
+            read
+        };
+        if read > 0 {
+            break read;
+        }
+        signal::sleep(Deadline::At(time::now() + LOG_POLL), Restart::Sys)?;
+    };
+    uaccess::copy_to_user(buf, &text[..read])?;
+    Ok(read as u64)
 }
