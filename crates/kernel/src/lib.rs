@@ -165,10 +165,13 @@ fn probe_devices() {
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {
     let panic = Panic(info);
-    console::print_unlocked(format_args!("Epitaph panic: {panic}\n"));
-    calls::Stop::here().print();
-    #[cfg(feature = "ktest")]
-    test::abort_on_panic(&panic);
+    {
+        let _console = console::hold();
+        console::print_unlocked(format_args!("Epitaph panic: {panic}\n"));
+        calls::Stop::here().print();
+        #[cfg(feature = "ktest")]
+        test::abort_on_panic(&panic);
+    }
     #[cfg(not(feature = "ktest"))]
     CurrentArch::cpu().halt()
 }
@@ -187,6 +190,6 @@ impl core::fmt::Display for Panic<'_> {
 }
 
 fn fail(reason: impl core::fmt::Display) -> ! {
-    console::print_unlocked(format_args!("Epitaph boot failed: {reason}\n"));
+    kprintln!("Epitaph boot failed: {reason}");
     CurrentArch::cpu().halt()
 }

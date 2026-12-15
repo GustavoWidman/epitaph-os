@@ -103,8 +103,7 @@ pub(crate) fn abort_on_exception(write_report: &dyn Fn()) -> ! {
     abort("exception", write_report)
 }
 
-/// Writes without the console lock, since the panic or exception may have
-/// interrupted a message. Clearing `RUNNING` first keeps a fault in here
+/// Runs with the console held. Clearing `RUNNING` first keeps a fault in here
 /// from reporting twice.
 fn abort(cause: &str, write_reason: &dyn Fn()) -> ! {
     if RUNNING.swap(false, Ordering::AcqRel) {

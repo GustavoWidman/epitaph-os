@@ -70,6 +70,11 @@ pub fn params() -> (u64, u64, u64) {
     )
 }
 
+/// Whether the clock has started; `now` stands still before.
+pub fn runs() -> bool {
+    NANOS_PER_TICK.load(Ordering::Relaxed) != 0
+}
+
 pub fn now() -> Instant {
     let ticks = CurrentArch::clock_ticks().saturating_sub(BASE_TICKS.load(Ordering::Relaxed));
     let nanos = (u128::from(ticks) * u128::from(NANOS_PER_TICK.load(Ordering::Relaxed))) >> 32;

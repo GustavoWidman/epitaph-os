@@ -1,6 +1,7 @@
 use crate::{
     arch::{Arch, CurrentArch},
     calls::Stop,
+    console,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,19 +89,22 @@ impl SerialExceptionSink {
             }
             metadata.write_raw();
         };
-        CurrentArch::serial().write_str("Epitaph ");
-        write_report();
-        CurrentArch::serial().write_str("\r\n");
-        if let Some(stack_pointer) = context.stack_pointer {
-            let stop = Stop {
-                at: context.instruction_pointer,
-                link: context.link_register,
-                stack_pointer,
-            };
-            stop.print();
+        {
+            let _console = console::hold();
+            CurrentArch::serial().write_str("Epitaph ");
+            write_report();
+            CurrentArch::serial().write_str("\r\n");
+            if let Some(stack_pointer) = context.stack_pointer {
+                let stop = Stop {
+                    at: context.instruction_pointer,
+                    link: context.link_register,
+                    stack_pointer,
+                };
+                stop.print();
+            }
+            #[cfg(feature = "ktest")]
+            crate::test::abort_on_exception(&write_report);
         }
-        #[cfg(feature = "ktest")]
-        crate::test::abort_on_exception(&write_report);
         #[cfg(not(feature = "ktest"))]
         CurrentArch::cpu().halt()
     }
