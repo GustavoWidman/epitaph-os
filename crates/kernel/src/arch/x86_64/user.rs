@@ -237,8 +237,10 @@ pub(super) fn init_cpu() {
     super::uaccess::init_cpu();
     write_msr(IA32_EFER, read_msr(IA32_EFER) | EFER_SCE);
     // `syscall` loads CS from STAR[47:32] and SS from that plus 8; `sysret`
-    // loads them from STAR[63:48] plus 16 and plus 8.
-    let sysret_base = u64::from(USER_DATA_SELECTOR & !3) - 8;
+    // loads them from STAR[63:48] plus 16 and plus 8. An Intel CPU sets the
+    // privilege level of both to 3. An AMD one takes that of SS from here, and
+    // without it the `iretq` that ends the next interrupt faults.
+    let sysret_base = u64::from(USER_DATA_SELECTOR) - 8;
     write_msr(
         IA32_STAR,
         (sysret_base << 48) | (u64::from(KERNEL_CODE_SELECTOR) << 32),

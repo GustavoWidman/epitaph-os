@@ -5,7 +5,7 @@ use crate::mm::stack::KernelStack;
 pub(super) const KERNEL_CODE_SELECTOR: u16 = 0x08;
 const KERNEL_DATA_SELECTOR: u16 = 0x10;
 /// `sysret` loads SS from STAR[63:48] + 8 and CS from STAR[63:48] + 16, so
-/// user data sits right below user code, and STAR[63:48] is 0x10.
+/// user data sits right below user code, and STAR[63:48] is 0x13.
 pub const USER_DATA_SELECTOR: u16 = 0x18 | 3;
 pub const USER_CODE_SELECTOR: u16 = 0x20 | 3;
 const TSS_SELECTOR: u16 = 0x28;
