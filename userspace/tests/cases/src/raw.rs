@@ -25,12 +25,16 @@ macro_rules! numbers {
 }
 
 numbers! {
+    adjtimex 159 171
     brk 12 214
     capget 125 90
     capset 126 91
     chroot 161 51
+    clock_adjtime 305 266
     clock_getres 229 114
     clock_gettime 228 113
+    clock_nanosleep 230 115
+    clock_settime 227 112
     clone 56 220
     clone3 435 435
     execve 59 221
@@ -41,6 +45,7 @@ numbers! {
     fchmodat 268 53
     fchownat 260 54
     fcntl 72 25
+    futex 202 98
     get_mempolicy 239 236
     getgroups 115 158
     getitimer 36 102
@@ -53,6 +58,7 @@ numbers! {
     getrusage 98 165
     getsockopt 55 209
     gettid 186 178
+    gettimeofday 96 169
     getxattr 191 8
     inotify_add_watch 254 27
     inotify_init1 294 26
@@ -130,6 +136,7 @@ numbers! {
     setresuid 117 147
     setreuid 113 145
     setsid 112 157
+    settimeofday 164 170
     setuid 105 146
     setxattr 188 5
     shmat 30 196
@@ -144,6 +151,9 @@ numbers! {
     timer_getoverrun 225 109
     timer_gettime 224 108
     timer_settime 223 110
+    timerfd_create 283 85
+    timerfd_gettime 287 87
+    timerfd_settime 286 86
     times 100 153
     truncate 76 45
     umount2 166 39
@@ -216,3 +226,4 @@ pub const ENODATA: i32 = 61;
 pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
 pub const ETIMEDOUT: i32 = 110;
+pub const ECANCELED: i32 = 125;
