@@ -354,6 +354,7 @@ dependencies = [
  "ext4",
  "gpt 0.65.0",
  "ipc",
+ "klog",
  "net",
  "nvme",
  "random",
@@ -364,6 +365,10 @@ dependencies = [
  "vfs",
  "virtio",
 ]
+
+[[package]]
+name = "klog"
+version = "0.65.0"
 
 [[package]]
 name = "leb128fmt"
