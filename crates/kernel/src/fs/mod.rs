@@ -2,6 +2,7 @@
 //! devfs on `/dev`, and a tmpfs mounted nowhere for `memfd_create`. Disks
 //! mount as [`ext4`].
 
+pub mod devpts;
 pub mod ext4;
 
 use alloc::sync::Arc;
@@ -24,8 +25,8 @@ static VFS: Once<Vfs> = Once::new();
 static DEVFS: Once<Arc<Tmpfs>> = Once::new();
 /// The tmpfs that holds every memfd, and its root.
 static MEMFD: Once<(Arc<Tmpfs>, Path)> = Once::new();
-/// The device numbers of tmpfs mounts after the root and devtmpfs.
-static NEXT_TMPFS_MINOR: AtomicU32 = AtomicU32::new(16);
+/// The device numbers of mounts after the root and devtmpfs.
+static NEXT_MINOR: AtomicU32 = AtomicU32::new(16);
 
 const ROOT_DEV: Dev = Dev::new(0, 1);
 const DEVFS_DEV: Dev = Dev::new(0, 2);
@@ -122,14 +123,17 @@ fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
     vfs.mount(&at, devfs, MountFlags::default())
 }
 
-/// A filesystem of type `name` for `mount`: a new tmpfs or procfs, or the
-/// one devtmpfs. `ENODEV` for a type the kernel does not have.
-pub fn filesystem(name: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
+/// The device number of a filesystem without a disk.
+fn next_dev() -> Dev {
+    Dev::new(0, NEXT_MINOR.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A filesystem of type `name` for `mount`: a new tmpfs, devpts or procfs,
+/// or the one devtmpfs. `ENODEV` for a type the kernel does not have.
+pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
-        b"tmpfs" => {
-            let minor = NEXT_TMPFS_MINOR.fetch_add(1, Ordering::Relaxed);
-            Tmpfs::new(Dev::new(0, minor), Arc::new(WallClock), 0o1777)
-        }
+        b"tmpfs" => Tmpfs::new(next_dev(), Arc::new(WallClock), 0o1777),
+        b"devpts" => devpts::DevPts::new(next_dev(), options)?,
         b"proc" => procfs::ProcFs::new(),
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         _ => return Err(Errno::ENODEV),

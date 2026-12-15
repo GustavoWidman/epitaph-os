@@ -32,6 +32,7 @@ pub mod signalfd;
 pub mod smp;
 pub mod sync;
 mod syscall;
+pub mod terminal;
 #[cfg(feature = "ktest")]
 mod test;
 pub mod time;
@@ -83,7 +84,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         initrd::archive().len(),
     );
 
-    dev::console::init();
+    terminal::console::init();
     let boot_cpu = percpu::create(0, CurrentArch::hardware_id());
     percpu::install(boot_cpu);
     percpu::set_online(boot_cpu);

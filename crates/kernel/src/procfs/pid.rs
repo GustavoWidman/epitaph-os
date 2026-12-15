@@ -15,6 +15,7 @@ use crate::{
     },
     process::{self, capable, current, Life, Mm, Pid, Process, Thread},
     sched::Task,
+    terminal::job,
 };
 
 /// The generated files of a process directory.
@@ -303,8 +304,15 @@ fn stat(pid: Pid) -> Result<String> {
             Err(_) => (0..0, 0..0),
         };
         let exit_signal = Signal::SIGCHLD.0;
+        let (terminal, foreground) = match job::of(process) {
+            Some(terminal) => {
+                let (dev, foreground) = terminal.dev_and_foreground();
+                (dev.encode(), foreground)
+            }
+            None => (0, -1),
+        };
         let mut out = format!(
-            "{pid} ({comm}) {} {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {} {resident}",
+            "{pid} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {} {resident}",
             state(process).0,
             process.ppid(),
             group.pgid,

@@ -1,12 +1,13 @@
 //! Character devices and the `SpecialFiles` provider that opens them.
 
-pub mod console;
 pub(crate) mod mem;
 
 use alloc::sync::Arc;
 
 use abi::OpenFlags;
 use vfs::{Dev, Errno, FileOps, Path, SpecialFiles};
+
+use crate::terminal::{console, job, pty, TerminalFile};
 
 /// A device node devfs creates.
 pub struct Node {
@@ -20,17 +21,21 @@ const ZERO: Dev = Dev::new(1, 5);
 const RANDOM: Dev = Dev::new(1, 8);
 const URANDOM: Dev = Dev::new(1, 9);
 const TTY: Dev = Dev::new(5, 0);
-const CONSOLE: Dev = Dev::new(5, 1);
 
-pub const NODES: [Node; 6] = [
+pub const NODES: [Node; 7] = [
     Node {
         name: b"console",
-        dev: CONSOLE,
+        dev: console::DEV,
         perm: 0o600,
     },
     Node {
         name: b"tty",
         dev: TTY,
+        perm: 0o666,
+    },
+    Node {
+        name: b"ptmx",
+        dev: pty::PTMX,
         perm: 0o666,
     },
     Node {
@@ -60,17 +65,23 @@ pub struct Devices;
 impl SpecialFiles for Devices {
     fn open_char_device(
         &self,
-        _node: &Path,
+        node: &Path,
         rdev: Dev,
-        _flags: OpenFlags,
+        flags: OpenFlags,
     ) -> vfs::Result<Arc<dyn FileOps>> {
         Ok(match rdev {
             NULL => Arc::new(mem::Null),
             ZERO => Arc::new(mem::Zero),
             RANDOM | URANDOM => Arc::new(mem::Random),
-            // The console is the only terminal, so it is every process's
-            // controlling one.
-            TTY | CONSOLE => Arc::new(console::ConsoleFile),
+            TTY => {
+                let terminal = job::controlling().ok_or(Errno::ENXIO)?;
+                Arc::new(TerminalFile::open(terminal, flags, true)?)
+            }
+            console::DEV => Arc::new(console::open()),
+            pty::PTMX => Arc::new(pty::open_master(node)?),
+            Dev {
+                major: pty::MAJOR, ..
+            } => Arc::new(pty::open_terminal(node, flags)?),
             _ => return Err(Errno::ENXIO),
         })
     }

@@ -798,13 +798,24 @@ fn wait_while_stopped(process: &Process) {
 /// another group of the same session, so no shell will continue it. The
 /// terminal stop signals do nothing to such a group.
 pub fn orphaned(pgid: Pid) -> bool {
+    orphaned_but_for(pgid, None)
+}
+
+/// [`orphaned`] once `ending`, which is about to end, has.
+pub fn orphaned_without(pgid: Pid, ending: &Arc<Process>) -> bool {
+    orphaned_but_for(pgid, Some(ending))
+}
+
+fn orphaned_but_for(pgid: Pid, ending: Option<&Arc<Process>>) -> bool {
+    let ends = |process: &Arc<Process>| ending.is_some_and(|ending| Arc::ptr_eq(process, ending));
     let mut orphaned = true;
     super::for_each(|process| {
         let group = process.group();
-        if group.pgid != pgid || matches!(process.life(), Life::Zombie(_)) {
+        let gone = ends(process) || matches!(process.life(), Life::Zombie(_));
+        if group.pgid != pgid || gone {
             return;
         }
-        if let Some(parent) = process.parent() {
+        if let Some(parent) = process.parent().filter(|parent| !ends(parent)) {
             let parent_group = parent.group();
             if parent_group.pgid != pgid && parent_group.sid == group.sid {
                 orphaned = false;

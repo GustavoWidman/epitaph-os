@@ -360,10 +360,7 @@ impl Vfs {
                 OpenFile::open_inode(target, access, flags)
             }
             FileType::Directory => OpenFile::open_inode(target, access, flags),
-            FileType::CharDevice => {
-                let ops = self.special.open_char_device(&target, meta.rdev, flags)?;
-                OpenFile::open_ops(Some(target), access, ops, flags)
-            }
+            FileType::CharDevice => return self.open_device(target, flags),
             FileType::Fifo => {
                 let ops = self.special.open_fifo(&target, flags)?;
                 OpenFile::open_ops(Some(target), access, ops, flags)
@@ -375,6 +372,43 @@ impl Vfs {
             FileType::Socket | FileType::Symlink => return Err(Errno::ENXIO),
         };
         Ok(Arc::new(file))
+    }
+
+    /// Opens the character device at `target` without asking whether the
+    /// caller may, for the kernel.
+    pub fn open_device(&self, target: Path, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        let access = AccessMode::from_flags(flags)?;
+        let rdev = target.metadata().rdev;
+        let ops = self.special.open_char_device(&target, rdev, flags)?;
+        let file = OpenFile::open_ops(Some(target), access, ops, flags);
+        Ok(Arc::new(file))
+    }
+
+    /// The directory `path` is in, or the root itself. For the kernel: no
+    /// permission is asked.
+    pub fn parent_of(&self, path: &Path) -> Path {
+        let mut at = path.clone();
+        while at.is_mount_root() {
+            match at.mount.mountpoint() {
+                Some(mountpoint) => at = mountpoint,
+                None => return at,
+            }
+        }
+        let dentry = at.dentry.parent().expect("a non-root dentry has a parent");
+        self.cover(Path {
+            mount: at.mount,
+            dentry,
+        })
+    }
+
+    /// Entry `name` of the directory `dir`, and what is mounted on it. For
+    /// the kernel: no permission is asked and no symlink followed.
+    pub fn entry(&self, dir: &Path, name: &[u8]) -> Result<Path> {
+        let dentry = dir.dentry.lookup(name)?;
+        Ok(self.cover(Path {
+            mount: dir.mount.clone(),
+            dentry,
+        }))
     }
 
     /// Opens the program `path` names for `execve`, which needs execute

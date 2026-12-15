@@ -153,6 +153,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::setpgid => process::setpgid(a0 as i32, a1 as i32),
         Sysno::getpgid => process::getpgid(a0 as i32),
         Sysno::getsid => process::getsid(a0 as i32),
+        Sysno::vhangup => crate::terminal::job::vhangup().map(|()| 0),
         Sysno::setsid => process::setsid(),
         Sysno::prlimit64 => process::prlimit64(a0 as i32, a1 as u32, a2, a3),
         Sysno::getrlimit => process::prlimit64(0, a0 as u32, 0, a1),

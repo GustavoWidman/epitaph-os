@@ -3,6 +3,7 @@
 use std::fmt::Display;
 
 pub mod identity;
+pub mod pty;
 pub mod raw;
 
 /// Ends the test as failed, with `message` as the last line of its output so

@@ -1,5 +1,7 @@
 #!/bin/sh
 mount -t proc proc /proc
+mkdir -p /dev/pts
+mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
 ip link set lo up 2>/dev/null || true
 echo "epitaph init started"
 exec /bin/sh -i
