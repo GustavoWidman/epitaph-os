@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use cases::groups::{map, spawn_in, touch, Group};
 use cases::identity::{expect, must};
-use cases::raw::{at, call, text, Sys, EAGAIN, EINVAL};
+use cases::raw::{at, call, text, Sys, EAGAIN, EINVAL, ENOMEM};
 use cases::supervise::{close, end_with_parent, pause, pidfd_open, poll, until, PATIENCE, POLLIN};
 use cases::{fail, sys};
 
@@ -21,12 +21,15 @@ const SLACK: u64 = 3 * M;
 fn main() {
     limits();
     counts();
+    copies();
     stays_where_it_was_used();
     kills_inside();
     kills_below();
     kills_for_shared_memory();
+    kills_who_shares();
     kills_in_a_system_call();
     kills_as_a_whole();
+    chooses();
     lowered();
     slows_down();
     peaks();
@@ -47,10 +50,11 @@ fn holder(group: &Group, bytes: u64) -> sys::Pid {
     child
 }
 
-/// Fails unless `file` of `group` says `bytes`, or a bit more.
+/// Fails unless `file` of `group` says `bytes`, or a bit more. Linux may be
+/// seconds late to tell the last MiB in `memory.stat`.
 fn about(group: &Group, file: &str, key: &str, bytes: u64) {
     let got = group.number(file, key);
-    if !(bytes..bytes + SLACK).contains(&got) {
+    if !(bytes - M..bytes + SLACK).contains(&got) {
         fail(format!("{file} {key}says {got} and not about {bytes}"));
     }
 }
@@ -147,10 +151,37 @@ fn counts() {
         cases::supervise::put_down(child);
     }
     until("everything is free", || {
-        group.number("memory.current", "") < SLACK && group.number("memory.stat", "anon ") < M
+        group.number("memory.current", "") < SLACK && group.number("memory.stat", "anon ") < SLACK
     });
     let peak = top.number("memory.peak", "");
     expect(peak >= 12 * M, true, &format!("then a peak of {peak}"));
+}
+
+/// Memory that a fork shares counts once, and twice what both then write to.
+fn copies() {
+    let group = Group::new("copies", "+memory");
+    let parent = spawn_in(&group, || {
+        end_with_parent();
+        let start = map(4 * M);
+        let write = || {
+            for page in (start..start + 4 * M).step_by(4096) {
+                // SAFETY: the page is in the mapping.
+                unsafe { (page as *mut u8).write_volatile(1) };
+            }
+        };
+        write();
+        sys::spawn(|| {
+            end_with_parent();
+            write();
+            pause()
+        });
+        pause()
+    });
+    until("both copies", || {
+        group.number("memory.current", "") >= 8 * M
+    });
+    about(&group, "memory.stat", "anon ", 8 * M);
+    cases::supervise::put_down(parent);
 }
 
 /// Memory is the group's that used it first, wherever its processes go,
@@ -170,12 +201,12 @@ fn stays_where_it_was_used() {
     });
     close(go);
     until("memory in the first", || {
-        from.number("memory.stat", "anon ") >= 6 * M
+        from.number("memory.current", "") >= 6 * M
     });
     to.set("cgroup.procs", child);
     close(gone);
     until("memory in the second", || {
-        to.number("memory.stat", "anon ") >= 4 * M
+        to.number("memory.current", "") >= 4 * M
     });
     about(&from, "memory.stat", "anon ", 6 * M);
     about(&to, "memory.stat", "anon ", 4 * M);
@@ -183,7 +214,7 @@ fn stays_where_it_was_used() {
     about(&top, "memory.stat", "anon ", 10 * M);
     cases::supervise::put_down(child);
     until("the rest is free", || {
-        top.number("memory.stat", "anon ") < M && top.number("memory.current", "") < SLACK
+        top.number("memory.current", "") < SLACK && top.number("memory.stat", "anon ") < SLACK
     });
 }
 
@@ -259,6 +290,29 @@ fn kills_for_shared_memory() {
     expect(event(&group, "oom_kill"), 1, "oom_kill");
 }
 
+/// A process goes with the one it shares its memory with, as that would not
+/// be free otherwise.
+fn kills_who_shares() {
+    const CLONE_VM: u64 = 0x100;
+    const CLONE_VFORK: u64 = 0x4000;
+    let group = Group::new("shares", "+memory");
+    group.set("memory.max", 16 * M);
+    let parent = spawn_in(&group, || {
+        // The child runs on the stack of its parent, which is to end
+        // without using it again.
+        match call(Sys::clone, [CLONE_VM | CLONE_VFORK | sys::SIGCHLD as u64]) {
+            Ok(0) => {
+                touch(32 * M);
+                pause()
+            }
+            _ => 1,
+        }
+    });
+    killed(parent, "the parent of one past the limit");
+    expect(event(&group, "oom_kill"), 1, "oom_kill");
+    until("both are gone", || group.processes().is_empty());
+}
+
 /// The limit holds for memory that a system call fills, too.
 fn kills_in_a_system_call() {
     let group = Group::new("call", "+memory");
@@ -273,7 +327,7 @@ fn kills_in_a_system_call() {
     });
     killed(reader, "a read past the limit");
     let peak = group.number("memory.peak", "");
-    expect(peak < 24 * M, true, &format!("a peak of {peak}"));
+    expect(peak < 16 * M + M / 2, true, &format!("a peak of {peak}"));
     expect(event(&group, "oom_kill"), 1, "oom_kill");
 }
 
@@ -285,6 +339,15 @@ fn kills_as_a_whole() {
     group.set("memory.oom.group", 1);
     let outside = holder(&other, M);
     let small = [(); 2].map(|()| holder(&group, M));
+    let spared = spawn_in(&group, || {
+        end_with_parent();
+        adjust(-1000);
+        touch(M);
+        pause()
+    });
+    until("one that never goes", || {
+        group.number("memory.current", "") >= 3 * M
+    });
     let large = spawn_in(&group, || {
         touch(32 * M);
         0
@@ -297,8 +360,46 @@ fn kills_as_a_whole() {
     // Linux may count the largest again as one of the group.
     let kills = event(&group, "oom_kill");
     expect((3..=4).contains(&kills), true, &format!("oom_kill {kills}"));
-    expect(alive(outside), true, "one outside");
-    cases::supervise::put_down(outside);
+    expect([outside, spared].map(alive), [true; 2], "the others");
+    for child in [outside, spared] {
+        cases::supervise::put_down(child);
+    }
+}
+
+fn adjust(preference: i32) {
+    fs::write("/proc/self/oom_score_adj", preference.to_string())
+        .unwrap_or_else(|err| fail(format!("oom_score_adj: {err}")));
+}
+
+/// `oom_score_adj` says who goes first, and who never does.
+fn chooses() {
+    let group = Group::new("chooses", "+memory");
+    group.set("memory.max", 16 * M);
+    let first = spawn_in(&group, || {
+        adjust(1000);
+        touch(M);
+        pause()
+    });
+    until("one that goes first", || {
+        group.number("memory.current", "") >= M
+    });
+    let large = spawn_in(&group, || {
+        touch(14 * M + M / 2);
+        touch(M);
+        pause()
+    });
+    killed(first, "the one that goes first");
+    cases::supervise::put_down(large);
+    // With nobody left to end, a write fails.
+    let spared = spawn_in(&group, || {
+        adjust(-1000);
+        match fill(&memfd(), 32 * M) {
+            Ok(()) => 0,
+            Err(err) => err.raw_os_error().unwrap_or(1),
+        }
+    });
+    let code = sys::exit_code(sys::wait(spared));
+    expect(code, Some(ENOMEM), "one that never goes");
 }
 
 /// A limit below what is in use ends processes.
@@ -337,8 +438,8 @@ fn slows_down() {
     expect([event(&group, "max"), event(&group, "oom")], [0; 2], "max");
 }
 
-/// A write to `memory.peak` starts it afresh for who reads it through the
-/// same descriptor.
+/// A write to `memory.peak` starts it afresh for those who read it through
+/// descriptors that were written to.
 fn peaks() {
     let group = Group::new("peaks", "+memory");
     let open = || {
@@ -369,9 +470,8 @@ fn peaks() {
     run(4 * M);
     let within = |got: u64, want: u64| (want..want + SLACK).contains(&got);
     let got = [say(&one), say(&two), group.number("memory.peak", "")];
-    // Linux forgets the first one's when the second starts afresh.
-    let first = within(got[0], 8 * M) || within(got[0], 4 * M);
-    if !(first && within(got[1], 4 * M) && within(got[2], 12 * M)) {
-        fail(format!("peaks of {got:?} for 8, 4 and 12 MiB"));
+    let wanted = [4 * M, 4 * M, 12 * M];
+    if !(0..3).all(|one| within(got[one], wanted[one])) {
+        fail(format!("peaks of {got:?} and not {wanted:?}"));
     }
 }

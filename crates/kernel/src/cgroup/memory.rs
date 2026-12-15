@@ -18,7 +18,7 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     ptr::null_mut,
-    sync::atomic::{AtomicPtr, AtomicU32, Ordering},
+    sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -649,9 +649,69 @@ fn slow_down(thread: &Thread, account: &Account) {
     }
 }
 
-/// How many pages there are to gain from the end of `process`.
-fn size(process: &Process) -> Option<usize> {
-    memory_of(process).map(|mm| mm.with(|space| space.resident()))
+/// How much sooner a process ends than its memory says when there is too
+/// little, in thousandths of what there is: `/proc/<pid>/oom_score_adj`.
+#[derive(Default)]
+pub struct Preference {
+    value: AtomicI32,
+    /// The least that a process without privilege may set.
+    least: AtomicI32,
+}
+
+/// The value that spares a process altogether.
+const SPARED: i32 = -1000;
+
+impl Preference {
+    pub fn get(&self) -> i32 {
+        self.value.load(Ordering::Relaxed)
+    }
+
+    /// Takes a new value. `EACCES` for one that takes privilege.
+    pub fn set(&self, value: i32, privileged: bool) -> Result<(), Errno> {
+        if !(SPARED..=1000).contains(&value) {
+            return Err(Errno::EINVAL);
+        }
+        if privileged {
+            self.least.store(value, Ordering::Relaxed);
+        } else if value < self.least.load(Ordering::Relaxed) {
+            return Err(Errno::EACCES);
+        }
+        self.value.store(value, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Takes that of the process that makes this one.
+    pub fn inherit(&self, from: &Preference) {
+        for (to, from) in [(&self.value, &from.value), (&self.least, &from.least)] {
+            to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+}
+
+/// The pages there are to gain from the end of `process` when `total` are
+/// too few, shifted by its preference; `None` for one that is spared.
+fn badness(process: &Process, total: u64) -> Option<i64> {
+    let preference = process.oom.get();
+    let mm = memory_of(process).filter(|_| preference != SPARED)?;
+    let pages = mm.with(|space| space.resident()) as i64;
+    Some(pages + i64::from(preference) * total as i64 / 1000)
+}
+
+/// The pages of the machine.
+fn all_pages() -> u64 {
+    crate::mm::stats().total_bytes / PAGE_SIZE as u64
+}
+
+/// What `/proc/<pid>/oom_score` says: 0 for a process that is spared, and
+/// more the sooner it ends when the machine runs out of memory.
+pub fn score(process: &Process) -> i64 {
+    let all = all_pages();
+    badness(process, all).map_or(0, |pages| (1000 + pages * 1000 / all as i64) * 2 / 3)
+}
+
+/// Whether `process` may end for the memory of its group.
+fn may_end(process: &Process) -> bool {
+    process.pid() != 1 && process.oom.get() != SPARED
 }
 
 fn memory_of(process: &Process) -> Option<Arc<Mm>> {
@@ -676,9 +736,10 @@ fn end_one(account: &Account) -> Room {
         return Room::Soon;
     }
     count(account, Event::Out);
-    let candidates = within.iter().filter(|process| process.pid() != 1);
-    let scored = candidates.filter_map(|process| Some((size(process)?, process)));
-    let Some((_, victim)) = scored.max_by_key(|&(size, _)| size) else {
+    let total = account.max().min(all_pages());
+    let candidates = within.iter().filter(|process| may_end(process));
+    let scored = candidates.filter_map(|process| Some((badness(process, total)?, process)));
+    let Some((_, victim)) = scored.max_by_key(|&(score, _)| score) else {
         return Room::Never;
     };
     let (path, whole) = with_tree(|tree| {
@@ -717,7 +778,7 @@ fn end_one(account: &Account) -> Room {
         count_in(whole, Event::KillWhole);
         processes
             .iter()
-            .filter(|process| process.pid() != 1 && !Arc::ptr_eq(process, victim))
+            .filter(|process| may_end(process) && !Arc::ptr_eq(process, victim))
             .for_each(end);
     }
     Room::Soon

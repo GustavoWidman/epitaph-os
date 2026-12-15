@@ -5,7 +5,7 @@ use abi::Errno;
 use super::Result;
 
 /// The text of a write without the blanks around it.
-pub(crate) fn trimmed(data: &[u8]) -> Result<&str> {
+pub fn trimmed(data: &[u8]) -> Result<&str> {
     let data = data.split(|&byte| byte == 0).next().unwrap_or_default();
     let text = core::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
     Ok(text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}'))
@@ -14,7 +14,7 @@ pub(crate) fn trimmed(data: &[u8]) -> Result<&str> {
 /// A number in decimal, hexadecimal after `0x`, or octal after `0`, and
 /// nothing after it: `EINVAL` for anything else, and `ERANGE` for one that
 /// does not fit.
-pub(crate) fn integer(text: &str) -> Result<i64> {
+pub fn integer(text: &str) -> Result<i64> {
     let (negative, digits) = match text.split_at_checked(1) {
         Some(("-", digits)) => (true, digits),
         Some(("+", digits)) => (false, digits),
@@ -36,6 +36,6 @@ pub(crate) fn integer(text: &str) -> Result<i64> {
 }
 
 /// [`integer`], for a file that keeps an `int`.
-pub(crate) fn int(text: &str) -> Result<i32> {
+pub fn int(text: &str) -> Result<i32> {
     i32::try_from(integer(text)?).map_err(|_| Errno::ERANGE)
 }
