@@ -35,6 +35,7 @@ use crate::{
     sync::IrqSpinLock,
     sysrq,
     time::{self, user_hz_ticks},
+    uring,
 };
 
 /// The release `uname` reports.
@@ -241,6 +242,20 @@ static SYS_KERNEL: Table = Table {
                 |text| UtsNs::current().host.set_line(text),
             ),
         ),
+        (
+            "io_uring_disabled",
+            Entry::Control(
+                || limit(&uring::DISABLED),
+                |text| match text.trim_ascii() {
+                    b"0" | b"1" | b"2" => set_limit(&uring::DISABLED, text),
+                    _ => Err(abi::Errno::EINVAL),
+                },
+            ),
+        ),
+        (
+            "io_uring_group",
+            Entry::Control(io_uring_group, set_io_uring_group),
+        ),
         ("modprobe", Entry::Control(modprobe, set_modprobe)),
         ("msgmax", Entry::Control(ipc::msgmax, ipc::set_msgmax)),
         ("msgmnb", Entry::Control(ipc::msgmnb, ipc::set_msgmnb)),
@@ -427,6 +442,19 @@ fn set_within(limit: &AtomicU32, range: RangeInclusive<u32>, text: &[u8]) -> vfs
     let number = number.and_then(|number| number.parse::<u32>().ok());
     let number = number.filter(|number| range.contains(number));
     limit.store(number.ok_or(abi::Errno::EINVAL)?, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The group that may make rings where others may not, -1 for none.
+fn io_uring_group() -> String {
+    format!("{}\n", uring::GROUP.load(Ordering::Relaxed) as i32)
+}
+
+fn set_io_uring_group(text: &[u8]) -> vfs::Result<()> {
+    match text.trim_ascii() {
+        b"-1" => uring::GROUP.store(u32::MAX, Ordering::Relaxed),
+        _ => set_limit(&uring::GROUP, text)?,
+    }
     Ok(())
 }
 
