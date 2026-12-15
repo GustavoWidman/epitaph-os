@@ -73,6 +73,7 @@ use self::usage::FaultCounter;
 pub use self::usage::{Events, Usage};
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
+    aio,
     arch::UserContext,
     cgroup::memory::{self, Preference},
     ipc::sem::Undo,
@@ -672,6 +673,8 @@ pub struct Mm {
     /// The barriers its threads said they would ask for, as the commands of
     /// `membarrier` that say so.
     barriers: AtomicU32,
+    /// The AIO contexts whose rings are mapped in it.
+    pub aio: aio::Contexts,
 }
 
 impl Mm {
@@ -680,6 +683,7 @@ impl Mm {
             root: space.root().clone(),
             space: IrqSpinLock::new(space),
             barriers: AtomicU32::new(0),
+            aio: aio::Contexts::new(),
         })
     }
 

@@ -305,5 +305,6 @@ pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
 pub const EADDRNOTAVAIL: i32 = 99;
 pub const ETIMEDOUT: i32 = 110;
+pub const EINPROGRESS: i32 = 115;
 pub const ESTALE: i32 = 116;
 pub const ECANCELED: i32 = 125;

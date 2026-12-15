@@ -1,0 +1,542 @@
+//! Linux AIO: the calls, and the requests they start.
+//!
+//! An `O_DIRECT` transfer goes to the disk in the submitting call, and the
+//! thread that submitted it finishes it when the disk is done. What cannot
+//! end that way, such as an `fsync`, is done by a worker of the process.
+//! Other reads and writes are made in the call, as on Linux.
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use abi::{aio::*, Errno, Pod};
+use cred::Capability;
+use vfs::{OpenFile, PollEvents, Watcher};
+
+use super::{
+    direct::Direct,
+    poll::with_sigmask,
+    rw::{self, Manner, Vectors},
+    time::{deadline_after, read_duration},
+    Result,
+};
+use crate::{
+    aio::{Cancel, Context},
+    eventfd::EventFd,
+    poll::ALWAYS,
+    process::{
+        capable, current,
+        signal::Restart,
+        work::{self, By, Expected, Work},
+        workers::{Class, Identity, Job},
+    },
+    sched,
+    sync::IrqSpinLock,
+    time::Instant,
+    uaccess,
+};
+
+pub fn io_setup(requests: u32, context: u64) -> Result {
+    let old: u64 = uaccess::read(context)?;
+    if old != 0 || requests == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let id = Context::create(requests)?;
+    if let Err(err) = uaccess::write(context, &id) {
+        io_destroy(id)?;
+        return Err(err);
+    }
+    Ok(0)
+}
+
+pub fn io_destroy(id: u64) -> Result {
+    let context = current().thread().mm().aio.remove(id)?;
+    context.destroy(id);
+    Ok(0)
+}
+
+pub fn io_submit(id: u64, count: i64, iocbs: u64) -> Result {
+    if count < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let context = current().thread().mm().aio.get(id)?;
+    let count = (count as u64).min(context.slots().into());
+    for at in 0..count {
+        let submitted =
+            uaccess::read(iocbs.wrapping_add(at * 8)).and_then(|iocb| submit(&context, iocb));
+        match submitted {
+            Ok(()) => {}
+            Err(err) if at == 0 => return Err(err),
+            Err(_) => return Ok(at),
+        }
+    }
+    Ok(count)
+}
+
+pub fn io_cancel(id: u64, iocb: u64) -> Result {
+    let key: u32 = uaccess::read(iocb.wrapping_add(core::mem::offset_of!(Iocb, aio_key) as u64))?;
+    if key != KIOCB_KEY {
+        return Err(Errno::EINVAL);
+    }
+    let context = current().thread().mm().aio.get(id)?;
+    match context.cancel(iocb) {
+        // The event comes through the ring.
+        true => Err(Errno::EINPROGRESS),
+        false => Err(Errno::EINVAL),
+    }
+}
+
+pub fn io_getevents(id: u64, least: i64, most: i64, events: u64, timeout: u64) -> Result {
+    let deadline = match timeout {
+        0 => None,
+        address => Some(deadline_after(read_duration(address)?)),
+    };
+    get_events(id, least, most, events, deadline, Restart::Never)
+}
+
+/// `io_pgetevents`: `io_getevents` under the signal mask that the two words
+/// at `mask`, its address and its size, describe.
+pub fn io_pgetevents(
+    id: u64,
+    least: i64,
+    most: i64,
+    events: u64,
+    timeout: u64,
+    mask: u64,
+) -> Result {
+    let deadline = match timeout {
+        0 => None,
+        address => Some(deadline_after(read_duration(address)?)),
+    };
+    let (mask, size) = match mask {
+        0 => (0, 0),
+        address => (
+            uaccess::read(address)?,
+            uaccess::read(address.wrapping_add(8))?,
+        ),
+    };
+    with_sigmask(mask, size, || {
+        get_events(id, least, most, events, deadline, Restart::NoHandler)
+    })
+}
+
+fn get_events(
+    id: u64,
+    least: i64,
+    most: i64,
+    events: u64,
+    deadline: Option<Instant>,
+    restart: Restart,
+) -> Result {
+    let context = current().thread().mm().aio.get(id)?;
+    if least < 0 || least > most {
+        return Err(Errno::EINVAL);
+    }
+    let mut got = 0;
+    loop {
+        work::run();
+        got += copy_events(&context, most as u64 - got, events.wrapping_add(got * 32))
+            .or_else(|err| if got > 0 { Ok(0) } else { Err(err) })?;
+        if got >= least as u64 {
+            return Ok(got);
+        }
+        let more = work::through(|| {
+            context.head().wait(PollEvents::IN, deadline, restart, || {
+                (context.is_destroyed() || context.unread() > 0).then_some(())
+            })
+        });
+        match more {
+            Ok(Some(())) if context.unread() > 0 => {}
+            Ok(Some(())) if got == 0 => return Err(Errno::EINVAL),
+            Err(err) if got == 0 => return Err(err),
+            _ => return Ok(got),
+        }
+    }
+}
+
+/// Copies the events there are, up to `most`, to user memory at `to`, and
+/// returns how many.
+fn copy_events(context: &Context, most: u64, to: u64) -> Result {
+    const BATCH: usize = 16;
+    let mut copied = 0;
+    while copied < most {
+        let mut batch = [IoEvent::zeroed(); BATCH];
+        let wanted = (most - copied).min(BATCH as u64) as usize;
+        let (count, head) = context.take(&mut batch[..wanted]);
+        let mut bytes = [0; BATCH * size_of::<IoEvent>()];
+        for (slot, event) in bytes.chunks_exact_mut(size_of::<IoEvent>()).zip(&batch) {
+            slot.copy_from_slice(event.as_bytes());
+        }
+        let bytes = &bytes[..count * size_of::<IoEvent>()];
+        let at = to.wrapping_add(copied * size_of::<IoEvent>() as u64);
+        if let Err(err) = uaccess::copy_to_user(at, bytes) {
+            context.give_back(head, count);
+            return if copied > 0 { Ok(copied) } else { Err(err) };
+        }
+        copied += count as u64;
+        if count < wanted {
+            break;
+        }
+    }
+    Ok(copied)
+}
+
+/// Where the result of a request goes. Dropped without one, the request
+/// never was.
+struct Reply {
+    context: Arc<Context>,
+    iocb: u64,
+    data: u64,
+    signal: Option<Arc<EventFd>>,
+    sent: bool,
+}
+
+impl Reply {
+    fn send(mut self, result: Result) {
+        let event = IoEvent {
+            data: self.data,
+            obj: self.iocb,
+            res: match result {
+                Ok(value) => value as i64,
+                Err(errno) => -(errno as i64),
+            },
+            res2: 0,
+        };
+        self.sent = true;
+        self.context.post(&event, self.signal.as_deref());
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.context.forget();
+        }
+    }
+}
+
+/// Starts the request at `address`. An error is the call's, not an event.
+fn submit(context: &Arc<Context>, address: u64) -> Result<()> {
+    let iocb: Iocb = uaccess::read(address)?;
+    if iocb.aio_reserved2 != 0 || i64::try_from(iocb.aio_nbytes).is_err() {
+        return Err(Errno::EINVAL);
+    }
+    context.begin()?;
+    let mut reply = Reply {
+        context: context.clone(),
+        iocb: address,
+        data: iocb.aio_data,
+        signal: None,
+        sent: false,
+    };
+    let files = current().thread().files();
+    let file = files.get(iocb.aio_fildes as i32)?;
+    if iocb.aio_flags & IOCB_FLAG_RESFD != 0 {
+        let signal = files.get(iocb.aio_resfd as i32)?.ops_as::<EventFd>();
+        reply.signal = Some(signal.ok_or(Errno::EINVAL)?);
+    }
+    let key = address.wrapping_add(core::mem::offset_of!(Iocb, aio_key) as u64);
+    uaccess::write(key, &KIOCB_KEY)?;
+    match iocb.aio_lio_opcode {
+        IOCB_CMD_PREAD | IOCB_CMD_PREADV => transfer(reply, file, &iocb, false),
+        IOCB_CMD_PWRITE | IOCB_CMD_PWRITEV => transfer(reply, file, &iocb, true),
+        IOCB_CMD_FSYNC => sync(reply, file, &iocb, false),
+        IOCB_CMD_FDSYNC => sync(reply, file, &iocb, true),
+        IOCB_CMD_POLL => poll(reply, file, &iocb),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// A read or a write.
+struct Transfer {
+    file: Arc<OpenFile>,
+    vectors: Vectors,
+    /// `None` for a stream.
+    offset: Option<i64>,
+    manner: Manner,
+    is_write: bool,
+}
+
+impl Transfer {
+    /// Starts it on the disk, if that is how it goes.
+    fn start(&self) -> Result<Option<Direct>> {
+        match self.offset {
+            None => Ok(None),
+            Some(offset) if self.is_write => {
+                Direct::write(&self.file, offset, self.manner, &self.vectors)
+            }
+            Some(offset) => Direct::read(&self.file, offset, &self.vectors),
+        }
+    }
+
+    /// Makes it, waiting as it must.
+    fn run(&self) -> Result {
+        self.manner.run(|| match self.is_write {
+            true => rw::write_vectors(&self.file, self.offset, self.manner, &self.vectors),
+            false => rw::read_vectors(&self.file, self.offset, &self.vectors),
+        })
+    }
+}
+
+fn transfer(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, is_write: bool) -> Result<()> {
+    let manner = Manner::with_flags(&file, iocb.aio_rw_flags)?;
+    if iocb.aio_flags & IOCB_FLAG_IOPRIO != 0 {
+        uring::check_priority(iocb.aio_reqprio as u16, || {
+            capable(Capability::SysNice) || capable(Capability::SysAdmin)
+        })?;
+    }
+    let access = file.access().ok_or(Errno::EBADF)?;
+    let allowed = match is_write {
+        true => access.writable(),
+        false => access.readable(),
+    };
+    if !allowed {
+        return Err(Errno::EBADF);
+    }
+    let vectors = match iocb.aio_lio_opcode {
+        IOCB_CMD_PREADV | IOCB_CMD_PWRITEV => Vectors::read(iocb.aio_buf, iocb.aio_nbytes)?,
+        _ => Vectors::one(iocb.aio_buf, iocb.aio_nbytes),
+    };
+    let offset = file.has_offsets().then_some(iocb.aio_offset);
+    if offset.is_some_and(|offset| offset < 0) {
+        return Err(Errno::EINVAL);
+    }
+    let transfer = Transfer {
+        file,
+        vectors,
+        offset,
+        manner,
+        is_write,
+    };
+    match transfer.start() {
+        Ok(Some(direct)) => Started::watch(reply, transfer, direct),
+        // The disk alone cannot do it, and the caller is not to wait.
+        Ok(None) if transfer.file.direct_alignment().is_some() && !manner.nowait => {
+            Handed::hand_in(reply, Task::Transfer(transfer));
+        }
+        Ok(None) => reply.send(work::through(|| transfer.run())),
+        Err(err) => reply.send(Err(err)),
+    }
+    Ok(())
+}
+
+/// A transfer between the disk and the kernel's memory.
+struct Started {
+    transfer: Transfer,
+    owner: Arc<sched::Task>,
+    /// `None` once it is over.
+    rest: IrqSpinLock<Option<(Direct, Reply, Expected)>>,
+}
+
+impl Started {
+    fn watch(reply: Reply, transfer: Transfer, direct: Direct) {
+        let started = Arc::new(Started {
+            transfer,
+            owner: current().task().clone(),
+            rest: IrqSpinLock::new(Some((direct, reply, Expected::new()))),
+        });
+        let watched = {
+            let rest = started.rest.lock();
+            let (direct, ..) = rest.as_ref().expect("nobody has ended it");
+            direct.watch(started.clone())
+        };
+        if !watched {
+            started.finish();
+        }
+    }
+
+    fn finish(&self) {
+        let Some((direct, reply, _expected)) = self.rest.lock().take() else {
+            return;
+        };
+        reply.send(direct.finish(&self.transfer.file, &self.transfer.vectors));
+    }
+}
+
+impl Watcher for Started {
+    fn wake(self: Arc<Self>, _events: PollEvents) {
+        work::leave(&self.owner.clone(), self);
+    }
+}
+
+impl Work for Started {
+    /// The owner is there to do it, as it has not ended while it is expected.
+    fn run(self: Arc<Self>, _by: By) {
+        self.finish();
+    }
+}
+
+/// What a worker does.
+enum Task {
+    Transfer(Transfer),
+    Sync { file: Arc<OpenFile>, data: bool },
+}
+
+struct Handed {
+    task: Task,
+    reply: IrqSpinLock<Option<(Reply, Expected)>>,
+}
+
+impl Handed {
+    fn hand_in(reply: Reply, task: Task) {
+        let job = Arc::new(Handed {
+            task,
+            reply: IrqSpinLock::new(Some((reply, Expected::new()))),
+        });
+        let current = current();
+        let workers = current.process().workers();
+        workers.hand_in(Class::Bounded, Identity::own(), job);
+    }
+
+    fn end(&self, result: Result) {
+        let ended = self.reply.lock().take();
+        if let Some((reply, _expected)) = ended {
+            reply.send(result);
+        }
+    }
+}
+
+impl Job for Handed {
+    fn perform(self: Arc<Self>) {
+        let result = match &self.task {
+            Task::Transfer(transfer) => transfer.run(),
+            Task::Sync { file, data } => file
+                .path()
+                .map_or(Ok(()), |path| path.inode().fsync(*data))
+                .map(|()| 0),
+        };
+        self.end(result);
+    }
+
+    fn withdrawn(self: Arc<Self>) {
+        self.end(Err(Errno::ENOMEM));
+    }
+}
+
+fn sync(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, data: bool) -> Result<()> {
+    if iocb.aio_buf != 0 || iocb.aio_offset != 0 || iocb.aio_nbytes != 0 || iocb.aio_rw_flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if !file.has_offsets() {
+        return Err(Errno::EINVAL);
+    }
+    Handed::hand_in(reply, Task::Sync { file, data });
+    Ok(())
+}
+
+/// Waits for a file to be ready, with no thread.
+struct Poll {
+    iocb: u64,
+    file: Arc<OpenFile>,
+    events: PollEvents,
+    owner: Arc<sched::Task>,
+    /// Whoever sets it ends the request, or clears it again.
+    claimed: AtomicBool,
+    /// What the file announced when that set `claimed`.
+    announced: AtomicU32,
+    reply: IrqSpinLock<Option<Reply>>,
+}
+
+fn poll(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb) -> Result<()> {
+    let events = u16::try_from(iocb.aio_buf).map_err(|_| Errno::EINVAL)?;
+    if iocb.aio_offset != 0 || iocb.aio_nbytes != 0 || iocb.aio_rw_flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let events = PollEvents(events.into()) | ALWAYS;
+    let Some(head) = file.poll_head() else {
+        return match (file.poll() & events).0 {
+            0 => Err(Errno::EINVAL),
+            ready => {
+                reply.send(Ok(ready.into()));
+                Ok(())
+            }
+        };
+    };
+    let context = reply.context.clone();
+    let poll = Arc::new(Poll {
+        iocb: reply.iocb,
+        file,
+        events,
+        owner: current().task().clone(),
+        claimed: AtomicBool::new(false),
+        announced: AtomicU32::new(0),
+        reply: IrqSpinLock::new(Some(reply)),
+    });
+    if !context.allow_cancel(poll.clone()) {
+        return Err(Errno::EINVAL);
+    }
+    head.watch(poll.clone(), poll.events);
+    if poll.claim() {
+        poll.look();
+    }
+    Ok(())
+}
+
+impl Poll {
+    fn claim(&self) -> bool {
+        !self.claimed.swap(true, Ordering::AcqRel)
+    }
+
+    /// Ends the claimed request if the file is ready, and lets go of it if
+    /// not.
+    fn look(self: &Arc<Self>) {
+        loop {
+            let ready = self.file.poll() & self.events;
+            if ready.0 != 0 {
+                return self.end(ready);
+            }
+            self.claimed.store(false, Ordering::Release);
+            // What was announced meanwhile found it claimed.
+            if (self.file.poll() & self.events).0 == 0 || !self.claim() {
+                return;
+            }
+        }
+    }
+
+    fn end(self: &Arc<Self>, ready: PollEvents) {
+        if let Some(head) = self.file.poll_head() {
+            let watcher: Arc<dyn Watcher> = self.clone();
+            head.unwatch(&watcher);
+        }
+        let reply = self.reply.lock().take();
+        if let Some(reply) = reply {
+            let request: Arc<dyn Cancel> = self.clone();
+            reply.context.disallow_cancel(&request);
+            reply.send(Ok(ready.0.into()));
+        }
+    }
+}
+
+impl Watcher for Poll {
+    fn wake(self: Arc<Self>, events: PollEvents) {
+        if self.claim() {
+            self.announced.store(events.0, Ordering::Relaxed);
+            work::leave(&self.owner.clone(), self);
+        }
+    }
+}
+
+impl Work for Poll {
+    fn run(self: Arc<Self>, by: By) {
+        match by {
+            By::Owner => self.look(),
+            By::Kernel => {
+                let announced = PollEvents(self.announced.load(Ordering::Relaxed));
+                self.end(announced & self.events);
+            }
+        }
+    }
+}
+
+impl Cancel for Poll {
+    fn name(&self) -> u64 {
+        self.iocb
+    }
+
+    fn cancel(self: Arc<Self>) -> bool {
+        let claimed = self.claim();
+        if claimed {
+            self.end(PollEvents(0));
+        }
+        claimed
+    }
+}

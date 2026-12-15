@@ -2,6 +2,7 @@
 
 use std::fmt::Display;
 
+pub mod aio;
 pub mod bench;
 pub mod cputime;
 pub mod groups;
