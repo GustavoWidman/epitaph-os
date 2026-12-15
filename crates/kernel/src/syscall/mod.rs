@@ -28,6 +28,7 @@ mod numa;
 mod pidfd;
 pub(crate) mod poll;
 pub(crate) mod process;
+mod ptrace;
 mod remote;
 pub(crate) mod rw;
 mod sched;
@@ -49,7 +50,7 @@ use self::{attr::XattrTarget, remote::Direction};
 use crate::{
     arch::{TrapFrame, UserFrame},
     log,
-    process::{current, seccomp::Mode, Restart},
+    process::{current, trace, Restart},
     profile::{self, Work},
     uring,
 };
@@ -63,14 +64,14 @@ const ARG_MAX: usize = 32 * 4096;
 /// signal interrupted returns how it restarts, which signal delivery acts
 /// on.
 pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
-    let (personality, limits) = {
+    let (personality, work) = {
         let current = current();
         (
             current.process().personality(),
-            current.thread().seccomp_mode(),
+            current.thread().call_work(),
         )
     };
-    if limits != Mode::Disabled && !seccomp::check(personality, frame, limits) {
+    if work != 0 && !enter_slowly(personality, frame) {
         return None;
     }
     let result = personality
@@ -82,6 +83,20 @@ pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
     frame.set_return(syscall_return(result));
     let restart = current().thread().take_restart();
     restart.filter(|_| result == Err(Errno::EINTR))
+}
+
+/// Shows the call in `frame` to the thread's tracer and its filters. Reports
+/// whether there is a call to make after that. When not, `frame` is ready to
+/// go back to the thread, if there is still one to go back to.
+#[cold]
+fn enter_slowly(personality: Personality, frame: &mut TrapFrame) -> bool {
+    frame.begin_call();
+    trace::enter_call(frame) && seccomp::check(personality, frame) && has_number(frame)
+}
+
+/// Whether a tracer left the thread a call to make.
+fn has_number(frame: &TrapFrame) -> bool {
+    frame.syscall_number() as i32 >= 0
 }
 
 fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Result {
@@ -363,6 +378,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::setgroups => cred::setgroups(a0 as i32, a1),
         Sysno::capget => cred::capget(a0, a1),
         Sysno::capset => cred::capset(a0, a1),
+        Sysno::ptrace => ptrace::ptrace(a0, a1 as i32, a2, a3),
         Sysno::prctl => process::prctl(a0 as u32, [a1, a2, a3, a4]),
         Sysno::seccomp => seccomp::seccomp(a0 as u32, a1, a2),
         Sysno::landlock_create_ruleset => landlock::create_ruleset(a0, a1, a2 as u32),

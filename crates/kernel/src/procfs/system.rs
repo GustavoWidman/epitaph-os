@@ -29,7 +29,7 @@ use crate::{
     mm::{self, user::layout},
     namespace::{Clock, Net, UtsNs},
     netdev, percpu,
-    process::{self, pid::PID_MAX},
+    process::{self, pid::PID_MAX, trace::access},
     random::{self, NEEDED},
     sched,
     sync::IrqSpinLock,
@@ -289,8 +289,25 @@ static SYS_KERNEL: Table = Table {
         ("shmmni", Entry::Control(ipc::shmmni, ipc::set_shmmni)),
         ("threads-max", Entry::File(|| line(65536))),
         ("version", Entry::File(|| text(VERSION))),
+        ("yama", Entry::Dir(&SYS_KERNEL_YAMA)),
     ],
 };
+
+static SYS_KERNEL_YAMA: Table = Table {
+    id: 15,
+    entries: &[(
+        "ptrace_scope",
+        Entry::Control(|| line(access::scope() as u64), set_ptrace_scope),
+    )],
+};
+
+fn set_ptrace_scope(text: &[u8]) -> vfs::Result<()> {
+    let scope = core::str::from_utf8(text)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .ok_or(abi::Errno::EINVAL)?;
+    access::set_scope(scope)
+}
 
 static SYS_KERNEL_PTY: Table = Table {
     id: 14,

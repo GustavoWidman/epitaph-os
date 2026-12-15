@@ -1,8 +1,8 @@
 //! `seccomp`, and what it does to the calls of a thread it limits.
 
 use ::cred::Capability;
-use abi::{Errno, Personality, Signal, Sysno};
-use bpf::{Program, SeccompData};
+use abi::{ptrace::TraceEvent, Errno, Personality, Signal, Sysno};
+use bpf::SeccompData;
 
 use super::{filter::Listing, Result};
 use crate::{
@@ -10,8 +10,8 @@ use crate::{
     log,
     process::{
         self, current,
-        seccomp::{self, Action, Mode, Refusal},
-        signal, ExitStatus,
+        seccomp::{self, Action, Filter, Mode, Refusal},
+        signal, trace, ExitStatus, Life,
     },
     uaccess,
 };
@@ -21,7 +21,7 @@ const SET_MODE_FILTER: u32 = 1;
 const GET_ACTION_AVAIL: u32 = 2;
 
 const FLAG_TSYNC: u64 = 1;
-const FLAG_LOG: u64 = 2;
+pub(super) const FLAG_LOG: u64 = 2;
 const FLAG_SPEC_ALLOW: u64 = 4;
 const FLAG_TSYNC_ESRCH: u64 = 16;
 
@@ -64,8 +64,8 @@ fn filter(flags: u64, argument: u64) -> Result {
     if flags & !known != 0 {
         return Err(Errno::EINVAL);
     }
-    let program = read_program(argument)?;
-    match seccomp::add_filter(program, flags & FLAG_TSYNC != 0) {
+    let filter = read_filter(argument, flags & FLAG_LOG != 0)?;
+    match seccomp::add_filter(filter, flags & FLAG_TSYNC != 0) {
         Ok(()) => Ok(0),
         Err(Refusal::Error(err)) => Err(err),
         Err(Refusal::Thread(_)) if flags & FLAG_TSYNC_ESRCH != 0 => Err(Errno::ESRCH),
@@ -73,21 +73,36 @@ fn filter(flags: u64, argument: u64) -> Result {
     }
 }
 
-/// Reads and checks a `struct sock_fprog`. A filter could trick a program
+/// Reads and checks the `struct sock_fprog` at `address`. A filter could trick a program
 /// with more privileges than its caller, so the caller must have given
 /// those up or hold `CAP_SYS_ADMIN`.
-fn read_program(address: u64) -> Result<Program> {
+fn read_filter(address: u64, logs: bool) -> Result<Filter> {
     let listing = Listing::read(address)?;
     if !current().thread().no_new_privs() && !process::cred().capable_here(Capability::SysAdmin) {
         return Err(Errno::EACCES);
     }
-    Program::for_seccomp(&listing.instructions()?).map_err(|_| Errno::EINVAL)
+    Filter::new(listing.instructions()?, logs)
 }
 
-/// Whether the call in `frame` may run. When not, `frame` is ready to go
-/// back to the thread, if there is still one to go back to.
-#[cold]
-pub fn check(personality: Personality, frame: &mut TrapFrame, mode: Mode) -> bool {
+/// Whether the call in `frame` may run as far as the thread's filters go.
+/// When not, `frame` is ready to go back to the thread, if there is still
+/// one to go back to.
+pub fn check(personality: Personality, frame: &mut TrapFrame) -> bool {
+    let mode = {
+        let current = current();
+        let thread = current.thread();
+        match thread.seccomp_mode() {
+            Mode::Disabled => return true,
+            _ if thread.trace().suspends_seccomp() => return true,
+            mode => mode,
+        }
+    };
+    judge(personality, frame, mode, true)
+}
+
+/// What [`check`] says of a thread with limits. `asks` says that the tracer
+/// has not been asked about the call yet.
+fn judge(personality: Personality, frame: &mut TrapFrame, mode: Mode, asks: bool) -> bool {
     let number = frame.syscall_number() as u32;
     let action = match mode {
         Mode::Disabled => Action::Allow,
@@ -112,6 +127,22 @@ pub fn check(personality: Personality, frame: &mut TrapFrame, mode: Mode) -> boo
         Action::Log => {
             report(number, "is logged");
             return true;
+        }
+        // The tracer saw the call already.
+        Action::Trace(_) if !asks => return true,
+        Action::Trace(data) => {
+            let event = TraceEvent::PTRACE_EVENT_SECCOMP;
+            if !trace::event(frame, event, data.into()) {
+                frame.set_syscall_number(u64::MAX);
+                frame.set_return(abi::syscall_return(Err(Errno::ENOSYS)));
+                return false;
+            }
+            frame.resume_call();
+            let ends = matches!(current().process().life(), Life::Exiting(_));
+            // It may have made another call of it, or none.
+            return !ends
+                && frame.syscall_number() as i32 >= 0
+                && judge(personality, frame, mode, false);
         }
         Action::Fail(errno) => frame.set_return(-i64::from(errno) as u64),
         Action::Trap(data) => {
@@ -148,7 +179,7 @@ fn process_has_others() -> bool {
 }
 
 /// `AUDIT_ARCH_*`: the ELF machine, 64 bits, little-endian.
-fn audit_arch(personality: Personality) -> u32 {
+pub(super) fn audit_arch(personality: Personality) -> u32 {
     match personality {
         Personality::LinuxX86_64 => 0xc000_003e,
         Personality::LinuxAarch64 => 0xc000_00b7,

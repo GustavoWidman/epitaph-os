@@ -176,14 +176,45 @@ impl Cred {
     /// Neither lets a caller into a process that lacks one of its Landlock
     /// limits.
     pub fn may_inspect(&self, target: &Cred, guarded: Option<&UserNs>) -> bool {
-        let tracer = |ns: &UserNs| self.capable_in(ns, Capability::SysPtrace);
         let same_user = [target.uid, target.euid, target.suid] == [self.fsuid; 3];
         let same_group = [target.gid, target.egid, target.sgid] == [self.fsgid; 3];
+        self.may_hold(target, guarded, same_user && same_group, self.effective)
+    }
+
+    /// Whether the caller may take hold of a process with credentials
+    /// `target`, as `ptrace` and the calls that reach into another process
+    /// ask. It is [`Cred::may_inspect`] by the real ids, and by the
+    /// capabilities the caller may have in effect whether or not it has.
+    pub fn may_trace(&self, target: &Cred, guarded: Option<&UserNs>) -> bool {
+        self.may_hold(target, guarded, self.has_ids_of(target), self.permitted)
+    }
+
+    fn may_hold(
+        &self,
+        target: &Cred,
+        guarded: Option<&UserNs>,
+        same_ids: bool,
+        caps: CapSet,
+    ) -> bool {
+        let tracer = |ns: &UserNs| self.capable_in(ns, Capability::SysPtrace);
+        let no_stronger = target.user_ns == self.user_ns && target.permitted.is_subset(caps);
+        let allowed = same_ids && no_stronger || tracer(&target.user_ns);
+        allowed && guarded.is_none_or(tracer) && self.confines(target)
+    }
+
+    /// Whether a process with credentials `target` has every Landlock limit
+    /// of the caller.
+    fn confines(&self, target: &Cred) -> bool {
+        Domain::may_inspect(self.domain.as_ref(), target.domain.as_ref())
+    }
+
+    /// Whether a thread with credentials `target` may offer itself to the
+    /// caller, its parent, as `PTRACE_TRACEME` does.
+    pub fn may_be_offered(&self, target: &Cred) -> bool {
         let no_stronger =
-            target.user_ns == self.user_ns && target.permitted.is_subset(self.effective);
-        let allowed = same_user && same_group && no_stronger || tracer(&target.user_ns);
-        let confined = !Domain::may_inspect(self.domain.as_ref(), target.domain.as_ref());
-        allowed && guarded.is_none_or(tracer) && !confined
+            target.user_ns == self.user_ns && target.permitted.is_subset(self.permitted);
+        let allowed = no_stronger || self.capable_in(&target.user_ns, Capability::SysPtrace);
+        allowed && self.confines(target)
     }
 
     /// Whether the caller's Landlock domain lets it reach what a thread with
@@ -193,6 +224,13 @@ impl Cred {
             Some(domain) => !domain.keeps_from(target.domain.as_ref(), scope),
             None => true,
         }
+    }
+
+    /// Whether every id `target` acts or could act with is the caller's real
+    /// one.
+    fn has_ids_of(&self, target: &Cred) -> bool {
+        [target.uid, target.euid, target.suid] == [self.uid; 3]
+            && [target.gid, target.egid, target.sgid] == [self.gid; 3]
     }
 
     /// Whether the caller may signal a thread with credentials `target`.
@@ -211,9 +249,7 @@ impl Cred {
     /// Whether the caller may read and set the resource limits of a
     /// process with credentials `target`.
     pub fn may_limit(&self, target: &Cred) -> bool {
-        let same_user = [target.uid, target.euid, target.suid] == [self.uid; 3];
-        let same_group = [target.gid, target.egid, target.sgid] == [self.gid; 3];
-        same_user && same_group || self.capable_in(&target.user_ns, Capability::SysResource)
+        self.has_ids_of(target) || self.capable_in(&target.user_ns, Capability::SysResource)
     }
 
     /// Whether the caller may change how a thread with credentials

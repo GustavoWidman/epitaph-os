@@ -14,7 +14,7 @@ use crate::process::signal;
 use crate::profile::Interrupted;
 
 use super::{
-    apic, gdt,
+    apic, debug, gdt,
     idt::{self, IdtEntry, InterruptFrame, SavedRegisters, SyncUnsafeCell},
     uaccess,
     user::TrapFrame,
@@ -62,6 +62,7 @@ unsafe extern "C" {
     fn exception_stub_nmi();
     fn exception_stub_double_fault();
     fn x86_64_trap_stubs();
+    fn x86_64_debug_entry();
     #[cfg(feature = "probe")]
     fn gdbstub_exception_test_loop() -> !;
 }
@@ -97,7 +98,8 @@ impl contract::Exceptions for Exceptions {
                 attributes,
             );
         }
-        let own_stack: [(u8, unsafe extern "C" fn()); 2] = [
+        let own_stack: [(u8, unsafe extern "C" fn()); 3] = [
+            (DEBUG_VECTOR, x86_64_debug_entry),
             (NMI_VECTOR, exception_stub_nmi),
             (DOUBLE_FAULT_VECTOR, exception_stub_double_fault),
         ];
@@ -128,12 +130,13 @@ pub(super) fn load() {
     idt::load(unsafe { &*IDT.0.get() });
 }
 
-/// Moves double faults and NMIs onto their own stacks, once this CPU's
+/// Moves double faults, NMIs and debug exceptions onto their own stacks, once this CPU's
 /// TSS is loaded.
 pub(super) fn use_interrupt_stacks() {
     let idt = unsafe { &mut *IDT.0.get() };
     idt[usize::from(DOUBLE_FAULT_VECTOR)].set_ist(gdt::DOUBLE_FAULT_IST);
     idt[usize::from(NMI_VECTOR)].set_ist(gdt::NMI_IST);
+    idt[usize::from(DEBUG_VECTOR)].set_ist(gdt::DEBUG_IST);
 }
 
 #[cfg(feature = "probe")]
@@ -182,6 +185,13 @@ extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
             };
             crate::trap::user_page_fault(frame, read_cr2(), access)
         }
+        DEBUG_VECTOR => {
+            let code = debug::user_trap(frame);
+            crate::trap::user_exception(frame, Signal::SIGTRAP, code, frame.rip)
+        }
+        BREAKPOINT_VECTOR => {
+            crate::trap::user_exception(frame, Signal::SIGTRAP, signal::SI_KERNEL, 0)
+        }
         _ => {
             let (signal, code) = user_signal(vector);
             crate::trap::user_exception(frame, signal, code, frame.rip)
@@ -196,7 +206,6 @@ fn user_signal(vector: u8) -> (Signal, i32) {
         X87_FLOATING_POINT_VECTOR | SIMD_FLOATING_POINT_VECTOR => {
             (Signal::SIGFPE, signal::FPE_FLTINV)
         }
-        DEBUG_VECTOR | BREAKPOINT_VECTOR => (Signal::SIGTRAP, signal::TRAP_BRKPT),
         INVALID_OPCODE_VECTOR => (Signal::SIGILL, signal::ILL_ILLOPC),
         ALIGNMENT_CHECK_VECTOR => (Signal::SIGBUS, signal::BUS_ADRALN),
         _ => (Signal::SIGSEGV, signal::SI_KERNEL),

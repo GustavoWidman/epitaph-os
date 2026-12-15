@@ -1,4 +1,8 @@
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 
 use abi::{OpenFlags, AT_FDCWD};
 use cred::{Cred, UserNs};
@@ -70,7 +74,8 @@ pub(crate) fn orphan(
 ) -> Result<(Arc<Process>, Arc<Task>), MapError> {
     let pid = number.get();
     let birth = Birth {
-        parent: alloc::sync::Weak::new(),
+        parent: Weak::new(),
+        mother: Weak::new(),
         exit_signal: None,
         group: Group {
             pgid: pid,

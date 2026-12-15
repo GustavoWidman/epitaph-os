@@ -1,4 +1,5 @@
 use abi::{Errno, KernelSigaction, SigaltStack, Siginfo};
+use ptrace::{CallSide, RestartCode};
 
 /// A signal about to be handled: what the signal frame records and where
 /// it goes.
@@ -55,6 +56,9 @@ pub trait User {
 
     fn set_tls(value: u64);
 
+    /// The TLS base `context` restores.
+    fn context_tls(context: &Self::UserContext) -> u64;
+
     /// Sets the TLS base `context` restores.
     fn set_context_tls(context: &mut Self::UserContext, tls: u64);
 
@@ -90,9 +94,16 @@ pub trait TrapFrame: Sized {
 
     fn sp(&self) -> u64;
 
+    /// The number of the system call, or all ones for an entry that was
+    /// none.
     fn syscall_number(&self) -> u64;
 
+    /// Has the thread make call `number`, or none if it is negative.
+    fn set_syscall_number(&mut self, number: u64);
+
     fn syscall_args(&self) -> [u64; 6];
+
+    fn set_syscall_args(&mut self, args: [u64; 6]);
 
     fn set_return(&mut self, value: u64);
 
@@ -111,4 +122,31 @@ pub trait TrapFrame: Sized {
     /// Rewinds to the system call instruction to make call `number`
     /// instead.
     fn redirect_syscall(&mut self, number: u64);
+
+    /// Puts in the register of the result what a tracer, or the program if
+    /// nothing runs the call, finds there before the call.
+    fn begin_call(&mut self);
+
+    /// Takes the first argument from where a tracer may have changed it.
+    fn resume_call(&mut self);
+
+    /// Shows a tracer which side of a call the thread stands at, where the
+    /// architecture has a register for that, and returns what that held.
+    fn show_side(&mut self, side: CallSide) -> u64;
+
+    /// Takes back [`TrapFrame::show_side`].
+    fn hide_side(&mut self, held: u64);
+
+    /// Makes the registers say that a call restarts as `code` says, the way
+    /// a tracer finds them at a stop after the call.
+    fn show_restart(&mut self, code: RestartCode);
+
+    /// Takes back [`TrapFrame::show_restart`] of `shown`, if anything was,
+    /// and returns how the call restarts after what the tracer did.
+    fn hide_restart(&mut self, shown: Option<RestartCode>) -> Option<RestartCode>;
+
+    /// Whether the CPU stops after the next instruction.
+    fn steps(&self) -> bool;
+
+    fn set_steps(&mut self, steps: bool);
 }

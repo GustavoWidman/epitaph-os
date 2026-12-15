@@ -268,3 +268,27 @@ fn who_may_act_on_whom() {
     capable.permitted = CapSet::of(&[Capability::NetRaw]);
     assert!(!alice.may_inspect(&capable, None));
 }
+
+#[test]
+fn who_may_trace_whom() {
+    let (alice, bob) = (Cred::user(1000, 1000), Cred::user(1001, 1001));
+    let root = Cred::root();
+    assert!(alice.may_trace(&alice, None) && !alice.may_trace(&bob, None));
+    assert!(
+        !alice.may_trace(&alice, Some(&UserNs::INITIAL))
+            && root.may_trace(&alice, Some(&UserNs::INITIAL))
+    );
+
+    // It goes by who the caller is, not by whom it acts as.
+    let mut acting = alice.clone();
+    acting.euid = 1001;
+    acting.fsuid = 1001;
+    assert!(!acting.may_trace(&bob, None) && acting.may_trace(&alice, None));
+    assert!(!alice.may_trace(&acting, None));
+
+    // And by what it could have in effect.
+    let mut capable = alice.clone();
+    capable.permitted = CapSet::of(&[Capability::NetRaw]);
+    assert!(!alice.may_trace(&capable, None) && capable.may_trace(&capable, None));
+    assert!(capable.effective.is_empty() && capable.may_trace(&alice, None));
+}

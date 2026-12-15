@@ -5,10 +5,12 @@ use crate::mm::stack::KernelStack;
 pub(super) const KERNEL_CODE_SELECTOR: u16 = 0x08;
 const KERNEL_DATA_SELECTOR: u16 = 0x10;
 /// `sysret` loads SS from STAR[63:48] + 8 and CS from STAR[63:48] + 16, so
-/// user data sits right below user code, and STAR[63:48] is 0x13.
-pub const USER_DATA_SELECTOR: u16 = 0x18 | 3;
-pub const USER_CODE_SELECTOR: u16 = 0x20 | 3;
-const TSS_SELECTOR: u16 = 0x28;
+/// user data sits right below user code. Both are where Linux has them:
+/// debuggers tell a 64-bit program by its code selector.
+pub const USER_DATA_SELECTOR: u16 = 0x28 | 3;
+pub const USER_CODE_SELECTOR: u16 = 0x30 | 3;
+const TSS_SELECTOR: u16 = 0x38;
+const TSS_INDEX: usize = TSS_SELECTOR as usize / 8;
 
 const KERNEL_CODE: u64 = 0x00af_9b00_0000_ffff;
 const KERNEL_DATA: u64 = 0x00cf_9300_0000_ffff;
@@ -23,17 +25,18 @@ static EARLY_GDT: [u64; 3] = [0, KERNEL_CODE, KERNEL_DATA];
 
 pub(super) const DOUBLE_FAULT_IST: u8 = 1;
 pub(super) const NMI_IST: u8 = 2;
+pub(super) const DEBUG_IST: u8 = 3;
 const IST_STACK_PAGES: usize = 4;
 const TSS_WORDS: usize = 26;
 
 /// Each CPU's GDT and TSS, in writable memory: the CPU marks the TSS
 /// descriptor busy and the kernel updates RSP0 on every switch.
 pub struct CpuLocal {
-    gdt: UnsafeCell<[u64; 7]>,
+    gdt: UnsafeCell<[u64; TSS_INDEX + 2]>,
     /// The 104-byte 64-bit TSS as 32-bit words; its 64-bit fields sit at
     /// 4-byte alignment.
     tss: UnsafeCell<[u32; TSS_WORDS]>,
-    ist_stacks: [KernelStack; 2],
+    ist_stacks: [KernelStack; 3],
 }
 
 // SAFETY: only the owning CPU writes the tables, with interrupts masked.
@@ -42,14 +45,25 @@ unsafe impl Sync for CpuLocal {}
 impl CpuLocal {
     pub(super) fn new() -> Self {
         let stack = || KernelStack::new(IST_STACK_PAGES).expect("no memory for an IST stack");
-        let ist_stacks = [stack(), stack()];
+        let ist_stacks = [stack(), stack(), stack()];
         let local = Self {
-            gdt: UnsafeCell::new([0, KERNEL_CODE, KERNEL_DATA, USER_DATA, USER_CODE, 0, 0]),
+            gdt: UnsafeCell::new([
+                0,
+                KERNEL_CODE,
+                KERNEL_DATA,
+                0,
+                0,
+                USER_DATA,
+                USER_CODE,
+                0,
+                0,
+            ]),
             tss: UnsafeCell::new([0; TSS_WORDS]),
             ist_stacks,
         };
-        local.set_tss_u64(ist_word(DOUBLE_FAULT_IST), local.ist_stacks[0].top() as u64);
-        local.set_tss_u64(ist_word(NMI_IST), local.ist_stacks[1].top() as u64);
+        for (index, stack) in (1..).zip(&local.ist_stacks) {
+            local.set_tss_u64(ist_word(index), stack.top() as u64);
+        }
         // No I/O permission bitmap: the offset points past the TSS limit.
         unsafe { (*local.tss.get())[TSS_WORDS - 1] = (size_of::<[u32; TSS_WORDS]>() as u32) << 16 };
         local
@@ -62,12 +76,12 @@ impl CpuLocal {
         let tss = self.tss.get() as u64;
         let limit = (size_of::<[u32; TSS_WORDS]>() - 1) as u64;
         let gdt = unsafe { &mut *self.gdt.get() };
-        gdt[5] = (limit & 0xffff)
+        gdt[TSS_INDEX] = (limit & 0xffff)
             | ((tss & 0xff_ffff) << 16)
             | (0x89 << 40)
             | ((limit >> 16) << 48)
             | (((tss >> 24) & 0xff) << 56);
-        gdt[6] = tss >> 32;
+        gdt[TSS_INDEX + 1] = tss >> 32;
         load_gdt(gdt.as_ptr(), size_of_val(gdt));
         unsafe { asm!("ltr {:x}", in(reg) TSS_SELECTOR, options(nostack, preserves_flags)) };
     }

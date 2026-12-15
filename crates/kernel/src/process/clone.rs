@@ -4,7 +4,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use abi::{CloneFlags, Errno, OpenFlags, Signal};
+use abi::{ptrace::TraceEvent, CloneFlags, Errno, OpenFlags, Signal};
 use cred::{Capability, Cred};
 
 use super::{
@@ -13,7 +13,7 @@ use super::{
     membership::Birthplace,
     pid,
     signal::{self, SI_KERNEL},
-    Birth, Completion, Life, Pid, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK,
+    trace, Birth, Completion, Life, Pid, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -31,6 +31,7 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_FILES.0
     | CloneFlags::CLONE_SIGHAND.0
     | CloneFlags::CLONE_PIDFD.0
+    | CloneFlags::CLONE_PTRACE.0
     | CloneFlags::CLONE_VFORK.0
     | CloneFlags::CLONE_PARENT.0
     | CloneFlags::CLONE_THREAD.0
@@ -114,11 +115,12 @@ impl CloneArgs {
 /// new child process otherwise, that returns 0 to user mode from a copy of
 /// `frame`. Returns the new thread's id. With `CLONE_VFORK`, returns only
 /// once the child has called `execve` or exited.
-pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
+pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     args.validate()?;
     let current = current();
     let thread = current.thread();
     let parent = current.process();
+    let event = trace::clone_event(args.flags, args.exit_signal);
 
     let mut cred = thread.cred();
     if args.has(CloneFlags::CLONE_NEWUSER) {
@@ -186,8 +188,14 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             let signal = (args.exit_signal != 0).then_some(Signal(args.exit_signal as u32));
             (parent.clone(), signal)
         };
+        let mother = if args.has(CloneFlags::CLONE_PARENT) {
+            parent.mother.lock().clone()
+        } else {
+            Arc::downgrade(current.task())
+        };
         let birth = Birth {
             parent: Arc::downgrade(&family_parent),
+            mother,
             exit_signal,
             group: parent.group(),
             cred: cred.clone(),
@@ -300,16 +308,25 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         }
     }
     drop(number);
+    if event.is_some() || args.has(CloneFlags::CLONE_PTRACE) {
+        trace::inherit(thread, &task);
+    }
     if matches!(process.life(), Life::Exiting(_)) || process.membership().freezing() {
         task.user().expect("a user task").notify();
     }
     sched::wake(&task);
+    drop(task);
 
+    let told = || trace::tracer_ns(thread).map_or(0, |ns| identity.shown(&ns) as u64);
+    if let Some(event) = event {
+        trace::event(frame, event, told());
+    }
     if let Some(vfork) = vfork {
         // Signals wait until the child lets go of the address space; only
         // an exit stops the wait.
         let over = || (vfork.is_done() || matches!(parent.life(), Life::Exiting(_))).then_some(());
         thread.while_resting(|| vfork.finished.wait_until(over));
+        trace::event(frame, TraceEvent::PTRACE_EVENT_VFORK_DONE, told());
     }
     Ok(identity.shown(parent.pid_ns()))
 }

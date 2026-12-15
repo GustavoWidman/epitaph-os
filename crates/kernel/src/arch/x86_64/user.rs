@@ -9,6 +9,7 @@ use super::{
     X86_64,
 };
 use abi::Errno;
+use ptrace::{CallSide, RestartCode};
 
 use crate::{
     arch::{contract::user, SignalDelivery, SignalReturn},
@@ -123,8 +124,16 @@ impl user::TrapFrame for TrapFrame {
         self.orig_rax
     }
 
+    fn set_syscall_number(&mut self, number: u64) {
+        self.orig_rax = number;
+    }
+
     fn syscall_args(&self) -> [u64; 6] {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
+
+    fn set_syscall_args(&mut self, args: [u64; 6]) {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = args;
     }
 
     fn set_return(&mut self, value: u64) {
@@ -152,6 +161,39 @@ impl user::TrapFrame for TrapFrame {
     fn redirect_syscall(&mut self, number: u64) {
         self.rax = number;
         self.rip -= 2;
+    }
+
+    fn begin_call(&mut self) {
+        self.rax = -(Errno::ENOSYS as i64) as u64;
+    }
+
+    fn resume_call(&mut self) {}
+
+    fn show_side(&mut self, _side: CallSide) -> u64 {
+        0
+    }
+
+    fn hide_side(&mut self, _held: u64) {}
+
+    fn show_restart(&mut self, code: RestartCode) {
+        self.rax = code.value();
+    }
+
+    /// The registers alone decide: a debugger that puts back those of an
+    /// interrupted call has it restart.
+    fn hide_restart(&mut self, _shown: Option<RestartCode>) -> Option<RestartCode> {
+        RestartCode::from_value(self.rax).filter(|_| self.orig_rax as i32 >= 0)
+    }
+
+    fn steps(&self) -> bool {
+        self.rflags & RFLAGS_TF != 0
+    }
+
+    fn set_steps(&mut self, steps: bool) {
+        self.rflags &= !RFLAGS_TF;
+        if steps {
+            self.rflags |= RFLAGS_TF;
+        }
     }
 }
 
@@ -195,6 +237,10 @@ impl user::User for X86_64 {
 
     fn set_tls(value: u64) {
         write_msr(IA32_FS_BASE, value);
+    }
+
+    fn context_tls(context: &UserContext) -> u64 {
+        context.tls
     }
 
     fn set_context_tls(context: &mut UserContext, tls: u64) {

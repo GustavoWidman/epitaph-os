@@ -8,6 +8,7 @@ pub mod x86_64;
 pub use contract::{
     context::Context,
     cpu::Cpu,
+    debug::{Debug, Request as TraceRequest, Shape},
     paging::{Entries, Paging, Reach},
     platform::Platform,
     serial::{Input, Serial},
@@ -22,6 +23,8 @@ pub type CurrentArch = x86_64::X86_64;
 
 pub type TrapFrame = <CurrentArch as User>::TrapFrame;
 pub type UserContext = <CurrentArch as User>::UserContext;
+pub type Registers = contract::debug::Registers<CurrentArch>;
+pub type Breakpoints = <CurrentArch as Debug>::Breakpoints;
 
 #[cfg(all(target_arch = "aarch64", feature = "probe"))]
 pub(crate) fn run_probe() -> ! {

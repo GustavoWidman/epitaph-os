@@ -106,11 +106,12 @@ impl Process {
     }
 
     /// Takes `task`, which is ending, out of the threads; reports whether
-    /// it was the last. The process stays counted until it is reaped.
-    pub(crate) fn remove_thread(&self, task: &Arc<Task>, thread: &Thread) -> bool {
+    /// it was the last. The process stays counted until it is reaped. A thread
+    /// that `lingers` keeps its number until its tracer has collected it.
+    pub(crate) fn remove_thread(&self, task: &Arc<Task>, thread: &Thread, lingers: bool) -> bool {
         self.with_place(|threads, place| {
             threads.retain(|other| !Arc::ptr_eq(other, task));
-            if thread.tid() != self.pid {
+            if thread.tid() != self.pid && !lingers {
                 self.pid_ns().let_go(thread.tid());
             }
             self.keep_usage(task);

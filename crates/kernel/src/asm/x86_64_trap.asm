@@ -65,9 +65,9 @@ x86_64_trap_stubs:
 x86_64_trap_common:
     sub rsp, 8
     test byte ptr [rsp + FRAME_CS - FRAME_GPRS], 3
-    jz 1f
+    jz x86_64_trap_save
     swapgs
-1:
+x86_64_trap_save:
     push_gprs
     mov qword ptr [rsp + FRAME_GPRS], -1
     mov rdi, rsp
@@ -86,6 +86,40 @@ x86_64_trap_return:
     add rsp, 24
     iretq
 
+// A debug exception has a stack of its own. After a `mov ss`, a hit of a
+// breakpoint waits for the next instruction, and behind a `syscall` that is
+// the kernel's first, which still has the user's stack and GS base.
+.global x86_64_debug_entry
+x86_64_debug_entry:
+    test byte ptr [rsp + 8], 3
+    jnz 3f
+// One from the kernel: that, or a watchpoint on user memory that the kernel
+// copied. No signal comes of either. DR6 goes back to its first state.
+    push rax
+    mov eax, 0xffff0ff0
+    mov dr6, rax
+    pop rax
+    and qword ptr [rsp + 16], ~0x100
+    iretq
+// One from user space goes on from the task's stack, like any other trap.
+3:
+    swapgs
+    push rax
+    push rbx
+    mov rax, rsp
+    mov rsp, qword ptr gs:[16]
+    push qword ptr [rax + 48]
+    push qword ptr [rax + 40]
+    push qword ptr [rax + 32]
+    push qword ptr [rax + 24]
+    push qword ptr [rax + 16]
+    push 0
+    push 1
+    mov rbx, qword ptr [rax]
+    mov rax, qword ptr [rax + 8]
+    sub rsp, 8
+    jmp x86_64_trap_save
+
 // `syscall` leaves the user rip in rcx and rflags in r11 and masks
 // interrupts through FMASK. The per-CPU block holds the stack switch.
 .global x86_64_syscall_entry
@@ -93,10 +127,10 @@ x86_64_syscall_entry:
     swapgs
     mov qword ptr gs:[8], rsp
     mov rsp, qword ptr gs:[16]
-    push 0x1b
+    push 0x2b
     push qword ptr gs:[8]
     push r11
-    push 0x23
+    push 0x33
     push rcx
     push 0
     push 0

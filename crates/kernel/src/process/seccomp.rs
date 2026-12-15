@@ -6,9 +6,9 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use abi::Errno;
-use bpf::{Program, SeccompData};
+use bpf::{Instruction, Program, SeccompData};
 
-use super::{current, Pid, Thread};
+use super::{current, trace::LIMITED, Pid, Thread};
 use crate::{sched::Task, sync::IrqSpinLock};
 
 /// The most instructions all the filters of a thread have together, each
@@ -49,6 +49,9 @@ pub enum Action {
     Trap(u16),
     /// No call, and this error, or success for 0.
     Fail(i32),
+    /// The tracer decides, told these 16 bits. Without one that asked for
+    /// that there is no call, and it fails with `ENOSYS`.
+    Trace(u16),
     /// The call runs, and the console says so.
     Log,
     Allow,
@@ -56,14 +59,15 @@ pub enum Action {
 
 impl Action {
     /// What a filter means by `value`; an action the kernel does not know
-    /// kills the process. No tracer and no listener can be there for the
-    /// actions that ask one, so the call fails with `ENOSYS`.
+    /// kills the process. No listener can be there for the action that asks
+    /// one, so the call fails with `ENOSYS`.
     fn from_result(value: u32) -> Action {
         let data = value & DATA;
         match value & ACTION {
             ALLOW => Action::Allow,
             LOG => Action::Log,
-            TRACE | USER_NOTIF => Action::Fail(Errno::ENOSYS as i32),
+            TRACE => Action::Trace(data as u16),
+            USER_NOTIF => Action::Fail(Errno::ENOSYS as i32),
             ERRNO => Action::Fail(data.min(MAX_ERRNO) as i32),
             TRAP => Action::Trap(data as u16),
             KILL_THREAD => Action::KillThread,
@@ -81,8 +85,37 @@ pub fn knows_action(action: u32) -> bool {
     )
 }
 
+/// One filter, which every thread that inherits it shares.
+pub struct Filter {
+    program: Program,
+    /// The program as it came, for a tracer that asks.
+    listing: Vec<Instruction>,
+    /// `SECCOMP_FILTER_FLAG_LOG`.
+    logs: bool,
+}
+
+impl Filter {
+    /// `EINVAL` if the instructions are no program for system calls.
+    pub fn new(listing: Vec<Instruction>, logs: bool) -> Result<Filter, Errno> {
+        let program = Program::for_seccomp(&listing).map_err(|_| Errno::EINVAL)?;
+        Ok(Filter {
+            program,
+            listing,
+            logs,
+        })
+    }
+
+    pub fn listing(&self) -> &[Instruction] {
+        &self.listing
+    }
+
+    pub fn logs(&self) -> bool {
+        self.logs
+    }
+}
+
 /// The filters of a thread, the newest last.
-type Filters = Arc<Vec<Arc<Program>>>;
+type Filters = Arc<Vec<Arc<Filter>>>;
 
 /// The seccomp state of one thread.
 pub(super) struct Seccomp {
@@ -141,6 +174,16 @@ impl Thread {
         self.seccomp.filters().len()
     }
 
+    /// Filter number `index` of the thread, the oldest being 0.
+    pub fn seccomp_filter(&self, index: u64) -> Result<Arc<Filter>, Errno> {
+        if self.seccomp.mode() != Mode::Filter {
+            return Err(Errno::EINVAL);
+        }
+        let filters = self.seccomp.filters();
+        let filter = usize::try_from(index).ok().and_then(|n| filters.get(n));
+        filter.cloned().ok_or(Errno::ENOENT)
+    }
+
     /// What the thread's filters make of a call: the strictest of their
     /// answers, and the newest filter's among equals.
     pub fn judge(&self, call: &SeccompData) -> Action {
@@ -149,7 +192,7 @@ impl Thread {
         let filters = self.seccomp.filters();
         let mut result = ALLOW;
         for filter in filters.iter().rev() {
-            let value = filter.run(call);
+            let value = filter.program.run(call);
             if strictness(value) < strictness(result) {
                 result = value;
             }
@@ -164,29 +207,35 @@ impl Thread {
         if parent.no_new_privs() {
             self.set_no_new_privs();
         }
-        self.seccomp
-            .set(parent.seccomp.mode(), parent.seccomp.filters());
+        let mode = parent.seccomp.mode();
+        if mode != Mode::Disabled {
+            self.limit(mode, parent.seccomp.filters());
+        }
         drop(self.limit_to(parent.cred().domain.clone()));
+    }
+
+    fn limit(&self, mode: Mode, filters: Filters) {
+        self.seccomp.set(mode, filters);
+        self.add_call_work(LIMITED);
     }
 }
 
 /// Puts the calling thread in strict mode. `EINVAL` if it has filters.
 pub fn enter_strict() -> Result<(), Errno> {
     let current = current();
-    let seccomp = &current.thread().seccomp;
-    if seccomp.mode() == Mode::Filter {
+    let thread = current.thread();
+    if thread.seccomp.mode() == Mode::Filter {
         return Err(Errno::EINVAL);
     }
-    seccomp.set(Mode::Strict, Arc::default());
+    thread.limit(Mode::Strict, Arc::default());
     Ok(())
 }
 
-/// Adds `program` to the filters of the calling thread, and with
+/// Adds `filter` to the filters of the calling thread, and with
 /// `everywhere` gives every thread of the process the same ones.
-pub fn add_filter(program: Program, everywhere: bool) -> Result<(), Refusal> {
+pub fn add_filter(filter: Filter, everywhere: bool) -> Result<(), Refusal> {
     let current = current();
     let thread = current.thread();
-    let program = Arc::new(program);
     // Another thread may be giving this one its filters.
     thread.process().with_threads(|threads| {
         if thread.seccomp.mode() == Mode::Strict {
@@ -207,13 +256,16 @@ pub fn add_filter(program: Program, everywhere: bool) -> Result<(), Refusal> {
                 return Err(Refusal::Thread(other.tid()));
             }
         }
-        let cost: usize = old.iter().map(|filter| filter.len() + FILTER_COST).sum();
-        if cost + program.len() > MAX_INSTRUCTIONS {
+        let cost: usize = old
+            .iter()
+            .map(|filter| filter.listing.len() + FILTER_COST)
+            .sum();
+        if cost + filter.listing.len() > MAX_INSTRUCTIONS {
             return Err(Refusal::Error(Errno::ENOMEM));
         }
         let mut filters = Vec::with_capacity(old.len() + 1);
         filters.extend(old.iter().cloned());
-        filters.push(program);
+        filters.push(Arc::new(filter));
         let filters = Arc::new(filters);
         if everywhere {
             for other in others() {
@@ -222,10 +274,10 @@ pub fn add_filter(program: Program, everywhere: bool) -> Result<(), Refusal> {
                 if thread.no_new_privs() {
                     other.set_no_new_privs();
                 }
-                other.seccomp.set(Mode::Filter, filters.clone());
+                other.limit(Mode::Filter, filters.clone());
             }
         }
-        thread.seccomp.set(Mode::Filter, filters);
+        thread.limit(Mode::Filter, filters);
         Ok(())
     })
 }

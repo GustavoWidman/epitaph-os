@@ -14,6 +14,7 @@ use crate::{
     process::{
         self, current,
         signal::{self, Message, SI_TKILL, SI_USER},
+        trace::access,
         Pid, Process,
     },
     procfs, uaccess,
@@ -135,11 +136,8 @@ pub fn pidfd_getfd(fd: i32, theirs: i32, flags: u32) -> Result {
     }
     let (_, target) = target(fd)?;
     let process = target.process()?;
-    if !Arc::ptr_eq(process, current().process()) {
-        let caller = process::cred().for_access();
-        if !process.may_be_inspected(&caller) {
-            return Err(Errno::EPERM);
-        }
+    if !access::may_attach(process, &process.cred(), access::Ids::Real) {
+        return Err(Errno::EPERM);
     }
     let files = target
         .task()

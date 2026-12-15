@@ -15,9 +15,9 @@ use crate::{
     mm::{PAGE_SIZE, USER_END},
     power,
     process::{
-        self, alarm::Setting, cputime::CpuTimer, current, signal, CloneArgs, Event, Events,
-        ExitStatus, Group, Named, Pid, Process, Selector, Usage, WaitOptions, Waited, RLIMIT_COUNT,
-        RLIMIT_NOFILE,
+        self, alarm::Setting, cputime::CpuTimer, current, signal, trace::access::Exception,
+        CloneArgs, Event, Events, ExitStatus, Group, Named, Pid, Process, Selector, Usage,
+        WaitOptions, Waited, RLIMIT_COUNT, RLIMIT_NOFILE,
     },
     sched,
     terminal::job,
@@ -25,8 +25,8 @@ use crate::{
     uaccess,
 };
 
-const ARCH_SET_FS: u32 = 0x1002;
-const ARCH_GET_FS: u32 = 0x1003;
+pub(super) const ARCH_SET_FS: u32 = 0x1002;
+pub(super) const ARCH_GET_FS: u32 = 0x1003;
 const ROBUST_LIST_HEAD_SIZE: u64 = size_of::<RobustListHead>() as u64;
 /// The most that the arguments and the environment of `execve` may take,
 /// whatever the limit of the stack.
@@ -122,7 +122,7 @@ pub fn exit_group(code: i32) -> Result {
 /// `clone(flags, stack, parent_tid, child_tid, tls)`, the low byte of
 /// `flags` being the exit signal. It has no flags past bit 31.
 pub fn clone(
-    frame: &TrapFrame,
+    frame: &mut TrapFrame,
     flags: u64,
     stack: u64,
     parent_tid: u64,
@@ -149,7 +149,7 @@ const MAX_PID_NS_LEVEL: u64 = 32;
 /// The largest `struct clone_args` read; later fields must be zero.
 const CLONE_ARGS_SIZE_MAX: u64 = 4096;
 
-pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
+pub fn clone3(frame: &mut TrapFrame, address: u64, size: u64) -> Result {
     if !(CLONE_ARGS_SIZE_VER0..=CLONE_ARGS_SIZE_MAX).contains(&size) {
         return Err(Errno::EINVAL);
     }
@@ -211,6 +211,7 @@ fn wait_status(event: Event) -> u32 {
     match event {
         Event::Exited(status) => status.wait_status(),
         Event::Stopped(signal) => (signal.0 << 8) | 0x7f,
+        Event::Trapped(code) => (code << 8) | 0x7f,
         Event::Continued => 0xffff,
     }
 }
@@ -232,6 +233,9 @@ pub fn wait4(pid: Pid, status: u64, options: u32, rusage: u64) -> Result {
         continued: options & WCONTINUED != 0,
         nohang: options & WNOHANG != 0,
         nowait: false,
+        own: options & WNOTHREAD != 0,
+        all: options & WALL != 0,
+        clones: options & WCLONE != 0,
     };
     let Some(waited) = process::wait(selector, options)? else {
         return Ok(0);
@@ -281,6 +285,9 @@ impl Waitid {
                 continued: options & WCONTINUED != 0,
                 nohang: options & WNOHANG != 0 || is_nonblocking,
                 nowait: options & WNOWAIT != 0,
+                own: options & WNOTHREAD != 0,
+                all: options & WALL != 0,
+                clones: options & WCLONE != 0,
             },
             is_nonblocking,
         })
@@ -327,6 +334,7 @@ fn child_info(waited: &Waited) -> Siginfo {
             signal.0 as i32,
         ),
         Event::Stopped(signal) => (signal::CLD_STOPPED, signal.0 as i32),
+        Event::Trapped(code) => (signal::CLD_TRAPPED, code as i32),
         Event::Continued => (signal::CLD_CONTINUED, Signal::SIGCONT.0 as i32),
     };
     let uid = process::user_ns().shown_uid(waited.uid);
@@ -704,6 +712,8 @@ const PR_GET_CHILD_SUBREAPER: u32 = 37;
 const PR_SET_NO_NEW_PRIVS: u32 = 38;
 const PR_GET_NO_NEW_PRIVS: u32 = 39;
 const PR_CAP_AMBIENT: u32 = 47;
+const PR_SET_PTRACER: u32 = 0x5961_6d61;
+const PR_SET_PTRACER_ANY: u64 = u64::MAX;
 const PR_SET_MM_ARG_START: u64 = 8;
 const PR_SET_MM_ARG_END: u64 = 9;
 const PR_SET_MM_ENV_START: u64 = 10;
@@ -792,6 +802,21 @@ pub fn prctl(option: u32, [arg2, arg3, arg4, arg5]: [u64; 4]) -> Result {
         PR_GET_SECUREBITS => cred::securebits(),
         PR_SET_SECUREBITS => cred::set_securebits(arg2),
         PR_CAP_AMBIENT if [arg4, arg5] == [0, 0] => cred::ambient(arg2, arg3),
+        PR_SET_PTRACER => {
+            let exception = match arg2 {
+                0 => None,
+                PR_SET_PTRACER_ANY => Some(Exception::Anyone),
+                pid => {
+                    let pid = process::named(pid as Pid).ok_or(Errno::EINVAL)?;
+                    let named = process::find(pid)
+                        .or_else(|| process::find_thread_end(pid).map(|(process, _)| process))
+                        .ok_or(Errno::EINVAL)?;
+                    Some(Exception::Process(Arc::downgrade(&named)))
+                }
+            };
+            *controls.exception.lock() = exception;
+            Ok(0)
+        }
         _ => Err(Errno::EINVAL),
     }
 }

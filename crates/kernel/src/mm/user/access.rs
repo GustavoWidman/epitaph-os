@@ -12,9 +12,12 @@ use core::{
 use abi::Errno;
 
 use super::{page_floor, Access, AddressSpace, Fault};
-use crate::mm::{
-    paging::{self, PageFlags},
-    PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
+use crate::{
+    arch::{CurrentArch, Debug},
+    mm::{
+        paging::{self, PageFlags},
+        PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
+    },
 };
 
 impl AddressSpace {
@@ -54,6 +57,30 @@ impl AddressSpace {
             true
         })?;
         Ok(word)
+    }
+
+    /// Reads for a debugger what the mapping may show, though it is
+    /// `PROT_NONE`.
+    pub fn peek(&mut self, src: VirtAddr, dst: &mut [u8]) -> Result<(), Errno> {
+        let mut copied = 0;
+        self.for_each_chunk(src, dst.len(), Access::Read, false, |chunk| {
+            dst[copied..copied + chunk.len()].copy_from_slice(chunk);
+            copied += chunk.len();
+            true
+        })
+    }
+
+    /// Writes for a debugger, also to private memory that the program itself
+    /// may not write: what it gets is a copy of its own. The program's CPUs
+    /// run what was written from then on.
+    pub fn poke(&mut self, dst: VirtAddr, src: &[u8]) -> Result<(), Errno> {
+        let mut copied = 0;
+        self.for_each_chunk(dst, src.len(), Access::Write, false, |chunk| {
+            chunk.copy_from_slice(&src[copied..copied + chunk.len()]);
+            CurrentArch::sync_code(chunk);
+            copied += chunk.len();
+            true
+        })
     }
 
     /// Fills `len` bytes at `dst` with zeroes.
@@ -155,8 +182,9 @@ impl AddressSpace {
         check_protection: bool,
     ) -> Result<PhysAddr, Errno> {
         if let Some((frame, flags)) = paging::query(self.root.table(), page) {
-            let allowed = flags.contains(PageFlags::USER) || !check_protection;
-            if allowed && (access != Access::Write || flags.contains(PageFlags::WRITE)) {
+            if flags.contains(PageFlags::USER)
+                && (access != Access::Write || flags.contains(PageFlags::WRITE))
+            {
                 return Ok(frame);
             }
         }
