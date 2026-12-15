@@ -1,4 +1,4 @@
-//! Starting application processors: INIT, then two startup IPIs that point
+//! Starting application processors: INIT, then up to two startup IPIs that point
 //! the CPU at a real-mode trampoline in the pages below 1 MiB that the
 //! frame allocator kept back.
 //!
@@ -15,7 +15,7 @@ use core::{
     arch::asm,
     hint::spin_loop,
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -42,6 +42,11 @@ const KERNEL_FIRST_SLOT: usize = 256;
 /// The boot CPU's CR0 and CR4, which each application processor takes.
 static CR0: AtomicU64 = AtomicU64::new(0);
 static CR4: AtomicU64 = AtomicU64::new(0);
+
+/// The processor being started is off the trampoline.
+static ENTERED: AtomicBool = AtomicBool::new(false);
+/// How long a processor may take to answer the first startup IPI.
+const STARTUP_WAIT: Duration = Duration::from_micros(200);
 
 /// The trampoline's fields, in the order the assembly lays them out.
 #[repr(C)]
@@ -86,25 +91,27 @@ pub(super) unsafe fn start_cpu(
     CR4.store(read_cr4(), Ordering::Relaxed);
 
     let vector = (code.as_u64() / PAGE_SIZE as u64) as u8;
+    ENTERED.store(false, Ordering::Relaxed);
+    // The 10 ms the MP specification has between the two are for processors
+    // older than any that runs this kernel. One that is still resetting
+    // misses the first startup IPI, and one that runs ignores the second.
     apic::send_init(apic_id as u32);
-    delay(Duration::from_millis(10));
-    for _ in 0..2 {
-        apic::send_startup(apic_id as u32, vector);
-        delay(Duration::from_micros(200));
-    }
-    Ok(())
-}
-
-fn delay(duration: Duration) {
-    let end = time::now() + duration;
-    while time::now() < end {
+    apic::send_startup(apic_id as u32, vector);
+    let end = time::now() + STARTUP_WAIT;
+    while !ENTERED.load(Ordering::Relaxed) {
+        if time::now() >= end {
+            apic::send_startup(apic_id as u32, vector);
+            break;
+        }
         spin_loop();
     }
+    Ok(())
 }
 
 /// The application processor's first Rust code, on its own stack, still on
 /// the trampoline's tables and GDT.
 extern "C" fn x86_64_ap_entry(arg: usize) -> ! {
+    ENTERED.store(true, Ordering::Relaxed);
     exception::load();
     gdt::load_early();
     unsafe {
