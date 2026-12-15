@@ -329,6 +329,67 @@ impl AddressSpace {
         Ok(VirtAddr::new(start))
     }
 
+    /// Shares the pages at `start`, as many as `spare` has, with the kernel,
+    /// which keeps them for as long as it likes. Private memory moves to
+    /// `spare`, which takes its place, so that no copy on write parts the
+    /// two. `EFAULT` unless the program may write to all of it.
+    pub fn share(
+        &mut self,
+        start: VirtAddr,
+        spare: KernelPages,
+    ) -> Result<Arc<KernelPages>, Errno> {
+        let len = (spare.len() * PAGE_SIZE) as u64;
+        let start = checked_range(start, len).map_err(|_| Errno::EFAULT)?;
+        let pages = (start..start + len).step_by(PAGE_SIZE);
+        let mut shared = KernelPages::none();
+        let mut private = 0;
+        let mut first = None;
+        for page in pages.clone() {
+            let vma = self.vma_at(VirtAddr::new(page)).ok_or(Errno::EFAULT)?;
+            if !vma.protection.contains(Protection::WRITE) || !vma.writable() {
+                return Err(Errno::EFAULT);
+            }
+            match &vma.backing {
+                Backing::Object { object, first_page } if vma.sharing == Sharing::Shared => {
+                    if object.tracks_writes() {
+                        return Err(Errno::EOPNOTSUPP);
+                    }
+                    let index = first_page + (page - vma.start.as_u64()) / PAGE_SIZE as u64;
+                    let frame = object.frame(index, true).map_err(|_| Errno::EFAULT)?;
+                    shared.push(frame);
+                }
+                _ => private += 1,
+            }
+            first.get_or_insert_with(|| (vma.protection, vma.name.clone()));
+        }
+        if private == 0 {
+            return Ok(Arc::new(shared));
+        }
+        if shared.len() > 0 {
+            return Err(Errno::EFAULT);
+        }
+        for (at, page) in pages.enumerate() {
+            let to = spare.frame(at).to_virt().as_ptr::<u8>();
+            // SAFETY: nobody else has the page yet.
+            let to = unsafe { core::slice::from_raw_parts_mut(to, PAGE_SIZE) };
+            self.copy_from_user(VirtAddr::new(page), to)?;
+        }
+        let pages = Arc::new(spare);
+        let (protection, name) = first.expect("at least one page");
+        self.map(
+            Placement::Fixed(VirtAddr::new(start)),
+            len as usize,
+            protection,
+            Sharing::Shared,
+            Backing::Object {
+                object: pages.clone(),
+                first_page: 0,
+            },
+            name,
+        )?;
+        Ok(pages)
+    }
+
     /// Removes every mapping in `start..start + len`, splitting the ones
     /// that straddle its ends.
     pub fn unmap(&mut self, start: VirtAddr, len: usize) -> Result<(), Errno> {
