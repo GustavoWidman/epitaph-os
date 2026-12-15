@@ -230,14 +230,21 @@ impl Vfs {
         Ok(Arc::new(file))
     }
 
-    /// Opens the character device at `target` without asking whether the
-    /// caller may, for the kernel.
-    pub fn open_device(&self, target: Path, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+    /// Opens the character device at `target`, which the kernel found for
+    /// `cred`, without asking for permissions on it. `EACCES` if the Landlock
+    /// domain of `cred` keeps it from the device.
+    pub fn open_device(
+        &self,
+        target: Path,
+        cred: &Cred,
+        flags: OpenFlags,
+    ) -> Result<Arc<OpenFile>> {
         let access = AccessMode::from_flags(flags)?;
+        let rights = target.confine_opening(cred, access, false)?;
         let rdev = target.metadata().rdev;
         let ops = self.special.open_char_device(&target, rdev, flags)?;
         let file = OpenFile::open_ops(Some(target), access, ops, flags);
-        Ok(Arc::new(file))
+        Ok(Arc::new(file.with_rights(rights)))
     }
 
     /// The directory `path` is in, or the root itself. For the kernel: no
