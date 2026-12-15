@@ -18,6 +18,9 @@ pub const USER_HZ: u64 = 100;
 pub struct Instant(u64);
 
 impl Instant {
+    /// After every other.
+    pub const NEVER: Instant = Instant(u64::MAX);
+
     pub const fn from_nanos(nanos: u64) -> Self {
         Self(nanos)
     }

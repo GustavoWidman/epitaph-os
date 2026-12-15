@@ -183,8 +183,12 @@ impl<G: Group, T: Task> RunQueue<G, T> {
     }
 
     /// Where `group` is, which may be new here.
+    #[inline]
     fn place(&mut self, group: Option<&Arc<G>>) -> At {
-        let group = group?;
+        self.place_of(group?)
+    }
+
+    fn place_of(&mut self, group: &Arc<G>) -> At {
         if let Some(&at) = self.places.get(&group.id()) {
             return Some(at);
         }
