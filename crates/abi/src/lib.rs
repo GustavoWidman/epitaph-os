@@ -26,9 +26,10 @@ pub mod x86_64;
 
 pub use self::consts::{
     socket, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
-    EventFlags, FallocFlags, FcntlCmd, FlockOp, Flow, FlushQueue, InputFlags, Ioctl, LocalFlags,
-    LockType, Madvise, MapFlags, MemfdFlags, OpenFlags, OutputFlags, PacketStatus, ProtFlags,
-    Seals, SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
+    EventFlags, FallocFlags, FcntlCmd, FlockOp, Flow, FlushQueue, InputFlags, Ioctl,
+    LandlockCreate, LandlockFs, LandlockNet, LandlockRestrict, LandlockRule, LandlockScope,
+    LocalFlags, LockType, Madvise, MapFlags, MemfdFlags, OpenFlags, OutputFlags, PacketStatus,
+    ProtFlags, Seals, SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
 pub use self::generated::{Errno, Sysno};
 pub use self::personality::{i386_number, Personality, EM_AARCH64, EM_X86_64};
@@ -36,7 +37,8 @@ pub use self::pod::Pod;
 pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{
     CloneArgs, Cmsghdr, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
-    KernelSigaction, Mmsghdr, MqAttr, Msghdr, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent,
-    Siginfo, SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios,
-    Termios2, Timespec, Timeval, Ucred, Utsname, Winsize,
+    KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRulesetAttr, Mmsghdr,
+    MqAttr, Msghdr, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo, SignalfdSiginfo,
+    SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Termios2, Timespec, Timeval,
+    Ucred, Utsname, Winsize,
 };

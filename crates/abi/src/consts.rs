@@ -778,6 +778,73 @@ constants! {
     SO_PEERPIDFD = 77;
 }
 
+constants! {
+    /// `LANDLOCK_ACCESS_FS_*`: what a Landlock rule lets programs do with
+    /// files.
+    #[derive(Default)]
+    pub struct LandlockFs(u64);
+    LANDLOCK_ACCESS_FS_EXECUTE = 1 << 0;
+    LANDLOCK_ACCESS_FS_WRITE_FILE = 1 << 1;
+    LANDLOCK_ACCESS_FS_READ_FILE = 1 << 2;
+    LANDLOCK_ACCESS_FS_READ_DIR = 1 << 3;
+    LANDLOCK_ACCESS_FS_REMOVE_DIR = 1 << 4;
+    LANDLOCK_ACCESS_FS_REMOVE_FILE = 1 << 5;
+    LANDLOCK_ACCESS_FS_MAKE_CHAR = 1 << 6;
+    LANDLOCK_ACCESS_FS_MAKE_DIR = 1 << 7;
+    LANDLOCK_ACCESS_FS_MAKE_REG = 1 << 8;
+    LANDLOCK_ACCESS_FS_MAKE_SOCK = 1 << 9;
+    LANDLOCK_ACCESS_FS_MAKE_FIFO = 1 << 10;
+    LANDLOCK_ACCESS_FS_MAKE_BLOCK = 1 << 11;
+    LANDLOCK_ACCESS_FS_MAKE_SYM = 1 << 12;
+    LANDLOCK_ACCESS_FS_REFER = 1 << 13;
+    LANDLOCK_ACCESS_FS_TRUNCATE = 1 << 14;
+    LANDLOCK_ACCESS_FS_IOCTL_DEV = 1 << 15;
+}
+bitflags!(LandlockFs);
+
+constants! {
+    /// `LANDLOCK_ACCESS_NET_*`: what a Landlock rule lets programs do with
+    /// ports.
+    #[derive(Default)]
+    pub struct LandlockNet(u64);
+    LANDLOCK_ACCESS_NET_BIND_TCP = 1 << 0;
+    LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1;
+}
+bitflags!(LandlockNet);
+
+constants! {
+    /// `LANDLOCK_SCOPE_*`: what a Landlock domain keeps its programs from
+    /// doing to those outside.
+    #[derive(Default)]
+    pub struct LandlockScope(u64);
+    LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET = 1 << 0;
+    LANDLOCK_SCOPE_SIGNAL = 1 << 1;
+}
+bitflags!(LandlockScope);
+
+constants! {
+    /// `LANDLOCK_CREATE_RULESET_*` flags of `landlock_create_ruleset`.
+    pub struct LandlockCreate(u32);
+    LANDLOCK_CREATE_RULESET_VERSION = 1 << 0;
+    LANDLOCK_CREATE_RULESET_ERRATA = 1 << 1;
+}
+
+constants! {
+    /// `LANDLOCK_RESTRICT_SELF_*` flags of `landlock_restrict_self`.
+    pub struct LandlockRestrict(u32);
+    LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF = 1 << 0;
+    LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON = 1 << 1;
+    LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF = 1 << 2;
+}
+bitflags!(LandlockRestrict);
+
+constants! {
+    /// `enum landlock_rule_type`.
+    pub struct LandlockRule(u32);
+    LANDLOCK_RULE_PATH_BENEATH = 1;
+    LANDLOCK_RULE_NET_PORT = 2;
+}
+
 /// Socket families, types and message flags. The uapi headers do not carry
 /// them; the values are those of Linux's `include/linux/socket.h` and
 /// `include/linux/net.h`, the same on both personalities.

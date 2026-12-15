@@ -2,13 +2,14 @@ mod common;
 
 use abi::{
     aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
-    KernelSigaction, Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo,
-    SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec,
-    Timeval, Utsname, Winsize,
+    KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRulesetAttr,
+    Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo, SignalfdSiginfo,
+    SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname,
+    Winsize,
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 22] = [
+const INCLUDES: [&str; 23] = [
     "linux/types.h",
     "asm/fcntl.h",
     "asm/statfs.h",
@@ -31,6 +32,7 @@ const INCLUDES: [&str; 22] = [
     "linux/signalfd.h",
     "linux/inotify.h",
     "linux/un.h",
+    "linux/landlock.h",
 ];
 
 fn shared_layouts(file: &mut CheckFile) {
@@ -289,6 +291,31 @@ fn shared_layouts(file: &mut CheckFile) {
             mask,
             cookie,
             len
+        }
+    );
+    layout!(
+        file,
+        "struct landlock_ruleset_attr",
+        LandlockRulesetAttr {
+            handled_access_fs,
+            handled_access_net,
+            scoped
+        }
+    );
+    layout!(
+        file,
+        "struct landlock_path_beneath_attr",
+        LandlockPathBeneathAttr {
+            allowed_access,
+            parent_fd
+        }
+    );
+    layout!(
+        file,
+        "struct landlock_net_port_attr",
+        LandlockNetPortAttr {
+            allowed_access,
+            port
         }
     );
     layout!(
