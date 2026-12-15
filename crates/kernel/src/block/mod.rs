@@ -17,6 +17,7 @@ mod file;
 pub mod nvme;
 pub mod pages;
 pub mod virtio_blk;
+pub mod virtio_scsi;
 pub mod watchdog;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};

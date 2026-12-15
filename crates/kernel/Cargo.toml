@@ -27,6 +27,7 @@ ext4 = { path = "../ext4" }
 gpt = { path = "../gpt" }
 net = { path = "../net" }
 nvme = { path = "../nvme" }
+scsi = { path = "../scsi" }
 tty = { path = "../tty" }
 vfs = { path = "../vfs" }
 virtio = { path = "../virtio" }
