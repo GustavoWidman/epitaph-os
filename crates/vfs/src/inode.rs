@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use abi::{Seals, Timespec};
 
-use crate::{Access, Errno, Page, Path, PollHead, Result};
+use crate::{Access, Cred, Errno, FileOps, Page, Path, PollHead, Result};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -225,6 +225,13 @@ pub trait Inode: Any + Send + Sync {
     /// often it has, and where a change is announced. `poll` tells an open
     /// file of one once.
     fn changes(&self) -> Option<(u64, Arc<dyn PollHead>)> {
+        None
+    }
+
+    /// What reads and writes a regular file that `cred` opens, for one that
+    /// keeps something for each opening, such as who may do what through
+    /// it; `None` for one that keeps its data in the inode.
+    fn open(&self, _cred: &Cred) -> Option<Arc<dyn FileOps>> {
         None
     }
 
