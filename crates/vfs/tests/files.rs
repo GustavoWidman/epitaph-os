@@ -5,7 +5,9 @@ use std::sync::{atomic::Ordering, Arc};
 
 use abi::{FallocFlags, OpenFlags, Timespec, AT_FDCWD};
 use common::*;
-use vfs::{tmpfs::Tmpfs, Dev, Errno, Host, MountFlags, PollEvents, TimeSet, Whence, PAGE_SIZE};
+use vfs::{
+    tmpfs::Tmpfs, Dev, Errno, Host, MountFlags, PollEvents, TimeSet, Whence, WriteAt, PAGE_SIZE,
+};
 
 #[test]
 fn holes_read_as_zeros() {
@@ -486,6 +488,69 @@ fn fallocate_takes_all_its_room_or_none() {
     assert_eq!(inode.fallocate(grow, 0, 3 * page), Ok(()));
     assert_eq!(inode.fallocate(grow, 0, 7 * page), Ok(()), "four more");
     assert_eq!(inode.metadata().size, 7 * page);
+}
+
+#[test]
+fn a_tmpfs_write_copies_straight_into_its_pages() {
+    let world = World::new();
+    let fs = world.tmpfs(9);
+    let inode = fs
+        .unnamed_file(0o600, 0, 0, false, abi::Seals::empty())
+        .unwrap();
+    let page = PAGE_SIZE as u64;
+    let read = |offset: u64, len: usize| {
+        let mut bytes = vec![1; len];
+        let count = inode.read_at(offset, &mut bytes).unwrap();
+        bytes.truncate(count);
+        bytes
+    };
+    // Memory that others used before shows up in no part of a page.
+    drop((0..64).map(|_| vec![0xffu8; PAGE_SIZE]).collect::<Vec<_>>());
+    let part = inode.write_at(WriteAt::Offset(page + 5), &[7; 3]);
+    assert_eq!(part, Ok((3, page + 8)));
+    let mut wanted = vec![0; PAGE_SIZE + 8];
+    wanted[PAGE_SIZE + 5..].fill(7);
+    assert_eq!(read(0, 3 * PAGE_SIZE), wanted);
+    let byte_after = |at: u64| {
+        inode.write_at(WriteAt::Offset(at), &[2]).unwrap();
+        read(at - 1, 1)
+    };
+    assert_eq!(byte_after(2 * page), [0], "past the old end");
+
+    // A source that ends early ends the write, in an old page and a new one.
+    let ends_at = |end: usize| {
+        move |done: usize, dst: &mut [u8]| {
+            let count = dst.len().min(end - done);
+            dst[..count].fill(9);
+            Ok(count)
+        }
+    };
+    let at = WriteAt::Offset(0);
+    let written = inode.write_from(at, 8 * PAGE_SIZE, &mut ends_at(5 * PAGE_SIZE + 9));
+    assert_eq!(written, Ok((5 * PAGE_SIZE + 9, 5 * page + 9)));
+    assert_eq!(inode.metadata().size, 5 * page + 9);
+    let nothing = inode.write_from(WriteAt::End, 10, &mut ends_at(0));
+    assert_eq!(nothing, Err(Errno::EFAULT));
+    assert_eq!(inode.metadata().size, 5 * page + 9);
+
+    // A source that is a mapping of the file fills a hole that the write is
+    // about to fill, and what it put around the write stays.
+    inode.write_at(WriteAt::Offset(8 * page - 1), &[1]).unwrap();
+    let mut faulting = |_: usize, dst: &mut [u8]| {
+        let store = |page: Option<&vfs::Page>| {
+            // SAFETY: the page is whole, and the file keeps it.
+            unsafe { page.unwrap().as_ptr().write_bytes(3, PAGE_SIZE) }
+        };
+        inode.with_page(6, true, &mut { store })?;
+        dst.fill(4);
+        Ok(dst.len())
+    };
+    let written = inode.write_from(WriteAt::Offset(6 * page + 10), 20, &mut faulting);
+    assert_eq!(written, Ok((20, 6 * page + 30)));
+    let mut wanted = vec![3; PAGE_SIZE];
+    wanted[10..30].fill(4);
+    assert_eq!(read(6 * page, PAGE_SIZE), wanted);
+    assert_eq!(inode.metadata().blocks, 8 * 8);
 }
 
 #[test]

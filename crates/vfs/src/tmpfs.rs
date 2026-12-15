@@ -5,7 +5,8 @@
 //! from a counter that only grows, which makes `readdir` resumable while the
 //! directory changes.
 //!
-//! Locking: each node has one lock. Calls that change directory entries
+//! Locking: each node has a lock for what it is, and a second one that makes
+//! those who write a file wait for each other while they copy. Calls that change directory entries
 //! also hold the filesystem's `namespace` lock, under which entries cannot
 //! change, so they lock one node at a time and never two at once.
 
@@ -25,13 +26,14 @@ use spin::Mutex;
 use self::{options::Asked, pages::Pages, room::Room};
 use crate::{
     Dev, DirEntry, Errno, FileSystem, FileType, FsStats, Host, Inode, Metadata, NewNode, NodeKind,
-    Page, RenameMode, Result, SetAttr, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID,
-    S_ISUID,
+    Page, RenameMode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE,
+    S_ISGID, S_ISUID,
 };
 
 mod options;
 mod pages;
 mod room;
+mod write;
 
 /// `MAX_LFS_FILESIZE` on 64-bit Linux.
 const MAX_FILE_SIZE: u64 = i64::MAX as u64;
@@ -41,7 +43,6 @@ const RELATIME_INTERVAL: i64 = 24 * 60 * 60;
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 const RAMFS_MAGIC: i64 = 0x8584_58f6;
 
-static ZEROES: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 /// How many pages `fallocate` fills while it holds the file.
 const FILL_PAGES: u64 = 64;
 
@@ -291,6 +292,9 @@ struct Node {
     ino: u64,
     file_type: FileType,
     fs: Arc<Shared>,
+    /// Held by whoever writes the file or sets its size or its seals, one
+    /// after the other. Taken before `state`.
+    writer: SleepyMutex<()>,
     state: Mutex<State>,
 }
 
@@ -402,16 +406,27 @@ impl Data {
         len
     }
 
-    /// Writes as much of `data` as there is room for and returns how much
-    /// that was.
-    fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize> {
-        offset
-            .checked_add(data.len() as u64)
-            .filter(|&end| end <= MAX_FILE_SIZE)
-            .ok_or(Errno::EFBIG)?;
-        let written = self.pages.write(offset, data)?;
-        self.size = self.size.max(offset + written as u64);
-        Ok(written)
+    /// Where a write of `len` bytes starts, if the seals and the greatest
+    /// size of a file allow it.
+    fn may_write(&self, at: WriteAt, len: usize) -> Result<u64> {
+        let offset = match at {
+            WriteAt::Offset(offset) => offset,
+            WriteAt::End => self.size,
+        };
+        if len == 0 {
+            return Ok(offset);
+        }
+        let end = offset.saturating_add(len as u64);
+        let sealed = Seals::F_SEAL_WRITE | Seals::F_SEAL_FUTURE_WRITE;
+        if self.seals.intersects(sealed)
+            || self.seals.contains(Seals::F_SEAL_GROW) && end > self.size
+        {
+            return Err(Errno::EPERM);
+        }
+        match end <= MAX_FILE_SIZE {
+            true => Ok(offset),
+            false => Err(Errno::EFBIG),
+        }
     }
 
     /// Zeroes the bytes of `range`. Whole pages leave the file for it.
@@ -424,7 +439,8 @@ impl Data {
         // Within one page.
         let zero = |from: u64, to: u64| {
             if let Some(page) = self.pages.get(from / page_size) {
-                page.write((from % page_size) as usize, &ZEROES[..(to - from) as usize]);
+                let start = (from % page_size) as usize;
+                page.zero(start..start + (to - from) as usize);
             }
         };
         if whole.start > whole.end {
@@ -441,7 +457,7 @@ impl Data {
             self.pages.remove(size.div_ceil(page_size)..u64::MAX);
             if !size.is_multiple_of(page_size) {
                 if let Some(page) = self.pages.get(size / page_size) {
-                    page.zero_from((size % page_size) as usize);
+                    page.zero((size % page_size) as usize..PAGE_SIZE);
                 }
             }
         }
@@ -466,6 +482,7 @@ impl Node {
             ino: fs.next_ino.fetch_add(1, Ordering::Relaxed),
             file_type,
             fs: fs.clone(),
+            writer: SleepyMutex::new(()),
             state: Mutex::new(State {
                 perm,
                 nlink: 1,
@@ -624,6 +641,7 @@ impl Inode for Node {
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        let _writer = attr.size.map(|_| self.writer.lock());
         let now = self.now();
         let mut state = self.state.lock();
         if let Some(size) = attr.size {
@@ -752,32 +770,27 @@ impl Inode for Node {
     }
 
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
-        let now = self.now();
-        let mut state = self.state.lock();
-        let Body::Regular(data) = &mut state.body else {
-            return Err(Errno::EINVAL);
+        self.write_from(at, buf.len(), &mut |done, dst| {
+            dst.copy_from_slice(&buf[done..done + dst.len()]);
+            Ok(dst.len())
+        })
+    }
+
+    fn write_from(
+        &self,
+        at: WriteAt,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Result<(usize, u64)> {
+        let _writer = self.writer.lock();
+        let offset = match &self.state.lock().body {
+            Body::Regular(data) => data.may_write(at, len)?,
+            _ => return Err(Errno::EINVAL),
         };
-        let offset = match at {
-            WriteAt::Offset(offset) => offset,
-            WriteAt::End => data.size,
+        let written = match len {
+            0 => 0,
+            _ => write::write(self, offset, len, fill)?,
         };
-        if buf.is_empty() {
-            return Ok((0, offset));
-        }
-        if data
-            .seals
-            .intersects(Seals::F_SEAL_WRITE | Seals::F_SEAL_FUTURE_WRITE)
-        {
-            return Err(Errno::EPERM);
-        }
-        if data.seals.contains(Seals::F_SEAL_GROW)
-            && offset.saturating_add(buf.len() as u64) > data.size
-        {
-            return Err(Errno::EPERM);
-        }
-        let written = data.write(offset, buf)?;
-        state.mtime = now;
-        state.ctime = now;
         Ok((written, offset + written as u64))
     }
 
@@ -829,6 +842,7 @@ impl Inode for Node {
             .checked_add(len)
             .filter(|&end| end <= MAX_FILE_SIZE)
             .ok_or(Errno::EFBIG)?;
+        let _writer = self.writer.lock();
         let now = self.now();
         if punch {
             let mut state = self.state.lock();
@@ -878,6 +892,7 @@ impl Inode for Node {
     }
 
     fn add_seals(&self, seals: Seals) -> Result<()> {
+        let _writer = self.writer.lock();
         let mut state = self.state.lock();
         let Body::Regular(data) = &mut state.body else {
             return Err(Errno::EINVAL);

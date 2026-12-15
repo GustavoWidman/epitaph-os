@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use core::ops::Range;
 
 use super::Shared;
-use crate::{page_index::PageMap, Errno, Page, Result, PAGE_SIZE};
+use crate::{page_index::PageMap, Errno, Page, Result};
 
 /// The pages of one file by index. Each takes room in the filesystem for as
 /// long as the file has it.
@@ -52,55 +52,15 @@ impl Pages {
                 return Err(Errno::ENOSPC);
             }
             let page = Page::new().inspect_err(|_| self.fs.pages.give(1))?;
-            self.add(index, page);
+            self.add(index, Arc::new(page));
         }
         Ok(self.pages.get(index).expect("a page that was just added"))
     }
 
     /// Puts `page`, which has taken its room, in a hole.
-    fn add(&mut self, index: u64, page: Page) {
+    pub fn add(&mut self, index: u64, page: Arc<Page>) {
         self.fs.host.page_added(&page);
-        self.pages.insert(index, Arc::new(page));
-    }
-
-    /// Writes as much of `data` at `offset` as there is room and memory
-    /// for, and returns how much that was. Fails when it is nothing.
-    pub fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize> {
-        let page_size = PAGE_SIZE as u64;
-        let end = offset + data.len() as u64;
-        let holes = self.holes(offset / page_size..end.div_ceil(page_size));
-        let mut room = self.fs.pages.take(holes);
-        let mut done = 0;
-        let mut result = Ok(());
-        while done < data.len() {
-            let at = offset + done as u64;
-            let (index, in_page) = (at / page_size, (at % page_size) as usize);
-            let chunk = (PAGE_SIZE - in_page).min(data.len() - done);
-            let bytes = &data[done..done + chunk];
-            match self.pages.get(index) {
-                Some(page) => page.write(in_page, bytes),
-                None if room == 0 => {
-                    result = Err(Errno::ENOSPC);
-                    break;
-                }
-                None => match Page::holding(in_page, bytes) {
-                    Ok(page) => {
-                        self.add(index, page);
-                        room -= 1;
-                    }
-                    Err(err) => {
-                        result = Err(err);
-                        break;
-                    }
-                },
-            }
-            done += chunk;
-        }
-        self.fs.pages.give(room);
-        match done {
-            0 => result.map(|()| 0),
-            _ => Ok(done),
-        }
+        self.pages.insert(index, page);
     }
 
     /// Takes the pages of `range` out of the file.

@@ -20,6 +20,12 @@ pub trait Host: Send + Sync {
     /// The current wall-clock time, which inodes are stamped with.
     fn now(&self) -> Timespec;
 
+    /// A page for a write to fill, whose bytes are whatever its memory last
+    /// held.
+    fn page(&self) -> Result<Page> {
+        Page::uninit()
+    }
+
     /// Tells of `page`, which a file is about to keep contents in.
     fn page_added(&self, _page: &Page) {}
 
