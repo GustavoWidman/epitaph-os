@@ -628,6 +628,12 @@ pub trait FileSystem: Send + Sync {
     fn unmounted(&self) {}
 }
 
+/// Whether both are the same object of one filesystem: a filesystem may
+/// hand out another inode for it at each lookup.
+pub(crate) fn same_object(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
+    same_inode(a, b) || a.identity() == b.identity()
+}
+
 pub(crate) fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
     core::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
