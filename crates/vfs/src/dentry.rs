@@ -195,7 +195,7 @@ impl Dentry {
     }
 
     /// The dentry for `name` now naming `inode`: the cached one if it names
-    /// the same object, or a new one.
+    /// the same object, or a new one. Those who ask at once get the same.
     pub(crate) fn instantiate(self: &Arc<Self>, name: &[u8], inode: Arc<dyn Inode>) -> Arc<Dentry> {
         let cached = self.children.lock().get(name).and_then(Weak::upgrade);
         if let Some(cached) = cached {
@@ -204,10 +204,22 @@ impl Dentry {
             }
         }
         let dentry = Dentry::new(name.to_vec(), Some(self.clone()), inode);
-        self.children
-            .lock()
-            .insert(name.to_vec(), Arc::downgrade(&dentry));
-        dentry
+        // Another may have come first. Both outlive the lock.
+        let first = {
+            let mut children = self.children.lock();
+            let first = children.get(name).and_then(Weak::upgrade);
+            match &first {
+                Some(first) if same_object(&first.inode, &dentry.inode) => {}
+                _ => {
+                    children.insert(name.to_vec(), Arc::downgrade(&dentry));
+                }
+            }
+            first
+        };
+        match first {
+            Some(first) if same_object(&first.inode, &dentry.inode) => first,
+            _ => dentry,
+        }
     }
 
     /// Tells the watches on the file and on its directory that `event`
