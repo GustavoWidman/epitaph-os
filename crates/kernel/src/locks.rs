@@ -351,7 +351,7 @@ pub fn fcntl(
     }
     match of_description {
         true => file.unlock_on_release(description_released),
-        false => files.on_close(descriptor_closed),
+        false => crate::fs::watch_closes(files),
     }
     let wait = matches!(command, FcntlCmd::F_SETLKW | FcntlCmd::F_OFD_SETLKW);
     let entry = Entry::of(&file)?;
@@ -422,7 +422,7 @@ fn description_released(file: &OpenFile) {
 
 /// Gives up the record locks on `file` of the process that closed a
 /// descriptor of it.
-fn descriptor_closed(table: &FdTable, file: &OpenFile) {
+pub fn descriptor_closed(table: &FdTable, file: &OpenFile) {
     if let Some(entry) = Entry::existing(file) {
         let owner = Owner {
             address: (&raw const *table).addr(),

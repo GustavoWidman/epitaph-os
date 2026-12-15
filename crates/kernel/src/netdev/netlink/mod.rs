@@ -260,6 +260,13 @@ impl NetlinkSocket {
             .retain(|socket| !core::ptr::eq(&**socket, self));
     }
 
+    /// Queues `data` from the kernel, whatever else waits to be read.
+    pub fn post(&self, data: Vec<u8>) {
+        let data = Bytes::from_vec(data);
+        self.state.lock().enqueue(Queued { data, group: 0 });
+        self.head.notify(READABLE);
+    }
+
     fn deliver(&self, message: Queued) {
         let queued = self.state.lock().push(message);
         self.head

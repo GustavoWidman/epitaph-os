@@ -245,7 +245,7 @@ add each kind of test.
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
 │   ├── tty/           # the linux tty line discipline as a pure state machine
 │   ├── ext4/          # ext4 and its jbd2 journal, tested against e2fsck and linux
-│   ├── ipc/           # system v shared memory ids, semaphore sets and message queues
+│   ├── ipc/           # system v objects and posix message queues
 │   ├── gpt/           # gpt partition tables
 │   ├── virtio/        # virtqueues
 │   ├── scsi/          # scsi disk commands and the answers to them

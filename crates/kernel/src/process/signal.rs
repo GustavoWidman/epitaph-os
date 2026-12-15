@@ -243,7 +243,7 @@ pub fn info_fault(signal: Signal, code: i32, address: u64) -> Siginfo {
 }
 
 /// `si_pid` and `si_uid`, which share the first word of the union.
-fn pid_uid(pid: Pid, uid: u32) -> u64 {
+pub fn pid_uid(pid: Pid, uid: u32) -> u64 {
     u64::from(pid as u32) | (u64::from(uid) << 32)
 }
 

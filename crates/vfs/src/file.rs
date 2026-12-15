@@ -387,6 +387,13 @@ impl OpenFile {
         Ok(Arc::new(OpenFile::open_inode(path, access, flags)))
     }
 
+    /// A description of the file at `path`, which the kernel opened itself,
+    /// and which `ops` reads and writes.
+    pub fn at(path: Path, ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        let access = AccessMode::from_flags(flags)?;
+        Ok(Arc::new(OpenFile::open_ops(Some(path), access, ops, flags)))
+    }
+
     /// A description with no name, such as either end of a `pipe`.
     pub fn anonymous(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         let access = AccessMode::from_flags(flags)?;
