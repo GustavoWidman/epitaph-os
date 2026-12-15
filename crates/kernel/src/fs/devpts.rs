@@ -11,13 +11,13 @@ use alloc::{
 };
 use core::{
     any::Any,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-use abi::Errno;
+use abi::{Errno, WatchMask};
 use vfs::{
-    Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, Path, RenameMode,
-    Result, SetAttr,
+    inotify, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, Path,
+    RenameMode, Result, SetAttr,
 };
 
 use super::attributes::Attributes;
@@ -111,6 +111,7 @@ impl DevPts {
                 attributes: Attributes::new(options.ptmx_mode, cred.fsuid, cred.fsgid),
                 terminal: Weak::new(),
                 instance: this.clone(),
+                forgotten: AtomicBool::new(false),
             }),
             terminals: IrqSpinLock::new(BTreeMap::new()),
             numbers: IrqSpinLock::new(BTreeSet::new()),
@@ -162,8 +163,16 @@ impl DevPts {
             attributes: Attributes::new(options.mode, uid, gid),
             terminal: Arc::downgrade(terminal),
             instance: Arc::downgrade(self),
+            forgotten: AtomicBool::new(false),
         });
         self.terminals.lock().insert(dev.minor, node);
+        self.tell(WatchMask::IN_CREATE, dev.minor);
+    }
+
+    /// Tells the watches on the directory that terminal `number` came or
+    /// went.
+    fn tell(&self, event: WatchMask, number: u32) {
+        inotify::entry(&*self.root, event, format!("{number}").as_bytes());
     }
 }
 
@@ -181,7 +190,11 @@ impl Number {
     /// Takes the terminal's name away. The number stays taken.
     pub fn forget(&self) {
         let node = self.instance.terminals.lock().remove(&self.number);
-        drop(node);
+        if let Some(node) = node {
+            node.forgotten.store(true, Ordering::Relaxed);
+            self.instance.tell(WatchMask::IN_DELETE, self.number);
+            inotify::forgotten(node);
+        }
     }
 }
 
@@ -238,12 +251,22 @@ struct Node {
     attributes: Attributes,
     terminal: Weak<Terminal>,
     instance: Weak<DevPts>,
+    /// Whether the terminal lost its name.
+    forgotten: AtomicBool,
 }
 
 impl Inode for Node {
     fn metadata(&self) -> Metadata {
-        self.attributes
-            .metadata(self.ino, FileType::CharDevice, self.rdev)
+        let nlink = match self.forgotten.load(Ordering::Relaxed) {
+            true => 0,
+            false => 1,
+        };
+        Metadata {
+            nlink,
+            ..self
+                .attributes
+                .metadata(self.ino, FileType::CharDevice, self.rdev)
+        }
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {

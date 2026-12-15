@@ -20,8 +20,8 @@ use alloc::{
 
 use abi::{Errno, Timespec};
 use vfs::{
-    Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, OpenFile, Path, Result, SetAttr,
-    WriteAt,
+    inotify::Identity, Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, OpenFile,
+    Path, Result, SetAttr, WriteAt,
 };
 
 use crate::process::{self, current, Pid, Process};
@@ -233,6 +233,13 @@ impl Inode for ProcInode {
             mtime: now,
             ctime: now,
         }
+    }
+
+    /// The process, which no other shares its address with while an inode
+    /// of it is left, and the number of the node.
+    fn identity(&self) -> Identity {
+        let process = self.process.as_ref().map_or(0, |it| it.as_ptr() as u64);
+        Identity(process, self.node.ino())
     }
 
     /// A process may list its own descriptors whoever it runs as.

@@ -3,7 +3,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use abi::{AtFlags, Errno, Statfs, Timespec, AT_FDCWD};
+use abi::{AtFlags, Errno, Statfs, Timespec, WatchMask, AT_FDCWD};
 use cred::{Capability, FileCaps, FILE_CAPS_XATTR};
 use vfs::{Access, Caller, Dev, FileType, MountFlags, OpenFile, Path, TimeSet, S_ISVTX};
 
@@ -251,6 +251,7 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
     super::fs::writing(&file, || {
         location.inode().fallocate(mode, offset as u64, len as u64)
     })?;
+    location.tell(WatchMask::IN_MODIFY);
     if mode & 0x2 != 0 || mode & 0x10 != 0 {
         unmap_truncated(location);
     }
@@ -617,6 +618,7 @@ pub fn setxattr(target: XattrTarget, name: u64, value: u64, size: u64, flags: u3
     let value = uaccess::read_vec(value, size as usize)?;
     may_change_xattr(&location, &name, Some(&value))?;
     location.inode().setxattr(&name, &value, flags)?;
+    location.tell(WatchMask::IN_ATTRIB);
     Ok(0)
 }
 
@@ -625,5 +627,6 @@ pub fn removexattr(target: XattrTarget, name: u64) -> Result {
     let name = xattr_name(name)?;
     may_change_xattr(&location, &name, None)?;
     location.inode().removexattr(&name)?;
+    location.tell(WatchMask::IN_ATTRIB);
     Ok(0)
 }

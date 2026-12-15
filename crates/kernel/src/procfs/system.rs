@@ -3,10 +3,13 @@
 //! `/proc/diskstats`, and the `/proc/sys` tree.
 
 use alloc::{format, string::String};
-use core::fmt::Write;
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use abi::Timespec;
-use vfs::MountFlags;
+use vfs::{inotify::LIMITS, MountFlags};
 
 use super::{Entry, Table};
 use crate::{
@@ -105,7 +108,35 @@ static SYS_FS: Table = Table {
     id: 3,
     entries: &[
         ("file-max", Entry::File(|| line(u64::MAX >> 1))),
+        ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
         ("nr_open", Entry::File(|| line(1 << 20))),
+    ],
+};
+
+static SYS_FS_INOTIFY: Table = Table {
+    id: 11,
+    entries: &[
+        (
+            "max_queued_events",
+            Entry::Control(
+                || limit(&LIMITS.queued_events),
+                |text| set_limit(&LIMITS.queued_events, text),
+            ),
+        ),
+        (
+            "max_user_instances",
+            Entry::Control(
+                || limit(&LIMITS.user_instances),
+                |text| set_limit(&LIMITS.user_instances, text),
+            ),
+        ),
+        (
+            "max_user_watches",
+            Entry::Control(
+                || limit(&LIMITS.user_watches),
+                |text| set_limit(&LIMITS.user_watches, text),
+            ),
+        ),
     ],
 };
 
@@ -170,6 +201,19 @@ fn drop_caches(text: &[u8]) -> vfs::Result<()> {
         }
         _ => Err(abi::Errno::EINVAL),
     }
+}
+
+fn limit(limit: &AtomicU32) -> String {
+    line(limit.load(Ordering::Relaxed).into())
+}
+
+/// Sets `limit` to the number in `text`, which Linux keeps in an `int`.
+fn set_limit(limit: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
+    let number = core::str::from_utf8(text).ok().map(str::trim);
+    let number = number.and_then(|number| number.parse::<u32>().ok());
+    let number = number.filter(|&number| number <= i32::MAX as u32);
+    limit.store(number.ok_or(abi::Errno::EINVAL)?, Ordering::Relaxed);
+    Ok(())
 }
 
 fn line(value: u64) -> String {
