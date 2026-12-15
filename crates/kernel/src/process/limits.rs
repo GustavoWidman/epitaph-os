@@ -15,6 +15,7 @@ use crate::{
 
 /// `RLIMIT_NLIMITS`.
 pub const RLIMIT_COUNT: usize = 16;
+pub const RLIMIT_CPU: usize = 0;
 pub const RLIMIT_FSIZE: usize = 1;
 pub const RLIMIT_STACK: usize = 3;
 const RLIMIT_CORE: usize = 4;
@@ -121,6 +122,9 @@ impl Process {
             limits[resource] = limit;
             old
         };
+        if resource == RLIMIT_CPU {
+            self.watch_cpu_limit();
+        }
         if resource == RLIMIT_NOFILE {
             for task in self.with_threads(|threads| threads.to_vec()) {
                 if let Some(files) = task.user().and_then(|thread| thread.live_files()) {

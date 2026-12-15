@@ -28,6 +28,8 @@ numbers! {
     capget 125 90
     capset 126 91
     chroot 161 51
+    clock_getres 229 114
+    clock_gettime 228 113
     clone 56 220
     clone3 435 435
     execve 59 221
@@ -44,6 +46,7 @@ numbers! {
     getresgid 120 150
     getresuid 118 148
     gettid 186 178
+    getrusage 98 165
     getsockopt 55 209
     getxattr 191 8
     inotify_add_watch 254 27
@@ -93,11 +96,13 @@ numbers! {
     socket 41 198
     symlinkat 266 36
     tgkill 234 131
+    times 100 153
     truncate 76 45
     umount2 166 39
     unlinkat 263 35
     utimensat 280 88
     vhangup 153 58
+    wait4 61 260
     waitid 247 95
     writev 20 66
 }

@@ -472,9 +472,13 @@ pub(crate) fn on_timer_interrupt(user: bool) {
     }
     // SAFETY: the current task stays this CPU's until it switches.
     let current = unsafe { &*cpu.current.load(Ordering::Relaxed) };
-    sched.tick(current, now, user);
+    let ticked = sched.tick(current, now, user);
     sched.armed = None;
     sched.arm();
+    drop(sched);
+    if let (true, Some(thread)) = (ticked, current.user()) {
+        thread.process().check_cpu_timers();
+    }
 }
 
 /// The reschedule IPI: serves TLB shootdowns, rearms the timer for a queue

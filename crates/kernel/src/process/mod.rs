@@ -14,6 +14,7 @@
 
 pub mod alarm;
 mod clone;
+pub mod cputime;
 mod cred;
 mod exec;
 mod exit;
@@ -43,13 +44,15 @@ use vfs::{FdTable, FsContext, PollEvents, PollHead, Watcher};
 
 use self::alarm::Alarm;
 pub use self::clone::{clone, CloneArgs};
+use self::cputime::Account;
 pub use self::cred::{capable, change_cred, cred, require};
 pub use self::exec::execve;
 pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
 use self::limits::Counted;
 pub use self::limits::{
-    file_size_room, limits_file_size, RLIMIT_COUNT, RLIMIT_NICE, RLIMIT_NOFILE, RLIM_INFINITY,
+    file_size_room, limits_file_size, RLIMIT_COUNT, RLIMIT_CPU, RLIMIT_NICE, RLIMIT_NOFILE,
+    RLIM_INFINITY,
 };
 pub use self::membership::Membership;
 use self::seccomp::Seccomp;
@@ -63,7 +66,7 @@ use crate::{
         user::{self, AddressSpace},
     },
     poll::Head,
-    sched::{self, Task, WaitQueue},
+    sched::{self, Split, Task, WaitQueue},
     sync::IrqSpinLock,
     terminal::job::Controlling,
     time::Instant,
@@ -313,6 +316,7 @@ pub struct Process {
     /// What `prctl` sets.
     pub controls: Controls,
     alarm: Alarm,
+    account: Account,
     /// The terminal that controls the process.
     pub controlling: IrqSpinLock<Controlling>,
 }
@@ -389,6 +393,7 @@ impl Process {
             serial: AtomicU64::new(0),
             controls: Controls::default(),
             alarm: Alarm::default(),
+            account: Account::new(rlimits[RLIMIT_CPU]),
             controlling: IrqSpinLock::new(Controlling::default()),
         })
     }
@@ -690,6 +695,8 @@ pub struct Thread {
     vfork: IrqSpinLock<Option<Arc<Completion>>>,
     /// Made when a pidfd first names the thread.
     end: IrqSpinLock<Option<Arc<ThreadEnd>>>,
+    /// The CPU time the thread was last said to have spent.
+    shown_time: IrqSpinLock<Split>,
     /// The thread's name, `PR_SET_NAME` and `/proc/<pid>/comm`: up to 15
     /// bytes and a NUL.
     comm: IrqSpinLock<[u8; COMM_LEN]>,
@@ -733,6 +740,7 @@ impl Thread {
             robust_list: AtomicU64::new(0),
             vfork: IrqSpinLock::new(None),
             end: IrqSpinLock::new(None),
+            shown_time: IrqSpinLock::new(Split::default()),
             comm: IrqSpinLock::new([0; COMM_LEN]),
             context: UnsafeCell::new(context),
         }
