@@ -299,6 +299,11 @@ pub(super) fn reclaim_for(order: usize) -> bool {
 const LEAST_LOW: usize = 1 << 10;
 const MOST_LOW: usize = 16 << 10;
 
+/// With fewer free pages than this, the machine is short of memory.
+pub fn kept() -> usize {
+    FRAMES.lock().low
+}
+
 /// How many more pages would have to be free for the machine not to be
 /// short of memory.
 pub fn shortage() -> usize {

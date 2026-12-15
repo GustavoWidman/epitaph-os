@@ -9,6 +9,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use ::cgroup::memory::Kind;
 use abi::Timespec;
 use cred::{NsKind, OVERFLOW_ID};
 use vfs::inotify::LIMITS;
@@ -17,8 +18,10 @@ use super::{Entry, Table};
 #[cfg(feature = "profile")]
 use crate::profile;
 use crate::{
-    block, cgroup, fatal,
-    fs::{self, devpts},
+    block,
+    cgroup::{self, memory},
+    fatal,
+    fs::{self, devpts, ext4},
     inet,
     ipc::proc as ipc,
     locks,
@@ -404,20 +407,23 @@ fn uptime_seconds() -> (u64, u32) {
 fn meminfo() -> String {
     let stats = mm::stats();
     let kib = |bytes: u64| bytes / 1024;
+    let pages = |pages: u64| pages * (mm::PAGE_SIZE as u64 / 1024);
+    let shared = memory::in_use(Kind::Shared);
     let mut out = String::new();
     for (name, value) in [
         ("MemTotal", kib(stats.total_bytes)),
         ("MemFree", kib(stats.free_bytes)),
-        ("MemAvailable", kib(stats.free_bytes)),
+        ("MemAvailable", pages(memory::available())),
         ("Buffers", 0),
-        ("Cached", 0),
+        ("Cached", pages(memory::in_use(Kind::File) + shared)),
         ("SwapCached", 0),
         ("Active", 0),
         ("Inactive", 0),
         ("SwapTotal", 0),
         ("SwapFree", 0),
-        ("Dirty", 0),
-        ("Shmem", 0),
+        ("Dirty", pages(ext4::dirty_pages() as u64)),
+        ("AnonPages", pages(memory::in_use(Kind::Private))),
+        ("Shmem", pages(shared)),
         ("CommitLimit", kib(stats.total_bytes)),
         ("Committed_AS", kib(stats.total_bytes - stats.free_bytes)),
         ("HugePages_Total", 0),

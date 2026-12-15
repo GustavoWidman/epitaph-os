@@ -337,6 +337,16 @@ pub fn in_use(kind: Kind) -> u64 {
     u64::try_from(counted.sum::<i64>()).unwrap_or(0)
 }
 
+/// How many pages programs could have before one of them has to end: those
+/// that are free and not kept back, and those of files but for what programs
+/// run of them.
+pub fn available() -> u64 {
+    let free = crate::mm::stats().free_bytes / PAGE_SIZE as u64;
+    let files = in_use(Kind::File);
+    let running = Short::Machine.spared().min(files / 2);
+    free.saturating_sub(frame::kept() as u64) + files - running
+}
+
 /// Notes what the new page at `frame` holds, and charges it to the group of
 /// the calling process.
 #[inline]
