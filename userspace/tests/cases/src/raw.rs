@@ -68,11 +68,15 @@ numbers! {
     mount 165 40
     mprotect 10 226
     mremap 25 216
+    mseal 462 462
     munmap 11 215
     openat 257 56
     pidfd_getfd 438 438
     pidfd_open 434 434
     pidfd_send_signal 424 424
+    pkey_alloc 330 289
+    pkey_free 331 290
+    pkey_mprotect 329 288
     ppoll 271 73
     prctl 157 167
     prlimit64 302 261
@@ -161,6 +165,7 @@ pub const EISDIR: i32 = 21;
 pub const EINVAL: i32 = 22;
 pub const EMFILE: i32 = 24;
 pub const ENOTTY: i32 = 25;
+pub const ENOSPC: i32 = 28;
 pub const ESPIPE: i32 = 29;
 pub const EROFS: i32 = 30;
 pub const ENOSYS: i32 = 38;

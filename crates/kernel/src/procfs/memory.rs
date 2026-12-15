@@ -193,6 +193,7 @@ fn flags(vma: &Vma) -> String {
         ("nh", is(Traits::NO_HUGE)),
         ("mg", is(Traits::MERGEABLE)),
         ("dp", is(Traits::DROPPABLE)),
+        ("sl", is(Traits::SEALED)),
     ]
     .into_iter()
     .filter(|(_, set)| *set)

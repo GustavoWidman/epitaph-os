@@ -229,6 +229,7 @@ impl AddressSpace {
         let start = match placement {
             Placement::Fixed(addr) => {
                 let start = checked_range(addr, len)?;
+                self.check_unsealed(start, start + len)?;
                 self.remove_range(start, start + len);
                 start
             }
@@ -282,6 +283,7 @@ impl AddressSpace {
             return Err(Errno::EINVAL);
         }
         let start = checked_range(start, len).map_err(|_| Errno::EINVAL)?;
+        self.check_unsealed(start, start + len)?;
         self.remove_range(start, start + len);
         Ok(())
     }
@@ -306,6 +308,7 @@ impl AddressSpace {
         if !self.covers(start, end) {
             return Err(Errno::ENOMEM);
         }
+        self.check_unsealed(start, end)?;
         if protection.contains(Protection::WRITE) && self.has_unwritable_shared(start, end) {
             return Err(Errno::EACCES);
         }
@@ -358,6 +361,15 @@ impl AddressSpace {
             .any(|vma| vma.sharing == Sharing::Shared && !vma.writable())
     }
 
+    /// `EPERM` if `mseal` sealed a mapping in `start..end`.
+    fn check_unsealed(&self, start: u64, end: u64) -> Result<(), Errno> {
+        let sealed = |vma: &Vma| vma.traits.contains(Traits::SEALED);
+        match self.overlapping(start, end).any(sealed) {
+            true => Err(Errno::EPERM),
+            false => Ok(()),
+        }
+    }
+
     /// The mappings that have pages in `start..end`, from the last.
     fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = &Vma> {
         self.vmas
@@ -385,6 +397,9 @@ impl AddressSpace {
         };
         let old_end = page_ceil(self.brk).expect("break below the user end");
         if new_end < old_end {
+            if self.check_unsealed(new_end, old_end).is_err() {
+                return self.brk();
+            }
             self.remove_range(new_end, old_end);
         } else if new_end > old_end {
             if self.overlaps(old_end, new_end) {
@@ -517,6 +532,11 @@ impl AddressSpace {
         let vma = self.vma_at(old).ok_or(Errno::EFAULT)?;
         if vma.end.as_u64() < old_end {
             return Err(Errno::EFAULT);
+        }
+        self.check_unsealed(start, old_end)?;
+        if let Some(Placement::Fixed(target)) = to {
+            let end = target.as_u64().saturating_add(new_len);
+            self.check_unsealed(target.as_u64(), end)?;
         }
         let growable = match &vma.backing {
             Backing::Anonymous => true,
