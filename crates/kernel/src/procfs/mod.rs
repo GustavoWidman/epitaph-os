@@ -15,15 +15,20 @@ pub use self::{
     system::{RELEASE, VERSION},
 };
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    format,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 
 use abi::{Errno, Timespec};
 use vfs::{
-    Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, Path, PollHead, Result,
-    SetAttr, WriteAt,
+    Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, OpenFile, Path,
+    PollHead, Result, SetAttr, WriteAt,
 };
 
-use crate::process::{self, current, Pid};
+use crate::process::{self, current, Pid, Process};
 
 const PROC_DEV: Dev = Dev::new(0, 3);
 
@@ -38,7 +43,10 @@ impl ProcFs {
 
 impl FileSystem for ProcFs {
     fn root(&self) -> Arc<dyn Inode> {
-        Arc::new(ProcInode(Node::Dir(Dir::Root)))
+        Arc::new(ProcInode {
+            node: Node::Dir(Dir::Root),
+            process: None,
+        })
     }
 
     fn dev(&self) -> Dev {
@@ -65,6 +73,7 @@ enum Dir {
     Table(&'static Table),
     Pid(Pid),
     Fds(Pid),
+    FdInfos(Pid),
 }
 
 /// What a write to a control file does with the bytes written.
@@ -79,6 +88,7 @@ enum File {
         ino: u64,
     },
     Pid(Pid, pid::File),
+    FdInfo(Pid, i32),
 }
 
 #[derive(Clone, Copy)]
@@ -125,7 +135,36 @@ impl Table {
     }
 }
 
-struct ProcInode(Node);
+struct ProcInode {
+    node: Node,
+    /// The process of a node under `/proc/<pid>`. The node shows nothing
+    /// once it is reaped, even if another process gets its pid.
+    process: Option<Weak<Process>>,
+}
+
+impl ProcInode {
+    /// The node, or `ESRCH` once the process it belongs to is gone.
+    fn live(&self) -> Result<Node> {
+        match &self.process {
+            Some(process) if process.upgrade().is_none_or(|process| process.reaped()) => {
+                Err(Errno::ESRCH)
+            }
+            _ => Ok(self.node),
+        }
+    }
+}
+
+/// The process whose `/proc/<pid>` directory is open as `file`; `EBADF`
+/// for any other file.
+pub fn process_of(file: &OpenFile) -> Result<Arc<Process>> {
+    let inode = file.path().ok_or(Errno::EBADF)?.inode().clone();
+    let inode: Arc<dyn core::any::Any + Send + Sync> = inode;
+    let inode = inode.downcast::<ProcInode>().map_err(|_| Errno::EBADF)?;
+    match (inode.node, &inode.process) {
+        (Node::Dir(Dir::Pid(_)), Some(process)) => process.upgrade().ok_or(Errno::ESRCH),
+        _ => Err(Errno::EBADF),
+    }
+}
 
 impl Node {
     fn file_type(self) -> FileType {
@@ -147,19 +186,11 @@ impl Node {
             Node::File(File::System { ino, .. }) => ino,
             Node::Dir(Dir::Pid(pid)) => pid_ino(pid, 1),
             Node::Dir(Dir::Fds(pid)) => pid_ino(pid, 2),
+            Node::Dir(Dir::FdInfos(pid)) => pid_ino(pid, 3),
             Node::File(File::Pid(pid, file)) => pid_ino(pid, 0x10 + file as u64),
             Node::Link(Link::Pid(pid, link)) => pid_ino(pid, 0x40 + link as u64),
             Node::Link(Link::Fd(pid, fd)) => pid_ino(pid, 0x1000 + fd as u64),
-        }
-    }
-
-    /// The process the node belongs to.
-    fn pid(self) -> Option<Pid> {
-        match self {
-            Node::Dir(Dir::Pid(pid) | Dir::Fds(pid))
-            | Node::File(File::Pid(pid, _))
-            | Node::Link(Link::Pid(pid, _) | Link::Fd(pid, _)) => Some(pid),
-            _ => None,
+            Node::File(File::FdInfo(pid, fd)) => pid_ino(pid, 0x8_0000 + fd as u64),
         }
     }
 
@@ -176,6 +207,7 @@ impl Node {
         match self {
             Node::File(File::System { text, .. }) => Ok(text().into_bytes()),
             Node::File(File::Pid(pid, file)) => pid::read(pid, file),
+            Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
             _ => Err(Errno::EISDIR),
         }
     }
@@ -183,7 +215,7 @@ impl Node {
 
 impl Inode for ProcInode {
     fn metadata(&self) -> Metadata {
-        let node = self.0;
+        let node = self.node;
         let (perm, nlink) = match node {
             Node::Dir(Dir::Fds(_)) => (0o500, 2),
             Node::Dir(_) => (0o555, 2),
@@ -192,9 +224,10 @@ impl Inode for ProcInode {
             Node::File(_) => (0o444, 1),
             Node::Link(_) => (0o777, 1),
         };
-        let (uid, gid) = node
-            .pid()
-            .and_then(process::find)
+        let (uid, gid) = self
+            .process
+            .as_ref()
+            .and_then(Weak::upgrade)
             .filter(|process| matches!(node, Node::Dir(Dir::Pid(_))) || process.dumpable())
             .map(|process| {
                 let cred = process.cred();
@@ -220,19 +253,20 @@ impl Inode for ProcInode {
 
     /// A process may list its own descriptors whoever it runs as.
     fn grants(&self, _access: Access) -> bool {
-        matches!(self.0, Node::Dir(Dir::Fds(pid)) if pid == current().process().pid())
+        matches!(self.node, Node::Dir(Dir::Fds(pid)) if pid == current().process().pid())
     }
 
     /// What a process keeps from others is not opened for them at all.
     fn check_open(&self) -> Result<()> {
-        match self.0 {
+        match self.live()? {
             Node::File(File::Pid(pid, file)) => pid::check_open(pid, file),
+            Node::File(File::FdInfo(pid, _)) => pid::check_fdinfo(pid),
             _ => Ok(()),
         }
     }
 
     fn changes(&self) -> Option<(u64, Arc<dyn PollHead>)> {
-        match self.0 {
+        match self.node {
             Node::File(File::Pid(_, pid::File::Mounts | pid::File::Mountinfo)) => {
                 Some(mounts::changes())
             }
@@ -248,14 +282,14 @@ impl Inode for ProcInode {
             mtime: attr.mtime,
             ..SetAttr::default()
         };
-        match self.0 {
+        match self.node {
             node if node.writable() && *attr == truncation => Ok(()),
             _ => Err(Errno::EPERM),
         }
     }
 
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
-        match self.0 {
+        match self.live()? {
             Node::File(File::System {
                 write: Some(write), ..
             }) => write(buf)?,
@@ -270,7 +304,7 @@ impl Inode for ProcInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let text = self.0.text()?;
+        let text = self.live()?.text()?;
         let start = usize::try_from(offset).map_or(text.len(), |offset| offset.min(text.len()));
         let len = buf.len().min(text.len() - start);
         buf[..len].copy_from_slice(&text[start..start + len]);
@@ -278,13 +312,17 @@ impl Inode for ProcInode {
     }
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
-        let node = match self.0 {
+        let mut process = self.process.clone();
+        let node = match self.live().map_err(|_| Errno::ENOENT)? {
             Node::Dir(Dir::Root) => match name {
                 b"self" => Node::Link(Link::SelfDir),
                 b"mounts" => Node::Link(Link::Mounts),
-                _ => match parse_pid(name) {
-                    Some(pid) if process::find(pid).is_some() => Node::Dir(Dir::Pid(pid)),
-                    _ => table_entry(&system::ROOT, name)?,
+                _ => match parse_pid(name).and_then(process::find) {
+                    Some(found) => {
+                        process = Some(Arc::downgrade(&found));
+                        Node::Dir(Dir::Pid(found.pid()))
+                    }
+                    None => table_entry(&system::ROOT, name)?,
                 },
             },
             Node::Dir(Dir::Table(table)) => table_entry(table, name)?,
@@ -294,14 +332,19 @@ impl Inode for ProcInode {
                 pid::files(pid)?.get(fd).map_err(|_| Errno::ENOENT)?;
                 Node::Link(Link::Fd(pid, fd))
             }
+            Node::Dir(Dir::FdInfos(pid)) => {
+                let fd = parse_pid(name).ok_or(Errno::ENOENT)?;
+                pid::files(pid)?.get(fd).map_err(|_| Errno::ENOENT)?;
+                Node::File(File::FdInfo(pid, fd))
+            }
             _ => return Err(Errno::ENOTDIR),
         };
-        Ok(Arc::new(ProcInode(node)))
+        Ok(Arc::new(ProcInode { node, process }))
     }
 
     /// A name that is not there cannot be made either.
     fn create(&self, _name: &[u8], _new: NewNode<'_>) -> Result<Arc<dyn Inode>> {
-        match self.0 {
+        match self.node {
             Node::Dir(_) => Err(Errno::ENOENT),
             _ => Err(Errno::ENOTDIR),
         }
@@ -309,7 +352,7 @@ impl Inode for ProcInode {
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
         let mut entries: Vec<(Vec<u8>, Node)> = Vec::new();
-        match self.0 {
+        match self.live().map_err(|_| Errno::ENOENT)? {
             Node::Dir(Dir::Root) => {
                 entries.push((b"self".to_vec(), Node::Link(Link::SelfDir)));
                 entries.push((b"mounts".to_vec(), Node::Link(Link::Mounts)));
@@ -324,6 +367,14 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Fds(pid)) => {
                 for (fd, _) in pid::files(pid)?.open_files() {
                     entries.push((format!("{fd}").into_bytes(), Node::Link(Link::Fd(pid, fd))));
+                }
+            }
+            Node::Dir(Dir::FdInfos(pid)) => {
+                for (fd, _) in pid::files(pid)?.open_files() {
+                    entries.push((
+                        format!("{fd}").into_bytes(),
+                        Node::File(File::FdInfo(pid, fd)),
+                    ));
                 }
             }
             _ => return Err(Errno::ENOTDIR),
@@ -343,7 +394,7 @@ impl Inode for ProcInode {
     }
 
     fn target(&self) -> Result<Option<Path>> {
-        match self.0 {
+        match self.live()? {
             Node::Link(Link::Pid(pid, link)) => pid::link_target(pid, link).map(Some),
             Node::Link(Link::Fd(pid, fd)) => pid::fd_file(pid, fd),
             _ => Ok(None),
@@ -351,7 +402,7 @@ impl Inode for ProcInode {
     }
 
     fn readlink(&self) -> Result<Vec<u8>> {
-        match self.0 {
+        match self.live()? {
             Node::Link(Link::SelfDir) => Ok(format!("{}", current().process().pid()).into_bytes()),
             Node::Link(Link::Mounts) => Ok(b"self/mounts".to_vec()),
             Node::Link(Link::Pid(pid, link)) => pid::readlink(pid, link),

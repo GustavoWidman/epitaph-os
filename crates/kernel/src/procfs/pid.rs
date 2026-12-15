@@ -3,7 +3,7 @@
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::{fmt::Write, sync::atomic::Ordering};
 
-use abi::{Errno, Signal};
+use abi::{Errno, OpenFlags, Signal};
 use cred::Capability;
 use vfs::{FdTable, OpenFile, Result};
 
@@ -44,7 +44,7 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 14] {
+fn names(pid: Pid) -> [(&'static str, Node); 15] {
     [
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
         ("comm", Node::File(ProcFile::Pid(pid, File::Comm))),
@@ -52,6 +52,7 @@ fn names(pid: Pid) -> [(&'static str, Node); 14] {
         ("environ", Node::File(ProcFile::Pid(pid, File::Environ))),
         ("exe", Node::Link(ProcLink::Pid(pid, Link::Exe))),
         ("fd", Node::Dir(Dir::Fds(pid))),
+        ("fdinfo", Node::Dir(Dir::FdInfos(pid))),
         ("maps", Node::File(ProcFile::Pid(pid, File::Maps))),
         ("mountinfo", Node::File(ProcFile::Pid(pid, File::Mountinfo))),
         ("mounts", Node::File(ProcFile::Pid(pid, File::Mounts))),
@@ -189,6 +190,23 @@ pub(super) fn fd_target(pid: Pid, fd: i32) -> Result<Vec<u8>> {
         Some(path) => path_name(path, &caller_root()),
         None => file.anonymous_name(),
     })
+}
+
+pub(super) fn check_fdinfo(pid: Pid) -> Result<()> {
+    process(pid)?.check_inspect()
+}
+
+pub(super) fn fdinfo(pid: Pid, fd: i32) -> Result<Vec<u8>> {
+    let (files, personality) = inspect(pid, |process, thread| {
+        let files = thread.live_files().ok_or(Errno::ENOENT)?;
+        Ok((files, process.personality()))
+    })?;
+    let file = files.get(fd).map_err(|_| Errno::ENOENT)?;
+    let mut flags = file.flags();
+    if files.cloexec(fd) == Ok(true) {
+        flags |= OpenFlags::O_CLOEXEC;
+    }
+    Ok(file.fdinfo(flags.encode(personality)).into_bytes())
 }
 
 pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {

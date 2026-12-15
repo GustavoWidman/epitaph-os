@@ -1,5 +1,6 @@
 //! Open file descriptions.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -78,6 +79,12 @@ pub trait FileOps: Send + Sync + Any {
     /// `pipe:[1234]`.
     fn name(&self) -> Vec<u8> {
         b"anon_inode:[unknown]".to_vec()
+    }
+
+    /// What `/proc/<pid>/fdinfo` shows of the file after what it shows of
+    /// every file, in whole lines.
+    fn fdinfo(&self) -> String {
+        String::new()
     }
 
     /// The inode `fstat` shows for a file without a path.
@@ -342,7 +349,12 @@ impl OpenFile {
     /// A description with no name, such as either end of a `pipe`.
     pub fn anonymous(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         let access = AccessMode::from_flags(flags)?;
-        Ok(Arc::new(OpenFile::open_ops(None, access, ops, flags)))
+        let file = OpenFile::open_ops(None, access, ops, flags);
+        // Flags that only matter to the opening of a path may mean
+        // something else here, as `O_EXCL` does to a pidfd.
+        file.flags
+            .store(flags.0 & !OpenFlags::O_CLOEXEC.0, Ordering::Relaxed);
+        Ok(Arc::new(file))
     }
 
     fn new(path: Option<Path>, io: Io, flags: OpenFlags) -> OpenFile {
@@ -438,6 +450,21 @@ impl OpenFile {
             Io::Ops(_, ops) => ops.name(),
             _ => b"anon_inode:[unknown]".to_vec(),
         }
+    }
+
+    /// What `/proc/<pid>/fdinfo/<fd>` shows, with the status flags in the
+    /// user's encoding.
+    pub fn fdinfo(&self, flags: u32) -> String {
+        let mount = self.path.as_ref().map_or(0, Path::mount_id);
+        let mut text = alloc::format!(
+            "pos:\t{}\nflags:\t0{flags:o}\nmnt_id:\t{mount}\nino:\t{}\n",
+            *self.offset.lock(),
+            self.stat().ino,
+        );
+        if let Io::Ops(_, ops) = &self.io {
+            text.push_str(&ops.fdinfo());
+        }
+        text
     }
 
     /// Whether the description writes a file that would run with

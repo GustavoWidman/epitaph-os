@@ -8,19 +8,22 @@ use abi::{Errno, Signal};
 use super::{current, release, signal, ExitStatus, Life, Notice, Pid, Process};
 
 /// Which children a wait looks at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Selector {
     Any,
     Pid(Pid),
     Group(Pid),
+    /// This one, whoever else its pid comes to name.
+    Process(Arc<Process>),
 }
 
 impl Selector {
-    fn matches(self, child: &Process) -> bool {
-        match self {
+    fn matches(&self, child: &Arc<Process>) -> bool {
+        match *self {
             Selector::Any => true,
             Selector::Pid(pid) => child.pid == pid,
             Selector::Group(pgid) => child.group().pgid == pgid,
+            Selector::Process(ref process) => Arc::ptr_eq(process, child),
         }
     }
 }
@@ -60,7 +63,7 @@ pub fn wait(selector: Selector, options: WaitOptions) -> Result<Option<Waited>, 
         &process.child_events,
         None,
         signal::Restart::Sys,
-        || match scan(&process, selector, options) {
+        || match scan(&process, &selector, options) {
             Err(err) => Some(Err(err)),
             Ok(Some(waited)) => Some(Ok(Some(waited))),
             Ok(None) if options.nohang => Some(Ok(None)),
@@ -73,7 +76,7 @@ pub fn wait(selector: Selector, options: WaitOptions) -> Result<Option<Waited>, 
 /// Looks through the children once.
 fn scan(
     process: &Process,
-    selector: Selector,
+    selector: &Selector,
     options: WaitOptions,
 ) -> Result<Option<Waited>, Errno> {
     let mut any = false;

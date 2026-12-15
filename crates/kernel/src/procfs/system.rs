@@ -11,7 +11,9 @@ use super::{Entry, Table};
 use crate::{
     block,
     fs::{self, devpts},
-    inet, locks, mm, netdev, percpu, process, random, sched, time, uts,
+    inet, locks, mm, netdev, percpu,
+    process::{self, pid::PID_MAX},
+    random, sched, time, uts,
 };
 
 /// The release `uname` reports.
@@ -119,7 +121,7 @@ static SYS_KERNEL: Table = Table {
         ("ngroups_max", Entry::File(|| line(65536))),
         ("osrelease", Entry::File(|| text(RELEASE))),
         ("ostype", Entry::File(|| text("Linux"))),
-        ("pid_max", Entry::File(|| line(4_194_304))),
+        ("pid_max", Entry::File(|| line(PID_MAX as u64))),
         ("pty", Entry::Dir(&SYS_KERNEL_PTY)),
         ("random", Entry::Dir(&SYS_KERNEL_RANDOM)),
         ("threads-max", Entry::File(|| line(65536))),

@@ -4,17 +4,20 @@
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use abi::{CloneFlags, Errno, Signal};
+use abi::{CloneFlags, Errno, OpenFlags, Signal};
+use cred::Capability;
 
 use super::{
-    allocate_pid, current, limits::count_new_thread, Completion, Life, Mm, Pid, Process, Resources,
+    current, limits::count_new_thread, pid, Birth, Completion, Life, Mm, Pid, Process, Resources,
     Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     mm::VirtAddr,
+    pidfd::{self, PidFd},
     sched,
     terminal::job,
+    uaccess,
 };
 
 /// The flags `clone` acts on or accepts without effect.
@@ -22,6 +25,7 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_FS.0
     | CloneFlags::CLONE_FILES.0
     | CloneFlags::CLONE_SIGHAND.0
+    | CloneFlags::CLONE_PIDFD.0
     | CloneFlags::CLONE_VFORK.0
     | CloneFlags::CLONE_PARENT.0
     | CloneFlags::CLONE_THREAD.0
@@ -55,6 +59,10 @@ pub struct CloneArgs {
     pub parent_tid: u64,
     pub child_tid: u64,
     pub tls: u64,
+    /// Where `CLONE_PIDFD` writes the descriptor.
+    pub pidfd: u64,
+    /// The id the child must have.
+    pub tid: Option<Pid>,
 }
 
 impl CloneArgs {
@@ -76,6 +84,12 @@ impl CloneArgs {
             return Err(Errno::EINVAL);
         }
         if self.has(CloneFlags::CLONE_PARENT) && current().process().pid() == 1 {
+            return Err(Errno::EINVAL);
+        }
+        if self.has(CloneFlags::CLONE_PIDFD)
+            && (self.has(CloneFlags::CLONE_DETACHED)
+                || self.has(CloneFlags::CLONE_PARENT_SETTID) && self.pidfd == self.parent_tid)
+        {
             return Err(Errno::EINVAL);
         }
         Ok(())
@@ -115,8 +129,18 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         Arc::new(fs.fork())
     };
 
-    let process = if args.has(CloneFlags::CLONE_THREAD) {
-        parent.clone()
+    let number = match args.tid {
+        Some(pid) => {
+            if !cred.capable(Capability::CheckpointRestore) && !cred.capable(Capability::SysAdmin) {
+                return Err(Errno::EPERM);
+            }
+            pid::claim(pid)?
+        }
+        None => pid::allocate()?,
+    };
+    let tid = number.get();
+    let (process, family_parent) = if args.has(CloneFlags::CLONE_THREAD) {
+        (parent.clone(), None)
     } else {
         let handlers = parent.signal_handlers();
         let handlers = if args.has(CloneFlags::CLONE_SIGHAND) {
@@ -131,15 +155,16 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             let signal = (args.exit_signal != 0).then_some(Signal(args.exit_signal as u32));
             (parent.clone(), signal)
         };
-        let child = Process::new(
-            Arc::downgrade(&family_parent),
+        let birth = Birth {
+            parent: Arc::downgrade(&family_parent),
             exit_signal,
-            parent.group(),
-            cred.clone(),
-            parent.personality(),
-            *parent.rlimits.lock(),
-            handlers,
-        );
+            group: parent.group(),
+            cred: cred.clone(),
+            personality: parent.personality(),
+            rlimits: *parent.rlimits.lock(),
+            signal_handlers: handlers,
+        };
+        let child = Process::new(tid, birth);
         job::inherit(parent, &child);
         // The death signal starts afresh.
         let undumpable = parent.controls.undumpable.load(Ordering::Relaxed);
@@ -159,12 +184,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         ] {
             of_child.store(of_parent.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        child
-    };
-    let tid = if args.has(CloneFlags::CLONE_THREAD) {
-        allocate_pid()
-    } else {
-        process.pid
+        (child, Some(family_parent))
     };
 
     let (mask, altstack) = thread.with_signals(|signals| (signals.mask, signals.altstack));
@@ -193,15 +213,16 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let vfork = args.has(CloneFlags::CLONE_VFORK).then(Completion::new);
     *child.vfork.lock() = vfork.clone();
 
-    let tid_bytes = tid.to_ne_bytes();
-    if args.has(CloneFlags::CLONE_CHILD_SETTID) {
-        mm.with(|space| space.copy_to_user(VirtAddr::new(args.child_tid), &tid_bytes))?;
-    }
-    if args.has(CloneFlags::CLONE_PARENT_SETTID) {
-        thread
-            .mm()
-            .with(|space| space.copy_to_user(VirtAddr::new(args.parent_tid), &tid_bytes))?;
-    }
+    let pidfd = if args.has(CloneFlags::CLONE_PIDFD) {
+        let target = if args.has(CloneFlags::CLONE_THREAD) {
+            PidFd::of_thread(process.clone(), child.end())
+        } else {
+            PidFd::of_process(process.clone())
+        };
+        Some(NewFd::install(target, args.pidfd)?)
+    } else {
+        None
+    };
 
     let mut child_frame = *frame;
     child_frame.set_return(0);
@@ -209,22 +230,23 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         child_frame.set_sp(args.stack);
     }
 
-    if !Arc::ptr_eq(&process, parent) {
-        process
-            .family
-            .lock()
-            .parent
-            .upgrade()
-            .expect("the parent is alive while it clones")
-            .family
-            .lock()
-            .children
-            .push(process.clone());
-    }
     let task = sched::new_user_task("user", child, current.task().affinity(), move || {
         enter_child(child_frame)
     })
     .map_err(|_| Errno::ENOMEM)?;
+
+    // Nothing fails from here on, so nobody finds a child that never runs.
+    if let Some(pidfd) = pidfd {
+        pidfd.keep();
+    }
+    // As on Linux, an address that takes no id only goes without it.
+    let tid_bytes = tid.to_ne_bytes();
+    if args.has(CloneFlags::CLONE_CHILD_SETTID) {
+        let _ = mm.with(|space| space.copy_to_user(VirtAddr::new(args.child_tid), &tid_bytes));
+    }
+    if args.has(CloneFlags::CLONE_PARENT_SETTID) {
+        let _ = uaccess::write(args.parent_tid, &tid);
+    }
     // The thread joins its process before it can run on another CPU. An
     // `exit_group` that went over the threads before this one joined left
     // it to see the exit on its way to user mode.
@@ -234,6 +256,11 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         child.inherit_limits(thread);
         threads.push(task.clone());
     }
+    if let Some(family_parent) = family_parent {
+        join_family(&process, family_parent, parent);
+        process.publish();
+    }
+    drop(number);
     if matches!(process.life(), Life::Exiting(_)) {
         task.user().expect("a user task").notify();
     }
@@ -247,6 +274,57 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         });
     }
     Ok(tid)
+}
+
+/// Makes `child` a child of `parent`, which is `caller` or, with
+/// `CLONE_PARENT`, its parent. That one may end meanwhile and leave
+/// `caller` to init, and then `child` goes there too.
+fn join_family(child: &Arc<Process>, mut parent: Arc<Process>, caller: &Arc<Process>) {
+    loop {
+        {
+            let mut family = parent.family.lock();
+            let still = Arc::ptr_eq(&parent, caller)
+                || family.children.iter().any(|one| Arc::ptr_eq(one, caller));
+            if still {
+                family.children.push(child.clone());
+                return;
+            }
+        }
+        core::hint::spin_loop();
+        if let Some(next) = caller.parent() {
+            child.family.lock().parent = Arc::downgrade(&next);
+            parent = next;
+        }
+    }
+}
+
+/// The descriptor `CLONE_PIDFD` makes, which a `clone` that fails takes
+/// back.
+struct NewFd {
+    fd: i32,
+    kept: bool,
+}
+
+impl NewFd {
+    /// Opens `target` and writes its descriptor to `address`.
+    fn install(target: PidFd, address: u64) -> Result<NewFd, Errno> {
+        let fd = pidfd::install(target, OpenFlags::empty())?;
+        let new = NewFd { fd, kept: false };
+        uaccess::write(address, &fd)?;
+        Ok(new)
+    }
+
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for NewFd {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = current().thread().files().close(self.fd);
+        }
+    }
 }
 
 /// The first code a new thread runs: its registers are the parent's at the
