@@ -59,7 +59,7 @@ use core::{
     time::Duration,
 };
 
-use abi::{Errno, Timespec};
+use abi::{Errno, FallocFlags, Timespec};
 use cred::FILE_CAPS_XATTR;
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
@@ -102,9 +102,6 @@ const MAX_FILE: u64 = PAGE << 32;
 const FILE_CAPS_UNKNOWN: u8 = 0;
 const FILE_CAPS_NONE: u8 = 1;
 const FILE_CAPS_SOME: u8 = 2;
-const FALLOC_FL_KEEP_SIZE: u32 = 0x1;
-const FALLOC_FL_PUNCH_HOLE: u32 = 0x2;
-const FALLOC_FL_ZERO_RANGE: u32 = 0x10;
 
 /// File pages changed since the disk had them, across every mount.
 static DIRTY: AtomicUsize = AtomicUsize::new(0);
@@ -2071,6 +2068,16 @@ fn file_type(kind: ext4::FileType) -> FileType {
     }
 }
 
+/// What `fallocate` does with its range.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// Gives it blocks where it has none.
+    Fill,
+    Zero,
+    /// Zeroes it and takes its blocks.
+    Punch,
+}
+
 impl Inode for Node {
     fn metadata(&self) -> Metadata {
         let mtime = *self.mtime.lock();
@@ -2510,7 +2517,7 @@ impl Inode for Node {
         }
     }
 
-    fn fallocate(&self, mode: u32, offset: u64, len: u64) -> vfs::Result<()> {
+    fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> vfs::Result<()> {
         self.data()?;
         self.shared.writable()?;
         let end = offset
@@ -2520,7 +2527,7 @@ impl Inode for Node {
         if len == 0 {
             return Err(Errno::EINVAL);
         }
-        let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
+        let keep_size = mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE);
         let now = now();
         {
             let _io = self.io.write();
@@ -2528,12 +2535,12 @@ impl Inode for Node {
             let old_size = self.size();
             let pages = offset / PAGE..end.div_ceil(PAGE);
             let whole = offset.div_ceil(PAGE)..end / PAGE;
-            let kind = mode & !FALLOC_FL_KEEP_SIZE;
-            match kind {
-                0 | FALLOC_FL_ZERO_RANGE => {}
-                FALLOC_FL_PUNCH_HOLE if keep_size => {}
+            let change = match mode & !FallocFlags::FALLOC_FL_KEEP_SIZE {
+                FallocFlags(0) => Change::Fill,
+                FallocFlags::FALLOC_FL_ZERO_RANGE => Change::Zero,
+                FallocFlags::FALLOC_FL_PUNCH_HOLE if keep_size => Change::Punch,
                 _ => return Err(Errno::EOPNOTSUPP),
-            }
+            };
             if !keep_size && end > old_size {
                 // As in `truncate`, zeros go before the size covers them.
                 self.zero_in_page(old_size, old_size.next_multiple_of(PAGE))?;
@@ -2541,18 +2548,18 @@ impl Inode for Node {
             }
             // A writeback in flight may be writing blocks a punch frees.
             let _writeback = self.writeback.lock();
-            if kind != 0 {
+            if change != Change::Fill {
                 self.zero_range(offset, end.min(old_size))?;
             }
-            let reserved = match kind {
-                FALLOC_FL_PUNCH_HOLE => 0,
+            let reserved = match change {
+                Change::Punch => 0,
                 _ => self.reserve_holes(pages.clone())?,
             };
             let changed = self.shared.change(|fs| {
-                let raw = match kind {
-                    0 => fs.fallocate(self.ino, offset, len, keep_size, now),
-                    FALLOC_FL_PUNCH_HOLE => fs.punch(self.ino, offset, len, now),
-                    _ => {
+                let raw = match change {
+                    Change::Fill => fs.fallocate(self.ino, offset, len, keep_size, now),
+                    Change::Punch => fs.punch(self.ino, offset, len, now),
+                    Change::Zero => {
                         // Whole blocks become unwritten, which read as zeros.
                         if !whole.is_empty() {
                             let bytes = (whole.end - whole.start) * PAGE;
@@ -2566,7 +2573,7 @@ impl Inode for Node {
             });
             self.shared.unreserve(reserved);
             changed?;
-            if kind != 0 && !whole.is_empty() {
+            if change != Change::Fill && !whole.is_empty() {
                 // A reader may have read what was there before the change.
                 self.pages.remove(whole);
             }
@@ -2574,7 +2581,7 @@ impl Inode for Node {
                 self.size.fetch_max(end, Ordering::AcqRel);
             }
             // Pages waiting for blocks in the range have them now.
-            if kind != FALLOC_FL_PUNCH_HOLE {
+            if change != Change::Punch {
                 self.forget_delayed(pages);
             }
         }

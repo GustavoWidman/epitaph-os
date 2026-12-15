@@ -18,7 +18,7 @@ use core::any::Any;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::{Seals, Timespec};
+use abi::{FallocFlags, Seals, Timespec};
 use cred::FILE_CAPS_XATTR;
 use spin::Mutex;
 
@@ -32,6 +32,10 @@ const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 /// The size tmpfs reports per directory entry, as Linux's `BOGO_DIRENT_SIZE`.
 const DIRENT_SIZE: u64 = 20;
 const RELATIME_INTERVAL: i64 = 24 * 60 * 60;
+
+static ZEROES: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+/// How many pages `fallocate` fills while it holds the file.
+const FILL_PAGES: u64 = 64;
 
 /// The permissions of a tmpfs's root that no mount option says otherwise of.
 const ROOT_PERM: u32 = 0o1777;
@@ -338,6 +342,28 @@ impl Data {
         })
     }
 
+    /// Zeroes the bytes of `range`. Whole pages leave the file for it.
+    fn punch(&mut self, range: Range<u64>) {
+        let page_size = PAGE_SIZE as u64;
+        let whole = range.start.div_ceil(page_size)..range.end / page_size;
+        if whole.start < whole.end {
+            let mut after = self.pages.split_off(&whole.start);
+            self.pages.append(&mut after.split_off(&whole.end));
+        }
+        // Within one page.
+        let zero = |from: u64, to: u64| {
+            if let Some(page) = self.pages.get(&(from / page_size)) {
+                page.write((from % page_size) as usize, &ZEROES[..(to - from) as usize]);
+            }
+        };
+        if whole.start > whole.end {
+            zero(range.start, range.end);
+        } else {
+            zero(range.start, whole.start * page_size);
+            zero(whole.end * page_size, range.end);
+        }
+    }
+
     fn truncate(&mut self, size: u64) {
         if size < self.size {
             let page_size = PAGE_SIZE as u64;
@@ -413,6 +439,37 @@ impl Node {
         let mut state = self.state.lock();
         state.nlink = nlink(state.nlink);
         state.ctime = now;
+    }
+
+    /// Puts a page in every hole of `pages`, for a file that is to hold
+    /// `end` bytes, and notes them in `added`.
+    fn fill(&self, pages: Range<u64>, end: u64, added: &mut Vec<(u64, Arc<Page>)>) -> Result<()> {
+        let host = &*self.fs.host;
+        let mut at = pages.start;
+        while at < pages.end {
+            let part = at..pages.end.min(at + FILL_PAGES);
+            let mut state = self.state.lock();
+            let Body::Regular(data) = &mut state.body else {
+                return Err(Errno::ENODEV);
+            };
+            if end > data.size && data.seals.contains(Seals::F_SEAL_GROW) {
+                return Err(Errno::EPERM);
+            }
+            if at == pages.start {
+                let there = data.pages.range(pages.clone()).count() as u64;
+                if pages.end - pages.start - there > host.free_pages() {
+                    return Err(Errno::ENOSPC);
+                }
+            }
+            for index in part.clone() {
+                if !data.pages.contains_key(&index) {
+                    data.page(index, host)?;
+                    added.push((index, data.pages[&index].clone()));
+                }
+            }
+            at = part.end;
+        }
+        Ok(())
     }
 
     fn is_empty_dir(&self) -> bool {
@@ -669,6 +726,60 @@ impl Inode for Node {
             for (&index, page) in data.pages.range(range.start..end) {
                 visit(index, page);
             }
+        }
+        Ok(())
+    }
+
+    /// Room for a range, which every page of it takes at once, or a hole in
+    /// one.
+    fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> Result<()> {
+        let punch = mode.contains(FallocFlags::FALLOC_FL_PUNCH_HOLE);
+        let keep_size = mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE);
+        let known = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
+        if mode.intersects(!known) || punch && !keep_size {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| end <= MAX_FILE_SIZE)
+            .ok_or(Errno::EFBIG)?;
+        let now = self.now();
+        if punch {
+            let mut state = self.state.lock();
+            let Body::Regular(data) = &mut state.body else {
+                return Err(Errno::ENODEV);
+            };
+            if data
+                .seals
+                .intersects(Seals::F_SEAL_WRITE | Seals::F_SEAL_FUTURE_WRITE)
+            {
+                return Err(Errno::EPERM);
+            }
+            data.punch(offset..end);
+            (state.mtime, state.ctime) = (now, now);
+            return Ok(());
+        }
+        let page_size = PAGE_SIZE as u64;
+        let pages = offset / page_size..end.div_ceil(page_size);
+        let mut added = Vec::new();
+        let filled = self.fill(pages, end, &mut added);
+        let mut state = self.state.lock();
+        let Body::Regular(data) = &mut state.body else {
+            return Err(Errno::ENODEV);
+        };
+        if filled.is_err() {
+            // What was written there meanwhile stays.
+            for (index, page) in added {
+                let ours = |kept: &Arc<Page>| Arc::ptr_eq(kept, &page);
+                if data.pages.get(&index).is_some_and(ours) && page.is_zero() {
+                    data.pages.remove(&index);
+                }
+            }
+            return filled;
+        }
+        if !keep_size && end > data.size {
+            data.size = end;
+            (state.mtime, state.ctime) = (now, now);
         }
         Ok(())
     }

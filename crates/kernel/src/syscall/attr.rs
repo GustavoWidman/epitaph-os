@@ -3,7 +3,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use abi::{AtFlags, Errno, Statfs, Timespec, WatchMask, AT_FDCWD};
+use abi::{AtFlags, Errno, FallocFlags, Statfs, Timespec, WatchMask, AT_FDCWD};
 use cred::{Capability, FileCaps, FILE_CAPS_XATTR};
 use vfs::{Access, Caller, Dev, FileType, MountFlags, OpenFile, Path, TimeSet, S_ISVTX};
 
@@ -17,8 +17,6 @@ use crate::{
 
 const UTIME_NOW: i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = (1 << 30) - 2;
-/// `fallocate` leaves the size of the file as it is.
-const FALLOC_FL_KEEP_SIZE: u32 = 1;
 
 fn file(fd: i32) -> Result<Arc<OpenFile>> {
     current().thread().files().get(fd)
@@ -228,6 +226,7 @@ pub fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> Result {
 /// `fallocate`: room for a range of a regular file, a hole punched in it,
 /// or a range zeroed, as the file's filesystem supports.
 pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
+    let mode = FallocFlags(mode);
     if offset < 0 || len <= 0 {
         return Err(Errno::EINVAL);
     }
@@ -245,14 +244,14 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
     if location.read_only() {
         return Err(Errno::EROFS);
     }
-    if mode & FALLOC_FL_KEEP_SIZE == 0 {
+    if !mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE) {
         check_new_size(location, offset.saturating_add(len) as u64)?;
     }
     super::fs::writing(&file, || {
         location.inode().fallocate(mode, offset as u64, len as u64)
     })?;
     location.tell(WatchMask::IN_MODIFY);
-    if mode & 0x2 != 0 || mode & 0x10 != 0 {
+    if mode.intersects(FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_ZERO_RANGE) {
         unmap_truncated(location);
     }
     Ok(0)

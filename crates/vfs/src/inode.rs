@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::Range;
 
-use abi::{Seals, Timespec};
+use abi::{FallocFlags, Seals, Timespec};
 
 use crate::inotify::Identity;
 use crate::{Access, Cred, Errno, FileOps, Page, Path, Result};
@@ -21,6 +21,11 @@ pub trait Host: Send + Sync {
 
     /// Tells of `page`, which a file is about to keep contents in.
     fn page_added(&self, _page: &Page) {}
+
+    /// How many more pages the files may take before memory runs out.
+    fn free_pages(&self) -> u64 {
+        u64::MAX
+    }
 }
 
 /// A device number, as `stat` reports in `st_dev` and `st_rdev`.
@@ -410,8 +415,9 @@ pub trait Inode: Any + Send + Sync {
         Ok(())
     }
 
-    /// `fallocate`: `mode` is Linux's `FALLOC_FL_*` bits.
-    fn fallocate(&self, _mode: u32, _offset: u64, _len: u64) -> Result<()> {
+    /// `fallocate`: gives the range room, or takes or zeroes what is there,
+    /// as `mode` says.
+    fn fallocate(&self, _mode: FallocFlags, _offset: u64, _len: u64) -> Result<()> {
         Err(Errno::EOPNOTSUPP)
     }
 
