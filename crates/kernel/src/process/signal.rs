@@ -1092,9 +1092,13 @@ pub fn valid_altstack(stack: SigaltStack) -> Option<SigaltStack> {
 /// Stops the process with `signal`, unless a `SIGCONT` came after the first
 /// `continues`. The caller then stands still like its other threads. One
 /// that runs for its tracer though the process is stopped may stop it again,
-/// of which only tracers hear.
+/// of which only tracers hear. One that makes way for a new program stops
+/// nothing, as its tracer had no time to keep the signal from it.
 fn stop(thread: &Thread, caller: &Arc<Task>, signal: Signal, continues: u64) {
     let process = thread.process();
+    if thread.exit_requested.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let first = {
         let mut state = process.state.lock();
         if state.continues != continues {

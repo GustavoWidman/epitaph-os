@@ -712,6 +712,11 @@ impl Process {
         }
     }
 
+    /// Whether the tracer of a thread that ended has yet to collect it.
+    fn has_lingering_threads(&self) -> bool {
+        !self.state.lock().lingering.is_empty()
+    }
+
     /// Whether the parent hears of the end with the usual `SIGCHLD`.
     fn has_usual_signal(&self) -> bool {
         self.family.lock().exit_signal == Some(Signal::SIGCHLD)
