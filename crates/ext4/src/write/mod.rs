@@ -299,6 +299,21 @@ impl<S: BlockDevice> Filesystem<S> {
     /// `meta_bg`, `quota`, `project` or a filesystem without `extent`,
     /// which this writer does not handle.
     pub fn mount(source: S, now: Time) -> Result<Self, Error> {
+        // Each step is its own function so that no step's frame stays on
+        // the stack under the next: a kernel thread's stack is small.
+        let mut fs = Self::recover(source)?;
+        fs.begin(now)?;
+        fs.write_in_place()?;
+        fs.release_orphans()?;
+        fs.release_orphan_file()?;
+        fs.commit()?;
+        Ok(fs)
+    }
+
+    /// Opens the filesystem on `source`, refuses what the writer does not
+    /// handle, and replays the journal if it needs recovery.
+    #[inline(never)]
+    fn recover(source: S) -> Result<Self, Error> {
         let fs = Self::open(source, Options { read_only: true })?;
         superblock::check_features(
             fs.sb.incompat & !INCOMPAT_RECOVER,
@@ -316,21 +331,27 @@ impl<S: BlockDevice> Filesystem<S> {
                 return Err(Error::Unsupported(name));
             }
         }
-        let mut fs = match fs.open_journal()? {
+        match fs.open_journal()? {
             Some(mut journal) if fs.sb.needs_recovery || journal.start() != 0 => {
                 fs.replay(&mut journal)?;
                 // The replay rewrote the superblock and descriptors.
-                Self::open(fs.source, Options { read_only: true })?
+                Self::open(fs.source, Options { read_only: true })
             }
-            _ => fs,
-        };
-        let mut journal = fs.open_journal()?;
-        if let Some(journal) = &mut journal {
-            fs.set_journal_features(journal)?;
-            fs.write_journal_superblock(journal, 0)?;
+            _ => Ok(fs),
         }
-        let orphans = fs.orphan_chain()?;
-        fs.state = Some(State {
+    }
+
+    /// Starts writing: sets up the running transaction and marks the
+    /// filesystem mounted, and in use if it has a journal.
+    #[inline(never)]
+    fn begin(&mut self, now: Time) -> Result<(), Error> {
+        let mut journal = self.open_journal()?;
+        if let Some(journal) = &mut journal {
+            self.set_journal_features(journal)?;
+            self.write_journal_superblock(journal, 0)?;
+        }
+        let orphans = self.orphan_chain()?;
+        self.state = Some(State {
             txn: Txn::default(),
             committed: BTreeMap::new(),
             freed: Runs::default(),
@@ -344,11 +365,11 @@ impl<S: BlockDevice> Filesystem<S> {
             failed: false,
             clean: false,
         });
-        let has_journal = fs
+        let has_journal = self
             .state
             .as_ref()
             .is_some_and(|state| state.journal.is_some());
-        let sb = fs.sb_mut()?;
+        let sb = self.sb_mut()?;
         if has_journal {
             let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
             set32(sb, 0x60, incompat);
@@ -356,11 +377,6 @@ impl<S: BlockDevice> Filesystem<S> {
         set32(sb, 0x2C, now.sec as u32);
         let count = le16(sb, 0x34).wrapping_add(1);
         set16(sb, 0x34, count);
-        fs.finish_transaction()?;
-        fs.write_in_place()?;
-        fs.release_orphans()?;
-        fs.release_orphan_file()?;
-        fs.commit()?;
-        Ok(fs)
+        self.finish_transaction()
     }
 }
