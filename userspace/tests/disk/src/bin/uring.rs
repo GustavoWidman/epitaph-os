@@ -1,0 +1,233 @@
+//! io_uring on the ext4 root: reads and writes with `O_DIRECT`, which go to
+//! the disk together and end in any order, on rings that wait for completions
+//! and on ones that look for them, reads that miss the page cache, and rings
+//! and programs that end with transfers under way.
+
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+
+use cases::identity::{expect, must};
+use cases::raw::{EAGAIN, EINVAL};
+use cases::sys;
+use cases::uring::{enter, register, setup, sqe, Op, Ring, Sqe, Vector};
+use disk::device::{Aligned, O_DIRECT};
+use disk::{random_byte, RANDOM_BYTES, RANDOM_PATH};
+
+const BLOCK: usize = 4096;
+const DEPTH: usize = 32;
+const EOPNOTSUPP: i32 = 95;
+/// `RWF_NOWAIT`
+const NOWAIT: u32 = 8;
+/// `IORING_FSYNC_DATASYNC`
+const DATASYNC: u32 = 1;
+const WRITTEN: &str = "/written-uring";
+
+/// The offset of read `at`, all over the random file.
+fn place(at: u64) -> u64 {
+    at.wrapping_mul(0x9e37_79b9_7f4a_7c15) % (RANDOM_BYTES / BLOCK as u64) * BLOCK as u64
+}
+
+fn is_right(buf: &[u8], offset: u64) -> bool {
+    let mut bytes = buf.iter().zip(offset..);
+    bytes.all(|(&byte, at)| byte == random_byte(at))
+}
+
+fn blocks() -> Vec<Aligned> {
+    (0..DEPTH).map(|_| Aligned::new(BLOCK)).collect()
+}
+
+fn random(flags: i32) -> File {
+    let mut options = OpenOptions::new();
+    must(
+        options.read(true).custom_flags(flags).open(RANDOM_PATH),
+        "open the fixture",
+    )
+}
+
+fn drop_caches() {
+    must(fs::write("/proc/sys/vm/drop_caches", "3"), "drop caches");
+}
+
+/// The flags of the rings to test: one that waits for completions and, where
+/// the disk's driver has it, one that looks for them, which Linux refuses a
+/// disk without queues of their own.
+fn kinds() -> Vec<u32> {
+    let file = random(O_DIRECT);
+    let mut buf = Aligned::new(BLOCK);
+    let read = Sqe::new(Op::READ, 1).on(&file).into(&mut buf);
+    match Ring::with(1, setup::IOPOLL).run(read) {
+        res if res == -EOPNOTSUPP => vec![0],
+        _ => vec![0, setup::IOPOLL],
+    }
+}
+
+/// Keeps a queue of random reads full until all are done, each made by
+/// `read` out of its slot, its buffer and its offset.
+fn queue(ring: &Ring, what: &str, bufs: &mut [Aligned], read: impl Fn(u64, &mut [u8]) -> Sqe) {
+    const READS: u64 = 512;
+    let mut places = [0; DEPTH];
+    let (mut begun, mut ended) = (0, 0);
+    let mut free: Vec<usize> = (0..DEPTH).collect();
+    while ended < READS {
+        while let Some(slot) = free.pop_if(|_| begun < READS) {
+            places[slot] = place(begun);
+            begun += 1;
+            bufs[slot].fill(0);
+            let sqe = read(slot as u64, &mut bufs[slot]);
+            ring.push(sqe.off(places[slot]));
+        }
+        must(ring.enter(ring.unsubmitted(), 1, enter::GETEVENTS), what);
+        while let Some(cqe) = ring.peek() {
+            let slot = cqe.user_data as usize;
+            expect(cqe.res, BLOCK as i32, what);
+            expect(is_right(&bufs[slot], places[slot]), true, what);
+            free.push(slot);
+            ended += 1;
+        }
+    }
+}
+
+fn reads() {
+    let file = random(O_DIRECT);
+    let mut bufs = blocks();
+    let vectors: Vec<Vector> = bufs.iter().map(|buf| Vector::of(buf)).collect();
+    let vectors = vectors.as_slice();
+    for flags in kinds() {
+        let ring = Ring::with(DEPTH as u32, flags);
+        queue(&ring, "a direct read", &mut bufs, |data, buf| {
+            Sqe::new(Op::READ, data).on(&file).into(buf)
+        });
+        queue(&ring, "a direct readv", &mut bufs, |data, _| {
+            let vector = &raw const vectors[data as usize];
+            Sqe::new(Op::READV, data).on(&file).at(vector as u64, 1)
+        });
+        let files = [std::os::fd::AsRawFd::as_raw_fd(&file)];
+        must(ring.register_all(register::FILES, &files), "files");
+        must(ring.register_all(register::BUFFERS, vectors), "buffers");
+        queue(&ring, "a direct fixed read", &mut bufs, |data, buf| Sqe {
+            buf_index: data as u16,
+            ..Sqe::new(Op::READ_FIXED, data).slot(0).into(buf)
+        });
+
+        let off_sector = Sqe::new(Op::READ, 1).on(&file).into(&mut bufs[0]).off(1);
+        expect(ring.run(off_sector), -EINVAL, "off the sector");
+        let end = Sqe::new(Op::READ, 1).on(&file).into(&mut bufs[0]);
+        expect(ring.run(end.off(RANDOM_BYTES)), 0, "at the end");
+    }
+    // A ring that looks for completions has nothing to look at here.
+    let ring = Ring::with(4, setup::IOPOLL);
+    let file = random(0);
+    let cached = Sqe::new(Op::READ, 1).on(&file).into(&mut bufs[0]);
+    expect(
+        ring.run(cached),
+        -EOPNOTSUPP,
+        "a cached read of such a ring",
+    );
+}
+
+/// Reads through the page cache that have to fetch what they read.
+fn misses() {
+    let file = random(0);
+    let mut bufs = blocks();
+    drop_caches();
+    let ring = Ring::new(DEPTH as u32);
+    let buf = &mut bufs[0];
+    let read = Sqe::new(Op::READ, 1).on(&file).into(buf).off(place(1));
+    expect(ring.run(read.op_flags(NOWAIT)), -EAGAIN, "not in memory");
+    expect(ring.run(read), BLOCK as i32, "fetched");
+    expect(is_right(buf, place(1)), true, "what was fetched");
+    expect(ring.run(read.op_flags(NOWAIT)), BLOCK as i32, "in memory");
+    drop_caches();
+    queue(&ring, "a cold read", &mut bufs, |data, buf| {
+        Sqe::new(Op::READ, data).on(&file).into(buf)
+    });
+    drop_caches();
+    queue(&ring, "a cold read of a worker", &mut bufs, |data, buf| {
+        let sqe = Sqe::new(Op::READ, data).on(&file).into(buf);
+        sqe.with(sqe::ASYNC)
+    });
+}
+
+/// Writes that make a file longer, then ones that do not, each time with a
+/// sync that comes after them.
+fn writes(flags: u32) {
+    let mut options = OpenOptions::new();
+    let options = options.read(true).write(true).create(true).truncate(true);
+    let file = must(options.custom_flags(O_DIRECT).open(WRITTEN), "open");
+    let ring = Ring::with(2 * DEPTH as u32, flags);
+    for round in 1..=3u8 {
+        let mut bufs = blocks();
+        for (at, buf) in (0..).zip(&mut bufs) {
+            buf.fill(round ^ at);
+        }
+        let mut sqes: Vec<Sqe> = (0..)
+            .zip(&bufs)
+            .map(|(at, buf)| {
+                let write = Sqe::new(Op::WRITE, at).on(&file).from(buf);
+                write.off(at * BLOCK as u64)
+            })
+            .collect();
+        let syncs = flags & setup::IOPOLL == 0;
+        if syncs {
+            let sync = Sqe::new(Op::FSYNC, 99).on(&file).op_flags(DATASYNC);
+            sqes.push(sync.with(sqe::IO_DRAIN));
+        }
+        ring.start(&sqes);
+        let results = ring.collect(sqes.len());
+        let (sync, writes) = results.split_at(if syncs { DEPTH } else { results.len() });
+        let whole = sync.iter().all(|cqe| cqe.res == BLOCK as i32);
+        expect(whole, true, "every write is whole");
+        for cqe in writes {
+            expect((cqe.user_data, cqe.res), (99, 0), "the sync comes last");
+        }
+        let want: Vec<u8> = bufs.iter().flat_map(|buf| buf.to_vec()).collect();
+        let written = must(fs::read(WRITTEN), "read it back");
+        expect(written == want, true, "the file holds what was written");
+    }
+    must(fs::remove_file(WRITTEN), "remove");
+}
+
+/// Starts a queue of reads that nobody waits for.
+fn leave_reads(ring: &Ring, file: &File, vectors: &[Vector]) {
+    let reads: Vec<Sqe> = (0..)
+        .zip(vectors)
+        .map(|(at, vector)| {
+            let read = Sqe::new(Op::READ, at).on(file).off(place(at));
+            read.at(vector.base, vector.len as u32)
+        })
+        .collect();
+    ring.start(&reads);
+}
+
+fn ends() {
+    let file = random(O_DIRECT);
+    let bufs = blocks();
+    let vectors: Vec<Vector> = bufs.iter().map(|buf| Vector::of(buf)).collect();
+    for flags in kinds() {
+        let ring = Ring::with(DEPTH as u32, flags);
+        std::thread::scope(|scope| {
+            scope.spawn(|| leave_reads(&ring, &file, &vectors));
+        });
+        for cqe in ring.collect(DEPTH) {
+            let buf = &bufs[cqe.user_data as usize];
+            expect(cqe.res, BLOCK as i32, "a read of a thread that ended");
+            expect(is_right(buf, place(cqe.user_data)), true, "what it read");
+        }
+        leave_reads(&ring, &file, &vectors);
+        drop(ring);
+        let child = sys::spawn(|| {
+            leave_reads(&Ring::with(DEPTH as u32, flags), &file, &vectors);
+            0
+        });
+        expect(sys::exit_code(sys::wait(child)), Some(0), "a child's end");
+    }
+}
+
+fn main() {
+    reads();
+    misses();
+    for flags in kinds() {
+        writes(flags);
+    }
+    ends();
+}
