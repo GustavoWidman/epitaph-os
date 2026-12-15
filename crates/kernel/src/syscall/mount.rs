@@ -4,7 +4,7 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
-use cred::{Capability, Cred};
+use cred::{Capability, Cred, UserNs};
 use vfs::{
     FileOps, FileSystem, FileType, MountFlags, MountNs, NewMount, OpenFile, Path, PollEvents,
     Propagation,
@@ -170,8 +170,9 @@ fn remount(mounts: &MountNs, at: &Path, flags: u64, options: &[u8]) -> Result<()
 /// Changes the filesystem at `at` as a whole, which belongs to who may
 /// administer the user namespace it was mounted from.
 fn reconfigure(at: &Path, options: &[u8], read_only: bool) -> Result<()> {
-    process::cred().require_in(at.filesystem_owner(), Capability::SysAdmin)?;
-    at.filesystem().reconfigure(options)?;
+    let cred = process::cred();
+    cred.require_in(at.filesystem_owner(), Capability::SysAdmin)?;
+    at.filesystem().reconfigure(options, &cred)?;
     at.remount_filesystem(read_only)
 }
 
@@ -207,9 +208,15 @@ fn mount_flags(flags: u64) -> MountFlags {
     }
 }
 
-/// The filesystems that show or hold nothing that is not the mounter's, so
-/// that who administers a user namespace may mount them in it.
-const HARMLESS: [&[u8]; 6] = [b"tmpfs", b"ramfs", b"proc", b"sysfs", b"devpts", b"cgroup2"];
+/// The user namespace a filesystem of type `kind` belongs to when `cred`
+/// mounts it. The host's are those that trust what is on a disk, and those
+/// that show what the host's namespaces hold.
+fn owner_of(kind: &[u8], cred: &Cred) -> UserNs {
+    match kind {
+        b"tmpfs" | b"ramfs" | b"devpts" => cred.user_ns.clone(),
+        _ => UserNs::INITIAL,
+    }
+}
 
 /// A filesystem of type `kind` to mount, for the caller.
 fn filesystem(
@@ -218,9 +225,8 @@ fn filesystem(
     options: &[u8],
     read_only: bool,
 ) -> Result<Arc<dyn FileSystem>> {
-    if !HARMLESS.contains(&kind) {
-        process::require(Capability::SysAdmin)?;
-    }
+    let cred = process::cred();
+    cred.require_in(&owner_of(kind, &cred), Capability::SysAdmin)?;
     if kind != b"ext4" {
         return fs::filesystem(kind, options);
     }
@@ -248,7 +254,7 @@ fn may_show(
     if tells && !mounts.shows_all_of(name, flags) {
         return Err(Errno::EPERM);
     }
-    let owner = process::cred().user_ns.clone();
+    let owner = owner_of(name.as_bytes(), &process::cred());
     Ok(NewMount {
         flags,
         owner,

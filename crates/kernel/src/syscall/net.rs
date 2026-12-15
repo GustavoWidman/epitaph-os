@@ -9,7 +9,7 @@ use abi::{
     socket::*, AtFlags, Cmsghdr, Errno, Mmsghdr, Msghdr, OpenFlags, Pod, SocketOption, Ucred,
     AT_FDCWD,
 };
-use cred::Capability;
+use cred::{Capability, OVERFLOW_ID};
 use vfs::{Access, Dev, OpenFile};
 
 use super::{event::install, fs::iovecs, inet, link, with_caller, Result};
@@ -328,11 +328,14 @@ pub fn getsockopt(fd: i32, level: u32, name: u32, value: u64, length: u64) -> Re
         }
         SocketOption::SO_PEERCRED => {
             // Linux reports no peer as pid 0 and the overflow ids.
-            let cred = socket.peer_cred().unwrap_or(Ucred {
-                pid: 0,
-                uid: 65534,
-                gid: 65534,
-            });
+            let cred = socket.peer_cred().map_or(
+                Ucred {
+                    pid: 0,
+                    uid: OVERFLOW_ID,
+                    gid: OVERFLOW_ID,
+                },
+                unix::shown_cred,
+            );
             cred.as_bytes().to_vec()
         }
         SocketOption::SO_REUSEADDR
@@ -560,9 +563,8 @@ fn read_control(address: u64, length: u64) -> Result<Ancillary> {
                     }
                 }
                 SCM_CREDENTIALS => {
-                    let cred = Ucred::read_from(data).ok_or(Errno::EINVAL)?;
-                    check_credentials(cred)?;
-                    ancillary.cred = Some(cred);
+                    let claimed = Ucred::read_from(data).ok_or(Errno::EINVAL)?;
+                    ancillary.cred = Some(claimed_cred(claimed)?);
                 }
                 _ => return Err(Errno::EINVAL),
             }
@@ -572,18 +574,25 @@ fn read_control(address: u64, length: u64) -> Result<Ancillary> {
     Ok(ancillary)
 }
 
-/// A sender may claim only its own process and ids, and others with the
+/// The credentials a sender claims, as the host knows them. It may claim
+/// only its own process and ids, and others of its namespaces with the
 /// capability to become them.
-fn check_credentials(claimed: Ucred) -> Result<()> {
+fn claimed_cred(claimed: Ucred) -> Result<Ucred> {
     let cred = process::cred();
+    let names = &cred.user_ns;
+    let claimed = Ucred {
+        pid: claimed.pid,
+        uid: names.global_uid(claimed.uid).ok_or(Errno::EINVAL)?,
+        gid: names.global_gid(claimed.gid).ok_or(Errno::EINVAL)?,
+    };
     let pid_ok = claimed.pid == current().process().pid();
     let uid_ok = [cred.uid, cred.euid, cred.suid].contains(&claimed.uid);
     let gid_ok = [cred.gid, cred.egid, cred.sgid].contains(&claimed.gid);
     if (pid_ok || cred.capable(Capability::SysAdmin))
-        && (uid_ok || cred.capable(Capability::Setuid))
-        && (gid_ok || cred.capable(Capability::Setgid))
+        && (uid_ok || cred.capable_here(Capability::Setuid))
+        && (gid_ok || cred.capable_here(Capability::Setgid))
     {
-        Ok(())
+        Ok(claimed)
     } else {
         Err(Errno::EPERM)
     }
@@ -665,7 +674,7 @@ fn write_control(header: &Msghdr, received: Received, raw_flags: u32) -> Result<
     };
     if let Some(cred) = received.cred {
         if out.len() + size_of::<Cmsghdr>() + size_of::<Ucred>() <= room {
-            put(&mut out, SCM_CREDENTIALS, cred.as_bytes());
+            put(&mut out, SCM_CREDENTIALS, unix::shown_cred(cred).as_bytes());
         } else {
             cut = true;
         }

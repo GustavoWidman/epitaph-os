@@ -24,7 +24,9 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use ::cgroup::number;
 use abi::{Errno, Timespec};
+use cred::{Capability, NsKind};
 use vfs::{
     inotify::Identity, Access, Cred, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
     NewNode, OpenFile, Path, PollEvents, PollHead, Result, SetAttr,
@@ -93,6 +95,12 @@ enum File {
         write: Option<Control>,
         ino: u64,
     },
+    /// How many namespaces of a kind each user of the caller's user
+    /// namespace may have.
+    Limit {
+        kind: NsKind,
+        ino: u64,
+    },
     Pid(Pid, pid::File),
     FdInfo(Pid, i32),
 }
@@ -121,6 +129,7 @@ enum Entry {
     File(fn() -> String),
     /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
     Control(fn() -> String, Control),
+    Limit(NsKind),
     Dir(&'static Table),
 }
 
@@ -136,6 +145,10 @@ impl Table {
             Entry::Control(text, write) => Node::File(File::System {
                 text,
                 write: Some(write),
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Limit(kind) => Node::File(File::Limit {
+                kind,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::Dir(table) => Node::Dir(Dir::Table(table)),
@@ -192,7 +205,7 @@ impl Node {
             Node::Link(Link::SelfDir) => 2,
             Node::Link(Link::Mounts) => 3,
             Node::Dir(Dir::Table(table)) => table.id << 8,
-            Node::File(File::System { ino, .. }) => ino,
+            Node::File(File::System { ino, .. } | File::Limit { ino, .. }) => ino,
             Node::Dir(Dir::Pid(pid)) => pid_ino(pid, 1),
             Node::Dir(Dir::Fds(pid)) => pid_ino(pid, 2),
             Node::Dir(Dir::FdInfos(pid)) => pid_ino(pid, 3),
@@ -209,6 +222,7 @@ impl Node {
     fn writable(self) -> bool {
         match self {
             Node::File(File::System { write, .. }) => write.is_some(),
+            Node::File(File::Limit { .. }) => true,
             Node::File(File::Pid(_, file)) => pid::writable(file),
             _ => false,
         }
@@ -217,6 +231,10 @@ impl Node {
     fn text(self) -> Result<Vec<u8>> {
         match self {
             Node::File(File::System { text, .. }) => Ok(text().into_bytes()),
+            Node::File(File::Limit { kind, .. }) => {
+                let limit = process::user_ns().limit(kind);
+                Ok(format!("{limit}\n").into_bytes())
+            }
             Node::File(File::Pid(pid, file)) => pid::read(pid, file),
             Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
             _ => Err(Errno::EISDIR),
@@ -245,6 +263,7 @@ impl Inode for ProcInode {
                 let cred = process.cred();
                 (cred.euid, cred.egid)
             })
+            .or_else(|| self.process.as_ref()?.upgrade()?.program_root())
             .unwrap_or_default();
         let now = system::now();
         Metadata {
@@ -270,16 +289,33 @@ impl Inode for ProcInode {
         Identity(process, self.node.ino())
     }
 
-    /// A process may list its own descriptors whoever it runs as.
+    /// A process may list its own descriptors whoever it runs as, and who
+    /// has `CAP_SYS_RESOURCE` in a user namespace sets its limits.
     fn grants(&self, _access: Access) -> bool {
-        matches!(self.node, Node::Dir(Dir::Fds(pid)) if pid == current().process().pid())
+        match self.node {
+            Node::Dir(Dir::Fds(pid)) => pid == current().process().pid(),
+            Node::File(File::Limit { .. }) => process::cred().capable_here(Capability::SysResource),
+            _ => false,
+        }
     }
 
-    /// What a process keeps from others is not opened for them at all.
-    fn check_open(&self) -> Result<()> {
+    /// What a process keeps from others is not opened for them at all, and
+    /// what holds for the whole system is the host's root's to change,
+    /// whatever capabilities another user has.
+    fn check_open(&self, access: Access) -> Result<()> {
         match self.live()? {
-            Node::File(File::Pid(pid, file)) => pid::check_open(pid, file),
+            Node::File(File::Pid(pid, file)) => pid::check_open(pid, file, access),
             Node::File(File::FdInfo(pid, _)) => pid::check_fdinfo(pid),
+            Node::File(File::System { .. })
+                if access.contains(Access::WRITE) && process::cred().euid != 0 =>
+            {
+                Err(Errno::EACCES)
+            }
+            Node::File(File::Limit { .. })
+                if access.contains(Access::WRITE) && !self.grants(access) =>
+            {
+                Err(Errno::EACCES)
+            }
             _ => Ok(()),
         }
     }
@@ -289,6 +325,7 @@ impl Inode for ProcInode {
             inode: self.clone(),
             text: Text::default(),
             seen: AtomicU64::new(mounts::changes()),
+            opener: process::cred(),
         }))
     }
 
@@ -429,6 +466,7 @@ struct Opened {
     text: Text,
     /// How often the mounts had changed when `poll` last told of it.
     seen: AtomicU64,
+    opener: Arc<Cred>,
 }
 
 impl Opened {
@@ -459,12 +497,23 @@ impl FileOps for Opened {
         self.text.read_at(offset, buf, || self.inode.live()?.text())
     }
 
-    fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize> {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
         match self.inode.live()? {
             Node::File(File::System {
                 write: Some(write), ..
             }) => write(buf)?,
-            Node::File(File::Pid(pid, file)) => pid::write(pid, file, buf)?,
+            Node::File(File::Limit { kind, .. }) => {
+                let limit = number::int(number::trimmed(buf)?)?;
+                let limit = u32::try_from(limit).map_err(|_| Errno::EINVAL)?;
+                self.opener.user_ns.set_limit(kind, limit);
+            }
+            Node::File(File::Pid(pid, file)) => {
+                let writing = pid::Writing {
+                    opener: &self.opener,
+                    offset,
+                };
+                pid::write(pid, file, buf, writing)?;
+            }
             _ => return Err(Errno::EINVAL),
         }
         Ok(buf.len())

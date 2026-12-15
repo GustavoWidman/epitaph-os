@@ -446,7 +446,10 @@ pub fn lseek(fd: i32, offset: i64, whence: u32) -> Result {
     file(fd)?.seek(offset, Whence::from_raw(whence)?)
 }
 
-fn write_stat(personality: Personality, address: u64, stat: Stat) -> Result {
+fn write_stat(personality: Personality, address: u64, mut stat: Stat) -> Result {
+    let names = process::user_ns();
+    stat.uid = names.shown_uid(stat.uid);
+    stat.gid = names.shown_gid(stat.gid);
     let mut bytes = [0u8; 256];
     let len = stat.encode(personality, &mut bytes);
     uaccess::copy_to_user(address, &bytes[..len])?;
@@ -493,10 +496,13 @@ pub fn statx(dirfd: i32, path: u64, flags: u32, buf: u64) -> Result {
         return Err(Errno::EINVAL);
     }
     let path = read_path(path)?;
-    let statx = match descriptor_itself(dirfd, &path, flags)? {
+    let mut statx = match descriptor_itself(dirfd, &path, flags)? {
         Some(file) => file.statx(),
         None => with_caller(|caller| vfs().lookup(caller, dirfd, &path, flags))?.statx(),
     };
+    let names = process::user_ns();
+    statx.stx_uid = names.shown_uid(statx.stx_uid);
+    statx.stx_gid = names.shown_gid(statx.stx_gid);
     uaccess::write(buf, &statx)?;
     Ok(0)
 }

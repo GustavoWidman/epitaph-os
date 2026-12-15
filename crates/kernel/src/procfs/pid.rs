@@ -4,8 +4,8 @@ use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::fmt::Write;
 
 use abi::{Errno, OpenFlags, Signal};
-use cred::Capability;
-use vfs::{FdTable, MountNs, OpenFile, Result};
+use cred::{Capability, Cred, Extent, IdKind};
+use vfs::{Access, FdTable, MountNs, OpenFile, Result};
 use ::{cgroup::number, sched::Scheduling};
 
 use super::{
@@ -31,18 +31,21 @@ pub(super) enum File {
     Cmdline,
     Comm,
     Environ,
+    GidMap,
     Maps,
     Mountinfo,
     Mounts,
     Mountstats,
     OomScore,
     OomScoreAdj,
+    Setgroups,
     Smaps,
     SmapsRollup,
     Stat,
     Statm,
     Status,
     Timers,
+    UidMap,
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +57,7 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 22] {
+fn names(pid: Pid) -> [(&'static str, Node); 25] {
     [
         ("cgroup", Node::File(ProcFile::Pid(pid, File::Cgroup))),
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
@@ -64,6 +67,7 @@ fn names(pid: Pid) -> [(&'static str, Node); 22] {
         ("exe", Node::Link(ProcLink::Pid(pid, Link::Exe))),
         ("fd", Node::Dir(Dir::Fds(pid))),
         ("fdinfo", Node::Dir(Dir::FdInfos(pid))),
+        ("gid_map", Node::File(ProcFile::Pid(pid, File::GidMap))),
         ("maps", Node::File(ProcFile::Pid(pid, File::Maps))),
         ("mountinfo", Node::File(ProcFile::Pid(pid, File::Mountinfo))),
         ("mounts", Node::File(ProcFile::Pid(pid, File::Mounts))),
@@ -78,6 +82,7 @@ fn names(pid: Pid) -> [(&'static str, Node); 22] {
             Node::File(ProcFile::Pid(pid, File::OomScoreAdj)),
         ),
         ("root", Node::Link(ProcLink::Pid(pid, Link::Root))),
+        ("setgroups", Node::File(ProcFile::Pid(pid, File::Setgroups))),
         ("smaps", Node::File(ProcFile::Pid(pid, File::Smaps))),
         (
             "smaps_rollup",
@@ -87,6 +92,7 @@ fn names(pid: Pid) -> [(&'static str, Node); 22] {
         ("statm", Node::File(ProcFile::Pid(pid, File::Statm))),
         ("status", Node::File(ProcFile::Pid(pid, File::Status))),
         ("timers", Node::File(ProcFile::Pid(pid, File::Timers))),
+        ("uid_map", Node::File(ProcFile::Pid(pid, File::UidMap))),
     ]
 }
 
@@ -133,9 +139,13 @@ fn inspect<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> Resul
 }
 
 /// Whether the caller may open `file` of process `pid`. One that measures
-/// the whole system may read every memory map.
-pub(super) fn check_open(pid: Pid, file: File) -> Result<()> {
+/// the whole system may read every memory map, and who administers a user
+/// namespace says whether its members choose their groups.
+pub(super) fn check_open(pid: Pid, file: File, access: Access) -> Result<()> {
     match file {
+        File::Setgroups if access.contains(Access::WRITE) => process::cred()
+            .require_in(&process(pid)?.cred().user_ns, Capability::SysAdmin)
+            .map_err(|_| Errno::EACCES),
         File::Environ | File::Maps | File::Smaps | File::SmapsRollup
             if capable(Capability::Perfmon) || capable(Capability::SysAdmin) =>
         {
@@ -266,7 +276,7 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             Ok(user_bytes(&mm, |image| image.args.clone()))
         }
         File::Environ => {
-            check_open(pid, file)?;
+            check_open(pid, file, Access::READ)?;
             let mm = mm(pid)?;
             Ok(user_bytes(&mm, |image| image.env.clone()))
         }
@@ -282,7 +292,7 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             Ok(comm)
         }),
         File::Maps | File::Smaps | File::SmapsRollup => {
-            check_open(pid, file)?;
+            check_open(pid, file, Access::READ)?;
             let mm = mm(pid)?;
             let text = match file {
                 File::Maps => memory::maps(&mm),
@@ -299,6 +309,15 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             Ok(format!("{score}\n").into_bytes())
         }
         File::OomScoreAdj => Ok(format!("{}\n", process(pid)?.oom.get()).into_bytes()),
+        File::UidMap => id_map(pid, IdKind::User).map(String::into_bytes),
+        File::GidMap => id_map(pid, IdKind::Group).map(String::into_bytes),
+        File::Setgroups => {
+            let says = match process(pid)?.cred().user_ns.allows_setgroups() {
+                true => "allow\n",
+                false => "deny\n",
+            };
+            Ok(says.into())
+        }
         File::Stat => stat(pid).map(String::into_bytes),
         File::Statm => Ok(Sizes::of(&*mm(pid)?).statm().into_bytes()),
         File::Status => status(pid).map(String::into_bytes),
@@ -308,12 +327,53 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
 
 /// Whether `file` takes writes.
 pub(super) fn writable(file: File) -> bool {
-    matches!(file, File::OomScoreAdj)
+    matches!(
+        file,
+        File::OomScoreAdj | File::UidMap | File::GidMap | File::Setgroups
+    )
+}
+
+/// A map between the ids of the process's user namespace and those of the
+/// caller's.
+fn id_map(pid: Pid, kind: IdKind) -> Result<String> {
+    let ns = process(pid)?.cred().user_ns.clone();
+    let mut out = String::new();
+    for Extent {
+        inside,
+        outside,
+        count,
+    } in ns.shown_map(kind, &process::user_ns())
+    {
+        let _ = writeln!(out, "{inside:>10} {outside:>10} {count:>10}");
+    }
+    Ok(out)
+}
+
+/// Who writes to a file, and where.
+pub(super) struct Writing<'a> {
+    pub opener: &'a Cred,
+    pub offset: u64,
 }
 
 /// Writes `data` to a [`writable`] file.
-pub(super) fn write(pid: Pid, file: File, data: &[u8]) -> Result<()> {
+pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Result<()> {
+    // What says who the members of a namespace are comes in one piece.
+    let whole = |room: usize| match writing.offset == 0 && data.len() < room {
+        true => Ok(process(pid)?.cred().user_ns.clone()),
+        false => Err(Errno::EINVAL),
+    };
+    let map = |kind| whole(PAGE_SIZE)?.set_map(kind, data, writing.opener, &process::cred());
     match file {
+        File::UidMap => map(IdKind::User),
+        File::GidMap => map(IdKind::Group),
+        File::Setgroups => {
+            let ns = whole(8)?;
+            match number::trimmed(data)? {
+                "allow" => ns.set_allows_setgroups(true),
+                "deny" => ns.set_allows_setgroups(false),
+                _ => Err(Errno::EINVAL),
+            }
+        }
         File::OomScoreAdj => {
             let value = number::int(number::trimmed(data)?)?;
             process(pid)?
@@ -432,7 +492,11 @@ fn status(pid: Pid) -> Result<String> {
                 _ => caught |= 1 << (number - 1),
             }
         }
-        let groups: String = cred.groups.iter().map(|gid| format!("{gid} ")).collect();
+        let names = process::user_ns();
+        let uids = [cred.uid, cred.euid, cred.suid, cred.fsuid].map(|id| names.shown_uid(id));
+        let gids = [cred.gid, cred.egid, cred.sgid, cred.fsgid].map(|id| names.shown_gid(id));
+        let shown = |&gid| format!("{} ", names.shown_gid(gid));
+        let groups: String = cred.groups.iter().map(shown).collect();
         let umask = thread.live_fs().ok_or(Errno::ENOENT)?.umask();
         let fd_size = thread
             .live_files()
@@ -483,14 +547,14 @@ fn status(pid: Pid) -> Result<String> {
             String::from_utf8_lossy(&thread.comm()),
             state(process).1,
             process.ppid(),
-            cred.uid,
-            cred.euid,
-            cred.suid,
-            cred.fsuid,
-            cred.gid,
-            cred.egid,
-            cred.sgid,
-            cred.fsgid,
+            uids[0],
+            uids[1],
+            uids[2],
+            uids[3],
+            gids[0],
+            gids[1],
+            gids[2],
+            gids[3],
             group.pgid,
             group.sid,
             cred.inheritable.bits(),

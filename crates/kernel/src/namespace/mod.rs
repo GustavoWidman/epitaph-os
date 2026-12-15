@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{CloneFlags, Errno};
 use cred::{Capability, Cred, NsKind, UserNs};
-use vfs::{FsContext, MountNs};
+use vfs::{FsContext, MountNs, Path};
 
 /// What a thread sees the system through.
 #[derive(Clone)]
@@ -27,7 +27,7 @@ pub enum Namespace {
 }
 
 /// The flags that ask `clone` and `unshare` for namespaces this makes.
-pub const KINDS: u64 = CloneFlags::CLONE_NEWNS.0;
+pub const KINDS: u64 = CloneFlags::CLONE_NEWNS.0 | CloneFlags::CLONE_NEWUSER.0;
 
 /// The number of the next namespace, past those that Linux keeps for the
 /// initial ones.
@@ -66,8 +66,8 @@ impl Namespaces {
         Arc::new(Namespaces { mounts })
     }
 
-    /// New namespaces of the kinds `flags` asks for, and these for the
-    /// rest, for a thread that then has `cred` and `fs`, whose places go
+    /// New namespaces of the kinds `flags` asks for other than user ones,
+    /// and these for the rest, for a thread that then has `cred` and `fs`, whose places go
     /// over to a new tree of mounts. `EPERM` without `CAP_SYS_ADMIN` in the
     /// thread's user namespace.
     pub fn with_new(
@@ -76,7 +76,7 @@ impl Namespaces {
         cred: &Cred,
         fs: &FsContext,
     ) -> Result<Arc<Namespaces>, Errno> {
-        if flags & KINDS == 0 {
+        if flags & KINDS & !CloneFlags::CLONE_NEWUSER.0 == 0 {
             return Ok(self.clone());
         }
         let owner = &cred.user_ns;
@@ -89,6 +89,16 @@ impl Namespaces {
         }
         Ok(Arc::new(new))
     }
+}
+
+/// The credentials of the calling thread as the first member of a new user
+/// namespace. `EPERM` for one under another root than its mounts have, which
+/// could leave it with the capabilities it has in there.
+pub fn new_user(cred: &Cred, root: &Path, mounts: &MountNs) -> Result<Cred, Errno> {
+    if !root.same(&mounts.root()) {
+        return Err(Errno::EPERM);
+    }
+    cred.enter_new_user_ns(next_inode())
 }
 
 impl Namespace {

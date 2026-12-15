@@ -24,7 +24,7 @@ use crate::{
     ipc::mqueue,
     kprintln, locks,
     mm::{self, PhysAddr, PAGE_SIZE},
-    process::current,
+    process::{self, current},
     procfs, sysfs, time,
 };
 
@@ -204,12 +204,12 @@ pub fn next_dev() -> Dev {
 /// swaps. `ENODEV` for a type the kernel does not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
-        b"tmpfs" => Tmpfs::mounted(next_dev(), Arc::new(Kernel), options)?,
-        b"ramfs" => Tmpfs::named("ramfs", next_dev(), Arc::new(Kernel), 0o755),
+        b"tmpfs" => Tmpfs::mounted(next_dev(), Arc::new(Kernel), options, &process::cred())?,
+        b"ramfs" => Tmpfs::ramfs(next_dev(), Arc::new(Kernel), &process::cred()),
         b"sysfs" => sysfs::SysFs::new(),
         b"devpts" => devpts::DevPts::new(next_dev(), options)?,
         b"proc" => procfs::ProcFs::new(),
-        b"cgroup2" => cgroup::files::filesystem(next_dev, options)?,
+        b"cgroup2" => cgroup::files::filesystem(next_dev, options, &process::cred())?,
         b"mqueue" => current().process().ipc().mqueue.clone(),
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         _ => return Err(Errno::ENODEV),

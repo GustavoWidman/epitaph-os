@@ -78,7 +78,7 @@ fn filter(flags: u64, argument: u64) -> Result {
 /// those up or hold `CAP_SYS_ADMIN`.
 fn read_program(address: u64) -> Result<Program> {
     let listing = Listing::read(address)?;
-    if !current().thread().no_new_privs() && !process::capable(Capability::SysAdmin) {
+    if !current().thread().no_new_privs() && !process::cred().capable_here(Capability::SysAdmin) {
         return Err(Errno::EACCES);
     }
     Program::for_seccomp(&listing.instructions()?).map_err(|_| Errno::EINVAL)

@@ -4,7 +4,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::{AtFlags, Errno, FallocFlags, Statfs, Timespec, WatchMask, AT_FDCWD};
-use cred::{Capability, FileCaps, FILE_CAPS_XATTR};
+use cred::{Capability, FileCaps, IdKind, FILE_CAPS_XATTR};
 use vfs::{Access, Caller, Dev, FileType, OpenFile, Path, TimeSet, S_ISVTX};
 
 use super::{read_path, with_caller, Result};
@@ -78,9 +78,17 @@ pub fn fchmod(fd: i32, mode: u32) -> Result {
     Ok(0)
 }
 
-/// An id of `-1` leaves it unchanged.
-fn owner_id(id: u32) -> Option<u32> {
-    (id != u32::MAX).then_some(id)
+/// `chown` of `location` to the user `uid` and the group `gid` of the
+/// caller's user namespace. An id of `-1` leaves it unchanged, and `EINVAL`
+/// is for one the namespace does not have.
+fn chown(caller: &Caller, location: &Path, uid: u32, gid: u32) -> Result<()> {
+    let names = &caller.cred.user_ns;
+    let given = |kind, id| match id {
+        u32::MAX => Ok(None),
+        id => names.global(kind, id).ok_or(Errno::EINVAL).map(Some),
+    };
+    let (uid, gid) = (given(IdKind::User, uid)?, given(IdKind::Group, gid)?);
+    location.chown(caller.cred, uid, gid)
 }
 
 pub fn fchownat(dirfd: i32, path: u64, uid: u32, gid: u32, flags: u32) -> Result {
@@ -91,7 +99,8 @@ pub fn fchownat(dirfd: i32, path: u64, uid: u32, gid: u32, flags: u32) -> Result
     }
     let path = read_path(path)?;
     with_caller(|caller| {
-        lookup(caller, dirfd, &path, flags)?.chown(caller.cred, owner_id(uid), owner_id(gid))
+        let location = lookup(caller, dirfd, &path, flags)?;
+        chown(caller, &location, uid, gid)
     })?;
     Ok(0)
 }
@@ -99,7 +108,7 @@ pub fn fchownat(dirfd: i32, path: u64, uid: u32, gid: u32, flags: u32) -> Result
 pub fn fchown(fd: i32, uid: u32, gid: u32) -> Result {
     let file = file(fd)?;
     let location = file.path().ok_or(Errno::EBADF)?;
-    with_caller(|caller| location.chown(caller.cred, owner_id(uid), owner_id(gid)))?;
+    with_caller(|caller| chown(caller, location, uid, gid))?;
     Ok(0)
 }
 
@@ -460,7 +469,10 @@ pub fn getxattr(target: XattrTarget, name: u64, value: u64, size: u64) -> Result
     let name = xattr_name(name)?;
     let location = location.ok_or(Errno::ENODATA)?;
     with_caller(|caller| may_use_xattr(caller, &location, &name, Access::READ))?;
-    let value_bytes = location.inode().getxattr(&name)?;
+    let mut value_bytes = location.inode().getxattr(&name)?;
+    if name == FILE_CAPS_XATTR {
+        value_bytes = FileCaps::for_member(value_bytes, &process::user_ns())?;
+    }
     if value_bytes.len() > XATTR_SIZE_MAX {
         return Err(Errno::E2BIG);
     }
@@ -527,10 +539,14 @@ fn may_change_xattr(location: &Path, name: &[u8], value: Option<&[u8]>) -> Resul
             if value.is_some_and(|value| !FileCaps::is_settable(value)) {
                 return Err(Errno::EINVAL);
             }
-            return caller.cred.require(Capability::Setfcap);
+            let over = location
+                .metadata()
+                .yields_to(caller.cred, Capability::Setfcap);
+            return if over { Ok(()) } else { Err(Errno::EPERM) };
         }
         if name.starts_with(b"security.") {
-            return caller.cred.require(Capability::SysAdmin);
+            let owner = location.filesystem_owner();
+            return caller.cred.require_in(owner, Capability::SysAdmin);
         }
         // Access control lists, which no check here follows.
         if name.starts_with(b"system.") {
@@ -550,8 +566,11 @@ pub fn setxattr(target: XattrTarget, name: u64, value: u64, size: u64, flags: u3
     if size as usize > XATTR_SIZE_MAX {
         return Err(Errno::E2BIG);
     }
-    let value = uaccess::read_vec(value, size as usize)?;
+    let mut value = uaccess::read_vec(value, size as usize)?;
     may_change_xattr(&location, &name, Some(&value))?;
+    if name == FILE_CAPS_XATTR {
+        value = FileCaps::from_member(&value, &process::user_ns())?;
+    }
     location.inode().setxattr(&name, &value, flags)?;
     location.tell(WatchMask::IN_ATTRIB);
     Ok(0)

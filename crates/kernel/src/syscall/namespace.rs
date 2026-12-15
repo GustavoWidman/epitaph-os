@@ -4,7 +4,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::{CloneFlags, Errno};
-use cred::{Capability, Cred};
+use cred::{Capability, Cred, UserNs};
 
 use super::Result;
 use crate::{
@@ -25,17 +25,26 @@ const KNOWN: u64 = ALONE
     | namespace::KINDS;
 
 /// `unshare`: parts of their own for the calling thread.
-pub fn unshare(flags: u64) -> Result {
-    let has = |flag: CloneFlags| flags & flag.0 != 0;
+pub fn unshare(mut flags: u64) -> Result {
     if flags & !KNOWN != 0 {
         return Err(Errno::EINVAL);
     }
+    // Who is in a user namespace by itself shares nothing that another's
+    // ids and capabilities matter to.
+    if flags & CloneFlags::CLONE_NEWUSER.0 != 0 {
+        flags |= CloneFlags::CLONE_THREAD.0 | CloneFlags::CLONE_FS.0;
+    }
+    let has = |flag: CloneFlags| flags & flag.0 != 0;
     let current = current();
     let thread = current.thread();
     if flags & ALONE != 0 && !process::is_alone() {
         return Err(Errno::EINVAL);
     }
-    let cred = thread.cred();
+    let mut cred = thread.cred();
+    let mounts = thread.namespaces().mounts.clone();
+    if has(CloneFlags::CLONE_NEWUSER) {
+        cred = Arc::new(namespace::new_user(&cred, &thread.fs().root(), &mounts)?);
+    }
     let fs = match has(CloneFlags::CLONE_FS) || has(CloneFlags::CLONE_NEWNS) {
         true => Arc::new(thread.fs().fork()),
         false => thread.fs(),
@@ -45,7 +54,17 @@ pub fn unshare(flags: u64) -> Result {
         thread.unshare_files();
     }
     thread.set_places(fs, namespaces);
+    become_member(cred)?;
     Ok(0)
+}
+
+/// Gives the calling thread the credentials `new`, which it has in the user
+/// namespace it goes into, if it does.
+fn become_member(new: Arc<Cred>) -> Result<()> {
+    process::change_cred(|cred| {
+        *cred = (*new).clone();
+        Ok(())
+    })
 }
 
 /// `setns`: into the namespace whose file `fd` is, of the kind `kinds` asks
@@ -77,15 +96,20 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
     };
     let current = current();
     let thread = current.thread();
-    let cred = thread.cred();
+    let mut cred = thread.cred();
     let mut new = (*thread.namespaces()).clone();
     let mut root = None;
     for namespace in entered {
-        may_enter(&cred, &namespace)?;
         match namespace {
-            Namespace::User(_) => return Err(Errno::EINVAL),
+            Namespace::User(ns) => {
+                if cred.user_ns == ns || !process::is_alone() || process::shares_fs(thread) {
+                    return Err(Errno::EINVAL);
+                }
+                cred = Arc::new(cred.join_user_ns(&ns)?);
+            }
             Namespace::Mount(mounts) => {
-                cred.require_in(&cred.user_ns, Capability::SysChroot)?;
+                may_enter(&cred, mounts.owner())?;
+                cred.require_here(Capability::SysChroot)?;
                 if process::shares_fs(thread) {
                     return Err(Errno::EINVAL);
                 }
@@ -99,14 +123,13 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
         fs.enter(root);
     }
     thread.set_places(fs, Arc::new(new));
+    become_member(cred)?;
     Ok(0)
 }
 
-/// `EPERM` unless `cred` has `CAP_SYS_ADMIN` over `namespace` and in its own
-/// user namespace.
-fn may_enter(cred: &Cred, namespace: &Namespace) -> Result<()> {
-    if let Some(owner) = namespace.owner() {
-        cred.require_in(&owner, Capability::SysAdmin)?;
-    }
-    cred.require_in(&cred.user_ns, Capability::SysAdmin)
+/// `EPERM` unless `cred` has `CAP_SYS_ADMIN` over what `owner` owns and in
+/// its own user namespace.
+fn may_enter(cred: &Cred, owner: &UserNs) -> Result<()> {
+    cred.require_in(owner, Capability::SysAdmin)?;
+    cred.require_here(Capability::SysAdmin)
 }

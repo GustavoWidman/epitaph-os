@@ -294,6 +294,16 @@ pub fn caller_cred() -> Ucred {
     }
 }
 
+/// `cred` as the calling thread knows it.
+pub fn shown_cred(cred: Ucred) -> Ucred {
+    let names = process::user_ns();
+    Ucred {
+        pid: cred.pid,
+        uid: names.shown_uid(cred.uid),
+        gid: names.shown_gid(cred.gid),
+    }
+}
+
 fn caller_scm_cred() -> Ucred {
     let cred = process::cred();
     Ucred {

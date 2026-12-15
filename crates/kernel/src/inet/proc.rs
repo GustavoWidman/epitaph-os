@@ -9,6 +9,7 @@ use core::{
 use abi::Errno;
 
 use super::{ports, tcp, udp};
+use crate::process;
 
 /// What one line of `/proc/net/tcp` or `/proc/net/udp` shows.
 pub struct SocketLine {
@@ -45,6 +46,7 @@ fn address(out: &mut String, address: SocketAddr, v6: bool) {
 }
 
 fn table(lines: impl Iterator<Item = SocketLine>, v6: bool, udp: bool) -> String {
+    let names = process::user_ns();
     let mut out = String::new();
     let header = if v6 {
         "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
@@ -63,7 +65,12 @@ fn table(lines: impl Iterator<Item = SocketLine>, v6: bool, udp: bool) -> String
         let _ = write!(
             out,
             " {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 1 0000000000000000",
-            line.state, line.send_queue, line.receive_queue, line.uid, 0, line.inode
+            line.state,
+            line.send_queue,
+            line.receive_queue,
+            names.shown_uid(line.uid),
+            0,
+            line.inode
         );
         if !udp {
             out.push_str(" 20 4 0 10 -1");

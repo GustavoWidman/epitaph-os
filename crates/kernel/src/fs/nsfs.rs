@@ -17,7 +17,7 @@ use crate::{
     uaccess,
 };
 
-const NSFS_DEV: Dev = Dev::new(0, 4);
+const NSFS_DEV: Dev = Dev::new(0, 7);
 const NSFS_MAGIC: u64 = 0x6e73_6673;
 
 const NS_GET_USERNS: u32 = 0xb701;
@@ -76,10 +76,6 @@ impl Inode for NsInode {
 
     fn open(&self, _cred: &Cred) -> Option<Arc<dyn FileOps>> {
         Some(Arc::new(NsFile(self.0.clone())))
-    }
-
-    fn check_open(&self) -> Result<()> {
-        Ok(())
     }
 
     fn pins_mounts(&self) -> Option<u64> {

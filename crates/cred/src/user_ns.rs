@@ -212,15 +212,26 @@ impl UserNs {
         self.local(IdKind::Group, gid)
     }
 
-    /// How the user id `uid` of the initial namespace shows here.
+    /// Whether the user `uid` and the group `gid` both have a name here.
+    #[inline]
+    pub fn names(&self, uid: u32, gid: u32) -> bool {
+        self.local_uid(uid).is_some() && self.local_gid(gid).is_some()
+    }
+
+    /// How the id `id` of the initial namespace shows here.
+    #[inline]
+    pub fn shown(&self, kind: IdKind, id: u32) -> u32 {
+        self.local(kind, id).unwrap_or(OVERFLOW_ID)
+    }
+
     #[inline]
     pub fn shown_uid(&self, uid: u32) -> u32 {
-        self.local_uid(uid).unwrap_or(OVERFLOW_ID)
+        self.shown(IdKind::User, uid)
     }
 
     #[inline]
     pub fn shown_gid(&self, gid: u32) -> u32 {
-        self.local_gid(gid).unwrap_or(OVERFLOW_ID)
+        self.shown(IdKind::Group, gid)
     }
 
     /// The extents of a map as a reader in `reader` sees them: what they map
@@ -383,10 +394,18 @@ impl Cred {
 
     /// Whether the thread has `capability` over a file of user `uid` and
     /// group `gid`: its namespace must have a name for both.
+    #[inline]
     pub fn capable_over_file(&self, uid: u32, gid: u32, capability: Capability) -> bool {
-        self.effective.has(capability)
-            && self.user_ns.local_uid(uid).is_some()
-            && self.user_ns.local_gid(gid).is_some()
+        self.effective.has(capability) && self.user_ns.names(uid, gid)
+    }
+
+    /// Whether the thread may do what only the owner of a file of user
+    /// `uid` may: as that user, or with `CAP_FOWNER` where its namespace has
+    /// a name for them.
+    #[inline]
+    pub fn owns(&self, uid: u32) -> bool {
+        self.fsuid == uid
+            || self.effective.has(Capability::Fowner) && self.user_ns.local_uid(uid).is_some()
     }
 
     /// Whether `uid` is what this thread's namespace calls user 0.

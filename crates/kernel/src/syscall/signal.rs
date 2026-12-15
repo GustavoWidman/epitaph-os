@@ -304,7 +304,7 @@ fn queued_info(tgid: Pid, number: u32, address: u64) -> Result<Siginfo> {
         return Err(Errno::EPERM);
     }
     info.si_signo = number as i32;
-    Ok(info)
+    Ok(signal::claimed(info))
 }
 
 pub fn rt_sigqueueinfo(tgid: Pid, number: u32, info: u64) -> Result {

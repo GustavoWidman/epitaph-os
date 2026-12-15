@@ -110,8 +110,15 @@ impl Cred {
         self.effective.has(capability) && self.user_ns.is_initial()
     }
 
-    /// `EPERM` unless the thread has `capability` in its own namespace.
-    fn require_here(&self, capability: Capability) -> Result<()> {
+    /// Whether the thread has `capability` in its own user namespace, for
+    /// what concerns nobody outside.
+    #[inline]
+    pub fn capable_here(&self, capability: Capability) -> bool {
+        self.effective.has(capability)
+    }
+
+    /// `EPERM` unless [`Cred::capable_here`] holds.
+    pub fn require_here(&self, capability: Capability) -> Result<()> {
         if self.effective.has(capability) {
             Ok(())
         } else {

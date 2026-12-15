@@ -10,6 +10,7 @@ use core::{
 };
 
 use abi::Timespec;
+use cred::NsKind;
 use vfs::inotify::LIMITS;
 
 use super::{Entry, Table};
@@ -64,6 +65,7 @@ static SYS: Table = Table {
         ("fs", Entry::Dir(&SYS_FS)),
         ("kernel", Entry::Dir(&SYS_KERNEL)),
         ("net", Entry::Dir(&SYS_NET)),
+        ("user", Entry::Dir(&SYS_USER)),
         ("vm", Entry::Dir(&SYS_VM)),
     ],
 };
@@ -74,6 +76,20 @@ static SYSVIPC: Table = Table {
         ("msg", Entry::File(ipc::msg)),
         ("sem", Entry::File(ipc::sem)),
         ("shm", Entry::File(ipc::shm)),
+    ],
+};
+
+static SYS_USER: Table = Table {
+    id: 17,
+    entries: &[
+        ("max_cgroup_namespaces", Entry::Limit(NsKind::Cgroup)),
+        ("max_ipc_namespaces", Entry::Limit(NsKind::Ipc)),
+        ("max_mnt_namespaces", Entry::Limit(NsKind::Mount)),
+        ("max_net_namespaces", Entry::Limit(NsKind::Net)),
+        ("max_pid_namespaces", Entry::Limit(NsKind::Pid)),
+        ("max_time_namespaces", Entry::Limit(NsKind::Time)),
+        ("max_user_namespaces", Entry::Limit(NsKind::User)),
+        ("max_uts_namespaces", Entry::Limit(NsKind::Uts)),
     ],
 };
 

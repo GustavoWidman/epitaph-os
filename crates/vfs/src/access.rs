@@ -60,17 +60,22 @@ impl Metadata {
         };
         let runs_nothing =
             !self.is_dir() && access.contains(Access::EXEC) && self.perm & 0o111 == 0;
-        if reads_only && cred.capable(Capability::DacReadSearch)
-            || !runs_nothing && cred.capable(Capability::DacOverride)
+        if reads_only && self.yields_to(cred, Capability::DacReadSearch)
+            || !runs_nothing && self.yields_to(cred, Capability::DacOverride)
         {
             return Ok(());
         }
         Err(Errno::EACCES)
     }
 
+    /// Whether `cred` has `capability` over the file.
+    pub fn yields_to(&self, cred: &Cred, capability: Capability) -> bool {
+        cred.capable_over_file(self.uid, self.gid, capability)
+    }
+
     /// Whether `cred` may do what only a file's owner may, such as `chmod`.
     pub fn owned_by(&self, cred: &Cred) -> bool {
-        cred.fsuid == self.uid || cred.capable(Capability::Fowner)
+        cred.owns(self.uid)
     }
 
     /// The sticky-bit rule for removing or renaming `entry` of this
@@ -79,12 +84,12 @@ impl Metadata {
         self.perm & S_ISVTX != 0
             && cred.fsuid != entry.uid
             && cred.fsuid != self.uid
-            && !cred.capable(Capability::Fowner)
+            && !entry.yields_to(cred, Capability::Fowner)
     }
 
     /// Whether `cred` may give a file of this group the set-group-ID bit.
     pub(crate) fn may_set_group_id(&self, cred: &Cred) -> bool {
-        cred.in_group(self.gid) || cred.capable(Capability::Fsetid)
+        cred.in_group(self.gid) || self.yields_to(cred, Capability::Fsetid)
     }
 
     /// The set-ID bits a change of owner takes from a file: set-user-ID
