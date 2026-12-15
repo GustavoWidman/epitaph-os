@@ -201,6 +201,11 @@ fn descriptor_itself(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Option<A
 }
 
 pub fn statx(dirfd: i32, path: u64, flags: u32, mask: u32, buf: u64) -> Result {
+    let flags = statx_flags(flags)?;
+    stat_path(dirfd, &read_path(path)?, flags, mask, buf)
+}
+
+pub(crate) fn statx_flags(flags: u32) -> Result<AtFlags> {
     let flags = AtFlags(flags);
     let allowed = AtFlags::AT_SYMLINK_NOFOLLOW
         | AtFlags::AT_EMPTY_PATH
@@ -211,10 +216,14 @@ pub fn statx(dirfd: i32, path: u64, flags: u32, mask: u32, buf: u64) -> Result {
     {
         return Err(Errno::EINVAL);
     }
-    let path = read_path(path)?;
-    let mut statx = match descriptor_itself(dirfd, &path, flags)? {
+    Ok(flags)
+}
+
+/// [`statx`] of a path out of user memory.
+pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf: u64) -> Result {
+    let mut statx = match descriptor_itself(dirfd, path, flags)? {
         Some(file) => file.statx(),
-        None => with_caller(|caller| vfs().lookup(caller, dirfd, &path, flags))?.statx(),
+        None => with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))?.statx(),
     };
     let names = process::user_ns();
     statx.stx_uid = names.shown_uid(statx.stx_uid);
@@ -566,14 +575,20 @@ fn is_device(file: &OpenFile) -> bool {
 }
 
 pub fn mkdirat(dirfd: i32, path: u64, mode: u32) -> Result {
-    let path = read_path(path)?;
-    with_caller(|caller| vfs().mkdirat(caller, dirfd, &path, mode))?;
+    make_directory(dirfd, &read_path(path)?, mode)
+}
+
+pub(crate) fn make_directory(dirfd: i32, path: &[u8], mode: u32) -> Result {
+    with_caller(|caller| vfs().mkdirat(caller, dirfd, path, mode))?;
     Ok(0)
 }
 
 pub fn unlinkat(dirfd: i32, path: u64, flags: u32) -> Result {
-    let path = read_path(path)?;
-    with_caller(|caller| vfs().unlinkat(caller, dirfd, &path, AtFlags(flags)))?;
+    unlink(dirfd, &read_path(path)?, flags)
+}
+
+pub(crate) fn unlink(dirfd: i32, path: &[u8], flags: u32) -> Result {
+    with_caller(|caller| vfs().unlinkat(caller, dirfd, path, AtFlags(flags)))?;
     Ok(0)
 }
 
@@ -581,20 +596,27 @@ pub fn umask(mask: u32) -> Result {
     Ok(current().thread().fs().set_umask(mask).into())
 }
 
-/// `pipe2`: a pipe whose read end goes in `fds[0]` and write end in
-/// `fds[1]`. `O_DIRECT` (packet mode) is accepted and behaves as a byte
-/// stream.
-pub fn pipe2(personality: Personality, fds: u64, raw_flags: u32) -> Result {
-    let flags = OpenFlags::decode(personality, raw_flags);
+/// The two ends of a new pipe, open without descriptors.
+pub(crate) fn open_pipe(flags: OpenFlags) -> Result<(Arc<OpenFile>, Arc<OpenFile>)> {
     let allowed = OpenFlags::O_CLOEXEC | OpenFlags::O_NONBLOCK | OpenFlags::O_DIRECT;
     if flags.0 & !allowed.0 != 0 {
         return Err(Errno::EINVAL);
     }
     let status = OpenFlags(flags.0 & OpenFlags::O_NONBLOCK.0);
-    let cloexec = flags.contains(OpenFlags::O_CLOEXEC);
     let (reader, writer) = crate::pipe::new();
-    let reader = OpenFile::anonymous(reader, status | OpenFlags::O_RDONLY)?;
-    let writer = OpenFile::anonymous(writer, status | OpenFlags::O_WRONLY)?;
+    Ok((
+        OpenFile::anonymous(reader, status | OpenFlags::O_RDONLY)?,
+        OpenFile::anonymous(writer, status | OpenFlags::O_WRONLY)?,
+    ))
+}
+
+/// `pipe2`: a pipe whose read end goes in `fds[0]` and write end in
+/// `fds[1]`. `O_DIRECT` (packet mode) is accepted and behaves as a byte
+/// stream.
+pub fn pipe2(personality: Personality, fds: u64, raw_flags: u32) -> Result {
+    let flags = OpenFlags::decode(personality, raw_flags);
+    let (reader, writer) = open_pipe(flags)?;
+    let cloexec = flags.contains(OpenFlags::O_CLOEXEC);
     let files = current().thread().files();
     let read_fd = files.insert(reader, cloexec)?;
     let write_fd = match files.insert(writer, cloexec) {

@@ -2,15 +2,15 @@
 //! into a canonical `Sysno` and arguments; each call has one handler, on
 //! canonical types, in the module for its area.
 
-mod advice;
+pub(crate) mod advice;
 mod aio;
-mod attr;
+pub(crate) mod attr;
 mod barrier;
 mod cred;
 pub(crate) mod direct;
-mod event;
+pub(crate) mod event;
 mod filter;
-mod fs;
+pub(crate) mod fs;
 mod futex;
 mod handle;
 pub(crate) mod inet;
@@ -26,17 +26,17 @@ mod namespace;
 pub(crate) mod net;
 mod numa;
 mod pidfd;
-mod poll;
-mod process;
+pub(crate) mod poll;
+pub(crate) mod process;
 mod remote;
 pub(crate) mod rw;
 mod sched;
 mod seccomp;
 mod signal;
-mod splice;
+pub(crate) mod splice;
 mod syslog;
 mod system;
-mod time;
+pub(crate) mod time;
 mod timers;
 
 use core::sync::atomic::{AtomicU64, Ordering};

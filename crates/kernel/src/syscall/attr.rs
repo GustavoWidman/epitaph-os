@@ -49,20 +49,39 @@ fn lookup(caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Pa
 }
 
 pub fn renameat2(old_dirfd: i32, old: u64, new_dirfd: i32, new: u64, flags: u32) -> Result {
-    let (old, new) = (read_path(old)?, read_path(new)?);
-    with_caller(|caller| vfs().renameat2(caller, old_dirfd, &old, new_dirfd, &new, flags))?;
+    rename(
+        (old_dirfd, &read_path(old)?),
+        (new_dirfd, &read_path(new)?),
+        flags,
+    )
+}
+
+/// [`renameat2`] with the names out of user memory, as the next ones are of
+/// the calls before them.
+pub(crate) fn rename(old: (i32, &[u8]), new: (i32, &[u8]), flags: u32) -> Result {
+    with_caller(|caller| vfs().renameat2(caller, old.0, old.1, new.0, new.1, flags))?;
     Ok(0)
 }
 
 pub fn linkat(old_dirfd: i32, old: u64, new_dirfd: i32, new: u64, flags: u32) -> Result {
-    let (old, new) = (read_path(old)?, read_path(new)?);
-    with_caller(|caller| vfs().linkat(caller, old_dirfd, &old, new_dirfd, &new, AtFlags(flags)))?;
+    link(
+        (old_dirfd, &read_path(old)?),
+        (new_dirfd, &read_path(new)?),
+        flags,
+    )
+}
+
+pub(crate) fn link(old: (i32, &[u8]), new: (i32, &[u8]), flags: u32) -> Result {
+    with_caller(|caller| vfs().linkat(caller, old.0, old.1, new.0, new.1, AtFlags(flags)))?;
     Ok(0)
 }
 
 pub fn symlinkat(target: u64, dirfd: i32, path: u64) -> Result {
-    let (target, path) = (read_path(target)?, read_path(path)?);
-    with_caller(|caller| vfs().symlinkat(caller, &target, dirfd, &path))?;
+    symlink(&read_path(target)?, dirfd, &read_path(path)?)
+}
+
+pub(crate) fn symlink(target: &[u8], dirfd: i32, path: &[u8]) -> Result {
+    with_caller(|caller| vfs().symlinkat(caller, target, dirfd, path))?;
     Ok(0)
 }
 
@@ -189,11 +208,14 @@ pub fn truncate(path: u64, size: i64) -> Result {
 }
 
 pub fn ftruncate(fd: i32, size: i64) -> Result {
-    let file = file(fd)?;
+    truncate_file(&*file(fd)?, size)
+}
+
+pub(crate) fn truncate_file(file: &OpenFile, size: i64) -> Result {
     if let Some(location) = file.path() {
         check_new_size(location, size.max(0) as u64)?;
     }
-    super::rw::writing(&file, || file.truncate(size))?;
+    super::rw::writing(file, || file.truncate(size))?;
     if let Some(location) = file.path() {
         unmap_truncated(location);
     }
@@ -211,7 +233,11 @@ pub(super) fn unmap_truncated(location: &Path) {
 /// its metadata, durable. A file whose data lives in memory has nothing
 /// to write.
 pub fn fsync(fd: i32, datasync: bool) -> Result {
-    if let Some(location) = file(fd)?.path() {
+    sync_file(&*file(fd)?, datasync)
+}
+
+pub(crate) fn sync_file(file: &OpenFile, datasync: bool) -> Result {
+    if let Some(location) = file.path() {
         location.inode().fsync(datasync)?;
     }
     Ok(0)
@@ -233,11 +259,14 @@ const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
 /// data durable, which is all of it here; the other requests change
 /// nothing a caller can see.
 pub fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> Result {
+    sync_range(&*file(fd)?, offset, len, flags)
+}
+
+pub(crate) fn sync_range(file: &OpenFile, offset: i64, len: i64, flags: u32) -> Result {
     let all = SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER;
     if flags & !all != 0 || offset < 0 || len < 0 || offset.checked_add(len).is_none() {
         return Err(Errno::EINVAL);
     }
-    let file = file(fd)?;
     let location = file.path().ok_or(Errno::ESPIPE)?;
     match location.file_type() {
         FileType::Regular | FileType::Directory | FileType::BlockDevice => {}
@@ -253,11 +282,14 @@ pub fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> Result {
 /// `fallocate`: room for a range of a regular file, a hole punched in it,
 /// or a range zeroed, as the file's filesystem supports.
 pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
+    allocate(&*file(fd)?, mode, offset, len)
+}
+
+pub(crate) fn allocate(file: &OpenFile, mode: u32, offset: i64, len: i64) -> Result {
     let mode = FallocFlags(mode);
     if offset < 0 || len <= 0 {
         return Err(Errno::EINVAL);
     }
-    let file = file(fd)?;
     if !file.access().is_some_and(|access| access.writable()) {
         return Err(Errno::EBADF);
     }
@@ -274,7 +306,7 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
     if !mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE) {
         check_new_size(location, offset.saturating_add(len) as u64)?;
     }
-    super::rw::writing(&file, || {
+    super::rw::writing(file, || {
         location.inode().fallocate(mode, offset as u64, len as u64)
     })?;
     location.tell(WatchMask::IN_MODIFY);
@@ -362,7 +394,10 @@ const POSIX_FADV_NOREUSE: u32 = 5;
 /// `fadvise64`: advice about the use of a file's range, of which only that
 /// it will be needed soon changes anything. A pipe fails as on Linux.
 pub fn fadvise64(fd: i32, offset: i64, len: i64, advice: u32) -> Result {
-    let file = file(fd)?;
+    advise_file(&*file(fd)?, offset, len, advice)
+}
+
+pub(crate) fn advise_file(file: &OpenFile, offset: i64, len: i64, advice: u32) -> Result {
     let Some(location) = file.path() else {
         return Err(Errno::ESPIPE);
     };
@@ -486,13 +521,16 @@ impl XattrTarget {
                 } else {
                     AtFlags::AT_SYMLINK_NOFOLLOW
                 };
-                Ok(Some(with_caller(|caller| {
-                    lookup(caller, AT_FDCWD, &path, flags)
-                })?))
+                locate(&path, flags).map(Some)
             }
             XattrTarget::Fd(fd) => Ok(file(fd)?.path().cloned()),
         }
     }
+}
+
+/// The location of `path` for the calling thread.
+pub(crate) fn locate(path: &[u8], flags: AtFlags) -> Result<Path> {
+    with_caller(|caller| lookup(caller, AT_FDCWD, path, flags))
 }
 
 /// `XATTR_NAME_MAX` and `XATTR_LIST_MAX`.
@@ -501,7 +539,7 @@ const XATTR_SIZE_MAX: usize = 65536;
 
 /// The name of an attribute call: `ERANGE` past 255 bytes, and
 /// `EOPNOTSUPP` outside the namespaces Linux knows.
-fn xattr_name(name: u64) -> Result<Vec<u8>> {
+pub(crate) fn xattr_name(name: u64) -> Result<Vec<u8>> {
     let name = match uaccess::read_c_string(name, XATTR_NAME_MAX + 1) {
         Err(Errno::ENAMETOOLONG) => return Err(Errno::ERANGE),
         other => other?,
@@ -532,9 +570,19 @@ fn xattr_out(bytes: &[u8], buf: u64, size: u64) -> Result {
 pub fn getxattr(target: XattrTarget, name: u64, value: u64, size: u64) -> Result {
     let location = target.resolve()?;
     let name = xattr_name(name)?;
+    read_attribute(location.as_ref(), &name, value, size)
+}
+
+/// Copies attribute `name` of `location` to the `size` bytes at `value`.
+pub(crate) fn read_attribute(
+    location: Option<&Path>,
+    name: &[u8],
+    value: u64,
+    size: u64,
+) -> Result {
     let location = location.ok_or(Errno::ENODATA)?;
-    with_caller(|caller| may_use_xattr(caller, &location, &name, Access::READ))?;
-    let mut value_bytes = location.inode().getxattr(&name)?;
+    with_caller(|caller| may_use_xattr(caller, location, name, Access::READ))?;
+    let mut value_bytes = location.inode().getxattr(name)?;
     if name == FILE_CAPS_XATTR {
         value_bytes = FileCaps::for_member(value_bytes, &process::user_ns())?;
     }
@@ -625,18 +673,32 @@ fn may_change_xattr(location: &Path, name: &[u8], value: Option<&[u8]>) -> Resul
 pub fn setxattr(target: XattrTarget, name: u64, value: u64, size: u64, flags: u32) -> Result {
     let location = target.resolve()?.ok_or(Errno::EOPNOTSUPP)?;
     let name = xattr_name(name)?;
+    let value = xattr_value(value, size, flags)?;
+    write_attribute(&location, &name, &value, flags)
+}
+
+/// The value that `setxattr` is given, if `flags` are its own.
+pub(crate) fn xattr_value(value: u64, size: u64, flags: u32) -> Result<Vec<u8>> {
     if flags & !(vfs::XATTR_CREATE | vfs::XATTR_REPLACE) != 0 {
         return Err(Errno::EINVAL);
     }
     if size as usize > XATTR_SIZE_MAX {
         return Err(Errno::E2BIG);
     }
-    let mut value = uaccess::read_vec(value, size as usize)?;
-    may_change_xattr(&location, &name, Some(&value))?;
-    if name == FILE_CAPS_XATTR {
-        value = FileCaps::from_member(&value, &process::user_ns())?;
-    }
-    location.inode().setxattr(&name, &value, flags)?;
+    uaccess::read_vec(value, size as usize)
+}
+
+pub(crate) fn write_attribute(location: &Path, name: &[u8], value: &[u8], flags: u32) -> Result {
+    may_change_xattr(location, name, Some(value))?;
+    let for_member;
+    let value = match name == FILE_CAPS_XATTR {
+        true => {
+            for_member = FileCaps::from_member(value, &process::user_ns())?;
+            &for_member
+        }
+        false => value,
+    };
+    location.inode().setxattr(name, value, flags)?;
     location.tell(WatchMask::IN_ATTRIB);
     Ok(0)
 }

@@ -61,20 +61,24 @@ pub fn epoll_create1(flags: u32) -> Result {
 pub fn epoll_ctl(personality: Personality, epfd: i32, op: u32, fd: i32, event: u64) -> Result {
     let (me, epoll) = epoll(epfd)?;
     let file = current().thread().files().get(fd)?;
+    epoll.control(&me, fd, &file, read_control(personality, op, event)?)?;
+    Ok(0)
+}
+
+/// What an `epoll_ctl` with `op` and the event at `event` asks for.
+pub(crate) fn read_control(personality: Personality, op: u32, event: u64) -> Result<Control> {
     let read_event = || -> Result<EpollEvent> {
         let mut bytes = [0u8; 16];
         let size = EpollEvent::size(personality);
         uaccess::copy_from_user(event, &mut bytes[..size])?;
         Ok(EpollEvent::decode(personality, &bytes).expect("a whole event"))
     };
-    let control = match EpollCtl(op) {
+    Ok(match EpollCtl(op) {
         EpollCtl::EPOLL_CTL_ADD => Control::Add(read_event()?),
         EpollCtl::EPOLL_CTL_MOD => Control::Modify(read_event()?),
         EpollCtl::EPOLL_CTL_DEL => Control::Delete,
         _ => return Err(Errno::EINVAL),
-    };
-    epoll.control(&me, fd, &file, control)?;
-    Ok(0)
+    })
 }
 
 pub fn epoll_wait(
@@ -154,6 +158,21 @@ impl Batch {
     }
 }
 
+/// Copies the events that are ready, up to `max`, to `address`, and returns
+/// how many.
+pub(crate) fn collect(epoll: &Epoll, personality: Personality, address: u64, max: usize) -> Result {
+    let mut batch = Batch {
+        personality,
+        address,
+        buffer: [0; Batch::EVENTS * 16],
+        buffered: 0,
+        copied: 0,
+    };
+    let count = epoll.collect(max, |event| batch.push(event))?;
+    batch.flush()?;
+    Ok(count as u64)
+}
+
 fn wait(
     personality: Personality,
     epfd: i32,
@@ -165,21 +184,9 @@ fn wait(
         return Err(Errno::EINVAL);
     }
     let (_, epoll) = epoll(epfd)?;
-    let harvest = || {
-        let mut batch = Batch {
-            personality,
-            address,
-            buffer: [0; Batch::EVENTS * 16],
-            buffered: 0,
-            copied: 0,
-        };
-        let result = epoll
-            .collect(max as usize, |event| batch.push(event))
-            .and_then(|count| batch.flush().map(|()| count as u64));
-        match result {
-            Ok(0) => None,
-            other => Some(other),
-        }
+    let harvest = || match collect(&epoll, personality, address, max as usize) {
+        Ok(0) => None,
+        other => Some(other),
     };
     let ready = work::through(|| {
         epoll
