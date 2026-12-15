@@ -2,19 +2,19 @@
 //! `AF_NETLINK`: addresses, messages, control data and options between
 //! user memory and the sockets of `netdev`.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec};
 
 use abi::{socket::*, Cmsghdr, Errno, Iovec, Msghdr, Pod, SocketOption};
 use cred::Capability;
 use vfs::OpenFile;
 
 use super::{
-    event::install,
+    event::open,
     filter,
     inet::{
-        buffer_size, int, message_vectors, read_int, read_timeval, set_priority, timeval,
-        write_option, Sink, Source,
+        buffer_size, int, read_int, read_timeval, set_priority, timeval, write_option, Sink, Source,
     },
+    net::Name,
     Result,
 };
 use crate::{
@@ -27,8 +27,6 @@ use crate::{
     uaccess,
 };
 
-/// `sizeof(struct sockaddr_storage)`: the longest address taken.
-const SOCKADDR_STORAGE: u32 = 128;
 /// The longest message a call gathers from user memory.
 const MAX_MESSAGE: usize = 1 << 20;
 
@@ -51,28 +49,21 @@ pub fn is_link(domain: u32) -> bool {
     domain == AF_PACKET || domain == AF_NETLINK
 }
 
-pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
+/// A new socket, open without a descriptor.
+pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>> {
     if raw_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(Errno::EINVAL);
     }
     let kind = raw_type & SOCK_TYPE_MASK;
     let nonblocking = raw_type & SOCK_NONBLOCK != 0;
-    let cloexec = raw_type & SOCK_CLOEXEC != 0;
     if domain == AF_PACKET {
         // The protocol is an ethertype in network order.
         let socket = PacketSocket::new(kind, u16::from_be(protocol as u16))?;
-        install(socket.clone(), nonblocking, cloexec).inspect_err(|_| socket.close())
+        open(socket.clone(), nonblocking).inspect_err(|_| socket.close())
     } else {
         let socket = NetlinkSocket::new(kind, protocol)?;
-        install(socket.clone(), nonblocking, cloexec).inspect_err(|_| socket.close())
+        open(socket.clone(), nonblocking).inspect_err(|_| socket.close())
     }
-}
-
-fn read_address(address: u64, length: u32) -> Result<Vec<u8>> {
-    if length > SOCKADDR_STORAGE {
-        return Err(Errno::EINVAL);
-    }
-    uaccess::read_vec(address, length as usize)
 }
 
 /// Writes `name` to `address`, cut to the length at `length`, and its whole
@@ -87,13 +78,13 @@ fn write_address(address: u64, length: u64, name: &[u8]) -> Result<()> {
     uaccess::write(length, &(name.len() as u32))
 }
 
-pub fn bind(socket: &Socket, address: u64, length: u32) -> Result {
-    socket.bind(&read_address(address, length)?)?;
+pub fn bind(socket: &Socket, name: &Name) -> Result {
+    socket.bind(name)?;
     Ok(0)
 }
 
-pub fn connect(socket: &Socket, address: u64, length: u32) -> Result {
-    socket.connect(&read_address(address, length)?)?;
+pub fn connect(socket: &Socket, name: &Name) -> Result {
+    socket.connect(name)?;
     Ok(0)
 }
 
@@ -204,11 +195,8 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
     Ok(0)
 }
 
-fn send(socket: &Socket, source: &Source, to: u64, to_length: u32, flags: u32) -> Result {
-    let to = match to {
-        0 => None,
-        to => Some(read_address(to, to_length)?),
-    };
+/// Sends the bytes of `source`, to `to` when given.
+pub fn send(socket: &Socket, source: &Source, to: Option<&Name>, flags: u32) -> Result {
     let length = source.len();
     let mut read = || {
         if length > MAX_MESSAGE {
@@ -216,31 +204,14 @@ fn send(socket: &Socket, source: &Source, to: u64, to_length: u32, flags: u32) -
         }
         source.gather(0, length)
     };
-    socket.send(length, &mut read, to.as_deref(), flags)?;
+    socket.send(length, &mut read, to.map(|name| &name[..]), flags)?;
     Ok(length as u64)
-}
-
-pub fn sendto(
-    socket: &Socket,
-    buf: u64,
-    length: u64,
-    flags: u32,
-    address: u64,
-    address_length: u32,
-) -> Result {
-    let source = Source::Buffer(buf, length as usize);
-    send(socket, &source, address, address_length, flags)
-}
-
-pub fn send_message(socket: &Socket, header: &Msghdr, flags: u32) -> Result {
-    let source = Source::Vectors(message_vectors(header)?);
-    send(socket, &source, header.msg_name, header.msg_namelen, flags)
 }
 
 fn receive(
     file: &OpenFile,
     socket: &Socket,
-    vectors: Vec<Iovec>,
+    vectors: &[Iovec],
     flags: u32,
 ) -> Result<(Received, u64)> {
     let mut sink = Sink::new(vectors, false);
@@ -269,20 +240,21 @@ pub fn recvfrom(
         iov_base: buf,
         iov_len: length,
     };
-    let (got, length) = receive(file, socket, vec![vector], flags)?;
+    let (got, length) = receive(file, socket, &[vector], flags)?;
     write_address(address, address_length, &got.from)?;
     Ok(length)
 }
 
-/// Receives one message into the vectors, name and control buffer `header`
-/// names, and updates `header` for the caller to write back.
+/// Receives one message into `vectors` and the name and control buffer
+/// `header` names, and updates `header` for the caller to write back.
 pub fn receive_message(
     file: &OpenFile,
     socket: &Socket,
+    vectors: &[Iovec],
     header: &mut Msghdr,
     flags: u32,
 ) -> Result {
-    let (got, length) = receive(file, socket, message_vectors(header)?, flags)?;
+    let (got, length) = receive(file, socket, vectors, flags)?;
     header.msg_flags = 0;
     if got.length > got.copied {
         header.msg_flags |= MSG_TRUNC;

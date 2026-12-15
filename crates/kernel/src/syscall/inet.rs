@@ -14,7 +14,7 @@ use landlock::Net as Ports;
 use net::{tcp::Info, Bytes};
 use vfs::OpenFile;
 
-use super::{event::install, filter, rw::iovecs, Result};
+use super::{event::open, filter, net::Name, Result};
 use crate::{
     inet::{
         self,
@@ -25,7 +25,7 @@ use crate::{
         Common, Family, Socket,
     },
     namespace::Net,
-    process::{capable, cred, current},
+    process::{capable, cred},
     uaccess,
 };
 
@@ -34,7 +34,6 @@ const SOCKADDR_IN6: usize = 28;
 /// The shortest `sockaddr_in6` Linux takes, RFC 2133's without a scope.
 const SOCKADDR_IN6_SHORT: usize = 24;
 /// `sizeof(struct sockaddr_storage)`.
-const SOCKADDR_STORAGE: u32 = 128;
 /// The most bytes a call gathers from user memory at a time.
 const CHUNK: usize = 1 << 20;
 /// Ports below this one take root, as Linux's
@@ -127,7 +126,8 @@ pub fn is_inet(domain: u32) -> bool {
     domain == AF_INET || domain == AF_INET6
 }
 
-pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
+/// A new socket, open without a descriptor.
+pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>> {
     if raw_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -169,11 +169,7 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
         }
         _ => return Err(Errno::ESOCKTNOSUPPORT),
     };
-    install(
-        ops,
-        raw_type & SOCK_NONBLOCK != 0,
-        raw_type & SOCK_CLOEXEC != 0,
-    )
+    open(ops, raw_type & SOCK_NONBLOCK != 0)
 }
 
 /// What an address argument names.
@@ -183,7 +179,7 @@ enum Target {
     Unspecified,
 }
 
-/// A socket address from user memory, of whatever family.
+/// A socket address a call was given, of whatever family.
 struct Argument {
     bytes: [u8; SOCKADDR_IN6],
     /// The length the caller gave, which may be more than `bytes` has.
@@ -191,17 +187,14 @@ struct Argument {
 }
 
 impl Argument {
-    fn read(address: u64, length: u32) -> Result<Argument> {
-        if length > SOCKADDR_STORAGE {
-            return Err(Errno::EINVAL);
-        }
-        let length = length as usize;
+    fn of(name: &Name) -> Result<Argument> {
+        let length = name.len();
         if length < 2 {
             return Err(Errno::EINVAL);
         }
         let mut bytes = [0u8; SOCKADDR_IN6];
         let take = length.min(SOCKADDR_IN6);
-        uaccess::copy_from_user(address, &mut bytes[..take])?;
+        bytes[..take].copy_from_slice(&name[..take]);
         Ok(Argument { bytes, length })
     }
 
@@ -377,8 +370,8 @@ fn confine<T>(socket: &Socket, right: Ports, argument: &Argument, taken: Result<
     }
 }
 
-pub fn bind(socket: Socket, address: u64, length: u32) -> Result {
-    let argument = Argument::read(address, length)?;
+pub fn bind(socket: Socket, name: &Name) -> Result {
+    let argument = Argument::of(name)?;
     let address = argument.to_bind(socket.family());
     let right = Ports::LANDLOCK_ACCESS_NET_BIND_TCP;
     let address = confine(&socket, right, &argument, address)?;
@@ -437,9 +430,9 @@ fn bound_device(socket: &Socket) -> Vec<u8> {
     }
 }
 
-pub fn connect(file: &OpenFile, socket: Socket, address: u64, length: u32) -> Result {
+pub fn connect(file: &OpenFile, socket: Socket, name: &Name) -> Result {
     let datagram = !matches!(socket, Socket::Tcp(_));
-    let argument = Argument::read(address, length)?;
+    let argument = Argument::of(name)?;
     let target = argument.target(socket.family(), datagram);
     let right = Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP;
     let address = match confine(&socket, right, &argument, target)? {
@@ -456,10 +449,15 @@ pub fn connect(file: &OpenFile, socket: Socket, address: u64, length: u32) -> Re
     Ok(0)
 }
 
-pub fn accept4(file: &OpenFile, socket: Socket, address: u64, length: u64, flags: u32) -> Result {
-    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
-        return Err(Errno::EINVAL);
-    }
+/// Takes the next connection, writes its peer's address to `address`, and
+/// returns it open without a descriptor.
+pub fn accept(
+    file: &OpenFile,
+    socket: &Socket,
+    address: u64,
+    length: u64,
+    nonblocking: bool,
+) -> Result<Arc<OpenFile>> {
     let Socket::Tcp(socket) = socket else {
         return Err(Errno::EOPNOTSUPP);
     };
@@ -474,12 +472,9 @@ pub fn accept4(file: &OpenFile, socket: Socket, address: u64, length: u64, flags
         Err(_) => SocketAddr::new(socket.family.any(), 0),
     };
     let family = socket.family;
-    let fd = install(child, flags & SOCK_NONBLOCK != 0, flags & SOCK_CLOEXEC != 0)?;
-    if let Err(err) = write_address(family, address, length, peer) {
-        let _ = current().thread().files().close(fd as i32);
-        return Err(err);
-    }
-    Ok(fd)
+    let child = open(child, nonblocking)?;
+    write_address(family, address, length, peer)?;
+    Ok(child)
 }
 
 pub fn getsockname(socket: Socket, address: u64, length: u64) -> Result {
@@ -1023,12 +1018,13 @@ fn flags(raw: u32) -> Result<Flags> {
 
 /// Where a message's bytes come from: one buffer, or the vectors of a
 /// `sendmsg`.
-pub(super) enum Source {
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
     Buffer(u64, usize),
-    Vectors(Vec<Iovec>),
+    Vectors(&'a [Iovec]),
 }
 
-impl Source {
+impl Source<'_> {
     pub(super) fn len(&self) -> usize {
         match self {
             Source::Buffer(_, length) => *length,
@@ -1043,7 +1039,7 @@ impl Source {
             Source::Vectors(vectors) => {
                 let mut data = Vec::with_capacity(length);
                 let mut skip = offset;
-                for vector in vectors {
+                for vector in *vectors {
                     if data.len() == length {
                         break;
                     }
@@ -1063,20 +1059,20 @@ impl Source {
 }
 
 /// Sends what `source` holds, to `to` when given.
-fn send(
+pub fn send(
     file: &OpenFile,
     socket: &Socket,
     source: &Source,
-    to: u64,
-    to_length: u32,
-    flags: Flags,
+    to: Option<&Name>,
+    raw_flags: u32,
 ) -> Result {
+    let flags = flags(raw_flags)?;
     let nonblocking = file.nonblocking();
     let total = source.len();
     let to = match to {
-        0 => None,
-        _ if matches!(socket, Socket::Tcp(_)) => None,
-        to => match Argument::read(to, to_length)?.target(socket.family(), true)? {
+        None => None,
+        Some(_) if matches!(socket, Socket::Tcp(_)) => None,
+        Some(to) => match Argument::of(to)?.target(socket.family(), true)? {
             Target::Address(address) => Some(peer(socket, address)?),
             Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
         },
@@ -1124,39 +1120,6 @@ fn send(
     Ok(result? as u64)
 }
 
-pub fn sendto(
-    file: &OpenFile,
-    socket: Socket,
-    buf: u64,
-    length: u64,
-    raw_flags: u32,
-    address: u64,
-    address_length: u32,
-) -> Result {
-    let source = Source::Buffer(buf, length as usize);
-    send(
-        file,
-        &socket,
-        &source,
-        address,
-        address_length,
-        flags(raw_flags)?,
-    )
-}
-
-/// A message's vectors. A length that is negative as an `ssize_t` is
-/// `EINVAL`, as on Linux; their sum saturates where it is taken.
-pub(super) fn message_vectors(header: &Msghdr) -> Result<Vec<Iovec>> {
-    let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
-    if vectors
-        .iter()
-        .any(|vector| vector.iov_len > isize::MAX as u64)
-    {
-        return Err(Errno::EINVAL);
-    }
-    Ok(vectors)
-}
-
 /// The bytes `vectors` hold together.
 fn total(vectors: &[Iovec]) -> usize {
     vectors.iter().fold(0usize, |sum, vector| {
@@ -1164,30 +1127,18 @@ fn total(vectors: &[Iovec]) -> usize {
     })
 }
 
-pub fn send_message(file: &OpenFile, socket: &Socket, header: &Msghdr, raw_flags: u32) -> Result {
-    let source = Source::Vectors(message_vectors(header)?);
-    send(
-        file,
-        socket,
-        &source,
-        header.msg_name,
-        header.msg_namelen,
-        flags(raw_flags)?,
-    )
-}
-
 /// Where a received message's bytes go: one buffer or a message's
 /// vectors, each filled up to the first byte that cannot be written.
-pub(super) struct Sink {
-    vectors: Vec<Iovec>,
+pub(super) struct Sink<'a> {
+    vectors: &'a [Iovec],
     index: usize,
     offset: usize,
     /// `MSG_TRUNC` on a stream: the bytes are taken and dropped.
     discard: bool,
 }
 
-impl Sink {
-    pub(super) fn new(vectors: Vec<Iovec>, discard: bool) -> Sink {
+impl Sink<'_> {
+    pub(super) fn new(vectors: &[Iovec], discard: bool) -> Sink<'_> {
         Sink {
             vectors,
             index: 0,
@@ -1197,7 +1148,7 @@ impl Sink {
     }
 
     pub(super) fn room(&self) -> usize {
-        total(&self.vectors)
+        total(self.vectors)
     }
 
     pub(super) fn put(&mut self, mut bytes: &[u8]) -> core::result::Result<usize, Errno> {
@@ -1273,7 +1224,7 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
 
 pub fn recvfrom(
     file: &OpenFile,
-    socket: Socket,
+    socket: &Socket,
     buf: u64,
     length: u64,
     raw_flags: u32,
@@ -1282,12 +1233,12 @@ pub fn recvfrom(
 ) -> Result {
     let flags = flags(raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
-    let vector = Iovec {
+    let vectors = &[Iovec {
         iov_base: buf,
         iov_len: length,
-    };
-    let mut sink = Sink::new(vec![vector], stream && flags.trunc);
-    let got = receive(file, &socket, &mut sink, flags)?;
+    }];
+    let mut sink = Sink::new(vectors, stream && flags.trunc);
+    let got = receive(file, socket, &mut sink, flags)?;
     if !stream {
         if let Some(from) = got.from {
             write_address(socket.family(), address, address_length, from)?;
@@ -1296,17 +1247,17 @@ pub fn recvfrom(
     Ok(if flags.trunc { got.length } else { got.copied } as u64)
 }
 
-/// Receives one message into the vectors and name `header` names, and
+/// Receives one message into `vectors` and the name `header` names, and
 /// updates `header` for the caller to write back.
 pub fn receive_message(
     file: &OpenFile,
     socket: &Socket,
+    vectors: &[Iovec],
     header: &mut Msghdr,
     raw_flags: u32,
 ) -> Result {
     let flags = flags(raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
-    let vectors = message_vectors(header)?;
     let mut sink = Sink::new(vectors, stream && flags.trunc);
     let got = receive(file, socket, &mut sink, flags)?;
     let mut out_flags = 0;

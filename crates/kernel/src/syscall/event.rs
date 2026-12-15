@@ -29,14 +29,19 @@ use crate::{
     uaccess,
 };
 
-/// Opens `ops` read-write with the status flags in `flags` and installs
-/// it at the lowest free descriptor.
-pub(super) fn install(ops: Arc<dyn FileOps>, nonblocking: bool, cloexec: bool) -> Result {
+/// Opens `ops` read-write, without giving it a descriptor.
+pub(super) fn open(ops: Arc<dyn FileOps>, nonblocking: bool) -> Result<Arc<OpenFile>> {
     let mut flags = OpenFlags::O_RDWR;
     if nonblocking {
         flags |= OpenFlags::O_NONBLOCK;
     }
-    let file = OpenFile::anonymous(ops, flags)?;
+    OpenFile::anonymous(ops, flags)
+}
+
+/// Opens `ops` as [`open`] does and installs it at the lowest free
+/// descriptor.
+pub(super) fn install(ops: Arc<dyn FileOps>, nonblocking: bool, cloexec: bool) -> Result {
+    let file = open(ops, nonblocking)?;
     Ok(current().thread().files().insert(file, cloexec)? as u64)
 }
 
