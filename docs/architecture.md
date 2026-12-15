@@ -37,7 +37,7 @@ Both architectures use 4 KiB pages, four translation levels, and 48-bit virtual 
 
 On `x86_64`, PML4 slots 256 to 511 belong to the kernel. The kernel allocates their next-level tables at boot and copies the 256 entries into every new address space, so later kernel mappings appear everywhere without a sync step. On `aarch64`, `TTBR1_EL1` holds the kernel tables and `TTBR0_EL1` holds the current process tables.
 
-The loader builds the first tables. It maps the kernel image at its link address, maps the direct map, and keeps an identity map of low memory for the jump into the kernel. The kernel removes the identity map before it starts the first process.
+The loader reads the kernel's file only as far as its segments go: the debug information behind them would not fit a small machine. It builds the first tables. It maps the kernel image at its link address, maps the direct map, and keeps an identity map of low memory for the jump into the kernel. The kernel removes the identity map before it starts the first process.
 
 ## User address spaces
 
