@@ -152,10 +152,10 @@ fn one_of_many_ends_an_account() {
 fn tallies_add_up_over_groups_and_cpus() {
     let top = account("top", None);
     let low = account("low", Some(&top));
-    low.add(0, Kind::Private);
-    low.add(1, Kind::File);
-    low.add(1, Kind::Shared);
-    top.add(2, Kind::File);
+    low.add(0, Kind::Private, 1);
+    low.add(1, Kind::File, 1);
+    low.add(1, Kind::Shared, 1);
+    top.add(2, Kind::File, 1);
     low.faulted(3);
     low.read(3);
     low.reclaimed(0, 9);
@@ -185,6 +185,10 @@ fn a_stock_holds_pages_of_one_account() {
     assert!(!stock.take(2), "the pages of another");
     assert!(stock.take(1));
     assert_eq!(stock.get(), (1, BATCH - 1));
+    assert!(!stock.take_all(1, BATCH), "one more than there are");
+    assert!(stock.take_all(1, BATCH - 1), "all there are");
+    assert!(!stock.take(1));
+    assert_eq!(stock.put(1, BATCH - 1), None);
     assert_eq!(stock.put(2, 3), Some((1, BATCH - 1)), "all that 1 had");
     assert_eq!(stock.put(2, 2 * BATCH - 3), None);
     assert_eq!(stock.put(2, 1), Some((2, BATCH + 1)), "more than fits");

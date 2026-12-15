@@ -324,7 +324,7 @@ pub(crate) fn charge_to(thread: &Thread, frame: PhysAddr, kind: Kind) {
             Ok(Charged::Nobody) | Err(_) => return,
         }
     }
-    held(number).add(cpu.id, kind);
+    held(number).add(cpu.id, kind, 1);
     frame::page_info(frame).set_note(note(number, kind));
 }
 

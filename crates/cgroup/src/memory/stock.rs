@@ -35,7 +35,13 @@ impl Stock {
 
     /// Takes a page of `account`; `false` if there is none.
     pub fn take(&self, account: u32) -> bool {
-        self.change(|(held, pages)| match pages.checked_sub(1) {
+        self.take_all(account, 1)
+    }
+
+    /// Takes `count` pages of `account`; `false`, and none, if there are not
+    /// as many.
+    pub fn take_all(&self, account: u32, count: u32) -> bool {
+        self.change(|(held, pages)| match pages.checked_sub(count) {
             Some(left) if held == account => Some((held, left)),
             _ => None,
         })
