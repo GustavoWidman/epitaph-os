@@ -31,6 +31,7 @@ use crate::{
     irq::{self, Handler},
     kprintln,
     mm::{frame, PhysAddr},
+    mmio,
     pci::Function,
     percpu, sched,
     sync::{IrqSpinLock, Mutex},
@@ -156,7 +157,7 @@ fn setup(function: Function) -> Result<(), &'static str> {
     function.enable();
     let registers = function.map_bar(0, 0, DOORBELLS)?;
     // SAFETY: the capability register lies in the mapped registers.
-    let capabilities = Capabilities(unsafe { ((registers + CAP) as *const u64).read_volatile() });
+    let capabilities = Capabilities(unsafe { mmio::read::<u64>(registers + CAP) });
     if !capabilities.usable() {
         return Err("no NVM command set with 4 KiB pages");
     }
@@ -354,12 +355,12 @@ fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 impl Controller {
     fn read(&self, register: usize) -> u32 {
         // SAFETY: every register named here lies in the mapped registers.
-        unsafe { ((self.registers + register) as *const u32).read_volatile() }
+        unsafe { mmio::read::<u32>(self.registers + register) }
     }
 
     fn write(&self, register: usize, value: u32) {
         // SAFETY: as above.
-        unsafe { ((self.registers + register) as *mut u32).write_volatile(value) }
+        unsafe { mmio::write::<u32>(self.registers + register, value) }
     }
 
     /// Tells the controller the new tail of submission queue `queue`.
@@ -376,7 +377,7 @@ impl Controller {
         CurrentArch::io_barrier();
         let address = self.doorbells + doorbell * self.capabilities.doorbell_stride();
         // SAFETY: `setup` mapped the doorbells of every queue there is.
-        unsafe { (address as *mut u32).write_volatile(u32::from(value)) };
+        unsafe { mmio::write::<u32>(address, u32::from(value)) };
     }
 
     fn ready_timeout(&self) -> Duration {

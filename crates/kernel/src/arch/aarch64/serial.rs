@@ -3,6 +3,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::{
     arch::contract::serial::{self, Input},
     mm::{paging::map_mmio, PhysAddr},
+    mmio,
 };
 
 /// PL011 on QEMU `virt`.
@@ -42,15 +43,15 @@ impl SerialPort {
     pub(super) fn enable_receive_interrupt(&self) {
         let base = self.base.load(Ordering::Acquire);
         unsafe {
-            ((base + UART_ICR) as *mut u32).write_volatile(0x7ff);
-            ((base + UART_IMSC) as *mut u32).write_volatile(IMSC_RX);
+            mmio::write::<u32>(base + UART_ICR, 0x7ff);
+            mmio::write::<u32>(base + UART_IMSC, IMSC_RX);
         }
     }
 
-    fn register(&self, offset: usize) -> Option<*mut u32> {
+    fn register(&self, offset: usize) -> Option<usize> {
         match self.base.load(Ordering::Acquire) {
             0 => None,
-            base => Some((base + offset) as *mut u32),
+            base => Some(base + offset),
         }
     }
 }
@@ -68,10 +69,10 @@ impl serial::Serial for SerialPort {
             return;
         };
         unsafe {
-            while flags.read_volatile() & FR_TX_FULL != 0 {
+            while mmio::read::<u32>(flags) & FR_TX_FULL != 0 {
                 core::hint::spin_loop();
             }
-            data.write_volatile(u32::from(byte));
+            mmio::write(data, u32::from(byte));
         }
     }
 
@@ -80,10 +81,10 @@ impl serial::Serial for SerialPort {
         let data = self.register(UART_DR)?;
         // SAFETY: both registers lie in the UART's mapping.
         let received = unsafe {
-            if flags.read_volatile() & FR_RX_EMPTY != 0 {
+            if mmio::read::<u32>(flags) & FR_RX_EMPTY != 0 {
                 return None;
             }
-            data.read_volatile()
+            mmio::read::<u32>(data)
         };
         Some(match received & DR_BREAK {
             0 => Input::Byte(received as u8),

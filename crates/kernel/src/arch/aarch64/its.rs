@@ -22,6 +22,7 @@ use spin::Once;
 use crate::{
     irq::{Msi, SLOTS},
     mm::{frame, paging::map_mmio, PhysAddr},
+    mmio,
     percpu::MAX_CPUS,
     sync::IrqSpinLock,
 };
@@ -306,17 +307,17 @@ impl Its {
 }
 
 fn read32(address: usize) -> u32 {
-    unsafe { (address as *const u32).read_volatile() }
+    unsafe { mmio::read::<u32>(address) }
 }
 
 fn write32(address: usize, value: u32) {
-    unsafe { (address as *mut u32).write_volatile(value) };
+    unsafe { mmio::write::<u32>(address, value) };
 }
 
 fn read64(address: usize) -> u64 {
-    unsafe { (address as *const u64).read_volatile() }
+    unsafe { mmio::read::<u64>(address) }
 }
 
 fn write64(address: usize, value: u64) {
-    unsafe { (address as *mut u64).write_volatile(value) };
+    unsafe { mmio::write::<u64>(address, value) };
 }

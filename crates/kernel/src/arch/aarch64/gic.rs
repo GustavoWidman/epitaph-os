@@ -15,6 +15,7 @@ use super::{its, timer};
 use crate::{
     acpi::{Madt, MPIDR_AFFINITY},
     mm::{paging::map_mmio, PhysAddr},
+    mmio,
     sync::IrqSpinLock,
 };
 
@@ -112,7 +113,7 @@ pub(super) fn init_cpu() {
         write8(gicr + GICR_IPRIORITYR + intid as usize, PRIORITY);
     }
     write32(gicr + GICR_ISENABLER0, bits);
-    let typer = unsafe { ((gicr + GICR_TYPER) as *const u64).read_volatile() };
+    let typer = unsafe { mmio::read::<u64>(gicr + GICR_TYPER) };
     its::init_cpu(gicr, phys, typer);
 
     enable_cpu_interface();
@@ -130,7 +131,7 @@ pub(super) fn enable_uart_interrupt() {
     let config = gicd + GICD_ICFGR + (UART_INTID / 16) as usize * 4;
     write32(config, read32(config) & !(0b11 << ((UART_INTID % 16) * 2)));
     let router = gicd + GICD_IROUTER + UART_INTID as usize * 8;
-    unsafe { (router as *mut u64).write_volatile(affinity()) };
+    unsafe { mmio::write::<u64>(router, affinity()) };
     write32(gicd + GICD_ISENABLER + word, bit);
 }
 
@@ -143,7 +144,7 @@ fn find_redistributor() -> (usize, u64) {
         let mut offset = 0;
         while offset < length {
             let frame = base + offset;
-            let typer = unsafe { ((frame + GICR_TYPER) as *const u64).read_volatile() };
+            let typer = unsafe { mmio::read::<u64>(frame + GICR_TYPER) };
             if typer >> 32 == wanted {
                 return (frame, phys + offset as u64);
             }
@@ -212,15 +213,15 @@ fn wait_while_set(register: usize, bits: u32) {
 }
 
 fn read32(address: usize) -> u32 {
-    unsafe { (address as *const u32).read_volatile() }
+    unsafe { mmio::read::<u32>(address) }
 }
 
 fn write32(address: usize, value: u32) {
-    unsafe { (address as *mut u32).write_volatile(value) };
+    unsafe { mmio::write::<u32>(address, value) };
 }
 
 fn write8(address: usize, value: u8) {
-    unsafe { (address as *mut u8).write_volatile(value) };
+    unsafe { mmio::write::<u8>(address, value) };
 }
 
 #[unsafe(no_mangle)]

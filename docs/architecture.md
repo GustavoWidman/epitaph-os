@@ -288,6 +288,8 @@ Packet sockets, `AF_PACKET`, let a program with `CAP_NET_RAW` read and send fram
 
 Both architectures discover hardware through ACPI, which OVMF and AAVMF provide. The loader passes the RSDP address. The MADT lists the CPUs: enabled or online-capable local APIC and x2APIC entries on `x86_64`, GIC CPU interface entries with their MPIDR on `aarch64`. `x86_64` uses the local APIC timer, the I/O APIC, and a 16550 UART. `aarch64` uses GICv3, the generic timer, and a PL011 UART. The MCFG lists the PCI ECAM windows, and on `aarch64` the MADT also names the GIC ITS that translates message-signalled interrupts.
 
+Device registers are read and written through `mmio.rs`, one plain load or store of a general-purpose register for each access. A hypervisor learns what an access to an emulated device was from the fault it takes, and on `aarch64` the fault describes no other instruction; a volatile access lets the compiler pick one with writeback.
+
 ## Tests
 
 `cargo xtask test` boots QEMU for both architectures and reads one result per test from the serial console, in the record protocol of [testing.md](testing.md). Kernel tests run in one boot of the `ktest` kernel. Userspace tests run under the nixpkgs Linux kernel first and then under Epitaph, so a test proves what Linux does before Epitaph has to match it. The nix image runs unmodified glibc builds of bash, coreutils, Python and OpenSSH from nixpkgs the same way, from a `/nix/store` in its initramfs. Tests check behavior that a user can see: the kernel boots, a program runs, a shell pipeline prints the right line. Pure crates, such as `abi`, also have host unit tests through `cargo test`.

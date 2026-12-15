@@ -16,7 +16,7 @@ use crate::{
     acpi::{IoApic, Madt},
     irq::Msi,
     mm::{paging::map_mmio, PhysAddr},
-    percpu,
+    mmio, percpu,
 };
 
 const PIC_VECTORS: RangeInclusive<u8> = 0x20..=0x2f;
@@ -163,29 +163,29 @@ fn route_console(madt: &Madt, io_apics: &[MappedIoApic]) {
 
 fn io_apic_read(mmio: usize, register: u32) -> u32 {
     unsafe {
-        ((mmio + IOREGSEL) as *mut u32).write_volatile(register);
-        ((mmio + IOWIN) as *const u32).read_volatile()
+        mmio::write::<u32>(mmio + IOREGSEL, register);
+        mmio::read::<u32>(mmio + IOWIN)
     }
 }
 
 fn io_apic_write(mmio: usize, register: u32, value: u32) {
     unsafe {
-        ((mmio + IOREGSEL) as *mut u32).write_volatile(register);
-        ((mmio + IOWIN) as *mut u32).write_volatile(value);
+        mmio::write::<u32>(mmio + IOREGSEL, register);
+        mmio::write::<u32>(mmio + IOWIN, value);
     }
 }
 
 fn read(register: u32) -> u32 {
     match XAPIC_BASE.load(Ordering::Relaxed) {
         0 => read_msr(X2APIC_MSR_BASE + (register >> 4)) as u32,
-        base => unsafe { ((base + register as usize) as *const u32).read_volatile() },
+        base => unsafe { mmio::read::<u32>(base + register as usize) },
     }
 }
 
 fn write(register: u32, value: u32) {
     match XAPIC_BASE.load(Ordering::Relaxed) {
         0 => write_msr(X2APIC_MSR_BASE + (register >> 4), u64::from(value)),
-        base => unsafe { ((base + register as usize) as *mut u32).write_volatile(value) },
+        base => unsafe { mmio::write::<u32>(base + register as usize, value) },
     }
 }
 

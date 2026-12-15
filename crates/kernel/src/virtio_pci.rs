@@ -10,6 +10,7 @@ use virtio::{Layout, SplitQueue};
 use crate::{
     arch::{CurrentArch, Platform},
     mm::{frame, PhysAddr},
+    mmio,
     pci::{Function, CAP_VENDOR},
 };
 
@@ -112,27 +113,27 @@ impl Transport {
     }
 
     fn read8(&self, offset: usize) -> u8 {
-        unsafe { ((self.common + offset) as *const u8).read_volatile() }
+        unsafe { mmio::read::<u8>(self.common + offset) }
     }
 
     fn write8(&self, offset: usize, value: u8) {
-        unsafe { ((self.common + offset) as *mut u8).write_volatile(value) }
+        unsafe { mmio::write::<u8>(self.common + offset, value) }
     }
 
     fn read16(&self, offset: usize) -> u16 {
-        unsafe { ((self.common + offset) as *const u16).read_volatile() }
+        unsafe { mmio::read::<u16>(self.common + offset) }
     }
 
     fn write16(&self, offset: usize, value: u16) {
-        unsafe { ((self.common + offset) as *mut u16).write_volatile(value) }
+        unsafe { mmio::write::<u16>(self.common + offset, value) }
     }
 
     fn read32(&self, offset: usize) -> u32 {
-        unsafe { ((self.common + offset) as *const u32).read_volatile() }
+        unsafe { mmio::read::<u32>(self.common + offset) }
     }
 
     fn write32(&self, offset: usize, value: u32) {
-        unsafe { ((self.common + offset) as *mut u32).write_volatile(value) }
+        unsafe { mmio::write::<u32>(self.common + offset, value) }
     }
 
     fn write64(&self, offset: usize, value: u64) {
@@ -267,15 +268,15 @@ pub struct Config(usize);
 
 impl Config {
     pub fn u8(&self, offset: usize) -> u8 {
-        unsafe { ((self.0 + offset) as *const u8).read_volatile() }
+        unsafe { mmio::read::<u8>(self.0 + offset) }
     }
 
     pub fn u16(&self, offset: usize) -> u16 {
-        unsafe { ((self.0 + offset) as *const u16).read_volatile() }
+        unsafe { mmio::read::<u16>(self.0 + offset) }
     }
 
     pub fn u32(&self, offset: usize) -> u32 {
-        unsafe { ((self.0 + offset) as *const u32).read_volatile() }
+        unsafe { mmio::read::<u32>(self.0 + offset) }
     }
 
     pub fn u64(&self, offset: usize) -> u64 {
@@ -310,7 +311,7 @@ impl Queue {
             CurrentArch::io_barrier();
             // SAFETY: the doorbell lies in the mapped notification
             // structure.
-            unsafe { (self.doorbell as *mut u16).write_volatile(self.index) };
+            unsafe { mmio::write::<u16>(self.doorbell, self.index) };
         }
     }
 }
