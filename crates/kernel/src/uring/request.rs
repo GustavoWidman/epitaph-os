@@ -134,6 +134,8 @@ pub(super) struct Body {
     watched: Option<(Arc<dyn PollHead>, PollEvents)>,
     /// How it ended, when another thread has to say so.
     outcome: Option<Outcome>,
+    /// For what the action holds.
+    _room: Option<Room>,
 }
 
 pub struct Request {
@@ -163,15 +165,15 @@ impl Ring {
         self: &Arc<Self>,
         entry: Entry,
         file: Option<FileRef>,
-        (rest, guard): (VecDeque<Entry>, Option<Entry>),
+        (mut rest, guard): (VecDeque<Entry>, Option<Entry>),
         flow: Flow,
     ) {
+        rest.shrink_to_fit();
         self.hold(1 + rest.len() as u32);
         let most = 16384 + 4 * self.layout.cq_entries as usize;
         let is_full = self.pending.lock().len() >= most;
-        let room = Room::take(size_of::<Request>() as u64)
-            .ok()
-            .filter(|_| !is_full);
+        let bytes = size_of::<Request>() as u64 + Entry::bytes(rest.len());
+        let room = Room::take(bytes).ok().filter(|_| !is_full);
         let has_room = room.is_some();
         let request = Request::new(self, entry.name, entry.cred, file.as_ref(), room);
         let guard = guard.map(|guard| self.guard(&request, guard));
@@ -186,6 +188,7 @@ impl Ring {
             direct: None,
             watched: None,
             outcome: None,
+            _room: entry.room,
         };
         if !has_room {
             return request.conclude(body, Outcome::error(Errno::EAGAIN));
@@ -213,6 +216,7 @@ impl Ring {
             direct: None,
             watched: None,
             outcome: None,
+            _room: None,
         };
         request.go_on(body, None);
         request

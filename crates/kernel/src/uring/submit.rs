@@ -5,7 +5,7 @@
 //! points to that says what to do, so the program may use both again as soon
 //! as the submission returns.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
 use core::{cell::Cell, sync::atomic::Ordering, time::Duration};
 
 use abi::{uring::*, Errno, Pod, Timespec};
@@ -21,7 +21,7 @@ use super::{
     ops::{self, Action, Context, Flow, Outcome, Stage},
     request::{Ended, Name},
     resources::FileRef,
-    Result, Ring, RingFile,
+    Result, Ring, RingFile, Room,
 };
 use crate::{
     namespace::Clock,
@@ -76,6 +76,15 @@ pub(super) struct Entry {
     pub cred: Option<Arc<Cred>>,
     /// An error is how it ends, whatever came of those before it.
     pub action: Result<Action>,
+    /// For what the action holds besides itself.
+    pub room: Option<Room>,
+}
+
+impl Entry {
+    /// The bytes of `count` of them that wait for others.
+    pub fn bytes(count: usize) -> u64 {
+        (count * size_of::<Entry>()) as u64
+    }
 }
 
 /// Entries that are linked, as far as they were read.
@@ -95,12 +104,15 @@ struct Deferred {
     rest: VecDeque<Entry>,
     owner: Arc<Task>,
     drains: bool,
+    _room: Room,
 }
 
 /// The requests that wait because of `IOSQE_IO_DRAIN`.
 #[derive(Default)]
 pub(super) struct Drain {
-    queue: VecDeque<Deferred>,
+    /// Each in memory of its own, as there may be many, and a queue that grows
+    /// holds everything twice.
+    queue: VecDeque<Box<Deferred>>,
     /// The last request made had to come after all others, and those after
     /// it have to wait for it.
     has_barrier: bool,
@@ -393,19 +405,31 @@ impl Ring {
         };
         let fd = sqe.fd;
         match self.prepare(chain, sqe, &mut name, drains) {
-            Ok((needs_file, cred)) => Entry {
-                action: ops::read(self, name.op, sqe),
-                name,
-                fd,
-                needs_file,
-                cred,
-            },
+            Ok((needs_file, cred)) => {
+                let mut action = ops::read(self, name.op, sqe);
+                let bytes = action
+                    .as_ref()
+                    .map_or(0, |action| action.weight(name.op, sqe));
+                let room = Room::take_some(bytes).unwrap_or_else(|err| {
+                    action = Err(err);
+                    None
+                });
+                Entry {
+                    action,
+                    name,
+                    fd,
+                    needs_file,
+                    cred,
+                    room,
+                }
+            }
             Err(err) => Entry {
                 action: Err(err),
                 name,
                 fd,
                 needs_file: false,
                 cred: None,
+                room: None,
             },
         }
     }
@@ -458,7 +482,8 @@ impl Ring {
         match id {
             0 => Ok(None),
             id => {
-                let cred = self.personalities.lock().get(&id).cloned();
+                let all = self.personalities.lock();
+                let cred = all.get(&id).map(|(cred, _)| cred.clone());
                 cred.map(Some).ok_or(Errno::EINVAL)
             }
         }
@@ -480,15 +505,21 @@ impl Ring {
             return self.fail(entry, links);
         }
         if drains || self.is_draining() {
+            links.shrink_to_fit();
+            let bytes = size_of::<Deferred>() as u64 + Entry::bytes(links.len());
+            let Ok(room) = Room::take(bytes) else {
+                return self.fail_for_memory(entry, links);
+            };
             {
                 let mut drain = self.drain.lock();
                 drains |= core::mem::replace(&mut drain.next, drains_next);
-                drain.queue.push_back(Deferred {
+                drain.queue.push_back(Box::new(Deferred {
                     entry,
                     rest: links,
                     owner: sched::current(),
                     drains,
-                });
+                    _room: room,
+                }));
                 self.is_draining.store(true, Ordering::Release);
             }
             return self.make_deferred();
@@ -530,6 +561,7 @@ impl Ring {
             needs_file,
             cred,
             action,
+            ..
         } = entry;
         let action = match action {
             Ok(action) => action,
@@ -604,6 +636,12 @@ impl Ring {
         }
     }
 
+    /// Ends a chain that there is no memory for.
+    fn fail_for_memory(&self, mut entry: Entry, rest: VecDeque<Entry>) {
+        entry.action = Err(Errno::ENOMEM);
+        self.fail(entry, rest);
+    }
+
     /// Counts requests that are not over.
     pub(super) fn hold(&self, count: u32) {
         self.unfinished.fetch_add(count, Ordering::AcqRel);
@@ -626,10 +664,10 @@ impl Ring {
             }
             drain.is_under_way = true;
         }
-        while let Some(Deferred {
-            entry, rest, owner, ..
-        }) = self.next_deferred()
-        {
+        while let Some(deferred) = self.next_deferred() {
+            let Deferred {
+                entry, rest, owner, ..
+            } = *deferred;
             match Arc::ptr_eq(&owner, &sched::current()) {
                 true => self.issue(entry, rest),
                 false => self.defer_to(&owner, entry, rest),
@@ -641,7 +679,7 @@ impl Ring {
 
     /// Takes the next of the deferred requests, and holds the ring for it, or
     /// stops making them.
-    fn next_deferred(&self) -> Option<Deferred> {
+    fn next_deferred(&self) -> Option<Box<Deferred>> {
         let mut drain = self.drain.lock();
         let is_idle = self.unfinished.load(Ordering::Acquire) == 0;
         let drains = drain.queue.front().is_some_and(|next| next.drains);
@@ -667,7 +705,7 @@ impl Ring {
 
     /// Ends the deferred requests whose thread `is_meant`.
     pub(super) fn fail_deferred(self: &Arc<Self>, is_meant: impl Fn(&Arc<Task>) -> bool) {
-        let failed: VecDeque<Deferred> = {
+        let failed: VecDeque<Box<Deferred>> = {
             let mut drain = self.drain.lock();
             let (failed, stay): (VecDeque<_>, VecDeque<_>) = core::mem::take(&mut drain.queue)
                 .into_iter()
@@ -675,7 +713,8 @@ impl Ring {
             drain.queue = stay;
             failed
         };
-        for Deferred { entry, rest, .. } in failed {
+        for deferred in failed {
+            let Deferred { entry, rest, .. } = *deferred;
             self.fail(entry, rest);
         }
         self.announce(true);

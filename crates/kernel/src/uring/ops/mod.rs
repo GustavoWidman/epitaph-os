@@ -188,6 +188,26 @@ impl Action {
         }
     }
 
+    /// How many bytes it holds at most besides itself, as `op` made of `sqe`.
+    pub fn weight(&self, op: Op, sqe: &Sqe) -> u64 {
+        /// The longest path, with what keeps it.
+        const PATH: u64 = 4096;
+        match self {
+            Action::Transfer(transfer) => transfer.weight(),
+            Action::Send(send) => send.weight(),
+            Action::Receive(receive) => receive.weight(),
+            Action::Other(_) => match op {
+                Op::OPENAT | Op::OPENAT2 | Op::STATX | Op::UNLINKAT | Op::MKDIRAT => PATH,
+                Op::GETXATTR | Op::FGETXATTR => 2 * PATH,
+                Op::RENAMEAT | Op::LINKAT | Op::SYMLINKAT => 2 * PATH,
+                Op::SETXATTR | Op::FSETXATTR => 2 * PATH + u64::from(sqe.len),
+                Op::FUTEX_WAITV => u64::from(sqe.len) * 128,
+                _ => 0,
+            },
+            Action::Nop(_) | Action::Poll(_) | Action::Timeout(_) => 0,
+        }
+    }
+
     /// Which workers make it on `file` if the program asks for one; `None` if
     /// it never has to sleep.
     pub fn class(&self, file: Option<&FileRef>) -> Option<Class> {
@@ -292,6 +312,11 @@ enum Origin {
 }
 
 impl Memory {
+    /// How many bytes its vectors take elsewhere.
+    fn weight(&self) -> u64 {
+        self.vectors.held()
+    }
+
     fn own(vectors: Vectors) -> Memory {
         Memory {
             vectors,

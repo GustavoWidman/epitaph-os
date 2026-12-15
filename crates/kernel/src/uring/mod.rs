@@ -83,8 +83,8 @@ use crate::{
 
 type Result<T = u64> = core::result::Result<T, Errno>;
 
-/// The part of the memory that all rings and their requests may take
-/// together.
+/// The part of the memory that all rings, their requests and results, and the
+/// requests of AIO may take together.
 const SHARE: u64 = 8;
 
 /// The bytes they have.
@@ -92,23 +92,44 @@ static TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// Memory of the kernel's that a program had it set aside, counted in
 /// [`TAKEN`].
-struct Room(u64);
+pub(crate) struct Room(u64);
 
 impl Room {
-    fn take(bytes: u64) -> Result<Room> {
-        let before = TAKEN.fetch_add(bytes, Ordering::Relaxed);
-        let room = Room(bytes);
-        match before + bytes <= mm::stats().total_bytes / SHARE {
-            true => Ok(room),
-            false => Err(Errno::ENOMEM),
-        }
+    pub fn take(bytes: u64) -> Result<Room> {
+        let mut room = Room(0);
+        room.grow(bytes)?;
+        Ok(room)
+    }
+
+    /// Room for what there may be none of.
+    pub fn take_some(bytes: u64) -> Result<Option<Room>> {
+        (bytes > 0).then(|| Room::take(bytes)).transpose()
     }
 
     fn grow(&mut self, bytes: u64) -> Result<()> {
-        let more = Room::take(bytes)?;
-        self.0 += more.0;
-        core::mem::forget(more);
+        self.insist(bytes);
+        if Room::is_short() {
+            self.shrink(bytes);
+            return Err(Errno::ENOMEM);
+        }
         Ok(())
+    }
+
+    /// Takes `bytes` more even if there are none left, for what has to be
+    /// kept.
+    fn insist(&mut self, bytes: u64) {
+        self.0 += bytes;
+        TAKEN.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn shrink(&mut self, bytes: u64) {
+        self.0 -= bytes;
+        TAKEN.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// Whether more is taken than there is.
+    fn is_short() -> bool {
+        TAKEN.load(Ordering::Relaxed) > mm::stats().total_bytes / SHARE
     }
 }
 
@@ -160,7 +181,7 @@ pub struct Ring {
     counted: IrqSpinLock<Vec<Counted>>,
     is_enabled: AtomicBool,
     is_restricted: AtomicBool,
-    personalities: IrqSpinLock<BTreeMap<u16, Arc<Cred>>>,
+    personalities: IrqSpinLock<BTreeMap<u16, (Arc<Cred>, Room)>>,
     /// The thread that `IORING_SETUP_SINGLE_ISSUER` says is the only one to
     /// submit.
     issuer: IrqSpinLock<Weak<Task>>,

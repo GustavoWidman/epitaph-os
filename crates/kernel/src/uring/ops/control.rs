@@ -218,7 +218,7 @@ impl Message {
         };
         if self.flags & IORING_MSG_RING_CQE_SKIP == 0 {
             let passes = self.flags & IORING_MSG_RING_FLAGS_PASS != 0;
-            target.post(Completion {
+            let is_posted = target.post_extra(Completion {
                 user_data: self.user_data,
                 res: match self.command {
                     IORING_MSG_DATA => self.len as i32,
@@ -226,6 +226,9 @@ impl Message {
                 },
                 flags: if passes { self.to } else { 0 },
             });
+            if !is_posted {
+                return Err(Errno::EOVERFLOW);
+            }
             target.announce(true);
         }
         Ok(sent)
