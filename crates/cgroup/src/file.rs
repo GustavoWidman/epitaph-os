@@ -124,6 +124,19 @@ impl File {
         }
     }
 
+    /// Whether who a group is handed to may write to the file, rather than
+    /// only who handed it out, whose limits it must not change.
+    pub fn is_delegated(self) -> bool {
+        matches!(
+            self,
+            File::Procs
+                | File::Threads
+                | File::SubtreeControl
+                | File::MemoryOomGroup
+                | File::MemoryReclaim
+        )
+    }
+
     /// Whether the root has the file. It has none about what can only be
     /// done to a part of the system.
     fn in_root(self) -> bool {

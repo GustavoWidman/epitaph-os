@@ -104,6 +104,8 @@ struct Group<T> {
     members: Members,
     /// Forks that made sure they may put their child here.
     starting: u32,
+    /// Who names other groups from this one, live or not.
+    viewpoints: u32,
     /// How often `cgroup.kill` ended everything here.
     kills: u64,
     populated_children: u32,
@@ -161,6 +163,7 @@ impl<T: Clone> Tree<T> {
             max_descendants: i32::MAX,
             members: Members::default(),
             starting: 0,
+            viewpoints: 0,
             kills: 0,
             populated_children: 0,
             freeze: false,
@@ -248,18 +251,28 @@ impl<T: Clone> Tree<T> {
         below.into_iter().map(|id| self.handle(id)).collect()
     }
 
-    /// The path of the group from the root, as `/proc/<pid>/cgroup` has it.
-    pub fn path(&self, id: Id) -> Vec<u8> {
-        let mut names: Vec<&[u8]> = self
-            .upward(id)
-            .filter(|&id| id != ROOT)
-            .map(|id| &self.group(id).name[..])
-            .collect();
-        if names.is_empty() {
+    /// Keeps group `id`, to name others from it, until as many calls of
+    /// [`Tree::let_go`].
+    pub fn hold(&mut self, id: Id) {
+        self.group_mut(id).viewpoints += 1;
+    }
+
+    pub fn let_go(&mut self, id: Id) {
+        self.group_mut(id).viewpoints -= 1;
+        self.collect(id);
+    }
+
+    /// The path of group `id` from group `from`, as `/proc/<pid>/cgroup` has
+    /// it: one that is not below that starts with a `..` for each step up.
+    pub fn path(&self, id: Id, from: Id) -> Vec<u8> {
+        if id == from {
             return b"/".to_vec();
         }
+        let above = self.common(id, from);
+        let until = |start| self.upward(start).take_while(move |&id| id != above);
+        let mut path = b"/..".repeat(until(from).count());
+        let mut names: Vec<&[u8]> = until(id).map(|id| &self.group(id).name[..]).collect();
         names.reverse();
-        let mut path = Vec::new();
         for name in names {
             path.push(b'/');
             path.extend_from_slice(name);
@@ -350,7 +363,7 @@ impl<T: Clone> Tree<T> {
     fn collect(&mut self, mut id: Id) {
         loop {
             let group = self.group(id);
-            let held = group.pids.current > 0 || group.removed_children > 0;
+            let held = group.pids.current > 0 || group.removed_children > 0 || group.viewpoints > 0;
             let Some(parent) = group.parent.filter(|_| group.removed && !held) else {
                 return;
             };

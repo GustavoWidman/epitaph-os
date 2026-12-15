@@ -56,8 +56,8 @@ fn paths_name_every_group_from_the_root() {
     let mut tree = tree();
     let a = make(&mut tree, ROOT, "a");
     let b = make(&mut tree, a, "b");
-    assert_eq!(tree.path(ROOT), b"/");
-    assert_eq!(tree.path(b), b"/a/b");
+    assert_eq!(tree.path(ROOT, ROOT), b"/");
+    assert_eq!(tree.path(b, ROOT), b"/a/b");
     assert_eq!(tree.create(a, b"b", |id| id), Err(Errno::EEXIST));
     assert_eq!(tree.create(a, b"x\ny", |id| id), Err(Errno::EINVAL));
     assert!(tree.is_within(b, a) && !tree.is_within(a, b));
@@ -65,6 +65,25 @@ fn paths_name_every_group_from_the_root() {
     assert_eq!(tree.common(b, c), a);
     assert_eq!(tree.common(b, a), a);
     assert_eq!(tree.common(ROOT, c), ROOT);
+}
+
+#[test]
+fn paths_from_a_group_lead_up_and_down() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    let c = make(&mut tree, ROOT, "c");
+    assert_eq!(tree.path(a, a), b"/");
+    assert_eq!(tree.path(b, a), b"/b");
+    assert_eq!(tree.path(ROOT, b), b"/../..");
+    assert_eq!(tree.path(c, b), b"/../../c");
+    tree.hold(b);
+    tree.remove(a, b"b").unwrap();
+    assert_eq!(tree.path(b, a), b"/b (deleted)");
+    assert_eq!(tree.path(a, b), b"/..");
+    assert_eq!(tree.count(), 4);
+    tree.let_go(b);
+    assert_eq!(tree.count(), 3);
 }
 
 #[test]
@@ -306,7 +325,7 @@ fn a_removed_group_stays_while_something_is_counted_in_it() {
     assert!(!tree.started(start));
     tree.remove(a, b"b").unwrap();
     assert!(tree.is_removed(b));
-    assert_eq!(tree.path(b), b"/a/b (deleted)");
+    assert_eq!(tree.path(b, ROOT), b"/a/b (deleted)");
     assert_eq!(tree.start(b), Err(Errno::ENODEV));
     assert_eq!(tree.check_host(b), Err(Errno::ENODEV));
     assert_eq!(tree.read(b, File::Events), Err(Errno::ENODEV));
@@ -351,7 +370,7 @@ fn check(tree: &Tree<Id>, members: &BTreeMap<u32, (Id, bool)>, charges: &BTreeMa
         });
         assert_eq!(tree.freezing(id), freezing);
         let expected = (u32::from(!below.is_empty()), u32::from(frozen));
-        assert_eq!(events(tree, id), expected, "{:?}", tree.path(id));
+        assert_eq!(events(tree, id), expected, "{:?}", tree.path(id, ROOT));
         let charged: u64 = charges
             .iter()
             .filter(|(&at, &count)| count > 0 && tree.is_within(at, id))
