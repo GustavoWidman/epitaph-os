@@ -56,11 +56,15 @@ impl Offset {
     }
 }
 
+fn value_of(offset: &mut Option<Offset>) -> Option<&mut i64> {
+    offset.as_mut().map(|offset| &mut offset.value)
+}
+
 /// One side of a copy.
 struct End<'a> {
     file: &'a OpenFile,
     pipe: bool,
-    offset: Option<&'a mut Offset>,
+    offset: Option<&'a mut i64>,
 }
 
 impl End<'_> {
@@ -69,7 +73,7 @@ impl End<'_> {
             return pipe::peek(self.file, buf, nonblocking);
         }
         match &mut self.offset {
-            Some(offset) => self.file.pread(buf, offset.value),
+            Some(offset) => self.file.pread(buf, **offset),
             None => self.file.read(buf),
         }
     }
@@ -83,7 +87,7 @@ impl End<'_> {
             return Ok(());
         }
         match &mut self.offset {
-            Some(offset) => offset.value += taken as i64,
+            Some(offset) => **offset += taken as i64,
             None if taken < read => {
                 self.file
                     .seek(-((read - taken) as i64), Whence::Cur)
@@ -106,8 +110,8 @@ impl End<'_> {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         match &mut self.offset {
             Some(offset) => {
-                let written = self.file.pwrite(buf, offset.value)?;
-                offset.value += written as i64;
+                let written = self.file.pwrite(buf, **offset)?;
+                **offset += written as i64;
                 Ok(written)
             }
             None => self.file.write(buf),
@@ -156,7 +160,7 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
 /// change of its contents.
 fn copy_to(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Result<usize> {
     let file = output.file;
-    let offset = output.offset.as_ref().map(|offset| offset.value);
+    let offset = output.offset.as_ref().map(|offset| **offset);
     let len = write_room(file, offset, len as u64)? as usize;
     let moved = writing(file, || copy(input, output, len, nonblocking))?;
     input.file.accessed(moved);
@@ -180,7 +184,7 @@ fn copy_from_file(
         let step = output.room(want, blocking_ends).and_then(|want| {
             let mut sink = |bytes: &[u8]| output.write(bytes);
             let taken = match &input.offset {
-                Some(offset) => input.file.pread_to(want, offset.value, &mut sink)?,
+                Some(offset) => input.file.pread_to(want, **offset, &mut sink)?,
                 None => input.file.read_to(want, &mut sink)?,
             };
             input.taken(taken, taken)?;
@@ -220,45 +224,79 @@ fn same_pipe(a: &OpenFile, b: &OpenFile) -> bool {
 }
 
 pub fn splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len: u64, flags: u32) -> Result {
+    let (input, output) = (file(fd_in)?, file(fd_out)?);
+    check_splice((&input, off_in != 0), (&output, off_out != 0), flags)?;
+    let mut in_offset = Offset::read(off_in)?;
+    let mut out_offset = Offset::read(off_out)?;
+    let moved = splice_files(
+        (&input, value_of(&mut in_offset)),
+        (&output, value_of(&mut out_offset)),
+        len,
+        flags,
+    )?;
+    write_back(in_offset, out_offset)?;
+    Ok(moved)
+}
+
+/// Checks the two files of a `splice`, each with whether it is given an
+/// offset.
+fn check_splice(
+    (input, in_offset): (&OpenFile, bool),
+    (output, out_offset): (&OpenFile, bool),
+    flags: u32,
+) -> Result<()> {
     if flags & !(SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT) != 0 {
         return Err(Errno::EINVAL);
     }
-    let (input, output) = (file(fd_in)?, file(fd_out)?);
-    readable(&input)?;
-    writable(&output)?;
-    let (in_pipe, out_pipe) = (pipe::is_pipe(&input), pipe::is_pipe(&output));
+    readable(input)?;
+    writable(output)?;
+    let (in_pipe, out_pipe) = (pipe::is_pipe(input), pipe::is_pipe(output));
     if !in_pipe && !out_pipe {
         return Err(Errno::EINVAL);
     }
-    if in_pipe && out_pipe && same_pipe(&input, &output) {
+    if in_pipe && out_pipe && same_pipe(input, output) {
         return Err(Errno::EINVAL);
     }
-    if (in_pipe && off_in != 0) || (out_pipe && off_out != 0) {
+    if (in_pipe && in_offset) || (out_pipe && out_offset) {
         return Err(Errno::ESPIPE);
     }
-    if output.flags().contains(OpenFlags::O_APPEND) && off_out != 0 {
+    if output.flags().contains(OpenFlags::O_APPEND) && out_offset {
         return Err(Errno::EINVAL);
     }
-    let mut in_offset = Offset::read(off_in)?;
-    let mut out_offset = Offset::read(off_out)?;
+    Ok(())
+}
+
+/// `splice` between two open files, each from an offset that moves with the
+/// bytes or from its own position.
+pub(crate) fn splice_files(
+    (input, in_offset): (&OpenFile, Option<&mut i64>),
+    (output, out_offset): (&OpenFile, Option<&mut i64>),
+    len: u64,
+    flags: u32,
+) -> Result {
+    check_splice(
+        (input, in_offset.is_some()),
+        (output, out_offset.is_some()),
+        flags,
+    )?;
+    let (in_pipe, out_pipe) = (pipe::is_pipe(input), pipe::is_pipe(output));
     let nonblocking = flags & SPLICE_F_NONBLOCK != 0
         || (in_pipe && input.nonblocking())
         || (out_pipe && output.nonblocking());
     let moved = copy_to(
         &mut End {
-            file: &input,
+            file: input,
             pipe: in_pipe,
-            offset: in_offset.as_mut(),
+            offset: in_offset,
         },
         &mut End {
-            file: &output,
+            file: output,
             pipe: out_pipe,
-            offset: out_offset.as_mut(),
+            offset: out_offset,
         },
         len as usize,
         nonblocking,
     )?;
-    write_back(in_offset, out_offset)?;
     Ok(moved as u64)
 }
 
@@ -275,20 +313,23 @@ fn write_back(input: Option<Offset>, output: Option<Offset>) -> Result<()> {
 /// `tee`: copies bytes from one pipe to another without taking them from
 /// the first.
 pub fn tee(fd_in: i32, fd_out: i32, len: u64, flags: u32) -> Result {
+    tee_files(&*file(fd_in)?, &*file(fd_out)?, len, flags)
+}
+
+pub(crate) fn tee_files(input: &OpenFile, output: &OpenFile, len: u64, flags: u32) -> Result {
     if flags & !(SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT) != 0 {
         return Err(Errno::EINVAL);
     }
-    let (input, output) = (file(fd_in)?, file(fd_out)?);
-    readable(&input)?;
-    writable(&output)?;
-    if !pipe::is_pipe(&input) || !pipe::is_pipe(&output) || same_pipe(&input, &output) {
+    readable(input)?;
+    writable(output)?;
+    if !pipe::is_pipe(input) || !pipe::is_pipe(output) || same_pipe(input, output) {
         return Err(Errno::EINVAL);
     }
     let nonblocking = flags & SPLICE_F_NONBLOCK != 0 || input.nonblocking() || output.nonblocking();
     let len = (len as usize).min(CHUNK);
     let mut buf = vec![0u8; len];
-    let room = pipe::room(&output, nonblocking)?;
-    let read = pipe::peek(&input, &mut buf[..len.min(room)], nonblocking)?;
+    let room = pipe::room(output, nonblocking)?;
+    let read = pipe::peek(input, &mut buf[..len.min(room)], nonblocking)?;
     if read == 0 {
         return Ok(0);
     }
@@ -359,7 +400,7 @@ pub fn sendfile(out_fd: i32, in_fd: i32, offset: u64, count: u64) -> Result {
         &mut End {
             file: &input,
             pipe: in_pipe,
-            offset: in_offset.as_mut(),
+            offset: value_of(&mut in_offset),
         },
         &mut End {
             file: &output,
@@ -421,12 +462,12 @@ pub fn copy_file_range(
         &mut End {
             file: &input,
             pipe: false,
-            offset: in_offset.as_mut(),
+            offset: value_of(&mut in_offset),
         },
         &mut End {
             file: &output,
             pipe: false,
-            offset: out_offset.as_mut(),
+            offset: value_of(&mut out_offset),
         },
         len,
         false,

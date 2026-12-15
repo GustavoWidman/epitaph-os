@@ -16,7 +16,7 @@ use crate::{
     power,
     process::{
         self, alarm::Setting, cputime::CpuTimer, current, signal, CloneArgs, Event, Events,
-        ExitStatus, Group, Named, Pid, Process, Selector, Usage, WaitOptions, RLIMIT_COUNT,
+        ExitStatus, Group, Named, Pid, Process, Selector, Usage, WaitOptions, Waited, RLIMIT_COUNT,
         RLIMIT_NOFILE,
     },
     sched,
@@ -245,60 +245,80 @@ pub fn wait4(pid: Pid, status: u64, options: u32, rusage: u64) -> Result {
     Ok(waited.pid as u64)
 }
 
-pub fn waitid(id_type: u32, id: Pid, info: u64, options: u32, rusage: u64) -> Result {
-    let known = WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | WNOTHREAD | WALL | WCLONE;
-    if options & !known != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
-        return Err(Errno::EINVAL);
-    }
-    let mut never_blocks = false;
-    let selector = match id_type {
-        P_ALL => Selector::Any,
-        P_PID if id > 0 => Selector::Pid(process::named(id).ok_or(Errno::ECHILD)?),
-        P_PGID if id == 0 => Selector::Group(current().process().group().pgid),
-        P_PGID if id > 0 => Selector::Group(process::named(id).ok_or(Errno::ECHILD)?),
-        P_PIDFD if id >= 0 => {
-            let (process, nonblocking) = pidfd::waited(id)?;
-            never_blocks = nonblocking && options & WNOHANG == 0;
-            Selector::Process(process)
+/// The arguments of `waitid`, checked.
+pub(crate) struct Waitid {
+    selector: Selector,
+    options: WaitOptions,
+    /// A pidfd that is not to wait fails with `EAGAIN` instead.
+    is_nonblocking: bool,
+}
+
+impl Waitid {
+    pub fn new(id_type: u32, id: Pid, options: u32) -> Result<Waitid> {
+        let known =
+            WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | WNOTHREAD | WALL | WCLONE;
+        if options & !known != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
+            return Err(Errno::EINVAL);
         }
-        _ => return Err(Errno::EINVAL),
-    };
-    let options = WaitOptions {
-        exited: options & WEXITED != 0,
-        stopped: options & WUNTRACED != 0,
-        continued: options & WCONTINUED != 0,
-        nohang: options & WNOHANG != 0 || never_blocks,
-        nowait: options & WNOWAIT != 0,
-    };
-    let waited = process::wait(selector, options)?;
-    if waited.is_none() && never_blocks {
-        return Err(Errno::EAGAIN);
-    }
-    if info != 0 {
-        let siginfo = match waited {
-            None => Siginfo::zeroed(),
-            Some(waited) => {
-                let (code, status) = match waited.event {
-                    Event::Exited(ExitStatus::Exited(code)) => {
-                        (signal::CLD_EXITED, i32::from(code))
-                    }
-                    Event::Exited(ExitStatus::Killed { signal, core }) => (
-                        if core {
-                            signal::CLD_DUMPED
-                        } else {
-                            signal::CLD_KILLED
-                        },
-                        signal.0 as i32,
-                    ),
-                    Event::Stopped(signal) => (signal::CLD_STOPPED, signal.0 as i32),
-                    Event::Continued => (signal::CLD_CONTINUED, Signal::SIGCONT.0 as i32),
-                };
-                let uid = process::user_ns().shown_uid(waited.uid);
-                signal::info_child(Signal::SIGCHLD, code, waited.pid, uid, status)
+        let mut is_nonblocking = false;
+        let selector = match id_type {
+            P_ALL => Selector::Any,
+            P_PID if id > 0 => Selector::Pid(process::named(id).ok_or(Errno::ECHILD)?),
+            P_PGID if id == 0 => Selector::Group(current().process().group().pgid),
+            P_PGID if id > 0 => Selector::Group(process::named(id).ok_or(Errno::ECHILD)?),
+            P_PIDFD if id >= 0 => {
+                let (process, nonblocking) = pidfd::waited(id)?;
+                is_nonblocking = nonblocking && options & WNOHANG == 0;
+                Selector::Process(process)
             }
+            _ => return Err(Errno::EINVAL),
         };
-        uaccess::write(info, &siginfo)?;
+        Ok(Waitid {
+            selector,
+            options: WaitOptions {
+                exited: options & WEXITED != 0,
+                stopped: options & WUNTRACED != 0,
+                continued: options & WCONTINUED != 0,
+                nohang: options & WNOHANG != 0 || is_nonblocking,
+                nowait: options & WNOWAIT != 0,
+            },
+            is_nonblocking,
+        })
     }
+
+    /// Waits, and writes what it found to `info` unless that is null.
+    pub fn wait(&self, info: u64) -> Result<Option<Waited>> {
+        let waited = process::wait(self.selector.clone(), self.options)?;
+        if waited.is_none() && self.is_nonblocking {
+            return Err(Errno::EAGAIN);
+        }
+        if info != 0 {
+            uaccess::write(info, &waited.as_ref().map_or(Siginfo::zeroed(), child_info))?;
+        }
+        Ok(waited)
+    }
+}
+
+fn child_info(waited: &Waited) -> Siginfo {
+    let (code, status) = match waited.event {
+        Event::Exited(ExitStatus::Exited(code)) => (signal::CLD_EXITED, i32::from(code)),
+        Event::Exited(ExitStatus::Killed { signal, core }) => (
+            if core {
+                signal::CLD_DUMPED
+            } else {
+                signal::CLD_KILLED
+            },
+            signal.0 as i32,
+        ),
+        Event::Stopped(signal) => (signal::CLD_STOPPED, signal.0 as i32),
+        Event::Continued => (signal::CLD_CONTINUED, Signal::SIGCONT.0 as i32),
+    };
+    let uid = process::user_ns().shown_uid(waited.uid);
+    signal::info_child(Signal::SIGCHLD, code, waited.pid, uid, status)
+}
+
+pub fn waitid(id_type: u32, id: Pid, info: u64, options: u32, rusage: u64) -> Result {
+    let waited = Waitid::new(id_type, id, options)?.wait(info)?;
     if let Some(waited) = waited.filter(|_| rusage != 0) {
         uaccess::write(rusage, &rusage_of(waited.usage))?;
     }
