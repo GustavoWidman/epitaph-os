@@ -2,12 +2,15 @@
 //! without any limit, and one it gains stays: `fork`, `clone` and `execve`
 //! pass it on.
 
+mod listener;
+
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use abi::Errno;
 use bpf::{Instruction, Program, SeccompData};
 
+pub use self::listener::{Answer, Listener, Notifier};
 use super::{current, trace::LIMITED, Pid, Thread};
 use crate::{sched::Task, sync::IrqSpinLock};
 
@@ -41,7 +44,6 @@ pub enum Mode {
 }
 
 /// What becomes of a system call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     /// The end by a `SIGSYS` that carries these 16 bits.
     KillProcess(u16),
@@ -53,22 +55,27 @@ pub enum Action {
     /// The tracer decides, told these 16 bits. Without one that asked for
     /// that there is no call, and it fails with `ENOSYS`.
     Trace(u16),
+    /// The supervisor behind the filter's listener decides.
+    Ask(Arc<Notifier>),
     /// The call runs, and the console says so.
     Log,
     Allow,
 }
 
 impl Action {
-    /// What a filter means by `value`; an action the kernel does not know
-    /// kills the process. No listener can be there for the action that asks
-    /// one, so the call fails with `ENOSYS`.
-    fn from_result(value: u32) -> Action {
+    /// What `filter` means by `value`; an action the kernel does not know
+    /// kills the process. Without a listener to ask the call fails with
+    /// `ENOSYS`.
+    fn from_result(value: u32, filter: Option<&Filter>) -> Action {
         let data = value & DATA;
         match value & ACTION {
             ALLOW => Action::Allow,
             LOG => Action::Log,
             TRACE => Action::Trace(data as u16),
-            USER_NOTIF => Action::Fail(Errno::ENOSYS as i32),
+            USER_NOTIF => match filter.and_then(|filter| filter.notifier.clone()) {
+                Some(notifier) => Action::Ask(notifier),
+                None => Action::Fail(Errno::ENOSYS as i32),
+            },
             ERRNO => Action::Fail(data.min(MAX_ERRNO) as i32),
             TRAP => Action::Trap(data as u16),
             KILL_THREAD => Action::KillThread(data as u16),
@@ -82,7 +89,7 @@ impl Action {
 pub fn knows_action(action: u32) -> bool {
     matches!(
         action,
-        KILL_PROCESS | KILL_THREAD | TRAP | ERRNO | TRACE | LOG | ALLOW
+        KILL_PROCESS | KILL_THREAD | TRAP | ERRNO | USER_NOTIF | TRACE | LOG | ALLOW
     )
 }
 
@@ -93,16 +100,31 @@ pub struct Filter {
     listing: Vec<Instruction>,
     /// `SECCOMP_FILTER_FLAG_LOG`.
     logs: bool,
+    /// The way to the supervisor that a listener was made for.
+    notifier: Option<Arc<Notifier>>,
+}
+
+impl Drop for Filter {
+    fn drop(&mut self) {
+        if let Some(notifier) = &self.notifier {
+            notifier.end();
+        }
+    }
 }
 
 impl Filter {
     /// `EINVAL` if the instructions are no program for system calls.
-    pub fn new(listing: Vec<Instruction>, logs: bool) -> Result<Filter, Errno> {
+    pub fn new(
+        listing: Vec<Instruction>,
+        logs: bool,
+        notifier: Option<Arc<Notifier>>,
+    ) -> Result<Filter, Errno> {
         let program = Program::for_seccomp(&listing).map_err(|_| Errno::EINVAL)?;
         Ok(Filter {
             program,
             listing,
             logs,
+            notifier,
         })
     }
 
@@ -113,6 +135,11 @@ impl Filter {
     pub fn logs(&self) -> bool {
         self.logs
     }
+
+    /// Whether somebody has its listener open.
+    fn is_supervised(&self) -> bool {
+        (self.notifier.as_ref()).is_some_and(|notifier| !notifier.is_closed())
+    }
 }
 
 /// The filters of a thread, the newest last.
@@ -121,14 +148,15 @@ type Filters = Arc<Vec<Arc<Filter>>>;
 /// The seccomp state of one thread.
 pub(super) struct Seccomp {
     mode: AtomicU8,
-    filters: IrqSpinLock<Filters>,
+    /// `None` once the thread makes no more calls.
+    filters: IrqSpinLock<Option<Filters>>,
 }
 
 impl Seccomp {
     pub(super) fn new() -> Seccomp {
         Seccomp {
             mode: AtomicU8::new(Mode::Disabled as u8),
-            filters: IrqSpinLock::new(Arc::default()),
+            filters: IrqSpinLock::new(Some(Arc::default())),
         }
     }
 
@@ -141,14 +169,24 @@ impl Seccomp {
     }
 
     fn filters(&self) -> Filters {
-        self.filters.lock().clone()
+        self.filters.lock().clone().unwrap_or_default()
     }
 
     /// The mode goes last: who sees it sees the filters.
     fn set(&self, mode: Mode, filters: Filters) {
-        let old = core::mem::replace(&mut *self.filters.lock(), filters);
+        let old = match &mut *self.filters.lock() {
+            Some(held) => core::mem::replace(held, filters),
+            None => filters,
+        };
         self.mode.store(mode as u8, Ordering::Release);
         drop(old);
+    }
+
+    /// Lets go of the filters of a thread that ends: a supervisor hears when
+    /// the last one is gone.
+    pub(super) fn end(&self) {
+        let filters = self.filters.lock().take();
+        drop(filters);
     }
 }
 
@@ -191,14 +229,14 @@ impl Thread {
         // The order of strictness is that of the actions as signed numbers.
         let strictness = |value: u32| (value & ACTION) as i32;
         let filters = self.seccomp.filters();
-        let mut result = ALLOW;
+        let (mut result, mut strictest) = (ALLOW, None);
         for filter in filters.iter().rev() {
             let value = filter.program.run(call);
             if strictness(value) < strictness(result) {
-                result = value;
+                (result, strictest) = (value, Some(&**filter));
             }
         }
-        Action::from_result(result)
+        Action::from_result(result, strictest)
     }
 
     /// Takes over the limits of `parent`, which makes this thread. The
@@ -233,7 +271,8 @@ pub fn enter_strict() -> Result<(), Errno> {
 }
 
 /// Adds `filter` to the filters of the calling thread, and with
-/// `everywhere` gives every thread of the process the same ones.
+/// `everywhere` gives every thread of the process the same ones. Only one
+/// may have a listener.
 pub fn add_filter(filter: Filter, everywhere: bool) -> Result<(), Refusal> {
     let current = current();
     let thread = current.thread();
@@ -243,6 +282,9 @@ pub fn add_filter(filter: Filter, everywhere: bool) -> Result<(), Refusal> {
             return Err(Refusal::Error(Errno::EINVAL));
         }
         let old = thread.seccomp.filters();
+        if filter.notifier.is_some() && old.iter().any(|filter| filter.is_supervised()) {
+            return Err(Refusal::Error(Errno::EBUSY));
+        }
         let others = || {
             threads
                 .iter()

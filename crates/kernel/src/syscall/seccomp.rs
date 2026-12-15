@@ -1,7 +1,16 @@
 //! `seccomp`, and what it does to the calls of a thread it limits.
 
+use alloc::sync::Arc;
+
 use ::cred::Capability;
-use abi::{ptrace::TraceEvent, Errno, Personality, Siginfo, Signal, Sysno};
+use abi::{
+    ptrace::TraceEvent,
+    seccomp::{
+        FilterFlags, SeccompCall, SeccompNotif, SeccompNotifResp, SeccompNotifSizes,
+        SeccompOperation,
+    },
+    Errno, Personality, Siginfo, Signal, Sysno,
+};
 use bpf::SeccompData;
 
 use super::{filter::Listing, Result};
@@ -10,29 +19,29 @@ use crate::{
     log,
     process::{
         self, current,
-        seccomp::{self, Action, Filter, Mode, Refusal},
+        seccomp::{self, Action, Answer, Filter, Listener, Mode, Notifier, Refusal},
         signal, trace, ExitStatus, Life,
     },
     uaccess,
 };
 
-const SET_MODE_STRICT: u32 = 0;
-const SET_MODE_FILTER: u32 = 1;
-const GET_ACTION_AVAIL: u32 = 2;
-
-const FLAG_TSYNC: u64 = 1;
-pub(super) const FLAG_LOG: u64 = 2;
-const FLAG_SPEC_ALLOW: u64 = 4;
-const FLAG_TSYNC_ESRCH: u64 = 16;
-
 /// `si_code` of the `SIGSYS` a filter asks for.
 const SYS_SECCOMP: i32 = 1;
 
 pub fn seccomp(operation: u32, flags: u64, argument: u64) -> Result {
-    match operation {
-        SET_MODE_STRICT if flags == 0 && argument == 0 => strict(),
-        SET_MODE_FILTER => filter(flags, argument),
-        GET_ACTION_AVAIL if flags == 0 => {
+    match SeccompOperation(operation) {
+        SeccompOperation::SECCOMP_SET_MODE_STRICT if flags == 0 && argument == 0 => strict(),
+        SeccompOperation::SECCOMP_SET_MODE_FILTER => filter(FilterFlags(flags), argument),
+        SeccompOperation::SECCOMP_GET_NOTIF_SIZES if flags == 0 => {
+            let sizes = SeccompNotifSizes {
+                seccomp_notif: size_of::<SeccompNotif>() as u16,
+                seccomp_notif_resp: size_of::<SeccompNotifResp>() as u16,
+                seccomp_data: size_of::<SeccompCall>() as u16,
+            };
+            uaccess::write(argument, &sizes)?;
+            Ok(0)
+        }
+        SeccompOperation::SECCOMP_GET_ACTION_AVAIL if flags == 0 => {
             let action: u32 = uaccess::read(argument)?;
             match seccomp::knows_action(action) {
                 true => Ok(0),
@@ -47,7 +56,7 @@ pub fn seccomp(operation: u32, flags: u64, argument: u64) -> Result {
 pub fn set_mode(mode: u64, argument: u64) -> Result {
     match mode {
         1 => strict(),
-        2 => filter(0, argument),
+        2 => filter(FilterFlags(0), argument),
         _ => Err(Errno::EINVAL),
     }
 }
@@ -57,31 +66,51 @@ fn strict() -> Result {
     Ok(0)
 }
 
-fn filter(flags: u64, argument: u64) -> Result {
+fn filter(flags: FilterFlags, argument: u64) -> Result {
     // Nothing here speculates past a filter, and what a filter does to a
     // call is on the console with or without the flag that asks for it.
-    let known = FLAG_TSYNC | FLAG_LOG | FLAG_SPEC_ALLOW | FLAG_TSYNC_ESRCH;
-    if flags & !known != 0 {
+    const KNOWN: u64 = FilterFlags::SECCOMP_FILTER_FLAG_TSYNC.0
+        | FilterFlags::SECCOMP_FILTER_FLAG_LOG.0
+        | FilterFlags::SECCOMP_FILTER_FLAG_SPEC_ALLOW.0
+        | FilterFlags::SECCOMP_FILTER_FLAG_NEW_LISTENER.0
+        | FilterFlags::SECCOMP_FILTER_FLAG_TSYNC_ESRCH.0
+        | FilterFlags::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV.0;
+    let everywhere = flags.contains(FilterFlags::SECCOMP_FILTER_FLAG_TSYNC);
+    let plain_error = flags.contains(FilterFlags::SECCOMP_FILTER_FLAG_TSYNC_ESRCH);
+    let listens = flags.contains(FilterFlags::SECCOMP_FILTER_FLAG_NEW_LISTENER);
+    let patient = flags.contains(FilterFlags::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV);
+    // The result is a descriptor or the id of a thread, not either.
+    if flags.0 & !KNOWN != 0 || listens && everywhere && !plain_error || patient && !listens {
         return Err(Errno::EINVAL);
     }
-    let filter = read_filter(argument, flags & FLAG_LOG != 0)?;
-    match seccomp::add_filter(filter, flags & FLAG_TSYNC != 0) {
-        Ok(()) => Ok(0),
-        Err(Refusal::Error(err)) => Err(err),
-        Err(Refusal::Thread(_)) if flags & FLAG_TSYNC_ESRCH != 0 => Err(Errno::ESRCH),
-        Err(Refusal::Thread(tid)) => Ok(process::shown(tid) as u64),
+    let notifier = listens.then(|| Notifier::new(patient));
+    let logs = flags.contains(FilterFlags::SECCOMP_FILTER_FLAG_LOG);
+    let filter = read_filter(argument, logs, notifier.clone())?;
+    let listener = notifier.map(Listener::install).transpose()?;
+    let refusal = match seccomp::add_filter(filter, everywhere) {
+        Ok(()) => return Ok(listener.unwrap_or(0) as u64),
+        Err(refusal) => refusal,
+    };
+    if let Some(fd) = listener {
+        // Another thread may have closed it.
+        let _ = current().thread().files().close(fd);
+    }
+    match refusal {
+        Refusal::Error(err) => Err(err),
+        Refusal::Thread(_) if plain_error => Err(Errno::ESRCH),
+        Refusal::Thread(tid) => Ok(process::shown(tid) as u64),
     }
 }
 
 /// Reads and checks the `struct sock_fprog` at `address`. A filter could trick a program
 /// with more privileges than its caller, so the caller must have given
 /// those up or hold `CAP_SYS_ADMIN`.
-fn read_filter(address: u64, logs: bool) -> Result<Filter> {
+fn read_filter(address: u64, logs: bool, notifier: Option<Arc<Notifier>>) -> Result<Filter> {
     let listing = Listing::read(address)?;
     if !current().thread().no_new_privs() && !process::cred().capable_here(Capability::SysAdmin) {
         return Err(Errno::EACCES);
     }
-    Filter::new(listing.instructions()?, logs)
+    Filter::new(listing.instructions()?, logs, notifier)
 }
 
 /// Whether the call in `frame` may run as far as the thread's filters go.
@@ -143,6 +172,14 @@ fn judge(personality: Personality, frame: &mut TrapFrame, mode: Mode, asks: bool
             return !ends
                 && frame.syscall_number() as i32 >= 0
                 && judge(personality, frame, mode, false);
+        }
+        Action::Ask(notifier) => {
+            let answer = notifier.ask(&describe(personality, number, frame));
+            match answer {
+                Ok(Answer::Continue) => return true,
+                Ok(Answer::Return(value)) => frame.set_return(value),
+                Err(err) => frame.set_return(abi::syscall_return(Err(err))),
+            }
         }
         Action::Fail(errno) => frame.set_return(-i64::from(errno) as u64),
         Action::Trap(data) => {

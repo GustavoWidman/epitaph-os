@@ -72,7 +72,8 @@ pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
         )
     };
     if work != 0 && !enter_slowly(personality, frame) {
-        return None;
+        // A signal may have come while a supervisor was asked.
+        return current().thread().take_restart();
     }
     let result = personality
         .decode_syscall(frame.syscall_number(), frame.syscall_args())

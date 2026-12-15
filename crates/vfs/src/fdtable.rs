@@ -67,6 +67,12 @@ impl Table {
         self.slots[fd].replace(slot)
     }
 
+    /// Fills `fd` and returns what it held. `EBADF` past the limit.
+    fn put_at(&mut self, fd: i32, slot: Slot) -> Result<Option<Slot>> {
+        let fd = u32::try_from(fd).ok().filter(|&fd| fd < self.limit);
+        Ok(self.put(fd.ok_or(Errno::EBADF)? as usize, slot))
+    }
+
     /// Empties `fd`, which must be in range.
     fn take(&mut self, fd: usize) -> Option<Slot> {
         self.free_from = self.free_from.min(fd);
@@ -137,6 +143,14 @@ impl FdTable {
         let fd = table.lowest_free(0)?;
         table.put(fd, Slot { file, cloexec });
         Ok(fd as i32)
+    }
+
+    /// Installs `file` at `fd`, in the place of what is there. `EBADF` for a
+    /// descriptor past the limit.
+    pub fn insert_at(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> Result<i32> {
+        let replaced = self.inner.lock().put_at(fd, Slot { file, cloexec })?;
+        self.closed(replaced);
+        Ok(fd)
     }
 
     pub fn close(&self, fd: i32) -> Result<()> {
@@ -213,11 +227,7 @@ impl FdTable {
         let replaced = {
             let mut table = self.inner.lock();
             let file = table.slot(old)?.file.clone();
-            let new_index = u32::try_from(new)
-                .ok()
-                .filter(|&new| new < table.limit)
-                .ok_or(Errno::EBADF)?;
-            table.put(new_index as usize, Slot { file, cloexec })
+            table.put_at(new, Slot { file, cloexec })?
         };
         self.closed(replaced);
         Ok(new)

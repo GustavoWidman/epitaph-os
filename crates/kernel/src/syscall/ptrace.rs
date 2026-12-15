@@ -10,6 +10,7 @@ use abi::{
         NoteType, PeekSiginfoArgs, RseqConfiguration, SeccompMetadata, SyscallInfo, TraceEvent,
         TraceOptions, TraceRequest, PTRACE_PEEKSIGINFO_SHARED,
     },
+    seccomp::FilterFlags,
     Errno, Iovec, Pod, Siginfo, Signal,
 };
 use ptrace::{Call, CallInfo, CallSide, Outcome, Stop};
@@ -391,7 +392,7 @@ fn filter_metadata(task: &Arc<Task>, size: u64, data: u64) -> Result {
     let metadata = SeccompMetadata {
         filter_off: 0,
         flags: match filter.logs() {
-            true => super::seccomp::FLAG_LOG,
+            true => FilterFlags::SECCOMP_FILTER_FLAG_LOG.0,
             false => 0,
         },
     };
