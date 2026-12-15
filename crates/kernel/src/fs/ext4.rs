@@ -597,6 +597,14 @@ impl Shared {
 
     /// Frees the orphans that nothing holds any more.
     fn reap(&self) {
+        self.reap_unheld();
+        if !self.orphans.lock().is_empty() {
+            vfs::forget_removed();
+            self.reap_unheld();
+        }
+    }
+
+    fn reap_unheld(&self) {
         let doomed: Vec<Arc<Node>> = {
             let mut orphans = self.orphans.lock();
             if orphans.is_empty() {

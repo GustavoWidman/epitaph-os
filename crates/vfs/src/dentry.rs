@@ -10,8 +10,9 @@
 //! The dentries looked up last, on filesystems that ask for it, stay alive
 //! in a ring of [`KEPT`], so walking the same names again finds them instead
 //! of making them anew. A dentry leaves the ring when it is detached, when
-//! `drop_caches` or an unmount empties the ring, or when newer ones push it
-//! out.
+//! `drop_caches` or an unmount empties the ring, when newer ones push it
+//! out, or with [`forget_removed`], which a filesystem calls to free a file
+//! that another mount's dentry was detached from.
 //!
 //! Lock order: a directory's `children` lock is never held while a dentry is
 //! dropped, because the drop takes its parent's `children` lock, and
@@ -88,6 +89,22 @@ pub(crate) fn forget_kept() {
     let out: Vec<Arc<Dentry>> = {
         let mut ring = RING.lock();
         let out: Vec<Arc<Dentry>> = ring.iter_mut().filter_map(Option::take).collect();
+        for dentry in &out {
+            dentry.kept_at.store(0, Ordering::Relaxed);
+        }
+        out
+    };
+    drop(out);
+}
+
+/// Lets go of every dentry the ring keeps of a file without a name.
+pub fn forget_removed() {
+    let out: Vec<Arc<Dentry>> = {
+        let mut ring = RING.lock();
+        let removed = ring
+            .iter_mut()
+            .filter_map(|slot| slot.take_if(|dentry| dentry.inode.metadata().nlink == 0));
+        let out: Vec<Arc<Dentry>> = removed.collect();
         for dentry in &out {
             dentry.kept_at.store(0, Ordering::Relaxed);
         }
