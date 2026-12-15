@@ -32,22 +32,31 @@ pub const RTM_GETNEIGH: u16 = 30;
 pub const IFLA_ADDRESS: u16 = 1;
 pub const IFLA_IFNAME: u16 = 3;
 pub const IFLA_MTU: u16 = 4;
+pub const IFLA_PROMISCUITY: u16 = 30;
 pub const IFA_ADDRESS: u16 = 1;
 pub const IFA_LOCAL: u16 = 2;
+pub const IFA_CACHEINFO: u16 = 6;
 pub const RTA_DST: u16 = 1;
 pub const RTA_OIF: u16 = 4;
+pub const RTA_PREFSRC: u16 = 7;
+pub const RTA_TABLE: u16 = 15;
 
+pub const RTMGRP_LINK: u32 = 0x1;
 pub const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+pub const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 pub const RT_TABLE_MAIN: u8 = 254;
 pub const RTPROT_STATIC: u8 = 4;
 pub const RT_SCOPE_LINK: u8 = 253;
 pub const RT_SCOPE_HOST: u8 = 254;
 pub const RTN_UNICAST: u8 = 1;
+pub const RTN_LOCAL: u8 = 2;
+pub const IFA_F_SECONDARY: u8 = 0x1;
 
 pub const NUD_NOARP: u16 = 0x40;
 
 pub const ENODEV: i32 = 19;
 pub const EADDRNOTAVAIL: i32 = 99;
+pub const ERANGE: i32 = 34;
 
 /// `struct sockaddr_nl`.
 #[repr(C)]
@@ -204,6 +213,12 @@ pub fn open(groups: u32) -> OwnedFd {
 pub fn receive(fd: &OwnedFd) -> Vec<Message> {
     let mut buf = vec![0; 65536];
     let n = must(recv(fd, &mut buf, 0), "recv of a netlink reply");
+    parse(&buf[..n])
+}
+
+/// The messages of one datagram.
+pub fn parse(buf: &[u8]) -> Vec<Message> {
+    let n = buf.len();
     let mut messages = Vec::new();
     let mut at = 0;
     while at + 16 <= n {
@@ -277,4 +292,16 @@ pub fn ask(fd: &OwnedFd, request: Request, kind: u16, seq: u32) -> i32 {
         ));
     }
     code
+}
+
+/// The link of interface `index`, which a request for that one returns.
+pub fn link_of(fd: &OwnedFd, index: c_int, seq: u32) -> Message {
+    let mut fixed = ifinfomsg(AF_UNSPEC as u8);
+    fixed[4..8].copy_from_slice(&index.to_ne_bytes());
+    Request::new(RTM_GETLINK, 0, seq, &fixed).send(fd);
+    let mut messages = receive(fd);
+    match messages.pop() {
+        Some(link) if link.kind == RTM_NEWLINK && link.seq == seq && messages.is_empty() => link,
+        _ => fail(format!("RTM_GETLINK of index {index} gave no link")),
+    }
 }
