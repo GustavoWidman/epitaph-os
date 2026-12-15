@@ -10,7 +10,7 @@ pub(crate) use self::image::image;
 pub(crate) use self::qemu::{
     linux_command, prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test,
     run_qemu, scaled, spawn_stderr_reader, spawn_stdout_reader, QemuOutput, DEFAULT_CPUS,
-    DEFAULT_MEMORY,
+    DEFAULT_MEMORY, HEADLESS,
 };
 
 pub(crate) fn build(target: Target) -> Result<(), String> {

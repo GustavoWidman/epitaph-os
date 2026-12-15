@@ -24,6 +24,15 @@ const X86_64_CPU: &str = "qemu64,+rdrand,+smep,+smap";
 /// Privileged Access Never.
 const AARCH64_CPU: &str = "neoverse-n1";
 
+/// No window, the serial console on this terminal and QEMU's monitor behind
+/// Ctrl-A: `x` quits, `b` sends a break and `c` switches to the monitor.
+/// Every other key, Ctrl-C too, goes to the machine.
+const INTERACTIVE: [&str; 4] = ["-display", "none", "-serial", "mon:stdio"];
+
+/// No window, the serial console on QEMU's stdin and stdout, and a machine
+/// that exits instead of rebooting.
+pub(crate) const HEADLESS: [&str; 5] = ["-display", "none", "-serial", "stdio", "-no-reboot"];
+
 /// Builds the boot image from the current tree, then boots it with the
 /// serial console on this terminal.
 pub(super) fn run_qemu(target: Target, cpus: u32) -> Result<(), String> {
@@ -40,6 +49,7 @@ pub(super) fn run_qemu(target: Target, cpus: u32) -> Result<(), String> {
         DEFAULT_MEMORY,
         cpus,
     )?
+    .args(INTERACTIVE)
     .status()
     .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;
 
@@ -111,8 +121,6 @@ pub(crate) fn qemu_command(
                 X86_64_CPU,
                 "-m",
                 memory,
-                "-serial",
-                "stdio",
                 "-drive",
                 &format!(
                     "if=pflash,format=raw,readonly=on,file={}",
@@ -143,8 +151,6 @@ pub(crate) fn qemu_command(
                 AARCH64_CPU,
                 "-m",
                 memory,
-                "-serial",
-                "stdio",
                 "-drive",
                 &format!(
                     "if=pflash,format=raw,readonly=on,file={}",
@@ -172,8 +178,8 @@ pub(crate) fn qemu_command(
 }
 
 /// `disk` read-write on a virtio-blk PCI device: each boot has a copy of
-/// its own, which the host checks once the machine is off. Placed before every other virtio-blk PCI device, it enumerates
-/// first and is `/dev/vda`.
+/// its own, which the host checks once the machine is off. Placed before
+/// every other virtio-blk PCI device, it enumerates first and is `/dev/vda`.
 fn data_disk_args(disk: Option<&Path>) -> Result<Vec<String>, String> {
     let Some(disk) = disk else {
         return Ok(Vec::new());
@@ -240,8 +246,6 @@ pub(crate) fn linux_command(
     command.args([
         "-m",
         memory,
-        "-serial",
-        "stdio",
         "-kernel",
         path_as_str(&kernel)?,
         "-initrd",
