@@ -14,6 +14,7 @@
 pub mod aarch64;
 mod consts;
 mod generated;
+pub mod ipc;
 mod personality;
 mod pod;
 mod syscall;

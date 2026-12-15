@@ -1,5 +1,6 @@
 //! Layouts specific to [`Personality::LinuxX86_64`](crate::Personality::LinuxX86_64).
 
+use crate::ipc::IpcPerm;
 use crate::pod::{offsets, pod};
 use crate::types::SigaltStack;
 
@@ -146,3 +147,18 @@ offsets!(Ucontext {
     uc_mcontext: 40,
     uc_sigmask: 296
 });
+
+pod! {
+    /// `struct semid64_ds`.
+    pub struct SemidDs {
+        pub sem_perm: IpcPerm,
+        pub sem_otime: i64,
+        pub __unused1: u64,
+        pub sem_ctime: i64,
+        pub __unused2: u64,
+        pub sem_nsems: u64,
+        pub __unused3: u64,
+        pub __unused4: u64,
+    }
+    size = 104;
+}

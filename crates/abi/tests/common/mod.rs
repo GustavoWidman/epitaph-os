@@ -62,6 +62,15 @@ impl CheckFile {
         }
     }
 
+    /// Adds a header without the lines that include another one, which is
+    /// not among the kernel's.
+    pub fn header_without(&mut self, path: &str, include: &str) {
+        let text = read_header(self.personality, path);
+        let line = format!("#include <{include}>");
+        assert!(text.contains(&line), "{path} does not include {include}");
+        self.source += &text.replace(&line, "");
+    }
+
     pub fn value(&mut self, name: &str, value: i64) {
         let _ = writeln!(
             self.source,
