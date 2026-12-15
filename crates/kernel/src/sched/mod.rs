@@ -418,7 +418,8 @@ pub(crate) fn on_timer_interrupt() {
         }
     }
     let mut sched = cpu.sched.lock();
-    if sched.slice_end.is_some_and(|end| end <= now) {
+    // A slice that ends while nothing waits ends once something does.
+    if sched.slice_end.is_some_and(|end| end <= now) && !sched.queue.is_empty() {
         sched.slice_end = None;
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
@@ -476,6 +477,10 @@ fn schedule() {
     let prev_idle = sched.is_idle(prev);
     let stays = prev_idle || unsafe { (*prev).affinity() }.contains(cpu.id);
     if prev_state == State::Running && stays && sched.queue.is_empty() {
+        // A slice that is over stays so for the next task that comes.
+        if !prev_idle && sched.slice_end.is_none() {
+            sched.slice_end = Some(time::now());
+        }
         drop(sched);
         CurrentArch::cpu().restore_interrupts(interrupts);
         return;
