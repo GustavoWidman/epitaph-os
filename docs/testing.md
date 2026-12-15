@@ -154,7 +154,7 @@ The runner starts and stops the kernel's profile around each test through `/proc
 ```
 \x1eEPP start cpus=4 ns=11100000 period=97007
 \x1eEPP interrupts <count> <ns>
-\x1eEPP work <system call|page-fault> <count> <ns>
+\x1eEPP work <system call|page-fault|page-read> <count> <ns>
 \x1eEPP sample <samples> <task> <work> user
 \x1eEPP sample <samples> <task> <work> <link register or 0> <pc> <return address>...
 \x1eEPP end

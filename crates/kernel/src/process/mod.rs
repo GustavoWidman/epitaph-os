@@ -64,9 +64,10 @@ use crate::{
     cgroup::memory::{self, Preference},
     mm::{
         tlb::Root,
-        user::{self, AddressSpace},
+        user::{self, AddressSpace, Missing},
     },
     poll::Head,
+    profile::{self, Work},
     sched::{self, Split, Task, WaitQueue},
     sync::IrqSpinLock,
     terminal::job::Controlling,
@@ -528,8 +529,9 @@ impl Mm {
                 let result = f(&mut space);
                 (result, space.take_missing())
             };
+            let read = |missing: &Missing| profile::measure(Work::PAGE_READ, || missing.resolve());
             match missing {
-                Some(missing) if missing.resolve().is_ok() => memory::fault_read(),
+                Some(missing) if read(&missing).is_ok() => memory::fault_read(),
                 _ => return result,
             }
         }

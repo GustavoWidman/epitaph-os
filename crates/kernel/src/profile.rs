@@ -51,8 +51,10 @@ pub(crate) struct Work(u16);
 
 impl Work {
     pub(crate) const PAGE_FAULT: Self = Self(Sysno::COUNT as u16);
-    /// Neither a system call nor a page fault.
-    const OTHER: Self = Self(Self::PAGE_FAULT.0 + 1);
+    /// Reading a page in for a fault, part of what the fault takes.
+    pub(crate) const PAGE_READ: Self = Self(Self::PAGE_FAULT.0 + 1);
+    /// None of these.
+    const OTHER: Self = Self(Self::PAGE_READ.0 + 1);
     const KINDS: usize = Self::OTHER.0 as usize + 1;
 
     pub(crate) fn call(sysno: Sysno) -> Self {
@@ -64,8 +66,11 @@ impl core::fmt::Display for Work {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match Sysno::ALL.get(usize::from(self.0)) {
             Some(sysno) => write!(f, "{sysno:?}"),
-            None if *self == Self::PAGE_FAULT => f.write_str("page-fault"),
-            None => f.write_str("other"),
+            None => f.write_str(match *self {
+                Self::PAGE_FAULT => "page-fault",
+                Self::PAGE_READ => "page-read",
+                _ => "other",
+            }),
         }
     }
 }
@@ -257,18 +262,19 @@ impl Interrupt {
     }
 }
 
-/// Runs `body`, which does `work` for the calling task, and measures it.
+/// Runs `body`, which does `work` for the calling task, perhaps as part of
+/// other work, and measures it.
 pub(crate) fn measure<R>(work: Work, body: impl FnOnce() -> R) -> R {
     if !ON {
         return body();
     }
     // Not held over `body`, which may never return.
-    let set = |work: Work| sched::current().work.0.store(work.0, Ordering::Relaxed);
-    set(work);
+    let set = |work: u16| sched::current().work.0.swap(work, Ordering::Relaxed);
+    let outer = set(work.0);
     let start = time::now().as_nanos();
     let result = body();
     let spent = time::now().as_nanos() - start;
-    set(Work::OTHER);
+    set(outer);
     if RUNNING.load(Ordering::Relaxed) {
         let mut seen = percpu::this().profile.seen.lock();
         seen.work[usize::from(work.0)].add(spent);
