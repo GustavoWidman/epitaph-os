@@ -130,6 +130,19 @@ pub mod ifla_macvlan {
     pub const FLAGS: u16 = 2;
 }
 
+/// `IFLA_INFO_DATA` of a `tun`, which is only told.
+pub mod ifla_tun {
+    pub const OWNER: u16 = 1;
+    pub const GROUP: u16 = 2;
+    pub const TYPE: u16 = 3;
+    pub const PI: u16 = 4;
+    pub const VNET_HDR: u16 = 5;
+    pub const PERSIST: u16 = 6;
+    pub const MULTI_QUEUE: u16 = 7;
+    pub const NUM_QUEUES: u16 = 8;
+    pub const NUM_DISABLED_QUEUES: u16 = 9;
+}
+
 /// `IFLA_INFO_DATA` of a `bridge`.
 pub mod ifla_br {
     pub const FORWARD_DELAY: u16 = 1;

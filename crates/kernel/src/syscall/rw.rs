@@ -312,7 +312,7 @@ fn write_from(
             return Err(Errno::EFAULT);
         }
         match at {
-            None => file.write_as(flags, &chunk),
+            None => file.write_owned(flags, chunk),
             Some(at) => file.pwrite_as(flags, &chunk, at),
         }
     };

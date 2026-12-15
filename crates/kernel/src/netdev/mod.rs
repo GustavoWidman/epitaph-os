@@ -1,6 +1,6 @@
 //! Network interfaces: `lo`, an `eth` interface for each network card,
 //! pairs of `veth` ones, and those made of others or of nothing: `bridge`,
-//! `vlan`, `macvlan` and `dummy`.
+//! `vlan`, `macvlan` and `dummy`, and the TUN and TAP devices of programs.
 //!
 //! A [`Port`] holds what never changes about a link, its kind and device,
 //! and what the packet path counts on it, one set of counters per CPU. An
@@ -35,6 +35,7 @@ pub mod netlink;
 pub mod packet;
 pub mod proc;
 pub mod socket;
+pub mod tun;
 pub mod veth;
 pub mod virtio_net;
 pub mod vlan;
@@ -241,6 +242,7 @@ pub enum What<'a> {
     Bridge(&'a bridge::Bridge),
     Vlan(&'a vlan::Vlan),
     Macvlan(&'a macvlan::Macvlan),
+    Tun(&'a tun::Tun),
 }
 
 impl What<'_> {
@@ -253,6 +255,7 @@ impl What<'_> {
             What::Bridge(_) => "bridge",
             What::Vlan(_) => "vlan",
             What::Macvlan(_) => "macvlan",
+            What::Tun(_) => "tun",
         })
     }
 }
@@ -398,7 +401,12 @@ impl Port {
     }
 
     pub fn is_up(&self) -> bool {
-        self.link().is_some_and(|link| link.is_up())
+        self.place.get().is_some_and(|place| {
+            let config = place.net.config();
+            let here = |link: &&Link| core::ptr::eq(&*link.interface.port, self);
+            let link = config.link(place.index).filter(here);
+            link.is_some_and(Link::is_up)
+        })
     }
 
     pub fn carrier(&self) -> bool {
@@ -427,6 +435,14 @@ impl Port {
     pub fn announce(&self) {
         if let Some(place) = self.place.get() {
             place.net.link_changed(place.index);
+        }
+    }
+
+    /// The bytes `frame` has on this link.
+    pub fn length_of(&self, frame: &Frame) -> usize {
+        match self.kind {
+            Kind::Bare => frame.packet.len(),
+            _ => frame.len(),
         }
     }
 

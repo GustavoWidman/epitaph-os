@@ -114,7 +114,7 @@ impl NsFile {
 
 /// Opens the file of `namespace`, and returns the descriptor, which
 /// `execve` closes.
-fn install(namespace: Namespace) -> Result<u64> {
+pub fn install(namespace: Namespace) -> Result<u64> {
     let file = OpenFile::of_kernel(file(namespace), &process::cred(), OpenFlags::O_RDONLY)?;
     Ok(current().thread().files().insert(file, true)? as u64)
 }
