@@ -7,7 +7,7 @@
 use alloc::collections::BTreeMap;
 
 use abi::Errno;
-use cred::Cred;
+use cred::{Cred, UserNs};
 
 use super::{Perm, Result, IPC_PRIVATE};
 
@@ -23,6 +23,8 @@ const IPC_CREAT: u32 = 0o1000;
 const IPC_EXCL: u32 = 0o2000;
 
 pub struct Ids<T> {
+    /// The user namespace whose administrators may use every object.
+    owner: UserNs,
     entries: BTreeMap<u32, Entry<T>>,
     /// The place to try first for the next object.
     next: u32,
@@ -36,12 +38,6 @@ struct Entry<T> {
     object: T,
 }
 
-impl<T> Default for Ids<T> {
-    fn default() -> Self {
-        Ids::new()
-    }
-}
-
 fn id_of(index: u32, sequence: u32) -> i32 {
     (sequence << INDEX_BITS | index) as i32
 }
@@ -52,13 +48,18 @@ fn index_of(id: i32) -> Result<u32> {
 }
 
 impl<T> Ids<T> {
-    pub const fn new() -> Ids<T> {
+    pub const fn new(owner: UserNs) -> Ids<T> {
         Ids {
+            owner,
             entries: BTreeMap::new(),
             next: 0,
             last: None,
             sequence: 0,
         }
+    }
+
+    pub fn owner(&self) -> &UserNs {
+        &self.owner
     }
 
     pub fn len(&self) -> usize {
@@ -96,7 +97,7 @@ impl<T> Ids<T> {
         if !suits(&entry.object) {
             return Err(Errno::EINVAL);
         }
-        if !entry.perm.allows(cred, flags & 0o777) {
+        if !entry.perm.allows(cred, flags & 0o777, &self.owner) {
             return Err(Errno::EACCES);
         }
         Ok(Some(id_of(index, entry.sequence)))
@@ -151,18 +152,16 @@ impl<T> Ids<T> {
 
     /// The object `id` if `cred` has the rights `want`.
     pub fn access(&mut self, id: i32, cred: &Cred, want: u32) -> Result<(&mut Perm, &mut T)> {
-        let (perm, object) = self.get_mut(id)?;
-        match perm.allows(cred, want) {
-            true => Ok((perm, object)),
+        match self.get(id)?.0.allows(cred, want, &self.owner) {
+            true => self.get_mut(id),
             false => Err(Errno::EACCES),
         }
     }
 
     /// The object `id` if `cred` may change its owner and remove it.
     pub fn own(&mut self, id: i32, cred: &Cred) -> Result<(&mut Perm, &mut T)> {
-        let (perm, object) = self.get_mut(id)?;
-        match perm.owned_by(cred) {
-            true => Ok((perm, object)),
+        match self.get(id)?.0.owned_by(cred, &self.owner) {
+            true => self.get_mut(id),
             false => Err(Errno::EPERM),
         }
     }
@@ -212,7 +211,7 @@ mod tests {
 
     #[test]
     fn ids_of_the_gone_name_nothing_else() {
-        let mut ids = Ids::default();
+        let mut ids = Ids::new(UserNs::INITIAL);
         let first = add(&mut ids, 0, 1);
         assert_eq!(ids.remove(first), Ok(1));
         assert_eq!(ids.get(first).err(), Some(Errno::EINVAL));
@@ -230,7 +229,7 @@ mod tests {
 
     #[test]
     fn keys_find_objects() {
-        let mut ids = Ids::default();
+        let mut ids = Ids::new(UserNs::INITIAL);
         let (owner, other) = (Cred::user(1, 1), Cred::user(2, 2));
         let find = |ids: &Ids<u32>, key, flags, cred| ids.find(key, flags, cred, |it| *it == 5);
         assert_eq!(find(&ids, 9, 0o600, &owner), Err(Errno::ENOENT));
@@ -247,7 +246,7 @@ mod tests {
 
     #[test]
     fn rights_are_checked() {
-        let mut ids = Ids::default();
+        let mut ids = Ids::new(UserNs::INITIAL);
         let id = add(&mut ids, 0, 1);
         let (owner, other) = (Cred::user(1, 1), Cred::user(2, 2));
         assert!(ids.access(id, &owner, READ | WRITE).is_ok());
@@ -258,7 +257,7 @@ mod tests {
 
     #[test]
     fn the_table_fills_up() {
-        let mut ids = Ids::default();
+        let mut ids = Ids::new(UserNs::INITIAL);
         let perm = Perm::new(0, &Cred::root(), 0);
         for at in 0..100 {
             let id = ids.insert(100, perm, at).unwrap();

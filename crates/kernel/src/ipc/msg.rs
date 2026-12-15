@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec::Vec};
 pub use ::ipc::msg::{Message, Want};
 use ::ipc::{msg::Queue, Ids, Perm, READ, WRITE};
 use abi::Errno;
-use cred::Capability;
+use cred::{Capability, UserNs};
 
 use super::{now, Limit};
 use crate::{
@@ -93,9 +93,9 @@ impl Shared {
 }
 
 impl Queues {
-    pub(super) const fn new() -> Queues {
+    pub(super) const fn new(owner: UserNs) -> Queues {
         Queues {
-            table: IrqSpinLock::new(Ids::new()),
+            table: IrqSpinLock::new(Ids::new(owner)),
             message: Limit::new(8192),
             room: Limit::new(16384),
             count: Limit::new(32000),

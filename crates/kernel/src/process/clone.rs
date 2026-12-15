@@ -45,11 +45,8 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_INTO_CGROUP.0
     | namespace::KINDS;
 /// Namespaces, which the kernel does not have.
-const NAMESPACES: u64 = CloneFlags::CLONE_NEWCGROUP.0
-    | CloneFlags::CLONE_NEWUTS.0
-    | CloneFlags::CLONE_NEWIPC.0
-    | CloneFlags::CLONE_NEWNET.0
-    | CloneFlags::CLONE_NEWTIME.0;
+const NAMESPACES: u64 =
+    CloneFlags::CLONE_NEWCGROUP.0 | CloneFlags::CLONE_NEWNET.0 | CloneFlags::CLONE_NEWTIME.0;
 
 /// A `clone` or `clone3` request in one form.
 #[derive(Clone, Debug, Default)]
@@ -92,6 +89,10 @@ impl CloneArgs {
         // Threads of one process are in the same.
         let of_process = CloneFlags::CLONE_NEWUSER.0 | CloneFlags::CLONE_NEWPID.0;
         if self.flags & of_process != 0 && self.has(CloneFlags::CLONE_THREAD) {
+            return Err(Errno::EINVAL);
+        }
+        // Semaphores of one namespace are no business of those of another.
+        if self.has(CloneFlags::CLONE_NEWIPC) && self.has(CloneFlags::CLONE_SYSVSEM) {
             return Err(Errno::EINVAL);
         }
         if self.has(CloneFlags::CLONE_SIGHAND) && !self.has(CloneFlags::CLONE_VM) {
@@ -192,7 +193,6 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             personality: parent.personality(),
             rlimits: *parent.rlimits.lock(),
             signal_handlers: handlers,
-            ipc: parent.ipc(),
         };
         let child = Process::new(identity.clone(), birth);
         job::inherit(parent, &child);

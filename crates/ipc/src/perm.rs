@@ -1,6 +1,6 @@
 //! Who may use an object.
 
-use cred::{Capability, Cred};
+use cred::{Capability, Cred, UserNs};
 
 /// The key that names nothing.
 pub const IPC_PRIVATE: i32 = 0;
@@ -36,8 +36,8 @@ impl Perm {
     }
 
     /// Whether `cred` has the rights `want`, which holds them in the bits
-    /// of any class.
-    pub fn allows(&self, cred: &Cred, want: u32) -> bool {
+    /// of any class, in an IPC namespace of `owner`.
+    pub fn allows(&self, cred: &Cred, want: u32, owner: &UserNs) -> bool {
         let want = (want >> 6 | want >> 3 | want) & 7;
         let granted = if cred.euid == self.cuid || cred.euid == self.uid {
             self.mode >> 6
@@ -46,12 +46,15 @@ impl Perm {
         } else {
             self.mode
         };
-        want & !granted == 0 || cred.capable(Capability::IpcOwner)
+        want & !granted == 0 || cred.capable_in(owner, Capability::IpcOwner)
     }
 
-    /// Whether `cred` may change who owns the object, and remove it.
-    pub fn owned_by(&self, cred: &Cred) -> bool {
-        cred.euid == self.cuid || cred.euid == self.uid || cred.capable(Capability::SysAdmin)
+    /// Whether `cred` may change who owns the object, and remove it, in an
+    /// IPC namespace of `owner`.
+    pub fn owned_by(&self, cred: &Cred, owner: &UserNs) -> bool {
+        cred.euid == self.cuid
+            || cred.euid == self.uid
+            || cred.capable_in(owner, Capability::SysAdmin)
     }
 
     /// Gives the object to another user and group, with new permissions.
@@ -65,19 +68,21 @@ impl Perm {
 mod tests {
     use super::*;
 
+    const HOST: UserNs = UserNs::INITIAL;
+
     #[test]
     fn the_class_of_the_caller_decides() {
         let creator = Cred::user(1000, 100);
         let mut perm = Perm::new(7, &creator, 0o640);
-        assert!(perm.allows(&creator, READ | WRITE));
-        assert!(perm.allows(&Cred::user(1001, 100), READ));
-        assert!(!perm.allows(&Cred::user(1001, 100), WRITE));
-        assert!(!perm.allows(&Cred::user(1001, 101), READ));
-        assert!(perm.allows(&Cred::user(1001, 101), 0));
-        assert!(perm.allows(&Cred::root(), READ | WRITE));
+        assert!(perm.allows(&creator, READ | WRITE, &HOST));
+        assert!(perm.allows(&Cred::user(1001, 100), READ, &HOST));
+        assert!(!perm.allows(&Cred::user(1001, 100), WRITE, &HOST));
+        assert!(!perm.allows(&Cred::user(1001, 101), READ, &HOST));
+        assert!(perm.allows(&Cred::user(1001, 101), 0, &HOST));
+        assert!(perm.allows(&Cred::root(), READ | WRITE, &HOST));
         // The bits of the owner count for it even when others have more.
         perm.mode = 0o066;
-        assert!(!perm.allows(&creator, READ));
+        assert!(!perm.allows(&creator, READ, &HOST));
     }
 
     #[test]
@@ -86,10 +91,10 @@ mod tests {
         let other = Cred::user(1001, 101);
         let mut perm = Perm::new(7, &creator, 0o600);
         perm.mode |= 0o1000;
-        assert!(!perm.owned_by(&other));
+        assert!(!perm.owned_by(&other, &HOST));
         perm.change(1001, 101, 0o7600);
-        assert!(perm.owned_by(&other) && perm.owned_by(&creator));
-        assert!(perm.allows(&creator, WRITE) && perm.allows(&other, WRITE));
+        assert!(perm.owned_by(&other, &HOST) && perm.owned_by(&creator, &HOST));
+        assert!(perm.allows(&creator, WRITE, &HOST) && perm.allows(&other, WRITE, &HOST));
         assert_eq!(perm.mode, 0o1600, "the flags are not the owner's to change");
     }
 }

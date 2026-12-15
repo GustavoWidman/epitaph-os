@@ -1,31 +1,24 @@
 //! `/proc/sysvipc`, and the limits in `/proc/sys/kernel` and
 //! `/proc/sys/fs/mqueue`, of the reader's namespace.
 
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String};
 use core::{ops::RangeInclusive, str::FromStr};
 
 use ::ipc::mq::{LONGEST_MESSAGE, MOST_MESSAGES};
 use abi::Errno;
 
 use super::{Limit, Namespace};
-use crate::{
-    mm::PAGE_SIZE,
-    process::{self, current},
-};
+use crate::{mm::PAGE_SIZE, process};
 
 /// The places in a table, which bound how many objects there can be.
 const PLACES: u64 = 1 << ::ipc::INDEX_BITS;
-
-fn namespace() -> Arc<Namespace> {
-    current().process().ipc()
-}
 
 pub fn shm() -> String {
     let mut text = String::from(
         "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  \
          cgid      atime      dtime      ctime                   rss                  swap\n",
     );
-    for (id, perm, it) in namespace().shm.list() {
+    for (id, perm, it) in Namespace::current().shm.list() {
         text += &format!(
             "{:10} {id:10}  {:4o} {:21} {:5} {:5}  {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10} \
              {:21} {:21}\n",
@@ -53,7 +46,7 @@ pub fn sem() -> String {
     let mut text = String::from(
         "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
     );
-    for (id, it) in namespace().sem.list() {
+    for (id, it) in Namespace::current().sem.list() {
         let perm = it.perm;
         text += &format!(
             "{:10} {id:10}  {:4o} {:10} {:5} {:5} {:5} {:5} {:10} {:10}\n",
@@ -76,7 +69,7 @@ pub fn msg() -> String {
         "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      \
          stime      rtime      ctime\n",
     );
-    for (id, it) in namespace().msg.list() {
+    for (id, it) in Namespace::current().msg.list() {
         let (perm, times) = (it.perm, it.times);
         text += &format!(
             "{:10} {id:10}  {:4o}  {:10} {:10} {:5} {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10}\n",
@@ -99,7 +92,7 @@ pub fn msg() -> String {
 }
 
 fn show(limit: fn(&Namespace) -> &Limit) -> String {
-    format!("{}\n", limit(&namespace()).get())
+    format!("{}\n", limit(&Namespace::current()).get())
 }
 
 /// Sets the limit to the number in `text`, which is one of `allowed`.
@@ -114,7 +107,7 @@ fn set(
             .trim(),
     );
     let number = number.filter(|number| allowed.contains(number));
-    limit(&namespace()).set(number.ok_or(Errno::EINVAL)?);
+    limit(&Namespace::current()).set(number.ok_or(Errno::EINVAL)?);
     Ok(())
 }
 
@@ -173,7 +166,7 @@ limit!(mq_queues_max, set_mq_queues_max, mqueue.count, 0..=INT_MAX);
 /// `/proc/sys/kernel/sem`: the semaphores in a set and in all, the
 /// operations in a call, and the sets.
 pub fn sem_limits() -> String {
-    let sem = &namespace().sem;
+    let sem = &Namespace::current().sem;
     let [per_set, all, ops, count] = [&sem.per_set, &sem.all, &sem.ops, &sem.count].map(Limit::get);
     format!("{per_set}\t{all}\t{ops}\t{count}\n")
 }
@@ -181,7 +174,7 @@ pub fn sem_limits() -> String {
 /// Sets the limits from the first on, as many as `text` has.
 pub fn set_sem_limits(text: &[u8]) -> vfs::Result<()> {
     let text = core::str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
-    let sem = &namespace().sem;
+    let sem = &Namespace::current().sem;
     let limits = [
         (&sem.per_set, INT_MAX),
         (&sem.all, INT_MAX),

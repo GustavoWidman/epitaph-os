@@ -55,6 +55,9 @@ pub fn unshare(mut flags: u64) -> Result {
     if has(CloneFlags::CLONE_FILES) {
         thread.unshare_files();
     }
+    if has(CloneFlags::CLONE_SYSVSEM) || has(CloneFlags::CLONE_NEWIPC) {
+        thread.leave_semaphores();
+    }
     thread.set_places(fs, namespaces);
     become_member(cred)?;
     Ok(0)
@@ -126,11 +129,22 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
                 }
                 new.pids = ns;
             }
+            Namespace::Uts(ns) => {
+                may_enter(&cred, &ns.origin.owner)?;
+                new.uts = ns;
+            }
+            Namespace::Ipc(ns) => {
+                may_enter(&cred, &ns.origin.owner)?;
+                new.ipc = ns;
+            }
         }
     }
     let fs = thread.fs();
     if let Some(root) = root {
         fs.enter(root);
+    }
+    if !Arc::ptr_eq(&new.ipc, &thread.namespaces().ipc) {
+        thread.leave_semaphores();
     }
     thread.set_places(fs, Arc::new(new));
     become_member(cred)?;

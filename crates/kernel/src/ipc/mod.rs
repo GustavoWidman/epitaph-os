@@ -3,8 +3,7 @@
 //! segments, the threads that wait for semaphores and messages, the `mqueue`
 //! filesystem, and the files in `/proc`.
 //!
-//! Everything lives in a [`Namespace`], which a process has from its parent
-//! and which nothing reaches another way.
+//! Everything lives in a [`Namespace`], and nothing reaches it another way.
 
 pub mod mqueue;
 pub mod msg;
@@ -15,13 +14,19 @@ pub mod shm;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use abi::Errno;
+use cred::{Cred, NsKind};
 use spin::Once;
 use vfs::Path;
 
-use crate::{fs::vfs, time};
+use crate::{fs::vfs, namespace::Origin, process::current, time};
+
+/// The number Linux keeps for the initial namespace.
+const INITIAL: u32 = 0xefffffff;
 
 /// The IPC objects some processes share, and the limits on them.
 pub struct Namespace {
+    pub origin: Origin,
     pub shm: shm::Segments,
     pub sem: sem::Sets,
     pub msg: msg::Queues,
@@ -31,12 +36,28 @@ pub struct Namespace {
 }
 
 impl Namespace {
-    pub fn new() -> Arc<Namespace> {
+    pub fn initial() -> Arc<Namespace> {
+        Namespace::with_origin(Origin::initial(INITIAL))
+    }
+
+    /// One without objects, for a thread with `cred`.
+    pub fn new(cred: &Cred) -> Result<Arc<Namespace>, Errno> {
+        Origin::new(NsKind::Ipc, cred).map(Namespace::with_origin)
+    }
+
+    /// That of the calling thread.
+    pub fn current() -> Arc<Namespace> {
+        current().thread().namespaces().ipc.clone()
+    }
+
+    fn with_origin(origin: Origin) -> Arc<Namespace> {
+        let owner = &origin.owner;
         Arc::new(Namespace {
-            shm: shm::Segments::new(),
-            sem: sem::Sets::new(),
-            msg: msg::Queues::new(),
-            mqueue: mqueue::Queues::new(),
+            shm: shm::Segments::new(owner.clone()),
+            sem: sem::Sets::new(owner.clone()),
+            msg: msg::Queues::new(owner.clone()),
+            mqueue: mqueue::Queues::new(owner),
+            origin,
             queues_root: Once::new(),
         })
     }

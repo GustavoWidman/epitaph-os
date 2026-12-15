@@ -6,7 +6,9 @@
 //! namespace owns the others made in it: a capability over one of them is a
 //! capability over its owner.
 
+mod origin;
 mod pid;
+mod uts;
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -15,8 +17,12 @@ use abi::{CloneFlags, Errno};
 use cred::{Capability, Cred, NsKind, UserNs};
 use vfs::{FsContext, MountNs, Path};
 
-pub use self::pid::{Identity, PidNs};
-use crate::process::Process;
+pub use self::{
+    origin::Origin,
+    pid::{Identity, PidNs},
+    uts::{Name, UtsNs, NAME_MAX},
+};
+use crate::{ipc, process::Process};
 
 /// What a thread sees the system through.
 #[derive(Clone)]
@@ -24,6 +30,8 @@ pub struct Namespaces {
     pub mounts: Arc<MountNs>,
     /// The one its children go into. It is in that of its process itself.
     pub pids: PidNs,
+    pub uts: Arc<UtsNs>,
+    pub ipc: Arc<ipc::Namespace>,
 }
 
 /// One namespace of any kind, as its file in `/proc/<pid>/ns` stands for it.
@@ -32,13 +40,18 @@ pub enum Namespace {
     User(UserNs),
     Mount(Arc<MountNs>),
     Pid(PidNs),
+    Uts(Arc<UtsNs>),
+    Ipc(Arc<ipc::Namespace>),
 }
 
 /// The flags that ask `clone` and `unshare` for namespaces this makes.
-pub const KINDS: u64 =
-    CloneFlags::CLONE_NEWNS.0 | CloneFlags::CLONE_NEWUSER.0 | CloneFlags::CLONE_NEWPID.0;
+pub const KINDS: u64 = CloneFlags::CLONE_NEWNS.0
+    | CloneFlags::CLONE_NEWUSER.0
+    | CloneFlags::CLONE_NEWPID.0
+    | CloneFlags::CLONE_NEWUTS.0
+    | CloneFlags::CLONE_NEWIPC.0;
 
-/// The number Linux keeps for the initial pid namespace.
+/// The number Linux keeps for the initial one.
 const INITIAL_PID: u32 = 0xeffffffc;
 
 /// The number of the next namespace, past those that Linux keeps for the
@@ -49,18 +62,20 @@ pub fn next_inode() -> u32 {
 }
 
 /// The links of `/proc/<pid>/ns`, by name.
-pub const LINKS: [&str; 4] = ["mnt", "pid", "pid_for_children", "user"];
+pub const LINKS: [&str; 6] = ["ipc", "mnt", "pid", "pid_for_children", "user", "uts"];
 
 impl Namespaces {
     /// What link `index` of [`LINKS`] stands for, for a thread of `process`
     /// with `cred`. `None` for a pid namespace without a process so far.
     pub fn link(&self, index: usize, process: &Process, cred: &Cred) -> Option<Namespace> {
         Some(match LINKS[index] {
+            "ipc" => Namespace::Ipc(self.ipc.clone()),
             "mnt" => Namespace::Mount(self.mounts.clone()),
             "pid" => Namespace::Pid(process.pid_ns().clone()),
             "pid_for_children" if !self.pids.is_started() => return None,
             "pid_for_children" => Namespace::Pid(self.pids.clone()),
             "user" => Namespace::User(cred.user_ns.clone()),
+            "uts" => Namespace::Uts(self.uts.clone()),
             _ => unreachable!("every link has a namespace"),
         })
     }
@@ -73,6 +88,8 @@ impl Namespaces {
             Namespace::User(cred.user_ns.clone()),
             Namespace::Mount(self.mounts.clone()),
             Namespace::Pid(process.pid_ns().clone()),
+            Namespace::Uts(self.uts.clone()),
+            Namespace::Ipc(self.ipc.clone()),
         ];
         all.into_iter()
             .filter(|namespace| flags & namespace.flag() != 0)
@@ -84,6 +101,8 @@ impl Namespaces {
         Arc::new(Namespaces {
             mounts,
             pids: PidNs::INITIAL,
+            uts: UtsNs::initial(),
+            ipc: ipc::Namespace::initial(),
         })
     }
 
@@ -105,12 +124,18 @@ impl Namespaces {
         let owner = &cred.user_ns;
         cred.require_in(owner, Capability::SysAdmin)?;
         let mut new = (**self).clone();
-        let count = |kind| owner.count(kind, cred.euid);
-        if flags & CloneFlags::CLONE_NEWNS.0 != 0 {
-            let counted = count(NsKind::Mount)?;
+        let has = |flag: CloneFlags| flags & flag.0 != 0;
+        if has(CloneFlags::CLONE_NEWNS) {
+            let counted = owner.count(NsKind::Mount, cred.euid)?;
             new.mounts = self.mounts.copy(owner.clone(), next_inode(), counted, fs);
         }
-        if flags & CloneFlags::CLONE_NEWPID.0 != 0 {
+        if has(CloneFlags::CLONE_NEWUTS) {
+            new.uts = self.uts.copy(cred)?;
+        }
+        if has(CloneFlags::CLONE_NEWIPC) {
+            new.ipc = ipc::Namespace::new(cred)?;
+        }
+        if has(CloneFlags::CLONE_NEWPID) {
             // Its children go into another one already.
             if self.pids != *pid_ns {
                 return Err(Errno::EINVAL);
@@ -138,6 +163,8 @@ impl Namespace {
             Namespace::User(_) => CloneFlags::CLONE_NEWUSER.0,
             Namespace::Mount(_) => CloneFlags::CLONE_NEWNS.0,
             Namespace::Pid(_) => CloneFlags::CLONE_NEWPID.0,
+            Namespace::Uts(_) => CloneFlags::CLONE_NEWUTS.0,
+            Namespace::Ipc(_) => CloneFlags::CLONE_NEWIPC.0,
         }
     }
 
@@ -147,6 +174,8 @@ impl Namespace {
             Namespace::User(_) => "user",
             Namespace::Mount(_) => "mnt",
             Namespace::Pid(_) => "pid",
+            Namespace::Uts(_) => "uts",
+            Namespace::Ipc(_) => "ipc",
         }
     }
 
@@ -155,6 +184,8 @@ impl Namespace {
             Namespace::User(ns) => ns.inode(),
             Namespace::Mount(ns) => ns.inode(),
             Namespace::Pid(ns) => ns.inode(),
+            Namespace::Uts(ns) => ns.origin.inode,
+            Namespace::Ipc(ns) => ns.origin.inode,
         }
     }
 
@@ -165,6 +196,8 @@ impl Namespace {
             Namespace::User(ns) => ns.parent().cloned(),
             Namespace::Mount(ns) => Some(ns.owner().clone()),
             Namespace::Pid(ns) => Some(ns.owner().clone()),
+            Namespace::Uts(ns) => Some(ns.origin.owner.clone()),
+            Namespace::Ipc(ns) => Some(ns.origin.owner.clone()),
         }
     }
 }

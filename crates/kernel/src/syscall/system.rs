@@ -17,6 +17,7 @@ use super::{
 use crate::{
     console::{CONSOLE_LEVEL, LOG, LOG_SIZE},
     mm,
+    namespace::{Name, UtsNs, NAME_MAX},
     process::{
         self,
         signal::{self, Restart},
@@ -24,7 +25,6 @@ use crate::{
     procfs, random,
     time::{self, wall::Deadline},
     uaccess,
-    uts::{self, Name},
 };
 
 const GRND_NONBLOCK: u32 = 1;
@@ -42,26 +42,29 @@ pub fn uname(personality: Personality, buf: u64) -> Result {
         Personality::LinuxX86_64 => b"x86_64",
         Personality::LinuxAarch64 => b"aarch64",
     };
+    let uts = UtsNs::current();
     let name = Utsname {
         sysname: field(b"Linux"),
-        nodename: field(&uts::HOST.get()),
+        nodename: field(&uts.host.get()),
         release: field(procfs::RELEASE.as_bytes()),
         version: field(procfs::VERSION.as_bytes()),
         machine: field(machine),
-        domainname: field(&uts::DOMAIN.get()),
+        domainname: field(&uts.domain.get()),
     };
     uaccess::write(buf, &name)?;
     Ok(0)
 }
 
-/// `sethostname` and `setdomainname`, with `CAP_SYS_ADMIN`.
-pub fn set_name(name: &Name, text: u64, len: i32) -> Result {
-    process::require(Capability::SysAdmin)?;
+/// `sethostname` and `setdomainname`, with `CAP_SYS_ADMIN` over the
+/// namespace that has the name.
+pub fn set_name(which: fn(&UtsNs) -> &Name, text: u64, len: i32) -> Result {
+    let uts = UtsNs::current();
+    process::cred().require_in(&uts.origin.owner, Capability::SysAdmin)?;
     let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
-    if len > uts::NAME_MAX {
+    if len > NAME_MAX {
         return Err(Errno::EINVAL);
     }
-    name.set(&uaccess::read_vec(text, len)?)?;
+    which(&uts).set(&uaccess::read_vec(text, len)?)?;
     Ok(0)
 }
 

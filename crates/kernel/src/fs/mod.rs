@@ -24,8 +24,7 @@ use crate::{
     ipc::mqueue,
     kprintln, locks,
     mm::{self, PhysAddr, PAGE_SIZE},
-    process::{self, current},
-    procfs, sysfs, time,
+    process, procfs, sysfs, time,
 };
 
 static VFS: Once<Vfs> = Once::new();
@@ -210,7 +209,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         b"devpts" => devpts::DevPts::new(next_dev(), options)?,
         b"proc" => procfs::ProcFs::new(process::current().process().pid_ns().clone()),
         b"cgroup2" => cgroup::files::filesystem(next_dev, options, &process::cred())?,
-        b"mqueue" => current().process().ipc().mqueue.clone(),
+        b"mqueue" => crate::ipc::Namespace::current().mqueue.clone(),
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         _ => return Err(Errno::ENODEV),
     })
