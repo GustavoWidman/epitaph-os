@@ -9,7 +9,7 @@
 
 use alloc::vec::Vec;
 use core::{
-    ops::BitOr,
+    ops::{BitOr, Range},
     slice,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -97,26 +97,63 @@ pub fn map(
     frame: PhysAddr,
     flags: PageFlags,
 ) -> Result<(), MapError> {
-    debug_assert!(virt.is_page_aligned() && frame.as_u64().is_multiple_of(PAGE_SIZE as u64));
     let _kernel = (root == kernel_root()).then(|| KERNEL_TABLES.lock());
-    let mut current = root;
-    for level in (2..=LEVELS).rev() {
-        let entry = &mut table(current)[index(virt, level)];
-        if !CurrentArch::is_present(*entry) {
-            let next = allocate_table().ok_or(MapError::OutOfMemory)?;
-            *entry = CurrentArch::table_entry(next);
-        } else if !CurrentArch::is_table(*entry) {
-            return Err(MapError::BlockInTheWay);
+    match LeafTable::make(root, virt)?.map(virt, frame, flags) {
+        true => Ok(()),
+        false => Err(MapError::AlreadyMapped),
+    }
+}
+
+/// A last-level table, to map several pages close to each other with one
+/// walk to it. What it maps is in force once it is dropped.
+pub struct LeafTable {
+    /// The first address that the table covers.
+    base: u64,
+    frame: PhysAddr,
+}
+
+impl LeafTable {
+    /// The table of `root` that covers `virt`, made if it is missing.
+    pub fn make(root: PhysAddr, virt: VirtAddr) -> Result<LeafTable, MapError> {
+        let mut current = root;
+        for level in (2..=LEVELS).rev() {
+            let entry = &mut table(current)[index(virt, level)];
+            if !CurrentArch::is_present(*entry) {
+                let next = allocate_table().ok_or(MapError::OutOfMemory)?;
+                *entry = CurrentArch::table_entry(next);
+            } else if !CurrentArch::is_table(*entry) {
+                return Err(MapError::BlockInTheWay);
+            }
+            current = CurrentArch::entry_address(*entry);
         }
-        current = CurrentArch::entry_address(*entry);
+        Ok(LeafTable {
+            base: virt.as_u64() & !(span(2) - 1),
+            frame: current,
+        })
     }
-    let entry = &mut table(current)[index(virt, 1)];
-    if CurrentArch::is_present(*entry) {
-        return Err(MapError::AlreadyMapped);
+
+    pub fn covers(&self, virt: VirtAddr) -> bool {
+        virt.as_u64() & !(span(2) - 1) == self.base
     }
-    *entry = CurrentArch::leaf_entry(frame, flags);
-    CurrentArch::publish_entries();
-    Ok(())
+
+    /// Maps the page at `virt`, which the table covers, to `frame`; `false`
+    /// if something is mapped there.
+    pub fn map(&mut self, virt: VirtAddr, frame: PhysAddr, flags: PageFlags) -> bool {
+        debug_assert!(self.covers(virt) && virt.is_page_aligned());
+        debug_assert!(frame.as_u64().is_multiple_of(PAGE_SIZE as u64));
+        let entry = &mut table(self.frame)[index(virt, 1)];
+        let free = !CurrentArch::is_present(*entry);
+        if free {
+            *entry = CurrentArch::leaf_entry(frame, flags);
+        }
+        free
+    }
+}
+
+impl Drop for LeafTable {
+    fn drop(&mut self) {
+        CurrentArch::publish_entries();
+    }
 }
 
 /// Removes the 4 KiB mapping at `virt` and returns the frame it mapped.
@@ -168,50 +205,69 @@ pub fn remap(
     Ok(old)
 }
 
-/// A present 4 KiB mapping.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Leaf {
+/// A present 4 KiB page and its entry in the table that maps it.
+pub struct Leaf<'a> {
     pub virt: VirtAddr,
-    pub frame: PhysAddr,
-    pub flags: PageFlags,
+    entry: &'a mut u64,
+}
+
+impl Leaf<'_> {
+    pub fn frame(&self) -> PhysAddr {
+        CurrentArch::entry_address(*self.entry)
+    }
+
+    pub fn flags(&self) -> PageFlags {
+        CurrentArch::leaf_flags(*self.entry)
+    }
+
+    /// Changes the access rights of the page, like [`protect`].
+    pub fn protect(&mut self, flags: PageFlags) {
+        *self.entry = CurrentArch::leaf_entry(self.frame(), flags);
+    }
+
+    /// Removes the page and returns its frame, like [`unmap`].
+    pub fn unmap(self) -> PhysAddr {
+        let frame = self.frame();
+        *self.entry = 0;
+        frame
+    }
 }
 
 /// Calls `visit` for every present page in `start..end`, in address order,
-/// skipping missing tables. `visit` may change or remove the page it is
-/// given.
+/// skipping missing tables.
 pub fn leaves(root: PhysAddr, start: VirtAddr, end: VirtAddr, mut visit: impl FnMut(Leaf)) {
-    walk(root, LEVELS, 0, start.as_u64()..end.as_u64(), &mut visit);
+    walk(root, LEVELS, 0, &(start.as_u64()..end.as_u64()), &mut visit);
 }
 
+/// Visits the pages of `range` that the table in `table_frame`, whose first
+/// entry is for the address `base`, leads to.
 fn walk(
     table_frame: PhysAddr,
     level: usize,
     base: u64,
-    range: core::ops::Range<u64>,
+    range: &Range<u64>,
     visit: &mut impl FnMut(Leaf),
 ) {
-    let span = 1u64 << (12 + 9 * (level - 1));
-    for slot in 0..ENTRIES_PER_TABLE {
-        let low = base + slot as u64 * span;
-        if low + span <= range.start || low >= range.end {
-            continue;
-        }
-        let entry = table(table_frame)[slot];
-        if !CurrentArch::is_present(entry) {
+    let span = span(level);
+    let first = range.start.saturating_sub(base) / span;
+    let end = range.end.saturating_sub(base).div_ceil(span);
+    for slot in first..end.min(ENTRIES_PER_TABLE as u64) {
+        let low = base + slot * span;
+        let entry = &mut table(table_frame)[slot as usize];
+        if !CurrentArch::is_present(*entry) {
             continue;
         }
         if level == 1 {
             visit(Leaf {
                 virt: VirtAddr::new(low),
-                frame: CurrentArch::entry_address(entry),
-                flags: CurrentArch::leaf_flags(entry),
+                entry,
             });
-        } else if CurrentArch::is_table(entry) {
+        } else if CurrentArch::is_table(*entry) {
             walk(
-                CurrentArch::entry_address(entry),
+                CurrentArch::entry_address(*entry),
                 level - 1,
                 low,
-                range.clone(),
+                range,
                 visit,
             );
         }
@@ -346,5 +402,10 @@ fn leaf(root: PhysAddr, virt: VirtAddr) -> Result<&'static mut u64, UnmapError> 
 }
 
 const fn index(virt: VirtAddr, level: usize) -> usize {
-    ((virt.as_u64() >> (12 + 9 * (level - 1))) & 0x1ff) as usize
+    (virt.as_u64() / span(level)) as usize % ENTRIES_PER_TABLE
+}
+
+/// How many bytes an entry of a table at `level` covers.
+const fn span(level: usize) -> u64 {
+    1 << (12 + 9 * (level - 1))
 }
