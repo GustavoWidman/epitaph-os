@@ -2,6 +2,10 @@
 mount -t proc proc /proc
 mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+ln -s /proc/self/fd /dev/fd
+ln -s /proc/self/fd/0 /dev/stdin
+ln -s /proc/self/fd/1 /dev/stdout
+ln -s /proc/self/fd/2 /dev/stderr
 ip link set lo up 2>/dev/null || true
 # A network card takes its address over DHCP in the background, quietly.
 if ip link show eth0 >/dev/null 2>&1; then
