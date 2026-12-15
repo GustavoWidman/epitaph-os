@@ -1,13 +1,15 @@
 //! Whose a thread is and what it may do. Credentials belong to each
 //! thread, as Linux keeps them: the calls that change them change the
 //! caller's alone, and a C library makes them process-wide by calling on
-//! every thread.
+//! every thread. Only the Landlock domain may come from another thread,
+//! which holds the process's list of threads while it sets it.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::Errno;
 use cred::{Capability, Cred, UserNs};
+use landlock::Domain;
 
 use super::{current, Process, Thread};
 use crate::sync::IrqSpinLock;
@@ -32,14 +34,14 @@ impl Slot {
         self.cred.lock().clone()
     }
 
-    fn set(&self, new: Arc<Cred>) {
+    /// Returns the old ones, for the caller to drop without a lock: what
+    /// they hold may take a while to let go.
+    #[must_use]
+    fn replace(&self, new: Arc<Cred>) -> Arc<Cred> {
         let mut cred = self.cred.lock();
         self.nested
             .store(!new.user_ns.is_initial(), Ordering::Relaxed);
-        let old = core::mem::replace(&mut *cred, new);
-        drop(cred);
-        // What they held may take a while to let go.
-        drop(old);
+        core::mem::replace(&mut *cred, new)
     }
 
     #[inline]
@@ -74,7 +76,7 @@ pub fn require(capability: Capability) -> Result<(), Errno> {
 }
 
 /// Changes the calling thread's credentials the way `change` does, or
-/// leaves them when it fails.
+/// leaves them when it fails. Its Landlock domain is for [`confine`] alone.
 pub fn change_cred<T>(change: impl FnOnce(&mut Cred) -> Result<T, Errno>) -> Result<T, Errno> {
     let current = current();
     let thread = current.thread();
@@ -95,21 +97,89 @@ pub fn change_cred<T>(change: impl FnOnce(&mut Cred) -> Result<T, Errno>) -> Res
     Ok(value)
 }
 
+/// Gives the calling thread the Landlock domain that `enter` makes of the
+/// one it has, and with `everywhere` the other threads of its process the
+/// same one, whatever they had. Fails before any of them has it.
+pub fn confine(
+    everywhere: bool,
+    enter: impl Fn(Option<&Domain>) -> Result<Option<Domain>, Errno>,
+) -> Result<(), Errno> {
+    let current = current();
+    let thread = current.thread();
+    loop {
+        let outer = thread.cred().domain.clone();
+        let domain = enter(outer.as_ref())?;
+        let mut replaced = Vec::new();
+        let entered = thread.process().with_threads(|threads| {
+            // Another thread may have given this one a domain since.
+            if thread.cred().domain != outer {
+                return Ok(false);
+            }
+            let others = match everywhere {
+                true => threads,
+                false => &[],
+            };
+            replaced
+                .try_reserve(others.len() + 1)
+                .map_err(|_| Errno::ENOMEM)?;
+            let others = others.iter().filter_map(|task| task.user());
+            for other in others.filter(|other| !core::ptr::eq(*other, thread)) {
+                // A domain stands on the promise that it meets no program
+                // with more privileges.
+                if thread.no_new_privs() {
+                    other.set_no_new_privs();
+                }
+                replaced.push(other.limit_to(domain.clone()));
+            }
+            replaced.push(thread.limit_to(domain.clone()));
+            Ok(true)
+        })?;
+        if entered {
+            return Ok(());
+        }
+    }
+}
+
 impl Thread {
     pub fn cred(&self) -> Arc<Cred> {
         self.cred.get()
     }
 
-    /// Only the thread itself changes its credentials.
+    /// Only the thread itself changes its credentials. They keep the
+    /// Landlock domain it has.
     pub(super) fn set_cred(&self, new: Cred) {
-        let new = Arc::new(new);
         if self.cred().uid != new.uid {
             self.count_as(new.uid);
         }
-        if self.tid() == self.process().pid() {
-            self.process().cred.set(new.clone());
+        let old = self.process().with_threads(|_| {
+            let domain = self.cred().domain.clone();
+            self.put_cred(Cred { domain, ..new })
+        });
+        drop(old);
+    }
+
+    /// Has the thread act in `domain`. The caller holds the list of threads
+    /// this one is in or joins, and drops what this returns without it.
+    #[must_use]
+    pub(super) fn limit_to(&self, domain: Option<Domain>) -> Arc<Cred> {
+        let old = self.cred();
+        if old.domain == domain {
+            return old;
         }
-        self.cred.set(new);
+        self.put_cred(Cred {
+            domain,
+            ..(*old).clone()
+        })
+    }
+
+    #[must_use]
+    fn put_cred(&self, new: Cred) -> Arc<Cred> {
+        let new = Arc::new(new);
+        if self.tid() == self.process().pid() {
+            // The thread has the same ones, for the caller to drop.
+            drop(self.process().cred.replace(new.clone()));
+        }
+        self.cred.replace(new)
     }
 
     /// Whether `execve` gives the thread no privileges it does not have.

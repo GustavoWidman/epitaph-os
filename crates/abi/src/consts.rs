@@ -848,6 +848,11 @@ constants! {
 }
 bitflags!(LandlockRestrict);
 
+/// What is newer than the headers the tests compare with.
+impl LandlockRestrict {
+    pub const LANDLOCK_RESTRICT_SELF_TSYNC: LandlockRestrict = LandlockRestrict(1 << 3);
+}
+
 constants! {
     /// `enum landlock_rule_type`.
     pub struct LandlockRule(u32);

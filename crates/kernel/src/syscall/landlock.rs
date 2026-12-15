@@ -20,10 +20,9 @@ use crate::{
     uaccess,
 };
 
-/// The version of the interface: everything up to the flags of
-/// `landlock_restrict_self` that say what an audit log gets, of which there
-/// is none.
-const VERSION: u64 = 7;
+/// The version of the interface: everything up to the threads of a process
+/// taking a ruleset on themselves at once.
+const VERSION: u64 = 8;
 
 /// What Linux calls its errata 1 to 3, none of which is the case here: TCP
 /// rules are for TCP alone, a process may signal itself, and a directory
@@ -144,8 +143,12 @@ pub fn add_rule(fd: i32, kind: u32, attr: u64, flags: u32) -> Result {
 }
 
 /// `landlock_restrict_self`: the calling thread takes the ruleset as it is
-/// on itself. A program with more privileges could be tricked by what it is
-/// denied, so the thread must have given up getting any or be privileged.
+/// on itself, and with `LANDLOCK_RESTRICT_SELF_TSYNC` the other threads of
+/// its process get the limits it has then. A program with more privileges
+/// could be tricked by what it is denied, so the thread must have given up
+/// getting any or be privileged.
+///
+/// The other flags say what an audit log gets, of which there is none.
 pub fn restrict_self(fd: i32, flags: u32) -> Result {
     let current = current();
     if !current.thread().no_new_privs()
@@ -153,20 +156,23 @@ pub fn restrict_self(fd: i32, flags: u32) -> Result {
     {
         return Err(Errno::EPERM);
     }
+    let flags = LandlockRestrict(flags);
     let quiet = LandlockRestrict::LANDLOCK_RESTRICT_SELF_LOG_SUBDOMAINS_OFF;
+    let everywhere = LandlockRestrict::LANDLOCK_RESTRICT_SELF_TSYNC;
     let known = LandlockRestrict::LANDLOCK_RESTRICT_SELF_LOG_SAME_EXEC_OFF
         | LandlockRestrict::LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON
+        | everywhere
         | quiet;
-    if !known.contains(LandlockRestrict(flags)) {
+    if !known.contains(flags) {
         return Err(Errno::EINVAL);
     }
-    // This only says what a log gets.
-    if fd == -1 && LandlockRestrict(flags) == quiet {
-        return Ok(0);
-    }
-    let ruleset = written(fd)?;
-    process::change_cred(|cred| {
-        cred.domain = Some(Domain::enter(cred.domain.as_ref(), &ruleset.0.lock())?);
-        Ok(0)
-    })
+    let ruleset = match fd == -1 && flags | everywhere == quiet | everywhere {
+        true => None,
+        false => Some(written(fd)?),
+    };
+    process::confine(flags.contains(everywhere), |outer| match &ruleset {
+        Some(ruleset) => Domain::enter(outer, &ruleset.0.lock()).map(Some),
+        None => Ok(outer.cloned()),
+    })?;
+    Ok(0)
 }
