@@ -100,7 +100,7 @@ impl Process {
 
     /// Takes `task`, which is ending, out of the threads; reports whether
     /// it was the last. The process stays counted until it is reaped.
-    pub(super) fn remove_thread(&self, task: &Arc<Task>, thread: &Thread) -> bool {
+    pub(crate) fn remove_thread(&self, task: &Arc<Task>, thread: &Thread) -> bool {
         self.with_place(|threads, place| {
             threads.retain(|other| !Arc::ptr_eq(other, task));
             let last = threads.is_empty();
@@ -198,7 +198,7 @@ impl Thread {
 
 /// Where the child of a fork goes, counted there before the fork is past
 /// failing. A fork that fails drops it.
-pub(super) struct Birthplace {
+pub(crate) struct Birthplace {
     /// The group the child is counted in; the root when in none.
     charged: Id,
     /// The fork names the group, rather than leave the child in that of
@@ -210,7 +210,7 @@ impl Birthplace {
     /// A place for a child of the calling `thread`, or with `sibling` for
     /// another thread of its process: in the group whose directory `into`
     /// has open, or else in the caller's.
-    pub(super) fn reserve(
+    pub(crate) fn reserve(
         thread: &Thread,
         into: Option<&OpenFile>,
         sibling: bool,
@@ -257,7 +257,7 @@ impl Birthplace {
     /// group that the calling `thread` is in by then unless the fork names
     /// one.
     /// Reports whether `cgroup.kill` meant the child too.
-    pub(super) fn add_process(
+    pub(crate) fn add_process(
         mut self,
         thread: &Thread,
         child: &Arc<Process>,
