@@ -12,7 +12,7 @@ use std::path::Path;
 
 use unit::config::socket::{Address, Listen, Socket};
 
-use super::child::make_directories;
+use super::directories::make_directories;
 use crate::sys::{self, c_string, check, set_option};
 use crate::users;
 

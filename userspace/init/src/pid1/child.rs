@@ -3,69 +3,30 @@
 //! It ends with the status systemd gives the step that failed, so a service
 //! never runs with less confinement than its unit names.
 
+use std::borrow::Cow;
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{
-    chown, symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt,
-};
+use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use abi::Personality;
-use unit::config::exec::{
-    Command, Credential, DirectoryKind, Exec, Limit, Privileges, Stream, ALL_CAPABILITIES,
-};
+use unit::config::exec::{Command, Exec, Limit, Privileges, Stream};
+use unit::config::sandbox::{ProtectControlGroups, ProtectHostname};
 use unit::manager::{Role, Spawn, Task};
+use unit::mounts::{Plan, Start};
 use unit::words::{self, Environment};
 
+use super::directories::{credentials, directories};
+use super::failure::*;
+use super::privileges::{self, Identity};
 use super::programs::Programs;
-use crate::held;
+use super::{shared, stage};
+use crate::namespaces as ns;
 use crate::sys::{self, c_string, check};
-use crate::users::{self, User};
-
-/// Why a process did not get to run its program: the status it ends with and
-/// what went wrong.
-#[derive(Debug)]
-pub struct Failure {
-    pub status: i32,
-    pub problem: String,
-}
-
-const CHDIR: i32 = 200;
-const NICE: i32 = 201;
-const FDS: i32 = 202;
-const EXEC: i32 = 203;
-const LIMITS: i32 = 205;
-const OOM_ADJUST: i32 = 206;
-const STDIN: i32 = 208;
-const STDOUT: i32 = 209;
-const IOPRIO: i32 = 211;
-const GROUP: i32 = 216;
-const USER: i32 = 217;
-const CAPABILITIES: i32 = 218;
-const CGROUP: i32 = 219;
-const STDERR: i32 = 222;
-const NO_NEW_PRIVILEGES: i32 = 227;
-const SECCOMP: i32 = 228;
-const CREDENTIALS: i32 = 243;
-
-/// Adds what was being done and the status to an error.
-trait Step<T> {
-    fn step(self, status: i32, doing: impl FnOnce() -> String) -> Result<T, Failure>;
-}
-
-impl<T, E: std::fmt::Display> Step<T> for Result<T, E> {
-    fn step(self, status: i32, doing: impl FnOnce() -> String) -> Result<T, Failure> {
-        self.map_err(|error| Failure {
-            status,
-            problem: format!("{}: {error}", doing()),
-        })
-    }
-}
 
 /// What the manager hands a new process.
 pub struct Handed {
@@ -81,19 +42,23 @@ pub struct Handed {
     /// The connection the service is for.
     pub connection: Option<OwnedFd>,
     pub environment: Environment,
+    /// Who the process becomes, if that could be found.
+    pub identity: Option<Result<Identity, Failure>>,
+    /// What it shares with the other processes of the unit.
+    pub shared: Option<shared::Handle>,
+    /// The notification socket, if it is told of one.
+    pub notify: Option<&'static str>,
 }
 
 /// The cgroup a process joins.
 pub struct Membership {
     /// Where to write its ID.
     pub door: File,
+    /// The same for a group below that one, which the process goes to once
+    /// the first is the root of its cgroup namespace.
+    pub inner: Option<File>,
     /// The groups that are left to the unit's user to divide.
     pub delegated: Vec<String>,
-}
-
-/// Where the credentials of a unit are.
-pub fn credentials_directory(unit: &str) -> String {
-    format!("/run/credentials/{unit}")
 }
 
 /// Runs the task of `spawn` in this process. Returns only if it fails.
@@ -119,12 +84,14 @@ pub fn run(spawn: &Spawn, mut handed: Handed, programs: &Programs) -> Failure {
 
 fn join(handed: &mut Handed) -> Result<(), Failure> {
     match &mut handed.cgroup {
-        Some(cgroup) => cgroup
-            .door
-            .write_all(b"0")
-            .step(CGROUP, || "join the unit's cgroup".to_string()),
+        Some(cgroup) => go_through(&mut cgroup.door),
         None => Ok(()),
     }
+}
+
+fn go_through(door: &mut File) -> Result<(), Failure> {
+    door.write_all(b"0")
+        .step(CGROUP, || "join the unit's cgroup".to_string())
 }
 
 /// Leaves the groups in `delegated` to `owner`: to make others below them, to
@@ -214,58 +181,22 @@ fn execute(program: &str, arguments: &[String], environment: &Environment) -> Fa
     }
 }
 
-/// Who the process becomes.
-struct Identity {
-    user: Option<User>,
-    gid: Option<u32>,
-    groups: Vec<u32>,
-}
-
-impl Identity {
-    fn find(unit: &str, exec: &Exec) -> Result<Identity, Failure> {
-        let known = exec.user.as_deref().map(|name| (name, users::user(name)));
-        let user = match known {
-            Some((_, Some(user))) => Some(user),
-            Some((name, None)) if exec.dynamic_user => Some(users::dynamic(name)),
-            Some((name, None)) => {
-                return Err(Failure {
-                    status: USER,
-                    problem: format!("find the user {name}"),
-                })
-            }
-            None if exec.dynamic_user => Some(users::dynamic(unit)),
-            None => None,
-        };
-        let find = |name: &String| {
-            users::group(name).ok_or_else(|| Failure {
-                status: GROUP,
-                problem: format!("find the group {name}"),
-            })
-        };
-        let gid = match &exec.group {
-            // The group of a dynamic user has its name.
-            Some(name) if exec.dynamic_user && users::group(name).is_none() => {
-                user.as_ref().map(|user| user.gid)
-            }
-            Some(name) => Some(find(name)?),
-            None => user.as_ref().map(|user| user.gid),
-        };
-        let mut groups: Vec<u32> = exec
-            .supplementary_groups
-            .iter()
-            .map(find)
-            .collect::<Result<_, _>>()?;
-        if let Some(user) = &user {
-            groups.extend(users::memberships(&user.name));
-            groups.extend(gid);
-        }
-        groups.sort_unstable();
-        groups.dedup();
-        Ok(Identity { user, gid, groups })
-    }
-}
-
 enum Never {}
+
+/// The settings as far as this kernel has the namespaces for them. What is
+/// missing costs the service a cgroup namespace, but not the rest.
+fn possible(exec: &Exec) -> Cow<'_, Exec> {
+    let protect = exec.sandbox.protect_control_groups;
+    if !protect.needs_namespace() || Path::new("/proc/self/ns/cgroup").exists() {
+        return Cow::Borrowed(exec);
+    }
+    let mut exec = exec.clone();
+    exec.sandbox.protect_control_groups = match protect {
+        ProtectControlGroups::Strict => ProtectControlGroups::Yes,
+        _ => ProtectControlGroups::No,
+    };
+    Cow::Owned(exec)
+}
 
 fn command_line(
     spawn: &Spawn,
@@ -273,14 +204,39 @@ fn command_line(
     mut handed: Handed,
     programs: &Programs,
 ) -> Result<Never, Failure> {
-    let exec = &*spawn.exec;
+    let exec = &*possible(&spawn.exec);
     let unit = spawn.group.name.as_str();
     // SAFETY: no pointers. It fails only for a group's leader, which a new
     // process is not.
     unsafe { libc::setsid() };
 
-    let identity = Identity::find(unit, exec)?;
+    let identity = match handed.identity.take() {
+        Some(identity) => identity?,
+        None => Identity::find(unit, exec)?,
+    };
+    let is_main = spawn.role == Role::Main;
+    let confined = command.privileges != Privileges::Full;
+    let [tmp, var_tmp] = match &handed.shared {
+        Some(shared) => shared.borrow().directories(),
+        None => [None, None],
+    };
+    let start = Start {
+        unit,
+        exec,
+        confined,
+        rooted: spawn.rooted,
+        main: is_main,
+        tmp: tmp.as_deref(),
+        var_tmp: var_tmp.as_deref(),
+        notify: handed.notify,
+    };
+    let mut plan = Plan::new(&start);
+    let namespaces = Namespaces::open(exec, &handed)?;
+
     let mut environment = std::mem::take(&mut handed.environment);
+    if let Some(socket) = start.notify_path() {
+        environment.insert("NOTIFY_SOCKET".to_string(), socket.to_string());
+    }
     if exec.user.is_some() || exec.dynamic_user {
         if let Some(user) = &identity.user {
             for (name, value) in [
@@ -300,18 +256,14 @@ fn command_line(
     if let Some(connection) = &handed.connection {
         remote(connection, &mut environment);
     }
-    let is_main = spawn.role == Role::Main;
     streams(exec, &handed, is_main, &mut environment)?;
     scheduling(exec)?;
 
-    let owner = (
-        identity.user.as_ref().map_or(0, |user| user.uid),
-        identity.gid.unwrap_or(0),
-    );
+    let owner = (identity.uid().unwrap_or(0), identity.gid.unwrap_or(0));
     if let Some(cgroup) = &handed.cgroup {
         delegate(&cgroup.delegated, owner)?;
     }
-    directories(exec, owner, &mut environment)?;
+    directories(exec, owner, plan.is_some(), &mut environment)?;
     credentials(unit, exec, owner, &mut environment)?;
 
     let passed = handed.descriptors.len() + usize::from(handed.connection.is_some());
@@ -346,6 +298,37 @@ fn command_line(
                 .map_or(unset == name, |(n, v)| n == name && v == value)
         })
     });
+    // SAFETY: no pointers.
+    unsafe { libc::umask(exec.umask as libc::mode_t) };
+    identity.join_keyring(exec.sandbox.keyring)?;
+    if confined {
+        limits(exec)?;
+    }
+
+    namespaces.enter()?;
+    if confined && exec.sandbox.protect_control_groups.needs_namespace() {
+        ns::unshare(libc::CLONE_NEWCGROUP)
+            .step(NAMESPACE, || "make a cgroup namespace".to_string())?;
+    }
+    if let Some(inner) = handed.cgroup.as_mut().and_then(|it| it.inner.as_mut()) {
+        go_through(inner)?;
+    }
+    match &mut plan {
+        Some(plan) => stage::enter(plan).step(NAMESPACE, || "set up mounts for it".to_string())?,
+        None => change_root(exec, spawn.rooted)?,
+    }
+    if confined {
+        hostname(exec)?;
+    }
+    let takes_user = command.privileges == Privileges::Unit;
+    if takes_user {
+        identity.enter_groups()?;
+    }
+    if confined {
+        namespaces.enter_users()?;
+        privileges::enter_user_namespace(exec.sandbox.private_users, &identity)?;
+    }
+    drop(namespaces);
 
     let arguments = match command.literal {
         true => command.arguments.clone(),
@@ -355,14 +338,108 @@ fn command_line(
         .find(&command.program, &exec.search_path)
         .step(EXEC, || "start".to_string())?;
 
-    confine(exec, command.privileges, &identity)?;
+    let user = identity.uid().filter(|_| takes_user);
+    let rights = match confined {
+        true => Some(privileges::give_up(exec, user)?),
+        false => None,
+    };
     working_directory(exec, &identity)?;
     place_descriptors(&handed).step(FDS, || "pass descriptors".to_string())?;
     sys::reset_signals(exec.ignore_sigpipe);
-    if command.privileges != Privileges::Full {
-        filter(exec)?;
+    if let Some(rights) = rights {
+        privileges::lock(exec, &rights)?;
     }
     Err(execute(&program, &arguments, &environment))
+}
+
+/// The namespaces a process goes into that are there already.
+struct Namespaces {
+    network: Option<OwnedFd>,
+    ipc: Option<OwnedFd>,
+    users: Option<OwnedFd>,
+}
+
+impl Namespaces {
+    /// Opens them by the paths that are right before the process has mounts
+    /// of its own.
+    fn open(exec: &Exec, handed: &Handed) -> Result<Namespaces, Failure> {
+        let sandbox = &exec.sandbox;
+        let shared = handed.shared.as_ref().map(|shared| shared.borrow());
+        let shared = shared.as_deref();
+        let open = |path: &Option<String>, own, status| {
+            shared::namespace(path.as_ref(), own)
+                .step(status, || format!("open {}", path.as_deref().unwrap_or("")))
+        };
+        let own_network = shared.and_then(|shared| shared.network());
+        let own_ipc = shared.and_then(|shared| shared.ipc());
+        Ok(Namespaces {
+            network: match sandbox.needs_network_namespace() {
+                true => open(&sandbox.network_namespace, own_network, NETWORK)?,
+                false => None,
+            },
+            ipc: match sandbox.needs_ipc_namespace() {
+                true => open(&sandbox.ipc_namespace, own_ipc, NAMESPACE)?,
+                false => None,
+            },
+            users: open(&sandbox.user_namespace, None, NAMESPACE)?,
+        })
+    }
+
+    fn enter(&self) -> Result<(), Failure> {
+        for (namespace, kind, status, name) in [
+            (&self.network, libc::CLONE_NEWNET, NETWORK, "network"),
+            (&self.ipc, libc::CLONE_NEWIPC, NAMESPACE, "IPC"),
+        ] {
+            if let Some(namespace) = namespace {
+                let entered = match ns::enter(namespace, kind) {
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+                    entered => entered,
+                };
+                entered.step(status, || format!("enter the {name} namespace"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_users(&self) -> Result<(), Failure> {
+        match &self.users {
+            Some(namespace) => ns::enter(namespace, libc::CLONE_NEWUSER)
+                .step(USER, || "enter the user namespace".to_string()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `RootDirectory=` for a process that has no other mounts of its own.
+fn change_root(exec: &Exec, rooted: bool) -> Result<(), Failure> {
+    let root = exec.sandbox.root_directory.as_deref();
+    let Some(root) = root.filter(|_| rooted && exec.sandbox.has_root()) else {
+        return Ok(());
+    };
+    let path = c_string(root);
+    // SAFETY: `path` outlives the call.
+    check(unsafe { libc::chroot(path.as_ptr()) })
+        .and_then(|_| std::env::set_current_dir("/"))
+        .step(CHROOT, || format!("make {root} the root"))
+}
+
+/// Gives the process a host name nobody else sees it change.
+fn hostname(exec: &Exec) -> Result<(), Failure> {
+    let sandbox = &exec.sandbox;
+    if sandbox.protect_hostname == ProtectHostname::No {
+        return Ok(());
+    }
+    match ns::unshare(libc::CLONE_NEWUTS) {
+        Err(error) if ns::is_unavailable(&error) => return Ok(()),
+        made => made.step(NAMESPACE, || "make a UTS namespace".to_string())?,
+    }
+    let Some(name) = &sandbox.hostname else {
+        return Ok(());
+    };
+    // SAFETY: the pointer and length are those of `name`.
+    check(unsafe { libc::sethostname(name.as_ptr().cast(), name.len() as _) })
+        .map(drop)
+        .step(NAMESPACE, || format!("set the host name {name}"))
 }
 
 /// Says who is at the other end of a connection, if it has an address.
@@ -618,10 +695,24 @@ fn scheduling(exec: &Exec) -> Result<(), Failure> {
         fs::write("/proc/self/oom_score_adj", adjust.to_string())
             .step(OOM_ADJUST, || "set OOMScoreAdjust".to_string())?;
     }
+    if let Some(wanted) = exec.scheduling {
+        set_policy(wanted.policy, wanted.priority, exec.scheduling_reset)
+            .step(SCHEDULER, || "set CPUSchedulingPolicy".to_string())?;
+    }
+    // After the policy, which comes with a nice value of 0.
     if let Some(nice) = exec.nice {
         // SAFETY: no pointers.
         check(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) })
             .step(NICE, || "set Nice".to_string())?;
+    }
+    if let Some(last) = exec.affinity.iter().max() {
+        let mut mask = vec![0u64; *last as usize / 64 + 1];
+        for cpu in &exec.affinity {
+            mask[*cpu as usize / 64] |= 1 << (cpu % 64);
+        }
+        // SAFETY: the size and pointer are those of `mask`.
+        check(unsafe { libc::sched_setaffinity(0, size_of_val(&mask[..]), mask.as_ptr().cast()) })
+            .step(AFFINITY, || "set CPUAffinity".to_string())?;
     }
     if let Some(class) = exec.io_class {
         const PROCESS: i32 = 1;
@@ -630,250 +721,77 @@ fn scheduling(exec: &Exec) -> Result<(), Failure> {
         let result = unsafe { libc::syscall(libc::SYS_ioprio_set, PROCESS, 0, priority) };
         check(result as i32).step(IOPRIO, || "set the I/O priority".to_string())?;
     }
+    if let Some(slack) = exec.timer_slack {
+        privileges::prctl(libc::PR_SET_TIMERSLACK, slack, 0)
+            .step(TIMER_SLACK, || "set TimerSlackNSec".to_string())?;
+    }
+    Ok(())
+}
+
+fn set_policy(policy: u32, priority: u32, reset: bool) -> io::Result<()> {
+    /// The kernel's `sched_attr`, as far as these settings go.
+    #[repr(C)]
+    struct Attributes {
+        size: u32,
+        policy: u32,
+        flags: u64,
+        nice: i32,
+        priority: u32,
+        runtime: u64,
+        deadline: u64,
+        period: u64,
+    }
+    const RESET_ON_FORK: u64 = 1;
+    let attributes = Attributes {
+        size: size_of::<Attributes>() as u32,
+        policy,
+        flags: if reset { RESET_ON_FORK } else { 0 },
+        nice: 0,
+        priority,
+        runtime: 0,
+        deadline: 0,
+        period: 0,
+    };
+    // SAFETY: the structure outlives the call.
+    let result = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const attributes, 0) };
+    match check(result as i32) {
+        // A kernel without the policy.
+        // SAFETY: no pointers.
+        Err(error)
+            if error.raw_os_error() == Some(libc::EINVAL)
+                && unsafe { libc::sched_get_priority_min(policy as i32) } < 0 =>
+        {
+            Ok(())
+        }
+        result => result.map(drop),
+    }
+}
+
+fn limits(exec: &Exec) -> Result<(), Failure> {
+    let set = |resource: u32, soft: u64, hard: u64| {
+        let limit = libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: hard,
+        };
+        // SAFETY: `limit` outlives the call.
+        check(unsafe { libc::setrlimit(resource as _, &limit) })
+            .map(drop)
+            .step(LIMITS, || "set the resource limits".to_string())
+    };
     for Limit {
         resource,
         soft,
         hard,
     } in &exec.limits
     {
-        let limit = libc::rlimit {
-            rlim_cur: *soft,
-            rlim_max: *hard,
-        };
-        // SAFETY: `limit` outlives the call.
-        check(unsafe { libc::setrlimit(*resource as _, &limit) })
-            .step(LIMITS, || "set the resource limits".to_string())?;
+        set(*resource, *soft, *hard)?;
     }
-    // SAFETY: no pointers.
-    unsafe { libc::umask(exec.umask as libc::mode_t) };
-    Ok(())
-}
-
-// Directories and credentials.
-
-/// Makes `path` and the directories above it.
-pub fn make_directories(path: &str) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(path)
-}
-
-fn directories(
-    exec: &Exec,
-    (uid, gid): (u32, u32),
-    environment: &mut Environment,
-) -> Result<(), Failure> {
-    for (kind, directories) in DirectoryKind::ALL.into_iter().zip(&exec.directories) {
-        if directories.list.is_empty() {
-            continue;
-        }
-        // SAFETY: no pointers. The modes below are exact.
-        let umask = unsafe { libc::umask(0o022) };
-        let mut paths = Vec::new();
-        for wanted in &directories.list {
-            let path = format!("{}/{}", kind.root(), wanted.path);
-            directory(&path, directories.mode, kind, uid, gid)
-                .step(kind.exit_status(), || format!("make {path}"))?;
-            for link in &wanted.links {
-                let link = format!("{}/{link}", kind.root());
-                let made = match symlink(&path, &link) {
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                    made => made,
-                };
-                made.step(kind.exit_status(), || format!("link {link}"))?;
-            }
-            paths.push(path);
-        }
-        // SAFETY: no pointers.
-        unsafe { libc::umask(umask) };
-        environment.insert(kind.variable().to_string(), paths.join(":"));
+    let realtime = libc::RLIMIT_RTPRIO as u32;
+    let is_given = exec.limits.iter().any(|limit| limit.resource == realtime);
+    match exec.sandbox.restrict_realtime && !is_given {
+        true => set(realtime, 0, 0),
+        false => Ok(()),
     }
-    Ok(())
-}
-
-fn directory(path: &str, mode: u32, kind: DirectoryKind, uid: u32, gid: u32) -> io::Result<()> {
-    let directory = held::reach(Path::new(path), Some(mode))?;
-    let found = directory.metadata()?;
-    // `/etc` stays root's.
-    if kind != DirectoryKind::Configuration && (found.uid(), found.gid()) != (uid, gid) {
-        directory.give(uid, gid)?;
-    }
-    fs::set_permissions(directory.path(), Permissions::from_mode(mode))
-}
-
-fn credentials(
-    unit: &str,
-    exec: &Exec,
-    (uid, gid): (u32, u32),
-    environment: &mut Environment,
-) -> Result<(), Failure> {
-    if exec.credentials.is_empty() {
-        return Ok(());
-    }
-    let place = credentials_directory(unit);
-    let fill = || -> Result<(), Failure> {
-        make_directories("/run/credentials")?;
-        match fs::DirBuilder::new().mode(0o700).create(&place) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error.into()),
-            _ => {}
-        }
-        for credential in &exec.credentials {
-            let (id, value) = match credential {
-                Credential::Set { id, value } => (id, value.clone()),
-                Credential::Load { id, path } => {
-                    let value = load(path).step(CREDENTIALS, || format!("load {path}"))?;
-                    (id, value)
-                }
-            };
-            let path = format!("{place}/{id}");
-            // Another command of the unit may have left it.
-            let _ = fs::remove_file(&path);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o400)
-                .open(&path)?;
-            file.write_all(&value)?;
-            chown(&path, Some(uid), Some(gid))?;
-        }
-        chown(&place, Some(uid), Some(gid))?;
-        Ok(())
-    };
-    fill()?;
-    environment.insert("CREDENTIALS_DIRECTORY".to_string(), place.clone());
-    Ok(())
-}
-
-impl From<io::Error> for Failure {
-    fn from(error: io::Error) -> Failure {
-        Failure {
-            status: CREDENTIALS,
-            problem: format!("set up the credentials: {error}"),
-        }
-    }
-}
-
-/// The contents of a file, or what a socket sends.
-fn load(path: &str) -> io::Result<Vec<u8>> {
-    use std::os::unix::fs::FileTypeExt;
-    const MOST: u64 = 1 << 20;
-    let is_socket = fs::metadata(path)?.file_type().is_socket();
-    let mut value = Vec::new();
-    match is_socket {
-        true => {
-            let socket = std::os::unix::net::UnixStream::connect(path)?;
-            socket.take(MOST).read_to_end(&mut value)?
-        }
-        false => File::open(path)?.take(MOST).read_to_end(&mut value)?,
-    };
-    Ok(value)
-}
-
-// Privileges.
-
-fn confine(exec: &Exec, privileges: Privileges, identity: &Identity) -> Result<(), Failure> {
-    if privileges == Privileges::Full {
-        return Ok(());
-    }
-    let whole = privileges == Privileges::Unit;
-    let known = known_capabilities();
-    if let Some(bounding) = exec.bounding.filter(|_| whole) {
-        for capability in (0..64).filter(|bit| known & !bounding & 1 << bit != 0) {
-            prctl(libc::PR_CAPBSET_DROP, capability, 0)
-                .step(CAPABILITIES, || "set CapabilityBoundingSet".to_string())?;
-        }
-    }
-    let ambient = if whole { exec.ambient & known } else { 0 };
-    let user = identity.user.as_ref().filter(|_| whole);
-    if whole && (user.is_some() || identity.gid.is_some() || !identity.groups.is_empty()) {
-        let groups = &identity.groups;
-        // SAFETY: the pointer and length are those of `groups`.
-        check(unsafe { libc::setgroups(groups.len() as _, groups.as_ptr()) })
-            .step(GROUP, || "set the supplementary groups".to_string())?;
-        if let Some(gid) = identity.gid {
-            // SAFETY: no pointers.
-            check(unsafe { libc::setresgid(gid, gid, gid) })
-                .step(GROUP, || "set Group".to_string())?;
-        }
-    }
-    if let Some(user) = user.filter(|user| user.uid != 0) {
-        if ambient != 0 {
-            prctl(libc::PR_SET_KEEPCAPS, 1, 0)
-                .step(CAPABILITIES, || "keep capabilities".to_string())?;
-        }
-        let uid = user.uid;
-        // SAFETY: no pointers.
-        check(unsafe { libc::setresuid(uid, uid, uid) }).step(USER, || "set User".to_string())?;
-        // Capabilities kept only to become ambient go now, all others went
-        // with root's user ID.
-        if ambient != 0 {
-            set_capabilities(ambient, ambient)
-                .step(CAPABILITIES, || "set the capabilities".to_string())?;
-        }
-    } else if ambient != 0 || exec.bounding.is_some() && whole {
-        let held = known & exec.bounding.unwrap_or(u64::MAX);
-        set_capabilities(held, ambient & held)
-            .step(CAPABILITIES, || "set the capabilities".to_string())?;
-    }
-    for capability in (0..64).filter(|bit| ambient & 1 << bit != 0) {
-        prctl(
-            libc::PR_CAP_AMBIENT,
-            libc::PR_CAP_AMBIENT_RAISE as _,
-            capability,
-        )
-        .step(CAPABILITIES, || "set AmbientCapabilities".to_string())?;
-    }
-    let needs_filter = exec.call_filter.is_some() || exec.native_calls_only;
-    // Without CAP_SYS_ADMIN the kernel takes a filter only from a process
-    // that can gain no privileges.
-    if exec.no_new_privileges || needs_filter && user.is_some_and(|user| user.uid != 0) {
-        prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0)
-            .step(NO_NEW_PRIVILEGES, || "set NoNewPrivileges".to_string())?;
-    }
-    Ok(())
-}
-
-fn prctl(option: i32, first: u64, second: u64) -> io::Result<()> {
-    // SAFETY: none of the options used takes a pointer.
-    check(unsafe { libc::prctl(option, first, second, 0u64, 0u64) }).map(drop)
-}
-
-/// The capabilities this kernel has.
-fn known_capabilities() -> u64 {
-    let last = fs::read_to_string("/proc/sys/kernel/cap_last_cap").ok();
-    match last.and_then(|text| text.trim().parse::<u32>().ok()) {
-        Some(last) if last < 63 => ALL_CAPABILITIES & ((1 << (last + 1)) - 1),
-        _ => ALL_CAPABILITIES,
-    }
-}
-
-fn set_capabilities(held: u64, inheritable: u64) -> io::Result<()> {
-    #[repr(C)]
-    struct Header {
-        version: u32,
-        pid: i32,
-    }
-    #[repr(C)]
-    struct Data {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-    const VERSION_3: u32 = 0x2008_0522;
-    let header = Header {
-        version: VERSION_3,
-        pid: 0,
-    };
-    let part = |shift: u32| Data {
-        effective: (held >> shift) as u32,
-        permitted: (held >> shift) as u32,
-        inheritable: (inheritable >> shift) as u32,
-    };
-    let data = [part(0), part(32)];
-    // SAFETY: the structures are the kernel's and outlive the call.
-    let result = unsafe { libc::syscall(libc::SYS_capset, &raw const header, data.as_ptr()) };
-    check(result as i32).map(drop)
 }
 
 fn working_directory(exec: &Exec, identity: &Identity) -> Result<(), Failure> {
@@ -890,26 +808,4 @@ fn working_directory(exec: &Exec, identity: &Identity) -> Result<(), Failure> {
         result => result,
     }
     .step(CHDIR, || format!("change to {path}"))
-}
-
-fn filter(exec: &Exec) -> Result<(), Failure> {
-    let personality = match cfg!(target_arch = "x86_64") {
-        true => Personality::LinuxX86_64,
-        false => Personality::LinuxAarch64,
-    };
-    let Some(program) = unit::seccomp::compile(exec, personality, false) else {
-        return Ok(());
-    };
-    let program = libc::sock_fprog {
-        len: program.len() as u16,
-        // An `Instruction` is laid out as the kernel's `sock_filter`.
-        filter: program.as_ptr().cast_mut().cast(),
-    };
-    const SET_MODE_FILTER: u32 = 1;
-    // SAFETY: the program and its instructions outlive the call.
-    let result =
-        unsafe { libc::syscall(libc::SYS_seccomp, SET_MODE_FILTER, 0, &raw const program) };
-    check(result as i32)
-        .map(drop)
-        .step(SECCOMP, || "set SystemCallFilter".to_string())
 }

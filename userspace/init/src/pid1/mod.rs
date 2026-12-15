@@ -5,14 +5,20 @@ mod cgroups;
 mod checks;
 mod child;
 mod client;
+mod directories;
+mod failure;
+mod leftovers;
 mod log;
 mod paths;
 mod perform;
+mod privileges;
 mod processes;
 mod programs;
 mod setup;
+mod shared;
 mod shutdown;
 mod sockets;
+mod stage;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -39,6 +45,7 @@ use unit::words::Environment;
 use self::cgroups::Cgroups;
 use self::checks::{unmet, Checks};
 use self::client::{Client, State};
+use self::leftovers::Owner;
 use self::log::{Endpoints, Log, Stream};
 use self::paths::{unescape, Paths};
 use self::processes::{command_line, program};
@@ -99,6 +106,10 @@ struct Listening {
     tokens: Vec<u64>,
 }
 
+/// A user or a group that a unit runs as, and whether its IPC objects are to
+/// go with the last such unit.
+type Claim = (u32, bool);
+
 struct Init {
     manager: Manager<Disk>,
     host: Host,
@@ -121,6 +132,10 @@ struct Init {
     last_connection: u64,
     /// What services stored with `FDSTORE=1`.
     stored: HashMap<Name, Vec<(OwnedFd, String)>>,
+    /// What the processes of each unit have in common.
+    shared: HashMap<Name, shared::Handle>,
+    /// The users and groups of the units that run.
+    owners: HashMap<Name, [Option<Claim>; 2]>,
     paths: HashMap<UnitId, u64>,
     log: Log,
     end: Option<EmergencyAction>,
@@ -168,11 +183,14 @@ impl Init {
             // SAFETY: the standard descriptors have no owner.
             sys::check(unsafe { libc::dup2(null.as_raw_fd(), fd) })?;
         }
+        if let Err(error) = stage::prepare() {
+            problems.push(format!("cannot prepare the mounts of services: {error}"));
+        }
         if let Err(error) = setup::start_loopback() {
             problems.push(format!("cannot start the loopback device: {error}"));
         }
         for directory in ["/run/systemd/system", "/run/systemd/ask-password", STAMPS] {
-            let _ = child::make_directories(directory);
+            let _ = directories::make_directories(directory);
         }
         // Says that a manager with systemd's interfaces runs this system.
         let (host, first_boot) = setup::host();
@@ -207,6 +225,8 @@ impl Init {
             connections: HashMap::new(),
             last_connection: 0,
             stored: HashMap::new(),
+            shared: HashMap::new(),
+            owners: HashMap::new(),
             paths: HashMap::new(),
             end: None,
         };

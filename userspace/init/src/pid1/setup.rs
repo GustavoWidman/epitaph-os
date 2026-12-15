@@ -13,7 +13,7 @@ use unit::load::Files;
 use unit::specifier::Host;
 use unit::words::{self, Environment};
 
-use super::child::make_directories;
+use super::directories::make_directories;
 use super::paths::is_mount_point;
 use crate::sys;
 

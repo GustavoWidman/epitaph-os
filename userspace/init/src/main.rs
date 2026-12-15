@@ -2,6 +2,7 @@
 //! is in the name it is started by, unless it is the first process.
 
 mod held;
+mod namespaces;
 mod pid1;
 mod sys;
 mod tools;
