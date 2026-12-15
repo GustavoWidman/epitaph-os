@@ -36,7 +36,7 @@ use super::{
     config::{self, scope_of, Link},
     neighbor,
     packet::{self, PacketSocket},
-    Count, Direction, Frame, Interface, Kind,
+    Count, Direction, Frame, Interface, Kind, Port,
 };
 use crate::{
     inet,
@@ -49,24 +49,36 @@ use crate::{
 const ROUTER_SOLICITATIONS: u32 = 3;
 const SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
 
-/// A frame `interface`'s card received, without its frame check sequence.
+/// A frame `port`'s card received, without its frame check sequence.
 /// `checksum_valid` says the card checked the transport checksum.
-pub fn receive(interface: &Arc<Interface>, frame: Bytes, checksum_valid: bool) {
+pub fn receive(port: &Port, frame: Bytes, checksum_valid: bool) {
     let length = frame.len();
     let Ok(header) = Header::parse(frame.as_slice()) else {
-        interface.count(Count::ReceiveError);
+        port.count(Count::ReceiveError);
         return;
     };
-    interface.count(Count::Received(length));
     let mut packet = Packet::from_wire(frame.slice(ethernet::HEADER..length));
     packet.trusted = checksum_valid;
-    input(&interface.net.config(), interface, &header, packet);
+    receive_frame(port, Frame { header, packet });
 }
 
-/// A frame arriving on `interface`: packet sockets see it, then the
-/// protocol it is for.
-fn input(config: &config::Config, interface: &Interface, header: &Header, packet: Packet) {
-    if !config.link(interface.index).is_some_and(Link::is_up) {
+/// A frame that came to `port`, wherever its interface is.
+pub fn receive_frame(port: &Port, Frame { header, packet }: Frame) {
+    port.count(Count::Received(ethernet::HEADER + packet.len()));
+    let Some(place) = port.place.get() else {
+        return;
+    };
+    let config = place.net.config();
+    if let Some(link) = config.link(place.index) {
+        input(&config, link, &header, packet);
+    }
+}
+
+/// A frame arriving on `link`: packet sockets see it, then the protocol it
+/// is for.
+fn input(config: &config::Config, link: &Link, header: &Header, packet: Packet) {
+    let interface = &link.interface;
+    if !link.is_up() {
         interface.count(Count::ReceiveDropped);
         return;
     }
@@ -112,7 +124,7 @@ pub fn send_frame(
         Kind::Loopback => {
             interface.count(Count::Sent(packet.len()));
             interface.count(Count::Received(packet.len()));
-            input(config, interface, &header, packet);
+            input(config, link, &header, packet);
         }
     }
 }

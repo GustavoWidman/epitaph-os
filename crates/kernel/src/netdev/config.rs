@@ -22,7 +22,7 @@ use abi::Errno;
 use net::{
     route::{self, protocol, scope, table, Insert, Kind as RouteKind, Prefix, Route, Selector},
     slaac,
-    wire::ndp::RouterAdvert,
+    wire::{ethernet::Mac, ndp::RouterAdvert},
 };
 
 use super::{flags, Interface, Kind, Name, LOOPBACK};
@@ -61,7 +61,7 @@ pub const MAX_ADVERTISED_ADDRESSES: usize = 16;
 pub const MAX_ADVERTISED_ROUTES: usize = 32;
 
 /// A link as configured.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Link {
     pub interface: Arc<Interface>,
     /// The flags an administrator set: `IFF_UP`, `IFF_PROMISC`,
@@ -85,6 +85,16 @@ pub enum Membership {
     /// by receiving every frame.
     Unicast,
 }
+
+impl PartialEq for Link {
+    /// Whether both are the same interface, configured alike.
+    fn eq(&self, other: &Link) -> bool {
+        Arc::ptr_eq(&self.interface, &other.interface)
+            && (self.flags, self.mtu) == (other.flags, other.mtu)
+    }
+}
+
+impl Eq for Link {}
 
 impl Link {
     /// A link that is down and that nobody asked anything of.
@@ -219,8 +229,10 @@ pub fn scope_of(addr: IpAddr) -> u8 {
 /// One change to the configuration, as netlink announces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// A link's flags, MTU or carrier changed, or it appeared.
+    /// A link changed, or it appeared.
     Link(u32),
+    /// A link went, as it was at last.
+    DelLink(Link),
     NewAddress(Address),
     DelAddress(Address),
     NewRoute(Route),
@@ -255,6 +267,8 @@ pub struct Config {
     pub generation: u64,
     /// By index.
     pub links: Vec<Link>,
+    /// The index last given to a link.
+    last_index: u32,
     /// By interface, its IPv4 addresses first, as Linux lists them: the
     /// primary address of each subnet, then the secondary ones, in the
     /// order added.
@@ -282,6 +296,37 @@ impl Config {
         self.links
             .iter()
             .find(|link| link.interface.name.as_bytes() == name)
+    }
+
+    /// `wanted` as the name of one more link, with the first free number in
+    /// the place of a `%d`: `EINVAL` if it is no name, `EEXIST` if it is
+    /// taken.
+    pub fn free_name(&self, wanted: &[u8]) -> Result<Name, Errno> {
+        let odd = |byte: &u8| matches!(byte, b'/' | b':') || byte.is_ascii_whitespace();
+        if wanted.iter().any(odd) || matches!(wanted, b"." | b"..") {
+            return Err(Errno::EINVAL);
+        }
+        let Some(at) = wanted.iter().position(|&byte| byte == b'%') else {
+            let name = Name::new(wanted).ok_or(Errno::EINVAL)?;
+            return match self.link_named(wanted) {
+                Some(_) => Err(Errno::EEXIST),
+                None => Ok(name),
+            };
+        };
+        let (front, back) = (&wanted[..at], &wanted[at + 1..]);
+        let back = back.strip_prefix(b"d").ok_or(Errno::EINVAL)?;
+        if back.contains(&b'%') {
+            return Err(Errno::EINVAL);
+        }
+        let numbered = |number: usize| {
+            let number = alloc::format!("{number}");
+            Name::new(&[front, number.as_bytes(), back].concat())
+        };
+        let free = (0..=self.links.len()).map(numbered).find(|name| {
+            let taken = |name: &Name| self.link_named(name.as_bytes()).is_some();
+            !name.as_ref().is_some_and(taken)
+        });
+        free.flatten().ok_or(Errno::EINVAL)
     }
 
     pub fn addresses_of(&self, index: u32) -> impl DoubleEndedIterator<Item = &Address> {
@@ -427,6 +472,8 @@ enum Effect {
     SolicitRouters(Arc<Interface>),
     /// An interface went down: forget its neighbors.
     ForgetNeighbors(u32),
+    /// An end of a pair came up or went down.
+    Carrier(Arc<Interface>),
     /// Who asks for which frames changed: tell the card.
     ReceiveMode(Arc<Interface>),
 }
@@ -461,6 +508,89 @@ impl Draft {
         self.changes.push(Change::Link(index));
     }
 
+    /// The index of one more link: `wanted`, or `EBUSY` if it is taken, or
+    /// the next free one after those given before.
+    pub fn take_index(&mut self, wanted: Option<u32>) -> Result<u32, Errno> {
+        let taken = |index: u32| self.config.link(index).is_some();
+        if let Some(index) = wanted {
+            return if taken(index) {
+                Err(Errno::EBUSY)
+            } else {
+                Ok(index)
+            };
+        }
+        const MOST: u32 = i32::MAX as u32;
+        let last = self.config.last_index;
+        let mut next = (last + 1..=MOST).chain(1..=last);
+        let index = next.find(|&index| !taken(index)).ok_or(Errno::ENOSPC)?;
+        self.config.last_index = index;
+        Ok(index)
+    }
+
+    /// Takes link `index` away, with its addresses and routes, and returns
+    /// it as it was before.
+    pub fn remove_link(&mut self, index: u32) -> Result<Link, Errno> {
+        let link = self.link_mut(index)?.clone();
+        self.set_flags(index, 0)?;
+        let addresses: Vec<Address> = self.config.addresses_of(index).copied().collect();
+        for address in addresses {
+            self.withdraw(&address);
+        }
+        self.drop_routes(|route| route.oif == index);
+        let at = self.config.links.iter().position(|l| l.index() == index);
+        let last = self.config.links.remove(at.ok_or(Errno::ENODEV)?);
+        self.changes.retain(|change| *change != Change::Link(index));
+        self.changes.push(Change::DelLink(last));
+        self.effects.push(Effect::ForgetNeighbors(index));
+        Ok(link)
+    }
+
+    /// Makes link `index` another interface of the same port.
+    fn replace(&mut self, index: u32, name: Name, mac: Mac) -> Result<(), Errno> {
+        let link = self.link_mut(index)?;
+        let old = &link.interface;
+        link.interface = Arc::new(Interface {
+            net: old.net.clone(),
+            index,
+            name,
+            mac,
+            port: old.port.clone(),
+        });
+        self.change_link(index);
+        Ok(())
+    }
+
+    /// Calls link `index` `wanted`, and its addresses that had its name.
+    pub fn rename(&mut self, index: u32, wanted: &[u8]) -> Result<(), Errno> {
+        let old = self.link_mut(index)?.interface.clone();
+        if old.name.as_bytes() == wanted {
+            return Ok(());
+        }
+        let name = self.config.free_name(wanted)?;
+        self.replace(index, name, old.mac)?;
+        let own = |a: &&mut Address| a.ifindex == index && a.label == old.name;
+        for address in self.config.addresses.iter_mut().filter(own) {
+            address.label = name;
+        }
+        Ok(())
+    }
+
+    /// Gives link `index` the address `mac`, which the end of a pair takes:
+    /// `EOPNOTSUPP` for a card.
+    pub fn set_mac(&mut self, index: u32, mac: Mac) -> Result<(), Errno> {
+        let old = self.link_mut(index)?.interface.clone();
+        if old.mac == mac {
+            return Ok(());
+        }
+        if old.peer().is_none() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if mac.is_multicast() || mac == Mac::ZERO {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
+        self.replace(index, old.name, mac)
+    }
+
     /// Sets the flags an administrator sets on link `index`; bringing it
     /// up or down adds or flushes its routes.
     pub fn set_flags(&mut self, index: u32, wanted: u32) -> Result<(), Errno> {
@@ -481,6 +611,9 @@ impl Draft {
         link.flags = after;
         let link = link.clone();
         self.change_link(index);
+        if (before ^ after) & flags::UP != 0 && link.interface.peer().is_some() {
+            self.effects.push(Effect::Carrier(link.interface.clone()));
+        }
         match (before & flags::UP != 0, after & flags::UP != 0) {
             (false, true) => self.bring_up(&link),
             (true, false) => self.bring_down(&link),
@@ -1073,6 +1206,7 @@ impl Net {
         let config = Config {
             generation: 1,
             links: vec![lo],
+            last_index: LOOPBACK,
             ..Config::default()
         };
         self.config.published.lock().publish(config);
@@ -1137,6 +1271,7 @@ impl Net {
                 Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
                 Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
                 Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
+                Effect::Carrier(interface) => super::veth::changed(&interface),
                 Effect::ReceiveMode(interface) => set_receive_mode(&interface),
             }
         }

@@ -479,7 +479,12 @@ impl PacketSocket {
 /// back on one that came up. It runs under the configuration's writer lock.
 pub(super) fn links_changed(net: &Net, config: &Config, changes: &[Change]) {
     let changed = |hook: &Hook| {
-        if !changes.contains(&Change::Link(hook.ifindex)) {
+        let about = |change: &Change| match change {
+            Change::Link(index) => *index == hook.ifindex,
+            Change::DelLink(link) => link.index() == hook.ifindex,
+            _ => false,
+        };
+        if !changes.iter().any(about) {
             return false;
         }
         match config.link(hook.ifindex).is_some_and(Link::is_up) {

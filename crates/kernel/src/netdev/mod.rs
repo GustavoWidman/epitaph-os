@@ -1,16 +1,20 @@
-//! Network interfaces: `lo`, and an `eth` interface for each network card.
+//! Network interfaces: `lo`, an `eth` interface for each network card, and
+//! pairs of `veth` ones.
 //!
-//! An [`Interface`] holds what never changes about a link, its index, name,
-//! kind, MAC and device, and what the packet path counts on it, one set of
-//! counters per CPU. What an administrator changes, the link's flags and
-//! MTU, its addresses and the routing table, is one [`Config`]: every
-//! packet reads it and few calls write it, so it is published as an
+//! A [`Port`] holds what never changes about a link, its kind and device,
+//! and what the packet path counts on it, one set of counters per CPU. An
+//! [`Interface`] is a port in a network namespace, with its index, name and
+//! MAC. What an administrator changes, the link's flags and MTU, its
+//! addresses and the routing table, is one [`Config`] for each namespace:
+//! every packet reads it and few calls write it, so it is published as an
 //! immutable snapshot that each CPU holds a copy of (see [`config`]).
+//! [`links`] makes interfaces and moves them between namespaces.
 //!
 //! Below IP, [`ethernet`] frames packets for a card and takes frames from
 //! it: ARP and Neighbor Discovery resolve next hops through the sharded
 //! neighbor cache of [`neighbor`], and router advertisements configure
-//! IPv6 addresses. [`virtio_net`] drives the cards. Frames pass the packet
+//! IPv6 addresses. [`virtio_net`] drives the cards, and
+//! [`veth`] joins two interfaces. Frames pass the packet
 //! sockets of [`packet`] on their way in and out, and programs configure
 //! interfaces through the calls of [`ioctl`] or the sockets of
 //! [`netlink`].
@@ -18,16 +22,19 @@
 pub mod config;
 pub mod ethernet;
 pub mod ioctl;
+pub mod links;
 pub mod neighbor;
 pub mod netlink;
 pub mod packet;
 pub mod proc;
 pub mod socket;
+pub mod veth;
 pub mod virtio_net;
 
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
     fmt,
+    ops::Deref,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
@@ -37,10 +44,12 @@ use net::{
 };
 
 pub use config::{Address, Change, Config, Link};
+pub use links::{add_ethernet, end};
 
 use crate::{
     namespace::Net,
     percpu::{self, MAX_CPUS},
+    sync::Published,
 };
 
 /// `lo`'s index, as on Linux.
@@ -179,6 +188,11 @@ pub trait Device: Send + Sync {
     /// Receives every frame on the link, or every multicast frame, or only
     /// those for this card and broadcast, as packet sockets ask.
     fn set_receive_mode(&self, promiscuous: bool, all_multicast: bool);
+
+    /// The other end, if the device is one of a `veth`.
+    fn peer(&self) -> Option<Arc<Port>> {
+        None
+    }
 }
 
 /// The counts `/proc/net/dev` and `ip -s link` show.
@@ -222,17 +236,22 @@ pub enum Count {
     SendDropped,
 }
 
-/// A link: what never changes about it, and its counters.
-pub struct Interface {
-    /// The network namespace it is in.
+/// Where an interface is.
+#[derive(Clone)]
+pub struct Place {
     pub net: Net,
     pub index: u32,
-    pub name: Name,
+}
+
+/// What stays of a link whatever it is called and wherever it goes: its
+/// device, and what is counted on it.
+pub struct Port {
     pub kind: Kind,
-    pub mac: Mac,
     /// The largest MTU the device takes.
     pub max_mtu: usize,
     device: Option<Arc<dyn Device>>,
+    /// Where what the device receives arrives.
+    place: Published<Place>,
     /// The device sees a link: `IFF_LOWER_UP`.
     carrier: AtomicBool,
     counters: Box<[Counters]>,
@@ -242,16 +261,33 @@ pub struct Interface {
     advertised: AtomicBool,
 }
 
-impl Interface {
-    fn new(net: &Net, index: u32, name: Name, kind: Kind, mac: Mac, max_mtu: usize) -> Interface {
-        Interface {
-            net: net.clone(),
-            index,
-            name,
+/// A link in its namespace. One that moves, or gets another name or
+/// address, is another interface of the same [`Port`].
+pub struct Interface {
+    /// The network namespace it is in.
+    pub net: Net,
+    pub index: u32,
+    pub name: Name,
+    pub mac: Mac,
+    pub port: Arc<Port>,
+}
+
+impl Deref for Interface {
+    type Target = Port;
+
+    #[inline]
+    fn deref(&self) -> &Port {
+        &self.port
+    }
+}
+
+impl Port {
+    fn new(kind: Kind, max_mtu: usize, device: Option<Arc<dyn Device>>) -> Port {
+        Port {
             kind,
-            mac,
             max_mtu,
-            device: None,
+            device,
+            place: Published::new(),
             carrier: AtomicBool::new(kind == Kind::Loopback),
             counters: (0..MAX_CPUS).map(|_| Counters::default()).collect(),
             solicitations: AtomicU32::new(0),
@@ -263,6 +299,27 @@ impl Interface {
         self.device.as_ref()
     }
 
+    /// The other end of a `veth`.
+    pub fn peer(&self) -> Option<Arc<Port>> {
+        self.device()?.peer()
+    }
+
+    /// The link as it is where it is, unless it is gone.
+    pub fn link(&self) -> Option<Link> {
+        let place = self.place.get()?;
+        let config = place.net.config();
+        let link = config.link(place.index)?;
+        core::ptr::eq(&*link.interface.port, self).then(|| link.clone())
+    }
+
+    pub fn interface(&self) -> Option<Arc<Interface>> {
+        self.link().map(|link| link.interface)
+    }
+
+    pub fn is_up(&self) -> bool {
+        self.link().is_some_and(|link| link.is_up())
+    }
+
     pub fn carrier(&self) -> bool {
         self.carrier.load(Ordering::Relaxed)
     }
@@ -270,7 +327,9 @@ impl Interface {
     /// The card found its link or lost it.
     pub fn set_carrier(&self, up: bool) {
         if self.carrier.swap(up, Ordering::Relaxed) != up {
-            self.net.carrier_changed(self.index);
+            if let Some(place) = self.place.get() {
+                place.net.carrier_changed(place.index);
+            }
         }
     }
 
@@ -331,47 +390,14 @@ pub fn init() {
 
 /// Adds the `lo` of a new network namespace, down.
 pub fn add_loopback(net: &Net) {
-    let name = Name::new(b"lo").expect("a short name");
-    let lo = Arc::new(Interface::new(
-        net,
-        LOOPBACK,
-        name,
-        Kind::Loopback,
-        Mac::ZERO,
-        LOOPBACK_MTU,
-    ));
-    net.start(Link::new(lo, LOOPBACK_MTU));
-}
-
-/// Takes away the interfaces of `net`, whose last hold went.
-pub fn end(net: &Net) {
-    net.stop();
-    neighbor::end(net);
-}
-
-/// Adds an Ethernet interface for `device`, named `eth0`, `eth1` and on in
-/// the order the cards are found, down until an administrator brings it
-/// up, as on Linux.
-pub fn add_ethernet(
-    device: Arc<dyn Device>,
-    mac: Mac,
-    mtu: usize,
-    max_mtu: usize,
-) -> Arc<Interface> {
-    let net = &Net::INITIAL;
-    let added = net.change(|draft| {
-        let links = &draft.config().links;
-        let index = links.last().map_or(0, Link::index) + 1;
-        let cards = links.iter().filter(|l| l.interface.kind == Kind::Ethernet);
-        let name = alloc::format!("eth{}", cards.count());
-        let name = Name::new(name.as_bytes()).expect("a short name");
-        let mut interface = Interface::new(net, index, name, Kind::Ethernet, mac, max_mtu);
-        interface.device = Some(device);
-        let interface = Arc::new(interface);
-        draft.add_link(Link::new(interface.clone(), mtu.clamp(MIN_MTU, max_mtu)));
-        Ok(interface)
+    let lo = Arc::new(Interface {
+        net: net.clone(),
+        index: LOOPBACK,
+        name: Name::new(b"lo").expect("a short name"),
+        mac: Mac::ZERO,
+        port: Arc::new(Port::new(Kind::Loopback, LOOPBACK_MTU, None)),
     });
-    added.expect("the first namespace takes interfaces")
+    net.start(Link::new(lo, LOOPBACK_MTU));
 }
 
 /// The MAC address in Linux's text form.

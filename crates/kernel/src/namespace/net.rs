@@ -7,7 +7,7 @@
 //! last one goes the namespace ends, though closed connections may still
 //! point to it: they are reset, and its interfaces go.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     ops::Deref,
     sync::atomic::{AtomicUsize, Ordering},
@@ -22,6 +22,7 @@ use crate::{
     inet,
     netdev::{self, config, neighbor, netlink, packet},
     process::{cred, current},
+    sync::IrqSpinLock,
 };
 
 /// The number Linux keeps for the initial one.
@@ -32,6 +33,9 @@ pub struct Stack {
     pub origin: Origin,
     /// The [`NetNs`] there are.
     holds: AtomicUsize,
+    /// The inodes of the others that programs here were shown, each at the
+    /// number they know it by.
+    others: IrqSpinLock<Vec<u32>>,
     pub config: config::Current,
     /// Made when the first neighbor is: `lo` has none.
     pub neighbors: Once<neighbor::Neighbors>,
@@ -45,6 +49,7 @@ impl Stack {
         Stack {
             origin,
             holds: AtomicUsize::new(1),
+            others: IrqSpinLock::new(Vec::new()),
             config: config::Current::default(),
             neighbors: Once::new(),
             packets: packet::Hooks::default(),
@@ -64,6 +69,17 @@ impl Net {
     /// The calling thread's.
     pub fn current() -> NetNs {
         current().thread().namespaces().net.clone()
+    }
+
+    /// The number by which messages here name `other`.
+    pub fn number_of(&self, other: &Net) -> u32 {
+        let mut others = self.others.lock();
+        let inode = other.origin.inode;
+        let known = others.iter().position(|&known| known == inode);
+        known.unwrap_or_else(|| {
+            others.push(inode);
+            others.len() - 1
+        }) as u32
     }
 
     /// Whether the calling thread has `capability` over it.

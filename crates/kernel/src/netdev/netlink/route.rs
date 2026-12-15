@@ -3,8 +3,7 @@
 //! messages that describe links, addresses, routes and neighbors.
 //!
 //! What Linux has and this kernel does not is refused with `EOPNOTSUPP`
-//! rather than ignored: renaming links and giving them new addresses,
-//! peer addresses, multipath routes, route metrics and encapsulation, and
+//! rather than ignored: giving cards other MAC addresses, peer addresses, multipath routes, route metrics and encapsulation, and
 //! permanent neighbors.
 
 use alloc::{sync::Arc, vec::Vec};
@@ -17,20 +16,21 @@ use abi::{
 use net::{
     neighbor::Neighbor,
     netlink::{
-        flags as nlm, group, ifa, ifla, kind, nda, rta, AddressBody, AttributeWriter, Attributes,
-        Body, Error, Header, LinkBody, Message, NeighborBody, RouteBody, Writer,
+        flags as nlm, group, ifa, ifla, info, kind, nda, rta, AddressBody, AttributeWriter,
+        Attributes, Body, Error, Header, LinkBody, Message, NeighborBody, RouteBody, Writer,
     },
     route::{protocol, scope, table, Insert, Kind as RouteKind, Prefix, Route, Selector},
     wire::ethernet::Mac,
     Instant,
 };
 
+use super::{link, Rights};
 use crate::{
     inet,
     namespace::Net,
     netdev::{
         config::{address_flags, Address, Change, Config, Link, Origin, Path},
-        flags, ioctl, neighbor, Kind, Name, LOOPBACK, MIN_MTU, NAME_SIZE,
+        ioctl, neighbor, Kind, Name, LOOPBACK, MIN_MTU,
     },
 };
 
@@ -67,9 +67,9 @@ pub enum Answer {
     Dump(Dump),
 }
 
-type Result<T> = core::result::Result<T, Errno>;
+pub(super) type Result<T> = core::result::Result<T, Errno>;
 
-fn errno(error: Error) -> Errno {
+pub(super) fn errno(error: Error) -> Errno {
     match error {
         Error::Truncated => Errno::EINVAL,
         Error::Range => Errno::ERANGE,
@@ -77,8 +77,8 @@ fn errno(error: Error) -> Errno {
 }
 
 /// Runs `request` on `net`, which came from `port`, or fails as it is
-/// refused: only an `admin` changes anything.
-pub fn request(net: &Net, port: u32, admin: bool, request: &Message) -> Result<Answer> {
+/// refused: only who has `rights` over it changes anything.
+pub fn request(net: &Net, port: u32, rights: &Rights, request: &Message) -> Result<Answer> {
     let header = request.header;
     if header.kind > kind::MAX {
         return Err(Errno::EOPNOTSUPP);
@@ -89,7 +89,7 @@ pub fn request(net: &Net, port: u32, admin: bool, request: &Message) -> Result<A
     };
     // New, del, get and set, four types to each object.
     let get = header.kind % 4 == 2;
-    if !get && !admin {
+    if !get && !rights.over(net) {
         return Err(Errno::EPERM);
     }
     let origin = Origin {
@@ -107,11 +107,12 @@ pub fn request(net: &Net, port: u32, admin: bool, request: &Message) -> Result<A
         port,
     };
     match header.kind {
-        kind::GET_LINK => return get_link(net, request, reply),
+        kind::GET_LINK => return link::get(net, request, reply),
         kind::GET_ADDRESS => return get_address(net, request, reply),
         kind::GET_ROUTE => return get_route(net, request, reply),
         kind::GET_NEIGHBOR => return get_neighbor(net, request, reply),
-        kind::NEW_LINK | kind::SET_LINK => set_link(net, request, origin)?,
+        kind::NEW_LINK | kind::SET_LINK => link::set(net, rights, request, origin)?,
+        kind::DEL_LINK => link::delete(net, request, origin)?,
         kind::NEW_ADDRESS => new_address(net, request, origin)?,
         kind::DEL_ADDRESS => del_address(net, request, origin)?,
         kind::NEW_ROUTE => new_route(net, request, origin)?,
@@ -123,7 +124,7 @@ pub fn request(net: &Net, port: u32, admin: bool, request: &Message) -> Result<A
 }
 
 /// The fixed body of `request` and its attributes.
-fn parse<'a, T: Body>(request: &Message<'a>) -> Result<(T, Attributes<'a>)> {
+pub(super) fn parse<'a, T: Body>(request: &Message<'a>) -> Result<(T, Attributes<'a>)> {
     let (body, rest) = request.parse().map_err(errno)?;
     Ok((body, Attributes::new(rest)))
 }
@@ -155,7 +156,7 @@ fn width(v6: bool) -> u8 {
 
 /// Fails for attributes this kernel has no meaning for, where ignoring
 /// them would do something else than asked.
-fn refuse(attributes: &Attributes, unsupported: &[u16]) -> Result<()> {
+pub(super) fn refuse(attributes: &Attributes, unsupported: &[u16]) -> Result<()> {
     if attributes
         .iter()
         .any(|(kind, _)| unsupported.contains(&kind))
@@ -246,7 +247,9 @@ impl Dump {
         };
         let (config, at) = (&self.config, &mut self.at);
         let complete = match &self.objects {
-            Objects::Links(links) => advance(links, at, |l| link(&mut writer, header, l, 0)),
+            Objects::Links(links) => advance(links, at, |l| {
+                link(&mut writer, with(header, kind::NEW_LINK), l, 0)
+            }),
             Objects::Addresses(addresses) => advance(addresses, at, |a| {
                 address(&mut writer, with(header, kind::NEW_ADDRESS), a)
             }),
@@ -290,11 +293,17 @@ pub fn notification(config: &Config, change: &Change, origin: Option<Origin>) ->
         seq: origin.map_or(0, |origin| origin.seq),
         port: origin.map_or(0, |origin| origin.port),
     };
+    // Linux does not say who changed a link.
+    let unasked = |kind| with(Header::default(), kind);
     let group = match change {
         Change::Link(index) => {
             if let Some(changed) = config.link(*index) {
-                link(&mut writer, Header::default(), changed, u32::MAX);
+                link(&mut writer, unasked(kind::NEW_LINK), changed, u32::MAX);
             }
+            group::LINK
+        }
+        Change::DelLink(gone) => {
+            link(&mut writer, unasked(kind::DEL_LINK), gone, u32::MAX);
             group::LINK
         }
         Change::NewAddress(a) | Change::DelAddress(a) => {
@@ -323,7 +332,8 @@ pub fn notification(config: &Config, change: &Change, origin: Option<Origin>) ->
     (writer.into_bytes(), group)
 }
 
-fn link(writer: &mut Writer, header: Header, link: &Link, change: u32) -> bool {
+/// Writes the message `kind` about `link`.
+pub(super) fn link(writer: &mut Writer, header: Header, link: &Link, change: u32) -> bool {
     let interface = &link.interface;
     let body = LinkBody {
         family: AF_UNSPEC as u8,
@@ -337,7 +347,8 @@ fn link(writer: &mut Writer, header: Header, link: &Link, change: u32) -> bool {
         Kind::Ethernet if link.is_up() && interface.carrier() => (OPER_UP, Mac::BROADCAST),
         Kind::Ethernet => (OPER_DOWN, Mac::BROADCAST),
     };
-    writer.message(with(header, kind::NEW_LINK), &body, |out| {
+    let peer = interface.peer();
+    writer.message(header, &body, |out| {
         out.string(ifla::IFNAME, interface.name.as_bytes());
         out.u32(ifla::TXQLEN, ioctl::TX_QUEUE_LEN as u32);
         out.u8(ifla::OPERSTATE, state);
@@ -359,6 +370,15 @@ fn link(writer: &mut Writer, header: Header, link: &Link, change: u32) -> bool {
         out.string(ifla::QDISC, b"noqueue");
         out.bytes(ifla::ADDRESS, &interface.mac.0);
         out.bytes(ifla::BROADCAST, &broadcast.0);
+        if let Some(peer) = &peer {
+            if let Some(end) = peer.interface() {
+                out.u32(ifla::LINK, end.index);
+                if end.net != interface.net {
+                    out.u32(ifla::LINK_NETNSID, interface.net.number_of(&end.net));
+                }
+            }
+            out.nested(ifla::LINKINFO, |info| info.string(info::KIND, b"veth"));
+        }
         stats(out, link);
     })
 }
@@ -509,78 +529,6 @@ fn neighbor_message(writer: &mut Writer, header: Header, neighbor: &Neighbor) ->
 }
 
 // Links.
-
-/// The link `index` names, or the attribute `IFLA_IFNAME` when it is not
-/// positive: `EINVAL` when neither does.
-fn find_link<'a>(config: &'a Config, index: i32, attributes: &Attributes) -> Result<&'a Link> {
-    if index > 0 {
-        return config.link(index as u32).ok_or(Errno::ENODEV);
-    }
-    let name = attributes.string(ifla::IFNAME).ok_or(Errno::EINVAL)?;
-    if name.len() >= NAME_SIZE {
-        return Err(Errno::ERANGE);
-    }
-    config.link_named(name).ok_or(Errno::ENODEV)
-}
-
-fn get_link(net: &Net, request: &Message, reply: Header) -> Result<Answer> {
-    let (body, attributes) = parse::<LinkBody>(request)?;
-    let config = net.config();
-    let found = find_link(&config, body.index, &attributes)?;
-    let mut writer = Writer::new(usize::MAX);
-    link(&mut writer, reply, found, 0);
-    Ok(Answer::Reply(writer.into_bytes()))
-}
-
-/// `RTM_SETLINK`, and `RTM_NEWLINK` of a link there is: its MTU and flags.
-fn set_link(net: &Net, request: &Message, origin: Origin) -> Result<()> {
-    let (body, attributes) = parse::<LinkBody>(request)?;
-    if body.index < 0 {
-        return Err(Errno::EINVAL);
-    }
-    let config = net.config();
-    let flags = request.header.flags;
-    let new = request.header.kind == kind::NEW_LINK;
-    let link = match find_link(&config, body.index, &attributes) {
-        // Links are cards and `lo`: none is made here.
-        Err(Errno::ENODEV | Errno::EINVAL) if new && flags & nlm::CREATE != 0 => {
-            return Err(Errno::EOPNOTSUPP)
-        }
-        Err(Errno::EINVAL) if new => return Err(Errno::ENODEV),
-        found => found?,
-    };
-    if new && flags & nlm::EXCL != 0 {
-        return Err(Errno::EEXIST);
-    }
-    if new && flags & nlm::REPLACE != 0 {
-        return Err(Errno::EOPNOTSUPP);
-    }
-    let renamed = attributes
-        .string(ifla::IFNAME)
-        .is_some_and(|name| !name.is_empty() && name != link.interface.name.as_bytes());
-    let known = [ifla::IFNAME, ifla::MTU, ifla::EXT_MASK];
-    if renamed || attributes.iter().any(|(kind, _)| !known.contains(&kind)) {
-        return Err(Errno::EOPNOTSUPP);
-    }
-    let mtu = attributes.u32(ifla::MTU).map_err(errno)?;
-    let index = link.index();
-    net.change_from(Some(origin), |draft| {
-        if let Some(mtu) = mtu {
-            draft.set_mtu(index, mtu as usize)?;
-        }
-        if body.flags != 0 || body.change != 0 {
-            let held = draft.config().link(index).map_or(0, |link| link.flags);
-            let mask = if body.change == 0 {
-                u32::MAX
-            } else {
-                body.change
-            };
-            let wanted = body.flags & mask | held & !mask;
-            draft.set_flags(index, wanted & flags::SETTABLE)?;
-        }
-        Ok(())
-    })
-}
 
 // Addresses.
 
