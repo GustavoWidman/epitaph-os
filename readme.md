@@ -48,7 +48,8 @@ behind that sit the pieces a linux program expects to find:
 - **files** through a vfs with tmpfs, procfs, devtmpfs and ext4, read-write through a jbd2
   journal that replays what linux leaves behind. file data lives in a page cache that `read`,
   `mmap` and `execve` share, so mapping a library or starting a program maps cache pages instead
-  of copying them, and a flusher writes it back.
+  of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
+  `O_DIRECT` skips the cache.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
 - **tcp/ip** over the loopback device: tcp, udp and icmp sockets for ipv4 and ipv6, with no lock
@@ -160,7 +161,7 @@ add each kind of test.
   leaves it.
 - **ext4 writes need 4 KiB blocks.** a filesystem with smaller blocks mounts read-only, and
   quota, `meta_bg`, encryption, verity and casefold are refused. the journal runs in ordered mode
-  only, and an `fsync` commits the whole filesystem, not just the one file.
+  only.
 - **a binary runs only on its own architecture.** both personalities are compiled into every
   kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
   instructions yet.
