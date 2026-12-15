@@ -166,6 +166,7 @@ impl Thread {
         }
         self.seccomp
             .set(parent.seccomp.mode(), parent.seccomp.filters());
+        drop(self.limit_to(parent.cred().domain.clone()));
     }
 }
 

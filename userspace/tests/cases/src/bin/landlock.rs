@@ -19,15 +19,15 @@ use cases::landlock::{
     NET_PORT, READ_DIR, READ_FILE, REFER, REMOVE_DIR, REMOVE_FILE, SIGNAL, TRUNCATE, WRITE_FILE,
 };
 use cases::raw::{
-    at, call, text, Sys, CWD, E2BIG, EACCES, EBADF, EBADFD, EFAULT, EINVAL, ENOMSG, ENOTTY, EPERM,
-    EXDEV,
+    at, call, text, Sys, CWD, E2BIG, EACCES, EBADF, EBADFD, EFAULT, EINVAL, ENOMSG, ENOTTY, ENXIO,
+    EPERM, EXDEV,
 };
 use cases::{fail, sys};
 
 fn interface() {
     let ask = |attr: u64, size, flags| call(Sys::landlock_create_ruleset, [attr, size, flags]);
     let version = must(ask(0, 0, 1), "the version");
-    expect(version >= 7, true, "the version is 7 or more");
+    expect(version >= 8, true, "the version is 8 or more");
     let attr = [READ_FILE, 0, 0, 0];
     let here = attr.as_ptr() as u64;
     expect(ask(here, 0, 1), Err(EINVAL), "the version with a structure");
@@ -65,8 +65,14 @@ fn interface() {
     expect(cloexec, Ok(1), "FD_CLOEXEC");
     let mut byte = 0u8;
     let into = &raw mut byte as u64;
-    let got = call(Sys::read, [ruleset as u64, into, 1]);
-    expect(got, Err(EINVAL), "a read of a ruleset");
+    for len in [0, 1] {
+        let got = call(Sys::read, [ruleset as u64, into, len]);
+        expect(got, Err(EINVAL), "a read of a ruleset");
+        let got = call(Sys::write, [ruleset as u64, into, len]);
+        expect(got, Err(EINVAL), "a write to a ruleset");
+    }
+    let again = errno(File::open(format!("/proc/self/fd/{ruleset}"))).err();
+    expect(again, Some(ENXIO), "to open a ruleset again");
 
     expect(add_beneath(-1, dir, READ_FILE), Err(EBADF), "no ruleset");
     expect(
@@ -458,10 +464,13 @@ fn inspection() {
     let from = secret.as_ptr() as u64;
     limited("inspection", || {
         expect(peek(me, from), Ok(8), "a process outside, at first");
+        let descriptors = move || errno(fs::read_dir(format!("/proc/{me}/fdinfo"))).err();
+        expect(descriptors(), None, "its descriptors, at first");
         Rules::new(0, BIND_TCP, 0).enforce();
         expect(peek(me, from), Err(EPERM), "once there are limits");
         let program = errno(fs::read_link(format!("/proc/{me}/exe"))).err();
         expect(program, Some(EACCES), "its program");
+        expect(descriptors(), Some(EACCES), "its descriptors");
         // SAFETY: plain libc call.
         let inside = unsafe { sys::getpid() };
         let child = sys::spawn(move || {
