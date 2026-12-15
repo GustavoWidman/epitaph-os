@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use abi::Errno;
 use cred::UserNs;
-use spin::{Mutex, RwLock};
+use spin::{Mutex, Once, RwLock};
 
 use crate::confine::Ruled;
 use crate::dentry::Dentry;
@@ -238,6 +238,9 @@ pub(crate) struct Mount {
     /// Came from a more privileged namespace together with the mount below,
     /// and so may not show what it covers.
     locked: AtomicBool,
+    /// The user namespace whose ids own the files, if it is an ID-mapped
+    /// mount. It stays once it is there.
+    owners: Once<UserNs>,
     place: RwLock<Place>,
     above: RwLock<Vec<Above>>,
     /// Mounts on this one that went out of the tree with it, and go on
@@ -276,6 +279,7 @@ impl Mount {
             usage: Usage::new(flags),
             kept_flags: AtomicU32::new(0),
             locked: AtomicBool::new(false),
+            owners: Once::new(),
             place: RwLock::default(),
             above: RwLock::default(),
             covers: Mutex::default(),
@@ -290,6 +294,9 @@ impl Mount {
         copy.kept_flags
             .store(self.kept_flags.load(Ordering::Relaxed), Ordering::Relaxed);
         copy.lock(self.is_locked());
+        if let Some(owners) = self.owners() {
+            copy.set_owners(owners);
+        }
         crate::propagation::relate(self, &copy, how);
         copy
     }
@@ -318,6 +325,15 @@ impl Mount {
     pub(crate) fn keep_flags(&self) {
         let kept = self.flags() & MountFlags::LOCKABLE | MountFlags::ATIME;
         self.kept_flags.fetch_or(kept.0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn owners(&self) -> Option<&UserNs> {
+        self.owners.get()
+    }
+
+    pub(crate) fn set_owners(&self, owners: &UserNs) {
+        self.owners.call_once(|| owners.clone());
     }
 
     pub(crate) fn is_locked(&self) -> bool {

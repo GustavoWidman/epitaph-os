@@ -2,7 +2,7 @@ use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::{cell::Cell, sync::atomic::Ordering};
 
 use abi::{ptrace::TraceEvent, AtFlags, Errno, Signal, AT_FDCWD};
-use cred::{Cred, Executed, FileCaps, UserNs, FILE_CAPS_XATTR};
+use cred::{Cred, Executed, FileCaps, IdKind, UserNs, FILE_CAPS_XATTR};
 use vfs::{Access, Caller, OpenFile, Running, S_ISGID, S_ISUID};
 
 use super::{
@@ -335,6 +335,10 @@ fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Exec
             .getxattr(FILE_CAPS_XATTR)
             .ok()
             .and_then(|data| FileCaps::parse(&data))
+            .and_then(|caps| {
+                let root = location.shown_id(IdKind::User, caps.root)?;
+                Some(FileCaps { root, ..caps })
+            })
             .filter(|caps| caps.holds_in(&cred.user_ns));
         let own = thread.process().pid();
         program.shared_fs = shares_fs_with(thread, |process| process.pid() != own);

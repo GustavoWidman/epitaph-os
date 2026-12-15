@@ -5,7 +5,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use cred::{NsCount, UserNs};
+use cred::{Capability, Cred, NsCount, UserNs};
 use spin::{Mutex, Once};
 
 use crate::dentry::Dentry;
@@ -512,13 +512,16 @@ impl MountNs {
 
     /// Changes what the mount whose root is `at`, and with `recursive` those
     /// on it, do not let their files do: `change` gives the flags for those
-    /// there are. Changes none if one may not have what it would get, which
-    /// is `EPERM`, or would become read-only with a file open for writing
-    /// through it, which is `EBUSY`.
+    /// there are. With `owners` it makes them ID-mapped mounts of that user
+    /// namespace, for a caller with these credentials. Changes none if one
+    /// may not have what it would get, which is `EPERM` or what
+    /// [`may_own`] says, or would become read-only with a file open for
+    /// writing through it, which is `EBUSY`.
     pub fn set_flags(
         &self,
         at: &Path,
         recursive: bool,
+        owners: Option<(&UserNs, &Cred)>,
         change: impl Fn(MountFlags) -> MountFlags,
     ) -> Result<()> {
         if !at.is_mount_root() {
@@ -533,6 +536,11 @@ impl MountNs {
         if !mounts.iter().all(|it| it.may_set_flags(change(it.flags()))) {
             return Err(Errno::EPERM);
         }
+        if let Some((owners, cred)) = owners {
+            for mount in &mounts {
+                may_own(mount, owners, cred, anonymous)?;
+            }
+        }
         let mut changed = Vec::with_capacity(mounts.len());
         for mount in &mounts {
             let before = mount.flags();
@@ -543,6 +551,9 @@ impl MountNs {
                 return Err(err);
             }
             changed.push((mount, before));
+        }
+        if let Some((owners, _)) = owners {
+            mounts.iter().for_each(|mount| mount.set_owners(owners));
         }
         self.changed();
         Ok(())
@@ -720,6 +731,29 @@ impl Drop for MountNs {
         let tree = TREE.lock();
         gone.dissolve(mounts);
         drop(tree);
+    }
+}
+
+/// Whether whoever has `cred` may give the files of `mount` the owners of
+/// `owners`. `EPERM` for a mount that has others already and for who does not
+/// rule over the filesystem, and `EINVAL` for a filesystem that takes none,
+/// for its own namespace and for a mount that is in a tree others see, which
+/// `apart` says it is not: they may have files of it open.
+fn may_own(mount: &Mount, owners: &UserNs, cred: &Cred, apart: bool) -> Result<()> {
+    let own = &mount.fs.owner;
+    if owners == own {
+        return Err(Errno::EINVAL);
+    }
+    if mount.owners().is_some() {
+        return Err(Errno::EPERM);
+    }
+    if !mount.fs.takes_owners() {
+        return Err(Errno::EINVAL);
+    }
+    cred.require_in(own, Capability::SysAdmin)?;
+    match apart {
+        true => Ok(()),
+        false => Err(Errno::EINVAL),
     }
 }
 

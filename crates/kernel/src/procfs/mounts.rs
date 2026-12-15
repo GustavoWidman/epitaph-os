@@ -117,11 +117,11 @@ fn held(mount: &Path) -> String {
         (MountFlags::RELATIME, ",relatime"),
         (MountFlags::NOSYMFOLLOW, ",nosymfollow"),
     ];
-    flags
+    let held = flags
         .iter()
         .filter(|(flag, _)| mount.mount_flags().contains(*flag))
-        .map(|&(_, option)| option)
-        .collect()
+        .map(|&(_, option)| option);
+    held.chain(mount.owners().map(|_| ",idmapped")).collect()
 }
 
 /// The optional fields, which tell how the mount takes part in the changes

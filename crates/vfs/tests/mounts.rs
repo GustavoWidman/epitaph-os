@@ -260,7 +260,7 @@ fn a_read_only_bind_mount_leaves_its_source_alone() {
     let at = world.lookup("/at").unwrap();
     world
         .mounts
-        .set_flags(&at, false, |_| MountFlags::RDONLY)
+        .set_flags(&at, false, None, |_| MountFlags::RDONLY)
         .unwrap();
     assert_eq!(world.open("/at/file", WRONLY, 0).err(), Some(Errno::EROFS));
     assert_eq!(world.mkdir("/at/dir"), Err(Errno::EROFS));

@@ -311,7 +311,7 @@ fn a_lesser_namespace_keeps_what_its_mounts_cover_and_forbid() {
     let only_read = |_| MountFlags::RDONLY | MountFlags::RELATIME;
     first
         .mounts
-        .set_flags(&first.at("/a"), false, only_read)
+        .set_flags(&first.at("/a"), false, None, only_read)
         .unwrap();
 
     let lesser = first.unshare(lesser());
@@ -326,7 +326,7 @@ fn a_lesser_namespace_keeps_what_its_mounts_cover_and_forbid() {
     mounts.bind(&a, &b, true).unwrap();
     assert_eq!(lesser.unmount("/b/sub"), Err(Errno::EINVAL));
     // It may forbid more and allow nothing.
-    let set = |path: &str, flags| mounts.set_flags(&lesser.at(path), false, |_| flags);
+    let set = |path: &str, flags| mounts.set_flags(&lesser.at(path), false, None, |_| flags);
     let relatime = MountFlags::RELATIME;
     for path in ["/a", "/b"] {
         assert_eq!(set(path, relatime), Err(Errno::EPERM));
@@ -460,7 +460,7 @@ fn a_whole_filesystem_is_shown_unless_something_covers_it_for_good() {
     let shown = |seat: &Seat| seat.mounts.shows_all_of("tmpfs", flags);
     first
         .mounts
-        .set_flags(&first.at("/"), false, |_| flags)
+        .set_flags(&first.at("/"), false, None, |_| flags)
         .unwrap();
     assert!(shown(&first.unshare(lesser())));
     // Over an empty directory there is nothing to hide.

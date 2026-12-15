@@ -13,10 +13,10 @@ use vfs::{
 
 use super::{read_path, with_caller, Result};
 use crate::{
-    fs::{self, vfs},
+    fs::{self, nsfs::NsFile, vfs},
     ipc,
     mm::PAGE_SIZE,
-    namespace::{CgroupNs, Net},
+    namespace::{CgroupNs, Namespace, Net},
     process::{self, current},
     procfs, uaccess,
 };
@@ -188,7 +188,7 @@ fn remount(mounts: &MountNs, at: &Path, flags: u64, options: &[u8]) -> Result<()
         }
         reconfigure(at, options, flags & MS_RDONLY != 0)?;
     }
-    mounts.set_flags(at, false, change)
+    mounts.set_flags(at, false, None, change)
 }
 
 /// Changes the filesystem at `at` as a whole, which belongs to who may
@@ -646,10 +646,18 @@ const ATTRIBUTES: [(u64, MountFlags); 6] = [
     (0x20_0000, MountFlags::NOSYMFOLLOW),
 ];
 
-/// The `MOUNT_ATTR_*` bits of a mount with `flags`.
-pub(super) fn shown_attributes(flags: MountFlags) -> u64 {
+/// Files with the owners of a user namespace, which only `mount_setattr`
+/// gives a mount.
+const MOUNT_ATTR_IDMAP: u64 = 0x10_0000;
+
+/// The `MOUNT_ATTR_*` bits of the mount at `mount`.
+pub(super) fn shown_attributes(mount: &Path) -> u64 {
+    let flags = mount.mount_flags();
     let set = ATTRIBUTES.iter().filter(|(_, flag)| flags.contains(*flag));
-    let bits: u64 = set.map(|(bit, _)| bit).sum();
+    let mut bits: u64 = set.map(|(bit, _)| bit).sum();
+    if mount.owners().is_some() {
+        bits |= MOUNT_ATTR_IDMAP;
+    }
     bits | match () {
         () if flags.contains(MountFlags::NOATIME) => MOUNT_ATTR_NOATIME,
         () if flags.contains(MountFlags::RELATIME) => 0,
@@ -658,8 +666,7 @@ pub(super) fn shown_attributes(flags: MountFlags) -> u64 {
 }
 
 /// The flags the `MOUNT_ATTR_*` bits other than those of access times say.
-/// `EINVAL` for one the kernel does not have: `MOUNT_ATTR_IDMAP` gives the
-/// files of a mount other owners, which no filesystem here can do.
+/// `EINVAL` for one the kernel does not have.
 fn attributes(bits: u64) -> Result<MountFlags> {
     let mut left = bits & !MOUNT_ATTR_ATIME;
     let mut flags = MountFlags::default();
@@ -714,7 +721,8 @@ pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
 const MOUNT_ATTR_SIZE: u64 = 32;
 
 /// `mount_setattr`: changes what a mount, and with `AT_RECURSIVE` those on
-/// it, do not let their files do and how they hear of changes.
+/// it, do not let their files do, who owns these and how they hear of
+/// changes.
 pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Result {
     let allowed = AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT | AtFlags::AT_SYMLINK_NOFOLLOW;
     if flags & !(allowed.0 | AT_RECURSIVE) != 0 {
@@ -746,7 +754,12 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) ->
         0 => None,
         kind => Some(propagation(kind)?),
     };
-    let (mut on, mut off) = (attributes(set)?, attributes(clear)?);
+    let cred = process::cred();
+    let owners = match set & MOUNT_ATTR_IDMAP {
+        0 => None,
+        _ => Some(owners(word(3), &cred)?),
+    };
+    let (mut on, mut off) = (attributes(set & !MOUNT_ATTR_IDMAP)?, attributes(clear)?);
     match clear & MOUNT_ATTR_ATIME {
         0 if set & MOUNT_ATTR_ATIME != 0 => return Err(Errno::EINVAL),
         0 => {}
@@ -758,12 +771,30 @@ pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) ->
     }
     let found = named(dirfd, &read_path(path)?, AtFlags(flags & allowed.0))?;
     let recursive = flags & AT_RECURSIVE != 0;
-    mounts.set_flags(&found, recursive, |old| old & !off | on)?;
+    let owners = owners.as_ref().map(|owners| (owners, &*cred));
+    mounts.set_flags(&found, recursive, owners, |old| old & !off | on)?;
     if let Some(to) = to {
         mounts.set_propagation(&found, to, recursive)?;
     }
     procfs::mounts_changed();
     Ok(0)
+}
+
+/// The user namespace open as `fd`, for an ID-mapped mount. `EPERM` for the
+/// first one, whose ids are those the files have already, and for one that
+/// is not the caller's to rule.
+fn owners(fd: u64, cred: &Cred) -> Result<UserNs> {
+    let fd = i32::try_from(fd).map_err(|_| Errno::EINVAL)?;
+    let file = current().thread().files().get(fd)?;
+    let file = file.ops_as::<NsFile>().ok_or(Errno::EINVAL)?;
+    let Namespace::User(owners) = file.namespace() else {
+        return Err(Errno::EINVAL);
+    };
+    if owners.is_initial() {
+        return Err(Errno::EPERM);
+    }
+    cred.require_in(owners, Capability::SysAdmin)?;
+    Ok(owners.clone())
 }
 
 /// Whether `cred` may have the privileges that programs of the mount at

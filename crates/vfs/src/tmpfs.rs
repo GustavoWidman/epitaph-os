@@ -216,6 +216,10 @@ impl FileSystem for Tmpfs {
         Some(self.shared.uuid)
     }
 
+    fn takes_owners(&self) -> bool {
+        self.shared.name == "tmpfs"
+    }
+
     /// Whether or not the file is still there: no other gets its number.
     fn inode_of(&self, handle: &Handle) -> Option<u64> {
         let id = handle.bytes.get(4..12).filter(|_| handle.kind == 1)?;
