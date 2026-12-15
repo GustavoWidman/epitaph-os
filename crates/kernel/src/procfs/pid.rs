@@ -385,7 +385,8 @@ fn status(pid: Pid) -> Result<String> {
              CapBnd:\t{:016x}\n\
              CapAmb:\t{:016x}\n\
              NoNewPrivs:\t{}\n\
-             Seccomp:\t0\n\
+             Seccomp:\t{}\n\
+             Seccomp_filters:\t{}\n\
              Cpus_allowed:\t1\n\
              Cpus_allowed_list:\t0\n\
              Mems_allowed:\t1\n\
@@ -414,6 +415,8 @@ fn status(pid: Pid) -> Result<String> {
             cred.bounding.bits(),
             cred.ambient.bits(),
             u8::from(thread.no_new_privs()),
+            thread.seccomp_mode() as u8,
+            thread.seccomp_filter_count(),
         ))
     })
 }

@@ -133,7 +133,7 @@ impl Process {
 
     /// Whether a signal that dumps core leaves one: `RLIMIT_CORE` has room
     /// for it, and the process lets others see its memory.
-    pub(super) fn dumps_core(&self) -> bool {
+    pub fn dumps_core(&self) -> bool {
         self.rlimit(RLIMIT_CORE).rlim_cur >= MIN_CORE && self.dumpable()
     }
 }

@@ -18,6 +18,7 @@ mod exec;
 mod exit;
 mod init;
 mod limits;
+pub mod seccomp;
 pub mod signal;
 mod wait;
 
@@ -45,6 +46,7 @@ use self::limits::Counted;
 pub use self::limits::{
     file_size_room, limits_file_size, RLIMIT_COUNT, RLIMIT_NOFILE, RLIM_INFINITY,
 };
+use self::seccomp::Seccomp;
 use self::signal::Pending;
 pub use self::signal::Restart;
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
@@ -507,6 +509,7 @@ pub struct Thread {
     process: Arc<Process>,
     cred: IrqSpinLock<Arc<Cred>>,
     no_new_privs: AtomicBool,
+    seccomp: Seccomp,
     /// The thread in its real user's count.
     counted: IrqSpinLock<Option<Counted>>,
     /// The thread took the user it changed to over `RLIMIT_NPROC`.
@@ -557,6 +560,7 @@ impl Thread {
             process,
             cred: IrqSpinLock::new(cred),
             no_new_privs: AtomicBool::new(false),
+            seccomp: Seccomp::new(),
             counted: IrqSpinLock::new(Some(counted)),
             over_nproc: AtomicBool::new(false),
             resources: IrqSpinLock::new(resources),

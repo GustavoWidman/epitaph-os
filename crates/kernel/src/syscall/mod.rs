@@ -13,6 +13,7 @@ mod net;
 mod poll;
 mod process;
 mod sched;
+mod seccomp;
 mod signal;
 mod splice;
 mod system;
@@ -28,7 +29,7 @@ use self::attr::XattrTarget;
 use crate::{
     arch::{TrapFrame, UserFrame},
     kprintln,
-    process::{current, Restart},
+    process::{current, seccomp::Mode, Restart},
     uts,
 };
 
@@ -41,7 +42,16 @@ const ARG_MAX: usize = 32 * 4096;
 /// signal interrupted returns how it restarts, which signal delivery acts
 /// on.
 pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
-    let personality = current().process().personality();
+    let (personality, limits) = {
+        let current = current();
+        (
+            current.process().personality(),
+            current.thread().seccomp_mode(),
+        )
+    };
+    if limits != Mode::Disabled && !seccomp::check(personality, frame, limits) {
+        return None;
+    }
     let result = personality
         .decode_syscall(frame.syscall_number(), frame.syscall_args())
         .and_then(|call| handle(personality, frame, call));
@@ -222,6 +232,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::capget => cred::capget(a0, a1),
         Sysno::capset => cred::capset(a0, a1),
         Sysno::prctl => process::prctl(a0 as u32, [a1, a2, a3, a4]),
+        Sysno::seccomp => seccomp::seccomp(a0 as u32, a1, a2),
         Sysno::sched_getaffinity => sched::sched_getaffinity(a0 as i32, a1, a2),
         Sysno::sched_setaffinity => sched::sched_setaffinity(a0 as i32, a1, a2),
         Sysno::sched_getscheduler => sched::sched_getscheduler(a0 as i32),

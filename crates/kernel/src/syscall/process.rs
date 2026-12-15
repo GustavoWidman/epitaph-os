@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 use ::cred::Capability;
 use abi::{CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal};
 
-use super::{cred, read_path, Result, ARG_MAX};
+use super::{cred, read_path, seccomp, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
     mm::USER_END,
@@ -418,6 +418,8 @@ const PR_GET_KEEPCAPS: u32 = 7;
 const PR_SET_KEEPCAPS: u32 = 8;
 const PR_SET_NAME: u32 = 15;
 const PR_GET_NAME: u32 = 16;
+const PR_GET_SECCOMP: u32 = 21;
+const PR_SET_SECCOMP: u32 = 22;
 const PR_CAPBSET_READ: u32 = 23;
 const PR_CAPBSET_DROP: u32 = 24;
 const PR_GET_SECUREBITS: u32 = 27;
@@ -487,6 +489,8 @@ pub fn prctl(option: u32, [arg2, arg3, arg4, arg5]: [u64; 4]) -> Result {
         PR_GET_NO_NEW_PRIVS if [arg2, arg3, arg4, arg5] == [0; 4] => {
             Ok(thread.thread().no_new_privs().into())
         }
+        PR_GET_SECCOMP => Ok(thread.thread().seccomp_mode() as u64),
+        PR_SET_SECCOMP => seccomp::set_mode(arg2, arg3),
         PR_GET_KEEPCAPS => cred::keepcaps(),
         PR_SET_KEEPCAPS => cred::set_keepcaps(arg2),
         PR_CAPBSET_READ => cred::bounding_has(arg2),
