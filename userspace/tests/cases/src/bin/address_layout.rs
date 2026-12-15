@@ -1,5 +1,6 @@
 //! Every `execve` gives a program other addresses, unless
-//! `kernel.randomize_va_space` is 0. Only a position-independent program is
+//! `kernel.randomize_va_space` is 0 or the caller's `personality` has
+//! `ADDR_NO_RANDOMIZE`. Only a position-independent program is
 //! itself at another one. `MAP_32BIT` takes the second GiB.
 
 use std::collections::BTreeSet;
@@ -7,9 +8,11 @@ use std::process::Command;
 
 use cases::fail;
 use cases::memory::{check, Region, MAP_ANONYMOUS, MAP_PRIVATE};
+use cases::raw::{call, Sys};
 
 const RANDOMIZE: &str = "/proc/sys/kernel/randomize_va_space";
 const RANDOM_BITS: &str = "/proc/sys/vm/mmap_rnd_bits";
+const ADDR_NO_RANDOMIZE: u64 = 0x004_0000;
 const RUNS: usize = 8;
 
 const PARTS: [&str; 5] = [
@@ -35,11 +38,11 @@ fn main() {
     set(RANDOMIZE, "0");
     let fixed = runs();
     set(RANDOMIZE, "2");
-    for (part, places) in PARTS.iter().zip(fixed) {
-        if places.len() != 1 {
-            fail(format!("{part} was at {places:x?} without randomization"));
-        }
-    }
+    stay("with randomize_va_space at 0", fixed);
+    personality(ADDR_NO_RANDOMIZE);
+    let fixed = runs();
+    personality(0);
+    stay("with ADDR_NO_RANDOMIZE", fixed);
 
     let bits = get(RANDOM_BITS);
     set(RANDOM_BITS, &bits);
@@ -49,6 +52,20 @@ fn main() {
     }
     check("the bits after that", get(RANDOM_BITS), bits);
     low();
+}
+
+fn stay(when: &str, runs: [BTreeSet<usize>; 5]) {
+    for (part, places) in PARTS.iter().zip(runs) {
+        if places.len() != 1 {
+            fail(format!("{part} was at {places:x?} {when}"));
+        }
+    }
+}
+
+fn personality(persona: u64) {
+    if let Err(errno) = call(Sys::personality, [persona]) {
+        fail(format!("personality({persona:#x}) failed with {errno}"));
+    }
 }
 
 /// Whether this program's ELF header has the type `ET_DYN`.
@@ -114,7 +131,6 @@ fn low() {
 #[cfg(target_arch = "x86_64")]
 fn low() {
     use cases::memory::{PAGE, PROT_RW};
-    use cases::raw::{call, Sys};
 
     const MAP_32BIT: i32 = 0x40;
     const GIB: u64 = 1 << 30;
