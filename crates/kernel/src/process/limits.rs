@@ -105,6 +105,7 @@ pub(super) fn default_limits() -> [Rlimit; RLIMIT_COUNT] {
 }
 
 impl Process {
+    #[inline]
     pub fn rlimit(&self, resource: usize) -> Rlimit {
         self.rlimits.lock()[resource]
     }
@@ -166,6 +167,7 @@ impl Thread {
 }
 
 /// Whether the calling process has an `RLIMIT_FSIZE` at all.
+#[inline]
 pub fn limits_file_size() -> bool {
     current().process().rlimit(RLIMIT_FSIZE).rlim_cur != RLIM_INFINITY
 }

@@ -238,6 +238,7 @@ impl Task {
 
     /// Runs `f` on where the task is, `None` in the root. The caller has the
     /// lock of the CPU the task is on, its `wake_lock`, or is the task.
+    #[inline]
     pub(super) fn in_place<R>(&self, f: impl FnOnce(Option<&Place>) -> R) -> R {
         if self.is_placed() {
             f(self.place.lock().as_ref())

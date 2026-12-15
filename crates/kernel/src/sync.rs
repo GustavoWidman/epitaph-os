@@ -18,6 +18,17 @@ use crate::{
 /// Far longer than any spinlock is held.
 const PATIENCE: Duration = Duration::from_millis(100);
 
+/// Waits until `locked` looks free, and serves TLB shootdowns meanwhile.
+#[cold]
+fn spin_while(locked: &AtomicBool) {
+    while locked.load(Ordering::Relaxed) {
+        if percpu::ready() {
+            tlb::poll();
+        }
+        spin_loop();
+    }
+}
+
 /// A spinlock that masks interrupts on the local CPU while held, so an
 /// interrupt handler may take it too. A CPU that spins for it serves the
 /// TLB shootdowns other CPUs send it meanwhile, since the holder may be
@@ -38,6 +49,7 @@ impl<T> IrqSpinLock<T> {
         }
     }
 
+    #[inline(always)]
     pub fn lock(&self) -> IrqSpinLockGuard<'_, T> {
         let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
         while self
@@ -45,12 +57,7 @@ impl<T> IrqSpinLock<T> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            while self.locked.load(Ordering::Relaxed) {
-                if percpu::ready() {
-                    tlb::poll();
-                }
-                spin_loop();
-            }
+            spin_while(&self.locked);
         }
         IrqSpinLockGuard {
             lock: self,
@@ -119,6 +126,7 @@ impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
 }
 
 impl<T> Drop for IrqSpinLockGuard<'_, T> {
+    #[inline(always)]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
@@ -150,12 +158,7 @@ impl<T> SpinLock<T> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            while self.locked.load(Ordering::Relaxed) {
-                if percpu::ready() {
-                    tlb::poll();
-                }
-                spin_loop();
-            }
+            spin_while(&self.locked);
         }
         SpinLockGuard { lock: self }
     }
