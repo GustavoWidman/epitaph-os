@@ -2,6 +2,9 @@
 
 use std::fmt::Display;
 
+pub mod identity;
+pub mod raw;
+
 /// Ends the test as failed, with `message` as the last line of its output so
 /// that it becomes the reason the runner reports.
 pub fn fail(message: impl Display) -> ! {

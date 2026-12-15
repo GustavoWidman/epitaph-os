@@ -87,11 +87,11 @@ fn with_thread<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> R
 }
 
 fn mm(pid: Pid) -> Result<Arc<Mm>> {
-    with_thread(pid, |_, thread| Ok(thread.mm()))
+    with_thread(pid, |_, thread| thread.live_mm().ok_or(Errno::ENOENT))
 }
 
 pub(super) fn files(pid: Pid) -> Result<Arc<FdTable>> {
-    with_thread(pid, |_, thread| Ok(thread.files()))
+    with_thread(pid, |_, thread| thread.live_files().ok_or(Errno::ENOENT))
 }
 
 /// What the caller sees as the root, to name paths from.
@@ -102,14 +102,14 @@ fn caller_root() -> vfs::Path {
 pub(super) fn readlink(pid: Pid, link: Link) -> Result<Vec<u8>> {
     let root = caller_root();
     let target = with_thread(pid, |_, thread| {
-        Ok(match link {
-            Link::Cwd => thread.fs().cwd(),
-            Link::Root => thread.fs().root(),
+        match link {
+            Link::Cwd => thread.live_fs().map(|fs| fs.cwd()),
+            Link::Root => thread.live_fs().map(|fs| fs.root()),
             Link::Exe => thread
-                .mm()
-                .with(|space| space.image().exe.clone())
-                .ok_or(Errno::ENOENT)?,
-        })
+                .live_mm()
+                .and_then(|mm| mm.with(|space| space.image().exe.clone())),
+        }
+        .ok_or(Errno::ENOENT)
     })?;
     Ok(path_name(&target, &root))
 }
@@ -266,10 +266,9 @@ fn stat(pid: Pid) -> Result<String> {
         let group = process.group();
         let threads = process.with_threads(|threads| threads.len());
         let comm = String::from_utf8_lossy(&thread.comm()).into_owned();
-        let (size, resident) = memory_pages(&thread.mm());
-        let (args, env) = thread
-            .mm()
-            .with(|space| (space.image().args.clone(), space.image().env.clone()));
+        let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
+        let (size, resident) = memory_pages(&mm);
+        let (args, env) = mm.with(|space| (space.image().args.clone(), space.image().env.clone()));
         let exit_signal = Signal::SIGCHLD.0;
         let mut out = format!(
             "{pid} ({comm}) {} {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {} {resident}",
@@ -294,10 +293,11 @@ fn stat(pid: Pid) -> Result<String> {
 
 fn status(pid: Pid) -> Result<String> {
     with_thread(pid, |process, thread| {
-        let cred = process.cred();
+        let cred = thread.cred();
         let group = process.group();
         let threads = process.with_threads(|threads| threads.len());
-        let (size, resident) = memory_pages(&thread.mm());
+        let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
+        let (size, resident) = memory_pages(&mm);
         let kib = |pages: u64| pages * PAGE_SIZE as u64 / 1024;
         let blocked = thread.with_signals(|signals| signals.mask);
         let handlers = process.signal_handlers();
@@ -311,9 +311,10 @@ fn status(pid: Pid) -> Result<String> {
             }
         }
         let groups: String = cred.groups.iter().map(|gid| format!("{gid} ")).collect();
-        let umask = thread.fs().umask();
+        let umask = thread.live_fs().ok_or(Errno::ENOENT)?.umask();
         let fd_size = thread
-            .files()
+            .live_files()
+            .ok_or(Errno::ENOENT)?
             .open_files()
             .last()
             .map_or(0, |(fd, _)| fd + 1)
@@ -345,12 +346,12 @@ fn status(pid: Pid) -> Result<String> {
              SigBlk:\t{blocked:016x}\n\
              SigIgn:\t{ignored:016x}\n\
              SigCgt:\t{caught:016x}\n\
-             CapInh:\t0000000000000000\n\
-             CapPrm:\t{caps:016x}\n\
-             CapEff:\t{caps:016x}\n\
-             CapBnd:\t000001ffffffffff\n\
-             CapAmb:\t0000000000000000\n\
-             NoNewPrivs:\t0\n\
+             CapInh:\t{:016x}\n\
+             CapPrm:\t{:016x}\n\
+             CapEff:\t{:016x}\n\
+             CapBnd:\t{:016x}\n\
+             CapAmb:\t{:016x}\n\
+             NoNewPrivs:\t{}\n\
              Seccomp:\t0\n\
              Cpus_allowed:\t1\n\
              Cpus_allowed_list:\t0\n\
@@ -363,22 +364,23 @@ fn status(pid: Pid) -> Result<String> {
             process.ppid(),
             cred.uid,
             cred.euid,
-            cred.euid,
+            cred.suid,
             cred.fsuid,
             cred.gid,
             cred.egid,
-            cred.egid,
+            cred.sgid,
             cred.fsgid,
             group.pgid,
             group.sid,
             kib(size),
             kib(size),
             kib(resident),
-            caps = if cred.euid == 0 {
-                0x1ff_ffff_ffffu64
-            } else {
-                0
-            },
+            cred.inheritable.bits(),
+            cred.permitted.bits(),
+            cred.effective.bits(),
+            cred.bounding.bits(),
+            cred.ambient.bits(),
+            u8::from(thread.no_new_privs()),
         ))
     })
 }

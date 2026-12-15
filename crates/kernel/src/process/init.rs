@@ -52,6 +52,7 @@ pub fn start_init() {
     let thread = Thread::new(
         process.pid(),
         process.clone(),
+        cred,
         Resources::new(None, files, fs_context),
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),

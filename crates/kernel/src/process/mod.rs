@@ -13,6 +13,7 @@
 //! process.
 
 mod clone;
+mod cred;
 mod exec;
 mod exit;
 mod init;
@@ -30,11 +31,12 @@ use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
-use abi::{Errno, KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
-use cred::{Capability, Cred};
+use ::cred::Cred;
+use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use vfs::{FdTable, FsContext};
 
 pub use self::clone::{clone, CloneArgs};
+pub use self::cred::{capable, change_cred, cred, require};
 pub use self::exec::execve;
 pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
@@ -216,6 +218,7 @@ pub struct Process {
     exit_signal: Option<Signal>,
     family: IrqSpinLock<Family>,
     group: IrqSpinLock<Group>,
+    /// The first thread's credentials.
     cred: IrqSpinLock<Arc<Cred>>,
     personality: IrqSpinLock<Personality>,
     rlimits: IrqSpinLock<[Rlimit; RLIMIT_COUNT]>,
@@ -245,12 +248,10 @@ pub struct Process {
 pub struct Controls {
     /// The signal the process gets when its parent ends, or 0.
     pub death_signal: AtomicU32,
-    /// Whether the process could dump core, which `PR_SET_DUMPABLE`
-    /// clears; nothing here dumps core.
+    /// Whether the process could not dump core, so that only
+    /// `CAP_SYS_PTRACE` lets another look into it: `PR_SET_DUMPABLE` says
+    /// so, and so does a change of who it acts as.
     pub undumpable: AtomicBool,
-    /// Kept across `fork` and `execve` once set; nothing here grants
-    /// privileges on `execve` for it to deny.
-    pub no_new_privs: AtomicBool,
 }
 
 impl Process {
@@ -336,10 +337,6 @@ impl Process {
 
     pub fn set_group(&self, group: Group) {
         *self.group.lock() = group;
-    }
-
-    pub fn cred(&self) -> Arc<Cred> {
-        self.cred.lock().clone()
     }
 
     /// The ABI the process's image speaks, which `execve` sets.
@@ -523,8 +520,11 @@ impl Completion {
 
 /// The user side of a task.
 pub struct Thread {
-    tid: Pid,
+    /// `execve` gives the process's id to the thread that calls it.
+    tid: AtomicI32,
     process: Arc<Process>,
+    cred: IrqSpinLock<Arc<Cred>>,
+    no_new_privs: AtomicBool,
     resources: IrqSpinLock<Resources>,
     signals: IrqSpinLock<ThreadSignals>,
     /// Set when the thread may have something to do on its way back to
@@ -560,13 +560,16 @@ impl Thread {
     fn new(
         tid: Pid,
         process: Arc<Process>,
+        cred: Arc<Cred>,
         resources: Resources,
         signals: ThreadSignals,
         context: UserContext,
     ) -> Thread {
         Thread {
-            tid,
+            tid: AtomicI32::new(tid),
             process,
+            cred: IrqSpinLock::new(cred),
+            no_new_privs: AtomicBool::new(false),
             resources: IrqSpinLock::new(resources),
             signals: IrqSpinLock::new(signals),
             notify: AtomicBool::new(false),
@@ -582,7 +585,7 @@ impl Thread {
     }
 
     pub fn tid(&self) -> Pid {
-        self.tid
+        self.tid.load(Ordering::Relaxed)
     }
 
     /// The thread's name, without its NUL.
@@ -605,16 +608,28 @@ impl Thread {
         &self.process
     }
 
+    /// The calling thread's address space.
     pub fn mm(&self) -> Arc<Mm> {
-        self.resources.lock().mm.clone().expect("thread has exited")
+        self.live_mm().expect("thread has exited")
     }
 
+    /// The calling thread's descriptor table.
     pub fn files(&self) -> Arc<FdTable> {
-        self.resources
-            .lock()
-            .files
-            .clone()
-            .expect("thread has exited")
+        self.live_files().expect("thread has exited")
+    }
+
+    /// The address space of any thread; `None` once it lets go of it on
+    /// its way out.
+    pub fn live_mm(&self) -> Option<Arc<Mm>> {
+        self.resources.lock().mm.clone()
+    }
+
+    pub fn live_files(&self) -> Option<Arc<FdTable>> {
+        self.resources.lock().files.clone()
+    }
+
+    pub fn live_fs(&self) -> Option<Arc<FsContext>> {
+        self.resources.lock().fs.clone()
     }
 
     /// Gives the thread a descriptor table of its own, a copy of the one it
@@ -626,8 +641,9 @@ impl Thread {
         }
     }
 
+    /// The calling thread's filesystem context.
     pub fn fs(&self) -> Arc<FsContext> {
-        self.resources.lock().fs.clone().expect("thread has exited")
+        self.live_fs().expect("thread has exited")
     }
 
     /// Runs `f` on the thread's signal state. A change that may unblock a
@@ -716,21 +732,6 @@ impl Current {
     pub fn task(&self) -> &Arc<Task> {
         &self.task
     }
-}
-
-/// The credentials the calling thread acts with.
-pub fn cred() -> Arc<Cred> {
-    current().process().cred()
-}
-
-/// Whether the calling thread has `capability` in effect.
-pub fn capable(capability: Capability) -> bool {
-    cred().capable(capability)
-}
-
-/// `EPERM` unless the calling thread has `capability` in effect.
-pub fn require(capability: Capability) -> Result<(), Errno> {
-    cred().require(capability)
 }
 
 /// The running user task. Panics in a kernel thread.
