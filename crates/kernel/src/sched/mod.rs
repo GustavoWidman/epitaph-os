@@ -17,6 +17,7 @@
 //! `wake_lock`, then one CPU's scheduler lock; no code holds two scheduler
 //! locks.
 
+mod attempt;
 mod cputime;
 mod group;
 mod policy;
@@ -33,6 +34,7 @@ use core::{
     time::Duration,
 };
 
+pub use attempt::{attempt, may_wait, patiently};
 pub use cputime::{cpu_times, Sample, Split, TICK};
 pub use group::{set_place, Group, Place, Throttling};
 pub use policy::{set_scheduling, ROUND};

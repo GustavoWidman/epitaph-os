@@ -720,7 +720,9 @@ impl Mm {
                 let result = f(&mut space);
                 (result, space.take_missing())
             };
-            let read = |missing: &Missing| profile::measure(Work::PAGE_READ, || missing.resolve());
+            let read = |missing: &Missing| {
+                profile::measure(Work::PAGE_READ, || sched::patiently(|| missing.resolve()))
+            };
             match missing {
                 Some(next) if next.is_next() => {
                     let _ = read(&next);
