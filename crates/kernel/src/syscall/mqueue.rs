@@ -3,7 +3,8 @@
 use alloc::sync::Arc;
 
 use abi::{AtFlags, Errno, MqAttr, OpenFlags, Sigevent, Signal, AT_FDCWD};
-use vfs::{Access, AccessMode, Caller, FsContext, OpenFile, Path};
+use cred::Cred;
+use vfs::{Access, AccessMode, Caller, FsContext, OpenFile};
 
 use super::{time::read_duration, with_caller, Result};
 use crate::{
@@ -84,7 +85,9 @@ pub fn mq_open(name: u64, flags: u32, mode: u32, attr: u64) -> Result {
                 Err(err) => return Err(err),
             }
         };
-        caller.files.insert(open(at, flags, caller)?, true)
+        caller
+            .files
+            .insert(OpenFile::of_kernel(at, caller.cred, flags)?, true)
     })?;
     Ok(fd as u64)
 }
@@ -98,16 +101,21 @@ fn wanted(flags: OpenFlags) -> Result<Access> {
     })
 }
 
-fn open(at: Path, flags: OpenFlags, caller: &Caller) -> Result<Arc<OpenFile>> {
-    let ops = at.inode().open(caller.cred)?.ok_or(Errno::EINVAL)?;
-    OpenFile::at(at, ops, flags)
-}
-
 pub fn mq_unlink(name: u64) -> Result {
     let name = read_name(name)?;
     let namespace = Namespace::current();
     in_queues(&namespace, |caller| {
-        vfs().unlinkat(caller, AT_FDCWD, &name, AtFlags::empty())
+        // No Landlock domain keeps a program from removing a queue by its
+        // name.
+        let cred = Cred {
+            domain: None,
+            ..caller.cred.clone()
+        };
+        let caller = Caller {
+            cred: &cred,
+            ..*caller
+        };
+        vfs().unlinkat(&caller, AT_FDCWD, &name, AtFlags::empty())
     })?;
     Ok(0)
 }

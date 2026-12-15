@@ -38,6 +38,9 @@ pub(crate) struct Dentry {
     link: Mutex<Link>,
     children: Mutex<BTreeMap<Vec<u8>, Weak<Dentry>>>,
     unlinked: AtomicBool,
+    /// Whether it is an entry of a directory, or was: the root of a
+    /// filesystem is not, nor is a file that the kernel makes without a name.
+    entry: bool,
     /// How many mounts of the table sit on this dentry, through any mount
     /// of its filesystem; changed under the table's lock, so a lookup that
     /// reads 0 needs no look at the table.
@@ -137,16 +140,22 @@ struct Link {
 
 impl Dentry {
     pub(crate) fn root(inode: Arc<dyn Inode>) -> Arc<Dentry> {
-        Dentry::new(Vec::new(), None, inode)
+        Dentry::new(Vec::new(), None, inode, false)
     }
 
-    fn new(name: Vec<u8>, parent: Option<Arc<Dentry>>, inode: Arc<dyn Inode>) -> Arc<Dentry> {
+    fn new(
+        name: Vec<u8>,
+        parent: Option<Arc<Dentry>>,
+        inode: Arc<dyn Inode>,
+        entry: bool,
+    ) -> Arc<Dentry> {
         Arc::new(Dentry {
             file_type: inode.metadata().file_type,
             inode,
             link: Mutex::new(Link { name, parent }),
             children: Mutex::new(BTreeMap::new()),
             unlinked: AtomicBool::new(false),
+            entry,
             mounted: AtomicUsize::new(0),
             kept_at: AtomicU64::new(0),
         })
@@ -155,7 +164,7 @@ impl Dentry {
     /// A child of `parent` that its directory does not list, unlinked from
     /// the start.
     pub(crate) fn unnamed(parent: &Arc<Dentry>, name: &[u8], inode: Arc<dyn Inode>) -> Arc<Dentry> {
-        let dentry = Dentry::new(name.to_vec(), Some(parent.clone()), inode);
+        let dentry = Dentry::new(name.to_vec(), Some(parent.clone()), inode, false);
         dentry.unlinked.store(true, Ordering::Relaxed);
         dentry
     }
@@ -163,13 +172,17 @@ impl Dentry {
     /// A file with a name that is in no directory, and that is all it shows
     /// wherever it is mounted.
     pub(crate) fn alone(name: &[u8], inode: Arc<dyn Inode>) -> Arc<Dentry> {
-        Dentry::new(name.to_vec(), None, inode)
+        Dentry::new(name.to_vec(), None, inode, false)
     }
 
     /// The name of one made by [`Dentry::alone`].
     pub(crate) fn name_alone(&self) -> Option<Vec<u8>> {
         let link = self.link.lock();
         (link.parent.is_none() && !link.name.is_empty()).then(|| link.name.clone())
+    }
+
+    pub(crate) fn is_entry(&self) -> bool {
+        self.entry
     }
 
     pub(crate) fn inode(&self) -> &Arc<dyn Inode> {
@@ -220,7 +233,7 @@ impl Dentry {
                 return cached;
             }
         }
-        let dentry = Dentry::new(name.to_vec(), Some(self.clone()), inode);
+        let dentry = Dentry::new(name.to_vec(), Some(self.clone()), inode, true);
         // Another may have come first. Both outlive the lock.
         let first = {
             let mut children = self.children.lock();

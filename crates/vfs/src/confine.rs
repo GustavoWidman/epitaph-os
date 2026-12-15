@@ -138,10 +138,13 @@ impl Path {
     }
 
     /// The part of `rights` on the file that `cred` has within its domain.
-    /// What the kernel keeps out of the tree is nobody's to limit.
+    /// A file that the kernel made without a name, such as a pipe, is
+    /// nobody's to limit. A message queue has one, in a directory that a rule
+    /// can be on where it is mounted.
     fn within(&self, domain: Option<&Domain>, rights: Fs) -> Fs {
+        let nameless = self.mount.internal && !self.dentry.is_entry();
         match domain {
-            Some(domain) if !self.mount.internal => domain.allowed(rights, self.up()),
+            Some(domain) if !nameless => domain.allowed(rights, self.up()),
             _ => rights,
         }
     }
