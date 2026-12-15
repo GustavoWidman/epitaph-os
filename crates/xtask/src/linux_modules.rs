@@ -28,8 +28,8 @@ pub(crate) const DISK: [&str; 10] = [
     "overlay",
 ];
 /// What the user boot loads: the packet sockets its tests open, the interfaces
-/// they make, and the overlays they mount.
-pub(crate) const USER: [&str; 8] = [
+/// they make, the overlays they mount, and what lists sockets.
+pub(crate) const USER: [&str; 14] = [
     "af_packet",
     "overlay",
     "veth",
@@ -38,6 +38,12 @@ pub(crate) const USER: [&str; 8] = [
     "8021q",
     "macvlan",
     "tun",
+    "tcp_diag",
+    "udp_diag",
+    "raw_diag",
+    "unix_diag",
+    "netlink_diag",
+    "af_packet_diag",
 ];
 
 /// Fetches the modules of the Linux kernel of `target` and returns those
