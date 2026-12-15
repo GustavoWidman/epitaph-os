@@ -60,6 +60,9 @@ pub enum Error {
     Io,
     /// The block source found no memory to read or write with.
     NoMemory,
+    /// The block source would have to wait for the block, and its caller
+    /// must not.
+    WouldWait,
     /// Metadata contradicts itself or the filesystem's bounds.
     Corrupt(&'static str),
     /// A stored checksum does not match.
@@ -92,6 +95,7 @@ impl fmt::Display for Error {
         match self {
             Self::Io => f.write_str("ext4: I/O error"),
             Self::NoMemory => f.write_str("ext4: out of memory"),
+            Self::WouldWait => f.write_str("ext4: block not read yet"),
             Self::Corrupt(what) => write!(f, "ext4: corrupt {what}"),
             Self::Checksum(what) => write!(f, "ext4: bad {what} checksum"),
             Self::Unsupported(feature) => write!(f, "ext4: unsupported feature {feature}"),

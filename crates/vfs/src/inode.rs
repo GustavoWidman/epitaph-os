@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -8,7 +9,7 @@ use abi::{FallocFlags, Seals, Timespec};
 
 use crate::ahead::Nearby;
 use crate::inotify::Identity;
-use crate::{Access, Cred, Errno, FileOps, Page, Path, Result};
+use crate::{Access, Cred, Errno, FileOps, Page, Path, Result, Watcher};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -240,6 +241,28 @@ pub enum RenameMode {
     Exchange,
 }
 
+/// A transfer between a file's disk and memory of the kernel's, for
+/// `O_DIRECT`. Dropping it waits for the disk to let go of the memory.
+pub trait DirectIo: Send {
+    /// Wakes `watcher` once the disk is done, maybe from an interrupt
+    /// handler; `false`, and it is not woken, if it is.
+    fn watch(&self, watcher: Arc<dyn Watcher>) -> bool;
+
+    /// Waits until the disk is done, and returns how many bytes it moved.
+    /// `sink` takes those of a read; a write has none to give it.
+    fn finish(self: Box<Self>, sink: &mut dyn FnMut(&[u8]) -> Result<usize>) -> Result<usize>;
+}
+
+/// When a page that a read found missing will be in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    Here,
+    /// Once the watcher is woken.
+    Coming,
+    /// Nobody reads it, or it cannot be told: a read that waits finds out.
+    Unknown,
+}
+
 /// A filesystem object. The VFS checks permissions, resolves names, and
 /// handles `.` and `..`; an inode sees only plain names of its own entries.
 ///
@@ -355,11 +378,31 @@ pub trait Inode: Any + Send + Sync {
     /// disk first. Both are aligned as [`Inode::direct_alignment`] says.
     fn read_direct(
         &self,
+        offset: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        self.start_direct_read(offset, len)?.finish(sink)
+    }
+
+    /// Starts the read that [`Inode::read_direct`] makes, without waiting
+    /// for the disk to finish it.
+    fn start_direct_read(&self, _offset: u64, _len: usize) -> Result<Box<dyn DirectIo>> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Starts a write of `len` bytes at `offset` that [`Inode::write_direct`]
+    /// makes, without waiting for the disk to finish it, with the bytes that
+    /// `fill` puts in the whole buffer it is given. `None`, with nothing
+    /// written, for one that does more than replace bytes the disk holds,
+    /// such as one that makes the file longer.
+    fn start_direct_write(
+        &self,
         _offset: u64,
         _len: usize,
-        _sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
-    ) -> Result<usize> {
-        Err(Errno::EINVAL)
+        _fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Option<Box<dyn DirectIo>>> {
+        Ok(None)
     }
 
     /// Writes `buf` to the disk past the page cache, for `O_DIRECT`, and
@@ -388,6 +431,13 @@ pub trait Inode: Any + Send + Sync {
             return Err(Errno::EFAULT);
         }
         self.write_at(at, &buf[..filled])
+    }
+
+    /// When the bytes at `offset`, which a read that must not wait found
+    /// missing, will be in memory: `watcher` is woken then, if they are on
+    /// their way.
+    fn arrival(&self, _offset: u64, _watcher: &Arc<dyn Watcher>) -> Arrival {
+        Arrival::Unknown
     }
 
     /// Hands `visit` the page that holds file bytes `index * PAGE_SIZE ..`,
