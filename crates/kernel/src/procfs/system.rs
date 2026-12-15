@@ -19,7 +19,8 @@ use crate::{
     process::{self, pid::PID_MAX},
     random, sched,
     sync::IrqSpinLock,
-    time, uts,
+    time::{self, user_hz_ticks},
+    uts,
 };
 
 /// The release `uname` reports.
@@ -303,10 +304,8 @@ fn meminfo() -> String {
     out
 }
 
-/// CPU time in the clock ticks of `/proc/stat`, 100 a second. Time spent
-/// running tasks counts as user time.
+/// CPU time in the clock ticks of `/proc/stat`, 100 a second.
 fn stat() -> String {
-    const NANOS_PER_TICK: u64 = 10_000_000;
     let boot = time::realtime().as_secs() - time::now().as_nanos() / 1_000_000_000;
     let mut processes = 0;
     process::for_each(|_| processes += 1);
@@ -315,15 +314,20 @@ fn stat() -> String {
         .iter()
         .filter_map(percpu::get)
         .map(|cpu| {
-            let (busy, idle) = sched::cpu_times(cpu);
-            (cpu.id, busy / NANOS_PER_TICK, idle / NANOS_PER_TICK)
+            let times = sched::cpu_times(cpu);
+            (
+                cpu.id,
+                [times.user, times.system, times.idle].map(user_hz_ticks),
+            )
         })
         .collect();
-    let busy: u64 = times.iter().map(|&(_, busy, _)| busy).sum();
-    let idle: u64 = times.iter().map(|&(_, _, idle)| idle).sum();
-    let mut out = format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n");
-    for (id, busy, idle) in times {
-        let _ = writeln!(out, "cpu{id} {busy} 0 0 {idle} 0 0 0 0 0 0");
+    let [user, system, idle] = [0, 1, 2].map(|kind| -> u64 {
+        let of_kind = times.iter().map(|(_, ticks)| ticks[kind]);
+        of_kind.sum()
+    });
+    let mut out = format!("cpu  {user} 0 {system} {idle} 0 0 0 0 0 0\n");
+    for (id, [user, system, idle]) in times {
+        let _ = writeln!(out, "cpu{id} {user} 0 {system} {idle} 0 0 0 0 0 0");
     }
     let _ = write!(
         out,

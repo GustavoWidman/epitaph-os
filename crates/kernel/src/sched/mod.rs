@@ -17,6 +17,7 @@
 //! `wake_lock`, then one CPU's scheduler lock; no code holds two scheduler
 //! locks.
 
+mod cputime;
 pub(crate) mod report;
 mod task;
 pub mod timer;
@@ -34,6 +35,7 @@ use core::{
     time::Duration,
 };
 
+pub use cputime::{cpu_times, Sample, Split, TICK};
 pub use task::{State, Task, TaskId};
 pub use wait::WaitQueue;
 
@@ -88,8 +90,14 @@ pub(crate) struct CpuSched {
     /// A runnable task switched away from because it may no longer run
     /// here, to queue elsewhere once its stack is free.
     leaving: Option<Arc<Task>>,
-    /// When this CPU last switched tasks.
+    /// When this CPU last switched tasks, or last charged the one it runs.
     switched_at: Instant,
+    times: cputime::CpuTimes,
+    /// When the next tick is due. It stays as it is from one task to the
+    /// next, and goes out when it finds the CPU idle.
+    tick: Option<Instant>,
+    /// When the timer interrupt will come, if it is armed.
+    armed: Option<Instant>,
 }
 
 impl CpuSched {
@@ -103,6 +111,9 @@ impl CpuSched {
             previous: None,
             leaving: None,
             switched_at: Instant::from_nanos(0),
+            times: cputime::CpuTimes::ZERO,
+            tick: None,
+            armed: None,
         }
     }
 
@@ -119,7 +130,22 @@ impl CpuSched {
             .into_iter()
             .chain(sleeper)
             .chain(self.timers.next())
+            .chain(self.tick)
             .min()
+    }
+
+    /// Makes sure that the timer interrupt of this CPU, whose state this
+    /// is, comes by the next deadline. One that comes earlier stays armed:
+    /// it finds nothing due and arms the next, which is cheaper than
+    /// setting the timer at each switch.
+    fn arm(&mut self) {
+        let Some(next) = self.next_deadline() else {
+            return;
+        };
+        if self.armed.is_none_or(|armed| armed > next) {
+            self.armed = Some(next);
+            CurrentArch::arm_timer(next);
+        }
     }
 }
 
@@ -329,7 +355,7 @@ fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     let was_empty = sched.queue.is_empty();
     sched.queue.push_back(task);
     if ptr::eq(cpu, percpu::this()) {
-        CurrentArch::arm_timer(sched.next_deadline());
+        sched.arm();
     } else if was_empty {
         drop(sched);
         smp::kick(cpu);
@@ -365,7 +391,7 @@ impl Sleeper {
         let key = (deadline, task.id());
         let mut sched = cpu.sched.lock();
         sched.sleepers.insert(key, task.clone());
-        CurrentArch::arm_timer(sched.next_deadline());
+        sched.arm();
         Sleeper { cpu: cpu.id, key }
     }
 
@@ -420,8 +446,8 @@ pub fn sleep_until_woken(deadline: Option<Instant>, mut woken: impl FnMut() -> b
 }
 
 /// The timer interrupt: wakes due sleepers, runs due timers, ends the
-/// slice, rearms.
-pub(crate) fn on_timer_interrupt() {
+/// slice, ticks, rearms. `user` says whether it came in user mode.
+pub(crate) fn on_timer_interrupt(user: bool) {
     let cpu = percpu::this();
     let now = time::now();
     timer::run_due(now);
@@ -444,7 +470,11 @@ pub(crate) fn on_timer_interrupt() {
         sched.slice_end = None;
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
-    CurrentArch::arm_timer(sched.next_deadline());
+    // SAFETY: the current task stays this CPU's until it switches.
+    let current = unsafe { &*cpu.current.load(Ordering::Relaxed) };
+    sched.tick(current, now, user);
+    sched.armed = None;
+    sched.arm();
 }
 
 /// The reschedule IPI: serves TLB shootdowns, rearms the timer for a queue
@@ -454,12 +484,12 @@ pub(crate) fn on_kick() {
     tlb::poll();
     crate::mm::drain_if_asked();
     let cpu = percpu::this();
-    let sched = cpu.sched.lock();
+    let mut sched = cpu.sched.lock();
     let current = cpu.current.load(Ordering::Relaxed);
     if !sched.is_idle(current) && !unsafe { (*current).affinity() }.contains(cpu.id) {
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
-    CurrentArch::arm_timer(sched.next_deadline());
+    sched.arm();
 }
 
 /// Lets `task` run only on `cpus`, which hold a CPU that is up. A task
@@ -532,24 +562,20 @@ fn schedule() {
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
     let now = time::now();
-    let spent = now.saturating_duration_since(sched.switched_at).as_nanos() as u64;
-    let account = if prev_idle {
-        &cpu.idle_nanos
-    } else {
-        &cpu.busy_nanos
-    };
-    account.fetch_add(spent, Ordering::Relaxed);
-    sched.switched_at = now;
+    sched.charge(&prev, now);
     if next_idle {
         IDLE.fetch_or(1 << cpu.id, Ordering::AcqRel);
     } else if prev_idle {
         IDLE.fetch_and(!(1 << cpu.id), Ordering::AcqRel);
     }
     sched.slice_end = (!next_idle).then(|| now + slice(next.nice()));
+    if !next_idle && sched.tick.is_none() {
+        sched.tick = Some(now + TICK);
+    }
     cpu.kernel_stack_top
         .store(next.kernel_stack_top(), Ordering::Relaxed);
     CurrentArch::set_kernel_stack(&cpu.arch, next.kernel_stack_top());
-    CurrentArch::arm_timer(sched.next_deadline());
+    sched.arm();
     let waiting = !sched.queue.is_empty();
 
     let save = prev.saved_sp();
@@ -576,23 +602,6 @@ fn schedule() {
 
     finish_switch();
     CurrentArch::cpu().restore_interrupts(interrupts);
-}
-
-/// How long `cpu` has run tasks and how long it has idled since it came
-/// up, in nanoseconds.
-pub fn cpu_times(cpu: &PerCpu) -> (u64, u64) {
-    let sched = cpu.sched.lock();
-    let mut busy = cpu.busy_nanos.load(Ordering::Relaxed);
-    let mut idle = cpu.idle_nanos.load(Ordering::Relaxed);
-    let since = time::now()
-        .saturating_duration_since(sched.switched_at)
-        .as_nanos() as u64;
-    if sched.is_idle(cpu.current.load(Ordering::Relaxed)) {
-        idle += since;
-    } else {
-        busy += since;
-    }
-    (busy, idle)
 }
 
 /// Wakes an idle CPU of `cpus`, which then steals from a queue that has

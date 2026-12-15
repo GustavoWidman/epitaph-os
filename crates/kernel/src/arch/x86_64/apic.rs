@@ -218,12 +218,13 @@ pub(super) fn stop_timer() {
     write(TIMER_INITIAL_COUNT, 0);
 }
 
-pub(super) fn handle_irq(vector: u8) {
+/// `user` says whether the interrupt came in user mode.
+pub(super) fn handle_irq(vector: u8, user: bool) {
     if vector == SPURIOUS_VECTOR || PIC_VECTORS.contains(&vector) {
         return;
     }
     if vector == TIMER_VECTOR {
-        crate::sched::on_timer_interrupt();
+        crate::sched::on_timer_interrupt(user);
     } else if vector == KICK_VECTOR {
         // Acknowledged first: the handler may kick back.
         write(EOI, 0);

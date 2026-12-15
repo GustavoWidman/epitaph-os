@@ -59,11 +59,7 @@ impl Platform for X86_64 {
         clock::tsc_hz()
     }
 
-    fn arm_timer(deadline: Option<Instant>) {
-        let Some(deadline) = deadline else {
-            apic::stop_timer();
-            return;
-        };
+    fn arm_timer(deadline: Instant) {
         let nanos = deadline.as_nanos().saturating_sub(time::now().as_nanos());
         let count = u128::from(nanos) * u128::from(clock::apic_timer_hz()) / 1_000_000_000;
         apic::start_timer(count.clamp(1, u128::from(u32::MAX)) as u32);

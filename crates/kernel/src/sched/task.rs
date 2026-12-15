@@ -3,6 +3,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
+use super::cputime::Counter;
 use crate::{
     arch::{Context, CurrentArch, TrapFrame},
     mm::stack::KernelStack,
@@ -70,6 +71,7 @@ pub struct Task {
     /// Set when something the task watches for readiness announced a
     /// change; see `poll::block`.
     woken: AtomicBool,
+    pub(super) time: Counter,
     user: Option<Thread>,
 }
 
@@ -103,6 +105,7 @@ impl Task {
             kernel_stack_top: top,
             kernel_stack: IrqSpinLock::new(Some(stack)),
             woken: AtomicBool::new(false),
+            time: Counter::new(),
             user,
         }
     }
@@ -122,6 +125,7 @@ impl Task {
             kernel_stack_top: 0,
             kernel_stack: IrqSpinLock::new(None),
             woken: AtomicBool::new(false),
+            time: Counter::new(),
             user: None,
         }
     }

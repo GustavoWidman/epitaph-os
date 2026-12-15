@@ -51,9 +51,6 @@ pub struct PerCpu {
     /// Frames and small heap objects this CPU keeps for itself; touched
     /// only by this CPU with interrupts masked.
     pub(crate) caches: mm::CpuCaches,
-    /// Nanoseconds spent running tasks and idling, for `/proc/stat`.
-    pub busy_nanos: AtomicU64,
-    pub idle_nanos: AtomicU64,
     /// What interrupts are served on.
     pub(crate) interrupt_stack: KernelStack,
     pub(crate) arch: <CurrentArch as Context>::CpuLocal,
@@ -113,8 +110,6 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         sched: IrqSpinLock::new(CpuSched::new()),
         tlb: tlb::CpuTlb::new(),
         caches: mm::CpuCaches::new(),
-        busy_nanos: AtomicU64::new(0),
-        idle_nanos: AtomicU64::new(0),
         interrupt_stack: KernelStack::new(TASK_STACK_PAGES)
             .expect("no memory for an interrupt stack"),
         arch: CurrentArch::new_cpu_local(),

@@ -54,8 +54,8 @@ pub trait Platform {
     fn clock_hz() -> u64;
 
     /// Arms this CPU's one-shot timer to interrupt at `deadline`, at once if
-    /// it has passed, or stops it.
-    fn arm_timer(deadline: Option<Instant>);
+    /// it has passed.
+    fn arm_timer(deadline: Instant);
 
     /// The wall clock, read from the real-time clock.
     fn rtc_unix_seconds() -> u64;

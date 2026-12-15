@@ -54,11 +54,8 @@ impl Platform for Aarch64 {
         timer::hz()
     }
 
-    fn arm_timer(deadline: Option<Instant>) {
-        match deadline {
-            Some(deadline) => timer::arm(time::ticks_at(deadline)),
-            None => timer::disarm(),
-        }
+    fn arm_timer(deadline: Instant) {
+        timer::arm(time::ticks_at(deadline));
     }
 
     fn rtc_unix_seconds() -> u64 {

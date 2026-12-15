@@ -9,6 +9,8 @@ use core::{
 use crate::arch::{CurrentArch, Platform};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
+/// The clock ticks in a second, the unit of `clock_t`.
+pub const USER_HZ: u64 = 100;
 
 /// A point on the monotonic clock (CLOCK_MONOTONIC), in nanoseconds since
 /// `init`.
@@ -96,4 +98,9 @@ pub fn ticks_at(instant: Instant) -> u64 {
     let nanos_per_tick = u128::from(NANOS_PER_TICK.load(Ordering::Relaxed));
     let ticks = (u128::from(instant.as_nanos()) << 32).div_ceil(nanos_per_tick);
     BASE_TICKS.load(Ordering::Relaxed) + ticks as u64
+}
+
+/// `nanos` in ticks of `USER_HZ`.
+pub fn user_hz_ticks(nanos: u64) -> u64 {
+    nanos / (NANOS_PER_SECOND / USER_HZ)
 }
