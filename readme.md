@@ -59,13 +59,14 @@ behind that sit the pieces a linux program expects to find:
   namespaces.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
-- **tcp/ip** over the loopback device: tcp, udp and icmp sockets for ipv4 and ipv6, with no lock
-  shared by every packet. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and
-  `localhost` unmodified.
+- **tcp/ip** over loopback and virtio-net cards: tcp, udp, icmp and raw sockets for ipv4 and
+  ipv6, with arp, neighbor discovery, slaac and a routing table, and no lock shared by every
+  packet. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and `localhost`
+  unmodified, and busybox `ifconfig` and `route` bring up `eth0`.
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
-  virtio-blk, virtio-scsi and nvme disks with a queue per cpu when the device offers several, gpt
-  partitions, and a 16550 or pl011 serial console.
+  virtio-blk, virtio-scsi and nvme disks and virtio-net cards with a queue per cpu when the device
+  offers several, gpt partitions, and a 16550 or pl011 serial console.
 
 in the same qemu, with the same nixpkgs binaries, epitaph starts `bash -c true` in 4.4 ms where
 linux takes 6.1 on x86_64, and in 3.3 ms where linux takes 10.7 on aarch64. both numbers are
