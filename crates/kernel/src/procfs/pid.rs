@@ -264,14 +264,14 @@ fn open_file(pid: Pid, fd: i32) -> Result<Arc<OpenFile>> {
     files.get(fd).map_err(|_| Errno::ENOENT)
 }
 
-/// The file open as `fd` in process `pid`, for who opens it again. `None`
+/// The file open as `fd` in process `pid`, for who opens it again. `ENXIO`
 /// for one that has no path and cannot be opened again either.
-pub(super) fn fd_file(pid: Pid, fd: i32) -> Result<Option<vfs::Path>> {
+pub(super) fn fd_file(pid: Pid, fd: i32) -> Result<vfs::Path> {
     let file = open_file(pid, fd)?;
-    Ok(match file.path() {
-        Some(path) => Some(path.clone()),
-        None => pipe::nameless(&file),
-    })
+    match file.path() {
+        Some(path) => Ok(path.clone()),
+        None => pipe::nameless(&file).ok_or(Errno::ENXIO),
+    }
 }
 
 pub(super) fn fd_target(pid: Pid, fd: i32) -> Result<Vec<u8>> {

@@ -564,7 +564,7 @@ impl Inode for ProcInode {
     fn target(&self) -> Result<Option<Path>> {
         match self.live()? {
             Node::Link(Link::Pid(pid, link)) => pid::link_target(pid, link).map(Some),
-            Node::Link(Link::Fd(pid, fd)) => pid::fd_file(pid, fd),
+            Node::Link(Link::Fd(pid, fd)) => pid::fd_file(pid, fd).map(Some),
             Node::Link(Link::Namespace(pid, index)) => {
                 pid::namespace(pid, index).map(nsfs::file).map(Some)
             }
