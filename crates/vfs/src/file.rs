@@ -404,19 +404,15 @@ impl OpenFile {
         Ok(Arc::new(OpenFile::open_inode(path, access, flags)))
     }
 
-    /// A description of the file at `path`, which the kernel opened itself,
-    /// and which `ops` reads and writes.
-    pub fn at(path: Path, ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
-        let access = AccessMode::from_flags(flags)?;
-        Ok(Arc::new(OpenFile::open_ops(Some(path), access, ops, flags)))
-    }
-
-    /// A description of a file the kernel made itself that reads and writes
-    /// through operations of its own.
+    /// A description of a file the kernel found or made itself, which reads
+    /// and writes through operations of its own. `EACCES` if the Landlock
+    /// domain of `cred` keeps it from the file.
     pub fn of_kernel(path: Path, cred: &Cred, flags: OpenFlags) -> Result<Arc<OpenFile>> {
-        let ops = path.inode().open(cred)?.ok_or(Errno::EINVAL)?;
         let access = AccessMode::from_flags(flags)?;
-        Ok(Arc::new(OpenFile::open_ops(Some(path), access, ops, flags)))
+        let rights = path.confine_opening(cred, access, false)?;
+        let ops = path.inode().open(cred)?.ok_or(Errno::EINVAL)?;
+        let file = OpenFile::open_ops(Some(path), access, ops, flags);
+        Ok(Arc::new(file.with_rights(rights)))
     }
 
     /// A description of `path` that only names it, and that keeps `with`
