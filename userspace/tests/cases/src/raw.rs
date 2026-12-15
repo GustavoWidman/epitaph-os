@@ -73,6 +73,12 @@ numbers! {
     mount 165 40
     move_pages 279 239
     mprotect 10 226
+    mq_getsetattr 245 185
+    mq_notify 244 184
+    mq_open 240 180
+    mq_timedreceive 243 183
+    mq_timedsend 242 182
+    mq_unlink 241 181
     mremap 25 216
     mseal 462 462
     msgctl 71 187
@@ -207,4 +213,6 @@ pub const ENOSYS: i32 = 38;
 pub const ENOMSG: i32 = 42;
 pub const EIDRM: i32 = 43;
 pub const ENODATA: i32 = 61;
+pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
+pub const ETIMEDOUT: i32 = 110;
