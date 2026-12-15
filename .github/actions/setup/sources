@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Lets cargo use the builds of an earlier checkout. It rebuilds a crate when a
+# file of it is newer than the build, and a checkout makes every file new.
+#
+#   sources save   records in target/sources what every file holds
+#   sources age    dates the files that hold what target/sources says long
+#                  before any build, and leaves the others new
+set -euo pipefail
+export LC_ALL=C
+
+manifest=target/sources
+
+case "${1:-}" in
+  save)
+    mkdir -p target
+    git ls-files --stage -z | sort -z > "$manifest"
+    ;;
+  age)
+    if [[ ! -f $manifest ]]; then
+      echo "No builds to use"
+      exit 0
+    fi
+    git ls-files --stage -z | sort -z | comm -z -12 "$manifest" - | cut -z -f 2- |
+      xargs -0 touch --no-dereference --date=2000-01-01
+    echo "Changed since the builds were made:"
+    git ls-files --stage -z | sort -z | comm -z -13 "$manifest" - | cut -z -f 2- | tr '\0' '\n'
+    ;;
+  *)
+    echo "usage: sources save | age" >&2
+    exit 64
+    ;;
+esac

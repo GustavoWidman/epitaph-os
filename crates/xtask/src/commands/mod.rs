@@ -1,12 +1,14 @@
 pub(crate) mod build;
 mod flash;
 pub(crate) mod image;
+mod lint;
 mod qemu;
 
 use crate::platform::Target;
 
 pub(crate) use self::flash::flash;
 pub(crate) use self::image::image;
+pub(crate) use self::lint::lint;
 pub(crate) use self::qemu::{
     boot_disk_args, drive_args, linux_command, null_drive_args, prepare_firmware_vars,
     prepare_runtime_image, qemu_command, run_exception_test, run_qemu, scaled, spawn_stderr_reader,
