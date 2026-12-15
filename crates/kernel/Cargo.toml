@@ -17,6 +17,7 @@ probe = []
 
 [dependencies]
 abi.workspace = true
+bpf.workspace = true
 cpio.workspace = true
 cred.workspace = true
 epitaph-boot.workspace = true

@@ -2,6 +2,7 @@
 members = [
   "crates/abi",
   "crates/boot",
+  "crates/bpf",
   "crates/cpio",
   "crates/cred",
   "crates/ext4",
@@ -23,6 +24,7 @@ version = "0.49.1"
 
 [workspace.dependencies]
 abi = { path = "crates/abi" }
+bpf = { path = "crates/bpf" }
 cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
 epitaph-boot = { path = "crates/boot" }
