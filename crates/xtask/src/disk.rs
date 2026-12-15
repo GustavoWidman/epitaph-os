@@ -306,6 +306,20 @@ pub(crate) fn set_etc(image: &Path, scratch: &Path, files: &[(&str, &[u8])]) -> 
     Ok(())
 }
 
+/// Gives the filesystem on the disk at `image` a new, empty journal of
+/// `mib` MiB in place of the one it has.
+pub(crate) fn set_journal_size(image: &Path, mib: u32) -> Result<(), String> {
+    let fs = filesystem(image)?;
+    run_command(
+        Command::new("tune2fs").args(["-O", "^has_journal", &fs]),
+        &format!("remove the journal of {}", image.display()),
+    )?;
+    run_command(
+        Command::new("tune2fs").args(["-J", &format!("size={mib}"), &fs]),
+        &format!("give {} a journal of {mib} MiB", image.display()),
+    )
+}
+
 /// The 64-bit FNV-1a hash of `data`, as `userspace/tests/disk` computes it.
 pub(crate) fn fnv64(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
