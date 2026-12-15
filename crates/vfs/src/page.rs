@@ -47,6 +47,20 @@ impl Page {
         Ok(Page { ptr })
     }
 
+    /// A page with `data` at `offset` and zeroes around it.
+    ///
+    /// # Panics
+    ///
+    /// If the range leaves the page.
+    pub(crate) fn holding(offset: usize, data: &[u8]) -> Result<Page> {
+        let page = match data.len() {
+            PAGE_SIZE => Page::uninit()?,
+            _ => Page::new()?,
+        };
+        page.write(offset, data);
+        Ok(page)
+    }
+
     /// The page at `ptr`, with the bytes it holds.
     ///
     /// # Safety

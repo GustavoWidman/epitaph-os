@@ -183,6 +183,7 @@ numbers! {
     shmget 29 194
     socket 41 198
     statmount 457 457
+    statfs 137 43
     statx 332 291
     symlinkat 266 36
     syslog 103 116

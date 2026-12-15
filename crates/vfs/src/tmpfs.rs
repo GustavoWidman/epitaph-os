@@ -22,16 +22,24 @@ use abi::{FallocFlags, Seals, Timespec};
 use cred::{Cred, FILE_CAPS_XATTR};
 use spin::Mutex;
 
+use self::{options::Asked, pages::Pages, room::Room};
 use crate::{
-    Dev, DirEntry, Errno, FileSystem, FileType, Host, Inode, Metadata, NewNode, NodeKind, Page,
-    RenameMode, Result, SetAttr, TimeSet, WriteAt, Xattrs, PAGE_SIZE, S_ISGID, S_ISUID,
+    Dev, DirEntry, Errno, FileSystem, FileType, FsStats, Host, Inode, Metadata, NewNode, NodeKind,
+    Page, RenameMode, Result, SetAttr, TimeSet, WriteAt, Xattrs, NAME_MAX, PAGE_SIZE, S_ISGID,
+    S_ISUID,
 };
+
+mod options;
+mod pages;
+mod room;
 
 /// `MAX_LFS_FILESIZE` on 64-bit Linux.
 const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 /// The size tmpfs reports per directory entry, as Linux's `BOGO_DIRENT_SIZE`.
 const DIRENT_SIZE: u64 = 20;
 const RELATIME_INTERVAL: i64 = 24 * 60 * 60;
+const TMPFS_MAGIC: i64 = 0x0102_1994;
+const RAMFS_MAGIC: i64 = 0x8584_58f6;
 
 static ZEROES: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 /// How many pages `fallocate` fills while it holds the file.
@@ -46,40 +54,12 @@ pub struct Tmpfs {
     options: Options,
 }
 
-/// The mount options that have an effect. `size` and `nr_inodes`, among
-/// others, have none: what a tmpfs holds is bounded by memory alone.
+/// The options a tmpfs was mounted with besides its limits.
 #[derive(Clone, Copy)]
 struct Options {
     perm: u32,
     uid: u32,
     gid: u32,
-}
-
-impl Options {
-    /// Those that `cred` mounts with, whose ids are those of its user
-    /// namespace. `EINVAL` for an option tmpfs does not have.
-    fn parse(text: &[u8], cred: &Cred) -> Result<Options> {
-        let mut options = Options {
-            perm: ROOT_PERM,
-            uid: cred.fsuid,
-            gid: cred.fsgid,
-        };
-        let names = &cred.user_ns;
-        let text = core::str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
-        for option in text.split(',').filter(|option| !option.is_empty()) {
-            let (name, value) = option.split_once('=').unwrap_or((option, ""));
-            let number = |radix| u32::from_str_radix(value, radix).map_err(|_| Errno::EINVAL);
-            match name {
-                "mode" => options.perm = number(8)? & 0o7777,
-                "uid" => options.uid = names.global_uid(number(10)?).ok_or(Errno::EINVAL)?,
-                "gid" => options.gid = names.global_gid(number(10)?).ok_or(Errno::EINVAL)?,
-                "size" | "nr_blocks" | "nr_inodes" | "huge" | "mpol" | "inode32" | "inode64"
-                | "noswap" => {}
-                _ => return Err(Errno::EINVAL),
-            }
-        }
-        Ok(options)
-    }
 }
 
 struct Shared {
@@ -88,6 +68,16 @@ struct Shared {
     host: Arc<dyn Host>,
     next_ino: AtomicU64,
     namespace: Mutex<()>,
+    /// Of the files' contents.
+    pages: Room,
+    /// One for each inode, and one for each further name it has.
+    inodes: Room,
+}
+
+/// The most pages and the most inodes of a tmpfs that is mounted without a
+/// word about them: as many of each as half the memory has pages.
+fn default_limit(host: &dyn Host) -> u64 {
+    host.total_pages() / 2
 }
 
 impl Tmpfs {
@@ -99,12 +89,14 @@ impl Tmpfs {
     /// Like `new`, for a tmpfs that goes by another type name, such as
     /// `devtmpfs`.
     pub fn named(name: &'static str, dev: Dev, host: Arc<dyn Host>, root_perm: u32) -> Arc<Tmpfs> {
-        let options = Options {
-            perm: root_perm & 0o7777,
-            uid: 0,
-            gid: 0,
-        };
-        Tmpfs::with(name, dev, host, options)
+        let limit = default_limit(&*host);
+        Tmpfs::with(name, dev, host, owned_by_root(root_perm), [limit; 2])
+    }
+
+    /// Like `new`, for files that only memory itself limits, such as those
+    /// of `memfd_create`.
+    pub fn unlimited(dev: Dev, host: Arc<dyn Host>, root_perm: u32) -> Arc<Tmpfs> {
+        Tmpfs::with("tmpfs", dev, host, owned_by_root(root_perm), [0; 2])
     }
 
     /// A tmpfs as `mount` makes it for `cred` with `options`.
@@ -114,27 +106,43 @@ impl Tmpfs {
         options: &[u8],
         cred: &Cred,
     ) -> Result<Arc<Tmpfs>> {
-        let options = Options::parse(options, cred)?;
-        Ok(Tmpfs::with("tmpfs", dev, host, options))
+        let asked = Asked::parse(options, cred, &*host)?;
+        let options = Options {
+            perm: asked.perm.unwrap_or(ROOT_PERM),
+            uid: asked.uid.unwrap_or(cred.fsuid),
+            gid: asked.gid.unwrap_or(cred.fsgid),
+        };
+        let limits = [asked.pages, asked.inodes];
+        let limits = limits.map(|limit| limit.unwrap_or_else(|| default_limit(&*host)));
+        Ok(Tmpfs::with("tmpfs", dev, host, options, limits))
     }
 
-    /// A ramfs that `cred` mounts, which is a tmpfs by another name.
+    /// A ramfs that `cred` mounts, which is a tmpfs by another name and
+    /// without limits.
     pub fn ramfs(dev: Dev, host: Arc<dyn Host>, cred: &Cred) -> Arc<Tmpfs> {
         let options = Options {
             perm: 0o755,
             uid: cred.fsuid,
             gid: cred.fsgid,
         };
-        Tmpfs::with("ramfs", dev, host, options)
+        Tmpfs::with("ramfs", dev, host, options, [0; 2])
     }
 
-    fn with(name: &'static str, dev: Dev, host: Arc<dyn Host>, options: Options) -> Arc<Tmpfs> {
+    fn with(
+        name: &'static str,
+        dev: Dev,
+        host: Arc<dyn Host>,
+        options: Options,
+        [pages, inodes]: [u64; 2],
+    ) -> Arc<Tmpfs> {
         let shared = Arc::new(Shared {
             name,
             dev,
             host,
             next_ino: AtomicU64::new(1),
             namespace: Mutex::new(()),
+            pages: Room::new(pages),
+            inodes: Room::new(inodes),
         });
         let root = Node::new(
             &shared,
@@ -143,7 +151,8 @@ impl Tmpfs {
             options.perm,
             options.uid,
             options.gid,
-        );
+        )
+        .expect("any limit leaves room for the root");
         root.state.lock().nlink = 2;
         Arc::new(Tmpfs {
             shared,
@@ -151,9 +160,7 @@ impl Tmpfs {
             options,
         })
     }
-}
 
-impl Tmpfs {
     /// A regular file that no directory names, for `memfd_create`. With
     /// `sealable` it takes seals until `F_SEAL_SEAL`; `seals` start on it.
     pub fn unnamed_file(
@@ -163,19 +170,29 @@ impl Tmpfs {
         gid: u32,
         sealable: bool,
         seals: Seals,
-    ) -> Arc<dyn Inode> {
-        let mut data = Data::default();
+    ) -> Result<Arc<dyn Inode>> {
+        let mut data = Data::new(&self.shared);
         if sealable {
             data.seals = seals;
         }
-        Node::new(
+        let body = Body::Regular(data);
+        let perm = perm & 0o7777;
+        Ok(Node::new(
             &self.shared,
             FileType::Regular,
-            Body::Regular(data),
-            perm & 0o7777,
+            body,
+            perm,
             uid,
             gid,
-        )
+        )?)
+    }
+}
+
+fn owned_by_root(perm: u32) -> Options {
+    Options {
+        perm: perm & 0o7777,
+        uid: 0,
+        gid: 0,
     }
 }
 
@@ -192,11 +209,47 @@ impl FileSystem for Tmpfs {
         self.shared.name
     }
 
+    /// Without a limit the counts of what it limits are 0.
+    fn stats(&self) -> Option<FsStats> {
+        let counts = |room: &Room| match room.limit() {
+            0 => (0, 0),
+            limit => (limit, room.left()),
+        };
+        let (blocks, free_blocks) = counts(&self.shared.pages);
+        let (files, free_files) = counts(&self.shared.inodes);
+        let dev = self.shared.dev.encode();
+        Some(FsStats {
+            magic: match self.shared.name {
+                "ramfs" => RAMFS_MAGIC,
+                _ => TMPFS_MAGIC,
+            },
+            block_size: PAGE_SIZE as u64,
+            blocks,
+            free_blocks,
+            available_blocks: free_blocks,
+            files,
+            free_files,
+            name_max: NAME_MAX as u64,
+            fsid: [dev as i32, (dev >> 32) as i32],
+        })
+    }
+
     fn options(&self) -> String {
         let Options { perm, uid, gid } = self.options;
         let mut text = String::new();
-        if self.shared.name == "tmpfs" && perm != ROOT_PERM {
-            text += &format!(",mode={perm:o}");
+        if self.shared.name != "ramfs" {
+            let usual = default_limit(&*self.shared.host);
+            let pages = self.shared.pages.limit();
+            if pages != usual {
+                text += &format!(",size={}k", pages.saturating_mul(PAGE_SIZE as u64 / 1024));
+            }
+            let inodes = self.shared.inodes.limit();
+            if inodes != usual {
+                text += &format!(",nr_inodes={inodes}");
+            }
+            if perm != ROOT_PERM {
+                text += &format!(",mode={perm:03o}");
+            }
         }
         for (name, id) in [("uid", uid), ("gid", gid)] {
             if id != 0 {
@@ -206,9 +259,31 @@ impl FileSystem for Tmpfs {
         text
     }
 
-    /// The root keeps its owner and permissions.
+    /// Sets the limits. The root keeps its owner and permissions.
     fn reconfigure(&self, options: &[u8], cred: &Cred) -> Result<()> {
-        Options::parse(options, cred).map(drop)
+        let Shared {
+            name,
+            host,
+            pages,
+            inodes,
+            ..
+        } = &*self.shared;
+        let asked = Asked::parse(options, cred, &**host)?;
+        if *name == "ramfs" {
+            return Ok(());
+        }
+        let limits = [(pages, asked.pages), (inodes, asked.inodes)];
+        let refuses =
+            |(room, limit): &(&Room, Option<u64>)| limit.is_some_and(|limit| !room.allows(limit));
+        if limits.iter().any(refuses) {
+            return Err(Errno::EINVAL);
+        }
+        for (room, limit) in limits {
+            if let Some(limit) = limit {
+                room.set_limit(limit);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -243,26 +318,13 @@ enum Body {
 
 struct Data {
     size: u64,
-    /// Shared with readers that hand a page's bytes on after they let go
-    /// of the file's lock.
-    pages: BTreeMap<u64, Arc<Page>>,
+    pages: Pages,
     /// The `F_SEAL_*` seals. A file starts sealed against more seals
     /// unless it was made by [`Tmpfs::unnamed_file`] to take them.
     seals: Seals,
     /// Shared mappings that may write the file, which `F_SEAL_WRITE`
     /// waits out.
     writable_maps: usize,
-}
-
-impl Default for Data {
-    fn default() -> Data {
-        Data {
-            size: 0,
-            pages: BTreeMap::new(),
-            seals: Seals::F_SEAL_SEAL,
-            writable_maps: 0,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -311,6 +373,15 @@ impl Directory {
 }
 
 impl Data {
+    fn new(fs: &Arc<Shared>) -> Data {
+        Data {
+            size: 0,
+            pages: Pages::new(fs),
+            seals: Seals::F_SEAL_SEAL,
+            writable_maps: 0,
+        }
+    }
+
     fn read(&self, offset: u64, buf: &mut [u8]) -> usize {
         if offset >= self.size {
             return 0;
@@ -322,7 +393,7 @@ impl Data {
             let in_page = (at % PAGE_SIZE as u64) as usize;
             let chunk = (PAGE_SIZE - in_page).min(len - done);
             let out = &mut buf[done..done + chunk];
-            match self.pages.get(&(at / PAGE_SIZE as u64)) {
+            match self.pages.get(at / PAGE_SIZE as u64) {
                 Some(page) => page.read(in_page, out),
                 None => out.fill(0),
             }
@@ -331,33 +402,16 @@ impl Data {
         len
     }
 
-    fn write(&mut self, offset: u64, data: &[u8], host: &dyn Host) -> Result<u64> {
-        let end = offset
+    /// Writes as much of `data` as there is room for and returns how much
+    /// that was.
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<usize> {
+        offset
             .checked_add(data.len() as u64)
             .filter(|&end| end <= MAX_FILE_SIZE)
             .ok_or(Errno::EFBIG)?;
-        let mut done = 0;
-        while done < data.len() {
-            let at = offset + done as u64;
-            let in_page = (at % PAGE_SIZE as u64) as usize;
-            let chunk = (PAGE_SIZE - in_page).min(data.len() - done);
-            self.page(at / PAGE_SIZE as u64, host)?
-                .write(in_page, &data[done..done + chunk]);
-            done += chunk;
-        }
-        self.size = self.size.max(end);
-        Ok(end)
-    }
-
-    fn page(&mut self, index: u64, host: &dyn Host) -> Result<&Page> {
-        Ok(match self.pages.entry(index) {
-            alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            alloc::collections::btree_map::Entry::Vacant(entry) => {
-                let page = Page::new()?;
-                host.page_added(&page);
-                entry.insert(Arc::new(page))
-            }
-        })
+        let written = self.pages.write(offset, data)?;
+        self.size = self.size.max(offset + written as u64);
+        Ok(written)
     }
 
     /// Zeroes the bytes of `range`. Whole pages leave the file for it.
@@ -365,12 +419,11 @@ impl Data {
         let page_size = PAGE_SIZE as u64;
         let whole = range.start.div_ceil(page_size)..range.end / page_size;
         if whole.start < whole.end {
-            let mut after = self.pages.split_off(&whole.start);
-            self.pages.append(&mut after.split_off(&whole.end));
+            self.pages.remove(whole.clone());
         }
         // Within one page.
         let zero = |from: u64, to: u64| {
-            if let Some(page) = self.pages.get(&(from / page_size)) {
+            if let Some(page) = self.pages.get(from / page_size) {
                 page.write((from % page_size) as usize, &ZEROES[..(to - from) as usize]);
             }
         };
@@ -385,9 +438,9 @@ impl Data {
     fn truncate(&mut self, size: u64) {
         if size < self.size {
             let page_size = PAGE_SIZE as u64;
-            self.pages.split_off(&size.div_ceil(page_size));
+            self.pages.remove(size.div_ceil(page_size)..u64::MAX);
             if !size.is_multiple_of(page_size) {
-                if let Some(page) = self.pages.get(&(size / page_size)) {
+                if let Some(page) = self.pages.get(size / page_size) {
                     page.zero_from((size % page_size) as usize);
                 }
             }
@@ -404,9 +457,12 @@ impl Node {
         perm: u32,
         uid: u32,
         gid: u32,
-    ) -> Arc<Node> {
+    ) -> Result<Arc<Node>> {
+        if fs.inodes.take(1) == 0 {
+            return Err(Errno::ENOSPC);
+        }
         let now = fs.host.now();
-        Arc::new(Node {
+        Ok(Arc::new(Node {
             ino: fs.next_ino.fetch_add(1, Ordering::Relaxed),
             file_type,
             fs: fs.clone(),
@@ -421,7 +477,7 @@ impl Node {
                 xattrs: Xattrs::new(),
                 body,
             }),
-        })
+        }))
     }
 
     fn now(&self) -> Timespec {
@@ -452,6 +508,14 @@ impl Node {
         state.ctime = now;
     }
 
+    /// Gives back the room of the name that this node is about to lose, if
+    /// it has others. The last one goes with the node.
+    fn loses_name(&self) {
+        if self.file_type != FileType::Directory && self.state.lock().nlink > 1 {
+            self.fs.inodes.give(1);
+        }
+    }
+
     /// Records a lost or gained name for this node.
     fn link_changed(&self, nlink: impl FnOnce(u32) -> u32, now: Timespec) {
         let mut state = self.state.lock();
@@ -462,7 +526,6 @@ impl Node {
     /// Puts a page in every hole of `pages`, for a file that is to hold
     /// `end` bytes, and notes them in `added`.
     fn fill(&self, pages: Range<u64>, end: u64, added: &mut Vec<(u64, Arc<Page>)>) -> Result<()> {
-        let host = &*self.fs.host;
         let mut at = pages.start;
         while at < pages.end {
             let part = at..pages.end.min(at + FILL_PAGES);
@@ -474,15 +537,14 @@ impl Node {
                 return Err(Errno::EPERM);
             }
             if at == pages.start {
-                let there = data.pages.range(pages.clone()).count() as u64;
-                if pages.end - pages.start - there > host.free_pages() {
+                let room = self.fs.pages.left().min(self.fs.host.free_pages());
+                if data.pages.holes(pages.clone()) > room {
                     return Err(Errno::ENOSPC);
                 }
             }
             for index in part.clone() {
-                if !data.pages.contains_key(&index) {
-                    data.page(index, host)?;
-                    added.push((index, data.pages[&index].clone()));
+                if data.pages.get(index).is_none() {
+                    added.push((index, data.pages.get_or_add(index)?.clone()));
                 }
             }
             at = part.end;
@@ -521,13 +583,19 @@ impl Node {
     }
 }
 
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.fs.inodes.give(1);
+    }
+}
+
 impl Inode for Node {
     fn metadata(&self) -> Metadata {
         let state = self.state.lock();
         let (size, blocks, rdev) = match &state.body {
             Body::Regular(data) => (
                 data.size,
-                data.pages.len() as u64 * (PAGE_SIZE as u64 / 512),
+                data.pages.len() * (PAGE_SIZE as u64 / 512),
                 Dev::default(),
             ),
             Body::Directory(dir) => (
@@ -649,7 +717,7 @@ impl Inode for Node {
                 while at < end && count < BATCH {
                     let in_page = (at % PAGE_SIZE as u64) as usize;
                     let chunk = (PAGE_SIZE - in_page).min((end - at) as usize);
-                    let page = data.pages.get(&(at / PAGE_SIZE as u64)).cloned();
+                    let page = data.pages.get(at / PAGE_SIZE as u64).cloned();
                     pieces[count] = (page, in_page, chunk);
                     count += 1;
                     at += chunk as u64;
@@ -707,10 +775,10 @@ impl Inode for Node {
         {
             return Err(Errno::EPERM);
         }
-        let end = data.write(offset, buf, &*self.fs.host)?;
+        let written = data.write(offset, buf)?;
         state.mtime = now;
         state.ctime = now;
-        Ok((buf.len(), end))
+        Ok((written, offset + written as u64))
     }
 
     fn with_page(
@@ -727,9 +795,9 @@ impl Inode for Node {
             return Err(Errno::ENXIO);
         }
         if create {
-            visit(Some(data.page(index, &*self.fs.host)?));
+            visit(Some(data.pages.get_or_add(index)?));
         } else {
-            visit(data.pages.get(&index).map(|page| &**page));
+            visit(data.pages.get(index).map(|page| &**page));
         }
         Ok(())
     }
@@ -741,7 +809,7 @@ impl Inode for Node {
         };
         let end = range.end.min(data.size.div_ceil(PAGE_SIZE as u64));
         if range.start < end {
-            for (&index, page) in data.pages.range(range.start..end) {
+            for (index, page) in data.pages.range(range.start..end) {
                 visit(index, page);
             }
         }
@@ -789,8 +857,8 @@ impl Inode for Node {
             // What was written there meanwhile stays.
             for (index, page) in added {
                 let ours = |kept: &Arc<Page>| Arc::ptr_eq(kept, &page);
-                if data.pages.get(&index).is_some_and(ours) && page.is_zero() {
-                    data.pages.remove(&index);
+                if data.pages.get(index).is_some_and(ours) && page.is_zero() {
+                    data.pages.remove(index..index + 1);
                 }
             }
             return filled;
@@ -870,14 +938,14 @@ impl Inode for Node {
         let perm = perm & 0o7777;
         let child = match kind {
             NodeKind::Regular => {
-                let data = Body::Regular(Data::default());
+                let data = Body::Regular(Data::new(&self.fs));
                 Node::new(&self.fs, FileType::Regular, data, perm, uid, gid)
             }
             NodeKind::Directory => {
                 let dir = Body::Directory(Directory::default());
-                let dir = Node::new(&self.fs, FileType::Directory, dir, perm, uid, gid);
+                let dir = Node::new(&self.fs, FileType::Directory, dir, perm, uid, gid)?;
                 dir.state.lock().nlink = 2;
-                dir
+                Ok(dir)
             }
             NodeKind::Symlink { target } => {
                 let link = Body::Symlink(target.to_vec());
@@ -903,7 +971,7 @@ impl Inode for Node {
             NodeKind::Socket => {
                 Node::new(&self.fs, FileType::Socket, Body::Special, perm, uid, gid)
             }
-        };
+        }?;
         self.with_dir(|dir| dir.insert(name, child.clone()))?;
         let subdir = i32::from(child.file_type == FileType::Directory);
         let created = child.state.lock().ctime;
@@ -923,6 +991,9 @@ impl Inode for Node {
         if node.state.lock().nlink == 0 {
             return Err(Errno::ENOENT);
         }
+        if self.fs.inodes.take(1) == 0 {
+            return Err(Errno::ENOSPC);
+        }
         self.with_dir(|dir| dir.insert(name, node.clone()))?;
         let now = self.now();
         node.link_changed(|nlink| nlink + 1, now);
@@ -938,6 +1009,7 @@ impl Inode for Node {
         }
         self.with_dir(|dir| dir.remove(name))?;
         let now = self.now();
+        node.loses_name();
         node.link_changed(|nlink| nlink - 1, now);
         self.dir_changed(0, now);
         Ok(())
@@ -1027,6 +1099,7 @@ impl Inode for Node {
         new_dir.with_dir(|dir| dir.insert(new_name, source.clone()))?;
         self.with_dir(|dir| dir.remove(old_name))?;
         if let Some(target) = &target {
+            target.loses_name();
             target.link_changed(|nlink| if target_dir { 0 } else { nlink - 1 }, now);
         }
         let gained = i32::from(source_dir) - i32::from(target_dir);
