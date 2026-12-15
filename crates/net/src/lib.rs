@@ -2,6 +2,12 @@
 //! ICMPv6, UDP and TCP, IPv4 fragment reassembly, and the TCP connection of
 //! RFC 9293 with its timers, congestion control and loss recovery.
 //!
+//! Below IP, the link layer of an Ethernet card: Ethernet, ARP and
+//! Neighbor Discovery frames, the neighbor cache both resolve through, the
+//! routing table, SLAAC addresses, segmentation of TCP super-segments and
+//! partial checksums for a device, and the classic BPF that packet sockets
+//! filter with.
+//!
 //! Nothing here locks, sleeps or reads a clock. The kernel owns the sockets,
 //! their locks and the timers, and calls in with the time; the host tests
 //! drive two hosts against each other through simulated links.
