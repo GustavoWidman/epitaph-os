@@ -14,7 +14,7 @@ use super::{read_path, with_caller, Result};
 use crate::{
     fs::{self, vfs},
     mm::PAGE_SIZE,
-    namespace::CgroupNs,
+    namespace::{CgroupNs, Net},
     process::{self, current},
     procfs,
     sync::IrqSpinLock,
@@ -218,6 +218,7 @@ fn owner_of(kind: &[u8], cred: &Cred) -> UserNs {
         b"tmpfs" | b"ramfs" | b"devpts" => cred.user_ns.clone(),
         b"proc" => current().process().pid_ns().owner().clone(),
         b"cgroup2" => CgroupNs::current().origin.owner.clone(),
+        b"sysfs" => Net::current().origin.owner.clone(),
         _ => UserNs::INITIAL,
     }
 }
@@ -258,9 +259,9 @@ fn may_show(
     if tells && !mounts.shows_all_of(name, flags) {
         return Err(Errno::EPERM);
     }
-    // There is one cgroup2, whoever mounts it.
+    // There is one of each of these, whoever mounts it.
     let owner = match name {
-        "cgroup2" => UserNs::INITIAL,
+        "cgroup2" | "sysfs" => UserNs::INITIAL,
         _ => owner_of(name.as_bytes(), &process::cred()),
     };
     Ok(NewMount {

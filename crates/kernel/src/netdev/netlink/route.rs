@@ -27,8 +27,9 @@ use net::{
 
 use crate::{
     inet,
+    namespace::Net,
     netdev::{
-        config::{self, address_flags, Address, Change, Config, Link, Origin, Path},
+        config::{address_flags, Address, Change, Config, Link, Origin, Path},
         flags, ioctl, neighbor, Kind, Name, LOOPBACK, MIN_MTU, NAME_SIZE,
     },
 };
@@ -75,9 +76,9 @@ fn errno(error: Error) -> Errno {
     }
 }
 
-/// Runs `request`, which came from `port`, or fails as it is refused: only
-/// an `admin` changes anything.
-pub fn request(port: u32, admin: bool, request: &Message) -> Result<Answer> {
+/// Runs `request` on `net`, which came from `port`, or fails as it is
+/// refused: only an `admin` changes anything.
+pub fn request(net: &Net, port: u32, admin: bool, request: &Message) -> Result<Answer> {
     let header = request.header;
     if header.kind > kind::MAX {
         return Err(Errno::EOPNOTSUPP);
@@ -97,7 +98,7 @@ pub fn request(port: u32, admin: bool, request: &Message) -> Result<Answer> {
         echo: header.flags & nlm::ECHO != 0,
     };
     if get && header.flags & nlm::DUMP != 0 {
-        return Dump::new(origin, family, request).map(Answer::Dump);
+        return Dump::new(net, origin, family, request).map(Answer::Dump);
     }
     let reply = Header {
         kind: 0,
@@ -106,16 +107,16 @@ pub fn request(port: u32, admin: bool, request: &Message) -> Result<Answer> {
         port,
     };
     match header.kind {
-        kind::GET_LINK => return get_link(request, reply),
-        kind::GET_ADDRESS => return get_address(request, reply),
-        kind::GET_ROUTE => return get_route(request, reply),
-        kind::GET_NEIGHBOR => return get_neighbor(request, reply),
-        kind::NEW_LINK | kind::SET_LINK => set_link(request, origin)?,
-        kind::NEW_ADDRESS => new_address(request, origin)?,
-        kind::DEL_ADDRESS => del_address(request, origin)?,
-        kind::NEW_ROUTE => new_route(request, origin)?,
-        kind::DEL_ROUTE => del_route(request, origin)?,
-        kind::DEL_NEIGHBOR => del_neighbor(request)?,
+        kind::GET_LINK => return get_link(net, request, reply),
+        kind::GET_ADDRESS => return get_address(net, request, reply),
+        kind::GET_ROUTE => return get_route(net, request, reply),
+        kind::GET_NEIGHBOR => return get_neighbor(net, request, reply),
+        kind::NEW_LINK | kind::SET_LINK => set_link(net, request, origin)?,
+        kind::NEW_ADDRESS => new_address(net, request, origin)?,
+        kind::DEL_ADDRESS => del_address(net, request, origin)?,
+        kind::NEW_ROUTE => new_route(net, request, origin)?,
+        kind::DEL_ROUTE => del_route(net, request, origin)?,
+        kind::DEL_NEIGHBOR => del_neighbor(net, request)?,
         _ => return Err(Errno::EOPNOTSUPP),
     }
     Ok(Answer::Done)
@@ -183,8 +184,8 @@ pub struct Dump {
 }
 
 impl Dump {
-    fn new(origin: Origin, family: u8, request: &Message) -> Result<Dump> {
-        let config = config::config();
+    fn new(net: &Net, origin: Origin, family: u8, request: &Message) -> Result<Dump> {
+        let config = net.config();
         let family = u32::from(family);
         // Another family's dump is every family's.
         let wanted = |addr: IpAddr| match family {
@@ -214,7 +215,7 @@ impl Dump {
                     .parse::<NeighborBody>()
                     .map_or(Attributes::new(&[]), |(_, rest)| Attributes::new(rest));
                 let index = attributes.u32(nda::IFINDEX).map_err(errno)?;
-                let mut neighbors = neighbor::entries();
+                let mut neighbors = neighbor::entries(net);
                 neighbors.retain(|n| {
                     wanted(n.key.addr) && index.is_none_or(|i| i == 0 || i == n.key.ifindex)
                 });
@@ -522,9 +523,9 @@ fn find_link<'a>(config: &'a Config, index: i32, attributes: &Attributes) -> Res
     config.link_named(name).ok_or(Errno::ENODEV)
 }
 
-fn get_link(request: &Message, reply: Header) -> Result<Answer> {
+fn get_link(net: &Net, request: &Message, reply: Header) -> Result<Answer> {
     let (body, attributes) = parse::<LinkBody>(request)?;
-    let config = config::config();
+    let config = net.config();
     let found = find_link(&config, body.index, &attributes)?;
     let mut writer = Writer::new(usize::MAX);
     link(&mut writer, reply, found, 0);
@@ -532,12 +533,12 @@ fn get_link(request: &Message, reply: Header) -> Result<Answer> {
 }
 
 /// `RTM_SETLINK`, and `RTM_NEWLINK` of a link there is: its MTU and flags.
-fn set_link(request: &Message, origin: Origin) -> Result<()> {
+fn set_link(net: &Net, request: &Message, origin: Origin) -> Result<()> {
     let (body, attributes) = parse::<LinkBody>(request)?;
     if body.index < 0 {
         return Err(Errno::EINVAL);
     }
-    let config = config::config();
+    let config = net.config();
     let flags = request.header.flags;
     let new = request.header.kind == kind::NEW_LINK;
     let link = match find_link(&config, body.index, &attributes) {
@@ -563,7 +564,7 @@ fn set_link(request: &Message, origin: Origin) -> Result<()> {
     }
     let mtu = attributes.u32(ifla::MTU).map_err(errno)?;
     let index = link.index();
-    config::change_from(Some(origin), |draft| {
+    net.change_from(Some(origin), |draft| {
         if let Some(mtu) = mtu {
             draft.set_mtu(index, mtu as usize)?;
         }
@@ -599,7 +600,7 @@ fn lifetimes(attributes: &Attributes) -> Result<(u32, u32)> {
     Ok((preferred, valid))
 }
 
-fn new_address(request: &Message, origin: Origin) -> Result<()> {
+fn new_address(net: &Net, request: &Message, origin: Origin) -> Result<()> {
     let (body, attributes) = parse::<AddressBody>(request)?;
     let v6 = is_v6(body.family)?;
     refuse(&attributes, &[ifa::RT_PRIORITY])?;
@@ -615,7 +616,7 @@ fn new_address(request: &Message, origin: Origin) -> Result<()> {
         return Err(Errno::EOPNOTSUPP);
     }
     let (preferred, valid) = lifetimes(&attributes)?;
-    let config = config::config();
+    let config = net.config();
     let link = config.link(body.index).ok_or(Errno::ENODEV)?;
     let label = match attributes.string(ifa::LABEL) {
         Some(label) if !v6 => Name::new(label).ok_or(Errno::ERANGE)?,
@@ -657,13 +658,13 @@ fn new_address(request: &Message, origin: Origin) -> Result<()> {
     address.preferred_until = after(preferred);
     let header = request.header.flags;
     let replace = header & nlm::REPLACE != 0 && header & nlm::EXCL == 0;
-    config::change_from(Some(origin), |draft| match draft.add_address(address) {
+    net.change_from(Some(origin), |draft| match draft.add_address(address) {
         Err(Errno::EEXIST) if replace => draft.update_address(address),
         result => result,
     })
 }
 
-fn del_address(request: &Message, origin: Origin) -> Result<()> {
+fn del_address(net: &Net, request: &Message, origin: Origin) -> Result<()> {
     let (body, attributes) = parse::<AddressBody>(request)?;
     let v6 = is_v6(body.family)?;
     let ip = |kind| attributes.ip(kind, v6).map_err(errno);
@@ -672,7 +673,7 @@ fn del_address(request: &Message, origin: Origin) -> Result<()> {
         return Err(Errno::EINVAL);
     }
     let label = attributes.string(ifa::LABEL);
-    config::change_from(Some(origin), |draft| {
+    net.change_from(Some(origin), |draft| {
         let config = draft.config();
         config.link(body.index).ok_or(Errno::ENODEV)?;
         // Of an IPv4 address, each thing the request names must match.
@@ -696,14 +697,14 @@ fn del_address(request: &Message, origin: Origin) -> Result<()> {
 }
 
 /// One address: Linux looks up IPv6 ones only.
-fn get_address(request: &Message, reply: Header) -> Result<Answer> {
+fn get_address(net: &Net, request: &Message, reply: Header) -> Result<Answer> {
     let (body, attributes) = parse::<AddressBody>(request)?;
     if !is_v6(body.family)? {
         return Err(Errno::EOPNOTSUPP);
     }
     let ip = |kind| attributes.ip(kind, true).map_err(errno);
     let addr = ip(ifa::LOCAL)?.or(ip(ifa::ADDRESS)?).ok_or(Errno::EINVAL)?;
-    let config = config::config();
+    let config = net.config();
     let found = config
         .addresses
         .iter()
@@ -895,7 +896,7 @@ fn up(config: &Config, index: u32) -> Result<()> {
     }
 }
 
-fn new_route(message: &Message, origin: Origin) -> Result<()> {
+fn new_route(net: &Net, message: &Message, origin: Origin) -> Result<()> {
     let request = Request::parse(message)?;
     let flags = message.header.flags;
     let replace = flags & nlm::REPLACE != 0;
@@ -906,14 +907,14 @@ fn new_route(message: &Message, origin: Origin) -> Result<()> {
         replace,
         append: flags & nlm::APPEND != 0,
     };
-    config::change_from(Some(origin), |draft| {
+    net.change_from(Some(origin), |draft| {
         let route = request.route(draft.config())?;
         draft.add_route(route, insert)
     })
 }
 
 /// `RTM_DELROUTE`: the first route with all that the request names.
-fn del_route(message: &Message, origin: Origin) -> Result<()> {
+fn del_route(net: &Net, message: &Message, origin: Origin) -> Result<()> {
     let request = Request::parse(message)?;
     let body = request.body;
     let mut selector = Selector::new(request.table, request.dst);
@@ -928,13 +929,13 @@ fn del_route(message: &Message, origin: Origin) -> Result<()> {
         selector.prefsrc = request.prefsrc;
         selector.scope = (body.scope != scope::NOWHERE).then_some(body.scope);
     }
-    config::change_from(Some(origin), |draft| {
+    net.change_from(Some(origin), |draft| {
         draft.delete_route(&selector).map(|_| ())
     })
 }
 
 /// The route packets to one address take, as `ip route get` asks.
-fn get_route(request: &Message, reply: Header) -> Result<Answer> {
+fn get_route(net: &Net, request: &Message, reply: Header) -> Result<Answer> {
     let (body, attributes) = parse::<RouteBody>(request)?;
     let v6 = is_v6(body.family)?;
     // The way of a packet from outside is not for this host to say: it
@@ -944,7 +945,7 @@ fn get_route(request: &Message, reply: Header) -> Result<Answer> {
     let dst = ip(rta::DST)?.ok_or(Errno::EINVAL)?;
     let src = ip(rta::SRC)?.filter(|src| !src.is_unspecified());
     let oif = attributes.u32(rta::OIF).map_err(errno)?.unwrap_or(0);
-    let config = config::config();
+    let config = net.config();
     if oif != 0 {
         config.link(oif).ok_or(Errno::ENODEV)?;
     }
@@ -1005,7 +1006,7 @@ fn get_route(request: &Message, reply: Header) -> Result<Answer> {
 // Neighbors.
 
 /// The neighbor a request names.
-fn neighbor_key(request: &Message) -> Result<(u32, IpAddr)> {
+fn neighbor_key(net: &Net, request: &Message) -> Result<(u32, IpAddr)> {
     let (body, attributes) = parse::<NeighborBody>(request)?;
     let v6 = match is_v6(body.family) {
         Ok(v6) => v6,
@@ -1017,17 +1018,17 @@ fn neighbor_key(request: &Message) -> Result<(u32, IpAddr)> {
     let addr = attributes.ip(nda::DST, v6).map_err(|_| Errno::EINVAL)?;
     let index = u32::try_from(body.index).map_err(|_| Errno::ENODEV)?;
     if index != 0 {
-        config::config().link(index).ok_or(Errno::ENODEV)?;
+        net.config().link(index).ok_or(Errno::ENODEV)?;
     }
     Ok((index, addr.ok_or(Errno::EINVAL)?))
 }
 
-fn get_neighbor(request: &Message, reply: Header) -> Result<Answer> {
-    let (index, addr) = neighbor_key(request)?;
+fn get_neighbor(net: &Net, request: &Message, reply: Header) -> Result<Answer> {
+    let (index, addr) = neighbor_key(net, request)?;
     if index == 0 {
         return Err(Errno::EINVAL);
     }
-    let entries = neighbor::entries();
+    let entries = neighbor::entries(net);
     let found = entries
         .iter()
         .find(|n| (n.key.ifindex, n.key.addr) == (index, addr))
@@ -1037,12 +1038,12 @@ fn get_neighbor(request: &Message, reply: Header) -> Result<Answer> {
     Ok(Answer::Reply(writer.into_bytes()))
 }
 
-fn del_neighbor(request: &Message) -> Result<()> {
-    let (index, addr) = neighbor_key(request)?;
+fn del_neighbor(net: &Net, request: &Message) -> Result<()> {
+    let (index, addr) = neighbor_key(net, request)?;
     if index == 0 {
         return Err(Errno::EINVAL);
     }
-    if neighbor::remove(index, addr) {
+    if neighbor::remove(net, index, addr) {
         Ok(())
     } else {
         Err(Errno::ENOENT)

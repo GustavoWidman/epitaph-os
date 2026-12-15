@@ -14,7 +14,7 @@
 //! sends the probes and drops what waited for a neighbor that never
 //! answered, from the timer interrupt.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     net::IpAddr,
     sync::atomic::{AtomicU64, Ordering},
@@ -26,11 +26,11 @@ use net::{
     wire::ethernet::Mac,
     Packet,
 };
-use spin::Once;
 
-use super::{config, Count, Interface};
+use super::{Count, Interface};
 use crate::{
     inet,
+    namespace::Net,
     percpu::{self, MAX_CPUS},
     sched::timer::{self, Expiry, TimerKey},
     sync::IrqSpinLock,
@@ -51,37 +51,8 @@ struct Shard {
     armed: Option<TimerKey>,
 }
 
-/// The timer of shard `.0`.
-struct ShardTimer(usize);
-
-struct Shards {
-    shards: Vec<IrqSpinLock<Shard>>,
-    timers: Vec<Arc<ShardTimer>>,
-}
-
-fn shards() -> &'static Shards {
-    static SHARDS_: Once<Shards> = Once::new();
-    SHARDS_.call_once(|| {
-        let defaults = CacheConfig::default();
-        let config = CacheConfig {
-            capacity: defaults.capacity / SHARDS,
-            ..defaults
-        };
-        Shards {
-            shards: (0..SHARDS)
-                .map(|_| {
-                    IrqSpinLock::new(Shard {
-                        cache: Cache::new(config),
-                        armed: None,
-                    })
-                })
-                .collect(),
-            timers: (0..SHARDS)
-                .map(|index| Arc::new(ShardTimer(index)))
-                .collect(),
-        }
-    })
-}
+/// The timer of shard `.1` of a namespace.
+struct ShardTimer(Net, usize);
 
 fn shard_of(key: Key) -> usize {
     let octets = net::checksum::ip_octets(key.addr);
@@ -92,9 +63,6 @@ fn shard_of(key: Key) -> usize {
     (hash ^ (hash >> 29)) as usize % SHARDS
 }
 
-/// Bumped by every update a CPU's next hops may not have seen.
-static GENERATION: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Clone, Copy)]
 struct NextHop {
     key: Key,
@@ -103,22 +71,56 @@ struct NextHop {
     until: net::Instant,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct NextHops {
     hops: [Option<NextHop>; NEXT_HOPS],
     /// The slot the next new hop replaces.
     victim: usize,
 }
 
-static NEXT: [IrqSpinLock<NextHops>; MAX_CPUS] = [const {
-    IrqSpinLock::new(NextHops {
-        hops: [None; NEXT_HOPS],
-        victim: 0,
-    })
-}; MAX_CPUS];
+/// The neighbors of a network namespace.
+pub struct Neighbors {
+    shards: Box<[IrqSpinLock<Shard>]>,
+    /// Bumped by every update a CPU's next hops may not have seen.
+    generation: AtomicU64,
+    /// Each CPU's next hops.
+    next: Box<[IrqSpinLock<NextHops>]>,
+}
 
-fn remember(hop: NextHop) {
-    let mut next = NEXT[percpu::this().id].lock();
+impl Default for Neighbors {
+    fn default() -> Neighbors {
+        let defaults = CacheConfig::default();
+        let config = CacheConfig {
+            capacity: defaults.capacity / SHARDS,
+            ..defaults
+        };
+        let shard = || Shard {
+            cache: Cache::new(config),
+            armed: None,
+        };
+        Neighbors {
+            shards: (0..SHARDS).map(|_| IrqSpinLock::new(shard())).collect(),
+            generation: AtomicU64::new(1),
+            next: (0..MAX_CPUS).map(|_| IrqSpinLock::default()).collect(),
+        }
+    }
+}
+
+impl Neighbors {
+    /// Makes every CPU ask its shard again.
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Net {
+    fn neighbors(&self) -> &Neighbors {
+        self.neighbors.call_once(Neighbors::default)
+    }
+}
+
+fn remember(neighbors: &Neighbors, hop: NextHop) {
+    let mut next = neighbors.next[percpu::this().id].lock();
     let slot = match next
         .hops
         .iter()
@@ -136,7 +138,7 @@ fn remember(hop: NextHop) {
 
 /// Arms the shard's timer for its earliest deadline, if that comes before
 /// the one it is armed for.
-fn rearm(index: usize, shard: &mut Shard) {
+fn rearm(net: &Net, index: usize, shard: &mut Shard) {
     let Some(next) = shard.cache.next_deadline() else {
         return;
     };
@@ -147,7 +149,8 @@ fn rearm(index: usize, shard: &mut Shard) {
     if let Some(old) = shard.armed.take() {
         timer::cancel(old);
     }
-    shard.armed = Some(timer::arm(at, shards().timers[index].clone()));
+    let timer = Arc::new(ShardTimer(net.clone(), index));
+    shard.armed = Some(timer::arm(at, timer));
 }
 
 /// Sends `packet` to the neighbor `addr` on `interface`: gives it back with
@@ -159,9 +162,10 @@ pub fn resolve(interface: &Interface, addr: IpAddr, packet: Packet) -> Option<(M
         addr,
     };
     let now = inet::now();
-    let generation = GENERATION.load(Ordering::Acquire);
+    let neighbors = interface.net.neighbors();
+    let generation = neighbors.generation.load(Ordering::Acquire);
     {
-        let next = NEXT[percpu::this().id].lock();
+        let next = neighbors.next[percpu::this().id].lock();
         let hit = next.hops.iter().flatten().find(|hop| hop.key == key);
         if let Some(hop) = hit.filter(|hop| hop.generation == generation && now < hop.until) {
             return Some((hop.mac, packet));
@@ -170,7 +174,7 @@ pub fn resolve(interface: &Interface, addr: IpAddr, packet: Packet) -> Option<(M
     let index = shard_of(key);
     let bytes = packet.len();
     let result = {
-        let mut shard = shards().shards[index].lock();
+        let mut shard = neighbors.shards[index].lock();
         let resolved = shard
             .cache
             .get(key)
@@ -181,17 +185,19 @@ pub fn resolve(interface: &Interface, addr: IpAddr, packet: Packet) -> Option<(M
             return None;
         }
         let result = shard.cache.resolve(now, key, packet, bytes);
-        rearm(index, &mut shard);
+        rearm(&interface.net, index, &mut shard);
         result
     };
     match result {
         Resolve::Send(mac, packet) => {
-            remember(NextHop {
+            let until = now + FRESH_FOR;
+            let hop = NextHop {
                 key,
                 mac,
                 generation,
-                until: now + FRESH_FOR,
-            });
+                until,
+            };
+            remember(neighbors, hop);
             Some((mac, packet))
         }
         Resolve::Held { dropped } => {
@@ -224,39 +230,59 @@ pub fn update(
         addr,
     };
     let index = shard_of(key);
+    let neighbors = interface.net.neighbors();
     let released = {
-        let mut shard = shards().shards[index].lock();
+        let mut shard = neighbors.shards[index].lock();
         let released = shard.cache.update(inet::now(), key, mac, update);
-        rearm(index, &mut shard);
+        rearm(&interface.net, index, &mut shard);
         released
     };
-    GENERATION.fetch_add(1, Ordering::Release);
+    neighbors.changed();
     released
 }
 
-/// Forgets every neighbor of interface `index`.
-pub fn flush(index: u32) {
-    for shard in &shards().shards {
+/// Forgets every neighbor of interface `index` of `net`.
+pub fn flush(net: &Net, index: u32) {
+    let Some(neighbors) = net.neighbors.get() else {
+        return;
+    };
+    for shard in neighbors.shards.iter() {
         shard.lock().cache.flush(index);
     }
-    GENERATION.fetch_add(1, Ordering::Release);
+    neighbors.changed();
 }
 
-/// Forgets neighbor `addr` of interface `index`, and what waits for it;
-/// false when there is none.
-pub fn remove(index: u32, addr: IpAddr) -> bool {
+/// Stops the timers of `net`, whose last hold went.
+pub fn end(net: &Net) {
+    let shards = net
+        .neighbors
+        .get()
+        .into_iter()
+        .flat_map(|n| n.shards.iter());
+    for shard in shards {
+        if let Some(armed) = shard.lock().armed.take() {
+            timer::cancel(armed);
+        }
+    }
+}
+
+/// Forgets neighbor `addr` of interface `index` of `net`, and what waits for
+/// it; false when there is none.
+pub fn remove(net: &Net, index: u32, addr: IpAddr) -> bool {
     let key = Key {
         ifindex: index,
         addr,
     };
-    let removed = shards().shards[shard_of(key)].lock().cache.remove(key);
-    GENERATION.fetch_add(1, Ordering::Release);
+    let neighbors = net.neighbors();
+    let removed = neighbors.shards[shard_of(key)].lock().cache.remove(key);
+    neighbors.changed();
     removed
 }
 
-/// Every neighbor, by interface and address.
-pub fn entries() -> Vec<Neighbor> {
-    let mut all: Vec<Neighbor> = shards()
+/// Every neighbor in `net`, by interface and address.
+pub fn entries(net: &Net) -> Vec<Neighbor> {
+    let mut all: Vec<Neighbor> = net
+        .neighbors()
         .shards
         .iter()
         .flat_map(|shard| shard.lock().cache.iter().collect::<Vec<_>>())
@@ -265,9 +291,9 @@ pub fn entries() -> Vec<Neighbor> {
     all
 }
 
-/// The neighbors held, and the packets and bytes waiting for them.
-pub fn held() -> (usize, usize, usize) {
-    shards()
+/// The neighbors held in `net`, and the packets and bytes waiting for them.
+pub fn held(net: &Net) -> (usize, usize, usize) {
+    net.neighbors()
         .shards
         .iter()
         .fold((0, 0, 0), |(entries, packets, bytes), shard| {
@@ -283,19 +309,21 @@ pub fn held() -> (usize, usize, usize) {
 
 impl Expiry for ShardTimer {
     fn expire(self: Arc<Self>, key: TimerKey) {
+        let ShardTimer(net, index) = &*self;
+        let neighbors = net.neighbors();
         let actions = {
-            let mut shard = shards().shards[self.0].lock();
+            let mut shard = neighbors.shards[*index].lock();
             if shard.armed == Some(key) {
                 shard.armed = None;
             }
             let actions = shard.cache.poll(inet::now());
-            rearm(self.0, &mut shard);
+            rearm(net, *index, &mut shard);
             actions
         };
         if actions.is_empty() {
             return;
         }
-        let config = config();
+        let config = net.config();
         for action in actions {
             match action {
                 Action::Solicit { key, to } => {
@@ -304,7 +332,7 @@ impl Expiry for ShardTimer {
                     }
                 }
                 Action::Failed { key, held } => {
-                    GENERATION.fetch_add(1, Ordering::Release);
+                    neighbors.changed();
                     if let Some(link) = config.link(key.ifindex) {
                         for _ in held {
                             link.interface.count(Count::SendDropped);

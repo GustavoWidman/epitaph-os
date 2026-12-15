@@ -24,11 +24,11 @@ use net::{
     slaac,
     wire::ndp::RouterAdvert,
 };
-use spin::Once;
 
 use super::{flags, Interface, Kind, Name, LOOPBACK};
 use crate::{
     inet,
+    namespace::Net,
     sched::timer::{self, Expiry, TimerKey},
     sync::{IrqSpinLock, Published},
 };
@@ -243,17 +243,9 @@ pub struct Origin {
 /// tell their groups. It runs under the lock writers take, which keeps
 /// announcements in the order of the changes, and may run in interrupt
 /// context: it must not block nor change the configuration.
-fn announce(config: &Config, changes: &[Change], origin: Option<Origin>) {
-    super::packet::links_changed(config, changes);
-    super::netlink::announce(config, changes, origin);
-}
-
-/// Announces that link `index` found or lost its carrier.
-pub(super) fn carrier_changed(index: u32) {
-    let published = CONFIG.lock();
-    if let Some(config) = published.current() {
-        announce(config, &[Change::Link(index)], None);
-    }
+fn announce(net: &Net, config: &Config, changes: &[Change], origin: Option<Origin>) {
+    super::packet::links_changed(net, config, changes);
+    super::netlink::announce(net, config, changes, origin);
 }
 
 /// The configuration of every interface.
@@ -1067,67 +1059,109 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
     }
 }
 
-static CONFIG: Published<Config> = Published::new();
-
-/// Publishes the first configuration, with `lo` down.
-pub(super) fn init(lo: Link) {
-    let config = Config {
-        generation: 1,
-        links: vec![lo],
-        ..Config::default()
-    };
-    CONFIG.lock().publish(config);
+/// The configuration of a network namespace.
+#[derive(Default)]
+pub struct Current {
+    published: Published<Config>,
+    /// The timer of the next advertised address or route to end.
+    armed: IrqSpinLock<Option<TimerKey>>,
 }
 
-/// The configuration as this CPU sees it.
-pub fn config() -> Arc<Config> {
-    CONFIG.get().unwrap_or_default()
-}
-
-/// Changes the configuration through `edit`, which builds the next one
-/// from the current one. When it fails, nothing changes.
-pub fn change<T>(edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T, Errno> {
-    change_from(None, edit)
-}
-
-/// [`change`] for the netlink request `origin`.
-pub fn change_from<T>(
-    origin: Option<Origin>,
-    edit: impl FnOnce(&mut Draft) -> Result<T, Errno>,
-) -> Result<T, Errno> {
-    let (result, effects, deadline) = {
-        let mut published = CONFIG.lock();
-        let current = published.current().ok_or(Errno::ENODEV)?;
-        let mut draft = Draft {
-            config: Config::clone(current),
-            changes: Vec::new(),
-            dirty: false,
-            effects: Vec::new(),
+impl Net {
+    /// Publishes the first configuration, with `lo` down.
+    pub(super) fn start(&self, lo: Link) {
+        let config = Config {
+            generation: 1,
+            links: vec![lo],
+            ..Config::default()
         };
-        let result = edit(&mut draft)?;
-        if draft.changes.is_empty() && !draft.dirty {
-            return Ok(result);
+        self.config.published.lock().publish(config);
+    }
+
+    /// Leaves nothing configured.
+    pub(super) fn stop(&self) {
+        self.config.published.lock().publish(Config::default());
+        if let Some(armed) = self.config.armed.lock().take() {
+            timer::cancel(armed);
         }
-        draft.config.generation += 1;
-        let deadline = draft.config.next_deadline();
-        published.publish(draft.config);
+    }
+
+    /// The configuration as this CPU sees it.
+    pub fn config(&self) -> Arc<Config> {
+        self.config.published.get().unwrap_or_default()
+    }
+
+    /// Whether `address` is one of this machine's.
+    pub fn is_local(&self, address: IpAddr) -> bool {
+        self.config().is_local(address)
+    }
+
+    /// Changes the configuration through `edit`, which builds the next one
+    /// from the current one. When it fails, nothing changes.
+    pub fn change<T>(&self, edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T, Errno> {
+        self.change_from(None, edit)
+    }
+
+    /// [`Net::change`] for the netlink request `origin`.
+    pub fn change_from<T>(
+        &self,
+        origin: Option<Origin>,
+        edit: impl FnOnce(&mut Draft) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        let (result, effects, deadline) = {
+            let mut published = self.config.published.lock();
+            let current = published.current().ok_or(Errno::ENODEV)?;
+            let mut draft = Draft {
+                config: Config::clone(current),
+                changes: Vec::new(),
+                dirty: false,
+                effects: Vec::new(),
+            };
+            let result = edit(&mut draft)?;
+            if draft.changes.is_empty() && !draft.dirty {
+                return Ok(result);
+            }
+            draft.config.generation += 1;
+            let deadline = draft.config.next_deadline();
+            published.publish(draft.config);
+            if let Some(config) = published.current() {
+                announce(self, config, &draft.changes, origin);
+            }
+            (result, draft.effects, deadline)
+        };
+        if let Some(deadline) = deadline {
+            self.arm_expiry(deadline);
+        }
+        for effect in effects {
+            match effect {
+                Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
+                Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
+                Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
+                Effect::ReceiveMode(interface) => set_receive_mode(&interface),
+            }
+        }
+        Ok(result)
+    }
+
+    /// Announces that link `index` found or lost its carrier.
+    pub(super) fn carrier_changed(&self, index: u32) {
+        let published = self.config.published.lock();
         if let Some(config) = published.current() {
-            announce(config, &draft.changes, origin);
-        }
-        (result, draft.effects, deadline)
-    };
-    if let Some(deadline) = deadline {
-        arm_expiry(deadline);
-    }
-    for effect in effects {
-        match effect {
-            Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
-            Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
-            Effect::ForgetNeighbors(index) => super::neighbor::flush(index),
-            Effect::ReceiveMode(interface) => set_receive_mode(&interface),
+            announce(self, config, &[Change::Link(index)], None);
         }
     }
-    Ok(result)
+
+    fn arm_expiry(&self, deadline: net::Instant) {
+        let at = inet::kernel_instant(deadline);
+        let mut armed = self.config.armed.lock();
+        if armed.is_some_and(|key| key.deadline() <= at) {
+            return;
+        }
+        if let Some(old) = armed.take() {
+            timer::cancel(old);
+        }
+        *armed = Some(timer::arm(at, Arc::new(Expiration(self.clone()))));
+    }
 }
 
 /// Tells `interface`'s card which frames its link is asked for. Two calls
@@ -1139,7 +1173,7 @@ fn set_receive_mode(interface: &Interface) {
         return;
     };
     let _telling = TELLING.lock();
-    if let Some(link) = config().link(interface.index) {
+    if let Some(link) = interface.net.config().link(interface.index) {
         device.set_receive_mode(
             link.promiscuity > 0 || link.unicast > 0,
             link.all_multicast > 0,
@@ -1148,35 +1182,19 @@ fn set_receive_mode(interface: &Interface) {
 }
 
 /// The timer that ends advertised addresses and routes.
-struct Expiration;
+struct Expiration(Net);
 
 impl Expiry for Expiration {
     fn expire(self: Arc<Self>, key: TimerKey) {
         {
-            let mut armed = ARMED.lock();
+            let mut armed = self.0.config.armed.lock();
             if *armed == Some(key) {
                 *armed = None;
             }
         }
-        let _ = change(|draft| {
+        let _ = self.0.change(|draft| {
             draft.expire(inet::now());
             Ok(())
         });
     }
-}
-
-static ARMED: IrqSpinLock<Option<TimerKey>> = IrqSpinLock::new(None);
-
-fn arm_expiry(deadline: net::Instant) {
-    static EXPIRATION: Once<Arc<Expiration>> = Once::new();
-    let expiry = EXPIRATION.call_once(|| Arc::new(Expiration)).clone();
-    let at = inet::kernel_instant(deadline);
-    let mut armed = ARMED.lock();
-    if armed.is_some_and(|key| key.deadline() <= at) {
-        return;
-    }
-    if let Some(old) = armed.take() {
-        timer::cancel(old);
-    }
-    *armed = Some(timer::arm(at, expiry));
 }

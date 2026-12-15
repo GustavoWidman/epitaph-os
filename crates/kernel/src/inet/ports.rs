@@ -5,6 +5,7 @@
 //! binding or looking up one port never waits for another.
 
 use alloc::{
+    boxed::Box,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -22,20 +23,29 @@ const SHARDS: usize = 64;
 
 /// The ephemeral range, Linux's `ip_local_port_range`: low in the high
 /// half, high in the low half.
-static RANGE: AtomicU32 = AtomicU32::new((32768 << 16) | 60999);
+pub struct Range(AtomicU32);
 
-pub fn range() -> (u16, u16) {
-    let packed = RANGE.load(Ordering::Relaxed);
-    ((packed >> 16) as u16, packed as u16)
+impl Default for Range {
+    fn default() -> Range {
+        Range(AtomicU32::new((32768 << 16) | 60999))
+    }
 }
 
-/// Sets the ephemeral range, as writing `ip_local_port_range` does.
-pub fn set_range(low: u16, high: u16) -> Result<(), Errno> {
-    if low == 0 || low > high {
-        return Err(Errno::EINVAL);
+impl Range {
+    pub fn get(&self) -> (u16, u16) {
+        let packed = self.0.load(Ordering::Relaxed);
+        ((packed >> 16) as u16, packed as u16)
     }
-    RANGE.store((u32::from(low) << 16) | u32::from(high), Ordering::Relaxed);
-    Ok(())
+
+    /// Sets it, as writing `ip_local_port_range` does.
+    pub fn set(&self, low: u16, high: u16) -> Result<(), Errno> {
+        if low == 0 || low > high {
+            return Err(Errno::EINVAL);
+        }
+        let packed = (u32::from(low) << 16) | u32::from(high);
+        self.0.store(packed, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 /// One socket's hold on a port.
@@ -101,34 +111,35 @@ impl<S> Entry<S> {
 pub type Shares<'a, S> = &'a dyn Fn(&Entry<S>) -> bool;
 
 pub struct Ports<S> {
-    shards: [IrqSpinLock<Vec<Entry<S>>>; SHARDS],
+    shards: Box<[IrqSpinLock<Vec<Entry<S>>>]>,
     /// Where the next ephemeral search starts.
     hint: AtomicU64,
 }
 
 impl<S> Default for Ports<S> {
     fn default() -> Ports<S> {
-        Ports::new()
+        Ports {
+            shards: (0..SHARDS).map(|_| IrqSpinLock::default()).collect(),
+            hint: AtomicU64::new(0),
+        }
     }
 }
 
 impl<S> Ports<S> {
-    pub const fn new() -> Ports<S> {
-        Ports {
-            shards: [const { IrqSpinLock::new(Vec::new()) }; SHARDS],
-            hint: AtomicU64::new(0),
-        }
-    }
-
     fn shard(&self, port: u16) -> &IrqSpinLock<Vec<Entry<S>>> {
         &self.shards[usize::from(port) % SHARDS]
     }
 
-    /// Takes `entry.port`, or with port 0 an ephemeral port, for the
-    /// entry. An automatic bind for `connect` passes `shares`, which says
+    /// Takes `entry.port`, or with port 0 an ephemeral port of `range`, for
+    /// the entry. An automatic bind for `connect` passes `shares`, which says
     /// whether the new connection may share a port with a held entry; a
     /// port is taken only when it may share it with every one.
-    pub fn bind(&self, mut entry: Entry<S>, shares: Option<Shares<'_, S>>) -> Result<u16, Errno> {
+    pub fn bind(
+        &self,
+        mut entry: Entry<S>,
+        range: &Range,
+        shares: Option<Shares<'_, S>>,
+    ) -> Result<u16, Errno> {
         if entry.port != 0 {
             let mut shard = self.shard(entry.port).lock();
             let port = entry.port;
@@ -141,7 +152,7 @@ impl<S> Ports<S> {
             shard.push(entry);
             return Ok(port);
         }
-        let (low, high) = range();
+        let (low, high) = range.get();
         let count = u64::from(high - low) + 1;
         let start = self.hint.fetch_add(1, Ordering::Relaxed)
             ^ flow_hash(
@@ -267,7 +278,7 @@ impl<S> Ports<S> {
     /// Every socket in the table, for `/proc/net`.
     pub fn sockets(&self) -> Vec<Arc<S>> {
         let mut sockets = Vec::new();
-        for shard in &self.shards {
+        for shard in self.shards.iter() {
             sockets.extend(shard.lock().iter().filter_map(|held| held.socket.upgrade()));
         }
         sockets

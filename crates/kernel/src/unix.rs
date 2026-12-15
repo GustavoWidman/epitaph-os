@@ -34,7 +34,8 @@ use cred::Capability;
 use vfs::{AnonymousInode, Dev, FileOps, OpenFile, Path, PollEvents, PollHead};
 
 use crate::{
-    namespace::Identity,
+    namespace::{Identity, Net, NetNs},
+    netdev::ioctl,
     poll::Head,
     process::{
         self, current,
@@ -163,7 +164,8 @@ pub enum Address {
 enum Key {
     /// The socket inode's address, which the bound socket keeps alive.
     Inode(usize),
-    Abstract(Vec<u8>),
+    /// An abstract name, in the network namespace of this number.
+    Abstract(u32, Vec<u8>),
 }
 
 static NAMES: IrqSpinLock<BTreeMap<Key, Weak<Socket>>> = IrqSpinLock::new(BTreeMap::new());
@@ -250,6 +252,7 @@ struct State {
 pub struct Socket {
     me: Weak<Socket>,
     kind: Kind,
+    net: NetNs,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
 }
@@ -327,10 +330,11 @@ impl Sender {
 }
 
 impl Socket {
-    pub fn new(kind: Kind) -> Arc<Socket> {
+    pub fn new(kind: Kind, net: NetNs) -> Arc<Socket> {
         Arc::new_cyclic(|me| Socket {
             me: me.clone(),
             kind,
+            net,
             state: IrqSpinLock::new(State {
                 role: Role::Unconnected,
                 address: Address::Unnamed,
@@ -352,7 +356,8 @@ impl Socket {
 
     /// Two sockets connected to each other, as `socketpair` makes.
     pub fn pair(kind: Kind) -> (Arc<Socket>, Arc<Socket>) {
-        let (a, b) = (Socket::new(kind), Socket::new(kind));
+        let net = Net::current();
+        let (a, b) = (Socket::new(kind, net.clone()), Socket::new(kind, net));
         let caller = Peer::caller();
         {
             let mut state = a.state.lock();
@@ -367,8 +372,26 @@ impl Socket {
         (a, b)
     }
 
+    /// The key of the abstract name `name`.
+    fn abstract_key(&self, name: &[u8]) -> Key {
+        Key::Abstract(self.net.origin.inode, name.to_vec())
+    }
+
     fn this(&self) -> Arc<Socket> {
         self.me.upgrade().expect("a socket is alive while in use")
+    }
+
+    /// An abstract name for a socket bound without one: five hex digits,
+    /// as Linux picks.
+    fn autobind_name(&self) -> Vec<u8> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let number = NEXT.fetch_add(1, Ordering::Relaxed) & 0xfffff;
+            let name = format!("{number:05x}").into_bytes();
+            if !NAMES.lock().contains_key(&self.abstract_key(&name)) {
+                return name;
+            }
+        }
     }
 
     pub fn kind(&self) -> Kind {
@@ -393,7 +416,7 @@ impl Socket {
             return Err(Errno::EINVAL);
         }
         let address = match address {
-            Address::Unnamed => Address::Abstract(autobind_name()),
+            Address::Unnamed => Address::Abstract(self.autobind_name()),
             named => named,
         };
         let (key, bound) = match &address {
@@ -404,7 +427,7 @@ impl Socket {
                 })?;
                 (inode_key(&node), Some(node))
             }
-            Address::Abstract(name) => (Key::Abstract(name.clone()), None),
+            Address::Abstract(name) => (self.abstract_key(name), None),
             Address::Unnamed => unreachable!("an unnamed bind picks a name"),
         };
         {
@@ -474,7 +497,8 @@ impl Socket {
             Role::Connected(_) | Role::Disconnected => return Err(Errno::EISCONN),
         }
         let client = Peer::caller();
-        let server = Socket::new(self.kind);
+        // It is in the namespace of who connects, as on Linux.
+        let server = Socket::new(self.kind, self.net.clone());
         {
             let mut state = server.state.lock();
             state.role = Role::Connected(self.this());
@@ -939,7 +963,7 @@ impl Socket {
             state.write_shut = true;
             let key = match (&state.address, &state.bound) {
                 (_, Some(path)) => Some(inode_key(path)),
-                (Address::Abstract(name), None) => Some(Key::Abstract(name.clone())),
+                (Address::Abstract(name), None) => Some(self.abstract_key(name)),
                 _ => None,
             };
             state.queued = 0;
@@ -1068,8 +1092,9 @@ fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
     }
 }
 
-/// The socket bound at `address`, for `connect` and `sendto`.
+/// The socket bound at `address`, for `connect` and `sendto` on `from`.
 pub fn find(
+    from: &Socket,
     address: &Address,
     lookup: impl FnOnce(&[u8]) -> Result<Path, Errno>,
 ) -> Result<Arc<Socket>, Errno> {
@@ -1082,24 +1107,12 @@ pub fn find(
             }
             inode_key(&node)
         }
-        Address::Abstract(name) => Key::Abstract(name.clone()),
+        Address::Abstract(name) => from.abstract_key(name),
     };
     let found = NAMES.lock().get(&key).and_then(Weak::upgrade);
     found
         .filter(|socket| !socket.state.lock().closed)
         .ok_or(Errno::ECONNREFUSED)
-}
-
-/// An abstract name for a socket bound without one: five hex digits, as
-/// Linux picks.
-fn autobind_name() -> Vec<u8> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let name = format!("{:05x}", NEXT.fetch_add(1, Ordering::Relaxed) & 0xfffff).into_bytes();
-        if !NAMES.lock().contains_key(&Key::Abstract(name.clone())) {
-            return name;
-        }
-    }
 }
 
 pub(crate) fn raise_sigpipe() {
@@ -1145,7 +1158,7 @@ impl FileOps for Socket {
                 uaccess::write(arg, &(self.readable_bytes() as i32))?;
                 Ok(0)
             }
-            _ => crate::netdev::ioctl::ioctl(cmd, arg, crate::netdev::ioctl::Scope::Link),
+            _ => ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Link),
         }
     }
 

@@ -34,7 +34,7 @@ use vfs::{
 
 use crate::{
     fs::{nsfs, text::Text},
-    namespace::PidNs,
+    namespace::{Net, PidNs},
     process::{self, current, Pid, Process},
 };
 
@@ -87,10 +87,13 @@ enum Dir {
     Fds(Pid),
     FdInfos(Pid),
     Namespaces(Pid),
+    /// What the process sees of the network.
+    Net(Pid),
 }
 
 /// What a write to a control file does with the bytes written.
 type Control = fn(&[u8]) -> Result<()>;
+type NetControl = fn(&Net, &[u8]) -> Result<()>;
 
 #[derive(Clone, Copy)]
 enum File {
@@ -106,7 +109,15 @@ enum File {
         kind: NsKind,
         ino: u64,
     },
+    /// A setting of the caller's network namespace.
+    NetSetting {
+        text: fn(&Net) -> String,
+        write: NetControl,
+        ino: u64,
+    },
     Pid(Pid, pid::File),
+    /// The file at this place in [`system::NET`].
+    Net(Pid, usize),
     FdInfo(Pid, i32),
 }
 
@@ -116,6 +127,8 @@ enum Link {
     SelfDir,
     /// `/proc/mounts`: the caller's own table.
     Mounts,
+    /// `/proc/net`: the caller's own.
+    Net,
     Pid(Pid, pid::Link),
     Fd(Pid, i32),
     /// The namespace of the kind at this place in the process's list.
@@ -134,6 +147,7 @@ enum Entry {
     File(fn() -> String),
     /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
     Control(fn() -> String, Control),
+    NetSetting(fn(&Net) -> String, NetControl),
     Limit(NsKind),
     Dir(&'static Table),
 }
@@ -150,6 +164,11 @@ impl Table {
             Entry::Control(text, write) => Node::File(File::System {
                 text,
                 write: Some(write),
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::NetSetting(text, write) => Node::File(File::NetSetting {
+                text,
+                write,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::Limit(kind) => Node::File(File::Limit {
@@ -211,12 +230,17 @@ impl Node {
             Node::Dir(Dir::Root) => 1,
             Node::Link(Link::SelfDir) => 2,
             Node::Link(Link::Mounts) => 3,
+            Node::Link(Link::Net) => 4,
             Node::Dir(Dir::Table(table)) => table.id << 8,
-            Node::File(File::System { ino, .. } | File::Limit { ino, .. }) => ino,
+            Node::File(
+                File::System { ino, .. } | File::Limit { ino, .. } | File::NetSetting { ino, .. },
+            ) => ino,
             Node::Dir(Dir::Pid(pid)) => pid_ino(pid, 1),
             Node::Dir(Dir::Fds(pid)) => pid_ino(pid, 2),
             Node::Dir(Dir::FdInfos(pid)) => pid_ino(pid, 3),
             Node::Dir(Dir::Namespaces(pid)) => pid_ino(pid, 4),
+            Node::Dir(Dir::Net(pid)) => pid_ino(pid, 5),
+            Node::File(File::Net(pid, index)) => pid_ino(pid, 0xc0 + index as u64),
             Node::Link(Link::Namespace(pid, index)) => pid_ino(pid, 0x80 + index as u64),
             Node::File(File::Pid(pid, file)) => pid_ino(pid, 0x10 + file as u64),
             Node::Link(Link::Pid(pid, link)) => pid_ino(pid, 0x40 + link as u64),
@@ -229,7 +253,7 @@ impl Node {
     fn writable(self) -> bool {
         match self {
             Node::File(File::System { write, .. }) => write.is_some(),
-            Node::File(File::Limit { .. }) => true,
+            Node::File(File::Limit { .. } | File::NetSetting { .. }) => true,
             Node::File(File::Pid(_, file)) => pid::writable(file),
             _ => false,
         }
@@ -242,6 +266,11 @@ impl Node {
             Node::File(File::Limit { kind, .. }) => {
                 let limit = process::user_ns().limit(kind);
                 Ok(format!("{limit}\n").into_bytes())
+            }
+            Node::File(File::NetSetting { text, .. }) => Ok(text(&Net::current()).into_bytes()),
+            Node::File(File::Net(pid, index)) => {
+                let (net, text) = (pid::net(pid)?, system::NET[index].1);
+                Ok(text(&net).into_bytes())
             }
             Node::File(File::Pid(pid, file)) => pid::read(pid, file, view),
             Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
@@ -298,11 +327,13 @@ impl Inode for ProcInode {
     }
 
     /// A process may list its own descriptors whoever it runs as, and who
-    /// has `CAP_SYS_RESOURCE` in a user namespace sets its limits.
+    /// has `CAP_SYS_RESOURCE` in a user namespace sets its limits, as who
+    /// administers a network sets what holds for that.
     fn grants(&self, _access: Access) -> bool {
         match self.node {
             Node::Dir(Dir::Fds(pid)) => pid == current().process().pid(),
             Node::File(File::Limit { .. }) => process::cred().capable_here(Capability::SysResource),
+            Node::File(File::NetSetting { .. }) => Net::current().allows(Capability::NetAdmin),
             _ => false,
         }
     }
@@ -319,7 +350,7 @@ impl Inode for ProcInode {
             {
                 Err(Errno::EACCES)
             }
-            Node::File(File::Limit { .. })
+            Node::File(File::Limit { .. } | File::NetSetting { .. })
                 if access.contains(Access::WRITE) && !self.grants(access) =>
             {
                 Err(Errno::EACCES)
@@ -357,6 +388,7 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Root) => match name {
                 b"self" => Node::Link(Link::SelfDir),
                 b"mounts" => Node::Link(Link::Mounts),
+                b"net" => Node::Link(Link::Net),
                 _ => {
                     match parse_pid(name).and_then(|number| process::find(self.view.id(number)?)) {
                         Some(found) => {
@@ -384,6 +416,11 @@ impl Inode for ProcInode {
                 .find(|(entry, _)| entry.as_bytes() == name)
                 .map(|(_, node)| node)
                 .ok_or(Errno::ENOENT)?,
+            Node::Dir(Dir::Net(pid)) => system::NET
+                .iter()
+                .position(|(entry, _)| entry.as_bytes() == name)
+                .map(|index| Node::File(File::Net(pid, index)))
+                .ok_or(Errno::ENOENT)?,
             _ => return Err(Errno::ENOTDIR),
         };
         Ok(Arc::new(ProcInode {
@@ -407,6 +444,7 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Root) => {
                 entries.push((b"self".to_vec(), Node::Link(Link::SelfDir)));
                 entries.push((b"mounts".to_vec(), Node::Link(Link::Mounts)));
+                entries.push((b"net".to_vec(), Node::Link(Link::Net)));
                 entries.extend(table_entries(&system::ROOT));
                 process::for_each(|process| {
                     let number = process.identity().shown(&self.view);
@@ -433,6 +471,12 @@ impl Inode for ProcInode {
             }
             Node::Dir(Dir::Namespaces(pid)) => {
                 for (name, node) in pid::namespace_links(pid) {
+                    entries.push((name.as_bytes().to_vec(), node));
+                }
+            }
+            Node::Dir(Dir::Net(pid)) => {
+                for (index, (name, _)) in system::NET.iter().enumerate() {
+                    let node = Node::File(File::Net(pid, index));
                     entries.push((name.as_bytes().to_vec(), node));
                 }
             }
@@ -470,6 +514,7 @@ impl Inode for ProcInode {
                 number => Ok(format!("{number}").into_bytes()),
             },
             Node::Link(Link::Mounts) => Ok(b"self/mounts".to_vec()),
+            Node::Link(Link::Net) => Ok(b"self/net".to_vec()),
             Node::Link(Link::Pid(pid, link)) => pid::readlink(pid, link),
             Node::Link(Link::Fd(pid, fd)) => pid::fd_target(pid, fd),
             Node::Link(Link::Namespace(pid, index)) => {
@@ -523,6 +568,7 @@ impl FileOps for Opened {
             Node::File(File::System {
                 write: Some(write), ..
             }) => write(buf)?,
+            Node::File(File::NetSetting { write, .. }) => write(&Net::current(), buf)?,
             Node::File(File::Limit { kind, .. }) => {
                 let limit = number::int(number::trimmed(buf)?)?;
                 let limit = u32::try_from(limit).map_err(|_| Errno::EINVAL)?;

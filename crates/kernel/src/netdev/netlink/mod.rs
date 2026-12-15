@@ -39,8 +39,9 @@ use super::{
 };
 use crate::{
     inet::{filter::Filter, next_inode, socket_inode},
+    namespace::{Net, NetNs},
     poll::Head,
-    process::{capable, current, require},
+    process::current,
     random,
     sync::IrqSpinLock,
 };
@@ -169,22 +170,23 @@ impl State {
 }
 
 pub struct NetlinkSocket {
+    net: NetNs,
     kind: u32,
-    /// Whether who opened the socket had `CAP_NET_ADMIN`.
+    /// Whether who opened the socket had `CAP_NET_ADMIN` over its network.
     opener_admin: bool,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     ino: u64,
 }
 
-/// Every open socket. Its lock also keeps two sockets from binding one
-/// port.
-static SOCKETS: IrqSpinLock<Vec<Arc<NetlinkSocket>>> = IrqSpinLock::new(Vec::new());
+/// Every open socket of a network namespace. Its lock also keeps two sockets
+/// from binding one port.
+pub type Sockets = IrqSpinLock<Vec<Arc<NetlinkSocket>>>;
 
-/// Announces `changes`, which made `config`, to the sockets in their
-/// groups, and to the one that asked for them if it wants an echo.
-pub(super) fn announce(config: &Config, changes: &[Change], origin: Option<Origin>) {
-    let sockets = SOCKETS.lock();
+/// Announces `changes`, which made the `config` of `net`, to the sockets in
+/// their groups, and to the one that asked for them if it wants an echo.
+pub(super) fn announce(net: &Net, config: &Config, changes: &[Change], origin: Option<Origin>) {
+    let sockets = net.netlink.lock();
     let echo = origin.filter(|origin| origin.echo);
     let groups = sockets
         .iter()
@@ -242,22 +244,23 @@ impl NetlinkSocket {
         if protocol != NETLINK_ROUTE {
             return Err(Errno::EPROTONOSUPPORT);
         }
+        let net = Net::current();
         let socket = Arc::new(NetlinkSocket {
             kind,
-            opener_admin: capable(Capability::NetAdmin),
+            opener_admin: net.allows(Capability::NetAdmin),
+            net,
             state: IrqSpinLock::new(State::default()),
             head: Arc::new(Head::new()),
             ino: next_inode(),
         });
-        SOCKETS.lock().push(socket.clone());
+        socket.net.netlink.lock().push(socket.clone());
         Ok(socket)
     }
 
     /// Takes the socket out of every group and frees its port.
     pub fn close(&self) {
-        SOCKETS
-            .lock()
-            .retain(|socket| !core::ptr::eq(&**socket, self));
+        let mut sockets = self.net.netlink.lock();
+        sockets.retain(|socket| !core::ptr::eq(&**socket, self));
     }
 
     /// Queues `data` from the kernel, whatever else waits to be read.
@@ -276,7 +279,7 @@ impl NetlinkSocket {
     /// Binds the socket to `port`, or with zero to one of the kernel's
     /// choice, the process id unless that is taken. Returns the port.
     fn bind_port(&self, port: u32) -> Result<u32, Errno> {
-        let sockets = SOCKETS.lock();
+        let sockets = self.net.netlink.lock();
         let held = self.state.lock().port;
         if held != 0 {
             return match port {
@@ -336,7 +339,7 @@ impl NetlinkSocket {
 
     /// Runs one request; false when a dump answers it.
     fn request(&self, port: u32, admin: bool, message: &Message) -> Result<bool, Errno> {
-        match route::request(port, admin, message)? {
+        match route::request(&self.net, port, admin, message)? {
             Answer::Done => Ok(true),
             Answer::Reply(data) => {
                 self.answer(data);
@@ -366,6 +369,10 @@ impl NetlinkSocket {
 }
 
 impl LinkSocket for NetlinkSocket {
+    fn net(&self) -> &Net {
+        &self.net
+    }
+
     fn domain(&self) -> u32 {
         AF_NETLINK
     }
@@ -418,7 +425,7 @@ impl LinkSocket for NetlinkSocket {
         } else {
             let peer = parse_address(address)?;
             if peer != (0, 0) {
-                require(Capability::NetAdmin)?;
+                self.net.require(Capability::NetAdmin)?;
             }
             self.bind_port(0)?;
             peer
@@ -454,7 +461,7 @@ impl LinkSocket for NetlinkSocket {
             Some(to) => {
                 let to = parse_address(to)?;
                 if to != (0, 0) {
-                    require(Capability::NetAdmin)?;
+                    self.net.require(Capability::NetAdmin)?;
                 }
                 to
             }
@@ -472,7 +479,8 @@ impl LinkSocket for NetlinkSocket {
         }
         // A program tricked into writing to a socket it was handed names no
         // address: then whoever opened the socket needs the privilege too.
-        let admin = capable(Capability::NetAdmin) && (to.is_some() || self.opener_admin);
+        let caller_admin = self.net.allows(Capability::NetAdmin);
+        let admin = caller_admin && (to.is_some() || self.opener_admin);
         self.requests(port, admin, &data);
         Ok(())
     }
@@ -618,7 +626,7 @@ impl FileOps for NetlinkSocket {
     }
 
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
-        ioctl::ioctl(cmd, arg, ioctl::Scope::Link)
+        ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Link)
     }
 
     fn poll_head(&self) -> Option<Arc<dyn PollHead>> {

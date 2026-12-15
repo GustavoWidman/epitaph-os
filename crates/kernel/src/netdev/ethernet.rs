@@ -40,6 +40,7 @@ use super::{
 };
 use crate::{
     inet,
+    namespace::Net,
     sched::timer::{self, Expiry, TimerKey},
 };
 
@@ -59,7 +60,7 @@ pub fn receive(interface: &Arc<Interface>, frame: Bytes, checksum_valid: bool) {
     interface.count(Count::Received(length));
     let mut packet = Packet::from_wire(frame.slice(ethernet::HEADER..length));
     packet.trusted = checksum_valid;
-    input(&config::config(), interface, &header, packet);
+    input(&interface.net.config(), interface, &header, packet);
 }
 
 /// A frame arriving on `interface`: packet sockets see it, then the
@@ -84,7 +85,9 @@ fn input(config: &config::Config, interface: &Interface, header: &Header, packet
         return;
     }
     match header.ethertype {
-        ethertype::IPV4 | ethertype::IPV6 => inet::receive(config, packet, interface.index),
+        ethertype::IPV4 | ethertype::IPV6 => {
+            inet::receive(&interface.net, config, packet, interface.index);
+        }
         ethertype::ARP if interface.kind == Kind::Ethernet => {
             arp_input(interface, config, packet.front());
         }
@@ -250,7 +253,7 @@ pub fn announce(interface: &Interface, addr: Ipv4Addr) {
 /// Asks for neighbor `addr`'s MAC: an ARP request or a neighbor
 /// solicitation, to every station or, to confirm a known neighbor, to `to`.
 pub fn solicit(interface: &Interface, addr: IpAddr, to: Option<Mac>) {
-    let config = config::config();
+    let config = interface.net.config();
     match addr {
         IpAddr::V4(target) => {
             let sender = match config.select_source(interface.index, addr) {
@@ -277,7 +280,7 @@ pub fn solicit_routers(interface: Arc<Interface>) {
     if interface.kind != Kind::Ethernet || interface.advertised.load(Ordering::Relaxed) {
         return;
     }
-    let config = config::config();
+    let config = interface.net.config();
     if !config.link(interface.index).is_some_and(Link::is_up) {
         return;
     }
@@ -315,13 +318,13 @@ impl Expiry for Resolicit {
     }
 }
 
-/// A Neighbor Discovery message that arrived on interface `index`, its
-/// ICMPv6 checksum checked.
-pub fn ndp_input(index: u32, datagram: &Datagram) {
+/// A Neighbor Discovery message that arrived on interface `index` of `net`,
+/// its ICMPv6 checksum checked.
+pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
     let (IpAddr::V6(src), IpAddr::V6(dst)) = (datagram.src, datagram.dst) else {
         return;
     };
-    let config = config::config();
+    let config = net.config();
     let Some(link) = config.link(index) else {
         return;
     };
@@ -415,7 +418,7 @@ pub fn ndp_input(index: u32, datagram: &Datagram) {
                 ));
             }
             let now = inet::now();
-            let _ = config::change(|draft| {
+            let _ = net.change(|draft| {
                 draft.router_advert(index, src, &advert, now);
                 Ok(())
             });

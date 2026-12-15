@@ -23,8 +23,8 @@ use crate::{
         udp::{self, UdpSocket},
         Common, Family, Socket,
     },
-    netdev,
-    process::{capable, cred, current, require},
+    namespace::Net,
+    process::{capable, cred, current},
     uaccess,
 };
 
@@ -140,20 +140,21 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
         Family::V6 => IPPROTO_ICMPV6,
     };
     let uid = euid();
+    let net = Net::current();
     let ops: Arc<dyn vfs::FileOps> = match raw_type & SOCK_TYPE_MASK {
         SOCK_STREAM => match protocol {
-            0 | IPPROTO_TCP => TcpSocket::new(family, uid),
+            0 | IPPROTO_TCP => TcpSocket::new(family, uid, net),
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
         SOCK_DGRAM => match protocol {
-            0 | IPPROTO_UDP => UdpSocket::new(family, uid),
+            0 | IPPROTO_UDP => UdpSocket::new(family, uid, net),
             // Ping sockets, which `ping_group_range` lets no group open
             // by default.
             protocol if protocol == icmp => return Err(Errno::EACCES),
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
         SOCK_RAW => {
-            require(Capability::NetRaw)?;
+            net.require(Capability::NetRaw)?;
             // Any protocol but the wildcard. `IPPROTO_RAW` sends whole IPv4
             // packets; whole IPv6 ones are not supported.
             let protocol = match u8::try_from(protocol) {
@@ -163,7 +164,7 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
                 }
                 Ok(protocol) => protocol,
             };
-            RawSocket::new(family, protocol, uid)
+            RawSocket::new(family, protocol, uid, net)
         }
         _ => return Err(Errno::ESOCKTNOSUPPORT),
     };
@@ -265,11 +266,11 @@ fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
             return Err(Errno::EINVAL);
         }
     }
-    if !inet::bindable(address.ip()) {
+    if !inet::bindable(socket.net(), address.ip()) {
         return Err(Errno::EADDRNOTAVAIL);
     }
     let privileged = (1..PRIVILEGED_PORTS).contains(&address.port());
-    if privileged && !capable(Capability::NetBindService) {
+    if privileged && !socket.net().allows(Capability::NetBindService) {
         return Err(Errno::EACCES);
     }
     Ok(())
@@ -348,7 +349,8 @@ fn path_mtu(socket: &Socket) -> Result<Vec<u8>> {
         Socket::Udp(socket) => socket.peer_address(),
         Socket::Raw(socket) => socket.peer_address(),
     }?;
-    let path = inet::path(peer.ip(), common(socket).device).map_err(|_| Errno::ENOTCONN)?;
+    let path =
+        inet::path(socket.net(), peer.ip(), common(socket).device).map_err(|_| Errno::ENOTCONN)?;
     Ok(int(path.mtu as i64))
 }
 
@@ -356,7 +358,7 @@ fn path_mtu(socket: &Socket) -> Result<Vec<u8>> {
 /// empty when it is not.
 fn bound_device(socket: &Socket) -> Vec<u8> {
     let index = common(socket).device;
-    let config = netdev::config();
+    let config = socket.net().config();
     match config.link(index) {
         Some(link) if index != 0 => {
             let mut name = link.interface.name.as_bytes().to_vec();
@@ -659,11 +661,11 @@ fn tcp_info(info: &Info) -> Vec<u8> {
 /// Reads an `int` option, which Linux takes from a shorter value too.
 /// `SO_PRIORITY`, which changes nothing here. Priorities above those of
 /// interactive programs are for who administers the network.
-pub(super) fn set_priority(value: u64, length: u32) -> Result<()> {
+pub(super) fn set_priority(net: &Net, value: u64, length: u32) -> Result<()> {
     let priority = read_int(value, length)?;
     if !(0..=6).contains(&priority)
-        && !capable(Capability::NetRaw)
-        && !capable(Capability::NetAdmin)
+        && !net.allows(Capability::NetRaw)
+        && !net.allows(Capability::NetAdmin)
     {
         return Err(Errno::EPERM);
     }
@@ -721,7 +723,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 let timeout = read_timeval(value, length)?;
                 set_common(&socket, |options| options.send_timeout = timeout);
             }
-            SO_PRIORITY => set_priority(value, length)?,
+            SO_PRIORITY => set_priority(socket.net(), value, length)?,
             SO_TIMESTAMP => {
                 read_int(value, length)?;
             }
@@ -732,13 +734,15 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 let end = name.iter().position(|&byte| byte == 0).unwrap_or(take);
                 let device = match &name[..end] {
                     b"" => 0,
-                    name => netdev::config()
+                    name => socket
+                        .net()
+                        .config()
                         .link_named(name)
                         .ok_or(Errno::ENODEV)?
                         .index(),
                 };
                 let bound = common(&socket).device;
-                if bound != 0 && bound != device && !capable(Capability::NetRaw) {
+                if bound != 0 && bound != device && !socket.net().allows(Capability::NetRaw) {
                     return Err(Errno::EPERM);
                 }
                 set_common(&socket, |options| options.device = device);

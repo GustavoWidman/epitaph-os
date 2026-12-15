@@ -166,7 +166,7 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
             let timeout = read_timeval(value, length)?;
             socket.set_settings(&mut |settings| settings.send_timeout = timeout);
         }
-        SO_PRIORITY => set_priority(value, length)?,
+        SO_PRIORITY => set_priority(socket.net(), value, length)?,
         name => match SocketOption(name) {
             SocketOption::SO_SNDBUFFORCE | SocketOption::SO_RCVBUFFORCE
                 if !capable(Capability::NetAdmin) =>

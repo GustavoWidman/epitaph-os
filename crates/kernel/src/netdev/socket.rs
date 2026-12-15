@@ -10,6 +10,7 @@ use vfs::{FileOps, PollEvents};
 
 use crate::{
     inet::{filter::Filter, udp::DEFAULT_BUFFER},
+    namespace::Net,
     poll::Head,
     process::signal::Restart,
 };
@@ -69,6 +70,8 @@ pub type Sink<'a> = &'a mut dyn FnMut(&[u8]) -> Result<usize, Errno>;
 /// What the socket calls ask of a packet or netlink socket. Addresses are
 /// whole `struct sockaddr`s.
 pub trait LinkSocket: FileOps {
+    fn net(&self) -> &Net;
+
     /// `SO_DOMAIN`, `SO_TYPE` and `SO_PROTOCOL`.
     fn domain(&self) -> u32;
     fn kind(&self) -> u32;

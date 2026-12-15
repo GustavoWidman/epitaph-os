@@ -23,7 +23,7 @@ use crate::{
     ipc::proc as ipc,
     locks,
     mm::{self, user::layout},
-    namespace::{Clock, UtsNs},
+    namespace::{Clock, Net, UtsNs},
     netdev, percpu,
     process::{self, pid::PID_MAX},
     random::{self, NEEDED},
@@ -47,7 +47,6 @@ pub(super) static ROOT: Table = Table {
         ("loadavg", Entry::File(loadavg)),
         ("locks", Entry::File(locks::table)),
         ("meminfo", Entry::File(meminfo)),
-        ("net", Entry::Dir(&NET)),
         ("partitions", Entry::File(partitions)),
         #[cfg(feature = "profile")]
         ("profile", Entry::Control(String::new, profile::control)),
@@ -93,20 +92,20 @@ static SYS_USER: Table = Table {
     ],
 };
 
-static NET: Table = Table {
-    id: 7,
-    entries: &[
-        ("arp", Entry::File(netdev::proc::arp)),
-        ("dev", Entry::File(netdev::proc::dev)),
-        ("if_inet6", Entry::File(netdev::proc::if_inet6)),
-        ("ipv6_route", Entry::File(netdev::proc::ipv6_route)),
-        ("route", Entry::File(netdev::proc::route)),
-        ("tcp", Entry::File(inet::proc::tcp4)),
-        ("tcp6", Entry::File(inet::proc::tcp6)),
-        ("udp", Entry::File(inet::proc::udp4)),
-        ("udp6", Entry::File(inet::proc::udp6)),
-    ],
-};
+type NetFile = (&'static str, fn(&Net) -> String);
+
+/// The files of `/proc/<pid>/net`.
+pub(super) static NET: [NetFile; 9] = [
+    ("arp", netdev::proc::arp),
+    ("dev", netdev::proc::dev),
+    ("if_inet6", netdev::proc::if_inet6),
+    ("ipv6_route", netdev::proc::ipv6_route),
+    ("route", netdev::proc::route),
+    ("tcp", inet::proc::tcp4),
+    ("tcp6", inet::proc::tcp6),
+    ("udp", inet::proc::udp4),
+    ("udp6", inet::proc::udp6),
+];
 
 static SYS_NET: Table = Table {
     id: 8,
@@ -122,7 +121,7 @@ static SYS_NET_IPV4: Table = Table {
         ("ip_forward", Entry::File(netdev::proc::forwarding)),
         (
             "ip_local_port_range",
-            Entry::Control(inet::proc::port_range, inet::proc::set_port_range),
+            Entry::NetSetting(inet::proc::port_range, inet::proc::set_port_range),
         ),
     ],
 };
