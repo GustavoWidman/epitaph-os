@@ -471,3 +471,46 @@ fn a_whole_filesystem_is_shown_unless_something_covers_it_for_good() {
     assert!(shown(&first));
     assert!(!shown(&first.unshare(lesser())));
 }
+
+#[test]
+fn a_shared_mount_binds_into_itself() {
+    let world = world();
+    let seat = Seat::first(&world);
+    seat.mount("/a", 2).unwrap();
+    seat.set("/a", Propagation::Shared);
+    let (from, to) = (seat.at("/a"), seat.at("/a/sub"));
+    seat.mounts.bind(&from, &to, false).unwrap();
+    assert_eq!(seat.groups("/a/sub"), seat.groups("/a"));
+    assert_eq!(seat.at("/a/sub").parent_mount_id(), from.mount_id());
+}
+
+#[test]
+fn a_mount_goes_below_another() {
+    let world = world();
+    let seat = Seat::first(&world);
+    let beneath = |from: &str, over: &str| {
+        let (from, over) = (seat.at(from), seat.at(over));
+        seat.mounts.move_beneath(&from, &over, &seat.fs.root())
+    };
+    seat.mount("/a", 2).unwrap();
+    seat.mount("/b", 3).unwrap();
+    assert_eq!(beneath("/b", "/c"), Err(Errno::EINVAL));
+    assert_eq!(beneath("/b", "/"), Err(Errno::EINVAL));
+    assert_eq!(beneath("/a", "/a"), Err(Errno::EINVAL));
+    assert_eq!(beneath("/b", "/a"), Ok(()));
+    assert_eq!((seat.shows("/a"), seat.shows("/b")), (2, 1));
+    seat.unmount("/a").unwrap();
+    assert_eq!(seat.shows("/a"), 3);
+
+    // Others that hear of it have it below their mount too.
+    seat.set("/", Propagation::Shared);
+    let other = seat.unshare(UserNs::INITIAL);
+    seat.mount("/c", 4).unwrap();
+    assert_eq!(other.shows("/c"), 4);
+    let (root, _apart) = seat.mounts.copy_apart(&seat.at("/a"), false).unwrap();
+    let over = seat.at("/c");
+    let done = seat.mounts.move_beneath(&root, &over, &seat.fs.root());
+    assert_eq!(done, Ok(()));
+    seat.mounts.unmount(seat.at("/c"), true).unwrap();
+    assert_eq!((seat.shows("/c"), other.shows("/c")), (3, 3));
+}
