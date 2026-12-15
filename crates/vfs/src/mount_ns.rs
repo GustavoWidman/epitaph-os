@@ -32,7 +32,7 @@ pub struct MountNs {
     owner: UserNs,
     /// For a tree that only a descriptor holds, such as `open_tree` makes:
     /// nothing mounted elsewhere shows in it.
-    anonymous: bool,
+    pub(crate) anonymous: bool,
     /// The mount that has no other below it, set once.
     root: Once<Weak<Mount>>,
     /// Every mount of the tree, in the order they came.

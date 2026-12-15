@@ -225,7 +225,8 @@ pub(crate) struct Echo {
 /// The copies of the tree on `source`, whose mounts are all shared, that go
 /// on `dentry` of the mounts that hear of it when `source` goes on `dentry`
 /// of `on`, a member of `group`. A mount that does not show `dentry` gets
-/// none.
+/// none, and neither does one in no namespace, such as those on `source`,
+/// or in a tree that only a descriptor holds.
 pub(crate) fn echoes(
     source: &Arc<Mount>,
     on: &Arc<Mount>,
@@ -245,7 +246,8 @@ fn spread(
     all: &mut Vec<Echo>,
 ) {
     let mut echo = |source: &Arc<Mount>, mount: Arc<Mount>, how| {
-        if !dentry.is_within(&mount.root) {
+        let attached = mount.ns().is_some_and(|ns| !ns.anonymous);
+        if !attached || !dentry.is_within(&mount.root) {
             return None;
         }
         let copy = copy_tree(source, &source.root, how, Unbindable::Skip);
