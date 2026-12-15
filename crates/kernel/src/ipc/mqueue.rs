@@ -495,8 +495,9 @@ impl Inode for Queue {
         })
     }
 
-    fn open(&self, _cred: &Cred) -> Option<Arc<dyn FileOps>> {
-        Some(self.this.upgrade()?)
+    fn open(&self, _cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
+        let queue = self.this.upgrade().expect("somebody opens it");
+        Ok(Some(queue))
     }
 }
 

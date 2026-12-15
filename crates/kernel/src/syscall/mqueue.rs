@@ -99,7 +99,7 @@ fn wanted(flags: OpenFlags) -> Result<Access> {
 }
 
 fn open(at: Path, flags: OpenFlags, caller: &Caller) -> Result<Arc<OpenFile>> {
-    let ops = at.inode().open(caller.cred).ok_or(Errno::EINVAL)?;
+    let ops = at.inode().open(caller.cred)?.ok_or(Errno::EINVAL)?;
     OpenFile::at(at, ops, flags)
 }
 

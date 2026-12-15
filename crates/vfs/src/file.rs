@@ -52,9 +52,14 @@ pub trait FileOps: Send + Sync + Any {
         None
     }
 
-    /// Whether `lseek` works and stays at 0, as on `/dev/null`, for a file
-    /// without a size.
-    fn seeks_nowhere(&self) -> bool {
+    /// `lseek` on a file without a size, which a stream refuses.
+    fn seek(&self, _offset: i64, _whence: Whence) -> Result<u64> {
+        Err(Errno::ESPIPE)
+    }
+
+    /// Whether a read of a file without a size comes up short only when it is
+    /// interrupted, as of `/dev/zero`.
+    fn is_endless(&self) -> bool {
         false
     }
 
@@ -409,7 +414,7 @@ impl OpenFile {
     /// A description of a file the kernel made itself that reads and writes
     /// through operations of its own.
     pub fn of_kernel(path: Path, cred: &Cred, flags: OpenFlags) -> Result<Arc<OpenFile>> {
-        let ops = path.inode().open(cred).ok_or(Errno::EINVAL)?;
+        let ops = path.inode().open(cred)?.ok_or(Errno::EINVAL)?;
         let access = AccessMode::from_flags(flags)?;
         Ok(Arc::new(OpenFile::open_ops(Some(path), access, ops, flags)))
     }
@@ -754,7 +759,7 @@ impl OpenFile {
         match &self.io {
             Io::Path => false,
             Io::Inode(_) => true,
-            Io::Ops(_, ops) => ops.size().is_some() || ops.seeks_nowhere(),
+            Io::Ops(_, ops) => ops.size().is_some() || ops.is_endless(),
         }
     }
 
@@ -981,8 +986,10 @@ impl OpenFile {
     pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         let size = match &self.io {
             Io::Path => return Err(Errno::EBADF),
-            Io::Ops(_, ops) if ops.seeks_nowhere() => return Ok(0),
-            Io::Ops(_, ops) => ops.size().ok_or(Errno::ESPIPE)? as i64,
+            Io::Ops(_, ops) => match ops.size() {
+                Some(size) => size as i64,
+                None => return ops.seek(offset, whence),
+            },
             Io::Inode(_) => self.inode_of_path()?.metadata().size as i64,
         };
         let mut position = self.offset.lock();

@@ -198,7 +198,7 @@ impl Vfs {
         }
         let rights = target.confine_opening(caller.cred, access, false)?;
         let file = match meta.file_type {
-            FileType::Regular => match target.inode().open(caller.cred) {
+            FileType::Regular => match target.inode().open(caller.cred)? {
                 Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags),
                 None => OpenFile::open_inode(target, access, flags),
             },
