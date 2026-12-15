@@ -723,6 +723,8 @@ pub struct Thread {
     robust_list: AtomicU64,
     /// The `vfork` parent waits for this until the thread execs or exits.
     vfork: IrqSpinLock<Option<Arc<Completion>>>,
+    /// What `set_mempolicy` set, as `syscall::numa` packs it.
+    pub policy: AtomicU64,
     /// Made when a pidfd first names the thread.
     end: IrqSpinLock<Option<Arc<ThreadEnd>>>,
     /// The CPU time the thread was last said to have spent.
@@ -770,6 +772,7 @@ impl Thread {
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
             vfork: IrqSpinLock::new(None),
+            policy: AtomicU64::new(0),
             end: IrqSpinLock::new(None),
             shown_time: IrqSpinLock::new(Split::default()),
             comm: IrqSpinLock::new([0; COMM_LEN]),
