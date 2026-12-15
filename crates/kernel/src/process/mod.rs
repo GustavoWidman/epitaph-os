@@ -30,8 +30,9 @@ use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
-use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
-use vfs::{Cred, FdTable, FsContext};
+use abi::{Errno, KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
+use cred::{Capability, Cred};
+use vfs::{FdTable, FsContext};
 
 pub use self::clone::{clone, CloneArgs};
 pub use self::exec::execve;
@@ -715,6 +716,21 @@ impl Current {
     pub fn task(&self) -> &Arc<Task> {
         &self.task
     }
+}
+
+/// The credentials the calling thread acts with.
+pub fn cred() -> Arc<Cred> {
+    current().process().cred()
+}
+
+/// Whether the calling thread has `capability` in effect.
+pub fn capable(capability: Capability) -> bool {
+    cred().capable(capability)
+}
+
+/// `EPERM` unless the calling thread has `capability` in effect.
+pub fn require(capability: Capability) -> Result<(), Errno> {
+    cred().require(capability)
 }
 
 /// The running user task. Panics in a kernel thread.

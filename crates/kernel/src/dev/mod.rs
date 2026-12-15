@@ -58,7 +58,12 @@ pub const NODES: [Node; 6] = [
 pub struct Devices;
 
 impl SpecialFiles for Devices {
-    fn open_char_device(&self, rdev: Dev, _flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {
+    fn open_char_device(
+        &self,
+        _node: &Path,
+        rdev: Dev,
+        _flags: OpenFlags,
+    ) -> vfs::Result<Arc<dyn FileOps>> {
         Ok(match rdev {
             NULL => Arc::new(mem::Null),
             ZERO => Arc::new(mem::Zero),

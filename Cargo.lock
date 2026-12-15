@@ -315,6 +315,7 @@ version = "0.49.1"
 dependencies = [
  "abi",
  "cpio",
+ "cred",
  "epitaph-boot",
  "ext4",
  "gpt 0.49.1",
@@ -657,6 +658,7 @@ version = "0.49.1"
 dependencies = [
  "abi",
  "cpio",
+ "cred",
  "spin",
 ]
 

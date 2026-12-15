@@ -226,17 +226,15 @@ fn ignored(process: &Process, signal: Signal, blocked: u64) -> bool {
         && matches!(action(&process.signal_handlers(), signal), Action::Ignore)
 }
 
-/// Whether the caller may signal `target`: root, or the same real or
-/// effective user as the target's real user. `SIGCONT` also reaches any
+/// Whether the caller may send `signal` to `target`: to itself, to a
+/// process of its user, with `CAP_KILL` to any. `SIGCONT` also reaches any
 /// process in the caller's session.
 pub fn may_signal(target: &Process, signal: Signal) -> bool {
-    let sender = current();
-    let cred = sender.process().cred();
-    let target_cred = target.cred();
-    cred.euid == 0
-        || cred.uid == target_cred.uid
-        || cred.euid == target_cred.uid
-        || (signal == Signal::SIGCONT && sender.process().group().sid == target.group().sid)
+    let current = current();
+    let sender = current.process();
+    core::ptr::eq(&**sender, target)
+        || super::cred().may_signal(&target.cred())
+        || (signal == Signal::SIGCONT && sender.group().sid == target.group().sid)
 }
 
 /// Sends `info` to `process` as a whole: `kill`.

@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use abi::{Seals, Timespec};
 
-use crate::{Errno, Page, Result};
+use crate::{Access, Errno, Page, Result};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -199,6 +199,19 @@ pub trait Inode: Any + Send + Sync {
     fn metadata(&self) -> Metadata;
 
     fn setattr(&self, attr: &SetAttr) -> Result<()>;
+
+    /// Whether the file may be used in the ways `access` says though its
+    /// permission bits say no, because of what it is to the calling thread,
+    /// as a process's own entries in `/proc` are.
+    fn grants(&self, _access: Access) -> bool {
+        false
+    }
+
+    /// Whether running the file may give privileges: it is set-user-ID or
+    /// set-group-ID, or has file capabilities. Asked at every write.
+    fn privileged(&self) -> bool {
+        self.metadata().perm & (S_ISUID | S_ISGID) != 0
+    }
 
     /// Reads a regular file. Holes and the range past the end read as
     /// zeros and nothing, respectively.

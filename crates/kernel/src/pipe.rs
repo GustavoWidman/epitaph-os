@@ -11,7 +11,7 @@ use vfs::{AnonymousInode, Dev, FileOps, OpenFile, PollEvents, PollHead};
 use crate::{
     poll::{self, Head},
     process::{
-        current,
+        self, current,
         signal::{self, Restart, SI_USER},
     },
     sync::IrqSpinLock,
@@ -23,7 +23,7 @@ pub const CAPACITY: usize = 16 * 4096;
 /// default `/proc/sys/fs/pipe-max-size`.
 pub const MAX_SIZE: usize = 1 << 20;
 /// The most it gives root, which bounds the kernel memory one pipe holds.
-const ROOT_MAX_SIZE: usize = 1 << 26;
+const LARGEST_SIZE: usize = 1 << 26;
 /// The longest write that never interleaves with another.
 pub const PIPE_BUF: usize = 4096;
 
@@ -261,7 +261,7 @@ impl FileOps for End {
 fn raise_sigpipe() {
     let current = current();
     let process = current.process();
-    let info = signal::info_from(Signal::SIGPIPE, SI_USER, process.pid(), process.cred().uid);
+    let info = signal::info_from(Signal::SIGPIPE, SI_USER, process.pid(), process::cred().uid);
     let _ = signal::send_thread(current.task(), info);
 }
 
@@ -280,12 +280,16 @@ pub fn size(file: &OpenFile) -> Result<usize, Errno> {
 /// `F_SETPIPE_SZ`: gives the pipe behind `file` room for at least `size`
 /// bytes, rounded up to a power-of-two number of pages, and returns the
 /// new capacity. `EBUSY` if the pipe holds more than that.
-pub fn set_size(file: &OpenFile, size: u64, root: bool) -> Result<usize, Errno> {
+pub fn set_size(file: &OpenFile, size: u64, privileged: bool) -> Result<usize, Errno> {
     let end = end(file).ok_or(Errno::EBADF)?;
-    let limit = if root { ROOT_MAX_SIZE } else { MAX_SIZE };
+    let limit = if privileged { LARGEST_SIZE } else { MAX_SIZE };
     let size = usize::try_from(size).map_err(|_| Errno::EINVAL)?;
-    if size > ROOT_MAX_SIZE {
-        return Err(if root { Errno::EINVAL } else { Errno::EPERM });
+    if size > LARGEST_SIZE {
+        return Err(if privileged {
+            Errno::EINVAL
+        } else {
+            Errno::EPERM
+        });
     }
     let size = size.div_ceil(4096).max(1).next_power_of_two() * 4096;
     if size > limit {

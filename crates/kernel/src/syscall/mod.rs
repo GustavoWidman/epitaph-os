@@ -249,7 +249,7 @@ fn unimplemented(sysno: Sysno) -> Result {
 fn with_caller<R>(f: impl FnOnce(&Caller) -> R) -> R {
     let current = current();
     let thread = current.thread();
-    let (fs, files, cred) = (thread.fs(), thread.files(), thread.process().cred());
+    let (fs, files, cred) = (thread.fs(), thread.files(), crate::process::cred());
     f(&Caller {
         fs: &fs,
         files: &files,

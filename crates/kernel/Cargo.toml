@@ -18,6 +18,7 @@ probe = []
 [dependencies]
 abi.workspace = true
 cpio.workspace = true
+cred.workspace = true
 epitaph-boot.workspace = true
 spin = { version = "0.9", default-features = false, features = ["once"] }
 ext4 = { path = "../ext4" }

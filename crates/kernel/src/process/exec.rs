@@ -1,8 +1,8 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use abi::{Errno, OpenFlags, AT_FDCWD};
-use vfs::{Access, Caller, FileType, OpenFile};
+use abi::{AtFlags, Errno, AT_FDCWD};
+use vfs::{Caller, OpenFile};
 
 use super::{current, signal, Mm, Process};
 use crate::{
@@ -139,12 +139,7 @@ fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) {
 
 /// Opens a regular file the caller may execute.
 fn open_executable(caller: &Caller, path: &[u8]) -> Result<VfsFile, Errno> {
-    let file = fs::vfs().open(caller, AT_FDCWD, path, OpenFlags::O_RDONLY, 0)?;
-    let location = file.path().ok_or(Errno::EACCES)?;
-    if location.file_type() != FileType::Regular {
-        return Err(Errno::EACCES);
-    }
-    location.access(caller.cred, Access::EXEC)?;
+    let file = fs::vfs().open_program(caller, AT_FDCWD, path, AtFlags::empty())?;
     Ok(VfsFile(file))
 }
 

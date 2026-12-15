@@ -6,10 +6,15 @@ use abi::{
     AtFlags, Errno, FcntlCmd, Ioctl, Iovec, MemfdFlags, OpenFlags, Personality, Pod, Seals, Stat,
     AT_FDCWD,
 };
+use cred::Capability;
 use vfs::{Access, OpenFile, Whence};
 
 use super::{read_path, with_caller, Result};
-use crate::{fs::vfs, process::current, uaccess};
+use crate::{
+    fs::vfs,
+    process::{self, current},
+    uaccess,
+};
 
 /// The most one `read` or `write` moves through a kernel buffer at a time.
 const IO_CHUNK: usize = 1 << 20;
@@ -396,8 +401,8 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
         }
         FcntlCmd::F_SETPIPE_SZ => {
             let file = files.get(fd)?;
-            let root = current().process().cred().euid == 0;
-            crate::pipe::set_size(&file, arg, root).map(|size| size as u64)
+            let privileged = process::capable(Capability::SysResource);
+            crate::pipe::set_size(&file, arg, privileged).map(|size| size as u64)
         }
         FcntlCmd::F_SETFL => {
             files
@@ -454,7 +459,7 @@ pub fn memfd_create(name: u64, flags: u32) -> Result {
         let sealable = flags.contains(MemfdFlags::MFD_ALLOW_SEALING);
         (0o777, sealable, Seals::empty())
     };
-    let cred = current().process().cred();
+    let cred = process::cred();
     let path = crate::fs::memfd(&name, perm, &cred, sealable, seals);
     let file = OpenFile::regular(path, OpenFlags::O_RDWR | OpenFlags::O_LARGEFILE)?;
     let cloexec = flags.contains(MemfdFlags::MFD_CLOEXEC);

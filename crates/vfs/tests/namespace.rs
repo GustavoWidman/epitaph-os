@@ -344,7 +344,7 @@ fn chown_and_chmod_follow_ownership_rules() {
         .chmod(&world.cred, 0o777)
         .unwrap();
     let alice = Cred {
-        groups: vec![60],
+        groups: [60].into(),
         ..user(1000)
     };
     let as_alice = world.as_user(&alice);

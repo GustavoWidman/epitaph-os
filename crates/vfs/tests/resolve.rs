@@ -365,7 +365,7 @@ fn search_permission_gates_traversal_and_root_bypasses_it() {
     file.chown(&world.cred, None, Some(50)).unwrap();
     file.chmod(&world.cred, 0o640).unwrap();
     let member = Cred {
-        groups: vec![50],
+        groups: [50].into(),
         ..user(1000)
     };
     assert!(world
@@ -382,9 +382,8 @@ fn search_permission_gates_traversal_and_root_bypasses_it() {
     assert!(file.access(&Cred::root(), Access::EXEC).is_ok());
     // access() checks the real ids.
     let setuid = Cred {
-        fsuid: 0,
-        euid: 0,
-        ..user(1000)
+        uid: 1000,
+        ..Cred::root()
     };
     assert!(file.access(&setuid, Access::READ).is_ok());
     assert_eq!(

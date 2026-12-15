@@ -30,12 +30,13 @@ use alloc::{
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{Errno, Ioctl, Signal, Ucred};
+use cred::Capability;
 use vfs::{AnonymousInode, Dev, FileOps, OpenFile, Path, PollEvents, PollHead};
 
 use crate::{
     poll::Head,
     process::{
-        current,
+        self, current,
         signal::{self, Restart, SI_USER},
     },
     sync::IrqSpinLock,
@@ -65,19 +66,20 @@ pub struct InFlight {
 
 impl InFlight {
     /// Counts `count` more files in flight for the calling user. A user
-    /// other than root that already has more in flight than its descriptor
-    /// limit gets `ETOOMANYREFS`, as on Linux.
+    /// that already has more in flight than its descriptor limit gets
+    /// `ETOOMANYREFS` unless it has `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`.
     fn charge(count: usize) -> Result<InFlight, Errno> {
         if count == 0 {
             return Ok(InFlight::default());
         }
         let current = current();
-        let cred = current.process().cred();
+        let cred = process::cred();
+        let unlimited = cred.capable(Capability::SysResource) || cred.capable(Capability::SysAdmin);
         let limit = current.thread().files().limit() as usize;
         let uid = cred.uid;
         let mut in_flight = IN_FLIGHT.lock();
         let held = in_flight.entry(uid).or_insert(0);
-        if *held > limit && cred.euid != 0 {
+        if *held > limit && !unlimited {
             return Err(Errno::ETOOMANYREFS);
         }
         *held += count;
@@ -267,22 +269,18 @@ pub struct Flags {
 
 /// The credentials of the calling process, as a socket records them.
 pub fn caller_cred() -> Ucred {
-    let current = current();
-    let process = current.process();
-    let cred = process.cred();
+    let cred = process::cred();
     Ucred {
-        pid: process.pid(),
+        pid: current().process().pid(),
         uid: cred.euid,
         gid: cred.egid,
     }
 }
 
 fn caller_scm_cred() -> Ucred {
-    let current = current();
-    let process = current.process();
-    let cred = process.cred();
+    let cred = process::cred();
     Ucred {
-        pid: process.pid(),
+        pid: current().process().pid(),
         uid: cred.uid,
         gid: cred.gid,
     }
@@ -1056,7 +1054,7 @@ fn autobind_name() -> Vec<u8> {
 pub(crate) fn raise_sigpipe() {
     let current = current();
     let process = current.process();
-    let info = signal::info_from(Signal::SIGPIPE, SI_USER, process.pid(), process.cred().uid);
+    let info = signal::info_from(Signal::SIGPIPE, SI_USER, process.pid(), process::cred().uid);
     let _ = signal::send_thread(current.task(), info);
 }
 
