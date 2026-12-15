@@ -225,12 +225,39 @@ pub fn reschedule_if_needed() {
 /// alone, so a wakeup can arrive after the task stopped waiting; every
 /// waiter re-checks what it waits for.
 pub fn wake(task: &Arc<Task>) {
+    rouse(task);
+}
+
+/// Wakes `task`, or if it runs on another CPU interrupts it, so that it
+/// soon passes the way back to user mode. Nothing else may come up on that
+/// CPU for as long as the task has it to itself.
+pub fn interrupt(task: &Arc<Task>) {
+    if rouse(task) {
+        return;
+    }
+    let cpu = percpu::get(task.cpu()).expect("task belongs to a CPU that is not up");
+    if ptr::eq(cpu, percpu::this()) {
+        return;
+    }
+    // A task that is switched to after this lock is let go sees what the
+    // caller changed.
+    let running = {
+        let _sched = cpu.sched.lock();
+        ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task))
+    };
+    if running {
+        smp::kick(cpu);
+    }
+}
+
+/// Does what [`wake`] says; reports whether the task was blocked.
+fn rouse(task: &Arc<Task>) -> bool {
     let _waking = task.wake_lock.lock();
     // Orders the waker's change to what the task waits for before this
     // read of its state; `prepare_to_block` has the matching barrier.
     fence(Ordering::SeqCst);
     if task.state() != State::Blocked {
-        return;
+        return false;
     }
     let home = task.cpu();
     {
@@ -239,11 +266,12 @@ pub fn wake(task: &Arc<Task>) {
         if ptr::eq(cpu.current.load(Ordering::Relaxed), Arc::as_ptr(task)) {
             // It has not switched away yet, and will not now.
             task.set_state(State::Running);
-            return;
+            return true;
         }
     }
     let target = percpu::get(choose_cpu(task, home)).expect("chose a CPU that is not up");
     enqueue(target, task.clone());
+    true
 }
 
 /// Where a woken task runs: the CPU it ran on last if that one is idle or

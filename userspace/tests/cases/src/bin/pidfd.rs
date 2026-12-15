@@ -27,6 +27,7 @@ fn main() {
     reuse();
     waiting();
     signals();
+    busy();
     descriptors();
     cloning();
     peers();
@@ -249,6 +250,21 @@ fn waiting() {
     for fd in [nonblocking, pidfd, own] {
         close(fd);
     }
+}
+
+/// A process that never enters the kernel hears a signal too, though it has
+/// its CPU to itself and nothing else comes up there.
+fn busy() {
+    let [counter] = shared::<1>();
+    let child = spawn(|| count(counter));
+    until_counted("a busy process", counter);
+    // Long enough for whatever else ran there to be done.
+    std::thread::sleep(Duration::from_millis(50));
+    let pidfd = open(child);
+    must(pidfd_kill(pidfd, sys::SIGKILL), "pidfd_send_signal");
+    expect(poll(pidfd, ENDED, PATIENCE), ENDED, "a killed busy process");
+    sys::wait(child);
+    close(pidfd);
 }
 
 fn signals() {
