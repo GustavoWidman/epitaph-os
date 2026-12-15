@@ -10,7 +10,7 @@ use core::{
 };
 
 use abi::Timespec;
-use cred::NsKind;
+use cred::{NsKind, OVERFLOW_ID};
 use vfs::inotify::LIMITS;
 
 use super::{Entry, Table};
@@ -229,6 +229,8 @@ static SYS_KERNEL: Table = Table {
         ("ngroups_max", Entry::File(|| line(65536))),
         ("osrelease", Entry::File(|| text(RELEASE))),
         ("ostype", Entry::File(|| text("Linux"))),
+        ("overflowgid", Entry::File(|| line(OVERFLOW_ID.into()))),
+        ("overflowuid", Entry::File(|| line(OVERFLOW_ID.into()))),
         ("pid_max", Entry::File(|| line(PID_MAX as u64))),
         ("pty", Entry::Dir(&SYS_KERNEL_PTY)),
         ("random", Entry::Dir(&SYS_KERNEL_RANDOM)),

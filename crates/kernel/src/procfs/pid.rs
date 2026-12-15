@@ -354,7 +354,12 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
 pub(super) fn writable(file: File) -> bool {
     matches!(
         file,
-        File::OomScoreAdj | File::UidMap | File::GidMap | File::Setgroups | File::TimensOffsets
+        File::Comm
+            | File::OomScoreAdj
+            | File::UidMap
+            | File::GidMap
+            | File::Setgroups
+            | File::TimensOffsets
     )
 }
 
@@ -403,6 +408,14 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
                 _ => Err(Errno::EINVAL),
             }
         }
+        // Only a process itself says what its first thread is called.
+        File::Comm => with_thread(pid, |process, thread| {
+            if !core::ptr::eq(process, &**current().process()) {
+                return Err(Errno::EINVAL);
+            }
+            thread.set_comm(data);
+            Ok(())
+        }),
         File::OomScoreAdj => {
             let value = number::int(number::trimmed(data)?)?;
             process(pid)?

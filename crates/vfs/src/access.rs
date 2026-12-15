@@ -117,6 +117,9 @@ impl Path {
         if stored && access.contains(Access::WRITE) && self.read_only() {
             return Err(Errno::EROFS);
         }
+        if access.contains(Access::WRITE) && self.inode().withholds(access) {
+            return Err(Errno::EACCES);
+        }
         match meta.permits(cred, access) {
             Err(Errno::EACCES) if self.inode().grants(access) => Ok(()),
             checked => checked,

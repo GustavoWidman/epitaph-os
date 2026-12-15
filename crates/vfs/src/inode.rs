@@ -242,6 +242,13 @@ pub trait Inode: Any + Send + Sync {
         false
     }
 
+    /// Whether the calling thread may not use the file in the ways `access`
+    /// says, which is not only to read or search it, though a capability
+    /// would let it: the bits of a setting in `/proc/sys` hold for root.
+    fn withholds(&self, _access: Access) -> bool {
+        false
+    }
+
     /// Asked of the calling thread when it opens the file to use it in the
     /// ways `access` says, after the permission checks, for a file that
     /// keeps more to itself than its permission bits say.

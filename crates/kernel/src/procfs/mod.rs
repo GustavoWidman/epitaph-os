@@ -336,23 +336,24 @@ impl Inode for ProcInode {
         }
     }
 
-    /// What a process keeps from others is not opened for them at all, and
-    /// what holds for the whole system is the host's root's to change,
-    /// whatever capabilities another user has.
+    /// What holds for the whole system is the host's root's to change,
+    /// whatever capabilities another user has. Nobody makes a setting, but
+    /// who tries, and so asks to search the directory too, is to hear that
+    /// there is none of that name.
+    fn withholds(&self, access: Access) -> bool {
+        match self.node {
+            Node::Dir(Dir::Table(_)) => !access.contains(Access::EXEC),
+            Node::File(File::System { .. }) => process::cred().euid != 0,
+            Node::File(File::Limit { .. } | File::NetSetting { .. }) => !self.grants(access),
+            _ => false,
+        }
+    }
+
+    /// What a process keeps from others is not opened for them at all.
     fn check_open(&self, access: Access) -> Result<()> {
         match self.live()? {
             Node::File(File::Pid(pid, file)) => pid::check_open(pid, file, access),
             Node::File(File::FdInfo(pid, _)) => pid::check_fdinfo(pid),
-            Node::File(File::System { .. })
-                if access.contains(Access::WRITE) && process::cred().euid != 0 =>
-            {
-                Err(Errno::EACCES)
-            }
-            Node::File(File::Limit { .. } | File::NetSetting { .. })
-                if access.contains(Access::WRITE) && !self.grants(access) =>
-            {
-                Err(Errno::EACCES)
-            }
             _ => Ok(()),
         }
     }
