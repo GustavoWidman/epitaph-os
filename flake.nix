@@ -66,9 +66,12 @@
         # builds that image.
         nixPrograms = system:
           storePaths (p: [ p.bash p.coreutils p.python3 p.openssh p.curl p.cacert ]) system;
-        # What the store image's disk holds, likewise: nix, and what its
-        # tests build with.
-        storePrograms = storePaths (p: [ p.nix p.bash p.coreutils ]);
+        # What the store image's disk holds, likewise: nix, what its tests
+        # build with, and programs that isolate others with namespaces.
+        storePrograms = storePaths (p: [
+          p.nix p.bash p.coreutils
+          p.util-linux p.bubblewrap p.runc p.iproute2
+        ]);
         # What the apps image's disk holds, likewise.
         appPrograms = storePaths (p: with p; [
           bash
