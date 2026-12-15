@@ -639,7 +639,16 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::ENOTDIR)
     }
 
+    /// Makes a regular file in the filesystem of this directory that no
+    /// directory names, for `O_TMPFILE`. It goes away with its last user
+    /// unless [`Inode::link`] gives it a name, which only a `linkable` one
+    /// takes.
+    fn unnamed(&self, _node: NewNode<'_>, _linkable: bool) -> Result<Arc<dyn Inode>> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
     /// Adds `name` as another link to `inode`, which is not a directory.
+    /// `ENOENT` for one that has no name any more, or may not have one.
     fn link(&self, _name: &[u8], _inode: &Arc<dyn Inode>) -> Result<()> {
         Err(Errno::ENOTDIR)
     }

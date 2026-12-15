@@ -42,7 +42,7 @@ struct World {
     vfs: Vfs,
     fs: Arc<FsContext>,
     files: Arc<FdTable>,
-    cred: Cred,
+    cred: Arc<Cred>,
 }
 
 impl World {
@@ -54,7 +54,7 @@ impl World {
             fs: Arc::new(FsContext::new(vfs.root())),
             vfs,
             files: Arc::new(FdTable::new(0)),
-            cred: Cred::root(),
+            cred: Arc::new(Cred::root()),
         }))
     }
 

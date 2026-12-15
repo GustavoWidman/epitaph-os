@@ -363,6 +363,8 @@ pub struct OpenFile {
     rights: Fs,
     /// Whether it counts as one that writes the file.
     writes: bool,
+    /// Who opened it, when it was opened by a name.
+    pub(crate) opener: Option<Arc<Cred>>,
 }
 
 /// Where a write with `flags` goes: to the end with `O_APPEND`, otherwise to
@@ -491,6 +493,7 @@ impl OpenFile {
             unlock: Once::new(),
             rights: !Fs(0),
             writes: false,
+            opener: None,
         }
     }
 

@@ -44,7 +44,11 @@ impl Host for Zero {
 fn create(first: &[u8]) -> Result<Arc<OpenFile>, &'static str> {
     let root = Tmpfs::new(Dev::new(0, 99), Arc::new(Zero), 0o755);
     let vfs = Vfs::new(root.clone() as Arc<dyn FileSystem>, Arc::new(dev::Devices));
-    let (fs, files, cred) = (FsContext::new(vfs.root()), FdTable::new(0), Cred::root());
+    let (fs, files, cred) = (
+        FsContext::new(vfs.root()),
+        FdTable::new(0),
+        Arc::new(Cred::root()),
+    );
     let caller = Caller {
         fs: &fs,
         files: &files,

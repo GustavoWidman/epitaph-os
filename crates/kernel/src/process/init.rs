@@ -37,7 +37,7 @@ pub fn start_init() {
     debug_assert_eq!(number.get(), 1);
     let files = Arc::new(FdTable::new(vfs::DEFAULT_NOFILE));
     let fs_context = Arc::new(FsContext::new(vfs.root()));
-    let cred = Cred::root();
+    let cred = Arc::new(Cred::root());
     let caller = Caller {
         fs: &fs_context,
         files: &files,

@@ -109,10 +109,10 @@ pub fn mq_unlink(name: u64) -> Result {
         // name.
         let cred = Cred {
             domain: None,
-            ..caller.cred.clone()
+            ..Cred::clone(caller.cred)
         };
         let caller = Caller {
-            cred: &cred,
+            cred: &Arc::new(cred),
             ..*caller
         };
         vfs().unlinkat(&caller, AT_FDCWD, &name, AtFlags::empty())

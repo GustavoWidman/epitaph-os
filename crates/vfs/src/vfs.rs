@@ -1,5 +1,6 @@
 //! The mount table and the system calls that work on names.
 
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -31,7 +32,7 @@ pub const RENAME_WHITEOUT: u32 = 4;
 pub struct Caller<'a> {
     pub fs: &'a FsContext,
     pub files: &'a FdTable,
-    pub cred: &'a Cred,
+    pub cred: &'a Arc<Cred>,
 }
 
 /// The name of the entry of `dir` that is inode `ino`.
@@ -177,9 +178,6 @@ impl Vfs {
         } else {
             flags
         };
-        if flags.contains(OpenFlags::__O_TMPFILE) {
-            return Err(Errno::EOPNOTSUPP);
-        }
         if flags.contains(OpenFlags::O_CREAT | OpenFlags::O_DIRECTORY) {
             return Err(Errno::EINVAL);
         }
@@ -189,6 +187,9 @@ impl Vfs {
             _ => self.start(caller, dirfd, path, false)?,
         };
         let mut walk = self.walk(caller).within(&start, rules);
+        if flags.contains(OpenFlags::__O_TMPFILE) {
+            return self.open_unnamed(caller, walk, start, path, flags, mode);
+        }
         let (target, created) = if flags.contains(OpenFlags::O_CREAT) {
             self.open_create(caller, walk, start, path, flags, mode)?
         } else {
@@ -220,7 +221,7 @@ impl Vfs {
             return Err(Errno::ENOTDIR);
         }
         if flags.contains(OpenFlags::O_PATH) {
-            return Ok(Arc::new(OpenFile::open_path(target, flags)));
+            return Ok(opened(OpenFile::open_path(target, flags), caller));
         }
         if meta.file_type == FileType::Symlink {
             return Err(Errno::ELOOP);
@@ -279,7 +280,40 @@ impl Vfs {
             }
             file.empty(caller.cred)?;
         }
-        Ok(Arc::new(file))
+        Ok(opened(file, caller))
+    }
+
+    /// The `O_TMPFILE` part of `open`: a file in the filesystem of the
+    /// directory `path` names, that is in no directory.
+    fn open_unnamed(
+        &self,
+        caller: &Caller,
+        mut walk: Walk,
+        start: Path,
+        path: &[u8],
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<Arc<OpenFile>> {
+        let access = AccessMode::from_flags(flags)?;
+        if !flags.contains(OpenFlags::O_DIRECTORY) || !access.writable() {
+            return Err(Errno::EINVAL);
+        }
+        let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
+        let dir = walk.resolve(start, path, follow)?;
+        if !dir.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
+        let perm = mode & 0o7777 & !caller.fs.umask();
+        let node = new_node(caller, &dir, NodeKind::Regular, perm)?;
+        let linkable = !flags.contains(OpenFlags::O_EXCL);
+        let inode = dir.inode().unnamed(node, linkable)?;
+        let name = format!("#{}", inode.metadata().ino);
+        let file = dir.unnamed(name.as_bytes(), inode);
+        let rights = file.confine_opening(caller.cred, access, false)?;
+        let file = OpenFile::open_inode(file, access, flags)?.with_rights(rights);
+        file.opened();
+        Ok(opened(file, caller))
     }
 
     /// Opens the character device at `target`, which the kernel found for
@@ -457,9 +491,8 @@ impl Vfs {
         dir: &Path,
         name: &[u8],
         kind: NodeKind,
-        mut perm: u32,
+        perm: u32,
     ) -> Result<Path> {
-        let dir_meta = dir.metadata();
         dir.confine(caller.cred, making(kind.file_type()))?;
         dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
         match kind {
@@ -470,39 +503,12 @@ impl Vfs {
             }
             _ => {}
         }
-        if dir.is_unlinked() || dir_meta.nlink == 0 {
-            return Err(Errno::ENOENT);
-        }
-        let gid = if dir_meta.perm & S_ISGID != 0 {
-            if kind == NodeKind::Directory {
-                perm |= S_ISGID;
-            }
-            dir_meta.gid
-        } else {
-            caller.cred.fsgid
-        };
-        // In a set-group-ID directory a caller outside its group would make a
-        // program that runs as it.
-        if kind != NodeKind::Directory
-            && perm & (S_ISGID | 0o010) == S_ISGID | 0o010
-            && !caller.cred.in_group(gid)
-            && !dir_meta.yields_to(caller.cred, Capability::Fsetid)
-        {
-            perm &= !S_ISGID;
-        }
-        dir.holds(caller.cred.fsuid, gid)?;
+        takes_names(dir)?;
+        let node = new_node(caller, dir, kind, perm)?;
         let dentry = {
             // Nobody moves the file before it has its dentry.
             let _entries = dir.dentry.keep_entries();
-            let inode = dir.inode().create(
-                name,
-                NewNode {
-                    kind,
-                    perm,
-                    uid: caller.cred.fsuid,
-                    gid,
-                },
-            )?;
+            let inode = dir.inode().create(name, node)?;
             dir.dentry.instantiate(name, inode)
         };
         let is_dir = match kind {
@@ -607,12 +613,17 @@ impl Vfs {
         } else {
             AtFlags::AT_SYMLINK_NOFOLLOW
         };
-        // A descriptor may name a file its holder could not reach.
+        // A descriptor may name a file its holder could not reach, unless the
+        // holder opened it.
         if old_path.is_empty()
             && flags.contains(AtFlags::AT_EMPTY_PATH)
             && !caller.cred.capable(Capability::DacReadSearch)
         {
-            return Err(Errno::ENOENT);
+            let file = caller.files.get(old_dirfd).ok();
+            let opener = file.as_ref().and_then(|file| file.opener.as_ref());
+            if !opener.is_some_and(|opener| Arc::ptr_eq(opener, caller.cred)) {
+                return Err(Errno::ENOENT);
+            }
         }
         let old = self.lookup(
             caller,
@@ -644,6 +655,7 @@ impl Vfs {
         if old.is_dir() {
             return Err(Errno::EPERM);
         }
+        takes_names(&dir)?;
         dir.inode().link(&name, old.inode())?;
         dir.dentry.instantiate(&name, old.inode().clone());
         inotify::inode(&**old.inode(), WatchMask::IN_ATTRIB);
@@ -808,7 +820,10 @@ impl Vfs {
                     });
                 }
             }
-            None => new.dir.access(caller.cred, Access::WRITE | Access::EXEC)?,
+            None => {
+                new.dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
+                takes_names(&new.dir)?;
+            }
         }
         let moves_dir_across = !Arc::ptr_eq(&old.dir.dentry, &new.dir.dentry);
         if moves_dir_across {
@@ -852,6 +867,57 @@ impl Vfs {
         }
         Ok(())
     }
+}
+
+/// The description `file` that `caller` opened by a name.
+fn opened(mut file: OpenFile, caller: &Caller) -> Arc<OpenFile> {
+    file.opener = Some(caller.cred.clone());
+    Arc::new(file)
+}
+
+/// `ENOENT` for a directory that was removed, which takes no entries any
+/// more.
+fn takes_names(dir: &Path) -> Result<()> {
+    match dir.is_unlinked() || dir.metadata().nlink == 0 {
+        true => Err(Errno::ENOENT),
+        false => Ok(()),
+    }
+}
+
+/// What `caller` makes in `dir`: its own, with the group inherited from a
+/// set-group-ID directory.
+fn new_node<'a>(
+    caller: &Caller,
+    dir: &Path,
+    kind: NodeKind<'a>,
+    mut perm: u32,
+) -> Result<NewNode<'a>> {
+    let dir_meta = dir.metadata();
+    let gid = if dir_meta.perm & S_ISGID != 0 {
+        if kind == NodeKind::Directory {
+            perm |= S_ISGID;
+        }
+        dir_meta.gid
+    } else {
+        caller.cred.fsgid
+    };
+    // In a set-group-ID directory a caller outside its group would make a
+    // program that runs as it.
+    if kind != NodeKind::Directory
+        && perm & (S_ISGID | 0o010) == S_ISGID | 0o010
+        && !caller.cred.in_group(gid)
+        && !dir_meta.yields_to(caller.cred, Capability::Fsetid)
+    {
+        perm &= !S_ISGID;
+    }
+    let uid = caller.cred.fsuid;
+    dir.holds(uid, gid)?;
+    Ok(NewNode {
+        kind,
+        perm,
+        uid,
+        gid,
+    })
 }
 
 /// Tells the [`inotify`] watches that `moved` went from one entry of a

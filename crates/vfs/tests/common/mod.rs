@@ -125,7 +125,7 @@ pub struct World {
     pub mounts: Arc<MountNs>,
     pub fs: FsContext,
     pub files: FdTable,
-    pub cred: Cred,
+    pub cred: Arc<Cred>,
 }
 
 pub fn flags(bits: &[OpenFlags]) -> OpenFlags {
@@ -153,7 +153,7 @@ impl World {
             mounts,
             fs,
             files: FdTable::new(vfs::DEFAULT_NOFILE),
-            cred: Cred::root(),
+            cred: Arc::new(Cred::root()),
         }
     }
 
@@ -169,11 +169,12 @@ impl World {
         }
     }
 
-    pub fn as_user<'a>(&'a self, cred: &'a Cred) -> Caller<'a> {
+    pub fn as_user<'a>(&'a self, cred: &Cred) -> Caller<'a> {
         Caller {
             fs: &self.fs,
             files: &self.files,
-            cred,
+            // A test makes few.
+            cred: Box::leak(Box::new(Arc::new(cred.clone()))),
         }
     }
 

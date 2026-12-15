@@ -137,7 +137,7 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
         )?;
     }
     link_partitions(&root)?;
-    let cred = Cred::root();
+    let cred = Arc::new(Cred::root());
     let files = FdTable::new(0);
     let fs = FsContext::new(vfs.root());
     let caller = Caller {

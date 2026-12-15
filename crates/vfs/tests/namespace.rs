@@ -373,3 +373,87 @@ fn o_excl_creates_only_once() {
     assert!(world.open("/once", flags, 0o644).is_ok());
     assert_eq!(world.open("/once", flags, 0o644).err(), Some(Errno::EEXIST));
 }
+
+#[test]
+fn a_file_without_a_name_takes_one_later() {
+    let world = World::new();
+    world.mkdir("/d").unwrap();
+    let unnamed = OpenFlags::O_TMPFILE | RDWR;
+    let fd = world.open("/d", unnamed, 0o666).unwrap();
+    let file = world.file(fd);
+    file.write(b"made whole").unwrap();
+    let stat = file.stat();
+    assert_eq!((stat.nlink, stat.mode), (0, 0o100644));
+    assert_eq!(world.list("/d"), [".", ".."]);
+    let name = file.path().unwrap().name_from(&world.vfs.root());
+    assert_eq!(name, format!("/d/#{}", stat.ino).into_bytes());
+
+    let link = |caller: &vfs::Caller, fd: i32, name: &str| {
+        let (name, flags) = (name.as_bytes(), AtFlags::AT_EMPTY_PATH);
+        world.vfs.linkat(caller, fd, b"", AT_FDCWD, name, flags)
+    };
+    let root = world.caller();
+    link(&root, fd, "/d/named").unwrap();
+    assert_eq!(world.read_file("/d/named").unwrap(), b"made whole");
+    assert_eq!(world.stat("/d/named").unwrap().nlink, 1);
+    // Its last name gone, it takes no other.
+    world.unlink("/d/named").unwrap();
+    assert_eq!(link(&root, fd, "/d/again"), Err(Errno::ENOENT));
+
+    let private = world
+        .open("/d", unnamed | OpenFlags::O_EXCL, 0o600)
+        .unwrap();
+    assert_eq!(link(&root, private, "/d/private"), Err(Errno::ENOENT));
+
+    // Another's descriptor is no way to a file, one's own is.
+    world
+        .lookup("/d")
+        .unwrap()
+        .chmod(&world.cred, 0o777)
+        .unwrap();
+    let alice = user(1000);
+    let alice = world.as_user(&alice);
+    let others = world.open("/d", unnamed, 0o666).unwrap();
+    assert_eq!(link(&alice, others, "/d/others"), Err(Errno::ENOENT));
+    let own = world.vfs.openat(&alice, AT_FDCWD, b"/d", unnamed, 0o600);
+    link(&alice, own.unwrap(), "/d/own").unwrap();
+    assert_eq!(world.stat("/d/own").unwrap().uid, 1000);
+}
+
+#[test]
+fn a_file_without_a_name_needs_a_directory_to_write_to() {
+    let world = World::new();
+    world.mkdir("/d").unwrap();
+    world.write_file("/f", b"");
+    let unnamed = OpenFlags::O_TMPFILE;
+    let open = |path: &str, flags: OpenFlags| world.open(path, flags, 0o600).err();
+    assert_eq!(open("/d", unnamed | RDONLY), Some(Errno::EINVAL));
+    assert_eq!(open("/d", unnamed | CREAT | RDWR), Some(Errno::EINVAL));
+    assert_eq!(
+        open("/d", OpenFlags::__O_TMPFILE | RDWR),
+        Some(Errno::EINVAL)
+    );
+    assert_eq!(open("/f", unnamed | RDWR), Some(Errno::ENOTDIR));
+    assert_eq!(open("/none", unnamed | RDWR), Some(Errno::ENOENT));
+    let alice = user(1000);
+    let alice = world.as_user(&alice);
+    let refused = world
+        .vfs
+        .openat(&alice, AT_FDCWD, b"/d", unnamed | RDWR, 0o600);
+    assert_eq!(refused, Err(Errno::EACCES));
+}
+
+#[test]
+fn a_removed_directory_takes_no_names() {
+    let world = World::new();
+    world.mkdir("/d").unwrap();
+    world.write_file("/f", b"");
+    let fd = world.open("/d", RDONLY, 0).unwrap();
+    world.rmdir("/d").unwrap();
+    let (root, flags) = (world.caller(), AtFlags::empty());
+    let linked = world.vfs.linkat(&root, AT_FDCWD, b"/f", fd, b"g", flags);
+    assert_eq!(linked, Err(Errno::ENOENT));
+    let moved = world.vfs.renameat2(&root, AT_FDCWD, b"/f", fd, b"g", 0);
+    assert_eq!(moved, Err(Errno::ENOENT));
+    assert_eq!(world.read_file("/f").unwrap(), b"");
+}

@@ -302,6 +302,9 @@ struct Node {
 struct State {
     perm: u32,
     nlink: u32,
+    /// A name may be given to it though it has none, as to a new file of
+    /// `O_TMPFILE`.
+    linkable: bool,
     uid: u32,
     gid: u32,
     atime: Timespec,
@@ -487,6 +490,7 @@ impl Node {
             state: Mutex::new(State {
                 perm,
                 nlink: 1,
+                linkable: false,
                 uid,
                 gid,
                 atime: now,
@@ -539,6 +543,7 @@ impl Node {
     fn link_changed(&self, nlink: impl FnOnce(u32) -> u32, now: Timespec) {
         let mut state = self.state.lock();
         state.nlink = nlink(state.nlink);
+        state.linkable = false;
         state.ctime = now;
     }
 
@@ -1011,6 +1016,18 @@ impl Inode for Node {
         Ok(child)
     }
 
+    fn unnamed(&self, node: NewNode<'_>, linkable: bool) -> Result<Arc<dyn Inode>> {
+        let NewNode { perm, uid, gid, .. } = node;
+        let data = Body::Regular(Data::new(&self.fs));
+        let perm = perm & 0o7777;
+        let file = Node::new(&self.fs, FileType::Regular, data, perm, uid, gid)?;
+        {
+            let mut state = file.state.lock();
+            (state.nlink, state.linkable) = (0, linkable);
+        }
+        Ok(file)
+    }
+
     fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> Result<()> {
         let _namespace = self.fs.namespace.lock();
         let node = self.downcast(inode)?;
@@ -1020,10 +1037,15 @@ impl Inode for Node {
         if self.child(name).is_ok() {
             return Err(Errno::EEXIST);
         }
-        if node.state.lock().nlink == 0 {
+        let (nlink, linkable) = {
+            let state = node.state.lock();
+            (state.nlink, state.linkable)
+        };
+        if nlink == 0 && !linkable {
             return Err(Errno::ENOENT);
         }
-        if self.fs.inodes.take(1) == 0 {
+        // The inode itself has room for its first name.
+        if nlink != 0 && self.fs.inodes.take(1) == 0 {
             return Err(Errno::ENOSPC);
         }
         self.with_dir(|dir| dir.insert(name, node.clone()))?;
