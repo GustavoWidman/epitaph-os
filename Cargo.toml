@@ -4,6 +4,7 @@ members = [
   "crates/backtrace",
   "crates/boot",
   "crates/bpf",
+  "crates/cgroup",
   "crates/cpio",
   "crates/cred",
   "crates/ext4",
@@ -29,6 +30,7 @@ version = "0.55.0"
 abi = { path = "crates/abi" }
 backtrace = { path = "crates/backtrace" }
 bpf = { path = "crates/bpf" }
+cgroup = { path = "crates/cgroup" }
 cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
 epitaph-boot = { path = "crates/boot" }

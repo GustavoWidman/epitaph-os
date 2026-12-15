@@ -1,0 +1,454 @@
+use std::collections::BTreeMap;
+
+use super::*;
+
+const ALL: Controllers = Controllers::CPU
+    .with(Controllers::MEMORY)
+    .with(Controllers::PIDS);
+const ONE: Members = Members {
+    processes: 1,
+    threads: 1,
+    resting: 0,
+};
+
+/// A tree whose handles are the numbers.
+fn tree() -> Tree<Id> {
+    Tree::new(ROOT, ALL)
+}
+
+fn make(tree: &mut Tree<Id>, parent: Id, name: &str) -> Id {
+    tree.create(parent, name.as_bytes(), |id| id).unwrap()
+}
+
+fn read(tree: &Tree<Id>, id: Id, file: File) -> String {
+    tree.read(id, file).unwrap().unwrap()
+}
+
+fn write(tree: &mut Tree<Id>, id: Id, file: File, text: &str) -> Result<Effect> {
+    tree.write(id, file, text.as_bytes())
+}
+
+fn give(tree: &mut Tree<Id>, id: Id, text: &str) -> Result<Effect> {
+    write(tree, id, File::SubtreeControl, text)
+}
+
+fn events(tree: &Tree<Id>, id: Id) -> (u32, u32) {
+    let text = read(tree, id, File::Events);
+    let numbers: Vec<u32> = text
+        .split_whitespace()
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    (numbers[0], numbers[1])
+}
+
+#[test]
+fn files_are_in_the_order_of_their_names() {
+    let names: Vec<&str> = File::all().map(File::name).collect();
+    assert!(names.is_sorted());
+    for (index, file) in File::all().enumerate() {
+        assert_eq!(file as usize, index);
+        assert_eq!(File::named(file.name().as_bytes()), Some(file));
+    }
+}
+
+#[test]
+fn paths_name_every_group_from_the_root() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    assert_eq!(tree.path(ROOT), b"/");
+    assert_eq!(tree.path(b), b"/a/b");
+    assert_eq!(tree.create(a, b"b", |id| id), Err(Errno::EEXIST));
+    assert_eq!(tree.create(a, b"x\ny", |id| id), Err(Errno::EINVAL));
+    assert!(tree.is_within(b, a) && !tree.is_within(a, b));
+    let c = make(&mut tree, a, "c");
+    assert_eq!(tree.common(b, c), a);
+    assert_eq!(tree.common(b, a), a);
+    assert_eq!(tree.common(ROOT, c), ROOT);
+}
+
+#[test]
+fn the_root_lacks_what_acts_on_a_part_of_the_system() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    for file in [File::Events, File::Freeze, File::Kill, File::Type] {
+        assert!(!tree.has(ROOT, file) && tree.has(a, file));
+    }
+    assert!(!tree.has(a, File::PidsMax));
+    give(&mut tree, ROOT, "+pids\n").unwrap();
+    assert!(tree.has(a, File::PidsMax) && !tree.has(ROOT, File::PidsMax));
+    assert_eq!(tree.read(a, File::Kill), Err(Errno::EINVAL));
+}
+
+#[test]
+fn controllers_go_down_one_group_at_a_time() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    assert_eq!(read(&tree, ROOT, File::Controllers), "cpu memory pids\n");
+    assert_eq!(read(&tree, a, File::Controllers), "");
+    assert_eq!(give(&mut tree, a, "+pids"), Err(Errno::ENOENT));
+    assert_eq!(give(&mut tree, ROOT, "+foo"), Err(Errno::EINVAL));
+    assert_eq!(give(&mut tree, ROOT, "pids"), Err(Errno::EINVAL));
+    assert_eq!(
+        give(&mut tree, ROOT, ""),
+        Ok(Effect::Enabled(Controllers::NONE))
+    );
+    let new = Controllers::PIDS.with(Controllers::CPU);
+    assert_eq!(
+        give(&mut tree, ROOT, "+pids  +cpu\n"),
+        Ok(Effect::Enabled(new))
+    );
+    assert_eq!(read(&tree, ROOT, File::SubtreeControl), "cpu pids\n");
+    give(&mut tree, a, "+pids").unwrap();
+    assert_eq!(read(&tree, b, File::Controllers), "pids\n");
+    assert_eq!(give(&mut tree, ROOT, "-pids"), Err(Errno::EBUSY));
+    // The last word about a controller counts.
+    give(&mut tree, a, "+pids -pids").unwrap();
+    assert_eq!(read(&tree, a, File::SubtreeControl), "");
+    give(&mut tree, ROOT, "-pids").unwrap();
+    assert!(!tree.has(a, File::PidsMax));
+}
+
+#[test]
+fn a_group_that_gives_whole_process_controllers_hosts_none() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    give(&mut tree, ROOT, "+pids +memory").unwrap();
+    assert_eq!(tree.check_host(a), Ok(()));
+    tree.join(a, ONE);
+    assert_eq!(give(&mut tree, a, "+memory"), Err(Errno::EBUSY));
+    tree.leave(a, ONE);
+    give(&mut tree, a, "+memory").unwrap();
+    assert_eq!(tree.check_host(a), Err(Errno::EBUSY));
+    assert_eq!(tree.check_host(b), Ok(()));
+    assert_eq!(tree.check_host(ROOT), Ok(()));
+}
+
+#[test]
+fn a_group_that_shares_its_threads_spoils_its_children() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    let c = make(&mut tree, b, "c");
+    give(&mut tree, ROOT, "+pids +memory").unwrap();
+    give(&mut tree, a, "+pids").unwrap();
+    assert_eq!(tree.check_host(a), Ok(()));
+    tree.join(a, ONE);
+    let kind = |tree: &Tree<Id>, id| read(tree, id, File::Type);
+    assert_eq!(kind(&tree, a), "domain threaded\n");
+    assert_eq!(kind(&tree, b), "domain invalid\n");
+    assert_eq!(kind(&tree, c), "domain invalid\n");
+    assert_eq!(tree.check_host(c), Err(Errno::EOPNOTSUPP));
+    assert_eq!(give(&mut tree, b, "+pids"), Err(Errno::EOPNOTSUPP));
+    assert_eq!(give(&mut tree, a, "+memory"), Err(Errno::EOPNOTSUPP));
+    tree.leave(a, ONE);
+    assert_eq!(kind(&tree, a), "domain\n");
+    // Once a child has a process, its parent competes with it.
+    tree.join(c, ONE);
+    assert_eq!(tree.check_host(a), Err(Errno::EBUSY));
+    assert_eq!(
+        write(&mut tree, a, File::Type, "threaded"),
+        Err(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(
+        write(&mut tree, a, File::Type, "domain"),
+        Err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn populated_reaches_every_group_above_once() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    let c = make(&mut tree, a, "c");
+    tree.take_changed();
+    tree.join(b, ONE);
+    assert_eq!(tree.take_changed(), [(b, File::Events), (a, File::Events)]);
+    tree.join(c, ONE);
+    assert_eq!(tree.take_changed(), [(c, File::Events)]);
+    tree.leave(b, ONE);
+    assert_eq!(tree.take_changed(), [(b, File::Events)]);
+    assert_eq!(events(&tree, a), (1, 0));
+    tree.leave(c, ONE);
+    assert_eq!(tree.take_changed(), [(c, File::Events), (a, File::Events)]);
+    assert_eq!(events(&tree, a), (0, 0));
+}
+
+#[test]
+fn a_group_is_frozen_once_every_thread_below_rests() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    let two = Members { threads: 2, ..ONE };
+    tree.join(b, two);
+    tree.take_changed();
+    assert_eq!(write(&mut tree, a, File::Freeze, "1\n"), Ok(Effect::Freeze));
+    assert!(tree.freezing(b));
+    assert_eq!(read(&tree, b, File::Freeze), "0\n");
+    tree.rest(b, true);
+    assert!(tree.take_changed().is_empty());
+    tree.rest(b, true);
+    assert_eq!(tree.take_changed(), [(b, File::Events), (a, File::Events)]);
+    // One that a signal kills goes while it rests.
+    let resting = Members {
+        processes: 0,
+        threads: 1,
+        resting: 1,
+    };
+    tree.leave(b, resting);
+    assert!(tree.take_changed().is_empty());
+    // A group made in a frozen one is frozen, and a process that comes in
+    // is not until it rests.
+    let c = make(&mut tree, b, "c");
+    assert_eq!(events(&tree, c), (0, 1));
+    tree.join(c, ONE);
+    assert_eq!((events(&tree, c), events(&tree, a)), ((1, 0), (1, 0)));
+    tree.rest(c, true);
+    assert_eq!(events(&tree, a), (1, 1));
+    tree.take_changed();
+    write(&mut tree, b, File::Freeze, "1").unwrap();
+    write(&mut tree, a, File::Freeze, "0").unwrap();
+    assert!(tree.freezing(c) && !tree.freezing(a));
+    assert_eq!(tree.take_changed(), [(a, File::Events)]);
+    write(&mut tree, b, File::Freeze, "0").unwrap();
+    assert_eq!((events(&tree, b), events(&tree, c)), ((1, 0), (1, 0)));
+    for text in ["2", "-1"] {
+        assert_eq!(write(&mut tree, a, File::Freeze, text), Err(Errno::ERANGE));
+    }
+    assert_eq!(write(&mut tree, a, File::Freeze, "x"), Err(Errno::EINVAL));
+}
+
+#[test]
+fn the_tightest_limit_above_stops_a_fork_and_counts_it() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    give(&mut tree, ROOT, "+pids").unwrap();
+    give(&mut tree, a, "+pids").unwrap();
+    write(&mut tree, a, File::PidsMax, "2").unwrap();
+    tree.charge(b).unwrap();
+    tree.charge(b).unwrap();
+    tree.take_changed();
+    assert_eq!(tree.charge(b), Err(Errno::EAGAIN));
+    assert_eq!(
+        tree.take_changed(),
+        [(a, File::PidsEventsLocal), (a, File::PidsEvents)]
+    );
+    let count = |tree: &Tree<Id>, id, file| read(tree, id, file);
+    assert_eq!(count(&tree, b, File::PidsCurrent), "2\n");
+    assert_eq!(count(&tree, b, File::PidsEvents), "max 0\n");
+    assert_eq!(count(&tree, a, File::PidsEvents), "max 1\n");
+    write(&mut tree, b, File::PidsMax, "0").unwrap();
+    assert_eq!(tree.charge(b), Err(Errno::EAGAIN));
+    assert_eq!(count(&tree, a, File::PidsEvents), "max 2\n");
+    assert_eq!(count(&tree, a, File::PidsEventsLocal), "max 1\n");
+    assert_eq!(count(&tree, b, File::PidsEventsLocal), "max 1\n");
+    // Moving in goes over any limit, and shows in the peak.
+    tree.charge_moved(b, 3);
+    assert_eq!(count(&tree, a, File::PidsCurrent), "5\n");
+    tree.uncharge(b, 5);
+    assert_eq!(count(&tree, a, File::PidsCurrent), "0\n");
+    assert_eq!(count(&tree, a, File::PidsPeak), "5\n");
+    for text in ["-1", "4194305", "x", "", "1 2"] {
+        assert_eq!(write(&mut tree, a, File::PidsMax, text), Err(Errno::EINVAL));
+    }
+    write(&mut tree, a, File::PidsMax, " 0x10\n").unwrap();
+    assert_eq!(count(&tree, a, File::PidsMax), "16\n");
+    write(&mut tree, a, File::PidsMax, "max\n").unwrap();
+    assert_eq!(count(&tree, a, File::PidsMax), "max\n");
+    // A controller that comes back starts afresh.
+    give(&mut tree, a, "-pids").unwrap();
+    give(&mut tree, ROOT, "-pids").unwrap();
+    give(&mut tree, ROOT, "+pids").unwrap();
+    assert_eq!(count(&tree, a, File::PidsPeak), "0\n");
+    assert_eq!(count(&tree, a, File::PidsEvents), "max 0\n");
+}
+
+#[test]
+fn limits_on_the_shape_stop_new_groups() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    write(&mut tree, a, File::MaxDepth, "0").unwrap();
+    assert_eq!(tree.create(a, b"b", |id| id), Err(Errno::EAGAIN));
+    write(&mut tree, a, File::MaxDepth, "1").unwrap();
+    let b = make(&mut tree, a, "b");
+    assert_eq!(tree.create(b, b"c", |id| id), Err(Errno::EAGAIN));
+    write(&mut tree, a, File::MaxDepth, "max").unwrap();
+    write(&mut tree, ROOT, File::MaxDescendants, "2").unwrap();
+    assert_eq!(tree.create(b, b"c", |id| id), Err(Errno::EAGAIN));
+    assert_eq!(read(&tree, ROOT, File::MaxDescendants), "2\n");
+    assert_eq!(
+        write(&mut tree, a, File::MaxDepth, "-1"),
+        Err(Errno::ERANGE)
+    );
+    assert_eq!(
+        write(&mut tree, a, File::MaxDepth, "9999999999"),
+        Err(Errno::ERANGE)
+    );
+}
+
+#[test]
+fn a_removed_group_stays_while_something_is_counted_in_it() {
+    let mut tree = tree();
+    let a = make(&mut tree, ROOT, "a");
+    let b = make(&mut tree, a, "b");
+    tree.charge(b).unwrap();
+    tree.join(b, ONE);
+    assert_eq!(tree.remove(a, b"b"), Err(Errno::EBUSY));
+    assert_eq!(tree.remove(ROOT, b"a"), Err(Errno::EBUSY));
+    assert_eq!(tree.remove(ROOT, b"c"), Err(Errno::ENOENT));
+    tree.leave(b, ONE);
+    tree.start(b).unwrap();
+    assert_eq!(tree.remove(a, b"b"), Err(Errno::EBUSY));
+    tree.started(b);
+    tree.remove(a, b"b").unwrap();
+    assert!(tree.is_removed(b));
+    assert_eq!(tree.path(b), b"/a/b (deleted)");
+    assert_eq!(tree.start(b), Err(Errno::ENODEV));
+    assert_eq!(tree.check_host(b), Err(Errno::ENODEV));
+    assert_eq!(tree.read(b, File::Events), Err(Errno::ENODEV));
+    assert_eq!(
+        read(&tree, ROOT, File::Stat),
+        "nr_descendants 1\nnr_subsys_cpu 1\nnr_subsys_memory 1\nnr_subsys_pids 1\n\
+         nr_dying_descendants 1\nnr_dying_subsys_cpu 0\nnr_dying_subsys_memory 0\n\
+         nr_dying_subsys_pids 0\n"
+    );
+    tree.remove(ROOT, b"a").unwrap();
+    assert_eq!(tree.groups.len(), 3);
+    tree.uncharge(b, 1);
+    assert_eq!(tree.groups.len(), 1);
+}
+
+#[test]
+fn members_are_named_by_one_number() {
+    assert_eq!(member(b" 12\n"), Ok(12));
+    assert_eq!(member(b"0"), Ok(0));
+    for bad in [&b""[..], b"-1", b"1 2", b"x", b"99999999999", b"0x"] {
+        assert_eq!(member(bad), Err(Errno::EINVAL), "{bad:?}");
+    }
+}
+
+/// What a tree must say of itself, worked out from its members alone.
+fn check(tree: &Tree<Id>, members: &BTreeMap<u32, (Id, bool)>, charges: &BTreeMap<Id, u64>) {
+    for &id in tree.groups.keys() {
+        let group = tree.group(id);
+        assert!(!group.removed || group.removed_children > 0 || group.pids.current > 0);
+        if id == ROOT || group.removed {
+            continue;
+        }
+        let below: Vec<bool> = members
+            .values()
+            .filter(|(at, _)| tree.is_within(*at, id))
+            .map(|&(_, resting)| resting)
+            .collect();
+        let freezing = tree.upward(id).any(|id| tree.group(id).freeze);
+        let frozen = tree.downward(id).iter().all(|&id| {
+            let mut own = members.values().filter(|(at, _)| *at == id);
+            tree.freezing(id) && own.all(|&(_, resting)| resting)
+        });
+        assert_eq!(tree.freezing(id), freezing);
+        let expected = (u32::from(!below.is_empty()), u32::from(frozen));
+        assert_eq!(events(tree, id), expected, "{:?}", tree.path(id));
+        let charged: u64 = charges
+            .iter()
+            .filter(|(&at, &count)| count > 0 && tree.is_within(at, id))
+            .map(|(_, count)| count)
+            .sum();
+        assert_eq!(group.pids.current, charged);
+    }
+}
+
+/// Random work on a tree, against what its members say it must show.
+#[test]
+fn counts_agree_with_the_members_whatever_happens() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    for _ in 0..40 {
+        let mut tree = tree();
+        let mut live = vec![ROOT];
+        let mut members: BTreeMap<u32, (Id, bool)> = BTreeMap::new();
+        let mut charges: BTreeMap<Id, u64> = BTreeMap::new();
+        let mut next = 0;
+        for _ in 0..300 {
+            let at = live[random(live.len())];
+            let picked = members
+                .keys()
+                .nth(random(members.len().max(1)))
+                .copied()
+                .and_then(|key| Some((key, *members.get(&key)?)));
+            match random(9) {
+                0 | 1 if live.len() < 12 => {
+                    next += 1;
+                    live.push(make(&mut tree, at, &next.to_string()));
+                }
+                2 if at != ROOT => {
+                    let parent = tree.group(at).parent.unwrap();
+                    let name = tree.group(at).name.clone();
+                    let empty = !members.values().any(|(of, _)| tree.is_within(*of, at))
+                        && tree.group(at).children.is_empty();
+                    assert_eq!(tree.remove(parent, &name).is_ok(), empty);
+                    if empty {
+                        live.retain(|&id| id != at);
+                    }
+                }
+                3 | 4 => {
+                    next += 1;
+                    tree.charge(at).unwrap();
+                    tree.join(at, ONE);
+                    members.insert(next, (at, false));
+                    *charges.entry(at).or_default() += u64::from(at != ROOT);
+                }
+                5 => {
+                    if let Some((key, (of, resting))) = picked {
+                        let resting = u32::from(resting);
+                        tree.leave(of, Members { resting, ..ONE });
+                        members.remove(&key);
+                        // Half of them are never reaped.
+                        if random(2) == 0 && of != ROOT {
+                            *charges.get_mut(&of).unwrap() -= 1;
+                            tree.uncharge(of, 1);
+                        }
+                    }
+                }
+                6 => {
+                    if let Some((key, (of, resting))) = picked {
+                        let moved = Members {
+                            resting: resting.into(),
+                            ..ONE
+                        };
+                        tree.leave(of, moved);
+                        tree.charge_moved(at, 1);
+                        tree.join(at, moved);
+                        tree.uncharge(of, 1);
+                        if of != ROOT {
+                            *charges.get_mut(&of).unwrap() -= 1;
+                        }
+                        if at != ROOT {
+                            *charges.entry(at).or_default() += 1;
+                        }
+                        members.insert(key, (at, resting));
+                    }
+                }
+                7 if at != ROOT => {
+                    let text = ["0", "1"][random(2)];
+                    write(&mut tree, at, File::Freeze, text).unwrap();
+                }
+                _ => {
+                    if let Some((key, (of, resting))) = picked {
+                        tree.rest(of, !resting);
+                        members.insert(key, (of, !resting));
+                    }
+                }
+            }
+            check(&tree, &members, &charges);
+        }
+    }
+}
