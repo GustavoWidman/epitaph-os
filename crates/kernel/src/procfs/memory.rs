@@ -207,8 +207,10 @@ fn flags(vma: &Vma) -> String {
 /// How large an address space is, in pages.
 pub(super) struct Sizes {
     pub mapped: u64,
+    most_mapped: u64,
     locked: u64,
     resident: Resident,
+    most_resident: u64,
     /// Private memory that can change, without the stack.
     data: u64,
     stack: u64,
@@ -222,9 +224,11 @@ impl Sizes {
     pub fn of(mm: &Mm) -> Sizes {
         mm.with(|space| {
             let mut sizes = Sizes {
-                mapped: 0,
+                mapped: space.mapped(),
+                most_mapped: space.most_mapped(),
                 locked: space.locked() / PAGE_SIZE as u64,
                 resident: space.resident(),
+                most_resident: space.most_resident(),
                 data: 0,
                 stack: 0,
                 code: 0,
@@ -234,7 +238,6 @@ impl Sizes {
             let program = space.image().exe.as_ref();
             for vma in space.vmas() {
                 let pages = vma.pages();
-                sizes.mapped += pages;
                 let writable = vma.protection.contains(Protection::WRITE);
                 if vma.name == VmaName::Stack {
                     sizes.stack += pages;
@@ -250,7 +253,7 @@ impl Sizes {
                         true => sizes.code += pages,
                         false => sizes.libraries += pages,
                     }
-                } else if writable && vma.sharing == Sharing::Private {
+                } else if vma.is_data() {
                     sizes.data += pages;
                 }
             }
@@ -278,11 +281,11 @@ impl Sizes {
     pub fn status(&self) -> String {
         let mut out = String::new();
         for (name, pages) in [
-            ("VmPeak:", self.mapped),
+            ("VmPeak:", self.most_mapped),
             ("VmSize:", self.mapped),
             ("VmLck:", self.locked),
             ("VmPin:", 0),
-            ("VmHWM:", self.resident()),
+            ("VmHWM:", self.most_resident),
             ("VmRSS:", self.resident()),
             ("RssAnon:", self.resident.anonymous),
             ("RssFile:", self.resident.file),

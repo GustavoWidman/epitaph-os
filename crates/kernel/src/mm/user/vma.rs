@@ -142,6 +142,14 @@ impl Vma {
         matches!(self.backing, Backing::Anonymous)
     }
 
+    /// Whether it is private memory that the program may change, and not the
+    /// stack.
+    pub fn is_data(&self) -> bool {
+        self.sharing == Sharing::Private
+            && self.protection.contains(Protection::WRITE)
+            && self.name != VmaName::Stack
+    }
+
     /// Whether stores through a shared mapping may reach what backs it.
     pub fn writable(&self) -> bool {
         match &self.backing {

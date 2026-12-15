@@ -18,7 +18,6 @@ use core::{
 use abi::Errno;
 use vfs::MountFlags;
 
-use self::object::{is_guard, shared_ref};
 pub use self::{
     advice::Advice,
     fault::{Access, Fault},
@@ -27,11 +26,15 @@ pub use self::{
     usage::{Resident, Share, Usage},
     vma::{Backing, Protection, Sharing, Traits, Vma, VmaName},
 };
+use self::{
+    object::{is_guard, shared_ref},
+    usage::Counts,
+};
 use super::{
     frame,
     paging::{self, LeafTable, PageFlags},
     tlb::{self, Batch, Root, Scope},
-    VirtAddr, PAGE_SIZE, USER_END,
+    PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
 };
 
 /// The lowest address a mapping may take, Linux's default `mmap_min_addr`.
@@ -80,6 +83,7 @@ pub struct AddressSpace {
     /// or not yet ready for stores, for the caller to deal with once it
     /// holds no lock: see [`Fault::Missing`].
     missing: Option<Missing>,
+    counts: Counts,
 }
 
 /// A page a fault could not map without sleeping: one to read into
@@ -124,6 +128,7 @@ impl AddressSpace {
             sigreturn: None,
             image: Image::default(),
             missing: None,
+            counts: Counts::default(),
         })
     }
 
@@ -271,6 +276,7 @@ impl AddressSpace {
                 name,
             },
         );
+        self.counts.grow(len / PAGE_SIZE as u64);
         self.join(start, start + len);
         Ok(VirtAddr::new(start))
     }
@@ -428,6 +434,7 @@ impl AddressSpace {
                     );
                 }
             }
+            self.counts.grow((new_end - old_end) / PAGE_SIZE as u64);
         }
         self.brk = requested;
         self.brk()
@@ -454,6 +461,7 @@ impl AddressSpace {
         let (root, child_root) = (self.root.table(), child.root.table());
         let mut result = Ok(());
         let mut table: Option<LeafTable> = None;
+        let (mut mapped, mut pages) = (self.mapped(), Resident::default());
         // Other threads of this process may still write through the old
         // entries until every CPU has flushed them.
         let mut batch = Batch::new(Scope::User(&self.root));
@@ -462,6 +470,7 @@ impl AddressSpace {
             if vma.traits != Traits::NONE {
                 if vma.traits.contains(Traits::DONT_FORK) {
                     child.vmas.remove(&vma.start.as_u64());
+                    mapped -= vma.pages();
                     continue;
                 }
                 if let Some(copy) = child.vmas.get_mut(&vma.start.as_u64()) {
@@ -485,11 +494,14 @@ impl AddressSpace {
                 match &mut table {
                     Some(table) => {
                         table.map(leaf.virt, shared_ref(leaf.frame()), leaf.flags());
+                        pages.count(leaf.frame());
                     }
                     None => result = Err(Errno::ENOMEM),
                 }
             });
         }
+        child.counts.grow(mapped);
+        child.counts.bring(pages);
         result.map(|()| child)
     }
 
@@ -558,6 +570,7 @@ impl AddressSpace {
                     self.split_at(old_end);
                     let vma = self.vmas.get_mut(&start).expect("split at the start");
                     vma.end = VirtAddr::new(new_end);
+                    self.counts.grow((new_end - old_end) / PAGE_SIZE as u64);
                     self.join(start, new_end);
                     return Ok(old);
                 }
@@ -608,6 +621,7 @@ impl AddressSpace {
             leaves.push((leaf.virt, leaf.unmap(), flags));
         });
         let mut failed = false;
+        let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(&self.root));
         for (virt, frame, flags) in leaves {
             batch.page(virt);
@@ -615,10 +629,14 @@ impl AddressSpace {
             let moved_to = VirtAddr::new(target + offset);
             if offset >= kept || paging::map(root, moved_to, frame, flags).is_err() {
                 failed |= offset < kept;
+                gone.count(frame);
                 batch.release(frame);
             }
         }
         drop(batch);
+        self.counts.take(gone);
+        self.counts.shrink((end - start) / PAGE_SIZE as u64);
+        self.counts.grow(new_len / PAGE_SIZE as u64);
         moved.start = VirtAddr::new(target);
         moved.end = VirtAddr::new(target + new_len);
         self.vmas.insert(target, moved);
@@ -698,8 +716,26 @@ impl AddressSpace {
         let starts: Vec<u64> = self.vmas.range(start..end).map(|(&key, _)| key).collect();
         for key in starts {
             let vma = self.vmas.remove(&key).expect("listed mapping");
-            release_pages(&self.root, vma.start, vma.end);
+            self.counts.shrink(vma.pages());
+            self.unmap_where(vma.start, vma.end, |_| true);
         }
+    }
+
+    /// Unmaps the pages from `start` to `end` whose frame `wanted` picks,
+    /// and drops each frame once no CPU can reach it.
+    fn unmap_where(&mut self, start: VirtAddr, end: VirtAddr, wanted: impl Fn(PhysAddr) -> bool) {
+        let mut gone = Resident::default();
+        let mut batch = Batch::new(Scope::User(&self.root));
+        paging::leaves(self.root.table(), start, end, |leaf| {
+            let frame = leaf.frame();
+            if wanted(frame) {
+                batch.page(leaf.virt);
+                gone.count(frame);
+                batch.release(leaf.unmap());
+            }
+        });
+        drop(batch);
+        self.counts.take(gone);
     }
 }
 
@@ -708,12 +744,20 @@ impl Drop for AddressSpace {
     /// pages go without a flush.
     fn drop(&mut self) {
         self.root.release();
+        let mut pages = Resident::default();
         paging::leaves(
             self.root.table(),
             VirtAddr::new(0),
             VirtAddr::new(USER_END),
-            |leaf| frame::put_frames(leaf.frame()),
+            |leaf| {
+                if cfg!(debug_assertions) {
+                    pages.count(leaf.frame());
+                }
+                frame::put_frames(leaf.frame());
+            },
         );
+        debug_assert_eq!(pages, self.resident());
+        debug_assert_eq!(self.vmas().map(Vma::pages).sum::<u64>(), self.mapped());
         paging::free_user_root(self.root.table());
     }
 }
@@ -721,16 +765,6 @@ impl Drop for AddressSpace {
 /// Leaves no user address mapped on this CPU.
 pub fn deactivate() {
     tlb::deactivate();
-}
-
-/// Unmaps every page in `start..end` and drops its frame once no CPU can
-/// reach it.
-fn release_pages(root: &Root, start: VirtAddr, end: VirtAddr) {
-    let mut batch = Batch::new(Scope::User(root));
-    paging::leaves(root.table(), start, end, |leaf| {
-        batch.page(leaf.virt);
-        batch.release(leaf.unmap());
-    });
 }
 
 /// The entry flags of a user page. A page of a `PROT_NONE` mapping stays
