@@ -2,6 +2,7 @@
 //! for good or is asked what its tasks are doing. They are addresses in the
 //! kernel's code, which `cargo xtask test` names from the kernel's symbols.
 
+use alloc::vec::Vec;
 use core::{
     fmt::{self, Write},
     ptr,
@@ -32,6 +33,11 @@ pub(crate) fn write(out: &mut dyn Write, words: impl Iterator<Item = u64>) -> fm
         write!(out, " in")?;
     }
     calls.try_for_each(|call| write!(out, " {call:#x}"))
+}
+
+/// The return addresses among `words`.
+pub(crate) fn among(words: impl Iterator<Item = u64>) -> Vec<u64> {
+    text().calls(words).take(MAX_CALLS).collect()
 }
 
 /// Where a CPU was when the kernel stopped.

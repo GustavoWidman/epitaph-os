@@ -1,52 +1,65 @@
 //! `/proc/<pid>`: one directory per process.
 
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
-use core::fmt::Write;
+use core::{fmt::Write, sync::atomic::Ordering};
 
 use abi::{Errno, OpenFlags, Signal};
 use cred::{Capability, Cred, Extent, IdKind};
 use vfs::{Access, FdTable, MountNs, OpenFile, Result};
-use ::{cgroup::number, sched::Scheduling};
+use ::{cgroup::number as numeral, sched::Scheduling};
 
 use super::{
     memory::{self, Sizes},
-    mounts, Dir, File as ProcFile, Link as ProcLink, Node,
+    mounts,
+    thread::{self, Memory},
+    Dir, File as ProcFile, Link as ProcLink, Node,
 };
 use crate::{
     cgroup,
     mm::{VirtAddr, PAGE_SIZE},
     namespace::{self, Namespace, NetNs, PidNs, TimeNs},
     pipe,
-    process::{self, capable, current, Life, Mm, Pid, Process, Thread},
-    sched::{State, Task},
+    process::{self, capable, current, events_of, Events, Mm, Pid, Process, Thread},
+    sched::Task,
     terminal::job,
     time::user_hz_ticks,
 };
 
-/// The generated files of a process directory.
+/// The generated files of a process or thread directory.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(super) enum File {
+    Auxv,
     Cgroup,
+    Children,
     Cmdline,
     Comm,
     Environ,
     GidMap,
+    Io,
+    Limits,
     Maps,
+    Mem,
     Mountinfo,
     Mounts,
     Mountstats,
     OomScore,
     OomScoreAdj,
+    Personality,
     Setgroups,
     Smaps,
     SmapsRollup,
+    Stack,
     Stat,
     Statm,
     Status,
+    Syscall,
+    ThreadIo,
+    ThreadStat,
     TimensOffsets,
     Timers,
     UidMap,
+    Wchan,
 }
 
 #[derive(Clone, Copy)]
@@ -57,81 +70,166 @@ pub(super) enum Link {
     Root,
 }
 
-/// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 27] {
-    [
-        ("cgroup", Node::File(ProcFile::Pid(pid, File::Cgroup))),
-        ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
-        ("comm", Node::File(ProcFile::Pid(pid, File::Comm))),
-        ("cwd", Node::Link(ProcLink::Pid(pid, Link::Cwd))),
-        ("environ", Node::File(ProcFile::Pid(pid, File::Environ))),
-        ("exe", Node::Link(ProcLink::Pid(pid, Link::Exe))),
-        ("fd", Node::Dir(Dir::Fds(pid))),
-        ("fdinfo", Node::Dir(Dir::FdInfos(pid))),
-        ("gid_map", Node::File(ProcFile::Pid(pid, File::GidMap))),
-        ("maps", Node::File(ProcFile::Pid(pid, File::Maps))),
-        ("mountinfo", Node::File(ProcFile::Pid(pid, File::Mountinfo))),
-        ("mounts", Node::File(ProcFile::Pid(pid, File::Mounts))),
-        (
-            "mountstats",
-            Node::File(ProcFile::Pid(pid, File::Mountstats)),
-        ),
-        ("net", Node::Dir(Dir::Net(pid))),
-        ("ns", Node::Dir(Dir::Namespaces(pid))),
-        ("oom_score", Node::File(ProcFile::Pid(pid, File::OomScore))),
-        (
-            "oom_score_adj",
-            Node::File(ProcFile::Pid(pid, File::OomScoreAdj)),
-        ),
-        ("root", Node::Link(ProcLink::Pid(pid, Link::Root))),
-        ("setgroups", Node::File(ProcFile::Pid(pid, File::Setgroups))),
-        ("smaps", Node::File(ProcFile::Pid(pid, File::Smaps))),
-        (
-            "smaps_rollup",
-            Node::File(ProcFile::Pid(pid, File::SmapsRollup)),
-        ),
-        ("stat", Node::File(ProcFile::Pid(pid, File::Stat))),
-        ("statm", Node::File(ProcFile::Pid(pid, File::Statm))),
-        ("status", Node::File(ProcFile::Pid(pid, File::Status))),
-        (
-            "timens_offsets",
-            Node::File(ProcFile::Pid(pid, File::TimensOffsets)),
-        ),
-        ("timers", Node::File(ProcFile::Pid(pid, File::Timers))),
-        ("uid_map", Node::File(ProcFile::Pid(pid, File::UidMap))),
-    ]
+/// What an entry of `/proc/<pid>` is.
+#[derive(Clone, Copy)]
+enum Kind {
+    File(File),
+    Link(Link),
+    Fds,
+    FdInfos,
+    Net,
+    Namespaces,
+    Tasks,
 }
 
-pub(super) fn lookup(pid: Pid, name: &[u8]) -> Result<Node> {
-    names(pid)
-        .into_iter()
+/// The entries of `/proc/<pid>`, in name order.
+const ENTRIES: &[(&str, Kind)] = &[
+    ("auxv", Kind::File(File::Auxv)),
+    ("cgroup", Kind::File(File::Cgroup)),
+    ("cmdline", Kind::File(File::Cmdline)),
+    ("comm", Kind::File(File::Comm)),
+    ("cwd", Kind::Link(Link::Cwd)),
+    ("environ", Kind::File(File::Environ)),
+    ("exe", Kind::Link(Link::Exe)),
+    ("fd", Kind::Fds),
+    ("fdinfo", Kind::FdInfos),
+    ("gid_map", Kind::File(File::GidMap)),
+    ("io", Kind::File(File::Io)),
+    ("limits", Kind::File(File::Limits)),
+    ("maps", Kind::File(File::Maps)),
+    ("mem", Kind::File(File::Mem)),
+    ("mountinfo", Kind::File(File::Mountinfo)),
+    ("mounts", Kind::File(File::Mounts)),
+    ("mountstats", Kind::File(File::Mountstats)),
+    ("net", Kind::Net),
+    ("ns", Kind::Namespaces),
+    ("oom_score", Kind::File(File::OomScore)),
+    ("oom_score_adj", Kind::File(File::OomScoreAdj)),
+    ("personality", Kind::File(File::Personality)),
+    ("root", Kind::Link(Link::Root)),
+    ("setgroups", Kind::File(File::Setgroups)),
+    ("smaps", Kind::File(File::Smaps)),
+    ("smaps_rollup", Kind::File(File::SmapsRollup)),
+    ("stack", Kind::File(File::Stack)),
+    ("stat", Kind::File(File::Stat)),
+    ("statm", Kind::File(File::Statm)),
+    ("status", Kind::File(File::Status)),
+    ("syscall", Kind::File(File::Syscall)),
+    ("task", Kind::Tasks),
+    ("timens_offsets", Kind::File(File::TimensOffsets)),
+    ("timers", Kind::File(File::Timers)),
+    ("uid_map", Kind::File(File::UidMap)),
+    ("wchan", Kind::File(File::Wchan)),
+];
+
+/// The entries of `/proc/<pid>/task/<tid>` that are not those of
+/// `/proc/<pid>`, or say something else.
+const THREAD_ENTRIES: &[(&str, Kind)] = &[
+    ("children", Kind::File(File::Children)),
+    ("io", Kind::File(File::ThreadIo)),
+    ("stat", Kind::File(File::ThreadStat)),
+];
+
+impl Kind {
+    /// Whether only a process has the entry, and no thread alone.
+    fn is_of_process(self) -> bool {
+        use File::{Mountstats, TimensOffsets, Timers};
+        matches!(
+            self,
+            Kind::Tasks | Kind::File(Mountstats | Timers | TimensOffsets)
+        )
+    }
+}
+
+/// Whose entries a directory has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Process,
+    /// A thread alone.
+    Thread,
+}
+
+fn names(pid: Pid, scope: Scope) -> impl Iterator<Item = (&'static str, Node)> {
+    let alone = scope == Scope::Thread;
+    let own = if alone { THREAD_ENTRIES } else { &[] };
+    let replaced = move |name: &str| own.iter().any(|(entry, _)| *entry == name);
+    ENTRIES
+        .iter()
+        .filter(move |(name, kind)| !(alone && (replaced(name) || kind.is_of_process())))
+        .chain(own)
+        .map(move |&(name, kind)| {
+            let node = match kind {
+                Kind::File(file) => Node::File(ProcFile::Pid(pid, file)),
+                Kind::Link(link) => Node::Link(ProcLink::Pid(pid, link)),
+                Kind::Fds => Node::Dir(Dir::Fds(pid)),
+                Kind::FdInfos => Node::Dir(Dir::FdInfos(pid)),
+                Kind::Net => Node::Dir(Dir::Net(pid)),
+                Kind::Namespaces => Node::Dir(Dir::Namespaces(pid)),
+                Kind::Tasks => Node::Dir(Dir::Tasks(pid)),
+            };
+            (name, node)
+        })
+}
+
+pub(super) fn lookup(pid: Pid, scope: Scope, name: &[u8]) -> Result<Node> {
+    names(pid, scope)
         .find(|(entry, _)| entry.as_bytes() == name)
         .map(|(_, node)| node)
         .ok_or(Errno::ENOENT)
 }
 
-pub(super) fn entries(pid: Pid) -> impl Iterator<Item = (Vec<u8>, Node)> {
-    names(pid)
-        .into_iter()
-        .map(|(name, node)| (name.as_bytes().to_vec(), node))
+pub(super) fn entries(pid: Pid, scope: Scope) -> impl Iterator<Item = (Vec<u8>, Node)> {
+    names(pid, scope).map(|(name, node)| (name.as_bytes().to_vec(), node))
+}
+
+/// The process `pid`, or the one that has a thread `pid`.
+pub(super) fn find(pid: Pid) -> Option<Arc<Process>> {
+    let of_thread = || Some(process::find_thread(pid)?.user()?.process().clone());
+    process::find(pid).or_else(of_thread)
 }
 
 fn process(pid: Pid) -> Result<Arc<Process>> {
-    process::find(pid).ok_or(Errno::ENOENT)
+    find(pid).ok_or(Errno::ENOENT)
 }
 
-/// The process's first living thread, which speaks for it.
-fn leader(process: &Process) -> Result<Arc<Task>> {
-    process
-        .with_threads(|threads| threads.first().cloned())
-        .ok_or(Errno::ENOENT)
+/// The ids of the threads of `process`: those that live, and its own, which
+/// stays when its first thread ends.
+pub(super) fn tids(process: &Process) -> Vec<Pid> {
+    let mut tids = process.with_threads(|threads| {
+        let threads = threads.iter().filter_map(|task| task.user());
+        threads.map(Thread::tid).collect::<Vec<Pid>>()
+    });
+    if !tids.contains(&process.pid()) {
+        tids.insert(0, process.pid());
+    }
+    tids
 }
 
-fn with_thread<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> Result<R> {
+/// The thread `pid` of `process`. Once the first thread has ended, another
+/// speaks for the process.
+fn speaker(process: &Process, pid: Pid) -> Option<Arc<Task>> {
+    let first = || process.with_threads(|threads| threads.first().cloned());
+    let found = process.thread(pid);
+    found.or_else(|| (pid == process.pid()).then(first)?)
+}
+
+/// The number in `view` of `pid`, which is `process` or one of its threads.
+fn number(process: &Process, pid: Pid, view: &PidNs) -> Pid {
+    match pid == process.pid() {
+        true => process.identity().shown(view),
+        false => view.shown(pid),
+    }
+}
+
+fn with_task<R>(pid: Pid, f: impl FnOnce(&Arc<Process>, &Arc<Task>) -> Result<R>) -> Result<R> {
     let process = process(pid)?;
-    let task = leader(&process)?;
-    let thread = task.user().ok_or(Errno::ENOENT)?;
-    f(&process, thread)
+    f(&process, &speaker(&process, pid).ok_or(Errno::ENOENT)?)
+}
+
+fn with_thread<R>(pid: Pid, f: impl FnOnce(&Arc<Process>, &Thread) -> Result<R>) -> Result<R> {
+    with_task(pid, |process, task| {
+        f(process, task.user().ok_or(Errno::ENOENT)?)
+    })
 }
 
 /// The network namespace of the process.
@@ -145,7 +243,7 @@ pub(super) fn net(pid: Pid) -> Result<NetNs> {
 /// [`with_thread`], for what a process shows only to who may look into
 /// it. The rest of the system asks again at every use, as the process may
 /// have become someone else's since.
-fn inspect<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> Result<R> {
+fn inspect<R>(pid: Pid, f: impl FnOnce(&Arc<Process>, &Thread) -> Result<R>) -> Result<R> {
     with_thread(pid, |process, thread| {
         process.check_inspect()?;
         f(process, thread)
@@ -165,11 +263,36 @@ pub(super) fn check_open(pid: Pid, file: File, access: Access) -> Result<()> {
         {
             Ok(())
         }
-        File::Environ | File::Maps | File::Smaps | File::SmapsRollup => {
+        File::Auxv | File::Environ | File::Maps | File::Smaps | File::SmapsRollup => {
             process(pid)?.check_inspect()
         }
+        File::Mem => with_thread(pid, thread::check_trace).map_err(|err| match err {
+            Errno::EPERM => Errno::EACCES,
+            err => err,
+        }),
         _ => Ok(()),
     }
+}
+
+/// The permissions of `file`.
+pub(super) fn permissions(file: File) -> u32 {
+    match file {
+        File::Mem => 0o600,
+        File::Auxv
+        | File::Environ
+        | File::Io
+        | File::Personality
+        | File::Stack
+        | File::Syscall
+        | File::ThreadIo => 0o400,
+        file if writable(file) => 0o644,
+        _ => 0o444,
+    }
+}
+
+/// An opening of the memory of `pid`, which [`check_open`] allowed.
+pub(super) fn open_memory(pid: Pid) -> Result<Memory> {
+    with_thread(pid, |_, thread| Ok(Memory::of(thread)))
 }
 
 fn mm(pid: Pid) -> Result<Arc<Mm>> {
@@ -218,7 +341,7 @@ pub(super) fn namespace_links(pid: Pid) -> Vec<(&'static str, Node)> {
 pub(super) fn namespace(pid: Pid, index: usize) -> Result<Namespace> {
     let process = process(pid)?;
     process.check_inspect()?;
-    let task = leader(&process).ok();
+    let task = speaker(&process, pid);
     let thread = task.as_ref().and_then(|task| task.user());
     let cred = thread.map_or_else(|| process.cred(), Thread::own_cred);
     let left = match thread.and_then(Thread::live_namespaces) {
@@ -299,10 +422,51 @@ pub(super) fn fdinfo(pid: Pid, fd: i32) -> Result<Vec<u8>> {
     Ok(file.fdinfo(flags.encode(personality)).into_bytes())
 }
 
-/// What `file` of process `pid` says, with processes as `view` numbers
-/// them.
+/// [`with_task`], for what only who could trace the thread may see.
+fn traceable<R>(pid: Pid, f: impl FnOnce(&Arc<Process>, &Arc<Task>) -> Result<R>) -> Result<R> {
+    with_task(pid, |process, task| {
+        thread::check_trace(process, task.user().ok_or(Errno::ENOENT)?)?;
+        f(process, task)
+    })
+}
+
+/// What `file` of process or thread `pid` says, with processes as `view`
+/// numbers them.
 pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
     match file {
+        File::Auxv => {
+            check_open(pid, file, Access::READ)?;
+            Ok(mm(pid)?.with(|space| space.image().auxv.clone()))
+        }
+        File::Children => with_task(pid, |process, task| {
+            let children = process.children_of(task, view).into_iter();
+            let shown = children.filter(|&number| number != 0);
+            let text: String = shown.map(|number| format!("{number} ")).collect();
+            Ok(text.into_bytes())
+        }),
+        File::Io => inspect(pid, |process, _| Ok(io(process.usage().events))),
+        File::ThreadIo => with_task(pid, |process, task| {
+            process.check_inspect()?;
+            Ok(io(events_of(task)))
+        }),
+        File::Limits => Ok(thread::limits(&*process(pid)?).into_bytes()),
+        File::Mem => Err(Errno::EIO),
+        File::Personality => traceable(pid, |process, _| {
+            let persona = process.controls.persona.load(Ordering::Relaxed);
+            Ok(format!("{persona:08x}\n").into_bytes())
+        }),
+        File::Stack => {
+            with_task(pid, |process, task| thread::stack(process, task)).map(String::into_bytes)
+        }
+        File::Syscall => traceable(pid, |process, task| {
+            Ok(thread::syscall(process, task).into_bytes())
+        }),
+        File::Wchan => with_task(pid, |process, task| {
+            Ok(match process.check_inspect() {
+                Ok(()) => thread::wait_channel(process, task).into_bytes(),
+                Err(_) => b"0".to_vec(),
+            })
+        }),
         File::Cmdline => {
             let mm = mm(pid).ok();
             Ok(mm.map_or_else(Vec::new, |mm| user_bytes(&mm, |image| image.args.clone())))
@@ -319,7 +483,8 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
             Ok(text)
         }
         File::Comm => {
-            let mut comm = process(pid)?.comm();
+            let process = process(pid)?;
+            let mut comm = comm(&process, process.thread(pid).as_ref());
             comm.push(b'\n');
             Ok(comm)
         }
@@ -350,7 +515,8 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
             };
             Ok(says.into())
         }
-        File::Stat => stat(pid, view).map(String::into_bytes),
+        File::Stat => stat(pid, Scope::Process, view).map(String::into_bytes),
+        File::ThreadStat => stat(pid, Scope::Thread, view).map(String::into_bytes),
         File::Statm => {
             let sizes = mm(pid).map(|mm| Sizes::of(&mm)).unwrap_or_default();
             Ok(sizes.statm().into_bytes())
@@ -413,22 +579,22 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
         File::GidMap => map(IdKind::Group),
         File::Setgroups => {
             let ns = whole(8)?;
-            match number::trimmed(data)? {
+            match numeral::trimmed(data)? {
                 "allow" => ns.set_allows_setgroups(true),
                 "deny" => ns.set_allows_setgroups(false),
                 _ => Err(Errno::EINVAL),
             }
         }
-        // Only a process itself says what its first thread is called.
+        // Only a process itself says what its threads are called.
         File::Comm => with_thread(pid, |process, thread| {
-            if !core::ptr::eq(process, &**current().process()) {
+            if !Arc::ptr_eq(process, current().process()) {
                 return Err(Errno::EINVAL);
             }
             thread.set_comm(data);
             Ok(())
         }),
         File::OomScoreAdj => {
-            let value = number::int(number::trimmed(data)?)?;
+            let value = numeral::int(numeral::trimmed(data)?)?;
             process(pid)?
                 .oom
                 .set(value, capable(Capability::SysResource))
@@ -453,30 +619,37 @@ fn user_bytes(
     })
 }
 
-/// The one-letter state `stat` and `status` show: while the process runs,
-/// whether its first thread does.
-fn state(process: &Process) -> (char, &'static str) {
-    let runs = |task: &Task| matches!(task.state(), State::Running | State::Runnable);
-    match process.life() {
-        Life::Running if leader(process).is_ok_and(|task| runs(&task)) => ('R', "R (running)"),
-        Life::Running => ('S', "S (sleeping)"),
-        Life::Stopped(_) => ('T', "T (stopped)"),
-        Life::Exiting(_) => ('R', "R (running)"),
-        Life::Zombie(_) => ('Z', "Z (zombie)"),
-    }
+/// The name of `task`, or the one that the first thread of `process` left.
+fn comm(process: &Process, task: Option<&Arc<Task>>) -> Vec<u8> {
+    let thread = task.and_then(|task| task.user());
+    thread.map_or_else(|| process.comm(), Thread::comm)
 }
 
-/// Every process has this much to show, one that has ended too.
-fn stat(pid: Pid, view: &PidNs) -> Result<String> {
-    let process = &*process(pid)?;
-    let mm = mm(pid).ok();
+/// `/proc/<pid>/io`. Nobody counts what went to and from the disks.
+fn io(events: Events) -> Vec<u8> {
+    let io = events.io;
+    format!(
+        "rchar: {}\nwchar: {}\nsyscr: {}\nsyscw: {}\n\
+         read_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n",
+        io.read, io.written, io.reads, io.writes
+    )
+    .into_bytes()
+}
+
+/// `stat` of a process, or of one thread alone. Every process has this much
+/// to show, one that has ended too.
+fn stat(pid: Pid, scope: Scope, view: &PidNs) -> Result<String> {
+    let process = &process(pid)?;
+    let own_task = process.thread(pid);
+    let task = speaker(process, pid);
+    let thread = task.as_ref().and_then(|task| task.user());
+    let mm = thread.and_then(Thread::live_mm);
     let group = process.group();
-    let (threads, scheduling) = process.with_threads(|threads| {
-        let first = threads.first().map(|task| task.scheduling());
-        (threads.len().max(1), first.unwrap_or(Scheduling::DEFAULT))
-    });
+    let threads = process.with_threads(|threads| threads.len().max(1));
+    let scheduling = task.as_ref().map(|task| task.scheduling());
+    let scheduling = scheduling.unwrap_or(Scheduling::DEFAULT);
     let (nice, realtime) = (i32::from(scheduling.nice), i32::from(scheduling.priority));
-    let comm = String::from_utf8_lossy(&process.comm()).into_owned();
+    let comm = String::from_utf8_lossy(&comm(process, own_task.as_ref())).into_owned();
     let sizes = mm.as_deref().map(Sizes::of).unwrap_or_default();
     let resident = sizes.resident();
     // Where a process keeps things is not for everyone to know.
@@ -487,7 +660,11 @@ fn stat(pid: Pid, view: &PidNs) -> Result<String> {
         _ => (0..0, 0..0),
     };
     let exit_signal = Signal::SIGCHLD.0;
-    let (own, children) = (process.usage(), process.children_usage());
+    let own = match (scope, &task, thread) {
+        (Scope::Thread, Some(task), Some(thread)) => thread.usage(task),
+        _ => process.usage(),
+    };
+    let children = process.children_usage();
     let (terminal, foreground) = match job::of(process) {
         Some(terminal) => {
             let (dev, foreground) = terminal.dev_and_foreground();
@@ -497,8 +674,8 @@ fn stat(pid: Pid, view: &PidNs) -> Result<String> {
     };
     let mut out = format!(
         "{} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 {} {} {} {} {} {} {} {} {} {nice} {threads} 0 0 {} {resident}",
-        process.identity().shown(view),
-        state(process).0,
+        number(process, pid, view),
+        thread::state(process, own_task.as_ref()).0,
         process.ppid(view),
         view.shown(group.pgid),
         view.shown(group.sid),
@@ -531,8 +708,9 @@ fn stat(pid: Pid, view: &PidNs) -> Result<String> {
 
 /// Like [`stat`], for a process that has ended too, without what went then.
 fn status(pid: Pid, view: &PidNs) -> Result<String> {
-    let process = &*process(pid)?;
-    let task = leader(process).ok();
+    let process = &process(pid)?;
+    let own_task = process.thread(pid);
+    let task = speaker(process, pid);
     let thread = task.as_ref().and_then(|task| task.user());
     let switches = task
         .as_ref()
@@ -556,7 +734,8 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
             _ => caught |= 1 << (number - 1),
         }
     }
-    let number = process.identity().shown(view);
+    let tracer = thread.map_or(0, |thread| thread.trace().tracer_pid(view));
+    let (pending, shared) = thread.map_or((0, 0), Thread::pending_sets);
     let numbers = |pid: Pid| {
         let numbers = process.pid_ns().numbers_from(view, pid).into_iter();
         let numbers: Vec<String> = numbers.map(|number| format!("{number}")).collect();
@@ -579,11 +758,11 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
         "Name:\t{}\n\
          {umask}\
          State:\t{}\n\
-         Tgid:\t{number}\n\
+         Tgid:\t{}\n\
          Ngid:\t0\n\
-         Pid:\t{number}\n\
+         Pid:\t{}\n\
          PPid:\t{}\n\
-         TracerPid:\t0\n\
+         TracerPid:\t{tracer}\n\
          Uid:\t{}\t{}\t{}\t{}\n\
          Gid:\t{}\t{}\t{}\t{}\n\
          FDSize:\t{fd_size}\n\
@@ -595,8 +774,8 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
          {memory}\
          Threads:\t{threads}\n\
          SigQ:\t0/0\n\
-         SigPnd:\t0000000000000000\n\
-         ShdPnd:\t0000000000000000\n\
+         SigPnd:\t{pending:016x}\n\
+         ShdPnd:\t{shared:016x}\n\
          SigBlk:\t{blocked:016x}\n\
          SigIgn:\t{ignored:016x}\n\
          SigCgt:\t{caught:016x}\n\
@@ -614,8 +793,10 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
          Mems_allowed_list:\t0\n\
          voluntary_ctxt_switches:\t{}\n\
          nonvoluntary_ctxt_switches:\t{}\n",
-        String::from_utf8_lossy(&process.comm()),
-        state(process).1,
+        String::from_utf8_lossy(&comm(process, own_task.as_ref())),
+        thread::state(process, own_task.as_ref()).1,
+        number(process, process.pid(), view),
+        number(process, pid, view),
         process.ppid(view),
         uids[0],
         uids[1],
@@ -625,7 +806,7 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
         gids[1],
         gids[2],
         gids[3],
-        numbers(pid),
+        numbers(process.pid()),
         numbers(pid),
         numbers(group.pgid),
         numbers(group.sid),

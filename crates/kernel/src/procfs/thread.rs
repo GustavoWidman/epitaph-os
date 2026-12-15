@@ -1,0 +1,197 @@
+//! What a debugger reads of a thread in `/proc/<pid>`: where it is in the
+//! kernel, what it was started with and held to, and its memory.
+
+use alloc::{
+    format,
+    string::{String, ToString},
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::fmt::Write;
+
+use abi::{Errno, Rlimit};
+use cred::Capability;
+use vfs::{FileOps, OpenFile, PollEvents, Result};
+
+use crate::{
+    arch::UserFrame,
+    calls,
+    process::{
+        trace::{access, memory},
+        Mm, Process, Thread, RLIMIT_COUNT, RLIM_INFINITY,
+    },
+    sched::{self, report, Task},
+};
+
+/// `EPERM` unless the caller could trace `thread`.
+pub(super) fn check_trace(process: &Arc<Process>, thread: &Thread) -> Result<()> {
+    match access::may_attach(process, &thread.cred(), access::Ids::Filesystem) {
+        true => Ok(()),
+        false => Err(Errno::EPERM),
+    }
+}
+
+/// `/proc/<pid>/syscall`: the call that the thread sleeps in with its
+/// arguments, then its stack pointer and program counter.
+pub(super) fn syscall(process: &Process, task: &Arc<Task>) -> String {
+    let Some(frame) = process.frame_of_sleeping(task) else {
+        return String::from("running\n");
+    };
+    let mut text = match frame.syscall_number() as i32 {
+        number if number >= 0 => {
+            let mut text = number.to_string();
+            for argument in frame.syscall_args() {
+                let _ = write!(text, " {argument:#x}");
+            }
+            text
+        }
+        _ => String::from("-1"),
+    };
+    let _ = writeln!(text, " {:#x} {:#x}", frame.sp(), frame.pc());
+    text
+}
+
+/// `/proc/<pid>/wchan`: what the thread sleeps in, by the name of its system
+/// call as the kernel has no names for its functions, or 0.
+pub(super) fn wait_channel(process: &Process, task: &Arc<Task>) -> String {
+    process
+        .frame_of_sleeping(task)
+        .and_then(|frame| {
+            let personality = process.personality();
+            let call = personality.decode_syscall(frame.syscall_number(), frame.syscall_args());
+            Some(call.ok()?.sysno.name().to_string())
+        })
+        .unwrap_or_else(|| String::from("0"))
+}
+
+/// `/proc/<pid>/stack`: the calls on the kernel stack of a thread that
+/// sleeps, as addresses in the kernel. Only for who has `CAP_SYS_ADMIN`.
+pub(super) fn stack(process: &Process, task: &Arc<Task>) -> Result<String> {
+    crate::process::require(Capability::SysAdmin).map_err(|_| Errno::EACCES)?;
+    let words: Vec<u64> = process.with_threads(|threads| {
+        // Only a thread in the list is sure to keep its stack.
+        match threads.iter().any(|thread| Arc::ptr_eq(thread, task)) {
+            true => report::stack(task).collect(),
+            false => Vec::new(),
+        }
+    });
+    let mut text = String::new();
+    for call in calls::among(words.into_iter()) {
+        let _ = writeln!(text, "[<0>] {call:#x}");
+    }
+    Ok(text)
+}
+
+/// `/proc/<pid>/limits`.
+pub(super) fn limits(process: &Process) -> String {
+    const NAMES: [(&str, &str); RLIMIT_COUNT] = [
+        ("Max cpu time", "seconds"),
+        ("Max file size", "bytes"),
+        ("Max data size", "bytes"),
+        ("Max stack size", "bytes"),
+        ("Max core file size", "bytes"),
+        ("Max resident set", "bytes"),
+        ("Max processes", "processes"),
+        ("Max open files", "files"),
+        ("Max locked memory", "bytes"),
+        ("Max address space", "bytes"),
+        ("Max file locks", "locks"),
+        ("Max pending signals", "signals"),
+        ("Max msgqueue size", "bytes"),
+        ("Max nice priority", ""),
+        ("Max realtime priority", ""),
+        ("Max realtime timeout", "us"),
+    ];
+    let shown = |limit| match limit {
+        RLIM_INFINITY => String::from("unlimited"),
+        limit => format!("{limit}"),
+    };
+    let mut text = format!(
+        "{:<25} {:<20} {:<20} {:<10}\n",
+        "Limit", "Soft Limit", "Hard Limit", "Units"
+    );
+    for (resource, (name, unit)) in NAMES.iter().enumerate() {
+        let Rlimit { rlim_cur, rlim_max } = process.rlimit(resource);
+        let (soft, hard) = (shown(rlim_cur), shown(rlim_max));
+        let _ = write!(text, "{name:<25} {soft:<20} {hard:<20} ");
+        let _ = match *unit {
+            "" => writeln!(text),
+            unit => writeln!(text, "{unit:<10}"),
+        };
+    }
+    text
+}
+
+/// The one-letter state that `stat` and `status` show of a thread, or of
+/// one that has ended and left only its id.
+pub(super) fn state(process: &Process, task: Option<&Arc<Task>>) -> (char, &'static str) {
+    let Some(task) = task else {
+        return ('Z', "Z (zombie)");
+    };
+    if task
+        .user()
+        .is_some_and(|thread| thread.trace().is_standing())
+    {
+        return ('t', "t (tracing stop)");
+    }
+    if let crate::process::Life::Stopped(_) = process.life() {
+        return ('T', "T (stopped)");
+    }
+    match task.state() {
+        sched::State::Running | sched::State::Runnable => ('R', "R (running)"),
+        sched::State::Blocked => ('S', "S (sleeping)"),
+        sched::State::Dead => ('X', "X (dead)"),
+    }
+}
+
+/// An opening of `/proc/<pid>/mem`: the memory that the process had then.
+/// Once nobody uses that any more, it is an empty file.
+pub(super) struct Memory(Weak<Mm>);
+
+impl Memory {
+    pub(super) fn of(thread: &Thread) -> Memory {
+        let mm = thread.live_mm();
+        Memory(mm.as_ref().map_or_else(Weak::new, Arc::downgrade))
+    }
+}
+
+/// What a copy of `copied` bytes of a buffer of `len` says. It fails only
+/// when it got nowhere.
+fn reached(copied: usize, len: usize) -> Result<usize> {
+    match copied {
+        0 if len != 0 => Err(Errno::EIO),
+        copied => Ok(copied),
+    }
+}
+
+impl FileOps for Memory {
+    fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> Result<usize> {
+        self.read_at(0, buf)
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> Result<usize> {
+        self.write_at(0, buf)
+    }
+
+    fn size(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        match self.0.upgrade() {
+            Some(mm) => reached(memory::peek(&mm, offset, buf), buf.len()),
+            None => Ok(0),
+        }
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        match self.0.upgrade() {
+            Some(mm) => reached(memory::poke(&mm, offset, buf), buf.len()),
+            None => Ok(0),
+        }
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
+    }
+}

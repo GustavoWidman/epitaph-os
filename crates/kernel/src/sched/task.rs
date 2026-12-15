@@ -300,6 +300,11 @@ impl Task {
         counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
 
+    /// Whether the task waits for something and no CPU is on its stack.
+    pub fn sleeps(&self) -> bool {
+        !self.on_cpu.load(Ordering::Acquire) && self.state() == State::Blocked
+    }
+
     pub fn switches(&self) -> Switches {
         Switches {
             voluntary: self.waits.load(Ordering::Relaxed),
