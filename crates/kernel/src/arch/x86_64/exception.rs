@@ -149,7 +149,7 @@ extern "C" fn x86_64_trap(frame: &mut TrapFrame) {
         if frame.is_from_user() {
             uaccess::close_user_pages();
         }
-        apic::handle_irq(vector);
+        crate::irq::on_interrupt_stack(|| apic::handle_irq(vector));
         if frame.is_from_user() {
             crate::trap::return_to_user(frame);
         }
