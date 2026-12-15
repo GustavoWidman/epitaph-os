@@ -11,7 +11,7 @@ use alloc::{
 };
 use core::{
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
 };
 
 use abi::Errno;
@@ -45,6 +45,26 @@ impl Range {
         let packed = (u32::from(low) << 16) | u32::from(high);
         self.0.store(packed, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+/// The first port that anyone may bind, Linux's
+/// `ip_unprivileged_port_start`.
+pub struct Unprivileged(AtomicU16);
+
+impl Default for Unprivileged {
+    fn default() -> Unprivileged {
+        Unprivileged(AtomicU16::new(1024))
+    }
+}
+
+impl Unprivileged {
+    pub fn start(&self) -> u16 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn set_start(&self, port: u16) {
+        self.0.store(port, Ordering::Relaxed);
     }
 }
 
