@@ -1,8 +1,12 @@
 use core::{
     array,
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{
+        AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    },
 };
+
+use ::sched::{ioprio, Rank, Scheduling};
 
 use super::{cputime::Counter, group::Place};
 use crate::{
@@ -64,9 +68,15 @@ pub struct Task {
     cpu: AtomicUsize,
     /// The CPUs the task may run on.
     affinity: AtomicU64,
-    /// How much the task gives way to others, -20 to 19: the length of its
-    /// time slice.
-    nice: AtomicI8,
+    /// A [`Scheduling`]. It changes under the `wake_lock`.
+    scheduling: AtomicU32,
+    /// The [`Rank`] that gives the task. It changes under the lock of the
+    /// CPU the task is on.
+    rank: AtomicU8,
+    /// The nanoseconds the task has left before another of its real-time
+    /// priority runs, which only `SCHED_RR` uses up.
+    pub(super) turn: AtomicI64,
+    io_priority: AtomicU16,
     /// Set while a CPU runs on the task's stack, from the switch to it
     /// until the switch away from it has finished; another CPU waits for
     /// it to clear before it switches to the task.
@@ -109,7 +119,7 @@ impl cgroup::cpu::Task for Task {
     }
 
     fn gives_way(&self) -> bool {
-        false
+        self.rank() == Rank::IDLE
     }
 }
 
@@ -130,7 +140,10 @@ impl Task {
             name,
             cpu: AtomicUsize::new(cpu),
             affinity: AtomicU64::new(CpuSet::ALL.0),
-            nice: AtomicI8::new(0),
+            scheduling: AtomicU32::new(Scheduling::DEFAULT.to_bits()),
+            rank: AtomicU8::new(Rank::ORDINARY.to_bits()),
+            turn: AtomicI64::new(super::ROUND.as_nanos() as i64),
+            io_priority: AtomicU16::new(ioprio::Priority::NONE.to_bits()),
             on_cpu: AtomicBool::new(false),
             wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Blocked as u8),
@@ -156,7 +169,10 @@ impl Task {
             name,
             cpu: AtomicUsize::new(cpu),
             affinity: AtomicU64::new(1 << cpu),
-            nice: AtomicI8::new(0),
+            scheduling: AtomicU32::new(Scheduling::DEFAULT.to_bits()),
+            rank: AtomicU8::new(Rank::NOTHING.to_bits()),
+            turn: AtomicI64::new(super::ROUND.as_nanos() as i64),
+            io_priority: AtomicU16::new(ioprio::Priority::NONE.to_bits()),
             on_cpu: AtomicBool::new(true),
             wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Running as u8),
@@ -212,14 +228,44 @@ impl Task {
         self.affinity.store(cpus.0, Ordering::Release);
     }
 
-    pub fn nice(&self) -> i32 {
-        self.nice.load(Ordering::Relaxed).into()
+    /// The rank that goes with the task's policy and priority; that of an
+    /// idle task is [`Rank::NOTHING`].
+    #[inline]
+    pub fn rank(&self) -> Rank {
+        Rank::from_bits(self.rank.load(Ordering::Relaxed))
     }
 
-    /// Takes effect with the task's next time slice.
-    pub fn set_nice(&self, nice: i32) {
-        self.nice
-            .store(nice.clamp(-20, 19) as i8, Ordering::Relaxed);
+    pub fn scheduling(&self) -> Scheduling {
+        Scheduling::from_bits(self.scheduling.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn store_scheduling(&self, scheduling: Scheduling) {
+        self.scheduling
+            .store(scheduling.to_bits(), Ordering::Relaxed);
+        self.rank
+            .store(scheduling.rank().to_bits(), Ordering::Relaxed);
+    }
+
+    /// How much the task gives way to others, -20 to 19: the length of its
+    /// time slice, from the next on.
+    pub fn nice(&self) -> i32 {
+        Scheduling::nice_of(self.scheduling.load(Ordering::Relaxed))
+    }
+
+    pub fn io_priority(&self) -> ioprio::Priority {
+        ioprio::Priority::from_bits(self.io_priority.load(Ordering::Relaxed))
+    }
+
+    pub fn set_io_priority(&self, priority: ioprio::Priority) {
+        self.io_priority
+            .store(priority.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Makes the task, which `parent` makes, one that starts as `parent`
+    /// says.
+    pub(super) fn inherit(&self, parent: &Task) {
+        self.store_scheduling(parent.scheduling().forked());
+        self.set_io_priority(parent.io_priority());
     }
 
     pub fn state(&self) -> State {

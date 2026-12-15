@@ -12,6 +12,8 @@ use core::{
     time::Duration,
 };
 
+use ::sched::Rank;
+
 use super::{CpuSched, Task};
 use crate::{
     percpu::{self, PerCpu},
@@ -176,7 +178,7 @@ impl CpuSched {
         }
         current.time.ticked(user);
         self.tick_group(current, user);
-        if !current.busy.swap(true, Ordering::Relaxed) {
+        if current.rank() == Rank::ORDINARY && !current.busy.swap(true, Ordering::Relaxed) {
             self.turn_busy(current);
         }
         self.ticks = self.ticks.wrapping_add(1);

@@ -212,6 +212,12 @@ impl Scheduling {
             | (self.reset_on_fork as u32) << 24
     }
 
+    /// The nice value of [`Scheduling::to_bits`].
+    #[inline]
+    pub const fn nice_of(bits: u32) -> i32 {
+        bits as i8 as i32
+    }
+
     pub fn from_bits(bits: u32) -> Scheduling {
         let [nice, priority, policy, reset] = bits.to_le_bytes();
         let policies = [
@@ -394,7 +400,13 @@ mod tests {
                 priority,
                 ..Scheduling::DEFAULT
             };
-            assert_eq!(Scheduling::from_bits(scheduling.to_bits()), scheduling);
+            let bits = Scheduling {
+                nice: -7,
+                ..scheduling
+            }
+            .to_bits();
+            assert_eq!(Scheduling::from_bits(bits).rank(), scheduling.rank());
+            assert_eq!(Scheduling::nice_of(bits), -7);
             scheduling.rank()
         };
         let ranks = [

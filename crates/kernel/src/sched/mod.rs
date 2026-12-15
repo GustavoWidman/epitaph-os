@@ -19,6 +19,7 @@
 
 mod cputime;
 mod group;
+mod policy;
 pub(crate) mod report;
 mod task;
 pub mod timer;
@@ -34,10 +35,11 @@ use core::{
 
 pub use cputime::{cpu_times, Sample, Split, TICK};
 pub use group::{set_place, Group, Place, Throttling};
+pub use policy::{set_scheduling, ROUND};
 pub use task::{State, Switches, Task, TaskId};
 pub use wait::WaitQueue;
 
-use ::cgroup::cpu::RunQueue;
+use ::{cgroup::cpu::RunQueue, sched::Rank};
 
 use crate::{
     arch::{Arch, Context, Cpu, CurrentArch, Platform, User},
@@ -61,7 +63,7 @@ const SLICES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_m
 /// The time slice of a task, a quarter longer for each step that it is less
 /// nice, so that tasks that compete for a CPU share it as they do on Linux
 /// wherever [`SLICES`] lets them.
-fn slice(nice: i32) -> Duration {
+pub fn slice(nice: i32) -> Duration {
     let mut nanos = TIME_SLICE.as_nanos() as u64;
     for _ in 0..nice.unsigned_abs() {
         nanos = match nice > 0 {
@@ -84,6 +86,7 @@ pub(crate) struct CpuSched {
     /// The number of the CPU.
     id: usize,
     queue: RunQueue<Group, Task>,
+    realtime: policy::Realtime,
     sleepers: BTreeMap<(Instant, TaskId), Arc<Task>>,
     timers: timer::Timers,
     /// When the current task's slice ends. It matters only while another
@@ -115,6 +118,7 @@ impl CpuSched {
         Self {
             id,
             queue: RunQueue::new(),
+            realtime: policy::Realtime::new(),
             sleepers: BTreeMap::new(),
             timers: timer::Timers::new(),
             slice_end: None,
@@ -138,7 +142,7 @@ impl CpuSched {
 
     /// When the timer interrupt has something to do next.
     fn next_deadline(&self) -> Instant {
-        let slice = self.slice_end.filter(|_| !self.queue.is_empty());
+        let slice = self.slice_end.filter(|_| self.waits());
         let sleeper = self.sleepers.first_key_value();
         // Each switch asks, so without a branch for each.
         [
@@ -260,7 +264,7 @@ fn new_task(
     ));
     task.store_affinity(cpus);
     if task.user().is_some() {
-        task.set_nice(current().nice());
+        task.inherit(&current());
     }
     Ok(task)
 }
@@ -287,7 +291,18 @@ pub fn exit() -> ! {
 /// Lets every other runnable task on this CPU run once before this one
 /// continues.
 pub fn yield_now() {
-    schedule();
+    match with_current(Task::rank).is_realtime() {
+        false => schedule(),
+        true => policy::end_turn(),
+    }
+}
+
+/// Lets others run that the current task waits for, whatever their rank.
+pub fn relax() {
+    match with_current(Task::rank).is_realtime() {
+        false => schedule(),
+        true => sleep(SLICES.0),
+    }
 }
 
 /// Yields if the time slice has run out, and stops while the limits of the
@@ -297,8 +312,10 @@ pub fn reschedule_if_needed() {
     if !cpu.need_resched.load(Ordering::Relaxed) {
         return;
     }
-    if cpu.starved.swap(false, Ordering::Relaxed) {
-        cpu.need_resched.store(false, Ordering::Relaxed);
+    // Another CPU clears `starved` before it asks for a switch, so one that
+    // asks now is heard.
+    cpu.need_resched.store(false, Ordering::SeqCst);
+    if cpu.starved.swap(false, Ordering::SeqCst) {
         group::stop_if_starved();
     } else {
         schedule();
@@ -371,6 +388,9 @@ fn choose_cpu(task: &Task, home: usize) -> usize {
     if let Some(cpu) = idle.first_from(me) {
         return cpu;
     }
+    if task.rank() != Rank::ORDINARY || policy::any_unusual() {
+        return policy::lowest(allowed, home).map_or(me, |(cpu, _)| cpu);
+    }
     if allowed.contains(home) {
         return home;
     }
@@ -379,16 +399,21 @@ fn choose_cpu(task: &Task, home: usize) -> usize {
 
 /// Puts a runnable task at the back of `cpu`'s queue, and tells that CPU
 /// when its queue was empty: it may be halted, or running a task whose
-/// slice does not count while nothing waits.
+/// slice does not count while nothing waits. It also hears of a task that
+/// goes before the one it runs.
 fn enqueue(cpu: &PerCpu, task: Arc<Task>) {
     let mut sched = cpu.sched.lock();
     task.set_cpu(cpu.id);
     task.set_state(State::Runnable);
-    let was_empty = sched.queue.is_empty();
+    let was_empty = !sched.waits();
+    let rank = task.rank();
     sched.add(task);
+    let running = cpu.rank();
+    let differs = ![Rank::NOTHING, rank].contains(&running);
+    let tell = differs && sched.meet(cpu, rank, running);
     if ptr::eq(cpu, percpu::this()) {
         sched.arm();
-    } else if was_empty {
+    } else if was_empty || tell {
         drop(sched);
         smp::kick(cpu);
     }
@@ -505,7 +530,7 @@ pub(crate) fn on_timer_interrupt(user: bool) {
         sched.ration(cpu, current, now);
     }
     // A slice that ends while nothing waits ends once something does.
-    if sched.slice_end.is_some_and(|end| end <= now) && !sched.queue.is_empty() {
+    if sched.slice_end.is_some_and(|end| end <= now) && sched.waits() {
         sched.slice_end = None;
         cpu.starved.store(false, Ordering::Relaxed);
         cpu.need_resched.store(true, Ordering::Relaxed);
@@ -542,6 +567,9 @@ pub(crate) fn rearm() {
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
     sched.arm();
+    drop(sched);
+    // The task this CPU runs may have got a lower rank.
+    policy::pull(cpu);
 }
 
 /// Has every CPU set its timer anew, as the clock got faster than when
@@ -594,7 +622,7 @@ fn schedule() {
     let prev_state = unsafe { (*prev).state() };
     let prev_idle = sched.is_idle(prev);
     let stays = prev_idle || unsafe { (*prev).affinity() }.contains(cpu.id);
-    if prev_state == State::Running && stays && sched.queue.is_empty() {
+    if prev_state == State::Running && stays && !sched.waits() {
         // A slice that is over stays so for the next task that comes.
         if !prev_idle && sched.slice_end.is_none() {
             sched.slice_end = Some(time::now());
@@ -623,7 +651,11 @@ fn schedule() {
         sched.leave(&prev, now);
         prev.busy.store(false, Ordering::Relaxed);
     }
-    let next = match sched.queue.pop(now.as_nanos()) {
+    let next = match sched.realtime.is_empty() {
+        true => sched.queue.pop(now.as_nanos()),
+        false => sched.pick(now),
+    };
+    let next = match next {
         Some(next) => next,
         None => sched.idle.clone().expect("scheduler not initialized"),
     };
@@ -638,12 +670,15 @@ fn schedule() {
     if next.is_placed() {
         sched.ration(cpu, &next, now);
     }
-    if next_idle {
-        IDLE.fetch_or(1 << cpu.id, Ordering::AcqRel);
-    } else if prev_idle {
-        IDLE.fetch_and(!(1 << cpu.id), Ordering::AcqRel);
+    let (was, rank) = (cpu.rank(), next.rank());
+    if rank != was {
+        cpu.set_rank(was, rank);
     }
-    sched.slice_end = (!next_idle).then(|| now + slice(next.nice()));
+    let spreads = was.is_realtime() || !sched.realtime.is_empty();
+    sched.slice_end = match rank == Rank::ORDINARY && !spreads {
+        true => Some(now + slice(next.nice())),
+        false => sched.unusual_slice(&next, now),
+    };
     if !next_idle && sched.tick.is_none() {
         sched.tick = Some(now + TICK);
     }
@@ -652,7 +687,7 @@ fn schedule() {
     CurrentArch::set_kernel_stack(&cpu.arch, next.kernel_stack_top());
     profile::follow(next_idle);
     sched.arm();
-    let waiting = !sched.queue.is_empty();
+    let waiting = sched.waits();
 
     let goes_on = Arc::ptr_eq(&prev, &next);
     let save = prev.saved_sp();
@@ -670,6 +705,9 @@ fn schedule() {
     drop(sched);
     if waiting {
         kick_idle_cpu(CpuSet::ALL);
+    }
+    if spreads {
+        policy::spread(cpu);
     }
 
     let next = unsafe { &*next };
@@ -766,11 +804,21 @@ fn steal(cpu: &PerCpu) -> Option<Arc<Task>> {
 /// keep a CPU busy count and move: one that wakes for a moment is nothing to
 /// spread. Runs every few ticks, so that tasks that never sleep spread over the CPUs and the
 /// weights of groups hold among those that compete on different ones.
+///
+/// A CPU that runs a real-time task has nothing to give to others: it takes
+/// none, and any that waits there is better off here.
 fn balance(cpu: &PerCpu) {
+    if cpu.rank().is_realtime() {
+        return;
+    }
+    let load = |cpu: &PerCpu, sched: &CpuSched| match sched.queue.load() {
+        1.. if cpu.rank().is_realtime() => u64::MAX,
+        load => load,
+    };
     let own = cpu.sched.lock().queue.load();
     let mut loads = [0; MAX_CPUS];
     for other in percpu::all().filter(|other| other.id != cpu.id) {
-        loads[other.id] = other.sched.lock().queue.load();
+        loads[other.id] = load(other, &other.sched.lock());
     }
     loop {
         let busiest = (0..MAX_CPUS).max_by_key(|&id| loads[id]).unwrap_or(0);
@@ -779,7 +827,7 @@ fn balance(cpu: &PerCpu) {
         };
         let taken = {
             let mut sched = other.sched.lock();
-            let room = sched.queue.load().saturating_sub(own);
+            let room = load(other, &sched).saturating_sub(own);
             let fits = |task: &Task| task.affinity().contains(cpu.id);
             let taken = sched.queue.take_lighter(room, fits);
             taken.inspect(|task| task.set_cpu(cpu.id))
@@ -801,8 +849,8 @@ pub fn idle() -> ! {
     loop {
         CurrentArch::cpu().disable_interrupts();
         let cpu = percpu::this();
-        let empty = cpu.sched.lock().queue.is_empty();
-        if empty {
+        let empty = !cpu.sched.lock().waits();
+        if empty && !policy::pull(cpu) {
             match steal(cpu) {
                 Some(task) => cpu.sched.lock().add(task),
                 None => {
