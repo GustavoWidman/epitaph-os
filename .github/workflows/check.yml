@@ -65,6 +65,10 @@ jobs:
           EPITAPH_TIMEOUT_SCALE: "4"
           EPITAPH_SHARED_HOST: "1"
         run: nix develop -c cargo xtask test --arch ${{ matrix.arch }} --json build/test-results.json
+      - name: Read every unit file of the NixOS machine
+        run: |
+          system=$(nix build --no-link --print-out-paths .#nixos-${{ matrix.arch }})
+          NIXOS_UNITS=$system/etc/systemd/system nix develop -c cargo test -p unit --test nixos --locked
       - name: Keep the boot logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
