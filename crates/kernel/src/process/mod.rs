@@ -778,10 +778,14 @@ impl Process {
     }
 
     /// The user registers of `task`, a thread of the process that sleeps in
-    /// the kernel; `None` for one that runs.
+    /// the kernel or is the caller; `None` for another that runs.
     pub fn frame_of_sleeping(&self, task: &Arc<Task>) -> Option<TrapFrame> {
         if let Some(frame) = task.user()?.trace.shown_frame() {
             return Some(frame);
+        }
+        if Arc::ptr_eq(current().task(), task) {
+            // SAFETY: the caller's own frame stays until it leaves the kernel.
+            return Some(unsafe { task.trap_frame().read_volatile() });
         }
         self.with_threads(|threads| {
             // Only a thread in the list is sure to keep its stack.
