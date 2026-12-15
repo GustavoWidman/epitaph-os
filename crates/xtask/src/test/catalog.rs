@@ -224,10 +224,14 @@ impl Image {
     }
 
     /// How long the runner gives one of its tests before it kills it. One of
-    /// the store's starts nix and syncs its database dozens of times.
+    /// the store's starts nix and syncs its database dozens of times. One of
+    /// the small machine's runs out of memory three times, before each of
+    /// which Linux reads the same pages from the disk over and over, for half
+    /// a minute when it is emulated.
     pub(crate) fn test_deadline(self) -> Duration {
         match self {
             Self::Store => Duration::from_secs(20),
+            Self::Pressure => Duration::from_secs(30),
             Self::Hello => Duration::from_secs(600),
             Self::Apps => Duration::from_secs(60),
             _ => Duration::from_secs(10),
