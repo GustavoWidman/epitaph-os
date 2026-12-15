@@ -103,6 +103,12 @@ pub(in crate::uring) struct Send {
 }
 
 impl Send {
+    /// How many bytes it holds besides itself.
+    pub fn weight(&self) -> u64 {
+        let to = self.to.as_ref().map_or(0, |_| size_of::<Name>());
+        self.exchange.memory.weight() + to as u64
+    }
+
     pub fn read(op: Op, sqe: &Sqe) -> Result<Send> {
         let is_zero_copy = matches!(op, Op::SEND_ZC | Op::SENDMSG_ZC);
         let is_message = matches!(op, Op::SENDMSG | Op::SENDMSG_ZC);
@@ -233,6 +239,12 @@ pub(in crate::uring) struct Receive {
 }
 
 impl Receive {
+    /// How many bytes it holds besides itself.
+    pub fn weight(&self) -> u64 {
+        let message = self.message.as_ref().map_or(0, |_| size_of::<Message>());
+        self.exchange.memory.weight() + message as u64
+    }
+
     pub fn read(op: Op, sqe: &Sqe) -> Result<Receive> {
         let modes = sqe.ioprio;
         let known = IORING_RECVSEND_POLL_FIRST | IORING_RECV_MULTISHOT | IORING_RECVSEND_BUNDLE;

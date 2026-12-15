@@ -481,6 +481,7 @@ impl Ring {
     }
 
     fn add_personality(&self) -> Result {
+        let room = Room::take(64)?;
         let mut all = self.personalities.lock();
         let next = match all.last_key_value() {
             Some((&last, _)) if last < u16::MAX => last + 1,
@@ -489,7 +490,7 @@ impl Ring {
                 .ok_or(Errno::ENOSPC)?,
             None => 1,
         };
-        all.insert(next, cred());
+        all.insert(next, (cred(), room));
         Ok(next.into())
     }
 

@@ -33,6 +33,7 @@ use crate::{
     sync::IrqSpinLock,
     time::Instant,
     uaccess,
+    uring::Room,
 };
 
 pub fn io_setup(requests: u32, context: u64) -> Result {
@@ -254,6 +255,8 @@ struct Transfer {
     offset: Option<i64>,
     manner: Manner,
     is_write: bool,
+    /// For the vectors.
+    _room: Option<Room>,
 }
 
 impl Transfer {
@@ -289,7 +292,7 @@ impl Transfer {
 fn transfer(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, is_write: bool) -> Result<()> {
     let manner = Manner::with_flags(&file, iocb.aio_rw_flags)?;
     if iocb.aio_flags & IOCB_FLAG_IOPRIO != 0 {
-        uring::check_priority(iocb.aio_reqprio as u16, || {
+        ::uring::check_priority(iocb.aio_reqprio as u16, || {
             capable(Capability::SysNice) || capable(Capability::SysAdmin)
         })?;
     }
@@ -305,6 +308,7 @@ fn transfer(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, is_write: bool) -> R
         IOCB_CMD_PREADV | IOCB_CMD_PWRITEV => Vectors::read(iocb.aio_buf, iocb.aio_nbytes)?,
         _ => Vectors::one(iocb.aio_buf, iocb.aio_nbytes),
     };
+    let room = Room::take_some(vectors.held())?;
     let offset = file.has_offsets().then_some(iocb.aio_offset);
     if offset.is_some_and(|offset| offset < 0) {
         return Err(Errno::EINVAL);
@@ -315,6 +319,7 @@ fn transfer(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, is_write: bool) -> R
         offset,
         manner,
         is_write,
+        _room: room,
     };
     match sched::attempt(|| transfer.start()) {
         Ok(Some(direct)) => Started::watch(reply, transfer, direct, Expected::new()),

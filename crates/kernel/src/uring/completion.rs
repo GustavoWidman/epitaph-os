@@ -2,7 +2,9 @@
 //!
 //! A result that finds the ring full is kept until the program has made
 //! room, after those that were kept before it, and a submission is refused
-//! while too many are. So none is ever lost.
+//! while too many are. So no request's result is ever lost. What else is
+//! posted, for another ring or to say that a file or a buffer is free again,
+//! is kept only as long as a submission would be taken.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
@@ -11,7 +13,7 @@ use abi::{uring::*, Errno};
 use uring::setup::{at, unread};
 use vfs::PollEvents;
 
-use super::{Result, Ring};
+use super::{Result, Ring, Room};
 use crate::{
     poll,
     process::{signal::Restart, work},
@@ -34,7 +36,11 @@ struct State {
     /// The index of the next entry, which the program gets to see a copy of.
     tail: u32,
     overflow: VecDeque<Completion>,
+    /// For what is in `overflow`.
+    room: Room,
 }
+
+const SIZE: u64 = size_of::<Completion>() as u64;
 
 /// A thread that waits for results.
 struct Waiter {
@@ -61,6 +67,7 @@ impl Completions {
             state: IrqSpinLock::new(State {
                 tail: 0,
                 overflow: VecDeque::new(),
+                room: Room(0),
             }),
             tail: AtomicU32::new(0),
             timeouts: AtomicU32::new(0),
@@ -132,9 +139,40 @@ impl Ring {
         if state.overflow.is_empty() && self.write(&mut state, entry) {
             return;
         }
+        self.keep_for_later(&mut state, entry);
+    }
+
+    fn keep_for_later(&self, state: &mut State, entry: Completion) {
+        state.room.insist(SIZE);
         state.overflow.push_back(entry);
         self.completions.is_overflown.store(true, Ordering::Release);
         self.raise(IORING_SQ_CQ_OVERFLOW);
+    }
+
+    /// Posts what is no request's result, as [`Ring::post`] does. `false` if
+    /// the program has left too many untaken: no submission would be refused
+    /// for this one.
+    pub(super) fn post_extra(&self, entry: Completion) -> bool {
+        let mut state = self.completions.state.lock();
+        if state.overflow.is_empty() && self.write(&mut state, entry) {
+            return true;
+        }
+        let has_room = !self.is_backlog_full(&state);
+        if has_room {
+            self.keep_for_later(&mut state, entry);
+        }
+        has_room
+    }
+
+    /// Tells the program that a result found no place at all.
+    pub(super) fn count_lost(&self) {
+        let lost = self.rings.word(at::CQ_OVERFLOW);
+        lost.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn is_backlog_full(&self, state: &State) -> bool {
+        let most = (4 * self.layout.cq_entries as usize).max(16384);
+        !state.overflow.is_empty() && Room::is_short() || state.overflow.len() >= most
     }
 
     /// Posts one of several results of a request, unless the ring is full:
@@ -155,7 +193,9 @@ impl Ring {
                 return;
             }
             state.overflow.pop_front();
+            state.room.shrink(SIZE);
         }
+        state.overflow = VecDeque::new();
         self.completions
             .is_overflown
             .store(false, Ordering::Release);
@@ -169,10 +209,9 @@ impl Ring {
             return Ok(());
         }
         self.make_up();
-        let kept = self.completions.state.lock().overflow.len();
-        match kept < (4 * self.layout.cq_entries as usize).max(16384) {
-            true => Ok(()),
-            false => Err(Errno::EBUSY),
+        match self.is_backlog_full(&self.completions.state.lock()) {
+            false => Ok(()),
+            true => Err(Errno::EBUSY),
         }
     }
 

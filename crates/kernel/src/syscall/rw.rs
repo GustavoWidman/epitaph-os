@@ -450,6 +450,14 @@ impl Vectors {
         }
     }
 
+    /// How many bytes of the kernel's they take elsewhere.
+    pub fn held(&self) -> u64 {
+        match self {
+            Vectors::One(_) => 0,
+            Vectors::Several(several) => (several.capacity() * size_of::<Iovec>()) as u64,
+        }
+    }
+
     /// Leaves out the first `bytes` of what they name.
     pub fn advance(&mut self, mut bytes: u64) {
         let vectors = match self {

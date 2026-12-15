@@ -36,6 +36,11 @@ pub(in crate::uring) struct Transfer {
 }
 
 impl Transfer {
+    /// How many bytes it holds besides itself.
+    pub fn weight(&self) -> u64 {
+        self.memory.weight()
+    }
+
     pub fn read(op: Op, sqe: &Sqe) -> Result<Transfer> {
         // Integrity data would come with it.
         if sqe.pad2 != 0 || sqe.addr3 != 0 {

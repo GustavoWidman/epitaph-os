@@ -56,12 +56,15 @@ impl<T> Drop for Node<T> {
             return;
         }
         if let Some(ring) = self.ring.upgrade() {
-            ring.post(Completion {
+            let is_posted = ring.post_extra(Completion {
                 user_data,
                 res: 0,
                 flags: 0,
             });
-            ring.announce(false);
+            match is_posted {
+                true => ring.announce(false),
+                false => ring.count_lost(),
+            }
         }
     }
 }
