@@ -1,8 +1,8 @@
 //! A machine between two networks forwards what one sends the other once it
 //! is told to, and tells a sender why a packet goes no further: its time is
-//! up, it is too big, nothing leads there, another router is nearer. It sends no more such errors than
-//! its limits allow, checks where packets come from, and passes the
-//! super-segments of TCP on to a link that takes smaller ones.
+//! up, it is too big, nothing leads there, another router is nearer. It sends
+//! no more such errors than its limits allow, checks where packets come from,
+//! and passes the super-segments of TCP on to a link that takes smaller ones.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
