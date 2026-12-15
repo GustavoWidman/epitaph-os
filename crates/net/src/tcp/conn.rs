@@ -47,6 +47,8 @@ pub struct Connection {
     local: SocketAddr,
     remote: SocketAddr,
     state: State,
+    /// The last one before `CLOSED`.
+    ended: State,
     error: Option<Error>,
 
     iss: Seq,
@@ -165,6 +167,7 @@ impl Connection {
             local,
             remote,
             state,
+            ended: State::Closed,
             error: None,
             iss,
             snd_una: iss,
@@ -280,6 +283,11 @@ impl Connection {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// The state in which the connection became `CLOSED`.
+    pub fn ended(&self) -> State {
+        self.ended
     }
 
     pub fn error(&self) -> Option<Error> {
@@ -470,6 +478,9 @@ impl Connection {
     }
 
     fn finish(&mut self, error: Option<Error>) -> Events {
+        if self.state != State::Closed {
+            self.ended = self.state;
+        }
         self.state = State::Closed;
         if error.is_some() {
             self.error = error;
@@ -1201,6 +1212,9 @@ impl Connection {
             } else {
                 self.stats.bytes_sent += length as u64;
             }
+        }
+        if seq < self.snd_max && end > seq {
+            out.resent(segments);
         }
         if seq < self.snd_max {
             // Karn: a retransmitted segment is not timed.

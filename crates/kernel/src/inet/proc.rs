@@ -1,6 +1,6 @@
 //! The text of `/proc/net` and of `/proc/sys/net`, in Linux's formats.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write,
     net::{IpAddr, SocketAddr},
@@ -9,6 +9,7 @@ use core::{
 
 use abi::Errno;
 
+use super::icmp::RawSocket;
 use crate::{namespace::Net, process};
 
 /// What one line of `/proc/net/tcp` or `/proc/net/udp` shows.
@@ -86,7 +87,7 @@ fn table(lines: impl Iterator<Item = SocketLine>, v6: bool, udp: bool) -> String
     out
 }
 
-fn tcp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
+pub(super) fn tcp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
     let listeners = net
         .inet
         .tcp
@@ -122,6 +123,33 @@ pub fn udp4(net: &Net) -> String {
 /// `/proc/net/udp6`.
 pub fn udp6(net: &Net) -> String {
     table(udp_lines(net), true, true)
+}
+
+fn raw_lines(net: &Net, ping: bool) -> impl Iterator<Item = SocketLine> {
+    let sockets = net.inet.raw.sockets();
+    let wanted = move |socket: &Arc<RawSocket>| socket.ping == ping;
+    let sockets = sockets.into_iter().filter(wanted);
+    sockets.map(|socket| socket.proc_entry())
+}
+
+/// `/proc/net/raw`
+pub fn raw4(net: &Net) -> String {
+    table(raw_lines(net, false), false, true)
+}
+
+/// `/proc/net/raw6`
+pub fn raw6(net: &Net) -> String {
+    table(raw_lines(net, false), true, true)
+}
+
+/// `/proc/net/icmp`: the ping sockets.
+pub fn icmp4(net: &Net) -> String {
+    table(raw_lines(net, true), false, true)
+}
+
+/// `/proc/net/icmp6`
+pub fn icmp6(net: &Net) -> String {
+    table(raw_lines(net, true), true, true)
 }
 
 /// `/proc/sys/net/ipv4/ip_local_port_range`.

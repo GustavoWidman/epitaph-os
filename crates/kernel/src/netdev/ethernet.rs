@@ -350,6 +350,7 @@ pub fn solicit(interface: &Interface, addr: IpAddr, to: Option<Mac>) {
             };
             let packet = ndp::solicitation(src, interface.mac, target, to.map(|_| target));
             let dst = to.unwrap_or_else(|| Mac::ipv6_multicast(ndp::solicited_node(target)));
+            inet::count_output(&interface.net, &packet);
             send(interface, dst, packet);
         }
     }
@@ -389,6 +390,7 @@ pub fn solicit_routers(interface: Arc<Interface>) {
         source: Some(interface.mac),
     };
     let packet = solicitation.packet(src, ndp::ALL_ROUTERS);
+    inet::count_output(&interface.net, &packet);
     send(&interface, Mac::ipv6_multicast(ndp::ALL_ROUTERS), packet);
     if sent < ROUTER_SOLICITATIONS {
         let at = crate::time::now() + SOLICITATION_INTERVAL;
@@ -454,10 +456,12 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
             };
             if src.is_unspecified() {
                 let packet = advert.packet(target, ndp::ALL_NODES);
+                inet::count_output(net, &packet);
                 send(interface, Mac::ipv6_multicast(ndp::ALL_NODES), packet);
                 return;
             }
             let packet = advert.packet(target, src);
+            inet::count_output(net, &packet);
             match source {
                 Some(mac) => send(interface, mac, packet),
                 None => {

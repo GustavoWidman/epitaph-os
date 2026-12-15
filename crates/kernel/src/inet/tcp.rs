@@ -25,14 +25,14 @@ use abi::{Errno, Ioctl};
 use net::{
     ip::{self, Datagram},
     tcp::{self, Config, Connection, Events, Segment, Seq, State as TcpState},
-    wire::tcp::Flags,
+    wire::{tcp::Flags, Malformed},
     Bytes,
 };
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
-    errno, filter::Filter, flow_hash, initial_sequence, now, ports::Entry, Common, Family, Path,
-    Queue, Sender, SEGMENT_LIMIT,
+    errno, filter::Filter, flow_hash, initial_sequence, now, ports::Entry, stats::Stat, Common,
+    Family, Path, Queue, Sender, SEGMENT_LIMIT,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -508,6 +508,7 @@ impl TcpSocket {
             now(),
         );
         connection.output(now(), &mut out.from(state.sender()));
+        tables.stats.count(false, Stat::TcpActiveOpens);
         state.phase = Phase::Connected(connection);
         self.arm(&mut state);
         Ok(())
@@ -1078,11 +1079,23 @@ impl TcpSocket {
         }
         if events.has(Events::ESTABLISHED) {
             if let Some(parent) = state.parent.take() {
+                self.net.inet.stats.count(false, Stat::TcpPassiveOpens);
                 after.to_parent = parent.upgrade();
                 after.orphaned = after.to_parent.is_none();
             }
         }
         if events.has(Events::CLOSED) {
+            if let Phase::Connected(connection) = &state.phase {
+                let stat = match connection.ended() {
+                    TcpState::SynSent | TcpState::SynReceived => Some(Stat::TcpAttemptFails),
+                    TcpState::Established | TcpState::CloseWait => Some(Stat::TcpEstablishedResets),
+                    _ => None,
+                };
+                // Once for a connection, which leaves the tables only once.
+                if let Some(stat) = stat.filter(|_| state.hashed.is_some()) {
+                    self.net.inet.stats.count(false, stat);
+                }
+            }
             if let Some(parent) = state.parent.take() {
                 if !events.has(Events::ESTABLISHED) {
                     after.parent_lost = parent.upgrade();
@@ -1221,6 +1234,9 @@ impl TcpSocket {
                 return;
             };
             if listen.queue.len() > listen.backlog || listen.half_open >= MAX_HALF_OPEN {
+                let stats = &self.net.inet.stats;
+                stats.count(false, Stat::ListenOverflows);
+                stats.count(false, Stat::ListenDrops);
                 return;
             }
             let flow = options.common.flow(ip::TCP, local, remote);
@@ -1493,10 +1509,19 @@ pub fn too_big(key: Key, sequence: u32, mtu: usize, out: &mut Queue) -> bool {
 
 /// A segment arriving for TCP on interface `index`.
 pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
-    let Ok(mut segment) = Segment::parse(datagram) else {
-        return;
-    };
     let net = out.net;
+    let stats = &net.inet.stats;
+    stats.count(false, Stat::TcpIn);
+    let mut segment = match Segment::parse(datagram) {
+        Ok(segment) => segment,
+        Err(error) => {
+            stats.count(false, Stat::TcpInErrors);
+            if error == Malformed::Checksum {
+                stats.count(false, Stat::TcpInChecksumErrors);
+            }
+            return;
+        }
+    };
     let arrived = Arrived {
         net,
         datagram,

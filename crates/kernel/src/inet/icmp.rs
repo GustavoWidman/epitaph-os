@@ -25,7 +25,7 @@ use net::{
     route::{scope, Flow, Kind as RouteKind},
     wire::{
         icmp::{self, Header},
-        ipv4, ipv6, ndp,
+        ipv4, ipv6, ndp, Malformed,
     },
     Bytes, Packet, Payload,
 };
@@ -34,6 +34,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 use super::{
     filter::Filter,
     settings,
+    stats::Stat,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
     Arrival, Asked, Common, Family, Queue, Sender,
 };
@@ -97,11 +98,13 @@ pub fn error(datagram: &Datagram, error: Error, index: u32, out: &mut Queue) {
         let rate = if src.is_ipv6() { rates.v6 } else { rates.v4 };
         let mut limiter = net.inet.limiter.lock();
         let redirect = matches!(error, Error::Redirect(_));
-        let allowed = limiter.allow_any(super::now(), &rates)
-            && (redirect
-                || limiter.allow(super::now(), super::peer_hash(src), settings::spacing(rate)));
-        if !allowed {
-            return;
+        let stats = &net.inet.stats;
+        if !limiter.allow_any(super::now(), &rates) {
+            return stats.count(src.is_ipv6(), Stat::IcmpOutLimitedGlobally);
+        }
+        let hash = super::peer_hash(src);
+        if !redirect && !limiter.allow(super::now(), hash, settings::spacing(rate)) {
+            return stats.count(src.is_ipv6(), Stat::IcmpOutLimitedByHost);
         }
     }
     let sender = Sender {
@@ -197,9 +200,19 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     if (datagram.protocol == ip::ICMPV6) != v6 {
         return;
     }
-    let Ok((header, payload)) = datagram.icmp() else {
-        return;
+    let stats = &out.net.inet.stats;
+    let (header, payload) = match datagram.icmp() {
+        Ok(parts) => parts,
+        Err(error) => {
+            stats.count(v6, Stat::IcmpIn);
+            stats.count(v6, Stat::IcmpInErrors);
+            if error == Malformed::Checksum {
+                stats.count(v6, Stat::IcmpInChecksumErrors);
+            }
+            return;
+        }
     };
+    stats.icmp(v6, false, header.kind);
     deliver_icmp(out.net, datagram, header, index);
     if v6
         && matches!(
@@ -580,15 +593,6 @@ impl RawSocket {
         self.ident.load(Ordering::Relaxed)
     }
 
-    pub fn inode_number(&self) -> u64 {
-        self.inode.ino
-    }
-
-    /// The bytes that wait to be received.
-    pub fn queued(&self) -> usize {
-        self.state.lock().inbox.queued()
-    }
-
     /// Gives a ping socket without an ident one.
     fn autobind(&self) -> Result<(), Errno> {
         if self.ping && self.ident() == 0 {
@@ -854,6 +858,28 @@ impl RawSocket {
     pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
         let remote = self.state.lock().remote.ok_or(Errno::ENOTCONN)?;
         Ok(SocketAddr::new(remote, 0))
+    }
+
+    /// A line of `/proc/net/raw` or `/proc/net/icmp`, where the protocol of a
+    /// raw socket stands for its port.
+    pub fn proc_entry(&self) -> super::proc::SocketLine {
+        let state = self.state.lock();
+        let port = if self.ping {
+            self.ident()
+        } else {
+            self.protocol.into()
+        };
+        super::proc::SocketLine {
+            local: SocketAddr::new(state.local.unwrap_or(self.family.any()), port),
+            remote: SocketAddr::new(state.remote.unwrap_or(self.family.any()), 0),
+            // `TCP_ESTABLISHED` for a connected socket, `TCP_CLOSE` else.
+            state: if state.remote.is_some() { 1 } else { 7 },
+            send_queue: 0,
+            receive_queue: state.inbox.queued() as u32,
+            uid: state.options.uid,
+            inode: self.inode.ino,
+            v6: self.family == Family::V6,
+        }
     }
 
     pub fn options(&self) -> Common {

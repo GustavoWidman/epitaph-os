@@ -1,0 +1,341 @@
+//! The `/proc/net` files with what [`super::stats`] counts, in Linux's
+//! formats. Programs find a number by its name, so the files leave out what
+//! nothing here can make other than zero, but for the fixed tables of
+//! `snmp`.
+
+use alloc::{format, string::String, vec::Vec};
+use core::fmt::Write;
+
+use net::{
+    conf::V4,
+    wire::{icmp, ndp},
+};
+
+use super::{
+    stats::{Stat, Stats},
+    Family,
+};
+use crate::namespace::Net;
+
+/// Two lines of a table, the names and the numbers.
+fn table(out: &mut String, name: &str, rows: &[(&str, i64)]) {
+    let names: Vec<&str> = rows.iter().map(|(name, _)| *name).collect();
+    let numbers: Vec<String> = rows.iter().map(|(_, n)| format!("{n}")).collect();
+    let _ = writeln!(out, "{name}: {}", names.join(" "));
+    let _ = writeln!(out, "{name}: {}", numbers.join(" "));
+}
+
+/// The established connections there are.
+fn established(net: &Net) -> usize {
+    const ESTABLISHED: u8 = 1;
+    const CLOSE_WAIT: u8 = 8;
+    let connections = net.inet.connections.all();
+    let there = |state| matches!(state, ESTABLISHED | CLOSE_WAIT);
+    connections
+        .iter()
+        .filter(|socket| there(socket.proc_entry().state))
+        .count()
+}
+
+/// The ICMP types that `snmp` names, in its order, and their numbers.
+const ICMP_V4: [(&str, u8); 11] = [
+    ("DestUnreachs", icmp::v4::DEST_UNREACHABLE),
+    ("TimeExcds", icmp::v4::TIME_EXCEEDED),
+    ("ParmProbs", 12),
+    ("SrcQuenchs", 4),
+    ("Redirects", icmp::v4::REDIRECT),
+    ("Echos", icmp::v4::ECHO_REQUEST),
+    ("EchoReps", icmp::v4::ECHO_REPLY),
+    ("Timestamps", 13),
+    ("TimestampReps", 14),
+    ("AddrMasks", 17),
+    ("AddrMaskReps", 18),
+];
+
+const ICMP_V6: [(&str, u8); 15] = [
+    ("DestUnreachs", icmp::v6::DEST_UNREACHABLE),
+    ("PktTooBigs", icmp::v6::PACKET_TOO_BIG),
+    ("TimeExcds", icmp::v6::TIME_EXCEEDED),
+    ("ParmProblems", icmp::v6::PARAMETER_PROBLEM),
+    ("Echos", icmp::v6::ECHO_REQUEST),
+    ("EchoReplies", icmp::v6::ECHO_REPLY),
+    ("GroupMembQueries", 130),
+    ("GroupMembResponses", 131),
+    ("GroupMembReductions", 132),
+    ("RouterSolicits", ndp::ROUTER_SOLICITATION),
+    ("RouterAdvertisements", ndp::ROUTER_ADVERTISEMENT),
+    ("NeighborSolicits", ndp::NEIGHBOR_SOLICITATION),
+    ("NeighborAdvertisements", ndp::NEIGHBOR_ADVERTISEMENT),
+    ("Redirects", 137),
+    ("MLDv2Reports", 143),
+];
+
+const UDP: [(&str, Option<Stat>); 9] = [
+    ("InDatagrams", Some(Stat::UdpIn)),
+    ("NoPorts", Some(Stat::UdpNoPorts)),
+    ("InErrors", Some(Stat::UdpInErrors)),
+    ("OutDatagrams", Some(Stat::UdpOut)),
+    ("RcvbufErrors", Some(Stat::UdpReceiveBufferErrors)),
+    ("SndbufErrors", None),
+    ("InCsumErrors", Some(Stat::UdpInChecksumErrors)),
+    ("IgnoredMulti", None),
+    ("MemErrors", None),
+];
+
+fn number(stats: &Stats, v6: bool, stat: Option<Stat>) -> i64 {
+    stat.map_or(0, |stat| stats.get(v6, stat) as i64)
+}
+
+/// `/proc/net/snmp`
+pub fn snmp(net: &Net) -> String {
+    let stats = &net.inet.stats;
+    let get = |stat| stats.get(false, stat) as i64;
+    let mut out = String::new();
+    let forwards = net.config().conf4.all.get(V4::Forwarding) != 0;
+    table(
+        &mut out,
+        "Ip",
+        &[
+            ("Forwarding", if forwards { 1 } else { 2 }),
+            ("DefaultTTL", net.inet.settings.default_ttl().into()),
+            ("InReceives", get(Stat::InReceives)),
+            ("InHdrErrors", get(Stat::InHeaderErrors)),
+            ("InAddrErrors", get(Stat::InAddressErrors)),
+            ("ForwDatagrams", get(Stat::OutForwarded)),
+            ("InUnknownProtos", get(Stat::InUnknownProtocols)),
+            ("InDiscards", 0),
+            ("InDelivers", get(Stat::InDelivers)),
+            ("OutRequests", get(Stat::OutRequests)),
+            ("OutDiscards", 0),
+            ("OutNoRoutes", get(Stat::OutNoRoutes)),
+            ("ReasmTimeout", 0),
+            ("ReasmReqds", get(Stat::ReassemblyNeeded)),
+            ("ReasmOKs", get(Stat::Reassembled)),
+            ("ReasmFails", get(Stat::ReassemblyFailed)),
+            ("FragOKs", get(Stat::Fragmented)),
+            ("FragFails", get(Stat::FragmentationFailed)),
+            ("FragCreates", get(Stat::FragmentsMade)),
+        ],
+    );
+    let mut rows: Vec<(String, i64)> = Vec::new();
+    for (name, stat) in [
+        ("InMsgs", Some(Stat::IcmpIn)),
+        ("InErrors", Some(Stat::IcmpInErrors)),
+        ("InCsumErrors", Some(Stat::IcmpInChecksumErrors)),
+    ] {
+        rows.push((name.into(), number(stats, false, stat)));
+    }
+    let types = |rows: &mut Vec<(String, i64)>, way: &str, out| {
+        for (name, kind) in ICMP_V4 {
+            let count = stats.icmp_of(false, out, kind) as i64;
+            rows.push((format!("{way}{name}"), count));
+        }
+    };
+    types(&mut rows, "In", false);
+    for (name, stat) in [
+        ("OutMsgs", Some(Stat::IcmpOut)),
+        ("OutErrors", None),
+        ("OutRateLimitGlobal", Some(Stat::IcmpOutLimitedGlobally)),
+        ("OutRateLimitHost", Some(Stat::IcmpOutLimitedByHost)),
+    ] {
+        rows.push((name.into(), number(stats, false, stat)));
+    }
+    types(&mut rows, "Out", true);
+    table(&mut out, "Icmp", &borrowed(&rows));
+    rows.clear();
+    for (way, sent) in [("In", false), ("Out", true)] {
+        for (kind, count) in stats.icmp_types(false, sent) {
+            rows.push((format!("{way}Type{kind}"), count as i64));
+        }
+    }
+    if !rows.is_empty() {
+        table(&mut out, "IcmpMsg", &borrowed(&rows));
+    }
+    table(
+        &mut out,
+        "Tcp",
+        &[
+            ("RtoAlgorithm", 1),
+            ("RtoMin", 200),
+            ("RtoMax", 120_000),
+            ("MaxConn", -1),
+            ("ActiveOpens", get(Stat::TcpActiveOpens)),
+            ("PassiveOpens", get(Stat::TcpPassiveOpens)),
+            ("AttemptFails", get(Stat::TcpAttemptFails)),
+            ("EstabResets", get(Stat::TcpEstablishedResets)),
+            ("CurrEstab", established(net) as i64),
+            ("InSegs", get(Stat::TcpIn)),
+            ("OutSegs", get(Stat::TcpOut)),
+            ("RetransSegs", get(Stat::TcpRetransmitted)),
+            ("InErrs", get(Stat::TcpInErrors)),
+            ("OutRsts", get(Stat::TcpOutResets)),
+            ("InCsumErrors", get(Stat::TcpInChecksumErrors)),
+        ],
+    );
+    table(
+        &mut out,
+        "Udp",
+        &UDP.map(|(name, stat)| (name, number(stats, false, stat))),
+    );
+    table(&mut out, "UdpLite", &UDP.map(|(name, _)| (name, 0)));
+    out
+}
+
+fn borrowed(rows: &[(String, i64)]) -> Vec<(&str, i64)> {
+    rows.iter().map(|(name, n)| (name.as_str(), *n)).collect()
+}
+
+/// `/proc/net/snmp6`
+pub fn snmp6(net: &Net) -> String {
+    let stats = &net.inet.stats;
+    let mut out = String::new();
+    let mut line = |name: &str, value: u64| {
+        let _ = writeln!(out, "{name:<32}\t{value}");
+    };
+    for (name, stat) in [
+        ("Ip6InReceives", Stat::InReceives),
+        ("Ip6InHdrErrors", Stat::InHeaderErrors),
+        ("Ip6InTooBigErrors", Stat::InTooBig),
+        ("Ip6InNoRoutes", Stat::InNoRoutes),
+        ("Ip6InAddrErrors", Stat::InAddressErrors),
+        ("Ip6InUnknownProtos", Stat::InUnknownProtocols),
+        ("Ip6InDelivers", Stat::InDelivers),
+        ("Ip6OutForwDatagrams", Stat::OutForwarded),
+        ("Ip6OutRequests", Stat::OutRequests),
+        ("Ip6OutNoRoutes", Stat::OutNoRoutes),
+        ("Ip6ReasmReqds", Stat::ReassemblyNeeded),
+        ("Ip6ReasmOKs", Stat::Reassembled),
+        ("Ip6ReasmFails", Stat::ReassemblyFailed),
+        ("Ip6FragOKs", Stat::Fragmented),
+        ("Ip6FragFails", Stat::FragmentationFailed),
+        ("Ip6FragCreates", Stat::FragmentsMade),
+        ("Ip6InOctets", Stat::InOctets),
+        ("Ip6OutOctets", Stat::OutOctets),
+        ("Icmp6InMsgs", Stat::IcmpIn),
+        ("Icmp6InErrors", Stat::IcmpInErrors),
+        ("Icmp6OutMsgs", Stat::IcmpOut),
+        ("Icmp6InCsumErrors", Stat::IcmpInChecksumErrors),
+        ("Icmp6OutRateLimitHost", Stat::IcmpOutLimitedByHost),
+    ] {
+        line(name, stats.get(true, stat));
+    }
+    for (way, sent) in [("In", false), ("Out", true)] {
+        for (name, kind) in ICMP_V6 {
+            let count = stats.icmp_of(true, sent, kind);
+            line(&format!("Icmp6{way}{name}"), count);
+        }
+    }
+    for (way, sent) in [("In", false), ("Out", true)] {
+        for (kind, count) in stats.icmp_types(true, sent) {
+            line(&format!("Icmp6{way}Type{kind}"), count);
+        }
+    }
+    for (name, stat) in UDP {
+        line(&format!("Udp6{name}"), number(stats, true, stat) as u64);
+    }
+    out
+}
+
+/// `/proc/net/netstat`: what Linux counts beyond the standard MIBs.
+pub fn netstat(net: &Net) -> String {
+    let stats = &net.inet.stats;
+    let get = |stat| stats.get(false, stat) as i64;
+    let mut out = String::new();
+    table(
+        &mut out,
+        "TcpExt",
+        &[
+            ("ListenOverflows", get(Stat::ListenOverflows)),
+            ("ListenDrops", get(Stat::ListenDrops)),
+        ],
+    );
+    table(
+        &mut out,
+        "IpExt",
+        &[
+            ("InNoRoutes", get(Stat::InNoRoutes)),
+            ("InOctets", get(Stat::InOctets)),
+            ("OutOctets", get(Stat::OutOctets)),
+        ],
+    );
+    out
+}
+
+/// The internet sockets that are in use, of one family.
+struct Used {
+    tcp: usize,
+    /// Connections that wait for late packets, and ones nobody has open.
+    waiting: usize,
+    orphans: usize,
+    udp: usize,
+    raw: usize,
+}
+
+impl Used {
+    fn of(net: &Net, family: Family) -> Used {
+        const TIME_WAIT: u8 = 6;
+        let v6 = family == Family::V6;
+        let mut used = Used {
+            tcp: 0,
+            waiting: 0,
+            orphans: 0,
+            udp: net
+                .inet
+                .udp
+                .sockets()
+                .iter()
+                .filter(|s| s.family == family)
+                .count(),
+            raw: net
+                .inet
+                .raw
+                .sockets()
+                .iter()
+                .filter(|s| s.family == family)
+                .count(),
+        };
+        for line in super::proc::tcp_lines(net).filter(|line| line.v6 == v6) {
+            match line.state {
+                TIME_WAIT => used.waiting += 1,
+                _ => {
+                    used.tcp += 1;
+                    used.orphans += usize::from(line.inode == 0);
+                }
+            }
+        }
+        used
+    }
+}
+
+/// `/proc/net/sockstat`
+pub fn sockstat(net: &Net) -> String {
+    let (v4, v6) = (Used::of(net, Family::V4), Used::of(net, Family::V6));
+    let all = |used: &Used| used.tcp - used.orphans + used.udp + used.raw;
+    let reassembler = net.inet.reassembler.lock();
+    let (pieces, held) = (reassembler.in_progress(), reassembler.held());
+    drop(reassembler);
+    let tcp = v4.tcp + v6.tcp;
+    format!(
+        "sockets: used {}\n\
+         TCP: inuse {} orphan {} tw {} alloc {tcp} mem 0\n\
+         UDP: inuse {} mem 0\n\
+         UDPLITE: inuse 0\n\
+         RAW: inuse {}\n\
+         FRAG: inuse {pieces} memory {held}\n",
+        all(&v4) + all(&v6),
+        v4.tcp,
+        v4.orphans + v6.orphans,
+        v4.waiting + v6.waiting,
+        v4.udp,
+        v4.raw,
+    )
+}
+
+/// `/proc/net/sockstat6`
+pub fn sockstat6(net: &Net) -> String {
+    let used = Used::of(net, Family::V6);
+    format!(
+        "TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse {}\nFRAG6: inuse 0 memory 0\n",
+        used.tcp, used.udp, used.raw,
+    )
+}

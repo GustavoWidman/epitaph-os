@@ -185,6 +185,9 @@ impl core::ops::BitOrAssign for Events {
 /// Where a connection's packets go.
 pub trait Output {
     fn send(&mut self, packet: Packet);
+
+    /// The last packet sent carries `segments` that went before.
+    fn resent(&mut self, _segments: u32) {}
 }
 
 impl Output for alloc::vec::Vec<Packet> {
