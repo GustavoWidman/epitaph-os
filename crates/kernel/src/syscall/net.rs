@@ -4,15 +4,22 @@
 //! control data between user memory and the canonical types of `unix`.
 
 use alloc::{sync::Arc, vec, vec::Vec};
+use core::ops::Deref;
 
 use abi::{
-    socket::*, AtFlags, Cmsghdr, Errno, Mmsghdr, Msghdr, OpenFlags, Pod, SocketOption, Ucred,
-    AT_FDCWD,
+    socket::*, AtFlags, Cmsghdr, Errno, Iovec, Mmsghdr, Msghdr, OpenFlags, Pod, SocketOption,
+    Ucred, AT_FDCWD,
 };
 use cred::{Capability, OVERFLOW_ID};
 use vfs::{Access, Dev, OpenFile};
 
-use super::{event::install, inet, link, rw::iovecs, with_caller, Result};
+use super::{
+    event,
+    inet::{self, Source},
+    link,
+    rw::iovecs,
+    with_caller, Result,
+};
 use crate::{
     fs::vfs,
     namespace::Net,
@@ -36,8 +43,58 @@ const CHUNK: usize = 1 << 20;
 const MAX_MESSAGES: u32 = 1024;
 const S_IFSOCK: u32 = 0o140000;
 
+/// A `struct sockaddr` copied out of user memory, for the socket it goes to
+/// to make sense of.
+#[derive(Clone)]
+pub(crate) struct Name {
+    bytes: [u8; Name::MOST],
+    length: usize,
+}
+
+impl Name {
+    /// `sizeof(struct sockaddr_storage)`.
+    const MOST: usize = 128;
+
+    pub fn read(address: u64, length: u32) -> Result<Name> {
+        let length = length as usize;
+        let mut bytes = [0; Name::MOST];
+        let room = bytes.get_mut(..length).ok_or(Errno::EINVAL)?;
+        uaccess::copy_from_user(address, room)?;
+        Ok(Name { bytes, length })
+    }
+
+    /// The one at `address`, unless that is null.
+    pub fn read_some(address: u64, length: u32) -> Result<Option<Name>> {
+        match address {
+            0 => Ok(None),
+            address => Name::read(address, length).map(Some),
+        }
+    }
+
+    /// The `AF_*` it starts with, unless it is too short to have one.
+    pub fn family(&self) -> Option<u32> {
+        let family = self.first_chunk().copied().map(u16::from_ne_bytes)?;
+        Some(u32::from(family))
+    }
+}
+
+impl Deref for Name {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+/// The control data of a message to send: its address and its length.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Control {
+    pub address: u64,
+    pub length: u64,
+}
+
 /// A socket of any family, as the calls that take any find it.
-enum AnySocket {
+pub(crate) enum AnySocket {
     Inet(crate::inet::Socket),
     Link(link::Socket),
     Unix(Arc<Socket>),
@@ -45,32 +102,191 @@ enum AnySocket {
 
 fn socket_of(fd: i32) -> Result<(Arc<OpenFile>, AnySocket)> {
     let file = current().thread().files().get(fd)?;
-    let socket = if let Some(socket) = crate::inet::Socket::of(&file) {
-        AnySocket::Inet(socket)
-    } else if let Some(socket) = file.ops_as::<Socket>() {
-        AnySocket::Unix(socket)
-    } else {
-        AnySocket::Link(link::of(&file).ok_or(Errno::ENOTSOCK)?)
-    };
+    let socket = AnySocket::of(&file)?;
     Ok((file, socket))
 }
 
 impl AnySocket {
-    fn send_message(&self, file: &OpenFile, header: &Msghdr, raw_flags: u32) -> Result {
+    /// The socket that `file` is.
+    pub fn of(file: &Arc<OpenFile>) -> Result<AnySocket> {
+        Ok(if let Some(socket) = crate::inet::Socket::of(file) {
+            AnySocket::Inet(socket)
+        } else if let Some(socket) = file.ops_as::<Socket>() {
+            AnySocket::Unix(socket)
+        } else {
+            AnySocket::Link(link::of(file).ok_or(Errno::ENOTSOCK)?)
+        })
+    }
+
+    pub fn bind(self, name: &Name) -> Result {
+        let socket = match self {
+            AnySocket::Inet(socket) => return inet::bind(socket, name),
+            AnySocket::Link(socket) => return link::bind(&socket, name),
+            AnySocket::Unix(socket) => socket,
+        };
+        socket.bind(address_in(name)?, |path| {
+            with_caller(|caller| {
+                let mode = S_IFSOCK | 0o777;
+                vfs().mknodat(caller, AT_FDCWD, path, mode, Dev::default())?;
+                vfs().lookup(caller, AT_FDCWD, path, AtFlags::AT_SYMLINK_NOFOLLOW)
+            })
+        })?;
+        Ok(0)
+    }
+
+    pub fn listen(self, backlog: i32) -> Result {
+        let socket = match self {
+            AnySocket::Inet(socket) => return inet::listen(socket, backlog),
+            AnySocket::Link(_) => return Err(Errno::EOPNOTSUPP),
+            AnySocket::Unix(socket) => socket,
+        };
+        let backlog = usize::try_from(backlog).map_or(MAX_BACKLOG, |b| b.min(MAX_BACKLOG));
+        socket.listen(backlog)?;
+        Ok(0)
+    }
+
+    pub fn connect(self, file: &OpenFile, name: &Name) -> Result {
+        let socket = match self {
+            AnySocket::Inet(socket) => return inet::connect(file, socket, name),
+            AnySocket::Link(socket) => return link::connect(&socket, name),
+            AnySocket::Unix(socket) => socket,
+        };
+        if socket.kind() == Kind::Datagram && name.family() == Some(AF_UNSPEC) {
+            socket.disconnect();
+            return Ok(0);
+        }
+        let target = find(&socket, &address_in(name)?)?;
+        socket.connect(target, file.nonblocking())?;
+        Ok(0)
+    }
+
+    /// Takes the next connection, writes its peer's address to `address`, and
+    /// returns it open as the `SOCK_*` in `flags` say, without a descriptor.
+    pub fn accept(
+        &self,
+        file: &OpenFile,
+        address: u64,
+        length: u64,
+        flags: u32,
+    ) -> Result<Arc<OpenFile>> {
+        if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let nonblocking = flags & SOCK_NONBLOCK != 0;
+        let socket = match self {
+            AnySocket::Inet(socket) => {
+                return inet::accept(file, socket, address, length, nonblocking)
+            }
+            AnySocket::Link(_) => return Err(Errno::EOPNOTSUPP),
+            AnySocket::Unix(socket) => socket,
+        };
+        let server = socket.accept(file.nonblocking())?;
+        let peer = server.peer_address().unwrap_or_default();
+        let server = event::open(server, nonblocking)?;
+        write_address(address, length, &peer)?;
+        Ok(server)
+    }
+
+    pub fn shutdown(self, how: u32) -> Result {
+        let socket = match self {
+            AnySocket::Inet(socket) => return inet::shutdown(socket, how),
+            AnySocket::Link(_) => return Err(Errno::EOPNOTSUPP),
+            AnySocket::Unix(socket) => socket,
+        };
+        socket.shutdown(how)?;
+        Ok(0)
+    }
+
+    /// Sends one message: the bytes of `source`, to `to` when given.
+    pub fn send(
+        &self,
+        file: &OpenFile,
+        source: Source,
+        to: Option<&Name>,
+        control: Control,
+        raw_flags: u32,
+    ) -> Result {
         match self {
-            AnySocket::Inet(socket) => inet::send_message(file, socket, header, raw_flags),
-            AnySocket::Link(socket) => link::send_message(socket, header, raw_flags),
-            AnySocket::Unix(socket) => send_message(file, socket, header, raw_flags),
+            AnySocket::Inet(socket) => inet::send(file, socket, &source, to, raw_flags),
+            AnySocket::Link(socket) => link::send(socket, &source, to, raw_flags),
+            AnySocket::Unix(socket) => {
+                let to = to.map(|name| address_in(name)).transpose()?;
+                let ancillary = read_control(control)?;
+                let data = source.gather(0, source.len().min(CHUNK))?;
+                send(file, socket, &data, ancillary, to.as_ref(), raw_flags)
+            }
         }
     }
 
-    /// Receives one message into the vectors and buffers `header` names,
-    /// and updates `header` for the caller to write back.
-    fn receive_message(&self, file: &OpenFile, header: &mut Msghdr, raw_flags: u32) -> Result {
+    fn send_message(&self, file: &OpenFile, header: &Msghdr, raw_flags: u32) -> Result {
+        let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
+        let to = Name::read_some(header.msg_name, header.msg_namelen)?;
+        let control = Control {
+            address: header.msg_control,
+            length: header.msg_controllen,
+        };
+        let source = Source::Vectors(&vectors);
+        self.send(file, source, to.as_ref(), control, raw_flags)
+    }
+
+    /// Receives `length` bytes into the buffer at `buf`, and the sender's
+    /// address into the one at `address`.
+    pub fn receive(
+        &self,
+        file: &OpenFile,
+        (buf, length): (u64, u64),
+        raw_flags: u32,
+        (address, address_length): (u64, u64),
+    ) -> Result {
+        let socket = match self {
+            AnySocket::Inet(socket) => {
+                return inet::recvfrom(
+                    file,
+                    socket,
+                    buf,
+                    length,
+                    raw_flags,
+                    address,
+                    address_length,
+                )
+            }
+            AnySocket::Link(socket) => {
+                return link::recvfrom(
+                    file,
+                    socket,
+                    buf,
+                    length,
+                    raw_flags,
+                    address,
+                    address_length,
+                )
+            }
+            AnySocket::Unix(socket) => socket,
+        };
+        let mut data = vec![0u8; (length as usize).min(CHUNK)];
+        let received = socket.recv(&mut data, flags(raw_flags)?, file.nonblocking())?;
+        uaccess::copy_to_user(buf, &data[..received.copied])?;
+        write_address(address, address_length, &received.from)?;
+        Ok(reported_length(&received, raw_flags))
+    }
+
+    /// Receives one message into `vectors` and the name and control buffers
+    /// `header` names, and updates `header` for the caller to write back.
+    pub fn receive_message(
+        &self,
+        file: &OpenFile,
+        vectors: &[Iovec],
+        header: &mut Msghdr,
+        raw_flags: u32,
+    ) -> Result {
         match self {
-            AnySocket::Inet(socket) => inet::receive_message(file, socket, header, raw_flags),
-            AnySocket::Link(socket) => link::receive_message(file, socket, header, raw_flags),
-            AnySocket::Unix(socket) => receive_message(file, socket, header, raw_flags),
+            AnySocket::Inet(socket) => {
+                inet::receive_message(file, socket, vectors, header, raw_flags)
+            }
+            AnySocket::Link(socket) => {
+                link::receive_message(file, socket, vectors, header, raw_flags)
+            }
+            AnySocket::Unix(socket) => receive_message(file, socket, vectors, header, raw_flags),
         }
     }
 }
@@ -98,7 +314,8 @@ fn check_family(domain: u32, protocol: u32) -> Result<()> {
     Ok(())
 }
 
-pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
+/// A new socket, open without a descriptor.
+pub(crate) fn open_socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>> {
     if inet::is_inet(domain) {
         return inet::socket(domain, raw_type, protocol);
     }
@@ -106,9 +323,14 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
         return link::socket(domain, raw_type, protocol);
     }
     check_family(domain, protocol)?;
-    let (kind, nonblocking, cloexec) = kind_and_flags(raw_type)?;
-    let socket = Socket::new(kind, Net::current());
-    install(socket, nonblocking, cloexec)
+    let (kind, nonblocking, _) = kind_and_flags(raw_type)?;
+    event::open(Socket::new(kind, Net::current()), nonblocking)
+}
+
+pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
+    let file = open_socket(domain, raw_type, protocol)?;
+    let cloexec = raw_type & SOCK_CLOEXEC != 0;
+    Ok(current().thread().files().insert(file, cloexec)? as u64)
 }
 
 pub fn socketpair(domain: u32, raw_type: u32, protocol: u32, fds: u64) -> Result {
@@ -119,8 +341,8 @@ pub fn socketpair(domain: u32, raw_type: u32, protocol: u32, fds: u64) -> Result
     let (kind, nonblocking, cloexec) = kind_and_flags(raw_type)?;
     let (a, b) = Socket::pair(kind);
     let files = current().thread().files();
-    let first = install(a, nonblocking, cloexec)? as i32;
-    let second = match install(b, nonblocking, cloexec) {
+    let first = event::install(a, nonblocking, cloexec)? as i32;
+    let second = match event::install(b, nonblocking, cloexec) {
         Ok(fd) => fd as i32,
         Err(err) => {
             let _ = files.close(first);
@@ -135,18 +357,15 @@ pub fn socketpair(domain: u32, raw_type: u32, protocol: u32, fds: u64) -> Result
     Ok(0)
 }
 
-/// A `sockaddr_un` from user memory.
-fn read_address(address: u64, length: u32) -> Result<Address> {
-    let length = length as usize;
-    if !(PATH_OFFSET..=SOCKADDR_UN).contains(&length) {
+/// What the `sockaddr_un` in `bytes` names.
+fn address_in(bytes: &[u8]) -> Result<Address> {
+    if !(PATH_OFFSET..=SOCKADDR_UN).contains(&bytes.len()) {
         return Err(Errno::EINVAL);
     }
-    let mut bytes = [0u8; SOCKADDR_UN];
-    uaccess::copy_from_user(address, &mut bytes[..length])?;
     if u32::from(u16::from_ne_bytes([bytes[0], bytes[1]])) != AF_UNIX {
         return Err(Errno::EINVAL);
     }
-    let name = &bytes[PATH_OFFSET..length];
+    let name = &bytes[PATH_OFFSET..];
     Ok(match name {
         [] => Address::Unnamed,
         [0, rest @ ..] => Address::Abstract(rest.to_vec()),
@@ -190,75 +409,24 @@ fn find(from: &Socket, address: &Address) -> Result<Arc<Socket>> {
 }
 
 pub fn bind(fd: i32, address: u64, length: u32) -> Result {
-    let socket = match socket_of(fd)? {
-        (_, AnySocket::Inet(socket)) => return inet::bind(socket, address, length),
-        (_, AnySocket::Link(socket)) => return link::bind(&socket, address, length),
-        (_, AnySocket::Unix(socket)) => socket,
-    };
-    let name = read_address(address, length)?;
-    socket.bind(name, |path| {
-        with_caller(|caller| {
-            let mode = S_IFSOCK | 0o777;
-            vfs().mknodat(caller, AT_FDCWD, path, mode, Dev::default())?;
-            vfs().lookup(caller, AT_FDCWD, path, AtFlags::AT_SYMLINK_NOFOLLOW)
-        })
-    })?;
-    Ok(0)
+    let (_, socket) = socket_of(fd)?;
+    socket.bind(&Name::read(address, length)?)
 }
 
 pub fn listen(fd: i32, backlog: i32) -> Result {
-    let socket = match socket_of(fd)? {
-        (_, AnySocket::Inet(socket)) => return inet::listen(socket, backlog),
-        (_, AnySocket::Link(_)) => return Err(Errno::EOPNOTSUPP),
-        (_, AnySocket::Unix(socket)) => socket,
-    };
-    let backlog = usize::try_from(backlog).map_or(MAX_BACKLOG, |b| b.min(MAX_BACKLOG));
-    socket.listen(backlog)?;
-    Ok(0)
+    socket_of(fd)?.1.listen(backlog)
 }
 
 pub fn connect(fd: i32, address: u64, length: u32) -> Result {
-    let (file, socket) = match socket_of(fd)? {
-        (file, AnySocket::Inet(socket)) => return inet::connect(&file, socket, address, length),
-        (_, AnySocket::Link(socket)) => return link::connect(&socket, address, length),
-        (file, AnySocket::Unix(socket)) => (file, socket),
-    };
-    if socket.kind() == Kind::Datagram && length as usize >= PATH_OFFSET {
-        let family: [u8; PATH_OFFSET] = uaccess::read(address)?;
-        if u32::from(u16::from_ne_bytes(family)) == AF_UNSPEC {
-            socket.disconnect();
-            return Ok(0);
-        }
-    }
-    let name = read_address(address, length)?;
-    let target = find(&socket, &name)?;
-    socket.connect(target, file.nonblocking())?;
-    Ok(0)
+    let (file, socket) = socket_of(fd)?;
+    socket.connect(&file, &Name::read(address, length)?)
 }
 
 pub fn accept4(fd: i32, address: u64, length: u64, flags: u32) -> Result {
-    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let (file, socket) = match socket_of(fd)? {
-        (file, AnySocket::Inet(socket)) => {
-            return inet::accept4(&file, socket, address, length, flags)
-        }
-        (_, AnySocket::Link(_)) => return Err(Errno::EOPNOTSUPP),
-        (file, AnySocket::Unix(socket)) => (file, socket),
-    };
-    let server = socket.accept(file.nonblocking())?;
-    let peer = server.peer_address().unwrap_or_default();
-    let fd = install(
-        server,
-        flags & SOCK_NONBLOCK != 0,
-        flags & SOCK_CLOEXEC != 0,
-    )?;
-    if let Err(err) = write_address(address, length, &peer) {
-        let _ = current().thread().files().close(fd as i32);
-        return Err(err);
-    }
-    Ok(fd)
+    let (file, socket) = socket_of(fd)?;
+    let child = socket.accept(&file, address, length, flags)?;
+    let cloexec = flags & SOCK_CLOEXEC != 0;
+    Ok(current().thread().files().insert(child, cloexec)? as u64)
 }
 
 pub fn getsockname(fd: i32, address: u64, length: u64) -> Result {
@@ -282,13 +450,7 @@ pub fn getpeername(fd: i32, address: u64, length: u64) -> Result {
 }
 
 pub fn shutdown(fd: i32, how: u32) -> Result {
-    let socket = match socket_of(fd)? {
-        (_, AnySocket::Inet(socket)) => return inet::shutdown(socket, how),
-        (_, AnySocket::Link(_)) => return Err(Errno::EOPNOTSUPP),
-        (_, AnySocket::Unix(socket)) => socket,
-    };
-    socket.shutdown(how)?;
-    Ok(0)
+    socket_of(fd)?.1.shutdown(how)
 }
 
 /// Writes an option value cut to the length at `length`, and its whole
@@ -448,37 +610,10 @@ pub fn sendto(
     address: u64,
     address_length: u32,
 ) -> Result {
-    let (file, socket) = match socket_of(fd)? {
-        (file, AnySocket::Inet(socket)) => {
-            return inet::sendto(
-                &file,
-                socket,
-                buf,
-                length,
-                raw_flags,
-                address,
-                address_length,
-            )
-        }
-        (_, AnySocket::Link(socket)) => {
-            return link::sendto(&socket, buf, length, raw_flags, address, address_length)
-        }
-        (file, AnySocket::Unix(socket)) => (file, socket),
-    };
-    let to = match address {
-        0 => None,
-        address => Some(read_address(address, address_length)?),
-    };
-    let mut data = vec![0u8; (length as usize).min(CHUNK)];
-    uaccess::copy_from_user(buf, &mut data)?;
-    send(
-        &file,
-        &socket,
-        &data,
-        Ancillary::default(),
-        to.as_ref(),
-        raw_flags,
-    )
+    let (file, socket) = socket_of(fd)?;
+    let to = Name::read_some(address, address_length)?;
+    let source = Source::Buffer(buf, length as usize);
+    socket.send(&file, source, to.as_ref(), Control::default(), raw_flags)
 }
 
 pub fn recvfrom(
@@ -489,36 +624,9 @@ pub fn recvfrom(
     address: u64,
     address_length: u64,
 ) -> Result {
-    let (file, socket) = match socket_of(fd)? {
-        (file, AnySocket::Inet(socket)) => {
-            return inet::recvfrom(
-                &file,
-                socket,
-                buf,
-                length,
-                raw_flags,
-                address,
-                address_length,
-            )
-        }
-        (file, AnySocket::Link(socket)) => {
-            return link::recvfrom(
-                &file,
-                &socket,
-                buf,
-                length,
-                raw_flags,
-                address,
-                address_length,
-            )
-        }
-        (file, AnySocket::Unix(socket)) => (file, socket),
-    };
-    let mut data = vec![0u8; (length as usize).min(CHUNK)];
-    let received = socket.recv(&mut data, flags(raw_flags)?, file.nonblocking())?;
-    uaccess::copy_to_user(buf, &data[..received.copied])?;
-    write_address(address, address_length, &received.from)?;
-    Ok(reported_length(&received, raw_flags))
+    let (file, socket) = socket_of(fd)?;
+    let from = (address, address_length);
+    socket.receive(&file, (buf, length), raw_flags, from)
 }
 
 /// What a receive returns: the bytes copied, or with `MSG_TRUNC` the
@@ -537,7 +645,7 @@ const fn cmsg_align(length: usize) -> usize {
 }
 
 /// The descriptors and credentials in a message's control data.
-fn read_control(address: u64, length: u64) -> Result<Ancillary> {
+fn read_control(Control { address, length }: Control) -> Result<Ancillary> {
     let mut ancillary = Ancillary::default();
     if address == 0 || length == 0 {
         return Ok(ancillary);
@@ -616,33 +724,6 @@ fn claimed_cred(claimed: Ucred) -> Result<Sender> {
     } else {
         Err(Errno::EPERM)
     }
-}
-
-/// Gathers a message's vectors into one buffer.
-fn gather(header: &Msghdr) -> Result<Vec<u8>> {
-    let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
-    let total = vectors.iter().map(|v| v.iov_len).sum::<u64>() as usize;
-    let mut data = vec![0u8; total.min(CHUNK)];
-    let mut at = 0;
-    for vector in vectors {
-        if at == data.len() {
-            break;
-        }
-        let take = (vector.iov_len as usize).min(data.len() - at);
-        uaccess::copy_from_user(vector.iov_base, &mut data[at..at + take])?;
-        at += take;
-    }
-    Ok(data)
-}
-
-fn send_message(file: &OpenFile, socket: &Socket, header: &Msghdr, raw_flags: u32) -> Result {
-    let to = match header.msg_name {
-        0 => None,
-        address => Some(read_address(address, header.msg_namelen)?),
-    };
-    let ancillary = read_control(header.msg_control, header.msg_controllen)?;
-    let data = gather(header)?;
-    send(file, socket, &data, ancillary, to.as_ref(), raw_flags)
 }
 
 pub fn sendmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
@@ -731,11 +812,11 @@ fn write_control(header: &Msghdr, received: Received, raw_flags: u32) -> Result<
 fn receive_message(
     file: &OpenFile,
     socket: &Socket,
+    vectors: &[Iovec],
     header: &mut Msghdr,
     raw_flags: u32,
 ) -> Result {
     let flags = flags(raw_flags)?;
-    let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
     let total = vectors.iter().map(|v| v.iov_len).sum::<u64>() as usize;
     let mut data = vec![0u8; total.min(CHUNK)];
     let received = socket.recv(&mut data, flags, file.nonblocking())?;
@@ -791,7 +872,8 @@ fn address_bytes(name: &Address, out: &mut [u8; SOCKADDR_UN]) -> usize {
 pub fn recvmsg(fd: i32, message: u64, raw_flags: u32) -> Result {
     let (file, socket) = socket_of(fd)?;
     let mut header: Msghdr = uaccess::read(message)?;
-    let length = socket.receive_message(&file, &mut header, raw_flags)?;
+    let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
+    let length = socket.receive_message(&file, &vectors, &mut header, raw_flags)?;
     uaccess::write(message, &header)?;
     Ok(length)
 }
@@ -813,7 +895,8 @@ pub fn recvmmsg(fd: i32, messages: u64, count: u32, raw_flags: u32, timeout: u64
     for index in 0..count.min(MAX_MESSAGES) {
         let at = messages + u64::from(index) * size_of::<Mmsghdr>() as u64;
         let result = uaccess::read::<Mmsghdr>(at).and_then(|mut entry| {
-            let length = socket.receive_message(&file, &mut entry.msg_hdr, raw_flags)?;
+            let vectors = iovecs(entry.msg_hdr.msg_iov, entry.msg_hdr.msg_iovlen)?;
+            let length = socket.receive_message(&file, &vectors, &mut entry.msg_hdr, raw_flags)?;
             entry.msg_len = length as u32;
             uaccess::write(at, &entry)?;
             Ok(())
