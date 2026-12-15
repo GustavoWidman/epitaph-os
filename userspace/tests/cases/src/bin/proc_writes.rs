@@ -3,6 +3,7 @@
 use std::fmt::Display;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 
 use cases::fail;
 use cases::identity::expect;
@@ -37,6 +38,16 @@ fn main() {
         program,
     );
     must(fs::write(program, before), program);
+
+    // Below 0, a machine that panics resets at once.
+    let timeout = "/proc/sys/kernel/panic";
+    let before = must(fs::read_to_string(timeout), timeout);
+    must(fs::write(timeout, "-1\n"), timeout);
+    let set = fs::read_to_string(timeout).ok();
+    expect(set, Some("-1\n".into()), timeout);
+    must(fs::write(timeout, before), timeout);
+    let trigger = must(fs::metadata("/proc/sysrq-trigger"), "/proc/sysrq-trigger");
+    expect(trigger.mode() & 0o7777, 0o200, "who may ask the kernel");
 
     let directory = text("/proc/sys/kernel");
     let writes = call(Sys::faccessat2, [CWD, at(&directory), W_OK, 0]);

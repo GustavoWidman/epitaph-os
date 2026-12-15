@@ -101,6 +101,10 @@ enum File {
         write: Option<Control>,
         ino: u64,
     },
+    Trigger {
+        write: Control,
+        ino: u64,
+    },
     /// How many namespaces of a kind each user of the caller's user
     /// namespace may have.
     Limit {
@@ -145,6 +149,8 @@ enum Entry {
     File(fn() -> String),
     /// A file that also takes writes, such as `/proc/sys/vm/drop_caches`.
     Control(fn() -> String, Control),
+    /// A file that takes nothing but writes.
+    Trigger(Control),
     NetSetting(fn(&Net) -> String, NetControl),
     Limit(NsKind),
     Dir(&'static Table),
@@ -162,6 +168,10 @@ impl Table {
             Entry::Control(text, write) => Node::File(File::System {
                 text,
                 write: Some(write),
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Trigger(write) => Node::File(File::Trigger {
+                write,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::NetSetting(text, write) => Node::File(File::NetSetting {
@@ -231,7 +241,10 @@ impl Node {
             Node::Link(Link::Net) => 4,
             Node::Dir(Dir::Table(table)) => table.id << 8,
             Node::File(
-                File::System { ino, .. } | File::Limit { ino, .. } | File::NetSetting { ino, .. },
+                File::System { ino, .. }
+                | File::Trigger { ino, .. }
+                | File::Limit { ino, .. }
+                | File::NetSetting { ino, .. },
             ) => ino,
             Node::Dir(Dir::Pid(pid)) => pid_ino(pid, 1),
             Node::Dir(Dir::Fds(pid)) => pid_ino(pid, 2),
@@ -251,7 +264,7 @@ impl Node {
     fn writable(self) -> bool {
         match self {
             Node::File(File::System { write, .. }) => write.is_some(),
-            Node::File(File::Limit { .. } | File::NetSetting { .. }) => true,
+            Node::File(File::Trigger { .. } | File::Limit { .. } | File::NetSetting { .. }) => true,
             Node::File(File::Pid(_, file)) => pid::writable(file),
             _ => false,
         }
@@ -272,6 +285,7 @@ impl Node {
             }
             Node::File(File::Pid(pid, file)) => pid::read(pid, file, view),
             Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
+            Node::File(File::Trigger { .. }) => Err(Errno::EIO),
             _ => Err(Errno::EISDIR),
         }
     }
@@ -285,6 +299,7 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Namespaces(_)) => (0o511, 2),
             Node::Dir(_) => (0o555, 2),
             Node::File(File::Pid(_, pid::File::Environ)) => (0o400, 1),
+            Node::File(File::Trigger { .. }) => (0o200, 1),
             _ if node.writable() => (0o644, 1),
             Node::File(_) => (0o444, 1),
             Node::Link(_) => (0o777, 1),
@@ -343,7 +358,7 @@ impl Inode for ProcInode {
     fn withholds(&self, access: Access) -> bool {
         match self.node {
             Node::Dir(Dir::Table(_)) => !access.contains(Access::EXEC),
-            Node::File(File::System { .. }) => process::cred().euid != 0,
+            Node::File(File::System { .. } | File::Trigger { .. }) => process::cred().euid != 0,
             Node::File(File::Limit { .. } | File::NetSetting { .. }) => !self.grants(access),
             _ => false,
         }
@@ -566,7 +581,8 @@ impl FileOps for Opened {
         match self.inode.live()? {
             Node::File(File::System {
                 write: Some(write), ..
-            }) => write(buf)?,
+            })
+            | Node::File(File::Trigger { write, .. }) => write(buf)?,
             Node::File(File::NetSetting { write, .. }) => write(&Net::current(), buf)?,
             Node::File(File::Limit { kind, .. }) => {
                 let limit = number::int(number::trimmed(buf)?)?;

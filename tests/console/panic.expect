@@ -1,0 +1,10 @@
+# A panic stops every CPU: programs that print on all of them say nothing
+# after its report. The machine resets a second later, as `kernel.panic` asks.
+boot default
+kernel epitaph
+timeout 10
+expect # $
+send echo 1 > /proc/sys/kernel/panic; for i in 1 2 3 4; do yes busy & done; sleep 0.5; echo c > /proc/sysrq-trigger
+expect ^busy$
+expect ^Epitaph panic: a crash, as asked at .*$\n^Epitaph stopped in 0x.*$\n^Epitaph resets in 1 s$
+reset
