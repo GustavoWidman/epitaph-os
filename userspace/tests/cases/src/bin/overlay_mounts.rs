@@ -163,7 +163,8 @@ fn named(layers: &Layers) {
     must(command(setup, CREATE), "create");
     let made = must(fsmount(setup, 0), "fsmount");
     must(attach(made, &merged), "move_mount");
-    (close(made), close(setup));
+    close(made);
+    close(setup);
     expect(names(&merged), all, "what they have");
     let want = format!(
         "rw,lowerdir+={dir}/a:b,lowerdir+={dir}/c\\054d,lowerdir+={dir}/low1,\
