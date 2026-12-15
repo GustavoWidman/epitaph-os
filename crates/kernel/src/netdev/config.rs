@@ -228,11 +228,13 @@ pub enum Change {
 }
 
 /// The changes that made `config`, and every change of a link's carrier,
-/// pass here once readers can see them, for netlink route sockets to
-/// announce to their groups. It runs under the lock writers take, which
+/// pass here once readers can see them, for packet sockets to leave a link
+/// that went down and come back when it is up. It runs under the lock writers take, which
 /// keeps announcements in the order of the changes, and may run in interrupt
 /// context: it must not block nor change the configuration.
-fn announce(_config: &Config, _changes: &[Change]) {}
+fn announce(config: &Config, changes: &[Change]) {
+    super::packet::links_changed(config, changes);
+}
 
 /// Announces that link `index` found or lost its carrier.
 pub(super) fn carrier_changed(index: u32) {

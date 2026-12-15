@@ -699,6 +699,7 @@ pub mod socket {
     pub const AF_INET: u32 = 2;
     pub const AF_INET6: u32 = 10;
     pub const AF_NETLINK: u32 = 16;
+    pub const AF_PACKET: u32 = 17;
 
     pub const SOCK_STREAM: u32 = 1;
     pub const SOCK_DGRAM: u32 = 2;
@@ -716,6 +717,7 @@ pub mod socket {
     pub const MSG_DONTWAIT: u32 = 0x40;
     pub const MSG_EOR: u32 = 0x80;
     pub const MSG_WAITALL: u32 = 0x100;
+    pub const MSG_ERRQUEUE: u32 = 0x2000;
     pub const MSG_NOSIGNAL: u32 = 0x4000;
     pub const MSG_WAITFORONE: u32 = 0x10000;
     pub const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;

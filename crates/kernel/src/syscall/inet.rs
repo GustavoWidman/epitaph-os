@@ -47,7 +47,6 @@ const IPPROTO_IPV6: u32 = 41;
 const IPPROTO_ICMPV6: u32 = 58;
 const SOL_RAW: u32 = 255;
 
-const MSG_ERRQUEUE: u32 = 0x2000;
 const MSG_MORE: u32 = 0x8000;
 
 /// `SO_RCVTIMEO` and `SO_SNDTIMEO` with the `timeval` of 64-bit
@@ -436,7 +435,7 @@ pub fn shutdown(socket: Socket, how: u32) -> Result {
 
 /// Writes an option value cut to the length at `length`, and the length
 /// written back.
-fn write_option(value: u64, length: u64, bytes: &[u8]) -> Result {
+pub(super) fn write_option(value: u64, length: u64, bytes: &[u8]) -> Result {
     let room: i32 = uaccess::read(length)?;
     if room < 0 {
         return Err(Errno::EINVAL);
@@ -447,11 +446,11 @@ fn write_option(value: u64, length: u64, bytes: &[u8]) -> Result {
     Ok(0)
 }
 
-fn int(value: i64) -> Vec<u8> {
+pub(super) fn int(value: i64) -> Vec<u8> {
     (value as i32).to_ne_bytes().to_vec()
 }
 
-fn timeval(timeout: Option<Duration>) -> Vec<u8> {
+pub(super) fn timeval(timeout: Option<Duration>) -> Vec<u8> {
     let timeout = timeout.unwrap_or_default();
     let value = Timeval {
         tv_sec: timeout.as_secs() as i64,
@@ -647,7 +646,20 @@ fn tcp_info(info: &Info) -> Vec<u8> {
 }
 
 /// Reads an `int` option, which Linux takes from a shorter value too.
-fn read_int(value: u64, length: u32) -> Result<i32> {
+/// `SO_PRIORITY`, which changes nothing here. Priorities above those of
+/// interactive programs are for who administers the network.
+pub(super) fn set_priority(value: u64, length: u32) -> Result<()> {
+    let priority = read_int(value, length)?;
+    if !(0..=6).contains(&priority)
+        && !capable(Capability::NetRaw)
+        && !capable(Capability::NetAdmin)
+    {
+        return Err(Errno::EPERM);
+    }
+    Ok(())
+}
+
+pub(super) fn read_int(value: u64, length: u32) -> Result<i32> {
     match length {
         0 => Err(Errno::EINVAL),
         1..=3 => Ok(i32::from(uaccess::read::<u8>(value)?)),
@@ -655,7 +667,7 @@ fn read_int(value: u64, length: u32) -> Result<i32> {
     }
 }
 
-fn read_timeval(value: u64, length: u32) -> Result<Option<Duration>> {
+pub(super) fn read_timeval(value: u64, length: u32) -> Result<Option<Duration>> {
     if (length as usize) < size_of::<Timeval>() {
         return Err(Errno::EINVAL);
     }
@@ -672,7 +684,7 @@ fn read_timeval(value: u64, length: u32) -> Result<Option<Duration>> {
 
 /// What `SO_SNDBUF` or `SO_RCVBUF` set to `value` gives: doubled for the
 /// bookkeeping, as Linux does, within its bounds.
-fn buffer_size(value: i32, force: bool, minimum: usize) -> usize {
+pub(super) fn buffer_size(value: i32, force: bool, minimum: usize) -> usize {
     let value = value.max(0) as usize;
     let value = if force { value } else { value.min(BUFFER_MAX) };
     (value * 2).max(minimum)
@@ -690,7 +702,8 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 let timeout = read_timeval(value, length)?;
                 set_common(&socket, |options| options.send_timeout = timeout);
             }
-            SO_PRIORITY | SO_TIMESTAMP => {
+            SO_PRIORITY => set_priority(value, length)?,
+            SO_TIMESTAMP => {
                 read_int(value, length)?;
             }
             SO_BINDTODEVICE => {
@@ -917,13 +930,13 @@ fn flags(raw: u32) -> Result<Flags> {
 
 /// Where a message's bytes come from: one buffer, or the vectors of a
 /// `sendmsg`.
-enum Source {
+pub(super) enum Source {
     Buffer(u64, usize),
     Vectors(Vec<Iovec>),
 }
 
 impl Source {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Source::Buffer(_, length) => *length,
             Source::Vectors(vectors) => total(vectors),
@@ -931,7 +944,7 @@ impl Source {
     }
 
     /// Gathers `length` bytes from `offset` on.
-    fn gather(&self, offset: usize, length: usize) -> Result<Vec<u8>> {
+    pub(super) fn gather(&self, offset: usize, length: usize) -> Result<Vec<u8>> {
         match self {
             Source::Buffer(address, _) => uaccess::read_vec(address + offset as u64, length),
             Source::Vectors(vectors) => {
@@ -1040,7 +1053,7 @@ pub fn sendto(
 
 /// A message's vectors. A length that is negative as an `ssize_t` is
 /// `EINVAL`, as on Linux; their sum saturates where it is taken.
-fn message_vectors(header: &Msghdr) -> Result<Vec<Iovec>> {
+pub(super) fn message_vectors(header: &Msghdr) -> Result<Vec<Iovec>> {
     let vectors = iovecs(header.msg_iov, header.msg_iovlen)?;
     if vectors
         .iter()
@@ -1072,7 +1085,7 @@ pub fn send_message(file: &OpenFile, socket: &Socket, header: &Msghdr, raw_flags
 
 /// Where a received message's bytes go: one buffer or a message's
 /// vectors, each filled up to the first byte that cannot be written.
-struct Sink {
+pub(super) struct Sink {
     vectors: Vec<Iovec>,
     index: usize,
     offset: usize,
@@ -1081,7 +1094,7 @@ struct Sink {
 }
 
 impl Sink {
-    fn new(vectors: Vec<Iovec>, discard: bool) -> Sink {
+    pub(super) fn new(vectors: Vec<Iovec>, discard: bool) -> Sink {
         Sink {
             vectors,
             index: 0,
@@ -1090,11 +1103,11 @@ impl Sink {
         }
     }
 
-    fn room(&self) -> usize {
+    pub(super) fn room(&self) -> usize {
         total(&self.vectors)
     }
 
-    fn put(&mut self, mut bytes: &[u8]) -> core::result::Result<usize, Errno> {
+    pub(super) fn put(&mut self, mut bytes: &[u8]) -> core::result::Result<usize, Errno> {
         if self.discard {
             return Ok(bytes.len());
         }

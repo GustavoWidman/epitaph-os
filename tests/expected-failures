@@ -3,14 +3,13 @@
 # Linux loses a write past the end of an inline_data file that a truncate
 # grew within the page.
 linux * disk::inline_grow
-# Epitaph has no packet sockets, which DHCP and the net boot's lease need,
-# and no NETLINK_ROUTE.
+# Epitaph has no NETLINK_ROUTE, which the interface setup of the net boot
+# uses.
 epitaph * net::dhcp
 epitaph * net::ping
 epitaph * net::curl
 epitaph * net::dns
 epitaph * net::hostfwd
 epitaph * net::hostfwd_host
-epitaph * user::packet_socket
 epitaph * user::netlink_route
 epitaph * user::interface_ioctls

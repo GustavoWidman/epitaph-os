@@ -1,5 +1,5 @@
-//! The socket calls. `AF_INET` and `AF_INET6` sockets go to `inet`;
-//! `AF_UNIX` is here, and other families fail with `EAFNOSUPPORT`. These
+//! The socket calls. `AF_INET` and `AF_INET6` sockets go to `inet`, and
+//! packet sockets to `link`; `AF_UNIX` is here, and other families fail with `EAFNOSUPPORT`. These
 //! handlers move addresses, messages and control data between user memory
 //! and the canonical types of `unix`.
 
@@ -11,7 +11,7 @@ use abi::{
 use cred::Capability;
 use vfs::{Access, Dev, OpenFile};
 
-use super::{event::install, fs::iovecs, inet, with_caller, Result};
+use super::{event::install, fs::iovecs, inet, link, with_caller, Result};
 use crate::{
     fs::vfs,
     process::{self, current},
@@ -36,14 +36,18 @@ const S_IFSOCK: u32 = 0o140000;
 /// A socket of any family, as the calls that take any find it.
 enum AnySocket {
     Inet(crate::inet::Socket),
+    Link(link::Socket),
     Unix(Arc<Socket>),
 }
 
 fn socket_of(fd: i32) -> Result<(Arc<OpenFile>, AnySocket)> {
     let file = current().thread().files().get(fd)?;
-    let socket = match crate::inet::Socket::of(&file) {
-        Some(socket) => AnySocket::Inet(socket),
-        None => AnySocket::Unix(file.ops_as::<Socket>().ok_or(Errno::ENOTSOCK)?),
+    let socket = if let Some(socket) = crate::inet::Socket::of(&file) {
+        AnySocket::Inet(socket)
+    } else if let Some(socket) = file.ops_as::<Socket>() {
+        AnySocket::Unix(socket)
+    } else {
+        AnySocket::Link(link::of(&file).ok_or(Errno::ENOTSOCK)?)
     };
     Ok((file, socket))
 }
@@ -52,6 +56,7 @@ impl AnySocket {
     fn send_message(&self, file: &OpenFile, header: &Msghdr, raw_flags: u32) -> Result {
         match self {
             AnySocket::Inet(socket) => inet::send_message(file, socket, header, raw_flags),
+            AnySocket::Link(socket) => link::send_message(socket, header, raw_flags),
             AnySocket::Unix(socket) => send_message(file, socket, header, raw_flags),
         }
     }
@@ -61,6 +66,7 @@ impl AnySocket {
     fn receive_message(&self, file: &OpenFile, header: &mut Msghdr, raw_flags: u32) -> Result {
         match self {
             AnySocket::Inet(socket) => inet::receive_message(file, socket, header, raw_flags),
+            AnySocket::Link(socket) => link::receive_message(file, socket, header, raw_flags),
             AnySocket::Unix(socket) => receive_message(file, socket, header, raw_flags),
         }
     }
@@ -93,13 +99,16 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
     if inet::is_inet(domain) {
         return inet::socket(domain, raw_type, protocol);
     }
+    if link::is_link(domain) {
+        return link::socket(raw_type, protocol);
+    }
     check_family(domain, protocol)?;
     let (kind, nonblocking, cloexec) = kind_and_flags(raw_type)?;
     install(Socket::new(kind), nonblocking, cloexec)
 }
 
 pub fn socketpair(domain: u32, raw_type: u32, protocol: u32, fds: u64) -> Result {
-    if inet::is_inet(domain) {
+    if inet::is_inet(domain) || link::is_link(domain) {
         return Err(Errno::EOPNOTSUPP);
     }
     check_family(domain, protocol)?;
@@ -179,6 +188,7 @@ fn find(address: &Address) -> Result<Arc<Socket>> {
 pub fn bind(fd: i32, address: u64, length: u32) -> Result {
     let socket = match socket_of(fd)? {
         (_, AnySocket::Inet(socket)) => return inet::bind(socket, address, length),
+        (_, AnySocket::Link(socket)) => return link::bind(&socket, address, length),
         (_, AnySocket::Unix(socket)) => socket,
     };
     let name = read_address(address, length)?;
@@ -195,6 +205,7 @@ pub fn bind(fd: i32, address: u64, length: u32) -> Result {
 pub fn listen(fd: i32, backlog: i32) -> Result {
     let socket = match socket_of(fd)? {
         (_, AnySocket::Inet(socket)) => return inet::listen(socket, backlog),
+        (_, AnySocket::Link(_)) => return Err(Errno::EOPNOTSUPP),
         (_, AnySocket::Unix(socket)) => socket,
     };
     let backlog = usize::try_from(backlog).map_or(MAX_BACKLOG, |b| b.min(MAX_BACKLOG));
@@ -205,6 +216,7 @@ pub fn listen(fd: i32, backlog: i32) -> Result {
 pub fn connect(fd: i32, address: u64, length: u32) -> Result {
     let (file, socket) = match socket_of(fd)? {
         (file, AnySocket::Inet(socket)) => return inet::connect(&file, socket, address, length),
+        (_, AnySocket::Link(socket)) => return link::connect(&socket, address, length),
         (file, AnySocket::Unix(socket)) => (file, socket),
     };
     let name = read_address(address, length)?;
@@ -221,6 +233,7 @@ pub fn accept4(fd: i32, address: u64, length: u64, flags: u32) -> Result {
         (file, AnySocket::Inet(socket)) => {
             return inet::accept4(&file, socket, address, length, flags)
         }
+        (_, AnySocket::Link(_)) => return Err(Errno::EOPNOTSUPP),
         (file, AnySocket::Unix(socket)) => (file, socket),
     };
     let server = socket.accept(file.nonblocking())?;
@@ -240,6 +253,7 @@ pub fn accept4(fd: i32, address: u64, length: u64, flags: u32) -> Result {
 pub fn getsockname(fd: i32, address: u64, length: u64) -> Result {
     let socket = match socket_of(fd)? {
         (_, AnySocket::Inet(socket)) => return inet::getsockname(socket, address, length),
+        (_, AnySocket::Link(socket)) => return link::getsockname(&socket, address, length),
         (_, AnySocket::Unix(socket)) => socket,
     };
     write_address(address, length, &socket.address())?;
@@ -249,6 +263,7 @@ pub fn getsockname(fd: i32, address: u64, length: u64) -> Result {
 pub fn getpeername(fd: i32, address: u64, length: u64) -> Result {
     let socket = match socket_of(fd)? {
         (_, AnySocket::Inet(socket)) => return inet::getpeername(socket, address, length),
+        (_, AnySocket::Link(socket)) => return link::getpeername(&socket, address, length),
         (_, AnySocket::Unix(socket)) => socket,
     };
     write_address(address, length, &socket.peer_address()?)?;
@@ -258,6 +273,7 @@ pub fn getpeername(fd: i32, address: u64, length: u64) -> Result {
 pub fn shutdown(fd: i32, how: u32) -> Result {
     let socket = match socket_of(fd)? {
         (_, AnySocket::Inet(socket)) => return inet::shutdown(socket, how),
+        (_, AnySocket::Link(_)) => return Err(Errno::EOPNOTSUPP),
         (_, AnySocket::Unix(socket)) => socket,
     };
     socket.shutdown(how)?;
@@ -281,6 +297,9 @@ pub fn getsockopt(fd: i32, level: u32, name: u32, value: u64, length: u64) -> Re
     let socket = match socket_of(fd)? {
         (_, AnySocket::Inet(socket)) => {
             return inet::getsockopt(socket, level, name, value, length)
+        }
+        (_, AnySocket::Link(socket)) => {
+            return link::getsockopt(&socket, level, name, value, length)
         }
         (_, AnySocket::Unix(socket)) => socket,
     };
@@ -324,6 +343,9 @@ pub fn setsockopt(fd: i32, level: u32, name: u32, value: u64, length: u32) -> Re
     let socket = match socket_of(fd)? {
         (_, AnySocket::Inet(socket)) => {
             return inet::setsockopt(socket, level, name, value, length)
+        }
+        (_, AnySocket::Link(socket)) => {
+            return link::setsockopt(&socket, level, name, value, length)
         }
         (_, AnySocket::Unix(socket)) => socket,
     };
@@ -417,6 +439,9 @@ pub fn sendto(
                 address_length,
             )
         }
+        (_, AnySocket::Link(socket)) => {
+            return link::sendto(&socket, buf, length, raw_flags, address, address_length)
+        }
         (file, AnySocket::Unix(socket)) => (file, socket),
     };
     let to = match address {
@@ -448,6 +473,17 @@ pub fn recvfrom(
             return inet::recvfrom(
                 &file,
                 socket,
+                buf,
+                length,
+                raw_flags,
+                address,
+                address_length,
+            )
+        }
+        (file, AnySocket::Link(socket)) => {
+            return link::recvfrom(
+                &file,
+                &socket,
                 buf,
                 length,
                 raw_flags,
