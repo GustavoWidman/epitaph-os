@@ -114,10 +114,13 @@ fn main() {
         EINVAL,
         "a discard off the block",
     );
-    let before = device::counters(number).discards;
+    let before = device::counters(number).discard_sectors;
     must(call(&disk, BLKDISCARD, &mut [start, len]), "BLKDISCARD");
-    if device::counters(number).discards == before {
-        fail("BLKDISCARD sent the disk nothing");
+    let discarded = device::counters(number).discard_sectors - before;
+    if discarded != len / 512 {
+        fail(format!(
+            "BLKDISCARD of {len} bytes discarded {discarded} sectors"
+        ));
     }
     bytes[DISCARDED].fill(0);
     must(call(&disk, BLKFLSBUF, &mut 0u64), "BLKFLSBUF");
