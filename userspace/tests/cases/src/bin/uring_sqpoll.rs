@@ -1,16 +1,18 @@
 //! Rings whose submission queue a thread of the kernel watches, so that a
 //! program submits without a call.
 
-use std::fs::File;
+use std::ffi::CString;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use cases::identity::{expect, must};
-use cases::raw::{EINVAL, EPERM};
+use cases::identity::{become_user, expect, isolated, must, GROUP, USER};
+use cases::raw::{EACCES, EINVAL, EPERM};
 use cases::sys;
-use cases::uring::{enter, set_up, setup, sq, Op, Params, Ring, Sqe};
+use cases::uring::{enter, set_up, setup, sq, sqe, Op, Params, Ring, Sqe};
 
 fn pipe() -> (File, File) {
     let (read, write) = sys::pipe_pair();
@@ -107,15 +109,19 @@ fn waits_for_room() {
     }
 }
 
+/// For a ring with the poller of `ring`.
+fn sharing(ring: &Ring) -> Params {
+    Params {
+        sq_thread_idle: 1000,
+        wq_fd: ring.as_raw_fd() as u32,
+        ..Params::flags(setup::SQPOLL | setup::ATTACH_WQ)
+    }
+}
+
 /// Two rings with one poller.
 fn shared() {
     let first = polled(1000, 0);
-    let params = Params {
-        sq_thread_idle: 1000,
-        wq_fd: first.as_raw_fd() as u32,
-        ..Params::flags(setup::SQPOLL | setup::ATTACH_WQ)
-    };
-    let second = must(Ring::create(8, params), "share a poller");
+    let second = must(Ring::create(8, sharing(&first)), "share a poller");
     for round in 0..50 {
         first.push(Sqe::nop(round));
         second.push(Sqe::nop(round + 100));
@@ -128,6 +134,38 @@ fn shared() {
     second.push(Sqe::nop(7));
     wake(&second);
     expect(second.wait().user_data, 7, "the second alone");
+}
+
+/// A ring acts as whoever made it, even if its poller was made by somebody
+/// who may do more.
+fn rights() {
+    let path = "/tmp/uring-sqpoll-secret";
+    must(fs::write(path, "secret"), "write");
+    must(
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)),
+        "chmod",
+    );
+    let name = CString::new(path).expect("no zero in it");
+    let open = |ring: &Ring, flags| {
+        ring.push(
+            Sqe::new(Op::OPENAT, 1)
+                .fd(-100)
+                .at(name.as_ptr() as u64, 0)
+                .with(flags),
+        );
+        wake(ring);
+        ring.wait().res
+    };
+    isolated(|| {
+        let first = polled(1000, 0);
+        become_user(USER, GROUP, &[]);
+        let second = must(Ring::create(8, sharing(&first)), "share a poller");
+        for flags in [0, sqe::ASYNC] {
+            expect(open(&first, flags) >= 0, true, "a ring that root made");
+            expect(open(&second, flags), -EACCES, "a ring that a user made");
+        }
+    });
+    must(fs::remove_file(path), "remove");
 }
 
 fn pinned() {
@@ -202,6 +240,7 @@ fn main() {
     falls_asleep();
     waits_for_room();
     shared();
+    rights();
     pinned();
     ends();
     threads();

@@ -480,7 +480,7 @@ impl Ring {
 
     fn personality(&self, id: u16) -> Result<Option<Arc<Cred>>> {
         match id {
-            0 => Ok(None),
+            0 => Ok(self.cred.clone()),
             id => {
                 let all = self.personalities.lock();
                 let cred = all.get(&id).map(|(cred, _)| cred.clone());
