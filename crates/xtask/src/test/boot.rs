@@ -13,7 +13,7 @@ use super::catalog::{Boot, BootKind, Image, Kernel};
 use super::expect::{Script, Step};
 use super::hang::{self, Description};
 use super::protocol::{self, End, Suite};
-use super::report::Raw;
+use super::report::{Raw, Status};
 use crate::commands::{
     linux_command, prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test,
     scaled, spawn_stderr_reader, spawn_stdout_reader, QemuOutput, HEADLESS,
@@ -39,7 +39,15 @@ const FATAL: &[(Kernel, &str)] = &[
     (Kernel::Epitaph, "Epitaph init failed:"),
     (Kernel::Epitaph, "Epitaph init exited"),
     (Kernel::Linux, "Kernel panic - not syncing"),
+    (Kernel::Linux, LINUX_LOST_TIMER),
 ];
+
+/// What Linux prints about a CPU whose timer interrupt never came. Linux
+/// arms the timer for nothing later than the event it still waits for, so
+/// all that sleeps on the CPU sleeps for good. This befalls one Linux boot
+/// in some hundreds on an emulated x86_64 and says nothing about what the
+/// boot tests.
+const LINUX_LOST_TIMER: &str = "Possible timer handling issue on cpu=";
 
 pub(crate) struct Report {
     pub(crate) results: Vec<Raw>,
@@ -47,7 +55,29 @@ pub(crate) struct Report {
     pub(crate) tail: Option<String>,
 }
 
+/// Boots once, and once more if Linux failed for a timer interrupt it lost.
 pub(crate) fn run(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
+    let report = run_once(boot, work_dir, log);
+    let failed = report.results.iter().any(|raw| raw.status == Status::Fail);
+    let lost_timer = || {
+        fs::read(log)
+            .is_ok_and(|output| String::from_utf8_lossy(&output).contains(LINUX_LOST_TIMER))
+    };
+    if !failed || !lost_timer() {
+        return report;
+    }
+    let kept = log.with_extension("lost-timer.log");
+    println!(
+        "Linux lost a timer interrupt in {}, which starts over; see {}",
+        boot.id(),
+        kept.display()
+    );
+    let _ = fs::rename(log, kept);
+    let _ = fs::remove_dir_all(work_dir);
+    run_once(boot, work_dir, log)
+}
+
+fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     let start = Instant::now();
     let (result, output) = match boot.kind {
         BootKind::Exception(kind) => run_exception_test(
