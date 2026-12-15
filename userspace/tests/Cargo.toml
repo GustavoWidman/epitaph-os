@@ -1,5 +1,5 @@
 [workspace]
-members = ["cases", "disk", "nixos", "runner", "services"]
+members = ["cases", "debug", "disk", "nixos", "runner", "services"]
 resolver = "2"
 
 [workspace.package]
@@ -14,3 +14,9 @@ opt-level = "s"
 strip = true
 lto = "off"
 codegen-units = 1
+
+# What the debuggers look into, with all that a compiler has to say of it.
+[profile.release.package.debug]
+debug = 2
+opt-level = 0
+strip = false

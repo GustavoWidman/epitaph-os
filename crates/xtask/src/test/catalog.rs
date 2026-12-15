@@ -81,6 +81,9 @@ pub(crate) enum Image {
     /// runtimes among them, whose `/init` runs the tests under
     /// `userspace/tests/apps`. Only runs when a filter names it.
     Apps,
+    /// A disk with gdb and strace, whose `/init` runs the tests under
+    /// `userspace/tests/debug`.
+    Debug,
     /// The units of `userspace/tests/services` under Epitaph's service
     /// manager, which is the `/init` of the image. One of them runs the
     /// tests beside them.
@@ -97,7 +100,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
@@ -110,6 +113,7 @@ impl Image {
         Self::Store,
         Self::Hello,
         Self::Apps,
+        Self::Debug,
         Self::Services,
         Self::Nixos,
         Self::NixosSystemd,
@@ -130,6 +134,7 @@ impl Image {
             Self::Store => "store",
             Self::Hello => "hello",
             Self::Apps => "apps",
+            Self::Debug => "debug",
             Self::Services => "services",
             Self::Nixos => Manager::Epitaph.suite(),
             Self::NixosSystemd => Manager::Systemd.suite(),
@@ -156,6 +161,7 @@ impl Image {
             Self::Store => Some("store"),
             Self::Hello => Some("hello"),
             Self::Apps => Some("apps"),
+            Self::Debug => Some("debug"),
             Self::Services => Some("services"),
             Self::Nixos | Self::NixosSystemd => Some(self.as_str()),
             Self::Default => None,
@@ -202,6 +208,7 @@ impl Image {
             | Self::Store
             | Self::Hello
             | Self::Apps
+            | Self::Debug
             | Self::Nixos
             | Self::NixosSystemd => "2G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
@@ -265,7 +272,9 @@ impl Image {
             Self::Disk | Self::Scsi | Self::Nvme | Self::Pressure | Self::Net | Self::Bench => {
                 Some(disk_image_path(target))
             }
-            Self::Store | Self::Hello | Self::Apps => Some(store_image_path(target, self.as_str())),
+            Self::Store | Self::Hello | Self::Apps | Self::Debug => {
+                Some(store_image_path(target, self.as_str()))
+            }
             Self::Nixos => Some(nixos::disk_path(target, Manager::Epitaph)),
             Self::NixosSystemd => Some(nixos::disk_path(target, Manager::Systemd)),
             Self::Ktest | Self::User | Self::Nix | Self::Services | Self::Default => None,
@@ -300,6 +309,7 @@ impl Image {
             Self::Store => &["store::fsck"],
             Self::Hello => &["hello::fsck"],
             Self::Apps => &["apps::fsck"],
+            Self::Debug => &["debug::fsck"],
             Self::Services => &[SHUTDOWN_TEST],
             Self::Nixos => &["nixos::fsck"],
             _ => &[],
@@ -615,6 +625,8 @@ pub(crate) struct Suites {
     pub(crate) hello: Vec<UserTest>,
     /// The scripts of `userspace/tests/apps`.
     pub(crate) apps: Vec<UserTest>,
+    /// The scripts of `userspace/tests/debug`.
+    pub(crate) debug: Vec<UserTest>,
     /// The scripts of `userspace/tests/nixos`.
     pub(crate) nixos: Vec<UserTest>,
     /// The scripts of `userspace/tests/services`.
@@ -633,6 +645,7 @@ impl Suites {
             store: suite(None, &dir.join("store"))?,
             hello: suite(None, &dir.join("hello"))?,
             apps: suite(None, &dir.join("apps"))?,
+            debug: suite(None, &dir.join("debug"))?,
             nixos: suite(None, &dir.join("nixos"))?,
             services: suite(None, &dir.join("services"))?,
         })
@@ -648,6 +661,7 @@ impl Suites {
             Image::Store => &self.store,
             Image::Hello => &self.hello,
             Image::Apps => &self.apps,
+            Image::Debug => &self.debug,
             Image::Services => &self.services,
             Image::Nixos | Image::NixosSystemd => &self.nixos,
             Image::Ktest | Image::Scsi | Image::Nvme | Image::Pressure | Image::Default => &[],

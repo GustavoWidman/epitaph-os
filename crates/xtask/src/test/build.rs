@@ -70,6 +70,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Store
             | Image::Hello
             | Image::Apps
+            | Image::Debug
             | Image::Nixos
             | Image::NixosSystemd,
         )
@@ -139,16 +140,26 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             .into_iter()
             .filter(|&manager| uses(nixos::disk_path(target, manager)))
             .collect();
-        let (user, nix, disk, store, hello, apps, services) = (
+        let (user, nix, disk, store, hello, apps, debug, services) = (
             needs(Initramfs::User, None),
             needs(Initramfs::Nix, None),
             uses(disk_image_path(target)),
             uses(store_image_path(target, "store")),
             uses(store_image_path(target, "hello")),
             uses(store_image_path(target, "apps")),
+            uses(store_image_path(target, "debug")),
             needs(Initramfs::Services, None),
         );
-        if user || nix || disk || store || hello || apps || services || !managers.is_empty() {
+        if user
+            || nix
+            || disk
+            || store
+            || hello
+            || apps
+            || debug
+            || services
+            || !managers.is_empty()
+        {
             let binaries = build_userspace(target)?;
             let runner = binaries.join("runner");
             let programs = |names: &[&str]| -> Vec<(String, PathBuf)> {
@@ -261,6 +272,23 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                         userspace_dir().join("apps/lib/setup.sh"),
                     )],
                     &paths,
+                )?;
+            }
+            if debug {
+                build_store_disk(
+                    target,
+                    Image::Debug.as_str(),
+                    Image::Debug.test_deadline(),
+                    &runner,
+                    &files(&suites.debug, &binaries),
+                    &[
+                        (
+                            "debug/setup.sh".to_string(),
+                            userspace_dir().join("debug/lib/setup.sh"),
+                        ),
+                        ("debug/target".to_string(), binaries.join("target")),
+                    ],
+                    &nix_store::fetch(target.debug_env())?,
                 )?;
             }
             if store || hello {
