@@ -321,6 +321,19 @@ pod! {
 }
 
 pod! {
+    /// `struct mq_attr`: the room in a POSIX message queue and what is in
+    /// it. The flags are those of the description.
+    pub struct MqAttr {
+        pub mq_flags: i64,
+        pub mq_maxmsg: i64,
+        pub mq_msgsize: i64,
+        pub mq_curmsgs: i64,
+        pub __reserved: [i64; 4],
+    }
+    size = 64;
+}
+
+pod! {
     /// `struct flock`, a record lock as `fcntl` takes and returns it.
     pub struct Flock {
         pub l_type: i16,
