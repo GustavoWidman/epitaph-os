@@ -63,7 +63,7 @@ struct Kernel;
 
 impl Host for Kernel {
     fn now(&self) -> Timespec {
-        let now = time::realtime();
+        let now = time::timestamp();
         Timespec {
             tv_sec: now.as_secs() as i64,
             tv_nsec: i64::from(now.subsec_nanos()),

@@ -251,7 +251,7 @@ fn dirty_and_dirtyable() -> (usize, usize) {
 }
 
 fn now() -> ext4::Time {
-    let now = time::realtime();
+    let now = time::timestamp();
     ext4::Time {
         sec: now.as_secs() as i64,
         nsec: now.subsec_nanos(),
