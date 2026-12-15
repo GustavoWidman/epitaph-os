@@ -14,6 +14,7 @@
 //!
 //! Lock order: the configuration's writer, the sockets' list, a socket.
 
+mod link;
 mod route;
 
 use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
@@ -25,7 +26,7 @@ use abi::{
     },
     Errno, Pod, SocketOption, Ucred,
 };
-use cred::Capability;
+use cred::{Capability, Cred};
 use net::{
     netlink::{flags, group, kind, messages, Message, Writer},
     Bytes,
@@ -41,11 +42,26 @@ use crate::{
     inet::{filter::Filter, next_inode, socket_inode},
     namespace::{Net, NetNs},
     poll::Head,
-    process::current,
+    process::{self, current},
     random,
     sync::IrqSpinLock,
 };
 use route::{Answer, Dump};
+
+/// Whose privileges a request has: the caller's, and of one that names no
+/// address also those the socket was opened with, as a program may be
+/// tricked into writing to a socket it was handed.
+struct Rights<'a> {
+    opener: Option<&'a Cred>,
+}
+
+impl Rights<'_> {
+    /// Whether they are enough to change the network `net`.
+    fn over(&self, net: &Net) -> bool {
+        let administers = |cred: &Cred| cred.capable_in(&net.origin.owner, Capability::NetAdmin);
+        administers(&process::cred()) && self.opener.is_none_or(administers)
+    }
+}
 
 const NETLINK_ROUTE: u32 = 0;
 /// `sizeof(struct sockaddr_nl)`.
@@ -173,7 +189,8 @@ pub struct NetlinkSocket {
     net: NetNs,
     kind: u32,
     /// Whether who opened the socket had `CAP_NET_ADMIN` over its network.
-    opener_admin: bool,
+    /// What who opened it may do.
+    opener: Arc<Cred>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     ino: u64,
@@ -196,6 +213,9 @@ pub(super) fn announce(net: &Net, config: &Config, changes: &[Change], origin: O
     }
     for change in changes {
         let (data, group) = route::notification(config, change, origin);
+        if data.is_empty() {
+            continue;
+        }
         let message = Queued {
             data: Bytes::from_vec(data),
             group,
@@ -247,7 +267,7 @@ impl NetlinkSocket {
         let net = Net::current();
         let socket = Arc::new(NetlinkSocket {
             kind,
-            opener_admin: net.allows(Capability::NetAdmin),
+            opener: process::cred(),
             net,
             state: IrqSpinLock::new(State::default()),
             head: Arc::new(Head::new()),
@@ -313,13 +333,13 @@ impl NetlinkSocket {
     }
 
     /// Runs the requests in `data`, which came from `port` and may change
-    /// things if it has `admin`, and queues what answers them.
-    fn requests(&self, port: u32, admin: bool, data: &[u8]) {
+    /// things where it has `rights`, and queues what answers them.
+    fn requests(&self, port: u32, rights: &Rights, data: &[u8]) {
         for message in messages(data) {
             let header = message.header;
             let request = header.flags & flags::REQUEST != 0 && header.kind >= kind::MIN;
             let result = if request {
-                self.request(port, admin, &message)
+                self.request(port, rights, &message)
             } else {
                 Ok(true)
             };
@@ -338,8 +358,8 @@ impl NetlinkSocket {
     }
 
     /// Runs one request; false when a dump answers it.
-    fn request(&self, port: u32, admin: bool, message: &Message) -> Result<bool, Errno> {
-        match route::request(&self.net, port, admin, message)? {
+    fn request(&self, port: u32, rights: &Rights, message: &Message) -> Result<bool, Errno> {
+        match route::request(&self.net, port, rights, message)? {
             Answer::Done => Ok(true),
             Answer::Reply(data) => {
                 self.answer(data);
@@ -477,11 +497,8 @@ impl LinkSocket for NetlinkSocket {
         if peer != 0 {
             return Err(Errno::ECONNREFUSED);
         }
-        // A program tricked into writing to a socket it was handed names no
-        // address: then whoever opened the socket needs the privilege too.
-        let caller_admin = self.net.allows(Capability::NetAdmin);
-        let admin = caller_admin && (to.is_some() || self.opener_admin);
-        self.requests(port, admin, &data);
+        let opener = to.is_none().then_some(&*self.opener);
+        self.requests(port, &Rights { opener }, &data);
         Ok(())
     }
 

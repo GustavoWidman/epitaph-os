@@ -40,7 +40,7 @@ use net::{
 use spin::Once;
 use virtio::{fill_indirect, Descriptor, Segment};
 
-use super::{Count, Device, Frame, Interface, Offloads, ETHERNET_MTU, MIN_MTU};
+use super::{Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU};
 use crate::{
     irq::{self, Handler},
     kprintln,
@@ -190,7 +190,8 @@ struct Net {
     max_frame: usize,
     pairs: Once<Vec<Pair>>,
     ctrl: Once<IrqSpinLock<Queue>>,
-    interface: Once<Arc<Interface>>,
+    /// Its end of the interface, once there is one.
+    port: Once<Arc<Port>>,
 }
 
 /// Brings up the virtio network card `function` and adds its interface.
@@ -273,7 +274,7 @@ fn setup(function: Function) -> Result<(), &'static str> {
         max_frame,
         pairs: Once::new(),
         ctrl: Once::new(),
-        interface: Once::new(),
+        port: Once::new(),
         features,
         transport,
     });
@@ -338,9 +339,8 @@ fn setup(function: Function) -> Result<(), &'static str> {
         net.command(CTRL_MQ, CTRL_MQ_VQ_PAIRS_SET, &(count as u16).to_le_bytes())?;
     }
     net.set_receive_mode(false, false);
-    let interface = net
-        .interface
-        .call_once(|| super::add_ethernet(net.clone(), mac, max_mtu, max_mtu));
+    let interface = super::add_ethernet(net.clone(), mac, max_mtu, max_mtu);
+    net.port.call_once(|| interface.port.clone());
     interface.set_carrier(!has(F_STATUS) || status & STATUS_LINK_UP != 0);
     for (index, pair) in net.pairs().iter().enumerate() {
         let poller = net.clone();
@@ -378,8 +378,8 @@ impl Net {
     }
 
     fn count(&self, count: Count) {
-        if let Some(interface) = self.interface.get() {
-            interface.count(count);
+        if let Some(port) = self.port.get() {
+            port.count(count);
         }
     }
 
@@ -491,8 +491,8 @@ impl Net {
             }
             left -= taken;
             for (frame, trusted) in frames.drain(..) {
-                if let Some(interface) = self.interface.get() {
-                    super::ethernet::receive(interface, frame, trusted);
+                if let Some(port) = self.port.get() {
+                    super::ethernet::receive(port, frame, trusted);
                 }
             }
         }
@@ -581,8 +581,8 @@ impl Net {
             return;
         }
         let status = self.transport.config(|c| c.u16(CONFIG_STATUS));
-        if let Some(interface) = self.interface.get() {
-            interface.set_carrier(status & STATUS_LINK_UP != 0);
+        if let Some(port) = self.port.get() {
+            port.set_carrier(status & STATUS_LINK_UP != 0);
         }
     }
 

@@ -22,9 +22,9 @@ use spin::Once;
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     mm,
-    namespace::Net,
+    namespace::{Net, NetNs},
     netdev::{
-        self, config, ethernet as link, flags, neighbor, Address, Device, Frame, Interface,
+        self, config, ethernet as link, flags, links, neighbor, Address, Device, Frame, Interface,
         Offloads, ETHERNET_MTU,
     },
     percpu::{self, CpuSet},
@@ -41,6 +41,7 @@ pub(super) const TESTS: &[Test] = &[
     ("advert_renews_route", advert_renews_route),
     ("martian_sources", martian_sources),
     ("config_on_every_cpu", config_on_every_cpu),
+    ("card_in_a_namespace", card_in_a_namespace),
 ];
 
 const MAC: Mac = Mac([0x02, 0, 0, 0, 0, 0x01]);
@@ -516,4 +517,39 @@ fn config_on_every_cpu() -> TestResult {
         join.wait(online.len())?;
     }
     Ok(())
+}
+
+/// A card moved to a network namespace receives there, and comes back when
+/// that ends.
+fn card_in_a_namespace() -> TestResult {
+    let wire = Arc::new(Wire {
+        replies: AtomicUsize::new(0),
+    });
+    let card = netdev::add_ethernet(wire, MAC, ETHERNET_MTU, ETHERNET_MTU);
+    let port = card.port.clone();
+    let origin = config::Origin {
+        port: 0,
+        seq: 0,
+        echo: false,
+    };
+    let net = NetNs::new(&cred::Cred::root()).map_err(|_| "no new namespace")?;
+    let moved = links::relocate(&card, &net, None, origin).map_err(|_| "it did not move")?;
+    let here = |net: &Net| net.config().link_named(card.name.as_bytes()).is_some();
+    check(moved.index == card.index, "it has another index")?;
+    check(here(&net) && !here(&Net::INITIAL), "it is in both or none")?;
+    let dropped = port.stats().rx_dropped;
+    link::receive(&port, Bytes::copy_from(&udp_frame()), false);
+    check(
+        port.stats().rx_dropped == dropped + 1,
+        "it took a frame while down",
+    )?;
+    let _ = net.change(|draft| draft.set_flags(moved.index, flags::UP));
+    link::receive(&port, Bytes::copy_from(&solicitation_frame()), false);
+    check(
+        port.stats().rx_dropped == dropped + 1,
+        "it took no frame while up",
+    )?;
+    drop(net);
+    check(here(&Net::INITIAL), "it did not come back")?;
+    check(!port.is_up(), "it came back up")
 }
