@@ -38,6 +38,7 @@ use core::{
 use super::{frame, paging::kernel_root, PhysAddr, VirtAddr};
 use crate::{
     arch::{Arch, Cpu, CurrentArch, Entries, Paging, Reach},
+    fatal,
     percpu::{self, MAX_CPUS},
     smp,
     sync::IrqSpinLock,
@@ -405,9 +406,11 @@ fn shoot(scope: Scope, pages: Pages, action: Action) {
     }
 }
 
-/// Serves the shootdowns other CPUs sent this one. The IPI handler calls
-/// it, and so does every loop that spins with interrupts masked.
+/// Serves the shootdowns other CPUs sent this one, and stops if one of them
+/// failed. The IPI handler calls it, and so does every loop that spins with
+/// interrupts masked.
 pub fn poll() {
+    fatal::stop_if_asked();
     let tlb = &percpu::this().tlb;
     if tlb.pending.load(Ordering::Relaxed) == 0 {
         return;

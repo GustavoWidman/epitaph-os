@@ -16,6 +16,7 @@ pub mod epoll;
 pub mod eventfd;
 pub mod exception;
 pub mod exec;
+pub mod fatal;
 pub mod fs;
 pub mod futex;
 pub mod inet;
@@ -86,6 +87,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     }
     initrd::init(boot_info);
     cmdline::init(boot_info);
+    fatal::init();
     CurrentArch::serial().init();
     CurrentArch::init_kernel_address_space();
 
@@ -171,6 +173,7 @@ fn probe_devices() {
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {
     let panic = Panic(info);
+    fatal::stop_others();
     {
         let _console = console::hold();
         console::print_unlocked(format_args!("Epitaph panic: {panic}\n"));
@@ -179,7 +182,7 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
         test::abort_on_panic(&panic);
     }
     #[cfg(not(feature = "ktest"))]
-    CurrentArch::cpu().halt()
+    fatal::end()
 }
 
 /// A panic's message and where it was raised.
@@ -196,6 +199,7 @@ impl core::fmt::Display for Panic<'_> {
 }
 
 fn fail(reason: impl core::fmt::Display) -> ! {
+    fatal::stop_others();
     kprintln!("Epitaph boot failed: {reason}");
-    CurrentArch::cpu().halt()
+    fatal::end()
 }

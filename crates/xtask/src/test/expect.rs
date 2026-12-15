@@ -27,6 +27,19 @@ pub(crate) enum Step {
     Send(Vec<u8>),
     /// Adds the report of a hung boot to the console's text.
     Report,
+    /// Waits for the machine to reset, before which nothing more may come
+    /// from it.
+    Reset {
+        timeout: Duration,
+        line: usize,
+    },
+}
+
+impl Script {
+    /// Whether the machine ends in it, which a panic may bring about.
+    pub(crate) fn resets(&self) -> bool {
+        matches!(self.steps.last(), Some(Step::Reset { .. }))
+    }
 }
 
 pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
@@ -78,12 +91,20 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
                 steps.push(Step::Send(bytes));
             }
             "report" => steps.push(Step::Report),
+            "reset" => steps.push(Step::Reset {
+                timeout,
+                line: number,
+            }),
             "sendraw" => steps.push(Step::Send(unescape(argument).map_err(error)?)),
             _ => return Err(error(format!("unknown directive `{directive}`"))),
         }
     }
     if kernel != Some(Kernel::Epitaph) && steps.iter().any(|step| matches!(step, Step::Report)) {
         return Err("`report` needs `kernel epitaph`".into());
+    }
+    let resets = |step: &Step| matches!(step, Step::Reset { .. });
+    if steps.iter().rev().skip(1).any(resets) {
+        return Err("nothing can follow `reset`".into());
     }
     Ok(Script {
         name: format!("console::{stem}"),
@@ -152,5 +173,7 @@ mod tests {
         assert!(parse("x", "boot default\nwait 3\n").is_err());
         assert!(parse("x", "boot default\nreport\n").is_err());
         assert!(parse("x", "boot default\nkernel epitaph\nreport\n").is_ok());
+        assert!(parse("x", "boot default\nreset\nexpect a\n").is_err());
+        assert!(parse("x", "boot default\nreset\n").is_ok_and(|script| script.resets()));
     }
 }

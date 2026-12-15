@@ -1,7 +1,7 @@
 use crate::{
     arch::{Arch, CurrentArch},
     calls::Stop,
-    console,
+    console, fatal,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +89,7 @@ impl SerialExceptionSink {
             }
             metadata.write_raw();
         };
+        fatal::stop_others();
         {
             let _console = console::hold();
             CurrentArch::serial().write_str("Epitaph ");
@@ -106,7 +107,7 @@ impl SerialExceptionSink {
             crate::test::abort_on_exception(&write_report);
         }
         #[cfg(not(feature = "ktest"))]
-        CurrentArch::cpu().halt()
+        fatal::end()
     }
 }
 

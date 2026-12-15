@@ -17,7 +17,7 @@ use super::{Entry, Table};
 #[cfg(feature = "profile")]
 use crate::profile;
 use crate::{
-    block, cgroup,
+    block, cgroup, fatal,
     fs::{self, devpts},
     inet,
     ipc::proc as ipc,
@@ -29,6 +29,7 @@ use crate::{
     random::{self, NEEDED},
     sched,
     sync::IrqSpinLock,
+    sysrq,
     time::{self, user_hz_ticks},
 };
 
@@ -52,6 +53,7 @@ pub(super) static ROOT: Table = Table {
         ("profile", Entry::Control(String::new, profile::control)),
         ("stat", Entry::File(stat)),
         ("sys", Entry::Dir(&SYS)),
+        ("sysrq-trigger", Entry::Trigger(sysrq::trigger)),
         ("sysvipc", Entry::Dir(&SYSVIPC)),
         ("uptime", Entry::File(uptime)),
         ("version", Entry::File(version)),
@@ -231,6 +233,9 @@ static SYS_KERNEL: Table = Table {
         ("ostype", Entry::File(|| text("Linux"))),
         ("overflowgid", Entry::File(|| line(OVERFLOW_ID.into()))),
         ("overflowuid", Entry::File(|| line(OVERFLOW_ID.into()))),
+        ("panic", Entry::Control(panic_timeout, set_panic_timeout)),
+        // There is nothing that the kernel goes on after.
+        ("panic_on_oops", Entry::Control(|| line(1), ignore)),
         ("pid_max", Entry::File(|| line(PID_MAX as u64))),
         ("pty", Entry::Dir(&SYS_KERNEL_PTY)),
         ("random", Entry::Dir(&SYS_KERNEL_RANDOM)),
@@ -298,6 +303,19 @@ static SYS_VM: Table = Table {
         ("overcommit_memory", Entry::File(|| line(0))),
     ],
 };
+
+/// `/proc/sys/kernel/panic`: how many seconds after a panic the machine
+/// resets.
+fn panic_timeout() -> String {
+    format!("{}\n", fatal::RESET_AFTER.load(Ordering::Relaxed))
+}
+
+fn set_panic_timeout(text: &[u8]) -> vfs::Result<()> {
+    let seconds = core::str::from_utf8(text).ok();
+    let seconds = seconds.and_then(|seconds| seconds.trim().parse().ok());
+    fatal::RESET_AFTER.store(seconds.ok_or(abi::Errno::EINVAL)?, Ordering::Relaxed);
+    Ok(())
+}
 
 /// Takes a write to a file whose value stays as it is, as Linux does for
 /// the settings its random number generator has outgrown.

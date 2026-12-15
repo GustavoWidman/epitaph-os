@@ -331,7 +331,7 @@ impl Session {
                         Err(err) => suite.errors.push(err),
                     }
                 }
-                if fatal.is_none() && is_fatal(boot.kernel, line) {
+                if fatal.is_none() && is_fatal(boot.kernel, line) && !driver.resets() {
                     fatal = Some((line.trim().to_string(), now));
                 }
                 hooks.see(line);
@@ -355,6 +355,7 @@ impl Session {
                 if !drained && now.duration_since(start) <= limit {
                     continue;
                 }
+                driver.ended(&text, now);
                 let finished = suite.as_ref().is_none_or(|suite| suite.end().is_some());
                 break if finished && driver.done() {
                     Ok(())
@@ -697,11 +698,11 @@ impl<'a> Driver<'a> {
         self.script == self.scripts.len()
     }
 
-    /// Whether an `expect` is waiting within its own timeout, which then
-    /// governs instead of the idle timeout.
+    /// Whether a step is waiting within its own timeout, which then governs
+    /// instead of the idle timeout.
     fn waiting(&self, now: Instant) -> bool {
         match self.current() {
-            Some(Step::Expect { timeout, .. }) => {
+            Some(Step::Expect { timeout, .. } | Step::Reset { timeout, .. }) => {
                 now.duration_since(self.step_since) <= scaled(*timeout)
             }
             _ => false,
@@ -742,10 +743,41 @@ impl<'a> Driver<'a> {
                     }
                 }
                 Step::Report => return true,
+                Step::Reset { timeout, line } => {
+                    if now.duration_since(self.step_since) <= scaled(*timeout) {
+                        return false;
+                    }
+                    self.failure = Some(format!(
+                        "line {line}: no reset within {} s",
+                        scaled(*timeout).as_secs_f64()
+                    ));
+                }
             }
             self.advance(now);
         }
         false
+    }
+
+    /// Whether the machine is to end in the current script.
+    fn resets(&self) -> bool {
+        self.scripts
+            .get(self.script)
+            .is_some_and(|script| script.resets())
+    }
+
+    /// Takes note that the machine ended, having printed `text`.
+    fn ended(&mut self, text: &str, now: Instant) {
+        let Some(Step::Reset { line, .. }) = self.current() else {
+            return;
+        };
+        let unread = text[self.consumed.min(text.len())..].trim();
+        if let Some(first) = unread.lines().next() {
+            self.failure = Some(format!(
+                "line {line}: printed before the reset: {}",
+                first.trim()
+            ));
+        }
+        self.advance(now);
     }
 
     fn advance(&mut self, now: Instant) {

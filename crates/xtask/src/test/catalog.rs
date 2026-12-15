@@ -690,11 +690,13 @@ pub(crate) fn boots<'a>(
     for &kernel in kernels {
         for &(target, accel) in targets {
             for image in Image::ALL.into_iter().filter(|image| image.runs_on(kernel)) {
-                let scripts: Vec<&Script> = scripts
+                let mut scripts: Vec<&Script> = scripts
                     .iter()
                     .filter(|script| script.image == image)
                     .filter(|script| script.kernel.is_none_or(|only| only == kernel))
                     .collect();
+                // No script runs after the one that resets the machine.
+                scripts.sort_by_key(|script| script.resets());
                 let mut expected: Vec<String> = suites
                     .of(image)
                     .iter()
