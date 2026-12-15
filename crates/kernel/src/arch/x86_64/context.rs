@@ -17,6 +17,8 @@ unsafe extern "C" {
 impl Context for X86_64 {
     type CpuLocal = gdt::CpuLocal;
 
+    const MACHINE: backtrace::Machine = backtrace::Machine::X86_64;
+
     fn new_cpu_local() -> Self::CpuLocal {
         gdt::CpuLocal::new()
     }

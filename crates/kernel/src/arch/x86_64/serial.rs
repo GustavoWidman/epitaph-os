@@ -1,5 +1,5 @@
 use super::cpu::{inb, outb};
-use crate::arch::contract::serial;
+use crate::arch::contract::serial::{self, Input};
 
 /// COM1, a 16550.
 pub struct SerialPort;
@@ -17,6 +17,7 @@ const FIFO_ENABLE_CLEAR: u8 = 0x07;
 /// DTR, RTS, and OUT2, which gates the IRQ line on PC hardware.
 const MODEM_DTR_RTS_OUT2: u8 = 0x0b;
 const LINE_DATA_READY: u8 = 0x01;
+const LINE_BREAK: u8 = 0x10;
 const LINE_TRANSMIT_EMPTY: u8 = 0x20;
 
 static SERIAL: SerialPort = SerialPort;
@@ -49,7 +50,16 @@ impl serial::Serial for SerialPort {
         outb(DATA, byte);
     }
 
-    fn read_byte(&self) -> Option<u8> {
-        (inb(LINE_STATUS) & LINE_DATA_READY != 0).then(|| inb(DATA))
+    fn read(&self) -> Option<Input> {
+        let status = inb(LINE_STATUS);
+        if status & LINE_DATA_READY == 0 {
+            return None;
+        }
+        // A break comes with a byte of zeros.
+        let byte = inb(DATA);
+        Some(match status & LINE_BREAK {
+            0 => Input::Byte(byte),
+            _ => Input::Break,
+        })
     }
 }

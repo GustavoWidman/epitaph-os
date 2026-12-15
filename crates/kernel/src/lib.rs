@@ -32,6 +32,7 @@ pub mod signalfd;
 pub mod smp;
 pub mod sync;
 mod syscall;
+mod sysrq;
 pub mod terminal;
 #[cfg(feature = "ktest")]
 mod test;

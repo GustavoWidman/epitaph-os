@@ -31,6 +31,7 @@ use alloc::{
 use core::{
     cell::UnsafeCell,
     fmt,
+    ops::Bound,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
@@ -87,6 +88,20 @@ static PROCESSES: IrqSpinLock<BTreeMap<Pid, Weak<Process>>> = IrqSpinLock::new(B
 pub fn find(pid: Pid) -> Option<Arc<Process>> {
     PROCESSES.lock().get(&pid)?.upgrade()
 }
+
+/// The first process past `pid` that has not been reaped, in pid order,
+/// for a report on a kernel that may hang.
+pub(crate) fn next_after(pid: Pid) -> Result<Option<Arc<Process>>, Held> {
+    let processes = PROCESSES.lock_patiently().ok_or(Held)?;
+    let after = (Bound::Excluded(pid), Bound::Unbounded);
+    Ok(processes
+        .range(after)
+        .find_map(|(_, process)| process.upgrade()))
+}
+
+/// A lock stayed taken for longer than any is meant to.
+#[derive(Debug)]
+pub(crate) struct Held;
 
 /// Calls `f` on every process that has not been reaped, in pid order,
 /// under the table's lock. `f` must not create or reap a process.
@@ -359,6 +374,14 @@ impl Process {
     /// Runs `f` on the tasks of the living threads.
     pub fn with_threads<R>(&self, f: impl FnOnce(&[Arc<Task>]) -> R) -> R {
         f(&self.threads.lock())
+    }
+
+    /// [`Process::with_threads`] for a report on a kernel that may hang.
+    pub(crate) fn with_threads_patiently<R>(
+        &self,
+        f: impl FnOnce(&[Arc<Task>]) -> R,
+    ) -> Result<R, Held> {
+        Ok(f(&self.threads.lock_patiently().ok_or(Held)?))
     }
 }
 
