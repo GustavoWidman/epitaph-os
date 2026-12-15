@@ -2,6 +2,8 @@
 //! a blocking read that another process's write ends.
 
 use cases::ev::*;
+use cases::identity::expect;
+use cases::raw::{call, Sys};
 use cases::{fail, sys};
 
 const EFD_SEMAPHORE: i32 = 1;
@@ -39,6 +41,8 @@ fn main() {
     let mut short = [0u8; 4];
     must_fail(read_bytes(counter, &mut short), EINVAL, "a 4-byte read");
     expect_errno(write_value(counter, u64::MAX), EINVAL, "writing u64::MAX");
+    let nothing = call(Sys::write, [counter as u64, 0, 0]);
+    expect(nothing, Err(EINVAL), "writing nothing");
     let _ = write_value(counter, u64::MAX - 1);
     expect_errno(write_value(counter, 1), EAGAIN, "overflowing the counter");
     expect_value(counter, u64::MAX - 1, "the full counter");

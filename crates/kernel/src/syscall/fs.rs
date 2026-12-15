@@ -203,7 +203,11 @@ pub fn write(fd: i32, buf: u64, count: u64) -> Result {
         None => write_all(&file, buf, count, |file, data| file.write(data)),
     };
     if count == 0 {
-        return write();
+        return match file.path() {
+            Some(_) => write(),
+            // It may take no writes, or an empty message.
+            None => file.write(&[]).map(|written| written as u64),
+        };
     }
     let written = writing(&file, write)?;
     file.modified(written as usize);
