@@ -14,7 +14,7 @@ use alloc::{
 };
 use core::any::Any;
 
-use abi::{Errno, OpenFlags, Signal, Timespec};
+use abi::{Errno, Ioctl, OpenFlags, Signal, Timespec};
 use vfs::{
     AccessMode, AnonymousInode, Dev, FileOps, FileSystem, FileType, Inode, Metadata, OpenFile,
     Path, PollEvents, PollHead, SetAttr,
@@ -28,6 +28,7 @@ use crate::{
         signal::{self, Restart, SI_USER},
     },
     sync::IrqSpinLock,
+    uaccess,
 };
 
 /// 16 pages, Linux's default pipe size.
@@ -447,6 +448,16 @@ impl FileOps for End {
             }
         }
         events
+    }
+
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        match Ioctl(cmd) {
+            Ioctl::FIONREAD => {
+                let waiting = self.pipe.ring.lock().len;
+                uaccess::write(arg, &(waiting as u32)).map(|()| 0)
+            }
+            _ => Err(Errno::ENOTTY),
+        }
     }
 
     fn release(&self, _file: &OpenFile) {
