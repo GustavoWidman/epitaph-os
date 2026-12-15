@@ -101,7 +101,8 @@ fn a_file_of_nobody_does_not_change() {
     let world = world();
     let file = world.lookup("/mnt/5000").unwrap();
     assert_eq!(owner(&file), (u32::MAX, u32::MAX));
-    assert_eq!(file.access(&world.cred, Access::READ), Ok(()));
+    // Privileges are over files whose owner has a name.
+    assert_eq!(file.access(&world.cred, Access::READ), Err(Errno::EACCES));
     assert_eq!(file.access(&world.cred, Access::WRITE), Err(Errno::EACCES));
     assert_eq!(file.chmod(&world.cred, 0o644), Err(Errno::EOVERFLOW));
     assert_eq!(world.unlink("/mnt/5000"), Err(Errno::EOVERFLOW));

@@ -16,7 +16,7 @@ use crate::{Errno, Metadata, Result};
 
 /// The owner of a file whose own has no name in the mount's namespace. No
 /// thread has this id, and no namespace a name for it.
-const NOBODY: u32 = u32::MAX;
+pub(crate) const NOBODY: u32 = u32::MAX;
 
 impl Mount {
     /// Who `id`, an owner the filesystem knows, is through this mount.

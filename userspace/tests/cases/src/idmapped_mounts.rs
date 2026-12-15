@@ -139,6 +139,12 @@ fn shown_and_checked(dir: &str) {
     expect(error(fs::remove_file(&far)), Some(EOVERFLOW), "unlink");
     let moved = error(fs::rename(&far, format!("{mnt}/near")));
     expect(moved, Some(EOVERFLOW), "rename");
+    // Who rules the filesystem may give it an owner.
+    let half = error(chown(&far, Some(10_001), None));
+    expect(half, Some(EOVERFLOW), "a user and still no group");
+    must(chown(&far, Some(10_001), Some(10_001)), "an owner for it");
+    expect(owner(&far), (10_001, 10_001), "its owner");
+    must(fs::read(&far), "reading what has an owner");
 }
 
 fn stored(dir: &str) {
