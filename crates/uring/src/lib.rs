@@ -6,12 +6,15 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
 pub mod aio;
 pub mod buffers;
 pub mod cancel;
 pub mod entry;
 pub mod restrict;
 pub mod setup;
+pub mod slots;
 
 use abi::Errno;
 
