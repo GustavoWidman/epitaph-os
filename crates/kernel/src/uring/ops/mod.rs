@@ -19,7 +19,7 @@ use super::{
     completion::Completion,
     request::Name,
     resources::{Buffer, FileRef, Node},
-    timeout::{Count, Timeout},
+    timeout::Timeout,
     Result, Ring,
 };
 use crate::{
@@ -53,8 +53,8 @@ pub(super) enum Flow {
     Arrival(i64),
     /// The disk is at it.
     Direct(Direct),
-    /// It is made again then, or after so many results.
-    Timer(Instant, Option<Count>),
+    /// It is made again then, or once there have been so many results.
+    Timer(Instant, Option<i64>),
     /// It is made again when what it waits for, which is no file, calls it.
     Enlist,
     /// It has to wait for something that cannot call it.

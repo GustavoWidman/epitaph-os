@@ -372,10 +372,10 @@ impl Request {
                     body.direct = Some((direct, Expected::new()));
                     return self.watch_disk(body);
                 }
-                Flow::Timer(deadline, count) => {
+                Flow::Timer(deadline, until) => {
                     self.set_waits(Waits::Timer);
-                    if let Some(count) = count {
-                        self.ring.count_for(self, count);
+                    if let Some(until) = until {
+                        self.ring.count_for(self, until);
                     }
                     let mut timer = self.timer.lock();
                     *timer = Some(timer::arm(deadline, self.clone()));
@@ -517,8 +517,10 @@ impl Request {
         let ring = &self.ring;
         self.unwatch(&mut body);
         self.stop_timer();
-        if self.op == Op::TIMEOUT {
-            ring.stop_counting(self);
+        if let Action::Timeout(timeout) = &body.action {
+            if let Some(until) = timeout.until() {
+                ring.stop_counting(self, until);
+            }
         }
         let Body {
             mut action,

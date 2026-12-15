@@ -178,7 +178,7 @@ pub struct Ring {
     /// What may be submitted and registered once the ring is enabled.
     limits: IrqSpinLock<Option<Restrictions>>,
     /// Timeouts that count results, and how many there are to be.
-    counted: IrqSpinLock<Vec<Counted>>,
+    counted: IrqSpinLock<Counted>,
     is_enabled: AtomicBool,
     is_restricted: AtomicBool,
     personalities: IrqSpinLock<BTreeMap<u16, (Arc<Cred>, Room)>>,

@@ -6,7 +6,7 @@
 //! to itself and only writes it there; the head is the program's, and
 //! whatever it says only decides which events the program gets to see.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{
@@ -68,6 +68,10 @@ pub trait Cancel: Send + Sync {
     fn cancel(self: Arc<Self>) -> bool;
 }
 
+fn key(request: &Arc<dyn Cancel>) -> (u64, usize) {
+    (request.name(), Arc::as_ptr(request).cast::<()>() as usize)
+}
+
 /// The contexts of one address space, by the address of their ring, which is
 /// what a program calls them.
 pub struct Contexts(IrqSpinLock<BTreeMap<u64, Arc<Context>>>);
@@ -108,7 +112,8 @@ struct State {
     events: Events,
     /// Requests whose events are to come.
     under_way: u32,
-    cancellable: Vec<Arc<dyn Cancel>>,
+    /// By the address of the `iocb` and by their own.
+    cancellable: BTreeMap<(u64, usize), Arc<dyn Cancel>>,
     /// `None` once the context is destroyed.
     share: Option<Share>,
 }
@@ -148,7 +153,7 @@ impl Context {
             state: IrqSpinLock::new(State {
                 events,
                 under_way: 0,
-                cancellable: Vec::new(),
+                cancellable: BTreeMap::new(),
                 share: Some(share),
             }),
         });
@@ -248,16 +253,14 @@ impl Context {
         let mut state = self.state.lock();
         let alive = state.share.is_some();
         if alive {
-            state.cancellable.push(request);
+            state.cancellable.insert(key(&request), request);
         }
         alive
     }
 
     /// `request` has ended.
     pub fn disallow_cancel(&self, request: &Arc<dyn Cancel>) {
-        let same =
-            |other: &Arc<dyn Cancel>| core::ptr::addr_eq(Arc::as_ptr(other), Arc::as_ptr(request));
-        self.state.lock().cancellable.retain(|other| !same(other));
+        self.state.lock().cancellable.remove(&key(request));
     }
 
     /// Calls off the request whose `iocb` is at `name`; `false` if there is
@@ -265,8 +268,8 @@ impl Context {
     pub fn cancel(&self, name: u64) -> bool {
         let found = {
             let state = self.state.lock();
-            let mut requests = state.cancellable.iter();
-            requests.find(|request| request.name() == name).cloned()
+            let mut named = state.cancellable.range((name, 0)..=(name, usize::MAX));
+            named.next().map(|(_, request)| request.clone())
         };
         found.is_some_and(|request| request.cancel())
     }
@@ -278,7 +281,7 @@ impl Context {
             state.share = None;
             core::mem::take(&mut state.cancellable)
         };
-        for request in cancellable {
+        for request in cancellable.into_values() {
             request.cancel();
         }
         self.head.notify(PollEvents::IN);
