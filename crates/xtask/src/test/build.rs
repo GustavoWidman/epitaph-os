@@ -7,7 +7,7 @@ use std::process::Command;
 use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
 use crate::commands::build::{build_kernel, build_loader};
 use crate::commands::image::assemble;
-use crate::disk::{build_disk, build_spare, build_store_disk};
+use crate::disk::{build_disk, build_spare, build_store_disk, write_file};
 use crate::initramfs::{
     build_disk_initramfs, build_initramfs, build_test_initramfs, test_initramfs_path,
 };
@@ -61,7 +61,8 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Pressure
             | Image::Net
             | Image::Bench
-            | Image::Store,
+            | Image::Store
+            | Image::Hello,
         )
         | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
@@ -117,14 +118,20 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     && kernel.is_none_or(|kernel| boot.kernels().contains(&kernel))
             })
         };
-        let is_store = |boot: &Boot| matches!(boot.kind, BootKind::Image(Image::Store));
-        let (user, nix, disk, store) = (
+        let is =
+            |image| move |boot: &&Boot| matches!(boot.kind, BootKind::Image(it) if it == image);
+        let (store, hello) = (
+            boots.iter().any(is(Image::Store)),
+            boots.iter().any(is(Image::Hello)),
+        );
+        let (user, nix, disk) = (
             needs(Initramfs::User, None),
             needs(Initramfs::Nix, None),
-            boots.iter().any(|boot| boot.uses_disk() && !is_store(boot)),
-            boots.iter().any(|boot| is_store(boot)),
+            boots
+                .iter()
+                .any(|boot| boot.uses_disk() && !is(Image::Store)(boot) && !is(Image::Hello)(boot)),
         );
-        if user || nix || disk || store {
+        if user || nix || disk || store || hello {
             let binaries = build_userspace(target)?;
             let runner = binaries.join("runner");
             if user {
@@ -193,18 +200,36 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     build_spare(target)?;
                 }
             }
-            if store {
+            if store || hello {
                 let lib = userspace_dir().join("store/lib");
-                let programs =
-                    ["setup.sh", "run.nix"].map(|name| (format!("store/{name}"), lib.join(name)));
-                build_store_disk(
-                    target,
-                    Image::Store.test_deadline(),
-                    &runner,
-                    &files(&suites.store, &binaries),
-                    &programs,
-                    &nix_store::fetch(target.store_programs_env())?,
-                )?;
+                let mut programs = ["setup.sh", "run.nix"]
+                    .map(|name| (format!("store/{name}"), lib.join(name)))
+                    .to_vec();
+                let mut paths = nix_store::fetch(target.store_programs_env())?;
+                let build = |image: Image, tests, programs: &[_], paths: &_| {
+                    build_store_disk(
+                        target,
+                        image.as_str(),
+                        image.test_deadline(),
+                        &runner,
+                        &files(tests, &binaries),
+                        programs,
+                        paths,
+                    )
+                };
+                if store {
+                    build(Image::Store, &suites.store, &programs, &paths)?;
+                }
+                if hello {
+                    let package = nix_store::fetch_inputs(target.hello_env())?;
+                    paths.closure.extend(package.inputs);
+                    paths.closure.sort();
+                    paths.closure.dedup();
+                    let file = test_dir(target).join("package");
+                    write_file(&file, package.variables.as_bytes())?;
+                    programs.push(("store/package".to_string(), file));
+                    build(Image::Hello, &suites.hello, &programs, &paths)?;
+                }
             }
         }
         if needs(Initramfs::Disk, Some(Kernel::Linux)) {

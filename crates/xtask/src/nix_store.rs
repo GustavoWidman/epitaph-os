@@ -5,6 +5,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::slice;
 
 use crate::utils::run_command;
 
@@ -44,6 +45,50 @@ pub(crate) fn closure(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         .collect();
     closure.sort();
     Ok(closure)
+}
+
+/// A derivation to build in a boot.
+pub(crate) struct Package {
+    /// The derivation and what it is built from, with all they reference.
+    pub(crate) inputs: Vec<PathBuf>,
+    /// For a shell to read: `DERIVATION`, `OUTPUT`, the store path it builds,
+    /// and `HASH`, what the binary cache's build of that hashes to.
+    pub(crate) variables: String,
+}
+
+/// Fetches what the derivation that the variable `name` holds is built from,
+/// into the local store. Of each derivation it needs, that is the output
+/// `out`.
+pub(crate) fn fetch_inputs(name: &str) -> Result<Package, String> {
+    let derivation =
+        env::var(name).map_err(|_| format!("missing ${name}; enter the Nix dev shell"))?;
+    let query = |what: &str| {
+        let output = run("nix-store", &["--query", what], &[&derivation])?;
+        Ok::<_, String>(String::from_utf8_lossy(&output).trim().to_string())
+    };
+    let inputs: Vec<String> = query("--references")?
+        .lines()
+        .filter(|path| path.ends_with(".drv"))
+        .map(|path| format!("{path}^out"))
+        .collect();
+    let output = query("--outputs")?;
+    realize(&inputs, &format!("the inputs of ${name}"))?;
+    realize(slice::from_ref(&output), &format!("the output of ${name}"))?;
+    let built = run("nix", &["path-info"], &inputs)?;
+    let mut needed: Vec<PathBuf> = String::from_utf8_lossy(&built)
+        .lines()
+        .map(PathBuf::from)
+        .collect();
+    needed.push(derivation.clone().into());
+    let hash = run("nix-store", &["--query", "--hash"], &[&output])?;
+    let hash = String::from_utf8_lossy(&hash);
+    Ok(Package {
+        inputs: closure(&needed)?,
+        variables: format!(
+            "DERIVATION={derivation}\nOUTPUT={output}\nHASH={}\n",
+            hash.trim()
+        ),
+    })
 }
 
 /// What the local store's database knows of `paths`, as `nix-store

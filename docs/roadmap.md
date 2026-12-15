@@ -50,7 +50,7 @@ Status: what `sshd` needs from the kernel exists. Started by hand, the nixpkgs b
 
 Done when Epitaph builds GNU hello from source with its own `nix build`.
 
-Status: the nixpkgs nix runs on an ext4 root. It evaluates, builds derivations side by side, fills a store from a binary cache over HTTP, builds for ordinary users through `nix-daemon` and collects garbage (`store::*`), on both architectures. It runs without its sandbox, and nothing yet builds with a compiler.
+Status: the nixpkgs nix runs on an ext4 root. It evaluates, builds derivations side by side, fills a store from a binary cache over HTTP, builds for ordinary users through `nix-daemon` and collects garbage (`store::*`), on both architectures. It builds GNU hello from source with the stdenv of nixpkgs, to the same bytes as the binary cache's (`hello::build`). It runs without its sandbox.
 
 ### 6. Fleet
 

@@ -602,7 +602,9 @@ pub(super) fn data_drive(image: &Path) -> Drive<'_> {
 pub(super) fn copy_disk(boot: &Boot, work_dir: &Path) -> Result<PathBuf, String> {
     let disk = work_dir.join(DISK);
     let image = match boot.kind {
-        BootKind::Image(Image::Store) => store_image_path(boot.target),
+        BootKind::Image(image @ (Image::Store | Image::Hello)) => {
+            store_image_path(boot.target, image.as_str())
+        }
         _ => disk_image_path(boot.target),
     };
     copy(&image, &disk)?;

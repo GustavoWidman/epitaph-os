@@ -166,26 +166,28 @@ pub(crate) fn build_disk(
     Ok(image)
 }
 
-pub(crate) fn store_image_path(target: Target) -> PathBuf {
-    build_dir(target).join("store.img")
+pub(crate) fn store_image_path(target: Target, suite: &str) -> PathBuf {
+    build_dir(target).join(format!("{suite}.img"))
 }
 
-/// Free space on the disk of the store boot, for what its tests build.
+/// Free space on the disk of a boot whose tests run nix, for what they
+/// build.
 const STORE_ROOM: u64 = 512 * MIB;
 
-/// Builds the disk of the store boot of `target`, whose `runner`, `tests`,
-/// `programs` and `store` are laid out as [`build_disk`] does. What nix is to
-/// know of the store paths is in `/nix/registration`.
+/// Builds the disk of a boot of `target` whose tests run nix, with `runner`,
+/// `tests`, `programs` and `store` laid out as [`build_disk`] does. What nix
+/// is to know of the store paths is in `/nix/registration`.
 pub(crate) fn build_store_disk(
     target: Target,
+    suite: &str,
     deadline: Duration,
     runner: &Path,
     tests: &[(String, PathBuf)],
     programs: &[(String, PathBuf)],
     store: &Store,
 ) -> Result<PathBuf, String> {
-    let image = store_image_path(target);
-    let mut tree = test_root(target, "store", deadline, runner, tests, store)?;
+    let image = store_image_path(target, suite);
+    let mut tree = test_root(target, suite, deadline, runner, tests, store)?;
     add_programs(&mut tree, programs)?;
     tree.insert(
         "nix/registration".into(),
@@ -998,7 +1000,7 @@ fn e2fsck(fs: &str, flags: &str, statuses: &[i32]) -> Result<(), String> {
     ))
 }
 
-fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
     fs::write(path, data).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 

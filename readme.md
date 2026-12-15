@@ -55,8 +55,8 @@ behind that sit the pieces a linux program expects to find:
   of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
   `O_DIRECT` skips the cache.
 - **nix**, the one from nixpkgs, evaluates, builds, pulls from a binary cache, serves ordinary users
-  through `nix-daemon` and collects its garbage on an ext4 root. its sandbox has to wait for
-  namespaces.
+  through `nix-daemon` and collects its garbage on an ext4 root. it builds gnu hello from source, bit
+  for bit what cache.nixos.org has. its sandbox has to wait for namespaces.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
 - **tcp/ip** over loopback and virtio-net cards: tcp, udp, icmp and raw sockets for ipv4 and
