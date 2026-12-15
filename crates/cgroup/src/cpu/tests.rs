@@ -44,11 +44,16 @@ struct Task {
     /// takes.
     burst: u64,
     rest: u64,
+    gives_way: bool,
 }
 
 impl super::Task for Task {
     fn is_busy(&self) -> bool {
-        self.burst == u64::MAX
+        self.burst == u64::MAX && !self.gives_way
+    }
+
+    fn gives_way(&self) -> bool {
+        self.gives_way
     }
 }
 
@@ -58,6 +63,14 @@ fn busy(group: Option<&G>, number: usize) -> Task {
         number,
         burst: u64::MAX,
         rest: 0,
+        gives_way: false,
+    }
+}
+
+fn idler(group: Option<&G>, number: usize) -> Task {
+    Task {
+        gives_way: true,
+        ..busy(group, number)
     }
 }
 
@@ -68,8 +81,8 @@ fn add(queue: &mut Queue, task: Arc<Task>) {
     queue.push(task.group.clone().as_ref(), task);
 }
 
-/// Runs `tasks` on one CPU for `time` with slices of 10 ms, and returns how
-/// long each ran.
+/// Runs `tasks` on one CPU for `time` with slices of 10 ms, or 1 ms for those
+/// that give way, and returns how long each ran.
 fn run(queue: &mut Queue, tasks: Vec<Task>, time: u64) -> Vec<u64> {
     let mut ran = std::vec![0; tasks.len()];
     let mut asleep: Vec<(u64, Arc<Task>)> = Vec::new();
@@ -83,12 +96,13 @@ fn run(queue: &mut Queue, tasks: Vec<Task>, time: u64) -> Vec<u64> {
         for (_, task) in due {
             add(queue, task);
         }
-        let Some(task) = queue.pop() else {
+        let Some(task) = queue.pop(now) else {
             now += MS;
             continue;
         };
         let group = task.group.clone();
-        let span = left[task.number].min(10 * MS);
+        let slice = if task.gives_way { MS } else { 10 * MS };
+        let span = left[task.number].min(slice);
         now += span;
         ran[task.number] += span;
         left[task.number] -= span;
@@ -122,16 +136,16 @@ fn tasks_outside_groups_take_turns() {
     }
     assert_eq!((queue.len(), queue.load()), (3, 3 << 20));
     for turn in 0..7 {
-        let task = queue.pop().unwrap();
+        let task = queue.pop(0).unwrap();
         assert_eq!(task.number, turn % 3);
         queue.charge(None, 10 * MS);
         queue.push(None, task);
     }
     for _ in 0..3 {
-        queue.pop().unwrap();
+        queue.pop(0).unwrap();
         queue.leave(None, true);
     }
-    assert!(queue.is_empty() && queue.pop().is_none());
+    assert!(queue.is_empty() && queue.pop(0).is_none());
     assert_eq!(queue.load(), 0);
 }
 
@@ -168,7 +182,7 @@ fn sleeping_saves_nothing_up() {
     run(&mut queue, std::vec![busy(Some(&a), 0)], 5_000 * MS);
     // `a` ran alone for long. `b`, which comes now, owes it nothing and
     // gets no more than its half.
-    queue.pop();
+    queue.pop(0);
     queue.leave(Some(&a), true);
     let ran = run(
         &mut queue,
@@ -239,13 +253,54 @@ fn only_busy_tasks_are_a_load() {
     assert_eq!(queue.load(), 0);
     assert!(queue.take_lighter(u64::MAX, |_| true).is_none());
     // The one outside runs for longer than anybody thought.
-    queue.pop().unwrap();
+    queue.pop(0).unwrap();
     queue.turn_busy(None);
     assert_eq!(queue.load(), 1 << 20);
     queue.leave(None, true);
     assert_eq!(queue.load(), 0);
     // An idle CPU takes whatever waits.
     assert!(queue.steal(|_| true).is_some());
+}
+
+#[test]
+fn tasks_that_give_way_get_next_to_nothing() {
+    let a = group(2, None, 100);
+    for at in [None, Some(&a)] {
+        let tasks = std::vec![idler(at, 0), busy(at, 1), idler(at, 2)];
+        let ran = run(&mut Queue::new(), tasks, 10_000 * MS);
+        let given = [ran[0], ran[2]].map(|ran| ran / MS);
+        assert!(given.iter().sum::<u64>().abs_diff(29) <= 2, "{given:?}");
+        assert!(given[0].abs_diff(given[1]) <= 1, "{given:?}");
+    }
+}
+
+#[test]
+fn tasks_that_give_way_do_so_only_in_their_group() {
+    let a = group(2, None, 100);
+    let tasks = std::vec![idler(Some(&a), 0), busy(None, 1)];
+    let ran = run(&mut Queue::new(), tasks, 10_000 * MS);
+    shared(&ran, &[1, 1]);
+    // What the others leave is theirs.
+    let naps = Task {
+        burst: 10 * MS,
+        rest: 10 * MS,
+        ..busy(None, 1)
+    };
+    let tasks = std::vec![idler(None, 0), naps];
+    let ran = run(&mut Queue::new(), tasks, 10_000 * MS);
+    shared(&ran, &[1, 1]);
+}
+
+#[test]
+fn an_idle_cpu_takes_tasks_that_give_way_last() {
+    let a = group(2, None, 100);
+    let mut queue = Queue::new();
+    add(&mut queue, Arc::new(idler(None, 0)));
+    add(&mut queue, Arc::new(busy(Some(&a), 1)));
+    assert_eq!(queue.load(), 1 << 20);
+    let stolen = [(); 3].map(|()| queue.steal(|_| true).map(|task| task.number));
+    assert_eq!(stolen, [Some(1), Some(0), None]);
+    assert_eq!(queue.count(&a), 0);
 }
 
 #[test]

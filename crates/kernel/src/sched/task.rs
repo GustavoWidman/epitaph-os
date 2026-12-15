@@ -107,6 +107,10 @@ impl cgroup::cpu::Task for Task {
     fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
     }
+
+    fn gives_way(&self) -> bool {
+        false
+    }
 }
 
 impl Task {
