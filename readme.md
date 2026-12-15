@@ -29,8 +29,8 @@ epitaph's own uefi loader. the loader reads the kernel elf and the initramfs, bu
 page tables, takes the memory map as it exits boot services, and jumps to the kernel at its
 high-half address. the kernel brings up every cpu the acpi tables list, unpacks the
 initramfs into tmpfs, mounts devtmpfs on `/dev`, and runs `/init` as pid 1. in the default image
-`/init` is a short shell script that mounts `/proc` and `/dev/pts` and execs busybox `sh` on the
-serial console.
+`/init` is a short shell script that mounts `/proc`, `/dev/pts` and `/sys/fs/cgroup` and execs
+busybox `sh` on the serial console.
 
 ## how linux programs run on it
 
@@ -47,9 +47,11 @@ behind that sit the pieces a linux program expects to find:
   signals delivered with the exact frame layout linux uses.
 - **users** with linux's ids, groups and capabilities, checked wherever linux checks them,
   set-user-id programs, resource limits, and `seccomp` filters run by a small bpf interpreter.
+- **supervision**: pidfds that never name the wrong process, cgroup v2 with process limits, a
+  freezer and a kill file that ends a fork bomb in one write, and inotify.
 - **terminals** on the serial port or as pseudo-terminals from `/dev/ptmx`, with job control.
   nixpkgs' `sshd` logs an ordinary user in over loopback, privilege separation and sandbox on.
-- **files** through a vfs with tmpfs, procfs, devtmpfs, devpts and ext4, read-write through a jbd2
+- **files** through a vfs with tmpfs, procfs, devtmpfs, devpts, cgroup2 and ext4, read-write through a jbd2
   journal that replays what linux leaves behind. file data lives in a page cache that `read`,
   `mmap` and `execve` share, so mapping a library or starting a program maps cache pages instead
   of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
@@ -199,6 +201,7 @@ add each kind of test.
 │   ├── boot/          # what the loader hands the kernel
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
+│   ├── cgroup/        # the tree of control groups and linux's rules for it
 │   ├── bpf/           # the checker and interpreter of classic bpf programs
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
 │   ├── tty/           # the linux tty line discipline as a pure state machine
