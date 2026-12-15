@@ -177,6 +177,10 @@ impl FileOps for Memory {
         Some(0)
     }
 
+    fn seeks_addresses(&self) -> bool {
+        true
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         match self.0.upgrade() {
             Some(mm) => reached(memory::peek(&mm, offset, buf), buf.len()),

@@ -65,6 +65,12 @@ pub trait FileOps: Send + Sync + Any {
         false
     }
 
+    /// Whether the offsets of a file with a size are addresses: `lseek` goes
+    /// to any of 64 bits, and knows no end to go from.
+    fn seeks_addresses(&self) -> bool {
+        false
+    }
+
     /// Reads at `offset` of a file that has a [`FileOps::size`].
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
         Err(Errno::ESPIPE)
@@ -1042,6 +1048,7 @@ impl OpenFile {
     pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         let size = match &self.io {
             Io::Path => return Err(Errno::EBADF),
+            Io::Ops(_, ops) if ops.seeks_addresses() => return self.seek_address(offset, whence),
             Io::Ops(_, ops) => match ops.size() {
                 Some(size) => size as i64,
                 None => return ops.seek(offset, whence),
@@ -1065,6 +1072,16 @@ impl OpenFile {
             .ok_or(Errno::EINVAL)?;
         *position = new;
         Ok(new)
+    }
+
+    fn seek_address(&self, offset: i64, whence: Whence) -> Result<u64> {
+        let mut position = self.offset.lock();
+        *position = match whence {
+            Whence::Set => offset as u64,
+            Whence::Cur => position.wrapping_add_signed(offset),
+            _ => return Err(Errno::EINVAL),
+        };
+        Ok(*position)
     }
 
     /// `getdents64`: fills `buf` with `linux_dirent64` records, `.` and `..`
