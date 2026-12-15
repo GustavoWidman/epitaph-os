@@ -4,12 +4,12 @@
 //! /dev/console, where it lands in the boot's log on any kernel. The numbers
 //! are not judged: the test passes whenever it runs to the end.
 
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use cases::bench::{self, mib_per_second};
 use cases::fail;
 use cases::net::must;
 
@@ -20,13 +20,7 @@ const PINGS: u32 = 3000;
 const PING_BYTES: usize = 64;
 
 fn main() {
-    let mut out: Box<dyn Write> = match OpenOptions::new().write(true).open("/dev/console") {
-        Ok(console) => Box::new(console),
-        Err(_) => Box::new(io::stderr()),
-    };
-    let mut report = |name: &str, value: f64, unit: &str| {
-        let _ = writeln!(out, "bench {name} {value:.1} {unit}");
-    };
+    let mut report = bench::report();
     report("tcp_throughput_1stream", tcp_throughput(1), "MiB/s");
     report("tcp_throughput_4streams", tcp_throughput(4), "MiB/s");
     report("tcp_connect_accept_close", connection_rate(), "conn/s");
@@ -126,8 +120,4 @@ fn udp_round_trip() -> f64 {
     echo.join()
         .unwrap_or_else(|_| fail("the echo thread panicked"));
     elapsed.as_secs_f64() * 1e6 / f64::from(PINGS)
-}
-
-fn mib_per_second(bytes: usize, elapsed: Duration) -> f64 {
-    bytes as f64 / (1 << 20) as f64 / elapsed.as_secs_f64()
 }

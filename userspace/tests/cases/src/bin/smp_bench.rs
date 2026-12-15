@@ -4,14 +4,13 @@
 //! Threads number the usable CPUs, at most 4; names carry the count.
 
 use std::ffi::c_int;
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cases::{cpu, fail, sys};
+use cases::{bench, cpu, fail, sys};
 
 const MAX_THREADS: usize = 4;
 /// The work of one thread in the speedup.
@@ -21,13 +20,7 @@ const WINDOW: Duration = Duration::from_millis(250);
 const ROUND_TRIPS: u32 = 1000;
 
 fn main() {
-    let mut out: Box<dyn Write> = match OpenOptions::new().write(true).open("/dev/console") {
-        Ok(console) => Box::new(console),
-        Err(_) => Box::new(io::stderr()),
-    };
-    let mut report = |name: &str, value: f64, unit: &str| {
-        let _ = writeln!(out, "bench {name} {value:.1} {unit}");
-    };
+    let mut report = bench::report();
     let cpus = cpu::usable();
     let threads = cpus.len().min(MAX_THREADS);
 
