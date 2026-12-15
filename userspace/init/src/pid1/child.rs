@@ -897,7 +897,7 @@ fn filter(exec: &Exec) -> Result<(), Failure> {
         true => Personality::LinuxX86_64,
         false => Personality::LinuxAarch64,
     };
-    let Some(program) = unit::seccomp::compile(exec, personality) else {
+    let Some(program) = unit::seccomp::compile(exec, personality, false) else {
         return Ok(());
     };
     let program = libc::sock_fprog {
