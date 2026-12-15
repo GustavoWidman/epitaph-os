@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 
 use abi::{Stat, Statx, StatxTimestamp, Timespec, WatchMask};
 use cred::{Capability, Cred, UserNs};
+use landlock::Fs;
 use spin::Mutex;
 
 use crate::access::remove_file_caps;
@@ -433,6 +434,7 @@ impl Path {
             _ => return Err(Errno::EINVAL),
         }
         self.access(cred, Access::WRITE)?;
+        self.confine(cred, Fs::LANDLOCK_ACCESS_FS_TRUNCATE)?;
         self.shed_privileges(cred)?;
         self.resize(size)
     }

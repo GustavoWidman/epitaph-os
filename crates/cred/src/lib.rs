@@ -28,6 +28,8 @@ mod user_ns;
 
 use alloc::sync::Arc;
 
+use landlock::{Domain, Scope};
+
 pub use self::caps::{CapSet, Capability, FileCaps, FILE_CAPS_XATTR, LAST_CAP};
 pub use self::exec::{ExecFile, Executed};
 pub use self::idmap::{Extent, IdMap};
@@ -68,6 +70,9 @@ pub struct Cred {
     pub securebits: Securebits,
     /// What the ids are named in, and what the capabilities hold over.
     pub user_ns: UserNs,
+    /// The limits the thread took on itself with Landlock, which nothing
+    /// takes back.
+    pub domain: Option<Domain>,
 }
 
 impl Cred {
@@ -100,6 +105,7 @@ impl Cred {
             ambient: CapSet::EMPTY,
             securebits: Securebits::default(),
             user_ns: UserNs::INITIAL,
+            domain: None,
         }
     }
 
@@ -166,6 +172,9 @@ impl Cred {
     /// `/proc/<pid>`. A process whose memory may not be dumped is `guarded`
     /// by the user namespace its program started in, and takes
     /// `CAP_SYS_PTRACE` over that one whoever it is now.
+    ///
+    /// Neither lets a caller into a process that lacks one of its Landlock
+    /// limits.
     pub fn may_inspect(&self, target: &Cred, guarded: Option<&UserNs>) -> bool {
         let tracer = |ns: &UserNs| self.capable_in(ns, Capability::SysPtrace);
         let same_user = [target.uid, target.euid, target.suid] == [self.fsuid; 3];
@@ -173,15 +182,25 @@ impl Cred {
         let no_stronger =
             target.user_ns == self.user_ns && target.permitted.is_subset(self.effective);
         let allowed = same_user && same_group && no_stronger || tracer(&target.user_ns);
-        allowed && guarded.is_none_or(tracer)
+        let confined = !Domain::may_inspect(self.domain.as_ref(), target.domain.as_ref());
+        allowed && guarded.is_none_or(tracer) && !confined
+    }
+
+    /// Whether the caller's Landlock domain lets it reach what a thread with
+    /// credentials `target` has, in the way `scope` says.
+    pub fn reaches(&self, target: &Cred, scope: Scope) -> bool {
+        match &self.domain {
+            Some(domain) => !domain.keeps_from(target.domain.as_ref(), scope),
+            None => true,
+        }
     }
 
     /// Whether the caller may signal a process with credentials `target`.
     pub fn may_signal(&self, target: &Cred) -> bool {
-        [target.uid, target.suid]
-            .iter()
-            .any(|&id| id == self.euid || id == self.uid)
-            || self.capable_in(&target.user_ns, Capability::Kill)
+        let theirs = [target.uid, target.suid];
+        let same_user = theirs.iter().any(|&id| id == self.euid || id == self.uid);
+        (same_user || self.capable_in(&target.user_ns, Capability::Kill))
+            && self.reaches(target, Scope::LANDLOCK_SCOPE_SIGNAL)
     }
 
     /// Whether the caller may read and set the resource limits of a

@@ -8,6 +8,7 @@ use core::ops::{BitAnd, BitOr};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
+use landlock::Fs;
 use spin::{Mutex, Once};
 
 use crate::inotify;
@@ -335,6 +336,9 @@ pub struct OpenFile {
     release_hooks: Mutex<Vec<Arc<dyn Watcher>>>,
     /// What gives up the locks it holds when it goes away.
     unlock: Once<fn(&OpenFile)>,
+    /// What the Landlock domain of the thread that opened the file left it,
+    /// of what is asked at each use.
+    rights: Fs,
 }
 
 /// Reads up to `len` bytes at `offset` of a file with a size, through a
@@ -438,7 +442,20 @@ impl OpenFile {
             attachment: Mutex::new(None),
             release_hooks: Mutex::new(Vec::new()),
             unlock: Once::new(),
+            rights: !Fs(0),
         }
+    }
+
+    /// The description with no more than `rights`.
+    pub(crate) fn with_rights(mut self, rights: Fs) -> OpenFile {
+        self.rights = rights;
+        self
+    }
+
+    /// Whether the thread that opened the file had `rights` on it by its
+    /// Landlock domain.
+    pub fn has_rights(&self, rights: Fs) -> bool {
+        self.rights.contains(rights)
     }
 
     /// The kernel object behind a file without inode data, such as a pipe
@@ -1046,6 +1063,9 @@ impl OpenFile {
                 let path = self.path.as_ref().ok_or(Errno::EBADF)?;
                 if path.metadata().file_type != FileType::Regular {
                     return Err(Errno::EINVAL);
+                }
+                if !self.has_rights(Fs::LANDLOCK_ACCESS_FS_TRUNCATE) {
+                    return Err(Errno::EACCES);
                 }
                 path.resize(size)
             }

@@ -19,6 +19,7 @@ extern crate alloc;
 
 mod access;
 pub mod ahead;
+mod confine;
 mod dentry;
 mod fdtable;
 mod file;

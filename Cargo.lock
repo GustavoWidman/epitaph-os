@@ -190,6 +190,7 @@ name = "cred"
 version = "0.70.0"
 dependencies = [
  "abi",
+ "landlock",
  "spin",
 ]
 
@@ -356,6 +357,7 @@ dependencies = [
  "gpt 0.70.0",
  "ipc",
  "klog",
+ "landlock",
  "net",
  "nvme",
  "pids",
@@ -752,6 +754,7 @@ dependencies = [
  "abi",
  "cpio",
  "cred",
+ "landlock",
  "spin",
 ]
 
