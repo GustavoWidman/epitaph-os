@@ -303,6 +303,20 @@ pod! {
 }
 
 pod! {
+    /// `struct flock`, a record lock as `fcntl` takes and returns it.
+    pub struct Flock {
+        pub l_type: i16,
+        pub l_whence: i16,
+        pub _pad: u32,
+        pub l_start: i64,
+        pub l_len: i64,
+        pub l_pid: i32,
+        pub _pad2: u32,
+    }
+    size = 32;
+}
+
+pod! {
     /// `struct signalfd_siginfo`, what a `read` of a signalfd returns per
     /// signal.
     pub struct SignalfdSiginfo {

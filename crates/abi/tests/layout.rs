@@ -1,14 +1,15 @@
 mod common;
 
 use abi::{
-    aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Iovec, Itimerspec, KernelSigaction,
+    aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Flock, Iovec, Itimerspec, KernelSigaction,
     Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Siginfo, SignalfdSiginfo, SockaddrUn,
     Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname, Winsize,
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 20] = [
+const INCLUDES: [&str; 21] = [
     "linux/types.h",
+    "asm/fcntl.h",
     "asm/statfs.h",
     "linux/time_types.h",
     "asm/stat.h",
@@ -31,6 +32,17 @@ const INCLUDES: [&str; 20] = [
 ];
 
 fn shared_layouts(file: &mut CheckFile) {
+    layout!(
+        file,
+        "struct flock",
+        Flock {
+            l_type,
+            l_whence,
+            l_start,
+            l_len,
+            l_pid
+        }
+    );
     layout!(
         file,
         "struct __kernel_timespec",

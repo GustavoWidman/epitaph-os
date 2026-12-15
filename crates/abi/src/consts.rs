@@ -622,6 +622,23 @@ constants! {
 bitflags!(EventFlags);
 
 constants! {
+    /// The `l_type` of a [`crate::Flock`].
+    pub struct LockType(i16);
+    F_RDLCK = 0;
+    F_WRLCK = 1;
+    F_UNLCK = 2;
+}
+
+constants! {
+    /// `flock` operations.
+    pub struct FlockOp(u32);
+    LOCK_SH = 1;
+    LOCK_EX = 2;
+    LOCK_NB = 4;
+    LOCK_UN = 8;
+}
+
+constants! {
     /// `memfd_create` flags.
     pub struct MemfdFlags(u32);
     MFD_CLOEXEC = 1;
