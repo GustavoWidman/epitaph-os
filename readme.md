@@ -230,8 +230,6 @@ add each kind of test.
   enforced.
 - **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
   `virt` machine uses, and no real hardware has booted it.
-- **the console shell has no job control.** the serial console is nobody's controlling terminal
-  until a session leader claims it, as on linux. run `setsid -c sh` for one that has it.
 
 ## file structure
 
