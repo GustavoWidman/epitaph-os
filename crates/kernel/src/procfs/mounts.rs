@@ -6,7 +6,7 @@ use core::fmt::Write;
 use spin::Once;
 use vfs::{MountFlags, MountNs, Path, PollEvents, PollHead};
 
-use crate::{poll::Head, process::current};
+use crate::{cgroup, namespace::CgroupNs, poll::Head, process::current};
 
 /// Who waits to hear that the mounts of some namespace changed.
 static HEAD: Once<Arc<Head>> = Once::new();
@@ -63,9 +63,12 @@ pub(super) fn stats(mounts: &MountNs, root: &Path) -> String {
 /// `/proc/<pid>/mountinfo`, as seen from `root`.
 pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
     let mode = |read_only| if read_only { "ro" } else { "rw" };
+    let group = CgroupNs::current().root();
     let mut out = String::new();
     for (mount, at) in seen_from(mounts, root) {
         let dev = mount.filesystem().dev();
+        let part = cgroup::files::name_of(&mount, group);
+        let part = part.unwrap_or_else(|| mount.mounted_part());
         let _ = writeln!(
             out,
             "{} {} {}:{} {} {} {}{}{} - {} {} {}{}",
@@ -73,7 +76,7 @@ pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
             mount.parent_mount_id(),
             dev.major,
             dev.minor,
-            escape(&mount.mounted_part()),
+            escape(&part),
             escape(&at),
             mode(mount.mount_flags().contains(MountFlags::RDONLY)),
             held(&mount),

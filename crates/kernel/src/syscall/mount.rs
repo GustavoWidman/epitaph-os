@@ -14,6 +14,7 @@ use super::{read_path, with_caller, Result};
 use crate::{
     fs::{self, vfs},
     mm::PAGE_SIZE,
+    namespace::CgroupNs,
     process::{self, current},
     procfs,
     sync::IrqSpinLock,
@@ -208,13 +209,15 @@ fn mount_flags(flags: u64) -> MountFlags {
     }
 }
 
-/// The user namespace a filesystem of type `kind` belongs to when `cred`
-/// mounts it: that of the namespace it shows, if it shows one. The host's
-/// are those that trust what is on a disk and those that show the host.
+/// The user namespace over which mounting a filesystem of type `kind` takes
+/// privileges, for who has `cred`: that of the namespace it shows, if it
+/// shows one. The host's are those that trust what is on a disk and those
+/// that show the host.
 fn owner_of(kind: &[u8], cred: &Cred) -> UserNs {
     match kind {
         b"tmpfs" | b"ramfs" | b"devpts" => cred.user_ns.clone(),
         b"proc" => current().process().pid_ns().owner().clone(),
+        b"cgroup2" => CgroupNs::current().origin.owner.clone(),
         _ => UserNs::INITIAL,
     }
 }
@@ -255,7 +258,11 @@ fn may_show(
     if tells && !mounts.shows_all_of(name, flags) {
         return Err(Errno::EPERM);
     }
-    let owner = owner_of(name.as_bytes(), &process::cred());
+    // There is one cgroup2, whoever mounts it.
+    let owner = match name {
+        "cgroup2" => UserNs::INITIAL,
+        _ => owner_of(name.as_bytes(), &process::cred()),
+    };
     Ok(NewMount {
         flags,
         owner,

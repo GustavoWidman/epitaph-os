@@ -45,8 +45,7 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_INTO_CGROUP.0
     | namespace::KINDS;
 /// Namespaces, which the kernel does not have.
-const NAMESPACES: u64 =
-    CloneFlags::CLONE_NEWCGROUP.0 | CloneFlags::CLONE_NEWNET.0 | CloneFlags::CLONE_NEWTIME.0;
+const NAMESPACES: u64 = CloneFlags::CLONE_NEWNET.0 | CloneFlags::CLONE_NEWTIME.0;
 
 /// A `clone` or `clone3` request in one form.
 #[derive(Clone, Debug, Default)]

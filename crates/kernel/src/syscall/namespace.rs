@@ -137,6 +137,10 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
                 may_enter(&cred, &ns.origin.owner)?;
                 new.ipc = ns;
             }
+            Namespace::Cgroup(ns) => {
+                may_enter(&cred, &ns.origin.owner)?;
+                new.cgroup = ns;
+            }
         }
     }
     let fs = thread.fs();

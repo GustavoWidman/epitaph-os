@@ -15,7 +15,7 @@ use core::{
 
 use abi::{Errno, WatchMask};
 use cgroup::{Controllers, File, Id, ROOT};
-use cred::{Cred, UserNs};
+use cred::Cred;
 use spin::Once;
 use vfs::{
     inotify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Inode, Metadata, NewNode,
@@ -25,18 +25,19 @@ use vfs::{
 
 use super::{
     memory::{self, Account},
-    with_tree, MOVE,
+    with_tree, Doer, MOVE,
 };
 use crate::{
     fs::{attributes::Attributes, text::Text},
+    namespace::CgroupNs,
     poll::Head,
     sched,
     sync::IrqSpinLock,
 };
 
-/// The mount options, each with its bit in [`Filesystem::options`]. They are
-/// taken and shown, and those that set apart what the kernel does not have,
-/// such as namespaces, change nothing.
+/// The mount options, each with its bit in [`CHOSEN`]. They are taken and
+/// shown, and those that set apart what the kernel does not have change
+/// nothing.
 const OPTIONS: [&str; 6] = [
     "nsdelegate",
     "favordynmods",
@@ -45,6 +46,12 @@ const OPTIONS: [&str; 6] = [
     "memory_hugetlb_accounting",
     "pids_localevents",
 ];
+
+/// The bit of `nsdelegate`.
+const NSDELEGATE: u32 = 1;
+
+/// The options in force, for every mount.
+static CHOSEN: AtomicU32 = AtomicU32::new(0);
 
 const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 
@@ -55,27 +62,32 @@ const INO_STRIDE: u64 = 64;
 struct Filesystem {
     dev: Dev,
     root: Arc<Dir>,
-    options: AtomicU32,
 }
 
-/// The one cgroup2, for whoever has `cred` to mount with `options`, which
-/// are the host's to choose. `dev` gives its device number the first time.
+/// The one cgroup2, to mount from `ns` with `options`, which are the
+/// host's to choose. It shows the groups from the one the namespace starts
+/// at. `dev` gives its device number the first time.
 pub fn filesystem(
     dev: impl FnOnce() -> Dev,
     options: &[u8],
-    cred: &Cred,
+    ns: &CgroupNs,
 ) -> Result<Arc<dyn FileSystem>> {
-    static FILESYSTEM: Once<Arc<Filesystem>> = Once::new();
+    static HOST: Once<Arc<Filesystem>> = Once::new();
     let options = parse(options)?;
-    let filesystem = FILESYSTEM.call_once(|| {
+    let host = HOST.call_once(|| {
         Arc::new(Filesystem {
             dev: dev(),
             root: with_tree(|tree| tree.handle(ROOT)),
-            options: AtomicU32::new(0),
         })
     });
-    filesystem.choose(options, &cred.user_ns);
-    Ok(filesystem.clone())
+    choose(options, ns);
+    Ok(match ns.root() {
+        ROOT => host.clone(),
+        from => Arc::new(Filesystem {
+            dev: host.dev,
+            root: with_tree(|tree| tree.handle(from)),
+        }),
+    })
 }
 
 fn parse(text: &[u8]) -> Result<u32> {
@@ -90,12 +102,33 @@ fn parse(text: &[u8]) -> Result<u32> {
     Ok(options)
 }
 
-impl Filesystem {
-    fn choose(&self, options: u32, by: &UserNs) {
-        if by.is_initial() {
-            self.options.store(options, Ordering::Relaxed);
-        }
+fn choose(options: u32, by: &CgroupNs) {
+    if by.is_initial() {
+        CHOSEN.store(options, Ordering::Relaxed);
     }
+}
+
+/// Whether a cgroup namespace is handed the group it starts at: its members
+/// change neither the limits of that nor who is in it.
+pub(super) fn delegates() -> bool {
+    CHOSEN.load(Ordering::Relaxed) & NSDELEGATE != 0
+}
+
+/// The name of the file or directory at `path`, from the group `from`, if it
+/// is one of cgroup2.
+pub fn name_of(path: &Path, from: Id) -> Option<Vec<u8>> {
+    let name = |group| with_tree(|tree| tree.path(group, from));
+    if let Some(dir) = Dir::of(path) {
+        return Some(name(dir.id));
+    }
+    let inode: &dyn Any = &**path.inode();
+    let node = inode.downcast_ref::<Node>()?;
+    let mut name = name(node.group);
+    if name != b"/" {
+        name.push(b'/');
+    }
+    name.extend(node.file.name().as_bytes());
+    Some(name)
 }
 
 impl FileSystem for Filesystem {
@@ -121,7 +154,7 @@ impl FileSystem for Filesystem {
     }
 
     fn options(&self) -> String {
-        let options = self.options.load(Ordering::Relaxed);
+        let options = CHOSEN.load(Ordering::Relaxed);
         let mut text = String::new();
         for (bit, name) in OPTIONS.iter().enumerate() {
             if options & 1 << bit != 0 {
@@ -132,8 +165,8 @@ impl FileSystem for Filesystem {
         text
     }
 
-    fn reconfigure(&self, options: &[u8], cred: &Cred) -> Result<()> {
-        self.choose(parse(options)?, &cred.user_ns);
+    fn reconfigure(&self, options: &[u8], _cred: &Cred) -> Result<()> {
+        choose(parse(options)?, &CgroupNs::current());
         Ok(())
     }
 }
@@ -419,6 +452,9 @@ impl Inode for Node {
         Some(Arc::new(Opened {
             node: self.this.upgrade()?,
             cred: cred.clone(),
+            ns: sched::current()
+                .user()
+                .map(|thread| thread.namespaces().cgroup.clone()),
             text: Text::default(),
             seen: AtomicU64::new(0),
             peak: AtomicU64::new(NOT_WRITTEN),
@@ -457,6 +493,8 @@ struct Opened {
     node: Arc<Node>,
     /// The opener's, in whose name everything written through it is done.
     cred: Cred,
+    /// The opener's too, unless that is the kernel.
+    ns: Option<Arc<CgroupNs>>,
     text: Text,
     /// [`Node::changes`] when `text` was last written.
     seen: AtomicU64,
@@ -509,7 +547,11 @@ impl FileOps for Opened {
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize> {
-        super::write(self.node.group, self.node.file, buf, &self.cred)?;
+        let doer = Doer {
+            cred: &self.cred,
+            from: self.ns.as_ref().map_or(ROOT, |ns| ns.root()),
+        };
+        super::write(self.node.group, self.node.file, buf, &doer)?;
         if self.node.file == File::MemoryPeak {
             let pages = self.account().map_or(0, |account| account.watch_peak());
             self.peak.store(pages, Ordering::Relaxed);
