@@ -13,6 +13,10 @@
 //!   with the timeout the kernel applies from `VTIME`, after which the kernel
 //!   calls [`Tty::read_timed_out`].
 //! - `poll` asks [`Tty::readable`] and [`Tty::writable`].
+//! - A pseudo-terminal has a master where the UART would be: what it writes
+//!   goes to [`Tty::receive`], as much as [`Tty::input_room`] says, what it
+//!   reads comes from [`Tty::transmit`], and in packet mode it reads what
+//!   [`Tty::take_packet_status`] says first.
 //! - `ioctl` copies structures in and out and calls the helpers below. Session
 //!   ioctls stay in the kernel, which keeps the foreground process group here.
 
@@ -26,7 +30,10 @@ mod termios;
 
 use core::time::Duration;
 
-use abi::{ControlChar, Errno, FlushQueue, InputFlags, LocalFlags, Signal, Termios, Winsize};
+use abi::{
+    ControlChar, ControlFlags, Errno, Flow, FlushQueue, InputFlags, LocalFlags, PacketStatus,
+    Signal, Termios, Termios2, Winsize,
+};
 
 use crate::input::{Input, CAPACITY as INPUT_CAPACITY};
 use crate::output::{drain, Output};
@@ -71,11 +78,21 @@ enum Erase {
 
 #[derive(Debug)]
 pub struct Tty {
+    /// What a hangup goes back to.
+    initial: Termios,
     termios: Termios,
     window: Winsize,
     foreground: Option<i32>,
     input: Input,
     output: Output,
+    /// `c_ispeed` and `c_ospeed`.
+    speeds: [u32; 2],
+    /// `VSTOP` or `TCOOFF` holds the output back.
+    stopped: bool,
+    /// It was `TCOOFF`, which only `TCOON` takes back.
+    stopped_by_call: bool,
+    /// `TIOCPKT_*` bits a master in packet mode has not read.
+    packet: u8,
 }
 
 impl Default for Tty {
@@ -87,8 +104,21 @@ impl Default for Tty {
 impl Tty {
     /// A tty with the termios of a new Linux tty and a zero window size.
     pub fn new() -> Tty {
+        Tty::with(default_termios())
+    }
+
+    /// The terminal side of a new pseudo-terminal, which has no line to
+    /// hang up.
+    pub fn pseudo() -> Tty {
+        let mut termios = default_termios();
+        termios.c_cflag &= !ControlFlags::HUPCL.0;
+        Tty::with(termios)
+    }
+
+    fn with(termios: Termios) -> Tty {
         Tty {
-            termios: default_termios(),
+            initial: termios,
+            termios,
             window: Winsize {
                 ws_row: 0,
                 ws_col: 0,
@@ -98,7 +128,18 @@ impl Tty {
             foreground: None,
             input: Input::new(true),
             output: Output::default(),
+            speeds: termios::speeds(&termios, [0; 2]),
+            stopped: false,
+            stopped_by_call: false,
+            packet: 0,
         }
+    }
+
+    /// What a hangup leaves: a new terminal of the same size.
+    pub fn hang_up(&mut self) {
+        let window = self.window;
+        *self = Tty::with(self.initial);
+        self.window = window;
     }
 
     /// Processes one byte from the UART.
@@ -118,6 +159,20 @@ impl Tty {
             }
         }
 
+        if t.iflag(InputFlags::IXON) {
+            if t.is(ControlChar::VSTART, c) {
+                self.start();
+                return self.finish(received);
+            }
+            if t.is(ControlChar::VSTOP, c) {
+                self.stop();
+                return self.finish(received);
+            }
+            if t.iflag(InputFlags::IXANY) && !self.stopped_by_call {
+                self.start();
+            }
+        }
+
         if t.lflag(LocalFlags::ISIG) {
             let signal = if t.is(ControlChar::VINTR, c) {
                 Some(Signal::SIGINT)
@@ -130,8 +185,11 @@ impl Tty {
             };
             if let Some(signal) = signal {
                 if !t.lflag(LocalFlags::NOFLSH) {
-                    self.input.clear();
-                    self.output.clear();
+                    self.flush_input();
+                    self.flush_output();
+                }
+                if t.iflag(InputFlags::IXON) && !self.stopped_by_call {
+                    self.start();
                 }
                 if t.lflag(LocalFlags::ECHO) {
                     self.output.echo(&t, c);
@@ -172,7 +230,7 @@ impl Tty {
     }
 
     fn finish(&self, mut received: Received) -> Received {
-        received.transmit = self.output.len() > 0;
+        received.transmit = self.pending_output() > 0;
         received
     }
 
@@ -394,28 +452,123 @@ impl Tty {
     }
 
     /// Queues `bytes` for transmission with output processing. Returns how many
-    /// were taken, which is fewer when the queue fills: the writer waits for
-    /// [`Tty::writable`].
+    /// were taken, which is fewer when the queue fills and none while the
+    /// output is stopped: the writer waits for [`Tty::writable`].
     pub fn write(&mut self, bytes: &[u8]) -> usize {
         let mut written = 0;
-        for &byte in bytes {
-            if self.output.len() >= OUTPUT_CAPACITY {
+        while let Some(&byte) = bytes.get(written) {
+            let room = OUTPUT_CAPACITY.saturating_sub(self.output.len());
+            if room == 0 || self.stopped {
                 break;
             }
-            self.output.put(&self.termios, byte);
-            written += 1;
+            match self.output.put_plain(&bytes[written..], room) {
+                0 => {
+                    self.output.put(&self.termios, byte);
+                    written += 1;
+                }
+                plain => written += plain,
+            }
         }
         written
     }
 
-    /// Moves queued output into `buf` for the UART. Returns the byte count.
+    /// Moves queued output into `buf` for the UART. Returns the byte count,
+    /// which is 0 while the output is stopped.
     pub fn transmit(&mut self, buf: &mut [u8]) -> usize {
-        self.output.transmit(buf)
+        match self.stopped {
+            true => 0,
+            false => self.output.transmit(buf),
+        }
     }
 
-    /// Bytes waiting for the UART. `TCSETSW` and `TCSETSF` wait for zero.
+    /// Bytes the UART would get now.
     pub fn pending_output(&self) -> usize {
-        self.output.len()
+        match self.stopped {
+            true => 0,
+            false => self.output.len(),
+        }
+    }
+
+    /// How many more bytes [`Tty::receive`] takes before a reader must make
+    /// room. A full line without its end takes the rest and loses it, so
+    /// that the end can arrive.
+    pub fn input_room(&self) -> usize {
+        let room = INPUT_CAPACITY.saturating_sub(self.input.len() + 1);
+        match &self.input {
+            Input::Canonical { lines, .. } if lines.is_empty() => room.max(1),
+            _ => room,
+        }
+    }
+
+    fn stop(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            self.note(PacketStatus::TIOCPKT_STOP, PacketStatus::TIOCPKT_START);
+        }
+    }
+
+    fn start(&mut self) {
+        if self.stopped {
+            self.stopped = false;
+            self.note(PacketStatus::TIOCPKT_START, PacketStatus::TIOCPKT_STOP);
+        }
+    }
+
+    /// `TCXONC`: stops or starts the output, or sends the character that
+    /// asks the other side to stop or start sending.
+    pub fn flow(&mut self, action: Flow) -> Result<(), Errno> {
+        let send = |tty: &mut Tty, index: ControlChar| {
+            if let Some(byte) = tty.termios.cc(index) {
+                tty.output.put(&tty.termios, byte);
+            }
+        };
+        match action {
+            Flow::TCOOFF => {
+                self.stop();
+                self.stopped_by_call = true;
+            }
+            Flow::TCOON if self.stopped_by_call => {
+                self.stopped_by_call = false;
+                self.start();
+            }
+            Flow::TCOON => {}
+            Flow::TCIOFF => send(self, ControlChar::VSTOP),
+            Flow::TCION => send(self, ControlChar::VSTART),
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(())
+    }
+
+    /// Notes for a master in packet mode that `event` happened, which makes
+    /// `opposite` stale.
+    fn note(&mut self, event: PacketStatus, opposite: PacketStatus) {
+        self.packet = self.packet & !opposite.0 | event.0;
+    }
+
+    /// Whether [`Tty::take_packet_status`] has anything to say.
+    pub fn has_packet_status(&self) -> bool {
+        self.packet != 0
+    }
+
+    /// What happened since the last call, in `TIOCPKT_*` bits.
+    pub fn take_packet_status(&mut self) -> u8 {
+        core::mem::take(&mut self.packet)
+    }
+
+    fn flush_input(&mut self) {
+        self.input.clear();
+        self.packet |= PacketStatus::TIOCPKT_FLUSHREAD.0;
+    }
+
+    fn flush_output(&mut self) {
+        self.output.clear();
+        self.packet |= PacketStatus::TIOCPKT_FLUSHWRITE.0;
+    }
+
+    /// Throws away the output nobody has read, without a word about it: a
+    /// master's `TCIFLUSH`.
+    pub fn discard_output(&mut self) {
+        self.output.clear();
     }
 
     /// Whether a read would return now, for `poll`.
@@ -433,7 +586,7 @@ impl Tty {
 
     /// Whether a write would take bytes, for `poll`.
     pub fn writable(&self) -> bool {
-        self.output.len() < OUTPUT_CAPACITY
+        !self.stopped && self.output.len() < OUTPUT_CAPACITY
     }
 
     /// `TCGETS`.
@@ -441,11 +594,47 @@ impl Tty {
         self.termios
     }
 
-    /// `TCSETS`. For `TCSETSW` the kernel first waits for
-    /// [`Tty::pending_output`] to drain; for `TCSETSF` it also flushes input
-    /// with [`Tty::flush`]. `TOSTOP` is the kernel's to read from
-    /// [`Tty::termios`].
+    /// `TCGETS2`.
+    pub fn termios2(&self) -> Termios2 {
+        let [c_ispeed, c_ospeed] = self.speeds;
+        Termios2 {
+            termios: self.termios,
+            c_ispeed,
+            c_ospeed,
+        }
+    }
+
+    /// `TCSETS2`.
+    pub fn set_termios2(&mut self, new: Termios2) {
+        self.speeds = [new.c_ispeed, new.c_ospeed];
+        self.set_termios(new.termios);
+    }
+
+    /// `TCSETS`. For `TCSETSF` the kernel flushes input with [`Tty::flush`]
+    /// first. `TOSTOP` is the kernel's to read from [`Tty::termios`].
     pub fn set_termios(&mut self, termios: Termios) {
+        // What a master that does the flow control itself goes by.
+        let usual_flow = |t: &Termios| {
+            t.iflag(InputFlags::IXON)
+                && t.is(ControlChar::VSTOP, 0x13)
+                && t.is(ControlChar::VSTART, 0x11)
+        };
+        let (dostop, nostop) = (PacketStatus::TIOCPKT_DOSTOP, PacketStatus::TIOCPKT_NOSTOP);
+        match (usual_flow(&self.termios), usual_flow(&termios)) {
+            (false, true) => self.note(dostop, nostop),
+            (true, false) => self.note(nostop, dostop),
+            _ => {}
+        }
+        if (self.termios.c_lflag | termios.c_lflag) & LocalFlags::EXTPROC.0 != 0 {
+            self.packet |= PacketStatus::TIOCPKT_IOCTL.0;
+        }
+        if !termios.iflag(InputFlags::IXON)
+            && self.termios.iflag(InputFlags::IXON)
+            && !self.stopped_by_call
+        {
+            self.start();
+        }
+        self.speeds = termios::speeds(&termios, self.speeds);
         self.termios = termios;
         self.input
             .set_canonical(termios.lflag(LocalFlags::ICANON), self.output.column);
@@ -454,11 +643,11 @@ impl Tty {
     /// `TCFLSH`.
     pub fn flush(&mut self, queue: FlushQueue) -> Result<(), Errno> {
         match queue {
-            FlushQueue::TCIFLUSH => self.input.clear(),
-            FlushQueue::TCOFLUSH => self.output.clear(),
+            FlushQueue::TCIFLUSH => self.flush_input(),
+            FlushQueue::TCOFLUSH => self.flush_output(),
             FlushQueue::TCIOFLUSH => {
-                self.input.clear();
-                self.output.clear();
+                self.flush_input();
+                self.flush_output();
             }
             _ => return Err(Errno::EINVAL),
         }

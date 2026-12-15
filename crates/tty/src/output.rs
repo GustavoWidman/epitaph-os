@@ -4,6 +4,10 @@ use abi::{LocalFlags, OutputFlags, Termios};
 
 use crate::termios::{is_continuation, is_control, Modes};
 
+/// What the queue holds at most, so that a terminal nobody reads from
+/// cannot take all memory with echoes. Those past it are lost, as on Linux.
+const LIMIT: usize = 4 * crate::OUTPUT_CAPACITY;
+
 /// The transmit stream: written bytes and echoes, after output processing,
 /// waiting for the UART.
 #[derive(Debug, Default)]
@@ -28,6 +32,9 @@ impl Output {
 
     /// Queues `byte` with `OPOST` processing.
     pub(crate) fn put(&mut self, termios: &Termios, byte: u8) {
+        if self.queue.len() >= LIMIT {
+            return;
+        }
         if termios.oflag(OutputFlags::OPOST) {
             if byte == b'\n' && termios.oflag(OutputFlags::ONLCR) {
                 self.queue.extend([b'\r', b'\n']);
@@ -49,6 +56,19 @@ impl Output {
         };
     }
 
+    /// Queues the printable ASCII characters `bytes` starts with, which no
+    /// mode changes, at most `room` of them. Returns how many.
+    pub(crate) fn put_plain(&mut self, bytes: &[u8], room: usize) -> usize {
+        let plain = bytes
+            .iter()
+            .take(room)
+            .take_while(|byte| matches!(byte, 0x20..=0x7e))
+            .count();
+        self.queue.extend(&bytes[..plain]);
+        self.column += plain;
+        plain
+    }
+
     /// Echoes `byte`, as `^X` when `ECHOCTL` asks for visible control characters.
     pub(crate) fn echo(&mut self, termios: &Termios, byte: u8) {
         if termios.lflag(LocalFlags::ECHOCTL) && is_control(byte) && byte != b'\t' {
@@ -63,8 +83,10 @@ impl Output {
 /// Moves bytes from the front of `queue` into `buf`. Returns the byte count.
 pub(crate) fn drain(queue: &mut VecDeque<u8>, buf: &mut [u8]) -> usize {
     let n = buf.len().min(queue.len());
-    for (dst, byte) in buf.iter_mut().zip(queue.drain(..n)) {
-        *dst = byte;
-    }
+    let (front, back) = queue.as_slices();
+    let split = n.min(front.len());
+    buf[..split].copy_from_slice(&front[..split]);
+    buf[split..n].copy_from_slice(&back[..n - split]);
+    queue.drain(..n);
     n
 }

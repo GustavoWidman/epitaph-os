@@ -22,8 +22,9 @@ pub mod x86_64;
 
 pub use self::consts::{
     socket, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
-    EventFlags, FcntlCmd, FlushQueue, InputFlags, Ioctl, LocalFlags, MapFlags, MemfdFlags,
-    OpenFlags, OutputFlags, ProtFlags, Seals, SigactionFlags, Signal, SocketOption, AT_FDCWD,
+    EventFlags, FcntlCmd, Flow, FlushQueue, InputFlags, Ioctl, LocalFlags, MapFlags, MemfdFlags,
+    OpenFlags, OutputFlags, PacketStatus, ProtFlags, Seals, SigactionFlags, Signal, SocketOption,
+    AT_FDCWD,
 };
 pub use self::generated::{Errno, Sysno};
 pub use self::personality::{Personality, EM_AARCH64, EM_X86_64};
@@ -32,5 +33,5 @@ pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{
     CloneArgs, Cmsghdr, Dirent64, EpollEvent, Iovec, Itimerspec, KernelSigaction, Mmsghdr, Msghdr,
     Pollfd, Rlimit, Rusage, SigaltStack, Siginfo, SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx,
-    StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Ucred, Utsname, Winsize,
+    StatxTimestamp, Sysinfo, Termios, Termios2, Timespec, Timeval, Ucred, Utsname, Winsize,
 };
