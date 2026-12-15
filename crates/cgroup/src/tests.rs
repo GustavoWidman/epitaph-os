@@ -494,3 +494,68 @@ fn the_cpu_controller_comes_and_goes() {
     assert_eq!(tree.cpu(top), cpu::Settings::DEFAULT);
     assert_eq!(tree.within(top), [top, low]);
 }
+
+#[test]
+fn what_memory_limits_do_is_told_above() {
+    use memory::Event;
+
+    let mut tree = tree();
+    give(&mut tree, ROOT, "+memory").unwrap();
+    let a = make(&mut tree, ROOT, "a");
+    give(&mut tree, a, "+memory").unwrap();
+    let b = make(&mut tree, a, "b");
+    assert_eq!(
+        write(&mut tree, b, File::MemoryMax, "8k"),
+        Ok(Effect::Memory)
+    );
+    assert_eq!(read(&tree, b, File::MemoryMax), "8192\n");
+    assert_eq!(read(&tree, b, File::MemoryHigh), "max\n");
+    assert_eq!(
+        write(&mut tree, b, File::MemoryReclaim, "1M"),
+        Ok(Effect::Reclaim(256))
+    );
+    assert_eq!(tree.read(b, File::MemoryReclaim), Err(Errno::EINVAL));
+    tree.take_changed();
+
+    tree.count_memory_event(b, Event::Max);
+    let told = [
+        (b, File::MemoryEventsLocal),
+        (b, File::MemoryEvents),
+        (a, File::MemoryEvents),
+    ];
+    assert_eq!(tree.take_changed(), told);
+    assert!(read(&tree, a, File::MemoryEvents).contains("\nmax 1\n"));
+    assert!(read(&tree, a, File::MemoryEventsLocal).contains("\nmax 0\n"));
+
+    // The settings and the counts begin again with the controller.
+    give(&mut tree, a, "-memory").unwrap();
+    give(&mut tree, a, "+memory").unwrap();
+    assert_eq!(read(&tree, b, File::MemoryMax), "max\n");
+    assert!(read(&tree, b, File::MemoryEvents).contains("\nmax 0\n"));
+}
+
+#[test]
+fn the_topmost_group_that_asks_ends_as_a_whole() {
+    let mut tree = tree();
+    let mut above = ROOT;
+    let [a, b, c] = ["a", "b", "c"].map(|name| {
+        give(&mut tree, above, "+memory").unwrap();
+        above = make(&mut tree, above, name);
+        above
+    });
+    assert_eq!(tree.ends_whole(c, a), None);
+    assert_eq!(
+        write(&mut tree, b, File::MemoryOomGroup, "2"),
+        Err(Errno::EINVAL)
+    );
+    write(&mut tree, b, File::MemoryOomGroup, "1").unwrap();
+    assert_eq!(tree.ends_whole(c, a), Some(b));
+    assert_eq!(
+        tree.ends_whole(c, c),
+        None,
+        "not past the limit's own group"
+    );
+    write(&mut tree, a, File::MemoryOomGroup, "1").unwrap();
+    assert_eq!(tree.ends_whole(c, a), Some(a));
+    assert_eq!(tree.ends_whole(c, b), Some(b));
+}

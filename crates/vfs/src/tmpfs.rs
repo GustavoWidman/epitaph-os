@@ -23,7 +23,7 @@ use cred::FILE_CAPS_XATTR;
 use spin::Mutex;
 
 use crate::{
-    Clock, Dev, DirEntry, Errno, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, Page,
+    Dev, DirEntry, Errno, FileSystem, FileType, Host, Inode, Metadata, NewNode, NodeKind, Page,
     RenameMode, Result, SetAttr, TimeSet, WriteAt, Xattrs, PAGE_SIZE, S_ISGID, S_ISUID,
 };
 
@@ -79,43 +79,38 @@ impl Options {
 struct Shared {
     name: &'static str,
     dev: Dev,
-    clock: Arc<dyn Clock>,
+    host: Arc<dyn Host>,
     next_ino: AtomicU64,
     namespace: Mutex<()>,
 }
 
 impl Tmpfs {
     /// A filesystem with an empty root directory owned by root.
-    pub fn new(dev: Dev, clock: Arc<dyn Clock>, root_perm: u32) -> Arc<Tmpfs> {
-        Tmpfs::named("tmpfs", dev, clock, root_perm)
+    pub fn new(dev: Dev, host: Arc<dyn Host>, root_perm: u32) -> Arc<Tmpfs> {
+        Tmpfs::named("tmpfs", dev, host, root_perm)
     }
 
     /// Like `new`, for a tmpfs that goes by another type name, such as
     /// `devtmpfs`.
-    pub fn named(
-        name: &'static str,
-        dev: Dev,
-        clock: Arc<dyn Clock>,
-        root_perm: u32,
-    ) -> Arc<Tmpfs> {
+    pub fn named(name: &'static str, dev: Dev, host: Arc<dyn Host>, root_perm: u32) -> Arc<Tmpfs> {
         let options = Options {
             perm: root_perm & 0o7777,
             uid: 0,
             gid: 0,
         };
-        Tmpfs::with(name, dev, clock, options)
+        Tmpfs::with(name, dev, host, options)
     }
 
     /// A tmpfs as `mount` makes it with `options`.
-    pub fn mounted(dev: Dev, clock: Arc<dyn Clock>, options: &[u8]) -> Result<Arc<Tmpfs>> {
-        Ok(Tmpfs::with("tmpfs", dev, clock, Options::parse(options)?))
+    pub fn mounted(dev: Dev, host: Arc<dyn Host>, options: &[u8]) -> Result<Arc<Tmpfs>> {
+        Ok(Tmpfs::with("tmpfs", dev, host, Options::parse(options)?))
     }
 
-    fn with(name: &'static str, dev: Dev, clock: Arc<dyn Clock>, options: Options) -> Arc<Tmpfs> {
+    fn with(name: &'static str, dev: Dev, host: Arc<dyn Host>, options: Options) -> Arc<Tmpfs> {
         let shared = Arc::new(Shared {
             name,
             dev,
-            clock,
+            host,
             next_ino: AtomicU64::new(1),
             namespace: Mutex::new(()),
         });
@@ -314,7 +309,7 @@ impl Data {
         len
     }
 
-    fn write(&mut self, offset: u64, data: &[u8]) -> Result<u64> {
+    fn write(&mut self, offset: u64, data: &[u8], host: &dyn Host) -> Result<u64> {
         let end = offset
             .checked_add(data.len() as u64)
             .filter(|&end| end <= MAX_FILE_SIZE)
@@ -324,7 +319,7 @@ impl Data {
             let at = offset + done as u64;
             let in_page = (at % PAGE_SIZE as u64) as usize;
             let chunk = (PAGE_SIZE - in_page).min(data.len() - done);
-            self.page(at / PAGE_SIZE as u64)?
+            self.page(at / PAGE_SIZE as u64, host)?
                 .write(in_page, &data[done..done + chunk]);
             done += chunk;
         }
@@ -332,11 +327,13 @@ impl Data {
         Ok(end)
     }
 
-    fn page(&mut self, index: u64) -> Result<&Page> {
+    fn page(&mut self, index: u64, host: &dyn Host) -> Result<&Page> {
         Ok(match self.pages.entry(index) {
             alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             alloc::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Arc::new(Page::new()?))
+                let page = Page::new()?;
+                host.page_added(&page);
+                entry.insert(Arc::new(page))
             }
         })
     }
@@ -364,7 +361,7 @@ impl Node {
         uid: u32,
         gid: u32,
     ) -> Arc<Node> {
-        let now = fs.clock.now();
+        let now = fs.host.now();
         Arc::new(Node {
             ino: fs.next_ino.fetch_add(1, Ordering::Relaxed),
             file_type,
@@ -384,7 +381,7 @@ impl Node {
     }
 
     fn now(&self) -> Timespec {
-        self.fs.clock.now()
+        self.fs.host.now()
     }
 
     /// The child `name` of this directory.
@@ -635,7 +632,7 @@ impl Inode for Node {
         {
             return Err(Errno::EPERM);
         }
-        let end = data.write(offset, buf)?;
+        let end = data.write(offset, buf, &*self.fs.host)?;
         state.mtime = now;
         state.ctime = now;
         Ok((buf.len(), end))
@@ -655,7 +652,7 @@ impl Inode for Node {
             return Err(Errno::ENXIO);
         }
         if create {
-            visit(Some(data.page(index)?));
+            visit(Some(data.page(index, &*self.fs.host)?));
         } else {
             visit(data.pages.get(&index).map(|page| &**page));
         }

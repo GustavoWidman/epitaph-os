@@ -10,7 +10,7 @@ use vfs::OpenFile;
 
 use super::{Pid, Process, Thread};
 use crate::{
-    cgroup::{self, Id, Members, ROOT},
+    cgroup::{self, memory::Payer, Id, Members, ROOT},
     process::signal,
     sched::{self, Task},
 };
@@ -27,6 +27,8 @@ pub struct Membership {
     /// `cgroup.kill` ended the process, and ends what it is forking too.
     /// Written under the hierarchy's lock.
     condemned: AtomicBool,
+    /// What the pages of the process are charged to. Written as `group` is.
+    payer: Payer,
 }
 
 impl Membership {
@@ -35,11 +37,16 @@ impl Membership {
             group: AtomicU64::new(ROOT),
             freezing: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
+            payer: Payer::nobody(),
         }
     }
 
     pub fn group(&self) -> Id {
         self.group.load(Ordering::Acquire)
+    }
+
+    pub fn payer(&self) -> &Payer {
+        &self.payer
     }
 
     /// Whether the threads of the process must rest instead of running.
@@ -114,6 +121,9 @@ impl Process {
                     threads: 1,
                     resting: 0,
                 };
+                if last {
+                    self.membership.payer.set(None);
+                }
                 tree.leave(place.id, members);
                 tree.uncharge(place.id, u64::from(thread.tid() != self.pid));
             }
@@ -166,6 +176,7 @@ impl Process {
         self.membership.group.store(id, Ordering::Release);
         self.membership.freeze(tree);
         place_all(&threads, tree, id);
+        self.membership.payer.set(cgroup::account(tree, id));
         tree.leave(from, members);
         tree.uncharge(from, charges);
     }
@@ -174,6 +185,16 @@ impl Process {
     pub fn place(&self, tree: &Tree) {
         let threads = self.threads.lock();
         place_all(&threads, tree, self.membership.group());
+    }
+
+    /// Has the memory of the process charged as the hierarchy says now.
+    pub fn charge(&self, tree: &Tree) {
+        let threads = self.threads.lock();
+        // One that has ended takes no more.
+        if !threads.is_empty() {
+            let account = cgroup::account(tree, self.membership.group());
+            self.membership.payer.set(account);
+        }
     }
 
     /// Makes the threads see whether they must rest.
@@ -289,6 +310,7 @@ impl Birthplace {
                 child.membership.group.store(id, Ordering::Release);
                 child.membership.freeze(tree);
                 sched::set_place(task, cgroup::place(tree, id));
+                child.membership.payer.set(cgroup::account(tree, id));
                 let members = Members {
                     processes: 1,
                     threads: 1,

@@ -2,8 +2,9 @@
 //! file descriptions, descriptor tables, tmpfs, and initramfs unpacking.
 //!
 //! The kernel owns one [`Vfs`], shares an [`FsContext`] and an [`FdTable`]
-//! between the tasks that `clone` says share them, and implements [`Clock`], [`SpecialFiles`], and [`FileOps`] for what
-//! only it can provide: time, device drivers, and pipes.
+//! between the tasks that `clone` says share them, and implements
+//! [`Host`], [`SpecialFiles`], and [`FileOps`] for what only it can provide:
+//! time, device drivers, and pipes.
 //!
 //! The crate keeps two things for the whole system: the dentries looked up
 //! last and the [`inotify`] watches.
@@ -43,7 +44,7 @@ pub use self::file::{
 };
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
-    Clock, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, NodeKind,
+    Dev, DirEntry, FileSystem, FileType, FsStats, Host, Inode, Metadata, NewNode, NodeKind,
     RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::lock::{Lock, LockKind, Locks, Span, LAST_BYTE};

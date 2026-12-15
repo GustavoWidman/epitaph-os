@@ -5,8 +5,11 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use cgroup::memory::Kind;
+
 use super::Fault;
 use crate::{
+    cgroup::memory,
     mm::{frame, PhysAddr, PAGE_SIZE},
     sync::IrqSpinLock,
 };
@@ -96,6 +99,7 @@ impl MemoryObject for SharedAnonymous {
             Some(&frame) => frame,
             None => {
                 let frame = frame::alloc_zeroed_frames(0).ok_or(Fault::OutOfMemory)?;
+                memory::charge(frame, Kind::Shared);
                 frames.insert(index, frame);
                 frame
             }
@@ -132,7 +136,7 @@ pub(super) fn shared_ref(frame: PhysAddr) -> PhysAddr {
     frame
 }
 
-/// A new frame with the contents of `frame`.
+/// A new frame with the contents of `frame`, for the calling process alone.
 pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
     let copy = frame::alloc_frames(0)?;
     unsafe {
@@ -142,6 +146,7 @@ pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
             PAGE_SIZE,
         )
     };
+    memory::charge(copy, Kind::Private);
     Some(copy)
 }
 

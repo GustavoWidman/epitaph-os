@@ -23,11 +23,14 @@ use vfs::{
     PAGE_SIZE,
 };
 
-use super::{with_tree, MOVE};
+use super::{
+    memory::{self, Account},
+    with_tree, MOVE,
+};
 use crate::{
     fs::{attributes::Attributes, text::Text},
     poll::Head,
-    process, sched,
+    sched,
     sync::IrqSpinLock,
 };
 
@@ -128,6 +131,8 @@ pub struct Dir {
     id: Id,
     /// The group as the scheduler has it.
     cpu: Arc<sched::Group>,
+    /// What its memory is charged to while that is counted.
+    memory: IrqSpinLock<Option<Arc<Account>>>,
     attributes: Attributes,
     xattrs: IrqSpinLock<Xattrs>,
     /// How many groups are directly below.
@@ -155,6 +160,7 @@ impl Dir {
         Arc::new(Dir {
             id,
             cpu: sched::Group::new(id, above.map(|above| above.cpu.clone())),
+            memory: IrqSpinLock::new(None),
             attributes: Attributes::new(perm, uid, gid),
             xattrs: IrqSpinLock::new(Xattrs::new()),
             children: AtomicU32::new(0),
@@ -176,6 +182,18 @@ impl Dir {
         &self.cpu
     }
 
+    pub fn memory(&self) -> Option<Arc<Account>> {
+        self.memory.lock().clone()
+    }
+
+    /// Begins to count the memory of the group, below what `above` counts,
+    /// or stops. Returns the account that it had, to be closed once no
+    /// process pays into it.
+    pub fn count_memory(&self, count: bool, above: Option<Arc<Account>>) -> Option<Arc<Account>> {
+        let account = count.then(|| memory::open(self.id, above)).flatten();
+        core::mem::replace(&mut *self.memory.lock(), account)
+    }
+
     fn file(&self, file: File) -> &Arc<Node> {
         &self.files[file as usize]
     }
@@ -186,9 +204,8 @@ impl Dir {
     }
 
     /// Gives the files of `controllers`, which the group comes to have, to
-    /// the caller.
-    pub fn enabled(&self, controllers: Controllers) {
-        let cred = process::cred();
+    /// whoever has `cred`.
+    pub fn enabled(&self, controllers: Controllers, cred: &Cred) {
         for node in &self.files {
             let controller = node.file.controller();
             if !controller.is_empty() && controllers.contains(controller) {
@@ -249,6 +266,9 @@ impl Inode for Dir {
             let child = tree.create(self.id, name, |id| {
                 Dir::new(id, node.perm, node.uid, node.gid, Some(self))
             })?;
+            if tree.has(child.id, File::MemoryCurrent) {
+                child.count_memory(true, super::account(tree, self.id));
+            }
             self.children.fetch_add(1, Ordering::Relaxed);
             Ok(child)
         })?;
@@ -270,6 +290,9 @@ impl Inode for Dir {
             tree.remove(self.id, name)?;
             if let Some(child) = child {
                 child.cpu.retire();
+                if let Some(account) = child.count_memory(false, None) {
+                    memory::close(&account);
+                }
             }
             self.children.fetch_sub(1, Ordering::Relaxed);
             Ok::<_, Errno>(())
@@ -386,6 +409,7 @@ impl Inode for Node {
             cred: cred.clone(),
             text: Text::default(),
             seen: AtomicU64::new(0),
+            peak: AtomicU64::new(NOT_WRITTEN),
         }))
     }
 
@@ -424,6 +448,26 @@ struct Opened {
     text: Text,
     /// [`Node::changes`] when `text` was last written.
     seen: AtomicU64,
+    /// The pages in use when `memory.peak` was written to through it, or
+    /// [`NOT_WRITTEN`].
+    peak: AtomicU64,
+}
+
+const NOT_WRITTEN: u64 = u64::MAX;
+
+impl Opened {
+    fn account(&self) -> Option<Arc<Account>> {
+        with_tree(|tree| tree.handle(self.node.group)).memory()
+    }
+
+    /// The most pages in use since `memory.peak` was written to, once it was
+    /// through this opening. A write through another one counts as well for
+    /// all but what was in use at the write to this one, as on Linux.
+    fn peak(&self) -> Option<u64> {
+        let pages = self.peak.load(Ordering::Relaxed);
+        let recent = || self.account().map_or(0, |account| account.recent_peak());
+        (pages != NOT_WRITTEN).then(|| pages.max(recent()))
+    }
 }
 
 impl FileOps for Opened {
@@ -443,7 +487,10 @@ impl FileOps for Opened {
         let node = &self.node;
         self.text.read_at(offset, buf, || {
             let changes = node.changes.load(Ordering::Acquire);
-            let text = super::read(node.group, node.file)?;
+            let mut text = super::read(node.group, node.file)?;
+            if let Some(pages) = self.peak() {
+                text = super::bytes_line(pages);
+            }
             self.seen.store(changes, Ordering::Relaxed);
             Ok(text.into_bytes())
         })
@@ -451,6 +498,10 @@ impl FileOps for Opened {
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize> {
         super::write(self.node.group, self.node.file, buf, &self.cred)?;
+        if self.node.file == File::MemoryPeak {
+            let pages = self.account().map_or(0, |account| account.watch_peak());
+            self.peak.store(pages, Ordering::Relaxed);
+        }
         Ok(buf.len())
     }
 

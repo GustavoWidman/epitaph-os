@@ -223,3 +223,20 @@ pub fn ratios(pairs: &[(&Group, &Group, f64)], time: Duration, what: &str) {
     }
     fail(format!("{what}: {seen}"));
 }
+
+/// A private mapping of `bytes`, with nothing in it yet.
+pub fn map(bytes: u64) -> u64 {
+    const PROT: u64 = 3;
+    const PRIVATE_ANONYMOUS: u64 = 0x22;
+    let args = [0, bytes, PROT, PRIVATE_ANONYMOUS, u64::MAX, 0];
+    must(call(Sys::mmap, args), "mmap")
+}
+
+/// Uses `bytes` of memory of the caller's own, which stay until it ends.
+pub fn touch(bytes: u64) {
+    let start = map(bytes);
+    for page in (start..start + bytes).step_by(4096) {
+        // SAFETY: the page is in the mapping.
+        unsafe { (page as *mut u8).write_volatile(1) };
+    }
+}

@@ -8,6 +8,7 @@ use abi::Signal;
 
 use crate::{
     arch::{Arch, Cpu, CurrentArch, TrapFrame},
+    cgroup::memory,
     mm::{
         user::{Access, Fault},
         VirtAddr, USER_END,
@@ -31,6 +32,9 @@ pub(crate) fn syscall(frame: &mut TrapFrame) {
 pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Access) {
     CurrentArch::cpu().enable_interrupts();
     let resolved = if address < USER_END {
+        if !memory::before_fault() {
+            return return_to_user(frame);
+        }
         let mm = process::current().thread().mm();
         mm.with_faults(|space| space.handle_fault(VirtAddr::new(address), access))
     } else {
@@ -82,6 +86,8 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>) {
             return;
         }
         CurrentArch::cpu().enable_interrupts();
+        // What cannot be settled waits until the group uses more.
+        let _ = memory::settle();
         signal::deliver(frame, restart.take());
     }
 }

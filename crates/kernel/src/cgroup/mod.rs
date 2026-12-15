@@ -11,18 +11,20 @@
 //! the threads of processes. No file is told of a change under it.
 
 pub mod files;
+pub mod memory;
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
 use abi::{Errno, Signal};
-use cgroup::{Controllers, Effect, File, Start};
+use cgroup::{memory::Tally, Controllers, Effect, File, Start};
 use cred::Cred;
 use spin::Once;
 use vfs::{Access, OpenFile};
 
 use self::files::Dir;
 use crate::{
+    mm::PAGE_SIZE,
     percpu,
     process::{
         self,
@@ -44,7 +46,9 @@ static TREE: Once<IrqSpinLock<Tree>> = Once::new();
 pub fn with_tree<R>(f: impl FnOnce(&mut Tree) -> R) -> R {
     let tree = TREE.call_once(|| {
         let root = Dir::new(ROOT, 0o555, 0, 0, None);
-        let controllers = Controllers::PIDS.with(Controllers::CPU);
+        let controllers = Controllers::CPU
+            .with(Controllers::MEMORY)
+            .with(Controllers::PIDS);
         IrqSpinLock::new(Tree::new(root, controllers))
     });
     let (result, changed) = {
@@ -115,6 +119,7 @@ fn read(id: Id, file: File) -> Result<String, Errno> {
     let text = with_tree(|tree| tree.read(id, file))?;
     Ok(text.unwrap_or_else(|| match file {
         File::CpuStat => cpu_stat(id),
+        File::MemoryCurrent | File::MemoryPeak | File::MemoryStat => memory_use(id, file),
         _ => members(id, file == File::Threads),
     }))
 }
@@ -158,6 +163,29 @@ fn cpu_stat(id: Id) -> String {
     text
 }
 
+/// What `file` says of the memory of group `id`.
+fn memory_use(id: Id, file: File) -> String {
+    let account = with_tree(|tree| tree.handle(id).memory());
+    match (account, file) {
+        (Some(account), File::MemoryCurrent) => bytes_line(memory::used(&account)),
+        (Some(account), File::MemoryPeak) => bytes_line(account.peak()),
+        (Some(account), _) => account.tally().text(),
+        (None, File::MemoryStat) => Tally::default().text(),
+        (None, _) => bytes_line(0),
+    }
+}
+
+/// The line that gives `pages` in bytes.
+fn bytes_line(pages: u64) -> String {
+    format!("{}\n", pages * PAGE_SIZE as u64)
+}
+
+/// What the pages of processes in group `id` are charged to.
+pub fn account(tree: &Tree, id: Id) -> Option<Arc<memory::Account>> {
+    let counted = tree.nearest_with(id, Controllers::MEMORY)?;
+    tree.handle(counted).memory()
+}
+
 /// Where the scheduler has the tasks of group `id`: nowhere special when it
 /// is the root.
 pub fn place(tree: &Tree, id: Id) -> Option<Place> {
@@ -173,6 +201,7 @@ fn write(id: Id, file: File, data: &[u8], cred: &Cred) -> Result<(), Errno> {
     if matches!(file, File::Procs | File::Threads) {
         return attach(id, data, cred, file == File::Threads);
     }
+    let mut account = None;
     let (effect, within) = with_tree(|tree| {
         let effect = tree.write(id, file, data)?;
         let mut within = Vec::new();
@@ -187,21 +216,25 @@ fn write(id: Id, file: File, data: &[u8], cred: &Cred) -> Result<(), Errno> {
                 within.retain(|process| process.membership().condemn(process.pid()));
             }
             Effect::Control(enabled, disabled) => {
-                let children = tree.children(id);
-                for (_, child) in &children {
-                    child.enabled(enabled);
-                }
-                if enabled.with(disabled).contains(Controllers::CPU) {
-                    children.iter().for_each(|(_, child)| child.cpu().reset());
-                    for process in processes_within(tree, id) {
-                        process.place(tree);
-                    }
-                }
+                control(tree, id, (enabled, disabled), &process::cred());
             }
             Effect::Cpu => tree.handle(id).cpu().configure(tree.cpu(id)),
+            Effect::Memory => {
+                account = tree.handle(id).memory();
+                if let Some(account) = &account {
+                    account.configure(tree.memory(id));
+                }
+            }
+            Effect::Reclaim(_) => account = tree.handle(id).memory(),
         }
         Ok::<_, Errno>((effect, within))
     })?;
+    if let Some(account) = account {
+        match effect {
+            Effect::Reclaim(pages) => memory::reclaim_asked(&account, pages)?,
+            _ => memory::enforce(&account),
+        }
+    }
     for process in within {
         if effect == Effect::Kill {
             let _ = signal::send_process(&process, signal::info(Signal::SIGKILL, SI_KERNEL));
@@ -210,6 +243,40 @@ fn write(id: Id, file: File, data: &[u8], cred: &Cred) -> Result<(), Errno> {
         }
     }
     Ok(())
+}
+
+/// Has the groups directly below group `id`, whose files are to be those of
+/// whoever has `cred`, controlled by the first of two sets of controllers
+/// from now on, and no longer by the second.
+pub(crate) fn control(
+    tree: &Tree,
+    id: Id,
+    (enabled, disabled): (Controllers, Controllers),
+    cred: &Cred,
+) {
+    let children = tree.children(id);
+    let changed = enabled.with(disabled);
+    for (_, child) in &children {
+        child.enabled(enabled, cred);
+    }
+    if changed.contains(Controllers::MEMORY) {
+        let above = account(tree, id);
+        let count = enabled.contains(Controllers::MEMORY);
+        let before: Vec<_> = children
+            .iter()
+            .filter_map(|(_, child)| child.count_memory(count, above.clone()))
+            .collect();
+        for process in processes_within(tree, id) {
+            process.charge(tree);
+        }
+        before.iter().for_each(|account| memory::close(account));
+    }
+    if changed.contains(Controllers::CPU) {
+        children.iter().for_each(|(_, child)| child.cpu().reset());
+        for process in processes_within(tree, id) {
+            process.place(tree);
+        }
+    }
 }
 
 /// Moves the process that `data` names, or one of its threads, to group

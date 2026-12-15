@@ -1,14 +1,19 @@
 use alloc::sync::Arc;
 
+use cgroup::memory::Kind;
+
 use super::{
     object::{copy_frame, shared_ref, zero_page},
     page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Protection, Sharing, Vma,
 };
-use crate::mm::{
-    frame,
-    paging::{self, LeafTable, PageFlags},
-    tlb::{self, Scope},
-    PhysAddr, VirtAddr, PAGE_SIZE,
+use crate::{
+    cgroup::memory,
+    mm::{
+        frame,
+        paging::{self, LeafTable, PageFlags},
+        tlb::{self, Scope},
+        PhysAddr, VirtAddr, PAGE_SIZE,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,10 +116,11 @@ impl AddressSpace {
         }
 
         let (frame, writable) = match &vma.backing {
-            Backing::Anonymous if write => (
-                frame::alloc_zeroed_frames(0).ok_or(Fault::OutOfMemory)?,
-                may_write,
-            ),
+            Backing::Anonymous if write => {
+                let frame = frame::alloc_zeroed_frames(0).ok_or(Fault::OutOfMemory)?;
+                memory::charge(frame, Kind::Private);
+                (frame, may_write)
+            }
             Backing::Anonymous => (shared_ref(zero_page()), false),
             Backing::Object { object, first_page } => {
                 let index = first_page + (page.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;

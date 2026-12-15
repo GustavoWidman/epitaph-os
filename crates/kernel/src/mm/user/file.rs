@@ -198,6 +198,41 @@ impl AddressSpace {
             }
         }
     }
+
+    /// Unmaps `pages` of the file `inode`, which are in order, wherever
+    /// they are mapped and nobody may store to them. The next access maps
+    /// them again.
+    pub fn unmap_file(&mut self, inode: &Arc<dyn Inode>, pages: &[(u64, Arc<Page>)]) {
+        let table = self.root().table();
+        let mut batch = Batch::new(Scope::User(self.root()));
+        for vma in self.vmas() {
+            let Backing::Object { object, first_page } = &vma.backing else {
+                continue;
+            };
+            if !object
+                .file()
+                .is_some_and(|file| same_inode(file.inode(), inode))
+            {
+                continue;
+            }
+            let end = first_page + (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+            let from = pages.partition_point(|(index, _)| index < first_page);
+            let within = pages[from..].iter().take_while(|(index, _)| *index < end);
+            for (index, page) in within {
+                let virt =
+                    VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
+                let frame = page_frame(page);
+                // Not a copy that a private mapping made of it.
+                let mapped = paging::query(table, virt).is_some_and(|(found, flags)| {
+                    found == frame && !flags.contains(PageFlags::WRITE)
+                });
+                if mapped && paging::unmap(table, virt).is_ok() {
+                    batch.page(virt);
+                    batch.release(frame);
+                }
+            }
+        }
+    }
 }
 
 fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {

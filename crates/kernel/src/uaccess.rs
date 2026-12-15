@@ -14,7 +14,11 @@ use abi::{Errno, Pod};
 #[cfg(feature = "ktest")]
 use crate::mm::user::AddressSpace;
 use crate::{
-    mm::{user::Access, VirtAddr, PAGE_SIZE, USER_END},
+    cgroup::memory,
+    mm::{
+        user::{Access, Fault},
+        VirtAddr, PAGE_SIZE, USER_END,
+    },
     process,
 };
 
@@ -76,7 +80,11 @@ fn resolve_current(access: Access, resolve: Resolve) -> impl FnMut(VirtAddr) -> 
     move |address| {
         let mm = mm.get_or_insert_with(|| process::current().thread().mm());
         match resolve {
-            Resolve::Sleeping => mm.with_faults(|space| space.handle_fault(address, access)),
+            // Before the page is there, as the copy would go on with it.
+            Resolve::Sleeping => match memory::settle_later() {
+                true => mm.with_faults(|space| space.handle_fault(address, access)),
+                false => Err(Fault::OutOfMemory),
+            },
             Resolve::Atomic => mm.with(|space| {
                 let resolved = space.handle_fault(address, access);
                 space.take_missing();

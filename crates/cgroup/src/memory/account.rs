@@ -1,0 +1,236 @@
+//! What the pages of a group are charged to.
+
+use alloc::{boxed::Box, sync::Arc};
+use core::{
+    iter,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use super::{Settings, NO_LIMIT};
+
+/// Set in [`Account::pages`] until the group is gone.
+const LIVE: u64 = 1 << 63;
+
+/// What a page holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    /// Memory of a process's own.
+    Private,
+    /// What a disk has too.
+    File,
+    /// Shared memory and files that are only in memory.
+    Shared,
+}
+
+/// The charged pages of each [`Kind`], and what happened, since the group
+/// began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub private: u64,
+    pub files: u64,
+    pub shared: u64,
+    pub reclaimed: u64,
+    pub faults: u64,
+    pub major_faults: u64,
+}
+
+/// What one CPU counted. A page may be charged on one and given back on
+/// another, so only the sum over all of them means something.
+#[derive(Default)]
+#[repr(align(64))]
+struct Counts {
+    pages: [AtomicU64; 3],
+    reclaimed: AtomicU64,
+    faults: AtomicU64,
+    major_faults: AtomicU64,
+}
+
+/// The pages charged to a group and to those below it. `owner` is what its
+/// user knows it by.
+///
+/// A page stays charged to the group it was first used in, and the account
+/// of a group that is gone stays until the last of them is free. The call
+/// that finds neither pages nor the group left says so, exactly once.
+pub struct Account<T> {
+    pub owner: T,
+    parent: Option<Arc<Account<T>>>,
+    /// The charged pages, and [`LIVE`].
+    pages: AtomicU64,
+    /// The most that were charged at once: ever, and since
+    /// [`Account::watch_peak`].
+    peak: AtomicU64,
+    recent_peak: AtomicU64,
+    max: AtomicU64,
+    high: AtomicU64,
+    cpus: Box<[Counts]>,
+}
+
+impl<T> Account<T> {
+    /// An account below `parent`, for a machine with `cpus` CPUs.
+    pub fn new(owner: T, parent: Option<Arc<Account<T>>>, cpus: usize) -> Arc<Account<T>> {
+        Arc::new(Account {
+            owner,
+            parent,
+            pages: AtomicU64::new(LIVE),
+            peak: AtomicU64::new(0),
+            recent_peak: AtomicU64::new(0),
+            max: AtomicU64::new(NO_LIMIT),
+            high: AtomicU64::new(NO_LIMIT),
+            cpus: (0..cpus).map(|_| Counts::default()).collect(),
+        })
+    }
+
+    /// The account and every one above it.
+    pub fn upward(&self) -> impl Iterator<Item = &Account<T>> {
+        iter::successors(Some(self), |account| account.parent.as_deref())
+    }
+
+    /// Whether the account is `above` or somewhere below it.
+    pub fn is_within(&self, above: &Account<T>) -> bool {
+        self.upward().any(|account| core::ptr::eq(account, above))
+    }
+
+    pub fn configure(&self, settings: Settings) {
+        self.max.store(settings.max, Ordering::Relaxed);
+        self.high.store(settings.high, Ordering::Relaxed);
+    }
+
+    /// The charged pages, with those that CPUs hold in stock.
+    pub fn pages(&self) -> u64 {
+        self.pages.load(Ordering::Relaxed) & !LIVE
+    }
+
+    pub fn max(&self) -> u64 {
+        self.max.load(Ordering::Relaxed)
+    }
+
+    pub fn high(&self) -> u64 {
+        self.high.load(Ordering::Relaxed)
+    }
+
+    pub fn peak(&self) -> u64 {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    /// The most that were charged at once since [`Account::watch_peak`].
+    pub fn recent_peak(&self) -> u64 {
+        self.recent_peak.load(Ordering::Relaxed)
+    }
+
+    /// Looks for the most charged pages again, from now on, and returns how
+    /// many there are.
+    pub fn watch_peak(&self) -> u64 {
+        let pages = self.pages();
+        self.recent_peak.store(pages, Ordering::Relaxed);
+        pages
+    }
+
+    /// Charges `pages` here and above, or nothing: then returns the first
+    /// account whose limit is in the way. The group must not go meanwhile.
+    pub fn try_charge(&self, pages: u64) -> Result<(), &Account<T>> {
+        for account in self.upward() {
+            let now = (account.pages.fetch_add(pages, Ordering::Relaxed) + pages) & !LIVE;
+            if now > account.max() {
+                for charged in self.upward() {
+                    charged.pages.fetch_sub(pages, Ordering::Relaxed);
+                    if core::ptr::eq(charged, account) {
+                        return Err(account);
+                    }
+                }
+            }
+            account.reached(now);
+        }
+        Ok(())
+    }
+
+    /// Charges `pages` here and above, whatever the limits.
+    pub fn charge(&self, pages: u64) {
+        for account in self.upward() {
+            let now = (account.pages.fetch_add(pages, Ordering::Relaxed) + pages) & !LIVE;
+            account.reached(now);
+        }
+    }
+
+    fn reached(&self, now: u64) {
+        for peak in [&self.peak, &self.recent_peak] {
+            if now > peak.load(Ordering::Relaxed) {
+                peak.fetch_max(now, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Gives `pages` back, and has `gone` let go of each account that
+    /// nothing uses any more.
+    pub fn uncharge(&self, pages: u64, mut gone: impl FnMut(&Account<T>)) {
+        for account in self.upward() {
+            if account.pages.fetch_sub(pages, Ordering::AcqRel) == pages {
+                gone(account);
+            }
+        }
+    }
+
+    /// Ends the account of a group that is gone. Returns whether nothing
+    /// uses it any more; else [`Account::uncharge`] tells.
+    pub fn retire(&self) -> bool {
+        self.pages.fetch_and(!LIVE, Ordering::AcqRel) == LIVE
+    }
+
+    /// Counts a page of `kind` that `cpu` took from the charged ones.
+    pub fn add(&self, cpu: usize, kind: Kind) {
+        for account in self.upward() {
+            account.cpus[cpu].pages[kind as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts a page of `kind` that became free on `cpu`.
+    pub fn remove(&self, cpu: usize, kind: Kind) {
+        for account in self.upward() {
+            account.cpus[cpu].pages[kind as usize].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts a page fault on `cpu`.
+    pub fn faulted(&self, cpu: usize) {
+        for account in self.upward() {
+            account.cpus[cpu].faults.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts a page fault on `cpu` that read from a disk.
+    pub fn read(&self, cpu: usize) {
+        for account in self.upward() {
+            account.cpus[cpu]
+                .major_faults
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts `pages` that were taken back on `cpu` for a limit.
+    pub fn reclaimed(&self, cpu: usize, pages: u64) {
+        for account in self.upward() {
+            account.cpus[cpu]
+                .reclaimed
+                .fetch_add(pages, Ordering::Relaxed);
+        }
+    }
+
+    pub fn tally(&self) -> Tally {
+        let sum = |count: fn(&Counts) -> &AtomicU64| {
+            let counts = self.cpus.iter().map(count);
+            counts.fold(0u64, |sum, count| {
+                sum.wrapping_add(count.load(Ordering::Relaxed))
+            })
+        };
+        // The sum of one moment may miss a page that another CPU counted.
+        let pages = |sum: u64| (sum as i64).max(0) as u64;
+        Tally {
+            private: pages(sum(|cpu| &cpu.pages[Kind::Private as usize])),
+            files: pages(sum(|cpu| &cpu.pages[Kind::File as usize])),
+            shared: pages(sum(|cpu| &cpu.pages[Kind::Shared as usize])),
+            reclaimed: sum(|cpu| &cpu.reclaimed),
+            faults: sum(|cpu| &cpu.faults),
+            major_faults: sum(|cpu| &cpu.major_faults),
+        }
+    }
+}

@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 
 use abi::{OpenFlags, Timespec, AT_FDCWD};
 use vfs::{
-    tmpfs::Tmpfs, Caller, Clock, Cred, Dev, FdTable, FileSystem, FsContext, Inode, OpenFile, Vfs,
+    tmpfs::Tmpfs, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host, Inode, OpenFile, Vfs,
 };
 
 use super::{check, Test, TestResult};
@@ -33,7 +33,7 @@ pub(super) const TESTS: &[Test] = &[
 
 struct Zero;
 
-impl Clock for Zero {
+impl Host for Zero {
     fn now(&self) -> Timespec {
         Timespec::default()
     }

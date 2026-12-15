@@ -5,7 +5,12 @@ use alloc::{string::String, vec::Vec};
 
 use abi::Errno;
 
-use super::{cpu::Settings, Group, Id, Pids, Result, Tree, ROOT};
+use super::{
+    cpu::Settings,
+    file::File,
+    memory::{self, Memory},
+    Group, Id, Pids, Result, Tree, ROOT,
+};
 
 /// A set of controllers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +111,39 @@ impl<T: Clone> Tree<T> {
     /// What group `id` gets of the CPUs.
     pub fn cpu(&self, id: Id) -> Settings {
         self.group(id).cpu
+    }
+
+    /// What group `id` may use of memory.
+    pub fn memory(&self, id: Id) -> memory::Settings {
+        self.group(id).memory.settings
+    }
+
+    /// Counts `event`, which happened to group `id`.
+    pub fn count_memory_event(&mut self, id: Id, event: memory::Event) {
+        let above: Vec<Id> = self.upward(id).filter(|&id| id != ROOT).collect();
+        self.group_mut(id).memory.local_events.count(event);
+        self.change(id, File::MemoryEventsLocal);
+        for id in above {
+            self.group_mut(id).memory.events.count(event);
+            self.change(id, File::MemoryEvents);
+        }
+    }
+
+    /// The group that ends as a whole, with all below it, when a process of
+    /// group `id` has to end for the limit of `limited`, itself or one
+    /// above it: the topmost of them that asks for it.
+    pub fn ends_whole(&self, id: Id, limited: Id) -> Option<Id> {
+        let within = self.upward(id).take_while(|&id| id != ROOT);
+        let mut found = None;
+        for id in within {
+            if self.group(id).memory.settings.whole {
+                found = Some(id);
+            }
+            if id == limited {
+                break;
+            }
+        }
+        found
     }
 
     /// What `cgroup.type` says.
@@ -222,6 +260,9 @@ impl<T: Clone> Tree<T> {
             }
             if changed.contains(Controllers::CPU) {
                 group.cpu = Settings::DEFAULT;
+            }
+            if changed.contains(Controllers::MEMORY) {
+                group.memory = Memory::new();
             }
         }
         Ok((enable, disable))

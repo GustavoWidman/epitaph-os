@@ -12,7 +12,7 @@ use epitaph_boot::{
 };
 
 use super::{cache, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
-use crate::sync::IrqSpinLock;
+use crate::{cgroup::memory, sync::IrqSpinLock};
 
 /// Largest block is `2^MAX_ORDER` frames (4 MiB).
 pub const MAX_ORDER: usize = 10;
@@ -43,6 +43,8 @@ pub struct PageInfo {
     refcount: AtomicU32,
     state: AtomicU8,
     order: AtomicU8,
+    /// The next free block. While the block is allocated, what
+    /// `cgroup::memory` charges it to, or 0.
     next: AtomicU32,
     prev: AtomicU32,
 }
@@ -80,6 +82,17 @@ impl PageInfo {
     pub fn get(&self) {
         let previous = self.refcount.fetch_add(1, Ordering::Relaxed);
         assert!(previous != 0, "reference to a frame nobody owns");
+    }
+
+    /// What the allocated block is charged to, or 0.
+    pub fn charge(&self) -> u32 {
+        self.next.load(Ordering::Relaxed)
+    }
+
+    /// Notes what the block is charged to, for whoever has the only
+    /// reference to it.
+    pub fn set_charge(&self, charge: u32) {
+        self.next.store(charge, Ordering::Relaxed);
     }
 
     fn set(&self, state: FrameState, order: usize) {
@@ -328,8 +341,13 @@ pub(super) fn free_cached(pfn: usize) {
 }
 
 /// Puts a frame nobody owns any more back, into this CPU's cache when it
-/// is a single frame.
+/// is a single frame, and whoever it was charged to has it no more.
 fn release(pfn: usize, order: usize) {
+    let info = page_info(PhysAddr::from_pfn(pfn));
+    if info.charge() != 0 {
+        memory::uncharge(info.charge());
+        info.set_charge(0);
+    }
     if order == 0 {
         let cached = cache::with_frames(|frames| {
             if !frames.push(pfn as u32) {
@@ -432,6 +450,7 @@ impl FreeLists {
         }
         let info = self.info(pfn).unwrap();
         info.set(FrameState::Allocated, order);
+        info.set_charge(0);
         info.refcount.store(1, Ordering::Release);
         self.free_pages -= 1 << order;
         Some(pfn)

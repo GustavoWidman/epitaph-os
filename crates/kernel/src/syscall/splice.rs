@@ -16,7 +16,7 @@ use super::{
     fs::{write_room, writing, MAX_COUNT},
     Result,
 };
-use crate::{pipe, process::current, uaccess};
+use crate::{cgroup::memory, pipe, process::current, uaccess};
 
 /// The kernel buffer one call copies through.
 const CHUNK: usize = 64 * 1024;
@@ -140,7 +140,7 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
         match step {
             Ok((read, written)) => {
                 done += written;
-                if read == 0 || written < read {
+                if read == 0 || written < read || memory::settle().is_err() {
                     break;
                 }
             }
@@ -189,7 +189,7 @@ fn copy_from_file(
         match step {
             Ok((want, taken)) => {
                 done += taken;
-                if taken < want {
+                if taken < want || memory::settle().is_err() {
                     break;
                 }
             }

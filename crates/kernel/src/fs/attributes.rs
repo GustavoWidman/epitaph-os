@@ -2,9 +2,9 @@
 //! makes its files itself.
 
 use abi::{Errno, Timespec};
-use vfs::{Clock, Dev, FileType, Metadata, Result, SetAttr, TimeSet};
+use vfs::{Dev, FileType, Host, Metadata, Result, SetAttr, TimeSet};
 
-use super::WallClock;
+use super::Kernel;
 use crate::sync::IrqSpinLock;
 
 /// What `chmod`, `chown` and `utimensat` change.
@@ -22,7 +22,7 @@ struct Changeable {
 
 impl Changeable {
     fn new(perm: u32, uid: u32, gid: u32) -> Changeable {
-        let now = WallClock.now();
+        let now = Kernel.now();
         Changeable {
             perm,
             uid,
@@ -72,7 +72,7 @@ impl Attributes {
 
     /// Dates a change of the contents.
     pub fn modified(&self) {
-        let now = WallClock.now();
+        let now = Kernel.now();
         let mut own = self.0.lock();
         own.mtime = now;
         own.ctime = now;
@@ -83,7 +83,7 @@ impl Attributes {
         if attr.size.is_some() {
             return Err(Errno::EINVAL);
         }
-        let now = WallClock.now();
+        let now = Kernel.now();
         let time = |set: Option<TimeSet>, old: Timespec| match set {
             None => old,
             Some(TimeSet::Now) => now,
