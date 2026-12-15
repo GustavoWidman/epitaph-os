@@ -30,17 +30,19 @@ use net::{
     vnet,
     wire::{
         arp,
-        ethernet::{self, ethertype, Header, Mac},
+        ethernet::{ethertype, Header, Mac},
         ndp::{self, AdvertFlags, Message},
+        Malformed,
     },
     Bytes, Packet, Payload,
 };
 
 use super::{
+    above,
     config::{self, scope_of, Link, Path},
     neighbor,
     packet::{self, PacketSocket},
-    Count, Direction, Frame, Interface, Kind, Port,
+    Count, Direction, Frame, Interface, Kind, Offloads, Port,
 };
 use crate::{
     inet,
@@ -61,8 +63,8 @@ pub fn receive(port: &Port, frame: Bytes, offload: &vnet::Header) {
         port.count(Count::ReceiveError);
         return;
     };
-    let mut packet = Packet::from_wire(frame.slice(ethernet::HEADER..length));
-    if offload.apply(ethernet::HEADER, &mut packet).is_err() {
+    let mut packet = Packet::from_wire(frame.slice(header.len()..length));
+    if offload.apply(header.len(), &mut packet).is_err() {
         port.count(Count::ReceiveError);
         return;
     }
@@ -70,26 +72,34 @@ pub fn receive(port: &Port, frame: Bytes, offload: &vnet::Header) {
 }
 
 /// A frame that came to `port`, wherever its interface is.
-pub fn receive_frame(port: &Port, Frame { header, packet }: Frame) {
-    port.count(Count::Received(ethernet::HEADER + packet.len()));
+pub fn receive_frame(port: &Port, frame: Frame) {
+    arrive(port, frame, false);
+}
+
+/// [`receive_frame`] for a frame that is known to be for this machine if
+/// `ours` says so, whatever address it has.
+pub fn arrive(port: &Port, mut frame: Frame, ours: bool) {
+    port.count(Count::Received(frame.len()));
+    frame.header.take_tag(&mut frame.packet);
     let Some(place) = port.place.get() else {
         return;
     };
     let config = place.net.config();
     if let Some(link) = config.link(place.index) {
-        input(&config, link, &header, packet);
+        input(&config, link, frame, ours);
     }
 }
 
-/// A frame arriving on `link`: packet sockets see it, then the protocol it
-/// is for.
-fn input(config: &config::Config, link: &Link, header: &Header, packet: Packet) {
+/// A frame arriving on `link`: packet sockets see it, then who stands on the
+/// interface, then the protocol it is for.
+fn input(config: &config::Config, link: &Link, frame: Frame, ours: bool) {
     let interface = &link.interface;
     if !link.is_up() {
         interface.count(Count::ReceiveDropped);
         return;
     }
-    let direction = if header.dst == interface.mac {
+    let header = &frame.header;
+    let direction = if ours || header.dst == interface.mac {
         Direction::Host
     } else if header.dst.is_broadcast() {
         Direction::Broadcast
@@ -99,8 +109,17 @@ fn input(config: &config::Config, link: &Link, header: &Header, packet: Packet) 
     } else {
         Direction::OtherHost
     };
-    packet::tap(interface, header, &packet, direction);
-    if direction == Direction::OtherHost {
+    packet::tap(interface, header, &frame.packet, direction);
+    let frame = match interface.above() {
+        None => frame,
+        Some(above) => match above::take(&above, frame) {
+            None => return,
+            Some(frame) => frame,
+        },
+    };
+    let Frame { header, packet } = frame;
+    let elsewhere = header.tag.is_some_and(|tag| tag.vid() != 0);
+    if direction == Direction::OtherHost || elsewhere {
         return;
     }
     match header.ethertype {
@@ -127,13 +146,15 @@ pub fn send_frame(
 ) {
     let interface = &link.interface;
     match interface.kind {
-        Kind::Ethernet => transmit(interface, Frame { header, packet }, Some(sender)),
+        Kind::Ethernet | Kind::Bare => {
+            transmit(interface, Frame { header, packet }, Some(sender));
+        }
         Kind::Loopback => {
             let direction = Direction::Outgoing;
             packet::tap_from(Some(sender), interface, &header, &packet, direction);
             interface.count(Count::Sent(packet.len()));
             interface.count(Count::Received(packet.len()));
-            input(config, link, &header, packet);
+            input(config, link, Frame { header, packet }, false);
         }
     }
 }
@@ -144,6 +165,9 @@ pub fn output(link: &Link, path: &Path, dst: IpAddr, packet: Packet) {
     if packet.gso.is_none() && packet.len() > link.mtu {
         interface.count(Count::SendError);
         return;
+    }
+    if interface.kind == Kind::Bare {
+        return send(interface, Mac::ZERO, packet);
     }
     let mac = match dst {
         _ if path.kind == RouteKind::Broadcast => Mac::BROADCAST,
@@ -170,11 +194,7 @@ pub fn ethertype_of(packet: &Packet) -> u16 {
 
 /// Sends the IP packet `packet` to `dst` on `interface`.
 pub fn send(interface: &Interface, dst: Mac, packet: Packet) {
-    let header = Header {
-        dst,
-        src: interface.mac,
-        ethertype: ethertype_of(&packet),
-    };
+    let header = Header::new(dst, interface.mac, ethertype_of(&packet));
     transmit(interface, Frame { header, packet }, None);
 }
 
@@ -185,7 +205,7 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
     let Some(device) = interface.device() else {
         return;
     };
-    let send = |frame: Frame| {
+    let mut send = |frame: Frame| {
         let Frame { header, packet } = &frame;
         packet::tap_from(sender, interface, header, packet, Direction::Outgoing);
         interface.count(Count::Sent(frame.len()));
@@ -194,12 +214,25 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
     if frame.packet.checksum != Checksum::Missing {
         return send(frame);
     }
-    let offloads = device.offloads();
-    let finish = |mut frame: Frame| {
-        if !offloads.checksum && gso::finish_checksum(&mut frame.packet).is_err() {
-            return interface.count(Count::SendError);
+    if finish(frame, device.offloads(), &mut send).is_err() {
+        interface.count(Count::SendError);
+    }
+}
+
+/// Hands `send` the frame, or the frames it is cut into, that a device with
+/// `offloads` takes: a super-segment is cut and a missing checksum computed
+/// if the device does not.
+pub fn finish(
+    frame: Frame,
+    offloads: Offloads,
+    send: &mut impl FnMut(Frame),
+) -> Result<(), Malformed> {
+    let mut finish = |mut frame: Frame| {
+        if !offloads.checksum {
+            gso::finish_checksum(&mut frame.packet)?;
         }
         send(frame);
+        Ok(())
     };
     let able = match frame.header.ethertype {
         ethertype::IPV6 => offloads.tso6,
@@ -208,26 +241,20 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
     let Some(mss) = frame.packet.gso.filter(|_| !able) else {
         return finish(frame);
     };
-    let Ok(segments) = gso::segment(&frame.packet, usize::from(mss)) else {
-        return interface.count(Count::SendError);
-    };
-    for packet in segments {
+    for packet in gso::segment(&frame.packet, usize::from(mss))? {
         finish(Frame {
             header: frame.header,
             packet,
-        });
+        })?;
     }
+    Ok(())
 }
 
 fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) {
     let mut body = [0u8; arp::LEN];
     message.emit(&mut body);
     let packet = Packet::new(&body, Payload::new(), Checksum::Unchecked);
-    let header = Header {
-        dst,
-        src: interface.mac,
-        ethertype: ethertype::ARP,
-    };
+    let header = Header::new(dst, interface.mac, ethertype::ARP);
     transmit(interface, Frame { header, packet }, None);
 }
 

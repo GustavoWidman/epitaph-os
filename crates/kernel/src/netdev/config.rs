@@ -15,6 +15,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -29,7 +30,7 @@ use net::{
     wire::{ethernet::Mac, ndp::RouterAdvert},
 };
 
-use super::{flags, Interface, Kind, Name, LOOPBACK};
+use super::{flags, Interface, Kind, Name, Port, What, LOOPBACK};
 use crate::{
     inet,
     namespace::Net,
@@ -64,6 +65,10 @@ pub const V6_ROUTER_METRIC: u32 = 1024;
 pub const MAX_ADVERTISED_ADDRESSES: usize = 16;
 pub const MAX_ADVERTISED_ROUTES: usize = 32;
 
+/// Linux's default `txqueuelen`, and its `IFALIASZ`.
+pub const QUEUE_LEN: u32 = 1000;
+pub const MOST_ALIAS: usize = 256;
+
 /// A link as configured.
 #[derive(Clone, Debug)]
 pub struct Link {
@@ -82,6 +87,10 @@ pub struct Link {
     pub master: u32,
     /// The number programs tell many links by, `ip link set group`.
     pub group: u32,
+    /// What an administrator calls it at length, `ip link set alias`.
+    pub alias: Arc<[u8]>,
+    /// `txqueuelen`, for who reads it: frames queue nowhere here.
+    pub queue_len: u32,
     /// Its settings under `net.ipv4.conf` and `net.ipv6.conf`.
     pub conf4: Values4,
     pub conf6: Values6,
@@ -103,6 +112,7 @@ impl PartialEq for Link {
         Arc::ptr_eq(&self.interface, &other.interface)
             && (self.flags, self.mtu) == (other.flags, other.mtu)
             && (self.master, self.group) == (other.master, other.group)
+            && (&self.alias, self.queue_len) == (&other.alias, other.queue_len)
     }
 }
 
@@ -120,6 +130,8 @@ impl Link {
             unicast: 0,
             master: 0,
             group: 0,
+            alias: Arc::new([]),
+            queue_len: QUEUE_LEN,
             conf4: Shared::<Values4>::default().of_new(),
             conf6: Shared::<Values6>::default().of_new(),
         }
@@ -142,6 +154,7 @@ impl Link {
         let kind = match self.interface.kind {
             Kind::Loopback => flags::LOOPBACK,
             Kind::Ethernet => flags::BROADCAST | flags::MULTICAST,
+            Kind::Bare => flags::POINTOPOINT | flags::NOARP | flags::MULTICAST,
         };
         let running = if self.is_up() && self.interface.carrier() {
             flags::RUNNING | flags::LOWER_UP
@@ -334,7 +347,8 @@ impl Path {
 
 impl Config {
     pub fn link(&self, index: u32) -> Option<&Link> {
-        self.links.iter().find(|link| link.index() == index)
+        let at = self.links.binary_search_by_key(&index, Link::index);
+        at.ok().map(|at| &self.links[at])
     }
 
     pub fn link_named(&self, name: &[u8]) -> Option<&Link> {
@@ -512,8 +526,9 @@ enum Effect {
     SolicitRouters(Arc<Interface>),
     /// An interface went down: forget its neighbors.
     ForgetNeighbors(u32),
-    /// An end of a pair came up or went down.
-    Carrier(Arc<Interface>),
+    /// An interface came up or went down, or has another address or MTU:
+    /// those joined with it follow.
+    Follow(Arc<Interface>, Option<bool>),
     /// Who asks for which frames changed: tell the card.
     ReceiveMode(Arc<Interface>),
 }
@@ -671,29 +686,112 @@ impl Draft {
         Ok(())
     }
 
-    /// Gives link `index` the address `mac`, which the end of a pair takes:
-    /// `EOPNOTSUPP` for a card.
+    /// Gives link `index` the address `mac` an administrator chose, which
+    /// any Ethernet interface but a card takes: `EOPNOTSUPP` for the others.
     pub fn set_mac(&mut self, index: u32, mac: Mac) -> Result<(), Errno> {
-        let old = self.link_mut(index)?.interface.clone();
-        if old.mac == mac {
-            return Ok(());
-        }
-        if old.peer().is_none() {
+        let interface = self.link_mut(index)?.interface.clone();
+        let card = matches!(interface.what(), What::Card) && interface.mac != mac;
+        if card || interface.kind != Kind::Ethernet {
             return Err(Errno::EOPNOTSUPP);
         }
         if mac.is_multicast() || mac == Mac::ZERO {
             return Err(Errno::EADDRNOTAVAIL);
         }
-        self.replace(index, old.name, mac)
+        match interface.what() {
+            What::Vlan(vlan) => vlan.chose_mac(),
+            What::Bridge(bridge) => bridge.chosen_mac.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+        self.take_mac(index, mac)
+    }
+
+    /// Gives link `index` the address `mac`.
+    pub fn take_mac(&mut self, index: u32, mac: Mac) -> Result<(), Errno> {
+        let old = self.link_mut(index)?.interface.clone();
+        if old.mac == mac {
+            return Ok(());
+        }
+        self.replace(index, old.name, mac)?;
+        let interface = self.link_mut(index)?.interface.clone();
+        self.effects.push(Effect::Follow(interface, None));
+        Ok(())
+    }
+
+    /// [`Draft::take_mac`] for a bridge, whose address is that of a port: its
+    /// link-local address goes with it.
+    pub fn follow_mac(&mut self, index: u32, mac: Mac) -> Result<(), Errno> {
+        if self.link_mut(index)?.interface.mac == mac {
+            return Ok(());
+        }
+        self.take_mac(index, mac)?;
+        let own = |a: &&Address| a.protocol == address_protocol::LINK_LOCAL;
+        let held = self.config.addresses_of(index).find(own).copied();
+        if let Some(address) = held {
+            self.withdraw(&address);
+        }
+        let link = self.link_mut(index)?.clone();
+        if link.is_up() && !link.conf6.disabled() {
+            self.add_link_local(&link);
+            self.add_routes_of(&link);
+        }
+        Ok(())
+    }
+
+    /// Makes link `index` a port of the bridge `master`, or of none for zero.
+    pub fn set_master(&mut self, index: u32, master: u32) -> Result<(), Errno> {
+        let link = self.link_mut(index)?;
+        if link.master != master {
+            link.master = master;
+            self.change_link(index);
+        }
+        Ok(())
+    }
+
+    pub fn set_group(&mut self, index: u32, group: u32) -> Result<(), Errno> {
+        let link = self.link_mut(index)?;
+        if link.group != group {
+            link.group = group;
+            self.change_link(index);
+        }
+        Ok(())
+    }
+
+    pub fn set_alias(&mut self, index: u32, alias: &[u8]) -> Result<(), Errno> {
+        if alias.len() >= MOST_ALIAS {
+            return Err(Errno::EINVAL);
+        }
+        let link = self.link_mut(index)?;
+        if *link.alias != *alias {
+            link.alias = alias.into();
+            self.change_link(index);
+        }
+        Ok(())
+    }
+
+    pub fn set_queue_len(&mut self, index: u32, len: u32) -> Result<(), Errno> {
+        let link = self.link_mut(index)?;
+        if link.queue_len != len {
+            link.queue_len = len;
+            self.change_link(index);
+        }
+        Ok(())
     }
 
     /// Sets the flags an administrator sets on link `index`; bringing it
-    /// up or down adds or flushes its routes.
+    /// up or down adds or flushes its routes. A VLAN comes up on an interface
+    /// that is up, unless it is not bound to that: `ENETDOWN`.
     pub fn set_flags(&mut self, index: u32, wanted: u32) -> Result<(), Errno> {
-        let before = self.link_mut(index)?.flags;
+        let link = self.link_mut(index)?;
+        let before = link.flags;
         let after = wanted & flags::SETTABLE;
         if before == after {
             return Ok(());
+        }
+        if let (What::Vlan(vlan), true) = (link.interface.what(), after & !before & flags::UP != 0)
+        {
+            if !vlan.is_loose() && !vlan.lower.is_up() {
+                return Err(Errno::ENETDOWN);
+            }
         }
         for (flag, membership) in [
             (flags::PROMISC, Membership::Promiscuous),
@@ -707,13 +805,14 @@ impl Draft {
         link.flags = after;
         let link = link.clone();
         self.change_link(index);
-        if (before ^ after) & flags::UP != 0 && link.interface.peer().is_some() {
-            self.effects.push(Effect::Carrier(link.interface.clone()));
-        }
-        match (before & flags::UP != 0, after & flags::UP != 0) {
-            (false, true) => self.bring_up(&link),
-            (true, false) => self.bring_down(&link),
-            _ => {}
+        let up = after & flags::UP != 0;
+        if (before & flags::UP != 0) != up {
+            match up {
+                true => self.bring_up(&link),
+                false => self.bring_down(&link),
+            }
+            let follow = Effect::Follow(link.interface.clone(), Some(up));
+            self.effects.push(follow);
         }
         Ok(())
     }
@@ -735,7 +834,7 @@ impl Draft {
                     self.insert_address(address);
                 }
             }
-            Kind::Ethernet => {}
+            Kind::Ethernet | Kind::Bare => {}
         }
         self.start_v6(link);
         self.add_routes_of(link);
@@ -756,12 +855,7 @@ impl Draft {
             self.insert_address(address);
             return;
         }
-        if link.conf6.get(V6::AddrGenMode) == 0 {
-            let link_local = IpAddr::V6(slaac::link_local(interface.mac));
-            let mut address = Address::permanent(index, interface.name, link_local, 64);
-            address.protocol = address_protocol::LINK_LOCAL;
-            self.insert_address(address);
-        }
+        self.add_link_local(link);
         let groups = IpAddr::V6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0));
         let groups = Prefix::new(groups, 8).expect("a prefix");
         self.add_kernel_route(Route {
@@ -769,13 +863,30 @@ impl Draft {
             metric: V6_PREFIX_METRIC,
             ..Route::new(table::LOCAL, groups, RouteKind::Multicast)
         });
-        interface
-            .solicitations
-            .store(0, core::sync::atomic::Ordering::Relaxed);
-        interface
-            .advertised
-            .store(false, core::sync::atomic::Ordering::Relaxed);
+        interface.solicitations.store(0, Ordering::Relaxed);
+        interface.advertised.store(false, Ordering::Relaxed);
         self.effects.push(Effect::SolicitRouters(interface.clone()));
+    }
+
+    /// Gives `link` its link-local address: the one its MAC makes, or one
+    /// that nobody else has for a link without MACs.
+    fn add_link_local(&mut self, link: &Link) {
+        let interface = &link.interface;
+        let formed = match interface.kind {
+            Kind::Bare => {
+                let mut bytes = [0; 8];
+                crate::random::fill(&mut bytes);
+                Ipv6Addr::from((0xfe80 << 112) | u128::from(u64::from_be_bytes(bytes)))
+            }
+            _ if interface.mac.is_zero() => return,
+            _ => slaac::link_local(interface.mac),
+        };
+        if link.conf6.get(V6::AddrGenMode) != 0 {
+            return;
+        }
+        let mut address = Address::permanent(link.index(), interface.name, formed.into(), 64);
+        address.protocol = address_protocol::LINK_LOCAL;
+        self.insert_address(address);
     }
 
     /// Takes every IPv6 address of link `index` away.
@@ -916,15 +1027,31 @@ impl Draft {
         self.effects.push(Effect::ForgetNeighbors(index));
     }
 
-    /// Sets link `index`'s MTU, within what its device takes.
+    /// Sets link `index`'s MTU as an administrator does, within what its
+    /// device takes and what stands below it.
     pub fn set_mtu(&mut self, index: u32, mtu: usize) -> Result<(), Errno> {
-        let link = self.link_mut(index)?;
-        if mtu < super::MIN_MTU || mtu > link.interface.max_mtu {
+        let interface = self.link_mut(index)?.interface.clone();
+        if mtu < super::MIN_MTU || mtu > interface.max_mtu {
             return Err(Errno::EINVAL);
         }
+        let room = |lower: &Port| lower.link().is_none_or(|link| mtu <= link.mtu);
+        match interface.what() {
+            What::Vlan(vlan) if !room(&vlan.lower) => return Err(Errno::ERANGE),
+            What::Macvlan(macvlan) if !room(&macvlan.lower) => return Err(Errno::EINVAL),
+            What::Bridge(bridge) => bridge.chosen_mtu.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+        self.take_mtu(index, mtu)
+    }
+
+    /// Gives link `index` the MTU `mtu`.
+    pub fn take_mtu(&mut self, index: u32, mtu: usize) -> Result<(), Errno> {
+        let link = self.link_mut(index)?;
         if link.mtu != mtu {
             link.mtu = mtu;
+            let interface = link.interface.clone();
             self.change_link(index);
+            self.effects.push(Effect::Follow(interface, None));
         }
         Ok(())
     }
@@ -1467,15 +1594,16 @@ impl Net {
                 Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
                 Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
                 Effect::ForgetNeighbors(index) => super::neighbor::flush(self, index),
-                Effect::Carrier(interface) => super::veth::changed(&interface),
+                Effect::Follow(interface, up) => super::links::changed(&interface, up),
                 Effect::ReceiveMode(interface) => set_receive_mode(&interface),
             }
         }
         Ok(result)
     }
 
-    /// Announces that link `index` found or lost its carrier.
-    pub(super) fn carrier_changed(&self, index: u32) {
+    /// Announces that something about link `index` changed which is not in
+    /// the configuration, such as its carrier.
+    pub(super) fn link_changed(&self, index: u32) {
         let published = self.config.published.lock();
         if let Some(config) = published.current() {
             announce(self, config, &[Change::Link(index)], None);

@@ -31,7 +31,7 @@ fn receive(cache: &mut Cache<Packet>, now: Instant, frame: &[u8]) {
     let Ok(header) = ethernet::Header::parse(frame) else {
         return;
     };
-    let body = &frame[ethernet::HEADER..];
+    let body = &frame[header.len()..];
     match header.ethertype {
         ethertype::ARP => {
             let Ok(message) = arp::Message::parse(body) else {
@@ -100,11 +100,8 @@ fn receive(cache: &mut Cache<Packet>, now: Instant, frame: &[u8]) {
 }
 
 fn ndp_frame(packet: Packet, dst: Mac) -> Vec<u8> {
-    let header = ethernet::Header {
-        dst,
-        src: Mac([0x52, 0x55, 0x0a, 0, 2, 2]),
-        ethertype: ethertype::IPV6,
-    };
+    let src = Mac([0x52, 0x55, 0x0a, 0, 2, 2]);
+    let header = ethernet::Header::new(dst, src, ethertype::IPV6);
     ethernet::frame(&header, &packet.to_wire())
 }
 

@@ -120,11 +120,7 @@ impl Message {
     pub fn frame(&self, dst: Mac) -> Vec<u8> {
         let mut body = [0u8; LEN];
         self.emit(&mut body);
-        let header = ethernet::Header {
-            dst,
-            src: self.sender_mac,
-            ethertype: ethertype::ARP,
-        };
+        let header = ethernet::Header::new(dst, self.sender_mac, ethertype::ARP);
         ethernet::frame(&header, &body)
     }
 }

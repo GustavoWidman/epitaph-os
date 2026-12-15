@@ -44,8 +44,6 @@ const SIOCGIFMAP: u32 = 0x8970;
 const IFREQ: usize = 40;
 /// `sizeof(struct rtentry)`.
 const RTENTRY: usize = 120;
-/// Linux's default `txqueuelen`.
-pub const TX_QUEUE_LEN: i32 = 1000;
 
 const RTF_GATEWAY: u16 = 0x2;
 const RTF_HOST: u16 = 0x4;
@@ -153,7 +151,7 @@ pub fn ioctl(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> 
             return Ok(0);
         }
         SIOCGIFMETRIC => value[..4].fill(0),
-        SIOCGIFTXQLEN => value[..4].copy_from_slice(&TX_QUEUE_LEN.to_ne_bytes()),
+        SIOCGIFTXQLEN => value[..4].copy_from_slice(&link.queue_len.to_ne_bytes()),
         SIOCGIFMAP => value.fill(0),
         SIOCGIFHWADDR => {
             value.fill(0);

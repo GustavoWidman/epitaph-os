@@ -15,6 +15,8 @@
 //! Lock order: the configuration's writer, the sockets' list, a socket.
 
 mod address;
+mod bridge;
+mod info;
 mod link;
 mod neighbor;
 mod request;
@@ -51,6 +53,7 @@ use crate::{
     random,
     sync::IrqSpinLock,
 };
+pub use bridge::station_changed;
 use request::{Answer, Asker, Dump, Refused};
 
 /// Whose privileges a request has: the caller's, and of one that names no

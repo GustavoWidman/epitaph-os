@@ -108,11 +108,7 @@ fn receive(frame: &[u8]) {
 }
 
 fn frame(dst: Mac, kind: u16, payload: &[u8]) -> Vec<u8> {
-    let header = ethernet::Header {
-        dst,
-        src: PEER_MAC,
-        ethertype: kind,
-    };
+    let header = ethernet::Header::new(dst, PEER_MAC, kind);
     ethernet::frame(&header, payload)
 }
 

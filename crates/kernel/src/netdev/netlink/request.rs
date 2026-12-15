@@ -9,12 +9,12 @@ use alloc::{boxed::Box, vec::Vec};
 use core::net::IpAddr;
 
 use abi::{
-    socket::{AF_INET, AF_INET6},
+    socket::{AF_BRIDGE, AF_INET, AF_INET6},
     Errno,
 };
 use net::netlink::{flags as nlm, group, kind, Attributes, Body, Error, Header, Message, Writer};
 
-use super::{address, link, neighbor, route, rule, Rights};
+use super::{address, bridge, link, neighbor, route, rule, Rights};
 use crate::{
     namespace::Net,
     netdev::config::{Change, Config, Origin},
@@ -107,11 +107,17 @@ pub fn request(net: &Net, asker: &Asker, request: &Message) -> Result<Answer> {
         };
         return dump(net, asker.strict, family, request, header).map(Answer::Dump);
     }
+    let bridges = u32::from(family) == AF_BRIDGE;
     match header.kind {
+        kind::GET_NEIGHBOR if bridges => return bridge::get_station(net, request, reply),
         kind::GET_LINK => return link::get(net, request, reply),
         kind::GET_ADDRESS => return address::get(net, request, reply),
         kind::GET_ROUTE => return route::get(net, request, reply),
         kind::GET_NEIGHBOR => return neighbor::get(net, request, reply),
+        kind::SET_LINK | kind::DEL_LINK if bridges => bridge::change_link(net, request)?,
+        kind::NEW_NEIGHBOR | kind::DEL_NEIGHBOR if bridges => {
+            bridge::change_station(net, request)?;
+        }
         kind::NEW_LINK | kind::SET_LINK => link::set(net, asker.rights, request, origin)?,
         kind::DEL_LINK => link::delete(net, request, origin)?,
         kind::NEW_ADDRESS => address::add(net, request, origin)?,
@@ -246,7 +252,10 @@ impl Dump {
 }
 
 fn dump(net: &Net, strict: bool, family: u8, request: &Message, header: Header) -> Result<Dump> {
+    let bridges = u32::from(family) == AF_BRIDGE;
     match request.header.kind {
+        kind::GET_LINK if bridges => bridge::dump_links(net, strict, request, header),
+        kind::GET_NEIGHBOR if bridges => bridge::dump_stations(net, strict, request, header),
         kind::GET_LINK => link::dump(net, strict, request, header),
         kind::GET_ADDRESS => address::dump(net, strict, family, request, header),
         kind::GET_ROUTE => route::dump(net, strict, family, request, header),

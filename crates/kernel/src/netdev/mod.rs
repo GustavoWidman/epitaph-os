@@ -1,5 +1,6 @@
-//! Network interfaces: `lo`, an `eth` interface for each network card, and
-//! pairs of `veth` ones.
+//! Network interfaces: `lo`, an `eth` interface for each network card,
+//! pairs of `veth` ones, and those made of others or of nothing: `bridge`,
+//! `vlan`, `macvlan` and `dummy`.
 //!
 //! A [`Port`] holds what never changes about a link, its kind and device,
 //! and what the packet path counts on it, one set of counters per CPU. An
@@ -8,21 +9,27 @@
 //! addresses and the routing table, is one [`Config`] for each namespace:
 //! every packet reads it and few calls write it, so it is published as an
 //! immutable snapshot that each CPU holds a copy of (see [`config`]).
-//! [`links`] makes interfaces and moves them between namespaces.
+//! [`links`] makes interfaces, puts some above others and moves them between
+//! namespaces.
 //!
 //! Below IP, [`ethernet`] frames packets for a card and takes frames from
 //! it: ARP and Neighbor Discovery resolve next hops through the sharded
 //! neighbor cache of [`neighbor`], and router advertisements configure
 //! IPv6 addresses. [`virtio_net`] drives the cards, and
-//! [`veth`] joins two interfaces. Frames pass the packet
+//! [`veth`] joins two interfaces, [`bridge`] many. What stands above an
+//! interface takes its frames in [`above`]. Frames pass the packet
 //! sockets of [`packet`] on their way in and out, and programs configure
 //! interfaces through the calls of [`ioctl`] or the sockets of
 //! [`netlink`].
 
+pub mod above;
+pub mod bridge;
 pub mod config;
+pub mod dummy;
 pub mod ethernet;
 pub mod ioctl;
 pub mod links;
+pub mod macvlan;
 pub mod neighbor;
 pub mod netlink;
 pub mod packet;
@@ -30,6 +37,7 @@ pub mod proc;
 pub mod socket;
 pub mod veth;
 pub mod virtio_net;
+pub mod vlan;
 
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
@@ -43,6 +51,7 @@ use net::{
     Packet,
 };
 
+pub use above::Above;
 pub use config::{Address, Change, Config, Link};
 pub use links::{add_ethernet, end};
 
@@ -68,6 +77,7 @@ pub mod flags {
     pub const UP: u32 = 0x1;
     pub const BROADCAST: u32 = 0x2;
     pub const LOOPBACK: u32 = 0x8;
+    pub const POINTOPOINT: u32 = 0x10;
     pub const RUNNING: u32 = 0x40;
     pub const NOARP: u32 = 0x80;
     pub const PROMISC: u32 = 0x100;
@@ -83,6 +93,8 @@ pub mod flags {
 pub enum Kind {
     Loopback,
     Ethernet,
+    /// None: the interface takes bare IP packets.
+    Bare,
 }
 
 impl Kind {
@@ -91,6 +103,16 @@ impl Kind {
         match self {
             Kind::Loopback => 772,
             Kind::Ethernet => 1,
+            Kind::Bare => 65534,
+        }
+    }
+
+    /// The length of the header a packet socket sees before the packet,
+    /// VLAN tags aside.
+    pub fn header_len(self) -> usize {
+        match self {
+            Kind::Loopback | Kind::Ethernet => net::wire::ethernet::HEADER,
+            Kind::Bare => 0,
         }
     }
 }
@@ -162,7 +184,18 @@ pub struct Offloads {
     pub tso6: bool,
 }
 
-/// A frame to send: its Ethernet header, then an IP or ARP packet.
+impl Offloads {
+    /// What an interface that has no card does: it passes packets on as they
+    /// are, and the card they come to at last, if any, does the rest.
+    pub const ALL: Offloads = Offloads {
+        checksum: true,
+        tso4: true,
+        tso6: true,
+    };
+}
+
+/// A frame: its Ethernet header, then an IP or ARP packet.
+#[derive(Clone)]
 pub struct Frame {
     pub header: Header,
     pub packet: Packet,
@@ -170,7 +203,7 @@ pub struct Frame {
 
 impl Frame {
     pub fn len(&self) -> usize {
-        net::wire::ethernet::HEADER + self.packet.len()
+        self.header.len() + self.packet.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -192,6 +225,35 @@ pub trait Device: Send + Sync {
     /// The other end, if the device is one of a `veth`.
     fn peer(&self) -> Option<Arc<Port>> {
         None
+    }
+
+    fn what(&self) -> What<'_> {
+        What::Card
+    }
+}
+
+/// What kind of device one is.
+#[derive(Clone, Copy)]
+pub enum What<'a> {
+    Card,
+    Veth,
+    Dummy,
+    Bridge(&'a bridge::Bridge),
+    Vlan(&'a vlan::Vlan),
+    Macvlan(&'a macvlan::Macvlan),
+}
+
+impl What<'_> {
+    /// What `ip -d link` calls it, `IFLA_INFO_KIND`; a card has no name.
+    pub fn name(self) -> Option<&'static str> {
+        Some(match self {
+            What::Card => return None,
+            What::Veth => "veth",
+            What::Dummy => "dummy",
+            What::Bridge(_) => "bridge",
+            What::Vlan(_) => "vlan",
+            What::Macvlan(_) => "macvlan",
+        })
     }
 }
 
@@ -254,6 +316,9 @@ pub struct Port {
     place: Published<Place>,
     /// The device sees a link: `IFF_LOWER_UP`.
     carrier: AtomicBool,
+    /// What stands on the interface, and whether anything does.
+    above: Published<Above>,
+    topped: AtomicBool,
     counters: Box<[Counters]>,
     /// Router solicitations sent since the interface came up, and whether
     /// a router has answered.
@@ -289,6 +354,8 @@ impl Port {
             device,
             place: Published::new(),
             carrier: AtomicBool::new(kind == Kind::Loopback),
+            above: Published::new(),
+            topped: AtomicBool::new(false),
             counters: (0..MAX_CPUS).map(|_| Counters::default()).collect(),
             solicitations: AtomicU32::new(0),
             advertised: AtomicBool::new(false),
@@ -302,6 +369,10 @@ impl Port {
     /// The other end of a `veth`.
     pub fn peer(&self) -> Option<Arc<Port>> {
         self.device()?.peer()
+    }
+
+    pub fn what(&self) -> What<'_> {
+        self.device().map_or(What::Card, |device| device.what())
     }
 
     /// The link as it is where it is, unless it is gone.
@@ -324,12 +395,28 @@ impl Port {
         self.carrier.load(Ordering::Relaxed)
     }
 
-    /// The card found its link or lost it.
+    /// The card found its link or lost it, and who stands on the interface
+    /// with it.
     pub fn set_carrier(&self, up: bool) {
-        if self.carrier.swap(up, Ordering::Relaxed) != up {
-            if let Some(place) = self.place.get() {
-                place.net.carrier_changed(place.index);
-            }
+        if self.change_carrier(up) {
+            above::follow(self, None);
+        }
+    }
+
+    /// Notes and announces whether there is a link; whether that is new.
+    fn change_carrier(&self, up: bool) -> bool {
+        let new = self.carrier.swap(up, Ordering::Relaxed) != up;
+        if new {
+            self.announce();
+        }
+        new
+    }
+
+    /// Tells that something about the link changed which its configuration
+    /// does not hold.
+    fn announce(&self) {
+        if let Some(place) = self.place.get() {
+            place.net.link_changed(place.index);
         }
     }
 
@@ -396,6 +483,10 @@ pub fn add_loopback(net: &Net) {
         name: Name::new(b"lo").expect("a short name"),
         mac: Mac::ZERO,
         port: Arc::new(Port::new(Kind::Loopback, LOOPBACK_MTU, None)),
+    });
+    lo.port.place.lock().publish(Place {
+        net: net.clone(),
+        index: LOOPBACK,
     });
     net.start(Link::new(lo, LOOPBACK_MTU));
 }

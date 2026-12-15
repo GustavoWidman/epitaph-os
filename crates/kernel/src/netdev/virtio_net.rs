@@ -147,12 +147,18 @@ struct Rx {
 
 /// One frame the device reads, kept at a fixed address until it is done.
 struct TxSlot {
-    /// The virtio header, then the Ethernet header.
-    header: [u8; NET_HEADER + ethernet::HEADER],
+    /// The virtio header, then the Ethernet header, with a tag or without.
+    header: [u8; NET_HEADER + ethernet::HEADER + ethernet::TAG],
     frame: Frame,
     table: [Descriptor; TX_SEGMENTS],
     /// Stands in for `table` when the frame's data is in more pieces.
     long_table: Vec<Descriptor>,
+}
+
+impl TxSlot {
+    fn header(&self) -> &[u8] {
+        &self.header[..NET_HEADER + self.frame.header.len()]
+    }
 }
 
 struct Tx {
@@ -610,13 +616,13 @@ impl Net {
     /// can do.
     fn prepare(&self, frame: Frame) -> Option<Box<TxSlot>> {
         let mut slot = Box::new(TxSlot {
-            header: [0; NET_HEADER + ethernet::HEADER],
+            header: [0; NET_HEADER + ethernet::HEADER + ethernet::TAG],
             frame,
             table: [Descriptor::default(); TX_SEGMENTS],
             long_table: Vec::new(),
         });
         if slot.frame.packet.checksum == Checksum::Missing {
-            let link = ethernet::HEADER;
+            let link = slot.frame.header.len();
             let offload = vnet::Header::describe(link, &mut slot.frame.packet).ok()?;
             slot.header[..vnet::LEN].copy_from_slice(&offload.emit());
         }
@@ -651,7 +657,7 @@ impl Net {
                 count += 1;
             }
         };
-        push(slot.header.as_ptr(), slot.header.len());
+        push(slot.header.as_ptr(), slot.header().len());
         let packet = &slot.frame.packet;
         push(packet.head().as_ptr(), packet.head().len());
         for piece in packet.payload.pieces() {
@@ -679,7 +685,7 @@ impl Net {
     #[cold]
     fn add_scattered(&self, tx: &mut Tx, mut slot: Box<TxSlot>) -> Result<(), Box<TxSlot>> {
         let packet = &slot.frame.packet;
-        let headers = [&slot.header[..], packet.head()];
+        let headers = [slot.header(), packet.head()];
         let payload = packet.payload.pieces().iter().map(|piece| piece.as_slice());
         let segments: Vec<Segment> = headers
             .into_iter()

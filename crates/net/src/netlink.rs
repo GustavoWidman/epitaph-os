@@ -59,6 +59,8 @@ pub mod flags {
     pub const EXCL: u16 = 0x200;
     pub const CREATE: u16 = 0x400;
     pub const APPEND: u16 = 0x800;
+    /// Of a deletion: everything that matches goes.
+    pub const BULK: u16 = 0x200;
     /// Of an acknowledgment: the request is not all there.
     pub const CAPPED: u16 = 0x100;
     /// The acknowledgment has attributes.
@@ -83,6 +85,9 @@ pub mod ifla {
     pub const LINKINFO: u16 = 18;
     pub const NET_NS_PID: u16 = 19;
     pub const STATS64: u16 = 23;
+    pub const PROTINFO: u16 = 12;
+    pub const IFALIAS: u16 = 20;
+    pub const AF_SPEC: u16 = 26;
     pub const GROUP: u16 = 27;
     pub const NET_NS_FD: u16 = 28;
     pub const EXT_MASK: u16 = 29;
@@ -93,6 +98,11 @@ pub mod ifla {
     pub const LINK_NETNSID: u16 = 37;
     pub const MIN_MTU: u16 = 50;
     pub const MAX_MTU: u16 = 51;
+    pub const ALT_IFNAME: u16 = 53;
+    pub const PERM_ADDRESS: u16 = 54;
+    pub const PROTO_DOWN: u16 = 39;
+    pub const GSO_MAX_SEGS: u16 = 40;
+    pub const GSO_MAX_SIZE: u16 = 41;
     pub const ALLMULTI: u16 = 61;
 }
 
@@ -100,7 +110,131 @@ pub mod ifla {
 pub mod info {
     pub const KIND: u16 = 1;
     pub const DATA: u16 = 2;
+    pub const SLAVE_KIND: u16 = 4;
+    pub const SLAVE_DATA: u16 = 5;
     pub const PEER: u16 = 1;
+}
+
+/// `IFLA_INFO_DATA` of a `vlan`.
+pub mod ifla_vlan {
+    pub const ID: u16 = 1;
+    pub const FLAGS: u16 = 2;
+    pub const EGRESS_QOS: u16 = 3;
+    pub const INGRESS_QOS: u16 = 4;
+    pub const PROTOCOL: u16 = 5;
+}
+
+/// `IFLA_INFO_DATA` of a `macvlan`.
+pub mod ifla_macvlan {
+    pub const MODE: u16 = 1;
+    pub const FLAGS: u16 = 2;
+}
+
+/// `IFLA_INFO_DATA` of a `bridge`.
+pub mod ifla_br {
+    pub const FORWARD_DELAY: u16 = 1;
+    pub const HELLO_TIME: u16 = 2;
+    pub const MAX_AGE: u16 = 3;
+    pub const AGEING_TIME: u16 = 4;
+    pub const STP_STATE: u16 = 5;
+    pub const PRIORITY: u16 = 6;
+    pub const VLAN_FILTERING: u16 = 7;
+    pub const VLAN_PROTOCOL: u16 = 8;
+    pub const GROUP_FWD_MASK: u16 = 9;
+    pub const ROOT_ID: u16 = 10;
+    pub const BRIDGE_ID: u16 = 11;
+    pub const ROOT_PORT: u16 = 12;
+    pub const ROOT_PATH_COST: u16 = 13;
+    pub const TOPOLOGY_CHANGE: u16 = 14;
+    pub const TOPOLOGY_CHANGE_DETECTED: u16 = 15;
+    pub const HELLO_TIMER: u16 = 16;
+    pub const TCN_TIMER: u16 = 17;
+    pub const TOPOLOGY_CHANGE_TIMER: u16 = 18;
+    pub const GC_TIMER: u16 = 19;
+    pub const GROUP_ADDR: u16 = 20;
+    pub const FDB_FLUSH: u16 = 21;
+    pub const MCAST_ROUTER: u16 = 22;
+    pub const MCAST_SNOOPING: u16 = 23;
+    pub const MCAST_QUERY_USE_IFADDR: u16 = 24;
+    pub const MCAST_QUERIER: u16 = 25;
+    pub const MCAST_HASH_ELASTICITY: u16 = 26;
+    pub const MCAST_HASH_MAX: u16 = 27;
+    pub const MCAST_LAST_MEMBER_CNT: u16 = 28;
+    pub const MCAST_STARTUP_QUERY_CNT: u16 = 29;
+    pub const MCAST_LAST_MEMBER_INTVL: u16 = 30;
+    pub const MCAST_MEMBERSHIP_INTVL: u16 = 31;
+    pub const MCAST_QUERIER_INTVL: u16 = 32;
+    pub const MCAST_QUERY_INTVL: u16 = 33;
+    pub const MCAST_QUERY_RESPONSE_INTVL: u16 = 34;
+    pub const MCAST_STARTUP_QUERY_INTVL: u16 = 35;
+    pub const NF_CALL_IPTABLES: u16 = 36;
+    pub const NF_CALL_IP6TABLES: u16 = 37;
+    pub const NF_CALL_ARPTABLES: u16 = 38;
+    pub const VLAN_DEFAULT_PVID: u16 = 39;
+    pub const VLAN_STATS_ENABLED: u16 = 41;
+    pub const MCAST_STATS_ENABLED: u16 = 42;
+    pub const MCAST_IGMP_VERSION: u16 = 43;
+    pub const MCAST_MLD_VERSION: u16 = 44;
+    pub const VLAN_STATS_PER_PORT: u16 = 45;
+    pub const MULTI_BOOLOPT: u16 = 46;
+    pub const FDB_N_LEARNED: u16 = 48;
+    pub const FDB_MAX_LEARNED: u16 = 49;
+}
+
+/// `IFLA_INFO_SLAVE_DATA` and `IFLA_PROTINFO` of a port of a bridge.
+pub mod ifla_brport {
+    pub const STATE: u16 = 1;
+    pub const PRIORITY: u16 = 2;
+    pub const COST: u16 = 3;
+    pub const MODE: u16 = 4;
+    pub const GUARD: u16 = 5;
+    pub const PROTECT: u16 = 6;
+    pub const FAST_LEAVE: u16 = 7;
+    pub const LEARNING: u16 = 8;
+    pub const UNICAST_FLOOD: u16 = 9;
+    pub const PROXYARP: u16 = 10;
+    pub const PROXYARP_WIFI: u16 = 12;
+    pub const ROOT_ID: u16 = 13;
+    pub const BRIDGE_ID: u16 = 14;
+    pub const DESIGNATED_PORT: u16 = 15;
+    pub const DESIGNATED_COST: u16 = 16;
+    pub const ID: u16 = 17;
+    pub const NO: u16 = 18;
+    pub const TOPOLOGY_CHANGE_ACK: u16 = 19;
+    pub const CONFIG_PENDING: u16 = 20;
+    pub const MESSAGE_AGE_TIMER: u16 = 21;
+    pub const FORWARD_DELAY_TIMER: u16 = 22;
+    pub const HOLD_TIMER: u16 = 23;
+    pub const FLUSH: u16 = 24;
+    pub const MULTICAST_ROUTER: u16 = 25;
+    pub const MCAST_FLOOD: u16 = 27;
+    pub const MCAST_TO_UCAST: u16 = 28;
+    pub const VLAN_TUNNEL: u16 = 29;
+    pub const BCAST_FLOOD: u16 = 30;
+    pub const GROUP_FWD_MASK: u16 = 31;
+    pub const NEIGH_SUPPRESS: u16 = 32;
+    pub const ISOLATED: u16 = 33;
+    pub const MCAST_EHT_HOSTS_LIMIT: u16 = 37;
+    pub const MCAST_EHT_HOSTS_CNT: u16 = 38;
+    pub const LOCKED: u16 = 39;
+}
+
+/// Attributes in `IFLA_AF_SPEC` of `AF_BRIDGE`.
+pub mod ifla_bridge {
+    pub const FLAGS: u16 = 0;
+    pub const MODE: u16 = 1;
+    pub const VLAN_INFO: u16 = 2;
+
+    /// The request is for the bridge's own interface, or for the port.
+    pub const FLAGS_MASTER: u16 = 1;
+    pub const FLAGS_SELF: u16 = 2;
+
+    /// `struct bridge_vlan_info`'s flags.
+    pub const VLAN_MASTER: u16 = 1;
+    pub const VLAN_PVID: u16 = 1 << 1;
+    pub const VLAN_UNTAGGED: u16 = 1 << 2;
+    pub const VLAN_RANGE_BEGIN: u16 = 1 << 3;
+    pub const VLAN_RANGE_END: u16 = 1 << 4;
 }
 
 /// Attributes of an address.
@@ -169,6 +303,7 @@ pub mod nda {
     pub const LLADDR: u16 = 2;
     pub const CACHEINFO: u16 = 3;
     pub const PROBES: u16 = 4;
+    pub const VLAN: u16 = 5;
     pub const IFINDEX: u16 = 8;
     pub const MASTER: u16 = 9;
 }

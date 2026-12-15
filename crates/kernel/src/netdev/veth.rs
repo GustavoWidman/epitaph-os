@@ -13,7 +13,7 @@ use alloc::{
 use net::wire::ethernet::Mac;
 use spin::Once;
 
-use super::{ethernet, Count, Device, Frame, Kind, Offloads, Port};
+use super::{above, ethernet, Count, Device, Frame, Kind, Offloads, Port, What};
 use crate::{
     percpu::{self, MAX_CPUS},
     random,
@@ -54,11 +54,7 @@ impl Device for Veth {
 
     /// The other end takes a super-segment whole.
     fn offloads(&self) -> Offloads {
-        Offloads {
-            checksum: true,
-            tso4: true,
-            tso6: true,
-        }
+        Offloads::ALL
     }
 
     fn set_receive_mode(&self, _promiscuous: bool, _all_multicast: bool) {}
@@ -66,9 +62,16 @@ impl Device for Veth {
     fn peer(&self) -> Option<Arc<Port>> {
         self.peer.get()?.upgrade()
     }
+
+    fn what(&self) -> What<'_> {
+        What::Veth
+    }
 }
 
-fn deliver(to: Arc<Port>, frame: Frame) {
+/// Has `to` receive `frame`, once this CPU is done with the frame it is
+/// delivering: for a sender that hands frames to an interface that may answer
+/// at once.
+pub fn deliver(to: Arc<Port>, frame: Frame) {
     let backlog = &BACKLOG[percpu::this().id];
     {
         let mut backlog = backlog.lock();
@@ -123,8 +126,12 @@ pub fn changed(one: &Port) {
     let Some(other) = one.peer() else {
         return;
     };
-    let _telling = TELLING.lock();
-    let up = one.is_up() && other.is_up();
-    one.set_carrier(up);
-    other.set_carrier(up);
+    let told = {
+        let _telling = TELLING.lock();
+        let up = one.is_up() && other.is_up();
+        [one, &*other].map(|end| (end, end.change_carrier(up)))
+    };
+    for (end, _) in told.iter().filter(|(_, new)| *new) {
+        above::follow(end, None);
+    }
 }

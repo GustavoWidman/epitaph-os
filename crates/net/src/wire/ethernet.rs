@@ -10,8 +10,11 @@ use core::{
 };
 
 use super::{be16, Malformed, Result};
+use crate::Packet;
 
 pub const HEADER: usize = 14;
+/// The length of a VLAN tag, between the addresses and the ethertype.
+pub const TAG: usize = 4;
 /// The shortest frame on the wire, without the frame check sequence;
 /// shorter ones are padded with zeros.
 pub const MIN_FRAME: usize = 60;
@@ -86,18 +89,59 @@ impl fmt::Debug for Mac {
     }
 }
 
+/// The VLAN a frame is in, and its priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tag {
+    /// [`ethertype::VLAN`] or [`ethertype::QINQ`].
+    pub protocol: u16,
+    /// The priority in the top three bits, a drop hint, and the VLAN's
+    /// number in the low twelve: zero for a frame that has a priority and no
+    /// VLAN.
+    pub control: u16,
+}
+
+impl Tag {
+    pub fn vid(self) -> u16 {
+        self.control & 0xfff
+    }
+
+    /// The tag with the number `vid`.
+    pub fn with_vid(self, vid: u16) -> Tag {
+        Tag {
+            control: self.control & !0xfff | vid & 0xfff,
+            ..self
+        }
+    }
+
+    pub fn emit(&self) -> [u8; TAG] {
+        let [a, b] = self.protocol.to_be_bytes();
+        let [c, d] = self.control.to_be_bytes();
+        [a, b, c, d]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub dst: Mac,
     pub src: Mac,
-    /// The ethertype as the frame carries it. A tagged frame reports
-    /// [`ethertype::VLAN`] or [`ethertype::QINQ`], so a stack without VLAN
-    /// interfaces drops it; an 802.3 frame reports its length, below
-    /// [`ethertype::MIN`].
+    /// The outermost VLAN tag.
+    pub tag: Option<Tag>,
+    /// What the frame carries; an 802.3 frame has its length here, below
+    /// [`ethertype::MIN`], and one with two tags the second one's protocol.
     pub ethertype: u16,
 }
 
 impl Header {
+    /// The header of a frame in no VLAN.
+    pub fn new(dst: Mac, src: Mac, ethertype: u16) -> Header {
+        Header {
+            dst,
+            src,
+            tag: None,
+            ethertype,
+        }
+    }
+
     /// Parses the header at the front of a frame. The payload is the rest
     /// of the frame, padding included: the protocol inside knows its own
     /// length.
@@ -105,17 +149,60 @@ impl Header {
         if bytes.len() < HEADER {
             return Err(Malformed::Truncated);
         }
-        Ok(Header {
-            dst: Mac::from_slice(&bytes[0..6]),
-            src: Mac::from_slice(&bytes[6..12]),
-            ethertype: be16(bytes, 12),
-        })
+        let mut header = Header::new(
+            Mac::from_slice(&bytes[0..6]),
+            Mac::from_slice(&bytes[6..12]),
+            be16(bytes, 12),
+        );
+        if matches!(header.ethertype, ethertype::VLAN | ethertype::QINQ) {
+            if bytes.len() < HEADER + TAG {
+                return Err(Malformed::Truncated);
+            }
+            header.tag = Some(Tag {
+                protocol: header.ethertype,
+                control: be16(bytes, 14),
+            });
+            header.ethertype = be16(bytes, 16);
+        }
+        Ok(header)
     }
 
+    /// Takes the tag at the front of `packet`, the frame's, into the header if
+    /// that has none: what is left of a frame with two when its outer one went.
+    #[inline]
+    pub fn take_tag(&mut self, packet: &mut Packet) {
+        if self.tag.is_some() || !matches!(self.ethertype, ethertype::VLAN | ethertype::QINQ) {
+            return;
+        }
+        if let Some(&[a, b, c, d]) = packet.front().first_chunk() {
+            self.tag = Some(Tag {
+                protocol: self.ethertype,
+                control: u16::from_be_bytes([a, b]),
+            });
+            self.ethertype = u16::from_be_bytes([c, d]);
+            packet.advance(TAG);
+        }
+    }
+
+    /// The header's length: what it carries follows.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        match self.tag {
+            Some(_) => HEADER + TAG,
+            None => HEADER,
+        }
+    }
+
+    /// Writes the header to the front of `out`.
     pub fn emit(&self, out: &mut [u8]) {
         out[0..6].copy_from_slice(&self.dst.0);
         out[6..12].copy_from_slice(&self.src.0);
-        out[12..14].copy_from_slice(&self.ethertype.to_be_bytes());
+        let mut at = 12;
+        if let Some(tag) = self.tag {
+            out[at..at + TAG].copy_from_slice(&tag.emit());
+            at += TAG;
+        }
+        out[at..at + 2].copy_from_slice(&self.ethertype.to_be_bytes());
     }
 }
 
@@ -126,10 +213,10 @@ pub fn padding(length: usize) -> usize {
 
 /// A whole frame: the header, then `payload`, padded to [`MIN_FRAME`].
 pub fn frame(header: &Header, payload: &[u8]) -> Vec<u8> {
-    let length = HEADER + payload.len();
+    let length = header.len() + payload.len();
     let mut out = alloc::vec![0; length + padding(length)];
     header.emit(&mut out);
-    out[HEADER..length].copy_from_slice(payload);
+    out[header.len()..length].copy_from_slice(payload);
     out
 }
 
@@ -166,11 +253,7 @@ mod tests {
 
     #[test]
     fn frames_are_padded_and_parse_back() {
-        let header = Header {
-            dst: Mac::BROADCAST,
-            src: Mac([2, 0, 0, 0, 0, 1]),
-            ethertype: ethertype::ARP,
-        };
+        let header = Header::new(Mac::BROADCAST, Mac([2, 0, 0, 0, 0, 1]), ethertype::ARP);
         let short = frame(&header, &[1, 2, 3]);
         assert_eq!(short.len(), MIN_FRAME);
         assert_eq!(&short[HEADER..HEADER + 4], &[1, 2, 3, 0]);
@@ -184,9 +267,19 @@ mod tests {
     }
 
     #[test]
-    fn a_tagged_frame_reports_its_tag() {
+    fn a_tag_is_part_of_the_header() {
         let mut bytes = [0u8; MIN_FRAME];
-        bytes[12..18].copy_from_slice(&[0x81, 0x00, 0x00, 0x05, 0x08, 0x00]);
-        assert_eq!(Header::parse(&bytes).unwrap().ethertype, ethertype::VLAN);
+        bytes[12..18].copy_from_slice(&[0x81, 0x00, 0x60, 0x05, 0x08, 0x00]);
+        let header = Header::parse(&bytes).unwrap();
+        assert_eq!(header.ethertype, ethertype::IPV4);
+        assert_eq!(header.len(), HEADER + TAG);
+        let tag = header.tag.unwrap();
+        assert_eq!((tag.protocol, tag.vid()), (ethertype::VLAN, 5));
+        assert_eq!(tag.with_vid(9).control, 0x6009);
+        let mut out = [0u8; HEADER + TAG];
+        header.emit(&mut out);
+        assert_eq!(out, bytes[..HEADER + TAG]);
+        assert_eq!(frame(&header, &[7; 100])[HEADER + TAG..], [7; 100]);
+        assert!(Header::parse(&bytes[..HEADER + TAG - 1]).is_err());
     }
 }
