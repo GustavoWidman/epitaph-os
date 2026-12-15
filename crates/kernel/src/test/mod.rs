@@ -21,7 +21,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::{console::print_unlocked, kprintln, power, time};
+use crate::{block, console::print_unlocked, kprintln, power, time};
 
 type TestResult = Result<(), &'static str>;
 type Test = (&'static str, fn() -> TestResult);
@@ -48,6 +48,7 @@ static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_SINCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn run() -> ! {
+    block::watchdog::settle();
     let start = time::now().as_nanos();
     record(format_args!("suite ktest start"));
     RUNNING.store(true, Ordering::Release);

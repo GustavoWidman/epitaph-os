@@ -81,6 +81,15 @@ pub fn watch(driver: Arc<dyn Watched>) {
     }
 }
 
+/// Returns once no command is out and the thread sleeps until the next one,
+/// so that a test which counts free memory has the allocator to itself.
+#[cfg(feature = "ktest")]
+pub fn settle() {
+    while !WATCHED.lock().is_empty() && !WAKE.any_queued() {
+        sched::sleep(Duration::from_millis(10));
+    }
+}
+
 fn run() {
     loop {
         // A command recorded before `SENT` is cleared here is seen by the

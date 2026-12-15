@@ -130,7 +130,7 @@ impl WaitQueue {
     }
 
     /// Whether any task may be queued, read after the waker's change.
-    fn any_queued(&self) -> bool {
+    pub fn any_queued(&self) -> bool {
         fence(Ordering::SeqCst);
         self.queued.load(Ordering::Relaxed) != 0
     }
