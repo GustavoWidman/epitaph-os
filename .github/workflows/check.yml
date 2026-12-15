@@ -55,6 +55,8 @@ jobs:
         with:
           extra-conf: |
             access-tokens = github.com=${{ github.token }}
+      - name: Let the tests use the host's CPUs
+        run: if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
       - name: Every test on Epitaph and the userspace suite on Linux
         env:
           EPITAPH_TIMEOUT_SCALE: "4"
