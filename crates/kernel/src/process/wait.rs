@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 use abi::{Errno, Signal};
 
 use super::{current, release, signal, ExitStatus, Life, Notice, Pid, Process};
+use crate::sched::Split;
 
 /// Which children a wait looks at.
 #[derive(Clone)]
@@ -52,6 +53,8 @@ pub struct Waited {
     pub pid: Pid,
     pub uid: u32,
     pub event: Event,
+    /// The CPU time of the child and of the children it waited for.
+    pub cpu_time: Split,
 }
 
 /// Waits for a child `selector` names to do something `options` asks
@@ -120,11 +123,13 @@ fn scan(
         return Ok(None);
     };
     if matches!(event, Event::Exited(_)) && reaps {
+        process.inherit_cpu_time(&child);
         release(&child);
     }
     Ok(Some(Waited {
         pid: child.pid,
         uid: child.cred().uid,
         event,
+        cpu_time: child.cpu_time_with_children(),
     }))
 }

@@ -18,6 +18,7 @@ use crate::{
     process::{self, capable, current, Life, Mm, Pid, Process, Thread},
     sched::Task,
     terminal::job,
+    time::user_hz_ticks,
 };
 
 /// The generated files of a process directory.
@@ -402,6 +403,7 @@ fn stat(pid: Pid) -> Result<String> {
             Err(_) => (0..0, 0..0),
         };
         let exit_signal = Signal::SIGCHLD.0;
+        let (own, children) = (process.cpu_time(), process.children_cpu_time());
         let (terminal, foreground) = match job::of(process) {
             Some(terminal) => {
                 let (dev, foreground) = terminal.dev_and_foreground();
@@ -410,11 +412,15 @@ fn stat(pid: Pid) -> Result<String> {
             None => (0, -1),
         };
         let mut out = format!(
-            "{pid} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 0 0 0 0 {} {nice} {threads} 0 0 {} {resident}",
+            "{pid} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 {} {} {} {} {} {nice} {threads} 0 0 {} {resident}",
             state(process).0,
             process.ppid(),
             group.pgid,
             group.sid,
+            user_hz_ticks(own.user),
+            user_hz_ticks(own.system),
+            user_hz_ticks(children.user),
+            user_hz_ticks(children.system),
             20 + nice,
             size * PAGE_SIZE as u64,
         );

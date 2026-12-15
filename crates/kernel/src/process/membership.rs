@@ -103,6 +103,7 @@ impl Process {
     pub(crate) fn remove_thread(&self, task: &Arc<Task>, thread: &Thread) -> bool {
         self.with_place(|threads, place| {
             threads.retain(|other| !Arc::ptr_eq(other, task));
+            self.keep_cpu_time(task);
             let last = threads.is_empty();
             if let Some(tree) = place.tree {
                 let members = Members {

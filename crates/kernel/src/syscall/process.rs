@@ -14,11 +14,12 @@ use crate::{
     mm::USER_END,
     power,
     process::{
-        self, alarm::Setting, current, signal, CloneArgs, Event, ExitStatus, Group, Pid, Process,
-        Selector, WaitOptions, RLIMIT_COUNT, RLIMIT_NOFILE,
+        self, alarm::Setting, cputime::CpuTimer, current, signal, CloneArgs, Event, ExitStatus,
+        Group, Pid, Process, Selector, WaitOptions, RLIMIT_COUNT, RLIMIT_NOFILE,
     },
-    sched,
+    sched::{self, Split},
     terminal::job,
+    time::user_hz_ticks,
     uaccess,
 };
 
@@ -202,7 +203,7 @@ pub fn wait4(pid: Pid, status: u64, options: u32, rusage: u64) -> Result {
         uaccess::write(status, &wait_status(waited.event))?;
     }
     if rusage != 0 {
-        uaccess::write(rusage, &Rusage::zeroed())?;
+        uaccess::write(rusage, &usage(waited.cpu_time))?;
     }
     Ok(waited.pid as u64)
 }
@@ -260,8 +261,8 @@ pub fn waitid(id_type: u32, id: Pid, info: u64, options: u32, rusage: u64) -> Re
         };
         uaccess::write(info, &siginfo)?;
     }
-    if rusage != 0 {
-        uaccess::write(rusage, &Rusage::zeroed())?;
+    if let Some(waited) = waited.filter(|_| rusage != 0) {
+        uaccess::write(rusage, &usage(waited.cpu_time))?;
     }
     Ok(0)
 }
@@ -270,28 +271,66 @@ const RUSAGE_SELF: i32 = 0;
 const RUSAGE_CHILDREN: i32 = -1;
 const RUSAGE_THREAD: i32 = 1;
 
-/// No times or counts are kept yet, so every field is zero.
-pub fn getrusage(who: i32, usage: u64) -> Result {
-    if !matches!(who, RUSAGE_SELF | RUSAGE_CHILDREN | RUSAGE_THREAD) {
-        return Err(Errno::EINVAL);
+fn timeval(time: Duration) -> Timeval {
+    Timeval {
+        tv_sec: time.as_secs() as i64,
+        tv_usec: time.subsec_micros().into(),
     }
-    uaccess::write(usage, &Rusage::zeroed())?;
+}
+
+/// `struct rusage` of something that spent `time`. Nothing else is counted,
+/// and reads as zero.
+fn usage(time: Split) -> Rusage {
+    Rusage {
+        ru_utime: timeval(Duration::from_nanos(time.user)),
+        ru_stime: timeval(Duration::from_nanos(time.system)),
+        ..Rusage::zeroed()
+    }
+}
+
+pub fn getrusage(who: i32, buf: u64) -> Result {
+    let current = current();
+    let time = match who {
+        RUSAGE_SELF => current.process().cpu_time(),
+        RUSAGE_CHILDREN => current.process().children_cpu_time(),
+        RUSAGE_THREAD => current.thread().cpu_time(current.task()),
+        _ => return Err(Errno::EINVAL),
+    };
+    uaccess::write(buf, &usage(time))?;
     Ok(0)
 }
 
-/// `USER_HZ`, the unit of `clock_t`.
-const USER_HZ: u64 = 100;
-
-/// `times`: the clock ticks since boot. CPU times are not kept, so the
-/// `struct tms` is all zero.
+/// `times`: the CPU time of the process and of its children in a
+/// `struct tms`, and the clock ticks since boot.
 pub fn times(buf: u64) -> Result {
     if buf != 0 {
-        uaccess::write(buf, &[0u64; 4])?;
+        let current = current();
+        let (own, children) = (
+            current.process().cpu_time(),
+            current.process().children_cpu_time(),
+        );
+        let times = [own.user, own.system, children.user, children.system];
+        uaccess::write(buf, &times.map(user_hz_ticks))?;
     }
-    Ok(crate::time::now().as_nanos() / (1_000_000_000 / USER_HZ))
+    Ok(user_hz_ticks(crate::time::now().as_nanos()))
 }
 
-const ITIMER_REAL: i32 = 0;
+/// The timers of `setitimer`.
+enum Itimer {
+    Real,
+    Cpu(CpuTimer),
+}
+
+impl Itimer {
+    fn from_number(which: i32) -> Result<Itimer> {
+        match which {
+            0 => Ok(Itimer::Real),
+            1 => Ok(Itimer::Cpu(CpuTimer::Virtual)),
+            2 => Ok(Itimer::Cpu(CpuTimer::Prof)),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+}
 
 /// `struct itimerval`: the interval, then the value.
 type Itimerval = [Timeval; 2];
@@ -307,19 +346,16 @@ fn duration(time: Timeval) -> core::result::Result<Duration, Errno> {
 }
 
 fn itimerval(setting: Setting) -> Itimerval {
-    [setting.interval, setting.value].map(|time| Timeval {
-        tv_sec: time.as_secs() as i64,
-        tv_usec: time.subsec_micros().into(),
-    })
+    [setting.interval, setting.value].map(timeval)
 }
 
-/// `getitimer`. The timers that run on the CPU time of a process are
-/// `EINVAL`, because the kernel keeps none.
 pub fn getitimer(which: i32, value: u64) -> Result {
-    if which != ITIMER_REAL {
-        return Err(Errno::EINVAL);
-    }
-    write_itimerval(value, current().process().alarm())
+    let current = current();
+    let setting = match Itimer::from_number(which)? {
+        Itimer::Real => current.process().alarm(),
+        Itimer::Cpu(timer) => current.process().cpu_timer(timer),
+    };
+    write_itimerval(value, setting)
 }
 
 fn write_itimerval(address: u64, setting: Setting) -> Result {
@@ -332,11 +368,8 @@ fn write_itimerval(address: u64, setting: Setting) -> Result {
     Ok(0)
 }
 
-/// `setitimer`, for `ITIMER_REAL` as [`getitimer`].
 pub fn setitimer(which: i32, new: u64, old: u64) -> Result {
-    if which != ITIMER_REAL {
-        return Err(Errno::EINVAL);
-    }
+    let timer = Itimer::from_number(which)?;
     let read = |index: u64| match new {
         0 => Ok(Duration::ZERO),
         new => duration(uaccess::read(
@@ -347,7 +380,11 @@ pub fn setitimer(which: i32, new: u64, old: u64) -> Result {
         interval: read(0)?,
         value: read(1)?,
     };
-    let was = current().process().set_alarm(new);
+    let current = current();
+    let was = match timer {
+        Itimer::Real => current.process().set_alarm(new),
+        Itimer::Cpu(timer) => current.process().set_cpu_timer(timer, new),
+    };
     match old {
         0 => Ok(0),
         old => write_itimerval(old, was),
