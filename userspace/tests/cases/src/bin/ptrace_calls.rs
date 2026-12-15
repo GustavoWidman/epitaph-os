@@ -44,7 +44,7 @@ fn both_sides() {
         "the arguments",
     );
     let registers = Registers::of(pid);
-    expect(registers.number(), Sys::close.number() as i64, "the number");
+    expect(registers.number(), Sys::close.number(), "the number");
     expect(registers.argument(0), 77, "the first argument");
     expect(
         (info.pc, info.sp),
@@ -89,7 +89,7 @@ fn both_sides() {
 
 /// Without `PTRACE_O_TRACESYSGOOD` the stops look like a `SIGTRAP`.
 fn unmarked() {
-    let pid = traced(0, || pause());
+    let pid = traced(0, pause);
     resume(SYSCALL, pid);
     expect_next(pid, Event::Signal(SIGTRAP), "a stop without a mark");
     expect(must(siginfo(pid), "siginfo").code, SIGTRAP, "its code");

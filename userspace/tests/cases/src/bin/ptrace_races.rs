@@ -25,9 +25,12 @@ fn for_a_while(mut round: impl FnMut()) {
     }
 }
 
+/// A kind of stop, and what makes a tracee that stands there.
+type Stand = (&'static str, fn() -> Pid);
+
 /// `SIGKILL` ends a tracee in every kind of stop, and all its threads.
 fn killed_where_they_stand() {
-    let stands: [(&str, fn() -> Pid); 5] = [
+    let stands: [Stand; 5] = [
         ("a signal", || traced(0, pause)),
         ("a call", || {
             let pid = traced(O_TRACESYSGOOD, pause);
@@ -135,7 +138,7 @@ fn restless(counter: &'static AtomicU64) -> Pid {
 /// Attaches to every thread it finds, waits for each, and lets all go.
 /// Threads end at any point of this.
 fn attach_to_all(pid: Pid, round: u32) {
-    let seizes = round % 2 == 0;
+    let seizes = round.is_multiple_of(2);
     let mut attached = Vec::new();
     for tid in threads_of(pid) {
         let request = if seizes { SEIZE } else { ATTACH };
@@ -319,7 +322,7 @@ fn programs_replace_threads() {
 }
 
 fn main() {
-    if std::env::args().nth(0).as_deref() == Some("/proc/self/exe") {
+    if std::env::args().next().as_deref() == Some("/proc/self/exe") {
         return;
     }
     killed_where_they_stand();
