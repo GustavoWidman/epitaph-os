@@ -7,7 +7,13 @@ is_set() {
     same "$1" "$(cat "$1")" "$2"
 }
 
+uses_memory() {
+    [ "$(systemctl show -P MemoryCurrent limits.service)" -gt 0 ]
+}
+
 systemctl start limits.service || fail "limits.service did not start"
+# Its process goes into the group by itself, and uses memory there after that.
+until_ uses_memory
 is_set $group/cpu.weight 250
 is_set $group/cpu.max "50000 100000"
 is_set $group/memory.high 50331648
@@ -20,7 +26,6 @@ is_set $slice/bound-in.slice/pids.max max
 property limits.service ControlGroup /bound.slice/bound-in.slice/limits.service
 property limits.service TasksCurrent 1
 property bound.slice TasksCurrent 1
-[ "$(systemctl show -P MemoryCurrent limits.service)" -gt 0 ] || fail "it uses no memory"
 systemctl status limits.service > /tmp/status
 for line in 'Tasks: 1 (limit: 8)' 'Memory: .* (high: 48.0M max: 64.0M peak: ' 'CPU: '; do
     grep -q "$line" /tmp/status || fail "no '$line' in $(cat /tmp/status)"
