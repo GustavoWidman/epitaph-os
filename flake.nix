@@ -80,8 +80,10 @@
           git
           jdk25_headless
           nodejs
+          podman
           postgresql
           qemu-utils
+          shadow
           valkey
         ]);
         # What the debug image's disk holds, likewise: the debuggers, and
