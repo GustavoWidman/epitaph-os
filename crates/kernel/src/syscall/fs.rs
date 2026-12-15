@@ -813,11 +813,33 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             let on: i32 = uaccess::read(arg)?;
             sigio::set_async(&file, on != 0).map(|()| 0)
         }
-        _ if is_device(&file) && !file.has_rights(Fs::LANDLOCK_ACCESS_FS_IOCTL_DEV) => {
+        request
+            if !file.has_rights(Fs::LANDLOCK_ACCESS_FS_IOCTL_DEV)
+                && is_device(&file)
+                && !is_of_files(request) =>
+        {
             Err(Errno::EACCES)
         }
         _ => file.ioctl(cmd, arg),
     }
+}
+
+/// Whether Linux answers `request` for any file, and passes none on to a
+/// device: no Landlock domain withholds it.
+fn is_of_files(request: Ioctl) -> bool {
+    matches!(
+        request,
+        Ioctl::FIOQSIZE
+            | Ioctl::FIFREEZE
+            | Ioctl::FITHAW
+            | Ioctl::FIGETBSZ
+            | Ioctl::FICLONE
+            | Ioctl::FICLONERANGE
+            | Ioctl::FIDEDUPERANGE
+            | Ioctl::FS_IOC_FIEMAP
+            | Ioctl::FS_IOC_GETFSUUID
+            | Ioctl::FS_IOC_GETFSSYSFSPATH
+    )
 }
 
 fn is_device(file: &OpenFile) -> bool {

@@ -158,6 +158,8 @@ fn shared_constants_match_both_headers() {
                 "linux/random.h",
                 "asm/socket.h",
                 "linux/landlock.h",
+                "linux/fs.h",
+                "linux/fiemap.h",
             ],
         );
         file.value("AT_FDCWD", AT_FDCWD.into());
