@@ -46,6 +46,8 @@ pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Acces
     };
     let fault = match resolved {
         Ok(()) => None,
+        // The thread faults again, and then there is a page for it.
+        Err(Fault::OutOfMemory) if memory::wait_for_some() => None,
         Err(Fault::Bus | Fault::Missing) => Some((Signal::SIGBUS, BUS_ADRERR)),
         Err(Fault::OutOfMemory) => Some((Signal::SIGKILL, signal::SI_KERNEL)),
         Err(Fault::Unmapped) => Some((Signal::SIGSEGV, SEGV_MAPERR)),

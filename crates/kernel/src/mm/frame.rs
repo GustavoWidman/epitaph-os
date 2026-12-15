@@ -12,7 +12,10 @@ use epitaph_boot::{
 };
 
 use super::{cache, InitError, MemoryStats, PhysAddr, PAGE_SIZE};
-use crate::{cgroup::memory, sync::IrqSpinLock};
+use crate::{
+    cgroup::memory,
+    sync::{IrqSpinLock, IrqSpinLockGuard},
+};
 
 /// Largest block is `2^MAX_ORDER` frames (4 MiB).
 pub const MAX_ORDER: usize = 10;
@@ -109,6 +112,21 @@ struct FreeLists {
     heads: [u32; MAX_ORDER + 1],
     total_pages: usize,
     free_pages: usize,
+    /// The machine is short of memory with fewer free pages than this. Half
+    /// of them are not for programs, and a quarter not for files either: the
+    /// kernel cannot do without what it asks for.
+    low: usize,
+}
+
+/// What a page is for, which says how far it may eat into the last free
+/// ones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Kernel,
+    /// What a file, a pipe or a socket holds.
+    Contents,
+    /// Memory of a program.
+    Program,
 }
 
 static FRAMES: IrqSpinLock<FreeLists> = IrqSpinLock::new(FreeLists {
@@ -117,6 +135,7 @@ static FRAMES: IrqSpinLock<FreeLists> = IrqSpinLock::new(FreeLists {
     heads: [NO_PFN; MAX_ORDER + 1],
     total_pages: 0,
     free_pages: 0,
+    low: 0,
 });
 
 /// Pages below 1 MiB the allocator never hands out, for code a CPU runs
@@ -206,6 +225,7 @@ pub(super) fn init(
         }
         frames.add_range(start, end);
     }
+    frames.low = (frames.total_pages / 64).clamp(LEAST_LOW, MOST_LOW);
     unsafe {
         PAGES = pages;
         BASE_PFN = base_pfn;
@@ -275,20 +295,46 @@ pub(super) fn reclaim_for(order: usize) -> bool {
     freed > 0
 }
 
+/// 4 MiB and 64 MiB.
+const LEAST_LOW: usize = 1 << 10;
+const MOST_LOW: usize = 16 << 10;
+
+/// How many more pages would have to be free for the machine not to be
+/// short of memory.
+pub fn shortage() -> usize {
+    let frames = FRAMES.lock();
+    frames.low.saturating_sub(frames.free_pages)
+}
+
 /// Allocates `2^order` contiguous frames with a reference count of one.
 /// A single frame comes from this CPU's cache when it has one. When there
 /// are none, the cache gives clean pages back and the allocation tries
 /// once more.
 pub fn alloc_frames(order: usize) -> Option<PhysAddr> {
+    reclaiming(order, || alloc_frames_once(order))
+}
+
+/// A single frame like those of [`alloc_frames`], unless only those are left
+/// that are not for `purpose`.
+pub fn alloc_frame(purpose: Purpose) -> Option<PhysAddr> {
+    reclaiming(0, || alloc_frame_once(purpose))
+}
+
+/// Like [`alloc_frame`], filled with zeroes.
+pub fn alloc_zeroed_frame(purpose: Purpose) -> Option<PhysAddr> {
+    alloc_frame(purpose).map(|frame| zeroed(frame, 0))
+}
+
+fn reclaiming(order: usize, alloc: impl Fn() -> Option<PhysAddr>) -> Option<PhysAddr> {
     for _ in 0..RECLAIM_TRIES {
-        if let Some(frames) = alloc_frames_once(order) {
+        if let Some(frames) = alloc() {
             return Some(frames);
         }
         if !reclaim_for(order) {
             return None;
         }
     }
-    alloc_frames_once(order)
+    alloc()
 }
 
 /// How many reclaims an allocation waits for before it fails.
@@ -297,20 +343,50 @@ pub(super) const RECLAIM_TRIES: usize = 4;
 /// Like `alloc_frames` without reclaiming, for the heap, which holds its
 /// lock while it asks for a frame.
 pub(super) fn alloc_frames_once(order: usize) -> Option<PhysAddr> {
-    if order == 0 {
-        if let Some(pfn) = cache::with_frames(take_cached).flatten() {
-            let frame = PhysAddr::from_pfn(pfn as usize);
-            page_info(frame).refcount.store(1, Ordering::Release);
-            return Some(frame);
-        }
+    match order {
+        0 => alloc_frame_once(Purpose::Kernel),
+        _ => allocate(order, Purpose::Kernel, FreeLists::allocate),
     }
-    let pfn = FRAMES.lock().allocate(order)?;
+}
+
+fn alloc_frame_once(purpose: Purpose) -> Option<PhysAddr> {
+    let cached = cache::with_frames(|frames| take_cached(frames, purpose));
+    let Some(pfn) = cached.flatten() else {
+        return allocate(0, purpose, FreeLists::allocate);
+    };
+    let frame = PhysAddr::from_pfn(pfn as usize);
+    page_info(frame).refcount.store(1, Ordering::Release);
+    Some(frame)
+}
+
+/// Has `take` take `2^order` frames off the free lists, if that leaves those
+/// that are not for `purpose`.
+fn allocate(
+    order: usize,
+    purpose: Purpose,
+    take: fn(&mut FreeLists, usize) -> Option<usize>,
+) -> Option<PhysAddr> {
+    let mut lists = FRAMES.lock();
+    if !lists.serves(purpose, 1 << order) {
+        return None;
+    }
+    let pfn = take(&mut lists, order)?;
+    note_shortage(lists);
     Some(PhysAddr::from_pfn(pfn))
+}
+
+/// Has the thread that took frames see to it that the machine has some left.
+fn note_shortage(lists: IrqSpinLockGuard<'_, FreeLists>) {
+    let short = lists.free_pages < lists.low;
+    drop(lists);
+    if short {
+        memory::owe();
+    }
 }
 
 /// A frame from the cache, which refills from the free lists when empty.
 /// Cached frames are allocated blocks of order 0 that nobody owns.
-fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>) -> Option<u32> {
+fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>, purpose: Purpose) -> Option<u32> {
     if let Some(pfn) = frames.pop() {
         cache::count_cached(-1);
         return Some(pfn);
@@ -319,6 +395,9 @@ fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>) -> Option<u32>
     let mut lists = FRAMES.lock();
     let mut added = 0;
     for _ in 0..wanted {
+        if !lists.serves(purpose, 1) {
+            break;
+        }
         let Some(pfn) = lists.allocate(0) else {
             break;
         };
@@ -330,7 +409,7 @@ fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>) -> Option<u32>
         frames.push(pfn as u32);
         added += 1;
     }
-    drop(lists);
+    note_shortage(lists);
     cache::count_cached(added);
     let pfn = frames.pop()?;
     cache::count_cached(-1);
@@ -340,8 +419,8 @@ fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>) -> Option<u32>
 /// Allocates `2^order` contiguous frames, aligned to their size, that are a
 /// block each: every one has a reference of its own and is freed on its own.
 /// Does not reclaim when there are none, as single frames serve as well.
-pub(crate) fn alloc_row(order: usize) -> Option<PhysAddr> {
-    FRAMES.lock().allocate_row(order).map(PhysAddr::from_pfn)
+pub(crate) fn alloc_row(order: usize, purpose: Purpose) -> Option<PhysAddr> {
+    allocate(order, purpose, FreeLists::allocate_row)
 }
 
 /// Gives a frame from a CPU's cache back to the free lists.
@@ -355,9 +434,7 @@ fn release(pfn: usize, order: usize) {
     let info = page_info(PhysAddr::from_pfn(pfn));
     let note = info.note();
     if note != 0 {
-        if memory::is_charge(note) {
-            memory::uncharge(note);
-        }
+        memory::uncharge(note);
         info.set_note(0);
     }
     if order == 0 {
@@ -443,6 +520,16 @@ pub fn stats() -> MemoryStats {
 }
 
 impl FreeLists {
+    /// Whether `pages` may go to `purpose`.
+    fn serves(&self, purpose: Purpose, pages: usize) -> bool {
+        let kept = match purpose {
+            Purpose::Kernel => 0,
+            Purpose::Contents => self.low / 4,
+            Purpose::Program => self.low / 2,
+        };
+        self.free_pages >= kept + pages
+    }
+
     fn info(&self, pfn: usize) -> Option<&'static PageInfo> {
         let pages: &'static [PageInfo] = self.pages;
         pages.get(pfn.checked_sub(self.base_pfn)?)

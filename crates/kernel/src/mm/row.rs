@@ -6,7 +6,10 @@ use core::ptr::NonNull;
 use abi::Errno;
 use vfs::Page;
 
-use super::{frame, PhysAddr, PAGE_SIZE};
+use super::{
+    frame::{self, Purpose},
+    PhysAddr, PAGE_SIZE,
+};
 
 /// A row is `2^ORDER` pages, 64 KiB.
 const ORDER: usize = 4;
@@ -24,7 +27,7 @@ impl Row {
     /// holds whatever its memory last held.
     pub fn page(&mut self, index: u64, end: u64) -> Result<Page, Errno> {
         if self.rest.is_none() && index.is_multiple_of(PAGES) && end - index >= PAGES {
-            self.rest = frame::alloc_row(ORDER).map(|first| (first, PAGES));
+            self.rest = frame::alloc_row(ORDER, Purpose::Contents).map(|first| (first, PAGES));
         }
         let Some((frame, left)) = self.rest else {
             return Page::uninit();

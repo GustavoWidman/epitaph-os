@@ -222,7 +222,7 @@ fn scattered_buffers() -> TestResult {
     // finds its neighbour.
     let mut held = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE / 2);
     for order in (1..=frame::MAX_ORDER).rev() {
-        while let Some(block) = frame::alloc_row(order) {
+        while let Some(block) = frame::alloc_row(order, frame::Purpose::Kernel) {
             for pair in (0..1 << order).step_by(2) {
                 frame::free_frames(PhysAddr::from_pfn(block.pfn() + pair), 0);
                 held.push(PhysAddr::from_pfn(block.pfn() + pair + 1));

@@ -12,7 +12,10 @@ use vfs::ahead::Nearby;
 use super::Fault;
 use crate::{
     cgroup::memory,
-    mm::{frame, PhysAddr, PAGE_SIZE},
+    mm::{
+        frame::{self, Purpose},
+        PhysAddr, PAGE_SIZE,
+    },
     sync::IrqSpinLock,
 };
 
@@ -124,7 +127,8 @@ impl MemoryObject for SharedAnonymous {
         let frame = match frames.get(&index) {
             Some(&frame) => frame,
             None => {
-                let frame = frame::alloc_zeroed_frames(0).ok_or(Fault::OutOfMemory)?;
+                let frame = frame::alloc_zeroed_frame(Purpose::Program);
+                let frame = frame.ok_or(Fault::OutOfMemory)?;
                 memory::charge(frame, Kind::Shared);
                 frames.insert(index, frame);
                 frame
@@ -195,7 +199,7 @@ pub(super) fn shared_ref(frame: PhysAddr) -> PhysAddr {
 
 /// A new frame with the contents of `frame`, for the calling process alone.
 pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
-    let copy = frame::alloc_frames(0)?;
+    let copy = frame::alloc_frame(Purpose::Program)?;
     unsafe {
         ptr::copy_nonoverlapping(
             frame.to_virt().as_ptr::<u8>(),

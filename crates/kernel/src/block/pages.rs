@@ -242,23 +242,32 @@ impl Pages {
         self.sweep(&mut slots, want, &|_| true, keep)
     }
 
-    /// Whether some page may be charged to `account` or below it.
-    pub fn has_of(&self, account: &Account) -> bool {
-        self.payers.as_ref().is_some_and(|all| all.has(account))
+    /// Whether some page may be charged to `account` or below it; with
+    /// `None`, whether there is one.
+    pub fn has_of(&self, account: Option<&Account>) -> bool {
+        match account {
+            Some(account) => self.payers.as_ref().is_some_and(|all| all.has(account)),
+            None => !self.is_empty(),
+        }
     }
 
     /// Drops up to `want` pages like [`Pages::reclaim`], of those charged
-    /// to `account` or below it. Waits for the lock.
-    pub fn reclaim_of(&self, account: &Account, want: usize, keep: &dyn Fn(u64) -> bool) -> usize {
-        let mine = |page: &Page| memory::is_charged_to(frame_of(page), account);
+    /// to `account` or below it, or of all. Waits for the lock.
+    pub fn reclaim_of(
+        &self,
+        account: Option<&Account>,
+        want: usize,
+        keep: &dyn Fn(u64) -> bool,
+    ) -> usize {
+        let mine = |page: &Page| is_of(page, account);
         self.sweep(&mut self.slots.lock(), want, &mine, keep)
     }
 
-    /// Up to `want` pages charged to `account` or below it that a user
-    /// mapping holds, in order, without those that `keep` claims.
+    /// Up to `want` pages charged to `account` or below it, or of all, that a
+    /// user mapping holds, in order, without those that `keep` claims.
     pub fn mapped_of(
         &self,
-        account: &Account,
+        account: Option<&Account>,
         want: usize,
         keep: &dyn Fn(u64) -> bool,
     ) -> Vec<(u64, Arc<Page>)> {
@@ -270,9 +279,7 @@ impl Pages {
                 Slot::Loading(..) => None,
             });
         ready
-            .filter(|(index, page)| {
-                mapped(page) && memory::is_charged_to(frame_of(page), account) && !keep(*index)
-            })
+            .filter(|(index, page)| mapped(page) && is_of(page, account) && !keep(*index))
             .take(want)
             .map(|(index, page)| (index, page.clone()))
             .collect()
@@ -359,6 +366,12 @@ fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
 
 fn frame_of(page: &Page) -> PhysAddr {
     PhysAddr::new(page_address(page, 0))
+}
+
+/// Whether `page` is charged to `account` or below it, which every page is
+/// to `None`.
+fn is_of(page: &Page, account: Option<&Account>) -> bool {
+    account.is_none_or(|account| memory::is_charged_to(frame_of(page), account))
 }
 
 /// Whether a user mapping holds the frame of `page` besides the cache.

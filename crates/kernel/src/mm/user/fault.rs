@@ -12,7 +12,7 @@ use super::{
 use crate::{
     cgroup::memory,
     mm::{
-        frame,
+        frame::{self, Purpose},
         paging::{self, LeafTable, PageFlags},
         tlb::{self, Scope},
         PhysAddr, VirtAddr, PAGE_SIZE,
@@ -171,7 +171,8 @@ impl AddressSpace {
                     self.counts.bring(come);
                     return Ok(frame);
                 }
-                let frame = frame::alloc_zeroed_frames(0).ok_or(Fault::OutOfMemory)?;
+                let frame = frame::alloc_zeroed_frame(Purpose::Program);
+                let frame = frame.ok_or(Fault::OutOfMemory)?;
                 memory::charge(frame, Kind::Private);
                 (frame, may_write)
             }
@@ -274,7 +275,7 @@ fn map_next_group(
     if !leaves.is_free(start..start + SPAN) {
         return None;
     }
-    let row = frame::alloc_row(GROUP_ORDER)?;
+    let row = frame::alloc_row(GROUP_ORDER, Purpose::Program)?;
     let frames = (0..FAULT_AROUND).map(|at| (at, PhysAddr::from_pfn(row.pfn() + at as usize)));
     if !memory::charge_row(row, FAULT_AROUND as u32, Kind::Private) {
         frames.for_each(|(_, frame)| frame::put_frames(frame));

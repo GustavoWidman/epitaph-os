@@ -76,7 +76,7 @@ use crate::{
         pages::{Lookup, Pages},
         Batch, BlockDevice, Completion, Op, Segment, SECTOR_SIZE,
     },
-    cgroup::memory::Account,
+    cgroup::memory::{self, Account},
     kprintln,
     mm::Row,
     process, sched,
@@ -100,6 +100,9 @@ const MAX_FILE: u64 = PAGE << 32;
 const FILE_CAPS_UNKNOWN: u8 = 0;
 const FILE_CAPS_NONE: u8 = 1;
 const FILE_CAPS_SOME: u8 = 2;
+
+/// The inode of the root directory.
+const ROOT_INO: u32 = 2;
 
 /// File pages changed since the disk had them, across every mount.
 static DIRTY: AtomicUsize = AtomicUsize::new(0);
@@ -676,11 +679,40 @@ impl Shared {
         dropped + self.device.cache.reclaim(want.saturating_sub(dropped))
     }
 
-    /// The files that may have pages charged to `account` or below it.
-    fn nodes_of(&self, account: &Account) -> Vec<Arc<Node>> {
+    /// The files that may have pages charged to `account` or below it, or
+    /// all that have any.
+    fn nodes_of(&self, account: Option<&Account>) -> Vec<Arc<Node>> {
         let nodes = self.nodes.lock();
         let mine = nodes.values().filter(|node| node.pages.has_of(account));
         mine.cloned().collect()
+    }
+
+    /// Forgets up to `want` inodes that nothing holds and that have no page
+    /// in memory, and returns how many. [`Node::get`] reads them again.
+    fn forget_unused(&self, want: usize) -> usize {
+        /// How many it looks at before others may have the lock.
+        const AT_ONCE: usize = 1024;
+        let mut forgotten = 0;
+        let mut next = Some(0);
+        while let Some(first) = next.filter(|_| forgotten < want) {
+            let unused: Vec<Arc<Node>> = {
+                let mut nodes = self.nodes.lock();
+                let mut seen = 0;
+                let looked_at = nodes.range(first..).take(AT_ONCE).inspect(|(ino, _)| {
+                    seen += 1;
+                    next = ino.checked_add(1);
+                });
+                let unused =
+                    looked_at.filter(|(_, node)| node.is_unused() && node.pages.is_empty());
+                let unused: Vec<u32> = unused.map(|(&ino, _)| ino).collect();
+                if seen < AT_ONCE {
+                    next = None;
+                }
+                unused.iter().filter_map(|ino| nodes.remove(ino)).collect()
+            };
+            forgotten += unused.len();
+        }
+        forgotten
     }
 
     /// Stops the flusher, writes everything out, frees every unlinked
@@ -784,9 +816,9 @@ fn mounted() -> Vec<Arc<Shared>> {
 }
 
 /// Drops up to about `want` clean file pages that are charged to `account`
-/// or below it and that no one maps, and returns how many. Waits for spin
-/// locks only.
-pub fn reclaim_of(account: &Account, want: usize) -> usize {
+/// or below it, or any, and that no one maps, and returns how many. Waits for
+/// spin locks only.
+pub fn reclaim_of(account: Option<&Account>, want: usize) -> usize {
     let mut dropped = 0;
     for shared in mounted() {
         for node in shared.nodes.lock().values() {
@@ -799,13 +831,28 @@ pub fn reclaim_of(account: &Account, want: usize) -> usize {
             }
         }
     }
+    if account.is_none() && dropped < want {
+        dropped += reclaim(want - dropped);
+    }
     dropped
 }
 
+/// Forgets about `want` pages' worth of inodes that nothing holds, and
+/// returns how many pages that may free.
+pub fn forget_unused(want: usize) -> usize {
+    let per_page = PAGE as usize / size_of::<Node>();
+    let mut forgotten = 0;
+    for shared in mounted() {
+        let left = want.saturating_mul(per_page).saturating_sub(forgotten);
+        forgotten += shared.forget_unused(left);
+    }
+    forgotten.div_ceil(per_page)
+}
+
 /// Unmaps up to about `want` clean file pages that are charged to `account`
-/// or below it from every address space, and returns how many. Waits for
-/// spin locks only.
-pub fn unmap_of(account: &Account, want: usize) -> usize {
+/// or below it, or any, from every address space, and returns how many. Waits
+/// for spin locks only.
+pub fn unmap_of(account: Option<&Account>, want: usize) -> usize {
     let mut unmapped = 0;
     for shared in mounted() {
         for node in shared.nodes_of(account) {
@@ -818,8 +865,9 @@ pub fn unmap_of(account: &Account, want: usize) -> usize {
     unmapped
 }
 
-/// Writes every file back that has pages charged to `account` or below it.
-pub fn write_back_of(account: &Account) {
+/// Writes every file back that has pages charged to `account` or below it, or
+/// any.
+pub fn write_back_of(account: Option<&Account>) {
     for shared in mounted() {
         if shared.read_only.load(Ordering::Relaxed) {
             continue;
@@ -872,7 +920,7 @@ pub fn mount(
             return Err(Errno::EBUSY);
         }
         shared.mounts.fetch_add(1, Ordering::Relaxed);
-        let root = Node::get(&shared, 2)?;
+        let root = Node::get(&shared, ROOT_INO)?;
         return Ok(Arc::new(Ext4Fs { shared, root }));
     }
     if !read_only && device.read_only() {
@@ -967,7 +1015,7 @@ fn start(
         stop: AtomicBool::new(false),
         mounts: AtomicUsize::new(1),
     });
-    let root = Node::get(&shared, 2)?;
+    let root = Node::get(&shared, ROOT_INO)?;
     if root.raw().file_type() != ext4::FileType::Directory {
         kprintln!("Epitaph ext4: the root is not a directory");
         return Err(Errno::EUCLEAN);
@@ -1027,9 +1075,8 @@ impl FileSystem for Ext4Fs {
         let (unused, used): (Vec<Arc<Node>>, Vec<Arc<Node>>) = {
             let mut nodes = self.shared.nodes.lock();
             let all = core::mem::take(&mut *nodes);
-            let (unused, used): (Vec<_>, Vec<_>) = all.into_values().partition(|node| {
-                Arc::strong_count(node) == 1 && node.ino != 2 && node.raw.lock().links != 0
-            });
+            let (unused, used): (Vec<_>, Vec<_>) =
+                all.into_values().partition(|node| node.is_unused());
             nodes.extend(used.iter().map(|node| (node.ino, node.clone())));
             (unused, used)
         };
@@ -1342,6 +1389,12 @@ impl Node {
         node
     }
 
+    /// Whether nothing but the filesystem's list, which is locked, holds the
+    /// node, and nothing needs it there.
+    fn is_unused(self: &Arc<Node>) -> bool {
+        Arc::strong_count(self) == 1 && self.ino != ROOT_INO && self.raw.lock().links != 0
+    }
+
     fn raw(&self) -> ext4::Inode {
         self.raw.lock().clone()
     }
@@ -1550,14 +1603,18 @@ impl Node {
 
     /// Unmaps up to `want` clean pages that are charged to `account` or
     /// below it wherever they are mapped, and returns how many.
-    fn unmap_of(&self, account: &Account, want: usize) -> usize {
+    fn unmap_of(&self, account: Option<&Account>, want: usize) -> usize {
         let Some(me) = self.me.upgrade() else {
             return 0;
         };
+        let unsaved = |index| self.unsaved.lock().contains(index);
+        if self.pages.mapped_of(account, 1, &unsaved).is_empty() {
+            return 0;
+        }
         let inode: Arc<dyn Inode> = me;
         let mut locked = PageSet::new();
         process::for_each_mm(|mm| mm.with(|space| space.locked_of(&inode, &mut locked)));
-        let keep = |index| locked.contains(index) || self.unsaved.lock().contains(index);
+        let keep = |index| locked.contains(index) || unsaved(index);
         // Holding them, no other page comes to be at their addresses.
         let pages = self.pages.mapped_of(account, want, &keep);
         if pages.is_empty() {
@@ -1706,7 +1763,7 @@ impl Node {
                     result => return result,
                 },
                 Lookup::Absent if index >= self.file_pages() => return Err(Errno::ENXIO),
-                Lookup::Absent => self.load(index..end)?,
+                Lookup::Absent => memory::patiently(|| self.load(index..end))?,
             }
         }
     }
@@ -2188,7 +2245,8 @@ impl Inode for Node {
                 if want == PAGE_SIZE && matches!(self.pages.get(index), Lookup::Absent) {
                     // A page the write covers whole is filled before it
                     // enters the cache, with no zeroes first.
-                    let fresh = Arc::new(row.page(index, last + 1)?);
+                    let fresh = memory::patiently(|| row.page(index, last + 1))?;
+                    let fresh = Arc::new(fresh);
                     // SAFETY: no one else sees the new page yet.
                     let bytes =
                         unsafe { core::slice::from_raw_parts_mut(fresh.as_ptr(), PAGE_SIZE) };
@@ -2215,7 +2273,7 @@ impl Inode for Node {
                     continue;
                 }
                 let page = if want == PAGE_SIZE || start >= old_size {
-                    self.pages.get_or_zero(index)?
+                    memory::patiently(|| self.pages.get_or_zero(index))?
                 } else {
                     self.page(index, index..last + 1)?
                 };
