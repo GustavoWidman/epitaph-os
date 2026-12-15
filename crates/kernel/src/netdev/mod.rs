@@ -328,11 +328,7 @@ pub fn init() {
         LOOPBACK_MTU,
     ));
     INTERFACES.lock().push(lo.clone());
-    config::init(Link {
-        interface: lo,
-        flags: 0,
-        mtu: LOOPBACK_MTU,
-    });
+    config::init(Link::new(lo, LOOPBACK_MTU));
     let _ = config::change(|draft| draft.set_flags(LOOPBACK, flags::UP));
 }
 
@@ -365,11 +361,7 @@ pub fn add_ethernet(
         interfaces.push(interface.clone());
         interface
     };
-    let link = Link {
-        interface: interface.clone(),
-        flags: 0,
-        mtu: mtu.clamp(MIN_MTU, max_mtu),
-    };
+    let link = Link::new(interface.clone(), mtu.clamp(MIN_MTU, max_mtu));
     let _ = config::change(|draft| {
         draft.add_link(link);
         Ok(())
