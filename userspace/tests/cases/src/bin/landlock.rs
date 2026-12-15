@@ -1,11 +1,10 @@
 //! Landlock: what a program may still do once it took limits on itself, with
 //! files, TCP ports and the processes outside.
 
-use std::ffi::c_int;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
@@ -13,161 +12,17 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use cases::identity::{expect, must, PR_SET_NO_NEW_PRIVS};
+use cases::landlock::{
+    add_beneath, add_port, create, errno, exchange, limited, link, list, open_path, path, read,
+    rename, restrict, sys_close, tree, write, Rules, ABSTRACT_SOCKET, BIND_TCP, CONNECT_TCP, EVERY,
+    EXECUTE, HERE, IOCTL_DEV, MAKE_CHAR, MAKE_DIR, MAKE_FIFO, MAKE_REG, MAKE_SOCK, MAKE_SYM,
+    NET_PORT, READ_DIR, READ_FILE, REFER, REMOVE_DIR, REMOVE_FILE, SIGNAL, TRUNCATE, WRITE_FILE,
+};
 use cases::raw::{
     at, call, text, Sys, CWD, E2BIG, EACCES, EBADF, EBADFD, EFAULT, EINVAL, ENOMSG, ENOTTY, EPERM,
     EXDEV,
 };
 use cases::{fail, sys};
-
-const EXECUTE: u64 = 1 << 0;
-const WRITE_FILE: u64 = 1 << 1;
-const READ_FILE: u64 = 1 << 2;
-const READ_DIR: u64 = 1 << 3;
-const REMOVE_DIR: u64 = 1 << 4;
-const REMOVE_FILE: u64 = 1 << 5;
-const MAKE_CHAR: u64 = 1 << 6;
-const MAKE_DIR: u64 = 1 << 7;
-const MAKE_REG: u64 = 1 << 8;
-const MAKE_SOCK: u64 = 1 << 9;
-const MAKE_FIFO: u64 = 1 << 10;
-const MAKE_SYM: u64 = 1 << 12;
-const REFER: u64 = 1 << 13;
-const TRUNCATE: u64 = 1 << 14;
-const IOCTL_DEV: u64 = 1 << 15;
-const EVERY: u64 = (1 << 16) - 1;
-
-const BIND_TCP: u64 = 1 << 0;
-const CONNECT_TCP: u64 = 1 << 1;
-const ABSTRACT_SOCKET: u64 = 1 << 0;
-const SIGNAL: u64 = 1 << 1;
-
-const PATH_BENEATH: u64 = 1;
-const NET_PORT: u64 = 2;
-
-const O_PATH: u64 = 0o10000000;
-const RENAME_EXCHANGE: u64 = 2;
-const HERE: &str = "/tmp/landlock";
-
-fn errno<T>(result: io::Result<T>) -> Result<T, i32> {
-    result.map_err(|err| err.raw_os_error().unwrap_or(0))
-}
-
-fn path(name: &str) -> String {
-    format!("{HERE}/{name}")
-}
-
-/// Runs `test` in a process of its own, whose limits end with it.
-fn limited(what: &str, test: impl FnOnce()) {
-    let child = sys::spawn(|| {
-        test();
-        0
-    });
-    expect(sys::wait(child), 0, what);
-}
-
-fn create(attr: [u64; 3], size: u64, flags: u64) -> Result<OwnedFd, i32> {
-    let args = [attr.as_ptr() as u64, size, flags];
-    let fd = call(Sys::landlock_create_ruleset, args)?;
-    // SAFETY: the call returned a new descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-}
-
-fn add_beneath(ruleset: i32, fd: i32, rights: u64) -> Result<u64, i32> {
-    let attr = [rights as u32, (rights >> 32) as u32, fd as u32];
-    let args = [ruleset as u64, PATH_BENEATH, attr.as_ptr() as u64, 0];
-    call(Sys::landlock_add_rule, args)
-}
-
-fn add_port(ruleset: i32, port: u64, rights: u64) -> Result<u64, i32> {
-    let attr = [rights, port];
-    let args = [ruleset as u64, NET_PORT, attr.as_ptr() as u64, 0];
-    call(Sys::landlock_add_rule, args)
-}
-
-/// Opens `name` only to name it. The C library takes `O_PATH` for an access
-/// mode, which the standard library chooses itself.
-fn open_path(name: &str) -> OwnedFd {
-    let fd = must(call(Sys::openat, [CWD, at(&text(name)), O_PATH]), name);
-    // SAFETY: the call returned a new descriptor.
-    unsafe { OwnedFd::from_raw_fd(fd as i32) }
-}
-
-struct Rules(OwnedFd);
-
-impl Rules {
-    fn new(fs: u64, net: u64, scoped: u64) -> Rules {
-        Rules(must(create([fs, net, scoped], 24, 0), "a ruleset"))
-    }
-
-    fn files(fs: u64) -> Rules {
-        Rules::new(fs, 0, 0)
-    }
-
-    fn beneath(self, name: &str, rights: u64) -> Rules {
-        let file = open_path(&path(name));
-        let added = add_beneath(self.0.as_raw_fd(), file.as_raw_fd(), rights);
-        expect(added, Ok(0), name);
-        self
-    }
-
-    fn port(self, port: u16, rights: u64) -> Rules {
-        let added = add_port(self.0.as_raw_fd(), port.into(), rights);
-        expect(added, Ok(0), "a rule on a port");
-        self
-    }
-
-    fn enforce(&self) {
-        expect(
-            call(Sys::prctl, [PR_SET_NO_NEW_PRIVS, 1]),
-            Ok(0),
-            "no new privileges",
-        );
-        expect(restrict(self.0.as_raw_fd(), 0), Ok(0), "the limits");
-    }
-}
-
-fn restrict(ruleset: i32, flags: u64) -> Result<u64, i32> {
-    call(Sys::landlock_restrict_self, [ruleset as u64, flags])
-}
-
-fn write(name: &str) -> Result<(), i32> {
-    let file = errno(OpenOptions::new().write(true).open(path(name)))?;
-    errno((&file).write_all(b"more")).map(|_| ())
-}
-
-fn read(name: &str) -> Result<usize, i32> {
-    errno(fs::read(path(name))).map(|bytes| bytes.len())
-}
-
-fn list(name: &str) -> Result<(), i32> {
-    errno(fs::read_dir(path(name))).map(|_| ())
-}
-
-fn rename(from: &str, to: &str) -> Result<(), i32> {
-    errno(fs::rename(path(from), path(to)))
-}
-
-fn exchange(a: &str, b: &str) -> Result<u64, i32> {
-    let (a, b) = (text(&path(a)), text(&path(b)));
-    call(Sys::renameat2, [CWD, at(&a), CWD, at(&b), RENAME_EXCHANGE])
-}
-
-fn link(from: &str, to: &str) -> Result<(), i32> {
-    errno(fs::hard_link(path(from), path(to)))
-}
-
-/// The files of a test, gone and made again.
-fn tree(files: &[&str]) {
-    let _ = fs::remove_dir_all(HERE);
-    for file in files {
-        let file = path(file);
-        let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
-        must(errno(fs::create_dir_all(dir)), dir);
-        if file != format!("{dir}/") {
-            must(errno(fs::write(&file, "some text")), &file);
-        }
-    }
-}
 
 fn interface() {
     let ask = |attr: u64, size, flags| call(Sys::landlock_create_ruleset, [attr, size, flags]);
@@ -279,11 +134,6 @@ fn interface() {
         }
         expect(restrict(ruleset, 0), Err(E2BIG), "the 17th");
     });
-}
-
-fn sys_close(fd: u64) {
-    // SAFETY: the caller made the descriptor and has no other use for it.
-    unsafe { sys::close(fd as c_int) };
 }
 
 fn files() {
