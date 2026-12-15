@@ -14,6 +14,7 @@ use crate::{
     fs::vfs,
     locks,
     process::{self, current},
+    sigio::{self, Owner},
     uaccess,
 };
 
@@ -460,6 +461,11 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
                     return Err(Errno::EPERM);
                 }
             }
+            match sigio::set_async(&file, flags.contains(OpenFlags::FASYNC)) {
+                // The flag shows, and nothing signals.
+                Ok(()) | Err(Errno::ENOTTY) => {}
+                Err(err) => return Err(err),
+            }
             file.set_status_flags(flags);
             Ok(0)
         }
@@ -475,12 +481,64 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
             }
             Ok(0)
         }
+        FcntlCmd::F_SETOWN => {
+            let file = files.get(fd)?;
+            let pid = arg as i32;
+            let owner = match pid {
+                0 => Owner::Nobody,
+                1.. => owner_process(pid)?,
+                _ => owner_group(pid.checked_neg().ok_or(Errno::EINVAL)?)?,
+            };
+            sigio::set_owner(&file, owner);
+            Ok(0)
+        }
+        FcntlCmd::F_GETOWN => Ok(match sigio::owner(&*files.get(fd)?) {
+            Owner::Nobody => 0,
+            Owner::Process(pid, _) => pid as u64,
+            Owner::Group(pgid) => i64::from(-pgid) as u64,
+        }),
+        FcntlCmd::F_SETOWN_EX => {
+            let file = files.get(fd)?;
+            let [kind, pid]: [i32; 2] = uaccess::read(arg)?;
+            let owner = match kind {
+                F_OWNER_PID | F_OWNER_PGRP if pid == 0 => Owner::Nobody,
+                F_OWNER_PID => owner_process(pid)?,
+                F_OWNER_PGRP => owner_group(pid)?,
+                _ => return Err(Errno::EINVAL),
+            };
+            sigio::set_owner(&file, owner);
+            Ok(0)
+        }
+        FcntlCmd::F_GETOWN_EX => {
+            let owner = match sigio::owner(&*files.get(fd)?) {
+                Owner::Nobody => [F_OWNER_PID, 0],
+                Owner::Process(pid, _) => [F_OWNER_PID, pid],
+                Owner::Group(pgid) => [F_OWNER_PGRP, pgid],
+            };
+            uaccess::write(arg, &owner)?;
+            Ok(0)
+        }
         _ => Err(Errno::EINVAL),
     }
 }
 
 pub fn flock(fd: i32, operation: u32) -> Result {
     locks::flock(&*file(fd)?, operation)
+}
+
+/// The kinds of owner `F_SETOWN_EX` takes, but for a single thread.
+const F_OWNER_PID: i32 = 1;
+const F_OWNER_PGRP: i32 = 2;
+
+fn owner_process(pid: i32) -> Result<Owner> {
+    let process = process::find(pid).ok_or(Errno::ESRCH)?;
+    Ok(Owner::Process(pid, Arc::downgrade(&process)))
+}
+
+fn owner_group(pgid: i32) -> Result<Owner> {
+    let mut found = false;
+    process::for_each(|process| found |= process.group().pgid == pgid);
+    found.then_some(Owner::Group(pgid)).ok_or(Errno::ESRCH)
 }
 
 /// Every seal `F_ADD_SEALS` knows.
@@ -572,6 +630,10 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             };
             file.set_status_flags(flags);
             Ok(0)
+        }
+        Ioctl::FIOASYNC => {
+            let on: i32 = uaccess::read(arg)?;
+            sigio::set_async(&file, on != 0).map(|()| 0)
         }
         _ => file.ioctl(cmd, arg),
     }
