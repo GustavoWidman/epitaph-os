@@ -1,11 +1,14 @@
 mod common;
 
-use abi::{aarch64, ipc::*, x86_64, Personality};
+use abi::{aarch64, ipc::*, x86_64, MqAttr, Personality};
 use common::CheckFile;
 
 /// A file with the headers of all three.
 fn check_file(personality: Personality) -> CheckFile {
-    let mut file = CheckFile::new(personality, &["linux/sem.h", "linux/msg.h"]);
+    let mut file = CheckFile::new(
+        personality,
+        &["linux/sem.h", "linux/msg.h", "linux/mqueue.h"],
+    );
     file.header_without("linux/shm.h", "unistd.h");
     file
 }
@@ -167,6 +170,16 @@ fn the_structures_match_the_headers() {
                 semusz,
                 semvmx,
                 semaem
+            }
+        );
+        layout!(
+            file,
+            "struct mq_attr",
+            MqAttr {
+                mq_flags,
+                mq_maxmsg,
+                mq_msgsize,
+                mq_curmsgs
             }
         );
         match personality {

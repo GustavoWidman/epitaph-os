@@ -33,7 +33,7 @@ pub use self::pod::Pod;
 pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{
     CloneArgs, Cmsghdr, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
-    KernelSigaction, Mmsghdr, Msghdr, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo,
-    SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Termios2,
-    Timespec, Timeval, Ucred, Utsname, Winsize,
+    KernelSigaction, Mmsghdr, MqAttr, Msghdr, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent,
+    Siginfo, SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios,
+    Termios2, Timespec, Timeval, Ucred, Utsname, Winsize,
 };
