@@ -42,7 +42,7 @@ An init and service manager reads the systemd unit files that NixOS modules alre
 
 Done when a NixOS configuration with `sshd`, Tailscale, and the reverse proxy boots on Epitaph in QEMU and the proxy answers a request, with time from firmware handoff to the proxy listening reported by the test.
 
-Status: what `sshd` needs from the kernel exists. Started by hand, the nixpkgs build logs an ordinary user in over the loopback device with its privilege separation and sandbox on (`nix::ssh`), which takes users, capabilities, `seccomp` filters and pseudo-terminals (`user::ids`, `user::capabilities`, `user::permissions`, `user::seccomp`, `user::pty`, `user::job_control`). There is no service manager yet.
+Status: what `sshd` needs from the kernel exists. Started by hand, the nixpkgs build logs an ordinary user in over the loopback device with its privilege separation and sandbox on (`nix::ssh`), which takes users, capabilities, `seccomp` filters and pseudo-terminals (`user::ids`, `user::capabilities`, `user::permissions`, `user::seccomp`, `user::pty`, `user::job_control`). So does what a service manager supervises with: pidfds, cgroup v2 with the `pids` controller, the freezer and `cgroup.kill`, and inotify (`user::pidfd`, `user::cgroup*`, `user::inotify`, `disk::watches`). CPU time accounting, the `cpu` and `memory` controllers and the service manager itself do not exist yet.
 
 ### 5. Nix on Epitaph
 
