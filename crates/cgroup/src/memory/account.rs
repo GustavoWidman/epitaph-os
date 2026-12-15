@@ -176,10 +176,10 @@ impl<T> Account<T> {
         self.pages.fetch_and(!LIVE, Ordering::AcqRel) == LIVE
     }
 
-    /// Counts a page of `kind` that `cpu` took from the charged ones.
-    pub fn add(&self, cpu: usize, kind: Kind) {
+    /// Counts `pages` of `kind` that `cpu` took from the charged ones.
+    pub fn add(&self, cpu: usize, kind: Kind, pages: u64) {
         for account in self.upward() {
-            account.cpus[cpu].pages[kind as usize].fetch_add(1, Ordering::Relaxed);
+            account.cpus[cpu].pages[kind as usize].fetch_add(pages, Ordering::Relaxed);
         }
     }
 
