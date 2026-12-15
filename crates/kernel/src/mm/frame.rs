@@ -339,7 +339,7 @@ fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>) -> Option<u32>
 
 /// Allocates `2^order` contiguous frames, aligned to their size, that are a
 /// block each: every one has a reference of its own and is freed on its own.
-/// Fails rather than reclaim, as single frames do as well.
+/// Does not reclaim when there are none, as single frames serve as well.
 pub(super) fn alloc_row(order: usize) -> Option<PhysAddr> {
     FRAMES.lock().allocate_row(order).map(PhysAddr::from_pfn)
 }
