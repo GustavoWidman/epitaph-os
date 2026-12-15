@@ -2,6 +2,7 @@
 //! the limits of the one that asks, whatever the others are doing, or fails
 //! and gives them to none.
 
+use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -9,9 +10,10 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use cases::identity::{expect, must, PR_SET_NO_NEW_PRIVS};
-use cases::landlock::{limited, read, restrict, tree, Rules, EVERY, READ_FILE};
-use cases::raw::{call, Sys, E2BIG, EACCES, EBADF, EPERM};
+use cases::landlock::{limited, path, read, restrict, tree, Rules, EVERY, READ_FILE};
+use cases::raw::{at, call, text, Sys, CWD, E2BIG, EACCES, EBADF, EPERM};
 use cases::sys;
+use cases::uring::{register, Op, Ring, Sqe};
 
 const PR_GET_NO_NEW_PRIVS: u64 = 39;
 const SUBDOMAINS_OFF: u64 = 1 << 2;
@@ -180,6 +182,49 @@ fn busy() {
     expect(reads("b"), Err(EACCES), "the second");
 }
 
+/// A thread whose ring does requests as somebody else when the limits come
+/// has them afterwards. Who the ring stands in for keeps what it had.
+fn standing_in() {
+    let (begun, begins) = channel();
+    let over = Arc::new(AtomicBool::new(false));
+    let busy = {
+        let over = over.clone();
+        thread::spawn(move || {
+            let ring = Ring::new(4);
+            let other = must(ring.register(register::PERSONALITY, 0, 0), "a personality");
+            let as_other = |request: Sqe| Sqe {
+                personality: other as u16,
+                ..request
+            };
+            let zeroes = must(File::open("/dev/zero"), "open zeroes");
+            let mut buffer = vec![0; 1 << 20];
+            let read = Sqe::new(Op::READ, 1).on(&zeroes).into(&mut buffer);
+            // What the limits come with may cut it short.
+            let reads_on = || expect(ring.run(as_other(read)) > 0, true, "a long read");
+            reads_on();
+            must(begun.send(()), "say so");
+            while !over.load(SeqCst) {
+                reads_on();
+            }
+            let path = text(&path("b"));
+            let open = Sqe::new(Op::OPENAT, 2).fd(CWD as i32).at(at(&path), 0);
+            let own = ring.run(open);
+            let others = ring.run(as_other(open));
+            (reads("b"), own, others > 2)
+        })
+    };
+    must(begins.recv(), "a thread that reads");
+    promise();
+    expect(everywhere(&only("a")), Ok(0), "limits for every thread");
+    over.store(true, SeqCst);
+    let got = busy.join().expect("the thread");
+    expect(
+        got,
+        (Err(EACCES), -EACCES, true),
+        "its calls, requests, and those as another",
+    );
+}
+
 fn main() {
     tree(&["a", "b"]);
     limited("threads with and without limits", replaced);
@@ -187,5 +232,6 @@ fn main() {
     limited("a call that fails", failed);
     for _ in 0..ROUNDS {
         limited("busy threads", busy);
+        limited("a thread that acts as another", standing_in);
     }
 }
