@@ -50,6 +50,8 @@ Status: what `sshd` needs from the kernel exists. Started by hand, the nixpkgs b
 
 Done when Epitaph builds GNU hello from source with its own `nix build`.
 
+Status: the nixpkgs nix runs on an ext4 root. It evaluates, builds derivations side by side, fills a store from a binary cache over HTTP, builds for ordinary users through `nix-daemon` and collects garbage (`store::*`), on both architectures. It runs without its sandbox, and nothing yet builds with a compiler.
+
 ### 6. Fleet
 
 `oracle-1` runs Epitaph with its full configuration, PostgreSQL and the JVM service included, and stays up under the monitoring it already has.

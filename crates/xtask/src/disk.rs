@@ -20,6 +20,7 @@ use std::io::{BufWriter, Write as _};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::slice;
 use std::thread;
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use regex::Regex;
 
 use crate::image::{write_gpt, Partition};
 use crate::initramfs::test_root;
-use crate::nix_store::Store;
+use crate::nix_store::{closure, registration, Store};
 use crate::platform::Target;
 use crate::tree::{read, write_archive, Node, Tree};
 use crate::utils::{build_dir, path_as_str, run_command};
@@ -119,25 +120,20 @@ pub(crate) fn disk_image_path(target: Target) -> PathBuf {
 /// `/libexec/<name>`, and `store` is under `/nix/store`.
 pub(crate) fn build_disk(
     target: Target,
+    deadline: Duration,
     runner: &Path,
     tests: &[(String, PathBuf)],
     programs: &[(String, PathBuf)],
     store: &Store,
 ) -> Result<PathBuf, String> {
     let image = disk_image_path(target);
-    let mut tree = test_root(target, "disk", runner, tests, store)?;
+    let mut tree = test_root(target, "disk", deadline, runner, tests, store)?;
     add_fixtures(&mut tree);
     tree.insert(
         format!("fixtures/{CLOSURE_ARCHIVE}"),
         Node::file(0o644, closure_archive(store)?),
     );
-    tree.insert("libexec".into(), Node::directory(0o755));
-    for (name, file) in programs {
-        if let Some((dir, _)) = name.rsplit_once('/') {
-            tree.insert(format!("libexec/{dir}"), Node::directory(0o755));
-        }
-        tree.insert(format!("libexec/{name}"), Node::file(0o755, read(file)?));
-    }
+    add_programs(&mut tree, programs)?;
     let size = Size::of(&tree, ROOM);
     tree.insert("etc/fixtures".into(), Node::directory(0o755));
     let disk = format!("{} {}\n", size.disk_bytes(), size.fs_bytes);
@@ -168,6 +164,48 @@ pub(crate) fn build_disk(
     let _ = fs::remove_file(&staged);
     e2fsck(&fs, "-fn", &[0])?;
     Ok(image)
+}
+
+pub(crate) fn store_image_path(target: Target) -> PathBuf {
+    build_dir(target).join("store.img")
+}
+
+/// Free space on the disk of the store boot, for what its tests build.
+const STORE_ROOM: u64 = 512 * MIB;
+
+/// Builds the disk of the store boot of `target`, whose `runner`, `tests`,
+/// `programs` and `store` are laid out as [`build_disk`] does. What nix is to
+/// know of the store paths is in `/nix/registration`.
+pub(crate) fn build_store_disk(
+    target: Target,
+    deadline: Duration,
+    runner: &Path,
+    tests: &[(String, PathBuf)],
+    programs: &[(String, PathBuf)],
+    store: &Store,
+) -> Result<PathBuf, String> {
+    let image = store_image_path(target);
+    let mut tree = test_root(target, "store", deadline, runner, tests, store)?;
+    add_programs(&mut tree, programs)?;
+    tree.insert(
+        "nix/registration".into(),
+        Node::file(0o444, registration(&store.closure)?),
+    );
+    let fs = write_disk(&image, &tree, &Size::of(&tree, STORE_ROOM))?;
+    e2fsck(&fs, "-fn", &[0])?;
+    Ok(image)
+}
+
+/// Puts each `(name, file)` of `programs` at `/libexec/<name>`.
+fn add_programs(tree: &mut Tree, programs: &[(String, PathBuf)]) -> Result<(), String> {
+    tree.insert("libexec".into(), Node::directory(0o755));
+    for (name, file) in programs {
+        if let Some((dir, _)) = name.rsplit_once('/') {
+            tree.insert(format!("libexec/{dir}"), Node::directory(0o755));
+        }
+        tree.insert(format!("libexec/{name}"), Node::file(0o755, read(file)?));
+    }
+    Ok(())
 }
 
 /// How large a filesystem is to be.
@@ -614,21 +652,9 @@ fn closure_archive(store: &Store) -> Result<Vec<u8>, String> {
         .iter()
         .find(|path| path.to_string_lossy().contains(CLOSURE_PROGRAM))
         .ok_or_else(|| format!("no nix program is named *{CLOSURE_PROGRAM}*"))?;
-    let output = Command::new("nix")
-        .args(["path-info", "--recursive"])
-        .arg(program)
-        .output()
-        .map_err(|err| format!("failed to start nix path-info: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "nix path-info failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let members: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|path| path.trim_start_matches('/').to_string())
+    let members: Vec<String> = closure(slice::from_ref(program))?
+        .iter()
+        .map(|path| path.to_string_lossy().trim_start_matches('/').to_string())
         .collect();
     let output = Command::new("tar")
         .args(["--create", "--file=-", "--sort=name"])

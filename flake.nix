@@ -49,10 +49,14 @@
         # shell does not download them, `cargo xtask` substitutes them when
         # it builds that image.
         nixPrograms = system:
-          let p = nixpkgs.legacyPackages.${system};
-          in builtins.concatStringsSep " "
+          storePaths (p: [ p.bash p.coreutils p.python3 p.openssh ]) system;
+        # What the store image's disk holds, likewise: nix, and what its
+        # tests build with.
+        storePrograms = storePaths (p: [ p.nix p.bash p.coreutils ]);
+        storePaths = select: system:
+          builtins.concatStringsSep " "
             (map (pkg: builtins.unsafeDiscardStringContext (toString pkg))
-              [ p.bash p.coreutils p.python3 p.openssh ]);
+              (select nixpkgs.legacyPackages.${system}));
         linuxKernel = {
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.linuxPackages_latest.kernel;
           aarch64 = nixpkgs.legacyPackages.aarch64-linux.linuxPackages_latest.kernel;
@@ -82,6 +86,8 @@
           export EPITAPH_BUSYBOX_AARCH64="${busybox.aarch64}"
           export EPITAPH_NIX_X86_64="${nixPrograms "x86_64-linux"}"
           export EPITAPH_NIX_AARCH64="${nixPrograms "aarch64-linux"}"
+          export EPITAPH_STORE_X86_64="${storePrograms "x86_64-linux"}"
+          export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
           export EPITAPH_LINUX_X86_64="${linuxKernel.x86_64}/bzImage"
           export EPITAPH_LINUX_AARCH64="${linuxKernel.aarch64}/Image"
           export EPITAPH_LINUX_MODULES_X86_64="${linuxModules linuxKernel.x86_64}"

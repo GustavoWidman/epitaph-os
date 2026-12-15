@@ -90,7 +90,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     let mut all = catalog::boots(&targets, &kernels, &scripts, &suites);
     all.retain(|boot| options.cpus.is_none_or(|cpus| boot.cpus == cpus));
     if let Some(disk) = options.disk {
-        all.retain(|boot| boot.disk == DiskDevice::VirtioBlk && boot.has_data_disk());
+        all.retain(|boot| boot.disk == DiskDevice::VirtioBlk && boot.uses_disk());
         all.iter_mut().for_each(|boot| boot.disk = disk);
     }
     let boots = select(all, &options.filters);

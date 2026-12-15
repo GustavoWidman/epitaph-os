@@ -75,6 +75,14 @@ impl Target {
         }
     }
 
+    /// The variable that lists what the store image's disk holds.
+    pub(crate) fn store_programs_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_STORE_X86_64",
+            Self::Aarch64 => "EPITAPH_STORE_AARCH64",
+        }
+    }
+
     pub(crate) fn boot_binary_name(self) -> &'static str {
         match self {
             Self::X86_64 => "BOOTX64.EFI",

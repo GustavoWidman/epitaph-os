@@ -7,7 +7,7 @@ use std::process::Command;
 use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
 use crate::commands::build::{build_kernel, build_loader};
 use crate::commands::image::assemble;
-use crate::disk::{build_disk, build_spare};
+use crate::disk::{build_disk, build_spare, build_store_disk};
 use crate::initramfs::{
     build_disk_initramfs, build_initramfs, build_test_initramfs, test_initramfs_path,
 };
@@ -55,7 +55,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
         BootKind::Image(
-            Image::Disk | Image::Scsi | Image::Nvme | Image::Pressure | Image::Bench,
+            Image::Disk | Image::Scsi | Image::Nvme | Image::Pressure | Image::Bench | Image::Store,
         )
         | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
@@ -109,23 +109,39 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     && kernel.is_none_or(|kernel| boot.kernels().contains(&kernel))
             })
         };
-        let (user, nix, disk) = (
+        let is_store = |boot: &Boot| matches!(boot.kind, BootKind::Image(Image::Store));
+        let (user, nix, disk, store) = (
             needs(Initramfs::User, None),
             needs(Initramfs::Nix, None),
-            needs(Initramfs::Disk, None),
+            boots.iter().any(|boot| boot.uses_disk() && !is_store(boot)),
+            boots.iter().any(|boot| is_store(boot)),
         );
-        if user || nix || disk {
+        if user || nix || disk || store {
             let binaries = build_userspace(target)?;
             let runner = binaries.join("runner");
             if user {
                 let tests = files(&suites.user, &binaries);
-                build_test_initramfs(target, "user", &runner, &tests, None)?;
+                build_test_initramfs(
+                    target,
+                    "user",
+                    Image::User.test_deadline(),
+                    &runner,
+                    &tests,
+                    None,
+                )?;
             }
             if nix || disk {
-                let store = nix_store::fetch(target)?;
+                let store = nix_store::fetch(target.nix_programs_env())?;
                 if nix {
                     let tests = files(&suites.nix, &binaries);
-                    build_test_initramfs(target, "nix", &runner, &tests, Some(&store))?;
+                    build_test_initramfs(
+                        target,
+                        "nix",
+                        Image::Nix.test_deadline(),
+                        &runner,
+                        &tests,
+                        Some(&store),
+                    )?;
                 }
                 if disk {
                     let mut programs: Vec<(String, PathBuf)> =
@@ -141,6 +157,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     }));
                     build_disk(
                         target,
+                        Image::Disk.test_deadline(),
                         &runner,
                         &files(&suites.disk, &binaries),
                         &programs,
@@ -148,6 +165,19 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     )?;
                     build_spare(target)?;
                 }
+            }
+            if store {
+                let lib = userspace_dir().join("store/lib");
+                let programs =
+                    ["setup.sh", "run.nix"].map(|name| (format!("store/{name}"), lib.join(name)));
+                build_store_disk(
+                    target,
+                    Image::Store.test_deadline(),
+                    &runner,
+                    &files(&suites.store, &binaries),
+                    &programs,
+                    &nix_store::fetch(target.store_programs_env())?,
+                )?;
             }
         }
         if needs(Initramfs::Disk, Some(Kernel::Linux)) {
