@@ -116,6 +116,14 @@ On `aarch64` the GICv3 delivers INTID 27 for the virtual timer, SGI 0 for the re
 
 A device that signals interrupts by message, a PCI function with MSI-X, asks `irq::allocate_msi` for one message per target CPU. On `x86_64` each message is a local APIC vector, written to `0xfee00000` with the target's APIC ID in bits 12 to 19. On `aarch64` each is an LPI from 8192 up, translated by the GIC ITS that the MADT names: the kernel gives every redistributor a property and a pending table, maps the function's requester ID as the ITS DeviceID with room for 64 events, maps each event to the LPI and the target CPU's collection, and the device writes the event number to `GITS_TRANSLATER`. Either way the interrupt runs its handler on the CPU it targets, from one table of 256 handlers set once before the device learns the message.
 
+## Looking into a hung machine
+
+A break on the serial line followed within 5 seconds by `t` has the kernel list what every task is doing, from the serial port's interrupt handler, so it answers while no task gets to run. Any other key after a break prints the keys there are; what is typed without a break goes to the terminal. The list is one line for each CPU, with its running task and the length of its queue, and one for each task: its process and name, whether it runs, is queued or is blocked, on which CPU, and for a task that is off its CPU the return addresses on its stack. It ends with `Epitaph tasks end`. The report tries each lock it needs for 100 ms and says which ones stayed held instead of waiting for them.
+
+The kernel is built without frame pointers or unwind tables, so a stack is read by the `backtrace` crate: it goes through every word from the saved stack pointer up and keeps those that point into the kernel's code right after a call instruction. That finds every real return address, and some that an earlier, deeper call left behind. A name in such a list that does not fit between its neighbours is one of those.
+
+The kernel prints addresses only. xtask names them from the ELF, as [testing.md](testing.md) describes. The serial interrupt goes to the boot CPU alone, so a boot CPU stuck with interrupts masked lists nothing, and what xtask reads of the CPUs from outside is all there is.
+
 ## Processes
 
 A task is one thread. A thread group is one process with one PID. A scheduler task that runs user code owns a `Thread`, which holds its TID, its `Process`, its signal mask, alternate stack and pending signals, `clear_child_tid`, the robust list head, the restart record of an interrupted syscall, and its `UserContext`. The `Process` holds what every thread in the group shares: the PID, the parent and children, the process group and session, the credentials, the personality, the resource limits, the signal handler table (shared further with `CLONE_SIGHAND`), the process-wide pending signals, its threads, and its life state.

@@ -7,6 +7,7 @@ mod build;
 mod catalog;
 mod crash;
 mod expect;
+mod hang;
 mod protocol;
 mod report;
 
