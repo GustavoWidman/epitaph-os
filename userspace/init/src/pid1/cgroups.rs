@@ -1,12 +1,17 @@
 //! The processes of each unit, by control group: a process can leave its
-//! parent and its session behind, but not its group.
+//! parent and its session behind, but not its group. The group also keeps the
+//! unit within its limits and counts what it uses.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek};
+use std::io::{self, ErrorKind, Read, Seek};
+use std::os::fd::{AsRawFd, RawFd};
 
-use unit::manager::Pid;
+use unit::config::resources::Resources;
+use unit::defaults::group_path;
+use unit::manager::{self, Pid};
 use unit::name::Name;
+use unit::systemctl::Usage;
 use unit::value::SIGKILL;
 
 use crate::sys;
@@ -16,7 +21,13 @@ pub const ROOT: &str = "/sys/fs/cgroup";
 struct Group {
     path: String,
     /// `cgroup.events`, which says whether a process is left.
-    events: File,
+    events: Option<File>,
+    /// `memory.events`, if the group has the controller.
+    memory: Option<File>,
+    /// How many processes the kernel has ended for lack of memory.
+    starved: u64,
+    /// What the files with its limits say.
+    limits: [(&'static str, String); 6],
 }
 
 #[derive(Default)]
@@ -24,47 +35,115 @@ pub struct Cgroups {
     units: HashMap<Name, Group>,
 }
 
-/// The group of a unit. A slice is inside the slices its name starts with:
-/// `a-b.slice` is at `a.slice/a-b.slice`.
-fn path(slice: &Name, unit: &Name) -> String {
-    let mut path = ROOT.to_string();
-    let stem = slice.stem();
-    if stem != "-" {
-        for (at, _) in stem.match_indices('-').chain([(stem.len(), "")]) {
-            path.push_str(&format!("/{}.slice", &stem[..at]));
-        }
-    }
-    format!("{path}/{unit}")
+/// What came of making a group or changing its limits.
+#[derive(Default)]
+pub struct Made {
+    /// The files to watch from now on: one says that the group has no
+    /// processes any more, the other that the kernel ended one of them.
+    pub watch: Vec<RawFd>,
+    /// What the kernel refused of what the unit asks for.
+    pub problems: Vec<String>,
 }
 
 impl Cgroups {
-    /// Makes the group of a unit unless it is there. Returns where a process
-    /// writes its ID to join it, and the descriptor to watch if it is new.
-    pub fn join(&mut self, slice: &Name, unit: &Name) -> io::Result<(File, Option<&File>)> {
-        let new = !self.units.contains_key(unit);
-        if new {
-            let path = path(slice, unit);
+    /// Makes the group of a unit unless it is there, and gives it the limits
+    /// the unit has.
+    pub fn make(&mut self, group: &manager::Group) -> io::Result<Made> {
+        let mut made = Made::default();
+        if !self.units.contains_key(&group.name) {
+            let path = format!("{ROOT}{}", group_path(&group.slice, &group.name));
             fs::create_dir_all(&path)?;
-            let events = File::open(format!("{path}/cgroup.events"))?;
-            self.units.insert(unit.clone(), Group { path, events });
+            // The group of all others has no such file.
+            let events = File::open(format!("{path}/cgroup.events")).ok();
+            made.watch.extend(events.as_ref().map(AsRawFd::as_raw_fd));
+            let new = Group {
+                path,
+                events,
+                memory: None,
+                starved: 0,
+                limits: Resources::default().files(),
+            };
+            self.units.insert(group.name.clone(), new);
         }
-        let group = &self.units[unit];
-        let processes = File::options()
+        let known = self.units.get_mut(&group.name).expect("made above");
+        hand_down(&known.path, &group.resources, &mut made.problems);
+        if known.memory.is_none() {
+            known.memory = File::open(format!("{}/memory.events", known.path)).ok();
+            made.watch
+                .extend(known.memory.as_ref().map(AsRawFd::as_raw_fd));
+        }
+        for (limit, (file, value)) in known.limits.iter_mut().zip(group.resources.files()) {
+            if limit.1 == value {
+                continue;
+            }
+            match fs::write(format!("{}/{file}", known.path), &value) {
+                Ok(()) => limit.1 = value,
+                Err(error) => made
+                    .problems
+                    .push(format!("cannot set {file} to {value}: {error}")),
+            }
+        }
+        Ok(made)
+    }
+
+    pub fn contains(&self, unit: &Name) -> bool {
+        self.units.contains_key(unit)
+    }
+
+    /// Where a process writes its ID to join the group of a unit, or the one
+    /// called `below` in it.
+    pub fn door(&self, unit: &Name, below: Option<&str>) -> io::Result<File> {
+        let group = self.units.get(unit).ok_or(ErrorKind::NotFound)?;
+        let path = match below {
+            Some(below) => format!("{}/{below}", group.path),
+            None => group.path.clone(),
+        };
+        fs::create_dir_all(&path)?;
+        File::options()
             .write(true)
-            .open(format!("{}/cgroup.procs", group.path))?;
-        Ok((processes, new.then_some(&group.events)))
+            .open(format!("{path}/cgroup.procs"))
+    }
+
+    /// The directory of the group of a unit.
+    pub fn path(&self, unit: &Name) -> Option<&str> {
+        self.units.get(unit).map(|group| group.path.as_str())
+    }
+
+    /// Whether the kernel ended a process of the unit for lack of memory since
+    /// this was last asked.
+    pub fn has_starved(&mut self, unit: &Name) -> bool {
+        let Some(group) = self.units.get_mut(unit) else {
+            return false;
+        };
+        let Some(file) = &mut group.memory else {
+            return false;
+        };
+        let text = read_again(file).unwrap_or_default();
+        let before = group.starved;
+        group.starved = number_after(&text, "oom_kill ").unwrap_or(before);
+        group.starved > before
+    }
+
+    pub fn usage(&self, unit: &Name) -> Usage {
+        let Some(group) = self.units.get(unit) else {
+            return Usage::default();
+        };
+        let read = |file: &str| fs::read_to_string(format!("{}/{file}", group.path)).ok();
+        let number = |file: &str| read(file)?.trim().parse().ok();
+        Usage {
+            cpu: read("cpu.stat").and_then(|text| number_after(&text, "usage_usec ")),
+            memory: number("memory.current"),
+            memory_peak: number("memory.peak"),
+            tasks: number("pids.current"),
+        }
     }
 
     pub fn is_empty(&mut self, unit: &Name) -> bool {
         let Some(group) = self.units.get_mut(unit) else {
             return true;
         };
-        let mut text = String::new();
-        let read = group
-            .events
-            .rewind()
-            .and_then(|()| group.events.read_to_string(&mut text));
-        read.is_ok() && text.lines().any(|line| line == "populated 0")
+        let text = group.events.as_mut().and_then(read_again);
+        text.is_some_and(|text| text.lines().any(|line| line == "populated 0"))
     }
 
     pub fn processes(&self, unit: &Name) -> Vec<Pid> {
@@ -101,12 +180,47 @@ impl Cgroups {
 
     /// Removes the group of a unit. One with processes stays.
     pub fn remove(&mut self, unit: &Name) {
-        if let Some(group) = self.units.get(unit) {
+        if let Some(group) = self.units.get(unit).filter(|group| group.path != ROOT) {
             if remove(&group.path).is_ok() {
                 self.units.remove(unit);
             }
         }
     }
+}
+
+/// Enables the controllers a unit needs in every group above its own.
+fn hand_down(path: &str, resources: &Resources, problems: &mut Vec<String>) {
+    let below = path.strip_prefix(ROOT).unwrap_or_default();
+    let above = below.match_indices('/').map(|(at, _)| &below[..at]);
+    let controllers = resources.controllers();
+    for above in above {
+        let file = format!("{ROOT}{above}/cgroup.subtree_control");
+        let enabled = fs::read_to_string(&file).unwrap_or_default();
+        let enabled: Vec<&str> = enabled.split_whitespace().collect();
+        let missing = controllers.iter().map(|controller| controller.as_str());
+        for controller in missing.filter(|controller| !enabled.contains(controller)) {
+            if let Err(error) = fs::write(&file, format!("+{controller}")) {
+                problems.push(format!("cannot use the {controller} controller: {error}"));
+            }
+        }
+    }
+}
+
+/// The text of a file that changes, from its start.
+fn read_again(file: &mut File) -> Option<String> {
+    let mut text = String::new();
+    file.rewind().ok()?;
+    file.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// The number after `key` in a file with one on each line.
+fn number_after(text: &str, key: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(key))?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn directories(path: &str) -> impl Iterator<Item = String> {

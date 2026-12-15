@@ -7,6 +7,7 @@ use super::{
     SpawnWith, State, Task, UnitId, Whom,
 };
 use crate::config::exec::Command;
+use crate::config::resources::OomPolicy;
 use crate::config::service::{KillMode, NotifyAccess, Restart, Service, Type};
 use crate::config::{Body, Dep, JobMode};
 use crate::load::Files;
@@ -53,6 +54,7 @@ pub(super) enum Outcome {
     Signal,
     CoreDump,
     Watchdog,
+    OutOfMemory,
     StartLimit,
     /// `ExecCondition=` said not to start.
     Condition,
@@ -69,6 +71,7 @@ impl Outcome {
             Outcome::Signal => "signal",
             Outcome::CoreDump => "core-dump",
             Outcome::Watchdog => "watchdog",
+            Outcome::OutOfMemory => "oom-kill",
             Outcome::StartLimit => "start-limit-hit",
             Outcome::Condition => "exec-condition",
         }
@@ -785,8 +788,9 @@ impl<F: Files> Manager<F> {
 
     // What happens to its processes.
 
-    pub(super) fn service_exited(&mut self, unit: UnitId, pid: Pid, exit: Exit) {
+    pub(super) fn service_exited(&mut self, unit: UnitId, pid: Pid, exit: Exit, starved: bool) {
         let now = self.clock.monotonic;
+        let starved = starved && self.ran_out_of_memory(unit);
         let state = self.service_state(unit);
         if state.main == Some(pid) {
             let state = self.service_state_mut(unit);
@@ -794,10 +798,45 @@ impl<F: Files> Manager<F> {
             state.last_main = Some(pid);
             state.main_exit = Some(exit);
             state.main_exited = now;
-            self.main_exited(unit, exit);
+            self.main_exited(unit, exit, starved);
         } else if state.control == Some(pid) {
             self.service_state_mut(unit).control = None;
-            self.control_exited(unit, exit);
+            self.control_exited(unit, exit, starved);
+        }
+    }
+
+    /// Says that a process of the service was ended for lack of memory.
+    /// Returns whether that is the service's end as well.
+    fn ran_out_of_memory(&mut self, unit: UnitId) -> bool {
+        self.log_unit(unit, 4, "ran out of memory, so the kernel ended a process");
+        self.units[unit].unit.resources.oom_policy() != OomPolicy::Continue
+    }
+
+    /// A process the manager does not know was ended for lack of memory.
+    pub(super) fn service_starved(&mut self, unit: UnitId) {
+        if !self.ran_out_of_memory(unit) {
+            return;
+        }
+        let outcome = Outcome::OutOfMemory;
+        let at_once = self.units[unit].unit.resources.oom_policy() == OomPolicy::Kill;
+        match self.service_state(unit).phase {
+            Phase::Dead | Phase::Failed | Phase::AutoRestart => {}
+            Phase::StopSigkill | Phase::FinalSigkill => self.note(unit, outcome),
+            Phase::StopPost | Phase::FinalSigterm => {
+                self.enter_signal(unit, Phase::FinalSigkill, outcome);
+            }
+            Phase::StopWatchdog | Phase::StopSigterm => {
+                self.enter_signal(unit, Phase::StopSigkill, outcome);
+            }
+            _ if at_once => self.enter_signal(unit, Phase::StopSigkill, outcome),
+            Phase::Condition | Phase::StartPre | Phase::Start | Phase::StartPost | Phase::Stop => {
+                self.enter_signal(unit, Phase::StopSigterm, outcome)
+            }
+            Phase::Running
+            | Phase::Exited
+            | Phase::Reload
+            | Phase::ReloadSignal
+            | Phase::ReloadNotify => self.enter_stop(unit, outcome),
         }
     }
 
@@ -826,7 +865,7 @@ impl<F: Files> Manager<F> {
         }
     }
 
-    fn main_exited(&mut self, unit: UnitId, exit: Exit) {
+    fn main_exited(&mut self, unit: UnitId, exit: Exit, starved: bool) {
         let service = self.service(unit);
         let kind = service.kind;
         let index = self.service_state(unit).command;
@@ -835,6 +874,7 @@ impl<F: Files> Manager<F> {
             .as_ref()
             .is_some_and(|command| command.ignore_failure);
         let outcome = match self.judge(unit, None, exit) {
+            _ if starved => Outcome::OutOfMemory,
             outcome if ignored && outcome != Outcome::Success => Outcome::Success,
             outcome => outcome,
         };
@@ -912,13 +952,14 @@ impl<F: Files> Manager<F> {
         }
     }
 
-    fn control_exited(&mut self, unit: UnitId, exit: Exit) {
+    fn control_exited(&mut self, unit: UnitId, exit: Exit, starved: bool) {
         let phase = self.service_state(unit).phase;
         let index = self.service_state(unit).command;
         let commands = self.phase_commands(unit);
         let current = commands.get(index).cloned();
         let next = commands.get(index + 1).cloned();
         let outcome = match &current {
+            Some(_) if starved => Outcome::OutOfMemory,
             Some(command) => self.judge(unit, Some(command), exit),
             // A process of a phase that is over.
             None => Outcome::Success,

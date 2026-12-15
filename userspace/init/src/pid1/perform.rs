@@ -28,6 +28,14 @@ impl Init {
                 conditions,
                 asserts,
             } => return Some(self.check(unit, &conditions, &asserts)),
+            Action::Limit(group) => {
+                if group.name.kind() == Kind::Slice || self.cgroups.contains(&group.name) {
+                    if let Err(error) = self.limit(&group) {
+                        let text = format!("cannot make its cgroup: {error}");
+                        self.log.say(Some(&group.name), 4, text);
+                    }
+                }
+            }
             Action::Release { name, directories } => self.release(&name, &directories),
             Action::Listen { unit, name, socket } => {
                 let result = match sockets::listen(name.as_str(), &socket) {
@@ -216,6 +224,7 @@ impl Init {
     fn release(&mut self, name: &Name, directories: &[(DirectoryKind, String)]) {
         if let Some(token) = self.groups.remove(name) {
             self.sources.remove(&token);
+            self.account(name);
         }
         self.cgroups.remove(name);
         let _ = fs::remove_dir_all(child::credentials_directory(name.as_str()));
@@ -280,7 +289,7 @@ impl Init {
         }
         let sockets = descriptors.len();
         let is_main = spawn.role == unit::manager::Role::Main;
-        if let Some(stored) = self.stored.get(&spawn.name).filter(|_| is_main) {
+        if let Some(stored) = self.stored.get(&spawn.group.name).filter(|_| is_main) {
             descriptors.extend(
                 stored
                     .iter()
@@ -331,7 +340,7 @@ impl Init {
         if pid == 0 {
             let failure = child::run(spawn, handed, &self.programs);
             if failure.status != 0 {
-                let text = format!("{}\n{}", spawn.name, failure.problem);
+                let text = format!("{}\n{}", spawn.group.name, failure.problem);
                 let _ = sys::write_all(self.complain.as_raw_fd(), text.as_bytes());
                 if let Some(report) = &report {
                     let _ = sys::write_all(report.as_raw_fd(), b"!");
@@ -350,26 +359,65 @@ impl Init {
         }
         if let (Some(ours), Task::Run(command)) = (ours, &spawn.task) {
             let rate = spawn.exec.log_rate;
-            self.log.journal.set_rate(spawn.name.as_str(), rate);
+            self.log.journal.set_rate(spawn.group.name.as_str(), rate);
             let program = command.program.rsplit('/').next().unwrap_or_default();
             let identifier = spawn.exec.syslog_identifier.as_deref().unwrap_or(program);
-            let mut stream = Stream::of_unit(ours, &spawn.name, identifier, &spawn.exec);
+            let mut stream = Stream::of_unit(ours, &spawn.group.name, identifier, &spawn.exec);
             stream.pid = Some(pid);
             self.add_or_say(Source::Stream(Box::new(stream)));
         }
         Ok(pid)
     }
 
-    /// Makes the unit's group and returns where a process joins it.
-    fn join(&mut self, spawn: &Spawn) -> io::Result<File> {
-        let (procs, new) = self.cgroups.join(&spawn.slice, &spawn.name)?;
-        let Some(events) = new.map(AsRawFd::as_raw_fd) else {
-            return Ok(procs);
-        };
-        let token = self.add(Source::Group(spawn.unit))?;
-        self.epoll.add(&events, libc::EPOLLPRI, token)?;
-        self.groups.insert(spawn.name.clone(), token);
-        Ok(procs)
+    /// Makes the unit's group and says how a process joins it.
+    fn join(&mut self, spawn: &Spawn) -> io::Result<child::Membership> {
+        let (name, resources) = (&spawn.group.name, &spawn.group.resources);
+        if !self.groups.contains_key(name) {
+            let token = self.add(Source::Group(spawn.unit))?;
+            self.groups.insert(name.clone(), token);
+        }
+        self.limit(&spawn.group)?;
+        let below = resources.subgroup(spawn.role == unit::manager::Role::Main);
+        let door = self.cgroups.door(name, below)?;
+        let path = self
+            .cgroups
+            .path(name)
+            .filter(|_| resources.delegate.is_some());
+        let below = path
+            .zip(below)
+            .map(|(path, below)| format!("{path}/{below}"));
+        let delegated = path.map(str::to_string).into_iter().chain(below).collect();
+        Ok(child::Membership { door, delegated })
+    }
+
+    /// Makes a unit's group if it has none, and sets its limits.
+    fn limit(&mut self, group: &Group) -> io::Result<()> {
+        let made = self.cgroups.make(group)?;
+        for problem in made.problems {
+            self.log.say(Some(&group.name), 4, problem);
+        }
+        // Nothing follows from what happens to a slice.
+        if let Some(token) = self.groups.get(&group.name) {
+            for file in made.watch {
+                self.epoll.add(&file, libc::EPOLLPRI, *token)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Says what a unit has used, if that is worth a line in the log.
+    fn account(&mut self, name: &Name) {
+        let usage = self.cgroups.usage(name);
+        let (cpu, peak) = (usage.cpu.unwrap_or(0), usage.memory_peak.unwrap_or(0));
+        if cpu < SEC && peak < 64 << 20 {
+            return;
+        }
+        let cpu = format_span(cpu / MSEC * MSEC);
+        let text = format!(
+            "used {cpu} of CPU time and up to {} of memory",
+            format_size(peak)
+        );
+        self.log.say(Some(name), 6, text);
     }
 }
 

@@ -69,8 +69,7 @@ impl<T, E: std::fmt::Display> Step<T> for Result<T, E> {
 
 /// What the manager hands a new process.
 pub struct Handed {
-    /// Where to write its ID to join the unit's cgroup.
-    pub cgroup: Option<File>,
+    pub cgroup: Option<Membership>,
     /// The unit's stream to the journal.
     pub journal: Option<OwnedFd>,
     /// Descriptors to pass on, with their names for `LISTEN_FDNAMES`.
@@ -82,6 +81,14 @@ pub struct Handed {
     /// The connection the service is for.
     pub connection: Option<OwnedFd>,
     pub environment: Environment,
+}
+
+/// The cgroup a process joins.
+pub struct Membership {
+    /// Where to write its ID.
+    pub door: File,
+    /// The groups that are left to the unit's user to divide.
+    pub delegated: Vec<String>,
 }
 
 /// Where the credentials of a unit are.
@@ -111,12 +118,37 @@ pub fn run(spawn: &Spawn, mut handed: Handed, programs: &Programs) -> Failure {
 }
 
 fn join(handed: &mut Handed) -> Result<(), Failure> {
-    match handed.cgroup.take() {
-        Some(mut file) => file
+    match &mut handed.cgroup {
+        Some(cgroup) => cgroup
+            .door
             .write_all(b"0")
             .step(CGROUP, || "join the unit's cgroup".to_string()),
         None => Ok(()),
     }
+}
+
+/// Leaves the groups in `delegated` to `owner`: to make others below them, to
+/// move processes among those and to choose their controllers. The limits stay
+/// the manager's.
+fn delegate(delegated: &[String], (uid, gid): (u32, u32)) -> Result<(), Failure> {
+    const FILES: [&str; 5] = [
+        "cgroup.procs",
+        "cgroup.threads",
+        "cgroup.subtree_control",
+        "memory.oom.group",
+        "memory.reclaim",
+    ];
+    for path in delegated {
+        let files = FILES.iter().map(|file| format!("{path}/{file}"));
+        for path in [path.clone()].into_iter().chain(files) {
+            match chown(&path, Some(uid), Some(gid)) {
+                // Of a controller the group does not have.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => result.step(CGROUP, || format!("hand over {path}"))?,
+            }
+        }
+    }
+    Ok(())
 }
 
 fn mount(
@@ -198,7 +230,7 @@ impl Identity {
             Some((name, None)) => {
                 return Err(Failure {
                     status: USER,
-                    problem: format!("there is no user {name}"),
+                    problem: format!("find the user {name}"),
                 })
             }
             None if exec.dynamic_user => Some(users::dynamic(unit)),
@@ -207,7 +239,7 @@ impl Identity {
         let find = |name: &String| {
             users::group(name).ok_or_else(|| Failure {
                 status: GROUP,
-                problem: format!("there is no group {name}"),
+                problem: format!("find the group {name}"),
             })
         };
         let gid = match &exec.group {
@@ -242,7 +274,7 @@ fn command_line(
     programs: &Programs,
 ) -> Result<Never, Failure> {
     let exec = &*spawn.exec;
-    let unit = spawn.name.as_str();
+    let unit = spawn.group.name.as_str();
     // SAFETY: no pointers. It fails only for a group's leader, which a new
     // process is not.
     unsafe { libc::setsid() };
@@ -276,6 +308,9 @@ fn command_line(
         identity.user.as_ref().map_or(0, |user| user.uid),
         identity.gid.unwrap_or(0),
     );
+    if let Some(cgroup) = &handed.cgroup {
+        delegate(&cgroup.delegated, owner)?;
+    }
     directories(exec, owner, &mut environment)?;
     credentials(unit, exec, owner, &mut environment)?;
 
@@ -296,7 +331,7 @@ fn command_line(
         if files.is_empty() && !optional {
             return Err(Failure {
                 status: EXEC,
-                problem: format!("there is no environment file {pattern}"),
+                problem: format!("find the environment file {pattern}"),
             });
         }
         for file in files {

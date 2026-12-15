@@ -110,6 +110,8 @@ pub fn host() -> Host {
         hostname: "box.example.org".to_string(),
         pretty_hostname: "A Box".to_string(),
         kernel_release: "6.1.0".to_string(),
+        memory: 8 << 30,
+        tasks: 32768,
         os_release: [
             ("ID", "nixos"),
             ("VERSION_ID", "26.05"),

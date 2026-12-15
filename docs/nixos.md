@@ -65,7 +65,7 @@ The time includes mounting the root in the initramfs and NixOS's activation, whi
 - files: `PrivateTmp`, `PrivateDevices`, `PrivateMounts`, `ProtectSystem`, `ProtectHome`, `ProtectProc`, `ProcSubset`, `ReadWritePaths`, `DevicePolicy`, `DeviceAllow`
 - kernel: `ProtectClock`, `ProtectControlGroups`, `ProtectHostname`, `ProtectKernelLogs`, `ProtectKernelModules`, `ProtectKernelTunables`
 - processes: `PrivateUsers`, `PrivateNetwork`, `RestrictNamespaces`, `RestrictAddressFamilies`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `MemoryDenyWriteExecute`, `IPAddressDeny`, `RemoveIPC`
-- resources: `TasksMax`, `MemoryPressureWatch`
+- resources: `MemoryPressureWatch`
 - logins and terminals: `PAMName`, `UtmpIdentifier`, `TTYVTDisallocate`
 - sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `CoredumpReceive`
 

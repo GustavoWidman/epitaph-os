@@ -459,7 +459,7 @@ fn what_cannot_be_confined_is_not_run() {
 
 #[test]
 fn what_is_unknown_or_has_no_effect_is_said() {
-    let unit = parse("Nonsense=1\nNice=loud\nPrivateTmp=yes\nMemoryMax=1G\nProtectHome=no");
+    let unit = parse("Nonsense=1\nNice=loud\nPrivateTmp=yes\nIOWeight=50\nProtectHome=no");
     assert_eq!(unit.load, Load::Loaded);
     let kinds: Vec<(&str, NoticeKind)> = unit
         .notices
@@ -472,10 +472,10 @@ fn what_is_unknown_or_has_no_effect_is_said() {
             ("Nonsense", NoticeKind::Unknown),
             ("Nice", NoticeKind::Invalid),
             ("PrivateTmp", NoticeKind::NotApplied),
-            ("MemoryMax", NoticeKind::NotApplied),
+            ("IOWeight", NoticeKind::NotApplied),
         ]
     );
-    assert_eq!(unit.not_applied(), ["MemoryMax", "PrivateTmp"]);
+    assert_eq!(unit.not_applied(), ["IOWeight", "PrivateTmp"]);
     assert_eq!(unit.notices[0].line, 3);
     let tree = Tree::units(&[(
         "a.service",
@@ -487,9 +487,14 @@ fn what_is_unknown_or_has_no_effect_is_said() {
 #[test]
 fn every_setting_without_effect_is_found() {
     // The table is searched by halves, so it has to be in order.
-    for key in unit::config::exec::NOT_APPLIED {
-        let unit = parse(&format!("{key}=something"));
-        assert_eq!(unit.not_applied(), [*key]);
+    for keys in [
+        unit::config::exec::NOT_APPLIED,
+        unit::config::resources::NOT_APPLIED,
+    ] {
+        for key in keys {
+            let unit = parse(&format!("{key}=something"));
+            assert_eq!(unit.not_applied(), [*key]);
+        }
     }
 }
 

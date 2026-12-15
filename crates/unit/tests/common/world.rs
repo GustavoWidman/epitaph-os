@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use unit::config::resources::Resources;
 use unit::config::JobMode;
 use unit::manager::{
     Action, Active, Clock, Event, JobResult, Manager, Mounted, Notification, Pid, Request, Role,
@@ -56,6 +57,8 @@ pub struct World {
     pub path_fails: bool,
     pub stamps: BTreeMap<String, Usec>,
     pub system: Vec<String>,
+    /// Units whose limits were set apart from starting a process.
+    pub limited: Vec<(String, Resources)>,
     pub released: Vec<String>,
     /// Units whose stored descriptors were closed.
     pub forgotten: Vec<String>,
@@ -97,6 +100,7 @@ impl World {
             path_fails: false,
             stamps: BTreeMap::new(),
             system: Vec::new(),
+            limited: Vec::new(),
             released: Vec::new(),
             forgotten: Vec::new(),
             signals: Vec::new(),
@@ -157,6 +161,7 @@ impl World {
                     asserts: self.holds || asserts.is_empty(),
                 })
             }
+            Action::Limit(group) => self.limited.push((group.name.to_string(), group.resources)),
             Action::Release { name, .. } => self.released.push(name.to_string()),
             Action::Listen { unit, name, .. } => {
                 self.listening.push(name.to_string());
@@ -253,7 +258,8 @@ impl World {
                 "/true".to_string()
             }
         };
-        self.started.push(format!("{}: {command}", spawn.name));
+        self.started
+            .push(format!("{}: {command}", spawn.group.name));
         let (program, argument) = command.split_once(' ').unwrap_or((&command, ""));
         let number = argument
             .split(' ')
@@ -284,7 +290,7 @@ impl World {
         let process = |pid, command, ends| Process {
             pid,
             unit: spawn.unit,
-            name: spawn.name.to_string(),
+            name: spawn.group.name.to_string(),
             role: spawn.role,
             command,
             environment: spawn.environment.clone(),
@@ -351,16 +357,29 @@ impl World {
         };
         let process = self.processes.remove(at);
         let (_, exit) = process.ends.expect("it is due");
-        self.gone(process, exit);
+        self.gone(process, exit, false);
         true
     }
 
-    fn gone(&mut self, process: Process, exit: Exit) {
+    /// Ends a process for lack of memory, as the kernel does.
+    pub fn starve(&mut self, pid: Pid) {
+        let at = self.processes.iter().position(|it| it.pid == pid);
+        let process = self.processes.remove(at.expect("it runs"));
+        let exit = Exit::Signal {
+            signal: SIGKILL,
+            core: false,
+        };
+        self.gone(process, exit, true);
+        self.settle();
+    }
+
+    fn gone(&mut self, process: Process, exit: Exit, starved: bool) {
         let unit = process.unit;
         self.event(Event::Exited {
             unit,
             pid: process.pid,
             exit,
+            starved,
         });
         if !self.processes.iter().any(|other| other.unit == unit) {
             self.event(Event::Empty { unit });
@@ -470,7 +489,7 @@ impl World {
     pub fn exit_pid(&mut self, pid: Pid, exit: Exit) {
         let at = self.processes.iter().position(|it| it.pid == pid);
         let process = self.processes.remove(at.expect("no such process"));
-        self.gone(process, exit);
+        self.gone(process, exit, false);
         self.settle();
     }
 

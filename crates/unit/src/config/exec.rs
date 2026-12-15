@@ -1,7 +1,7 @@
 //! The execution environment of a unit's processes: the settings
 //! `systemd.exec(5)` describes.
 
-use super::{flag, list, number, span, Outcome, Scope};
+use super::{asks_nothing, flag, list, number, span, Outcome, Scope};
 use crate::value::{self, Usec, INFINITY, SEC};
 use crate::{seccomp, words};
 
@@ -468,53 +468,24 @@ impl Default for Exec {
     }
 }
 
-/// The settings that confine a process with namespaces, control-group
-/// controllers or filters the manager does not set up. The service runs
+/// The settings that confine a process with namespaces or filters the
+/// manager does not set up. The service runs
 /// without them, as it does on a Linux without namespaces.
 pub const NOT_APPLIED: &[&str] = &[
-    "CPUAccounting",
     "CPUAffinity",
-    "CPUQuota",
     "CPUSchedulingPolicy",
     "CPUSchedulingPriority",
     "CPUSchedulingResetOnFork",
-    "CPUWeight",
     "ConfigurationDirectoryQuota",
     "CoredumpFilter",
-    "CoredumpReceive",
-    "DelegateNamespaces",
-    "DeviceAllow",
-    "DevicePolicy",
-    "DisableControllers",
     "ExecPaths",
-    "IOAccounting",
-    "IODeviceWeight",
-    "IOReadBandwidthMax",
-    "IOReadIOPSMax",
-    "IOWeight",
-    "IOWriteBandwidthMax",
-    "IOWriteIOPSMax",
-    "IPAccounting",
-    "IPAddressAllow",
-    "IPAddressDeny",
     "IPCNamespacePath",
     "InaccessiblePaths",
     "KeyringMode",
     "LockPersonality",
     "LogExtraFields",
     "LogFilterPatterns",
-    "ManagedOOMMemoryPressure",
-    "ManagedOOMPreference",
-    "ManagedOOMSwap",
-    "MemoryAccounting",
     "MemoryDenyWriteExecute",
-    "MemoryHigh",
-    "MemoryLow",
-    "MemoryMax",
-    "MemoryMin",
-    "MemoryPressureThresholdSec",
-    "MemoryPressureWatch",
-    "MemorySwapMax",
     "MountFlags",
     "NUMAPolicy",
     "NoExecPaths",
@@ -543,20 +514,13 @@ pub const NOT_APPLIED: &[&str] = &[
     "RestrictAddressFamilies",
     "RestrictFileSystems",
     "RestrictNamespaces",
-    "RestrictNetworkInterfaces",
     "RestrictRealtime",
     "RestrictSUIDSGID",
     "SecureBits",
-    "SocketBindAllow",
-    "SocketBindDeny",
-    "StartupCPUWeight",
-    "StartupIOWeight",
     "SystemCallLog",
     "TTYColumns",
     "TTYRows",
     "TTYVTDisallocate",
-    "TasksAccounting",
-    "TasksMax",
     "TimerSlackNSec",
     "UserNamespacePath",
     "UtmpIdentifier",
@@ -784,9 +748,6 @@ impl Exec {
             }
             "IgnoreSIGPIPE" => self.ignore_sigpipe = flag(value)?,
             "Slice" => self.slice = Some(scope.expand(value)?),
-            // A cgroup tree of the service's own. Every service has the one
-            // cgroup the manager tracks it by, and may divide it.
-            "Delegate" | "DelegateSubgroup" => {}
             _ => return Ok(Outcome::Unknown),
         }
         Ok(Outcome::Applied)
@@ -935,14 +896,6 @@ fn directory_key(kind: DirectoryKind) -> &'static str {
         DirectoryKind::Logs => "LogsDirectory",
         DirectoryKind::Configuration => "ConfigurationDirectory",
     }
-}
-
-/// Whether a value leaves a setting off, so that not applying it loses
-/// nothing.
-fn asks_nothing(value: &str) -> bool {
-    value.is_empty()
-        || value::boolean(value) == Some(false)
-        || matches!(value, "inherit" | "default" | "auto" | "all" | "infinity")
 }
 
 /// A user or group by name or number. An account that does not exist fails

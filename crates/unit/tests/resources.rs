@@ -1,0 +1,299 @@
+//! The limits of a unit: how its settings read, what the files of its cgroup
+//! say, and what follows when its memory runs out.
+
+mod common;
+
+use common::world::World;
+use common::Tree;
+use unit::config::resources::{Controller, OomPolicy};
+use unit::config::{Load, NoticeKind, Unit};
+use unit::manager::{Active, Event};
+use unit::value::{format_size, share, INFINITY};
+
+fn parse(settings: &str) -> Unit {
+    let text = format!("[Service]\nExecStart=/daemon\n{settings}\n");
+    Tree::units(&[("a.service", &text)]).load("a.service")
+}
+
+fn file(unit: &Unit, name: &str) -> String {
+    let files = unit.resources.files();
+    let (_, value) = files.iter().find(|(file, _)| *file == name).expect(name);
+    value.clone()
+}
+
+/// A world with `a.service` running.
+fn started(settings: &str) -> World {
+    let text = format!("[Unit]\nDefaultDependencies=no\n[Service]\n{settings}\n");
+    let mut world = World::new(&[("a.service", &text)]);
+    world.start("a.service");
+    world
+}
+
+#[test]
+fn settings_become_the_files_of_the_group() {
+    for (setting, file_name, value) in [
+        ("", "cpu.weight", "100"),
+        ("CPUWeight=250", "cpu.weight", "250"),
+        ("CPUWeight=250\nCPUWeight=", "cpu.weight", "100"),
+        ("", "cpu.max", "max 100000"),
+        ("CPUQuota=20%", "cpu.max", "20000 100000"),
+        ("CPUQuota=250%", "cpu.max", "250000 100000"),
+        ("CPUQuota=12.5%", "cpu.max", "12500 100000"),
+        (
+            "CPUQuota=50%\nCPUQuotaPeriodSec=10ms",
+            "cpu.max",
+            "5000 10000",
+        ),
+        ("CPUQuota=50%\nCPUQuota=", "cpu.max", "max 100000"),
+        // No quota is below a millisecond, so the period grows.
+        ("CPUQuota=0.5%", "cpu.max", "1000 200000"),
+        ("", "memory.max", "max"),
+        ("MemoryMax=64M", "memory.max", "67108864"),
+        ("MemoryMax=10000", "memory.max", "8192"),
+        ("MemoryMax=50%", "memory.max", "4294967296"),
+        ("MemoryMax=1G\nMemoryMax=infinity", "memory.max", "max"),
+        ("MemoryHigh=1G", "memory.high", "1073741824"),
+        ("", "memory.oom.group", "0"),
+        ("OOMPolicy=kill", "memory.oom.group", "1"),
+        // 15% of what the machine can have.
+        ("", "pids.max", "4915"),
+        ("TasksMax=12", "pids.max", "12"),
+        ("TasksMax=50%", "pids.max", "16384"),
+        ("TasksMax=infinity", "pids.max", "max"),
+        ("TasksMax=12\nTasksMax=", "pids.max", "4915"),
+    ] {
+        let unit = parse(setting);
+        assert_eq!(unit.load, Load::Loaded, "{setting}");
+        assert!(unit.notices.is_empty(), "{setting}: {:?}", unit.notices);
+        assert_eq!(file(&unit, file_name), value, "{setting}");
+    }
+}
+
+#[test]
+fn what_makes_no_sense_changes_nothing() {
+    for setting in [
+        "CPUWeight=0",
+        "CPUWeight=10001",
+        "CPUQuota=0%",
+        "CPUQuota=20",
+        "MemoryMax=0",
+        "MemoryMax=lots",
+        "MemoryMax=%",
+        "TasksMax=0",
+        "TasksMax=5M",
+        "OOMPolicy=panic",
+        "DelegateSubgroup=a/b",
+        "DelegateSubgroup=cgroup.procs",
+        "DelegateSubgroup=.control",
+    ] {
+        let unit = parse(setting);
+        let kinds: Vec<NoticeKind> = unit.notices.iter().map(|it| it.kind).collect();
+        assert_eq!(kinds, [NoticeKind::Invalid], "{setting}");
+        assert_eq!(unit.resources, parse("").resources, "{setting}");
+    }
+    assert_eq!(parse("CPUWeight=idle").not_applied(), ["CPUWeight"]);
+}
+
+#[test]
+fn a_group_gets_the_controllers_its_limits_need() {
+    use Controller::{Cpu, Memory, Pids};
+    for (settings, controllers) in [
+        ("", vec![Memory, Pids]),
+        ("CPUWeight=100", vec![Cpu, Memory, Pids]),
+        ("CPUQuota=10%", vec![Cpu, Memory, Pids]),
+        ("MemoryAccounting=no", vec![Pids]),
+        ("MemoryAccounting=no\nMemoryMax=1M", vec![Memory, Pids]),
+        ("MemoryAccounting=no\nOOMPolicy=kill", vec![Memory, Pids]),
+        // The default limit of tasks needs its controller.
+        ("MemoryAccounting=no\nTasksAccounting=no", vec![Pids]),
+        (
+            "MemoryAccounting=no\nTasksAccounting=no\nTasksMax=infinity",
+            vec![],
+        ),
+        ("Delegate=yes", vec![Cpu, Memory, Pids]),
+        ("MemoryAccounting=no\nDelegate=cpu", vec![Cpu, Pids]),
+    ] {
+        assert_eq!(
+            parse(settings).resources.controllers(),
+            controllers,
+            "{settings}"
+        );
+    }
+}
+
+#[test]
+fn a_unit_may_divide_its_group() {
+    let delegate = |settings: &str| parse(settings).resources;
+    let plain = delegate("DelegateSubgroup=supervisor");
+    assert_eq!(plain.delegate, None);
+    assert_eq!((plain.subgroup(true), plain.subgroup(false)), (None, None));
+    let divided = delegate("Delegate=yes\nDelegateSubgroup=supervisor");
+    assert_eq!(divided.delegate, Some(Controller::ALL.to_vec()));
+    assert_eq!(divided.subgroup(true), Some("supervisor"));
+    assert_eq!(divided.subgroup(false), Some(".control"));
+    assert_eq!(delegate("Delegate=yes").subgroup(true), None);
+    assert_eq!(delegate("Delegate=pids\nDelegate=no").delegate, None);
+    // Empty leaves the group to the unit, with no controllers.
+    let empty = delegate("Delegate=yes\nDelegate=");
+    assert_eq!(empty.delegate, Some(Vec::new()));
+    let partly = parse("Delegate=pids io");
+    assert_eq!(partly.resources.delegate, Some(vec![Controller::Pids]));
+    assert_eq!(partly.notices[0].text, "Delegate=: no such controllers: io");
+
+    assert_eq!(delegate("").oom_policy(), OomPolicy::Stop);
+    assert_eq!(delegate("Delegate=yes").oom_policy(), OomPolicy::Continue);
+    let chosen = delegate("Delegate=yes\nOOMPolicy=stop");
+    assert_eq!(chosen.oom_policy(), OomPolicy::Stop);
+}
+
+#[test]
+fn slices_have_limits_and_mounts_do_not() {
+    let tree = Tree::units(&[
+        ("a-b.slice", "[Slice]\nMemoryMax=1G\nDelegate=yes\nNice=3"),
+        ("mnt.mount", "[Mount]\nWhat=x\nWhere=/mnt\nTasksMax=3"),
+        ("a.timer", "[Timer]\nOnBootSec=1\nTasksMax=3"),
+    ]);
+    let slice = tree.load("a-b.slice");
+    assert_eq!(slice.resources.memory_max, 1 << 30);
+    assert_eq!(slice.resources.tasks_max, None);
+    assert_eq!(slice.group_path(), "/a.slice/a-b.slice");
+    let unknown: Vec<&str> = slice.notices.iter().map(|it| it.key.as_str()).collect();
+    assert_eq!(unknown, ["Delegate", "Nice"]);
+    assert_eq!(tree.load("mnt.mount").not_applied(), ["TasksMax"]);
+    assert_eq!(tree.load("a.timer").notices[0].kind, NoticeKind::Unknown);
+    assert_eq!(tree.load("-.slice").group_path(), "/");
+    assert_eq!(parse("").group_path(), "/system.slice/a.service");
+    let own = parse("Slice=a-b.slice").group_path();
+    assert_eq!(own, "/a.slice/a-b.slice/a.service");
+}
+
+#[test]
+fn a_slice_has_its_limits_before_anything_is_in_it() {
+    let service = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\nSlice=a-b.slice";
+    let mut world = World::new(&[
+        ("a.service", service),
+        ("a.slice", "[Slice]\nMemoryMax=1G"),
+        ("a-b.slice", "[Slice]\nTasksMax=7"),
+    ]);
+    world.start("a.service");
+    let limited: Vec<&str> = world
+        .limited
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let at = |name| limited.iter().position(|it| *it == name).expect(name);
+    assert!(at("a.slice") < at("a-b.slice"), "{limited:?}");
+    let (_, resources) = &world.limited[at("a-b.slice")];
+    assert_eq!(resources.tasks_max, Some(7));
+    world.stop("a-b.slice");
+    assert_eq!(world.active("a.service"), Active::Inactive);
+    let released: Vec<&str> = world.released.iter().map(String::as_str).collect();
+    assert_eq!(released, ["a.service", "a-b.slice"]);
+}
+
+#[test]
+fn limits_follow_the_files_of_a_unit_that_runs() {
+    let mut world = started("ExecStart=/daemon\nTasksMax=5");
+    let unit = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\nTasksMax=";
+    world.limited.clear();
+    world.event(Event::DaemonReload);
+    assert!(world.limited.is_empty(), "nothing changed");
+    world.tree.unit("a.service", &format!("{unit}9"));
+    world.event(Event::DaemonReload);
+    let (name, resources) = world.limited.pop().expect("its limits changed");
+    assert_eq!((name.as_str(), resources.tasks_max), ("a.service", Some(9)));
+    world.stop("a.service");
+    world.tree.unit("a.service", &format!("{unit}11"));
+    world.event(Event::DaemonReload);
+    assert!(world.limited.is_empty(), "it does not run");
+}
+
+#[test]
+fn a_service_ends_with_a_process_that_ran_out_of_memory() {
+    let out_of_memory = |settings: &str, worker: bool| {
+        let mut world = started(settings);
+        match worker {
+            true => {
+                let unit = world.id("a.service");
+                world.event(Event::Starved { unit });
+                world.settle();
+            }
+            false => world.starve(world.main_pid("a.service")),
+        }
+        (world.state("a.service"), world.result("a.service"))
+    };
+    let failed = ("failed (failed)".to_string(), "oom-kill".to_string());
+    let running = ("active (running)".to_string(), "success".to_string());
+    for policy in ["", "OOMPolicy=stop", "OOMPolicy=kill"] {
+        let settings = format!("ExecStart=/daemon\n{policy}");
+        assert_eq!(out_of_memory(&settings, false), failed, "{policy}");
+        assert_eq!(out_of_memory(&settings, true), failed, "{policy}");
+    }
+    // `-` forgives what a program does, not what is done to it.
+    assert_eq!(out_of_memory("ExecStart=-/daemon", false), failed);
+    let goes_on = "ExecStart=/daemon\nOOMPolicy=continue";
+    assert_eq!(out_of_memory(goes_on, true), running);
+    let (state, result) = out_of_memory(goes_on, false);
+    assert_eq!((&*state, &*result), ("failed (failed)", "signal"));
+}
+
+#[test]
+fn a_service_that_ran_out_of_memory_restarts_as_a_failure_does() {
+    for (restart, again) in [
+        ("no", false),
+        ("on-success", false),
+        ("on-failure", true),
+        ("on-abnormal", true),
+        ("on-abort", false),
+        ("always", true),
+    ] {
+        let settings = format!("ExecStart=/daemon\nRestart={restart}\nRestartSec=1");
+        let mut world = started(&settings);
+        world.starve(world.main_pid("a.service"));
+        world.pass(2.0);
+        assert_eq!(
+            world.active("a.service") == Active::Active,
+            again,
+            "{restart}"
+        );
+    }
+}
+
+#[test]
+fn every_step_of_a_service_may_run_out_of_memory() {
+    for (settings, command) in [
+        ("ExecStartPre=/daemon\nExecStart=/daemon", "/daemon"),
+        ("ExecStartPre=-/daemon\nExecStart=/daemon", "/daemon"),
+        ("Type=oneshot\nExecStart=/daemon", "/daemon"),
+        ("Type=notify\nExecStart=/daemon", "/daemon"),
+    ] {
+        let mut world = started(settings);
+        let process = &world.running("a.service")[0];
+        assert_eq!(process.command, command);
+        world.starve(process.pid);
+        assert_eq!(world.state("a.service"), "failed (failed)", "{settings}");
+        assert_eq!(world.result("a.service"), "oom-kill", "{settings}");
+        world.assert_idle();
+    }
+}
+
+#[test]
+fn percentages_and_sizes() {
+    assert_eq!(share("20%"), Some(2000));
+    assert_eq!(share("0.05%"), Some(5));
+    assert_eq!(share("7.5%"), Some(750));
+    for text in ["20", "%", ".5%", "5.%", "1.234%", "-1%", "a%"] {
+        assert_eq!(share(text), None, "{text}");
+    }
+    for (bytes, text) in [
+        (0, "0B"),
+        (1023, "1023B"),
+        (1024, "1.0K"),
+        (1536, "1.5K"),
+        (64 << 20, "64.0M"),
+        ((1 << 30) - 1, "1023.9M"),
+        (INFINITY, "15.9E"),
+    ] {
+        assert_eq!(format_size(bytes), text);
+    }
+}

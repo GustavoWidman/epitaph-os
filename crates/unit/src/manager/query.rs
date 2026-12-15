@@ -1,9 +1,10 @@
 //! What the manager can be asked about its units, as `systemctl` shows it.
 
 use super::{Active, Manager, Pid, State, UnitId};
+use crate::config::resources::Resources;
 use crate::config::{Body, Dep, Load};
 use crate::load::Files;
-use crate::name::Name;
+use crate::name::{Kind, Name};
 use crate::value::{format_span, Usec, INFINITY};
 
 /// One unit, in short.
@@ -210,6 +211,16 @@ impl<F: Files> Manager<F> {
                 ("Result", state.result().to_string()),
             ]);
         }
+        if matches!(
+            config.name.kind(),
+            Kind::Service | Kind::Socket | Kind::Slice
+        ) {
+            all.extend(limits(&config.resources));
+            all.push(("ControlGroup", config.group_path()));
+            if config.name.kind() != Kind::Slice {
+                all.push(("Slice", config.slice().to_string()));
+            }
+        }
         if let Body::Mount(mount) = &config.body {
             all.extend([
                 ("What", mount.what.clone()),
@@ -302,6 +313,39 @@ impl<F: Files> Manager<F> {
         all.dedup_by_key(|(name, _)| *name);
         all
     }
+}
+
+fn limits(resources: &Resources) -> Vec<(&'static str, String)> {
+    let limit = |limit: u64| match limit {
+        INFINITY => "infinity".to_string(),
+        limit => limit.to_string(),
+    };
+    let flag = |value: bool| if value { "yes" } else { "no" }.to_string();
+    let delegated = resources.delegate.as_deref().unwrap_or_default();
+    let delegated: Vec<&str> = delegated.iter().map(|it| it.as_str()).collect();
+    vec![
+        (
+            "CPUWeight",
+            match resources.cpu_weight {
+                Some(weight) => weight.to_string(),
+                None => "[not set]".to_string(),
+            },
+        ),
+        ("CPUQuotaPerSecUSec", format_span(resources.cpu_quota)),
+        ("CPUQuotaPeriodUSec", format_span(resources.cpu_period)),
+        ("MemoryAccounting", flag(resources.memory_accounting)),
+        ("MemoryHigh", limit(resources.memory_high)),
+        ("MemoryMax", limit(resources.memory_max)),
+        ("TasksAccounting", flag(resources.tasks_accounting)),
+        ("TasksMax", limit(resources.tasks_max.unwrap_or(INFINITY))),
+        ("OOMPolicy", resources.oom_policy().as_str().to_string()),
+        ("Delegate", flag(resources.delegate.is_some())),
+        ("DelegateControllers", delegated.join(" ")),
+        (
+            "DelegateSubgroup",
+            resources.subgroup.clone().unwrap_or_default(),
+        ),
+    ]
 }
 
 fn timestamp(realtime: Usec) -> String {

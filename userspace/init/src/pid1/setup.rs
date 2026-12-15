@@ -140,9 +140,25 @@ pub fn host() -> (Host, bool) {
         pretty_hostname: pretty.map_or(hostname.clone(), |(_, name)| name.clone()),
         hostname,
         kernel_release: read_line("/proc/sys/kernel/osrelease"),
+        memory: memory(),
+        tasks: ["pid_max", "threads-max"]
+            .into_iter()
+            .filter_map(|most| read_line(&format!("/proc/sys/kernel/{most}")).parse().ok())
+            .min()
+            .unwrap_or(0),
         os_release: variables("/etc/os-release"),
     };
     (host, first_boot)
+}
+
+/// The memory of the machine, in bytes.
+fn memory() -> u64 {
+    let text = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let kilobytes = text.lines().find_map(|line| {
+        let total = line.strip_prefix("MemTotal:")?;
+        total.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()
+    });
+    kilobytes.unwrap_or(0) * 1024
 }
 
 /// The environments of `system.conf`: the manager's own, and what every

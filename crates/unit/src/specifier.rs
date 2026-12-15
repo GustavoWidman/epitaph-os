@@ -12,6 +12,10 @@ pub struct Host {
     pub hostname: String,
     pub pretty_hostname: String,
     pub kernel_release: String,
+    /// The memory of the machine in bytes, which percentages are of.
+    pub memory: u64,
+    /// How many processes and threads it can have.
+    pub tasks: u64,
     /// `/etc/os-release`, for `%A`, `%B`, `%M`, `%o`, `%w` and `%W`.
     pub os_release: Vec<(String, String)>,
 }

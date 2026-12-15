@@ -5,6 +5,7 @@
 //! not apply each leave a [`Notice`], and none of them is dropped in silence.
 
 pub mod exec;
+pub mod resources;
 pub mod service;
 pub mod socket;
 pub mod trigger;
@@ -17,6 +18,7 @@ use crate::specifier::{Context, Host};
 use crate::value::{self, Usec, INFINITY, SEC};
 use crate::words;
 
+use self::resources::Resources;
 use self::service::Service;
 use self::socket::Socket;
 use self::trigger::{PathWatch, Timer};
@@ -352,6 +354,8 @@ pub struct Unit {
     pub success_action: EmergencyAction,
     pub install: Install,
     pub notices: Vec<Notice>,
+    /// The limits of its cgroup, if it has one.
+    pub resources: Resources,
     pub body: Body,
 }
 
@@ -444,6 +448,7 @@ impl Unit {
             success_action: EmergencyAction::None,
             install: Install::default(),
             notices: Vec::new(),
+            resources: Resources::default(),
             body,
             name,
         }
@@ -473,6 +478,7 @@ impl Unit {
         for source in fragment.into_iter().chain(drop_ins) {
             unit.read(source, &scope);
         }
+        unit.resources.settle(name.kind(), host);
         unit.check();
         unit
     }
@@ -500,7 +506,12 @@ impl Unit {
             let outcome = match section {
                 "Unit" => self.set(key, &assignment.value, scope),
                 "Install" => self.install(key, &assignment.value, scope),
-                _ if Some(section) == own => self.set_own(key, &assignment.value, scope),
+                _ if Some(section) == own => match self.set_own(key, &assignment.value, scope) {
+                    Ok(Outcome::Unknown) => {
+                        self.set_resources(key, &assignment.value, scope.context.host)
+                    }
+                    outcome => outcome,
+                },
                 _ => {
                     let text = format!("unknown section [{section}]");
                     notices.push((NoticeKind::Unknown, assignment.line, key.to_string(), text));
@@ -673,12 +684,23 @@ impl Unit {
             Body::Timer(timer) => timer.set(key, value, scope),
             Body::Path(path) => path.set(key, value, scope),
             Body::Mount(mount) => mount.set(key, value, scope),
-            // Slices take the resource controls the manager does not apply.
-            Body::Plain => match exec::Exec::default().set(key, value, scope)? {
-                Outcome::NotApplied => Ok(Outcome::NotApplied),
-                Outcome::Applied => Ok(Outcome::Applied),
-                _ => Ok(Outcome::Unknown),
+            Body::Plain => Ok(Outcome::Unknown),
+        }
+    }
+
+    /// Applies a setting of the unit's cgroup, if its type has one.
+    fn set_resources(&mut self, key: &str, value: &str, host: &Host) -> Result<Outcome, String> {
+        let kind = self.name.kind();
+        match kind {
+            Kind::Service | Kind::Socket | Kind::Slice => {
+                self.resources.set(key, value, kind, host)
+            }
+            // What mounts and unmounts runs in the manager's own group.
+            Kind::Mount => match Resources::default().set(key, value, kind, host)? {
+                Outcome::Applied if !asks_nothing(value) => Ok(Outcome::NotApplied),
+                outcome => Ok(outcome),
             },
+            _ => Ok(Outcome::Unknown),
         }
     }
 
@@ -847,6 +869,14 @@ pub(crate) fn number(value: &str, min: i32, max: i32) -> Result<i32, String> {
         .ok()
         .filter(|number| (min..=max).contains(number))
         .ok_or_else(|| format!("not a number from {min} to {max}"))
+}
+
+/// Whether a value leaves a setting off, so that not applying it loses
+/// nothing.
+fn asks_nothing(value: &str) -> bool {
+    value.is_empty()
+        || value::boolean(value) == Some(false)
+        || matches!(value, "inherit" | "default" | "auto" | "all" | "infinity")
 }
 
 /// Adds the words of `value` to a list; an empty value empties it.
