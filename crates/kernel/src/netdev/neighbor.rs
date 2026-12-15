@@ -41,6 +41,10 @@ const SHARDS: usize = 16;
 const NEXT_HOPS: usize = 8;
 /// How long a CPU sends to a next hop before it asks its shard again.
 const FRESH_FOR: Duration = Duration::from_secs(1);
+/// The most bytes of packets one shard holds for neighbors that are
+/// resolving, so that all of them together hold at most 4 MiB, whatever
+/// each one may hold.
+const SHARD_HELD_BYTES: usize = 256 * 1024;
 
 struct Shard {
     cache: Cache<Packet>,
@@ -167,6 +171,15 @@ pub fn resolve(interface: &Interface, addr: IpAddr, packet: Packet) -> Option<(M
     let bytes = packet.len();
     let result = {
         let mut shard = shards().shards[index].lock();
+        let resolved = shard
+            .cache
+            .get(key)
+            .is_some_and(|known| known.mac.is_some());
+        if !resolved && shard.cache.held().1 + bytes > SHARD_HELD_BYTES {
+            drop(shard);
+            interface.count(Count::SendDropped);
+            return None;
+        }
         let result = shard.cache.resolve(now, key, packet, bytes);
         rearm(index, &mut shard);
         result
