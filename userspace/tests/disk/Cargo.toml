@@ -17,3 +17,7 @@ path = "src/crash.rs"
 [[bin]]
 name = "pressure"
 path = "src/pressure.rs"
+
+[[bin]]
+name = "fsync_append"
+path = "src/fsync_append.rs"
