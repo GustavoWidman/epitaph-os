@@ -134,7 +134,7 @@ impl Path {
         remove_file_caps(&**inode)?;
         let bits = meta.set_id_bits(cred);
         if bits != 0 && !cred.capable(Capability::Fsetid) {
-            inode.setattr(&SetAttr {
+            self.change(&SetAttr {
                 perm: Some(meta.perm & !bits),
                 ..SetAttr::default()
             })?;

@@ -4,12 +4,13 @@ use alloc::vec::Vec;
 use core::ops::BitOr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use abi::{Stat, Statx, StatxTimestamp, Timespec};
+use abi::{Stat, Statx, StatxTimestamp, Timespec, WatchMask};
 use cred::{Capability, Cred};
 use spin::{Mutex, RwLock};
 
 use crate::access::remove_file_caps;
 use crate::dentry::Dentry;
+use crate::inotify;
 use crate::{
     Access, Errno, FileSystem, FileType, Inode, Metadata, Result, SetAttr, TimeSet, PAGE_SIZE,
     S_ISGID,
@@ -57,6 +58,11 @@ pub(crate) struct Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
+        // A filesystem that the kernel keeps for itself, or that another
+        // mount shows, is still there.
+        if Arc::strong_count(&self.fs) == 1 {
+            inotify::unmounted(&self.fs);
+        }
         self.fs.unmounted();
     }
 }
@@ -241,6 +247,22 @@ impl Path {
         statx
     }
 
+    /// Tells the [`inotify`] watches on the file and on its directory that
+    /// `event` happened to it.
+    #[inline]
+    pub fn tell(&self, event: WatchMask) {
+        self.dentry.tell(event);
+    }
+
+    /// Changes attributes of the file, and tells of it.
+    pub(crate) fn change(&self, attr: &SetAttr) -> Result<()> {
+        self.inode().setattr(attr)?;
+        if let Some(event) = event_of(attr) {
+            self.tell(event);
+        }
+        Ok(())
+    }
+
     /// `readlink` on the located file itself.
     pub fn readlink(&self) -> Result<Vec<u8>> {
         if self.file_type() != FileType::Symlink {
@@ -263,7 +285,7 @@ impl Path {
         if !meta.may_set_group_id(cred) {
             perm &= !S_ISGID;
         }
-        self.inode().setattr(&SetAttr {
+        self.change(&SetAttr {
             perm: Some(perm),
             ..SetAttr::default()
         })
@@ -298,7 +320,7 @@ impl Path {
             }
             remove_file_caps(&**self.inode())?;
         }
-        self.inode().setattr(&attr)
+        self.change(&attr)
     }
 
     /// `utimensat`: setting both times to now needs write permission or
@@ -318,7 +340,7 @@ impl Path {
             }
             self.access(cred, Access::WRITE)?;
         }
-        self.inode().setattr(&SetAttr {
+        self.change(&SetAttr {
             atime,
             mtime,
             ..SetAttr::default()
@@ -334,16 +356,33 @@ impl Path {
         }
         self.access(cred, Access::WRITE)?;
         self.shed_privileges(cred)?;
-        truncate(self.inode(), size)
+        self.resize(size)
+    }
+
+    /// Sets the size of a regular file.
+    pub(crate) fn resize(&self, size: i64) -> Result<()> {
+        let size = u64::try_from(size).map_err(|_| Errno::EINVAL)?;
+        self.change(&SetAttr {
+            size: Some(size),
+            ..SetAttr::default()
+        })
     }
 }
 
-pub(crate) fn truncate(inode: &Arc<dyn Inode>, size: i64) -> Result<()> {
-    let size = u64::try_from(size).map_err(|_| Errno::EINVAL)?;
-    inode.setattr(&SetAttr {
-        size: Some(size),
-        ..SetAttr::default()
-    })
+/// What watches hear of a change of attributes; `None` for one of nothing.
+fn event_of(attr: &SetAttr) -> Option<WatchMask> {
+    if attr.size.is_some() {
+        return Some(WatchMask::IN_MODIFY);
+    }
+    if attr.perm.is_some() || attr.uid.is_some() || attr.gid.is_some() {
+        return Some(WatchMask::IN_ATTRIB);
+    }
+    match (attr.atime, attr.mtime) {
+        (Some(_), Some(_)) => Some(WatchMask::IN_ATTRIB),
+        (Some(_), None) => Some(WatchMask::IN_ACCESS),
+        (None, Some(_)) => Some(WatchMask::IN_MODIFY),
+        (None, None) => None,
+    }
 }
 
 fn statx_time(time: Timespec) -> StatxTimestamp {

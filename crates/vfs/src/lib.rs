@@ -1,10 +1,12 @@
 //! The virtual filesystem: inodes, dentries, mounts, path resolution, open
 //! file descriptions, descriptor tables, tmpfs, and initramfs unpacking.
 //!
-//! The crate holds no global state. The kernel owns one [`Vfs`], shares an
-//! [`FsContext`] and an [`FdTable`] between the tasks that `clone` says share
-//! them, and implements [`Clock`], [`SpecialFiles`], and [`FileOps`] for what
+//! The kernel owns one [`Vfs`], shares an [`FsContext`] and an [`FdTable`]
+//! between the tasks that `clone` says share them, and implements [`Clock`], [`SpecialFiles`], and [`FileOps`] for what
 //! only it can provide: time, device drivers, and pipes.
+//!
+//! The crate keeps two things for the whole system: the dentries looked up
+//! last and the [`inotify`] watches.
 //!
 //! A system call handler resolves names through [`Vfs`] with a [`Caller`],
 //! which bundles the calling task's filesystem context, descriptor table, and
@@ -20,6 +22,7 @@ mod fdtable;
 mod file;
 mod initramfs;
 mod inode;
+pub mod inotify;
 mod lock;
 mod page;
 mod page_index;

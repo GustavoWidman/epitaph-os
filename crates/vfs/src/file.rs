@@ -7,11 +7,14 @@ use core::any::Any;
 use core::ops::{BitAnd, BitOr};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use abi::{Dirent64, OpenFlags, Pod, Stat, Statx};
+use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
 use spin::{Mutex, Once};
 
-use crate::path::{self, Path, STATX_BASIC_STATS};
-use crate::{Dev, Errno, FileType, Inode, Result, SleepyMutex, WriteAt, PAGE_SIZE};
+use crate::inotify;
+use crate::path::{Path, STATX_BASIC_STATS};
+use crate::{
+    Cred, Dev, Errno, FileType, Inode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt, PAGE_SIZE,
+};
 
 /// What the kernel implements for a file whose data does not live in an
 /// inode: character devices, FIFOs, pipes, sockets, and ttys.
@@ -70,6 +73,13 @@ pub trait FileOps: Send + Sync + Any {
     /// a file that is always ready, which `epoll` refuses with `EPERM`.
     fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
         None
+    }
+
+    /// Whether the [`inotify`](crate::inotify) watches on the file hear of
+    /// its opening, use and closing. Not for a file that stands for a new
+    /// one at each opening, where they would tell one program of another.
+    fn watched(&self) -> bool {
+        true
     }
 
     /// Runs once, when the last descriptor and reference to `file` goes.
@@ -487,6 +497,79 @@ impl OpenFile {
         *self.offset.lock()
     }
 
+    /// Tells the [`inotify`](crate::inotify) watches that the file was
+    /// opened.
+    pub(crate) fn opened(&self) {
+        self.tell(WatchMask::IN_OPEN);
+    }
+
+    /// `O_TRUNC`: empties the regular file, just opened for `cred`.
+    pub(crate) fn empty(&self, cred: &Cred) -> Result<()> {
+        let path = self.path.as_ref().ok_or(Errno::EBADF)?;
+        path.shed_privileges(cred)?;
+        path.change(&SetAttr {
+            size: Some(0),
+            mtime: Some(TimeSet::Now),
+            ..SetAttr::default()
+        })
+    }
+
+    /// Tells the [`inotify`](crate::inotify) watches that a system call
+    /// read `bytes` bytes through the description, if it read any.
+    #[inline]
+    pub fn accessed(&self, bytes: usize) {
+        if bytes > 0 {
+            self.tell_use(WatchMask::IN_ACCESS);
+        }
+    }
+
+    /// Tells them that a system call listed the directory, if only to find
+    /// nothing more in it.
+    #[inline]
+    pub fn listed(&self) {
+        self.tell(WatchMask::IN_ACCESS);
+    }
+
+    /// Tells them that a system call wrote `bytes` bytes, if it wrote any.
+    #[inline]
+    pub fn modified(&self, bytes: usize) {
+        if bytes > 0 {
+            self.tell_use(WatchMask::IN_MODIFY);
+        }
+    }
+
+    /// Tells the watches on the file and on its directory of `event`.
+    #[inline]
+    fn tell(&self, event: WatchMask) {
+        if inotify::wanted(event) {
+            if let Some(path) = self.watched_path() {
+                path.tell(event);
+            }
+        }
+    }
+
+    /// [`OpenFile::tell`] of a read or a write, which the watches on the
+    /// directory do not hear of if the file is special: whoever may list a
+    /// directory may not know when somebody uses a device in it.
+    #[inline]
+    fn tell_use(&self, event: WatchMask) {
+        if !inotify::wanted(event) {
+            return;
+        }
+        match self.watched_path() {
+            Some(path) if path.file_type() == FileType::Regular => path.tell(event),
+            Some(path) => path.dentry.tell_itself(event),
+            None => {}
+        }
+    }
+
+    fn watched_path(&self) -> Option<&Path> {
+        match &self.io {
+            Io::Ops(_, ops) if !ops.watched() => None,
+            _ => self.path.as_ref(),
+        }
+    }
+
     pub fn nonblocking(&self) -> bool {
         self.flags().contains(OpenFlags::O_NONBLOCK)
     }
@@ -876,11 +959,11 @@ impl OpenFile {
         match &self.io {
             Io::Path => Err(Errno::EBADF),
             Io::Inode(access) if access.writable() => {
-                let inode = self.inode_of_path()?;
-                if inode.metadata().file_type != FileType::Regular {
+                let path = self.path.as_ref().ok_or(Errno::EBADF)?;
+                if path.metadata().file_type != FileType::Regular {
                     return Err(Errno::EINVAL);
                 }
-                path::truncate(inode, size)
+                path.resize(size)
             }
             _ => Err(Errno::EINVAL),
         }
@@ -912,6 +995,12 @@ impl Drop for OpenFile {
         }
         if let Some(unlock) = self.unlock.get() {
             unlock(self);
+        }
+        if let Some(access) = self.access() {
+            self.tell(match access.writable() {
+                true => WatchMask::IN_CLOSE_WRITE,
+                false => WatchMask::IN_CLOSE_NOWRITE,
+            });
         }
         match (&self.io, &self.path) {
             (Io::Ops(_, ops), _) => ops.release(self),

@@ -6,6 +6,7 @@ use core::ops::Range;
 
 use abi::{Seals, Timespec};
 
+use crate::inotify::Identity;
 use crate::{Access, Cred, Errno, FileOps, Page, Path, Result};
 
 pub const S_ISUID: u32 = 0o4000;
@@ -197,6 +198,13 @@ pub enum RenameMode {
 /// that does not support it, so an inode implements only what it is.
 pub trait Inode: Any + Send + Sync {
     fn metadata(&self) -> Metadata;
+
+    /// What tells the object from every other, for the watches on it. A
+    /// filesystem that makes an inode anew at each lookup names the object
+    /// itself here.
+    fn identity(&self) -> Identity {
+        Identity::of_address(self)
+    }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()>;
 
