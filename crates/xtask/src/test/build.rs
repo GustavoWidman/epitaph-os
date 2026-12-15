@@ -18,7 +18,7 @@ use crate::linux_modules;
 use crate::nix_store;
 use crate::nixos::{self, Manager};
 use crate::platform::Target;
-use crate::utils::{build_dir, run_command, workspace_root};
+use crate::utils::{build_dir, copy_file, run_command, workspace_root};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelBuild {
@@ -299,7 +299,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                 // Every feature set builds to the same output path, so each
                 // build is copied away before the next.
                 build_kernel(target, kernel.features(), release)?;
-                copy(
+                copy_file(
                     &target.kernel_output_path(release),
                     &kernel_path(target, kind),
                 )?;
@@ -387,14 +387,4 @@ fn units(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             ))
         })
         .collect()
-}
-
-fn copy(from: &Path, to: &Path) -> Result<(), String> {
-    fs::copy(from, to).map(drop).map_err(|err| {
-        format!(
-            "failed to copy {} to {}: {err}",
-            from.display(),
-            to.display()
-        )
-    })
 }

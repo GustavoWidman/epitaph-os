@@ -31,7 +31,7 @@ use crate::initramfs::test_root;
 use crate::nix_store::{closure, registration, Store};
 use crate::platform::Target;
 use crate::tree::{read, write_archive, Node, Tree};
-use crate::utils::{build_dir, path_as_str, run_command};
+use crate::utils::{build_dir, copy_data, path_as_str, run_command};
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 /// Where the partition starts, and the room after it for the backup GPT.
@@ -453,22 +453,9 @@ fn extract_partition(image: &Path, to: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to stat {}: {err}", image.display()))?
         .len()
         - 2 * GPT_BYTES;
-    let out = File::create(to)
-        .and_then(|file| file.set_len(len).map(|()| file))
-        .map_err(|err| format!("failed to create {}: {err}", to.display()))?;
-    let mut chunk = vec![0u8; MIB as usize];
-    let mut at = 0;
-    while at < len {
-        let n = chunk.len().min((len - at) as usize);
-        from.read_exact_at(&mut chunk[..n], GPT_BYTES + at)
-            .map_err(|err| format!("failed to read {}: {err}", image.display()))?;
-        if chunk[..n].iter().any(|&byte| byte != 0) {
-            out.write_all_at(&chunk[..n], at)
-                .map_err(|err| format!("failed to write {}: {err}", to.display()))?;
-        }
-        at += n as u64;
-    }
-    Ok(())
+    File::create(to)
+        .and_then(|out| copy_data(&from, GPT_BYTES..GPT_BYTES + len, &out))
+        .map_err(|err| format!("failed to copy a partition to {}: {err}", to.display()))
 }
 
 /// Puts `files`, `(name, contents)`, in `/etc` of the filesystem on the

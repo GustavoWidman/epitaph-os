@@ -922,6 +922,7 @@ dependencies = [
  "clap",
  "cpio",
  "gpt 4.1.0",
+ "libc",
  "regex",
  "rustc-demangle",
 ]
