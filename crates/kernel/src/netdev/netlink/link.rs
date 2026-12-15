@@ -1,18 +1,23 @@
 //! The requests about links: reading, changing, making, moving and deleting
 //! them.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
-use abi::{socket::AF_UNSPEC, Errno};
+use abi::{
+    socket::{AF_INET6, AF_UNSPEC},
+    Errno,
+};
 use net::{
+    conf::{Whose, V6},
     netlink::{
-        flags as nlm, ifla, info, kind, AttributeWriter, Attributes, Body, Header, LinkBody,
-        Message, Writer,
+        flags as nlm, ifla, info as info_kind, kind, AttributeWriter, Attributes, Body, Header,
+        LinkBody, Message, Writer,
     },
     wire::ethernet::Mac,
 };
 
 use super::{
+    info,
     request::{check_filter, parse, parse_filter, refuse, unsupported, with, Answer, Dump, Result},
     Rights,
 };
@@ -20,10 +25,10 @@ use crate::{
     fs::nsfs::NsFile,
     namespace::{Namespace, Net, NetNs},
     netdev::{
-        config::{Config, Draft, Link, Origin},
-        flags, ioctl,
+        config::{Config, Draft, Link, Origin, MOST_ALIAS, QUEUE_LEN},
+        flags,
         links::{self, Wanted},
-        Kind, MIN_MTU, NAME_SIZE,
+        veth, Interface, Kind, What, ETHERNET_MTU, MIN_MTU, NAME_SIZE,
     },
     process::{self, current, Pid},
 };
@@ -33,25 +38,62 @@ const OPER_UNKNOWN: u8 = 0;
 const OPER_DOWN: u8 = 2;
 const OPER_UP: u8 = 6;
 
+/// The largest super-segment a link takes, and the most segments in one.
+const LARGEST_SEGMENT: u32 = 65536;
+const MOST_SEGMENTS: u32 = 65535;
+
 /// The attributes this kernel has a meaning for.
-const KNOWN: [u16; 8] = [
+const KNOWN: [u16; 16] = [
     ifla::ADDRESS,
     ifla::IFNAME,
     ifla::MTU,
+    ifla::LINK,
+    ifla::MASTER,
+    ifla::TXQLEN,
     ifla::LINKINFO,
     ifla::NET_NS_PID,
     ifla::NET_NS_FD,
+    ifla::IFALIAS,
+    ifla::AF_SPEC,
     ifla::EXT_MASK,
     ifla::GROUP,
+    // One queue does here what more do elsewhere.
+    ifla::NUM_TX_QUEUES,
+    ifla::NUM_RX_QUEUES,
+    ifla::BROADCAST,
 ];
 
 fn check(attributes: &Attributes) -> Result<()> {
     let unknown = |(kind, _)| !KNOWN.contains(&kind);
-    let group = attributes.u32(ifla::GROUP)?;
-    if attributes.iter().any(unknown) || group.is_some_and(|group| group != 0) {
+    let broadcast = attributes.get(ifla::BROADCAST);
+    if attributes.iter().any(unknown) || broadcast.is_some_and(|mac| mac != Mac::BROADCAST.0) {
         return Err(Errno::EOPNOTSUPP.into());
     }
     Ok(())
+}
+
+/// `IFLA_INET6_*` in the part of `IFLA_AF_SPEC` that is IPv6's.
+const INET6_FLAGS: u16 = 1;
+const INET6_ADDR_GEN_MODE: u16 = 8;
+/// `IF_READY`.
+const INET6_READY: u32 = 0x8000_0000;
+
+/// How IPv6 addresses form on the link, if `IFLA_AF_SPEC` says it, which is
+/// all of it that can be set.
+fn address_mode(attributes: &Attributes) -> Result<Option<i32>> {
+    let Some(spec) = attributes.nested(ifla::AF_SPEC) else {
+        return Ok(None);
+    };
+    let Some(v6) = spec.nested(AF_INET6 as u16) else {
+        return match spec.iter().next() {
+            Some(_) => Err(Errno::EOPNOTSUPP.into()),
+            None => Ok(None),
+        };
+    };
+    if v6.iter().any(|(kind, _)| kind != INET6_ADDR_GEN_MODE) {
+        return Err(Errno::EOPNOTSUPP.into());
+    }
+    Ok(v6.u8(INET6_ADDR_GEN_MODE)?.map(i32::from))
 }
 
 /// The name `IFLA_IFNAME` gives, if it gives one.
@@ -136,22 +178,16 @@ pub(super) fn message(writer: &mut Writer, header: Header, link: &Link, change: 
         flags: link.all_flags(),
         change,
     };
-    let (state, broadcast) = match interface.kind {
-        Kind::Loopback => (OPER_UNKNOWN, Mac::ZERO),
-        Kind::Ethernet if link.is_up() && interface.carrier() => (OPER_UP, Mac::BROADCAST),
-        Kind::Ethernet => (OPER_DOWN, Mac::BROADCAST),
-    };
-    let peer = interface.peer();
     writer.message(header, &body, |out| {
         out.string(ifla::IFNAME, interface.name.as_bytes());
-        out.u32(ifla::TXQLEN, ioctl::TX_QUEUE_LEN as u32);
-        out.u8(ifla::OPERSTATE, state);
+        out.u32(ifla::TXQLEN, link.queue_len);
+        out.u8(ifla::OPERSTATE, operational_state(link));
         out.u8(ifla::LINKMODE, 0);
         out.u32(ifla::MTU, link.mtu as u32);
         // `lo` takes any MTU, which Linux shows as no bounds.
         let (least, most) = match interface.kind {
             Kind::Loopback => (0, 0),
-            Kind::Ethernet => (MIN_MTU as u32, interface.max_mtu as u32),
+            _ => (MIN_MTU as u32, interface.max_mtu as u32),
         };
         out.u32(ifla::MIN_MTU, least);
         out.u32(ifla::MAX_MTU, most);
@@ -159,22 +195,61 @@ pub(super) fn message(writer: &mut Writer, header: Header, link: &Link, change: 
         out.u32(ifla::PROMISCUITY, link.promiscuity);
         out.u32(ifla::ALLMULTI, link.all_multicast);
         out.u32(ifla::NUM_TX_QUEUES, 1);
+        out.u32(ifla::GSO_MAX_SEGS, MOST_SEGMENTS);
+        out.u32(ifla::GSO_MAX_SIZE, LARGEST_SEGMENT);
         out.u32(ifla::NUM_RX_QUEUES, 1);
         out.u8(ifla::CARRIER, interface.carrier().into());
         out.string(ifla::QDISC, b"noqueue");
-        out.bytes(ifla::ADDRESS, &interface.mac.0);
-        out.bytes(ifla::BROADCAST, &broadcast.0);
-        if let Some(peer) = &peer {
-            if let Some(end) = peer.interface() {
-                out.u32(ifla::LINK, end.index);
-                if end.net != interface.net {
-                    out.u32(ifla::LINK_NETNSID, interface.net.number_of(&end.net));
-                }
-            }
-            out.nested(ifla::LINKINFO, |info| info.string(info::KIND, b"veth"));
+        if link.master != 0 {
+            out.u32(ifla::MASTER, link.master);
         }
+        if !link.alias.is_empty() {
+            out.string(ifla::IFALIAS, &link.alias);
+        }
+        match interface.kind {
+            Kind::Bare => {}
+            kind => {
+                let everybody = match kind {
+                    Kind::Loopback => Mac::ZERO,
+                    _ => Mac::BROADCAST,
+                };
+                out.bytes(ifla::ADDRESS, &interface.mac.0);
+                out.bytes(ifla::BROADCAST, &everybody.0);
+            }
+        }
+        let other = match interface.what() {
+            What::Vlan(vlan) => vlan.lower.interface(),
+            What::Macvlan(macvlan) => macvlan.lower.interface(),
+            _ => interface.peer().and_then(|peer| peer.interface()),
+        };
+        if let Some(other) = other {
+            out.u32(ifla::LINK, other.index);
+            if other.net != interface.net {
+                out.u32(ifla::LINK_NETNSID, interface.net.number_of(&other.net));
+            }
+        }
+        info::describe(out, interface);
         stats(out, link);
+        out.nested(ifla::AF_SPEC, |out| {
+            out.nested(AF_INET6 as u16, |out| {
+                let ready = if link.is_up() { INET6_READY } else { 0 };
+                out.u32(INET6_FLAGS, ready);
+                let mode = link.conf6.get(V6::AddrGenMode);
+                out.u8(INET6_ADDR_GEN_MODE, mode as u8);
+            });
+        });
     })
+}
+
+/// `IFLA_OPERSTATE`.
+pub(super) fn operational_state(link: &Link) -> u8 {
+    match link.interface.what() {
+        // Those that know nothing of a link say nothing of it.
+        _ if link.interface.kind == Kind::Loopback => OPER_UNKNOWN,
+        What::Dummy if link.is_up() => OPER_UNKNOWN,
+        _ if !link.is_up() || !link.interface.carrier() => OPER_DOWN,
+        _ => OPER_UP,
+    }
 }
 
 /// `struct rtnl_link_stats64`, and the same in 32 bits.
@@ -198,7 +273,7 @@ fn stats(out: &mut AttributeWriter, link: &Link) {
     out.words(ifla::STATS, &words);
 }
 
-pub(super) fn dump(net: &Net, strict: bool, request: &Message, header: Header) -> Result<Dump> {
+pub(super) fn dump(net: &Net, strict: bool, request: &Message, mut header: Header) -> Result<Dump> {
     let (body, attributes) = parse_filter::<LinkBody>(request, strict)?;
     let known = [ifla::EXT_MASK, ifla::MASTER, ifla::LINKINFO];
     check_filter(&attributes, &known, strict)?;
@@ -210,7 +285,17 @@ pub(super) fn dump(net: &Net, strict: bool, request: &Message, header: Header) -
         let why = "Filter by device index not supported for link dumps";
         return refuse(Errno::EINVAL, why);
     }
-    let links = net.config().links.clone();
+    let master = attributes.u32(ifla::MASTER)?.unwrap_or(0);
+    let of_kind = attributes.nested(ifla::LINKINFO);
+    let of_kind = of_kind.and_then(|of| of.string(info_kind::KIND));
+    if master != 0 || of_kind.is_some() {
+        header.flags |= nlm::DUMP_FILTERED;
+    }
+    let mut links = net.config().links.clone();
+    links.retain(|link| {
+        let what = link.interface.what().name().map(str::as_bytes);
+        (master == 0 || link.master == master) && (of_kind.is_none() || what == of_kind)
+    });
     Ok(Dump::new(header, links, |writer, header, link| {
         message(writer, with(header, kind::NEW_LINK), link, 0)
     }))
@@ -230,6 +315,58 @@ fn set_flags(draft: &mut Draft, index: u32, body: &LinkBody) -> Result<()> {
     Ok(draft.set_flags(index, wanted & flags::SETTABLE)?)
 }
 
+/// What a request changes of a link beside its flags, its master and what
+/// only its kind has.
+struct Edit<'a> {
+    name: Option<&'a [u8]>,
+    mac: Option<Mac>,
+    mtu: Option<u32>,
+    group: Option<u32>,
+    alias: Option<&'a [u8]>,
+    queue_len: Option<u32>,
+    address_mode: Option<i32>,
+}
+
+impl<'a> Edit<'a> {
+    fn new(attributes: &Attributes<'a>) -> Result<Edit<'a>> {
+        check(attributes)?;
+        Ok(Edit {
+            name: name(attributes)?,
+            mac: mac(attributes)?,
+            mtu: attributes.u32(ifla::MTU)?,
+            group: attributes.u32(ifla::GROUP)?,
+            alias: attributes.string(ifla::IFALIAS),
+            queue_len: attributes.u32(ifla::TXQLEN)?,
+            address_mode: address_mode(attributes)?,
+        })
+    }
+
+    fn apply(&self, draft: &mut Draft, index: u32) -> Result<()> {
+        if let Some(mac) = self.mac {
+            draft.set_mac(index, mac)?;
+        }
+        if let Some(mtu) = self.mtu {
+            draft.set_mtu(index, mtu as usize)?;
+        }
+        if let Some(group) = self.group {
+            draft.set_group(index, group)?;
+        }
+        if let Some(name) = self.name {
+            draft.rename(index, name)?;
+        }
+        if let Some(alias) = self.alias {
+            draft.set_alias(index, alias)?;
+        }
+        if let Some(len) = self.queue_len {
+            draft.set_queue_len(index, len)?;
+        }
+        if let Some(mode) = self.address_mode {
+            draft.configure_v6(Whose::Interface(index), V6::AddrGenMode, mode)?;
+        }
+        Ok(())
+    }
+}
+
 /// `RTM_SETLINK`, and `RTM_NEWLINK`, which makes a link that is not there.
 pub(super) fn set(net: &Net, rights: &Rights, request: &Message, origin: Origin) -> Result<()> {
     let (body, attributes) = parse::<LinkBody>(request)?;
@@ -243,62 +380,108 @@ pub(super) fn set(net: &Net, rights: &Rights, request: &Message, origin: Origin)
         Err(Errno::ENODEV | Errno::EINVAL) if new && asked & nlm::CREATE != 0 => {
             return create(net, rights, &body, &attributes, origin)
         }
-        Err(Errno::EINVAL) if new => return Err(Errno::ENODEV.into()),
+        Err(Errno::EINVAL) if new => {
+            let group = attributes.u32(ifla::GROUP)?.ok_or(Errno::ENODEV)?;
+            return set_group(net, &config, group, &body, &attributes, origin);
+        }
         found => found?,
     };
     if new && asked & nlm::EXCL != 0 {
         return Err(Errno::EEXIST.into());
     }
-    let info = Attributes::new(attributes.get(ifla::LINKINFO).unwrap_or_default());
-    if (new && asked & nlm::REPLACE != 0) || info.get(info::DATA).is_some() {
+    if new && asked & nlm::REPLACE != 0 {
         return Err(Errno::EOPNOTSUPP.into());
     }
-    check(&attributes)?;
-    let (name, mac) = (name(&attributes)?, mac(&attributes)?);
-    let mtu = attributes.u32(ifla::MTU)?;
-    let mut index = found.index();
+    let edit = Edit::new(&attributes)?;
+    if let Some(linkinfo) = attributes.nested(ifla::LINKINFO).filter(|_| new) {
+        info::change(&found.interface, &linkinfo)?;
+    }
+    let mut interface = found.interface.clone();
     let target = destination(rights, &attributes)?;
-    let net = match &target {
-        Some(target) if **target != *net => {
-            let moved = links::relocate(&found.interface, target, name, origin)?;
-            index = moved.index;
-            target
-        }
-        _ => net,
-    };
-    net.change_from(Some(origin), |draft| {
-        if let Some(mac) = mac {
-            draft.set_mac(index, mac)?;
-        }
-        if let Some(mtu) = mtu {
-            draft.set_mtu(index, mtu as usize)?;
-        }
-        if let Some(name) = name {
-            draft.rename(index, name)?;
-        }
-        set_flags(draft, index, &body)
-    })
+    let mut net = net;
+    if let Some(target) = target.as_deref().filter(|target| **target != *net) {
+        interface = links::relocate(&interface, target, edit.name, origin)?;
+        net = target;
+    }
+    let index = interface.index;
+    net.change_from(Some(origin), |draft| edit.apply(draft, index))?;
+    if let Some(master) = attributes.u32(ifla::MASTER)? {
+        join(net, &interface, master)?;
+    }
+    net.change_from(Some(origin), |draft| set_flags(draft, index, &body))
 }
 
-/// What `body` and `attributes` want a new end of a `veth` to be like.
-fn wanted<'a>(body: &LinkBody, attributes: &Attributes<'a>) -> Result<Wanted<'a>> {
-    check(attributes)?;
-    let usual = links::unspecified();
-    let given = mac(attributes)?;
-    if given.is_some_and(|mac| mac.is_multicast() || mac.is_zero()) {
+/// Makes `interface` a port of the bridge `master`, or of none for zero.
+fn join(net: &Net, interface: &Interface, master: u32) -> Result<()> {
+    if master == 0 {
+        links::release(interface);
+        return Ok(());
+    }
+    let config = net.config();
+    let master = config.link(master).ok_or(Errno::EINVAL)?;
+    match links::enslave(interface, &master.interface) {
+        Err(Errno::ELOOP) => refuse(Errno::ELOOP, "Can not enslave a bridge to a bridge"),
+        joined => Ok(joined?),
+    }
+}
+
+/// Changes every link of `group` alike.
+fn set_group(
+    net: &Net,
+    config: &Config,
+    group: u32,
+    body: &LinkBody,
+    attributes: &Attributes,
+    origin: Origin,
+) -> Result<()> {
+    let mut edit = Edit::new(attributes)?;
+    (edit.group, edit.name) = (None, None);
+    let master = attributes.u32(ifla::MASTER)?;
+    for link in config.links.iter().filter(|link| link.group == group) {
+        let index = link.index();
+        net.change_from(Some(origin), |draft| edit.apply(draft, index))?;
+        if let Some(master) = master {
+            join(net, &link.interface, master)?;
+        }
+        net.change_from(Some(origin), |draft| set_flags(draft, index, body))?;
+    }
+    Ok(())
+}
+
+/// What a new link of some kind is like where its request says nothing.
+pub(super) struct Wants<'a> {
+    pub name: &'a [u8],
+    pub mac: Mac,
+    pub mtu: usize,
+}
+
+/// What `body` and `attributes` want a new link to be like.
+pub(super) fn wanted<'a>(
+    body: &LinkBody,
+    attributes: &Attributes<'a>,
+    usual: Wants<'a>,
+) -> Result<Wanted<'a>> {
+    let edit = Edit::new(attributes)?;
+    if edit.mac.is_some_and(|mac| !mac.is_unicast()) {
         return Err(Errno::EADDRNOTAVAIL.into());
     }
-    let mtu = attributes.u32(ifla::MTU)?;
+    let alias = edit.alias.unwrap_or_default();
+    if alias.len() >= MOST_ALIAS {
+        return Err(Errno::EINVAL.into());
+    }
     Ok(Wanted {
-        name: name(attributes)?.unwrap_or(usual.name),
+        name: edit.name.unwrap_or(usual.name),
         index: (body.index > 0).then_some(body.index as u32),
-        mac: given.unwrap_or(usual.mac),
-        mtu: mtu.map_or(usual.mtu, |mtu| mtu as usize),
+        mac: edit.mac.unwrap_or(usual.mac),
+        mtu: edit.mtu.map_or(usual.mtu, |mtu| mtu as usize),
+        group: edit.group.unwrap_or(0),
+        alias,
+        queue_len: edit.queue_len.unwrap_or(QUEUE_LEN),
     })
 }
 
-/// Makes a `veth`, the only kind of link there is to make. Its attributes
-/// hold a body and attributes for the other end.
+/// Makes a link of the kind the request names, and does the rest of what it
+/// asks; a link that cannot be as asked is not made.
 fn create(
     net: &Net,
     rights: &Rights,
@@ -306,32 +489,96 @@ fn create(
     attributes: &Attributes,
     origin: Origin,
 ) -> Result<()> {
-    let info = Attributes::new(attributes.get(ifla::LINKINFO).unwrap_or_default());
-    if info.string(info::KIND) != Some(b"veth") {
-        return Err(Errno::EOPNOTSUPP.into());
-    }
-    let one = wanted(body, attributes)?;
-    let data = Attributes::new(info.get(info::DATA).unwrap_or_default());
-    let (peer_body, peer) = match data.get(info::PEER) {
+    let linkinfo = attributes.nested(ifla::LINKINFO);
+    let Some(kind) = linkinfo.and_then(|linkinfo| linkinfo.string(info_kind::KIND)) else {
+        return refuse(Errno::EOPNOTSUPP, "Unknown device type");
+    };
+    let target = destination(rights, attributes)?;
+    let place = target.as_deref().unwrap_or(net);
+    let made = match kind {
+        b"veth" => create_veth(net, place, rights, body, attributes, origin)?,
+        kind => info::create((net, place), body, attributes, kind, origin)?,
+    };
+    let finish = || {
+        if let Some(mode) = address_mode(attributes)? {
+            let whose = Whose::Interface(made.index);
+            place.change(|draft| draft.configure_v6(whose, V6::AddrGenMode, mode))?;
+        }
+        place.change(|draft| set_flags(draft, made.index, body))?;
+        match attributes.u32(ifla::MASTER)? {
+            Some(master) if master != 0 => join(place, &made, master),
+            _ => Ok(()),
+        }
+    };
+    finish().inspect_err(|_| {
+        let _ = links::delete(&made, None);
+    })
+}
+
+/// Makes a `veth`, whose attributes hold a body and attributes for the other
+/// end.
+fn create_veth(
+    net: &Net,
+    place: &Net,
+    rights: &Rights,
+    body: &LinkBody,
+    attributes: &Attributes,
+    origin: Origin,
+) -> Result<Arc<Interface>> {
+    let usual = || Wants {
+        name: b"veth%d",
+        mac: veth::random_mac(),
+        mtu: ETHERNET_MTU,
+    };
+    let one = wanted(body, attributes, usual())?;
+    let linkinfo = attributes.nested(ifla::LINKINFO);
+    let data = linkinfo.and_then(|linkinfo| linkinfo.nested(info_kind::DATA));
+    let (peer_body, peer) = match data.and_then(|data| data.get(info_kind::PEER)) {
         None => (LinkBody::default(), &[][..]),
         Some(end) if end.len() < LinkBody::LEN => return Err(Errno::EINVAL.into()),
         Some(end) => (LinkBody::parse(end), &end[LinkBody::LEN..]),
     };
     let peer = Attributes::new(peer);
-    unsupported(&peer, &[ifla::LINKINFO])?;
-    let other = wanted(&peer_body, &peer)?;
-    let target = destination(rights, attributes)?;
+    unsupported(&peer, &[ifla::LINKINFO, ifla::MASTER])?;
+    let other = wanted(&peer_body, &peer, usual())?;
     let peer_target = destination(rights, &peer)?;
-    let place = target.as_deref().unwrap_or(net);
     let peer_place = peer_target.as_deref().unwrap_or(net);
     let made = links::add_veth((place, one), (peer_place, other), origin)?;
-    place.change(|draft| set_flags(draft, made.index, body))
+    if let (Some(end), true) = (made.peer(), peer_body.flags & flags::UP != 0) {
+        if let Some(end) = end.interface() {
+            peer_place.change(|draft| set_flags(draft, end.index, &peer_body))?;
+        }
+    }
+    Ok(made)
 }
 
 /// `RTM_DELLINK`.
 pub(super) fn delete(net: &Net, request: &Message, origin: Origin) -> Result<()> {
     let (body, attributes) = parse::<LinkBody>(request)?;
     let config = net.config();
+    if body.index <= 0 && attributes.get(ifla::IFNAME).is_none() {
+        let group = attributes.u32(ifla::GROUP)?.ok_or(Errno::EINVAL)?;
+        return delete_group(&config, group, origin);
+    }
     let found = find(&config, body.index, &attributes)?;
-    Ok(links::delete(&found.interface, origin)?)
+    Ok(links::delete(&found.interface, Some(origin))?)
+}
+
+/// Deletes every link of `group`, or none if one of them cannot be.
+fn delete_group(config: &Config, group: u32, origin: Origin) -> Result<()> {
+    let links = config.links.iter().filter(|link| link.group == group);
+    if links.clone().next().is_none() {
+        return Err(Errno::ENODEV.into());
+    }
+    if links
+        .clone()
+        .any(|link| matches!(link.interface.what(), What::Card))
+    {
+        return Err(Errno::EOPNOTSUPP.into());
+    }
+    for link in links {
+        // One may have gone with another.
+        let _ = links::delete(&link.interface, Some(origin));
+    }
+    Ok(())
 }

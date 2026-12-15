@@ -656,11 +656,8 @@ fn loopback(config: &Config, packet: Packet, out: &mut Queue) {
     lo.interface.count(Count::Sent(length));
     lo.interface.count(Count::Received(length));
     if out.net.packets.watched() {
-        let header = Header {
-            dst: Mac::ZERO,
-            src: Mac::ZERO,
-            ethertype: netdev::ethernet::ethertype_of(&packet),
-        };
+        let kind = netdev::ethernet::ethertype_of(&packet);
+        let header = Header::new(Mac::ZERO, Mac::ZERO, kind);
         for direction in [Direction::Outgoing, Direction::Host] {
             netdev::packet::tap(&lo.interface, &header, &packet, direction);
         }

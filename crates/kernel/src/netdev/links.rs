@@ -1,4 +1,5 @@
-//! Interfaces that come, go and move between network namespaces.
+//! Interfaces that come, go, stand on others and move between network
+//! namespaces.
 
 use alloc::{sync::Arc, vec::Vec};
 
@@ -6,13 +7,16 @@ use abi::Errno;
 use net::wire::ethernet::Mac;
 
 use super::{
-    config::Origin, neighbor, veth, Device, Interface, Kind, Link, Place, Port, ETHERNET_MTU,
-    MIN_MTU,
+    above::{self, MOST_LAYERS},
+    config::{Membership, Origin, QUEUE_LEN},
+    macvlan::mode,
+    neighbor, veth, Device, Interface, Kind, Link, Place, Port, What, ETHERNET_MTU, MIN_MTU,
 };
 use crate::{namespace::Net, sync::IrqSpinLock};
 
-/// Held by who makes, moves or deletes an interface, so that nobody comes
-/// upon one that is nowhere for the moment.
+/// Held by who makes, moves, joins or deletes an interface, so that nobody
+/// comes upon one that is nowhere for the moment, and what stands where
+/// changes one step at a time. What follows a change takes it never.
 static MOVING: IrqSpinLock<()> = IrqSpinLock::new(());
 
 /// What an interface is to be like.
@@ -24,6 +28,23 @@ pub struct Wanted<'a> {
     pub index: Option<u32>,
     pub mac: Mac,
     pub mtu: usize,
+    pub group: u32,
+    pub alias: &'a [u8],
+    pub queue_len: u32,
+}
+
+impl Default for Wanted<'_> {
+    fn default() -> Self {
+        Wanted {
+            name: b"dev%d",
+            index: None,
+            mac: Mac::ZERO,
+            mtu: ETHERNET_MTU,
+            group: 0,
+            alias: &[],
+            queue_len: QUEUE_LEN,
+        }
+    }
 }
 
 /// Puts `port` into `net`, down.
@@ -51,7 +72,11 @@ fn attach(
             mac: wanted.mac,
             port: port.clone(),
         });
-        draft.add_link(Link::new(interface.clone(), wanted.mtu));
+        let mut link = Link::new(interface.clone(), wanted.mtu);
+        link.group = wanted.group;
+        link.alias = wanted.alias.into();
+        link.queue_len = wanted.queue_len;
+        draft.add_link(link);
         Ok(interface)
     })
 }
@@ -68,9 +93,9 @@ pub fn add_ethernet(
     let port = Arc::new(Port::new(Kind::Ethernet, max_mtu, Some(device)));
     let wanted = Wanted {
         name: b"eth%d",
-        index: None,
         mac,
         mtu: mtu.clamp(MIN_MTU, max_mtu),
+        ..Wanted::default()
     };
     let _moving = MOVING.lock();
     let added = attach(&Net::INITIAL, &port, &wanted, None);
@@ -92,39 +117,225 @@ pub fn add_veth(
     })
 }
 
+/// Adds an interface that is no card, above the one it stands on, if it
+/// does: `ENODEV` if that is gone, `EEXIST` for a VLAN that has its
+/// interface there, `EBUSY` for a station on the port of a bridge, and
+/// `EMLINK` when too many would stand on each other.
+pub fn add(
+    net: &Net,
+    port: &Arc<Port>,
+    wanted: &Wanted,
+    origin: Option<Origin>,
+) -> Result<Arc<Interface>, Errno> {
+    let _moving = MOVING.lock();
+    let below = port.below();
+    for lower in &below {
+        let link = lower.link().ok_or(Errno::ENODEV)?;
+        if above::depth(port) > MOST_LAYERS {
+            return Err(Errno::EMLINK);
+        }
+        let over = lower.above();
+        let over = over.as_deref();
+        match port.what() {
+            What::Vlan(vlan) => {
+                if over.is_some_and(|above| above.vlan(vlan.protocol, vlan.id).is_some()) {
+                    return Err(Errno::EEXIST);
+                }
+                if wanted.mtu > link.mtu {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            What::Macvlan(macvlan) => {
+                if over.is_some_and(|above| above.bridge.is_some()) {
+                    return Err(Errno::EBUSY);
+                }
+                let mut others = over.iter().flat_map(|above| &above.macvlans);
+                let alone = |port: &Arc<Port>| matches!(port.what(), What::Macvlan(m) if m.mode() == mode::PASSTHRU);
+                let wants_alone = macvlan.mode() == mode::PASSTHRU;
+                if others.clone().any(alone) || wants_alone && others.next().is_some() {
+                    return Err(Errno::EINVAL);
+                }
+                if wanted.mtu > link.mtu {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            _ => {}
+        }
+    }
+    let interface = attach(net, port, wanted, origin)?;
+    for lower in &below {
+        lower.change_above(|above| match port.what() {
+            What::Macvlan(_) => above.macvlans.push(port.clone()),
+            _ => above.vlans.push(port.clone()),
+        });
+        ask(port, lower, true);
+        port.set_carrier(lower.is_up() && lower.carrier());
+    }
+    Ok(interface)
+}
+
+/// Asks `lower` for the frames `upper`, which stands on it, needs beside
+/// those of its own address, or for them no more.
+fn ask(upper: &Port, lower: &Port, more: bool) {
+    match upper.what() {
+        What::Vlan(vlan) => vlan.ask(more),
+        What::Macvlan(_) => above::ask_below(lower, Membership::Unicast, more),
+        _ => {}
+    }
+}
+
+/// Makes `interface` a port of the bridge `master`, in the same namespace;
+/// it leaves the one it is a port of first.
+pub fn enslave(interface: &Interface, master: &Interface) -> Result<(), Errno> {
+    let _moving = MOVING.lock();
+    let port = &interface.port;
+    let bridge = above::bridge_of(master).ok_or(Errno::EOPNOTSUPP)?;
+    if port.interface().is_none() || master.port.interface().is_none() {
+        return Err(Errno::ENODEV);
+    }
+    if let Some((held, number)) = port.bridge() {
+        if Arc::ptr_eq(&held, &master.port) {
+            return Ok(());
+        }
+        release_from(port, &held, number);
+    }
+    if interface.kind != Kind::Ethernet {
+        return Err(Errno::EINVAL);
+    }
+    if above::bridge_of(port).is_some() {
+        return Err(Errno::ELOOP);
+    }
+    if above::stands_on(port, &master.port) {
+        return Err(Errno::EBUSY);
+    }
+    if port.above().is_some_and(|above| !above.macvlans.is_empty()) {
+        return Err(Errno::EBUSY);
+    }
+    if above::depth(port) + 1 + above::height(&master.port) > MOST_LAYERS {
+        return Err(Errno::EMLINK);
+    }
+    let number = bridge.add(port)?;
+    port.change_above(|above| above.bridge = Some((master.port.clone(), number)));
+    let _ = interface.net.change(|draft| {
+        draft.ask(interface.index, Membership::Promiscuous, true)?;
+        draft.set_master(interface.index, master.index)
+    });
+    bridge.refresh();
+    Ok(())
+}
+
+/// Takes `interface` from the bridge it is a port of; whether it was one.
+pub fn release(interface: &Interface) -> bool {
+    let _moving = MOVING.lock();
+    release_port(&interface.port)
+}
+
+fn release_port(port: &Port) -> bool {
+    let held = port.bridge();
+    if let Some((bridge, number)) = &held {
+        release_from(port, bridge, *number);
+    }
+    held.is_some()
+}
+
+fn release_from(port: &Port, bridge: &Port, number: u16) {
+    port.change_above(|above| above.bridge = None);
+    if let Some(bridge) = above::bridge_of(bridge) {
+        bridge.remove(number);
+    }
+    if let Some(interface) = port.interface() {
+        let _ = interface.net.change(|draft| {
+            draft.ask(interface.index, Membership::Promiscuous, false)?;
+            draft.set_master(interface.index, 0)
+        });
+    }
+}
+
+/// Has those that depend on `interface` follow it, after it came up or
+/// went down as `turned` says, or has another address or MTU.
+pub(super) fn changed(interface: &Interface, turned: Option<bool>) {
+    if turned.is_some() {
+        veth::changed(&interface.port);
+    }
+    match interface.what() {
+        What::Bridge(bridge) => bridge.refresh(),
+        What::Vlan(vlan) if interface.port.interface().is_some() => vlan.ask(true),
+        _ => {}
+    }
+    above::follow(&interface.port, turned);
+}
+
 /// Takes `interface` out of its namespace.
 fn detach(interface: &Interface, origin: Option<Origin>) -> Result<Link, Errno> {
     let net = &interface.net;
     net.change_from(origin, |draft| draft.remove_link(interface.index))
 }
 
-/// Deletes a `veth` with its other end. Only those are made, so only those
-/// go: `EOPNOTSUPP` for another interface.
-pub fn delete(interface: &Interface, origin: Origin) -> Result<(), Errno> {
-    let peer = interface.peer().ok_or(Errno::EOPNOTSUPP)?;
+/// Deletes an interface that is no card, with those that stand on it and the
+/// other end of a `veth`: `EOPNOTSUPP` for a card and for `lo`.
+pub fn delete(interface: &Interface, origin: Option<Origin>) -> Result<(), Errno> {
+    if matches!(interface.what(), What::Card) {
+        return Err(Errno::EOPNOTSUPP);
+    }
     let _moving = MOVING.lock();
-    detach(interface, Some(origin))?;
-    remove(&peer);
+    if !dismantle(&interface.port, origin) {
+        return Err(Errno::ENODEV);
+    }
     Ok(())
 }
 
-/// Takes `port` out of where it is.
-fn remove(port: &Port) {
-    if let Some(interface) = port.interface() {
-        let _ = detach(&interface, None);
+/// Takes `port` out of where it is for good, after those that stand on it;
+/// whether it was anywhere.
+fn dismantle(port: &Port, origin: Option<Origin>) -> bool {
+    if let Some(above) = port.above() {
+        for upper in above.vlans.iter().chain(&above.macvlans) {
+            dismantle(upper, None);
+        }
     }
+    release_port(port);
+    if let What::Bridge(bridge) = port.what() {
+        for member in bridge.members() {
+            release_port(&member);
+        }
+    }
+    let Some(interface) = port.interface() else {
+        return false;
+    };
+    if detach(&interface, origin).is_err() {
+        return false;
+    }
+    match port.what() {
+        What::Bridge(bridge) => bridge.end(),
+        What::Veth => {
+            if let Some(peer) = port.peer() {
+                dismantle(&peer, None);
+            }
+        }
+        _ => {
+            for lower in port.below() {
+                ask(port, &lower, false);
+                let others = |upper: &Arc<Port>| !core::ptr::eq(&**upper, port);
+                lower.change_above(|above| {
+                    above.vlans.retain(others);
+                    above.macvlans.retain(others);
+                });
+            }
+        }
+    }
+    true
 }
 
 /// Moves `interface` to `net`, where it is down and without addresses. It
-/// keeps its index if that is free there, and its name; when that is taken,
-/// it gets `name`, or it stays with `EEXIST`.
+/// keeps its index if that is free there, its name, and those that stand on
+/// it, but leaves its bridge; when its name is taken, it gets `name`, or it
+/// stays with `EEXIST`. `lo` and bridges stay where they are: `EINVAL`.
 pub fn relocate(
     interface: &Interface,
     net: &Net,
     name: Option<&[u8]>,
     origin: Origin,
 ) -> Result<Arc<Interface>, Errno> {
-    if interface.kind == Kind::Loopback {
+    if interface.kind == Kind::Loopback || above::bridge_of(interface).is_some() {
         return Err(Errno::EINVAL);
     }
     let _moving = MOVING.lock();
@@ -138,54 +349,63 @@ pub fn relocate(
             name
         }
     };
+    release_port(&interface.port);
     let link = detach(interface, Some(origin))?;
     let wanted = Wanted {
         name,
         index: config.link(link.index()).is_none().then(|| link.index()),
         mac: link.interface.mac,
         mtu: link.mtu,
+        group: 0,
+        alias: &link.alias,
+        queue_len: link.queue_len,
     };
     let moved = attach(net, &interface.port, &wanted, Some(origin));
-    veth::changed(&interface.port);
+    settle(&interface.port);
     moved
 }
 
-/// Takes the interfaces out of `net`, whose last hold went: a `veth` is
-/// gone with its other end, and a card goes back to the first namespace.
+/// Has those joined with `port`, which went elsewhere, follow, and asks it
+/// again for what those that stand on it need.
+fn settle(port: &Port) {
+    veth::changed(port);
+    if let Some(above) = port.above() {
+        for upper in above.vlans.iter().chain(&above.macvlans) {
+            if !matches!(upper.what(), What::Vlan(vlan) if !vlan.asks()) {
+                above::ask_below(port, Membership::Unicast, true);
+            }
+        }
+    }
+    above::follow(port, Some(false));
+}
+
+/// Takes the interfaces out of `net`, whose last hold went: a card goes back
+/// to the first namespace, and the others are gone.
 pub fn end(net: &Net) {
     let _moving = MOVING.lock();
     let links: Vec<Link> = net.config().links.clone();
+    for link in &links {
+        if !matches!(link.interface.what(), What::Card) {
+            dismantle(&link.interface.port, None);
+        }
+    }
     for link in links {
         let interface = &link.interface;
         if interface.kind == Kind::Loopback || detach(interface, None).is_err() {
             continue;
         }
-        match interface.peer() {
-            Some(peer) => remove(&peer),
-            None => {
-                let initial = &Net::INITIAL;
-                let own = interface.name.as_bytes();
-                let free = initial.config().free_name(own).is_ok();
-                let wanted = Wanted {
-                    name: if free { own } else { b"dev%d" },
-                    index: None,
-                    mac: interface.mac,
-                    mtu: link.mtu.max(MIN_MTU),
-                };
-                let _ = attach(initial, &interface.port, &wanted, None);
-            }
-        }
+        let initial = &Net::INITIAL;
+        let own = interface.name.as_bytes();
+        let free = initial.config().free_name(own).is_ok();
+        let wanted = Wanted {
+            name: if free { own } else { b"dev%d" },
+            mac: interface.mac,
+            mtu: link.mtu.max(MIN_MTU),
+            ..Wanted::default()
+        };
+        let _ = attach(initial, &interface.port, &wanted, None);
+        settle(&interface.port);
     }
     net.stop();
     neighbor::end(net);
-}
-
-/// What a `veth` is to be like for who said nothing.
-pub fn unspecified() -> Wanted<'static> {
-    Wanted {
-        name: b"veth%d",
-        index: None,
-        mac: veth::random_mac(),
-        mtu: ETHERNET_MTU,
-    }
 }

@@ -9,6 +9,8 @@
 //! SLAAC addresses, segmentation of TCP super-segments and partial
 //! checksums for a device, the header virtio and TUN devices say so in, the
 //! settings of interfaces, and the netlink messages that configure them.
+//! A bridge forwards frames between such cards by where it heard each
+//! station, and by VLAN.
 //!
 //! Nothing here locks, sleeps or reads a clock. The kernel owns the sockets,
 //! their locks and the timers, and calls in with the time; the host tests
@@ -24,6 +26,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod bridge;
 pub mod bytes;
 pub mod checksum;
 pub mod conf;

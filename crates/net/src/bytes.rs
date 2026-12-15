@@ -342,6 +342,28 @@ impl Packet {
             .expect("a buffer of one owner")
     }
 
+    /// Puts `bytes`, a few, in front.
+    pub fn prepend(&mut self, bytes: &[u8]) {
+        let len = self.head_len + bytes.len();
+        if len > HEAD {
+            let whole = [bytes, &self.to_wire()].concat();
+            self.payload = Payload::from_bytes(Bytes::from_vec(whole));
+            self.head_len = 0;
+            return;
+        }
+        self.head.copy_within(..self.head_len, bytes.len());
+        self.head[..bytes.len()].copy_from_slice(bytes);
+        self.head_len = len;
+    }
+
+    /// Drops the first `count` bytes.
+    pub fn advance(&mut self, count: usize) {
+        let of_head = count.min(self.head_len);
+        self.head.copy_within(of_head..self.head_len, 0);
+        self.head_len -= of_head;
+        self.payload.advance(count - of_head);
+    }
+
     pub fn len(&self) -> usize {
         self.head_len + self.payload.len()
     }
@@ -522,6 +544,21 @@ mod tests {
         drop(shared);
         assert_eq!(bytes.append(b"efghij"), 4);
         assert_eq!(bytes.as_slice(), b"abcdefgh");
+    }
+
+    #[test]
+    fn bytes_go_in_front() {
+        let tail = Payload::from_bytes(Bytes::copy_from(&[9; 10]));
+        for head in [0, 3, HEAD - 1, HEAD] {
+            let mut packet = Packet::new(&[7; HEAD][..head], tail.clone(), Checksum::Valid);
+            packet.prepend(&[1, 2]);
+            let expected = [&[1, 2][..], &[7; HEAD][..head], &[9; 10]].concat();
+            assert_eq!(packet.to_wire(), expected);
+            packet.advance(2);
+            assert_eq!(packet.to_wire(), expected[2..]);
+            packet.advance(head + 1);
+            assert_eq!(packet.to_wire(), [9; 9]);
+        }
     }
 
     #[test]

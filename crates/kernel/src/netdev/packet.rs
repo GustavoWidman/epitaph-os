@@ -23,7 +23,7 @@ use abi::{
 use cred::Capability;
 use net::{
     bytes::Checksum,
-    wire::ethernet::{self, ethertype, Header, Mac},
+    wire::ethernet::{self, ethertype, Header, Mac, Tag},
     Bytes, Packet, View,
 };
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
@@ -78,6 +78,8 @@ const MREQ_MAX: usize = 40;
 const STATUS_USER: u32 = 1 << 0;
 const STATUS_CSUM_NOT_READY: u32 = 1 << 3;
 const STATUS_CSUM_VALID: u32 = 1 << 7;
+/// The tag and its protocol are there.
+const STATUS_VLAN_VALID: u32 = 1 << 4 | 1 << 6;
 
 /// Where a socket is bound and what it takes there.
 #[derive(Clone)]
@@ -175,8 +177,13 @@ fn deliver(
         return;
     };
     let protocol = protocol_of(header, packet);
+    // As from Linux, a tag is beside the frame, not in it.
     let mut link_header = [0u8; ethernet::HEADER];
-    header.emit(&mut link_header);
+    Header {
+        tag: None,
+        ..*header
+    }
+    .emit(&mut link_header);
     for hook in hooks.iter() {
         let socket = &hook.socket;
         if !hook.takes(interface.index, protocol, direction)
@@ -184,7 +191,10 @@ fn deliver(
         {
             continue;
         }
-        let offset = if socket.raw { ethernet::HEADER } else { 0 };
+        let offset = match socket.raw {
+            true => interface.kind.header_len(),
+            false => 0,
+        };
         let seen = Seen {
             view: View::new(&link_header[..offset], packet),
             protocol,
@@ -201,6 +211,7 @@ fn deliver(
             from: address(protocol, Some(interface), direction as u8, header.src),
             checksum: checksum_status(interface, packet, direction),
             network_offset: offset as u16,
+            tag: header.tag,
         });
     }
 }
@@ -218,7 +229,7 @@ fn protocol_of(header: &Header, packet: &Packet) -> u16 {
 
 /// What `tp_status` says of a packet's checksums.
 fn checksum_status(interface: &Interface, packet: &Packet, direction: Direction) -> u32 {
-    let received = direction != Direction::Outgoing && interface.kind == Kind::Ethernet;
+    let received = direction != Direction::Outgoing && interface.kind != Kind::Loopback;
     match packet.checksum {
         Checksum::Missing => STATUS_CSUM_NOT_READY,
         Checksum::Valid if received => STATUS_CSUM_VALID,
@@ -235,8 +246,10 @@ fn address(protocol: u16, interface: Option<&Interface>, kind: u8, mac: Mac) -> 
     if let Some(interface) = interface {
         out[4..8].copy_from_slice(&(interface.index as i32).to_ne_bytes());
         out[8..10].copy_from_slice(&interface.kind.hardware_type().to_ne_bytes());
-        out[11] = MAC_LEN as u8;
-        out[ADDRESS_AT..ADDRESS_AT + MAC_LEN].copy_from_slice(&mac.0);
+        if interface.kind != Kind::Bare {
+            out[11] = MAC_LEN as u8;
+            out[ADDRESS_AT..ADDRESS_AT + MAC_LEN].copy_from_slice(&mac.0);
+        }
     }
     out[10] = kind;
     out
@@ -251,6 +264,7 @@ struct Frame {
     checksum: u32,
     /// Where the packet starts in `data`.
     network_offset: u16,
+    tag: Option<Tag>,
 }
 
 impl Frame {
@@ -261,13 +275,15 @@ impl Frame {
     /// The frame's `struct tpacket_auxdata`.
     fn auxdata(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(20);
-        out.extend((STATUS_USER | self.checksum).to_ne_bytes());
+        let tagged = self.tag.map_or(0, |_| STATUS_VLAN_VALID);
+        out.extend((STATUS_USER | self.checksum | tagged).to_ne_bytes());
         out.extend((self.length as u32).to_ne_bytes());
         out.extend((self.data.len() as u32).to_ne_bytes());
         out.extend(0u16.to_ne_bytes());
         out.extend(self.network_offset.to_ne_bytes());
-        // No VLAN tag.
-        out.extend([0; 4]);
+        let (control, protocol) = self.tag.map_or((0, 0), |tag| (tag.control, tag.protocol));
+        out.extend(control.to_ne_bytes());
+        out.extend(protocol.to_ne_bytes());
         out
     }
 }
@@ -636,7 +652,10 @@ impl LinkSocket for PacketSocket {
             return Err(Errno::ENETDOWN);
         }
         let ethernet = link.interface.kind == Kind::Ethernet;
-        let header_len = if self.raw { ethernet::HEADER } else { 0 };
+        let header_len = match self.raw {
+            true => link.interface.kind.header_len(),
+            false => 0,
+        };
         // Of a whole header at least, or of something to put one before.
         let shortest = header_len.max(1);
         let longest = link.mtu + header_len;
@@ -653,17 +672,19 @@ impl LinkSocket for PacketSocket {
         if data.len() < shortest {
             return Err(Errno::EINVAL);
         }
-        let header = if self.raw {
-            Header::parse(&data).map_err(|_| Errno::EINVAL)?
+        let (header, header_len) = if header_len > 0 {
+            let header = Header::parse(&data).map_err(|_| Errno::EINVAL)?;
+            (header, header.len())
         } else {
-            Header {
-                dst: dst.unwrap_or(Mac::ZERO),
-                src: link.interface.mac,
-                ethertype: protocol,
-            }
+            let protocol = match (protocol, data[0] >> 4) {
+                (0, 4) => ethertype::IPV4,
+                (0, 6) => ethertype::IPV6,
+                _ => protocol,
+            };
+            let dst = dst.unwrap_or(Mac::ZERO);
+            (Header::new(dst, link.interface.mac, protocol), 0)
         };
-        let tagged = ethernet && header.ethertype == ethertype::VLAN;
-        if data.len() > longest && !tagged {
+        if data.len() > longest && !(ethernet && header.tag.is_some()) {
             return Err(Errno::EMSGSIZE);
         }
         let data = Bytes::from_vec(data);
