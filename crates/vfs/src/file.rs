@@ -51,6 +51,12 @@ pub trait FileOps: Send + Sync + Any {
         None
     }
 
+    /// Whether `lseek` works and stays at 0, as on `/dev/null`, for a file
+    /// without a size.
+    fn seeks_nowhere(&self) -> bool {
+        false
+    }
+
     /// Reads at `offset` of a file that has a [`FileOps::size`].
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
         Err(Errno::ESPIPE)
@@ -893,6 +899,7 @@ impl OpenFile {
     pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         let size = match &self.io {
             Io::Path => return Err(Errno::EBADF),
+            Io::Ops(_, ops) if ops.seeks_nowhere() => return Ok(0),
             Io::Ops(_, ops) => ops.size().ok_or(Errno::ESPIPE)? as i64,
             Io::Inode(_) => self.inode_of_path()?.metadata().size as i64,
         };

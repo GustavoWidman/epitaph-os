@@ -10,6 +10,10 @@ const ALWAYS_READY: PollEvents =
 pub struct Null;
 
 impl FileOps for Null {
+    fn seeks_nowhere(&self) -> bool {
+        true
+    }
+
     fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> vfs::Result<usize> {
         Ok(0)
     }
@@ -29,6 +33,10 @@ pub struct Zero;
 static ZEROES: [u8; 4096] = [0; 4096];
 
 impl FileOps for Zero {
+    fn seeks_nowhere(&self) -> bool {
+        true
+    }
+
     fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         buf.fill(0);
         Ok(buf.len())
@@ -70,6 +78,10 @@ impl FileOps for Zero {
 pub struct Random;
 
 impl FileOps for Random {
+    fn seeks_nowhere(&self) -> bool {
+        true
+    }
+
     fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         random::fill(buf);
         Ok(buf.len())
