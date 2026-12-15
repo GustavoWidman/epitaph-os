@@ -362,7 +362,9 @@ fn timeval(time: Duration) -> Timeval {
 
 /// `struct rusage` of `usage`. What Epitaph does not count reads as zero.
 fn rusage_of(usage: Usage) -> Rusage {
-    let Events { faults, switches } = usage.events;
+    let Events {
+        faults, switches, ..
+    } = usage.events;
     Rusage {
         ru_utime: timeval(Duration::from_nanos(usage.time.user)),
         ru_stime: timeval(Duration::from_nanos(usage.time.system)),

@@ -232,6 +232,12 @@ impl Trace {
         self.is_attached() && (self.state.lock().link.as_ref()).is_some_and(|link| !link.privileged)
     }
 
+    /// The user registers of a thread that stands, as its tracer left them.
+    pub(super) fn shown_frame(&self) -> Option<TrapFrame> {
+        let state = self.state.lock();
+        Some(state.registers.as_ref()?.frame)
+    }
+
     fn has_option(&self, option: TraceOptions) -> bool {
         self.is_attached()
             && (self.state.lock().link.as_ref()).is_some_and(|link| link.options.contains(option))

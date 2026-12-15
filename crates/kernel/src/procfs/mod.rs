@@ -10,8 +10,10 @@ mod memory;
 pub mod mounts;
 mod pid;
 mod system;
+mod thread;
 mod view;
 
+use self::pid::Scope;
 use self::view::View;
 pub use self::{
     mounts::changed as mounts_changed,
@@ -93,7 +95,13 @@ enum Dir {
     Root,
     /// A directory of fixed system files, such as `/proc/sys/kernel`.
     Table(&'static Table),
+    /// `/proc/<pid>`, where a thread that is not the first of its process
+    /// has one too, though no listing shows it.
     Pid(Pid),
+    /// `/proc/<pid>/task`.
+    Tasks(Pid),
+    /// `/proc/<pid>/task/<tid>`, of this thread.
+    Thread(Pid),
     Fds(Pid),
     FdInfos(Pid),
     Namespaces(Pid),
@@ -289,6 +297,8 @@ impl Node {
             Node::Dir(Dir::Net(pid)) => pid_ino(pid, 5),
             Node::File(File::Net(pid, index)) => pid_ino(pid, 0xc0 + index as u64),
             Node::Link(Link::Namespace(pid, index)) => pid_ino(pid, 0x80 + index as u64),
+            Node::Dir(Dir::Tasks(pid)) => pid_ino(pid, 6),
+            Node::Dir(Dir::Thread(tid)) => pid_ino(tid, 7),
             Node::File(File::Pid(pid, file)) => pid_ino(pid, 0x10 + file as u64),
             Node::Link(Link::Pid(pid, link)) => pid_ino(pid, 0x40 + link as u64),
             Node::Link(Link::Fd(pid, fd)) => pid_ino(pid, 0x1000 + fd as u64),
@@ -334,7 +344,8 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Fds(_)) => (0o500, 2),
             Node::Dir(Dir::Namespaces(_)) => (0o511, 2),
             Node::Dir(_) => (0o555, 2),
-            Node::File(File::Pid(_, pid::File::Environ) | File::Own { .. }) => (0o400, 1),
+            Node::File(File::Pid(_, file)) => (pid::permissions(file), 1),
+            Node::File(File::Own { .. }) => (0o400, 1),
             Node::File(File::Trigger { .. }) => (0o200, 1),
             _ if node.writable() => (0o644, 1),
             Node::File(_) => (0o444, 1),
@@ -344,7 +355,12 @@ impl Inode for ProcInode {
             .process
             .as_ref()
             .and_then(Weak::upgrade)
-            .filter(|process| matches!(node, Node::Dir(Dir::Pid(_))) || process.dumpable())
+            .filter(|process| {
+                matches!(
+                    node,
+                    Node::Dir(Dir::Pid(_) | Dir::Tasks(_) | Dir::Thread(_))
+                ) || process.dumpable()
+            })
             .map(|process| {
                 let cred = process.cred();
                 (cred.euid, cred.egid)
@@ -380,7 +396,10 @@ impl Inode for ProcInode {
     /// administers a network sets what holds for that.
     fn grants(&self, _access: Access) -> bool {
         match self.node {
-            Node::Dir(Dir::Fds(pid)) => pid == current().process().pid(),
+            Node::Dir(Dir::Fds(_)) => {
+                let caller = Arc::downgrade(current().process());
+                self.process.as_ref().is_some_and(|it| it.ptr_eq(&caller))
+            }
             Node::File(File::Limit { .. }) => process::cred().capable_here(Capability::SysResource),
             Node::File(File::NetSetting { .. }) => Net::current().allows(Capability::NetAdmin),
             _ => false,
@@ -411,8 +430,12 @@ impl Inode for ProcInode {
     }
 
     fn open(&self, _cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
-        if let Node::File(File::Own { open, .. }) = self.node {
-            return open().map(Some);
+        match self.node {
+            Node::File(File::Own { open, .. }) => return open().map(Some),
+            Node::File(File::Pid(pid, pid::File::Mem)) => {
+                return Ok(Some(Arc::new(pid::open_memory(pid)?)));
+            }
+            _ => {}
         }
         Ok(Some(Arc::new(Opened {
             inode: self.clone(),
@@ -446,14 +469,17 @@ impl Inode for ProcInode {
                 b"mounts" if !self.view.only_processes() => Node::Link(Link::Mounts),
                 b"net" if !self.view.only_processes() => Node::Link(Link::Net),
                 _ => {
-                    let number = |number| process::find(self.view.namespace.id(number)?);
-                    match parse_pid(name).and_then(number) {
-                        Some(found) => {
+                    let named = |number| {
+                        let pid = self.view.namespace.id(number)?;
+                        Some((pid, pid::find(pid)?))
+                    };
+                    match parse_pid(name).and_then(named) {
+                        Some((pid, found)) => {
                             if !self.view.shows(&found) {
                                 return Err(Errno::ENOENT);
                             }
                             process = Some(Arc::downgrade(&found));
-                            Node::Dir(Dir::Pid(found.pid()))
+                            Node::Dir(Dir::Pid(pid))
                         }
                         None if self.view.only_processes() => return Err(Errno::ENOENT),
                         None => table_entry(&system::ROOT, name)?,
@@ -461,7 +487,15 @@ impl Inode for ProcInode {
                 }
             },
             Node::Dir(Dir::Table(table)) => table_entry(table, name)?,
-            Node::Dir(Dir::Pid(pid)) => pid::lookup(pid, name)?,
+            Node::Dir(Dir::Pid(pid)) => pid::lookup(pid, Scope::Process, name)?,
+            Node::Dir(Dir::Thread(tid)) => pid::lookup(tid, Scope::Thread, name)?,
+            Node::Dir(Dir::Tasks(pid)) => {
+                let process = pid::find(pid).ok_or(Errno::ENOENT)?;
+                let tid = parse_pid(name)
+                    .and_then(|number| self.view.namespace.id(number))
+                    .filter(|tid| pid::tids(&process).contains(tid));
+                Node::Dir(Dir::Thread(tid.ok_or(Errno::ENOENT)?))
+            }
             Node::Dir(Dir::Fds(pid)) => {
                 let fd = parse_pid(name).ok_or(Errno::ENOENT)?;
                 pid::files(pid)?.get(fd).map_err(|_| Errno::ENOENT)?;
@@ -520,7 +554,15 @@ impl Inode for ProcInode {
                 }
             }
             Node::Dir(Dir::Table(table)) => entries.extend(table_entries(table)),
-            Node::Dir(Dir::Pid(pid)) => entries.extend(pid::entries(pid)),
+            Node::Dir(Dir::Pid(pid)) => entries.extend(pid::entries(pid, Scope::Process)),
+            Node::Dir(Dir::Thread(tid)) => entries.extend(pid::entries(tid, Scope::Thread)),
+            Node::Dir(Dir::Tasks(pid)) => {
+                for tid in pid::tids(&*pid::find(pid).ok_or(Errno::ENOENT)?) {
+                    let number = self.view.namespace.shown(tid);
+                    let directory = Node::Dir(Dir::Thread(tid));
+                    entries.push((format!("{number}").into_bytes(), directory));
+                }
+            }
             Node::Dir(Dir::Fds(pid)) => {
                 for (fd, _) in pid::files(pid)?.open_files() {
                     entries.push((format!("{fd}").into_bytes(), Node::Link(Link::Fd(pid, fd))));

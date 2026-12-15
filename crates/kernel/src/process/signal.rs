@@ -651,6 +651,14 @@ pub fn pending_set() -> u64 {
     set
 }
 
+impl Thread {
+    /// The signals that wait for the thread, and for its process.
+    pub fn pending_sets(&self) -> (u64, u64) {
+        let own = self.with_signals(|signals| signals.pending.set());
+        (own, self.process().pending.lock().set())
+    }
+}
+
 /// Signal number `index` of those that `thread`, or its process if `shared`,
 /// has yet to take, in the order they came.
 pub fn nth_pending(thread: &Thread, shared: bool, index: usize) -> Option<Siginfo> {

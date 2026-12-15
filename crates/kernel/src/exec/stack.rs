@@ -110,6 +110,11 @@ pub(super) fn build(
     }
     auxv.push((AuxType::AT_NULL, 0));
 
+    stack.space.image_mut().auxv = auxv
+        .iter()
+        .flat_map(|(kind, value)| [kind.0, *value])
+        .flat_map(u64::to_le_bytes)
+        .collect();
     let mut words = Vec::with_capacity(3 + argv.len() + envp.len() + 2 * auxv.len());
     words.push(argv.len() as u64);
     words.extend(&argv);

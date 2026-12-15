@@ -143,6 +143,8 @@ pub struct Image {
     pub args: Range<u64>,
     /// Where the environment strings lie, `/proc/<pid>/environ`.
     pub env: Range<u64>,
+    /// The auxiliary vector, `/proc/<pid>/auxv`.
+    pub auxv: Vec<u8>,
 }
 
 impl AddressSpace {

@@ -82,7 +82,9 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         drop((released, mm));
         thread.leave_semaphores();
 
-        *process.last_comm.lock() = thread.padded_comm();
+        if thread.tid() == process.pid {
+            *process.last_comm.lock() = thread.padded_comm();
+        }
         trace::retire(current.task());
         let lingers = trace::end(thread, status);
         let last = process.remove_thread(current.task(), thread, lingers);

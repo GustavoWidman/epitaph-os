@@ -50,7 +50,7 @@ use self::{attr::XattrTarget, remote::Direction};
 use crate::{
     arch::{TrapFrame, UserFrame},
     log,
-    process::{current, trace, Restart},
+    process::{count_read, count_write, current, trace, Restart},
     profile::{self, Work},
     uring,
 };
@@ -104,18 +104,18 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
     let fd = |raw: u64| raw as i32;
     let path_xattr = |path: u64, follow: bool| XattrTarget::Path { path, follow };
     match call.sysno {
-        Sysno::read => rw::read(fd(a0), a1, a2),
-        Sysno::write => rw::write(fd(a0), a1, a2),
-        Sysno::readv => rw::readv(fd(a0), a1, a2),
-        Sysno::writev => rw::writev(fd(a0), a1, a2),
-        Sysno::pread64 => rw::pread64(fd(a0), a1, a2, a3 as i64),
-        Sysno::pwrite64 => rw::pwrite64(fd(a0), a1, a2, a3 as i64),
+        Sysno::read => count_read(rw::read(fd(a0), a1, a2)),
+        Sysno::write => count_write(rw::write(fd(a0), a1, a2)),
+        Sysno::readv => count_read(rw::readv(fd(a0), a1, a2)),
+        Sysno::writev => count_write(rw::writev(fd(a0), a1, a2)),
+        Sysno::pread64 => count_read(rw::pread64(fd(a0), a1, a2, a3 as i64)),
+        Sysno::pwrite64 => count_write(rw::pwrite64(fd(a0), a1, a2, a3 as i64)),
         // The high half of the offset, the argument after it, is for 32-bit
         // programs.
-        Sysno::preadv => rw::preadv(fd(a0), a1, a2, a3 as i64),
-        Sysno::pwritev => rw::pwritev(fd(a0), a1, a2, a3 as i64),
-        Sysno::preadv2 => rw::preadv2(fd(a0), a1, a2, a3 as i64, a5 as u32),
-        Sysno::pwritev2 => rw::pwritev2(fd(a0), a1, a2, a3 as i64, a5 as u32),
+        Sysno::preadv => count_read(rw::preadv(fd(a0), a1, a2, a3 as i64)),
+        Sysno::pwritev => count_write(rw::pwritev(fd(a0), a1, a2, a3 as i64)),
+        Sysno::preadv2 => count_read(rw::preadv2(fd(a0), a1, a2, a3 as i64, a5 as u32)),
+        Sysno::pwritev2 => count_write(rw::pwritev2(fd(a0), a1, a2, a3 as i64, a5 as u32)),
         Sysno::openat => fs::openat(personality, fd(a0), a1, a2 as u32, a3 as u32),
         Sysno::name_to_handle_at => {
             handle::name_to_handle_at(fd(a0), a1, a2, a3, abi::AtFlags(a4 as u32))

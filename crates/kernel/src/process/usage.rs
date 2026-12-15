@@ -3,8 +3,10 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use abi::Errno;
+
 use super::{Mm, Process, Thread};
-use crate::sched::{Split, Switches, Task};
+use crate::sched::{self, Split, Switches, Task};
 
 /// What a process, or several, used.
 #[derive(Clone, Copy, Debug, Default)]
@@ -29,6 +31,7 @@ impl Usage {
 pub struct Events {
     pub faults: Faults,
     pub switches: Switches,
+    pub io: Io,
 }
 
 impl Events {
@@ -37,7 +40,77 @@ impl Events {
         self.faults.major += other.faults.major;
         self.switches.voluntary += other.switches.voluntary;
         self.switches.involuntary += other.switches.involuntary;
+        self.io.read += other.io.read;
+        self.io.written += other.io.written;
+        self.io.reads += other.io.reads;
+        self.io.writes += other.io.writes;
     }
+}
+
+/// What went through the calls that read and write files.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Io {
+    /// The bytes that calls read, from whatever file.
+    pub read: u64,
+    pub written: u64,
+    /// The calls that read.
+    pub reads: u64,
+    pub writes: u64,
+}
+
+/// [`Io`] of a thread, which nobody else counts.
+pub(super) struct IoCounter {
+    read: AtomicU64,
+    written: AtomicU64,
+    reads: AtomicU64,
+    writes: AtomicU64,
+}
+
+impl IoCounter {
+    pub const fn new() -> IoCounter {
+        IoCounter {
+            read: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+        }
+    }
+
+    fn get(&self) -> Io {
+        Io {
+            read: self.read.load(Ordering::Relaxed),
+            written: self.written.load(Ordering::Relaxed),
+            reads: self.reads.load(Ordering::Relaxed),
+            writes: self.writes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Counts a call of the calling thread and the bytes it moved.
+fn count(bytes: &AtomicU64, calls: &AtomicU64, moved: &Result<u64, Errno>) {
+    let add = |counter: &AtomicU64, more: u64| {
+        counter.store(counter.load(Ordering::Relaxed) + more, Ordering::Relaxed);
+    };
+    add(bytes, moved.unwrap_or(0));
+    add(calls, 1);
+}
+
+/// Counts a call of the calling thread that read, and returns its result.
+pub fn count_read(result: Result<u64, Errno>) -> Result<u64, Errno> {
+    sched::with_current(|task| {
+        let io = &task.user().expect("a user task").io;
+        count(&io.read, &io.reads, &result);
+    });
+    result
+}
+
+/// Counts a call of the calling thread that wrote, and returns its result.
+pub fn count_write(result: Result<u64, Errno>) -> Result<u64, Errno> {
+    sched::with_current(|task| {
+        let io = &task.user().expect("a user task").io;
+        count(&io.written, &io.writes, &result);
+    });
+    result
 }
 
 /// Page faults that got their page.
@@ -86,6 +159,10 @@ pub fn events_of(task: &Task) -> Events {
             .map(|thread| thread.faults.get())
             .unwrap_or_default(),
         switches: task.switches(),
+        io: task
+            .user()
+            .map(|thread| thread.io.get())
+            .unwrap_or_default(),
     }
 }
 

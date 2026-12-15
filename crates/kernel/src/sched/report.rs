@@ -131,7 +131,7 @@ fn write_task(out: &mut dyn Write, task: &Task) -> fmt::Result {
 /// The words on the kernel stack of a task that is switched out, from where
 /// its stack pointer was saved up; nothing for one that runs. If the task
 /// is switched to meanwhile, they are a mix of old and new.
-fn stack(task: &Task) -> impl Iterator<Item = u64> {
+pub(crate) fn stack(task: &Task) -> impl Iterator<Item = u64> {
     let top = task.kernel_stack_top();
     let end = top.saturating_sub(size_of::<TrapFrame>());
     let bottom = top.saturating_sub(TASK_STACK_PAGES * PAGE_SIZE);

@@ -71,12 +71,12 @@ pub use self::signal::Restart;
 use self::slack::TimerSlack;
 use self::timers::Timers;
 use self::trace::{access::Exception, Trace};
-use self::usage::FaultCounter;
-pub use self::usage::{Events, Usage};
+pub use self::usage::{count_read, count_write, events_of, Events, Usage};
+use self::usage::{FaultCounter, IoCounter};
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
     aio,
-    arch::UserContext,
+    arch::{TrapFrame, UserContext},
     cgroup::memory::{self, Preference},
     ipc::sem::Undo,
     mm::{
@@ -426,7 +426,7 @@ pub struct Process {
     /// The last thread in its user's count, from its end until the parent
     /// reaps the process.
     counted: IrqSpinLock<Option<Counted>>,
-    /// What its last thread was called, once that has gone.
+    /// What its first thread was called, once that has gone.
     last_comm: IrqSpinLock<[u8; COMM_LEN]>,
     state: IrqSpinLock<State>,
     /// Signals sent to the process rather than to one of its threads.
@@ -753,11 +753,43 @@ impl Process {
         f(&self.threads.lock())
     }
 
-    /// What the process is called: its first living thread, or its last one
-    /// once it has none.
+    /// What the process is called: its first thread, or that one's last name
+    /// once it has ended.
     pub fn comm(&self) -> Vec<u8> {
-        let living = self.with_threads(|threads| threads.first()?.user().map(Thread::comm));
+        let first = self.thread(self.pid);
+        let living = first.and_then(|task| Some(task.user()?.comm()));
         living.unwrap_or_else(|| comm_text(&self.last_comm.lock()))
+    }
+
+    /// The children that `task`, a thread of the process, forked or that
+    /// count as its own, by their numbers in `ns`.
+    pub fn children_of(&self, task: &Arc<Task>, ns: &PidNs) -> Vec<Pid> {
+        let children = self.family.lock().children.clone();
+        let own = |child: &&Arc<Process>| {
+            parent_thread(child).is_some_and(|parent| Arc::ptr_eq(&parent, task))
+        };
+        let numbers = children.iter().filter(own);
+        numbers.map(|child| child.identity.shown(ns)).collect()
+    }
+
+    /// The user registers of `task`, a thread of the process that sleeps in
+    /// the kernel; `None` for one that runs.
+    pub fn frame_of_sleeping(&self, task: &Arc<Task>) -> Option<TrapFrame> {
+        if let Some(frame) = task.user()?.trace.shown_frame() {
+            return Some(frame);
+        }
+        self.with_threads(|threads| {
+            // Only a thread in the list is sure to keep its stack.
+            if !threads.iter().any(|thread| Arc::ptr_eq(thread, task)) {
+                return None;
+            }
+            let asleep = || task.sleeps().then(|| task.switches().voluntary);
+            let before = asleep()?;
+            // SAFETY: the frame stays on the stack. If the thread wakes
+            // meanwhile, what was read is thrown away.
+            let frame = unsafe { task.trap_frame().read_volatile() };
+            (asleep() == Some(before)).then_some(frame)
+        })
     }
 
     /// The living thread `tid` of the process.
@@ -1096,6 +1128,7 @@ pub struct Thread {
     /// The CPU time the thread was last said to have spent.
     shown_time: IrqSpinLock<Split>,
     faults: FaultCounter,
+    io: IoCounter,
     /// The thread's name, `PR_SET_NAME` and `/proc/<pid>/comm`: up to 15
     /// bytes and a NUL.
     comm: IrqSpinLock<[u8; COMM_LEN]>,
@@ -1149,6 +1182,7 @@ impl Thread {
             end: IrqSpinLock::new(None),
             shown_time: IrqSpinLock::new(Split::default()),
             faults: FaultCounter::new(),
+            io: IoCounter::new(),
             comm: IrqSpinLock::new([0; COMM_LEN]),
             context: UnsafeCell::new(context),
         }
