@@ -80,6 +80,14 @@ fn writes(name: &str) -> Result<(), i32> {
     fs::write(path(name), "written").map_err(|err| err.raw_os_error().unwrap_or(0))
 }
 
+/// `MS_REC` says something of a bind mount and of a propagation. Container
+/// runtimes leave it in the flags of a new mount too.
+fn needless_flag() {
+    let new = mount("none", &path("shown"), "tmpfs", MS_REC | MS_NOEXEC);
+    must(new, "a tmpfs with MS_REC");
+    unmount(&path("shown"));
+}
+
 fn directories() {
     bind(&path("tree/sub"), &path("shown"), 0);
     expect(read("shown/file"), "in sub".into(), "a bound file");
@@ -326,6 +334,7 @@ fn main() {
     }
     must(fs::write(path("tree/sub/file"), "in sub"), "a file");
     directories();
+    needless_flag();
     files();
     trees();
     moved_away();

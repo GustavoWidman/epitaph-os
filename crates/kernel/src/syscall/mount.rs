@@ -115,9 +115,9 @@ pub fn umount2(target: u64, flags: u32) -> Result {
     Ok(0)
 }
 
-/// `mount` of a new tmpfs or procfs, of the devtmpfs, or of the ext4 on
-/// the block device `source`; `MS_BIND` of a file or directory to another
-/// place; `MS_MOVE` of a mount to another place; a change of how the mount
+/// `mount` of a new tmpfs, procfs or overlay, of the devtmpfs, or of the
+/// ext4 on the block device `source`; `MS_BIND` of a file or directory to
+/// another place; `MS_MOVE` of a mount to another place; a change of how the mount
 /// at `target` takes part in the changes of others; and `MS_REMOUNT`, which
 /// changes the mount's flags and, without `MS_BIND`, makes an ext4 read-only
 /// or read-write. Other filesystems fail.
@@ -154,7 +154,8 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
     } else if flags & MS_MOVE != 0 {
         mounts.move_mount(&from()?, &at)?;
     } else {
-        if flags & !QUALIFIERS != 0 {
+        // Runtimes leave `MS_REC` from a propagation they set afterwards.
+        if flags & !(QUALIFIERS | MS_REC) != 0 {
             return Err(Errno::EINVAL);
         }
         let fstype = read_path(fstype)?;
