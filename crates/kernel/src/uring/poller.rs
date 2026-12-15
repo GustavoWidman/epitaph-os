@@ -166,7 +166,8 @@ impl Poller {
     fn work(&self) -> bool {
         let mut some = work::run();
         let rings = self.rings();
-        // One that has the thread to itself is not cut in a chain of links.
+        // One that has the thread to itself may submit all there is, as a
+        // turn may end amid a chain of links.
         let most = if rings.len() > 1 { TURN } else { u32::MAX };
         for ring in rings {
             ring.make_up();
