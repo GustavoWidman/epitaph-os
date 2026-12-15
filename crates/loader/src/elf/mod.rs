@@ -73,6 +73,24 @@ impl<'a> KernelImage<'a> {
     }
 }
 
+/// Where in the file the data of the last segment to load ends, or `None` if
+/// the program headers are not all in `head`, the start of the file.
+pub(crate) fn segments_end(head: &[u8]) -> Option<usize> {
+    let start = to_usize(read_u64(head, 32)).ok()?;
+    let count = usize::from(read_u16(head, 56).ok()?);
+    let len = count.checked_mul(PROGRAM_HEADER_SIZE)?;
+    let headers = head.get(start..start.checked_add(len)?)?;
+    let mut last = 0;
+    for header in headers.chunks_exact(PROGRAM_HEADER_SIZE) {
+        if read_u32(header, 0).ok()? == PT_LOAD {
+            let offset = to_usize(read_u64(header, 8)).ok()?;
+            let len = to_usize(read_u64(header, 32)).ok()?;
+            last = last.max(offset.checked_add(len)?);
+        }
+    }
+    Some(last)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ProgramHeaders<'a> {
     data: &'a [u8],

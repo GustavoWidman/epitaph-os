@@ -17,13 +17,13 @@ use uefi::Status;
 
 use crate::{
     arch,
-    elf::{KernelImage, LoadSegment},
+    elf::{self, KernelImage, LoadSegment},
     paging::{Access, PageTables, PAGE_SIZE},
 };
 
 pub(crate) fn boot() -> Result<Infallible, Status> {
     let gib_blocks = arch::prepare()?;
-    let file = read_file(arch::KERNEL_PATH, MemoryType::LOADER_DATA)?.ok_or(Status::NOT_FOUND)?;
+    let file = read_kernel(arch::KERNEL_PATH)?;
     let initrd = read_file(arch::INITRAMFS_PATH, MemoryType(MEMORY_TYPE_INITRD))?.unwrap_or(&[]);
     let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
     let kernel = load_kernel(&image)?;
@@ -111,9 +111,9 @@ fn read_command_line(buffer: &mut [u8]) -> usize {
     len
 }
 
-/// Reads a file of the boot volume into pages of `memory_type`, or `None`
-/// when the file does not exist.
-fn read_file(path: &CStr16, memory_type: MemoryType) -> Result<Option<&'static [u8]>, Status> {
+/// Opens a file of the boot volume and tells its length, or `None` when the
+/// file does not exist.
+fn open_file(path: &CStr16) -> Result<Option<(RegularFile, usize)>, Status> {
     let mut fs = boot::get_image_file_system(boot::image_handle()).map_err(|err| err.status())?;
     let mut root = fs.open_volume().map_err(|err| err.status())?;
     let handle = match root.open(path, FileMode::Read, FileAttribute::empty()) {
@@ -128,13 +128,37 @@ fn read_file(path: &CStr16, memory_type: MemoryType) -> Result<Option<&'static [
         .get_info::<FileInfo>(&mut info_buf)
         .map_err(|err| err.status())?;
     let len = usize::try_from(info.file_size()).map_err(|_| Status::LOAD_ERROR)?;
+    Ok(Some((file, len)))
+}
+
+/// Reads a file of the boot volume into pages of `memory_type`, or `None`
+/// when the file does not exist.
+fn read_file(path: &CStr16, memory_type: MemoryType) -> Result<Option<&'static [u8]>, Status> {
+    let Some((mut file, len)) = open_file(path)? else {
+        return Ok(None);
+    };
     if len == 0 {
         return Ok(Some(&[]));
     }
-    let buffer = allocate(memory_type, page_count(len as u64))?;
-    let bytes = unsafe { slice::from_raw_parts_mut(buffer as *mut u8, len) };
+    let bytes = allocate_bytes(memory_type, len)?;
     read_exact(&mut file, bytes)?;
     Ok(Some(bytes))
+}
+
+/// Reads the kernel's file as far as its segments go. The debug information
+/// behind them is many times their size, more than a small machine has in
+/// one piece.
+fn read_kernel(path: &CStr16) -> Result<&'static [u8], Status> {
+    let (mut file, len) = open_file(path)?.ok_or(Status::NOT_FOUND)?;
+    let mut head = [0; PAGE_SIZE as usize];
+    let head = &mut head[..len.min(PAGE_SIZE as usize)];
+    read_exact(&mut file, head)?;
+    let end = elf::segments_end(head).unwrap_or(len);
+    let bytes = allocate_bytes(MemoryType::LOADER_DATA, end.clamp(head.len(), len))?;
+    let (start, rest) = bytes.split_at_mut(head.len());
+    start.copy_from_slice(head);
+    read_exact(&mut file, rest)?;
+    Ok(bytes)
 }
 
 /// The kernel image copied into one physically contiguous allocation, laid
@@ -219,6 +243,12 @@ fn allocate(memory_type: MemoryType, pages: u64) -> Result<u64, Status> {
     boot::allocate_pages(AllocateType::AnyPages, memory_type, pages as usize)
         .map(|page| page.as_ptr() as u64)
         .map_err(|err| err.status())
+}
+
+fn allocate_bytes(memory_type: MemoryType, len: usize) -> Result<&'static mut [u8], Status> {
+    let buffer = allocate(memory_type, page_count(len as u64))?;
+    // SAFETY: the pages are this slice's alone, and nothing frees them.
+    Ok(unsafe { slice::from_raw_parts_mut(buffer as *mut u8, len) })
 }
 
 fn read_exact(file: &mut RegularFile, mut buffer: &mut [u8]) -> Result<(), Status> {
