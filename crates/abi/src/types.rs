@@ -93,6 +93,36 @@ pod! {
 }
 
 pod! {
+    /// `struct landlock_ruleset_attr`.
+    #[derive(Default)]
+    pub struct LandlockRulesetAttr {
+        pub handled_access_fs: u64,
+        pub handled_access_net: u64,
+        pub scoped: u64,
+    }
+    size = 24;
+}
+
+pod! {
+    /// `struct landlock_path_beneath_attr`.
+    #[repr(packed)]
+    pub struct LandlockPathBeneathAttr {
+        pub allowed_access: u64,
+        pub parent_fd: i32,
+    }
+    size = 12;
+}
+
+pod! {
+    /// `struct landlock_net_port_attr`.
+    pub struct LandlockNetPortAttr {
+        pub allowed_access: u64,
+        pub port: u64,
+    }
+    size = 16;
+}
+
+pod! {
     /// The fixed head of a `struct linux_dirent64` record. The NUL-terminated
     /// name follows at [`Dirent64::NAME_OFFSET`], and `d_reclen` covers the
     /// head, the name, and padding to 8 bytes.

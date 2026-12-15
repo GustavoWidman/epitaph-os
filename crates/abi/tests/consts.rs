@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use abi::{
     aarch64, x86_64, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
-    Errno, EventFlags, FcntlCmd, FlockOp, FlushQueue, InputFlags, Ioctl, LocalFlags, LockType,
+    Errno, EventFlags, FcntlCmd, FlockOp, FlushQueue, InputFlags, Ioctl, LandlockCreate,
+    LandlockFs, LandlockNet, LandlockRestrict, LandlockRule, LandlockScope, LocalFlags, LockType,
     Madvise, MapFlags, MemfdFlags, OpenFlags, OutputFlags, Personality, ProtFlags, Seals,
     SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
@@ -156,6 +157,7 @@ fn shared_constants_match_both_headers() {
                 "linux/memfd.h",
                 "linux/random.h",
                 "asm/socket.h",
+                "linux/landlock.h",
             ],
         );
         file.value("AT_FDCWD", AT_FDCWD.into());
@@ -185,6 +187,14 @@ fn shared_constants_match_both_headers() {
         check_group(&mut file, personality, MemfdFlags::ALL, |v| v.0.into());
         check_group(&mut file, personality, Seals::ALL, |v| v.0.into());
         check_group(&mut file, personality, SocketOption::ALL, |v| v.0.into());
+        check_group(&mut file, personality, LandlockFs::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, LandlockNet::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, LandlockScope::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, LandlockCreate::ALL, |v| v.0.into());
+        check_group(&mut file, personality, LandlockRestrict::ALL, |v| {
+            v.0.into()
+        });
+        check_group(&mut file, personality, LandlockRule::ALL, |v| v.0.into());
         file.value("MINSIGSTKSZ", personality.min_sigstksz() as i64);
         file.value("SIGSTKSZ", personality.sigstksz() as i64);
         match personality {
