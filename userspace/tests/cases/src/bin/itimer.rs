@@ -37,7 +37,7 @@ fn get() -> Setting {
     setting
 }
 
-fn wait_for(alarms: u32) -> Duration {
+fn wait_for(alarms: u32) {
     let start = Instant::now();
     while ALARMS.load(Ordering::SeqCst) < alarms {
         if start.elapsed() > Duration::from_secs(5) {
@@ -45,14 +45,15 @@ fn wait_for(alarms: u32) -> Duration {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    start.elapsed()
 }
 
 fn main() {
     sys::set_handler(SIGALRM, count as *const () as usize, sys::SA_RESTART);
+    let start = Instant::now();
     expect(set([0, 0, 0, 30_000]), Ok([0; 4]), "the first setting");
-    let took = wait_for(1);
-    expect(took >= Duration::from_millis(25), true, "an early alarm");
+    wait_for(1);
+    let early = start.elapsed() < Duration::from_millis(30);
+    expect(early, false, "an early alarm");
     expect(get(), [0; 4], "a timer that has run");
 
     must(set([0, 5_000, 0, 5_000]), "setitimer");
