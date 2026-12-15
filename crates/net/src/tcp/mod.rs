@@ -17,6 +17,7 @@ pub mod recv;
 pub mod send;
 pub mod seq;
 
+use alloc::vec::Vec;
 use core::{net::SocketAddr, time::Duration};
 
 pub use conn::Connection;
@@ -127,6 +128,20 @@ impl State {
     pub fn synchronized(self) -> bool {
         !matches!(self, State::SynSent | State::SynReceived | State::Closed)
     }
+}
+
+/// What a connection waits for, as Linux numbers it in `/proc/net/tcp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Timer {
+    /// The time to send something again.
+    Retransmit = 1,
+    /// The time to ask whether the peer is still there.
+    Keepalive = 2,
+    /// The end of `TIME_WAIT`.
+    TimeWait = 3,
+    /// The time to ask whether the peer's window opened.
+    Probe = 4,
 }
 
 /// Why a connection failed.
@@ -336,4 +351,61 @@ pub struct Info {
     pub send_queue: u32,
     /// Bytes received and not yet read.
     pub receive_queue: u32,
+}
+
+impl Info {
+    /// `struct tcp_info` of Linux 6.x.
+    pub fn to_linux(&self) -> Vec<u8> {
+        const SIZE: usize = 248;
+        let info = self;
+        let mut out = alloc::vec![0u8; SIZE];
+        out[0] = info.state;
+        out[1] = info.ca_state;
+        out[2] = info.retransmits;
+        out[3] = info.probes;
+        out[4] = info.backoff;
+        out[5] = info.options;
+        out[6] = (info.snd_wscale & 0xf) | (info.rcv_wscale << 4);
+        let words: [(usize, u32); 24] = [
+            (8, info.rto_us),
+            (12, info.ato_us),
+            (16, info.snd_mss),
+            (20, info.rcv_mss),
+            (24, info.unacked),
+            (28, info.sacked),
+            (32, info.lost),
+            (36, info.retrans),
+            (44, info.last_data_sent_ms),
+            (52, info.last_data_recv_ms),
+            (56, info.last_ack_recv_ms),
+            (60, info.pmtu),
+            (64, info.rcv_ssthresh),
+            (68, info.rtt_us),
+            (72, info.rttvar_us),
+            (76, info.snd_ssthresh),
+            (80, info.snd_cwnd),
+            (84, info.advmss),
+            (88, info.reordering),
+            (96, info.rcv_space),
+            (100, info.total_retrans),
+            (136, info.segs_out),
+            (140, info.segs_in),
+            (228, info.snd_wnd),
+        ];
+        for (at, value) in words {
+            out[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        for (at, value) in [(152, info.data_segs_in), (156, info.data_segs_out)] {
+            out[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        for (at, value) in [
+            (120, info.bytes_acked),
+            (128, info.bytes_received),
+            (200, info.bytes_sent),
+            (208, info.bytes_retrans),
+        ] {
+            out[at..at + 8].copy_from_slice(&value.to_ne_bytes());
+        }
+        out
+    }
 }
