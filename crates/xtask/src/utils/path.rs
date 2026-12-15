@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use crate::platform::Target;
 
 pub(crate) fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
+    let this_crate = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = this_crate.ancestors().nth(2);
+    root.expect("xtask is two directories deep").to_path_buf()
 }
 
 pub(crate) fn build_dir(target: Target) -> PathBuf {

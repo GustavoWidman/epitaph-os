@@ -1,11 +1,8 @@
-//! What a kernel was doing when its boot came to nothing.
-//!
-//! When it hangs: the calls each CPU is in, read from outside through
-//! QEMU's gdbstub, and the calls each sleeping task is in, which the kernel
-//! lists on its console when asked with a break and `t`. Between them they
-//! show a CPU that spins with interrupts masked and a task whose wakeup
-//! never came. When it stops on a panic or an exception: the calls that led
-//! there, which it prints itself.
+//! What a kernel that hangs is doing: the calls each CPU is in, read from
+//! outside through QEMU's gdbstub, and the calls each sleeping task is in,
+//! which the kernel lists on its console when asked with a break and `t`.
+//! Between them they show a CPU that spins with interrupts masked and a task
+//! whose wakeup never came.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -15,19 +12,16 @@ use std::time::Duration;
 
 use backtrace::{Machine, Text};
 
-use super::names::Names;
 use crate::elf::kernel_text;
 use crate::gdbstub::{GdbClient, GdbSocket, MAX_MEMORY};
+use crate::names::Names;
+use crate::stop::{places, Description};
 
 /// The key that has the kernel list its tasks after a break.
 pub(super) const TASKS_KEY: &[u8] = b"t";
 /// The first and last lines of the kernel's list.
 const TASKS_START: &str = "Epitaph tasks at ";
 const TASKS_END: &str = "Epitaph tasks end";
-/// The line with the calls behind a panic or an exception.
-pub(super) const STOPPED: &str = "Epitaph stopped";
-/// The most of those calls that the summary shows.
-const SUMMARY_CALLS: usize = 12;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most of a CPU's stack that is read: what a task's has, and more than
@@ -145,13 +139,6 @@ pub(super) fn has_tasks(console: &str) -> bool {
     console.contains(TASKS_END)
 }
 
-/// What is made of a machine.
-pub(super) struct Description {
-    /// A few lines.
-    pub(super) summary: String,
-    pub(super) report: String,
-}
-
 /// Describes a machine that hangs: where each CPU was, then what the kernel
 /// listed on `console`, with addresses named from the symbols of `kernel`,
 /// and the registers last.
@@ -202,41 +189,6 @@ pub(super) fn describe(
     Description { summary, report }
 }
 
-/// Describes the panic or the exception that stopped the kernel, if
-/// `console` shows one.
-pub(super) fn describe_stop(console: &str, kernel: &Path) -> Option<Description> {
-    let places = stop(console)?;
-    let names = Names::find(kernel, places.iter().copied().collect());
-    let mut report = String::new();
-    names.write(&mut report, &places);
-    let mut summary = String::new();
-    names.write(&mut summary, &places[..places.len().min(SUMMARY_CALLS)]);
-    Some(Description { summary, report })
-}
-
-/// The places on the line about the kernel's stop: the instruction that
-/// failed, if it names one, and an address in each call.
-fn stop(console: &str) -> Option<Vec<u64>> {
-    let line = console[console.find(STOPPED)? + STOPPED.len()..]
-        .lines()
-        .next()?;
-    let (at, calls) = line.split_once(" in ").unwrap_or((line, ""));
-    let at = at.trim().strip_prefix("at ").and_then(address);
-    Some(at.into_iter().chain(places(calls)).collect())
-}
-
-/// An address in each call that the return addresses in `calls` follow.
-fn places(calls: &str) -> impl Iterator<Item = u64> + '_ {
-    calls
-        .split_whitespace()
-        .filter_map(address)
-        .map(|call| call - 1)
-}
-
-fn address(text: &str) -> Option<u64> {
-    u64::from_str_radix(text.strip_prefix("0x")?, 16).ok()
-}
-
 /// Each line of the last list of tasks on `console`, without its calls, and
 /// an address in each of those.
 fn tasks(console: &str) -> Vec<(String, Vec<u64>)> {
@@ -280,19 +232,5 @@ mod tests {
             ]
         );
         assert!(tasks("no list here").is_empty());
-    }
-
-    #[test]
-    fn reads_where_the_kernel_stopped() {
-        assert_eq!(
-            stop("Epitaph exception kind=page_fault ip=0xff10\r\nEpitaph stopped at 0xff10 in 0xff20 0xff30\r\n"),
-            Some(vec![0xff10, 0xff1f, 0xff2f])
-        );
-        assert_eq!(
-            stop("Epitaph panic: no at lib.rs:3\nEpitaph stopped in 0xff20\n"),
-            Some(vec![0xff1f])
-        );
-        assert_eq!(stop("Epitaph stopped at 0xff10\n"), Some(vec![0xff10]));
-        assert_eq!(stop("/ # "), None);
     }
 }

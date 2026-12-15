@@ -8,8 +8,8 @@ use std::path::Path;
 
 use super::build::kernel_path;
 use super::catalog::Boot;
-use super::names::Names;
 use super::protocol::{self, Record};
+use crate::names::Names;
 
 /// What starts each line of a profile on the console.
 const PREFIX: &str = "\x1eEPP ";
