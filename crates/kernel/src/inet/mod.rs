@@ -179,8 +179,13 @@ pub fn path(dst: IpAddr, device: u32) -> Result<Path, Errno> {
 }
 
 /// The super-segments TCP hands a card that cannot segment them, for
-/// `net::gso` to cut: zero sends one segment a packet.
-const SOFTWARE_SEGMENT_LIMIT: usize = SEGMENT_LIMIT;
+/// `net::gso` to cut: none, one segment a packet. A super-segment is
+/// checksummed whole when it is built and again segment by segment when it
+/// is cut, so cutting in software costs more than it saves: sending 64 MiB
+/// to QEMU's user network took a debug kernel twice as long with 64 KiB
+/// super-segments, and a release kernel, which the user network holds to
+/// about 55 MiB/s, no less.
+const SOFTWARE_SEGMENT_LIMIT: usize = 0;
 
 /// The source address for traffic to `dst` through `device` unless zero:
 /// `ENETUNREACH` without a route.
