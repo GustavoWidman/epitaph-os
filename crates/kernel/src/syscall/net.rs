@@ -6,7 +6,8 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{
-    socket::*, AtFlags, Cmsghdr, Errno, Mmsghdr, Msghdr, Pod, SocketOption, Ucred, AT_FDCWD,
+    socket::*, AtFlags, Cmsghdr, Errno, Mmsghdr, Msghdr, OpenFlags, Pod, SocketOption, Ucred,
+    AT_FDCWD,
 };
 use cred::Capability;
 use vfs::{Access, Dev, OpenFile};
@@ -14,6 +15,7 @@ use vfs::{Access, Dev, OpenFile};
 use super::{event::install, fs::iovecs, inet, link, with_caller, Result};
 use crate::{
     fs::vfs,
+    pidfd::{self, PidFd},
     process::{self, current},
     uaccess,
     unix::{self, Address, Ancillary, Flags, Kind, Received, Socket},
@@ -317,6 +319,13 @@ pub fn getsockopt(fd: i32, level: u32, name: u32, value: u64, length: u64) -> Re
         SocketOption::SO_RCVBUF => int(receive),
         SocketOption::SO_PASSCRED => int(socket.pass_cred().into()),
         SocketOption::SO_ACCEPTCONN => int(socket.listening().into()),
+        SocketOption::SO_PEERPIDFD => {
+            let process = socket.peer_process().ok_or(Errno::ENODATA)?;
+            let fd = pidfd::install(PidFd::of_process(process), OpenFlags::empty())?;
+            return write_option(value, length, &fd.to_ne_bytes()).inspect_err(|_| {
+                let _ = current().thread().files().close(fd);
+            });
+        }
         SocketOption::SO_PEERCRED => {
             // Linux reports no peer as pid 0 and the overflow ids.
             let cred = socket.peer_cred().unwrap_or(Ucred {

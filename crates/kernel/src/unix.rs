@@ -38,6 +38,7 @@ use crate::{
     process::{
         self, current,
         signal::{self, Restart, SI_USER},
+        Process,
     },
     sync::IrqSpinLock,
     uaccess,
@@ -208,6 +209,22 @@ enum Role {
     Disconnected,
 }
 
+/// Who was at the other end of a connection when it was made.
+#[derive(Clone)]
+struct Peer {
+    cred: Ucred,
+    process: Arc<Process>,
+}
+
+impl Peer {
+    fn caller() -> Peer {
+        Peer {
+            cred: caller_cred(),
+            process: current().process().clone(),
+        }
+    }
+}
+
 struct State {
     role: Role,
     address: Address,
@@ -223,7 +240,7 @@ struct State {
     read_shut: bool,
     /// No more to write: `SHUT_WR`, or the peer's `SHUT_RD` or close.
     write_shut: bool,
-    peer_cred: Option<Ucred>,
+    peer: Option<Peer>,
     /// What `SO_ERROR` takes.
     error: Option<Errno>,
     closed: bool,
@@ -302,7 +319,7 @@ impl Socket {
                 pass_cred: false,
                 read_shut: false,
                 write_shut: false,
-                peer_cred: None,
+                peer: None,
                 error: None,
                 closed: false,
             }),
@@ -313,16 +330,16 @@ impl Socket {
     /// Two sockets connected to each other, as `socketpair` makes.
     pub fn pair(kind: Kind) -> (Arc<Socket>, Arc<Socket>) {
         let (a, b) = (Socket::new(kind), Socket::new(kind));
-        let cred = caller_cred();
+        let caller = Peer::caller();
         {
             let mut state = a.state.lock();
             state.role = Role::Connected(b.clone());
-            state.peer_cred = Some(cred);
+            state.peer = Some(caller.clone());
         }
         {
             let mut state = b.state.lock();
             state.role = Role::Connected(a.clone());
-            state.peer_cred = Some(cred);
+            state.peer = Some(caller);
         }
         (a, b)
     }
@@ -408,7 +425,7 @@ impl Socket {
                     pending: VecDeque::new(),
                 };
                 // A client that connects sees the listener's credentials.
-                state.peer_cred = Some(caller_cred());
+                state.peer = Some(Peer::caller());
             }
             Role::Listening { backlog: old, .. } => *old = backlog,
             _ => return Err(Errno::EINVAL),
@@ -433,29 +450,29 @@ impl Socket {
             Role::Listening { .. } => return Err(Errno::EINVAL),
             Role::Connected(_) | Role::Disconnected => return Err(Errno::EISCONN),
         }
-        let client_cred = caller_cred();
+        let client = Peer::caller();
         let server = Socket::new(self.kind);
         {
             let mut state = server.state.lock();
             state.role = Role::Connected(self.this());
-            state.peer_cred = Some(client_cred);
+            state.peer = Some(client.clone());
         }
-        let queued = |target: &Socket| -> Result<Option<Ucred>, Errno> {
+        let queued = |target: &Socket| -> Result<Option<Peer>, Errno> {
             let mut state = target.state.lock();
-            let (listener_cred, closed) = (state.peer_cred, state.closed);
+            let (listener, closed) = (state.peer.clone(), state.closed);
             match &mut state.role {
                 Role::Listening { backlog, pending } if !closed => {
                     if pending.len() > *backlog {
                         return Ok(None);
                     }
                     pending.push_back(server.clone());
-                    Ok(Some(listener_cred.unwrap_or(client_cred)))
+                    Ok(Some(listener.unwrap_or_else(|| client.clone())))
                 }
                 _ => Err(Errno::ECONNREFUSED),
             }
         };
-        let listener_cred = match queued(&target)? {
-            Some(cred) => cred,
+        let listener = match queued(&target)? {
+            Some(listener) => listener,
             None if nonblocking => return Err(Errno::EAGAIN),
             None => target
                 .head
@@ -466,7 +483,7 @@ impl Socket {
         {
             let mut state = self.state.lock();
             state.role = Role::Connected(server);
-            state.peer_cred = Some(listener_cred);
+            state.peer = Some(listener);
         }
         target.head.notify(READABLE);
         Ok(())
@@ -830,7 +847,13 @@ impl Socket {
     /// `SO_PEERCRED`: the peer's credentials when it connected, or the
     /// creator's for a socket pair.
     pub fn peer_cred(&self) -> Option<Ucred> {
-        self.state.lock().peer_cred
+        self.state.lock().peer.as_ref().map(|peer| peer.cred)
+    }
+
+    /// The process [`Socket::peer_cred`] is about, for `SO_PEERPIDFD`.
+    pub fn peer_process(&self) -> Option<Arc<Process>> {
+        let state = self.state.lock();
+        state.peer.as_ref().map(|peer| peer.process.clone())
     }
 
     pub fn listening(&self) -> bool {
