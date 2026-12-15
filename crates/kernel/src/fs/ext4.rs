@@ -106,6 +106,12 @@ const ROOT_INO: u32 = 2;
 
 /// File pages changed since the disk had them, across every mount.
 static DIRTY: AtomicUsize = AtomicUsize::new(0);
+
+/// How many pages of files changed since the disk had them.
+pub fn dirty_pages() -> usize {
+    DIRTY.load(Ordering::Relaxed)
+}
+
 /// Every mounted filesystem, for `sync` and reclaim.
 static MOUNTED: SpinLock<Vec<Weak<Shared>>> = SpinLock::new(Vec::new());
 /// One mount at a time, so a device mounted twice at once is one
