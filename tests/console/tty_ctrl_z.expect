@@ -1,12 +1,12 @@
 # Ctrl-Z on the console stops the foreground job and gives the tty back to
 # the shell. `kill %1` leaves a SIGTERM pending on the stopped job, which
 # `fg` continues so that it dies of it; a job that `fg` continues runs in the
-# foreground, where Ctrl-C reaches it. The shell runs under `setsid -c` for
-# job control, as in tty_ctrl_c.
+# foreground, where Ctrl-C reaches it. The shell is one of its own, as in
+# tty_ctrl_c.
 boot default
 timeout 10
 expect # $
-send setsid -c env PS1='jc> ' sh
+send PS1='jc> ' sh
 expect ^jc> $
 send sh -c 'echo sleeping; exec sleep 100'
 expect ^sleeping$
