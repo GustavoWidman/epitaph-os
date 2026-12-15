@@ -26,6 +26,7 @@ macro_rules! numbers {
 
 numbers! {
     adjtimex 159 171
+    bind 49 200
     brk 12 214
     capget 125 90
     capset 126 91
@@ -38,6 +39,7 @@ numbers! {
     clock_settime 227 112
     clone 56 220
     clone3 435 435
+    connect 42 203
     execve 59 221
     exit 60 93
     faccessat2 439 439
@@ -70,6 +72,7 @@ numbers! {
     getresuid 118 148
     getrusage 98 165
     getsid 124 156
+    getsockname 51 204
     getsockopt 55 209
     gettid 186 178
     gettimeofday 96 169
@@ -87,6 +90,7 @@ numbers! {
     landlock_create_ruleset 444 444
     landlock_restrict_self 446 446
     linkat 265 37
+    listen 50 201
     listmount 458 458
     listxattr 194 11
     lsetxattr 189 6
