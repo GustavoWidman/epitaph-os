@@ -398,8 +398,8 @@ impl MountNs {
     pub fn move_beneath(&self, from: &Path, over: &Path, root: &Path) -> Result<()> {
         let mut gone = Gone::default();
         let tree = TREE.lock();
-        let moved = beneath(from, over, root)
-            .and_then(|place| self.move_locked(from, place, &mut gone));
+        let moved =
+            beneath(from, over, root).and_then(|place| self.move_locked(from, place, &mut gone));
         drop(tree);
         moved
     }
@@ -758,9 +758,8 @@ fn beneath(from: &Path, over: &Path, root: &Path) -> Result<Path> {
     let place = top.mountpoint().ok_or(Errno::EINVAL)?;
     let (moved, below) = (&from.mount, &place.mount);
     let covered = moved.on(&moved.root).is_some();
-    let comes_back = |on: &Arc<Mount>| {
-        Arc::ptr_eq(&on.root, &place.dentry) && propagation::reaches(below, on)
-    };
+    let comes_back =
+        |on: &Arc<Mount>| Arc::ptr_eq(&on.root, &place.dentry) && propagation::reaches(below, on);
     if top.is_locked()
         || covered
         || Arc::ptr_eq(&top, &root.mount)
