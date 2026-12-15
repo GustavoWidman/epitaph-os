@@ -232,7 +232,7 @@ fn give(data: &[u8], to: u64, len: u64) -> Result {
 
 fn read(id: i32, to: u64, len: u64) -> Result {
     let (kind, data) = with_keys(|mut keys| keys.read(id))?;
-    let odd = len % size_of::<i32>() as u64 != 0;
+    let odd = !len.is_multiple_of(size_of::<i32>() as u64);
     if kind == KeyType::Keyring && to != 0 && odd && len <= PAGE_SIZE as u64 {
         return Err(Errno::EINVAL);
     }
