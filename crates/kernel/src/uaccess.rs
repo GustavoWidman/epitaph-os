@@ -82,7 +82,7 @@ fn resolve_current(access: Access, resolve: Resolve) -> impl FnMut(VirtAddr) -> 
         match resolve {
             // Before the page is there, as the copy would go on with it.
             Resolve::Sleeping => match memory::settle_later() {
-                true => mm.with_faults(|space| space.handle_fault(address, access)),
+                true => mm.fault(process::current().thread(), address, access),
                 false => Err(Fault::OutOfMemory),
             },
             Resolve::Atomic => mm.with(|space| {

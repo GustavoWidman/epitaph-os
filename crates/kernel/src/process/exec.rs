@@ -83,7 +83,9 @@ pub fn execve(
         }
         (old, files.clone())
     };
-    drop(old);
+    if let Some(old) = old {
+        process.leave_memory(&old);
+    }
     files.close_on_exec();
     *process.personality.lock() = image.personality;
     {

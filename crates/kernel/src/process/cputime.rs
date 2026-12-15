@@ -17,6 +17,7 @@ use super::{
     alarm::Setting,
     limits::{RLIMIT_CPU, RLIM_INFINITY},
     signal::{self, SI_KERNEL},
+    usage::{self, Events, Usage},
     Process, Thread,
 };
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
     sync::IrqSpinLock,
 };
 
-/// What a process keeps of its CPU time. Its lock comes after that of the
+/// What a process keeps of its CPU time, and of what else it used. Its lock comes after that of the
 /// process's threads and before that of its limits.
 pub struct Account {
     state: IrqSpinLock<State>,
@@ -38,8 +39,12 @@ struct State {
     ended: Sample,
     /// What the process was last said to have spent.
     shown: Split,
-    /// What the children spent that it waited for, with theirs.
-    children: Split,
+    /// What happened to the threads that ended.
+    ended_events: Events,
+    /// The most pages in memory of the address spaces the process has left.
+    most_resident: u64,
+    /// What the children used that it waited for, with theirs.
+    children: Usage,
     timers: [Timer; 2],
 }
 
@@ -109,6 +114,19 @@ impl Account {
             watched: AtomicBool::new(limit.rlim_cur != RLIM_INFINITY),
         }
     }
+
+    pub(super) fn ended_events(&self) -> Events {
+        self.state.lock().ended_events
+    }
+
+    pub(super) fn most_resident(&self) -> u64 {
+        self.state.lock().most_resident
+    }
+
+    pub(super) fn note_resident(&self, pages: u64) {
+        let mut state = self.state.lock();
+        state.most_resident = state.most_resident.max(pages);
+    }
 }
 
 impl Process {
@@ -144,28 +162,24 @@ impl Process {
         self.account.state.lock().shown.advance(sample)
     }
 
-    /// The time of the children the process waited for, with that of those
-    /// they waited for.
-    pub fn children_cpu_time(&self) -> Split {
+    /// What the children used that the process waited for, with what those
+    /// used that they waited for.
+    pub fn children_usage(&self) -> Usage {
         self.account.state.lock().children
     }
 
-    /// Keeps the time of `child`, which the process waited for.
-    pub(super) fn inherit_cpu_time(&self, child: &Process) {
-        let time = child.cpu_time_with_children();
-        self.account.state.lock().children.add(time);
+    /// Keeps what `child` used, which the process waited for.
+    pub(super) fn inherit_usage(&self, child: &Process) {
+        let usage = child.usage_with_children();
+        self.account.state.lock().children.add(usage);
     }
 
-    pub fn cpu_time_with_children(&self) -> Split {
-        let mut time = self.cpu_time();
-        time.add(self.children_cpu_time());
-        time
-    }
-
-    /// Keeps the time of `task`, the caller's, which ends. Called as it
-    /// leaves the threads, under their lock.
-    pub(super) fn keep_cpu_time(&self, task: &Task) {
-        self.account.state.lock().ended.add(task.time());
+    /// Keeps what `task` used, the caller's, which ends. Called as it leaves
+    /// the threads, under their lock.
+    pub(super) fn keep_usage(&self, task: &Task) {
+        let mut state = self.account.state.lock();
+        state.ended.add(task.time());
+        state.ended_events.add(usage::events_of(task));
     }
 
     pub fn cpu_timer(&self, timer: CpuTimer) -> Setting {
