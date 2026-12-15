@@ -131,6 +131,7 @@ static SYS_FS: Table = Table {
     entries: &[
         ("file-max", Entry::File(|| line(u64::MAX >> 1))),
         ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
+        ("mqueue", Entry::Dir(&SYS_FS_MQUEUE)),
         ("nr_open", Entry::File(|| line(1 << 20))),
     ],
 };
@@ -158,6 +159,32 @@ static SYS_FS_INOTIFY: Table = Table {
                 || limit(&LIMITS.user_watches),
                 |text| set_limit(&LIMITS.user_watches, text),
             ),
+        ),
+    ],
+};
+
+static SYS_FS_MQUEUE: Table = Table {
+    id: 16,
+    entries: &[
+        (
+            "msg_default",
+            Entry::Control(ipc::mq_msg_default, ipc::set_mq_msg_default),
+        ),
+        (
+            "msg_max",
+            Entry::Control(ipc::mq_msg_max, ipc::set_mq_msg_max),
+        ),
+        (
+            "msgsize_default",
+            Entry::Control(ipc::mq_msgsize_default, ipc::set_mq_msgsize_default),
+        ),
+        (
+            "msgsize_max",
+            Entry::Control(ipc::mq_msgsize_max, ipc::set_mq_msgsize_max),
+        ),
+        (
+            "queues_max",
+            Entry::Control(ipc::mq_queues_max, ipc::set_mq_queues_max),
         ),
     ],
 };
@@ -425,8 +452,8 @@ fn cmdline() -> String {
 }
 
 fn filesystems() -> String {
-    const NAMES: [&str; 7] = [
-        "tmpfs", "devtmpfs", "proc", "devpts", "ramfs", "sysfs", "cgroup2",
+    const NAMES: [&str; 8] = [
+        "tmpfs", "devtmpfs", "proc", "devpts", "ramfs", "sysfs", "cgroup2", "mqueue",
     ];
     let mut out: String = NAMES.map(|name| format!("nodev\t{name}\n")).concat();
     out.push_str("\text4\n");

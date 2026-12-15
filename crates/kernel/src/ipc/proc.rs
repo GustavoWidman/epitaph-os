@@ -1,9 +1,10 @@
-//! `/proc/sysvipc`, and the limits in `/proc/sys/kernel`, of the reader's
-//! namespace.
+//! `/proc/sysvipc`, and the limits in `/proc/sys/kernel` and
+//! `/proc/sys/fs/mqueue`, of the reader's namespace.
 
 use alloc::{format, string::String, sync::Arc};
-use core::str::FromStr;
+use core::{ops::RangeInclusive, str::FromStr};
 
+use ::ipc::mq::{LONGEST_MESSAGE, MOST_MESSAGES};
 use abi::Errno;
 
 use super::{Limit, Namespace};
@@ -98,14 +99,18 @@ fn show(limit: fn(&Namespace) -> &Limit) -> String {
     format!("{}\n", limit(&namespace()).get())
 }
 
-/// Sets the limit to the number in `text`, which is at most `max`.
-fn set(limit: fn(&Namespace) -> &Limit, max: u64, text: &[u8]) -> vfs::Result<()> {
+/// Sets the limit to the number in `text`, which is one of `allowed`.
+fn set(
+    limit: fn(&Namespace) -> &Limit,
+    allowed: RangeInclusive<u64>,
+    text: &[u8],
+) -> vfs::Result<()> {
     let number = parse(
         core::str::from_utf8(text)
             .map_err(|_| Errno::EINVAL)?
             .trim(),
     );
-    let number = number.filter(|&number| number <= max);
+    let number = number.filter(|number| allowed.contains(number));
     limit(&namespace()).set(number.ok_or(Errno::EINVAL)?);
     Ok(())
 }
@@ -114,27 +119,53 @@ fn parse(text: &str) -> Option<u64> {
     u64::from_str(text).ok()
 }
 
-/// The text and the write of a limit, which is at most `$max`.
+/// The text and the write of a limit, which is one of `$allowed`.
 macro_rules! limit {
-    ($show:ident, $set:ident, $($field:ident).+, $max:expr) => {
+    ($show:ident, $set:ident, $($field:ident).+, $allowed:expr) => {
         pub fn $show() -> String {
             show(|namespace| &namespace.$($field).+)
         }
 
         pub fn $set(text: &[u8]) -> vfs::Result<()> {
-            set(|namespace| &namespace.$($field).+, $max, text)
+            set(|namespace| &namespace.$($field).+, $allowed, text)
         }
     };
 }
 
 const INT_MAX: u64 = i32::MAX as u64;
 
-limit!(shmmax, set_shmmax, shm.max, u64::MAX);
-limit!(shmall, set_shmall, shm.all, u64::MAX);
-limit!(shmmni, set_shmmni, shm.count, PLACES);
-limit!(msgmax, set_msgmax, msg.message, INT_MAX);
-limit!(msgmnb, set_msgmnb, msg.room, INT_MAX);
-limit!(msgmni, set_msgmni, msg.count, PLACES);
+limit!(shmmax, set_shmmax, shm.max, 0..=u64::MAX);
+limit!(shmall, set_shmall, shm.all, 0..=u64::MAX);
+limit!(shmmni, set_shmmni, shm.count, 0..=PLACES);
+limit!(msgmax, set_msgmax, msg.message, 0..=INT_MAX);
+limit!(msgmnb, set_msgmnb, msg.room, 0..=INT_MAX);
+limit!(msgmni, set_msgmni, msg.count, 0..=PLACES);
+
+limit!(
+    mq_msg_max,
+    set_mq_msg_max,
+    mqueue.most_messages,
+    1..=MOST_MESSAGES
+);
+limit!(
+    mq_msgsize_max,
+    set_mq_msgsize_max,
+    mqueue.most_size,
+    128..=LONGEST_MESSAGE
+);
+limit!(
+    mq_msg_default,
+    set_mq_msg_default,
+    mqueue.messages,
+    1..=MOST_MESSAGES
+);
+limit!(
+    mq_msgsize_default,
+    set_mq_msgsize_default,
+    mqueue.size,
+    128..=LONGEST_MESSAGE
+);
+limit!(mq_queues_max, set_mq_queues_max, mqueue.count, 0..=INT_MAX);
 
 /// `/proc/sys/kernel/sem`: the semaphores in a set and in all, the
 /// operations in a call, and the sets.

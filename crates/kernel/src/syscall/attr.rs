@@ -295,6 +295,7 @@ const RAMFS_MAGIC: i64 = 0x8584_58f6;
 const SYSFS_MAGIC: i64 = 0x6265_6572;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
+const MQUEUE_MAGIC: i64 = 0x1980_0202;
 const ST_RDONLY: i64 = 1;
 const ST_VALID: i64 = 0x20;
 
@@ -328,6 +329,7 @@ fn statfs_of(location: &Path) -> Statfs {
         "ramfs" => RAMFS_MAGIC,
         "sysfs" => SYSFS_MAGIC,
         "devpts" => DEVPTS_SUPER_MAGIC,
+        "mqueue" => MQUEUE_MAGIC,
         _ => TMPFS_MAGIC,
     };
     Statfs {

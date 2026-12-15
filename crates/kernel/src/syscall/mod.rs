@@ -14,6 +14,7 @@ mod inet;
 mod ipc;
 mod link;
 mod mm;
+mod mqueue;
 mod net;
 mod numa;
 mod pidfd;
@@ -247,6 +248,12 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::msgsnd => ipc::msgsnd(a0 as i32, a1, a2, a3 as u32),
         Sysno::msgrcv => ipc::msgrcv(a0 as i32, a1, a2, a3 as i64, a4 as u32),
         Sysno::msgctl => ipc::msgctl(a0 as i32, a1 as i32, a2),
+        Sysno::mq_open => mqueue::mq_open(a0, a1 as u32, a2 as u32, a3),
+        Sysno::mq_unlink => mqueue::mq_unlink(a0),
+        Sysno::mq_timedsend => mqueue::mq_timedsend(fd(a0), a1, a2, a3 as u32, a4),
+        Sysno::mq_timedreceive => mqueue::mq_timedreceive(fd(a0), a1, a2, a3, a4),
+        Sysno::mq_notify => mqueue::mq_notify(fd(a0), a1),
+        Sysno::mq_getsetattr => mqueue::mq_getsetattr(fd(a0), a1, a2),
         Sysno::poll => poll::poll(a0, a1, a2 as i32),
         Sysno::ppoll => poll::ppoll(a0, a1, a2, a3, a4),
         Sysno::epoll_create1 => event::epoll_create1(a0 as u32),

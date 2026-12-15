@@ -19,8 +19,11 @@ use vfs::{
 };
 
 use crate::{
-    block, cgroup, dev, initrd, kprintln,
+    block, cgroup, dev, initrd,
+    ipc::mqueue,
+    kprintln, locks,
     mm::{self, PhysAddr, PAGE_SIZE},
+    process::current,
     procfs, sysfs, time,
 };
 
@@ -191,12 +194,12 @@ fn guid_name(guid: &[u8; 16]) -> String {
 }
 
 /// The device number of a filesystem without a disk.
-fn next_dev() -> Dev {
+pub fn next_dev() -> Dev {
     Dev::new(0, NEXT_MINOR.fetch_add(1, Ordering::Relaxed))
 }
 
 /// A filesystem of type `name` for `mount`: a new tmpfs, devpts or procfs,
-/// or the one devtmpfs, sysfs or cgroup2. A ramfs is a tmpfs, as nothing
+/// or the one devtmpfs, sysfs, cgroup2 or mqueue. A ramfs is a tmpfs, as nothing
 /// swaps. `ENODEV` for a type the kernel does not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
@@ -206,9 +209,20 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         b"devpts" => devpts::DevPts::new(next_dev(), options)?,
         b"proc" => procfs::ProcFs::new(),
         b"cgroup2" => cgroup::files::filesystem(next_dev, options)?,
+        b"mqueue" => current().process().ipc().mqueue.clone(),
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         _ => return Err(Errno::ENODEV),
     })
+}
+
+/// Has what a process asked of a file through a descriptor in `files` end
+/// when it closes one of that file: its record locks, and to be told of
+/// messages.
+pub fn watch_closes(files: &FdTable) {
+    files.on_close(|files, file| {
+        locks::descriptor_closed(files, file);
+        mqueue::descriptor_closed(file);
+    });
 }
 
 /// Drops the cached pages no one maps or reads, of every mounted

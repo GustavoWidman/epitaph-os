@@ -30,7 +30,7 @@ pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
 const RLIMIT_AS: usize = 9;
 pub(super) const RLIMIT_SIGPENDING: usize = 11;
-const RLIMIT_MSGQUEUE: usize = 12;
+pub const RLIMIT_MSGQUEUE: usize = 12;
 pub const RLIMIT_NICE: usize = 13;
 const RLIMIT_RTPRIO: usize = 14;
 pub const RLIM_INFINITY: u64 = u64::MAX;
@@ -42,16 +42,19 @@ const MIN_CORE: u64 = 4096;
 const MEMORY_PER_THREAD: u64 = 128 << 10;
 
 /// How many of something each real user has.
-pub(super) struct Census(IrqSpinLock<BTreeMap<u32, u64>>);
+pub struct Census(IrqSpinLock<BTreeMap<u32, u64>>);
 
 /// The threads, zombies included.
 pub(super) static THREADS: Census = Census::new();
 /// The timers of `timer_create`.
 pub(super) static TIMERS: Census = Census::new();
+/// The bytes POSIX message queues have room for.
+pub static QUEUE_BYTES: Census = Census::new();
 
-/// One in the count of its real user.
-pub(super) struct Counted {
+/// Part of the count of its real user.
+pub struct Counted {
     uid: u32,
+    amount: u64,
     census: &'static Census,
 }
 
@@ -62,13 +65,21 @@ impl Census {
 
     /// Counts one more of `uid`; `None` if that makes more than `limit`.
     pub(super) fn count(&'static self, uid: u32, limit: u64) -> Option<Counted> {
+        self.add(uid, 1, limit)
+    }
+
+    /// Counts `amount` more of `uid`; `None` if that makes more than
+    /// `limit`.
+    pub fn add(&'static self, uid: u32, amount: u64, limit: u64) -> Option<Counted> {
         let mut users = self.0.lock();
-        let count = users.entry(uid).or_insert(0);
-        if *count >= limit {
-            return None;
-        }
-        *count += 1;
-        Some(Counted { uid, census: self })
+        let held = users.get(&uid).copied().unwrap_or(0);
+        let total = held.checked_add(amount).filter(|&total| total <= limit)?;
+        users.insert(uid, total);
+        Some(Counted {
+            uid,
+            amount,
+            census: self,
+        })
     }
 
     fn of(&self, uid: u32) -> u64 {
@@ -88,7 +99,7 @@ impl Drop for Counted {
     fn drop(&mut self) {
         let mut users = self.census.0.lock();
         if let Some(count) = users.get_mut(&self.uid) {
-            *count -= 1;
+            *count -= self.amount;
             if *count == 0 {
                 users.remove(&self.uid);
             }
