@@ -25,10 +25,36 @@ impl FileOps for Null {
 
 pub struct Zero;
 
+/// What `/dev/zero` hands a reader a piece at a time.
+static ZEROES: [u8; 4096] = [0; 4096];
+
 impl FileOps for Zero {
     fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         buf.fill(0);
         Ok(buf.len())
+    }
+
+    /// Hands out the same page of zeroes, with no buffer to fill.
+    fn read_to(
+        &self,
+        _file: &OpenFile,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
+    ) -> vfs::Result<usize> {
+        let mut done = 0;
+        while done < len {
+            let piece = (len - done).min(ZEROES.len());
+            let took = match sink(&ZEROES[..piece]) {
+                Ok(took) => took,
+                Err(_) if done > 0 => break,
+                Err(err) => return Err(err),
+            };
+            done += took;
+            if took < piece {
+                break;
+            }
+        }
+        Ok(done)
     }
 
     fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
