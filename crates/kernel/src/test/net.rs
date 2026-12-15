@@ -35,6 +35,9 @@ pub(super) const TESTS: &[Test] = &[
     ("arp_flood", arp_flood),
     ("absurd_arp", absurd_arp),
     ("held_packets_bounded", held_packets_bounded),
+    ("advert_flood", advert_flood),
+    ("advert_forever", advert_forever),
+    ("martian_sources", martian_sources),
     ("config_on_every_cpu", config_on_every_cpu),
 ];
 
@@ -313,6 +316,131 @@ fn held_packets_bounded() -> TestResult {
         bytes <= 4 << 20,
         "the packets waiting for neighbors passed their bound",
     )
+}
+
+/// A router advertisement from the router `fe80::<router>` of one /64
+/// prefix on the link, valid for `valid` seconds, and for addresses when
+/// `autonomous`.
+fn advert_frame(router: u16, prefix: Ipv6Addr, valid: u32, autonomous: bool) -> Vec<u8> {
+    let advert = ndp::Message::RouterAdvertisement(ndp::RouterAdvert {
+        hop_limit: 64,
+        managed: false,
+        other: false,
+        lifetime: 1800,
+        reachable_time: 0,
+        retrans_timer: 0,
+        source: Some(PEER_MAC),
+        mtu: None,
+        prefixes: vec![ndp::Prefix {
+            prefix,
+            len: 64,
+            on_link: true,
+            autonomous,
+            valid,
+            preferred: valid,
+        }],
+    });
+    let src = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 1, router);
+    let packet = advert.packet(src, ndp::ALL_NODES);
+    frame(
+        Mac::ipv6_multicast(ndp::ALL_NODES),
+        ethertype::IPV6,
+        &packet.to_wire(),
+    )
+}
+
+/// What the test interface learned from advertisements: addresses and
+/// routes.
+fn learned() -> (usize, usize) {
+    let index = interface().0.index;
+    let config = config::config();
+    let addresses = config
+        .addresses_of(index)
+        .filter(|a| a.valid_until.is_some())
+        .count();
+    let routes = config.timed_routes.iter();
+    (addresses, routes.filter(|(r, _)| r.oif == index).count())
+}
+
+/// Takes the interface down and up, which forgets what it learned.
+fn forget_adverts() -> TestResult {
+    let index = interface().0.index;
+    for wanted in [0, flags::UP] {
+        config::change(|draft| draft.set_flags(index, wanted))
+            .map_err(|_| "the test interface does not change state")?;
+    }
+    check(
+        learned() == (0, 0),
+        "a link that went down kept its prefixes",
+    )
+}
+
+/// Advertisements of thousands of prefixes by as many routers leave a
+/// bounded number of addresses and routes.
+fn advert_flood() -> TestResult {
+    forget_adverts()?;
+    for n in 0..3_000u16 {
+        let prefix = Ipv6Addr::new(0x2001, 0xdb8, n, 0, 0, 0, 0, 0);
+        receive(&advert_frame(n + 1, prefix, 3600, true));
+    }
+    let (addresses, routes) = learned();
+    forget_adverts()?;
+    check(addresses > 0 && routes > 0, "no advertisement was taken")?;
+    check(
+        addresses <= config::MAX_ADVERTISED_ADDRESSES,
+        "advertised addresses passed their bound",
+    )?;
+    check(
+        routes <= config::MAX_ADVERTISED_ROUTES,
+        "advertised routes passed their bound",
+    )
+}
+
+/// A prefix valid forever is on the link, and one withdrawn is not.
+fn advert_forever() -> TestResult {
+    forget_adverts()?;
+    let index = interface().0.index;
+    let prefix = Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 0);
+    let on_link = || {
+        let found = config::config().route(IpAddr::V6(Ipv6Addr::from(u128::from(prefix) | 7)), 0);
+        found.is_some_and(|r| r.oif == index && r.gateway.is_none())
+    };
+    receive(&advert_frame(1, prefix, u32::MAX, false));
+    let present = on_link();
+    receive(&advert_frame(1, prefix, 0, false));
+    let withdrawn = !on_link();
+    forget_adverts()?;
+    check(present, "a prefix valid forever is not on the link")?;
+    check(withdrawn, "a withdrawn prefix is still on the link")
+}
+
+/// Datagrams that claim to come from this host or from a group are
+/// dropped before any protocol sees them.
+fn martian_sources() -> TestResult {
+    let (interface, _) = interface();
+    let sources = [
+        ADDRESS,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::BROADCAST,
+        Ipv4Addr::new(224, 0, 0, 1),
+    ];
+    for source in sources {
+        let mut martian = udp_frame();
+        let ip = &mut martian[ethernet::HEADER..];
+        ip[12..16].copy_from_slice(&source.octets());
+        ip[10..12].fill(0);
+        let mut sum = net::checksum::Sum::new();
+        sum.add(&ip[..20]);
+        let sum = sum.finish().to_be_bytes();
+        ip[10..12].copy_from_slice(&sum);
+        let before = interface.stats().rx_dropped;
+        receive(&martian);
+        check(
+            interface.stats().rx_dropped == before + 1,
+            "a packet with a martian source was not dropped",
+        )?;
+    }
+    Ok(())
 }
 
 /// A change is seen by every CPU once `change` returns, and so is undoing
