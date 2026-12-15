@@ -36,7 +36,7 @@ use crate::{
     syscall::keys,
     sysrq,
     time::{self, user_hz_ticks},
-    uring,
+    unix, uring,
 };
 
 /// The release `uname` reports.
@@ -109,7 +109,7 @@ static SYS_USER: Table = Table {
 type NetFile = (&'static str, fn(&Net) -> String);
 
 /// The files of `/proc/<pid>/net`.
-pub(super) static NET: [NetFile; 24] = [
+pub(super) static NET: [NetFile; 27] = [
     ("arp", netdev::proc::arp),
     ("dev", netdev::proc::dev),
     ("dev_mcast", netdev::proc::dev_mcast),
@@ -121,7 +121,9 @@ pub(super) static NET: [NetFile; 24] = [
     ("igmp", netdev::proc::igmp),
     ("igmp6", netdev::proc::igmp6),
     ("ipv6_route", netdev::proc::ipv6_route),
+    ("netlink", netdev::netlink::proc),
     ("netstat", inet::mib::netstat),
+    ("packet", netdev::packet::proc),
     ("raw", inet::proc::raw4),
     ("raw6", inet::proc::raw6),
     ("route", netdev::proc::route),
@@ -134,6 +136,7 @@ pub(super) static NET: [NetFile; 24] = [
     ("tcp6", inet::proc::tcp6),
     ("udp", inet::proc::udp4),
     ("udp6", inet::proc::udp6),
+    ("unix", unix::proc_unix),
 ];
 
 static SYS_NET: Table = Table {

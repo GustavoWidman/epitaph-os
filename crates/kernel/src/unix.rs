@@ -24,10 +24,14 @@
 use alloc::{
     collections::{BTreeMap, VecDeque},
     format,
+    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use abi::{Errno, Ioctl, Signal, Ucred};
 use cred::Capability;
@@ -170,6 +174,9 @@ enum Key {
     /// each kind have names of their own.
     Abstract(u32, Kind, Vec<u8>),
 }
+
+/// Every socket of a network namespace by its inode number.
+pub type Sockets = IrqSpinLock<BTreeMap<u64, Weak<Socket>>>;
 
 static NAMES: IrqSpinLock<BTreeMap<Key, Weak<Socket>>> = IrqSpinLock::new(BTreeMap::new());
 
@@ -350,7 +357,7 @@ impl Sender {
 
 impl Socket {
     pub fn new(kind: Kind, net: NetNs) -> Arc<Socket> {
-        Arc::new_cyclic(|me| Socket {
+        let socket = Arc::new_cyclic(|me| Socket {
             me: me.clone(),
             kind,
             net,
@@ -372,7 +379,11 @@ impl Socket {
             }),
             head: Arc::new(Head::new()),
             inode: socket_inode(),
-        })
+        });
+        let mut all = socket.net.unix.lock();
+        all.insert(socket.inode.ino, Arc::downgrade(&socket));
+        drop(all);
+        socket
     }
 
     /// Two sockets connected to each other, as `socketpair` makes.
@@ -1214,6 +1225,150 @@ pub(crate) fn raise_sigpipe() {
     let process = current.process();
     let info = signal::info_from(Signal::SIGPIPE, SI_USER, process.pid(), process::cred().uid);
     let _ = signal::send_thread(current.task(), info);
+}
+
+/// What tells of a socket to who lists them.
+pub struct Shown {
+    pub kind: Kind,
+    /// As TCP numbers its states: established, closed or listening.
+    pub state: u8,
+    pub ino: u64,
+    pub uid: u32,
+    pub address: Address,
+    /// The inode of the path it is bound to, and the device, its major number
+    /// above 20 bits of the minor.
+    pub file: Option<(u64, u32)>,
+    pub peer: Option<u64>,
+    /// The clients that wait to be accepted.
+    pub pending: Vec<u64>,
+    pub receive_queue: usize,
+    pub send_queue: usize,
+    /// `SHUT_RD` and `SHUT_WR`, a bit each.
+    pub shutdown: u8,
+    /// What the queue takes of memory, and the buffers' sizes.
+    pub memory: [usize; 3],
+}
+
+impl Shown {
+    pub const ESTABLISHED: u8 = 1;
+    pub const CLOSED: u8 = 7;
+    pub const LISTENING: u8 = 10;
+}
+
+/// Every open socket of `net`, in the order they were made.
+pub fn sockets(net: &Net) -> Vec<Arc<Socket>> {
+    let all = net.unix.lock();
+    let sockets: Vec<_> = all.values().filter_map(Weak::upgrade).collect();
+    drop(all);
+    sockets
+        .into_iter()
+        .filter(|s| !s.state.lock().closed)
+        .collect()
+}
+
+impl Socket {
+    pub fn shown(&self) -> Shown {
+        let mut servers = Vec::new();
+        let mut peer = None;
+        let bound;
+        let mut shown = {
+            let state = self.state.lock();
+            let (number, send_queue) = match &state.role {
+                Role::Listening { backlog, pending } => {
+                    servers.extend(pending.iter().cloned());
+                    (Shown::LISTENING, *backlog)
+                }
+                Role::Connected(other) => {
+                    peer = Some(other.clone());
+                    (Shown::ESTABLISHED, 0)
+                }
+                Role::Unconnected | Role::Disconnected => (Shown::CLOSED, 0),
+            };
+            bound = state.bound.clone();
+            Shown {
+                kind: self.kind,
+                state: number,
+                ino: self.inode.ino,
+                uid: self.inode.metadata().uid,
+                address: state.address.clone(),
+                file: None,
+                peer: None,
+                pending: Vec::new(),
+                receive_queue: 0,
+                send_queue,
+                shutdown: u8::from(state.read_shut) | u8::from(state.write_shut) << 1,
+                memory: [state.queued, state.receive_buffer, state.send_buffer],
+            }
+        };
+        if shown.state == Shown::LISTENING {
+            shown.receive_queue = servers.len();
+            let client = |server: &Arc<Socket>| server.peer().map_or(0, |client| client.inode.ino);
+            shown.pending = servers.iter().map(client).collect();
+        } else {
+            shown.receive_queue = self.readable_bytes();
+        }
+        shown.file = bound.map(|path| {
+            let metadata = path.inode().metadata();
+            {
+                let dev = path.filesystem().dev();
+                (metadata.ino, dev.major << 20 | dev.minor)
+            }
+        });
+        if let Some(peer) = peer {
+            shown.peer = Some(peer.inode.ino);
+            if self.kind.connected() {
+                shown.send_queue = peer.readable_bytes();
+            }
+        }
+        shown
+    }
+}
+
+/// `/proc/net/unix`
+pub fn proc_unix(net: &Net) -> String {
+    const ACCEPTS: u32 = 1 << 16;
+    let mut out = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    for socket in sockets(net) {
+        let shown = socket.shown();
+        let flags = if shown.state == Shown::LISTENING {
+            ACCEPTS
+        } else {
+            0
+        };
+        // `SS_CONNECTED` and `SS_UNCONNECTED`.
+        let state = if shown.state == Shown::ESTABLISHED {
+            3
+        } else {
+            1
+        };
+        let _ = write!(
+            out,
+            "{:016}: {:08X} {:08X} {flags:08X} {:04X} {state:02X} {:5}",
+            0,
+            2,
+            0,
+            shown.kind.raw(),
+            shown.ino,
+        );
+        match &shown.address {
+            Address::Unnamed => {}
+            Address::Path(path) => {
+                let _ = write!(out, " {}", String::from_utf8_lossy(path));
+            }
+            Address::Abstract(name) => {
+                let name = String::from_utf8_lossy(name).replace('\0', "@");
+                let _ = write!(out, " @{name}");
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.net.unix.lock().remove(&self.inode.ino);
+    }
 }
 
 impl FileOps for Socket {

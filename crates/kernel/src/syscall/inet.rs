@@ -2,7 +2,7 @@
 //! `sockaddr_in` and `sockaddr_in6`, messages and options between user
 //! memory and the sockets of `inet`.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
     time::Duration,
@@ -11,7 +11,7 @@ use core::{
 use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption, Timeval};
 use cred::Capability;
 use landlock::Net as Ports;
-use net::{tcp::Info, Bytes};
+use net::Bytes;
 use vfs::OpenFile;
 
 use super::{
@@ -123,9 +123,6 @@ const ICMP_FILTER: u32 = 1;
 /// Linux's `rmem_max` and `wmem_max`: the most `SO_RCVBUF` and
 /// `SO_SNDBUF` give without the `FORCE` variants.
 const BUFFER_MAX: usize = 212_992;
-
-/// `sizeof(struct tcp_info)`.
-const TCP_INFO_SIZE: usize = 248;
 
 fn euid() -> u32 {
     cred().euid
@@ -643,7 +640,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 TCP_MAXSEG => int(tcp.info().snd_mss.max(536).into()),
                 TCP_LINGER2 => int(60),
                 TCP_WINDOW_CLAMP | TCP_FASTOPEN | TCP_NOTSENT_LOWAT => int(0),
-                TCP_INFO => tcp_info(&tcp.info()),
+                TCP_INFO => tcp.info().to_linux(),
                 TCP_CONGESTION => b"reno\0\0\0\0\0\0\0\0\0\0\0\0".to_vec(),
                 _ => return Err(Errno::ENOPROTOOPT),
             }
@@ -689,59 +686,6 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
         _ => return Err(Errno::EOPNOTSUPP),
     };
     room.fill(&bytes)
-}
-
-/// `struct tcp_info` of Linux 6.x.
-fn tcp_info(info: &Info) -> Vec<u8> {
-    let mut out = vec![0u8; TCP_INFO_SIZE];
-    out[0] = info.state;
-    out[1] = info.ca_state;
-    out[2] = info.retransmits;
-    out[3] = info.probes;
-    out[4] = info.backoff;
-    out[5] = info.options;
-    out[6] = (info.snd_wscale & 0xf) | (info.rcv_wscale << 4);
-    let words: [(usize, u32); 24] = [
-        (8, info.rto_us),
-        (12, info.ato_us),
-        (16, info.snd_mss),
-        (20, info.rcv_mss),
-        (24, info.unacked),
-        (28, info.sacked),
-        (32, info.lost),
-        (36, info.retrans),
-        (44, info.last_data_sent_ms),
-        (52, info.last_data_recv_ms),
-        (56, info.last_ack_recv_ms),
-        (60, info.pmtu),
-        (64, info.rcv_ssthresh),
-        (68, info.rtt_us),
-        (72, info.rttvar_us),
-        (76, info.snd_ssthresh),
-        (80, info.snd_cwnd),
-        (84, info.advmss),
-        (88, info.reordering),
-        (96, info.rcv_space),
-        (100, info.total_retrans),
-        (136, info.segs_out),
-        (140, info.segs_in),
-        (228, info.snd_wnd),
-    ];
-    for (at, value) in words {
-        out[at..at + 4].copy_from_slice(&value.to_ne_bytes());
-    }
-    for (at, value) in [(152, info.data_segs_in), (156, info.data_segs_out)] {
-        out[at..at + 4].copy_from_slice(&value.to_ne_bytes());
-    }
-    for (at, value) in [
-        (120, info.bytes_acked),
-        (128, info.bytes_received),
-        (200, info.bytes_sent),
-        (208, info.bytes_retrans),
-    ] {
-        out[at..at + 8].copy_from_slice(&value.to_ne_bytes());
-    }
-    out
 }
 
 /// What the option `name` of `level` has a receive tell.

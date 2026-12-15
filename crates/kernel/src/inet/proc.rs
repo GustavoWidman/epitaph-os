@@ -9,7 +9,7 @@ use core::{
 
 use abi::Errno;
 
-use super::icmp::RawSocket;
+use super::{icmp::RawSocket, tcp::TcpSocket};
 use crate::{namespace::Net, process};
 
 /// What one line of `/proc/net/tcp` or `/proc/net/udp` shows.
@@ -87,7 +87,8 @@ fn table(lines: impl Iterator<Item = SocketLine>, v6: bool, udp: bool) -> String
     out
 }
 
-pub(super) fn tcp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
+/// The listeners of `net`, then the connections.
+pub(super) fn tcp_sockets(net: &Net) -> Vec<Arc<TcpSocket>> {
     let listeners = net
         .inet
         .tcp
@@ -96,7 +97,11 @@ pub(super) fn tcp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
         .filter(|socket| socket.listening());
     // A listener is in the port table alone; a connection, accepted ones
     // too, is in the connection table.
-    let sockets: Vec<_> = listeners.chain(net.inet.connections.all()).collect();
+    listeners.chain(net.inet.connections.all()).collect()
+}
+
+pub(super) fn tcp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
+    let sockets = tcp_sockets(net);
     sockets.into_iter().map(|socket| socket.proc_entry())
 }
 
