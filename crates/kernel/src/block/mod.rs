@@ -304,6 +304,9 @@ pub struct Completion {
     pending: AtomicUsize,
     failed: AtomicBool,
     waiters: WaitQueue,
+    /// Pages that the disk may write to until the requests finished, and
+    /// that nobody wants any more.
+    unwanted: IrqSpinLock<Vec<Arc<Page>>>,
 }
 
 impl Completion {
@@ -313,6 +316,7 @@ impl Completion {
             pending: AtomicUsize::new(1),
             failed: AtomicBool::new(false),
             waiters: WaitQueue::new(),
+            unwanted: IrqSpinLock::new(Vec::new()),
         })
     }
 
@@ -324,6 +328,14 @@ impl Completion {
         }
         if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.waiters.wake_all();
+        }
+    }
+
+    /// Keeps the memory of `page`, which a request reads into, until the disk
+    /// is done with it: each request has a reference to its completion.
+    pub fn keep(&self, page: Arc<Page>) {
+        if !self.is_done() {
+            self.unwanted.lock().push(page);
         }
     }
 

@@ -56,20 +56,21 @@ impl Default for Pages {
 
 impl Pages {
     pub const fn new() -> Pages {
+        Pages::charged_to(None)
+    }
+
+    const fn charged_to(payers: Option<Payers>) -> Pages {
         Pages {
             slots: IrqSpinLock::new(PageMap::new()),
             hand: AtomicU64::new(0),
-            payers: None,
+            payers,
         }
     }
 
     /// The pages of a file, each of which is charged to the control group
     /// of the process that brings it into memory.
     pub fn of_file() -> Pages {
-        Pages {
-            payers: Some(Payers::default()),
-            ..Pages::new()
-        }
+        Pages::charged_to(Some(Payers::default()))
     }
 
     /// Charges `page`, which is new.
@@ -156,12 +157,15 @@ impl Pages {
         }
     }
 
-    /// Gives up a slot [`Pages::begin`] claimed but no read stands behind.
+    /// Gives up a slot [`Pages::begin`] claimed, for a page that no read, or
+    /// only that of a part of it, stands behind.
     pub fn abandon(&self, index: u64, done: &Arc<Completion>) {
         let mut slots = self.slots.lock();
         if let Some(Slot::Loading(_, loading)) = slots.get(index) {
             if Arc::ptr_eq(loading, done) {
-                slots.remove(index);
+                if let Some(Slot::Loading(page, done)) = slots.remove(index) {
+                    done.keep(page);
+                }
             }
         }
     }
@@ -319,6 +323,17 @@ impl Pages {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl Drop for Pages {
+    /// A file may go while the disk still reads ahead in it.
+    fn drop(&mut self) {
+        for (_, slot) in self.slots.lock().range(0..u64::MAX) {
+            if let Slot::Loading(page, done) = slot {
+                done.keep(page.clone());
+            }
+        }
     }
 }
 

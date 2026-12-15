@@ -1583,8 +1583,9 @@ impl Node {
 
     /// Starts reading the pages of `range` the cache does not hold, and
     /// returns without waiting. Holes stay zero, and the part of a page
-    /// past the end of the file too. A page whose blocks cannot be found
-    /// ends the range there; that is an error only for the first page.
+    /// past the end of the file too. A page whose blocks cannot be found,
+    /// or that there is no memory for, ends the range there; that is an error
+    /// only for the first page.
     fn load(&self, range: Range<u64>) -> Result<(), Errno> {
         let range = range.start..range.end.min(self.file_pages());
         if range.is_empty() {
@@ -1619,7 +1620,11 @@ impl Node {
                 continue;
             }
             // The disk fills the page but for holes, zeroed below.
-            let page = Arc::new(row.page(index, range.end)?);
+            let page = match row.page(index, range.end) {
+                Ok(page) => Arc::new(page),
+                Err(err) if index == range.start => return Err(err),
+                Err(_) => break,
+            };
             if !self.pages.begin(index, &page, &done) {
                 continue;
             }

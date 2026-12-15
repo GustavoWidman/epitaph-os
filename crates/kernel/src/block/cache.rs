@@ -88,10 +88,14 @@ impl Cache {
             let sectors = SECTORS_PER_PAGE.min(device.sectors - sector);
             // The disk fills the page but past the device's end.
             let page = match sectors {
-                SECTORS_PER_PAGE => row.page(next, end)?,
-                _ => Page::new()?,
+                SECTORS_PER_PAGE => row.page(next, end),
+                _ => Page::new(),
             };
-            let page = Arc::new(page);
+            let page = match page {
+                Ok(page) => Arc::new(page),
+                Err(err) if next == index => return Err(err),
+                Err(_) => break,
+            };
             if !self.shard(next).begin(next, &page, &done) {
                 break;
             }

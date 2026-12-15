@@ -9,14 +9,15 @@ use core::ptr::NonNull;
 
 use abi::Errno;
 use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
-use vfs::{ahead::Nearby, Dev, FileSystem, FileType, PAGE_SIZE};
+use vfs::{ahead::Nearby, Dev, FileSystem, FileType, Page, PAGE_SIZE};
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
 use super::{check, Test, TestResult};
 use crate::{
     block::{
-        cache::Cache, Batch, BlockDevice, Disk, Driver, Features, Limits, Op, Request, Segment,
-        SECTOR_SIZE,
+        cache::{page_address, Cache},
+        pages::Pages,
+        Batch, BlockDevice, Disk, Driver, Features, Limits, Op, Request, Segment, SECTOR_SIZE,
     },
     fs::ext4 as ext4fs,
     mm::{frame, PhysAddr},
@@ -27,6 +28,7 @@ pub(super) const TESTS: &[Test] = &[
     ("virtqueue_round_trip", virtqueue_round_trip),
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
+    ("pages_outlive_reads", pages_outlive_reads),
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
     ("ext4_mapped_pages", ext4_mapped_pages),
@@ -384,6 +386,35 @@ fn batch_by_the_page() -> TestResult {
     })();
     frame::free_frames(buffer, 4);
     result
+}
+
+/// The pages of a file that goes while a disk reads into them stay the
+/// disk's until it is done, whether the file goes or gives them up.
+fn pages_outlive_reads() -> TestResult {
+    let (device, _) = ram_device(vec![7; 2 * PAGE_SIZE], 4);
+    let mut batch = Batch::new(&device);
+    let done = batch.completion();
+    let pages = Pages::new();
+    let mut frames = Vec::new();
+    for index in 0..2 {
+        let page = Arc::new(Page::new().map_err(|_| "no page")?);
+        check(pages.begin(index, &page, &done), "an empty slot was taken")?;
+        let segment = Segment {
+            phys: page_address(&page, 0),
+            len: PAGE as u32,
+        };
+        frames.push(frame::page_info(PhysAddr::new(segment.phys)));
+        let added = batch.read(index * PAGE / SECTOR_SIZE, segment);
+        added.map_err(|_| "a read of the disk was refused")?;
+    }
+    let owners = || frames.iter().map(|frame| frame.refcount()).sum::<u32>();
+    pages.abandon(0, &done);
+    drop(pages);
+    check(owners() == 2, "a page was freed under a read")?;
+    let read = batch.submit().wait();
+    drop(done);
+    check(read.is_ok(), "the read failed")?;
+    check(owners() == 0, "a page stayed after its read")
 }
 
 /// Words of a file the tests can recognize at any offset.
