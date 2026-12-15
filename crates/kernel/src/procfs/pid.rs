@@ -136,7 +136,10 @@ fn with_thread<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> R
 
 /// The network namespace of the process.
 pub(super) fn net(pid: Pid) -> Result<NetNs> {
-    with_thread(pid, |_, thread| Ok(thread.namespaces().net.clone()))
+    with_thread(pid, |_, thread| {
+        let namespaces = thread.live_namespaces().ok_or(Errno::ENOENT)?;
+        Ok(namespaces.net.clone())
+    })
 }
 
 /// [`with_thread`], for what a process shows only to who may look into
@@ -210,14 +213,19 @@ pub(super) fn namespace_links(pid: Pid) -> Vec<(&'static str, Node)> {
 }
 
 /// The namespace that link `index` of `/proc/<pid>/ns` stands for, for who
-/// may look into the process.
+/// may look into the process. One that has ended has its user and pid
+/// namespaces left.
 pub(super) fn namespace(pid: Pid, index: usize) -> Result<Namespace> {
-    inspect(pid, |process, thread| {
-        let namespaces = thread.live_namespaces().ok_or(Errno::ENOENT)?;
-        namespaces
-            .link(index, process, &thread.cred())
-            .ok_or(Errno::ENOENT)
-    })
+    let process = process(pid)?;
+    process.check_inspect()?;
+    let task = leader(&process).ok();
+    let thread = task.as_ref().and_then(|task| task.user());
+    let cred = thread.map_or_else(|| process.cred(), Thread::cred);
+    let left = match thread.and_then(Thread::live_namespaces) {
+        Some(namespaces) => namespaces.link(index, &process, &cred),
+        None => namespace::link_of_ended(index, &process, &cred),
+    };
+    left.ok_or(Errno::ENOENT)
 }
 
 /// What the caller sees as the root, to name paths from.
@@ -296,8 +304,8 @@ pub(super) fn fdinfo(pid: Pid, fd: i32) -> Result<Vec<u8>> {
 pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
     match file {
         File::Cmdline => {
-            let mm = mm(pid)?;
-            Ok(user_bytes(&mm, |image| image.args.clone()))
+            let mm = mm(pid).ok();
+            Ok(mm.map_or_else(Vec::new, |mm| user_bytes(&mm, |image| image.args.clone())))
         }
         File::Environ => {
             check_open(pid, file, Access::READ)?;
@@ -310,11 +318,11 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
             text.push(b'\n');
             Ok(text)
         }
-        File::Comm => with_thread(pid, |_, thread| {
-            let mut comm = thread.comm();
+        File::Comm => {
+            let mut comm = process(pid)?.comm();
             comm.push(b'\n');
             Ok(comm)
-        }),
+        }
         File::Maps | File::Smaps | File::SmapsRollup => {
             check_open(pid, file, Access::READ)?;
             let mm = mm(pid)?;
@@ -343,7 +351,10 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
             Ok(says.into())
         }
         File::Stat => stat(pid, view).map(String::into_bytes),
-        File::Statm => Ok(Sizes::of(&*mm(pid)?).statm().into_bytes()),
+        File::Statm => {
+            let sizes = mm(pid).map(|mm| Sizes::of(&mm)).unwrap_or_default();
+            Ok(sizes.statm().into_bytes())
+        }
         File::Status => status(pid, view).map(String::into_bytes),
         File::TimensOffsets => Ok(time_for_children(pid)?.offsets().into_bytes()),
         File::Timers => Ok(process(pid)?.show_timers().into_bytes()),
@@ -455,169 +466,178 @@ fn state(process: &Process) -> (char, &'static str) {
     }
 }
 
+/// Every process has this much to show, one that has ended too.
 fn stat(pid: Pid, view: &PidNs) -> Result<String> {
-    with_thread(pid, |process, thread| {
-        let group = process.group();
-        let (threads, scheduling) = process.with_threads(|threads| {
-            let first = threads.first().map(|task| task.scheduling());
-            (threads.len(), first.unwrap_or(Scheduling::DEFAULT))
-        });
-        let (nice, realtime) = (i32::from(scheduling.nice), i32::from(scheduling.priority));
-        let comm = String::from_utf8_lossy(&thread.comm()).into_owned();
-        let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
-        let sizes = Sizes::of(&mm);
-        let resident = sizes.resident();
-        // Where a process keeps things is not for everyone to know.
-        let (args, env) = match process.check_inspect() {
-            Ok(()) => mm.with(|space| (space.image().args.clone(), space.image().env.clone())),
-            Err(_) => (0..0, 0..0),
-        };
-        let exit_signal = Signal::SIGCHLD.0;
-        let (own, children) = (process.usage(), process.children_usage());
-        let (terminal, foreground) = match job::of(process) {
-            Some(terminal) => {
-                let (dev, foreground) = terminal.dev_and_foreground();
-                (dev.encode(), view.shown(foreground))
-            }
-            None => (0, -1),
-        };
-        let mut out = format!(
-            "{} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 {} {} {} {} {} {} {} {} {} {nice} {threads} 0 0 {} {resident}",
-            process.identity().shown(view),
-            state(process).0,
-            process.ppid(view),
-            view.shown(group.pgid),
-            view.shown(group.sid),
-            own.events.faults.minor,
-            children.events.faults.minor,
-            own.events.faults.major,
-            children.events.faults.major,
-            user_hz_ticks(own.time.user),
-            user_hz_ticks(own.time.system),
-            user_hz_ticks(children.time.user),
-            user_hz_ticks(children.time.system),
-            match realtime {
-                0 => 20 + nice,
-                _ => -1 - realtime,
-            },
-            sizes.mapped * PAGE_SIZE as u64,
-        );
-        let _ = writeln!(
-            out,
-            " {} 0 0 0 0 0 0 0 0 0 0 0 0 {exit_signal} 0 {realtime} {} 0 0 0 0 0 0 {} {} {} {} 0",
-            u64::MAX,
-            scheduling.policy.number(),
-            args.start,
-            args.end,
-            env.start,
-            env.end,
-        );
-        Ok(out)
-    })
+    let process = &*process(pid)?;
+    let mm = mm(pid).ok();
+    let group = process.group();
+    let (threads, scheduling) = process.with_threads(|threads| {
+        let first = threads.first().map(|task| task.scheduling());
+        (threads.len().max(1), first.unwrap_or(Scheduling::DEFAULT))
+    });
+    let (nice, realtime) = (i32::from(scheduling.nice), i32::from(scheduling.priority));
+    let comm = String::from_utf8_lossy(&process.comm()).into_owned();
+    let sizes = mm.as_deref().map(Sizes::of).unwrap_or_default();
+    let resident = sizes.resident();
+    // Where a process keeps things is not for everyone to know.
+    let (args, env) = match (process.check_inspect(), &mm) {
+        (Ok(()), Some(mm)) => {
+            mm.with(|space| (space.image().args.clone(), space.image().env.clone()))
+        }
+        _ => (0..0, 0..0),
+    };
+    let exit_signal = Signal::SIGCHLD.0;
+    let (own, children) = (process.usage(), process.children_usage());
+    let (terminal, foreground) = match job::of(process) {
+        Some(terminal) => {
+            let (dev, foreground) = terminal.dev_and_foreground();
+            (dev.encode(), view.shown(foreground))
+        }
+        None => (0, -1),
+    };
+    let mut out = format!(
+        "{} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 {} {} {} {} {} {} {} {} {} {nice} {threads} 0 0 {} {resident}",
+        process.identity().shown(view),
+        state(process).0,
+        process.ppid(view),
+        view.shown(group.pgid),
+        view.shown(group.sid),
+        own.events.faults.minor,
+        children.events.faults.minor,
+        own.events.faults.major,
+        children.events.faults.major,
+        user_hz_ticks(own.time.user),
+        user_hz_ticks(own.time.system),
+        user_hz_ticks(children.time.user),
+        user_hz_ticks(children.time.system),
+        match realtime {
+            0 => 20 + nice,
+            _ => -1 - realtime,
+        },
+        sizes.mapped * PAGE_SIZE as u64,
+    );
+    let _ = writeln!(
+        out,
+        " {} 0 0 0 0 0 0 0 0 0 0 0 0 {exit_signal} 0 {realtime} {} 0 0 0 0 0 0 {} {} {} {} 0",
+        u64::MAX,
+        scheduling.policy.number(),
+        args.start,
+        args.end,
+        env.start,
+        env.end,
+    );
+    Ok(out)
 }
 
+/// Like [`stat`], for a process that has ended too, without what went then.
 fn status(pid: Pid, view: &PidNs) -> Result<String> {
-    let switches = leader(&*process(pid)?)?.switches();
-    with_thread(pid, |process, thread| {
-        let cred = thread.cred();
-        let group = process.group();
-        let threads = process.with_threads(|threads| threads.len());
-        let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
-        let memory = Sizes::of(&mm).status();
-        let blocked = thread.with_signals(|signals| signals.mask);
-        let handlers = process.signal_handlers();
-        let (mut ignored, mut caught) = (0u64, 0u64);
-        for number in 1..=64u32 {
-            let action = handlers.action(Signal(number));
-            match action.sa_handler {
-                crate::process::signal::SIG_DFL => {}
-                crate::process::signal::SIG_IGN => ignored |= 1 << (number - 1),
-                _ => caught |= 1 << (number - 1),
-            }
+    let process = &*process(pid)?;
+    let task = leader(process).ok();
+    let thread = task.as_ref().and_then(|task| task.user());
+    let switches = task
+        .as_ref()
+        .map(|task| task.switches())
+        .unwrap_or_default();
+    let cred = thread.map_or_else(|| process.cred(), Thread::cred);
+    let group = process.group();
+    let threads = process.with_threads(|threads| threads.len().max(1));
+    let memory = thread
+        .and_then(Thread::live_mm)
+        .map(|mm| Sizes::of(&mm).status());
+    let memory = memory.unwrap_or_default();
+    let blocked = thread.map_or(0, |thread| thread.with_signals(|signals| signals.mask));
+    let handlers = process.signal_handlers();
+    let (mut ignored, mut caught) = (0u64, 0u64);
+    for number in 1..=64u32 {
+        let action = handlers.action(Signal(number));
+        match action.sa_handler {
+            crate::process::signal::SIG_DFL => {}
+            crate::process::signal::SIG_IGN => ignored |= 1 << (number - 1),
+            _ => caught |= 1 << (number - 1),
         }
-        let number = process.identity().shown(view);
-        let numbers = |pid: Pid| {
-            let numbers = process.pid_ns().numbers_from(view, pid).into_iter();
-            let numbers: Vec<String> = numbers.map(|number| format!("{number}")).collect();
-            numbers.join("\t")
-        };
-        let names = process::user_ns();
-        let uids = [cred.uid, cred.euid, cred.suid, cred.fsuid].map(|id| names.shown_uid(id));
-        let gids = [cred.gid, cred.egid, cred.sgid, cred.fsgid].map(|id| names.shown_gid(id));
-        let shown = |&gid| format!("{} ", names.shown_gid(gid));
-        let groups: String = cred.groups.iter().map(shown).collect();
-        let umask = thread.live_fs().ok_or(Errno::ENOENT)?.umask();
-        let fd_size = thread
-            .live_files()
-            .ok_or(Errno::ENOENT)?
-            .open_files()
-            .last()
-            .map_or(0, |(fd, _)| fd + 1)
-            .max(64);
-        Ok(format!(
-            "Name:\t{}\n\
-             Umask:\t{umask:04o}\n\
-             State:\t{}\n\
-             Tgid:\t{number}\n\
-             Ngid:\t0\n\
-             Pid:\t{number}\n\
-             PPid:\t{}\n\
-             TracerPid:\t0\n\
-             Uid:\t{}\t{}\t{}\t{}\n\
-             Gid:\t{}\t{}\t{}\t{}\n\
-             FDSize:\t{fd_size}\n\
-             Groups:\t{groups}\n\
-             NStgid:\t{}\n\
-             NSpid:\t{}\n\
-             NSpgid:\t{}\n\
-             NSsid:\t{}\n\
-             {memory}\
-             Threads:\t{threads}\n\
-             SigQ:\t0/0\n\
-             SigPnd:\t0000000000000000\n\
-             ShdPnd:\t0000000000000000\n\
-             SigBlk:\t{blocked:016x}\n\
-             SigIgn:\t{ignored:016x}\n\
-             SigCgt:\t{caught:016x}\n\
-             CapInh:\t{:016x}\n\
-             CapPrm:\t{:016x}\n\
-             CapEff:\t{:016x}\n\
-             CapBnd:\t{:016x}\n\
-             CapAmb:\t{:016x}\n\
-             NoNewPrivs:\t{}\n\
-             Seccomp:\t{}\n\
-             Seccomp_filters:\t{}\n\
-             Cpus_allowed:\t1\n\
-             Cpus_allowed_list:\t0\n\
-             Mems_allowed:\t1\n\
-             Mems_allowed_list:\t0\n\
-             voluntary_ctxt_switches:\t{}\n\
-             nonvoluntary_ctxt_switches:\t{}\n",
-            String::from_utf8_lossy(&thread.comm()),
-            state(process).1,
-            process.ppid(view),
-            uids[0],
-            uids[1],
-            uids[2],
-            uids[3],
-            gids[0],
-            gids[1],
-            gids[2],
-            gids[3],
-            numbers(pid),
-            numbers(pid),
-            numbers(group.pgid),
-            numbers(group.sid),
-            cred.inheritable.bits(),
-            cred.permitted.bits(),
-            cred.effective.bits(),
-            cred.bounding.bits(),
-            cred.ambient.bits(),
-            u8::from(thread.no_new_privs()),
-            thread.seccomp_mode() as u8,
-            thread.seccomp_filter_count(),
-            switches.voluntary,
-            switches.involuntary,
-        ))
-    })
+    }
+    let number = process.identity().shown(view);
+    let numbers = |pid: Pid| {
+        let numbers = process.pid_ns().numbers_from(view, pid).into_iter();
+        let numbers: Vec<String> = numbers.map(|number| format!("{number}")).collect();
+        numbers.join("\t")
+    };
+    let names = process::user_ns();
+    let uids = [cred.uid, cred.euid, cred.suid, cred.fsuid].map(|id| names.shown_uid(id));
+    let gids = [cred.gid, cred.egid, cred.sgid, cred.fsgid].map(|id| names.shown_gid(id));
+    let shown = |&gid| format!("{} ", names.shown_gid(gid));
+    let groups: String = cred.groups.iter().map(shown).collect();
+    let umask = thread.and_then(Thread::live_fs);
+    let umask = umask.map(|fs| format!("Umask:\t{:04o}\n", fs.umask()));
+    let umask = umask.unwrap_or_default();
+    let files = thread.and_then(Thread::live_files);
+    let fd_size = files.map_or(0, |files| {
+        let last = files.open_files().last().map_or(0, |(fd, _)| fd + 1);
+        last.max(64)
+    });
+    Ok(format!(
+        "Name:\t{}\n\
+         {umask}\
+         State:\t{}\n\
+         Tgid:\t{number}\n\
+         Ngid:\t0\n\
+         Pid:\t{number}\n\
+         PPid:\t{}\n\
+         TracerPid:\t0\n\
+         Uid:\t{}\t{}\t{}\t{}\n\
+         Gid:\t{}\t{}\t{}\t{}\n\
+         FDSize:\t{fd_size}\n\
+         Groups:\t{groups}\n\
+         NStgid:\t{}\n\
+         NSpid:\t{}\n\
+         NSpgid:\t{}\n\
+         NSsid:\t{}\n\
+         {memory}\
+         Threads:\t{threads}\n\
+         SigQ:\t0/0\n\
+         SigPnd:\t0000000000000000\n\
+         ShdPnd:\t0000000000000000\n\
+         SigBlk:\t{blocked:016x}\n\
+         SigIgn:\t{ignored:016x}\n\
+         SigCgt:\t{caught:016x}\n\
+         CapInh:\t{:016x}\n\
+         CapPrm:\t{:016x}\n\
+         CapEff:\t{:016x}\n\
+         CapBnd:\t{:016x}\n\
+         CapAmb:\t{:016x}\n\
+         NoNewPrivs:\t{}\n\
+         Seccomp:\t{}\n\
+         Seccomp_filters:\t{}\n\
+         Cpus_allowed:\t1\n\
+         Cpus_allowed_list:\t0\n\
+         Mems_allowed:\t1\n\
+         Mems_allowed_list:\t0\n\
+         voluntary_ctxt_switches:\t{}\n\
+         nonvoluntary_ctxt_switches:\t{}\n",
+        String::from_utf8_lossy(&process.comm()),
+        state(process).1,
+        process.ppid(view),
+        uids[0],
+        uids[1],
+        uids[2],
+        uids[3],
+        gids[0],
+        gids[1],
+        gids[2],
+        gids[3],
+        numbers(pid),
+        numbers(pid),
+        numbers(group.pgid),
+        numbers(group.sid),
+        cred.inheritable.bits(),
+        cred.permitted.bits(),
+        cred.effective.bits(),
+        cred.bounding.bits(),
+        cred.ambient.bits(),
+        u8::from(thread.is_some_and(Thread::no_new_privs)),
+        thread.map_or(0, |thread| thread.seccomp_mode() as u8),
+        thread.map_or(0, Thread::seccomp_filter_count),
+        switches.voluntary,
+        switches.involuntary,
+    ))
 }

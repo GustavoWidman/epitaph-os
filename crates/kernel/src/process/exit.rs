@@ -75,6 +75,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         drop((released, mm));
         thread.leave_semaphores();
 
+        *process.last_comm.lock() = thread.padded_comm();
         let last = process.remove_thread(current.task(), thread);
         thread.finish_end();
         let counted = thread.counted.lock().take();

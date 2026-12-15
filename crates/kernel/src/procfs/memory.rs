@@ -205,6 +205,7 @@ fn flags(vma: &Vma) -> String {
 }
 
 /// How large an address space is, in pages.
+#[derive(Default)]
 pub(super) struct Sizes {
     pub mapped: u64,
     most_mapped: u64,
