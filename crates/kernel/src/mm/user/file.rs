@@ -18,7 +18,8 @@ use super::{
 };
 use crate::mm::{
     paging::{self, PageFlags},
-    tlb, PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
+    tlb::{Batch, Scope},
+    PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
 };
 
 /// The pages of one file, as a mapping sees them.
@@ -171,7 +172,7 @@ impl AddressSpace {
     /// mapping of it here, so the next store to one faults and readies it
     /// again: writeback calls it before it writes the pages.
     pub fn write_protect_file(&mut self, inode: &Arc<dyn Inode>, indexes: &PageSet) {
-        let mut batch = tlb::Batch::new(self.root());
+        let mut batch = Batch::new(Scope::User(self.root()));
         for vma in self.vmas() {
             let Backing::Object { object, first_page } = &vma.backing else {
                 continue;
@@ -187,10 +188,10 @@ impl AddressSpace {
             for index in indexes.runs(*first_page..first_page + pages).flatten() {
                 let virt =
                     VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
-                if let Some((_, flags)) = paging::query(self.root(), virt) {
+                if let Some((_, flags)) = paging::query(self.root().table(), virt) {
                     if flags.contains(PageFlags::WRITE) {
-                        let _ =
-                            paging::protect(self.root(), virt, page_flags(vma.protection, false));
+                        let flags = page_flags(vma.protection, false);
+                        let _ = paging::protect(self.root().table(), virt, flags);
                         batch.page(virt);
                     }
                 }

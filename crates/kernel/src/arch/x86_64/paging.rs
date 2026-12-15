@@ -1,11 +1,14 @@
-use core::arch::asm;
+use core::{
+    arch::{asm, x86_64::__cpuid},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use super::X86_64;
 use crate::{
-    arch::contract::paging::Paging,
+    arch::contract::paging::{Entries, Paging, Reach},
     mm::{
         paging::{allocate_table, kernel_root, release_boot_tables, table, PageFlags},
-        PhysAddr, VirtAddr,
+        PhysAddr,
     },
 };
 
@@ -15,6 +18,8 @@ const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
 const HUGE: u64 = 1 << 7;
+/// The translation holds under every tag and outlives a switch.
+const GLOBAL: u64 = 1 << 8;
 /// Marks a leaf the CPU sees as not present that still maps a frame: a
 /// `PROT_NONE` page, which no access may reach, but whose frame the
 /// kernel's own walks still find.
@@ -22,6 +27,17 @@ const NO_ACCESS: u64 = 1 << 9;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const KERNEL_FIRST_SLOT: usize = 256;
+
+/// Global translations.
+const CR4_PGE: u64 = 1 << 7;
+/// Tags, which the manuals call process-context identifiers.
+const CR4_PCIDE: u64 = 1 << 17;
+const CPUID_PCID: u32 = 1 << 17;
+/// In a value written to CR3: keep what the TLB holds under the new tag.
+const CR3_KEEP: u64 = 1 << 63;
+
+/// Whether the CPUs tag their TLB entries. Set before the second one starts.
+static TAGGED: AtomicBool = AtomicBool::new(false);
 
 impl Paging for X86_64 {
     fn table_entry(table: PhysAddr) -> u64 {
@@ -36,9 +52,11 @@ impl Paging for X86_64 {
         if flags.contains(PageFlags::WRITE) {
             entry |= WRITABLE;
         }
-        if flags.contains(PageFlags::USER) {
-            entry |= USER;
-        }
+        entry |= if flags.contains(PageFlags::USER) {
+            USER
+        } else {
+            GLOBAL
+        };
         if !flags.contains(PageFlags::EXECUTE) {
             entry |= NO_EXECUTE;
         }
@@ -68,14 +86,35 @@ impl Paging for X86_64 {
 
     fn publish_entries() {}
 
-    fn flush_page(virt: VirtAddr) {
-        unsafe { asm!("invlpg [{}]", in(reg) virt.as_u64(), options(nostack, preserves_flags)) };
+    fn user_tags() -> usize {
+        match TAGGED.load(Ordering::Relaxed) {
+            true => 1 << 12,
+            false => 1,
+        }
     }
 
-    /// No entry is global, so reloading CR3 drops them all.
-    fn flush_all() {
-        let root = read_cr3();
-        unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+    /// `invlpg` drops a global translation, and one under the current tag.
+    fn flush_pages(_entries: Entries, pages: &[u64], _reach: Reach) {
+        for page in pages {
+            unsafe { asm!("invlpg [{}]", in(reg) *page, options(nostack, preserves_flags)) };
+        }
+    }
+
+    /// Loading CR3 drops what is under its tag. Global translations go when
+    /// they are turned off, with all others.
+    fn flush_all(entries: Entries, _reach: Reach) {
+        match entries {
+            Entries::User(_) => unsafe {
+                asm!("mov cr3, {}", in(reg) read_cr3(), options(nostack, preserves_flags));
+            },
+            Entries::Kernel => {
+                let cr4 = read_cr4();
+                unsafe {
+                    write_cr4(cr4 & !CR4_PGE);
+                    write_cr4(cr4);
+                }
+            }
+        }
     }
 
     fn init_kernel_address_space() {
@@ -91,6 +130,19 @@ impl Paging for X86_64 {
         identity.copy_from_slice(&entries[..KERNEL_FIRST_SLOT]);
         entries[..KERNEL_FIRST_SLOT].fill(0);
         unsafe { asm!("mov cr3, {}", in(reg) root.as_u64(), options(nostack, preserves_flags)) };
+        // The firmware may have left global translations on, and with them the
+        // identity map in the TLB: turning them off drops it.
+        let tags = if __cpuid(1).ecx & CPUID_PCID != 0 {
+            TAGGED.store(true, Ordering::Relaxed);
+            CR4_PCIDE
+        } else {
+            0
+        };
+        let cr4 = read_cr4();
+        unsafe {
+            write_cr4(cr4 & !CR4_PGE);
+            write_cr4(cr4 | CR4_PGE | tags);
+        }
         for entry in identity {
             if Self::is_present(entry) {
                 release_boot_tables(Self::entry_address(entry), 3);
@@ -123,9 +175,12 @@ impl Paging for X86_64 {
             .copy_from_slice(&table(kernel_root())[KERNEL_FIRST_SLOT..]);
     }
 
-    fn switch_user_root(root: Option<PhysAddr>) {
-        let root = root.unwrap_or_else(kernel_root);
-        unsafe { asm!("mov cr3, {}", in(reg) root.as_u64(), options(nostack, preserves_flags)) };
+    fn switch_user_root(root: Option<PhysAddr>, tag: u16, keep: bool) {
+        let mut value = root.unwrap_or_else(kernel_root).as_u64() | u64::from(tag);
+        if keep {
+            value |= CR3_KEEP;
+        }
+        unsafe { asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) };
     }
 }
 
@@ -133,4 +188,17 @@ fn read_cr3() -> u64 {
     let value: u64;
     unsafe { asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags)) };
     value
+}
+
+fn read_cr4() -> u64 {
+    let value: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+/// # Safety
+///
+/// The running code must stay valid under `value`.
+unsafe fn write_cr4(value: u64) {
+    unsafe { asm!("mov cr4, {}", in(reg) value, options(nostack, preserves_flags)) };
 }

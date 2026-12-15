@@ -4,13 +4,11 @@ use super::{
     object::{copy_frame, shared_ref, zero_page},
     page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Protection, Sharing, Vma,
 };
-use crate::{
-    arch::{CurrentArch, Paging},
-    mm::{
-        frame,
-        paging::{self, LeafTable, PageFlags},
-        PhysAddr, VirtAddr, PAGE_SIZE,
-    },
+use crate::mm::{
+    frame,
+    paging::{self, LeafTable, PageFlags},
+    tlb::{self, Scope},
+    PhysAddr, VirtAddr, PAGE_SIZE,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,9 +75,13 @@ impl AddressSpace {
         let may_write = protection.contains(Protection::WRITE);
         let shared = vma.sharing == Sharing::Shared;
         let write = access == Access::Write;
+        let table = self.root.table();
 
-        if let Some((frame, flags)) = paging::query(self.root, page) {
+        if let Some((frame, flags)) = paging::query(table, page) {
             if !write || flags.contains(PageFlags::WRITE) {
+                if write {
+                    tlb::flush_grant(&self.root, page);
+                }
                 return Ok(frame);
             }
             if shared {
@@ -97,14 +99,13 @@ impl AddressSpace {
                 }
             }
             if shared || frame::page_info(frame).refcount() == 1 {
-                // Granting a right: another CPU that still holds the
-                // read-only entry faults, finds this one and goes on.
-                let _ = paging::protect(self.root, page, page_flags(protection, may_write));
-                CurrentArch::flush_page(page);
+                let _ = paging::protect(table, page, page_flags(protection, may_write));
+                tlb::flush_grant(&self.root, page);
                 return Ok(frame);
             }
             let copy = copy_frame(frame).ok_or(Fault::OutOfMemory)?;
-            let _ = paging::remap(self.root, page, copy, page_flags(protection, may_write));
+            let flags = page_flags(protection, may_write);
+            let _ = paging::remap(Scope::User(&self.root), page, copy, flags);
             frame::put_frames(frame);
             return Ok(copy);
         }
@@ -153,15 +154,15 @@ impl AddressSpace {
                 }
             }
         };
-        if paging::map(self.root, page, frame, page_flags(protection, writable)).is_err() {
+        if paging::map(table, page, frame, page_flags(protection, writable)).is_err() {
             frame::put_frames(frame);
             return Err(Fault::OutOfMemory);
         }
         if let (Backing::Object { object, first_page }, false) = (&vma.backing, write) {
             if protection != Protection::NONE {
                 // The page is mapped, so its table is there.
-                if let Ok(table) = LeafTable::make(self.root, page) {
-                    map_around(table, vma, object, *first_page, page);
+                if let Ok(leaves) = LeafTable::make(table, page) {
+                    map_around(leaves, vma, object, *first_page, page);
                 }
             }
         }

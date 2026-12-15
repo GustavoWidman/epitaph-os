@@ -11,6 +11,7 @@ const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
+const GLOBAL: u64 = 1 << 8;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
@@ -40,8 +41,10 @@ pub(crate) const fn table_entry(table: u64) -> u64 {
     table | PRESENT | WRITABLE | USER
 }
 
+/// Every leaf is global: the kernel's half stays mapped whatever address space
+/// runs.
 pub(crate) const fn leaf_entry(phys: u64, level: usize, access: Access) -> u64 {
-    let mut entry = phys | PRESENT;
+    let mut entry = phys | PRESENT | GLOBAL;
     if level > 1 {
         entry |= HUGE;
     }

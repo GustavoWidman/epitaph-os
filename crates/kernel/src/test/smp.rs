@@ -140,14 +140,19 @@ fn tlb_shootdown() -> TestResult {
     }
     let cached = spin_until(|| shared.cached.load(Ordering::Acquire) == others.len());
     if cached {
-        let replaced = paging::remap(root, virt, new, PageFlags::READ | PageFlags::WRITE);
+        let replaced = paging::remap(
+            tlb::Scope::Kernel,
+            virt,
+            new,
+            PageFlags::READ | PageFlags::WRITE,
+        );
         check(replaced == Ok(old), "remap replaced another frame")?;
     }
     shared.remapped.store(true, Ordering::Release);
     let result = join.wait(others.len());
 
     let unmapped = paging::unmap(root, virt).map_err(|_| "unmap failed")?;
-    tlb::flush_page(root, virt);
+    tlb::flush_page(tlb::Scope::Kernel, virt);
     paging::free_kernel_pages(virt, 1);
     frame::free_frames(old, 0);
     frame::free_frames(unmapped, 0);

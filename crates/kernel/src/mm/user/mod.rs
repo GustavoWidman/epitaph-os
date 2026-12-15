@@ -24,8 +24,8 @@ pub use self::{
 use super::{
     frame,
     paging::{self, LeafTable, PageFlags},
-    tlb::{self, Batch},
-    PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
+    tlb::{self, Batch, Root, Scope},
+    VirtAddr, PAGE_SIZE, USER_END,
 };
 
 /// The lowest address a mapping may take, Linux's default `mmap_min_addr`.
@@ -132,7 +132,7 @@ pub enum Placement {
 }
 
 pub struct AddressSpace {
-    root: PhysAddr,
+    root: Arc<Root>,
     /// Keyed by start address; the ranges never overlap.
     vmas: BTreeMap<u64, Vma>,
     brk_start: u64,
@@ -181,7 +181,7 @@ pub struct Image {
 impl AddressSpace {
     pub fn new() -> Result<Self, Errno> {
         Ok(Self {
-            root: paging::new_user_root().ok_or(Errno::ENOMEM)?,
+            root: Arc::new(Root::new(paging::new_user_root().ok_or(Errno::ENOMEM)?)),
             vmas: BTreeMap::new(),
             brk_start: 0,
             brk: 0,
@@ -255,16 +255,11 @@ impl AddressSpace {
         self.sigreturn
     }
 
-    /// The root table: what `CR3` or `TTBR0_EL1` holds while this address
-    /// space runs.
-    pub fn root(&self) -> PhysAddr {
-        self.root
-    }
-
-    /// Makes this address space translate user addresses on this CPU.
-    /// Dropping it makes every CPU leave it first.
-    pub fn activate(&self) {
-        tlb::activate(self.root);
+    /// The root table, which makes this address space translate user
+    /// addresses on a CPU that activates it. Dropping the address space
+    /// makes every CPU leave it first.
+    pub fn root(&self) -> &Arc<Root> {
+        &self.root
     }
 
     pub fn vmas(&self) -> impl Iterator<Item = &Vma> {
@@ -383,8 +378,8 @@ impl AddressSpace {
 
         self.split_at(start);
         self.split_at(end);
-        let root = self.root;
-        let mut batch = Batch::new(root);
+        let root = self.root.table();
+        let mut batch = Batch::new(Scope::User(&self.root));
         for vma in self.vmas.range_mut(start..end).map(|(_, vma)| vma) {
             vma.protection = protection;
             let shared = vma.sharing == Sharing::Shared;
@@ -499,12 +494,12 @@ impl AddressSpace {
         child.vdso = self.vdso;
         child.sigreturn = self.sigreturn;
         child.image = self.image.clone();
-        let (root, child_root) = (self.root, child.root);
+        let (root, child_root) = (self.root.table(), child.root.table());
         let mut result = Ok(());
         let mut table: Option<LeafTable> = None;
         // Other threads of this process may still write through the old
         // entries until every CPU has flushed them.
-        let mut batch = Batch::new(root);
+        let mut batch = Batch::new(Scope::User(&self.root));
         for vma in self.vmas.values() {
             let private = vma.sharing == Sharing::Private;
             paging::leaves(root, vma.start, vma.end, |mut leaf| {
@@ -630,7 +625,7 @@ impl AddressSpace {
             self.vmas.insert(start, moved);
             return Err(Errno::ENOMEM);
         };
-        let root = self.root;
+        let root = self.root.table();
         let kept = (end - start).min(new_len);
         let mut leaves = Vec::new();
         paging::leaves(root, VirtAddr::new(start), VirtAddr::new(end), |leaf| {
@@ -638,7 +633,7 @@ impl AddressSpace {
             leaves.push((leaf.virt, leaf.unmap(), flags));
         });
         let mut failed = false;
-        let mut batch = Batch::new(root);
+        let mut batch = Batch::new(Scope::User(&self.root));
         for (virt, frame, flags) in leaves {
             batch.page(virt);
             let offset = virt.as_u64() - start;
@@ -705,7 +700,7 @@ impl AddressSpace {
         let starts: Vec<u64> = self.vmas.range(start..end).map(|(&key, _)| key).collect();
         for key in starts {
             let vma = self.vmas.remove(&key).expect("listed mapping");
-            release_pages(self.root, vma.start, vma.end);
+            release_pages(&self.root, vma.start, vma.end);
         }
     }
 }
@@ -714,14 +709,14 @@ impl Drop for AddressSpace {
     /// No CPU translates through the root afterwards, so the tables and
     /// pages go without a flush.
     fn drop(&mut self) {
-        tlb::release_root(self.root);
+        self.root.release();
         paging::leaves(
-            self.root,
+            self.root.table(),
             VirtAddr::new(0),
             VirtAddr::new(USER_END),
             |leaf| frame::put_frames(leaf.frame()),
         );
-        paging::free_user_root(self.root);
+        paging::free_user_root(self.root.table());
     }
 }
 
@@ -732,9 +727,9 @@ pub fn deactivate() {
 
 /// Unmaps every page in `start..end` and drops its frame once no CPU can
 /// reach it.
-fn release_pages(root: PhysAddr, start: VirtAddr, end: VirtAddr) {
-    let mut batch = Batch::new(root);
-    paging::leaves(root, start, end, |leaf| {
+fn release_pages(root: &Root, start: VirtAddr, end: VirtAddr) {
+    let mut batch = Batch::new(Scope::User(root));
+    paging::leaves(root.table(), start, end, |leaf| {
         batch.page(leaf.virt);
         batch.release(leaf.unmap());
     });

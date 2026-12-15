@@ -157,7 +157,7 @@ fn page_outlives_its_file() -> TestResult {
             ..vfs::SetAttr::default()
         })
         .map_err(|_| "truncating the file failed")?;
-    let frame = mm::paging::query(space.root(), shared)
+    let frame = mm::paging::query(space.root().table(), shared)
         .map(|(frame, _)| frame)
         .ok_or("the mapped page is gone")?;
     let info = frame::page_info(frame);

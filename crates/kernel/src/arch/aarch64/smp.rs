@@ -100,7 +100,7 @@ pub(super) unsafe fn start_cpu(
 /// tables, with TTBR0_EL1 still on the one-to-one table.
 extern "C" fn aarch64_secondary_entry(arg: usize) -> ! {
     super::exception::Exceptions.install();
-    CurrentArch::switch_user_root(None);
+    CurrentArch::switch_user_root(None, 0, false);
     // The one-to-one entry was global: drop it from this CPU's TLB.
     unsafe {
         asm!(

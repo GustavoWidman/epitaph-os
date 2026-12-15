@@ -59,9 +59,8 @@ pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
     arch::UserContext,
     mm::{
-        tlb,
+        tlb::Root,
         user::{self, AddressSpace},
-        PhysAddr,
     },
     poll::Head,
     sched::{self, Task, WaitQueue},
@@ -476,14 +475,14 @@ impl PollHead for Process {
 /// A user address space and the lock every access goes through. Tasks
 /// that share it (`CLONE_VM`) share the `Arc`.
 pub struct Mm {
-    root: PhysAddr,
+    root: Arc<Root>,
     space: IrqSpinLock<AddressSpace>,
 }
 
 impl Mm {
     pub fn new(space: AddressSpace) -> Arc<Mm> {
         Arc::new(Mm {
-            root: space.root(),
+            root: space.root().clone(),
             space: IrqSpinLock::new(space),
         })
     }
@@ -513,7 +512,7 @@ impl Mm {
     }
 
     fn activate(&self) {
-        tlb::activate(self.root);
+        self.root.activate();
     }
 }
 

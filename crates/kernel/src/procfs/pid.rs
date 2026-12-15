@@ -303,7 +303,7 @@ fn memory_pages(mm: &Mm) -> (u64, u64) {
         let mut resident = 0;
         for vma in space.vmas() {
             size += (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
-            crate::mm::paging::leaves(space.root(), vma.start, vma.end, |_| resident += 1);
+            crate::mm::paging::leaves(space.root().table(), vma.start, vma.end, |_| resident += 1);
         }
         (size, resident)
     })

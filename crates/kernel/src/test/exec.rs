@@ -205,7 +205,7 @@ fn static_busybox(busybox: &[u8]) -> TestResult {
         "bytes at the entry point differ from the file",
     )?;
     // The same bytes through the CPU's own translation of the user half.
-    image.address_space.activate();
+    image.address_space.root().activate();
     let mut seen = [0u8; 64];
     let copied = uaccess::copy_from_user_in(&mut image.address_space, elf.entry, &mut seen);
     user::deactivate();

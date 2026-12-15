@@ -8,7 +8,7 @@ pub mod x86_64;
 pub use contract::{
     context::Context,
     cpu::Cpu,
-    paging::Paging,
+    paging::{Entries, Paging, Reach},
     platform::Platform,
     serial::{Input, Serial},
     user::{SignalDelivery, SignalReturn, TrapFrame as UserFrame, User},

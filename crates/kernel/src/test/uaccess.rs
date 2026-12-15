@@ -27,7 +27,7 @@ fn loaded(
     mut space: AddressSpace,
     test: impl FnOnce(&mut AddressSpace) -> TestResult,
 ) -> TestResult {
-    space.activate();
+    space.root().activate();
     let result = test(&mut space);
     user::deactivate();
     result
