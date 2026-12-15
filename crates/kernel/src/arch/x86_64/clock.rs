@@ -8,7 +8,7 @@ use core::{
 
 use super::{
     apic,
-    cpu::{inb, outb, read_tsc},
+    cpu::{has_rdtscp, inb, outb, read_tsc},
 };
 
 const PIT_HZ: u64 = 1_193_182;
@@ -23,6 +23,7 @@ static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static APIC_TIMER_HZ: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn calibrate() {
+    assert!(has_rdtscp(), "the CPU has no RDTSCP");
     let count = PIT_HZ * CALIBRATION_MS / 1000;
     let control = inb(SYSTEM_CONTROL);
     outb(SYSTEM_CONTROL, (control & !0x02) | 0x01);

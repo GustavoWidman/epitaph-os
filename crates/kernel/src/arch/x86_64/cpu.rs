@@ -95,10 +95,22 @@ pub(super) fn feature_ecx() -> u32 {
     __cpuid(1).ecx
 }
 
+const CPUID_RDTSCP: u32 = 1 << 27;
+
+/// Whether [`read_tsc`] works, as it does on every CPU since 2008.
+pub(super) fn has_rdtscp() -> bool {
+    __cpuid(0x8000_0001).edx & CPUID_RDTSCP != 0
+}
+
+/// The TSC after every load before this call, so that a CPU that saw what
+/// another wrote reads no earlier time than it did. `rdtsc` may run ahead of
+/// those loads.
 pub(super) fn read_tsc() -> u64 {
     let (low, high): (u32, u32);
+    // Memory counts as touched, which keeps the compiler from moving the
+    // loads either.
     unsafe {
-        asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags))
+        asm!("rdtscp", out("eax") low, out("edx") high, out("ecx") _, options(nostack, preserves_flags))
     };
     (u64::from(high) << 32) | u64::from(low)
 }

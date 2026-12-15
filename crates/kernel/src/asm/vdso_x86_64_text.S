@@ -17,7 +17,9 @@
     mov r9d, dword ptr [r8 + VVAR_SEQ]
     test r9d, 1
     jnz 3f
-    rdtsc
+    // Unlike rdtsc, it waits for the loads before it: what the caller read
+    // of another CPU's time, and the counter above.
+    rdtscp
     shl rdx, 32
     or rax, rdx
     sub rax, qword ptr [r8 + VVAR_BASE_TICKS]
