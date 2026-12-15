@@ -29,7 +29,7 @@ pub fn mount_kernel_filesystems() -> Vec<String> {
             "tmpfs",
             "/run",
             MS_NOSUID | MS_NODEV | MS_STRICTATIME,
-            "mode=0755",
+            "mode=0755,size=20%,nr_inodes=800k",
         ),
         (
             "tmpfs",
