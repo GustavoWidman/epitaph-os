@@ -124,6 +124,11 @@ impl Path {
         &self.mount.fs.owner
     }
 
+    /// What the filesystem was mounted from, as the tables of mounts show it.
+    pub fn filesystem_source(&self) -> Vec<u8> {
+        self.mount.fs.source()
+    }
+
     /// The mount namespace whose tree the location is in. `None` for what
     /// was unmounted and what the kernel holds for itself.
     pub fn namespace(&self) -> Option<Arc<MountNs>> {
@@ -153,7 +158,7 @@ impl Path {
     }
 
     /// Whether `..` from here comes to `root`.
-    pub(crate) fn is_under(&self, root: &Path) -> bool {
+    pub fn is_under(&self, root: &Path) -> bool {
         let mut at = self.clone();
         while !Arc::ptr_eq(&at.mount, &root.mount) {
             match at.mount.mountpoint() {

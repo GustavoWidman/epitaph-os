@@ -7,7 +7,7 @@
 //! file reads one text of it from the start to the end, see [`Text`].
 
 mod memory;
-mod mounts;
+pub mod mounts;
 mod pid;
 mod system;
 

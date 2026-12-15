@@ -94,6 +94,9 @@ pub struct NewMount {
     pub flags: MountFlags,
     /// The user namespace it is mounted from.
     pub owner: UserNs,
+    /// What the tables of mounts show as its source; `None` for what the
+    /// filesystem itself says.
+    pub source: Option<Vec<u8>>,
     /// Whether the filesystem takes no changes, through any mount.
     pub read_only: bool,
 }
@@ -102,8 +105,7 @@ impl From<MountFlags> for NewMount {
     fn from(flags: MountFlags) -> NewMount {
         NewMount {
             flags,
-            owner: UserNs::INITIAL,
-            read_only: false,
+            ..NewMount::default()
         }
     }
 }
@@ -155,6 +157,12 @@ impl MountNs {
         root.put(bottom.root_path());
         ns.settle(alloc::vec![bottom, root]);
         ns
+    }
+
+    /// The namespace with `serial`, of all that came from the first one.
+    pub fn family_member(&self, serial: u64) -> Option<Arc<MountNs>> {
+        let mut all = self.family.all().into_iter();
+        all.find(|ns| ns.serial == serial && !ns.anonymous)
     }
 
     /// A number that those made later have higher ones than.
@@ -697,13 +705,8 @@ impl Drop for MountNs {
 }
 
 fn new_mount(fs: Arc<dyn FileSystem>, with: NewMount) -> Arc<Mount> {
-    let root = Dentry::root(fs.root());
-    Mount::new(
-        Mounted::new(fs, with.owner, with.read_only),
-        root,
-        with.flags,
-        false,
-    )
+    let (root, flags) = (Dentry::root(fs.root()), with.flags);
+    Mount::new(Mounted::new(fs, with), root, flags, false)
 }
 
 /// `mount` alone, or with all that sit on it.

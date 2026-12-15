@@ -584,8 +584,8 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
-    /// The source `/proc/mounts` shows, such as the device it was mounted
-    /// from; `None` shows the type name.
+    /// The source `/proc/mounts` shows if who mounted it gave none, such as
+    /// the device it is on; `None` shows the type name.
     fn source(&self) -> Option<String> {
         None
     }

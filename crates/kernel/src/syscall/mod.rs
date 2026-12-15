@@ -16,6 +16,7 @@ mod kcmp;
 mod link;
 mod mm;
 pub(crate) mod mount;
+mod mount_ids;
 mod mqueue;
 mod namespace;
 mod net;
@@ -94,7 +95,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::lseek => fs::lseek(fd(a0), a1 as i64, a2 as u32),
         Sysno::newfstatat => fs::newfstatat(personality, fd(a0), a1, a2, a3 as u32),
         Sysno::fstat => fs::fstat(personality, fd(a0), a1),
-        Sysno::statx => fs::statx(fd(a0), a1, a2 as u32, a4),
+        Sysno::statx => fs::statx(fd(a0), a1, a2 as u32, a3 as u32, a4),
         Sysno::getdents64 => fs::getdents64(fd(a0), a1, a2),
         Sysno::readlinkat => fs::readlinkat(fd(a0), a1, a2, a3 as i64),
         Sysno::getcwd => fs::getcwd(a0, a1),
@@ -144,6 +145,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::fsmount => mount::fsmount(a0 as i32, a1 as u32, a2),
         Sysno::fspick => mount::fspick(a0 as i32, a1, a2 as u32),
         Sysno::mount_setattr => mount::mount_setattr(a0 as i32, a1, a2 as u32, a3, a4),
+        Sysno::statmount => mount_ids::statmount(a0, a1, a2, a3 as u32),
+        Sysno::listmount => mount_ids::listmount(a0, a1, a2, a3 as u32),
         Sysno::unshare => namespace::unshare(a0),
         Sysno::setns => namespace::setns(a0 as i32, a1),
         Sysno::brk => mm::brk(a0),

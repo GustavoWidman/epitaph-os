@@ -4,14 +4,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
-use cred::{Capability, Cred, UserNs};
+use cred::{Capability, Cred};
 
 use crate::dentry::Dentry;
 use crate::file::{AccessMode, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
 use crate::inotify;
 use crate::mount::{cover, Mount, MountFlags, Mounted};
-use crate::mount_ns::MountNs;
+use crate::mount_ns::{MountNs, NewMount};
 use crate::path::Path;
 use crate::walk::{Last, Parent, Walk};
 use crate::{
@@ -72,7 +72,7 @@ impl Vfs {
     pub fn detached(&self, fs: Arc<dyn FileSystem>) -> Path {
         let root = Dentry::root(fs.root());
         let flags = MountFlags::NOSUID | MountFlags::NODEV;
-        Mount::new(Mounted::new(fs, UserNs::INITIAL, false), root, flags, true).root_path()
+        Mount::new(Mounted::new(fs, NewMount::default()), root, flags, true).root_path()
     }
 
     /// A root of every mount of every namespace.
