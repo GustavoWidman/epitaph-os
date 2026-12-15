@@ -24,15 +24,15 @@ pub use self::consts::{
     socket, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
     EventFlags, FcntlCmd, FlockOp, Flow, FlushQueue, InputFlags, Ioctl, LocalFlags, LockType,
     MapFlags, MemfdFlags, OpenFlags, OutputFlags, PacketStatus, ProtFlags, Seals, SigactionFlags,
-    Signal, SocketOption, AT_FDCWD,
+    Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
 pub use self::generated::{Errno, Sysno};
 pub use self::personality::{Personality, EM_AARCH64, EM_X86_64};
 pub use self::pod::Pod;
 pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{
-    CloneArgs, Cmsghdr, Dirent64, EpollEvent, Flock, Iovec, Itimerspec, KernelSigaction, Mmsghdr,
-    Msghdr, Pollfd, Rlimit, Rusage, SigaltStack, Siginfo, SignalfdSiginfo, SockaddrUn, Stat,
-    Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Termios2, Timespec, Timeval, Ucred, Utsname,
-    Winsize,
+    CloneArgs, Cmsghdr, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
+    KernelSigaction, Mmsghdr, Msghdr, Pollfd, Rlimit, Rusage, SigaltStack, Siginfo,
+    SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Termios2,
+    Timespec, Timeval, Ucred, Utsname, Winsize,
 };
