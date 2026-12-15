@@ -5,7 +5,7 @@ use abi::{Errno, Personality, Pod, Sysinfo, Utsname};
 use ::cred::Capability;
 
 use super::{
-    fs::{to_user, MAX_COUNT},
+    rw::{to_user, MAX_COUNT},
     Result,
 };
 use crate::{

@@ -13,7 +13,7 @@ use abi::{Errno, OpenFlags};
 use vfs::{FileType, OpenFile, Whence};
 
 use super::{
-    fs::{write_room, writing, MAX_COUNT},
+    rw::{write_room, writing, MAX_COUNT},
     Result,
 };
 use crate::{cgroup::memory, pipe, process::current, uaccess};

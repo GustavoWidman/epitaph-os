@@ -1,0 +1,514 @@
+//! Reading and writing files: the calls, and what they have in common with
+//! the requests of a ring and of AIO, which read and write the same way but
+//! find their file and their buffers elsewhere.
+
+use alloc::{sync::Arc, vec, vec::Vec};
+
+use abi::{rw::*, Errno, Iovec, OpenFlags, Pod};
+use vfs::{FileType, OpenFile};
+
+use super::Result;
+use crate::{
+    cgroup::memory,
+    process::{self, current, signal},
+    sched, uaccess,
+};
+
+/// The most a `read` or `write` moves before it looks at the limits of the
+/// caller's memory, or through a buffer of the kernel.
+const IO_CHUNK: usize = 1 << 20;
+/// The most one call moves, Linux's `MAX_RW_COUNT`.
+pub(crate) const MAX_COUNT: usize = 0x7fff_f000;
+/// `UIO_MAXIOV`.
+const IOV_MAX: u64 = 1024;
+
+fn file(fd: i32) -> Result<Arc<OpenFile>> {
+    current().thread().files().get(fd)
+}
+
+/// How one read or write goes, where `RWF_*` flags say otherwise than the
+/// file's own.
+#[derive(Clone, Copy)]
+pub(crate) struct Manner {
+    /// The file's flags as they count for this transfer.
+    pub flags: OpenFlags,
+    /// Whether it fails with `EAGAIN` rather than wait.
+    pub nowait: bool,
+}
+
+impl Manner {
+    /// As the file's own flags say.
+    pub fn of(file: &OpenFile) -> Manner {
+        Manner {
+            flags: file.flags(),
+            nowait: false,
+        }
+    }
+
+    /// As the `RWF_*` flags in `raw` change the file's own.
+    /// `EOPNOTSUPP` for a flag the kernel or the file does not know.
+    pub fn with_flags(file: &OpenFile, raw: u32) -> Result<Manner> {
+        let mut manner = Manner::of(file);
+        let known = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
+        if raw & !known != 0 || raw & RWF_NOWAIT != 0 && !file.may_not_wait() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if raw & RWF_APPEND != 0 && raw & RWF_NOAPPEND != 0 {
+            return Err(Errno::EINVAL);
+        }
+        for (flag, means) in [
+            (RWF_DSYNC, OpenFlags::O_DSYNC),
+            (RWF_SYNC, OpenFlags::O_SYNC),
+            (RWF_APPEND, OpenFlags::O_APPEND),
+        ] {
+            if raw & flag != 0 {
+                manner.flags |= means;
+            }
+        }
+        if raw & RWF_NOAPPEND != 0 {
+            manner.flags = manner.flags & !OpenFlags::O_APPEND;
+        }
+        manner.nowait = raw & RWF_NOWAIT != 0;
+        Ok(manner)
+    }
+
+    /// Runs `transfer`, which must not wait if this says so.
+    pub fn run<T>(self, transfer: impl FnOnce() -> T) -> T {
+        match self.nowait {
+            true => sched::attempt(transfer),
+            false => transfer(),
+        }
+    }
+}
+
+/// A sink for [`OpenFile::read_to`] that copies each piece to the user
+/// buffer at `buf`, one after the other, up to the first byte it cannot
+/// write, as Linux does.
+pub(crate) fn to_user(mut buf: u64) -> impl FnMut(&[u8]) -> vfs::Result<usize> {
+    move |bytes| {
+        let copied = uaccess::copy_to_user_partial(buf, bytes);
+        if copied == 0 && !bytes.is_empty() {
+            return Err(Errno::EFAULT);
+        }
+        buf += copied as u64;
+        Ok(copied)
+    }
+}
+
+/// Reads up to `count` bytes of `file`, from `offset` on or from its own
+/// position, and hands them to `sink`. A file that only comes up short at
+/// its end is read to there, and any other once, as it may have no more for
+/// now.
+fn read_to(
+    file: &OpenFile,
+    offset: Option<i64>,
+    count: u64,
+    sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
+) -> Result {
+    let count = (count as usize).min(MAX_COUNT);
+    let mut done = 0;
+    loop {
+        let len = (count - done).min(IO_CHUNK);
+        let read = match offset {
+            None => file.read_to(len, sink),
+            Some(offset) => offset
+                .checked_add(done as i64)
+                .ok_or(Errno::EINVAL)
+                .and_then(|at| file.pread_to(len, at, sink)),
+        };
+        match read {
+            Ok(read) => {
+                done += read;
+                if read < len || done == count || !file.reads_whole() || interrupted() {
+                    break;
+                }
+            }
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+    }
+    file.accessed(done);
+    Ok(done as u64)
+}
+
+/// Whether a long read or write is to end early: the caller is to end, or may
+/// not have the memory to go on.
+fn interrupted() -> bool {
+    memory::settle().is_err() || signal::is_ending(current().thread().process())
+}
+
+/// `EINVAL` for a user buffer `O_DIRECT` cannot take: one not aligned as
+/// the file's disk needs.
+fn check_direct(file: &OpenFile, buf: u64) -> Result<()> {
+    match file.direct_alignment() {
+        Some(align) if !buf.is_multiple_of(align) => Err(Errno::EINVAL),
+        _ => Ok(()),
+    }
+}
+
+/// [`check_direct`] for vectors, whose lengths count too.
+pub(crate) fn check_direct_vectors(file: &OpenFile, vectors: &[Iovec]) -> Result<()> {
+    match file.direct_alignment() {
+        Some(align)
+            if vectors
+                .iter()
+                .any(|vector| !(vector.iov_base | vector.iov_len).is_multiple_of(align)) =>
+        {
+            Err(Errno::EINVAL)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Reads up to `count` bytes of `file` into the buffer at `buf`, from
+/// `offset` on, or from the file's own position, which it moves.
+pub(crate) fn read_buffer(file: &OpenFile, offset: Option<i64>, buf: u64, count: u64) -> Result {
+    check_direct(file, buf)?;
+    read_to(file, offset, count, &mut to_user(buf))
+}
+
+/// [`read_buffer`] into `vectors`, as if they were one buffer.
+pub(crate) fn read_vectors(file: &OpenFile, offset: Option<i64>, vectors: &[Iovec]) -> Result {
+    if let [vector] = vectors {
+        return read_buffer(file, offset, vector.iov_base, vector.iov_len);
+    }
+    check_direct_vectors(file, vectors)?;
+    read_to(file, offset, total(vectors), &mut to_vectors(vectors))
+}
+
+pub fn read(fd: i32, buf: u64, count: u64) -> Result {
+    let file = file(fd)?;
+    read_buffer(&file, None, buf, count)
+}
+
+pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
+    let file = file(fd)?;
+    read_buffer(&file, Some(offset), buf, count)
+}
+
+pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
+    let file = file(fd)?;
+    read_vectors(&file, None, &iovecs(iov, count)?)
+}
+
+pub fn preadv(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
+    let file = positional(fd, offset)?;
+    read_vectors(&file, Some(offset), &iovecs(iov, count)?)
+}
+
+/// `preadv2`: an offset of -1 is the file's own position.
+pub fn preadv2(fd: i32, iov: u64, count: u64, offset: i64, flags: u32) -> Result {
+    let (file, offset) = either(fd, offset)?;
+    let vectors = iovecs(iov, count)?;
+    let manner = flagged(&file, flags, &vectors)?;
+    manner.run(|| read_vectors(&file, offset, &vectors))
+}
+
+/// [`Manner::with_flags`], whose flags nobody looks at when there is nothing
+/// to move.
+fn flagged(file: &OpenFile, flags: u32, vectors: &[Iovec]) -> Result<Manner> {
+    match total(vectors) {
+        0 => Ok(Manner::of(file)),
+        _ => Manner::with_flags(file, flags),
+    }
+}
+
+/// The file `fd` is, for a transfer at `offset`.
+fn positional(fd: i32, offset: i64) -> Result<Arc<OpenFile>> {
+    if offset < 0 {
+        return Err(Errno::EINVAL);
+    }
+    file(fd)
+}
+
+/// The file `fd` is and where `preadv2` or `pwritev2` at `offset` goes.
+fn either(fd: i32, offset: i64) -> Result<(Arc<OpenFile>, Option<i64>)> {
+    match offset {
+        -1 => Ok((file(fd)?, None)),
+        offset => Ok((positional(fd, offset)?, Some(offset))),
+    }
+}
+
+/// Runs `write`, which changes the contents of `file`, and takes the
+/// set-ID bits and the file capabilities away from a program on both sides
+/// of it: before, so that nobody runs what it writes with them, and after,
+/// for those set while it ran. `ENOMEM` if the contents would need memory
+/// that the caller's control group may not have.
+pub(super) fn writing<T>(file: &OpenFile, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    if is_regular(file) {
+        memory::check()?;
+    }
+    shed_privileges(file)?;
+    let result = write();
+    shed_privileges(file)?;
+    result
+}
+
+fn is_regular(file: &OpenFile) -> bool {
+    file.path()
+        .is_some_and(|path| path.file_type() == FileType::Regular)
+}
+
+fn shed_privileges(file: &OpenFile) -> Result<()> {
+    match file.path() {
+        Some(location) if file.writes_privileged() => location.shed_privileges(&process::cred()),
+        _ => Ok(()),
+    }
+}
+
+/// How many of `count` bytes may go to `file` at `offset`, or at its own
+/// position: all, unless it is a regular file and they end past
+/// `RLIMIT_FSIZE`.
+pub(super) fn write_room(file: &OpenFile, offset: Option<i64>, count: u64) -> Result {
+    if !process::limits_file_size() || !is_regular(file) {
+        return Ok(count);
+    }
+    let offset = match offset {
+        // The write itself refuses it.
+        Some(offset) if offset < 0 => return Ok(count),
+        Some(offset) => offset as u64,
+        None => file.write_offset(),
+    };
+    process::file_size_room(offset, count)
+}
+
+/// Whether `file` is `/dev/null` open for writing, which takes any write
+/// whole and never looks at its bytes.
+fn discards(file: &OpenFile) -> bool {
+    file.access().is_some_and(|access| access.writable())
+        && file.ops_as::<crate::dev::mem::Null>().is_some()
+}
+
+/// Writes `count` bytes, which `source` copies from user memory one after
+/// the other, to `file` as `manner` says, at `offset` or at the file's own
+/// position, one chunk at a time, unless the file takes less. An error after
+/// some bytes went out reports those bytes. `gathered` is whether a file
+/// that takes a buffer gets a chunk only if every byte of it could be read.
+fn write_from(
+    file: &OpenFile,
+    offset: Option<i64>,
+    manner: Manner,
+    count: u64,
+    source: &mut dyn FnMut(&mut [u8]) -> usize,
+) -> Result {
+    let count = write_room(file, offset, count)?.min(MAX_COUNT as u64) as usize;
+    let flags = manner.flags;
+    let mut piece = |done: usize, len: usize| -> Result<usize> {
+        let fill = &mut |_: usize, dst: &mut [u8]| Ok(source(dst));
+        let at = match offset {
+            None => None,
+            Some(offset) => Some(offset.checked_add(done as i64).ok_or(Errno::EINVAL)?),
+        };
+        let straight = match at {
+            None => file.write_from(flags, len, fill),
+            Some(at) => file.pwrite_from(flags, len, at, fill),
+        };
+        if let Some(written) = straight {
+            return written;
+        }
+        let mut chunk = vec![0u8; len];
+        if source(&mut chunk) < len {
+            return Err(Errno::EFAULT);
+        }
+        match at {
+            None => file.write_as(flags, &chunk),
+            Some(at) => file.pwrite_as(flags, &chunk, at),
+        }
+    };
+    let mut write = || {
+        let mut done = 0;
+        loop {
+            let len = (count - done).min(IO_CHUNK);
+            match piece(done, len) {
+                Ok(written) => {
+                    done += written;
+                    if written < len || done == count || interrupted() {
+                        return Ok(done);
+                    }
+                }
+                Err(err) if done == 0 => return Err(err),
+                Err(_) => return Ok(done),
+            }
+        }
+    };
+    if count == 0 {
+        return match offset {
+            // It may take no writes, or an empty message.
+            None if file.path().is_none() => file.write_as(flags, &[]).map(|_| 0),
+            // Nothing for a stream, which might take it for an end.
+            None if file.access().is_some_and(|access| access.writable()) => Ok(0),
+            None => Err(Errno::EBADF),
+            Some(_) => write().map(|_| 0),
+        };
+    }
+    let written = writing(file, write)?;
+    file.modified(written);
+    Ok(written as u64)
+}
+
+/// Writes the `count` bytes at `buf` to `file` as `manner` says, at
+/// `offset`, or at the file's own position, which it moves. A write to
+/// `/dev/null` takes every byte without reading one, as on Linux.
+pub(crate) fn write_buffer(
+    file: &OpenFile,
+    offset: Option<i64>,
+    manner: Manner,
+    buf: u64,
+    count: u64,
+) -> Result {
+    check_direct(file, buf)?;
+    if offset.is_none() && discards(file) {
+        let count = count.min(MAX_COUNT as u64);
+        file.modified(count as usize);
+        return Ok(count);
+    }
+    let mut at = buf;
+    write_from(file, offset, manner, count, &mut |dst| {
+        let copied = uaccess::copy_from_user_partial(at, dst);
+        at += copied as u64;
+        copied
+    })
+}
+
+/// [`write_buffer`] from `vectors`. A file that takes a buffer gets them as
+/// one, so that a terminal sees them in one piece, or as several when they
+/// are long.
+pub(crate) fn write_vectors(
+    file: &OpenFile,
+    offset: Option<i64>,
+    manner: Manner,
+    vectors: &[Iovec],
+) -> Result {
+    if let [vector] = vectors {
+        return write_buffer(file, offset, manner, vector.iov_base, vector.iov_len);
+    }
+    check_direct_vectors(file, vectors)?;
+    let count = total(vectors);
+    if offset.is_none() && discards(file) {
+        file.modified(count as usize);
+        return Ok(count);
+    }
+    write_from(file, offset, manner, count, &mut from_vectors(vectors))
+}
+
+pub fn write(fd: i32, buf: u64, count: u64) -> Result {
+    let file = file(fd)?;
+    write_buffer(&file, None, Manner::of(&file), buf, count)
+}
+
+pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
+    let file = file(fd)?;
+    write_buffer(&file, Some(offset), Manner::of(&file), buf, count)
+}
+
+pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
+    let file = file(fd)?;
+    write_vectors(&file, None, Manner::of(&file), &iovecs(iov, count)?)
+}
+
+pub fn pwritev(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
+    let file = positional(fd, offset)?;
+    write_vectors(&file, Some(offset), Manner::of(&file), &iovecs(iov, count)?)
+}
+
+/// `pwritev2`, as [`preadv2`].
+pub fn pwritev2(fd: i32, iov: u64, count: u64, offset: i64, flags: u32) -> Result {
+    let (file, offset) = either(fd, offset)?;
+    let vectors = iovecs(iov, count)?;
+    let manner = flagged(&file, flags, &vectors)?;
+    manner.run(|| write_vectors(&file, offset, manner, &vectors))
+}
+
+/// The vectors at `iov`, cut short where they go past [`MAX_COUNT`] bytes
+/// in all.
+pub(crate) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
+    if count > IOV_MAX {
+        return Err(Errno::EINVAL);
+    }
+    let mut bytes = vec![0u8; count as usize * size_of::<Iovec>()];
+    uaccess::copy_from_user(iov, &mut bytes)?;
+    let mut left = MAX_COUNT as u64;
+    bytes
+        .chunks_exact(size_of::<Iovec>())
+        .map(|chunk| {
+            let mut vector = Iovec::read_from(chunk).expect("whole iovec");
+            if i64::try_from(vector.iov_len).is_err() {
+                return Err(Errno::EINVAL);
+            }
+            vector.iov_len = vector.iov_len.min(left);
+            left -= vector.iov_len;
+            Ok(vector)
+        })
+        .collect()
+}
+
+pub(crate) fn total(vectors: &[Iovec]) -> u64 {
+    vectors.iter().map(|vector| vector.iov_len).sum()
+}
+
+/// Steps through vectors as if they were one buffer: `copy` moves up to a
+/// length of bytes at an address, those from an index on, and returns how
+/// many it moved, fewer at the first it could not.
+struct Cursor<'a> {
+    vectors: core::slice::Iter<'a, Iovec>,
+    now: Iovec,
+}
+
+impl Cursor<'_> {
+    fn new(vectors: &[Iovec]) -> Cursor<'_> {
+        Cursor {
+            vectors: vectors.iter(),
+            now: Iovec {
+                iov_base: 0,
+                iov_len: 0,
+            },
+        }
+    }
+
+    fn step(&mut self, len: usize, mut copy: impl FnMut(u64, usize, usize) -> usize) -> usize {
+        let mut done = 0;
+        while done < len {
+            if self.now.iov_len == 0 {
+                match self.vectors.next() {
+                    Some(next) => self.now = *next,
+                    None => break,
+                }
+                continue;
+            }
+            let take = (self.now.iov_len as usize).min(len - done);
+            let copied = copy(self.now.iov_base, done, take);
+            self.now.iov_base += copied as u64;
+            self.now.iov_len -= copied as u64;
+            done += copied;
+            if copied < take {
+                break;
+            }
+        }
+        done
+    }
+}
+
+/// A sink like [`to_user`]'s that fills one of `vectors` after the other.
+pub(crate) fn to_vectors(vectors: &[Iovec]) -> impl FnMut(&[u8]) -> vfs::Result<usize> + '_ {
+    let mut cursor = Cursor::new(vectors);
+    move |bytes| {
+        let done = cursor.step(bytes.len(), |to, from, len| {
+            uaccess::copy_to_user_partial(to, &bytes[from..from + len])
+        });
+        match done {
+            0 if !bytes.is_empty() => Err(Errno::EFAULT),
+            done => Ok(done),
+        }
+    }
+}
+
+/// Copies the next bytes of `vectors` out of user memory, and returns how
+/// many it could.
+pub(crate) fn from_vectors(vectors: &[Iovec]) -> impl FnMut(&mut [u8]) -> usize + '_ {
+    let mut cursor = Cursor::new(vectors);
+    move |dst| {
+        cursor.step(dst.len(), |from, to, len| {
+            uaccess::copy_from_user_partial(from, &mut dst[to..to + len])
+        })
+    }
+}

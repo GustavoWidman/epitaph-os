@@ -346,6 +346,15 @@ pub struct OpenFile {
     rights: Fs,
 }
 
+/// Where a write with `flags` goes: to the end with `O_APPEND`, otherwise to
+/// `offset`.
+fn write_at(flags: OpenFlags, offset: u64) -> WriteAt {
+    match flags.contains(OpenFlags::O_APPEND) {
+        true => WriteAt::End,
+        false => WriteAt::Offset(offset),
+    }
+}
+
 /// Reads up to `len` bytes at `offset` of a file with a size, through a
 /// buffer, and hands them to `sink` until either comes up short.
 fn read_bounced(
@@ -749,6 +758,16 @@ impl OpenFile {
         }
     }
 
+    /// Whether a read or write can be told to fail rather than wait, as
+    /// `RWF_NOWAIT` does.
+    pub fn may_not_wait(&self) -> bool {
+        match &self.io {
+            Io::Path => false,
+            Io::Inode(_) => true,
+            Io::Ops(_, ops) => ops.poll_head().is_some() || ops.is_endless(),
+        }
+    }
+
     /// Whether a read of the file comes up short only at its end, and never
     /// waits for somebody to write more.
     pub fn reads_whole(&self) -> bool {
@@ -760,24 +779,26 @@ impl OpenFile {
     }
 
     pub fn write(&self, buf: &[u8]) -> Result<usize> {
+        self.write_as(self.flags(), buf)
+    }
+
+    /// Writes like [`OpenFile::write`], but as `flags` say rather than the
+    /// description's own: whether it appends, and how durable it is.
+    pub fn write_as(&self, flags: OpenFlags, buf: &[u8]) -> Result<usize> {
         match &self.io {
             Io::Path => Err(Errno::EBADF),
             Io::Inode(access) | Io::Ops(access, _) if !access.writable() => Err(Errno::EBADF),
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
                 let mut offset = self.offset.lock();
-                let at = if self.flags().contains(OpenFlags::O_APPEND) {
-                    WriteAt::End
-                } else {
-                    WriteAt::Offset(*offset)
-                };
+                let at = write_at(flags, *offset);
                 let (written, end) = match self.direct_at(inode, at, buf.len())? {
                     true => inode.write_direct(at, buf)?,
                     false => inode.write_at(at, buf)?,
                 };
                 *offset = end;
                 drop(offset);
-                self.sync_written(inode)?;
+                self.sync_written(flags, inode)?;
                 Ok(written)
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
@@ -799,11 +820,12 @@ impl OpenFile {
         inode.read_at(offset as u64, buf)
     }
 
-    /// Writes `len` bytes like [`OpenFile::write`], which `fill` copies in
+    /// Writes `len` bytes like [`OpenFile::write_as`], which `fill` copies in
     /// as [`Inode::write_from`] has it do: straight into a regular file's
     /// pages. `None` for any other file, which takes a buffer.
     pub fn write_from(
         &self,
+        flags: OpenFlags,
         len: usize,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
     ) -> Option<Result<usize>> {
@@ -819,15 +841,11 @@ impl OpenFile {
         Some((|| {
             let inode = self.data_inode()?;
             let mut offset = self.offset.lock();
-            let at = if self.flags().contains(OpenFlags::O_APPEND) {
-                WriteAt::End
-            } else {
-                WriteAt::Offset(*offset)
-            };
+            let at = write_at(flags, *offset);
             let (written, end) = inode.write_from(at, len, fill)?;
             *offset = end;
             drop(offset);
-            self.sync_written(inode)?;
+            self.sync_written(flags, inode)?;
             Ok(written)
         })())
     }
@@ -836,6 +854,7 @@ impl OpenFile {
     /// that takes a buffer.
     pub fn pwrite_from(
         &self,
+        flags: OpenFlags,
         len: usize,
         offset: i64,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
@@ -845,13 +864,9 @@ impl OpenFile {
         }
         Some((|| {
             let inode = self.positional(offset, |access| access.writable())?;
-            let at = if self.flags().contains(OpenFlags::O_APPEND) {
-                WriteAt::End
-            } else {
-                WriteAt::Offset(offset as u64)
-            };
+            let at = write_at(flags, offset as u64);
             let written = inode.write_from(at, len, fill)?.0;
-            self.sync_written(inode)?;
+            self.sync_written(flags, inode)?;
             Ok(written)
         })())
     }
@@ -859,30 +874,31 @@ impl OpenFile {
     /// `pwrite64`: writes at `offset`, or at the end with `O_APPEND` as
     /// Linux does, without moving the file offset.
     pub fn pwrite(&self, buf: &[u8], offset: i64) -> Result<usize> {
+        self.pwrite_as(self.flags(), buf, offset)
+    }
+
+    /// Writes like [`OpenFile::pwrite`], but as `flags` say, as
+    /// [`OpenFile::write_as`] does.
+    pub fn pwrite_as(&self, flags: OpenFlags, buf: &[u8], offset: i64) -> Result<usize> {
         if let Some(ops) = self.positional_ops(offset, |access| access.writable())? {
             return ops.write_at(offset as u64, buf);
         }
         let inode = self.positional(offset, |access| access.writable())?;
-        let at = if self.flags().contains(OpenFlags::O_APPEND) {
-            WriteAt::End
-        } else {
-            WriteAt::Offset(offset as u64)
-        };
+        let at = write_at(flags, offset as u64);
         let written = match self.direct_at(inode, at, buf.len())? {
             true => inode.write_direct(at, buf)?.0,
             false => inode.write_at(at, buf)?.0,
         };
-        self.sync_written(inode)?;
+        self.sync_written(flags, inode)?;
         Ok(written)
     }
 
-    /// Makes a write durable before it returns when the description asks:
+    /// Makes a write durable before it returns when its flags ask:
     /// `O_SYNC` with the metadata, `O_DSYNC` the data. On a file with no
     /// direct path to its disk, `O_DIRECT` is taken as `O_DSYNC`: the data
     /// goes through the page cache, but is on the disk when the write
     /// returns.
-    fn sync_written(&self, inode: &Arc<dyn Inode>) -> Result<()> {
-        let flags = self.flags();
+    fn sync_written(&self, flags: OpenFlags, inode: &Arc<dyn Inode>) -> Result<()> {
         let direct = flags.contains(OpenFlags::O_DIRECT) && inode.direct_alignment().is_none();
         if flags.contains(OpenFlags::O_SYNC) {
             inode.fsync(false)

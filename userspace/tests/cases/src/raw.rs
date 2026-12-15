@@ -28,6 +28,7 @@ numbers! {
     adjtimex 159 171
     bind 49 200
     brk 12 214
+    cachestat 451 451
     capget 125 90
     capset 126 91
     chdir 80 49
@@ -39,8 +40,10 @@ numbers! {
     clock_settime 227 112
     clone 56 220
     clone3 435 435
+    close 3 57
     connect 42 203
     execve 59 221
+    execveat 322 281
     exit 60 93
     faccessat2 439 439
     fadvise64 221 223
@@ -81,6 +84,15 @@ numbers! {
     inotify_add_watch 254 27
     inotify_init1 294 26
     inotify_rm_watch 255 28
+    io_cancel 210 3
+    io_destroy 207 1
+    io_getevents 208 4
+    io_pgetevents 333 292
+    io_setup 206 0
+    io_submit 209 2
+    io_uring_enter 426 426
+    io_uring_register 427 427
+    io_uring_setup 425 425
     ioctl 16 29
     ioprio_get 252 31
     ioprio_set 251 30
@@ -93,8 +105,8 @@ numbers! {
     listen 50 201
     listmount 458 458
     listxattr 194 11
-    lsetxattr 189 6
     lseek 8 62
+    lsetxattr 189 6
     madvise 28 233
     mbind 237 235
     membarrier 324 283
@@ -121,8 +133,11 @@ numbers! {
     msgrcv 70 188
     msgsnd 69 189
     munmap 11 215
+    name_to_handle_at 303 264
+    open_by_handle_at 304 265
     open_tree 428 428
     openat 257 56
+    openat2 437 437
     personality 135 92
     pidfd_getfd 438 438
     pidfd_open 434 434
@@ -133,12 +148,16 @@ numbers! {
     pkey_mprotect 329 288
     ppoll 271 73
     prctl 157 167
+    pread64 17 67
     preadv 295 69
+    preadv2 327 286
     prlimit64 302 261
     process_madvise 440 440
     process_vm_readv 310 270
     process_vm_writev 311 271
+    pwrite64 18 68
     pwritev 296 70
+    pwritev2 328 287
     read 0 63
     readahead 187 213
     reboot 169 142
@@ -190,8 +209,8 @@ numbers! {
     shmdt 67 197
     shmget 29 194
     socket 41 198
-    statmount 457 457
     statfs 137 43
+    statmount 457 457
     statx 332 291
     symlinkat 266 36
     syslog 103 116
@@ -212,6 +231,7 @@ numbers! {
     unshare 272 97
     utimensat 280 88
     vhangup 153 58
+    vmsplice 278 75
     wait4 61 260
     waitid 247 95
     write 1 64

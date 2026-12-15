@@ -190,7 +190,7 @@ pub fn ftruncate(fd: i32, size: i64) -> Result {
     if let Some(location) = file.path() {
         check_new_size(location, size.max(0) as u64)?;
     }
-    super::fs::writing(&file, || file.truncate(size))?;
+    super::rw::writing(&file, || file.truncate(size))?;
     if let Some(location) = file.path() {
         unmap_truncated(location);
     }
@@ -271,7 +271,7 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
     if !mode.contains(FallocFlags::FALLOC_FL_KEEP_SIZE) {
         check_new_size(location, offset.saturating_add(len) as u64)?;
     }
-    super::fs::writing(&file, || {
+    super::rw::writing(&file, || {
         location.inode().fallocate(mode, offset as u64, len as u64)
     })?;
     location.tell(WatchMask::IN_MODIFY);

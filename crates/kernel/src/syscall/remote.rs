@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use abi::{Errno, Iovec};
 use cred::Capability;
 
-use super::{advice, fs::iovecs, pidfd, Result};
+use super::{advice, pidfd, rw::iovecs, Result};
 use crate::{
     mm::{user::AddressSpace, VirtAddr, PAGE_SIZE},
     process::{self, current, Mm, Pid, Process},
