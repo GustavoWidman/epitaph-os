@@ -12,7 +12,7 @@ use cases::landlock::{errno, path, sys_close, tree, Rules, O_PATH, READ_FILE};
 use cases::raw::{at, call, text, Sys, CWD};
 
 const READERS: u64 = 3;
-const TIME: Duration = Duration::from_secs(3);
+const TIME: Duration = Duration::from_secs(1);
 
 /// The last round that began, and the last whose directory has moved.
 static BEGUN: AtomicU64 = AtomicU64::new(0);

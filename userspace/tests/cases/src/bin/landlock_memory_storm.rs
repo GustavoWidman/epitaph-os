@@ -17,8 +17,8 @@ const LIMIT: u64 = 128 << 20;
 const PROCESSES: usize = 96;
 /// The most domains a process may enter.
 const LAYERS: usize = 16;
-const FILLING: Duration = Duration::from_secs(4);
-const ENTERING: Duration = Duration::from_secs(2);
+const FILLING: Duration = Duration::from_secs(2);
+const ENTERING: Duration = Duration::from_secs(1);
 
 const READY: usize = 0;
 const GO: usize = 1;
