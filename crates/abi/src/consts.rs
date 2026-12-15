@@ -224,6 +224,28 @@ constants! {
 bitflags!(MapFlags);
 
 constants! {
+    /// What `madvise` advises.
+    pub struct Advice(u32);
+    MADV_NORMAL = 0;
+    MADV_RANDOM = 1;
+    MADV_SEQUENTIAL = 2;
+    MADV_WILLNEED = 3;
+    MADV_DONTNEED = 4;
+    MADV_FREE = 8;
+    MADV_REMOVE = 9;
+    MADV_DONTFORK = 10;
+    MADV_DOFORK = 11;
+    MADV_MERGEABLE = 12;
+    MADV_UNMERGEABLE = 13;
+    MADV_HUGEPAGE = 14;
+    MADV_NOHUGEPAGE = 15;
+    MADV_DONTDUMP = 16;
+    MADV_DODUMP = 17;
+    MADV_WIPEONFORK = 18;
+    MADV_KEEPONFORK = 19;
+}
+
+constants! {
     /// `clone`, `clone3`, and `unshare` flags. The low byte of a `clone` flags
     /// word (`CSIGNAL`) is the exit signal, not a flag.
     pub struct CloneFlags(u64);

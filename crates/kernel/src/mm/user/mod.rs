@@ -83,6 +83,17 @@ pub enum Sharing {
     Shared,
 }
 
+/// What a child gets of a mapping when the process forks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtFork {
+    /// The same bytes.
+    Keep,
+    /// Zeros, as `MADV_WIPEONFORK` asks for.
+    Wipe,
+    /// Zeros, whatever is asked later: a `MAP_DROPPABLE` mapping.
+    AlwaysWipe,
+}
+
 #[derive(Clone)]
 pub enum Backing {
     /// Zero-filled pages that belong to this mapping.
@@ -116,6 +127,7 @@ pub struct Vma {
     pub sharing: Sharing,
     pub backing: Backing,
     pub name: VmaName,
+    pub at_fork: AtFork,
 }
 
 /// Where `map` puts a new mapping.
@@ -332,6 +344,7 @@ impl AddressSpace {
                 sharing,
                 backing,
                 name,
+                at_fork: AtFork::Keep,
             },
         );
         Ok(VirtAddr::new(start))
@@ -396,6 +409,42 @@ impl AddressSpace {
             });
         }
         Ok(())
+    }
+
+    /// Says what a child gets of the mappings in `start..start + len`.
+    /// `EINVAL` if one of them cannot have it, and `ENOMEM`, after doing the
+    /// rest, if they leave a hole.
+    pub fn set_at_fork(
+        &mut self,
+        start: VirtAddr,
+        len: usize,
+        at_fork: AtFork,
+    ) -> Result<(), Errno> {
+        let len = page_ceil(len as u64).ok_or(Errno::EINVAL)?;
+        if !start.is_page_aligned() {
+            return Err(Errno::EINVAL);
+        }
+        let start = start.as_u64();
+        let end = start.checked_add(len).ok_or(Errno::EINVAL)?;
+        if start == end {
+            return Ok(());
+        }
+        let whole = self.covers(start, end);
+        self.split_at(start);
+        self.split_at(end);
+        for (_, vma) in self.vmas.range_mut(start..end) {
+            let anonymous = matches!(vma.backing, Backing::Anonymous);
+            match at_fork {
+                AtFork::Keep if vma.at_fork == AtFork::AlwaysWipe => return Err(Errno::EINVAL),
+                AtFork::Wipe | AtFork::AlwaysWipe if !anonymous => return Err(Errno::EINVAL),
+                AtFork::Wipe if vma.at_fork == AtFork::AlwaysWipe => {}
+                _ => vma.at_fork = at_fork,
+            }
+        }
+        match whole {
+            true => Ok(()),
+            false => Err(Errno::ENOMEM),
+        }
     }
 
     /// Whether a mapping in `start..end` is of a file on a mount that runs
@@ -468,6 +517,7 @@ impl AddressSpace {
                             sharing: Sharing::Private,
                             backing: Backing::Anonymous,
                             name: VmaName::Heap,
+                            at_fork: AtFork::Keep,
                         },
                     );
                 }
@@ -485,7 +535,8 @@ impl AddressSpace {
 
     /// A copy-on-write copy for `fork`. Private pages turn read-only in both
     /// address spaces and gain a reference; the first write to one copies it.
-    /// Shared pages stay shared.
+    /// Shared pages stay shared. A mapping that is wiped comes without its
+    /// pages, so the child finds zeros.
     pub fn fork(&mut self) -> Result<AddressSpace, Errno> {
         let mut child = AddressSpace::new()?;
         child.vmas = self.vmas.clone();
@@ -501,6 +552,9 @@ impl AddressSpace {
         // entries until every CPU has flushed them.
         let mut batch = Batch::new(Scope::User(&self.root));
         for vma in self.vmas.values() {
+            if vma.at_fork != AtFork::Keep {
+                continue;
+            }
             let private = vma.sharing == Sharing::Private;
             paging::leaves(root, vma.start, vma.end, |mut leaf| {
                 if result.is_err() {

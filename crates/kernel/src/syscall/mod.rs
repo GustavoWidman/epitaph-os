@@ -128,7 +128,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::mmap => mm::mmap(a0, a1, a2 as u32, a3 as u32, fd(a4), a5),
         Sysno::munmap => mm::munmap(a0, a1),
         Sysno::mprotect => mm::mprotect(a0, a1, a2 as u32),
-        Sysno::madvise => mm::madvise(),
+        Sysno::madvise => mm::madvise(a0, a1, a2 as u32),
         Sysno::mremap => mm::mremap(a0, a1, a2, a3 as u32, a4),
         Sysno::msync => mm::msync(a0, a1, a2 as u32),
         Sysno::uname => system::uname(personality, a0),

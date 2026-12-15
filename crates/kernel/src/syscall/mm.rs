@@ -2,13 +2,13 @@
 
 use alloc::sync::Arc;
 
-use abi::{Errno, MapFlags, ProtFlags};
+use abi::{Advice, Errno, MapFlags, ProtFlags};
 use vfs::{FileType, MountFlags};
 
 use super::Result;
 use crate::{
     mm::{
-        user::{Backing, FileObject, Placement, Protection, Sharing, VmaName},
+        user::{AtFork, Backing, FileObject, Placement, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
     },
     process::current,
@@ -21,15 +21,26 @@ pub fn brk(address: u64) -> Result {
         .as_u64())
 }
 
-/// Anonymous mappings, and mappings of a file's pages.
+/// Anonymous mappings, and mappings of a file's pages. The kernel never
+/// drops the pages of a `MAP_DROPPABLE` one, which it may do; only a fork
+/// does, as that has to.
 pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64) -> Result {
     let flags = MapFlags(flags);
     if len == 0 || !offset.is_multiple_of(PAGE_SIZE as u64) {
         return Err(Errno::EINVAL);
     }
+    let mut at_fork = AtFork::Keep;
     let sharing = match MapFlags(flags.0 & MapFlags::MAP_TYPE.0) {
         MapFlags::MAP_PRIVATE => Sharing::Private,
         MapFlags::MAP_SHARED | MapFlags::MAP_SHARED_VALIDATE => Sharing::Shared,
+        MapFlags::MAP_DROPPABLE if flags.contains(MapFlags::MAP_ANONYMOUS) => {
+            let refused = MapFlags::MAP_LOCKED | MapFlags::MAP_HUGETLB | MapFlags::MAP_GROWSDOWN;
+            if flags.0 & refused.0 != 0 {
+                return Err(Errno::EINVAL);
+            }
+            at_fork = AtFork::AlwaysWipe;
+            Sharing::Private
+        }
         _ => return Err(Errno::EINVAL),
     };
     let at = VirtAddr::new(address);
@@ -48,14 +59,18 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     let mm = thread.thread().mm();
     if flags.contains(MapFlags::MAP_ANONYMOUS) {
         let start = mm.with(|space| {
-            space.map(
+            let start = space.map(
                 placement,
                 len,
                 protection,
                 sharing,
                 Backing::Anonymous,
                 VmaName::Anonymous,
-            )
+            )?;
+            if at_fork != AtFork::Keep {
+                space.set_at_fork(start, len, at_fork)?;
+            }
+            Ok(start)
         })?;
         return Ok(start.as_u64());
     }
@@ -163,7 +178,15 @@ pub fn msync(address: u64, len: u64, flags: u32) -> Result {
     Ok(0)
 }
 
-/// Advice changes nothing a program can observe here.
-pub fn madvise() -> Result {
+/// Only the advice about forks changes anything a program can observe here.
+pub fn madvise(address: u64, len: u64, advice: u32) -> Result {
+    let at_fork = match Advice(advice) {
+        Advice::MADV_WIPEONFORK => AtFork::Wipe,
+        Advice::MADV_KEEPONFORK => AtFork::Keep,
+        _ => return Ok(0),
+    };
+    let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
+    let mm = current().thread().mm();
+    mm.with(|space| space.set_at_fork(VirtAddr::new(address), len, at_fork))?;
     Ok(0)
 }
