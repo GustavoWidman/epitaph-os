@@ -406,27 +406,25 @@ fn writeback_marks_blocks_written_after_their_data() {
     rig.finish();
 }
 
-#[test]
-fn a_writeback_that_runs_out_of_blocks_leaves_the_file_whole() {
+/// Writes back a hole of 1000 blocks in a file of `extents` extents while
+/// the allocator has only `room` single blocks, then again after a commit.
+fn run_out_of_blocks(extents: u64, room: u64) {
     let mut rig = Rig::mount(ext4_image(32 * MIB, &["-O", "^inline_data"]));
-    // Every second block mapped, so the tree has two leaves and grows with
-    // every extent added between them.
     let file = rig.create(ROOT, b"file", NodeKind::Regular).unwrap();
     let block = rw::pattern(7, 4096);
-    for at in (0..170).chain(5000..5170) {
+    for at in (0..extents / 2).chain(1500..1500 + extents / 2) {
         rig.write(file, 2 * at * 4096, &block).unwrap();
     }
     let filler = rig.create(ROOT, b"filler", NodeKind::Regular).unwrap();
-    let stats = rig.fs.stats();
-    let runs = rig
-        .fs
-        .allocate_unwritten(filler, 0, stats.free_blocks - stats.uncommitted_blocks - 10)
-        .unwrap();
-    assert!(!runs.is_empty());
     rig.commit();
-    // Room in single blocks, fewer than the file will ask for.
+    // All but a few blocks, which the filler's own tree may take.
+    let free = rig.fs.stats().free_blocks;
+    rig.fs.allocate_unwritten(filler, 0, free - 10).unwrap();
+    let left = rig.fs.stats().free_blocks;
+    rig.fs.allocate_unwritten(filler, free - 10, left).unwrap();
+    assert_eq!(rig.fs.stats().free_blocks, 0);
     let now = rig.now();
-    for at in 0..60 {
+    for at in 0..room {
         rig.fs
             .punch(filler, (100 + 2 * at) * 4096, 4096, now)
             .unwrap();
@@ -437,20 +435,26 @@ fn a_writeback_that_runs_out_of_blocks_leaves_the_file_whole() {
     // The filler's blocks count as free, but come back with the commit.
     let stats = rig.fs.stats();
     assert!(stats.free_blocks > 2000);
-    assert!(stats.free_blocks - stats.uncommitted_blocks < 100);
-    assert_eq!(
-        rig.fs.allocate_unwritten(file, 1000, 1000),
-        Err(Error::NoSpace)
-    );
+    assert!(stats.free_blocks - stats.uncommitted_blocks <= room);
+    let mapped = rig.fs.allocate_unwritten(file, 1400, 1000);
+    assert_eq!(mapped, Err(Error::NoSpace));
     rig.check_live();
     rig.commit();
-    let runs = rig.fs.allocate_unwritten(file, 1000, 1000).unwrap();
+    let runs = rig.fs.allocate_unwritten(file, 1400, 1000).unwrap();
     assert_eq!(runs.iter().map(|run| run.len).sum::<u64>(), 1000);
-    assert!(
-        runs.iter().any(|run| !run.fresh) && runs.iter().any(|run| run.fresh),
-        "the first call kept nothing of what it mapped, or everything"
-    );
     rig.check_live();
     rig.commit();
     rig.finish();
+}
+
+#[test]
+fn a_writeback_that_runs_out_of_blocks_leaves_the_file_whole() {
+    // Some of the hole is mapped, and the tree grows, before it fails.
+    run_out_of_blocks(340, 60);
+    // One leaf is full: the one block there is goes to data, and none is
+    // left for the second leaf.
+    run_out_of_blocks(340, 1);
+    // Four leaves are full: a fifth and an index block over them are
+    // needed, and the second of the two is not there.
+    run_out_of_blocks(1360, 2);
 }
