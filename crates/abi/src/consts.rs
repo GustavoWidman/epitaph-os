@@ -26,6 +26,19 @@ macro_rules! constants {
     };
 }
 
+/// Constants that keep their C names, each with its type, and the list of
+/// them for the tests.
+macro_rules! values {
+    ($($(#[$meta:meta])* $name:ident: $type:ty = $value:expr;)*) => {
+        $($(#[$meta])* pub const $name: $type = $value;)*
+
+        /// Every constant here, under its C name.
+        pub const ALL: &[(&str, i64)] = &[$((stringify!($name), $name as i64)),*];
+    };
+}
+
+pub(crate) use values;
+
 macro_rules! bitflags {
     ($name:ident) => {
         impl $name {
@@ -900,4 +913,31 @@ pub mod socket {
     pub const SHUT_RD: u32 = 0;
     pub const SHUT_WR: u32 = 1;
     pub const SHUT_RDWR: u32 = 2;
+}
+
+/// The flags of one read or write.
+pub mod rw {
+    values! {
+        RWF_HIPRI: u32 = 0x1;
+        RWF_DSYNC: u32 = 0x2;
+        RWF_SYNC: u32 = 0x4;
+        RWF_NOWAIT: u32 = 0x8;
+        RWF_APPEND: u32 = 0x10;
+        RWF_NOAPPEND: u32 = 0x20;
+        RWF_ATOMIC: u32 = 0x40;
+        RWF_DONTCACHE: u32 = 0x80;
+        RWF_NOSIGNAL: u32 = 0x100;
+    }
+}
+
+/// The `resolve` of `openat2`.
+pub mod resolve {
+    values! {
+        RESOLVE_NO_XDEV: u64 = 0x1;
+        RESOLVE_NO_MAGICLINKS: u64 = 0x2;
+        RESOLVE_NO_SYMLINKS: u64 = 0x4;
+        RESOLVE_BENEATH: u64 = 0x8;
+        RESOLVE_IN_ROOT: u64 = 0x10;
+        RESOLVE_CACHED: u64 = 0x20;
+    }
 }
