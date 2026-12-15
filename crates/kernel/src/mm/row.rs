@@ -34,11 +34,9 @@ impl Row {
         };
         let next = PhysAddr::new(frame.as_u64() + PAGE_SIZE as u64);
         self.rest = (left > 1).then_some((next, left - 1));
-        let bytes = NonNull::new(frame.to_virt().as_ptr()).expect("a frame is in the direct map");
         // SAFETY: each frame of a row is a block of its own with one
-        // reference, as the heap hands out for a page, and this one is given
-        // away only here.
-        Ok(unsafe { Page::from_raw(bytes) })
+        // reference, and this one is given away only here.
+        Ok(unsafe { page_of(frame) })
     }
 }
 
@@ -51,4 +49,24 @@ impl Drop for Row {
             frame::put_frames(PhysAddr::from_pfn(first.pfn() + page as usize));
         }
     }
+}
+
+/// A page of zeroes from the memory kept for the kernel, for what has to go
+/// on when there is none left for the contents of files.
+pub fn kept_page() -> Result<Page, Errno> {
+    let frame = frame::alloc_zeroed_frame(Purpose::Kernel).ok_or(Errno::ENOMEM)?;
+    // SAFETY: the frame was allocated for this page.
+    Ok(unsafe { page_of(frame) })
+}
+
+/// The page that owns `frame`.
+///
+/// # Safety
+///
+/// `frame` is a block of its own with one reference, as the heap hands out
+/// for a page, and the caller gives that reference away.
+unsafe fn page_of(frame: PhysAddr) -> Page {
+    let bytes = NonNull::new(frame.to_virt().as_ptr()).expect("a frame is in the direct map");
+    // SAFETY: the caller's promise.
+    unsafe { Page::from_raw(bytes) }
 }

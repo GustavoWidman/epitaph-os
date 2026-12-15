@@ -153,7 +153,7 @@ impl BlockSource for Source {
             .device
             .cache
             .page(&self.device, offset / PAGE)
-            .map_err(|_| Error::Io)?;
+            .map_err(source_error)?;
         Ok(Bytes { page, start, len })
     }
 }
@@ -163,18 +163,18 @@ impl ext4::BlockDevice for Source {
         self.device
             .cache
             .write_many(&self.device, blocks)
-            .map_err(|_| Error::Io)
+            .map_err(source_error)
     }
 
     fn flush(&self) -> Result<(), Error> {
-        self.device.flush().map_err(|_| Error::Io)
+        self.device.flush().map_err(source_error)
     }
 
     fn write_durable(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
         self.device
             .cache
             .write_durable(&self.device, blocks)
-            .map_err(|_| Error::Io)
+            .map_err(source_error)
     }
 
     fn discard(&self, start: u64, len: u64) {
@@ -189,11 +189,20 @@ impl ext4::BlockDevice for Source {
     }
 }
 
+/// What the crate hears of a device that failed with `errno`.
+fn source_error(errno: Errno) -> Error {
+    match errno {
+        Errno::ENOMEM => Error::NoMemory,
+        _ => Error::Io,
+    }
+}
+
 /// The errno a crate error becomes: damaged metadata is `EUCLEAN`, as
 /// Linux reports it.
 fn errno(err: Error) -> Errno {
     match err {
         Error::Io => Errno::EIO,
+        Error::NoMemory => Errno::ENOMEM,
         Error::Corrupt(_) | Error::Checksum(_) => Errno::EUCLEAN,
         Error::Unsupported(_) => Errno::EOPNOTSUPP,
         Error::NotDir => Errno::ENOTDIR,

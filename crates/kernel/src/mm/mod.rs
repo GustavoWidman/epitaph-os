@@ -12,7 +12,7 @@ pub mod tlb;
 pub mod user;
 
 pub use cache::{drain_if_asked, CpuCaches};
-pub use row::Row;
+pub use row::{kept_page, Row};
 
 use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
 

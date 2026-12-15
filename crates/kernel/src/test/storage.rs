@@ -20,7 +20,7 @@ use crate::{
         Batch, BlockDevice, Disk, Driver, Features, Limits, Op, Request, Segment, SECTOR_SIZE,
     },
     fs::ext4 as ext4fs,
-    mm::{frame, PhysAddr},
+    mm::{self, frame, PhysAddr},
     sync::IrqSpinLock,
 };
 
@@ -29,12 +29,14 @@ pub(super) const TESTS: &[Test] = &[
     ("batch_merges", batch_merges),
     ("batch_by_the_page", batch_by_the_page),
     ("pages_outlive_reads", pages_outlive_reads),
+    ("device_short_of_memory", device_short_of_memory),
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
     ("ext4_mapped_pages", ext4_mapped_pages),
     ("ext4_read_only", ext4_read_only),
     ("ext4_read_write", ext4_read_write),
     ("ext4_unlinked_while_open", ext4_unlinked_while_open),
+    ("ext4_short_of_memory", ext4_short_of_memory),
     ("ext4_corrupt_metadata", ext4_corrupt_metadata),
 ];
 
@@ -793,6 +795,82 @@ fn ext4_unlinked_while_open() -> TestResult {
     check(
         after.free_blocks == before.free_blocks && after.free_files == before.free_files,
         "the last reference went and the file's space did not come back",
+    )
+}
+
+/// Runs `work` while no memory is left for the contents of files.
+fn short_of_memory<T>(work: impl FnOnce() -> T) -> Result<T, &'static str> {
+    let mut held = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE);
+    while let Some(frame) = frame::alloc_frame(frame::Purpose::Contents) {
+        held.push(frame);
+    }
+    let short = Page::uninit().is_err();
+    let result = work();
+    for frame in held {
+        frame::free_frames(frame, 0);
+    }
+    check(short, "memory was left for the contents of files")?;
+    Ok(result)
+}
+
+/// A journal's worth of writes, and reads of what the cache does not hold,
+/// find memory when there is none left for the contents of files.
+fn device_short_of_memory() -> TestResult {
+    const PAGES: usize = 200;
+    let (device, ram) = ram_device(pattern(5, 2 * PAGES * PAGE_SIZE), 128);
+    let data = pattern(6, PAGES * PAGE_SIZE);
+    let writes: Vec<(u64, &[u8])> = data
+        .chunks(PAGE_SIZE)
+        .zip(0..)
+        .map(|(page, index)| (2 * index * PAGE, page))
+        .collect();
+    let mut back = vec![0u8; PAGE_SIZE];
+    let (written, read) = short_of_memory(|| {
+        let written = device.cache.write_many(&device, &writes);
+        (written, device.cache.read(&device, PAGE, &mut back))
+    })?;
+    written.map_err(|_| "writes failed for want of memory")?;
+    read.map_err(|_| "a read failed for want of memory")?;
+    let before = pattern(5, 2 * PAGES * PAGE_SIZE);
+    check(back == before[PAGE_SIZE..][..PAGE_SIZE], "a read differs")?;
+    let disk = ram.bytes.lock();
+    let intact = |index: usize, page: &[u8]| match index % 2 {
+        0 => page == &data[index / 2 * PAGE_SIZE..][..PAGE_SIZE],
+        _ => page == &before[index * PAGE_SIZE..][..PAGE_SIZE],
+    };
+    let mut pages = disk.chunks(PAGE_SIZE).enumerate();
+    check(
+        pages.all(|(index, page)| intact(index, page)),
+        "the disk has something else than was written",
+    )
+}
+
+/// Files go, and their directory is read from the disk for it, when there
+/// is no memory left for the contents of files.
+fn ext4_short_of_memory() -> TestResult {
+    let (device, ram) = ram_device(writable_image(), 128);
+    let fs = ext4fs::mount(device.clone(), String::from("ram"), false)
+        .map_err(|_| "the image did not mount read-write")?;
+    let root = fs.root();
+    fs.sync().map_err(|_| "sync failed")?;
+    device.cache.drop_unused();
+    ram.served.lock().clear();
+    let removed = short_of_memory(|| {
+        let many = root.lookup(b"many")?;
+        (0..200).try_for_each(|i| many.unlink(format!("name-{i}").as_bytes()))?;
+        root.rmdir(b"many")?;
+        fs.sync()
+    })?;
+    removed.map_err(|err| match err {
+        Errno::EIO => "a shortage of memory became an I/O error",
+        _ => "removing files failed for want of memory",
+    })?;
+    let served = |wanted| ram.served.lock().iter().any(|&(op, ..)| op == wanted);
+    check(served(Op::Read), "the metadata was in memory")?;
+    check(served(Op::Write), "the journal was not written")?;
+    check(
+        root.lookup(b"many").is_err(),
+        "a removed directory is there",
     )
 }
 
