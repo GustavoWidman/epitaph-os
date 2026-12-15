@@ -1,6 +1,8 @@
 //! `/dev/null`, `/dev/zero`, `/dev/random` and `/dev/urandom`.
 
-use vfs::{FileOps, OpenFile, PollEvents};
+use alloc::vec;
+
+use vfs::{FileOps, OpenFile, PollEvents, BOUNCE_MAX};
 
 use crate::random;
 
@@ -32,6 +34,30 @@ pub struct Zero;
 /// What `/dev/zero` hands a reader a piece at a time.
 static ZEROES: [u8; 4096] = [0; 4096];
 
+/// Has `hand` pass on `len` bytes, up to `most` at a time, until it takes
+/// fewer than it is offered. Returns how many it took.
+fn in_pieces(
+    len: usize,
+    most: usize,
+    mut hand: impl FnMut(usize) -> vfs::Result<usize>,
+) -> vfs::Result<usize> {
+    let mut done = 0;
+    while done < len {
+        let piece = (len - done).min(most);
+        match hand(piece) {
+            Ok(took) => {
+                done += took;
+                if took < piece {
+                    break;
+                }
+            }
+            Err(_) if done > 0 => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(done)
+}
+
 impl FileOps for Zero {
     fn seeks_nowhere(&self) -> bool {
         true
@@ -49,20 +75,7 @@ impl FileOps for Zero {
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
     ) -> vfs::Result<usize> {
-        let mut done = 0;
-        while done < len {
-            let piece = (len - done).min(ZEROES.len());
-            let took = match sink(&ZEROES[..piece]) {
-                Ok(took) => took,
-                Err(_) if done > 0 => break,
-                Err(err) => return Err(err),
-            };
-            done += took;
-            if took < piece {
-                break;
-            }
-        }
-        Ok(done)
+        in_pieces(len, ZEROES.len(), |len| sink(&ZEROES[..len]))
     }
 
     fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
@@ -85,6 +98,19 @@ impl FileOps for Random {
     fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         random::fill(buf);
         Ok(buf.len())
+    }
+
+    fn read_to(
+        &self,
+        _file: &OpenFile,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
+    ) -> vfs::Result<usize> {
+        let mut buf = vec![0; len.min(BOUNCE_MAX)];
+        in_pieces(len, BOUNCE_MAX, |len| {
+            random::fill(&mut buf[..len]);
+            sink(&buf[..len])
+        })
     }
 
     fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {

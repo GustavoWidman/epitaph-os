@@ -14,12 +14,13 @@ use crate::{
     cgroup::memory,
     fs::vfs,
     locks,
-    process::{self, current},
+    process::{self, current, signal},
     sigio::{self, Owner},
     uaccess,
 };
 
-/// The most one `read` or `write` moves through a kernel buffer at a time.
+/// The most a `read` or `write` moves before it looks at the limits of the
+/// caller's memory, or through a buffer of the kernel.
 const IO_CHUNK: usize = 1 << 20;
 /// The most one call moves, Linux's `MAX_RW_COUNT`.
 pub(super) const MAX_COUNT: usize = 0x7fff_f000;
@@ -44,6 +45,39 @@ fn to_user(mut buf: u64) -> impl FnMut(&[u8]) -> vfs::Result<usize> {
     }
 }
 
+/// Reads up to `count` bytes with `read`, which is given how many it has read
+/// so far and how many more to read. A file that only comes up short at its
+/// end is read to there, and any other once, as it may have no more for now.
+fn read_all(
+    file: &OpenFile,
+    count: u64,
+    mut read: impl FnMut(usize, usize) -> Result<usize>,
+) -> Result {
+    let count = (count as usize).min(MAX_COUNT);
+    let mut done = 0;
+    loop {
+        let len = (count - done).min(IO_CHUNK);
+        match read(done, len) {
+            Ok(read) => {
+                done += read;
+                if read < len || done == count || !file.reads_whole() || interrupted() {
+                    break;
+                }
+            }
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+    }
+    file.accessed(done);
+    Ok(done as u64)
+}
+
+/// Whether a long read or write is to end early: the caller is to end, or may
+/// not have the memory to go on.
+fn interrupted() -> bool {
+    memory::settle().is_err() || signal::is_ending(current().thread().process())
+}
+
 /// `EINVAL` for a user buffer `O_DIRECT` cannot take: one not aligned as
 /// the file's disk needs.
 fn check_direct(file: &OpenFile, buf: u64) -> Result<()> {
@@ -56,9 +90,8 @@ fn check_direct(file: &OpenFile, buf: u64) -> Result<()> {
 pub fn read(fd: i32, buf: u64, count: u64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
-    let read = file.read_to((count as usize).min(IO_CHUNK), &mut to_user(buf))?;
-    file.accessed(read);
-    Ok(read as u64)
+    let mut sink = to_user(buf);
+    read_all(&file, count, |_, len| file.read_to(len, &mut sink))
 }
 
 /// Writes the whole buffer unless the file takes less, one chunk at a
@@ -79,7 +112,7 @@ fn write_all(
         match write(file, &chunk) {
             Ok(written) => {
                 done += written as u64;
-                if written < chunk.len() || memory::settle().is_err() {
+                if written < chunk.len() || interrupted() {
                     break;
                 }
             }
@@ -106,7 +139,7 @@ fn write_all_from(file: &OpenFile, buf: u64, count: u64) -> Option<Result> {
         match file.write_from(len, &mut from_user(buf + done))? {
             Ok(written) => {
                 done += written as u64;
-                if written < len || memory::settle().is_err() {
+                if written < len || interrupted() {
                     break;
                 }
             }
@@ -163,7 +196,7 @@ pub(super) fn write_room(file: &OpenFile, offset: Option<i64>, count: u64) -> Re
 pub fn write(fd: i32, buf: u64, count: u64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
-    let count = write_room(&file, None, count)?;
+    let count = write_room(&file, None, count)?.min(MAX_COUNT as u64);
     let write = || match write_all_from(&file, buf, count) {
         Some(written) => written,
         None => write_all(&file, buf, count, |file, data| file.write(data)),
@@ -199,24 +232,47 @@ pub(super) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
         .collect()
 }
 
-/// Reads once into a buffer as large as all the vectors, then scatters it.
+/// A sink like [`to_user`]'s that fills one of `vectors` after the other.
+fn to_vectors(vectors: Vec<Iovec>) -> impl FnMut(&[u8]) -> vfs::Result<usize> {
+    let mut vectors = vectors.into_iter();
+    let mut vector = Iovec {
+        iov_base: 0,
+        iov_len: 0,
+    };
+    move |bytes| {
+        let mut done = 0;
+        while done < bytes.len() {
+            if vector.iov_len == 0 {
+                match vectors.next() {
+                    Some(next) => vector = next,
+                    None => break,
+                }
+                continue;
+            }
+            let take = (vector.iov_len as usize).min(bytes.len() - done);
+            let piece = &bytes[done..done + take];
+            let copied = uaccess::copy_to_user_partial(vector.iov_base, piece);
+            vector.iov_base += copied as u64;
+            vector.iov_len -= copied as u64;
+            done += copied;
+            if copied < take {
+                break;
+            }
+        }
+        match done {
+            0 if !bytes.is_empty() => Err(Errno::EFAULT),
+            done => Ok(done),
+        }
+    }
+}
+
+/// Reads as if the vectors were one buffer.
 pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
     let file = file(fd)?;
     let vectors = iovecs(iov, count)?;
-    let total = vectors.iter().map(|v| v.iov_len).sum::<u64>() as usize;
-    let mut data = vec![0u8; total.min(IO_CHUNK)];
-    let read = file.read(&mut data)?;
-    let mut rest = &data[..read];
-    for vector in vectors {
-        if rest.is_empty() {
-            break;
-        }
-        let take = rest.len().min(vector.iov_len as usize);
-        uaccess::copy_to_user(vector.iov_base, &rest[..take])?;
-        rest = &rest[take..];
-    }
-    file.accessed(read);
-    Ok(read as u64)
+    let total = vectors.iter().map(|vector| vector.iov_len).sum();
+    let mut sink = to_vectors(vectors);
+    read_all(&file, total, |_, len| file.read_to(len, &mut sink))
 }
 
 /// Takes the next bytes of `vectors`, up to `len`, into one buffer.
@@ -267,19 +323,40 @@ pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
 pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
-    let read = file.pread_to((count as usize).min(IO_CHUNK), offset, &mut to_user(buf))?;
-    file.accessed(read);
-    Ok(read as u64)
+    let mut sink = to_user(buf);
+    read_all(&file, count, |done, len| {
+        let at = offset.checked_add(done as i64).ok_or(Errno::EINVAL)?;
+        file.pread_to(len, at, &mut sink)
+    })
 }
 
 pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
-    let count = write_room(&file, Some(offset), count)?;
-    let len = count.min(IO_CHUNK as u64) as usize;
-    let write = || match file.pwrite_from(len, offset, &mut from_user(buf)) {
-        Some(written) => Ok(written? as u64),
-        None => Ok(file.pwrite(&uaccess::read_vec(buf, len)?, offset)? as u64),
+    let count = write_room(&file, Some(offset), count)?.min(MAX_COUNT as u64);
+    let piece = |done: u64, len: usize| {
+        let at = offset.checked_add_unsigned(done).ok_or(Errno::EINVAL)?;
+        match file.pwrite_from(len, at, &mut from_user(buf + done)) {
+            Some(written) => written,
+            None => file.pwrite(&uaccess::read_vec(buf + done, len)?, at),
+        }
+    };
+    let write = || {
+        let mut done = 0;
+        loop {
+            let len = (count - done).min(IO_CHUNK as u64);
+            match piece(done, len as usize) {
+                Ok(written) => {
+                    done += written as u64;
+                    if (written as u64) < len || done == count || interrupted() {
+                        break;
+                    }
+                }
+                Err(err) if done == 0 => return Err(err),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
     };
     if count == 0 {
         return write();
