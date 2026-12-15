@@ -101,6 +101,10 @@ pub trait TrapFrame: Sized {
 
     fn return_value(&self) -> u64;
 
+    /// Puts back what the register of the return value held at the system
+    /// call.
+    fn restore_return(&mut self);
+
     fn set_sp(&mut self, sp: u64);
 
     /// Rewinds to the system call instruction with the call's number and

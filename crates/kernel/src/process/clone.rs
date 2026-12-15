@@ -173,9 +173,6 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         context,
     );
     child.set_comm(&thread.comm());
-    if thread.no_new_privs() {
-        child.set_no_new_privs();
-    }
     if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
         child.set_clear_child_tid(args.child_tid);
     }
@@ -217,7 +214,12 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     // The thread joins its process before it can run on another CPU. An
     // `exit_group` that went over the threads before this one joined left
     // it to see the exit on its way to user mode.
-    process.threads.lock().push(task.clone());
+    {
+        let mut threads = process.threads.lock();
+        let child = task.user().expect("a user task");
+        child.inherit_limits(thread);
+        threads.push(task.clone());
+    }
     if matches!(process.life(), Life::Exiting(_)) {
         task.user().expect("a user task").notify();
     }

@@ -96,6 +96,10 @@ impl user::TrapFrame for TrapFrame {
         self.x[0]
     }
 
+    fn restore_return(&mut self) {
+        self.x[0] = self.orig_x0;
+    }
+
     fn set_sp(&mut self, sp: u64) {
         self.sp = sp;
     }
