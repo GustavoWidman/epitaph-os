@@ -1,0 +1,7 @@
+[Unit]
+Description=Runs when a file appears
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=:true

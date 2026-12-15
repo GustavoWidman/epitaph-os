@@ -1,0 +1,7 @@
+[Unit]
+Description=After the pair
+After=order-left.service order-right.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "echo last >> /run/order"

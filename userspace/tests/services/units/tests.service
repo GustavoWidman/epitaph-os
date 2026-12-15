@@ -1,0 +1,10 @@
+[Unit]
+Description=Runs the tests
+After=bye-first.service bye-second.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/epitaph/runner
+ExecStopPost=/bin/systemctl poweroff
+StandardOutput=tty
+TimeoutStartSec=infinity

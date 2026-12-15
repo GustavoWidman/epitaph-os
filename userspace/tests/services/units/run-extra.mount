@@ -1,0 +1,8 @@
+[Unit]
+Description=A filesystem of a unit
+
+[Mount]
+What=tmpfs
+Where=/run/extra
+Type=tmpfs
+Options=mode=0700,size=1m

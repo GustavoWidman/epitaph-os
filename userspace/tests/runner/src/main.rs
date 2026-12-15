@@ -1,12 +1,17 @@
-//! `/init` of a test initramfs: loads the kernel modules under
-//! `/lib/modules`, brings the loopback interface up, runs every
-//! test under `/tests`, or the ones `/etc/test-run` lists as
-//! `name program args...` lines, reports each one on the console in the
+//! Runs every test under `/tests`, or the ones `/etc/test-run` lists as
+//! `name program args...` lines, and reports each one on the console in the
 //! result protocol of `docs/testing.md` as part of the suite
-//! `/etc/test-suite` names, and powers the machine off, with a disk root
-//! remounted read-only first so that it is clean.
+//! `/etc/test-suite` names.
+//!
+//! As `/init` of a test initramfs it first mounts the kernel's filesystems,
+//! loads the modules under `/lib/modules` and brings the loopback interface
+//! up, and at the end powers the machine off, with a disk root remounted
+//! read-only first so that it is clean. As a service of a booted system it
+//! leaves all of that to the service manager, and gives the tests the `PATH`
+//! it has itself.
 
-use std::ffi::{c_char, c_int, c_ulong, c_void, CStr};
+use std::env;
+use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -76,29 +81,9 @@ enum End {
 }
 
 fn main() {
-    // Mount errors are ignored: a kernel without devtmpfs or procfs still runs
-    // the tests that need neither.
-    try_mount(c"devtmpfs", c"/dev", c"devtmpfs");
-    let _ = fs::create_dir("/dev/pts");
-    // SAFETY: every pointer is a NUL-terminated string.
-    unsafe {
-        mount(
-            c"devpts".as_ptr(),
-            c"/dev/pts".as_ptr(),
-            c"devpts".as_ptr(),
-            0,
-            c"gid=5,mode=620,ptmxmode=666".as_ptr().cast(),
-        );
-    }
-    try_mount(c"proc", c"/proc", c"proc");
-    // The names for a process's own descriptors, which an init makes.
-    for (name, target) in [
-        ("fd", "/proc/self/fd"),
-        ("stdin", "/proc/self/fd/0"),
-        ("stdout", "/proc/self/fd/1"),
-        ("stderr", "/proc/self/fd/2"),
-    ] {
-        let _ = std::os::unix::fs::symlink(target, format!("/dev/{name}"));
+    let init = std::process::id() == 1;
+    if init {
+        set_up();
     }
 
     let (mut console, console_fd): (Box<dyn Write>, Option<RawFd>) =
@@ -109,8 +94,10 @@ fn main() {
             }
             Err(_) => (Box::new(io::stdout()), None),
         };
-    load_modules(&mut console);
-    loopback_up();
+    if init {
+        load_modules(&mut console);
+        loopback_up();
+    }
 
     let suite = fs::read_to_string(SUITE_PATH).unwrap_or_default();
     let suite = match suite.trim() {
@@ -120,10 +107,14 @@ fn main() {
     let suite_start = Instant::now();
     record(&mut console, &format!("suite {suite} start"));
     let (mut pass, mut fail, mut skip) = (0, 0, 0);
+    let path = match env::var_os("PATH") {
+        Some(path) if !init => path,
+        _ => OsString::from("/bin:/sbin"),
+    };
     for (name, command) in discover() {
         record(&mut console, &format!("test {name} start"));
         let start = Instant::now();
-        let end = run(command);
+        let end = run(command, &path);
         let ms = start.elapsed().as_millis();
         let output = fs::read(OUTPUT_PATH).unwrap_or_default();
         let output = String::from_utf8_lossy(&output);
@@ -159,13 +150,18 @@ fn main() {
     // A console write returns once the tty has queued the bytes, and the
     // kernel's own power-off message would cut into the last record if it
     // were still being sent, so wait until the tty has sent everything.
-    // SAFETY: plain libc calls whose pointers are NUL-terminated literals
-    // or null, as `mount` takes them; the descriptor belongs to `console`,
-    // which is still open.
+    // SAFETY: the descriptor belongs to `console`, which is still open.
     unsafe {
         if let Some(fd) = console_fd {
             tcdrain(fd);
         }
+    }
+    if !init {
+        return;
+    }
+    // SAFETY: plain libc calls whose pointers are NUL-terminated literals
+    // or null, as `mount` takes them.
+    unsafe {
         sync();
         // A disk root then needs no journal recovery at the next mount,
         // and the host checks it as it stands. Other roots ignore it.
@@ -183,6 +179,34 @@ fn main() {
         &format!("runner: power off failed: {}", io::Error::last_os_error()),
     );
     std::process::exit(1);
+}
+
+/// What the first process of a machine owes the tests.
+fn set_up() {
+    // Mount errors are ignored: a kernel without devtmpfs or procfs still runs
+    // the tests that need neither.
+    try_mount(c"devtmpfs", c"/dev", c"devtmpfs");
+    let _ = fs::create_dir("/dev/pts");
+    // SAFETY: every pointer is a NUL-terminated string.
+    unsafe {
+        mount(
+            c"devpts".as_ptr(),
+            c"/dev/pts".as_ptr(),
+            c"devpts".as_ptr(),
+            0,
+            c"gid=5,mode=620,ptmxmode=666".as_ptr().cast(),
+        );
+    }
+    try_mount(c"proc", c"/proc", c"proc");
+    // The names for a process's own descriptors, which an init makes.
+    for (name, target) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        let _ = std::os::unix::fs::symlink(target, format!("/dev/{name}"));
+    }
 }
 
 fn try_mount(source: &CStr, target: &CStr, fstype: &CStr) {
@@ -289,7 +313,7 @@ fn discover() -> Vec<(String, Command)> {
         .collect()
 }
 
-fn run(mut command: Command) -> End {
+fn run(mut command: Command, path: &OsStr) -> End {
     let output = match File::create(OUTPUT_PATH) {
         Ok(file) => file,
         Err(err) => return End::SpawnFailed(err),
@@ -302,7 +326,7 @@ fn run(mut command: Command) -> End {
     let child = command
         .current_dir("/")
         .env_clear()
-        .env("PATH", "/bin:/sbin")
+        .env("PATH", path)
         .env("HOME", "/")
         .env("TMPDIR", "/tmp")
         .stdin(stdin)

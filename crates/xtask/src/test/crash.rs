@@ -57,7 +57,7 @@ fn crash_and_check(
 ) -> Result<(), String> {
     fs::create_dir_all(work_dir)
         .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
-    let image = copy_disk(boot, work_dir)?;
+    let image = copy_disk(boot, &disk::disk_image_path(boot.target), work_dir)?;
     let run = format!(
         "crash /libexec/crash {} {} {}\n",
         crash.seed,

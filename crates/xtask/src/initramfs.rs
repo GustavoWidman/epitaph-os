@@ -78,6 +78,53 @@ pub(crate) fn build_test_initramfs(
     write(target, test_initramfs_path(target, &name), archive)
 }
 
+/// The initramfs of the `services` boot. Its `/init` is the service manager,
+/// which also goes by the names of its tools, and `units` are in
+/// `/etc/systemd/system`. `programs` are in `/usr/lib/epitaph`, the runner
+/// among them, and `tests` in `/tests`.
+pub(crate) fn build_services_initramfs(
+    target: Target,
+    deadline: Duration,
+    manager: &Path,
+    programs: &[(String, PathBuf)],
+    units: &[(String, PathBuf)],
+    fstab: &Path,
+    tests: &[(String, PathBuf)],
+) -> Result<PathBuf, String> {
+    const SUITE: &str = "services";
+    const PROGRAMS: &str = "usr/lib/epitaph";
+    const UNITS: &str = "etc/systemd/system";
+    let mut extra = test_files(SUITE, deadline, manager, tests, None)?;
+    for dir in ["usr", "usr/lib", PROGRAMS, "etc/systemd", UNITS, "run"] {
+        extra.insert(dir.to_string(), Node::directory(0o755));
+    }
+    for tool in SERVICE_TOOLS {
+        extra.insert(format!("bin/{tool}"), Node::symlink("/init"));
+    }
+    let files = programs
+        .iter()
+        .map(|(name, file)| (format!("{PROGRAMS}/{name}"), file.as_path(), 0o755))
+        .chain(
+            units
+                .iter()
+                .map(|(name, file)| (format!("{UNITS}/{name}"), file.as_path(), 0o644)),
+        )
+        .chain([("etc/fstab".to_string(), fstab, 0o644)]);
+    for (name, file, permissions) in files {
+        extra.insert(name, Node::file(permissions, read(file)?));
+    }
+    let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
+    write(target, test_initramfs_path(target, SUITE), archive)
+}
+
+/// The tools of the service manager that the `services` boot uses.
+const SERVICE_TOOLS: [&str; 4] = [
+    "journalctl",
+    "systemctl",
+    "systemd-notify",
+    "systemd-tmpfiles",
+];
+
 /// The files of a disk that boots straight into the test suite `suite`:
 /// what [`build_test_initramfs`] puts in its initramfs.
 pub(crate) fn test_root(
@@ -133,31 +180,37 @@ fn test_files(
 ) -> Result<Tree, String> {
     let mut extra = Tree::new();
     extra.insert("init".to_string(), Node::file(0o755, read(runner)?));
-    extra.insert(
-        "etc/test-suite".to_string(),
-        Node::file(0o644, format!("{suite}\n").into_bytes()),
-    );
-    extra.insert(
-        "etc/test-deadline-ms".to_string(),
-        Node::file(
-            0o644,
-            format!("{}\n", scaled(deadline).as_millis()).into_bytes(),
-        ),
-    );
-    if shared_host() {
-        extra.insert(
-            "etc/test-shared-host".to_string(),
-            Node::file(0o644, Vec::new()),
-        );
-    }
-    extra.insert("tests".to_string(), Node::directory(0o755));
-    for (name, file) in tests {
-        extra.insert(format!("tests/{name}"), Node::file(0o755, read(file)?));
-    }
+    add_tests(&mut extra, suite, deadline, tests)?;
     if let Some(store) = store {
         add_store(&mut extra, store)?;
     }
     Ok(extra)
+}
+
+/// Adds `tests` at `/tests/<name>`, and what the runner of `suite` reads in
+/// `/etc`.
+pub(crate) fn add_tests(
+    tree: &mut Tree,
+    suite: &str,
+    deadline: Duration,
+    tests: &[(String, PathBuf)],
+) -> Result<(), String> {
+    let deadline = scaled(deadline).as_millis();
+    let mut settings = vec![
+        ("test-suite", format!("{suite}\n")),
+        ("test-deadline-ms", format!("{deadline}\n")),
+    ];
+    if shared_host() {
+        settings.push(("test-shared-host", String::new()));
+    }
+    for (name, text) in settings {
+        tree.insert(format!("etc/{name}"), Node::file(0o644, text));
+    }
+    tree.insert("tests".to_string(), Node::directory(0o755));
+    for (name, file) in tests {
+        tree.insert(format!("tests/{name}"), Node::file(0o755, read(file)?));
+    }
+    Ok(())
 }
 
 /// Whether `EPITAPH_SHARED_HOST` says other work shares this host's cores,

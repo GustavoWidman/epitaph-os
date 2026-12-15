@@ -1,0 +1,6 @@
+[Unit]
+Description=Before the pair
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "echo first >> /run/order"

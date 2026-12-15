@@ -1,0 +1,4 @@
+[Unit]
+Description=System is set up
+DefaultDependencies=no
+Conflicts=shutdown.target

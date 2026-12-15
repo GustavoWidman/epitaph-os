@@ -1,0 +1,8 @@
+[Unit]
+Description=Has a file kept for it
+
+[Service]
+Type=notify
+NotifyAccess=all
+FileDescriptorStoreMax=1
+ExecStart=/usr/lib/epitaph/peer keep

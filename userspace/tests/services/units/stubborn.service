@@ -1,0 +1,6 @@
+[Unit]
+Description=Ignores the signal to end
+
+[Service]
+ExecStart=/bin/sh -c "trap '' TERM; echo $$$$ > /run/stubborn; while :; do sleep 0.1; done"
+TimeoutStopSec=200ms

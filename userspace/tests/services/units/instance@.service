@@ -1,0 +1,6 @@
+[Unit]
+Description=Is named %i
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%p %i %I %n" > "/run/instance"'

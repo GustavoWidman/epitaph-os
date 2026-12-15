@@ -1,0 +1,209 @@
+//! The two ends the `services` boot needs of a service that the manager
+//! hands sockets and files to:
+//!
+//! - `peer answer` serves the sockets it was started with. To each connection
+//!   it says how many there are and what they are called.
+//! - `peer ask <address> [text]` connects to a TCP address or, for one that
+//!   starts with `/`, a Unix socket, sends the text, and prints the answer.
+//! - `peer keep` counts its starts in a file that the manager holds for it
+//!   from one to the next.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::process::{Command, ExitCode};
+use std::ptr::null_mut;
+use std::time::Duration;
+
+/// The first descriptor the manager passes.
+const FIRST: RawFd = 3;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
+        ["answer"] => answer(),
+        ["ask", address] => ask(address, ""),
+        ["ask", address, text] => ask(address, text),
+        ["keep"] => keep(),
+        _ => Err(io::Error::other("usage: peer answer | ask | keep")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("peer: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The names of the descriptors this process was started with, in order.
+fn passed() -> io::Result<Vec<String>> {
+    let variable = |name: &str| std::env::var(name).map_err(io::Error::other);
+    if variable("LISTEN_PID")? != std::process::id().to_string() {
+        return Err(io::Error::other("LISTEN_PID names another process"));
+    }
+    let names: Vec<String> = variable("LISTEN_FDNAMES")?
+        .split(':')
+        .map(str::to_string)
+        .collect();
+    match variable("LISTEN_FDS")? == names.len().to_string() {
+        true => Ok(names),
+        false => Err(io::Error::other("LISTEN_FDS is not the number of names")),
+    }
+}
+
+fn answer() -> io::Result<()> {
+    let names = passed()?;
+    let text = format!("{} {}\n", names.len(), names.join(" "));
+    let threads: Vec<_> = (FIRST..)
+        .take(names.len())
+        .map(|fd| {
+            let text = text.clone();
+            std::thread::spawn(move || -> io::Result<()> {
+                loop {
+                    // Not through the types of `std`, each of which wants
+                    // the one kind of address.
+                    // SAFETY: no address is asked for, and the descriptor
+                    // returned is new.
+                    let mut stream = match unsafe { accept(fd, null_mut(), null_mut()) } {
+                        ..0 => return Err(io::Error::last_os_error()),
+                        fd => unsafe { File::from_raw_fd(fd) },
+                    };
+                    stream.write_all(text.as_bytes())?;
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread
+            .join()
+            .map_err(|_| io::Error::other("a thread panicked"))??;
+    }
+    Ok(())
+}
+
+fn ask(address: &str, text: &str) -> io::Result<()> {
+    let mut answer = Vec::new();
+    if address.starts_with('/') {
+        let mut stream = UnixStream::connect(address)?;
+        stream.write_all(text.as_bytes())?;
+        stream.shutdown(Shutdown::Write)?;
+        stream.read_to_end(&mut answer)?;
+    } else {
+        let mut stream = TcpStream::connect(address)?;
+        stream.write_all(text.as_bytes())?;
+        stream.shutdown(Shutdown::Write)?;
+        stream.read_to_end(&mut answer)?;
+    }
+    io::stdout().write_all(&answer)
+}
+
+extern "C" {
+    fn accept(fd: RawFd, address: *mut u8, length: *mut u32) -> RawFd;
+    fn sendmsg(fd: i32, message: *const Message, flags: i32) -> isize;
+}
+
+#[repr(C)]
+struct Part {
+    base: *const u8,
+    len: usize,
+}
+
+/// `struct msghdr` of a 64-bit Linux.
+#[repr(C)]
+struct Message {
+    name: *const u8,
+    name_len: u32,
+    parts: *const Part,
+    parts_len: usize,
+    control: *const Control,
+    control_len: usize,
+    flags: i32,
+}
+
+/// A control message with one descriptor.
+#[repr(C)]
+struct Control {
+    len: usize,
+    level: i32,
+    kind: i32,
+    fd: RawFd,
+}
+
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+
+/// Sends `text` to the manager, with the descriptor `fd`.
+fn notify(text: &str, fd: RawFd) -> io::Result<()> {
+    let socket = UnixDatagram::unbound()?;
+    let address = std::env::var_os("NOTIFY_SOCKET").unwrap_or_default();
+    socket.connect(address)?;
+    let part = Part {
+        base: text.as_ptr(),
+        len: text.len(),
+    };
+    let control = Control {
+        len: std::mem::offset_of!(Control, fd) + size_of::<RawFd>(),
+        level: SOL_SOCKET,
+        kind: SCM_RIGHTS,
+        fd,
+    };
+    let message = Message {
+        name: std::ptr::null(),
+        name_len: 0,
+        parts: &part,
+        parts_len: 1,
+        control: &control,
+        control_len: size_of::<Control>(),
+        flags: 0,
+    };
+    // SAFETY: everything `message` points to outlives the call.
+    match unsafe { sendmsg(socket.as_raw_fd(), &message, 0) } {
+        ..0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+fn keep() -> io::Result<()> {
+    let kept = std::env::var_os("LISTEN_FDS").is_some();
+    let mut file = match kept {
+        true if passed()? == ["count"] => {
+            // SAFETY: the manager passed it, and nothing else owns it.
+            unsafe { File::from_raw_fd(FIRST) }
+        }
+        true => return Err(io::Error::other("other names than the one given")),
+        false => {
+            let path = format!("/tmp/count.{}", std::process::id());
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            // Only who has it open finds it again.
+            std::fs::remove_file(&path)?;
+            file
+        }
+    };
+    let mut text = String::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_string(&mut text)?;
+    let count = text.trim().parse().unwrap_or(0) + 1;
+    file.seek(SeekFrom::Start(0))?;
+    write!(file, "{count}")?;
+    if !kept {
+        notify("FDSTORE=1\nFDNAME=count", file.as_raw_fd())?;
+    }
+    let ready = Command::new("systemd-notify")
+        .arg("--ready")
+        .arg(format!("--status=start {count}"))
+        .status()?;
+    if !ready.success() {
+        return Err(io::Error::other("systemd-notify failed"));
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(1000));
+    }
+}

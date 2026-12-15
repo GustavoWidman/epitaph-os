@@ -1,0 +1,8 @@
+[Unit]
+Description=Starts first and stops last
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=:true
+ExecStop=/bin/sh -c "echo stopped: first > /dev/console"

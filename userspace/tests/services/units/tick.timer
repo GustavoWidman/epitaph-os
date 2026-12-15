@@ -1,0 +1,7 @@
+[Unit]
+Description=Two ticks
+
+[Timer]
+OnActiveSec=50ms
+OnUnitActiveSec=50ms
+AccuracySec=1ms

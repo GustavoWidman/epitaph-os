@@ -1,0 +1,5 @@
+[Unit]
+Description=Leaves a process behind in a session of its own
+
+[Service]
+ExecStart=/bin/sh -c "setsid sh -c 'setsid sleep 1000 & echo $$! > /run/escaped' & exec sleep 1000"

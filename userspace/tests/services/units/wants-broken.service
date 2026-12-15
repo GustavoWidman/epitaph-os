@@ -1,0 +1,9 @@
+[Unit]
+Description=Wants a unit that fails
+Wants=broken.service
+After=broken.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=:true

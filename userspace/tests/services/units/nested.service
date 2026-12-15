@@ -1,0 +1,10 @@
+[Unit]
+Description=Has a directory inside its own
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=user
+StateDirectory=nested nested/inner
+StateDirectoryMode=0700
+ExecStart=/bin/true

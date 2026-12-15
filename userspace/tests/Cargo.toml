@@ -1,5 +1,5 @@
 [workspace]
-members = ["cases", "disk", "runner"]
+members = ["cases", "disk", "nixos", "runner", "services"]
 resolver = "2"
 
 [workspace.package]

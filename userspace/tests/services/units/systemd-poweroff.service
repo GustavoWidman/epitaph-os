@@ -1,0 +1,10 @@
+[Unit]
+Description=Switches the machine off
+DefaultDependencies=no
+Requires=shutdown.target umount.target final.target
+After=shutdown.target umount.target final.target
+SuccessAction=poweroff-force
+
+[Service]
+Type=oneshot
+ExecStart=:true
