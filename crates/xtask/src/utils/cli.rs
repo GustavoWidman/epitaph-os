@@ -32,6 +32,7 @@ impl Cli {
                 net,
             } => commands::run_qemu(target, accel, smp, disk, net),
             CommandLine::Test(options) => test::run(options),
+            CommandLine::Lint => commands::lint(),
             CommandLine::GenAbi => gen_abi::gen_abi(),
         }
     }
@@ -70,6 +71,8 @@ enum CommandLine {
     },
     #[command(about = "Run the QEMU test suites on Epitaph and Linux")]
     Test(test::Options),
+    #[command(about = "Check the format and the lints of every crate, workflow and script")]
+    Lint,
     #[command(
         name = "gen-abi",
         about = "Generate the abi crate tables from the Linux headers"

@@ -95,6 +95,7 @@
           pkgs.e2fsprogs
           pkgs.xz
         ];
+        lintPackages = [ pkgs.actionlint pkgs.shellcheck ];
         imageShellHook = ''
           export EPITAPH_OVMF_CODE="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_CODE.fd"
           export EPITAPH_OVMF_VARS="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_VARS.fd"
@@ -125,6 +126,13 @@
           nixos-aarch64-systemd = tested system "aarch64" [ ./nixos/without-bus.nix ];
         };
 
+        # What `cargo xtask test`, the host tests and the lints need, and
+        # nothing that only a person does.
+        devShells.ci = pkgs.mkShell {
+          packages = [ rustToolchain ] ++ imagePackages ++ lintPackages;
+          shellHook = imageShellHook;
+        };
+
         devShells.default = pkgs.mkShell {
           packages = (with pkgs; [
             rustToolchain
@@ -134,7 +142,7 @@
             nasm
             nushell
             just
-          ]) ++ imagePackages;
+          ]) ++ imagePackages ++ lintPackages;
 
           shellHook = ''
             export RUST_SRC_PATH="${rustToolchain}/lib/rustlib/src/rust/library"
