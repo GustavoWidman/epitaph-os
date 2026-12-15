@@ -301,14 +301,19 @@ impl Session {
         let mut drained = false;
 
         let stopped: Result<(), Stop> = loop {
-            match self.rx.recv_timeout(POLL) {
-                Ok(QemuOutput::Stdout(chunk)) => {
-                    console.extend_from_slice(&chunk);
-                    last_output = Instant::now();
+            // QEMU writes the console a byte at a time, and what follows
+            // looks at all of it: take everything that has arrived first,
+            // or a chatty boot outruns this loop.
+            let first = self.rx.recv_timeout(POLL);
+            drained |= matches!(first, Err(mpsc::RecvTimeoutError::Disconnected));
+            for output in first.into_iter().chain(self.rx.try_iter()) {
+                match output {
+                    QemuOutput::Stdout(chunk) => {
+                        console.extend_from_slice(&chunk);
+                        last_output = Instant::now();
+                    }
+                    QemuOutput::Stderr(text) => stderr.push_str(&text),
                 }
-                Ok(QemuOutput::Stderr(text)) => stderr.push_str(&text),
-                Err(mpsc::RecvTimeoutError::Disconnected) => drained = true,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
             let text = String::from_utf8_lossy(&console).replace('\r', "");
