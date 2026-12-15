@@ -239,7 +239,8 @@ impl<S: BlockSource> Filesystem<S> {
     /// Writes `extents` as `inode`'s tree, reusing the blocks `old` of the
     /// tree it replaces and allocating or freeing the difference near
     /// `goal`. Updates `i_block` and `i_blocks`; the caller writes the
-    /// inode.
+    /// inode. The tree stays as it was when there is no room for a larger
+    /// one.
     pub(crate) fn store_extents(
         &mut self,
         inode: &mut Inode,
@@ -269,12 +270,22 @@ impl<S: BlockSource> Filesystem<S> {
         while blocks.len() < needed && !old.is_empty() {
             blocks.push(old.remove(0));
         }
-        let new_blocks = needed - blocks.len();
+        let reused = blocks.len();
+        let new_blocks = needed - reused;
         let mut next_goal = blocks.last().map_or(goal, |b| b + 1);
         while blocks.len() < needed {
-            let (block, _) = self.alloc_blocks(next_goal, 1)?;
-            blocks.push(block);
-            next_goal = block + 1;
+            match self.alloc_blocks(next_goal, 1) {
+                Ok((block, _)) => {
+                    blocks.push(block);
+                    next_goal = block + 1;
+                }
+                Err(err) => {
+                    for &block in &blocks[reused..] {
+                        self.free_blocks(block, 1)?;
+                    }
+                    return Err(err);
+                }
+            }
         }
         let spb = self.sectors_per_block();
         let freed = old.len() as u64;
@@ -391,7 +402,8 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Maps the hole `extent` covers in `inode`, merging with neighbours.
-    /// The caller has updated `i_blocks` for the data blocks.
+    /// The caller counts the data blocks in `i_blocks`. Changes nothing when
+    /// the tree needs a block and there is none.
     pub(crate) fn insert_extent(&mut self, inode: &mut Inode, extent: Extent) -> Result<(), Error> {
         if extent.len <= extent.max_len() && self.append_extent(inode, extent)? {
             return Ok(());

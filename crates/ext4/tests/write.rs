@@ -4,7 +4,7 @@
 
 mod rw;
 
-use ext4::{NodeKind, Rename, XattrSet};
+use ext4::{Error, NodeKind, Rename, XattrSet};
 use rw::churn::churn;
 use rw::{ext4_image, Rig};
 
@@ -401,6 +401,55 @@ fn writeback_marks_blocks_written_after_their_data() {
         .written(ino, 0, 64, data.len() as u64, Some(now))
         .unwrap();
     rig.model.nodes.insert(ino, rw::Node::File(data));
+    rig.check_live();
+    rig.commit();
+    rig.finish();
+}
+
+#[test]
+fn a_writeback_that_runs_out_of_blocks_leaves_the_file_whole() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &["-O", "^inline_data"]));
+    // Every second block mapped, so the tree has two leaves and grows with
+    // every extent added between them.
+    let file = rig.create(ROOT, b"file", NodeKind::Regular).unwrap();
+    let block = rw::pattern(7, 4096);
+    for at in (0..170).chain(5000..5170) {
+        rig.write(file, 2 * at * 4096, &block).unwrap();
+    }
+    let filler = rig.create(ROOT, b"filler", NodeKind::Regular).unwrap();
+    let stats = rig.fs.stats();
+    let runs = rig
+        .fs
+        .allocate_unwritten(filler, 0, stats.free_blocks - stats.uncommitted_blocks - 10)
+        .unwrap();
+    assert!(!runs.is_empty());
+    rig.commit();
+    // Room in single blocks, fewer than the file will ask for.
+    let now = rig.now();
+    for at in 0..60 {
+        rig.fs
+            .punch(filler, (100 + 2 * at) * 4096, 4096, now)
+            .unwrap();
+    }
+    rig.commit();
+    rig.unlink(ROOT, b"filler").unwrap();
+
+    // The filler's blocks count as free, but come back with the commit.
+    let stats = rig.fs.stats();
+    assert!(stats.free_blocks > 2000);
+    assert!(stats.free_blocks - stats.uncommitted_blocks < 100);
+    assert_eq!(
+        rig.fs.allocate_unwritten(file, 1000, 1000),
+        Err(Error::NoSpace)
+    );
+    rig.check_live();
+    rig.commit();
+    let runs = rig.fs.allocate_unwritten(file, 1000, 1000).unwrap();
+    assert_eq!(runs.iter().map(|run| run.len).sum::<u64>(), 1000);
+    assert!(
+        runs.iter().any(|run| !run.fresh) && runs.iter().any(|run| run.fresh),
+        "the first call kept nothing of what it mapped, or everything"
+    );
     rig.check_live();
     rig.commit();
     rig.finish();

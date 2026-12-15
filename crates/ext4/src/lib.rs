@@ -213,6 +213,9 @@ pub struct Stats {
     pub blocks: u64,
     /// The sum of the group descriptors' free block counts.
     pub free_blocks: u64,
+    /// The free blocks that the next commit frees: no call hands them out
+    /// before it.
+    pub uncommitted_blocks: u64,
     /// Blocks only the reserved user may allocate.
     pub reserved_blocks: u64,
     pub inodes: u32,
@@ -392,6 +395,7 @@ impl<S: BlockSource> Filesystem<S> {
             block_size: self.sb.block_size,
             blocks: self.sb.blocks_count,
             free_blocks: self.free_blocks,
+            uncommitted_blocks: self.uncommitted_blocks(),
             reserved_blocks: self.sb.reserved_blocks,
             inodes: self.sb.inodes_count,
             free_inodes: self.free_inodes,
