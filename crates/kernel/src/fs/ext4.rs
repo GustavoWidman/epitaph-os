@@ -91,6 +91,10 @@ const EXT4_SUPER_MAGIC: i64 = 0xef53;
 /// How long a change waits in memory before the flusher commits it, as
 /// Linux's default `commit=` does.
 const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
+/// How long closing the filesystem waits for whoever holds an unlinked
+/// inode to let go of it: the kernel holds one for a moment while it writes
+/// files back or reclaims memory, a program for as long as it likes.
+const ORPHAN_WAIT: Duration = Duration::from_secs(1);
 /// The most blocks adding a name or a small file takes: the new inode's,
 /// and the directory's as it grows or turns into an indexed one.
 const NAME_CHANGE_BLOCKS: u64 = 8;
@@ -444,16 +448,29 @@ impl Shared {
         written.and(committed).and(flushed)
     }
 
-    /// Writes everything out and marks the disk cleanly unmounted, once
-    /// nothing changes the filesystem any more but a writeback or a commit
-    /// on its way.
+    /// Writes everything out, frees every unlinked inode and marks the disk
+    /// cleanly unmounted, once nothing changes the filesystem any more but a
+    /// writeback or a commit on its way. Fails with `EBUSY` while something
+    /// keeps an unlinked inode, which then stays on the disk's orphan list.
     fn close(&self) -> Result<(), Errno> {
-        self.write_out()?;
-        let _one = self.committing.lock();
-        let mut fs = self.fs.write();
-        match fs.writable() {
-            true => fs.unmount().map_err(report),
-            false => Ok(()),
+        let give_up = time::now() + ORPHAN_WAIT;
+        loop {
+            self.write_out()?;
+            {
+                let _one = self.committing.lock();
+                self.reap();
+                let mut fs = self.fs.write();
+                if !fs.writable() {
+                    return Ok(());
+                }
+                if self.orphans.lock().is_empty() {
+                    return fs.unmount().map_err(report);
+                }
+            }
+            if time::now() >= give_up {
+                return Err(Errno::EBUSY);
+            }
+            sched::sleep(Duration::from_millis(1));
         }
     }
 
