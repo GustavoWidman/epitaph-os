@@ -741,7 +741,8 @@ impl<F: Files> Manager<F> {
             let name = self.units[unit].unit.name.clone();
             let fresh = self.read(&name);
             // A unit that runs keeps the settings it runs with if its files
-            // are gone.
+            // are gone. One that never had any, such as a mount of somebody
+            // else's, misses nothing.
             let running = !self.active(unit).is_down();
             if fresh.load == Load::Loaded || !running {
                 for alias in &fresh.aliases {
@@ -749,7 +750,7 @@ impl<F: Files> Manager<F> {
                 }
                 self.units[unit].unit = fresh;
                 self.report_load(unit);
-            } else {
+            } else if self.units[unit].unit.source.is_some() {
                 self.units[unit].unit.load = fresh.load;
             }
         }
