@@ -194,9 +194,10 @@ pub fn limited(rates: &Rates, to_v6: bool, kind: u8, error: Error) -> bool {
 /// What one peer, or several that share a slot, were sent.
 #[derive(Clone, Copy, Debug, Default)]
 struct Peer {
-    /// Nanoseconds saved up for errors, and when they were counted.
+    /// Nanoseconds saved up for errors, and when they were counted: never
+    /// for a peer that has had none, which may get a whole burst.
     saved: u64,
-    counted: Instant,
+    counted: Option<Instant>,
     /// Redirects sent in a row, and when the last one went.
     redirects: u32,
     redirected: Instant,
@@ -220,7 +221,14 @@ const REDIRECT_SILENCE: Duration = Duration::from_millis(20 << 10);
 pub struct Limiter {
     peers: Option<Box<[Peer]>>,
     credit: u64,
-    counted: Instant,
+    counted: Option<Instant>,
+}
+
+/// The nanoseconds since `counted`, which becomes `now`: without end the
+/// first time.
+fn earned(counted: &mut Option<Instant>, now: Instant) -> u64 {
+    let before = counted.replace(now);
+    before.map_or(u64::MAX, |before| now.since(before).as_nanos() as u64)
 }
 
 impl Limiter {
@@ -228,7 +236,7 @@ impl Limiter {
         Limiter {
             peers: None,
             credit: 0,
-            counted: Instant(0),
+            counted: None,
         }
     }
 
@@ -243,8 +251,7 @@ impl Limiter {
     pub fn allow(&mut self, now: Instant, hash: u32, every: Duration) -> bool {
         let every = every.as_nanos() as u64;
         let peer = self.peer(hash);
-        let earned = now.since(peer.counted).as_nanos() as u64;
-        peer.counted = now;
+        let earned = earned(&mut peer.counted, now);
         peer.saved = peer.saved.saturating_add(earned).min(BURST * every);
         if peer.saved < every {
             return false;
@@ -258,8 +265,7 @@ impl Limiter {
         const SECOND: u64 = 1_000_000_000;
         let rate = u64::from(rates.per_second.max(0) as u32);
         let burst = u64::from(rates.burst.max(0) as u32);
-        let earned = now.since(self.counted).as_nanos() as u64;
-        self.counted = now;
+        let earned = earned(&mut self.counted, now);
         self.credit = (self.credit.saturating_add(earned.saturating_mul(rate))).min(burst * SECOND);
         if self.credit < SECOND {
             return false;
@@ -427,7 +433,7 @@ mod tests {
     fn a_peer_gets_a_burst_and_then_one_a_second() {
         let mut limiter = Limiter::new();
         let second = Duration::from_secs(1);
-        let start = Instant(0) + second * 100;
+        let start = Instant(1);
         let sent =
             |limiter: &mut Limiter, now| (0..20).filter(|_| limiter.allow(now, 7, second)).count();
         assert_eq!(sent(&mut limiter, start), 6);
@@ -441,7 +447,7 @@ mod tests {
     fn all_peers_together_get_a_thousand_a_second() {
         let mut limiter = Limiter::new();
         let rates = Rates::default();
-        let start = Instant(0) + Duration::from_secs(9);
+        let start = Instant(1);
         let sent = |limiter: &mut Limiter, now| {
             (0..200).filter(|_| limiter.allow_any(now, &rates)).count()
         };
