@@ -12,7 +12,7 @@ use abi::{
 use cred::{Capability, OVERFLOW_ID};
 use vfs::{Access, Dev, OpenFile};
 
-use super::{event::install, fs::iovecs, inet, link, with_caller, Result};
+use super::{event::install, inet, link, rw::iovecs, with_caller, Result};
 use crate::{
     fs::vfs,
     namespace::Net,

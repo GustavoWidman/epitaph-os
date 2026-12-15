@@ -26,6 +26,7 @@ mod pidfd;
 mod poll;
 mod process;
 mod remote;
+pub(crate) mod rw;
 mod sched;
 mod seccomp;
 mod signal;
@@ -84,14 +85,18 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
     let fd = |raw: u64| raw as i32;
     let path_xattr = |path: u64, follow: bool| XattrTarget::Path { path, follow };
     match call.sysno {
-        Sysno::read => fs::read(fd(a0), a1, a2),
-        Sysno::write => fs::write(fd(a0), a1, a2),
-        Sysno::readv => fs::readv(fd(a0), a1, a2),
-        Sysno::writev => fs::writev(fd(a0), a1, a2),
-        Sysno::pread64 => fs::pread64(fd(a0), a1, a2, a3 as i64),
-        Sysno::pwrite64 => fs::pwrite64(fd(a0), a1, a2, a3 as i64),
-        Sysno::preadv => fs::preadv(fd(a0), a1, a2, a3 as i64),
-        Sysno::pwritev => fs::pwritev(fd(a0), a1, a2, a3 as i64),
+        Sysno::read => rw::read(fd(a0), a1, a2),
+        Sysno::write => rw::write(fd(a0), a1, a2),
+        Sysno::readv => rw::readv(fd(a0), a1, a2),
+        Sysno::writev => rw::writev(fd(a0), a1, a2),
+        Sysno::pread64 => rw::pread64(fd(a0), a1, a2, a3 as i64),
+        Sysno::pwrite64 => rw::pwrite64(fd(a0), a1, a2, a3 as i64),
+        // The high half of the offset, the argument after it, is for 32-bit
+        // programs.
+        Sysno::preadv => rw::preadv(fd(a0), a1, a2, a3 as i64),
+        Sysno::pwritev => rw::pwritev(fd(a0), a1, a2, a3 as i64),
+        Sysno::preadv2 => rw::preadv2(fd(a0), a1, a2, a3 as i64, a5 as u32),
+        Sysno::pwritev2 => rw::pwritev2(fd(a0), a1, a2, a3 as i64, a5 as u32),
         Sysno::openat => fs::openat(personality, fd(a0), a1, a2 as u32, a3 as u32),
         Sysno::close => fs::close(fd(a0)),
         Sysno::lseek => fs::lseek(fd(a0), a1 as i64, a2 as u32),

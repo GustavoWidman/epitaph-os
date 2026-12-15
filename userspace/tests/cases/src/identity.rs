@@ -224,7 +224,7 @@ pub fn isolated(test: impl FnOnce()) {
 }
 
 /// Fails unless `call` worked.
-pub fn must<T>(result: Result<T, i32>, what: &str) -> T {
+pub fn must<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
     result.unwrap_or_else(|errno| fail(format!("{what} failed with error {errno}")))
 }
 

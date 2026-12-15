@@ -14,7 +14,7 @@ use landlock::Net as Ports;
 use net::{tcp::Info, Bytes};
 use vfs::OpenFile;
 
-use super::{event::install, filter, fs::iovecs, Result};
+use super::{event::install, filter, rw::iovecs, Result};
 use crate::{
     inet::{
         self,
