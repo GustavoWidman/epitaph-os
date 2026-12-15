@@ -46,7 +46,12 @@ numbers! {
     fchownat 260 54
     fcntl 72 25
     futex 202 98
+    futex_requeue 456 456
+    futex_wait 455 455
+    futex_waitv 449 449
+    futex_wake 454 454
     get_mempolicy 239 236
+    get_robust_list 274 100
     getgroups 115 158
     getitimer 36 102
     getpid 39 172
@@ -66,6 +71,7 @@ numbers! {
     ioctl 16 29
     ioprio_get 252 31
     ioprio_set 251 30
+    kcmp 312 272
     kill 62 129
     linkat 265 37
     listxattr 194 11
@@ -95,6 +101,7 @@ numbers! {
     msgsnd 69 189
     munmap 11 215
     openat 257 56
+    personality 135 92
     pidfd_getfd 438 438
     pidfd_open 434 434
     pidfd_send_signal 424 424
@@ -134,6 +141,7 @@ numbers! {
     semtimedop 220 192
     set_mempolicy 238 237
     set_mempolicy_home_node 450 450
+    set_robust_list 273 99
     setdomainname 171 162
     setfsgid 123 152
     setfsuid 122 151
@@ -157,6 +165,7 @@ numbers! {
     shmget 29 194
     socket 41 198
     symlinkat 266 36
+    syslog 103 116
     tgkill 234 131
     timer_create 222 107
     timer_delete 226 111

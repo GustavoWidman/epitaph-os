@@ -1,0 +1,106 @@
+//! `kcmp`, which tells what two processes share, and `personality`.
+
+use std::fs::File;
+use std::os::fd::AsRawFd;
+
+use cases::identity::{become_user, expect, isolated, must};
+use cases::raw::{call, Sys, EBADF, EINVAL, EPERM, ESRCH};
+use cases::supervise::end_with_parent;
+use cases::{cpu, fail, sys};
+
+const FILE: u64 = 0;
+const VM: u64 = 1;
+const FILES: u64 = 2;
+const FS: u64 = 3;
+const SIGHAND: u64 = 4;
+const SYSVSEM: u64 = 6;
+
+const NO_RANDOMIZE: u64 = 0x004_0000;
+const ASK: u64 = 0xffff_ffff;
+
+fn compare(pids: [i32; 2], kind: u64, fds: [i32; 2]) -> Result<u64, i32> {
+    let [first, second] = pids.map(|pid| pid as u64);
+    let [fd1, fd2] = fds.map(|fd| fd as u64);
+    call(Sys::kcmp, [first, second, kind, fd1, fd2])
+}
+
+fn comparisons() {
+    let own = std::process::id() as i32;
+    let open = || File::open("/dev/null").unwrap_or_else(|err| fail(format!("{err}")));
+    let (file, other) = (open(), open());
+    let copy = file
+        .try_clone()
+        .unwrap_or_else(|err| fail(format!("{err}")));
+    let [file, copy, other] = [&file, &copy, &other].map(|file| file.as_raw_fd());
+    let child = sys::spawn(|| {
+        end_with_parent();
+        cpu::spin(1);
+        loop {
+            // SAFETY: waits for the signal that ends the child.
+            unsafe { sys::pause() };
+        }
+    });
+
+    expect(
+        compare([own; 2], FILE, [file, copy]),
+        Ok(0),
+        "two names of a file",
+    );
+    expect(
+        compare([own, child], FILE, [file; 2]),
+        Ok(0),
+        "a child's descriptor",
+    );
+    let order = [[file, other], [other, file]].map(|fds| compare([own; 2], FILE, fds));
+    if order != [Ok(1), Ok(2)] && order != [Ok(2), Ok(1)] {
+        fail(format!("two files compare as {order:?}"));
+    }
+    expect(
+        compare([own; 2], FILE, [file, 1000]),
+        Err(EBADF),
+        "no such descriptor",
+    );
+    for kind in [VM, FILES, FS, SIGHAND] {
+        expect(
+            compare([own; 2], kind, [0; 2]),
+            Ok(0),
+            "a process and itself",
+        );
+        match compare([own, child], kind, [0; 2]) {
+            Ok(1 | 2) => {}
+            same => fail(format!("{kind} of a child compares as {same:?}")),
+        }
+    }
+    expect(
+        compare([own, child], SYSVSEM, [0; 2]),
+        Ok(0),
+        "no semaphores",
+    );
+    expect(compare([own; 2], 100, [0; 2]), Err(EINVAL), "no such kind");
+    expect(
+        compare([own, 1 << 22], VM, [0; 2]),
+        Err(ESRCH),
+        "no such process",
+    );
+    isolated(|| {
+        become_user(1234, 1234, &[]);
+        expect(compare([own; 2], VM, [0; 2]), Err(EPERM), "another user's");
+    });
+    must(call(Sys::kill, [child as u64, 9]), "kill");
+    sys::wait(child);
+}
+
+fn personalities() {
+    let personality = |persona: u64| call(Sys::personality, [persona]);
+    expect(personality(ASK), Ok(0), "what it is at first");
+    expect(personality(NO_RANDOMIZE), Ok(0), "what it was");
+    expect(personality(ASK), Ok(NO_RANDOMIZE), "what was set");
+    isolated(|| expect(personality(ASK), Ok(NO_RANDOMIZE), "a child's"));
+    expect(personality(0), Ok(NO_RANDOMIZE), "what it was");
+    expect(personality(ASK), Ok(0), "what is left");
+}
+
+fn main() {
+    isolated(comparisons);
+    isolated(personalities);
+}
