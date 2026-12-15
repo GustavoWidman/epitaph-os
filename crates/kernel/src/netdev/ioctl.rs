@@ -248,13 +248,6 @@ fn mask_len(mask: Ipv4Addr) -> Option<u8> {
     (bits.checked_shl(len).unwrap_or(0) == 0).then_some(len as u8)
 }
 
-fn broadcast_of(addr: Ipv4Addr, prefix_len: u8) -> Option<Ipv4Addr> {
-    (prefix_len < 31).then(|| {
-        let host = u32::MAX.checked_shr(u32::from(prefix_len)).unwrap_or(0);
-        Ipv4Addr::from(u32::from(addr) | host)
-    })
-}
-
 /// `SIOCSIFADDR`, `SIOCSIFNETMASK` and `SIOCSIFBRDADDR`, with the side
 /// effects of Linux's `devinet_ioctl`.
 fn set_address(cmd: u32, link: &Link, label: Name, value: Ipv4Addr) -> Result<(), Errno> {
@@ -268,13 +261,13 @@ fn set_address(cmd: u32, link: &Link, label: Name, value: Ipv4Addr) -> Result<()
                     return Ok(());
                 }
                 if let Some(existing) = existing {
-                    draft.remove_address(index, existing.addr)?;
+                    draft.remove_address(&existing)?;
                 }
                 if value.is_unspecified() {
                     return Ok(());
                 }
                 let mut address = Address::permanent(index, label, IpAddr::V4(value), prefix_len);
-                address.broadcast = broadcast_of(value, prefix_len);
+                address.broadcast = config::broadcast_of(address.prefix());
                 address
             }
             (_, None) => return Err(Errno::EADDRNOTAVAIL),
@@ -283,26 +276,21 @@ fn set_address(cmd: u32, link: &Link, label: Name, value: Ipv4Addr) -> Result<()
                 if prefix_len == existing.prefix_len {
                     return Ok(());
                 }
-                let IpAddr::V4(addr) = existing.addr else {
-                    return Err(Errno::EINVAL);
-                };
                 let mut address = existing;
                 address.prefix_len = prefix_len;
-                if existing.broadcast == broadcast_of(addr, existing.prefix_len) {
-                    address.broadcast = broadcast_of(addr, prefix_len);
+                if existing.broadcast == config::broadcast_of(existing.prefix()) {
+                    address.broadcast = config::broadcast_of(address.prefix());
                 }
-                draft.remove_address(index, existing.addr)?;
-                address.flags &= !config::address_flags::SECONDARY;
+                draft.remove_address(&existing)?;
                 address
             }
             (_, Some(existing)) => {
                 if existing.broadcast == Some(value) {
                     return Ok(());
                 }
-                draft.remove_address(index, existing.addr)?;
+                draft.remove_address(&existing)?;
                 let mut address = existing;
                 address.broadcast = Some(value);
-                address.flags &= !config::address_flags::SECONDARY;
                 address
             }
         };

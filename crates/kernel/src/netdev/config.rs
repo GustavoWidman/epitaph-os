@@ -39,6 +39,8 @@ pub mod address_flags {
     pub const NODAD: u32 = 0x02;
     pub const DEPRECATED: u32 = 0x20;
     pub const PERMANENT: u32 = 0x80;
+    /// The address brings no route to its prefix.
+    pub const NOPREFIXROUTE: u32 = 0x200;
 }
 
 /// The metric of the IPv6 prefix routes the kernel adds, and of a default
@@ -99,8 +101,8 @@ pub struct Address {
     pub scope: u8,
     /// `IFA_F_*`.
     pub flags: u32,
-    /// When a router advertised the address to end, and to be deprecated;
-    /// `None` for an address that lasts.
+    /// When the address ends, and when it is deprecated; `None` for an
+    /// address that lasts.
     pub valid_until: Option<net::Instant>,
     pub preferred_until: Option<net::Instant>,
 }
@@ -133,6 +135,26 @@ impl Address {
     pub fn prefix(&self) -> Prefix {
         Prefix::masked(self.addr, self.prefix_len).expect("a valid prefix length")
     }
+
+    /// Whether `other` is this address: an interface has an IPv4 address
+    /// once in each of its subnets, and an IPv6 one once.
+    fn same(&self, other: &Address) -> bool {
+        self.ifindex == other.ifindex
+            && self.addr == other.addr
+            && (self.addr.is_ipv6() || self.prefix_len == other.prefix_len)
+    }
+}
+
+/// The directed broadcast address of an IPv4 prefix: `None` for one of two
+/// addresses or of one, which have none.
+pub fn broadcast_of(prefix: Prefix) -> Option<Ipv4Addr> {
+    let IpAddr::V4(addr) = prefix.addr() else {
+        return None;
+    };
+    (prefix.len() < 31).then(|| {
+        let host = u32::MAX >> prefix.len();
+        Ipv4Addr::from(u32::from(addr) | host)
+    })
 }
 
 /// The scope Linux gives an address: host for loopback, link for IPv6
@@ -181,8 +203,9 @@ pub struct Config {
     pub generation: u64,
     /// By index.
     pub links: Vec<Link>,
-    /// IPv4 addresses first of each interface in the order added, as Linux
-    /// lists them, the primary first.
+    /// By interface, its IPv4 addresses first, as Linux lists them: the
+    /// primary address of each subnet, then the secondary ones, in the
+    /// order added.
     pub addresses: Vec<Address>,
     pub routes: route::Table,
     /// Routes a router advertised, and when they end.
@@ -219,6 +242,19 @@ impl Config {
     pub fn address(&self, index: u32, addr: IpAddr) -> Option<&Address> {
         self.addresses_of(index)
             .find(|address| address.addr == addr)
+    }
+
+    /// The primary address of the subnet `address` is in: itself unless it
+    /// is a secondary IPv4 address.
+    fn primary_of(&self, address: &Address) -> Address {
+        self.addresses_of(address.ifindex)
+            .find(|a| {
+                a.addr.is_ipv4()
+                    && a.flags & address_flags::SECONDARY == 0
+                    && a.prefix() == address.prefix()
+            })
+            .copied()
+            .unwrap_or(*address)
     }
 
     /// The route for packets to `dst`, through `oif` when not zero. The
@@ -443,29 +479,46 @@ impl Draft {
         }
         let addresses: Vec<Address> = self.config.addresses_of(index).copied().collect();
         for address in addresses {
-            for route in address_routes(link, &address, true) {
-                self.add_kernel_route(route);
-            }
-            if let (IpAddr::V4(v4), Kind::Ethernet) = (address.addr, interface.kind) {
-                self.effects.push(Effect::Announce(interface.clone(), v4));
-            }
+            self.add_address_routes(link, &address);
         }
     }
 
+    /// Adds the routes `address` brings, and announces it to the link.
+    fn add_address_routes(&mut self, link: &Link, address: &Address) {
+        for route in address_routes(&self.config, link, address) {
+            self.add_kernel_route(route);
+        }
+        if let (IpAddr::V4(v4), Kind::Ethernet, true) =
+            (address.addr, link.interface.kind, link.is_up())
+        {
+            self.effects
+                .push(Effect::Announce(link.interface.clone(), v4));
+        }
+    }
+
+    /// Drops every route `gone` picks.
+    fn drop_routes(&mut self, gone: impl Fn(&Route) -> bool) {
+        let mut dropped = Vec::new();
+        self.config.routes.retain(|route| {
+            let gone = gone(route);
+            if gone {
+                dropped.push(*route);
+            }
+            !gone
+        });
+        self.config.timed_routes.retain(|(route, _)| !gone(route));
+        self.changes
+            .extend(dropped.into_iter().map(Change::DelRoute));
+    }
+
+    /// An interface that goes down keeps its IPv4 addresses and their local
+    /// routes: they still name this machine.
     fn bring_down(&mut self, link: &Link) {
         let index = link.index();
-        let mut gone = Vec::new();
-        self.config.routes.retain(|route| {
-            let keep = route.oif != index;
-            if !keep {
-                gone.push(*route);
-            }
-            keep
+        self.drop_routes(|route| {
+            let own = route.kind == RouteKind::Local && route.dst.addr().is_ipv4();
+            route.oif == index && !own
         });
-        self.config
-            .timed_routes
-            .retain(|(route, _)| route.oif != index);
-        self.changes.extend(gone.into_iter().map(Change::DelRoute));
         let mut removed = Vec::new();
         self.config.addresses.retain(|address| {
             let keep = address.ifindex != index || address.addr.is_ipv4();
@@ -493,84 +546,112 @@ impl Draft {
     }
 
     /// Adds `address` and the routes it brings: `EEXIST` if the interface
-    /// has it already.
+    /// has it already, `EINVAL` if its subnet has another scope there.
     pub fn add_address(&mut self, address: Address) -> Result<(), Errno> {
         let link = self
             .config
             .link(address.ifindex)
             .ok_or(Errno::ENODEV)?
             .clone();
-        if self
-            .config
-            .addresses_of(address.ifindex)
-            .any(|a| a.addr == address.addr)
-        {
+        if self.config.addresses.iter().any(|a| a.same(&address)) {
             return Err(Errno::EEXIST);
         }
-        self.insert_address(address);
-        for route in address_routes(&link, &address, link.is_up()) {
-            self.add_kernel_route(route);
+        if address.addr.is_ipv4() && self.config.primary_of(&address).scope != address.scope {
+            return Err(Errno::EINVAL);
         }
-        if let (IpAddr::V4(v4), Kind::Ethernet, true) =
-            (address.addr, link.interface.kind, link.is_up())
-        {
-            self.effects
-                .push(Effect::Announce(link.interface.clone(), v4));
-        }
+        let address = self.insert_address(address);
+        self.add_address_routes(&link, &address);
         Ok(())
     }
 
-    fn insert_address(&mut self, mut address: Address) {
-        if self
-            .config
-            .addresses_of(address.ifindex)
-            .any(|a| a.addr == address.addr)
-        {
-            return;
+    /// Puts `address`, unless the interface has it, in its place, as a
+    /// secondary one when its subnet has an IPv4 address already.
+    fn insert_address(&mut self, mut address: Address) -> Address {
+        if self.config.addresses.iter().any(|a| a.same(&address)) {
+            return address;
         }
-        if address.addr.is_ipv4()
-            && self
-                .config
-                .addresses_of(address.ifindex)
-                .any(|a| a.addr.is_ipv4() && a.prefix() == address.prefix())
-        {
+        address.flags &= !address_flags::SECONDARY;
+        if address.addr.is_ipv4() && self.config.primary_of(&address) != address {
             address.flags |= address_flags::SECONDARY;
         }
-        // By interface, its IPv4 addresses first, each family in the order
-        // added.
-        let key = |a: &Address| (a.ifindex, a.addr.is_ipv6());
+        let key = |a: &Address| {
+            let secondary = a.flags & address_flags::SECONDARY != 0;
+            (a.ifindex, a.addr.is_ipv6(), secondary)
+        };
         let at = self
             .config
             .addresses
             .partition_point(|a| key(a) <= key(&address));
         self.config.addresses.insert(at, address);
         self.changes.push(Change::NewAddress(address));
+        address
     }
 
-    /// Removes address `addr` of interface `index` and its routes.
-    pub fn remove_address(&mut self, index: u32, addr: IpAddr) -> Result<Address, Errno> {
-        let at = self
+    /// Removes `address` and the routes only it brings. The secondary
+    /// addresses of an IPv4 subnet go with its primary one, and with the
+    /// last IPv4 address of an interface go all its IPv4 routes.
+    pub fn remove_address(&mut self, address: &Address) -> Result<(), Errno> {
+        let address = *self
             .config
             .addresses
             .iter()
-            .position(|a| a.ifindex == index && a.addr == addr)
+            .find(|a| a.same(address))
             .ok_or(Errno::EADDRNOTAVAIL)?;
-        let address = self.config.addresses.remove(at);
-        let link = self.config.link(index).cloned();
-        if let Some(link) = link {
-            for route in address_routes(&link, &address, true) {
-                let mut selector = Selector::new(route.table, route.dst);
-                selector.kind = Some(route.kind);
-                selector.oif = Some(route.oif);
-                selector.protocol = Some(protocol::KERNEL);
-                selector.prefsrc = route.prefsrc;
-                if let Ok(route) = self.config.routes.delete(&selector) {
-                    self.changes.push(Change::DelRoute(route));
-                }
+        if address.addr.is_ipv4() && address.flags & address_flags::SECONDARY == 0 {
+            let secondaries: Vec<Address> = self
+                .config
+                .addresses_of(address.ifindex)
+                .filter(|a| a.flags & address_flags::SECONDARY != 0)
+                .filter(|a| a.prefix() == address.prefix())
+                .copied()
+                .collect();
+            for secondary in &secondaries {
+                self.withdraw(secondary);
             }
         }
-        self.changes.push(Change::DelAddress(address));
-        Ok(address)
+        self.withdraw(&address);
+        Ok(())
+    }
+
+    fn withdraw(&mut self, address: &Address) {
+        let index = address.ifindex;
+        let Some(link) = self.config.link(index).cloned() else {
+            return;
+        };
+        let mut routes = address_routes(&self.config, &link, address);
+        self.config.addresses.retain(|a| !a.same(address));
+        self.changes.push(Change::DelAddress(*address));
+        for other in self.config.addresses_of(index) {
+            let kept = address_routes(&self.config, &link, other);
+            routes.retain(|route| !kept.contains(route));
+        }
+        self.drop_routes(|route| routes.contains(route));
+        if address.addr.is_ipv6() {
+            return;
+        }
+        if !self.config.addresses.iter().any(|a| a.addr == address.addr) {
+            self.drop_routes(|route| route.prefsrc == Some(address.addr));
+        }
+        if !self.config.addresses_of(index).any(|a| a.addr.is_ipv4()) {
+            self.drop_routes(|route| route.oif == index && route.dst.addr().is_ipv4());
+        }
+    }
+
+    /// Gives `address` new lifetimes and flags.
+    pub fn update_address(&mut self, address: Address) -> Result<(), Errno> {
+        let held = self
+            .config
+            .addresses
+            .iter_mut()
+            .find(|a| a.same(&address))
+            .ok_or(Errno::EADDRNOTAVAIL)?;
+        const KEPT: u32 = address_flags::SECONDARY | address_flags::NOPREFIXROUTE;
+        held.flags = address.flags & !KEPT | held.flags & KEPT;
+        held.valid_until = address.valid_until;
+        held.preferred_until = address.preferred_until;
+        let changed = *held;
+        self.changes.push(Change::NewAddress(changed));
+        Ok(())
     }
 
     /// Adds `route` as `RTM_NEWROUTE` with `flags` would.
@@ -699,14 +780,13 @@ impl Draft {
                     broadcast: None,
                     label: link.interface.name,
                     scope: scope_of(formed),
-                    flags: 0,
+                    // The prefix route is the advertisement's, or none.
+                    flags: address_flags::NOPREFIXROUTE,
                     valid_until: valid,
                     preferred_until: preferred,
                 };
-                self.insert_address(address);
-                for route in address_routes(&link, &address, true) {
-                    self.add_kernel_route(route);
-                }
+                let address = self.insert_address(address);
+                self.add_address_routes(&link, &address);
             }
         }
     }
@@ -752,7 +832,7 @@ impl Draft {
             .copied()
             .collect();
         for address in ended {
-            let _ = self.remove_address(address.ifindex, address.addr);
+            let _ = self.remove_address(&address);
         }
         for address in &mut self.config.addresses {
             if address.flags & address_flags::DEPRECATED == 0
@@ -802,22 +882,24 @@ fn two_hour_rule(
     }
 }
 
-/// The routes an address brings, as Linux's `fib_add_ifaddr` and
-/// `addrconf` add them. With `up` false only the local route, which an
-/// IPv4 address has even on an interface that is down.
-fn address_routes(link: &Link, address: &Address, up: bool) -> Vec<Route> {
-    let index = link.index();
+/// The routes `address` brings, as Linux's `fib_add_ifaddr` and `addrconf`
+/// add them. An address of an interface that is down brings its local
+/// route alone, and only if it is an IPv4 one.
+fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route> {
     let loopback = link.interface.kind == Kind::Loopback;
+    let up = link.is_up();
     let host = |addr: IpAddr| {
         let len = if addr.is_ipv4() { 32 } else { 128 };
         Prefix::new(addr, len).expect("a host prefix")
     };
+    let prefix = address.prefix();
+    let prefix_route = address.flags & address_flags::NOPREFIXROUTE == 0;
     let base = Route {
         table: table::LOCAL,
         dst: host(address.addr),
         kind: RouteKind::Local,
         gateway: None,
-        oif: index,
+        oif: link.index(),
         prefsrc: None,
         metric: 0,
         protocol: protocol::KERNEL,
@@ -825,20 +907,29 @@ fn address_routes(link: &Link, address: &Address, up: bool) -> Vec<Route> {
     };
     match address.addr {
         IpAddr::V4(_) => {
-            let src = Some(address.addr);
-            let mut routes = vec![Route {
-                prefsrc: src,
+            let base = Route {
+                prefsrc: Some(config.primary_of(address).addr),
                 ..base
-            }];
+            };
+            let mut routes = vec![base];
             if !up {
                 return routes;
             }
-            if address.prefix_len < 32 && address.flags & address_flags::SECONDARY == 0 {
-                let prefix = address.prefix();
+            let broadcast = |addr: Ipv4Addr| Route {
+                dst: host(IpAddr::V4(addr)),
+                kind: RouteKind::Broadcast,
+                scope: scope::LINK,
+                ..base
+            };
+            let own = address.broadcast.filter(|b| *b != Ipv4Addr::BROADCAST);
+            routes.extend(own.map(broadcast));
+            // 0.0.0.0/8 is no subnet, and a host address is its own.
+            let zero = matches!(prefix.addr(), IpAddr::V4(v4) if v4.octets()[0] == 0);
+            let subnet = !zero && address.flags & address_flags::SECONDARY == 0;
+            if subnet && prefix_route && address.prefix_len < 32 {
                 routes.push(if loopback {
                     Route {
                         dst: prefix,
-                        prefsrc: src,
                         ..base
                     }
                 } else {
@@ -846,40 +937,30 @@ fn address_routes(link: &Link, address: &Address, up: bool) -> Vec<Route> {
                         table: table::MAIN,
                         dst: prefix,
                         kind: RouteKind::Unicast,
-                        prefsrc: src,
                         scope: scope::LINK,
                         ..base
                     }
                 });
             }
-            if let Some(broadcast) = address.broadcast.filter(|b| *b != Ipv4Addr::BROADCAST) {
-                routes.push(Route {
-                    dst: host(IpAddr::V4(broadcast)),
-                    kind: RouteKind::Broadcast,
-                    prefsrc: src,
-                    scope: scope::LINK,
-                    ..base
-                });
+            if subnet {
+                let directed = broadcast_of(prefix).filter(|b| own != Some(*b));
+                routes.extend(directed.map(broadcast));
             }
             routes
         }
+        IpAddr::V6(_) if !up => Vec::new(),
         IpAddr::V6(_) => {
-            if !up {
-                return Vec::new();
-            }
-            let mut routes = vec![Route {
+            let base = Route {
                 scope: scope::UNIVERSE,
                 ..base
-            }];
-            // An advertised address has the prefix route the advertisement
-            // put on the link.
-            if address.valid_until.is_none() {
+            };
+            let mut routes = vec![base];
+            if prefix_route {
                 routes.push(Route {
                     table: table::MAIN,
-                    dst: address.prefix(),
+                    dst: prefix,
                     kind: RouteKind::Unicast,
                     metric: V6_PREFIX_METRIC,
-                    scope: scope::UNIVERSE,
                     ..base
                 });
             }
