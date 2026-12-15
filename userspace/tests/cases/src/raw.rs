@@ -26,6 +26,7 @@ macro_rules! numbers {
 
 numbers! {
     adjtimex 159 171
+    arch_prctl 158 -1
     bind 49 200
     brk 12 214
     cachestat 451 451
@@ -45,6 +46,7 @@ numbers! {
     execve 59 221
     execveat 322 281
     exit 60 93
+    exit_group 231 94
     faccessat2 439 439
     fadvise64 221 223
     fallocate 285 47
@@ -134,6 +136,7 @@ numbers! {
     msgsnd 69 189
     munmap 11 215
     name_to_handle_at 303 264
+    nanosleep 35 101
     open_by_handle_at 304 265
     open_tree 428 428
     openat 257 56
@@ -153,8 +156,10 @@ numbers! {
     preadv2 327 286
     prlimit64 302 261
     process_madvise 440 440
+    process_mrelease 448 448
     process_vm_readv 310 270
     process_vm_writev 311 271
+    ptrace 101 117
     pwrite64 18 68
     pwritev 296 70
     pwritev2 328 287
@@ -165,8 +170,10 @@ numbers! {
     renameat2 316 276
     rt_sigpending 127 136
     rt_sigprocmask 14 135
+    rt_sigqueueinfo 129 138
     rt_sigsuspend 130 133
     rt_sigtimedwait 128 137
+    rt_tgsigqueueinfo 297 240
     sched_get_priority_max 146 125
     sched_get_priority_min 147 126
     sched_getattr 315 275
@@ -186,6 +193,7 @@ numbers! {
     set_mempolicy 238 237
     set_mempolicy_home_node 450 450
     set_robust_list 273 99
+    set_tid_address 218 96
     setdomainname 171 162
     setfsgid 123 152
     setfsuid 122 151
@@ -224,12 +232,14 @@ numbers! {
     timerfd_gettime 287 87
     timerfd_settime 286 86
     times 100 153
+    tkill 200 130
     truncate 76 45
     umount2 166 39
     uname 63 160
     unlinkat 263 35
     unshare 272 97
     utimensat 280 88
+    vfork 58 -1
     vhangup 153 58
     vmsplice 278 75
     wait4 61 260
