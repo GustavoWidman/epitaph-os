@@ -7,6 +7,11 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod aio;
+pub mod buffers;
+pub mod cancel;
+pub mod entry;
+pub mod restrict;
+pub mod setup;
 
 use abi::Errno;
 
