@@ -465,17 +465,12 @@ pub fn hardware_count(pid: Pid, what: Watch) -> usize {
     usize::from(bytes[0])
 }
 
-/// Whether a watchpoint would hang the machine: QEMU's emulation of x86_64
-/// never comes back from the first access to a watched word.
+/// Whether a watchpoint would hang the machine: a CPU that QEMU emulates
+/// never comes back from the first access to a watched word. `xtask` says so
+/// on the kernel's command line.
 pub fn watchpoints_hang() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // The leaf where a hypervisor names itself.
-        let name = std::arch::x86_64::__cpuid(0x4000_0000);
-        [name.ebx, name.ecx, name.edx].map(u32::to_le_bytes) == [*b"TCGT", *b"CGTC", *b"GTCG"]
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    false
+    let line = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    line.split_whitespace().any(|option| option == "emulated")
 }
 
 /// The letter that `/proc/<pid>/stat` shows for the state of `pid`.
