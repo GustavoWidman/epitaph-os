@@ -349,6 +349,9 @@ impl Vfs {
                 }
                 Ok(existing) => return Ok((existing, false)),
                 Err(Errno::ENOENT) => {
+                    if parent.dir.read_only() {
+                        return Err(Errno::EROFS);
+                    }
                     let perm = mode & 0o7777 & !caller.fs.umask();
                     match self.create(caller, &parent.dir, name, NodeKind::Regular, perm) {
                         Ok(created) => return Ok((created, true)),
@@ -425,7 +428,7 @@ impl Vfs {
 
     /// The parent and new name for a call that creates an entry: `EEXIST`
     /// when the name is taken (even by a dangling symlink), `ENOENT` for a
-    /// trailing slash unless `directory`.
+    /// trailing slash unless `directory`, `EROFS` where nothing is made.
     fn new_entry(
         &self,
         caller: &Caller,
@@ -444,6 +447,9 @@ impl Vfs {
         }
         if parent.trailing_slash && !directory {
             return Err(Errno::ENOENT);
+        }
+        if parent.dir.read_only() {
+            return Err(Errno::EROFS);
         }
         Ok((parent.dir, name))
     }
