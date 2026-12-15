@@ -41,6 +41,12 @@ Host server
 CONFIG
 /nix/profile/bin/sshd -f $dir/sshd_config -E $dir/log > /dev/null 2>&1 ||
     fail "sshd did not start"
+# It leaves for the background before it listens, and has a pid file after.
+tries=0
+until [ -s $dir/pid ]; do
+    [ $((tries += 1)) -le 200 ] || fail "sshd does not listen"
+    sleep 0.05
+done
 
 out=$(ssh -F $dir/config server 'id -u; id -g; id -G; echo $HOME; tty; exit 7')
 status=$?
