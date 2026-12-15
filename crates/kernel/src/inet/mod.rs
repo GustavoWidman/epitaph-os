@@ -21,6 +21,7 @@
 //! by the same queue. The points on the way where Linux asks netfilter are
 //! named after its hooks.
 
+pub mod diag;
 pub mod filter;
 pub mod forward;
 pub mod icmp;

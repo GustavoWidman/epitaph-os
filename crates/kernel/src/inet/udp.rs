@@ -22,7 +22,8 @@ use net::{
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
-    destination, filter::Filter, ports::Entry, stats::Stat, Arrival, Asked, Common, Family, Queue,
+    destination, diag::Shown, filter::Filter, ports::Entry, stats::Stat, Arrival, Asked, Common,
+    Family, Queue,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -519,6 +520,24 @@ impl UdpSocket {
         let state = self.state.lock();
         if let Some(local) = state.local {
             self.net.inet.udp.remove(local.port(), self);
+        }
+    }
+
+    /// What `ss` shows of the socket.
+    pub fn shown(&self) -> Shown {
+        let line = self.proc_entry();
+        let state = self.state.lock();
+        Shown {
+            line,
+            options: state.options,
+            shutdown: u8::from(state.read_shut) | u8::from(state.write_shut) << 1,
+            buffers: (
+                state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER),
+                state.options.send_buffer.unwrap_or(DEFAULT_BUFFER),
+            ),
+            drops: state.drops as u32,
+            timer: None,
+            info: None,
         }
     }
 

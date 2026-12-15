@@ -13,8 +13,11 @@
 //!
 //! Lock order: the configuration's writer, the hooks' writer, a socket.
 
-use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use abi::{
     socket::{AF_PACKET, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOCK_RAW},
@@ -39,6 +42,7 @@ use crate::{
     inet::filter::{Filter, Seen},
     namespace::{Net, NetNs},
     poll::Head,
+    process::cred,
     sync::{IrqSpinLock, Mutex, Published},
     uaccess,
 };
@@ -333,6 +337,8 @@ struct State {
 
 pub struct PacketSocket {
     net: NetNs,
+    /// The effective user that made it.
+    uid: u32,
     /// `SOCK_RAW`: frames come and go with their link header.
     raw: bool,
     state: IrqSpinLock<State>,
@@ -340,6 +346,65 @@ pub struct PacketSocket {
     members: Mutex<Vec<(Member, u32)>>,
     head: Arc<Head>,
     inode: OwnedInode,
+}
+
+/// What tells of a packet socket to who lists them.
+pub struct Shown {
+    pub kind: u32,
+    pub protocol: u16,
+    /// The interface it is bound to, zero for all.
+    pub index: u32,
+    pub running: bool,
+    pub uid: u32,
+    pub ino: u64,
+    pub queued: usize,
+    /// `SO_RCVBUF` and `SO_SNDBUF`.
+    pub buffers: (usize, usize),
+    pub drops: u32,
+}
+
+/// The packet sockets of `net`.
+pub fn sockets(net: &Net) -> Vec<Shown> {
+    let Some(hooks) = net.packets.published.get() else {
+        return Vec::new();
+    };
+    let shown = |hook: &Hook| {
+        let state = hook.socket.state.lock();
+        Shown {
+            kind: hook.socket.kind(),
+            protocol: hook.protocol,
+            index: hook.ifindex,
+            running: hook.running,
+            uid: hook.socket.uid,
+            ino: hook.socket.inode.ino,
+            queued: state.bytes,
+            buffers: (state.settings.receive_buffer, state.settings.send_buffer),
+            drops: state.dropped,
+        }
+    };
+    hooks.iter().map(shown).collect()
+}
+
+/// `/proc/net/packet`
+pub fn proc(net: &Net) -> String {
+    let names = crate::process::user_ns();
+    let mut out = String::from("sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n");
+    for shown in sockets(net) {
+        let _ = writeln!(
+            out,
+            "{:016} {:<6} {:<4} {:04x}   {:<5} {} {:<6} {:<6} {:<6}",
+            0,
+            3,
+            shown.kind,
+            shown.protocol,
+            shown.index,
+            u32::from(shown.running),
+            shown.queued,
+            names.shown_uid(shown.uid),
+            shown.ino,
+        );
+    }
+    out
 }
 
 impl PacketSocket {
@@ -355,6 +420,7 @@ impl PacketSocket {
         };
         let socket = Arc::new(PacketSocket {
             net,
+            uid: cred().euid,
             raw,
             state: IrqSpinLock::new(State::default()),
             members: Mutex::new(Vec::new()),

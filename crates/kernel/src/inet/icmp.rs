@@ -32,6 +32,7 @@ use net::{
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
+    diag::Shown,
     filter::Filter,
     settings,
     stats::Stat,
@@ -858,6 +859,24 @@ impl RawSocket {
     pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
         let remote = self.state.lock().remote.ok_or(Errno::ENOTCONN)?;
         Ok(SocketAddr::new(remote, 0))
+    }
+
+    /// What `ss` shows of the socket.
+    pub fn shown(&self) -> Shown {
+        let line = self.proc_entry();
+        let options = self.options();
+        Shown {
+            line,
+            options,
+            shutdown: 0,
+            buffers: (
+                options.receive_buffer.unwrap_or(DEFAULT_BUFFER),
+                options.send_buffer.unwrap_or(DEFAULT_BUFFER),
+            ),
+            drops: 0,
+            timer: None,
+            info: None,
+        }
     }
 
     /// A line of `/proc/net/raw` or `/proc/net/icmp`, where the protocol of a

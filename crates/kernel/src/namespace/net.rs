@@ -23,6 +23,7 @@ use crate::{
     netdev::{self, config, neighbor, netlink, packet},
     process::{cred, current},
     sync::IrqSpinLock,
+    unix,
 };
 
 /// The number Linux keeps for the initial one.
@@ -42,6 +43,7 @@ pub struct Stack {
     pub packets: packet::Hooks,
     pub netlink: netlink::Sockets,
     pub inet: inet::Tables,
+    pub unix: unix::Sockets,
 }
 
 impl Stack {
@@ -55,6 +57,7 @@ impl Stack {
             packets: packet::Hooks::default(),
             netlink: netlink::Sockets::default(),
             inet: inet::Tables::default(),
+            unix: unix::Sockets::default(),
         }
     }
 }

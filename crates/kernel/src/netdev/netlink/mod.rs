@@ -1,5 +1,6 @@
-//! Netlink sockets of `NETLINK_ROUTE`, through which programs read and
-//! change links, addresses, routes, rules and neighbors and hear of changes.
+//! Netlink sockets: of `NETLINK_ROUTE`, through which programs read and
+//! change links, addresses, routes, rules and neighbors and hear of changes,
+//! of `NETLINK_SOCK_DIAG`, which lists sockets, and of `NETLINK_GENERIC`.
 //!
 //! A send runs the requests in it before it returns, under the locks of
 //! the configuration they read or change, and queues the answers on the
@@ -16,6 +17,8 @@
 
 mod address;
 mod bridge;
+mod diag;
+mod generic;
 mod info;
 mod link;
 mod neighbor;
@@ -23,7 +26,8 @@ mod request;
 mod route;
 mod rule;
 
-use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
+use core::fmt::Write;
 
 use abi::{
     socket::{
@@ -71,7 +75,48 @@ impl Rights<'_> {
     }
 }
 
-const NETLINK_ROUTE: u32 = 0;
+/// Who a socket talks to: the part of the kernel that its protocol names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Protocol {
+    /// `NETLINK_ROUTE`
+    Route = 0,
+    /// `NETLINK_SOCK_DIAG`
+    Diag = 4,
+    /// `NETLINK_GENERIC`
+    Generic = 16,
+}
+
+impl Protocol {
+    fn from_raw(protocol: u32) -> Option<Protocol> {
+        [Protocol::Route, Protocol::Diag, Protocol::Generic]
+            .into_iter()
+            .find(|&known| known as u32 == protocol)
+    }
+
+    /// Whether there is a `group` to join.
+    fn has_group(self, group: u32) -> Result<(), Errno> {
+        /// The sockets closed, of TCP and UDP over both versions of IP.
+        const CLOSED: u32 = 4;
+        let last = match self {
+            Protocol::Route => group::MAX,
+            Protocol::Diag => CLOSED,
+            Protocol::Generic if group <= u64::BITS => {
+                return match group {
+                    0 => Err(Errno::EINVAL),
+                    generic::NOTIFY => Ok(()),
+                    _ => Err(Errno::ENOENT),
+                }
+            }
+            Protocol::Generic => 0,
+        };
+        if group == 0 || group > last {
+            return Err(Errno::EINVAL);
+        }
+        Ok(())
+    }
+}
+
 /// `sizeof(struct sockaddr_nl)`.
 const SOCKADDR_NL: usize = 12;
 /// What `SO_SNDBUF` holds besides a message.
@@ -198,7 +243,7 @@ impl State {
 pub struct NetlinkSocket {
     net: NetNs,
     kind: u32,
-    /// Whether who opened the socket had `CAP_NET_ADMIN` over its network.
+    protocol: Protocol,
     /// What who opened it may do.
     opener: Arc<Cred>,
     state: IrqSpinLock<State>,
@@ -207,7 +252,7 @@ pub struct NetlinkSocket {
 }
 
 /// Every open socket of a network namespace. Its lock also keeps two sockets
-/// from binding one port.
+/// of a protocol from binding one port.
 pub type Sockets = IrqSpinLock<Vec<Arc<NetlinkSocket>>>;
 
 /// Announces `changes`, which made the `config` of `net`, to the sockets in
@@ -217,6 +262,7 @@ pub(super) fn announce(net: &Net, config: &Config, changes: &[Change], origin: O
     let echo = origin.filter(|origin| origin.echo);
     let groups = sockets
         .iter()
+        .filter(|socket| socket.protocol == Protocol::Route)
         .fold(0, |groups, socket| groups | socket.state.lock().groups);
     if groups == 0 && echo.is_none() {
         return;
@@ -234,13 +280,15 @@ fn tell(net: &Net, data: Vec<u8>, group: u32) {
     broadcast(&net.netlink.lock(), data, group, None);
 }
 
-/// Sends `data` to those of `sockets` in `group` and to the one with `port`.
+/// Sends `data`, of `NETLINK_ROUTE`, to those of `sockets` in `group` and to
+/// the one with `port`.
 fn broadcast(sockets: &[Arc<NetlinkSocket>], data: Vec<u8>, group: u32, port: Option<u32>) {
     let message = Queued {
         data: Bytes::from_vec(data),
         group,
     };
-    for socket in sockets {
+    let routes = |socket: &&Arc<NetlinkSocket>| socket.protocol == Protocol::Route;
+    for socket in sockets.iter().filter(routes) {
         let (own, groups) = {
             let state = socket.state.lock();
             (state.port, state.groups)
@@ -279,12 +327,11 @@ impl NetlinkSocket {
         if kind != SOCK_RAW && kind != SOCK_DGRAM {
             return Err(Errno::ESOCKTNOSUPPORT);
         }
-        if protocol != NETLINK_ROUTE {
-            return Err(Errno::EPROTONOSUPPORT);
-        }
+        let protocol = Protocol::from_raw(protocol).ok_or(Errno::EPROTONOSUPPORT)?;
         let net = Net::current();
         let socket = Arc::new(NetlinkSocket {
             kind,
+            protocol,
             opener: process::cred(),
             net,
             state: IrqSpinLock::new(State::default()),
@@ -326,7 +373,10 @@ impl NetlinkSocket {
                 _ => Err(Errno::EINVAL),
             };
         }
-        let taken = |port: u32| sockets.iter().any(|s| s.state.lock().port == port);
+        let taken = |port: u32| {
+            let mut sockets = sockets.iter();
+            sockets.any(|s| s.protocol == self.protocol && s.state.lock().port == port)
+        };
         let port = match port {
             0 => {
                 let pid = current().process().identity().own() as u32;
@@ -386,7 +436,12 @@ impl NetlinkSocket {
             rights,
             strict: self.state.lock().strict,
         };
-        match request::request(&self.net, &asker, message)? {
+        let answer = match self.protocol {
+            Protocol::Route => request::request(&self.net, &asker, message),
+            Protocol::Diag => diag::request(&self.net, &asker, message),
+            Protocol::Generic => generic::request(&asker, message),
+        };
+        match answer? {
             Answer::Done => Ok(true),
             Answer::Reply(data) => {
                 self.answer(data);
@@ -429,7 +484,7 @@ impl LinkSocket for NetlinkSocket {
     }
 
     fn protocol(&self) -> u32 {
-        NETLINK_ROUTE
+        self.protocol as u32
     }
 
     fn settings(&self) -> Settings {
@@ -618,9 +673,7 @@ impl LinkSocket for NetlinkSocket {
         match name {
             NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
                 let group = value as u32;
-                if group == 0 || group > group::MAX {
-                    return Err(Errno::EINVAL);
-                }
+                self.protocol.has_group(group)?;
                 if name == NETLINK_ADD_MEMBERSHIP {
                     state.groups |= group_bit(group);
                 } else {
@@ -642,6 +695,31 @@ impl LinkSocket for NetlinkSocket {
         }
         Ok(())
     }
+}
+
+/// `/proc/net/netlink`
+pub fn proc(net: &Net) -> String {
+    let mut out = String::from(
+        "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n",
+    );
+    for socket in net.netlink.lock().iter() {
+        let state = socket.state.lock();
+        let _ = writeln!(
+            out,
+            "{:016} {:<3} {:<10} {:08x} {:<8} {:<8} {:<5} {:<8} {:<8} {:<8}",
+            0,
+            socket.protocol as u32,
+            state.port,
+            state.groups as u32,
+            state.bytes,
+            0,
+            u32::from(state.dump.is_some()),
+            2,
+            0,
+            socket.inode.ino,
+        );
+    }
+    out
 }
 
 impl FileOps for NetlinkSocket {

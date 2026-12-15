@@ -31,8 +31,8 @@ use net::{
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
-    errno, filter::Filter, flow_hash, initial_sequence, now, ports::Entry, stats::Stat, Common,
-    Family, Path, Queue, Sender, SEGMENT_LIMIT,
+    diag::Shown, errno, filter::Filter, flow_hash, initial_sequence, now, ports::Entry,
+    stats::Stat, Common, Family, Path, Queue, Sender, SEGMENT_LIMIT,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -1342,6 +1342,47 @@ impl TcpSocket {
 
     /// A line of `/proc/net/tcp`: the addresses, state, queues, timer and
     /// inode.
+    /// What `ss` shows of the socket.
+    pub fn shown(&self) -> Shown {
+        const TIME_WAIT: u8 = 6;
+        let mut line = self.proc_entry();
+        let info = self.info();
+        let state = self.state.lock();
+        let common = state.options.common;
+        let mut timer = None;
+        if let Phase::Listening(listen) = &state.phase {
+            line.send_queue = listen.backlog as u32;
+        }
+        if let Phase::Connected(connection) = &state.phase {
+            timer = connection
+                .timer(now())
+                .map(|(timer, tries, left)| (timer, tries, left.as_millis() as u32));
+        }
+        if line.state == TIME_WAIT {
+            line.uid = 0;
+            line.inode = 0;
+        }
+        Shown {
+            shutdown: match line.state {
+                // FIN_WAIT1 and 2, CLOSE_WAIT, and those with both ends
+                // closed.
+                4 | 5 => 2,
+                8 => 1,
+                6 | 7 | 9 | 11 => 3,
+                _ => 0,
+            },
+            buffers: (
+                common.receive_buffer.unwrap_or(tcp::DEFAULT_RECEIVE_BUFFER),
+                common.send_buffer.unwrap_or(tcp::DEFAULT_SEND_BUFFER),
+            ),
+            drops: 0,
+            timer,
+            info: Some(info),
+            options: common,
+            line,
+        }
+    }
+
     pub fn proc_entry(&self) -> super::proc::SocketLine {
         let state = self.state.lock();
         let (local, remote, linux_state, send_queue, receive_queue) = match &state.phase {
