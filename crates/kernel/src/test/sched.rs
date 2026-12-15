@@ -1,5 +1,6 @@
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
+    hint::black_box,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -184,6 +185,9 @@ fn task_report() -> TestResult {
     #[inline(never)]
     fn wait_at_the_gate() {
         GATE.wait_until(|| OPEN.load(Ordering::Acquire).then_some(()));
+        // Something to come back for: a call in tail position leaves no
+        // return address.
+        black_box(());
     }
 
     let join = Join::new();
