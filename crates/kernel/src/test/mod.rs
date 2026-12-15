@@ -6,6 +6,7 @@
 //! powers off too. The console test waits for input and comes last.
 
 mod console;
+mod disks;
 mod exec;
 mod file_map;
 mod mm;
@@ -34,6 +35,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("sched", sched::TESTS),
     ("smp", smp::TESTS),
     ("storage", storage::TESTS),
+    ("disks", disks::TESTS),
     ("console", console::TESTS),
 ];
 

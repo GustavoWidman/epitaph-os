@@ -26,6 +26,7 @@ use crate::{
 pub(super) const TESTS: &[Test] = &[
     ("virtqueue_round_trip", virtqueue_round_trip),
     ("batch_merges", batch_merges),
+    ("batch_by_the_page", batch_by_the_page),
     ("ext4_htree_lookups", ext4_htree_lookups),
     ("ext4_extents_and_holes", ext4_extents_and_holes),
     ("ext4_mapped_pages", ext4_mapped_pages),
@@ -224,12 +225,20 @@ impl Driver for RamDisk {
 }
 
 fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<RamDisk>) {
+    ram_device_with(image, |disk| disk.limits.max_segments = max_segments)
+}
+
+/// A device that is the whole of a disk in memory, after `change`.
+fn ram_device_with(
+    image: Vec<u8>,
+    change: impl FnOnce(&mut Disk),
+) -> (Arc<BlockDevice>, Arc<RamDisk>) {
     let sectors = image.len() as u64 / SECTOR_SIZE;
     let ram = Arc::new(RamDisk {
         bytes: IrqSpinLock::new(image),
         served: IrqSpinLock::new(Vec::new()),
     });
-    let disk = Arc::new(Disk {
+    let mut disk = Disk {
         name: String::from("ram"),
         sectors,
         sector_size: 512,
@@ -242,7 +251,7 @@ fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<Ram
             write_zeroes: false,
         },
         limits: Limits {
-            max_segments,
+            max_segments: 128,
             max_segment_bytes: u32::MAX,
             max_sectors: 64,
             whole_pages: false,
@@ -251,9 +260,10 @@ fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<Ram
         },
         driver: ram.clone(),
         stats: Default::default(),
-    });
+    };
+    change(&mut disk);
     let device = Arc::new(BlockDevice {
-        disk,
+        disk: Arc::new(disk),
         name: String::from("ram"),
         dev: Dev::new(254, 240),
         start: 0,
@@ -317,6 +327,59 @@ fn batch_merges() -> TestResult {
                 && byte(4096) == 3
                 && byte(20480) == 10,
             "a merged read put a sector in the wrong place",
+        )
+    })();
+    frame::free_frames(buffer, 4);
+    result
+}
+
+/// On a disk with 4 KiB logical blocks that takes memory by the page, a
+/// request off the block is refused, and memory off the page joins no
+/// request it does not continue.
+fn batch_by_the_page() -> TestResult {
+    let (device, ram) = ram_device_with(vec![0; 64 * 1024], |disk| {
+        disk.sector_size = 4096;
+        disk.limits.whole_pages = true;
+    });
+    let buffer = frame::alloc_zeroed_frames(4).ok_or("no frames for the reads")?;
+    let at = |offset: u64| Segment {
+        phys: buffer.as_u64() + offset,
+        len: 4096,
+    };
+    let result = (|| {
+        let mut batch = Batch::new(&device);
+        check(
+            batch.read(4, at(0)) == Err(Errno::EIO),
+            "a read off the logical block was taken",
+        )?;
+        let half = Segment { len: 2048, ..at(0) };
+        check(
+            batch.read(0, half) == Err(Errno::EIO),
+            "a read of half a logical block was taken",
+        )?;
+        // Two pages apart, then one that starts inside a page and the one
+        // that continues it, then a page again.
+        for (block, offset) in [
+            (0, 0),
+            (1, 8192),
+            (2, 20480 + 512),
+            (3, 24576 + 512),
+            (4, 0),
+        ] {
+            batch
+                .read(block * 8, at(offset))
+                .map_err(|_| "a read was refused")?;
+        }
+        batch.submit().wait().map_err(|_| "the reads failed")?;
+        let served = core::mem::take(&mut *ram.served.lock());
+        check(
+            served
+                == [
+                    (Op::Read, 0, 16, 2),
+                    (Op::Read, 16, 16, 1),
+                    (Op::Read, 32, 8, 1),
+                ],
+            "the reads did not merge by the page",
         )
     })();
     frame::free_frames(buffer, 4);
