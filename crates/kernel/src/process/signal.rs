@@ -508,7 +508,12 @@ fn generate(
         return Ok(Fate::Ignored);
     }
     let mut continued = false;
-    {
+    if signal == Signal::SIGCONT {
+        // Before it counts, so that a thread that takes a stop signal after
+        // all sees an old count.
+        discard(process, STOP_SIGNALS);
+    }
+    let traced = {
         let mut state = process.state.lock();
         if matches!(state.life, Life::Exiting(_) | Life::Zombie(_)) {
             if let (Signal::SIGKILL, Some(dump)) = (signal, &mut state.dump) {
@@ -529,18 +534,18 @@ fn generate(
             return Ok(Fate::Ignored);
         }
         if signal == Signal::SIGCONT {
-            state.continues += 1;
+            process.continues.fetch_add(1, Ordering::Release);
             if let Life::Stopped(_) = state.life {
                 state.life = Life::Running;
                 state.notice = Some(Notice::Continued);
                 continued = true;
             }
         }
-    }
+        state.tracer.is_some()
+    };
     if STOP_SIGNALS & bit(signal) != 0 {
         discard(process, bit(Signal::SIGCONT));
     } else if signal == Signal::SIGCONT {
-        discard(process, STOP_SIGNALS);
         if continued {
             process.resumed.wake_all();
             notify_parent_of_stop(process, CLD_CONTINUED, Signal::SIGCONT);
@@ -587,7 +592,7 @@ fn generate(
                 process,
                 signal,
                 if target.is_none() { bit(signal) } else { 0 },
-                process.tracer().is_some(),
+                traced,
             ) {
                 return Ok(Fate::Ignored);
             }
@@ -629,21 +634,38 @@ pub(super) fn wake_others(process: &Process, caller: &Arc<Task>) {
 /// its own before its process's.
 pub fn dequeue(blocked: u64) -> Option<Siginfo> {
     let current = current();
-    take(current.thread(), blocked).map(|(info, _)| info)
+    take(current.thread(), blocked).map(|taken| taken.info)
 }
 
-/// [`dequeue`] for the caller's `thread`, which also says whether the signal
-/// was the process's. One of a timer goes back to it first, which adds its
-/// overruns and starts the timer again.
-fn take(thread: &Thread, blocked: u64) -> Option<(Siginfo, bool)> {
+/// A signal that a thread has taken to act on.
+struct Taken {
+    info: Siginfo,
+    /// It was the process's rather than the thread's.
+    for_all: bool,
+    /// How often a `SIGCONT` had come by then. One after that undoes a stop
+    /// signal.
+    continues: u64,
+}
+
+/// [`dequeue`] for the caller's `thread`. A signal of a timer goes back to it
+/// first, which adds its overruns and starts the timer again.
+fn take(thread: &Thread, blocked: u64) -> Option<Taken> {
     let process = thread.process();
+    let from = |pending: &mut Pending| {
+        let message = pending.take(blocked)?;
+        Some((message, process.continues.load(Ordering::Acquire)))
+    };
     loop {
-        let own = thread.with_signals(|signals| signals.pending.take(blocked));
+        let own = thread.with_signals(|signals| from(&mut signals.pending));
         let for_all = own.is_none();
-        let Message { mut info, shot, .. } =
-            own.or_else(|| process.pending.lock().take(blocked))?;
+        let (Message { mut info, shot, .. }, continues) =
+            own.or_else(|| from(&mut process.pending.lock()))?;
         if shot.is_none_or(|shot| process.take_shot(shot, &mut info)) {
-            return Some((info, for_all));
+            return Some(Taken {
+                info,
+                for_all,
+                continues,
+            });
         }
     }
 }
@@ -768,10 +790,7 @@ pub fn has_arrived() -> bool {
 /// Whether `thread`, which is the caller, is on its way out, which is all
 /// that interrupts some waits.
 pub(super) fn is_killed(thread: &Thread) -> bool {
-    thread
-        .exit_requested
-        .load(core::sync::atomic::Ordering::Acquire)
-        || is_ending(thread.process())
+    thread.exit_requested.load(Ordering::Acquire) || is_ending(thread.process())
 }
 
 /// Whether a signal is pending that `thread` does not block.
@@ -884,13 +903,14 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
         if thread.exit_requested.load(Ordering::Acquire) {
             return Outcome::ExitThread(super::ExitStatus::Exited(0));
         }
-        if let Life::Exiting(status) = process.life() {
+        let life = process.life();
+        if let Life::Exiting(status) = life {
             return Outcome::ExitThread(status);
         }
         if trace::trap(current.task(), frame, &mut restart) {
             continue;
         }
-        if process.detains(thread) {
+        if matches!(life, Life::Stopped(_)) && process.detains(thread) {
             wait_while_stopped(thread);
             continue;
         }
@@ -906,10 +926,13 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             wait_while_frozen(thread);
             continue;
         }
-        // A `SIGCONT` from here on undoes a stop signal taken below.
-        let continues = process.state.lock().continues;
         let mask = thread.with_signals(|signals| signals.mask);
-        let Some((info, for_all)) = take(thread, mask) else {
+        let Some(Taken {
+            info,
+            for_all,
+            continues,
+        }) = take(thread, mask)
+        else {
             break;
         };
         let taken = signal_of(&info);
@@ -1120,15 +1143,12 @@ pub fn valid_altstack(stack: SigaltStack) -> Option<SigaltStack> {
 /// nothing, as its tracer had no time to keep the signal from it.
 fn stop(thread: &Thread, caller: &Arc<Task>, signal: Signal, continues: u64) {
     let process = thread.process();
-    if thread
-        .exit_requested
-        .load(core::sync::atomic::Ordering::Acquire)
-    {
+    if thread.exit_requested.load(Ordering::Acquire) {
         return;
     }
     let first = {
         let mut state = process.state.lock();
-        if state.continues != continues {
+        if process.continues.load(Ordering::Acquire) != continues {
             return;
         }
         let first = match state.life {

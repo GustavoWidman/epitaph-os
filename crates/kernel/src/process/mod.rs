@@ -360,9 +360,6 @@ struct State {
     /// How often signals stopped the process, and the last one that did.
     stops: u64,
     last_stop: Signal,
-    /// How often a `SIGCONT` came, which undoes a stop signal that a thread
-    /// has taken and not acted on yet.
-    continues: u64,
     /// The process whose thread traces this one's first thread, which
     /// stands for the process.
     tracer: Option<Weak<Process>>,
@@ -435,6 +432,9 @@ pub struct Process {
     state: IrqSpinLock<State>,
     /// Signals sent to the process rather than to one of its threads.
     pending: IrqSpinLock<Pending>,
+    /// How often a `SIGCONT` came, which undoes a stop signal that a thread
+    /// has taken and not acted on yet. Changes under the lock of `state`.
+    continues: AtomicU64,
     /// `wait4` callers sleep here; children wake it when they stop,
     /// continue or end.
     child_events: WaitQueue,
@@ -546,13 +546,13 @@ impl Process {
                 alone: false,
                 stops: 0,
                 last_stop: Signal::SIGSTOP,
-                continues: 0,
                 tracer: None,
                 lingering: Vec::new(),
                 over: false,
                 dump: None,
             }),
             pending: IrqSpinLock::new(Pending::default()),
+            continues: AtomicU64::new(0),
             child_events: WaitQueue::new(),
             child_head: Head::new(),
             resumed: WaitQueue::new(),
