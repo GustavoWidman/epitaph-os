@@ -15,7 +15,7 @@ use crate::{
         devpts::{DevPts, Number},
         vfs,
     },
-    process::current,
+    process::{self, current},
     uaccess,
 };
 
@@ -115,7 +115,8 @@ impl MasterFile {
     }
 
     /// `TIOCGPTPEER`: opens the terminal through the devpts beside `file`,
-    /// whatever the caller may do with its name.
+    /// whatever its mode lets the caller do. A Landlock domain still has its
+    /// say.
     fn open_peer(&self, file: &OpenFile, flags: OpenFlags) -> Result<u64, Errno> {
         let (root, _) = instance(file.path().ok_or(Errno::EIO)?)?;
         let name = alloc::format!("{}", self.master().number.get());
@@ -124,7 +125,7 @@ impl MasterFile {
         if !own {
             return Err(Errno::ENODEV);
         }
-        let peer = vfs().open_device(node, flags)?;
+        let peer = vfs().open_device(node, &process::cred(), flags)?;
         let close_on_exec = flags.contains(OpenFlags::O_CLOEXEC);
         let fd = current().thread().files().insert(peer, close_on_exec)?;
         Ok(fd as u64)
