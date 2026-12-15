@@ -356,7 +356,8 @@ constants! {
 }
 
 constants! {
-    /// Terminal and generic file `ioctl` request numbers.
+    /// `ioctl` request numbers: of terminals, of files in general and of
+    /// `/dev/random`.
     pub struct Ioctl(u32);
     TCGETS = 0x5401;
     TCSETS = 0x5402;
@@ -409,6 +410,12 @@ constants! {
     FIONCLEX = 0x5450;
     FIOCLEX = 0x5451;
     FIOASYNC = 0x5452;
+    RNDGETENTCNT = 0x8004_5200;
+    RNDADDTOENTCNT = 0x4004_5201;
+    RNDADDENTROPY = 0x4008_5203;
+    RNDZAPENTCNT = 0x5204;
+    RNDCLEARPOOL = 0x5206;
+    RNDRESEEDCRNG = 0x5207;
 }
 
 constants! {
