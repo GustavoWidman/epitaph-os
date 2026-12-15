@@ -234,6 +234,27 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// Writes `len` bytes like [`Inode::write_at`], which `fill` copies in
+    /// a piece at a time: `fill(done, dst)` fills `dst` with the bytes from
+    /// `done` on and returns how many it filled, fewer when it reached
+    /// bytes it cannot read, which ends the write. A file that keeps its
+    /// data in pages has `fill` copy into them, with no buffer in between.
+    /// Returns what [`Inode::write_at`] does; `EFAULT` when `fill` filled
+    /// nothing.
+    fn write_from(
+        &self,
+        at: WriteAt,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Result<(usize, u64)> {
+        let mut buf = alloc::vec![0u8; len];
+        let filled = fill(0, &mut buf)?;
+        if filled == 0 && len > 0 {
+            return Err(Errno::EFAULT);
+        }
+        self.write_at(at, &buf[..filled])
+    }
+
     /// Hands `visit` the page that holds file bytes `index * PAGE_SIZE ..`,
     /// or `None` for a hole, under the file's lock, so that no truncate
     /// drops the page while `visit` holds it. `create` fills a hole with a

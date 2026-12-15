@@ -543,6 +543,60 @@ impl OpenFile {
         inode.read_at(offset as u64, buf)
     }
 
+    /// Writes `len` bytes like [`OpenFile::write`], which `fill` copies in
+    /// as [`Inode::write_from`] has it do: straight into a regular file's
+    /// pages. `None` for any other file, which takes a buffer.
+    pub fn write_from(
+        &self,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Option<Result<usize>> {
+        let Io::Inode(access) = &self.io else {
+            return None;
+        };
+        if !access.writable() {
+            return Some(Err(Errno::EBADF));
+        }
+        Some((|| {
+            let inode = self.data_inode()?;
+            let mut offset = self.offset.lock();
+            let at = if self.flags().contains(OpenFlags::O_APPEND) {
+                WriteAt::End
+            } else {
+                WriteAt::Offset(*offset)
+            };
+            let (written, end) = inode.write_from(at, len, fill)?;
+            *offset = end;
+            drop(offset);
+            self.sync_written(inode)?;
+            Ok(written)
+        })())
+    }
+
+    /// `pwrite64` as [`OpenFile::write_from`] writes; `None` for a file
+    /// that takes a buffer.
+    pub fn pwrite_from(
+        &self,
+        len: usize,
+        offset: i64,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Option<Result<usize>> {
+        if !matches!(self.io, Io::Inode(_)) {
+            return None;
+        }
+        Some((|| {
+            let inode = self.positional(offset, |access| access.writable())?;
+            let at = if self.flags().contains(OpenFlags::O_APPEND) {
+                WriteAt::End
+            } else {
+                WriteAt::Offset(offset as u64)
+            };
+            let written = inode.write_from(at, len, fill)?.0;
+            self.sync_written(inode)?;
+            Ok(written)
+        })())
+    }
+
     /// `pwrite64`: writes at `offset`, or at the end with `O_APPEND` as
     /// Linux does, without moving the file offset.
     pub fn pwrite(&self, buf: &[u8], offset: i64) -> Result<usize> {

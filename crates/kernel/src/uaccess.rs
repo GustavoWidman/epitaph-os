@@ -138,6 +138,16 @@ fn copy_to_user_with(dst: u64, src: &[u8], resolve: &mut dyn FnMut(VirtAddr) -> 
     })
 }
 
+/// Copies up to `dst.len()` bytes from user memory at `src`, and returns
+/// how many it copied before the first it could not read.
+pub fn copy_from_user_partial(src: u64, dst: &mut [u8]) -> usize {
+    copy_from_user_with(
+        src,
+        dst,
+        &mut resolve_current(Access::Read, Resolve::Sleeping),
+    )
+}
+
 pub fn copy_from_user(src: u64, dst: &mut [u8]) -> Result<(), Errno> {
     copy_from_current(src, dst, Resolve::Sleeping)
 }
