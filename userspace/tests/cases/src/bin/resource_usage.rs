@@ -128,11 +128,16 @@ fn threads_count() {
 
 fn switches_count() {
     let before = usage(SELF);
-    for _ in 0..5 {
+    // A sleep that is over before the thread came to wait for it is no wait,
+    // as on a busy host.
+    let waits = || usage(SELF).waits - before.waits;
+    for _ in 0..100 {
         thread::sleep(Duration::from_millis(1));
+        if waits() >= 5 {
+            break;
+        }
     }
-    let waits = usage(SELF).waits;
-    at_least("the waits", waits - before.waits, 5);
+    at_least("the waits", waits(), 5);
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let shown = status
         .lines()
