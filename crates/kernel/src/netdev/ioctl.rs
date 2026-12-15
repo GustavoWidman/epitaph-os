@@ -1,5 +1,5 @@
 //! The interface calls of `linux/sockios.h`, which busybox `ifconfig`,
-//! `route` and `ip link` use, with `struct ifreq`, `struct ifconf` and
+//! `route`, `brctl` and `ip link` use, with `struct ifreq`, `struct ifconf` and
 //! `struct rtentry` as 64-bit programs lay them out on both machines.
 //!
 //! Linux takes the calls about links on a socket of any family; those
@@ -11,11 +11,18 @@ use core::net::{IpAddr, Ipv4Addr};
 
 use abi::{socket::AF_INET, Errno};
 use cred::Capability;
-use net::route::{protocol, scope, table, Insert, Kind as RouteKind, Prefix, Route, Selector};
+use net::{
+    route::{protocol, scope, table, Insert, Kind as RouteKind, Prefix, Route, Selector},
+    wire::ethernet::Mac,
+};
 
 use super::{
+    above::bridge_of,
+    bridge,
     config::{self, Address, Config, Link},
-    flags, Kind, Name, NAME_SIZE,
+    flags,
+    links::{self, Wanted},
+    veth, Kind, Name, NAME_SIZE,
 };
 use crate::{namespace::Net, uaccess};
 
@@ -35,10 +42,36 @@ const SIOCSIFNETMASK: u32 = 0x891c;
 const SIOCGIFMETRIC: u32 = 0x891d;
 const SIOCGIFMTU: u32 = 0x8921;
 const SIOCSIFMTU: u32 = 0x8922;
+const SIOCSIFNAME: u32 = 0x8923;
+const SIOCSIFHWADDR: u32 = 0x8924;
 const SIOCGIFHWADDR: u32 = 0x8927;
 const SIOCGIFINDEX: u32 = 0x8933;
+const SIOCGIFBR: u32 = 0x8940;
+const SIOCSIFBR: u32 = 0x8941;
 const SIOCGIFTXQLEN: u32 = 0x8942;
+const SIOCSIFTXQLEN: u32 = 0x8943;
+const SIOCETHTOOL: u32 = 0x8946;
 const SIOCGIFMAP: u32 = 0x8970;
+const SIOCBRADDBR: u32 = 0x89a0;
+const SIOCBRDELBR: u32 = 0x89a1;
+const SIOCBRADDIF: u32 = 0x89a2;
+const SIOCBRDELIF: u32 = 0x89a3;
+
+/// What `SIOCGIFBR` and `SIOCSIFBR` do: tell their version, list the bridges,
+/// make one and delete one.
+const BRCTL_GET_VERSION: u64 = 0;
+const BRCTL_GET_BRIDGES: u64 = 1;
+const BRCTL_ADD_BRIDGE: u64 = 2;
+const BRCTL_DEL_BRIDGE: u64 = 3;
+const BRCTL_VERSION: u64 = 1;
+/// The most indexes of bridges a call lists.
+const MOST_BRIDGES: usize = 2048;
+
+/// What `SIOCETHTOOL` tells: the driver, in a `struct ethtool_drvinfo`, and
+/// whether there is a link.
+const ETHTOOL_GDRVINFO: u32 = 0x3;
+const ETHTOOL_GLINK: u32 = 0xa;
+const DRVINFO: usize = 196;
 
 /// `sizeof(struct ifreq)`: the name, then a union of 24 bytes.
 const IFREQ: usize = 40;
@@ -78,10 +111,20 @@ pub fn is_interface_call(cmd: u32) -> bool {
             | SIOCGIFMETRIC
             | SIOCGIFMTU
             | SIOCSIFMTU
+            | SIOCSIFNAME
+            | SIOCSIFHWADDR
             | SIOCGIFHWADDR
             | SIOCGIFINDEX
+            | SIOCGIFBR
+            | SIOCSIFBR
             | SIOCGIFTXQLEN
+            | SIOCSIFTXQLEN
+            | SIOCETHTOOL
             | SIOCGIFMAP
+            | SIOCBRADDBR
+            | SIOCBRDELBR
+            | SIOCBRADDIF
+            | SIOCBRDELIF
     )
 }
 
@@ -106,6 +149,8 @@ pub fn ioctl(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> 
     match cmd {
         SIOCGIFCONF => return list(net, arg),
         SIOCADDRT | SIOCDELRT => return route(net, cmd, arg),
+        SIOCGIFBR | SIOCSIFBR => return bridges(net, arg),
+        SIOCBRADDBR | SIOCBRDELBR => return change_bridge(net, cmd == SIOCBRADDBR, arg),
         _ => {}
     }
     let mut request = [0u8; IFREQ];
@@ -150,6 +195,39 @@ pub fn ioctl(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> 
             net.change(|draft| draft.set_mtu(index, mtu))?;
             return Ok(0);
         }
+        SIOCSIFNAME => {
+            net.require(Capability::NetAdmin)?;
+            let name = Name::from_c(value).ok_or(Errno::EINVAL)?;
+            net.change(|draft| draft.rename(index, name.as_bytes()))?;
+            return Ok(0);
+        }
+        SIOCSIFHWADDR => {
+            net.require(Capability::NetAdmin)?;
+            let kind = u16::from_ne_bytes([value[0], value[1]]);
+            if kind != link.interface.kind.hardware_type() {
+                return Err(Errno::EINVAL);
+            }
+            let mac = Mac::from_slice(&value[2..8]);
+            net.change(|draft| draft.set_mac(index, mac))?;
+            return Ok(0);
+        }
+        SIOCSIFTXQLEN => {
+            net.require(Capability::NetAdmin)?;
+            let len = i32::from_ne_bytes(word(&request));
+            let len = u32::try_from(len).map_err(|_| Errno::EINVAL)?;
+            net.change(|draft| draft.set_queue_len(index, len))?;
+            return Ok(0);
+        }
+        SIOCETHTOOL => {
+            let at = u64::from_ne_bytes(value[..8].try_into().expect("8 bytes"));
+            return ethtool(&link, at);
+        }
+        SIOCBRADDIF | SIOCBRDELIF => {
+            net.require(Capability::NetAdmin)?;
+            let port = i32::from_ne_bytes(word(&request));
+            let port = config.link(port as u32).ok_or(Errno::EINVAL)?;
+            return change_port(&link, port, cmd == SIOCBRADDIF);
+        }
         SIOCGIFMETRIC => value[..4].fill(0),
         SIOCGIFTXQLEN => value[..4].copy_from_slice(&link.queue_len.to_ne_bytes()),
         SIOCGIFMAP => value.fill(0),
@@ -182,6 +260,106 @@ pub fn ioctl(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> 
         }
     }
     uaccess::copy_to_user(arg, &request)?;
+    Ok(0)
+}
+
+/// A name a program passes on its own.
+fn name_at(at: u64) -> Result<Name, Errno> {
+    let mut name = [0; NAME_SIZE];
+    uaccess::copy_from_user(at, &mut name)?;
+    name[NAME_SIZE - 1] = 0;
+    Name::from_c(&name).ok_or(Errno::EINVAL)
+}
+
+/// `SIOCGIFBR` and `SIOCSIFBR`, with three words: what to do, and of what.
+fn bridges(net: &Net, arg: u64) -> Result<u64, Errno> {
+    let [what, at, most]: [u64; 3] = uaccess::read(arg)?;
+    match what {
+        BRCTL_GET_VERSION => Ok(BRCTL_VERSION),
+        BRCTL_GET_BRIDGES => {
+            let most = usize::try_from(most).map_err(|_| Errno::EINVAL)?;
+            if most >= MOST_BRIDGES {
+                return Err(Errno::ENOMEM);
+            }
+            let config = net.config();
+            let bridges = config.links.iter();
+            let bridges = bridges.filter(|link| bridge_of(&link.interface).is_some());
+            let mut count = 0;
+            for link in bridges.take(most) {
+                uaccess::write(at + count * 4, &(link.index() as i32))?;
+                count += 1;
+            }
+            Ok(count)
+        }
+        BRCTL_ADD_BRIDGE | BRCTL_DEL_BRIDGE => change_bridge(net, what == BRCTL_ADD_BRIDGE, at),
+        _ => Err(Errno::EOPNOTSUPP),
+    }
+}
+
+/// Makes or deletes the bridge with the name at `at`. One that is up is not
+/// deleted: `EBUSY`.
+fn change_bridge(net: &Net, new: bool, at: u64) -> Result<u64, Errno> {
+    net.require(Capability::NetAdmin)?;
+    let name = name_at(at)?;
+    if new {
+        let wanted = Wanted {
+            name: name.as_bytes(),
+            mac: veth::random_mac(),
+            ..Wanted::default()
+        };
+        links::add(net, &bridge::port(false), &wanted, None)?;
+        return Ok(0);
+    }
+    let config = net.config();
+    let link = config.link_named(name.as_bytes()).ok_or(Errno::ENXIO)?;
+    if bridge_of(&link.interface).is_none() {
+        return Err(Errno::EPERM);
+    }
+    if link.is_up() {
+        return Err(Errno::EBUSY);
+    }
+    links::delete(&link.interface, None)?;
+    Ok(0)
+}
+
+/// Makes `port` one of `bridge`, or takes it from there.
+fn change_port(bridge: &Link, port: &Link, new: bool) -> Result<u64, Errno> {
+    if bridge_of(&bridge.interface).is_none() {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    match (new, port.master) {
+        (true, 0) => links::enslave(&port.interface, &bridge.interface)?,
+        (true, _) => return Err(Errno::EBUSY),
+        (false, master) if master == bridge.index() => {
+            links::release(&port.interface);
+        }
+        (false, _) => return Err(Errno::EINVAL),
+    }
+    Ok(0)
+}
+
+/// `SIOCETHTOOL`: what can be asked of every interface. The rest is of
+/// cards, and `EOPNOTSUPP`.
+fn ethtool(link: &Link, at: u64) -> Result<u64, Errno> {
+    match uaccess::read::<u32>(at)? {
+        ETHTOOL_GDRVINFO => {
+            let driver = match (link.interface.what().name(), link.interface.kind) {
+                (Some(name), _) => name,
+                (None, Kind::Ethernet) => "virtio_net",
+                (None, _) => return Err(Errno::EOPNOTSUPP),
+            };
+            let mut info = [0u8; DRVINFO];
+            info[..4].copy_from_slice(&ETHTOOL_GDRVINFO.to_ne_bytes());
+            info[4..4 + driver.len()].copy_from_slice(driver.as_bytes());
+            info[36..39].copy_from_slice(b"1.0");
+            uaccess::copy_to_user(at, &info)?;
+        }
+        ETHTOOL_GLINK => {
+            let works = link.is_up() && link.interface.carrier();
+            uaccess::write(at + 4, &u32::from(works))?;
+        }
+        _ => return Err(Errno::EOPNOTSUPP),
+    }
     Ok(0)
 }
 

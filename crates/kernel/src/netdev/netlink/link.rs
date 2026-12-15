@@ -33,11 +33,6 @@ use crate::{
     process::{self, current, Pid},
 };
 
-/// `IF_OPER_*`.
-const OPER_UNKNOWN: u8 = 0;
-const OPER_DOWN: u8 = 2;
-const OPER_UP: u8 = 6;
-
 /// The largest super-segment a link takes, and the most segments in one.
 const LARGEST_SEGMENT: u32 = 65536;
 const MOST_SEGMENTS: u32 = 65535;
@@ -181,7 +176,7 @@ pub(super) fn message(writer: &mut Writer, header: Header, link: &Link, change: 
     writer.message(header, &body, |out| {
         out.string(ifla::IFNAME, interface.name.as_bytes());
         out.u32(ifla::TXQLEN, link.queue_len);
-        out.u8(ifla::OPERSTATE, operational_state(link));
+        out.u8(ifla::OPERSTATE, link.operational_state());
         out.u8(ifla::LINKMODE, 0);
         out.u32(ifla::MTU, link.mtu as u32);
         // `lo` takes any MTU, which Linux shows as no bounds.
@@ -217,11 +212,7 @@ pub(super) fn message(writer: &mut Writer, header: Header, link: &Link, change: 
                 out.bytes(ifla::BROADCAST, &everybody.0);
             }
         }
-        let other = match interface.what() {
-            What::Vlan(vlan) => vlan.lower.interface(),
-            What::Macvlan(macvlan) => macvlan.lower.interface(),
-            _ => interface.peer().and_then(|peer| peer.interface()),
-        };
+        let other = interface.counterpart();
         if let Some(other) = other {
             out.u32(ifla::LINK, other.index);
             if other.net != interface.net {
@@ -239,17 +230,6 @@ pub(super) fn message(writer: &mut Writer, header: Header, link: &Link, change: 
             });
         });
     })
-}
-
-/// `IFLA_OPERSTATE`.
-pub(super) fn operational_state(link: &Link) -> u8 {
-    match link.interface.what() {
-        // Those that know nothing of a link say nothing of it.
-        _ if link.interface.kind == Kind::Loopback => OPER_UNKNOWN,
-        What::Dummy if link.is_up() => OPER_UNKNOWN,
-        _ if !link.is_up() || !link.interface.carrier() => OPER_DOWN,
-        _ => OPER_UP,
-    }
 }
 
 /// `struct rtnl_link_stats64`, and the same in 32 bits.
