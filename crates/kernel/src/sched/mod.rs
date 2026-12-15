@@ -48,7 +48,7 @@ use crate::{
     },
     percpu::{self, CpuSet, PerCpu, MAX_CPUS},
     process::Thread,
-    smp,
+    profile, smp,
     time::{self, Instant},
 };
 
@@ -147,6 +147,7 @@ impl CpuSched {
             self.timers.next(),
             self.tick,
             self.runs_out,
+            profile::next_sample(),
         ]
         .map(|deadline| deadline.unwrap_or(Instant::NEVER))
         .into_iter()
@@ -527,9 +528,16 @@ pub(crate) fn on_timer_interrupt(user: bool) {
 pub(crate) fn on_kick() {
     tlb::poll();
     crate::mm::drain_if_asked();
+    rearm();
+}
+
+/// Looks again at what the calling CPU is to do about its current task, and
+/// when.
+pub(crate) fn rearm() {
     let cpu = percpu::this();
     let mut sched = cpu.sched.lock();
     let current = cpu.current.load(Ordering::Relaxed);
+    profile::follow(sched.is_idle(current));
     if !sched.is_idle(current) && !unsafe { (*current).affinity() }.contains(cpu.id) {
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
@@ -628,6 +636,7 @@ fn schedule() {
     cpu.kernel_stack_top
         .store(next.kernel_stack_top(), Ordering::Relaxed);
     CurrentArch::set_kernel_stack(&cpu.arch, next.kernel_stack_top());
+    profile::follow(next_idle);
     sched.arm();
     let waiting = !sched.queue.is_empty();
 

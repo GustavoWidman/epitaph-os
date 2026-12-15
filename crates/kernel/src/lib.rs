@@ -34,6 +34,7 @@ pub mod poll;
 pub mod power;
 pub mod process;
 pub mod procfs;
+mod profile;
 pub mod random;
 pub mod sched;
 pub mod sigio;

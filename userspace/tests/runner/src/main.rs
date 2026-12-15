@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const COMMAND_LINE_PATH: &str = "/proc/cmdline";
+const PROFILE_PATH: &str = "/proc/profile";
 const TESTS_DIR: &str = "/tests";
 const MODULES_DIR: &str = "/lib/modules";
 const SUITE_PATH: &str = "/etc/test-suite";
@@ -119,9 +120,11 @@ fn main() {
             continue;
         }
         record(&mut console, &format!("test {name} start"));
+        profile("start");
         let start = Instant::now();
         let end = run(command, &path);
         let ms = start.elapsed().as_millis();
+        profile("stop");
         let output = fs::read(OUTPUT_PATH).unwrap_or_default();
         let output = String::from_utf8_lossy(&output);
         let outcome = judge(end, &output);
@@ -277,6 +280,14 @@ fn loopback_up() {
             ioctl(fd, SIOCSIFFLAGS, &request);
         }
         close(fd);
+    }
+}
+
+/// Has a kernel that can profile itself `start` a profile, or `stop` and
+/// print it.
+fn profile(command: &str) {
+    if let Ok(mut file) = OpenOptions::new().write(true).open(PROFILE_PATH) {
+        let _ = file.write_all(command.as_bytes());
     }
 }
 

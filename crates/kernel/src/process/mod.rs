@@ -759,9 +759,14 @@ impl Thread {
 
     /// The thread's name, without its NUL.
     pub fn comm(&self) -> Vec<u8> {
-        let comm = *self.comm.lock();
+        let comm = self.padded_comm();
         let len = comm.iter().position(|&byte| byte == 0).unwrap_or(COMM_LEN);
         comm[..len].to_vec()
+    }
+
+    /// The name, then zeros.
+    pub(crate) fn padded_comm(&self) -> [u8; COMM_LEN] {
+        *self.comm.lock()
     }
 
     /// Names the thread with the first 15 bytes of `name`, up to a NUL.

@@ -12,6 +12,8 @@ use abi::Timespec;
 use vfs::inotify::LIMITS;
 
 use super::{Entry, Table};
+#[cfg(feature = "profile")]
+use crate::profile;
 use crate::{
     block, cgroup,
     fs::{self, devpts},
@@ -40,6 +42,8 @@ pub(super) static ROOT: Table = Table {
         ("meminfo", Entry::File(meminfo)),
         ("net", Entry::Dir(&NET)),
         ("partitions", Entry::File(partitions)),
+        #[cfg(feature = "profile")]
+        ("profile", Entry::Control(String::new, profile::control)),
         ("stat", Entry::File(stat)),
         ("sys", Entry::Dir(&SYS)),
         ("uptime", Entry::File(uptime)),

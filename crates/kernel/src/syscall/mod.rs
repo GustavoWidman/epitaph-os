@@ -33,6 +33,7 @@ use crate::{
     arch::{TrapFrame, UserFrame},
     kprintln,
     process::{current, seccomp::Mode, Restart},
+    profile::{self, Work},
     uts,
 };
 
@@ -57,7 +58,10 @@ pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
     }
     let result = personality
         .decode_syscall(frame.syscall_number(), frame.syscall_args())
-        .and_then(|call| handle(personality, frame, call));
+        .and_then(|call| {
+            let work = Work::call(call.sysno);
+            profile::measure(work, || handle(personality, frame, call))
+        });
     frame.set_return(syscall_return(result));
     let restart = current().thread().take_restart();
     restart.filter(|_| result == Err(Errno::EINTR))

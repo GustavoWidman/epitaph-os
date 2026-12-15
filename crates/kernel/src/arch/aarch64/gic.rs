@@ -11,11 +11,12 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use super::{its, timer};
+use super::{its, timer, uaccess::KernelFrame};
 use crate::{
     acpi::{Madt, MPIDR_AFFINITY},
     mm::{paging::map_mmio, PhysAddr},
     mmio,
+    profile::Interrupted,
     sync::IrqSpinLock,
 };
 
@@ -224,9 +225,15 @@ fn write8(address: usize, value: u8) {
     unsafe { mmio::write::<u8>(address, value) };
 }
 
+/// An interrupt of the kernel, whose frame pointer was `frame_pointer`.
 #[unsafe(no_mangle)]
-extern "C" fn aarch64_irq_entry() {
-    crate::irq::on_interrupt_stack(|| handle_irq(false));
+extern "C" fn aarch64_irq_entry(frame: &KernelFrame, frame_pointer: u64) {
+    let from = Interrupted::Kernel {
+        pc: frame.elr,
+        link: Some(frame.lr),
+        frame: frame_pointer,
+    };
+    crate::irq::on_interrupt_stack(&from, || handle_irq(false));
 }
 
 /// Acknowledges, handles and ends one pending interrupt. `user` says

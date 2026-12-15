@@ -18,6 +18,7 @@ use crate::{
         self,
         signal::{self, Restart, BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR},
     },
+    profile::{self, Work},
     sched,
 };
 
@@ -36,7 +37,9 @@ pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Acces
             return return_to_user(frame);
         }
         let mm = process::current().thread().mm();
-        mm.with_faults(|space| space.handle_fault(VirtAddr::new(address), access))
+        profile::measure(Work::PAGE_FAULT, || {
+            mm.with_faults(|space| space.handle_fault(VirtAddr::new(address), access))
+        })
     } else {
         Err(Fault::Unmapped)
     };
