@@ -1867,7 +1867,7 @@ impl Node {
     /// Drops every clean page no one holds or maps; returns how many.
     fn drop_clean(&self) -> usize {
         let keep = |index| self.unsaved.lock().contains(index);
-        self.pages.reclaim(usize::MAX, &keep)
+        self.pages.reclaim_of(None, usize::MAX, &keep)
     }
 
     /// Unmaps up to `want` clean pages that are charged to `account` or
