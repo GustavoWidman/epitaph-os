@@ -22,7 +22,7 @@ use crate::{
     },
     sched::{self, Task},
     sync::IrqSpinLock,
-    time::Instant,
+    time::wall::{self, Deadline},
     uaccess,
 };
 
@@ -105,7 +105,7 @@ pub fn wait(
     key: Key,
     expected: u32,
     bitset: u32,
-    deadline: Option<Instant>,
+    deadline: Deadline,
 ) -> Result<u64, Errno> {
     if bitset == 0 {
         return Err(Errno::EINVAL);
@@ -129,15 +129,15 @@ pub fn wait(
             ticket: ticket.clone(),
         });
     }
-    sched::sleep_until_woken(deadline, || {
+    wall::sleep_until_woken(deadline, || {
         !ticket.queued.load(Ordering::Acquire) || signal::pending()
     });
     if !dequeue(&ticket) {
         Ok(0)
     } else if signal::pending() {
         let restart = match deadline {
-            None => Restart::Sys,
-            Some(_) => Restart::NoHandler,
+            Deadline::Never => Restart::Sys,
+            _ => Restart::NoHandler,
         };
         Err(signal::interrupted(restart))
     } else {

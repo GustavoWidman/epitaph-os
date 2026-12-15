@@ -1,0 +1,333 @@
+//! The wall clock: what sets and steers it, and what waits for a time on it.
+//!
+//! The wall clock is the monotonic one and an offset. Setting it changes
+//! the offset. Steering it changes the rate of both, as `clock` decides;
+//! only `CLOCK_MONOTONIC_RAW` goes on at the counter's own rate.
+//!
+//! Everything in the kernel waits for an instant of the monotonic clock.
+//! What waits for a time on the wall clock is told when it is set, and
+//! works out its instant again.
+//!
+//! Lock order: the steering, then the scheduler's locks. Nobody is told of
+//! anything under the steering.
+
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use abi::{timex::Timex, timex::ADJ_NANO, timex::ADJ_SETOFFSET, Errno};
+use clock::{Steering, FRACTION};
+
+use super::{instant_of, now, params, realtime, Instant, Params, CURRENT, NOMINAL};
+use crate::{
+    arch::{CurrentArch, Platform},
+    sched::{
+        self,
+        timer::{self, Expiry, TimerKey},
+        Task,
+    },
+    sync::IrqSpinLock,
+};
+
+const NANOS: i128 = 1_000_000_000;
+/// The last second the wall clock may be set to: 30 years before the last
+/// time there is in nanoseconds.
+const LAST_SECOND: u64 = i64::MAX as u64 / 1_000_000_000 - 30 * 365 * 86_400;
+/// How much faster the clock may get, a millionth, before every CPU sets
+/// its timer anew. A timer that comes early does that by itself.
+const REARM: i64 = 1000 << FRACTION;
+
+struct State {
+    steering: Steering,
+    /// What the clock gains as it runs.
+    gain: i64,
+    /// What it gained when the CPUs last set their timers.
+    armed_gain: i64,
+    next: Option<TimerKey>,
+}
+
+static STATE: IrqSpinLock<State> = IrqSpinLock::new(State {
+    steering: Steering::new(),
+    gain: 0,
+    armed_gain: 0,
+    next: None,
+});
+
+/// How often the clock was set.
+static SETS: AtomicU64 = AtomicU64::new(0);
+/// The tasks that wait for a time on the clock.
+static SLEEPERS: IrqSpinLock<Vec<Arc<Task>>> = IrqSpinLock::new(Vec::new());
+/// What else does, by address.
+static WATCHERS: IrqSpinLock<BTreeMap<usize, Weak<dyn Watcher>>> =
+    IrqSpinLock::new(BTreeMap::new());
+
+/// Something with a timer for a time on the wall clock.
+pub trait Watcher: Send + Sync {
+    /// The clock was set. This may run in an interrupt.
+    fn clock_set(self: Arc<Self>);
+}
+
+/// Tells `watcher` from now on when the clock is set, until it is gone and
+/// has called [`unwatch`].
+pub fn watch<T: Watcher + 'static>(watcher: &Arc<T>) {
+    let weak: Weak<dyn Watcher> = Arc::downgrade(watcher) as Weak<T>;
+    let address = Arc::as_ptr(watcher).addr();
+    WATCHERS.lock().entry(address).or_insert(weak);
+}
+
+pub fn unwatch<T: Watcher>(watcher: &T) {
+    let weak = WATCHERS.lock().remove(&(&raw const *watcher).addr());
+    drop(weak);
+}
+
+/// Tells whoever waits for a time on the clock that it was set.
+fn announce() {
+    SETS.fetch_add(1, Ordering::AcqRel);
+    let watchers: Vec<_> = {
+        let watchers = WATCHERS.lock();
+        watchers.values().filter_map(Weak::upgrade).collect()
+    };
+    for watcher in watchers {
+        watcher.clock_set();
+    }
+    let sleepers = SLEEPERS.lock();
+    for task in sleepers.iter() {
+        sched::wake(task);
+    }
+}
+
+/// The rate at which a counter of the nominal rate gains `gain`.
+fn rate(gain: i64) -> u64 {
+    let nominal = i128::from(NOMINAL.load(Ordering::Relaxed));
+    (nominal + nominal * i128::from(gain) / (NANOS << FRACTION)) as u64
+}
+
+impl State {
+    /// Brings the steering to now. Reports whether a leap second set the
+    /// clock.
+    fn advance(&mut self) -> bool {
+        let second = realtime().as_secs() as i64;
+        let leap = self.steering.advance(now().as_nanos(), second);
+        if leap != 0 {
+            let offset = params().wall_offset as i64 + leap * NANOS as i64;
+            self.set_offset(offset as u64);
+        }
+        self.run();
+        leap != 0
+    }
+
+    fn set_offset(&mut self, wall_offset: u64) {
+        CURRENT.write(Params {
+            wall_offset,
+            ..params()
+        });
+    }
+
+    /// Has the clock run as the steering says, and the steering go on at the
+    /// next second if it has to.
+    fn run(&mut self) {
+        let gain = self.steering.gain();
+        if gain != self.gain {
+            self.gain = gain;
+            let old = params();
+            let base_ticks = CurrentArch::clock_ticks();
+            CURRENT.write(Params {
+                base_ticks,
+                // Rounded up, so that no reading is before an earlier one.
+                base_nanos: old.scaled(base_ticks).div_ceil(1 << 32) as u64,
+                nanos_per_tick: rate(gain),
+                wall_offset: old.wall_offset,
+            });
+            if gain - self.armed_gain > REARM {
+                self.armed_gain = gain;
+                sched::rearm_timers();
+            }
+            self.armed_gain = self.armed_gain.min(gain);
+        }
+        if self.steering.is_busy() && self.next.is_none() {
+            let into = Duration::from_nanos(realtime().subsec_nanos().into());
+            let at = now() + (Duration::from_secs(1) - into);
+            self.next = Some(timer::arm(at, Arc::new(Second)));
+        }
+    }
+
+    /// Sets the clock to `wall`, in nanoseconds. `EINVAL` before the boot
+    /// would have been in 1970, or for a time in the far future.
+    fn set(&mut self, wall: i128) -> Result<(), Errno> {
+        let offset = wall - i128::from(now().as_nanos());
+        if wall / NANOS > LAST_SECOND.into() || offset < 0 {
+            return Err(Errno::EINVAL);
+        }
+        self.set_offset(offset as u64);
+        self.steering.clear((wall / NANOS) as i64);
+        self.run();
+        Ok(())
+    }
+}
+
+/// The start of a second on the wall clock, while the steering wants it.
+struct Second;
+
+impl Expiry for Second {
+    fn expire(self: Arc<Self>, key: TimerKey) {
+        let leapt = {
+            let mut state = STATE.lock();
+            if state.next != Some(key) {
+                return;
+            }
+            state.next = None;
+            state.advance()
+        };
+        if leapt {
+            announce();
+        }
+    }
+}
+
+/// Runs `change` on the steering as it is now, and tells of a leap second
+/// or if it reports that it set the clock.
+fn change<R>(change: impl FnOnce(&mut State) -> Result<(R, bool), Errno>) -> Result<R, Errno> {
+    let (result, set) = {
+        let mut state = STATE.lock();
+        let leapt = state.advance();
+        match change(&mut state) {
+            Ok((result, set)) => (Ok(result), set || leapt),
+            Err(err) => (Err(err), leapt),
+        }
+    };
+    if set {
+        announce();
+    }
+    result
+}
+
+/// Whether the clock may be set to `wall`, as far as that does not depend
+/// on when.
+pub fn is_settable(wall: Duration) -> bool {
+    wall.as_secs() <= LAST_SECOND
+}
+
+/// Sets the clock to `wall`.
+pub fn set(wall: Duration) -> Result<(), Errno> {
+    change(|state| Ok((state.set(wall.as_nanos() as i128)?, true)))
+}
+
+/// Sets the clock ahead by `nanos`.
+pub fn step(nanos: i128) -> Result<(), Errno> {
+    change(|state| Ok((state.step(nanos)?, true)))
+}
+
+impl State {
+    fn step(&mut self, nanos: i128) -> Result<(), Errno> {
+        self.set(realtime().as_nanos() as i128 + nanos)
+    }
+}
+
+/// `adjtimex`: does what `request`, which the steering has checked, asks for
+/// and fills it. Returns how the clock stands.
+pub fn adjust(request: &mut Timex) -> Result<i32, Errno> {
+    change(|state| {
+        let sets = request.modes & ADJ_SETOFFSET != 0;
+        if sets {
+            let unit = if request.modes & ADJ_NANO != 0 {
+                1
+            } else {
+                1000
+            };
+            let (seconds, part) = (request.time_sec, request.time_usec);
+            state.step(i128::from(seconds) * NANOS + i128::from(part) * unit)?;
+        }
+        let before = state.steering.tai();
+        let stands = state.steering.adjust(request);
+        state.run();
+        let time = realtime();
+        request.time_sec = time.as_secs() as i64;
+        let nano = state.steering.is_nano();
+        let part = time.subsec_nanos() / if nano { 1 } else { 1000 };
+        request.time_usec = part.into();
+        Ok((stands, sets || state.steering.tai() != before))
+    })
+}
+
+/// International atomic time, which is ahead of the wall clock by what
+/// somebody told the kernel.
+pub fn atomic_time() -> Duration {
+    realtime() + atomic_offset()
+}
+
+pub fn atomic_offset() -> Duration {
+    let seconds = STATE.lock().steering.tai();
+    Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
+}
+
+/// When a wait gives up.
+#[derive(Clone, Copy, Debug)]
+pub enum Deadline {
+    Never,
+    At(Instant),
+    /// When the wall clock reads this, whatever sets it meanwhile.
+    Wall(Duration),
+}
+
+impl From<Option<Instant>> for Deadline {
+    fn from(deadline: Option<Instant>) -> Deadline {
+        deadline.map_or(Deadline::Never, Deadline::At)
+    }
+}
+
+impl Deadline {
+    /// The instant it is, unless the clock is set.
+    pub fn instant(self) -> Option<Instant> {
+        match self {
+            Deadline::Never => None,
+            Deadline::At(instant) => Some(instant),
+            Deadline::Wall(wall) => Some(instant_of(wall)),
+        }
+    }
+}
+
+/// The calling task in the list of those that wait for a time on the clock.
+struct Sleeper(Arc<Task>);
+
+impl Sleeper {
+    fn new() -> Sleeper {
+        let task = sched::current();
+        SLEEPERS.lock().push(task.clone());
+        Sleeper(task)
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let mut sleepers = SLEEPERS.lock();
+        if let Some(at) = sleepers.iter().position(|it| Arc::ptr_eq(it, &self.0)) {
+            sleepers.swap_remove(at);
+        }
+    }
+}
+
+/// [`sched::sleep_until_woken`] for any [`Deadline`].
+pub fn sleep_until_woken(deadline: Deadline, mut woken: impl FnMut() -> bool) -> bool {
+    let Deadline::Wall(wall) = deadline else {
+        return sched::sleep_until_woken(deadline.instant(), woken);
+    };
+    let _sleeper = Sleeper::new();
+    loop {
+        let sets = SETS.load(Ordering::Acquire);
+        let was_set = || SETS.load(Ordering::Acquire) != sets;
+        let mut called = false;
+        let ended = sched::sleep_until_woken(Some(instant_of(wall)), || {
+            called = woken();
+            called || was_set()
+        });
+        if called || !ended {
+            return called;
+        }
+    }
+}

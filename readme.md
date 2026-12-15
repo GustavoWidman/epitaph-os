@@ -239,7 +239,7 @@ add each kind of test.
 │   ├── boot/          # what the loader hands the kernel
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
-│   ├── clock/         # the arithmetic of timers: periods, overruns and the time left
+│   ├── clock/         # the arithmetic of timers, and how ntp steers the clock
 │   ├── cgroup/        # the tree of control groups and linux's rules for it
 │   ├── bpf/           # the checker and interpreter of classic bpf programs
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs

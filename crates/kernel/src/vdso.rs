@@ -22,7 +22,7 @@ use crate::{
         user::{AddressSpace, KernelPages},
         VirtAddr, PAGE_SIZE,
     },
-    time,
+    time::{self, Params},
 };
 
 #[cfg(all(not(test), target_arch = "x86_64"))]
@@ -54,11 +54,40 @@ unsafe extern "C" {
 struct Data {
     seq: AtomicU32,
     _reserved: u32,
-    base_ticks: u64,
-    nanos_per_tick: u64,
-    realtime_at_boot: u64,
+    base_ticks: AtomicU64,
+    nanos_per_tick: AtomicU64,
+    base_nanos: AtomicU64,
+    wall_offset: AtomicU64,
+    /// The counter at boot and its own rate, which stay.
+    raw_base_ticks: AtomicU64,
+    raw_nanos_per_tick: AtomicU64,
     /// [`crate::random::generation`].
     random_generation: AtomicU64,
+}
+
+const _: () = assert!(core::mem::offset_of!(Data, random_generation) == 56);
+
+impl Data {
+    /// The page, which the kernel writes while programs read it.
+    fn of(pages: &KernelPages) -> &Data {
+        // SAFETY: the frame is the vDSO's for good, starts zeroed, and the
+        // kernel only ever uses it as this, through atomics.
+        unsafe { &*pages.frame(0).to_virt().as_ptr::<Data>() }
+    }
+
+    /// There is one caller at a time.
+    fn write(&self, params: Params) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        let rate = params.nanos_per_tick;
+        self.base_ticks.store(params.base_ticks, Ordering::Relaxed);
+        self.nanos_per_tick.store(rate, Ordering::Relaxed);
+        self.base_nanos.store(params.base_nanos, Ordering::Relaxed);
+        self.wall_offset
+            .store(params.wall_offset, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
 }
 
 struct Vdso {
@@ -98,14 +127,12 @@ pub fn init() {
             let to = pages.frame(1 + index).to_virt().as_ptr::<u8>();
             unsafe { ptr::copy_nonoverlapping(chunk.as_ptr(), to, chunk.len()) };
         }
-        let data = unsafe { &mut *pages.frame(0).to_virt().as_ptr::<Data>() };
-        let (base_ticks, nanos_per_tick, realtime_at_boot) = time::params();
-        data.seq.fetch_add(1, Ordering::Relaxed);
-        fence(Ordering::Release);
-        data.base_ticks = base_ticks;
-        data.nanos_per_tick = nanos_per_tick;
-        data.realtime_at_boot = realtime_at_boot;
-        data.seq.fetch_add(1, Ordering::Release);
+        let data = Data::of(&pages);
+        let (raw_base_ticks, raw_nanos_per_tick) = time::raw_params();
+        data.raw_base_ticks.store(raw_base_ticks, Ordering::Relaxed);
+        data.raw_nanos_per_tick
+            .store(raw_nanos_per_tick, Ordering::Relaxed);
+        data.write(time::params());
         Some(Vdso {
             pages: Arc::new(pages),
             image_pages: image_pages as u64,
@@ -117,11 +144,17 @@ pub fn init() {
 /// Tells the programs that the kernel's generation of random keys is now
 /// `generation`.
 pub(crate) fn set_random_generation(generation: u64) {
-    if let Some(Some(vdso)) = VDSO.get() {
-        // SAFETY: `init` made the page, and the field is only read and
-        // written as an atomic.
-        let data = unsafe { &*vdso.pages.frame(0).to_virt().as_ptr::<Data>() };
+    if let Some(vdso) = VDSO.get().and_then(Option::as_ref) {
+        let data = Data::of(&vdso.pages);
         data.random_generation.store(generation, Ordering::Release);
+    }
+}
+
+/// Has the vDSO compute the time from `params`, as the kernel does. There is
+/// one caller at a time.
+pub fn update(params: Params) {
+    if let Some(vdso) = VDSO.get().and_then(Option::as_ref) {
+        Data::of(&vdso.pages).write(params);
     }
 }
 

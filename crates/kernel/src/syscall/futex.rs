@@ -3,13 +3,13 @@
 use abi::Errno;
 
 use super::{
-    time::{deadline_after, read_duration, Clock},
+    time::{deadline_after, monotonic, read_duration},
     Result,
 };
 use crate::{
     futex::{self, MATCH_ANY},
     process::current,
-    time::{self, Instant},
+    time::wall::Deadline,
 };
 
 const FUTEX_WAIT: u32 = 0;
@@ -41,9 +41,11 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
                 val3
             };
             let deadline = match timeout {
-                0 => None,
-                timeout if command == FUTEX_WAIT => Some(deadline_after(read_duration(timeout)?)),
-                timeout => Some(absolute_deadline(timeout, realtime)?),
+                0 => Deadline::Never,
+                timeout if command == FUTEX_WAIT => {
+                    Deadline::At(deadline_after(read_duration(timeout)?))
+                }
+                timeout => absolute_deadline(timeout, realtime)?,
             };
             futex::wait(address, key, val, bitset, deadline)
         }
@@ -62,13 +64,11 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
     }
 }
 
-/// The monotonic instant an absolute `timespec` on the chosen clock names.
-fn absolute_deadline(timeout: u64, realtime: bool) -> Result<Instant> {
-    let clock = if realtime {
-        Clock::Realtime
-    } else {
-        Clock::Monotonic
-    };
+/// The absolute `timespec` at `timeout` on the chosen clock.
+fn absolute_deadline(timeout: u64, realtime: bool) -> Result<Deadline> {
     let end = read_duration(timeout)?;
-    Ok(time::now() + end.saturating_sub(clock.now()))
+    Ok(match realtime {
+        true => Deadline::Wall(end),
+        false => Deadline::At(monotonic(end)),
+    })
 }

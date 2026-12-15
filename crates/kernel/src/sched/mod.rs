@@ -544,6 +544,20 @@ pub(crate) fn rearm() {
     sched.arm();
 }
 
+/// Has every CPU set its timer anew, as the clock got faster than when
+/// they did.
+pub fn rearm_timers() {
+    for cpu in percpu::online().iter().filter_map(percpu::get) {
+        let mut sched = cpu.sched.lock();
+        sched.armed = Instant::NEVER;
+        if ptr::eq(cpu, percpu::this()) {
+            sched.arm();
+        }
+        drop(sched);
+        smp::kick(cpu);
+    }
+}
+
 /// Lets `task` run only on `cpus`, which hold a CPU that is up. A task
 /// running elsewhere moves at its next switch, which its CPU is told to
 /// make soon; a queued one may be stolen by a CPU it was not allowed on.

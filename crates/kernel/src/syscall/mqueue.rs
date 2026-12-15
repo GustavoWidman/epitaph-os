@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use abi::{AtFlags, Errno, MqAttr, OpenFlags, Sigevent, Signal, AT_FDCWD};
 use vfs::{Access, AccessMode, Caller, FsContext, OpenFile, Path};
 
-use super::{time::duration, with_caller, Result};
+use super::{time::read_duration, with_caller, Result};
 use crate::{
     fs::vfs,
     ipc::{
@@ -14,7 +14,7 @@ use crate::{
     },
     netdev::netlink::NetlinkSocket,
     process::{current, signal},
-    time::{instant_of, Instant},
+    time::wall::Deadline,
     uaccess,
 };
 
@@ -114,10 +114,10 @@ pub fn mq_unlink(name: u64) -> Result {
 
 /// The time on the wall clock that a wait ends at, for which `address` may
 /// have none.
-fn deadline(address: u64) -> Result<Option<Instant>> {
+fn deadline(address: u64) -> Result<Deadline> {
     match address {
-        0 => Ok(None),
-        address => Ok(Some(instant_of(duration(uaccess::read(address)?)?))),
+        0 => Ok(Deadline::Never),
+        address => Ok(Deadline::Wall(read_duration(address)?)),
     }
 }
 
