@@ -34,7 +34,7 @@ Done when a QEMU test boots with a disk and a network card, mounts an ext4 root,
 
 Needs SMP bring-up and TLB shootdown, virtio-pci, virtio-blk, virtio-scsi, NVMe, ext4 read and write, virtio-net, a TCP/IP stack, `AF_INET`, `AF_INET6`, `AF_NETLINK` for address and route setup, and `io_uring`.
 
-Status: SMP with TLB shootdown, PCI with MSI-X, virtio-blk, virtio-scsi and NVMe disks (`scsi::*`, `nvme::*`), a read-write ext4 root with a jbd2 journal that survives power cuts and replays Linux's (`disk::*`, `crash::*`), TCP/IP with `AF_INET` and `AF_INET6` over loopback (`user::tcp_*`, `user::udp_datagrams`, `nix::python_http`), and virtio-net with ARP, neighbor discovery, SLAAC, routing and the interface ioctls, so an `eth0` configured with busybox `ifconfig` and `route` reaches QEMU's user network (`ktest::net::*`), run. Packet sockets, `AF_NETLINK`, DHCP and `io_uring` do not exist yet.
+Status: SMP with TLB shootdown, PCI with MSI-X, virtio-blk, virtio-scsi and NVMe disks (`scsi::*`, `nvme::*`), a read-write ext4 root with a jbd2 journal that survives power cuts and replays Linux's (`disk::*`, `crash::*`), TCP/IP with `AF_INET` and `AF_INET6` over loopback (`user::tcp_*`, `user::udp_datagrams`, `nix::python_http`), and virtio-net with ARP, neighbor discovery, SLAAC, routing, the interface ioctls, packet sockets and `NETLINK_ROUTE`, so busybox `udhcpc` leases `eth0` an address and nixpkgs `curl` fetches a file through it (`net::*`), run. `io_uring` does not exist yet.
 
 ### 4. NixOS services
 
