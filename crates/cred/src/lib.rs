@@ -35,7 +35,7 @@ pub use self::exec::{ExecFile, Executed};
 pub use self::idmap::{Extent, IdMap};
 pub use self::quota::NsKind;
 pub use self::sets::{Ambient, Securebits};
-pub use self::user_ns::{IdKind, NsCount, UserNs, OVERFLOW_ID};
+pub use self::user_ns::{IdKind, NsCount, UserNs, WeakUserNs, OVERFLOW_ID};
 
 pub type Result<T> = core::result::Result<T, abi::Errno>;
 

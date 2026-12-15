@@ -13,6 +13,7 @@ members = [
   "crates/gpt",
   "crates/ipc",
   "crates/kernel",
+  "crates/keys",
   "crates/klog",
   "crates/landlock",
   "crates/loader",
@@ -49,6 +50,7 @@ cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
 epitaph-boot = { path = "crates/boot" }
 ipc = { path = "crates/ipc" }
+keys = { path = "crates/keys" }
 klog = { path = "crates/klog" }
 landlock = { path = "crates/landlock" }
 overlay = { path = "crates/overlay" }
