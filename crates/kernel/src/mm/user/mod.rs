@@ -29,7 +29,7 @@ pub use self::{
     vma::{Backing, Protection, Sharing, Traits, Vma, VmaName},
 };
 use self::{
-    gaps::Gaps,
+    gaps::{Gaps, LOW},
     layout::Layout,
     object::{is_guard, shared_ref},
     usage::Counts,
@@ -56,6 +56,9 @@ pub(super) fn init() {
 pub enum Placement {
     /// Below the layout's `mmap_top`, in the highest gap that fits.
     Anywhere,
+    /// At the address if the range is free and ends in the first 2 GiB,
+    /// otherwise anywhere in the second of them, for `MAP_32BIT`.
+    Low(VirtAddr),
     /// At the address if the range is free, otherwise anywhere.
     Hint(VirtAddr),
     /// At the address, replacing whatever was there (`MAP_FIXED`).
@@ -287,6 +290,11 @@ impl AddressSpace {
                 .or_else(|| self.find_gap(len))
                 .ok_or(Errno::ENOMEM)?,
             Placement::Anywhere => self.find_gap(len).ok_or(Errno::ENOMEM)?,
+            Placement::Low(addr) => self
+                .free_at(addr, len)
+                .filter(|start| start + len <= LOW.end)
+                .or_else(|| self.find_low_gap(len))
+                .ok_or(Errno::ENOMEM)?,
         };
         if self.vmas.len() > MAP_COUNT.load(Ordering::Relaxed) {
             return Err(Errno::ENOMEM);
