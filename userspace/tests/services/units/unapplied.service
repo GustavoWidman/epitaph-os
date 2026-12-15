@@ -4,6 +4,6 @@ Description=Asks for what is not done
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-PrivateTmp=yes
-ProtectSystem=strict
+PrivateBPF=yes
+RestrictFileSystems=tmpfs
 ExecStart=:true
