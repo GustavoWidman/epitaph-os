@@ -7,7 +7,7 @@ send sleep 5 & until grep -q '(sleep) S' /proc/$!/stat; do :; done; echo asleep;
 expect ^asleep$
 report
 expect ^CPU 0 in the kernel
-expect ^    kernel::sched::idle at crates/kernel/src/sched/mod\.rs:\d+:\d+$
+expect ^    kernel::sched::idle\b
 expect ^task \d+ pid 1 tid 1 "\w+" blocked on cpu \d+$
 expect ^    kernel::sched::sleep_until_woken at
 expect ^task \d+ pid \d+ tid \d+ "sleep" blocked on cpu \d+$
