@@ -302,6 +302,15 @@ fn hangups() {
                 watch(&[SIGHUP]);
                 let _ = sys::write_all(set, b"!");
                 expect_signals(&[SIGHUP], "the foreground group");
+                // Linux tells the group before it takes the terminal away.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while let Ok(alias) = pty::open("/dev/tty", O_RDWR) {
+                    pty::close(alias);
+                    if Instant::now() > deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 expect(pty::open("/dev/tty", O_RDWR), Err(ENXIO), "/dev/tty");
                 // The terminal itself still works.
                 must(pty::write(terminal, b"here"), "write");
