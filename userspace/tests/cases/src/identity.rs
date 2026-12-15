@@ -263,3 +263,38 @@ pub fn become_user_with(uid: u32, gid: u32, groups: &[u32], kept: u64) {
     become_user(uid, gid, groups);
     must(capset(kept, kept, 0), "capset");
 }
+
+/// An unprivileged user and their group.
+pub const USER: u32 = 1000;
+pub const GROUP: u32 = 100;
+
+/// What a system call returned: its value, or the error.
+pub type Done = Result<u64, i32>;
+
+/// Something only the owner of one of some capabilities may do: what it
+/// is, those capabilities, the error everyone else gets, and how to do it.
+pub type Privileged<'a> = (&'static str, &'a [u32], i32, &'a dyn Fn() -> Done);
+
+/// Fails unless the action of `case` is refused to a user with no
+/// capability and to one with every capability but the ones that allow it,
+/// and works for one with nothing else, after `set_up` each time.
+pub fn takes_capability(case: Privileged, set_up: impl Fn()) {
+    let (what, capabilities, error, action) = case;
+    let allowed: u64 = capabilities.iter().map(|&one| cap(one)).sum();
+    let run = |who: &str, kept: u64, want: Option<i32>| {
+        isolated(|| {
+            become_user_with(USER, GROUP, &[GROUP], kept);
+            let got = action().err();
+            if got != want {
+                fail(format!("{what} {who}: error {got:?}, want {want:?}"));
+            }
+        });
+    };
+    set_up();
+    run("by a user", 0, Some(error));
+    run("without the capability", all_caps() & !allowed, Some(error));
+    for &one in capabilities {
+        set_up();
+        run("with the capability", cap(one), None);
+    }
+}

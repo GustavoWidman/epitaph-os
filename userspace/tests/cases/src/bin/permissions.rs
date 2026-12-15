@@ -10,11 +10,9 @@ use std::os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt};
 
 use cases::identity::*;
 use cases::raw::{at, call, text, Sys, CWD, EACCES, EINVAL, ENODATA, EPERM, KEEP};
-use cases::{fail, sys};
+use cases::sys;
 
 const DIR: &str = "/tmp/permissions";
-const USER: u32 = 1000;
-const GROUP: u32 = 100;
 const OTHER_GROUP: u32 = 50;
 
 const O_WRONLY: u64 = 1;
@@ -28,8 +26,6 @@ extern "C" {
     fn umask(mask: u32) -> u32;
     fn setpgid(pid: c_int, pgid: c_int) -> c_int;
 }
-
-type Done = Result<u64, i32>;
 
 fn path(name: &str) -> String {
     format!("{DIR}/{name}")
@@ -120,18 +116,6 @@ fn set_up() {
     file("mine", USER, GROUP, 0o600);
 }
 
-/// Something only the owner of one of `capabilities` may do, and the
-/// error everyone else gets.
-struct Privileged<'a> {
-    what: &'static str,
-    capabilities: &'a [u32],
-    error: i32,
-    action: &'a dyn Fn() -> Done,
-}
-
-/// The fields of a [`Privileged`], in order.
-type Case<'a> = (&'static str, &'a [u32], i32, &'a dyn Fn() -> Done);
-
 fn files() {
     const READ: &[u32] = &[CAP_DAC_READ_SEARCH, CAP_DAC_OVERRIDE];
     const WRITE: &[u32] = &[CAP_DAC_OVERRIDE];
@@ -140,7 +124,7 @@ fn files() {
     let then = [1i64, 0, 1, 0];
     let mut capability = [0u8; 20];
     capability[..4].copy_from_slice(&0x0200_0000u32.to_le_bytes());
-    let cases: &[Case] = &[
+    let cases: &[Privileged] = &[
         ("reading a file", READ, EACCES, &|| open("secret", 0)),
         ("reading through a closed directory", READ, EACCES, &|| {
             open("closed/file", 0)
@@ -232,14 +216,10 @@ fn files() {
             set_xattr("mine", "security.capability", &capability)
         }),
     ];
-    for &(what, capabilities, error, action) in cases {
-        check(Privileged {
-            what,
-            capabilities,
-            error,
-            action,
-        });
+    for &case in cases {
+        takes_capability(case, set_up);
     }
+    set_up();
 }
 
 fn system() {
@@ -269,7 +249,7 @@ fn system() {
     let name = |sys: Sys, name: &str| call(sys, [name.as_ptr() as u64, name.len() as u64]);
     const ADMIN: &[u32] = &[CAP_SYS_ADMIN];
     const PTRACE: &[u32] = &[CAP_SYS_PTRACE];
-    let cases: &[Case] = &[
+    let cases: &[Privileged] = &[
         ("mount", ADMIN, EPERM, &|| {
             let args = [at(&kind), at(&target), at(&kind), 0, 0];
             call(Sys::mount, args)?;
@@ -381,33 +361,8 @@ fn system() {
             &|| call(Sys::prctl, [24, 0]),
         ),
     ];
-    for &(what, capabilities, error, action) in cases {
-        check(Privileged {
-            what,
-            capabilities,
-            error,
-            action,
-        });
-    }
-}
-
-fn check(case: Privileged) {
-    let allowed: u64 = case.capabilities.iter().map(|&one| cap(one)).sum();
-    let run = |who: &str, kept: u64, want: Option<i32>| {
-        isolated(|| {
-            become_user_with(USER, GROUP, &[GROUP], kept);
-            let got = (case.action)().err();
-            if got != want {
-                fail(format!("{} {who}: error {got:?}, want {want:?}", case.what));
-            }
-        });
-    };
-    run("by a user", 0, Some(case.error));
-    let others = all_caps() & !allowed;
-    run("without the capability", others, Some(case.error));
-    for &one in case.capabilities {
-        set_up();
-        run("with the capability", cap(one), None);
+    for &case in cases {
+        takes_capability(case, set_up);
     }
     set_up();
 }
