@@ -8,13 +8,14 @@ use alloc::vec::Vec;
 use abi::Errno;
 
 use super::{Pid, PROCESSES};
-use crate::sync::IrqSpinLock;
+use crate::{
+    namespace::{Identity, PidNs},
+    sync::IrqSpinLock,
+};
 
 /// `/proc/sys/kernel/pid_max`: every id is below it.
-pub const PID_MAX: Pid = 1 << 22;
-/// Where ids start over, which leaves the low ones to the programs that
-/// started with the system.
-pub(crate) const FIRST_REUSED: Pid = 300;
+pub const PID_MAX: Pid = pids::MAX;
+pub(crate) use pids::FIRST_REUSED;
 
 struct Numbers {
     next: Pid,
@@ -48,6 +49,39 @@ impl Drop for NewPid {
             numbers.unborn.swap_remove(index);
         }
     }
+}
+
+/// The numbers of a process or thread that is being made, in every pid
+/// namespace that can name it. It must live until that holds them.
+pub(super) struct Newborn {
+    identity: Identity,
+    _id: NewPid,
+}
+
+impl Newborn {
+    pub(super) fn identity(&self) -> &Identity {
+        &self.identity
+    }
+}
+
+impl Drop for Newborn {
+    fn drop(&mut self) {
+        self.identity.ns().let_go(self.identity.pid());
+    }
+}
+
+/// Numbers for a member of `ns`, the ones in `wanted` for that namespace
+/// and those above it, as far as that goes.
+pub(super) fn born_in(ns: &PidNs, wanted: &[Pid]) -> Result<Newborn, Errno> {
+    if wanted.len() > ns.level() + 1 {
+        return Err(Errno::EINVAL);
+    }
+    let id = match wanted.get(ns.level()) {
+        Some(&pid) => claim(pid)?,
+        None => allocate()?,
+    };
+    let identity = ns.enter(id.get(), wanted)?;
+    Ok(Newborn { identity, _id: id })
 }
 
 /// The next free id; `EAGAIN` when none is.

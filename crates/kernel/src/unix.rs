@@ -34,6 +34,7 @@ use cred::Capability;
 use vfs::{AnonymousInode, Dev, FileOps, OpenFile, Path, PollEvents, PollHead};
 
 use crate::{
+    namespace::Identity,
     poll::Head,
     process::{
         self, current,
@@ -179,7 +180,7 @@ struct Message {
     rights: Vec<Arc<OpenFile>>,
     /// Gives back the sender's count of files in flight when dropped.
     _in_flight: InFlight,
-    cred: Ucred,
+    cred: Sender,
     from: Address,
 }
 
@@ -212,14 +213,14 @@ enum Role {
 /// Who was at the other end of a connection when it was made.
 #[derive(Clone)]
 struct Peer {
-    cred: Ucred,
+    cred: Sender,
     process: Arc<Process>,
 }
 
 impl Peer {
     fn caller() -> Peer {
         Peer {
-            cred: caller_cred(),
+            cred: Sender::connecting(),
             process: current().process().clone(),
         }
     }
@@ -258,7 +259,7 @@ pub struct Socket {
 pub struct Ancillary {
     pub rights: Vec<Arc<OpenFile>>,
     /// `SCM_CREDENTIALS`, checked by the caller.
-    pub cred: Option<Ucred>,
+    pub cred: Option<Sender>,
     /// The count `rights` holds against the sender.
     in_flight: InFlight,
 }
@@ -271,7 +272,7 @@ pub struct Received {
     pub length: usize,
     pub rights: Vec<Arc<OpenFile>>,
     /// The sender's credentials, when the socket passes them.
-    pub cred: Option<Ucred>,
+    pub cred: Option<Sender>,
     pub from: Address,
 }
 
@@ -284,32 +285,44 @@ pub struct Flags {
     pub wait_all: bool,
 }
 
-/// The credentials of the calling process, as a socket records them.
-pub fn caller_cred() -> Ucred {
-    let cred = process::cred();
-    Ucred {
-        pid: current().process().pid(),
-        uid: cred.euid,
-        gid: cred.egid,
-    }
+/// Who sent a message or made a connection: a process, and the user and
+/// group it acted as, with ids as the kernel has them.
+#[derive(Clone, PartialEq)]
+pub struct Sender {
+    pub process: Identity,
+    pub uid: u32,
+    pub gid: u32,
 }
 
-/// `cred` as the calling thread knows it.
-pub fn shown_cred(cred: Ucred) -> Ucred {
-    let names = process::user_ns();
-    Ucred {
-        pid: cred.pid,
-        uid: names.shown_uid(cred.uid),
-        gid: names.shown_gid(cred.gid),
+impl Sender {
+    /// The calling process, as a connection records it.
+    fn connecting() -> Sender {
+        let cred = process::cred();
+        Sender {
+            process: current().process().identity().clone(),
+            uid: cred.euid,
+            gid: cred.egid,
+        }
     }
-}
 
-fn caller_scm_cred() -> Ucred {
-    let cred = process::cred();
-    Ucred {
-        pid: current().process().pid(),
-        uid: cred.uid,
-        gid: cred.gid,
+    /// The calling process, as a message says.
+    fn sending() -> Sender {
+        let cred = process::cred();
+        Sender {
+            process: current().process().identity().clone(),
+            uid: cred.uid,
+            gid: cred.gid,
+        }
+    }
+
+    /// The sender as the calling thread knows it.
+    pub fn shown(&self) -> Ucred {
+        let names = process::user_ns();
+        Ucred {
+            pid: self.process.shown(current().process().pid_ns()),
+            uid: names.shown_uid(self.uid),
+            gid: names.shown_gid(self.gid),
+        }
     }
 }
 
@@ -605,7 +618,7 @@ impl Socket {
             taken: 0,
             rights: ancillary.rights,
             _in_flight: ancillary.in_flight,
-            cred: ancillary.cred.unwrap_or_else(caller_scm_cred),
+            cred: ancillary.cred.unwrap_or_else(Sender::sending),
             from: self.address(),
         }
     }
@@ -856,8 +869,9 @@ impl Socket {
 
     /// `SO_PEERCRED`: the peer's credentials when it connected, or the
     /// creator's for a socket pair.
-    pub fn peer_cred(&self) -> Option<Ucred> {
-        self.state.lock().peer.as_ref().map(|peer| peer.cred)
+    pub fn peer_cred(&self) -> Option<Sender> {
+        let state = self.state.lock();
+        state.peer.as_ref().map(|peer| peer.cred.clone())
     }
 
     /// The process [`Socket::peer_cred`] is about, for `SO_PEERPIDFD`.
@@ -984,16 +998,16 @@ impl Socket {
 fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
     let mut copied = 0;
     let mut rights = Vec::new();
-    let mut cred = None;
+    let mut cred: Option<Sender> = None;
     let mut index = 0;
     while copied < buf.len() {
         let Some(message) = state.queue.get_mut(index) else {
             break;
         };
-        if cred.is_some_and(|cred: Ucred| cred != message.cred) {
+        if cred.as_ref().is_some_and(|cred| *cred != message.cred) {
             break;
         }
-        cred = Some(message.cred);
+        cred = Some(message.cred.clone());
         let left = message.left();
         let count = left.len().min(buf.len() - copied);
         buf[copied..copied + count].copy_from_slice(&left[..count]);
@@ -1033,7 +1047,11 @@ fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
     let message = state.queue.front().expect("the queue is not empty");
     let copied = message.data.len().min(buf.len());
     buf[..copied].copy_from_slice(&message.data[..copied]);
-    let (length, cred, from) = (message.data.len(), message.cred, message.from.clone());
+    let (length, cred, from) = (
+        message.data.len(),
+        message.cred.clone(),
+        message.from.clone(),
+    );
     let rights = if peek {
         Vec::new()
     } else {

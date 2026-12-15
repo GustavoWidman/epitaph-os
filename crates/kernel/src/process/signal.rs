@@ -10,15 +10,13 @@
 //! the personality's signal frame for the handler.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use core::sync::atomic::Ordering;
 
 use abi::{Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack, Siginfo, Signal, Sysno};
 use cred::OVERFLOW_ID;
 use vfs::PollEvents;
 
-use super::{
-    current, exit, timers::Shot, Life, Notice, Pid, Process, SignalHandlers, Thread, NSIG,
-    SS_DISABLE,
-};
+use super::{current, exit, timers::Shot, Life, Notice, Pid, Process, Thread, NSIG, SS_DISABLE};
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
     kprintln,
@@ -105,34 +103,6 @@ pub enum Restart {
     Sleep(Instant),
     /// Never restart, even after a stop (`EINTR`): `epoll_wait`.
     Never,
-}
-
-/// A signal on its way to a thread or a process.
-#[derive(Clone, Copy)]
-struct Message {
-    info: Siginfo,
-    /// Which one it is of the timer that sent it.
-    shot: Option<Shot>,
-}
-
-impl From<Siginfo> for Message {
-    fn from(info: Siginfo) -> Message {
-        Message { info, shot: None }
-    }
-}
-
-impl Message {
-    fn signal(&self) -> Signal {
-        signal_of(&self.info)
-    }
-
-    /// The signal with the ids in it as `target` knows them.
-    fn addressed(self, target: &Process) -> Message {
-        Message {
-            info: addressed(self.info, target),
-            ..self
-        }
-    }
 }
 
 /// What became of a signal that was sent.
@@ -269,29 +239,75 @@ fn names_sender(info: &Siginfo) -> bool {
     }
 }
 
-/// `info`, which the caller made up, with the ids its user namespace has in
-/// it as the initial one has them.
-pub fn claimed(mut info: Siginfo) -> Siginfo {
-    let names = super::user_ns();
-    if !names.is_initial() && names_sender(&info) {
-        let uid = (info._sifields[0] >> 32) as u32;
-        let uid = names.global_uid(uid).unwrap_or(OVERFLOW_ID);
-        info._sifields[0] = pid_uid(info._sifields[0] as Pid, uid);
-    }
-    info
+/// A signal on its way: its `siginfo_t`, with ids as the kernel has them.
+#[derive(Clone, Copy)]
+pub struct Message {
+    info: Siginfo,
+    /// The caller made the `siginfo_t` up, and the pid in it is whatever it
+    /// says to the receiver.
+    claimed: bool,
+    /// Which one it is of the timer that sent it.
+    shot: Option<Shot>,
 }
 
-/// `info` with the ids in it as `target` knows them.
-fn addressed(mut info: Siginfo, target: &Process) -> Siginfo {
-    if !names_sender(&info) {
-        return info;
+impl From<Siginfo> for Message {
+    fn from(info: Siginfo) -> Message {
+        Message {
+            info,
+            claimed: false,
+            shot: None,
+        }
     }
-    let names = target.cred.lock().user_ns.clone();
-    if !names.is_initial() {
-        let uid = (info._sifields[0] >> 32) as u32;
-        info._sifields[0] = pid_uid(info._sifields[0] as Pid, names.shown_uid(uid));
+}
+
+impl Message {
+    /// `info`, which the caller made up.
+    pub fn claimed(mut info: Siginfo) -> Message {
+        let names = super::user_ns();
+        if !names.is_initial() && names_sender(&info) {
+            let uid = (info._sifields[0] >> 32) as u32;
+            let uid = names.global_uid(uid).unwrap_or(OVERFLOW_ID);
+            info._sifields[0] = pid_uid(info._sifields[0] as Pid, uid);
+        }
+        Message {
+            info,
+            claimed: true,
+            shot: None,
+        }
     }
-    info
+
+    fn signal(&self) -> Signal {
+        signal_of(&self.info)
+    }
+
+    /// The signal with the ids in it as `target` knows them, and whether it
+    /// comes from the kernel or from outside the target's pid namespace.
+    fn addressed_to(mut self, target: &Process) -> (Message, bool) {
+        let info = &mut self.info;
+        if !names_sender(info) {
+            let forced = info.si_code == SI_KERNEL;
+            return (self, forced);
+        }
+        let (mut pid, mut uid) = (info._sifields[0] as Pid, (info._sifields[0] >> 32) as u32);
+        let names = target.cred.lock().user_ns.clone();
+        if !names.is_initial() {
+            uid = names.shown_uid(uid);
+        }
+        let ns = target.pid_ns();
+        if !ns.is_initial() {
+            let sender = match self.claimed {
+                true => current().process().pid(),
+                false => pid,
+            };
+            match (ns.number(sender), self.claimed) {
+                (None, _) => pid = 0,
+                (Some(_), true) => {}
+                (Some(number), false) => pid = number,
+            }
+        }
+        info._sifields[0] = pid_uid(pid, uid);
+        (self, pid == 0 && !ns.is_initial())
+    }
 }
 
 /// What taking a signal does.
@@ -303,10 +319,12 @@ enum Action {
     Handler(KernelSigaction),
 }
 
-fn action(handlers: &SignalHandlers, signal: Signal) -> Action {
-    let action = handlers.action(signal);
+fn action(process: &Process, signal: Signal) -> Action {
+    let action = process.signal_handlers().action(signal);
     match action.sa_handler {
         SIG_IGN => Action::Ignore,
+        // A kill or stop is here only if it goes through all the same.
+        SIG_DFL if process.spared() && UNBLOCKABLE & bit(signal) == 0 => Action::Ignore,
         SIG_DFL if IGNORED_BY_DEFAULT & bit(signal) != 0 => Action::Ignore,
         SIG_DFL if STOP_SIGNALS & bit(signal) != 0 => Action::Stop,
         SIG_DFL => Action::Terminate {
@@ -319,8 +337,7 @@ fn action(handlers: &SignalHandlers, signal: Signal) -> Action {
 /// Whether `process` ignores `signal` outright: it is neither caught nor
 /// blocked, and its action does nothing.
 fn ignored(process: &Process, signal: Signal, blocked: u64) -> bool {
-    blocked & bit(signal) == 0
-        && matches!(action(&process.signal_handlers(), signal), Action::Ignore)
+    blocked & bit(signal) == 0 && matches!(action(process, signal), Action::Ignore)
 }
 
 /// Whether the caller may send `signal` to `target`: to itself, to a
@@ -339,9 +356,9 @@ pub fn ignores(process: &Process, signal: Signal) -> bool {
     ignored(process, signal, 0)
 }
 
-/// Sends `info` to `process` as a whole: `kill`.
-pub fn send_process(process: &Arc<Process>, info: Siginfo) -> Result<(), Errno> {
-    generate(process, None, info.into()).map(|_| ())
+/// Sends `message` to `process` as a whole: `kill`.
+pub fn send_process(process: &Arc<Process>, message: impl Into<Message>) -> Result<(), Errno> {
+    generate(process, None, message.into()).map(|_| ())
 }
 
 /// Sends the signal `shot` of a timer of `process` to it, or to one thread.
@@ -351,8 +368,11 @@ pub(super) fn send_shot(
     info: Siginfo,
     shot: Shot,
 ) -> Fate {
-    let shot = Some(shot);
-    let sent = generate(process, thread, Message { info, shot });
+    let message = Message {
+        shot: Some(shot),
+        ..info.into()
+    };
+    let sent = generate(process, thread, message);
     sent.unwrap_or(Fate::Ignored)
 }
 
@@ -369,18 +389,18 @@ pub(super) fn forget_shot(process: &Process, shot: Shot) {
     });
 }
 
-/// Sends `info` to one thread: `tgkill`, and faults.
-pub fn send_thread(task: &Arc<Task>, info: Siginfo) -> Result<(), Errno> {
+/// Sends `message` to one thread: `tgkill`, and faults.
+pub fn send_thread(task: &Arc<Task>, message: impl Into<Message>) -> Result<(), Errno> {
     let thread = task.user().expect("a signal goes to a user thread");
-    generate(thread.process(), Some(task), info.into()).map(|_| ())
+    generate(thread.process(), Some(task), message.into()).map(|_| ())
 }
 
-/// Sends `info` to every process in group `pgid` that the caller may
+/// Sends `message` to every process in group `pgid` that the caller may
 /// signal; `ESRCH` if there is none, `EPERM` if it may signal none.
-/// No `info` sends nothing and only checks. A process that has ended is
+/// No `message` sends nothing and only checks. A process that has ended is
 /// there until its parent reaps it, and takes a signal without effect.
-pub fn send_group(pgid: Pid, info: Option<Siginfo>, check: bool) -> Result<(), Errno> {
-    let signal = info.as_ref().map_or(Signal(0), signal_of);
+pub fn send_group(pgid: Pid, message: Option<Message>, check: bool) -> Result<(), Errno> {
+    let signal = message.map_or(Signal(0), |message| message.signal());
     let (mut found, mut sent, mut result) = (false, false, Ok(()));
     super::for_each(|process| {
         if process.group().pgid != pgid {
@@ -391,7 +411,7 @@ pub fn send_group(pgid: Pid, info: Option<Siginfo>, check: bool) -> Result<(), E
             return;
         }
         sent = true;
-        if let Some(Err(err)) = info.map(|info| send_process(process, info)) {
+        if let Some(Err(err)) = message.map(|message| send_process(process, message)) {
             result = Err(err);
         }
     });
@@ -402,16 +422,20 @@ pub fn send_group(pgid: Pid, info: Option<Siginfo>, check: bool) -> Result<(), E
     }
 }
 
-/// `kill(-1, ...)`: every process but init and the caller that the caller
-/// may signal. `ESRCH` when there is no other, not even one to be reaped.
-pub fn send_all(info: Option<Siginfo>) -> Result<(), Errno> {
-    let caller = current().process().pid();
+/// `kill(-1, ...)`: every process in the caller's pid namespace, but its
+/// first and the caller, that the caller may signal. `ESRCH` when there is
+/// no other, not even one to be reaped.
+pub fn send_all(message: Option<Message>) -> Result<(), Errno> {
+    let current = current();
+    let caller = current.process();
     let mut others = false;
     super::for_each(|process| {
-        if process.pid() > 1 && process.pid() != caller {
+        if process.identity().shown(caller.pid_ns()) > pids::REAPER && process.pid() != caller.pid()
+        {
             others = true;
-            if let Some(info) = info.filter(|info| may_signal(process, signal_of(info))) {
-                let _ = send_process(process, info);
+            let allowed = |message: &Message| may_signal(process, message.signal());
+            if let Some(message) = message.filter(allowed) {
+                let _ = send_process(process, message);
             }
         }
     });
@@ -432,7 +456,11 @@ pub fn force(info: Siginfo) {
     let blocked = current
         .thread()
         .with_signals(|signals| signals.mask & bit(signal) != 0);
-    if blocked || handlers.action(signal).sa_handler == SIG_IGN {
+    let action = handlers.action(signal).sa_handler;
+    if blocked || action == SIG_IGN || action == SIG_DFL {
+        current.process().spared.store(false, Ordering::Relaxed);
+    }
+    if blocked || action == SIG_IGN {
         handlers.set_action(signal, KernelSigaction::zeroed());
         current
             .thread()
@@ -448,7 +476,11 @@ fn generate(
     thread: Option<&Arc<Task>>,
     message: Message,
 ) -> Result<Fate, Errno> {
+    let (message, forced) = message.addressed_to(process);
     let signal = message.signal();
+    if UNBLOCKABLE & bit(signal) != 0 && process.spared() && (process.pid == 1 || !forced) {
+        return Ok(Fate::Ignored);
+    }
     let mut continued = false;
     {
         let mut state = process.state.lock();
@@ -496,7 +528,6 @@ fn generate(
                 return Ok(Fate::Ignored);
             }
             let user = task.user().expect("a process's tasks are user tasks");
-            let message = message.addressed(process);
             user.with_signals(|signals| signals.pending.add(message))?;
             process.signal_head().notify(QUEUED);
             // A thread that unblocked the signal meanwhile may have looked
@@ -517,7 +548,6 @@ fn generate(
             ) {
                 return Ok(Fate::Ignored);
             }
-            let message = message.addressed(process);
             process.pending.lock().add(message)?;
             process.signal_head().notify(QUEUED);
             // As above, for any of the threads.
@@ -564,7 +594,7 @@ pub fn dequeue(blocked: u64) -> Option<Siginfo> {
 fn take(thread: &Thread, blocked: u64) -> Option<Siginfo> {
     let process = thread.process();
     loop {
-        let Message { mut info, shot } = thread
+        let Message { mut info, shot, .. } = thread
             .with_signals(|signals| signals.pending.take(blocked))
             .or_else(|| process.pending.lock().take(blocked))?;
         if shot.is_none_or(|shot| process.take_shot(shot, &mut info)) {
@@ -593,7 +623,7 @@ pub fn discard(process: &Process, signals: u64) {
             }
         }
     });
-    for Message { info, shot } in shots {
+    for Message { info, shot, .. } in shots {
         if let Some(shot) = shot {
             process.drop_shot(shot, &info);
         }
@@ -621,10 +651,7 @@ fn notify_parent_of_stop(child: &Process, code: i32, signal: Signal) {
 pub fn pending() -> bool {
     let current = current();
     let thread = current.thread();
-    if thread
-        .exit_requested
-        .load(core::sync::atomic::Ordering::Acquire)
-    {
+    if thread.exit_requested.load(Ordering::Acquire) {
         return true;
     }
     let process = thread.process();
@@ -741,10 +768,7 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
     let thread = current.thread();
     let process = thread.process();
     loop {
-        if thread
-            .exit_requested
-            .load(core::sync::atomic::Ordering::Acquire)
-        {
+        if thread.exit_requested.load(Ordering::Acquire) {
             return Outcome::ExitThread(super::ExitStatus::Exited(0));
         }
         match process.life() {
@@ -772,7 +796,7 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             break;
         };
         let signal = signal_of(&info);
-        match action(&process.signal_handlers(), signal) {
+        match action(process, signal) {
             Action::Ignore => {}
             Action::Stop => {
                 if signal == Signal::SIGSTOP || !orphaned(process.group().pgid) {
@@ -981,9 +1005,7 @@ fn wait_while_frozen(thread: &Thread) {
 /// Whether `thread`, which is the caller, has no more to do in user mode, at
 /// least for now: it or its process ends or stops.
 pub(crate) fn ends(thread: &Thread) -> bool {
-    thread
-        .exit_requested
-        .load(core::sync::atomic::Ordering::Acquire)
+    thread.exit_requested.load(Ordering::Acquire)
         || thread.process().life() != Life::Running
         || deadly(thread).is_some()
 }
@@ -1003,10 +1025,12 @@ fn deadly(thread: &Thread) -> Option<Signal> {
     if set == 0 {
         return None;
     }
-    let handlers = thread.process().signal_handlers();
     (1..=NSIG as u32).map(Signal).find(|&signal| {
         set & bit(signal) != 0
-            && matches!(action(&handlers, signal), Action::Terminate { core: false })
+            && matches!(
+                action(thread.process(), signal),
+                Action::Terminate { core: false }
+            )
     })
 }
 

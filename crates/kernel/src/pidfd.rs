@@ -3,11 +3,13 @@
 //! that has ended whoever gets the id next.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::fmt::Write;
 
 use abi::{Errno, OpenFlags};
 use vfs::{AnonymousInode, Dev, FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{
+    namespace::PidNs,
     process::{current, Life, Pid, Process, ThreadEnd},
     sched::Task,
 };
@@ -30,6 +32,13 @@ impl Target {
             Target::Process(process) if !process.reaped() => Ok(process),
             Target::Thread(process, end) if !end.is_done() => Ok(process),
             _ => Err(Errno::ESRCH),
+        }
+    }
+
+    /// The pid namespace it is in, or was.
+    pub fn pid_ns(&self) -> &PidNs {
+        match self {
+            Target::Process(process) | Target::Thread(process, _) => process.pid_ns(),
         }
     }
 
@@ -121,8 +130,16 @@ impl FileOps for PidFd {
     }
 
     fn fdinfo(&self) -> String {
-        let id = self.target.id().unwrap_or(-1);
-        format!("Pid:\t{id}\nNSpid:\t{id}\n")
+        let Some(id) = self.target.id() else {
+            return "Pid:\t-1\nNSpid:\t-1\n".into();
+        };
+        let reader = current().process().pid_ns().clone();
+        let numbers = self.target.pid_ns().numbers_from(&reader, id);
+        let mut text = format!("Pid:\t{}\nNSpid:", numbers[0]);
+        for number in numbers {
+            let _ = write!(text, "\t{number}");
+        }
+        text + "\n"
     }
 
     fn inode(&self) -> AnonymousInode {

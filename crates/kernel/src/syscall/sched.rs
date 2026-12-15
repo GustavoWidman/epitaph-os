@@ -317,7 +317,7 @@ fn threads(which: u32, who: i32) -> Result<Vec<Arc<Task>>> {
         PRIO_PGRP => {
             let pgid = match who {
                 0 => current().process().group().pgid,
-                pgid => pgid,
+                pgid => process::named(pgid).ok_or(Errno::ESRCH)?,
             };
             process::for_each(|process| {
                 if process.group().pgid == pgid {

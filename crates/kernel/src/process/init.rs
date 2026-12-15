@@ -14,7 +14,7 @@ use crate::{
     ipc::Namespace,
     kprintln,
     mm::paging::MapError,
-    namespace::Namespaces,
+    namespace::{Identity, Namespaces},
     percpu::CpuSet,
     sched::{self, Task},
 };
@@ -81,7 +81,7 @@ pub(crate) fn orphan(
         signal_handlers: SignalHandlers::new(),
         ipc: Namespace::new(),
     };
-    let process = Process::new(pid, birth);
+    let process = Process::new(Identity::of_host(pid), birth);
     let thread = Thread::new(
         pid,
         process.clone(),

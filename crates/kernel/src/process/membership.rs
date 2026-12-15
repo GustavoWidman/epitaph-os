@@ -110,6 +110,9 @@ impl Process {
     pub(crate) fn remove_thread(&self, task: &Arc<Task>, thread: &Thread) -> bool {
         self.with_place(|threads, place| {
             threads.retain(|other| !Arc::ptr_eq(other, task));
+            if thread.tid() != self.pid {
+                self.pid_ns().let_go(thread.tid());
+            }
             self.keep_usage(task);
             let last = threads.is_empty();
             if let Some(tree) = place.tree {
@@ -137,6 +140,7 @@ impl Process {
         // Under the lock of the search that opens a pidfd for a thread id,
         // so that none comes to name the id the thread gives up.
         self.with_place(|_, place| {
+            self.pid_ns().let_go(thread.tid());
             thread.tid.store(self.pid, Ordering::Relaxed);
             thread.finish_end();
             if let Some(tree) = place.tree {

@@ -83,7 +83,7 @@ pub fn execve(
 
     let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
     if robust_list != 0 {
-        futex::leave_robust(&thread.mm(), thread.tid() as u32, robust_list);
+        futex::leave_robust(&thread.mm(), thread.shown_tid() as u32, robust_list);
     }
     let mm = Mm::new(image.address_space);
     mm.activate();

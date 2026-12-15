@@ -1,11 +1,11 @@
 //! `clone`: new threads and processes. `fork`, `vfork`, `posix_spawn` and
 //! `pthread_create` all arrive here.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use abi::{CloneFlags, Errno, OpenFlags, Signal};
-use cred::Capability;
+use cred::{Capability, Cred};
 
 use super::{
     current,
@@ -18,7 +18,7 @@ use super::{
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     mm::VirtAddr,
-    namespace,
+    namespace::{self, PidNs},
     pidfd::{self, PidFd},
     sched,
     terminal::job,
@@ -48,12 +48,11 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
 const NAMESPACES: u64 = CloneFlags::CLONE_NEWCGROUP.0
     | CloneFlags::CLONE_NEWUTS.0
     | CloneFlags::CLONE_NEWIPC.0
-    | CloneFlags::CLONE_NEWPID.0
     | CloneFlags::CLONE_NEWNET.0
     | CloneFlags::CLONE_NEWTIME.0;
 
 /// A `clone` or `clone3` request in one form.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CloneArgs {
     /// Flags without the exit signal.
     pub flags: u64,
@@ -66,8 +65,8 @@ pub struct CloneArgs {
     pub tls: u64,
     /// Where `CLONE_PIDFD` writes the descriptor.
     pub pidfd: u64,
-    /// The id the child must have.
-    pub tid: Option<Pid>,
+    /// The numbers the child must have, from its own pid namespace up.
+    pub tids: Vec<Pid>,
     /// The directory of the child's control group, for `CLONE_INTO_CGROUP`.
     pub cgroup: i32,
 }
@@ -90,7 +89,9 @@ impl CloneArgs {
         if self.flags & apart != 0 && self.has(CloneFlags::CLONE_FS) {
             return Err(Errno::EINVAL);
         }
-        if self.has(CloneFlags::CLONE_NEWUSER) && self.has(CloneFlags::CLONE_THREAD) {
+        // Threads of one process are in the same.
+        let of_process = CloneFlags::CLONE_NEWUSER.0 | CloneFlags::CLONE_NEWPID.0;
+        if self.flags & of_process != 0 && self.has(CloneFlags::CLONE_THREAD) {
             return Err(Errno::EINVAL);
         }
         if self.has(CloneFlags::CLONE_SIGHAND) && !self.has(CloneFlags::CLONE_VM) {
@@ -99,7 +100,9 @@ impl CloneArgs {
         if self.has(CloneFlags::CLONE_THREAD) && !self.has(CloneFlags::CLONE_SIGHAND) {
             return Err(Errno::EINVAL);
         }
-        if self.has(CloneFlags::CLONE_PARENT) && current().process().pid() == 1 {
+        // The siblings of the first process of a pid namespace would have
+        // nobody to take their orphans.
+        if self.has(CloneFlags::CLONE_PARENT) && current().process().spared() {
             return Err(Errno::EINVAL);
         }
         if self.has(CloneFlags::CLONE_PIDFD)
@@ -153,18 +156,17 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     } else {
         Arc::new(fs.fork())
     };
-    let namespaces = thread.namespaces().with_new(args.flags, &cred, &fs)?;
-
-    let number = match args.tid {
-        Some(pid) => {
-            if !cred.capable(Capability::CheckpointRestore) && !cred.capable(Capability::SysAdmin) {
-                return Err(Errno::EPERM);
-            }
-            pid::claim(pid)?
-        }
-        None => pid::allocate()?,
-    };
-    let tid = number.get();
+    let namespaces = thread
+        .namespaces()
+        .with_new(args.flags, &cred, &fs, parent.pid_ns())?;
+    let pid_ns = &namespaces.pids;
+    if sibling && pid_ns != parent.pid_ns() {
+        return Err(Errno::EINVAL);
+    }
+    may_number(&thread.cred(), pid_ns, args.tids.len())?;
+    let number = pid::born_in(pid_ns, &args.tids)?;
+    let identity = number.identity().clone();
+    let tid = identity.pid();
     let (process, family_parent) = if sibling {
         (parent.clone(), None)
     } else {
@@ -192,7 +194,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             signal_handlers: handlers,
             ipc: parent.ipc(),
         };
-        let child = Process::new(tid, birth);
+        let child = Process::new(identity.clone(), birth);
         job::inherit(parent, &child);
         child.oom.inherit(&parent.oom);
         // The death signal starts afresh.
@@ -265,24 +267,32 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         pidfd.keep();
     }
     // As on Linux, an address that takes no id only goes without it.
-    let tid_bytes = tid.to_ne_bytes();
+    let tid_bytes = identity.own().to_ne_bytes();
     if args.has(CloneFlags::CLONE_CHILD_SETTID) {
         let _ = mm.with(|space| space.copy_to_user(VirtAddr::new(args.child_tid), &tid_bytes));
     }
     if args.has(CloneFlags::CLONE_PARENT_SETTID) {
-        let _ = uaccess::write(args.parent_tid, &tid);
+        let _ = uaccess::write(args.parent_tid, &identity.shown(parent.pid_ns()));
     }
     // The thread joins its process before it can run on another CPU. An
     // `exit_group` that went over the threads before this one joined left
     // it to see the exit on its way to user mode.
     match family_parent {
         Some(family_parent) => {
+            process.hold_numbers();
+            if identity.is_reaper() {
+                identity.ns().set_reaper(&process);
+            }
             join_family(&process, family_parent, parent);
-            if birthplace.add_process(thread, &process, &task) {
+            let condemned = birthplace.add_process(thread, &process, &task);
+            if condemned || identity.ns().is_closed() {
                 let _ = signal::send_process(&process, signal::info(Signal::SIGKILL, SI_KERNEL));
             }
         }
-        None => birthplace.add_thread(thread, &task),
+        None => {
+            identity.ns().hold(tid);
+            birthplace.add_thread(thread, &task);
+        }
     }
     drop(number);
     if matches!(process.life(), Life::Exiting(_)) || process.membership().freezing() {
@@ -296,7 +306,19 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         let over = || (vfork.is_done() || matches!(parent.life(), Life::Exiting(_))).then_some(());
         thread.while_resting(|| vfork.finished.wait_until(over));
     }
-    Ok(tid)
+    Ok(identity.shown(parent.pid_ns()))
+}
+
+/// `EPERM` unless a caller with `cred` may choose numbers in `levels` pid
+/// namespaces from `ns` up.
+fn may_number(cred: &Cred, ns: &PidNs, levels: usize) -> Result<(), Errno> {
+    let up = core::iter::successors(Some(ns), |ns| ns.parent());
+    for ns in up.take(levels) {
+        if !cred.capable_in(ns.owner(), Capability::CheckpointRestore) {
+            cred.require_in(ns.owner(), Capability::SysAdmin)?;
+        }
+    }
+    Ok(())
 }
 
 /// Makes `child` a child of `parent`, which is `caller` or, with

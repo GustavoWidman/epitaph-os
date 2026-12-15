@@ -451,11 +451,13 @@ fn uptime() -> String {
 }
 
 fn loadavg() -> String {
-    let (mut count, mut last) = (0, 0);
+    let (mut count, mut highest) = (0, 0);
     process::for_each(|process| {
         count += 1;
-        last = last.max(process.pid());
+        highest = highest.max(process.pid());
     });
+    let last = process::current().process().pid_ns().last();
+    let last = last.unwrap_or(highest);
     format!("0.00 0.00 0.00 1/{count} {last}\n")
 }
 

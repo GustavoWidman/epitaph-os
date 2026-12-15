@@ -669,8 +669,8 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
         }
         FcntlCmd::F_GETOWN => Ok(match sigio::owner(&*files.get(fd)?) {
             Owner::Nobody => 0,
-            Owner::Process(pid, _) => pid as u64,
-            Owner::Group(pgid) => i64::from(-pgid) as u64,
+            Owner::Process(pid, _) => process::shown(pid) as u64,
+            Owner::Group(pgid) => i64::from(-process::shown(pgid)) as u64,
         }),
         FcntlCmd::F_SETOWN_EX => {
             let file = files.get(fd)?;
@@ -687,8 +687,8 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
         FcntlCmd::F_GETOWN_EX => {
             let owner = match sigio::owner(&*files.get(fd)?) {
                 Owner::Nobody => [F_OWNER_PID, 0],
-                Owner::Process(pid, _) => [F_OWNER_PID, pid],
-                Owner::Group(pgid) => [F_OWNER_PGRP, pgid],
+                Owner::Process(pid, _) => [F_OWNER_PID, process::shown(pid)],
+                Owner::Group(pgid) => [F_OWNER_PGRP, process::shown(pgid)],
             };
             uaccess::write(arg, &owner)?;
             Ok(0)
@@ -706,11 +706,12 @@ const F_OWNER_PID: i32 = 1;
 const F_OWNER_PGRP: i32 = 2;
 
 fn owner_process(pid: i32) -> Result<Owner> {
-    let process = process::find(pid).ok_or(Errno::ESRCH)?;
-    Ok(Owner::Process(pid, Arc::downgrade(&process)))
+    let process = process::find_here(pid).ok_or(Errno::ESRCH)?;
+    Ok(Owner::Process(process.pid(), Arc::downgrade(&process)))
 }
 
 fn owner_group(pgid: i32) -> Result<Owner> {
+    let pgid = process::named(pgid).ok_or(Errno::ESRCH)?;
     let mut found = false;
     process::for_each(|process| found |= process.group().pgid == pgid);
     found.then_some(Owner::Group(pgid)).ok_or(Errno::ESRCH)

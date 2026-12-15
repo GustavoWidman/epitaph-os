@@ -104,10 +104,10 @@ fn members(id: Id, threads: bool) -> String {
         process.with_threads(|tasks| {
             if threads {
                 for thread in tasks.iter().filter_map(|task| task.user()) {
-                    let _ = writeln!(text, "{}", thread.tid());
+                    let _ = writeln!(text, "{}", process::shown(thread.tid()));
                 }
             } else if !tasks.is_empty() {
-                let _ = writeln!(text, "{}", process.pid());
+                let _ = writeln!(text, "{}", process::shown(process.pid()));
             }
         });
     });
@@ -302,11 +302,12 @@ fn attach(id: Id, data: &[u8], cred: &Cred, thread: bool) -> Result<(), Errno> {
     Ok(())
 }
 
-/// The process of thread `tid`, or the caller's for 0.
+/// The process of the thread the caller knows as `tid`, or its own for 0.
 fn named(tid: Pid) -> Result<Arc<Process>, Errno> {
     if tid == 0 {
         return Ok(process::current().process().clone());
     }
+    let tid = process::named(tid).ok_or(Errno::ESRCH)?;
     process::find(tid)
         .or_else(|| process::find_thread_end(tid).map(|(process, _)| process))
         .ok_or(Errno::ESRCH)

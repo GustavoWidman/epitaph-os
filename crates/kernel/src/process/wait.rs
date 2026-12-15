@@ -49,6 +49,7 @@ pub enum Event {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Waited {
+    /// The child, as the caller knows it.
     pub pid: Pid,
     pub uid: u32,
     pub event: Event,
@@ -129,7 +130,7 @@ fn scan(
         release(&child);
     }
     Ok(Some(Waited {
-        pid: child.pid,
+        pid: child.identity.shown(process.pid_ns()),
         uid: child.cred().uid,
         event,
         usage: child.usage_with_children(),

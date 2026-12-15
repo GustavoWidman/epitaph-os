@@ -208,7 +208,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         b"ramfs" => Tmpfs::ramfs(next_dev(), Arc::new(Kernel), &process::cred()),
         b"sysfs" => sysfs::SysFs::new(),
         b"devpts" => devpts::DevPts::new(next_dev(), options)?,
-        b"proc" => procfs::ProcFs::new(),
+        b"proc" => procfs::ProcFs::new(process::current().process().pid_ns().clone()),
         b"cgroup2" => cgroup::files::filesystem(next_dev, options, &process::cred())?,
         b"mqueue" => current().process().ipc().mqueue.clone(),
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),

@@ -243,7 +243,7 @@ impl Terminal {
 /// Sends `signal` from a terminal to a process group.
 fn signal_group(group: Option<Pid>, signal: Signal) {
     if let Some(pgid) = group {
-        let _ = signal::send_group(pgid, Some(signal::info(signal, SI_KERNEL)), false);
+        let _ = signal::send_group(pgid, Some(signal::info(signal, SI_KERNEL).into()), false);
     }
 }
 
@@ -454,14 +454,14 @@ impl Terminal {
             }
             Ioctl::TIOCGPGRP => {
                 // No foreground group reads as 0.
-                let group = self.state.lock().foreground().unwrap_or(0);
-                uaccess::write(arg, &group)?;
+                let group = self.state.lock().foreground();
+                uaccess::write(arg, &group.map_or(0, process::shown))?;
             }
             Ioctl::TIOCSPGRP => job::set_foreground(self, arg)?,
             Ioctl::TIOCSCTTY => job::take(self, file, arg == 1)?,
             Ioctl::TIOCGSID => {
                 let session = self.state.lock().session.ok_or(Errno::ENOTTY)?;
-                uaccess::write(arg, &session)?;
+                uaccess::write(arg, &process::shown(session))?;
             }
             Ioctl::TIOCEXCL => self.state.lock().exclusive = true,
             Ioctl::TIOCNXCL => self.state.lock().exclusive = false,

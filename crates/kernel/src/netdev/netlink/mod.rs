@@ -288,7 +288,7 @@ impl NetlinkSocket {
         let taken = |port: u32| sockets.iter().any(|s| s.state.lock().port == port);
         let port = match port {
             0 => {
-                let pid = current().process().pid() as u32;
+                let pid = current().process().identity().own() as u32;
                 if taken(pid) {
                     // Above any process id, as Linux's are.
                     let mut bytes = [0u8; 4];

@@ -16,7 +16,7 @@ use vfs::{Dev, FdTable, Lock, LockKind, Locks, OpenFile, Span, Whence, LAST_BYTE
 
 use crate::{
     process::{
-        current,
+        self, current,
         signal::{self, Restart},
     },
     sched::WaitQueue,
@@ -406,8 +406,17 @@ fn describe(held: &Lock<Owner>) -> Flock {
             LAST_BYTE => 0,
             last => (last - held.span.first + 1) as i64,
         },
-        l_pid: held.owner.pid,
+        l_pid: shown_owner(held.owner.pid),
         _pad2: 0,
+    }
+}
+
+/// The number of owner `pid` for the caller: -1 for a description, and 0
+/// for a process it cannot name.
+fn shown_owner(pid: i32) -> i32 {
+    match pid {
+        -1 => -1,
+        pid => process::shown(pid),
     }
 }
 
@@ -454,6 +463,10 @@ pub fn table() -> String {
                 _ => ("POSIX ", held),
             });
             for (class, held) in whole.chain(records) {
+                let owner = shown_owner(held.owner.pid);
+                if owner == 0 {
+                    continue;
+                }
                 number += 1;
                 let (dev, ino) = file.id;
                 let kind = match held.kind {
@@ -466,7 +479,7 @@ pub fn table() -> String {
                 };
                 out += &format!(
                     "{number}: {class} ADVISORY  {kind} {} {:02x}:{:02x}:{ino} {} {last}\n",
-                    held.owner.pid, dev.major, dev.minor, held.span.first
+                    owner, dev.major, dev.minor, held.span.first
                 );
             }
         }

@@ -119,15 +119,12 @@ impl CpuClock {
             _ => return Err(Errno::EINVAL),
         };
         let pid: Pid = !(id >> 3);
-        let own = pid == 0 || pid == current.thread().tid();
+        let own = pid == 0 || pid == current.thread().shown_tid();
         let of = match (id & CPUCLOCK_PERTHREAD != 0, own) {
             (true, true) => Some(own_thread()),
-            (true, false) => current.process().with_threads(|threads| {
-                let named = |task: &&Arc<Task>| task.user().is_some_and(|it| it.tid() == pid);
-                threads.iter().find(named).cloned().map(Subject::Thread)
-            }),
+            (true, false) => super::sibling(pid).map(Subject::Thread),
             (false, true) => Some(own_process()),
-            (false, false) => super::find(pid).map(Subject::Process),
+            (false, false) => super::find_here(pid).map(Subject::Process),
         };
         clock(of.ok_or(Errno::EINVAL)?, kind)
     }

@@ -12,7 +12,7 @@ use vfs::{
 
 use super::vfs;
 use crate::{
-    namespace::Namespace,
+    namespace::{Namespace, PidNs},
     process::{self, current},
     uaccess,
 };
@@ -24,6 +24,10 @@ const NS_GET_USERNS: u32 = 0xb701;
 const NS_GET_PARENT: u32 = 0xb702;
 const NS_GET_NSTYPE: u32 = 0xb703;
 const NS_GET_OWNER_UID: u32 = 0xb704;
+const NS_GET_PID_FROM_PIDNS: u32 = 0x8004_b706;
+const NS_GET_TGID_FROM_PIDNS: u32 = 0x8004_b707;
+const NS_GET_PID_IN_PIDNS: u32 = 0x8004_b708;
+const NS_GET_TGID_IN_PIDNS: u32 = 0x8004_b709;
 
 struct NsFs;
 
@@ -114,6 +118,19 @@ fn install(namespace: Namespace) -> Result<u64> {
     Ok(current().thread().files().insert(file, true)? as u64)
 }
 
+/// The thread or process that `from` calls `number`, by the number that
+/// `to` calls it or, with `whole`, its process.
+fn renumbered(from: &PidNs, to: &PidNs, number: u64, whole: bool) -> Result<u64> {
+    let number = i32::try_from(number).map_err(|_| Errno::ESRCH)?;
+    let id = from.id(number).ok_or(Errno::ESRCH)?;
+    let process = match process::find(id) {
+        Some(process) => process,
+        None => process::find_thread_end(id).ok_or(Errno::ESRCH)?.0,
+    };
+    let id = if whole { process.pid() } else { id };
+    Ok(to.number(id).ok_or(Errno::ESRCH)? as u64)
+}
+
 impl FileOps for NsFile {
     fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> Result<usize> {
         Err(Errno::EINVAL)
@@ -131,6 +148,8 @@ impl FileOps for NsFile {
     /// who has capabilities over them.
     fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> Result<u64> {
         let own = || process::cred().user_ns.clone();
+        let current = current();
+        let pid_ns = current.process().pid_ns();
         match cmd {
             NS_GET_NSTYPE => Ok(self.0.flag()),
             NS_GET_USERNS => match self.0.owner() {
@@ -144,8 +163,29 @@ impl FileOps for NsFile {
                     }
                     _ => Err(Errno::EPERM),
                 },
+                Namespace::Pid(ns) => match ns.parent() {
+                    Some(parent) if parent.is_within(pid_ns) => {
+                        install(Namespace::Pid(parent.clone()))
+                    }
+                    _ => Err(Errno::EPERM),
+                },
                 _ => Err(Errno::EINVAL),
             },
+            NS_GET_PID_FROM_PIDNS
+            | NS_GET_TGID_FROM_PIDNS
+            | NS_GET_PID_IN_PIDNS
+            | NS_GET_TGID_IN_PIDNS => {
+                let Namespace::Pid(ns) = &self.0 else {
+                    return Err(Errno::EINVAL);
+                };
+                let whole = matches!(cmd, NS_GET_TGID_FROM_PIDNS | NS_GET_TGID_IN_PIDNS);
+                match cmd {
+                    NS_GET_PID_FROM_PIDNS | NS_GET_TGID_FROM_PIDNS => {
+                        renumbered(ns, pid_ns, arg, whole)
+                    }
+                    _ => renumbered(pid_ns, ns, arg, whole),
+                }
+            }
             NS_GET_OWNER_UID => match &self.0 {
                 Namespace::User(ns) => {
                     uaccess::write(arg, &own().shown_uid(ns.owner())).map(|()| 0)

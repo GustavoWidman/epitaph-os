@@ -76,7 +76,7 @@ use crate::{
         user::{self, Access, AddressSpace, Fault, Missing},
         VirtAddr,
     },
-    namespace::Namespaces,
+    namespace::{Identity, Namespaces, PidNs},
     poll::Head,
     profile::{self, Work},
     sched::{self, Split, Task, WaitQueue},
@@ -85,9 +85,10 @@ use crate::{
     time::Instant,
 };
 
-/// A process or thread id. Thread ids and process ids share one space;
-/// a process's id is the id of its first thread.
-pub type Pid = i32;
+/// A process or thread id, as the initial pid namespace has it. Thread ids
+/// and process ids share one space; a process's id is the id of its first
+/// thread.
+pub use pids::Pid;
 
 /// The highest signal number, and the size of a signal set in bits.
 pub const NSIG: usize = 64;
@@ -100,6 +101,33 @@ static PROCESSES: IrqSpinLock<BTreeMap<Pid, Weak<Process>>> = IrqSpinLock::new(B
 
 pub fn find(pid: Pid) -> Option<Arc<Process>> {
     PROCESSES.lock().get(&pid)?.upgrade()
+}
+
+/// The process the caller knows as `number`.
+pub fn find_here(number: Pid) -> Option<Arc<Process>> {
+    find(named(number)?)
+}
+
+/// The thread of the caller's process that it knows as `number`.
+pub fn sibling(number: Pid) -> Option<Arc<Task>> {
+    let tid = named(number)?;
+    current().process().with_threads(|threads| {
+        let named = |task: &&Arc<Task>| task.user().is_some_and(|it| it.tid() == tid);
+        threads.iter().find(named).cloned()
+    })
+}
+
+/// The id of what the caller knows as `number`.
+pub fn named(number: Pid) -> Option<Pid> {
+    current().process().pid_ns().id(number)
+}
+
+/// The number the caller knows `pid` by; 0 for what it cannot name. A
+/// kernel thread knows the id itself.
+pub fn shown(pid: Pid) -> Pid {
+    let task = sched::current();
+    let process = task.user().map(Thread::process);
+    process.map_or(pid, |process| process.pid_ns().shown(pid))
 }
 
 /// The first process past `pid` that has not been reaped, in pid order,
@@ -207,6 +235,7 @@ pub fn group_exists(pgid: Pid, sid: Option<Pid>) -> bool {
 pub(crate) fn release(process: &Process) {
     let reaped = process.reaped.load(Ordering::Relaxed);
     assert!(!reaped, "process {} was reaped twice", process.pid);
+    process.give_up_numbers();
     PROCESSES.lock().remove(&process.pid);
     process.leave_group();
     drop(process.counted.lock().take());
@@ -312,6 +341,14 @@ impl Family {
 /// A thread group.
 pub struct Process {
     pid: Pid,
+    /// Its numbers in the pid namespaces that can name it.
+    identity: Identity,
+    /// The process holds its numbers and those of its group and session.
+    /// Written under the lock of `group`.
+    holds_numbers: AtomicBool,
+    /// Signals without a handler do nothing to the first process of a pid
+    /// namespace, but for a kill or stop from outside.
+    spared: AtomicBool,
     family: IrqSpinLock<Family>,
     group: IrqSpinLock<Group>,
     /// The first thread's credentials.
@@ -397,8 +434,9 @@ pub struct Controls {
 pub const ADDR_NO_RANDOMIZE: u32 = 0x004_0000;
 
 impl Process {
-    /// A process with `pid` that nothing finds until [`Process::publish`].
-    fn new(pid: Pid, birth: Birth) -> Arc<Process> {
+    /// The process `identity` names, that nothing finds until
+    /// [`Process::publish`].
+    fn new(identity: Identity, birth: Birth) -> Arc<Process> {
         let Birth {
             parent,
             exit_signal,
@@ -411,7 +449,10 @@ impl Process {
             ipc,
         } = birth;
         Arc::new(Process {
-            pid,
+            pid: identity.pid(),
+            holds_numbers: AtomicBool::new(false),
+            spared: AtomicBool::new(identity.own() == pids::REAPER),
+            identity,
             family: IrqSpinLock::new(Family {
                 parent,
                 exit_signal,
@@ -459,13 +500,63 @@ impl Process {
         self.pid
     }
 
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    /// The pid namespace the process is in.
+    #[inline]
+    pub fn pid_ns(&self) -> &PidNs {
+        self.identity.ns()
+    }
+
+    /// Whether the process is the first of its pid namespace and has not
+    /// lost what that spares it.
+    pub fn spared(&self) -> bool {
+        self.spared.load(Ordering::Relaxed)
+    }
+
+    /// Keeps the numbers the process has, and those of its group and
+    /// session, in use until [`Process::give_up_numbers`].
+    fn hold_numbers(&self) {
+        let ns = self.pid_ns();
+        if ns.is_initial() {
+            return;
+        }
+        let group = self.group.lock();
+        for pid in [self.pid, group.pgid, group.sid] {
+            ns.hold(pid);
+        }
+        self.holds_numbers.store(true, Ordering::Relaxed);
+    }
+
+    fn give_up_numbers(&self) {
+        let group = {
+            let group = self.group.lock();
+            if !self.holds_numbers.swap(false, Ordering::Relaxed) {
+                return;
+            }
+            *group
+        };
+        for pid in [self.pid, group.pgid, group.sid] {
+            self.pid_ns().let_go(pid);
+        }
+    }
+
+    /// Has the process look again at what its children, or the rest of its
+    /// pid namespace, do.
+    pub fn look_after_children(&self) {
+        self.child_events.wake_all();
+    }
+
     pub fn parent(&self) -> Option<Arc<Process>> {
         self.family.lock().parent.upgrade()
     }
 
-    /// The parent's pid, 0 for init.
-    pub fn ppid(&self) -> Pid {
-        self.parent().map_or(0, |parent| parent.pid)
+    /// The number of the parent in `ns`: 0 for init, and for a parent
+    /// outside.
+    pub fn ppid(&self, ns: &PidNs) -> Pid {
+        self.parent().map_or(0, |parent| parent.identity.shown(ns))
     }
 
     /// Whether `child` is one of this process's children.
@@ -482,7 +573,15 @@ impl Process {
     }
 
     pub fn set_group(&self, group: Group) {
-        *self.group.lock() = group;
+        let mut current = self.group.lock();
+        let old = core::mem::replace(&mut *current, group);
+        if self.holds_numbers.load(Ordering::Relaxed) {
+            let ns = self.pid_ns();
+            ns.hold(group.pgid);
+            ns.hold(group.sid);
+            ns.let_go(old.pgid);
+            ns.let_go(old.sid);
+        }
     }
 
     /// The ABI the process's image speaks, which `execve` sets.
@@ -872,6 +971,11 @@ impl Thread {
 
     pub fn tid(&self) -> Pid {
         self.tid.load(Ordering::Relaxed)
+    }
+
+    /// The thread's id in its own pid namespace.
+    pub fn shown_tid(&self) -> Pid {
+        self.process.pid_ns().shown(self.tid())
     }
 
     /// The thread's name, without its NUL.
