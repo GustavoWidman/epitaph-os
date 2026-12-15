@@ -91,7 +91,18 @@ impl Path {
     /// Whether the location takes no changes, because of its filesystem or
     /// of the mount it is seen through.
     pub fn read_only(&self) -> bool {
-        self.mount_flags().contains(MountFlags::RDONLY) || self.mount.fs.read_only()
+        self.mount_flags().contains(MountFlags::RDONLY) || self.filesystem_read_only()
+    }
+
+    /// Whether the filesystem takes no changes, whichever mount it is seen
+    /// through.
+    pub fn filesystem_read_only(&self) -> bool {
+        self.mount.fs.read_only()
+    }
+
+    /// Lets the filesystem take changes again, or stops it.
+    pub fn remount_filesystem(&self, read_only: bool) -> Result<()> {
+        self.mount.fs.remount(read_only)
     }
 
     /// What the mount the location is in does not let its files do.

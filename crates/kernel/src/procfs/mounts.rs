@@ -80,7 +80,7 @@ pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
             shared(&mount, root),
             mount.filesystem_name(),
             source(&mount),
-            mode(mount.filesystem().read_only()),
+            mode(mount.filesystem_read_only()),
             mount.filesystem().options()
         );
     }
