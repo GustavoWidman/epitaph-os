@@ -1,0 +1,52 @@
+//! The files of `/proc` that take writes, and that no others can be made.
+
+use std::fmt::Display;
+use std::fs;
+use std::io::ErrorKind;
+
+use cases::fail;
+use cases::identity::expect;
+use cases::raw::{call, Sys, EACCES, EINVAL};
+
+const PR_SET_DUMPABLE: u64 = 4;
+
+fn must<T>(result: Result<T, impl Display>, what: &str) -> T {
+    result.unwrap_or_else(|err| fail(format!("{what} failed: {err}")))
+}
+
+fn main() {
+    let made = fs::write("/proc/sys/vm/nothing", "1").map_err(|err| err.kind());
+    expect(made, Err(ErrorKind::NotFound), "a new file in /proc");
+    let count = "/proc/sys/vm/max_map_count";
+    let before = must(fs::read_to_string(count), count);
+    must(fs::write(count, "70000\n"), count);
+    expect(
+        fs::read_to_string(count).ok(),
+        Some("70000\n".into()),
+        count,
+    );
+    must(fs::write(count, before), count);
+
+    let adjust = "/proc/self/oom_score_adj";
+    expect(
+        fs::read_to_string(adjust).ok(),
+        Some("0\n".into()),
+        "the score a process starts with",
+    );
+    must(fs::write(adjust, "-500"), adjust);
+    let child = std::process::Command::new("/bin/cat").arg(adjust).output();
+    let inherited = must(child, "cat").stdout;
+    expect(inherited, b"-500\n".to_vec(), "the score a child has");
+    let wrong = fs::write(adjust, "1001").map_err(|err| err.raw_os_error());
+    expect(wrong, Err(Some(EINVAL)), "a score out of range");
+    // Without privileges a process may only go up from what it was given.
+    cases::identity::isolated(|| {
+        cases::identity::become_user(1000, 1000, &[]);
+        must(call(Sys::prctl, [PR_SET_DUMPABLE, 1]), "prctl");
+        must(fs::write(adjust, "200"), "a higher score");
+        must(fs::write(adjust, "-500"), "the score it was given");
+        let lower = fs::write(adjust, "-501").map_err(|err| err.raw_os_error());
+        expect(lower, Err(Some(EACCES)), "a lower score");
+    });
+    must(fs::write(adjust, "0"), adjust);
+}
