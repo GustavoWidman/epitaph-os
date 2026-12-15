@@ -17,7 +17,7 @@ use crate::{
     mm::{VirtAddr, PAGE_SIZE},
     pipe,
     process::{self, capable, current, Life, Mm, Pid, Process, Thread},
-    sched::Task,
+    sched::{State, Task},
     terminal::job,
     time::user_hz_ticks,
 };
@@ -307,9 +307,12 @@ fn user_bytes(
     })
 }
 
-/// The one-letter state `stat` and `status` show.
+/// The one-letter state `stat` and `status` show: while the process runs,
+/// whether its first thread does.
 fn state(process: &Process) -> (char, &'static str) {
+    let runs = |task: &Task| matches!(task.state(), State::Running | State::Runnable);
     match process.life() {
+        Life::Running if leader(process).is_ok_and(|task| runs(&task)) => ('R', "R (running)"),
         Life::Running => ('S', "S (sleeping)"),
         Life::Stopped(_) => ('T', "T (stopped)"),
         Life::Exiting(_) => ('R', "R (running)"),
