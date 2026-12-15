@@ -67,8 +67,8 @@ numbers! {
     getresgid 120 150
     getresuid 118 148
     getrusage 98 165
-    getsockopt 55 209
     getsid 124 156
+    getsockopt 55 209
     gettid 186 178
     gettimeofday 96 169
     getuid 102 174
@@ -193,6 +193,7 @@ numbers! {
     times 100 153
     truncate 76 45
     umount2 166 39
+    uname 63 160
     unlinkat 263 35
     unshare 272 97
     utimensat 280 88
@@ -261,6 +262,7 @@ pub const ELOOP: i32 = 40;
 pub const ENOMSG: i32 = 42;
 pub const EIDRM: i32 = 43;
 pub const ENODATA: i32 = 61;
+pub const EUSERS: i32 = 87;
 pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
 pub const ETIMEDOUT: i32 = 110;
