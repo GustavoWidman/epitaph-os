@@ -5,9 +5,10 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 
 use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use cred::{Capability, Cred, UserNs};
+use overlay::options::{Asked, Value};
 use vfs::{
     FileOps, FileSystem, FileType, MountFlags, MountNs, NewMount, OpenFile, Path, PollEvents,
-    Propagation,
+    Propagation, SleepyMutex,
 };
 
 use super::{read_path, with_caller, Result};
@@ -17,9 +18,7 @@ use crate::{
     mm::PAGE_SIZE,
     namespace::{CgroupNs, Net},
     process::{self, current},
-    procfs,
-    sync::IrqSpinLock,
-    uaccess,
+    procfs, uaccess,
 };
 
 const MNT_FORCE: u32 = 1;
@@ -239,7 +238,7 @@ fn mount_flags(flags: u64) -> MountFlags {
 /// that show the host.
 fn owner_of(kind: &[u8], cred: &Cred) -> UserNs {
     match kind {
-        b"tmpfs" | b"ramfs" | b"devpts" => cred.user_ns.clone(),
+        b"tmpfs" | b"ramfs" | b"devpts" | b"overlay" => cred.user_ns.clone(),
         b"proc" => current().process().pid_ns().owner().clone(),
         b"cgroup2" => CgroupNs::current().origin.owner.clone(),
         b"mqueue" => ipc::Namespace::current().origin.owner.clone(),
@@ -257,8 +256,10 @@ fn filesystem(
 ) -> Result<Arc<dyn FileSystem>> {
     let cred = process::cred();
     cred.require_in(&owner_of(kind, &cred), Capability::SysAdmin)?;
-    if kind != b"ext4" {
-        return fs::filesystem(kind, options);
+    match kind {
+        b"ext4" => {}
+        b"overlay" => return fs::overlay(Asked::parse(options, &layer)?, &cred),
+        _ => return fs::filesystem(kind, options),
     }
     let source = source.unwrap_or_default();
     let device = named(AT_FDCWD, source, AtFlags::empty())?;
@@ -269,6 +270,11 @@ fn filesystem(
     let device = crate::block::device(meta.rdev).ok_or(Errno::ENXIO)?;
     let name = String::from_utf8_lossy(source).into_owned();
     Ok(fs::ext4::mount(device, name, read_only)?)
+}
+
+/// The file a layer of an overlay is named by.
+fn layer(path: &[u8]) -> Result<Path> {
+    named(AT_FDCWD, path, AtFlags::empty())
 }
 
 /// What `new` is mounted with in `mounts`. A namespace that is not the
@@ -386,8 +392,9 @@ pub fn move_mount(from_dirfd: i32, from: u64, to_dirfd: i32, to: u64, flags: u32
     Ok(0)
 }
 
-/// A filesystem being set up: what `fsopen` and `fspick` open.
-struct Setup(IrqSpinLock<SetupState>);
+/// A filesystem being set up: what `fsopen` and `fspick` open. Finding the
+/// layers of an overlay and making a filesystem may sleep.
+struct Setup(SleepyMutex<SetupState>);
 
 #[derive(Default)]
 struct SetupState {
@@ -397,6 +404,8 @@ struct SetupState {
     source: Option<Vec<u8>>,
     /// The options so far, each with a comma before it.
     options: Vec<u8>,
+    /// Those of an overlay.
+    overlay: Asked,
     read_only: bool,
     phase: Phase,
 }
@@ -432,7 +441,7 @@ impl FileOps for Setup {
 }
 
 fn install_setup(state: SetupState, cloexec: bool) -> Result {
-    let setup = Arc::new(Setup(IrqSpinLock::new(state)));
+    let setup = Arc::new(Setup(SleepyMutex::new(state)));
     let file = OpenFile::anonymous(setup, OpenFlags::O_RDWR)?;
     Ok(current().thread().files().insert(file, cloexec)? as u64)
 }
@@ -444,7 +453,7 @@ pub fn fsopen(kind: u64, flags: u32) -> Result {
         return Err(Errno::EINVAL);
     }
     let kind = uaccess::read_c_string(kind, PAGE_SIZE)?;
-    if kind != b"ext4" && !fs::has_type(&kind) {
+    if !fs::has_type(&kind) {
         return Err(Errno::ENODEV);
     }
     let state = SetupState {
@@ -498,15 +507,17 @@ fn setup_of(file: &OpenFile) -> Result<Arc<Setup>> {
 }
 
 /// `fsconfig`: takes an option for the filesystem `fd` sets up, or makes or
-/// changes it with those it took, which is when a wrong one fails. No
-/// filesystem here has an option that is a blob, a path or a descriptor.
+/// changes it with those it took, which is when a wrong one fails. Those of
+/// an overlay fail at once; its layers may be descriptors. No other
+/// filesystem has an option that is a blob, a path or a descriptor.
 pub fn fsconfig(fd: i32, command: u32, key: u64, value: u64, aux: i32) -> Result {
     let absent = |argument: u64| argument == 0;
     let well_formed = fd >= 0
         && match command {
             FSCONFIG_SET_FLAG => !absent(key) && absent(value) && aux == 0,
             FSCONFIG_SET_STRING => !absent(key) && !absent(value) && aux == 0,
-            2..=FSCONFIG_SET_FD => !absent(key),
+            FSCONFIG_SET_FD => !absent(key) && absent(value) && aux >= 0,
+            2..FSCONFIG_SET_FD => !absent(key),
             FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL | FSCONFIG_CMD_RECONFIGURE => {
                 absent(key) && absent(value) && aux == 0
             }
@@ -519,8 +530,15 @@ pub fn fsconfig(fd: i32, command: u32, key: u64, value: u64, aux: i32) -> Result
     let setup = setup_of(&file)?;
     let read = |address| uaccess::read_c_string(address, 256);
     match command {
-        FSCONFIG_SET_FLAG => setup.take(&read(key)?, None)?,
-        FSCONFIG_SET_STRING => setup.take(&read(key)?, Some(&read(value)?))?,
+        FSCONFIG_SET_FLAG => setup.take(&read(key)?, Value::None)?,
+        FSCONFIG_SET_STRING => setup.take(&read(key)?, Value::Text(&read(value)?))?,
+        FSCONFIG_SET_FD => {
+            let key = read(key)?;
+            let file = current().thread().files().get(aux)?;
+            let path = file.path().cloned().ok_or(Errno::EINVAL)?;
+            let name = path.name_from(&current().thread().fs().root());
+            setup.take(&key, Value::File(path, name))?;
+        }
         FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL => setup.create()?,
         FSCONFIG_CMD_RECONFIGURE => {
             may_rearrange()?;
@@ -532,22 +550,30 @@ pub fn fsconfig(fd: i32, command: u32, key: u64, value: u64, aux: i32) -> Result
 }
 
 impl Setup {
-    fn take(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    fn take(&self, key: &[u8], value: Value) -> Result<()> {
         let mut state = self.0.lock();
         if !matches!(state.phase, Phase::Open) {
             return Err(Errno::EBUSY);
         }
         match (key, value) {
-            (b"ro", None) => state.read_only = true,
-            (b"rw", None) => state.read_only = false,
-            (b"source", Some(source)) if state.source.is_none() => {
+            (b"ro", Value::None) => state.read_only = true,
+            (b"rw", Value::None) => state.read_only = false,
+            (b"source", Value::Text(source)) if state.source.is_none() => {
                 state.source = Some(source.to_vec());
             }
             (b"source", _) => return Err(Errno::EINVAL),
-            _ => {
+            (key, value) if state.kind == b"overlay" => {
+                // One that is mounted keeps its options.
+                if state.picked.is_some() {
+                    return Err(Errno::EINVAL);
+                }
+                state.overlay.take(key, value, &layer)?;
+            }
+            (_, Value::File(..)) => return Err(Errno::EINVAL),
+            (key, value) => {
                 state.options.push(b',');
                 state.options.extend_from_slice(key);
-                if let Some(value) = value {
+                if let Value::Text(value) = value {
                     state.options.push(b'=');
                     state.options.extend_from_slice(value);
                 }
@@ -568,6 +594,7 @@ impl Setup {
             picked: state.picked.clone(),
             source: state.source.clone(),
             options: state.options.get(1..).unwrap_or_default().to_vec(),
+            overlay: core::mem::take(&mut state.overlay),
             read_only: state.read_only,
             phase: Phase::Open,
         })
@@ -578,12 +605,18 @@ impl Setup {
         if state.picked.is_some() {
             return Err(Errno::EBUSY);
         }
-        let made = filesystem(
-            &state.kind,
-            state.source.as_deref(),
-            &state.options,
-            state.read_only,
-        )?;
+        let made = if state.kind == b"overlay" {
+            let cred = process::cred();
+            cred.require_here(Capability::SysAdmin)?;
+            fs::overlay(state.overlay, &cred)?
+        } else {
+            filesystem(
+                &state.kind,
+                state.source.as_deref(),
+                &state.options,
+                state.read_only,
+            )?
+        };
         self.0.lock().phase = Phase::Made(made);
         Ok(())
     }

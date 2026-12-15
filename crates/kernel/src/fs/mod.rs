@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use ::cgroup::memory::Kind;
 use abi::{AtFlags, Errno, Seals, Timespec, AT_FDCWD};
+use overlay::{options::Asked, Overlay};
 use spin::Once;
 use vfs::{
     tmpfs::Tmpfs, unpack_initramfs, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host, Inode,
@@ -233,6 +234,11 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
     })
 }
 
+/// A new overlay for `mount`, with the layers and options of `asked`.
+pub fn overlay(asked: Asked, cred: &Arc<Cred>) -> vfs::Result<Arc<dyn FileSystem>> {
+    Ok(Overlay::new(asked, cred, &Kernel, &mut next_dev)?)
+}
+
 /// Has what a process asked of a file through a descriptor in `files` end
 /// when it closes one of that file: its record locks, and to be told of
 /// messages.
@@ -243,12 +249,14 @@ pub fn watch_closes(files: &FdTable) {
     });
 }
 
-/// Whether [`filesystem`] knows the type `name`.
+/// The types of filesystems without a disk.
+pub const TYPES: [&str; 9] = [
+    "tmpfs", "ramfs", "sysfs", "devpts", "proc", "cgroup2", "mqueue", "devtmpfs", "overlay",
+];
+
+/// Whether there are filesystems of the type `name`, on a disk or without.
 pub fn has_type(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"tmpfs" | b"ramfs" | b"sysfs" | b"devpts" | b"proc" | b"cgroup2" | b"mqueue" | b"devtmpfs"
-    )
+    name == b"ext4" || TYPES.iter().any(|known| known.as_bytes() == name)
 }
 
 /// Drops the cached pages no one maps or reads, of every mounted

@@ -633,10 +633,8 @@ fn cmdline() -> String {
 }
 
 fn filesystems() -> String {
-    const NAMES: [&str; 8] = [
-        "tmpfs", "devtmpfs", "proc", "devpts", "ramfs", "sysfs", "cgroup2", "mqueue",
-    ];
-    let mut out: String = NAMES.map(|name| format!("nodev\t{name}\n")).concat();
+    let names = crate::fs::TYPES.iter();
+    let mut out: String = names.map(|name| format!("nodev\t{name}\n")).collect();
     out.push_str("\text4\n");
     out
 }

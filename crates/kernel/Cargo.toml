@@ -28,6 +28,7 @@ coredump.workspace = true
 ipc.workspace = true
 klog.workspace = true
 landlock.workspace = true
+overlay.workspace = true
 cpio.workspace = true
 cred.workspace = true
 epitaph-boot.workspace = true
