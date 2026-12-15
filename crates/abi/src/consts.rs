@@ -2,8 +2,6 @@
 //!
 //! Each type lists its named values, under their C names, in `ALL`.
 
-use core::ops::{BitAnd, BitOr, BitOrAssign, Not};
-
 use crate::Personality;
 
 macro_rules! constants {
@@ -55,27 +53,27 @@ macro_rules! bitflags {
             }
         }
 
-        impl BitOr for $name {
+        impl core::ops::BitOr for $name {
             type Output = $name;
             fn bitor(self, other: $name) -> $name {
                 $name(self.0 | other.0)
             }
         }
 
-        impl BitOrAssign for $name {
+        impl core::ops::BitOrAssign for $name {
             fn bitor_assign(&mut self, other: $name) {
                 self.0 |= other.0;
             }
         }
 
-        impl BitAnd for $name {
+        impl core::ops::BitAnd for $name {
             type Output = $name;
             fn bitand(self, other: $name) -> $name {
                 $name(self.0 & other.0)
             }
         }
 
-        impl Not for $name {
+        impl core::ops::Not for $name {
             type Output = $name;
             fn not(self) -> $name {
                 $name(!self.0)
@@ -83,6 +81,8 @@ macro_rules! bitflags {
         }
     };
 }
+
+pub(crate) use {bitflags, constants};
 
 /// `AT_FDCWD`: the directory file descriptor that means the working directory.
 pub const AT_FDCWD: i32 = -100;

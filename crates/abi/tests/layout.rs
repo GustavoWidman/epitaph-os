@@ -1,7 +1,10 @@
 mod common;
 
 use abi::{
-    aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
+    aarch64,
+    ptrace::{PeekSiginfoArgs, RseqConfiguration, SeccompMetadata, SyscallInfo},
+    seccomp::{SeccompCall, SeccompNotif, SeccompNotifAddfd, SeccompNotifResp, SeccompNotifSizes},
+    x86_64, CloneArgs, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
     KernelSigaction, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRulesetAttr,
     Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo, SignalfdSiginfo,
     SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname,
@@ -9,7 +12,7 @@ use abi::{
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 23] = [
+const INCLUDES: [&str; 25] = [
     "linux/types.h",
     "asm/fcntl.h",
     "asm/statfs.h",
@@ -33,6 +36,8 @@ const INCLUDES: [&str; 23] = [
     "linux/inotify.h",
     "linux/un.h",
     "linux/landlock.h",
+    "linux/ptrace.h",
+    "linux/seccomp.h",
 ];
 
 fn shared_layouts(file: &mut CheckFile) {
@@ -326,6 +331,96 @@ fn shared_layouts(file: &mut CheckFile) {
             sun_path
         }
     );
+    tracing_layouts(file);
+}
+
+fn tracing_layouts(file: &mut CheckFile) {
+    let union = core::mem::offset_of!(SyscallInfo, data);
+    file.offset("struct ptrace_syscall_info", "entry", union);
+    file.offset("struct ptrace_syscall_info", "seccomp.ret_data", union + 56);
+    layout!(
+        file,
+        "struct ptrace_syscall_info",
+        SyscallInfo {
+            op,
+            reserved,
+            flags,
+            arch,
+            instruction_pointer,
+            stack_pointer,
+        }
+    );
+    layout!(
+        file,
+        "struct ptrace_peeksiginfo_args",
+        PeekSiginfoArgs { off, flags, nr }
+    );
+    layout!(
+        file,
+        "struct seccomp_metadata",
+        SeccompMetadata { filter_off, flags }
+    );
+    layout!(
+        file,
+        "struct ptrace_rseq_configuration",
+        RseqConfiguration {
+            rseq_abi_pointer,
+            rseq_abi_size,
+            signature,
+            flags,
+            pad,
+        }
+    );
+    layout!(
+        file,
+        "struct seccomp_data",
+        SeccompCall {
+            nr,
+            arch,
+            instruction_pointer,
+            args
+        }
+    );
+    layout!(
+        file,
+        "struct seccomp_notif",
+        SeccompNotif {
+            id,
+            pid,
+            flags,
+            data
+        }
+    );
+    layout!(
+        file,
+        "struct seccomp_notif_resp",
+        SeccompNotifResp {
+            id,
+            val,
+            error,
+            flags
+        }
+    );
+    layout!(
+        file,
+        "struct seccomp_notif_addfd",
+        SeccompNotifAddfd {
+            id,
+            flags,
+            srcfd,
+            newfd,
+            newfd_flags,
+        }
+    );
+    layout!(
+        file,
+        "struct seccomp_notif_sizes",
+        SeccompNotifSizes {
+            seccomp_notif,
+            seccomp_notif_resp,
+            seccomp_data,
+        }
+    );
 }
 
 #[test]
@@ -525,6 +620,35 @@ fn aarch64_layouts_match_the_headers() {
             uc_sigmask,
             __unused,
             uc_mcontext,
+        }
+    );
+    layout!(
+        file,
+        "struct user_pt_regs",
+        aarch64::UserPtRegs {
+            regs,
+            sp,
+            pc,
+            pstate
+        }
+    );
+    layout!(
+        file,
+        "struct user_fpsimd_state",
+        aarch64::UserFpsimdState {
+            vregs,
+            fpsr,
+            fpcr,
+            __reserved
+        }
+    );
+    layout!(
+        file,
+        "struct user_hwdebug_state",
+        aarch64::UserHwdebugState {
+            dbg_info,
+            pad,
+            dbg_regs
         }
     );
     file.check();
