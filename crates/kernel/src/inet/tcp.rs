@@ -1420,14 +1420,16 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     };
     let local = SocketAddr::new(datagram.dst, segment.header.dst_port);
     let remote = SocketAddr::new(datagram.src, segment.header.src_port);
-    if remote.port() == 0 {
-        return;
-    }
     let syn = segment.has(Flags::SYN) && !segment.has(Flags::ACK) && !segment.has(Flags::RST);
     if let Some(socket) = net.inet.connections.find((local, remote)) {
         if socket.segment(&mut segment, arrived, syn, out) {
             return;
         }
+    }
+    // Nobody is there to answer. What does come from that port is the refusal
+    // of a connection to it.
+    if remote.port() == 0 {
+        return;
     }
     if syn {
         let listening = |entry: &Entry<TcpSocket>| entry.listening;

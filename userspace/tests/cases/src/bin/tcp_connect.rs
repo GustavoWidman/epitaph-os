@@ -1,5 +1,5 @@
-//! TCP connection setup: refusal by a port without a listener, blocking and
-//! non-blocking, a non-blocking connect completed through `poll` and
+//! TCP connection setup: refusal by a port without a listener and by port 0,
+//! blocking and non-blocking, a non-blocking connect completed through `poll` and
 //! `SO_ERROR`, the names both ends see, `accept4` flags and its `EAGAIN`,
 //! and `EISCONN` for a second connect.
 
@@ -12,6 +12,7 @@ use cases::net::*;
 fn main() {
     let (unbound, closed) = closed_port();
     blocking_refused(closed);
+    blocking_refused(localhost(0));
     nonblocking_connect();
     nonblocking_refused(closed);
     accept_nothing_pending();
