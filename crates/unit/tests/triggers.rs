@@ -209,6 +209,9 @@ fn the_kernels_table_decides_about_mounts() {
         ["a.service: /daemon"],
         "it is mounted already"
     );
+    // A mount without a file does not need one to be found again.
+    world.event(Event::DaemonReload);
+    assert_eq!(world.property("mnt.mount", "LoadState"), "loaded");
     world.set_mounts(&["/", "/proc"]);
     assert_eq!(world.state("srv.mount"), "inactive (dead)");
     assert_eq!(world.state("a.service"), "inactive (dead)");
