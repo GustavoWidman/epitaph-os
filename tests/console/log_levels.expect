@@ -1,0 +1,12 @@
+# The console shows the messages that are worse than its level, and the log
+# has them all.
+boot default
+expect # $
+send cd /proc/sys/kernel; levels=$(cat printk); echo 4 > printk
+expect # $
+send echo "<4>hidden $((6*7))" > /dev/kmsg
+expect /dev/kmsg\n[^\n]*# $
+send echo "<3>shown $((6*7))" > /dev/kmsg
+expect shown 42$
+send dmesg | grep -c "n 42"; echo "$levels" > printk; cd /
+expect ^2$
