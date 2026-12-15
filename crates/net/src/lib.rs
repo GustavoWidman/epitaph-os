@@ -41,6 +41,7 @@ pub mod route;
 pub mod slaac;
 pub mod tcp;
 pub mod time;
+pub mod tun;
 pub mod vnet;
 pub mod wire;
 

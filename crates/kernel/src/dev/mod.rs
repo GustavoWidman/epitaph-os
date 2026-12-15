@@ -12,12 +12,14 @@ use crate::{
     cgroup,
     log::kmsg::Kmsg,
     mm::PAGE_SIZE,
+    netdev::tun::TunFile,
     process::signal,
     sched,
     terminal::{console, job, pty, TerminalFile},
 };
 
-/// A device node devfs creates.
+/// A device node devfs creates, with the directory its name has, if it has
+/// one.
 pub struct Node {
     pub name: &'static [u8],
     pub dev: Dev,
@@ -31,8 +33,9 @@ const RANDOM: Dev = Dev::new(1, 8);
 const URANDOM: Dev = Dev::new(1, 9);
 const KMSG: Dev = Dev::new(1, 11);
 const TTY: Dev = Dev::new(5, 0);
+const TUN: Dev = Dev::new(10, 200);
 
-pub const NODES: [Node; 9] = [
+pub const NODES: [Node; 10] = [
     Node {
         name: b"console",
         dev: console::DEV,
@@ -77,6 +80,11 @@ pub const NODES: [Node; 9] = [
         name: b"kmsg",
         dev: KMSG,
         perm: 0o644,
+    },
+    Node {
+        name: b"net/tun",
+        dev: TUN,
+        perm: 0o666,
     },
 ];
 
@@ -128,6 +136,7 @@ impl SpecialFiles for Devices {
                 let terminal = job::controlling().ok_or(Errno::ENXIO)?;
                 Arc::new(TerminalFile::open(terminal, flags, true)?)
             }
+            TUN => Arc::new(TunFile::open()),
             console::DEV => Arc::new(console::open()),
             pty::PTMX => Arc::new(pty::open_master(node)?),
             Dev {

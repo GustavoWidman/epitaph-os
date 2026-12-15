@@ -99,6 +99,18 @@ impl Net {
         }
         NetNs(self.clone())
     }
+
+    /// One more hold, unless the last one went.
+    pub fn try_hold(&self) -> Option<NetNs> {
+        if let Some(stack) = &self.0 {
+            let more = |holds: usize| (holds > 0).then(|| holds + 1);
+            stack
+                .holds
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, more)
+                .ok()?;
+        }
+        Some(NetNs(self.clone()))
+    }
 }
 
 impl PartialEq for Net {

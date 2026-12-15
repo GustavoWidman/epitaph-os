@@ -79,7 +79,7 @@ pub fn receive_frame(port: &Port, frame: Frame) {
 /// [`receive_frame`] for a frame that is known to be for this machine if
 /// `ours` says so, whatever address it has.
 pub fn arrive(port: &Port, mut frame: Frame, ours: bool) {
-    port.count(Count::Received(frame.len()));
+    port.count(Count::Received(port.length_of(&frame)));
     frame.header.take_tag(&mut frame.packet);
     let Some(place) = port.place.get() else {
         return;
@@ -208,7 +208,7 @@ pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocke
     let mut send = |frame: Frame| {
         let Frame { header, packet } = &frame;
         packet::tap_from(sender, interface, header, packet, Direction::Outgoing);
-        interface.count(Count::Sent(frame.len()));
+        interface.count(Count::Sent(interface.length_of(&frame)));
         device.transmit(frame);
     };
     if frame.packet.checksum != Checksum::Missing {

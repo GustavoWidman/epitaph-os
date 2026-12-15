@@ -260,6 +260,7 @@ pub(super) fn changed(interface: &Interface, turned: Option<bool>) {
     match interface.what() {
         What::Bridge(bridge) => bridge.refresh(),
         What::Vlan(vlan) if interface.port.interface().is_some() => vlan.ask(true),
+        What::Tun(tun) if turned == Some(true) => tun.came_up(),
         _ => {}
     }
     above::follow(&interface.port, turned);
@@ -306,6 +307,7 @@ fn dismantle(port: &Port, origin: Option<Origin>) -> bool {
     }
     match port.what() {
         What::Bridge(bridge) => bridge.end(),
+        What::Tun(tun) => tun.end(),
         What::Veth => {
             if let Some(peer) = port.peer() {
                 dismantle(&peer, None);

@@ -173,7 +173,7 @@ impl Link {
         match self.interface.what() {
             _ if self.interface.kind == Kind::Loopback => UNKNOWN,
             _ if !self.is_up() || !self.interface.carrier() => DOWN,
-            What::Dummy => UNKNOWN,
+            What::Dummy | What::Tun(_) => UNKNOWN,
             _ => UP,
         }
     }
@@ -786,6 +786,9 @@ impl Draft {
         let link = self.link_mut(index)?;
         if link.queue_len != len {
             link.queue_len = len;
+            if let What::Tun(tun) = link.interface.what() {
+                tun.set_room(len);
+            }
             self.change_link(index);
         }
         Ok(())

@@ -30,6 +30,13 @@ pub trait FileOps: Send + Sync + Any {
 
     fn write(&self, file: &OpenFile, buf: &[u8]) -> Result<usize>;
 
+    /// Writes like [`FileOps::write`] from a buffer the caller has no more
+    /// use for, so a file that keeps what it is given, such as a TUN
+    /// device, does so without a copy.
+    fn write_owned(&self, file: &OpenFile, buf: Vec<u8>) -> Result<usize> {
+        self.write(file, &buf)
+    }
+
     /// Reads like [`FileOps::read`], up to `len` bytes, handing them to
     /// `sink` in pieces, so a file that holds its data in buffers of its
     /// own, such as a socket, hands them without a copy in between.
@@ -1000,6 +1007,16 @@ impl OpenFile {
                 Ok(written)
             }
             Io::Ops(_, ops) => ops.write(self, buf),
+        }
+    }
+
+    /// Writes like [`OpenFile::write_as`], and gives `buf` away.
+    pub fn write_owned(&self, flags: OpenFlags, buf: Vec<u8>) -> Result<usize> {
+        match &self.io {
+            Io::Ops(access, ops) if access.writable() && ops.size().is_none() => {
+                ops.write_owned(self, buf)
+            }
+            _ => self.write_as(flags, &buf),
         }
     }
 

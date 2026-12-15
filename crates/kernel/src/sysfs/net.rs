@@ -27,6 +27,7 @@ use crate::{
         config::Link,
         Interface, Kind, What,
     },
+    process::cred,
 };
 
 /// A file or directory. Interfaces go by their index, files by their place
@@ -152,6 +153,13 @@ const OWN: &[File] = &[
             net.change(|draft| draft.set_alias(link.index(), alias))
         },
     ),
+    file("group", |link| match link.interface.what() {
+        What::Tun(tun) => Ok(match tun.group() {
+            Some(group) => format!("{}\n", cred().user_ns.shown_gid(group)),
+            None => "-1\n".into(),
+        }),
+        _ => Err(Errno::EINVAL),
+    }),
     file("ifindex", |link| Ok(format!("{}\n", link.index()))),
     file("iflink", |link| {
         let other = link.interface.counterpart();
@@ -190,6 +198,13 @@ const OWN: &[File] = &[
         };
         Ok(format!("{state}\n"))
     }),
+    file("owner", |link| match link.interface.what() {
+        What::Tun(tun) => Ok(match tun.owner() {
+            Some(owner) => format!("{}\n", cred().user_ns.shown_uid(owner)),
+            None => "-1\n".into(),
+        }),
+        _ => Err(Errno::EINVAL),
+    }),
     file("proto_down", |_| Ok("0\n".into())),
     file("speed", |link| pace(link).map(|(speed, _)| speed.into())),
     setting(
@@ -200,6 +215,10 @@ const OWN: &[File] = &[
             net.change(|draft| draft.set_queue_len(link.index(), len))
         },
     ),
+    file("tun_flags", |link| match link.interface.what() {
+        What::Tun(tun) => Ok(format!("{:#x}\n", tun.flags())),
+        _ => Err(Errno::EINVAL),
+    }),
     file("type", |link| {
         Ok(format!("{}\n", link.interface.kind.hardware_type()))
     }),
@@ -224,7 +243,7 @@ fn pace(link: &Link) -> Result<(&'static str, &'static str)> {
         return Err(Errno::EINVAL);
     }
     match link.interface.what() {
-        What::Veth => Ok(("10000\n", "full\n")),
+        What::Veth | What::Tun(_) => Ok(("10000\n", "full\n")),
         What::Card if link.interface.kind == Kind::Ethernet => Ok(("-1\n", "unknown\n")),
         What::Bridge(_) => Ok(("-1\n", "unknown\n")),
         _ => Err(Errno::EINVAL),
@@ -389,6 +408,9 @@ fn forwards(bridge: &Bridge) -> Vec<u8> {
     out
 }
 
+/// Those of [`OWN`] that only a TUN device has.
+const OF_TUN: [&str; 3] = ["group", "owner", "tun_flags"];
+
 /// The files of a directory, each with its place there.
 fn files(dir: Dir, interface: &Interface) -> Vec<(&'static str, usize)> {
     let (first, second, third): (Vec<&str>, Vec<&str>, &[&str]) = match dir {
@@ -416,6 +438,9 @@ fn files(dir: Dir, interface: &Interface) -> Vec<(&'static str, usize)> {
     names
         .enumerate()
         .filter(|(_, name)| !name.is_empty())
+        .filter(|(_, name)| {
+            dir != Dir::Own || !OF_TUN.contains(name) || matches!(interface.what(), What::Tun(_))
+        })
         .map(|(at, name)| (name, at))
         .collect()
 }

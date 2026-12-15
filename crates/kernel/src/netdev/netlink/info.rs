@@ -6,9 +6,10 @@ use alloc::{sync::Arc, vec::Vec};
 use abi::Errno;
 use net::{
     netlink::{
-        ifla, ifla_br, ifla_brport, ifla_macvlan, ifla_vlan, info, AttributeWriter, Attributes,
-        LinkBody,
+        ifla, ifla_br, ifla_brport, ifla_macvlan, ifla_tun, ifla_vlan, info, AttributeWriter,
+        Attributes, LinkBody,
     },
+    tun::flags,
     wire::ethernet::{ethertype, Mac},
 };
 
@@ -24,10 +25,12 @@ use crate::{
         config::{Link, Origin},
         dummy, links,
         macvlan::{self, mode, Macvlan},
+        tun::Tun,
         veth,
         vlan::{self, Vlan},
         Interface, Kind, Port, What, ETHERNET_MTU,
     },
+    process::cred,
 };
 
 /// The number in `bytes`, of `size` bytes: `ERANGE` if it is shorter.
@@ -140,6 +143,10 @@ pub(super) fn create(
                 macvlan::port(&below, wants),
                 wanted(body, attributes, usual)?,
             )
+        }
+        b"tun" => {
+            let why = "tun/tap creation via rtnetlink is not supported.";
+            return refuse(Errno::EOPNOTSUPP, why);
         }
         _ => return refuse(Errno::EOPNOTSUPP, "Unknown device type"),
     };
@@ -296,6 +303,7 @@ pub(super) fn describe(out: &mut AttributeWriter, interface: &Interface) {
             What::Bridge(bridge) => out.nested(info::DATA, |out| bridge_data(out, bridge)),
             What::Vlan(vlan) => out.nested(info::DATA, |out| vlan_data(out, vlan)),
             What::Macvlan(macvlan) => out.nested(info::DATA, |out| macvlan_data(out, macvlan)),
+            What::Tun(tun) => out.nested(info::DATA, |out| tun_data(out, tun)),
             _ => {}
         }
         if let Some((bridge, _)) = &master {
@@ -318,6 +326,28 @@ fn vlan_data(out: &mut AttributeWriter, vlan: &Vlan) {
 fn macvlan_data(out: &mut AttributeWriter, macvlan: &Macvlan) {
     out.u32(ifla_macvlan::MODE, macvlan.mode());
     out.u16(ifla_macvlan::FLAGS, 0);
+}
+
+fn tun_data(out: &mut AttributeWriter, tun: &Tun) {
+    let set = tun.flags();
+    let has = |flag| u8::from(set & flag != 0);
+    let names = cred().user_ns.clone();
+    out.u8(ifla_tun::TYPE, tun.mode() as u8);
+    if let Some(owner) = tun.owner() {
+        out.u32(ifla_tun::OWNER, names.shown_uid(owner));
+    }
+    if let Some(group) = tun.group() {
+        out.u32(ifla_tun::GROUP, names.shown_gid(group));
+    }
+    out.u8(ifla_tun::PI, u8::from(set & flags::NO_PI == 0));
+    out.u8(ifla_tun::VNET_HDR, has(flags::VNET_HDR));
+    out.u8(ifla_tun::PERSIST, has(flags::PERSIST));
+    out.u8(ifla_tun::MULTI_QUEUE, has(flags::MULTI_QUEUE));
+    if set & flags::MULTI_QUEUE != 0 {
+        let (enabled, disabled) = tun.count_queues();
+        out.u32(ifla_tun::NUM_QUEUES, enabled as u32);
+        out.u32(ifla_tun::NUM_DISABLED_QUEUES, disabled as u32);
+    }
 }
 
 fn bridge_data(out: &mut AttributeWriter, bridge: &Bridge) {

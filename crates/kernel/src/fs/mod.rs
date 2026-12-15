@@ -123,8 +123,16 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
         .clone();
     let root = devfs.root();
     for node in dev::NODES {
-        root.create(
-            node.name,
+        let parts = node.name.iter().position(|&byte| byte == b'/');
+        let (dir, name) = match parts.map(|at| node.name.split_at(at)) {
+            Some((dir, name)) => {
+                let dir = str::from_utf8(dir).map_err(|_| Errno::EINVAL)?;
+                (make(&root, dir, NodeKind::Directory, 0o755)?, &name[1..])
+            }
+            None => (root.clone(), node.name),
+        };
+        dir.create(
+            name,
             NewNode {
                 kind: NodeKind::CharDevice(node.dev),
                 perm: node.perm,
