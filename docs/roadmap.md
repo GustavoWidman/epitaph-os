@@ -42,6 +42,8 @@ An init and service manager reads the systemd unit files that NixOS modules alre
 
 Done when a NixOS configuration with `sshd`, Tailscale, and the reverse proxy boots on Epitaph in QEMU and the proxy answers a request, with time from firmware handoff to the proxy listening reported by the test.
 
+Status: what `sshd` needs from the kernel exists. Started by hand, the nixpkgs build logs an ordinary user in over the loopback device with its privilege separation and sandbox on (`nix::ssh`), which takes users, capabilities, `seccomp` filters and pseudo-terminals (`user::ids`, `user::capabilities`, `user::permissions`, `user::seccomp`, `user::pty`, `user::job_control`). There is no service manager yet.
+
 ### 5. Nix on Epitaph
 
 `nix-daemon` runs and `nix build` works inside a sandbox that Epitaph provides natively instead of through Linux namespaces. An Epitaph system switches generations the way `nixos-rebuild switch` does.
