@@ -11,6 +11,7 @@ pub mod journalctl;
 pub mod load;
 pub mod manager;
 pub mod mount;
+pub mod mounts;
 pub mod name;
 pub mod seccomp;
 pub mod specifier;
