@@ -1614,14 +1614,21 @@ impl Node {
     }
 
     /// The page at `index`, read with the pages of `ahead` the cache does
-    /// not hold if it is missing. `ENXIO` past the end of the file.
+    /// not hold if it is missing. `ENXIO` past the end of the file. A page
+    /// whose read failed together with others' is read once more on its
+    /// own, so a bad sector costs only the page it is in.
     fn page(&self, index: u64, ahead: Range<u64>) -> Result<Arc<Page>, Errno> {
+        let mut end = ahead.end.max(index + 1);
+        let mut alone = false;
         loop {
             match self.pages.get(index) {
                 Lookup::Ready(page) => return Ok(page),
-                Lookup::Loading(page, done) => return self.pages.wait(index, page, &done),
+                Lookup::Loading(page, done) => match self.pages.wait(index, page, &done) {
+                    Err(_) if !alone => (end, alone) = (index + 1, true),
+                    result => return result,
+                },
                 Lookup::Absent if index >= self.file_pages() => return Err(Errno::ENXIO),
-                Lookup::Absent => self.load(index..ahead.end.max(index + 1))?,
+                Lookup::Absent => self.load(index..end)?,
             }
         }
     }
