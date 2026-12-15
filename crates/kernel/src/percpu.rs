@@ -159,6 +159,15 @@ impl CpuSet {
         self.0 == 0
     }
 
+    /// The first CPU of the set from `cpu` on, going around past the last.
+    pub const fn first_from(self, cpu: usize) -> Option<usize> {
+        let from = self.0.rotate_right(cpu as u32);
+        match from.trailing_zeros() as usize {
+            MAX_CPUS => None,
+            steps => Some((cpu + steps) % MAX_CPUS),
+        }
+    }
+
     pub const fn len(self) -> usize {
         self.0.count_ones() as usize
     }
