@@ -1,20 +1,27 @@
-//! `epoll`, and the descriptors that turn events into files.
+//! `epoll`, and the descriptors that turn events into files, `inotify`'s
+//! among them.
 
 use alloc::sync::Arc;
 use core::time::Duration;
 
-use abi::{EpollCtl, EpollEvent, Errno, EventFlags, Itimerspec, OpenFlags, Personality};
-use vfs::{FileOps, OpenFile, PollEvents};
+use abi::{
+    AtFlags, EpollCtl, EpollEvent, Errno, EventFlags, Itimerspec, OpenFlags, Personality,
+    WatchMask, AT_FDCWD,
+};
+use vfs::{Access, FileOps, OpenFile, PollEvents};
 
 use super::{
     poll::with_sigmask,
+    read_path,
     time::{deadline_after, read_duration, timespec},
-    Result,
+    with_caller, Result,
 };
 use crate::{
     epoll::{Control, Epoll},
     eventfd::EventFd,
-    process::{current, signal::Restart},
+    fs::vfs,
+    inotify::Inotify,
+    process::{self, current, signal::Restart},
     signalfd::SignalFd,
     time::Instant,
     timerfd::{Setting, TimerClock, TimerFd},
@@ -270,4 +277,51 @@ pub fn signalfd4(fd: i32, mask: u64, set_size: u64, flags: u32) -> Result {
         .ok_or(Errno::EINVAL)?
         .set_mask(set);
     Ok(fd as u64)
+}
+
+/// `inotify_init1`: counts for the caller's effective user.
+pub fn inotify_init1(flags: u32) -> Result {
+    let (nonblocking, cloexec) = descriptor_flags(flags, 0)?;
+    let mut flags = OpenFlags::O_RDONLY;
+    if nonblocking {
+        flags |= OpenFlags::O_NONBLOCK;
+    }
+    let file = OpenFile::anonymous(Inotify::new(process::cred().euid)?, flags)?;
+    Ok(current().thread().files().insert(file, cloexec)? as u64)
+}
+
+/// `inotify_add_watch`: whoever may read a file may watch it.
+pub fn inotify_add_watch(fd: i32, path: u64, mask: u32) -> Result {
+    let known = WatchMask::ALL
+        .iter()
+        .fold(WatchMask::empty(), |all, &(_, mask)| all | mask);
+    let mask = WatchMask(mask);
+    if mask == WatchMask::empty() || mask.0 & !known.0 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let file = current().thread().files().get(fd)?;
+    if mask.contains(WatchMask::IN_MASK_ADD | WatchMask::IN_MASK_CREATE) {
+        return Err(Errno::EINVAL);
+    }
+    let inotify = file.ops_as::<Inotify>().ok_or(Errno::EINVAL)?;
+    let path = read_path(path)?;
+    let flags = match mask.contains(WatchMask::IN_DONT_FOLLOW) {
+        true => AtFlags::AT_SYMLINK_NOFOLLOW,
+        false => AtFlags::empty(),
+    };
+    with_caller(|caller| {
+        let location = vfs().lookup(caller, AT_FDCWD, &path, flags)?;
+        if mask.contains(WatchMask::IN_ONLYDIR) && !location.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        location.access(caller.cred, Access::READ)?;
+        Ok(inotify.watch(&location, mask)? as u64)
+    })
+}
+
+pub fn inotify_rm_watch(fd: i32, wd: i32) -> Result {
+    let file = current().thread().files().get(fd)?;
+    let inotify = file.ops_as::<Inotify>().ok_or(Errno::EINVAL)?;
+    inotify.unwatch(wd)?;
+    Ok(0)
 }

@@ -13,13 +13,14 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use abi::Errno;
+use abi::{Errno, WatchMask};
 use cgroup::{Controllers, File, Id, ROOT};
 use cred::Cred;
 use spin::Once;
 use vfs::{
-    Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, NodeKind,
-    OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Watcher, Xattrs, PAGE_SIZE,
+    inotify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Inode, Metadata, NewNode,
+    NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Watcher, Xattrs,
+    PAGE_SIZE,
 };
 
 use super::{with_tree, MOVE};
@@ -190,6 +191,8 @@ impl Dir {
         let node = self.file(file);
         node.changes.fetch_add(1, Ordering::Release);
         node.head.notify(PollEvents::PRI | PollEvents::ERR);
+        inotify::entry(self, WatchMask::IN_MODIFY, file.name().as_bytes());
+        inotify::inode(&**node, WatchMask::IN_MODIFY);
     }
 }
 

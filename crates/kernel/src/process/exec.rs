@@ -245,6 +245,7 @@ fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) {
 /// Opens a regular file the caller may execute.
 fn open_executable(caller: &Caller, path: &[u8]) -> Result<VfsFile, Errno> {
     let file = fs::vfs().open_program(caller, AT_FDCWD, path, AtFlags::empty())?;
+    file.accessed(1);
     Ok(VfsFile(file))
 }
 

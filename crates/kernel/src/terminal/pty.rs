@@ -266,6 +266,10 @@ impl FileOps for MasterFile {
         events
     }
 
+    fn watched(&self) -> bool {
+        false
+    }
+
     /// The terminal goes with its master: its name at once, and the
     /// programs on it hear a hangup.
     fn release(&self, _file: &OpenFile) {

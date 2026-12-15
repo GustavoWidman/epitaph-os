@@ -54,6 +54,7 @@ pub fn read(fd: i32, buf: u64, count: u64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
     let read = file.read_to((count as usize).min(IO_CHUNK), &mut to_user(buf))?;
+    file.accessed(read);
     Ok(read as u64)
 }
 
@@ -159,7 +160,9 @@ pub fn write(fd: i32, buf: u64, count: u64) -> Result {
     if count == 0 {
         return write();
     }
-    writing(&file, write)
+    let written = writing(&file, write)?;
+    file.modified(written as usize);
+    Ok(written)
 }
 
 pub(super) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
@@ -190,6 +193,7 @@ pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
         uaccess::copy_to_user(vector.iov_base, &rest[..take])?;
         rest = &rest[take..];
     }
+    file.accessed(read);
     Ok(read as u64)
 }
 
@@ -207,13 +211,16 @@ pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
         return Ok(0);
     }
     data.truncate(write_room(&file, None, data.len() as u64)? as usize);
-    writing(&file, || Ok(file.write(&data)? as u64))
+    let written = writing(&file, || file.write(&data))?;
+    file.modified(written);
+    Ok(written as u64)
 }
 
 pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
     let read = file.pread_to((count as usize).min(IO_CHUNK), offset, &mut to_user(buf))?;
+    file.accessed(read);
     Ok(read as u64)
 }
 
@@ -229,7 +236,9 @@ pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     if count == 0 {
         return write();
     }
-    writing(&file, write)
+    let written = writing(&file, write)?;
+    file.modified(written as usize);
+    Ok(written)
 }
 
 /// Whether `file` is `/dev/null` open for writing, which takes any write
@@ -337,6 +346,7 @@ pub fn getdents64(fd: i32, buf: u64, count: u64) -> Result {
     let file = file(fd)?;
     let mut data = vec![0u8; (count as usize).min(IO_CHUNK)];
     let written = file.getdents64(&mut data)?;
+    file.listed();
     uaccess::copy_to_user(buf, &data[..written])?;
     Ok(written as u64)
 }
