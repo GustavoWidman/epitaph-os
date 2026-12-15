@@ -64,7 +64,7 @@ pub(crate) struct Dentry {
 }
 
 /// How many dentries the ring keeps.
-const KEPT: usize = 512;
+const KEPT: usize = 16384;
 
 /// The dentries looked up last, each in the slot of the count that took it,
 /// modulo [`KEPT`].

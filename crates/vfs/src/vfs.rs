@@ -78,8 +78,8 @@ impl Vfs {
         self.mounts.root()
     }
 
-    /// Lets go of the directory dentries kept for walks, for
-    /// `drop_caches`: the inodes they hold may go then.
+    /// Lets go of the dentries kept for walks, for `drop_caches` and for a
+    /// machine short of memory: the inodes they hold may go then.
     pub fn forget_dentries(&self) {
         crate::dentry::forget_kept();
     }
