@@ -127,10 +127,11 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     build_test_initramfs(target, "nix", &runner, &tests, Some(&store))?;
                 }
                 if disk {
-                    let mut programs: Vec<(String, PathBuf)> = ["crash", "pressure"]
-                        .iter()
-                        .map(|name| (name.to_string(), binaries.join(name)))
-                        .collect();
+                    let mut programs: Vec<(String, PathBuf)> =
+                        ["crash", "pressure", "fsync_append"]
+                            .iter()
+                            .map(|name| (name.to_string(), binaries.join(name)))
+                            .collect();
                     programs.extend(suites.bench.iter().filter_map(|test| match test {
                         UserTest::Script(name, path) => {
                             Some((format!("fsbench/{name}.sh"), path.clone()))
