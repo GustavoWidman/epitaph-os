@@ -91,6 +91,8 @@ pub struct Task {
     /// Set when something the task watches for readiness announced a
     /// change; see `poll::block`.
     woken: AtomicBool,
+    /// Set while a call of the task's must not wait; see `sched::attempt`.
+    pub(super) impatient: AtomicBool,
     pub(super) time: Counter,
     /// How often the task left its CPU because it had to wait, and because
     /// it was another's turn. Only the CPU that runs the task counts.
@@ -151,6 +153,7 @@ impl Task {
             kernel_stack_top: top,
             kernel_stack: IrqSpinLock::new(Some(stack)),
             woken: AtomicBool::new(false),
+            impatient: AtomicBool::new(false),
             time: Counter::new(),
             waits: AtomicU64::new(0),
             turns: AtomicU64::new(0),
@@ -180,6 +183,7 @@ impl Task {
             kernel_stack_top: 0,
             kernel_stack: IrqSpinLock::new(None),
             woken: AtomicBool::new(false),
+            impatient: AtomicBool::new(false),
             time: Counter::new(),
             waits: AtomicU64::new(0),
             turns: AtomicU64::new(0),

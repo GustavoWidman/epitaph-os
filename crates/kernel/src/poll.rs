@@ -57,7 +57,8 @@ impl Head {
     /// Blocks the calling user thread until `ready` returns a value, and
     /// checks it again whenever one of `events` is announced. `Ok(None)`
     /// once `deadline` passes; a signal interrupts the wait with `EINTR`,
-    /// restarting as `restart` says.
+    /// restarting as `restart` says. A call that must not wait fails with
+    /// `EAGAIN`.
     pub fn wait<T>(
         &self,
         events: PollEvents,
@@ -99,6 +100,9 @@ impl Head {
     ) -> Result<Option<T>, Errno> {
         if let Some(value) = ready() {
             return Ok(Some(value));
+        }
+        if !sched::may_wait() {
+            return Err(Errno::EAGAIN);
         }
         let watcher: Arc<dyn Watcher> = sched::current();
         self.watch(watcher.clone(), events);

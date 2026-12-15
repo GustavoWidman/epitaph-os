@@ -381,6 +381,24 @@ impl<T> RwLock<T> {
         ReadGuard { lock: self }
     }
 
+    /// Takes it for reading if that needs no wait.
+    pub fn try_read(&self) -> Option<ReadGuard<'_, T>> {
+        let mut state = self.state.lock();
+        (!state.writer && state.queued_writers == 0).then(|| {
+            state.readers += 1;
+            ReadGuard { lock: self }
+        })
+    }
+
+    /// Takes it for writing if that needs no wait.
+    pub fn try_write(&self) -> Option<WriteGuard<'_, T>> {
+        let mut state = self.state.lock();
+        (!state.writer && state.readers == 0).then(|| {
+            state.writer = true;
+            WriteGuard { lock: self }
+        })
+    }
+
     pub fn write(&self) -> WriteGuard<'_, T> {
         self.state.lock().queued_writers += 1;
         self.waiters.wait_until(|| {
