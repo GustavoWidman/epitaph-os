@@ -1,0 +1,346 @@
+//! Mounts and the trees they form.
+//!
+//! A mount shows a filesystem, or the part of it under one of its files, at
+//! a place: a dentry seen through the mount below. Each mount knows its
+//! place and what sits on it, so a walk that comes to a mount point looks
+//! at the mounts on one mount alone, and a walk over anything else at none.
+//!
+//! [`TREE`] is held by whoever changes a tree. A walk takes only the lock of
+//! the mount it is at.
+
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::ops::{BitAnd, BitOr, Deref, Not};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use cred::UserNs;
+use spin::{Mutex, RwLock};
+
+use crate::dentry::Dentry;
+use crate::inotify;
+use crate::mount_ns::MountNs;
+use crate::propagation::{Copied, Sharing};
+use crate::{FileSystem, Path};
+
+/// What a mount does not let its files do and when it counts reads, with
+/// the values `statfs` shows. They hold for the one mount: another of the
+/// same files may differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MountFlags(pub u32);
+
+impl MountFlags {
+    /// Nothing changes through the mount.
+    pub const RDONLY: MountFlags = MountFlags(1);
+    /// Programs run without the privileges their set-ID bits and file
+    /// capabilities give.
+    pub const NOSUID: MountFlags = MountFlags(2);
+    /// Device nodes do not open.
+    pub const NODEV: MountFlags = MountFlags(4);
+    /// Programs do not run, nor map as code.
+    pub const NOEXEC: MountFlags = MountFlags(8);
+    /// Reads leave the access time alone.
+    pub const NOATIME: MountFlags = MountFlags(1 << 10);
+    /// Reads of directories do.
+    pub const NODIRATIME: MountFlags = MountFlags(1 << 11);
+    /// Reads set the access time when it is older than the last change, or
+    /// than a day.
+    pub const RELATIME: MountFlags = MountFlags(1 << 12);
+    /// Symbolic links are not followed.
+    pub const NOSYMFOLLOW: MountFlags = MountFlags(1 << 13);
+
+    /// When reads count.
+    pub const ATIME: MountFlags =
+        MountFlags(MountFlags::NOATIME.0 | MountFlags::NODIRATIME.0 | MountFlags::RELATIME.0);
+    /// What a less privileged namespace may not take off a mount it got.
+    const LOCKABLE: MountFlags = MountFlags(0b1111);
+
+    pub const fn contains(self, other: MountFlags) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for MountFlags {
+    type Output = MountFlags;
+    fn bitor(self, other: MountFlags) -> MountFlags {
+        MountFlags(self.0 | other.0)
+    }
+}
+
+impl BitAnd for MountFlags {
+    type Output = MountFlags;
+    fn bitand(self, other: MountFlags) -> MountFlags {
+        MountFlags(self.0 & other.0)
+    }
+}
+
+impl Not for MountFlags {
+    type Output = MountFlags;
+    fn not(self) -> MountFlags {
+        MountFlags(!self.0)
+    }
+}
+
+/// A filesystem for as long as any mount shows it.
+pub(crate) struct Mounted {
+    fs: Arc<dyn FileSystem>,
+    /// The user namespace it was mounted from, which says whose its files
+    /// may be.
+    pub(crate) owner: UserNs,
+}
+
+impl Mounted {
+    pub(crate) fn new(fs: Arc<dyn FileSystem>, owner: UserNs) -> Arc<Mounted> {
+        Arc::new(Mounted { fs, owner })
+    }
+}
+
+impl Deref for Mounted {
+    type Target = Arc<dyn FileSystem>;
+    fn deref(&self) -> &Arc<dyn FileSystem> {
+        &self.fs
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        // A filesystem that the kernel keeps for itself is still there.
+        if Arc::strong_count(&self.fs) == 1 {
+            inotify::unmounted(&self.fs);
+        }
+        self.fs.unmounted();
+    }
+}
+
+/// Held while a tree of mounts changes, and by who needs one to stay as it
+/// is. No mount is dropped under it, since the last of a filesystem may
+/// write to a disk.
+pub(crate) static TREE: Mutex<()> = Mutex::new(());
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct Mount {
+    pub(crate) id: u64,
+    /// Shared with the bind mounts of the same filesystem.
+    pub(crate) fs: Arc<Mounted>,
+    /// What the mount shows at its mount point.
+    pub(crate) root: Arc<Dentry>,
+    /// Held by the kernel outside every tree, such as the filesystem behind
+    /// `memfd_create`: its names print from its own root.
+    pub(crate) internal: bool,
+    /// The mount's [`MountFlags`]. `MS_REMOUNT` changes them.
+    flags: AtomicU32,
+    /// Those of them that stay, because a more privileged namespace set
+    /// them.
+    kept_flags: AtomicU32,
+    /// Came from a more privileged namespace together with the mount below,
+    /// and so may not show what it covers.
+    locked: AtomicBool,
+    place: RwLock<Place>,
+    above: RwLock<Vec<Above>>,
+    /// Mounts on this one that went out of the tree with it, and go on
+    /// covering what they cover.
+    covers: Mutex<Vec<Arc<Mount>>>,
+    pub(crate) sharing: Mutex<Sharing>,
+}
+
+#[derive(Default)]
+struct Place {
+    /// Where it is attached; `None` for the root of a tree and for what is
+    /// out of any.
+    at: Option<Path>,
+    /// The namespace whose tree it is in.
+    ns: Weak<MountNs>,
+}
+
+/// A mount as the one below it knows it.
+struct Above {
+    on: Arc<Dentry>,
+    mount: Weak<Mount>,
+}
+
+impl Mount {
+    pub(crate) fn new(
+        fs: Arc<Mounted>,
+        root: Arc<Dentry>,
+        flags: MountFlags,
+        internal: bool,
+    ) -> Arc<Mount> {
+        Arc::new(Mount {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            fs,
+            root,
+            internal,
+            flags: AtomicU32::new(flags.0),
+            kept_flags: AtomicU32::new(0),
+            locked: AtomicBool::new(false),
+            place: RwLock::default(),
+            above: RwLock::default(),
+            covers: Mutex::default(),
+            sharing: Mutex::default(),
+        })
+    }
+
+    /// Another mount of the same filesystem that shows what is under `root`,
+    /// and hears of the same changes as `how` says.
+    pub(crate) fn copy(self: &Arc<Self>, root: &Arc<Dentry>, how: Copied) -> Arc<Mount> {
+        let copy = Mount::new(self.fs.clone(), root.clone(), self.flags(), false);
+        copy.kept_flags
+            .store(self.kept_flags.load(Ordering::Relaxed), Ordering::Relaxed);
+        copy.lock(self.is_locked());
+        crate::propagation::relate(self, &copy, how);
+        copy
+    }
+
+    pub(crate) fn flags(&self) -> MountFlags {
+        MountFlags(self.flags.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_flags(&self, flags: MountFlags) {
+        self.flags.store(flags.0, Ordering::Relaxed);
+    }
+
+    /// Whether the flags may become `flags`: those that a more privileged
+    /// namespace set stay.
+    pub(crate) fn may_set_flags(&self, flags: MountFlags) -> bool {
+        let kept = MountFlags(self.kept_flags.load(Ordering::Relaxed));
+        let hold = kept & MountFlags::LOCKABLE;
+        let atime = kept == MountFlags::default()
+            || flags & MountFlags::ATIME == self.flags() & MountFlags::ATIME;
+        flags.contains(hold) && atime
+    }
+
+    /// Keeps the flags as a less privileged namespace gets them.
+    pub(crate) fn keep_flags(&self) {
+        let kept = self.flags() & MountFlags::LOCKABLE | MountFlags::ATIME;
+        self.kept_flags.fetch_or(kept.0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn lock(&self, locked: bool) {
+        self.locked.store(locked, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mountpoint(&self) -> Option<Path> {
+        self.place.read().at.clone()
+    }
+
+    pub(crate) fn ns(&self) -> Option<Arc<MountNs>> {
+        self.place.read().ns.upgrade()
+    }
+
+    pub(crate) fn is_in(&self, ns: &MountNs) -> bool {
+        core::ptr::eq(self.place.read().ns.as_ptr(), ns)
+    }
+
+    pub(crate) fn set_ns(&self, ns: Weak<MountNs>) {
+        self.place.write().ns = ns;
+    }
+
+    pub(crate) fn sits_on(&self, dentry: &Arc<Dentry>) -> bool {
+        let place = self.place.read();
+        let at = place.at.as_ref();
+        at.is_some_and(|at| Arc::ptr_eq(&at.dentry, dentry))
+    }
+
+    /// The location the mount shows first.
+    pub(crate) fn root_path(self: &Arc<Self>) -> Path {
+        Path {
+            dentry: self.root.clone(),
+            mount: self.clone(),
+        }
+    }
+
+    /// The mount that sits on `dentry` of this one.
+    pub(crate) fn on(&self, dentry: &Arc<Dentry>) -> Option<Arc<Mount>> {
+        self.above
+            .read()
+            .iter()
+            .find(|above| Arc::ptr_eq(&above.on, dentry))
+            .and_then(|above| above.mount.upgrade())
+    }
+
+    /// The mounts that sit on this one.
+    pub(crate) fn children(&self) -> Vec<Arc<Mount>> {
+        self.above
+            .read()
+            .iter()
+            .filter_map(|above| above.mount.upgrade())
+            .collect()
+    }
+
+    /// Puts the mount at `at`, where no other is.
+    pub(crate) fn put(self: &Arc<Self>, at: Path) {
+        at.mount.above.write().push(Above {
+            on: at.dentry.clone(),
+            mount: Arc::downgrade(self),
+        });
+        at.dentry.count_mount(true);
+        self.place.write().at = Some(at);
+    }
+
+    /// Takes the mount off its place, which is returned.
+    pub(crate) fn take_off(&self) -> Option<Path> {
+        let at = self.place.write().at.take()?;
+        let mut above = at.mount.above.write();
+        above.retain(|above| !core::ptr::eq(above.mount.as_ptr(), self));
+        drop(above);
+        at.dentry.count_mount(false);
+        Some(at)
+    }
+
+    /// Leaves the mount covering what it covers below, which is out of any
+    /// tree and keeps it from here on, with no way back down from it.
+    pub(crate) fn leave_on(self: &Arc<Self>) -> Option<Path> {
+        let at = self.place.write().at.take()?;
+        at.mount.covers.lock().push(self.clone());
+        Some(at)
+    }
+
+    /// The mount and all that sit on it, each after the one it is on.
+    pub(crate) fn tree(self: &Arc<Self>) -> Vec<Arc<Mount>> {
+        let mut all = alloc::vec![self.clone()];
+        let mut next = 0;
+        while let Some(mount) = all.get(next).cloned() {
+            all.extend(mount.children());
+            next += 1;
+        }
+        all
+    }
+
+    /// Whether the mount is `other` or sits somewhere on it.
+    pub(crate) fn is_on_top_of(self: &Arc<Self>, other: &Arc<Mount>) -> bool {
+        let mut at = self.clone();
+        loop {
+            if Arc::ptr_eq(&at, other) {
+                return true;
+            }
+            match at.mountpoint() {
+                Some(below) => at = below.mount,
+                None => return false,
+            }
+        }
+    }
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        for above in self.above.get_mut() {
+            above.on.count_mount(false);
+        }
+    }
+}
+
+/// The location after descending through every mount stacked on `path`.
+#[inline]
+pub(crate) fn cover(mut path: Path) -> Path {
+    while path.dentry.may_be_mountpoint() {
+        let Some(mount) = path.mount.on(&path.dentry) else {
+            break;
+        };
+        path = mount.root_path();
+    }
+    path
+}

@@ -2,8 +2,9 @@
 
 use alloc::vec::Vec;
 
+use crate::mount::cover;
 use crate::path::Path;
-use crate::{Access, Cred, Errno, FileType, Result, Vfs, MAX_SYMLINKS, NAME_MAX, PATH_MAX};
+use crate::{Access, Cred, Errno, FileType, MountFlags, Result, MAX_SYMLINKS, NAME_MAX, PATH_MAX};
 
 /// The last component of a path, which each call treats its own way.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,16 +40,14 @@ pub(crate) struct Parent {
 /// One resolution: its process root, its credentials, and the symlinks it
 /// has followed so far.
 pub(crate) struct Walk<'a> {
-    vfs: &'a Vfs,
     cred: &'a Cred,
     root: Path,
     links: u32,
 }
 
 impl<'a> Walk<'a> {
-    pub(crate) fn new(vfs: &'a Vfs, cred: &'a Cred, root: Path) -> Walk<'a> {
+    pub(crate) fn new(cred: &'a Cred, root: Path) -> Walk<'a> {
         Walk {
-            vfs,
             cred,
             root,
             links: 0,
@@ -130,7 +129,7 @@ impl<'a> Walk<'a> {
     /// `dir`.
     pub(crate) fn follow(&mut self, dir: &Path, link: &Path) -> Result<Parent> {
         self.links += 1;
-        if self.links > MAX_SYMLINKS {
+        if self.links > MAX_SYMLINKS || link.mount_flags().contains(MountFlags::NOSYMFOLLOW) {
             return Err(Errno::ELOOP);
         }
         if let Some(target) = link.inode().target()? {
@@ -176,7 +175,7 @@ impl<'a> Walk<'a> {
                 if dir.mount.fs.keeps_dentries() {
                     crate::dentry::keep(&dentry);
                 }
-                Ok(self.vfs.cover(Path {
+                Ok(cover(Path {
                     mount: dir.mount.clone(),
                     dentry,
                 }))
@@ -200,7 +199,7 @@ impl<'a> Walk<'a> {
                 }
             }
             return match at.dentry.parent() {
-                Some(dentry) => self.vfs.cover(Path {
+                Some(dentry) => cover(Path {
                     mount: at.mount,
                     dentry,
                 }),

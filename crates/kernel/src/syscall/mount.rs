@@ -1,0 +1,664 @@
+//! Mounting: `mount`, `umount2`, `pivot_root`, and the calls that work on
+//! descriptors of mounts.
+
+use alloc::{string::String, sync::Arc, vec::Vec};
+
+use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
+use cred::{Capability, Cred};
+use vfs::{
+    FileOps, FileSystem, FileType, MountFlags, MountNs, NewMount, OpenFile, Path, PollEvents,
+    Propagation,
+};
+
+use super::{read_path, with_caller, Result};
+use crate::{
+    fs::{self, vfs},
+    mm::PAGE_SIZE,
+    process::{self, current},
+    procfs,
+    sync::IrqSpinLock,
+    uaccess,
+};
+
+const MNT_FORCE: u32 = 1;
+const MNT_DETACH: u32 = 2;
+const MNT_EXPIRE: u32 = 4;
+const UMOUNT_NOFOLLOW: u32 = 8;
+
+const MS_RDONLY: u64 = 1;
+const MS_NOSUID: u64 = 2;
+const MS_NODEV: u64 = 4;
+const MS_NOEXEC: u64 = 8;
+const MS_REMOUNT: u64 = 32;
+const MS_NOSYMFOLLOW: u64 = 256;
+const MS_NOATIME: u64 = 1024;
+const MS_NODIRATIME: u64 = 2048;
+const MS_BIND: u64 = 4096;
+const MS_MOVE: u64 = 8192;
+const MS_REC: u64 = 16384;
+const MS_SILENT: u64 = 32768;
+const MS_UNBINDABLE: u64 = 1 << 17;
+const MS_PRIVATE: u64 = 1 << 18;
+const MS_SLAVE: u64 = 1 << 19;
+const MS_SHARED: u64 = 1 << 20;
+const MS_RELATIME: u64 = 1 << 21;
+const MS_STRICTATIME: u64 = 1 << 24;
+const MS_MGC_VAL: u64 = 0xc0ed_0000;
+/// When reads count, which a remount that says nothing of it leaves alone.
+const MS_ATIME: u64 = MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME;
+/// The flags that only qualify a mount, which every mount here takes.
+/// `MS_RDONLY` holds for the mount, and for a disk filesystem as a whole.
+const QUALIFIERS: u64 = MS_RDONLY
+    | MS_NOSUID
+    | MS_NODEV
+    | MS_NOEXEC
+    | MS_NOSYMFOLLOW
+    | MS_NOATIME
+    | MS_NODIRATIME
+    | MS_SILENT
+    | MS_RELATIME
+    | MS_STRICTATIME;
+
+/// How mounts under a mount reach its copies in other mount namespaces and
+/// its bind mounts.
+const PROPAGATION: u64 = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
+
+/// The caller's mount namespace. `EPERM` without `CAP_SYS_ADMIN` over it.
+fn may_mount() -> Result<Arc<MountNs>> {
+    let mounts = current().thread().namespaces().mounts.clone();
+    process::cred().require_in(mounts.owner(), Capability::SysAdmin)?;
+    Ok(mounts)
+}
+
+fn named(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
+    with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))
+}
+
+/// `umount2`: takes the mount at `target` out of the tree; `EBUSY` while
+/// it is in use, unless `MNT_DETACH` lets it go once it no longer is.
+pub fn umount2(target: u64, flags: u32) -> Result {
+    if flags & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let target = read_path(target)?;
+    let follow = match flags & UMOUNT_NOFOLLOW {
+        0 => AtFlags::empty(),
+        _ => AtFlags::AT_SYMLINK_NOFOLLOW,
+    };
+    let at = named(AT_FDCWD, &target, follow)?;
+    let mounts = may_mount()?;
+    if flags & MNT_FORCE != 0 {
+        process::cred().require_in(at.filesystem_owner(), Capability::SysAdmin)?;
+    }
+    if flags & MNT_EXPIRE != 0 {
+        return Err(match flags & (MNT_FORCE | MNT_DETACH) {
+            0 => Errno::EAGAIN,
+            _ => Errno::EINVAL,
+        });
+    }
+    mounts.unmount(at, flags & MNT_DETACH != 0)?;
+    procfs::mounts_changed();
+    Ok(0)
+}
+
+/// `mount` of a new tmpfs or procfs, of the devtmpfs, or of the ext4 on
+/// the block device `source`; `MS_BIND` of a file or directory to another
+/// place; `MS_MOVE` of a mount to another place; a change of how the mount
+/// at `target` takes part in the changes of others; and `MS_REMOUNT`, which
+/// changes the mount's flags and, without `MS_BIND`, makes an ext4 read-only
+/// or read-write. Other filesystems fail.
+///
+/// Access times follow `relatime` whatever the flags say.
+pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Result {
+    let flags = if flags & 0xffff_0000 == MS_MGC_VAL {
+        flags & 0xffff
+    } else {
+        flags
+    };
+    let target = read_path(target)?;
+    let options = match data {
+        0 => Vec::new(),
+        address => uaccess::read_c_string(address, PAGE_SIZE)?,
+    };
+    let at = named(AT_FDCWD, &target, AtFlags::empty())?;
+    let mounts = may_mount()?;
+    let from = || named(AT_FDCWD, &read_path(source)?, AtFlags::empty());
+    if flags & MS_REMOUNT != 0 {
+        remount(&mounts, &at, flags, &options)?;
+    } else if flags & MS_BIND != 0 {
+        mounts.bind(&from()?, &at, flags & MS_REC != 0)?;
+    } else if flags & PROPAGATION != 0 {
+        if flags & !(PROPAGATION | MS_REC | MS_SILENT) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let to = propagation(flags & PROPAGATION)?;
+        mounts.set_propagation(&at, to, flags & MS_REC != 0)?;
+    } else if flags & MS_MOVE != 0 {
+        mounts.move_mount(&from()?, &at)?;
+    } else {
+        if flags & !QUALIFIERS != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let fstype = read_path(fstype)?;
+        let source = match source {
+            0 => Vec::new(),
+            source => read_path(source)?,
+        };
+        let read_only = flags & MS_RDONLY != 0;
+        let new = filesystem(&fstype, &source, &options, read_only)?;
+        let with = may_show(&mounts, &*new, mount_flags(flags))?;
+        mounts.mount(&at, new, with)?;
+    }
+    procfs::mounts_changed();
+    Ok(0)
+}
+
+fn remount(mounts: &MountNs, at: &Path, flags: u64, options: &[u8]) -> Result<()> {
+    let change = |old: MountFlags| match flags & MS_ATIME {
+        0 => mount_flags(flags) & !MountFlags::ATIME | old & MountFlags::ATIME,
+        _ => mount_flags(flags),
+    };
+    if flags & MS_BIND == 0 {
+        if !at.is_mount_root() {
+            return Err(Errno::EINVAL);
+        }
+        reconfigure(at, options, flags & MS_RDONLY != 0)?;
+    }
+    mounts.set_flags(at, false, change)
+}
+
+/// Changes the filesystem at `at` as a whole, which belongs to who may
+/// administer the user namespace it was mounted from.
+fn reconfigure(at: &Path, options: &[u8], read_only: bool) -> Result<()> {
+    process::cred().require_in(at.filesystem_owner(), Capability::SysAdmin)?;
+    at.filesystem().reconfigure(options)?;
+    at.filesystem().remount(read_only)
+}
+
+/// The one way of taking part that `kind`, a set of `MS_*` flags, names.
+fn propagation(kind: u64) -> Result<Propagation> {
+    Ok(match kind {
+        MS_SHARED => Propagation::Shared,
+        MS_SLAVE => Propagation::Slave,
+        MS_PRIVATE => Propagation::Private,
+        MS_UNBINDABLE => Propagation::Unbindable,
+        _ => return Err(Errno::EINVAL),
+    })
+}
+
+/// What `flags` say a mount does not let its files do.
+fn mount_flags(flags: u64) -> MountFlags {
+    let held = [
+        (MS_RDONLY, MountFlags::RDONLY),
+        (MS_NOSUID, MountFlags::NOSUID),
+        (MS_NODEV, MountFlags::NODEV),
+        (MS_NOEXEC, MountFlags::NOEXEC),
+        (MS_NOSYMFOLLOW, MountFlags::NOSYMFOLLOW),
+        (MS_NODIRATIME, MountFlags::NODIRATIME),
+    ];
+    let held = held
+        .into_iter()
+        .filter(|&(flag, _)| flags & flag != 0)
+        .fold(MountFlags::default(), |all, (_, held)| all | held);
+    held | match flags {
+        flags if flags & MS_STRICTATIME != 0 => MountFlags::default(),
+        flags if flags & MS_NOATIME != 0 => MountFlags::NOATIME,
+        _ => MountFlags::RELATIME,
+    }
+}
+
+/// The filesystems that show or hold nothing that is not the mounter's, so
+/// that who administers a user namespace may mount them in it.
+const HARMLESS: [&[u8]; 6] = [b"tmpfs", b"ramfs", b"proc", b"sysfs", b"devpts", b"cgroup2"];
+
+/// A filesystem of type `kind` to mount, for the caller.
+fn filesystem(
+    kind: &[u8],
+    source: &[u8],
+    options: &[u8],
+    read_only: bool,
+) -> Result<Arc<dyn FileSystem>> {
+    if !HARMLESS.contains(&kind) {
+        process::require(Capability::SysAdmin)?;
+    }
+    if kind != b"ext4" {
+        return fs::filesystem(kind, options);
+    }
+    let device = named(AT_FDCWD, source, AtFlags::empty())?;
+    let meta = device.metadata();
+    if meta.file_type != FileType::BlockDevice {
+        return Err(Errno::ENOTBLK);
+    }
+    let device = crate::block::device(meta.rdev).ok_or(Errno::ENXIO)?;
+    let name = String::from_utf8_lossy(source).into_owned();
+    Ok(fs::ext4::mount(device, name, read_only)?)
+}
+
+/// What `new` is mounted with in `mounts`. A namespace that is not the
+/// host's takes a procfs or sysfs only if it sees a whole one already:
+/// `EPERM` otherwise, as a fresh one would show what is covered in that.
+fn may_show(mounts: &MountNs, new: &dyn FileSystem, flags: MountFlags) -> Result<NewMount> {
+    let name = new.name();
+    let tells = matches!(name, "proc" | "sysfs") && !mounts.owner().is_initial();
+    if tells && !mounts.shows_all_of(name, flags) {
+        return Err(Errno::EPERM);
+    }
+    let owner = process::cred().user_ns.clone();
+    Ok(NewMount { flags, owner })
+}
+
+/// `pivot_root`: the mount at `new` becomes the root of every process that
+/// has the caller's, which goes to `old` under it.
+pub fn pivot_root(new: u64, old: u64) -> Result {
+    let mounts = may_mount()?;
+    let new = named(AT_FDCWD, &read_path(new)?, AtFlags::empty())?;
+    let old = named(AT_FDCWD, &read_path(old)?, AtFlags::empty())?;
+    let root = current().thread().fs().root();
+    mounts.pivot_root(&root, &new, &old)?;
+    process::for_each_fs(|fs| fs.replace(&root, &new));
+    procfs::mounts_changed();
+    Ok(0)
+}
+
+const OPEN_TREE_CLONE: u32 = 1;
+const CLOEXEC: u32 = OpenFlags::O_CLOEXEC.0;
+const AT_RECURSIVE: u32 = 0x8000;
+
+/// Installs the descriptor of a place in a tree of mounts, which holds the
+/// tree if no namespace does.
+fn install(path: Path, tree: Option<Arc<MountNs>>, cloexec: bool) -> Result {
+    let file = OpenFile::naming(path, Arc::new(tree));
+    Ok(current().thread().files().insert(file, cloexec)? as u64)
+}
+
+/// `open_tree`: a descriptor of the file `path` names, or with
+/// `OPEN_TREE_CLONE` of a copy of the mount that shows it, for `move_mount`
+/// to put somewhere.
+pub fn open_tree(dirfd: i32, path: u64, flags: u32) -> Result {
+    let at = flags & !(OPEN_TREE_CLONE | CLOEXEC | AT_RECURSIVE);
+    let allowed = AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT | AtFlags::AT_SYMLINK_NOFOLLOW;
+    let recursive = flags & AT_RECURSIVE != 0;
+    let clone = flags & OPEN_TREE_CLONE != 0;
+    if at & !allowed.0 != 0 || recursive && !clone {
+        return Err(Errno::EINVAL);
+    }
+    let mounts = if clone { Some(may_mount()?) } else { None };
+    let found = named(dirfd, &read_path(path)?, AtFlags(at))?;
+    let cloexec = flags & CLOEXEC != 0;
+    match mounts {
+        Some(mounts) => {
+            let (copy, tree) = mounts.copy_apart(&found, recursive)?;
+            install(copy, Some(tree), cloexec)
+        }
+        None => install(found, None, cloexec),
+    }
+}
+
+const MOVE_MOUNT_F_SYMLINKS: u32 = 0x01;
+const MOVE_MOUNT_F_EMPTY_PATH: u32 = 0x04;
+const MOVE_MOUNT_T_SYMLINKS: u32 = 0x10;
+const MOVE_MOUNT_T_EMPTY_PATH: u32 = 0x40;
+/// `MOVE_MOUNT_F_AUTOMOUNTS` and `MOVE_MOUNT_T_AUTOMOUNTS` change nothing,
+/// as nothing mounts itself. `MOVE_MOUNT_SET_GROUP` and `MOVE_MOUNT_BENEATH`
+/// fail.
+const MOVE_MOUNT_MASK: u32 = 0x77;
+
+/// `move_mount`: attaches the mount at one place, or the tree a descriptor
+/// holds, at another.
+pub fn move_mount(from_dirfd: i32, from: u64, to_dirfd: i32, to: u64, flags: u32) -> Result {
+    let mounts = may_mount()?;
+    if flags & !MOVE_MOUNT_MASK != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let find = |dirfd, path, links, empty| {
+        let mut at = AtFlags::empty();
+        if flags & links == 0 {
+            at |= AtFlags::AT_SYMLINK_NOFOLLOW;
+        }
+        if flags & empty != 0 {
+            at |= AtFlags::AT_EMPTY_PATH;
+        }
+        named(dirfd, &read_path(path)?, at)
+    };
+    let from = find(
+        from_dirfd,
+        from,
+        MOVE_MOUNT_F_SYMLINKS,
+        MOVE_MOUNT_F_EMPTY_PATH,
+    )?;
+    let to = find(to_dirfd, to, MOVE_MOUNT_T_SYMLINKS, MOVE_MOUNT_T_EMPTY_PATH)?;
+    mounts.move_mount(&from, &to)?;
+    procfs::mounts_changed();
+    Ok(0)
+}
+
+/// A filesystem being set up: what `fsopen` and `fspick` open.
+struct Setup(IrqSpinLock<SetupState>);
+
+#[derive(Default)]
+struct SetupState {
+    /// The type, or for `fspick` the filesystem there is.
+    kind: Vec<u8>,
+    picked: Option<Path>,
+    source: Option<Vec<u8>>,
+    /// The options so far, each with a comma before it.
+    options: Vec<u8>,
+    read_only: bool,
+    phase: Phase,
+}
+
+#[derive(Clone, Default)]
+enum Phase {
+    /// Takes options.
+    #[default]
+    Open,
+    /// Waits for `fsmount`.
+    Made(Arc<dyn FileSystem>),
+    /// Is mounted, or could not be made.
+    Over,
+}
+
+impl FileOps for Setup {
+    /// The messages about what went wrong, of which there are none.
+    fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> Result<usize> {
+        Err(Errno::ENODATA)
+    }
+
+    fn write(&self, _file: &OpenFile, _buf: &[u8]) -> Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT
+    }
+
+    fn name(&self) -> Vec<u8> {
+        b"anon_inode:[fscontext]".to_vec()
+    }
+}
+
+fn install_setup(state: SetupState, cloexec: bool) -> Result {
+    let setup = Arc::new(Setup(IrqSpinLock::new(state)));
+    let file = OpenFile::anonymous(setup, OpenFlags::O_RDWR)?;
+    Ok(current().thread().files().insert(file, cloexec)? as u64)
+}
+
+/// `fsopen`: a descriptor to set up a filesystem of the type `kind` with.
+pub fn fsopen(kind: u64, flags: u32) -> Result {
+    may_mount()?;
+    if flags & !1 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let kind = uaccess::read_c_string(kind, PAGE_SIZE)?;
+    if kind != b"ext4" && !fs::has_type(&kind) {
+        return Err(Errno::ENODEV);
+    }
+    let state = SetupState {
+        kind,
+        ..SetupState::default()
+    };
+    install_setup(state, flags & 1 != 0)
+}
+
+const FSPICK_CLOEXEC: u32 = 1;
+const FSPICK_SYMLINK_NOFOLLOW: u32 = 2;
+const FSPICK_NO_AUTOMOUNT: u32 = 4;
+const FSPICK_EMPTY_PATH: u32 = 8;
+
+/// `fspick`: a descriptor to change the filesystem mounted at `path` with.
+pub fn fspick(dirfd: i32, path: u64, flags: u32) -> Result {
+    may_mount()?;
+    let known = FSPICK_CLOEXEC | FSPICK_SYMLINK_NOFOLLOW | FSPICK_NO_AUTOMOUNT | FSPICK_EMPTY_PATH;
+    if flags & !known != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let mut at = AtFlags::empty();
+    if flags & FSPICK_SYMLINK_NOFOLLOW != 0 {
+        at |= AtFlags::AT_SYMLINK_NOFOLLOW;
+    }
+    if flags & FSPICK_EMPTY_PATH != 0 {
+        at |= AtFlags::AT_EMPTY_PATH;
+    }
+    let found = named(dirfd, &read_path(path)?, at)?;
+    if !found.is_mount_root() {
+        return Err(Errno::EINVAL);
+    }
+    let state = SetupState {
+        kind: found.filesystem_name().as_bytes().to_vec(),
+        read_only: found.filesystem().read_only(),
+        picked: Some(found),
+        ..SetupState::default()
+    };
+    install_setup(state, flags & FSPICK_CLOEXEC != 0)
+}
+
+const FSCONFIG_SET_FLAG: u32 = 0;
+const FSCONFIG_SET_STRING: u32 = 1;
+const FSCONFIG_SET_FD: u32 = 5;
+const FSCONFIG_CMD_CREATE: u32 = 6;
+const FSCONFIG_CMD_RECONFIGURE: u32 = 7;
+const FSCONFIG_CMD_CREATE_EXCL: u32 = 8;
+
+fn setup_of(file: &OpenFile) -> Result<Arc<Setup>> {
+    file.ops_as::<Setup>().ok_or(Errno::EINVAL)
+}
+
+/// `fsconfig`: takes an option for the filesystem `fd` sets up, or makes or
+/// changes it with those it took, which is when a wrong one fails. No
+/// filesystem here has an option that is a blob, a path or a descriptor.
+pub fn fsconfig(fd: i32, command: u32, key: u64, value: u64, aux: i32) -> Result {
+    let absent = |argument: u64| argument == 0;
+    let well_formed = fd >= 0
+        && match command {
+            FSCONFIG_SET_FLAG => !absent(key) && absent(value) && aux == 0,
+            FSCONFIG_SET_STRING => !absent(key) && !absent(value) && aux == 0,
+            2..=FSCONFIG_SET_FD => !absent(key),
+            FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL | FSCONFIG_CMD_RECONFIGURE => {
+                absent(key) && absent(value) && aux == 0
+            }
+            _ => return Err(Errno::EOPNOTSUPP),
+        };
+    if !well_formed {
+        return Err(Errno::EINVAL);
+    }
+    let file = current().thread().files().get(fd)?;
+    let setup = setup_of(&file)?;
+    let read = |address| uaccess::read_c_string(address, 256);
+    match command {
+        FSCONFIG_SET_FLAG => setup.take(&read(key)?, None)?,
+        FSCONFIG_SET_STRING => setup.take(&read(key)?, Some(&read(value)?))?,
+        FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL => setup.create()?,
+        FSCONFIG_CMD_RECONFIGURE => setup.reconfigure()?,
+        _ => return Err(Errno::EINVAL),
+    }
+    Ok(0)
+}
+
+impl Setup {
+    fn take(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        let mut state = self.0.lock();
+        if !matches!(state.phase, Phase::Open) {
+            return Err(Errno::EBUSY);
+        }
+        match (key, value) {
+            (b"ro", None) => state.read_only = true,
+            (b"rw", None) => state.read_only = false,
+            (b"source", Some(source)) if state.source.is_none() => {
+                state.source = Some(source.to_vec());
+            }
+            (b"source", _) => return Err(Errno::EINVAL),
+            _ => {
+                state.options.push(b',');
+                state.options.extend_from_slice(key);
+                if let Some(value) = value {
+                    state.options.push(b'=');
+                    state.options.extend_from_slice(value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes to `phase` from taking options, and returns what was taken.
+    fn close(&self) -> Result<SetupState> {
+        let mut state = self.0.lock();
+        if !matches!(state.phase, Phase::Open) {
+            return Err(Errno::EBUSY);
+        }
+        state.phase = Phase::Over;
+        Ok(SetupState {
+            kind: state.kind.clone(),
+            picked: state.picked.clone(),
+            source: state.source.clone(),
+            options: state.options.get(1..).unwrap_or_default().to_vec(),
+            read_only: state.read_only,
+            phase: Phase::Open,
+        })
+    }
+
+    fn create(&self) -> Result<()> {
+        let state = self.close()?;
+        if state.picked.is_some() {
+            return Err(Errno::EBUSY);
+        }
+        let source = state.source.unwrap_or_default();
+        let made = filesystem(&state.kind, &source, &state.options, state.read_only)?;
+        self.0.lock().phase = Phase::Made(made);
+        Ok(())
+    }
+
+    fn reconfigure(&self) -> Result<()> {
+        let state = self.close()?;
+        let at = state.picked.ok_or(Errno::EBUSY)?;
+        reconfigure(&at, &state.options, state.read_only)?;
+        let mut state = self.0.lock();
+        state.phase = Phase::Open;
+        state.options.clear();
+        Ok(())
+    }
+}
+
+const MOUNT_ATTR_ATIME: u64 = 0x70;
+const MOUNT_ATTR_NOATIME: u64 = 0x10;
+const MOUNT_ATTR_STRICTATIME: u64 = 0x20;
+
+/// The flags the `MOUNT_ATTR_*` bits other than those of access times say.
+/// `EINVAL` for one the kernel does not have: `MOUNT_ATTR_IDMAP` gives the
+/// files of a mount other owners, which no filesystem here can do.
+fn attributes(bits: u64) -> Result<MountFlags> {
+    let known = [
+        (0x1, MountFlags::RDONLY),
+        (0x2, MountFlags::NOSUID),
+        (0x4, MountFlags::NODEV),
+        (0x8, MountFlags::NOEXEC),
+        (0x80, MountFlags::NODIRATIME),
+        (0x20_0000, MountFlags::NOSYMFOLLOW),
+    ];
+    let mut left = bits & !MOUNT_ATTR_ATIME;
+    let mut flags = MountFlags::default();
+    for (bit, flag) in known {
+        if left & bit != 0 {
+            flags = flags | flag;
+            left &= !bit;
+        }
+    }
+    match left {
+        0 => Ok(flags),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// What the part of `MOUNT_ATTR_*` about access times says.
+fn atime(bits: u64) -> Result<MountFlags> {
+    Ok(match bits & MOUNT_ATTR_ATIME {
+        0 => MountFlags::RELATIME,
+        MOUNT_ATTR_NOATIME => MountFlags::NOATIME,
+        MOUNT_ATTR_STRICTATIME => MountFlags::default(),
+        _ => return Err(Errno::EINVAL),
+    })
+}
+
+/// `fsmount`: a descriptor of a mount of the filesystem `fd` made, for
+/// `move_mount` to put somewhere.
+pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
+    let mounts = may_mount()?;
+    if flags & !1 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let flag = attributes(attrs)? | atime(attrs)?;
+    let file = current().thread().files().get(fd)?;
+    let setup = setup_of(&file)?;
+    let made = match setup.0.lock().phase.clone() {
+        Phase::Made(made) => made,
+        _ => return Err(Errno::EINVAL),
+    };
+    let with = may_show(&mounts, &*made, flag)?;
+    setup.0.lock().phase = Phase::Over;
+    let (root, tree) = mounts.mount_apart(made, with);
+    install(root, Some(tree), flags & 1 != 0)
+}
+
+/// `struct mount_attr` as it first was.
+const MOUNT_ATTR_SIZE: u64 = 32;
+
+/// `mount_setattr`: changes what a mount, and with `AT_RECURSIVE` those on
+/// it, do not let their files do and how they hear of changes.
+pub fn mount_setattr(dirfd: i32, path: u64, flags: u32, attr: u64, size: u64) -> Result {
+    let allowed = AtFlags::AT_EMPTY_PATH | AtFlags::AT_NO_AUTOMOUNT | AtFlags::AT_SYMLINK_NOFOLLOW;
+    if flags & !(allowed.0 | AT_RECURSIVE) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if size > PAGE_SIZE as u64 {
+        return Err(Errno::E2BIG);
+    }
+    if size < MOUNT_ATTR_SIZE {
+        return Err(Errno::EINVAL);
+    }
+    let mounts = may_mount()?;
+    let given = uaccess::read_vec(attr, size as usize)?;
+    if given[MOUNT_ATTR_SIZE as usize..]
+        .iter()
+        .any(|&byte| byte != 0)
+    {
+        return Err(Errno::E2BIG);
+    }
+    let word = |index: usize| {
+        let bytes = given[index * 8..index * 8 + 8].try_into();
+        u64::from_le_bytes(bytes.expect("eight bytes"))
+    };
+    let (set, clear, kind) = (word(0), word(1), word(2));
+    if (set, clear, kind) == (0, 0, 0) {
+        return Ok(0);
+    }
+    let to = match kind {
+        0 => None,
+        kind => Some(propagation(kind)?),
+    };
+    let (mut on, mut off) = (attributes(set)?, attributes(clear)?);
+    match clear & MOUNT_ATTR_ATIME {
+        0 if set & MOUNT_ATTR_ATIME != 0 => return Err(Errno::EINVAL),
+        0 => {}
+        MOUNT_ATTR_ATIME => {
+            on = on | atime(set)?;
+            off = off | MountFlags::NOATIME | MountFlags::RELATIME;
+        }
+        _ => return Err(Errno::EINVAL),
+    }
+    let found = named(dirfd, &read_path(path)?, AtFlags(flags & allowed.0))?;
+    let recursive = flags & AT_RECURSIVE != 0;
+    mounts.set_flags(&found, recursive, |old| old & !off | on)?;
+    if let Some(to) = to {
+        mounts.set_propagation(&found, to, recursive)?;
+    }
+    procfs::mounts_changed();
+    Ok(0)
+}
+
+/// Whether `cred` may have the privileges that programs of the mount at
+/// `path` give: only in the namespace that shows them, and only from a
+/// filesystem that was mounted in a user namespace around the caller's.
+pub(crate) fn may_give_privileges(path: &Path, cred: &Cred, mounts: &MountNs) -> bool {
+    !path.mount_flags().contains(MountFlags::NOSUID)
+        && path.is_seen_in(mounts)
+        && cred.user_ns.is_within(path.filesystem_owner())
+}

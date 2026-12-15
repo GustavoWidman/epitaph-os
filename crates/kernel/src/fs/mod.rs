@@ -5,6 +5,7 @@
 pub mod attributes;
 pub mod devpts;
 pub mod ext4;
+pub mod nsfs;
 pub mod text;
 
 use alloc::{format, string::String, sync::Arc};
@@ -137,7 +138,7 @@ fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
         cred: &cred,
     };
     let at = vfs.lookup(&caller, AT_FDCWD, b"/dev", AtFlags::empty())?;
-    vfs.mount(&at, devfs, MountFlags::default())
+    vfs.mounts().mount(&at, devfs, MountFlags::RELATIME)
 }
 
 fn make(
@@ -225,11 +226,19 @@ pub fn watch_closes(files: &FdTable) {
     });
 }
 
+/// Whether [`filesystem`] knows the type `name`.
+pub fn has_type(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"tmpfs" | b"ramfs" | b"sysfs" | b"devpts" | b"proc" | b"cgroup2" | b"devtmpfs"
+    )
+}
+
 /// Drops the cached pages no one maps or reads, of every mounted
 /// filesystem and every block device, as `/proc/sys/vm/drop_caches` asks.
 pub fn drop_caches() {
     vfs().forget_dentries();
-    for root in vfs().mount_roots() {
+    for root in vfs().every_mount() {
         root.filesystem().drop_caches();
     }
     for device in block::devices() {

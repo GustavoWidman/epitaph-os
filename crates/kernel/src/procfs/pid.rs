@@ -5,7 +5,7 @@ use core::fmt::Write;
 
 use abi::{Errno, OpenFlags, Signal};
 use cred::Capability;
-use vfs::{FdTable, OpenFile, Result};
+use vfs::{FdTable, MountNs, OpenFile, Result};
 use ::{cgroup::number, sched::Scheduling};
 
 use super::{
@@ -15,6 +15,7 @@ use super::{
 use crate::{
     cgroup,
     mm::{VirtAddr, PAGE_SIZE},
+    namespace::{self, Namespace},
     pipe,
     process::{self, capable, current, Life, Mm, Pid, Process, Thread},
     sched::{State, Task},
@@ -33,6 +34,7 @@ pub(super) enum File {
     Maps,
     Mountinfo,
     Mounts,
+    Mountstats,
     OomScore,
     OomScoreAdj,
     Smaps,
@@ -52,7 +54,7 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 20] {
+fn names(pid: Pid) -> [(&'static str, Node); 22] {
     [
         ("cgroup", Node::File(ProcFile::Pid(pid, File::Cgroup))),
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
@@ -65,6 +67,11 @@ fn names(pid: Pid) -> [(&'static str, Node); 20] {
         ("maps", Node::File(ProcFile::Pid(pid, File::Maps))),
         ("mountinfo", Node::File(ProcFile::Pid(pid, File::Mountinfo))),
         ("mounts", Node::File(ProcFile::Pid(pid, File::Mounts))),
+        (
+            "mountstats",
+            Node::File(ProcFile::Pid(pid, File::Mountstats)),
+        ),
+        ("ns", Node::Dir(Dir::Namespaces(pid))),
         ("oom_score", Node::File(ProcFile::Pid(pid, File::OomScore))),
         (
             "oom_score_adj",
@@ -153,6 +160,31 @@ pub(super) fn files(pid: Pid) -> Result<Arc<FdTable>> {
 fn root(pid: Pid) -> Result<vfs::Path> {
     with_thread(pid, |_, thread| {
         thread.live_fs().map(|fs| fs.root()).ok_or(Errno::ENOENT)
+    })
+}
+
+/// The mount namespace of the process. `EINVAL` once it has left it.
+fn mounts(pid: Pid) -> Result<Arc<MountNs>> {
+    let namespaces = with_thread(pid, |_, thread| Ok(thread.live_namespaces()));
+    let namespaces = namespaces.ok().flatten().ok_or(Errno::EINVAL)?;
+    Ok(namespaces.mounts.clone())
+}
+
+/// The links of `/proc/<pid>/ns`.
+pub(super) fn namespace_links(pid: Pid) -> Vec<(&'static str, Node)> {
+    namespace::LINKS
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (*name, Node::Link(ProcLink::Namespace(pid, index))))
+        .collect()
+}
+
+/// The namespace that link `index` of `/proc/<pid>/ns` stands for, for who
+/// may look into the process.
+pub(super) fn namespace(pid: Pid, index: usize) -> Result<Namespace> {
+    inspect(pid, |_, thread| {
+        let namespaces = thread.live_namespaces().ok_or(Errno::ENOENT)?;
+        Ok(namespaces.link(index, &thread.cred()))
     })
 }
 
@@ -259,8 +291,9 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             };
             Ok(text.into_bytes())
         }
-        File::Mountinfo => Ok(mounts::info(&root(pid)?).into_bytes()),
-        File::Mounts => Ok(mounts::table(&root(pid)?).into_bytes()),
+        File::Mountinfo => Ok(mounts::info(&*mounts(pid)?, &root(pid)?).into_bytes()),
+        File::Mounts => Ok(mounts::table(&*mounts(pid)?, &root(pid)?).into_bytes()),
+        File::Mountstats => Ok(mounts::stats(&*mounts(pid)?, &root(pid)?).into_bytes()),
         File::OomScore => {
             let score = cgroup::memory::score(&*process(pid)?);
             Ok(format!("{score}\n").into_bytes())

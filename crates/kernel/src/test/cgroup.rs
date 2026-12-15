@@ -22,6 +22,7 @@ use crate::{
     },
     dev,
     mm::{frame, PAGE_SIZE},
+    namespace::Namespaces,
     process::{self, init::orphan, membership::Birthplace, pid, Process},
     sched::Task,
     sync::IrqSpinLock,
@@ -140,7 +141,9 @@ impl Still {
     fn new(world: &World) -> Result<Still> {
         let number = pid::allocate().map_err(|_| "no id is free")?;
         let (files, fs) = (world.files.clone(), world.fs.clone());
-        let (process, task) = orphan(&number, files, fs, || {}).map_err(|_| "no kernel stack")?;
+        let namespaces = Namespaces::initial(world.vfs.mounts().clone());
+        let (process, task) =
+            orphan(&number, files, fs, namespaces, || {}).map_err(|_| "no kernel stack")?;
         Ok(Still {
             process,
             task,

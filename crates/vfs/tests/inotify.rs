@@ -67,7 +67,10 @@ fn a_watch_keeps_its_file_until_the_instance_goes() {
     let filesystem = Arc::downgrade(&tmpfs);
     world.mkdir("/mnt").unwrap();
     let at = world.lookup("/mnt").unwrap();
-    world.vfs.mount(&at, tmpfs, MountFlags::default()).unwrap();
+    world
+        .mounts
+        .mount(&at, tmpfs, MountFlags::default())
+        .unwrap();
     world.write_file("/mnt/file", b"data");
 
     let (closed, open) = (instance(2), instance(2));
@@ -85,7 +88,7 @@ fn a_watch_keeps_its_file_until_the_instance_goes() {
     drop(closed);
     assert_eq!(file.strong_count(), holders, "a closed instance held on");
     let root = world.lookup("/mnt").unwrap();
-    world.vfs.unmount(root, false).unwrap();
+    world.mounts.unmount(root, false).unwrap();
     let mut heard = masks(&open);
     heard.sort_unstable();
     let (end, gone) = (WatchMask::IN_UNMOUNT, WatchMask::IN_IGNORED);

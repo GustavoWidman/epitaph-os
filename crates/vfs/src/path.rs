@@ -1,111 +1,38 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use core::ops::{BitOr, Deref};
-use core::sync::atomic::{AtomicU32, Ordering};
-
 use abi::{Stat, Statx, StatxTimestamp, Timespec, WatchMask};
-use cred::{Capability, Cred};
-use spin::{Mutex, RwLock};
+use cred::{Capability, Cred, UserNs};
+use spin::Mutex;
 
 use crate::access::remove_file_caps;
 use crate::dentry::Dentry;
-use crate::inotify;
+use crate::mount::Mount;
+use crate::mount_ns::MountNs;
+use crate::propagation;
 use crate::{
-    Access, Errno, FileSystem, FileType, Inode, Metadata, Result, SetAttr, TimeSet, PAGE_SIZE,
-    S_ISGID,
+    Access, Errno, FileSystem, FileType, Inode, Metadata, MountFlags, Result, SetAttr, TimeSet,
+    PAGE_SIZE, S_ISGID,
 };
-
-/// What a mount does not let its files do, with the values `statfs` shows.
-/// They hold for the one mount: another of the same files may differ.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MountFlags(pub u32);
-
-impl MountFlags {
-    /// Nothing changes through the mount.
-    pub const RDONLY: MountFlags = MountFlags(1);
-    /// Programs run without the privileges their set-ID bits and file
-    /// capabilities give.
-    pub const NOSUID: MountFlags = MountFlags(2);
-    /// Device nodes do not open.
-    pub const NODEV: MountFlags = MountFlags(4);
-    /// Programs do not run, nor map as code.
-    pub const NOEXEC: MountFlags = MountFlags(8);
-
-    pub const fn contains(self, other: MountFlags) -> bool {
-        self.0 & other.0 == other.0
-    }
-}
-
-impl BitOr for MountFlags {
-    type Output = MountFlags;
-    fn bitor(self, other: MountFlags) -> MountFlags {
-        MountFlags(self.0 | other.0)
-    }
-}
-
-/// A filesystem for as long as any mount shows it.
-pub(crate) struct Mounted(Arc<dyn FileSystem>);
-
-impl Mounted {
-    pub(crate) fn new(fs: Arc<dyn FileSystem>) -> Arc<Mounted> {
-        Arc::new(Mounted(fs))
-    }
-}
-
-impl Deref for Mounted {
-    type Target = Arc<dyn FileSystem>;
-    fn deref(&self) -> &Arc<dyn FileSystem> {
-        &self.0
-    }
-}
-
-impl Drop for Mounted {
-    fn drop(&mut self) {
-        // A filesystem that the kernel keeps for itself is still there.
-        if Arc::strong_count(&self.0) == 1 {
-            inotify::unmounted(&self.0);
-        }
-        self.0.unmounted();
-    }
-}
-
-/// A filesystem, or the part of it under one of its files, attached to the
-/// tree.
-pub(crate) struct Mount {
-    pub(crate) id: u64,
-    /// Shared with the bind mounts of the same filesystem.
-    pub(crate) fs: Arc<Mounted>,
-    /// What the mount shows at its mount point.
-    pub(crate) root: Arc<Dentry>,
-    /// Where it is attached; `None` for the root mount and detached ones.
-    /// `MS_MOVE` changes it.
-    pub(crate) mountpoint: RwLock<Option<Path>>,
-    /// Held by the kernel outside the tree, such as the filesystem behind
-    /// `memfd_create`: its names print from its own root.
-    pub(crate) detached: bool,
-    /// The mount's [`MountFlags`]. `MS_REMOUNT` changes them.
-    pub(crate) flags: AtomicU32,
-}
-
-impl Mount {
-    pub(crate) fn mountpoint(&self) -> Option<Path> {
-        self.mountpoint.read().clone()
-    }
-
-    pub(crate) fn is_on(&self, path: &Path) -> bool {
-        self.mountpoint
-            .read()
-            .as_ref()
-            .is_some_and(|at| at.same(path))
-    }
-}
 
 /// A location in the tree: a dentry as seen through a mount.
 #[derive(Clone)]
 pub struct Path {
     pub(crate) mount: Arc<Mount>,
     pub(crate) dentry: Arc<Dentry>,
+}
+
+/// The groups of mounts one takes part in, by their numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerGroups {
+    /// The group it tells of changes and hears from.
+    pub shared: Option<u32>,
+    /// The group it only hears from.
+    pub master: Option<u32>,
+    /// The nearest group it hears from, through others or not, that has a
+    /// mount where it is seen.
+    pub seen_master: Option<u32>,
+    pub unbindable: bool,
 }
 
 /// The absolute name made of `components`, the last one first.
@@ -169,12 +96,61 @@ impl Path {
 
     /// What the mount the location is in does not let its files do.
     pub fn mount_flags(&self) -> MountFlags {
-        MountFlags(self.mount.flags.load(Ordering::Relaxed))
+        self.mount.flags()
     }
 
-    /// `MS_REMOUNT`: changes what the mount does not let its files do.
-    pub fn set_mount_flags(&self, flags: MountFlags) {
-        self.mount.flags.store(flags.0, Ordering::Relaxed);
+    /// Whether device nodes open here: not on a filesystem that came from a
+    /// lesser user namespace, whose nodes are anyone's, but for the
+    /// terminals the kernel itself makes in a devpts.
+    pub(crate) fn opens_devices(&self) -> bool {
+        let trusted = self.filesystem_owner().is_initial() || self.filesystem_name() == "devpts";
+        trusted && !self.mount_flags().contains(MountFlags::NODEV)
+    }
+
+    /// The user namespace the filesystem was mounted from. Only ids that
+    /// have a name there may own its files.
+    pub fn filesystem_owner(&self) -> &UserNs {
+        &self.mount.fs.owner
+    }
+
+    /// The mount namespace whose tree the location is in. `None` for what
+    /// was unmounted and what the kernel holds for itself.
+    pub fn namespace(&self) -> Option<Arc<MountNs>> {
+        self.mount.ns()
+    }
+
+    /// Whether the location is in the tree of `mounts`.
+    pub fn is_seen_in(&self, mounts: &MountNs) -> bool {
+        self.mount.is_in(mounts)
+    }
+
+    /// The numbers of the groups the location's mount is in and hears from.
+    /// For who sees the tree from `root`.
+    pub fn peer_groups(&self, root: &Path) -> PeerGroups {
+        let seen = |mount: &Arc<Mount>| {
+            let ns = self.mount.ns();
+            ns.is_some_and(|ns| mount.is_in(&ns)) && mount.root_path().is_under(root)
+        };
+        let seen_master = propagation::nearest_master(&self.mount, seen);
+        let sharing = self.mount.sharing.lock();
+        PeerGroups {
+            shared: sharing.peers.as_ref().map(|group| group.id),
+            master: sharing.master.as_ref().map(|group| group.id),
+            seen_master,
+            unbindable: sharing.unbindable,
+        }
+    }
+
+    /// Whether `..` from here comes to `root`.
+    pub(crate) fn is_under(&self, root: &Path) -> bool {
+        let mut at = self.clone();
+        while !Arc::ptr_eq(&at.mount, &root.mount) {
+            match at.mount.mountpoint() {
+                Some(below) => at = below,
+                None => return false,
+            }
+        }
+        at.dentry.is_within(&root.dentry)
     }
 
     /// The type name of the filesystem the location is in.
@@ -189,6 +165,15 @@ impl Path {
         Path {
             mount: self.mount.clone(),
             dentry: Dentry::unnamed(&self.dentry, name, inode),
+        }
+    }
+
+    /// A location in the same mount for `inode`, which is in no directory
+    /// and prints as `name` alone. It may be bound into any tree.
+    pub fn standing_alone(&self, name: &[u8], inode: Arc<dyn Inode>) -> Path {
+        Path {
+            mount: self.mount.clone(),
+            dentry: Dentry::alone(name, inode),
         }
     }
 
@@ -209,6 +194,9 @@ impl Path {
     /// The name, within its filesystem, of what the location's mount shows:
     /// `/` but for a bind mount of something deeper.
     pub fn mounted_part(&self) -> Vec<u8> {
+        if let Some(name) = self.mount.root.name_alone() {
+            return name;
+        }
         let mut components = Vec::new();
         let mut at = self.mount.root.clone();
         while let Some(parent) = at.parent() {
@@ -226,6 +214,11 @@ impl Path {
     /// sees it, the way `getcwd` and `/proc/self/fd` print it. A location
     /// outside `root` gets the `(unreachable)` prefix Linux gives it.
     pub fn name_from(&self, root: &Path) -> Vec<u8> {
+        if self.mount.internal {
+            if let Some(name) = self.dentry.name_alone() {
+                return name;
+            }
+        }
         let mut components = Vec::new();
         let mut at = self.clone();
         let mut reachable = true;
@@ -240,7 +233,7 @@ impl Path {
                         continue;
                     }
                     None => {
-                        reachable = at.mount.detached;
+                        reachable = at.mount.internal;
                         break;
                     }
                 }
@@ -519,6 +512,38 @@ impl FsContext {
         cred.require(Capability::SysChroot)?;
         self.inner.lock().root = to;
         Ok(())
+    }
+
+    /// Moves the root and the working directory from `from` to `to` where
+    /// they are there: what `pivot_root` does to every process.
+    pub fn replace(&self, from: &Path, to: &Path) {
+        let mut inner = self.inner.lock();
+        let FsInner { root, cwd, .. } = &mut *inner;
+        for at in [root, cwd] {
+            if at.same(from) {
+                *at = to.clone();
+            }
+        }
+    }
+
+    /// Makes `to` the root and the working directory, for a process that
+    /// enters another mount namespace.
+    pub fn enter(&self, to: Path) {
+        let mut inner = self.inner.lock();
+        inner.cwd = to.clone();
+        inner.root = to;
+    }
+
+    /// Moves the root and the working directory from the mount `from` to
+    /// its copy `to`.
+    pub(crate) fn carry_over(&self, from: &Arc<Mount>, to: &Arc<Mount>) {
+        let mut inner = self.inner.lock();
+        let FsInner { root, cwd, .. } = &mut *inner;
+        for at in [root, cwd] {
+            if Arc::ptr_eq(&at.mount, from) {
+                at.mount = to.clone();
+            }
+        }
     }
 
     /// `getcwd`: `ENOENT` once the working directory was removed.

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use abi::{AtFlags, Dirent64, OpenFlags, Pod, Stat, Timespec, AT_FDCWD};
 use vfs::tmpfs::Tmpfs;
 use vfs::{
-    Caller, Cred, Dev, Errno, FdTable, FileOps, FsContext, Host, OpenFile, Path, PollEvents,
-    Result, SpecialFiles, Vfs,
+    Caller, Cred, Dev, Errno, FdTable, FileOps, FsContext, Host, MountNs, OpenFile, Path,
+    PollEvents, Result, SpecialFiles, Vfs,
 };
 
 pub const NULL_DEV: Dev = Dev::new(1, 3);
@@ -122,6 +122,7 @@ pub struct World {
     pub clock: Arc<FakeClock>,
     pub special: Arc<Special>,
     pub vfs: Vfs,
+    pub mounts: Arc<MountNs>,
     pub fs: FsContext,
     pub files: FdTable,
     pub cred: Cred,
@@ -144,10 +145,12 @@ impl World {
         let root = Tmpfs::new(Dev::new(0, 1), clock.clone(), 0o755);
         let vfs = Vfs::new(root, Arc::new(SpecialHandle(special.clone())));
         let fs = FsContext::new(vfs.root());
+        let mounts = vfs.mounts().clone();
         World {
             clock,
             special,
             vfs,
+            mounts,
             fs,
             files: FdTable::new(vfs::DEFAULT_NOFILE),
             cred: Cred::root(),

@@ -26,7 +26,7 @@ pub enum Direction {
 fn memory_of(process: &Process) -> Result<Arc<Mm>> {
     if process.pid() != current().process().pid() {
         let caller = process::cred().for_access();
-        if !caller.may_inspect(&process.cred(), process.dumpable()) {
+        if !process.may_be_inspected(&caller) {
             return Err(Errno::EPERM);
         }
     }

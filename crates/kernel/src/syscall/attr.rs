@@ -5,14 +5,14 @@ use alloc::{sync::Arc, vec::Vec};
 
 use abi::{AtFlags, Errno, FallocFlags, Statfs, Timespec, WatchMask, AT_FDCWD};
 use cred::{Capability, FileCaps, FILE_CAPS_XATTR};
-use vfs::{Access, Caller, Dev, FileType, MountFlags, OpenFile, Path, TimeSet, S_ISVTX};
+use vfs::{Access, Caller, Dev, FileType, OpenFile, Path, TimeSet, S_ISVTX};
 
 use super::{read_path, with_caller, Result};
 use crate::{
     fs::vfs,
     mm::PAGE_SIZE,
     process::{self, current},
-    procfs, uaccess,
+    uaccess,
 };
 
 const UTIME_NOW: i64 = (1 << 30) - 1;
@@ -262,34 +262,6 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
     Ok(0)
 }
 
-const MNT_FORCE: u32 = 1;
-const MNT_DETACH: u32 = 2;
-const MNT_EXPIRE: u32 = 4;
-const UMOUNT_NOFOLLOW: u32 = 8;
-
-/// `umount2`: takes the mount at `target` out of the tree; `EBUSY` while
-/// it is in use, unless `MNT_DETACH` lets it go once it no longer is.
-pub fn umount2(target: u64, flags: u32) -> Result {
-    if flags & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0
-        || flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0
-    {
-        return Err(Errno::EINVAL);
-    }
-    process::require(Capability::SysAdmin)?;
-    if flags & MNT_EXPIRE != 0 {
-        return Err(Errno::EAGAIN);
-    }
-    let target = read_path(target)?;
-    let follow = match flags & UMOUNT_NOFOLLOW {
-        0 => AtFlags::empty(),
-        _ => AtFlags::AT_SYMLINK_NOFOLLOW,
-    };
-    let at = with_caller(|caller| lookup(caller, AT_FDCWD, &target, follow))?;
-    vfs().unmount(at, flags & MNT_DETACH != 0)?;
-    procfs::mounts_changed();
-    Ok(0)
-}
-
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 const RAMFS_MAGIC: i64 = 0x8584_58f6;
 const SYSFS_MAGIC: i64 = 0x6265_6572;
@@ -419,131 +391,6 @@ fn will_need(location: &Path, offset: u64, len: u64) {
         let inode = location.inode();
         inode.will_need(start..end.min(start + MAX_AHEAD));
     }
-}
-
-const MS_RDONLY: u64 = 1;
-const MS_NOSUID: u64 = 2;
-const MS_NODEV: u64 = 4;
-const MS_NOEXEC: u64 = 8;
-const MS_REMOUNT: u64 = 32;
-const MS_NOATIME: u64 = 1024;
-const MS_NODIRATIME: u64 = 2048;
-const MS_BIND: u64 = 4096;
-const MS_MOVE: u64 = 8192;
-const MS_REC: u64 = 16384;
-const MS_SILENT: u64 = 32768;
-const MS_UNBINDABLE: u64 = 1 << 17;
-const MS_PRIVATE: u64 = 1 << 18;
-const MS_SLAVE: u64 = 1 << 19;
-const MS_SHARED: u64 = 1 << 20;
-const MS_RELATIME: u64 = 1 << 21;
-const MS_STRICTATIME: u64 = 1 << 24;
-const MS_MGC_VAL: u64 = 0xc0ed_0000;
-/// The flags that only qualify a mount, which every mount here takes.
-/// `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV` and `MS_NOEXEC` hold for the mount,
-/// and `MS_RDONLY` for a disk filesystem as a whole. Access times follow
-/// `relatime` whatever the flags say.
-const QUALIFIERS: u64 = MS_RDONLY
-    | MS_NOSUID
-    | MS_NODEV
-    | MS_NOEXEC
-    | MS_NOATIME
-    | MS_NODIRATIME
-    | MS_SILENT
-    | MS_RELATIME
-    | MS_STRICTATIME;
-
-/// How mounts under a mount reach its copies in other mount namespaces and
-/// its bind mounts.
-const PROPAGATION: u64 = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED;
-
-/// `mount` of a new tmpfs or procfs, of the devtmpfs, or of the ext4 on
-/// the block device `source`, on a directory; `MS_BIND` of a file or
-/// directory to another place; `MS_MOVE` of a mount to another directory;
-/// and `MS_REMOUNT`, which changes the mount's flags and, without
-/// `MS_BIND`, makes an ext4 read-only or read-write. The propagation types
-/// change nothing: there is one mount namespace, and no mount under a bind
-/// mount's source reaches the bind mount. Other filesystems fail.
-pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Result {
-    let flags = if flags & 0xffff_0000 == MS_MGC_VAL {
-        flags & 0xffff
-    } else {
-        flags
-    };
-    process::require(Capability::SysAdmin)?;
-    let target = read_path(target)?;
-    let options = match data {
-        0 => Vec::new(),
-        address => uaccess::read_c_string(address, PAGE_SIZE)?,
-    };
-    let at = with_caller(|caller| lookup(caller, AT_FDCWD, &target, AtFlags::empty()))?;
-    if flags & MS_REMOUNT != 0 {
-        if !at.is_mount_root() {
-            return Err(Errno::EINVAL);
-        }
-        if flags & MS_BIND == 0 {
-            at.filesystem().reconfigure(&options)?;
-            at.filesystem().remount(flags & MS_RDONLY != 0)?;
-        }
-        at.set_mount_flags(mount_flags(flags));
-        procfs::mounts_changed();
-        return Ok(0);
-    }
-    if flags & MS_BIND != 0 {
-        let source = read_path(source)?;
-        let from = with_caller(|caller| lookup(caller, AT_FDCWD, &source, AtFlags::empty()))?;
-        vfs().bind(&from, &at, flags & MS_REC != 0)?;
-        procfs::mounts_changed();
-        return Ok(0);
-    }
-    if flags & PROPAGATION != 0 {
-        let others = flags & !(PROPAGATION | MS_REC | MS_SILENT);
-        if others != 0 || !(flags & PROPAGATION).is_power_of_two() || !at.is_mount_root() {
-            return Err(Errno::EINVAL);
-        }
-        return Ok(0);
-    }
-    if flags & MS_MOVE != 0 {
-        let source = read_path(source)?;
-        let from = with_caller(|caller| lookup(caller, AT_FDCWD, &source, AtFlags::empty()))?;
-        vfs().move_mount(&from, &at)?;
-        procfs::mounts_changed();
-        return Ok(0);
-    }
-    if flags & !QUALIFIERS != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let fstype = read_path(fstype)?;
-    let filesystem = match fstype.as_slice() {
-        b"ext4" => {
-            let source = read_path(source)?;
-            let device = with_caller(|caller| lookup(caller, AT_FDCWD, &source, AtFlags::empty()))?;
-            let meta = device.metadata();
-            if meta.file_type != FileType::BlockDevice {
-                return Err(Errno::ENOTBLK);
-            }
-            let device = crate::block::device(meta.rdev).ok_or(Errno::ENXIO)?;
-            let name = alloc::string::String::from_utf8_lossy(&source).into_owned();
-            crate::fs::ext4::mount(device, name, flags & MS_RDONLY != 0)?
-        }
-        _ => crate::fs::filesystem(&fstype, &options)?,
-    };
-    vfs().mount(&at, filesystem, mount_flags(flags))?;
-    procfs::mounts_changed();
-    Ok(0)
-}
-
-/// What `flags` say a mount does not let its files do.
-fn mount_flags(flags: u64) -> MountFlags {
-    [
-        (MS_RDONLY, MountFlags::RDONLY),
-        (MS_NOSUID, MountFlags::NOSUID),
-        (MS_NODEV, MountFlags::NODEV),
-        (MS_NOEXEC, MountFlags::NOEXEC),
-    ]
-    .into_iter()
-    .filter(|&(flag, _)| flags & flag != 0)
-    .fold(MountFlags::default(), |all, (_, held)| all | held)
 }
 
 /// Which file an extended attribute call names: a path, followed or not,

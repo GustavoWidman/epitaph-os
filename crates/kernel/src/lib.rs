@@ -26,6 +26,7 @@ pub mod irq;
 pub mod locks;
 pub mod mm;
 mod mmio;
+pub mod namespace;
 pub mod netdev;
 pub mod pci;
 pub mod percpu;

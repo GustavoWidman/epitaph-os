@@ -50,7 +50,7 @@ pub use self::clone::{clone, CloneArgs};
 pub use self::compare::Shared;
 use self::cputime::Account;
 pub use self::cred::{capable, change_cred, cred, require};
-pub use self::exec::execve;
+pub use self::exec::{execve, shares_fs};
 pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
 pub use self::limits::{
@@ -76,6 +76,7 @@ use crate::{
         user::{self, Access, AddressSpace, Fault, Missing},
         VirtAddr,
     },
+    namespace::Namespaces,
     poll::Head,
     profile::{self, Work},
     sched::{self, Split, Task, WaitQueue},
@@ -160,6 +161,25 @@ pub fn for_each_mm(mut f: impl FnMut(&Arc<Mm>)) {
     for mm in &spaces {
         f(mm);
     }
+}
+
+/// Calls `f` on the filesystem context of every living thread, under the
+/// process table's lock.
+pub fn for_each_fs(mut f: impl FnMut(&FsContext)) {
+    for_each(|process| {
+        process.with_threads(|threads| {
+            for thread in threads.iter().filter_map(|task| task.user()) {
+                if let Some(fs) = thread.live_fs() {
+                    f(&fs);
+                }
+            }
+        })
+    });
+}
+
+/// Whether the calling thread is the only one of its process.
+pub fn is_alone() -> bool {
+    current().process().with_threads(|threads| threads.len()) == 1
 }
 
 /// How many processes exist, zombies included.
@@ -692,15 +712,22 @@ struct Resources {
     fs: Option<Arc<FsContext>>,
     /// The semaphore operations to take back, once there may be some.
     undo: Option<Arc<Undo>>,
+    namespaces: Option<Arc<Namespaces>>,
 }
 
 impl Resources {
-    fn new(mm: Option<Arc<Mm>>, files: Arc<FdTable>, fs: Arc<FsContext>) -> Resources {
+    fn new(
+        mm: Option<Arc<Mm>>,
+        files: Arc<FdTable>,
+        fs: Arc<FsContext>,
+        namespaces: Arc<Namespaces>,
+    ) -> Resources {
         Resources {
             mm,
             files: Some(files),
             fs: Some(fs),
             undo: None,
+            namespaces: Some(namespaces),
         }
     }
 }
@@ -928,6 +955,26 @@ impl Thread {
 
     pub fn live_fs(&self) -> Option<Arc<FsContext>> {
         self.resources.lock().fs.clone()
+    }
+
+    pub fn live_namespaces(&self) -> Option<Arc<Namespaces>> {
+        self.resources.lock().namespaces.clone()
+    }
+
+    pub fn namespaces(&self) -> Arc<Namespaces> {
+        self.live_namespaces().expect("thread has exited")
+    }
+
+    /// Gives the thread another filesystem context and other namespaces, or
+    /// those it has.
+    pub fn set_places(&self, fs: Arc<FsContext>, namespaces: Arc<Namespaces>) {
+        let old = {
+            let mut resources = self.resources.lock();
+            let fs = resources.fs.replace(fs);
+            (fs, resources.namespaces.replace(namespaces))
+        };
+        // The last of a mount namespace may write to a disk.
+        drop(old);
     }
 
     /// Gives the thread a descriptor table of its own, a copy of the one it

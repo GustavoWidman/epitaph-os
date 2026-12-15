@@ -394,6 +394,22 @@ impl OpenFile {
         Ok(Arc::new(OpenFile::open_ops(Some(path), access, ops, flags)))
     }
 
+    /// A description of a file the kernel made itself that reads and writes
+    /// through operations of its own.
+    pub fn of_kernel(path: Path, cred: &Cred, flags: OpenFlags) -> Result<Arc<OpenFile>> {
+        let ops = path.inode().open(cred).ok_or(Errno::EINVAL)?;
+        let access = AccessMode::from_flags(flags)?;
+        Ok(Arc::new(OpenFile::open_ops(Some(path), access, ops, flags)))
+    }
+
+    /// A description of `path` that only names it, and that keeps `with`
+    /// for as long as it is there.
+    pub fn naming(path: Path, with: Arc<dyn Any + Send + Sync>) -> Arc<OpenFile> {
+        let file = OpenFile::open_path(path, OpenFlags::O_PATH);
+        *file.attachment.lock() = Some(with);
+        Arc::new(file)
+    }
+
     /// A description with no name, such as either end of a `pipe`.
     pub fn anonymous(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         let access = AccessMode::from_flags(flags)?;

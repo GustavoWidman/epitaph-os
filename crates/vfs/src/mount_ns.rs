@@ -1,0 +1,772 @@
+//! Mount namespaces, each with a tree of mounts of its own, and what
+//! changes the trees.
+
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use cred::{NsCount, UserNs};
+use spin::{Mutex, Once};
+
+use crate::dentry::Dentry;
+use crate::mount::{cover, Mount, MountFlags, Mounted, TREE};
+use crate::propagation::{self, Copied, Echo, Propagation, Tree, Unbindable};
+use crate::{
+    Dev, DirEntry, Errno, FileSystem, FileType, FsContext, Inode, Metadata, Path, Result, SetAttr,
+};
+
+/// `MNT_NS_INIT_INO`, which names the initial namespace.
+const INITIAL_INODE: u32 = 0xefff_fff8;
+/// `fs.mount-max`, how many mounts a namespace may have.
+const MOUNTS_MAX: usize = 100_000;
+
+/// A tree of mounts, for the processes that see files through it.
+///
+/// Its methods are the calls of a process in the namespace: they fail with
+/// `EINVAL` for a mount of another one.
+pub struct MountNs {
+    serial: u64,
+    /// The number that names it, as its file in `/proc/<pid>/ns` shows.
+    inode: u32,
+    /// Says who may change the tree.
+    owner: UserNs,
+    /// For a tree that only a descriptor holds, such as `open_tree` makes:
+    /// nothing mounted elsewhere shows in it.
+    anonymous: bool,
+    /// The mount that has no other below it, set once.
+    root: Once<Weak<Mount>>,
+    /// Every mount of the tree, in the order they came.
+    mounts: Mutex<Vec<Arc<Mount>>>,
+    /// How often the tree changed.
+    changes: AtomicU64,
+    _counted: Option<NsCount>,
+}
+
+static ALL: Mutex<Vec<Weak<MountNs>>> = Mutex::new(Vec::new());
+
+/// The filesystem of every mount of every namespace, as a root of it.
+pub(crate) fn every_mount() -> Vec<Path> {
+    let all: Vec<_> = ALL.lock().iter().filter_map(Weak::upgrade).collect();
+    all.iter().flat_map(|ns| ns.mount_roots()).collect()
+}
+
+/// Takes what is mounted on the file at `path`, whose name is gone, out of
+/// every tree. Only other namespaces than the caller's have any there.
+pub(crate) fn unmount_from(path: &Path) {
+    if !path.dentry.may_be_mountpoint() {
+        return;
+    }
+    let all: Vec<_> = ALL.lock().iter().filter_map(Weak::upgrade).collect();
+    let mut gone = Gone::default();
+    let tree = TREE.lock();
+    for ns in &all {
+        let on = |mount: &&Arc<Mount>| mount.sits_on(&path.dentry);
+        let found: Vec<_> = ns.mounts.lock().iter().filter(on).cloned().collect();
+        for mount in found {
+            gone.take_out(mount.tree());
+        }
+    }
+    drop(tree);
+}
+
+/// The filesystem at the bottom of every tree, which is one directory.
+struct Nothing;
+
+impl FileSystem for Nothing {
+    fn root(&self) -> Arc<dyn Inode> {
+        Arc::new(Nothing)
+    }
+
+    fn dev(&self) -> Dev {
+        Dev::default()
+    }
+
+    fn name(&self) -> &'static str {
+        "nullfs"
+    }
+}
+
+impl Inode for Nothing {
+    fn metadata(&self) -> Metadata {
+        Metadata::kept_by_kernel(1, FileType::Directory, 0o555)
+    }
+
+    fn setattr(&self, _attr: &SetAttr) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+
+    fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
+        Err(Errno::ENOENT)
+    }
+
+    fn readdir(&self, _cookie: u64, _emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// What a mount is made with.
+#[derive(Clone, Debug, Default)]
+pub struct NewMount {
+    pub flags: MountFlags,
+    /// The user namespace it is mounted from.
+    pub owner: UserNs,
+}
+
+impl From<MountFlags> for NewMount {
+    fn from(flags: MountFlags) -> NewMount {
+        NewMount {
+            flags,
+            owner: UserNs::INITIAL,
+        }
+    }
+}
+
+/// What is out of the trees, for who changed them to drop once it let go of
+/// [`TREE`]: the last of a filesystem may write to a disk.
+#[derive(Default)]
+struct Gone {
+    mounts: Vec<Arc<Mount>>,
+    places: Vec<Path>,
+}
+
+impl MountNs {
+    fn new(inode: u32, owner: UserNs, anonymous: bool, counted: Option<NsCount>) -> Arc<MountNs> {
+        static SERIALS: AtomicU64 = AtomicU64::new(1);
+        let ns = Arc::new(MountNs {
+            serial: SERIALS.fetch_add(1, Ordering::Relaxed),
+            inode,
+            owner,
+            anonymous,
+            root: Once::new(),
+            mounts: Mutex::default(),
+            changes: AtomicU64::new(0),
+            _counted: counted,
+        });
+        let mut all = ALL.lock();
+        all.retain(|one| one.strong_count() != 0);
+        all.push(Arc::downgrade(&ns));
+        ns
+    }
+
+    /// The first namespace, whose tree has `fs` on a directory that stays
+    /// empty, so that `pivot_root` may take it from there.
+    pub(crate) fn initial(fs: Arc<dyn FileSystem>) -> Arc<MountNs> {
+        let ns = MountNs::new(INITIAL_INODE, UserNs::INITIAL, false, None);
+        let bottom = new_mount(Arc::new(Nothing), MountFlags::RDONLY.into());
+        let root = new_mount(fs, MountFlags::default().into());
+        root.put(bottom.root_path());
+        ns.settle(alloc::vec![bottom, root]);
+        ns
+    }
+
+    /// A number that those made later have higher ones than.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    pub fn inode(&self) -> u32 {
+        self.inode
+    }
+
+    /// The user namespace that owns it: a capability over that one is one
+    /// over the tree.
+    pub fn owner(&self) -> &UserNs {
+        &self.owner
+    }
+
+    /// How often the tree changed.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The root of every mount of the tree, in the order they came.
+    pub fn mount_roots(&self) -> Vec<Path> {
+        self.mounts.lock().iter().map(Mount::root_path).collect()
+    }
+
+    /// What `/` is to a process that enters the namespace.
+    pub fn root(&self) -> Path {
+        let root = self.root.get().and_then(Weak::upgrade);
+        cover(root.expect("a namespace in use has its root").root_path())
+    }
+
+    /// Makes `tree` the namespace's.
+    fn settle(self: &Arc<Self>, tree: Tree) {
+        self.root.call_once(|| Arc::downgrade(&tree[0]));
+        self.take_in(tree);
+    }
+
+    /// Takes the mounts of `tree` into the namespace.
+    fn take_in(self: &Arc<Self>, tree: Tree) {
+        for mount in &tree {
+            mount.set_ns(Arc::downgrade(self));
+        }
+        self.mounts.lock().extend(tree);
+        self.changed();
+    }
+
+    /// Whether a mount of the tree sits on `dentry`.
+    pub(crate) fn mounts_on(&self, dentry: &Arc<Dentry>) -> bool {
+        let mounts = self.mounts.lock();
+        mounts.iter().any(|mount| mount.sits_on(dentry))
+    }
+
+    /// `EINVAL` unless `path` is in the namespace's tree.
+    fn check(&self, path: &Path) -> Result<()> {
+        if path.mount.is_in(self) {
+            Ok(())
+        } else {
+            Err(Errno::EINVAL)
+        }
+    }
+
+    /// Attaches `fs` on `at`, over whatever is mounted there. Fails with
+    /// `ENOTDIR` if `at` is no directory.
+    pub fn mount(
+        &self,
+        at: &Path,
+        fs: Arc<dyn FileSystem>,
+        with: impl Into<NewMount>,
+    ) -> Result<()> {
+        let mount = new_mount(fs, with.into());
+        self.graft(alloc::vec![mount], at)
+    }
+
+    /// Attaches the new tree `new` at `to`.
+    fn graft(&self, new: Tree, to: &Path) -> Result<()> {
+        let mut gone = Gone::default();
+        let tree = TREE.lock();
+        let grafted = self.graft_locked(&new, to, &mut gone);
+        if grafted.is_err() {
+            gone.dissolve(new);
+        }
+        drop(tree);
+        grafted
+    }
+
+    fn graft_locked(&self, new: &Tree, to: &Path, gone: &mut Gone) -> Result<()> {
+        let to = cover(to.clone());
+        if to.is_unlinked() {
+            return Err(Errno::ENOENT);
+        }
+        self.check(&to)?;
+        if to.is_dir() != (new[0].root.file_type() == crate::FileType::Directory) {
+            return Err(Errno::ENOTDIR);
+        }
+        self.attach(new, to, gone)
+    }
+
+    /// Attaches `tree` at `to`, which nothing covers, and copies
+    /// of it on every mount that hears of it. `ENOSPC` when that is more
+    /// than a namespace may have.
+    fn attach(&self, tree: &Tree, to: Path, gone: &mut Gone) -> Result<()> {
+        let mut echoes = Vec::new();
+        if let Some(group) = propagation::peers(&to.mount) {
+            for mount in tree {
+                propagation::make_shared(mount);
+            }
+            echoes = propagation::echoes(&tree[0], &to.mount, &group, &to.dentry);
+            // One of these could be the namespace's own.
+            if !echoes.is_empty() && tree[0].root.inode().pins_mounts().is_some() {
+                for echo in echoes {
+                    gone.dissolve(echo.tree);
+                }
+                return Err(Errno::EINVAL);
+            }
+        }
+        let room = |at: &Path, more: usize| {
+            let ns = at.mount.ns().ok_or(Errno::EINVAL)?;
+            let has = ns.mounts.lock().len();
+            match has + more * (1 + echoes.len()) > MOUNTS_MAX {
+                true => Err(Errno::ENOSPC),
+                false => Ok(ns),
+            }
+        };
+        let places = core::iter::once(&to).chain(echoes.iter().map(|echo| &echo.at));
+        let spaces: Result<Vec<Arc<MountNs>>> = places.map(|at| room(at, tree.len())).collect();
+        let spaces = match spaces {
+            Ok(spaces) => spaces,
+            Err(err) => {
+                for echo in echoes {
+                    gone.dissolve(echo.tree);
+                }
+                return Err(err);
+            }
+        };
+        let here = Echo {
+            tree: tree.clone(),
+            at: to,
+        };
+        for (Echo { tree, at }, ns) in core::iter::once(here).chain(echoes).zip(spaces) {
+            if ns.owner != self.owner {
+                lock_tree(&tree);
+            }
+            let root = tree[0].clone();
+            // What is there already goes on top of what comes under it.
+            let over = at.mount.on(&at.dentry);
+            if let Some(over) = &over {
+                over.take_off();
+            }
+            root.put(at);
+            ns.take_in(tree);
+            if let Some(over) = over {
+                over.put(cover(root.root_path()));
+            }
+        }
+        Ok(())
+    }
+
+    /// `MS_BIND`: shows the file or directory `from` at `to` as well, over
+    /// whatever is mounted there. With `recursive` (`MS_REC`) the mounts
+    /// under `from` show under `to` too. Fails with `ENOTDIR` if one is a
+    /// directory and the other is not, and with `EINVAL` if `from` is on an
+    /// unbindable mount, or showed without the mounts under it would give
+    /// away what they cover.
+    pub fn bind(&self, from: &Path, to: &Path, recursive: bool) -> Result<()> {
+        if from.is_dir() != to.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        if from.is_unlinked() {
+            return Err(Errno::ENOENT);
+        }
+        let copy = {
+            let _tree = TREE.lock();
+            self.copied(from, recursive)?
+        };
+        self.graft(copy, to)
+    }
+
+    /// A tree of its own with a copy of what `from` shows.
+    fn copied(&self, from: &Path, recursive: bool) -> Result<Tree> {
+        if propagation::is_unbindable(&from.mount) {
+            return Err(Errno::EINVAL);
+        }
+        let alone = from.mount.internal && from.dentry.name_alone().is_some();
+        let anonymous = from.mount.ns().is_some_and(|ns| ns.anonymous);
+        if !from.mount.is_in(self) && !alone && !anonymous {
+            return Err(Errno::EINVAL);
+        }
+        // A namespace that kept itself, through others or not, would never
+        // go.
+        let pinned = from.inode().pins_mounts();
+        if pinned.is_some_and(|serial| serial <= self.serial) {
+            return Err(Errno::EINVAL);
+        }
+        let copy = match recursive {
+            true => {
+                let skip = Unbindable::Skip;
+                propagation::copy_tree(&from.mount, &from.dentry, Copied::Alike, skip)
+            }
+            false if has_locked_under(from) => return Err(Errno::EINVAL),
+            false => alloc::vec![from.mount.copy(&from.dentry, Copied::Alike)],
+        };
+        copy[0].lock(false);
+        Ok(copy)
+    }
+
+    /// `MS_MOVE`: attaches the mount whose root is `from` at `to` instead,
+    /// on top of whatever is mounted there. Fails with `EINVAL` if `from`
+    /// is not the root of a mount, or is the root of the tree, or must stay
+    /// where it is, and with `ELOOP` if `to` lies inside the mount it moves.
+    ///
+    /// `from` may also be the root of a tree that only a descriptor holds,
+    /// which is a tree no more then.
+    pub fn move_mount(&self, from: &Path, to: &Path) -> Result<()> {
+        let mut gone = Gone::default();
+        let tree = TREE.lock();
+        let moved = self.move_locked(from, to, &mut gone);
+        drop(tree);
+        moved
+    }
+
+    fn move_locked(&self, from: &Path, to: &Path, gone: &mut Gone) -> Result<()> {
+        let to = cover(to.clone());
+        if to.is_unlinked() {
+            return Err(Errno::ENOENT);
+        }
+        self.check(&to)?;
+        if !from.is_mount_root() || from.is_dir() != to.is_dir() {
+            return Err(Errno::EINVAL);
+        }
+        let mount = &from.mount;
+        let ns = mount.ns().ok_or(Errno::EINVAL)?;
+        let below = mount.mountpoint();
+        let movable = match &below {
+            Some(below) => {
+                mount.is_in(self) && !mount.is_locked() && !propagation::is_shared(&below.mount)
+            }
+            None => ns.anonymous,
+        };
+        let tree = mount.tree();
+        let unbindable = || tree.iter().any(|it| propagation::is_unbindable(it));
+        if !movable || propagation::is_shared(&to.mount) && unbindable() {
+            return Err(Errno::EINVAL);
+        }
+        if to.mount.is_on_top_of(mount) {
+            return Err(Errno::ELOOP);
+        }
+        gone.places.extend(mount.take_off());
+        ns.let_go(&tree);
+        let attached = self.attach(&tree, to, gone);
+        if attached.is_err() {
+            if let Some(below) = below {
+                mount.put(below);
+            }
+            ns.take_in(tree);
+        }
+        attached
+    }
+
+    /// Takes `gone` out of the list of the tree's mounts.
+    fn let_go(&self, gone: &[Arc<Mount>]) {
+        let before = {
+            let mut mounts = self.mounts.lock();
+            let before = mounts.len();
+            mounts.retain(|mount| !gone.iter().any(|one| Arc::ptr_eq(one, mount)));
+            before != mounts.len()
+        };
+        if before {
+            self.changed();
+        }
+    }
+
+    /// `umount2`: takes the mount whose root is `at` out of the tree, and
+    /// what hears of it out of the others. Fails with `EINVAL` if `at` is no
+    /// mount's root, is the root of the tree or must stay, and with `EBUSY`
+    /// while something else is mounted inside it or anything but `at` holds
+    /// a place in it, such as an open file or a working directory. With
+    /// `detach` (`MNT_DETACH`) it goes out of the tree at once, with the
+    /// mounts inside it, and the filesystem learns it is unmounted once the
+    /// last place in it goes.
+    pub fn unmount(&self, at: Path, detach: bool) -> Result<()> {
+        if !at.is_mount_root() {
+            return Err(Errno::EINVAL);
+        }
+        let at = cover(at);
+        self.check(&at)?;
+        let mut gone = Gone::default();
+        {
+            let _tree = TREE.lock();
+            let mount = &at.mount;
+            if mount.mountpoint().is_none() || mount.is_locked() {
+                return Err(Errno::EINVAL);
+            }
+            // The namespace and `at` hold the mount; anything more is a user.
+            let used =
+                |mount: &Arc<Mount>| !mount.children().is_empty() || Arc::strong_count(mount) > 2;
+            let covered = |mount: &Arc<Mount>| mount.on(&mount.root).is_some();
+            if !detach
+                && (used(mount)
+                    || propagation::echoes_at(mount)
+                        .iter()
+                        .any(|echo| !covered(echo) && echo.children().is_empty() && used(echo)))
+            {
+                return Err(Errno::EBUSY);
+            }
+            let mut doomed = mount.tree();
+            doomed.extend(propagation::echoes_of_unmount(&doomed));
+            gone.take_out(doomed);
+        }
+        drop(gone);
+        drop(at);
+        // Kept dentries would hold the filesystem's inodes on.
+        crate::dentry::forget_kept();
+        Ok(())
+    }
+
+    /// `mount` with `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE` or
+    /// `MS_UNBINDABLE`: how the mount whose root is `at`, and with
+    /// `recursive` those on it, take part in each other's changes.
+    pub fn set_propagation(&self, at: &Path, to: Propagation, recursive: bool) -> Result<()> {
+        if !at.is_mount_root() {
+            return Err(Errno::EINVAL);
+        }
+        let _tree = TREE.lock();
+        self.check(at)?;
+        for mount in part(&at.mount, recursive) {
+            propagation::change(&mount, to);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Changes what the mount whose root is `at`, and with `recursive` those
+    /// on it, do not let their files do: `change` gives the flags for those
+    /// there are. Changes none if one may not have what it would get, which
+    /// is `EPERM`.
+    pub fn set_flags(
+        &self,
+        at: &Path,
+        recursive: bool,
+        change: impl Fn(MountFlags) -> MountFlags,
+    ) -> Result<()> {
+        if !at.is_mount_root() {
+            return Err(Errno::EINVAL);
+        }
+        let _tree = TREE.lock();
+        let anonymous = at.mount.ns().is_some_and(|ns| ns.anonymous);
+        if !anonymous {
+            self.check(at)?;
+        }
+        let mounts = part(&at.mount, recursive);
+        if !mounts.iter().all(|it| it.may_set_flags(change(it.flags()))) {
+            return Err(Errno::EPERM);
+        }
+        for mount in mounts {
+            mount.set_flags(change(mount.flags()));
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// `CLONE_NEWNS`: a namespace with a copy of this one's tree, owned by
+    /// `owner`, for the process whose root and working directory `fs` has,
+    /// which go over to the copies of the mounts they are on. If `owner` is
+    /// another user namespace the copies only hear of changes, and keep
+    /// what they cover and forbid.
+    pub fn copy(
+        &self,
+        owner: UserNs,
+        inode: u32,
+        counted: NsCount,
+        fs: &FsContext,
+    ) -> Arc<MountNs> {
+        let ns = MountNs::new(inode, owner, false, Some(counted));
+        let _tree = TREE.lock();
+        let old = self.root.get().and_then(Weak::upgrade);
+        let old = old.expect("a namespace in use has its root");
+        let privileged = ns.owner == self.owner;
+        let how = if privileged {
+            Copied::Alike
+        } else {
+            Copied::Slave
+        };
+        let new = propagation::copy_tree(&old, &old.root, how, Unbindable::Copy);
+        // The copies of the mounts `fs` is on, which are where those are.
+        for (from, to) in pairs(&old, &new[0]) {
+            fs.carry_over(&from, &to);
+        }
+        if !privileged {
+            lock_tree(&new);
+        }
+        ns.settle(new);
+        drop(_tree);
+        ns
+    }
+
+    /// `open_tree` with `OPEN_TREE_CLONE`: a copy of what `from` shows, as a
+    /// tree that only the namespace returned holds.
+    pub fn copy_apart(&self, from: &Path, recursive: bool) -> Result<(Path, Arc<MountNs>)> {
+        let ns = MountNs::new(0, self.owner.clone(), true, None);
+        let _tree = TREE.lock();
+        let copy = self.copied(from, recursive)?;
+        let root = copy[0].root_path();
+        ns.settle(copy);
+        Ok((root, ns))
+    }
+
+    /// `fsmount`: `fs` mounted in a tree that only the namespace returned
+    /// holds.
+    pub fn mount_apart(
+        &self,
+        fs: Arc<dyn FileSystem>,
+        with: impl Into<NewMount>,
+    ) -> (Path, Arc<MountNs>) {
+        let ns = MountNs::new(0, self.owner.clone(), true, None);
+        let mount = new_mount(fs, with.into());
+        let root = mount.root_path();
+        ns.settle(alloc::vec![mount]);
+        (root, ns)
+    }
+
+    /// `pivot_root`: the mount whose root is `new` takes the place of the
+    /// one whose root is `root`, the caller's, which goes to `old` under
+    /// `new`. The processes at `root` are for the caller to move. Fails
+    /// with `EINVAL` for anything but a mount on another that is below the
+    /// root, with `old` below it, and for shared ones, and with `EBUSY` if
+    /// `new` or `old` is on the root's mount.
+    pub fn pivot_root(&self, root: &Path, new: &Path, old: &Path) -> Result<()> {
+        if !new.is_dir() || !old.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        let mut gone = Gone::default();
+        let tree = TREE.lock();
+        let pivoted = self.pivot_locked(root, new, old, &mut gone);
+        drop(tree);
+        pivoted
+    }
+
+    fn pivot_locked(&self, root: &Path, new: &Path, old: &Path, gone: &mut Gone) -> Result<()> {
+        let old = cover(old.clone());
+        if old.is_unlinked() {
+            return Err(Errno::ENOENT);
+        }
+        let below = |mount: &Arc<Mount>| mount.mountpoint().map(|at| at.mount);
+        let shared =
+            |mount: Option<Arc<Mount>>| mount.is_some_and(|it| propagation::is_shared(&it));
+        if propagation::is_shared(&old.mount)
+            || shared(below(&new.mount))
+            || shared(below(&root.mount))
+            || !root.mount.is_in(self)
+            || !new.mount.is_in(self)
+            || !old.mount.is_in(self)
+            || new.mount.is_locked()
+        {
+            return Err(Errno::EINVAL);
+        }
+        if new.is_unlinked() {
+            return Err(Errno::ENOENT);
+        }
+        if Arc::ptr_eq(&new.mount, &root.mount) || Arc::ptr_eq(&old.mount, &root.mount) {
+            return Err(Errno::EBUSY);
+        }
+        if !root.is_mount_root()
+            || !new.is_mount_root()
+            || below(&root.mount).is_none()
+            || below(&new.mount).is_none()
+            || !old.is_under(new)
+            || !new.is_under(root)
+        {
+            return Err(Errno::EINVAL);
+        }
+        gone.places.extend(new.mount.take_off());
+        new.mount.lock(root.mount.is_locked());
+        root.mount.lock(false);
+        let place = root.mount.take_off().expect("the root is on a mount");
+        root.mount.put(old);
+        new.mount.put(place);
+        self.changed();
+        Ok(())
+    }
+
+    /// Whether the tree shows a whole filesystem of the type `name`, with no
+    /// more than `flags` takes from it and nothing of it covered by a mount
+    /// that must stay, but for empty directories. Who may not mount
+    /// anything may mount one of those, which shows nothing new.
+    pub fn shows_all_of(&self, name: &str, flags: MountFlags) -> bool {
+        let _tree = TREE.lock();
+        let mounts = self.mounts.lock();
+        mounts.iter().any(|mount| {
+            mount.fs.name() == name
+                && mount.root.parent().is_none()
+                && mount.may_set_flags(flags | !(MountFlags::RDONLY | MountFlags::ATIME))
+                && mount.children().iter().all(|child| {
+                    let at = child.mountpoint().expect("a child has a place");
+                    !child.is_locked() || is_empty(&at.dentry)
+                })
+        })
+    }
+}
+
+impl Drop for MountNs {
+    fn drop(&mut self) {
+        let mounts = core::mem::take(self.mounts.get_mut());
+        let mut gone = Gone::default();
+        let tree = TREE.lock();
+        gone.dissolve(mounts);
+        drop(tree);
+    }
+}
+
+fn new_mount(fs: Arc<dyn FileSystem>, with: NewMount) -> Arc<Mount> {
+    let root = Dentry::root(fs.root());
+    Mount::new(Mounted::new(fs, with.owner), root, with.flags, false)
+}
+
+/// `mount` alone, or with all that sit on it.
+fn part(mount: &Arc<Mount>, recursive: bool) -> Vec<Arc<Mount>> {
+    match recursive {
+        true => mount.tree(),
+        false => alloc::vec![mount.clone()],
+    }
+}
+
+/// Each mount of the tree on `old` with the one at the same place in its
+/// copy `new`.
+fn pairs(old: &Arc<Mount>, new: &Arc<Mount>) -> Vec<(Arc<Mount>, Arc<Mount>)> {
+    let mut all = alloc::vec![(old.clone(), new.clone())];
+    let mut next = 0;
+    while let Some((old, new)) = all.get(next).cloned() {
+        for child in old.children() {
+            let at = child.mountpoint().expect("a child has a place");
+            all.extend(new.on(&at.dentry).map(|copy| (child, copy)));
+        }
+        next += 1;
+    }
+    all
+}
+
+/// Makes `tree` one that came from a more privileged namespace: its mounts
+/// keep what they forbid, and all but the first stay where they cover
+/// something.
+fn lock_tree(tree: &Tree) {
+    for (index, mount) in tree.iter().enumerate() {
+        mount.keep_flags();
+        mount.lock(index != 0);
+    }
+}
+
+fn has_locked_under(path: &Path) -> bool {
+    path.mount.children().iter().any(|child| {
+        let at = child.mountpoint().expect("a child has a place");
+        child.is_locked() && at.dentry.is_within(&path.dentry)
+    })
+}
+
+fn is_empty(directory: &Dentry) -> bool {
+    let mut empty = true;
+    let _ = directory.inode().readdir(0, &mut |entry| {
+        empty = matches!(entry.name, b"." | b"..");
+        empty
+    });
+    empty
+}
+
+impl Gone {
+    /// Takes `doomed` out of their trees. What covers one whole and stays
+    /// moves down to its place.
+    fn take_out(&mut self, doomed: Vec<Arc<Mount>>) {
+        let goes = |mount: &Arc<Mount>| doomed.iter().any(|one| Arc::ptr_eq(one, mount));
+        let mut spaces: Vec<Arc<MountNs>> = Vec::new();
+        for mount in &doomed {
+            if let Some(ns) = mount.ns() {
+                if !spaces.iter().any(|known| Arc::ptr_eq(known, &ns)) {
+                    spaces.push(ns);
+                }
+            }
+            let Some(at) = mount.mountpoint().filter(|at| !goes(&at.mount)) else {
+                continue;
+            };
+            let left = propagation::cover_left(mount, &goes);
+            mount.take_off();
+            if let Some(left) = left {
+                left.take_off();
+                left.put(at.clone());
+            }
+            self.places.push(at);
+        }
+        for ns in &spaces {
+            ns.let_go(&doomed);
+        }
+        self.dissolve(doomed);
+    }
+
+    /// Ends what the mounts of a tree are to each other and to those that
+    /// hear of them. A locked mount goes on covering what it covers, for who
+    /// still holds a place in the mount below.
+    fn dissolve(&mut self, mounts: Vec<Arc<Mount>>) {
+        for mount in &mounts {
+            propagation::change(mount, Propagation::Private);
+            mount.set_ns(Weak::new());
+            self.places.extend(match mount.is_locked() {
+                true => mount.leave_on(),
+                false => mount.take_off(),
+            });
+        }
+        self.mounts.extend(mounts);
+    }
+}
