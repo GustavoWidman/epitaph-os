@@ -172,6 +172,7 @@ impl Tally {
         for (name, pages) in [
             ("anon", self.private),
             ("file", cache),
+            ("kernel", self.kernel),
             ("shmem", self.shared),
             ("inactive_anon", 0),
             ("active_anon", self.private + self.shared),

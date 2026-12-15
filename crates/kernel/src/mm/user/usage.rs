@@ -36,7 +36,7 @@ impl Resident {
             *match memory::kind_of(frame) {
                 Some(Kind::Private) => &mut self.anonymous,
                 Some(Kind::Shared) => &mut self.shared,
-                Some(Kind::File) | None => &mut self.file,
+                Some(Kind::File | Kind::Kernel) | None => &mut self.file,
             } += 1;
         }
     }
@@ -228,7 +228,7 @@ impl AddressSpace {
             match kind {
                 Some(Kind::Private) => usage.anonymous.add(mappings),
                 Some(Kind::Shared) => usage.shared.add(mappings),
-                Some(Kind::File) | None => usage.file.add(mappings),
+                Some(Kind::File | Kind::Kernel) | None => usage.file.add(mappings),
             }
             if dirty {
                 usage.dirty.add(mappings);

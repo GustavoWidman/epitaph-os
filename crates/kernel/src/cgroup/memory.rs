@@ -12,8 +12,10 @@
 //! user mode. The group gives back what it has cached of files, and when
 //! that is not enough, a process of it ends.
 //!
-//! The kernel's own memory, such as page tables and what a disk filesystem
-//! keeps besides the contents of files, is charged to nobody.
+//! Of the kernel's own memory, the rules of Landlock are charged like that, as
+//! a program may have any number of them. The rest, such as page tables and
+//! what a disk filesystem keeps besides the contents of files, is charged to
+//! nobody.
 //!
 //! A machine that runs short of memory is settled the same way, by whoever
 //! took some of the last pages, over all that there is.
@@ -299,30 +301,37 @@ fn with_paying<R>(f: impl FnOnce(&Thread) -> R) -> Option<R> {
 /// What the kernel notes of a page: its kind plus one, and above that the
 /// number of the account it is charged to, or 0.
 const fn note(number: u32, kind: Kind) -> u32 {
-    number << 2 | (kind as u32 + 1)
+    number << 3 | (kind as u32 + 1)
 }
 
-/// What the page at `frame` holds; `None` for memory of the kernel's own.
+/// The number of the account in a [`note`].
+const fn number_in(note: u32) -> u32 {
+    note >> 3
+}
+
+/// What the page at `frame` holds; `None` for memory of the kernel's own
+/// that nobody pays for.
 pub fn kind_of(frame: PhysAddr) -> Option<Kind> {
     kind_in(frame::page_info(frame).note())
 }
 
 const fn kind_in(note: u32) -> Option<Kind> {
-    match note & 3 {
+    match note & 7 {
         0 => None,
         1 => Some(Kind::Private),
         2 => Some(Kind::File),
-        _ => Some(Kind::Shared),
+        3 => Some(Kind::Shared),
+        _ => Some(Kind::Kernel),
     }
 }
 
 /// The pages in use of each [`Kind`], whoever they are charged to, as one
 /// CPU counts them.
-pub(crate) struct Pages([AtomicI64; 3]);
+pub(crate) struct Pages([AtomicI64; 4]);
 
 impl Pages {
     pub(crate) const fn new() -> Pages {
-        Pages([const { AtomicI64::new(0) }; 3])
+        Pages([const { AtomicI64::new(0) }; 4])
     }
 
     #[inline]
@@ -414,7 +423,7 @@ pub fn charge_row(first: PhysAddr, pages: u32, kind: Kind) -> bool {
 
 /// Takes back what [`charge`] noted of a page, which is free.
 pub fn uncharge(note: u32) {
-    let number = note >> 2;
+    let number = number_in(note);
     let kind = kind_in(note).expect("a noted page is of some kind");
     let cpu = percpu::this();
     cpu.pages.add(kind, -1);
@@ -437,7 +446,7 @@ impl Payers {
     /// Charges the new page at `frame` as one of the file.
     pub fn charge(&self, frame: PhysAddr) {
         charge(frame, Kind::File);
-        let number = frame::page_info(frame).note() >> 2;
+        let number = number_in(frame::page_info(frame).note());
         let known = self.0.load(Ordering::Relaxed);
         if number == 0 || known == number || known == MANY {
             return;
@@ -471,7 +480,7 @@ fn give_back(spilled: Option<(u32, u32)>) {
 /// Whether the page at `frame` is charged to `account` or below it. The
 /// caller keeps the page from becoming free.
 pub fn is_charged_to(frame: PhysAddr, account: &Account) -> bool {
-    match frame::page_info(frame).note() >> 2 {
+    match number_in(frame::page_info(frame).note()) {
         0 => false,
         number => held(number).is_within(account),
     }
