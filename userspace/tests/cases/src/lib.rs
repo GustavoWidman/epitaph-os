@@ -20,6 +20,7 @@ pub mod sched;
 pub mod signals;
 pub mod supervise;
 pub mod ucred;
+pub mod uring;
 pub mod vgetrandom;
 pub mod watch_table;
 pub mod watches;
