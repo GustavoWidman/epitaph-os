@@ -81,6 +81,9 @@ numbers! {
     ppoll 271 73
     prctl 157 167
     prlimit64 302 261
+    process_madvise 440 440
+    process_vm_readv 310 270
+    process_vm_writev 311 271
     read 0 63
     readahead 187 213
     reboot 169 142
