@@ -1,0 +1,592 @@
+//! What the layers hold: how what is in them shows, and what changes leave
+//! in the upper one.
+
+mod common;
+
+use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
+use common::{at, getxattr, mkdirs, mount, setxattr, unmount, write_at, World};
+use cred::Cred;
+use vfs::{Dev, FileSystem, SetAttr, WHITEOUT_DEV};
+
+const LAYERS: &str = "lowerdir=/a:/b,upperdir=/u,workdir=/w";
+const OPAQUE: &str = "trusted.overlay.opaque";
+const REDIRECT: &str = "trusted.overlay.redirect";
+const ORIGIN: &str = "trusted.overlay.origin";
+const METACOPY: &str = "trusted.overlay.metacopy";
+
+fn world() -> World {
+    let world = World::new();
+    mkdirs(&world, &["/a", "/b", "/u", "/w", "/m"]);
+    world
+}
+
+fn whiteout(world: &World, path: &str) {
+    let made = world.vfs.mknodat(
+        &world.caller(),
+        AT_FDCWD,
+        path.as_bytes(),
+        0o020000,
+        WHITEOUT_DEV,
+    );
+    made.unwrap();
+}
+
+fn is_whiteout(world: &World, path: &str) -> bool {
+    let stat = world.lstat(path).unwrap();
+    stat.mode & 0o170000 == 0o020000 && stat.rdev == 0
+}
+
+fn names(world: &World, path: &str) -> Vec<String> {
+    let mut names = world.list(path);
+    names.retain(|name| name != "." && name != "..");
+    names.sort();
+    names
+}
+
+#[test]
+fn layers_show_as_one_directory() {
+    let world = world();
+    mkdirs(&world, &["/a/d", "/b/d", "/u/d", "/b/o", "/a/o", "/b/gone"]);
+    world.write_file("/a/d/both", b"a");
+    world.write_file("/b/d/both", b"b");
+    world.write_file("/b/d/low", b"b");
+    world.write_file("/u/d/up", b"u");
+    world.write_file("/b/o/hidden", b"b");
+    setxattr(&world, "/a/o", OPAQUE, b"y").unwrap();
+    whiteout(&world, "/a/gone");
+    whiteout(&world, "/u/d/low");
+    mount(&world, "/m", LAYERS).unwrap();
+    assert_eq!(names(&world, "/m"), ["d", "o"]);
+    assert_eq!(names(&world, "/m/d"), ["both", "up"]);
+    assert_eq!(world.read_file("/m/d/both").unwrap(), b"a");
+    assert_eq!(world.stat("/m/d/low").err(), Some(Errno::ENOENT));
+    assert_eq!(names(&world, "/m/o"), [""; 0]);
+    assert_eq!(world.stat("/m/o/hidden").err(), Some(Errno::ENOENT));
+    assert_eq!(world.stat("/m/gone").err(), Some(Errno::ENOENT));
+    // A merged directory does not count those in it.
+    assert_eq!(world.stat("/m/d").unwrap().nlink, 1);
+}
+
+#[test]
+fn whiteouts_may_be_files_with_an_attribute() {
+    let world = world();
+    mkdirs(&world, &["/a/d", "/b/d"]);
+    for name in ["gone", "empty", "full"] {
+        world.write_file(&format!("/b/d/{name}"), b"below");
+        world.write_file(&format!("/a/d/{name}"), b"");
+    }
+    setxattr(&world, "/a/d", OPAQUE, b"x").unwrap();
+    setxattr(&world, "/a/d/gone", "trusted.overlay.whiteout", b"y").unwrap();
+    world.write_file("/a/d/full", b"above");
+    setxattr(&world, "/a/d/full", "trusted.overlay.whiteout", b"y").unwrap();
+    mount(&world, "/m", LAYERS).unwrap();
+    assert_eq!(names(&world, "/m/d"), ["empty", "full"]);
+    assert_eq!(world.stat("/m/d/gone").err(), Some(Errno::ENOENT));
+    assert_eq!(world.read_file("/m/d/empty").unwrap(), b"");
+    assert_eq!(world.read_file("/m/d/full").unwrap(), b"above");
+}
+
+#[test]
+fn a_change_copies_the_file_with_all_it_has() {
+    let world = world();
+    mkdirs(&world, &["/b/d", "/b/d/e"]);
+    world.write_file("/b/d/e/f", b"0123456789");
+    let file = at(&world, "/b/d/e/f");
+    file.chown(&world.cred, Some(7), Some(8)).unwrap();
+    file.chmod(&world.cred, 0o4750).unwrap();
+    setxattr(&world, "/b/d/e/f", "user.note", b"kept").unwrap();
+    setxattr(&world, "/b/d/e/f", "system.posix_acl_access", b"list").unwrap();
+    setxattr(&world, "/b/d/e", "system.posix_acl_default", b"list").unwrap();
+    world.clock.advance(100);
+    mount(&world, "/m", LAYERS).unwrap();
+    let (dir, before) = (world.stat("/m/d").unwrap(), world.stat("/m/d/e/f").unwrap());
+    world.clock.advance(100);
+    at(&world, "/m/d/e/f").chmod(&world.cred, 0o640).unwrap();
+    let after = world.stat("/m/d/e/f").unwrap();
+    assert_eq!((after.mode, after.uid, after.gid), (0o100640, 7, 8));
+    assert_eq!((after.ino, after.dev), (before.ino, before.dev));
+    assert_eq!(after.mtime, before.mtime);
+    assert_eq!(world.stat("/m/d").unwrap().ino, dir.ino);
+    assert_eq!(world.stat("/m/d").unwrap().mtime, dir.mtime);
+    assert_eq!(world.read_file("/u/d/e/f").unwrap(), b"0123456789");
+    assert_eq!(getxattr(&world, "/u/d/e/f", "user.note").unwrap(), b"kept");
+    for (path, list) in [("f", "access"), ("", "default")] {
+        let name = format!("system.posix_acl_{list}");
+        assert_eq!(
+            getxattr(&world, &format!("/u/d/e/{path}"), &name).unwrap(),
+            b"list"
+        );
+    }
+    // The layer below is what it was.
+    assert_eq!(world.stat("/b/d/e/f").unwrap().mode, 0o104750);
+    assert_eq!(
+        getxattr(&world, "/u/d", "trusted.overlay.impure").unwrap(),
+        b"y"
+    );
+    assert!(getxattr(&world, "/u/d/e/f", ORIGIN).is_ok());
+    assert_eq!(getxattr(&world, "/m/d/e/f", ORIGIN), Err(Errno::ENODATA));
+    assert_eq!(
+        at(&world, "/m/d/e/f").inode().listxattr().unwrap().len(),
+        34
+    );
+    assert_eq!(names(&world, "/w/work"), [""; 0]);
+}
+
+#[test]
+fn a_copy_has_the_holes_of_the_file() {
+    let world = world();
+    world.write_file("/b/f", b"start");
+    write_at(&world, "/b/f", b"end", 9 << 20).unwrap();
+    let size = world.stat("/b/f").unwrap().size + 5000;
+    at(&world, "/b/f").truncate(&world.cred, size).unwrap();
+    mount(&world, "/m", LAYERS).unwrap();
+    write_at(&world, "/m/f", b"S", 0).unwrap();
+    let (low, up) = (world.stat("/b/f").unwrap(), world.stat("/u/f").unwrap());
+    assert_eq!((up.size, up.blocks), (low.size, low.blocks));
+    let data = world.read_file("/m/f").unwrap();
+    assert_eq!(
+        (&data[..5], &data[9 << 20..][..4]),
+        (&b"Start"[..], &b"end\0"[..])
+    );
+}
+
+#[test]
+fn a_file_is_one_file_before_and_after_it_is_copied() {
+    let world = world();
+    world.write_file("/b/f", b"old");
+    mount(&world, "/m", LAYERS).unwrap();
+    let before = world.open("/m/f", OpenFlags::O_RDONLY, 0).unwrap();
+    let mapped = world.file(before).holder().unwrap();
+    write_at(&world, "/m/f", b"new", 0).unwrap();
+    let read = |fd: i32| {
+        let mut data = [0; 3];
+        world.file(fd).pread(&mut data, 0).unwrap();
+        data
+    };
+    assert_eq!(&read(before), b"new");
+    // But what was mapped stays the file it was.
+    let mut data = [0; 3];
+    mapped.read_at(0, &mut data).unwrap();
+    assert_eq!(&data, b"old");
+    let path = world.file(before).path().cloned().unwrap();
+    assert!(path.same(&at(&world, "/m/f")));
+}
+
+#[test]
+fn an_open_file_outlives_its_name() {
+    let world = world();
+    world.write_file("/b/f", b"old");
+    mount(&world, "/m", LAYERS).unwrap();
+    let fd = world.open("/m/f", OpenFlags::O_RDONLY, 0).unwrap();
+    world.unlink("/m/f").unwrap();
+    assert!(is_whiteout(&world, "/u/f"));
+    let path = world.file(fd).path().cloned().unwrap();
+    path.chmod(&world.cred, 0o600).unwrap();
+    assert_eq!(path.metadata().perm, 0o600);
+    assert_eq!(names(&world, "/m"), [""; 0]);
+    assert!(is_whiteout(&world, "/u/f"));
+    world.write_file("/m/f", b"another");
+    let mut data = [0; 3];
+    world.file(fd).pread(&mut data, 0).unwrap();
+    assert_eq!(&data, b"old");
+}
+
+#[test]
+fn what_is_made_where_something_was_hides_it() {
+    let world = world();
+    mkdirs(&world, &["/b/d"]);
+    world.write_file("/b/d/f", b"old");
+    mount(&world, "/m", LAYERS).unwrap();
+    assert_eq!(world.rmdir("/m/d").err(), Some(Errno::ENOTEMPTY));
+    world.unlink("/m/d/f").unwrap();
+    assert!(is_whiteout(&world, "/u/d/f"));
+    world.rmdir("/m/d").unwrap();
+    assert!(is_whiteout(&world, "/u/d"));
+    world.mkdir("/m/d").unwrap();
+    assert_eq!(getxattr(&world, "/u/d", OPAQUE).unwrap(), b"y");
+    assert_eq!(names(&world, "/m/d"), [""; 0]);
+    world.rmdir("/m/d").unwrap();
+    world.write_file("/m/d", b"a file");
+    assert_eq!(world.read_file("/m/d").unwrap(), b"a file");
+    assert_eq!(names(&world, "/w/work"), [""; 0]);
+}
+
+#[test]
+fn a_directory_with_nothing_but_whiteouts_is_empty() {
+    let world = world();
+    mkdirs(&world, &["/b/d", "/b/e", "/b/top"]);
+    world.write_file("/b/d/f", b"old");
+    world.write_file("/b/e/f", b"old");
+    mount(&world, "/m", LAYERS).unwrap();
+    for dir in ["d", "e"] {
+        world.unlink(&format!("/m/{dir}/f")).unwrap();
+        assert_eq!(names(&world, &format!("/u/{dir}")), ["f"]);
+    }
+    mkdirs(&world, &["/m/new", "/m/other"]);
+    world.write_file("/m/new/g", b"new");
+    world.rename("/m/new", "/m/d", 0).unwrap();
+    assert_eq!(names(&world, "/m/d"), ["g"]);
+    assert_eq!(world.stat("/m/new").err(), Some(Errno::ENOENT));
+    world.rename("/m/e", "/m/other/e", 0).unwrap_err();
+    world.rmdir("/m/e").unwrap();
+    assert!(is_whiteout(&world, "/u/e"));
+    // A whiteout stays where the moved directory covered something.
+    world.rename("/m/d", "/m/e", 0).unwrap();
+    assert!(is_whiteout(&world, "/u/d"));
+    assert_eq!(names(&world, "/m"), ["e", "other", "top"]);
+    assert_eq!(names(&world, "/w/work"), [""; 0]);
+}
+
+#[test]
+fn a_directory_moves_only_if_it_may_say_where_it_was() {
+    let world = world();
+    mkdirs(&world, &["/b/d", "/b/d/in", "/b/to"]);
+    world.write_file("/b/d/in/f", b"deep");
+    mount(&world, "/m", LAYERS).unwrap();
+    assert_eq!(world.rename("/m/d", "/m/e", 0), Err(Errno::EXDEV));
+    world.mkdir("/m/own").unwrap();
+    world.rename("/m/own", "/m/to/own", 0).unwrap();
+    unmount(&world, "/m");
+    mount(&world, "/m", &format!("{LAYERS},redirect_dir=on")).unwrap();
+    world.rename("/m/d", "/m/e", 0).unwrap();
+    assert_eq!(getxattr(&world, "/u/e", REDIRECT).unwrap(), b"d");
+    world.rename("/m/e/in", "/m/to/out", 0).unwrap();
+    assert_eq!(getxattr(&world, "/u/to/out", REDIRECT).unwrap(), b"/d/in");
+    assert_eq!(world.read_file("/m/to/out/f").unwrap(), b"deep");
+    unmount(&world, "/m");
+    // A mount that only follows them reads what another wrote.
+    mount(&world, "/m", LAYERS).unwrap();
+    assert_eq!(world.read_file("/m/to/out/f").unwrap(), b"deep");
+    assert_eq!(names(&world, "/m/e"), [""; 0]);
+    unmount(&world, "/m");
+    mount(&world, "/m", &format!("{LAYERS},redirect_dir=nofollow")).unwrap();
+    assert_eq!(world.stat("/m/to/out").err(), Some(Errno::EPERM));
+}
+
+#[test]
+fn a_redirect_leads_nowhere_but_down() {
+    let world = world();
+    mkdirs(&world, &["/secret", "/u/d", "/u/e", "/u/f"]);
+    for (dir, redirect) in [("d", &b"../secret"[..]), ("e", b"/../secret"), ("f", b"")] {
+        setxattr(&world, &format!("/u/{dir}"), REDIRECT, redirect).unwrap();
+    }
+    mount(&world, "/m", LAYERS).unwrap();
+    assert_eq!(world.stat("/m/d").err(), Some(Errno::EINVAL));
+    assert_eq!(world.stat("/m/e").err(), Some(Errno::EACCES));
+    assert_eq!(world.stat("/m/f").err(), Some(Errno::EINVAL));
+}
+
+#[test]
+fn a_file_may_be_copied_without_its_data() {
+    let world = world();
+    world.write_file("/b/f", b"data");
+    let layers = format!("{LAYERS},metacopy=on");
+    mount(&world, "/m", &layers).unwrap();
+    at(&world, "/m/f").chmod(&world.cred, 0o600).unwrap();
+    assert_eq!(getxattr(&world, "/u/f", METACOPY).unwrap(), b"");
+    assert_eq!(world.read_file("/u/f").unwrap(), [0; 4]);
+    assert_eq!(
+        world.stat("/m/f").unwrap().blocks,
+        world.stat("/b/f").unwrap().blocks
+    );
+    world.rename("/m/f", "/m/g", 0).unwrap();
+    assert_eq!(getxattr(&world, "/u/g", REDIRECT).unwrap(), b"f");
+    unmount(&world, "/m");
+    mount(&world, "/m", &layers).unwrap();
+    assert_eq!(world.read_file("/m/g").unwrap(), b"data");
+    write_at(&world, "/m/g", b"D", 0).unwrap();
+    assert_eq!(getxattr(&world, "/u/g", METACOPY), Err(Errno::ENODATA));
+    assert_eq!(world.read_file("/u/g").unwrap(), b"Data");
+    unmount(&world, "/m");
+    // A mount without metacopy does not trust such a file.
+    setxattr(&world, "/u/g", METACOPY, b"").unwrap();
+    mount(&world, "/m", &format!("{LAYERS},redirect_dir=on")).unwrap();
+    assert_eq!(world.stat("/m/g").err(), Some(Errno::EPERM));
+}
+
+#[test]
+fn data_may_be_in_layers_of_its_own() {
+    let world = world();
+    mkdirs(
+        &world,
+        &["/data", "/more", "/data/objects", "/more/objects"],
+    );
+    world.write_file("/data/objects/1", b"first");
+    world.write_file("/more/objects/2", b"second");
+    for (name, object, size) in [("one", "1", 5), ("two", "2", 6), ("lost", "3", 1)] {
+        let path = format!("/a/{name}");
+        world.write_file(&path, b"");
+        at(&world, &path).truncate(&world.cred, size).unwrap();
+        setxattr(&world, &path, METACOPY, b"").unwrap();
+        setxattr(
+            &world,
+            &path,
+            REDIRECT,
+            format!("/objects/{object}").as_bytes(),
+        )
+        .unwrap();
+    }
+    mount(
+        &world,
+        "/m",
+        "lowerdir=/a::/data::/more,upperdir=/u,workdir=/w",
+    )
+    .unwrap();
+    assert_eq!(names(&world, "/m"), ["lost", "one", "two"]);
+    assert_eq!(world.read_file("/m/one").unwrap(), b"first");
+    assert_eq!(world.stat("/m/two").unwrap().size, 6);
+    assert_eq!(world.read_file("/m/two").unwrap(), b"second");
+    assert_eq!(world.stat("/m/lost").unwrap().size, 1);
+    assert_eq!(world.read_file("/m/lost"), Err(Errno::ENOENT));
+    write_at(&world, "/m/one", b"F", 0).unwrap();
+    assert_eq!(world.read_file("/u/one").unwrap(), b"First");
+}
+
+#[test]
+fn a_digest_that_nobody_can_check_is_refused() {
+    let world = world();
+    mkdirs(&world, &["/data"]);
+    world.write_file("/data/1", b"x");
+    for (name, mark) in [("with", &[0u8, 4, 0, 1][..]), ("without", b"")] {
+        world.write_file(&format!("/a/{name}"), b"x");
+        setxattr(&world, &format!("/a/{name}"), METACOPY, mark).unwrap();
+        setxattr(&world, &format!("/a/{name}"), REDIRECT, b"/1").unwrap();
+    }
+    for (verity, with, without) in [
+        ("off", Ok(()), Ok(())),
+        ("on", Err(Errno::EIO), Ok(())),
+        ("require", Err(Errno::EIO), Err(Errno::EIO)),
+    ] {
+        let options = format!("lowerdir=/a::/data,verity={verity}");
+        mount(&world, "/m", &options).unwrap();
+        assert_eq!(world.read_file("/m/with").map(drop), with, "{verity}");
+        assert_eq!(world.read_file("/m/without").map(drop), without, "{verity}");
+        unmount(&world, "/m");
+    }
+}
+
+#[test]
+fn links_part_unless_there_is_an_index() {
+    for (options, data, nlink) in [("", &b"old"[..], 2), (",index=on", b"new", 2)] {
+        let world = world();
+        world.write_file("/b/one", b"old");
+        world.link("/b/one", "/b/two").unwrap();
+        mount(&world, "/m", &format!("{LAYERS}{options}")).unwrap();
+        write_at(&world, "/m/one", b"new", 0).unwrap();
+        assert_eq!(world.read_file("/m/one").unwrap(), b"new");
+        assert_eq!(world.read_file("/m/two").unwrap(), data, "{options}");
+        assert_eq!(world.stat("/m/two").unwrap().nlink, nlink);
+        if !options.is_empty() {
+            assert_eq!(
+                world.stat("/m/one").unwrap().ino,
+                world.stat("/m/two").unwrap().ino
+            );
+            world.link("/m/two", "/m/three").unwrap();
+            assert_eq!(world.stat("/m/one").unwrap().nlink, 3);
+            for name in ["one", "two", "three"] {
+                assert_eq!(names(&world, "/w/index").len(), 1);
+                world.unlink(&format!("/m/{name}")).unwrap();
+            }
+            assert_eq!(names(&world, "/w/index"), [""; 0]);
+        }
+    }
+}
+
+#[test]
+fn a_listing_goes_on_while_the_directory_is_copied_up() {
+    let world = world();
+    mkdirs(&world, &["/b/d"]);
+    for number in 0..500 {
+        world.write_file(&format!("/b/d/file-{number}"), b"");
+    }
+    mount(&world, "/m", LAYERS).unwrap();
+    let flags = OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY;
+    let fd = world.open("/m/d", flags, 0).unwrap();
+    let dir = world.file(fd);
+    let mut seen = Vec::new();
+    loop {
+        let some = common::world::getdents(&dir, 700).unwrap();
+        if some.is_empty() {
+            break;
+        }
+        for record in some
+            .into_iter()
+            .filter(|record| !record.name.starts_with('.'))
+        {
+            world.unlink(&format!("/m/d/{}", record.name)).unwrap();
+            seen.push(record.name);
+        }
+    }
+    assert_eq!(seen.len(), 500);
+    assert_eq!(names(&world, "/m/d"), [""; 0]);
+    world.rmdir("/m/d").unwrap();
+}
+
+#[test]
+fn a_merged_listing_resumes_where_it_was() {
+    let world = world();
+    mkdirs(&world, &["/a/d", "/b/d"]);
+    for number in 0..300 {
+        let layer = if number % 2 == 0 { "a" } else { "b" };
+        world.write_file(&format!("/{layer}/d/file-{number}"), b"");
+    }
+    let mounted = mount(&world, "/m", LAYERS).unwrap();
+    let flags = OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY;
+    let fd = world.open("/m/d", flags, 0).unwrap();
+    let mut seen = Vec::new();
+    let mut round = 0;
+    loop {
+        let some = common::world::getdents(&world.file(fd), 500).unwrap();
+        if some.is_empty() {
+            break;
+        }
+        round += 1;
+        match round % 3 {
+            0 => drop(mounted.drop_caches()),
+            1 => world.write_file(&format!("/m/d/late-{round}"), b""),
+            _ => {}
+        }
+        for record in some {
+            let path = format!("/m/d/{}", record.name);
+            if record.name.starts_with("file-") {
+                assert_eq!(world.stat(&path).unwrap().ino, record.ino);
+                seen.push(record.name);
+            }
+        }
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 300);
+}
+
+#[test]
+fn numbers_tell_the_files_of_layers_apart() {
+    for (options, one_dev) in [("", false), (",xino=on", true)] {
+        let world = world();
+        for (minor, dir) in [(50, "/a"), (51, "/b")] {
+            let place = world.lookup(dir).unwrap();
+            world
+                .mounts
+                .mount(&place, world.tmpfs(minor), vfs::MountFlags::default())
+                .unwrap();
+            world.mkdir(&format!("{dir}/dir{minor}")).unwrap();
+            world.write_file(&format!("{dir}/file{minor}"), b"");
+        }
+        world.write_file("/u/own", b"");
+        let overlay = mount(&world, "/m", &format!("{LAYERS}{options}")).unwrap();
+        let dev = overlay.dev().encode();
+        let stats: Vec<_> = ["file50", "file51", "own"]
+            .iter()
+            .map(|name| world.stat(&format!("/m/{name}")).unwrap())
+            .collect();
+        assert_eq!(world.stat("/m/dir50").unwrap().dev, dev);
+        assert_eq!(world.stat("/m/dir51").unwrap().dev, dev);
+        assert_eq!(
+            stats.iter().all(|stat| stat.dev == dev),
+            one_dev,
+            "{options}"
+        );
+        let mut ids: Vec<_> = stats.iter().map(|stat| (stat.dev, stat.ino)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+        write_at(&world, "/m/file51", b"x", 0).unwrap();
+        let after = world.stat("/m/file51").unwrap();
+        assert_eq!((after.dev, after.ino), (stats[1].dev, stats[1].ino));
+        unmount(&world, "/m");
+        mount(&world, "/m", &format!("{LAYERS}{options}")).unwrap();
+        assert_eq!(world.stat("/m/file51").unwrap().ino, after.ino);
+    }
+}
+
+#[test]
+fn the_mounter_has_to_have_access_too() {
+    let mut world = world();
+    for dir in ["/a", "/b", "/u", "/w", "/m"] {
+        at(&world, dir)
+            .chown(&world.cred, Some(5), Some(5))
+            .unwrap();
+    }
+    for (name, mode) in [("mine", 0o600), ("other", 0o604)] {
+        let path = format!("/b/{name}");
+        world.write_file(&path, b"x");
+        at(&world, &path).chmod(&world.cred, mode).unwrap();
+    }
+    world.cred = std::sync::Arc::new(Cred::user(5, 5));
+    mount(&world, "/m", &format!("{LAYERS},userxattr")).unwrap();
+    world.cred = std::sync::Arc::new(Cred::root());
+    assert_eq!(world.read_file("/m/mine"), Err(Errno::EACCES));
+    assert_eq!(world.read_file("/m/other").unwrap(), b"x");
+    // The copy is the mounter's to make, though the file is not theirs.
+    write_at(&world, "/m/other", b"y", 0).unwrap();
+    assert_eq!(world.read_file("/b/other").unwrap(), b"x");
+    assert!(getxattr(&world, "/u/other", "user.overlay.origin").is_ok());
+}
+
+#[test]
+fn attributes_of_an_overlay_show_by_another_name_in_one_within() {
+    let world = world();
+    mkdirs(&world, &["/b/d"]);
+    mount(&world, "/m", LAYERS).unwrap();
+    setxattr(&world, "/m/d", OPAQUE, b"y").unwrap();
+    let stored = getxattr(&world, "/u/d", "trusted.overlay.overlay.opaque");
+    assert_eq!(stored.unwrap(), b"y");
+    assert_eq!(getxattr(&world, "/m/d", OPAQUE).unwrap(), b"y");
+    let names = at(&world, "/m/d").inode().listxattr().unwrap();
+    assert_eq!(names, b"trusted.overlay.opaque\0");
+}
+
+#[test]
+fn without_an_upper_layer_nothing_changes() {
+    let world = world();
+    world.write_file("/b/f", b"x");
+    let overlay = mount(&world, "/m", "lowerdir=/a:/b").unwrap();
+    assert!(overlay.read_only());
+    assert_eq!(overlay.remount(false), Err(Errno::EROFS));
+    assert_eq!(world.mkdir("/m/d"), Err(Errno::EROFS));
+    assert_eq!(world.unlink("/m/f"), Err(Errno::EROFS));
+    assert_eq!(
+        world.open("/m/f", OpenFlags::O_WRONLY, 0),
+        Err(Errno::EROFS)
+    );
+    let file = at(&world, "/m/f");
+    assert_eq!(file.inode().setattr(&SetAttr::default()), Err(Errno::EROFS));
+}
+
+#[test]
+fn files_without_a_name_are_in_the_upper_layer() {
+    let world = world();
+    mkdirs(&world, &["/b/d"]);
+    mount(&world, "/m", LAYERS).unwrap();
+    let flags = OpenFlags::O_RDWR | OpenFlags::O_TMPFILE;
+    let fd = world.open("/m/d", flags, 0o600).unwrap();
+    world.file(fd).write(b"new").unwrap();
+    let linked = world.vfs.linkat(
+        &world.caller(),
+        fd,
+        b"",
+        AT_FDCWD,
+        b"/m/d/f",
+        AtFlags::AT_EMPTY_PATH,
+    );
+    linked.unwrap();
+    assert_eq!(world.read_file("/u/d/f").unwrap(), b"new");
+    assert_eq!(names(&world, "/m/d"), ["f"]);
+    assert_eq!(getxattr(&world, "/u/d/f", ORIGIN), Err(Errno::ENODATA));
+}
+
+#[test]
+fn a_whiteout_is_not_made_by_hand() {
+    let world = world();
+    mount(&world, "/m", LAYERS).unwrap();
+    let made = |dev| {
+        let kind = 0o020000;
+        world
+            .vfs
+            .mknodat(&world.caller(), AT_FDCWD, b"/m/dev", kind, dev)
+    };
+    assert_eq!(made(WHITEOUT_DEV), Err(Errno::EPERM));
+    assert_eq!(made(Dev::new(1, 3)), Ok(()));
+    let moved = world.rename("/m/dev", "/m/null", vfs::RENAME_WHITEOUT);
+    assert_eq!(moved, Err(Errno::EINVAL));
+}
