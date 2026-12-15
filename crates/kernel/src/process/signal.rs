@@ -289,7 +289,7 @@ impl Message {
             return (self, forced);
         }
         let (mut pid, mut uid) = (info._sifields[0] as Pid, (info._sifields[0] >> 32) as u32);
-        let names = target.cred.lock().user_ns.clone();
+        let names = target.cred.user_ns();
         if !names.is_initial() {
             uid = names.shown_uid(uid);
         }
