@@ -56,6 +56,8 @@ Status: the nixpkgs nix runs on an ext4 root. It evaluates, builds derivations s
 
 `oracle-1` runs Epitaph with its full configuration, PostgreSQL and the JVM service included, and stays up under the monitoring it already has.
 
+Status: the calls that PostgreSQL, the JVM, Valkey and a time daemon make besides those of the services above exist: System V and POSIX IPC, POSIX timers, setting and steering the clock, and scheduling policies (`user::sysv_*`, `user::mqueue`, `user::posix_timers`, `user::clock_setting`, `user::sched_*`), on both architectures, on Epitaph and on Linux.
+
 ## Performance rules
 
 Speed claims come from one harness. It boots the same nixpkgs binaries in the same virtual machine, once on the nixpkgs Linux kernel and once on Epitaph, with identical CPU count, memory, and devices, and reports both numbers side by side.
