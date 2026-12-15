@@ -69,6 +69,7 @@ numbers! {
     getsockopt 55 209
     gettid 186 178
     gettimeofday 96 169
+    getuid 102 174
     getxattr 191 8
     inotify_add_watch 254 27
     inotify_init1 294 26

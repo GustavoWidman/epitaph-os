@@ -3,9 +3,9 @@
 
 use std::fs;
 
-use super::fail;
 use super::identity::isolated;
 use super::raw::{at, call, text, Sys, CWD};
+use super::{fail, sys};
 
 pub const CLONE_NEWTIME: u64 = 0x80;
 pub const CLONE_VM: u64 = 0x100;
@@ -48,6 +48,73 @@ pub fn inside(flags: u64, body: impl FnOnce()) {
         must(mount("", "/", "", MS_REC | MS_PRIVATE), "private mounts");
         body();
     });
+}
+
+/// The end of one of two processes that take turns.
+pub struct Turn {
+    read: i32,
+    write: i32,
+}
+
+/// The two ends, one for each process.
+pub fn turns() -> (Turn, Turn) {
+    let (to, from) = (sys::pipe_pair(), sys::pipe_pair());
+    (
+        Turn {
+            read: from.0,
+            write: to.1,
+        },
+        Turn {
+            read: to.0,
+            write: from.1,
+        },
+    )
+}
+
+impl Turn {
+    /// Lets the other go on.
+    pub fn give(&self) {
+        must(sys::write_all(self.write, b"."), "a turn");
+    }
+
+    /// Waits until the other lets this one go on.
+    pub fn take(&self) {
+        let mut byte = 0u8;
+        // SAFETY: `byte` has room for the one read.
+        if unsafe { sys::read(self.read, (&raw mut byte).cast(), 1) } != 1 {
+            fail("the other process is gone");
+        }
+    }
+
+    /// One turn of the other.
+    pub fn pass(&self) {
+        self.give();
+        self.take();
+    }
+}
+
+/// Writes `text` to `/proc/<process>/<file>` in one call.
+pub fn put(process: &str, file: &str, text: &str) -> Result<(), i32> {
+    let path = format!("/proc/{process}/{file}");
+    let open = fs::OpenOptions::new().write(true).open(path);
+    let done = open.and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
+    done.map_err(|err| err.raw_os_error().unwrap_or(0))
+}
+
+/// Makes the calling process, which is user `uid` and in group `gid`
+/// outside, root of the user namespace it made.
+pub fn map_to_root(uid: u32, gid: u32) {
+    must(put("self", "setgroups", "deny"), "deny");
+    must(put("self", "gid_map", &format!("0 {gid} 1")), "gid_map");
+    must(put("self", "uid_map", &format!("0 {uid} 1")), "uid_map");
+}
+
+/// What `/proc/<process>/<file>` reads, with one space for each run of
+/// them.
+pub fn get(process: &str, file: &str) -> String {
+    let text = must(fs::read_to_string(format!("/proc/{process}/{file}")), file);
+    let line = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ") + "\n";
+    text.lines().map(line).collect()
 }
 
 pub fn mount(source: &str, target: &str, kind: &str, flags: u64) -> Result<u64, i32> {
