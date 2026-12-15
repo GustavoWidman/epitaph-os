@@ -70,6 +70,7 @@ pub struct SockaddrNl {
 
 /// One message of a reply: its type, flags, sequence number, and what
 /// follows its header.
+#[derive(Clone)]
 pub struct Message {
     pub kind: u16,
     pub flags: u16,
@@ -185,11 +186,16 @@ pub fn route_dump() -> [u8; 12] {
     fixed
 }
 
-/// A netlink socket, bound to `groups`.
+/// A netlink socket of `NETLINK_ROUTE`, bound to `groups`.
 pub fn open(groups: u32) -> OwnedFd {
+    open_of(NETLINK_ROUTE, groups)
+}
+
+/// A netlink socket of `protocol`, bound to `groups`.
+pub fn open_of(protocol: c_int, groups: u32) -> OwnedFd {
     let fd = must(
-        socket_of(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE),
-        "socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)",
+        socket_of(AF_NETLINK, SOCK_RAW, protocol),
+        "socket(AF_NETLINK, SOCK_RAW)",
     );
     let addr = SockaddrNl {
         family: AF_NETLINK as u16,
