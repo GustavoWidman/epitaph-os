@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::boot::{copy_disk, Report, Session};
-use super::catalog::{Boot, Crash, Kernel};
+use super::catalog::{Boot, Crash, Kernel, Workload};
 use super::report::Raw;
 use crate::commands::{scaled, QemuOutput};
 use crate::disk;
@@ -26,6 +26,8 @@ const MEMORY: &str = "2G";
 /// ready. It writes for eight seconds, so every kill lands while it does.
 const KILL_AFTER: Duration = Duration::from_millis(300);
 const KILL_SPAN_MS: u64 = 3500;
+/// The journal of the `journal` workload's disk: 1024 blocks.
+const JOURNAL_MIB: u32 = 4;
 
 /// What the writer says it made durable, by path: `hash size`.
 type Files = BTreeMap<String, String>;
@@ -56,13 +58,25 @@ fn crash_and_check(
     fs::create_dir_all(work_dir)
         .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
     let image = copy_disk(boot.target, work_dir)?;
-    let run = format!("crash /libexec/crash {}\n", crash.seed);
+    let run = format!(
+        "crash /libexec/crash {} {}\n",
+        crash.seed,
+        crash.workload.as_str()
+    );
     disk::set_etc(&image, work_dir, &[("test-run", run.as_bytes())])?;
+    if crash.workload == Workload::Journal {
+        // The smallest log mke2fs makes, which the workload fills several
+        // times a second, so kills land while it is checkpointed too.
+        disk::set_journal_size(&image, JOURNAL_MIB)?;
+    }
 
-    let delay = KILL_AFTER + Duration::from_millis(splitmix64(crash.seed) % KILL_SPAN_MS);
+    // Each workload's seeds kill at their own points.
+    let point = splitmix64(crash.seed + 1000 * crash.workload as u64);
+    let delay = KILL_AFTER + Duration::from_millis(point % KILL_SPAN_MS);
     output.push_str(&format!(
-        "== {} writes; the host kills it {} ms after it is ready\n",
+        "== {} writes the {} workload; the host kills it {} ms after it is ready\n",
         crash.writer.as_str(),
+        crash.workload.as_str(),
         delay.as_millis()
     ));
     let synced = write_until_killed(boot, crash.writer, &image, work_dir, delay, output)?;

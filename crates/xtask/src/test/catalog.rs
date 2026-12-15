@@ -205,24 +205,53 @@ const PRESSURE_FILE_MIB: u32 = 48;
 const PRESSURE_FREE_MIB: u32 = 24;
 const PRESSURE_TEST: &str = "write_beyond_memory";
 
-/// A crash test: `writer` runs `/libexec/crash` on a copy of the disk
-/// until the host kills the machine at a point `seed` picks; `checker`
-/// then boots the same disk, which replays the journal, and lists what
-/// survived.
+/// A crash test: `writer` runs `/libexec/crash` with `workload` on a copy
+/// of the disk until the host kills the machine at a point `seed` picks;
+/// `checker` then boots the same disk, which replays the journal, and
+/// lists what survived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Crash {
     pub(crate) writer: Kernel,
     pub(crate) checker: Kernel,
+    pub(crate) workload: Workload,
     pub(crate) seed: u64,
 }
 
-/// The crash tests of each kernel pair, by seed: each kernel's own crashes,
-/// each replaying the other's, and Linux's own as a baseline.
-const CRASHES: [(Kernel, Kernel, u64); 4] = [
-    (Kernel::Epitaph, Kernel::Epitaph, 3),
-    (Kernel::Epitaph, Kernel::Linux, 2),
-    (Kernel::Linux, Kernel::Epitaph, 2),
-    (Kernel::Linux, Kernel::Linux, 1),
+/// What the writer of a crash test does until the kill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Workload {
+    /// Files of every size made, changed and removed, some made durable.
+    Mixed,
+    /// Batches of small metadata changes each made durable, so commits
+    /// follow each other in the log until it fills and is checkpointed.
+    Journal,
+    /// Files rewritten in place and appended, through the cache and
+    /// `O_DIRECT`, each change made durable with `fdatasync`.
+    Datasync,
+}
+
+impl Workload {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::Journal => "journal",
+            Self::Datasync => "datasync",
+        }
+    }
+}
+
+/// The crash tests of each kernel pair and workload, by seed: each
+/// kernel's own crashes, each replaying the other's, and Linux's own as a
+/// baseline.
+const CRASHES: [(Kernel, Kernel, Workload, u64); 8] = [
+    (Kernel::Epitaph, Kernel::Epitaph, Workload::Mixed, 3),
+    (Kernel::Epitaph, Kernel::Epitaph, Workload::Journal, 2),
+    (Kernel::Epitaph, Kernel::Epitaph, Workload::Datasync, 2),
+    (Kernel::Epitaph, Kernel::Linux, Workload::Mixed, 2),
+    (Kernel::Epitaph, Kernel::Linux, Workload::Journal, 1),
+    (Kernel::Linux, Kernel::Epitaph, Workload::Mixed, 2),
+    (Kernel::Linux, Kernel::Epitaph, Workload::Journal, 1),
+    (Kernel::Linux, Kernel::Linux, Workload::Mixed, 1),
 ];
 
 #[derive(Clone, Copy)]
@@ -253,9 +282,10 @@ impl Boot<'_> {
             BootKind::Image(image) => format!("boot::{}", image.as_str()),
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
             BootKind::Crash(crash) => format!(
-                "crash::{}-{}::seed-{}",
+                "crash::{}-{}::{}-{}",
                 crash.writer.as_str(),
                 crash.checker.as_str(),
+                crash.workload.as_str(),
                 crash.seed
             ),
         }
@@ -422,7 +452,7 @@ pub(crate) fn boots<'a>(
                     expected: expected.clone(),
                 }));
             }
-            for (writer, checker, seeds) in CRASHES {
+            for (writer, checker, workload, seeds) in CRASHES {
                 // A pair runs once, under Epitaph's name if it boots Epitaph.
                 let owner = if writer == Kernel::Epitaph || checker == Kernel::Epitaph {
                     Kernel::Epitaph
@@ -439,6 +469,7 @@ pub(crate) fn boots<'a>(
                     kind: BootKind::Crash(Crash {
                         writer,
                         checker,
+                        workload,
                         seed,
                     }),
                     scripts: Vec::new(),
