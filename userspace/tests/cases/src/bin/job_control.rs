@@ -16,6 +16,7 @@ const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
 const SIGQUIT: c_int = 3;
 const SIGCONT: c_int = 18;
+const SIGSTOP: c_int = 19;
 const SIGTSTP: c_int = 20;
 const SIGTTIN: c_int = 21;
 const SIGTTOU: c_int = 22;
@@ -378,4 +379,27 @@ fn main() {
     signals();
     background_groups();
     hangups();
+    long_orphaned();
+}
+
+/// A group that no shell looked after hears nothing when one of its
+/// processes ends: that leaves nobody who was not left before.
+fn long_orphaned() {
+    isolated(|| {
+        must(call(Sys::setsid, [0; 1]), "setsid");
+        watch(&[SIGHUP, SIGCONT]);
+        let stopped = sys::spawn(|| loop {
+            // SAFETY: plain call.
+            unsafe { sys::pause() };
+        });
+        must(call(Sys::kill, [stopped as u64, SIGSTOP as u64]), "stop");
+        expect(wait_stopped(stopped), stopped_by(SIGSTOP), "the stop");
+        expect(sys::wait(sys::spawn(|| 0)), 0, "another member");
+        expect(SEEN.load(Ordering::SeqCst), 0, "signals to the group");
+        must(
+            call(Sys::kill, [stopped as u64, sys::SIGKILL as u64]),
+            "kill",
+        );
+        expect(sys::wait(stopped), sys::SIGKILL, "the stopped one");
+    });
 }

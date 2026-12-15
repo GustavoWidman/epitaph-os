@@ -237,7 +237,8 @@ pub fn hang_up(terminal: &Arc<Terminal>, session_ends: bool) {
 
 /// A process ends. With a session leader its controlling terminal goes,
 /// and the foreground group gets `SIGHUP`. A group with stopped processes
-/// that no shell is left to continue gets `SIGHUP` and `SIGCONT`.
+/// that no shell is left to continue, since this process was or had the
+/// last one, gets `SIGHUP` and `SIGCONT`.
 /// `children` are the process's, still its own.
 pub fn process_ends(process: &Arc<Process>, children: &[Arc<Process>]) {
     let group = process.group();
@@ -255,10 +256,17 @@ pub fn process_ends(process: &Arc<Process>, children: &[Arc<Process>]) {
             }
         }
     }
-    let mut groups = alloc::vec![group.pgid];
+    let mut groups = Vec::new();
+    if process.parent().is_some_and(|parent| {
+        let of_parent = parent.group();
+        of_parent.sid == group.sid && of_parent.pgid != group.pgid
+    }) {
+        groups.push(group.pgid);
+    }
     for child in children {
         let of_child = child.group();
-        if of_child.sid == group.sid && !groups.contains(&of_child.pgid) {
+        let looked_after = of_child.sid == group.sid && of_child.pgid != group.pgid;
+        if looked_after && !groups.contains(&of_child.pgid) {
             groups.push(of_child.pgid);
         }
     }
