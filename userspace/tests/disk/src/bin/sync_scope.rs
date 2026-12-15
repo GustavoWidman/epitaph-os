@@ -119,12 +119,14 @@ fn direct_overwrite(model: &mut Model, rng: &mut Rng) {
     must(file.write_all_at(&data, 0), "writing");
     must(file.sync_all(), "fsync");
     data[PAGE..2 * PAGE].copy_from_slice(&rng.bytes(PAGE));
+    // A flush of the kernel's own after the write does as well, and leaves
+    // `fdatasync` none to send.
+    let before = device::counters(disk);
     must(
         file.write_all_at(&data[PAGE..2 * PAGE], PAGE as u64),
         "overwriting",
     );
     model.insert(path, data.to_vec());
-    let before = device::counters(disk);
     must(file.sync_data(), "fdatasync");
     if device::counters(disk).flushes == before.flushes {
         fail("fdatasync after a direct overwrite flushed nothing");
