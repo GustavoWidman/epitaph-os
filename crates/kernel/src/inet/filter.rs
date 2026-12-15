@@ -2,10 +2,14 @@
 //! packets reach its queue, and how much of each.
 
 use alloc::sync::Arc;
+use core::ops::Range;
 
 use abi::Errno;
 use bpf::{Ancillary, Data, Program, Size};
-use net::View;
+use net::{ip::Datagram, View};
+
+use super::is_local;
+use crate::netdev::{ethernet::ethertype_of, Direction, LOOPBACK};
 
 /// A socket's filter, and whether `SO_LOCK_FILTER` keeps it.
 #[derive(Clone, Default)]
@@ -47,6 +51,33 @@ impl Filter {
             Some(program) => program.run(data) as usize,
             None => usize::MAX,
         }
+    }
+
+    /// `keep` for the bytes in `range` of a `datagram` that arrived on
+    /// interface `index`.
+    #[inline]
+    pub fn keep_datagram(&self, datagram: &Datagram, range: Range<usize>, index: u32) -> usize {
+        match self.program {
+            Some(_) => self.judge_datagram(datagram, range, index),
+            None => usize::MAX,
+        }
+    }
+
+    #[cold]
+    fn judge_datagram(&self, datagram: &Datagram, range: Range<usize>, index: u32) -> usize {
+        let kind = if index == LOOPBACK || is_local(datagram.dst) {
+            Direction::Host
+        } else if datagram.dst.is_multicast() {
+            Direction::Multicast
+        } else {
+            Direction::Broadcast
+        };
+        self.keep(&Seen {
+            view: datagram.view(range),
+            protocol: ethertype_of(&datagram.packet),
+            kind: kind as u8,
+            ifindex: index,
+        })
     }
 }
 

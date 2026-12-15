@@ -30,7 +30,9 @@ use net::{
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
-    errno, flow_hash, initial_sequence, next_inode, now,
+    errno,
+    filter::Filter,
+    flow_hash, initial_sequence, next_inode, now,
     ports::{Entry, Ports},
     Common, Family, Path, Queue,
 };
@@ -205,6 +207,8 @@ struct State {
     parent: Option<Weak<TcpSocket>>,
     /// The program's last descriptor is gone.
     released: bool,
+    /// A listener's is also that of the connections it accepts.
+    filter: Filter,
 }
 
 pub struct TcpSocket {
@@ -286,6 +290,7 @@ impl TcpSocket {
                 timer: None,
                 parent: None,
                 released: false,
+                filter: Filter::default(),
             }),
             head: Arc::new(Head::new()),
             time_wait_since: AtomicU64::new(0),
@@ -835,6 +840,17 @@ impl TcpSocket {
         }
     }
 
+    pub fn filter(&self) -> Filter {
+        self.state.lock().filter.clone()
+    }
+
+    pub fn change_filter(
+        &self,
+        change: &mut dyn FnMut(&mut Filter) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        change(&mut self.state.lock().filter)
+    }
+
     pub fn options(&self) -> Options {
         self.state.lock().options
     }
@@ -1095,12 +1111,13 @@ impl TcpSocket {
         self.finish(after);
     }
 
-    /// A segment for this connection; false when it ended `TIME_WAIT` for
-    /// a new connection, which the listener takes.
-    fn segment(&self, segment: &Segment, syn: bool, out: &mut Queue) -> bool {
+    /// A segment for this connection, which `arrived` brought; false when
+    /// it ended `TIME_WAIT` for a new connection, which the listener takes.
+    fn segment(&self, segment: &mut Segment, arrived: Arrived, syn: bool, out: &mut Queue) -> bool {
         let after = {
             let mut state = self.state.lock();
             let device = state.options.common.device;
+            let keep = arrived.kept(&state.filter);
             let Phase::Connected(connection) = &mut state.phase else {
                 return false;
             };
@@ -1110,6 +1127,14 @@ impl TcpSocket {
                 drop(state);
                 self.finish(after);
                 return false;
+            }
+            if keep == 0 {
+                return true;
+            }
+            // What is cut off is not acknowledged and comes again.
+            if keep != usize::MAX {
+                let data = keep.saturating_sub(segment.header.header_len);
+                segment.payload.truncate(data);
             }
             let events = connection.input(now(), segment, &mut out.via(device));
             self.arm(&mut state);
@@ -1121,9 +1146,20 @@ impl TcpSocket {
 
     /// A SYN for this listener: a new connection, unless the queues are
     /// full.
-    fn syn(&self, segment: &Segment, local: SocketAddr, remote: SocketAddr, out: &mut Queue) {
-        let child = {
+    fn syn(
+        &self,
+        segment: &Segment,
+        arrived: Arrived,
+        local: SocketAddr,
+        remote: SocketAddr,
+        out: &mut Queue,
+    ) {
+        let (child, filter) = {
             let mut state = self.state.lock();
+            if arrived.kept(&state.filter) == 0 {
+                return;
+            }
+            let filter = state.filter.clone();
             let device = state.options.common.device;
             let options = state.options;
             let Phase::Listening(listen) = &mut state.phase else {
@@ -1147,7 +1183,8 @@ impl TcpSocket {
                 ts_offset,
                 now(),
             );
-            TcpSocket::with(self.family, Phase::Connected(connection), options)
+            let child = TcpSocket::with(self.family, Phase::Connected(connection), options);
+            (child, filter)
         };
         {
             let mut child_state = child.state.lock();
@@ -1156,6 +1193,7 @@ impl TcpSocket {
             child_state.released = true;
             child_state.hashed = Some((local, remote));
             child_state.parent = Some(self.me.clone());
+            child_state.filter = filter;
         }
         let hashed = hash((local, remote), child.clone());
         if let Ok(Some(old)) = &hashed {
@@ -1323,11 +1361,27 @@ impl Expiry for TcpSocket {
     }
 }
 
-/// A segment arriving for TCP.
-pub fn input(datagram: &Datagram, out: &mut Queue) {
-    let Ok(segment) = Segment::parse(datagram) else {
+/// The datagram that brought a segment, and the interface it came by.
+#[derive(Clone, Copy)]
+struct Arrived<'a> {
+    datagram: &'a Datagram,
+    index: u32,
+}
+
+impl Arrived<'_> {
+    /// How much of the segment `filter` keeps, its header included.
+    fn kept(&self, filter: &Filter) -> usize {
+        let range = self.datagram.upper..self.datagram.end;
+        filter.keep_datagram(self.datagram, range, self.index)
+    }
+}
+
+/// A segment arriving for TCP on interface `index`.
+pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
+    let Ok(mut segment) = Segment::parse(datagram) else {
         return;
     };
+    let arrived = Arrived { datagram, index };
     let local = SocketAddr::new(datagram.dst, segment.header.dst_port);
     let remote = SocketAddr::new(datagram.src, segment.header.src_port);
     if remote.port() == 0 {
@@ -1335,14 +1389,14 @@ pub fn input(datagram: &Datagram, out: &mut Queue) {
     }
     let syn = segment.has(Flags::SYN) && !segment.has(Flags::ACK) && !segment.has(Flags::RST);
     if let Some(socket) = find((local, remote)) {
-        if socket.segment(&segment, syn, out) {
+        if socket.segment(&mut segment, arrived, syn, out) {
             return;
         }
     }
     if syn {
         let listener = PORTS.lookup(local.port(), local.ip(), remote, |entry| entry.listening);
         if let Some(listener) = listener {
-            listener.syn(&segment, local, remote, out);
+            listener.syn(&segment, arrived, local, remote, out);
             return;
         }
     }

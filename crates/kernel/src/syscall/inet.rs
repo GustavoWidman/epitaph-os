@@ -13,10 +13,11 @@ use cred::Capability;
 use net::{tcp::Info, Bytes};
 use vfs::OpenFile;
 
-use super::{event::install, fs::iovecs, Result};
+use super::{event::install, filter, fs::iovecs, Result};
 use crate::{
     inet::{
         self,
+        filter::Filter,
         icmp::RawSocket,
         tcp::{self, Data, TcpSocket},
         udp::{self, UdpSocket},
@@ -491,6 +492,16 @@ fn buffers(socket: &Socket) -> (usize, usize) {
 }
 
 pub fn getsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u64) -> Result {
+    let filter = || match &socket {
+        Socket::Tcp(socket) => socket.filter(),
+        Socket::Udp(socket) => socket.filter(),
+        Socket::Raw(socket) => socket.filter(),
+    };
+    if level == SocketOption::SOL_SOCKET.0 {
+        if let Some(bytes) = filter::option(name, filter) {
+            return write_option(value, length, &bytes);
+        }
+    }
     let options = common(&socket);
     let bytes = match (level, &socket) {
         (level, _) if level == SocketOption::SOL_SOCKET.0 => match name {
@@ -576,13 +587,13 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u64
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V6 => {
-            raw.filter()
+            raw.icmp_filter()
                 .iter()
                 .flat_map(|word| word.to_ne_bytes())
                 .collect()
         }
         (SOL_RAW, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V4 => {
-            raw.filter()[0].to_ne_bytes().to_vec()
+            raw.icmp_filter()[0].to_ne_bytes().to_vec()
         }
         (IPPROTO_TCP, _) | (IPPROTO_IPV6, _) | (IPPROTO_ICMPV6, _) | (SOL_RAW, _) => {
             return Err(Errno::ENOPROTOOPT)
@@ -691,6 +702,14 @@ pub(super) fn buffer_size(value: i32, force: bool, minimum: usize) -> usize {
 }
 
 pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32) -> Result {
+    let change = |change: &mut dyn FnMut(&mut Filter) -> Result<()>| match &socket {
+        Socket::Tcp(socket) => socket.change_filter(change),
+        Socket::Udp(socket) => socket.change_filter(change),
+        Socket::Raw(socket) => socket.change_filter(change),
+    };
+    if level == SocketOption::SOL_SOCKET.0 && filter::set_option(name, value, length, change)? {
+        return Ok(0);
+    }
     let flag = || read_int(value, length).map(|value| value != 0);
     match (level, &socket) {
         (level, _) if level == SocketOption::SOL_SOCKET.0 => match name {
@@ -882,7 +901,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 return Err(Errno::EINVAL);
             }
             let filter: [u32; 8] = uaccess::read(value)?;
-            raw.set_filter(filter);
+            raw.set_icmp_filter(filter);
         }
         (SOL_RAW, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V4 => {
             if length < 4 {
@@ -890,7 +909,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             }
             let mut filter = [0u32; 8];
             filter[0] = uaccess::read(value)?;
-            raw.set_filter(filter);
+            raw.set_icmp_filter(filter);
         }
         (IPPROTO_TCP, _) | (IPPROTO_IPV6, _) | (IPPROTO_ICMPV6, _) | (SOL_RAW, _) => {
             return Err(Errno::ENOPROTOOPT)

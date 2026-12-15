@@ -1,10 +1,13 @@
 //! The network layer: a packet parsed into a datagram of an upper-layer
 //! protocol, and datagrams built into packets.
 
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::Range,
+};
 
 use crate::{
-    bytes::{Packet, Payload, HEAD},
+    bytes::{Packet, Payload, View, HEAD},
     checksum::Sum,
     wire::{icmp, ipv4, ipv6, protocol, tcp, udp, Malformed, Result},
 };
@@ -83,6 +86,11 @@ impl Datagram {
 
     pub fn upper_len(&self) -> usize {
         self.end - self.upper
+    }
+
+    /// The bytes of the packet in `range`, where they are.
+    pub fn view(&self, range: Range<usize>) -> View<'_> {
+        View::new(&[], &self.packet).slice(range)
     }
 
     /// The datagram's bytes from `offset` past the upper-layer start.

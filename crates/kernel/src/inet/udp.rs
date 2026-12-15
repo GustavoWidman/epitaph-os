@@ -22,7 +22,9 @@ use net::{
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
-    destination, next_inode,
+    destination,
+    filter::Filter,
+    next_inode,
     ports::{Entry, Ports},
     Common, Family, Queue,
 };
@@ -157,6 +159,7 @@ struct State {
     read_shut: bool,
     write_shut: bool,
     drops: u64,
+    filter: Filter,
 }
 
 pub struct UdpSocket {
@@ -184,6 +187,7 @@ impl UdpSocket {
                 read_shut: false,
                 write_shut: false,
                 drops: 0,
+                filter: Filter::default(),
             }),
             head: Arc::new(Head::new()),
             ino: next_inode(),
@@ -364,12 +368,17 @@ impl UdpSocket {
         timeout.map(|timeout| crate::time::now() + timeout)
     }
 
-    /// A datagram for this socket.
-    fn deliver(&self, message: Message) {
+    /// A datagram for this socket, which arrived on interface `index`.
+    fn deliver(&self, datagram: &Datagram, index: u32, mut message: Message) {
+        let end = datagram.upper + udp::HEADER + message.data.len();
         let queued = {
             let mut state = self.state.lock();
             let limit = limit(&state.options);
-            let queued = !state.read_shut && state.inbox.push(message, limit);
+            let keep = state
+                .filter
+                .keep_datagram(datagram, datagram.upper..end, index);
+            message.data.truncate(keep.saturating_sub(udp::HEADER));
+            let queued = keep != 0 && !state.read_shut && state.inbox.push(message, limit);
             if !queued {
                 state.drops += 1;
             }
@@ -412,6 +421,17 @@ impl UdpSocket {
 
     pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
         self.state.lock().remote.ok_or(Errno::ENOTCONN)
+    }
+
+    pub fn filter(&self) -> Filter {
+        self.state.lock().filter.clone()
+    }
+
+    pub fn change_filter(
+        &self,
+        change: &mut dyn FnMut(&mut Filter) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        change(&mut self.state.lock().filter)
     }
 
     pub fn options(&self) -> Common {
@@ -473,7 +493,7 @@ impl UdpSocket {
 }
 
 /// A datagram arriving for UDP.
-pub fn input(datagram: &Datagram, out: &mut Queue) {
+pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let Ok((header, data)) = datagram.udp() else {
         return;
     };
@@ -482,7 +502,7 @@ pub fn input(datagram: &Datagram, out: &mut Queue) {
     }
     let from = SocketAddr::new(datagram.src, header.src_port);
     match PORTS.lookup(header.dst_port, datagram.dst, from, |_| true) {
-        Some(socket) => socket.deliver(Message { from, data }),
+        Some(socket) => socket.deliver(datagram, index, Message { from, data }),
         None => super::icmp::unreachable(datagram, super::icmp::Unreachable::Port, out),
     }
 }
