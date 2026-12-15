@@ -5,6 +5,7 @@
 pub mod attributes;
 pub mod devpts;
 pub mod ext4;
+pub mod text;
 
 use alloc::{format, string::String, sync::Arc};
 use core::sync::atomic::{AtomicU32, Ordering};
