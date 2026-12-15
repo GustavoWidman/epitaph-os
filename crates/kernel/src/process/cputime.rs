@@ -1,24 +1,27 @@
-//! The CPU time of processes and threads, and what comes of it: the interval
-//! timers `ITIMER_VIRTUAL` and `ITIMER_PROF`, and `RLIMIT_CPU`.
+//! The CPU time of processes and threads, and what comes of it: the clocks
+//! that show it, the interval timers `ITIMER_VIRTUAL` and `ITIMER_PROF`, the
+//! timers of `timer_create` on those clocks, and `RLIMIT_CPU`.
 //!
 //! A process's time is that of its threads, added up when somebody asks, and
 //! what the threads that ended left behind. The timers are looked at by the
 //! tick of a CPU that runs one of its threads.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-use abi::{Rlimit, Signal};
+use abi::{Errno, Rlimit, Signal};
 
 use super::{
     alarm::Setting,
+    current,
     limits::{RLIMIT_CPU, RLIM_INFINITY},
     signal::{self, SI_KERNEL},
+    timers::PosixTimer,
     usage::{self, Events, Usage},
-    Process, Thread,
+    Pid, Process, Thread,
 };
 use crate::{
     sched::{Sample, Split, Task, TICK},
@@ -46,6 +49,144 @@ struct State {
     /// What the children used that it waited for, with theirs.
     children: Usage,
     timers: [Timer; 2],
+    watches: Vec<Watch>,
+}
+
+/// A timer that waits for a [`CpuClock`] of the process to read `due`.
+struct Watch {
+    clock: CpuClock,
+    due: u64,
+    timer: Arc<PosixTimer>,
+}
+
+const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+/// The bit of a negative clock id that says a thread's.
+const CPUCLOCK_PERTHREAD: i32 = 4;
+
+/// A clock of the CPU time of a process or a thread.
+#[derive(Clone)]
+pub struct CpuClock {
+    of: Subject,
+    kind: Kind,
+}
+
+#[derive(Clone)]
+enum Subject {
+    Process(Arc<Process>),
+    Thread(Arc<Task>),
+}
+
+/// What of the CPU time a clock shows: both kinds of time or user time, as
+/// ticks count them, or all of it to the nanosecond.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Prof,
+    Virtual,
+    Sched,
+}
+
+impl Kind {
+    /// The nanoseconds of `sample` the clock shows.
+    fn of(self, sample: Sample) -> u64 {
+        let tick = TICK.as_nanos() as u64;
+        match self {
+            Kind::Prof => (sample.user_ticks + sample.system_ticks) * tick,
+            Kind::Virtual => sample.user_ticks * tick,
+            Kind::Sched => sample.ran,
+        }
+    }
+}
+
+impl CpuClock {
+    /// The CPU clock `id` names. The negative ones hold a pid, or a tid when
+    /// they are of a thread, which must be one of the caller's process.
+    pub fn from_id(id: i32) -> Result<CpuClock, Errno> {
+        let current = current();
+        let own_process = || Subject::Process(current.process().clone());
+        let own_thread = || Subject::Thread(current.task().clone());
+        let clock = |of, kind| Ok(CpuClock { of, kind });
+        match id {
+            CLOCK_PROCESS_CPUTIME_ID => return clock(own_process(), Kind::Sched),
+            CLOCK_THREAD_CPUTIME_ID => return clock(own_thread(), Kind::Sched),
+            id if id >= 0 => return Err(Errno::EINVAL),
+            _ => {}
+        }
+        let kind = match id & 3 {
+            0 => Kind::Prof,
+            1 => Kind::Virtual,
+            2 => Kind::Sched,
+            _ => return Err(Errno::EINVAL),
+        };
+        let pid: Pid = !(id >> 3);
+        let own = pid == 0 || pid == current.thread().tid();
+        let of = match (id & CPUCLOCK_PERTHREAD != 0, own) {
+            (true, true) => Some(own_thread()),
+            (true, false) => current.process().with_threads(|threads| {
+                let named = |task: &&Arc<Task>| task.user().is_some_and(|it| it.tid() == pid);
+                threads.iter().find(named).cloned().map(Subject::Thread)
+            }),
+            (false, true) => Some(own_process()),
+            (false, false) => super::find(pid).map(Subject::Process),
+        };
+        clock(of.ok_or(Errno::EINVAL)?, kind)
+    }
+
+    pub fn now(&self) -> Duration {
+        let sample = match (&self.of, self.kind) {
+            (Subject::Process(process), Kind::Sched) => process.sample(Task::time),
+            (Subject::Process(process), _) => process.sample(Task::time_charged),
+            (Subject::Thread(task), _) => task.time(),
+        };
+        Duration::from_nanos(self.kind.of(sample))
+    }
+
+    pub fn resolution(&self) -> Duration {
+        match self.kind {
+            Kind::Sched => Duration::from_nanos(1),
+            Kind::Prof | Kind::Virtual => TICK,
+        }
+    }
+
+    /// What the clock read at the last tick or switch of its threads, when
+    /// the process it is of had spent `process`.
+    fn charged(&self, process: Sample) -> u64 {
+        self.kind.of(match &self.of {
+            Subject::Process(_) => process,
+            Subject::Thread(task) => task.time_charged(),
+        })
+    }
+
+    fn account(&self) -> Option<&Account> {
+        match &self.of {
+            Subject::Process(process) => Some(&process.account),
+            Subject::Thread(task) => task.user().map(|thread| &thread.process().account),
+        }
+    }
+
+    /// Has the ticks run `timer` out once the clock reads `due`.
+    pub(super) fn watch(&self, due: u64, timer: Arc<PosixTimer>) {
+        let Some(account) = self.account() else {
+            return;
+        };
+        let clock = self.clone();
+        let mut state = account.state.lock();
+        state.watches.push(Watch { clock, due, timer });
+        account.watched.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn unwatch(&self, timer: &Arc<PosixTimer>) {
+        let Some(account) = self.account() else {
+            return;
+        };
+        let is = |watch: &Watch| Arc::ptr_eq(&watch.timer, timer);
+        let watch = {
+            let mut state = account.state.lock();
+            let found = state.watches.iter().position(is);
+            found.map(|at| state.watches.swap_remove(at))
+        };
+        drop(watch);
+    }
 }
 
 /// The timers that run on a process's CPU time.
@@ -139,23 +280,6 @@ impl Process {
         })
     }
 
-    /// The nanoseconds the process has run.
-    pub fn cpu_clock(&self) -> u64 {
-        self.sample(Task::time).ran
-    }
-
-    /// The nanoseconds of the process that ticks found in user mode, and
-    /// those and the ones in the kernel, which `ITIMER_VIRTUAL` and
-    /// Linux's profiling clock count by.
-    pub fn ticked(&self) -> Split {
-        let sample = self.sample(Task::time_charged);
-        let tick = TICK.as_nanos() as u64;
-        Split {
-            user: sample.user_ticks * tick,
-            system: sample.system_ticks * tick,
-        }
-    }
-
     /// The user and system time of the process.
     pub fn cpu_time(&self) -> Split {
         let sample = self.sample(Task::time);
@@ -233,6 +357,7 @@ impl Process {
     fn run_cpu_timers(self: &Arc<Self>) {
         let sample = self.sample(Task::time_charged);
         let mut due = [None; 3];
+        let mut run_out = Vec::new();
         {
             const SECOND: u64 = 1_000_000_000;
             let mut state = self.account.state.lock();
@@ -244,6 +369,9 @@ impl Process {
                 }
                 left |= slot.due.is_some();
             }
+            let is_due = |watch: &mut Watch| watch.clock.charged(sample) >= watch.due;
+            run_out.extend(state.watches.extract_if(.., is_due));
+            left |= !state.watches.is_empty();
             let limit = &mut self.rlimits.lock()[RLIMIT_CPU];
             let seconds = sample.ran / SECOND;
             if seconds >= limit.rlim_max {
@@ -259,6 +387,9 @@ impl Process {
         }
         for signal in due.into_iter().flatten() {
             let _ = signal::send_process(self, signal::info(signal, SI_KERNEL));
+        }
+        for Watch { due, timer, .. } in run_out {
+            timer.run_out(due);
         }
     }
 }

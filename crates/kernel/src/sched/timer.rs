@@ -49,8 +49,9 @@ impl Timers {
     }
 
     fn remove(&mut self, key: TimerKey) -> bool {
-        let found = self.armed.iter().position(|(other, _)| *other == key);
-        found.map(|at| self.armed.remove(at)).is_some()
+        let at = self.armed.partition_point(|(other, _)| *other > key);
+        let found = self.armed.get(at).is_some_and(|(other, _)| *other == key);
+        found.then(|| self.armed.remove(at)).is_some()
     }
 
     fn pop_due(&mut self, now: Instant) -> Option<(TimerKey, Arc<dyn Expiry>)> {

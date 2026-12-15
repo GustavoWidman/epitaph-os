@@ -91,6 +91,13 @@ pub fn realtime() -> Duration {
     Duration::from_nanos(REALTIME_AT_BOOT.load(Ordering::Relaxed) + now().as_nanos())
 }
 
+/// When the wall clock reads `wall`, or the start of the monotonic clock if
+/// that was before.
+pub fn instant_of(wall: Duration) -> Instant {
+    let nanos = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX);
+    Instant(nanos.saturating_sub(REALTIME_AT_BOOT.load(Ordering::Relaxed)))
+}
+
 /// How long `ticks` clock ticks last, in nanoseconds.
 pub fn ticks_to_nanos(ticks: u64) -> u64 {
     ((u128::from(ticks) * u128::from(NANOS_PER_TICK.load(Ordering::Relaxed))) >> 32) as u64

@@ -1,0 +1,483 @@
+//! POSIX timers: `timer_create` and its relatives.
+//!
+//! A timer sends its signal when it runs out and then stands still until
+//! somebody takes that signal, which starts it again with the periods that
+//! passed meanwhile as its overruns. So a timer has at most one signal
+//! under way, however short its interval, and that one is queued whatever
+//! else is pending.
+//!
+//! A timer on a clock of time waits in the kernel's timers. One on a clock
+//! of CPU time waits with the process whose time it is, whose ticks look
+//! at it.
+//!
+//! Lock order: nothing here is held while a signal is sent or taken, so a
+//! signal says which shot of its timer it is, and one that is no longer the
+//! timer's is dropped.
+
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use abi::{Errno, Siginfo, Signal};
+use clock::Timer;
+
+use super::{
+    cputime::CpuClock,
+    limits::{Counted, RLIMIT_SIGPENDING, TIMERS},
+    signal::{self, Fate, SI_TIMER},
+    Pid, Process,
+};
+use crate::{
+    sched::{
+        timer::{self as alarms, Expiry, TimerKey},
+        Task,
+    },
+    sync::IrqSpinLock,
+    time::{self, Instant},
+};
+
+/// Tells one signal of a timer from every other.
+pub type Shot = NonZeroU64;
+
+/// What a timer runs on.
+#[derive(Clone)]
+pub enum Clock {
+    Realtime,
+    /// The clocks of the time since boot, which agree because nothing
+    /// suspends.
+    Monotonic,
+    Cpu(CpuClock),
+}
+
+impl Clock {
+    fn now(&self) -> u64 {
+        match self {
+            Clock::Realtime => time::realtime().as_nanos() as u64,
+            Clock::Monotonic => time::now().as_nanos(),
+            Clock::Cpu(clock) => clock.now().as_nanos() as u64,
+        }
+    }
+}
+
+/// What a timer does when it runs out, as `struct sigevent` says.
+pub struct Notify {
+    /// None for `SIGEV_NONE`.
+    pub signal: Option<Signal>,
+    /// The thread that gets it, rather than the process.
+    pub thread: Option<(Pid, Weak<Task>)>,
+    /// `sigev_value`; the timer's id when there is none.
+    pub value: Option<u64>,
+    /// The number and name of the kind, for `/proc/<pid>/timers`.
+    pub kind: &'static str,
+    /// `sigev_signo`, which `SIGEV_NONE` ignores.
+    pub number: i32,
+}
+
+/// The timers of a process.
+#[derive(Default)]
+pub struct Timers(IrqSpinLock<Table>);
+
+#[derive(Default)]
+struct Table {
+    next: i32,
+    timers: BTreeMap<i32, Arc<PosixTimer>>,
+}
+
+pub struct PosixTimer {
+    id: i32,
+    owner: Weak<Process>,
+    clock: Clock,
+    /// The number the clock was named by.
+    clock_id: i32,
+    notify: Notify,
+    state: IrqSpinLock<State>,
+    _counted: Counted,
+}
+
+struct State {
+    timer: Timer,
+    /// The clock the timer's times are on: that of time since boot for a
+    /// relative time on the realtime clock, which a change of that one does
+    /// not touch.
+    base: Clock,
+    armed: Armed,
+    /// Which signal is under way.
+    shot: Option<Shot>,
+    /// The signal was ignored when it was sent, and waits until it is not.
+    ignored: bool,
+    deleted: bool,
+}
+
+enum Armed {
+    No,
+    Time(TimerKey),
+    Cpu,
+}
+
+/// A setting as `timer_settime` takes and `timer_gettime` returns it: the
+/// time to the next signal, zero for none, and the time between signals.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Setting {
+    pub value: Duration,
+    pub interval: Duration,
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl PosixTimer {
+    /// Sets the timer and returns the old setting. An `absolute` value is a
+    /// time on its clock.
+    fn set(self: &Arc<Self>, new: Setting, absolute: bool) -> Result<Setting, Errno> {
+        let (old, stale, due) = {
+            let mut state = self.state.lock();
+            if state.deleted {
+                return Err(Errno::EINVAL);
+            }
+            let old = self.setting(&mut state);
+            let stale = self.stop(&mut state);
+            state.base = match (&self.clock, absolute) {
+                (Clock::Realtime, false) => Clock::Monotonic,
+                (clock, _) => clock.clone(),
+            };
+            let start = match absolute {
+                true => 0,
+                false => state.base.now(),
+            };
+            let value = nanos(new.value);
+            let due = (value != 0).then(|| start.saturating_add(value));
+            state.timer.set(due, nanos(new.interval));
+            let due = due.filter(|_| self.arm(&mut state));
+            (old, stale, due)
+        };
+        self.forget(stale);
+        if let Some(due) = due {
+            self.run_out(due);
+        }
+        Ok(old)
+    }
+
+    fn setting(&self, state: &mut State) -> Setting {
+        let now = state.base.now();
+        let (value, interval) = match self.notify.signal {
+            Some(_) => state.timer.left(now),
+            None => state.timer.left_unheard(now),
+        };
+        Setting {
+            value: Duration::from_nanos(value),
+            interval: Duration::from_nanos(interval),
+        }
+    }
+
+    /// Has the timer run out when it is due, if it runs and tells anyone.
+    /// Reports whether it already is, on a clock of CPU time; the others
+    /// see to that themselves.
+    fn arm(self: &Arc<Self>, state: &mut State) -> bool {
+        let Some(due) = state.timer.due().filter(|_| self.notify.signal.is_some()) else {
+            return false;
+        };
+        let at = match &state.base {
+            Clock::Monotonic => Instant::from_nanos(due),
+            Clock::Realtime => time::instant_of(Duration::from_nanos(due)),
+            Clock::Cpu(clock) => {
+                if clock.now().as_nanos() >= u128::from(due) {
+                    return true;
+                }
+                clock.watch(due, self.clone());
+                state.armed = Armed::Cpu;
+                return false;
+            }
+        };
+        state.armed = Armed::Time(alarms::arm(at, self.clone()));
+        false
+    }
+
+    fn disarm(self: &Arc<Self>, state: &mut State) {
+        match core::mem::replace(&mut state.armed, Armed::No) {
+            Armed::No => {}
+            Armed::Time(key) => {
+                alarms::cancel(key);
+            }
+            Armed::Cpu => {
+                if let Clock::Cpu(clock) = &state.base {
+                    clock.unwatch(self);
+                }
+            }
+        }
+    }
+
+    /// Takes the timer back with the signal it has under way, which the
+    /// caller has the process [forget](Self::forget).
+    fn stop(self: &Arc<Self>, state: &mut State) -> Option<Shot> {
+        self.disarm(state);
+        state.ignored = false;
+        state.shot.take()
+    }
+
+    fn forget(&self, shot: Option<Shot>) {
+        if let (Some(shot), Some(owner)) = (shot, self.owner.upgrade()) {
+            signal::forget_shot(&owner, shot);
+        }
+    }
+
+    /// The timer runs out, if it is still due at `due`: sends its signal.
+    pub(super) fn run_out(&self, due: u64) {
+        let shot = {
+            let mut state = self.state.lock();
+            if state.timer.due() != Some(due) {
+                return;
+            }
+            state.armed = Armed::No;
+            state.timer.expire();
+            let shot = next_shot();
+            state.shot = Some(shot);
+            shot
+        };
+        self.send(shot);
+    }
+
+    fn send(&self, shot: Shot) {
+        let (Some(owner), Some(signal)) = (self.owner.upgrade(), self.notify.signal) else {
+            return;
+        };
+        let mut info = signal::info(signal, SI_TIMER);
+        info._sifields[0] = u64::from(self.id as u32);
+        info._sifields[1] = self.value();
+        let fate = match &self.notify.thread {
+            Some((_, thread)) => match thread.upgrade() {
+                Some(task) => signal::send_shot(&owner, Some(&task), info, shot),
+                None => return,
+            },
+            None => signal::send_shot(&owner, None, info, shot),
+        };
+        {
+            let mut state = self.state.lock();
+            if state.shot != Some(shot) {
+                // Taken already, or the timer was set or deleted before its
+                // signal was there to forget.
+                drop(state);
+                signal::forget_shot(&owner, shot);
+                return;
+            }
+            if fate == Fate::Queued {
+                return;
+            }
+            state.shot = None;
+            state.ignored = state.timer.repeats();
+        }
+        // It may have got a handler before the timer stood still.
+        if !signal::ignores(&owner, signal) {
+            self.resume();
+        }
+    }
+
+    /// The signal is no longer ignored: sends the one that was.
+    fn resume(&self) {
+        let shot = {
+            let mut state = self.state.lock();
+            if !core::mem::take(&mut state.ignored) {
+                return;
+            }
+            let shot = next_shot();
+            state.shot = Some(shot);
+            shot
+        };
+        self.send(shot);
+    }
+
+    /// Somebody takes the signal `shot`, whose `info` gets the overruns.
+    /// Reports whether it still counts.
+    fn take(self: &Arc<Self>, shot: Shot, info: &mut Siginfo) -> bool {
+        let due = {
+            let mut state = self.state.lock();
+            if state.shot != Some(shot) {
+                return false;
+            }
+            state.shot = None;
+            let now = state.base.now();
+            let Some(overrun) = state.timer.take(now) else {
+                return false;
+            };
+            info._sifields[0] |= u64::from(overrun as u32) << 32;
+            let due = state.timer.due();
+            due.filter(|_| self.arm(&mut state))
+        };
+        if let Some(due) = due {
+            self.run_out(due);
+        }
+        true
+    }
+
+    /// The signal `shot` was dropped, as one that is ignored is.
+    fn dropped(&self, shot: Shot) {
+        let mut state = self.state.lock();
+        if state.shot == Some(shot) {
+            state.shot = None;
+            state.ignored = state.timer.repeats();
+        }
+    }
+
+    fn delete(self: &Arc<Self>) {
+        let stale = {
+            let mut state = self.state.lock();
+            state.deleted = true;
+            state.timer.set(None, 0);
+            self.stop(&mut state)
+        };
+        self.forget(stale);
+    }
+
+    fn value(&self) -> u64 {
+        self.notify.value.unwrap_or(u64::from(self.id as u32))
+    }
+}
+
+fn next_shot() -> Shot {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    Shot::new(NEXT.fetch_add(1, Ordering::Relaxed)).expect("the count does not wrap")
+}
+
+impl Expiry for PosixTimer {
+    fn expire(self: Arc<Self>, key: TimerKey) {
+        let due = {
+            let state = self.state.lock();
+            match state.armed {
+                Armed::Time(armed) if armed == key => state.timer.due(),
+                _ => return,
+            }
+        };
+        if let Some(due) = due {
+            self.run_out(due);
+        }
+    }
+}
+
+impl Process {
+    /// Makes a timer, which does not run yet, and returns its id. `EAGAIN`
+    /// when the user has as many as `RLIMIT_SIGPENDING` allows.
+    pub fn create_timer(
+        self: &Arc<Self>,
+        clock: Clock,
+        clock_id: i32,
+        notify: Notify,
+    ) -> Result<i32, Errno> {
+        let limit = self.rlimit(RLIMIT_SIGPENDING).rlim_cur;
+        let counted = TIMERS.count(self.cred().uid, limit).ok_or(Errno::EAGAIN)?;
+        let mut table = self.timers.0.lock();
+        let mut id = table.next;
+        while table.timers.contains_key(&id) {
+            id = following(id);
+        }
+        table.next = following(id);
+        let state = State {
+            timer: Timer::default(),
+            base: clock.clone(),
+            armed: Armed::No,
+            shot: None,
+            ignored: false,
+            deleted: false,
+        };
+        let timer = PosixTimer {
+            id,
+            owner: Arc::downgrade(self),
+            clock,
+            clock_id,
+            notify,
+            state: IrqSpinLock::new(state),
+            _counted: counted,
+        };
+        table.timers.insert(id, Arc::new(timer));
+        Ok(id)
+    }
+
+    fn timer(&self, id: i32) -> Result<Arc<PosixTimer>, Errno> {
+        let table = self.timers.0.lock();
+        table.timers.get(&id).cloned().ok_or(Errno::EINVAL)
+    }
+
+    pub fn set_timer(&self, id: i32, new: Setting, absolute: bool) -> Result<Setting, Errno> {
+        self.timer(id)?.set(new, absolute)
+    }
+
+    pub fn timer_setting(&self, id: i32) -> Result<Setting, Errno> {
+        let timer = self.timer(id)?;
+        let mut state = timer.state.lock();
+        Ok(timer.setting(&mut state))
+    }
+
+    pub fn timer_overrun(&self, id: i32) -> Result<i32, Errno> {
+        Ok(self.timer(id)?.state.lock().timer.overrun())
+    }
+
+    pub fn delete_timer(&self, id: i32) -> Result<(), Errno> {
+        let timer = self.timers.0.lock().timers.remove(&id);
+        timer.ok_or(Errno::EINVAL)?.delete();
+        Ok(())
+    }
+
+    /// Deletes every timer, as `execve` and the end of the process do.
+    pub(super) fn delete_timers(&self) {
+        let timers = core::mem::take(&mut self.timers.0.lock().timers);
+        timers.values().for_each(PosixTimer::delete);
+    }
+
+    /// Somebody takes the signal `shot` with `info` of a timer. Reports
+    /// whether the timer still stands by it.
+    pub(super) fn take_shot(&self, shot: Shot, info: &mut Siginfo) -> bool {
+        let timer = self.timer(info._sifields[0] as i32);
+        timer.is_ok_and(|timer| timer.take(shot, info))
+    }
+
+    /// The signal `shot` with `info` of a timer was dropped.
+    pub(super) fn drop_shot(&self, shot: Shot, info: &Siginfo) {
+        if let Ok(timer) = self.timer(info._sifields[0] as i32) {
+            timer.dropped(shot);
+        }
+    }
+
+    /// `signal` is no longer ignored, so timers go on that waited for that.
+    pub fn resume_timers(&self, signal: Signal) {
+        let resumed: Vec<_> = {
+            let table = self.timers.0.lock();
+            let sends = |timer: &&Arc<PosixTimer>| timer.notify.signal == Some(signal);
+            table.timers.values().filter(sends).cloned().collect()
+        };
+        resumed.iter().for_each(|timer| timer.resume());
+    }
+
+    /// `/proc/<pid>/timers`, the newest first.
+    pub fn show_timers(&self) -> String {
+        let mut text = String::new();
+        for timer in self.timers.0.lock().timers.values().rev() {
+            let notify = &timer.notify;
+            let (to, id) = match &notify.thread {
+                Some((tid, _)) => ("tid", *tid),
+                None => ("pid", self.pid()),
+            };
+            text += &format!(
+                "ID: {}\nsignal: {}/{:016x}\nnotify: {}/{to}.{id}\nClockID: {}\n",
+                timer.id,
+                notify.number,
+                timer.value(),
+                notify.kind,
+                timer.clock_id,
+            );
+        }
+        text
+    }
+}
+
+/// The id after `id`, which starts over past the largest.
+fn following(id: i32) -> i32 {
+    id.checked_add(1).unwrap_or(0)
+}

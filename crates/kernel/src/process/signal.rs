@@ -9,12 +9,15 @@
 //! mode, in `deliver`: it ignores it, stops, ends the process, or builds
 //! the personality's signal frame for the handler.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 
 use abi::{Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack, Siginfo, Signal, Sysno};
 use vfs::PollEvents;
 
-use super::{current, exit, Life, Notice, Pid, Process, SignalHandlers, Thread, NSIG, SS_DISABLE};
+use super::{
+    current, exit, timers::Shot, Life, Notice, Pid, Process, SignalHandlers, Thread, NSIG,
+    SS_DISABLE,
+};
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
     kprintln,
@@ -30,6 +33,7 @@ pub const SIG_IGN: u64 = 1;
 pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_QUEUE: i32 = -1;
+pub const SI_TIMER: i32 = -2;
 pub const SI_TKILL: i32 = -6;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
@@ -98,11 +102,39 @@ pub enum Restart {
     Never,
 }
 
+/// A signal on its way to a thread or a process.
+#[derive(Clone, Copy)]
+struct Message {
+    info: Siginfo,
+    /// Which one it is of the timer that sent it.
+    shot: Option<Shot>,
+}
+
+impl From<Siginfo> for Message {
+    fn from(info: Siginfo) -> Message {
+        Message { info, shot: None }
+    }
+}
+
+impl Message {
+    fn signal(&self) -> Signal {
+        signal_of(&self.info)
+    }
+}
+
+/// What became of a signal that was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Queued,
+    /// Nobody will take it: it is ignored, or the process ends.
+    Ignored,
+}
+
 /// The signals sent to a thread or a process that it has not taken yet.
 #[derive(Default)]
 pub struct Pending {
     set: u64,
-    queue: VecDeque<Siginfo>,
+    queue: VecDeque<Message>,
 }
 
 impl Pending {
@@ -110,22 +142,25 @@ impl Pending {
         self.set
     }
 
-    /// Queues `info`; a standard signal already pending absorbs it.
-    fn add(&mut self, info: Siginfo) -> Result<(), Errno> {
-        let signal = signal_of(&info);
-        if signal.0 < FIRST_REALTIME && self.set & bit(signal) != 0 {
-            return Ok(());
+    /// Queues `message`; a standard signal already pending absorbs it. That
+    /// of a timer, which has only one, is queued whatever is there.
+    fn add(&mut self, message: Message) -> Result<(), Errno> {
+        let signal = message.signal();
+        if message.shot.is_none() {
+            if signal.0 < FIRST_REALTIME && self.set & bit(signal) != 0 {
+                return Ok(());
+            }
+            if self.queue.len() >= QUEUE_LIMIT {
+                return Err(Errno::EAGAIN);
+            }
         }
-        if self.queue.len() >= QUEUE_LIMIT {
-            return Err(Errno::EAGAIN);
-        }
-        self.queue.push_back(info);
+        self.queue.push_back(message);
         self.set |= bit(signal);
         Ok(())
     }
 
     /// Takes the lowest pending signal outside `blocked`, a fault first.
-    fn take(&mut self, blocked: u64) -> Option<Siginfo> {
+    fn take(&mut self, blocked: u64) -> Option<Message> {
         let ready = self.set & !blocked;
         if ready == 0 {
             return None;
@@ -139,21 +174,35 @@ impl Pending {
         let index = self
             .queue
             .iter()
-            .position(|info| signal_of(info) == signal)
+            .position(|message| message.signal() == signal)
             .expect("a pending signal has its siginfo queued");
-        let info = self.queue.remove(index).expect("index in range");
-        if !self.queue.iter().any(|info| signal_of(info) == signal) {
-            self.set &= !bit(signal);
-        }
-        Some(info)
+        Some(self.remove(index))
     }
 
-    fn discard(&mut self, signals: u64) {
+    fn remove(&mut self, index: usize) -> Message {
+        let message = self.queue.remove(index).expect("index in range");
+        let signal = message.signal();
+        if !self.queue.iter().any(|other| other.signal() == signal) {
+            self.set &= !bit(signal);
+        }
+        message
+    }
+
+    /// Drops `signals`, and adds those of timers to `shots`.
+    fn discard(&mut self, signals: u64, shots: &mut Vec<Message>) {
         if self.set & signals != 0 {
             self.set &= !signals;
-            self.queue
-                .retain(|info| bit(signal_of(info)) & signals == 0);
+            let dropped = |message: &Message| bit(message.signal()) & signals != 0;
+            let shot = |message: &&Message| message.shot.is_some() && dropped(message);
+            shots.extend(self.queue.iter().filter(shot));
+            self.queue.retain(|message| !dropped(message));
         }
+    }
+
+    /// Drops the one signal `shot`; reports whether it was there.
+    fn forget(&mut self, shot: Shot) -> bool {
+        let found = self.queue.iter().position(|one| one.shot == Some(shot));
+        found.map(|index| self.remove(index)).is_some()
     }
 }
 
@@ -238,15 +287,45 @@ pub fn may_signal(target: &Process, signal: Signal) -> bool {
         || (signal == Signal::SIGCONT && sender.group().sid == target.group().sid)
 }
 
+/// Whether a signal sent to `process` does nothing unless it is blocked.
+pub fn ignores(process: &Process, signal: Signal) -> bool {
+    ignored(process, signal, 0)
+}
+
 /// Sends `info` to `process` as a whole: `kill`.
 pub fn send_process(process: &Arc<Process>, info: Siginfo) -> Result<(), Errno> {
-    generate(process, None, info)
+    generate(process, None, info.into()).map(|_| ())
+}
+
+/// Sends the signal `shot` of a timer of `process` to it, or to one thread.
+pub(super) fn send_shot(
+    process: &Arc<Process>,
+    thread: Option<&Arc<Task>>,
+    info: Siginfo,
+    shot: Shot,
+) -> Fate {
+    let shot = Some(shot);
+    let sent = generate(process, thread, Message { info, shot });
+    sent.unwrap_or(Fate::Ignored)
+}
+
+/// Takes back the signal `shot` of a timer of `process`, if it is pending.
+pub(super) fn forget_shot(process: &Process, shot: Shot) {
+    if process.pending.lock().forget(shot) {
+        return;
+    }
+    process.with_threads(|threads| {
+        let users = threads.iter().filter_map(|task| task.user());
+        for thread in users {
+            thread.with_signals(|signals| signals.pending.forget(shot));
+        }
+    });
 }
 
 /// Sends `info` to one thread: `tgkill`, and faults.
 pub fn send_thread(task: &Arc<Task>, info: Siginfo) -> Result<(), Errno> {
     let thread = task.user().expect("a signal goes to a user thread");
-    generate(thread.process(), Some(task), info)
+    generate(thread.process(), Some(task), info.into()).map(|_| ())
 }
 
 /// Sends `info` to every process in group `pgid` that the caller may
@@ -312,7 +391,7 @@ pub fn force(info: Siginfo) {
             .thread()
             .with_signals(|signals| signals.mask &= !bit(signal));
     }
-    let _ = generate(current.process(), Some(current.task()), info);
+    let _ = generate(current.process(), Some(current.task()), info.into());
 }
 
 /// Acts on a new signal and queues it. `thread` is the target thread of a
@@ -320,14 +399,14 @@ pub fn force(info: Siginfo) {
 fn generate(
     process: &Arc<Process>,
     thread: Option<&Arc<Task>>,
-    info: Siginfo,
-) -> Result<(), Errno> {
-    let signal = signal_of(&info);
+    message: Message,
+) -> Result<Fate, Errno> {
+    let signal = message.signal();
     let mut continued = false;
     {
         let mut state = process.state.lock();
         if matches!(state.life, Life::Exiting(_) | Life::Zombie(_)) {
-            return Ok(());
+            return Ok(Fate::Ignored);
         }
         if signal == Signal::SIGKILL {
             state.life = Life::Exiting(super::ExitStatus::Killed {
@@ -337,7 +416,7 @@ fn generate(
             drop(state);
             process.resumed.wake_all();
             wake_all(process);
-            return Ok(());
+            return Ok(Fate::Ignored);
         }
         if signal == Signal::SIGCONT {
             if let Life::Stopped(_) = state.life {
@@ -367,10 +446,10 @@ fn generate(
         Some(task) => {
             let blocking = blocked(&task);
             if ignored(process, signal, if blocking { bit(signal) } else { 0 }) {
-                return Ok(());
+                return Ok(Fate::Ignored);
             }
             let user = task.user().expect("a process's tasks are user tasks");
-            user.with_signals(|signals| signals.pending.add(info))?;
+            user.with_signals(|signals| signals.pending.add(message))?;
             process.signal_head().notify(QUEUED);
             // A thread that unblocked the signal meanwhile may have looked
             // for it before it was there.
@@ -388,9 +467,9 @@ fn generate(
                 signal,
                 if target.is_none() { bit(signal) } else { 0 },
             ) {
-                return Ok(());
+                return Ok(Fate::Ignored);
             }
-            process.pending.lock().add(info)?;
+            process.pending.lock().add(message)?;
             process.signal_head().notify(QUEUED);
             // As above, for any of the threads.
             if let Some(task) = target.or_else(unblocked) {
@@ -398,7 +477,7 @@ fn generate(
             }
         }
     }
-    Ok(())
+    Ok(Fate::Queued)
 }
 
 /// Makes the thread of `task` look at its signals, whether it waits or runs.
@@ -428,10 +507,21 @@ pub(super) fn wake_others(process: &Process, caller: &Arc<Task>) {
 /// its own before its process's.
 pub fn dequeue(blocked: u64) -> Option<Siginfo> {
     let current = current();
-    let thread = current.thread();
-    thread
-        .with_signals(|signals| signals.pending.take(blocked))
-        .or_else(|| thread.process().pending.lock().take(blocked))
+    take(current.thread(), blocked)
+}
+
+/// [`dequeue`] for the caller's `thread`. A signal of a timer goes back to
+/// it first, which adds its overruns and starts the timer again.
+fn take(thread: &Thread, blocked: u64) -> Option<Siginfo> {
+    let process = thread.process();
+    loop {
+        let Message { mut info, shot } = thread
+            .with_signals(|signals| signals.pending.take(blocked))
+            .or_else(|| process.pending.lock().take(blocked))?;
+        if shot.is_none_or(|shot| process.take_shot(shot, &mut info)) {
+            return Some(info);
+        }
+    }
 }
 
 /// The signals pending for the calling thread or its process.
@@ -445,14 +535,20 @@ pub fn pending_set() -> u64 {
 
 /// Drops pending `signals` from the process and each of its threads.
 pub fn discard(process: &Process, signals: u64) {
-    process.pending.lock().discard(signals);
+    let mut shots = Vec::new();
+    process.pending.lock().discard(signals, &mut shots);
     process.with_threads(|threads| {
         for task in threads {
             if let Some(thread) = task.user() {
-                thread.with_signals(|state| state.pending.discard(signals));
+                thread.with_signals(|state| state.pending.discard(signals, &mut shots));
             }
         }
     });
+    for Message { info, shot } in shots {
+        if let Some(shot) = shot {
+            process.drop_shot(shot, &info);
+        }
+    }
 }
 
 /// Tells the parent that `child` stopped or continued: a `SIGCHLD` unless
@@ -623,10 +719,7 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             continue;
         }
         let mask = thread.with_signals(|signals| signals.mask);
-        let taken = thread
-            .with_signals(|signals| signals.pending.take(mask))
-            .or_else(|| process.pending.lock().take(mask));
-        let Some(info) = taken else {
+        let Some(info) = take(thread, mask) else {
             break;
         };
         let signal = signal_of(&info);

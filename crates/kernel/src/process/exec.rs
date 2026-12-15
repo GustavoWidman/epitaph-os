@@ -46,6 +46,8 @@ pub fn execve(
         process.inherit_pid(thread);
     }
 
+    process.delete_timers();
+
     let old = thread.cred();
     let gained = old.changes_identity(&cred);
     // Another thread may have spread its filter to this one, and

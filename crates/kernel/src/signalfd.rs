@@ -11,7 +11,7 @@ use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::process::{
     current,
-    signal::{self, Restart, UNBLOCKABLE},
+    signal::{self, Restart, SI_TIMER, UNBLOCKABLE},
 };
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
@@ -51,6 +51,13 @@ fn record(info: &Siginfo) -> SignalfdSiginfo {
     let fault = matches!(info.si_signo, 4 | 5 | 7 | 8 | 11) && info.si_code > 0;
     if fault {
         out.ssi_addr = first;
+        return out;
+    }
+    if info.si_code == SI_TIMER {
+        out.ssi_tid = first as u32;
+        out.ssi_overrun = (first >> 32) as u32;
+        out.ssi_int = second as i32;
+        out.ssi_ptr = second;
         return out;
     }
     out.ssi_pid = first as u32;

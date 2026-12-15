@@ -1,5 +1,5 @@
-//! Resource limits, and the count of each user's threads that
-//! `RLIMIT_NPROC` bounds.
+//! Resource limits, and the counts of what each user has that some of them
+//! bound.
 
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::Ordering;
@@ -29,7 +29,7 @@ const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
 const RLIMIT_AS: usize = 9;
-const RLIMIT_SIGPENDING: usize = 11;
+pub(super) const RLIMIT_SIGPENDING: usize = 11;
 const RLIMIT_MSGQUEUE: usize = 12;
 pub const RLIMIT_NICE: usize = 13;
 const RLIMIT_RTPRIO: usize = 14;
@@ -41,45 +41,59 @@ const MIN_CORE: u64 = 4096;
 /// may run.
 const MEMORY_PER_THREAD: u64 = 128 << 10;
 
-/// How many threads run as each real user, zombies included.
-static THREADS: IrqSpinLock<BTreeMap<u32, u64>> = IrqSpinLock::new(BTreeMap::new());
+/// How many of something each real user has.
+pub(super) struct Census(IrqSpinLock<BTreeMap<u32, u64>>);
 
-/// One thread in the count of its real user.
-pub(super) struct Counted(u32);
+/// The threads, zombies included.
+pub(super) static THREADS: Census = Census::new();
+/// The timers of `timer_create`.
+pub(super) static TIMERS: Census = Census::new();
 
-impl Counted {
-    pub(super) fn new(uid: u32) -> Counted {
-        *THREADS.lock().entry(uid).or_insert(0) += 1;
-        Counted(uid)
+/// One in the count of its real user.
+pub(super) struct Counted {
+    uid: u32,
+    census: &'static Census,
+}
+
+impl Census {
+    const fn new() -> Census {
+        Census(IrqSpinLock::new(BTreeMap::new()))
     }
 
-    /// Counts one more thread of `uid`; `None` if that makes more than
-    /// `limit`.
-    fn within(uid: u32, limit: u64) -> Option<Counted> {
-        let mut threads = THREADS.lock();
-        let count = threads.entry(uid).or_insert(0);
+    /// Counts one more of `uid`; `None` if that makes more than `limit`.
+    pub(super) fn count(&'static self, uid: u32, limit: u64) -> Option<Counted> {
+        let mut users = self.0.lock();
+        let count = users.entry(uid).or_insert(0);
         if *count >= limit {
             return None;
         }
         *count += 1;
-        Some(Counted(uid))
+        Some(Counted { uid, census: self })
+    }
+
+    fn of(&self, uid: u32) -> u64 {
+        self.0.lock().get(&uid).copied().unwrap_or(0)
+    }
+}
+
+impl Counted {
+    /// One more thread of `uid`, whatever the limit.
+    pub(super) fn thread(uid: u32) -> Counted {
+        let counted = THREADS.count(uid, u64::MAX);
+        counted.expect("there are fewer threads than numbers")
     }
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        let mut threads = THREADS.lock();
-        if let Some(count) = threads.get_mut(&self.0) {
+        let mut users = self.census.0.lock();
+        if let Some(count) = users.get_mut(&self.uid) {
             *count -= 1;
             if *count == 0 {
-                threads.remove(&self.0);
+                users.remove(&self.uid);
             }
         }
     }
-}
-
-fn count_of(uid: u32) -> u64 {
-    THREADS.lock().get(&uid).copied().unwrap_or(0)
 }
 
 /// Counts the thread a caller with `cred` is about to make. `EAGAIN` past
@@ -89,9 +103,10 @@ pub(super) fn count_new_thread(process: &Process, cred: &Cred) -> Result<Counted
         || cred.capable(Capability::SysResource)
         || cred.capable(Capability::SysAdmin);
     if unlimited {
-        return Ok(Counted::new(cred.uid));
+        return Ok(Counted::thread(cred.uid));
     }
-    Counted::within(cred.uid, process.rlimit(RLIMIT_NPROC).rlim_cur).ok_or(Errno::EAGAIN)
+    let limit = process.rlimit(RLIMIT_NPROC).rlim_cur;
+    THREADS.count(cred.uid, limit).ok_or(Errno::EAGAIN)
 }
 
 /// The resource limits the first process starts with, as Linux sets them.
@@ -183,9 +198,9 @@ impl Thread {
     /// that user go over `RLIMIT_NPROC`, which its next `execve` finds.
     pub(super) fn count_as(&self, uid: u32) {
         let limit = self.process().rlimit(RLIMIT_NPROC).rlim_cur;
-        let over = uid != 0 && count_of(uid) > limit;
+        let over = uid != 0 && THREADS.of(uid) > limit;
         self.over_nproc.store(over, Ordering::Relaxed);
-        let old = self.counted.lock().replace(Counted::new(uid));
+        let old = self.counted.lock().replace(Counted::thread(uid));
         drop(old);
     }
 
@@ -194,7 +209,7 @@ impl Thread {
     pub(super) fn check_exec_limit(&self) -> Result<(), Errno> {
         let over = self.over_nproc.swap(false, Ordering::Relaxed);
         let limit = self.process().rlimit(RLIMIT_NPROC).rlim_cur;
-        if over && count_of(self.cred().uid) > limit {
+        if over && THREADS.of(self.cred().uid) > limit {
             return Err(Errno::EAGAIN);
         }
         Ok(())
