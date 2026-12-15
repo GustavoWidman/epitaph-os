@@ -12,6 +12,7 @@ mod gic;
 mod its;
 mod paging;
 mod platform;
+mod random;
 mod serial;
 mod signal;
 mod smp;

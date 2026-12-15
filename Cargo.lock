@@ -339,6 +339,7 @@ dependencies = [
  "gpt 0.59.0",
  "net",
  "nvme",
+ "random",
  "scsi",
  "spin",
  "tty",

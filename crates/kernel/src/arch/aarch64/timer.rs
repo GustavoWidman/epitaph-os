@@ -21,6 +21,14 @@ pub(super) fn ticks() -> u64 {
     ticks
 }
 
+/// [`ticks`] without waiting for what came before.
+#[inline(always)]
+pub(super) fn ticks_unordered() -> u64 {
+    let ticks: u64;
+    unsafe { asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack, preserves_flags)) };
+    ticks
+}
+
 pub(super) fn hz() -> u64 {
     let hz: u64;
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack, preserves_flags)) };
