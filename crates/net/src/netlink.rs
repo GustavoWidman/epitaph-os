@@ -1,0 +1,715 @@
+//! Netlink messages as `NETLINK_ROUTE` uses them: the header, the fixed
+//! bodies of links, addresses, routes and neighbors, and attributes.
+//!
+//! [`messages`] and [`attributes`] walk untrusted bytes. Every length is
+//! checked against what is left, and a walk ends at the first one that does
+//! not fit, as Linux's `nlmsg_ok` and `nla_ok` end theirs. A [`Writer`]
+//! builds messages within a limit and takes back one that passes it, which
+//! is how a dump fills one buffer after another.
+//!
+//! Numbers are in the host's order, as on every Linux.
+
+use alloc::vec::Vec;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// `NLMSG_HDRLEN`.
+pub const HEADER: usize = 16;
+/// `NLA_HDRLEN`.
+pub const ATTRIBUTE: usize = 4;
+/// The bits of an attribute's type that name it: `NLA_TYPE_MASK`.
+const TYPE_MASK: u16 = 0x3fff;
+
+/// Message types.
+pub mod kind {
+    pub const ERROR: u16 = 2;
+    pub const DONE: u16 = 3;
+    /// Types below this control netlink itself.
+    pub const MIN: u16 = 0x10;
+
+    pub const NEW_LINK: u16 = 16;
+    pub const GET_LINK: u16 = 18;
+    pub const SET_LINK: u16 = 19;
+    pub const NEW_ADDRESS: u16 = 20;
+    pub const DEL_ADDRESS: u16 = 21;
+    pub const GET_ADDRESS: u16 = 22;
+    pub const NEW_ROUTE: u16 = 24;
+    pub const DEL_ROUTE: u16 = 25;
+    pub const GET_ROUTE: u16 = 26;
+    pub const NEW_NEIGHBOR: u16 = 28;
+    pub const DEL_NEIGHBOR: u16 = 29;
+    pub const GET_NEIGHBOR: u16 = 30;
+    /// `RTM_MAX`: the last type `NETLINK_ROUTE` gives a meaning.
+    pub const MAX: u16 = 123;
+}
+
+/// Header flags, `NLM_F_*`.
+pub mod flags {
+    pub const REQUEST: u16 = 0x1;
+    pub const MULTI: u16 = 0x2;
+    pub const ACK: u16 = 0x4;
+    pub const ECHO: u16 = 0x8;
+    /// Of a get: either bit asks for a dump.
+    pub const DUMP: u16 = 0x300;
+    /// Of a new object.
+    pub const REPLACE: u16 = 0x100;
+    pub const EXCL: u16 = 0x200;
+    pub const CREATE: u16 = 0x400;
+    pub const APPEND: u16 = 0x800;
+    /// Of an acknowledgment: the request is not all there.
+    pub const CAPPED: u16 = 0x100;
+}
+
+/// Attributes of a link.
+pub mod ifla {
+    pub const ADDRESS: u16 = 1;
+    pub const BROADCAST: u16 = 2;
+    pub const IFNAME: u16 = 3;
+    pub const MTU: u16 = 4;
+    pub const QDISC: u16 = 6;
+    pub const STATS: u16 = 7;
+    pub const TXQLEN: u16 = 13;
+    pub const OPERSTATE: u16 = 16;
+    pub const LINKMODE: u16 = 17;
+    pub const STATS64: u16 = 23;
+    pub const GROUP: u16 = 27;
+    pub const EXT_MASK: u16 = 29;
+    pub const PROMISCUITY: u16 = 30;
+    pub const NUM_TX_QUEUES: u16 = 31;
+    pub const NUM_RX_QUEUES: u16 = 32;
+    pub const CARRIER: u16 = 33;
+    pub const MIN_MTU: u16 = 50;
+    pub const MAX_MTU: u16 = 51;
+    pub const ALLMULTI: u16 = 61;
+}
+
+/// Attributes of an address.
+pub mod ifa {
+    pub const ADDRESS: u16 = 1;
+    pub const LOCAL: u16 = 2;
+    pub const LABEL: u16 = 3;
+    pub const BROADCAST: u16 = 4;
+    pub const CACHEINFO: u16 = 6;
+    pub const FLAGS: u16 = 8;
+    pub const RT_PRIORITY: u16 = 9;
+    pub const PROTO: u16 = 11;
+}
+
+/// Attributes of a route.
+pub mod rta {
+    pub const DST: u16 = 1;
+    pub const SRC: u16 = 2;
+    pub const IIF: u16 = 3;
+    pub const OIF: u16 = 4;
+    pub const GATEWAY: u16 = 5;
+    pub const PRIORITY: u16 = 6;
+    pub const PREFSRC: u16 = 7;
+    pub const METRICS: u16 = 8;
+    pub const MULTIPATH: u16 = 9;
+    pub const CACHEINFO: u16 = 12;
+    pub const TABLE: u16 = 15;
+    pub const VIA: u16 = 18;
+    pub const PREF: u16 = 20;
+    pub const ENCAP: u16 = 22;
+    pub const EXPIRES: u16 = 23;
+    pub const NH_ID: u16 = 30;
+}
+
+/// Attributes of a neighbor.
+pub mod nda {
+    pub const DST: u16 = 1;
+    pub const LLADDR: u16 = 2;
+    pub const CACHEINFO: u16 = 3;
+    pub const PROBES: u16 = 4;
+    pub const IFINDEX: u16 = 8;
+}
+
+/// Multicast groups, `RTNLGRP_*`.
+pub mod group {
+    pub const LINK: u32 = 1;
+    pub const IPV4_ADDRESS: u32 = 5;
+    pub const IPV4_ROUTE: u32 = 7;
+    pub const IPV6_ADDRESS: u32 = 9;
+    pub const IPV6_ROUTE: u32 = 11;
+    /// `RTNLGRP_MAX`.
+    pub const MAX: u32 = 38;
+}
+
+/// Why a request's body or attribute is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// `EINVAL`: the body is shorter than its fixed part.
+    Truncated,
+    /// `ERANGE`: an attribute is shorter than its value.
+    Range,
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+/// The length `length` takes with its padding, `NLMSG_ALIGN`.
+const fn align(length: usize) -> usize {
+    (length + 3) & !3
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_ne_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
+fn half(bytes: &[u8], at: usize) -> u16 {
+    u16::from_ne_bytes([bytes[at], bytes[at + 1]])
+}
+
+/// `struct nlmsghdr`, without its length.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Header {
+    pub kind: u16,
+    pub flags: u16,
+    pub seq: u32,
+    pub port: u32,
+}
+
+/// A message as received.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Message<'a> {
+    pub header: Header,
+    /// The whole message, its header too, as an error quotes it.
+    pub whole: &'a [u8],
+}
+
+impl<'a> Message<'a> {
+    pub fn body(&self) -> &'a [u8] {
+        &self.whole[HEADER..]
+    }
+
+    /// The fixed part of the body, and the attributes after it.
+    pub fn parse<T: Body>(&self) -> Result<(T, &'a [u8])> {
+        let body = self.body();
+        let fixed = body.get(..T::LEN).ok_or(Error::Truncated)?;
+        Ok((T::parse(fixed), body.get(align(T::LEN)..).unwrap_or(&[])))
+    }
+}
+
+/// The messages in `bytes`, up to the first whose length is short of a
+/// header or past the end.
+pub fn messages(mut bytes: &[u8]) -> impl Iterator<Item = Message<'_>> {
+    core::iter::from_fn(move || {
+        if bytes.len() < HEADER {
+            return None;
+        }
+        let length = word(bytes, 0) as usize;
+        if length < HEADER || length > bytes.len() {
+            return None;
+        }
+        let whole = &bytes[..length];
+        bytes = bytes.get(align(length)..).unwrap_or(&[]);
+        Some(Message {
+            header: Header {
+                kind: half(whole, 4),
+                flags: half(whole, 6),
+                seq: word(whole, 8),
+                port: word(whole, 12),
+            },
+            whole,
+        })
+    })
+}
+
+/// The attributes in `bytes` with their types, up to the first whose length
+/// is short of a header or past the end.
+pub fn attributes(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    core::iter::from_fn(move || {
+        if bytes.len() < ATTRIBUTE {
+            return None;
+        }
+        let length = usize::from(half(bytes, 0));
+        if length < ATTRIBUTE || length > bytes.len() {
+            return None;
+        }
+        let attribute = (half(bytes, 2) & TYPE_MASK, &bytes[ATTRIBUTE..length]);
+        bytes = bytes.get(align(length)..).unwrap_or(&[]);
+        Some(attribute)
+    })
+}
+
+/// The attributes of one message, to look up by type.
+#[derive(Clone, Copy, Debug)]
+pub struct Attributes<'a>(&'a [u8]);
+
+impl<'a> Attributes<'a> {
+    pub fn new(bytes: &'a [u8]) -> Attributes<'a> {
+        Attributes(bytes)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u16, &'a [u8])> {
+        attributes(self.0)
+    }
+
+    /// The value of attribute `kind`: the last one's when there are several.
+    pub fn get(&self, kind: u16) -> Option<&'a [u8]> {
+        self.iter()
+            .filter(|&(found, _)| found == kind)
+            .map(|(_, value)| value)
+            .last()
+    }
+
+    /// The first `N` bytes of attribute `kind`.
+    pub fn array<const N: usize>(&self, kind: u16) -> Result<Option<[u8; N]>> {
+        self.get(kind)
+            .map(|value| value.first_chunk().copied().ok_or(Error::Range))
+            .transpose()
+    }
+
+    pub fn u32(&self, kind: u16) -> Result<Option<u32>> {
+        Ok(self.array(kind)?.map(u32::from_ne_bytes))
+    }
+
+    /// Attribute `kind` as an IPv6 address if `v6`, else an IPv4 one.
+    pub fn ip(&self, kind: u16, v6: bool) -> Result<Option<IpAddr>> {
+        Ok(if v6 {
+            self.array::<16>(kind)?.map(|a| Ipv6Addr::from(a).into())
+        } else {
+            self.array::<4>(kind)?.map(|a| Ipv4Addr::from(a).into())
+        })
+    }
+
+    /// Attribute `kind` as a string, up to its first zero.
+    pub fn string(&self, kind: u16) -> Option<&'a [u8]> {
+        let value = self.get(kind)?;
+        value.split(|&byte| byte == 0).next()
+    }
+}
+
+/// The fixed part of a message's body.
+pub trait Body: Sized {
+    const LEN: usize;
+
+    /// Reads the body at the front of `bytes`, at least `LEN` of them.
+    fn parse(bytes: &[u8]) -> Self;
+    /// Appends the body to `out`.
+    fn emit(&self, out: &mut Vec<u8>);
+}
+
+/// `struct ifinfomsg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkBody {
+    pub family: u8,
+    pub hardware: u16,
+    pub index: i32,
+    pub flags: u32,
+    pub change: u32,
+}
+
+impl Body for LinkBody {
+    const LEN: usize = 16;
+
+    fn parse(bytes: &[u8]) -> LinkBody {
+        LinkBody {
+            family: bytes[0],
+            hardware: half(bytes, 2),
+            index: word(bytes, 4) as i32,
+            flags: word(bytes, 8),
+            change: word(bytes, 12),
+        }
+    }
+
+    fn emit(&self, out: &mut Vec<u8>) {
+        out.extend([self.family, 0]);
+        out.extend(self.hardware.to_ne_bytes());
+        out.extend(self.index.to_ne_bytes());
+        out.extend(self.flags.to_ne_bytes());
+        out.extend(self.change.to_ne_bytes());
+    }
+}
+
+/// `struct ifaddrmsg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AddressBody {
+    pub family: u8,
+    pub prefix_len: u8,
+    pub flags: u8,
+    pub scope: u8,
+    pub index: u32,
+}
+
+impl Body for AddressBody {
+    const LEN: usize = 8;
+
+    fn parse(bytes: &[u8]) -> AddressBody {
+        AddressBody {
+            family: bytes[0],
+            prefix_len: bytes[1],
+            flags: bytes[2],
+            scope: bytes[3],
+            index: word(bytes, 4),
+        }
+    }
+
+    fn emit(&self, out: &mut Vec<u8>) {
+        out.extend([self.family, self.prefix_len, self.flags, self.scope]);
+        out.extend(self.index.to_ne_bytes());
+    }
+}
+
+/// `struct rtmsg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteBody {
+    pub family: u8,
+    pub dst_len: u8,
+    pub src_len: u8,
+    pub tos: u8,
+    pub table: u8,
+    pub protocol: u8,
+    pub scope: u8,
+    pub kind: u8,
+    pub flags: u32,
+}
+
+impl Body for RouteBody {
+    const LEN: usize = 12;
+
+    fn parse(bytes: &[u8]) -> RouteBody {
+        RouteBody {
+            family: bytes[0],
+            dst_len: bytes[1],
+            src_len: bytes[2],
+            tos: bytes[3],
+            table: bytes[4],
+            protocol: bytes[5],
+            scope: bytes[6],
+            kind: bytes[7],
+            flags: word(bytes, 8),
+        }
+    }
+
+    fn emit(&self, out: &mut Vec<u8>) {
+        out.extend([self.family, self.dst_len, self.src_len, self.tos]);
+        out.extend([self.table, self.protocol, self.scope, self.kind]);
+        out.extend(self.flags.to_ne_bytes());
+    }
+}
+
+/// `struct ndmsg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NeighborBody {
+    pub family: u8,
+    pub index: i32,
+    pub state: u16,
+    pub flags: u8,
+    pub kind: u8,
+}
+
+impl Body for NeighborBody {
+    const LEN: usize = 12;
+
+    fn parse(bytes: &[u8]) -> NeighborBody {
+        NeighborBody {
+            family: bytes[0],
+            index: word(bytes, 4) as i32,
+            state: half(bytes, 8),
+            flags: bytes[10],
+            kind: bytes[11],
+        }
+    }
+
+    fn emit(&self, out: &mut Vec<u8>) {
+        out.extend([self.family, 0, 0, 0]);
+        out.extend(self.index.to_ne_bytes());
+        out.extend(self.state.to_ne_bytes());
+        out.extend([self.flags, self.kind]);
+    }
+}
+
+/// Messages in a buffer of limited length.
+pub struct Writer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Writer {
+    pub fn new(limit: usize) -> Writer {
+        Writer {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    /// Adds a message of `body` and the attributes `fill` gives it. False,
+    /// and nothing added, when it does not fit after those there are; the
+    /// first message fits whatever its length.
+    pub fn message(
+        &mut self,
+        header: Header,
+        body: &impl Body,
+        fill: impl FnOnce(&mut AttributeWriter),
+    ) -> bool {
+        self.raw(header, |bytes| {
+            body.emit(bytes);
+            fill(&mut AttributeWriter(bytes));
+        })
+    }
+
+    /// Adds an acknowledgment of `request` to port `header.port` with
+    /// `error`, zero for success. One of a failure quotes the whole request
+    /// unless `capped`.
+    pub fn acknowledge(&mut self, port: u32, request: &Message, error: i32, capped: bool) {
+        let quote = error != 0 && !capped;
+        let header = Header {
+            kind: kind::ERROR,
+            flags: if quote { 0 } else { flags::CAPPED },
+            seq: request.header.seq,
+            port,
+        };
+        self.raw(header, |bytes| {
+            bytes.extend((-error).to_ne_bytes());
+            let length = if quote { request.whole.len() } else { HEADER };
+            bytes.extend_from_slice(&request.whole[..length]);
+        });
+    }
+
+    /// Ends a dump: `NLMSG_DONE` with no error.
+    pub fn done(&mut self, seq: u32, port: u32) -> bool {
+        let header = Header {
+            kind: kind::DONE,
+            flags: flags::MULTI,
+            seq,
+            port,
+        };
+        self.raw(header, |bytes| bytes.extend(0i32.to_ne_bytes()))
+    }
+
+    fn raw(&mut self, header: Header, fill: impl FnOnce(&mut Vec<u8>)) -> bool {
+        let start = self.bytes.len();
+        self.bytes.extend([0; 4]);
+        self.bytes.extend(header.kind.to_ne_bytes());
+        self.bytes.extend(header.flags.to_ne_bytes());
+        self.bytes.extend(header.seq.to_ne_bytes());
+        self.bytes.extend(header.port.to_ne_bytes());
+        fill(&mut self.bytes);
+        let length = self.bytes.len() - start;
+        self.bytes.resize(start + align(length), 0);
+        if start != 0 && self.bytes.len() > self.limit {
+            self.bytes.truncate(start);
+            return false;
+        }
+        self.bytes[start..start + 4].copy_from_slice(&(length as u32).to_ne_bytes());
+        true
+    }
+}
+
+/// Adds attributes to a message.
+pub struct AttributeWriter<'a>(&'a mut Vec<u8>);
+
+impl AttributeWriter<'_> {
+    pub fn bytes(&mut self, kind: u16, value: &[u8]) {
+        let length = (ATTRIBUTE + value.len()) as u16;
+        self.0.extend(length.to_ne_bytes());
+        self.0.extend(kind.to_ne_bytes());
+        self.0.extend_from_slice(value);
+        self.0.resize(align(self.0.len()), 0);
+    }
+
+    pub fn u8(&mut self, kind: u16, value: u8) {
+        self.bytes(kind, &[value]);
+    }
+
+    pub fn u32(&mut self, kind: u16, value: u32) {
+        self.bytes(kind, &value.to_ne_bytes());
+    }
+
+    /// Words in a row, such as a `struct ifa_cacheinfo`.
+    pub fn words(&mut self, kind: u16, values: &[u32]) {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        self.bytes(kind, &bytes);
+    }
+
+    pub fn ip(&mut self, kind: u16, value: IpAddr) {
+        match value {
+            IpAddr::V4(v4) => self.bytes(kind, &v4.octets()),
+            IpAddr::V6(v6) => self.bytes(kind, &v6.octets()),
+        }
+    }
+
+    /// A string with the zero that ends it.
+    pub fn string(&mut self, kind: u16, value: &[u8]) {
+        let mut bytes = Vec::with_capacity(value.len() + 1);
+        bytes.extend_from_slice(value);
+        bytes.push(0);
+        self.bytes(kind, &bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    const REQUEST: Header = Header {
+        kind: kind::NEW_ADDRESS,
+        flags: flags::REQUEST | flags::ACK,
+        seq: 7,
+        port: 42,
+    };
+
+    fn address(limit: usize, count: usize) -> (Vec<u8>, usize) {
+        let mut writer = Writer::new(limit);
+        let body = AddressBody {
+            family: 2,
+            prefix_len: 24,
+            flags: 0x80,
+            scope: 253,
+            index: 2,
+        };
+        let written = (0..count)
+            .take_while(|_| {
+                writer.message(REQUEST, &body, |out| {
+                    out.ip(ifa::LOCAL, Ipv4Addr::new(10, 0, 2, 15).into());
+                    out.string(ifa::LABEL, b"eth0");
+                    out.u8(ifa::PROTO, 3);
+                    out.words(ifa::CACHEINFO, &[1, 2]);
+                })
+            })
+            .count();
+        (writer.into_bytes(), written)
+    }
+
+    #[test]
+    fn messages_round_trip() {
+        let (bytes, written) = address(usize::MAX, 2);
+        assert_eq!(written, 2);
+        assert_eq!(bytes.len() % 4, 0);
+        let parsed: Vec<Message> = messages(&bytes).collect();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], parsed[1]);
+        assert_eq!(parsed[0].header, REQUEST);
+        let (body, rest) = parsed[0].parse::<AddressBody>().unwrap();
+        assert_eq!((body.prefix_len, body.scope, body.index), (24, 253, 2));
+        let attributes = Attributes::new(rest);
+        let local = attributes.ip(ifa::LOCAL, false).unwrap();
+        assert_eq!(local, Some(Ipv4Addr::new(10, 0, 2, 15).into()));
+        assert_eq!(attributes.string(ifa::LABEL), Some(&b"eth0"[..]));
+        assert_eq!(attributes.get(ifa::PROTO), Some(&[3][..]));
+        assert_eq!(attributes.get(ifa::ADDRESS), None);
+        assert_eq!(attributes.u32(ifa::FLAGS), Ok(None));
+        assert_eq!(attributes.u32(ifa::CACHEINFO), Ok(Some(1)));
+        assert_eq!(attributes.u32(ifa::PROTO), Err(Error::Range));
+        assert_eq!(attributes.ip(ifa::LOCAL, true), Err(Error::Range));
+    }
+
+    #[test]
+    fn bodies_round_trip() {
+        fn check<T: Body + PartialEq + core::fmt::Debug>(body: T) {
+            let mut bytes = Vec::new();
+            body.emit(&mut bytes);
+            assert_eq!(bytes.len(), T::LEN);
+            assert_eq!(T::parse(&bytes), body);
+        }
+        check(LinkBody {
+            family: 1,
+            hardware: 772,
+            index: -3,
+            flags: 0x10043,
+            change: 0xffff_ffff,
+        });
+        check(AddressBody {
+            family: 10,
+            prefix_len: 64,
+            flags: 2,
+            scope: 253,
+            index: 9,
+        });
+        check(RouteBody {
+            family: 2,
+            dst_len: 24,
+            src_len: 1,
+            tos: 8,
+            table: 254,
+            protocol: 3,
+            scope: 253,
+            kind: 1,
+            flags: 0x200,
+        });
+        check(NeighborBody {
+            family: 2,
+            index: 2,
+            state: 0x40,
+            flags: 0x80,
+            kind: 1,
+        });
+    }
+
+    #[test]
+    fn a_writer_takes_back_what_passes_its_limit() {
+        let (one, _) = address(usize::MAX, 1);
+        let (bytes, written) = address(one.len() * 3 + 1, 10);
+        assert_eq!(written, 3);
+        assert_eq!(bytes.len(), one.len() * 3);
+        assert_eq!(messages(&bytes).count(), 3);
+        // The first goes in however long, or a dump would never end.
+        assert_eq!(address(1, 10).1, 1);
+    }
+
+    #[test]
+    fn acknowledgments() {
+        let (bytes, _) = address(usize::MAX, 1);
+        let request = messages(&bytes).next().unwrap();
+        let ack = |error, capped| {
+            let mut writer = Writer::new(usize::MAX);
+            writer.acknowledge(42, &request, error, capped);
+            writer.into_bytes()
+        };
+        for (error, capped, quoted) in [
+            (0, false, HEADER),
+            (17, false, bytes.len()),
+            (17, true, HEADER),
+        ] {
+            let bytes_out = ack(error, capped);
+            let message = messages(&bytes_out).next().unwrap();
+            assert_eq!(message.header.kind, kind::ERROR);
+            assert_eq!((message.header.seq, message.header.port), (7, 42));
+            assert_eq!(message.header.flags & flags::CAPPED != 0, quoted == HEADER);
+            assert_eq!(word(message.body(), 0) as i32, -error);
+            assert_eq!(&message.body()[4..], &bytes[..quoted]);
+        }
+    }
+
+    #[test]
+    fn walks_end_at_a_bad_length() {
+        let (good, _) = address(usize::MAX, 1);
+        // Zero, shorter than a header, and past the end.
+        for length in [0u32, 15, good.len() as u32 + 1, u32::MAX] {
+            let mut bytes = [good.clone(), good.clone()].concat();
+            let second = good.len();
+            bytes[second..second + 4].copy_from_slice(&length.to_ne_bytes());
+            assert_eq!(messages(&bytes).count(), 1, "{length}");
+        }
+        assert_eq!(messages(&good[..HEADER - 1]).count(), 0);
+        for length in [0u16, 3, 9, u16::MAX] {
+            let mut bytes = vec![8, 0, 1, 0, 1, 2, 3, 4, 0, 0, 2, 0, 5, 6, 7, 8];
+            bytes[8..10].copy_from_slice(&length.to_ne_bytes());
+            let found: Vec<_> = attributes(&bytes).collect();
+            assert_eq!(found, [(1, &[1u8, 2, 3, 4][..])], "{length}");
+        }
+        // The last one's padding may be missing, and an empty one is none.
+        let last = [5, 0, 1, 0, 9];
+        assert_eq!(attributes(&last).collect::<Vec<_>>(), [(1, &[9u8][..])]);
+        let empty = [4, 0, 1, 0];
+        assert_eq!(attributes(&empty).collect::<Vec<_>>(), [(1, &[][..])]);
+        // The flags of nested and big-endian attributes are no part of the
+        // type, and the last of two wins.
+        let twice = [5, 0, 1, 0xc0, 1, 0, 0, 0, 5, 0, 1, 0, 2, 0, 0, 0];
+        assert_eq!(Attributes::new(&twice).get(1), Some(&[2][..]));
+        let short = messages(&good).next().unwrap();
+        let short = Message {
+            whole: &short.whole[..HEADER + 7],
+            ..short
+        };
+        assert_eq!(short.parse::<AddressBody>().err(), Some(Error::Truncated));
+    }
+}

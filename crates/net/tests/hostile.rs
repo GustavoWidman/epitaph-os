@@ -325,3 +325,79 @@ fn floods_stay_within_the_bounds() {
     assert!(cache.is_empty());
     assert_eq!(cache.next_deadline(), None);
 }
+
+/// Reads every message and attribute of `bytes` as a request is read, and
+/// counts them.
+fn read_netlink(bytes: &[u8]) -> usize {
+    use net::netlink::{
+        messages, AddressBody, Attributes, LinkBody, Message, NeighborBody, RouteBody,
+    };
+    fn read<T: net::netlink::Body>(message: &Message) -> usize {
+        let Ok((_, rest)) = message.parse::<T>() else {
+            return 0;
+        };
+        let attributes = Attributes::new(rest);
+        for (kind, value) in attributes.iter() {
+            assert!(value.len() < rest.len());
+            assert!(attributes.get(kind).is_some());
+            for v6 in [false, true] {
+                let _ = attributes.ip(kind, v6);
+            }
+            let _ = attributes.u32(kind);
+            let _ = attributes.string(kind);
+        }
+        attributes.iter().count()
+    }
+    messages(bytes)
+        .map(|message| {
+            1 + read::<LinkBody>(&message)
+                + read::<AddressBody>(&message)
+                + read::<RouteBody>(&message)
+                + read::<NeighborBody>(&message)
+        })
+        .sum()
+}
+
+#[test]
+fn netlink_requests() {
+    use net::netlink::{flags, ifa, kind, AddressBody, Header, Writer};
+    let mut writer = Writer::new(usize::MAX);
+    for seq in 0..4 {
+        let header = Header {
+            kind: kind::NEW_ADDRESS,
+            flags: flags::REQUEST,
+            seq,
+            port: 0,
+        };
+        writer.message(header, &AddressBody::default(), |out| {
+            out.ip(ifa::LOCAL, HOST_V4.into());
+            out.string(ifa::LABEL, b"eth0:1");
+            out.ip(ifa::ADDRESS, host_v6().into());
+            out.bytes(99, &[]);
+        });
+    }
+    let sample = writer.into_bytes();
+    let whole = read_netlink(&sample);
+    assert!(whole > 4);
+    for length in 0..sample.len() {
+        assert!(read_netlink(&sample[..length]) <= whole);
+    }
+    let mut rng = Rng::new(11);
+    for _ in 0..20_000 {
+        let mut bytes = sample.clone();
+        for _ in 0..1 + rng.below(6) {
+            let at = rng.below(bytes.len() as u64) as usize;
+            // Lengths of zero, one, and all ones are the likeliest to slip
+            // through a check.
+            bytes[at] = match rng.below(4) {
+                0 => 0,
+                1 => 1,
+                2 => 0xff,
+                _ => rng.next() as u8,
+            };
+        }
+        bytes.truncate(rng.below(bytes.len() as u64 + 1) as usize);
+        // Every message takes 16 bytes and every attribute 4.
+        assert!(read_netlink(&bytes) <= bytes.len());
+    }
+}
