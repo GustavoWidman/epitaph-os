@@ -171,6 +171,7 @@ pub(crate) fn qemu_command(
     command.args(disks);
     command.args(cpu_args(cpus));
     command.args(EXIT_WITH_XTASK);
+    command.args(NO_BOOT_MENU);
     Ok(command)
 }
 
@@ -195,6 +196,10 @@ pub(crate) fn boot_disk_args(target: Target, image_path: &Path) -> Result<Vec<St
 /// QEMU exits when xtask does, however it dies: a killed xtask runs none of
 /// its own cleanup.
 const EXIT_WITH_XTASK: [&str; 2] = ["-run-with", "exit-with-parent=on"];
+
+/// The aarch64 firmware otherwise waits five seconds for a key that opens its
+/// menu.
+const NO_BOOT_MENU: [&str; 2] = ["-boot", "menu=on,splash-time=0"];
 
 /// `cpus` vCPUs, each on its own host thread, so that guest threads on
 /// different CPUs run in parallel.
