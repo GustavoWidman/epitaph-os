@@ -328,7 +328,6 @@ impl Service {
             }
             "RuntimeMaxSec" => self.runtime_max = timeout(value)?,
             "RuntimeRandomizedExtraSec"
-            | "OOMPolicy"
             | "OpenFile"
             | "USBFunctionDescriptors"
             | "USBFunctionStrings"

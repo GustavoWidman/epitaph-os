@@ -1,0 +1,6 @@
+[Unit]
+Description=Holds what has limits
+
+[Slice]
+MemoryMax=256M
+TasksMax=20

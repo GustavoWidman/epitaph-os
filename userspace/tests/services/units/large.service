@@ -1,0 +1,6 @@
+[Unit]
+Description=Uses much memory for a moment
+
+[Service]
+Type=oneshot
+ExecStart=/bin/dd if=/dev/zero of=/dev/null bs=80M count=1

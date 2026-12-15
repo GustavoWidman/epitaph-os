@@ -107,6 +107,8 @@ fn unit_text(random: &mut Random, index: usize) -> String {
             text += &format!("Restart={}\n", random.pick(&restart));
             let mode = ["control-group", "control-group", "mixed", "process", "none"];
             text += &format!("KillMode={}\n", random.pick(&mode));
+            let policy = ["stop", "stop", "kill", "continue"];
+            text += &format!("OOMPolicy={}\n", random.pick(&policy));
             text += &format!("ExecStart={}\n", random.pick(&COMMANDS));
             for key in [
                 "ExecCondition",
@@ -145,7 +147,7 @@ fn unit_text(random: &mut Random, index: usize) -> String {
 
 fn random_event(world: &mut World, random: &mut Random) {
     let target = Name::new(&name(random.below(NAMES)));
-    match random.below(13) {
+    match random.below(14) {
         0..=3 => {
             let request = *random.pick(&[
                 Request::Start,
@@ -223,6 +225,16 @@ fn random_event(world: &mut World, random: &mut Random) {
             let text = unit_text(random, index);
             world.tree.unit(&name(index), &text);
             world.event(Event::DaemonReload);
+        }
+        12 => {
+            if !world.processes.is_empty() {
+                let process = random.pick(&world.processes);
+                let (unit, pid) = (process.unit, process.pid);
+                match random.one_in(2) {
+                    true => world.starve(pid),
+                    false => world.event(Event::Starved { unit }),
+                }
+            }
         }
         _ => {
             world.holds = random.one_in(2);

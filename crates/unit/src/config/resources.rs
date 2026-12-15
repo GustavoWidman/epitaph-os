@@ -1,0 +1,359 @@
+//! What a unit may use of the machine: the settings `systemd.resource-control(5)`
+//! describes, which the kernel keeps through the unit's cgroup.
+
+use super::{flag, span, Outcome};
+use crate::name::Kind;
+use crate::specifier::Host;
+use crate::value::{self, Usec, INFINITY, MSEC, SEC};
+
+/// A part of the kernel that limits and counts one kind of resource. A group
+/// has one if every group above hands it down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Controller {
+    Cpu,
+    Memory,
+    Pids,
+}
+
+impl Controller {
+    pub const ALL: [Controller; 3] = [Controller::Cpu, Controller::Memory, Controller::Pids];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Controller::Cpu => "cpu",
+            Controller::Memory => "memory",
+            Controller::Pids => "pids",
+        }
+    }
+}
+
+/// `OOMPolicy=`: what becomes of a service when the kernel ends one of its
+/// processes for lack of memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OomPolicy {
+    Continue,
+    Stop,
+    /// The kernel ends the others along with it.
+    Kill,
+}
+
+impl OomPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OomPolicy::Continue => "continue",
+            OomPolicy::Stop => "stop",
+            OomPolicy::Kill => "kill",
+        }
+    }
+}
+
+/// The limits of a unit's cgroup. [`INFINITY`] is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resources {
+    /// The part of the CPUs it gets when others want them too, of 100 each.
+    pub cpu_weight: Option<u64>,
+    /// The CPU time it gets per second.
+    pub cpu_quota: Usec,
+    /// How often it gets its part of that.
+    pub cpu_period: Usec,
+    /// Where its memory is reclaimed and its processes slowed down.
+    pub memory_high: u64,
+    /// Where its processes end.
+    pub memory_max: u64,
+    pub memory_accounting: bool,
+    /// How many processes and threads it may have, if the unit says.
+    pub tasks_max: Option<u64>,
+    pub tasks_accounting: bool,
+    /// The controllers the unit gets to divide its group with, if that is
+    /// left to it.
+    pub delegate: Option<Vec<Controller>>,
+    /// The group below its own that its main process is put in.
+    pub subgroup: Option<String>,
+    oom_policy: Option<OomPolicy>,
+}
+
+impl Default for Resources {
+    fn default() -> Resources {
+        Resources {
+            cpu_weight: None,
+            cpu_quota: INFINITY,
+            cpu_period: 100 * MSEC,
+            memory_high: INFINITY,
+            memory_max: INFINITY,
+            memory_accounting: true,
+            tasks_max: None,
+            tasks_accounting: true,
+            delegate: None,
+            subgroup: None,
+            oom_policy: None,
+        }
+    }
+}
+
+/// The settings for which the kernel has no controller, or the manager does
+/// nothing. The unit runs without them.
+pub const NOT_APPLIED: &[&str] = &[
+    "AllowedCPUs",
+    "AllowedMemoryNodes",
+    "BPFProgram",
+    "CoredumpReceive",
+    "DefaultMemoryLow",
+    "DefaultMemoryMin",
+    "DelegateNamespaces",
+    "DeviceAllow",
+    "DevicePolicy",
+    "DisableControllers",
+    "IOAccounting",
+    "IODeviceLatencyTargetSec",
+    "IODeviceWeight",
+    "IOReadBandwidthMax",
+    "IOReadIOPSMax",
+    "IOWeight",
+    "IOWriteBandwidthMax",
+    "IOWriteIOPSMax",
+    "IPAccounting",
+    "IPAddressAllow",
+    "IPAddressDeny",
+    "IPEgressFilterPath",
+    "IPIngressFilterPath",
+    "ManagedOOMMemoryPressure",
+    "ManagedOOMMemoryPressureDurationSec",
+    "ManagedOOMMemoryPressureLimit",
+    "ManagedOOMPreference",
+    "ManagedOOMSwap",
+    "MemoryLow",
+    "MemoryMin",
+    "MemoryPressureThresholdSec",
+    "MemoryPressureWatch",
+    "NFTSet",
+    "RestrictNetworkInterfaces",
+    "SocketBindAllow",
+    "SocketBindDeny",
+    "StartupAllowedCPUs",
+    "StartupAllowedMemoryNodes",
+    "StartupCPUWeight",
+    "StartupIOWeight",
+    "StartupMemoryHigh",
+    "StartupMemoryLow",
+    "StartupMemoryMax",
+];
+
+impl Resources {
+    /// Applies `key`, if it is one of the resource controls of `kind`.
+    pub(super) fn set(
+        &mut self,
+        key: &str,
+        value: &str,
+        kind: Kind,
+        host: &Host,
+    ) -> Result<Outcome, String> {
+        if NOT_APPLIED.binary_search(&key).is_ok() {
+            return Ok(match super::asks_nothing(value) {
+                true => Outcome::Applied,
+                false => Outcome::NotApplied,
+            });
+        }
+        let memory = |value: &str| match amount(value, host.memory) {
+            Some(INFINITY) => Ok(INFINITY),
+            Some(bytes) if bytes >= PAGE => Ok(bytes / PAGE * PAGE),
+            Some(_) => Err("less than a page".to_string()),
+            None => Err("not an amount of memory".to_string()),
+        };
+        match key {
+            "CPUWeight" => {
+                self.cpu_weight = match value {
+                    "" => None,
+                    "idle" => return Ok(Outcome::NotApplied),
+                    _ => {
+                        let weight = value.parse().ok();
+                        let valid = weight.filter(|weight| (1..=10_000).contains(weight));
+                        Some(valid.ok_or("not a weight from 1 to 10000")?)
+                    }
+                };
+            }
+            "CPUQuota" => {
+                self.cpu_quota = match value {
+                    "" => INFINITY,
+                    _ => {
+                        let share = value::share(value).filter(|share| *share > 0);
+                        share.ok_or("not a percentage above 0")? * (SEC / 10_000)
+                    }
+                };
+            }
+            "CPUQuotaPeriodSec" => {
+                self.cpu_period = match value {
+                    "" => Resources::default().cpu_period,
+                    _ => span(value)?.clamp(MSEC, SEC),
+                };
+            }
+            // The scheduler counts it for every group.
+            "CPUAccounting" => drop(flag(value)?),
+            "MemoryHigh" => self.memory_high = memory(value)?,
+            "MemoryMax" => self.memory_max = memory(value)?,
+            "MemoryAccounting" => self.memory_accounting = flag(value)?,
+            // No limit of swap space is exceeded where there is none.
+            "MemorySwapMax"
+            | "MemoryZSwapMax"
+            | "MemoryZSwapWriteback"
+            | "StartupMemorySwapMax"
+            | "StartupMemoryZSwapMax" => {}
+            "TasksMax" => {
+                self.tasks_max = match value {
+                    "" => None,
+                    _ => {
+                        let tasks = match value.ends_with('%') {
+                            true => amount(value, host.tasks),
+                            false if value == "infinity" => Some(INFINITY),
+                            false => value.parse().ok(),
+                        };
+                        let valid = tasks.filter(|tasks| *tasks > 0);
+                        Some(valid.ok_or("not a number of tasks")?)
+                    }
+                };
+            }
+            "TasksAccounting" => self.tasks_accounting = flag(value)?,
+            "OOMPolicy" if kind == Kind::Service => {
+                self.oom_policy = Some(match value {
+                    "continue" => OomPolicy::Continue,
+                    "stop" => OomPolicy::Stop,
+                    "kill" => OomPolicy::Kill,
+                    _ => return Err("not continue, stop or kill".to_string()),
+                });
+            }
+            "Delegate" if kind == Kind::Service => return self.set_delegate(value),
+            "DelegateSubgroup" if kind == Kind::Service => {
+                let taken = ["cgroup", "cpu", "memory", "pids", "io", "irq", "misc"];
+                let prefix = value.split_once('.').map(|(prefix, _)| prefix);
+                let valid = !value.contains('/')
+                    && !matches!(value, "." | ".." | CONTROL)
+                    && !prefix.is_some_and(|prefix| taken.contains(&prefix));
+                if !valid {
+                    return Err("not the name of a group".to_string());
+                }
+                self.subgroup = Some(value.to_string()).filter(|name| !name.is_empty());
+            }
+            _ => return Ok(Outcome::Unknown),
+        }
+        Ok(Outcome::Applied)
+    }
+
+    fn set_delegate(&mut self, value: &str) -> Result<Outcome, String> {
+        if value.is_empty() {
+            self.delegate = Some(Vec::new());
+            return Ok(Outcome::Applied);
+        }
+        if let Some(all) = value::boolean(value) {
+            self.delegate = all.then(|| Controller::ALL.to_vec());
+            return Ok(Outcome::Applied);
+        }
+        let controllers = self.delegate.get_or_insert_default();
+        let mut missing = Vec::new();
+        for name in value.split_whitespace() {
+            match Controller::ALL.into_iter().find(|it| it.as_str() == name) {
+                Some(controller) if controllers.contains(&controller) => {}
+                Some(controller) => controllers.push(controller),
+                None => missing.push(name),
+            }
+        }
+        match missing.is_empty() {
+            true => Ok(Outcome::Applied),
+            false => Ok(Outcome::Partly(format!(
+                "no such controllers: {}",
+                missing.join(" ")
+            ))),
+        }
+    }
+
+    /// Fills in what the unit leaves to the manager: 15% of the tasks the
+    /// machine can have, so one unit cannot take them all.
+    pub(super) fn settle(&mut self, kind: Kind, host: &Host) {
+        if kind != Kind::Slice && host.tasks > 0 {
+            let most = host.tasks * 15 / 100;
+            self.tasks_max.get_or_insert(most.max(1));
+        }
+    }
+
+    pub fn oom_policy(&self) -> OomPolicy {
+        // Who divides its group knows which part of it ran out.
+        self.oom_policy.unwrap_or(match self.delegate {
+            Some(_) => OomPolicy::Continue,
+            None => OomPolicy::Stop,
+        })
+    }
+
+    /// The group below the unit's own for a process: none but for a unit that
+    /// divides its group, where only the groups without others below may have
+    /// processes.
+    pub fn subgroup(&self, main: bool) -> Option<&str> {
+        self.delegate.as_ref()?;
+        match main {
+            true => self.subgroup.as_deref(),
+            false => Some(CONTROL),
+        }
+    }
+
+    /// The controllers that the unit's group needs.
+    pub fn controllers(&self) -> Vec<Controller> {
+        let delegated = self.delegate.as_deref().unwrap_or_default();
+        let limited = |files: &[&str]| {
+            let none = Resources::default().files();
+            let mut own = self.files().into_iter().zip(none);
+            own.any(|(own, none)| own != none && files.contains(&own.0))
+        };
+        let needs = |controller| match controller {
+            Controller::Cpu => self.cpu_weight.is_some() || limited(&["cpu.max"]),
+            Controller::Memory => {
+                let files = ["memory.high", "memory.max", "memory.oom.group"];
+                self.memory_accounting || limited(&files)
+            }
+            Controller::Pids => self.tasks_accounting || limited(&["pids.max"]),
+        };
+        let all = Controller::ALL.into_iter();
+        all.filter(|it| delegated.contains(it) || needs(*it))
+            .collect()
+    }
+
+    /// What the files of the unit's group have to say. Without any setting
+    /// that is what those of a new group do.
+    pub fn files(&self) -> [(&'static str, String); 6] {
+        let limit = |limit: u64| match limit {
+            INFINITY => "max".to_string(),
+            limit => limit.to_string(),
+        };
+        let quota = match self.cpu_quota {
+            INFINITY => format!("max {}", self.cpu_period),
+            quota => {
+                // The kernel hands out 1 ms and more.
+                let least = (MSEC * SEC).div_ceil(quota).min(SEC);
+                let period = self.cpu_period.max(least);
+                format!("{} {period}", (quota * period / SEC).max(MSEC))
+            }
+        };
+        let together = self.oom_policy() == OomPolicy::Kill;
+        [
+            ("cpu.weight", self.cpu_weight.unwrap_or(100).to_string()),
+            ("cpu.max", quota),
+            ("memory.high", limit(self.memory_high)),
+            ("memory.max", limit(self.memory_max)),
+            ("memory.oom.group", u8::from(together).to_string()),
+            ("pids.max", limit(self.tasks_max.unwrap_or(INFINITY))),
+        ]
+    }
+}
+
+/// The group of the processes beside the main one of a unit that divides its
+/// own.
+const CONTROL: &str = ".control";
+
+const PAGE: u64 = 4096;
+
+/// A size, or a percentage of what there is. Empty stands for no limit.
+fn amount(value: &str, all: u64) -> Option<u64> {
+    if value.is_empty() {
+        return Some(INFINITY);
+    }
+    match value::share(value) {
+        Some(share) => Some((u128::from(all) * u128::from(share) / 10_000) as u64),
+        None => value::size(value),
+    }
+}

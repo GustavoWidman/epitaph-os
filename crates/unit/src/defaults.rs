@@ -210,6 +210,13 @@ impl Unit {
             .unwrap_or_else(|| Name::new("system.slice"))
     }
 
+    /// Where the unit's cgroup is below the root of them all. A slice is inside
+    /// the slices its name starts with: `a-b.slice` is at
+    /// `/a.slice/a-b.slice`.
+    pub fn group_path(&self) -> String {
+        group_path(&self.slice(), &self.name)
+    }
+
     fn add_slice(&mut self) {
         let slice = self.slice();
         self.add_dep(Dep::Requires, slice.clone());
@@ -228,6 +235,27 @@ impl Unit {
         self.add_dep(Dep::Requires, parent.clone());
         self.add_dep(Dep::After, parent);
     }
+}
+
+/// The path of the cgroup of a unit in `slice`. Where a slice is, its own name
+/// says.
+pub fn group_path(slice: &Name, unit: &Name) -> String {
+    match unit.kind() {
+        Kind::Slice if unit.as_str() == ROOT_SLICE => "/".to_string(),
+        Kind::Slice => slice_path(unit),
+        _ => format!("{}/{unit}", slice_path(slice)),
+    }
+}
+
+fn slice_path(slice: &Name) -> String {
+    let stem = slice.stem();
+    let mut path = String::new();
+    if stem != "-" {
+        for (at, _) in stem.match_indices('-').chain([(stem.len(), "")]) {
+            path.push_str(&format!("/{}.slice", &stem[..at]));
+        }
+    }
+    path
 }
 
 /// The paths a service's processes need mounted.

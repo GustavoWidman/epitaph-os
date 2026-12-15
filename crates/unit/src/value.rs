@@ -123,6 +123,31 @@ pub fn size(text: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
+/// A number of bytes as systemd prints it: `512B`, `1.5K`, `64.0M`.
+pub fn format_size(bytes: u64) -> String {
+    let power = (bytes.max(1).ilog2() / 10) as usize;
+    if power == 0 {
+        return format!("{bytes}B");
+    }
+    let unit = 1u128 << (10 * power);
+    let tenths = u128::from(bytes) * 10 / unit;
+    let suffix = ["K", "M", "G", "T", "P", "E"][power - 1];
+    format!("{}.{}{suffix}", tenths / 10, tenths % 10)
+}
+
+/// A percentage such as `20%` or `12.5%`, in hundredths of a percent.
+pub fn share(text: &str) -> Option<u64> {
+    let text = text.strip_suffix('%')?;
+    let (whole, part) = text.split_once('.').unwrap_or((text, "0"));
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
+    if !digits(whole) || !digits(part) || part.len() > 2 {
+        return None;
+    }
+    let whole: u64 = whole.parse().ok()?;
+    let part: u64 = format!("{part:0<2}").parse().ok()?;
+    whole.checked_mul(100)?.checked_add(part)
+}
+
 /// An octal file mode.
 pub fn mode(text: &str) -> Option<u32> {
     u32::from_str_radix(text, 8)

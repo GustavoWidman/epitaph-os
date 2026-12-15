@@ -1,0 +1,12 @@
+[Unit]
+Description=Has limits of every kind
+
+[Service]
+ExecStart=/bin/sleep 1000
+Slice=bound-in.slice
+CPUWeight=250
+CPUQuota=50%
+MemoryHigh=48M
+MemoryMax=64M
+TasksMax=8
+OOMPolicy=kill

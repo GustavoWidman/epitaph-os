@@ -1,0 +1,6 @@
+[Unit]
+Description=Needs more memory than it may have
+
+[Service]
+ExecStart=/bin/dd if=/dev/zero of=/dev/null bs=64M count=1
+MemoryMax=16M

@@ -1,0 +1,25 @@
+[Unit]
+Description=Divides its group
+
+[Service]
+Type=notify
+NotifyAccess=all
+User=user
+Delegate=yes
+DelegateSubgroup=supervisor
+RuntimeDirectory=divided
+ExecStartPre=/bin/sh -c 'cat /proc/self/cgroup > /run/divided/before'
+ExecStart=/bin/sh -c '{ \
+    set -e; \
+    cat /proc/self/cgroup > /run/divided/main; \
+    cd /sys/fs/cgroup/system.slice/divided.service; \
+    echo "+cpu +memory +pids" > cgroup.subtree_control; \
+    mkdir worker; \
+    echo 3 > worker/pids.max; \
+    sleep 1000 & \
+    echo $! > worker/cgroup.procs; \
+    if echo 1000 2> /dev/null > pids.max; then exit 1; fi; \
+    systemd-notify --ready; \
+    wait; \
+    }'
+ExecReload=/bin/sh -c 'cat /proc/self/cgroup > /run/divided/reload'

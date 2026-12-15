@@ -28,12 +28,12 @@ use unit::journal::Journal;
 use unit::journalctl::Reading;
 use unit::load::{Loader, SEARCH_PATH};
 use unit::manager::{
-    Action, Event, Manager, Mounted, Notification, Pid, Request, Spawn, Task, UnitId, Whom,
+    Action, Event, Group, Manager, Mounted, Notification, Pid, Request, Spawn, Task, UnitId, Whom,
 };
-use unit::name::Name;
+use unit::name::{Kind, Name};
 use unit::specifier::Host;
-use unit::systemctl::{self, Call, Reply};
-use unit::value::Usec;
+use unit::systemctl::{self, Call, Reply, Usage};
+use unit::value::{format_size, format_span, Exit, Usec, MSEC, SEC, SIGKILL};
 use unit::words::Environment;
 
 use self::cgroups::Cgroups;
@@ -71,7 +71,7 @@ enum Source {
         pid: Pid,
         pipe: OwnedFd,
     },
-    /// `cgroup.events` of a unit, which [`Cgroups`] owns.
+    /// `cgroup.events` and `memory.events` of a unit, which [`Cgroups`] owns.
     Group(UnitId),
     Paths(UnitId, Box<Paths>),
     Mounts(File),
@@ -437,6 +437,9 @@ impl Init {
                 let unit = *unit;
                 // The last process may have ended just now.
                 self.reap();
+                if self.cgroups.has_starved(self.manager.name_of(unit)) {
+                    self.events.push_back(Event::Starved { unit });
+                }
                 if self.cgroups.is_empty(self.manager.name_of(unit)) {
                     self.events.push_back(Event::Empty { unit });
                 }
@@ -511,7 +514,20 @@ impl Init {
             };
             self.hear(pid);
             self.children.remove(&pid);
-            self.events.push_back(Event::Exited { unit, pid, exit });
+            let killed = matches!(
+                exit,
+                Exit::Signal {
+                    signal: SIGKILL,
+                    ..
+                }
+            );
+            let starved = killed && self.cgroups.has_starved(self.manager.name_of(unit));
+            self.events.push_back(Event::Exited {
+                unit,
+                pid,
+                exit,
+                starved,
+            });
         }
     }
 
@@ -771,6 +787,10 @@ struct Machine<'a> {
 }
 
 impl systemctl::System for Machine<'_> {
+    fn usage(&self, unit: &Name) -> Usage {
+        self.cgroups.usage(unit)
+    }
+
     fn processes(&self, unit: &Name) -> Vec<(Pid, String)> {
         let pids = self.cgroups.processes(unit).into_iter();
         pids.filter_map(|pid| Some((pid, command_line(pid)?)))

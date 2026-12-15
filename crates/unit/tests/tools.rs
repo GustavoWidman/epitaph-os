@@ -13,7 +13,7 @@ use unit::journal::{
 use unit::journalctl::Reading;
 use unit::manager::{Clock, Event, JobResult, Pid, Request};
 use unit::name::Name;
-use unit::systemctl::{self, Call, Reply, System};
+use unit::systemctl::{self, Call, Reply, System, Usage};
 use unit::tmpfiles::{self, path_matches, Kind, Scope};
 use unit::value::{DAY, SEC};
 
@@ -308,6 +308,18 @@ struct Machine {
 }
 
 impl System for Machine {
+    fn usage(&self, unit: &Name) -> Usage {
+        match unit.as_str() {
+            "web.service" => Usage {
+                cpu: Some(1_234_567),
+                memory: Some(5 << 20),
+                memory_peak: Some(6_500_000),
+                tasks: Some(3),
+            },
+            _ => Usage::default(),
+        }
+    }
+
     fn processes(&self, unit: &Name) -> Vec<(Pid, String)> {
         match unit.as_str() {
             "web.service" => self.processes.clone(),
@@ -485,7 +497,9 @@ fn status_tells_what_a_unit_is_doing() {
                 Main PID: 100 (daemon)\n     \
                   Status: \"serving\"\n\
              Not applied: PrivateTmp\n      \
-                   Tasks: 2\n     \
+                   Tasks: 3 (limit: 4915)\n     \
+                  Memory: 5.0M (peak: 6.1M)\n        \
+                     CPU: 1s 234ms\n     \
                   CGroup: /system.slice/web.service\n             \
              ├─100 /daemon -x\n             \
              └─101 worker\n\
@@ -517,6 +531,19 @@ fn show_prints_properties_and_cat_the_files() {
     assert_eq!(reply.out, "ActiveState=active\nMainPID=100\n");
     let reply = ask(&mut world, "show web bad -p Result --value");
     assert_eq!(reply.out, "success\n\nexit-code\n");
+    let reply = ask(
+        &mut world,
+        "show web -p MemoryCurrent,MemoryMax,TasksMax,CPUUsageNSec",
+    );
+    assert_eq!(
+        reply.out,
+        "MemoryMax=infinity\nTasksMax=4915\nCPUUsageNSec=1234567000\nMemoryCurrent=5242880\n"
+    );
+    let reply = ask(&mut world, "show bad -p ControlGroup,TasksCurrent");
+    assert_eq!(
+        reply.out,
+        "ControlGroup=/system.slice/bad.service\nTasksCurrent=[not set]\n"
+    );
     let reply = ask(&mut world, "show");
     assert!(reply.out.contains("SystemState=degraded\nNFailedUnits=1\n"));
 

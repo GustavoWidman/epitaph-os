@@ -5,12 +5,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
+use crate::config::resources::Resources;
 use crate::config::{EmergencyAction, JobMode, Load};
 use crate::journal::{matches, Filter, Journal, Output};
 use crate::load::Files;
 use crate::manager::{Active, JobResult, Manager, Pid, Request, UnitId};
 use crate::name::{Kind, Name};
-use crate::value::{format_span, Exit, Usec, MSEC, SEC};
+use crate::value::{format_size, format_span, Exit, Usec, INFINITY, MSEC, SEC};
 
 /// What a tool prints and the status it ends with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,8 +93,18 @@ struct Options {
     types: Vec<String>,
 }
 
+/// What the cgroup of a unit counted, where the kernel counts it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub cpu: Option<Usec>,
+    pub memory: Option<u64>,
+    pub memory_peak: Option<u64>,
+    pub tasks: Option<u64>,
+}
+
 /// What the manager's machine knows that its units do not say.
 pub trait System {
+    fn usage(&self, unit: &Name) -> Usage;
     /// The processes of a unit with their command lines, in order.
     fn processes(&self, unit: &Name) -> Vec<(Pid, String)>;
     /// The name of the program a process runs.
@@ -438,6 +449,18 @@ impl Query {
             if name.kind() == Kind::Service {
                 block.push(("NFileDescriptorStore", system.stored(name).to_string()));
             }
+            if matches!(name.kind(), Kind::Service | Kind::Socket | Kind::Slice) {
+                let usage = system.usage(name);
+                let number = |number: Option<u64>| match number {
+                    Some(number) => number.to_string(),
+                    None => "[not set]".to_string(),
+                };
+                let nanoseconds = usage.cpu.map(|cpu| cpu.saturating_mul(1000));
+                block.push(("CPUUsageNSec", number(nanoseconds)));
+                block.push(("MemoryCurrent", number(usage.memory)));
+                block.push(("MemoryPeak", number(usage.memory_peak)));
+                block.push(("TasksCurrent", number(usage.tasks)));
+            }
             blocks.push(block);
         }
         let wanted = &self.options.properties;
@@ -731,8 +754,8 @@ impl Query {
             line("Not applied", property("SettingsNotApplied"));
         }
         if !processes.is_empty() {
-            line("Tasks", &processes.len().to_string());
-            line("CGroup", &format!("/{}/{}", config.slice(), info.name));
+            print_usage(&config.resources, &system.usage(&info.name), &mut line);
+            line("CGroup", &config.group_path());
             for (index, (pid, command)) in processes.iter().enumerate() {
                 let last = index + 1 == processes.len();
                 let _ = writeln!(
@@ -759,6 +782,44 @@ impl Query {
         if !log.is_empty() {
             let _ = write!(out, "\n{log}");
         }
+    }
+}
+
+/// What a unit uses, and the limits it has.
+fn print_usage(resources: &Resources, usage: &Usage, line: &mut dyn FnMut(&str, &str)) {
+    if let Some(tasks) = usage.tasks {
+        line(
+            "Tasks",
+            &match resources.tasks_max {
+                Some(limit) if limit != INFINITY => format!("{tasks} (limit: {limit})"),
+                _ => tasks.to_string(),
+            },
+        );
+    }
+    if let Some(memory) = usage.memory {
+        let parts = [
+            ("high", resources.memory_high),
+            ("max", resources.memory_max),
+            ("peak", usage.memory_peak.unwrap_or(INFINITY)),
+        ];
+        let parts: Vec<String> = parts
+            .into_iter()
+            .filter(|(_, bytes)| *bytes != INFINITY)
+            .map(|(name, bytes)| format!("{name}: {}", format_size(bytes)))
+            .collect();
+        let parts = match parts.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", parts.join(" ")),
+        };
+        line("Memory", &format!("{}{parts}", format_size(memory)));
+    }
+    if let Some(cpu) = usage.cpu {
+        // Milliseconds are precise enough past the first.
+        let cpu = match cpu {
+            cpu if cpu >= MSEC => cpu / MSEC * MSEC,
+            cpu => cpu,
+        };
+        line("CPU", &format_span(cpu));
     }
 }
 

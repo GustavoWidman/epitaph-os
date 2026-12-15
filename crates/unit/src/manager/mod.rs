@@ -19,6 +19,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::config::exec::{Command, DirectoryKind, Exec, Preserve};
+use crate::config::resources::Resources;
 use crate::config::socket::Socket;
 use crate::config::trigger::Watch;
 use crate::config::{Body, Condition, Dep, EmergencyAction, JobMode, Load, Unit};
@@ -99,12 +100,20 @@ pub enum Task {
     },
 }
 
+/// The cgroup of a unit.
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub name: Name,
+    /// The slice it is in, but for a slice, whose name says it.
+    pub slice: Name,
+    pub resources: Resources,
+}
+
 /// A process to start.
 #[derive(Clone, Debug)]
 pub struct Spawn {
     pub unit: UnitId,
-    pub name: Name,
-    pub slice: Name,
+    pub group: Group,
     pub role: Role,
     pub task: Task,
     pub exec: Rc<Exec>,
@@ -150,6 +159,9 @@ pub enum Action {
         conditions: Vec<Condition>,
         asserts: Vec<Condition>,
     },
+    /// Makes the cgroup of a slice, or changes the limits of another unit's
+    /// if it has one.
+    Limit(Box<Group>),
     /// The unit has no processes any more: its cgroup can go, and its
     /// runtime directories, unless it keeps them.
     Release {
@@ -316,6 +328,13 @@ pub enum Event {
         unit: UnitId,
         pid: Pid,
         exit: Exit,
+        /// Whether the kernel ended it because its group ran out of memory.
+        starved: bool,
+    },
+    /// The kernel ended a process of a unit for lack of memory, and not one
+    /// that the manager started.
+    Starved {
+        unit: UnitId,
     },
     /// The last process of a unit is gone.
     Empty {
@@ -510,12 +529,22 @@ impl<F: Files> Manager<F> {
             Event::DaemonReload => self.reload_files(),
             Event::Spawned { unit, role, pid } => self.spawned(unit, role, pid),
             Event::Executed { unit, pid } => self.service_executed(unit, pid),
-            Event::Exited { unit, pid, exit } => match self.units[unit].state {
-                State::Service(_) => self.service_exited(unit, pid, exit),
+            Event::Exited {
+                unit,
+                pid,
+                exit,
+                starved,
+            } => match self.units[unit].state {
+                State::Service(_) => self.service_exited(unit, pid, exit, starved),
                 State::Socket(_) => self.socket_exited(unit, pid, exit),
                 State::Mount(_) => self.mount_exited(unit, pid, exit),
                 _ => {}
             },
+            Event::Starved { unit } => {
+                if let State::Service(_) = self.units[unit].state {
+                    self.service_starved(unit);
+                }
+            }
             Event::Empty { unit } => match self.units[unit].state {
                 State::Service(_) => self.service_empty(unit),
                 State::Socket(_) => self.socket_empty(unit),
@@ -749,8 +778,13 @@ impl<F: Files> Manager<F> {
                 for alias in &fresh.aliases {
                     self.names.entry(alias.clone()).or_insert(unit);
                 }
+                let limited = running && self.units[unit].unit.resources != fresh.resources;
                 self.units[unit].unit = fresh;
                 self.report_load(unit);
+                if limited {
+                    let group = Box::new(self.units[unit].unit.group());
+                    self.actions.push(Action::Limit(group));
+                }
             } else if self.units[unit].unit.source.is_some() {
                 self.units[unit].unit.load = fresh.load;
             }
@@ -819,6 +853,16 @@ impl<F: Files> Manager<F> {
         let before = self.active(unit);
         if let State::Plain { up: state } = &mut self.units[unit].state {
             *state = up;
+        }
+        if self.name_of(unit).kind() == Kind::Slice {
+            let group = self.units[unit].unit.group();
+            self.actions.push(match up {
+                true => Action::Limit(Box::new(group)),
+                false => Action::Release {
+                    name: group.name,
+                    directories: Vec::new(),
+                },
+            });
         }
         self.changed(unit, before, true);
     }
@@ -1263,8 +1307,7 @@ impl<F: Files> Manager<F> {
         environment.push(("INVOCATION_ID".to_string(), entry.invocation.clone()));
         self.actions.push(Action::Spawn(Box::new(Spawn {
             unit,
-            name: entry.unit.name.clone(),
-            slice: entry.unit.slice(),
+            group: entry.unit.group(),
             role,
             task,
             exec,
@@ -1308,6 +1351,16 @@ impl<F: Files> Manager<F> {
         };
         let name = self.name(unit);
         self.actions.push(Action::Release { name, directories });
+    }
+}
+
+impl Unit {
+    fn group(&self) -> Group {
+        Group {
+            name: self.name.clone(),
+            slice: self.slice(),
+            resources: self.resources.clone(),
+        }
     }
 }
 

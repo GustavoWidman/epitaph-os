@@ -1,0 +1,6 @@
+[Unit]
+Description=Has a worker that needs more memory than it may have
+
+[Service]
+ExecStart=/bin/sh -c 'dd if=/dev/zero of=/dev/null bs=64M count=1; touch /run/worker-ended; sleep 1000'
+MemoryMax=16M
