@@ -94,6 +94,8 @@ impl Traits {
     pub const HUGE: Self = Self(1 << 7);
     pub const NO_HUGE: Self = Self(1 << 8);
     pub const MERGEABLE: Self = Self(1 << 9);
+    /// Nobody may change the mapping, nor take its contents.
+    pub const SEALED: Self = Self(1 << 10);
     /// `MAP_DROPPABLE`: the kernel may take its pages at any time, which it
     /// never does. It cannot be locked, and a child always finds it empty.
     pub const DROPPABLE: Self = Self(1 << 11);

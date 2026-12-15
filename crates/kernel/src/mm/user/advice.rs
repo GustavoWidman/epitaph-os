@@ -50,6 +50,17 @@ impl AddressSpace {
     fn advise_one(&mut self, range: Range<u64>, advice: Advice) -> Result<(), Errno> {
         let vma = self.vma_at(VirtAddr::new(range.start)).expect("a mapping");
         let locked = vma.traits.contains(Traits::LOCKED);
+        // A seal keeps what nobody could write back.
+        let frozen = vma.traits.contains(Traits::SEALED)
+            && vma.sharing == Sharing::Private
+            && !vma.protection.contains(Protection::WRITE);
+        let takes = matches!(
+            advice,
+            Advice::Discard { .. } | Advice::Free | Advice::Guard
+        );
+        if frozen && takes {
+            return Err(Errno::EPERM);
+        }
         match advice {
             Advice::Keep { add, remove } => {
                 let private = vma.is_anonymous() && vma.sharing == Sharing::Private;

@@ -187,6 +187,42 @@ pub fn mprotect(address: u64, len: u64, prot: u32) -> Result {
     Ok(0)
 }
 
+/// `mprotect` with a protection key. The hardware has none to give out, so
+/// only the key that every page has is there.
+pub fn pkey_mprotect(address: u64, len: u64, prot: u32, key: i32) -> Result {
+    match key {
+        -1 | 0 => mprotect(address, len, prot),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+const PKEY_ACCESS_MASK: u64 = 3;
+
+pub fn pkey_alloc(flags: u64, rights: u64) -> Result {
+    match flags != 0 || rights & !PKEY_ACCESS_MASK != 0 {
+        true => Err(Errno::EINVAL),
+        false => Err(Errno::ENOSPC),
+    }
+}
+
+/// `mseal`: nobody changes the mappings of the range any more.
+pub fn mseal(address: u64, len: u64, flags: u64) -> Result {
+    let page = PAGE_SIZE as u64;
+    if flags != 0 || !address.is_multiple_of(page) {
+        return Err(Errno::EINVAL);
+    }
+    let len = len.checked_next_multiple_of(page).ok_or(Errno::EINVAL)?;
+    let end = address.checked_add(len).ok_or(Errno::EINVAL)?;
+    let mm = current().thread().mm();
+    mm.with(|space| {
+        if !space.covers(address, end) {
+            return Err(Errno::ENOMEM);
+        }
+        space.change_traits(address..end, Traits::SEALED, Traits::NONE);
+        Ok(0)
+    })
+}
+
 const MREMAP_MAYMOVE: u32 = 1;
 const MREMAP_FIXED: u32 = 2;
 
