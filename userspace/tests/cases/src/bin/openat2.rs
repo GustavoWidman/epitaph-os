@@ -1,0 +1,202 @@
+//! `openat2`: where each `RESOLVE_*` flag lets a path go, how the size of
+//! `struct open_how` may differ from the one the kernel knows, and which
+//! arguments `openat` takes that this call refuses.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::symlink;
+
+use cases::fail;
+use cases::identity::{expect, must};
+use cases::raw::{at, call, text, Sys, CWD, E2BIG, EAGAIN, EINVAL, ELOOP, ENOENT, ENOTDIR, EXDEV};
+
+const NO_XDEV: u64 = 0x1;
+const NO_MAGICLINKS: u64 = 0x2;
+const NO_SYMLINKS: u64 = 0x4;
+const BENEATH: u64 = 0x8;
+const IN_ROOT: u64 = 0x10;
+const CACHED: u64 = 0x20;
+
+const O_CREAT: u64 = 0o100;
+const O_TRUNC: u64 = 0o1000;
+const O_PATH: u64 = 0o10000000;
+const O_NOFOLLOW: u64 = if cfg!(target_arch = "x86_64") {
+    0o400000
+} else {
+    0o100000
+};
+
+const TREE: &str = "/tmp/openat2";
+
+fn open(dir: u64, path: &str, how: [u64; 3]) -> Result<File, i32> {
+    sized(dir, path, &how, 24)
+}
+
+fn sized(dir: u64, path: &str, how: &[u64], size: u64) -> Result<File, i32> {
+    let path = text(path);
+    let fd = call(Sys::openat2, [dir, at(&path), how.as_ptr() as u64, size])?;
+    // SAFETY: a new descriptor.
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
+}
+
+/// The contents of the file `path` leads to under `resolve`.
+fn read(dir: u64, path: &str, resolve: u64) -> Result<String, i32> {
+    let mut found = String::new();
+    let mut file = open(dir, path, [0, 0, resolve])?;
+    must(file.read_to_string(&mut found), "read");
+    Ok(found)
+}
+
+fn resolving(dir: &File) {
+    let fd = dir.as_raw_fd() as u64;
+    let inside = || Ok("inside".to_string());
+    let outside = || Ok("outside".to_string());
+    let ends = [
+        // Path, and where it leads with no rule, BENEATH, IN_ROOT,
+        // NO_SYMLINKS and NO_MAGICLINKS.
+        (
+            "sub/file",
+            [inside(), inside(), inside(), inside(), inside()],
+        ),
+        (
+            "sub/../sub/file",
+            [inside(), inside(), inside(), inside(), inside()],
+        ),
+        ("near", [inside(), inside(), inside(), Err(ELOOP), inside()]),
+        (
+            "../file",
+            [outside(), Err(EXDEV), Err(ENOENT), outside(), outside()],
+        ),
+        (
+            "sub/../../dir/sub/file",
+            [inside(), Err(EXDEV), Err(ENOENT), inside(), inside()],
+        ),
+        (
+            "up",
+            [outside(), Err(EXDEV), Err(ENOENT), Err(ELOOP), outside()],
+        ),
+        (
+            "far",
+            [outside(), Err(EXDEV), Err(ENOENT), Err(ELOOP), outside()],
+        ),
+        (
+            "rooted",
+            [Err(ENOENT), Err(EXDEV), inside(), Err(ELOOP), Err(ENOENT)],
+        ),
+        (
+            "/sub/file",
+            [Err(ENOENT), Err(EXDEV), inside(), Err(ENOENT), Err(ENOENT)],
+        ),
+        (
+            "missing",
+            [
+                Err(ENOENT),
+                Err(ENOENT),
+                Err(ENOENT),
+                Err(ENOENT),
+                Err(ENOENT),
+            ],
+        ),
+    ];
+    for (path, wanted) in ends {
+        let rules = [0, BENEATH, IN_ROOT, NO_SYMLINKS, NO_MAGICLINKS];
+        for (rule, want) in rules.into_iter().zip(wanted) {
+            let got = read(fd, path, rule);
+            expect(got, want, &format!("{path} with resolve {rule:#x}"));
+        }
+    }
+    expect(read(fd, "sub/file", CACHED), inside(), "RESOLVE_CACHED");
+
+    let link = format!("/proc/self/fd/{fd}/sub/file");
+    expect(read(CWD, &link, 0), inside(), "a magic link");
+    expect(
+        read(CWD, &link, NO_MAGICLINKS),
+        Err(ELOOP),
+        "a magic link forbidden",
+    );
+    expect(read(CWD, &link, NO_SYMLINKS), Err(ELOOP), "as any link");
+    let root = must(File::open("/"), "open /");
+    let under = &link[1..];
+    let scoped = read(root.as_raw_fd() as u64, under, BENEATH);
+    expect(scoped, Err(EXDEV), "a magic link with BENEATH");
+
+    let mounted = open(root.as_raw_fd() as u64, "proc/version", [0, 0, NO_XDEV]);
+    expect(mounted.err(), Some(EXDEV), "into a mount");
+    let version = open(CWD, "/proc/version", [0, 0, NO_XDEV]);
+    expect(version.err(), Some(EXDEV), "into a mount from the root");
+    let proc = must(File::open("/proc"), "open /proc");
+    let proc = proc.as_raw_fd() as u64;
+    expect(
+        open(proc, "version", [0, 0, NO_XDEV]).err(),
+        None,
+        "within a mount",
+    );
+    let out = open(proc, "../tmp", [0, 0, NO_XDEV]);
+    expect(out.err(), Some(EXDEV), "out of a mount");
+
+    let nofollow = [O_PATH | O_NOFOLLOW, 0, NO_SYMLINKS];
+    expect(
+        open(fd, "near", nofollow).err(),
+        None,
+        "the last link itself",
+    );
+    let made = open(fd, "made", [O_CREAT | 1, 0o600, BENEATH]);
+    expect(made.err(), None, "creating beneath");
+    expect(
+        fs::metadata(format!("{TREE}/dir/made")).is_ok(),
+        true,
+        "the new file",
+    );
+    let made = open(fd, "up", [O_CREAT | 1, 0o600, BENEATH]);
+    expect(made.err(), Some(EXDEV), "creating outside");
+    let file = must(File::open(format!("{TREE}/file")), "open");
+    let under_file = read(file.as_raw_fd() as u64, "/x", IN_ROOT);
+    expect(under_file, Err(ENOTDIR), "a file as the root");
+}
+
+fn arguments() {
+    let path = "/tmp/openat2/file";
+    let long = [0u64, 0, 0, 0, 0];
+    let odd = [0u64, 0, 0, 0, 1];
+    let opened = |how: &[u64], size| sized(CWD, path, how, size).err();
+    expect(opened(&long, 24), None, "the size it has");
+    expect(opened(&long, 40), None, "a larger one with zeros");
+    expect(opened(&long, 29), None, "an odd size");
+    expect(opened(&odd, 32), None, "a size that leaves out the byte");
+    expect(opened(&odd, 40), Some(E2BIG), "bytes it does not know");
+    expect(opened(&long, 23), Some(EINVAL), "a size too small");
+    expect(opened(&long, 4097), Some(E2BIG), "more than a page");
+
+    let refused = |how: [u64; 3]| expect(opened(&how, 24), Some(EINVAL), &format!("{how:x?}"));
+    refused([1 << 40, 0, 0]);
+    refused([1 << 30, 0, 0]);
+    refused([0, 0o600, 0]);
+    refused([O_CREAT, 0o10600, 0]);
+    refused([0, 0, 0x40]);
+    refused([0, 0, BENEATH | IN_ROOT]);
+    refused([O_PATH | O_CREAT, 0, 0]);
+    refused([O_PATH | 2, 0, 0]);
+    for flags in [O_CREAT, O_TRUNC] {
+        let got = opened(&[flags | 1, 0, CACHED], 24);
+        expect(got, Some(EAGAIN), "RESOLVE_CACHED with a change");
+    }
+}
+
+fn main() {
+    let _ = fs::remove_dir_all(TREE);
+    let made = (|| {
+        fs::create_dir_all(format!("{TREE}/dir/sub"))?;
+        fs::write(format!("{TREE}/dir/sub/file"), "inside")?;
+        fs::write(format!("{TREE}/file"), "outside")?;
+        symlink("sub/file", format!("{TREE}/dir/near"))?;
+        symlink("../file", format!("{TREE}/dir/up"))?;
+        symlink(format!("{TREE}/file"), format!("{TREE}/dir/far"))?;
+        symlink("/sub/file", format!("{TREE}/dir/rooted"))?;
+        File::open(format!("{TREE}/dir"))
+    })();
+    let dir = made.unwrap_or_else(|err| fail(err));
+    resolving(&dir);
+    arguments();
+    let _ = fs::remove_dir_all(TREE);
+}

@@ -208,6 +208,24 @@ pub fn read<T: Pod>(src: u64) -> Result<T, Errno> {
     read_with(src, Resolve::Sleeping)
 }
 
+/// Reads a structure that may grow: the caller passes the `size` it knows,
+/// and the fields it does not are zero. `E2BIG` for bytes past those known
+/// here that are not.
+pub fn read_sized<T: Pod>(src: u64, size: usize) -> Result<T, Errno> {
+    let mut value = T::zeroed();
+    let known = size.min(size_of::<T>());
+    // SAFETY: a `Pod` value may hold any bytes.
+    let bytes = unsafe { slice::from_raw_parts_mut((&raw mut value).cast::<u8>(), known) };
+    copy_from_user(src, bytes)?;
+    if size > known {
+        let rest = read_vec(src + known as u64, size - known)?;
+        if rest.iter().any(|&byte| byte != 0) {
+            return Err(Errno::E2BIG);
+        }
+    }
+    Ok(value)
+}
+
 /// Reads a value like [`read`], from a caller that holds a spin lock: a
 /// page that is not in memory fails with `EFAULT` rather than sleep.
 pub fn read_atomic<T: Pod>(src: u64) -> Result<T, Errno> {

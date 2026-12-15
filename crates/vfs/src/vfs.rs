@@ -3,6 +3,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use abi::resolve::RESOLVE_IN_ROOT;
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
 use cred::{Capability, Cred};
 use landlock::Fs;
@@ -141,6 +142,20 @@ impl Vfs {
         flags: OpenFlags,
         mode: u32,
     ) -> Result<Arc<OpenFile>> {
+        self.open_within(caller, dirfd, path, flags, mode, 0)
+    }
+
+    /// Opens as [`Vfs::open`] does, following `path` only where the
+    /// `RESOLVE_*` flags in `rules` let it.
+    pub fn open_within(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        flags: OpenFlags,
+        mode: u32,
+        rules: u64,
+    ) -> Result<Arc<OpenFile>> {
         let flags = if flags.contains(OpenFlags::O_PATH) {
             flags
                 & (OpenFlags::O_PATH
@@ -156,12 +171,17 @@ impl Vfs {
         if flags.contains(OpenFlags::O_CREAT | OpenFlags::O_DIRECTORY) {
             return Err(Errno::EINVAL);
         }
-        let start = self.start(caller, dirfd, path, false)?;
+        let start = match path.first() {
+            // The directory is the root of such a path.
+            Some(b'/') if rules & RESOLVE_IN_ROOT != 0 => self.start(caller, dirfd, b".", false)?,
+            _ => self.start(caller, dirfd, path, false)?,
+        };
+        let mut walk = self.walk(caller).within(&start, rules);
         let (target, created) = if flags.contains(OpenFlags::O_CREAT) {
-            self.open_create(caller, start, path, flags, mode)?
+            self.open_create(caller, walk, start, path, flags, mode)?
         } else {
             let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
-            (self.walk(caller).resolve(start, path, follow)?, false)
+            (walk.resolve(start, path, follow)?, false)
         };
         let meta = target.metadata();
         if flags.contains(OpenFlags::O_DIRECTORY) && !meta.is_dir() {
@@ -323,12 +343,12 @@ impl Vfs {
     fn open_create(
         &self,
         caller: &Caller,
+        mut walk: Walk,
         start: Path,
         path: &[u8],
         flags: OpenFlags,
         mode: u32,
     ) -> Result<(Path, bool)> {
-        let mut walk = self.walk(caller);
         let mut parent = walk.parent(start, path)?;
         loop {
             let name = match &parent.last {

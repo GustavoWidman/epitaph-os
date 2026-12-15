@@ -61,6 +61,11 @@ impl Path {
         self.inode().metadata()
     }
 
+    /// Its name in its directory, empty for the root of a filesystem.
+    pub fn name(&self) -> Vec<u8> {
+        self.dentry.name()
+    }
+
     pub fn file_type(&self) -> FileType {
         self.dentry.file_type()
     }

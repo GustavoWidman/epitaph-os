@@ -3,8 +3,9 @@
 use alloc::{sync::Arc, vec};
 
 use abi::{
-    AtFlags, Errno, FcntlCmd, Flock, Ioctl, MemfdFlags, OpenFlags, Personality, Seals, Stat,
-    AT_FDCWD,
+    resolve::{self, RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT},
+    AtFlags, Errno, FcntlCmd, Flock, Ioctl, MemfdFlags, OpenFlags, OpenHow, Personality, Seals,
+    Stat, AT_FDCWD,
 };
 use cred::Capability;
 use landlock::Fs;
@@ -14,7 +15,9 @@ use super::{mount_ids, read_path, with_caller, Result};
 use crate::{
     fs::vfs,
     locks,
+    mm::PAGE_SIZE,
     process::{self, current},
+    sched,
     sigio::{self, Owner},
     uaccess,
 };
@@ -26,16 +29,110 @@ fn file(fd: i32) -> Result<Arc<OpenFile>> {
     current().thread().files().get(fd)
 }
 
-pub fn openat(personality: Personality, dirfd: i32, path: u64, flags: u32, mode: u32) -> Result {
-    let path = read_path(path)?;
-    let flags = OpenFlags::decode(personality, flags);
-    let fd = with_caller(|caller| vfs().openat(caller, dirfd, &path, flags, mode))?;
-    if flags.contains(OpenFlags::O_TRUNC) {
-        if let Some(location) = file(fd)?.path() {
-            super::attr::unmap_truncated(location);
+/// How to open a file: the arguments of `openat` or `openat2`, checked.
+#[derive(Clone, Copy)]
+pub(crate) struct How {
+    pub flags: OpenFlags,
+    mode: u32,
+    /// `RESOLVE_*`.
+    rules: u64,
+}
+
+impl How {
+    /// As `openat` has it, which takes no notice of what it does not know.
+    pub fn loose(personality: Personality, flags: u32, mode: u32) -> How {
+        How {
+            flags: OpenFlags::decode(personality, flags),
+            mode,
+            rules: 0,
         }
     }
-    Ok(fd as u64)
+
+    /// As `openat2` has it, which fails with `EINVAL` for that.
+    pub fn strict(personality: Personality, how: OpenHow) -> Result<How> {
+        let flags = u32::try_from(how.flags).map_err(|_| Errno::EINVAL)?;
+        let flags = OpenFlags::decode(personality, flags);
+        let has = |flag| flags.contains(flag);
+        let creates = has(OpenFlags::O_CREAT) || has(OpenFlags::__O_TMPFILE);
+        let path_flags = OpenFlags::O_PATH
+            | OpenFlags::O_DIRECTORY
+            | OpenFlags::O_NOFOLLOW
+            | OpenFlags::O_CLOEXEC;
+        let exclusive = RESOLVE_BENEATH | RESOLVE_IN_ROOT;
+        let unknown = OpenFlags::ALL
+            .iter()
+            .fold(flags, |left, (_, flag)| left & !*flag);
+        let unknown_rules = resolve::ALL
+            .iter()
+            .fold(how.resolve, |left, (_, rule)| left & !(*rule as u64));
+        if unknown != OpenFlags::empty()
+            || unknown_rules != 0
+            || how.resolve & exclusive == exclusive
+            || how.mode & !0o7777 != 0
+            || how.mode != 0 && !creates
+            || has(OpenFlags::O_PATH) && flags & !path_flags != OpenFlags::empty()
+        {
+            return Err(Errno::EINVAL);
+        }
+        let changes = creates || has(OpenFlags::O_TRUNC);
+        if how.resolve & RESOLVE_CACHED != 0 && changes {
+            return Err(Errno::EAGAIN);
+        }
+        Ok(How {
+            flags,
+            mode: how.mode as u32,
+            rules: how.resolve,
+        })
+    }
+
+    /// The argument of `openat2`, which says how long it is.
+    pub fn read(address: u64, size: u64) -> Result<OpenHow> {
+        if size < size_of::<OpenHow>() as u64 {
+            return Err(Errno::EINVAL);
+        }
+        if size > PAGE_SIZE as u64 {
+            return Err(Errno::E2BIG);
+        }
+        uaccess::read_sized(address, size as usize)
+    }
+
+    pub fn closes_on_exec(&self) -> bool {
+        self.flags.contains(OpenFlags::O_CLOEXEC)
+    }
+
+    /// Opens the file, without giving it a descriptor.
+    pub fn open(&self, dirfd: i32, path: &[u8]) -> Result<Arc<OpenFile>> {
+        let open = || {
+            with_caller(|caller| {
+                vfs().open_within(caller, dirfd, path, self.flags, self.mode, self.rules)
+            })
+        };
+        let file = match self.rules & RESOLVE_CACHED {
+            0 => open(),
+            _ => sched::attempt(open),
+        }?;
+        if self.flags.contains(OpenFlags::O_TRUNC) {
+            if let Some(location) = file.path() {
+                super::attr::unmap_truncated(location);
+            }
+        }
+        Ok(file)
+    }
+}
+
+fn open(dirfd: i32, path: u64, how: How) -> Result {
+    let file = how.open(dirfd, &read_path(path)?)?;
+    let files = current().thread().files();
+    Ok(files.insert(file, how.closes_on_exec())? as u64)
+}
+
+pub fn openat(personality: Personality, dirfd: i32, path: u64, flags: u32, mode: u32) -> Result {
+    open(dirfd, path, How::loose(personality, flags, mode))
+}
+
+pub fn openat2(personality: Personality, dirfd: i32, path: u64, how: u64, size: u64) -> Result {
+    let how = How::strict(personality, How::read(how, size)?)?;
+    open(dirfd, path, how)
 }
 
 pub fn close(fd: i32) -> Result {

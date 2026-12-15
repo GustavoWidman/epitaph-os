@@ -1,9 +1,9 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::{cell::Cell, sync::atomic::Ordering};
 
 use abi::{AtFlags, Errno, Signal, AT_FDCWD};
 use cred::{Cred, Executed, FileCaps, UserNs, FILE_CAPS_XATTR};
-use vfs::{Access, Caller, OpenFile, S_ISGID, S_ISUID};
+use vfs::{Access, Caller, OpenFile, Path, S_ISGID, S_ISUID};
 
 use super::{
     current,
@@ -22,12 +22,12 @@ use crate::{
 /// How many `#!` interpreters one `execve` follows, as Linux allows.
 const MAX_INTERPRETERS: usize = 4;
 
-/// Replaces the calling process's image with the program at `path`, and
+/// Replaces the calling process's image with the program `named`, and
 /// points `frame` at its entry. Resolves `#!` scripts. A set-user-ID or
 /// set-group-ID program, and one with file capabilities, starts with the
 /// credentials they give. On failure the old image is untouched.
 pub fn execve(
-    path: &[u8],
+    named: Named,
     argv: Vec<Vec<u8>>,
     envp: Vec<Vec<u8>>,
     frame: &mut TrapFrame,
@@ -38,7 +38,8 @@ pub fn execve(
         image,
         executed: Executed { cred, secure },
         readable,
-    } = load(path, argv, envp)?;
+        comm,
+    } = load(named, argv, envp)?;
     let current = current();
     let thread = current.thread();
     let process = thread.process();
@@ -118,7 +119,7 @@ pub fn execve(
     thread.with_signals(|signals| signals.altstack = super::NO_ALTSTACK);
     thread.set_clear_child_tid(0);
     thread.finish_vfork();
-    thread.set_comm(path.rsplit(|&byte| byte == b'/').next().unwrap_or(path));
+    thread.set_comm(&comm);
     let fresh = CurrentArch::new_user_context();
     unsafe { CurrentArch::restore_user_context(&fresh) };
     *frame = TrapFrame::new_user(image.entry.as_u64(), image.stack_pointer.as_u64());
@@ -131,6 +132,8 @@ struct Program {
     executed: Executed,
     /// The caller may read every file the program comes from.
     readable: bool,
+    /// What the thread is called while it runs it.
+    comm: Vec<u8>,
 }
 
 /// Whether the calling process asked for the same addresses in every
@@ -144,9 +147,57 @@ fn fixed_addresses() -> bool {
     })
 }
 
-/// Loads the program at `path` into a new address space, following `#!`
+/// The file a call names to run.
+pub struct Named<'a> {
+    /// Where a relative `path` starts, or the file itself if `path` is empty.
+    pub dirfd: i32,
+    pub path: &'a [u8],
+    pub flags: AtFlags,
+}
+
+impl Named<'_> {
+    pub fn path(path: &[u8]) -> Named<'_> {
+        Named {
+            dirfd: AT_FDCWD,
+            path,
+            flags: AtFlags::empty(),
+        }
+    }
+
+    fn open(&self, caller: &Caller) -> Result<VfsFile, Errno> {
+        let file = fs::vfs().open_program(caller, self.dirfd, self.path, self.flags)?;
+        file.accessed(1);
+        Ok(VfsFile(file))
+    }
+
+    /// Whether the caller may run the file, for `AT_EXECVE_CHECK`.
+    pub fn check(&self, caller: &Caller) -> Result<(), Errno> {
+        let file = self.open(caller)?;
+        file_credentials(current().thread(), caller.cred, &file).map(|_| ())
+    }
+
+    fn is_under_descriptor(&self) -> bool {
+        self.dirfd != AT_FDCWD && self.path.first() != Some(&b'/')
+    }
+
+    /// The path the program learns it was started by. One under a
+    /// descriptor goes through `/dev/fd`.
+    fn shown(&self) -> Vec<u8> {
+        if !self.is_under_descriptor() {
+            return self.path.to_vec();
+        }
+        let mut shown = format!("/dev/fd/{}", self.dirfd).into_bytes();
+        if !self.path.is_empty() {
+            shown.push(b'/');
+            shown.extend_from_slice(self.path);
+        }
+        shown
+    }
+}
+
+/// Loads the program `named` into a new address space, following `#!`
 /// interpreters, whose files then say what privileges the program has.
-fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Program, Errno> {
+fn load(named: Named, mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Program, Errno> {
     let current = current();
     let thread = current.thread();
     let cred = thread.cred();
@@ -158,17 +209,25 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
     };
     let namespaces = thread.namespaces();
     let readable = Cell::new(true);
-    let open = |path: &[u8]| -> Result<VfsFile, Errno> {
-        let file = open_executable(&caller, path)?;
+    let open = |named: &Named| -> Result<VfsFile, Errno> {
+        let file = named.open(&caller)?;
         let location = file.0.path().ok_or(Errno::EACCES)?;
         readable.set(readable.get() && location.access(&cred, Access::READ).is_ok());
         Ok(file)
     };
+    // A descriptor that closes on exec is gone when an interpreter looks
+    // for the script.
+    let unreachable = named.is_under_descriptor() && files.cloexec(named.dirfd)?;
     let envp: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
-    let mut path = path.to_vec();
+    let mut path = named.shown();
+    let mut file = open(&named)?;
+    let name = match named.path {
+        b"" => file.0.path().map(Path::name).unwrap_or_default(),
+        path => path.to_vec(),
+    };
+    let comm = name.rsplit(|&byte| byte == b'/').next().unwrap_or(&name);
 
     for _ in 0..=MAX_INTERPRETERS {
-        let file = open(&path)?;
         let executed = file_credentials(thread, &cred, &file);
         let (ids, secure) = match &executed {
             Ok(executed) => (&executed.cred, executed.secure),
@@ -197,9 +256,11 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
             stack_limit,
             clocks_apart: !namespaces.time_for_children.is_initial(),
         };
-        let mut open_interpreter =
-            |name: &[u8]| -> Result<Box<dyn ExecFile>, Errno> { Ok(Box::new(open(name)?)) };
+        let mut open_interpreter = |name: &[u8]| -> Result<Box<dyn ExecFile>, Errno> {
+            Ok(Box::new(open(&Named::path(name))?))
+        };
         match exec::load(&file, &args, &mut open_interpreter)? {
+            Loaded::Script(_) if unreachable => return Err(Errno::ENOENT),
             Loaded::Script(script) => {
                 let mut script_argv = Vec::with_capacity(argv.len() + 2);
                 script_argv.push(script.interpreter.clone());
@@ -208,6 +269,7 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
                 script_argv.extend(argv.into_iter().skip(1));
                 argv = script_argv;
                 path = script.interpreter;
+                file = open(&Named::path(&path))?;
             }
             Loaded::Image(mut image) => {
                 image.address_space.image_mut().exe = file.0.path().cloned();
@@ -215,6 +277,7 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
                     image: *image,
                     executed: executed?,
                     readable: readable.get(),
+                    comm: comm.to_vec(),
                 });
             }
         }
@@ -293,13 +356,6 @@ fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) {
     process
         .thread_exited
         .wait_until(|| (process.with_threads(|threads| threads.len()) == 1).then_some(()));
-}
-
-/// Opens a regular file the caller may execute.
-fn open_executable(caller: &Caller, path: &[u8]) -> Result<VfsFile, Errno> {
-    let file = fs::vfs().open_program(caller, AT_FDCWD, path, AtFlags::empty())?;
-    file.accessed(1);
-    Ok(VfsFile(file))
 }
 
 /// An open file `exec` reads its image from.
