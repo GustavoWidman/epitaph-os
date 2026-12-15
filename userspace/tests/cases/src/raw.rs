@@ -83,6 +83,9 @@ numbers! {
     ioprio_set 251 30
     kcmp 312 272
     kill 62 129
+    landlock_add_rule 445 445
+    landlock_create_ruleset 444 444
+    landlock_restrict_self 446 446
     linkat 265 37
     listmount 458 458
     listxattr 194 11
@@ -253,6 +256,7 @@ pub const EACCES: i32 = 13;
 pub const EFAULT: i32 = 14;
 pub const EBUSY: i32 = 16;
 pub const EEXIST: i32 = 17;
+pub const EXDEV: i32 = 18;
 pub const ENODEV: i32 = 19;
 pub const EISDIR: i32 = 21;
 pub const EINVAL: i32 = 22;
@@ -269,6 +273,7 @@ pub const ENOMSG: i32 = 42;
 pub const EIDRM: i32 = 43;
 pub const ENODATA: i32 = 61;
 pub const EOVERFLOW: i32 = 75;
+pub const EBADFD: i32 = 77;
 pub const EUSERS: i32 = 87;
 pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
