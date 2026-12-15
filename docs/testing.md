@@ -207,6 +207,8 @@ A shell script `userspace/tests/nix/<name>.sh` is the test `nix::<name>`, run by
 
 The dev shell names the store paths of bash, coreutils, python3, openssh, curl and cacert from the flake's nixpkgs for each arch, in `EPITAPH_NIX_X86_64` and `EPITAPH_NIX_AARCH64`, without fetching them. Building the `nix` boot runs `nix build --max-jobs 0` on them, which fetches them and their closure from the binary cache and never builds, and packs the closure as it is, modes and links kept, with cacert's bundle linked as `/etc/ssl/certs/ca-certificates.crt`. The closure is about 240 MiB on x86_64 and 260 MiB on aarch64.
 
+`nix::glibc_ipc` calls glibc's `timer_create` with a thread to start, its message queues, System V IPC and scheduling policies from python3.
+
 `nix::ssh` starts sshd as root on 127.0.0.1 with privilege separation and the seccomp sandbox on, makes its keys itself, and logs in as `user`: it checks a command's output and exit status, a file copied with `scp`, that another key is refused, that the process facing the network is user 74 in `/var/empty` under a filter, and a shell on a pseudo-terminal, which a Python program types into (`tty`, `stty size` before and after the window changes, `^C`, `^Z` and `fg`). It prints the time of a login as `bench ssh_localhost_true`.
 
 ### A store test
