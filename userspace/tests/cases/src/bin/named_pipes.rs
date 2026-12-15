@@ -12,11 +12,13 @@ use std::time::Duration;
 use cases::fail;
 use cases::identity::{become_user, expect, isolated};
 use cases::net::poll_one;
-use cases::raw::{at, call, text, Sys, CWD, EACCES, ENXIO, EPERM};
+use cases::pty::{control, TCGETS};
+use cases::raw::{at, call, text, Sys, CWD, EACCES, ENOTTY, ENXIO, EPERM};
 use cases::sys;
 
 const FIFO: &str = "/tmp/fifo";
 const S_IFIFO: u64 = 0o010000;
+const FIONREAD: u64 = 0x541b;
 const O_NONBLOCK: i32 = 0o4000;
 const POLLIN: i16 = 1;
 const POLLHUP: i16 = 16;
@@ -144,6 +146,26 @@ fn owned() {
     });
 }
 
+/// Either end tells how many bytes wait in the pipe.
+fn filled() {
+    let mut both = must(open(true, true, 0), "an open to read and write");
+    let (read, write) = sys::pipe_pair();
+    for (reads, writes) in [(both.as_raw_fd(), both.as_raw_fd()), (read, write)] {
+        let waiting = |fd| {
+            let mut count = 0u32;
+            let asked = control(fd, FIONREAD, &raw mut count as u64);
+            asked.map(|_| count)
+        };
+        expect(waiting(reads), Ok(0), "an empty pipe");
+        let sent = call(Sys::write, [writes as u64, b"three".as_ptr() as u64, 5]);
+        expect(sent, Ok(5), "a write");
+        expect(waiting(reads), Ok(5), "bytes to read");
+        expect(waiting(writes), Ok(5), "bytes written");
+        expect(control(reads, TCGETS, 0), Err(ENOTTY), "another request");
+    }
+    must(both.read_exact(&mut [0; 5]), "a read");
+}
+
 /// A file that was removed while it is open.
 fn removed() {
     let path = "/tmp/removed";
@@ -170,6 +192,7 @@ fn main() {
     not_waiting();
     nameless();
     owned();
+    filled();
     removed();
     must(fs::remove_file(FIFO), "unlink");
 }
