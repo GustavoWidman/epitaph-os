@@ -150,7 +150,9 @@ fn changed() {
     expect(request("nothing", "k", 0), Err(ENOKEY), "another type");
     expect(one(INSTANTIATE, key), Err(EPERM), "making it");
     expect(one(ASSUME_AUTHORITY, key), Err(ENOKEY), "authority");
-    expect(bytes(GET_SECURITY, key), Ok(vec![0]), "its label");
+    // Empty, or what the security module of a Linux says.
+    let label = must(bytes(GET_SECURITY, key), "its label");
+    expect(label.last(), Some(&0), "the end of its label");
     expect(one(99, key), Err(EOPNOTSUPP), "another operation");
 
     must(one(REVOKE, key), "revoke");
