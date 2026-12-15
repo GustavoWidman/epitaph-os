@@ -47,6 +47,7 @@ const RESTRICT: &str = "/proc/sys/kernel/dmesg_restrict";
 const USER_FACILITY: u32 = 8;
 
 fn main() {
+    drain_console();
     let settings = [PRINTK, WRITERS, RESTRICT].map(|path| (path, setting(path)));
     set(WRITERS, "on\n");
     messages();
@@ -60,6 +61,20 @@ fn main() {
     for (path, text) in settings {
         set(path, &text);
     }
+}
+
+/// Waits until the console has sent what the runner wrote: a message that the
+/// kernel prints would cut into it.
+fn drain_console() {
+    const TCSBRK: u64 = 0x5409;
+    let console = must(
+        errno(OpenOptions::new().write(true).open("/dev/console")),
+        "/dev/console",
+    );
+    must(
+        call(Sys::ioctl, [console.as_raw_fd() as u64, TCSBRK, 1]),
+        "draining the console",
+    );
 }
 
 fn setting(path: &str) -> String {
