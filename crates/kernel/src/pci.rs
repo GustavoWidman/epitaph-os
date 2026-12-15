@@ -21,6 +21,7 @@ use crate::{
 const VENDOR_NONE: u16 = 0xffff;
 const COMMAND: u16 = 0x04;
 const STATUS: u16 = 0x06;
+const CLASS: u16 = 0x08;
 const HEADER_TYPE: u16 = 0x0e;
 const BAR0: u16 = 0x10;
 const SECONDARY_BUS: u16 = 0x19;
@@ -34,6 +35,8 @@ const HEADER_BRIDGE: u8 = 0x01;
 
 pub const CAP_MSIX: u8 = 0x11;
 pub const CAP_VENDOR: u8 = 0x09;
+/// The entries of the MSI-X table but one, in its control register.
+const MSIX_SIZE: u16 = 0x7ff;
 const MSIX_ENABLE: u16 = 1 << 15;
 const MSIX_FUNCTION_MASK: u16 = 1 << 14;
 const MSIX_ENTRY: usize = 16;
@@ -118,6 +121,27 @@ impl Function {
         );
     }
 
+    /// Keeps the device from reaching memory.
+    pub fn disable_bus_master(&self) {
+        self.write16(COMMAND, self.read16(COMMAND) & !COMMAND_BUS_MASTER);
+    }
+
+    /// The class, subclass and programming interface, from the high byte
+    /// down.
+    pub fn class(&self) -> u32 {
+        self.read32(CLASS) >> 8
+    }
+
+    /// The entries of the MSI-X table; 0 without one.
+    pub fn msix_entries(&self) -> usize {
+        self.capabilities()
+            .into_iter()
+            .find(|&(id, _)| id == CAP_MSIX)
+            .map_or(0, |(_, cap)| {
+                usize::from(self.read16(cap + 2) & MSIX_SIZE) + 1
+            })
+    }
+
     /// The capabilities in the function's list: ID and offset. A list that
     /// loops is cut off.
     pub fn capabilities(&self) -> Vec<(u8, u16)> {
@@ -173,7 +197,7 @@ impl Function {
             .find(|&(id, _)| id == CAP_MSIX)
             .ok_or("no MSI-X capability")?;
         let control = self.read16(cap + 2);
-        let entries = usize::from(control & 0x7ff) + 1;
+        let entries = usize::from(control & MSIX_SIZE) + 1;
         if messages.len() > entries {
             return Err("more vectors than MSI-X table entries");
         }

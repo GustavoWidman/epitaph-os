@@ -14,8 +14,10 @@
 
 pub mod cache;
 mod file;
+pub mod nvme;
 pub mod pages;
 pub mod virtio_blk;
+pub mod watchdog;
 
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
