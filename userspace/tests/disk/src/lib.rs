@@ -143,3 +143,110 @@ pub mod written {
         must(file.sync_all(), "fsync of the manifest");
     }
 }
+
+/// What the tests that count the disk's requests share: the counters of
+/// the device a path lives on, from `/proc/diskstats`, and memory aligned
+/// to the page for `O_DIRECT`.
+pub mod device {
+    use std::alloc::{alloc_zeroed, dealloc, Layout};
+    use std::fs;
+    use std::ops::{Deref, DerefMut};
+    use std::os::unix::fs::MetadataExt;
+
+    use cases::fail;
+
+    use super::written::{must, PAGE};
+
+    #[cfg(target_arch = "x86_64")]
+    pub const O_DIRECT: i32 = 0o40000;
+    #[cfg(target_arch = "aarch64")]
+    pub const O_DIRECT: i32 = 0o200000;
+
+    /// The request counters of one device, in 512-byte sectors.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Counters {
+        pub reads: u64,
+        pub read_sectors: u64,
+        pub writes: u64,
+        pub write_sectors: u64,
+    }
+
+    /// The device that holds `path`, as its `(major, minor)`.
+    pub fn of(path: &str) -> (u64, u64) {
+        let dev = must(fs::metadata(path), &format!("stat of {path}")).dev();
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        (major, minor)
+    }
+
+    /// The counters `/proc/diskstats` shows for `device` now.
+    pub fn counters(device: (u64, u64)) -> Counters {
+        let text = must(
+            fs::read_to_string("/proc/diskstats"),
+            "reading /proc/diskstats",
+        );
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let number = |at: usize| fields.get(at).and_then(|field| field.parse::<u64>().ok());
+            if number(0) != Some(device.0) || number(1) != Some(device.1) {
+                continue;
+            }
+            let field = |at: usize| {
+                number(at).unwrap_or_else(|| fail(format!("a short /proc/diskstats line: {line}")))
+            };
+            return Counters {
+                reads: field(3),
+                read_sectors: field(5),
+                writes: field(7),
+                write_sectors: field(9),
+            };
+        }
+        fail(format!("/proc/diskstats has no line for device {device:?}"))
+    }
+
+    /// Zeroed memory that starts on a page, as `O_DIRECT` asks of a buffer.
+    pub struct Aligned {
+        ptr: *mut u8,
+        layout: Layout,
+    }
+
+    impl Aligned {
+        pub fn new(len: usize) -> Self {
+            let layout = Layout::from_size_align(len.max(1), PAGE).expect("a valid layout");
+            // SAFETY: the layout has a non-zero size.
+            let ptr = unsafe { alloc_zeroed(layout) };
+            if ptr.is_null() {
+                fail("no memory for an aligned buffer");
+            }
+            Self { ptr, layout }
+        }
+
+        pub fn from(bytes: &[u8]) -> Self {
+            let mut aligned = Self::new(bytes.len());
+            aligned.copy_from_slice(bytes);
+            aligned
+        }
+    }
+
+    impl Deref for Aligned {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            // SAFETY: the allocation holds `layout.size()` initialized bytes.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
+        }
+    }
+
+    impl DerefMut for Aligned {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            // SAFETY: as above, and `&mut self` makes the borrow unique.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+        }
+    }
+
+    impl Drop for Aligned {
+        fn drop(&mut self) {
+            // SAFETY: allocated in `new` with this layout.
+            unsafe { dealloc(self.ptr, self.layout) };
+        }
+    }
+}
