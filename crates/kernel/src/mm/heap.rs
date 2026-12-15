@@ -18,7 +18,7 @@ use core::{
 
 use super::{
     cache,
-    frame::{self, MAX_ORDER},
+    frame::{self, Purpose, MAX_ORDER},
     scattered, PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
 };
 use crate::sync::IrqSpinLock;
@@ -91,7 +91,7 @@ impl KernelAllocator {
                 magazine.pop().unwrap_or(null_mut())
             })
             .unwrap_or_else(|| HEAP.lock().allocate(class)),
-            None => alloc_large(pages_of(layout)).map_or(null_mut(), VirtAddr::as_ptr),
+            None => alloc_large(layout).map_or(null_mut(), VirtAddr::as_ptr),
         }
     }
 }
@@ -255,11 +255,17 @@ fn pages_of(layout: Layout) -> usize {
     layout.size().max(layout.align()).div_ceil(PAGE_SIZE)
 }
 
-/// `pages` pages for the heap. Memory is not reclaimed for a block, as
-/// single frames serve as well.
-fn alloc_large(pages: usize) -> Option<VirtAddr> {
+/// Pages for the heap. Memory is not reclaimed for a block, as single
+/// frames serve as well.
+fn alloc_large(layout: Layout) -> Option<VirtAddr> {
+    let pages = pages_of(layout);
     if pages == 1 {
-        return frame::alloc_frames(0).map(PhysAddr::to_virt);
+        // Only a `vfs::Page` asks to be aligned to one.
+        let purpose = match layout.align() {
+            PAGE_SIZE => Purpose::Contents,
+            _ => Purpose::Kernel,
+        };
+        return frame::alloc_frame(purpose).map(PhysAddr::to_virt);
     }
     let order = pages.next_power_of_two().trailing_zeros() as usize;
     let block = (order <= MAX_ORDER).then(|| frame::alloc_frames_once(order));

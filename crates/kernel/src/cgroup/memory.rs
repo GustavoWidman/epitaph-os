@@ -14,11 +14,14 @@
 //!
 //! The kernel's own memory, such as page tables and what a disk filesystem
 //! keeps besides the contents of files, is charged to nobody.
+//!
+//! A machine that runs short of memory is settled the same way, by whoever
+//! took some of the last pages, over all that there is.
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     ptr::null_mut,
-    sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering},
+    sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -39,7 +42,7 @@ use crate::{
         signal::{self, SI_KERNEL},
         Mm, Process, Thread,
     },
-    sched,
+    sched::{self, Task},
     sync::{IrqSpinLock, Mutex},
     time,
 };
@@ -299,12 +302,6 @@ const fn note(number: u32, kind: Kind) -> u32 {
     number << 2 | (kind as u32 + 1)
 }
 
-/// Whether a page with this note is charged to an account.
-#[inline]
-pub const fn is_charge(note: u32) -> bool {
-    note >> 2 != 0
-}
-
 /// What the page at `frame` holds; `None` for memory of the kernel's own.
 pub fn kind_of(frame: PhysAddr) -> Option<Kind> {
     kind_in(frame::page_info(frame).note())
@@ -319,17 +316,50 @@ const fn kind_in(note: u32) -> Option<Kind> {
     }
 }
 
+/// The pages in use of each [`Kind`], whoever they are charged to, as one
+/// CPU counts them.
+pub(crate) struct Pages([AtomicI64; 3]);
+
+impl Pages {
+    pub(crate) const fn new() -> Pages {
+        Pages([const { AtomicI64::new(0) }; 3])
+    }
+
+    #[inline]
+    fn add(&self, kind: Kind, pages: i64) {
+        self.0[kind as usize].fetch_add(pages, Ordering::Relaxed);
+    }
+}
+
+/// How many pages of `kind` are in use on the machine.
+pub fn in_use(kind: Kind) -> u64 {
+    let counted = percpu::all().map(|cpu| cpu.pages.0[kind as usize].load(Ordering::Relaxed));
+    u64::try_from(counted.sum::<i64>()).unwrap_or(0)
+}
+
 /// Notes what the new page at `frame` holds, and charges it to the group of
 /// the calling process.
 #[inline]
 pub fn charge(frame: PhysAddr, kind: Kind) {
-    frame::page_info(frame).set_note(note(0, kind));
-    with_paying(|thread| charge_to(thread, frame, kind));
+    begin(frame, kind);
+    with_paying(|thread| pay(thread, frame, kind));
 }
 
-/// [`charge`] as `thread`, which is the caller but in a test.
-#[inline(never)]
+/// [`charge`] as `thread`, whoever calls.
+#[cfg(feature = "ktest")]
 pub(crate) fn charge_to(thread: &Thread, frame: PhysAddr, kind: Kind) {
+    begin(frame, kind);
+    pay(thread, frame, kind);
+}
+
+#[inline]
+fn begin(frame: PhysAddr, kind: Kind) {
+    frame::page_info(frame).set_note(note(0, kind));
+    percpu::this().pages.add(kind, 1);
+}
+
+#[inline(never)]
+fn pay(thread: &Thread, frame: PhysAddr, kind: Kind) {
     let payer = thread.process().membership().payer();
     let mut number = payer.number.load(Ordering::Relaxed);
     if number == 0 {
@@ -364,8 +394,10 @@ pub fn charge_row(first: PhysAddr, pages: u32, kind: Kind) -> bool {
     for pfn in first.pfn()..first.pfn() + pages as usize {
         frame::page_info(PhysAddr::from_pfn(pfn)).set_note(note(number, kind));
     }
+    let cpu = percpu::this();
+    cpu.pages.add(kind, pages.into());
     if number != 0 {
-        held(number).add(percpu::this().id, kind, pages.into());
+        held(number).add(cpu.id, kind, pages.into());
     }
     true
 }
@@ -373,8 +405,12 @@ pub fn charge_row(first: PhysAddr, pages: u32, kind: Kind) -> bool {
 /// Takes back what [`charge`] noted of a page, which is free.
 pub fn uncharge(note: u32) {
     let number = note >> 2;
-    let kind = kind_in(note).expect("a charged page is of some kind");
+    let kind = kind_in(note).expect("a noted page is of some kind");
     let cpu = percpu::this();
+    cpu.pages.add(kind, -1);
+    if number == 0 {
+        return;
+    }
     held(number).remove(cpu.id, kind);
     give_back(cpu.stock.put_back(number));
 }
@@ -487,7 +523,7 @@ fn before_fault_of(thread: &Thread) -> bool {
         };
         // Nothing that could go is like a machine without memory: the
         // thread tries until something is free.
-        let wait = match make_room(&full, 1, false) {
+        let wait = match make_room(Short::Group(&full), 1, false) {
             Room::Made => continue,
             Room::Soon => SOON,
             Room::Never => LATER,
@@ -516,10 +552,25 @@ fn rest(thread: &Thread, time: Duration) -> bool {
     !sched::sleep_until_woken(Some(time::now() + time), || signal::ends(thread))
 }
 
-/// Settles what the calling thread took past the limits of its group, with
-/// nothing held: on its way to user mode, or in between two steps of a long
-/// system call. `ENOMEM` if nothing is left that could go, and `EINTR` if
-/// the thread ends first.
+/// Has the calling thread, which took some of the machine's last pages,
+/// settle that before it is in user mode again. Called wherever the kernel
+/// needs memory.
+#[cold]
+pub fn owe() {
+    if !percpu::ready() {
+        return;
+    }
+    let task = percpu::this().current.load(Ordering::Acquire);
+    // SAFETY: the scheduler keeps the running task.
+    if let Some(thread) = unsafe { task.as_ref() }.and_then(Task::user) {
+        thread.owe_memory();
+    }
+}
+
+/// Settles what the calling thread took past the limits of its group, or of
+/// the machine's last pages, with nothing held: on its way to user mode, or
+/// in between two steps of a long system call. `ENOMEM` if nothing is left
+/// that could go, and `EINTR` if the thread ends first.
 #[inline]
 pub fn settle() -> Result<(), Errno> {
     sched::with_current(|task| match task.user() {
@@ -530,22 +581,55 @@ pub fn settle() -> Result<(), Errno> {
 
 #[cold]
 fn settle_for(thread: &Thread) -> Result<(), Errno> {
+    relieve(thread, Short::Machine)?;
     let Some(account) = thread.process().membership().payer().account() else {
         return Ok(());
     };
     for above in account.upward() {
-        keep_below_max(thread, above)?;
+        relieve(thread, Short::Group(above))?;
     }
     slow_down(thread, &account);
     Ok(())
 }
 
-/// Has `account` give memory back until it keeps its limit, or `thread`,
-/// the caller, ends, which is `EINTR`. `ENOMEM` if nothing is left that
-/// could go.
-fn keep_below_max(thread: &Thread, account: &Account) -> Result<(), Errno> {
-    while account.pages() > account.max() {
-        match make_room(account, 0, false) {
+/// Waits until the machine has memory again that a program may have.
+/// `false` if nothing is left that could go. Called with nothing held.
+pub fn wait_for_some() -> bool {
+    sched::with_current(|task| match task.user() {
+        Some(thread) => relieve(thread, Short::Machine) != Err(Errno::ENOMEM),
+        None => false,
+    })
+}
+
+/// Waits a little for the machine to have memory again, in a thread that may
+/// hold something that a process needs to end: not for longer than `left`,
+/// which it takes the wait from. `false` if that is over.
+pub fn wait_a_little(left: &mut Duration) -> bool {
+    *left = left.saturating_sub(SOON);
+    !left.is_zero() && sched::with_current(|task| task.user().is_some_and(|me| rest(me, SOON)))
+}
+
+/// How long such a thread goes on waiting.
+pub const PATIENCE: Duration = Duration::from_secs(1);
+
+/// What `get` returns once there is the memory it takes, or `ENOMEM` if that
+/// takes too long or the calling process is to end instead. For a thread that
+/// may hold something that a process needs to end.
+pub fn patiently<T>(mut get: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
+    let mut left = PATIENCE;
+    loop {
+        match get() {
+            Err(Errno::ENOMEM) if settle_later() && wait_a_little(&mut left) => {}
+            got => return got,
+        }
+    }
+}
+
+/// Has memory of `short` go until it has enough, or `thread`, the caller,
+/// ends, which is `EINTR`. `ENOMEM` if nothing is left that could go.
+fn relieve(thread: &Thread, short: Short) -> Result<(), Errno> {
+    while short.excess(0) > 0 {
+        match make_room(short, 0, false) {
             Room::Made => {}
             Room::Never => return Err(Errno::ENOMEM),
             Room::Soon if rest(thread, SOON) => {}
@@ -563,11 +647,12 @@ pub fn settle_later() -> bool {
         let Some(thread) = task.user().filter(|thread| thread.owes_memory()) else {
             return true;
         };
-        let Some(account) = thread.process().membership().payer().account() else {
-            return true;
-        };
-        let full = |account: &&Account| account.pages() > account.max();
-        let full = account.upward().find(full);
+        let account = thread.process().membership().payer().account();
+        let groups = account.iter().flat_map(|account| account.upward());
+        let full = [Short::Machine]
+            .into_iter()
+            .chain(groups.map(Short::Group))
+            .find(|short| short.excess(0) > 0);
         if let Some(full) = full {
             make_room(full, 0, true);
         }
@@ -588,7 +673,68 @@ fn check_for(thread: &Thread) -> Result<(), Errno> {
         return Ok(());
     };
     let mut above = account.upward();
-    above.try_for_each(|above| keep_below_max(thread, above))
+    above.try_for_each(|above| relieve(thread, Short::Group(above)))
+}
+
+/// What has too little memory.
+#[derive(Clone, Copy)]
+enum Short<'a> {
+    Group(&'a Account),
+    Machine,
+}
+
+impl<'a> Short<'a> {
+    /// How many pages it has too many in use, if it is to take `pages` more.
+    fn excess(self, pages: u64) -> u64 {
+        match self {
+            Short::Group(account) => (account.pages() + pages).saturating_sub(account.max()),
+            Short::Machine => frame::shortage() as u64,
+        }
+    }
+
+    /// Gives what CPUs charged ahead to it back.
+    fn empty_stocks(self) {
+        if let Short::Group(account) = self {
+            empty_stocks(account);
+        }
+    }
+
+    /// Its pages of files.
+    fn files(self) -> u64 {
+        match self {
+            Short::Group(account) => account.tally().files,
+            Short::Machine => in_use(Kind::File),
+        }
+    }
+
+    /// How many of them are what the processes run, and go back to at once:
+    /// with fewer it is out of memory, not slow.
+    fn spared(self) -> u64 {
+        match self {
+            Short::Group(account) => (account.max() / 8).min(RUNNING),
+            Short::Machine => (all_pages() / 64).min(RUNNING_ALL),
+        }
+    }
+
+    fn group(self) -> Id {
+        match self {
+            Short::Group(account) => account.owner.group,
+            Short::Machine => cgroup::ROOT,
+        }
+    }
+
+    fn account(self) -> Option<&'a Account> {
+        match self {
+            Short::Group(account) => Some(account),
+            Short::Machine => None,
+        }
+    }
+
+    fn count(self, event: Event) {
+        if let Short::Group(account) = self {
+            count(account, event);
+        }
+    }
 }
 
 /// What [`make_room`] came to.
@@ -600,23 +746,19 @@ enum Room {
     Never,
 }
 
-/// Makes room for `pages` more in `account`, which is at its limit: takes
-/// back what it has cached, or else ends a process. `busy` says that the
-/// caller may hold something that others wait for.
-fn make_room(account: &Account, pages: u64, busy: bool) -> Room {
-    empty_stocks(account);
-    let excess = || (account.pages() + pages).saturating_sub(account.max());
-    if excess() == 0 {
+/// Makes room for `pages` more in `short`, which has too little memory:
+/// takes back what it has cached, or else ends a process. `busy` says that
+/// the caller may hold something that others wait for.
+fn make_room(short: Short, pages: u64, busy: bool) -> Room {
+    short.empty_stocks();
+    if short.excess(pages) == 0 {
         return Room::Made;
     }
-    count(account, Event::Max);
-    // What is left of files is what the processes run, and go back to at
-    // once: the group is out of memory, not slow.
-    let spared = (account.max() / 8).min(RUNNING);
+    short.count(Event::Max);
     // A good part of them at a time, as each time looks at all of them.
-    let files = account.tally().files;
+    let (files, spared) = (short.files(), short.spared());
     let ahead = (files / 16).clamp(BATCH.into(), 1024);
-    if reclaim(account, excess() + ahead, spared, busy) > 0 {
+    if reclaim(short, short.excess(pages) + ahead, spared, busy) > 0 {
         return Room::Made;
     }
     if busy && files > spared {
@@ -624,15 +766,17 @@ fn make_room(account: &Account, pages: u64, busy: bool) -> Room {
     }
     static ENDING: Mutex<()> = Mutex::new(());
     let _ending = ENDING.lock();
-    empty_stocks(account);
-    if excess() == 0 {
+    short.empty_stocks();
+    if short.excess(pages) == 0 {
         return Room::Made;
     }
-    end_one(account)
+    end_one(short)
 }
 
 /// The most pages of files that a group at its limit keeps mapped.
 const RUNNING: u64 = 128;
+/// The most that a machine short of memory does: 64 MiB.
+const RUNNING_ALL: u64 = 16 << 10;
 
 fn count(account: &Account, event: Event) {
     count_in(account.owner.group, event);
@@ -646,15 +790,20 @@ fn count_in(group: Id, event: Event) {
     });
 }
 
-/// Takes `pages` back of the files that `account` has cached, and returns
-/// how many went. Pages that nobody uses go first. Then, if there are more
-/// than `spared` of them, so do those that are mapped and, unless `busy`,
-/// those that a disk must have first.
-fn reclaim(account: &Account, pages: u64, spared: u64, busy: bool) -> u64 {
+/// Takes `pages` back of the files that `short` has cached, and returns how
+/// many went. Pages that nobody uses go first, then what is known of files
+/// that nobody uses. Then, if there are more than `spared` pages of files,
+/// so do those that are mapped and, unless `busy`, those that a disk must
+/// have first.
+fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
     let want = usize::try_from(pages).unwrap_or(usize::MAX);
+    let account = short.account();
     let unused = || ext4::reclaim_of(account, want) as u64;
-    let more = || account.tally().files > spared;
+    let more = || short.files() > spared;
     let mut taken = unused();
+    if taken == 0 && account.is_none() {
+        taken = ext4::forget_unused(want) as u64;
+    }
     if taken == 0 && more() && ext4::unmap_of(account, want) > 0 {
         taken = unused();
     }
@@ -663,7 +812,7 @@ fn reclaim(account: &Account, pages: u64, spared: u64, busy: bool) -> u64 {
         ext4::unmap_of(account, want);
         taken = unused();
     }
-    if taken > 0 {
+    if let Some(account) = account.filter(|_| taken > 0) {
         account.reclaimed(percpu::this().id, taken);
         empty_stocks(account);
     }
@@ -675,7 +824,7 @@ fn reclaim(account: &Account, pages: u64, spared: u64, busy: bool) -> u64 {
 pub fn reclaim_asked(account: &Account, pages: u64) -> Result<(), Errno> {
     let mut taken = 0;
     while taken < pages {
-        match reclaim(account, pages - taken, 0, false) {
+        match reclaim(Short::Group(account), pages - taken, 0, false) {
             0 => return Err(Errno::EAGAIN),
             some => taken += some,
         }
@@ -689,9 +838,9 @@ pub fn enforce(account: &Account) {
     empty_stocks(account);
     let excess = account.pages().saturating_sub(account.high());
     if excess > 0 {
-        reclaim(account, excess, 0, false);
+        reclaim(Short::Group(account), excess, 0, false);
     }
-    let _ = keep_below_max(process::current().thread(), account);
+    let _ = relieve(process::current().thread(), Short::Group(account));
 }
 
 /// Slows `thread`, the caller, down for being in a group past
@@ -714,7 +863,7 @@ fn slow_down(thread: &Thread, account: &Account) {
             continue;
         }
         count(above, Event::High);
-        reclaim(above, excess, 0, false);
+        reclaim(Short::Group(above), excess, 0, false);
         let excess = above.pages().saturating_sub(high);
         furthest = furthest.max((excess << 20) / high.max(1));
     }
@@ -799,22 +948,27 @@ fn memory_of(process: &Process) -> Option<Arc<Mm>> {
     })
 }
 
-/// Ends the process of `account` whose end frees the most, and with it the
+/// Ends the process of `short` whose end frees the most, and with it the
 /// group that says it ends as a whole. Waits for nothing, and ends nobody
 /// while another is still on its way out.
-fn end_one(account: &Account) -> Room {
-    let group = account.owner.group;
+fn end_one(short: Short) -> Room {
+    let group = short.group();
     let within = with_tree(|tree| match tree.is_removed(group) {
         true => Vec::new(),
         false => super::processes_within(tree, group),
     });
-    let ending =
-        |process: &Arc<Process>| signal::is_ending(process) && memory_of(process).is_some();
+    // The last thread leaves its process once the memory is free.
+    let ending = |process: &Arc<Process>| {
+        signal::is_ending(process) && process.with_threads(|threads| !threads.is_empty())
+    };
     if within.iter().any(ending) {
         return Room::Soon;
     }
-    count(account, Event::Out);
-    let total = account.max().min(all_pages());
+    short.count(Event::Out);
+    let all = all_pages();
+    let total = short
+        .account()
+        .map_or(all, |account| account.max().min(all));
     let candidates = within.iter().filter(|process| may_end(process));
     let scored = candidates.filter_map(|process| Some((badness(process, total)?, process)));
     let Some((_, victim)) = scored.max_by_key(|&(score, _)| score) else {
@@ -835,22 +989,30 @@ fn end_one(account: &Account) -> Room {
         .map_or(0, |mm| mm.with(|space| space.resident().total()))
         * PAGE_SIZE as u64
         / 1024;
+    let (path, name) = (String::from_utf8_lossy(&path), victim.comm());
+    let why = match short {
+        Short::Group(_) => format_args!("{path} is at its limit"),
+        Short::Machine => format_args!("the machine is out of it"),
+    };
     kprintln!(
-        "Epitaph memory: {} is at its limit, ending process {} with {kib} KiB",
-        String::from_utf8_lossy(&path),
+        "Epitaph memory: {why}, ending process {} \"{}\" with {kib} KiB",
         victim.pid(),
+        String::from_utf8_lossy(&name),
     );
     end(victim);
     // Who shares its memory keeps it, too, but is not counted.
     if let Some(mm) = mm {
-        let mut sharing = Vec::new();
-        process::for_each(|process| {
-            let shares = memory_of(process).is_some_and(|other| Arc::ptr_eq(&other, &mm));
-            if shares && process.pid() != 1 && !Arc::ptr_eq(process, victim) {
-                sharing.push(process.clone());
-            }
-        });
-        sharing.iter().for_each(kill);
+        let shares = |process: &&Arc<Process>| {
+            let other = memory_of(process);
+            other.is_some_and(|other| Arc::ptr_eq(&other, &mm))
+                && process.pid() != 1
+                && !Arc::ptr_eq(process, victim)
+        };
+        // Outside the lock of the process table, as the last reference to
+        // the memory of one that ends meanwhile may be the one taken here.
+        let mut all = Vec::new();
+        process::for_each(|process| all.push(process.clone()));
+        all.iter().filter(shares).for_each(kill);
     }
     if let Some((whole, processes)) = whole {
         count_in(whole, Event::KillWhole);

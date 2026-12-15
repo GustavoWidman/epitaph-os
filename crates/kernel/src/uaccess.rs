@@ -81,10 +81,18 @@ fn resolve_current(access: Access, resolve: Resolve) -> impl FnMut(VirtAddr) -> 
         let mm = mm.get_or_insert_with(|| process::current().thread().mm());
         match resolve {
             // Before the page is there, as the copy would go on with it.
-            Resolve::Sleeping => match memory::settle_later() {
-                true => mm.fault(process::current().thread(), address, access),
-                false => Err(Fault::OutOfMemory),
-            },
+            Resolve::Sleeping => {
+                let mut left = memory::PATIENCE;
+                loop {
+                    if !memory::settle_later() {
+                        break Err(Fault::OutOfMemory);
+                    }
+                    match mm.fault(process::current().thread(), address, access) {
+                        Err(Fault::OutOfMemory) if memory::wait_a_little(&mut left) => {}
+                        resolved => break resolved,
+                    }
+                }
+            }
             Resolve::Atomic => mm.with(|space| {
                 let resolved = space.handle_fault(address, access);
                 space.take_missing();

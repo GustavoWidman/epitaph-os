@@ -11,11 +11,12 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
+use ::cgroup::memory::Stock;
 use ::random::Generator;
-use cgroup::memory::Stock;
 
 use crate::{
     arch::{Context, CurrentArch},
+    cgroup::memory,
     mm::{
         self,
         stack::{KernelStack, TASK_STACK_PAGES},
@@ -63,6 +64,8 @@ pub struct PerCpu {
     pub(crate) caches: mm::CpuCaches,
     /// Pages charged ahead to a control group.
     pub(crate) stock: Stock,
+    /// The pages in use that this CPU had, less those it gave back.
+    pub(crate) pages: memory::Pages,
     pub(crate) profile: CpuProfile,
     /// Serves this CPU's requests for random bytes.
     pub(crate) random: IrqSpinLock<Generator>,
@@ -131,6 +134,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         tlb: tlb::CpuTlb::new(),
         caches: mm::CpuCaches::new(),
         stock: Stock::new(),
+        pages: memory::Pages::new(),
         profile: CpuProfile::new(),
         random: IrqSpinLock::new(Generator::new()),
         timing: random::Timing::new(),
