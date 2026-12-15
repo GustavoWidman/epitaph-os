@@ -550,37 +550,16 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(Some((physical, data)))
     }
 
-    /// Makes logical blocks `first..first + count` of regular file `ino`
-    /// ready to take data: maps the holes to newly allocated blocks, kept
-    /// together near the blocks before them, and marks unwritten blocks
-    /// written. Raises the size on disk to `size` if it is less. Returns
-    /// where the blocks are; the caller writes their data before the next
-    /// commit.
-    pub fn allocate(
-        &mut self,
-        ino: u32,
-        first: u64,
-        count: u64,
-        size: u64,
-    ) -> Result<Vec<Run>, Error> {
-        let mut inode = self.writable_file(ino)?;
-        let runs = self.map_range(&mut inode, first, count, false)?;
-        for run in runs.iter().filter(|run| run.unwritten) {
-            self.mark_written(&mut inode, run.logical, run.logical + run.len)?;
-        }
-        if size > inode.size {
-            inode.size = size;
-        }
-        self.write_inode(&inode)?;
-        Ok(runs)
-    }
-
     /// Maps the holes of logical blocks `first..first + count` of regular
     /// file `ino` to newly allocated blocks as unwritten extents, which
     /// read as zeros, and returns where every block of the range is. A
     /// commit may come before the data reaches those blocks: until
     /// [`Filesystem::written`] marks them, a crash leaves zeros there and
     /// never what the blocks held before. The size stays.
+    ///
+    /// `NoSpace` may come after some of the holes got blocks, which they
+    /// keep: the file stays whole, and a call after the next commit, which
+    /// brings back the blocks freed since the last, goes on from there.
     pub fn allocate_unwritten(
         &mut self,
         ino: u32,
@@ -588,11 +567,18 @@ impl<S: BlockSource> Filesystem<S> {
         count: u64,
     ) -> Result<Vec<Run>, Error> {
         let mut inode = self.writable_file(ino)?;
-        let runs = self.map_range(&mut inode, first, count, true)?;
-        if runs.iter().any(|run| run.fresh) {
-            self.write_inode(&inode)?;
+        self.map_holes(&mut inode, first, count)
+    }
+
+    /// [`Filesystem::map_range`] and the inode it changed, written even
+    /// when it failed partway: the tree on disk holds what it mapped.
+    fn map_holes(&mut self, inode: &mut Inode, first: u64, count: u64) -> Result<Vec<Run>, Error> {
+        let before = inode.blocks;
+        let mapped = self.map_range(inode, first, count);
+        if inode.blocks != before {
+            self.write_inode(inode)?;
         }
-        Ok(runs)
+        mapped
     }
 
     /// Records that the data of logical blocks `first..first + count` of
@@ -639,15 +625,9 @@ impl<S: BlockSource> Filesystem<S> {
     }
 
     /// Where logical blocks `first..first + count` of `inode` live, the
-    /// holes among them given new blocks, unwritten ones if `unwritten`.
-    /// The caller writes `inode`.
-    fn map_range(
-        &mut self,
-        inode: &mut Inode,
-        first: u64,
-        count: u64,
-        unwritten: bool,
-    ) -> Result<Vec<Run>, Error> {
+    /// holes among them given new, unwritten blocks. The caller writes
+    /// `inode`, whose tree and block count agree whether it failed or not.
+    fn map_range(&mut self, inode: &mut Inode, first: u64, count: u64) -> Result<Vec<Run>, Error> {
         let end = first
             .checked_add(count)
             .filter(|&end| end <= LOGICAL_LIMIT)
@@ -680,21 +660,22 @@ impl<S: BlockSource> Filesystem<S> {
                     .min(self.sb.blocks_count - 1);
                     while block < hole_end {
                         let (physical, len) = self.alloc_blocks(goal, hole_end - block)?;
+                        let extent = Extent {
+                            logical: block,
+                            len,
+                            physical,
+                            unwritten: true,
+                        };
+                        if let Err(err) = self.insert_extent(inode, extent) {
+                            self.free_blocks(physical, len)?;
+                            return Err(err);
+                        }
                         inode.blocks += len * self.sectors_per_block();
-                        self.insert_extent(
-                            inode,
-                            Extent {
-                                logical: block,
-                                len,
-                                physical,
-                                unwritten,
-                            },
-                        )?;
                         runs.push(Run {
                             logical: block,
                             physical,
                             len,
-                            unwritten,
+                            unwritten: true,
                             fresh: true,
                         });
                         block += len;
@@ -734,62 +715,21 @@ impl<S: BlockSource> Filesystem<S> {
             return Err(Error::FileTooBig);
         }
         let (extents, _) = self.load_extents(&inode)?;
-        let mut holes = Vec::new();
-        let mut block = first;
-        for e in extents
+        let mapped: u64 = extents
             .iter()
-            .filter(|e| e.end() > first && e.logical < end)
-        {
-            if e.logical > block {
-                holes.push((block, e.logical));
-            }
-            block = block.max(e.end());
-        }
-        if block < end {
-            holes.push((block, end));
-        }
-        let wanted: u64 = holes.iter().map(|(a, b)| b - a).sum();
-        if wanted > self.free_blocks {
+            .map(|e| e.end().min(end).saturating_sub(e.logical.max(first)))
+            .sum();
+        let stats = self.stats();
+        if end - first - mapped > stats.free_blocks - stats.uncommitted_blocks {
             return Err(Error::NoSpace);
         }
-        for (start, stop) in holes {
-            let mut at = start;
-            let mut goal = self.goal_before(&inode, start)?;
-            while at < stop {
-                let (physical, got) = self.alloc_blocks(goal, stop - at)?;
-                inode.blocks += got * self.sectors_per_block();
-                self.insert_extent(
-                    &mut inode,
-                    Extent {
-                        logical: at,
-                        len: got,
-                        physical,
-                        unwritten: true,
-                    },
-                )?;
-                at += got;
-                goal = physical + got;
-            }
-        }
+        self.map_holes(&mut inode, first, end - first)?;
         if !keep_size && end_byte > inode.size {
             inode.size = end_byte;
         }
         inode.ctime = now;
         self.write_inode(&inode)?;
         Ok(inode)
-    }
-
-    /// Where data for logical block `block` of `inode` should go: after
-    /// the blocks mapped before it, or the start of its group.
-    fn goal_before(&self, inode: &Inode, block: u64) -> Result<u64, Error> {
-        let (extents, _) = self.load_extents(inode)?;
-        let at = extents.partition_point(|e| e.logical < block);
-        Ok(match at.checked_sub(1).and_then(|i| extents.get(i)) {
-            Some(e) => {
-                (e.physical + e.len + (block - e.end().min(block))).min(self.sb.blocks_count - 1)
-            }
-            None => self.inode_goal(inode.ino),
-        })
     }
 
     /// Frees the blocks wholly inside bytes `offset..offset + len` of

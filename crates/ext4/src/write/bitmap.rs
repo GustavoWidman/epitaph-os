@@ -29,39 +29,44 @@ fn set_padding(bitmap: &mut [u8], from: usize) {
     }
 }
 
-/// Runs of freed blocks, start to length, merged where they touch.
+/// Runs of freed blocks, start to length, merged where they touch, and how
+/// many blocks they hold.
 #[derive(Default)]
-pub(crate) struct Runs(BTreeMap<u64, u64>);
+pub(crate) struct Runs {
+    runs: BTreeMap<u64, u64>,
+    blocks: u64,
+}
 
 impl Runs {
     fn insert(&mut self, start: u64, len: u64) {
+        self.blocks += len;
         let mut new_start = start;
         let mut new_end = start + len;
-        if let Some((&before, &before_len)) = self.0.range(..start).next_back() {
+        if let Some((&before, &before_len)) = self.runs.range(..start).next_back() {
             if before + before_len == start {
                 new_start = before;
-                self.0.remove(&before);
+                self.runs.remove(&before);
             }
         }
-        if let Some(after_len) = self.0.remove(&new_end) {
+        if let Some(after_len) = self.runs.remove(&new_end) {
             new_end += after_len;
         }
-        self.0.insert(new_start, new_end - new_start);
+        self.runs.insert(new_start, new_end - new_start);
     }
 
     /// Where the run `block` is in ends, if it is in one.
     fn until(&self, block: u64) -> Option<u64> {
-        let (&start, &len) = self.0.range(..=block).next_back()?;
+        let (&start, &len) = self.runs.range(..=block).next_back()?;
         (block < start + len).then_some(start + len)
     }
 
     /// The first block of the first run at or after `block`, if any.
     fn next(&self, block: u64) -> Option<u64> {
-        self.0.range(block..).next().map(|(&start, _)| start)
+        self.runs.range(block..).next().map(|(&start, _)| start)
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.0.iter().map(|(&start, &len)| (start, len))
+        self.runs.iter().map(|(&start, &len)| (start, len))
     }
 }
 
@@ -223,6 +228,11 @@ impl<S: BlockSource> Filesystem<S> {
             self.put_group(group, &g)?;
         }
         Ok(g)
+    }
+
+    /// The blocks freed by transactions that have not committed.
+    pub(crate) fn uncommitted_blocks(&self) -> u64 {
+        self.uncommitted_frees().map(|runs| runs.blocks).sum()
     }
 
     /// The runs of blocks freed by transactions that have not committed:

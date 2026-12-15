@@ -421,10 +421,8 @@ impl Rig {
         }
         let first = offset / bs;
         let last = (end as u64).div_ceil(bs);
-        let runs = self
-            .fs
-            .allocate(ino, first, last - first, content.len() as u64)?;
-        for run in runs {
+        let runs = self.fs.allocate_unwritten(ino, first, last - first)?;
+        for run in &runs {
             for i in 0..run.len {
                 let logical = (run.logical + i) as usize;
                 let mut block = vec![0u8; bs as usize];
@@ -434,14 +432,11 @@ impl Rig {
                 self.dev.put((run.physical + i) * bs, &block);
             }
         }
-        self.fs.set_attr(
-            ino,
-            ext4::Attr {
-                mtime: Some(now),
-                ..Default::default()
-            },
-            now,
-        )?;
+        for run in runs.iter().filter(|run| run.unwritten) {
+            self.fs.written(ino, run.logical, run.len, 0, None)?;
+        }
+        self.fs
+            .written(ino, 0, 0, content.len() as u64, Some(now))?;
         self.model.nodes.insert(ino, Node::File(content));
         Ok(())
     }
