@@ -17,6 +17,7 @@ mod generated;
 pub mod ipc;
 mod personality;
 mod pod;
+pub mod sched;
 mod syscall;
 pub mod timex;
 mod types;
