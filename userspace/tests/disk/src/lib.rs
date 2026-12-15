@@ -169,7 +169,7 @@ pub mod device {
         pub read_sectors: u64,
         pub writes: u64,
         pub write_sectors: u64,
-        pub discards: u64,
+        pub discard_sectors: u64,
         pub flushes: u64,
     }
 
@@ -220,7 +220,7 @@ pub mod device {
             read_sectors: number(&line, 5),
             writes: number(&line, 7),
             write_sectors: number(&line, 9),
-            discards: number(&line, 14),
+            discard_sectors: number(&line, 16),
             flushes: number(&line, 18),
         }
     }
