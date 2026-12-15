@@ -222,13 +222,14 @@ struct ProcInode {
 
 impl ProcInode {
     /// Whether the caller may enter the node, if it is the directory of a
-    /// process.
+    /// process or of what it has open.
     fn check_entry(&self) -> Result<()> {
         match (self.node, &self.process) {
             (Node::Dir(Dir::Pid(_)), Some(process)) => {
                 let process = process.upgrade().ok_or(Errno::ESRCH)?;
                 self.view.check(&process)
             }
+            (Node::Dir(Dir::FdInfos(pid)), _) => pid::check_fdinfo(pid),
             _ => Ok(()),
         }
     }
