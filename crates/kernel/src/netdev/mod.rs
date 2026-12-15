@@ -261,7 +261,7 @@ impl Interface {
     /// The card found its link or lost it.
     pub fn set_carrier(&self, up: bool) {
         if self.carrier.swap(up, Ordering::Relaxed) != up {
-            config::announce(&Change::Link(self.index));
+            config::carrier_changed(self.index);
         }
     }
 

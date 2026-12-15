@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::{
     cell::UnsafeCell,
     hint::spin_loop,
@@ -9,7 +10,7 @@ use core::{
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
     mm::tlb,
-    percpu,
+    percpu::{self, MAX_CPUS},
     sched::WaitQueue,
     time,
 };
@@ -185,6 +186,72 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+/// A value every CPU reads and few calls change, published as immutable
+/// snapshots. Each CPU holds its own copy in a slot under a lock of its own:
+/// a reader locks only its CPU's slot and takes a reference to that copy,
+/// which no other CPU's reader touches. A writer takes the writer lock,
+/// builds the next snapshot from the last one and stores a copy of it into
+/// every CPU's slot. A reader that took the snapshot before keeps reading
+/// the old one until it lets go.
+pub struct Published<T> {
+    /// The snapshot last published, under the lock writers take.
+    writer: IrqSpinLock<Option<Arc<T>>>,
+    slots: [IrqSpinLock<Option<Arc<T>>>; MAX_CPUS],
+}
+
+impl<T: Clone> Published<T> {
+    /// Holds nothing until something is published.
+    pub const fn new() -> Self {
+        Self {
+            writer: IrqSpinLock::new(None),
+            slots: [const { IrqSpinLock::new(None) }; MAX_CPUS],
+        }
+    }
+
+    /// The snapshot as this CPU sees it.
+    pub fn get(&self) -> Option<Arc<T>> {
+        self.slots[percpu::this().id].lock().clone()
+    }
+
+    /// Takes the writer lock: what is published stays until the guard goes
+    /// or publishes the next.
+    pub fn lock(&self) -> Publisher<'_, T> {
+        Publisher {
+            slots: &self.slots,
+            current: self.writer.lock(),
+        }
+    }
+}
+
+impl<T: Clone> Default for Published<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The right to publish the next snapshot of a [`Published`].
+pub struct Publisher<'a, T> {
+    slots: &'a [IrqSpinLock<Option<Arc<T>>>; MAX_CPUS],
+    current: IrqSpinLockGuard<'a, Option<Arc<T>>>,
+}
+
+impl<T: Clone> Publisher<'_, T> {
+    /// The snapshot last published.
+    pub fn current(&self) -> Option<&Arc<T>> {
+        self.current.as_ref()
+    }
+
+    /// Publishes `value`: every CPU reads it once this returns.
+    pub fn publish(&mut self, value: T) {
+        for slot in self.slots {
+            let copy = Some(Arc::new(value.clone()));
+            let old = core::mem::replace(&mut *slot.lock(), copy);
+            drop(old);
+        }
+        *self.current = Some(Arc::new(value));
     }
 }
 
