@@ -342,6 +342,19 @@ impl<'a> View<'a> {
         }
     }
 
+    /// The bytes of the view in `range`, or those of them it has.
+    pub fn slice(&self, range: Range<usize>) -> View<'a> {
+        let mut view = View::default();
+        let mut start = 0;
+        for piece in &self.pieces[..self.count] {
+            let from = range.start.saturating_sub(start).min(piece.len());
+            let to = range.end.saturating_sub(start).min(piece.len());
+            view.push(piece.get(from..to).unwrap_or_default());
+            start += piece.len();
+        }
+        view
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -416,6 +429,11 @@ mod tests {
         assert_eq!(view.copy(5), [0, 1, 2, 3, 4]);
         assert_eq!(view.copy(100), [0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(View::default().load(0, 1), None);
+
+        assert_eq!(view.slice(1..6).copy(100), [1, 2, 3, 4, 5]);
+        assert_eq!(view.slice(5..100).load(0, 3), Some(0x05_0607));
+        assert!(view.slice(8..9).is_empty());
+        assert!(view.slice(Range { start: 5, end: 3 }).is_empty());
     }
 
     #[test]

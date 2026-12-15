@@ -478,11 +478,11 @@ fn input(config: &Config, packet: Packet, index: u32, out: &mut Queue) {
 
 fn dispatch(datagram: &Datagram, index: u32, out: &mut Queue) {
     match datagram.protocol {
-        ip::TCP => tcp::input(datagram, out),
-        ip::UDP => udp::input(datagram, out),
+        ip::TCP => tcp::input(datagram, index, out),
+        ip::UDP => udp::input(datagram, index, out),
         ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, out),
         protocol => {
-            if !icmp::deliver_raw(datagram, protocol) {
+            if !icmp::deliver_raw(datagram, protocol, index) {
                 icmp::unreachable(datagram, icmp::Unreachable::Protocol, out);
             }
         }

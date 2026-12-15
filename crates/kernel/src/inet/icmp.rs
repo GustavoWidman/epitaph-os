@@ -25,6 +25,7 @@ use net::{
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
+    filter::Filter,
     next_inode,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
     Common, Family, Queue, DEFAULT_TTL,
@@ -138,7 +139,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let Ok((header, payload)) = datagram.icmp() else {
         return;
     };
-    deliver_icmp(datagram, header);
+    deliver_icmp(datagram, header, index);
     if v6
         && matches!(
             header.kind,
@@ -264,7 +265,7 @@ fn family_of(address: IpAddr) -> Family {
 /// Hands a datagram of `protocol`, neither ICMP nor a transport the stack
 /// has, to the raw sockets of that protocol; reports whether there was
 /// one.
-pub fn deliver_raw(datagram: &Datagram, protocol: u8) -> bool {
+pub fn deliver_raw(datagram: &Datagram, protocol: u8, index: u32) -> bool {
     let family = family_of(datagram.dst);
     let sockets = raw_sockets(family, protocol);
     if sockets.is_empty() {
@@ -272,7 +273,7 @@ pub fn deliver_raw(datagram: &Datagram, protocol: u8) -> bool {
     }
     let data = raw_data(datagram, family);
     for socket in &sockets {
-        socket.deliver(datagram, None, &data);
+        socket.deliver(datagram, None, &data, index);
     }
     true
 }
@@ -289,7 +290,7 @@ fn raw_data(datagram: &Datagram, family: Family) -> Payload {
     }
 }
 
-fn deliver_icmp(datagram: &Datagram, header: Header) {
+fn deliver_icmp(datagram: &Datagram, header: Header, index: u32) {
     let family = family_of(datagram.dst);
     let sockets = raw_sockets(family, datagram.protocol);
     if sockets.is_empty() {
@@ -297,7 +298,7 @@ fn deliver_icmp(datagram: &Datagram, header: Header) {
     }
     let data = raw_data(datagram, family);
     for socket in sockets {
-        socket.deliver(datagram, Some(header), &data);
+        socket.deliver(datagram, Some(header), &data, index);
     }
 }
 
@@ -307,7 +308,8 @@ struct State {
     options: Common,
     inbox: Inbox,
     /// `ICMP_FILTER` or `ICMP6_FILTER`: a set bit blocks that type.
-    filter: [u32; 8],
+    icmp_filter: [u32; 8],
+    filter: Filter,
     error: Option<Errno>,
 }
 
@@ -335,7 +337,8 @@ impl RawSocket {
                     ..Common::default()
                 },
                 inbox: Inbox::default(),
-                filter: [0; 8],
+                icmp_filter: [0; 8],
+                filter: Filter::default(),
                 error: None,
             }),
             head: Arc::new(Head::new()),
@@ -352,11 +355,11 @@ impl RawSocket {
         self.protocol == ip::ICMP || self.protocol == ip::ICMPV6
     }
 
-    fn deliver(&self, datagram: &Datagram, header: Option<Header>, data: &Payload) {
+    fn deliver(&self, datagram: &Datagram, header: Option<Header>, data: &Payload, index: u32) {
         let queued = {
             let mut state = self.state.lock();
             let blocked = header.is_some_and(|header| {
-                state.filter[usize::from(header.kind) / 32] & (1 << (header.kind % 32)) != 0
+                state.icmp_filter[usize::from(header.kind) / 32] & (1 << (header.kind % 32)) != 0
             });
             let mismatch = state.local.is_some_and(|local| local != datagram.dst)
                 || state.remote.is_some_and(|remote| remote != datagram.src);
@@ -364,10 +367,22 @@ impl RawSocket {
                 return;
             }
             let limit = state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
-            let message = Message {
+            // The same bytes as `raw_data` gives.
+            let start = match self.family {
+                Family::V4 => 0,
+                Family::V6 => datagram.upper,
+            };
+            let keep = state
+                .filter
+                .keep_datagram(datagram, start..datagram.end, index);
+            if keep == 0 {
+                return;
+            }
+            let mut message = Message {
                 from: SocketAddr::new(datagram.src, 0),
                 data: data.clone(),
             };
+            message.data.truncate(keep);
             state.inbox.push(message, limit)
         };
         if queued {
@@ -540,12 +555,23 @@ impl RawSocket {
         change(&mut self.state.lock().options);
     }
 
-    pub fn filter(&self) -> [u32; 8] {
-        self.state.lock().filter
+    pub fn icmp_filter(&self) -> [u32; 8] {
+        self.state.lock().icmp_filter
     }
 
-    pub fn set_filter(&self, filter: [u32; 8]) {
-        self.state.lock().filter = filter;
+    pub fn set_icmp_filter(&self, filter: [u32; 8]) {
+        self.state.lock().icmp_filter = filter;
+    }
+
+    pub fn filter(&self) -> Filter {
+        self.state.lock().filter.clone()
+    }
+
+    pub fn change_filter(
+        &self,
+        change: &mut dyn FnMut(&mut Filter) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        change(&mut self.state.lock().filter)
     }
 
     pub fn take_error(&self) -> Option<Errno> {
