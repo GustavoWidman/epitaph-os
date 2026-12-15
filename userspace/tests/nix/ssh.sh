@@ -51,6 +51,13 @@ status=$?
 /home/user
 not a tty" ] || fail "the command printed '$out'"
 
+# Timed like `nix::bench`.
+runs=3
+start=$(date +%s%N)
+for _ in $(seq $runs); do ssh -F $dir/config server true || fail "a login failed"; done
+ms=$(( ($(date +%s%N) - start) / runs / 1000000 ))
+echo "bench ssh_localhost_true $ms ms" 2>/dev/null > /dev/console
+
 sed "s|$dir/user$|$dir/other|" $dir/config > $dir/other_config
 out=$(ssh -F $dir/other_config server true 2>&1)
 [ $? = 255 ] || fail "another key was let in"
