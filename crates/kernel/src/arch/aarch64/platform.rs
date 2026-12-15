@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::arch::asm;
 
-use super::{gic, its, serial, smp, timer, Aarch64};
+use super::{gic, its, random, serial, smp, timer, Aarch64};
 use crate::{
     acpi::{Fadt, Madt, PsciConduit},
     arch::contract::platform::Platform,
@@ -52,6 +52,15 @@ impl Platform for Aarch64 {
 
     fn clock_hz() -> u64 {
         timer::hz()
+    }
+
+    #[inline(always)]
+    fn timing() -> u64 {
+        timer::ticks_unordered()
+    }
+
+    fn hardware_random(bytes: &mut [u8]) -> bool {
+        random::fill(bytes)
     }
 
     fn arm_timer(deadline: Instant) {

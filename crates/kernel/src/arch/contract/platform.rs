@@ -53,6 +53,15 @@ pub trait Platform {
 
     fn clock_hz() -> u64;
 
+    /// The counter behind `clock_ticks`, read as cheaply as can be: it may
+    /// be read ahead of the instructions before.
+    fn timing() -> u64;
+
+    /// Fills `bytes`, a whole number of words, from the CPU's own random
+    /// number generator, the one for seeds if it has that. Returns whether
+    /// it did: a CPU without one, or whose generator fails, leaves zeros.
+    fn hardware_random(bytes: &mut [u8]) -> bool;
+
     /// Arms this CPU's one-shot timer to interrupt at `deadline`, at once if
     /// it has passed.
     fn arm_timer(deadline: Instant);

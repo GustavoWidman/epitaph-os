@@ -102,6 +102,12 @@ pub(super) fn has_rdtscp() -> bool {
     __cpuid(0x8000_0001).edx & CPUID_RDTSCP != 0
 }
 
+/// The TSC, read ahead of what comes before if the CPU likes.
+#[inline(always)]
+pub(super) fn read_tsc_unordered() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 /// The TSC after every load before this call, so that a CPU that saw what
 /// another wrote reads no earlier time than it did. `rdtsc` may run ahead of
 /// those loads.

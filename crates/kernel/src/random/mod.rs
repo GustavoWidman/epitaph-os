@@ -1,78 +1,217 @@
-//! Kernel random bytes: the CPU's generator (`RDRAND`, `RNDR`) when it has
-//! one, otherwise SplitMix64 over a state the cycle counter keeps stirring.
-//! Good enough for `AT_RANDOM` and address randomization, not for keys.
+//! Random bytes fit for keys.
+//!
+//! One pool hashes whatever comes in that nobody outside can know: the
+//! loader's seed, the CPU's generator, a virtio device's bytes, the times
+//! of interrupts, what programs write to the devices. Once that is worth
+//! [`NEEDED`] bits, [`reseed`] extracts a key from the pool, and again
+//! every minute and whenever it is asked to. Each of these keys starts a
+//! generation. A CPU that serves a request under another generation than
+//! its own generator's first derives a key for it, so on the fast path CPUs
+//! share only a read of the generation.
+//!
+//! What a hardware source gives is only ever mixed in: nothing hands it out.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+mod interrupt;
+mod jitter;
+mod schedule;
 
-static STATE: AtomicU64 = AtomicU64::new(0);
+use core::{
+    slice,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
 
+use abi::Errno;
+use alloc::sync::Arc;
+use epitaph_boot::BootInfo;
+use random::{wipe, Generator, Key, Pool, BATCH};
+use spin::Once;
+use vfs::PollEvents;
+
+pub(crate) use interrupt::Timing;
+pub use schedule::start;
+
+use crate::{
+    arch::{CurrentArch, Platform},
+    dev::in_pieces,
+    kprintln,
+    mm::{PhysAddr, PAGE_SIZE},
+    percpu,
+    poll::Head,
+    process::signal::Restart,
+    sync::IrqSpinLock,
+    time, vdso,
+};
+
+/// How many bits nobody can guess the pool must hold before anyone gets
+/// bytes that are promised to be good.
+pub const NEEDED: u32 = 256;
+
+static POOL: IrqSpinLock<Pool> = IrqSpinLock::new(Pool::new());
+/// What the pool's input is worth so far, up to [`NEEDED`].
+static BITS: AtomicU32 = AtomicU32::new(0);
+/// What the CPUs derive their keys from, of the current generation.
+static BASE: IrqSpinLock<Key> = IrqSpinLock::new(Key::new([0; 32]));
+/// Counts the keys taken from the pool; 0 until the pool is worth one.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Takes what the machine has at boot: the loader's seed and the CPU's
+/// generator, which count, and what merely tells machines and boots apart.
+pub(crate) fn init(boot_info: &BootInfo) {
+    let seed = PhysAddr::new(boot_info.seed_phys).to_virt().as_ptr::<u8>();
+    // SAFETY: the loader left that many bytes there for this function, in
+    // frames that the allocator never gets.
+    let seed = unsafe { slice::from_raw_parts_mut(seed, boot_info.seed_len as usize) };
+    let mut hardware = [0; 64];
+    let from_cpu = CurrentArch::hardware_random(&mut hardware);
+
+    mix(seed);
+    mix(&hardware);
+    mix(&time::realtime().as_nanos().to_le_bytes());
+    mix(&boot_info.memory_map_len.to_le_bytes());
+    mix(&boot_info.kernel_phys_base.to_le_bytes());
+    let from_loader = 8 * seed.len() as u32;
+    let from_cpu = if from_cpu { NEEDED } else { 0 };
+    wipe(seed);
+    wipe(&mut hardware);
+    kprintln!("Epitaph random seed_bits={from_loader} cpu_bits={from_cpu}");
+    credit(from_loader + from_cpu);
+}
+
+/// Adds `bytes` to the pool. Input is never harmful, whoever gives it.
+pub fn mix(bytes: &[u8]) {
+    // A page at a time, as the lock masks interrupts.
+    for page in bytes.chunks(PAGE_SIZE) {
+        let now = CurrentArch::timing();
+        let mut pool = POOL.lock();
+        pool.mix(&now.to_le_bytes());
+        pool.mix(page);
+    }
+}
+
+/// Counts `bits` of what was mixed in as unknown to everyone. Bytes are
+/// good from the moment there are [`NEEDED`].
+pub fn credit(bits: u32) {
+    let add = |had: u32| Some(had.saturating_add(bits).min(NEEDED));
+    let had = BITS.fetch_update(Ordering::AcqRel, Ordering::Acquire, add);
+    let had = had.expect("the sum is always taken");
+    if had < NEEDED && had.saturating_add(bits) >= NEEDED {
+        reseed();
+        seeded_head().notify(PollEvents::IN | PollEvents::RDNORM);
+    }
+}
+
+/// What the pool was worth when it was last too little, or [`NEEDED`].
+pub fn bits() -> u32 {
+    BITS.load(Ordering::Relaxed)
+}
+
+/// Whether bytes are good for keys.
+pub fn seeded() -> bool {
+    generation() != 0
+}
+
+/// Counts the keys taken from the pool; 0 until it is seeded.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Where the pool announces that it is seeded.
+pub fn seeded_head() -> &'static Arc<Head> {
+    static HEAD: Once<Arc<Head>> = Once::new();
+    HEAD.call_once(|| Arc::new(Head::new()))
+}
+
+/// Blocks until the pool is seeded, or a signal arrives.
+pub fn wait_until_seeded() -> Result<(), Errno> {
+    if !seeded() {
+        let ready = || seeded().then_some(());
+        seeded_head().wait(PollEvents::IN, None, Restart::Sys, ready)?;
+    }
+    Ok(())
+}
+
+/// Starts a generation with a key that depends on all the pool got.
+pub fn reseed() {
+    let mut seed = extract();
+    let mut base = BASE.lock();
+    *base = Key::new(seed);
+    wipe(&mut seed);
+    let generation = GENERATION.load(Ordering::Relaxed) + 1;
+    GENERATION.store(generation, Ordering::Release);
+    vdso::set_random_generation(generation);
+}
+
+/// A seed from the pool and from what the CPU's generator says now.
+fn extract() -> [u8; 32] {
+    let mut fresh = [0; 32];
+    CurrentArch::hardware_random(&mut fresh);
+    let now = CurrentArch::timing();
+    let mut pool = POOL.lock();
+    pool.mix(&now.to_le_bytes());
+    let seed = pool.extract(&fresh);
+    drop(pool);
+    wipe(&mut fresh);
+    seed
+}
+
+/// Runs `request` on the calling CPU's generator, once the pool is seeded.
+#[inline]
+fn with_generator<T>(request: impl FnOnce(&mut Generator) -> T) -> Option<T> {
+    let current = generation();
+    if current == 0 {
+        return None;
+    }
+    let mut generator = percpu::this().random.lock();
+    if generator.generation() != current {
+        let mut base = BASE.lock();
+        generator.reseed(base.derive(), generation());
+    }
+    Some(request(&mut generator))
+}
+
+/// Fills `bytes`. Until the pool is seeded they come from it as it is, good
+/// enough to tell things apart.
 pub fn fill(bytes: &mut [u8]) {
-    for chunk in bytes.chunks_mut(8) {
-        let value = hardware_random().unwrap_or_else(mixed_clock);
-        chunk.copy_from_slice(&value.to_le_bytes()[..chunk.len()]);
+    if bytes.len() > BATCH {
+        return key().expand(bytes);
+    }
+    if with_generator(|generator| generator.fill(bytes)).is_none() {
+        key().expand(bytes);
     }
 }
 
-fn mixed_clock() -> u64 {
-    const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mut z = STATE
-        .fetch_add(GOLDEN ^ cycle_counter(), Ordering::Relaxed)
-        .wrapping_add(GOLDEN);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+/// A key for one caller.
+fn key() -> Key {
+    with_generator(Generator::derive).unwrap_or_else(|| {
+        let mut seed = extract();
+        let key = Key::new(seed);
+        wipe(&mut seed);
+        key
+    })
 }
 
-#[cfg(target_arch = "x86_64")]
-fn hardware_random() -> Option<u64> {
-    use core::arch::{asm, x86_64::__cpuid};
-
-    const CPUID_1_ECX_RDRAND: u32 = 1 << 30;
-    if __cpuid(1).ecx & CPUID_1_ECX_RDRAND == 0 {
-        return None;
+/// Hands `len` bytes to `sink` a piece at a time, as to a user buffer. They
+/// all come from one key that only this call has, and nothing is held while
+/// `sink` runs. It stops early where `sink` takes less than it got, and at a
+/// signal after a whole number of pages. Returns how many bytes `sink` took,
+/// and its error if it took none.
+pub fn give(
+    len: usize,
+    sink: &mut dyn FnMut(&[u8]) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    if len <= BATCH {
+        let mut bytes = [0; BATCH];
+        fill(&mut bytes[..len]);
+        let taken = sink(&bytes[..len]);
+        wipe(&mut bytes[..len]);
+        return taken;
     }
-    for _ in 0..10 {
-        let (value, ok): (u64, u8);
-        unsafe {
-            asm!("rdrand {}", "setc {}", out(reg) value, out(reg_byte) ok, options(nomem, nostack))
-        };
-        if ok != 0 {
-            return Some(value);
-        }
-    }
-    None
-}
-
-#[cfg(target_arch = "x86_64")]
-fn cycle_counter() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn hardware_random() -> Option<u64> {
-    use core::arch::asm;
-
-    let isar0: u64;
-    unsafe {
-        asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack, preserves_flags))
-    };
-    if (isar0 >> 60) & 0xf == 0 {
-        return None;
-    }
-    // RNDR, by its encoding so that the assembler needs no `rand` feature.
-    // It clears NZCV on success and sets Z on failure.
-    let (value, failed): (u64, u64);
-    unsafe {
-        asm!("mrs {}, s3_3_c2_c4_0", "cset {}, eq", out(reg) value, out(reg) failed, options(nomem, nostack))
-    };
-    (failed == 0).then_some(value)
-}
-
-#[cfg(target_arch = "aarch64")]
-fn cycle_counter() -> u64 {
-    let count: u64;
-    unsafe {
-        core::arch::asm!("mrs {}, cntvct_el0", out(reg) count, options(nomem, nostack, preserves_flags))
-    };
-    count
+    let mut key = key();
+    let mut page = [0; PAGE_SIZE];
+    let taken = in_pieces(len, |size| {
+        key.expand(&mut page[..size]);
+        sink(&page[..size])
+    });
+    wipe(&mut page);
+    taken
 }

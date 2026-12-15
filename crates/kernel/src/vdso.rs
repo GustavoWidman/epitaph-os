@@ -10,7 +10,7 @@
 use alloc::sync::Arc;
 use core::{
     ptr, slice,
-    sync::atomic::{fence, AtomicU32, Ordering},
+    sync::atomic::{fence, AtomicU32, AtomicU64, Ordering},
 };
 
 use abi::Errno;
@@ -53,6 +53,8 @@ struct Data {
     base_ticks: u64,
     nanos_per_tick: u64,
     realtime_at_boot: u64,
+    /// [`random::generation`].
+    random_generation: AtomicU64,
 }
 
 struct Vdso {
@@ -106,6 +108,17 @@ pub fn init() {
             sigreturn: sigreturn_offset(),
         })
     });
+}
+
+/// Tells the programs that the kernel's generation of random keys is now
+/// `generation`.
+pub(crate) fn set_random_generation(generation: u64) {
+    if let Some(Some(vdso)) = VDSO.get() {
+        // SAFETY: `init` made the page, and the field is only read and
+        // written as an atomic.
+        let data = unsafe { &*vdso.pages.frame(0).to_virt().as_ptr::<Data>() };
+        data.random_generation.store(generation, Ordering::Release);
+    }
 }
 
 /// Maps the vDSO into a new image's address space at a random page in the

@@ -57,7 +57,8 @@ pub fn dispatch(slot: usize) {
 /// says, on the CPU's interrupt stack.
 /// A received packet goes all the way to its socket there and what answers
 /// it is sent, as are the segments of a TCP timer, which is more than a
-/// task deep in a system call has room for on its own stack.
+/// task deep in a system call has room for on its own stack. When each
+/// interrupt came goes to the random number generator.
 pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) {
     extern "C" fn enter<F: FnMut()>(handle: usize) {
         // SAFETY: `on_interrupt_stack` holds it until this returns.
@@ -65,8 +66,10 @@ pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) 
         handle();
     }
     let interrupt = profile::ON.then(|| Interrupt::enter(from));
+    let cpu = percpu::this();
+    cpu.timing.interrupt();
     let handle = ptr::from_mut(&mut handle).addr();
-    let top = percpu::this().interrupt_stack.top();
+    let top = cpu.interrupt_stack.top();
     // SAFETY: the stack is the calling CPU's. Interrupts are masked, so no
     // other is served on it, and serving one switches no task: it sets
     // `need_resched` at most.

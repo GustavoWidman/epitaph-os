@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::arch::x86_64::__cpuid;
 
-use super::{apic, clock, cpu, serial, smp, X86_64};
+use super::{apic, clock, cpu, random, serial, smp, X86_64};
 use crate::{
     acpi::{Fadt, Madt},
     arch::contract::platform::Platform,
@@ -57,6 +57,15 @@ impl Platform for X86_64 {
 
     fn clock_hz() -> u64 {
         clock::tsc_hz()
+    }
+
+    #[inline(always)]
+    fn timing() -> u64 {
+        cpu::read_tsc_unordered()
+    }
+
+    fn hardware_random(bytes: &mut [u8]) -> bool {
+        random::fill(bytes)
     }
 
     fn arm_timer(deadline: Instant) {

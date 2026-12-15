@@ -7,7 +7,12 @@ use alloc::sync::Arc;
 use abi::OpenFlags;
 use vfs::{Dev, Errno, FileOps, Path, SpecialFiles};
 
-use crate::terminal::{console, job, pty, TerminalFile};
+use crate::{
+    mm::PAGE_SIZE,
+    process::signal,
+    sched,
+    terminal::{console, job, pty, TerminalFile},
+};
 
 /// A device node devfs creates.
 pub struct Node {
@@ -59,6 +64,34 @@ pub const NODES: [Node; 7] = [
         perm: 0o666,
     },
 ];
+
+/// Calls `piece` with sizes of at most a page that make up `len`, until it
+/// does less than it was asked, or a signal comes in. Returns what it did in
+/// all, and its error if that is nothing.
+pub(crate) fn in_pieces(
+    len: usize,
+    mut piece: impl FnMut(usize) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    let mut done = 0;
+    while done < len {
+        let size = (len - done).min(PAGE_SIZE);
+        match piece(size) {
+            Ok(took) => {
+                done += took;
+                if took < size {
+                    break;
+                }
+            }
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+        sched::reschedule_if_needed();
+        if signal::pending() {
+            break;
+        }
+    }
+    Ok(done)
+}
 
 pub struct Devices;
 

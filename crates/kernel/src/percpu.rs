@@ -11,6 +11,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
+use ::random::Generator;
 use cgroup::memory::Stock;
 
 use crate::{
@@ -21,6 +22,7 @@ use crate::{
         tlb,
     },
     profile::CpuProfile,
+    random,
     sched::{CpuSched, Task},
     sync::IrqSpinLock,
 };
@@ -60,6 +62,11 @@ pub struct PerCpu {
     /// Pages charged ahead to a control group.
     pub(crate) stock: Stock,
     pub(crate) profile: CpuProfile,
+    /// Serves this CPU's requests for random bytes.
+    pub(crate) random: IrqSpinLock<Generator>,
+    /// When this CPU's interrupts came; touched only by this CPU with
+    /// interrupts masked.
+    pub(crate) timing: random::Timing,
     /// What interrupts are served on.
     pub(crate) interrupt_stack: KernelStack,
     pub(crate) arch: <CurrentArch as Context>::CpuLocal,
@@ -122,6 +129,8 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         caches: mm::CpuCaches::new(),
         stock: Stock::new(),
         profile: CpuProfile::new(),
+        random: IrqSpinLock::new(Generator::new()),
+        timing: random::Timing::new(),
         interrupt_stack: KernelStack::new(TASK_STACK_PAGES)
             .expect("no memory for an interrupt stack"),
         arch: CurrentArch::new_cpu_local(),
