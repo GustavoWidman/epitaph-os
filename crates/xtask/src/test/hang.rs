@@ -264,15 +264,22 @@ fn symbolize(
                 .iter()
                 .map(|[function, place]| {
                     let function = demangle(function);
-                    match place.starts_with("??") {
-                        true => format!("{function:#}"),
-                        false => format!("{function:#} at {}", short_path(place)),
+                    match source_line(place) {
+                        Some(place) => format!("{function:#} at {place}"),
+                        None => format!("{function:#}"),
                     }
                 })
                 .collect();
             (address, names)
         })
         .collect())
+}
+
+/// The place `<path>:<line>:<column>` with a short path. None for code that
+/// belongs to no line, like what the compiler merged from several.
+fn source_line(place: &str) -> Option<&str> {
+    let line = place.rsplit(':').nth(1)?;
+    (line != "0").then(|| short_path(place))
 }
 
 /// The path of a source file from the workspace or the standard library's
@@ -310,6 +317,19 @@ mod tests {
             ]
         );
         assert!(tasks("no list here").is_empty());
+    }
+
+    #[test]
+    fn code_of_no_line_has_no_place() {
+        assert_eq!(
+            source_line("/home/me/epitaph/crates/kernel/src/lib.rs:114:5"),
+            Some("crates/kernel/src/lib.rs:114:5")
+        );
+        assert_eq!(
+            source_line("/home/me/epitaph/crates/kernel/src/lib.rs:0:0"),
+            None
+        );
+        assert_eq!(source_line("??:0:0"), None);
     }
 
     #[test]
