@@ -65,7 +65,7 @@ use crate::{
         Batch, BlockDevice, Op, Segment, SECTOR_SIZE,
     },
     kprintln, process, sched,
-    sync::{IrqSpinLock, Mutex, RwLock},
+    sync::{Mutex, RwLock, SpinLock},
     time,
 };
 
@@ -89,7 +89,7 @@ const FALLOC_FL_ZERO_RANGE: u32 = 0x10;
 /// File pages changed since the disk had them, across every mount.
 static DIRTY: AtomicUsize = AtomicUsize::new(0);
 /// Every mounted filesystem, for `sync` and reclaim.
-static MOUNTED: IrqSpinLock<Vec<Weak<Shared>>> = IrqSpinLock::new(Vec::new());
+static MOUNTED: SpinLock<Vec<Weak<Shared>>> = SpinLock::new(Vec::new());
 /// One mount at a time, so a device mounted twice at once is one
 /// filesystem.
 static MOUNTING: Mutex<()> = Mutex::new(());
@@ -228,7 +228,7 @@ struct Shared {
     /// out the same one and a file read again comes from memory. Only
     /// `drop_caches`, reclaim and the freeing of unlinked inodes let them
     /// go. They hold the filesystem in turn; the last unmount empties it.
-    nodes: IrqSpinLock<BTreeMap<u32, Arc<Node>>>,
+    nodes: SpinLock<BTreeMap<u32, Arc<Node>>>,
     /// The device name `mount` was given, for `/proc/mounts`.
     source: String,
     read_only: AtomicBool,
@@ -240,13 +240,13 @@ struct Shared {
     /// One commit or checkpoint on its way to the disk at a time.
     committing: Mutex<()>,
     /// The files with dirty pages or times not yet in the transaction.
-    dirty: IrqSpinLock<BTreeMap<u32, Arc<Node>>>,
+    dirty: SpinLock<BTreeMap<u32, Arc<Node>>>,
     /// Blocks promised to dirty pages that have none yet; they count as
     /// used, so a write that would not find room at writeback fails at
     /// once with `ENOSPC`.
     reserved: AtomicU64,
     /// The inodes on the orphan list: unlinked while something held them.
-    orphans: IrqSpinLock<BTreeSet<u32>>,
+    orphans: SpinLock<BTreeSet<u32>>,
     /// Wakes the flusher before its interval ends.
     kick: AtomicBool,
     flusher: sched::WaitQueue,
@@ -713,14 +713,14 @@ fn start(
     let shared = Arc::new(Shared {
         fs: RwLock::new(fs),
         device,
-        nodes: IrqSpinLock::new(BTreeMap::new()),
+        nodes: SpinLock::new(BTreeMap::new()),
         source,
         read_only: AtomicBool::new(read_only),
         changes: RwLock::new(()),
         committing: Mutex::new(()),
-        dirty: IrqSpinLock::new(BTreeMap::new()),
+        dirty: SpinLock::new(BTreeMap::new()),
         reserved: AtomicU64::new(0),
-        orphans: IrqSpinLock::new(BTreeSet::new()),
+        orphans: SpinLock::new(BTreeSet::new()),
         kick: AtomicBool::new(false),
         flusher: sched::WaitQueue::new(),
         stop: AtomicBool::new(false),
@@ -859,20 +859,20 @@ struct Node {
     /// The inode as the running transaction has it. A regular file's size
     /// there covers only data that reached the disk; `size` is the one
     /// programs see.
-    raw: IrqSpinLock<ext4::Inode>,
+    raw: SpinLock<ext4::Inode>,
     /// A regular file's size, past `raw`'s while written data waits for
     /// writeback.
     size: AtomicU64,
     /// A modification time not yet in the transaction: writes set it in
     /// memory and writeback stores it, as Linux keeps the inode dirty.
-    mtime: IrqSpinLock<Option<ext4::Time>>,
+    mtime: SpinLock<Option<ext4::Time>>,
     pages: Pages,
     /// Pages changed since the disk had them.
-    dirty: IrqSpinLock<BTreeSet<u64>>,
+    dirty: SpinLock<BTreeSet<u64>>,
     /// Dirty pages whose blocks are holes, each with a block reserved:
     /// writeback gives them blocks, in runs as long as the file's dirty
     /// pages allow.
-    delayed: IrqSpinLock<BTreeSet<u64>>,
+    delayed: SpinLock<BTreeSet<u64>>,
     /// Held across a writeback of the file, so `fsync` waits for one
     /// another caller started, and a truncate does not free blocks a
     /// writeback is writing.
@@ -882,10 +882,10 @@ struct Node {
     /// and `fdatasync` commit only when the file needs it.
     changed: AtomicU64,
     data_changed: AtomicU64,
-    readahead: IrqSpinLock<Readahead>,
+    readahead: SpinLock<Readahead>,
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
-    names: IrqSpinLock<BTreeMap<Vec<u8>, Option<u32>>>,
+    names: SpinLock<BTreeMap<Vec<u8>, Option<u32>>>,
     /// Serializes the changes to the file's data and size.
     io: Mutex<()>,
     /// Shared mappings that may store to the file.
@@ -914,16 +914,16 @@ impl Node {
             shared: shared.clone(),
             ino,
             size: AtomicU64::new(raw.size),
-            raw: IrqSpinLock::new(raw),
-            mtime: IrqSpinLock::new(None),
+            raw: SpinLock::new(raw),
+            mtime: SpinLock::new(None),
             pages: Pages::new(),
-            dirty: IrqSpinLock::new(BTreeSet::new()),
-            delayed: IrqSpinLock::new(BTreeSet::new()),
+            dirty: SpinLock::new(BTreeSet::new()),
+            delayed: SpinLock::new(BTreeSet::new()),
             writeback: Mutex::new(()),
             changed: AtomicU64::new(0),
             data_changed: AtomicU64::new(0),
-            readahead: IrqSpinLock::new(Readahead::default()),
-            names: IrqSpinLock::new(BTreeMap::new()),
+            readahead: SpinLock::new(Readahead::default()),
+            names: SpinLock::new(BTreeMap::new()),
             io: Mutex::new(()),
             writable_maps: AtomicUsize::new(0),
             me: me.clone(),
