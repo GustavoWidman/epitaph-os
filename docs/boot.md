@@ -10,11 +10,11 @@ The image layout is:
 
 - `/EFI/BOOT/BOOTX64.EFI` or `/EFI/BOOT/BOOTAA64.EFI`: systemd-boot
 - `/EFI/epitaph/loader-<arch>.efi`: Epitaph loader
-- `/EFI/epitaph/initramfs-<arch>.cpio`: the initramfs, a `newc` cpio archive built by `cargo xtask initramfs <arch>` from static busybox and the files in `userspace/rootfs/`
+- `/EFI/epitaph/initramfs-<arch>.cpio`: the initramfs, a `newc` cpio archive built by `cargo xtask initramfs <arch>` from static busybox and the files in `userspace/rootfs/`, or the one of the disk boot, as under `cargo xtask run --with`
 - `/loader/loader.conf`
 - `/loader/entries/epitaph.conf`
 
-An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The kernel takes nothing from it. `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`).
+An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The kernel takes nothing from it. `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`). `/init` of `cargo xtask run`'s images reads `TERM=` and `terminal=ROWSxCOLUMNS`, the type and the size of the terminal xtask runs on.
 
 ## Loader handoff
 

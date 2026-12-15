@@ -27,7 +27,7 @@ use std::time::Duration;
 use regex::Regex;
 
 use crate::image::{write_gpt, Partition};
-use crate::initramfs::test_root;
+use crate::initramfs::{packages_root, test_root};
 use crate::nix_store::{closure, registration, Store};
 use crate::platform::Target;
 use crate::tree::{read, write_archive, Node, Tree};
@@ -48,6 +48,9 @@ const ROOM: u64 = 1024 * MIB;
 /// Inodes beyond what the files take, for the tests that create files:
 /// the benchmark that makes 10,000 of them, among others.
 const SPARE_INODES: u64 = 16_384;
+/// A disk with much free space has an inode for every this many bytes of it,
+/// as `mke2fs` does when it is not told otherwise.
+const BYTES_PER_INODE: u64 = 16 * 1024;
 /// The tarball in `/fixtures` of the closure of the first program named
 /// [`CLOSURE_PROGRAM`], which `disk::bench_untar` unpacks.
 const CLOSURE_ARCHIVE: &str = "closure.tar";
@@ -166,6 +169,19 @@ pub(crate) fn build_disk(
     Ok(image)
 }
 
+/// Free space on the disk of `cargo xtask run --with`. The host keeps no
+/// blocks for it until something is written there.
+const PACKAGES_ROOM: u64 = 8 * 1024 * MIB;
+
+/// Builds the disk that `cargo xtask run --with` boots into, with `store`
+/// under `/nix/store`.
+pub(crate) fn build_packages_disk(target: Target, store: &Store) -> Result<PathBuf, String> {
+    let image = build_dir(target).join("root.img");
+    let tree = packages_root(target, store)?;
+    write_disk(&image, &tree, &Size::of(&tree, PACKAGES_ROOM))?;
+    Ok(image)
+}
+
 pub(crate) fn store_image_path(target: Target, suite: &str) -> PathBuf {
     build_dir(target).join(format!("{suite}.img"))
 }
@@ -217,7 +233,8 @@ pub(crate) struct Size {
 }
 
 impl Size {
-    /// Enough for `tree`, with `room` bytes and [`SPARE_INODES`] left.
+    /// Enough for `tree`, with `room` bytes left, and inodes for the files
+    /// they may hold.
     pub(crate) fn of(tree: &Tree, room: u64) -> Self {
         let files = tree.len() as u64;
         let bytes: u64 = tree
@@ -229,7 +246,7 @@ impl Size {
             .map(|len| len.next_multiple_of(BLOCK_SIZE))
             .sum();
         Self {
-            inodes: files + files / 4 + SPARE_INODES,
+            inodes: files + files / 4 + SPARE_INODES.max(room / BYTES_PER_INODE),
             fs_bytes: (bytes + bytes / 4 + room).next_multiple_of(MIB),
         }
     }

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::build::{build, build_loader, Flavor};
+use super::build::{build_kernel, build_loader, Flavor};
 use crate::image::{
     copy_into_image, create_esp_layout, create_fat_image, systemd_boot_path, write_loader_configs,
 };
@@ -9,14 +9,20 @@ use crate::initramfs::build_initramfs;
 use crate::platform::Target;
 use crate::utils::build_dir;
 
-pub(crate) fn image(target: Target) -> Result<(), String> {
-    build(target)?;
-    build_loader(target)?;
+pub(crate) fn image(target: Target, flavor: Flavor) -> Result<(), String> {
     let initramfs = build_initramfs(target)?;
+    image_with(target, flavor, &initramfs)
+}
+
+/// Builds the image of `target` with a kernel of `flavor` that boots
+/// `initramfs`.
+pub(crate) fn image_with(target: Target, flavor: Flavor, initramfs: &Path) -> Result<(), String> {
+    build_kernel(target, &[], flavor)?;
+    build_loader(target)?;
     assemble(
         target,
-        &target.kernel_output_path(Flavor::Debug),
-        &initramfs,
+        &target.kernel_output_path(flavor),
+        initramfs,
         &target.image_path(),
     )
 }
