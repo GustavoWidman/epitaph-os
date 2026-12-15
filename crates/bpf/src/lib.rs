@@ -41,6 +41,12 @@ impl Instruction {
             k: u32::from_ne_bytes(k),
         }
     }
+
+    pub fn encode(self) -> [u8; Instruction::SIZE] {
+        let [c0, c1] = self.code.to_ne_bytes();
+        let [k0, k1, k2, k3] = self.k.to_ne_bytes();
+        [c0, c1, self.jump_true, self.jump_false, k0, k1, k2, k3]
+    }
 }
 
 /// Why a program is refused. Linux answers `EINVAL` for each.
