@@ -192,6 +192,9 @@ impl Program {
             .enumerate()
             .map(|(at, instruction)| operation(at, instruction, raw.len()))
             .collect::<Result<_, _>>()?;
+        if !operations.last().is_some_and(ends) {
+            return Err(Refused::Jump(raw.len() - 1));
+        }
         check_registers(&operations)?;
         Ok(Program { raw, operations })
     }
@@ -449,6 +452,11 @@ fn operation(at: usize, raw: &Instruction, length: usize) -> Result<Operation, R
         }
         _ => unknown,
     }
+}
+
+/// Whether no instruction has to follow.
+fn ends(operation: &Operation) -> bool {
+    matches!(operation, Operation::Exit | Operation::Jump(_))
 }
 
 /// Makes sure that every instruction can run, and finds in its registers

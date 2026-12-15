@@ -108,6 +108,7 @@ name = "cgroup"
 version = "0.75.0"
 dependencies = [
  "abi",
+ "bpf",
 ]
 
 [[package]]
