@@ -69,9 +69,21 @@ behind that sit the pieces a linux program expects to find:
   virtio-blk, virtio-scsi and nvme disks and virtio-net cards with a queue per cpu when the device
   offers several, gpt partitions, and a 16550 or pl011 serial console.
 
-in the same qemu, with the same nixpkgs binaries, epitaph starts `bash -c true` in 4.4 ms where
-linux takes 6.1 on x86_64, and in 3.3 ms where linux takes 10.7 on aarch64. both numbers are
-release kernels under qemu's emulator, which flatters nobody in particular.
+how fast is it? these are both kernels as guests on the same apple m6 core, release builds, the same
+binaries, the median of three runs:
+
+| | linux | epitaph |
+| --- | --- | --- |
+| spawn `true` and wait for it | 130 µs | 37 µs |
+| `ssh localhost true` | 114 ms | 30 ms |
+| pipe throughput | 1.1 GiB/s | 3.4 GiB/s |
+| udp round trip over loopback | 57 µs | 13 µs |
+| null system call | 115 ns | 112 ns |
+| `open` and `close` | 0.4 µs | 0.6 µs |
+| signal round trip | 0.5 µs | 1.2 µs |
+| `nix-build` of ten derivations | 46 ms | 99 ms |
+
+the bottom three are on the list.
 
 ## commands
 
@@ -84,6 +96,10 @@ nix develop
 # ctrl-a b then t lists what every task is doing
 cargo xtask run x86_64
 cargo xtask run aarch64 --smp 2
+
+# on the host's own cpu if it has the architecture and a hypervisor, which is
+# the default, or on an emulated one
+cargo xtask run aarch64 --accel emulated
 
 # the boot disk on nvme, or on virtio-scsi
 cargo xtask run x86_64 --disk nvme

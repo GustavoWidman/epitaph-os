@@ -25,7 +25,7 @@ use clap::{Args, ValueEnum};
 use self::catalog::{Boot, BootKind, Kernel};
 use self::report::{Entry, ExpectedFailures, Outcome};
 use crate::commands::DiskDevice;
-use crate::platform::Target;
+use crate::platform::{AccelChoice, Target};
 use crate::utils::workspace_root;
 
 #[derive(Args)]
@@ -52,6 +52,10 @@ pub(crate) struct Options {
     /// the tests and crash points they have on virtio-blk.
     #[arg(long, value_enum)]
     disk: Option<DiskDevice>,
+    /// Whether the machines run on the host's own CPUs, which is faster and
+    /// the only way to time a kernel.
+    #[arg(long, value_enum, default_value_t)]
+    accel: AccelChoice,
     /// Boot optimized kernels, as for timing.
     #[arg(long)]
     release: bool,
@@ -80,6 +84,10 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         Arch::Aarch64 => vec![Target::Aarch64],
         Arch::All => vec![Target::X86_64, Target::Aarch64],
     };
+    let targets = targets
+        .into_iter()
+        .map(|target| Ok((target, options.accel.of(target)?)))
+        .collect::<Result<Vec<_>, String>>()?;
     let kernels = match options.kernel {
         KernelChoice::Epitaph => vec![Kernel::Epitaph],
         KernelChoice::Linux => vec![Kernel::Linux],
@@ -137,6 +145,9 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         .unwrap_or(1)
         .clamp(1, boots.len());
     println!("\nrunning {} boots, {jobs} at a time", boots.len());
+    for (target, accel) in &targets {
+        println!("{} CPUs: {}", target.as_str(), accel.as_str());
+    }
     let queue = Mutex::new(boots.iter().collect::<VecDeque<&Boot>>());
     let (tx, rx) = mpsc::channel();
     let mut entries = Vec::new();

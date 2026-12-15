@@ -7,8 +7,8 @@ use std::time::Duration;
 use clap::ValueEnum;
 
 use super::expect::{self, Script};
-use crate::commands::{DiskDevice, DEFAULT_CPUS, DEFAULT_MEMORY};
-use crate::platform::{ExceptionKind, Target};
+use crate::commands::{DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
+use crate::platform::{Accel, ExceptionKind, Target};
 use crate::utils::workspace_root;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ValueEnum)]
@@ -404,6 +404,7 @@ pub(crate) enum BootKind {
 pub(crate) struct Boot<'a> {
     pub(crate) kernel: Kernel,
     pub(crate) target: Target,
+    pub(crate) accel: Accel,
     /// The machine's CPUs, as QEMU's `-smp` takes it.
     pub(crate) cpus: u32,
     /// What its data disk, if any, is attached as.
@@ -416,6 +417,16 @@ pub(crate) struct Boot<'a> {
 }
 
 impl Boot<'_> {
+    /// The machine it runs on, with `memory` as QEMU's `-m` takes it.
+    pub(crate) fn machine<'a>(&self, memory: &'a str) -> Machine<'a> {
+        Machine {
+            target: self.target,
+            accel: self.accel,
+            cpus: self.cpus,
+            memory,
+        }
+    }
+
     /// Whether it boots from a copy of the data disk.
     pub(crate) fn uses_disk(&self) -> bool {
         match self.kind {
@@ -586,14 +597,14 @@ pub(crate) fn scripts() -> Result<Vec<Script>, String> {
 }
 
 pub(crate) fn boots<'a>(
-    targets: &[Target],
+    targets: &[(Target, Accel)],
     kernels: &[Kernel],
     scripts: &'a [Script],
     suites: &Suites,
 ) -> Vec<Boot<'a>> {
     let mut boots = Vec::new();
     for &kernel in kernels {
-        for &target in targets {
+        for &(target, accel) in targets {
             for image in Image::ALL.into_iter().filter(|image| image.runs_on(kernel)) {
                 let scripts: Vec<&Script> = scripts
                     .iter()
@@ -614,6 +625,7 @@ pub(crate) fn boots<'a>(
                 boots.extend(image.cpu_counts(kernel).iter().map(|&cpus| Boot {
                     kernel,
                     target,
+                    accel,
                     cpus,
                     disk: image.disk(),
                     kind: BootKind::Image(image),
@@ -634,6 +646,7 @@ pub(crate) fn boots<'a>(
                 boots.extend((1..=seeds).map(|seed| Boot {
                     kernel,
                     target,
+                    accel,
                     cpus: DEFAULT_CPUS,
                     disk,
                     kind: BootKind::Crash(Crash {
@@ -651,6 +664,7 @@ pub(crate) fn boots<'a>(
                 boots.extend(ExceptionKind::ALL.into_iter().map(|kind| Boot {
                     kernel,
                     target,
+                    accel,
                     cpus: DEFAULT_CPUS,
                     disk: DiskDevice::VirtioBlk,
                     kind: BootKind::Exception(kind),

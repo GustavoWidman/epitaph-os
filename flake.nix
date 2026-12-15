@@ -17,10 +17,6 @@
         pkgs = import nixpkgs {
           inherit overlays system;
         };
-        firmwarePkgs = {
-          x86_64 = import nixpkgs { system = "x86_64-linux"; };
-          aarch64 = import nixpkgs { system = "aarch64-linux"; };
-        };
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "clippy" "rust-src" "rustfmt" ];
           targets = [
@@ -31,10 +27,6 @@
             "x86_64-unknown-linux-musl"
             "aarch64-unknown-linux-musl"
           ];
-        };
-        qemuFirmware = pkgs.symlinkJoin {
-          name = "epitaph-qemu-firmware";
-          paths = [ firmwarePkgs.x86_64.OVMF firmwarePkgs.aarch64.OVMF ];
         };
         linuxHeaders = {
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.linuxHeaders;
@@ -74,7 +66,6 @@
           builtins.unsafeDiscardStringContext (toString kernel.modules);
         imagePackages = [
           pkgs.qemu
-          qemuFirmware
           bootAssets
           pkgs.dosfstools
           pkgs.mtools
@@ -82,10 +73,12 @@
           pkgs.xz
         ];
         imageShellHook = ''
-          export EPITAPH_OVMF_CODE="${firmwarePkgs.x86_64.OVMF.fd}/FV/OVMF_CODE.fd"
-          export EPITAPH_OVMF_VARS="${firmwarePkgs.x86_64.OVMF.fd}/FV/OVMF_VARS.fd"
-          export EPITAPH_AAVMF_CODE="${firmwarePkgs.aarch64.OVMF.fd}/FV/AAVMF_CODE.fd"
-          export EPITAPH_AAVMF_VARS="${firmwarePkgs.aarch64.OVMF.fd}/FV/AAVMF_VARS.fd"
+          export EPITAPH_OVMF_CODE="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_CODE.fd"
+          export EPITAPH_OVMF_VARS="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_VARS.fd"
+          # The build of AAVMF in nixpkgs never hears its timer on a GICv3 under
+          # Apple's hypervisor.
+          export EPITAPH_AAVMF_CODE="${pkgs.qemu}/share/qemu/edk2-aarch64-code.fd"
+          export EPITAPH_AAVMF_VARS="${pkgs.qemu}/share/qemu/edk2-arm-vars.fd"
           export EPITAPH_SYSTEMD_BOOT_X64="${bootAssets}/systemd-bootx64.efi"
           export EPITAPH_SYSTEMD_BOOT_AA64="${bootAssets}/systemd-bootaa64.efi"
           export EPITAPH_BUSYBOX_X86_64="${busybox.x86_64}"
