@@ -1,7 +1,7 @@
 //! `seccomp`, and what it does to the calls of a thread it limits.
 
 use ::cred::Capability;
-use abi::{ptrace::TraceEvent, Errno, Personality, Signal, Sysno};
+use abi::{ptrace::TraceEvent, Errno, Personality, Siginfo, Signal, Sysno};
 use bpf::SeccompData;
 
 use super::{filter::Listing, Result};
@@ -148,28 +148,30 @@ fn judge(personality: Personality, frame: &mut TrapFrame, mode: Mode, asks: bool
         Action::Trap(data) => {
             // The handler finds the registers as they were at the call.
             frame.restore_return();
-            let mut info = signal::info_fault(Signal::SIGSYS, SYS_SECCOMP, frame.pc());
-            info.si_errno = data.into();
-            info._sifields[1] = u64::from(number) | u64::from(audit_arch(personality)) << 32;
-            signal::force(info);
+            signal::force(filtered(personality, number, data, frame));
         }
-        Action::KillThread if process_has_others() => {
+        Action::KillThread(_) if process_has_others() => {
             report(number, "ends its thread");
             process::exit_thread(ExitStatus::Killed {
                 signal: Signal::SIGSYS,
                 core: false,
             })
         }
-        Action::KillThread | Action::KillProcess => {
+        Action::KillThread(data) | Action::KillProcess(data) => {
             report(number, "ends its process");
-            let core = current().process().dumps_core();
-            process::exit_group(ExitStatus::Killed {
-                signal: Signal::SIGSYS,
-                core,
-            })
+            frame.restore_return();
+            signal::die(frame, filtered(personality, number, data, frame))
         }
     }
     false
+}
+
+/// The signal for call `number`, which a filter refused with `data`.
+fn filtered(personality: Personality, number: u32, data: u16, frame: &TrapFrame) -> Siginfo {
+    let mut info = signal::info_fault(Signal::SIGSYS, SYS_SECCOMP, frame.pc());
+    info.si_errno = data.into();
+    info._sifields[1] = u64::from(number) | u64::from(audit_arch(personality)) << 32;
+    info
 }
 
 fn process_has_others() -> bool {

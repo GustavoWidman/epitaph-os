@@ -9,6 +9,6 @@ mod elf;
 mod filter;
 mod pattern;
 
-pub use self::elf::{Core, File, Mapping, Thread};
+pub use self::elf::{Core, File, Mapping, Thread, MAX_FILES};
 pub use self::filter::{Filter, Memory};
 pub use self::pattern::{Facts, Pattern, Target};

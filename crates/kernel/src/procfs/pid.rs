@@ -6,7 +6,7 @@ use core::{fmt::Write, sync::atomic::Ordering};
 use abi::{Errno, OpenFlags, Signal};
 use cred::{Capability, Cred, Extent, IdKind};
 use vfs::{Access, FdTable, MountNs, OpenFile, Result};
-use ::{cgroup::number as numeral, sched::Scheduling};
+use ::{cgroup::number as numeral, coredump::Filter, sched::Scheduling};
 
 use super::{
     memory::{self, Sizes},
@@ -34,6 +34,7 @@ pub(super) enum File {
     Children,
     Cmdline,
     Comm,
+    CoreFilter,
     Environ,
     GidMap,
     Io,
@@ -88,6 +89,7 @@ const ENTRIES: &[(&str, Kind)] = &[
     ("cgroup", Kind::File(File::Cgroup)),
     ("cmdline", Kind::File(File::Cmdline)),
     ("comm", Kind::File(File::Comm)),
+    ("coredump_filter", Kind::File(File::CoreFilter)),
     ("cwd", Kind::Link(Link::Cwd)),
     ("environ", Kind::File(File::Environ)),
     ("exe", Kind::Link(Link::Exe)),
@@ -133,10 +135,10 @@ const THREAD_ENTRIES: &[(&str, Kind)] = &[
 impl Kind {
     /// Whether only a process has the entry, and no thread alone.
     fn is_of_process(self) -> bool {
-        use File::{Mountstats, TimensOffsets, Timers};
+        use File::{CoreFilter, Mountstats, TimensOffsets, Timers};
         matches!(
             self,
-            Kind::Tasks | Kind::File(Mountstats | Timers | TimensOffsets)
+            Kind::Tasks | Kind::File(CoreFilter | Mountstats | Timers | TimensOffsets)
         )
     }
 }
@@ -488,6 +490,10 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
             comm.push(b'\n');
             Ok(comm)
         }
+        File::CoreFilter => {
+            let filter = process(pid)?.controls.core.filter();
+            Ok(format!("{:08x}\n", filter.0).into_bytes())
+        }
         File::Maps | File::Smaps | File::SmapsRollup => {
             check_open(pid, file, Access::READ)?;
             let mm = mm(pid)?;
@@ -532,6 +538,7 @@ pub(super) fn writable(file: File) -> bool {
     matches!(
         file,
         File::Comm
+            | File::CoreFilter
             | File::OomScoreAdj
             | File::UidMap
             | File::GidMap
@@ -593,6 +600,11 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
             thread.set_comm(data);
             Ok(())
         }),
+        File::CoreFilter => {
+            let filter = Filter::parse(data).ok_or(Errno::EINVAL)?;
+            process(pid)?.controls.core.set_filter(filter);
+            Ok(())
+        }
         File::OomScoreAdj => {
             let value = numeral::int(numeral::trimmed(data)?)?;
             process(pid)?
@@ -772,6 +784,7 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
          NSpgid:\t{}\n\
          NSsid:\t{}\n\
          {memory}\
+         CoreDumping:\t{}\n\
          Threads:\t{threads}\n\
          SigQ:\t0/0\n\
          SigPnd:\t{pending:016x}\n\
@@ -810,6 +823,7 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
         numbers(pid),
         numbers(group.pgid),
         numbers(group.sid),
+        u8::from(process.dumps_core()),
         cred.inheritable.bits(),
         cred.permitted.bits(),
         cred.effective.bits(),

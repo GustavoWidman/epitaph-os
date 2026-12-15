@@ -208,11 +208,7 @@ pub fn clone(frame: &mut TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         job::inherit(parent, &child);
         child.oom.inherit(&parent.oom);
         // The death signal starts afresh.
-        let undumpable = parent.controls.undumpable.load(Ordering::Relaxed);
-        child
-            .controls
-            .undumpable
-            .store(undumpable, Ordering::Relaxed);
+        child.controls.core.inherit(&parent.controls.core);
         let persona = parent.controls.persona.load(Ordering::Relaxed);
         child.controls.persona.store(persona, Ordering::Relaxed);
         (child, Some(family_parent))

@@ -15,9 +15,9 @@ use crate::{
     mm::{PAGE_SIZE, USER_END},
     power,
     process::{
-        self, alarm::Setting, cputime::CpuTimer, current, signal, trace::access::Exception,
-        CloneArgs, Event, Events, ExitStatus, Group, Named, Pid, Process, Selector, Usage,
-        WaitOptions, Waited, RLIMIT_COUNT, RLIMIT_NOFILE,
+        self, alarm::Setting, coredump::Dumpable, cputime::CpuTimer, current, signal,
+        trace::access::Exception, CloneArgs, Event, Events, ExitStatus, Group, Named, Pid, Process,
+        Selector, Usage, WaitOptions, Waited, RLIMIT_COUNT, RLIMIT_NOFILE,
     },
     sched,
     terminal::job,
@@ -742,17 +742,15 @@ pub fn prctl(option: u32, [arg2, arg3, arg4, arg5]: [u64; 4]) -> Result {
             uaccess::write(arg2, &(signal as i32))?;
             Ok(0)
         }
-        PR_GET_DUMPABLE => {
-            let undumpable = controls.undumpable.load(Ordering::Relaxed);
-            Ok(u64::from(!undumpable))
+        PR_GET_DUMPABLE => Ok(controls.core.dumpable() as u64),
+        PR_SET_DUMPABLE => {
+            controls.core.set_dumpable(match arg2 {
+                0 => Dumpable::No,
+                1 => Dumpable::ToUser,
+                _ => return Err(Errno::EINVAL),
+            });
+            Ok(0)
         }
-        PR_SET_DUMPABLE => match arg2 {
-            0 | 1 => {
-                controls.undumpable.store(arg2 == 0, Ordering::Relaxed);
-                Ok(0)
-            }
-            _ => Err(Errno::EINVAL),
-        },
         PR_SET_NAME => {
             let mut name = [0u8; process::COMM_LEN];
             read_name(arg2, &mut name)?;

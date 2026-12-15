@@ -44,6 +44,8 @@ impl Debug for X86_64 {
     const CPU_STEPS: bool = false;
     const STEPS_OVER_EMULATED: bool = false;
 
+    const OTHER_SETS: &'static [NoteType] = &[NoteType::NT_PRFPREG, NoteType::NT_X86_XSTATE];
+
     fn call_step_info(pc: u64) -> Siginfo {
         signal::info_fault(Signal::SIGTRAP, TRAP_BRKPT, pc)
     }

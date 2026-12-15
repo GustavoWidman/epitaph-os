@@ -43,8 +43,9 @@ pub enum Mode {
 /// What becomes of a system call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    KillProcess,
-    KillThread,
+    /// The end by a `SIGSYS` that carries these 16 bits.
+    KillProcess(u16),
+    KillThread(u16),
     /// A `SIGSYS` that carries these 16 bits, and no call.
     Trap(u16),
     /// No call, and this error, or success for 0.
@@ -70,8 +71,8 @@ impl Action {
             USER_NOTIF => Action::Fail(Errno::ENOSYS as i32),
             ERRNO => Action::Fail(data.min(MAX_ERRNO) as i32),
             TRAP => Action::Trap(data as u16),
-            KILL_THREAD => Action::KillThread,
-            _ => Action::KillProcess,
+            KILL_THREAD => Action::KillThread(data as u16),
+            _ => Action::KillProcess(data as u16),
         }
     }
 }

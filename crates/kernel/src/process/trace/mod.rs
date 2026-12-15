@@ -28,7 +28,9 @@ use abi::{ptrace::TraceOptions, Siginfo, Signal};
 use ptrace::Stop;
 
 pub(crate) use self::tracee::{clone_event, enter_call, event, leave_call};
-pub(super) use self::tracee::{enter_handler, exit_event, signal_stop, trap, trap_is_due};
+pub(super) use self::tracee::{
+    enter_handler, exit_event, show_restart, signal_stop, trap, trap_is_due,
+};
 pub(super) use self::tracer::{
     adopt_thread, end, expect_trap, forget_leader, inherit, is_traced_by, report, retire,
     tell_of_end, unlink, Report,
@@ -252,6 +254,12 @@ impl Trace {
     /// Whether the tracer keeps the thread's filters from acting.
     pub fn suspends_seccomp(&self) -> bool {
         self.has_option(TraceOptions::PTRACE_O_SUSPEND_SECCOMP)
+    }
+
+    /// Runs `f` on the thread's breakpoints, under a lock.
+    pub(super) fn with_breakpoints_of<R>(&self, f: impl FnOnce(&Breakpoints) -> R) -> R {
+        let mut state = self.state.lock();
+        f(state.breakpoints.get_or_insert_default())
     }
 
     /// What `execve` does: breakpoints were for the old program.

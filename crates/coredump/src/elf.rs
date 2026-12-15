@@ -21,8 +21,8 @@ const PT_NOTE: u32 = 4;
 /// The most mappings the header has room to count, with the notes.
 const MAX_MAPPINGS: usize = 0xfffe - 1;
 
-/// `core_file_note_size_limit`.
-const MAX_FILES: usize = 4 << 20;
+/// The most bytes that Linux has `NT_FILE` take, `core_file_note_size_limit`.
+pub const MAX_FILES: usize = 4 << 20;
 
 /// One thread.
 pub struct Thread {

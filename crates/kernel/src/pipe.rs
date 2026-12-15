@@ -473,6 +473,17 @@ fn raise_sigpipe() {
     let _ = signal::send_thread(current.task(), info);
 }
 
+/// Closes `writer`, the last reference to an end to write to, and waits until
+/// nobody can read what it wrote any more.
+pub fn finish(writer: Arc<OpenFile>) {
+    let Some(end) = end(&writer) else {
+        return;
+    };
+    drop(writer);
+    let unread = || (end.pipe.ring.lock().readers == 0).then_some(());
+    let _ = (end.pipe.head).wait(poll::ALWAYS, None, Restart::Never, unread);
+}
+
 /// The pipe end behind `file`, or `None` for any other file.
 fn end(file: &OpenFile) -> Option<Arc<End>> {
     file.ops_as::<End>()

@@ -50,6 +50,14 @@ impl Debug for Aarch64 {
     const CPU_STEPS: bool = true;
     const STEPS_OVER_EMULATED: bool = true;
 
+    const OTHER_SETS: &'static [NoteType] = &[
+        NoteType::NT_PRFPREG,
+        NoteType::NT_ARM_TLS,
+        NoteType::NT_ARM_HW_BREAK,
+        NoteType::NT_ARM_HW_WATCH,
+        NoteType::NT_ARM_SYSTEM_CALL,
+    ];
+
     fn call_step_info(_pc: u64) -> Siginfo {
         signal::info(Signal::SIGTRAP, signal::SI_USER)
     }

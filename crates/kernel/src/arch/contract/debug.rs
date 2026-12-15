@@ -55,6 +55,10 @@ pub trait Debug: User {
     /// Undoes [`Debug::arm`].
     fn disarm();
 
+    /// The register sets that a core dump has of a thread, but for the general
+    /// registers, where the CPU has them.
+    const OTHER_SETS: &'static [NoteType];
+
     /// Register set `note`, or `None` if there is none of that name here.
     fn register_set(note: NoteType) -> Option<Shape>;
 
