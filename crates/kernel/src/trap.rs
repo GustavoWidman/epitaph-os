@@ -93,9 +93,12 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>, mut from_ca
             return;
         }
         CurrentArch::cpu().enable_interrupts();
-        trace::relax(frame);
-        if core::mem::take(&mut from_call) {
-            trace::leave_call(frame, &mut restart);
+        let left_call = core::mem::take(&mut from_call);
+        if trace::is_involved() {
+            trace::relax(frame);
+            if left_call {
+                trace::leave_call(frame, &mut restart);
+            }
         }
         work::run();
         // What cannot be settled waits until the group uses more.

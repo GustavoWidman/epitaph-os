@@ -315,6 +315,14 @@ pub(crate) fn tracer_ns(thread: &Thread) -> Option<PidNs> {
     Some(tracer.user()?.process().pid_ns().clone())
 }
 
+/// Whether the calling thread has ever had a tracer.
+pub(crate) fn is_involved() -> bool {
+    sched::with_current(|task| {
+        let trace = &task.user().expect("a user task").trace;
+        trace.involved.load(Ordering::Relaxed)
+    })
+}
+
 /// Takes the tracer's mark for a step out of `frame`, the calling thread's,
 /// before anyone looks at it.
 pub(crate) fn relax(frame: &mut TrapFrame) {
