@@ -387,6 +387,8 @@ pub struct Process {
     /// continue or end.
     child_events: WaitQueue,
     /// The threads of a stopped process sleep here.
+    /// The same for whoever waits without a thread.
+    child_head: Head,
     resumed: WaitQueue,
     /// `execve` waits here for the other threads to go.
     thread_exited: WaitQueue,
@@ -490,6 +492,7 @@ impl Process {
             resumed: WaitQueue::new(),
             thread_exited: WaitQueue::new(),
             signal_head: Arc::new(Head::new()),
+            child_head: Head::new(),
             reaped: AtomicBool::new(false),
             ended: Head::new(),
             serial: AtomicU64::new(0),
@@ -608,6 +611,17 @@ impl Process {
 
     pub fn signal_head(&self) -> &Arc<Head> {
         &self.signal_head
+    }
+
+    /// Announces that a child stopped, continued or ended.
+    pub fn child_head(&self) -> &Head {
+        &self.child_head
+    }
+
+    /// A child stopped, continued or ended.
+    fn tell_of_child(&self) {
+        self.child_events.wake_all();
+        self.child_head.notify(PollEvents::IN);
     }
 
     #[inline]

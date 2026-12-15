@@ -658,7 +658,7 @@ fn notify_parent_of_stop(child: &Process, code: i32, signal: Signal) {
         let info = info_child(Signal::SIGCHLD, code, child.pid(), uid, signal.0 as i32);
         let _ = send_process(&parent, info);
     }
-    parent.child_events.wake_all();
+    parent.tell_of_child();
 }
 
 /// Whether the calling thread has something that must interrupt a wait:
