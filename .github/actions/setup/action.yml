@@ -1,0 +1,62 @@
+name: Setup
+description: >-
+  Installs Nix and the CI dev shell, which `nix develop /tmp/shell` enters, and
+  brings back what the same job built on `main`. .github/actions/save keeps
+  what it builds.
+inputs:
+  cache:
+    description: The name of the job's builds
+    required: true
+  shell:
+    description: The dev shell of the flake that the job works in
+    default: ci
+runs:
+  using: composite
+  steps:
+    # nixpkgs marks the small files it generates as not worth a download. Those
+    # for aarch64 are nothing else here, where nothing builds for it.
+    - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+      with:
+        github_access_token: ${{ github.token }}
+        nix_conf: |
+          substituters = https://cache.nixos.org/
+          trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+          http-connections = 100
+          max-substitution-jobs = 64
+          max-jobs = auto
+          always-allow-substitutes = true
+    # A key that changed still restores the newest entry under its prefix: most
+    # of what it holds is still in use.
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/store
+        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'nixos/**', '.github/actions/save/store') }}
+        restore-keys: store-
+    # `main` builds from nothing, so that what it keeps holds nothing that is
+    # not in use and no mistake of an earlier build.
+    - if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+          userspace/init/target
+          userspace/tests/target
+        key: cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
+        restore-keys: cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-
+    - name: Enter the dev shell
+      shell: bash
+      run: |
+        # The paths carry no signature, and need none: a cache this run can
+        # read was written by a run on `main` or on its own branch.
+        if [[ -f $RUNNER_TEMP/store/nix-cache-info ]]; then
+          echo "extra-substituters = file://$RUNNER_TEMP/store?trusted=1&priority=10" >> ~/.config/nix/nix.conf
+        fi
+        nix develop --profile /tmp/shell .#${{ inputs.shell }} --command true
+    - name: Keep the builds of unchanged files
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/sources" age'
+    - name: Let the tests use the host's CPUs
+      shell: bash
+      run: if [[ -e /dev/kvm ]]; then sudo chmod 666 /dev/kvm; fi

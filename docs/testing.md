@@ -261,3 +261,23 @@ Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs` and `crates
 A boot may run for 60 seconds, each of a crash test's two boots too, and the `user`, `disk`, `store` and `nixos` boots, which do the most, for 120. A userspace test may run for 10, one of the store's for 20, and a console may stay silent for 5 more than that while records are due, that of a `nixos` boot for 90. A machine has 20 seconds to power off once its suite has ended, and 60 under systemd. An `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its hosts are slow and emulate `aarch64`.
 
 `EPITAPH_SHARED_HOST=1` tells the tests that the host's cores are shared, as on a CI runner with fewer cores than the boots it runs at once have vCPUs. xtask then puts `/etc/test-shared-host` in the test images, and a test that compares wall-clock times, such as `user::smp_speedup`, skips with its measurements instead of failing (`cases::shared_host`). CI sets it.
+
+## Lints and CI
+
+```sh
+nix develop -c cargo xtask lint    # the format, clippy on every target and feature, the workflows, the scripts
+```
+
+`.github/workflows/check.yml` runs on every pull request, and on `main` after a merge. Its jobs run side by side:
+
+| Job | What it runs |
+| --- | --- |
+| `lint` | `cargo xtask lint`, and whether the lockfiles match the manifests |
+| `unit tests` | `cargo test` of the crates that run on the host |
+| `x86_64 on initramfs`, `x86_64 on disk` | One half each of `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM |
+| `aarch64 on initramfs`, `aarch64 on disk` | The same for `aarch64`, emulated and on Epitaph only |
+| `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
+
+No job may take more than 15 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests.
+
+`.github/actions/setup` installs Nix, enters `devShells.ci` or, for the unit tests, `devShells.ci-unit`, which hold less than the shell for work, and restores two caches. One holds what cache.nixos.org has not of the shell and of the NixOS systems, as a binary cache in a directory, keyed by the flake and `nixos/`. The other holds the crates each job built in its last run on `main`, where every run builds them from nothing. cargo takes a file that is newer than a build for a changed one, and a checkout makes every file new, so `sources` dates the files that are what they were for that build back to before it. `.github/actions/save` keeps both. `workflow_dispatch` keeps builds for the branch it runs on too.

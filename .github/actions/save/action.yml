@@ -1,0 +1,45 @@
+name: Save
+description: >-
+  Keeps what the job built for the jobs of the same name after it, which
+  .github/actions/setup gives it to. A pull request keeps no builds of crates:
+  those `main` keeps are as good for its next run.
+inputs:
+  cache:
+    description: The name of the job's builds
+    required: true
+  store:
+    description: >-
+      Whether the job is the one that keeps the dev shell and the NixOS
+      systems for every job
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - if: github.event_name != 'pull_request'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/../setup/sources" save'
+    - if: github.event_name != 'pull_request'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+          userspace/init/target
+          userspace/tests/target
+        key: cargo-${{ inputs.cache }}-${{ hashFiles('flake.nix', 'flake.lock') }}-${{ github.sha }}
+    - id: store
+      if: inputs.store == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/store
+        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'nixos/**', '.github/actions/save/store') }}
+        lookup-only: true
+    - if: inputs.store == 'true' && steps.store.outputs.cache-hit != 'true'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/store" "$RUNNER_TEMP/store" .#nixos-x86_64 .#nixos-aarch64'
+    - if: inputs.store == 'true' && steps.store.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/store
+        key: store-${{ hashFiles('flake.nix', 'flake.lock', 'nixos/**', '.github/actions/save/store') }}

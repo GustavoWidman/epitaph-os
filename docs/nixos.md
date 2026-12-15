@@ -28,6 +28,8 @@ The manager lives at `/usr/lib/epitaph/init`, outside the store, so a change to 
 
 A NixOS system is mostly packages, which the binary cache has, held together by files that exist only for one configuration: unit files, scripts and trees of links. `nixos/host-builders.nix` keeps every package the target's and runs the trivial builders, `writeText`, `runCommand`, `buildEnv` and the like, on the host. So macOS puts an `x86_64-linux` or `aarch64-linux` system together as well as Linux does, and xtask passes `--builders ''` so that nix asks nobody else.
 
+nixpkgs marks some of the small files in its own packages as not worth a download, and those still want a builder of the target. `always-allow-substitutes = true` in the host's `nix.conf` has nix take them from the cache too.
+
 Two things are lost on a host that is not Linux. Checks that need a Linux program, such as `visudo`'s of the sudoers file, accept what they are given, and udev's hardware database is empty. A configuration that needs a package the cache does not have, or an overlay that changes one, still needs a builder of the target's kind.
 
 ## The disk
