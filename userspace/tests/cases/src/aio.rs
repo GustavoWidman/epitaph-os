@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use super::identity::must;
-use super::raw::{call, Sys};
+use super::raw::{call, Sys, EINTR};
 
 pub const PREAD: u16 = 0;
 pub const PWRITE: u16 = 1;
@@ -130,10 +130,14 @@ impl Context {
     /// The results of exactly `count` events, by what their requests carry.
     pub fn results(&self, count: usize) -> Vec<(u64, i64)> {
         let mut events = Vec::new();
-        // An interrupted call returns what there is.
+        // What an earlier ring left the thread to do may interrupt the call,
+        // which returns the events there are, and fails if there is none.
         while events.len() < count {
             let left = count - events.len();
-            events.extend(must(self.events(left as i64, left, None), "io_getevents"));
+            match self.events(left as i64, left, None) {
+                Err(EINTR) => {}
+                found => events.extend(must(found, "io_getevents")),
+            }
         }
         let mut results: Vec<_> = events.iter().map(|event| (event.data, event.res)).collect();
         results.sort();
