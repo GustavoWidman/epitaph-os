@@ -2,10 +2,16 @@
 //! MSG_PEEK, MSG_DONTWAIT, MSG_TRUNC, sendto and recvfrom on names, and
 //! epoll readiness of a socket pair.
 
-use std::os::unix::net::UnixDatagram;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener};
 
 use cases::ev::*;
 use cases::fail;
+use cases::identity::expect;
+use cases::net::ECONNREFUSED;
+use cases::raw::{call, Sys, EINVAL};
 
 const AF_UNIX: i32 = 1;
 const SOCK_STREAM: i32 = 1;
@@ -16,6 +22,9 @@ const MSG_DONTWAIT: i32 = 0x40;
 const MSG_NOSIGNAL: i32 = 0x4000;
 const SHUT_WR: i32 = 1;
 const EPIPE: i32 = 32;
+const EPROTOTYPE: i32 = 91;
+const ECONNRESET: i32 = 104;
+const ENOTCONN: i32 = 107;
 
 extern "C" {
     fn socketpair(domain: i32, kind: i32, protocol: i32, fds: *mut [i32; 2]) -> i32;
@@ -51,6 +60,56 @@ fn main() {
     pair_readiness();
     measured();
     shut_alone();
+    names_of_kinds();
+    let_go();
+}
+
+fn code<T>(result: io::Result<T>) -> Result<T, i32> {
+    result.map_err(|err| err.raw_os_error().unwrap_or(0))
+}
+
+/// An abstract name of a stream socket is none of a datagram socket. A path
+/// leads to its one socket, of whichever kind.
+fn names_of_kinds() {
+    let name = SocketAddr::from_abstract_name("unix-kinds").unwrap_or_else(|err| fail(err));
+    let _streams = UnixListener::bind_addr(&name).unwrap_or_else(|err| fail(err));
+    let sender = UnixDatagram::unbound().unwrap_or_else(|err| fail(err));
+    let sent = code(sender.send_to_addr(b"hello", &name));
+    expect(sent, Err(ECONNREFUSED), "a datagram to a stream's name");
+    let connected = code(sender.connect_addr(&name));
+    expect(connected, Err(ECONNREFUSED), "a connection to it");
+    let receiver = code(UnixDatagram::bind_addr(&name));
+    expect(receiver.is_ok(), true, "the same name for datagrams");
+    let sent = code(sender.send_to_addr(b"hello", &name));
+    expect(sent, Ok(5), "a datagram to that");
+
+    let path = "/tmp/unix-kinds.sock";
+    let _ = std::fs::remove_file(path);
+    let _streams = UnixListener::bind(path).unwrap_or_else(|err| fail(err));
+    let sent = code(sender.send_to(b"hello", path));
+    expect(sent, Err(EPROTOTYPE), "a datagram to a stream's path");
+    let _ = std::fs::remove_file(path);
+}
+
+/// Connecting a datagram socket to no family leaves it without a peer and
+/// without what it had not read, which the old peer hears of.
+fn let_go() {
+    let unspecified = [0u8; 2];
+    let connect = |fd: i32| call(Sys::connect, [fd as u64, unspecified.as_ptr() as u64, 2]);
+    let (a, b) = UnixDatagram::pair().unwrap_or_else(|err| fail(err));
+    expect(connect(a.as_raw_fd()), Ok(0), "connect to nobody");
+    expect(code(a.send(b"late")), Err(ENOTCONN), "send to nobody");
+    expect(code(b.send(b"early")), Ok(5), "the other way");
+    expect(code(a.recv(&mut [0; 8])), Ok(5), "what came that way");
+    let (a, b) = UnixDatagram::pair().unwrap_or_else(|err| fail(err));
+    expect(code(b.send(b"unread")), Ok(6), "send");
+    expect(connect(a.as_raw_fd()), Ok(0), "connect to nobody");
+    let heard = code(b.recv(&mut [0; 8]));
+    expect(heard, Err(ECONNRESET), "what the old peer hears");
+    let empty = recv_bytes(a.as_raw_fd(), &mut [0; 8], MSG_DONTWAIT);
+    must_fail(empty, EAGAIN, "a receive of what is gone");
+    let (stream, _other) = pair(SOCK_STREAM);
+    expect(connect(stream), Err(EINVAL), "a stream to nobody");
 }
 
 /// A socket whose peer has gone may be shut down like one that has it.
@@ -123,7 +182,6 @@ fn boundaries(kind: &str, a: i32, b: i32) {
 
 fn datagrams() {
     let (a, b) = UnixDatagram::pair().unwrap_or_else(|err| fail(err));
-    use std::os::fd::AsRawFd;
     boundaries("datagram", a.as_raw_fd(), b.as_raw_fd());
 }
 

@@ -522,7 +522,7 @@ impl Socket {
                 return Err(Errno::ECONNREFUSED);
             }
             self.may_reach(&target)?;
-            self.state.lock().role = Role::Connected(target);
+            self.send_to(Some(target));
             return Ok(());
         }
         let client = Peer::caller();
@@ -566,6 +566,51 @@ impl Socket {
         }
         target.head.notify(READABLE);
         Ok(())
+    }
+
+    /// `connect` of a datagram socket to no family: it has no peer then.
+    pub fn disconnect(&self) {
+        self.send_to(None);
+    }
+
+    /// Makes `peer` the default destination of a datagram socket. What came
+    /// from the one before and was not read is lost, and that one hears so.
+    fn send_to(&self, peer: Option<Arc<Socket>>) {
+        let (old, lost) = {
+            let mut state = self.state.lock();
+            let same = match (&state.role, &peer) {
+                (Role::Connected(old), Some(peer)) => Arc::ptr_eq(old, peer),
+                _ => false,
+            };
+            if same {
+                return;
+            }
+            let role = peer.map_or(Role::Unconnected, Role::Connected);
+            let Role::Connected(old) = core::mem::replace(&mut state.role, role) else {
+                return;
+            };
+            state.queued = 0;
+            (old, core::mem::take(&mut state.queue))
+        };
+        if lost.is_empty() {
+            return;
+        }
+        // Files in the messages close here, outside every lock.
+        drop(lost);
+        self.head.notify(WRITABLE);
+        let told = {
+            let mut state = old.state.lock();
+            let mutual =
+                matches!(&state.role, Role::Connected(peer) if Arc::ptr_eq(peer, &self.this()));
+            let told = mutual && !state.closed;
+            if told {
+                state.error = Some(Errno::ECONNRESET);
+            }
+            told
+        };
+        if told {
+            old.head.notify(HANGUP);
+        }
     }
 
     /// `accept`: the server end of the next connection.

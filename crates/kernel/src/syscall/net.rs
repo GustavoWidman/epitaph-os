@@ -223,6 +223,13 @@ pub fn connect(fd: i32, address: u64, length: u32) -> Result {
         (_, AnySocket::Link(socket)) => return link::connect(&socket, address, length),
         (file, AnySocket::Unix(socket)) => (file, socket),
     };
+    if socket.kind() == Kind::Datagram && length as usize >= PATH_OFFSET {
+        let family: [u8; PATH_OFFSET] = uaccess::read(address)?;
+        if u32::from(u16::from_ne_bytes(family)) == AF_UNSPEC {
+            socket.disconnect();
+            return Ok(0);
+        }
+    }
     let name = read_address(address, length)?;
     let target = find(&socket, &name)?;
     socket.connect(target, file.nonblocking())?;
