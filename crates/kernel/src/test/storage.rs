@@ -247,6 +247,7 @@ fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<Ram
             max_write_zeroes_sectors: 0,
         },
         driver: ram.clone(),
+        stats: Default::default(),
     });
     let device = Arc::new(BlockDevice {
         disk,
@@ -255,6 +256,7 @@ fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<Ram
         start: 0,
         sectors,
         cache: Cache::new(),
+        stats: Default::default(),
     });
     (device, ram)
 }

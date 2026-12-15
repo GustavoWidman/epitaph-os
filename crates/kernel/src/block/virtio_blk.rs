@@ -217,6 +217,7 @@ fn setup(function: Function) -> Result<(), &'static str> {
             max_write_zeroes_sectors: u64::from(config.max_write_zeroes_sectors),
         },
         driver: blk,
+        stats: Default::default(),
     });
     Ok(())
 }
