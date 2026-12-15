@@ -1,5 +1,5 @@
 //! The guest side of xtask's crash tests. On a disk without `/crash` it
-//! writes there until xtask kills the machine, one of three workloads the
+//! writes there until xtask kills the machine, one of four workloads the
 //! second argument names. `mixed` makes new files, overwrites, appends,
 //! truncates, renames and removals, some of them made durable with `fsync`
 //! of the file and its directory, or written through an `O_SYNC` or
@@ -9,12 +9,16 @@
 //! and the directories it touched, or by `syncfs`, so commits pile up in
 //! the log until it fills and is checkpointed. `datasync` rewrites files in
 //! place and appends to them, through the page cache or `O_DIRECT`, with
-//! `fdatasync` after each change. After each durable change it prints
+//! `fdatasync` after each change. `copy_up` changes files of the lower
+//! layer of overlays, each of which is copied to the upper layer first.
+//! After each durable change it prints
 //! `crash: synced <path> <hash> <size>` on the console, and it never
 //! touches that file again. On a disk that has `/crash`, after the crash,
 //! it prints `crash: file <path> <hash> <size>` for every file there and
 //! writes one more, so xtask can check that every synced file survived
-//! and that the replayed filesystem takes changes.
+//! and that the replayed filesystem takes changes. It mounts every overlay
+//! again first, where each file must be whole: the one of the lower layer
+//! or the changed copy, under one of its names.
 //!
 //! The hash is the 64-bit FNV-1a of the contents in hex; the first
 //! argument seeds what it writes, and the third names the kernel it runs
@@ -22,10 +26,12 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{chown, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
 
+use cases::namespaces::umount;
+use cases::overlays;
 use disk::device::{Aligned, O_DIRECT};
 use disk::fnv64;
 use disk::written::{must, Rng, PAGE};
@@ -111,6 +117,9 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str, kernel: &str) {
     for d in 0..DIRS {
         sync_dir(&format!("{ROOT}/d{d}"));
     }
+    if workload == "copy_up" {
+        make_lower();
+    }
     sync_dir(ROOT);
     sync_dir("/");
     say(console, "crash: ready");
@@ -118,6 +127,7 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str, kernel: &str) {
         "mixed" => mixed(rng, console, kernel == "linux"),
         "journal" => journal(rng, console),
         "datasync" => datasync(rng, console),
+        "copy_up" => copy_up(rng, console),
         other => cases::fail(format!("no crash workload {other}")),
     }
     say(console, "crash: done");
@@ -363,6 +373,140 @@ fn datasync(rng: &mut Rng, console: &mut File) {
     }
 }
 
+/// How many files the lower layer of the `copy_up` workload has.
+const LOWER: usize = 200;
+/// Where its overlays are mounted.
+const MERGED: &str = "/crash/merged";
+
+/// What file `n` of the lower layer holds, and what is appended to it.
+fn contents(n: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut rng = Rng(n as u64);
+    let len = match n % 4 {
+        0 => 200_000 + rng.below(300_000),
+        1 => rng.below(100),
+        _ => rng.below(30_000),
+    };
+    let more = 1 + rng.below(20_000);
+    (rng.bytes(len), rng.bytes(more))
+}
+
+/// The lower layer, whose files are another user's, and on the disk.
+fn make_lower() {
+    must(fs::create_dir(MERGED), "creating a directory");
+    must(
+        fs::create_dir(format!("{ROOT}/low")),
+        "creating a directory",
+    );
+    for n in 0..LOWER {
+        let path = format!("{ROOT}/low/f{n}");
+        must(fs::write(&path, contents(n).0), &format!("writing {path}"));
+        let mode = fs::Permissions::from_mode(0o640);
+        must(fs::set_permissions(&path, mode), "changing the mode");
+        must(chown(&path, Some(7), Some(8)), "changing the owner");
+        must(
+            File::open(&path).and_then(|file| file.sync_all()),
+            &format!("fsync of {path}"),
+        );
+    }
+    sync_dir(&format!("{ROOT}/low"));
+}
+
+/// Mounts overlay `round`, whose upper layer is its own.
+fn mount_round(round: usize) {
+    let of = format!("{ROOT}/o{round}");
+    let options = format!("lowerdir={ROOT}/low,upperdir={of}/upper,workdir={of}/work");
+    if let Err(error) = overlays::mount(MERGED, &options) {
+        cases::fail(format!(
+            "mounting overlay {round} failed with error {error}"
+        ));
+    }
+}
+
+/// Goes through the files of one overlay after the other. A change gives
+/// each another mode, more at its end, or another name.
+fn copy_up(rng: &mut Rng, console: &mut File) {
+    let start = Instant::now();
+    for round in 0.. {
+        for dir in ["upper", "work"] {
+            let dir = format!("{ROOT}/o{round}/{dir}");
+            must(fs::create_dir_all(&dir), &format!("creating {dir}"));
+        }
+        sync_dir(&format!("{ROOT}/o{round}"));
+        sync_dir(ROOT);
+        mount_round(round);
+        let first = rng.below(LOWER);
+        for n in (0..LOWER).map(|n| (first + n) % LOWER) {
+            if start.elapsed() > WRITING {
+                return;
+            }
+            let (mut name, (mut data, more)) = (format!("f{n}"), contents(n));
+            let path = format!("{MERGED}/{name}");
+            match rng.below(3) {
+                0 => {
+                    let mode = fs::Permissions::from_mode(0o600);
+                    must(fs::set_permissions(&path, mode), "changing the mode");
+                }
+                1 => {
+                    let file = OpenOptions::new().append(true).open(&path);
+                    must(file.and_then(|mut file| file.write_all(&more)), "appending");
+                    data.extend_from_slice(&more);
+                }
+                _ => {
+                    name = format!("r{n}");
+                    must(fs::rename(&path, format!("{MERGED}/{name}")), "renaming");
+                }
+            }
+            if rng.below(4) == 0 {
+                let path = format!("{MERGED}/{name}");
+                must(
+                    File::open(&path).and_then(|file| file.sync_all()),
+                    &format!("fsync of {path}"),
+                );
+                sync_dir(MERGED);
+                say_synced(console, &format!("{ROOT}/o{round}/upper/{name}"), &data);
+            }
+        }
+        let _ = umount(MERGED, 0);
+    }
+}
+
+/// Checks every file of every overlay there is after the crash.
+fn check_copies() {
+    let made = |round: &usize| fs::metadata(format!("{ROOT}/o{round}/work")).is_ok();
+    for round in (0..).take_while(made) {
+        mount_round(round);
+        for n in 0..LOWER {
+            let (old, more) = contents(n);
+            let found = ["f", "r"].map(|name| fs::metadata(format!("{MERGED}/{name}{n}")));
+            let (name, meta) = match found {
+                [Ok(meta), Err(_)] => (format!("f{n}"), meta),
+                [Err(_), Ok(meta)] => (format!("r{n}"), meta),
+                _ => cases::fail(format!("file {n} of overlay {round} has not one name")),
+            };
+            let wrong = |what: &str| -> ! {
+                cases::fail(format!("{name} of overlay {round} {what} after the crash"))
+            };
+            if (meta.uid(), meta.gid()) != (7, 8)
+                || ![0o640, 0o600].contains(&(meta.mode() & 0o7777))
+            {
+                wrong("has another owner or mode");
+            }
+            let data = must(fs::read(format!("{MERGED}/{name}")), "reading a copy");
+            let Some(rest) = data.strip_prefix(old.as_slice()) else {
+                wrong("lost what it had");
+            };
+            if !more.starts_with(rest) {
+                wrong("has something else at its end");
+            }
+        }
+        if let Err(error) = umount(MERGED, 0) {
+            cases::fail(format!(
+                "unmounting overlay {round} failed with error {error}"
+            ));
+        }
+    }
+}
+
 fn walk(dir: &str, console: &mut File) {
     let mut entries: Vec<_> = must(fs::read_dir(dir), &format!("listing {dir}"))
         .map(|entry| must(entry, &format!("listing {dir}")))
@@ -370,9 +514,10 @@ fn walk(dir: &str, console: &mut File) {
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
-        if must(entry.file_type(), "stat").is_dir() {
+        let kind = must(entry.file_type(), "stat");
+        if kind.is_dir() {
             walk(&path, console);
-        } else {
+        } else if kind.is_file() {
             let data = must(fs::read(&path), &format!("reading {path}"));
             say(
                 console,
@@ -383,6 +528,9 @@ fn walk(dir: &str, console: &mut File) {
 }
 
 fn check(console: &mut File) {
+    if fs::metadata(format!("{ROOT}/low")).is_ok() {
+        check_copies();
+    }
     walk(ROOT, console);
     let path = format!("{ROOT}/after");
     must(
