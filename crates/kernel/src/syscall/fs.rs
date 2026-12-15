@@ -266,13 +266,31 @@ fn to_vectors(vectors: Vec<Iovec>) -> impl FnMut(&[u8]) -> vfs::Result<usize> {
     }
 }
 
-/// Reads as if the vectors were one buffer.
 pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
+    read_vectors(fd, iov, count, None)
+}
+
+pub fn preadv(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
+    if offset < 0 {
+        return Err(Errno::EINVAL);
+    }
+    read_vectors(fd, iov, count, Some(offset))
+}
+
+/// Reads as if the vectors were one buffer, at the file's own position
+/// without an `offset`.
+fn read_vectors(fd: i32, iov: u64, count: u64, offset: Option<i64>) -> Result {
     let file = file(fd)?;
     let vectors = iovecs(iov, count)?;
     let total = vectors.iter().map(|vector| vector.iov_len).sum();
     let mut sink = to_vectors(vectors);
-    read_all(&file, total, |_, len| file.read_to(len, &mut sink))
+    read_all(&file, total, |done, len| match offset {
+        Some(offset) => {
+            let at = offset.checked_add(done as i64).ok_or(Errno::EINVAL)?;
+            file.pread_to(len, at, &mut sink)
+        }
+        None => file.read_to(len, &mut sink),
+    })
 }
 
 /// Takes the next bytes of `vectors`, up to `len`, into one buffer.
@@ -289,21 +307,37 @@ fn gather(vectors: &mut [Iovec], len: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Gathers the vectors and writes them as one buffer, so a terminal sees
-/// them in one piece, or as several when they are long.
 pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
+    write_vectors(fd, iov, count, None)
+}
+
+pub fn pwritev(fd: i32, iov: u64, count: u64, offset: i64) -> Result {
+    if offset < 0 {
+        return Err(Errno::EINVAL);
+    }
+    write_vectors(fd, iov, count, Some(offset))
+}
+
+/// Gathers the vectors and writes them as one buffer, so a terminal sees
+/// them in one piece, or as several when they are long. Without an `offset`
+/// they go to the file's own position.
+fn write_vectors(fd: i32, iov: u64, count: u64, offset: Option<i64>) -> Result {
     let file = file(fd)?;
     let mut vectors = iovecs(iov, count)?;
     let total: u64 = vectors.iter().map(|vector| vector.iov_len).sum();
     if total == 0 || discards(&file) {
         return Ok(total);
     }
-    let total = write_room(&file, None, total)? as usize;
+    let total = write_room(&file, offset, total)? as usize;
+    let write = |data: &[u8], done: usize| match offset {
+        Some(offset) => file.pwrite(data, offset.saturating_add(done as i64)),
+        None => file.write(data),
+    };
     let mut done = 0;
     writing(&file, || {
         while done < total {
             let len = (total - done).min(IO_CHUNK);
-            let written = gather(&mut vectors, len).and_then(|data| file.write(&data));
+            let written = gather(&mut vectors, len).and_then(|data| write(&data, done));
             match written {
                 Ok(written) => {
                     done += written;

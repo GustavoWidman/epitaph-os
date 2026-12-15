@@ -86,6 +86,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::writev => fs::writev(fd(a0), a1, a2),
         Sysno::pread64 => fs::pread64(fd(a0), a1, a2, a3 as i64),
         Sysno::pwrite64 => fs::pwrite64(fd(a0), a1, a2, a3 as i64),
+        Sysno::preadv => fs::preadv(fd(a0), a1, a2, a3 as i64),
+        Sysno::pwritev => fs::pwritev(fd(a0), a1, a2, a3 as i64),
         Sysno::openat => fs::openat(personality, fd(a0), a1, a2 as u32, a3 as u32),
         Sysno::close => fs::close(fd(a0)),
         Sysno::lseek => fs::lseek(fd(a0), a1 as i64, a2 as u32),
