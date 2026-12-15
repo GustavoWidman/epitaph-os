@@ -1,22 +1,24 @@
 //! Ids, credentials, limits, and the life of a process.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{sync::atomic::Ordering, time::Duration};
 
 use ::cred::Capability;
 use abi::{
-    futex::RobustListHead, CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage,
-    Siginfo, Signal, Timeval,
+    futex::RobustListHead, AtFlags, CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal, Timeval, AT_FDCWD,
 };
 
-use super::{cred, pidfd, read_path, seccomp, signal::find_thread, Result, ARG_MAX};
+use super::{
+    cred, pidfd, read_path, seccomp, signal::find_thread, with_caller, Result, ARG_MAX,
+};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
     mm::{PAGE_SIZE, USER_END},
     power,
     process::{
         self, alarm::Setting, cputime::CpuTimer, current, signal, CloneArgs, Event, Events,
-        ExitStatus, Group, Pid, Process, Selector, Usage, WaitOptions, RLIMIT_COUNT, RLIMIT_NOFILE,
+        ExitStatus, Group, Named, Pid, Process, Selector, Usage, WaitOptions, RLIMIT_COUNT,
+        RLIMIT_NOFILE,
     },
     sched,
     terminal::job,
@@ -153,12 +155,7 @@ pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
         return Err(Errno::EINVAL);
     }
     const KNOWN: usize = size_of::<UserCloneArgs>();
-    let mut bytes = vec![0u8; KNOWN.max(size as usize)];
-    uaccess::copy_from_user(address, &mut bytes[..size as usize])?;
-    if bytes[KNOWN..].iter().any(|&byte| byte != 0) {
-        return Err(Errno::E2BIG);
-    }
-    let args = UserCloneArgs::read_from(&bytes).expect("every field is there");
+    let args: UserCloneArgs = uaccess::read_sized(address, size as usize)?;
     let has = |flag: CloneFlags| args.flags & flag.0 != 0;
     // One of the bits of the old exit signal asks for a time namespace.
     let signal = CloneFlags::CSIGNAL.0 & !CloneFlags::CLONE_NEWTIME.0;
@@ -534,11 +531,35 @@ fn read_strings(array: u64, room: &mut usize) -> Result<Vec<Vec<u8>>> {
 }
 
 pub fn execve(frame: &mut TrapFrame, path: u64, argv: u64, envp: u64) -> Result {
+    execveat(frame, AT_FDCWD, path, argv, envp, 0)
+}
+
+pub fn execveat(
+    frame: &mut TrapFrame,
+    dirfd: i32,
+    path: u64,
+    argv: u64,
+    envp: u64,
+    flags: u32,
+) -> Result {
     let path = read_path(path)?;
+    let flags = AtFlags(flags);
+    let known = AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH | AtFlags::AT_EXECVE_CHECK;
+    if flags & !known != AtFlags::empty() {
+        return Err(Errno::EINVAL);
+    }
+    let named = Named {
+        dirfd,
+        path: &path,
+        flags,
+    };
     let mut room = room_for_strings();
     let argv = read_strings(argv, &mut room)?;
     let envp = read_strings(envp, &mut room)?;
-    process::execve(&path, argv, envp, frame)?;
+    match flags.contains(AtFlags::AT_EXECVE_CHECK) {
+        true => with_caller(|caller| named.check(caller))?,
+        false => process::execve(named, argv, envp, frame)?,
+    }
     Ok(0)
 }
 

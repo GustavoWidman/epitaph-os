@@ -101,7 +101,7 @@ fn run_init() {
     let frame = unsafe { &mut *sched::current().trap_frame() };
     let argv: Vec<Vec<u8>> = vec![INIT_PATH.to_vec()];
     let envp: Vec<Vec<u8>> = INIT_ENV.iter().map(|var| var.to_vec()).collect();
-    if let Err(err) = super::execve(INIT_PATH, argv, envp, frame) {
+    if let Err(err) = super::execve(super::Named::path(INIT_PATH), argv, envp, frame) {
         log!(Emergency, "Epitaph init failed: cannot run /init: {err:?}");
         exit_thread(ExitStatus::Exited(127));
     }

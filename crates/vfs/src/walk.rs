@@ -1,6 +1,9 @@
 //! Path resolution with Linux semantics.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+use abi::resolve::*;
 
 use crate::mount::cover;
 use crate::path::Path;
@@ -37,11 +40,12 @@ pub(crate) struct Parent {
     pub(crate) trailing_slash: bool,
 }
 
-/// One resolution: its process root, its credentials, and the symlinks it
-/// has followed so far.
+/// One resolution: its process root, its credentials, the `RESOLVE_*` rules
+/// it keeps to, and the symlinks it has followed so far.
 pub(crate) struct Walk<'a> {
     cred: &'a Cred,
     root: Path,
+    rules: u64,
     links: u32,
 }
 
@@ -50,7 +54,43 @@ impl<'a> Walk<'a> {
         Walk {
             cred,
             root,
+            rules: 0,
             links: 0,
+        }
+    }
+
+    /// A walk that keeps to `rules`, and for which `start` is the root if
+    /// they do not let it out of there.
+    pub(crate) fn within(mut self, start: &Path, rules: u64) -> Walk<'a> {
+        self.rules = rules;
+        if self.is_scoped() {
+            self.root = start.clone();
+        }
+        self
+    }
+
+    fn is_scoped(&self) -> bool {
+        self.rules & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0
+    }
+
+    /// Goes from a directory on `from` to one on `to`, which the rules may
+    /// forbid.
+    fn cross(&self, from: &Path, to: Path) -> Result<Path> {
+        if self.rules & RESOLVE_NO_XDEV != 0 && !Arc::ptr_eq(&from.mount, &to.mount) {
+            return Err(Errno::EXDEV);
+        }
+        Ok(to)
+    }
+
+    /// Where a path that starts with `/` starts, when it is the target of a
+    /// link in `from` or what the caller asked for.
+    fn jump_to_root(&self, from: &Path) -> Result<Path> {
+        if self.rules & RESOLVE_BENEATH != 0 {
+            return Err(Errno::EXDEV);
+        }
+        match self.links {
+            0 => Ok(self.root.clone()),
+            _ => self.cross(from, self.root.clone()),
         }
     }
 
@@ -70,7 +110,7 @@ impl<'a> Walk<'a> {
             return Err(Errno::ENOENT);
         }
         let mut dir = if path[0] == b'/' {
-            self.root.clone()
+            self.jump_to_root(&start)?
         } else {
             start
         };
@@ -129,12 +169,21 @@ impl<'a> Walk<'a> {
     /// `dir`.
     pub(crate) fn follow(&mut self, dir: &Path, link: &Path) -> Result<Parent> {
         self.links += 1;
-        if self.links > MAX_SYMLINKS || link.mount_flags().contains(MountFlags::NOSYMFOLLOW) {
+        if self.links > MAX_SYMLINKS
+            || self.rules & RESOLVE_NO_SYMLINKS != 0
+            || link.mount_flags().contains(MountFlags::NOSYMFOLLOW)
+        {
             return Err(Errno::ELOOP);
         }
         if let Some(target) = link.inode().target()? {
+            if self.rules & RESOLVE_NO_MAGICLINKS != 0 {
+                return Err(Errno::ELOOP);
+            }
+            if self.is_scoped() {
+                return Err(Errno::EXDEV);
+            }
             return Ok(Parent {
-                dir: target,
+                dir: self.cross(dir, target)?,
                 last: Last::Here,
                 trailing_slash: false,
             });
@@ -169,21 +218,50 @@ impl<'a> Walk<'a> {
         dir.access(self.cred, Access::EXEC)?;
         match component {
             b"." => Ok(dir.clone()),
-            b".." => Ok(self.up(dir)),
+            b".." => self.up(dir),
             name => {
                 let dentry = dir.dentry.lookup(name)?;
                 if dir.mount.fs.keeps_dentries() {
                     crate::dentry::keep(&dentry);
                 }
-                Ok(cover(Path {
+                let child = cover(Path {
                     mount: dir.mount.clone(),
                     dentry,
-                }))
+                });
+                self.cross(dir, child)
             }
         }
     }
 
-    fn up(&self, from: &Path) -> Path {
+    fn up(&self, from: &Path) -> Result<Path> {
+        if self.rules & RESOLVE_BENEATH != 0 && from.same(&self.root) {
+            return Err(Errno::EXDEV);
+        }
+        let above = self.above(from);
+        // A directory that a rename moved out of the root on the way leads
+        // up past it.
+        if self.is_scoped() && !self.is_within_root(&above) {
+            return Err(Errno::EAGAIN);
+        }
+        self.cross(from, above)
+    }
+
+    fn is_within_root(&self, path: &Path) -> bool {
+        let mut at = path.clone();
+        loop {
+            if at.same(&self.root) {
+                return true;
+            }
+            let above = self.above(&at);
+            if above.same(&at) {
+                return false;
+            }
+            at = above;
+        }
+    }
+
+    /// The directory above `from`, or itself if it is a root.
+    fn above(&self, from: &Path) -> Path {
         let mut at = from.clone();
         loop {
             if at.same(&self.root) {
