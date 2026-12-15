@@ -7,6 +7,13 @@
 //! from it when dropped. Lookups always ask the inode, so a stale cache entry
 //! is never returned.
 //!
+//! What the inode said may be old by the time its dentry is made: a file that
+//! has been moved meanwhile would get a second dentry, in the directory it
+//! left. So a directory counts the entries that leave it or come from
+//! elsewhere, each from before the filesystem changes it until its dentry is
+//! where it belongs. A lookup during which that count changed, and that has a
+//! dentry to make, asks again while it keeps the entries from changing.
+//!
 //! The dentries looked up last, on filesystems that ask for it, stay alive
 //! in a ring of [`KEPT`], so walking the same names again finds them instead
 //! of making them anew. A dentry leaves the ring when it is detached, when
@@ -28,7 +35,7 @@ use spin::Mutex;
 
 use crate::inode::{same_inode, same_object};
 use crate::inotify;
-use crate::{FileType, Inode, Result};
+use crate::{FileType, Inode, Result, SleepyMutex};
 
 pub(crate) struct Dentry {
     inode: Arc<dyn Inode>,
@@ -37,6 +44,13 @@ pub(crate) struct Dentry {
     file_type: FileType,
     link: Mutex<Link>,
     children: Mutex<BTreeMap<Vec<u8>, Weak<Dentry>>>,
+    /// Held by who changes entries of the directory, from before the
+    /// filesystem does until the dentries follow. Only who has the lock of
+    /// the namespace takes two of them.
+    entries: SleepyMutex<()>,
+    /// How many times an entry left or came from elsewhere: once when it
+    /// starts to and once when it has.
+    moves: AtomicU64,
     unlinked: AtomicBool,
     /// Whether it is an entry of a directory, or was: the root of a
     /// filesystem is not, nor is a file that the kernel makes without a name.
@@ -132,6 +146,21 @@ fn leave(ring: &mut [Option<Arc<Dentry>>; KEPT], dentry: &Arc<Dentry>) -> Option
     }
 }
 
+/// The entries of a directory stay as they are but for what the holder does.
+pub(crate) type Entries<'a> = spin::mutex::MutexGuard<'a, ()>;
+
+/// [`Entries`] that are moving: no lookup meanwhile makes a dentry.
+pub(crate) struct Moving<'a> {
+    directory: &'a Dentry,
+    _entries: Entries<'a>,
+}
+
+impl Drop for Moving<'_> {
+    fn drop(&mut self) {
+        self.directory.moves.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 struct Link {
     name: Vec<u8>,
     /// `None` only for the root dentry of a filesystem.
@@ -154,6 +183,8 @@ impl Dentry {
             inode,
             link: Mutex::new(Link { name, parent }),
             children: Mutex::new(BTreeMap::new()),
+            entries: SleepyMutex::new(()),
+            moves: AtomicU64::new(0),
             unlinked: AtomicBool::new(false),
             entry,
             mounted: AtomicUsize::new(0),
@@ -220,35 +251,69 @@ impl Dentry {
 
     /// The dentry of entry `name`, which must not be `.` or `..`.
     pub(crate) fn lookup(self: &Arc<Self>, name: &[u8]) -> Result<Arc<Dentry>> {
+        let before = self.moves.load(Ordering::Acquire);
+        let inode = self.inode.lookup(name)?;
+        if let Some(dentry) = self.child(name, inode, || {
+            before.is_multiple_of(2) && self.moves.load(Ordering::Acquire) == before
+        }) {
+            return Ok(dentry);
+        }
+        let _entries = self.keep_entries();
         let inode = self.inode.lookup(name)?;
         Ok(self.instantiate(name, inode))
     }
 
-    /// The dentry for `name` now naming `inode`: the cached one if it names
-    /// the same object, or a new one. Those who ask at once get the same.
+    /// The dentry for `name`, which names `inode` for as long as the caller
+    /// keeps the entries from changing.
     pub(crate) fn instantiate(self: &Arc<Self>, name: &[u8], inode: Arc<dyn Inode>) -> Arc<Dentry> {
+        self.child(name, inode, || true).expect("the entry stays")
+    }
+
+    /// The dentry for `name` naming `inode`: the cached one if it names the
+    /// same object, or a new one unless the entry has changed by then.
+    #[inline]
+    fn child(
+        self: &Arc<Self>,
+        name: &[u8],
+        inode: Arc<dyn Inode>,
+        stands: impl FnOnce() -> bool,
+    ) -> Option<Arc<Dentry>> {
         let cached = self.children.lock().get(name).and_then(Weak::upgrade);
         if let Some(cached) = cached {
             if same_object(&cached.inode, &inode) {
-                return cached;
+                return Some(cached);
             }
         }
         let dentry = Dentry::new(name.to_vec(), Some(self.clone()), inode, true);
-        // Another may have come first. Both outlive the lock.
-        let first = {
+        let stale = {
             let mut children = self.children.lock();
-            let first = children.get(name).and_then(Weak::upgrade);
-            match &first {
-                Some(first) if same_object(&first.inode, &dentry.inode) => {}
-                _ => {
+            if !stands() {
+                return None;
+            }
+            match children.get(name).and_then(Weak::upgrade) {
+                Some(cached) if same_object(&cached.inode, &dentry.inode) => return Some(cached),
+                stale => {
                     children.insert(name.to_vec(), Arc::downgrade(&dentry));
+                    stale
                 }
             }
-            first
         };
-        match first {
-            Some(first) if same_object(&first.inode, &dentry.inode) => first,
-            _ => dentry,
+        drop(stale);
+        Some(dentry)
+    }
+
+    /// Keeps others from changing the entries of the directory.
+    pub(crate) fn keep_entries(&self) -> Entries<'_> {
+        self.entries.lock()
+    }
+
+    /// [`Dentry::keep_entries`] for who moves or removes some of them.
+    pub(crate) fn move_entries(&self) -> Moving<'_> {
+        let entries = self.keep_entries();
+        self.moves.fetch_add(1, Ordering::AcqRel);
+        Moving {
+            directory: self,
+            _entries: entries,
         }
     }
 
