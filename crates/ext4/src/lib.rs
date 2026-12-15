@@ -257,9 +257,9 @@ pub struct Filesystem<S: BlockSource> {
     verified: Verified,
 }
 
-/// Slots of [`Verified`]: enough for the leaves of a directory of some
-/// tens of thousands of names.
-const VERIFIED_SLOTS: usize = 4096;
+/// Slots of [`Verified`], which take 256 KiB: enough for the directories of
+/// a system's packages, or of an overlay with many layers.
+const VERIFIED_SLOTS: usize = 1 << 15;
 
 /// Blocks whose checksum held when they were read from the source, in a
 /// table indexed by block number where a block evicts the one before it:
