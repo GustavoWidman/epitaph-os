@@ -19,7 +19,7 @@ use super::report::{Raw, Status};
 use crate::commands::{
     boot_disk_args, drive_args, linux_command, null_drive_args, prepare_firmware_vars,
     prepare_runtime_image, qemu_command, run_exception_test, scaled, spawn_stderr_reader,
-    spawn_stdout_reader, DiskDevice, Drive, QemuOutput, HEADLESS,
+    spawn_stdout_reader, DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY, HEADLESS,
 };
 use crate::disk::{
     self, disk_image_path, spare_faults_path, spare_image_path, store_image_path, ROOT_LABEL,
@@ -90,12 +90,11 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
     let start = Instant::now();
     let (result, output) = match boot.kind {
         BootKind::Exception(kind) => run_exception_test(
-            boot.target,
+            boot.machine(DEFAULT_MEMORY),
             kind,
             &image_path(boot.target, boot.kind),
             &kernel_path(boot.target, boot.kind),
             work_dir,
-            boot.cpus,
         ),
         BootKind::Image(image) => {
             let mut report = match Session::start(boot, work_dir) {
@@ -217,15 +216,13 @@ impl Session {
                     set_kernel_options(boot.target, &image, root, work_dir)?;
                 }
                 disks.extend(boot_disk_args(boot.target, &image)?);
-                qemu_command(boot.target, &vars, &disks, memory, boot.cpus)?
+                qemu_command(boot.machine(memory), &vars, &disks)?
             }
             Kernel::Linux => linux_command(
-                boot.target,
+                boot.machine(memory),
                 &initramfs_path(boot.target, kernel, boot.kind),
                 root.as_deref().unwrap_or_default(),
                 &disks,
-                memory,
-                boot.cpus,
             )?,
         };
         let gdb = (kernel == Kernel::Epitaph).then(GdbSocket::new);
