@@ -240,7 +240,7 @@ pub trait Inode: Any + Send + Sync {
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
-        let mut buf = alloc::vec![0u8; len];
+        let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
         let read = self.read_at(offset, &mut buf)?;
         if read == 0 {
             return Ok(0);

@@ -79,6 +79,10 @@ pub(crate) type SleepyMutex<T> = spin::mutex::Mutex<T, Yield>;
 
 /// The longest path a caller may pass, counting the terminating NUL.
 pub const PATH_MAX: usize = 4096;
+/// The most bytes a `read_to` that reads through a buffer of its own moves
+/// in one call, so a caller asking for a large count does not size the
+/// buffer.
+pub const BOUNCE_MAX: usize = 64 * 1024;
 /// The longest name of one directory entry.
 pub const NAME_MAX: usize = 255;
 /// How many symbolic links one resolution follows before it fails with `ELOOP`.
