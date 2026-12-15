@@ -12,7 +12,7 @@ use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use spin::Once;
 use virtio::{fill_indirect, Descriptor, Segment as Buffer};
 
-use super::{Disk, Driver, Features, Limits, Op, Request};
+use super::{Disk, Driver, Features, Kind, Limits, Op, Request};
 use crate::{
     irq::{self, Handler},
     kprintln,
@@ -30,6 +30,7 @@ const F_SEG_MAX: u64 = 1 << 2;
 const F_RO: u64 = 1 << 5;
 const F_BLK_SIZE: u64 = 1 << 6;
 const F_FLUSH: u64 = 1 << 9;
+const F_TOPOLOGY: u64 = 1 << 10;
 const F_MQ: u64 = 1 << 12;
 const F_DISCARD: u64 = 1 << 13;
 const F_WRITE_ZEROES: u64 = 1 << 14;
@@ -39,6 +40,7 @@ const CAPACITY: usize = 0x00;
 const SIZE_MAX: usize = 0x08;
 const SEG_MAX: usize = 0x0c;
 const BLK_SIZE: usize = 0x14;
+const PHYSICAL_BLOCK_EXP: usize = 0x18;
 const NUM_QUEUES: usize = 0x22;
 const MAX_DISCARD_SECTORS: usize = 0x24;
 const MAX_DISCARD_SEG: usize = 0x28;
@@ -123,6 +125,7 @@ fn setup(function: Function) -> Result<(), &'static str> {
         | F_RO
         | F_BLK_SIZE
         | F_FLUSH
+        | F_TOPOLOGY
         | F_MQ
         | F_DISCARD
         | F_WRITE_ZEROES;
@@ -133,6 +136,7 @@ fn setup(function: Function) -> Result<(), &'static str> {
         size_max: c.u32(SIZE_MAX),
         seg_max: c.u32(SEG_MAX),
         blk_size: c.u32(BLK_SIZE),
+        physical_block_exp: c.u8(PHYSICAL_BLOCK_EXP),
         num_queues: c.u16(NUM_QUEUES),
         max_discard_sectors: c.u32(MAX_DISCARD_SECTORS),
         max_discard_seg: c.u32(MAX_DISCARD_SEG),
@@ -195,17 +199,23 @@ fn setup(function: Function) -> Result<(), &'static str> {
         true => config.blk_size.clamp(512, 4096),
         false => 512,
     };
+    let physical_sector_size = match has(F_TOPOLOGY) {
+        true => sector_size << config.physical_block_exp.min(16),
+        false => sector_size,
+    };
     let discard = has(F_DISCARD) && config.max_discard_sectors > 0 && config.max_discard_seg > 0;
     let write_zeroes = has(F_WRITE_ZEROES)
         && config.max_write_zeroes_sectors > 0
         && config.max_write_zeroes_seg > 0;
-    super::add_disk(Disk {
+    let disk = Disk {
         name: Default::default(),
         sectors: config.capacity,
         sector_size,
+        physical_sector_size,
         features: Features {
             read_only: has(F_RO),
             flush: has(F_FLUSH),
+            fua: false,
             discard,
             write_zeroes,
         },
@@ -213,12 +223,14 @@ fn setup(function: Function) -> Result<(), &'static str> {
             max_segments,
             max_segment_bytes,
             max_sectors: MAX_SECTORS,
+            whole_pages: false,
             max_discard_sectors: u64::from(config.max_discard_sectors),
             max_write_zeroes_sectors: u64::from(config.max_write_zeroes_sectors),
         },
         driver: blk,
         stats: Default::default(),
-    });
+    };
+    super::add_disk(Kind::Virtio, disk);
     Ok(())
 }
 
@@ -227,6 +239,7 @@ struct Config {
     size_max: u32,
     seg_max: u32,
     blk_size: u32,
+    physical_block_exp: u8,
     num_queues: u16,
     max_discard_sectors: u32,
     max_discard_seg: u32,

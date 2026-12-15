@@ -64,7 +64,7 @@ impl Cache {
                 Lookup::Absent => {
                     // Either this reader starts the read, or another one
                     // did meanwhile: the next look finds it loading.
-                    self.load(device, index, pages)?;
+                    self.load(device, index, pages.min(index + 1 + READAHEAD))?;
                     continue;
                 }
             };
@@ -73,11 +73,11 @@ impl Cache {
     }
 
     /// Starts reading the page at `index`, unless another reader did
-    /// first, and the missing ones after it.
-    fn load(&self, device: &BlockDevice, index: u64, pages: u64) -> Result<(), Errno> {
+    /// first, and the missing ones after it up to `end`.
+    fn load(&self, device: &BlockDevice, index: u64, end: u64) -> Result<(), Errno> {
         let mut batch = Batch::new(device);
         let done = batch.completion();
-        for next in index..pages.min(index + 1 + READAHEAD) {
+        for next in index..end {
             let sector = next * SECTORS_PER_PAGE;
             let sectors = SECTORS_PER_PAGE.min(device.sectors - sector);
             // The disk fills the page but past the device's end.
@@ -127,7 +127,7 @@ impl Cache {
     }
 
     /// Writes `data` to the device at `offset` through the cache, and
-    /// returns once the disk has every sector it touched.
+    /// returns once the disk has every logical block it touched.
     pub fn write(&self, device: &BlockDevice, offset: u64, data: &[u8]) -> Result<(), Errno> {
         if device.read_only() {
             return Err(Errno::EROFS);
@@ -136,6 +136,7 @@ impl Cache {
             .checked_add(data.len() as u64)
             .filter(|&end| end <= device.bytes())
             .ok_or(Errno::ENOSPC)?;
+        let block = u64::from(device.disk.sector_size);
         let mut batch = Batch::new(device);
         let mut pages = Vec::new();
         let mut at = offset;
@@ -153,9 +154,9 @@ impl Cache {
                     len,
                 );
             }
-            // The whole sectors the bytes fall in.
-            let first = within as u64 / SECTOR_SIZE * SECTOR_SIZE;
-            let last = ((within + len) as u64).div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
+            // The whole logical blocks the bytes fall in.
+            let first = within as u64 / block * block;
+            let last = ((within + len) as u64).div_ceil(block) * block;
             let segment = Segment {
                 phys: page_address(&page, first as usize),
                 len: (last - first) as u32,
@@ -169,23 +170,44 @@ impl Cache {
         result
     }
 
-    /// Writes each `(offset, bytes)` of `writes`, whole pages or parts of
-    /// one that start and end on sector boundaries, in one batch, and
-    /// returns once the disk has them all. A page the cache holds takes
-    /// the new bytes and is written from; any other is written from a page
-    /// of its own and stays out of the cache, so a journal written once
-    /// and never read costs no cache.
+    /// Writes each `(offset, bytes)` of `writes`, whole pages or whole
+    /// logical blocks of one, in one batch, and returns once the disk has
+    /// them all. A page the cache holds takes the new bytes and is written
+    /// from; any other is written from a page of its own and stays out of
+    /// the cache, so a journal written once and never read costs no cache.
     pub fn write_many(&self, device: &BlockDevice, writes: &[(u64, &[u8])]) -> Result<(), Errno> {
+        self.write_batch(Batch::new(device), device, writes)
+    }
+
+    /// Writes as [`Cache::write_many`] does, and returns once these writes,
+    /// and no others, are on stable storage.
+    pub fn write_durable(
+        &self,
+        device: &BlockDevice,
+        writes: &[(u64, &[u8])],
+    ) -> Result<(), Errno> {
+        if device.disk.features.fua {
+            return self.write_batch(Batch::new(device).write_through(), device, writes);
+        }
+        self.write_many(device, writes)?;
+        device.flush()
+    }
+
+    fn write_batch(
+        &self,
+        mut batch: Batch<'_>,
+        device: &BlockDevice,
+        writes: &[(u64, &[u8])],
+    ) -> Result<(), Errno> {
         if device.read_only() {
             return Err(Errno::EROFS);
         }
-        let mut batch = Batch::new(device);
+        let block = u64::from(device.disk.sector_size);
         let mut pages = Vec::with_capacity(writes.len());
         for &(offset, data) in writes {
             let (index, within) = (offset / PAGE, (offset % PAGE) as usize);
             if within + data.len() > PAGE_SIZE
-                || !offset.is_multiple_of(SECTOR_SIZE)
-                || !(data.len() as u64).is_multiple_of(SECTOR_SIZE)
+                || !(offset | data.len() as u64).is_multiple_of(block)
                 || offset + data.len() as u64 > device.bytes()
             {
                 return Err(Errno::EINVAL);

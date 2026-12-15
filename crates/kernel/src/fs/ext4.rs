@@ -165,6 +165,13 @@ impl ext4::BlockDevice for Source {
         self.device.flush().map_err(|_| Error::Io)
     }
 
+    fn write_durable(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
+        self.device
+            .cache
+            .write_durable(&self.device, blocks)
+            .map_err(|_| Error::Io)
+    }
+
     fn discard(&self, start: u64, len: u64) {
         // A writable mount has 4 KiB blocks.
         if self.device.disk.features.discard {
@@ -836,6 +843,15 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
             stats.blocks,
             stats.block_size,
             device.name
+        );
+        return Err(Errno::EINVAL);
+    }
+    if stats.block_size < device.disk.sector_size {
+        kprintln!(
+            "Epitaph ext4: {} has {}-byte blocks on a disk of {}-byte ones",
+            device.name,
+            stats.block_size,
+            device.disk.sector_size
         );
         return Err(Errno::EINVAL);
     }
@@ -2192,9 +2208,9 @@ impl Inode for Node {
         }
         // Waits for writeback in flight too.
         self.write_back()?;
-        let span = want.next_multiple_of(SECTOR_SIZE as usize);
-        let mut bounce = Bounce::new(span)?;
         let device = &self.shared.device;
+        let span = want.next_multiple_of(device.disk.sector_size as usize);
+        let mut bounce = Bounce::new(span)?;
         let mut batch = Batch::new(device);
         let mut at = offset;
         let end = offset + span as u64;

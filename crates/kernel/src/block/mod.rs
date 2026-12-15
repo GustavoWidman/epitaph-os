@@ -21,19 +21,33 @@ use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use abi::Errno;
-use vfs::Dev;
+use vfs::{Dev, Page};
 
-use crate::{kprintln, sched::WaitQueue, sync::IrqSpinLock};
+use crate::{kprintln, mm::PAGE_SIZE, sched::WaitQueue, sync::IrqSpinLock};
 
 pub use cache::Cache;
 pub use file::BlockFile;
 
+/// The unit sectors are counted in, whatever the disk's logical block is.
 pub const SECTOR_SIZE: u64 = 512;
+/// The largest logical block of a disk the kernel takes, a page: the page
+/// cache reads and writes no less at a time.
+pub const MAX_LOGICAL_BLOCK: u32 = PAGE_SIZE as u32;
+/// The sectors of one batch of written zeros: 8 MiB.
+const ZEROS_AT_ONCE: u64 = 16384;
 /// The major number of virtio disks, which Linux assigns as the first
 /// dynamic block major.
-pub const VIRTIO_MAJOR: u32 = 254;
-/// Minor numbers each disk takes: the disk and up to 15 partitions.
-pub const MINORS_PER_DISK: u32 = 16;
+const VIRTIO_MAJOR: u32 = 254;
+/// The major numbers of SCSI disks, for 16 disks each.
+const SCSI_MAJORS: [u32; 16] = [
+    8, 65, 66, 67, 68, 69, 70, 71, 128, 129, 130, 131, 132, 133, 134, 135,
+];
+/// The major number whose minors go one by one to the devices that have no
+/// numbers of their own: NVMe namespaces, and partitions past a disk's
+/// 15th.
+const EXTENDED_MAJOR: u32 = 259;
+/// Minor numbers a virtio or SCSI disk takes: the disk and 15 partitions.
+const MINORS_PER_DISK: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -63,15 +77,23 @@ pub struct Request {
     pub sectors: u64,
     /// The memory of a read or write; empty for the other operations.
     pub segments: Vec<Segment>,
+    /// Whether a write is on stable storage when it completes. Only set
+    /// for a disk with [`Features::fua`].
+    pub fua: bool,
     pub done: Arc<Completion>,
 }
 
 /// What a disk's driver does.
 pub trait Driver: Send + Sync {
-    /// Starts `requests`, each within the disk and its limits, on the
-    /// hardware queue of the calling CPU. Each request's completion is
-    /// signalled once.
+    /// Starts `requests`, each of whole logical blocks within the disk and
+    /// its limits, on the hardware queue of the calling CPU. Each request's
+    /// completion is signalled once.
     fn submit(&self, requests: Vec<Request>);
+
+    /// Tells the hardware that the machine is about to lose power. Requests
+    /// sent from here on may never complete. Called once for each disk of
+    /// the hardware.
+    fn shut_down(&self) {}
 }
 
 /// How large one request may grow.
@@ -80,6 +102,9 @@ pub struct Limits {
     pub max_segments: usize,
     pub max_segment_bytes: u32,
     pub max_sectors: u64,
+    /// Whether every segment must start on a page but for the first, and
+    /// end on one but for the last.
+    pub whole_pages: bool,
     /// The largest discard and write-zeroes requests, in sectors.
     pub max_discard_sectors: u64,
     pub max_write_zeroes_sectors: u64,
@@ -89,7 +114,10 @@ pub struct Limits {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Features {
     pub read_only: bool,
+    /// Whether the disk has a cache that a flush empties.
     pub flush: bool,
+    /// Whether the disk can write past that cache.
+    pub fua: bool,
     pub discard: bool,
     pub write_zeroes: bool,
 }
@@ -135,12 +163,28 @@ impl IoStats {
     }
 }
 
+/// What a disk is, which gives it its name and its numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Virtio,
+    Scsi,
+    /// A namespace of a controller, both as Linux counts them.
+    Nvme {
+        controller: u32,
+        namespace: u32,
+    },
+}
+
 /// A disk a driver found.
 pub struct Disk {
+    /// Given by [`add_disk`].
     pub name: String,
     pub sectors: u64,
-    /// The smallest unit the disk writes, in bytes.
+    /// The logical block in bytes: the smallest unit the disk reads and
+    /// writes, a power of two from 512 to [`MAX_LOGICAL_BLOCK`].
     pub sector_size: u32,
+    /// The smallest unit it writes without reading first, in bytes.
+    pub physical_sector_size: u32,
     pub features: Features,
     pub limits: Limits,
     pub driver: Arc<dyn Driver>,
@@ -157,6 +201,8 @@ pub struct BlockDevice {
     /// Where it starts on the disk, and its length, in sectors.
     pub start: u64,
     pub sectors: u64,
+    /// The partition's own GUID, as its GPT entry holds it.
+    pub partition_guid: Option<[u8; 16]>,
     pub cache: Cache,
     /// The requests sent through this device; a whole disk's are the
     /// disk's.
@@ -197,22 +243,56 @@ impl BlockDevice {
     }
 
     /// Discards, or zeroes, `sectors` sectors from `sector`, in requests
-    /// as large as the disk takes.
+    /// as large as the disk takes. A disk that cannot zero a range on its
+    /// own is sent the zeros.
     pub fn erase(&self, op: Op, sector: u64, sectors: u64) -> Result<(), Errno> {
         let most = match op {
             Op::Discard => self.disk.limits.max_discard_sectors,
+            Op::WriteZeroes if !self.disk.features.write_zeroes => {
+                return self.write_zeros(sector, sectors)
+            }
             Op::WriteZeroes => self.disk.limits.max_write_zeroes_sectors,
             _ => return Err(Errno::EINVAL),
         };
+        // The drivers count in 32 bits; a whole number of logical blocks.
+        let block_sectors = u64::from(self.disk.sector_size) / SECTOR_SIZE;
+        let most = most.min(1 << 31) / block_sectors * block_sectors;
         let mut batch = Batch::new(self);
         let mut at = sector;
         let end = sector.checked_add(sectors).ok_or(Errno::EINVAL)?;
         while at < end {
-            let len = (end - at).min(most.max(1)).min(u64::from(u32::MAX));
+            let len = (end - at).min(most.max(block_sectors));
             batch.push(op, at, len, None)?;
             at += len;
         }
         batch.submit().wait()
+    }
+
+    /// Writes zeros over `sectors` sectors from `sector`, from one page
+    /// over and over, [`ZEROS_AT_ONCE`] sectors at a time.
+    fn write_zeros(&self, sector: u64, sectors: u64) -> Result<(), Errno> {
+        let zeros = Page::new()?;
+        let phys = cache::page_address(&zeros, 0);
+        let end = sector.checked_add(sectors).ok_or(Errno::EINVAL)?;
+        let mut at = sector;
+        while at < end {
+            let stop = end.min(at + ZEROS_AT_ONCE);
+            let mut batch = Batch::new(self);
+            while at < stop {
+                let len = (stop - at).min(PAGE_SIZE as u64 / SECTOR_SIZE);
+                let len_bytes = (len * SECTOR_SIZE) as u32;
+                batch.write(
+                    at,
+                    Segment {
+                        phys,
+                        len: len_bytes,
+                    },
+                )?;
+                at += len;
+            }
+            batch.submit().wait()?;
+        }
+        Ok(())
     }
 }
 
@@ -272,6 +352,7 @@ pub struct Batch<'a> {
     device: &'a BlockDevice,
     requests: Vec<Request>,
     done: Arc<Completion>,
+    fua: bool,
     submitted: bool,
 }
 
@@ -281,8 +362,16 @@ impl<'a> Batch<'a> {
             device,
             requests: Vec::new(),
             done: Completion::new(),
+            fua: false,
             submitted: false,
         }
+    }
+
+    /// Has every write added from here on reach stable storage before it
+    /// completes. The disk has [`Features::fua`].
+    pub fn write_through(mut self) -> Batch<'a> {
+        self.fua = true;
+        self
     }
 
     /// Adds a read of `segment` into memory from `sector` of the device.
@@ -299,7 +388,8 @@ impl<'a> Batch<'a> {
 
     /// Adds a request, merged into the last one when it continues it on the
     /// disk and the limits allow. `sector` counts from the start of the
-    /// device; requests outside it fail with `EIO`.
+    /// device; requests outside it, or not of whole logical blocks, fail
+    /// with `EIO`.
     pub fn push(
         &mut self,
         op: Op,
@@ -323,7 +413,8 @@ impl<'a> Batch<'a> {
             });
         }
         let end = sector.checked_add(sectors).ok_or(Errno::EIO)?;
-        if end > self.device.sectors {
+        let block_sectors = u64::from(disk.sector_size) / SECTOR_SIZE;
+        if end > self.device.sectors || (sector | sectors) & (block_sectors - 1) != 0 {
             return Err(Errno::EIO);
         }
         let sector = self.device.start + sector;
@@ -348,6 +439,7 @@ impl<'a> Batch<'a> {
             sector,
             sectors,
             segments: segment.into_iter().collect(),
+            fua: self.fua && op == Op::Write,
             done: self.done.clone(),
         });
         Ok(())
@@ -404,51 +496,124 @@ fn merges(
     segment: Segment,
     limits: &Limits,
 ) -> bool {
-    let contiguous_memory = last
+    let tail_end = last
         .segments
         .last()
-        .is_some_and(|tail| tail.phys + u64::from(tail.len) == segment.phys);
+        .map_or(0, |tail| tail.phys + u64::from(tail.len));
+    let contiguous_memory = tail_end == segment.phys;
+    let on_pages = (tail_end | segment.phys).is_multiple_of(PAGE_SIZE as u64);
     matches!(op, Op::Read | Op::Write)
         && last.op == op
         && last.sector + last.sectors == sector
         && last.sectors + sectors <= limits.max_sectors
-        && (contiguous_memory || last.segments.len() < limits.max_segments)
+        && (contiguous_memory
+            || last.segments.len() < limits.max_segments && (on_pages || !limits.whole_pages))
 }
 
 static DEVICES: IrqSpinLock<BTreeMap<Dev, Arc<BlockDevice>>> = IrqSpinLock::new(BTreeMap::new());
-static DISKS: AtomicU32 = AtomicU32::new(0);
+/// How many disks of each family were named, and the extended minors given.
+static VIRTIO_DISKS: AtomicU32 = AtomicU32::new(0);
+static SCSI_DISKS: AtomicU32 = AtomicU32::new(0);
+static EXTENDED_MINORS: AtomicU32 = AtomicU32::new(0);
+
+/// The numbers of a disk and its partitions.
+enum Numbers {
+    /// A range of [`MINORS_PER_DISK`] minors that starts with the disk's.
+    Range(Dev),
+    /// Whichever extended minor comes next, for each device.
+    Extended,
+}
+
+impl Numbers {
+    /// The number of partition `partition`, or of the disk itself for 0.
+    fn of(&self, partition: u32) -> Dev {
+        match self {
+            Numbers::Range(first) if partition < MINORS_PER_DISK => {
+                Dev::new(first.major, first.minor + partition)
+            }
+            _ => Dev::new(
+                EXTENDED_MAJOR,
+                EXTENDED_MINORS.fetch_add(1, Ordering::Relaxed),
+            ),
+        }
+    }
+}
+
+impl Kind {
+    /// The name and the numbers of the next disk of this kind, as Linux
+    /// gives them.
+    fn identity(self) -> (String, Numbers) {
+        match self {
+            Kind::Virtio => {
+                let index = VIRTIO_DISKS.fetch_add(1, Ordering::Relaxed);
+                let first = Dev::new(VIRTIO_MAJOR, index * MINORS_PER_DISK);
+                (format!("vd{}", letters(index)), Numbers::Range(first))
+            }
+            Kind::Scsi => {
+                let index = SCSI_DISKS.fetch_add(1, Ordering::Relaxed);
+                let numbers = match SCSI_MAJORS.get(index as usize / 16) {
+                    Some(&major) => Numbers::Range(Dev::new(major, index % 16 * MINORS_PER_DISK)),
+                    None => Numbers::Extended,
+                };
+                (format!("sd{}", letters(index)), numbers)
+            }
+            Kind::Nvme {
+                controller,
+                namespace,
+            } => (format!("nvme{controller}n{namespace}"), Numbers::Extended),
+        }
+    }
+}
+
+/// `a` to `z`, then `aa` and on: the name of the disk numbered `index`.
+fn letters(mut index: u32) -> String {
+    let mut name = String::new();
+    loop {
+        name.insert(0, char::from(b'a' + (index % 26) as u8));
+        if index < 26 {
+            return name;
+        }
+        index = index / 26 - 1;
+    }
+}
+
+/// The name of partition `number` of the disk `disk`, which a `p` sets off
+/// from a name that ends in a digit.
+fn partition_name(disk: &str, number: u32) -> String {
+    match disk.ends_with(|last: char| last.is_ascii_digit()) {
+        true => format!("{disk}p{number}"),
+        false => format!("{disk}{number}"),
+    }
+}
 
 /// Makes `disk` and the partitions of its GPT available as block devices,
-/// named `vda`, `vda1` and so on in the order disks arrive.
-pub fn add_disk(mut disk: Disk) {
-    let index = DISKS.fetch_add(1, Ordering::Relaxed);
-    if index >= 26 {
-        kprintln!("Epitaph ignores a disk past vdz");
-        return;
-    }
-    disk.name = format!("vd{}", char::from(b'a' + index as u8));
+/// named as Linux names disks of its `kind`, in the order they arrive.
+pub fn add_disk(kind: Kind, mut disk: Disk) {
+    let (name, numbers) = kind.identity();
+    disk.name = name;
     let disk = Arc::new(disk);
-    let first_minor = index * MINORS_PER_DISK;
     let whole = Arc::new(BlockDevice {
         disk: disk.clone(),
         name: disk.name.clone(),
-        dev: Dev::new(VIRTIO_MAJOR, first_minor),
+        dev: numbers.of(0),
         start: 0,
         sectors: disk.sectors,
+        partition_guid: None,
         cache: Cache::new(),
         stats: IoStats::new(),
     });
     kprintln!(
-        "Epitaph disk {} sectors={} sector_size={} read_only={} flush={} discard={} write_zeroes={}",
+        "Epitaph disk {} sectors={} sector_size={} read_only={} flush={} fua={} discard={} write_zeroes={}",
         disk.name,
         disk.sectors,
         disk.sector_size,
         disk.features.read_only,
         disk.features.flush,
+        disk.features.fua,
         disk.features.discard,
         disk.features.write_zeroes,
     );
-    let partitions = partitions(&whole);
+    let partitions = partitions(&whole, &numbers);
     let mut devices = DEVICES.lock();
     devices.insert(whole.dev, whole);
     for partition in partitions {
@@ -456,9 +621,8 @@ pub fn add_disk(mut disk: Disk) {
     }
 }
 
-/// The partitions of `whole`'s GPT, numbered as Linux numbers them. A
-/// partition past the 15 a disk's minors leave room for is left out.
-fn partitions(whole: &Arc<BlockDevice>) -> Vec<Arc<BlockDevice>> {
+/// The partitions of `whole`'s GPT, numbered as Linux numbers them.
+fn partitions(whole: &Arc<BlockDevice>, numbers: &Numbers) -> Vec<Arc<BlockDevice>> {
     let sector_size = whole.disk.sector_size as usize;
     let per_sector = sector_size as u64 / SECTOR_SIZE;
     let sectors = whole.sectors / per_sector;
@@ -475,9 +639,8 @@ fn partitions(whole: &Arc<BlockDevice>) -> Vec<Arc<BlockDevice>> {
     };
     found
         .into_iter()
-        .filter(|partition| partition.number < MINORS_PER_DISK)
         .map(|partition| {
-            let name = format!("{}{}", whole.name, partition.number);
+            let name = partition_name(&whole.name, partition.number);
             kprintln!(
                 "Epitaph partition {name} start={} sectors={}",
                 partition.first_lba * per_sector,
@@ -486,14 +649,31 @@ fn partitions(whole: &Arc<BlockDevice>) -> Vec<Arc<BlockDevice>> {
             Arc::new(BlockDevice {
                 disk: whole.disk.clone(),
                 name,
-                dev: Dev::new(whole.dev.major, whole.dev.minor + partition.number),
+                dev: numbers.of(partition.number),
                 start: partition.first_lba * per_sector,
                 sectors: partition.sectors() * per_sector,
+                partition_guid: Some(partition.unique_guid),
                 cache: Cache::new(),
                 stats: IoStats::new(),
             })
         })
         .collect()
+}
+
+/// Empties the disks' own caches and shuts their hardware down, before the
+/// machine is powered off or reset. What filesystems still hold in memory
+/// is lost, as on Linux.
+pub fn shut_down() {
+    let mut disks = devices();
+    disks.retain(|device| device.is_whole());
+    for disk in &disks {
+        if let Err(err) = disk.flush() {
+            kprintln!("Epitaph disk {}: the last flush failed: {err:?}", disk.name);
+        }
+    }
+    for disk in &disks {
+        disk.disk.driver.shut_down();
+    }
 }
 
 /// The block device numbered `dev`.

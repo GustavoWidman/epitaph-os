@@ -349,7 +349,8 @@ const REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
 const REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
 const REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
 
-/// `reboot`, with `CAP_SYS_BOOT`: power off, halt or reset the machine.
+/// `reboot`, with `CAP_SYS_BOOT`: power off, halt or reset the machine, with
+/// the disks' own caches emptied first.
 /// Ctrl-Alt-Del has no meaning on a serial console, so its setting is
 /// accepted and ignored.
 pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
@@ -359,8 +360,14 @@ pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
     }
     match cmd {
         REBOOT_CMD_CAD_ON | REBOOT_CMD_CAD_OFF => Ok(0),
-        REBOOT_CMD_POWER_OFF | REBOOT_CMD_HALT => power::power_off(),
-        REBOOT_CMD_RESTART | REBOOT_CMD_RESTART2 => power::reset(),
+        REBOOT_CMD_POWER_OFF | REBOOT_CMD_HALT => {
+            crate::block::shut_down();
+            power::power_off()
+        }
+        REBOOT_CMD_RESTART | REBOOT_CMD_RESTART2 => {
+            crate::block::shut_down();
+            power::reset()
+        }
         _ => Err(Errno::EINVAL),
     }
 }

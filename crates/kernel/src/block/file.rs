@@ -92,7 +92,7 @@ impl FileOps for BlockFile {
             BLKGETSIZE64 => uaccess::write(arg, &device.bytes())?,
             BLKGETSIZE => uaccess::write(arg, &device.sectors)?,
             BLKSSZGET => uaccess::write(arg, &(device.disk.sector_size as i32))?,
-            BLKPBSZGET => uaccess::write(arg, &device.disk.sector_size)?,
+            BLKPBSZGET => uaccess::write(arg, &device.disk.physical_sector_size)?,
             BLKROGET => uaccess::write(arg, &i32::from(device.read_only()))?,
             BLKFLSBUF => {
                 device.flush()?;
