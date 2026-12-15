@@ -2,7 +2,7 @@ mod common;
 
 use abi::{
     aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
-    KernelSigaction, Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Siginfo,
+    KernelSigaction, Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Sigevent, Siginfo,
     SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec,
     Timeval, Utsname, Winsize,
 };
@@ -244,6 +244,15 @@ fn shared_layouts(file: &mut CheckFile) {
         Itimerspec {
             it_interval,
             it_value
+        }
+    );
+    layout!(
+        file,
+        "struct sigevent",
+        Sigevent {
+            sigev_value,
+            sigev_signo,
+            sigev_notify
         }
     );
     layout!(
