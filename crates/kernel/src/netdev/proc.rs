@@ -222,7 +222,8 @@ pub fn ipv6_route() -> String {
                 flags |= RTF_ADDRCONF | RTF_DEFAULT;
             }
         }
-        if config.timed_routes.iter().any(|(timed, _)| timed == route) {
+        let ends = |&(timed, until): &(Route, Option<_>)| timed == *route && until.is_some();
+        if config.timed_routes.iter().any(ends) {
             flags |= RTF_EXPIRES;
         }
         hex6(&mut out, dst);
