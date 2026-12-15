@@ -51,8 +51,8 @@ impl<S: BlockSource> Filesystem<S> {
     /// slow symlink: where it lives on disk and how many blocks after it
     /// continue the same way, so a caller reads a run with one request. A
     /// hole or an unwritten extent maps to `physical: None`, with `len` up to
-    /// the next mapped block, capped at the end of the file. A block past the
-    /// end maps as a hole of one block unless an extent covers it.
+    /// the next mapped block, or the end of the file if the block is before
+    /// it.
     ///
     /// Costs one source read per extent tree level or indirect block.
     pub fn map(&self, inode: &Inode, block: u64) -> Result<Mapping, Error> {
@@ -408,12 +408,12 @@ impl<S: BlockSource> Filesystem<S> {
     }
 }
 
-/// A hole at `block` up to `next`, capped at the file's `end`, and at least
-/// one block long.
+/// A hole at `block` up to `next`, or to the file's `end` if that comes
+/// between them, and at least one block long.
 fn hole(block: u64, next: u64, end: u64) -> Mapping {
-    let stop = next.min(end);
+    let stop = if block < end { next.min(end) } else { next };
     Mapping {
         physical: None,
-        len: if stop > block { stop - block } else { 1 },
+        len: stop.saturating_sub(block).max(1),
     }
 }
