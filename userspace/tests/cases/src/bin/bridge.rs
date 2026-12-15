@@ -1,15 +1,17 @@
 //! A bridge joins the links of its ports: it learns behind which each
 //! station is, sends what is for that one there and what is for others
 //! everywhere, and is a station itself. Its table, the settings of its ports
-//! and its VLANs are read and changed through netlink.
+//! and its VLANs are read and changed through netlink, `/sys` and the calls of
+//! `brctl`.
 
+use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 
 use cases::identity::expect;
-use cases::namespaces::must;
-use cases::net::IFF_RUNNING;
+use cases::namespaces::{mount, must, umount};
+use cases::net::{ioctl_ifreq, IfReq, IFF_RUNNING};
 use cases::netlink::*;
 use cases::networks::*;
 
@@ -457,6 +459,109 @@ fn vlans() {
     expect(network.vlan(RTM_SETLINK, 1, 4095, 0), -EINVAL, "no VLAN");
 }
 
+/// `/sys/class/net` of a namespace shows its interfaces, and those of a bridge
+/// take its settings.
+fn files() {
+    let network = Network::new(1);
+    let middle = &network.middle;
+    let root = "/tmp/bridge-sys";
+    must(fs::create_dir_all(root), root);
+    must(middle.on(|| mount("sysfs", root, "sysfs", 0)), "a mount");
+    let path = |name: &str| format!("{root}/class/net/{name}");
+    let text = |name: &str| must(fs::read_to_string(path(name)), name);
+    let write = |name: &str, text: &str| fs::write(path(name), text);
+    let list = |name: &str| {
+        let entries = must(fs::read_dir(path(name)), name);
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = names.collect();
+        names.sort();
+        names
+    };
+    expect(
+        list(""),
+        ["br", "lo", "p0"].map(String::from).into(),
+        "the interfaces",
+    );
+    let index = middle.index("p0");
+    expect(text("p0/ifindex"), format!("{index}\n"), "its index");
+    expect(text("p0/operstate"), "up\n".into(), "its state");
+    expect(text("p0/carrier"), "1\n".into(), "its link");
+    expect(text("p0/type"), "1\n".into(), "its type");
+    expect(
+        text("lo/address"),
+        "00:00:00:00:00:00\n".into(),
+        "the address of lo",
+    );
+    let mac = middle.link("br").attr(16, IFLA_ADDRESS).unwrap();
+    let mac: Vec<String> = mac.iter().map(|byte| format!("{byte:02x}")).collect();
+    expect(
+        text("br/address"),
+        format!("{}\n", mac.join(":")),
+        "an address",
+    );
+    expect(
+        text("br/bridge/bridge_id"),
+        format!("8000.{}\n", mac.concat()),
+        "its name",
+    );
+    let received = text("p0/statistics/rx_packets");
+    expect(received.trim().parse::<u64>().is_ok(), true, "a count");
+    expect(list("br/brif"), vec!["p0".to_string()], "the ports");
+    let same = |one: &str, other: &str| {
+        let real = |name: &str| must(fs::canonicalize(path(name)), name);
+        expect(real(one), real(other), one);
+    };
+    same("p0/master", "br");
+    same("p0/brport/bridge", "br");
+    same("br/brif/p0", "p0/brport");
+    same("p0/subsystem", "");
+    expect(text("p0/brport/state"), "3\n".into(), "the state of a port");
+    expect(text("p0/brport/port_no"), "0x1\n".into(), "its number");
+
+    expect(text("br/bridge/ageing_time"), "30000\n".into(), "a setting");
+    must(write("br/bridge/ageing_time", "6000\n"), "a setting");
+    expect(text("br/bridge/ageing_time"), "6000\n".into(), "a setting");
+    must(write("br/bridge/vlan_filtering", "1"), "a setting");
+    let refused = write("br/bridge/default_pvid", "7").map_err(|err| err.raw_os_error());
+    expect(refused, Err(Some(1)), "another VLAN of all");
+    must(write("p0/brport/isolated", "1"), "a setting");
+    expect(text("p0/brport/isolated"), "1\n".into(), "a setting");
+    must(write("p0/mtu", "1300"), "an MTU");
+    expect(text("br/mtu"), "1300\n".into(), "the MTU of the bridge");
+    let refused = write("p0/ifindex", "7").map_err(|err| err.raw_os_error());
+    expect(refused, Err(Some(13)), "an index written");
+
+    // The calls of brctl.
+    const ADD_BRIDGE: i32 = 0x89a0;
+    const DELETE_BRIDGE: i32 = 0x89a1;
+    const ADD_PORT: i32 = 0x89a2;
+    const DELETE_PORT: i32 = 0x89a3;
+    let socket = must(middle.on(|| UdpSocket::bind("0.0.0.0:0")), "a socket");
+    let call = |request: i32, name: &str, value: i32| {
+        let mut ifreq = IfReq::named(name);
+        ifreq.set_int(value);
+        let done = ioctl_ifreq(&socket, request, &mut ifreq);
+        done.map_or_else(|err| -err.raw_os_error().unwrap(), |()| 0)
+    };
+    expect(call(ADD_BRIDGE, "old", 0), 0, "a bridge");
+    expect(call(ADD_BRIDGE, "old", 0), -EEXIST, "one more");
+    expect(call(ADD_PORT, "old", index), -EBUSY, "a port of another");
+    expect(call(DELETE_PORT, "br", index), 0, "a port out");
+    expect(call(DELETE_PORT, "br", index), -EINVAL, "a port out");
+    expect(call(ADD_PORT, "old", index), 0, "a port");
+    same("p0/master", "old");
+    expect(list("br/brif"), Vec::<String>::new(), "the ports");
+    expect(call(DELETE_BRIDGE, "br", 0), -EBUSY, "a bridge that is up");
+    expect(call(DELETE_BRIDGE, "p0", 0), -1, "a bridge that is none");
+    expect(call(DELETE_BRIDGE, "old", 0), 0, "the end of a bridge");
+    expect(path_exists(&path("old")), false, "its directory");
+    must(umount(root, 0), "the mount");
+}
+
+fn path_exists(path: &str) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
 /// What cannot be a port, and what a machine without rights asks for.
 fn refusals() {
     let middle = Machine::new();
@@ -511,5 +616,6 @@ fn main() {
     streams();
     ports();
     vlans();
+    files();
     refusals();
 }
