@@ -10,6 +10,7 @@ mod disks;
 mod exec;
 mod file_map;
 mod mm;
+mod net;
 mod sched;
 mod smp;
 mod storage;
@@ -36,6 +37,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("smp", smp::TESTS),
     ("storage", storage::TESTS),
     ("disks", disks::TESTS),
+    ("net", net::TESTS),
     ("console", console::TESTS),
 ];
 
