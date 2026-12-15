@@ -10,13 +10,16 @@
 //! Below IP, [`ethernet`] frames packets for a card and takes frames from
 //! it: ARP and Neighbor Discovery resolve next hops through the sharded
 //! neighbor cache of [`neighbor`], and router advertisements configure
-//! IPv6 addresses. [`virtio_net`] drives the cards.
+//! IPv6 addresses. [`virtio_net`] drives the cards. Frames pass the packet
+//! sockets of [`packet`] on their way in and out.
 
 pub mod config;
 pub mod ethernet;
 pub mod ioctl;
 pub mod neighbor;
+pub mod packet;
 pub mod proc;
+pub mod socket;
 pub mod virtio_net;
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
@@ -392,8 +395,3 @@ pub enum Direction {
     OtherHost = 3,
     Outgoing = 4,
 }
-
-/// Every frame an Ethernet interface receives or sends passes here, with
-/// its Ethernet header and its packet, for packet sockets to see. It runs
-/// on the packet path, in interrupt context, so it must not block.
-pub fn tap(_interface: &Interface, _header: &Header, _packet: &Packet, _direction: Direction) {}

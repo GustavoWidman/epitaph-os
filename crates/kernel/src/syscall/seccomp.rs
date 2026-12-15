@@ -2,9 +2,9 @@
 
 use ::cred::Capability;
 use abi::{Errno, Personality, Signal, Sysno};
-use bpf::{Instruction, Program, SeccompData, MAX_INSTRUCTIONS};
+use bpf::{Program, SeccompData};
 
-use super::Result;
+use super::{filter::Listing, Result};
 use crate::{
     arch::{TrapFrame, UserFrame},
     kprintln,
@@ -77,19 +77,11 @@ fn filter(flags: u64, argument: u64) -> Result {
 /// with more privileges than its caller, so the caller must have given
 /// those up or hold `CAP_SYS_ADMIN`.
 fn read_program(address: u64) -> Result<Program> {
-    let [len, instructions]: [u64; 2] = uaccess::read(address)?;
-    let len = usize::from(len as u16);
-    if len == 0 || len > MAX_INSTRUCTIONS {
-        return Err(Errno::EINVAL);
-    }
+    let listing = Listing::read(address)?;
     if !current().thread().no_new_privs() && !process::capable(Capability::SysAdmin) {
         return Err(Errno::EACCES);
     }
-    let bytes = uaccess::read_vec(instructions, len * Instruction::SIZE)?;
-    let (chunks, _) = bytes.as_chunks();
-    let instructions: alloc::vec::Vec<Instruction> =
-        chunks.iter().copied().map(Instruction::decode).collect();
-    Program::for_seccomp(&instructions).map_err(|_| Errno::EINVAL)
+    Program::for_seccomp(&listing.instructions()?).map_err(|_| Errno::EINVAL)
 }
 
 /// Whether the call in `frame` may run. When not, `frame` is ready to go

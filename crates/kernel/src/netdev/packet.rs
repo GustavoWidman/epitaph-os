@@ -1,0 +1,795 @@
+//! Packet sockets, `AF_PACKET`: whole Ethernet frames or the packets in
+//! them, as an interface receives and sends them.
+//!
+//! Every open socket has a [`Hook`] in a snapshot each CPU holds a copy of:
+//! the protocol, interface and filter it is bound with. A frame passes
+//! [`tap`], which with no socket bound is one load of a counter that only
+//! binding writes; with some, it reads its CPU's copy and takes the lock of
+//! a socket only to queue a frame that socket's filter kept.
+//!
+//! A queued frame is a copy of the bytes the filter kept, so it holds no
+//! receive buffer of the card, and is charged to `SO_RCVBUF` with what it
+//! costs besides: a flood fills the queue and then counts as dropped.
+//!
+//! Lock order: the configuration's writer, the hooks' writer, a socket.
+
+use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use abi::{
+    socket::{AF_PACKET, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC, SOCK_DGRAM, SOCK_RAW},
+    Errno, Ioctl,
+};
+use cred::Capability;
+use net::{
+    wire::ethernet::{self, ethertype, Header, Mac},
+    Bytes, Packet, View,
+};
+use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
+
+use super::{
+    config::{self, Change, Config, Link, Membership},
+    ethernet as link_layer, ioctl,
+    socket::{self, Control, LinkSocket, Received, Settings, OVERHEAD, READABLE, WRITABLE},
+    Direction, Interface, Kind,
+};
+use crate::{
+    inet::{
+        filter::{Filter, Seen},
+        next_inode, socket_inode,
+    },
+    poll::Head,
+    process::require,
+    sync::{IrqSpinLock, Mutex, Published},
+    uaccess,
+};
+
+/// `ETH_P_ALL`: frames of every protocol, sent ones too.
+const EVERY_PROTOCOL: u16 = 0x0003;
+/// `ETH_P_802_3` and `ETH_P_802_2`, the protocols of frames that carry a
+/// length in place of an ethertype: Novell's raw ones and the others.
+const RAW_802_3: u16 = 0x0001;
+const LLC: u16 = 0x0004;
+
+/// `sizeof(struct sockaddr_ll)`, and the offset of its address.
+const SOCKADDR_LL: usize = 20;
+const ADDRESS_AT: usize = 12;
+/// The length of a MAC address, which `lo` has too.
+const MAC_LEN: usize = 6;
+/// What a VLAN tag adds to the longest frame.
+const VLAN_TAG: usize = 4;
+
+const SOL_PACKET: u32 = 263;
+const PACKET_ADD_MEMBERSHIP: u32 = 1;
+const PACKET_DROP_MEMBERSHIP: u32 = 2;
+const PACKET_STATISTICS: u32 = 6;
+const PACKET_AUXDATA: u32 = 8;
+const PACKET_IGNORE_OUTGOING: u32 = 23;
+
+const PACKET_MR_MULTICAST: u16 = 0;
+const PACKET_MR_PROMISC: u16 = 1;
+const PACKET_MR_ALLMULTI: u16 = 2;
+const PACKET_MR_UNICAST: u16 = 3;
+/// `sizeof(struct packet_mreq)`, and of the `packet_mreq_max` of kernels
+/// with longer addresses.
+const MREQ: usize = 16;
+const MREQ_MAX: usize = 40;
+
+/// `TP_STATUS_*` of `struct tpacket_auxdata`.
+const STATUS_USER: u32 = 1 << 0;
+const STATUS_CSUM_NOT_READY: u32 = 1 << 3;
+const STATUS_CSUM_VALID: u32 = 1 << 7;
+
+/// Where a socket is bound and what it takes there.
+#[derive(Clone)]
+struct Hook {
+    socket: Arc<PacketSocket>,
+    /// The protocol in host order; zero takes nothing.
+    protocol: u16,
+    /// The interface, or zero for all.
+    ifindex: u32,
+    /// Cleared while the interface is down.
+    running: bool,
+    /// `PACKET_IGNORE_OUTGOING`.
+    ignore_outgoing: bool,
+    filter: Filter,
+}
+
+impl Hook {
+    fn active(&self) -> bool {
+        self.running && self.protocol != 0
+    }
+
+    /// Whether the socket takes frames of `protocol` that go in `direction`
+    /// on interface `index`.
+    fn takes(&self, index: u32, protocol: u16, direction: Direction) -> bool {
+        if !self.active() || (self.ifindex != 0 && self.ifindex != index) {
+            return false;
+        }
+        match direction {
+            Direction::Outgoing => self.protocol == EVERY_PROTOCOL && !self.ignore_outgoing,
+            _ => self.protocol == EVERY_PROTOCOL || self.protocol == protocol,
+        }
+    }
+}
+
+/// The hook of every open socket.
+static HOOKS: Published<Vec<Hook>> = Published::new();
+/// How many of them are active.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn change_hooks<T>(change: impl FnOnce(&mut Vec<Hook>) -> T) -> T {
+    let mut published = HOOKS.lock();
+    let mut hooks = published
+        .current()
+        .map(|hooks| Vec::clone(hooks))
+        .unwrap_or_default();
+    let result = change(&mut hooks);
+    let active = hooks.iter().filter(|hook| hook.active()).count();
+    published.publish(hooks);
+    ACTIVE.store(active, Ordering::Relaxed);
+    result
+}
+
+/// Whether a socket is bound that may take a frame.
+#[inline]
+pub fn watched() -> bool {
+    ACTIVE.load(Ordering::Relaxed) != 0
+}
+
+/// Every frame an interface receives or sends passes here, with its
+/// Ethernet header and its packet, for packet sockets to see. It runs on
+/// the packet path, in interrupt context, so it does not block.
+#[inline]
+pub fn tap(interface: &Interface, header: &Header, packet: &Packet, direction: Direction) {
+    if watched() {
+        deliver(interface, header, packet, direction, None);
+    }
+}
+
+/// `tap` for a frame `sender` sends, which does not see it itself.
+pub fn tap_from(
+    sender: &PacketSocket,
+    interface: &Interface,
+    header: &Header,
+    packet: &Packet,
+    direction: Direction,
+) {
+    deliver(interface, header, packet, direction, Some(sender));
+}
+
+#[cold]
+fn deliver(
+    interface: &Interface,
+    header: &Header,
+    packet: &Packet,
+    direction: Direction,
+    sender: Option<&PacketSocket>,
+) {
+    let Some(hooks) = HOOKS.get() else {
+        return;
+    };
+    let protocol = protocol_of(header, packet);
+    let mut link_header = [0u8; ethernet::HEADER];
+    header.emit(&mut link_header);
+    for hook in hooks.iter() {
+        let socket = &hook.socket;
+        if !hook.takes(interface.index, protocol, direction)
+            || sender.is_some_and(|sender| core::ptr::eq(sender, &**socket))
+        {
+            continue;
+        }
+        let offset = if socket.raw { ethernet::HEADER } else { 0 };
+        let seen = Seen {
+            view: View::new(&link_header[..offset], packet),
+            protocol,
+            kind: direction as u8,
+            ifindex: interface.index,
+        };
+        let keep = hook.filter.keep(&seen);
+        if keep == 0 {
+            continue;
+        }
+        socket.queue(|| Frame {
+            data: seen.view.copy(keep),
+            length: seen.view.len(),
+            from: address(protocol, Some(interface), direction as u8, header.src),
+            checksum: checksum_status(interface, packet, direction),
+            network_offset: offset as u16,
+        });
+    }
+}
+
+/// The protocol of a frame, as Linux's `eth_type_trans` tells it.
+fn protocol_of(header: &Header, packet: &Packet) -> u16 {
+    if header.ethertype >= ethertype::MIN {
+        return header.ethertype;
+    }
+    match packet.front() {
+        [0xff, 0xff, ..] => RAW_802_3,
+        _ => LLC,
+    }
+}
+
+/// What `tp_status` says of a packet's checksums: one for this machine is
+/// never summed, and the output path or the card sums a super-segment's.
+fn checksum_status(interface: &Interface, packet: &Packet, direction: Direction) -> u32 {
+    let received = direction != Direction::Outgoing && interface.kind == Kind::Ethernet;
+    match packet.trusted {
+        true if received => STATUS_CSUM_VALID,
+        true => STATUS_CSUM_NOT_READY,
+        false if packet.gso.is_some() => STATUS_CSUM_NOT_READY,
+        false => 0,
+    }
+}
+
+/// A `struct sockaddr_ll`: the MAC is `mac`, unless there is no interface
+/// to have one.
+fn address(protocol: u16, interface: Option<&Interface>, kind: u8, mac: Mac) -> [u8; SOCKADDR_LL] {
+    let mut out = [0u8; SOCKADDR_LL];
+    out[..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
+    out[2..4].copy_from_slice(&protocol.to_be_bytes());
+    if let Some(interface) = interface {
+        out[4..8].copy_from_slice(&(interface.index as i32).to_ne_bytes());
+        out[8..10].copy_from_slice(&interface.kind.hardware_type().to_ne_bytes());
+        out[11] = MAC_LEN as u8;
+        out[ADDRESS_AT..ADDRESS_AT + MAC_LEN].copy_from_slice(&mac.0);
+    }
+    out[10] = kind;
+    out
+}
+
+/// A frame waiting to be read.
+struct Frame {
+    data: Vec<u8>,
+    /// The frame's length before the filter cut it.
+    length: usize,
+    from: [u8; SOCKADDR_LL],
+    checksum: u32,
+    /// Where the packet starts in `data`.
+    network_offset: u16,
+}
+
+impl Frame {
+    fn cost(&self) -> usize {
+        self.data.len() + OVERHEAD
+    }
+
+    /// The frame's `struct tpacket_auxdata`.
+    fn auxdata(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20);
+        out.extend((STATUS_USER | self.checksum).to_ne_bytes());
+        out.extend((self.length as u32).to_ne_bytes());
+        out.extend((self.data.len() as u32).to_ne_bytes());
+        out.extend(0u16.to_ne_bytes());
+        out.extend(self.network_offset.to_ne_bytes());
+        // No VLAN tag.
+        out.extend([0; 4]);
+        out
+    }
+}
+
+/// One `PACKET_ADD_MEMBERSHIP`, and how often it was asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Member {
+    ifindex: u32,
+    kind: u16,
+    /// The address and its length, which `PACKET_MR_PROMISC` and
+    /// `PACKET_MR_ALLMULTI` only compare.
+    len: u16,
+    mac: Mac,
+}
+
+impl Member {
+    /// What the link is asked for. A card here receives every multicast
+    /// frame, so a group asks for nothing.
+    fn membership(&self) -> Option<Membership> {
+        match self.kind {
+            PACKET_MR_PROMISC => Some(Membership::Promiscuous),
+            PACKET_MR_ALLMULTI => Some(Membership::AllMulticast),
+            PACKET_MR_UNICAST => Some(Membership::Unicast),
+            _ => None,
+        }
+    }
+
+    fn ask(&self, more: bool) -> Result<(), Errno> {
+        match self.membership() {
+            Some(membership) => config::change(|draft| draft.ask(self.ifindex, membership, more)),
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    frames: VecDeque<Arc<Frame>>,
+    bytes: usize,
+    /// `PACKET_STATISTICS`: the frames queued and dropped since last read.
+    queued: u32,
+    dropped: u32,
+    auxdata: bool,
+    settings: Settings,
+    error: Option<Errno>,
+}
+
+pub struct PacketSocket {
+    /// `SOCK_RAW`: frames come and go with their link header.
+    raw: bool,
+    state: IrqSpinLock<State>,
+    /// What the socket asked its links to receive, until it closes.
+    members: Mutex<Vec<(Member, u32)>>,
+    head: Arc<Head>,
+    ino: u64,
+}
+
+impl PacketSocket {
+    /// A socket of `kind` for `protocol`, in host order, on every
+    /// interface.
+    pub fn new(kind: u32, protocol: u16) -> Result<Arc<PacketSocket>, Errno> {
+        require(Capability::NetRaw)?;
+        let raw = match kind {
+            SOCK_RAW => true,
+            SOCK_DGRAM => false,
+            _ => return Err(Errno::ESOCKTNOSUPPORT),
+        };
+        let socket = Arc::new(PacketSocket {
+            raw,
+            state: IrqSpinLock::new(State::default()),
+            members: Mutex::new(Vec::new()),
+            head: Arc::new(Head::new()),
+            ino: next_inode(),
+        });
+        let hook = Hook {
+            socket: socket.clone(),
+            protocol,
+            ifindex: 0,
+            running: true,
+            ignore_outgoing: false,
+            filter: Filter::default(),
+        };
+        change_hooks(|hooks| hooks.push(hook));
+        Ok(socket)
+    }
+
+    fn is(&self, hook: &Hook) -> bool {
+        core::ptr::eq(&*hook.socket, self)
+    }
+
+    /// The socket's hook; `None` once it is closed.
+    fn hook(&self) -> Option<Hook> {
+        HOOKS.get()?.iter().find(|hook| self.is(hook)).cloned()
+    }
+
+    fn change_hook<T>(
+        &self,
+        change: impl FnOnce(&mut Hook) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        change_hooks(|hooks| {
+            let hook = hooks.iter_mut().find(|hook| self.is(hook));
+            change(hook.ok_or(Errno::EBADF)?)
+        })
+    }
+
+    /// Takes the socket off every interface and gives back what it asked
+    /// them for.
+    pub fn close(&self) {
+        change_hooks(|hooks| hooks.retain(|hook| !self.is(hook)));
+        for (member, _) in core::mem::take(&mut *self.members.lock()) {
+            let _ = member.ask(false);
+        }
+    }
+
+    fn queue(&self, frame: impl FnOnce() -> Frame) {
+        {
+            let mut state = self.state.lock();
+            if state.bytes >= state.settings.receive_buffer {
+                state.dropped = state.dropped.saturating_add(1);
+                return;
+            }
+        }
+        // Copied outside the lock; CPUs that pass the check at once may
+        // each queue a frame past the limit.
+        let frame = Arc::new(frame());
+        {
+            let mut state = self.state.lock();
+            state.queued = state.queued.saturating_add(1);
+            state.bytes += frame.cost();
+            state.frames.push_back(frame);
+        }
+        self.head.notify(READABLE);
+    }
+
+    fn fail(&self, error: Errno) {
+        self.state.lock().error = Some(error);
+        self.head.notify(PollEvents::ERR);
+    }
+
+    fn take(&self, peek: bool) -> Option<Result<Arc<Frame>, Errno>> {
+        let mut state = self.state.lock();
+        if let Some(error) = state.error.take() {
+            return Some(Err(error));
+        }
+        if peek {
+            return state.frames.front().cloned().map(Ok);
+        }
+        let frame = state.frames.pop_front()?;
+        state.bytes -= frame.cost();
+        Some(Ok(frame))
+    }
+
+    fn membership(&self, value: &[u8], add: bool) -> Result<(), Errno> {
+        if value.len() < MREQ {
+            return Err(Errno::EINVAL);
+        }
+        let value = &value[..value.len().min(MREQ_MAX)];
+        let half = |at: usize| u16::from_ne_bytes([value[at], value[at + 1]]);
+        let (kind, len) = (half(4), half(6));
+        if value.len() < usize::from(len) + 8 {
+            return Err(Errno::EINVAL);
+        }
+        let mut mac = [0u8; MAC_LEN];
+        let used = usize::from(len).min(MAC_LEN);
+        mac[..used].copy_from_slice(&value[8..8 + used]);
+        let member = Member {
+            ifindex: u32::from_ne_bytes(value[..4].try_into().expect("4 bytes")),
+            kind,
+            len,
+            mac: Mac(mac),
+        };
+        let mut members = self.members.lock();
+        let held = members.iter().position(|(held, _)| *held == member);
+        match (add, held) {
+            (true, Some(at)) => {
+                members[at].1 = members[at].1.checked_add(1).ok_or(Errno::EOVERFLOW)?;
+            }
+            (true, None) => {
+                let config = config::config();
+                config.link(member.ifindex).ok_or(Errno::ENODEV)?;
+                let len = usize::from(len);
+                let addressed = matches!(kind, PACKET_MR_MULTICAST | PACKET_MR_UNICAST);
+                if len > MAC_LEN || (addressed && len != MAC_LEN) {
+                    return Err(Errno::EINVAL);
+                }
+                member.ask(true)?;
+                members.push((member, 1));
+            }
+            (false, Some(at)) if members[at].1 > 1 => members[at].1 -= 1,
+            (false, Some(at)) => {
+                members.remove(at);
+                member.ask(false)?;
+            }
+            // Linux does not say that there was nothing to drop.
+            (false, None) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Takes sockets off a link that went down, which tells them, and puts them
+/// back on one that came up. It runs under the configuration's writer lock.
+pub(super) fn links_changed(config: &Config, changes: &[Change]) {
+    let changed = |hook: &Hook| {
+        if !changes.contains(&Change::Link(hook.ifindex)) {
+            return false;
+        }
+        match config.link(hook.ifindex).is_some_and(Link::is_up) {
+            true => !hook.running && hook.protocol != 0,
+            false => hook.active(),
+        }
+    };
+    if !HOOKS.get().is_some_and(|hooks| hooks.iter().any(changed)) {
+        return;
+    }
+    let down = change_hooks(|hooks| {
+        let mut down = Vec::new();
+        for hook in hooks.iter_mut().filter(|hook| changed(hook)) {
+            hook.running = !hook.running;
+            if !hook.running {
+                down.push(hook.socket.clone());
+            }
+        }
+        down
+    });
+    for socket in down {
+        socket.fail(Errno::ENETDOWN);
+    }
+}
+
+impl LinkSocket for PacketSocket {
+    fn domain(&self) -> u32 {
+        AF_PACKET
+    }
+
+    fn kind(&self) -> u32 {
+        if self.raw {
+            SOCK_RAW
+        } else {
+            SOCK_DGRAM
+        }
+    }
+
+    fn protocol(&self) -> u32 {
+        0
+    }
+
+    fn settings(&self) -> Settings {
+        self.state.lock().settings
+    }
+
+    fn set_settings(&self, change: &mut dyn FnMut(&mut Settings)) {
+        change(&mut self.state.lock().settings);
+    }
+
+    fn take_error(&self) -> Option<Errno> {
+        self.state.lock().error.take()
+    }
+
+    fn filter(&self) -> Filter {
+        self.hook().map_or_else(Filter::default, |hook| hook.filter)
+    }
+
+    fn change_filter(
+        &self,
+        change: &mut dyn FnMut(&mut Filter) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        self.change_hook(|hook| change(&mut hook.filter))
+    }
+
+    fn bind(&self, address: &[u8]) -> Result<(), Errno> {
+        let half = |at: usize| [address[at], address[at + 1]];
+        if address.len() < SOCKADDR_LL || u32::from(u16::from_ne_bytes(half(0))) != AF_PACKET {
+            return Err(Errno::EINVAL);
+        }
+        let protocol = u16::from_be_bytes(half(2));
+        let ifindex = u32::from_ne_bytes(address[4..8].try_into().expect("4 bytes"));
+        let down = self.change_hook(|hook| {
+            // Read under the hooks' lock: a link going down takes it after
+            // it shows in the configuration, and finds this hook.
+            let config = config::config();
+            let up = match ifindex {
+                0 => true,
+                index => config.link(index).ok_or(Errno::ENODEV)?.is_up(),
+            };
+            let protocol = if protocol == 0 {
+                hook.protocol
+            } else {
+                protocol
+            };
+            if (protocol, ifindex) == (hook.protocol, hook.ifindex) {
+                return Ok(false);
+            }
+            hook.protocol = protocol;
+            hook.ifindex = ifindex;
+            hook.running = up;
+            Ok(!up && protocol != 0)
+        })?;
+        if down {
+            self.fail(Errno::ENETDOWN);
+        }
+        Ok(())
+    }
+
+    fn connect(&self, _address: &[u8]) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn local_address(&self) -> Vec<u8> {
+        let (protocol, ifindex) = self
+            .hook()
+            .map_or((0, 0), |hook| (hook.protocol, hook.ifindex));
+        let config = config::config();
+        let Some(link) = config.link(ifindex) else {
+            return address(protocol, None, 0, Mac::ZERO)[..ADDRESS_AT].to_vec();
+        };
+        let interface = &link.interface;
+        address(protocol, Some(interface), 0, interface.mac)[..ADDRESS_AT + MAC_LEN].to_vec()
+    }
+
+    fn peer_address(&self) -> Result<Vec<u8>, Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn send(
+        &self,
+        length: usize,
+        read: &mut dyn FnMut() -> Result<Vec<u8>, Errno>,
+        to: Option<&[u8]>,
+        _flags: u32,
+    ) -> Result<(), Errno> {
+        let (protocol, ifindex, dst) = match to {
+            None => {
+                let hook = self.hook().ok_or(Errno::EBADF)?;
+                (hook.protocol, hook.ifindex, None)
+            }
+            Some(to) => {
+                if to.len() < SOCKADDR_LL || to.len() < ADDRESS_AT + usize::from(to[11]) {
+                    return Err(Errno::EINVAL);
+                }
+                (
+                    u16::from_be_bytes([to[2], to[3]]),
+                    u32::from_ne_bytes(to[4..8].try_into().expect("4 bytes")),
+                    Some(Mac::from_slice(&to[ADDRESS_AT..])),
+                )
+            }
+        };
+        let config = config::config();
+        let link = config.link(ifindex).ok_or(Errno::ENXIO)?;
+        if !link.is_up() {
+            return Err(Errno::ENETDOWN);
+        }
+        let ethernet = link.interface.kind == Kind::Ethernet;
+        let header_len = if self.raw { ethernet::HEADER } else { 0 };
+        // Of a whole header at least, or of something to put one before.
+        let shortest = header_len.max(1);
+        let longest = link.mtu + header_len;
+        if length > longest + VLAN_TAG {
+            return Err(Errno::EMSGSIZE);
+        }
+        if let Some(error) = self.take_error() {
+            return Err(error);
+        }
+        if !self.raw && dst.is_none() && ethernet {
+            return Err(Errno::EINVAL);
+        }
+        let data = read()?;
+        if data.len() < shortest {
+            return Err(Errno::EINVAL);
+        }
+        let header = if self.raw {
+            Header::parse(&data).map_err(|_| Errno::EINVAL)?
+        } else {
+            Header {
+                dst: dst.unwrap_or(Mac::ZERO),
+                src: link.interface.mac,
+                ethertype: protocol,
+            }
+        };
+        let tagged = ethernet && header.ethertype == ethertype::VLAN;
+        if data.len() > longest && !tagged {
+            return Err(Errno::EMSGSIZE);
+        }
+        let data = Bytes::from_vec(data);
+        let packet = Packet::from_wire(data.slice(header_len..data.len()));
+        link_layer::send_frame(&config, link, header, packet, self);
+        Ok(())
+    }
+
+    fn recv(
+        &self,
+        max: usize,
+        flags: u32,
+        nonblocking: bool,
+        sink: socket::Sink,
+    ) -> Result<Received, Errno> {
+        if flags & !(MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC | MSG_ERRQUEUE) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if flags & MSG_ERRQUEUE != 0 {
+            return Err(Errno::EAGAIN);
+        }
+        let nonblocking = nonblocking || flags & MSG_DONTWAIT != 0;
+        let timeout = self.settings().receive_timeout;
+        let frame = socket::wait(&self.head, timeout, nonblocking, || {
+            self.take(flags & MSG_PEEK != 0)
+        })?;
+        let copied = sink(&frame.data[..frame.data.len().min(max)])?;
+        let auxdata = self.state.lock().auxdata.then(|| Control {
+            level: SOL_PACKET,
+            kind: PACKET_AUXDATA,
+            data: frame.auxdata(),
+        });
+        Ok(Received {
+            from: frame.from.to_vec(),
+            copied,
+            length: frame.data.len(),
+            control: auxdata.into_iter().collect(),
+        })
+    }
+
+    fn option(&self, level: u32, name: u32, room: usize) -> Result<(Vec<u8>, usize), Errno> {
+        if level != SOL_PACKET {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        let value = match name {
+            PACKET_STATISTICS => {
+                let mut state = self.state.lock();
+                let dropped = core::mem::take(&mut state.dropped);
+                let seen = core::mem::take(&mut state.queued).saturating_add(dropped);
+                [seen.to_ne_bytes(), dropped.to_ne_bytes()].concat()
+            }
+            PACKET_AUXDATA => i32::from(self.state.lock().auxdata).to_ne_bytes().to_vec(),
+            PACKET_IGNORE_OUTGOING => {
+                let ignore = self.hook().is_some_and(|hook| hook.ignore_outgoing);
+                i32::from(ignore).to_ne_bytes().to_vec()
+            }
+            _ => return Err(Errno::ENOPROTOOPT),
+        };
+        let length = value.len().min(room);
+        Ok((value, length))
+    }
+
+    fn set_option(&self, level: u32, name: u32, value: &[u8]) -> Result<(), Errno> {
+        if level != SOL_PACKET {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        match name {
+            PACKET_ADD_MEMBERSHIP => self.membership(value, true),
+            PACKET_DROP_MEMBERSHIP => self.membership(value, false),
+            PACKET_AUXDATA => {
+                let on = socket::read_int(value)? != 0;
+                self.state.lock().auxdata = on;
+                Ok(())
+            }
+            PACKET_IGNORE_OUTGOING => {
+                let ignore = match (value.len(), socket::read_int(value)?) {
+                    (4, 0) => false,
+                    (4, 1) => true,
+                    _ => return Err(Errno::EINVAL),
+                };
+                self.change_hook(|hook| {
+                    hook.ignore_outgoing = ignore;
+                    Ok(())
+                })
+            }
+            _ => Err(Errno::ENOPROTOOPT),
+        }
+    }
+}
+
+impl FileOps for PacketSocket {
+    fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        let room = buf.len();
+        let received = self.recv(room, 0, file.nonblocking(), &mut |bytes| {
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        })?;
+        Ok(received.copied)
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        self.send(buf.len(), &mut || Ok(buf.to_vec()), None, 0)?;
+        Ok(buf.len())
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        let state = self.state.lock();
+        let mut ready = WRITABLE;
+        if !state.frames.is_empty() {
+            ready = ready | READABLE;
+        }
+        if state.error.is_some() {
+            ready = ready | PollEvents::ERR;
+        }
+        ready
+    }
+
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        let value = match Ioctl(cmd) {
+            Ioctl::FIONREAD => {
+                let state = self.state.lock();
+                state.frames.front().map_or(0, |frame| frame.data.len())
+            }
+            // `SIOCOUTQ`: a frame sent is gone at once.
+            Ioctl::TIOCOUTQ => 0,
+            _ => return ioctl::ioctl(cmd, arg, ioctl::Scope::Inet),
+        };
+        uaccess::write(arg, &(value as i32))?;
+        Ok(0)
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.head.clone())
+    }
+
+    fn release(&self, _file: &OpenFile) {
+        self.close();
+    }
+
+    fn name(&self) -> Vec<u8> {
+        format!("socket:[{}]", self.ino).into_bytes()
+    }
+
+    fn inode(&self) -> AnonymousInode {
+        socket_inode(self.ino)
+    }
+}

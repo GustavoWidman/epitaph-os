@@ -34,7 +34,9 @@ use net::{
 
 use super::{
     config::{self, scope_of, Link},
-    neighbor, tap, Count, Direction, Frame, Interface, Kind,
+    neighbor,
+    packet::{self, PacketSocket},
+    Count, Direction, Frame, Interface, Kind,
 };
 use crate::{
     inet,
@@ -55,6 +57,18 @@ pub fn receive(interface: &Arc<Interface>, frame: Bytes, checksum_valid: bool) {
         return;
     };
     interface.count(Count::Received(length));
+    let mut packet = Packet::from_wire(frame.slice(ethernet::HEADER..length));
+    packet.trusted = checksum_valid;
+    input(&config::config(), interface, &header, packet);
+}
+
+/// A frame arriving on `interface`: packet sockets see it, then the
+/// protocol it is for.
+fn input(config: &config::Config, interface: &Interface, header: &Header, packet: Packet) {
+    if !config.link(interface.index).is_some_and(Link::is_up) {
+        interface.count(Count::ReceiveDropped);
+        return;
+    }
     let direction = if header.dst == interface.mac {
         Direction::Host
     } else if header.dst.is_broadcast() {
@@ -65,23 +79,38 @@ pub fn receive(interface: &Arc<Interface>, frame: Bytes, checksum_valid: bool) {
     } else {
         Direction::OtherHost
     };
-    let mut packet = Packet::from_wire(frame.slice(ethernet::HEADER..length));
-    tap(interface, &header, &packet, direction);
+    packet::tap(interface, header, &packet, direction);
     if direction == Direction::OtherHost {
         return;
     }
-    let config = config::config();
-    if !config.link(interface.index).is_some_and(Link::is_up) {
-        interface.count(Count::ReceiveDropped);
-        return;
-    }
     match header.ethertype {
-        ethertype::IPV4 | ethertype::IPV6 => {
-            packet.trusted = checksum_valid;
-            inet::receive(&config, packet, interface.index);
+        ethertype::IPV4 | ethertype::IPV6 => inet::receive(config, packet, interface.index),
+        ethertype::ARP if interface.kind == Kind::Ethernet => {
+            arp_input(interface, config, packet.front());
         }
-        ethertype::ARP => arp_input(interface, &config, packet.front()),
         _ => {}
+    }
+}
+
+/// Sends a frame `sender` made, as it is, over `link`: on `lo`, straight
+/// back in.
+pub fn send_frame(
+    config: &config::Config,
+    link: &Link,
+    header: Header,
+    packet: Packet,
+    sender: &PacketSocket,
+) {
+    let interface = &link.interface;
+    let direction = Direction::Outgoing;
+    packet::tap_from(sender, interface, &header, &packet, direction);
+    match interface.kind {
+        Kind::Ethernet => transmit(interface, Frame { header, packet }),
+        Kind::Loopback => {
+            interface.count(Count::Sent(packet.len()));
+            interface.count(Count::Received(packet.len()));
+            input(config, interface, &header, packet);
+        }
     }
 }
 
@@ -107,7 +136,8 @@ pub fn output(link: &Link, route: &Route, dst: IpAddr, packet: Packet) {
     send(interface, mac, packet);
 }
 
-fn ethertype_of(packet: &Packet) -> u16 {
+/// The ethertype of an IP packet.
+pub fn ethertype_of(packet: &Packet) -> u16 {
     match packet.front().first().map(|byte| byte >> 4) {
         Some(6) => ethertype::IPV6,
         _ => ethertype::IPV4,
@@ -136,7 +166,7 @@ pub fn send(interface: &Interface, dst: Mac, packet: Packet) {
             match gso::segment(&packet, usize::from(mss), checksum) {
                 Ok(segments) => {
                     for segment in segments {
-                        transmit(interface, dst, ethertype, segment);
+                        output_frame(interface, dst, ethertype, segment);
                     }
                 }
                 Err(_) => interface.count(Count::SendError),
@@ -144,31 +174,32 @@ pub fn send(interface: &Interface, dst: Mac, packet: Packet) {
             return;
         }
     }
-    transmit(interface, dst, ethertype, packet);
+    output_frame(interface, dst, ethertype, packet);
 }
 
-fn transmit(interface: &Interface, dst: Mac, ethertype: u16, packet: Packet) {
-    let Some(device) = interface.device() else {
-        return;
+/// Frames a packet the stack sends.
+fn output_frame(interface: &Interface, dst: Mac, ethertype: u16, packet: Packet) {
+    let header = Header {
+        dst,
+        src: interface.mac,
+        ethertype,
     };
-    let frame = Frame {
-        header: Header {
-            dst,
-            src: interface.mac,
-            ethertype,
-        },
-        packet,
-    };
-    tap(interface, &frame.header, &frame.packet, Direction::Outgoing);
-    interface.count(Count::Sent(frame.len()));
-    device.transmit(frame);
+    packet::tap(interface, &header, &packet, Direction::Outgoing);
+    transmit(interface, Frame { header, packet });
+}
+
+fn transmit(interface: &Interface, frame: Frame) {
+    if let Some(device) = interface.device() {
+        interface.count(Count::Sent(frame.len()));
+        device.transmit(frame);
+    }
 }
 
 fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) {
     let mut body = [0u8; arp::LEN];
     message.emit(&mut body);
     let packet = Packet::new(&body, Payload::new(), false);
-    transmit(interface, dst, ethertype::ARP, packet);
+    output_frame(interface, dst, ethertype::ARP, packet);
 }
 
 fn arp_input(interface: &Interface, config: &config::Config, body: &[u8]) {

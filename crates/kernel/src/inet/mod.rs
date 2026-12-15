@@ -16,6 +16,7 @@
 //! lock shared by every packet. Timers deliver the same way from the timer
 //! interrupt, and a card's receive path from its interrupt.
 
+pub mod filter;
 pub mod icmp;
 pub mod ports;
 pub mod proc;
@@ -34,14 +35,17 @@ use net::{
     frag::Reassembler,
     ip::{self, Datagram, Parsed},
     route::Kind as RouteKind,
-    wire::{ipv4, ipv6},
+    wire::{
+        ethernet::{Header, Mac},
+        ipv4, ipv6,
+    },
     Packet,
 };
 use spin::Once;
 use vfs::{AnonymousInode, Dev, OpenFile};
 
 use crate::{
-    netdev::{self, Config, Count, Kind, LOOPBACK},
+    netdev::{self, Config, Count, Direction, Kind, LOOPBACK},
     percpu::{self, MAX_CPUS},
     random,
     sync::IrqSpinLock,
@@ -389,6 +393,16 @@ fn loopback(config: &Config, packet: Packet, out: &mut Queue) {
     let length = packet.len();
     lo.interface.count(Count::Sent(length));
     lo.interface.count(Count::Received(length));
+    if netdev::packet::watched() {
+        let header = Header {
+            dst: Mac::ZERO,
+            src: Mac::ZERO,
+            ethertype: netdev::ethernet::ethertype_of(&packet),
+        };
+        for direction in [Direction::Outgoing, Direction::Host] {
+            netdev::packet::tap(&lo.interface, &header, &packet, direction);
+        }
+    }
     input(config, packet, LOOPBACK, out);
 }
 
