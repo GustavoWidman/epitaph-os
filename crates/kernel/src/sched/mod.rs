@@ -623,7 +623,7 @@ fn schedule() {
         sched.leave(&prev, now);
         prev.busy.store(false, Ordering::Relaxed);
     }
-    let next = match sched.queue.pop() {
+    let next = match sched.queue.pop(now.as_nanos()) {
         Some(next) => next,
         None => sched.idle.clone().expect("scheduler not initialized"),
     };
