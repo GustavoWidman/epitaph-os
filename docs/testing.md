@@ -25,6 +25,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--arch` | `all` | `x86_64`, `aarch64` or `all` |
 | `--kernel` | `both` | `epitaph`, `linux` or `both` |
 | `--cpus N` | all | Run only the boots whose machine has N CPUs |
+| `--root` | both | `initramfs` or `disk`: run only the boots whose root filesystem is one. Every boot is in one half of the suite |
 | `--jobs N` | CPU count | QEMU instances at once |
 | `--accel` | `auto` | Which machines run on the host's own CPUs: `auto` takes those the host can run, `native` fails where it cannot, `emulated` takes none |
 | `--disk DEVICE` | none | Run only the boots with a data disk on virtio-blk, with the disk attached as `virtio-blk`, `virtio-scsi`, `nvme` or `nvme-4k` instead |

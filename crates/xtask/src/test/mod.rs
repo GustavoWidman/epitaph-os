@@ -48,6 +48,10 @@ pub(crate) struct Options {
     /// Run only the boots whose machine has this many CPUs.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     cpus: Option<u32>,
+    /// Run only the boots whose root filesystem is one of these. Each boot is
+    /// in one half of the suite, which two machines can split that way.
+    #[arg(long, value_enum)]
+    root: Option<Root>,
     /// Run only the boots with a data disk, attached as this device, with
     /// the tests and crash points they have on virtio-blk.
     #[arg(long, value_enum)]
@@ -68,6 +72,21 @@ enum Arch {
     #[value(name = "aarch64")]
     Aarch64,
     All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Root {
+    Initramfs,
+    Disk,
+}
+
+impl Root {
+    fn of(boot: &Boot) -> Self {
+        match boot.uses_disk() {
+            true => Self::Disk,
+            false => Self::Initramfs,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -98,6 +117,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     let expected_failures = ExpectedFailures::load()?;
     let mut all = catalog::boots(&targets, &kernels, &scripts, &suites);
     all.retain(|boot| options.cpus.is_none_or(|cpus| boot.cpus == cpus));
+    all.retain(|boot| options.root.is_none_or(|root| Root::of(boot) == root));
     if let Some(disk) = options.disk {
         all.retain(|boot| boot.disk == DiskDevice::VirtioBlk && boot.uses_disk());
         all.iter_mut().for_each(|boot| boot.disk = disk);
