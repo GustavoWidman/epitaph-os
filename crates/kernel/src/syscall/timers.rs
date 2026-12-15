@@ -41,13 +41,14 @@ const TIMER_ABSTIME: u32 = 1;
 fn clock(id: i32) -> Result<Clock> {
     match id {
         CLOCK_REALTIME => Ok(Clock::Realtime),
-        CLOCK_MONOTONIC | CLOCK_BOOTTIME => Ok(Clock::Monotonic),
+        CLOCK_MONOTONIC => Ok(Clock::Monotonic),
+        CLOCK_BOOTTIME => Ok(Clock::Boottime),
         CLOCK_TAI => Ok(Clock::Atomic),
         CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => {
             process::require(Capability::WakeAlarm)?;
             Ok(match id {
                 CLOCK_REALTIME_ALARM => Clock::Realtime,
-                _ => Clock::Monotonic,
+                _ => Clock::Boottime,
             })
         }
         CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {

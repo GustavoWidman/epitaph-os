@@ -22,7 +22,7 @@ use crate::{
     pidfd::{self, PidFd},
     sched,
     terminal::job,
-    uaccess,
+    uaccess, vdso,
 };
 
 /// The flags `clone` acts on or accepts without effect.
@@ -45,7 +45,7 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_INTO_CGROUP.0
     | namespace::KINDS;
 /// Namespaces, which the kernel does not have.
-const NAMESPACES: u64 = CloneFlags::CLONE_NEWNET.0 | CloneFlags::CLONE_NEWTIME.0;
+const NAMESPACES: u64 = CloneFlags::CLONE_NEWNET.0;
 
 /// A `clone` or `clone3` request in one form.
 #[derive(Clone, Debug, Default)]
@@ -159,6 +159,14 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let namespaces = thread
         .namespaces()
         .with_new(args.flags, &cred, &fs, parent.pid_ns())?;
+    let namespaces = match namespaces.changes_time() && !args.has(CloneFlags::CLONE_VM) {
+        true => {
+            let clocks_apart = !namespaces.time_for_children.is_initial();
+            mm.with(|space| vdso::change(space, clocks_apart))?;
+            namespaces.with_new_time()
+        }
+        false => namespaces,
+    };
     let pid_ns = &namespaces.pids;
     if sibling && pid_ns != parent.pid_ns() {
         return Err(Errno::EINVAL);

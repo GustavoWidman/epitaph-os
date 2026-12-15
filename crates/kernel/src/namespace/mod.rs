@@ -9,6 +9,7 @@
 mod cgroup;
 mod origin;
 mod pid;
+mod time;
 mod uts;
 
 use alloc::{sync::Arc, vec::Vec};
@@ -22,6 +23,7 @@ pub use self::{
     cgroup::CgroupNs,
     origin::Origin,
     pid::{Identity, PidNs},
+    time::{Clock, TimeNs},
     uts::{Name, UtsNs, NAME_MAX},
 };
 use crate::{ipc, process::Process};
@@ -35,6 +37,9 @@ pub struct Namespaces {
     pub uts: Arc<UtsNs>,
     pub ipc: Arc<ipc::Namespace>,
     pub cgroup: Arc<CgroupNs>,
+    pub time: Arc<TimeNs>,
+    /// The one its children go into, and it with the next program it runs.
+    pub time_for_children: Arc<TimeNs>,
 }
 
 /// One namespace of any kind, as its file in `/proc/<pid>/ns` stands for it.
@@ -46,6 +51,7 @@ pub enum Namespace {
     Uts(Arc<UtsNs>),
     Ipc(Arc<ipc::Namespace>),
     Cgroup(Arc<CgroupNs>),
+    Time(Arc<TimeNs>),
 }
 
 /// The flags that ask `clone` and `unshare` for namespaces this makes.
@@ -54,7 +60,8 @@ pub const KINDS: u64 = CloneFlags::CLONE_NEWNS.0
     | CloneFlags::CLONE_NEWPID.0
     | CloneFlags::CLONE_NEWUTS.0
     | CloneFlags::CLONE_NEWIPC.0
-    | CloneFlags::CLONE_NEWCGROUP.0;
+    | CloneFlags::CLONE_NEWCGROUP.0
+    | CloneFlags::CLONE_NEWTIME.0;
 
 /// The number Linux keeps for the initial one.
 const INITIAL_PID: u32 = 0xeffffffc;
@@ -67,12 +74,14 @@ pub fn next_inode() -> u32 {
 }
 
 /// The links of `/proc/<pid>/ns`, by name.
-pub const LINKS: [&str; 7] = [
+pub const LINKS: [&str; 9] = [
     "cgroup",
     "ipc",
     "mnt",
     "pid",
     "pid_for_children",
+    "time",
+    "time_for_children",
     "user",
     "uts",
 ];
@@ -88,6 +97,8 @@ impl Namespaces {
             "pid" => Namespace::Pid(process.pid_ns().clone()),
             "pid_for_children" if !self.pids.is_started() => return None,
             "pid_for_children" => Namespace::Pid(self.pids.clone()),
+            "time" => Namespace::Time(self.time.clone()),
+            "time_for_children" => Namespace::Time(self.time_for_children.clone()),
             "user" => Namespace::User(cred.user_ns.clone()),
             "uts" => Namespace::Uts(self.uts.clone()),
             _ => unreachable!("every link has a namespace"),
@@ -105,6 +116,7 @@ impl Namespaces {
             Namespace::Uts(self.uts.clone()),
             Namespace::Ipc(self.ipc.clone()),
             Namespace::Cgroup(self.cgroup.clone()),
+            Namespace::Time(self.time.clone()),
         ];
         all.into_iter()
             .filter(|namespace| flags & namespace.flag() != 0)
@@ -113,12 +125,15 @@ impl Namespaces {
 
     /// What the first process sees, with `mounts` for the tree of files.
     pub fn initial(mounts: Arc<MountNs>) -> Arc<Namespaces> {
+        let time = TimeNs::initial();
         Arc::new(Namespaces {
             mounts,
             pids: PidNs::INITIAL,
             uts: UtsNs::initial(),
             ipc: ipc::Namespace::initial(),
             cgroup: CgroupNs::initial(),
+            time_for_children: time.clone(),
+            time,
         })
     }
 
@@ -154,6 +169,9 @@ impl Namespaces {
         if has(CloneFlags::CLONE_NEWCGROUP) {
             new.cgroup = CgroupNs::here(cred)?;
         }
+        if has(CloneFlags::CLONE_NEWTIME) {
+            new.time_for_children = self.time_for_children.copy(cred)?;
+        }
         if has(CloneFlags::CLONE_NEWPID) {
             // Its children go into another one already.
             if self.pids != *pid_ns {
@@ -162,6 +180,25 @@ impl Namespaces {
             new.pids = pid_ns.nest(cred, next_inode())?;
         }
         Ok(Arc::new(new))
+    }
+
+    /// Whether who starts with a memory of its own goes into another time
+    /// namespace.
+    pub fn changes_time(&self) -> bool {
+        !Arc::ptr_eq(&self.time, &self.time_for_children)
+    }
+
+    /// These for who starts with a memory of its own.
+    pub fn with_new_time(&self) -> Arc<Namespaces> {
+        let mut new = self.clone();
+        new.enter_time(self.time_for_children.clone());
+        Arc::new(new)
+    }
+
+    pub fn enter_time(&mut self, time: Arc<TimeNs>) {
+        time.enter();
+        self.time = time.clone();
+        self.time_for_children = time;
     }
 }
 
@@ -185,6 +222,7 @@ impl Namespace {
             Namespace::Uts(_) => CloneFlags::CLONE_NEWUTS.0,
             Namespace::Ipc(_) => CloneFlags::CLONE_NEWIPC.0,
             Namespace::Cgroup(_) => CloneFlags::CLONE_NEWCGROUP.0,
+            Namespace::Time(_) => CloneFlags::CLONE_NEWTIME.0,
         }
     }
 
@@ -197,6 +235,7 @@ impl Namespace {
             Namespace::Uts(_) => "uts",
             Namespace::Ipc(_) => "ipc",
             Namespace::Cgroup(_) => "cgroup",
+            Namespace::Time(_) => "time",
         }
     }
 
@@ -208,6 +247,7 @@ impl Namespace {
             Namespace::Uts(ns) => ns.origin.inode,
             Namespace::Ipc(ns) => ns.origin.inode,
             Namespace::Cgroup(ns) => ns.origin.inode,
+            Namespace::Time(ns) => ns.origin.inode,
         }
     }
 
@@ -221,6 +261,7 @@ impl Namespace {
             Namespace::Uts(ns) => Some(ns.origin.owner.clone()),
             Namespace::Ipc(ns) => Some(ns.origin.owner.clone()),
             Namespace::Cgroup(ns) => Some(ns.origin.owner.clone()),
+            Namespace::Time(ns) => Some(ns.origin.owner.clone()),
         }
     }
 }

@@ -23,7 +23,7 @@ use crate::{
     ipc::proc as ipc,
     locks,
     mm::{self, user::layout},
-    namespace::UtsNs,
+    namespace::{Clock, UtsNs},
     netdev, percpu,
     process::{self, pid::PID_MAX},
     random::{self, NEEDED},
@@ -377,9 +377,9 @@ pub(super) fn now() -> Timespec {
     super::timespec(time::realtime().as_nanos() as u64)
 }
 
-fn uptime_seconds() -> (u64, u64) {
-    let nanos = time::now().as_nanos();
-    (nanos / 1_000_000_000, nanos % 1_000_000_000 / 10_000_000)
+fn uptime_seconds() -> (u64, u32) {
+    let uptime = Clock::Boottime.now();
+    (uptime.as_secs(), uptime.subsec_millis() / 10)
 }
 
 fn meminfo() -> String {
@@ -416,7 +416,7 @@ fn meminfo() -> String {
 
 /// CPU time in the clock ticks of `/proc/stat`, 100 a second.
 fn stat() -> String {
-    let boot = time::realtime().as_secs() - time::now().as_nanos() / 1_000_000_000;
+    let boot = (time::realtime().as_secs()).saturating_sub(Clock::Boottime.now().as_secs());
     let mut processes = 0;
     process::for_each(|_| processes += 1);
     let online = percpu::online();

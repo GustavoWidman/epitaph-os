@@ -63,6 +63,7 @@
 .endm
 
     .balign 16
+    .global vdso_clock_gettime
 vdso_clock_gettime:
     cmp w0, #7
     b.hi 9f

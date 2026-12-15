@@ -11,6 +11,7 @@ use cred::Capability;
 
 use super::Result;
 use crate::{
+    namespace::Clock,
     process::{
         self,
         cputime::CpuClock,
@@ -34,41 +35,16 @@ const CLOCK_BOOTTIME: i32 = 7;
 const CLOCK_TAI: i32 = 11;
 const TIMER_ABSTIME: u32 = 1;
 
-/// The clocks of time that a program can read. Time since boot never pauses,
-/// because nothing suspends.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Clock {
-    Realtime,
-    Monotonic,
-    /// The counter without what steers the others.
-    Raw,
-    Atomic,
-}
-
-impl Clock {
-    fn from_id(id: i32) -> Option<Clock> {
-        match id {
-            CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Some(Clock::Realtime),
-            CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => Some(Clock::Monotonic),
-            CLOCK_MONOTONIC_RAW => Some(Clock::Raw),
-            CLOCK_TAI => Some(Clock::Atomic),
-            _ => None,
-        }
+/// The clock of time `id` names.
+fn clock(id: i32) -> Option<Clock> {
+    match id {
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Some(Clock::Realtime),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => Some(Clock::Monotonic),
+        CLOCK_MONOTONIC_RAW => Some(Clock::Raw),
+        CLOCK_BOOTTIME => Some(Clock::Boottime),
+        CLOCK_TAI => Some(Clock::Atomic),
+        _ => None,
     }
-
-    fn now(self) -> Duration {
-        match self {
-            Clock::Realtime => time::realtime(),
-            Clock::Monotonic => Duration::from_nanos(time::now().as_nanos()),
-            Clock::Raw => time::raw(),
-            Clock::Atomic => wall::atomic_time(),
-        }
-    }
-}
-
-/// When the monotonic clock reads `time`.
-pub(super) fn monotonic(time: Duration) -> Instant {
-    Instant::from_nanos(u64::try_from(time.as_nanos()).unwrap_or(u64::MAX))
 }
 
 pub(super) fn timespec(duration: Duration) -> Timespec {
@@ -92,7 +68,7 @@ pub(super) fn duration(spec: Timespec) -> Result<Duration> {
 }
 
 pub fn clock_gettime(id: i32, buf: u64) -> Result {
-    let now = match Clock::from_id(id) {
+    let now = match clock(id) {
         Some(clock) => clock.now(),
         None => CpuClock::from_id(id)?.now(),
     };
@@ -104,7 +80,7 @@ pub fn clock_gettime(id: i32, buf: u64) -> Result {
 /// ones included, so each resolves to one nanosecond, but for the CPU
 /// clocks that count ticks.
 pub fn clock_getres(id: i32, buf: u64) -> Result {
-    let resolution = match Clock::from_id(id) {
+    let resolution = match clock(id) {
         Some(_) => Duration::from_nanos(1),
         None => CpuClock::from_id(id)?.resolution(),
     };
@@ -214,7 +190,7 @@ pub fn adjtimex(address: u64) -> Result {
 /// `clock_adjtime`: `adjtimex` for the one clock that takes it.
 pub fn clock_adjtime(id: i32, address: u64) -> Result {
     if id != CLOCK_REALTIME {
-        if Clock::from_id(id).is_none() {
+        if clock(id).is_none() {
             CpuClock::from_id(id)?;
         }
         return Err(Errno::EOPNOTSUPP);
@@ -232,19 +208,14 @@ pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Res
         CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {
             return Err(Errno::EOPNOTSUPP)
         }
-        id => Clock::from_id(id).ok_or(Errno::EINVAL)?,
+        id => clock(id).ok_or(Errno::EINVAL)?,
     };
     let request = read_duration(request)?;
     if flags & TIMER_ABSTIME == 0 {
         return sleep(time::now() + request, remaining);
     }
-    let deadline = match clock {
-        Clock::Realtime => Deadline::Wall(request),
-        Clock::Atomic => Deadline::Wall(request.saturating_sub(wall::atomic_offset())),
-        Clock::Monotonic | Clock::Raw => Deadline::At(monotonic(request)),
-    };
     // An absolute sleep restarts as it was, with the same end.
-    signal::sleep(deadline, Restart::NoHandler)?;
+    signal::sleep(clock.deadline(request), Restart::NoHandler)?;
     Ok(0)
 }
 

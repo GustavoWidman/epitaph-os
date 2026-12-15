@@ -15,7 +15,7 @@ use super::{
 use crate::{
     cgroup,
     mm::{VirtAddr, PAGE_SIZE},
-    namespace::{self, Namespace, PidNs},
+    namespace::{self, Namespace, PidNs, TimeNs},
     pipe,
     process::{self, capable, current, Life, Mm, Pid, Process, Thread},
     sched::{State, Task},
@@ -44,6 +44,7 @@ pub(super) enum File {
     Stat,
     Statm,
     Status,
+    TimensOffsets,
     Timers,
     UidMap,
 }
@@ -57,7 +58,7 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 25] {
+fn names(pid: Pid) -> [(&'static str, Node); 26] {
     [
         ("cgroup", Node::File(ProcFile::Pid(pid, File::Cgroup))),
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
@@ -91,6 +92,10 @@ fn names(pid: Pid) -> [(&'static str, Node); 25] {
         ("stat", Node::File(ProcFile::Pid(pid, File::Stat))),
         ("statm", Node::File(ProcFile::Pid(pid, File::Statm))),
         ("status", Node::File(ProcFile::Pid(pid, File::Status))),
+        (
+            "timens_offsets",
+            Node::File(ProcFile::Pid(pid, File::TimensOffsets)),
+        ),
         ("timers", Node::File(ProcFile::Pid(pid, File::Timers))),
         ("uid_map", Node::File(ProcFile::Pid(pid, File::UidMap))),
     ]
@@ -178,6 +183,15 @@ fn mounts(pid: Pid) -> Result<Arc<MountNs>> {
     let namespaces = with_thread(pid, |_, thread| Ok(thread.live_namespaces()));
     let namespaces = namespaces.ok().flatten().ok_or(Errno::EINVAL)?;
     Ok(namespaces.mounts.clone())
+}
+
+/// The time namespace of the children of the process, whose clocks it may
+/// set.
+fn time_for_children(pid: Pid) -> Result<Arc<TimeNs>> {
+    with_thread(pid, |_, thread| {
+        let namespaces = thread.live_namespaces().ok_or(Errno::ESRCH)?;
+        Ok(namespaces.time_for_children.clone())
+    })
 }
 
 /// The links of `/proc/<pid>/ns`.
@@ -325,6 +339,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
         File::Stat => stat(pid, view).map(String::into_bytes),
         File::Statm => Ok(Sizes::of(&*mm(pid)?).statm().into_bytes()),
         File::Status => status(pid, view).map(String::into_bytes),
+        File::TimensOffsets => Ok(time_for_children(pid)?.offsets().into_bytes()),
         File::Timers => Ok(process(pid)?.show_timers().into_bytes()),
     }
 }
@@ -333,7 +348,7 @@ pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
 pub(super) fn writable(file: File) -> bool {
     matches!(
         file,
-        File::OomScoreAdj | File::UidMap | File::GidMap | File::Setgroups
+        File::OomScoreAdj | File::UidMap | File::GidMap | File::Setgroups | File::TimensOffsets
     )
 }
 
@@ -368,6 +383,10 @@ pub(super) fn write(pid: Pid, file: File, data: &[u8], writing: Writing) -> Resu
     };
     let map = |kind| whole(PAGE_SIZE)?.set_map(kind, data, writing.opener, &process::cred());
     match file {
+        File::TimensOffsets => {
+            whole(PAGE_SIZE)?;
+            time_for_children(pid)?.set_offsets(data, writing.opener)
+        }
         File::UidMap => map(IdKind::User),
         File::GidMap => map(IdKind::Group),
         File::Setgroups => {

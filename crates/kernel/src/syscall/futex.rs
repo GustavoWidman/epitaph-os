@@ -5,11 +5,12 @@ use alloc::vec::Vec;
 use abi::{futex::*, Errno};
 
 use super::{
-    time::{deadline_after, monotonic, read_duration},
+    time::{deadline_after, read_duration},
     Result,
 };
 use crate::{
     futex::{self, Key, Wanted, MATCH_ANY},
+    namespace::Clock,
     process::current,
     time::wall::Deadline,
     uaccess,
@@ -70,10 +71,11 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
 /// The absolute `timespec` at `timeout` on the chosen clock.
 fn absolute_deadline(timeout: u64, realtime: bool) -> Result<Deadline> {
     let end = read_duration(timeout)?;
-    Ok(match realtime {
-        true => Deadline::Wall(end),
-        false => Deadline::At(monotonic(end)),
-    })
+    let clock = match realtime {
+        true => Clock::Realtime,
+        false => Clock::Monotonic,
+    };
+    Ok(clock.deadline(end))
 }
 
 const CLOCK_REALTIME: i32 = 0;

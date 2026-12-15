@@ -80,6 +80,10 @@ pub fn execve(
     if secure {
         process.cap_stack_limit();
     }
+    let namespaces = thread.namespaces();
+    if namespaces.changes_time() {
+        thread.set_places(thread.fs(), namespaces.with_new_time());
+    }
 
     let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
     if robust_list != 0 {
@@ -152,6 +156,7 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
         files: &files,
         cred: &cred,
     };
+    let namespaces = thread.namespaces();
     let readable = Cell::new(true);
     let open = |path: &[u8]| -> Result<VfsFile, Errno> {
         let file = open_executable(&caller, path)?;
@@ -190,6 +195,7 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
             credentials,
             layout,
             stack_limit,
+            clocks_apart: !namespaces.time_for_children.is_initial(),
         };
         let mut open_interpreter =
             |name: &[u8]| -> Result<Box<dyn ExecFile>, Errno> { Ok(Box::new(open(name)?)) };

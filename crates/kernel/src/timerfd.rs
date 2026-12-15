@@ -12,6 +12,7 @@ use abi::Errno;
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{
+    namespace::Clock,
     poll::Head,
     process::signal::Restart,
     sched::timer::{self, Expiry, TimerKey},
@@ -20,15 +21,6 @@ use crate::{
 };
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
-
-/// The clock a timer's absolute times are on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimerClock {
-    Realtime,
-    /// `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, which agree because nothing
-    /// suspends.
-    Monotonic,
-}
 
 /// What a timer setting counts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +44,8 @@ pub struct Setting {
 
 pub struct TimerFd {
     me: Weak<TimerFd>,
-    clock: TimerClock,
+    /// What its absolute times are on.
+    clock: Clock,
     state: IrqSpinLock<State>,
     /// Readers and pollers wait for `IN`.
     head: Arc<Head>,
@@ -72,7 +65,7 @@ struct State {
 }
 
 impl TimerFd {
-    pub fn new(clock: TimerClock) -> Arc<TimerFd> {
+    pub fn new(clock: Clock) -> Arc<TimerFd> {
         Arc::new_cyclic(|me| TimerFd {
             me: me.clone(),
             clock,
@@ -98,7 +91,7 @@ impl TimerFd {
     /// Arms the timer, or disarms it for a zero value, and returns the old
     /// setting.
     pub fn set(&self, new: Setting, from: Base) -> Setting {
-        let walled = self.clock == TimerClock::Realtime && from != Base::Now;
+        let walled = self.clock == Clock::Realtime && from != Base::Now;
         if walled {
             wall::watch(&self.me.upgrade().expect("its file is open"));
         }
@@ -119,7 +112,7 @@ impl TimerFd {
                     state.wall = Some(new.value);
                     time::instant_of(new.value)
                 }
-                _ => Instant::from_nanos(0) + new.value,
+                _ => self.clock.instant(new.value),
             };
             state.armed = Some(self.arm(at));
         }

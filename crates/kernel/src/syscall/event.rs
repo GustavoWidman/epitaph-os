@@ -21,10 +21,11 @@ use crate::{
     eventfd::EventFd,
     fs::vfs,
     inotify::Inotify,
+    namespace::Clock,
     process::{self, current, signal::Restart},
     signalfd::SignalFd,
     time::Instant,
-    timerfd::{Base, Setting, TimerClock, TimerFd},
+    timerfd::{Base, Setting, TimerFd},
     uaccess,
 };
 
@@ -210,8 +211,9 @@ const CLOCK_BOOTTIME_ALARM: i32 = 9;
 
 pub fn timerfd_create(clock: i32, flags: u32) -> Result {
     let clock = match clock {
-        CLOCK_REALTIME | CLOCK_REALTIME_ALARM => TimerClock::Realtime,
-        CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => TimerClock::Monotonic,
+        CLOCK_REALTIME | CLOCK_REALTIME_ALARM => Clock::Realtime,
+        CLOCK_MONOTONIC => Clock::Monotonic,
+        CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => Clock::Boottime,
         _ => return Err(Errno::EINVAL),
     };
     let (nonblocking, cloexec) = descriptor_flags(flags, 0)?;
