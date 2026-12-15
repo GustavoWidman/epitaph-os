@@ -329,6 +329,36 @@ pub struct OpenFile {
     unlock: Once<fn(&OpenFile)>,
 }
 
+/// Reads up to `len` bytes at `offset` of a file with a size, through a
+/// buffer, and hands them to `sink` until either comes up short.
+fn read_bounced(
+    ops: &dyn FileOps,
+    offset: u64,
+    len: usize,
+    sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+) -> Result<usize> {
+    let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
+    let mut done = 0;
+    while done < len {
+        let piece = (len - done).min(buf.len());
+        let took = ops
+            .read_at(offset + done as u64, &mut buf[..piece])
+            .and_then(|read| match read {
+                0 => Ok(0),
+                read => sink(&buf[..read]),
+            });
+        match took {
+            Ok(took) => done += took,
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+        if took != Ok(piece) {
+            break;
+        }
+    }
+    Ok(done)
+}
+
 impl OpenFile {
     pub(crate) fn open_path(path: Path, flags: OpenFlags) -> OpenFile {
         OpenFile::new(Some(path), Io::Path, flags)
@@ -596,25 +626,25 @@ impl OpenFile {
         match &self.io {
             Io::Path => Err(Errno::EBADF),
             Io::Inode(access) | Io::Ops(access, _) if !access.readable() => Err(Errno::EBADF),
-            // The offset is not held across the read, which may sleep on a
-            // disk; reads that share a description race as threads would.
+            // The offset is held across the read, so that no two reads that
+            // share a description get the same bytes.
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
-                let offset = *self.offset.lock();
-                let read = match self.direct(inode, offset, buf.len())? {
-                    true => inode.read_direct(offset, buf.len(), &mut |piece| {
+                let mut offset = self.offset.lock();
+                let read = match self.direct(inode, *offset, buf.len())? {
+                    true => inode.read_direct(*offset, buf.len(), &mut |piece| {
                         buf[..piece.len()].copy_from_slice(piece);
                         Ok(piece.len())
                     })?,
-                    false => inode.read_at(offset, buf)?,
+                    false => inode.read_at(*offset, buf)?,
                 };
-                *self.offset.lock() = offset + read as u64;
+                *offset += read as u64;
                 Ok(read)
             }
             Io::Ops(_, ops) if ops.size().is_some() => {
-                let offset = *self.offset.lock();
-                let read = ops.read_at(offset, buf)?;
-                *self.offset.lock() = offset + read as u64;
+                let mut offset = self.offset.lock();
+                let read = ops.read_at(*offset, buf)?;
+                *offset += read as u64;
                 Ok(read)
             }
             Io::Ops(_, ops) => ops.read(self, buf),
@@ -623,7 +653,7 @@ impl OpenFile {
 
     /// Reads like [`OpenFile::read`], up to `len` bytes, handing them to
     /// `sink` as [`Inode::read_to`] does: a regular file hands them from
-    /// its pages with no lock held.
+    /// its pages, with nothing held but the offset.
     pub fn read_to(
         &self,
         len: usize,
@@ -632,25 +662,24 @@ impl OpenFile {
         match &self.io {
             Io::Inode(access) if access.readable() => {
                 let inode = self.data_inode()?;
-                let offset = *self.offset.lock();
-                let read = match self.direct(inode, offset, len)? {
-                    true => inode.read_direct(offset, len, sink)?,
-                    false => inode.read_to(offset, len, sink)?,
+                let mut offset = self.offset.lock();
+                let read = match self.direct(inode, *offset, len)? {
+                    true => inode.read_direct(*offset, len, sink)?,
+                    false => inode.read_to(*offset, len, sink)?,
                 };
-                *self.offset.lock() = offset + read as u64;
+                *offset += read as u64;
                 Ok(read)
             }
             Io::Ops(access, ops) if access.readable() && ops.size().is_none() => {
                 ops.read_to(self, len, sink)
             }
-            _ => {
-                let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
-                let read = self.read(&mut buf)?;
-                if read == 0 {
-                    return Ok(0);
-                }
-                sink(&buf[..read])
+            Io::Ops(access, ops) if access.readable() => {
+                let mut offset = self.offset.lock();
+                let read = read_bounced(&**ops, *offset, len, sink)?;
+                *offset += read as u64;
+                Ok(read)
             }
+            _ => Err(Errno::EBADF),
         }
     }
 
@@ -661,19 +690,24 @@ impl OpenFile {
         offset: i64,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
-        if let Io::Inode(_) = &self.io {
-            let inode = self.positional(offset, |access| access.readable())?;
-            if self.direct(inode, offset as u64, len)? {
-                return inode.read_direct(offset as u64, len, sink);
-            }
-            return inode.read_to(offset as u64, len, sink);
+        if let Some(ops) = self.positional_ops(offset, |access| access.readable())? {
+            return read_bounced(&**ops, offset as u64, len, sink);
         }
-        let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
-        let read = self.pread(&mut buf, offset)?;
-        if read == 0 {
-            return Ok(0);
+        let inode = self.positional(offset, |access| access.readable())?;
+        match self.direct(inode, offset as u64, len)? {
+            true => inode.read_direct(offset as u64, len, sink),
+            false => inode.read_to(offset as u64, len, sink),
         }
-        sink(&buf[..read])
+    }
+
+    /// Whether a read of the file comes up short only at its end, and never
+    /// waits for somebody to write more.
+    pub fn reads_whole(&self) -> bool {
+        match &self.io {
+            Io::Path => false,
+            Io::Inode(_) => true,
+            Io::Ops(_, ops) => ops.size().is_some() || ops.seeks_nowhere(),
+        }
     }
 
     pub fn write(&self, buf: &[u8]) -> Result<usize> {
