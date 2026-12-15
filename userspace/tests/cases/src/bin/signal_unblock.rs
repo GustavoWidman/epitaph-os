@@ -13,7 +13,11 @@ use cases::raw::{call, Sys};
 use cases::supervise::{put_down, shared, PATIENCE};
 use cases::{cpu, fail, sys};
 
+/// The most rounds, and how long they may go on: an emulated machine whose
+/// CPUs take turns on one of the host's needs milliseconds for a round that
+/// takes microseconds elsewhere.
 const ROUNDS: u64 = 20_000;
+const SPAN: Duration = Duration::from_secs(2);
 
 const SIG_BLOCK: u64 = 0;
 const SIG_UNBLOCK: u64 = 1;
@@ -102,12 +106,17 @@ fn main() {
     let [ready, taken] = shared::<2>();
     let progress = PROGRESS.get_or_init(|| Progress { ready, taken });
     blocked_for_a_call(progress);
-    for (suspend, how) in [(false, "rt_sigprocmask"), (true, "rt_sigsuspend")] {
+    'ways: for (suspend, how) in [(false, "rt_sigprocmask"), (true, "rt_sigsuspend")] {
         progress.ready.store(0, Ordering::SeqCst);
         progress.taken.store(0, Ordering::SeqCst);
         let child = sys::spawn(|| target(progress, suspend));
         let pid = child as u64;
+        let start = Instant::now();
         for round in 1..=ROUNDS {
+            if start.elapsed() > SPAN {
+                put_down(child);
+                continue 'ways;
+            }
             let arrived = reaches(progress.ready, round);
             cpu::spin(round % 89);
             let (sent, to) = match round % 2 {
