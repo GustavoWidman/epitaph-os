@@ -359,6 +359,7 @@ fn packet_destination(packet: &Packet) -> Option<IpAddr> {
 /// this machine, else out its interface. A trusted packet was built for
 /// this machine, so it takes no route: should the address have gone since,
 /// the input path drops it.
+#[inline]
 fn output(config: &Config, packet: Packet, device: u32, out: &mut Queue) {
     if packet.trusted {
         return loopback(config, packet, out);
@@ -386,6 +387,7 @@ fn output(config: &Config, packet: Packet, device: u32, out: &mut Queue) {
 
 /// Hands `packet` back to the input path through `lo`, which counts it as
 /// sent and received.
+#[inline]
 fn loopback(config: &Config, packet: Packet, out: &mut Queue) {
     let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_up()) else {
         return;
