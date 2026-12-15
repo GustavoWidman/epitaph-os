@@ -307,6 +307,20 @@ pod! {
 }
 
 pod! {
+    /// `struct sigevent`: how `timer_create` and `mq_notify` tell of
+    /// something. The union after the kind holds the thread id of
+    /// `SIGEV_THREAD_ID`.
+    pub struct Sigevent {
+        pub sigev_value: u64,
+        pub sigev_signo: i32,
+        pub sigev_notify: i32,
+        pub sigev_notify_thread_id: i32,
+        pub _pad: [i32; 11],
+    }
+    size = 64;
+}
+
+pod! {
     /// `struct flock`, a record lock as `fcntl` takes and returns it.
     pub struct Flock {
         pub l_type: i16,
