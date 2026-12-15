@@ -31,6 +31,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{Errno, Ioctl, Signal, Ucred};
 use cred::Capability;
+use landlock::{Domain, Scope};
 use vfs::{AnonymousInode, Dev, FileOps, OpenFile, Path, PollEvents, PollHead};
 
 use crate::{
@@ -253,6 +254,8 @@ pub struct Socket {
     me: Weak<Socket>,
     kind: Kind,
     net: NetNs,
+    /// The Landlock domain of the thread that made it.
+    domain: Option<Domain>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
 }
@@ -335,6 +338,7 @@ impl Socket {
             me: me.clone(),
             kind,
             net,
+            domain: process::cred().domain.clone(),
             state: IrqSpinLock::new(State {
                 role: Role::Unconnected,
                 address: Address::Unnamed,
@@ -375,6 +379,21 @@ impl Socket {
     /// The key of the abstract name `name`.
     fn abstract_key(&self, name: &[u8]) -> Key {
         Key::Abstract(self.net.origin.inode, name.to_vec())
+    }
+
+    /// `EPERM` if the Landlock domain of the caller keeps it from a socket
+    /// with an abstract name, which no rule on files could allow. One that
+    /// is the peer already was in reach when it became that.
+    fn may_reach(&self, other: &Arc<Socket>) -> Result<(), Errno> {
+        let scope = Scope::LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
+        let kept = match &process::cred().domain {
+            Some(domain) => domain.keeps_from(other.domain.as_ref(), scope),
+            None => false,
+        };
+        if kept && !self.peer().is_some_and(|peer| Arc::ptr_eq(&peer, other)) {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
     }
 
     fn this(&self) -> Arc<Socket> {
@@ -1112,9 +1131,13 @@ pub fn find(
         Address::Abstract(name) => from.abstract_key(name),
     };
     let found = NAMES.lock().get(&key).and_then(Weak::upgrade);
-    found
+    let found = found
         .filter(|socket| !socket.state.lock().closed)
-        .ok_or(Errno::ECONNREFUSED)
+        .ok_or(Errno::ECONNREFUSED)?;
+    if matches!(address, Address::Abstract(_)) {
+        from.may_reach(&found)?;
+    }
+    Ok(found)
 }
 
 pub(crate) fn raise_sigpipe() {

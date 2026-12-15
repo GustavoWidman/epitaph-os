@@ -26,6 +26,7 @@ cgroup.workspace = true
 clock.workspace = true
 ipc.workspace = true
 klog.workspace = true
+landlock.workspace = true
 cpio.workspace = true
 cred.workspace = true
 epitaph-boot.workspace = true

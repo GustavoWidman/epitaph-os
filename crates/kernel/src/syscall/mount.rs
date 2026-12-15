@@ -72,6 +72,15 @@ fn may_mount() -> Result<Arc<MountNs>> {
     Ok(mounts)
 }
 
+/// `EPERM` within a Landlock domain that limits what is done with files: a
+/// mount could show one where a rule allows more of it.
+fn may_rearrange() -> Result<()> {
+    match &process::cred().domain {
+        Some(domain) if domain.handles_fs() => Err(Errno::EPERM),
+        _ => Ok(()),
+    }
+}
+
 fn named(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
     with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))
 }
@@ -89,6 +98,7 @@ pub fn umount2(target: u64, flags: u32) -> Result {
     };
     let at = named(AT_FDCWD, &target, follow)?;
     let mounts = may_mount()?;
+    may_rearrange()?;
     if flags & MNT_FORCE != 0 {
         process::cred().require_in(at.filesystem_owner(), Capability::SysAdmin)?;
     }
@@ -124,6 +134,7 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
     };
     let at = named(AT_FDCWD, &target, AtFlags::empty())?;
     let mounts = may_mount()?;
+    may_rearrange()?;
     let from = || named(AT_FDCWD, &read_path(source)?, AtFlags::empty());
     if flags & MS_REMOUNT != 0 {
         remount(&mounts, &at, flags, &options)?;
@@ -288,6 +299,7 @@ pub fn pivot_root(new: u64, old: u64) -> Result {
     let mounts = may_mount()?;
     let new = named(AT_FDCWD, &read_path(new)?, AtFlags::empty())?;
     let old = named(AT_FDCWD, &read_path(old)?, AtFlags::empty())?;
+    may_rearrange()?;
     let root = current().thread().fs().root();
     mounts.pivot_root(&root, &new, &old)?;
     process::for_each_fs(|fs| fs.replace(&root, &new));
@@ -362,6 +374,7 @@ pub fn move_mount(from_dirfd: i32, from: u64, to_dirfd: i32, to: u64, flags: u32
         MOVE_MOUNT_F_EMPTY_PATH,
     )?;
     let to = find(to_dirfd, to, MOVE_MOUNT_T_SYMLINKS, MOVE_MOUNT_T_EMPTY_PATH)?;
+    may_rearrange()?;
     mounts.move_mount(&from, &to)?;
     procfs::mounts_changed();
     Ok(0)
@@ -503,7 +516,10 @@ pub fn fsconfig(fd: i32, command: u32, key: u64, value: u64, aux: i32) -> Result
         FSCONFIG_SET_FLAG => setup.take(&read(key)?, None)?,
         FSCONFIG_SET_STRING => setup.take(&read(key)?, Some(&read(value)?))?,
         FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL => setup.create()?,
-        FSCONFIG_CMD_RECONFIGURE => setup.reconfigure()?,
+        FSCONFIG_CMD_RECONFIGURE => {
+            may_rearrange()?;
+            setup.reconfigure()?;
+        }
         _ => return Err(Errno::EINVAL),
     }
     Ok(0)
