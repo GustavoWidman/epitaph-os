@@ -12,6 +12,7 @@ members = [
   "crates/gpt",
   "crates/ipc",
   "crates/kernel",
+  "crates/klog",
   "crates/loader",
   "crates/net",
   "crates/nvme",
@@ -41,6 +42,7 @@ cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
 epitaph-boot = { path = "crates/boot" }
 ipc = { path = "crates/ipc" }
+klog = { path = "crates/klog" }
 sched = { path = "crates/sched" }
 
 # Debug assertions and overflow checks stay on. Without optimization, the
