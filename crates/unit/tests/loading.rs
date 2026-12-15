@@ -1,0 +1,591 @@
+//! Finding a unit's files and reading its settings.
+
+mod common;
+
+use common::Tree;
+use unit::config::exec::{Credential, DirectoryKind, Privileges, Stream, ALL_CAPABILITIES};
+use unit::config::service::{KillMode, NotifyAccess, Type};
+use unit::config::socket::{Address, Listen};
+use unit::config::{Body, Dep, Load, NoticeKind, Unit};
+use unit::generate::{self, Generated};
+use unit::name::Name;
+use unit::value::{MINUTE, SEC};
+
+const SYSTEM: &str = "/etc/systemd/system";
+
+fn names(unit: &Unit, dep: Dep) -> Vec<&str> {
+    unit.deps(dep).iter().map(Name::as_str).collect()
+}
+
+fn service(unit: &Unit) -> &unit::config::service::Service {
+    match &unit.body {
+        Body::Service(service) => service,
+        _ => panic!("{} is no service", unit.name),
+    }
+}
+
+/// A service from the text of its `[Service]` section.
+fn parse(settings: &str) -> Unit {
+    let text = format!("[Service]\nExecStart=/daemon\n{settings}\n");
+    Tree::units(&[("a.service", &text)]).load("a.service")
+}
+
+#[track_caller]
+fn refused(settings: &str) {
+    let unit = parse(settings);
+    assert!(
+        matches!(unit.load, Load::Bad(_)),
+        "{settings}: {:?}",
+        unit.load
+    );
+}
+
+#[track_caller]
+fn accepted(settings: &str) -> unit::config::service::Service {
+    let unit = parse(settings);
+    assert_eq!(unit.load, Load::Loaded, "{settings}");
+    assert!(unit.notices.is_empty(), "{:?}", unit.notices);
+    service(&unit).clone()
+}
+
+#[test]
+fn the_first_directory_wins() {
+    let tree = Tree::default();
+    for dir in unit::load::SEARCH_PATH.iter().rev() {
+        let text = format!("[Unit]\nDescription=from {dir}\n[Service]\nExecStart=/x");
+        tree.file(&format!("{dir}/a.service"), &text);
+        assert_eq!(tree.load("a.service").description, format!("from {dir}"));
+    }
+}
+
+#[test]
+fn drop_ins_apply_by_name_whatever_their_directory() {
+    let tree = Tree::units(&[("a-b.service", "[Service]\nExecStart=/x\nUser=one\nNice=1")]);
+    tree.file(
+        &format!("{SYSTEM}/a-b.service.d/20-x.conf"),
+        "[Service]\nUser=three",
+    );
+    tree.file(
+        "/run/systemd/system/a-b.service.d/10-x.conf",
+        "[Service]\nUser=two\nNice=2",
+    );
+    tree.file(
+        &format!("{SYSTEM}/service.d/05-all.conf"),
+        "[Service]\nUMask=0077",
+    );
+    tree.file(
+        &format!("{SYSTEM}/a-.service.d/06-dash.conf"),
+        "[Service]\nNice=6",
+    );
+    // The same name in a directory that comes first hides this one.
+    tree.file(
+        "/run/systemd/system/a-b.service.d/20-x.conf",
+        "[Service]\nNice=9",
+    );
+    let unit = tree.load("a-b.service");
+    let exec = &service(&unit).exec;
+    assert_eq!(exec.user.as_deref(), Some("three"));
+    assert_eq!(exec.nice, Some(2));
+    assert_eq!(exec.umask, 0o077);
+    assert_eq!(unit.drop_ins.len(), 4);
+}
+
+#[test]
+fn an_empty_value_starts_a_list_again() {
+    let tree = Tree::units(&[(
+        "a.service",
+        "[Service]\nExecStart=/one\nEnvironment=A=1\nAmbientCapabilities=CAP_CHOWN",
+    )]);
+    tree.file(
+        &format!("{SYSTEM}/a.service.d/x.conf"),
+        "[Service]\nExecStart=\nExecStart=/two\nEnvironment=\nAmbientCapabilities=",
+    );
+    let unit = tree.load("a.service");
+    let service = service(&unit);
+    assert_eq!(service.start.len(), 1);
+    assert_eq!(service.start[0].program, "/two");
+    assert!(service.exec.environment.is_empty());
+    assert_eq!(service.exec.ambient, 0);
+}
+
+#[test]
+fn templates_make_instances() {
+    let tree = Tree::units(&[(
+        "getty@.service",
+        "[Unit]\nDescription=Getty on %I\n[Service]\nExecStart=/getty %i --x '%i y'\n\
+         [Install]\nDefaultInstance=tty1",
+    )]);
+    tree.unit(
+        "getty@tty9.service",
+        "[Unit]\nDescription=its own\n[Service]\nExecStart=/x",
+    );
+    tree.file(
+        &format!("{SYSTEM}/getty@.service.d/x.conf"),
+        "[Service]\nNice=3",
+    );
+    tree.file(
+        &format!("{SYSTEM}/getty@tty2.service.d/y.conf"),
+        "[Service]\nNice=4",
+    );
+    tree.link(&format!("{SYSTEM}/autologin@.service"), "getty@.service");
+    let unit = tree.load("getty@tty1.service");
+    assert_eq!(unit.description, "Getty on tty1");
+    assert_eq!(
+        service(&unit).start[0].arguments,
+        ["/getty", "tty1", "--x", "tty1 y"]
+    );
+    assert_eq!(service(&unit).exec.nice, Some(3));
+    assert_eq!(service(&tree.load("getty@tty2.service")).exec.nice, Some(4));
+    assert_eq!(tree.load("getty@tty9.service").description, "its own");
+    let loader = tree.loader();
+    let canonical = |name| loader.canonical(&Name::new(name)).to_string();
+    assert_eq!(canonical("autologin@tty5.service"), "getty@tty5.service");
+    assert!(loader.exists(&Name::new("getty@x.service")));
+    assert!(!loader.exists(&Name::new("other@x.service")));
+}
+
+#[test]
+fn aliases_and_masks() {
+    let tree = Tree::units(&[("real.service", "[Service]\nExecStart=/x")]);
+    tree.link(&format!("{SYSTEM}/alias.service"), "real.service");
+    tree.link(
+        &format!("{SYSTEM}/far.service"),
+        &format!("{SYSTEM}/alias.service"),
+    );
+    tree.link(&format!("{SYSTEM}/gone.service"), "/dev/null");
+    tree.unit("empty.service", "");
+    // A link to a file of the same name is where the unit is kept, as every
+    // unit of NixOS is.
+    tree.file("/nix/store/x/kept.service", "[Service]\nExecStart=/x");
+    tree.link(
+        &format!("{SYSTEM}/kept.service"),
+        "/nix/store/x/kept.service",
+    );
+    tree.file(
+        &format!("{SYSTEM}/alias.service.d/x.conf"),
+        "[Service]\nNice=3",
+    );
+    let loader = tree.loader();
+    for name in ["alias.service", "far.service", "real.service"] {
+        assert_eq!(loader.canonical(&Name::new(name)).as_str(), "real.service");
+    }
+    let unit = tree.load("real.service");
+    assert_eq!(unit.aliases.len(), 2);
+    assert_eq!(service(&unit).exec.nice, Some(3));
+    assert_eq!(tree.load("gone.service").load, Load::Masked);
+    assert_eq!(tree.load("empty.service").load, Load::Masked);
+    assert_eq!(tree.load("kept.service").load, Load::Loaded);
+    assert_eq!(tree.load("nothing.service").load, Load::NotFound);
+}
+
+#[test]
+fn directories_of_links_add_dependencies() {
+    let tree = Tree::units(&[
+        ("a.target", "[Unit]\n"),
+        ("b.service", "[Service]\nExecStart=/x"),
+        ("t@.service", "[Service]\nExecStart=/x"),
+        ("u@.service", "[Service]\nExecStart=/x"),
+    ]);
+    tree.link(
+        &format!("{SYSTEM}/a.target.wants/b.service"),
+        "../b.service",
+    );
+    tree.link(&format!("{SYSTEM}/a.target.wants/off.service"), "/dev/null");
+    tree.link(
+        "/run/systemd/system/a.target.requires/c.service",
+        "../c.service",
+    );
+    tree.link(
+        &format!("{SYSTEM}/a.target.upholds/t@x.service"),
+        "../t@.service",
+    );
+    tree.link(
+        &format!("{SYSTEM}/u@.service.wants/t@.service"),
+        "../t@.service",
+    );
+    let unit = tree.load("a.target");
+    assert_eq!(names(&unit, Dep::Wants), ["b.service"]);
+    assert_eq!(names(&unit, Dep::Requires), ["c.service"]);
+    assert_eq!(names(&unit, Dep::Upholds), ["t@x.service"]);
+    assert_eq!(
+        names(&tree.load("u@one.service"), Dep::Wants),
+        ["t@one.service"]
+    );
+}
+
+#[test]
+fn default_dependencies_of_each_type() {
+    let load = |name: &str, text: &str| {
+        let mut unit = Tree::units(&[(name, text)]).load(name);
+        unit.add_defaults(&|_| false);
+        unit
+    };
+    let unit = load("a.service", "[Service]\nExecStart=/x");
+    assert_eq!(
+        names(&unit, Dep::Requires),
+        ["system.slice", "sysinit.target"]
+    );
+    for after in ["sysinit.target", "basic.target", "system.slice"] {
+        assert!(names(&unit, Dep::After).contains(&after));
+    }
+    assert_eq!(names(&unit, Dep::Conflicts), ["shutdown.target"]);
+    assert_eq!(names(&unit, Dep::Before), ["shutdown.target"]);
+
+    let unit = load(
+        "a@b.service",
+        "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/x",
+    );
+    assert_eq!(names(&unit, Dep::Requires), ["system-a.slice"]);
+    assert!(names(&unit, Dep::Conflicts).is_empty());
+
+    let unit = load("a.socket", "[Socket]\nListenStream=/run/x");
+    assert!(names(&unit, Dep::Before).contains(&"sockets.target"));
+    assert_eq!(names(&unit, Dep::Triggers), ["a.service"]);
+    let unit = load("a.timer", "[Timer]\nOnBootSec=1\nUnit=b.service");
+    assert!(names(&unit, Dep::Before).contains(&"timers.target"));
+    assert_eq!(names(&unit, Dep::Triggers), ["b.service"]);
+    let unit = load("a.path", "[Path]\nPathExists=/x");
+    assert!(names(&unit, Dep::Before).contains(&"paths.target"));
+    let unit = load("srv-x.mount", "[Mount]\nWhat=/dev/vdb1\nWhere=/srv/x");
+    assert!(names(&unit, Dep::Before).contains(&"local-fs.target"));
+    assert!(names(&unit, Dep::Requires).contains(&"dev-vdb1.device"));
+    let unit = load(
+        "srv-x.mount",
+        "[Mount]\nWhat=host:/x\nWhere=/srv/x\nType=nfs",
+    );
+    assert!(names(&unit, Dep::Before).contains(&"remote-fs.target"));
+    let unit = load("a-b.slice", "[Slice]\n");
+    assert_eq!(names(&unit, Dep::Requires), ["a.slice"]);
+}
+
+#[test]
+fn paths_need_the_mounts_they_are_on() {
+    let tree = Tree::units(&[(
+        "a.service",
+        "[Unit]\nRequiresMountsFor=/srv/data/x\nWantsMountsFor=/mnt/y\n\
+         [Service]\nExecStart=/x\nStateDirectory=a",
+    )]);
+    let mut unit = tree.load("a.service");
+    let mounted = ["-.mount", "srv-data.mount", "var-lib.mount", "mnt.mount"];
+    unit.add_defaults(&|name| mounted.contains(&name.as_str()));
+    let requires = names(&unit, Dep::Requires);
+    for mount in ["-.mount", "srv-data.mount", "var-lib.mount"] {
+        assert!(requires.contains(&mount), "{requires:?}");
+    }
+    assert!(names(&unit, Dep::Wants).contains(&"mnt.mount"));
+    assert!(names(&unit, Dep::After).contains(&"mnt.mount"));
+}
+
+#[test]
+fn commands_have_prefixes() {
+    let service = accepted(
+        "ExecStartPre=-/a\nExecStartPre=@/b name arg\nExecStartPre=+-:/c $X\nExecStartPre=!/d\n\
+         ExecStartPre=bare x ; /e ';' \\; f",
+    );
+    let pre = &service.start_pre;
+    assert!(pre[0].ignore_failure);
+    assert_eq!(
+        (pre[1].program.as_str(), pre[1].arguments[0].as_str()),
+        ("/b", "name")
+    );
+    assert!(pre[2].literal && pre[2].ignore_failure);
+    assert_eq!(pre[2].privileges, Privileges::Full);
+    assert_eq!(pre[3].privileges, Privileges::NoUser);
+    assert_eq!(pre[4].program, "bare");
+    assert_eq!(pre[5].arguments, ["/e", ";", ";", "f"]);
+}
+
+#[test]
+fn services_need_something_to_run() {
+    let load = |text: &str| Tree::units(&[("a.service", text)]).load("a.service").load;
+    assert!(matches!(load("[Service]\nUser=x"), Load::Bad(_)));
+    assert!(matches!(
+        load("[Service]\nExecStart=/a\nExecStart=/b"),
+        Load::Bad(_)
+    ));
+    assert_eq!(
+        load("[Service]\nType=oneshot\nExecStart=/a\nExecStart=/b"),
+        Load::Loaded
+    );
+    assert_eq!(
+        load("[Service]\nRemainAfterExit=yes\nExecStop=/a"),
+        Load::Loaded
+    );
+    refused("Type=oneshot\nRestart=always");
+    refused("Type=dbus\nBusName=a.b");
+}
+
+#[test]
+fn defaults_follow_the_type() {
+    let service = accepted("Type=notify");
+    assert_eq!(service.notify_access(), NotifyAccess::Main);
+    assert_eq!(service.start_timeout(), 90 * SEC);
+    assert_eq!(service.kill.mode, KillMode::ControlGroup);
+    assert_eq!(accepted("Type=simple").notify_access(), NotifyAccess::None);
+    assert_eq!(
+        accepted("WatchdogSec=1").notify_access(),
+        NotifyAccess::Main
+    );
+    let service = accepted("TimeoutSec=5min\nRestartSec=250ms");
+    assert_eq!(service.kind, Type::Simple);
+    assert_eq!(
+        (service.start_timeout(), service.stop_timeout),
+        (5 * MINUTE, 5 * MINUTE)
+    );
+    let service = accepted("RestartSec=1\nRestartSteps=4\nRestartMaxDelaySec=16");
+    let delays: Vec<u64> = (0..6).map(|n| service.delay(n) / SEC).collect();
+    assert_eq!(delays, [1, 2, 4, 8, 16, 16]);
+}
+
+#[test]
+fn output_goes_to_the_journal_unless_the_input_takes_it() {
+    use unit::config::exec::Stream;
+    for (settings, streams) in [
+        ("", [Stream::Null, Stream::Journal, Stream::Inherit]),
+        (
+            "StandardInputText=hello",
+            [Stream::Data, Stream::Journal, Stream::Inherit],
+        ),
+        (
+            "StandardInput=socket\nStandardError=journal",
+            [Stream::Socket, Stream::Inherit, Stream::Journal],
+        ),
+        (
+            "StandardInput=tty",
+            [Stream::Tty, Stream::Inherit, Stream::Inherit],
+        ),
+        (
+            "StandardOutput=null",
+            [Stream::Null, Stream::Null, Stream::Inherit],
+        ),
+    ] {
+        let exec = accepted(settings).exec;
+        assert_eq!(
+            [exec.stdin, exec.stdout, exec.stderr],
+            streams,
+            "{settings}"
+        );
+    }
+}
+
+#[test]
+fn settings_of_the_execution_environment() {
+    let service = accepted(
+        "User=www\nGroup=%p\nSupplementaryGroups=a b\nEnvironment=A=1 \"B=two words\" 'C=%n'\n\
+         EnvironmentFile=-/etc/x\nUnsetEnvironment=Z\nPassEnvironment=P\nUMask=0027\nNice=-5\n\
+         OOMScoreAdjust=-900\nLimitNOFILE=1024:infinity\nLimitCORE=infinity\n\
+         WorkingDirectory=-/srv\nRuntimeDirectory=a b/c\nRuntimeDirectoryMode=0750\n\
+         StateDirectory=s\nNoNewPrivileges=yes\nStandardInput=tty\nTTYPath=/dev/tty7\n\
+         StandardOutput=append:/log\nStandardError=null\nSyslogIdentifier=me\n\
+         LoadCredential=key:/etc/key\nSetCredential=word:a\\x20b\n\
+         CapabilityBoundingSet=CAP_CHOWN CAP_KILL\nAmbientCapabilities=CAP_CHOWN\n\
+         SystemCallFilter=~@mount\nSystemCallErrorNumber=EPERM",
+    );
+    let exec = &service.exec;
+    assert_eq!(
+        (exec.user.as_deref(), exec.group.as_deref()),
+        (Some("www"), Some("a"))
+    );
+    assert_eq!(exec.supplementary_groups, ["a", "b"]);
+    let variable = |at: usize| {
+        let (name, value) = &exec.environment[at];
+        format!("{name}={value}")
+    };
+    assert_eq!(
+        [variable(0), variable(1), variable(2)],
+        ["A=1", "B=two words", "C=a.service"]
+    );
+    assert_eq!(exec.environment_files, [("/etc/x".to_string(), true)]);
+    assert_eq!(
+        (exec.umask, exec.nice, exec.oom_score_adjust),
+        (0o27, Some(-5), Some(-900))
+    );
+    assert_eq!(exec.limits.len(), 2);
+    assert!(exec
+        .working_directory
+        .as_ref()
+        .is_some_and(|it| it.optional && it.path == "/srv"));
+    let runtime = &exec.directories[DirectoryKind::Runtime as usize];
+    assert_eq!((runtime.mode, runtime.names.len()), (0o750, 2));
+    assert_eq!(exec.stdin, Stream::Tty);
+    assert_eq!(exec.stderr, Stream::Null);
+    assert!(exec.no_new_privileges);
+    assert_eq!(exec.bounding, Some(1 << 0 | 1 << 5));
+    assert_eq!(exec.ambient, 1);
+    assert!(exec.call_filter.is_some());
+    assert!(matches!(&exec.credentials[0], Credential::Load { .. }));
+    assert_eq!(exec.credentials.len(), 2);
+}
+
+#[test]
+fn capability_sets_merge_as_in_the_manual() {
+    // The example of CapabilityBoundingSet= in systemd.exec(5).
+    let bounding = |text: &str| accepted(text).exec.bounding;
+    let bits = |bits: &[u32]| bits.iter().fold(0, |set, bit| set | 1u64 << bit);
+    let (a, b, c) = ("CAP_CHOWN", "CAP_KILL", "CAP_SETUID");
+    let set = |text: &str| format!("CapabilityBoundingSet={text}\n");
+    let both = bounding(&(set(&format!("{a} {b}")) + &set(&format!("{b} {c}"))));
+    assert_eq!(both, Some(bits(&[0, 5, 7])));
+    let less = bounding(&(set(&format!("{a} {b}")) + &set(&format!("~{b} {c}"))));
+    assert_eq!(less, Some(bits(&[0])));
+    assert_eq!(
+        bounding(&set(&format!("~{a}"))),
+        Some(ALL_CAPABILITIES & !1)
+    );
+    assert_eq!(bounding(&set("")), Some(0));
+    assert_eq!(bounding("Nice=0"), None);
+}
+
+#[test]
+fn what_cannot_be_confined_is_not_run() {
+    for settings in [
+        "User=a b",
+        "User=%k",
+        "CapabilityBoundingSet=CAP_NOPE",
+        "AmbientCapabilities=CAP_NOPE",
+        "NoNewPrivileges=perhaps",
+        "SystemCallFilter=@nope",
+        "SystemCallFilter=~mount:ENOPE",
+        "SystemCallErrorNumber=ENOPE",
+        "RootDirectory=/x",
+        "BindPaths=/a:/b",
+        "TemporaryFileSystem=/x",
+    ] {
+        refused(settings);
+    }
+    // Asking for nothing is no reason not to.
+    accepted("RootDirectory=\nBindPaths=\nAppArmorProfile=");
+}
+
+#[test]
+fn what_is_unknown_or_has_no_effect_is_said() {
+    let unit = parse("Nonsense=1\nNice=loud\nPrivateTmp=yes\nMemoryMax=1G\nProtectHome=no");
+    assert_eq!(unit.load, Load::Loaded);
+    let kinds: Vec<(&str, NoticeKind)> = unit
+        .notices
+        .iter()
+        .map(|notice| (notice.key.as_str(), notice.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("Nonsense", NoticeKind::Unknown),
+            ("Nice", NoticeKind::Invalid),
+            ("PrivateTmp", NoticeKind::NotApplied),
+            ("MemoryMax", NoticeKind::NotApplied),
+        ]
+    );
+    assert_eq!(unit.not_applied(), ["MemoryMax", "PrivateTmp"]);
+    assert_eq!(unit.notices[0].line, 3);
+    let tree = Tree::units(&[(
+        "a.service",
+        "[X-Own]\nA=1\n[Wrong]\nB=2\n[Service]\nExecStart=/x",
+    )]);
+    assert_eq!(tree.load("a.service").notices.len(), 1);
+}
+
+#[test]
+fn every_setting_without_effect_is_found() {
+    // The table is searched by halves, so it has to be in order.
+    for key in unit::config::exec::NOT_APPLIED {
+        let unit = parse(&format!("{key}=something"));
+        assert_eq!(unit.not_applied(), [*key]);
+    }
+}
+
+#[test]
+fn socket_addresses() {
+    let tree = Tree::units(&[(
+        "a.socket",
+        "[Socket]\nListenStream=/run/a\nListenStream=@abstract\nListenStream=80\n\
+         ListenStream=127.0.0.1:81\nListenStream=[::1]:82\nListenDatagram=/run/b\n\
+         ListenSequentialPacket=/run/c\nListenFIFO=/run/d\nListenSpecial=/dev/kmsg\n\
+         SocketMode=0600\nSymlinks=/run/e\nFileDescriptorName=n\nService=b.service",
+    )]);
+    let unit = tree.load("a.socket");
+    assert!(unit.notices.is_empty(), "{:?}", unit.notices);
+    let Body::Socket(socket) = &unit.body else {
+        panic!("no socket");
+    };
+    assert_eq!(socket.listen.len(), 9);
+    assert!(matches!(&socket.listen[0], Listen::Stream(Address::Unix(path)) if path == "/run/a"));
+    assert_eq!(socket.mode, 0o600);
+    assert_eq!(socket.service.as_deref(), Some("b.service"));
+}
+
+#[test]
+fn fstab_becomes_mounts() {
+    let text = "# comment\n/dev/vda1 / ext4 defaults 0 1\n\
+                tmpfs /srv/my\\040files tmpfs nofail,x-systemd.device-timeout=5,size=1m\n\
+                /dev/vdb1 /data ext4 noauto,x-systemd.requires=a.service\n\
+                host:/x /net nfs defaults\n/swapfile none swap sw\nbroken\n";
+    let (generated, problems) = generate::fstab(text);
+    let find = |wanted: &str| {
+        generated.iter().find_map(|it| match it {
+            Generated::File { path, text } if path == wanted => Some(text.as_str()),
+            Generated::Link { path, target } if path == wanted => Some(target.as_str()),
+            _ => None,
+        })
+    };
+    assert!(find("-.mount").is_some_and(|text| text.contains("What=/dev/vda1")));
+    assert!(find("local-fs.target.requires/-.mount").is_some());
+    let files = find("srv-my\\x20files.mount").expect("it is there");
+    assert!(files.contains("Options=nofail,size=1m\n"), "{files}");
+    assert!(find("local-fs.target.wants/srv-my\\x20files.mount").is_some());
+    assert!(find("data.mount").is_some_and(|text| text.contains("Requires=a.service")));
+    assert!(find("local-fs.target.requires/data.mount").is_none());
+    assert!(find("remote-fs.target.requires/net.mount").is_some());
+    assert_eq!(problems.len(), 2);
+    // What is written loads as it is meant.
+    let tree = Tree::default();
+    for it in &generated {
+        match it {
+            Generated::File { path, text } => {
+                tree.file(&format!("/run/systemd/generator/{path}"), text);
+            }
+            Generated::Link { path, target } => {
+                tree.link(&format!("/run/systemd/generator/{path}"), target);
+            }
+        }
+    }
+    let unit = tree.load("srv-my\\x20files.mount");
+    assert_eq!(unit.load, Load::Loaded);
+    assert!(unit.notices.is_empty(), "{:?}", unit.notices);
+    assert!(matches!(&unit.body, Body::Mount(mount) if mount.place == "/srv/my files"));
+}
+
+#[test]
+fn mount_options_are_flags_or_for_the_filesystem() {
+    use unit::mount::{options, Options, BIND, READ_ONLY, RECURSIVE, REMOUNT};
+    let parsed = |flags, propagation, data: &str| {
+        Some(Options {
+            flags,
+            propagation,
+            data: data.to_string(),
+        })
+    };
+    assert_eq!(options("defaults"), parsed(0, 0, ""));
+    assert_eq!(options(""), parsed(0, 0, ""));
+    assert_eq!(
+        options("ro,nofail,x-systemd.automount,size=25%,mode=0755,_netdev,comment=a"),
+        parsed(READ_ONLY, 0, "size=25%,mode=0755")
+    );
+    assert_eq!(options("ro,rw,remount,bind"), parsed(REMOUNT | BIND, 0, ""));
+    assert_eq!(
+        options("rbind,rshared"),
+        parsed(BIND | RECURSIVE, 1 << 20 | RECURSIVE, "")
+    );
+    assert_eq!(
+        options("context=\"a,b\",ro"),
+        parsed(READ_ONLY, 0, "context=\"a,b\"")
+    );
+    assert_eq!(options("loop"), None);
+}
+
+#[test]
+fn consoles_get_a_login() {
+    let links = generate::getty("tty0 ttyS0\n");
+    assert_eq!(links.len(), 1);
+    assert!(matches!(&links[0], Generated::Link { path, .. }
+        if path == "getty.target.wants/serial-getty@ttyS0.service"));
+}

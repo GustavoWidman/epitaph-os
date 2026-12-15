@@ -1,0 +1,317 @@
+//! Finding a unit's files: the search path and its precedence, drop-ins,
+//! templates, aliases, masks and the `.wants` and `.requires` directories.
+
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
+use crate::config::{Dep, Load, Source, Unit};
+use crate::name::{Kind, Name};
+use crate::specifier::Host;
+
+/// The directories unit files are in, the first winning. What generators
+/// write comes before, between and after the units people and packages wrote.
+pub const SEARCH_PATH: [&str; 8] = [
+    "/run/systemd/generator.early",
+    "/etc/systemd/system",
+    "/run/systemd/system",
+    "/run/systemd/generator",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+    "/run/systemd/generator.late",
+];
+
+/// The filesystem as the loader needs it.
+pub trait Files {
+    /// The text of a file, following links. `None` if there is none.
+    fn read(&self, path: &str) -> Option<String>;
+    /// The names in a directory, or none if it does not exist.
+    fn list(&self, path: &str) -> Vec<String>;
+    /// Where a symbolic link points, if `path` is one.
+    fn link(&self, path: &str) -> Option<String>;
+}
+
+pub struct Loader<F> {
+    files: F,
+    host: Host,
+    paths: Vec<String>,
+    index: OnceCell<Index>,
+}
+
+/// What the search path holds, read once.
+struct Index {
+    /// Each name in any directory, with the directories that have it, in
+    /// search order.
+    entries: HashMap<String, Vec<usize>>,
+    /// The name a unit's link points at.
+    alias_of: HashMap<String, String>,
+    /// The names linked to a unit.
+    aliases: HashMap<String, Vec<String>>,
+}
+
+impl<F: Files> Loader<F> {
+    pub fn new(files: F, host: Host, paths: Vec<String>) -> Loader<F> {
+        Loader {
+            files,
+            host,
+            paths,
+            index: OnceCell::new(),
+        }
+    }
+
+    pub fn files(&self) -> &F {
+        &self.files
+    }
+
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+
+    /// Forgets what the directories held, as `daemon-reload` asks.
+    pub fn rescan(&mut self) {
+        self.index = OnceCell::new();
+    }
+
+    fn index(&self) -> &Index {
+        self.index.get_or_init(|| {
+            let mut index = Index {
+                entries: HashMap::new(),
+                alias_of: HashMap::new(),
+                aliases: HashMap::new(),
+            };
+            for (dir, path) in self.paths.iter().enumerate() {
+                for name in self.files.list(path) {
+                    index.entries.entry(name).or_default().push(dir);
+                }
+            }
+            for (name, dirs) in &index.entries {
+                let Some(unit) = Name::parse(name) else {
+                    continue;
+                };
+                let path = format!("{}/{name}", self.paths[dirs[0]]);
+                let Some(target) = self.files.link(&path) else {
+                    continue;
+                };
+                let target = target.rsplit('/').next().unwrap_or_default();
+                // A link to a file of another name is an alias when that name
+                // is a unit here too, of the same type and shape.
+                let same_shape = Name::parse(target).is_some_and(|other| {
+                    other.kind() == unit.kind()
+                        && other.stem().contains('@') == unit.stem().contains('@')
+                });
+                if target != name && same_shape && index.entries.contains_key(target) {
+                    index.alias_of.insert(name.clone(), target.to_string());
+                }
+            }
+            let mut pairs: Vec<_> = index.alias_of.keys().cloned().collect();
+            pairs.sort_unstable();
+            for name in pairs {
+                let target = resolve(&index.alias_of, &name);
+                index.aliases.entry(target).or_default().push(name);
+            }
+            index
+        })
+    }
+
+    /// The names of every unit with a file, templates included, sorted.
+    pub fn known(&self) -> Vec<Name> {
+        let mut names: Vec<Name> = self
+            .index()
+            .entries
+            .keys()
+            .filter_map(|name| Name::parse(name))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The name a unit goes by when `name` is an alias of it.
+    pub fn canonical(&self, name: &Name) -> Name {
+        let aliases = &self.index().alias_of;
+        if aliases.contains_key(name.as_str()) {
+            let target = resolve(aliases, name.as_str());
+            let target = Name::new(&target);
+            return match target.is_template() {
+                true => self.default_instance(&target).unwrap_or(target),
+                false => target,
+            };
+        }
+        let through_template = || {
+            let template = name.template()?;
+            let target = aliases
+                .contains_key(template.as_str())
+                .then(|| resolve(aliases, template.as_str()))?;
+            Name::new(&target).with_instance(name.instance()?)
+        };
+        through_template().unwrap_or_else(|| name.clone())
+    }
+
+    fn default_instance(&self, template: &Name) -> Option<Name> {
+        let unit = self.load(template);
+        template.with_instance(unit.install.default_instance.as_deref()?)
+    }
+
+    /// Whether `name` has a file of its own or of its template.
+    pub fn exists(&self, name: &Name) -> bool {
+        let entries = &self.index().entries;
+        let name = self.canonical(name);
+        entries.contains_key(name.as_str())
+            || name
+                .template()
+                .is_some_and(|template| entries.contains_key(template.as_str()))
+    }
+
+    /// Reads a unit by its canonical name.
+    pub fn load(&self, name: &Name) -> Unit {
+        let index = self.index();
+        let mut fragment = None;
+        for file in std::iter::once(name.clone()).chain(name.template()) {
+            let Some(dirs) = index.entries.get(file.as_str()) else {
+                continue;
+            };
+            let path = format!("{}/{file}", self.paths[dirs[0]]);
+            match self.read(&path) {
+                Some(text) if !text.is_empty() => fragment = Some(Source { path, text }),
+                // A link to /dev/null or an empty file.
+                Some(_) => return Unit::failed(name.clone(), Load::Masked),
+                None => continue,
+            }
+            break;
+        }
+        let names = self.names(name);
+        let drop_ins = self.drop_ins(&names);
+        // These always exist. A target such as `time-set.target` exists only
+        // when someone ships it, though ordering against it is harmless.
+        let built_in = matches!(name.kind(), Kind::Device | Kind::Slice);
+        if fragment.is_none() && drop_ins.is_empty() && !built_in {
+            return Unit::failed(name.clone(), Load::NotFound);
+        }
+        let mut unit = Unit::parse(name.clone(), fragment.as_ref(), &drop_ins, &self.host);
+        unit.aliases = names
+            .iter()
+            .filter(|other| *other != name && !other.is_template())
+            .cloned()
+            .collect();
+        for (suffix, dep) in [
+            ("wants", Dep::Wants),
+            ("requires", Dep::Requires),
+            ("upholds", Dep::Upholds),
+        ] {
+            for wanted in self.linked(&names, suffix, name) {
+                unit.add_dep(dep, wanted);
+            }
+        }
+        unit
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        if self.files.link(path).as_deref() == Some("/dev/null") {
+            return Some(String::new());
+        }
+        self.files.read(path)
+    }
+
+    /// Every name whose drop-ins and `.wants` apply to `name`: itself, its
+    /// aliases, and the templates of each.
+    fn names(&self, name: &Name) -> Vec<Name> {
+        let aliases = &self.index().aliases;
+        let mut names = vec![name.clone()];
+        let named = |name: &Name| aliases.get(name.as_str()).into_iter().flatten();
+        names.extend(named(name).filter_map(|alias| Name::parse(alias)));
+        if let (Some(template), Some(instance)) = (name.template(), name.instance()) {
+            for alias in named(&template) {
+                names.extend(Name::parse(alias).and_then(|alias| alias.with_instance(instance)));
+            }
+        }
+        let templates: Vec<Name> = names.iter().filter_map(Name::template).collect();
+        names.extend(templates);
+        names.dedup();
+        names
+    }
+
+    /// The drop-ins of `names`, in the order they apply: by file name, each
+    /// from the first directory that has it.
+    fn drop_ins(&self, names: &[Name]) -> Vec<Source> {
+        let entries = &self.index().entries;
+        let mut dirs: Vec<String> = Vec::new();
+        for name in names {
+            dirs.push(format!("{name}.d"));
+            // `a-b-c.service` also takes `a-b-.service.d` and `a-.service.d`.
+            let suffix = name.kind().suffix();
+            let prefix = name.prefix();
+            let dashes = prefix.rmatch_indices('-').map(|(at, _)| at);
+            dirs.extend(
+                dashes
+                    .filter(|at| *at + 1 < prefix.len())
+                    .map(|at| format!("{}.{suffix}.d", &prefix[..=at])),
+            );
+        }
+        dirs.push(format!("{}.d", names[0].kind().suffix()));
+        let mut found: HashMap<String, String> = HashMap::new();
+        for dir in dirs {
+            for &root in entries.get(&dir).into_iter().flatten() {
+                let path = format!("{}/{dir}", self.paths[root]);
+                for file in self.files.list(&path) {
+                    if file.ends_with(".conf") {
+                        let path = format!("{path}/{file}");
+                        found.entry(file).or_insert(path);
+                    }
+                }
+            }
+        }
+        let mut files: Vec<(String, String)> = found.into_iter().collect();
+        files.sort_unstable();
+        files
+            .into_iter()
+            .filter_map(|(_, path)| {
+                let text = self.read(&path)?;
+                Some(Source { path, text }).filter(|source| !source.text.is_empty())
+            })
+            .collect()
+    }
+
+    /// The units linked from the `.wants` or like directories of `names`. A
+    /// template there stands for the instance of `name`.
+    fn linked(&self, names: &[Name], suffix: &str, name: &Name) -> Vec<Name> {
+        let entries = &self.index().entries;
+        let mut linked = Vec::new();
+        for owner in names {
+            let dir = format!("{owner}.{suffix}");
+            for &root in entries.get(&dir).into_iter().flatten() {
+                let path = format!("{}/{dir}", self.paths[root]);
+                let mut files = self.files.list(&path);
+                files.sort_unstable();
+                for file in files {
+                    let Some(mut wanted) = Name::parse(&file) else {
+                        continue;
+                    };
+                    if wanted.is_template() {
+                        let instance = name.instance().unwrap_or_default();
+                        match wanted.with_instance(instance) {
+                            Some(instance) if !instance.is_template() => wanted = instance,
+                            _ => continue,
+                        }
+                    }
+                    let masked =
+                        self.files.link(&format!("{path}/{file}")).as_deref() == Some("/dev/null");
+                    if !masked {
+                        linked.push(wanted);
+                    }
+                }
+            }
+        }
+        linked
+    }
+}
+
+/// Follows aliases to the end, or to where they turn in a circle.
+fn resolve(alias_of: &HashMap<String, String>, name: &str) -> String {
+    let mut current = name;
+    for _ in 0..alias_of.len() {
+        match alias_of.get(current) {
+            Some(target) => current = target,
+            None => break,
+        }
+    }
+    current.to_string()
+}

@@ -15,6 +15,7 @@ members = [
   "crates/nvme",
   "crates/scsi",
   "crates/tty",
+  "crates/unit",
   "crates/vfs",
   "crates/virtio",
   "crates/xtask",

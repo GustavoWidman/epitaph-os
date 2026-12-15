@@ -1,0 +1,110 @@
+//! Mount options as mount(2) takes them: flags and the filesystem's own.
+
+pub const READ_ONLY: u64 = 1;
+pub const REMOUNT: u64 = 1 << 5;
+pub const BIND: u64 = 1 << 12;
+pub const RECURSIVE: u64 = 1 << 14;
+
+/// Each option, the flags it sets, and the flags it clears.
+const OPTIONS: [(&str, u64, u64); 31] = [
+    ("ro", READ_ONLY, 0),
+    ("rw", 0, READ_ONLY),
+    ("nosuid", 1 << 1, 0),
+    ("suid", 0, 1 << 1),
+    ("nodev", 1 << 2, 0),
+    ("dev", 0, 1 << 2),
+    ("noexec", 1 << 3, 0),
+    ("exec", 0, 1 << 3),
+    ("sync", 1 << 4, 0),
+    ("async", 0, 1 << 4),
+    ("remount", REMOUNT, 0),
+    ("mand", 1 << 6, 0),
+    ("nomand", 0, 1 << 6),
+    ("dirsync", 1 << 7, 0),
+    ("nosymfollow", 1 << 8, 0),
+    ("noatime", 1 << 10, 0),
+    ("atime", 0, 1 << 10),
+    ("nodiratime", 1 << 11, 0),
+    ("diratime", 0, 1 << 11),
+    ("bind", BIND, 0),
+    ("rbind", BIND | RECURSIVE, 0),
+    ("move", 1 << 13, 0),
+    ("silent", 1 << 15, 0),
+    ("loud", 0, 1 << 15),
+    ("relatime", 1 << 21, 0),
+    ("norelatime", 0, 1 << 21),
+    ("strictatime", 1 << 24, 0),
+    ("nostrictatime", 0, 1 << 24),
+    ("lazytime", 1 << 25, 0),
+    ("nolazytime", 0, 1 << 25),
+    ("defaults", 0, 0),
+];
+
+/// How mounts below reach this one and back, which mount(2) sets in a call
+/// of its own.
+const PROPAGATION: [(&str, u64); 4] = [
+    ("unbindable", 1 << 17),
+    ("private", 1 << 18),
+    ("slave", 1 << 19),
+    ("shared", 1 << 20),
+];
+
+/// Options for the programs that read fstab, which the kernel never sees.
+const FOR_PROGRAMS: [&str; 12] = [
+    "_netdev", "auto", "fail", "group", "noauto", "nofail", "nogroup", "noowner", "nouser",
+    "owner", "user", "users",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub flags: u64,
+    /// The flags of a second call, or 0.
+    pub propagation: u64,
+    /// What is left for the filesystem.
+    pub data: String,
+}
+
+/// Sorts comma-separated options. `None` if one of them needs the `mount`
+/// program, as `loop` does.
+pub fn options(text: &str) -> Option<Options> {
+    let mut options = Options::default();
+    let mut data: Vec<&str> = Vec::new();
+    for option in split(text) {
+        let key = option.split('=').next().unwrap_or(option);
+        if let Some((_, set, clear)) = OPTIONS.iter().find(|(name, ..)| *name == option) {
+            options.flags = options.flags & !clear | set;
+        } else if let Some(propagation) = propagation(option) {
+            options.propagation = propagation;
+        } else if key == "loop" || key == "offset" || key == "sizelimit" {
+            return None;
+        } else if !(option.is_empty()
+            || FOR_PROGRAMS.contains(&key)
+            || key == "comment"
+            || key.starts_with("x-")
+            || key.starts_with("X-"))
+        {
+            data.push(option);
+        }
+    }
+    options.data = data.join(",");
+    Some(options)
+}
+
+fn propagation(option: &str) -> Option<u64> {
+    let find = |name: &str| PROPAGATION.iter().find(|(known, _)| *known == name);
+    match find(option) {
+        Some((_, flag)) => Some(*flag),
+        None => find(option.strip_prefix('r')?).map(|(_, flag)| flag | RECURSIVE),
+    }
+}
+
+/// Splits at the commas outside double quotes, which a security label may
+/// hold.
+fn split(text: &str) -> Vec<&str> {
+    let mut quoted = false;
+    text.split(|c| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    })
+    .collect()
+}

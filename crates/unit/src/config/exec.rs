@@ -1,0 +1,1021 @@
+//! The execution environment of a unit's processes: the settings
+//! `systemd.exec(5)` describes.
+
+use super::{flag, list, number, span, Outcome, Scope};
+use crate::value::{self, Usec, INFINITY, SEC};
+use crate::{seccomp, words};
+
+/// A command line of `ExecStart=` and its siblings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    /// The path of the program, or a bare name to look up.
+    pub program: String,
+    /// Every argument, `argv[0]` first, with variables not yet expanded.
+    pub arguments: Vec<String>,
+    /// `-`: a failure counts as success.
+    pub ignore_failure: bool,
+    /// `:`: variables are not expanded.
+    pub literal: bool,
+    pub privileges: Privileges,
+}
+
+/// How many entries a unit's processes may add to the log in how long.
+/// Nothing is refused if either is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogRate {
+    pub interval: Usec,
+    pub burst: u32,
+}
+
+impl Default for LogRate {
+    fn default() -> LogRate {
+        LogRate {
+            interval: 30 * SEC,
+            burst: 10_000,
+        }
+    }
+}
+
+/// How much of the unit's confinement a command runs under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Privileges {
+    Unit,
+    /// `!`: without the unit's user, groups and capabilities.
+    NoUser,
+    /// `+`: without any of it.
+    Full,
+}
+
+/// Adds the command lines of `value` to `commands`; an empty value drops
+/// those before it.
+pub(super) fn commands(
+    commands: &mut Vec<Command>,
+    value: &str,
+    scope: &Scope<'_>,
+) -> Result<Outcome, String> {
+    if value.is_empty() {
+        commands.clear();
+        return Ok(Outcome::Applied);
+    }
+    let mut words = words::Words::new(value);
+    let mut line: Vec<String> = Vec::new();
+    let mut added = Vec::new();
+    loop {
+        let word = words.next_word().map_err(|error| error.to_string())?;
+        match word {
+            Some(word) if word.text != ";" || !word.bare => {
+                line.push(scope.expand(&word.text)?);
+            }
+            separator => {
+                if !line.is_empty() {
+                    added.push(command(std::mem::take(&mut line))?);
+                }
+                if separator.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    commands.extend(added);
+    Ok(Outcome::Applied)
+}
+
+fn command(mut line: Vec<String>) -> Result<Command, String> {
+    let first = line.remove(0);
+    let mut command = Command {
+        program: String::new(),
+        arguments: Vec::new(),
+        ignore_failure: false,
+        literal: false,
+        privileges: Privileges::Unit,
+    };
+    let mut named = false;
+    let mut shell = false;
+    let mut path = first.as_str();
+    while let Some(prefix) = path.chars().next().filter(|c| "-@:+!|".contains(*c)) {
+        match prefix {
+            '-' => command.ignore_failure = true,
+            '@' => named = true,
+            ':' => command.literal = true,
+            '+' => command.privileges = Privileges::Full,
+            '|' => shell = true,
+            _ => command.privileges = Privileges::NoUser,
+        }
+        path = &path[1..];
+    }
+    if shell {
+        let script = std::iter::once(path.to_string())
+            .chain(line)
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        command.program = "/bin/sh".to_string();
+        command.arguments = vec!["-sh".to_string()];
+        if !script.is_empty() {
+            command.arguments.extend(["-c".to_string(), script]);
+        }
+        return Ok(command);
+    }
+    let valid = path.starts_with('/') || !path.contains('/');
+    if path.is_empty() || !valid {
+        return Err(format!(
+            "neither a program's name nor an absolute path: {first}"
+        ));
+    }
+    command.program = path.to_string();
+    if named {
+        if line.is_empty() {
+            return Err("@ needs a second word, the name to run as".to_string());
+        }
+    } else {
+        line.insert(0, path.to_string());
+    }
+    command.arguments = line;
+    Ok(command)
+}
+
+/// Where a standard stream goes or comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stream {
+    /// For output, where the stream before it goes: standard error follows
+    /// standard output, and output an input that is a terminal or a socket.
+    Inherit,
+    Null,
+    Journal,
+    /// The journal and the kernel log.
+    Kmsg,
+    Console,
+    Tty,
+    Socket,
+    /// A descriptor of a socket unit, by name.
+    Named(String),
+    File(String),
+    Append(String),
+    Truncate(String),
+    Data,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryKind {
+    Runtime,
+    State,
+    Cache,
+    Logs,
+    Configuration,
+}
+
+impl DirectoryKind {
+    pub const ALL: [DirectoryKind; 5] = [
+        DirectoryKind::Runtime,
+        DirectoryKind::State,
+        DirectoryKind::Cache,
+        DirectoryKind::Logs,
+        DirectoryKind::Configuration,
+    ];
+
+    pub fn root(self) -> &'static str {
+        match self {
+            DirectoryKind::Runtime => "/run",
+            DirectoryKind::State => "/var/lib",
+            DirectoryKind::Cache => "/var/cache",
+            DirectoryKind::Logs => "/var/log",
+            DirectoryKind::Configuration => "/etc",
+        }
+    }
+
+    pub fn variable(self) -> &'static str {
+        match self {
+            DirectoryKind::Runtime => "RUNTIME_DIRECTORY",
+            DirectoryKind::State => "STATE_DIRECTORY",
+            DirectoryKind::Cache => "CACHE_DIRECTORY",
+            DirectoryKind::Logs => "LOGS_DIRECTORY",
+            DirectoryKind::Configuration => "CONFIGURATION_DIRECTORY",
+        }
+    }
+
+    /// The status a service exits with when its directory cannot be made.
+    pub fn exit_status(self) -> i32 {
+        match self {
+            DirectoryKind::Runtime => 233,
+            DirectoryKind::State => 238,
+            DirectoryKind::Cache => 239,
+            DirectoryKind::Logs => 240,
+            DirectoryKind::Configuration => 241,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Directories {
+    /// Each directory under the kind's root, and the links to it.
+    pub names: Vec<(String, Vec<String>)>,
+    pub mode: u32,
+}
+
+impl Default for Directories {
+    fn default() -> Self {
+        Directories {
+            names: Vec::new(),
+            mode: 0o755,
+        }
+    }
+}
+
+/// `RuntimeDirectoryPreserve=`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preserve {
+    #[default]
+    No,
+    Yes,
+    Restart,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Credential {
+    /// The contents of a file, or of what a socket there sends.
+    Load {
+        id: String,
+        path: String,
+    },
+    Set {
+        id: String,
+        value: Vec<u8>,
+    },
+}
+
+/// The resource limits by their `Limit*=` names, in the order of
+/// `RLIMIT_*`, which is the same on every architecture Epitaph runs on.
+pub const LIMITS: [&str; 16] = [
+    "CPU",
+    "FSIZE",
+    "DATA",
+    "STACK",
+    "CORE",
+    "RSS",
+    "NPROC",
+    "NOFILE",
+    "MEMLOCK",
+    "AS",
+    "LOCKS",
+    "SIGPENDING",
+    "MSGQUEUE",
+    "NICE",
+    "RTPRIO",
+    "RTTIME",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    /// `RLIMIT_*`.
+    pub resource: u32,
+    pub soft: u64,
+    pub hard: u64,
+}
+
+const CAPABILITIES: [&str; 41] = [
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_KILL",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_SETPCAP",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_NET_BROADCAST",
+    "CAP_NET_ADMIN",
+    "CAP_NET_RAW",
+    "CAP_IPC_LOCK",
+    "CAP_IPC_OWNER",
+    "CAP_SYS_MODULE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_CHROOT",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_PACCT",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_BOOT",
+    "CAP_SYS_NICE",
+    "CAP_SYS_RESOURCE",
+    "CAP_SYS_TIME",
+    "CAP_SYS_TTY_CONFIG",
+    "CAP_MKNOD",
+    "CAP_LEASE",
+    "CAP_AUDIT_WRITE",
+    "CAP_AUDIT_CONTROL",
+    "CAP_SETFCAP",
+    "CAP_MAC_OVERRIDE",
+    "CAP_MAC_ADMIN",
+    "CAP_SYSLOG",
+    "CAP_WAKE_ALARM",
+    "CAP_BLOCK_SUSPEND",
+    "CAP_AUDIT_READ",
+    "CAP_PERFMON",
+    "CAP_BPF",
+    "CAP_CHECKPOINT_RESTORE",
+];
+
+/// Every capability, as a set with one bit each.
+pub const ALL_CAPABILITIES: u64 = (1 << CAPABILITIES.len()) - 1;
+
+/// The number of a capability named as in `capabilities(7)`.
+pub fn capability(name: &str) -> Option<u32> {
+    CAPABILITIES
+        .iter()
+        .position(|known| known.eq_ignore_ascii_case(name))
+        .map(|number| number as u32)
+}
+
+/// Applies one `CapabilityBoundingSet=` or `AmbientCapabilities=` to `set`,
+/// which is `None` until one did. The first assignment makes the set, with
+/// `~` every capability but the named, later ones add to it or take away,
+/// and an empty one leaves nothing.
+fn capabilities(set: Option<u64>, value: &str) -> Result<u64, String> {
+    let (invert, names) = match value.strip_prefix('~') {
+        Some(names) => (true, names),
+        None => (false, value),
+    };
+    let mut bits = 0;
+    for name in names.split_whitespace() {
+        bits |= 1 << capability(name).ok_or(format!("no such capability: {name}"))?;
+    }
+    Ok(match (set.filter(|_| bits != 0), invert) {
+        (None, true) => ALL_CAPABILITIES & !bits,
+        (None, false) => bits,
+        (Some(set), true) => set & !bits,
+        (Some(set), false) => set | bits,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkingDirectory {
+    pub path: String,
+    /// `-`: start in `/` if it does not exist.
+    pub optional: bool,
+}
+
+/// `SystemCallFilter=` as written: names and `@groups`, an allow list unless
+/// the first assignment starts with `~`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallFilter {
+    pub deny_list: bool,
+    /// Each entry, whether a later `~` takes it away again, and the error
+    /// its calls fail with.
+    pub entries: Vec<FilterEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterEntry {
+    pub name: String,
+    pub inverted: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exec {
+    pub working_directory: Option<WorkingDirectory>,
+    pub user: Option<String>,
+    pub group: Option<String>,
+    pub supplementary_groups: Vec<String>,
+    pub dynamic_user: bool,
+    pub environment: Vec<(String, String)>,
+    /// Each file, and whether it may be missing.
+    pub environment_files: Vec<(String, bool)>,
+    pub pass_environment: Vec<String>,
+    /// Names, or `NAME=value` pairs, that the process does not get.
+    pub unset_environment: Vec<String>,
+    /// Where to look a bare program name up, before the default path.
+    pub search_path: Vec<String>,
+    pub umask: u32,
+    pub limits: Vec<Limit>,
+    pub nice: Option<i32>,
+    pub oom_score_adjust: Option<i32>,
+    /// The bounding set, if the unit narrows it.
+    pub bounding: Option<u64>,
+    pub ambient: u64,
+    pub no_new_privileges: bool,
+    pub call_filter: Option<CallFilter>,
+    /// The error filtered calls fail with instead of `SIGSYS`.
+    pub call_error: Option<String>,
+    /// `SystemCallArchitectures=native`.
+    pub native_calls_only: bool,
+    pub stdin: Stream,
+    pub stdin_data: Vec<u8>,
+    pub stdout: Stream,
+    pub stderr: Stream,
+    pub tty_path: String,
+    pub tty_reset: bool,
+    pub tty_hangup: bool,
+    pub syslog_identifier: Option<String>,
+    /// The priority of lines without one of their own.
+    pub syslog_level: u8,
+    pub syslog_prefix: bool,
+    pub log_level_max: u8,
+    pub log_rate: LogRate,
+    pub directories: [Directories; 5],
+    pub runtime_preserve: Preserve,
+    pub credentials: Vec<Credential>,
+    pub ignore_sigpipe: bool,
+    pub slice: Option<String>,
+    pub io_class: Option<i32>,
+    pub io_priority: i32,
+}
+
+impl Default for Exec {
+    fn default() -> Self {
+        Exec {
+            working_directory: None,
+            user: None,
+            group: None,
+            supplementary_groups: Vec::new(),
+            dynamic_user: false,
+            environment: Vec::new(),
+            environment_files: Vec::new(),
+            pass_environment: Vec::new(),
+            unset_environment: Vec::new(),
+            search_path: Vec::new(),
+            umask: 0o022,
+            limits: Vec::new(),
+            nice: None,
+            oom_score_adjust: None,
+            bounding: None,
+            ambient: 0,
+            no_new_privileges: false,
+            call_filter: None,
+            call_error: None,
+            native_calls_only: false,
+            stdin: Stream::Null,
+            stdin_data: Vec::new(),
+            stdout: Stream::Inherit,
+            stderr: Stream::Inherit,
+            tty_path: "/dev/console".to_string(),
+            tty_reset: false,
+            tty_hangup: false,
+            syslog_identifier: None,
+            syslog_level: 6,
+            syslog_prefix: true,
+            log_level_max: 7,
+            log_rate: LogRate::default(),
+            directories: Default::default(),
+            runtime_preserve: Preserve::No,
+            credentials: Vec::new(),
+            ignore_sigpipe: true,
+            slice: None,
+            io_class: None,
+            io_priority: 4,
+        }
+    }
+}
+
+/// The settings that confine a process with namespaces, control-group
+/// controllers or filters the manager does not set up. The service runs
+/// without them, as it does on a Linux without namespaces.
+pub const NOT_APPLIED: &[&str] = &[
+    "CPUAccounting",
+    "CPUAffinity",
+    "CPUQuota",
+    "CPUSchedulingPolicy",
+    "CPUSchedulingPriority",
+    "CPUSchedulingResetOnFork",
+    "CPUWeight",
+    "ConfigurationDirectoryQuota",
+    "CoredumpFilter",
+    "CoredumpReceive",
+    "DelegateNamespaces",
+    "DeviceAllow",
+    "DevicePolicy",
+    "DisableControllers",
+    "ExecPaths",
+    "IOAccounting",
+    "IODeviceWeight",
+    "IOReadBandwidthMax",
+    "IOReadIOPSMax",
+    "IOWeight",
+    "IOWriteBandwidthMax",
+    "IOWriteIOPSMax",
+    "IPAccounting",
+    "IPAddressAllow",
+    "IPAddressDeny",
+    "IPCNamespacePath",
+    "InaccessiblePaths",
+    "KeyringMode",
+    "LockPersonality",
+    "LogExtraFields",
+    "LogFilterPatterns",
+    "ManagedOOMMemoryPressure",
+    "ManagedOOMPreference",
+    "ManagedOOMSwap",
+    "MemoryAccounting",
+    "MemoryDenyWriteExecute",
+    "MemoryHigh",
+    "MemoryLow",
+    "MemoryMax",
+    "MemoryMin",
+    "MemoryPressureThresholdSec",
+    "MemoryPressureWatch",
+    "MemorySwapMax",
+    "MountFlags",
+    "NUMAPolicy",
+    "NoExecPaths",
+    "PAMName",
+    "PrivateBPF",
+    "PrivateDevices",
+    "PrivateIPC",
+    "PrivateMounts",
+    "PrivateNetwork",
+    "PrivatePIDs",
+    "PrivateTmp",
+    "PrivateUsers",
+    "ProcSubset",
+    "ProtectClock",
+    "ProtectControlGroups",
+    "ProtectHome",
+    "ProtectHostname",
+    "ProtectKernelLogs",
+    "ProtectKernelModules",
+    "ProtectKernelTunables",
+    "ProtectProc",
+    "ProtectSystem",
+    "ReadOnlyPaths",
+    "ReadWritePaths",
+    "RemoveIPC",
+    "RestrictAddressFamilies",
+    "RestrictFileSystems",
+    "RestrictNamespaces",
+    "RestrictNetworkInterfaces",
+    "RestrictRealtime",
+    "RestrictSUIDSGID",
+    "SecureBits",
+    "SocketBindAllow",
+    "SocketBindDeny",
+    "StartupCPUWeight",
+    "StartupIOWeight",
+    "SystemCallLog",
+    "TTYColumns",
+    "TTYRows",
+    "TTYVTDisallocate",
+    "TasksAccounting",
+    "TasksMax",
+    "TimerSlackNSec",
+    "UserNamespacePath",
+    "UtmpIdentifier",
+    "UtmpMode",
+];
+
+/// The settings that change what files, networks or identities a process
+/// sees. Running without them would run a different service, so the unit
+/// does not load.
+const REFUSED: &[&str] = &[
+    "AppArmorProfile",
+    "BindPaths",
+    "BindReadOnlyPaths",
+    "ExtensionDirectories",
+    "ExtensionImages",
+    "ImportCredentialEncrypted",
+    "LoadCredentialEncrypted",
+    "LogNamespace",
+    "MountImages",
+    "NetworkNamespacePath",
+    "Personality",
+    "RootDirectory",
+    "RootDirectoryStartOnly",
+    "RootEphemeral",
+    "RootHash",
+    "RootImage",
+    "RootVerity",
+    "SELinuxContext",
+    "SetCredentialEncrypted",
+    "SmackProcessLabel",
+    "TemporaryFileSystem",
+];
+
+impl Exec {
+    /// Settles the standard streams that no setting named: output goes to the
+    /// journal, unless the input is something that it can go to as well.
+    pub(super) fn settle_streams(&mut self) {
+        if self.stdin == Stream::Null && !self.stdin_data.is_empty() {
+            self.stdin = Stream::Data;
+        }
+        let inherits = matches!(self.stdin, Stream::Tty | Stream::Socket | Stream::Named(_));
+        if self.stdout == Stream::Inherit && !inherits {
+            self.stdout = Stream::Journal;
+        }
+    }
+
+    /// Applies `key`, if it is one of the execution environment's.
+    pub(super) fn set(
+        &mut self,
+        key: &str,
+        value: &str,
+        scope: &Scope<'_>,
+    ) -> Result<Outcome, String> {
+        if NOT_APPLIED.binary_search(&key).is_ok() {
+            return Ok(if asks_nothing(value) {
+                Outcome::Applied
+            } else {
+                Outcome::NotApplied
+            });
+        }
+        if REFUSED.contains(&key) {
+            if asks_nothing(value) {
+                return Ok(Outcome::Applied);
+            }
+            return Ok(Outcome::Refused(format!("{key}= is not supported")));
+        }
+        if let Some(limit) = key.strip_prefix("Limit") {
+            if let Some(resource) = LIMITS.iter().position(|name| *name == limit) {
+                return self.limit(resource as u32, value);
+            }
+        }
+        for (index, kind) in DirectoryKind::ALL.into_iter().enumerate() {
+            let name = directory_key(kind);
+            if key == name {
+                return self.directory(index, value, scope);
+            }
+            if key.strip_prefix(name) == Some("Mode") {
+                self.directories[index].mode = value::mode(value).ok_or("not a file mode")?;
+                return Ok(Outcome::Applied);
+            }
+        }
+        match key {
+            "WorkingDirectory" => {
+                let value = scope.expand(value)?;
+                let (optional, path) = match value.strip_prefix('-') {
+                    Some(path) => (true, path),
+                    None => (false, value.as_str()),
+                };
+                self.working_directory = match path {
+                    "" => None,
+                    path if path.starts_with('/') || path == "~" => Some(WorkingDirectory {
+                        path: path.to_string(),
+                        optional,
+                    }),
+                    _ => return Err("not an absolute path".to_string()),
+                };
+            }
+            "User" => self.user = account(value, scope)?,
+            "Group" => self.group = account(value, scope)?,
+            "SupplementaryGroups" => {
+                if value.is_empty() {
+                    self.supplementary_groups.clear();
+                }
+                for group in value.split_whitespace() {
+                    self.supplementary_groups.extend(account(group, scope)?);
+                }
+            }
+            "DynamicUser" => self.dynamic_user = flag(value)?,
+            "Environment" => {
+                if value.is_empty() {
+                    self.environment.clear();
+                }
+                for word in words::split(value).map_err(|error| error.to_string())? {
+                    let word = scope.expand(&word)?;
+                    let (name, value) = words::variable(&word)
+                        .ok_or_else(|| format!("not a variable assignment: {word}"))?;
+                    self.environment.push((name.to_string(), value.to_string()));
+                }
+            }
+            "EnvironmentFile" => {
+                let value = scope.expand(value)?;
+                match value.strip_prefix('-') {
+                    _ if value.is_empty() => self.environment_files.clear(),
+                    Some(path) => self.environment_files.push((path.to_string(), true)),
+                    None => self.environment_files.push((value, false)),
+                }
+            }
+            "PassEnvironment" => list(&mut self.pass_environment, value, scope)?,
+            "UnsetEnvironment" => list(&mut self.unset_environment, value, scope)?,
+            "ExecSearchPath" => {
+                if value.is_empty() {
+                    self.search_path.clear();
+                }
+                for path in value.split(':').filter(|path| !path.is_empty()) {
+                    self.search_path.push(scope.expand(path)?);
+                }
+            }
+            "UMask" => self.umask = value::mode(value).ok_or("not a file mode")?,
+            "Nice" => self.nice = Some(number(value, -20, 19)?),
+            "OOMScoreAdjust" => self.oom_score_adjust = Some(number(value, -1000, 1000)?),
+            "IOSchedulingClass" => {
+                self.io_class = Some(match value {
+                    "0" | "none" => 0,
+                    "1" | "realtime" => 1,
+                    "2" | "best-effort" => 2,
+                    "3" | "idle" => 3,
+                    _ => return Err("not an I/O scheduling class".to_string()),
+                });
+            }
+            "IOSchedulingPriority" => {
+                self.io_priority = number(value, 0, 7)?;
+                self.io_class.get_or_insert(2);
+            }
+            "CapabilityBoundingSet" => {
+                self.bounding = Some(capabilities(self.bounding, value)?);
+            }
+            "AmbientCapabilities" => {
+                let set = Some(self.ambient).filter(|set| *set != 0);
+                self.ambient = capabilities(set, value)?;
+            }
+            "NoNewPrivileges" => self.no_new_privileges = flag(value)?,
+            "SystemCallFilter" => return self.filter(value),
+            "SystemCallErrorNumber" => {
+                self.call_error = match value {
+                    "" | "kill" => None,
+                    _ if seccomp::errno(value).is_some() => Some(value.to_string()),
+                    _ => return Err("not an error number".to_string()),
+                };
+            }
+            "SystemCallArchitectures" => match value {
+                "" => self.native_calls_only = false,
+                "native" => self.native_calls_only = true,
+                _ => return Ok(Outcome::NotApplied),
+            },
+            "StandardInput" => {
+                self.stdin = match value {
+                    "null" | "" => Stream::Null,
+                    "tty" | "tty-force" | "tty-fail" => Stream::Tty,
+                    "data" => Stream::Data,
+                    _ => stream(value, scope)?,
+                };
+            }
+            "StandardInputText" => {
+                if value.is_empty() {
+                    self.stdin_data.clear();
+                } else {
+                    let words = words::split(&format!("\"{}\"", value.replace('"', "\\\"")))
+                        .map_err(|error| error.to_string())?;
+                    self.stdin_data
+                        .extend(scope.expand(&words.concat())?.bytes());
+                    self.stdin_data.push(b'\n');
+                }
+            }
+            "StandardInputData" => {
+                if value.is_empty() {
+                    self.stdin_data.clear();
+                }
+                self.stdin_data.extend(base64(value).ok_or("not Base64")?);
+            }
+            "StandardOutput" => self.stdout = stream(value, scope)?,
+            "StandardError" => self.stderr = stream(value, scope)?,
+            "TTYPath" => self.tty_path = scope.expand(value)?,
+            "TTYReset" => self.tty_reset = flag(value)?,
+            "TTYVHangup" => self.tty_hangup = flag(value)?,
+            "SyslogIdentifier" => {
+                self.syslog_identifier = Some(scope.expand(value)?).filter(|name| !name.is_empty());
+            }
+            "SyslogLevel" => self.syslog_level = priority(value)?,
+            "SyslogLevelPrefix" => self.syslog_prefix = flag(value)?,
+            "SyslogFacility" => {}
+            "LogLevelMax" => self.log_level_max = priority(value)?,
+            "LogRateLimitIntervalSec" => self.log_rate.interval = span(value)?,
+            "LogRateLimitBurst" => {
+                self.log_rate.burst = value.parse().map_err(|_| "not a number")?;
+            }
+            "RuntimeDirectoryPreserve" => {
+                self.runtime_preserve = match value {
+                    "restart" => Preserve::Restart,
+                    _ if flag(value)? => Preserve::Yes,
+                    _ => Preserve::No,
+                };
+            }
+            "LoadCredential" | "SetCredential" | "ImportCredential" => {
+                return self.credential(key, value, scope);
+            }
+            "IgnoreSIGPIPE" => self.ignore_sigpipe = flag(value)?,
+            "Slice" => self.slice = Some(scope.expand(value)?),
+            // A cgroup tree of the service's own. Every service has the one
+            // cgroup the manager tracks it by, and may divide it.
+            "Delegate" | "DelegateSubgroup" => {}
+            _ => return Ok(Outcome::Unknown),
+        }
+        Ok(Outcome::Applied)
+    }
+
+    fn limit(&mut self, resource: u32, value: &str) -> Result<Outcome, String> {
+        self.limits.retain(|limit| limit.resource != resource);
+        if value.is_empty() {
+            return Ok(Outcome::Applied);
+        }
+        let one = |text: &str| match LIMITS[resource as usize] {
+            "CPU" => value::span(text).map(|span| match span {
+                INFINITY => INFINITY,
+                span => span.div_ceil(SEC),
+            }),
+            "RTTIME" => value::span(text),
+            // `Nice` as a niceness, +5 or -5, stands for 20 minus it.
+            "NICE" if text.starts_with(['+', '-']) => text
+                .parse::<i64>()
+                .ok()
+                .and_then(|nice| u64::try_from(20 - nice).ok()),
+            _ => value::size(text),
+        };
+        let (soft, hard) = value.split_once(':').unwrap_or((value, value));
+        let soft = one(soft).ok_or("not a resource limit")?;
+        let hard = one(hard).ok_or("not a resource limit")?;
+        if soft > hard {
+            return Err("the soft limit is above the hard one".to_string());
+        }
+        self.limits.push(Limit {
+            resource,
+            soft,
+            hard,
+        });
+        Ok(Outcome::Applied)
+    }
+
+    fn directory(
+        &mut self,
+        index: usize,
+        value: &str,
+        scope: &Scope<'_>,
+    ) -> Result<Outcome, String> {
+        let names = &mut self.directories[index].names;
+        if value.is_empty() {
+            names.clear();
+        }
+        for word in words::split(value).map_err(|error| error.to_string())? {
+            let word = scope.expand(&word)?;
+            let mut parts = word.split(':');
+            let path = parts.next().unwrap_or_default().to_string();
+            let link = parts.next().map(str::to_string).into_iter().collect();
+            let safe = !path.is_empty()
+                && !path.starts_with('/')
+                && path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+            if !safe {
+                return Err(format!("not a relative path: {path}"));
+            }
+            names.push((path, link));
+        }
+        Ok(Outcome::Applied)
+    }
+
+    fn credential(&mut self, key: &str, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
+        if value.is_empty() {
+            self.credentials.clear();
+            return Ok(Outcome::Applied);
+        }
+        // A pattern over the credentials given to the whole system, of which
+        // there are none.
+        if key == "ImportCredential" {
+            return Ok(Outcome::Applied);
+        }
+        let (id, rest) = value.split_once(':').unwrap_or((value, ""));
+        let id = scope.expand(id)?;
+        if id.is_empty() || id.contains('/') {
+            return Err("not a credential name".to_string());
+        }
+        self.credentials.push(if key == "SetCredential" {
+            let words = words::split(&format!("\"{}\"", rest.replace('"', "\\\"")))
+                .map_err(|error| error.to_string())?;
+            Credential::Set {
+                id,
+                value: words.concat().into_bytes(),
+            }
+        } else {
+            let path = scope.expand(if rest.is_empty() { &id } else { rest })?;
+            Credential::Load { id, path }
+        });
+        Ok(Outcome::Applied)
+    }
+
+    fn filter(&mut self, value: &str) -> Result<Outcome, String> {
+        let (inverted, names) = match value.strip_prefix('~') {
+            Some(names) => (true, names),
+            None => (false, value),
+        };
+        if names.trim().is_empty() && !inverted {
+            self.call_filter = None;
+            return Ok(Outcome::Applied);
+        }
+        let filter = self.call_filter.get_or_insert(CallFilter {
+            deny_list: inverted,
+            entries: Vec::new(),
+        });
+        let mut unknown = Vec::new();
+        for word in names.split_whitespace() {
+            let (name, error) = match word.split_once(':') {
+                Some((name, error)) => (name, Some(error.to_string())),
+                None => (word, None),
+            };
+            let takes = |error: &String| error == "kill" || seccomp::errno(error).is_some();
+            if error.as_ref().is_some_and(|error| !takes(error)) {
+                return Err(format!("{word}: not an error number"));
+            }
+            if !seccomp::is_known(name) {
+                if name.starts_with('@') {
+                    return Err(format!("no group {name}"));
+                }
+                unknown.push(name);
+                continue;
+            }
+            filter.entries.push(FilterEntry {
+                name: name.to_string(),
+                inverted: inverted != filter.deny_list,
+                error,
+            });
+        }
+        // Filters are written for every architecture there is, and name
+        // calls that others have.
+        match unknown.is_empty() {
+            true => Ok(Outcome::Applied),
+            false => Ok(Outcome::Partly(format!(
+                "no such calls: {}",
+                unknown.join(" ")
+            ))),
+        }
+    }
+}
+
+fn directory_key(kind: DirectoryKind) -> &'static str {
+    match kind {
+        DirectoryKind::Runtime => "RuntimeDirectory",
+        DirectoryKind::State => "StateDirectory",
+        DirectoryKind::Cache => "CacheDirectory",
+        DirectoryKind::Logs => "LogsDirectory",
+        DirectoryKind::Configuration => "ConfigurationDirectory",
+    }
+}
+
+/// Whether a value leaves a setting off, so that not applying it loses
+/// nothing.
+fn asks_nothing(value: &str) -> bool {
+    value.is_empty()
+        || value::boolean(value) == Some(false)
+        || matches!(value, "inherit" | "default" | "auto" | "all" | "infinity")
+}
+
+/// A user or group by name or number. An account that does not exist fails
+/// when the service starts.
+fn account(value: &str, scope: &Scope<'_>) -> Result<Option<String>, String> {
+    let name = scope.expand(value)?;
+    let valid = name
+        .bytes()
+        .all(|byte| byte > b' ' && !b":/\x7f".contains(&byte))
+        && !name.starts_with('-');
+    if !valid {
+        return Err(format!("not a user or group name: {name}"));
+    }
+    Ok(Some(name).filter(|name| !name.is_empty()))
+}
+
+fn stream(value: &str, scope: &Scope<'_>) -> Result<Stream, String> {
+    let path = |path: &str| {
+        let path = scope.expand(path)?;
+        if path.starts_with('/') {
+            Ok(path)
+        } else {
+            Err("not an absolute path".to_string())
+        }
+    };
+    Ok(match value {
+        "inherit" | "" => Stream::Inherit,
+        "null" => Stream::Null,
+        "tty" => Stream::Tty,
+        "journal" | "syslog" => Stream::Journal,
+        "kmsg" => Stream::Kmsg,
+        "journal+console" | "syslog+console" | "kmsg+console" => Stream::Console,
+        "socket" | "fd" => Stream::Socket,
+        _ => match value.split_once(':') {
+            Some(("file", rest)) => Stream::File(path(rest)?),
+            Some(("append", rest)) => Stream::Append(path(rest)?),
+            Some(("truncate", rest)) => Stream::Truncate(path(rest)?),
+            Some(("fd", name)) => Stream::Named(name.to_string()),
+            _ => return Err("not a standard stream".to_string()),
+        },
+    })
+}
+
+/// The syslog priorities, in order.
+pub const PRIORITIES: [&str; 8] = [
+    "emerg", "alert", "crit", "err", "warning", "notice", "info", "debug",
+];
+
+/// A syslog priority by name or number.
+pub fn priority(value: &str) -> Result<u8, String> {
+    PRIORITIES
+        .iter()
+        .position(|name| *name == value)
+        .or_else(|| value.parse().ok().filter(|level| *level < 8))
+        .map(|level| level as u8)
+        .ok_or_else(|| "not a log priority".to_string())
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut decoded = Vec::new();
+    let (mut buffer, mut bits) = (0u32, 0);
+    for byte in text.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
+        if byte == b'=' {
+            break;
+        }
+        let digit = DIGITS.iter().position(|known| *known == byte)?;
+        buffer = buffer << 6 | digit as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push((buffer >> bits) as u8);
+        }
+    }
+    Some(decoded)
+}
