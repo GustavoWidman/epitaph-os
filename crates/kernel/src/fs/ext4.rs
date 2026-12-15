@@ -63,8 +63,8 @@ use abi::{Errno, FallocFlags, Timespec};
 use cred::FILE_CAPS_XATTR;
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
-    Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, Page, PageSet,
-    RenameMode, SetAttr, TimeSet, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
+    ahead::Reads, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, Page,
+    PageSet, RenameMode, SetAttr, TimeSet, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
     XATTR_REPLACE,
 };
 
@@ -84,10 +84,6 @@ const PAGE: u64 = PAGE_SIZE as u64;
 /// Files whose writeback is in flight at once.
 const WRITEBACK_WAVE: usize = 64;
 const EXT4_SUPER_MAGIC: i64 = 0xef53;
-/// The first read-ahead window of a sequential reader, and the largest,
-/// in pages.
-const WINDOW_FIRST: u64 = 32;
-const WINDOW_MAX: u64 = 256;
 /// The aligned cluster of pages a fault reads.
 const FAULT_CLUSTER: u64 = 32;
 /// How long a change waits in memory before the flusher commits it, as
@@ -1089,17 +1085,6 @@ impl FileSystem for Ext4Fs {
     }
 }
 
-/// Where a sequential reader of a file is, to size its read-ahead.
-#[derive(Default)]
-struct Readahead {
-    /// The page after the last one read.
-    next: u64,
-    /// The pages the next read-ahead takes; 0 before a sequential run.
-    window: u64,
-    /// The end of what read-ahead has started.
-    frontier: u64,
-}
-
 /// Page-aligned kernel memory that direct I/O moves file data through,
 /// so every page of it is one frame the disk can reach.
 struct Bounce {
@@ -1283,7 +1268,7 @@ struct Node {
     /// and `fdatasync` commit only when the file needs it.
     changed: AtomicU64,
     data_changed: AtomicU64,
-    readahead: SpinLock<Readahead>,
+    reads: SpinLock<Reads>,
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
     names: SpinLock<BTreeMap<Vec<u8>, Option<u32>>>,
@@ -1336,7 +1321,7 @@ impl Node {
             writeback: Mutex::new(()),
             changed: AtomicU64::new(sequence),
             data_changed: AtomicU64::new(sequence),
-            readahead: SpinLock::new(Readahead::default()),
+            reads: SpinLock::new(Reads::default()),
             names: SpinLock::new(BTreeMap::new()),
             io: RwLock::new(()),
             writable_maps: AtomicUsize::new(0),
@@ -1711,37 +1696,6 @@ impl Node {
         }
     }
 
-    /// The read-ahead for a read of pages `first..=last`: the range to read
-    /// and wait for, and the range to start reading without waiting.
-    fn plan(&self, first: u64, last: u64) -> (Range<u64>, Option<Range<u64>>) {
-        let mut ra = self.readahead.lock();
-        if last + 1 == ra.next {
-            // Another piece of the page the last read ended in.
-            return (first..last + 1, None);
-        }
-        let sequential = first == ra.next || first + 1 == ra.next;
-        ra.next = last + 1;
-        if !sequential {
-            ra.window = 0;
-            ra.frontier = 0;
-            return (first..last + 1, None);
-        }
-        if ra.window == 0 {
-            ra.window = WINDOW_FIRST.max(last + 1 - first);
-            ra.frontier = first + ra.window;
-            return (first..ra.frontier, None);
-        }
-        // Keep a window in flight beyond the pages this read needs.
-        if ra.frontier < last + 1 + ra.window {
-            let start = ra.frontier.max(last + 1);
-            ra.frontier = start + ra.window;
-            let ahead = start..ra.frontier;
-            ra.window = (ra.window * 2).min(WINDOW_MAX);
-            return (first..last + 1, Some(ahead));
-        }
-        (first..last + 1, None)
-    }
-
     /// Reads up to `len` bytes at `offset`, handing `sink` each page's
     /// piece straight from the page, with no lock held.
     fn read_pieces(
@@ -1757,7 +1711,7 @@ impl Node {
         }
         let len = len.min((size - offset) as usize);
         let (first, last) = (offset / PAGE, (offset + len as u64 - 1) / PAGE);
-        let (wanted, ahead) = self.plan(first, last);
+        let (wanted, ahead) = self.reads.lock().plan(first, last);
         if let Some(ahead) = ahead {
             // A page read ahead that fails fails its own reader later.
             let _ = self.load(ahead);
