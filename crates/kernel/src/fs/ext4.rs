@@ -1415,7 +1415,11 @@ impl Node {
     /// and wait for, and the range to start reading without waiting.
     fn plan(&self, first: u64, last: u64) -> (Range<u64>, Option<Range<u64>>) {
         let mut ra = self.readahead.lock();
-        let sequential = first == ra.next || (first == 0 && ra.next == 0);
+        if last + 1 == ra.next {
+            // Another piece of the page the last read ended in.
+            return (first..last + 1, None);
+        }
+        let sequential = first == ra.next || first + 1 == ra.next;
         ra.next = last + 1;
         if !sequential {
             ra.window = 0;
