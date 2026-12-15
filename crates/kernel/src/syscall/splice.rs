@@ -160,7 +160,10 @@ fn copy_to(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> 
     let file = output.file;
     let offset = output.offset.as_ref().map(|offset| offset.value);
     let len = write_room(file, offset, len as u64)? as usize;
-    writing(file, || copy(input, output, len, nonblocking))
+    let moved = writing(file, || copy(input, output, len, nonblocking))?;
+    input.file.accessed(moved);
+    file.modified(moved);
+    Ok(moved)
 }
 
 /// Copies from a file that is not a pipe: the output writes each piece

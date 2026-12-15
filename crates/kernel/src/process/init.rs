@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, User},
-    exec, fs, kprintln,
+    exec, fs, inotify, kprintln,
     percpu::CpuSet,
     sched,
 };
@@ -24,6 +24,7 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 /// for it with `TIOCSCTTY`.
 pub fn start_init() {
     let vfs = fs::init();
+    inotify::init();
     let number = pid::allocate().expect("no process has taken an id");
     let birth = Birth {
         parent: alloc::sync::Weak::new(),
