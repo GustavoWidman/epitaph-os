@@ -796,6 +796,7 @@ constants! {
     SO_PEERCRED = 17;
     SO_RCVLOWAT = 18;
     SO_SNDLOWAT = 19;
+    SO_PEERNAME = 28;
     SO_ACCEPTCONN = 30;
     SO_PEERSEC = 31;
     SO_SNDBUFFORCE = 32;

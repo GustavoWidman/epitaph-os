@@ -14,7 +14,12 @@ use landlock::Net as Ports;
 use net::{tcp::Info, Bytes};
 use vfs::OpenFile;
 
-use super::{event::open, filter, net::Name, Result};
+use super::{
+    event::open,
+    filter,
+    net::{Name, OptionRoom},
+    Result,
+};
 use crate::{
     inet::{
         self,
@@ -482,13 +487,16 @@ pub fn getsockname(socket: Socket, address: u64, length: u64) -> Result {
     Ok(0)
 }
 
+fn peer_address(socket: &Socket) -> Result<SocketAddr> {
+    match socket {
+        Socket::Tcp(socket) => socket.peer_address(),
+        Socket::Udp(socket) => socket.peer_address(),
+        Socket::Raw(socket) => socket.peer_address(),
+    }
+}
+
 pub fn getpeername(socket: Socket, address: u64, length: u64) -> Result {
-    let peer = match &socket {
-        Socket::Tcp(socket) => socket.peer_address()?,
-        Socket::Udp(socket) => socket.peer_address()?,
-        Socket::Raw(socket) => socket.peer_address()?,
-    };
-    write_address(socket.family(), address, length, peer)?;
+    write_address(socket.family(), address, length, peer_address(&socket)?)?;
     Ok(0)
 }
 
@@ -498,19 +506,6 @@ pub fn shutdown(socket: Socket, how: u32) -> Result {
         Socket::Udp(socket) => socket.shutdown(how)?,
         Socket::Raw(_) => return Err(Errno::ENOTCONN),
     }
-    Ok(0)
-}
-
-/// Writes an option value cut to the length at `length`, and the length
-/// written back.
-pub(super) fn write_option(value: u64, length: u64, bytes: &[u8]) -> Result {
-    let room: i32 = uaccess::read(length)?;
-    if room < 0 {
-        return Err(Errno::EINVAL);
-    }
-    let copied = bytes.len().min(room as usize);
-    uaccess::copy_to_user(value, &bytes[..copied])?;
-    uaccess::write(length, &(copied as u32))?;
     Ok(0)
 }
 
@@ -558,7 +553,7 @@ fn buffers(socket: &Socket) -> (usize, usize) {
     )
 }
 
-pub fn getsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u64) -> Result {
+pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Result {
     let filter = || match &socket {
         Socket::Tcp(socket) => socket.filter(),
         Socket::Udp(socket) => socket.filter(),
@@ -566,7 +561,11 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u64
     };
     if level == SocketOption::SOL_SOCKET.0 {
         if let Some(bytes) = filter::option(name, filter) {
-            return write_option(value, length, &bytes);
+            return room.fill(&bytes);
+        }
+        if SocketOption(name) == SocketOption::SO_PEERNAME {
+            let (bytes, length) = encode(socket.family(), peer_address(&socket)?);
+            return room.name(&bytes[..length]);
         }
     }
     let options = common(&socket);
@@ -667,7 +666,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u64
         }
         _ => return Err(Errno::EOPNOTSUPP),
     };
-    write_option(value, length, &bytes)
+    room.fill(&bytes)
 }
 
 /// `struct tcp_info` of Linux 6.x.

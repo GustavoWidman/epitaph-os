@@ -351,6 +351,9 @@ values! {
 
     IORING_FIXED_FD_NO_CLOEXEC: u32 = 1 << 0;
 
+    SOCKET_URING_OP_GETSOCKOPT: u32 = 2;
+    SOCKET_URING_OP_SETSOCKOPT: u32 = 3;
+
     IORING_NOP_INJECT_RESULT: u32 = 1 << 0;
     IORING_NOP_FILE: u32 = 1 << 1;
     IORING_NOP_FIXED_FILE: u32 = 1 << 2;
@@ -450,6 +453,9 @@ values! {
     IORING_RESTRICTION_SQE_FLAGS_ALLOWED: u16 = 2;
     IORING_RESTRICTION_SQE_FLAGS_REQUIRED: u16 = 3;
 }
+
+/// Of Linux 7.0, which is newer than the headers the rest is checked against.
+pub const SOCKET_URING_OP_GETSOCKNAME: u32 = 5;
 
 macro_rules! operations {
     ($($name:ident)*) => {
