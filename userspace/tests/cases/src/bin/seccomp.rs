@@ -4,10 +4,11 @@
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Barrier};
+use std::time::{Duration, Instant};
 
 use cases::identity::*;
-use cases::raw::{call, Sys, EACCES, EFAULT, EINVAL, ENOMEM, ENOSYS, EOPNOTSUPP, ESRCH};
+use cases::raw::{at, call, text, Sys, EACCES, EFAULT, EINVAL, ENOMEM, ENOSYS, EOPNOTSUPP, ESRCH};
 use cases::sys;
 
 const PR_GET_SECCOMP: u64 = 21;
@@ -435,6 +436,64 @@ fn threads() {
     });
 }
 
+/// What [`PROGRAM`] ends with when it runs as root under a filter of the
+/// user who ran it.
+const DECEIVED: i32 = 42;
+const DECEIVE: &str = "deceive";
+
+/// A thread spreads a filter while another runs a set-user-ID program. The
+/// program gets the filter or root, never both: with a filter that makes
+/// calls fail, or look as if they had not, a user could steer it.
+fn spread_into_execve() {
+    const ROUNDS: u32 = 60;
+    cases::identity::install(PROGRAM, 0, 0, 0o4755);
+    let round = |delay: Option<Duration>| {
+        let child = sys::spawn(|| {
+            become_user(1000, 1000, &[]);
+            let (ready, wait) = mpsc::channel();
+            let start = Arc::new(Barrier::new(2));
+            let started = start.clone();
+            std::thread::spawn(move || {
+                no_new_privs();
+                let _ = ready.send(());
+                started.wait();
+                if let Some(delay) = delay {
+                    let begun = Instant::now();
+                    while begun.elapsed() < delay {
+                        std::hint::spin_loop();
+                    }
+                    let _ = install(TSYNC, &only(Sys::getpid, ERRNO | 98));
+                }
+                std::thread::park();
+            });
+            let _ = wait.recv();
+            let (program, argument) = (text(PROGRAM), text(DECEIVE));
+            let argv = [at(&program), at(&argument), 0];
+            let envp = [0u64];
+            start.wait();
+            let failed = call(
+                Sys::execve,
+                [at(&program), argv.as_ptr() as u64, envp.as_ptr() as u64],
+            );
+            cases::fail(format!("execve: {failed:?}"));
+        });
+        sys::wait(child)
+    };
+    let begun = Instant::now();
+    expect(round(None), 0, "the program with no filter");
+    let whole = begun.elapsed();
+    for at in 0..ROUNDS {
+        let status = round(Some(whole * at / ROUNDS));
+        // A kernel may also end a process it finds in between.
+        if status != 0 && sys::term_signal(status) != Some(SIGKILL) {
+            cases::fail(match sys::exit_code(status) {
+                Some(DECEIVED) => format!("round {at}: a user's filter holds a program of root"),
+                _ => format!("round {at}: the program ended with status {status:#x}"),
+            });
+        }
+    }
+}
+
 fn strict() {
     let under = |then: fn()| {
         let child = sys::spawn(|| {
@@ -467,6 +526,11 @@ fn strict() {
 
 fn main() {
     // `execve` runs this program again under a filter.
+    if std::env::args().nth(1).as_deref() == Some(DECEIVE) {
+        let root = Identity::own().uids[1] == 0;
+        let deceived = root && getpid().is_err();
+        std::process::exit(if deceived { DECEIVED } else { 0 });
+    }
     if std::env::args().nth(1).is_some() {
         let errno = getpid().err().unwrap_or(0);
         println!("execve: {errno}");
@@ -477,6 +541,7 @@ fn main() {
     traps();
     inheritance();
     threads();
+    spread_into_execve();
     strict();
     let _ = fs::remove_file(PROGRAM);
 }

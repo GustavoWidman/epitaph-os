@@ -1,11 +1,15 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{cell::Cell, sync::atomic::Ordering};
 
-use abi::{AtFlags, Errno, AT_FDCWD};
+use abi::{AtFlags, Errno, Signal, AT_FDCWD};
 use cred::{Cred, Executed, FileCaps, FILE_CAPS_XATTR};
 use vfs::{Access, Caller, MountFlags, OpenFile, S_ISGID, S_ISUID};
 
-use super::{current, signal, Mm, Process, Thread};
+use super::{
+    current,
+    signal::{self, SI_KERNEL},
+    Mm, Process, Thread,
+};
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded},
@@ -28,6 +32,7 @@ pub fn execve(
     frame: &mut TrapFrame,
 ) -> Result<(), Errno> {
     current().thread().check_exec_limit()?;
+    let confined = current().thread().no_new_privs();
     let Program {
         image,
         executed: Executed { cred, secure },
@@ -41,6 +46,13 @@ pub fn execve(
 
     let old = thread.cred();
     let gained = old.changes_identity(&cred);
+    // Another thread may have spread its filter to this one, and
+    // `no_new_privs` with it, after the program's privileges were worked
+    // out. It must not run with both, and the process is past going on.
+    if gained && !confined && thread.no_new_privs() {
+        let _ = signal::send_process(process, signal::info(Signal::SIGKILL, SI_KERNEL));
+        return Err(Errno::EPERM);
+    }
     let dumpable = readable && !gained && old.euid == old.uid && old.egid == old.gid;
     process
         .controls
