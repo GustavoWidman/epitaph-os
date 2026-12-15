@@ -100,7 +100,7 @@ fn write_cpu(out: &mut dyn Write, cpu: &PerCpu) -> fmt::Result {
         "Epitaph cpu {} runs task {}, {} queued, {} sleeping",
         cpu.id,
         current.id().as_u64(),
-        sched.queue.len(),
+        sched.queue.len() + sched.realtime.len(),
         sched.sleepers.len(),
     )
 }

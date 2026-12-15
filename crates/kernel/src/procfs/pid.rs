@@ -3,10 +3,10 @@
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::fmt::Write;
 
-use ::cgroup::number;
 use abi::{Errno, OpenFlags, Signal};
 use cred::Capability;
 use vfs::{FdTable, OpenFile, Result};
+use ::{cgroup::number, sched::Scheduling};
 
 use super::{
     memory::{self, Sizes},
@@ -323,10 +323,11 @@ fn state(process: &Process) -> (char, &'static str) {
 fn stat(pid: Pid) -> Result<String> {
     with_thread(pid, |process, thread| {
         let group = process.group();
-        let (threads, nice) = process.with_threads(|threads| {
-            let nice = threads.first().map_or(0, |task| task.nice());
-            (threads.len(), nice)
+        let (threads, scheduling) = process.with_threads(|threads| {
+            let first = threads.first().map(|task| task.scheduling());
+            (threads.len(), first.unwrap_or(Scheduling::DEFAULT))
         });
+        let (nice, realtime) = (i32::from(scheduling.nice), i32::from(scheduling.priority));
         let comm = String::from_utf8_lossy(&thread.comm()).into_owned();
         let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
         let sizes = Sizes::of(&mm);
@@ -359,13 +360,17 @@ fn stat(pid: Pid) -> Result<String> {
             user_hz_ticks(own.time.system),
             user_hz_ticks(children.time.user),
             user_hz_ticks(children.time.system),
-            20 + nice,
+            match realtime {
+                0 => 20 + nice,
+                _ => -1 - realtime,
+            },
             sizes.mapped * PAGE_SIZE as u64,
         );
         let _ = writeln!(
             out,
-            " {} 0 0 0 0 0 0 0 0 0 0 0 0 {exit_signal} 0 0 0 0 0 0 0 0 0 {} {} {} {} 0",
+            " {} 0 0 0 0 0 0 0 0 0 0 0 0 {exit_signal} 0 {realtime} {} 0 0 0 0 0 0 {} {} {} {} 0",
             u64::MAX,
+            scheduling.policy.number(),
             args.start,
             args.end,
             env.start,

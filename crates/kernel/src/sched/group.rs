@@ -287,14 +287,36 @@ fn weighed(place: Option<&Place>) -> Option<&Arc<Group>> {
 impl CpuSched {
     /// Queues `task`, which comes to this CPU to run.
     pub(super) fn add(&mut self, task: Arc<Task>) {
+        if task.rank().is_realtime() {
+            return self.add_realtime(task);
+        }
         task.clone().in_place(|place| {
             self.queue.join(weighed(place), task.is_busy());
             self.queue.push(weighed(place), task);
         });
     }
 
+    /// Counts `task`, which this CPU runs, after it left as something else.
+    pub(super) fn join(&mut self, task: &Task) {
+        if !task.rank().is_realtime() {
+            task.in_place(|place| self.queue.join(weighed(place), task.is_busy()));
+        }
+    }
+
+    /// Takes `task`, which waits here, out of the queue.
+    pub(super) fn remove(&mut self, task: &Arc<Task>) -> Option<Arc<Task>> {
+        let is = |other: &Task| ptr::eq(other, Arc::as_ptr(task));
+        match task.rank().is_realtime() {
+            true => self.take_realtime(is),
+            false => task.in_place(|place| self.queue.remove(weighed(place), is)),
+        }
+    }
+
     /// Queues `task`, which this CPU ran and will go on with.
     pub(super) fn requeue(&mut self, task: Arc<Task>) {
+        if task.rank().is_realtime() {
+            return self.requeue_realtime(task);
+        }
         task.clone()
             .in_place(|place| self.queue.push(weighed(place), task));
     }
@@ -307,6 +329,9 @@ impl CpuSched {
     /// `task`, which this CPU ran, has nothing to run any more, or not
     /// here.
     pub(super) fn leave(&mut self, task: &Task, now: Instant) {
+        if task.rank().is_realtime() {
+            return self.leave_realtime();
+        }
         task.in_place(|place| {
             let group = weighed(place);
             self.queue.leave(group, task.is_busy());
@@ -320,6 +345,9 @@ impl CpuSched {
 
     /// Counts the `spent` nanoseconds of `task` for its groups.
     pub(super) fn charge_groups(&mut self, task: &Task, spent: u64) {
+        if task.rank().is_realtime() {
+            return self.charge_realtime(task, spent);
+        }
         task.in_place(|place| {
             self.queue.charge(weighed(place), spent);
             let Some(place) = place else {
@@ -329,6 +357,16 @@ impl CpuSched {
             for group in place.weighed.iter().flat_map(Group::limits) {
                 let left = &group.parts[self.id].left;
                 left.fetch_sub(spent as i64, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// Counts the `spent` nanoseconds of `task` for its group, and nothing
+    /// else.
+    pub(super) fn count_group(&self, task: &Task, spent: u64) {
+        task.in_place(|place| {
+            if let Some(place) = place {
+                place.group.parts[self.id].time.ran(spent);
             }
         });
     }
@@ -345,6 +383,10 @@ impl CpuSched {
     /// Works out when the time of `current` is over, which this `cpu`
     /// runs. If it is, the task stops on its way back to user mode.
     pub(super) fn ration(&mut self, cpu: &PerCpu, current: &Task, now: Instant) {
+        if current.rank().is_realtime() {
+            self.runs_out = None;
+            return;
+        }
         let left = current.in_place(|place| {
             let limits = weighed(place).into_iter().flat_map(Group::limits);
             limits
@@ -380,14 +422,11 @@ pub fn set_place(task: &Arc<Task>, place: Option<Place>) {
             sched.charge(task, now);
             sched.leave(task, now);
         } else if task.state() == State::Runnable {
-            queued = task.in_place(|place| {
-                let is = |other: &Task| ptr::eq(other, Arc::as_ptr(task));
-                sched.queue.remove(weighed(place), is)
-            });
+            queued = sched.remove(task);
         }
         task.change_place(place);
         if runs {
-            task.in_place(|place| sched.queue.join(weighed(place), task.is_busy()));
+            sched.join(task);
             // Its next tick finds out what limits the task has now.
             sched.runs_out = None;
         } else if let Some(task) = queued {

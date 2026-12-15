@@ -5,6 +5,7 @@ use core::{
     time::Duration,
 };
 
+use ::sched::{Policy, Scheduling};
 use cgroup::cpu::{Limit, Settings};
 
 use super::{check, Test, TestResult};
@@ -113,9 +114,21 @@ fn cpu_time_split() -> TestResult {
 const MOVED: usize = 6;
 const MOVES: u64 = 12_000;
 
+/// Gives `task` a policy and a priority.
+fn set_policy(task: &Arc<Task>, policy: Policy, priority: u8) {
+    let set = sched::set_scheduling(task, |now| {
+        Ok(Scheduling {
+            policy,
+            priority,
+            ..now
+        })
+    });
+    set.expect("any change is fine");
+}
+
 /// Threads that run, wait and sleep while others move them between groups
-/// and change what those may use. Every group counts right in the end, and
-/// has all that ran in it.
+/// and CPUs, and change their policies and what the groups may use. Every
+/// group counts right in the end, and has all that ran in it.
 fn moves_between_groups() -> TestResult {
     let outer = Group::new(u64::MAX - 1, None);
     let inner = Group::new(u64::MAX, Some(outer.clone()));
@@ -131,9 +144,18 @@ fn moves_between_groups() -> TestResult {
         None,
         place(&inner, &outer),
     ];
+    let policies = [
+        (Policy::Other, 0),
+        (Policy::RoundRobin, 10),
+        (Policy::Idle, 0),
+        (Policy::Fifo, 20),
+        (Policy::Batch, 0),
+    ];
     let over = Arc::new(AtomicBool::new(false));
     let join = Join::new();
     let mut tasks = Vec::new();
+    // Those that move others go before them, or would wait for them.
+    set_policy(&sched::current(), Policy::Fifo, 99);
     for number in 0..MOVED {
         let over = over.clone();
         tasks.push(join.spawn_on(CpuSet::ALL, move || {
@@ -156,9 +178,20 @@ fn moves_between_groups() -> TestResult {
         let (tasks, places, outer, inner) =
             (tasks.clone(), places.clone(), outer.clone(), inner.clone());
         movers.spawn(move || {
+            set_policy(&sched::current(), Policy::Fifo, 99);
             for step in 0..MOVES {
                 let at = (step * (mover + 3)) as usize;
-                sched::set_place(&tasks[at % MOVED], places[at / MOVED % 4].clone());
+                let task = &tasks[at % MOVED];
+                sched::set_place(task, places[at / MOVED % 4].clone());
+                let (policy, priority) = policies[at / 7 % policies.len()];
+                set_policy(task, policy, priority);
+                if step.is_multiple_of(16) {
+                    let cpus = match step.is_multiple_of(32) {
+                        true => CpuSet::ALL,
+                        false => CpuSet(1 << (at % percpu::online().iter().count())),
+                    };
+                    sched::set_affinity(task, cpus);
+                }
                 if step.is_multiple_of(64) {
                     let quota = step.is_multiple_of(128).then_some(1000);
                     let limit = Limit {
@@ -168,14 +201,19 @@ fn moves_between_groups() -> TestResult {
                     let shares = 10 + step as u32;
                     outer.configure(Settings { shares, limit });
                     inner.configure(Settings { shares, limit });
-                    sched::yield_now();
+                    sched::sleep(Duration::from_micros(50));
                 }
             }
             Ok(())
         })?;
     }
     let moved = movers.wait(2);
-    tasks.iter().for_each(|task| sched::set_place(task, None));
+    for task in &tasks {
+        sched::set_place(task, None);
+        set_policy(task, Policy::Other, 0);
+        sched::set_affinity(task, CpuSet::ALL);
+    }
+    set_policy(&sched::current(), Policy::Other, 0);
     let counts = (outer.tasks(), inner.tasks());
     let (inside, all) = (outer.time().ran + inner.time().ran, ran() - before);
     over.store(true, Ordering::Release);

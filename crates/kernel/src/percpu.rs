@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use core::{
     mem::offset_of,
     ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
 use ::random::Generator;
@@ -51,6 +51,8 @@ pub struct PerCpu {
     /// Set with `need_resched` when a limit of the running task's groups
     /// leaves it no time on this CPU.
     pub(crate) starved: AtomicBool,
+    /// The `Rank` of the running task. It changes under `sched`.
+    pub(crate) rank: AtomicU8,
     pub(crate) current: AtomicPtr<Task>,
     pub(crate) sched: IrqSpinLock<CpuSched>,
     /// TLB shootdown requests from other CPUs, and the user root this CPU
@@ -123,6 +125,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         hardware_id,
         need_resched: AtomicBool::new(false),
         starved: AtomicBool::new(false),
+        rank: AtomicU8::new(0),
         current: AtomicPtr::new(null_mut()),
         sched: IrqSpinLock::new(CpuSched::new(id)),
         tlb: tlb::CpuTlb::new(),

@@ -52,7 +52,7 @@ fn relax() {
     let enabled = CurrentArch::cpu().disable_interrupts();
     CurrentArch::cpu().restore_interrupts(enabled);
     if enabled {
-        crate::sched::yield_now();
+        crate::sched::relax();
     } else {
         core::hint::spin_loop();
     }

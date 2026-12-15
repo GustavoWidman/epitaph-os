@@ -32,7 +32,7 @@ const RLIMIT_AS: usize = 9;
 pub(super) const RLIMIT_SIGPENDING: usize = 11;
 pub const RLIMIT_MSGQUEUE: usize = 12;
 pub const RLIMIT_NICE: usize = 13;
-const RLIMIT_RTPRIO: usize = 14;
+pub const RLIMIT_RTPRIO: usize = 14;
 pub const RLIM_INFINITY: u64 = u64::MAX;
 
 /// The smallest `RLIMIT_CORE` a core file fits in.
