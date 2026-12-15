@@ -83,6 +83,7 @@
           podman
           postgresql
           qemu-utils
+          runc
           shadow
           valkey
         ]);

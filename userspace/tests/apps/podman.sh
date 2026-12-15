@@ -1,6 +1,6 @@
-# podman as root and as an ordinary user, with the overlay storage driver:
-# images from an archive and from a Containerfile, volumes, limits, user
-# namespaces, exec and containers left to run.
+# podman as root and as an ordinary user, with the overlay storage driver and
+# with both crun and runc: images from an archive and from a Containerfile,
+# volumes, limits, user namespaces, exec and containers left to run.
 . /libexec/apps/setup.sh
 
 is() { [ "$2" = "$3" ] || fail "$1: '$2', not '$3'"; }
@@ -107,6 +107,11 @@ mapped="--uidmap 0:100000:1000 --gidmap 0:100000:1000"
 is "a user namespace" "$(podman run --rm --network none $mapped box \
     sh -c 'cat /proc/self/uid_map; stat -c %u:%g /etc/text; touch /new; stat -c %u /new' |
     tr -s ' \n' ' ')" " 0 100000 1000 0:0 0 "
+is "the host's network" "$(podman run --rm --network host box \
+    sh -c 'readlink /proc/self/ns/net')" "$(readlink /proc/self/ns/net)"
+is "runc" "$(podman --runtime "$(command -v runc)" run --rm --network none -m 64m $mapped box \
+    sh -c 'id -u; cat /sys/fs/cgroup/memory.max; touch /new && echo made' | tr '\n' ' ')" \
+    "0 67108864 made "
 
 # A user, whose ids come from newuidmap.
 echo 'user:100000:65536' | tee /etc/subuid > /etc/subgid
