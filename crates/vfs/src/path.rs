@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use core::ops::BitOr;
+use core::ops::{BitOr, Deref};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{Stat, Statx, StatxTimestamp, Timespec};
@@ -16,10 +16,13 @@ use crate::{
 };
 
 /// What a mount does not let its files do, with the values `statfs` shows.
+/// They hold for the one mount: another of the same files may differ.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MountFlags(pub u32);
 
 impl MountFlags {
+    /// Nothing changes through the mount.
+    pub const RDONLY: MountFlags = MountFlags(1);
     /// Programs run without the privileges their set-ID bits and file
     /// capabilities give.
     pub const NOSUID: MountFlags = MountFlags(2);
@@ -40,10 +43,35 @@ impl BitOr for MountFlags {
     }
 }
 
-/// A filesystem attached to the tree.
+/// A filesystem for as long as any mount shows it.
+pub(crate) struct Mounted(Arc<dyn FileSystem>);
+
+impl Mounted {
+    pub(crate) fn new(fs: Arc<dyn FileSystem>) -> Arc<Mounted> {
+        Arc::new(Mounted(fs))
+    }
+}
+
+impl Deref for Mounted {
+    type Target = Arc<dyn FileSystem>;
+    fn deref(&self) -> &Arc<dyn FileSystem> {
+        &self.0
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        self.0.unmounted();
+    }
+}
+
+/// A filesystem, or the part of it under one of its files, attached to the
+/// tree.
 pub(crate) struct Mount {
     pub(crate) id: u64,
-    pub(crate) fs: Arc<dyn FileSystem>,
+    /// Shared with the bind mounts of the same filesystem.
+    pub(crate) fs: Arc<Mounted>,
+    /// What the mount shows at its mount point.
     pub(crate) root: Arc<Dentry>,
     /// Where it is attached; `None` for the root mount and detached ones.
     /// `MS_MOVE` changes it.
@@ -53,12 +81,6 @@ pub(crate) struct Mount {
     pub(crate) detached: bool,
     /// The mount's [`MountFlags`]. `MS_REMOUNT` changes them.
     pub(crate) flags: AtomicU32,
-}
-
-impl Drop for Mount {
-    fn drop(&mut self) {
-        self.fs.unmounted();
-    }
 }
 
 impl Mount {
@@ -79,6 +101,19 @@ impl Mount {
 pub struct Path {
     pub(crate) mount: Arc<Mount>,
     pub(crate) dentry: Arc<Dentry>,
+}
+
+/// The absolute name made of `components`, the last one first.
+fn join(components: &[Vec<u8>]) -> Vec<u8> {
+    if components.is_empty() {
+        return b"/".to_vec();
+    }
+    let mut name = Vec::new();
+    for component in components.iter().rev() {
+        name.push(b'/');
+        name.extend_from_slice(component);
+    }
+    name
 }
 
 pub(crate) const STATX_BASIC_STATS: u32 = 0x7ff;
@@ -121,9 +156,10 @@ impl Path {
         &self.mount.fs
     }
 
-    /// Whether the filesystem the location is in takes no changes.
+    /// Whether the location takes no changes, because of its filesystem or
+    /// of the mount it is seen through.
     pub fn read_only(&self) -> bool {
-        self.mount.fs.read_only()
+        self.mount_flags().contains(MountFlags::RDONLY) || self.mount.fs.read_only()
     }
 
     /// What the mount the location is in does not let its files do.
@@ -156,6 +192,31 @@ impl Path {
         Arc::ptr_eq(&self.dentry, &self.mount.root)
     }
 
+    /// The id of the mount the location's mount sits on; its own for the
+    /// root of the tree.
+    pub fn parent_mount_id(&self) -> u64 {
+        match self.mount.mountpoint() {
+            Some(at) => at.mount.id,
+            None => self.mount.id,
+        }
+    }
+
+    /// The name, within its filesystem, of what the location's mount shows:
+    /// `/` but for a bind mount of something deeper.
+    pub fn mounted_part(&self) -> Vec<u8> {
+        let mut components = Vec::new();
+        let mut at = self.mount.root.clone();
+        while let Some(parent) = at.parent() {
+            components.push(at.name());
+            at = parent;
+        }
+        let mut name = join(&components);
+        if self.mount.root.is_unlinked() {
+            name.extend_from_slice(b"//deleted");
+        }
+        name
+    }
+
     /// The absolute name of this location as a task whose root is `root`
     /// sees it, the way `getcwd` and `/proc/self/fd` print it. A location
     /// outside `root` gets the `(unreachable)` prefix Linux gives it.
@@ -179,22 +240,20 @@ impl Path {
                     }
                 }
             }
-            let parent = at.dentry.parent().expect("a non-root dentry has a parent");
+            // A directory moved out of the part a bind mount shows has no
+            // name through that mount.
+            let Some(parent) = at.dentry.parent() else {
+                reachable = false;
+                break;
+            };
             components.push(at.dentry.name());
             at.dentry = parent;
         }
-        let mut name = Vec::new();
-        if !reachable {
-            name.extend_from_slice(b"(unreachable)");
+        let name = join(&components);
+        if reachable {
+            return name;
         }
-        for component in components.iter().rev() {
-            name.push(b'/');
-            name.extend_from_slice(component);
-        }
-        if name.is_empty() || !reachable && components.is_empty() {
-            name.push(b'/');
-        }
-        name
+        [b"(unreachable)", name.as_slice()].concat()
     }
 
     pub fn stat(&self) -> Stat {

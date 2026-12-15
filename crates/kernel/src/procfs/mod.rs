@@ -6,16 +6,21 @@
 //! `/proc/self` is a link whose target is the caller's pid. The text of a
 //! file is generated whole on every read, from the state at that moment.
 
+mod mounts;
 mod pid;
 mod system;
 
-pub use self::system::{RELEASE, VERSION};
+pub use self::{
+    mounts::changed as mounts_changed,
+    system::{RELEASE, VERSION},
+};
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 
 use abi::{Errno, Timespec};
 use vfs::{
-    Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Path, Result, SetAttr, WriteAt,
+    Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Path, PollHead, Result, SetAttr,
+    WriteAt,
 };
 
 use crate::process::{self, current, Pid};
@@ -80,6 +85,8 @@ enum File {
 enum Link {
     /// `/proc/self`: the caller's pid directory.
     SelfDir,
+    /// `/proc/mounts`: the caller's own table.
+    Mounts,
     Pid(Pid, pid::Link),
     Fd(Pid, i32),
 }
@@ -135,6 +142,7 @@ impl Node {
         match self {
             Node::Dir(Dir::Root) => 1,
             Node::Link(Link::SelfDir) => 2,
+            Node::Link(Link::Mounts) => 3,
             Node::Dir(Dir::Table(table)) => table.id << 8,
             Node::File(File::System { ino, .. }) => ino,
             Node::Dir(Dir::Pid(pid)) => pid_ino(pid, 1),
@@ -214,6 +222,15 @@ impl Inode for ProcInode {
         }
     }
 
+    fn changes(&self) -> Option<(u64, Arc<dyn PollHead>)> {
+        match self.0 {
+            Node::File(File::Pid(_, pid::File::Mounts | pid::File::Mountinfo)) => {
+                Some(mounts::changes())
+            }
+            _ => None,
+        }
+    }
+
     /// Only the truncation of opening a control file for writing, which
     /// changes nothing.
     fn setattr(&self, attr: &SetAttr) -> Result<()> {
@@ -255,6 +272,7 @@ impl Inode for ProcInode {
         let node = match self.0 {
             Node::Dir(Dir::Root) => match name {
                 b"self" => Node::Link(Link::SelfDir),
+                b"mounts" => Node::Link(Link::Mounts),
                 _ => match parse_pid(name) {
                     Some(pid) if process::find(pid).is_some() => Node::Dir(Dir::Pid(pid)),
                     _ => table_entry(&system::ROOT, name)?,
@@ -277,6 +295,7 @@ impl Inode for ProcInode {
         match self.0 {
             Node::Dir(Dir::Root) => {
                 entries.push((b"self".to_vec(), Node::Link(Link::SelfDir)));
+                entries.push((b"mounts".to_vec(), Node::Link(Link::Mounts)));
                 entries.extend(table_entries(&system::ROOT));
                 process::for_each(|process| {
                     let pid = process.pid();
@@ -317,6 +336,7 @@ impl Inode for ProcInode {
     fn readlink(&self) -> Result<Vec<u8>> {
         match self.0 {
             Node::Link(Link::SelfDir) => Ok(format!("{}", current().process().pid()).into_bytes()),
+            Node::Link(Link::Mounts) => Ok(b"self/mounts".to_vec()),
             Node::Link(Link::Pid(pid, link)) => pid::readlink(pid, link),
             Node::Link(Link::Fd(pid, fd)) => pid::fd_target(pid, fd),
             _ => Err(Errno::EINVAL),

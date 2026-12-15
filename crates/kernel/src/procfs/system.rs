@@ -1,20 +1,17 @@
 //! The files about the whole system: `/proc/meminfo`, `/proc/cpuinfo`,
-//! `/proc/stat`, `/proc/mounts`, `/proc/cmdline`, `/proc/partitions`,
-//! `/proc/diskstats`, and the `/proc/sys` tree.
+//! `/proc/stat`, `/proc/cmdline`, `/proc/partitions`, `/proc/diskstats`, and
+//! the `/proc/sys` tree.
 
 use alloc::{format, string::String};
 use core::fmt::Write;
 
 use abi::Timespec;
-use vfs::MountFlags;
 
 use super::{Entry, Table};
 use crate::{
     block,
     fs::{self, devpts},
-    inet, locks, mm, netdev, percpu,
-    process::{self, current},
-    random, sched, time, uts,
+    inet, locks, mm, netdev, percpu, process, random, sched, time, uts,
 };
 
 /// The release `uname` reports.
@@ -31,7 +28,6 @@ pub(super) static ROOT: Table = Table {
         ("loadavg", Entry::File(loadavg)),
         ("locks", Entry::File(locks::table)),
         ("meminfo", Entry::File(meminfo)),
-        ("mounts", Entry::File(mounts)),
         ("net", Entry::Dir(&NET)),
         ("partitions", Entry::File(partitions)),
         ("stat", Entry::File(stat)),
@@ -278,42 +274,7 @@ fn cmdline() -> String {
 }
 
 fn filesystems() -> String {
-    String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tdevpts\n\text4\n")
-}
-
-/// The mounts as the caller sees them from its root.
-fn mounts() -> String {
-    let root = current().thread().fs().root();
-    let mut out = String::new();
-    for mount in fs::vfs().mount_roots() {
-        let at = mount.name_from(&root);
-        // A mount outside the caller's root, such as the initramfs after
-        // `switch_root`, is not shown.
-        if !at.starts_with(b"/") {
-            continue;
-        }
-        let name = mount.filesystem_name();
-        let source = mount.filesystem().source();
-        let mode = if mount.read_only() { "ro" } else { "rw" };
-        let flags = [
-            (MountFlags::NOSUID, ",nosuid"),
-            (MountFlags::NODEV, ",nodev"),
-            (MountFlags::NOEXEC, ",noexec"),
-        ];
-        let options: String = flags
-            .iter()
-            .filter(|(flag, _)| mount.mount_flags().contains(*flag))
-            .map(|&(_, option)| option)
-            .collect();
-        let _ = writeln!(
-            out,
-            "{} {} {name} {mode}{options},relatime{} 0 0",
-            source.as_deref().unwrap_or(name),
-            String::from_utf8_lossy(&at),
-            mount.filesystem().options()
-        );
-    }
-    out
+    String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tdevpts\nnodev\tramfs\nnodev\tsysfs\n\text4\n")
 }
 
 /// Every block device and its size in KiB.

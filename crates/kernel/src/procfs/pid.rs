@@ -7,7 +7,7 @@ use abi::{Errno, Signal};
 use cred::Capability;
 use vfs::{FdTable, OpenFile, Result};
 
-use super::{Dir, File as ProcFile, Link as ProcLink, Node};
+use super::{mounts, Dir, File as ProcFile, Link as ProcLink, Node};
 use crate::{
     mm::{
         user::{Backing, Protection, Sharing, VmaName},
@@ -27,6 +27,8 @@ pub(super) enum File {
     Comm,
     Environ,
     Maps,
+    Mountinfo,
+    Mounts,
     Stat,
     Statm,
     Status,
@@ -41,7 +43,7 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 11] {
+fn names(pid: Pid) -> [(&'static str, Node); 13] {
     [
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
         ("comm", Node::File(ProcFile::Pid(pid, File::Comm))),
@@ -50,6 +52,8 @@ fn names(pid: Pid) -> [(&'static str, Node); 11] {
         ("exe", Node::Link(ProcLink::Pid(pid, Link::Exe))),
         ("fd", Node::Dir(Dir::Fds(pid))),
         ("maps", Node::File(ProcFile::Pid(pid, File::Maps))),
+        ("mountinfo", Node::File(ProcFile::Pid(pid, File::Mountinfo))),
+        ("mounts", Node::File(ProcFile::Pid(pid, File::Mounts))),
         ("root", Node::Link(ProcLink::Pid(pid, Link::Root))),
         ("stat", Node::File(ProcFile::Pid(pid, File::Stat))),
         ("statm", Node::File(ProcFile::Pid(pid, File::Statm))),
@@ -119,6 +123,13 @@ fn mm(pid: Pid) -> Result<Arc<Mm>> {
 
 pub(super) fn files(pid: Pid) -> Result<Arc<FdTable>> {
     with_thread(pid, |_, thread| thread.live_files().ok_or(Errno::ENOENT))
+}
+
+/// What the process sees as the root.
+fn root(pid: Pid) -> Result<vfs::Path> {
+    with_thread(pid, |_, thread| {
+        thread.live_fs().map(|fs| fs.root()).ok_or(Errno::ENOENT)
+    })
 }
 
 /// What the caller sees as the root, to name paths from.
@@ -194,6 +205,8 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
         File::Maps => check_open(pid, file)
             .and_then(|()| maps(pid))
             .map(String::into_bytes),
+        File::Mountinfo => Ok(mounts::info(&root(pid)?).into_bytes()),
+        File::Mounts => Ok(mounts::table(&root(pid)?).into_bytes()),
         File::Stat => stat(pid).map(String::into_bytes),
         File::Statm => {
             let (size, resident) = memory_pages(&*mm(pid)?);
