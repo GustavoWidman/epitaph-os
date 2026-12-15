@@ -12,5 +12,5 @@ publish = false
 panic = "abort"
 opt-level = "s"
 strip = true
-lto = true
+lto = "off"
 codegen-units = 1
