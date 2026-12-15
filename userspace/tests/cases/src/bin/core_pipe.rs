@@ -1,0 +1,269 @@
+//! Core dumps that go to a program, as `core_pattern` with a `|` asks for:
+//! what the program is, what it gets, and how the process waits for it.
+
+use std::ffi::c_int;
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cases::corefile::*;
+use cases::identity::{expect, install, must};
+use cases::memory::{Region, MAP_PRIVATE};
+use cases::raw::{call, Sys};
+use cases::supervise::until;
+use cases::trace::{kill, status_field};
+use cases::{fail, sys};
+
+const PIPE_LIMIT: &str = "/proc/sys/kernel/core_pipe_limit";
+const PROGRAM: &str = "/tmp/core-pipe-program";
+const CORE: &str = "/tmp/core-pipe.core";
+const FACTS: &str = "/tmp/core-pipe.facts";
+const DONE: &str = "/tmp/core-pipe.done";
+const GO: &str = "/tmp/core-pipe.go";
+/// More than a pipe holds.
+const PAGES: usize = 100;
+
+fn there(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
+/// Puts a file there in one go.
+fn leave(path: &str, data: &[u8]) {
+    let draft = format!("{path}.draft");
+    fs::write(&draft, data).unwrap();
+    fs::rename(draft, path).unwrap();
+}
+
+fn clean() {
+    for path in [CORE, FACTS, DONE, GO] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// What the program does that `core_pattern` names.
+fn program(task: &str, arguments: &[String]) {
+    let wait_for_go = || {
+        let start = Instant::now();
+        while !there(GO) && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    match task {
+        "collect" => {
+            let pid: i32 = arguments[0].parse().unwrap();
+            let mut core = Vec::new();
+            std::io::stdin().read_to_end(&mut core).unwrap();
+            let link = |path: String| fs::read_link(path).map(|path| path.display().to_string());
+            let limits = fs::read_to_string("/proc/self/limits").unwrap();
+            let limit = limits.lines().find(|line| line.starts_with("Max core"));
+            let environment: Vec<_> = std::env::vars()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+            let facts = [
+                arguments.join("|"),
+                environment.join(" "),
+                link("/proc/self/cwd".to_owned()).unwrap(),
+                status_field(sys_pid(), "Uid").unwrap().replace('\t', " "),
+                status_field(sys_pid(), "PPid").unwrap(),
+                limit.unwrap().split_whitespace().nth(4).unwrap().to_owned(),
+                fs::read_dir("/proc/self/fd").unwrap().count().to_string(),
+                // None of these is there once the process is gone.
+                link(format!("/proc/{pid}/exe")).unwrap_or_default(),
+                status_field(pid, "CoreDumping").unwrap_or_default(),
+            ];
+            leave(CORE, &core);
+            leave(FACTS, facts.join("\n").as_bytes());
+            thread::sleep(Duration::from_millis(30));
+            leave(DONE, b"");
+        }
+        "ignore" => {}
+        "hold" => {
+            leave(FACTS, b"");
+            wait_for_go();
+        }
+        "wait" => {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+            leave(FACTS, b"");
+            wait_for_go();
+        }
+        _ => leave(DONE, b"what is this?"),
+    }
+}
+
+fn sys_pid() -> sys::Pid {
+    // SAFETY: plain libc call.
+    unsafe { sys::getpid() }
+}
+
+fn abort() -> sys::Pid {
+    sys::spawn(|| {
+        // The limit is about files.
+        limit(0);
+        let memory = Region::anonymous(PAGES, MAP_PRIVATE);
+        memory.number();
+        end_by(SIGABRT)
+    })
+}
+
+fn name_self(name: &str) {
+    const PR_SET_NAME: u64 = 15;
+    let name = cases::raw::text(name);
+    must(
+        call(Sys::prctl, [PR_SET_NAME, cases::raw::at(&name)]),
+        "PR_SET_NAME",
+    );
+}
+
+/// What the program finds, and that the process is there for it to look into
+/// if there is a limit.
+fn collects(limit: u32) {
+    clean();
+    set(PIPE_LIMIT, &limit.to_string());
+    set(PATTERN, &format!("|{PROGRAM} collect %p  %s,%u %e %c %%"));
+    let pid = sys::spawn(|| {
+        cases::corefile::limit(0);
+        name_self("two words");
+        let memory = Region::anonymous(PAGES, MAP_PRIVATE);
+        memory.number();
+        end_by(SIGABRT)
+    });
+    expect(sys::wait(pid), SIGABRT | DUMPED, "a core dump to a program");
+    if limit != 0 {
+        expect(there(DONE), true, "the program is done when the process is");
+    }
+    until("the program ends", || there(DONE));
+    let facts = fs::read_to_string(FACTS).unwrap();
+    let facts: Vec<_> = facts.lines().collect();
+    let own = fs::read_link("/proc/self/exe").unwrap();
+    let arguments = format!("{pid}|6,0|two words|0|%");
+    let want = [
+        arguments.as_str(),
+        // No environment.
+        "",
+        "/",
+        "0 0 0 0",
+        "0",
+        "1",
+        // Standard input, the two that Rust opens if there are none, and the
+        // directory being read.
+        "4",
+    ];
+    for (index, want) in want.iter().enumerate() {
+        if index == 4 {
+            // On Linux a thread of the kernel starts it, whose pid is not 0.
+            continue;
+        }
+        expect(&facts[index], want, &format!("fact {index} of {facts:?}"));
+    }
+    if limit != 0 {
+        expect(
+            facts[7..].to_vec(),
+            vec![own.to_str().unwrap(), "1"],
+            "the process",
+        );
+    }
+    let core = CoreFile::open(CORE);
+    expect(
+        core.note(NT_PRSTATUS).tid(),
+        pid,
+        "the process in the core dump",
+    );
+    let last = core
+        .segments
+        .iter()
+        .map(|segment| segment.offset + segment.in_file)
+        .max();
+    expect(
+        core.data.len() as u64,
+        last.unwrap(),
+        "the size of the core dump",
+    );
+}
+
+/// What becomes of a process whose core dump nobody takes.
+fn refused() {
+    clean();
+    set(PATTERN, "|/tmp/no-such-program %p");
+    expect(sys::wait(abort()), SIGABRT, "with no such program");
+    set(PATTERN, "|");
+    expect(sys::wait(abort()), SIGABRT, "with no program");
+    set(PATTERN, &format!("|{PROGRAM} ignore"));
+    expect(
+        sys::wait(abort()),
+        SIGABRT | DUMPED,
+        "with one that does not read",
+    );
+    set(PATTERN, &format!("|{PROGRAM} collect %p"));
+    let pid = sys::spawn(|| {
+        limit(1);
+        end_by(SIGABRT)
+    });
+    expect(
+        sys::wait(pid),
+        SIGABRT,
+        "with the limit that such programs have",
+    );
+}
+
+/// Waits for the end of `pid`, which must come without help.
+fn ends(pid: sys::Pid, what: &str) -> c_int {
+    let mut status = 0;
+    // SAFETY: the status is a local.
+    until(what, || unsafe {
+        sys::waitpid(pid, &raw mut status, sys::WNOHANG) == pid
+    });
+    status
+}
+
+/// One program at a time, and `SIGKILL` for a process that waits for it.
+fn limited() {
+    set(PIPE_LIMIT, "1");
+    for task in ["hold", "wait"] {
+        clean();
+        set(PATTERN, &format!("|{PROGRAM} {task}"));
+        let first = abort();
+        until("the program runs", || there(FACTS));
+        expect(ends(abort(), "the second"), SIGABRT, "one over the limit");
+        // Other signals do nothing to it.
+        must(kill(first, sys::SIGTERM), "SIGTERM");
+        must(kill(first, sys::SIGSEGV), "SIGSEGV");
+        thread::sleep(Duration::from_millis(20));
+        let mut status = 0;
+        // SAFETY: the status is a local.
+        let gone = unsafe { sys::waitpid(first, &raw mut status, sys::WNOHANG) };
+        expect(gone, 0, "the process that dumps core ends");
+        must(kill(first, sys::SIGKILL), "SIGKILL");
+        let status = ends(first, "the first");
+        expect(status, sys::SIGKILL, "a core dump cut short");
+        leave(GO, b"");
+        // The place is free again.
+        clean();
+    }
+    set(PATTERN, &format!("|{PROGRAM} ignore"));
+    until("the place is free", || {
+        sys::wait(abort()) == SIGABRT | DUMPED
+    });
+}
+
+fn main() {
+    let arguments: Vec<_> = std::env::args().collect();
+    if arguments.len() > 1 {
+        return program(&arguments[1], &arguments[2..]);
+    }
+    let pattern = get(PATTERN);
+    let limit = get(PIPE_LIMIT);
+    install(PROGRAM, 0, 0, 0o755);
+    collects(0);
+    collects(4);
+    refused();
+    limited();
+    if there(DONE) {
+        fail(format!("a program ran for {:?}", fs::read_to_string(DONE)));
+    }
+    set(PATTERN, &pattern);
+    set(PIPE_LIMIT, &limit);
+    clean();
+    let _ = fs::remove_file(PROGRAM);
+}
