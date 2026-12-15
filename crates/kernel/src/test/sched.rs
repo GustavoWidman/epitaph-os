@@ -12,7 +12,11 @@ use super::{check, Test, TestResult};
 use crate::{
     mm::{self, PAGE_SIZE},
     percpu::{self, CpuSet},
-    sched::{self, Group, Place, Sample, Split, Task, WaitQueue},
+    sched::{
+        self,
+        timer::{self, Expiry, TimerKey},
+        Group, Place, Sample, Split, Task, WaitQueue,
+    },
     sync::IrqSpinLock,
     time,
 };
@@ -78,6 +82,7 @@ pub(super) const TESTS: &[Test] = &[
     ("task_report", task_report),
     ("cpu_time_split", cpu_time_split),
     ("moves_between_groups", moves_between_groups),
+    ("many_timers", many_timers),
 ];
 
 /// User and system time share what a task ran as its ticks do, add up to it,
@@ -391,4 +396,43 @@ fn task_report() -> TestResult {
         report.ends_with("Epitaph tasks end\n"),
         "the report is not complete",
     )
+}
+
+/// Timers beyond those a CPU keeps at hand run in order, and those taken back
+/// do not.
+fn many_timers() -> TestResult {
+    #[derive(Default)]
+    struct Log(IrqSpinLock<Vec<TimerKey>>);
+
+    impl Expiry for Log {
+        fn expire(self: Arc<Self>, key: TimerKey) {
+            self.0.lock().push(key);
+        }
+    }
+
+    const TIMERS: u64 = 600;
+    let join = Join::new();
+    join.spawn_on(CpuSet(1), || {
+        let log = Arc::new(Log::default());
+        let start = time::now() + Duration::from_millis(20);
+        let mut armed: Vec<TimerKey> = (0..TIMERS)
+            .map(|at| {
+                let delay = Duration::from_micros(at * 7919 % TIMERS * 20);
+                timer::arm(start + delay, log.clone())
+            })
+            .collect();
+        let mut kept = Vec::new();
+        for (at, key) in armed.drain(..).enumerate() {
+            match at % 3 {
+                0 => check(timer::cancel(key), "an armed timer was not there")?,
+                _ => kept.push(key),
+            }
+        }
+        kept.sort_by_key(|key| key.deadline());
+        sched::sleep(Duration::from_millis(60));
+        let ran = log.0.lock().clone();
+        check(!kept.iter().any(|&key| timer::cancel(key)), "one never ran")?;
+        check(ran == kept, "they ran out of order")
+    })?;
+    join.wait(1)
 }

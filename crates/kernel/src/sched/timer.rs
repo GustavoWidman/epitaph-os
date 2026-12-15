@@ -1,7 +1,7 @@
 //! Kernel timers: a callback at an instant of the monotonic clock, run by
 //! the timer interrupt of the CPU that armed it.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::CpuSched;
@@ -27,35 +27,80 @@ impl TimerKey {
     }
 }
 
-/// A CPU's armed timers, latest first, so the next one due is popped from
-/// the end. The list keeps its room, so re-arming a periodic timer does not
-/// allocate.
+/// A CPU's armed timers. A program may have a hundred thousand of them, most
+/// of which are far off.
 pub(super) struct Timers {
-    armed: Vec<(TimerKey, Arc<dyn Expiry>)>,
+    /// The next ones, latest first, so that one that is due is popped from the
+    /// end. The list keeps its room, so re-arming a periodic timer does not
+    /// allocate.
+    near: Vec<Armed>,
+    /// Those after them, with none near only if there are none at all.
+    far: BTreeMap<TimerKey, Arc<dyn Expiry>>,
 }
 
+type Armed = (TimerKey, Arc<dyn Expiry>);
+
 impl Timers {
+    /// The most that are near.
+    const NEAR: usize = 64;
+
     pub(super) const fn new() -> Timers {
-        Timers { armed: Vec::new() }
+        Timers {
+            near: Vec::new(),
+            far: BTreeMap::new(),
+        }
     }
 
     pub(super) fn next(&self) -> Option<Instant> {
-        self.armed.last().map(|(key, _)| key.deadline)
+        self.near.last().map(|(key, _)| key.deadline)
     }
 
     fn insert(&mut self, key: TimerKey, expiry: Arc<dyn Expiry>) {
-        let at = self.armed.partition_point(|(other, _)| *other > key);
-        self.armed.insert(at, (key, expiry));
+        let is_far = self
+            .far
+            .first_key_value()
+            .is_some_and(|(far, _)| key > *far);
+        if is_far {
+            self.far.insert(key, expiry);
+            return;
+        }
+        let at = self.place(key);
+        self.near.insert(at, (key, expiry));
+        if self.near.len() > Self::NEAR {
+            let (key, expiry) = self.near.remove(0);
+            self.far.insert(key, expiry);
+        }
+    }
+
+    /// Where `key` is among the near, or would be.
+    fn place(&self, key: TimerKey) -> usize {
+        self.near.partition_point(|(other, _)| *other > key)
     }
 
     fn remove(&mut self, key: TimerKey) -> bool {
-        let at = self.armed.partition_point(|(other, _)| *other > key);
-        let found = self.armed.get(at).is_some_and(|(other, _)| *other == key);
-        found.then(|| self.armed.remove(at)).is_some()
+        let at = self.place(key);
+        if self.near.get(at).is_none_or(|(other, _)| *other != key) {
+            return self.far.remove(&key).is_some();
+        }
+        self.near.remove(at);
+        self.bring_near();
+        true
     }
 
-    fn pop_due(&mut self, now: Instant) -> Option<(TimerKey, Arc<dyn Expiry>)> {
-        self.armed.pop_if(|(key, _)| key.deadline <= now)
+    fn pop_due(&mut self, now: Instant) -> Option<Armed> {
+        let due = self.near.pop_if(|(key, _)| key.deadline <= now);
+        self.bring_near();
+        due
+    }
+
+    /// Takes some of the far once none is near.
+    fn bring_near(&mut self) {
+        if !self.near.is_empty() || self.far.is_empty() {
+            return;
+        }
+        let next = core::iter::from_fn(|| self.far.pop_first());
+        self.near.extend(next.take(Self::NEAR / 2));
+        self.near.reverse();
     }
 }
 
