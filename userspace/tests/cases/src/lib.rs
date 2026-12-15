@@ -5,6 +5,7 @@ use std::fmt::Display;
 pub mod bench;
 pub mod cputime;
 pub mod groups;
+pub mod handles;
 pub mod identity;
 pub mod ipc;
 pub mod landlock;

@@ -18,9 +18,9 @@ use cgroup::{Controllers, File, Id, ROOT};
 use cred::Cred;
 use spin::Once;
 use vfs::{
-    inotify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Inode, Metadata, NewNode,
-    NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Watcher, Xattrs,
-    PAGE_SIZE,
+    inotify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Handle, Inode, Metadata,
+    NewNode, NodeKind, OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Watcher,
+    Xattrs, PAGE_SIZE,
 };
 
 use super::{
@@ -54,6 +54,10 @@ const NSDELEGATE: u32 = 1;
 static CHOSEN: AtomicU32 = AtomicU32::new(0);
 
 const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
+/// `FILEID_KERNFS`: an inode number, which is also what programs call the id
+/// of a group.
+const KERNFS: i32 = 0xfe;
 
 /// How many inode numbers each group takes: its own, and one for each file
 /// it can have.
@@ -142,6 +146,16 @@ impl FileSystem for Filesystem {
 
     fn name(&self) -> &'static str {
         "cgroup2"
+    }
+
+    fn by_handle(&self, handle: &Handle) -> Result<Arc<dyn Inode>> {
+        let bytes = <[u8; 8]>::try_from(&handle.bytes[..]).map_err(|_| Errno::ESTALE)?;
+        let ino = u64::from_ne_bytes(bytes);
+        if handle.kind != KERNFS || !ino.is_multiple_of(INO_STRIDE) {
+            return Err(Errno::ESTALE);
+        }
+        let dir = with_tree(|tree| tree.find(ino / INO_STRIDE));
+        Ok(dir.ok_or(Errno::ESTALE)?)
     }
 
     fn stats(&self) -> Option<FsStats> {
@@ -272,6 +286,18 @@ impl Dir {
 }
 
 impl Inode for Dir {
+    fn handle(&self) -> Option<Handle> {
+        Some(Handle {
+            kind: KERNFS,
+            bytes: (self.id * INO_STRIDE).to_ne_bytes().to_vec(),
+        })
+    }
+
+    fn above(&self) -> Result<Arc<dyn Inode>> {
+        let above = with_tree(|tree| tree.above(self.id).map(|id| tree.handle(id)));
+        Ok(above.ok_or(Errno::ESTALE)?)
+    }
+
     fn metadata(&self) -> Metadata {
         let ino = self.id * INO_STRIDE;
         Metadata {

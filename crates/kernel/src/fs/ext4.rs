@@ -66,9 +66,9 @@ use cred::FILE_CAPS_XATTR;
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
     ahead::{Faults, Marks, Nearby, Reads},
-    Arrival, Dev, DirEntry, DirectIo, FileSystem, FileType, FsStats, Inode, Metadata, NewNode,
-    Page, PageSet, PollEvents, RenameMode, SetAttr, TimeSet, Watcher, WriteAt, PAGE_SIZE, S_ISGID,
-    S_ISUID, XATTR_CREATE, XATTR_REPLACE,
+    Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FsStats, Handle, Inode,
+    Metadata, NewNode, Page, PageSet, PollEvents, RenameMode, SetAttr, TimeSet, Watcher, WriteAt,
+    PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -194,6 +194,9 @@ impl ext4::BlockDevice for Source {
         }
     }
 }
+
+/// `FILEID_INO32_GEN`: a handle of an inode number and its generation.
+const INO32_GENERATION: i32 = 1;
 
 /// What the crate hears of a device that failed with `errno`.
 fn source_error(errno: Errno) -> Error {
@@ -1098,6 +1101,26 @@ fn start(
 }
 
 impl FileSystem for Ext4Fs {
+    fn by_handle(&self, handle: &Handle) -> vfs::Result<Arc<dyn Inode>> {
+        let word = |at: usize| {
+            let bytes = handle.bytes.get(at..at + 4)?;
+            Some(u32::from_ne_bytes(bytes.try_into().expect("4 bytes")))
+        };
+        let (INO32_GENERATION, Some(ino), Some(generation)) = (handle.kind, word(0), word(4))
+        else {
+            return Err(Errno::ESTALE);
+        };
+        self.shared.reap();
+        let fs = self.shared.fs.read();
+        let raw = fs.inode_made_with(ino, generation).map_err(report)?;
+        let raw = raw.ok_or(Errno::ESTALE)?;
+        // One without a name is there for as long as somebody has it open.
+        if raw.links == 0 && !self.shared.nodes.lock().contains_key(&ino) {
+            return Err(Errno::ESTALE);
+        }
+        Ok(Node::insert(&self.shared, &fs, raw))
+    }
+
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }
@@ -2942,6 +2965,42 @@ impl Inode for Node {
     fn will_need(&self, range: Range<u64>) {
         // A page that cannot be read fails its reader later.
         let _ = self.load(range);
+    }
+
+    fn wont_need(&self, range: Range<u64>) {
+        let keep = |index| self.unsaved.lock().contains(index);
+        self.pages.let_go(range, &keep);
+    }
+
+    fn cached(&self, range: Range<u64>) -> vfs::Result<Cached> {
+        let count = |pages: &PageSet| {
+            let runs = pages.runs(range.clone());
+            runs.map(|run| run.end - run.start).sum::<u64>()
+        };
+        let (dirty, writing) = {
+            let unsaved = self.unsaved.lock();
+            (count(&unsaved.dirty), count(&unsaved.writing))
+        };
+        let mut pages = 0;
+        self.with_pages(range, &mut |_, _| pages += 1)?;
+        Ok(Cached {
+            pages,
+            dirty,
+            writing,
+        })
+    }
+
+    fn handle(&self) -> Option<Handle> {
+        let mut bytes = self.ino.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(&self.raw.lock().generation.to_ne_bytes());
+        Some(Handle {
+            kind: INO32_GENERATION,
+            bytes,
+        })
+    }
+
+    fn above(&self) -> vfs::Result<Arc<dyn Inode>> {
+        self.lookup(b"..")
     }
 
     fn lookup(&self, name: &[u8]) -> vfs::Result<Arc<dyn Inode>> {

@@ -437,6 +437,22 @@ impl<S: BlockSource> Filesystem<S> {
         self.read_inode(ino, true)
     }
 
+    /// Inode `ino` if it is a file that was made with `generation`, wherever
+    /// the caller has the two from. Nobody may hold it if it has no links.
+    pub fn inode_made_with(&self, ino: u32, generation: u32) -> Result<Option<Inode>, Error> {
+        let sb = &self.sb;
+        let may_be_file = (sb.first_ino..=sb.inodes_count).contains(&ino);
+        if ino != inode::ROOT && !may_be_file {
+            return Ok(None);
+        }
+        let group = self.group((ino - 1) / sb.inodes_per_group)?;
+        if !group.holds((ino - 1) % sb.inodes_per_group, sb) {
+            return Ok(None);
+        }
+        let inode = self.read_inode(ino, true)?;
+        Ok((inode.generation == generation).then_some(inode))
+    }
+
     /// Inode `ino`; with `unlinked`, also one without links.
     pub(crate) fn read_inode(&self, ino: u32, unlinked: bool) -> Result<Inode, Error> {
         let sb = &self.sb;

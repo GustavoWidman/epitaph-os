@@ -175,6 +175,10 @@ const fn permute(raw: u32, to_aarch64: bool) -> u32 {
 constants! {
     /// `*at` call flags.
     pub struct AtFlags(u32);
+    /// `name_to_handle_at` only, as are the two after it.
+    AT_HANDLE_MNT_ID_UNIQUE = 0x001;
+    AT_HANDLE_CONNECTABLE = 0x002;
+    AT_HANDLE_FID = 0x200;
     AT_SYMLINK_NOFOLLOW = 0x100;
     AT_REMOVEDIR = 0x200;
     AT_EACCESS = 0x200;

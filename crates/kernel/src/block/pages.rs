@@ -203,6 +203,15 @@ impl Pages {
         dropped
     }
 
+    /// Drops the ready pages in `range` that no one else holds or maps and
+    /// that `keep` does not claim.
+    pub fn let_go(&self, range: Range<u64>, keep: &dyn Fn(u64) -> bool) {
+        self.slots.lock().retain(range, |index, slot| match slot {
+            Slot::Ready(page, _) => Arc::strong_count(page) > 1 || mapped(page) || keep(index),
+            Slot::Loading(..) => true,
+        });
+    }
+
     /// Drops the ready pages in `range`, so the next read goes to the disk.
     pub fn forget(&self, range: Range<u64>) {
         self.slots
