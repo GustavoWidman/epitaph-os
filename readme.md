@@ -54,19 +54,22 @@ behind that sit the pieces a linux program expects to find:
   file that ends a fork bomb in one write, and inotify.
 - **terminals** on the serial port or as pseudo-terminals from `/dev/ptmx`, with job control.
   nixpkgs' `sshd` logs an ordinary user in over loopback, privilege separation and sandbox on.
-- **files** through a vfs with tmpfs, procfs, devtmpfs, devpts, cgroup2 and ext4, read-write through a jbd2
-  journal that replays what linux leaves behind. file data lives in a page cache that `read`,
+- **files** through a vfs with tmpfs, procfs, devtmpfs, devpts, cgroup2, overlayfs and ext4, read-write
+  through a jbd2 journal that replays what linux leaves behind. file data lives in a page cache that `read`,
   `mmap` and `execve` share, so mapping a library or starting a program maps cache pages instead
   of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
-  `O_DIRECT` skips the cache.
+  `O_DIRECT` skips the cache. an overlay has no page cache of its own: it maps the pages of the
+  layer a file is in, and what it writes down about its layers is what linux writes down.
 - **nixos**: a configuration with openssh and nginx boots off an ext4 disk under epitaph's own pid 1,
   which reads the unit files nixos generated for systemd and gives each service the sandbox it asks
   for. the same pid 1 boots the same disk on linux.
 - **nix**, the one from nixpkgs, evaluates, builds, pulls from a binary cache, serves ordinary users
   through `nix-daemon` and collects its garbage on an ext4 root. it builds gnu hello from source, bit
   for bit what cache.nixos.org has. its sandbox hides the machine from a build.
-- **namespaces**: mount, user, pid, network, uts, ipc, cgroup and time, with propagation, id maps and
-  `veth` pairs. `unshare`, `bubblewrap`, `iproute2` and a rootless `runc` container run unmodified.
+- **namespaces**: mount, user, pid, network, uts, ipc, cgroup and time, with propagation, id maps,
+  id-mapped mounts and `veth` pairs. `unshare`, `bubblewrap` and `iproute2` run unmodified.
+- **containers**: `crun`, `runc` and `podman` from nixpkgs run them, as root and rootless, on the overlay
+  driver, with limits, seccomp profiles, device filters, `exec`, volumes and `podman build`.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, posix timers, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
 - **asynchronous i/o** through `io_uring` and linux's older aio. what can finish at once does so in
@@ -222,8 +225,8 @@ add each kind of test.
 - **the network has only met qemu's.** qemu's user network offers one queue and no checksum or
   segmentation offload, so the driver's code for those has never seen a device. there is no
   firewall and no duplicate address detection, the kernel won't forward a packet, so a container
-  reaches the machine and no further, and a datagram larger than the mtu gets `EMSGSIZE` instead
-  of fragments.
+  reaches the machine and no further and podman wants `--network none` or `host`, and a datagram
+  larger than the mtu gets `EMSGSIZE` instead of fragments.
 - **ext4 writes need 4 KiB blocks.** a filesystem with smaller blocks mounts read-only, and
   quota, `meta_bg`, encryption, verity and casefold are refused. the journal runs in ordered mode
   only.
@@ -233,7 +236,7 @@ add each kind of test.
 - **some of a unit file is only read.** services run in their sandbox, but what systemd does with
   bpf programs, such as `DeviceAllow` and `IPAddressDeny`, is named in `systemctl status` as not
   applied, and a service that wants a disk image for its root doesn't start. there is no d-bus and
-  no logind either. ext4 acls are refused rather than enforced.
+  no logind either. posix acls are refused rather than enforced.
 - **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
   `virt` machine uses, and no real hardware has booted it.
 
@@ -247,11 +250,13 @@ add each kind of test.
 │   ├── boot/          # what the loader hands the kernel
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
+│   ├── keys/          # keys and keyrings, and who may use them
 │   ├── clock/         # the arithmetic of timers, and how ntp steers the clock
 │   ├── pids/          # the numbers of processes in nested pid namespaces
 │   ├── cgroup/        # the tree of control groups and linux's rules for it
-│   ├── bpf/           # the checker and interpreter of classic bpf programs
+│   ├── bpf/           # checks and runs classic bpf filters and the programs that limit devices
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
+│   ├── overlay/       # several directories shown as one, with linux's layout on disk
 │   ├── tty/           # the linux tty line discipline as a pure state machine
 │   ├── ext4/          # ext4 and its jbd2 journal, tested against e2fsck and linux
 │   ├── ipc/           # system v objects and posix message queues
