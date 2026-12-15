@@ -14,54 +14,9 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use cases::ev::EINVAL;
 use cases::fail;
 use cases::net::*;
+use cases::packet::*;
 
-const ETH_P_ALL: u16 = 0x0003;
-const ETH_P_IP: u16 = 0x0800;
-/// The ethertype IEEE keeps for local experiments, which nothing else on
-/// `lo` sends.
-const ETH_P_TEST: u16 = 0x88b5;
-const SOL_PACKET: c_int = 263;
 const PACKET_AUXDATA: c_int = 8;
-const SO_ATTACH_FILTER: c_int = 26;
-const PACKET_HOST: u8 = 0;
-const PACKET_OUTGOING: u8 = 4;
-const ETH_HEADER: usize = 14;
-/// How long to wait for a frame that should come, and for one that should
-/// not.
-const WAIT_MS: c_int = 2000;
-const QUIET_MS: c_int = 200;
-
-/// `struct sockaddr_ll`; the protocol is in network order.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct SockaddrLl {
-    family: u16,
-    protocol: u16,
-    ifindex: c_int,
-    hatype: u16,
-    pkttype: u8,
-    halen: u8,
-    addr: [u8; 8],
-}
-
-const _: () = assert!(size_of::<SockaddrLl>() == 20);
-
-/// `struct sock_filter`, one classic BPF instruction.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SockFilter {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
-}
-
-/// `struct sock_fprog`.
-#[repr(C)]
-struct SockFprog {
-    len: u16,
-    filter: *const SockFilter,
-}
 
 /// `struct tpacket_auxdata`.
 #[repr(C)]
@@ -78,77 +33,12 @@ struct TpacketAuxdata {
 
 const _: () = assert!(size_of::<TpacketAuxdata>() == 20);
 
-/// Classic BPF opcodes, from `linux/bpf_common.h`.
-const LD_H_ABS: u16 = 0x28;
-const LD_B_ABS: u16 = 0x30;
-const LD_H_IND: u16 = 0x48;
-const LDX_B_MSH: u16 = 0xb1;
-const LD_IMM: u16 = 0x00;
-const JEQ_K: u16 = 0x15;
-const JSET_K: u16 = 0x45;
-const RET_K: u16 = 0x06;
-
-fn insn(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
-    SockFilter { code, jt, jf, k }
-}
-
 fn main() {
     let lo = if_index("lo");
     raw_frames(lo);
     datagrams(lo);
     udp_frames(lo);
     filters(lo);
-}
-
-/// A packet socket of `kind` for frames of `protocol` on `lo`.
-fn bound(kind: c_int, protocol: u16, lo: c_int) -> OwnedFd {
-    let fd = must(
-        socket_of(AF_PACKET, kind, c_int::from(protocol.to_be())),
-        "socket(AF_PACKET)",
-    );
-    bind_to(&fd, protocol, lo);
-    fd
-}
-
-fn bind_to(fd: &OwnedFd, protocol: u16, lo: c_int) {
-    let addr = SockaddrLl {
-        family: AF_PACKET as u16,
-        protocol: protocol.to_be(),
-        ifindex: lo,
-        ..Default::default()
-    };
-    must(bind_raw(fd, &addr), "bind to lo");
-}
-
-/// An Ethernet frame on `lo`, whose addresses are zeros, of `ethertype`
-/// and `payload`.
-fn frame(ethertype: u16, payload: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0; 12];
-    frame.extend_from_slice(&ethertype.to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
-}
-
-/// The next frame `fd` receives within `ms` that `wanted` picks, with its
-/// address, or `None`.
-fn receive(
-    fd: &OwnedFd,
-    ms: c_int,
-    wanted: impl Fn(&[u8]) -> bool,
-) -> Option<(Vec<u8>, SockaddrLl)> {
-    let mut buf = vec![0; 70_000];
-    loop {
-        if must(poll_one(fd, POLLIN, ms), "poll") == 0 {
-            return None;
-        }
-        let (n, from) = must(
-            recv_from_raw::<SockaddrLl>(fd, &mut buf, MSG_DONTWAIT),
-            "recvfrom",
-        );
-        if wanted(&buf[..n]) {
-            return Some((buf[..n].to_vec(), from));
-        }
-    }
 }
 
 fn raw_frames(lo: c_int) {
@@ -350,15 +240,6 @@ fn udp_frames(lo: c_int) {
     if receive(&watcher, WAIT_MS, |got| is_udp_to(got, port, &payload)).is_none() {
         fail("a UDP datagram over 127.0.0.1 never reached an ETH_P_ALL packet socket");
     }
-}
-
-/// `SO_ATTACH_FILTER` of `program` on `fd`.
-fn attach(fd: &OwnedFd, program: &[SockFilter]) -> std::io::Result<()> {
-    let fprog = SockFprog {
-        len: program.len() as u16,
-        filter: program.as_ptr(),
-    };
-    set_opt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &fprog)
 }
 
 /// A packet socket whose filter is `program`, bound to `lo` only once the

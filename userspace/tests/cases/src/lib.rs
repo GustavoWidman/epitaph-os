@@ -4,6 +4,8 @@ use std::fmt::Display;
 
 pub mod bench;
 pub mod identity;
+pub mod netlink;
+pub mod packet;
 pub mod pty;
 pub mod raw;
 
