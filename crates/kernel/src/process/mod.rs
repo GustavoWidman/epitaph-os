@@ -29,6 +29,8 @@ mod slack;
 pub mod timers;
 mod usage;
 mod wait;
+pub mod work;
+pub mod workers;
 
 use alloc::{
     collections::BTreeMap,
@@ -44,6 +46,7 @@ use core::{
 
 use ::cred::{Cred, UserNs};
 use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
+use spin::Once;
 use vfs::{FdTable, FsContext, PollEvents, PollHead, Watcher};
 
 use self::alarm::Alarm;
@@ -406,6 +409,7 @@ pub struct Process {
     account: Account,
     /// The terminal that controls the process.
     pub controlling: IrqSpinLock<Controlling>,
+    workers: Once<workers::Workers>,
 }
 
 /// What a process starts with.
@@ -494,6 +498,7 @@ impl Process {
             timers: Timers::default(),
             account: Account::new(rlimits[RLIMIT_CPU]),
             controlling: IrqSpinLock::new(Controlling::default()),
+            workers: Once::new(),
         })
     }
 
@@ -816,6 +821,7 @@ impl ThreadSignals {
 
 /// The parts of a thread `clone` shares or copies, and `execve` and `exit`
 /// replace. `None` once the thread has exited.
+#[derive(Default)]
 struct Resources {
     mm: Option<Arc<Mm>>,
     files: Option<Arc<FdTable>>,
@@ -911,6 +917,8 @@ pub struct Thread {
     /// its control group would. Written under the lock of the process's
     /// threads.
     resting: AtomicBool,
+    /// What others leave for the thread to do.
+    work: work::Queue,
     /// How to restart the system call a signal interrupts.
     restart: IrqSpinLock<Option<Restart>>,
     /// Where `restart_syscall` resumes an interrupted sleep.
@@ -948,7 +956,7 @@ impl Thread {
         tid: Pid,
         process: Arc<Process>,
         cred: Arc<Cred>,
-        counted: Counted,
+        counted: Option<Counted>,
         resources: Resources,
         signals: ThreadSignals,
         context: UserContext,
@@ -959,7 +967,7 @@ impl Thread {
             cred: cred::Slot::new(cred),
             no_new_privs: AtomicBool::new(false),
             seccomp: Seccomp::new(),
-            counted: IrqSpinLock::new(Some(counted)),
+            counted: IrqSpinLock::new(counted),
             over_nproc: AtomicBool::new(false),
             resources: IrqSpinLock::new(resources),
             signals: IrqSpinLock::new(signals),
@@ -967,6 +975,7 @@ impl Thread {
             owes_memory: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
             resting: AtomicBool::new(false),
+            work: work::Queue::new(),
             restart: IrqSpinLock::new(None),
             restart_deadline: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),
@@ -1165,6 +1174,11 @@ impl Thread {
 
     pub(crate) fn take_owed_memory(&self) -> bool {
         self.owes_memory() && self.owes_memory.swap(false, Ordering::Relaxed)
+    }
+
+    /// The call that said how to restart it is made again at once.
+    fn forget_restart(&self) {
+        self.restart.lock().take();
     }
 
     /// Records how to restart the call a signal is interrupting.

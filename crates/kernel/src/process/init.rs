@@ -5,7 +5,7 @@ use cred::{Cred, UserNs};
 use vfs::{Caller, FdTable, FsContext};
 
 use super::{
-    exit_thread, limits, pid, Birth, Counted, ExitStatus, Group, Process, Resources,
+    exit_thread, limits, pid, work, Birth, Counted, ExitStatus, Group, Process, Resources,
     SignalHandlers, Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
@@ -25,6 +25,7 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 /// console is nobody's controlling terminal until a session leader asks
 /// for it with `TIOCSCTTY`.
 pub fn start_init() {
+    work::start_orphans();
     let vfs = fs::init();
     inotify::init();
     let number = pid::allocate().expect("no process has taken an id");
@@ -86,7 +87,7 @@ pub(crate) fn orphan(
         pid,
         process.clone(),
         process.cred(),
-        Counted::thread(0),
+        Some(Counted::thread(0)),
         Resources::new(None, files, fs, namespaces),
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),

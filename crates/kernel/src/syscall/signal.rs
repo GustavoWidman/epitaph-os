@@ -11,7 +11,7 @@ use crate::{
     process::{
         self, current,
         signal::{self, bit, Message, Restart, SIG_DFL, SIG_IGN, SI_TKILL, SI_USER, UNBLOCKABLE},
-        Life, Pid, Process,
+        work, Life, Pid, Process,
     },
     sched::{self, Task},
     uaccess,
@@ -175,7 +175,8 @@ pub fn rt_sigtimedwait(set: u64, info: u64, timeout: u64, set_size: u64) -> Resu
         });
         sched::sleep_until_woken(deadline, signal::pending);
         thread_signals(&mut |signals| signals.mask = saved);
-        if signal::pending_set() & set == 0 && signal::pending() {
+        work::run();
+        if signal::pending_set() & set == 0 && signal::has_arrived() {
             return Err(Errno::EINTR);
         }
     }

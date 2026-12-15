@@ -1,0 +1,241 @@
+//! Work that others leave for a thread to do in its own context, with its
+//! address space and its files: what is left of an asynchronous request
+//! once a device, a timer or another task has done its part.
+//!
+//! A thread does its work on the way back to user mode and where it waits
+//! for the results. Work interrupts a wait as a signal does: a call that
+//! restarts by itself is made again after it, and one that does not goes
+//! through [`through`].
+//!
+//! What comes after the thread has ended goes to a kernel thread, which has
+//! none of that context and only says that the request is over.
+
+use alloc::{collections::VecDeque, sync::Arc};
+use core::{
+    mem,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use abi::Errno;
+use spin::Once;
+use vfs::PollEvents;
+
+use super::{current, signal};
+use crate::{
+    kprintln,
+    poll::{self, Head},
+    sched::{self, Task, WaitQueue},
+    sync::IrqSpinLock,
+};
+
+/// Who does a piece of work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// The thread it was left for.
+    Owner,
+    /// A kernel thread, as the owner has ended.
+    Kernel,
+}
+
+pub trait Work: Send + Sync {
+    fn run(self: Arc<Self>, by: By);
+}
+
+/// The work left for one thread.
+pub(super) struct Queue {
+    left: IrqSpinLock<Left>,
+    /// Whether there is any, so that looking for it takes no lock.
+    any: AtomicBool,
+    /// Transfers under way that need the thread when they finish, which
+    /// they do soon whatever happens. The thread waits for them before it
+    /// ends.
+    expected: AtomicUsize,
+}
+
+struct Left {
+    work: VecDeque<Arc<dyn Work>>,
+    /// The thread has ended.
+    closed: bool,
+}
+
+impl Queue {
+    pub(super) const fn new() -> Queue {
+        Queue {
+            left: IrqSpinLock::new(Left {
+                work: VecDeque::new(),
+                closed: false,
+            }),
+            any: AtomicBool::new(false),
+            expected: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_any(&self) -> bool {
+        self.any.load(Ordering::Acquire)
+    }
+
+    fn take(&self) -> VecDeque<Arc<dyn Work>> {
+        let mut left = self.left.lock();
+        self.any.store(false, Ordering::Relaxed);
+        mem::take(&mut left.work)
+    }
+
+    /// Takes no more work, unless some is left or expected.
+    fn close(&self) -> bool {
+        let mut left = self.left.lock();
+        // Whoever was expected left its work before it stopped being so.
+        let idle = self.expected.load(Ordering::Acquire) == 0 && left.work.is_empty();
+        left.closed |= idle;
+        idle
+    }
+}
+
+/// Leaves `work` for `task` to do soon, whatever it is doing. May be called
+/// from an interrupt handler.
+pub fn leave(task: &Arc<Task>, work: Arc<dyn Work>) {
+    let Some(thread) = task.user() else {
+        return orphan(work);
+    };
+    let refused = {
+        let mut left = thread.work.left.lock();
+        match left.closed {
+            true => Some(work),
+            false => {
+                left.work.push_back(work);
+                thread.work.any.store(true, Ordering::Release);
+                None
+            }
+        }
+    };
+    match refused {
+        Some(work) => orphan(work),
+        None => {
+            thread.notify();
+            task.set_woken();
+            sched::interrupt(task);
+        }
+    }
+}
+
+/// Does the work left for the calling thread; reports whether there was
+/// any. The caller holds no lock.
+pub fn run() -> bool {
+    let current = current();
+    let queue = &current.thread().work;
+    if !queue.has_any() {
+        return false;
+    }
+    let work = queue.take();
+    let some = !work.is_empty();
+    work.into_iter().for_each(|work| work.run(By::Owner));
+    some
+}
+
+/// Makes a call that waits, again each time that work interrupts it.
+pub fn through<T>(mut call: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
+    loop {
+        let result = call();
+        let interrupted = matches!(result, Err(Errno::EINTR));
+        if !interrupted || signal::has_arrived() {
+            return result;
+        }
+        current().thread().forget_restart();
+        run();
+    }
+}
+
+/// Keeps a thread from ending before a transfer of its has finished.
+pub struct Expected(Arc<Task>);
+
+impl Expected {
+    /// For the calling thread.
+    pub(crate) fn new() -> Expected {
+        let current = current();
+        let queue = &current.thread().work;
+        queue.expected.fetch_add(1, Ordering::Relaxed);
+        Expected(current.task().clone())
+    }
+}
+
+impl Drop for Expected {
+    fn drop(&mut self) {
+        let thread = self.0.user().expect("made for a thread");
+        if thread.work.expected.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.set_woken();
+            sched::wake(&self.0);
+        }
+    }
+}
+
+/// Waits until `ready` returns a value, which it checks again whenever
+/// `head` announces something, and does the work that comes meanwhile. No
+/// signal interrupts the wait.
+pub fn attend<T>(head: &Head, mut ready: impl FnMut() -> Option<T>) -> T {
+    let current = current();
+    let queue = &current.thread().work;
+    loop {
+        run();
+        let found = head.wait_kernel(PollEvents::IN, None, || match ready() {
+            Some(value) => Some(Some(value)),
+            None => queue.has_any().then_some(None),
+        });
+        if let Some(Some(value)) = found {
+            return value;
+        }
+    }
+}
+
+/// Waits for the transfers under way that need the calling thread, and does
+/// the work they leave.
+pub(super) fn settle() {
+    let current = current();
+    let queue = &current.thread().work;
+    while run() || queue.expected.load(Ordering::Acquire) > 0 {
+        let ready =
+            || (queue.has_any() || queue.expected.load(Ordering::Acquire) == 0).then_some(());
+        poll::block(None, None, ready).expect("nothing interrupts it");
+    }
+}
+
+/// Does the last work of the calling thread, which ends. What comes later is
+/// the kernel's to do.
+pub(super) fn finish() {
+    loop {
+        settle();
+        if current().thread().work.close() {
+            return;
+        }
+    }
+}
+
+/// The work of threads that have ended.
+struct Orphans {
+    work: IrqSpinLock<VecDeque<Arc<dyn Work>>>,
+    come: WaitQueue,
+}
+
+static ORPHANS: Orphans = Orphans {
+    work: IrqSpinLock::new(VecDeque::new()),
+    come: WaitQueue::new(),
+};
+
+fn orphan(work: Arc<dyn Work>) {
+    ORPHANS.work.lock().push_back(work);
+    ORPHANS.come.wake_one();
+}
+
+/// Starts the kernel thread that does the work of threads that have ended,
+/// before any thread can have some.
+pub fn start_orphans() {
+    static STARTED: Once<()> = Once::new();
+    STARTED.call_once(|| {
+        let started = sched::spawn("orphaned_work", || loop {
+            let work = ORPHANS.come.wait_until(|| ORPHANS.work.lock().pop_front());
+            work.run(By::Kernel);
+        });
+        if started.is_err() {
+            kprintln!("Epitaph no memory for the thread of orphaned work");
+        }
+    });
+}

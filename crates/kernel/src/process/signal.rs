@@ -662,8 +662,14 @@ fn notify_parent_of_stop(child: &Process, code: i32, signal: Signal) {
 }
 
 /// Whether the calling thread has something that must interrupt a wait:
-/// a signal it does not block, a stop, a freeze, or an exit.
+/// what [`has_arrived`] says, or work it was left.
 pub fn pending() -> bool {
+    current().thread().work.has_any() || has_arrived()
+}
+
+/// Whether a signal that the calling thread does not block is there, or it
+/// is to stop, freeze or exit.
+pub fn has_arrived() -> bool {
     let current = current();
     let thread = current.thread();
     if thread.exit_requested.load(Ordering::Acquire) {

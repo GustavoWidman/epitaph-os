@@ -8,7 +8,7 @@ use vfs::{Access, Caller, OpenFile, Path, S_ISGID, S_ISUID};
 use super::{
     current,
     signal::{self, SI_KERNEL},
-    Mm, Process, Thread,
+    work, Mm, Process, Thread,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -86,6 +86,8 @@ pub fn execve(
         thread.set_places(thread.fs(), namespaces.with_new_time());
     }
 
+    // What is under way for the old address space ends in it.
+    work::settle();
     let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
     if robust_list != 0 {
         futex::leave_robust(&thread.mm(), thread.shown_tid() as u32, robust_list);

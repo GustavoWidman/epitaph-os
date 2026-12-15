@@ -1,4 +1,7 @@
 #![no_std]
+// A disk's request leads to its task, process, namespaces and packets, all of
+// which the compiler follows to see that another CPU may have it.
+#![recursion_limit = "256"]
 
 extern crate alloc;
 #[cfg(test)]

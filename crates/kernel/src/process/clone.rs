@@ -230,7 +230,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         // Kept here too, so that the thread lets go of nothing when it gets
         // the limits of its maker.
         cred.clone(),
-        counted,
+        Some(counted),
         resources,
         ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
         context,

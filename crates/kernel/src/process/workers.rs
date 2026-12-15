@@ -1,0 +1,402 @@
+//! The worker threads of a process: kernel threads that do for its threads,
+//! with their address space, files, root and credentials, what has to sleep
+//! and must not keep them.
+//!
+//! A worker is made when a job comes and none is idle, up to a limit for
+//! each [`Class`], and ends after a while without a job. Workers are in no
+//! list of the process's threads, so signals and `/proc` pass them by, but
+//! what they use counts as the process's.
+
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use core::{
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    time::Duration,
+};
+
+use cred::Cred;
+use vfs::{FdTable, FsContext};
+
+use super::{current, Mm, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK};
+use crate::{
+    arch::{CurrentArch, User},
+    cgroup,
+    mm::user,
+    namespace::Namespaces,
+    percpu::{self, CpuSet, MAX_CPUS},
+    sched::{self, Task, WaitQueue},
+    sync::IrqSpinLock,
+    time,
+};
+
+/// How long a worker waits for another job.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// The most workers for jobs that may wait for something that never comes.
+const UNBOUNDED_LIMIT: u32 = 256;
+
+/// What kind of job it is, which decides how many are done at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Ends as soon as the disk has done its part.
+    Bounded,
+    /// May wait for anything.
+    Unbounded,
+}
+
+/// Whom a job is done as.
+#[derive(Clone)]
+pub struct Identity {
+    /// The thread that the job is for.
+    pub owner: Arc<Task>,
+    pub mm: Arc<Mm>,
+    pub files: Arc<FdTable>,
+    pub fs: Arc<FsContext>,
+    pub namespaces: Arc<Namespaces>,
+    pub cred: Arc<Cred>,
+}
+
+impl Identity {
+    /// The calling thread's.
+    pub fn own() -> Identity {
+        let current = current();
+        let thread = current.thread();
+        Identity {
+            owner: current.task().clone(),
+            mm: thread.mm(),
+            files: thread.files(),
+            fs: thread.fs(),
+            namespaces: thread.namespaces(),
+            cred: thread.cred(),
+        }
+    }
+}
+
+pub trait Job: Send + Sync {
+    /// Does it, on a worker with the identity it was handed in with.
+    fn perform(self: Arc<Self>);
+
+    /// It was taken back before a worker got to it.
+    fn withdrawn(self: Arc<Self>);
+}
+
+struct Item {
+    job: Arc<dyn Job>,
+    identity: Identity,
+}
+
+/// A job that a worker is doing.
+struct Running {
+    job: Arc<dyn Job>,
+    owner: Arc<Task>,
+    worker: Arc<Task>,
+}
+
+#[derive(Default)]
+struct State {
+    waiting: [VecDeque<Item>; 2],
+    running: Vec<Running>,
+    workers: [u32; 2],
+    idle: [u32; 2],
+    /// The process ends: no job is taken.
+    closed: bool,
+}
+
+impl State {
+    /// Takes the next job that waits in class `at`, for the idle `worker`.
+    fn begin(&mut self, at: usize, worker: &Arc<Task>) -> Option<Item> {
+        let item = self.waiting[at].pop_front()?;
+        self.idle[at] -= 1;
+        self.running.push(Running {
+            job: item.job.clone(),
+            owner: item.identity.owner.clone(),
+            worker: worker.clone(),
+        });
+        Some(item)
+    }
+}
+
+pub struct Workers {
+    state: IrqSpinLock<State>,
+    limits: [AtomicU32; 2],
+    /// The CPUs its workers may run on.
+    cpus: AtomicU64,
+    /// Idle workers of each class.
+    come: [WaitQueue; 2],
+    /// Whoever waits for jobs or workers to be done.
+    gone: WaitQueue,
+}
+
+/// What became of a job that was taken back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withdrawal {
+    /// Nobody had begun it, and nobody will.
+    Waiting,
+    /// A worker is at it, which was told to stop waiting.
+    Running,
+    /// It is done, or was never handed in.
+    Unknown,
+}
+
+impl Workers {
+    pub(super) fn new() -> Workers {
+        let cpus = percpu::online().iter().count() as u32;
+        Workers {
+            state: IrqSpinLock::new(State::default()),
+            limits: [AtomicU32::new(4 * cpus), AtomicU32::new(UNBOUNDED_LIMIT)],
+            cpus: AtomicU64::new(CpuSet::ALL.0),
+            come: [WaitQueue::new(), WaitQueue::new()],
+            gone: WaitQueue::new(),
+        }
+    }
+
+    /// Hands in `job` for the calling thread's process, to be done as
+    /// `identity`.
+    pub fn hand_in(&self, class: Class, identity: Identity, job: Arc<dyn Job>) {
+        let at = class as usize;
+        let short = {
+            let mut state = self.state.lock();
+            if state.closed {
+                drop(state);
+                return job.withdrawn();
+            }
+            state.waiting[at].push_back(Item { job, identity });
+            let idle = state.idle[at] as usize;
+            let limit = self.limits[at].load(Ordering::Relaxed);
+            let short = state.waiting[at].len() > idle && state.workers[at] < limit;
+            state.workers[at] += u32::from(short);
+            short
+        };
+        if !short {
+            self.come[at].wake_one();
+            return;
+        }
+        if !self.add_worker(class) {
+            // Another worker gets to it, or else nobody does.
+            let mut state = self.state.lock();
+            state.workers[at] -= 1;
+            let stranded = match state.workers[at] {
+                0 => core::mem::take(&mut state.waiting[at]),
+                _ => VecDeque::new(),
+            };
+            drop(state);
+            stranded.into_iter().for_each(|item| item.job.withdrawn());
+        }
+    }
+
+    /// Takes back `job`, or tells the worker that is at it to stop waiting.
+    /// One that had not begun is the caller's to end.
+    pub fn withdraw(&self, job: &Arc<dyn Job>) -> Withdrawal {
+        let same = |other: &Arc<dyn Job>| core::ptr::addr_eq(Arc::as_ptr(other), Arc::as_ptr(job));
+        let mut state = self.state.lock();
+        for waiting in &mut state.waiting {
+            if let Some(at) = waiting.iter().position(|item| same(&item.job)) {
+                let item = waiting.remove(at);
+                drop(state);
+                drop(item);
+                return Withdrawal::Waiting;
+            }
+        }
+        match state.running.iter().find(|running| same(&running.job)) {
+            Some(running) => {
+                interrupt(&running.worker);
+                Withdrawal::Running
+            }
+            None => Withdrawal::Unknown,
+        }
+    }
+
+    /// Ends every job for `owner`, and waits for those under way.
+    pub(super) fn abandon(&self, owner: &Arc<Task>) {
+        let is = |task: &Arc<Task>| Arc::ptr_eq(task, owner);
+        self.give_up(
+            |item| is(&item.identity.owner),
+            |running| is(&running.owner),
+        );
+        self.gone.wait_until(|| {
+            (!self.state.lock().running.iter().any(|one| is(&one.owner))).then_some(())
+        });
+    }
+
+    /// Ends every job and every worker, and waits until they are gone.
+    pub(super) fn close(&self) {
+        self.state.lock().closed = true;
+        self.give_up(|_| true, |_| true);
+        for come in &self.come {
+            come.wake_all();
+        }
+        self.gone
+            .wait_until(|| (self.state.lock().workers == [0; 2]).then_some(()));
+    }
+
+    fn give_up(&self, waiting: impl Fn(&Item) -> bool, running: impl Fn(&Running) -> bool) {
+        let mut over = Vec::new();
+        {
+            let mut state = self.state.lock();
+            for queue in &mut state.waiting {
+                let (gone, stay) = core::mem::take(queue)
+                    .into_iter()
+                    .partition(|item| waiting(item));
+                let (gone, stay): (VecDeque<Item>, VecDeque<Item>) = (gone, stay);
+                *queue = stay;
+                over.extend(gone);
+            }
+            state
+                .running
+                .iter()
+                .filter(|one| running(one))
+                .for_each(|one| interrupt(&one.worker));
+        }
+        over.into_iter().for_each(|item| item.job.withdrawn());
+    }
+
+    /// The most workers of each class at once, which `limits` replaces where
+    /// it is not 0.
+    pub fn set_limits(&self, limits: [u32; 2]) -> [u32; 2] {
+        let mut old = [0; 2];
+        for (at, limit) in limits.into_iter().enumerate() {
+            let most = [4 * MAX_CPUS as u32, UNBOUNDED_LIMIT][at];
+            old[at] = match limit {
+                0 => self.limits[at].load(Ordering::Relaxed),
+                limit => self.limits[at].swap(limit.min(most), Ordering::Relaxed),
+            };
+        }
+        old
+    }
+
+    /// Has the workers, and those to come, run on `cpus`.
+    pub fn set_cpus(&self, cpus: CpuSet) {
+        self.cpus.store(cpus.0, Ordering::Relaxed);
+        let running: Vec<Arc<Task>> = {
+            let state = self.state.lock();
+            state.running.iter().map(|one| one.worker.clone()).collect()
+        };
+        running
+            .iter()
+            .for_each(|worker| sched::set_affinity(worker, cpus));
+    }
+
+    fn add_worker(&self, class: Class) -> bool {
+        let current = current();
+        let process = current.process().clone();
+        let thread = Thread::new(
+            process.pid(),
+            process.clone(),
+            current.thread().cred(),
+            None,
+            Resources::default(),
+            ThreadSignals::new(u64::MAX, NO_ALTSTACK),
+            CurrentArch::new_user_context(),
+        );
+        thread.set_comm(alloc::format!("iou-wrk-{}", process.pid()).as_bytes());
+        let cpus = CpuSet(self.cpus.load(Ordering::Relaxed));
+        let body = {
+            let process = process.clone();
+            move || {
+                process.workers().serve(class);
+                drop(process);
+                end();
+            }
+        };
+        let Ok(task) = sched::new_user_task("worker", thread, cpus, body) else {
+            return false;
+        };
+        let group = process.membership().group();
+        cgroup::with_tree(|tree| sched::set_place(&task, cgroup::place(tree, group)));
+        sched::wake(&task);
+        true
+    }
+
+    /// What a worker does with its life.
+    fn serve(&self, class: Class) {
+        let me = current();
+        while let Some(item) = self.next(class, me.task()) {
+            me.thread().adopt(&item.identity);
+            item.job.clone().perform();
+            me.thread().shed();
+            self.done(item, me.task());
+        }
+    }
+
+    /// The next job, which `worker` is at from here on; `None` once none
+    /// came for a while.
+    fn next(&self, class: Class, worker: &Arc<Task>) -> Option<Item> {
+        let at = class as usize;
+        self.state.lock().idle[at] += 1;
+        let deadline = time::now() + PATIENCE;
+        let found = self.come[at].wait_until_deadline(Some(deadline), || {
+            let mut state = self.state.lock();
+            let found = state.begin(at, worker);
+            (found.is_some() || state.closed).then_some(found)
+        });
+        if let Some(Some(item)) = found {
+            return Some(item);
+        }
+        {
+            let mut state = self.state.lock();
+            // One that came as the wait ended counts on this worker.
+            if let Some(item) = state.begin(at, worker) {
+                return Some(item);
+            }
+            state.idle[at] -= 1;
+            state.workers[at] -= 1;
+        }
+        self.gone.wake_all();
+        None
+    }
+
+    fn done(&self, item: Item, worker: &Arc<Task>) {
+        {
+            let mut state = self.state.lock();
+            state
+                .running
+                .retain(|one| !Arc::ptr_eq(&one.worker, worker));
+            // Under the lock, so that what stops this job stops no other.
+            let thread = worker.user().expect("a worker has a user side");
+            thread.exit_requested.store(false, Ordering::Release);
+        }
+        drop(item);
+        self.gone.wake_all();
+    }
+}
+
+/// Has `worker` stop waiting: what it waits in fails with `EINTR`.
+fn interrupt(worker: &Arc<Task>) {
+    let thread = worker.user().expect("a worker has a user side");
+    thread.exit_requested.store(true, Ordering::Release);
+    sched::interrupt(worker);
+}
+
+/// Ends the calling worker.
+fn end() {
+    let current = current();
+    let process = current.process();
+    let _threads = process.threads.lock();
+    process.keep_usage(current.task());
+}
+
+impl Thread {
+    /// Makes the calling worker act as `identity` says.
+    fn adopt(&self, identity: &Identity) {
+        *self.resources.lock() = Resources::new(
+            Some(identity.mm.clone()),
+            identity.files.clone(),
+            identity.fs.clone(),
+            identity.namespaces.clone(),
+        );
+        self.act_as(identity.cred.clone());
+        identity.mm.activate();
+    }
+
+    /// Lets go of what [`Thread::adopt`] took.
+    fn shed(&self) {
+        user::deactivate();
+        let resources = core::mem::take(&mut *self.resources.lock());
+        drop(resources);
+    }
+}
+
+impl Process {
+    /// The workers of the process, none until there is a job.
+    pub fn workers(&self) -> &Workers {
+        self.workers.call_once(Workers::new)
+    }
+}
