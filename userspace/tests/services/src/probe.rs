@@ -15,8 +15,9 @@
 //!
 //! These print a value: `scheduler` the policy and priority, `reset` whether
 //! children fall back to the normal one, `cpus` those it may run on as bits,
-//! `slack` the timer slack in nanoseconds, `securebits` the bits, and `ipc`
-//! how many shared memories, semaphore sets and message queues there are.
+//! `slack` the timer slack in nanoseconds, `securebits` the bits, `ipc` how
+//! many shared memories, semaphore sets and message queues there are, and
+//! `now` the microseconds since the machine started.
 
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
 use std::io;
@@ -122,6 +123,11 @@ fn values(what: &str) -> Option<String> {
             }
             "slack" => prctl(PR_GET_TIMERSLACK).to_string(),
             "securebits" => format!("{:#x}", prctl(PR_GET_SECUREBITS)),
+            "now" => {
+                let mut now = [0; 2];
+                clock_gettime(1, &mut now);
+                (now[0] * 1_000_000 + now[1] / 1000).to_string()
+            }
             "ipc" => {
                 let count = |kind: &str| {
                     let table = std::fs::read_to_string(format!("/proc/sysvipc/{kind}"));
