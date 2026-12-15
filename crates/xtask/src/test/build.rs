@@ -220,8 +220,13 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     )?;
                 }
                 if disk {
-                    let mut programs =
-                        programs(&["crash", "pressure", "fsync_append", "direct_reads"]);
+                    let mut programs = programs(&[
+                        "crash",
+                        "pressure",
+                        "out_of_memory",
+                        "fsync_append",
+                        "direct_reads",
+                    ]);
                     for (image, tests) in [(Image::Net, &suites.net), (Image::Bench, &suites.bench)]
                     {
                         programs.extend(tests.iter().filter_map(|test| match test {
