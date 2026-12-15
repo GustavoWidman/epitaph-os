@@ -24,9 +24,11 @@
 pub mod filter;
 pub mod forward;
 pub mod icmp;
+pub mod mib;
 pub mod ports;
 pub mod proc;
 pub mod settings;
+pub mod stats;
 pub mod tcp;
 pub mod udp;
 
@@ -54,6 +56,7 @@ use net::{
 use spin::Once;
 use vfs::OpenFile;
 
+use self::stats::Stat;
 use crate::{
     namespace::Net,
     netdev::{self, config, Config, Count, Direction, Kind, Link, LOOPBACK},
@@ -281,6 +284,7 @@ pub struct Tables {
     pub range: ports::Range,
     pub unprivileged: ports::Unprivileged,
     pub settings: settings::Settings,
+    pub stats: stats::Stats,
     reassembler: IrqSpinLock<Reassembler>,
     /// What holds back the errors to senders.
     limiter: IrqSpinLock<Limiter>,
@@ -522,6 +526,7 @@ impl<'a> Queue<'a> {
 
 impl net::tcp::Output for Queue<'_> {
     fn send(&mut self, packet: Packet) {
+        self.net.inet.stats.tcp_out(&packet);
         self.send_from(packet, Sender::default());
     }
 }
@@ -534,7 +539,13 @@ pub struct From<'a, 'net> {
 
 impl net::tcp::Output for From<'_, '_> {
     fn send(&mut self, packet: Packet) {
+        self.queue.net.inet.stats.tcp_out(&packet);
         self.queue.send_from(packet, self.sender);
+    }
+
+    fn resent(&mut self, segments: u32) {
+        let stats = &self.queue.net.inet.stats;
+        stats.add(false, Stat::TcpRetransmitted, segments as usize);
     }
 }
 
@@ -554,16 +565,36 @@ fn packet_destination(packet: &Packet) -> Option<IpAddr> {
     }
 }
 
+/// Counts a packet this machine made.
+#[inline]
+pub fn count_output(net: &Net, packet: &Packet) {
+    let stats = &net.inet.stats;
+    let front = packet.front();
+    let v6 = front.first().is_some_and(|byte| byte >> 4 == 6);
+    stats.count(v6, Stat::OutRequests);
+    stats.add(v6, Stat::OutOctets, packet.len());
+    let (protocol, icmp) = if v6 { (6, ip::ICMPV6) } else { (9, ip::ICMP) };
+    if front.get(protocol) == Some(&icmp) {
+        let upper = match front[0] {
+            _ if v6 => ipv6::HEADER,
+            first => usize::from(first & 0xf) * 4,
+        };
+        stats.icmp(v6, true, front.get(upper).copied().unwrap_or(u8::MAX));
+    }
+}
+
 /// Sends `packet`, which this machine made, along its route: back in through
 /// `lo` when it is for this machine, else out its interface.
 #[inline]
 fn output(config: &Config, packet: Packet, sender: Sender, out: &mut Queue) {
+    count_output(out.net, &packet);
     if sender.local {
         return loopback(config, packet, out);
     }
     let Some(dst) = packet_destination(&packet) else {
         return;
     };
+    let v6 = dst.is_ipv6();
     let mut flow = Flow::to(dst);
     if !config.routes.by_destination(dst.is_ipv6()) {
         let Some(whole) = ip::flow(&packet) else {
@@ -576,7 +607,7 @@ fn output(config: &Config, packet: Packet, sender: Sender, out: &mut Queue) {
     }
     flow.oif = sender.device;
     let Ok(mut path) = config.path(&flow) else {
-        return;
+        return out.net.inet.stats.count(v6, Stat::OutNoRoutes);
     };
     if path.kind == RouteKind::Unicast {
         if let Some(learned) = out.net.inet.learned.get(dst) {
@@ -618,10 +649,15 @@ fn leave(
         netdev::ethernet::output(link, path, dst, packet);
         return None;
     }
+    let (stats, v6) = (&out.net.inet.stats, dst.is_ipv6());
     if !ip::may_fragment(&packet) {
+        stats.count(v6, Stat::FragmentationFailed);
         return Some(packet);
     }
-    for fragment in fragments(packet, path.mtu) {
+    let fragments = fragments(packet, path.mtu);
+    stats.count(v6, Stat::Fragmented);
+    stats.add(v6, Stat::FragmentsMade, fragments.len());
+    for fragment in fragments {
         netdev::ethernet::output(link, path, dst, fragment);
     }
     None
@@ -679,14 +715,19 @@ pub fn receive(net: &Net, config: &Config, packet: Packet, link: &Link, host: bo
 fn input(config: &Config, packet: Packet, link: &Link, host: bool, out: &mut Queue) {
     let index = link.index();
     let dropped = || link.interface.count(Count::ReceiveDropped);
+    let stats = &out.net.inet.stats;
+    let first = packet.front().first().copied().unwrap_or_default();
+    let v6 = first >> 4 == 6;
+    stats.count(v6, Stat::InReceives);
+    stats.add(v6, Stat::InOctets, packet.len());
     let Ok(datagram) = ip::parse(packet) else {
+        stats.count(v6, Stat::InHeaderErrors);
         return dropped();
     };
     // NF_INET_PRE_ROUTING: every packet that arrives, before its route.
     if index != LOOPBACK && forward::is_martian(config, link, &datagram) {
         return dropped();
     }
-    let v6 = datagram.dst.is_ipv6();
     let group = match datagram.dst {
         IpAddr::V4(v4) => v4.is_broadcast() || v4.is_multicast(),
         IpAddr::V6(v6) => v6.is_multicast(),
@@ -724,25 +765,35 @@ fn input(config: &Config, packet: Packet, link: &Link, host: bool, out: &mut Que
     if !datagram.fragment {
         return dispatch(&datagram, index, out);
     }
+    stats.count(v6, Stat::ReassemblyNeeded);
     if v6 {
+        stats.count(v6, Stat::ReassemblyFailed);
         return dropped();
     }
     let whole = out.net.inet.reassembler.lock().insert(now(), &datagram);
-    if let Ok(Some(whole)) = whole {
-        match ip::parse(whole) {
-            Ok(whole) => dispatch(&whole, index, out),
-            Err(_) => dropped(),
+    match whole.map(|whole| whole.map(ip::parse)) {
+        Ok(Some(Ok(whole))) => {
+            stats.count(v6, Stat::Reassembled);
+            dispatch(&whole, index, out);
+        }
+        Ok(None) => {}
+        Ok(Some(Err(_))) | Err(_) => {
+            stats.count(v6, Stat::ReassemblyFailed);
+            dropped();
         }
     }
 }
 
 fn dispatch(datagram: &Datagram, index: u32, out: &mut Queue) {
+    let v6 = datagram.dst.is_ipv6();
+    out.net.inet.stats.count(v6, Stat::InDelivers);
     match datagram.protocol {
         ip::TCP => tcp::input(datagram, index, out),
         ip::UDP => udp::input(datagram, index, out),
         ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, out),
         protocol => {
             if !icmp::deliver_raw(out.net, datagram, protocol, index) {
+                out.net.inet.stats.count(v6, Stat::InUnknownProtocols);
                 icmp::error(datagram, Error::Protocol, index, out);
             }
         }

@@ -109,12 +109,27 @@ static SYS_USER: Table = Table {
 type NetFile = (&'static str, fn(&Net) -> String);
 
 /// The files of `/proc/<pid>/net`.
-pub(super) static NET: [NetFile; 9] = [
+pub(super) static NET: [NetFile; 24] = [
     ("arp", netdev::proc::arp),
     ("dev", netdev::proc::dev),
+    ("dev_mcast", netdev::proc::dev_mcast),
+    ("fib_trie", netdev::proc::fib_trie),
+    ("fib_triestat", netdev::proc::fib_triestat),
+    ("icmp", inet::proc::icmp4),
+    ("icmp6", inet::proc::icmp6),
     ("if_inet6", netdev::proc::if_inet6),
+    ("igmp", netdev::proc::igmp),
+    ("igmp6", netdev::proc::igmp6),
     ("ipv6_route", netdev::proc::ipv6_route),
+    ("netstat", inet::mib::netstat),
+    ("raw", inet::proc::raw4),
+    ("raw6", inet::proc::raw6),
     ("route", netdev::proc::route),
+    ("rt_cache", netdev::proc::rt_cache),
+    ("snmp", inet::mib::snmp),
+    ("snmp6", inet::mib::snmp6),
+    ("sockstat", inet::mib::sockstat),
+    ("sockstat6", inet::mib::sockstat6),
     ("tcp", inet::proc::tcp4),
     ("tcp6", inet::proc::tcp6),
     ("udp", inet::proc::udp4),

@@ -21,7 +21,7 @@ use net::{
     wire::{ethernet::Mac, ipv6, ndp},
 };
 
-use super::{icmp, leave, now, Queue};
+use super::{count_output, icmp, leave, now, stats::Stat, Queue};
 use crate::{
     kprintln,
     namespace::Net,
@@ -139,9 +139,19 @@ pub fn unroutable(
 ) {
     link.interface.count(Count::ReceiveDropped);
     let v6 = datagram.dst.is_ipv6();
+    let stats = &out.net.inet.stats;
     if !forwards(config, link, v6) {
-        return;
+        return stats.count(v6, Stat::InAddressErrors);
     }
+    let unknown = matches!(error, NoRoute::Network);
+    stats.count(
+        v6,
+        if unknown {
+            Stat::InNoRoutes
+        } else {
+            Stat::InAddressErrors
+        },
+    );
     let error = match error {
         NoRoute::Network => Error::NoRoute,
         NoRoute::Host if v6 => Error::NoRoute,
@@ -157,7 +167,9 @@ pub fn unroutable(
 pub fn forward(config: &Config, link: &Link, mut datagram: Datagram, flow: &Flow, out: &mut Queue) {
     let dropped = || link.interface.count(Count::ReceiveDropped);
     let v6 = datagram.dst.is_ipv6();
+    let stats = &out.net.inet.stats;
     if !forwards(config, link, v6) {
+        stats.count(v6, Stat::InAddressErrors);
         return dropped();
     }
     let path = match config.path(flow) {
@@ -173,6 +185,7 @@ pub fn forward(config: &Config, link: &Link, mut datagram: Datagram, flow: &Flow
         return dropped();
     }
     if datagram.ttl <= 1 {
+        stats.count(v6, Stat::InHeaderErrors);
         dropped();
         return icmp::error(&datagram, Error::HopLimit, index, out);
     }
@@ -184,6 +197,8 @@ pub fn forward(config: &Config, link: &Link, mut datagram: Datagram, flow: &Flow
         path.mtu
     };
     if size > mtu && datagram.dont_fragment {
+        stats.count(v6, Stat::InTooBig);
+        stats.count(v6, Stat::FragmentationFailed);
         dropped();
         return icmp::error(&datagram, Error::TooBig(mtu), index, out);
     }
@@ -193,6 +208,8 @@ pub fn forward(config: &Config, link: &Link, mut datagram: Datagram, flow: &Flow
     // NF_INET_FORWARD: a packet from one interface to another.
     ip::decrement_ttl(&mut datagram);
     let Datagram { dst, packet, .. } = datagram;
+    stats.count(v6, Stat::OutForwarded);
+    stats.add(v6, Stat::OutOctets, packet.len());
     let _ = leave(config, &path, dst, packet, out);
 }
 
@@ -309,6 +326,7 @@ fn redirect_v6(config: &Config, link: &Link, datagram: &Datagram, src: Ipv6Addr,
     let mac: Option<Mac> = neighbor::known(net, link.index(), target.into());
     let quote = datagram.packet.to_wire();
     let packet = ndp::redirect(local, src, target, dst, mac, &quote);
+    count_output(net, &packet);
     if let Some((mac, packet)) = neighbor::resolve(&link.interface, src.into(), packet) {
         netdev::ethernet::send(&link.interface, mac, packet);
     }

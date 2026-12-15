@@ -16,12 +16,14 @@ use core::net::{IpAddr, SocketAddr};
 use abi::{Errno, Ioctl};
 use net::{
     ip::{self, Datagram, Route},
-    wire::udp,
+    wire::{udp, Malformed},
     Bytes, Payload,
 };
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
-use super::{destination, filter::Filter, ports::Entry, Arrival, Asked, Common, Family, Queue};
+use super::{
+    destination, filter::Filter, ports::Entry, stats::Stat, Arrival, Asked, Common, Family, Queue,
+};
 use crate::{
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
@@ -350,6 +352,7 @@ impl UdpSocket {
         .emit(&mut header);
         let packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
         let mut out = Queue::new(&self.net);
+        out.net.inet.stats.count(route.dst.is_ipv6(), Stat::UdpOut);
         out.send_from(packet, sender);
         out.flush();
         Ok(length)
@@ -369,6 +372,10 @@ impl UdpSocket {
                 return Some(Err(error));
             }
             if let Some(message) = state.inbox.take(flags.peek) {
+                if !flags.peek {
+                    let stats = &self.net.inet.stats;
+                    stats.count(message.arrival.to.is_ipv6(), Stat::UdpIn);
+                }
                 return Some(Ok(Some(message)));
             }
             state.read_shut.then_some(Ok(None))
@@ -415,9 +422,16 @@ impl UdpSocket {
                 .filter
                 .keep_datagram(&self.net, datagram, datagram.upper..end, index);
             message.data.truncate(keep.saturating_sub(udp::HEADER));
-            let queued = keep != 0 && !state.read_shut && state.inbox.push(message, limit);
+            let wanted = keep != 0 && !state.read_shut;
+            let queued = wanted && state.inbox.push(message, limit);
             if !queued {
                 state.drops += 1;
+                let stats = &self.net.inet.stats;
+                let v6 = datagram.dst.is_ipv6();
+                stats.count(v6, Stat::UdpInErrors);
+                if wanted {
+                    stats.count(v6, Stat::UdpReceiveBufferErrors);
+                }
             }
             queued
         };
@@ -531,12 +545,17 @@ impl UdpSocket {
 
 /// A datagram arriving for UDP.
 pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
-    let Ok((header, data)) = datagram.udp() else {
-        return;
+    let (stats, v6) = (&out.net.inet.stats, datagram.dst.is_ipv6());
+    let (header, data) = match datagram.udp() {
+        Ok(parts) => parts,
+        Err(error) => {
+            stats.count(v6, Stat::UdpInErrors);
+            if error == Malformed::Checksum {
+                stats.count(v6, Stat::UdpInChecksumErrors);
+            }
+            return;
+        }
     };
-    if header.dst_port == 0 {
-        return;
-    }
     let from = SocketAddr::new(datagram.src, header.src_port);
     let ports = &out.net.inet.udp;
     match ports.lookup(header.dst_port, datagram.dst, from, Some(index), |_| true) {
@@ -548,7 +567,10 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
             };
             socket.deliver(datagram, index, message);
         }
-        None => super::icmp::error(datagram, net::icmp::Error::Port, index, out),
+        None => {
+            stats.count(v6, Stat::UdpNoPorts);
+            super::icmp::error(datagram, net::icmp::Error::Port, index, out);
+        }
     }
 }
 

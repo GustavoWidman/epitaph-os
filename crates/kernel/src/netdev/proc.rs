@@ -1,18 +1,23 @@
 //! The text of the `/proc/net` files about interfaces, routes and
 //! neighbors, in Linux's formats.
 
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 use core::{
     fmt::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
 use net::{
+    conf::V6,
     neighbor::State,
-    route::{protocol, table, Kind as RouteKind, Route},
+    route::{protocol, scope, table, Kind as RouteKind, Route},
+    wire::{ethernet::Mac, ndp},
 };
 
-use super::{config::Config, mac_text, neighbor};
+use super::{
+    config::{Config, Link},
+    mac_text, neighbor, Kind,
+};
 use crate::namespace::Net;
 
 /// Linux pads each line of `/proc/net/route` to this width.
@@ -241,6 +246,200 @@ pub fn ipv6_route(net: &Net) -> String {
             " {:08x} {:08x} {:08x} {:08x} {:>8}",
             route.metric, 1, 0, flags, name
         );
+    }
+    out
+}
+
+/// `/proc/net/rt_cache`, which has had no entries since Linux lost its route
+/// cache.
+pub fn rt_cache(_net: &Net) -> String {
+    let header = "Iface\tDestination\tGateway \tFlags\t\tRefCnt\tUse\tMetric\tSource\t\tMTU\tWindow\tIRTT\tTOS\tHHRef\tHHUptod\tSpecDst";
+    alloc::format!("{header:<ROUTE_LINE$}\n")
+}
+
+/// The IPv4 routes of each table that has some, sorted by destination and
+/// the longest prefix last.
+fn tables(config: &Config) -> Vec<(u32, Vec<&Route>)> {
+    let mut routes = config.routes.list(|route| route.dst.addr().is_ipv4());
+    routes.sort_by_key(|route| (route.table, route.dst.addr(), route.dst.len()));
+    let mut tables: Vec<(u32, Vec<&Route>)> = Vec::new();
+    for route in routes {
+        match tables.last_mut() {
+            Some((id, routes)) if *id == route.table => routes.push(route),
+            _ => tables.push((route.table, alloc::vec![route])),
+        }
+    }
+    tables
+}
+
+fn table_title(id: u32) -> String {
+    match id {
+        table::MAIN => "Main:".into(),
+        table::LOCAL => "Local:".into(),
+        id => alloc::format!("Id {id}:"),
+    }
+}
+
+/// `/proc/net/fib_trie`: the IPv4 routes of every table by address, under
+/// one node. Programs look for the leaves, which are as on Linux.
+pub fn fib_trie(net: &Net) -> String {
+    let mut out = String::new();
+    for (id, routes) in tables(&net.config()) {
+        let _ = writeln!(out, "{}", table_title(id));
+        let leaves = leaves(&routes);
+        let _ = writeln!(out, "  +-- 0.0.0.0/0 0 0 {leaves}");
+        let mut leaf = None;
+        for route in routes {
+            let addr = route.dst.addr();
+            if leaf != Some(addr) {
+                let _ = writeln!(out, "     |-- {addr}");
+                leaf = Some(addr);
+            }
+            let scope = match route.scope {
+                scope::UNIVERSE => "universe".into(),
+                200 => "site".into(),
+                scope::LINK => "link".into(),
+                scope::HOST => "host".into(),
+                255 => "nowhere".into(),
+                scope => alloc::format!("scope={scope}"),
+            };
+            let kind = match route.kind {
+                RouteKind::Unicast => "UNICAST",
+                RouteKind::Local => "LOCAL",
+                RouteKind::Broadcast => "BROADCAST",
+                RouteKind::Anycast => "ANYCAST",
+                RouteKind::Multicast => "MULTICAST",
+                RouteKind::Blackhole => "BLACKHOLE",
+                RouteKind::Unreachable => "UNREACHABLE",
+                RouteKind::Prohibit => "PROHIBIT",
+                RouteKind::Throw => "THROW",
+            };
+            let _ = write!(out, "        /{} {scope} {kind}", route.dst.len());
+            if route.tos != 0 {
+                let _ = write!(out, " tos={}", route.tos);
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The addresses that `routes`, sorted by them, start at.
+fn leaves(routes: &[&Route]) -> usize {
+    let mut addrs: Vec<IpAddr> = routes.iter().map(|route| route.dst.addr()).collect();
+    addrs.dedup();
+    addrs.len()
+}
+
+/// `/proc/net/fib_triestat`
+pub fn fib_triestat(net: &Net) -> String {
+    let leaf = core::mem::size_of::<Route>();
+    let mut out =
+        alloc::format!("Basic info: size of leaf: {leaf} bytes, size of tnode: {leaf} bytes.\n");
+    for (id, routes) in tables(&net.config()) {
+        let leaves = leaves(&routes);
+        let _ = write!(
+            out,
+            "{}\n\tAver depth:     1.00\n\tMax depth:      1\n\tLeaves:         {leaves}\n\
+             \tPrefixes:       {}\n\tInternal nodes: 1\n\tPointers: {leaves}\n\
+             Null ptrs: 0\nTotal size: {}  kB\n",
+            table_title(id),
+            routes.len(),
+            (routes.len() * leaf).div_ceil(1024),
+        );
+    }
+    out
+}
+
+/// The multicast groups of `link` whose packets this machine takes.
+fn groups<'a>(config: &'a Config, link: &'a Link) -> impl Iterator<Item = IpAddr> + 'a {
+    const ALL_SYSTEMS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
+    let v4 = link.is_up().then_some(IpAddr::V4(ALL_SYSTEMS));
+    let mut v6: Vec<Ipv6Addr> = Vec::new();
+    if link.is_up() && !link.conf6.disabled() {
+        v6.push(ndp::ALL_NODES);
+        if link.conf6.get(V6::Forwarding) != 0 {
+            v6.push(ndp::ALL_ROUTERS);
+        }
+        for address in config.addresses_of(link.index()) {
+            if let IpAddr::V6(addr) = address.addr {
+                v6.push(ndp::solicited_node(addr));
+            }
+        }
+        v6.sort();
+        v6.dedup();
+    }
+    v4.into_iter().chain(v6.into_iter().map(IpAddr::V6))
+}
+
+/// `/proc/net/dev_mcast`: the hardware addresses of those groups.
+pub fn dev_mcast(net: &Net) -> String {
+    let config = net.config();
+    let mut out = String::new();
+    for link in &config.links {
+        if link.interface.kind != Kind::Ethernet {
+            continue;
+        }
+        for group in groups(&config, link) {
+            let mac = match group {
+                IpAddr::V4(group) => Mac::ipv4_multicast(group),
+                IpAddr::V6(group) => Mac::ipv6_multicast(group),
+            };
+            let _ = write!(
+                out,
+                "{:<4} {:<15} {:<5} {:<5} ",
+                link.index(),
+                link.interface.name.as_str(),
+                1,
+                0
+            );
+            for byte in mac.0 {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// `/proc/net/igmp`: the IPv4 groups of each interface.
+pub fn igmp(net: &Net) -> String {
+    let config = net.config();
+    let mut out = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
+    for link in &config.links {
+        let groups: Vec<Ipv4Addr> = groups(&config, link)
+            .filter_map(|group| match group {
+                IpAddr::V4(group) => Some(group),
+                IpAddr::V6(_) => None,
+            })
+            .collect();
+        if groups.is_empty() {
+            continue;
+        }
+        let name = link.interface.name.as_str();
+        let count = groups.len();
+        let _ = writeln!(out, "{}\t{name:<10}: {count:5}      V3", link.index());
+        for group in groups {
+            let _ = writeln!(out, "\t\t\t\t{:08X} {:5} 0:00000000\t\t0", word(group), 1);
+        }
+    }
+    out
+}
+
+/// `/proc/net/igmp6`: the IPv6 groups of each interface.
+pub fn igmp6(net: &Net) -> String {
+    let config = net.config();
+    let mut out = String::new();
+    for link in &config.links {
+        for group in groups(&config, link) {
+            let IpAddr::V6(group) = group else {
+                continue;
+            };
+            let name = link.interface.name.as_str();
+            let _ = write!(out, "{:<4} {name:<15} ", link.index());
+            hex6(&mut out, group);
+            let _ = writeln!(out, " {:5} {:08X} 0", 1, 4);
+        }
     }
     out
 }
