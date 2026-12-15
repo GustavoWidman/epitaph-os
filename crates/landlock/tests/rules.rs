@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use abi::Errno;
 use common::*;
-use landlock::{Domain, Fs, Handled, Net, Ruleset, Scope, MAX_LAYERS, MAX_RULES};
+use landlock::{Domain, Fs, Handled, Net, Ruleset, Scope, MAX_LAYERS};
 
 const BIND: Net = Net::LANDLOCK_ACCESS_NET_BIND_TCP;
 const CONNECT: Net = Net::LANDLOCK_ACCESS_NET_CONNECT_TCP;
@@ -14,11 +14,11 @@ const SIGNAL: Scope = Scope::LANDLOCK_SCOPE_SIGNAL;
 const ABSTRACT: Scope = Scope::LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
 
 fn net(handled: Net, rules: &[(u64, Net)]) -> Ruleset {
-    let mut ruleset = Ruleset::new(Handled {
+    let handled = Handled {
         net: handled,
         ..Handled::default()
-    })
-    .unwrap();
+    };
+    let mut ruleset = Ruleset::new(handled, free).unwrap();
     for &(port, rights) in rules {
         ruleset.allow_port(port, rights).unwrap();
     }
@@ -26,11 +26,11 @@ fn net(handled: Net, rules: &[(u64, Net)]) -> Ruleset {
 }
 
 fn scoped(scoped: Scope) -> Ruleset {
-    Ruleset::new(Handled {
+    let handled = Handled {
         scoped,
         ..Handled::default()
-    })
-    .unwrap()
+    };
+    Ruleset::new(handled, free).unwrap()
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn a_ruleset_handles_what_exists() {
             net: Net(net),
             scoped: Scope(scoped),
         };
-        Ruleset::new(handled).err()
+        Ruleset::new(handled, free).err()
     };
     assert_eq!(new(0, 0, 0), Some(Errno::ENOMSG));
     assert_eq!(new(0xffff, 3, 3), None);
@@ -55,7 +55,7 @@ fn a_rule_allows_what_is_handled() {
     let mut files = ruleset(READ | READ_DIR, &[]);
     let mut allow = |path, is_dir, rights| {
         files
-            .allow_beneath(object(path), is_dir, Arc::new(()), rights)
+            .allow_beneath(object(path), is_dir, pin(), rights)
             .err()
     };
     assert_eq!(allow("/a", true, Fs(0)), Some(Errno::ENOMSG));
@@ -72,12 +72,7 @@ fn a_rule_allows_what_is_handled() {
 }
 
 #[test]
-fn rules_and_layers_have_an_end() {
-    let mut ports = net(BIND, &[]);
-    for port in 0..MAX_RULES as u64 {
-        ports.allow_port(port, BIND).unwrap();
-    }
-    assert_eq!(ports.allow_port(7, BIND), Ok(()), "that rule exists");
+fn layers_have_an_end() {
     let files = ruleset(READ, &[]);
     let mut inner = domain(std::slice::from_ref(&files));
     for _ in 1..MAX_LAYERS {

@@ -1,9 +1,12 @@
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::sync::Arc;
 use core::any::Any;
 
 use abi::Errno;
 
-use crate::{Fs, Net, Object, Result, Scope};
+use crate::{
+    table::{Charge, Table},
+    Fs, Net, Object, Result, Scope,
+};
 
 /// Every right that exists.
 pub(crate) const FS_RIGHTS: Fs = Fs((Fs::LANDLOCK_ACCESS_FS_IOCTL_DEV.0 << 1) - 1);
@@ -16,10 +19,6 @@ pub const FILE_RIGHTS: Fs = Fs(Fs::LANDLOCK_ACCESS_FS_EXECUTE.0
     | Fs::LANDLOCK_ACCESS_FS_READ_FILE.0
     | Fs::LANDLOCK_ACCESS_FS_TRUNCATE.0
     | Fs::LANDLOCK_ACCESS_FS_IOCTL_DEV.0);
-
-/// The most rules of one ruleset. They are in memory of the kernel that
-/// nobody is charged for.
-pub const MAX_RULES: usize = 1 << 16;
 
 /// What a ruleset takes away but for what its rules allow.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,18 +38,29 @@ struct Beneath {
     _pin: Pin,
 }
 
+/// What the rules of a ruleset allow.
+struct Rules {
+    files: Table<Object, Beneath>,
+    ports: Table<u16, Net>,
+    /// Of both kinds. There may be as many as this can count.
+    count: u32,
+}
+
 /// What a program writes before it takes it on itself.
+///
+/// A clone has the same rules in the same memory, until either gets more.
 #[derive(Clone)]
 pub struct Ruleset {
     pub(crate) handled: Handled,
-    files: BTreeMap<Object, Beneath>,
-    ports: BTreeMap<u16, Net>,
+    rules: Arc<Rules>,
+    charge: Charge,
 }
 
 impl Ruleset {
     /// A ruleset without rules. `EINVAL` for rights that do not exist, and
-    /// `ENOMSG` for one that handles nothing.
-    pub fn new(handled: Handled) -> Result<Ruleset> {
+    /// `ENOMSG` for one that handles nothing. `charge` hears of the memory
+    /// its rules take.
+    pub fn new(handled: Handled, charge: Charge) -> Result<Ruleset> {
         let Handled { fs, net, scoped } = handled;
         if !FS_RIGHTS.contains(fs) || !NET_RIGHTS.contains(net) || !SCOPES.contains(scoped) {
             return Err(Errno::EINVAL);
@@ -60,8 +70,12 @@ impl Ruleset {
         }
         Ok(Ruleset {
             handled,
-            files: BTreeMap::new(),
-            ports: BTreeMap::new(),
+            rules: Arc::new(Rules {
+                files: Table::new(),
+                ports: Table::new(),
+                count: 0,
+            }),
+            charge,
         })
     }
 
@@ -88,16 +102,15 @@ impl Ruleset {
         if !is_dir && !FILE_RIGHTS.contains(rights) {
             return Err(Errno::EINVAL);
         }
-        if let Some(rule) = self.files.get_mut(&object) {
-            rule.allowed |= rights;
-            return Ok(());
-        }
-        self.has_room()?;
-        let rule = Beneath {
-            allowed: rights,
+        let known = self.rules.files.get(object).is_some();
+        let charge = self.charge;
+        let rules = self.change(!known)?;
+        let new = Beneath {
+            allowed: Fs(0),
             _pin: pin,
         };
-        self.files.insert(object, rule);
+        rules.files.entry(object, new, charge)?.allowed |= rights;
+        rules.count += u32::from(!known);
         Ok(())
     }
 
@@ -110,29 +123,38 @@ impl Ruleset {
             return Err(Errno::EINVAL);
         }
         let port = u16::try_from(port).map_err(|_| Errno::EINVAL)?;
-        if !self.ports.contains_key(&port) {
-            self.has_room()?;
-        }
-        *self.ports.entry(port).or_default() |= rights;
+        let known = self.rules.ports.get(port).is_some();
+        let charge = self.charge;
+        let rules = self.change(!known)?;
+        *rules.ports.entry(port, Net(0), charge)? |= rights;
+        rules.count += u32::from(!known);
         Ok(())
     }
 
-    fn has_room(&self) -> Result<()> {
-        match self.files.len() + self.ports.len() < MAX_RULES {
-            true => Ok(()),
-            false => Err(Errno::E2BIG),
+    /// The rules, to change them, which no other ruleset has then. `E2BIG`
+    /// if they are to be more than can be.
+    fn change(&mut self, more: bool) -> Result<&mut Rules> {
+        if more && self.rules.count == u32::MAX {
+            return Err(Errno::E2BIG);
         }
+        if Arc::get_mut(&mut self.rules).is_none() {
+            self.rules = Arc::new(Rules {
+                files: self.rules.files.try_clone()?,
+                ports: self.rules.ports.try_clone()?,
+                count: self.rules.count,
+            });
+        }
+        Ok(Arc::get_mut(&mut self.rules).expect("the rules are this ruleset's alone"))
     }
 
     /// What the rule on `object` itself allows.
     pub(crate) fn on_file(&self, object: Object) -> Fs {
-        self.files
-            .get(&object)
-            .map_or(Fs(0), |beneath| beneath.allowed)
+        let rule = self.rules.files.get(object);
+        rule.map_or(Fs(0), |rule| rule.allowed)
     }
 
     /// What the rule on `port` allows.
     pub(crate) fn on_port(&self, port: u16) -> Net {
-        self.ports.get(&port).copied().unwrap_or_default()
+        self.rules.ports.get(port).copied().unwrap_or_default()
     }
 }

@@ -42,13 +42,16 @@ impl Missing {
 
 impl Domain {
     /// The domain of a thread in `outer` that takes `ruleset` on itself as
-    /// it is. `E2BIG` if it has as many as a thread may have.
+    /// it is, which takes no memory for its rules. `E2BIG` if it has as many
+    /// as a thread may have.
     pub fn enter(outer: Option<&Domain>, ruleset: &Ruleset) -> Result<Domain> {
         let outer = outer.map_or(&[][..], |outer| &outer.0);
         if outer.len() == MAX_LAYERS {
             return Err(Errno::E2BIG);
         }
-        let mut layers = Vec::with_capacity(outer.len() + 1);
+        let mut layers = Vec::new();
+        let room = layers.try_reserve_exact(outer.len() + 1);
+        room.map_err(|_| Errno::ENOMEM)?;
         layers.extend_from_slice(outer);
         layers.push(Arc::new(ruleset.clone()));
         Ok(Domain(Arc::new(layers)))

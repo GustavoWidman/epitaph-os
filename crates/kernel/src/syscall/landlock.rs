@@ -3,6 +3,7 @@
 
 use alloc::sync::Arc;
 
+use ::cgroup::memory::Kind;
 use abi::{
     Errno, LandlockCreate, LandlockNetPortAttr, LandlockPathBeneathAttr, LandlockRestrict,
     LandlockRule, LandlockRulesetAttr, OpenFlags, Pod,
@@ -12,7 +13,8 @@ use vfs::{FileOps, OpenFile, PollEvents};
 
 use super::Result;
 use crate::{
-    mm::PAGE_SIZE,
+    cgroup::memory,
+    mm::{PhysAddr, PAGE_SIZE},
     process::{self, current},
     sync::Mutex,
     uaccess,
@@ -76,10 +78,14 @@ pub fn create_ruleset(attr: u64, size: u64, flags: u32) -> Result {
         };
     }
     let attr = read_attr(attr, size)?;
-    let ruleset = Ruleset::new(Handled {
+    let handled = Handled {
         fs: Fs(attr.handled_access_fs),
         net: Net(attr.handled_access_net),
         scoped: Scope(attr.scoped),
+    };
+    let ruleset = Ruleset::new(handled, |page| {
+        let frame = PhysAddr::from_direct(page as u64);
+        memory::charge(frame, Kind::Kernel);
     })?;
     let file = Arc::new(Written(Mutex::new(ruleset)));
     let file = OpenFile::anonymous(file, OpenFlags::O_RDWR)?;

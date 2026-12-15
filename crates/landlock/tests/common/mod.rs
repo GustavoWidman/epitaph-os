@@ -6,7 +6,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use landlock::{Domain, Fs, Handled, Object, Ruleset};
+use landlock::{Domain, Fs, Handled, Object, Pin, Ruleset};
 
 pub const READ: Fs = Fs::LANDLOCK_ACCESS_FS_READ_FILE;
 pub const WRITE: Fs = Fs::LANDLOCK_ACCESS_FS_WRITE_FILE;
@@ -17,6 +17,13 @@ pub const REMOVE_DIR: Fs = Fs::LANDLOCK_ACCESS_FS_REMOVE_DIR;
 pub const MAKE: Fs = Fs::LANDLOCK_ACCESS_FS_MAKE_REG;
 pub const MAKE_DIR: Fs = Fs::LANDLOCK_ACCESS_FS_MAKE_DIR;
 pub const REFER: Fs = Fs::LANDLOCK_ACCESS_FS_REFER;
+
+pub fn pin() -> Pin {
+    Arc::new(())
+}
+
+/// Who does not ask what rules cost.
+pub fn free(_page: *const u8) {}
 
 pub fn object(path: &str) -> Object {
     let mut hasher = DefaultHasher::new();
@@ -50,11 +57,11 @@ pub fn ruleset(handled: Fs, rules: &[(&str, Fs)]) -> Ruleset {
         fs: handled,
         ..Handled::default()
     };
-    let mut ruleset = Ruleset::new(handled).unwrap();
+    let mut ruleset = Ruleset::new(handled, free).unwrap();
     for &(path, rights) in rules {
         let is_dir = !path.ends_with(".f");
         ruleset
-            .allow_beneath(object(path), is_dir, Arc::new(()), rights)
+            .allow_beneath(object(path), is_dir, pin(), rights)
             .unwrap();
     }
     ruleset
