@@ -5,8 +5,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::command::{
-    boot_disk_args, prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled,
-    DEFAULT_MEMORY, HEADLESS,
+    boot_disk_args, prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled, Machine,
+    HEADLESS,
 };
 use super::output::{
     qemu_output_text, spawn_stderr_reader, spawn_stdout_reader, stop_qemu, stop_spawned_qemu,
@@ -20,17 +20,16 @@ use crate::platform::{ExceptionKind, Target};
 /// through the gdbstub and waits for the kernel's exception report. Returns
 /// the outcome and the console output.
 pub(crate) fn run_exception_test(
-    target: Target,
+    machine: Machine,
     kind: ExceptionKind,
     image: &Path,
     kernel: &Path,
     work_dir: &Path,
-    cpus: u32,
 ) -> (Result<(), String>, String) {
-    let case = ExceptionCase { target, kind, cpus };
+    let case = ExceptionCase { machine, kind };
     let mut output = String::new();
     let result = (|| {
-        let firmware_vars = prepare_firmware_vars(target, work_dir)?;
+        let firmware_vars = prepare_firmware_vars(machine.target, work_dir)?;
         let runtime_image = prepare_runtime_image(work_dir, image)?;
         test_qemu_gdbstub_exception(case, kernel, &firmware_vars, &runtime_image, &mut output)
     })();
@@ -41,15 +40,14 @@ pub(crate) fn run_exception_test(
 }
 
 #[derive(Clone, Copy)]
-struct ExceptionCase {
-    target: Target,
+struct ExceptionCase<'a> {
+    machine: Machine<'a>,
     kind: ExceptionKind,
-    cpus: u32,
 }
 
-impl ExceptionCase {
+impl ExceptionCase<'_> {
     fn patch_bytes(self) -> Vec<u8> {
-        self.kind.patch_bytes_for_target(self.target)
+        self.kind.patch_bytes_for_target(self.machine.target)
     }
 
     /// The report of the exception, up to the address for an overflow, whose
@@ -70,7 +68,7 @@ impl ExceptionCase {
     }
 
     fn expected_fault_address(self) -> Option<u64> {
-        match (self.kind, self.target) {
+        match (self.kind, self.machine.target) {
             (ExceptionKind::PageFault, Target::X86_64) => Some(0x10_0000),
             (ExceptionKind::PageFault, Target::Aarch64) => Some(0x4000_0000),
             _ => None,
@@ -78,7 +76,7 @@ impl ExceptionCase {
     }
 
     fn expected_raw_metadata(self) -> &'static str {
-        match (self.kind, self.target) {
+        match (self.kind, self.machine.target) {
             (ExceptionKind::StackOverflow, _) => "",
             (ExceptionKind::Breakpoint, Target::X86_64) => " x86_vector=0x03",
             (ExceptionKind::PageFault, Target::X86_64) => {
@@ -107,11 +105,9 @@ fn test_qemu_gdbstub_exception(
 ) -> Result<(), String> {
     let gdb = GdbSocket::new();
     let mut command = qemu_command(
-        case.target,
+        case.machine,
         firmware_vars,
-        &boot_disk_args(case.target, runtime_image)?,
-        DEFAULT_MEMORY,
-        case.cpus,
+        &boot_disk_args(case.machine.target, runtime_image)?,
     )?;
     command.args(HEADLESS).arg("-no-shutdown");
     command.args(gdb.args()?);
@@ -120,7 +116,7 @@ fn test_qemu_gdbstub_exception(
     let mut child = command.spawn().map_err(|err| {
         format!(
             "failed to start qemu exception test for {}: {err}",
-            case.target.as_str()
+            case.machine.target.as_str()
         )
     })?;
 

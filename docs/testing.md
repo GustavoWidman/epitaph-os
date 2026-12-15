@@ -24,6 +24,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--kernel` | `both` | `epitaph`, `linux` or `both` |
 | `--cpus N` | all | Run only the boots whose machine has N CPUs |
 | `--jobs N` | CPU count | QEMU instances at once |
+| `--accel` | `auto` | Which machines run on the host's own CPUs: `auto` takes those the host can run, `native` fails where it cannot, `emulated` takes none |
 | `--disk DEVICE` | none | Run only the boots with a data disk on virtio-blk, with the disk attached as `virtio-blk`, `virtio-scsi`, `nvme` or `nvme-4k` instead |
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
@@ -35,7 +36,9 @@ The `fsbench` and `hello` boots run only when a filter names them. A filter pick
 
 Every test runs in a boot. A boot is one QEMU instance of one image on one kernel, arch and CPU count.
 
-Every machine has 4 CPUs, passed to QEMU as `-smp 4` with `-accel tcg,thread=multi`, so each vCPU runs on a host thread of its own and guest threads on different CPUs run in parallel. Epitaph also boots `ktest` and `user` with one CPU, to keep the uniprocessor path tested; Linux boots only with 4. `cargo xtask run` boots 4 CPUs as well, and `--smp N` changes the count.
+A machine of the host's own architecture runs on the host's CPUs, through KVM or Apple's hypervisor, when the host lets it. It has the CPU model of the host, runs several times as fast, and is the only kind whose timings say anything about a kernel. Every other machine is emulated with `-accel tcg,thread=multi`, where each vCPU has a host thread of its own and guest threads on different CPUs run in parallel. `--accel emulated` emulates them all, as for a CPU model the host is not.
+
+Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest` and `user` with one CPU, to keep the uniprocessor path tested; Linux boots only with 4. `cargo xtask run` boots 4 CPUs as well, and `--smp N` changes the count.
 
 | Boot | Kernels | CPUs | What it holds |
 | --- | --- | --- | --- |
@@ -53,7 +56,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4` with `-accel tcg,thread=mul
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
 | `exception::<kind>` | Epitaph | 4 | The `probe` kernel. xtask patches a faulting instruction in through the QEMU gdbstub and checks the exception report. |
 
-Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`. A userspace test that fails on Linux is a broken test. Both kernels' `x86_64` machines have a `qemu64` CPU with RDRAND, so Linux seeds its random pool at boot and `getrandom` does not block, and with SMEP and SMAP; the `aarch64` machines have a `neoverse-n1`, which has PAN. Each kernel turns these on, so neither runs or touches user pages outside its user-access routines.
+Linux is the `linuxPackages_latest` kernel from nixpkgs, booted directly with `-kernel` and `-initrd`. A userspace test that fails on Linux is a broken test. Both kernels' emulated `x86_64` machines have a `qemu64` CPU with RDRAND, so Linux seeds its random pool at boot and `getrandom` does not block, and with SMEP and SMAP; the emulated `aarch64` machines have a `neoverse-n1`, which has PAN. Each kernel turns these on, so neither runs or touches user pages outside its user-access routines.
 
 ### The disk boot
 
@@ -237,6 +240,6 @@ Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs` and `crates
 
 ## Timeouts
 
-A boot may run for 60 seconds, each of a crash test's two boots too, and the `user`, `disk` and `store` boots, which do the most, for 120. A userspace test may run for 10, one of the store's for 20, and a console may stay silent for 5 more than that while records are due. An `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its QEMU runs without acceleration.
+A boot may run for 60 seconds, each of a crash test's two boots too, and the `user`, `disk` and `store` boots, which do the most, for 120. A userspace test may run for 10, one of the store's for 20, and a console may stay silent for 5 more than that while records are due. An `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its hosts are slow and emulate `aarch64`.
 
 `EPITAPH_SHARED_HOST=1` tells the tests that the host's cores are shared, as on a CI runner with fewer cores than the boots it runs at once have vCPUs. xtask then puts `/etc/test-shared-host` in the test images, and a test that compares wall-clock times, such as `user::smp_speedup`, skips with its measurements instead of failing (`cases::shared_host`). CI sets it.

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::disk::{drive_args, DiskDevice, Drive};
 use crate::net::Card;
-use crate::platform::Target;
+use crate::platform::{Accel, AccelChoice, Target};
 use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
 
 /// The memory of a machine, as QEMU's `-m` takes it, unless its image needs
@@ -17,12 +17,43 @@ pub(crate) const DEFAULT_MEMORY: &str = "512M";
 /// another count.
 pub(crate) const DEFAULT_CPUS: u32 = 4;
 
-/// The x86_64 CPU of both kernels' machines. RDRAND lets Linux seed its
+/// A machine for either kernel, but for its devices.
+#[derive(Clone, Copy)]
+pub(crate) struct Machine<'a> {
+    pub(crate) target: Target,
+    pub(crate) accel: Accel,
+    pub(crate) cpus: u32,
+    /// As QEMU's `-m` takes it.
+    pub(crate) memory: &'a str,
+}
+
+impl Machine<'_> {
+    /// QEMU with the machine's board, CPUs and memory.
+    fn command(self) -> Command {
+        let (program, board, emulated) = match self.target {
+            Target::X86_64 => ("qemu-system-x86_64", "q35", X86_64_CPU),
+            Target::Aarch64 => ("qemu-system-aarch64", "virt,gic-version=3", AARCH64_CPU),
+        };
+        let cpu = match self.accel {
+            Accel::Tcg => emulated,
+            Accel::Kvm | Accel::Hvf => "host",
+        };
+        let mut command = Command::new(program);
+        command
+            .args(["-machine", board, "-accel", self.accel.qemu_option()])
+            .args(["-cpu", cpu, "-smp", &self.cpus.to_string()])
+            .args(["-m", self.memory])
+            .args(EXIT_WITH_XTASK);
+        command
+    }
+}
+
+/// The emulated x86_64 CPU of both kernels' machines. RDRAND lets Linux seed its
 /// random pool at boot; without it, getrandom blocks for seconds after boot.
 /// SMEP and SMAP keep each kernel from running or touching user pages
 /// outside its user-access routines.
 const X86_64_CPU: &str = "qemu64,+rdrand,+smep,+smap";
-/// The aarch64 CPU of both kernels' machines: an Armv8.2 core, which has
+/// The emulated aarch64 CPU of both kernels' machines: an Armv8.2 core, which has
 /// Privileged Access Never.
 const AARCH64_CPU: &str = "neoverse-n1";
 
@@ -40,10 +71,17 @@ pub(crate) const HEADLESS: [&str; 5] = ["-display", "none", "-serial", "stdio", 
 /// with a network card on QEMU's user network if `net` is set.
 pub(super) fn run_qemu(
     target: Target,
+    accel: AccelChoice,
     cpus: u32,
     device: Option<DiskDevice>,
     net: bool,
 ) -> Result<(), String> {
+    let machine = Machine {
+        target,
+        accel: accel.of(target)?,
+        cpus,
+        memory: DEFAULT_MEMORY,
+    };
     crate::commands::image(target)?;
     let image_path = target.image_path();
 
@@ -61,7 +99,7 @@ pub(super) fn run_qemu(
             drive_args(device, &[boot])?
         }
     };
-    let mut command = qemu_command(target, &firmware_vars, &disks, DEFAULT_MEMORY, cpus)?;
+    let mut command = qemu_command(machine, &firmware_vars, &disks)?;
     if net {
         command.args(Card::default().args());
     }
@@ -117,60 +155,25 @@ pub(crate) fn prepare_firmware_vars(target: Target, dir: &Path) -> Result<PathBu
     Ok(destination)
 }
 
-/// QEMU booting through the firmware from one of the disks that `disks`
-/// attaches, with `memory` as `-m` takes it and `cpus` CPUs.
+/// QEMU booting `machine` through the firmware from one of the disks that
+/// `disks` attaches.
 pub(crate) fn qemu_command(
-    target: Target,
+    machine: Machine,
     firmware_vars: &Path,
     disks: &[String],
-    memory: &str,
-    cpus: u32,
 ) -> Result<Command, String> {
-    let mut command = match target {
-        Target::X86_64 => {
-            let mut command = Command::new("qemu-system-x86_64");
-            let firmware_code = required_env(target.firmware_code_env())?;
-            command.args([
-                "-machine",
-                "q35",
-                "-cpu",
-                X86_64_CPU,
-                "-m",
-                memory,
-                "-drive",
-                &format!(
-                    "if=pflash,format=raw,readonly=on,file={}",
-                    path_as_str(&firmware_code)?
-                ),
-                "-drive",
-                &format!("if=pflash,format=raw,file={}", path_as_str(firmware_vars)?),
-            ]);
-            command
-        }
-        Target::Aarch64 => {
-            let mut command = Command::new("qemu-system-aarch64");
-            let firmware_code = required_env(target.firmware_code_env())?;
-            command.args([
-                "-machine",
-                "virt,gic-version=3",
-                "-cpu",
-                AARCH64_CPU,
-                "-m",
-                memory,
-                "-drive",
-                &format!(
-                    "if=pflash,format=raw,readonly=on,file={}",
-                    path_as_str(&firmware_code)?
-                ),
-                "-drive",
-                &format!("if=pflash,format=raw,file={}", path_as_str(firmware_vars)?),
-            ]);
-            command
-        }
-    };
+    let firmware_code = required_env(machine.target.firmware_code_env())?;
+    let mut command = machine.command();
+    command.args([
+        "-drive",
+        &format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            path_as_str(&firmware_code)?
+        ),
+        "-drive",
+        &format!("if=pflash,format=raw,file={}", path_as_str(firmware_vars)?),
+    ]);
     command.args(disks);
-    command.args(cpu_args(cpus));
-    command.args(EXIT_WITH_XTASK);
     command.args(NO_BOOT_MENU);
     Ok(command)
 }
@@ -201,17 +204,6 @@ const EXIT_WITH_XTASK: [&str; 2] = ["-run-with", "exit-with-parent=on"];
 /// menu.
 const NO_BOOT_MENU: [&str; 2] = ["-boot", "menu=on,splash-time=0"];
 
-/// `cpus` vCPUs, each on its own host thread, so that guest threads on
-/// different CPUs run in parallel.
-fn cpu_args(cpus: u32) -> [String; 4] {
-    [
-        "-smp".into(),
-        cpus.to_string(),
-        "-accel".into(),
-        "tcg,thread=multi".into(),
-    ]
-}
-
 /// Every test timeout is multiplied by `EPITAPH_TIMEOUT_SCALE`, for hosts
 /// whose QEMU runs slower.
 pub(crate) fn scaled(duration: Duration) -> Duration {
@@ -223,33 +215,21 @@ pub(crate) fn scaled(duration: Duration) -> Duration {
     duration.mul_f64(scale)
 }
 
-/// QEMU booting Linux directly, with `initramfs` as its root, `options`
-/// added to its command line, the disks that `disks` attaches, `memory` as
-/// `-m` takes it and `cpus` CPUs.
+/// QEMU booting Linux directly on `machine`, with `initramfs` as its root,
+/// `options` added to its command line and the disks that `disks` attaches.
 pub(crate) fn linux_command(
-    target: Target,
+    machine: Machine,
     initramfs: &Path,
     options: &str,
     disks: &[String],
-    memory: &str,
-    cpus: u32,
 ) -> Result<Command, String> {
-    let kernel = required_env(target.linux_kernel_env())?;
-    let (mut command, console) = match target {
-        Target::X86_64 => {
-            let mut command = Command::new("qemu-system-x86_64");
-            command.args(["-machine", "q35", "-cpu", X86_64_CPU]);
-            (command, "ttyS0")
-        }
-        Target::Aarch64 => {
-            let mut command = Command::new("qemu-system-aarch64");
-            command.args(["-machine", "virt,gic-version=3", "-cpu", AARCH64_CPU]);
-            (command, "ttyAMA0")
-        }
+    let kernel = required_env(machine.target.linux_kernel_env())?;
+    let console = match machine.target {
+        Target::X86_64 => "ttyS0",
+        Target::Aarch64 => "ttyAMA0",
     };
+    let mut command = machine.command();
     command.args([
-        "-m",
-        memory,
         "-kernel",
         path_as_str(&kernel)?,
         "-initrd",
@@ -259,7 +239,5 @@ pub(crate) fn linux_command(
         &format!("console={console} panic=-1 quiet {options}"),
     ]);
     command.args(disks);
-    command.args(cpu_args(cpus));
-    command.args(EXIT_WITH_XTASK);
     Ok(command)
 }

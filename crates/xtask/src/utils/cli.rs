@@ -4,7 +4,7 @@ use crate::test;
 
 use crate::commands;
 use crate::gen_abi;
-use crate::platform::Target;
+use crate::platform::{AccelChoice, Target};
 
 #[derive(Parser)]
 #[command(disable_version_flag = true, arg_required_else_help = true)]
@@ -26,10 +26,11 @@ impl Cli {
             } => commands::flash(target, &destination, force),
             CommandLine::Run {
                 target,
+                accel,
                 smp,
                 disk,
                 net,
-            } => commands::run_qemu(target, smp, disk, net),
+            } => commands::run_qemu(target, accel, smp, disk, net),
             CommandLine::Test(options) => test::run(options),
             CommandLine::GenAbi => gen_abi::gen_abi(),
         }
@@ -54,6 +55,9 @@ enum CommandLine {
     #[command(about = "Build the boot image and run it in QEMU")]
     Run {
         target: Target,
+        /// Whether the machine runs on the host's own CPUs.
+        #[arg(long, value_enum, default_value_t)]
+        accel: AccelChoice,
         /// CPUs of the machine.
         #[arg(long, default_value_t = commands::DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..))]
         smp: u32,
