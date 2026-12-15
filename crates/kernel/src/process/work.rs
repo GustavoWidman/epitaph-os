@@ -94,8 +94,24 @@ impl Queue {
 /// Leaves `work` for `task` to do soon, whatever it is doing. May be called
 /// from an interrupt handler.
 pub fn leave(task: &Arc<Task>, work: Arc<dyn Work>) {
+    if put(task, work) {
+        sched::interrupt(task);
+    }
+}
+
+/// [`leave`] for a thread that is in no hurry: one that runs its program does
+/// the work the next time it is in the kernel.
+pub fn leave_quietly(task: &Arc<Task>, work: Arc<dyn Work>) {
+    if put(task, work) {
+        sched::wake(task);
+    }
+}
+
+/// Leaves `work`, and reports whether `task` is there to do it.
+fn put(task: &Arc<Task>, work: Arc<dyn Work>) -> bool {
     let Some(thread) = task.user() else {
-        return orphan(work);
+        orphan(work);
+        return false;
     };
     let refused = {
         let mut left = thread.work.left.lock();
@@ -108,14 +124,18 @@ pub fn leave(task: &Arc<Task>, work: Arc<dyn Work>) {
             }
         }
     };
-    match refused {
-        Some(work) => orphan(work),
-        None => {
-            thread.notify();
-            task.set_woken();
-            sched::interrupt(task);
-        }
+    if let Some(work) = refused {
+        orphan(work);
+        return false;
     }
+    thread.notify();
+    task.set_woken();
+    true
+}
+
+/// Whether work is left for the calling thread.
+pub fn is_left() -> bool {
+    current().thread().work.has_any()
 }
 
 /// Does the work left for the calling thread; reports whether there was
@@ -220,7 +240,8 @@ static ORPHANS: Orphans = Orphans {
     come: WaitQueue::new(),
 };
 
-fn orphan(work: Arc<dyn Work>) {
+/// Leaves `work` for a kernel thread, as the thread it is for has ended.
+pub fn orphan(work: Arc<dyn Work>) {
     ORPHANS.work.lock().push_back(work);
     ORPHANS.come.wake_one();
 }

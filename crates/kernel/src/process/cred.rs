@@ -16,38 +16,75 @@ use crate::sync::IrqSpinLock;
 
 /// Where a thread or a process has its credentials.
 pub(super) struct Slot {
-    cred: IrqSpinLock<Arc<Cred>>,
-    /// They are of a user namespace below the initial one, which nobody
-    /// leaves again. Most are not, and need no lock to say so.
+    held: IrqSpinLock<Held>,
+    /// Those it acts with are of a user namespace below the initial one,
+    /// which nobody leaves again. Most are not, and need no lock to say so.
     nested: AtomicBool,
+}
+
+struct Held {
+    /// What it acts with.
+    acting: Arc<Cred>,
+    /// Its own, while it acts with others.
+    own: Option<Arc<Cred>>,
 }
 
 impl Slot {
     pub fn new(cred: Arc<Cred>) -> Slot {
         Slot {
             nested: AtomicBool::new(!cred.user_ns.is_initial()),
-            cred: IrqSpinLock::new(cred),
+            held: IrqSpinLock::new(Held {
+                acting: cred,
+                own: None,
+            }),
         }
     }
 
     fn get(&self) -> Arc<Cred> {
-        self.cred.lock().clone()
+        self.held.lock().acting.clone()
     }
 
-    /// Returns the old ones, for the caller to drop without a lock: what
-    /// they hold may take a while to let go.
+    fn own(&self) -> Arc<Cred> {
+        let held = self.held.lock();
+        held.own.as_ref().unwrap_or(&held.acting).clone()
+    }
+
+    /// Changes its own ones. Returns the old ones, for the caller to drop
+    /// without a lock: what they hold may take a while to let go.
     #[must_use]
     fn replace(&self, new: Arc<Cred>) -> Arc<Cred> {
-        let mut cred = self.cred.lock();
+        let mut held = self.held.lock();
+        match &mut held.own {
+            Some(own) => core::mem::replace(own, new),
+            None => self.act(&mut held, new),
+        }
+    }
+
+    /// Acts with `cred` until [`Slot::give_back`].
+    fn borrow(&self, cred: Arc<Cred>) {
+        let mut held = self.held.lock();
+        debug_assert!(held.own.is_none(), "credentials borrowed over others");
+        held.own = Some(self.act(&mut held, cred));
+    }
+
+    /// Acts with its own again, and returns those it borrowed.
+    #[must_use]
+    fn give_back(&self) -> Arc<Cred> {
+        let mut held = self.held.lock();
+        let own = held.own.take().expect("borrowed credentials");
+        self.act(&mut held, own)
+    }
+
+    fn act(&self, held: &mut Held, with: Arc<Cred>) -> Arc<Cred> {
         self.nested
-            .store(!new.user_ns.is_initial(), Ordering::Relaxed);
-        core::mem::replace(&mut *cred, new)
+            .store(!with.user_ns.is_initial(), Ordering::Relaxed);
+        core::mem::replace(&mut held.acting, with)
     }
 
     #[inline]
     pub fn user_ns(&self) -> UserNs {
         match self.nested.load(Ordering::Relaxed) {
-            true => self.cred.lock().user_ns.clone(),
+            true => self.held.lock().acting.user_ns.clone(),
             false => UserNs::INITIAL,
         }
     }
@@ -107,12 +144,12 @@ pub fn confine(
     let current = current();
     let thread = current.thread();
     loop {
-        let outer = thread.cred().domain.clone();
+        let outer = thread.own_cred().domain.clone();
         let domain = enter(outer.as_ref())?;
         let mut replaced = Vec::new();
         let entered = thread.process().with_threads(|threads| {
             // Another thread may have given this one a domain since.
-            if thread.cred().domain != outer {
+            if thread.own_cred().domain != outer {
                 return Ok(false);
             }
             let others = match everywhere {
@@ -140,19 +177,39 @@ pub fn confine(
     }
 }
 
+/// Runs `call` with `cred`, if there is any, in place of the calling
+/// thread's own credentials. Others go by its own meanwhile.
+pub fn acting_as<T>(cred: Option<&Arc<Cred>>, call: impl FnOnce() -> T) -> T {
+    let Some(cred) = cred else {
+        return call();
+    };
+    let current = current();
+    let slot = &current.thread().cred;
+    slot.borrow(cred.clone());
+    let result = call();
+    drop(slot.give_back());
+    result
+}
+
 impl Thread {
+    /// Those it acts with, which may be borrowed: see [`acting_as`].
     pub fn cred(&self) -> Arc<Cred> {
         self.cred.get()
+    }
+
+    /// Its own, which others go by.
+    pub fn own_cred(&self) -> Arc<Cred> {
+        self.cred.own()
     }
 
     /// Only the thread itself changes its credentials. They keep the
     /// Landlock domain it has.
     pub(super) fn set_cred(&self, new: Cred) {
-        if self.cred().uid != new.uid {
+        if self.own_cred().uid != new.uid {
             self.count_as(new.uid);
         }
         let old = self.process().with_threads(|_| {
-            let domain = self.cred().domain.clone();
+            let domain = self.own_cred().domain.clone();
             self.put_cred(Cred { domain, ..new })
         });
         drop(old);
@@ -162,7 +219,7 @@ impl Thread {
     /// this one is in or joins, and drops what this returns without it.
     #[must_use]
     pub(super) fn limit_to(&self, domain: Option<Domain>) -> Arc<Cred> {
-        let old = self.cred();
+        let old = self.own_cred();
         if old.domain == domain {
             return old;
         }
@@ -182,7 +239,8 @@ impl Thread {
         self.cred.replace(new)
     }
 
-    /// Acts with `cred` for a while, without being counted as another user.
+    /// Takes `cred` for its own without being counted as another user, as a
+    /// worker does.
     pub(super) fn act_as(&self, cred: Arc<Cred>) {
         drop(self.cred.replace(cred));
     }

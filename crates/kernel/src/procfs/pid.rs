@@ -220,7 +220,7 @@ pub(super) fn namespace(pid: Pid, index: usize) -> Result<Namespace> {
     process.check_inspect()?;
     let task = leader(&process).ok();
     let thread = task.as_ref().and_then(|task| task.user());
-    let cred = thread.map_or_else(|| process.cred(), Thread::cred);
+    let cred = thread.map_or_else(|| process.cred(), Thread::own_cred);
     let left = match thread.and_then(Thread::live_namespaces) {
         Some(namespaces) => namespaces.link(index, &process, &cred),
         None => namespace::link_of_ended(index, &process, &cred),
@@ -538,7 +538,7 @@ fn status(pid: Pid, view: &PidNs) -> Result<String> {
         .as_ref()
         .map(|task| task.switches())
         .unwrap_or_default();
-    let cred = thread.map_or_else(|| process.cred(), Thread::cred);
+    let cred = thread.map_or_else(|| process.cred(), Thread::own_cred);
     let group = process.group();
     let threads = process.with_threads(|threads| threads.len().max(1));
     let memory = thread

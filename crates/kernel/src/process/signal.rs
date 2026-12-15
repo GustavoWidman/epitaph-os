@@ -352,7 +352,7 @@ pub fn may_signal(target: &Process, signal: Signal) -> bool {
 /// [`may_signal`] for one thread, which may be in another domain than the
 /// first of its process, or have another user.
 pub fn may_signal_thread(target: &Thread, signal: Signal) -> bool {
-    may_signal_one(target.process(), &target.cred(), signal)
+    may_signal_one(target.process(), &target.own_cred(), signal)
 }
 
 fn may_signal_one(target: &Process, theirs: &Cred, signal: Signal) -> bool {
