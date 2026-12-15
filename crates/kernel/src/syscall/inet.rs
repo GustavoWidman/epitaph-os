@@ -773,6 +773,10 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
         Socket::Udp(socket) => socket.change_filter(change),
         Socket::Raw(socket) => socket.change_filter(change),
     };
+    // Only the options of the protocols take an integer in fewer bytes.
+    if level == SocketOption::SOL_SOCKET.0 && name != SO_BINDTODEVICE && length < 4 {
+        return Err(Errno::EINVAL);
+    }
     if level == SocketOption::SOL_SOCKET.0 && filter::set_option(name, value, length, change)? {
         return Ok(0);
     }
