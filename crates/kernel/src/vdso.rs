@@ -5,8 +5,8 @@
 //! the kernel's. On aarch64 it also holds `__kernel_rt_sigreturn`, where a
 //! signal handler without `SA_RESTORER` returns. The image is assembled
 //! into the kernel from `asm/vdso_*.S` and copied into pages of its own at
-//! boot; `execve` maps it among the mappings of the new program and
-//! announces it with `AT_SYSINFO_EHDR`.
+//! boot; `execve` maps it among the mappings of the new program, which start
+//! at a random address, and announces it with `AT_SYSINFO_EHDR`.
 
 use alloc::sync::Arc;
 use core::{

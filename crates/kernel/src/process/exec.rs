@@ -160,7 +160,7 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
             argv: &argv_slices,
             envp: &envp,
             credentials,
-            layout: Layout::fixed(stack_limit),
+            layout: Layout::new(stack_limit),
             stack_limit,
         };
         let mut open_interpreter =

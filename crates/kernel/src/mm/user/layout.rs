@@ -1,9 +1,29 @@
 //! Where the parts of a program go in its address space, as on Linux: the
 //! stack at the top, mappings from some way below it downwards, the program
-//! at two thirds of the way up and its heap after it.
+//! at two thirds of the way up and its heap after it. Each of the four starts
+//! at a random distance from there, so that nobody can guess an address.
+
+use core::{
+    ops::RangeInclusive,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use super::page_ceil;
-use crate::mm::{PAGE_SIZE, USER_END};
+use crate::{
+    mm::{PAGE_SIZE, USER_END},
+    random,
+};
+
+/// What `/proc/sys/kernel/randomize_va_space` says: 0 for no random places, 1
+/// for all but the heap's, 2 for all.
+pub static RANDOMIZE: AtomicU32 = AtomicU32::new(2);
+/// How many bits of a mapping's page number are random,
+/// `/proc/sys/vm/mmap_rnd_bits`.
+pub static RANDOM_BITS: AtomicU32 = AtomicU32::new(28);
+#[cfg(target_arch = "x86_64")]
+pub const RANDOM_BITS_RANGE: RangeInclusive<u32> = 28..=32;
+#[cfg(target_arch = "aarch64")]
+pub const RANDOM_BITS_RANGE: RangeInclusive<u32> = 18..=33;
 
 /// `RLIMIT_STACK` where nobody set it, `_STK_LIM`.
 pub const STACK_LIMIT: u64 = 8 << 20;
@@ -11,11 +31,17 @@ pub const STACK_LIMIT: u64 = 8 << 20;
 pub const STACK_GUARD: u64 = 256 * PAGE;
 
 const PAGE: u64 = PAGE_SIZE as u64;
-/// The top of a stack.
+/// The top of a stack that is at no random place.
 const STACK_TOP: u64 = USER_END - PAGE;
-/// Where a position-independent program starts.
+/// Where a position-independent program starts that is at none.
 pub const PROGRAM: u64 = (USER_END / 3 * 2) & !(PAGE - 1);
 
+/// How far below `STACK_TOP` a stack starts at most.
+const STACK_SPREAD: u64 = 16 << 30;
+/// How far after its program a heap starts at most.
+const HEAP_SPREAD: u64 = 1 << 30;
+/// How far below the strings at its top the rest of a stack starts at most.
+const STRINGS_SPREAD: u64 = 8192;
 /// The least and the most that the mappings leave to the stack.
 const LEAST_FOR_STACK: u64 = 128 << 20;
 const MOST_FOR_STACK: u64 = USER_END / 6 * 5;
@@ -23,20 +49,58 @@ const MOST_FOR_STACK: u64 = USER_END / 6 * 5;
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     pub stack_top: u64,
+    /// What a stack leaves free between its strings and the rest.
+    pub below_strings: u64,
     /// Mappings placed anywhere go top-down from here.
     pub mmap_top: u64,
+    /// Where a position-independent program starts.
+    pub program: u64,
+    /// What lies between the program and its heap.
+    pub before_heap: u64,
 }
 
 impl Layout {
-    /// For a program that may have a stack of `stack_limit` bytes.
+    /// The same for every program that may have a stack of `stack_limit`
+    /// bytes.
     pub fn fixed(stack_limit: u64) -> Layout {
+        Layout::with(stack_limit, 0, |_| 0)
+    }
+
+    /// For a new program that may have a stack of `stack_limit` bytes, as
+    /// random as `/proc/sys` says.
+    pub fn new(stack_limit: u64) -> Layout {
+        let level = RANDOMIZE.load(Ordering::Relaxed);
+        if level == 0 {
+            return Layout::fixed(stack_limit);
+        }
+        let mut layout = Layout::with(stack_limit, STACK_SPREAD, |spread| {
+            let mut bytes = [0; 8];
+            random::fill(&mut bytes);
+            u64::from_le_bytes(bytes) % spread
+        });
+        if level == 1 {
+            layout.before_heap = 0;
+        }
+        layout
+    }
+
+    /// With each place as far as `random` says, which gets how far it may
+    /// be at most.
+    fn with(stack_limit: u64, stack_spread: u64, mut random: impl FnMut(u64) -> u64) -> Layout {
+        let mappings = PAGE << RANDOM_BITS.load(Ordering::Relaxed);
+        let mut pages = |spread| random(spread) & !(PAGE - 1);
         let for_stack = page_ceil(stack_limit)
             .unwrap_or(u64::MAX)
-            .saturating_add(STACK_GUARD)
+            .saturating_add(stack_spread + STACK_GUARD)
             .clamp(LEAST_FOR_STACK, MOST_FOR_STACK);
+        let under_stack = STACK_TOP - for_stack;
         Layout {
-            stack_top: STACK_TOP,
-            mmap_top: (STACK_TOP - for_stack) & !(PAGE - 1),
+            stack_top: STACK_TOP - pages(STACK_SPREAD),
+            // At least half of what is there is for the mappings.
+            mmap_top: (under_stack & !(PAGE - 1)) - pages(mappings.min(under_stack / 2)),
+            program: PROGRAM + pages(mappings),
+            before_heap: pages(HEAP_SPREAD),
+            below_strings: random(STRINGS_SPREAD) & !15,
         }
     }
 }

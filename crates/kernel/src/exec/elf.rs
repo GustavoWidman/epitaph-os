@@ -7,10 +7,7 @@ use abi::{Errno, Personality};
 
 use super::{ExecFile, HOST_PERSONALITY};
 use crate::mm::{
-    user::{
-        layout::PROGRAM, AddressSpace, Backing, MemoryObject, Placement, Protection, Sharing,
-        VmaName,
-    },
+    user::{AddressSpace, Backing, MemoryObject, Placement, Protection, Sharing, VmaName},
     VirtAddr, PAGE_SIZE, USER_END,
 };
 
@@ -31,7 +28,7 @@ const PAGE: u64 = PAGE_SIZE as u64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
-    /// The executable itself: a PIE loads at `PROGRAM`.
+    /// The executable itself: a PIE loads where the layout says.
     Program,
     /// The `PT_INTERP` interpreter: a PIE loads wherever there is room.
     Interpreter,
@@ -131,7 +128,7 @@ pub(super) fn load(
             let align = loads()
                 .map(|ph| ph.align)
                 .filter(|align| align.is_power_of_two());
-            let start = PROGRAM & !(align.max().unwrap_or(PAGE).max(PAGE) - 1);
+            let start = space.layout().program & !(align.max().unwrap_or(PAGE).max(PAGE) - 1);
             start.checked_sub(low).ok_or(Errno::ENOEXEC)?
         }
         (ET_DYN, Role::Interpreter) => {
