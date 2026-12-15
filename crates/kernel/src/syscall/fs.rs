@@ -20,6 +20,8 @@ use crate::{
 
 /// The most one `read` or `write` moves through a kernel buffer at a time.
 const IO_CHUNK: usize = 1 << 20;
+/// The most one call moves, Linux's `MAX_RW_COUNT`.
+pub(super) const MAX_COUNT: usize = 0x7fff_f000;
 /// `UIO_MAXIOV`.
 const IOV_MAX: u64 = 1024;
 
@@ -165,16 +167,27 @@ pub fn write(fd: i32, buf: u64, count: u64) -> Result {
     Ok(written)
 }
 
+/// The vectors at `iov`, cut short where they go past [`MAX_COUNT`] bytes
+/// in all.
 pub(super) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
     if count > IOV_MAX {
         return Err(Errno::EINVAL);
     }
     let mut bytes = vec![0u8; count as usize * size_of::<Iovec>()];
     uaccess::copy_from_user(iov, &mut bytes)?;
-    Ok(bytes
+    let mut left = MAX_COUNT as u64;
+    bytes
         .chunks_exact(size_of::<Iovec>())
-        .map(|chunk| Iovec::read_from(chunk).expect("whole iovec"))
-        .collect())
+        .map(|chunk| {
+            let mut vector = Iovec::read_from(chunk).expect("whole iovec");
+            if i64::try_from(vector.iov_len).is_err() {
+                return Err(Errno::EINVAL);
+            }
+            vector.iov_len = vector.iov_len.min(left);
+            left -= vector.iov_len;
+            Ok(vector)
+        })
+        .collect()
 }
 
 /// Reads once into a buffer as large as all the vectors, then scatters it.
@@ -197,23 +210,49 @@ pub fn readv(fd: i32, iov: u64, count: u64) -> Result {
     Ok(read as u64)
 }
 
+/// Takes the next bytes of `vectors`, up to `len`, into one buffer.
+fn gather(vectors: &mut [Iovec], len: usize) -> Result<Vec<u8>> {
+    let mut data = vec![0u8; len];
+    let mut at = 0;
+    for vector in vectors {
+        let take = (vector.iov_len as usize).min(len - at);
+        uaccess::copy_from_user(vector.iov_base, &mut data[at..at + take])?;
+        vector.iov_base += take as u64;
+        vector.iov_len -= take as u64;
+        at += take;
+    }
+    Ok(data)
+}
+
 /// Gathers the vectors and writes them as one buffer, so a terminal sees
-/// them in one piece.
+/// them in one piece, or as several when they are long.
 pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
     let file = file(fd)?;
-    let mut data = Vec::new();
-    for vector in iovecs(iov, count)? {
-        let start = data.len();
-        data.resize(start + vector.iov_len as usize, 0);
-        uaccess::copy_from_user(vector.iov_base, &mut data[start..])?;
+    let mut vectors = iovecs(iov, count)?;
+    let total: u64 = vectors.iter().map(|vector| vector.iov_len).sum();
+    if total == 0 || discards(&file) {
+        return Ok(total);
     }
-    if data.is_empty() {
-        return Ok(0);
-    }
-    data.truncate(write_room(&file, None, data.len() as u64)? as usize);
-    let written = writing(&file, || file.write(&data))?;
-    file.modified(written);
-    Ok(written as u64)
+    let total = write_room(&file, None, total)? as usize;
+    let mut done = 0;
+    writing(&file, || {
+        while done < total {
+            let len = (total - done).min(IO_CHUNK);
+            let written = gather(&mut vectors, len).and_then(|data| file.write(&data));
+            match written {
+                Ok(written) => {
+                    done += written;
+                    if written < len {
+                        break;
+                    }
+                }
+                Err(err) if done == 0 => return Err(err),
+                Err(_) => break,
+            }
+        }
+        file.modified(done);
+        Ok(done as u64)
+    })
 }
 
 pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
