@@ -1,62 +1,75 @@
-//! The kernel console on the boot serial port, and the log that `syslog`
-//! reads: formatted output from any context. Input goes to the console tty in
+//! The kernel console on the boot serial port: output from any context. What
+//! the kernel says comes from [`log`]; input goes to the console tty in
 //! `terminal::console`.
 
-use core::{
-    fmt::{self, Write},
-    sync::atomic::{AtomicU8, Ordering},
-};
+use core::fmt::{self, Write};
 
-use klog::Ring;
+use klog::Level;
 
 use crate::{
     arch::{Arch, CurrentArch},
+    log,
     sync::{IrqSpinLock, IrqSpinLockGuard},
-    time,
 };
 
 /// Serializes whole messages, so lines from different CPUs and from
 /// interrupt handlers do not interleave.
 static OUTPUT: IrqSpinLock<()> = IrqSpinLock::new(());
 
-/// How much the log holds.
-pub const LOG_SIZE: usize = 128 << 10;
-/// What [`print`] said. Its lock is the last that anyone takes.
-pub static LOG: IrqSpinLock<Ring<LOG_SIZE>> = IrqSpinLock::new(Ring::new());
+/// The serial port, for one message at a time.
+pub(crate) struct Output(#[expect(dead_code)] IrqSpinLockGuard<'static, ()>);
 
-/// The console shows messages of a level below this, 1 to 8.
-pub static CONSOLE_LEVEL: AtomicU8 = AtomicU8::new(7);
-
-#[macro_export]
-macro_rules! kprint {
-    ($($arg:tt)*) => {
-        $crate::console::print(format_args!($($arg)*))
-    };
+pub(crate) fn lock() -> Output {
+    Output(OUTPUT.lock())
 }
 
-#[macro_export]
-macro_rules! kprintln {
-    () => {
-        $crate::kprint!("\n")
-    };
-    ($($arg:tt)*) => {
-        $crate::console::print(format_args!("{}\n", format_args!($($arg)*)))
-    };
+impl Output {
+    pub fn write(&mut self, bytes: &[u8]) {
+        write_lines(bytes);
+    }
 }
 
-pub fn print(args: fmt::Arguments<'_>) {
-    let _guard = OUTPUT.lock();
-    let _ = LOG.lock().at(time::now().as_nanos()).write_fmt(args);
-    if klog::LEVEL < CONSOLE_LEVEL.load(Ordering::Relaxed) {
-        let _ = SerialWriter.write_fmt(args);
+impl Write for Output {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.write(text.as_bytes());
+        Ok(())
     }
 }
 
 /// Hands the serial port to `report`, whose lines nothing else comes
-/// between. Goes on without the output lock if a hung CPU holds it.
+/// between, and has the log keep them too. Goes on without the output lock
+/// if a hung CPU holds it.
 pub(crate) fn with_output(report: impl FnOnce(&mut dyn Write) -> fmt::Result) {
     let _guard = hold();
-    let _ = report(&mut SerialWriter);
+    let _ = report(&mut Report {
+        line: [0; LINE_MAX],
+        len: 0,
+    });
+}
+
+/// The longest line of a report that the log keeps whole.
+const LINE_MAX: usize = 512;
+
+/// Writes to the serial port, and each line to the log.
+struct Report {
+    line: [u8; LINE_MAX],
+    len: usize,
+}
+
+impl Write for Report {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        write_lines(text.as_bytes());
+        for byte in text.bytes() {
+            if byte == b'\n' {
+                log::note(Level::Info, &self.line[..self.len]);
+                self.len = 0;
+            } else if self.len < LINE_MAX {
+                self.line[self.len] = byte;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Keeps the serial port from every other CPU while the guard lives, for
@@ -77,14 +90,19 @@ struct SerialWriter;
 
 impl Write for SerialWriter {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let serial = CurrentArch::serial();
-        for byte in text.bytes() {
-            if byte == b'\n' {
-                serial.write_byte(b'\r');
-            }
-            serial.write_byte(byte);
-        }
+        write_lines(text.as_bytes());
         Ok(())
+    }
+}
+
+/// Writes `bytes`, whose lines end in a newline alone.
+fn write_lines(bytes: &[u8]) {
+    let serial = CurrentArch::serial();
+    for &byte in bytes {
+        if byte == b'\n' {
+            serial.write_byte(b'\r');
+        }
+        serial.write_byte(byte);
     }
 }
 

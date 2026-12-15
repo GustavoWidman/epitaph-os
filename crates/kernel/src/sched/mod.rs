@@ -553,6 +553,7 @@ pub(crate) fn on_timer_interrupt(user: bool) {
 pub(crate) fn on_kick() {
     tlb::poll();
     crate::mm::drain_if_asked();
+    crate::log::deliver();
     rearm();
 }
 

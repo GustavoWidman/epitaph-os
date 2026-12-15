@@ -25,6 +25,7 @@ mod inotify;
 pub mod ipc;
 pub mod irq;
 pub mod locks;
+pub mod log;
 pub mod mm;
 mod mmio;
 pub mod namespace;
@@ -87,6 +88,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
     }
     initrd::init(boot_info);
     cmdline::init(boot_info);
+    log::init();
     fatal::init();
     CurrentArch::serial().init();
     CurrentArch::init_kernel_address_space();
@@ -200,6 +202,6 @@ impl core::fmt::Display for Panic<'_> {
 
 fn fail(reason: impl core::fmt::Display) -> ! {
     fatal::stop_others();
-    kprintln!("Epitaph boot failed: {reason}");
+    log!(Emergency, "Epitaph boot failed: {reason}");
     fatal::end()
 }
