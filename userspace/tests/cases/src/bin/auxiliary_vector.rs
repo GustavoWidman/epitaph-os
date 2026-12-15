@@ -6,8 +6,8 @@ use std::ffi::c_ulong;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
+use cases::fail;
 use cases::identity::{become_user, expect, isolated};
-use cases::{fail, sys};
 
 const AT_NULL: u64 = 0;
 const AT_PHDR: u64 = 3;
@@ -60,6 +60,8 @@ fn main() {
 #[cfg(target_arch = "aarch64")]
 fn registers() {
     use std::arch::asm;
+
+    use cases::sys;
 
     const ATOMICS: u64 = 1 << 8;
     const CPUID: u64 = 1 << 11;
