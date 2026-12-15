@@ -1,5 +1,6 @@
 use alloc::alloc::{alloc, alloc_zeroed, dealloc};
 use core::alloc::Layout;
+use core::ops::Range;
 use core::ptr::NonNull;
 
 use crate::{Errno, Result};
@@ -47,20 +48,6 @@ impl Page {
         Ok(Page { ptr })
     }
 
-    /// A page with `data` at `offset` and zeroes around it.
-    ///
-    /// # Panics
-    ///
-    /// If the range leaves the page.
-    pub(crate) fn holding(offset: usize, data: &[u8]) -> Result<Page> {
-        let page = match data.len() {
-            PAGE_SIZE => Page::uninit()?,
-            _ => Page::new()?,
-        };
-        page.write(offset, data);
-        Ok(page)
-    }
-
     /// The page at `ptr`, with the bytes it holds.
     ///
     /// # Safety
@@ -87,14 +74,20 @@ impl Page {
         }
     }
 
+    /// Copies the bytes of `range` to the same place in another page.
+    ///
     /// # Panics
     ///
     /// If the range leaves the page.
-    pub(crate) fn write(&self, offset: usize, data: &[u8]) {
-        assert!(offset + data.len() <= PAGE_SIZE);
-        // SAFETY: the range is inside the allocation and `data` is a separate buffer.
+    pub(crate) fn copy_to(&self, other: &Page, range: Range<usize>) {
+        assert!(range.start <= range.end && range.end <= PAGE_SIZE);
+        // SAFETY: the range is inside both allocations.
         unsafe {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), self.as_ptr().add(offset), data.len())
+            core::ptr::copy(
+                self.as_ptr().add(range.start),
+                other.as_ptr().add(range.start),
+                range.len(),
+            )
         }
     }
 
@@ -106,11 +99,15 @@ impl Page {
             .all(|word| unsafe { self.as_ptr().cast::<u64>().add(word).read_volatile() } == 0)
     }
 
-    /// Zeroes from `offset` to the end of the page.
-    pub(crate) fn zero_from(&self, offset: usize) {
-        assert!(offset <= PAGE_SIZE);
+    /// Zeroes the bytes of `range`.
+    ///
+    /// # Panics
+    ///
+    /// If the range leaves the page.
+    pub(crate) fn zero(&self, range: Range<usize>) {
+        assert!(range.start <= range.end && range.end <= PAGE_SIZE);
         // SAFETY: the range is inside the allocation.
-        unsafe { core::ptr::write_bytes(self.as_ptr().add(offset), 0, PAGE_SIZE - offset) }
+        unsafe { core::ptr::write_bytes(self.as_ptr().add(range.start), 0, range.len()) }
     }
 }
 

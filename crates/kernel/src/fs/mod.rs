@@ -70,6 +70,10 @@ impl Host for Kernel {
         }
     }
 
+    fn page(&self) -> vfs::Result<Page> {
+        cgroup::memory::patiently(Page::uninit)
+    }
+
     fn page_added(&self, page: &Page) {
         let frame = PhysAddr::from_direct(page.as_ptr() as u64);
         cgroup::memory::charge(frame, Kind::Shared);
