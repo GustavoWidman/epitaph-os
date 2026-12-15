@@ -101,6 +101,10 @@ pub trait TrapFrame: Sized {
     /// Has the thread make call `number`, or none if it is negative.
     fn set_syscall_number(&mut self, number: u64);
 
+    /// Has the frame show no system call once its thread takes signals, where
+    /// the architecture does so.
+    fn forget_syscall(&mut self);
+
     fn syscall_args(&self) -> [u64; 6];
 
     fn set_syscall_args(&mut self, args: [u64; 6]);

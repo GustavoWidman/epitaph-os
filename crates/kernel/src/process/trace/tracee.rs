@@ -207,6 +207,7 @@ fn show_call(
     if let Some(code) = shown {
         frame.show_restart(code);
     }
+    frame.forget_syscall();
     let pc = frame.pc();
     let answer = stop(frame);
     // A debugger that moved the program elsewhere wants no restart there.

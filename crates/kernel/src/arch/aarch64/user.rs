@@ -89,6 +89,10 @@ impl user::TrapFrame for TrapFrame {
         self.number = number;
     }
 
+    fn forget_syscall(&mut self) {
+        self.number = u64::MAX;
+    }
+
     fn syscall_args(&self) -> [u64; 6] {
         [
             self.orig_x0,

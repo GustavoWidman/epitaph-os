@@ -128,6 +128,8 @@ impl user::TrapFrame for TrapFrame {
         self.orig_rax = number;
     }
 
+    fn forget_syscall(&mut self) {}
+
     fn syscall_args(&self) -> [u64; 6] {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
     }
