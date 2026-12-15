@@ -24,7 +24,12 @@ use vfs::{
 };
 
 use super::{with_tree, MOVE};
-use crate::{fs::attributes::Attributes, poll::Head, process, sync::IrqSpinLock};
+use crate::{
+    fs::{attributes::Attributes, text::Text},
+    poll::Head,
+    process,
+    sync::IrqSpinLock,
+};
 
 /// The mount options, each with its bit in [`Filesystem::options`]. They are
 /// taken and shown, and those that set apart what the kernel does not have,
@@ -367,7 +372,7 @@ impl Inode for Node {
         Some(Arc::new(Opened {
             node: self.this.upgrade()?,
             cred: cred.clone(),
-            text: IrqSpinLock::new(String::new()),
+            text: Text::default(),
             seen: AtomicU64::new(0),
         }))
     }
@@ -404,9 +409,8 @@ struct Opened {
     node: Arc<Node>,
     /// The opener's, in whose name everything written through it is done.
     cred: Cred,
-    /// What the file said when it was last read from the start.
-    text: IrqSpinLock<String>,
-    /// [`Node::changes`] as of then.
+    text: Text,
+    /// [`Node::changes`] when `text` was last written.
     seen: AtomicU64,
 }
 
@@ -425,20 +429,12 @@ impl FileOps for Opened {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let node = &self.node;
-        if offset == 0 || self.text.lock().is_empty() {
+        self.text.read_at(offset, buf, || {
             let changes = node.changes.load(Ordering::Acquire);
             let text = super::read(node.group, node.file)?;
             self.seen.store(changes, Ordering::Relaxed);
-            *self.text.lock() = text;
-        }
-        let text = self.text.lock();
-        let rest = usize::try_from(offset)
-            .ok()
-            .and_then(|offset| text.as_bytes().get(offset..))
-            .unwrap_or_default();
-        let len = rest.len().min(buf.len());
-        buf[..len].copy_from_slice(&rest[..len]);
-        Ok(len)
+            Ok(text.into_bytes())
+        })
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize> {
