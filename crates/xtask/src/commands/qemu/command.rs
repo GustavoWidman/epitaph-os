@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use super::disk::{drive_args, DiskDevice, Drive};
+use super::disk::{drive_args, DiskDevice, Drive, RNG_ARGS};
 use crate::net::Card;
 use crate::platform::{Accel, AccelChoice, Target};
 use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
@@ -105,6 +105,7 @@ pub(super) fn run_qemu(
         command.args(Card::default().args());
     }
     let status = command
+        .args(RNG_ARGS)
         .args(INTERACTIVE)
         .status()
         .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;

@@ -14,6 +14,7 @@ mod file_map;
 mod mm;
 mod net;
 mod process;
+mod random;
 mod sched;
 mod smp;
 mod storage;
@@ -39,6 +40,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("exec", exec::TESTS),
     ("process", process::TESTS),
     ("cgroup", cgroup::TESTS),
+    ("random", random::TESTS),
     ("sched", sched::TESTS),
     ("smp", smp::TESTS),
     ("storage", storage::TESTS),

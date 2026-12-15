@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 use core::time::Duration;
 
-use super::{jitter, reseed, seeded};
+use super::{jitter, reseed, seeded, virtio_rng};
 use crate::{
     kprintln, sched,
     sched::timer::{self, Expiry, TimerKey},
@@ -21,6 +21,8 @@ impl Expiry for Reseed {
     fn expire(self: Arc<Self>, _key: TimerKey) {
         if seeded() {
             reseed();
+            // For the next key.
+            virtio_rng::refresh();
         }
         timer::arm(next(), self);
     }

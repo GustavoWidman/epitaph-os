@@ -1,7 +1,7 @@
 //! Character devices and the `SpecialFiles` provider that opens them.
 
 pub(crate) mod mem;
-mod random;
+pub(crate) mod random;
 
 use alloc::sync::Arc;
 

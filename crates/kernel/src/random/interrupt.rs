@@ -46,6 +46,11 @@ impl Timing {
         }
     }
 
+    #[cfg(feature = "ktest")]
+    pub(crate) fn state(&self) -> [u64; 2] {
+        self.state.get()
+    }
+
     /// Hands the state to the pool, once a second when the pool needs it no
     /// more.
     #[cold]

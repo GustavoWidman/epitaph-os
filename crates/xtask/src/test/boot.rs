@@ -19,7 +19,7 @@ use super::report::{Raw, Status};
 use crate::commands::{
     boot_disk_args, drive_args, linux_command, null_drive_args, prepare_firmware_vars,
     prepare_runtime_image, qemu_command, run_exception_test, scaled, spawn_stderr_reader,
-    spawn_stdout_reader, DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY, HEADLESS,
+    spawn_stdout_reader, DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY, HEADLESS, RNG_ARGS,
 };
 use crate::disk::{
     self, spare_faults_path, spare_image_path, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
@@ -152,6 +152,7 @@ impl Session {
         let mut disks = Vec::new();
         if image == Image::Ktest {
             disks = null_drive_args();
+            disks.extend(RNG_ARGS.map(str::to_string));
         }
         if let Some(disk) = image.disk_path(boot.target) {
             let disk = copy_disk(boot, &disk, work_dir)?;

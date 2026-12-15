@@ -87,6 +87,9 @@ pub(crate) fn drive_args(device: DiskDevice, drives: &[Drive]) -> Result<Vec<Str
     Ok(args)
 }
 
+/// A virtio entropy device, on the host's random numbers.
+pub(crate) const RNG_ARGS: [&str; 2] = ["-device", "virtio-rng-pci"];
+
 /// A virtio-scsi disk and an NVMe namespace that read as zeros and keep
 /// nothing they are sent, for tests of their drivers alone.
 pub(crate) fn null_drive_args() -> Vec<String> {
