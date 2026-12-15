@@ -2,6 +2,7 @@
 //! and their removal.
 
 use alloc::{
+    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -58,28 +59,18 @@ pub(super) struct Timeout {
     head: Option<Weak<Request>>,
 }
 
-/// How many results a timeout waits for, and how many there had been when it
-/// began to.
+/// How many results a timeout waits for.
 #[derive(Clone, Copy)]
-pub(super) struct Count {
-    from: u32,
-    count: u32,
+pub(super) enum Count {
+    /// From when on it is made.
+    More(u32),
+    /// Until there have been as many on the ring.
+    Until(i64),
 }
 
-impl Count {
-    fn is_reached(self, ring: &Ring) -> bool {
-        // Fewer for a moment, when a timeout has been counted as one before
-        // its result is there.
-        let come = ring.completions.counted().wrapping_sub(self.from) as i32;
-        come >= self.count.min(i32::MAX as u32) as i32
-    }
-}
-
-/// A timeout that also ends once there have been enough results.
-pub(super) struct Counted {
-    count: Count,
-    request: Weak<Request>,
-}
+/// The timeouts that also end once there have been enough results, by how
+/// many that are and by their address.
+pub(super) type Counted = BTreeMap<(i64, usize), Weak<Request>>;
 
 const CLOCKS: u32 = IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_REALTIME;
 
@@ -101,10 +92,7 @@ impl Timeout {
         Ok(Timeout {
             when: When::read(sqe.addr, flags)?,
             deadline: None,
-            count: (!repeats && off > 0).then_some(Count {
-                from: 0,
-                count: off,
-            }),
+            count: (!repeats && off > 0).then_some(Count::More(off)),
             repeats: repeats.then_some(off),
             head: None,
         })
@@ -118,24 +106,31 @@ impl Timeout {
         }
     }
 
+    /// How many results on the ring end it.
+    pub fn until(&self) -> Option<i64> {
+        match self.count {
+            Some(Count::Until(until)) => Some(until),
+            _ => None,
+        }
+    }
+
     pub fn run(&mut self, context: &Context) -> Flow {
         let Some(deadline) = self.deadline else {
             let deadline = self.when.deadline();
             self.deadline = Some(deadline);
-            if let Some(count) = &mut self.count {
-                count.from = context.ring.completions.counted();
+            if let Some(Count::More(count)) = self.count {
+                let until = context.ring.completions.counted() + i64::from(count);
+                self.count = Some(Count::Until(until));
             }
-            return Flow::Timer(deadline, self.count);
+            return Flow::Timer(deadline, self.until());
         };
-        if self
-            .count
-            .is_some_and(|count| count.is_reached(context.ring))
-        {
+        let counted = || context.ring.completions.counted();
+        if self.until().is_some_and(|until| counted() >= until) {
             context.ring.count_timeout();
             return Flow::Done(Outcome::ok(0));
         }
         if time::now() < deadline {
-            return Flow::Timer(deadline, self.count);
+            return Flow::Timer(deadline, self.until());
         }
         if let Some(head) = &self.head {
             let result = head.upgrade().map_or(Ok(0), |head| head.cancel());
@@ -215,6 +210,9 @@ impl Removal {
                 flags: kept | when.flags,
             };
             timeout.deadline = None;
+            if let Some(until) = timeout.until() {
+                ring.stop_counting(&request, until);
+            }
             timeout.count = None;
         }
         request.resume(body);
@@ -223,37 +221,38 @@ impl Removal {
 }
 
 impl Ring {
-    /// Calls `request` once there have been as many results as `count` says.
-    pub(super) fn count_for(&self, request: &Arc<Request>, count: Count) {
-        self.stop_counting(request);
-        self.counted.lock().push(Counted {
-            count,
-            request: Arc::downgrade(request),
-        });
+    /// Calls `request` once there have been `until` results.
+    pub(super) fn count_for(&self, request: &Arc<Request>, until: i64) {
+        let name = (until, Arc::as_ptr(request) as usize);
+        self.counted.lock().insert(name, Arc::downgrade(request));
         self.look_for_listeners();
         // They may have come before it was there.
         self.end_counted_timeouts();
     }
 
-    pub(super) fn stop_counting(&self, request: &Request) {
-        let is_it = |one: &Counted| core::ptr::eq(one.request.as_ptr(), request);
-        self.counted.lock().retain(|one| !is_it(one));
+    pub(super) fn stop_counting(&self, request: &Request, until: i64) {
+        let name = (until, core::ptr::from_ref(request) as usize);
+        self.counted.lock().remove(&name);
         self.look_for_listeners();
     }
 
     /// Calls the timeouts that waited for as many results as there are by
     /// now.
     pub(super) fn end_counted_timeouts(&self) {
-        let over: Vec<Arc<Request>> = {
+        let over: Vec<Weak<Request>> = {
             let mut counted = self.counted.lock();
-            counted
-                .extract_if(.., |one| one.count.is_reached(self))
-                .filter_map(|one| one.request.upgrade())
-                .collect()
+            if counted.is_empty() {
+                return;
+            }
+            let come = self.completions.counted();
+            let next = || {
+                let first = counted.first_entry()?;
+                (first.key().0 <= come).then(|| first.remove())
+            };
+            core::iter::from_fn(next).collect()
         };
-        for request in over {
-            request.call();
-        }
+        let over = over.iter().filter_map(Weak::upgrade);
+        over.for_each(|request| request.call());
     }
 
     /// Notes whether [`Ring::announce`] has anyone to look after.

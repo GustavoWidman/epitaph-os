@@ -7,7 +7,7 @@
 //! is kept only as long as a submission would be taken.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use abi::{uring::*, Errno};
 use uring::setup::{at, unread};
@@ -35,6 +35,8 @@ pub(super) struct Completion {
 struct State {
     /// The index of the next entry, which the program gets to see a copy of.
     tail: u32,
+    /// How many results found a place, of which `tail` is the end.
+    posted: u64,
     overflow: VecDeque<Completion>,
     /// For what is in `overflow`.
     room: Room,
@@ -55,7 +57,7 @@ pub(super) struct Completions {
     tail: AtomicU32,
     /// How many results said that a timeout ran out, after which nobody
     /// goes on waiting.
-    timeouts: AtomicU32,
+    timeouts: AtomicU64,
     is_overflown: AtomicBool,
     waiters: IrqSpinLock<Vec<Waiter>>,
     waiting: AtomicU32,
@@ -66,11 +68,12 @@ impl Completions {
         Completions {
             state: IrqSpinLock::new(State {
                 tail: 0,
+                posted: 0,
                 overflow: VecDeque::new(),
                 room: Room(0),
             }),
             tail: AtomicU32::new(0),
-            timeouts: AtomicU32::new(0),
+            timeouts: AtomicU64::new(0),
             is_overflown: AtomicBool::new(false),
             waiters: IrqSpinLock::new(Vec::new()),
             waiting: AtomicU32::new(0),
@@ -81,10 +84,12 @@ impl Completions {
         self.is_overflown.load(Ordering::Acquire)
     }
 
-    /// How many results there have been, but for those of timeouts.
-    pub fn counted(&self) -> u32 {
-        let tail = self.state.lock().tail;
-        tail.wrapping_sub(self.timeouts.load(Ordering::Relaxed))
+    /// How many results there have been, but for those of timeouts. One less
+    /// for a moment, when a timeout has been counted as one before its result
+    /// is there.
+    pub fn counted(&self) -> i64 {
+        let posted = self.state.lock().posted;
+        posted as i64 - self.timeouts.load(Ordering::Relaxed) as i64
     }
 
     /// How many results there have been.
@@ -125,6 +130,7 @@ impl Ring {
             self.rings.write(place + 16, [0u64; 2]);
         }
         state.tail = state.tail.wrapping_add(1);
+        state.posted += 1;
         self.completions.tail.store(state.tail, Ordering::Release);
         self.rings
             .word(at::CQ_TAIL)
