@@ -1,7 +1,7 @@
 //! The receive queue: bytes in order, ready for the program, and the
 //! segments that arrived ahead of a gap, kept until it fills.
 
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, vec::Vec};
 
 use super::seq::Seq;
 use crate::bytes::{Bytes, Payload};
@@ -9,6 +9,14 @@ use crate::bytes::{Bytes, Payload};
 /// The most out-of-order pieces kept; past it, new ones are dropped, so
 /// tiny segments cannot pin more bookkeeping than data.
 const MAX_AHEAD: usize = 512;
+
+/// A piece this short joins the buffer of one before it as short when the
+/// program has not read that yet. A piece pins the whole buffer its packet
+/// came in, so a peer sending a byte at a time would otherwise make a
+/// full window hold thousands of times its size.
+const COALESCE: usize = 512;
+/// The room of a buffer that gathers short pieces.
+const GATHER: usize = 4096;
 
 #[derive(Default)]
 pub struct ReceiveQueue {
@@ -77,8 +85,23 @@ impl ReceiveQueue {
         moved
     }
 
-    fn push_ready(&mut self, piece: Bytes) {
+    fn push_ready(&mut self, mut piece: Bytes) {
         self.ready_len += piece.len();
+        if piece.len() <= COALESCE {
+            if let Some(last) = self.ready.back_mut() {
+                let short = last.len() <= COALESCE;
+                let taken = last.append(piece.as_slice());
+                if taken == piece.len() {
+                    return;
+                }
+                piece.advance(taken);
+                if short {
+                    let mut gather = Vec::with_capacity(GATHER);
+                    gather.extend_from_slice(piece.as_slice());
+                    piece = Bytes::from_vec(gather);
+                }
+            }
+        }
         self.ready.push_back(piece);
     }
 
@@ -197,7 +220,6 @@ impl ReceiveQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
 
     fn payload(data: &[u8]) -> Payload {
         Payload::from_bytes(Bytes::copy_from(data))
@@ -233,6 +255,23 @@ mod tests {
         assert_eq!(drain(&mut queue), data[..90]);
         assert!(!queue.has_gap());
         assert_eq!(queue.held(), 0);
+    }
+
+    #[test]
+    fn short_pieces_share_buffers() {
+        let data: Vec<u8> = (0..20_000).map(|n| n as u8).collect();
+        let mut queue = ReceiveQueue::default();
+        for (at, byte) in data.iter().enumerate() {
+            // Each byte comes in a receive buffer of its own.
+            let mut buffer = Vec::with_capacity(2048);
+            buffer.extend_from_slice(&[0; 54]);
+            buffer.push(*byte);
+            let piece = Bytes::from_vec(buffer).slice(54..55);
+            queue.insert(Seq(at as u32), Seq(at as u32), Payload::from_bytes(piece));
+        }
+        assert_eq!(queue.ready(), data.len());
+        assert!(queue.ready.len() <= 2 + 2 * data.len() / GATHER);
+        assert_eq!(drain(&mut queue), data);
     }
 
     #[test]
