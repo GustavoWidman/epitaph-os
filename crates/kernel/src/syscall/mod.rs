@@ -86,6 +86,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::faccessat => fs::faccessat(fd(a0), a1, a2 as u32, 0),
         Sysno::faccessat2 => fs::faccessat(fd(a0), a1, a2 as u32, a3 as u32),
         Sysno::fcntl => fs::fcntl(personality, fd(a0), a1 as u32, a2),
+        Sysno::flock => fs::flock(fd(a0), a1 as u32),
         Sysno::dup => fs::dup(fd(a0)),
         Sysno::dup2 => fs::dup2(fd(a0), fd(a1)),
         Sysno::dup3 => fs::dup3(personality, fd(a0), fd(a1), a2 as u32),
