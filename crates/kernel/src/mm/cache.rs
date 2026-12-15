@@ -4,9 +4,11 @@
 //! Each CPU keeps a stack of free single frames and, for each heap size
 //! class, a magazine of free objects. An empty cache refills half of itself
 //! from the shared allocator under one lock acquisition, and a full one
-//! gives half back the same way. A CPU touches only its own caches, with
-//! interrupts masked, so an interrupt handler that allocates cannot catch
-//! one halfway through a change.
+//! gives half back the same way. A CPU touches only its own caches, and
+//! marks them busy while it does: an interrupt handler that lands then and
+//! allocates goes to the shared allocators instead, so it cannot catch a
+//! cache halfway through a change. Masking interrupts would do the same,
+//! at a cost on every allocation.
 
 use core::{
     cell::UnsafeCell,
@@ -16,10 +18,7 @@ use core::{
 };
 
 use super::{frame, heap, tlb};
-use crate::{
-    arch::{Arch, Cpu, CurrentArch},
-    percpu, smp,
-};
+use crate::{percpu, smp};
 
 /// Frames a CPU keeps.
 pub(super) const FRAMES: usize = 64;
@@ -36,9 +35,12 @@ pub struct CpuCaches {
     objects: UnsafeCell<[Stack<*mut u8, OBJECTS>; CLASSES]>,
     /// Set by another CPU that wants this one to empty its caches.
     drain: AtomicBool,
+    /// Set while the owning CPU changes its caches.
+    busy: AtomicBool,
 }
 
-// SAFETY: only the owning CPU touches its caches, with interrupts masked.
+// SAFETY: only the owning CPU touches its caches, and only while it holds
+// `busy`, which an interrupt on the same CPU finds set.
 unsafe impl Sync for CpuCaches {}
 
 impl CpuCaches {
@@ -47,6 +49,7 @@ impl CpuCaches {
             frames: UnsafeCell::new(Stack::new(0)),
             objects: UnsafeCell::new([const { Stack::new(null_mut()) }; CLASSES]),
             drain: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
         }
     }
 }
@@ -121,13 +124,25 @@ pub(super) fn with_objects<R>(
     with(|caches| f(unsafe { &mut (*caches.objects.get())[class] }))
 }
 
+/// Runs `f` on this CPU's caches, or returns `None` when they are busy:
+/// this is an interrupt that landed while the CPU was changing them, or an
+/// allocation made from inside `f`. A task is not preempted, so it stays
+/// on this CPU throughout.
 fn with<R>(f: impl FnOnce(&CpuCaches) -> R) -> Option<R> {
     if !percpu::ready() {
         return None;
     }
-    let interrupts = CurrentArch::cpu().disable_interrupts();
-    let result = f(&percpu::this().caches);
-    CurrentArch::cpu().restore_interrupts(interrupts);
+    let caches = &percpu::this().caches;
+    // Same-CPU ordering only: an interrupt sees the flag in program order.
+    if caches.busy.swap(true, Ordering::Acquire) {
+        return None;
+    }
+    let result = f(caches);
+    caches.busy.store(false, Ordering::Release);
+    // A drain asked for while the caches were busy was left to now.
+    if caches.drain.load(Ordering::Relaxed) {
+        drain_if_asked();
+    }
     Some(result)
 }
 
@@ -160,27 +175,34 @@ pub fn drain_all() {
 }
 
 /// Empties this CPU's caches if another CPU asked; the reschedule IPI
-/// calls it.
+/// calls it, and so does every change to the caches once it is done.
 pub fn drain_if_asked() {
     let caches = &percpu::this().caches;
-    if caches.drain.load(Ordering::Acquire) {
-        drain();
+    // Busy caches are this CPU's interrupted change, which drains them
+    // once it is done.
+    if caches.drain.load(Ordering::Acquire) && drain() {
         caches.drain.store(false, Ordering::Release);
     }
 }
 
-fn drain() {
-    for class in 0..CLASSES {
-        with_objects(class, |magazine| {
-            magazine.drain_all(|object| unsafe { heap::free_to_slab(class, object) })
-        });
+/// Empties this CPU's caches; returns false, leaving them, when they are
+/// busy.
+fn drain() -> bool {
+    let caches = &percpu::this().caches;
+    if caches.busy.swap(true, Ordering::Acquire) {
+        return false;
     }
-    with_frames(|frames| {
-        let mut count = 0;
-        frames.drain_all(|pfn| {
-            frame::free_cached(pfn as usize);
-            count += 1;
-        });
-        count_cached(-count);
+    // SAFETY: `busy` keeps every other user of the caches away.
+    let (objects, frames) = unsafe { (&mut *caches.objects.get(), &mut *caches.frames.get()) };
+    for (class, magazine) in objects.iter_mut().enumerate() {
+        magazine.drain_all(|object| unsafe { heap::free_to_slab(class, object) });
+    }
+    let mut count = 0;
+    frames.drain_all(|pfn| {
+        frame::free_cached(pfn as usize);
+        count += 1;
     });
+    count_cached(-count);
+    caches.busy.store(false, Ordering::Release);
+    true
 }
