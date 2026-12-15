@@ -163,11 +163,12 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     };
     job::process_ends(process, &children);
     for child in &children {
-        let death_signal = child.controls.death_signal.load(Ordering::Relaxed);
-        if death_signal != 0 {
-            // As if the parent sent it, as Linux reports it.
+        let death_signal = Signal(child.controls.death_signal.load(Ordering::Relaxed));
+        // As if the thread that is ending sent it, which it may have lost
+        // the right to.
+        if death_signal != Signal(0) && signal::may_signal(child, death_signal) {
             let uid = process.cred().uid;
-            let info = signal::info_from(Signal(death_signal), signal::SI_USER, process.pid, uid);
+            let info = signal::info_from(death_signal, signal::SI_USER, process.pid, uid);
             let _ = signal::send_process(child, info);
         }
     }
