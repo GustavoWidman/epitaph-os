@@ -75,6 +75,12 @@ impl Bytes {
         }
     }
 
+    /// The bytes to write to, when nothing else refers to their buffer.
+    fn unshared(&mut self) -> Option<&mut [u8]> {
+        let vec = Arc::get_mut(self.buffer.as_mut()?)?;
+        Some(&mut vec[self.start..self.end])
+    }
+
     /// Appends `data` in place when this slice ends at its buffer's end,
     /// nothing else refers to the buffer, and it has room without growing.
     /// Returns how many bytes it took.
@@ -180,6 +186,24 @@ impl Payload {
         rest
     }
 
+    /// Drops the first `count` bytes.
+    pub fn advance(&mut self, count: usize) {
+        let mut left = count.min(self.len);
+        self.len -= left;
+        let mut kept = 0;
+        for index in 0..self.count {
+            let mut piece = core::mem::take(&mut self.pieces[index]);
+            let skip = left.min(piece.len());
+            left -= skip;
+            piece.advance(skip);
+            if !piece.is_empty() {
+                self.pieces[kept] = piece;
+                kept += 1;
+            }
+        }
+        self.count = kept;
+    }
+
     /// Keeps the first `count` bytes.
     pub fn truncate(&mut self, count: usize) {
         let mut left = count;
@@ -225,20 +249,33 @@ impl Payload {
     }
 }
 
-/// The most header bytes a packet carries inline: an IPv6 header and a
-/// TCP header with every option.
-pub const HEAD: usize = 104;
+/// The most header bytes a packet carries inline: an IPv4 header and a
+/// TCP header, each with every option.
+pub const HEAD: usize = 120;
+
+/// What is known of the checksum of a packet's TCP or UDP header. The
+/// checksum of an IPv4 header is always in its field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checksum {
+    /// In the field, and nobody has checked it.
+    Unchecked,
+    /// In the field, and checked.
+    Valid,
+    /// Not in the field. Whatever puts the packet on a wire computes it or
+    /// has the device do it; a receiver on this machine takes the packet as
+    /// it is.
+    Missing,
+}
 
 /// A packet: its network and transport headers inline, its payload in
 /// shared slices. A packet from the wire keeps everything in its payload
-/// and no head.
+/// and no head, until something writes to its headers.
 #[derive(Clone)]
 pub struct Packet {
     head: [u8; HEAD],
     head_len: usize,
     pub payload: Payload,
-    /// The checksums need no checking: the packet never left the machine.
-    pub trusted: bool,
+    pub checksum: Checksum,
     /// A TCP super-segment's MSS: the output path splits the packet into
     /// segments of this many payload bytes, by device segmentation offload
     /// or `gso::segment`.
@@ -247,12 +284,12 @@ pub struct Packet {
 
 impl Packet {
     /// A packet with `head` as its headers.
-    pub fn new(head: &[u8], payload: Payload, trusted: bool) -> Packet {
+    pub fn new(head: &[u8], payload: Payload, checksum: Checksum) -> Packet {
         let mut packet = Packet {
             head: [0; HEAD],
             head_len: head.len(),
             payload,
-            trusted,
+            checksum,
             gso: None,
         };
         packet.head[..head.len()].copy_from_slice(head);
@@ -265,7 +302,7 @@ impl Packet {
             head: [0; HEAD],
             head_len: 0,
             payload: Payload::from_bytes(bytes),
-            trusted: false,
+            checksum: Checksum::Unchecked,
             gso: None,
         }
     }
@@ -274,8 +311,35 @@ impl Packet {
         &self.head[..self.head_len]
     }
 
-    pub fn head_mut(&mut self) -> &mut [u8] {
-        &mut self.head[..self.head_len]
+    /// The packet's front to write to, with at least its first `len` bytes
+    /// in it, which the packet must have. Headers that arrived in a shared
+    /// buffer move into the head; the payload stays where it is, except
+    /// behind headers longer than a head, when the whole packet is copied.
+    pub fn front_mut(&mut self, len: usize) -> &mut [u8] {
+        debug_assert!(len <= self.len());
+        if len <= self.head_len {
+            return &mut self.head[..self.head_len];
+        }
+        if len <= HEAD {
+            let missing = len - self.head_len;
+            let mut at = self.head_len;
+            for piece in self.payload.pieces() {
+                let take = piece.len().min(len - at);
+                self.head[at..at + take].copy_from_slice(&piece.as_slice()[..take]);
+                at += take;
+            }
+            self.payload.advance(missing);
+            self.head_len = len;
+            return &mut self.head[..len];
+        }
+        let whole = self.head_len == 0 && self.payload.pieces().len() == 1;
+        if !whole || self.payload.pieces[0].unshared().is_none() {
+            self.payload = Payload::from_bytes(Bytes::from_vec(self.to_wire()));
+            self.head_len = 0;
+        }
+        self.payload.pieces[0]
+            .unshared()
+            .expect("a buffer of one owner")
     }
 
     pub fn len(&self) -> usize {
@@ -296,11 +360,17 @@ impl Packet {
         }
     }
 
-    /// The packet's bytes from `offset` on, where `offset` is past the
-    /// head. `None` when it is inside the head.
-    pub fn tail(&self, offset: usize) -> Option<Payload> {
-        let into_payload = offset.checked_sub(self.head_len)?;
-        Some(self.payload.split_off_front(into_payload))
+    /// The packet's bytes from `offset` on. Those in the head, which hold
+    /// none of a payload the stack built or passed on, are copied.
+    pub fn tail(&self, offset: usize) -> Payload {
+        if let Some(into_payload) = offset.checked_sub(self.head_len) {
+            return self.payload.split_off_front(into_payload);
+        }
+        let mut tail = Payload::from_bytes(Bytes::copy_from(&self.head()[offset..]));
+        if self.payload.pieces().iter().all(|p| tail.push(p.clone())) {
+            return tail;
+        }
+        Payload::from_bytes(Bytes::from_vec(self.to_wire().split_off(offset)))
     }
 
     /// The whole packet as one buffer, as a link sends it.
@@ -340,6 +410,10 @@ impl<'a> View<'a> {
             self.count += 1;
             self.len += piece.len();
         }
+    }
+
+    pub fn pieces(&self) -> &[&'a [u8]] {
+        &self.pieces[..self.count]
     }
 
     /// The bytes of the view in `range`, or those of them it has.
@@ -416,7 +490,7 @@ mod tests {
         let mut payload = Payload::new();
         payload.push(Bytes::copy_from(&[4]));
         payload.push(Bytes::copy_from(&[5, 6, 7]));
-        let packet = Packet::new(&[2, 3], payload, false);
+        let packet = Packet::new(&[2, 3], payload, Checksum::Valid);
         let view = View::new(&[0, 1], &packet);
         assert_eq!(view.len(), 8);
         assert_eq!(view.load(0, 2), Some(0x0001));
@@ -448,6 +522,43 @@ mod tests {
         drop(shared);
         assert_eq!(bytes.append(b"efghij"), 4);
         assert_eq!(bytes.as_slice(), b"abcdefgh");
+    }
+
+    #[test]
+    fn writing_to_the_front_leaves_the_payload_in_its_buffer() {
+        let data: Vec<u8> = (0..200).collect();
+        let wire = Bytes::from_vec(data.clone());
+        let shared = wire.clone();
+        let mut packet = Packet::from_wire(wire);
+        packet.front_mut(28)[0] = 0xff;
+        assert_eq!(packet.head().len(), 28);
+        let payload = packet.payload.pieces()[0].as_slice().as_ptr();
+        assert_eq!(payload, shared.as_slice()[28..].as_ptr());
+        assert_eq!(shared.as_slice(), data);
+        // More of it, then less than is there.
+        packet.front_mut(40)[39] = 0xfe;
+        assert_eq!(packet.front_mut(1).len(), 40);
+        let mut expected = data.clone();
+        (expected[0], expected[39]) = (0xff, 0xfe);
+        assert_eq!(packet.to_wire(), expected);
+        // Longer than a head: a copy while the buffer is shared, in place
+        // once it is not.
+        packet.front_mut(HEAD + 1)[HEAD] = 0xfd;
+        expected[HEAD] = 0xfd;
+        assert_eq!(packet.to_wire(), expected);
+        assert_eq!(shared.as_slice(), data);
+        let buffer = packet.front().as_ptr();
+        packet.front_mut(HEAD + 2)[1] = 0xfc;
+        assert_eq!(packet.front().as_ptr(), buffer);
+        // Headers that span pieces.
+        let mut payload = Payload::new();
+        payload.push(Bytes::copy_from(&[1, 2]));
+        payload.push(Bytes::copy_from(&[3, 4, 5]));
+        let mut packet = Packet::new(&[0], payload, Checksum::Valid);
+        assert_eq!(packet.front_mut(4), [0, 1, 2, 3]);
+        assert_eq!(packet.payload.to_vec(), [4, 5]);
+        assert_eq!(packet.front_mut(6), [0, 1, 2, 3, 4, 5]);
+        assert!(packet.payload.is_empty());
     }
 
     #[test]

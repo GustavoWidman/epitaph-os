@@ -15,6 +15,7 @@ use core::{
 
 use abi::{Errno, Ioctl};
 use net::{
+    bytes::Checksum,
     ip::{self, Datagram, Route},
     wire::{
         icmp::{self, Header},
@@ -27,7 +28,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 use super::{
     filter::Filter,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
-    Common, Family, Queue, DEFAULT_TTL,
+    Common, Family, Queue, Sender, DEFAULT_TTL,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -109,7 +110,7 @@ pub fn unreachable(datagram: &Datagram, what: Unreachable, out: &mut Queue) {
             dst: datagram.src,
             ttl: DEFAULT_TTL,
             tos: 0,
-            trusted: false,
+            offload: false,
         },
         Header {
             kind,
@@ -118,12 +119,12 @@ pub fn unreachable(datagram: &Datagram, what: Unreachable, out: &mut Queue) {
             rest,
         },
         Payload::from_bytes(Bytes::from_vec(quote)),
-        0,
+        Sender::default(),
         out,
     );
 }
 
-fn send(route: Route, header: Header, payload: Payload, device: u32, out: &mut Queue) {
+fn send(route: Route, header: Header, payload: Payload, sender: Sender, out: &mut Queue) {
     let protocol = if route.dst.is_ipv6() {
         ip::ICMPV6
     } else {
@@ -131,7 +132,7 @@ fn send(route: Route, header: Header, payload: Payload, device: u32, out: &mut Q
     };
     let mut bytes = [0u8; icmp::HEADER];
     header.emit(&mut bytes);
-    out.send_via(ip::build(&route, protocol, &bytes, 2, payload), device);
+    out.send_from(ip::build(&route, protocol, &bytes, 2, payload), sender);
 }
 
 /// An ICMP message arriving on interface `index`: raw sockets see it,
@@ -183,9 +184,9 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
             dst: datagram.src,
             ttl: DEFAULT_TTL,
             tos: datagram.tos,
-            trusted: false,
+            offload: false,
         };
-        send(route, reply, payload, 0, out);
+        send(route, reply, payload, Sender::default(), out);
         return;
     }
     let refused = if v6 {
@@ -469,8 +470,9 @@ impl RawSocket {
             dst,
             ttl: options.ttl,
             tos: options.tos,
-            trusted: false,
+            offload: false,
         };
+        let sender = options.sender(&path);
         let mut out = Queue::new(&self.net);
         if self.is_icmp() {
             if data.len() < icmp::HEADER {
@@ -480,10 +482,10 @@ impl RawSocket {
             let mut header = Header::parse(data).expect("a whole header");
             header.checksum = 0;
             let payload = Payload::from_bytes(Bytes::copy_from(&data[icmp::HEADER..]));
-            send(route, header, payload, options.device, &mut out);
+            send(route, header, payload, sender, &mut out);
         } else {
             let packet = plain(&route, self.protocol, Bytes::copy_from(data));
-            out.send_via(packet, options.device);
+            out.send_from(packet, sender);
         }
         out.flush();
         Ok(data.len())
@@ -521,9 +523,9 @@ impl RawSocket {
         let sum = net::checksum::of(&head[..header_len]);
         head[10..12].copy_from_slice(&sum.to_be_bytes());
         let rest = Payload::from_bytes(Bytes::copy_from(&data[head.len()..]));
-        let packet = Packet::new(&head, rest, false);
+        let packet = Packet::new(&head, rest, Checksum::Unchecked);
         let mut out = Queue::new(&self.net);
-        out.send_via(packet, options.device);
+        out.send_from(packet, options.sender(&path));
         out.flush();
         Ok(data.len())
     }
@@ -675,6 +677,7 @@ fn plain(route: &Route, protocol: u8, data: Bytes) -> Packet {
                 header_len: ipv4::HEADER,
                 total_len: ipv4::HEADER + data.len(),
                 id: 0,
+                dont_fragment: true,
                 more_fragments: false,
                 fragment_offset: 0,
                 ttl: route.ttl,
@@ -682,7 +685,7 @@ fn plain(route: &Route, protocol: u8, data: Bytes) -> Packet {
                 src,
                 dst,
             }
-            .emit(&mut head, false);
+            .emit(&mut head);
             ipv4::HEADER
         }
         (src, dst) => {
@@ -701,5 +704,9 @@ fn plain(route: &Route, protocol: u8, data: Bytes) -> Packet {
             ipv6::HEADER
         }
     };
-    Packet::new(&head[..length], Payload::from_bytes(data), false)
+    Packet::new(
+        &head[..length],
+        Payload::from_bytes(data),
+        Checksum::Unchecked,
+    )
 }

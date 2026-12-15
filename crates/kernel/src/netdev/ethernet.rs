@@ -7,7 +7,8 @@
 //! packet the stack sends to another machine has its route; the next hop,
 //! the gateway or the destination itself, resolves to a MAC through the
 //! neighbor cache, and the card's queue of the sending CPU takes the
-//! frame. A TCP super-segment is segmented here unless the card does it.
+//! frame. What the card cannot do for a packet, its checksum or cutting a
+//! TCP super-segment, is done here.
 //!
 //! Duplicate address detection is not done: an address is usable as soon
 //! as it is added, as with Linux's `optimistic_dad` and `accept_dad=0`.
@@ -20,10 +21,12 @@ use core::{
 };
 
 use net::{
-    gso::{self, Checksum},
+    bytes::Checksum,
+    gso,
     ip::Datagram,
     neighbor::Update,
     route::{scope, Kind as RouteKind, Route},
+    vnet,
     wire::{
         arp,
         ethernet::{self, ethertype, Header, Mac},
@@ -49,16 +52,19 @@ use crate::{
 const ROUTER_SOLICITATIONS: u32 = 3;
 const SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
 
-/// A frame `port`'s card received, without its frame check sequence.
-/// `checksum_valid` says the card checked the transport checksum.
-pub fn receive(port: &Port, frame: Bytes, checksum_valid: bool) {
+/// A frame `port`'s card received, without its frame check sequence, and
+/// what the card says of its checksum.
+pub fn receive(port: &Port, frame: Bytes, offload: &vnet::Header) {
     let length = frame.len();
     let Ok(header) = Header::parse(frame.as_slice()) else {
         port.count(Count::ReceiveError);
         return;
     };
     let mut packet = Packet::from_wire(frame.slice(ethernet::HEADER..length));
-    packet.trusted = checksum_valid;
+    if offload.apply(ethernet::HEADER, &mut packet).is_err() {
+        port.count(Count::ReceiveError);
+        return;
+    }
     receive_frame(port, Frame { header, packet });
 }
 
@@ -117,11 +123,11 @@ pub fn send_frame(
     sender: &PacketSocket,
 ) {
     let interface = &link.interface;
-    let direction = Direction::Outgoing;
-    packet::tap_from(sender, interface, &header, &packet, direction);
     match interface.kind {
-        Kind::Ethernet => transmit(interface, Frame { header, packet }),
+        Kind::Ethernet => transmit(interface, Frame { header, packet }, Some(sender)),
         Kind::Loopback => {
+            let direction = Direction::Outgoing;
+            packet::tap_from(Some(sender), interface, &header, &packet, direction);
             interface.count(Count::Sent(packet.len()));
             interface.count(Count::Received(packet.len()));
             input(config, link, &header, packet);
@@ -159,62 +165,67 @@ pub fn ethertype_of(packet: &Packet) -> u16 {
     }
 }
 
-/// Sends the IP packet `packet` to `dst` on `interface`, segmenting a
-/// super-segment the card cannot.
+/// Sends the IP packet `packet` to `dst` on `interface`.
 pub fn send(interface: &Interface, dst: Mac, packet: Packet) {
-    let Some(device) = interface.device() else {
-        return;
-    };
-    let ethertype = ethertype_of(&packet);
-    if let Some(mss) = packet.gso {
-        let offloads = device.offloads();
-        let tso = match ethertype {
-            ethertype::IPV6 => offloads.tso6,
-            _ => offloads.tso4,
-        };
-        if !tso {
-            let checksum = if offloads.checksum {
-                Checksum::Partial
-            } else {
-                Checksum::Full
-            };
-            match gso::segment(&packet, usize::from(mss), checksum) {
-                Ok(segments) => {
-                    for segment in segments {
-                        output_frame(interface, dst, ethertype, segment);
-                    }
-                }
-                Err(_) => interface.count(Count::SendError),
-            }
-            return;
-        }
-    }
-    output_frame(interface, dst, ethertype, packet);
-}
-
-/// Frames a packet the stack sends.
-fn output_frame(interface: &Interface, dst: Mac, ethertype: u16, packet: Packet) {
     let header = Header {
         dst,
         src: interface.mac,
-        ethertype,
+        ethertype: ethertype_of(&packet),
     };
-    packet::tap(interface, &header, &packet, Direction::Outgoing);
-    transmit(interface, Frame { header, packet });
+    transmit(interface, Frame { header, packet }, None);
 }
 
-fn transmit(interface: &Interface, frame: Frame) {
-    if let Some(device) = interface.device() {
+/// Hands `frame` to the device of `interface`, with what the device cannot
+/// do for it done: a super-segment cut, a missing checksum computed. The
+/// packet sockets see it, except `sender`, who made it.
+pub fn transmit(interface: &Interface, frame: Frame, sender: Option<&PacketSocket>) {
+    let Some(device) = interface.device() else {
+        return;
+    };
+    let send = |frame: Frame| {
+        let Frame { header, packet } = &frame;
+        packet::tap_from(sender, interface, header, packet, Direction::Outgoing);
         interface.count(Count::Sent(frame.len()));
         device.transmit(frame);
+    };
+    if frame.packet.checksum != Checksum::Missing {
+        return send(frame);
+    }
+    let offloads = device.offloads();
+    let finish = |mut frame: Frame| {
+        if !offloads.checksum && gso::finish_checksum(&mut frame.packet).is_err() {
+            return interface.count(Count::SendError);
+        }
+        send(frame);
+    };
+    let able = match frame.header.ethertype {
+        ethertype::IPV6 => offloads.tso6,
+        _ => offloads.tso4,
+    };
+    let Some(mss) = frame.packet.gso.filter(|_| !able) else {
+        return finish(frame);
+    };
+    let Ok(segments) = gso::segment(&frame.packet, usize::from(mss)) else {
+        return interface.count(Count::SendError);
+    };
+    for packet in segments {
+        finish(Frame {
+            header: frame.header,
+            packet,
+        });
     }
 }
 
 fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) {
     let mut body = [0u8; arp::LEN];
     message.emit(&mut body);
-    let packet = Packet::new(&body, Payload::new(), false);
-    output_frame(interface, dst, ethertype::ARP, packet);
+    let packet = Packet::new(&body, Payload::new(), Checksum::Unchecked);
+    let header = Header {
+        dst,
+        src: interface.mac,
+        ethertype: ethertype::ARP,
+    };
+    transmit(interface, Frame { header, packet }, None);
 }
 
 fn arp_input(interface: &Interface, config: &config::Config, body: &[u8]) {

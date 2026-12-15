@@ -22,6 +22,7 @@ use abi::{
 };
 use cred::Capability;
 use net::{
+    bytes::Checksum,
     wire::ethernet::{self, ethertype, Header, Mac},
     Bytes, Packet, View,
 };
@@ -145,20 +146,21 @@ impl Hooks {
 /// the packet path, in interrupt context, so it does not block.
 #[inline]
 pub fn tap(interface: &Interface, header: &Header, packet: &Packet, direction: Direction) {
-    if interface.net.packets.watched() {
-        deliver(interface, header, packet, direction, None);
-    }
+    tap_from(None, interface, header, packet, direction);
 }
 
-/// `tap` for a frame `sender` sends, which does not see it itself.
+/// `tap` for a frame `sender` made, which does not see it itself.
+#[inline]
 pub fn tap_from(
-    sender: &PacketSocket,
+    sender: Option<&PacketSocket>,
     interface: &Interface,
     header: &Header,
     packet: &Packet,
     direction: Direction,
 ) {
-    deliver(interface, header, packet, direction, Some(sender));
+    if interface.net.packets.watched() {
+        deliver(interface, header, packet, direction, sender);
+    }
 }
 
 #[cold]
@@ -214,15 +216,13 @@ fn protocol_of(header: &Header, packet: &Packet) -> u16 {
     }
 }
 
-/// What `tp_status` says of a packet's checksums: one for this machine is
-/// never summed, and the output path or the card sums a super-segment's.
+/// What `tp_status` says of a packet's checksums.
 fn checksum_status(interface: &Interface, packet: &Packet, direction: Direction) -> u32 {
     let received = direction != Direction::Outgoing && interface.kind == Kind::Ethernet;
-    match packet.trusted {
-        true if received => STATUS_CSUM_VALID,
-        true => STATUS_CSUM_NOT_READY,
-        false if packet.gso.is_some() => STATUS_CSUM_NOT_READY,
-        false => 0,
+    match packet.checksum {
+        Checksum::Missing => STATUS_CSUM_NOT_READY,
+        Checksum::Valid if received => STATUS_CSUM_VALID,
+        _ => 0,
     }
 }
 

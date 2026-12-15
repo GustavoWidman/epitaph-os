@@ -305,7 +305,7 @@ impl Message {
             dst: IpAddr::V6(dst),
             ttl: HOP_LIMIT,
             tos: 0,
-            trusted: false,
+            offload: false,
         };
         let rest = Payload::from_bytes(Bytes::copy_from(&bytes[8..]));
         ip::build(&route, ip::ICMPV6, &bytes[..8], 2, rest)
@@ -329,7 +329,7 @@ pub fn solicitation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ip::{Datagram, Parsed};
+    use crate::ip::Datagram;
     use alloc::vec;
 
     const HOST: Mac = Mac([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
@@ -343,10 +343,7 @@ mod tests {
     /// checksum, then the message.
     fn receive(packet: Packet) -> Result<Message> {
         let wire = packet.to_wire();
-        let Ok(Parsed::Datagram(datagram)) = ip::parse(Packet::from_wire(Bytes::from_vec(wire)))
-        else {
-            panic!("not a datagram");
-        };
+        let datagram = ip::parse(Packet::from_wire(Bytes::from_vec(wire))).unwrap();
         parse_datagram(&datagram)
     }
 

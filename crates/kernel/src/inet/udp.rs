@@ -261,7 +261,7 @@ impl UdpSocket {
     pub fn send(&self, data: Bytes, to: Option<SocketAddr>) -> Result<usize, Errno> {
         let length = data.len();
         let route;
-        let device;
+        let sender;
         let (src_port, dst_port);
         {
             let mut state = self.state.lock();
@@ -281,8 +281,8 @@ impl UdpSocket {
             if length > max_payload(dst.ip()) {
                 return Err(Errno::EMSGSIZE);
             }
-            device = state.options.device;
-            let path = super::path(&self.net, dst.ip(), device)?;
+            let path = super::path(&self.net, dst.ip(), state.options.device)?;
+            sender = state.options.sender(&path);
             if path.broadcast && !state.options.broadcast {
                 return Err(Errno::EACCES);
             }
@@ -306,7 +306,7 @@ impl UdpSocket {
                 dst: dst.ip(),
                 ttl: state.options.ttl,
                 tos: state.options.tos,
-                trusted: path.local,
+                offload: true,
             };
             src_port = local.port();
             dst_port = dst.port();
@@ -321,7 +321,7 @@ impl UdpSocket {
         .emit(&mut header);
         let packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
         let mut out = Queue::new(&self.net);
-        out.send_via(packet, device);
+        out.send_from(packet, sender);
         out.flush();
         Ok(length)
     }

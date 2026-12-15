@@ -9,7 +9,9 @@ use core::{
 };
 
 use net::{
+    bytes::Checksum,
     route::{protocol, scope, table, Insert, Kind as RouteKind, Prefix, Route, Selector},
+    vnet,
     wire::{
         arp,
         ethernet::{self, ethertype, Mac},
@@ -98,7 +100,11 @@ fn interface() -> &'static (Arc<Interface>, Arc<Wire>) {
 }
 
 fn receive(frame: &[u8]) {
-    link::receive(&interface().0, Bytes::copy_from(frame), false);
+    link::receive(
+        &interface().0,
+        Bytes::copy_from(frame),
+        &vnet::Header::default(),
+    );
 }
 
 fn frame(dst: Mac, kind: u16, payload: &[u8]) -> Vec<u8> {
@@ -308,7 +314,11 @@ fn held_packets_bounded() -> TestResult {
     let body = Bytes::from_vec(vec![0x5a; 1400]);
     for n in 0..4_000u32 {
         let target = IpAddr::V4(Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 9, 64, 0)) + n));
-        let packet = net::Packet::new(&[0x45; 20], net::Payload::from_bytes(body.clone()), false);
+        let packet = net::Packet::new(
+            &[0x45; 20],
+            net::Payload::from_bytes(body.clone()),
+            Checksum::Unchecked,
+        );
         for _ in 0..4 {
             neighbor::resolve(interface, target, packet.clone());
         }
@@ -538,13 +548,14 @@ fn card_in_a_namespace() -> TestResult {
     check(moved.index == card.index, "it has another index")?;
     check(here(&net) && !here(&Net::INITIAL), "it is in both or none")?;
     let dropped = port.stats().rx_dropped;
-    link::receive(&port, Bytes::copy_from(&udp_frame()), false);
+    let unchecked = vnet::Header::default();
+    link::receive(&port, Bytes::copy_from(&udp_frame()), &unchecked);
     check(
         port.stats().rx_dropped == dropped + 1,
         "it took a frame while down",
     )?;
     let _ = net.change(|draft| draft.set_flags(moved.index, flags::UP));
-    link::receive(&port, Bytes::copy_from(&solicitation_frame()), false);
+    link::receive(&port, Bytes::copy_from(&solicitation_frame()), &unchecked);
     check(
         port.stats().rx_dropped == dropped + 1,
         "it took no frame while up",

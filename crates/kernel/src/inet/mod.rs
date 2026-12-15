@@ -32,7 +32,7 @@ use core::{
 use abi::Errno;
 use net::{
     frag::Reassembler,
-    ip::{self, Datagram, Parsed},
+    ip::{self, Datagram},
     route::Kind as RouteKind,
     wire::{
         ethernet::{Header, Mac},
@@ -51,8 +51,9 @@ use crate::{
     sync::IrqSpinLock,
 };
 
-/// The most payload a TCP super-segment carries when the output path
-/// segments it.
+/// The most payload a TCP packet to another machine carries. What is more
+/// than one segment the card cuts, or the output path for a card that
+/// cannot.
 pub const SEGMENT_LIMIT: usize = 64 * 1024 - 1024;
 /// The hop limit a socket sends with until `IP_TTL` changes it.
 pub const DEFAULT_TTL: u8 = 64;
@@ -129,6 +130,16 @@ impl Default for Common {
     }
 }
 
+impl Common {
+    /// What sends the socket's packets along `path`.
+    pub fn sender(&self, path: &Path) -> Sender {
+        Sender {
+            device: self.device,
+            local: path.local,
+        }
+    }
+}
+
 /// What a network namespace has of the sockets and between them.
 #[derive(Default)]
 pub struct Tables {
@@ -167,13 +178,10 @@ pub fn kernel_instant(at: net::Instant) -> crate::time::Instant {
 pub struct Path {
     /// The MTU of the link, or of `lo` for this machine.
     pub mtu: usize,
-    /// The packets stay on this machine, so they need no checksums.
+    /// The packets stay on this machine.
     pub local: bool,
     /// The destination is a broadcast address.
     pub broadcast: bool,
-    /// The most payload a TCP packet may carry, past one segment, for the
-    /// output path or the card to segment.
-    pub segment_limit: usize,
     /// The address to send from, unless the socket has its own.
     source: Option<IpAddr>,
 }
@@ -191,34 +199,13 @@ impl Path {
 pub fn path(net: &Net, dst: IpAddr, device: u32) -> Result<Path, Errno> {
     let config = net.config();
     let path = config.path(dst, device).ok_or(Errno::ENETUNREACH)?;
-    let offloads = (!path.local)
-        .then(|| config.link(path.route.oif))
-        .flatten()
-        .and_then(|link| link.interface.device())
-        .map(|device| device.offloads());
-    let segment_limit = match offloads {
-        Some(offloads) if dst.is_ipv4() && offloads.tso4 => SEGMENT_LIMIT,
-        Some(offloads) if dst.is_ipv6() && offloads.tso6 => SEGMENT_LIMIT,
-        Some(_) => SOFTWARE_SEGMENT_LIMIT,
-        None => 0,
-    };
     Ok(Path {
         mtu: path.mtu,
         local: path.local,
         broadcast: path.route.kind == RouteKind::Broadcast,
-        segment_limit,
         source: config.source_along(&path, dst),
     })
 }
-
-/// The super-segments TCP hands a card that cannot segment them, for
-/// `net::gso` to cut: none, one segment a packet. A super-segment is
-/// checksummed whole when it is built and again segment by segment when it
-/// is cut, so cutting in software costs more than it saves: sending 64 MiB
-/// to QEMU's user network took a debug kernel twice as long with 64 KiB
-/// super-segments, and a release kernel, which the user network holds to
-/// about 55 MiB/s, no less.
-const SOFTWARE_SEGMENT_LIMIT: usize = 0;
 
 /// The source address for traffic to `dst` through `device` unless zero:
 /// `ENETUNREACH` without a route.
@@ -283,18 +270,28 @@ pub fn initial_sequence(local: SocketAddr, remote: SocketAddr) -> net::tcp::Seq 
 }
 
 /// A queue each CPU keeps, so a call's queue reuses its room.
-static SPARE: [IrqSpinLock<VecDeque<(Packet, u32)>>; MAX_CPUS] =
+static SPARE: [IrqSpinLock<VecDeque<(Packet, Sender)>>; MAX_CPUS] =
     [const { IrqSpinLock::new(VecDeque::new()) }; MAX_CPUS];
 
 /// The most packets a spare queue keeps room for.
 const SPARE_ROOM: usize = 64;
 
+/// What the route of a packet depends on besides its headers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sender {
+    /// The interface its socket is bound to, zero for none.
+    pub device: u32,
+    /// The packet was built for this machine, so it takes no route: should
+    /// the address have gone since, the input path drops it.
+    pub local: bool,
+}
+
 /// Packets a call sends, delivered by [`Queue::flush`] once the call holds
-/// no socket lock, each with the interface its socket is bound to.
+/// no socket lock.
 pub struct Queue<'a> {
     /// Where they are sent and arrive.
     pub net: &'a Net,
-    packets: VecDeque<(Packet, u32)>,
+    packets: VecDeque<(Packet, Sender)>,
 }
 
 impl<'a> Queue<'a> {
@@ -305,17 +302,15 @@ impl<'a> Queue<'a> {
         }
     }
 
-    /// Queues `packet` to go through interface `device`, or any if zero.
-    pub fn send_via(&mut self, packet: Packet, device: u32) {
-        self.packets.push_back((packet, device));
+    pub fn send_from(&mut self, packet: Packet, sender: Sender) {
+        self.packets.push_back((packet, sender));
     }
 
-    /// The queue as the output of a connection whose socket is bound to
-    /// interface `device`, zero for none.
-    pub fn via(&mut self, device: u32) -> Via<'_, 'a> {
-        Via {
+    /// The queue as the output of `sender`'s connection.
+    pub fn from(&mut self, sender: Sender) -> From<'_, 'a> {
+        From {
             queue: self,
-            device,
+            sender,
         }
     }
 
@@ -323,9 +318,9 @@ impl<'a> Queue<'a> {
     /// delivering them sends, in order.
     pub fn flush(mut self) {
         let mut config = None;
-        while let Some((packet, device)) = self.packets.pop_front() {
+        while let Some((packet, sender)) = self.packets.pop_front() {
             let config = config.get_or_insert_with(|| self.net.config());
-            output(config, packet, device, &mut self);
+            output(config, packet, sender, &mut self);
         }
         if self.packets.capacity() <= SPARE_ROOM {
             let mut spare = SPARE[percpu::this().id].lock();
@@ -338,19 +333,19 @@ impl<'a> Queue<'a> {
 
 impl net::tcp::Output for Queue<'_> {
     fn send(&mut self, packet: Packet) {
-        self.send_via(packet, 0);
+        self.send_from(packet, Sender::default());
     }
 }
 
-/// A [`Queue`] whose packets go through one interface.
-pub struct Via<'a, 'net> {
+/// A [`Queue`] whose packets are all one sender's.
+pub struct From<'a, 'net> {
     queue: &'a mut Queue<'net>,
-    device: u32,
+    sender: Sender,
 }
 
-impl net::tcp::Output for Via<'_, '_> {
+impl net::tcp::Output for From<'_, '_> {
     fn send(&mut self, packet: Packet) {
-        self.queue.send_via(packet, self.device);
+        self.queue.send_from(packet, self.sender);
     }
 }
 
@@ -371,18 +366,16 @@ fn packet_destination(packet: &Packet) -> Option<IpAddr> {
 }
 
 /// Sends `packet` along its route: back in through `lo` when it is for
-/// this machine, else out its interface. A trusted packet was built for
-/// this machine, so it takes no route: should the address have gone since,
-/// the input path drops it.
+/// this machine, else out its interface.
 #[inline]
-fn output(config: &Config, packet: Packet, device: u32, out: &mut Queue) {
-    if packet.trusted {
+fn output(config: &Config, packet: Packet, sender: Sender, out: &mut Queue) {
+    if sender.local {
         return loopback(config, packet, out);
     }
     let Some(dst) = packet_destination(&packet) else {
         return;
     };
-    let Some(route) = config.route(dst, device) else {
+    let Some(route) = config.route(dst, sender.device) else {
         return;
     };
     match route.kind {
@@ -441,16 +434,19 @@ fn input(config: &Config, packet: Packet, index: u32, out: &mut Queue) {
         }
     };
     let datagram = match ip::parse(packet) {
-        Ok(Parsed::Datagram(datagram)) => datagram,
-        Ok(Parsed::Fragment(header, packet)) => {
+        Ok(datagram) if datagram.fragment => {
+            if datagram.dst.is_ipv6() {
+                return dropped();
+            }
             let mut reassembler = out.net.inet.reassembler.lock();
-            let whole = reassembler.insert(now(), header, &packet);
+            let whole = reassembler.insert(now(), &datagram);
             drop(reassembler);
             if let Ok(Some(whole)) = whole {
                 input(config, whole, index, out);
             }
             return;
         }
+        Ok(datagram) => datagram,
         Err(_) => return dropped(),
     };
     // Loopback addresses never come off a wire, nor does a packet from one

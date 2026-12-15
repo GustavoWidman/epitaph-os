@@ -24,7 +24,8 @@
 //! segmentation offload it cuts TCP super-segments; without, the output
 //! path segments them first. Receive segmentation offload is not taken: a
 //! frame stays within the MTU, so the receive path needs no buffers past
-//! one frame and the stack never sees an unfinished checksum.
+//! one frame. A checksum the sender left for a card to finish, as another
+//! machine on the same host does, stays missing until the packet leaves.
 
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use core::{
@@ -33,8 +34,9 @@ use core::{
 };
 
 use net::{
-    gso,
-    wire::ethernet::{self, ethertype, Mac},
+    bytes::Checksum,
+    vnet,
+    wire::ethernet::{self, Mac},
     Bytes,
 };
 use spin::Once;
@@ -95,10 +97,6 @@ const STATUS_LINK_UP: u16 = 1;
 
 /// `struct virtio_net_hdr` with `num_buffers`, as version 1 always has it.
 const NET_HEADER: usize = 12;
-const HEADER_F_NEEDS_CSUM: u8 = 1;
-const HEADER_F_DATA_VALID: u8 = 2;
-const GSO_TCPV4: u8 = 1;
-const GSO_TCPV6: u8 = 4;
 
 const CTRL_RX: u8 = 0;
 const CTRL_RX_PROMISC: u8 = 0;
@@ -137,7 +135,7 @@ struct Merge {
     frame: Vec<u8>,
     /// Buffers still to come.
     left: u16,
-    trusted: bool,
+    offload: vnet::Header,
 }
 
 struct Rx {
@@ -421,7 +419,7 @@ impl Net {
 
     /// Takes one used receive buffer of `len` bytes: a whole frame, the
     /// start of one, or the next part of one.
-    fn take(&self, rx: &mut Rx, head: u16, len: u32, frames: &mut Vec<(Bytes, bool)>) {
+    fn take(&self, rx: &mut Rx, head: u16, len: u32, frames: &mut Vec<(Bytes, vnet::Header)>) {
         let Some(mut buffer) = rx.buffers.get_mut(usize::from(head)).and_then(Option::take) else {
             return self.count(Count::ReceiveError);
         };
@@ -440,7 +438,7 @@ impl Net {
             if merge.frame.len() > self.max_frame {
                 return self.count(Count::ReceiveError);
             }
-            frames.push((Bytes::from_vec(merge.frame), merge.trusted));
+            frames.push((Bytes::from_vec(merge.frame), merge.offload));
             return;
         }
         if len < NET_HEADER + ethernet::HEADER {
@@ -448,8 +446,10 @@ impl Net {
         }
         // The device checked the transport checksum, or the frame comes
         // from this host with the checksum left for a card to finish.
-        let trusted = self.features & F_GUEST_CSUM != 0
-            && buffer[0] & (HEADER_F_NEEDS_CSUM | HEADER_F_DATA_VALID) != 0;
+        let offload = match buffer.first_chunk() {
+            Some(header) if self.features & F_GUEST_CSUM != 0 => vnet::Header::parse(header),
+            _ => vnet::Header::default(),
+        };
         let buffers = match self.features & F_MRG_RXBUF != 0 {
             true => u16::from_le_bytes([buffer[10], buffer[11]]),
             false => 1,
@@ -464,7 +464,7 @@ impl Net {
             rx.merge = Some(Merge {
                 frame,
                 left: buffers - 1,
-                trusted,
+                offload,
             });
             return;
         }
@@ -472,7 +472,7 @@ impl Net {
             return self.count(Count::ReceiveError);
         }
         buffer.truncate(len);
-        frames.push((Bytes::from_vec(buffer).slice(NET_HEADER..len), trusted));
+        frames.push((Bytes::from_vec(buffer).slice(NET_HEADER..len), offload));
     }
 
     /// Takes up to `budget` frames off the receive queue of `pair` and
@@ -509,9 +509,9 @@ impl Net {
                 }
             }
             left -= taken;
-            for (frame, trusted) in frames.drain(..) {
+            for (frame, offload) in frames.drain(..) {
                 if let Some(port) = self.port.get() {
-                    super::ethernet::receive(port, frame, trusted);
+                    super::ethernet::receive(port, frame, &offload);
                 }
             }
         }
@@ -605,40 +605,9 @@ impl Net {
         }
     }
 
-    /// Fills the virtio header of `slot` for the offloads its frame uses.
-    /// False when the frame needs one the card does not do.
-    fn offload(&self, slot: &mut TxSlot) -> bool {
-        let packet = &mut slot.frame.packet;
-        if !self.offloads.checksum {
-            return packet.gso.is_none();
-        }
-        let Ok(offload) = gso::partial_checksum(packet) else {
-            return packet.gso.is_none();
-        };
-        let header = &mut slot.header;
-        header[0] = HEADER_F_NEEDS_CSUM;
-        let field = |at: usize, value: usize, header: &mut [u8]| {
-            header[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
-        };
-        field(6, ethernet::HEADER + offload.csum_start, header);
-        field(8, offload.csum_offset, header);
-        if let Some(mss) = packet.gso {
-            let (kind, able) = match slot.frame.header.ethertype {
-                ethertype::IPV6 => (GSO_TCPV6, self.offloads.tso6),
-                _ => (GSO_TCPV4, self.offloads.tso4),
-            };
-            if !able {
-                return false;
-            }
-            header[1] = kind;
-            field(2, ethernet::HEADER + offload.header_len, header);
-            field(4, usize::from(mss), header);
-        }
-        true
-    }
-
     /// The frame `frame` as the device reads it, with its headers for
-    /// the device; `None` when it needs an offload the card does not do.
+    /// the device; `None` when its checksum is missing and is none the card
+    /// can do.
     fn prepare(&self, frame: Frame) -> Option<Box<TxSlot>> {
         let mut slot = Box::new(TxSlot {
             header: [0; NET_HEADER + ethernet::HEADER],
@@ -646,8 +615,10 @@ impl Net {
             table: [Descriptor::default(); TX_SEGMENTS],
             long_table: Vec::new(),
         });
-        if !self.offload(&mut slot) {
-            return None;
+        if slot.frame.packet.checksum == Checksum::Missing {
+            let link = ethernet::HEADER;
+            let offload = vnet::Header::describe(link, &mut slot.frame.packet).ok()?;
+            slot.header[..vnet::LEN].copy_from_slice(&offload.emit());
         }
         let header = slot.frame.header;
         header.emit(&mut slot.header[NET_HEADER..]);

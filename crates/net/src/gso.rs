@@ -12,25 +12,16 @@
 //! `csum_start` to the end and stores the complement at `csum_start +
 //! csum_offset`.
 //!
-//! Both work on packets the stack built, with every header in the head.
+//! [`finish_checksum`] computes one that nothing on the way out will.
 
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
 use crate::{
-    bytes::{Packet, HEAD},
+    bytes::{Checksum, Packet, HEAD},
     checksum::{self, Sum},
     wire::{be32, ipv4, ipv6, protocol, tcp, udp, Malformed, Result},
 };
-
-/// How segments carry their transport checksum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Checksum {
-    /// Computed.
-    Full,
-    /// Left for the device, as [`partial_checksum`] leaves it.
-    Partial,
-}
 
 /// Where the device finishes a partial checksum, and where the payload
 /// starts: virtio-net's `csum_start`, `csum_offset` and `hdr_len`, past
@@ -42,106 +33,139 @@ pub struct Offload {
     pub header_len: usize,
 }
 
-/// The headers of a packet the stack built.
-struct Headers {
-    src: IpAddr,
-    dst: IpAddr,
-    protocol: u8,
+/// The headers of a whole TCP or UDP packet.
+pub(crate) struct Headers {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub protocol: u8,
     /// Where the transport header starts.
-    upper: usize,
+    pub upper: usize,
     /// Where the payload starts.
-    end: usize,
+    pub end: usize,
     v4: Option<ipv4::Header>,
 }
 
-fn headers(packet: &Packet) -> Result<Headers> {
-    let head = packet.head();
-    let length = packet.len();
-    let (src, dst, protocol, upper, v4) = match head.first().map(|byte| byte >> 4) {
-        Some(4) => {
-            let header = ipv4::Header::parse(head, length, true)?;
-            if header.total_len != length || header.is_fragment() {
-                return Err(Malformed::BadField);
+impl Headers {
+    pub fn parse(packet: &Packet) -> Result<Headers> {
+        let head = packet.front();
+        let length = packet.len();
+        let (src, dst, protocol, upper, v4) = match head.first().map(|byte| byte >> 4) {
+            Some(4) => {
+                let header = ipv4::Header::parse_unchecked(head, length)?;
+                if header.total_len != length || header.is_fragment() {
+                    return Err(Malformed::BadField);
+                }
+                let (src, dst) = (header.src.into(), header.dst.into());
+                (src, dst, header.protocol, header.header_len, Some(header))
             }
-            let (src, dst) = (header.src.into(), header.dst.into());
-            (src, dst, header.protocol, header.header_len, Some(header))
-        }
-        Some(6) => {
-            let header = ipv6::Header::parse(head, length)?;
-            if ipv6::HEADER + header.payload_len != length || header.fragmented {
-                return Err(Malformed::BadField);
+            Some(6) => {
+                let header = ipv6::Header::parse(head, length)?;
+                if ipv6::HEADER + header.payload_len != length || header.fragmented {
+                    return Err(Malformed::BadField);
+                }
+                let (src, dst) = (header.src.into(), header.dst.into());
+                (src, dst, header.protocol, header.upper_offset, None)
             }
-            let (src, dst) = (header.src.into(), header.dst.into());
-            (src, dst, header.protocol, header.upper_offset, None)
-        }
-        Some(_) => return Err(Malformed::BadField),
-        None => return Err(Malformed::Truncated),
-    };
-    let transport = match protocol {
-        protocol::TCP => {
-            let byte = head.get(upper + 12).ok_or(Malformed::Truncated)?;
-            let length = usize::from(byte >> 4) * 4;
-            if length < tcp::HEADER {
-                return Err(Malformed::BadField);
+            Some(_) => return Err(Malformed::BadField),
+            None => return Err(Malformed::Truncated),
+        };
+        let transport = match protocol {
+            protocol::TCP => {
+                let byte = head.get(upper + 12).ok_or(Malformed::Truncated)?;
+                let length = usize::from(byte >> 4) * 4;
+                if length < tcp::HEADER {
+                    return Err(Malformed::BadField);
+                }
+                length
             }
-            length
+            protocol::UDP => udp::HEADER,
+            _ => return Err(Malformed::BadField),
+        };
+        if upper + transport > head.len() {
+            return Err(Malformed::Truncated);
         }
-        protocol::UDP => udp::HEADER,
-        _ => return Err(Malformed::BadField),
-    };
-    if upper + transport > head.len() {
-        return Err(Malformed::Truncated);
+        Ok(Headers {
+            src,
+            dst,
+            protocol,
+            upper,
+            end: upper + transport,
+            v4,
+        })
     }
-    Ok(Headers {
-        src,
-        dst,
-        protocol,
-        upper,
-        end: upper + transport,
-        v4,
-    })
-}
 
-fn csum_offset(protocol: u8) -> usize {
-    if protocol == protocol::TCP {
-        16
-    } else {
-        6
+    /// Where the checksum field is from the transport header.
+    pub fn checksum_offset(&self) -> usize {
+        if self.protocol == protocol::TCP {
+            16
+        } else {
+            6
+        }
     }
-}
 
-/// The folded pseudo-header sum a partial checksum field holds.
-fn pseudo_sum(headers: &Headers, transport_len: usize) -> u16 {
-    let mut sum = Sum::new();
-    sum.add_pseudo(headers.src, headers.dst, headers.protocol, transport_len);
-    !sum.finish()
+    /// The folded pseudo-header sum a partial checksum field holds.
+    fn pseudo_sum(&self, transport_len: usize) -> u16 {
+        let mut sum = Sum::new();
+        sum.add_pseudo(self.src, self.dst, self.protocol, transport_len);
+        !sum.finish()
+    }
 }
 
 /// Leaves `packet`'s TCP or UDP checksum for the device to finish.
 pub fn partial_checksum(packet: &mut Packet) -> Result<Offload> {
-    let headers = headers(packet)?;
-    let at = headers.upper + csum_offset(headers.protocol);
-    let value = pseudo_sum(&headers, packet.len() - headers.upper);
-    packet.head_mut()[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    let headers = Headers::parse(packet)?;
+    let at = headers.upper + headers.checksum_offset();
+    let value = headers.pseudo_sum(packet.len() - headers.upper);
+    packet.front_mut(headers.end)[at..at + 2].copy_from_slice(&value.to_be_bytes());
     Ok(Offload {
         csum_start: headers.upper,
-        csum_offset: csum_offset(headers.protocol),
+        csum_offset: headers.checksum_offset(),
         header_len: headers.end,
     })
 }
 
-/// Splits a TCP packet into segments of at most `mss` payload bytes.
-/// Sequence numbers advance; FIN and PSH stay on the last segment, CWR on
-/// the first; each IPv4 segment takes the next id and its own header
-/// checksum. The segments keep the packet's header layout, so the
-/// [`Offload`] of the packet holds for each.
-pub fn segment(packet: &Packet, mss: usize, checksum: Checksum) -> Result<Vec<Packet>> {
-    let headers = headers(packet)?;
-    if headers.protocol != protocol::TCP || mss == 0 {
+/// Computes `packet`'s TCP or UDP checksum when it is missing.
+pub fn finish_checksum(packet: &mut Packet) -> Result<()> {
+    if packet.checksum != Checksum::Missing {
+        return Ok(());
+    }
+    let headers = Headers::parse(packet)?;
+    let at = headers.upper + headers.checksum_offset();
+    let length = packet.len() - headers.upper;
+    let front = packet.front_mut(headers.end);
+    front[at..at + 2].fill(0);
+    let mut sum = Sum::new();
+    sum.add_pseudo(headers.src, headers.dst, headers.protocol, length);
+    sum.add(&front[headers.upper..]);
+    // A front that is no head holds the first piece of the payload.
+    if packet.head().is_empty() {
+        for piece in packet.payload.pieces().iter().skip(1) {
+            sum.add(piece.as_slice());
+        }
+    } else {
+        sum.add_payload(&packet.payload);
+    }
+    let mut value = sum.finish();
+    if value == 0 && headers.protocol == protocol::UDP {
+        value = 0xffff;
+    }
+    packet.front_mut(headers.end)[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    packet.checksum = Checksum::Valid;
+    Ok(())
+}
+
+/// Splits a TCP packet into segments of at most `mss` payload bytes, their
+/// checksums missing. Sequence numbers advance; FIN and PSH stay on the
+/// last segment, CWR on the first; each IPv4 segment takes the next id and
+/// its own header checksum. The segments keep the packet's header layout,
+/// so the [`Offload`] of the packet holds for each.
+pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
+    let headers = Headers::parse(packet)?;
+    if headers.protocol != protocol::TCP || mss == 0 || headers.end > HEAD {
         return Err(Malformed::BadField);
     }
-    let data = packet.tail(headers.end).ok_or(Malformed::BadField)?;
-    let template = &packet.head()[..headers.end];
+    let data = packet.tail(headers.end);
+    let template = &packet.front()[..headers.end];
     let upper = headers.upper;
     let seq = be32(template, upper + 4);
     let count = data.len().div_ceil(mss).max(1);
@@ -177,19 +201,7 @@ pub fn segment(packet: &Packet, mss: usize, checksum: Checksum) -> Result<Vec<Pa
         }
         let mut payload = data.split_off_front(offset);
         payload.truncate(length);
-        let value = match checksum {
-            Checksum::Partial => pseudo_sum(&headers, transport_len),
-            Checksum::Full => {
-                head[upper + 16..upper + 18].fill(0);
-                let mut sum = Sum::new();
-                sum.add_pseudo(headers.src, headers.dst, protocol::TCP, transport_len);
-                sum.add(&head[upper..]);
-                sum.add_payload(&payload);
-                sum.finish()
-            }
-        };
-        head[upper + 16..upper + 18].copy_from_slice(&value.to_be_bytes());
-        segments.push(Packet::new(head, payload, packet.trusted));
+        segments.push(Packet::new(head, payload, Checksum::Missing));
     }
     Ok(segments)
 }
@@ -199,7 +211,7 @@ mod tests {
     use super::*;
     use crate::{
         bytes::{Bytes, Payload},
-        ip::{self, Parsed, Route},
+        ip::{self, Route},
         tcp::{self as stack, Segment},
         wire::tcp::Flags,
     };
@@ -214,7 +226,7 @@ mod tests {
             dst: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
             ttl: 64,
             tos: 0,
-            trusted: false,
+            offload: true,
         };
         let v6 = Route {
             src: IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x15)),
@@ -249,18 +261,20 @@ mod tests {
     }
 
     /// What a device does with a partial checksum.
-    fn finish_checksum(wire: &mut [u8], offload: Offload) {
+    fn device_checksum(wire: &mut [u8], offload: Offload) {
         let mut sum = Sum::new();
         sum.add(&wire[offload.csum_start..]);
         let at = offload.csum_start + offload.csum_offset;
         wire[at..at + 2].copy_from_slice(&sum.finish().to_be_bytes());
     }
 
+    fn finished(mut packet: Packet) -> Packet {
+        finish_checksum(&mut packet).unwrap();
+        packet
+    }
+
     fn receive(wire: Vec<u8>) -> Segment {
-        let Ok(Parsed::Datagram(datagram)) = ip::parse(Packet::from_wire(Bytes::from_vec(wire)))
-        else {
-            panic!("not a datagram");
-        };
+        let datagram = ip::parse(Packet::from_wire(Bytes::from_vec(wire))).unwrap();
         Segment::parse(&datagram).expect("a valid segment")
     }
 
@@ -270,7 +284,18 @@ mod tests {
         for route in routes() {
             let packet = super_segment(&route, &data);
             let mss = 1448;
-            let segments = segment(&packet, mss, Checksum::Full).unwrap();
+            // As built, and as one buffer a program wrote to a TUN device.
+            let mut written = Packet::from_wire(Bytes::from_vec(packet.to_wire()));
+            written.checksum = Checksum::Missing;
+            let wires = |packet: &Packet| {
+                let segments = segment(packet, mss).unwrap().into_iter();
+                segments.map(finished).collect::<Vec<_>>()
+            };
+            let segments = wires(&packet);
+            assert!(segments
+                .iter()
+                .map(Packet::to_wire)
+                .eq(wires(&written).iter().map(Packet::to_wire)));
             assert_eq!(segments.len(), 4);
             let mut received = Vec::new();
             let mut ids = Vec::new();
@@ -309,7 +334,7 @@ mod tests {
         let data = vec![9u8; 5000];
         let packet = super_segment(&routes()[0], &data);
         let base = packet.payload.pieces()[2].as_slice().as_ptr();
-        let segments = segment(&packet, 1448, Checksum::Full).unwrap();
+        let segments = segment(&packet, 1448).unwrap();
         // The second segment starts 1448 bytes in: 447 into the third
         // slice.
         let second = segments[1].payload.pieces()[0].as_slice().as_ptr();
@@ -327,16 +352,13 @@ mod tests {
             assert_eq!(offload.csum_offset, 16);
             assert_eq!(offload.header_len, ip_len + 32);
             let mut received = Vec::new();
-            for segment in segment(&packet, 1000, Checksum::Partial).unwrap() {
+            for mut segment in segment(&packet, 1000).unwrap() {
+                assert_eq!(partial_checksum(&mut segment), Ok(offload));
                 let mut wire = segment.to_wire();
                 // Unfinished, the checksum is wrong.
-                let Ok(Parsed::Datagram(datagram)) =
-                    ip::parse(Packet::from_wire(Bytes::from_vec(wire.clone())))
-                else {
-                    panic!("not a datagram");
-                };
+                let datagram = ip::parse(Packet::from_wire(Bytes::from_vec(wire.clone()))).unwrap();
                 assert_eq!(datagram.tcp().err(), Some(Malformed::Checksum));
-                finish_checksum(&mut wire, offload);
+                device_checksum(&mut wire, offload);
                 received.extend(receive(wire).payload.to_vec());
             }
             assert_eq!(received, data);
@@ -359,11 +381,8 @@ mod tests {
         let offload = partial_checksum(&mut packet).unwrap();
         assert_eq!((offload.csum_start, offload.csum_offset), (20, 6));
         let mut wire = packet.to_wire();
-        finish_checksum(&mut wire, offload);
-        let Ok(Parsed::Datagram(datagram)) = ip::parse(Packet::from_wire(Bytes::from_vec(wire)))
-        else {
-            panic!("not a datagram");
-        };
+        device_checksum(&mut wire, offload);
+        let datagram = ip::parse(Packet::from_wire(Bytes::from_vec(wire))).unwrap();
         assert_eq!(datagram.udp().unwrap().1.len(), 300);
     }
 
@@ -371,21 +390,12 @@ mod tests {
     fn small_and_unsuitable_packets() {
         let route = routes()[0];
         let packet = super_segment(&route, &[1; 100]);
-        let one = segment(&packet, 1448, Checksum::Full).unwrap();
+        let one = segment(&packet, 1448).unwrap();
         assert_eq!(one.len(), 1);
-        assert!(receive(one[0].to_wire()).has(Flags::FIN));
-        assert_eq!(
-            segment(&packet, 0, Checksum::Full).err(),
-            Some(Malformed::BadField)
-        );
-        // Headers not in the head.
-        let wire = Packet::from_wire(Bytes::from_vec(packet.to_wire()));
-        assert!(segment(&wire, 1448, Checksum::Full).is_err());
+        assert!(receive(finished(one[0].clone()).to_wire()).has(Flags::FIN));
+        assert_eq!(segment(&packet, 0).err(), Some(Malformed::BadField));
         // Not TCP.
         let udp = ip::build(&route, ip::UDP, &[0; 8], 6, Payload::new());
-        assert_eq!(
-            segment(&udp, 1448, Checksum::Full).err(),
-            Some(Malformed::BadField)
-        );
+        assert_eq!(segment(&udp, 1448).err(), Some(Malformed::BadField));
     }
 }

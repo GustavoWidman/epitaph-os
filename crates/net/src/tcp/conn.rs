@@ -1077,7 +1077,7 @@ impl Connection {
             dst: self.remote.ip(),
             ttl: self.config.ttl,
             tos: self.config.tos,
-            trusted: self.config.trusted,
+            offload: self.config.offload,
         }
     }
 
