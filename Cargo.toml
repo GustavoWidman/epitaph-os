@@ -18,6 +18,7 @@ members = [
   "crates/net",
   "crates/nvme",
   "crates/pids",
+  "crates/ptrace",
   "crates/random",
   "crates/sched",
   "crates/scsi",
@@ -48,6 +49,7 @@ ipc = { path = "crates/ipc" }
 klog = { path = "crates/klog" }
 landlock = { path = "crates/landlock" }
 sched = { path = "crates/sched" }
+ptrace = { path = "crates/ptrace" }
 
 # Debug assertions and overflow checks stay on. Without optimization, the
 # boots of `cargo xtask test` take four to six times as long.
