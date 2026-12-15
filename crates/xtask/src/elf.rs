@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use backtrace::{Machine, Text};
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -79,29 +81,64 @@ pub(crate) fn resolve_kernel_symbol(data: &[u8], name: &str) -> Result<u64, Stri
 /// The kernel's code, its one executable segment, and the address it runs
 /// at.
 pub(crate) fn kernel_text(data: &[u8]) -> Result<Text<'_>, String> {
-    validate_kernel_elf(data)?;
     let machine = match read_u16(data, 18)? {
         EM_X86_64 => Machine::X86_64,
         _ => Machine::Aarch64,
     };
+    let segments = load_segments(data)?;
+    let text = segments
+        .into_iter()
+        .find(|segment| segment.flags & PF_X != 0)
+        .ok_or_else(|| "kernel ELF has no executable segment".to_string())?;
+    Ok(Text {
+        machine,
+        base: text.address,
+        bytes: &data[text.file],
+    })
+}
+
+/// What a loader needs of the kernel: the file without its sections, whose
+/// symbols and debug information take more than the kernel itself.
+pub(crate) fn loadable_kernel(data: &[u8]) -> Result<Vec<u8>, String> {
+    let segments = load_segments(data)?;
+    let end = segments.iter().map(|segment| segment.file.end).max();
+    let end = end.ok_or_else(|| "kernel ELF loads nothing".to_string())?;
+    let mut file = data[..end].to_vec();
+    // The offset of the section headers, then their number and which of them
+    // has the names.
+    file[40..48].fill(0);
+    file[60..64].fill(0);
+    Ok(file)
+}
+
+struct Segment {
+    flags: u32,
+    address: u64,
+    /// Where its bytes are in the file.
+    file: Range<usize>,
+}
+
+fn load_segments(data: &[u8]) -> Result<Vec<Segment>, String> {
+    validate_kernel_elf(data)?;
     let phoff = to_usize(read_u64(data, 32)?)?;
     let phentsize = usize::from(read_u16(data, 54)?);
     let phnum = usize::from(read_u16(data, 56)?);
+    let mut segments = Vec::new();
     for index in 0..phnum {
         let header = phoff + index * phentsize;
-        if read_u32(data, header)? != PT_LOAD || read_u32(data, header + 4)? & PF_X == 0 {
+        if read_u32(data, header)? != PT_LOAD {
             continue;
         }
         let offset = to_usize(read_u64(data, header + 8)?)?;
         let size = to_usize(read_u64(data, header + 32)?)?;
         checked_range(data.len(), offset, size)?;
-        return Ok(Text {
-            machine,
-            base: read_u64(data, header + 16)?,
-            bytes: &data[offset..offset + size],
+        segments.push(Segment {
+            flags: read_u32(data, header + 4)?,
+            address: read_u64(data, header + 16)?,
+            file: offset..offset + size,
         });
     }
-    Err("kernel ELF has no executable segment".to_string())
+    Ok(segments)
 }
 
 fn section_data(
@@ -198,4 +235,50 @@ fn read_u64(data: &[u8], offset: usize) -> Result<u64, String> {
 
 fn to_usize(value: u64) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| "kernel ELF value does not fit usize".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kernel with a segment of each size in `segments`, then `rest` bytes
+    /// of sections.
+    fn kernel(segments: &[usize], rest: usize) -> Vec<u8> {
+        let mut file = vec![0; ELF_HEADER_SIZE + 56 * segments.len()];
+        file[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        file[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        file[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        file[32..40].copy_from_slice(&64u64.to_le_bytes());
+        file[54..56].copy_from_slice(&56u16.to_le_bytes());
+        file[56..58].copy_from_slice(&(segments.len() as u16).to_le_bytes());
+        for (index, &size) in segments.iter().enumerate() {
+            let offset = file.len();
+            file.resize(offset + size, index as u8 + 1);
+            let header = &mut file[ELF_HEADER_SIZE + 56 * index..][..56];
+            header[..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            header[4..8].copy_from_slice(&(index as u32).to_le_bytes());
+            header[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
+            header[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+        }
+        let sections = file.len() as u64;
+        file[40..48].copy_from_slice(&sections.to_le_bytes());
+        file[60..62].copy_from_slice(&9u16.to_le_bytes());
+        file[62..64].copy_from_slice(&8u16.to_le_bytes());
+        file.resize(file.len() + rest, 0xee);
+        file
+    }
+
+    #[test]
+    fn a_loadable_kernel_has_its_segments_and_no_sections() {
+        let whole = kernel(&[100, 20], 5000);
+        let loadable = loadable_kernel(&whole).unwrap();
+        assert_eq!(loadable.len(), whole.len() - 5000);
+        assert_eq!(loadable[64..], whole[64..loadable.len()]);
+        assert_eq!(loadable[..40], whole[..40]);
+        assert_eq!(read_u64(&loadable, 40), Ok(0));
+        assert_eq!(read_u32(&loadable, 60), Ok(0));
+        // The second segment is the one that may run.
+        assert_eq!(kernel_text(&loadable).unwrap().bytes, [2; 20]);
+        assert!(loadable_kernel(&kernel(&[], 50)).is_err());
+    }
 }

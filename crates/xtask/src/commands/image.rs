@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use super::build::{build_kernel, build_loader, Flavor};
+use crate::elf::loadable_kernel;
 use crate::image::{
     copy_into_image, create_esp_layout, create_fat_image, systemd_boot_path, write_loader_configs,
 };
@@ -39,11 +40,13 @@ pub(crate) fn assemble(
     fs::create_dir_all(&build_dir)
         .map_err(|err| format!("failed to create {}: {err}", build_dir.display()))?;
 
+    let loadable = build_dir.join(target.kernel_binary_name());
+    write_loadable(kernel, &loadable)?;
     let systemd_boot = systemd_boot_path(target)?;
     let files = [
         systemd_boot.as_path(),
         &target.loader_output_path(),
-        kernel,
+        &loadable,
         initramfs,
     ];
     let mut content_bytes = 0;
@@ -67,7 +70,7 @@ pub(crate) fn assemble(
     )?;
     copy_into_image(
         image_path,
-        kernel,
+        &loadable,
         &format!("::/EFI/epitaph/{}", target.kernel_binary_name()),
     )?;
     copy_into_image(
@@ -89,4 +92,13 @@ pub(crate) fn assemble(
 
     println!("wrote {}", image_path.display());
     Ok(())
+}
+
+/// Writes what the loader needs of `kernel` to `loadable`. The firmware reads
+/// the whole file into memory, at no great speed.
+fn write_loadable(kernel: &Path, loadable: &Path) -> Result<(), String> {
+    let file =
+        fs::read(kernel).map_err(|err| format!("failed to read {}: {err}", kernel.display()))?;
+    fs::write(loadable, loadable_kernel(&file)?)
+        .map_err(|err| format!("failed to write {}: {err}", loadable.display()))
 }
