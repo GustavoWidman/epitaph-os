@@ -144,3 +144,46 @@ pod! {
     }
     size = 88;
 }
+
+pod! {
+    /// `struct user_pt_regs`, the `NT_PRSTATUS` register set.
+    pub struct UserPtRegs {
+        pub regs: [u64; 31],
+        pub sp: u64,
+        pub pc: u64,
+        pub pstate: u64,
+    }
+    size = 272;
+}
+
+pod! {
+    /// `struct user_fpsimd_state`, the `NT_PRFPREG` register set.
+    pub struct UserFpsimdState {
+        pub vregs: [u128; 32],
+        pub fpsr: u32,
+        pub fpcr: u32,
+        pub __reserved: [u32; 2],
+    }
+    size = 528;
+}
+
+pod! {
+    /// One hardware breakpoint or watchpoint.
+    pub struct UserDebugRegister {
+        pub addr: u64,
+        pub ctrl: u32,
+        pub pad: u32,
+    }
+    size = 16;
+}
+
+pod! {
+    /// `struct user_hwdebug_state`, the `NT_ARM_HW_BREAK` and
+    /// `NT_ARM_HW_WATCH` register sets.
+    pub struct UserHwdebugState {
+        pub dbg_info: u32,
+        pub pad: u32,
+        pub dbg_regs: [UserDebugRegister; 16],
+    }
+    size = 264;
+}

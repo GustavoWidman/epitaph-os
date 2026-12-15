@@ -3,11 +3,20 @@ mod common;
 use std::collections::BTreeSet;
 
 use abi::{
-    aarch64, x86_64, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
-    Errno, EventFlags, FcntlCmd, FlockOp, FlushQueue, InputFlags, Ioctl, LandlockCreate,
-    LandlockFs, LandlockNet, LandlockRestrict, LandlockRule, LandlockScope, LocalFlags, LockType,
-    Madvise, MapFlags, MemfdFlags, OpenFlags, OutputFlags, Personality, ProtFlags, Seals,
-    SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
+    aarch64,
+    ptrace::{
+        NoteType, SyscallInfoOp, TraceEvent, TraceOptions, TraceRequest, PTRACE_PEEKSIGINFO_SHARED,
+    },
+    seccomp::{
+        FilterFlags, NotifyIoctl, SeccompOperation, SECCOMP_ADDFD_FLAG_SEND,
+        SECCOMP_ADDFD_FLAG_SETFD, SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP,
+        SECCOMP_USER_NOTIF_FLAG_CONTINUE,
+    },
+    x86_64, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags, Errno,
+    EventFlags, FcntlCmd, FlockOp, FlushQueue, InputFlags, Ioctl, LandlockCreate, LandlockFs,
+    LandlockNet, LandlockRestrict, LandlockRule, LandlockScope, LocalFlags, LockType, Madvise,
+    MapFlags, MemfdFlags, OpenFlags, OutputFlags, Personality, ProtFlags, Seals, SigactionFlags,
+    Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
 use common::{defines, read_header, CheckFile};
 
@@ -208,6 +217,54 @@ fn shared_constants_match_both_headers() {
                 file.value("FPSIMD_MAGIC", aarch64::FPSIMD_MAGIC.into());
                 file.value("ESR_MAGIC", aarch64::ESR_MAGIC.into());
             }
+        }
+        file.check();
+    }
+}
+
+#[test]
+fn tracing_constants_match_both_headers() {
+    for personality in Personality::ALL {
+        let includes = [
+            "linux/types.h",
+            "linux/ioctl.h",
+            "linux/ptrace.h",
+            "linux/elf.h",
+            "linux/seccomp.h",
+        ];
+        let mut file = CheckFile::new(personality, &includes);
+        check_group(&mut file, personality, TraceRequest::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, TraceOptions::ALL, |v| v.0.into());
+        check_group(&mut file, personality, TraceEvent::ALL, |v| v.0.into());
+        check_group(&mut file, personality, SyscallInfoOp::ALL, |v| v.0.into());
+        check_group(&mut file, personality, NoteType::ALL, |v| v.0.into());
+        check_group(&mut file, personality, SeccompOperation::ALL, |v| {
+            v.0.into()
+        });
+        check_group(&mut file, personality, FilterFlags::ALL, |v| v.0 as i64);
+        check_group(&mut file, personality, NotifyIoctl::ALL, |v| v.0.into());
+        for (name, value) in [
+            ("PTRACE_PEEKSIGINFO_SHARED", PTRACE_PEEKSIGINFO_SHARED),
+            (
+                "SECCOMP_USER_NOTIF_FLAG_CONTINUE",
+                SECCOMP_USER_NOTIF_FLAG_CONTINUE,
+            ),
+            (
+                "SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP",
+                SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP as u32,
+            ),
+            ("SECCOMP_ADDFD_FLAG_SETFD", SECCOMP_ADDFD_FLAG_SETFD),
+            ("SECCOMP_ADDFD_FLAG_SEND", SECCOMP_ADDFD_FLAG_SEND),
+        ] {
+            file.value(name, value.into());
+        }
+        if personality == Personality::LinuxX86_64 {
+            file.value("PTRACE_GETREGS", x86_64::PTRACE_GETREGS as i64);
+            file.value("PTRACE_SETREGS", x86_64::PTRACE_SETREGS as i64);
+            file.value("PTRACE_GETFPREGS", x86_64::PTRACE_GETFPREGS as i64);
+            file.value("PTRACE_SETFPREGS", x86_64::PTRACE_SETFPREGS as i64);
+            file.value("PTRACE_OLDSETOPTIONS", x86_64::PTRACE_OLDSETOPTIONS as i64);
+            file.value("PTRACE_ARCH_PRCTL", x86_64::PTRACE_ARCH_PRCTL as i64);
         }
         file.check();
     }
