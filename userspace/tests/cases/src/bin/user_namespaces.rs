@@ -422,6 +422,46 @@ fn nested() {
     });
 }
 
+/// Whoever made a namespace enters it and those it owns in one call, and
+/// the latter only with it or after it.
+fn together() {
+    isolated(|| {
+        log_in(1000, 100, &[]);
+        let (ours, theirs) = turns();
+        let kinds = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET;
+        let child = sys::spawn(|| {
+            must(unshare(CLONE_NEWUSER | kinds), "unshare");
+            map_to_root(1000, 100);
+            let name = text("theirs");
+            must(call(Sys::sethostname, [at(&name), 6]), "sethostname");
+            theirs.pass();
+            0
+        });
+        ours.take();
+        let pidfd = must(call(Sys::pidfd_open, [child as u64, 0]), "pidfd_open");
+        let enter = |kinds| call(Sys::setns, [pidfd, kinds]);
+        let own = namespace("self", "uts");
+        expect(enter(kinds), Err(EPERM), "those it owns alone");
+        expect(
+            enter(CLONE_NEWUSER | CLONE_NEWPID),
+            Err(EPERM),
+            "with one the host owns",
+        );
+        expect(ids(), (1000, 100), "ids after a refusal");
+        expect(namespace("self", "uts"), own, "a namespace after a refusal");
+        must(enter(CLONE_NEWUSER | kinds), "setns");
+        expect(ids(), (0, 0), "ids inside");
+        for kind in ["user", "mnt", "uts", "net"] {
+            let theirs = namespace(&child.to_string(), kind);
+            expect(namespace("self", kind), theirs, kind);
+        }
+        let name = must(fs::read_to_string("/proc/sys/kernel/hostname"), "a name");
+        expect(&*name, "theirs\n", "the host name");
+        ours.give();
+        expect(sys::wait(child), 0, "the child");
+    });
+}
+
 /// A namespace is for a process of one thread that has its places to
 /// itself.
 fn refused() {
@@ -524,6 +564,7 @@ fn main() {
     alone();
     mapped();
     nested();
+    together();
     refused();
     limits();
     must(umount(HERE, MNT_DETACH), "umount");
