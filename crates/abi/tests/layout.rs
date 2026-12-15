@@ -1,13 +1,14 @@
 mod common;
 
 use abi::{
-    aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Flock, Iovec, Itimerspec, KernelSigaction,
-    Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Siginfo, SignalfdSiginfo, SockaddrUn,
-    Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec, Timeval, Utsname, Winsize,
+    aarch64, x86_64, CloneArgs, Dirent64, EpollEvent, Flock, InotifyEvent, Iovec, Itimerspec,
+    KernelSigaction, Personality, Pod, Pollfd, Rlimit, Rusage, SigaltStack, Siginfo,
+    SignalfdSiginfo, SockaddrUn, Stat, Statfs, Statx, StatxTimestamp, Sysinfo, Termios, Timespec,
+    Timeval, Utsname, Winsize,
 };
 use common::CheckFile;
 
-const INCLUDES: [&str; 21] = [
+const INCLUDES: [&str; 22] = [
     "linux/types.h",
     "asm/fcntl.h",
     "asm/statfs.h",
@@ -28,6 +29,7 @@ const INCLUDES: [&str; 21] = [
     "asm/ucontext.h",
     "linux/sched.h",
     "linux/signalfd.h",
+    "linux/inotify.h",
     "linux/un.h",
 ];
 
@@ -268,6 +270,16 @@ fn shared_layouts(file: &mut CheckFile) {
             ssi_syscall,
             ssi_call_addr,
             ssi_arch,
+        }
+    );
+    layout!(
+        file,
+        "struct inotify_event",
+        InotifyEvent {
+            wd,
+            mask,
+            cookie,
+            len
         }
     );
     layout!(
@@ -562,6 +574,13 @@ fn epoll_event_round_trips_through_each_layout() {
         );
         assert_eq!(EpollEvent::decode(personality, &buf[..size]), Some(event));
         assert_eq!(EpollEvent::decode(personality, &buf[..size - 1]), None);
+    }
+}
+
+#[test]
+fn inotify_names_pad_to_the_size_of_the_head() {
+    for (name, padded) in [(0, 0), (1, 16), (15, 16), (16, 32), (255, 256)] {
+        assert_eq!(InotifyEvent::padded_len(name), padded, "{name}");
     }
 }
 

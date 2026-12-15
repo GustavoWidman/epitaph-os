@@ -351,6 +351,30 @@ pod! {
 }
 
 pod! {
+    /// The head of `struct inotify_event`. `len` bytes follow it: the name,
+    /// a NUL, and more NULs up to a multiple of the head's size, or none
+    /// for an event without a name.
+    pub struct InotifyEvent {
+        pub wd: i32,
+        pub mask: u32,
+        pub cookie: u32,
+        pub len: u32,
+    }
+    size = 16;
+}
+
+impl InotifyEvent {
+    /// The [`InotifyEvent::len`] of an event whose name has `name_len`
+    /// bytes, not counting its NUL.
+    pub const fn padded_len(name_len: usize) -> usize {
+        match name_len {
+            0 => 0,
+            _ => (name_len + 1).next_multiple_of(size_of::<InotifyEvent>()),
+        }
+    }
+}
+
+pod! {
     /// `struct sockaddr_un`.
     pub struct SockaddrUn {
         pub sun_family: u16,
