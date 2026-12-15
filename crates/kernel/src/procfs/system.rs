@@ -3,7 +3,7 @@
 //! the `/proc/sys` tree.
 
 use alloc::{format, string::String};
-use core::fmt::Write;
+use core::{fmt::Write, sync::atomic::Ordering};
 
 use abi::Timespec;
 
@@ -149,7 +149,13 @@ static SYS_VM: Table = Table {
     id: 6,
     entries: &[
         ("drop_caches", Entry::Control(|| line(0), drop_caches)),
-        ("max_map_count", Entry::File(|| line(65530))),
+        (
+            "max_map_count",
+            Entry::Control(
+                || line(mm::user::MAP_COUNT.load(Ordering::Relaxed) as u64),
+                set_map_count,
+            ),
+        ),
         ("overcommit_memory", Entry::File(|| line(0))),
     ],
 };
@@ -165,6 +171,17 @@ fn drop_caches(text: &[u8]) -> vfs::Result<()> {
         }
         _ => Err(abi::Errno::EINVAL),
     }
+}
+
+/// `/proc/sys/vm/max_map_count`: how many mappings a process may have.
+fn set_map_count(text: &[u8]) -> vfs::Result<()> {
+    let count = core::str::from_utf8(text)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or(abi::Errno::EINVAL)?;
+    mm::user::MAP_COUNT.store(count, Ordering::Relaxed);
+    Ok(())
 }
 
 fn line(value: u64) -> String {

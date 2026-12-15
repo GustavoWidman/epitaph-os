@@ -147,6 +147,18 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             .controls
             .undumpable
             .store(undumpable, Ordering::Relaxed);
+        for (of_child, of_parent) in [
+            (
+                &child.controls.oom_score_adj,
+                &parent.controls.oom_score_adj,
+            ),
+            (
+                &child.controls.oom_score_adj_min,
+                &parent.controls.oom_score_adj_min,
+            ),
+        ] {
+            of_child.store(of_parent.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         child
     };
     let tid = if args.has(CloneFlags::CLONE_THREAD) {
