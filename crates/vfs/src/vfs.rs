@@ -2,19 +2,20 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::{AtFlags, OpenFlags, AT_FDCWD};
+use cred::{Capability, Cred};
 use spin::RwLock;
 
 use crate::dentry::Dentry;
 use crate::file::{AccessMode, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
-use crate::path::{Mount, Path};
+use crate::path::{Mount, MountFlags, Path};
 use crate::walk::{Last, Parent, Walk};
 use crate::{
-    Access, Cred, Dev, Errno, FdTable, FileSystem, FileType, FsContext, NewNode, NodeKind,
-    RenameMode, Result, SetAttr, SleepyMutex, TimeSet, PATH_MAX, S_ISGID, S_ISVTX,
+    Access, Dev, Errno, FdTable, FileSystem, FileType, FsContext, NewNode, NodeKind, RenameMode,
+    Result, SetAttr, SleepyMutex, TimeSet, PATH_MAX, S_ISGID,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -48,6 +49,7 @@ impl Vfs {
             fs: root,
             mountpoint: RwLock::new(None),
             detached: false,
+            flags: AtomicU32::new(0),
         });
         Vfs {
             mounts: RwLock::new(alloc::vec![mount]),
@@ -67,7 +69,7 @@ impl Vfs {
     }
 
     /// Attaches `fs` on the directory `at`, over whatever is mounted there.
-    pub fn mount(&self, at: &Path, fs: Arc<dyn FileSystem>) -> Result<()> {
+    pub fn mount(&self, at: &Path, fs: Arc<dyn FileSystem>, flags: MountFlags) -> Result<()> {
         if !at.is_dir() {
             return Err(Errno::ENOTDIR);
         }
@@ -77,6 +79,7 @@ impl Vfs {
             fs,
             mountpoint: RwLock::new(Some(at.clone())),
             detached: false,
+            flags: AtomicU32::new(flags.0),
         });
         let mut mounts = self.mounts.write();
         at.dentry.count_mount(true);
@@ -188,6 +191,7 @@ impl Vfs {
             fs,
             mountpoint: RwLock::new(None),
             detached: true,
+            flags: AtomicU32::new((MountFlags::NOSUID | MountFlags::NODEV).0),
         });
         Path {
             dentry: mount.root.clone(),
@@ -325,11 +329,9 @@ impl Vfs {
         if meta.is_dir() && (access.writable() || truncate || flags.contains(OpenFlags::O_CREAT)) {
             return Err(Errno::EISDIR);
         }
-        if meta.file_type == FileType::Regular
-            && (access.writable() || truncate)
-            && target.read_only()
-        {
-            return Err(Errno::EROFS);
+        let device = matches!(meta.file_type, FileType::CharDevice | FileType::BlockDevice);
+        if device && target.mount_flags().contains(MountFlags::NODEV) {
+            return Err(Errno::EACCES);
         }
         if !created {
             let mut wanted = Access::NONE;
@@ -339,11 +341,15 @@ impl Vfs {
             if access.writable() || truncate {
                 wanted = wanted | Access::WRITE;
             }
-            caller.cred.check(&meta, wanted)?;
+            target.access(caller.cred, wanted)?;
+        }
+        if flags.contains(OpenFlags::O_NOATIME) && !meta.owned_by(caller.cred) {
+            return Err(Errno::EPERM);
         }
         let file = match meta.file_type {
             FileType::Regular => {
                 if truncate && !created {
+                    target.shed_privileges(caller.cred)?;
                     target.inode().setattr(&SetAttr {
                         size: Some(0),
                         mtime: Some(TimeSet::Now),
@@ -354,7 +360,7 @@ impl Vfs {
             }
             FileType::Directory => OpenFile::open_inode(target, access, flags),
             FileType::CharDevice => {
-                let ops = self.special.open_char_device(meta.rdev, flags)?;
+                let ops = self.special.open_char_device(&target, meta.rdev, flags)?;
                 OpenFile::open_ops(Some(target), access, ops, flags)
             }
             FileType::Fifo => {
@@ -367,6 +373,30 @@ impl Vfs {
             }
             FileType::Socket | FileType::Symlink => return Err(Errno::ENXIO),
         };
+        Ok(Arc::new(file))
+    }
+
+    /// Opens the program `path` names for `execve`, which needs execute
+    /// permission on it and not read permission. Fails with `EACCES` for
+    /// anything but a regular file, and on a mount that runs no programs.
+    pub fn open_program(
+        &self,
+        caller: &Caller,
+        dirfd: i32,
+        path: &[u8],
+        flags: AtFlags,
+    ) -> Result<Arc<OpenFile>> {
+        let target = self.lookup(caller, dirfd, path, flags)?;
+        if target.file_type() == FileType::Symlink {
+            return Err(Errno::ELOOP);
+        }
+        if target.file_type() != FileType::Regular
+            || target.mount_flags().contains(MountFlags::NOEXEC)
+        {
+            return Err(Errno::EACCES);
+        }
+        target.access(caller.cred, Access::EXEC)?;
+        let file = OpenFile::open_inode(target, AccessMode::Read, OpenFlags::O_RDONLY);
         Ok(Arc::new(file))
     }
 
@@ -437,7 +467,15 @@ impl Vfs {
         mut perm: u32,
     ) -> Result<Path> {
         let dir_meta = dir.metadata();
-        caller.cred.check(&dir_meta, Access::WRITE | Access::EXEC)?;
+        dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
+        match kind {
+            // A whiteout stands for no device.
+            NodeKind::CharDevice(Dev { major: 0, minor: 0 }) => {}
+            NodeKind::CharDevice(_) | NodeKind::BlockDevice(_) => {
+                caller.cred.require(Capability::Mknod)?;
+            }
+            _ => {}
+        }
         if dir.is_unlinked() || dir_meta.nlink == 0 {
             return Err(Errno::ENOENT);
         }
@@ -449,10 +487,12 @@ impl Vfs {
         } else {
             caller.cred.fsgid
         };
-        if perm & S_ISGID != 0
-            && kind != NodeKind::Directory
-            && !caller.cred.is_root()
+        // In a set-group-ID directory a caller outside its group would make a
+        // program that runs as it.
+        if kind != NodeKind::Directory
+            && perm & (S_ISGID | 0o010) == S_ISGID | 0o010
             && !caller.cred.in_group(gid)
+            && !caller.cred.capable(Capability::Fsetid)
         {
             perm &= !S_ISGID;
         }
@@ -503,7 +543,8 @@ impl Vfs {
         Ok(())
     }
 
-    /// `mknodat`: regular files, FIFOs, sockets, and (for root) device nodes.
+    /// `mknodat`: regular files, FIFOs, sockets, and (with `CAP_MKNOD`)
+    /// device nodes.
     pub fn mknodat(
         &self,
         caller: &Caller,
@@ -522,10 +563,6 @@ impl Vfs {
             Some(FileType::Directory) => return Err(Errno::EPERM),
             Some(FileType::Symlink) | None => return Err(Errno::EINVAL),
         };
-        let device = matches!(kind, NodeKind::CharDevice(_) | NodeKind::BlockDevice(_));
-        if device && !caller.cred.is_root() {
-            return Err(Errno::EPERM);
-        }
         let (dir, name) = self.new_entry(caller, dirfd, path, false)?;
         let perm = mode & 0o7777 & !caller.fs.umask();
         self.create(caller, &dir, &name, kind, perm)?;
@@ -562,22 +599,27 @@ impl Vfs {
         } else {
             AtFlags::AT_SYMLINK_NOFOLLOW
         };
+        // A descriptor may name a file its holder could not reach.
+        if old_path.is_empty()
+            && flags.contains(AtFlags::AT_EMPTY_PATH)
+            && !caller.cred.capable(Capability::DacReadSearch)
+        {
+            return Err(Errno::ENOENT);
+        }
         let old = self.lookup(
             caller,
             old_dirfd,
             old_path,
             follow | (flags & AtFlags::AT_EMPTY_PATH),
         )?;
-        if old.is_dir() {
-            return Err(Errno::EPERM);
-        }
         let (dir, name) = self.new_entry(caller, new_dirfd, new_path, false)?;
         if !Arc::ptr_eq(&old.mount, &dir.mount) {
             return Err(Errno::EXDEV);
         }
-        caller
-            .cred
-            .check(&dir.metadata(), Access::WRITE | Access::EXEC)?;
+        dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
+        if old.is_dir() {
+            return Err(Errno::EPERM);
+        }
         let _namespace = self.namespace.lock();
         dir.inode().link(&name, old.inode())?;
         dir.dentry.instantiate(&name, old.inode().clone());
@@ -605,17 +647,16 @@ impl Vfs {
         let _namespace = self.namespace.lock();
         let child = walk.step(&parent.dir, &name)?;
         let is_dir = child.is_dir();
-        if remove_dir && !is_dir {
-            return Err(Errno::ENOTDIR);
-        }
-        if !remove_dir && (is_dir || parent.trailing_slash) {
-            return Err(if is_dir {
-                Errno::EISDIR
-            } else {
-                Errno::ENOTDIR
-            });
-        }
+        let wrong_type = match (remove_dir, is_dir) {
+            (true, false) => Some(Errno::ENOTDIR),
+            (false, true) => Some(Errno::EISDIR),
+            (false, false) if parent.trailing_slash => return Err(Errno::ENOTDIR),
+            _ => None,
+        };
         self.may_delete(caller.cred, &parent.dir, &child)?;
+        if let Some(err) = wrong_type {
+            return Err(err);
+        }
         if !Arc::ptr_eq(&child.mount, &parent.dir.mount) || self.is_mountpoint(&child) {
             return Err(Errno::EBUSY);
         }
@@ -628,17 +669,10 @@ impl Vfs {
         Ok(())
     }
 
-    /// Write and search permission on `dir`, and the sticky-bit rule: in a
-    /// sticky directory only the owner of the entry or of the directory (or
-    /// root) may remove or rename it.
+    /// Write and search permission on `dir`, and the sticky-bit rule.
     fn may_delete(&self, cred: &Cred, dir: &Path, child: &Path) -> Result<()> {
-        let dir_meta = dir.metadata();
-        cred.check(&dir_meta, Access::WRITE | Access::EXEC)?;
-        if dir_meta.perm & S_ISVTX != 0
-            && !cred.is_root()
-            && cred.fsuid != dir_meta.uid
-            && cred.fsuid != child.metadata().uid
-        {
+        dir.access(cred, Access::WRITE | Access::EXEC)?;
+        if dir.metadata().spares(cred, &child.metadata()) {
             return Err(Errno::EPERM);
         }
         Ok(())
@@ -717,30 +751,30 @@ impl Vfs {
                     Errno::ENOTEMPTY
                 });
             }
-            if mode != RenameMode::Exchange && source_dir != target_dir {
-                return Err(if source_dir {
-                    Errno::ENOTDIR
-                } else {
-                    Errno::EISDIR
-                });
-            }
         }
         self.may_delete(caller.cred, &old.dir, &source)?;
         match &target {
-            Some(target) => self.may_delete(caller.cred, &new.dir, target)?,
-            None => caller
-                .cred
-                .check(&new.dir.metadata(), Access::WRITE | Access::EXEC)?,
+            Some(target) => {
+                self.may_delete(caller.cred, &new.dir, target)?;
+                if mode != RenameMode::Exchange && source_dir != target_dir {
+                    return Err(if source_dir {
+                        Errno::ENOTDIR
+                    } else {
+                        Errno::EISDIR
+                    });
+                }
+            }
+            None => new.dir.access(caller.cred, Access::WRITE | Access::EXEC)?,
         }
         let moves_dir_across = !Arc::ptr_eq(&old.dir.dentry, &new.dir.dentry);
         if moves_dir_across {
             // A moved directory's `..` entry changes.
             if source_dir {
-                caller.cred.check(&source.metadata(), Access::WRITE)?;
+                source.access(caller.cred, Access::WRITE)?;
             }
             if let Some(target) = target.as_ref().filter(|_| mode == RenameMode::Exchange) {
                 if target_dir {
-                    caller.cred.check(&target.metadata(), Access::WRITE)?;
+                    target.access(caller.cred, Access::WRITE)?;
                 }
             }
         }

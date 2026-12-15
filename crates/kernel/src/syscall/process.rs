@@ -4,6 +4,7 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use abi::{CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal};
+use cred::Capability;
 
 use super::{read_path, Result, ARG_MAX};
 use crate::{
@@ -323,15 +324,13 @@ const REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
 const REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
 const REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
 
-/// `reboot`, for the superuser: power off, halt or reset the machine.
+/// `reboot`, with `CAP_SYS_BOOT`: power off, halt or reset the machine.
 /// Ctrl-Alt-Del has no meaning on a serial console, so its setting is
 /// accepted and ignored.
 pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
+    process::require(Capability::SysBoot)?;
     if magic1 != REBOOT_MAGIC1 || !REBOOT_MAGIC2.contains(&magic2) {
         return Err(Errno::EINVAL);
-    }
-    if current().process().cred().euid != 0 {
-        return Err(Errno::EPERM);
     }
     match cmd {
         REBOOT_CMD_CAD_ON | REBOOT_CMD_CAD_OFF => Ok(0),
@@ -555,12 +554,9 @@ fn read_name(address: u64, name: &mut [u8]) -> Result<()> {
 }
 
 /// `PR_SET_MM` for where the argument and environment strings lie, which
-/// `/proc/<pid>/cmdline` and `environ` read. Moving them takes root, as
-/// `CAP_SYS_RESOURCE` does on Linux.
+/// `/proc/<pid>/cmdline` and `environ` read.
 fn set_mm(which: u64, address: u64) -> Result {
-    if current().process().cred().euid != 0 {
-        return Err(Errno::EPERM);
-    }
+    process::require(Capability::SysResource)?;
     if address >= USER_END {
         return Err(Errno::EINVAL);
     }

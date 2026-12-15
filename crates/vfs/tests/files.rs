@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use abi::{OpenFlags, Timespec, AT_FDCWD};
 use common::*;
-use vfs::{Errno, PollEvents, TimeSet, Whence, PAGE_SIZE};
+use vfs::{Errno, MountFlags, PollEvents, TimeSet, Whence, PAGE_SIZE};
 
 #[test]
 fn holes_read_as_zeros() {
@@ -181,7 +181,10 @@ fn a_mount_root_lists_itself_as_dotdot() {
     let world = World::new();
     world.mkdir("/mnt").unwrap();
     let at = world.lookup("/mnt").unwrap();
-    world.vfs.mount(&at, world.tmpfs(2)).unwrap();
+    world
+        .vfs
+        .mount(&at, world.tmpfs(2), MountFlags::default())
+        .unwrap();
     let file = world.file(world.open("/mnt", RDONLY, 0).unwrap());
     let records = getdents(&file, 4096).unwrap();
     assert_eq!(records[0].ino, records[1].ino);
@@ -292,10 +295,9 @@ fn utimensat_permissions() {
         .unwrap();
     assert_eq!(file.stat().atime, when);
     file.chmod(&world.cred, 0o644).unwrap();
-    assert_eq!(
-        file.set_times(&alice, Some(TimeSet::Now), None),
-        Err(Errno::EACCES)
-    );
+    let now = Some(TimeSet::Now);
+    assert_eq!(file.set_times(&alice, now, now), Err(Errno::EACCES));
+    assert_eq!(file.set_times(&alice, now, None), Err(Errno::EPERM));
 }
 
 #[test]

@@ -159,8 +159,14 @@ pub fn same_watcher(a: &Arc<dyn Watcher>, b: &Arc<dyn Watcher>) -> bool {
 /// How the VFS reaches the kernel's [`FileOps`] when a path opens a special
 /// file.
 pub trait SpecialFiles: Send + Sync {
-    /// Opens the character device `rdev`; `ENXIO` if no driver has it.
-    fn open_char_device(&self, rdev: Dev, flags: OpenFlags) -> Result<Arc<dyn FileOps>>;
+    /// Opens the character device `rdev` that the node at `node` stands
+    /// for; `ENXIO` if no driver has it.
+    fn open_char_device(
+        &self,
+        node: &Path,
+        rdev: Dev,
+        flags: OpenFlags,
+    ) -> Result<Arc<dyn FileOps>>;
 
     /// Opens the block device `rdev`; `ENXIO` if no disk has it.
     fn open_block_device(&self, _rdev: Dev, _flags: OpenFlags) -> Result<Arc<dyn FileOps>> {
@@ -401,6 +407,16 @@ impl OpenFile {
         match &self.io {
             Io::Ops(_, ops) => ops.name(),
             _ => b"anon_inode:[unknown]".to_vec(),
+        }
+    }
+
+    /// Whether the description writes a file that would run with
+    /// privileges, which a writer must take away first: see
+    /// [`Path::shed_privileges`].
+    pub fn writes_privileged(&self) -> bool {
+        match (&self.io, &self.path) {
+            (Io::Inode(access), Some(path)) => access.writable() && path.inode().privileged(),
+            _ => false,
         }
     }
 

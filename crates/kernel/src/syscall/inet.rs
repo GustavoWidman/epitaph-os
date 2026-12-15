@@ -9,6 +9,7 @@ use core::{
 };
 
 use abi::{socket::*, Errno, Iovec, Mmsghdr, Msghdr, SocketOption, Timeval};
+use cred::Capability;
 use net::{tcp::Info, Bytes};
 use vfs::OpenFile;
 
@@ -21,7 +22,7 @@ use crate::{
         udp::{self, UdpSocket},
         Common, Family, Socket,
     },
-    process::current,
+    process::{capable, cred, current, require},
     uaccess,
 };
 
@@ -119,7 +120,7 @@ const BUFFER_MAX: usize = 212_992;
 const TCP_INFO_SIZE: usize = 248;
 
 fn euid() -> u32 {
-    current().process().cred().euid
+    cred().euid
 }
 
 pub fn is_inet(domain: u32) -> bool {
@@ -153,9 +154,7 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
         SOCK_RAW => {
-            if uid != 0 {
-                return Err(Errno::EPERM);
-            }
+            require(Capability::NetRaw)?;
             if protocol != icmp {
                 return Err(Errno::EPROTONOSUPPORT);
             }
@@ -260,7 +259,8 @@ fn write_address(family: Family, buffer: u64, length: u64, address: SocketAddr) 
 }
 
 /// Checks an address to bind: one of `lo`'s or the wildcard, and a port
-/// below 1024 only for root.
+/// below 1024 only with
+/// `CAP_NET_BIND_SERVICE`.
 fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
     if let (Socket::Tcp(_) | Socket::Udp(_), IpAddr::V4(_)) = (socket, address.ip()) {
         if socket.family() == Family::V6 && v6only(socket) {
@@ -270,7 +270,8 @@ fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
     if !inet::bindable(address.ip()) {
         return Err(Errno::EADDRNOTAVAIL);
     }
-    if address.port() != 0 && address.port() < PRIVILEGED_PORTS && euid() != 0 {
+    let privileged = (1..PRIVILEGED_PORTS).contains(&address.port());
+    if privileged && !capable(Capability::NetBindService) {
         return Err(Errno::EACCES);
     }
     Ok(())

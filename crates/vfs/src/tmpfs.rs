@@ -17,17 +17,23 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{Seals, Timespec};
+use cred::FILE_CAPS_XATTR;
 use spin::Mutex;
 
 use crate::{
     Clock, Dev, DirEntry, Errno, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, Page,
-    RenameMode, Result, SetAttr, TimeSet, WriteAt, PAGE_SIZE,
+    RenameMode, Result, SetAttr, TimeSet, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
+    XATTR_REPLACE,
 };
 
 /// `MAX_LFS_FILESIZE` on 64-bit Linux.
 const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 /// The size tmpfs reports per directory entry, as Linux's `BOGO_DIRENT_SIZE`.
 const DIRENT_SIZE: u64 = 20;
+/// How many extended attributes an inode may have, and how large their
+/// values may be together, so that they cannot fill memory.
+const MAX_XATTRS: usize = 128;
+const MAX_XATTR_BYTES: usize = 128 << 10;
 const RELATIME_INTERVAL: i64 = 24 * 60 * 60;
 
 pub struct Tmpfs {
@@ -132,6 +138,8 @@ struct State {
     atime: Timespec,
     mtime: Timespec,
     ctime: Timespec,
+    /// The extended attributes, by full name.
+    xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
     body: Body,
 }
 
@@ -297,6 +305,7 @@ impl Node {
                 atime: now,
                 mtime: now,
                 ctime: now,
+                xattrs: BTreeMap::new(),
                 body,
             }),
         })
@@ -863,5 +872,68 @@ impl Inode for Node {
         let target = target.clone();
         Node::touch_atime(&mut state, now);
         Ok(target)
+    }
+
+    fn privileged(&self) -> bool {
+        let state = self.state.lock();
+        state.perm & (S_ISUID | S_ISGID) != 0 || state.xattrs.contains_key(FILE_CAPS_XATTR)
+    }
+
+    fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
+        stores_xattr(name)?;
+        let state = self.state.lock();
+        state.xattrs.get(name).cloned().ok_or(Errno::ENODATA)
+    }
+
+    fn listxattr(&self) -> Result<Vec<u8>> {
+        let mut names = Vec::new();
+        for name in self.state.lock().xattrs.keys() {
+            names.extend_from_slice(name);
+            names.push(0);
+        }
+        Ok(names)
+    }
+
+    fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        stores_xattr(name)?;
+        let now = self.now();
+        let mut state = self.state.lock();
+        let exists = state.xattrs.contains_key(name);
+        if exists && flags & XATTR_CREATE != 0 {
+            return Err(Errno::EEXIST);
+        }
+        if !exists && flags & XATTR_REPLACE != 0 {
+            return Err(Errno::ENODATA);
+        }
+        let others = state.xattrs.iter().filter(|(other, _)| *other != name);
+        let (count, bytes) = others.fold((0, 0), |(count, bytes), (_, value)| {
+            (count + 1, bytes + value.len())
+        });
+        if count >= MAX_XATTRS || bytes + value.len() > MAX_XATTR_BYTES {
+            return Err(Errno::ENOSPC);
+        }
+        state.xattrs.insert(name.to_vec(), value.to_vec());
+        state.ctime = now;
+        Ok(())
+    }
+
+    fn removexattr(&self, name: &[u8]) -> Result<()> {
+        stores_xattr(name)?;
+        let now = self.now();
+        let mut state = self.state.lock();
+        state.xattrs.remove(name).ok_or(Errno::ENODATA)?;
+        state.ctime = now;
+        Ok(())
+    }
+}
+
+/// The extended attributes a tmpfs keeps are those of three namespaces; it
+/// has no access control lists.
+fn stores_xattr(name: &[u8]) -> Result<()> {
+    let namespaces: [&[u8]; 3] = [b"user.", b"trusted.", b"security."];
+    if namespaces.iter().any(|prefix| name.starts_with(prefix)) {
+        Ok(())
+    } else {
+        Err(Errno::EOPNOTSUPP)
     }
 }

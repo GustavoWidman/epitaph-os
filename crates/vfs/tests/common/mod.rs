@@ -89,7 +89,12 @@ impl FileOps for Pipe {
 pub struct SpecialHandle(pub Arc<Special>);
 
 impl SpecialFiles for SpecialHandle {
-    fn open_char_device(&self, rdev: Dev, _flags: OpenFlags) -> Result<Arc<dyn FileOps>> {
+    fn open_char_device(
+        &self,
+        _node: &Path,
+        rdev: Dev,
+        _flags: OpenFlags,
+    ) -> Result<Arc<dyn FileOps>> {
         if rdev == NULL_DEV {
             Ok(Arc::new(Null {
                 special: self.0.clone(),

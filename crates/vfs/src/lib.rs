@@ -14,7 +14,7 @@
 
 extern crate alloc;
 
-mod cred;
+mod access;
 mod dentry;
 mod fdtable;
 mod file;
@@ -28,8 +28,9 @@ mod vfs;
 mod walk;
 
 pub use abi::Errno;
+pub use cred::Cred;
 
-pub use self::cred::{Access, Cred};
+pub use self::access::Access;
 pub use self::fdtable::{FdTable, DEFAULT_NOFILE};
 pub use self::file::{
     same_watcher, AccessMode, AnonymousInode, FileOps, OpenFile, PollEvents, PollHead,
@@ -42,7 +43,7 @@ pub use self::inode::{
 };
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet};
-pub use self::path::{FsContext, Path};
+pub use self::path::{FsContext, MountFlags, Path};
 pub use self::vfs::{Caller, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 
 pub type Result<T> = core::result::Result<T, Errno>;

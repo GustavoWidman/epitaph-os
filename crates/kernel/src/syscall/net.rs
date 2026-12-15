@@ -8,12 +8,13 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use abi::{
     socket::*, AtFlags, Cmsghdr, Errno, Mmsghdr, Msghdr, Pod, SocketOption, Ucred, AT_FDCWD,
 };
+use cred::Capability;
 use vfs::{Access, Dev, OpenFile};
 
 use super::{event::install, fs::iovecs, inet, with_caller, Result};
 use crate::{
     fs::vfs,
-    process::current,
+    process::{self, current},
     uaccess,
     unix::{self, Address, Ancillary, Flags, Kind, Received, Socket},
 };
@@ -484,18 +485,17 @@ fn read_control(address: u64, length: u64) -> Result<Ancillary> {
     Ok(ancillary)
 }
 
-/// A sender may claim only its own process and ids, unless it is root.
+/// A sender may claim only its own process and ids, and others with the
+/// capability to become them.
 fn check_credentials(claimed: Ucred) -> Result<()> {
-    let current = current();
-    let process = current.process();
-    let cred = process.cred();
-    if cred.euid == 0 {
-        return Ok(());
-    }
-    let pid_ok = claimed.pid == process.pid();
-    let uid_ok = [cred.uid, cred.euid].contains(&claimed.uid);
-    let gid_ok = [cred.gid, cred.egid].contains(&claimed.gid);
-    if pid_ok && uid_ok && gid_ok {
+    let cred = process::cred();
+    let pid_ok = claimed.pid == current().process().pid();
+    let uid_ok = [cred.uid, cred.euid, cred.suid].contains(&claimed.uid);
+    let gid_ok = [cred.gid, cred.egid, cred.sgid].contains(&claimed.gid);
+    if (pid_ok || cred.capable(Capability::SysAdmin))
+        && (uid_ok || cred.capable(Capability::Setuid))
+        && (gid_ok || cred.capable(Capability::Setgid))
+    {
         Ok(())
     } else {
         Err(Errno::EPERM)

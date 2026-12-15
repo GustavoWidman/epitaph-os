@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 abi.workspace = true
 cpio = { path = "../cpio" }
+cred.workspace = true
 spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "rwlock", "once"] }
 
 [dev-dependencies]

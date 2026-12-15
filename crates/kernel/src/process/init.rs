@@ -1,7 +1,8 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{OpenFlags, AT_FDCWD};
-use vfs::{Caller, Cred, FdTable, FsContext};
+use cred::Cred;
+use vfs::{Caller, FdTable, FsContext};
 
 use super::{
     exit_thread, ExitStatus, Group, Process, Resources, SignalHandlers, Thread, ThreadSignals,

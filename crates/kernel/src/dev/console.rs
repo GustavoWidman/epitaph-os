@@ -12,6 +12,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{Errno, FlushQueue, Ioctl, LocalFlags, Signal, Termios, Winsize};
+use cred::Capability;
 use spin::Once;
 use tty::{Read, Tty};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
@@ -348,7 +349,7 @@ fn set_foreground(arg: u64) -> Result<(), Errno> {
 
 /// `TIOCSCTTY`: a session leader makes the console its controlling
 /// terminal, with its group in the foreground. Taking it from another
-/// session needs `arg` 1 and root.
+/// session needs `arg` 1 and `CAP_SYS_ADMIN`.
 fn take_as_controlling_terminal(arg: u64) -> Result<(), Errno> {
     let process = process::current().process().clone();
     let group = process.group();
@@ -358,7 +359,7 @@ fn take_as_controlling_terminal(arg: u64) -> Result<(), Errno> {
     let mut console = console().lock();
     match console.session {
         Some(sid) if sid == group.sid => return Ok(()),
-        Some(_) if arg != 1 || process.cred().euid != 0 => return Err(Errno::EPERM),
+        Some(_) if arg != 1 || !process::capable(Capability::SysAdmin) => return Err(Errno::EPERM),
         _ => {}
     }
     console.session = Some(group.sid);

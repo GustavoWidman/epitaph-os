@@ -1,14 +1,44 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use core::ops::BitOr;
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use abi::{Stat, Statx, StatxTimestamp, Timespec};
+use cred::{Capability, Cred};
 use spin::{Mutex, RwLock};
 
+use crate::access::remove_file_caps;
 use crate::dentry::Dentry;
 use crate::{
-    Access, Cred, Errno, FileSystem, FileType, Inode, Metadata, Result, SetAttr, TimeSet,
-    PAGE_SIZE, S_ISGID, S_ISUID,
+    Access, Errno, FileSystem, FileType, Inode, Metadata, Result, SetAttr, TimeSet, PAGE_SIZE,
+    S_ISGID,
 };
+
+/// What a mount does not let its files do, with the values `statfs` shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MountFlags(pub u32);
+
+impl MountFlags {
+    /// Programs run without the privileges their set-ID bits and file
+    /// capabilities give.
+    pub const NOSUID: MountFlags = MountFlags(2);
+    /// Device nodes do not open.
+    pub const NODEV: MountFlags = MountFlags(4);
+    /// Programs do not run, nor map as code.
+    pub const NOEXEC: MountFlags = MountFlags(8);
+
+    pub const fn contains(self, other: MountFlags) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for MountFlags {
+    type Output = MountFlags;
+    fn bitor(self, other: MountFlags) -> MountFlags {
+        MountFlags(self.0 | other.0)
+    }
+}
 
 /// A filesystem attached to the tree.
 pub(crate) struct Mount {
@@ -21,6 +51,8 @@ pub(crate) struct Mount {
     /// Held by the kernel outside the tree, such as the filesystem behind
     /// `memfd_create`: its names print from its own root.
     pub(crate) detached: bool,
+    /// The mount's [`MountFlags`]. `MS_REMOUNT` changes them.
+    pub(crate) flags: AtomicU32,
 }
 
 impl Drop for Mount {
@@ -92,6 +124,16 @@ impl Path {
     /// Whether the filesystem the location is in takes no changes.
     pub fn read_only(&self) -> bool {
         self.mount.fs.read_only()
+    }
+
+    /// What the mount the location is in does not let its files do.
+    pub fn mount_flags(&self) -> MountFlags {
+        MountFlags(self.mount.flags.load(Ordering::Relaxed))
+    }
+
+    /// `MS_REMOUNT`: changes what the mount does not let its files do.
+    pub fn set_mount_flags(&self, flags: MountFlags) {
+        self.mount.flags.store(flags.0, Ordering::Relaxed);
     }
 
     /// The type name of the filesystem the location is in.
@@ -198,12 +240,6 @@ impl Path {
         statx
     }
 
-    /// The `access` check. Pass [`Cred::for_access`] unless the call has
-    /// `AT_EACCESS`.
-    pub fn access(&self, cred: &Cred, access: Access) -> Result<()> {
-        cred.check(&self.metadata(), access)
-    }
-
     /// `readlink` on the located file itself.
     pub fn readlink(&self) -> Result<Vec<u8>> {
         if self.file_type() != FileType::Symlink {
@@ -212,14 +248,18 @@ impl Path {
         self.inode().readlink()
     }
 
-    /// `chmod`: the owner or root sets the permission bits.
+    /// `chmod`: the owner sets the permission bits, without set-group-ID
+    /// for a group it is not in.
     pub fn chmod(&self, cred: &Cred, mode: u32) -> Result<()> {
         let meta = self.metadata();
-        if !cred.owns(&meta) {
+        if self.read_only() {
+            return Err(Errno::EROFS);
+        }
+        if !meta.owned_by(cred) {
             return Err(Errno::EPERM);
         }
         let mut perm = mode & 0o7777;
-        if !cred.is_root() && !cred.in_group(meta.gid) {
+        if !meta.may_set_group_id(cred) {
             perm &= !S_ISGID;
         }
         self.inode().setattr(&SetAttr {
@@ -228,51 +268,54 @@ impl Path {
         })
     }
 
-    /// `chown`: root changes either id; the owner may only move the file
-    /// to one of their groups. `None` leaves an id as is.
+    /// `chown`: `CAP_CHOWN` changes either id; without it the owner may
+    /// only move the file to one of their groups. `None` leaves an id as
+    /// is. The privileges of a program do not pass to its new owner.
     pub fn chown(&self, cred: &Cred, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
         let meta = self.metadata();
-        if !cred.is_root() {
-            let uid_ok = uid.is_none_or(|uid| uid == meta.uid);
-            let gid_ok = gid.is_none_or(|gid| gid == meta.gid || cred.in_group(gid));
-            if cred.fsuid != meta.uid || !uid_ok || !gid_ok {
-                return Err(Errno::EPERM);
-            }
+        if self.read_only() {
+            return Err(Errno::EROFS);
+        }
+        let owner = cred.fsuid == meta.uid;
+        let keeps_owner = uid.is_none_or(|uid| owner && uid == meta.uid);
+        let own_group = gid.is_none_or(|gid| owner && (gid == meta.gid || cred.in_group(gid)));
+        if !keeps_owner || !own_group {
+            cred.require(Capability::Chown)?;
         }
         let mut attr = SetAttr {
             uid,
             gid,
             ..SetAttr::default()
         };
-        if meta.file_type != FileType::Directory && (uid.is_some() || gid.is_some()) {
-            let mut kill = S_ISUID;
-            if meta.perm & 0o010 != 0 {
-                kill |= S_ISGID;
+        if !meta.is_dir() {
+            let bits = meta.set_id_bits(cred);
+            if bits != 0 {
+                if !meta.owned_by(cred) {
+                    return Err(Errno::EPERM);
+                }
+                attr.perm = Some(meta.perm & !bits);
             }
-            if meta.perm & kill != 0 {
-                attr.perm = Some(meta.perm & !kill);
-            }
+            remove_file_caps(&**self.inode())?;
         }
         self.inode().setattr(&attr)
     }
 
     /// `utimensat`: setting both times to now needs write permission or
-    /// ownership; any explicit time needs ownership.
+    /// ownership; anything else needs ownership.
     pub fn set_times(
         &self,
         cred: &Cred,
         atime: Option<TimeSet>,
         mtime: Option<TimeSet>,
     ) -> Result<()> {
-        let meta = self.metadata();
-        let only_now = [atime, mtime]
-            .iter()
-            .all(|time| matches!(time, None | Some(TimeSet::Now)));
-        if !cred.owns(&meta) {
-            if !only_now {
+        if self.read_only() {
+            return Err(Errno::EROFS);
+        }
+        if !self.metadata().owned_by(cred) {
+            if (atime, mtime) != (Some(TimeSet::Now), Some(TimeSet::Now)) {
                 return Err(Errno::EPERM);
             }
-            cred.check(&meta, Access::WRITE)?;
+            self.access(cred, Access::WRITE)?;
         }
         self.inode().setattr(&SetAttr {
             atime,
@@ -283,13 +326,13 @@ impl Path {
 
     /// `truncate` by name.
     pub fn truncate(&self, cred: &Cred, size: i64) -> Result<()> {
-        let meta = self.metadata();
-        match meta.file_type {
+        match self.file_type() {
             FileType::Directory => return Err(Errno::EISDIR),
             FileType::Regular => {}
             _ => return Err(Errno::EINVAL),
         }
-        cred.check(&meta, Access::WRITE)?;
+        self.access(cred, Access::WRITE)?;
+        self.shed_privileges(cred)?;
         truncate(self.inode(), size)
     }
 }
@@ -361,25 +404,21 @@ impl FsContext {
 
     /// `chdir` and `fchdir` to a resolved location.
     pub fn chdir(&self, cred: &Cred, to: Path) -> Result<()> {
-        let meta = to.metadata();
-        if !meta.is_dir() {
+        if !to.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        cred.check(&meta, Access::EXEC)?;
+        to.access(cred, Access::EXEC)?;
         self.inner.lock().cwd = to;
         Ok(())
     }
 
     /// `chroot` to a resolved location. The working directory stays.
     pub fn chroot(&self, cred: &Cred, to: Path) -> Result<()> {
-        let meta = to.metadata();
-        if !meta.is_dir() {
+        if !to.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        cred.check(&meta, Access::EXEC)?;
-        if !cred.is_root() {
-            return Err(Errno::EPERM);
-        }
+        to.access(cred, Access::EXEC)?;
+        cred.require(Capability::SysChroot)?;
         self.inner.lock().root = to;
         Ok(())
     }

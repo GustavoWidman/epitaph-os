@@ -11,7 +11,7 @@ use abi::{AtFlags, Errno, Seals, Timespec, AT_FDCWD};
 use spin::Once;
 use vfs::{
     tmpfs::Tmpfs, unpack_initramfs, Caller, Clock, Cred, Dev, FdTable, FileSystem, FsContext,
-    NewNode, NodeKind, Path, Vfs,
+    MountFlags, NewNode, NodeKind, Path, Vfs,
 };
 
 use crate::{block, dev, initrd, kprintln, procfs, time};
@@ -119,7 +119,7 @@ fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
         cred: &cred,
     };
     let at = vfs.lookup(&caller, AT_FDCWD, b"/dev", AtFlags::empty())?;
-    vfs.mount(&at, devfs)
+    vfs.mount(&at, devfs, MountFlags::default())
 }
 
 /// A filesystem of type `name` for `mount`: a new tmpfs or procfs, or the

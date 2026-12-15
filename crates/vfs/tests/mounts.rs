@@ -2,7 +2,7 @@ mod common;
 
 use abi::{AtFlags, AT_FDCWD};
 use common::*;
-use vfs::{Dev, Errno, FsContext};
+use vfs::{Dev, Errno, FsContext, MountFlags};
 
 /// A root with `/mnt` holding a second tmpfs that has `/mnt/sub/file`.
 fn mounted() -> World {
@@ -11,7 +11,10 @@ fn mounted() -> World {
     world.write_file("/mnt/hidden", b"under the mount");
     world.write_file("/top", b"top");
     let at = world.lookup("/mnt").unwrap();
-    world.vfs.mount(&at, world.tmpfs(2)).unwrap();
+    world
+        .vfs
+        .mount(&at, world.tmpfs(2), MountFlags::default())
+        .unwrap();
     world.mkdir("/mnt/sub").unwrap();
     world.write_file("/mnt/sub/file", b"in the mount");
     world
@@ -59,7 +62,10 @@ fn getcwd_names_paths_across_mounts() {
 fn stacked_mounts_show_the_newest() {
     let world = mounted();
     let at = world.lookup("/mnt").unwrap();
-    world.vfs.mount(&at, world.tmpfs(3)).unwrap();
+    world
+        .vfs
+        .mount(&at, world.tmpfs(3), MountFlags::default())
+        .unwrap();
     assert_eq!(world.stat("/mnt/sub").err(), Some(Errno::ENOENT));
     assert_eq!(world.stat("/mnt").unwrap().dev, Dev::new(0, 3).encode());
     assert_eq!(world.read_file("/mnt/../top").unwrap(), b"top");
@@ -184,7 +190,10 @@ fn mounting_needs_a_directory() {
     world.write_file("/f", b"");
     let f = world.lookup("/f").unwrap();
     assert_eq!(
-        world.vfs.mount(&f, world.tmpfs(2)).err(),
+        world
+            .vfs
+            .mount(&f, world.tmpfs(2), MountFlags::default())
+            .err(),
         Some(Errno::ENOTDIR)
     );
     let lstat = world

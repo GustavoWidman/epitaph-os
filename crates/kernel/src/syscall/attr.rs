@@ -4,6 +4,7 @@
 use alloc::sync::Arc;
 
 use abi::{AtFlags, Errno, Statfs, Timespec, AT_FDCWD};
+use cred::Capability;
 use vfs::{Caller, Dev, OpenFile, Path, TimeSet};
 
 use super::{read_path, with_caller, Result};
@@ -249,9 +250,7 @@ pub fn umount2(target: u64, flags: u32) -> Result {
     {
         return Err(Errno::EINVAL);
     }
-    if !current().process().cred().is_root() {
-        return Err(Errno::EPERM);
-    }
+    process::require(Capability::SysAdmin)?;
     if flags & MNT_EXPIRE != 0 {
         return Err(Errno::EAGAIN);
     }
@@ -378,9 +377,7 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R
     } else {
         flags
     };
-    if !current().process().cred().is_root() {
-        return Err(Errno::EPERM);
-    }
+    process::require(Capability::SysAdmin)?;
     let target = read_path(target)?;
     let at = with_caller(|caller| lookup(caller, AT_FDCWD, &target, AtFlags::empty()))?;
     if flags & MS_REMOUNT != 0 {
@@ -411,7 +408,7 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R
         }
         _ => crate::fs::filesystem(&fstype)?,
     };
-    vfs().mount(&at, filesystem)?;
+    vfs().mount(&at, filesystem, vfs::MountFlags::default())?;
     Ok(0)
 }
 
@@ -498,7 +495,7 @@ pub fn listxattr(target: XattrTarget, list: u64, size: u64) -> Result {
 
 /// Whether the caller may change attribute `name` of `location`: a
 /// `user.` attribute needs write permission on a regular file or a
-/// directory, the others root.
+/// directory, the others `CAP_SYS_ADMIN`.
 fn may_change_xattr(location: &Path, name: &[u8]) -> Result<()> {
     if location.read_only() {
         return Err(Errno::EROFS);
@@ -512,12 +509,9 @@ fn may_change_xattr(location: &Path, name: &[u8]) -> Result<()> {
             ) {
                 return Err(Errno::EPERM);
             }
-            return caller.cred.check(&meta, vfs::Access::WRITE);
+            return location.access(caller.cred, vfs::Access::WRITE);
         }
-        match caller.cred.is_root() {
-            true => Ok(()),
-            false => Err(Errno::EPERM),
-        }
+        caller.cred.require(Capability::SysAdmin)
     })
 }
 

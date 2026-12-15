@@ -151,7 +151,7 @@ impl<'a> Walk<'a> {
         if !dir.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        self.cred.check(&dir.metadata(), Access::EXEC)?;
+        dir.access(self.cred, Access::EXEC)?;
         match component {
             b"." => Ok(dir.clone()),
             b".." => Ok(self.up(dir)),
