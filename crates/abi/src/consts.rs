@@ -481,6 +481,7 @@ constants! {
     /// `termios.c_cflag` control modes.
     pub struct ControlFlags(u32);
     CBAUD = 0o10017;
+    BOTHER = 0o10000;
     B38400 = 0o17;
     CSIZE = 0o60;
     CS5 = 0o0;
@@ -547,6 +548,29 @@ constants! {
     TCIFLUSH = 0;
     TCOFLUSH = 1;
     TCIOFLUSH = 2;
+}
+
+constants! {
+    /// `TCXONC` and `tcflow` actions.
+    pub struct Flow(u32);
+    TCOOFF = 0;
+    TCOON = 1;
+    TCIOFF = 2;
+    TCION = 3;
+}
+
+constants! {
+    /// What the status byte a pseudo-terminal master reads in packet mode
+    /// says happened.
+    pub struct PacketStatus(u8);
+    TIOCPKT_DATA = 0;
+    TIOCPKT_FLUSHREAD = 1;
+    TIOCPKT_FLUSHWRITE = 2;
+    TIOCPKT_STOP = 4;
+    TIOCPKT_START = 8;
+    TIOCPKT_NOSTOP = 16;
+    TIOCPKT_DOSTOP = 32;
+    TIOCPKT_IOCTL = 64;
 }
 
 constants! {

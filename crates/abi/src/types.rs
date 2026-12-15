@@ -138,6 +138,16 @@ pod! {
 }
 
 pod! {
+    /// `struct termios2`, which `TCGETS2` uses: the speeds as numbers.
+    pub struct Termios2 {
+        pub termios: Termios,
+        pub c_ispeed: u32,
+        pub c_ospeed: u32,
+    }
+    size = 44;
+}
+
+pod! {
     /// `struct winsize`.
     pub struct Winsize {
         pub ws_row: u16,

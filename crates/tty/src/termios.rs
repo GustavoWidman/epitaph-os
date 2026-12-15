@@ -43,6 +43,40 @@ pub fn default_termios() -> Termios {
     }
 }
 
+/// The speeds the codes `B0` to `B38400` and, past [`ControlFlags::BOTHER`],
+/// `B57600` to `B4000000` stand for.
+const SPEEDS: [u32; 16] = [
+    0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400,
+];
+const HIGH_SPEEDS: [u32; 15] = [
+    57_600, 115_200, 230_400, 460_800, 500_000, 576_000, 921_600, 1_000_000, 1_152_000, 1_500_000,
+    2_000_000, 2_500_000, 3_000_000, 3_500_000, 4_000_000,
+];
+
+/// The speed `code`, a `CBAUD` value, stands for; `None` for `BOTHER`,
+/// which says the speed is elsewhere.
+fn speed(code: u32) -> Option<u32> {
+    let index = (code & 0xf) as usize;
+    match code & ControlFlags::BOTHER.0 {
+        0 => Some(SPEEDS[index]),
+        _ => Some(HIGH_SPEEDS[index.checked_sub(1)?]),
+    }
+}
+
+/// The input and output speeds `termios` sets, `given` where it says they
+/// are numbers of their own. No input speed means that of the output.
+pub(crate) fn speeds(termios: &Termios, given: [u32; 2]) -> [u32; 2] {
+    let output = speed(termios.c_cflag & ControlFlags::CBAUD.0).unwrap_or(given[1]);
+    let input = match (termios.c_cflag >> INPUT_SPEED_SHIFT) & ControlFlags::CBAUD.0 {
+        0 => output,
+        code => speed(code).unwrap_or(given[0]),
+    };
+    [input, output]
+}
+
+/// Where `c_cflag` keeps the code of the input speed, `IBSHIFT`.
+const INPUT_SPEED_SHIFT: u32 = 16;
+
 const fn ctrl(letter: u8) -> u8 {
     letter & 0x1f
 }
