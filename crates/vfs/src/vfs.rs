@@ -11,7 +11,7 @@ use crate::file::{AccessMode, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
 use crate::inotify;
 use crate::mount::{cover, Mount, MountFlags, Mounted};
-use crate::mount_ns::{unmount_from, MountNs};
+use crate::mount_ns::MountNs;
 use crate::path::Path;
 use crate::walk::{Last, Parent, Walk};
 use crate::{
@@ -77,7 +77,7 @@ impl Vfs {
 
     /// A root of every mount of every namespace.
     pub fn every_mount(&self) -> Vec<Path> {
-        crate::mount_ns::every_mount()
+        self.mounts.every_mount()
     }
 
     /// Whether something is mounted on the file at `path` in the namespace
@@ -563,7 +563,7 @@ impl Vfs {
             inotify::inode(&**child.inode(), WatchMask::IN_ATTRIB);
         }
         parent.dir.dentry.detach(&child.dentry);
-        unmount_from(&child);
+        self.mounts.unmount_from(&child);
         let event = WatchMask::IN_DELETE | inotify::kind(child.file_type());
         // The watches on a file nobody has open end before the directory's
         // hear that its name is gone.
@@ -700,7 +700,7 @@ impl Vfs {
             (target, _) => {
                 if let Some(target) = target {
                     new.dir.dentry.detach(&target.dentry);
-                    unmount_from(target);
+                    self.mounts.unmount_from(target);
                 }
                 new.dir.dentry.adopt(&source.dentry, new_name);
                 tell_move(&source, from, to, target.as_ref());

@@ -39,34 +39,18 @@ pub struct MountNs {
     mounts: Mutex<Vec<Arc<Mount>>>,
     /// How often the tree changed.
     changes: AtomicU64,
+    family: Arc<Family>,
     _counted: Option<NsCount>,
 }
 
-static ALL: Mutex<Vec<Weak<MountNs>>> = Mutex::new(Vec::new());
+/// The first namespace and those made from it.
+#[derive(Default)]
+struct Family(Mutex<Vec<Weak<MountNs>>>);
 
-/// The filesystem of every mount of every namespace, as a root of it.
-pub(crate) fn every_mount() -> Vec<Path> {
-    let all: Vec<_> = ALL.lock().iter().filter_map(Weak::upgrade).collect();
-    all.iter().flat_map(|ns| ns.mount_roots()).collect()
-}
-
-/// Takes what is mounted on the file at `path`, whose name is gone, out of
-/// every tree. Only other namespaces than the caller's have any there.
-pub(crate) fn unmount_from(path: &Path) {
-    if !path.dentry.may_be_mountpoint() {
-        return;
+impl Family {
+    fn all(&self) -> Vec<Arc<MountNs>> {
+        self.0.lock().iter().filter_map(Weak::upgrade).collect()
     }
-    let all: Vec<_> = ALL.lock().iter().filter_map(Weak::upgrade).collect();
-    let mut gone = Gone::default();
-    let tree = TREE.lock();
-    for ns in &all {
-        let on = |mount: &&Arc<Mount>| mount.sits_on(&path.dentry);
-        let found: Vec<_> = ns.mounts.lock().iter().filter(on).cloned().collect();
-        for mount in found {
-            gone.take_out(mount.tree());
-        }
-    }
-    drop(tree);
 }
 
 /// The filesystem at the bottom of every tree, which is one directory.
@@ -133,28 +117,39 @@ struct Gone {
 }
 
 impl MountNs {
-    fn new(inode: u32, owner: UserNs, anonymous: bool, counted: Option<NsCount>) -> Arc<MountNs> {
+    fn new(
+        family: &Arc<Family>,
+        inode: u32,
+        owner: UserNs,
+        counted: Option<NsCount>,
+    ) -> Arc<MountNs> {
         static SERIALS: AtomicU64 = AtomicU64::new(1);
         let ns = Arc::new(MountNs {
             serial: SERIALS.fetch_add(1, Ordering::Relaxed),
             inode,
             owner,
-            anonymous,
+            anonymous: inode == 0,
             root: Once::new(),
             mounts: Mutex::default(),
             changes: AtomicU64::new(0),
+            family: family.clone(),
             _counted: counted,
         });
-        let mut all = ALL.lock();
+        let mut all = family.0.lock();
         all.retain(|one| one.strong_count() != 0);
         all.push(Arc::downgrade(&ns));
         ns
     }
 
+    /// One for a tree that only a descriptor holds.
+    fn apart(&self) -> Arc<MountNs> {
+        MountNs::new(&self.family, 0, self.owner.clone(), None)
+    }
+
     /// The first namespace, whose tree has `fs` on a directory that stays
     /// empty, so that `pivot_root` may take it from there.
     pub(crate) fn initial(fs: Arc<dyn FileSystem>) -> Arc<MountNs> {
-        let ns = MountNs::new(INITIAL_INODE, UserNs::INITIAL, false, None);
+        let ns = MountNs::new(&Arc::default(), INITIAL_INODE, UserNs::INITIAL, None);
         let bottom = new_mount(Arc::new(Nothing), MountFlags::RDONLY.into());
         let root = new_mount(fs, MountFlags::default().into());
         root.put(bottom.root_path());
@@ -538,7 +533,7 @@ impl MountNs {
         counted: NsCount,
         fs: &FsContext,
     ) -> Arc<MountNs> {
-        let ns = MountNs::new(inode, owner, false, Some(counted));
+        let ns = MountNs::new(&self.family, inode, owner, Some(counted));
         let _tree = TREE.lock();
         let old = self.root.get().and_then(Weak::upgrade);
         let old = old.expect("a namespace in use has its root");
@@ -564,7 +559,7 @@ impl MountNs {
     /// `open_tree` with `OPEN_TREE_CLONE`: a copy of what `from` shows, as a
     /// tree that only the namespace returned holds.
     pub fn copy_apart(&self, from: &Path, recursive: bool) -> Result<(Path, Arc<MountNs>)> {
-        let ns = MountNs::new(0, self.owner.clone(), true, None);
+        let ns = self.apart();
         let _tree = TREE.lock();
         let copy = self.copied(from, recursive)?;
         let root = copy[0].root_path();
@@ -579,11 +574,37 @@ impl MountNs {
         fs: Arc<dyn FileSystem>,
         with: impl Into<NewMount>,
     ) -> (Path, Arc<MountNs>) {
-        let ns = MountNs::new(0, self.owner.clone(), true, None);
+        let ns = self.apart();
         let mount = new_mount(fs, with.into());
         let root = mount.root_path();
         ns.settle(alloc::vec![mount]);
         (root, ns)
+    }
+
+    /// A root of every mount of every namespace there is.
+    pub(crate) fn every_mount(&self) -> Vec<Path> {
+        let all = self.family.all();
+        all.iter().flat_map(|ns| ns.mount_roots()).collect()
+    }
+
+    /// Takes what is mounted on the file at `path`, whose name is gone, out
+    /// of every tree. Only other namespaces than the caller's have any
+    /// there.
+    pub(crate) fn unmount_from(&self, path: &Path) {
+        if !path.dentry.may_be_mountpoint() {
+            return;
+        }
+        let all = self.family.all();
+        let mut gone = Gone::default();
+        let tree = TREE.lock();
+        for ns in &all {
+            let on = |mount: &&Arc<Mount>| mount.sits_on(&path.dentry);
+            let found: Vec<_> = ns.mounts.lock().iter().filter(on).cloned().collect();
+            for mount in found {
+                gone.take_out(mount.tree());
+            }
+        }
+        drop(tree);
     }
 
     /// `pivot_root`: the mount whose root is `new` takes the place of the
