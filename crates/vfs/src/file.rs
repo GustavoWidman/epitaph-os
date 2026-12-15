@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::ops::{BitAnd, BitOr};
+use core::ops::{BitAnd, BitOr, Range};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
@@ -1076,6 +1076,22 @@ impl OpenFile {
         self.path.as_ref().map(Path::inode).ok_or(Errno::EBADF)
     }
 
+    /// [`Inode::next_data`]; what is no regular file has no holes.
+    fn next_data(&self, from: u64) -> Result<Option<Range<u64>>> {
+        match (&self.io, &self.path) {
+            (Io::Inode(_), Some(path)) if path.file_type() == FileType::Regular => {
+                path.inode().next_data(from)
+            }
+            _ => {
+                let end = match &self.io {
+                    Io::Ops(_, ops) => ops.size().unwrap_or(0),
+                    _ => self.inode_of_path()?.metadata().size,
+                };
+                Ok((from < end).then_some(from..end))
+            }
+        }
+    }
+
     /// `lseek`. Directories accept the offsets `getdents64` reported.
     pub fn seek(&self, offset: i64, whence: Whence) -> Result<u64> {
         let size = match &self.io {
@@ -1094,10 +1110,19 @@ impl OpenFile {
             Whence::End => size.checked_add(offset),
             Whence::Data if offset < 0 => None,
             Whence::Data if offset >= size => return Err(Errno::ENXIO),
-            Whence::Data => Some(offset),
+            Whence::Data => {
+                let data = self.next_data(offset as u64)?.ok_or(Errno::ENXIO)?;
+                Some(data.start as i64)
+            }
             Whence::Hole if offset < 0 => None,
             Whence::Hole if offset >= size => return Err(Errno::ENXIO),
-            Whence::Hole => Some(size),
+            Whence::Hole => {
+                let mut at = offset as u64;
+                while let Some(data) = self.next_data(at)?.filter(|data| data.start == at) {
+                    at = data.end;
+                }
+                Some(at as i64)
+            }
         };
         let new = new
             .and_then(|new| u64::try_from(new).ok())

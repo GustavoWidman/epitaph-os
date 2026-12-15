@@ -9,6 +9,7 @@ pub mod cputime;
 pub mod filter;
 pub mod groups;
 pub mod handles;
+pub mod holes_and_whiteouts;
 pub mod identity;
 pub mod ipc;
 pub mod landlock;

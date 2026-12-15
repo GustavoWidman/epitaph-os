@@ -26,6 +26,7 @@ use crate::{
 pub const RENAME_NOREPLACE: u32 = 1;
 pub const RENAME_EXCHANGE: u32 = 2;
 pub const RENAME_WHITEOUT: u32 = 4;
+const RENAME_WHITEOUT_NOREPLACE: u32 = RENAME_WHITEOUT | RENAME_NOREPLACE;
 
 /// The parts of the calling task a name lookup needs.
 #[derive(Clone, Copy)]
@@ -726,7 +727,8 @@ impl Vfs {
         Ok(())
     }
 
-    /// `renameat2` with `RENAME_NOREPLACE` and `RENAME_EXCHANGE`.
+    /// `renameat2` with `RENAME_NOREPLACE`, `RENAME_EXCHANGE` and
+    /// `RENAME_WHITEOUT`.
     pub fn renameat2(
         &self,
         caller: &Caller,
@@ -740,6 +742,11 @@ impl Vfs {
             0 => RenameMode::Replace,
             RENAME_NOREPLACE => RenameMode::NoReplace,
             RENAME_EXCHANGE => RenameMode::Exchange,
+            RENAME_WHITEOUT | RENAME_WHITEOUT_NOREPLACE => RenameMode::Whiteout {
+                replace: flags == RENAME_WHITEOUT,
+                uid: caller.cred.fsuid,
+                gid: caller.cred.fsgid,
+            },
             _ => return Err(Errno::EINVAL),
         };
         let old = self.parent(caller, old_dirfd, old_path)?;
@@ -751,7 +758,7 @@ impl Vfs {
             return Err(Errno::EBUSY);
         };
         let Last::Name(new_name) = &new.last else {
-            return Err(if mode == RenameMode::NoReplace {
+            return Err(if mode.spares_target() {
                 Errno::EEXIST
             } else {
                 Errno::EBUSY
@@ -769,7 +776,7 @@ impl Vfs {
             Err(err) => return Err(err),
         };
         match (&target, mode) {
-            (Some(_), RenameMode::NoReplace) => return Err(Errno::EEXIST),
+            (Some(_), mode) if mode.spares_target() => return Err(Errno::EEXIST),
             (None, RenameMode::Exchange) => return Err(Errno::ENOENT),
             _ => {}
         }

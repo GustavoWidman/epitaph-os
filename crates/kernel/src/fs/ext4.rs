@@ -2583,6 +2583,35 @@ impl Inode for Node {
         self.read_pieces(offset, len, sink)
     }
 
+    fn next_data(&self, from: u64) -> vfs::Result<Option<Range<u64>>> {
+        self.data()?;
+        let raw = self.raw();
+        let size = self.size();
+        if from >= size {
+            return Ok(None);
+        }
+        if raw.is_inline() {
+            return Ok(Some(from..size));
+        }
+        let pages = self.file_pages();
+        let fs = self.shared.fs.read();
+        let mut index = from / PAGE;
+        while index < pages {
+            let mapping = fs.map(&raw, index).map_err(report)?;
+            let run = index..index + mapping.len.clamp(1, pages - index);
+            let data = match mapping.physical {
+                Some(_) => Some(run.clone()),
+                // What was written and has no block yet.
+                None => self.delayed.lock().runs(run.clone()).next(),
+            };
+            if let Some(data) = data {
+                return Ok(Some(from.max(data.start * PAGE)..size.min(data.end * PAGE)));
+            }
+            index = run.end;
+        }
+        Ok(None)
+    }
+
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> vfs::Result<(usize, u64)> {
         self.write_from(at, buf.len(), &mut |done, dst| {
             dst.copy_from_slice(&buf[done..done + dst.len()]);
@@ -3266,9 +3295,12 @@ impl Inode for Node {
             RenameMode::Replace => ext4::Rename::Replace,
             RenameMode::NoReplace => ext4::Rename::NoReplace,
             RenameMode::Exchange => ext4::Rename::Exchange,
+            RenameMode::Whiteout { replace, uid, gid } => {
+                ext4::Rename::Whiteout { replace, uid, gid }
+            }
         };
         self.shared.room_for_names()?;
-        if mode == RenameMode::Replace {
+        if !mode.spares_target() && mode != RenameMode::Exchange {
             self.write_back_source(old_name, target, new_name)?;
         }
         {
@@ -3291,11 +3323,9 @@ impl Inode for Node {
             {
                 self.shared.refresh(&fs, ino);
             }
-            let left = match mode {
-                RenameMode::Exchange => other,
-                _ => None,
-            };
             if other != Some(moved) {
+                let left = fs.lookup(&self.raw(), old_name).map_err(report)?;
+                let left = left.map(|entry| entry.ino);
                 self.names.lock().insert(old_name.to_vec(), left);
                 target.names.lock().insert(new_name.to_vec(), Some(moved));
             }

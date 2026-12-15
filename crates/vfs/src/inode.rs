@@ -240,6 +240,10 @@ pub enum RenameMode {
     NoReplace,
     /// Swap source and target; both must exist.
     Exchange,
+    /// Leave a whiteout of this owner where the source was: a character
+    /// device with number 0, 0, which an overlay takes for the absence of
+    /// the name. An existing target is replaced only with `replace`.
+    Whiteout { replace: bool, uid: u32, gid: u32 },
 }
 
 /// A transfer between a file's disk and memory of the kernel's, for
@@ -320,6 +324,18 @@ impl FileUsage {
         added.map(drop).map_err(|_| Errno::ETXTBSY)
     }
 }
+impl RenameMode {
+    /// Whether the target must not exist.
+    pub fn spares_target(self) -> bool {
+        matches!(
+            self,
+            RenameMode::NoReplace | RenameMode::Whiteout { replace: false, .. }
+        )
+    }
+}
+
+/// The device number of a whiteout.
+pub const WHITEOUT_DEV: Dev = Dev::new(0, 0);
 
 /// A filesystem object. The VFS checks permissions, resolves names, and
 /// handles `.` and `..`; an inode sees only plain names of its own entries.
@@ -415,6 +431,14 @@ pub trait Inode: Any + Send + Sync {
             return Ok(0);
         }
         sink(&buf[..read])
+    }
+
+    /// The first bytes of a regular file from `from` on that no hole holds,
+    /// before the end of the file: `None` when only a hole is left. More
+    /// may follow without a hole in between.
+    fn next_data(&self, from: u64) -> Result<Option<Range<u64>>> {
+        let size = self.metadata().size;
+        Ok((from < size).then_some(from..size))
     }
 
     /// Writes a regular file and returns the bytes written and the offset
