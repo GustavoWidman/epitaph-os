@@ -4,12 +4,49 @@
 //! every thread.
 
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::Errno;
 use cred::{Capability, Cred, UserNs};
 
 use super::{current, Process, Thread};
+use crate::sync::IrqSpinLock;
+
+/// Where a thread or a process has its credentials.
+pub(super) struct Slot {
+    cred: IrqSpinLock<Arc<Cred>>,
+    /// They are of a user namespace below the initial one, which nobody
+    /// leaves again. Most are not, and need no lock to say so.
+    nested: AtomicBool,
+}
+
+impl Slot {
+    pub fn new(cred: Arc<Cred>) -> Slot {
+        Slot {
+            nested: AtomicBool::new(!cred.user_ns.is_initial()),
+            cred: IrqSpinLock::new(cred),
+        }
+    }
+
+    fn get(&self) -> Arc<Cred> {
+        self.cred.lock().clone()
+    }
+
+    fn set(&self, new: Arc<Cred>) {
+        let mut cred = self.cred.lock();
+        self.nested
+            .store(!new.user_ns.is_initial(), Ordering::Relaxed);
+        *cred = new;
+    }
+
+    #[inline]
+    pub fn user_ns(&self) -> UserNs {
+        match self.nested.load(Ordering::Relaxed) {
+            true => self.cred.lock().user_ns.clone(),
+            false => UserNs::INITIAL,
+        }
+    }
+}
 
 /// The credentials the calling thread acts with.
 pub fn cred() -> Arc<Cred> {
@@ -20,9 +57,7 @@ pub fn cred() -> Arc<Cred> {
 /// gives and is shown.
 #[inline]
 pub fn user_ns() -> UserNs {
-    let current = current();
-    let ns = current.thread().cred.lock().user_ns.clone();
-    ns
+    current().thread().cred.user_ns()
 }
 
 /// Whether the calling thread has `capability` over the whole system.
@@ -59,7 +94,7 @@ pub fn change_cred<T>(change: impl FnOnce(&mut Cred) -> Result<T, Errno>) -> Res
 
 impl Thread {
     pub fn cred(&self) -> Arc<Cred> {
-        self.cred.lock().clone()
+        self.cred.get()
     }
 
     /// Only the thread itself changes its credentials.
@@ -69,9 +104,9 @@ impl Thread {
             self.count_as(new.uid);
         }
         if self.tid() == self.process().pid() {
-            *self.process().cred.lock() = new.clone();
+            self.process().cred.set(new.clone());
         }
-        *self.cred.lock() = new;
+        self.cred.set(new);
     }
 
     /// Whether `execve` gives the thread no privileges it does not have.
@@ -89,7 +124,7 @@ impl Process {
     /// The credentials of the process's first thread, which stand for the
     /// process where others look at it, after that thread is gone too.
     pub fn cred(&self) -> Arc<Cred> {
-        self.cred.lock().clone()
+        self.cred.get()
     }
 
     /// Whether others of the process's user may look into it.

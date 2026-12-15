@@ -358,7 +358,7 @@ pub struct Process {
     family: IrqSpinLock<Family>,
     group: IrqSpinLock<Group>,
     /// The first thread's credentials.
-    cred: IrqSpinLock<Arc<Cred>>,
+    cred: cred::Slot,
     /// The user namespace its program was started in, which guards the
     /// program's memory once it may not be dumped.
     program_ns: IrqSpinLock<UserNs>,
@@ -464,7 +464,7 @@ impl Process {
                 closed: false,
             }),
             group: IrqSpinLock::new(group),
-            cred: IrqSpinLock::new(cred),
+            cred: cred::Slot::new(cred),
             program_ns: IrqSpinLock::new(program_ns),
             personality: IrqSpinLock::new(personality),
             rlimits: IrqSpinLock::new(rlimits),
@@ -886,7 +886,7 @@ pub struct Thread {
     /// `execve` gives the process's id to the thread that calls it.
     tid: AtomicI32,
     process: Arc<Process>,
-    cred: IrqSpinLock<Arc<Cred>>,
+    cred: cred::Slot,
     no_new_privs: AtomicBool,
     seccomp: Seccomp,
     /// The thread in its real user's count.
@@ -951,7 +951,7 @@ impl Thread {
         Thread {
             tid: AtomicI32::new(tid),
             process,
-            cred: IrqSpinLock::new(cred),
+            cred: cred::Slot::new(cred),
             no_new_privs: AtomicBool::new(false),
             seccomp: Seccomp::new(),
             counted: IrqSpinLock::new(Some(counted)),
