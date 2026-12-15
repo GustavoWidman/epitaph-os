@@ -10,13 +10,14 @@
 //! Below IP, [`ethernet`] frames packets for a card and takes frames from
 //! it: ARP and Neighbor Discovery resolve next hops through the sharded
 //! neighbor cache of [`neighbor`], and router advertisements configure
-//! IPv6 addresses.
+//! IPv6 addresses. [`virtio_net`] drives the cards.
 
 pub mod config;
 pub mod ethernet;
 pub mod ioctl;
 pub mod neighbor;
 pub mod proc;
+pub mod virtio_net;
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
