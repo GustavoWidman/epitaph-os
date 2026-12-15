@@ -13,10 +13,10 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::boot::{copy_disk, Report, Session};
+use super::boot::{copy_disk, data_drive, Report, Session};
 use super::catalog::{Boot, Crash, Kernel, Workload};
 use super::report::Raw;
-use crate::commands::{scaled, QemuOutput};
+use crate::commands::{drive_args, scaled, QemuOutput};
 use crate::disk;
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -57,7 +57,7 @@ fn crash_and_check(
 ) -> Result<(), String> {
     fs::create_dir_all(work_dir)
         .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
-    let image = copy_disk(boot.target, work_dir)?;
+    let image = copy_disk(boot, work_dir)?;
     let run = format!(
         "crash /libexec/crash {} {} {}\n",
         crash.seed,
@@ -120,7 +120,8 @@ fn write_until_killed(
     delay: Duration,
     output: &mut String,
 ) -> Result<Files, String> {
-    let mut session = Session::spawn(kernel, boot, Some(image), MEMORY, work_dir)?;
+    let disks = drive_args(boot.disk, &[data_drive(image)])?;
+    let mut session = Session::spawn(kernel, boot, disks, MEMORY, work_dir)?;
     let mut console = Console::default();
     let start = Instant::now();
     let mut kill_at = None;
@@ -166,7 +167,8 @@ fn check(
     work_dir: &Path,
     output: &mut String,
 ) -> Result<Files, String> {
-    let mut session = Session::spawn(kernel, boot, Some(image), MEMORY, work_dir)?;
+    let disks = drive_args(boot.disk, &[data_drive(image)])?;
+    let mut session = Session::spawn(kernel, boot, disks, MEMORY, work_dir)?;
     let mut console = Console::default();
     let start = Instant::now();
     let stopped = loop {

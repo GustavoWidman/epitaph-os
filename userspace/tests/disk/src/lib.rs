@@ -169,6 +169,7 @@ pub mod device {
         pub read_sectors: u64,
         pub writes: u64,
         pub write_sectors: u64,
+        pub discards: u64,
         pub flushes: u64,
     }
 
@@ -180,36 +181,69 @@ pub mod device {
         (major, minor)
     }
 
-    /// The whole disk the partition `device` is on, which flushes count
-    /// for: a virtio disk has 16 minors.
-    pub fn whole((major, minor): (u64, u64)) -> (u64, u64) {
-        (major, minor & !15)
+    /// The whole disk the first partition `device` is on, which flushes
+    /// count for.
+    pub fn whole(device: (u64, u64)) -> (u64, u64) {
+        let partition = name(device);
+        let disk = partition.trim_end_matches('1');
+        // A disk whose own name ends in a digit has a `p` before the
+        // partition's number.
+        let disk = match disk.strip_suffix('p') {
+            Some(disk) if disk.ends_with(|last: char| last.is_ascii_digit()) => disk,
+            _ => disk,
+        };
+        let line = line(|fields| fields[2] == disk);
+        (number(&line, 0), number(&line, 1))
+    }
+
+    /// The name of `device`.
+    pub fn name(device: (u64, u64)) -> String {
+        line_of(device).swap_remove(2)
+    }
+
+    /// The bytes of the logical block xtask gave the disk.
+    pub fn logical_block() -> usize {
+        let text = must(
+            fs::read_to_string("/etc/logical-block"),
+            "reading /etc/logical-block",
+        );
+        text.trim()
+            .parse()
+            .unwrap_or_else(|_| fail(format!("/etc/logical-block holds {text:?}")))
     }
 
     /// The counters `/proc/diskstats` shows for `device` now.
     pub fn counters(device: (u64, u64)) -> Counters {
+        let line = line_of(device);
+        Counters {
+            reads: number(&line, 3),
+            read_sectors: number(&line, 5),
+            writes: number(&line, 7),
+            write_sectors: number(&line, 9),
+            discards: number(&line, 14),
+            flushes: number(&line, 18),
+        }
+    }
+
+    fn line_of(device: (u64, u64)) -> Vec<String> {
+        line(|fields| (number(fields, 0), number(fields, 1)) == device)
+    }
+
+    /// The fields of the line of `/proc/diskstats` that `is` picks.
+    fn line(is: impl Fn(&[String]) -> bool) -> Vec<String> {
         let text = must(
             fs::read_to_string("/proc/diskstats"),
             "reading /proc/diskstats",
         );
-        for line in text.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let number = |at: usize| fields.get(at).and_then(|field| field.parse::<u64>().ok());
-            if number(0) != Some(device.0) || number(1) != Some(device.1) {
-                continue;
-            }
-            let field = |at: usize| {
-                number(at).unwrap_or_else(|| fail(format!("a short /proc/diskstats line: {line}")))
-            };
-            return Counters {
-                reads: field(3),
-                read_sectors: field(5),
-                writes: field(7),
-                write_sectors: field(9),
-                flushes: field(18),
-            };
-        }
-        fail(format!("/proc/diskstats has no line for device {device:?}"))
+        text.lines()
+            .map(|line| line.split_whitespace().map(str::to_string).collect())
+            .find(|fields: &Vec<String>| is(fields))
+            .unwrap_or_else(|| fail(format!("a disk is missing in /proc/diskstats: {text}")))
+    }
+
+    fn number(fields: &[String], at: usize) -> u64 {
+        let number = fields.get(at).and_then(|field| field.parse().ok());
+        number.unwrap_or_else(|| fail(format!("a bad line in /proc/diskstats: {fields:?}")))
     }
 
     /// Zeroed memory that starts on a page, as `O_DIRECT` asks of a buffer.

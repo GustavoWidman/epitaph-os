@@ -5,7 +5,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::command::{
-    prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled, DEFAULT_MEMORY, HEADLESS,
+    boot_disk_args, prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled,
+    DEFAULT_MEMORY, HEADLESS,
 };
 use super::output::{
     qemu_output_text, spawn_stderr_reader, spawn_stdout_reader, stop_qemu, stop_spawned_qemu,
@@ -101,8 +102,7 @@ fn test_qemu_gdbstub_exception(
     let mut command = qemu_command(
         case.target,
         firmware_vars,
-        runtime_image,
-        None,
+        &boot_disk_args(case.target, runtime_image)?,
         DEFAULT_MEMORY,
         case.cpus,
     )?;

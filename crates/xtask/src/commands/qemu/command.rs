@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use super::disk::{drive_args, DiskDevice, Drive};
 use crate::platform::Target;
 use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
 
@@ -34,24 +35,33 @@ const INTERACTIVE: [&str; 4] = ["-display", "none", "-serial", "mon:stdio"];
 pub(crate) const HEADLESS: [&str; 5] = ["-display", "none", "-serial", "stdio", "-no-reboot"];
 
 /// Builds the boot image from the current tree, then boots it with the
-/// serial console on this terminal.
-pub(super) fn run_qemu(target: Target, cpus: u32) -> Result<(), String> {
+/// serial console on this terminal, from a disk on `device` if given.
+pub(super) fn run_qemu(
+    target: Target,
+    cpus: u32,
+    device: Option<DiskDevice>,
+) -> Result<(), String> {
     crate::commands::image(target)?;
     let image_path = target.image_path();
 
     let firmware_vars = prepare_firmware_vars(target, &build_dir(target))?;
     let runtime_image = prepare_runtime_image(&build_dir(target), &image_path)?;
-    let status = qemu_command(
-        target,
-        &firmware_vars,
-        &runtime_image,
-        None,
-        DEFAULT_MEMORY,
-        cpus,
-    )?
-    .args(INTERACTIVE)
-    .status()
-    .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;
+    let disks = match device {
+        None => boot_disk_args(target, &runtime_image)?,
+        Some(device) => {
+            let boot = Drive {
+                id: "boot",
+                image: &runtime_image,
+                faults: None,
+                boots: true,
+            };
+            drive_args(device, &[boot])?
+        }
+    };
+    let status = qemu_command(target, &firmware_vars, &disks, DEFAULT_MEMORY, cpus)?
+        .args(INTERACTIVE)
+        .status()
+        .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;
 
     if status.success() {
         Ok(())
@@ -100,13 +110,12 @@ pub(crate) fn prepare_firmware_vars(target: Target, dir: &Path) -> Result<PathBu
     Ok(destination)
 }
 
-/// QEMU booting `image_path` through the firmware, with `data_disk`
-/// attached if given, `memory` as `-m` takes it and `cpus` CPUs.
+/// QEMU booting through the firmware from one of the disks that `disks`
+/// attaches, with `memory` as `-m` takes it and `cpus` CPUs.
 pub(crate) fn qemu_command(
     target: Target,
     firmware_vars: &Path,
-    image_path: &Path,
-    data_disk: Option<&Path>,
+    disks: &[String],
     memory: &str,
     cpus: u32,
 ) -> Result<Command, String> {
@@ -129,16 +138,6 @@ pub(crate) fn qemu_command(
                 "-drive",
                 &format!("if=pflash,format=raw,file={}", path_as_str(firmware_vars)?),
             ]);
-            command.args(data_disk_args(data_disk)?);
-            command.args([
-                "-drive",
-                &format!(
-                    "if=none,format=raw,file={},id=esp",
-                    image_path_as_str(image_path)?
-                ),
-                "-device",
-                "virtio-blk-pci,drive=esp,bootindex=0",
-            ]);
             command
         }
         Target::Aarch64 => {
@@ -159,39 +158,30 @@ pub(crate) fn qemu_command(
                 "-drive",
                 &format!("if=pflash,format=raw,file={}", path_as_str(firmware_vars)?),
             ]);
-            command.args(data_disk_args(data_disk)?);
-            command.args([
-                "-drive",
-                &format!(
-                    "if=none,format=raw,file={},id=esp",
-                    image_path_as_str(image_path)?
-                ),
-                "-device",
-                "virtio-blk-device,drive=esp,bootindex=0",
-            ]);
             command
         }
     };
+    command.args(disks);
     command.args(cpu_args(cpus));
     command.args(EXIT_WITH_XTASK);
     Ok(command)
 }
 
-/// `disk` read-write on a virtio-blk PCI device: each boot has a copy of
-/// its own, which the host checks once the machine is off. Placed before
-/// every other virtio-blk PCI device, it enumerates first and is `/dev/vda`.
-fn data_disk_args(disk: Option<&Path>) -> Result<Vec<String>, String> {
-    let Some(disk) = disk else {
-        return Ok(Vec::new());
+/// The boot image at `image_path` on the machine's own virtio device: on
+/// aarch64 one that is not on PCI, which Epitaph does not see.
+pub(crate) fn boot_disk_args(target: Target, image_path: &Path) -> Result<Vec<String>, String> {
+    let model = match target {
+        Target::X86_64 => "virtio-blk-pci",
+        Target::Aarch64 => "virtio-blk-device",
     };
     Ok(vec![
         "-drive".into(),
         format!(
-            "if=none,id=data,format=raw,file={}",
-            image_path_as_str(disk)?
+            "if=none,format=raw,file={},id=esp",
+            image_path_as_str(image_path)?
         ),
         "-device".into(),
-        "virtio-blk-pci,drive=data".into(),
+        format!("{model},drive=esp,bootindex=0"),
     ])
 }
 
@@ -221,12 +211,14 @@ pub(crate) fn scaled(duration: Duration) -> Duration {
     duration.mul_f64(scale)
 }
 
-/// QEMU booting Linux directly, with `initramfs` as its root, `data_disk`
-/// attached if given, `memory` as `-m` takes it and `cpus` CPUs.
+/// QEMU booting Linux directly, with `initramfs` as its root, `options`
+/// added to its command line, the disks that `disks` attaches, `memory` as
+/// `-m` takes it and `cpus` CPUs.
 pub(crate) fn linux_command(
     target: Target,
     initramfs: &Path,
-    data_disk: Option<&Path>,
+    options: &str,
+    disks: &[String],
     memory: &str,
     cpus: u32,
 ) -> Result<Command, String> {
@@ -252,44 +244,10 @@ pub(crate) fn linux_command(
         path_as_str(initramfs)?,
         "-append",
         // A panic reboots at once, which `-no-reboot` turns into an exit.
-        &format!("console={console} panic=-1 quiet"),
+        &format!("console={console} panic=-1 quiet {options}"),
     ]);
-    command.args(data_disk_args(data_disk)?);
+    command.args(disks);
     command.args(cpu_args(cpus));
     command.args(EXIT_WITH_XTASK);
     Ok(command)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(command: &Command) -> Vec<String> {
-        command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn the_data_disk_is_the_first_virtio_blk_pci_device_and_writable() {
-        for target in [Target::X86_64, Target::Aarch64] {
-            let data = Some(Path::new("data.img"));
-            let epitaph = qemu_command(
-                target,
-                Path::new("vars.fd"),
-                Path::new("esp.img"),
-                data,
-                "2G",
-                4,
-            )
-            .unwrap();
-            let linux = linux_command(target, Path::new("initramfs.cpio"), data, "2G", 4).unwrap();
-            for args in [args(&epitaph), args(&linux)] {
-                let first = args.iter().find(|arg| arg.starts_with("virtio-blk-pci"));
-                assert_eq!(first.map(String::as_str), Some("virtio-blk-pci,drive=data"));
-                assert!(args.contains(&"if=none,id=data,format=raw,file=data.img".into()));
-            }
-        }
-    }
 }

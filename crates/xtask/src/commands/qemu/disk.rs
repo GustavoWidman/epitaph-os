@@ -1,0 +1,147 @@
+//! The devices a machine's disks are on.
+
+use std::path::Path;
+
+use clap::ValueEnum;
+
+use crate::utils::{image_path_as_str, path_as_str};
+
+/// What a disk is attached as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DiskDevice {
+    VirtioBlk,
+    VirtioScsi,
+    Nvme,
+    /// An NVMe namespace with logical blocks of 4 KiB.
+    #[value(name = "nvme-4k")]
+    Nvme4k,
+}
+
+impl DiskDevice {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::VirtioBlk => "virtio-blk",
+            Self::VirtioScsi => "virtio-scsi",
+            Self::Nvme => "nvme",
+            Self::Nvme4k => "nvme-4k",
+        }
+    }
+
+    /// The bytes of its logical block.
+    pub(crate) fn logical_block(self) -> u64 {
+        match self {
+            Self::Nvme4k => 4096,
+            _ => 512,
+        }
+    }
+}
+
+/// A disk of a machine, whose image QEMU writes to.
+#[derive(Clone, Copy)]
+pub(crate) struct Drive<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) image: &'a Path,
+    /// A `blkdebug` configuration that says which requests fail.
+    pub(crate) faults: Option<&'a Path>,
+    /// Whether the firmware boots from it.
+    pub(crate) boots: bool,
+}
+
+/// `drives`, each on a `device` of its own, in the order a kernel finds
+/// them.
+pub(crate) fn drive_args(device: DiskDevice, drives: &[Drive]) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut add = |option: &str, value: String| args.extend([option.to_string(), value]);
+    if device == DiskDevice::VirtioScsi && !drives.is_empty() {
+        add("-device", "virtio-scsi-pci,id=scsi".into());
+    }
+    for drive in drives {
+        let mut file = image_path_as_str(drive.image)?.to_string();
+        if let Some(faults) = drive.faults {
+            file = format!("blkdebug:{}:{file}", path_as_str(faults)?);
+        }
+        let id = drive.id;
+        add(
+            "-drive",
+            format!("if=none,id={id},format=raw,discard=unmap,file={file}"),
+        );
+        let model = match device {
+            DiskDevice::VirtioBlk => "virtio-blk-pci".to_string(),
+            DiskDevice::VirtioScsi => "scsi-hd,bus=scsi.0".to_string(),
+            DiskDevice::Nvme => format!("nvme,serial={id}"),
+            DiskDevice::Nvme4k => {
+                format!("nvme,serial={id},logical_block_size=4096,physical_block_size=4096")
+            }
+        };
+        let boot = if drive.boots { ",bootindex=0" } else { "" };
+        add("-device", format!("{model},drive={id}{boot}"));
+    }
+    Ok(args)
+}
+
+/// A virtio-scsi disk and an NVMe namespace that read as zeros and keep
+/// nothing they are sent, for tests of their drivers alone.
+pub(crate) fn null_drive_args() -> Vec<String> {
+    let null = |id| format!("if=none,id={id},driver=null-co,size=16M,read-zeroes=on");
+    [
+        "-drive",
+        &null("null-scsi"),
+        "-device",
+        "virtio-scsi-pci,id=scsi",
+        "-device",
+        "scsi-hd,bus=scsi.0,drive=null-scsi",
+        "-drive",
+        &null("null-nvme"),
+        "-device",
+        "nvme,serial=null,drive=null-nvme",
+    ]
+    .map(str::to_string)
+    .to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drive(id: &str, boots: bool) -> Drive<'_> {
+        Drive {
+            id,
+            image: Path::new("disk.img"),
+            faults: None,
+            boots,
+        }
+    }
+
+    #[test]
+    fn disks_come_in_order_each_on_its_device() {
+        for (device, model) in [
+            (DiskDevice::VirtioBlk, "virtio-blk-pci,"),
+            (DiskDevice::VirtioScsi, "scsi-hd,"),
+            (DiskDevice::Nvme, "nvme,"),
+            (DiskDevice::Nvme4k, "nvme,"),
+        ] {
+            let args = drive_args(device, &[drive("spare", false), drive("data", true)]).unwrap();
+            let devices: Vec<&String> = args.iter().filter(|a| a.starts_with(model)).collect();
+            assert_eq!(devices.len(), 2, "{args:?}");
+            assert!(devices[0].ends_with(",drive=spare"), "{args:?}");
+            assert!(devices[1].ends_with(",drive=data,bootindex=0"), "{args:?}");
+            let blocks = devices
+                .iter()
+                .all(|d| d.contains("logical_block_size=4096"));
+            assert_eq!(blocks, device.logical_block() == 4096, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn faults_come_between_a_disk_and_its_image() {
+        let drive = Drive {
+            faults: Some(Path::new("/faults.conf")),
+            ..drive("spare", false)
+        };
+        let args = drive_args(DiskDevice::Nvme, &[drive]).unwrap();
+        assert!(
+            args[1].ends_with(",file=blkdebug:/faults.conf:disk.img"),
+            "{args:?}"
+        );
+    }
+}

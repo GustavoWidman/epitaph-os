@@ -22,6 +22,7 @@ use clap::{Args, ValueEnum};
 
 use self::catalog::{Boot, BootKind, Kernel};
 use self::report::{Entry, ExpectedFailures, Outcome};
+use crate::commands::DiskDevice;
 use crate::platform::Target;
 use crate::utils::workspace_root;
 
@@ -45,6 +46,10 @@ pub(crate) struct Options {
     /// Run only the boots whose machine has this many CPUs.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     cpus: Option<u32>,
+    /// Run only the boots with a data disk, attached as this device, with
+    /// the tests and crash points they have on virtio-blk.
+    #[arg(long, value_enum)]
+    disk: Option<DiskDevice>,
     /// Boot optimized kernels, as for timing.
     #[arg(long)]
     release: bool,
@@ -83,6 +88,10 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     let expected_failures = ExpectedFailures::load()?;
     let mut all = catalog::boots(&targets, &kernels, &scripts, &suites);
     all.retain(|boot| options.cpus.is_none_or(|cpus| boot.cpus == cpus));
+    if let Some(disk) = options.disk {
+        all.retain(|boot| boot.disk == DiskDevice::VirtioBlk && boot.has_data_disk());
+        all.iter_mut().for_each(|boot| boot.disk = disk);
+    }
     let boots = select(all, &options.filters);
     if boots.is_empty() {
         return Err(format!(

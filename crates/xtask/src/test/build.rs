@@ -7,7 +7,7 @@ use std::process::Command;
 use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
 use crate::commands::build::{build_kernel, build_loader};
 use crate::commands::image::assemble;
-use crate::disk::build_disk;
+use crate::disk::{build_disk, build_spare};
 use crate::initramfs::{
     build_disk_initramfs, build_initramfs, build_test_initramfs, test_initramfs_path,
 };
@@ -54,9 +54,10 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
         BootKind::Image(Image::Ktest) => (KernelBuild::Ktest, Initramfs::Default),
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
-        BootKind::Image(Image::Disk | Image::Pressure | Image::Bench) | BootKind::Crash(_) => {
-            (KernelBuild::Default, Initramfs::Disk)
-        }
+        BootKind::Image(
+            Image::Disk | Image::Scsi | Image::Nvme | Image::Pressure | Image::Bench,
+        )
+        | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
         BootKind::Exception(_) => (KernelBuild::Probe, Initramfs::Default),
     }
@@ -145,6 +146,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                         &programs,
                         &store,
                     )?;
+                    build_spare(target)?;
                 }
             }
         }
