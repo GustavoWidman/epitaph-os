@@ -18,6 +18,7 @@ pub mod ipc;
 mod personality;
 mod pod;
 mod syscall;
+pub mod timex;
 mod types;
 pub mod x86_64;
 
