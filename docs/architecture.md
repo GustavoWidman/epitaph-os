@@ -267,6 +267,16 @@ An id in the kernel, of a user, a group or a process, is always the one of the i
 
 The `bpf` crate checks and interprets the programs. A program is decoded into typed instructions once, when it is added: its length, every jump, scratch memory read before it is written, a constant division by zero, and for seccomp every load are checked then. Running one cannot fail or loop, because every jump goes forward: a load past the end of the data or a division by zero ends it with 0.
 
+## Landlock
+
+With `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self` a program without privileges gives up rights of its own and of every program it starts, for good. A ruleset says which rights it handles, and its rules which of those stay: on a file or everything beneath a directory, and on TCP ports. It may also keep the thread from signalling processes outside and from reaching their Unix sockets with abstract names. The interface is version 7 of Linux's, with every right on files up to `LANDLOCK_ACCESS_FS_IOCTL_DEV`. The flags that say what an audit log gets are accepted, and there is no such log.
+
+The `landlock` crate holds the rules and answers questions without knowing a filesystem. A domain, part of the credentials of a thread, is the list of the rulesets it took on itself, at most 16, and each has to allow a right. As every `landlock_restrict_self` makes a layer of its own, one domain is within another exactly when its list begins with the other's, which is what signals, sockets and looking into a process go by. A ruleset has at most 65536 rules, and what a program adds to it later changes no domain.
+
+A rule names an inode and holds it. The `vfs` crate asks about a file with the inodes from there up to the root of the tree, out of every mount on the way, so a rule holds through every bind mount and name; what a mount covers has no say. It asks before the permission bits are looked at, when a name is made or taken away, and after them when a file is opened. What an open file may be used for is settled then: whether it may be truncated, and whether a device takes an `ioctl`, stays with the description, whoever gets it. A thread without a domain pays one comparison.
+
+A link or a rename into another directory could win a file rights, so it takes `LANDLOCK_ACCESS_FS_REFER` on both sides, whether a ruleset handles that or not, and every right that the thread lacks on the file where it is has to be lacking where it goes. It fails with `EXDEV` otherwise, upon which programs copy the file. Within a domain that handles rights on files, mounts cannot be changed.
+
 ## Signals
 
 A signal goes to one thread (`tkill`, `tgkill`, a fault) or to the process (`kill`, `rt_sigqueueinfo`, the terminal). Each target has a pending set: standard signals collapse into one pending instance, and real-time signals queue each `siginfo`, up to 1024. Generation acts at once on `SIGKILL` (the process starts exiting and every thread wakes), on `SIGCONT` (a stopped process runs again and pending stop signals are dropped), and on the stop signals (a pending `SIGCONT` is dropped), as Linux does. Then it wakes one thread that does not block the signal.
