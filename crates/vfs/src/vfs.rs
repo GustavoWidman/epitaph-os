@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
 use cred::{Capability, Cred};
+use landlock::Fs;
 
+use crate::confine::{making, removing, Move};
 use crate::dentry::Dentry;
 use crate::file::{AccessMode, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
@@ -194,6 +196,7 @@ impl Vfs {
         if flags.contains(OpenFlags::O_NOATIME) && !meta.owned_by(caller.cred) {
             return Err(Errno::EPERM);
         }
+        let rights = target.confine_opening(caller.cred, access, false)?;
         let file = match meta.file_type {
             FileType::Regular => match target.inode().open(caller.cred) {
                 Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags),
@@ -216,8 +219,12 @@ impl Vfs {
             }
             FileType::Socket | FileType::Symlink => return Err(Errno::ENXIO),
         };
+        let file = file.with_rights(rights);
         file.opened();
         if truncate && !created && meta.file_type == FileType::Regular {
+            if !file.has_rights(Fs::LANDLOCK_ACCESS_FS_TRUNCATE) {
+                return Err(Errno::EACCES);
+            }
             file.empty(caller.cred)?;
         }
         Ok(Arc::new(file))
@@ -282,7 +289,9 @@ impl Vfs {
             return Err(Errno::EACCES);
         }
         target.access(caller.cred, Access::EXEC)?;
+        let rights = target.confine_opening(caller.cred, AccessMode::Read, true)?;
         let file = OpenFile::open_inode(target, AccessMode::Read, OpenFlags::O_RDONLY);
+        let file = file.with_rights(rights);
         file.opened();
         Ok(Arc::new(file))
     }
@@ -356,6 +365,7 @@ impl Vfs {
         mut perm: u32,
     ) -> Result<Path> {
         let dir_meta = dir.metadata();
+        dir.confine(caller.cred, making(kind.file_type()))?;
         dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
         match kind {
             // A whiteout stands for no device.
@@ -511,11 +521,26 @@ impl Vfs {
         if !Arc::ptr_eq(&old.mount, &dir.mount) {
             return Err(Errno::EXDEV);
         }
+        let _namespace = self.namespace.lock();
+        // A link to a directory is none, and the root of a mount is one.
+        if let Some(dentry) = old.dentry.parent() {
+            let from = Path {
+                mount: old.mount.clone(),
+                dentry,
+            };
+            Move {
+                file: &old,
+                from: &from,
+                to: &dir,
+                replaced: None,
+                rename: None,
+            }
+            .check(caller.cred)?;
+        }
         dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
         if old.is_dir() {
             return Err(Errno::EPERM);
         }
-        let _namespace = self.namespace.lock();
         dir.inode().link(&name, old.inode())?;
         dir.dentry.instantiate(&name, old.inode().clone());
         inotify::inode(&**old.inode(), WatchMask::IN_ATTRIB);
@@ -550,6 +575,7 @@ impl Vfs {
             (false, false) if parent.trailing_slash => return Err(Errno::ENOTDIR),
             _ => None,
         };
+        parent.dir.confine(caller.cred, removing(remove_dir))?;
         self.may_delete(caller.cred, &parent.dir, &child)?;
         if let Some(err) = wrong_type {
             return Err(err);
@@ -638,11 +664,6 @@ impl Vfs {
         {
             return Err(Errno::ENOTDIR);
         }
-        if let Some(target) = &target {
-            if same_inode(target.inode(), source.inode()) {
-                return Ok(());
-            }
-        }
         // Moving a directory under itself would cut it loose from the tree.
         if source_dir && new.dir.dentry.is_within(&source.dentry) {
             return Err(Errno::EINVAL);
@@ -654,6 +675,19 @@ impl Vfs {
                 } else {
                     Errno::ENOTEMPTY
                 });
+            }
+        }
+        Move {
+            file: &source,
+            from: &old.dir,
+            to: &new.dir,
+            replaced: target.as_ref(),
+            rename: Some(mode),
+        }
+        .check(caller.cred)?;
+        if let Some(target) = &target {
+            if same_inode(target.inode(), source.inode()) {
+                return Ok(());
             }
         }
         self.may_delete(caller.cred, &old.dir, &source)?;

@@ -190,6 +190,20 @@ pub enum NodeKind<'a> {
     Socket,
 }
 
+impl NodeKind<'_> {
+    pub fn file_type(&self) -> FileType {
+        match self {
+            NodeKind::Regular => FileType::Regular,
+            NodeKind::Directory => FileType::Directory,
+            NodeKind::Symlink { .. } => FileType::Symlink,
+            NodeKind::CharDevice(_) => FileType::CharDevice,
+            NodeKind::BlockDevice(_) => FileType::BlockDevice,
+            NodeKind::Fifo => FileType::Fifo,
+            NodeKind::Socket => FileType::Socket,
+        }
+    }
+}
+
 /// A node to create in a directory, with its final permissions and owner.
 /// The caller has applied the umask and the setgid inheritance rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
