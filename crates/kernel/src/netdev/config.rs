@@ -2,18 +2,15 @@
 //! and the routing table they make.
 //!
 //! Every packet reads the configuration and few calls change it, so it is
-//! an immutable snapshot. Each CPU holds its own copy in a slot under a
-//! lock of its own: a reader locks only its CPU's slot and takes a
-//! reference to that copy, which no other CPU's reader touches. A writer
-//! takes the writer lock, builds the next snapshot from the last one in a
-//! [`Draft`], and stores a copy of it into every CPU's slot. A reader that
-//! took the snapshot before keeps reading the old one until it lets go.
+//! an immutable snapshot that [`Published`] gives each CPU a copy of. A
+//! writer builds the next snapshot from the last one in a [`Draft`].
 //!
 //! The changes a draft makes follow Linux's side effects: an IPv4 address
 //! brings its local, prefix and broadcast routes, an interface going down
 //! loses its routes and IPv6 addresses and gets them back when it comes up,
 //! and `lo` comes up with 127.0.0.1/8 and ::1. Each change is announced
-//! through [`announce`] once it is published.
+//! through [`announce`] once it is published, in the order the changes were
+//! made.
 
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
@@ -32,9 +29,8 @@ use spin::Once;
 use super::{flags, Interface, Kind, Name, LOOPBACK};
 use crate::{
     inet,
-    percpu::{self, MAX_CPUS},
     sched::timer::{self, Expiry, TimerKey},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, Published},
 };
 
 /// The `IFA_F_*` flags of an address.
@@ -163,11 +159,20 @@ pub enum Change {
     DelRoute(Route),
 }
 
-/// Every published change to the configuration, and every change of a
-/// link's carrier, passes here once readers can see it, for netlink route
-/// sockets to announce to their groups. It may run in interrupt context,
-/// so it must not block.
-pub fn announce(_change: &Change) {}
+/// The changes that made `config`, and every change of a link's carrier,
+/// pass here once readers can see them, for netlink route sockets to
+/// announce to their groups. It runs under the lock writers take, which
+/// keeps announcements in the order of the changes, and may run in interrupt
+/// context: it must not block nor change the configuration.
+fn announce(_config: &Config, _changes: &[Change]) {}
+
+/// Announces that link `index` found or lost its carrier.
+pub(super) fn carrier_changed(index: u32) {
+    let published = CONFIG.lock();
+    if let Some(config) = published.current() {
+        announce(config, &[Change::Link(index)]);
+    }
+}
 
 /// The configuration of every interface.
 #[derive(Clone, Default)]
@@ -879,11 +884,7 @@ fn address_routes(link: &Link, address: &Address, up: bool) -> Vec<Route> {
     }
 }
 
-/// The configuration as last published, and the lock writers take.
-static WRITER: IrqSpinLock<Option<Arc<Config>>> = IrqSpinLock::new(None);
-/// Each CPU's copy.
-static SLOTS: [IrqSpinLock<Option<Arc<Config>>>; MAX_CPUS] =
-    [const { IrqSpinLock::new(None) }; MAX_CPUS];
+static CONFIG: Published<Config> = Published::new();
 
 /// Publishes the first configuration, with `lo` down.
 pub(super) fn init(lo: Link) {
@@ -892,30 +893,20 @@ pub(super) fn init(lo: Link) {
         links: vec![lo],
         ..Config::default()
     };
-    publish(&mut WRITER.lock(), config);
-}
-
-fn publish(writer: &mut Option<Arc<Config>>, config: Config) {
-    for slot in &SLOTS {
-        *slot.lock() = Some(Arc::new(config.clone()));
-    }
-    *writer = Some(Arc::new(config));
+    CONFIG.lock().publish(config);
 }
 
 /// The configuration as this CPU sees it.
 pub fn config() -> Arc<Config> {
-    let slot = SLOTS[percpu::this().id].lock().clone();
-    slot.unwrap_or_default()
+    CONFIG.get().unwrap_or_default()
 }
 
 /// Changes the configuration through `edit`, which builds the next one
 /// from the current one. When it fails, nothing changes.
 pub fn change<T>(edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T, Errno> {
-    let (result, changes, effects, deadline) = {
-        let mut writer = WRITER.lock();
-        let Some(current) = writer.as_ref() else {
-            return Err(Errno::ENODEV);
-        };
+    let (result, effects, deadline) = {
+        let mut published = CONFIG.lock();
+        let current = published.current().ok_or(Errno::ENODEV)?;
         let mut draft = Draft {
             config: Config::clone(current),
             changes: Vec::new(),
@@ -927,14 +918,14 @@ pub fn change<T>(edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T,
         }
         draft.config.generation += 1;
         let deadline = draft.config.next_deadline();
-        publish(&mut writer, draft.config);
-        (result, draft.changes, draft.effects, deadline)
+        published.publish(draft.config);
+        if let Some(config) = published.current() {
+            announce(config, &draft.changes);
+        }
+        (result, draft.effects, deadline)
     };
     if let Some(deadline) = deadline {
         arm_expiry(deadline);
-    }
-    for change in &changes {
-        announce(change);
     }
     for effect in effects {
         match effect {
