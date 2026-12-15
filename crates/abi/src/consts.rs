@@ -688,6 +688,7 @@ constants! {
     SO_RCVBUFFORCE = 33;
     SO_PROTOCOL = 38;
     SO_DOMAIN = 39;
+    SO_PEERPIDFD = 77;
 }
 
 /// Socket families, types and message flags. The uapi headers do not carry
