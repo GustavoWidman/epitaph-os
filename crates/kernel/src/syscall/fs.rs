@@ -764,7 +764,7 @@ pub fn memfd_create(name: u64, flags: u32) -> Result {
         (0o777, sealable, Seals::empty())
     };
     let cred = process::cred();
-    let path = crate::fs::memfd(&name, perm, &cred, sealable, seals);
+    let path = crate::fs::memfd(&name, perm, &cred, sealable, seals)?;
     let file = OpenFile::regular(path, OpenFlags::O_RDWR | OpenFlags::O_LARGEFILE)?;
     let cloexec = flags.contains(MemfdFlags::MFD_CLOEXEC);
     Ok(current().thread().files().insert(file, cloexec)? as u64)

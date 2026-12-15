@@ -78,6 +78,10 @@ impl Host for Kernel {
     fn free_pages(&self) -> u64 {
         mm::stats().free_bytes / PAGE_SIZE as u64
     }
+
+    fn total_pages(&self) -> u64 {
+        mm::stats().total_bytes / PAGE_SIZE as u64
+    }
 }
 
 /// Builds the root filesystem from the initramfs, hands the initramfs
@@ -252,26 +256,32 @@ pub fn drop_caches() {
 /// A new memfd: a regular file in a tmpfs mounted nowhere, which prints
 /// as `/memfd:<name>`. With `sealable` it takes seals, starting with
 /// `seals`; otherwise it is sealed against them.
-pub fn memfd(name: &[u8], perm: u32, cred: &Cred, sealable: bool, seals: Seals) -> Path {
+pub fn memfd(
+    name: &[u8],
+    perm: u32,
+    cred: &Cred,
+    sealable: bool,
+    seals: Seals,
+) -> vfs::Result<Path> {
     let (fs, root) = memory_files();
-    let inode = fs.unnamed_file(perm, cred.fsuid, cred.fsgid, sealable, seals);
+    let inode = fs.unnamed_file(perm, cred.fsuid, cred.fsgid, sealable, seals)?;
     let mut full = b"memfd:".to_vec();
     full.extend_from_slice(name);
-    root.unnamed(&full, inode)
+    Ok(root.unnamed(&full, inode))
 }
 
 /// A new file in memory, which prints as `/<name>` and takes no seals: a
 /// shared memory segment.
-pub fn unnamed(name: &[u8], perm: u32, cred: &Cred) -> Path {
+pub fn unnamed(name: &[u8], perm: u32, cred: &Cred) -> vfs::Result<Path> {
     let (fs, root) = memory_files();
-    let inode = fs.unnamed_file(perm, cred.fsuid, cred.fsgid, false, Seals::empty());
-    root.unnamed(name, inode)
+    let inode = fs.unnamed_file(perm, cred.fsuid, cred.fsgid, false, Seals::empty())?;
+    Ok(root.unnamed(name, inode))
 }
 
 /// The tmpfs of the files without a name, and its root.
 fn memory_files() -> &'static (Arc<Tmpfs>, Path) {
     MEMFD.call_once(|| {
-        let fs = Tmpfs::new(MEMFD_DEV, Arc::new(Kernel), 0o1777);
+        let fs = Tmpfs::unlimited(MEMFD_DEV, Arc::new(Kernel), 0o1777);
         let root = vfs().detached(fs.clone());
         (fs, root)
     })

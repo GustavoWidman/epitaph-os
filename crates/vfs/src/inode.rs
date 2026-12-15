@@ -27,6 +27,11 @@ pub trait Host: Send + Sync {
     fn free_pages(&self) -> u64 {
         u64::MAX
     }
+
+    /// How many pages of memory the machine has.
+    fn total_pages(&self) -> u64 {
+        u64::MAX
+    }
 }
 
 /// A device number, as `stat` reports in `st_dev` and `st_rdev`.

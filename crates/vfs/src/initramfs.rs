@@ -142,7 +142,10 @@ fn unpack_entry(
     match entry.file_type {
         CpioType::Directory => dir_times.push((inode, entry.mtime)),
         CpioType::Regular if !entry.data.is_empty() => {
-            inode.write_at(WriteAt::Offset(0), entry.data)?;
+            let (written, _) = inode.write_at(WriteAt::Offset(0), entry.data)?;
+            if written < entry.data.len() {
+                return Err(Errno::ENOSPC);
+            }
             set_mtime(&inode, entry.mtime)?;
         }
         _ => set_mtime(&inode, entry.mtime)?,

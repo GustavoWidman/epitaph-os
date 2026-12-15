@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec::Vec};
 
 use abi::{AtFlags, Errno, FallocFlags, Statfs, Timespec, WatchMask, AT_FDCWD};
 use cred::{Capability, FileCaps, IdKind, FILE_CAPS_XATTR};
-use vfs::{Access, Caller, Dev, FileType, OpenFile, Path, TimeSet, S_ISVTX};
+use vfs::{Access, Caller, Dev, FileType, FsStats, OpenFile, Path, TimeSet, S_ISVTX};
 
 use super::{read_path, with_caller, Result};
 use crate::{
@@ -286,51 +286,40 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
     Ok(0)
 }
 
-const TMPFS_MAGIC: i64 = 0x0102_1994;
-const RAMFS_MAGIC: i64 = 0x8584_58f6;
 const SYSFS_MAGIC: i64 = 0x6265_6572;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
 const MQUEUE_MAGIC: i64 = 0x1980_0202;
+const PIPEFS_MAGIC: i64 = 0x5049_5045;
 const ST_RDONLY: i64 = 1;
 const ST_VALID: i64 = 0x20;
 
 /// What `statfs` reports for the filesystem holding `location`: its own
-/// counts for a disk filesystem, and free memory as the free blocks of the
-/// ones in memory.
+/// counts, or none for one the kernel makes up, such as procfs.
 fn statfs_of(location: &Path) -> Statfs {
-    let dev = location.stat().dev;
     let read_only = if location.read_only() { ST_RDONLY } else { 0 };
     let flags = ST_VALID | read_only | i64::from(location.mount_flags().0);
-    if let Some(stats) = location.filesystem().stats() {
-        return Statfs {
-            f_type: stats.magic,
-            f_bsize: stats.block_size as i64,
-            f_blocks: stats.blocks,
-            f_bfree: stats.free_blocks,
-            f_bavail: stats.available_blocks,
-            f_files: stats.files,
-            f_ffree: stats.free_files,
-            f_fsid: stats.fsid,
-            f_namelen: stats.name_max as i64,
-            f_frsize: stats.block_size as i64,
-            f_flags: flags,
-            f_spare: [0; 4],
-        };
-    }
-    let memory = crate::mm::stats();
-    let page = PAGE_SIZE as u64;
+    let stats = location.filesystem().stats().unwrap_or_else(|| {
+        let dev = location.stat().dev;
+        FsStats {
+            magic: magic_of(location),
+            block_size: PAGE_SIZE as u64,
+            name_max: vfs::NAME_MAX as u64,
+            fsid: [dev as i32, (dev >> 32) as i32],
+            ..FsStats::default()
+        }
+    });
     Statfs {
-        f_type: magic_of(location),
-        f_bsize: page as i64,
-        f_blocks: memory.total_bytes / page,
-        f_bfree: memory.free_bytes / page,
-        f_bavail: memory.free_bytes / page,
-        f_files: memory.total_bytes / page,
-        f_ffree: memory.free_bytes / page,
-        f_fsid: [dev as i32, (dev >> 32) as i32],
-        f_namelen: vfs::NAME_MAX as i64,
-        f_frsize: page as i64,
+        f_type: stats.magic,
+        f_bsize: stats.block_size as i64,
+        f_blocks: stats.blocks,
+        f_bfree: stats.free_blocks,
+        f_bavail: stats.available_blocks,
+        f_files: stats.files,
+        f_ffree: stats.free_files,
+        f_fsid: stats.fsid,
+        f_namelen: stats.name_max as i64,
+        f_frsize: stats.block_size as i64,
         f_flags: flags,
         f_spare: [0; 4],
     }
@@ -341,11 +330,11 @@ pub(super) fn magic_of(location: &Path) -> i64 {
     match (location.filesystem().stats(), location.filesystem_name()) {
         (Some(stats), _) => stats.magic,
         (None, "proc") => PROC_SUPER_MAGIC,
-        (None, "ramfs") => RAMFS_MAGIC,
         (None, "sysfs") => SYSFS_MAGIC,
         (None, "devpts") => DEVPTS_SUPER_MAGIC,
         (None, "mqueue") => MQUEUE_MAGIC,
-        (None, _) => TMPFS_MAGIC,
+        (None, "pipefs") => PIPEFS_MAGIC,
+        (None, _) => 0,
     }
 }
 

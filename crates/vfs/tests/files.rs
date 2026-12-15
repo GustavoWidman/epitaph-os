@@ -476,7 +476,9 @@ fn fallocate_takes_all_its_room_or_none() {
         }
     }
     let fs = Tmpfs::new(Dev::new(0, 9), Arc::new(Tight), 0o755);
-    let inode = fs.unnamed_file(0o600, 0, 0, false, abi::Seals::empty());
+    let inode = fs
+        .unnamed_file(0o600, 0, 0, false, abi::Seals::empty())
+        .unwrap();
     let page = PAGE_SIZE as u64;
     let grow = FallocFlags::empty();
     assert_eq!(inode.fallocate(grow, 0, 5 * page), Err(Errno::ENOSPC));
@@ -554,7 +556,7 @@ fn an_unnamed_file_takes_seals_and_keeps_them() {
     let world = World::new();
     let fs = world.tmpfs(9);
     let root = world.vfs.detached(fs.clone());
-    let inode = fs.unnamed_file(0o777, 0, 0, true, Seals::empty());
+    let inode = fs.unnamed_file(0o777, 0, 0, true, Seals::empty()).unwrap();
     let path = root.unnamed(b"memfd:test", inode.clone());
     assert_eq!(path.name_from(&world.vfs.root()), b"/memfd:test");
     assert!(path.is_unlinked());

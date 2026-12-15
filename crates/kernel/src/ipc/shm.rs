@@ -181,7 +181,7 @@ impl Segments {
         if reserve && size > mm::stats().total_bytes {
             return Err(Errno::ENOMEM);
         }
-        let file = fs::unnamed(format!("SYSV{key:08x}").as_bytes(), flags & 0o777, &cred);
+        let file = fs::unnamed(format!("SYSV{key:08x}").as_bytes(), flags & 0o777, &cred)?;
         let length = i64::try_from(size).map_err(|_| Errno::EINVAL)?;
         OpenFile::regular(file.clone(), OpenFlags::O_RDWR)?.truncate(length)?;
         let segment = Segment {
