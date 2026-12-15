@@ -1,13 +1,17 @@
 //! `fork` and `waitpid`: the status of a child that exits, of one killed by a
-//! signal, `WNOHANG` on a running child and `ECHILD` with none left.
+//! signal, `WNOHANG` on a running child and `ECHILD` with none left. `kill`
+//! finds a child that has exited, and its process group, until it is reaped.
 
 use cases::fail;
+use cases::identity::{expect, must};
+use cases::raw::{call, Sys, ESRCH};
 use cases::sys::{self, Pid};
 
 fn main() {
     exits_with_code();
     killed_by_own_signal();
     wnohang_then_killed();
+    killed_after_exit();
     no_children_left();
 }
 
@@ -59,6 +63,41 @@ fn wnohang_then_killed() {
         fail(format!(
             "child killed with SIGTERM has wait status {status:#x}"
         ));
+    }
+}
+
+fn killed_after_exit() {
+    const P_PID: u64 = 1;
+    const WEXITED_WNOWAIT: u64 = 0x0100_0004;
+    let pid = sys::spawn(|| {
+        must(call(Sys::setpgid, [0; 2]), "setpgid");
+        7
+    });
+    must(
+        call(Sys::waitid, [P_PID, pid as u64, 0, WEXITED_WNOWAIT, 0]),
+        "waitid(WEXITED | WNOWAIT)",
+    );
+    // SAFETY: plain libc call.
+    let kill = |target: Pid, signal: i32| match unsafe { sys::kill(target, signal) } {
+        0 => Ok(0),
+        _ => Err(sys::errno()),
+    };
+    for (target, what) in [(pid, "an exited child"), (-pid, "its process group")] {
+        for signal in [0, sys::SIGTERM, sys::SIGKILL] {
+            must(
+                kill(target, signal),
+                &format!("kill of {what} with signal {signal}"),
+            );
+        }
+    }
+    let status = sys::wait(pid);
+    if sys::exit_code(status) != Some(7) {
+        fail(format!(
+            "a child killed after it exited 7 has wait status {status:#x}"
+        ));
+    }
+    for target in [pid, -pid] {
+        expect(kill(target, 0), Err(ESRCH), "kill of a reaped child");
     }
 }
 

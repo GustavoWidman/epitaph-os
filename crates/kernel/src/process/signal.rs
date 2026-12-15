@@ -251,12 +251,13 @@ pub fn send_thread(task: &Arc<Task>, info: Siginfo) -> Result<(), Errno> {
 
 /// Sends `info` to every process in group `pgid` that the caller may
 /// signal; `ESRCH` if there is none, `EPERM` if it may signal none.
-/// No `info` sends nothing and only checks.
+/// No `info` sends nothing and only checks. A process that has ended is
+/// there until its parent reaps it, and takes a signal without effect.
 pub fn send_group(pgid: Pid, info: Option<Siginfo>, check: bool) -> Result<(), Errno> {
     let signal = info.as_ref().map_or(Signal(0), signal_of);
     let (mut found, mut sent, mut result) = (false, false, Ok(()));
     super::for_each(|process| {
-        if process.group().pgid != pgid || matches!(process.life(), Life::Zombie(_)) {
+        if process.group().pgid != pgid {
             return;
         }
         found = true;
@@ -276,15 +277,12 @@ pub fn send_group(pgid: Pid, info: Option<Siginfo>, check: bool) -> Result<(), E
 }
 
 /// `kill(-1, ...)`: every process but init and the caller that the caller
-/// may signal. `ESRCH` when there is no other.
+/// may signal. `ESRCH` when there is no other, not even one to be reaped.
 pub fn send_all(info: Option<Siginfo>) -> Result<(), Errno> {
     let caller = current().process().pid();
     let mut others = false;
     super::for_each(|process| {
-        if process.pid() > 1
-            && process.pid() != caller
-            && !matches!(process.life(), Life::Zombie(_))
-        {
+        if process.pid() > 1 && process.pid() != caller {
             others = true;
             if let Some(info) = info.filter(|info| may_signal(process, signal_of(info))) {
                 let _ = send_process(process, info);
