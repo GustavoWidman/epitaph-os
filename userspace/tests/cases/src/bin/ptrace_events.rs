@@ -119,7 +119,7 @@ fn vforks() {
 /// Threads are traced and end each on their own.
 fn threads() {
     let pid = traced(O_TRACECLONE | O_TRACEEXIT, || {
-        let thread = thread::spawn(|| own_tid());
+        let thread = thread::spawn(own_tid);
         thread.join().map_or(1, |tid| c_int::from(tid == own_tid()))
     });
     go_on(pid, 0);
