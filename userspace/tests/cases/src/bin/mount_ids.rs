@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 
 use cases::identity::{become_user, expect};
+use cases::idmapped_mounts::{mount_with, owners};
 use cases::namespaces::{inside, mount, mount_at, must, umount, unshare};
 use cases::raw::{at, call, text, Sys, CWD, EFAULT, EINVAL, ENOENT, EOVERFLOW, EPERM};
 
@@ -20,6 +21,9 @@ const MNT_OPTS: u64 = 0x80;
 const FS_SUBTYPE: u64 = 0x100;
 const SB_SOURCE: u64 = 0x200;
 const OPT_ARRAY: u64 = 0x400;
+const MNT_UIDMAP: u64 = 0x2000;
+const MNT_GIDMAP: u64 = 0x4000;
+const ATTR_IDMAP: u64 = 0x10_0000;
 
 const ROOT: u64 = u64::MAX;
 const REVERSE: u64 = 1;
@@ -179,6 +183,20 @@ fn options() {
     must(umount(&made, 0), "umount");
 }
 
+/// Whose the files of an ID-mapped mount are.
+fn mapped() {
+    let (one, other) = (path("made"), path("other"));
+    mount_with(&one, &other, &owners());
+    let found = stat(id(&other), MNT_BASIC | MNT_UIDMAP | MNT_GIDMAP);
+    let all = MNT_BASIC | MNT_UIDMAP | MNT_GIDMAP;
+    expect(found.mask(), all, "what there is");
+    expect(found.word(64), ATTR_IDMAP, "its attributes");
+    expect((found.half(152), found.half(160)), (1, 1), "the ranges");
+    expect(found.text(156), "0 10000 1000", "its users");
+    expect(found.text(164), "0 10000 1000", "its groups");
+    must(umount(&other, 0), "umount");
+}
+
 fn shared() {
     let (one, other) = (path("made"), path("other"));
     must(mount("none", &one, "tmpfs", 0), "a tmpfs");
@@ -313,6 +331,7 @@ fn main() {
         }
         described();
         options();
+        mapped();
         shared();
         listed();
         refused();
