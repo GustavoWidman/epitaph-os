@@ -55,12 +55,12 @@ pub(super) fn timespec(duration: Duration) -> Timespec {
 }
 
 /// A user `timespec` as a duration, `EINVAL` when out of range.
-pub(super) fn read_duration(address: u64) -> Result<Duration> {
+pub(crate) fn read_duration(address: u64) -> Result<Duration> {
     duration(uaccess::read(address)?)
 }
 
 /// [`read_duration`] of a `timespec` that is here.
-pub(super) fn duration(spec: Timespec) -> Result<Duration> {
+pub(crate) fn duration(spec: Timespec) -> Result<Duration> {
     if spec.tv_sec < 0 || !(0..1_000_000_000).contains(&spec.tv_nsec) {
         return Err(Errno::EINVAL);
     }
@@ -246,6 +246,6 @@ pub fn restart_syscall() -> Result {
 }
 
 /// The monotonic instant a relative timeout ends at.
-pub(super) fn deadline_after(timeout: Duration) -> Instant {
+pub(crate) fn deadline_after(timeout: Duration) -> Instant {
     time::now() + timeout
 }

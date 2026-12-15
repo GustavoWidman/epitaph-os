@@ -1,5 +1,5 @@
 //! Futexes: threads sleep on a 32-bit word of user memory until another
-//! thread wakes the word.
+//! thread wakes the word, or leave a watcher to be woken in their place.
 //!
 //! A word is known by a key. A private futex, or any word in a private
 //! mapping, is the pair of its address space and its address; a word in a
@@ -13,6 +13,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use abi::{futex::*, Errno, Pod};
+use vfs::{PollEvents, Watcher};
 
 use crate::{
     mm::VirtAddr,
@@ -48,14 +49,37 @@ impl Key {
     }
 }
 
-/// What a waiting thread and the threads that wake or move it share.
-struct Ticket {
-    task: Arc<Task>,
+/// Whom a wake reaches.
+enum Sleeper {
+    /// A thread that sleeps until then.
+    Task(Arc<Task>),
+    /// What a thread left to wait for it.
+    Watcher(Arc<dyn Watcher>),
+}
+
+/// What a waiter and the threads that wake or move it share.
+pub struct Ticket {
+    sleeper: Sleeper,
     /// The bucket the waiter is in, which `requeue` changes under both
     /// buckets' locks.
     bucket: AtomicUsize,
     /// Cleared, under the bucket's lock, when a waker takes the waiter out.
     queued: AtomicBool,
+}
+
+impl Ticket {
+    fn new(sleeper: Sleeper, key: Key) -> Arc<Ticket> {
+        Arc::new(Ticket {
+            sleeper,
+            bucket: AtomicUsize::new(key.bucket()),
+            queued: AtomicBool::new(true),
+        })
+    }
+
+    /// Whether no wake has reached it, as long as nobody takes it out.
+    pub fn is_queued(&self) -> bool {
+        self.queued.load(Ordering::Acquire)
+    }
 }
 
 struct Waiter {
@@ -107,31 +131,14 @@ pub fn wait(
     bitset: u32,
     deadline: Deadline,
 ) -> Result<u64, Errno> {
-    if bitset == 0 {
-        return Err(Errno::EINVAL);
-    }
-    let bucket = key.bucket();
-    let ticket = Arc::new(Ticket {
-        task: sched::current(),
-        bucket: AtomicUsize::new(bucket),
-        queued: AtomicBool::new(true),
-    });
-    {
-        // The word is read under the lock a waker takes, so a waker that
-        // changes it and then wakes cannot slip in between.
-        let mut waiters = WAITERS[bucket].lock();
-        if read_word(address)? != expected {
-            return Err(Errno::EAGAIN);
-        }
-        waiters.push(Waiter {
-            key,
-            bitset,
-            ticket: ticket.clone(),
-        });
-    }
-    wall::sleep_until_woken(deadline, || {
-        !ticket.queued.load(Ordering::Acquire) || signal::pending()
-    });
+    let ticket = enqueue(
+        address,
+        key,
+        expected,
+        bitset,
+        Sleeper::Task(sched::current()),
+    )?;
+    wall::sleep_until_woken(deadline, || !ticket.is_queued() || signal::pending());
     if !dequeue(&ticket) {
         Ok(0)
     } else if signal::pending() {
@@ -169,32 +176,14 @@ pub fn wait_any(words: &[Wanted], deadline: Deadline) -> Result<u64, Errno> {
         last
     };
     for word in words {
-        let bucket = word.key.bucket();
-        let ticket = Arc::new(Ticket {
-            task: sched::current(),
-            bucket: AtomicUsize::new(bucket),
-            queued: AtomicBool::new(true),
-        });
-        let mut waiters = WAITERS[bucket].lock();
-        let holds = read_word(word.address).and_then(|value| match value == word.expected {
-            true => Ok(()),
-            false => Err(Errno::EAGAIN),
-        });
-        if let Err(error) = holds {
-            drop(waiters);
-            return leave(&tickets).ok_or(error);
+        let sleeper = Sleeper::Task(sched::current());
+        match enqueue(word.address, word.key, word.expected, MATCH_ANY, sleeper) {
+            Ok(ticket) => tickets.push(ticket),
+            Err(error) => return leave(&tickets).ok_or(error),
         }
-        waiters.push(Waiter {
-            key: word.key,
-            bitset: MATCH_ANY,
-            ticket: ticket.clone(),
-        });
-        drop(waiters);
-        tickets.push(ticket);
     }
     wall::sleep_until_woken(deadline, || {
-        let woken = |ticket: &Arc<Ticket>| !ticket.queued.load(Ordering::Acquire);
-        tickets.iter().any(woken) || signal::pending()
+        tickets.iter().any(|ticket| !ticket.is_queued()) || signal::pending()
     });
     match leave(&tickets) {
         Some(index) => Ok(index),
@@ -203,13 +192,52 @@ pub fn wait_any(words: &[Wanted], deadline: Deadline) -> Result<u64, Errno> {
     }
 }
 
+/// Has `watcher` woken as [`wait`] would be, without waiting. It stays in the
+/// queue until then or until [`dequeue`] takes it out.
+pub fn enlist(
+    address: u64,
+    key: Key,
+    expected: u32,
+    bitset: u32,
+    watcher: Arc<dyn Watcher>,
+) -> Result<Arc<Ticket>, Errno> {
+    enqueue(address, key, expected, bitset, Sleeper::Watcher(watcher))
+}
+
+/// Puts `sleeper` in the queue, unless the word at `address` does not hold
+/// `expected`.
+fn enqueue(
+    address: u64,
+    key: Key,
+    expected: u32,
+    bitset: u32,
+    sleeper: Sleeper,
+) -> Result<Arc<Ticket>, Errno> {
+    if bitset == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let ticket = Ticket::new(sleeper, key);
+    // The word is read under the lock a waker takes, so a waker that changes
+    // it and then wakes cannot slip in between.
+    let mut waiters = WAITERS[key.bucket()].lock();
+    if read_word(address)? != expected {
+        return Err(Errno::EAGAIN);
+    }
+    waiters.push(Waiter {
+        key,
+        bitset,
+        ticket: ticket.clone(),
+    });
+    Ok(ticket)
+}
+
 /// Takes a waiter that stopped waiting out of its bucket, and reports
 /// whether it was still there, which means no wake took it.
-fn dequeue(ticket: &Arc<Ticket>) -> bool {
+pub fn dequeue(ticket: &Arc<Ticket>) -> bool {
     loop {
         let bucket = ticket.bucket.load(Ordering::Acquire);
         let mut waiters = WAITERS[bucket].lock();
-        if !ticket.queued.load(Ordering::Acquire) {
+        if !ticket.is_queued() {
             return false;
         }
         if ticket.bucket.load(Ordering::Acquire) != bucket {
@@ -248,7 +276,10 @@ fn wake_locked(waiters: &mut Vec<Waiter>, key: Key, count: u32, bitset: u32) -> 
         if waiter.key == key && waiter.bitset & bitset != 0 {
             let waiter = waiters.remove(index);
             waiter.ticket.queued.store(false, Ordering::Release);
-            sched::wake(&waiter.ticket.task);
+            match &waiter.ticket.sleeper {
+                Sleeper::Task(task) => sched::wake(task),
+                Sleeper::Watcher(watcher) => watcher.clone().wake(PollEvents::IN),
+            }
             woken += 1;
         } else {
             index += 1;
