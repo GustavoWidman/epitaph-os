@@ -60,8 +60,8 @@ use core::{
 use abi::{Errno, Timespec};
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
-    Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, Page, RenameMode,
-    SetAttr, TimeSet, WriteAt, PAGE_SIZE, XATTR_CREATE, XATTR_REPLACE,
+    Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, Page, PageSet,
+    RenameMode, SetAttr, TimeSet, WriteAt, PAGE_SIZE, XATTR_CREATE, XATTR_REPLACE,
 };
 
 use crate::{
@@ -541,7 +541,7 @@ impl Shared {
             dropped += node.pages.reclaim(want - dropped, &|index| {
                 node.dirty
                     .try_lock()
-                    .is_none_or(|dirty| dirty.contains(&index))
+                    .is_none_or(|dirty| dirty.contains(index))
             });
         }
         drop(nodes);
@@ -1031,11 +1031,11 @@ struct Node {
     mtime: SpinLock<Option<ext4::Time>>,
     pages: Pages,
     /// Pages changed since the disk had them.
-    dirty: SpinLock<BTreeSet<u64>>,
+    dirty: SpinLock<PageSet>,
     /// Dirty pages whose blocks are holes, each with a block reserved:
     /// writeback gives them blocks, in runs as long as the file's dirty
     /// pages allow.
-    delayed: SpinLock<BTreeSet<u64>>,
+    delayed: SpinLock<PageSet>,
     /// Held across a writeback of the file, so `fsync` waits for one
     /// another caller started, and a truncate does not free blocks a
     /// writeback is writing.
@@ -1080,8 +1080,8 @@ impl Node {
             raw: SpinLock::new(raw),
             mtime: SpinLock::new(None),
             pages: Pages::new(),
-            dirty: SpinLock::new(BTreeSet::new()),
-            delayed: SpinLock::new(BTreeSet::new()),
+            dirty: SpinLock::new(PageSet::new()),
+            delayed: SpinLock::new(PageSet::new()),
             writeback: Mutex::new(()),
             changed: AtomicU64::new(0),
             data_changed: AtomicU64::new(0),
@@ -1147,10 +1147,7 @@ impl Node {
 
     /// Counts the pages of `range` as changed since the disk had them.
     fn mark_dirty(&self, range: Range<u64>) {
-        let added = {
-            let mut dirty = self.dirty.lock();
-            range.filter(|&index| dirty.insert(index)).count()
-        };
+        let added = self.dirty.lock().insert(range);
         DIRTY.fetch_add(added, Ordering::Relaxed);
         self.listed();
     }
@@ -1165,28 +1162,14 @@ impl Node {
     /// Forgets the dirty pages in `range`, which a truncate or a punched
     /// hole cut, and the blocks reserved for them.
     fn forget_dirty(&self, range: Range<u64>) {
-        let gone = {
-            let mut dirty = self.dirty.lock();
-            let gone: Vec<u64> = dirty.range(range.clone()).copied().collect();
-            for index in &gone {
-                dirty.remove(index);
-            }
-            gone.len()
-        };
+        let gone = self.dirty.lock().remove(range.clone());
         DIRTY.fetch_sub(gone, Ordering::Relaxed);
         self.forget_delayed(range);
     }
 
     /// Gives back the blocks reserved for the delayed pages in `range`.
     fn forget_delayed(&self, range: Range<u64>) {
-        let gone = {
-            let mut delayed = self.delayed.lock();
-            let gone: Vec<u64> = delayed.range(range).copied().collect();
-            for index in &gone {
-                delayed.remove(index);
-            }
-            gone.len()
-        };
+        let gone = self.delayed.lock().remove(range);
         self.shared.unreserve(gone as u64);
     }
 
@@ -1219,24 +1202,13 @@ impl Node {
         self.write_protect(&indexes);
         let pages_end = self.file_pages();
         // Runs of consecutive dirty pages inside the file.
-        let mut ranges: Vec<Range<u64>> = Vec::new();
-        for &index in indexes.iter().filter(|&&index| index < pages_end) {
-            match ranges.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => ranges.push(index..index + 1),
-            }
-        }
-        let delayed: Vec<u64> = {
-            let mut set = self.delayed.lock();
-            let mut taken = Vec::new();
-            for range in &ranges {
-                let inside: Vec<u64> = set.range(range.clone()).copied().collect();
-                for index in inside {
-                    set.remove(&index);
-                    taken.push(index);
-                }
-            }
-            taken
+        let ranges: Vec<Range<u64>> = indexes.runs(0..pages_end).collect();
+        let promised: usize = {
+            let mut delayed = self.delayed.lock();
+            ranges
+                .iter()
+                .map(|range| delayed.remove(range.clone()))
+                .sum()
         };
         let mut runs = Vec::new();
         let mut result = Ok(());
@@ -1255,11 +1227,14 @@ impl Node {
                 *self.raw.lock() = raw;
             }
         }
-        self.shared.unreserve(delayed.len() as u64);
+        self.shared.unreserve(promised as u64);
         if let Err(err) = result {
             // The pages stay dirty, for a later try.
-            self.dirty.lock().extend(indexes.iter().copied());
-            DIRTY.fetch_add(indexes.len(), Ordering::Relaxed);
+            let mut dirty = self.dirty.lock();
+            let before = dirty.len();
+            dirty.union(&indexes);
+            DIRTY.fetch_add(dirty.len() - before, Ordering::Relaxed);
+            drop(dirty);
             self.listed();
             return Err(err);
         }
@@ -1271,7 +1246,7 @@ impl Node {
             fresh |= run.unwritten;
             for at in 0..run.len {
                 let index = run.logical + at;
-                if !indexes.contains(&index) {
+                if !indexes.contains(index) {
                     continue;
                 }
                 let Lookup::Ready(page) = self.pages.get(index) else {
@@ -1303,14 +1278,14 @@ impl Node {
 
     /// Drops every clean page no one holds or maps; returns how many.
     fn drop_clean(&self) -> usize {
-        let keep = |index| self.dirty.lock().contains(&index);
+        let keep = |index| self.dirty.lock().contains(index);
         self.pages.reclaim(usize::MAX, &keep)
     }
 
     /// Maps the pages of `indexes` read-only in every shared mapping, so
     /// a store after writeback cleaned them faults and marks them dirty
     /// again.
-    fn write_protect(&self, indexes: &BTreeSet<u64>) {
+    fn write_protect(&self, indexes: &PageSet) {
         if self.writable_maps.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -1559,16 +1534,16 @@ impl Node {
     /// Reserves a block for each page of `range` whose block is a hole and
     /// has none reserved yet, or fails with `ENOSPC`; writeback gives
     /// them blocks. Returns the pages it reserved for.
-    fn delay(&self, range: Range<u64>) -> Result<Vec<u64>, Errno> {
+    fn delay(&self, range: Range<u64>) -> Result<PageSet, Errno> {
         let raw = self.raw();
         let fs = self.shared.fs.read();
-        let mut holes = Vec::new();
+        let mut holes = PageSet::new();
         let mut index = range.start;
         while index < range.end {
             let mapping = fs.map(&raw, index).map_err(report)?;
             let len = mapping.len.clamp(1, range.end - index);
             if mapping.physical.is_none() {
-                holes.extend(index..index + len);
+                holes.insert(index..index + len);
             }
             index += len;
         }
@@ -1576,20 +1551,20 @@ impl Node {
             return Ok(holes);
         }
         let mut delayed = self.delayed.lock();
-        holes.retain(|index| !delayed.contains(index));
+        for run in delayed.runs(range) {
+            holes.remove(run);
+        }
         self.shared.reserve(&fs, holes.len() as u64)?;
-        delayed.extend(holes.iter().copied());
+        delayed.union(&holes);
         Ok(holes)
     }
 
-    /// Gives back the reservations of `indexes`, delayed pages that no
-    /// write dirtied.
-    fn forget_reserved(&self, indexes: impl Iterator<Item = u64>) {
-        let gone = {
-            let mut delayed = self.delayed.lock();
-            indexes.filter(|index| delayed.remove(index)).count()
-        };
-        self.shared.unreserve(gone as u64);
+    /// Gives back the reservations of the pages of `reserved` from `first`
+    /// on, delayed pages that no write dirtied.
+    fn forget_reserved(&self, reserved: &PageSet, first: u64) {
+        for run in reserved.runs(first..u64::MAX) {
+            self.forget_delayed(run);
+        }
     }
 
     /// Zeroes file bytes `start..end`, which lie in one page, in the page
@@ -1618,7 +1593,7 @@ impl Node {
             .map_err(report)?
             .physical
             .is_some();
-        if mapped || self.delayed.lock().contains(&index) {
+        if mapped || self.delayed.lock().contains(index) {
             self.mark_dirty(index..index + 1);
         }
         Ok(())
@@ -1825,7 +1800,7 @@ impl Inode for Node {
         self.uninline()?;
         let old_size = self.size();
         let (first, last) = (offset / PAGE, (end - 1) / PAGE);
-        let delayed = self.delay(first..last + 1)?;
+        let reserved = self.delay(first..last + 1)?;
         // The pages are held until they are dirty, so reclaim cannot drop
         // them in between, and filled before the size covers them, so a
         // reader never sees a page this write has not reached.
@@ -1891,7 +1866,7 @@ impl Inode for Node {
         let end = offset + written as u64;
         // Pages past what the write reached keep no reservation it made.
         let reached = end.div_ceil(PAGE);
-        self.forget_reserved(delayed.into_iter().filter(|&index| index >= reached));
+        self.forget_reserved(&reserved, reached);
         if written == 0 {
             result?;
             return Err(Errno::EFAULT);
@@ -1996,7 +1971,7 @@ impl Inode for Node {
             }
             runs
         };
-        self.forget_reserved(reserved.into_iter());
+        self.forget_reserved(&reserved, first);
         let runs = runs.map_err(report)?;
         let device = &self.shared.device;
         let mut batch = Batch::new(device);
@@ -2078,7 +2053,7 @@ impl Inode for Node {
     }
 
     fn page_writable(&self, index: u64) -> bool {
-        self.dirty.lock().contains(&index)
+        self.dirty.lock().contains(index)
     }
 
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {

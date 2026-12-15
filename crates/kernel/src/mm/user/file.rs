@@ -6,11 +6,11 @@
 //! write; a shared mapping maps it writable, so its writes are the file's
 //! contents.
 
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use abi::Errno;
-use vfs::{Inode, Page, Path};
+use vfs::{Inode, Page, PageSet, Path};
 
 use super::{
     object::{shared_ref, zero_page},
@@ -161,7 +161,7 @@ impl AddressSpace {
     /// Maps the pages of `indexes` of `inode` read-only in every shared
     /// mapping of it here, so the next store to one faults and readies it
     /// again: writeback calls it before it writes the pages.
-    pub fn write_protect_file(&mut self, inode: &Arc<dyn Inode>, indexes: &BTreeSet<u64>) {
+    pub fn write_protect_file(&mut self, inode: &Arc<dyn Inode>, indexes: &PageSet) {
         let mut batch = tlb::Batch::new(self.root());
         for vma in self.vmas() {
             let Backing::Object { object, first_page } = &vma.backing else {
@@ -175,7 +175,7 @@ impl AddressSpace {
                 continue;
             }
             let pages = (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
-            for &index in indexes.range(*first_page..first_page + pages) {
+            for index in indexes.runs(*first_page..first_page + pages).flatten() {
                 let virt =
                     VirtAddr::new(vma.start.as_u64() + (index - first_page) * PAGE_SIZE as u64);
                 if let Some((_, flags)) = paging::query(self.root(), virt) {
