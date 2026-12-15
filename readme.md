@@ -75,7 +75,8 @@ release kernels under qemu's emulator, which flatters nobody in particular.
 nix develop
 
 # build the image and boot it, serial console on this terminal.
-# `poweroff -f` in the guest powers it off, ctrl-c here kills qemu
+# `poweroff -f` in the guest powers it off, ctrl-a x kills qemu, and
+# ctrl-a b then t lists what every task is doing
 cargo xtask run x86_64
 cargo xtask run aarch64 --smp 2
 

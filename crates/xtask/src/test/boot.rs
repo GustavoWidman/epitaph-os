@@ -15,7 +15,7 @@ use super::protocol::{self, End, Suite};
 use super::report::Raw;
 use crate::commands::{
     linux_command, prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test,
-    scaled, spawn_stderr_reader, spawn_stdout_reader, QemuOutput,
+    scaled, spawn_stderr_reader, spawn_stdout_reader, QemuOutput, HEADLESS,
 };
 use crate::disk::{self, disk_image_path};
 use crate::platform::Target;
@@ -143,7 +143,7 @@ impl Session {
             )?,
         };
         command
-            .args(["-display", "none", "-no-reboot"])
+            .args(HEADLESS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

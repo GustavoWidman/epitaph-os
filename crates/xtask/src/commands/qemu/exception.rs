@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::command::{
-    prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled, DEFAULT_MEMORY,
+    prepare_firmware_vars, prepare_runtime_image, qemu_command, scaled, DEFAULT_MEMORY, HEADLESS,
 };
 use super::output::{
     qemu_output_text, spawn_stderr_reader, spawn_stdout_reader, stop_qemu, stop_spawned_qemu,
@@ -107,10 +107,7 @@ fn test_qemu_gdbstub_exception(
         DEFAULT_MEMORY,
         case.cpus,
     )?;
-    command.args([
-        "-display",
-        "none",
-        "-no-reboot",
+    command.args(HEADLESS).args([
         "-no-shutdown",
         "-gdb",
         &format!("tcp:127.0.0.1:{}", gdbstub_addr.port()),
