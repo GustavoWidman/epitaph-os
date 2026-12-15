@@ -13,7 +13,7 @@ use super::{
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
     ExitStatus, Life, Process,
 };
-use crate::{futex, kprintln, mm::user, sched, terminal::job};
+use crate::{futex, ipc::sem::Undo, kprintln, mm::user, sched, terminal::job};
 
 /// `exit_group`: ends every thread of the calling process. The process
 /// ends with `status` unless it is already ending with another.
@@ -55,19 +55,23 @@ pub fn exit_thread(status: ExitStatus) -> ! {
             }
         }
         thread.finish_vfork();
-        let released = {
+        let (released, undo) = {
             let mut resources = thread.resources.lock();
-            (
+            let released = (
                 resources.mm.take(),
                 resources.files.take(),
                 resources.fs.take(),
-            )
+            );
+            (released, resources.undo.take())
         };
         user::deactivate();
         if let Some(mm) = &mm {
             process.leave_memory(mm);
         }
         drop((released, mm));
+        if let Some(undo) = undo {
+            Undo::leave(undo, process.pid());
+        }
 
         let last = process.remove_thread(current.task(), thread);
         thread.finish_end();

@@ -27,7 +27,7 @@ use crate::{
 static VFS: Once<Vfs> = Once::new();
 /// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
 static DEVFS: Once<Arc<Tmpfs>> = Once::new();
-/// The tmpfs that holds every memfd, and its root.
+/// The tmpfs that holds every memfd and shared memory segment, and its root.
 static MEMFD: Once<(Arc<Tmpfs>, Path)> = Once::new();
 /// The device numbers of mounts after the root and devtmpfs.
 static NEXT_MINOR: AtomicU32 = AtomicU32::new(16);
@@ -227,13 +227,26 @@ pub fn drop_caches() {
 /// as `/memfd:<name>`. With `sealable` it takes seals, starting with
 /// `seals`; otherwise it is sealed against them.
 pub fn memfd(name: &[u8], perm: u32, cred: &Cred, sealable: bool, seals: Seals) -> Path {
-    let (fs, root) = MEMFD.call_once(|| {
-        let fs = Tmpfs::new(MEMFD_DEV, Arc::new(Kernel), 0o1777);
-        let root = vfs().detached(fs.clone());
-        (fs, root)
-    });
+    let (fs, root) = memory_files();
     let inode = fs.unnamed_file(perm, cred.fsuid, cred.fsgid, sealable, seals);
     let mut full = b"memfd:".to_vec();
     full.extend_from_slice(name);
     root.unnamed(&full, inode)
+}
+
+/// A new file in memory, which prints as `/<name>` and takes no seals: a
+/// shared memory segment.
+pub fn unnamed(name: &[u8], perm: u32, cred: &Cred) -> Path {
+    let (fs, root) = memory_files();
+    let inode = fs.unnamed_file(perm, cred.fsuid, cred.fsgid, false, Seals::empty());
+    root.unnamed(name, inode)
+}
+
+/// The tmpfs of the files without a name, and its root.
+fn memory_files() -> &'static (Arc<Tmpfs>, Path) {
+    MEMFD.call_once(|| {
+        let fs = Tmpfs::new(MEMFD_DEV, Arc::new(Kernel), 0o1777);
+        let root = vfs().detached(fs.clone());
+        (fs, root)
+    })
 }

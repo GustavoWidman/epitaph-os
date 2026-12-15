@@ -8,7 +8,10 @@ use abi::ProtFlags;
 use vfs::ahead::Nearby;
 
 use super::{layout::STACK_GUARD, Access, MemoryObject};
-use crate::mm::{VirtAddr, PAGE_SIZE};
+use crate::{
+    ipc::shm::Attachment,
+    mm::{VirtAddr, PAGE_SIZE},
+};
 
 /// Who may do what with a mapping, with the `PROT_*` bit values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +74,9 @@ pub enum VmaName {
     /// The data page the vDSO reads, `[vvar]`.
     Vvar,
     Path(Arc<[u8]>),
+    /// Counts the mapping with the shared memory segment it maps. The file
+    /// behind that names it.
+    Segment(Attachment),
 }
 
 /// What a program asked of a mapping with the flags of `mmap`, `madvise`,

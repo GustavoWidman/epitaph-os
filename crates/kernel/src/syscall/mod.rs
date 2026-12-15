@@ -11,6 +11,7 @@ mod filter;
 mod fs;
 mod futex;
 mod inet;
+mod ipc;
 mod link;
 mod mm;
 mod net;
@@ -234,6 +235,18 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::timer_gettime => timers::timer_gettime(a0 as i32, a1),
         Sysno::timer_getoverrun => timers::timer_getoverrun(a0 as i32),
         Sysno::timer_delete => timers::timer_delete(a0 as i32),
+        Sysno::shmget => ipc::shmget(a0 as i32, a1, a2 as u32),
+        Sysno::shmat => ipc::shmat(a0 as i32, a1, a2 as u32),
+        Sysno::shmdt => ipc::shmdt(a0),
+        Sysno::shmctl => ipc::shmctl(a0 as i32, a1 as i32, a2),
+        Sysno::semget => ipc::semget(a0 as i32, a1 as i32, a2 as u32),
+        Sysno::semop => ipc::semop(a0 as i32, a1, a2 as u32),
+        Sysno::semtimedop => ipc::semtimedop(a0 as i32, a1, a2 as u32, a3),
+        Sysno::semctl => ipc::semctl(personality, a0 as i32, a1 as i32, a2 as i32, a3),
+        Sysno::msgget => ipc::msgget(a0 as i32, a1 as u32),
+        Sysno::msgsnd => ipc::msgsnd(a0 as i32, a1, a2, a3 as u32),
+        Sysno::msgrcv => ipc::msgrcv(a0 as i32, a1, a2, a3 as i64, a4 as u32),
+        Sysno::msgctl => ipc::msgctl(a0 as i32, a1 as i32, a2),
         Sysno::poll => poll::poll(a0, a1, a2 as i32),
         Sysno::ppoll => poll::ppoll(a0, a1, a2, a3, a4),
         Sysno::epoll_create1 => event::epoll_create1(a0 as u32),
