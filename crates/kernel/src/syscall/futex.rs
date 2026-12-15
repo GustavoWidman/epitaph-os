@@ -11,7 +11,7 @@ use super::{
 use crate::{
     futex::{self, Key, Wanted, MATCH_ANY},
     namespace::Clock,
-    process::current,
+    process::{current, work},
     time::wall::Deadline,
     uaccess,
 };
@@ -51,7 +51,7 @@ pub fn futex(address: u64, op: u32, val: u32, timeout: u64, address2: u64, val3:
                 }
                 timeout => absolute_deadline(timeout, realtime)?,
             };
-            futex::wait(address, key, val, bitset, deadline)
+            work::through(|| futex::wait(address, key, val, bitset, deadline))
         }
         FUTEX_WAKE => futex::wake(key, val, MATCH_ANY),
         FUTEX_WAKE_BITSET => futex::wake(key, val, val3),

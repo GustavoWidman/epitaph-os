@@ -22,7 +22,7 @@ use crate::{
     fs::vfs,
     inotify::Inotify,
     namespace::Clock,
-    process::{self, current, signal::Restart},
+    process::{self, current, signal::Restart, work},
     signalfd::SignalFd,
     time::Instant,
     timerfd::{Base, Setting, TimerFd},
@@ -176,9 +176,11 @@ fn wait(
             other => Some(other),
         }
     };
-    let ready = epoll
-        .head()
-        .wait(PollEvents::IN, deadline, Restart::Never, harvest)?;
+    let ready = work::through(|| {
+        epoll
+            .head()
+            .wait(PollEvents::IN, deadline, Restart::Never, harvest)
+    })?;
     ready.unwrap_or(Ok(0))
 }
 

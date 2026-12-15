@@ -16,6 +16,7 @@ use crate::{
     process::{
         current,
         signal::{self, Restart, UNBLOCKABLE},
+        work,
     },
     sched, time,
     time::Instant,
@@ -68,7 +69,8 @@ fn wait(targets: &mut [Target], deadline: Option<Instant>) -> Result<u64> {
             Some(head)
         })
         .collect();
-    let result = poll::block(deadline, Some(Restart::NoHandler), || scan(targets));
+    let result =
+        work::through(|| poll::block(deadline, Some(Restart::NoHandler), || scan(targets)));
     for head in &heads {
         head.unwatch(&watcher);
     }

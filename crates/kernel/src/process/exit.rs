@@ -11,7 +11,7 @@ use super::{
     alarm::Setting,
     current, release,
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
-    ExitStatus, Life, Process,
+    work, ExitStatus, Life, Process,
 };
 use crate::{futex, log, mm::user, sched, terminal::job};
 
@@ -37,6 +37,8 @@ pub fn exit_group(status: ExitStatus) -> ! {
 /// process, with the group's exit status if it has one and `status`
 /// otherwise, leaving a zombie for the parent.
 pub fn exit_thread(status: ExitStatus) -> ! {
+    work::finish();
+    end_jobs();
     {
         let current = current();
         let thread = current.thread();
@@ -101,6 +103,20 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         }
     }
     sched::exit()
+}
+
+/// Ends what workers do for the calling thread, and the workers with the
+/// last thread, while there is an address space and files to end it with.
+fn end_jobs() {
+    let current = current();
+    let process = current.process();
+    let Some(workers) = process.workers.get() else {
+        return;
+    };
+    workers.abandon(current.task());
+    if process.with_threads(|threads| threads.len()) == 1 {
+        workers.close();
+    }
 }
 
 /// Ends every other process of the pid namespace whose first one `process`,

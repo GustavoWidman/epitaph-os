@@ -182,6 +182,11 @@ impl Thread {
         self.cred.replace(new)
     }
 
+    /// Acts with `cred` for a while, without being counted as another user.
+    pub(super) fn act_as(&self, cred: Arc<Cred>) {
+        drop(self.cred.replace(cred));
+    }
+
     /// Whether `execve` gives the thread no privileges it does not have.
     pub fn no_new_privs(&self) -> bool {
         self.no_new_privs.load(Ordering::Relaxed)

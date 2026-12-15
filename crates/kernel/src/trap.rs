@@ -17,6 +17,7 @@ use crate::{
     process::{
         self,
         signal::{self, Restart, BUS_ADRERR, SEGV_ACCERR, SEGV_MAPERR},
+        work,
     },
     profile::{self, Work},
     sched,
@@ -92,6 +93,7 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>) {
             return;
         }
         CurrentArch::cpu().enable_interrupts();
+        work::run();
         // What cannot be settled waits until the group uses more.
         let _ = memory::settle();
         signal::deliver(frame, restart.take());

@@ -5,12 +5,11 @@ use core::{sync::atomic::Ordering, time::Duration};
 
 use ::cred::Capability;
 use abi::{
-    futex::RobustListHead, AtFlags, CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal, Timeval, AT_FDCWD,
+    futex::RobustListHead, AtFlags, CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit,
+    Rusage, Siginfo, Signal, Timeval, AT_FDCWD,
 };
 
-use super::{
-    cred, pidfd, read_path, seccomp, signal::find_thread, with_caller, Result, ARG_MAX,
-};
+use super::{cred, pidfd, read_path, seccomp, signal::find_thread, with_caller, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
     mm::{PAGE_SIZE, USER_END},

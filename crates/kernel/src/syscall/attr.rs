@@ -8,9 +8,7 @@ use abi::{
     AT_FDCWD,
 };
 use cred::{Capability, FileCaps, IdKind, FILE_CAPS_XATTR};
-use vfs::{
-    Access, Cached, Caller, Dev, FileType, FsStats, OpenFile, Path, TimeSet, S_ISVTX,
-};
+use vfs::{Access, Cached, Caller, Dev, FileType, FsStats, OpenFile, Path, TimeSet, S_ISVTX};
 
 use super::{read_path, with_caller, Result};
 use crate::{
