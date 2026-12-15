@@ -3,6 +3,7 @@
 //! find their file and their buffers elsewhere.
 
 use alloc::{sync::Arc, vec, vec::Vec};
+use core::ops::Deref;
 
 use abi::{rw::*, Errno, Iovec, OpenFlags, Pod};
 use vfs::{FileType, OpenFile};
@@ -249,7 +250,7 @@ fn is_regular(file: &OpenFile) -> bool {
         .is_some_and(|path| path.file_type() == FileType::Regular)
 }
 
-fn shed_privileges(file: &OpenFile) -> Result<()> {
+pub(super) fn shed_privileges(file: &OpenFile) -> Result<()> {
     match file.path() {
         Some(location) if file.writes_privileged() => location.shed_privileges(&process::cred()),
         _ => Ok(()),
@@ -417,6 +418,48 @@ pub fn pwritev2(fd: i32, iov: u64, count: u64, offset: i64, flags: u32) -> Resul
     let vectors = iovecs(iov, count)?;
     let manner = flagged(&file, flags, &vectors)?;
     manner.run(|| write_vectors(&file, offset, manner, &vectors))
+}
+
+/// The buffers of a transfer, which most often are one.
+pub(crate) enum Vectors {
+    One([Iovec; 1]),
+    Several(Vec<Iovec>),
+}
+
+impl Vectors {
+    /// The one buffer of `len` bytes at `base`, cut short like those of
+    /// [`iovecs`].
+    pub fn one(base: u64, len: u64) -> Vectors {
+        Vectors::One([Iovec {
+            iov_base: base,
+            iov_len: len.min(MAX_COUNT as u64),
+        }])
+    }
+
+    /// Those that [`iovecs`] finds at `iov`.
+    pub fn read(iov: u64, count: u64) -> Result<Vectors> {
+        match count {
+            1 => {
+                let vector: Iovec = uaccess::read(iov)?;
+                match i64::try_from(vector.iov_len) {
+                    Ok(_) => Ok(Vectors::one(vector.iov_base, vector.iov_len)),
+                    Err(_) => Err(Errno::EINVAL),
+                }
+            }
+            count => iovecs(iov, count).map(Vectors::Several),
+        }
+    }
+}
+
+impl Deref for Vectors {
+    type Target = [Iovec];
+
+    fn deref(&self) -> &[Iovec] {
+        match self {
+            Vectors::One(one) => one,
+            Vectors::Several(several) => several,
+        }
+    }
 }
 
 /// The vectors at `iov`, cut short where they go past [`MAX_COUNT`] bytes

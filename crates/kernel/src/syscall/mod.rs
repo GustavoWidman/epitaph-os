@@ -3,9 +3,11 @@
 //! canonical types, in the module for its area.
 
 mod advice;
+mod aio;
 mod attr;
 mod barrier;
 mod cred;
+pub(crate) mod direct;
 mod event;
 mod filter;
 mod fs;
@@ -308,6 +310,12 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
             event::epoll_pwait(personality, fd(a0), a1, a2 as i32, a3 as i32, a4, a5)
         }
         Sysno::epoll_pwait2 => event::epoll_pwait2(personality, fd(a0), a1, a2 as i32, a3, a4, a5),
+        Sysno::io_setup => aio::io_setup(a0 as u32, a1),
+        Sysno::io_destroy => aio::io_destroy(a0),
+        Sysno::io_submit => aio::io_submit(a0, a1 as i64, a2),
+        Sysno::io_cancel => aio::io_cancel(a0, a1),
+        Sysno::io_getevents => aio::io_getevents(a0, a1 as i64, a2 as i64, a3, a4),
+        Sysno::io_pgetevents => aio::io_pgetevents(a0, a1 as i64, a2 as i64, a3, a4, a5),
         Sysno::eventfd2 => event::eventfd2(a0 as u32, a1 as u32),
         Sysno::timerfd_create => event::timerfd_create(a0 as i32, a1 as u32),
         Sysno::timerfd_settime => event::timerfd_settime(fd(a0), a1 as u32, a2, a3),

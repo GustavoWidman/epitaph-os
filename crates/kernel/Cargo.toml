@@ -40,5 +40,6 @@ pids = { path = "../pids" }
 random = { path = "../random" }
 scsi = { path = "../scsi" }
 tty = { path = "../tty" }
+uring = { path = "../uring" }
 vfs = { path = "../vfs" }
 virtio = { path = "../virtio" }

@@ -8,6 +8,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod acpi;
+pub mod aio;
 pub mod arch;
 pub mod block;
 mod calls;

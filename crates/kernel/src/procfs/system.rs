@@ -18,7 +18,7 @@ use super::{Entry, Table};
 #[cfg(feature = "profile")]
 use crate::profile;
 use crate::{
-    block,
+    aio, block,
     cgroup::{self, memory},
     fatal,
     fs::{self, devpts, ext4},
@@ -151,6 +151,14 @@ static SYS_NET_IPV6_CONF_ALL: Table = Table {
 static SYS_FS: Table = Table {
     id: 3,
     entries: &[
+        (
+            "aio-max-nr",
+            Entry::Control(
+                || limit(&aio::MAX_REQUESTS),
+                |text| set_limit(&aio::MAX_REQUESTS, text),
+            ),
+        ),
+        ("aio-nr", Entry::File(|| line(aio::requests().into()))),
         ("file-max", Entry::File(|| line(u64::MAX >> 1))),
         ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
         ("mqueue", Entry::Dir(&SYS_FS_MQUEUE)),

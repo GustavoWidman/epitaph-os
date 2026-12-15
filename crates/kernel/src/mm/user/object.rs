@@ -211,8 +211,8 @@ pub(super) fn copy_frame(frame: PhysAddr) -> Option<PhysAddr> {
     Some(copy)
 }
 
-/// Pages the kernel fills and every address space maps read-only, such as
-/// the vDSO and its data page.
+/// Pages the kernel fills and address spaces map, such as the vDSO and its
+/// data page, or a ring that a program shares with the kernel.
 pub struct KernelPages {
     frames: Vec<PhysAddr>,
 }
@@ -225,6 +225,11 @@ impl KernelPages {
             pages.frames.push(frame::alloc_zeroed_frames(0)?);
         }
         Some(pages)
+    }
+
+    /// How many pages there are.
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
     }
 
     /// The frame of page `index`, for the kernel to write through the

@@ -40,6 +40,13 @@ impl EventFd {
         Some(taken)
     }
 
+    /// Adds 1 to the count, which stays at its highest once it is there. May
+    /// be called from an interrupt handler.
+    pub fn signal(&self) {
+        self.add(1);
+        self.head.notify(READABLE);
+    }
+
     fn add(&self, value: u64) -> bool {
         let mut count = self.count.lock();
         if MAX - *count < value {

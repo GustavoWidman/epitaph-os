@@ -1,5 +1,6 @@
 //! Open file descriptions.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -14,7 +15,8 @@ use spin::{Mutex, Once};
 use crate::inotify;
 use crate::path::{Path, STATX_BASIC_STATS};
 use crate::{
-    Cred, Dev, Errno, FileType, Inode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt, PAGE_SIZE,
+    Cred, Dev, DirectIo, Errno, FileType, Inode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt,
+    PAGE_SIZE,
 };
 
 /// What the kernel implements for a file whose data does not live in an
@@ -755,6 +757,49 @@ impl OpenFile {
         match self.direct(inode, offset as u64, len)? {
             true => inode.read_direct(offset as u64, len, sink),
             false => inode.read_to(offset as u64, len, sink),
+        }
+    }
+
+    /// Whether the file is read and written at offsets, not as a stream.
+    pub fn has_offsets(&self) -> bool {
+        match &self.io {
+            Io::Path => false,
+            Io::Inode(_) => true,
+            Io::Ops(_, ops) => ops.size().is_some(),
+        }
+    }
+
+    /// Starts to read `len` bytes at `offset` past the page cache, without
+    /// waiting for the disk to finish. `None` for a description that is not
+    /// read that way.
+    pub fn start_direct_read(&self, offset: i64, len: usize) -> Result<Option<Box<dyn DirectIo>>> {
+        if self.direct_alignment().is_none() {
+            return Ok(None);
+        }
+        let inode = self.positional(offset, |access| access.readable())?;
+        self.direct(inode, offset as u64, len)?;
+        inode.start_direct_read(offset as u64, len).map(Some)
+    }
+
+    /// [`OpenFile::start_direct_read`] for a write, as `flags` say and with
+    /// the bytes that `fill` puts in the buffer it is given. `None` too for
+    /// a write that the disk alone cannot finish.
+    pub fn start_direct_write(
+        &self,
+        flags: OpenFlags,
+        offset: i64,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Option<Box<dyn DirectIo>>> {
+        if self.direct_alignment().is_none() {
+            return Ok(None);
+        }
+        let inode = self.positional(offset, |access| access.writable())?;
+        self.direct(inode, offset as u64, len)?;
+        let more = OpenFlags::O_APPEND | OpenFlags::O_DSYNC | OpenFlags::O_SYNC;
+        match flags.intersects(more) {
+            true => Ok(None),
+            false => inode.start_direct_write(offset as u64, len, fill),
         }
     }
 
