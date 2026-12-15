@@ -74,7 +74,7 @@ impl Cache {
                 }
             };
             match self.shard(index).wait(index, page, &done) {
-                Err(_) if ahead != 0 => ahead = 0,
+                Err(Errno::EIO) if ahead != 0 => ahead = 0,
                 result => return result,
             }
         }

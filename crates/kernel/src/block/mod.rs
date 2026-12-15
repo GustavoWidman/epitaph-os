@@ -24,7 +24,7 @@ use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use abi::Errno;
-use vfs::{Dev, Page};
+use vfs::{Dev, Page, PollEvents, Watcher};
 
 use crate::{kprintln, log, mm::PAGE_SIZE, sched::WaitQueue, sync::IrqSpinLock};
 
@@ -307,6 +307,8 @@ pub struct Completion {
     /// Pages that the disk may write to until the requests finished, and
     /// that nobody wants any more.
     unwanted: IrqSpinLock<Vec<Arc<Page>>>,
+    /// What else hears of the end.
+    watchers: IrqSpinLock<Vec<Arc<dyn Watcher>>>,
 }
 
 impl Completion {
@@ -317,6 +319,7 @@ impl Completion {
             failed: AtomicBool::new(false),
             waiters: WaitQueue::new(),
             unwanted: IrqSpinLock::new(Vec::new()),
+            watchers: IrqSpinLock::new(Vec::new()),
         })
     }
 
@@ -328,6 +331,9 @@ impl Completion {
         }
         if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.waiters.wake_all();
+            for watcher in self.watchers.lock().drain(..) {
+                watcher.wake(PollEvents::default());
+            }
         }
     }
 
@@ -337,6 +343,23 @@ impl Completion {
         if !self.is_done() {
             self.unwanted.lock().push(page);
         }
+    }
+
+    /// Wakes `watcher` once every request has finished, maybe from an
+    /// interrupt handler; `false`, and it is not woken, if they have.
+    pub fn watch(&self, watcher: Arc<dyn Watcher>) -> bool {
+        let mut watchers = self.watchers.lock();
+        // `complete` looks at the watchers after it counts down.
+        if self.is_done() {
+            return false;
+        }
+        watchers.push(watcher);
+        true
+    }
+
+    /// Waits until a finished completion holds no watcher any more.
+    pub fn settle(&self) {
+        drop(self.watchers.lock());
     }
 
     pub fn is_done(&self) -> bool {

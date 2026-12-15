@@ -23,6 +23,7 @@ use super::{cache::page_address, Completion};
 use crate::{
     cgroup::memory::{self, Account, Payers},
     mm::{frame, PhysAddr},
+    sched,
     sync::IrqSpinLock,
 };
 
@@ -171,12 +172,16 @@ impl Pages {
     }
 
     /// Waits for the read of `page` at `index` and returns it, or `EIO`.
+    /// `EAGAIN` for a caller that must not wait, while the read goes on.
     pub fn wait(
         &self,
         index: u64,
         page: Arc<Page>,
         done: &Arc<Completion>,
     ) -> Result<Arc<Page>, Errno> {
+        if !sched::may_wait() && !done.is_done() {
+            return Err(Errno::EAGAIN);
+        }
         let result = done.wait();
         settled(&mut self.slots.lock(), index);
         result.map(|()| page)
