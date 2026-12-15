@@ -373,6 +373,13 @@ name = "klog"
 version = "0.70.0"
 
 [[package]]
+name = "landlock"
+version = "0.70.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
