@@ -19,7 +19,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{FallocFlags, Seals, Timespec};
-use cred::FILE_CAPS_XATTR;
+use cred::{Cred, FILE_CAPS_XATTR};
 use spin::Mutex;
 
 use crate::{
@@ -56,21 +56,23 @@ struct Options {
 }
 
 impl Options {
-    /// `EINVAL` for an option tmpfs does not have.
-    fn parse(text: &[u8]) -> Result<Options> {
+    /// Those that `cred` mounts with, whose ids are those of its user
+    /// namespace. `EINVAL` for an option tmpfs does not have.
+    fn parse(text: &[u8], cred: &Cred) -> Result<Options> {
         let mut options = Options {
             perm: ROOT_PERM,
-            uid: 0,
-            gid: 0,
+            uid: cred.fsuid,
+            gid: cred.fsgid,
         };
+        let names = &cred.user_ns;
         let text = core::str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
         for option in text.split(',').filter(|option| !option.is_empty()) {
             let (name, value) = option.split_once('=').unwrap_or((option, ""));
             let number = |radix| u32::from_str_radix(value, radix).map_err(|_| Errno::EINVAL);
             match name {
                 "mode" => options.perm = number(8)? & 0o7777,
-                "uid" => options.uid = number(10)?,
-                "gid" => options.gid = number(10)?,
+                "uid" => options.uid = names.global_uid(number(10)?).ok_or(Errno::EINVAL)?,
+                "gid" => options.gid = names.global_gid(number(10)?).ok_or(Errno::EINVAL)?,
                 "size" | "nr_blocks" | "nr_inodes" | "huge" | "mpol" | "inode32" | "inode64"
                 | "noswap" => {}
                 _ => return Err(Errno::EINVAL),
@@ -105,9 +107,25 @@ impl Tmpfs {
         Tmpfs::with(name, dev, host, options)
     }
 
-    /// A tmpfs as `mount` makes it with `options`.
-    pub fn mounted(dev: Dev, host: Arc<dyn Host>, options: &[u8]) -> Result<Arc<Tmpfs>> {
-        Ok(Tmpfs::with("tmpfs", dev, host, Options::parse(options)?))
+    /// A tmpfs as `mount` makes it for `cred` with `options`.
+    pub fn mounted(
+        dev: Dev,
+        host: Arc<dyn Host>,
+        options: &[u8],
+        cred: &Cred,
+    ) -> Result<Arc<Tmpfs>> {
+        let options = Options::parse(options, cred)?;
+        Ok(Tmpfs::with("tmpfs", dev, host, options))
+    }
+
+    /// A ramfs that `cred` mounts, which is a tmpfs by another name.
+    pub fn ramfs(dev: Dev, host: Arc<dyn Host>, cred: &Cred) -> Arc<Tmpfs> {
+        let options = Options {
+            perm: 0o755,
+            uid: cred.fsuid,
+            gid: cred.fsgid,
+        };
+        Tmpfs::with("ramfs", dev, host, options)
     }
 
     fn with(name: &'static str, dev: Dev, host: Arc<dyn Host>, options: Options) -> Arc<Tmpfs> {
@@ -189,8 +207,8 @@ impl FileSystem for Tmpfs {
     }
 
     /// The root keeps its owner and permissions.
-    fn reconfigure(&self, options: &[u8]) -> Result<()> {
-        Options::parse(options).map(drop)
+    fn reconfigure(&self, options: &[u8], cred: &Cred) -> Result<()> {
+        Options::parse(options, cred).map(drop)
     }
 }
 

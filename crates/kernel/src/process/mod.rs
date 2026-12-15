@@ -49,7 +49,7 @@ use self::alarm::Alarm;
 pub use self::clone::{clone, CloneArgs};
 pub use self::compare::Shared;
 use self::cputime::Account;
-pub use self::cred::{capable, change_cred, cred, require};
+pub use self::cred::{capable, change_cred, cred, require, user_ns};
 pub use self::exec::{execve, shares_fs};
 pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;

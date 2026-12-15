@@ -16,7 +16,7 @@ use core::{
 
 use abi::{Errno, WatchMask};
 use vfs::{
-    inotify, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, Path,
+    inotify, Cred, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind, Path,
     RenameMode, Result, SetAttr,
 };
 
@@ -54,8 +54,10 @@ struct Options {
 }
 
 impl Options {
-    /// `EINVAL` for an option devpts does not have.
-    fn parse(text: &[u8]) -> Result<Options> {
+    /// Those that `cred` mounts with, whose ids are those of its user
+    /// namespace. `EINVAL` for an option devpts does not have.
+    fn parse(text: &[u8], cred: &Cred) -> Result<Options> {
+        let names = &cred.user_ns;
         let mut options = Options {
             uid: None,
             gid: None,
@@ -68,8 +70,8 @@ impl Options {
             let (name, value) = option.split_once('=').unwrap_or((option, ""));
             let number = |radix| u32::from_str_radix(value, radix).map_err(|_| Errno::EINVAL);
             match name {
-                "uid" => options.uid = Some(number(10)?),
-                "gid" => options.gid = Some(number(10)?),
+                "uid" => options.uid = Some(names.global_uid(number(10)?).ok_or(Errno::EINVAL)?),
+                "gid" => options.gid = Some(names.global_gid(number(10)?).ok_or(Errno::EINVAL)?),
                 "mode" => options.mode = number(8)? & 0o7777,
                 "ptmxmode" => options.ptmx_mode = number(8)? & 0o7777,
                 "max" => options.max = number(10)?.min(MAX),
@@ -96,14 +98,14 @@ pub struct DevPts {
 impl DevPts {
     /// A new instance, for `mount` with `options`.
     pub fn new(dev: Dev, options: &[u8]) -> Result<Arc<DevPts>> {
-        let options = Options::parse(options)?;
         let cred = process::cred();
+        let options = Options::parse(options, &cred)?;
         Ok(Arc::new_cyclic(|this| DevPts {
             dev,
             options: IrqSpinLock::new(options),
             root: Arc::new(Root {
                 instance: this.clone(),
-                attributes: Attributes::new(0o755, 0, 0),
+                attributes: Attributes::new(0o755, cred.fsuid, cred.fsgid),
             }),
             ptmx: Arc::new(Node {
                 ino: PTMX_INO,
@@ -236,8 +238,8 @@ impl FileSystem for DevPts {
         text
     }
 
-    fn reconfigure(&self, options: &[u8]) -> Result<()> {
-        let options = Options::parse(options)?;
+    fn reconfigure(&self, options: &[u8], cred: &Cred) -> Result<()> {
+        let options = Options::parse(options, cred)?;
         *self.options.lock() = options;
         self.ptmx.attributes.set_perm(options.ptmx_mode);
         Ok(())

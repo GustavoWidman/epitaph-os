@@ -15,7 +15,7 @@ use core::{
 
 use abi::{Errno, WatchMask};
 use cgroup::{Controllers, File, Id, ROOT};
-use cred::Cred;
+use cred::{Cred, UserNs};
 use spin::Once;
 use vfs::{
     inotify, Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Inode, Metadata, NewNode,
@@ -58,9 +58,13 @@ struct Filesystem {
     options: AtomicU32,
 }
 
-/// The one cgroup2, for `mount` with `options`. `dev` gives its device
-/// number the first time.
-pub fn filesystem(dev: impl FnOnce() -> Dev, options: &[u8]) -> Result<Arc<dyn FileSystem>> {
+/// The one cgroup2, for whoever has `cred` to mount with `options`, which
+/// are the host's to choose. `dev` gives its device number the first time.
+pub fn filesystem(
+    dev: impl FnOnce() -> Dev,
+    options: &[u8],
+    cred: &Cred,
+) -> Result<Arc<dyn FileSystem>> {
     static FILESYSTEM: Once<Arc<Filesystem>> = Once::new();
     let options = parse(options)?;
     let filesystem = FILESYSTEM.call_once(|| {
@@ -70,7 +74,7 @@ pub fn filesystem(dev: impl FnOnce() -> Dev, options: &[u8]) -> Result<Arc<dyn F
             options: AtomicU32::new(0),
         })
     });
-    filesystem.options.store(options, Ordering::Relaxed);
+    filesystem.choose(options, &cred.user_ns);
     Ok(filesystem.clone())
 }
 
@@ -84,6 +88,14 @@ fn parse(text: &[u8]) -> Result<u32> {
         options |= 1 << known.ok_or(Errno::EINVAL)?;
     }
     Ok(options)
+}
+
+impl Filesystem {
+    fn choose(&self, options: u32, by: &UserNs) {
+        if by.is_initial() {
+            self.options.store(options, Ordering::Relaxed);
+        }
+    }
 }
 
 impl FileSystem for Filesystem {
@@ -120,8 +132,8 @@ impl FileSystem for Filesystem {
         text
     }
 
-    fn reconfigure(&self, options: &[u8]) -> Result<()> {
-        self.options.store(parse(options)?, Ordering::Relaxed);
+    fn reconfigure(&self, options: &[u8], cred: &Cred) -> Result<()> {
+        self.choose(parse(options)?, &cred.user_ns);
         Ok(())
     }
 }

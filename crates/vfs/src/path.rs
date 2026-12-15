@@ -364,9 +364,11 @@ impl Path {
         let owner = cred.fsuid == meta.uid;
         let keeps_owner = uid.is_none_or(|uid| owner && uid == meta.uid);
         let own_group = gid.is_none_or(|gid| owner && (gid == meta.gid || cred.in_group(gid)));
-        if !keeps_owner || !own_group {
-            cred.require(Capability::Chown)?;
+        let allowed = keeps_owner && own_group || meta.yields_to(cred, Capability::Chown);
+        if !allowed {
+            return Err(Errno::EPERM);
         }
+        self.holds(uid.unwrap_or(meta.uid), gid.unwrap_or(meta.gid))?;
         let mut attr = SetAttr {
             uid,
             gid,
@@ -383,6 +385,15 @@ impl Path {
             remove_file_caps(&**self.inode())?;
         }
         self.change(&attr)
+    }
+
+    /// `EOVERFLOW` for an owner without a name in the user namespace the
+    /// filesystem was mounted from, which could not be written down there.
+    pub(crate) fn holds(&self, uid: u32, gid: u32) -> Result<()> {
+        match self.filesystem_owner().names(uid, gid) {
+            true => Ok(()),
+            false => Err(Errno::EOVERFLOW),
+        }
     }
 
     /// `utimensat`: setting both times to now needs write permission or
@@ -520,7 +531,7 @@ impl FsContext {
             return Err(Errno::ENOTDIR);
         }
         to.access(cred, Access::EXEC)?;
-        cred.require(Capability::SysChroot)?;
+        cred.require_here(Capability::SysChroot)?;
         self.inner.lock().root = to;
         Ok(())
     }

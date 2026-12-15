@@ -48,7 +48,7 @@ struct World {
 impl World {
     fn new() -> Result<Arc<World>> {
         let groups: Arc<dyn FileSystem> =
-            filesystem(|| Dev::new(0, 98), b"").map_err(|_| "no hierarchy")?;
+            filesystem(|| Dev::new(0, 98), b"", &Cred::root()).map_err(|_| "no hierarchy")?;
         let vfs = Vfs::new(groups, Arc::new(dev::Devices));
         Ok(Arc::new(World {
             fs: Arc::new(FsContext::new(vfs.root())),

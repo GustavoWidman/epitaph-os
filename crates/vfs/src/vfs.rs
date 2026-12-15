@@ -189,7 +189,7 @@ impl Vfs {
                 wanted = wanted | Access::WRITE;
             }
             target.access(caller.cred, wanted)?;
-            target.inode().check_open()?;
+            target.inode().check_open(wanted)?;
         }
         if flags.contains(OpenFlags::O_NOATIME) && !meta.owned_by(caller.cred) {
             return Err(Errno::EPERM);
@@ -381,10 +381,11 @@ impl Vfs {
         if kind != NodeKind::Directory
             && perm & (S_ISGID | 0o010) == S_ISGID | 0o010
             && !caller.cred.in_group(gid)
-            && !caller.cred.capable(Capability::Fsetid)
+            && !dir_meta.yields_to(caller.cred, Capability::Fsetid)
         {
             perm &= !S_ISGID;
         }
+        dir.holds(caller.cred.fsuid, gid)?;
         let inode = dir.inode().create(
             name,
             NewNode {

@@ -328,7 +328,9 @@ fn threads(which: u32, who: i32) -> Result<Vec<Arc<Task>>> {
         PRIO_USER => {
             let uid = match who {
                 0 => process::cred().uid,
-                uid => uid as u32,
+                uid => process::user_ns()
+                    .global_uid(uid as u32)
+                    .ok_or(Errno::ESRCH)?,
             };
             process::for_each(|process| {
                 if process.cred().uid == uid {

@@ -242,10 +242,10 @@ pub trait Inode: Any + Send + Sync {
         false
     }
 
-    /// Asked of the calling thread when it opens the file, after the
-    /// permission checks, for a file that keeps more to itself than its
-    /// permission bits say.
-    fn check_open(&self) -> Result<()> {
+    /// Asked of the calling thread when it opens the file to use it in the
+    /// ways `access` says, after the permission checks, for a file that
+    /// keeps more to itself than its permission bits say.
+    fn check_open(&self, _access: Access) -> Result<()> {
         Ok(())
     }
 
@@ -616,8 +616,9 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// `MS_REMOUNT`: takes the options of the filesystem's own from the
-    /// text `mount` passes. `EINVAL` for one it does not have.
-    fn reconfigure(&self, _options: &[u8]) -> Result<()> {
+    /// text that `cred` passes to `mount`. `EINVAL` for one it does not
+    /// have.
+    fn reconfigure(&self, _options: &[u8], _cred: &Cred) -> Result<()> {
         Ok(())
     }
 

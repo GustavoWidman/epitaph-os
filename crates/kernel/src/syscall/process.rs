@@ -290,7 +290,8 @@ pub fn waitid(id_type: u32, id: Pid, info: u64, options: u32, rusage: u64) -> Re
                     Event::Stopped(signal) => (signal::CLD_STOPPED, signal.0 as i32),
                     Event::Continued => (signal::CLD_CONTINUED, Signal::SIGCONT.0 as i32),
                 };
-                signal::info_child(Signal::SIGCHLD, code, waited.pid, waited.uid, status)
+                let uid = process::user_ns().shown_uid(waited.uid);
+                signal::info_child(Signal::SIGCHLD, code, waited.pid, uid, status)
             }
         };
         uaccess::write(info, &siginfo)?;

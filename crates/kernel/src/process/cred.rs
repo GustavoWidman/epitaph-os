@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use abi::Errno;
-use cred::{Capability, Cred};
+use cred::{Capability, Cred, UserNs};
 
 use super::{current, Process, Thread};
 
@@ -16,12 +16,21 @@ pub fn cred() -> Arc<Cred> {
     current().thread().cred()
 }
 
-/// Whether the calling thread has `capability` in effect.
+/// The user namespace the calling thread is in, whose names for ids it
+/// gives and is shown.
+#[inline]
+pub fn user_ns() -> UserNs {
+    let current = current();
+    let ns = current.thread().cred.lock().user_ns.clone();
+    ns
+}
+
+/// Whether the calling thread has `capability` over the whole system.
 pub fn capable(capability: Capability) -> bool {
     cred().capable(capability)
 }
 
-/// `EPERM` unless the calling thread has `capability` in effect.
+/// `EPERM` unless [`capable`] holds.
 pub fn require(capability: Capability) -> Result<(), Errno> {
     cred().require(capability)
 }
@@ -86,6 +95,14 @@ impl Process {
     /// Whether others of the process's user may look into it.
     pub fn dumpable(&self) -> bool {
         !self.controls.undumpable.load(Ordering::Relaxed)
+    }
+
+    /// The user and group that own what may not be dumped of the process:
+    /// the root of the user namespace its program was started in, if that
+    /// has one.
+    pub fn program_root(&self) -> Option<(u32, u32)> {
+        let ns = self.program_ns.lock();
+        Some((ns.global_uid(0)?, ns.global_gid(0)?))
     }
 
     /// Whether a caller with `cred` may look into the process.

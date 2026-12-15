@@ -3,7 +3,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{Errno, Pod};
-use cred::{Ambient, CapSet, Cred};
+use cred::{Ambient, CapSet, Cred, IdKind};
 
 use super::{signal::find_thread, Result};
 use crate::{
@@ -15,30 +15,46 @@ fn cred() -> Arc<Cred> {
     process::cred()
 }
 
+/// The user and the group `ids` picks out of the calling thread's, as its
+/// user namespace names it.
+fn shown(ids: impl FnOnce(&Cred) -> (IdKind, u32)) -> Result {
+    let cred = cred();
+    let (kind, id) = ids(&cred);
+    Ok(cred.user_ns.shown(kind, id).into())
+}
+
 pub fn getuid() -> Result {
-    Ok(cred().uid.into())
+    shown(|cred| (IdKind::User, cred.uid))
 }
 
 pub fn geteuid() -> Result {
-    Ok(cred().euid.into())
+    shown(|cred| (IdKind::User, cred.euid))
 }
 
 pub fn getgid() -> Result {
-    Ok(cred().gid.into())
+    shown(|cred| (IdKind::Group, cred.gid))
 }
 
 pub fn getegid() -> Result {
-    Ok(cred().egid.into())
+    shown(|cred| (IdKind::Group, cred.egid))
 }
 
 pub fn getresuid(real: u64, effective: u64, saved: u64) -> Result {
     let cred = cred();
-    write_ids([real, effective, saved], [cred.uid, cred.euid, cred.suid])
+    let ids = [cred.uid, cred.euid, cred.suid];
+    write_ids(
+        [real, effective, saved],
+        ids.map(|id| cred.user_ns.shown_uid(id)),
+    )
 }
 
 pub fn getresgid(real: u64, effective: u64, saved: u64) -> Result {
     let cred = cred();
-    write_ids([real, effective, saved], [cred.gid, cred.egid, cred.sgid])
+    let ids = [cred.gid, cred.egid, cred.sgid];
+    write_ids(
+        [real, effective, saved],
+        ids.map(|id| cred.user_ns.shown_gid(id)),
+    )
 }
 
 fn write_ids(addresses: [u64; 3], ids: [u32; 3]) -> Result {
@@ -48,9 +64,23 @@ fn write_ids(addresses: [u64; 3], ids: [u32; 3]) -> Result {
     Ok(0)
 }
 
-/// An id of -1 leaves the one it stands for as it is.
-fn optional(id: u32) -> Option<u32> {
-    (id != u32::MAX).then_some(id)
+/// The ids a caller gives, as the initial user namespace has them. One of
+/// -1 leaves the one it stands for as it is, and one that the caller's
+/// namespace does not have is `EINVAL`.
+fn optional<const N: usize>(kind: IdKind, ids: [u32; N]) -> Result<[Option<u32>; N]> {
+    let names = cred().user_ns.clone();
+    let mut given = [None; N];
+    for (given, id) in given.iter_mut().zip(ids) {
+        if id != u32::MAX {
+            *given = Some(names.global(kind, id).ok_or(Errno::EINVAL)?);
+        }
+    }
+    Ok(given)
+}
+
+/// The same for an id that has to be one.
+fn required(kind: IdKind, id: u32) -> Result<u32> {
+    cred().user_ns.global(kind, id).ok_or(Errno::EINVAL)
 }
 
 /// Runs a change of credentials that returns nothing.
@@ -60,36 +90,50 @@ fn change(change: impl FnOnce(&mut Cred) -> cred::Result<()>) -> Result {
 }
 
 pub fn setuid(uid: u32) -> Result {
+    let uid = required(IdKind::User, uid)?;
     change(|cred| cred.setuid(uid))
 }
 
 pub fn setgid(gid: u32) -> Result {
+    let gid = required(IdKind::Group, gid)?;
     change(|cred| cred.setgid(gid))
 }
 
 pub fn setreuid(real: u32, effective: u32) -> Result {
-    change(|cred| cred.setreuid(optional(real), optional(effective)))
+    let [real, effective] = optional(IdKind::User, [real, effective])?;
+    change(|cred| cred.setreuid(real, effective))
 }
 
 pub fn setregid(real: u32, effective: u32) -> Result {
-    change(|cred| cred.setregid(optional(real), optional(effective)))
+    let [real, effective] = optional(IdKind::Group, [real, effective])?;
+    change(|cred| cred.setregid(real, effective))
 }
 
 pub fn setresuid(ids: [u32; 3]) -> Result {
-    change(|cred| cred.setresuid(ids.map(optional)))
+    let ids = optional(IdKind::User, ids)?;
+    change(|cred| cred.setresuid(ids))
 }
 
 pub fn setresgid(ids: [u32; 3]) -> Result {
-    change(|cred| cred.setresgid(ids.map(optional)))
+    let ids = optional(IdKind::Group, ids)?;
+    change(|cred| cred.setresgid(ids))
 }
 
 /// `setfsuid` returns the old id and never fails.
 pub fn setfsuid(uid: u32) -> Result {
-    change_cred(|cred| Ok(cred.setfsuid(uid).into()))
+    change_cred(|cred| {
+        let uid = cred.user_ns.global_uid(uid).unwrap_or(u32::MAX);
+        let old = cred.setfsuid(uid);
+        Ok(cred.user_ns.shown_uid(old).into())
+    })
 }
 
 pub fn setfsgid(gid: u32) -> Result {
-    change_cred(|cred| Ok(cred.setfsgid(gid).into()))
+    change_cred(|cred| {
+        let gid = cred.user_ns.global_gid(gid).unwrap_or(u32::MAX);
+        let old = cred.setfsgid(gid);
+        Ok(cred.user_ns.shown_gid(old).into())
+    })
 }
 
 pub fn getgroups(size: i32, list: u64) -> Result {
@@ -107,7 +151,7 @@ pub fn getgroups(size: i32, list: u64) -> Result {
     let bytes: Vec<u8> = cred
         .groups
         .iter()
-        .flat_map(|gid| gid.to_ne_bytes())
+        .flat_map(|&gid| cred.user_ns.shown_gid(gid).to_ne_bytes())
         .collect();
     uaccess::copy_to_user(list, &bytes)?;
     Ok(count as u64)
@@ -115,12 +159,16 @@ pub fn getgroups(size: i32, list: u64) -> Result {
 
 pub fn setgroups(count: i32, list: u64) -> Result {
     let count = usize::try_from(count).unwrap_or(usize::MAX);
-    cred().may_setgroups(count)?;
+    let cred = cred();
+    cred.may_setgroups(count)?;
     let bytes = uaccess::read_vec(list, count * size_of::<u32>())?;
     let groups = bytes
         .chunks_exact(size_of::<u32>())
-        .map(|gid| u32::from_ne_bytes(gid.try_into().expect("four bytes")))
-        .collect();
+        .map(|gid| {
+            let gid = u32::from_ne_bytes(gid.try_into().expect("four bytes"));
+            cred.user_ns.global_gid(gid).ok_or(Errno::EINVAL)
+        })
+        .collect::<Result<_>>()?;
     change(|cred| cred.setgroups(groups))
 }
 

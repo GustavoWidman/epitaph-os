@@ -169,11 +169,12 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
             Ok(executed) => (&executed.cred, executed.secure),
             Err(_) => (&*cred, false),
         };
+        let names = &ids.user_ns;
         let credentials = Credentials {
-            uid: ids.uid,
-            euid: ids.euid,
-            gid: ids.gid,
-            egid: ids.egid,
+            uid: names.shown_uid(ids.uid),
+            euid: names.shown_uid(ids.euid),
+            gid: names.shown_gid(ids.gid),
+            egid: names.shown_gid(ids.egid),
             secure,
         };
         let stack_limit = super::stack_limit(secure);
@@ -229,8 +230,10 @@ fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Exec
         let meta = location.metadata();
         // Without the group's execute bit, set-group-ID means something else.
         let runs_as_group = S_ISGID | 0o010;
-        program.setuid = (meta.perm & S_ISUID != 0).then_some(meta.uid);
-        program.setgid = (meta.perm & runs_as_group == runs_as_group).then_some(meta.gid);
+        if cred.user_ns.names(meta.uid, meta.gid) {
+            program.setuid = (meta.perm & S_ISUID != 0).then_some(meta.uid);
+            program.setgid = (meta.perm & runs_as_group == runs_as_group).then_some(meta.gid);
+        }
         program.caps = location
             .inode()
             .getxattr(FILE_CAPS_XATTR)

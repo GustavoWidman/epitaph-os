@@ -12,6 +12,7 @@
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 
 use abi::{Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack, Siginfo, Signal, Sysno};
+use cred::OVERFLOW_ID;
 use vfs::PollEvents;
 
 use super::{
@@ -37,6 +38,7 @@ pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
+const SI_SIGIO: i32 = -5;
 pub const SI_TKILL: i32 = -6;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
@@ -122,6 +124,14 @@ impl From<Siginfo> for Message {
 impl Message {
     fn signal(&self) -> Signal {
         signal_of(&self.info)
+    }
+
+    /// The signal with the ids in it as `target` knows them.
+    fn addressed(self, target: &Process) -> Message {
+        Message {
+            info: addressed(self.info, target),
+            ..self
+        }
     }
 }
 
@@ -248,6 +258,40 @@ pub fn info_fault(signal: Signal, code: i32, address: u64) -> Siginfo {
 /// `si_pid` and `si_uid`, which share the first word of the union.
 pub fn pid_uid(pid: Pid, uid: u32) -> u64 {
     u64::from(pid as u32) | (u64::from(uid) << 32)
+}
+
+/// Whether `info` says which process sent it, rather than a timer or a
+/// fault.
+fn names_sender(info: &Siginfo) -> bool {
+    match info.si_code {
+        SI_KERNEL | SI_TIMER | SI_SIGIO => false,
+        code => code <= 0 || info.si_signo == Signal::SIGCHLD.0 as i32,
+    }
+}
+
+/// `info`, which the caller made up, with the ids its user namespace has in
+/// it as the initial one has them.
+pub fn claimed(mut info: Siginfo) -> Siginfo {
+    let names = super::user_ns();
+    if !names.is_initial() && names_sender(&info) {
+        let uid = (info._sifields[0] >> 32) as u32;
+        let uid = names.global_uid(uid).unwrap_or(OVERFLOW_ID);
+        info._sifields[0] = pid_uid(info._sifields[0] as Pid, uid);
+    }
+    info
+}
+
+/// `info` with the ids in it as `target` knows them.
+fn addressed(mut info: Siginfo, target: &Process) -> Siginfo {
+    if !names_sender(&info) {
+        return info;
+    }
+    let names = target.cred.lock().user_ns.clone();
+    if !names.is_initial() {
+        let uid = (info._sifields[0] >> 32) as u32;
+        info._sifields[0] = pid_uid(info._sifields[0] as Pid, names.shown_uid(uid));
+    }
+    info
 }
 
 /// What taking a signal does.
@@ -452,6 +496,7 @@ fn generate(
                 return Ok(Fate::Ignored);
             }
             let user = task.user().expect("a process's tasks are user tasks");
+            let message = message.addressed(process);
             user.with_signals(|signals| signals.pending.add(message))?;
             process.signal_head().notify(QUEUED);
             // A thread that unblocked the signal meanwhile may have looked
@@ -472,6 +517,7 @@ fn generate(
             ) {
                 return Ok(Fate::Ignored);
             }
+            let message = message.addressed(process);
             process.pending.lock().add(message)?;
             process.signal_head().notify(QUEUED);
             // As above, for any of the threads.

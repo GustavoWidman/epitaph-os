@@ -48,7 +48,6 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
 const NAMESPACES: u64 = CloneFlags::CLONE_NEWCGROUP.0
     | CloneFlags::CLONE_NEWUTS.0
     | CloneFlags::CLONE_NEWIPC.0
-    | CloneFlags::CLONE_NEWUSER.0
     | CloneFlags::CLONE_NEWPID.0
     | CloneFlags::CLONE_NEWNET.0
     | CloneFlags::CLONE_NEWTIME.0;
@@ -85,8 +84,13 @@ impl CloneArgs {
         if self.flags & !SUPPORTED != 0 || self.exit_signal > 64 {
             return Err(Errno::EINVAL);
         }
-        // A new tree of mounts takes a root and a working directory in it.
-        if self.has(CloneFlags::CLONE_NEWNS) && self.has(CloneFlags::CLONE_FS) {
+        // A new tree of mounts takes a root and a working directory in it,
+        // and who is in a new user namespace may change them.
+        let apart = CloneFlags::CLONE_NEWNS.0 | CloneFlags::CLONE_NEWUSER.0;
+        if self.flags & apart != 0 && self.has(CloneFlags::CLONE_FS) {
+            return Err(Errno::EINVAL);
+        }
+        if self.has(CloneFlags::CLONE_NEWUSER) && self.has(CloneFlags::CLONE_THREAD) {
             return Err(Errno::EINVAL);
         }
         if self.has(CloneFlags::CLONE_SIGHAND) && !self.has(CloneFlags::CLONE_VM) {
@@ -118,7 +122,11 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let thread = current.thread();
     let parent = current.process();
 
-    let cred = thread.cred();
+    let mut cred = thread.cred();
+    if args.has(CloneFlags::CLONE_NEWUSER) {
+        let mounts = thread.namespaces().mounts.clone();
+        cred = Arc::new(namespace::new_user(&cred, &thread.fs().root(), &mounts)?);
+    }
     let counted = count_new_thread(parent, &cred)?;
     let sibling = args.has(CloneFlags::CLONE_THREAD);
     let into = match args.has(CloneFlags::CLONE_INTO_CGROUP) {
