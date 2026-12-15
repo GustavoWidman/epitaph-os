@@ -68,6 +68,7 @@ impl Node {
         }
         let shared = &self.shared;
         let dir = self.raise(Want::Attributes)?;
+        let node = dir.owned(node)?;
         let _changes = shared.changes.lock();
         shared.writable()?;
         self.takes(name)?;
@@ -110,7 +111,7 @@ impl Node {
     pub fn unnamed_child(&self, node: NewNode<'_>, linkable: bool) -> Result<Arc<Node>> {
         let dir = self.raise(Want::Attributes)?;
         self.shared.writable()?;
-        let inode = dir.inode.unnamed(node, linkable)?;
+        let inode = dir.inode.unnamed(dir.owned(node)?, linkable)?;
         Ok(self.shared.node(Body::of_upper(dir.at(inode))))
     }
 
@@ -361,7 +362,7 @@ impl Node {
         if upper.list(None)?.is_empty() {
             return Ok(());
         }
-        let meta = upper.metadata();
+        let meta = upper.inode.metadata();
         let (temporary, empty) = shared.make(NewNode {
             kind: NodeKind::Directory,
             perm: meta.perm,

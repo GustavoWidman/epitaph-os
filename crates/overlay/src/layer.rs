@@ -3,8 +3,8 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicBool;
 
-use cred::Cred;
-use vfs::{Access, Errno, FileType, Inode, Metadata, Path, Result, WHITEOUT_DEV};
+use cred::{Cred, IdKind};
+use vfs::{Access, Errno, FileType, Inode, Metadata, NewNode, Path, Result, SetAttr, WHITEOUT_DEV};
 
 /// One directory of those an overlay shows as one.
 pub struct Layer {
@@ -41,8 +41,31 @@ impl Real {
         }
     }
 
+    /// The metadata of the file, with the owner it has through the mount the
+    /// layer was given by.
     pub fn metadata(&self) -> Metadata {
-        self.inode.metadata()
+        self.layer.root.shown(self.inode.metadata())
+    }
+
+    /// `node` as it is made in this layer, if it is to be whose it says in
+    /// the overlay.
+    pub fn owned<'a>(&self, node: NewNode<'a>) -> Result<NewNode<'a>> {
+        let (uid, gid) = self.layer.root.stored(node.uid, node.gid)?;
+        Ok(NewNode { uid, gid, ..node })
+    }
+
+    /// Changes attributes of the file; the owners are those in the overlay.
+    pub fn set(&self, attr: &SetAttr) -> Result<()> {
+        let stored = |kind, id: Option<u32>| {
+            let root = &self.layer.root;
+            id.map(|id| root.stored_id(kind, id).ok_or(Errno::EOVERFLOW))
+                .transpose()
+        };
+        self.inode.setattr(&SetAttr {
+            uid: stored(IdKind::User, attr.uid)?,
+            gid: stored(IdKind::Group, attr.gid)?,
+            ..*attr
+        })
     }
 
     pub fn is(&self, other: &Real) -> bool {
