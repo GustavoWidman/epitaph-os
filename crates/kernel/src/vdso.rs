@@ -1,7 +1,8 @@
 //! The vDSO: a small shared object every process maps, whose functions
 //! answer `clock_gettime`, `gettimeofday`, `time` and `clock_getres` in
 //! user mode from the clock counter and a data page the kernel keeps,
-//! `[vvar]`. On aarch64 it also holds `__kernel_rt_sigreturn`, where a
+//! `[vvar]`, and `getrandom` from a state the program keeps, with a key of
+//! the kernel's. On aarch64 it also holds `__kernel_rt_sigreturn`, where a
 //! signal handler without `SA_RESTORER` returns. The image is assembled
 //! into the kernel from `asm/vdso_*.S` and copied into pages of its own at
 //! boot; `execve` maps it at a random address and announces it with
@@ -28,13 +29,16 @@ use crate::{
 core::arch::global_asm!(
     include_str!("asm/vdso_x86_64.S"),
     include_str!("asm/vdso_elf.S"),
+    include_str!("../../random/src/chacha/x86_64.S"),
     include_str!("asm/vdso_x86_64_text.S"),
 );
 #[cfg(all(not(test), target_arch = "aarch64"))]
 core::arch::global_asm!(
     include_str!("asm/vdso_aarch64.S"),
     include_str!("asm/vdso_elf.S"),
+    include_str!("../../random/src/chacha/aarch64.S"),
     include_str!("asm/vdso_aarch64_text.S"),
+    options(raw)
 );
 
 unsafe extern "C" {
@@ -53,7 +57,7 @@ struct Data {
     base_ticks: u64,
     nanos_per_tick: u64,
     realtime_at_boot: u64,
-    /// [`random::generation`].
+    /// [`crate::random::generation`].
     random_generation: AtomicU64,
 }
 
