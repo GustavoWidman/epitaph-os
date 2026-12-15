@@ -14,6 +14,7 @@ mod inet;
 mod link;
 mod mm;
 mod net;
+mod numa;
 mod pidfd;
 mod poll;
 mod process;
@@ -145,6 +146,12 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::pkey_free => Err(Errno::EINVAL),
         Sysno::mseal => mm::mseal(a0, a1, a2),
         Sysno::membarrier => barrier::membarrier(a0 as u32, a1 as u32),
+        Sysno::get_mempolicy => numa::get_mempolicy(a0, a1, a2, a3, a4 as u32),
+        Sysno::set_mempolicy => numa::set_mempolicy(a0 as u32, a1, a2),
+        Sysno::mbind => numa::mbind(a0, a1, a2 as u32, a3, a4, a5 as u32),
+        Sysno::set_mempolicy_home_node => numa::set_home_node(a0, a1, a2, a3),
+        Sysno::migrate_pages => numa::migrate_pages(a0 as i32, a1, a2, a3),
+        Sysno::move_pages => numa::move_pages(a0 as i32, a1, a2, a3, a4, a5 as u32),
         Sysno::mincore => advice::mincore(a0, a1, a2),
         Sysno::mlock => advice::mlock(a0, a1, 0),
         Sysno::mlock2 => advice::mlock(a0, a1, a2 as u32),

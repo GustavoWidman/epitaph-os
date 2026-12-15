@@ -208,6 +208,8 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         context,
     );
     child.set_comm(&thread.comm());
+    let policy = thread.policy.load(Ordering::Relaxed);
+    child.policy.store(policy, Ordering::Relaxed);
     if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
         child.set_clear_child_tid(args.child_tid);
     }

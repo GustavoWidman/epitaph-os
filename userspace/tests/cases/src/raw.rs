@@ -40,6 +40,7 @@ numbers! {
     fchmodat 268 53
     fchownat 260 54
     fcntl 72 25
+    get_mempolicy 239 236
     getgroups 115 158
     getitimer 36 102
     getpid 39 172
@@ -61,12 +62,15 @@ numbers! {
     listxattr 194 11
     lsetxattr 189 6
     madvise 28 233
+    mbind 237 235
     membarrier 324 283
     memfd_create 319 279
+    migrate_pages 256 238
     mkdirat 258 34
     mknodat 259 33
     mmap 9 222
     mount 165 40
+    move_pages 279 239
     mprotect 10 226
     mremap 25 216
     mseal 462 462
@@ -93,6 +97,8 @@ numbers! {
     rt_sigsuspend 130 133
     sched_setaffinity 203 122
     seccomp 317 277
+    set_mempolicy 238 237
+    set_mempolicy_home_node 450 450
     setdomainname 171 162
     setfsgid 123 152
     setfsuid 122 151
@@ -165,6 +171,7 @@ pub const EACCES: i32 = 13;
 pub const EFAULT: i32 = 14;
 pub const EBUSY: i32 = 16;
 pub const EEXIST: i32 = 17;
+pub const ENODEV: i32 = 19;
 pub const EISDIR: i32 = 21;
 pub const EINVAL: i32 = 22;
 pub const EMFILE: i32 = 24;
