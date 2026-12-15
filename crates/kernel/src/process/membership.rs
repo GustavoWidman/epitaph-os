@@ -1,0 +1,327 @@
+//! Which control group a process is in, and what that does to it: its
+//! forks count there, a freeze holds its threads, and `cgroup.kill` ends
+//! it.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use abi::Errno;
+use vfs::OpenFile;
+
+use super::{Pid, Process, Thread};
+use crate::{
+    cgroup::{self, Id, Members, ROOT},
+    process::signal,
+    sched::Task,
+};
+
+type Tree = ::cgroup::Tree<Arc<cgroup::files::Dir>>;
+
+/// A process's control group and what that says of it.
+pub struct Membership {
+    /// Written under the hierarchy's lock and that of the process's
+    /// threads, so that either keeps it as it is.
+    group: AtomicU64,
+    /// The threads must rest. Written under the hierarchy's lock.
+    freezing: AtomicBool,
+    /// `cgroup.kill` ended the process, and ends what it is forking too.
+    /// Written under the hierarchy's lock.
+    condemned: AtomicBool,
+}
+
+impl Membership {
+    pub(super) const fn new() -> Membership {
+        Membership {
+            group: AtomicU64::new(ROOT),
+            freezing: AtomicBool::new(false),
+            condemned: AtomicBool::new(false),
+        }
+    }
+
+    pub fn group(&self) -> Id {
+        self.group.load(Ordering::Acquire)
+    }
+
+    /// Whether the threads of the process must rest instead of running.
+    pub fn freezing(&self) -> bool {
+        self.freezing.load(Ordering::Acquire)
+    }
+
+    /// Does what the group says about resting; reports whether that is new,
+    /// and then [`Process::regroup`] must follow.
+    pub fn freeze(&self, tree: &Tree) -> bool {
+        let freezing = tree.freezing(self.group());
+        self.freezing.swap(freezing, Ordering::AcqRel) != freezing
+    }
+
+    /// Marks the process as one `cgroup.kill` ends; reports whether it is,
+    /// which init never is.
+    pub fn condemn(&self, pid: Pid) -> bool {
+        if pid != 1 {
+            self.condemned.store(true, Ordering::Release);
+        }
+        pid != 1
+    }
+}
+
+/// The group of a process while neither it nor the process's threads
+/// change. The root counts nothing and needs no hierarchy.
+struct Place<'a> {
+    id: Id,
+    tree: Option<&'a mut Tree>,
+}
+
+impl Process {
+    pub fn membership(&self) -> &Membership {
+        &self.membership
+    }
+
+    /// Runs `f` on the process's threads and its group.
+    fn with_place<R>(&self, f: impl FnOnce(&mut Vec<Arc<Task>>, Place) -> R) -> R {
+        if self.membership.group() == ROOT {
+            let mut threads = self.threads.lock();
+            if self.membership.group() == ROOT {
+                let place = Place {
+                    id: ROOT,
+                    tree: None,
+                };
+                return f(&mut threads, place);
+            }
+        }
+        cgroup::with_tree(|tree| {
+            let mut threads = self.threads.lock();
+            let place = Place {
+                id: self.membership.group(),
+                tree: Some(tree),
+            };
+            f(&mut threads, place)
+        })
+    }
+
+    /// Takes `task`, which is ending, out of the threads; reports whether
+    /// it was the last. The process stays counted until it is reaped.
+    pub(super) fn remove_thread(&self, task: &Arc<Task>, thread: &Thread) -> bool {
+        self.with_place(|threads, place| {
+            threads.retain(|other| !Arc::ptr_eq(other, task));
+            let last = threads.is_empty();
+            if let Some(tree) = place.tree {
+                let members = Members {
+                    processes: u32::from(last),
+                    threads: 1,
+                    resting: 0,
+                };
+                tree.leave(place.id, members);
+                tree.uncharge(place.id, u64::from(thread.tid() != self.pid));
+            }
+            last
+        })
+    }
+
+    /// Gives `thread`, the only one, the id of the process, whose first
+    /// thread ended.
+    pub(super) fn inherit_pid(&self, thread: &Thread) {
+        // Under the lock of the search that opens a pidfd for a thread id,
+        // so that none comes to name the id the thread gives up.
+        self.with_place(|_, place| {
+            thread.tid.store(self.pid, Ordering::Relaxed);
+            thread.finish_end();
+            if let Some(tree) = place.tree {
+                tree.uncharge(place.id, 1);
+            }
+        });
+    }
+
+    /// Stops counting the process, which was reaped.
+    pub(super) fn leave_group(&self) {
+        // Nothing moves a process without threads.
+        let group = self.membership.group();
+        if group != ROOT {
+            cgroup::with_tree(|tree| tree.uncharge(group, 1));
+        }
+    }
+
+    /// Moves the process to group `id`, whatever limits that has. One that
+    /// has ended stays. [`Process::regroup`] must follow.
+    pub fn move_to(&self, tree: &mut Tree, id: Id) {
+        let threads = self.threads.lock();
+        let from = self.membership.group();
+        if threads.is_empty() || from == id {
+            return;
+        }
+        let users = || threads.iter().filter_map(|task| task.user());
+        let resting = users().filter(|thread| thread.resting.load(Ordering::Relaxed));
+        let members = Members {
+            processes: 1,
+            threads: threads.len() as u32,
+            resting: resting.count() as u32,
+        };
+        let headless = users().all(|thread| thread.tid() != self.pid);
+        let charges = threads.len() as u64 + u64::from(headless);
+        tree.join(id, members);
+        tree.charge_moved(id, charges);
+        self.membership.group.store(id, Ordering::Release);
+        self.membership.freeze(tree);
+        tree.leave(from, members);
+        tree.uncharge(from, charges);
+    }
+
+    /// Makes the threads see whether they must rest.
+    pub fn regroup(&self) {
+        if self.membership.freezing() {
+            signal::wake_all(self);
+        } else {
+            self.resumed.wake_all();
+        }
+    }
+}
+
+impl Thread {
+    /// Runs `f`, which keeps the calling thread from running in user mode,
+    /// with the thread counted as one that rests, as a freeze asks of every
+    /// thread of a group.
+    pub(super) fn while_resting<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.set_resting(true);
+        let result = f();
+        self.set_resting(false);
+        result
+    }
+
+    fn set_resting(&self, resting: bool) {
+        self.process.with_place(|_, place| {
+            self.resting.store(resting, Ordering::Relaxed);
+            if let Some(tree) = place.tree {
+                tree.rest(place.id, resting);
+            }
+        });
+    }
+}
+
+/// Where the child of a fork goes, counted there before the fork is past
+/// failing. A fork that fails drops it.
+pub(super) struct Birthplace {
+    /// The group the child is counted in; the root when in none.
+    charged: Id,
+    /// The fork names the group, rather than leave the child in that of
+    /// its parent.
+    into: Option<::cgroup::Start>,
+}
+
+impl Birthplace {
+    /// A place for a child of the calling `thread`, or with `sibling` for
+    /// another thread of its process: in the group whose directory `into`
+    /// has open, or else in the caller's.
+    pub(super) fn reserve(
+        thread: &Thread,
+        into: Option<&OpenFile>,
+        sibling: bool,
+    ) -> Result<Birthplace, Errno> {
+        let mut place = Birthplace {
+            charged: ROOT,
+            into: None,
+        };
+        let membership = &thread.process.membership;
+        if into.is_none() && membership.group() == ROOT {
+            return Ok(place);
+        }
+        let cred = thread.cred();
+        // Outside the hierarchy's lock, which dropping `place` takes.
+        let result = cgroup::with_tree(|tree| {
+            let mut group = membership.group();
+            if let Some(file) = into {
+                let start = cgroup::start_into(tree, file, group, sibling, &cred)?;
+                group = start.group();
+                place.into = Some(start);
+            }
+            tree.charge(group)?;
+            place.charged = group;
+            Ok(())
+        });
+        result.map(|()| place)
+    }
+
+    /// Adds `task` to the process of the calling `thread`.
+    pub(super) fn add_thread(mut self, thread: &Thread, task: &Arc<Task>) {
+        thread.process.with_place(|threads, place| {
+            enter(threads, thread, task);
+            if let Some(tree) = place.tree {
+                let members = Members {
+                    threads: 1,
+                    ..Members::default()
+                };
+                self.settle(tree, place.id, members);
+            }
+        });
+    }
+
+    /// Makes `task` the first thread of `child` and publishes it, in the
+    /// group that the calling `thread` is in by then unless the fork names
+    /// one.
+    /// Reports whether `cgroup.kill` meant the child too.
+    pub(super) fn add_process(
+        mut self,
+        thread: &Thread,
+        child: &Arc<Process>,
+        task: &Arc<Task>,
+    ) -> bool {
+        let parent = thread.process();
+        if self.into.is_none() && parent.membership.group() == ROOT {
+            enter(&mut child.threads.lock(), thread, task);
+            child.publish();
+        } else {
+            let killed = cgroup::with_tree(|tree| {
+                let (id, killed) = match self.into.take() {
+                    Some(start) => (start.group(), tree.started(start)),
+                    None => (parent.membership.group(), false),
+                };
+                enter(&mut child.threads.lock(), thread, task);
+                child.membership.group.store(id, Ordering::Release);
+                child.membership.freeze(tree);
+                let members = Members {
+                    processes: 1,
+                    threads: 1,
+                    resting: 0,
+                };
+                self.settle(tree, id, members);
+                // A kill that comes next must find the child.
+                child.publish();
+                killed
+            });
+            if killed {
+                return true;
+            }
+        }
+        parent.membership.condemned.load(Ordering::Acquire)
+    }
+
+    /// Counts `members` in group `id`, where the child is in the end.
+    fn settle(&mut self, tree: &mut Tree, id: Id, members: Members) {
+        tree.join(id, members);
+        if self.charged == id {
+            self.charged = ROOT;
+        } else {
+            // The process moved since the fork began.
+            tree.charge_moved(id, 1);
+        }
+    }
+}
+
+/// Makes `task` one of `threads`, with the limits of the calling `thread`,
+/// whom nobody puts under more between the two.
+fn enter(threads: &mut Vec<Arc<Task>>, thread: &Thread, task: &Arc<Task>) {
+    task.user().expect("a user task").inherit_limits(thread);
+    threads.push(task.clone());
+}
+
+impl Drop for Birthplace {
+    fn drop(&mut self) {
+        if self.charged == ROOT && self.into.is_none() {
+            return;
+        }
+        cgroup::with_tree(|tree| {
+            if let Some(start) = self.into.take() {
+                tree.started(start);
+            }
+            tree.uncharge(self.charged, 1);
+        });
+    }
+}

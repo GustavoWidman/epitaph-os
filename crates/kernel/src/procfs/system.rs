@@ -10,7 +10,7 @@ use vfs::MountFlags;
 
 use super::{Entry, Table};
 use crate::{
-    block,
+    block, cgroup,
     fs::{self, devpts},
     inet, locks, mm, netdev, percpu,
     process::{self, current, pid::PID_MAX},
@@ -24,6 +24,7 @@ pub const VERSION: &str = "#1 SMP Epitaph";
 pub(super) static ROOT: Table = Table {
     id: 1,
     entries: &[
+        ("cgroups", Entry::File(cgroup::controllers)),
         ("cmdline", Entry::File(cmdline)),
         ("cpuinfo", Entry::File(cpuinfo)),
         ("diskstats", Entry::File(diskstats)),
@@ -278,7 +279,9 @@ fn cmdline() -> String {
 }
 
 fn filesystems() -> String {
-    String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tdevpts\n\text4\n")
+    String::from(
+        "nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tdevpts\nnodev\tcgroup2\n\text4\n",
+    )
 }
 
 /// The mounts as the caller sees them from its root.

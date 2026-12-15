@@ -8,8 +8,12 @@ use abi::{CloneFlags, Errno, OpenFlags, Signal};
 use cred::Capability;
 
 use super::{
-    current, limits::count_new_thread, pid, Birth, Completion, Life, Mm, Pid, Process, Resources,
-    Thread, ThreadSignals, NO_ALTSTACK,
+    current,
+    limits::count_new_thread,
+    membership::Birthplace,
+    pid,
+    signal::{self, SI_KERNEL},
+    Birth, Completion, Life, Mm, Pid, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -36,7 +40,8 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_DETACHED.0
     | CloneFlags::CLONE_UNTRACED.0
     | CloneFlags::CLONE_CHILD_SETTID.0
-    | CloneFlags::CLONE_IO.0;
+    | CloneFlags::CLONE_IO.0
+    | CloneFlags::CLONE_INTO_CGROUP.0;
 /// Namespaces, which the kernel does not have.
 const NAMESPACES: u64 = CloneFlags::CLONE_NEWNS.0
     | CloneFlags::CLONE_NEWCGROUP.0
@@ -63,6 +68,8 @@ pub struct CloneArgs {
     pub pidfd: u64,
     /// The id the child must have.
     pub tid: Option<Pid>,
+    /// The directory of the child's control group, for `CLONE_INTO_CGROUP`.
+    pub cgroup: i32,
 }
 
 impl CloneArgs {
@@ -108,6 +115,12 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
 
     let cred = thread.cred();
     let counted = count_new_thread(parent, &cred)?;
+    let sibling = args.has(CloneFlags::CLONE_THREAD);
+    let into = match args.has(CloneFlags::CLONE_INTO_CGROUP) {
+        true => Some(thread.files().get(args.cgroup)?),
+        false => None,
+    };
+    let birthplace = Birthplace::reserve(thread, into.as_deref(), sibling)?;
 
     let mm = thread.mm();
     let mm = if args.has(CloneFlags::CLONE_VM) {
@@ -139,7 +152,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         None => pid::allocate()?,
     };
     let tid = number.get();
-    let (process, family_parent) = if args.has(CloneFlags::CLONE_THREAD) {
+    let (process, family_parent) = if sibling {
         (parent.clone(), None)
     } else {
         let handlers = parent.signal_handlers();
@@ -202,7 +215,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     *child.vfork.lock() = vfork.clone();
 
     let pidfd = if args.has(CloneFlags::CLONE_PIDFD) {
-        let target = if args.has(CloneFlags::CLONE_THREAD) {
+        let target = if sibling {
             PidFd::of_thread(process.clone(), child.end())
         } else {
             PidFd::of_process(process.clone())
@@ -238,18 +251,17 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     // The thread joins its process before it can run on another CPU. An
     // `exit_group` that went over the threads before this one joined left
     // it to see the exit on its way to user mode.
-    {
-        let mut threads = process.threads.lock();
-        let child = task.user().expect("a user task");
-        child.inherit_limits(thread);
-        threads.push(task.clone());
-    }
-    if let Some(family_parent) = family_parent {
-        join_family(&process, family_parent, parent);
-        process.publish();
+    match family_parent {
+        Some(family_parent) => {
+            join_family(&process, family_parent, parent);
+            if birthplace.add_process(thread, &process, &task) {
+                let _ = signal::send_process(&process, signal::info(Signal::SIGKILL, SI_KERNEL));
+            }
+        }
+        None => birthplace.add_thread(thread, &task),
     }
     drop(number);
-    if matches!(process.life(), Life::Exiting(_)) {
+    if matches!(process.life(), Life::Exiting(_)) || process.membership().freezing() {
         task.user().expect("a user task").notify();
     }
     sched::wake(&task);
@@ -257,9 +269,8 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     if let Some(vfork) = vfork {
         // Signals wait until the child lets go of the address space; only
         // an exit stops the wait.
-        vfork.finished.wait_until(|| {
-            (vfork.is_done() || matches!(parent.life(), Life::Exiting(_))).then_some(())
-        });
+        let over = || (vfork.is_done() || matches!(parent.life(), Life::Exiting(_))).then_some(());
+        thread.while_resting(|| vfork.finished.wait_until(over));
     }
     Ok(tid)
 }

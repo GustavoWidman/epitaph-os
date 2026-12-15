@@ -8,6 +8,7 @@ pub mod acpi;
 pub mod arch;
 pub mod block;
 mod calls;
+pub mod cgroup;
 pub mod cmdline;
 pub mod console;
 pub mod dev;

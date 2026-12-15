@@ -331,6 +331,7 @@ dependencies = [
  "abi",
  "backtrace",
  "bpf",
+ "cgroup",
  "cpio",
  "cred",
  "epitaph-boot",

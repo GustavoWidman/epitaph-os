@@ -82,7 +82,7 @@ pub fn exit_group(code: i32) -> Result {
 }
 
 /// `clone(flags, stack, parent_tid, child_tid, tls)`, the low byte of
-/// `flags` being the exit signal.
+/// `flags` being the exit signal. It has no flags past bit 31.
 pub fn clone(
     frame: &TrapFrame,
     flags: u64,
@@ -92,14 +92,14 @@ pub fn clone(
     tls: u64,
 ) -> Result {
     let args = CloneArgs {
-        flags: flags & !CloneFlags::CSIGNAL.0,
+        flags: flags & u64::from(u32::MAX) & !CloneFlags::CSIGNAL.0,
         exit_signal: flags & CloneFlags::CSIGNAL.0,
         stack,
         parent_tid,
         child_tid,
         tls,
         pidfd: parent_tid,
-        tid: None,
+        ..CloneArgs::default()
     };
     Ok(process::clone(frame, args)? as u64)
 }
@@ -127,6 +127,11 @@ pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
     if (has(CloneFlags::CLONE_THREAD) || has(CloneFlags::CLONE_PARENT)) && args.exit_signal != 0 {
         return Err(Errno::EINVAL);
     }
+    if has(CloneFlags::CLONE_INTO_CGROUP)
+        && (size < KNOWN as u64 || i32::try_from(args.cgroup).is_err())
+    {
+        return Err(Errno::EINVAL);
+    }
     let tid = match (args.set_tid, args.set_tid_size) {
         (0, 0) => None,
         // One id for each pid namespace the child is in, and there is one.
@@ -145,6 +150,7 @@ pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
         tls: args.tls,
         pidfd: args.pidfd,
         tid,
+        cgroup: args.cgroup as i32,
     };
     Ok(process::clone(frame, clone_args)? as u64)
 }

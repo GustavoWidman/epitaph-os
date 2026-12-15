@@ -66,11 +66,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         user::deactivate();
         drop((released, mm));
 
-        let last = {
-            let mut threads = process.threads.lock();
-            threads.retain(|task| !Arc::ptr_eq(task, current.task()));
-            threads.is_empty()
-        };
+        let last = process.remove_thread(current.task(), thread);
         thread.finish_end();
         let counted = thread.counted.lock().take();
         if last {
