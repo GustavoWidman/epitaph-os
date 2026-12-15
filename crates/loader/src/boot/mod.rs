@@ -7,6 +7,7 @@ use epitaph_boot::{
 };
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
+use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
 use uefi::table::cfg::{ACPI2_GUID, ACPI_GUID};
 use uefi::CStr16;
@@ -25,7 +26,14 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
     let kernel = load_kernel(&image)?;
 
+    // `BootInfo`, with the command line after it.
     let boot_info_page = allocate(MemoryType(MEMORY_TYPE_BOOT_DATA), 1)?;
+    let cmdline_phys = boot_info_page + size_of::<BootInfo>() as u64;
+    let cmdline_room = PAGE_SIZE as usize - size_of::<BootInfo>();
+    // SAFETY: the rest of the page is this slice's alone.
+    let cmdline_len = read_command_line(unsafe {
+        slice::from_raw_parts_mut(cmdline_phys as *mut u8, cmdline_room)
+    });
     let rsdp_addr = find_rsdp();
 
     let mut tables = PageTables::new(gib_blocks)?;
@@ -61,6 +69,8 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
                 initrd.as_ptr() as u64
             },
             initrd_len: initrd.len() as u64,
+            cmdline_phys,
+            cmdline_len: cmdline_len as u64,
         });
     }
     core::mem::forget(memory_map);
@@ -71,6 +81,27 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
         tables.root,
         identity.root,
     )
+}
+
+/// Copies the `options` of the boot entry to `buffer` as ASCII, `?` for
+/// what is not, cut to what fits, and returns their length: 0 if there are
+/// none.
+fn read_command_line(buffer: &mut [u8]) -> usize {
+    let Ok(image) = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()) else {
+        return 0;
+    };
+    let Ok(options) = image.load_options_as_cstr16() else {
+        return 0;
+    };
+    let mut len = 0;
+    for (byte, &option) in buffer.iter_mut().zip(options.to_u16_slice()) {
+        let ascii = u8::try_from(option).ok();
+        *byte = ascii
+            .filter(|byte| (b' '..=b'~').contains(byte))
+            .unwrap_or(b'?');
+        len += 1;
+    }
+    len
 }
 
 /// Reads a file of the boot volume into pages of `memory_type`, or `None`

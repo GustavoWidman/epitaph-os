@@ -1,15 +1,25 @@
 #!/bin/sh
 # /init of the disk boot's initramfs. It loads the modules under
-# /lib/modules when the kernel takes modules, mounts the root partition of
-# the first virtio disk read-write, and switches to it, where /init is the
-# test runner. A step that fails aborts the disk suite in the result
-# protocol of docs/testing.md and powers off, so the boot fails at once with
-# the reason.
+# /lib/modules when the kernel takes modules, mounts the partition that
+# root= on the kernel's command line names read-write, and switches to it,
+# where /init is the test runner. The name is a device, or PARTUUID=, UUID=
+# or LABEL= and what the partition's GPT entry or its filesystem goes by. A
+# step that fails aborts the disk suite in the result protocol of
+# docs/testing.md and powers off, so the boot fails at once with the reason.
 
 abort() {
     printf '\036EPT suite disk abort reason=%s\n' "$*"
     poweroff -f
     exit 1
+}
+
+# The device root= names; nothing while no disk matches.
+device() {
+    case $root in
+    PARTUUID=*) readlink -f "/dev/disk/by-partuuid/${root#*=}" ;;
+    UUID=* | LABEL=*) findfs "$root" 2>/dev/null ;;
+    *) echo "$root" ;;
+    esac
 }
 
 mount -t devtmpfs devtmpfs /dev || abort "cannot mount devtmpfs on /dev"
@@ -22,14 +32,21 @@ if [ -e /proc/modules ]; then
     done
 fi
 
+root=/dev/vda1
+for option in $(cat /proc/cmdline); do
+    case $option in
+    root=*) root=${option#root=} ;;
+    esac
+done
+
 tries=50
-while [ ! -b /dev/vda1 ]; do
+while device=$(device); [ ! -b "$device" ]; do
     tries=$((tries - 1))
-    [ "$tries" -gt 0 ] || abort "no /dev/vda1 after 5 s"
+    [ "$tries" -gt 0 ] || abort "no disk with root=$root after 5 s"
     sleep 0.1
 done
 
-mount -t ext4 /dev/vda1 /newroot || abort "cannot mount /dev/vda1 as ext4"
+mount -t ext4 "$device" /newroot || abort "cannot mount $device as ext4"
 mount -t tmpfs tmpfs /newroot/tmp || abort "cannot mount a tmpfs on /newroot/tmp"
 umount /proc
 exec switch_root /newroot /init
