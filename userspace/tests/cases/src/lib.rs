@@ -11,6 +11,7 @@ pub mod packet;
 pub mod pty;
 pub mod raw;
 pub mod supervise;
+pub mod vgetrandom;
 pub mod watch_table;
 pub mod watches;
 
