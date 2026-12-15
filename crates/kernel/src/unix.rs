@@ -251,6 +251,19 @@ struct State {
     closed: bool,
 }
 
+impl State {
+    /// The connections that wait for `accept`, if there is room for one
+    /// more. `ECONNREFUSED` of a socket that does not listen.
+    fn pending(&mut self) -> Result<Option<&mut VecDeque<Arc<Socket>>>, Errno> {
+        match &mut self.role {
+            Role::Listening { backlog, pending } if !self.closed => {
+                Ok((pending.len() <= *backlog).then_some(pending))
+            }
+            _ => Err(Errno::ECONNREFUSED),
+        }
+    }
+}
+
 pub struct Socket {
     me: Weak<Socket>,
     kind: Kind,
@@ -382,10 +395,13 @@ impl Socket {
         Key::Abstract(self.net.origin.inode, self.kind, name.to_vec())
     }
 
-    /// `EPERM` if the Landlock domain of the caller keeps it from a socket
-    /// with an abstract name, which no rule on files could allow. One that
-    /// is the peer already was in reach when it became that.
+    /// `EPERM` if the Landlock domain of the caller keeps it from `other` for
+    /// its abstract name, which no rule on files could allow. One that is the
+    /// peer already was in reach when it became that.
     fn may_reach(&self, other: &Arc<Socket>) -> Result<(), Errno> {
+        if !matches!(other.state.lock().address, Address::Abstract(_)) {
+            return Ok(());
+        }
         let scope = Scope::LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
         let kept = match &process::cred().domain {
             Some(domain) => domain.keeps_from(other.domain.as_ref(), scope),
@@ -505,13 +521,9 @@ impl Socket {
             if target.state.lock().closed {
                 return Err(Errno::ECONNREFUSED);
             }
+            self.may_reach(&target)?;
             self.state.lock().role = Role::Connected(target);
             return Ok(());
-        }
-        match self.state.lock().role {
-            Role::Unconnected => {}
-            Role::Listening { .. } => return Err(Errno::EINVAL),
-            Role::Connected(_) | Role::Disconnected => return Err(Errno::EISCONN),
         }
         let client = Peer::caller();
         // It is in the namespace of who connects, as on Linux.
@@ -521,19 +533,22 @@ impl Socket {
             state.role = Role::Connected(self.this());
             state.peer = Some(client.clone());
         }
-        let queued = |target: &Socket| -> Result<Option<Peer>, Errno> {
-            let mut state = target.state.lock();
-            let (listener, closed) = (state.peer.clone(), state.closed);
-            match &mut state.role {
-                Role::Listening { backlog, pending } if !closed => {
-                    if pending.len() > *backlog {
-                        return Ok(None);
-                    }
-                    pending.push_back(server.clone());
-                    Ok(Some(listener.unwrap_or_else(|| client.clone())))
-                }
-                _ => Err(Errno::ECONNREFUSED),
+        let queued = |target: &Arc<Socket>| -> Result<Option<Peer>, Errno> {
+            if target.state.lock().pending()?.is_none() {
+                return Ok(None);
             }
+            match self.state.lock().role {
+                Role::Unconnected => {}
+                Role::Listening { .. } => return Err(Errno::EINVAL),
+                Role::Connected(_) | Role::Disconnected => return Err(Errno::EISCONN),
+            }
+            self.may_reach(target)?;
+            let mut state = target.state.lock();
+            let listener = state.peer.clone();
+            Ok(state.pending()?.map(|pending| {
+                pending.push_back(server.clone());
+                listener.unwrap_or_else(|| client.clone())
+            }))
         };
         let listener = match queued(&target)? {
             Some(listener) => listener,
@@ -628,7 +643,10 @@ impl Socket {
             }
             Kind::Datagram => {
                 let target = match to {
-                    Some(target) => target,
+                    Some(target) => {
+                        self.may_reach(&target)?;
+                        target
+                    }
                     None => self.peer().ok_or(Errno::ENOTCONN)?,
                 };
                 self.send_message(&target, data, ancillary, nonblocking)
@@ -1134,9 +1152,6 @@ pub fn find(
         .ok_or(Errno::ECONNREFUSED)?;
     if found.kind != from.kind {
         return Err(Errno::EPROTOTYPE);
-    }
-    if matches!(address, Address::Abstract(_)) {
-        from.may_reach(&found)?;
     }
     Ok(found)
 }
