@@ -236,6 +236,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     child.set_comm(&thread.comm());
     let policy = thread.policy.load(Ordering::Relaxed);
     child.policy.store(policy, Ordering::Relaxed);
+    child.timer_slack.inherit(&thread.timer_slack);
     if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
         child.set_clear_child_tid(args.child_tid);
     }

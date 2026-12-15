@@ -79,6 +79,18 @@ fn policy(number: u32) -> Result<(Policy, bool)> {
     Ok((policy, number & SCHED_RESET_ON_FORK != 0))
 }
 
+/// Changes how `task` is scheduled. A real-time policy takes the slack that
+/// was set for its timers away.
+fn change(task: &Arc<Task>, how: impl FnOnce(Scheduling) -> Result<Scheduling>) -> Result<()> {
+    sched::set_scheduling(task, how)?;
+    if let Some(user) = task.user() {
+        if task.scheduling().policy.is_realtime() {
+            user.timer_slack.set(0);
+        }
+    }
+    Ok(())
+}
+
 /// Gives the thread the `priority` a program has at `param`, and a policy
 /// if there is one.
 fn set_priority(tid: Pid, policy: Option<u32>, param: u64) -> Result {
@@ -89,7 +101,7 @@ fn set_priority(tid: Pid, policy: Option<u32>, param: u64) -> Result {
     let task = thread(tid)?;
     let policy = policy.map(self::policy).transpose()?;
     let rights = rights(&task)?;
-    sched::set_scheduling(&task, |now| {
+    change(&task, |now| {
         let request = Request {
             policy,
             priority: priority as u32,
@@ -183,7 +195,7 @@ pub fn sched_setattr(tid: Pid, attr: u64, flags: u32) -> Result {
         return Err(Errno::EINVAL);
     }
     let rights = rights(&task)?;
-    sched::set_scheduling(&task, |now| {
+    change(&task, |now| {
         let request = match has(SCHED_FLAG_KEEP_PARAMS) {
             true => Request {
                 policy,
