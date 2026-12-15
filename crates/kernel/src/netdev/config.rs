@@ -347,6 +347,9 @@ enum Effect {
 pub struct Draft {
     config: Config,
     changes: Vec<Change>,
+    /// The configuration differs in something no [`Change`] tells, such as
+    /// when a route ends.
+    dirty: bool,
     effects: Vec<Effect>,
 }
 
@@ -734,6 +737,7 @@ impl Draft {
             self.add_kernel_route(route);
         }
         self.config.timed_routes.push((route, until(now, seconds)));
+        self.dirty = true;
     }
 
     /// Ends what was advertised until `now`: addresses whose valid
@@ -910,10 +914,11 @@ pub fn change<T>(edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T,
         let mut draft = Draft {
             config: Config::clone(current),
             changes: Vec::new(),
+            dirty: false,
             effects: Vec::new(),
         };
         let result = edit(&mut draft)?;
-        if draft.changes.is_empty() {
+        if draft.changes.is_empty() && !draft.dirty {
             return Ok(result);
         }
         draft.config.generation += 1;
