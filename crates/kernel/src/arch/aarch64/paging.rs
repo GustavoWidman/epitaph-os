@@ -48,6 +48,8 @@ impl Paging for Aarch64 {
             if !flags.contains(PageFlags::EXECUTE) {
                 entry |= UXN;
             }
+        } else if flags.contains(PageFlags::NO_ACCESS) {
+            entry |= NOT_GLOBAL | PXN | UXN;
         } else {
             entry |= UXN;
             if !flags.contains(PageFlags::EXECUTE) {
@@ -137,6 +139,8 @@ impl Paging for Aarch64 {
         let user = entry & AP_EL0 != 0;
         if user {
             flags = flags | PageFlags::USER;
+        } else if entry & NOT_GLOBAL != 0 {
+            return flags | PageFlags::NO_ACCESS;
         }
         if entry & (if user { UXN } else { PXN }) == 0 {
             flags = flags | PageFlags::EXECUTE;
