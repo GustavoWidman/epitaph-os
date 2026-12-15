@@ -4,7 +4,7 @@
 use abi::{Errno, Ioctl};
 use alloc::sync::Arc;
 use cred::Capability;
-use vfs::{FileOps, OpenFile, PollEvents, PollHead};
+use vfs::{FileOps, OpenFile, PollEvents, PollHead, Whence};
 
 use super::{in_pieces, mem::ALWAYS_READY};
 use crate::{
@@ -19,7 +19,11 @@ pub struct Random {
 }
 
 impl FileOps for Random {
-    fn seeks_nowhere(&self) -> bool {
+    fn seek(&self, _offset: i64, _whence: Whence) -> vfs::Result<u64> {
+        Ok(0)
+    }
+
+    fn is_endless(&self) -> bool {
         true
     }
 

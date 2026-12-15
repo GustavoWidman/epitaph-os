@@ -397,13 +397,13 @@ impl Inode for ProcInode {
         }
     }
 
-    fn open(&self, _cred: &Cred) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(Opened {
+    fn open(&self, _cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
+        Ok(Some(Arc::new(Opened {
             inode: self.clone(),
             text: Text::default(),
             seen: AtomicU64::new(mounts::changes()),
             opener: process::cred(),
-        }))
+        })))
     }
 
     /// Only the truncation of opening a control file for writing, which

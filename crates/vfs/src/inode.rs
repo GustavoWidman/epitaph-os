@@ -291,8 +291,8 @@ pub trait Inode: Any + Send + Sync {
     /// What reads and writes a regular file that `cred` opens, for one that
     /// keeps something for each opening, such as who may do what through
     /// it; `None` for one that keeps its data in the inode.
-    fn open(&self, _cred: &Cred) -> Option<Arc<dyn FileOps>> {
-        None
+    fn open(&self, _cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
+        Ok(None)
     }
 
     /// For a file that stands for a mount namespace, so that a mount of it

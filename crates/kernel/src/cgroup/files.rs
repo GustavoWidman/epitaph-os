@@ -448,9 +448,9 @@ impl Inode for Node {
         })
     }
 
-    fn open(&self, cred: &Cred) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(Opened {
-            node: self.this.upgrade()?,
+    fn open(&self, cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
+        Ok(Some(Arc::new(Opened {
+            node: self.this.upgrade().expect("somebody opens it"),
             cred: cred.clone(),
             ns: sched::current()
                 .user()
@@ -458,7 +458,7 @@ impl Inode for Node {
             text: Text::default(),
             seen: AtomicU64::new(0),
             peak: AtomicU64::new(NOT_WRITTEN),
-        }))
+        })))
     }
 
     fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {

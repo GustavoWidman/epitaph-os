@@ -1,6 +1,6 @@
 //! `/dev/null`, `/dev/zero` and `/dev/full`.
 
-use vfs::{Errno, FileOps, OpenFile, PollEvents};
+use vfs::{Errno, FileOps, OpenFile, PollEvents, Whence};
 
 use super::in_pieces;
 use crate::mm::PAGE_SIZE;
@@ -11,7 +11,11 @@ pub(super) const ALWAYS_READY: PollEvents =
 pub struct Null;
 
 impl FileOps for Null {
-    fn seeks_nowhere(&self) -> bool {
+    fn seek(&self, _offset: i64, _whence: Whence) -> vfs::Result<u64> {
+        Ok(0)
+    }
+
+    fn is_endless(&self) -> bool {
         true
     }
 
@@ -37,7 +41,11 @@ pub struct Zero {
 static ZEROES: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
 impl FileOps for Zero {
-    fn seeks_nowhere(&self) -> bool {
+    fn seek(&self, _offset: i64, _whence: Whence) -> vfs::Result<u64> {
+        Ok(0)
+    }
+
+    fn is_endless(&self) -> bool {
         true
     }
 

@@ -79,8 +79,8 @@ impl Inode for NsInode {
         Err(Errno::EPERM)
     }
 
-    fn open(&self, _cred: &Cred) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(NsFile(self.0.clone())))
+    fn open(&self, _cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
+        Ok(Some(Arc::new(NsFile(self.0.clone()))))
     }
 
     fn pins_mounts(&self) -> Option<u64> {
