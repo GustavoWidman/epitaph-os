@@ -160,7 +160,9 @@ pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
     }
     let args = UserCloneArgs::read_from(&bytes).expect("every field is there");
     let has = |flag: CloneFlags| args.flags & flag.0 != 0;
-    if has(CloneFlags::CSIGNAL) || has(CloneFlags::CLONE_DETACHED) || args.exit_signal > 64 {
+    // One of the bits of the old exit signal asks for a time namespace.
+    let signal = CloneFlags::CSIGNAL.0 & !CloneFlags::CLONE_NEWTIME.0;
+    if args.flags & signal != 0 || has(CloneFlags::CLONE_DETACHED) || args.exit_signal > 64 {
         return Err(Errno::EINVAL);
     }
     if (has(CloneFlags::CLONE_THREAD) || has(CloneFlags::CLONE_PARENT)) && args.exit_signal != 0 {

@@ -187,8 +187,8 @@ impl AddressSpace {
         &mut self.image
     }
 
-    /// Maps the vDSO's data page read-only, with its image after it,
-    /// read-only and executable.
+    /// Maps the vDSO's data page read-only at `placement`, with its image
+    /// after it, read-only and executable.
     /// Page 0 of `pages` is the data page and the rest the image;
     /// `sigreturn` is where in the image a signal handler whose action names
     /// no restorer returns. Returns the start of the image.
@@ -197,10 +197,11 @@ impl AddressSpace {
         pages: Arc<KernelPages>,
         image_pages: u64,
         sigreturn: Option<u64>,
+        placement: Placement,
     ) -> Result<VirtAddr, Errno> {
         let page = PAGE_SIZE as u64;
         let data = self.map(
-            Placement::Anywhere,
+            placement,
             ((1 + image_pages) * page) as usize,
             Protection::READ,
             Sharing::Private,

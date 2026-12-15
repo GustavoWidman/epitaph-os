@@ -37,6 +37,7 @@ use super::{
     Pid, Process,
 };
 use crate::{
+    namespace,
     sched::{
         timer::{self as alarms, Expiry, TimerKey},
         Task,
@@ -54,9 +55,9 @@ pub enum Clock {
     Realtime,
     /// International atomic time, which is a fixed time ahead of that.
     Atomic,
-    /// The clocks of the time since boot, which agree because nothing
-    /// suspends.
     Monotonic,
+    /// The same, as nothing suspends, but for what a time namespace adds.
+    Boottime,
     Cpu(CpuClock),
 }
 
@@ -65,8 +66,18 @@ impl Clock {
         match self {
             Clock::Realtime => time::realtime().as_nanos() as u64,
             Clock::Atomic => wall::atomic_time().as_nanos() as u64,
-            Clock::Monotonic => time::now().as_nanos(),
+            Clock::Monotonic | Clock::Boottime => time::now().as_nanos(),
             Clock::Cpu(clock) => clock.now().as_nanos() as u64,
+        }
+    }
+
+    /// What it says when it says `time` to the calling thread, whose time
+    /// namespace may add to it.
+    fn seen_from_here(&self, time: Duration) -> u64 {
+        match self {
+            Clock::Monotonic => namespace::Clock::Monotonic.instant(time).as_nanos(),
+            Clock::Boottime => namespace::Clock::Boottime.instant(time).as_nanos(),
+            _ => nanos(time),
         }
     }
 }
@@ -156,12 +167,10 @@ impl PosixTimer {
                 (Clock::Realtime | Clock::Atomic, false) => Clock::Monotonic,
                 (clock, _) => clock.clone(),
             };
-            let start = match absolute {
-                true => 0,
-                false => state.base.now(),
-            };
-            let value = nanos(new.value);
-            let due = (value != 0).then(|| start.saturating_add(value));
+            let due = (new.value != Duration::ZERO).then(|| match absolute {
+                true => self.clock.seen_from_here(new.value),
+                false => state.base.now().saturating_add(nanos(new.value)),
+            });
             state.timer.set(due, nanos(new.interval));
             let due = due.filter(|_| self.arm(&mut state));
             (old, stale, due)
@@ -193,7 +202,7 @@ impl PosixTimer {
             return false;
         };
         let at = match &state.base {
-            Clock::Monotonic => Instant::from_nanos(due),
+            Clock::Monotonic | Clock::Boottime => Instant::from_nanos(due),
             Clock::Realtime => time::instant_of(Duration::from_nanos(due)),
             Clock::Atomic => {
                 let due = Duration::from_nanos(due);

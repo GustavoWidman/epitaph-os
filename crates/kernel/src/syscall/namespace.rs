@@ -12,6 +12,7 @@ use crate::{
     namespace::{self, Namespace},
     pidfd::PidFd,
     process::{self, current},
+    vdso,
 };
 
 /// The parts of a process that only one with a single thread stops sharing.
@@ -104,6 +105,7 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
     let mut cred = thread.cred();
     let mut new = (*thread.namespaces()).clone();
     let mut root = None;
+    let mut time = None;
     for namespace in entered {
         match namespace {
             Namespace::User(ns) => {
@@ -141,7 +143,21 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
                 may_enter(&cred, &ns.origin.owner)?;
                 new.cgroup = ns;
             }
+            Namespace::Time(ns) => {
+                // What its other threads read would jump.
+                if !process::is_alone() {
+                    return Err(Errno::EUSERS);
+                }
+                may_enter(&cred, &ns.origin.owner)?;
+                time = Some(ns);
+            }
         }
+    }
+    if let Some(time) = time {
+        thread
+            .mm()
+            .with(|space| vdso::change(space, !time.is_initial()))?;
+        new.enter_time(time);
     }
     let fs = thread.fs();
     if let Some(root) = root {

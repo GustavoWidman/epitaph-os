@@ -72,6 +72,8 @@ pub struct ExecArgs<'a> {
     /// Where its parts go, for a stack of up to `stack_limit` bytes.
     pub layout: Layout,
     pub stack_limit: u64,
+    /// Its clocks are those of a time namespace, not the kernel's.
+    pub clocks_apart: bool,
 }
 
 /// A program ready to enter user mode: activate `address_space`, then jump
@@ -135,7 +137,7 @@ pub fn load(
     let heap = program.end.as_u64() + args.layout.before_heap;
     address_space.init_brk(VirtAddr::new(heap));
 
-    crate::vdso::map(&mut address_space)?;
+    crate::vdso::map(&mut address_space, args.clocks_apart)?;
     let stack_pointer = stack::build(&mut address_space, &program, interpreter.as_ref(), args)?;
     let entry = interpreter
         .as_ref()

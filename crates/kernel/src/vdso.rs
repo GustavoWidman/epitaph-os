@@ -7,6 +7,10 @@
 //! into the kernel from `asm/vdso_*.S` and copied into pages of its own at
 //! boot; `execve` maps it among the mappings of the new program, which start
 //! at a random address, and announces it with `AT_SYSINFO_EHDR`.
+//!
+//! The members of a time namespace other than the initial one have another
+//! copy, whose `clock_gettime` is the system call, as only the kernel knows
+//! what their clocks say.
 
 use alloc::sync::Arc;
 use core::{
@@ -19,7 +23,7 @@ use spin::Once;
 
 use crate::{
     mm::{
-        user::{AddressSpace, KernelPages},
+        user::{AddressSpace, KernelPages, Placement, VmaName},
         VirtAddr, PAGE_SIZE,
     },
     time::{self, Params},
@@ -44,6 +48,7 @@ core::arch::global_asm!(
 unsafe extern "C" {
     static vdso_image_start: u8;
     static vdso_image_end: u8;
+    static vdso_clock_gettime: u8;
     #[cfg(target_arch = "aarch64")]
     static vdso_rt_sigreturn: u8;
 }
@@ -90,9 +95,24 @@ impl Data {
     }
 }
 
+/// The instructions of a `clock_gettime` that is the system call.
+#[cfg(target_arch = "aarch64")]
+const CLOCK_GETTIME: &[u32] = &[
+    0xd280_0e28, // mov x8, #113
+    0xd400_0001, // svc #0
+    0xd65f_03c0, // ret
+];
+#[cfg(target_arch = "x86_64")]
+const CLOCK_GETTIME: &[u32] = &[
+    0x0000_e4b8, // mov eax, 228
+    0xc305_0f00, // the rest of it; syscall; ret
+];
+
 struct Vdso {
     /// The data page, then the image.
     pages: Arc<KernelPages>,
+    /// The same for time namespaces.
+    asking: Arc<KernelPages>,
     image_pages: u64,
     /// Where `__kernel_rt_sigreturn` lies in the image.
     sigreturn: Option<u64>,
@@ -116,51 +136,104 @@ fn sigreturn_offset() -> Option<u64> {
     None
 }
 
-/// Copies the image into pages of its own and fills the data page from
-/// the clock. Runs once, after `time::init`.
+/// The image in pages of its own, behind a data page filled from the
+/// clock.
+fn copy() -> Option<KernelPages> {
+    let image = image();
+    let pages = KernelPages::new(1 + image.len().div_ceil(PAGE_SIZE))?;
+    for (index, chunk) in image.chunks(PAGE_SIZE).enumerate() {
+        let to = pages.frame(1 + index).to_virt().as_ptr::<u8>();
+        unsafe { ptr::copy_nonoverlapping(chunk.as_ptr(), to, chunk.len()) };
+    }
+    let data = Data::of(&pages);
+    let (raw_base_ticks, raw_nanos_per_tick) = time::raw_params();
+    data.raw_base_ticks.store(raw_base_ticks, Ordering::Relaxed);
+    data.raw_nanos_per_tick
+        .store(raw_nanos_per_tick, Ordering::Relaxed);
+    data.write(time::params());
+    Some(pages)
+}
+
+/// Makes the copies. Runs once, after `time::init`.
 pub fn init() {
     VDSO.call_once(|| {
-        let image = image();
-        let image_pages = image.len().div_ceil(PAGE_SIZE);
-        let pages = KernelPages::new(1 + image_pages)?;
-        for (index, chunk) in image.chunks(PAGE_SIZE).enumerate() {
-            let to = pages.frame(1 + index).to_virt().as_ptr::<u8>();
-            unsafe { ptr::copy_nonoverlapping(chunk.as_ptr(), to, chunk.len()) };
+        let pages = copy()?;
+        let asking = copy()?;
+        let place = &raw const vdso_clock_gettime as usize - &raw const vdso_image_start as usize;
+        let at = place % PAGE_SIZE;
+        assert!(
+            at + size_of_val(CLOCK_GETTIME) <= PAGE_SIZE,
+            "the vDSO's clock_gettime starts at the end of a page"
+        );
+        let to = asking.frame(1 + place / PAGE_SIZE).to_virt().as_ptr::<u8>();
+        // SAFETY: the function is longer than this, and nothing runs the
+        // copy before it is whole.
+        unsafe {
+            let to = to.add(at).cast::<u32>();
+            ptr::copy_nonoverlapping(CLOCK_GETTIME.as_ptr(), to, CLOCK_GETTIME.len());
         }
-        let data = Data::of(&pages);
-        let (raw_base_ticks, raw_nanos_per_tick) = time::raw_params();
-        data.raw_base_ticks.store(raw_base_ticks, Ordering::Relaxed);
-        data.raw_nanos_per_tick
-            .store(raw_nanos_per_tick, Ordering::Relaxed);
-        data.write(time::params());
         Some(Vdso {
             pages: Arc::new(pages),
-            image_pages: image_pages as u64,
+            asking: Arc::new(asking),
+            image_pages: image().len().div_ceil(PAGE_SIZE) as u64,
             sigreturn: sigreturn_offset(),
         })
     });
 }
 
+/// The data pages of the copies, once there are any.
+fn data() -> impl Iterator<Item = &'static Data> {
+    let vdso = VDSO.get().and_then(Option::as_ref).into_iter();
+    vdso.flat_map(|vdso| [&vdso.pages, &vdso.asking].map(|pages| Data::of(pages)))
+}
+
 /// Tells the programs that the kernel's generation of random keys is now
 /// `generation`.
 pub(crate) fn set_random_generation(generation: u64) {
-    if let Some(vdso) = VDSO.get().and_then(Option::as_ref) {
-        let data = Data::of(&vdso.pages);
-        data.random_generation.store(generation, Ordering::Release);
-    }
+    data().for_each(|data| data.random_generation.store(generation, Ordering::Release));
 }
 
 /// Has the vDSO compute the time from `params`, as the kernel does. There is
 /// one caller at a time.
 pub fn update(params: Params) {
-    if let Some(vdso) = VDSO.get().and_then(Option::as_ref) {
-        Data::of(&vdso.pages).write(params);
+    data().for_each(|data| data.write(params));
+}
+
+fn get() -> Result<&'static Vdso, Errno> {
+    VDSO.get().and_then(Option::as_ref).ok_or(Errno::ENOMEM)
+}
+
+impl Vdso {
+    fn map(
+        &self,
+        space: &mut AddressSpace,
+        clocks_apart: bool,
+        placement: Placement,
+    ) -> Result<VirtAddr, Errno> {
+        let pages = match clocks_apart {
+            true => &self.asking,
+            false => &self.pages,
+        };
+        space.map_vdso(pages.clone(), self.image_pages, self.sigreturn, placement)
     }
 }
 
-/// Maps the vDSO into a new image's address space and returns where its
-/// image starts.
-pub fn map(space: &mut AddressSpace) -> Result<VirtAddr, Errno> {
-    let vdso = VDSO.get().and_then(Option::as_ref).ok_or(Errno::ENOMEM)?;
-    space.map_vdso(vdso.pages.clone(), vdso.image_pages, vdso.sigreturn)
+/// Maps the vDSO into the address space of a new image and returns where its
+/// image starts. With `clocks_apart` it is the one for time namespaces.
+pub fn map(space: &mut AddressSpace, clocks_apart: bool) -> Result<VirtAddr, Errno> {
+    get()?.map(space, clocks_apart, Placement::Anywhere)
+}
+
+/// Puts the vDSO that [`map`] would in the place of the one in `space`, if
+/// that is still where `execve` put it.
+pub fn change(space: &mut AddressSpace, clocks_apart: bool) -> Result<(), Errno> {
+    let Some(image) = space.vdso() else {
+        return Ok(());
+    };
+    let data = VirtAddr::new(image.as_u64() - PAGE_SIZE as u64);
+    let is = |at, name| space.vma_at(at).is_some_and(|vma| vma.name == name);
+    if is(data, VmaName::Vvar) && is(image, VmaName::Vdso) {
+        get()?.map(space, clocks_apart, Placement::Fixed(data))?;
+    }
+    Ok(())
 }

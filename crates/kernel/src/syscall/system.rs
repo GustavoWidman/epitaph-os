@@ -17,7 +17,7 @@ use super::{
 use crate::{
     console::{CONSOLE_LEVEL, LOG, LOG_SIZE},
     mm,
-    namespace::{Name, UtsNs, NAME_MAX},
+    namespace::{Clock, Name, UtsNs, NAME_MAX},
     process::{
         self,
         signal::{self, Restart},
@@ -71,7 +71,7 @@ pub fn set_name(which: fn(&UtsNs) -> &Name, text: u64, len: i32) -> Result {
 pub fn sysinfo(buf: u64) -> Result {
     let stats = mm::stats();
     let mut info = Sysinfo::zeroed();
-    info.uptime = time::now().as_nanos().div_ceil(1_000_000_000) as i64;
+    info.uptime = Clock::Boottime.now().as_nanos().div_ceil(1_000_000_000) as i64;
     info.totalram = stats.total_bytes;
     info.freeram = stats.free_bytes;
     info.procs = process::count() as u16;
