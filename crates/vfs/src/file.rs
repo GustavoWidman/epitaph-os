@@ -300,6 +300,8 @@ pub struct OpenFile {
     offset: SleepyMutex<u64>,
     /// The count of [`Inode::changes`] that `poll` last told of.
     seen: AtomicU64,
+    /// What the kernel keeps with the description, once it needs to.
+    attachment: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     /// What hears of the description going away: `epoll` interests in it.
     release_hooks: Mutex<Vec<Arc<dyn Watcher>>>,
     /// What gives up the locks it holds when it goes away.
@@ -350,6 +352,7 @@ impl OpenFile {
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
             offset: SleepyMutex::new(0),
             seen: AtomicU64::new(0),
+            attachment: Mutex::new(None),
             release_hooks: Mutex::new(Vec::new()),
             unlock: Once::new(),
         }
@@ -377,6 +380,15 @@ impl OpenFile {
             (Io::Inode(_), Some(path)) => Some(path.inode().changes()?.1),
             _ => self.ops()?.poll_head(),
         }
+    }
+
+    /// What the kernel keeps with the description: what `make` returned the
+    /// first time.
+    pub fn attachment<T: Any + Send + Sync>(
+        &self,
+        make: impl FnOnce() -> Arc<T>,
+    ) -> Arc<dyn Any + Send + Sync> {
+        self.attachment.lock().get_or_insert_with(|| make()).clone()
     }
 
     /// Calls `hook.released()` when the description goes away, unless

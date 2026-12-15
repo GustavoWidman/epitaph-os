@@ -32,6 +32,7 @@ pub mod process;
 pub mod procfs;
 pub mod random;
 pub mod sched;
+pub mod sigio;
 pub mod signalfd;
 pub mod smp;
 pub mod sync;
