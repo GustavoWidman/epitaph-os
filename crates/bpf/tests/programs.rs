@@ -1,6 +1,6 @@
 //! What the checks refuse, and what checked programs compute.
 
-use bpf::{Instruction, Program, Refused, SeccompData, MAX_INSTRUCTIONS};
+use bpf::{Ancillary, Data, Instruction, Program, Refused, SeccompData, Size, MAX_INSTRUCTIONS};
 
 const LD_IMM: u16 = 0x00;
 const LDX_IMM: u16 = 0x01;
@@ -270,12 +270,91 @@ fn packet_loads() {
         (LD_W_ABS, 2),
         (LD_H_ABS, 4),
         (LD_B_ABS, 5),
-        (LD_W_ABS, u32::MAX),
+        (LD_W_ABS, 0xffff_efff),
         (LDX_MSH, 5),
     ] {
         assert_eq!(past(code, at), 0, "{code:#x} at {at}");
     }
     assert_eq!(indirect(u32::MAX, 2), 0, "the sum does not wrap");
+}
+
+/// A packet that came with ethertype 0x0800 as a broadcast on interface 2.
+struct Arrived<'a>(&'a [u8]);
+
+impl Data for Arrived<'_> {
+    fn len(&self) -> u32 {
+        Data::len(self.0)
+    }
+
+    fn load(&self, offset: u32, size: Size) -> Option<u32> {
+        self.0.load(offset, size)
+    }
+
+    fn ancillary(&self, what: Ancillary) -> Option<u32> {
+        Some(match what {
+            Ancillary::Protocol => 0x0800,
+            Ancillary::PacketType => 1,
+            Ancillary::Interface => 2,
+        })
+    }
+}
+
+#[test]
+fn ancillary_loads() {
+    const SKF_AD_OFF: u32 = 0xffff_f000;
+    for (offset, value) in [(0, 0x0800), (4, 1), (8, 2)] {
+        // Linux takes every size for them.
+        for code in [LD_W_ABS, LD_H_ABS, LD_B_ABS] {
+            let raw = [op(code, SKF_AD_OFF + offset), op(RET_A, 0)];
+            let program = Program::for_packets(&raw).expect("a valid program");
+            assert_eq!(program.run(&Arrived(&[])), value);
+            // Nothing is known of bytes alone.
+            assert_eq!(run(&raw, &[0; 64]), 0);
+            assert!(Program::for_seccomp(&raw).is_err());
+        }
+    }
+    for offset in [12, 1, 0xfff] {
+        let raw = [op(LD_W_ABS, SKF_AD_OFF + offset), op(RET_A, 0)];
+        assert_eq!(refused(&raw), Refused::Load(0));
+    }
+    // An index register does not reach them.
+    let raw = [op(LDX_IMM, SKF_AD_OFF), op(LD_W_IND, 4), op(RET_A, 0)];
+    let program = Program::for_packets(&raw).expect("a valid program");
+    assert_eq!(program.run(&Arrived(&[0; 64])), 0);
+}
+
+/// The filter busybox udhcpc puts on its packet socket, whose packets
+/// start at the IP header: UDP to port 68, and no fragment but the first.
+#[test]
+fn udhcpc_takes_only_dhcp_replies() {
+    let program = [
+        op(LD_B_ABS, 9),
+        branch(JEQ_K, 17, 0, 6),
+        op(LD_H_ABS, 6),
+        branch(0x45, 0x1fff, 4, 0),
+        op(LDX_MSH, 0),
+        op(0x48, 2),
+        branch(JEQ_K, 68, 0, 1),
+        op(RET_K, 0x7fff_ffff),
+        op(RET_K, 0),
+    ];
+    // A header of 24 bytes, so that the port is not at its usual place.
+    let mut reply = [0u8; 40];
+    reply[0] = 0x46;
+    reply[9] = 17;
+    reply[26..28].copy_from_slice(&68u16.to_be_bytes());
+    let with = |at: usize, byte: u8| {
+        let mut packet = reply;
+        packet[at] = byte;
+        run(&program, &packet)
+    };
+    assert_eq!(run(&program, &reply), 0x7fff_ffff);
+    assert_eq!(with(27, 67), 0, "another port");
+    assert_eq!(with(9, 6), 0, "TCP");
+    assert_eq!(with(7, 1), 0, "a later fragment");
+    assert_eq!(with(6, 0x40), 0x7fff_ffff, "don't fragment");
+    assert_eq!(run(&program, &reply[..27]), 0, "cut inside the port");
+    assert_eq!(run(&program, &[]), 0);
 }
 
 #[test]
