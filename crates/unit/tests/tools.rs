@@ -1,0 +1,726 @@
+//! The log, `systemctl` and `tmpfiles.d`.
+
+mod common;
+
+use common::world::World;
+use common::{host, Tree};
+use unit::config::exec::LogRate;
+use unit::config::{EmergencyAction, JobMode};
+use unit::journal::{
+    matches, native, prefixed, syslog, Entry, Filter, Journal, Lines, Output, StreamHeader,
+    LINE_MAX,
+};
+use unit::journalctl::Reading;
+use unit::manager::{Clock, Event, JobResult, Pid, Request};
+use unit::name::Name;
+use unit::systemctl::{self, Call, Reply, System};
+use unit::tmpfiles::{self, path_matches, Kind, Scope};
+use unit::value::{DAY, SEC};
+
+fn entry(unit: &str, priority: u8, message: &str) -> Entry {
+    Entry {
+        clock: Clock {
+            monotonic: 1_500_000,
+            // 2026-12-15 04:55:28 UTC
+            realtime: 1_797_310_528 * SEC,
+        },
+        priority,
+        unit: Some(unit.into()),
+        identifier: Some("prog".into()),
+        pid: Some(42),
+        message: message.to_string(),
+    }
+}
+
+fn messages(journal: &Journal, filter: &Filter, from: u64) -> Vec<String> {
+    (from..journal.range().end)
+        .filter_map(|number| journal.get(number))
+        .filter(|entry| filter.admits(entry))
+        .map(|entry| entry.message.clone())
+        .collect()
+}
+
+#[test]
+fn the_journal_keeps_the_newest_entries_within_its_size() {
+    let mut journal = Journal::new(4096);
+    for number in 0..100 {
+        journal.add(entry("a.service", 6, &format!("{number:0100}")));
+    }
+    let range = journal.range();
+    assert_eq!(range.end, 100);
+    assert!((5..40).contains(&(range.end - range.start)), "{range:?}");
+    assert!(journal.get(range.start - 1).is_none());
+    assert!(journal.get(99).unwrap().message.ends_with("99"));
+    // One that is too large on its own still is the newest entry.
+    journal.add(entry("a.service", 6, &"x".repeat(2 * LINE_MAX)));
+    assert_eq!(journal.range(), 100..101);
+    assert_eq!(journal.get(100).unwrap().message.len(), LINE_MAX);
+}
+
+#[test]
+fn a_unit_that_talks_too_much_is_cut_short() {
+    let mut journal = Journal::new(1 << 20);
+    let (interval, burst) = (2 * SEC, 3);
+    journal.set_rate("a.service", LogRate { interval, burst });
+    let mut say = |unit: &str, pid: Pid, at: u64, message: &str| {
+        let mut entry = entry(unit, 6, message);
+        entry.pid = Some(pid);
+        entry.clock.monotonic = at * SEC;
+        if journal.admits(&entry) {
+            journal.add(entry);
+        }
+    };
+    for number in 0..5 {
+        say("a.service", 42, 10, &format!("a{number}"));
+        say("b.service", 43, 10, &format!("b{number}"));
+    }
+    say("a.service", 1, 10, "the manager's");
+    say("a.service", 42, 12, "later");
+    let all = Filter::default();
+    let a = Filter {
+        units: vec!["a.service".to_string()],
+        ..Filter::default()
+    };
+    assert_eq!(
+        messages(&journal, &a, 0),
+        [
+            "a0",
+            "a1",
+            "a2",
+            "the manager's",
+            "Suppressed 2 messages from a.service",
+            "later"
+        ]
+    );
+    assert_eq!(messages(&journal, &all, 0).len(), 11);
+}
+
+#[test]
+fn filters_pick_units_priorities_and_the_last_lines() {
+    let mut journal = Journal::new(1 << 20);
+    for (unit, priority, message) in [
+        ("a.service", 6, "a1"),
+        ("b.service", 3, "b1"),
+        ("a.service", 3, "a2"),
+        ("b.service", 7, "b2"),
+        ("a.service", 7, "a3"),
+    ] {
+        journal.add(entry(unit, priority, message));
+    }
+    let filter = |units: &[&str], priorities| Filter {
+        units: units.iter().map(|unit| unit.to_string()).collect(),
+        priorities,
+        ..Filter::default()
+    };
+    let a = filter(&["a.service"], None);
+    assert_eq!(messages(&journal, &a, 0), ["a1", "a2", "a3"]);
+    assert_eq!(messages(&journal, &a, journal.tail(&a, 2)), ["a2", "a3"]);
+    assert_eq!(
+        messages(&journal, &a, journal.tail(&a, 9)),
+        ["a1", "a2", "a3"]
+    );
+    assert!(messages(&journal, &a, journal.tail(&a, 0)).is_empty());
+    let errors = filter(&[], Some((0, 3)));
+    assert_eq!(messages(&journal, &errors, 0), ["b1", "a2"]);
+    let glob = filter(&["b*"], Some((7, 7)));
+    assert_eq!(messages(&journal, &glob, 0), ["b2"]);
+}
+
+#[test]
+fn globs_match_as_the_shell_has_them() {
+    for (glob, yes, no) in [
+        ("*.service", "a.service", "a.socket"),
+        ("a?c", "abc", "ac"),
+        ("[a-c]x", "bx", "dx"),
+        ("[!a-c]x", "dx", "bx"),
+        ("[]]", "]", "["),
+        ("a*b*c", "aXbYbZc", "aXbY"),
+        ("[", "[", "a"),
+        ("", "", "a"),
+    ] {
+        assert!(matches(glob, yes), "{glob} {yes}");
+        assert!(!matches(glob, no), "{glob} {no}");
+    }
+    assert!(matches("*", ""));
+    // Many stars against a long text take no longer than both multiplied.
+    assert!(!matches(&"*a".repeat(40), &"a".repeat(39)));
+    assert!(!matches(&("*a".repeat(30) + "b"), &"a".repeat(2000)));
+}
+
+#[test]
+fn entries_print_as_journalctl_prints_them() {
+    let print = |output: &str, entry: &Entry| {
+        let mut out = String::new();
+        let output = Output::parse(output).unwrap();
+        output.print(entry, "box", "b00t", &mut out);
+        out
+    };
+    let one = entry("a.service", 4, "say \"hi\"\tnow");
+    assert_eq!(
+        print("short", &one),
+        "Dec 15 04:55:28 box prog[42]: say \"hi\"\tnow\n"
+    );
+    assert_eq!(
+        print("short-iso", &one),
+        "2026-12-15T04:55:28+00:00 box prog[42]: say \"hi\"\tnow\n"
+    );
+    assert_eq!(
+        print("short-monotonic", &one),
+        "[    1.500000] box prog[42]: say \"hi\"\tnow\n"
+    );
+    assert_eq!(print("cat", &one), "say \"hi\"\tnow\n");
+    assert_eq!(
+        print("json", &one),
+        "{\"__REALTIME_TIMESTAMP\":\"1797310528000000\",\"__MONOTONIC_TIMESTAMP\":\"1500000\",\
+         \"_BOOT_ID\":\"b00t\",\"_HOSTNAME\":\"box\",\"PRIORITY\":\"4\",\
+         \"_SYSTEMD_UNIT\":\"a.service\",\"SYSLOG_IDENTIFIER\":\"prog\",\"_PID\":\"42\",\
+         \"MESSAGE\":\"say \\\"hi\\\"\\tnow\"}\n"
+    );
+    let two = entry("a.service", 4, "first\nsecond");
+    let indent = " box prog[42]: ".len();
+    assert_eq!(
+        print("short", &two),
+        format!(
+            "Dec 15 04:55:28 box prog[42]: first\n{}second\n",
+            " ".repeat(indent)
+        )
+    );
+    assert_eq!(Output::parse("export"), None);
+}
+
+#[test]
+fn syslog_messages_give_their_priority_name_and_process() {
+    let read = |text: &str| {
+        let entry = syslog(text.as_bytes());
+        let identifier = entry.identifier.as_deref().map(str::to_string);
+        (entry.priority, identifier, entry.pid, entry.message)
+    };
+    let name = |name: &str| Some(name.to_string());
+    assert_eq!(
+        read("<86>Jan  2 03:04:05 sshd[7]: Accepted key: yes\n"),
+        (6, name("sshd"), Some(7), "Accepted key: yes".to_string())
+    );
+    assert_eq!(
+        read("<3>cron: no date"),
+        (3, name("cron"), None, "no date".to_string())
+    );
+    assert_eq!(
+        read("just some text: here"),
+        (5, None, None, "just some text: here".to_string())
+    );
+    assert_eq!(prefixed("<3>x"), (Some(3), "x"));
+    for plain in ["<>x", "<x>y", "<+3>x", "<3", "x<3>"] {
+        assert_eq!(prefixed(plain), (None, plain));
+    }
+    assert_eq!(syslog("<13>Jän: x".as_bytes()).priority, 5);
+}
+
+#[test]
+fn native_messages_hold_fields_of_lines_and_of_bytes() {
+    let mut binary = b"PRIORITY=3\nSYSLOG_IDENTIFIER=me\nUNIT=x.service\nMESSAGE\n".to_vec();
+    binary.extend(5u64.to_le_bytes());
+    binary.extend(b"a\nb\nc\nOTHER=1\n");
+    let entry = native(&binary, true).unwrap();
+    assert_eq!(entry.message, "a\nb\nc");
+    assert_eq!(entry.priority, 3);
+    assert_eq!(entry.identifier.as_deref(), Some("me"));
+    assert_eq!(entry.unit.as_deref(), Some("x.service"));
+    // Only a trusted sender speaks for a unit.
+    assert_eq!(native(&binary, false).unwrap().unit, None);
+
+    assert_eq!(native(b"PRIORITY=3\n", true), None);
+    assert_eq!(native(b"MESSAGE=x\nPRIORITY=9\n", true), None);
+    let mut short = b"MESSAGE\n".to_vec();
+    short.extend(u64::MAX.to_le_bytes());
+    short.extend(b"abc");
+    assert_eq!(native(&short, true), None);
+    assert_eq!(native(b"MESSAGE\nabc", true), None);
+}
+
+#[test]
+fn a_stream_is_cut_into_lines() {
+    let mut lines = Lines::default();
+    let mut seen = Vec::new();
+    for piece in ["one\ntw", "o\r\n\nthr", "ee"] {
+        lines.push(piece.as_bytes(), |line| seen.push(line.to_string()));
+    }
+    assert_eq!(seen, ["one", "two", ""]);
+    lines.finish(|line| seen.push(line.to_string()));
+    lines.finish(|line| seen.push(line.to_string()));
+    assert_eq!(seen[3..], ["three"]);
+
+    let mut pieces = Vec::new();
+    lines.push(&vec![b'x'; LINE_MAX + 10], |line| pieces.push(line.len()));
+    lines.push(b"\n", |line| pieces.push(line.len()));
+    assert!(!pieces.is_empty() && pieces.iter().sum::<usize>() == LINE_MAX + 10);
+
+    let header = ["cat", "", "5", "1", "0", "0", "0"].map(str::to_string);
+    assert_eq!(
+        StreamHeader::parse(&header),
+        Some(StreamHeader {
+            identifier: Some("cat".to_string()),
+            unit: None,
+            priority: 5,
+            prefixed: true,
+        })
+    );
+    assert_eq!(StreamHeader::parse(&header[..6]), None);
+}
+
+#[test]
+fn journalctl_reads_its_options() {
+    let read = |line: &str| {
+        let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        Reading::parse(&arguments)
+    };
+    let reading = read("-b --no-pager -u nginx -u x.socket -p warning..err -o cat -n 5").unwrap();
+    let reading = reading.unwrap();
+    assert_eq!(reading.filter.units, ["nginx.service", "x.socket"]);
+    assert_eq!(reading.filter.priorities, Some((3, 4)));
+    assert_eq!((reading.output, reading.lines), (Output::Cat, Some(5)));
+    assert!(!reading.follow);
+    let reading = read("-fu a*").unwrap().unwrap();
+    assert_eq!(reading.filter.units, ["a*"]);
+    assert_eq!((reading.follow, reading.lines), (true, Some(10)));
+    let reading = read("-n -p3 -tcron").unwrap().unwrap();
+    assert_eq!(reading.lines, Some(10));
+    assert_eq!(reading.filter.priorities, Some((0, 3)));
+    assert_eq!(reading.filter.identifiers, ["cron"]);
+    assert_eq!(read("--lines=all -b 0").unwrap().unwrap().lines, None);
+    assert_eq!(read("--flush"), Ok(None));
+    for line in [
+        "-u", "-b -1", "-p loud", "-o xml", "-n x", "--frob", "_PID=1",
+    ] {
+        assert!(read(line).is_err(), "{line}");
+    }
+
+    let mut journal = Journal::new(1 << 20);
+    for number in 0..20 {
+        journal.add(entry("a.service", 6, &number.to_string()));
+    }
+    assert_eq!(read("-n 3").unwrap().unwrap().start(&journal), 17);
+    assert_eq!(read("").unwrap().unwrap().start(&journal), 0);
+}
+
+struct Machine {
+    journal: Journal,
+    processes: Vec<(Pid, String)>,
+}
+
+impl System for Machine {
+    fn processes(&self, unit: &Name) -> Vec<(Pid, String)> {
+        match unit.as_str() {
+            "web.service" => self.processes.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn program(&self, pid: Pid) -> Option<String> {
+        let (_, line) = self.processes.iter().find(|(known, _)| *known == pid)?;
+        let program = line.split(' ').next()?;
+        Some(program.trim_start_matches('/').to_string())
+    }
+
+    fn stored(&self, _unit: &Name) -> usize {
+        0
+    }
+
+    fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    fn boot_id(&self) -> &str {
+        "b00t"
+    }
+
+    fn hostname(&self) -> &str {
+        "box"
+    }
+}
+
+fn call(line: &str) -> Result<Call, String> {
+    let arguments: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+    systemctl::parse(&arguments)
+}
+
+/// What a query answers.
+fn ask(world: &mut World, line: &str) -> Reply {
+    let Ok(Call::Query(query)) = call(line) else {
+        panic!("not a query: {line}");
+    };
+    let mut journal = Journal::new(1 << 20);
+    journal.add(entry("web.service", 6, "hello"));
+    journal.add(entry("other.service", 6, "not mine"));
+    let machine = Machine {
+        journal,
+        processes: vec![(100, "/daemon -x".to_string()), (101, "worker".to_string())],
+    };
+    query.answer(&mut world.manager, &machine)
+}
+
+/// Units without the default dependencies, for which there are no targets.
+fn world(units: &[(&str, &str)]) -> World {
+    let tree = Tree::default();
+    for (name, text) in units {
+        tree.unit(name, &format!("[Unit]\nDefaultDependencies=no\n{text}"));
+    }
+    World::on(tree)
+}
+
+fn system() -> World {
+    let mut world = world(&[
+        (
+            "web.service",
+            "[Unit]\nDescription=The Web\nWants=side.service\n\
+             [Service]\nType=notify\nExecStart=/daemon -x\nPrivateTmp=yes\n",
+        ),
+        ("side.service", "[Service]\nExecStart=/daemon\n"),
+        ("bad.service", "[Service]\nType=oneshot\nExecStart=/false\n"),
+        ("idle.service", "[Service]\nExecStart=/daemon\n"),
+        (
+            "all.target",
+            "[Unit]\nWants=web.service inner.target\nRequires=bad.service\n",
+        ),
+        ("inner.target", "[Unit]\nWants=side.service\n"),
+    ]);
+    world.start("web.service");
+    world.notify("web.service", "READY=1\nSTATUS=serving");
+    world.start("bad.service");
+    world
+}
+
+#[test]
+fn systemctl_reads_verbs_names_and_options() {
+    let jobs = |request, units: &[&str], mode, wait| {
+        Ok(Call::Jobs {
+            request,
+            units: units.iter().map(|unit| Name::new(unit)).collect(),
+            mode,
+            wait,
+            quiet: false,
+        })
+    };
+    let replace = JobMode::Replace;
+    assert_eq!(
+        call("start nginx /mnt/data x.socket"),
+        jobs(
+            Request::Start,
+            &["nginx.service", "mnt-data.mount", "x.socket"],
+            replace,
+            true
+        )
+    );
+    assert_eq!(
+        call("--no-block restart a.service"),
+        jobs(Request::Restart, &["a.service"], replace, false)
+    );
+    assert_eq!(
+        call("stop --job-mode=fail a"),
+        jobs(Request::Stop, &["a.service"], JobMode::Fail, true)
+    );
+    assert_eq!(
+        call("isolate rescue.target"),
+        jobs(Request::Start, &["rescue.target"], JobMode::Isolate, true)
+    );
+    assert_eq!(
+        call("poweroff"),
+        jobs(
+            Request::Start,
+            &["poweroff.target"],
+            JobMode::ReplaceIrreversibly,
+            false
+        )
+    );
+    assert_eq!(
+        call("reboot -f"),
+        Ok(Call::System(EmergencyAction::RebootForce))
+    );
+    assert_eq!(call("reset-failed"), Ok(Call::ResetFailed(Vec::new())));
+    assert_eq!(call("daemon-reload"), Ok(Call::DaemonReload));
+    for (line, problem) in [
+        ("start", "Too few arguments."),
+        ("frobnicate", "Unknown command verb 'frobnicate'."),
+        ("start --frob x", "unrecognized option '--frob'"),
+        ("show x -p", "-p needs a value"),
+        ("start a/b", "Invalid unit name \"a/b\"."),
+    ] {
+        assert_eq!(call(line), Err(problem.to_string()), "{line}");
+    }
+    assert!(!call("status x").unwrap().changes_state());
+    assert!(call("start x").unwrap().changes_state());
+}
+
+#[test]
+fn is_active_and_is_failed_answer_with_their_status() {
+    let mut world = system();
+    for (line, out, status) in [
+        ("is-active web", "active\n", 0),
+        ("is-active idle", "inactive\n", 3),
+        ("is-active idle web", "inactive\nactive\n", 0),
+        ("is-active bad", "failed\n", 3),
+        ("is-active absent", "inactive\n", 4),
+        ("is-active -q web", "", 0),
+        ("is-failed bad", "failed\n", 0),
+        ("is-failed web", "active\n", 1),
+        ("is-system-running", "degraded\n", 1),
+    ] {
+        let reply = ask(&mut world, line);
+        assert_eq!((reply.out.as_str(), reply.status), (out, status), "{line}");
+    }
+}
+
+#[test]
+fn status_tells_what_a_unit_is_doing() {
+    let mut world = system();
+    world.pass(90.0);
+    let reply = ask(&mut world, "status web");
+    assert_eq!(reply.status, 0);
+    let since = "2027-01-15 08:00:00 UTC";
+    assert_eq!(
+        reply.out,
+        format!(
+            "● web.service - The Web\n     \
+                  Loaded: loaded (/etc/systemd/system/web.service)\n     \
+                  Active: active (running) since {since}; 1min 30s ago\n   \
+                Main PID: 100 (daemon)\n     \
+                  Status: \"serving\"\n\
+             Not applied: PrivateTmp\n      \
+                   Tasks: 2\n     \
+                  CGroup: /system.slice/web.service\n             \
+             ├─100 /daemon -x\n             \
+             └─101 worker\n\
+             \n\
+             Dec 15 04:55:28 box prog[42]: hello\n"
+        )
+    );
+    let failed = ask(&mut world, "status bad.service");
+    assert_eq!(failed.status, 3);
+    assert!(failed.out.starts_with("× bad.service\n"), "{}", failed.out);
+    assert!(
+        failed.out.contains("Active: failed (Result: exit-code)"),
+        "{}",
+        failed.out
+    );
+    assert!(failed.out.contains("(code=exited, status=1/FAILURE)"));
+    let absent = ask(&mut world, "status absent");
+    assert_eq!(absent.status, 4);
+    assert_eq!(absent.err, "Unit absent.service could not be found.\n");
+    // A process ID stands for its unit.
+    let by_pid = ask(&mut world, "status 100");
+    assert!(by_pid.out.starts_with("● web.service"), "{}", by_pid.out);
+}
+
+#[test]
+fn show_prints_properties_and_cat_the_files() {
+    let mut world = system();
+    let reply = ask(&mut world, "show web -p ActiveState,MainPID");
+    assert_eq!(reply.out, "ActiveState=active\nMainPID=100\n");
+    let reply = ask(&mut world, "show web bad -p Result --value");
+    assert_eq!(reply.out, "success\n\nexit-code\n");
+    let reply = ask(&mut world, "show");
+    assert!(reply.out.contains("SystemState=degraded\nNFailedUnits=1\n"));
+
+    world.tree.file(
+        "/etc/systemd/system/side.service.d/more.conf",
+        "[Service]\nNice=3",
+    );
+    world.event(Event::DaemonReload);
+    let reply = ask(&mut world, "cat side");
+    assert_eq!(
+        reply.out,
+        "# /etc/systemd/system/side.service\n[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\n\n\
+         # /etc/systemd/system/side.service.d/more.conf\n[Service]\nNice=3\n"
+    );
+    assert_eq!(ask(&mut world, "cat absent").status, 1);
+}
+
+#[test]
+fn units_and_their_dependencies_are_listed() {
+    let mut world = system();
+    world.manager.look_up(&Name::new("idle.service"));
+    let names = |reply: &Reply| -> Vec<String> {
+        let words = reply
+            .out
+            .lines()
+            .filter_map(|line| line.split_whitespace().next());
+        words.map(str::to_string).collect()
+    };
+    let reply = ask(&mut world, "list-units --type=service --no-legend --plain");
+    assert_eq!(
+        names(&reply),
+        ["bad.service", "side.service", "web.service"]
+    );
+    let reply = ask(
+        &mut world,
+        "list-units --all --no-legend --plain *le.service",
+    );
+    assert_eq!(names(&reply), ["idle.service"]);
+    let reply = ask(&mut world, "--failed --no-legend --plain");
+    assert_eq!(names(&reply), ["bad.service"]);
+    let reply = ask(&mut world, "list-units web.service");
+    let lines: Vec<&str> = reply.out.lines().collect();
+    assert_eq!(lines[0], "  UNIT        LOAD   ACTIVE SUB     DESCRIPTION");
+    assert_eq!(lines[1], "  web.service loaded active running The Web");
+    assert_eq!(lines[3].split('.').next(), Some("1 loaded units listed"));
+
+    let reply = ask(&mut world, "list-dependencies all.target");
+    assert_eq!(
+        reply.out,
+        "all.target\n\
+         × ├─bad.service\n\
+         ○ ├─inner.target\n\
+         ● │ └─side.service\n\
+         ● └─web.service\n"
+    );
+    let reply = ask(&mut world, "list-dependencies --reverse --plain side");
+    assert_eq!(
+        reply.out,
+        "side.service\n○   inner.target\n○     all.target\n●   web.service\n"
+    );
+    let reply = ask(&mut world, "list-jobs");
+    assert_eq!(reply.out, "No jobs running.\n");
+}
+
+#[test]
+fn a_client_hears_why_its_request_was_refused() {
+    let mut world = world(&[
+        (
+            "hidden.service",
+            "[Unit]\nRefuseManualStart=yes\nRefuseManualStop=yes\n[Service]\nExecStart=/daemon\n",
+        ),
+        (
+            "user.service",
+            "[Unit]\nWants=hidden.service\n[Service]\nExecStart=/daemon\n",
+        ),
+    ]);
+    world.start("hidden.service");
+    assert_eq!(world.started, Vec::<String>::new());
+    assert_eq!(
+        world.finished,
+        [(0, "hidden.service".to_string(), JobResult::Failed)]
+    );
+    // A dependency still starts it.
+    world.start("user.service");
+    assert_eq!(world.started.len(), 2);
+
+    let reply = systemctl::finished(
+        &["no".to_string()],
+        &[
+            (Name::new("a.service"), JobResult::Done),
+            (Name::new("b.service"), JobResult::Timeout),
+        ],
+        false,
+    );
+    assert_eq!(reply.err, "no\nJob for b.service timed out.\n");
+    assert_eq!(reply.status, 1);
+    assert_eq!(systemctl::finished(&[], &[], false), Reply::default());
+}
+
+fn items(text: &str) -> (Vec<tmpfiles::Item>, Vec<String>) {
+    tmpfiles::parse(&[("x.conf".to_string(), text.to_string())], &host())
+}
+
+#[test]
+fn tmpfiles_lines_give_their_fields() {
+    let (items, problems) = items(
+        "# a comment\n\
+         z /dev/kvm 0666 - kvm -\n\
+         d /run/a 0750 root :wheel 10d\n\
+         f+! /run/nologin 0644 - - - \"Wait.\" \\x41\\n\n\
+         L+ /run/link - - - - ../%H\n\
+         'd-' '/root' ':700' - - '-' \n\
+         q /tmp ~1777 - - ~2h\n\
+         c /dev/x 0600 - - - 1:3\n\
+         R! /tmp/x-%b-*\n",
+    );
+    assert_eq!(problems, Vec::<String>::new());
+    let paths: Vec<&str> = items.iter().map(|item| item.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/dev/x",
+            "/root",
+            "/run/a",
+            "/run/link",
+            "/run/nologin",
+            "/tmp",
+            "/dev/kvm",
+            "/tmp/x-0123456789abcdef0123456789abcdef-*"
+        ]
+    );
+    let [device, root, a, link, nologin, tmp, kvm, _] = items.as_slice() else {
+        panic!("{items:#?}");
+    };
+    assert_eq!(device.kind, Kind::Device { block: false });
+    assert_eq!(
+        tmpfiles::device(device.argument.as_ref().unwrap()),
+        Some((1, 3))
+    );
+    assert!(root.may_fail && root.mode.unwrap().if_new);
+    assert_eq!(a.mode.unwrap().bits, 0o750);
+    assert!(!a.user.as_ref().unwrap().if_new && a.group.as_ref().unwrap().if_new);
+    assert_eq!(a.age, Some(10 * DAY));
+    assert!(link.force);
+    assert_eq!(link.argument.as_deref(), Some("../box.example.org"));
+    assert!(nologin.force && nologin.boot);
+    assert_eq!(nologin.argument.as_deref(), Some("\"Wait.\" A\n"));
+    assert!(tmp.keep_first_level && tmp.mode.unwrap().masked);
+    assert_eq!(kvm.group.as_ref().unwrap().name, "kvm");
+}
+
+#[test]
+fn tmpfiles_mistakes_are_told_and_the_first_maker_wins() {
+    let (items, problems) = items(
+        "d /run/a 0750\n\
+         d /run/a 0750\n\
+         d /run/a 0700\n\
+         z /run/a 0711\n\
+         k /run/b\n\
+         d relative\n\
+         d /run/../etc\n\
+         d /run/c 0999\n\
+         w /run/d\n\
+         f~ /run/e - - - - QQ==\n\
+         d /run/f%?\n\
+         d /run/%Z\n\
+         d\n",
+    );
+    let kinds: Vec<Kind> = items.iter().map(|item| item.kind).collect();
+    assert_eq!(kinds, [Kind::Directory, Kind::Directory, Kind::Adjust]);
+    let lines: Vec<&str> = problems
+        .iter()
+        .filter_map(|problem| problem.split(':').nth(1))
+        .collect();
+    assert_eq!(lines, ["3", "5", "6", "7", "8", "9", "10", "12", "13"]);
+}
+
+#[test]
+fn a_run_of_tmpfiles_is_about_its_prefixes() {
+    let (items, _) = items("d /dev/a\nd /development\nd! /run/b\nd /run/c\n");
+    let admitted = |scope: Scope| -> Vec<&str> {
+        let items = items.iter().filter(|item| scope.admits(item));
+        items.map(|item| item.path.as_str()).collect()
+    };
+    assert_eq!(
+        admitted(Scope::default()),
+        ["/dev/a", "/development", "/run/c"]
+    );
+    assert_eq!(
+        admitted(Scope {
+            boot: true,
+            excluded: vec!["/dev".to_string()],
+            ..Scope::default()
+        }),
+        ["/development", "/run/b", "/run/c"]
+    );
+    assert_eq!(
+        admitted(Scope {
+            prefixes: vec!["/dev/".to_string()],
+            ..Scope::default()
+        }),
+        ["/dev/a"]
+    );
+    assert!(path_matches("/tmp/.X[0-9]*-lock", "/tmp/.X0-lock"));
+    assert!(!path_matches("/tmp/*", "/tmp/.hidden"));
+    assert!(!path_matches("/tmp/*", "/tmp/a/b"));
+}

@@ -1,0 +1,563 @@
+//! The log: the messages services and programs leave, the formats they
+//! arrive in, and how `journalctl` picks and prints them.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+use crate::calendar::civil;
+use crate::config::exec::LogRate;
+use crate::manager::{Clock, Pid};
+use crate::value::{Usec, SEC};
+
+/// The longest message kept; the rest of a longer one is cut off.
+pub const LINE_MAX: usize = 48 * 1024;
+
+/// What an entry costs beyond its message.
+const OVERHEAD: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub clock: Clock,
+    pub priority: u8,
+    pub unit: Option<Rc<str>>,
+    pub identifier: Option<Rc<str>>,
+    pub pid: Option<Pid>,
+    pub message: String,
+}
+
+impl Entry {
+    /// An entry of the service manager's own.
+    pub fn manager(unit: Option<Rc<str>>, priority: u8, message: String) -> Entry {
+        Entry {
+            clock: Clock::default(),
+            priority,
+            unit,
+            identifier: Some("systemd".into()),
+            pid: Some(1),
+            message,
+        }
+    }
+
+    fn cost(&self) -> usize {
+        OVERHEAD + self.message.len()
+    }
+}
+
+/// What a unit added since `since`.
+#[derive(Default)]
+struct Added {
+    rate: LogRate,
+    since: Usec,
+    count: u32,
+    refused: u64,
+}
+
+/// How many units are counted before those that are quiet are dropped.
+const COUNTED: usize = 512;
+
+/// The newest entries, as many as fit in a number of bytes. Each has a
+/// number of its own, counted from the first one ever added.
+pub struct Journal {
+    entries: VecDeque<Entry>,
+    /// The number of the oldest entry kept.
+    first: u64,
+    bytes: usize,
+    limit: usize,
+    added: HashMap<Rc<str>, Added>,
+}
+
+impl Journal {
+    pub fn new(limit: usize) -> Journal {
+        Journal {
+            entries: VecDeque::new(),
+            first: 0,
+            bytes: 0,
+            limit,
+            added: HashMap::new(),
+        }
+    }
+
+    pub fn set_rate(&mut self, unit: &str, rate: LogRate) {
+        match self.added.get_mut(unit) {
+            Some(added) => added.rate = rate,
+            None if rate == LogRate::default() => {}
+            None => {
+                let added = Added {
+                    rate,
+                    ..Added::default()
+                };
+                self.added.insert(unit.into(), added);
+            }
+        }
+    }
+
+    /// Counts an entry against its unit's rate. Returns whether it may be
+    /// added. The first that may be after others were refused has a note of
+    /// how many put before it. What the manager says is not counted.
+    pub fn admits(&mut self, entry: &Entry) -> bool {
+        let Some(unit) = entry.unit.as_ref().filter(|_| entry.pid != Some(1)) else {
+            return true;
+        };
+        let now = entry.clock.monotonic;
+        if !self.added.contains_key(unit) {
+            if self.added.len() >= COUNTED {
+                self.added.retain(|_, added| {
+                    added.rate != LogRate::default() || now - added.since < added.rate.interval
+                });
+            }
+            self.added.insert(unit.clone(), Added::default());
+        }
+        let added = self.added.get_mut(unit).expect("inserted above");
+        let LogRate { interval, burst } = added.rate;
+        if interval == 0 || burst == 0 {
+            return true;
+        }
+        if added.count == 0 || now.saturating_sub(added.since) >= interval {
+            added.since = now;
+            added.count = 0;
+            let refused = std::mem::take(&mut added.refused);
+            if refused > 0 {
+                let text = format!("Suppressed {refused} messages from {unit}");
+                let mut note = Entry::manager(Some(unit.clone()), 4, text);
+                note.clock = entry.clock;
+                self.add(note);
+            }
+        }
+        let added = self.added.get_mut(unit).expect("inserted above");
+        if added.count >= burst {
+            added.refused += 1;
+            return false;
+        }
+        added.count += 1;
+        true
+    }
+
+    pub fn add(&mut self, mut entry: Entry) {
+        truncate(&mut entry.message, LINE_MAX);
+        entry.message.shrink_to_fit();
+        self.bytes += entry.cost();
+        self.entries.push_back(entry);
+        while self.bytes > self.limit && self.entries.len() > 1 {
+            let oldest = self.entries.pop_front().expect("more than one entry");
+            self.bytes -= oldest.cost();
+            self.first += 1;
+        }
+    }
+
+    /// The numbers of the entries kept.
+    pub fn range(&self) -> std::ops::Range<u64> {
+        self.first..self.first + self.entries.len() as u64
+    }
+
+    pub fn get(&self, number: u64) -> Option<&Entry> {
+        let index = number.checked_sub(self.first)?;
+        self.entries.get(usize::try_from(index).ok()?)
+    }
+
+    /// Where reading begins for the last `count` entries that `filter` lets
+    /// through: the number of the first of them.
+    pub fn tail(&self, filter: &Filter, count: usize) -> u64 {
+        let range = self.range();
+        if count == 0 {
+            return range.end;
+        }
+        range
+            .clone()
+            .rev()
+            .filter(|number| self.get(*number).is_some_and(|entry| filter.admits(entry)))
+            .nth(count - 1)
+            .unwrap_or(range.start)
+    }
+}
+
+fn truncate(text: &mut String, limit: usize) {
+    if text.len() > limit {
+        let end = (0..=limit).rev().find(|at| text.is_char_boundary(*at));
+        text.truncate(end.unwrap_or(0));
+    }
+}
+
+/// Which entries to show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// Units by name or glob. Empty is any.
+    pub units: Vec<String>,
+    pub identifiers: Vec<String>,
+    pub priorities: Option<(u8, u8)>,
+}
+
+impl Filter {
+    pub fn admits(&self, entry: &Entry) -> bool {
+        let unit = entry.unit.as_deref();
+        (self.units.is_empty()
+            || unit.is_some_and(|unit| self.units.iter().any(|want| matches(want, unit))))
+            && (self.identifiers.is_empty()
+                || entry
+                    .identifier
+                    .as_deref()
+                    .is_some_and(|name| self.identifiers.iter().any(|want| want == name)))
+            && self
+                .priorities
+                .is_none_or(|(low, high)| (low..=high).contains(&entry.priority))
+    }
+}
+
+/// Whether `text` matches the shell pattern `glob`, of `*`, `?` and `[...]`.
+pub fn matches(glob: &str, text: &str) -> bool {
+    let (glob, text): (Vec<char>, Vec<char>) = (glob.chars().collect(), text.chars().collect());
+    let (mut glob, mut text) = (&glob[..], &text[..]);
+    // What follows the last `*`, and where its match was last tried from.
+    // Matching an earlier `*` against more never helps.
+    let mut star: Option<(&[char], &[char])> = None;
+    loop {
+        if let ['*', rest @ ..] = glob {
+            glob = rest;
+            star = Some((glob, text));
+            continue;
+        }
+        if text.is_empty() && glob.is_empty() {
+            return true;
+        }
+        if let Some(rest) = text.first().and_then(|char| one(glob, *char)) {
+            (glob, text) = (rest, &text[1..]);
+            continue;
+        }
+        let Some((after, from)) = star.filter(|(_, from)| !from.is_empty()) else {
+            return false;
+        };
+        (glob, text) = (after, &from[1..]);
+        star = Some((glob, text));
+    }
+}
+
+/// What follows the first element of `glob`, other than `*`, if it matches
+/// `char`.
+fn one(glob: &[char], char: char) -> Option<&[char]> {
+    match glob {
+        ['?', rest @ ..] => Some(rest),
+        ['[', rest @ ..] => match class(rest, char) {
+            Some((holds, rest)) => holds.then_some(rest),
+            None => (char == '[').then_some(rest),
+        },
+        [want, rest @ ..] => (*want == char).then_some(rest),
+        [] => None,
+    }
+}
+
+/// Whether `char` is in the class that begins `glob`, after its `[`, and what
+/// follows its `]`.
+fn class(glob: &[char], char: char) -> Option<(bool, &[char])> {
+    let negated = matches!(glob.first(), Some('!' | '^'));
+    let glob = &glob[usize::from(negated)..];
+    let end = 1 + glob.iter().skip(1).position(|char| *char == ']')?;
+    let mut members = &glob[..end];
+    let mut holds = false;
+    while let [from, rest @ ..] = members {
+        match rest {
+            ['-', to, rest @ ..] => {
+                holds |= (*from..=*to).contains(&char);
+                members = rest;
+            }
+            _ => {
+                holds |= *from == char;
+                members = rest;
+            }
+        }
+    }
+    Some((holds != negated, &glob[end + 1..]))
+}
+
+/// How to print entries: the `-o` of `journalctl`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Output {
+    #[default]
+    Short,
+    ShortIso,
+    ShortMonotonic,
+    Cat,
+    Json,
+}
+
+impl Output {
+    pub fn parse(text: &str) -> Option<Output> {
+        Some(match text {
+            "short" | "short-full" => Output::Short,
+            "short-iso" => Output::ShortIso,
+            "short-monotonic" => Output::ShortMonotonic,
+            "cat" => Output::Cat,
+            "json" => Output::Json,
+            _ => return None,
+        })
+    }
+
+    /// Adds `entry` to `out`, with the end of its line.
+    pub fn print(self, entry: &Entry, hostname: &str, boot_id: &str, out: &mut String) {
+        let realtime = entry.clock.realtime;
+        match self {
+            Output::Cat => {
+                out.push_str(&entry.message);
+                out.push('\n');
+                return;
+            }
+            Output::Json => return json(entry, hostname, boot_id, out),
+            Output::Short => {
+                let (_, month, day, hour, minute, second) = broken_down(realtime);
+                let month = MONTHS[month as usize - 1];
+                let _ = write!(out, "{month} {day:02} {hour:02}:{minute:02}:{second:02}");
+            }
+            Output::ShortIso => {
+                let (year, month, day, hour, minute, second) = broken_down(realtime);
+                let _ = write!(
+                    out,
+                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00"
+                );
+            }
+            Output::ShortMonotonic => {
+                let monotonic = entry.clock.monotonic;
+                let _ = write!(out, "[{:5}.{:06}]", monotonic / SEC, monotonic % SEC);
+            }
+        }
+        let start = out.len();
+        let _ = write!(
+            out,
+            " {hostname} {}",
+            entry.identifier.as_deref().unwrap_or("unknown")
+        );
+        if let Some(pid) = entry.pid {
+            let _ = write!(out, "[{pid}]");
+        }
+        out.push_str(": ");
+        // Further lines of a message are indented below its first.
+        let indent = out.len() - start;
+        for (index, line) in entry.message.split('\n').enumerate() {
+            if index > 0 {
+                out.push('\n');
+                out.extend(std::iter::repeat_n(' ', indent));
+            }
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Year, month, day, hour, minute and second in UTC.
+fn broken_down(realtime: Usec) -> (i64, u32, u32, u64, u64, u64) {
+    let seconds = realtime / SEC;
+    let (year, month, day) = civil((seconds / 86_400) as i64);
+    let rest = seconds % 86_400;
+    (year, month, day, rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+/// One object a line, with the names journald gives the fields. Every value
+/// is a string.
+fn json(entry: &Entry, hostname: &str, boot_id: &str, out: &mut String) {
+    let realtime = entry.clock.realtime.to_string();
+    let monotonic = entry.clock.monotonic.to_string();
+    let priority = entry.priority.to_string();
+    let pid = entry.pid.map(|pid| pid.to_string());
+    let fields = [
+        ("__REALTIME_TIMESTAMP", Some(realtime.as_str())),
+        ("__MONOTONIC_TIMESTAMP", Some(&monotonic)),
+        ("_BOOT_ID", Some(boot_id)),
+        ("_HOSTNAME", Some(hostname)),
+        ("PRIORITY", Some(&priority)),
+        ("_SYSTEMD_UNIT", entry.unit.as_deref()),
+        ("SYSLOG_IDENTIFIER", entry.identifier.as_deref()),
+        ("_PID", pid.as_deref()),
+        ("MESSAGE", Some(&entry.message)),
+    ];
+    let present = fields
+        .iter()
+        .filter_map(|(name, value)| Some((name, (*value)?)));
+    for (index, (name, value)) in present.enumerate() {
+        out.push_str(if index == 0 { "{" } else { "," });
+        quote(name, out);
+        out.push(':');
+        quote(value, out);
+    }
+    out.push_str("}\n");
+}
+
+fn quote(text: &str, out: &mut String) {
+    out.push('"');
+    for char in text.chars() {
+        match char {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            char if char < ' ' => {
+                let _ = write!(out, "\\u{:04x}", char as u32);
+            }
+            char => out.push(char),
+        }
+    }
+    out.push('"');
+}
+
+/// Takes a `<n>` priority, or a syslog facility and priority, off the front
+/// of a line.
+pub fn prefixed(line: &str) -> (Option<u8>, &str) {
+    let parse = || {
+        let (number, rest) = line.strip_prefix('<')?.split_once('>')?;
+        let digits = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+        let number: u16 = number
+            .parse()
+            .ok()
+            .filter(|_| digits && number.len() <= 3)?;
+        Some((Some((number & 7) as u8), rest))
+    };
+    parse().unwrap_or((None, line))
+}
+
+/// Reads a message of `syslog(3)`, as sent to `/dev/log`:
+/// `<13>Jan  2 03:04:05 name[123]: text`. The sender is whoever the socket
+/// says it is.
+pub fn syslog(datagram: &[u8]) -> Entry {
+    let text = String::from_utf8_lossy(datagram);
+    let (priority, rest) = prefixed(text.trim_end_matches(['\n', '\0']));
+    let rest = without_date(rest);
+    let mut entry = Entry {
+        clock: Clock::default(),
+        priority: priority.unwrap_or(5),
+        unit: None,
+        identifier: None,
+        pid: None,
+        message: rest.to_string(),
+    };
+    // The name ends at a `[` or at the colon, and has no space in it.
+    if let Some((tag, message)) = rest.split_once(':') {
+        let (name, pid) = match tag.split_once('[') {
+            Some((name, pid)) => (name, pid.strip_suffix(']').and_then(|pid| pid.parse().ok())),
+            None => (tag, None),
+        };
+        if !name.is_empty() && !tag.contains(char::is_whitespace) {
+            entry.identifier = Some(name.into());
+            entry.pid = pid;
+            entry.message = message.strip_prefix(' ').unwrap_or(message).to_string();
+        }
+    }
+    entry
+}
+
+/// Takes `Jan  2 03:04:05 ` off the front.
+fn without_date(text: &str) -> &str {
+    let month = text
+        .get(..4)
+        .is_some_and(|start| MONTHS.contains(&&start[..3]) && start.ends_with(' '));
+    let bytes = text.as_bytes();
+    let colons = bytes.len() >= 16 && bytes[9] == b':' && bytes[12] == b':' && bytes[15] == b' ';
+    match month && colons {
+        true => text.get(16..).unwrap_or(text),
+        false => text,
+    }
+}
+
+/// Reads a message of journald's own protocol: fields as `KEY=value` lines,
+/// or as `KEY`, a newline, the length in eight bytes and the value. `None` if
+/// it is malformed or has no `MESSAGE`.
+///
+/// `trusted` is whether the sender may speak for a unit, with `UNIT=`.
+pub fn native(datagram: &[u8], trusted: bool) -> Option<Entry> {
+    let mut entry = Entry {
+        clock: Clock::default(),
+        priority: 6,
+        unit: None,
+        identifier: None,
+        pid: None,
+        message: String::new(),
+    };
+    let mut found = false;
+    let mut rest = datagram;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|byte| *byte == b'\n');
+        let line = &rest[..end.unwrap_or(rest.len())];
+        rest = end.map_or(&[], |end| &rest[end + 1..]);
+        let (key, value) = match line.iter().position(|byte| *byte == b'=') {
+            Some(at) => (&line[..at], &line[at + 1..]),
+            None if line.is_empty() => continue,
+            None => {
+                let (length, after) = rest.split_first_chunk::<8>()?;
+                let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
+                let value = after.get(..length)?;
+                rest = after.get(length + 1..).unwrap_or(&[]);
+                (line, value)
+            }
+        };
+        let text = || String::from_utf8_lossy(value).into_owned();
+        match key {
+            b"MESSAGE" => {
+                entry.message = text();
+                found = true;
+            }
+            b"PRIORITY" => entry.priority = text().parse().ok().filter(|level| *level < 8)?,
+            b"SYSLOG_IDENTIFIER" => entry.identifier = Some(text().into()),
+            b"UNIT" if trusted => entry.unit = Some(text().into()),
+            _ => {}
+        }
+    }
+    found.then_some(entry)
+}
+
+/// The lines of a byte stream such as a service's output.
+#[derive(Default)]
+pub struct Lines {
+    rest: Vec<u8>,
+}
+
+impl Lines {
+    /// Adds what was read and hands each whole line to `line`. A line longer
+    /// than [`LINE_MAX`] comes in pieces.
+    pub fn push(&mut self, bytes: &[u8], mut line: impl FnMut(&str)) {
+        for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
+            self.rest.extend_from_slice(piece);
+            if self.rest.ends_with(b"\n") || self.rest.len() >= LINE_MAX {
+                self.finish(&mut line);
+            }
+        }
+    }
+
+    /// Hands over what is left when the stream ends.
+    pub fn finish(&mut self, mut line: impl FnMut(&str)) {
+        if self.rest.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.rest);
+        line(text.trim_end_matches(['\n', '\r']));
+        self.rest.clear();
+    }
+}
+
+/// What a program says first on `/run/systemd/journal/stdout`, a line each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamHeader {
+    pub identifier: Option<String>,
+    pub unit: Option<String>,
+    pub priority: u8,
+    /// Lines may begin with a priority of their own.
+    pub prefixed: bool,
+}
+
+impl StreamHeader {
+    /// The lines of a header.
+    pub const LINES: usize = 7;
+
+    pub fn parse(lines: &[String]) -> Option<StreamHeader> {
+        let [identifier, unit, priority, prefixed, _, _, _] = lines else {
+            return None;
+        };
+        let text = |text: &String| Some(text.clone()).filter(|text| !text.is_empty());
+        Some(StreamHeader {
+            identifier: text(identifier),
+            unit: text(unit),
+            priority: priority.parse().ok().filter(|level| *level < 8)?,
+            prefixed: prefixed != "0",
+        })
+    }
+}
