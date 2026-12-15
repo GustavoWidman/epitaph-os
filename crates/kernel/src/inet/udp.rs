@@ -16,7 +16,6 @@ use core::net::{IpAddr, SocketAddr};
 use abi::{Errno, Ioctl};
 use net::{
     ip::{self, Datagram, Route},
-    tcp::Output,
     wire::udp,
     Bytes, Payload,
 };
@@ -232,7 +231,7 @@ impl UdpSocket {
             return Ok(());
         };
         let remote = destination(remote);
-        let source = super::source_for(remote.ip())?;
+        let source = super::source_for(remote.ip(), state.options.device)?;
         if state.local.is_none() {
             let any = SocketAddr::new(self.family.any(), 0);
             self.take_port(&mut state, any)?;
@@ -252,6 +251,7 @@ impl UdpSocket {
     pub fn send(&self, data: Bytes, to: Option<SocketAddr>) -> Result<usize, Errno> {
         let length = data.len();
         let route;
+        let device;
         let (src_port, dst_port);
         {
             let mut state = self.state.lock();
@@ -271,7 +271,16 @@ impl UdpSocket {
             if length > max_payload(dst.ip()) {
                 return Err(Errno::EMSGSIZE);
             }
-            let source = super::source_for(dst.ip())?;
+            device = state.options.device;
+            let path = super::path(dst.ip(), device)?;
+            if path.broadcast && !state.options.broadcast {
+                return Err(Errno::EACCES);
+            }
+            let ip_header = if dst.is_ipv4() { 20 } else { 40 };
+            if !path.local && ip_header + udp::HEADER + length > path.mtu {
+                return Err(Errno::EMSGSIZE);
+            }
+            let source = super::source_for(dst.ip(), device)?;
             if state.local.is_none() {
                 let any = SocketAddr::new(self.family.any(), 0);
                 self.take_port(&mut state, any)?;
@@ -287,7 +296,7 @@ impl UdpSocket {
                 dst: dst.ip(),
                 ttl: state.options.ttl,
                 tos: state.options.tos,
-                trusted: true,
+                trusted: path.local,
             };
             src_port = local.port();
             dst_port = dst.port();
@@ -302,7 +311,7 @@ impl UdpSocket {
         .emit(&mut header);
         let packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
         let mut out = Queue::new();
-        out.send(packet);
+        out.send_via(packet, device);
         out.flush();
         Ok(length)
     }
@@ -530,7 +539,7 @@ impl FileOps for UdpSocket {
                 uaccess::write(arg, &(next as i32))?;
                 Ok(0)
             }
-            _ => super::interface_ioctl(cmd, arg),
+            _ => crate::netdev::ioctl::ioctl(cmd, arg, crate::netdev::ioctl::Scope::Inet),
         }
     }
 

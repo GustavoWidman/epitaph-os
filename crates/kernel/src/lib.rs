@@ -22,6 +22,7 @@ pub mod initrd;
 pub mod irq;
 pub mod locks;
 pub mod mm;
+pub mod netdev;
 pub mod pci;
 pub mod percpu;
 pub mod pipe;
@@ -110,6 +111,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         CurrentArch::clock_hz(),
         time::realtime().as_secs(),
     );
+    netdev::init();
     smp::start_secondary_cpus(&madt);
 
     if let Err(err) = sched::spawn("init", finish_boot) {

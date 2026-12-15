@@ -22,6 +22,7 @@ use crate::{
         udp::{self, UdpSocket},
         Common, Family, Socket,
     },
+    netdev,
     process::{capable, cred, current, require},
     uaccess,
 };
@@ -155,10 +156,16 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
         },
         SOCK_RAW => {
             require(Capability::NetRaw)?;
-            if protocol != icmp {
-                return Err(Errno::EPROTONOSUPPORT);
-            }
-            RawSocket::new(family, uid)
+            // Any protocol but the wildcard. `IPPROTO_RAW` sends whole IPv4
+            // packets; whole IPv6 ones are not supported.
+            let protocol = match u8::try_from(protocol) {
+                Ok(0) | Err(_) => return Err(Errno::EPROTONOSUPPORT),
+                Ok(inet::icmp::RAW_PROTOCOL) if family == Family::V6 => {
+                    return Err(Errno::EPROTONOSUPPORT)
+                }
+                Ok(protocol) => protocol,
+            };
+            RawSocket::new(family, protocol, uid)
         }
         _ => return Err(Errno::ESOCKTNOSUPPORT),
     };
@@ -333,17 +340,41 @@ pub fn listen(socket: Socket, backlog: i32) -> Result {
     Ok(0)
 }
 
-/// The peer a socket may reach: an address of `lo`, the wildcard meaning
-/// this machine.
+/// The peer a socket may reach: one a route leads to, through the device
+/// the socket is bound to if it is, the wildcard meaning this machine.
 fn reachable(socket: &Socket, address: SocketAddr) -> Result<SocketAddr> {
     if socket.family() == Family::V6 && address.is_ipv4() && v6only(socket) {
         return Err(Errno::ENETUNREACH);
     }
     let address = inet::destination(address);
-    if !inet::is_local(address.ip()) {
-        return Err(Errno::ENETUNREACH);
-    }
+    inet::path(address.ip(), common(socket).device)?;
     Ok(address)
+}
+
+/// The MTU of the route to a connected socket's peer, for `IP_MTU`.
+fn path_mtu(socket: &Socket) -> Result<Vec<u8>> {
+    let peer = match socket {
+        Socket::Tcp(socket) => socket.peer_address(),
+        Socket::Udp(socket) => socket.peer_address(),
+        Socket::Raw(socket) => socket.peer_address(),
+    }?;
+    let path = inet::path(peer.ip(), common(socket).device).map_err(|_| Errno::ENOTCONN)?;
+    Ok(int(path.mtu as i64))
+}
+
+/// The name of the device a socket is bound to, for `SO_BINDTODEVICE`:
+/// empty when it is not.
+fn bound_device(socket: &Socket) -> Vec<u8> {
+    let index = common(socket).device;
+    let config = netdev::config();
+    match config.link(index) {
+        Some(link) if index != 0 => {
+            let mut name = link.interface.name.as_bytes().to_vec();
+            name.push(0);
+            name
+        }
+        _ => Vec::new(),
+    }
 }
 
 pub fn connect(file: &OpenFile, socket: Socket, address: u64, length: u32) -> Result {
@@ -451,7 +482,7 @@ fn protocol(socket: &Socket) -> u32 {
     match socket {
         Socket::Tcp(_) => IPPROTO_TCP,
         Socket::Udp(_) => IPPROTO_UDP,
-        Socket::Raw(raw) => u32::from(raw.protocol()),
+        Socket::Raw(raw) => u32::from(raw.protocol),
     }
 }
 
@@ -477,7 +508,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u64
             SO_RCVTIMEO => timeval(options.receive_timeout),
             SO_SNDTIMEO => timeval(options.send_timeout),
             SO_PRIORITY | SO_TIMESTAMP => int(0),
-            SO_BINDTODEVICE => Vec::new(),
+            SO_BINDTODEVICE => bound_device(&socket),
             name => match SocketOption(name) {
                 SocketOption::SO_TYPE => int(kind(&socket).into()),
                 SocketOption::SO_DOMAIN => int(socket.family().raw().into()),
@@ -533,7 +564,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u64
         (IPPROTO_IP, _) => match name {
             IP_TOS => int(options.tos.into()),
             IP_TTL => int(options.ttl.into()),
-            IP_MTU => int(inet::LOOPBACK_MTU as i64),
+            IP_MTU => path_mtu(&socket)?,
             IP_MTU_DISCOVER
             | IP_RECVERR
             | IP_RECVTTL
@@ -549,7 +580,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u64
             IPV6_V6ONLY => int(options.v6only.into()),
             IPV6_UNICAST_HOPS => int(options.ttl.into()),
             IPV6_TCLASS => int(options.tos.into()),
-            IPV6_MTU => int(inet::LOOPBACK_MTU as i64),
+            IPV6_MTU => path_mtu(&socket)?,
             IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP => int(1),
             IPV6_MTU_DISCOVER | IPV6_RECVERR | IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT
             | IPV6_RECVTCLASS | IPV6_MULTICAST_IF => int(0),
@@ -677,9 +708,18 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 let take = (length as usize).min(name.len());
                 uaccess::copy_from_user(value, &mut name[..take])?;
                 let end = name.iter().position(|&byte| byte == 0).unwrap_or(take);
-                if !matches!(&name[..end], b"" | b"lo") {
-                    return Err(Errno::ENODEV);
+                let device = match &name[..end] {
+                    b"" => 0,
+                    name => netdev::config()
+                        .link_named(name)
+                        .ok_or(Errno::ENODEV)?
+                        .index(),
+                };
+                let bound = common(&socket).device;
+                if bound != 0 && bound != device && !capable(Capability::NetRaw) {
+                    return Err(Errno::EPERM);
                 }
+                set_common(&socket, |options| options.device = device);
             }
             name => match SocketOption(name) {
                 SocketOption::SO_SNDBUFFORCE | SocketOption::SO_RCVBUFFORCE

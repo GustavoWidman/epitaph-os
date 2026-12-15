@@ -1,0 +1,403 @@
+//! IP over Ethernet: frames in from a card and out to it, ARP for IPv4
+//! neighbors, Neighbor Discovery for IPv6 ones, and the router
+//! solicitations and advertisements that configure IPv6 addresses.
+//!
+//! A frame a card receives goes to packet sockets, then by its ethertype
+//! to the IP input path, which finds the socket it is for, or to ARP. A
+//! packet the stack sends to another machine has its route; the next hop,
+//! the gateway or the destination itself, resolves to a MAC through the
+//! neighbor cache, and the card's queue of the sending CPU takes the
+//! frame. A TCP super-segment is segmented here unless the card does it.
+//!
+//! Duplicate address detection is not done: an address is usable as soon
+//! as it is added, as with Linux's `optimistic_dad` and `accept_dad=0`.
+
+use alloc::sync::Arc;
+use core::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::atomic::Ordering,
+    time::Duration,
+};
+
+use net::{
+    gso::{self, Checksum},
+    ip::Datagram,
+    neighbor::Update,
+    route::{scope, Kind as RouteKind, Route},
+    wire::{
+        arp,
+        ethernet::{self, ethertype, Header, Mac},
+        ndp::{self, AdvertFlags, Message},
+    },
+    Bytes, Packet, Payload,
+};
+
+use super::{
+    config::{self, scope_of, Link},
+    neighbor, tap, Count, Direction, Frame, Interface, Kind,
+};
+use crate::{
+    inet,
+    sched::timer::{self, Expiry, TimerKey},
+};
+
+/// Router solicitations an interface sends when it comes up, and how far
+/// apart, RFC 4861's `MAX_RTR_SOLICITATIONS` and `RTR_SOLICITATION_INTERVAL`.
+const ROUTER_SOLICITATIONS: u32 = 3;
+const SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
+
+/// A frame `interface`'s card received, without its frame check sequence.
+/// `checksum_valid` says the card checked the transport checksum.
+pub fn receive(interface: &Arc<Interface>, frame: Bytes, checksum_valid: bool) {
+    let length = frame.len();
+    let Ok(header) = Header::parse(frame.as_slice()) else {
+        interface.count(Count::ReceiveError);
+        return;
+    };
+    interface.count(Count::Received(length));
+    let direction = if header.dst == interface.mac {
+        Direction::Host
+    } else if header.dst.is_broadcast() {
+        Direction::Broadcast
+    } else if header.dst.is_multicast() {
+        interface.count(Count::Multicast);
+        Direction::Multicast
+    } else {
+        Direction::OtherHost
+    };
+    let mut packet = Packet::from_wire(frame.slice(ethernet::HEADER..length));
+    tap(interface, &header, &packet, direction);
+    if direction == Direction::OtherHost {
+        return;
+    }
+    let config = config::config();
+    if !config.link(interface.index).is_some_and(Link::is_up) {
+        interface.count(Count::ReceiveDropped);
+        return;
+    }
+    match header.ethertype {
+        ethertype::IPV4 | ethertype::IPV6 => {
+            packet.trusted = checksum_valid;
+            inet::receive(&config, packet, interface.index);
+        }
+        ethertype::ARP => arp_input(interface, &config, packet.front()),
+        _ => {}
+    }
+}
+
+/// Sends `packet` to `dst` over Ethernet `link`, as `route` says.
+pub fn output(link: &Link, route: &Route, dst: IpAddr, packet: Packet) {
+    let interface = &link.interface;
+    if packet.gso.is_none() && packet.len() > link.mtu {
+        interface.count(Count::SendError);
+        return;
+    }
+    let mac = match dst {
+        _ if route.kind == RouteKind::Broadcast => Mac::BROADCAST,
+        IpAddr::V4(v4) if v4.is_multicast() => Mac::ipv4_multicast(v4),
+        IpAddr::V6(v6) if v6.is_multicast() => Mac::ipv6_multicast(v6),
+        _ => {
+            let next_hop = route.gateway.unwrap_or(dst);
+            match neighbor::resolve(interface, next_hop, packet) {
+                Some((mac, packet)) => return send(interface, mac, packet),
+                None => return,
+            }
+        }
+    };
+    send(interface, mac, packet);
+}
+
+fn ethertype_of(packet: &Packet) -> u16 {
+    match packet.front().first().map(|byte| byte >> 4) {
+        Some(6) => ethertype::IPV6,
+        _ => ethertype::IPV4,
+    }
+}
+
+/// Sends the IP packet `packet` to `dst` on `interface`, segmenting a
+/// super-segment the card cannot.
+pub fn send(interface: &Interface, dst: Mac, packet: Packet) {
+    let Some(device) = interface.device() else {
+        return;
+    };
+    let ethertype = ethertype_of(&packet);
+    if let Some(mss) = packet.gso {
+        let offloads = device.offloads();
+        let tso = match ethertype {
+            ethertype::IPV6 => offloads.tso6,
+            _ => offloads.tso4,
+        };
+        if !tso {
+            let checksum = if offloads.checksum {
+                Checksum::Partial
+            } else {
+                Checksum::Full
+            };
+            match gso::segment(&packet, usize::from(mss), checksum) {
+                Ok(segments) => {
+                    for segment in segments {
+                        transmit(interface, dst, ethertype, segment);
+                    }
+                }
+                Err(_) => interface.count(Count::SendError),
+            }
+            return;
+        }
+    }
+    transmit(interface, dst, ethertype, packet);
+}
+
+fn transmit(interface: &Interface, dst: Mac, ethertype: u16, packet: Packet) {
+    let Some(device) = interface.device() else {
+        return;
+    };
+    let frame = Frame {
+        header: Header {
+            dst,
+            src: interface.mac,
+            ethertype,
+        },
+        packet,
+    };
+    tap(interface, &frame.header, &frame.packet, Direction::Outgoing);
+    interface.count(Count::Sent(frame.len()));
+    device.transmit(frame);
+}
+
+fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) {
+    let mut body = [0u8; arp::LEN];
+    message.emit(&mut body);
+    let packet = Packet::new(&body, Payload::new(), false);
+    transmit(interface, dst, ethertype::ARP, packet);
+}
+
+fn arp_input(interface: &Interface, config: &config::Config, body: &[u8]) {
+    let Ok(message) = arp::Message::parse(body) else {
+        interface.count(Count::ReceiveError);
+        return;
+    };
+    if message.sender_mac == interface.mac {
+        return;
+    }
+    let ours = |ip: Ipv4Addr| config.address(interface.index, IpAddr::V4(ip)).is_some();
+    // Another station claiming one of this host's addresses is not
+    // believed.
+    if ours(message.sender_ip) {
+        return;
+    }
+    let for_us = ours(message.target_ip);
+    if !message.sender_ip.is_unspecified() {
+        let update = match (message.operation, for_us) {
+            (arp::Operation::Request, true) => Update::SOLICITATION,
+            (arp::Operation::Reply, true) => Update::ARP_REPLY,
+            _ => Update::GRATUITOUS,
+        };
+        let sender = IpAddr::V4(message.sender_ip);
+        let released = neighbor::update(interface, sender, Some(message.sender_mac), update);
+        for (mac, packet) in released {
+            send(interface, mac, packet);
+        }
+    }
+    if message.operation == arp::Operation::Request && for_us {
+        let reply = arp::Message::reply_to(&message, interface.mac);
+        send_arp(interface, message.sender_mac, &reply);
+    }
+}
+
+/// Announces `addr` on `interface` with a gratuitous ARP, as Linux does
+/// when an address comes up.
+pub fn announce(interface: &Interface, addr: Ipv4Addr) {
+    if interface.kind == Kind::Ethernet {
+        send_arp(
+            interface,
+            Mac::BROADCAST,
+            &arp::Message::gratuitous(interface.mac, addr),
+        );
+    }
+}
+
+/// Asks for neighbor `addr`'s MAC: an ARP request or a neighbor
+/// solicitation, to every station or, to confirm a known neighbor, to `to`.
+pub fn solicit(interface: &Interface, addr: IpAddr, to: Option<Mac>) {
+    let config = config::config();
+    match addr {
+        IpAddr::V4(target) => {
+            let sender = match config.select_source(interface.index, addr) {
+                Some(IpAddr::V4(sender)) => sender,
+                _ => Ipv4Addr::UNSPECIFIED,
+            };
+            let request = arp::Message::request(interface.mac, sender, target);
+            send_arp(interface, to.unwrap_or(Mac::BROADCAST), &request);
+        }
+        IpAddr::V6(target) => {
+            let Some(IpAddr::V6(src)) = config.select_source(interface.index, addr) else {
+                return;
+            };
+            let packet = ndp::solicitation(src, interface.mac, target, to.map(|_| target));
+            let dst = to.unwrap_or_else(|| Mac::ipv6_multicast(ndp::solicited_node(target)));
+            send(interface, dst, packet);
+        }
+    }
+}
+
+/// Sends `interface` a router solicitation, and arms the next one until a
+/// router answers or three went unanswered.
+pub fn solicit_routers(interface: Arc<Interface>) {
+    if interface.kind != Kind::Ethernet || interface.advertised.load(Ordering::Relaxed) {
+        return;
+    }
+    let config = config::config();
+    if !config.link(interface.index).is_some_and(Link::is_up) {
+        return;
+    }
+    let link_local = config
+        .addresses_of(interface.index)
+        .find(|a| scope_of(a.addr) == scope::LINK);
+    let Some(&config::Address {
+        addr: IpAddr::V6(src),
+        ..
+    }) = link_local
+    else {
+        return;
+    };
+    let sent = interface.solicitations.fetch_add(1, Ordering::Relaxed) + 1;
+    if sent > ROUTER_SOLICITATIONS {
+        return;
+    }
+    let solicitation = Message::RouterSolicitation {
+        source: Some(interface.mac),
+    };
+    let packet = solicitation.packet(src, ndp::ALL_ROUTERS);
+    send(&interface, Mac::ipv6_multicast(ndp::ALL_ROUTERS), packet);
+    if sent < ROUTER_SOLICITATIONS {
+        let at = crate::time::now() + SOLICITATION_INTERVAL;
+        timer::arm(at, Arc::new(Resolicit(interface)));
+    }
+}
+
+/// The timer of the next router solicitation.
+struct Resolicit(Arc<Interface>);
+
+impl Expiry for Resolicit {
+    fn expire(self: Arc<Self>, _key: TimerKey) {
+        solicit_routers(self.0.clone());
+    }
+}
+
+/// A Neighbor Discovery message that arrived on interface `index`, its
+/// ICMPv6 checksum checked.
+pub fn ndp_input(index: u32, datagram: &Datagram) {
+    let (IpAddr::V6(src), IpAddr::V6(dst)) = (datagram.src, datagram.dst) else {
+        return;
+    };
+    let config = config::config();
+    let Some(link) = config.link(index) else {
+        return;
+    };
+    let interface = &link.interface;
+    if interface.kind != Kind::Ethernet {
+        return;
+    }
+    let bytes = datagram.upper_payload().to_vec();
+    let Ok(message) = Message::parse(&bytes, src, dst, datagram.ttl) else {
+        interface.count(Count::ReceiveError);
+        return;
+    };
+    let release = |released: alloc::vec::Vec<(Mac, Packet)>| {
+        for (mac, packet) in released {
+            send(interface, mac, packet);
+        }
+    };
+    match message {
+        Message::NeighborSolicitation { target, source } => {
+            if config.address(index, IpAddr::V6(target)).is_none() {
+                return;
+            }
+            if let (false, Some(mac)) = (src.is_unspecified(), source) {
+                release(neighbor::update(
+                    interface,
+                    IpAddr::V6(src),
+                    Some(mac),
+                    Update::SOLICITATION,
+                ));
+            }
+            let advert = Message::NeighborAdvertisement {
+                flags: AdvertFlags {
+                    router: false,
+                    solicited: !src.is_unspecified(),
+                    override_: true,
+                },
+                target,
+                target_mac: Some(interface.mac),
+            };
+            if src.is_unspecified() {
+                let packet = advert.packet(target, ndp::ALL_NODES);
+                send(interface, Mac::ipv6_multicast(ndp::ALL_NODES), packet);
+                return;
+            }
+            let packet = advert.packet(target, src);
+            match source {
+                Some(mac) => send(interface, mac, packet),
+                None => {
+                    if let Some((mac, packet)) =
+                        neighbor::resolve(interface, IpAddr::V6(src), packet)
+                    {
+                        send(interface, mac, packet);
+                    }
+                }
+            }
+        }
+        Message::NeighborAdvertisement {
+            flags,
+            target,
+            target_mac,
+        } => {
+            // A multicast advertisement must not claim to be solicited.
+            if dst.is_multicast() && flags.solicited {
+                return;
+            }
+            let update = Update::advertisement(flags.solicited, flags.override_, flags.router);
+            release(neighbor::update(
+                interface,
+                IpAddr::V6(target),
+                target_mac,
+                update,
+            ));
+        }
+        Message::RouterAdvertisement(advert) => {
+            if scope_of(IpAddr::V6(src)) != scope::LINK {
+                return;
+            }
+            interface.advertised.store(true, Ordering::Relaxed);
+            if let Some(mac) = advert.source {
+                let update = Update {
+                    solicited: false,
+                    override_: true,
+                    create: true,
+                    router: Some(true),
+                };
+                release(neighbor::update(
+                    interface,
+                    IpAddr::V6(src),
+                    Some(mac),
+                    update,
+                ));
+            }
+            let now = inet::now();
+            let _ = config::change(|draft| {
+                draft.router_advert(index, src, &advert, now);
+                Ok(())
+            });
+        }
+        Message::RouterSolicitation { .. } => {}
+    }
+}
+
+/// Whether `addr` is a link-scoped IPv6 multicast group this host is in:
+/// all nodes, or the solicited-node group of one of its addresses.
+pub fn joined(config: &config::Config, index: u32, addr: Ipv6Addr) -> bool {
+    addr == ndp::ALL_NODES
+        || config
+            .addresses_of(index)
+            .any(|a| matches!(a.addr, IpAddr::V6(v6) if ndp::solicited_node(v6) == addr))
+}

@@ -1,20 +1,26 @@
 //! ICMP and ICMPv6: echo replies, the errors the stack sends for traffic
 //! nothing takes, the errors it acts on, and raw sockets, which see every
-//! ICMP message of their family as `ping` needs.
+//! datagram of their family and protocol: every ICMP message, as `ping`
+//! needs, or any other protocol's. Neighbor Discovery goes to `netdev`.
 
 use alloc::{
     format,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use abi::{Errno, Ioctl};
 use net::{
     ip::{self, Datagram, Route},
-    tcp::Output,
-    wire::icmp::{self, Header},
-    Bytes, Payload,
+    wire::{
+        icmp::{self, Header},
+        ipv4, ipv6, ndp,
+    },
+    Bytes, Packet, Payload,
 };
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
@@ -60,9 +66,13 @@ fn leading_bytes(datagram: &Datagram, max: usize) -> Vec<u8> {
 }
 
 /// Sends the error that nothing takes `datagram`. No error answers an
-/// ICMP error, as RFC 1122 and RFC 4443 have it.
+/// ICMP error, as RFC 1122 and RFC 4443 have it, nor a datagram to a
+/// broadcast or multicast address.
 pub fn unreachable(datagram: &Datagram, what: Unreachable, out: &mut Queue) {
     let v6 = datagram.dst.is_ipv6();
+    if !super::is_local(datagram.dst) {
+        return;
+    }
     if datagram.protocol == ip::ICMP || datagram.protocol == ip::ICMPV6 {
         if let Ok((header, _)) = datagram.icmp() {
             if header.is_error(v6) {
@@ -100,11 +110,12 @@ pub fn unreachable(datagram: &Datagram, what: Unreachable, out: &mut Queue) {
             rest,
         },
         Payload::from_bytes(Bytes::from_vec(quote)),
+        0,
         out,
     );
 }
 
-fn send(route: Route, header: Header, payload: Payload, out: &mut Queue) {
+fn send(route: Route, header: Header, payload: Payload, device: u32, out: &mut Queue) {
     let protocol = if route.dst.is_ipv6() {
         ip::ICMPV6
     } else {
@@ -112,12 +123,14 @@ fn send(route: Route, header: Header, payload: Payload, out: &mut Queue) {
     };
     let mut bytes = [0u8; icmp::HEADER];
     header.emit(&mut bytes);
-    out.send(ip::build(&route, protocol, &bytes, 2, payload));
+    out.send_via(ip::build(&route, protocol, &bytes, 2, payload), device);
 }
 
-/// An ICMP message arriving: raw sockets see it, then the stack answers
-/// an echo request and hands an error to the protocol it is about.
-pub fn input(datagram: &Datagram, out: &mut Queue) {
+/// An ICMP message arriving on interface `index`: raw sockets see it,
+/// Neighbor Discovery goes to the interface, then the stack answers an
+/// echo request to one of its addresses and hands an error to the
+/// protocol it is about.
+pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let v6 = datagram.dst.is_ipv6();
     if (datagram.protocol == ip::ICMPV6) != v6 {
         return;
@@ -125,7 +138,22 @@ pub fn input(datagram: &Datagram, out: &mut Queue) {
     let Ok((header, payload)) = datagram.icmp() else {
         return;
     };
-    deliver_raw(datagram, header);
+    deliver_icmp(datagram, header);
+    if v6
+        && matches!(
+            header.kind,
+            ndp::ROUTER_SOLICITATION
+                | ndp::ROUTER_ADVERTISEMENT
+                | ndp::NEIGHBOR_SOLICITATION
+                | ndp::NEIGHBOR_ADVERTISEMENT
+        )
+    {
+        crate::netdev::ethernet::ndp_input(index, datagram);
+        return;
+    }
+    if !super::is_local(datagram.dst) {
+        return;
+    }
     let echo = if v6 {
         icmp::v6::ECHO_REQUEST
     } else {
@@ -149,7 +177,7 @@ pub fn input(datagram: &Datagram, out: &mut Queue) {
             tos: datagram.tos,
             trusted: false,
         };
-        send(route, reply, payload, out);
+        send(route, reply, payload, 0, out);
         return;
     }
     let refused = if v6 {
@@ -204,34 +232,72 @@ fn quoted_udp(quoted: &[u8], v6: bool) -> Option<(SocketAddr, SocketAddr)> {
     ))
 }
 
-/// Every raw socket, few and off the TCP and UDP paths.
+/// Every raw socket, few and off the TCP and UDP paths, and how many
+/// there are, so that a datagram of another protocol looks only when one
+/// is open.
 static RAW: IrqSpinLock<Vec<Weak<RawSocket>>> = IrqSpinLock::new(Vec::new());
+static RAW_OPEN: AtomicUsize = AtomicUsize::new(0);
 
-fn deliver_raw(datagram: &Datagram, header: Header) {
-    let family = if datagram.dst.is_ipv6() {
+/// `IPPROTO_RAW`: a socket that sends whole IPv4 datagrams and receives
+/// nothing.
+pub const RAW_PROTOCOL: u8 = 255;
+
+fn raw_sockets(family: Family, protocol: u8) -> Vec<Arc<RawSocket>> {
+    if RAW_OPEN.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    RAW.lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|socket| socket.family == family && socket.protocol == protocol)
+        .collect()
+}
+
+fn family_of(address: IpAddr) -> Family {
+    if address.is_ipv6() {
         Family::V6
     } else {
         Family::V4
-    };
-    let sockets: Vec<Arc<RawSocket>> = RAW
-        .lock()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(|socket| socket.family == family)
-        .collect();
-    if sockets.is_empty() {
-        return;
     }
-    // An IPv4 raw socket reads the IP header too; an IPv6 one does not.
-    let data = match family {
+}
+
+/// Hands a datagram of `protocol`, neither ICMP nor a transport the stack
+/// has, to the raw sockets of that protocol; reports whether there was
+/// one.
+pub fn deliver_raw(datagram: &Datagram, protocol: u8) -> bool {
+    let family = family_of(datagram.dst);
+    let sockets = raw_sockets(family, protocol);
+    if sockets.is_empty() {
+        return false;
+    }
+    let data = raw_data(datagram, family);
+    for socket in &sockets {
+        socket.deliver(datagram, None, &data);
+    }
+    true
+}
+
+/// What a raw socket reads of a datagram: an IPv4 one with its IP header,
+/// an IPv6 one without.
+fn raw_data(datagram: &Datagram, family: Family) -> Payload {
+    match family {
         Family::V4 => {
             let whole = leading_bytes(datagram, datagram.end);
             Payload::from_bytes(Bytes::from_vec(whole))
         }
         Family::V6 => datagram.upper_payload(),
-    };
+    }
+}
+
+fn deliver_icmp(datagram: &Datagram, header: Header) {
+    let family = family_of(datagram.dst);
+    let sockets = raw_sockets(family, datagram.protocol);
+    if sockets.is_empty() {
+        return;
+    }
+    let data = raw_data(datagram, family);
     for socket in sockets {
-        socket.deliver(datagram, header, &data);
+        socket.deliver(datagram, Some(header), &data);
     }
 }
 
@@ -245,18 +311,22 @@ struct State {
     error: Option<Errno>,
 }
 
-/// A raw socket of ICMP or ICMPv6.
+/// A raw socket of one protocol: ICMP or ICMPv6, whose checksums the
+/// stack fills in, `IPPROTO_RAW`, which sends whole IPv4 datagrams, or any
+/// other, whose datagrams it sends and receives as they are.
 pub struct RawSocket {
     pub family: Family,
+    pub protocol: u8,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     ino: u64,
 }
 
 impl RawSocket {
-    pub fn new(family: Family, uid: u32) -> Arc<RawSocket> {
+    pub fn new(family: Family, protocol: u8, uid: u32) -> Arc<RawSocket> {
         let socket = Arc::new(RawSocket {
             family,
+            protocol,
             state: IrqSpinLock::new(State {
                 local: None,
                 remote: None,
@@ -274,21 +344,20 @@ impl RawSocket {
         let mut raw = RAW.lock();
         raw.retain(|socket| socket.strong_count() > 0);
         raw.push(Arc::downgrade(&socket));
+        RAW_OPEN.store(raw.len(), Ordering::Relaxed);
         socket
     }
 
-    pub fn protocol(&self) -> u8 {
-        match self.family {
-            Family::V4 => ip::ICMP,
-            Family::V6 => ip::ICMPV6,
-        }
+    fn is_icmp(&self) -> bool {
+        self.protocol == ip::ICMP || self.protocol == ip::ICMPV6
     }
 
-    fn deliver(&self, datagram: &Datagram, header: Header, data: &Payload) {
+    fn deliver(&self, datagram: &Datagram, header: Option<Header>, data: &Payload) {
         let queued = {
             let mut state = self.state.lock();
-            let blocked =
-                state.filter[usize::from(header.kind) / 32] & (1 << (header.kind % 32)) != 0;
+            let blocked = header.is_some_and(|header| {
+                state.filter[usize::from(header.kind) / 32] & (1 << (header.kind % 32)) != 0
+            });
             let mismatch = state.local.is_some_and(|local| local != datagram.dst)
                 || state.remote.is_some_and(|remote| remote != datagram.src);
             if blocked || mismatch {
@@ -316,8 +385,10 @@ impl RawSocket {
         Ok(())
     }
 
-    /// Sends `data`, an ICMP message from its header on, to `to`. The
-    /// stack fills in the checksum, for ICMPv4 as for ICMPv6.
+    /// Sends `data` to `to`, or to the connected peer: an ICMP message
+    /// from its header on, whose checksum the stack fills in, a whole IPv4
+    /// datagram for `IPPROTO_RAW`, or the payload of a datagram of the
+    /// socket's protocol.
     pub fn send(&self, data: &[u8], to: Option<SocketAddr>) -> Result<usize, Errno> {
         let (local, dst, options) = {
             let state = self.state.lock();
@@ -330,19 +401,24 @@ impl RawSocket {
         if dst.is_ipv6() != (self.family == Family::V6) {
             return Err(Errno::EINVAL);
         }
+        if self.protocol == RAW_PROTOCOL && self.family == Family::V4 {
+            return self.send_whole(data, options);
+        }
+        let path = super::path(dst, options.device)?;
+        if path.broadcast && !options.broadcast {
+            return Err(Errno::EACCES);
+        }
         let src = match local {
             Some(local) => local,
-            None => super::source_for(dst)?,
+            None => super::source_for(dst, options.device)?,
         };
+        let header_len = if dst.is_ipv6() { 40 } else { 20 };
         if data.len() > 65_535 - 40 {
             return Err(Errno::EMSGSIZE);
         }
-        if data.len() < icmp::HEADER {
-            // Too short to carry the checksum the stack fills in.
-            return Err(Errno::EINVAL);
+        if !path.local && header_len + data.len() > path.mtu {
+            return Err(Errno::EMSGSIZE);
         }
-        let mut header = Header::parse(data).expect("a whole header");
-        header.checksum = 0;
         let route = Route {
             src,
             dst,
@@ -350,9 +426,59 @@ impl RawSocket {
             tos: options.tos,
             trusted: false,
         };
-        let payload = Payload::from_bytes(Bytes::copy_from(&data[icmp::HEADER..]));
         let mut out = Queue::new();
-        send(route, header, payload, &mut out);
+        if self.is_icmp() {
+            if data.len() < icmp::HEADER {
+                // Too short to carry the checksum the stack fills in.
+                return Err(Errno::EINVAL);
+            }
+            let mut header = Header::parse(data).expect("a whole header");
+            header.checksum = 0;
+            let payload = Payload::from_bytes(Bytes::copy_from(&data[icmp::HEADER..]));
+            send(route, header, payload, options.device, &mut out);
+        } else {
+            let packet = plain(&route, self.protocol, Bytes::copy_from(data));
+            out.send_via(packet, options.device);
+        }
+        out.flush();
+        Ok(data.len())
+    }
+
+    /// Sends `data`, an IPv4 datagram with its header, filling in the
+    /// total length, the checksum, an id and a source the header leaves
+    /// zero, as Linux's `IP_HDRINCL` does.
+    fn send_whole(&self, data: &[u8], options: Common) -> Result<usize, Errno> {
+        let invalid = || Errno::EINVAL;
+        if data.len() < ipv4::HEADER || data.len() > 65_535 {
+            return Err(invalid());
+        }
+        let header_len = usize::from(data[0] & 0xf) * 4;
+        if data[0] >> 4 != 4 || header_len < ipv4::HEADER || header_len > data.len() {
+            return Err(invalid());
+        }
+        let mut head = data[..header_len.min(net::bytes::HEAD)].to_vec();
+        let dst = Ipv4Addr::new(head[16], head[17], head[18], head[19]);
+        let path = super::path(IpAddr::V4(dst), options.device)?;
+        if path.broadcast && !options.broadcast {
+            return Err(Errno::EACCES);
+        }
+        if !path.local && data.len() > path.mtu {
+            return Err(Errno::EMSGSIZE);
+        }
+        if head[12..16] == [0; 4] {
+            let IpAddr::V4(src) = super::source_for(IpAddr::V4(dst), options.device)? else {
+                return Err(invalid());
+            };
+            head[12..16].copy_from_slice(&src.octets());
+        }
+        head[2..4].copy_from_slice(&(data.len() as u16).to_be_bytes());
+        head[10..12].fill(0);
+        let sum = net::checksum::of(&head[..header_len]);
+        head[10..12].copy_from_slice(&sum.to_be_bytes());
+        let rest = Payload::from_bytes(Bytes::copy_from(&data[head.len()..]));
+        let packet = Packet::new(&head, rest, false);
+        let mut out = Queue::new();
+        out.send_via(packet, options.device);
         out.flush();
         Ok(data.len())
     }
@@ -461,7 +587,7 @@ impl FileOps for RawSocket {
                 uaccess::write(arg, &(next as i32))?;
                 Ok(0)
             }
-            _ => super::interface_ioctl(cmd, arg),
+            _ => crate::netdev::ioctl::ioctl(cmd, arg, crate::netdev::ioctl::Scope::Inet),
         }
     }
 
@@ -470,8 +596,9 @@ impl FileOps for RawSocket {
     }
 
     fn release(&self, _file: &OpenFile) {
-        RAW.lock()
-            .retain(|socket| socket.strong_count() > 0 && !core::ptr::eq(socket.as_ptr(), self));
+        let mut raw = RAW.lock();
+        raw.retain(|socket| socket.strong_count() > 0 && !core::ptr::eq(socket.as_ptr(), self));
+        RAW_OPEN.store(raw.len(), Ordering::Relaxed);
     }
 
     fn name(&self) -> Vec<u8> {
@@ -481,4 +608,44 @@ impl FileOps for RawSocket {
     fn inode(&self) -> AnonymousInode {
         super::socket_inode(self.ino)
     }
+}
+
+/// A datagram of `protocol` carrying `data` as it is, with no checksum of
+/// its own.
+fn plain(route: &Route, protocol: u8, data: Bytes) -> Packet {
+    let mut head = [0u8; ipv6::HEADER];
+    let length = match (route.src, route.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            ipv4::Header {
+                tos: route.tos,
+                header_len: ipv4::HEADER,
+                total_len: ipv4::HEADER + data.len(),
+                id: 0,
+                more_fragments: false,
+                fragment_offset: 0,
+                ttl: route.ttl,
+                protocol,
+                src,
+                dst,
+            }
+            .emit(&mut head, false);
+            ipv4::HEADER
+        }
+        (src, dst) => {
+            ipv6::Header {
+                traffic_class: route.tos,
+                flow_label: 0,
+                payload_len: data.len(),
+                hop_limit: route.ttl,
+                src: ip::map(src),
+                dst: ip::map(dst),
+                protocol,
+                upper_offset: ipv6::HEADER,
+                fragmented: false,
+            }
+            .emit(&mut head);
+            ipv6::HEADER
+        }
+    };
+    Packet::new(&head[..length], Payload::from_bytes(data), false)
 }

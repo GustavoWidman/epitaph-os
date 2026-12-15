@@ -32,7 +32,7 @@ use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 use super::{
     errno, flow_hash, initial_sequence, next_inode, now,
     ports::{Entry, Ports},
-    Common, Family, Queue, LOOPBACK_MTU,
+    Common, Family, Path, Queue,
 };
 use crate::{
     poll::Head,
@@ -145,9 +145,10 @@ impl Default for Options {
 }
 
 impl Options {
-    fn config(&self) -> Config {
+    /// The connection's configuration for packets that take `path`.
+    fn config(&self, path: Path) -> Config {
         Config {
-            mtu: LOOPBACK_MTU,
+            mtu: path.mtu,
             send_buffer: self.common.send_buffer.unwrap_or(tcp::DEFAULT_SEND_BUFFER),
             receive_buffer: self
                 .common
@@ -162,8 +163,8 @@ impl Options {
             syn_retries: self.syn_count,
             ttl: self.common.ttl,
             tos: self.common.tos,
-            trusted: true,
-            segment_limit: 0,
+            trusted: path.local,
+            segment_limit: path.segment_limit,
         }
     }
 }
@@ -388,6 +389,7 @@ impl TcpSocket {
         out: &mut Queue,
     ) -> Result<(), Errno> {
         let mut state = self.state.lock();
+        let device = state.options.common.device;
         match &state.phase {
             Phase::Listening(_) => return Err(Errno::EISCONN),
             Phase::Connected(connection) => match connection.state() {
@@ -397,6 +399,7 @@ impl TcpSocket {
             },
             Phase::Idle => {}
         }
+        let path = super::path(remote.ip(), device)?;
         if let Some(key) = state.hashed.take() {
             unhash(key, self);
         }
@@ -407,7 +410,7 @@ impl TcpSocket {
                 }
                 local.ip()
             }
-            _ => super::source_for(remote.ip())?,
+            _ => super::source_for(remote.ip(), device)?,
         };
         let automatic = state.local.is_none();
         let port = match state.local {
@@ -452,9 +455,15 @@ impl TcpSocket {
         PORTS.update(port, self, |entry| entry.remote = Some(remote))?;
         let iss = initial_sequence(local, remote);
         let ts_offset = flow_hash(local, remote, 4) as u32;
-        let mut connection =
-            Connection::connect(state.options.config(), local, remote, iss, ts_offset, now());
-        connection.output(now(), out);
+        let mut connection = Connection::connect(
+            state.options.config(path),
+            local,
+            remote,
+            iss,
+            ts_offset,
+            now(),
+        );
+        connection.output(now(), &mut out.via(device));
         state.phase = Phase::Connected(connection);
         self.arm(&mut state);
         Ok(())
@@ -600,6 +609,7 @@ impl TcpSocket {
         more: bool,
         out: &mut Queue,
     ) -> Result<usize, Errno> {
+        let device = state.options.common.device;
         let Phase::Connected(connection) = &mut state.phase else {
             return Err(Errno::EPIPE);
         };
@@ -621,7 +631,7 @@ impl TcpSocket {
                 connection.write(&slice[sent..sent + take], more);
             }
         }
-        connection.output(now(), out);
+        connection.output(now(), &mut out.via(device));
         self.arm(state);
         Ok(take)
     }
@@ -716,6 +726,7 @@ impl TcpSocket {
         out: &mut Queue,
     ) -> Result<Take, Errno> {
         let read_shut = state.read_shut;
+        let device = state.options.common.device;
         let Phase::Connected(connection) = &mut state.phase else {
             return Err(Errno::ENOTCONN);
         };
@@ -736,7 +747,7 @@ impl TcpSocket {
                 count += 1;
             }
             if !peek {
-                connection.output(now(), out);
+                connection.output(now(), &mut out.via(device));
                 self.arm(state);
             }
             return Ok(Take::Data(count));
@@ -762,6 +773,7 @@ impl TcpSocket {
         let mut children = VecDeque::new();
         let result = {
             let mut state = self.state.lock();
+            let device = state.options.common.device;
             match &mut state.phase {
                 Phase::Idle => Err(Errno::ENOTCONN),
                 Phase::Listening(listen) => {
@@ -779,7 +791,7 @@ impl TcpSocket {
                     } else {
                         if how != SHUT_RD {
                             connection.shutdown();
-                            connection.output(now(), &mut out);
+                            connection.output(now(), &mut out.via(device));
                         }
                         if how != SHUT_WR {
                             state.read_shut = true;
@@ -832,11 +844,17 @@ impl TcpSocket {
         let mut out = Queue::new();
         {
             let mut state = self.state.lock();
+            let device = state.options.common.device;
             let before = state.options;
             change(&mut state.options);
             let options = state.options;
             if let Phase::Connected(connection) = &mut state.phase {
-                let config = options.config();
+                let config = options.config(Path {
+                    mtu: connection.config.mtu,
+                    local: connection.config.trusted,
+                    broadcast: false,
+                    segment_limit: connection.config.segment_limit,
+                });
                 connection.config.nodelay = config.nodelay;
                 connection.config.cork = config.cork;
                 connection.config.keepalive = config.keepalive;
@@ -856,7 +874,7 @@ impl TcpSocket {
                 {
                     connection.keepalive_changed(now());
                 }
-                connection.output(now(), &mut out);
+                connection.output(now(), &mut out.via(device));
                 self.arm(&mut state);
             }
         }
@@ -1061,9 +1079,10 @@ impl TcpSocket {
         let mut out = Queue::new();
         let after = {
             let mut state = self.state.lock();
+            let device = state.options.common.device;
             state.released = true;
             let events = match &mut state.phase {
-                Phase::Connected(connection) => connection.abort(&mut out),
+                Phase::Connected(connection) => connection.abort(&mut out.via(device)),
                 _ => Events::NONE,
             };
             let mut after = self.after(&mut state, events | Events::CLOSED);
@@ -1080,17 +1099,18 @@ impl TcpSocket {
     fn segment(&self, segment: &Segment, syn: bool, out: &mut Queue) -> bool {
         let after = {
             let mut state = self.state.lock();
+            let device = state.options.common.device;
             let Phase::Connected(connection) = &mut state.phase else {
                 return false;
             };
             if syn && connection.time_wait_accepts(segment) {
-                let events = connection.abort(out);
+                let events = connection.abort(&mut out.via(device));
                 let after = self.after(&mut state, events);
                 drop(state);
                 self.finish(after);
                 return false;
             }
-            let events = connection.input(now(), segment, out);
+            let events = connection.input(now(), segment, &mut out.via(device));
             self.arm(&mut state);
             self.after(&mut state, events)
         };
@@ -1103,6 +1123,7 @@ impl TcpSocket {
     fn syn(&self, segment: &Segment, local: SocketAddr, remote: SocketAddr, out: &mut Queue) {
         let child = {
             let mut state = self.state.lock();
+            let device = state.options.common.device;
             let options = state.options;
             let Phase::Listening(listen) = &mut state.phase else {
                 return;
@@ -1110,11 +1131,14 @@ impl TcpSocket {
             if listen.queue.len() > listen.backlog || listen.half_open >= MAX_HALF_OPEN {
                 return;
             }
+            let Ok(path) = super::path(remote.ip(), device) else {
+                return;
+            };
             listen.half_open += 1;
             let iss = initial_sequence(local, remote);
             let ts_offset = flow_hash(local, remote, 4) as u32;
             let connection = Connection::accept(
-                options.config(),
+                options.config(path),
                 local,
                 remote,
                 segment,
@@ -1147,8 +1171,9 @@ impl TcpSocket {
             PORTS.add(child.entry(&state, local, false, Some(remote)));
         }
         let mut state = child.state.lock();
+        let device = state.options.common.device;
         if let Phase::Connected(connection) = &mut state.phase {
-            connection.output(now(), out);
+            connection.output(now(), &mut out.via(device));
         }
         child.arm(&mut state);
     }
@@ -1159,6 +1184,7 @@ impl TcpSocket {
         let mut children = VecDeque::new();
         let after = {
             let mut state = self.state.lock();
+            let device = state.options.common.device;
             state.released = true;
             let linger_reset = state.options.common.linger == Some(0);
             match &mut state.phase {
@@ -1174,9 +1200,9 @@ impl TcpSocket {
                 }
                 Phase::Connected(connection) => {
                     let events = if linger_reset {
-                        connection.abort(&mut out)
+                        connection.abort(&mut out.via(device))
                     } else {
-                        connection.close(now(), &mut out)
+                        connection.close(now(), &mut out.via(device))
                     };
                     let closed = connection.state() == TcpState::Closed;
                     self.arm(&mut state);
@@ -1280,13 +1306,14 @@ impl Expiry for TcpSocket {
         let mut out = Queue::new();
         let after = {
             let mut state = self.state.lock();
+            let device = state.options.common.device;
             if state.timer == Some(key) {
                 state.timer = None;
             }
             let Phase::Connected(connection) = &mut state.phase else {
                 return;
             };
-            let events = connection.on_timer(now(), &mut out);
+            let events = connection.on_timer(now(), &mut out.via(device));
             self.arm(&mut state);
             self.after(&mut state, events)
         };
@@ -1318,7 +1345,8 @@ pub fn input(datagram: &Datagram, out: &mut Queue) {
             return;
         }
     }
-    if let Some(reset) = tcp::reset_for(&segment, local, remote, true) {
+    let trusted = super::is_local(remote.ip());
+    if let Some(reset) = tcp::reset_for(&segment, local, remote, trusted) {
         use net::tcp::Output;
         out.send(reset);
     }
@@ -1366,7 +1394,7 @@ impl FileOps for TcpSocket {
                 uaccess::write(arg, &(self.readable_bytes() as i32))?;
                 Ok(0)
             }
-            _ => super::interface_ioctl(cmd, arg),
+            _ => crate::netdev::ioctl::ioctl(cmd, arg, crate::netdev::ioctl::Scope::Inet),
         }
     }
 

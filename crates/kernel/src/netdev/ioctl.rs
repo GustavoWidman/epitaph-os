@@ -1,0 +1,461 @@
+//! The interface calls of `linux/sockios.h`, which busybox `ifconfig`,
+//! `route` and `ip link` use, with `struct ifreq`, `struct ifconf` and
+//! `struct rtentry` as 64-bit programs lay them out on both machines.
+//!
+//! Linux takes the calls about links on a socket of any family; those
+//! about IPv4 addresses and routes go through an inet or a packet socket
+//! only. Setting anything takes `CAP_NET_ADMIN`.
+
+use alloc::vec::Vec;
+use core::net::{IpAddr, Ipv4Addr};
+
+use abi::{socket::AF_INET, Errno};
+use cred::Capability;
+use net::route::{protocol, scope, table, Insert, Kind as RouteKind, Prefix, Route, Selector};
+
+use super::{
+    config::{self, Address, Config, Link},
+    flags, Kind, Name, NAME_SIZE,
+};
+use crate::{process::require, uaccess};
+
+const SIOCADDRT: u32 = 0x890b;
+const SIOCDELRT: u32 = 0x890c;
+const SIOCGIFNAME: u32 = 0x8910;
+const SIOCGIFCONF: u32 = 0x8912;
+const SIOCGIFFLAGS: u32 = 0x8913;
+const SIOCSIFFLAGS: u32 = 0x8914;
+const SIOCGIFADDR: u32 = 0x8915;
+const SIOCSIFADDR: u32 = 0x8916;
+const SIOCGIFDSTADDR: u32 = 0x8917;
+const SIOCGIFBRDADDR: u32 = 0x8919;
+const SIOCSIFBRDADDR: u32 = 0x891a;
+const SIOCGIFNETMASK: u32 = 0x891b;
+const SIOCSIFNETMASK: u32 = 0x891c;
+const SIOCGIFMETRIC: u32 = 0x891d;
+const SIOCGIFMTU: u32 = 0x8921;
+const SIOCSIFMTU: u32 = 0x8922;
+const SIOCGIFHWADDR: u32 = 0x8927;
+const SIOCGIFINDEX: u32 = 0x8933;
+const SIOCGIFTXQLEN: u32 = 0x8942;
+const SIOCGIFMAP: u32 = 0x8970;
+
+/// `sizeof(struct ifreq)`: the name, then a union of 24 bytes.
+const IFREQ: usize = 40;
+/// `sizeof(struct rtentry)`.
+const RTENTRY: usize = 120;
+/// Linux's default `txqueuelen`.
+const TX_QUEUE_LEN: i32 = 1000;
+
+const RTF_GATEWAY: u16 = 0x2;
+const RTF_HOST: u16 = 0x4;
+const RTF_REJECT: u16 = 0x200;
+
+/// The family of the socket a call came through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// An inet or packet socket: every call.
+    Inet,
+    /// Any other: the calls about links only.
+    Link,
+}
+
+/// Whether `cmd` is one of these calls.
+pub fn is_interface_call(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        SIOCADDRT
+            | SIOCDELRT
+            | SIOCGIFNAME
+            | SIOCGIFCONF
+            | SIOCGIFFLAGS
+            | SIOCSIFFLAGS
+            | SIOCGIFADDR
+            | SIOCSIFADDR
+            | SIOCGIFDSTADDR
+            | SIOCGIFBRDADDR
+            | SIOCSIFBRDADDR
+            | SIOCGIFNETMASK
+            | SIOCSIFNETMASK
+            | SIOCGIFMETRIC
+            | SIOCGIFMTU
+            | SIOCSIFMTU
+            | SIOCGIFHWADDR
+            | SIOCGIFINDEX
+            | SIOCGIFTXQLEN
+            | SIOCGIFMAP
+    )
+}
+
+/// An interface call on a socket of `scope`; `ENOTTY` for any other call.
+pub fn ioctl(cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
+    let ipv4 = matches!(
+        cmd,
+        SIOCADDRT
+            | SIOCDELRT
+            | SIOCGIFADDR
+            | SIOCSIFADDR
+            | SIOCGIFDSTADDR
+            | SIOCGIFBRDADDR
+            | SIOCSIFBRDADDR
+            | SIOCGIFNETMASK
+            | SIOCSIFNETMASK
+    );
+    if !is_interface_call(cmd) || (ipv4 && scope != Scope::Inet) {
+        return Err(Errno::ENOTTY);
+    }
+    match cmd {
+        SIOCGIFCONF => return list(arg),
+        SIOCADDRT | SIOCDELRT => return route(cmd, arg),
+        _ => {}
+    }
+    let mut request = [0u8; IFREQ];
+    uaccess::copy_from_user(arg, &mut request)?;
+    let config = config::config();
+    if cmd == SIOCGIFNAME {
+        let index = i32::from_ne_bytes(word(&request));
+        let link = u32::try_from(index)
+            .ok()
+            .and_then(|index| config.link(index))
+            .ok_or(Errno::ENODEV)?;
+        request[..NAME_SIZE].copy_from_slice(&link.interface.name.padded());
+        uaccess::copy_to_user(arg, &request)?;
+        return Ok(0);
+    }
+    let label = Name::from_c(&request[..NAME_SIZE]).ok_or(Errno::ENODEV)?;
+    let device = label
+        .as_bytes()
+        .split(|&byte| byte == b':')
+        .next()
+        .unwrap_or_default();
+    let link = config.link_named(device).ok_or(Errno::ENODEV)?.clone();
+    let index = link.index();
+    let value = &mut request[NAME_SIZE..];
+    match cmd {
+        SIOCGIFFLAGS => {
+            value[..2].copy_from_slice(&(link.all_flags() as u16).to_ne_bytes());
+        }
+        SIOCSIFFLAGS => {
+            require(Capability::NetAdmin)?;
+            let wanted = u32::from(u16::from_ne_bytes([value[0], value[1]]));
+            let flags = (wanted & flags::SETTABLE) | (link.flags & !flags::SETTABLE);
+            config::change(|draft| draft.set_flags(index, flags))?;
+            return Ok(0);
+        }
+        SIOCGIFINDEX => value[..4].copy_from_slice(&(index as i32).to_ne_bytes()),
+        SIOCGIFMTU => value[..4].copy_from_slice(&(link.mtu as i32).to_ne_bytes()),
+        SIOCSIFMTU => {
+            require(Capability::NetAdmin)?;
+            let mtu = i32::from_ne_bytes(word(&request));
+            let mtu = usize::try_from(mtu).map_err(|_| Errno::EINVAL)?;
+            config::change(|draft| draft.set_mtu(index, mtu))?;
+            return Ok(0);
+        }
+        SIOCGIFMETRIC => value[..4].fill(0),
+        SIOCGIFTXQLEN => value[..4].copy_from_slice(&TX_QUEUE_LEN.to_ne_bytes()),
+        SIOCGIFMAP => value.fill(0),
+        SIOCGIFHWADDR => {
+            value.fill(0);
+            let kind = link.interface.kind.hardware_type();
+            value[..2].copy_from_slice(&kind.to_ne_bytes());
+            if link.interface.kind == Kind::Ethernet {
+                value[2..8].copy_from_slice(&link.interface.mac.0);
+            }
+        }
+        SIOCGIFADDR | SIOCGIFDSTADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK => {
+            let wanted = sockaddr_in(value).ok().flatten();
+            let address = labelled(&config, index, label, wanted).ok_or(Errno::EADDRNOTAVAIL)?;
+            let IpAddr::V4(addr) = address.addr else {
+                return Err(Errno::EADDRNOTAVAIL);
+            };
+            let shown = match cmd {
+                SIOCGIFNETMASK => address.netmask(),
+                SIOCGIFBRDADDR => address.broadcast.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                _ => addr,
+            };
+            write_sockaddr_in(value, shown);
+        }
+        _ => {
+            require(Capability::NetAdmin)?;
+            let addr = sockaddr_in(value)?.ok_or(Errno::EINVAL)?;
+            set_address(cmd, &link, label, addr)?;
+            return Ok(0);
+        }
+    }
+    uaccess::copy_to_user(arg, &request)?;
+    Ok(0)
+}
+
+/// The `int` at the front of the union.
+fn word(request: &[u8; IFREQ]) -> [u8; 4] {
+    request[NAME_SIZE..NAME_SIZE + 4]
+        .try_into()
+        .expect("4 bytes")
+}
+
+/// The `struct sockaddr_in` at the front of `value`: `EINVAL` for another
+/// family, `None` for `AF_UNSPEC`.
+fn sockaddr_in(value: &[u8]) -> Result<Option<Ipv4Addr>, Errno> {
+    match u32::from(u16::from_ne_bytes([value[0], value[1]])) {
+        AF_INET => Ok(Some(Ipv4Addr::new(value[4], value[5], value[6], value[7]))),
+        0 => Ok(None),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+fn write_sockaddr_in(value: &mut [u8], addr: Ipv4Addr) {
+    value[..16].fill(0);
+    value[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+    value[4..8].copy_from_slice(&addr.octets());
+}
+
+/// The IPv4 address of interface `index` labelled `label`: the one that is
+/// `wanted` if there is one, else the first, as Linux's `devinet_ioctl`
+/// finds it.
+fn labelled(config: &Config, index: u32, label: Name, wanted: Option<Ipv4Addr>) -> Option<Address> {
+    let mut labelled = config
+        .addresses_of(index)
+        .filter(|a| a.addr.is_ipv4() && a.label == label);
+    let first = labelled.next().copied();
+    match wanted {
+        Some(wanted) if first.is_some_and(|a| a.addr != IpAddr::V4(wanted)) => labelled
+            .find(|a| a.addr == IpAddr::V4(wanted))
+            .copied()
+            .or(first),
+        _ => first,
+    }
+}
+
+/// The prefix length of an IPv4 address's class, Linux's `inet_abc_len`:
+/// `None` for one no interface may have.
+fn class_prefix(addr: Ipv4Addr) -> Option<u8> {
+    let first = addr.octets()[0];
+    if addr.is_unspecified() {
+        return Some(0);
+    }
+    match first {
+        0..=127 => Some(8),
+        128..=191 => Some(16),
+        192..=223 => Some(24),
+        _ => None,
+    }
+}
+
+/// The prefix length of a netmask: `None` for one that is not contiguous.
+fn mask_len(mask: Ipv4Addr) -> Option<u8> {
+    let bits = u32::from(mask);
+    let len = bits.leading_ones();
+    (bits.checked_shl(len).unwrap_or(0) == 0).then_some(len as u8)
+}
+
+fn broadcast_of(addr: Ipv4Addr, prefix_len: u8) -> Option<Ipv4Addr> {
+    (prefix_len < 31).then(|| {
+        let host = u32::MAX.checked_shr(u32::from(prefix_len)).unwrap_or(0);
+        Ipv4Addr::from(u32::from(addr) | host)
+    })
+}
+
+/// `SIOCSIFADDR`, `SIOCSIFNETMASK` and `SIOCSIFBRDADDR`, with the side
+/// effects of Linux's `devinet_ioctl`.
+fn set_address(cmd: u32, link: &Link, label: Name, value: Ipv4Addr) -> Result<(), Errno> {
+    let index = link.index();
+    config::change(|draft| {
+        let existing = labelled(draft.config(), index, label, None);
+        let next = match (cmd, existing) {
+            (SIOCSIFADDR, existing) => {
+                let prefix_len = class_prefix(value).ok_or(Errno::EINVAL)?;
+                if existing.is_some_and(|a| a.addr == IpAddr::V4(value)) {
+                    return Ok(());
+                }
+                if let Some(existing) = existing {
+                    draft.remove_address(index, existing.addr)?;
+                }
+                if value.is_unspecified() {
+                    return Ok(());
+                }
+                let mut address = Address::permanent(index, label, IpAddr::V4(value), prefix_len);
+                address.broadcast = broadcast_of(value, prefix_len);
+                address
+            }
+            (_, None) => return Err(Errno::EADDRNOTAVAIL),
+            (SIOCSIFNETMASK, Some(existing)) => {
+                let prefix_len = mask_len(value).ok_or(Errno::EINVAL)?;
+                if prefix_len == existing.prefix_len {
+                    return Ok(());
+                }
+                let IpAddr::V4(addr) = existing.addr else {
+                    return Err(Errno::EINVAL);
+                };
+                let mut address = existing;
+                address.prefix_len = prefix_len;
+                if existing.broadcast == broadcast_of(addr, existing.prefix_len) {
+                    address.broadcast = broadcast_of(addr, prefix_len);
+                }
+                draft.remove_address(index, existing.addr)?;
+                address.flags &= !config::address_flags::SECONDARY;
+                address
+            }
+            (_, Some(existing)) => {
+                if existing.broadcast == Some(value) {
+                    return Ok(());
+                }
+                draft.remove_address(index, existing.addr)?;
+                let mut address = existing;
+                address.broadcast = Some(value);
+                address.flags &= !config::address_flags::SECONDARY;
+                address
+            }
+        };
+        draft.add_address(next)
+    })
+}
+
+/// `SIOCGIFCONF`: an entry for each IPv4 address, named by its label; with
+/// no buffer, the length the list needs.
+fn list(arg: u64) -> Result<u64, Errno> {
+    let length: i32 = uaccess::read(arg)?;
+    let buffer: u64 = uaccess::read(arg + 8)?;
+    let config = config::config();
+    let entries: Vec<[u8; IFREQ]> = config
+        .addresses
+        .iter()
+        .filter_map(|address| {
+            let IpAddr::V4(addr) = address.addr else {
+                return None;
+            };
+            let mut entry = [0u8; IFREQ];
+            entry[..NAME_SIZE].copy_from_slice(&address.label.padded());
+            write_sockaddr_in(&mut entry[NAME_SIZE..], addr);
+            Some(entry)
+        })
+        .collect();
+    if buffer == 0 {
+        uaccess::write(arg, &((entries.len() * IFREQ) as i32))?;
+        return Ok(0);
+    }
+    let room = usize::try_from(length).unwrap_or(0) / IFREQ;
+    let mut written = 0;
+    for entry in entries.iter().take(room) {
+        uaccess::copy_to_user(buffer + written as u64, entry)?;
+        written += IFREQ;
+    }
+    uaccess::write(arg, &(written as i32))?;
+    Ok(0)
+}
+
+/// The IPv4 address of a `struct sockaddr` in a `struct rtentry`, which
+/// must be `AF_INET` or, all zero, `AF_UNSPEC`.
+fn rt_address(bytes: &[u8]) -> Result<Ipv4Addr, Errno> {
+    match sockaddr_in(bytes) {
+        Ok(Some(addr)) => Ok(addr),
+        Ok(None) if bytes[4..8] == [0; 4] => Ok(Ipv4Addr::UNSPECIFIED),
+        _ => Err(Errno::EAFNOSUPPORT),
+    }
+}
+
+/// `SIOCADDRT` and `SIOCDELRT` with a `struct rtentry`, as Linux's
+/// `ip_rt_ioctl` takes them: a route of the main table, `proto boot`.
+fn route(cmd: u32, arg: u64) -> Result<u64, Errno> {
+    require(Capability::NetAdmin)?;
+    let mut entry = [0u8; RTENTRY];
+    uaccess::copy_from_user(arg, &mut entry)?;
+    let flags = u16::from_ne_bytes([entry[56], entry[57]]);
+    if u32::from(u16::from_ne_bytes([entry[8], entry[9]])) != AF_INET {
+        return Err(Errno::EAFNOSUPPORT);
+    }
+    let dst = Ipv4Addr::new(entry[12], entry[13], entry[14], entry[15]);
+    let prefix_len = if flags & RTF_HOST != 0 {
+        32
+    } else {
+        mask_len(rt_address(&entry[40..56])?).ok_or(Errno::EINVAL)?
+    };
+    let prefix = Prefix::new(IpAddr::V4(dst), prefix_len).ok_or(Errno::EINVAL)?;
+    let metric = u16::from_ne_bytes([entry[80], entry[81]]);
+    let metric = u32::from(metric).saturating_sub(1);
+    let device = u64::from_ne_bytes(entry[88..96].try_into().expect("8 bytes"));
+    let config = config::config();
+    let (oif, prefsrc) = if device != 0 {
+        let mut name = [0u8; NAME_SIZE - 1];
+        uaccess::copy_from_user(device, &mut name)?;
+        let label = Name::from_c(&name).ok_or(Errno::ENODEV)?;
+        let base = label
+            .as_bytes()
+            .split(|&byte| byte == b':')
+            .next()
+            .unwrap_or_default();
+        let link = config.link_named(base).ok_or(Errno::ENODEV)?;
+        let prefsrc = if base.len() < label.as_bytes().len() {
+            Some(
+                labelled(&config, link.index(), label, None)
+                    .ok_or(Errno::ENODEV)?
+                    .addr,
+            )
+        } else {
+            None
+        };
+        (link.index(), prefsrc)
+    } else {
+        (0, None)
+    };
+    let gateway = match rt_address(&entry[24..40]) {
+        Ok(gateway) if !gateway.is_unspecified() => Some(IpAddr::V4(gateway)),
+        _ => None,
+    };
+    if cmd == SIOCDELRT {
+        let mut selector = Selector::new(table::MAIN, prefix);
+        selector.oif = (oif != 0).then_some(oif);
+        selector.gateway = gateway;
+        selector.metric = (metric != 0).then_some(metric);
+        config::change(|draft| draft.delete_route(&selector))?;
+        return Ok(0);
+    }
+    if flags & RTF_GATEWAY != 0 && gateway.is_none() {
+        return Err(Errno::EINVAL);
+    }
+    let mut route = Route {
+        table: table::MAIN,
+        dst: prefix,
+        kind: RouteKind::Unicast,
+        gateway,
+        oif,
+        prefsrc,
+        metric,
+        protocol: protocol::BOOT,
+        scope: if gateway.is_some() && flags & RTF_GATEWAY != 0 {
+            scope::UNIVERSE
+        } else {
+            scope::LINK
+        },
+    };
+    if flags & RTF_REJECT != 0 {
+        route.kind = RouteKind::Unreachable;
+        route.scope = scope::HOST;
+        route.gateway = None;
+        route.oif = 0;
+    } else {
+        match gateway {
+            Some(gateway) if oif == 0 => {
+                let via = config
+                    .routes
+                    .lookup(gateway, None)
+                    .filter(|via| via.gateway.is_none() && via.kind == RouteKind::Unicast)
+                    .ok_or(Errno::ENETUNREACH)?;
+                route.oif = via.oif;
+            }
+            Some(gateway) if !config.routes.on_link(gateway, oif) => {
+                return Err(Errno::ENETUNREACH);
+            }
+            Some(_) => {}
+            None if oif == 0 => return Err(Errno::ENODEV),
+            None => {}
+        }
+    }
+    let insert = Insert {
+        create: true,
+        exclusive: false,
+        replace: false,
+        append: false,
+    };
+    config::change(|draft| draft.add_route(route, insert))?;
+    Ok(0)
+}
