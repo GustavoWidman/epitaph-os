@@ -56,12 +56,18 @@ A system call copies to and from the calling thread's user memory through the us
 
 A tmpfs file keeps its data in pages that are frames of their own, so its pages are its page cache: `read`, `write` and mappings all reach the same frames. `fallocate` puts zeroed pages in its holes, all of them or none, or takes whole pages out. `read` takes references to the pages it reads under the file's lock and copies from them to user memory with the lock let go, so a copy that faults on a mapping of the same file does not deadlock. A file-backed VMA asks the file for the frame of each page it faults on; the file hands it out with a new reference in `PageInfo`, so a page outlives its file while a mapping holds it. A shared mapping maps the file's own page, and its stores are the file's data at once; `msync` has nothing to write back, unlike on ext4, where `MS_SYNC` writes the file's dirty pages and waits. A private mapping maps the page read-only and copies it on the first write. A read fault also maps the file's other present pages in the same aligned 16-page group, read-only for a private mapping, which saves a fault per page when a program walks its libraries. Truncating a file unmaps its pages past the new end from every address space that maps it, so a later touch there raises `SIGBUS`, as on Linux. A hole punched in a file leaves the mappings the same way, and a later touch finds zeros. `mremap` shrinks a mapping in place, grows it in place when the pages after it are free, or moves its page table entries with their references to a new range.
 
-| Address | Use |
+Where the parts of a program go is decided anew by each `execve`, as on Linux:
+
+| Part | Place |
 | --- | --- |
-| `0x0000_7fff_ffff_f000` | Top of the 8 MiB initial stack |
-| 256 MiB below the stack top | `mmap` base: mappings placed anywhere go top-down from here |
-| `0x5555_5555_4000` | Load address of a position-independent executable |
-| Past the executable's last segment | Program break |
+| Stack | Its top is up to 16 GiB below `0x0000_7fff_ffff_f000`, and up to 8 KiB lie between its strings and the rest |
+| Mappings, the interpreter and the vDSO among them | Top-down from as far below the stack as `RLIMIT_STACK` lets it reach, and up to 2^28 pages further down |
+| Position-independent executable | Up to 2^28 pages above `0x5555_5555_4000`, two thirds of the way up |
+| Program break | Up to 1 GiB after the executable's last segment |
+
+Each distance is random, so an address found out in one run says nothing of the next. `/proc/sys/kernel/randomize_va_space` turns that off with 0, or for the program break alone with 1, and `/proc/sys/vm/mmap_rnd_bits` says how many bits of a page number are random. `fork` keeps the parent's places. `MAP_32BIT` takes the second GiB, where no other mapping goes by itself.
+
+The stack starts with the strings, what else `execve` puts there and 128 KiB to spare. A fault below it, by the program or by a system call that writes there, moves its start down to the page at fault, if `RLIMIT_STACK` allows the new size at that moment and 1 MiB stays free down to the next mapping, unless that is `PROT_NONE` or a stack itself. New mappings keep that distance from a stack too, so a program that runs out of stack faults and does not write into something else. `MAP_GROWSDOWN` gives any private anonymous mapping the same trait. The strings of `execve` may take a quarter of `RLIMIT_STACK`, at least 128 KiB and at most 6 MiB. A program that gains privileges gets 8 MiB of stack at most, whatever its caller's limit.
 
 ## Physical memory
 
