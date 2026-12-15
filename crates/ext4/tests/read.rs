@@ -196,12 +196,12 @@ fn sparse_file_reads_holes_and_unwritten_extents_as_zeros() {
                 len: 1
             }
         );
-        // Past the end, a hole of one block.
+        // Past the end, a hole up to the last block a file can have.
         assert_eq!(
             fs.map(&inode, 1000).unwrap(),
             Mapping {
                 physical: None,
-                len: 1
+                len: (1 << 32) - 1000
             }
         );
     });
