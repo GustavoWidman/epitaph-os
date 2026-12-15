@@ -17,9 +17,6 @@ use vfs::{
 
 use crate::{block, dev, initrd, kprintln, procfs, time};
 
-/// The group Linux gives disk device nodes.
-const DISK_GID: u32 = 6;
-
 static VFS: Once<Vfs> = Once::new();
 /// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
 static DEVFS: Once<Arc<Tmpfs>> = Once::new();
@@ -105,9 +102,9 @@ fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
             device.name.as_bytes(),
             NewNode {
                 kind: NodeKind::BlockDevice(device.dev),
-                perm: 0o660,
+                perm: 0o600,
                 uid: 0,
-                gid: DISK_GID,
+                gid: 0,
             },
         )?;
     }
