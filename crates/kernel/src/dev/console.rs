@@ -80,7 +80,7 @@ pub fn session_ended(sid: Pid) {
     };
     if let Some(pgid) = foreground {
         for signal in [Signal::SIGHUP, Signal::SIGCONT] {
-            let _ = signal::send_group(pgid, signal::info(signal, SI_KERNEL), false);
+            let _ = signal::send_group(pgid, Some(signal::info(signal, SI_KERNEL)), false);
         }
     }
 }
@@ -88,7 +88,7 @@ pub fn session_ended(sid: Pid) {
 /// Sends `signal` from the terminal to the foreground process group.
 fn signal_foreground(foreground: Option<Pid>, signal: Signal) {
     if let Some(pgid) = foreground {
-        let _ = signal::send_group(pgid, signal::info(signal, SI_KERNEL), false);
+        let _ = signal::send_group(pgid, Some(signal::info(signal, SI_KERNEL)), false);
     }
 }
 
@@ -129,7 +129,7 @@ fn check_foreground(job_signal: Signal) -> Result<(), Errno> {
     if signal::orphaned(group.pgid) {
         return Err(Errno::EIO);
     }
-    let _ = signal::send_group(group.pgid, signal::info(job_signal, SI_KERNEL), false);
+    let _ = signal::send_group(group.pgid, Some(signal::info(job_signal, SI_KERNEL)), false);
     Err(signal::interrupted(Restart::Sys))
 }
 

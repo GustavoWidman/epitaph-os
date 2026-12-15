@@ -9,12 +9,12 @@
 mod pid;
 mod system;
 
-pub use self::system::{HOSTNAME, RELEASE, VERSION};
+pub use self::system::{RELEASE, VERSION};
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 
 use abi::{Errno, Timespec};
-use vfs::{Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Result, SetAttr, WriteAt};
+use vfs::{Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Result, SetAttr, WriteAt};
 
 use crate::process::{self, current, Pid};
 
@@ -176,6 +176,7 @@ impl Inode for ProcInode {
         let (uid, gid) = node
             .pid()
             .and_then(process::find)
+            .filter(|process| matches!(node, Node::Dir(Dir::Pid(_))) || process.dumpable())
             .map(|process| {
                 let cred = process.cred();
                 (cred.euid, cred.egid)
@@ -195,6 +196,19 @@ impl Inode for ProcInode {
             atime: now,
             mtime: now,
             ctime: now,
+        }
+    }
+
+    /// A process may list its own descriptors whoever it runs as.
+    fn grants(&self, _access: Access) -> bool {
+        matches!(self.0, Node::Dir(Dir::Fds(pid)) if pid == current().process().pid())
+    }
+
+    /// What a process keeps from others is not opened for them at all.
+    fn check_open(&self) -> Result<()> {
+        match self.0 {
+            Node::File(File::Pid(pid, file)) => pid::check_open(pid, file),
+            _ => Ok(()),
         }
     }
 

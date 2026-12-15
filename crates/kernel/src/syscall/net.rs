@@ -304,6 +304,11 @@ pub fn setsockopt(fd: i32, level: u32, name: u32, value: u64, length: u32) -> Re
         uaccess::read(value)
     };
     match SocketOption(name) {
+        SocketOption::SO_SNDBUFFORCE | SocketOption::SO_RCVBUFFORCE
+            if !process::capable(Capability::NetAdmin) =>
+        {
+            return Err(Errno::EPERM);
+        }
         SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE => {
             socket.set_buffer(true, int()?.max(0) as usize);
         }

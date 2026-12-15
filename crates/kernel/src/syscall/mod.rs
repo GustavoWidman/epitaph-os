@@ -29,6 +29,7 @@ use crate::{
     arch::{TrapFrame, UserFrame},
     kprintln,
     process::{current, Restart},
+    uts,
 };
 
 pub(crate) type Result<T = u64> = core::result::Result<T, Errno>;
@@ -113,6 +114,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::mremap => mm::mremap(a0, a1, a2, a3 as u32, a4),
         Sysno::msync => mm::msync(a0, a1, a2 as u32),
         Sysno::uname => system::uname(personality, a0),
+        Sysno::sethostname => system::set_name(&uts::HOST, a0, a1 as i32),
+        Sysno::setdomainname => system::set_name(&uts::DOMAIN, a0, a1 as i32),
         Sysno::sysinfo => system::sysinfo(a0),
         Sysno::getrandom => system::getrandom(a0, a1, a2 as u32),
         Sysno::getpid => process::getpid(),

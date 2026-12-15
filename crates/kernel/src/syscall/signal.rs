@@ -230,10 +230,7 @@ pub fn kill(pid: Pid, number: u32) -> Result {
             }
             Ok(0)
         }
-        -1 => match info {
-            Some(info) => signal::send_all(info).map(|()| 0),
-            None => Ok(0),
-        },
+        -1 => signal::send_all(info).map(|()| 0),
         pid if pid == i32::MIN => Err(Errno::ESRCH),
         pid => {
             let pgid = if pid == 0 {
@@ -241,13 +238,7 @@ pub fn kill(pid: Pid, number: u32) -> Result {
             } else {
                 -pid
             };
-            let info = info.unwrap_or_else(|| signal::info(check_only, SI_USER));
-            match signal {
-                Some(_) => signal::send_group(pgid, info, true),
-                None if process::group_exists(pgid, None) => Ok(()),
-                None => Err(Errno::ESRCH),
-            }
-            .map(|()| 0)
+            signal::send_group(pgid, info, true).map(|()| 0)
         }
     }
 }
