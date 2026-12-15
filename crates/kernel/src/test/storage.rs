@@ -233,9 +233,11 @@ fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<Ram
         name: String::from("ram"),
         sectors,
         sector_size: 512,
+        physical_sector_size: 512,
         features: Features {
             read_only: false,
             flush: true,
+            fua: false,
             discard: false,
             write_zeroes: false,
         },
@@ -243,6 +245,7 @@ fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<Ram
             max_segments,
             max_segment_bytes: u32::MAX,
             max_sectors: 64,
+            whole_pages: false,
             max_discard_sectors: 0,
             max_write_zeroes_sectors: 0,
         },
@@ -255,6 +258,7 @@ fn ram_device(image: Vec<u8>, max_segments: usize) -> (Arc<BlockDevice>, Arc<Ram
         dev: Dev::new(254, 240),
         start: 0,
         sectors,
+        partition_guid: None,
         cache: Cache::new(),
         stats: Default::default(),
     });
