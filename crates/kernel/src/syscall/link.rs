@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     netdev::{
+        netlink::NetlinkSocket,
         packet::PacketSocket,
         socket::{LinkSocket, Received},
     },
@@ -39,27 +40,32 @@ pub type Socket = Arc<dyn LinkSocket>;
 
 /// The packet or netlink socket `file` is.
 pub fn of(file: &OpenFile) -> Option<Socket> {
-    let socket = file.ops_as::<PacketSocket>()?;
+    if let Some(socket) = file.ops_as::<PacketSocket>() {
+        return Some(socket);
+    }
+    let socket = file.ops_as::<NetlinkSocket>()?;
     Some(socket)
 }
 
 pub fn is_link(domain: u32) -> bool {
-    domain == AF_PACKET
+    domain == AF_PACKET || domain == AF_NETLINK
 }
 
-pub fn socket(raw_type: u32, protocol: u32) -> Result {
+pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
     if raw_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(Errno::EINVAL);
     }
-    // The protocol is an ethertype in network order.
-    let protocol = u16::from_be(protocol as u16);
-    let socket = PacketSocket::new(raw_type & SOCK_TYPE_MASK, protocol)?;
-    install(
-        socket.clone(),
-        raw_type & SOCK_NONBLOCK != 0,
-        raw_type & SOCK_CLOEXEC != 0,
-    )
-    .inspect_err(|_| socket.close())
+    let kind = raw_type & SOCK_TYPE_MASK;
+    let nonblocking = raw_type & SOCK_NONBLOCK != 0;
+    let cloexec = raw_type & SOCK_CLOEXEC != 0;
+    if domain == AF_PACKET {
+        // The protocol is an ethertype in network order.
+        let socket = PacketSocket::new(kind, u16::from_be(protocol as u16))?;
+        install(socket.clone(), nonblocking, cloexec).inspect_err(|_| socket.close())
+    } else {
+        let socket = NetlinkSocket::new(kind, protocol)?;
+        install(socket.clone(), nonblocking, cloexec).inspect_err(|_| socket.close())
+    }
 }
 
 fn read_address(address: u64, length: u32) -> Result<Vec<u8>> {

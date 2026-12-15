@@ -227,20 +227,32 @@ pub enum Change {
     DelRoute(Route),
 }
 
+/// The netlink request that made a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    /// The port it came from, and its sequence number.
+    pub port: u32,
+    pub seq: u32,
+    /// `NLM_F_ECHO`: the sender hears of the change too.
+    pub echo: bool,
+}
+
 /// The changes that made `config`, and every change of a link's carrier,
 /// pass here once readers can see them, for packet sockets to leave a link
-/// that went down and come back when it is up. It runs under the lock writers take, which
-/// keeps announcements in the order of the changes, and may run in interrupt
+/// that went down and come back when it is up, and for netlink sockets to
+/// tell their groups. It runs under the lock writers take, which keeps
+/// announcements in the order of the changes, and may run in interrupt
 /// context: it must not block nor change the configuration.
-fn announce(config: &Config, changes: &[Change]) {
+fn announce(config: &Config, changes: &[Change], origin: Option<Origin>) {
     super::packet::links_changed(config, changes);
+    super::netlink::announce(config, changes, origin);
 }
 
 /// Announces that link `index` found or lost its carrier.
 pub(super) fn carrier_changed(index: u32) {
     let published = CONFIG.lock();
     if let Some(config) = published.current() {
-        announce(config, &[Change::Link(index)]);
+        announce(config, &[Change::Link(index)], None);
     }
 }
 
@@ -1075,6 +1087,14 @@ pub fn config() -> Arc<Config> {
 /// Changes the configuration through `edit`, which builds the next one
 /// from the current one. When it fails, nothing changes.
 pub fn change<T>(edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T, Errno> {
+    change_from(None, edit)
+}
+
+/// [`change`] for the netlink request `origin`.
+pub fn change_from<T>(
+    origin: Option<Origin>,
+    edit: impl FnOnce(&mut Draft) -> Result<T, Errno>,
+) -> Result<T, Errno> {
     let (result, effects, deadline) = {
         let mut published = CONFIG.lock();
         let current = published.current().ok_or(Errno::ENODEV)?;
@@ -1092,7 +1112,7 @@ pub fn change<T>(edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T,
         let deadline = draft.config.next_deadline();
         published.publish(draft.config);
         if let Some(config) = published.current() {
-            announce(config, &draft.changes);
+            announce(config, &draft.changes, origin);
         }
         (result, draft.effects, deadline)
     };

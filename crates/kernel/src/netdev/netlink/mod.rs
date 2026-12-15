@@ -1,0 +1,632 @@
+//! Netlink sockets of `NETLINK_ROUTE`, through which programs read and
+//! change links, addresses, routes and neighbors and hear of changes.
+//!
+//! A send runs the requests in it before it returns, under the locks of
+//! the configuration they read or change, and queues the answers on the
+//! socket. A dump takes a snapshot of what it lists when it is asked for,
+//! and writes a buffer of it at a time as the program reads, so a long one
+//! costs the program's pace and no more. Changes are announced to the
+//! sockets in their group whoever made them.
+//!
+//! What waits to be read stays within `SO_RCVBUF`: past that, messages are
+//! dropped and the next receive fails with `ENOBUFS`, as on Linux, so a
+//! program knows to read everything again.
+//!
+//! Lock order: the configuration's writer, the sockets' list, a socket.
+
+mod route;
+
+use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
+
+use abi::{
+    socket::{
+        AF_NETLINK, AF_UNSPEC, MSG_DONTWAIT, MSG_OOB, MSG_PEEK, SCM_CREDENTIALS, SOCK_DGRAM,
+        SOCK_RAW,
+    },
+    Errno, Pod, SocketOption, Ucred,
+};
+use cred::Capability;
+use net::{
+    netlink::{flags, group, kind, messages, Message, Writer},
+    Bytes,
+};
+use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
+
+use super::{
+    config::{Change, Config, Origin},
+    ioctl,
+    socket::{self, Control, LinkSocket, Received, Settings, OVERHEAD, READABLE, WRITABLE},
+};
+use crate::{
+    inet::{filter::Filter, next_inode, socket_inode},
+    poll::Head,
+    process::{capable, current, require},
+    random,
+    sync::IrqSpinLock,
+};
+use route::{Answer, Dump};
+
+const NETLINK_ROUTE: u32 = 0;
+/// `sizeof(struct sockaddr_nl)`.
+const SOCKADDR_NL: usize = 12;
+/// What `SO_SNDBUF` holds besides a message.
+const SEND_OVERHEAD: usize = 32;
+
+/// The least and the most a dump writes at a time: Linux's
+/// `NLMSG_GOODSIZE`, and more for a program that reads with room for it.
+const SMALL_CHUNK: usize = 3776;
+const LARGE_CHUNK: usize = 32 * 1024 - 320;
+
+const SOL_NETLINK: u32 = 270;
+const NETLINK_ADD_MEMBERSHIP: u32 = 1;
+const NETLINK_DROP_MEMBERSHIP: u32 = 2;
+const NETLINK_PKTINFO: u32 = 3;
+const NETLINK_BROADCAST_ERROR: u32 = 4;
+const NETLINK_NO_ENOBUFS: u32 = 5;
+const NETLINK_LIST_MEMBERSHIPS: u32 = 9;
+const NETLINK_CAP_ACK: u32 = 10;
+const NETLINK_EXT_ACK: u32 = 11;
+
+/// A message waiting to be read.
+#[derive(Clone)]
+struct Queued {
+    data: Bytes,
+    /// The group it was sent to, zero for an answer.
+    group: u32,
+}
+
+impl Queued {
+    fn cost(&self) -> usize {
+        self.data.len() + OVERHEAD
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// `nl_pid`: zero until bound.
+    port: u32,
+    /// The groups joined: bit `n - 1` for group `n`.
+    groups: u64,
+    /// The port and groups `connect` named.
+    peer: (u32, u32),
+    queue: VecDeque<Queued>,
+    bytes: usize,
+    /// Messages were dropped since the queue was last empty.
+    congested: bool,
+    error: Option<Errno>,
+    dump: Option<Dump>,
+    /// The most room a receive has had, at most [`LARGE_CHUNK`].
+    room: usize,
+    settings: Settings,
+    filter: Filter,
+    pktinfo: bool,
+    broadcast_error: bool,
+    no_enobufs: bool,
+    cap_ack: bool,
+    ext_ack: bool,
+}
+
+impl State {
+    /// Queues `message`, or drops it when the queue is full; false when the
+    /// program is to hear of that.
+    fn push(&mut self, message: Queued) -> bool {
+        if self.congested || self.bytes > self.settings.receive_buffer {
+            if !self.no_enobufs && !self.congested {
+                self.congested = true;
+                self.error = Some(Errno::ENOBUFS);
+            }
+            return false;
+        }
+        self.enqueue(message);
+        true
+    }
+
+    /// Queues what the filter keeps of `message`.
+    fn enqueue(&mut self, mut message: Queued) {
+        let keep = self.filter.keep(message.data.as_slice());
+        if keep == 0 {
+            return;
+        }
+        message.data.truncate(keep);
+        self.bytes += message.cost();
+        self.queue.push_back(message);
+    }
+
+    /// Writes the next buffer of the dump under way, if there is room.
+    /// Dropped announcements do not cost the dump a part of it.
+    fn continue_dump(&mut self) {
+        if self.bytes > self.settings.receive_buffer / 2 {
+            return;
+        }
+        let Some(dump) = &mut self.dump else {
+            return;
+        };
+        let (data, ended) = dump.fill(self.room.max(SMALL_CHUNK));
+        if ended {
+            self.dump = None;
+        }
+        self.enqueue(Queued {
+            data: Bytes::from_vec(data),
+            group: 0,
+        });
+    }
+
+    fn take(&mut self, peek: bool) -> Option<Result<Queued, Errno>> {
+        if let Some(error) = self.error.take() {
+            return Some(Err(error));
+        }
+        if peek {
+            return self.queue.front().cloned().map(Ok);
+        }
+        let message = self.queue.pop_front()?;
+        self.bytes -= message.cost();
+        if self.queue.is_empty() {
+            self.congested = false;
+        }
+        self.continue_dump();
+        Some(Ok(message))
+    }
+}
+
+pub struct NetlinkSocket {
+    kind: u32,
+    /// Whether who opened the socket had `CAP_NET_ADMIN`.
+    opener_admin: bool,
+    state: IrqSpinLock<State>,
+    head: Arc<Head>,
+    ino: u64,
+}
+
+/// Every open socket. Its lock also keeps two sockets from binding one
+/// port.
+static SOCKETS: IrqSpinLock<Vec<Arc<NetlinkSocket>>> = IrqSpinLock::new(Vec::new());
+
+/// Announces `changes`, which made `config`, to the sockets in their
+/// groups, and to the one that asked for them if it wants an echo.
+pub(super) fn announce(config: &Config, changes: &[Change], origin: Option<Origin>) {
+    let sockets = SOCKETS.lock();
+    let echo = origin.filter(|origin| origin.echo);
+    let groups = sockets
+        .iter()
+        .fold(0, |groups, socket| groups | socket.state.lock().groups);
+    if groups == 0 && echo.is_none() {
+        return;
+    }
+    for change in changes {
+        let (data, group) = route::notification(config, change, origin);
+        let message = Queued {
+            data: Bytes::from_vec(data),
+            group,
+        };
+        for socket in sockets.iter() {
+            let (port, groups) = {
+                let state = socket.state.lock();
+                (state.port, state.groups)
+            };
+            let asked = echo.is_some_and(|echo| echo.port == port);
+            if groups & group_bit(group) != 0 || asked {
+                socket.deliver(message.clone());
+            }
+        }
+    }
+}
+
+fn group_bit(group: u32) -> u64 {
+    1 << (group - 1)
+}
+
+fn address(port: u32, groups: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SOCKADDR_NL);
+    out.extend((AF_NETLINK as u16).to_ne_bytes());
+    out.extend([0; 2]);
+    out.extend(port.to_ne_bytes());
+    out.extend(groups.to_ne_bytes());
+    out
+}
+
+/// The port and groups of a `struct sockaddr_nl`.
+fn parse_address(address: &[u8]) -> Result<(u32, u32), Errno> {
+    let bytes: &[u8; SOCKADDR_NL] = address.first_chunk().ok_or(Errno::EINVAL)?;
+    if u32::from(u16::from_ne_bytes([bytes[0], bytes[1]])) != AF_NETLINK {
+        return Err(Errno::EINVAL);
+    }
+    let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+    Ok((word(4), word(8)))
+}
+
+impl NetlinkSocket {
+    pub fn new(kind: u32, protocol: u32) -> Result<Arc<NetlinkSocket>, Errno> {
+        if kind != SOCK_RAW && kind != SOCK_DGRAM {
+            return Err(Errno::ESOCKTNOSUPPORT);
+        }
+        if protocol != NETLINK_ROUTE {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
+        let socket = Arc::new(NetlinkSocket {
+            kind,
+            opener_admin: capable(Capability::NetAdmin),
+            state: IrqSpinLock::new(State::default()),
+            head: Arc::new(Head::new()),
+            ino: next_inode(),
+        });
+        SOCKETS.lock().push(socket.clone());
+        Ok(socket)
+    }
+
+    /// Takes the socket out of every group and frees its port.
+    pub fn close(&self) {
+        SOCKETS
+            .lock()
+            .retain(|socket| !core::ptr::eq(&**socket, self));
+    }
+
+    fn deliver(&self, message: Queued) {
+        let queued = self.state.lock().push(message);
+        self.head
+            .notify(if queued { READABLE } else { PollEvents::ERR });
+    }
+
+    /// Binds the socket to `port`, or with zero to one of the kernel's
+    /// choice, the process id unless that is taken. Returns the port.
+    fn bind_port(&self, port: u32) -> Result<u32, Errno> {
+        let sockets = SOCKETS.lock();
+        let held = self.state.lock().port;
+        if held != 0 {
+            return match port {
+                0 => Ok(held),
+                port if port == held => Ok(held),
+                _ => Err(Errno::EINVAL),
+            };
+        }
+        let taken = |port: u32| sockets.iter().any(|s| s.state.lock().port == port);
+        let port = match port {
+            0 => {
+                let pid = current().process().pid() as u32;
+                if taken(pid) {
+                    // Above any process id, as Linux's are.
+                    let mut bytes = [0u8; 4];
+                    random::fill(&mut bytes);
+                    let mut port = u32::from_ne_bytes(bytes) | 1 << 31;
+                    while taken(port) {
+                        port = port.wrapping_sub(1) | 1 << 31;
+                    }
+                    port
+                } else {
+                    pid
+                }
+            }
+            port if taken(port) => return Err(Errno::EADDRINUSE),
+            port => port,
+        };
+        self.state.lock().port = port;
+        Ok(port)
+    }
+
+    /// Runs the requests in `data`, which came from `port` and may change
+    /// things if it has `admin`, and queues what answers them.
+    fn requests(&self, port: u32, admin: bool, data: &[u8]) {
+        for message in messages(data) {
+            let header = message.header;
+            let request = header.flags & flags::REQUEST != 0 && header.kind >= kind::MIN;
+            let result = if request {
+                self.request(port, admin, &message)
+            } else {
+                Ok(true)
+            };
+            let error = match result {
+                // A dump ends with a message of its own.
+                Ok(false) => continue,
+                Ok(true) if header.flags & flags::ACK == 0 => continue,
+                Ok(true) => 0,
+                Err(error) => error as i32,
+            };
+            let mut writer = Writer::new(usize::MAX);
+            let capped = self.state.lock().cap_ack;
+            writer.acknowledge(port, &message, error, capped);
+            self.answer(writer.into_bytes());
+        }
+    }
+
+    /// Runs one request; false when a dump answers it.
+    fn request(&self, port: u32, admin: bool, message: &Message) -> Result<bool, Errno> {
+        match route::request(port, admin, message)? {
+            Answer::Done => Ok(true),
+            Answer::Reply(data) => {
+                self.answer(data);
+                Ok(true)
+            }
+            Answer::Dump(dump) => {
+                {
+                    let mut state = self.state.lock();
+                    if state.dump.is_some() {
+                        return Err(Errno::EBUSY);
+                    }
+                    state.dump = Some(dump);
+                    state.continue_dump();
+                }
+                self.head.notify(READABLE);
+                Ok(false)
+            }
+        }
+    }
+
+    fn answer(&self, data: Vec<u8>) {
+        self.deliver(Queued {
+            data: Bytes::from_vec(data),
+            group: 0,
+        });
+    }
+}
+
+impl LinkSocket for NetlinkSocket {
+    fn domain(&self) -> u32 {
+        AF_NETLINK
+    }
+
+    fn kind(&self) -> u32 {
+        self.kind
+    }
+
+    fn protocol(&self) -> u32 {
+        NETLINK_ROUTE
+    }
+
+    fn settings(&self) -> Settings {
+        self.state.lock().settings
+    }
+
+    fn set_settings(&self, change: &mut dyn FnMut(&mut Settings)) {
+        change(&mut self.state.lock().settings);
+    }
+
+    fn take_error(&self) -> Option<Errno> {
+        self.state.lock().error.take()
+    }
+
+    fn filter(&self) -> Filter {
+        self.state.lock().filter.clone()
+    }
+
+    fn change_filter(
+        &self,
+        change: &mut dyn FnMut(&mut Filter) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        change(&mut self.state.lock().filter)
+    }
+
+    fn bind(&self, address: &[u8]) -> Result<(), Errno> {
+        let (port, groups) = parse_address(address)?;
+        self.bind_port(port)?;
+        let mut state = self.state.lock();
+        // The address names the first 32 groups only.
+        let low = u64::from(u32::MAX);
+        state.groups = state.groups & !low | u64::from(groups);
+        Ok(())
+    }
+
+    fn connect(&self, address: &[u8]) -> Result<(), Errno> {
+        let family: &[u8; 2] = address.first_chunk().ok_or(Errno::EINVAL)?;
+        let peer = if u32::from(u16::from_ne_bytes(*family)) == AF_UNSPEC {
+            (0, 0)
+        } else {
+            let peer = parse_address(address)?;
+            if peer != (0, 0) {
+                require(Capability::NetAdmin)?;
+            }
+            self.bind_port(0)?;
+            peer
+        };
+        self.state.lock().peer = peer;
+        Ok(())
+    }
+
+    fn local_address(&self) -> Vec<u8> {
+        let state = self.state.lock();
+        address(state.port, state.groups as u32)
+    }
+
+    fn peer_address(&self) -> Result<Vec<u8>, Errno> {
+        let (port, groups) = self.state.lock().peer;
+        Ok(address(port, groups))
+    }
+
+    fn send(
+        &self,
+        length: usize,
+        read: &mut dyn FnMut() -> Result<Vec<u8>, Errno>,
+        to: Option<&[u8]>,
+        flags: u32,
+    ) -> Result<(), Errno> {
+        if flags & MSG_OOB != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if length == 0 {
+            return Err(Errno::ENODATA);
+        }
+        let (peer, _) = match to {
+            Some(to) => {
+                let to = parse_address(to)?;
+                if to != (0, 0) {
+                    require(Capability::NetAdmin)?;
+                }
+                to
+            }
+            None => self.state.lock().peer,
+        };
+        let port = self.bind_port(0)?;
+        if length > self.settings().send_buffer.saturating_sub(SEND_OVERHEAD) {
+            return Err(Errno::EMSGSIZE);
+        }
+        let data = read()?;
+        // Only the kernel answers here: programs have other sockets to
+        // talk to each other.
+        if peer != 0 {
+            return Err(Errno::ECONNREFUSED);
+        }
+        // A program tricked into writing to a socket it was handed names no
+        // address: then whoever opened the socket needs the privilege too.
+        let admin = capable(Capability::NetAdmin) && (to.is_some() || self.opener_admin);
+        self.requests(port, admin, &data);
+        Ok(())
+    }
+
+    fn recv(
+        &self,
+        max: usize,
+        flags: u32,
+        nonblocking: bool,
+        sink: socket::Sink,
+    ) -> Result<Received, Errno> {
+        if flags & MSG_OOB != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let timeout = {
+            let mut state = self.state.lock();
+            state.room = state.room.max(max.min(LARGE_CHUNK));
+            state.settings.receive_timeout
+        };
+        let nonblocking = nonblocking || flags & MSG_DONTWAIT != 0;
+        let message = socket::wait(&self.head, timeout, nonblocking, || {
+            self.state.lock().take(flags & MSG_PEEK != 0)
+        })?;
+        let data = message.data.as_slice();
+        let copied = sink(&data[..data.len().min(max)])?;
+        let (pktinfo, pass_cred) = {
+            let state = self.state.lock();
+            (state.pktinfo, state.settings.pass_cred)
+        };
+        let pktinfo = pktinfo.then(|| Control {
+            level: SOL_NETLINK,
+            kind: NETLINK_PKTINFO,
+            data: message.group.to_ne_bytes().to_vec(),
+        });
+        // The kernel's own: process 0, root.
+        let credentials = pass_cred.then(|| Control {
+            level: SocketOption::SOL_SOCKET.0,
+            kind: SCM_CREDENTIALS as u32,
+            data: Ucred {
+                pid: 0,
+                uid: 0,
+                gid: 0,
+            }
+            .as_bytes()
+            .to_vec(),
+        });
+        let mask = match message.group {
+            0 => 0,
+            group => group_bit(group) as u32,
+        };
+        Ok(Received {
+            from: address(0, mask),
+            copied,
+            length: data.len(),
+            control: pktinfo.into_iter().chain(credentials).collect(),
+        })
+    }
+
+    fn option(&self, level: u32, name: u32, room: usize) -> Result<(Vec<u8>, usize), Errno> {
+        if level != SOL_NETLINK {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        let state = self.state.lock();
+        let on = match name {
+            NETLINK_LIST_MEMBERSHIPS => {
+                // Whole words of it, and the length all of them take.
+                let groups = state.groups.to_le_bytes();
+                let whole = room.min(groups.len()) / 4 * 4;
+                return Ok((groups[..whole].to_vec(), groups.len()));
+            }
+            NETLINK_PKTINFO => state.pktinfo,
+            NETLINK_BROADCAST_ERROR => state.broadcast_error,
+            NETLINK_NO_ENOBUFS => state.no_enobufs,
+            NETLINK_CAP_ACK => state.cap_ack,
+            NETLINK_EXT_ACK => state.ext_ack,
+            _ => return Err(Errno::ENOPROTOOPT),
+        };
+        if room < size_of::<i32>() {
+            return Err(Errno::EINVAL);
+        }
+        Ok((i32::from(on).to_ne_bytes().to_vec(), size_of::<i32>()))
+    }
+
+    fn set_option(&self, level: u32, name: u32, value: &[u8]) -> Result<(), Errno> {
+        if level != SOL_NETLINK {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        let value = socket::read_int(value).unwrap_or(0);
+        let mut state = self.state.lock();
+        match name {
+            NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
+                let group = value as u32;
+                if group == 0 || group > group::MAX {
+                    return Err(Errno::EINVAL);
+                }
+                if name == NETLINK_ADD_MEMBERSHIP {
+                    state.groups |= group_bit(group);
+                } else {
+                    state.groups &= !group_bit(group);
+                }
+            }
+            NETLINK_PKTINFO => state.pktinfo = value != 0,
+            NETLINK_BROADCAST_ERROR => state.broadcast_error = value != 0,
+            NETLINK_NO_ENOBUFS => {
+                state.no_enobufs = value != 0;
+                if state.no_enobufs {
+                    state.congested = false;
+                }
+            }
+            NETLINK_CAP_ACK => state.cap_ack = value != 0,
+            NETLINK_EXT_ACK => state.ext_ack = value != 0,
+            _ => return Err(Errno::ENOPROTOOPT),
+        }
+        Ok(())
+    }
+}
+
+impl FileOps for NetlinkSocket {
+    fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        let room = buf.len();
+        let received = self.recv(room, 0, file.nonblocking(), &mut |bytes| {
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        })?;
+        Ok(received.copied)
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        self.send(buf.len(), &mut || Ok(buf.to_vec()), None, 0)?;
+        Ok(buf.len())
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        let state = self.state.lock();
+        let mut ready = WRITABLE;
+        if !state.queue.is_empty() {
+            ready = ready | READABLE;
+        }
+        if state.error.is_some() {
+            ready = ready | PollEvents::ERR;
+        }
+        ready
+    }
+
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        ioctl::ioctl(cmd, arg, ioctl::Scope::Link)
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.head.clone())
+    }
+
+    fn release(&self, _file: &OpenFile) {
+        self.close();
+    }
+
+    fn name(&self) -> Vec<u8> {
+        format!("socket:[{}]", self.ino).into_bytes()
+    }
+
+    fn inode(&self) -> AnonymousInode {
+        socket_inode(self.ino)
+    }
+}
