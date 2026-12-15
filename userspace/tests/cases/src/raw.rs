@@ -56,6 +56,7 @@ numbers! {
     ioctl 16 29
     kill 62 129
     linkat 265 37
+    madvise 28 233
     listxattr 194 11
     lsetxattr 189 6
     mkdirat 258 34

@@ -21,7 +21,7 @@ mod types;
 pub mod x86_64;
 
 pub use self::consts::{
-    socket, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
+    socket, Advice, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
     EventFlags, FcntlCmd, FlockOp, Flow, FlushQueue, InputFlags, Ioctl, LocalFlags, LockType,
     MapFlags, MemfdFlags, OpenFlags, OutputFlags, PacketStatus, ProtFlags, Seals, SigactionFlags,
     Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
