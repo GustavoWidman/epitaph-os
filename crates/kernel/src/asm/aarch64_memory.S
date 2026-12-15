@@ -1,5 +1,5 @@
-// memcpy, memmove and memset, which the compiler calls, in place of the
-// word loops of its own library. They use no FPU or SIMD register.
+// memcpy, memmove, memset and memcmp, which the compiler calls, in place of
+// the loops of its own library. They use no FPU or SIMD register.
 //
 // A copy of up to 96 bytes loads all of it before it stores any: the blocks
 // from the start and those from the end meet or overlap in the middle. A
@@ -214,3 +214,55 @@ memset:
     b.hs 5b
     ret
 .size memset, .-memset
+
+// memcmp(a, b, len) -> less than, equal to or greater than 0, and bcmp.
+.balign 64
+.global memcmp
+.type memcmp, %function
+.global bcmp
+.type bcmp, %function
+memcmp:
+bcmp:
+    subs x2, x2, #8
+    b.lo 3f
+1:  ldr x3, [x0], #8
+    ldr x4, [x1], #8
+    cmp x3, x4
+    b.ne 2f
+    subs x2, x2, #8                 // 8 less than what is left
+    b.hs 1b
+    cmn x2, #8
+    b.eq 5f
+    ldr x3, [x0, x2]                // the last 8, some of them again
+    ldr x4, [x1, x2]
+    cmp x3, x4
+    b.eq 5f
+2:  rev x3, x3                      // the first byte counts most
+    rev x4, x4
+    cmp x3, x4
+    cset w0, hi
+    csinv w0, w0, wzr, hs
+    ret
+3:  adds x2, x2, #8
+    b.eq 5f
+    tbz x2, #2, 4f
+    ldr w3, [x0]
+    ldr w4, [x1]
+    cmp w3, w4
+    b.ne 2b
+    sub x2, x2, #4
+    ldr w3, [x0, x2]
+    ldr w4, [x1, x2]
+    cmp w3, w4
+    b.ne 2b
+5:  mov w0, #0
+    ret
+4:  ldrb w3, [x0], #1
+    ldrb w4, [x1], #1
+    subs w3, w3, w4
+    b.ne 6f
+    subs x2, x2, #1
+    b.ne 4b
+6:  mov w0, w3
+    ret
+.size memcmp, .-memcmp

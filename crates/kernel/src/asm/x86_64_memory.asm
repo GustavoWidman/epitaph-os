@@ -1,5 +1,6 @@
-# memcpy, memmove and memset, which the compiler calls, in place of those
-# of its own library, which start a string instruction for every length.
+# memcpy, memmove, memset and memcmp, which the compiler calls, in place of
+# those of its own library, which start a string instruction for every length
+# or compare a byte at a time.
 # They use no SSE register.
 #
 # A copy of up to 32 bytes loads all of it before it stores any: the blocks
@@ -189,3 +190,59 @@ memset:
     mov rax, r8
     ret
 .size memset, .-memset
+
+# memcmp(rdi a, rsi b, rdx len) -> less than, equal to or greater than 0,
+# and bcmp.
+.balign 64
+.global memcmp
+.type memcmp, @function
+.global bcmp
+.type bcmp, @function
+memcmp:
+bcmp:
+    sub rdx, 8
+    jb 3f
+1:  mov rax, [rdi]
+    mov rcx, [rsi]
+    cmp rax, rcx
+    jne 2f
+    add rdi, 8
+    add rsi, 8
+    sub rdx, 8                      # 8 less than what is left
+    jae 1b
+    cmp rdx, -8
+    je 5f
+    mov rax, [rdi + rdx]            # the last 8, some of them again
+    mov rcx, [rsi + rdx]
+    cmp rax, rcx
+    je 5f
+2:  bswap rax                       # the first byte counts most
+    bswap rcx
+    cmp rax, rcx
+    sbb eax, eax                    # -1 if below, 0 if above
+    or eax, 1
+    ret
+3:  add rdx, 8
+    jz 5f
+    cmp edx, 4
+    jb 4f
+    mov eax, [rdi]
+    mov ecx, [rsi]
+    cmp eax, ecx
+    jne 2b
+    mov eax, [rdi + rdx - 4]
+    mov ecx, [rsi + rdx - 4]
+    cmp eax, ecx
+    jne 2b
+5:  xor eax, eax
+    ret
+4:  movzx eax, byte ptr [rdi]
+    movzx ecx, byte ptr [rsi]
+    sub eax, ecx
+    jne 6f
+    inc rdi
+    inc rsi
+    dec edx
+    jnz 4b
+6:  ret
+.size memcmp, .-memcmp
