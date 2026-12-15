@@ -42,6 +42,10 @@ const SIOCSIFFLAGS: c_int = 0x8914;
 const IFF_UP: i16 = 1;
 const MS_RDONLY: c_ulong = 1;
 const MS_REMOUNT: c_ulong = 32;
+const P_ALL: c_int = 0;
+const WNOHANG: c_int = 1;
+const WEXITED: c_int = 4;
+const WNOWAIT: c_int = 0x0100_0000;
 
 /// The head of `struct ifreq`: the interface name and `ifr_flags`, padded to
 /// the 40 bytes the kernel copies.
@@ -55,6 +59,8 @@ struct IfReq {
 const _: () = assert!(size_of::<IfReq>() == 40);
 
 extern "C" {
+    fn waitid(kind: c_int, id: c_int, info: *mut c_void, options: c_int) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn mount(
         source: *const c_char,
         target: *const c_char,
@@ -396,6 +402,7 @@ fn deadline() -> Duration {
 fn wait(mut child: Child) -> End {
     let deadline = Instant::now() + deadline();
     loop {
+        reap_orphans(child.id());
         match child.try_wait() {
             Ok(Some(status)) => return End::Exited(status),
             Ok(None) if Instant::now() >= deadline => {
@@ -410,6 +417,27 @@ fn wait(mut child: Child) -> End {
                 return End::SpawnFailed(err);
             }
         }
+    }
+}
+
+/// Takes in the processes that ended after their parents, which are children
+/// of whoever runs as PID 1. A test may wait for one to be gone. `test`
+/// itself is left for its own wait.
+fn reap_orphans(test: u32) {
+    loop {
+        let mut info = [0i32; 32];
+        // SAFETY: `info` has the 128 bytes of a `siginfo_t`.
+        let found = unsafe {
+            let flags = WEXITED | WNOHANG | WNOWAIT;
+            waitid(P_ALL, 0, info.as_mut_ptr().cast(), flags)
+        };
+        // Where `si_pid` is; 0 if nobody ended.
+        let pid = info[4];
+        if found != 0 || pid == 0 || pid as u32 == test {
+            return;
+        }
+        // SAFETY: it takes no pointer.
+        unsafe { waitpid(pid, std::ptr::null_mut(), WNOHANG) };
     }
 }
 
