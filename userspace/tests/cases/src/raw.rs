@@ -254,6 +254,7 @@ pub const ESPIPE: i32 = 29;
 pub const EROFS: i32 = 30;
 pub const ERANGE: i32 = 34;
 pub const ENOSYS: i32 = 38;
+pub const ELOOP: i32 = 40;
 pub const ENOMSG: i32 = 42;
 pub const EIDRM: i32 = 43;
 pub const ENODATA: i32 = 61;
