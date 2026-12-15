@@ -78,7 +78,6 @@ pub(super) fn build(
     let random_bytes = stack.push(&random_bytes)?;
 
     let credentials = args.credentials;
-    let secure = credentials.uid != credentials.euid || credentials.gid != credentials.egid;
     let mut auxv = Vec::from([
         (AuxType::AT_HWCAP, hwcap::hwcap()),
         (AuxType::AT_PAGESZ, PAGE_SIZE as u64),
@@ -96,7 +95,7 @@ pub(super) fn build(
         (AuxType::AT_EUID, credentials.euid.into()),
         (AuxType::AT_GID, credentials.gid.into()),
         (AuxType::AT_EGID, credentials.egid.into()),
-        (AuxType::AT_SECURE, secure.into()),
+        (AuxType::AT_SECURE, credentials.secure.into()),
         (AuxType::AT_RANDOM, random_bytes),
         (AuxType::AT_HWCAP2, hwcap::hwcap2()),
         (AuxType::AT_EXECFN, execfn),

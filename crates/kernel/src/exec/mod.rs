@@ -58,6 +58,9 @@ pub struct Credentials {
     pub euid: u32,
     pub gid: u32,
     pub egid: u32,
+    /// `AT_SECURE`: the program has privileges its caller does not, and
+    /// must not trust its environment.
+    pub secure: bool,
 }
 
 /// What the new program sees: its path for `AT_EXECFN`, its arguments and

@@ -57,6 +57,7 @@ fn args<'a>(path: &'a [u8], argv: &'a [&'a [u8]]) -> ExecArgs<'a> {
             euid: 1000,
             gid: 100,
             egid: 100,
+            secure: false,
         },
     }
 }
