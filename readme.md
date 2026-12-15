@@ -47,6 +47,8 @@ behind that sit the pieces a linux program expects to find:
   signals delivered with the exact frame layout linux uses.
 - **users** with linux's ids, groups and capabilities, checked wherever linux checks them,
   set-user-id programs, resource limits, and `seccomp` filters run by a small bpf interpreter.
+- **debugging**: `ptrace` with hardware breakpoints and watchpoints, core dumps to a file or a
+  program, and seccomp supervisors. nixpkgs' gdb and strace work on it unmodified.
 - **supervision**: pidfds that never name the wrong process, cgroup v2 with cpu weights and
   quotas, memory limits that kill nobody outside the group, process limits, a freezer and a kill
   file that ends a fork bomb in one write, and inotify.
