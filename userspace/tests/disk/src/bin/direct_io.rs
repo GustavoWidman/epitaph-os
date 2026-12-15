@@ -82,8 +82,11 @@ fn misaligned(model: &mut Model, rng: &mut Rng) {
         file.write_at(&bytes[..PAGE], 256),
         "a write at an offset off the sector",
     );
+    // Linux may write the mapped blocks before the last sector of such a
+    // call and then fail it, so these are the file's own bytes.
+    let own = Aligned::from(&model[&path][..PAGE + 1]);
     einval(
-        file.write_at(&bytes[..PAGE + 1], 0),
+        file.write_at(&own[..PAGE + 1], 0),
         "a write of a length off the sector",
     );
     same(
