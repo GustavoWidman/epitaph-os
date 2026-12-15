@@ -1,0 +1,379 @@
+//! The scalar values of unit files: booleans, time spans, sizes, modes,
+//! signals and exit statuses.
+
+/// Microseconds, as a span or as a time on the monotonic clock.
+pub type Usec = u64;
+
+pub const MSEC: Usec = 1000;
+pub const SEC: Usec = 1000 * MSEC;
+pub const MINUTE: Usec = 60 * SEC;
+pub const HOUR: Usec = 60 * MINUTE;
+pub const DAY: Usec = 24 * HOUR;
+/// `infinity`: a timeout that never passes, a limit that is never reached.
+pub const INFINITY: u64 = u64::MAX;
+
+pub fn boolean(text: &str) -> Option<bool> {
+    let any = |words: &[&str]| words.iter().any(|word| text.eq_ignore_ascii_case(word));
+    if any(&["1", "yes", "y", "true", "t", "on"]) {
+        Some(true)
+    } else if any(&["0", "no", "n", "false", "f", "off"]) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+const UNITS: [(&[&str], Usec); 9] = [
+    (&["usec", "us", "µs", "μs"], 1),
+    (&["msec", "ms"], MSEC),
+    (&["seconds", "second", "sec", "s", ""], SEC),
+    (&["minutes", "minute", "min", "m"], MINUTE),
+    (&["hours", "hour", "hr", "h"], HOUR),
+    (&["days", "day", "d"], DAY),
+    (&["weeks", "week", "w"], 7 * DAY),
+    (&["months", "month", "M"], 2_629_800 * SEC),
+    (&["years", "year", "y"], 31_557_600 * SEC),
+];
+
+/// A time span such as `5min 20s`, `1.5h`, `infinity` or a bare number of
+/// seconds.
+pub fn span(text: &str) -> Option<Usec> {
+    let mut rest = text.trim();
+    if rest == "infinity" {
+        return Some(INFINITY);
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total: Usec = 0;
+    while !rest.is_empty() {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let whole: u64 = match digits {
+            0 => 0,
+            _ => rest[..digits].parse().ok()?,
+        };
+        rest = &rest[digits..];
+        let mut fraction = "";
+        if let Some(tail) = rest.strip_prefix('.') {
+            let count = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            fraction = &tail[..count];
+            rest = &tail[count..];
+        }
+        if digits == 0 && fraction.is_empty() || rest.starts_with('.') {
+            return None;
+        }
+        rest = rest.trim_start();
+        let letters = rest.len() - rest.trim_start_matches(char::is_alphabetic).len();
+        let unit = &rest[..letters];
+        let (_, scale) = UNITS.iter().find(|(names, _)| names.contains(&unit))?;
+        rest = rest[letters..].trim_start();
+        total = total.checked_add(whole.checked_mul(*scale)?)?;
+        let mut place = *scale;
+        for digit in fraction.bytes() {
+            place /= 10;
+            total = total.checked_add(u64::from(digit - b'0') * place)?;
+        }
+    }
+    Some(total)
+}
+
+/// A span as systemd prints it: `1min 30s`, `500ms`, `infinity`.
+pub fn format_span(span: Usec) -> String {
+    if span == INFINITY {
+        return "infinity".to_string();
+    }
+    if span == 0 {
+        return "0".to_string();
+    }
+    let mut rest = span;
+    let mut parts = Vec::new();
+    for (name, scale) in [
+        ("y", 31_557_600 * SEC),
+        ("month", 2_629_800 * SEC),
+        ("w", 7 * DAY),
+        ("d", DAY),
+        ("h", HOUR),
+        ("min", MINUTE),
+        ("s", SEC),
+        ("ms", MSEC),
+        ("us", 1),
+    ] {
+        if rest >= scale {
+            parts.push(format!("{}{name}", rest / scale));
+            rest %= scale;
+        }
+    }
+    parts.join(" ")
+}
+
+/// A number of bytes, with the suffixes `K`, `M`, `G`, `T`, `P` and `E` to
+/// the base of 1024, or `infinity`.
+pub fn size(text: &str) -> Option<u64> {
+    if text == "infinity" {
+        return Some(INFINITY);
+    }
+    let text = text.strip_suffix('B').unwrap_or(text);
+    let (digits, shift) = match text.char_indices().next_back()? {
+        (at, suffix) if suffix.is_ascii_alphabetic() => {
+            let power = "KMGTPE".find(suffix)?;
+            (text[..at].trim_end(), 10 * (power as u32 + 1))
+        }
+        _ => (text, 0),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// An octal file mode.
+pub fn mode(text: &str) -> Option<u32> {
+    u32::from_str_radix(text, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777)
+}
+
+const SIGNALS: [(&str, i32); 33] = [
+    ("HUP", 1),
+    ("INT", 2),
+    ("QUIT", 3),
+    ("ILL", 4),
+    ("TRAP", 5),
+    ("ABRT", 6),
+    ("BUS", 7),
+    ("FPE", 8),
+    ("KILL", 9),
+    ("USR1", 10),
+    ("SEGV", 11),
+    ("USR2", 12),
+    ("PIPE", 13),
+    ("ALRM", 14),
+    ("TERM", 15),
+    ("STKFLT", 16),
+    ("CHLD", 17),
+    ("CONT", 18),
+    ("STOP", 19),
+    ("TSTP", 20),
+    ("TTIN", 21),
+    ("TTOU", 22),
+    ("URG", 23),
+    ("XCPU", 24),
+    ("XFSZ", 25),
+    ("VTALRM", 26),
+    ("PROF", 27),
+    ("WINCH", 28),
+    ("IO", 29),
+    ("PWR", 30),
+    ("SYS", 31),
+    ("POLL", 29),
+    ("IOT", 6),
+];
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGABRT: i32 = 6;
+pub const SIGKILL: i32 = 9;
+pub const SIGPIPE: i32 = 13;
+pub const SIGTERM: i32 = 15;
+pub const SIGCONT: i32 = 18;
+
+const SIGRTMIN: i32 = 34;
+const SIGRTMAX: i32 = 64;
+
+/// A signal by number or name, with or without `SIG`, or `RTMIN+n`.
+pub fn signal(text: &str) -> Option<i32> {
+    if let Ok(number) = text.parse::<i32>() {
+        return (1..=SIGRTMAX).contains(&number).then_some(number);
+    }
+    let name = text.strip_prefix("SIG").unwrap_or(text);
+    let realtime = |from: i32, offset: &str, sign: i32| {
+        let offset = match offset {
+            "" => 0,
+            _ => offset.get(1..)?.parse::<i32>().ok()?,
+        };
+        Some(from + sign * offset).filter(|signal| (SIGRTMIN..=SIGRTMAX).contains(signal))
+    };
+    if let Some(offset) = name.strip_prefix("RTMIN") {
+        return realtime(SIGRTMIN, offset, 1);
+    }
+    if let Some(offset) = name.strip_prefix("RTMAX") {
+        return realtime(SIGRTMAX, offset, -1);
+    }
+    SIGNALS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, number)| *number)
+}
+
+pub fn signal_name(signal: i32) -> String {
+    match SIGNALS.iter().find(|(_, number)| *number == signal) {
+        Some((name, _)) => format!("SIG{name}"),
+        None if signal >= SIGRTMIN => format!("SIGRTMIN+{}", signal - SIGRTMIN),
+        None => signal.to_string(),
+    }
+}
+
+/// The exit statuses with names. 200 and up are those a service exits with
+/// when the manager cannot set up its process.
+pub const EXIT_NAMES: [(&str, i32); 58] = [
+    ("SUCCESS", 0),
+    ("FAILURE", 1),
+    ("INVALIDARGUMENT", 2),
+    ("NOTIMPLEMENTED", 3),
+    ("NOPERMISSION", 4),
+    ("NOTINSTALLED", 5),
+    ("NOTCONFIGURED", 6),
+    ("NOTRUNNING", 7),
+    ("USAGE", 64),
+    ("DATAERR", 65),
+    ("NOINPUT", 66),
+    ("NOUSER", 67),
+    ("NOHOST", 68),
+    ("UNAVAILABLE", 69),
+    ("SOFTWARE", 70),
+    ("OSERR", 71),
+    ("OSFILE", 72),
+    ("CANTCREAT", 73),
+    ("IOERR", 74),
+    ("TEMPFAIL", 75),
+    ("PROTOCOL", 76),
+    ("NOPERM", 77),
+    ("CONFIG", 78),
+    ("CHDIR", 200),
+    ("NICE", 201),
+    ("FDS", 202),
+    ("EXEC", 203),
+    ("MEMORY", 204),
+    ("LIMITS", 205),
+    ("OOM_ADJUST", 206),
+    ("SIGNAL_MASK", 207),
+    ("STDIN", 208),
+    ("STDOUT", 209),
+    ("CHROOT", 210),
+    ("IOPRIO", 211),
+    ("TIMERSLACK", 212),
+    ("SECUREBITS", 213),
+    ("SETSCHEDULER", 214),
+    ("CPUAFFINITY", 215),
+    ("GROUP", 216),
+    ("USER", 217),
+    ("CAPABILITIES", 218),
+    ("CGROUP", 219),
+    ("SETSID", 220),
+    ("CONFIRM", 221),
+    ("STDERR", 222),
+    ("PAM", 224),
+    ("NETWORK", 225),
+    ("NAMESPACE", 226),
+    ("NO_NEW_PRIVILEGES", 227),
+    ("SECCOMP", 228),
+    ("PERSONALITY", 230),
+    ("RUNTIME_DIRECTORY", 233),
+    ("STATE_DIRECTORY", 238),
+    ("CACHE_DIRECTORY", 239),
+    ("LOGS_DIRECTORY", 240),
+    ("CONFIGURATION_DIRECTORY", 241),
+    ("CREDENTIALS", 243),
+];
+
+pub fn exit_name(status: i32) -> Option<&'static str> {
+    EXIT_NAMES
+        .iter()
+        .find(|(_, number)| *number == status)
+        .map(|(name, _)| *name)
+}
+
+/// The exit statuses and signals of `SuccessExitStatus=` and its siblings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExitSet {
+    pub statuses: Vec<i32>,
+    pub signals: Vec<i32>,
+}
+
+impl ExitSet {
+    /// Adds the words of `text`, or empties the set if there are none. Gives
+    /// back the words that name neither a status nor a signal.
+    pub fn assign(&mut self, text: &str) -> Vec<String> {
+        if text.is_empty() {
+            *self = Self::default();
+        }
+        let mut unknown = Vec::new();
+        for word in text.split_whitespace() {
+            let named = EXIT_NAMES
+                .iter()
+                .find(|(name, _)| *name == word)
+                .map(|(_, number)| *number);
+            let status = named.or_else(|| word.parse().ok().filter(|n| (0..=255).contains(n)));
+            match (status, signal(word)) {
+                (Some(status), _) => self.statuses.push(status),
+                (None, Some(signal)) => self.signals.push(signal),
+                (None, None) => unknown.push(word.to_string()),
+            }
+        }
+        unknown
+    }
+}
+
+/// How a process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Status(i32),
+    Signal { signal: i32, core: bool },
+}
+
+impl Exit {
+    pub const SUCCESS: Exit = Exit::Status(0);
+
+    /// Success is status 0, a status or signal of `extra`, and for a
+    /// long-running process, which is told to end that way, `SIGHUP`,
+    /// `SIGINT`, `SIGTERM` and `SIGPIPE`.
+    pub fn is_clean(self, extra: &ExitSet, long_running: bool) -> bool {
+        match self {
+            Exit::Status(status) => status == 0 || extra.statuses.contains(&status),
+            Exit::Signal { signal, .. } => {
+                long_running && [SIGHUP, SIGINT, SIGTERM, SIGPIPE].contains(&signal)
+                    || extra.signals.contains(&signal)
+            }
+        }
+    }
+
+    pub fn is_in(self, set: &ExitSet) -> bool {
+        match self {
+            Exit::Status(status) => set.statuses.contains(&status),
+            Exit::Signal { signal, .. } => set.signals.contains(&signal),
+        }
+    }
+
+    /// `$EXIT_CODE`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Exit::Status(_) => "exited",
+            Exit::Signal { core: true, .. } => "dumped",
+            Exit::Signal { core: false, .. } => "killed",
+        }
+    }
+
+    /// `$EXIT_STATUS`: a number, or a signal's name without `SIG`.
+    pub fn status(self) -> String {
+        match self {
+            Exit::Status(status) => status.to_string(),
+            Exit::Signal { signal, .. } => {
+                let name = signal_name(signal);
+                name.strip_prefix("SIG").unwrap_or(&name).to_string()
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "code={}, status=", self.code())?;
+        match self {
+            Exit::Status(status) => {
+                write!(f, "{status}")?;
+                match exit_name(*status) {
+                    Some(name) => write!(f, "/{name}"),
+                    None => Ok(()),
+                }
+            }
+            Exit::Signal { signal, .. } => write!(f, "{signal}/{}", self.status()),
+        }
+    }
+}

@@ -1,0 +1,861 @@
+//! What unit files say, as typed settings.
+//!
+//! [`Unit::parse`] reads a unit's fragment and drop-ins in order. A setting
+//! nobody knows, a value that makes no sense and a setting the manager does
+//! not apply each leave a [`Notice`], and none of them is dropped in silence.
+
+pub mod exec;
+pub mod service;
+pub mod socket;
+pub mod trigger;
+
+use std::collections::BTreeMap;
+
+use crate::file;
+use crate::name::{normalize_path, Kind, Name};
+use crate::specifier::{Context, Host};
+use crate::value::{self, Usec, INFINITY, SEC};
+use crate::words;
+
+use self::service::Service;
+use self::socket::Socket;
+use self::trigger::{PathWatch, Timer};
+
+/// A relation to other units. Each has an inverse, which the graph adds to
+/// the other side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Dep {
+    Requires,
+    Requisite,
+    Wants,
+    BindsTo,
+    PartOf,
+    Upholds,
+    Conflicts,
+    Before,
+    After,
+    OnFailure,
+    OnSuccess,
+    Triggers,
+    PropagatesReloadTo,
+    PropagatesStopTo,
+
+    RequiredBy,
+    RequisiteOf,
+    WantedBy,
+    BoundBy,
+    ConsistsOf,
+    UpheldBy,
+    ConflictedBy,
+    OnFailureOf,
+    OnSuccessOf,
+    TriggeredBy,
+    ReloadPropagatedFrom,
+    StopPropagatedFrom,
+}
+
+impl Dep {
+    pub const ALL: [Dep; 26] = [
+        Dep::Requires,
+        Dep::Requisite,
+        Dep::Wants,
+        Dep::BindsTo,
+        Dep::PartOf,
+        Dep::Upholds,
+        Dep::Conflicts,
+        Dep::Before,
+        Dep::After,
+        Dep::OnFailure,
+        Dep::OnSuccess,
+        Dep::Triggers,
+        Dep::PropagatesReloadTo,
+        Dep::PropagatesStopTo,
+        Dep::RequiredBy,
+        Dep::RequisiteOf,
+        Dep::WantedBy,
+        Dep::BoundBy,
+        Dep::ConsistsOf,
+        Dep::UpheldBy,
+        Dep::ConflictedBy,
+        Dep::OnFailureOf,
+        Dep::OnSuccessOf,
+        Dep::TriggeredBy,
+        Dep::ReloadPropagatedFrom,
+        Dep::StopPropagatedFrom,
+    ];
+
+    pub fn inverse(self) -> Dep {
+        match self {
+            Dep::Requires => Dep::RequiredBy,
+            Dep::Requisite => Dep::RequisiteOf,
+            Dep::Wants => Dep::WantedBy,
+            Dep::BindsTo => Dep::BoundBy,
+            Dep::PartOf => Dep::ConsistsOf,
+            Dep::Upholds => Dep::UpheldBy,
+            Dep::Conflicts => Dep::ConflictedBy,
+            Dep::Before => Dep::After,
+            Dep::After => Dep::Before,
+            Dep::OnFailure => Dep::OnFailureOf,
+            Dep::OnSuccess => Dep::OnSuccessOf,
+            Dep::Triggers => Dep::TriggeredBy,
+            Dep::PropagatesReloadTo => Dep::ReloadPropagatedFrom,
+            Dep::PropagatesStopTo => Dep::StopPropagatedFrom,
+            Dep::RequiredBy => Dep::Requires,
+            Dep::RequisiteOf => Dep::Requisite,
+            Dep::WantedBy => Dep::Wants,
+            Dep::BoundBy => Dep::BindsTo,
+            Dep::ConsistsOf => Dep::PartOf,
+            Dep::UpheldBy => Dep::Upholds,
+            Dep::ConflictedBy => Dep::Conflicts,
+            Dep::OnFailureOf => Dep::OnFailure,
+            Dep::OnSuccessOf => Dep::OnSuccess,
+            Dep::TriggeredBy => Dep::Triggers,
+            Dep::ReloadPropagatedFrom => Dep::PropagatesReloadTo,
+            Dep::StopPropagatedFrom => Dep::PropagatesStopTo,
+        }
+    }
+
+    /// The name `systemctl show` gives it, which is the setting's if there is
+    /// one.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Dep::Requires => "Requires",
+            Dep::Requisite => "Requisite",
+            Dep::Wants => "Wants",
+            Dep::BindsTo => "BindsTo",
+            Dep::PartOf => "PartOf",
+            Dep::Upholds => "Upholds",
+            Dep::Conflicts => "Conflicts",
+            Dep::Before => "Before",
+            Dep::After => "After",
+            Dep::OnFailure => "OnFailure",
+            Dep::OnSuccess => "OnSuccess",
+            Dep::Triggers => "Triggers",
+            Dep::PropagatesReloadTo => "PropagatesReloadTo",
+            Dep::PropagatesStopTo => "PropagatesStopTo",
+            Dep::RequiredBy => "RequiredBy",
+            Dep::RequisiteOf => "RequisiteOf",
+            Dep::WantedBy => "WantedBy",
+            Dep::BoundBy => "BoundBy",
+            Dep::ConsistsOf => "ConsistsOf",
+            Dep::UpheldBy => "UpheldBy",
+            Dep::ConflictedBy => "ConflictedBy",
+            Dep::OnFailureOf => "OnFailureOf",
+            Dep::OnSuccessOf => "OnSuccessOf",
+            Dep::TriggeredBy => "TriggeredBy",
+            Dep::ReloadPropagatedFrom => "ReloadPropagatedFrom",
+            Dep::StopPropagatedFrom => "StopPropagatedFrom",
+        }
+    }
+
+    /// The relation a `[Unit]` key names.
+    fn setting(key: &str) -> Option<Dep> {
+        match key {
+            "ReloadPropagatedFrom" | "StopPropagatedFrom" => {}
+            "PropagateReloadTo" => return Some(Dep::PropagatesReloadTo),
+            "PropagateReloadFrom" => return Some(Dep::ReloadPropagatedFrom),
+            "BindTo" => return Some(Dep::BindsTo),
+            // The inverses with no setting of their own are what `[Install]`
+            // makes links for.
+            _ if Dep::ALL[14..].iter().any(|dep| dep.as_str() == key) => return None,
+            "Triggers" => return None,
+            _ => {}
+        }
+        Dep::ALL.into_iter().find(|dep| dep.as_str() == key)
+    }
+}
+
+pub type Deps = BTreeMap<Dep, Vec<Name>>;
+
+/// One file of a unit: its fragment or a drop-in.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub path: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// A setting or section that does not exist.
+    Unknown,
+    /// A line or value that cannot be read, which is skipped.
+    Invalid,
+    /// A setting that exists and has no effect here.
+    NotApplied,
+}
+
+/// Something in a unit's files that did not take effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub file: String,
+    pub line: usize,
+    pub key: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Load {
+    Loaded,
+    NotFound,
+    Masked,
+    /// It has files, and they make no unit that can start.
+    Bad(String),
+}
+
+impl Load {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Load::Loaded => "loaded",
+            Load::NotFound => "not-found",
+            Load::Masked => "masked",
+            Load::Bad(_) => "bad-setting",
+        }
+    }
+}
+
+/// `Condition*=` and `Assert*=`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Condition {
+    /// The name after `Condition` or `Assert`, such as `PathExists`.
+    pub test: String,
+    pub argument: String,
+    pub negated: bool,
+    /// `|`: one of the triggering conditions is enough.
+    pub triggering: bool,
+}
+
+/// What `SuccessAction=`, `FailureAction=`, `StartLimitAction=` and
+/// `JobTimeoutAction=` do to the system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmergencyAction {
+    #[default]
+    None,
+    Poweroff,
+    PoweroffForce,
+    Reboot,
+    RebootForce,
+    Halt,
+    HaltForce,
+}
+
+impl EmergencyAction {
+    fn parse(value: &str) -> Option<EmergencyAction> {
+        Some(match value {
+            "" | "none" => EmergencyAction::None,
+            "poweroff" | "exit" => EmergencyAction::Poweroff,
+            "poweroff-force" | "poweroff-immediate" | "exit-force" => {
+                EmergencyAction::PoweroffForce
+            }
+            "reboot" | "kexec" | "soft-reboot" => EmergencyAction::Reboot,
+            "reboot-force" | "reboot-immediate" | "kexec-force" | "soft-reboot-force" => {
+                EmergencyAction::RebootForce
+            }
+            "halt" => EmergencyAction::Halt,
+            "halt-force" | "halt-immediate" => EmergencyAction::HaltForce,
+            _ => return None,
+        })
+    }
+}
+
+/// How a new transaction treats the jobs that are there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JobMode {
+    #[default]
+    Replace,
+    ReplaceIrreversibly,
+    Fail,
+    Isolate,
+    IgnoreDependencies,
+}
+
+impl JobMode {
+    pub fn parse(value: &str) -> Option<JobMode> {
+        Some(match value {
+            "replace" | "flush" | "ignore-requirements" | "restart-dependencies" => {
+                JobMode::Replace
+            }
+            "replace-irreversibly" => JobMode::ReplaceIrreversibly,
+            "fail" => JobMode::Fail,
+            "isolate" => JobMode::Isolate,
+            "ignore-dependencies" => JobMode::IgnoreDependencies,
+            _ => return None,
+        })
+    }
+}
+
+/// `[Install]`, which names the links `systemctl enable` would make.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Install {
+    pub wanted_by: Vec<String>,
+    pub required_by: Vec<String>,
+    pub alias: Vec<String>,
+    pub default_instance: Option<String>,
+}
+
+/// A `.mount` or `.automount`'s own settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mount {
+    pub what: String,
+    /// Where the unit's name says, which `Where=` has to agree with.
+    pub place: String,
+    pub kind: String,
+    pub options: String,
+    pub timeout: Option<Usec>,
+    pub directory_mode: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Body {
+    Service(Box<Service>),
+    Socket(Box<Socket>),
+    Mount(Box<Mount>),
+    Timer(Box<Timer>),
+    Path(Box<PathWatch>),
+    /// Targets, slices and devices, which have no settings of their own, and
+    /// the types nobody starts.
+    Plain,
+}
+
+/// A unit as its files describe it.
+#[derive(Clone, Debug)]
+pub struct Unit {
+    pub name: Name,
+    /// The other names it answers to.
+    pub aliases: Vec<Name>,
+    pub load: Load,
+    pub description: String,
+    pub documentation: Vec<String>,
+    /// The fragment, unless the unit is made up by the manager.
+    pub source: Option<String>,
+    pub drop_ins: Vec<String>,
+    pub deps: Deps,
+    pub default_dependencies: bool,
+    pub requires_mounts_for: Vec<String>,
+    pub wants_mounts_for: Vec<String>,
+    pub conditions: Vec<Condition>,
+    pub asserts: Vec<Condition>,
+    pub stop_when_unneeded: bool,
+    pub refuse_manual_start: bool,
+    pub refuse_manual_stop: bool,
+    pub allow_isolate: bool,
+    pub ignore_on_isolate: bool,
+    pub survive_final_kill: bool,
+    pub on_failure_job_mode: JobMode,
+    pub job_timeout: Usec,
+    pub job_running_timeout: Usec,
+    pub job_timeout_action: EmergencyAction,
+    pub start_limit_interval: Usec,
+    pub start_limit_burst: u32,
+    pub start_limit_action: EmergencyAction,
+    pub failure_action: EmergencyAction,
+    pub success_action: EmergencyAction,
+    pub install: Install,
+    pub notices: Vec<Notice>,
+    pub body: Body,
+}
+
+/// Where a value stands, for its specifiers.
+pub(crate) struct Scope<'a> {
+    context: Context<'a>,
+}
+
+impl Scope<'_> {
+    pub(crate) fn expand(&self, text: &str) -> Result<String, String> {
+        self.context.expand(text).map_err(|error| error.to_string())
+    }
+}
+
+/// What became of a setting.
+pub(crate) enum Outcome {
+    Applied,
+    /// Applied but for what this names.
+    Partly(String),
+    Unknown,
+    NotApplied,
+    /// The unit cannot run as written.
+    Refused(String),
+}
+
+/// The settings that decide whose rights a service runs with. A value of
+/// theirs that cannot be read keeps the unit from loading, where any other
+/// setting's is skipped.
+const FAIL_CLOSED: [&str; 9] = [
+    "User",
+    "Group",
+    "SupplementaryGroups",
+    "DynamicUser",
+    "CapabilityBoundingSet",
+    "AmbientCapabilities",
+    "NoNewPrivileges",
+    "SystemCallErrorNumber",
+    "SystemCallFilter",
+];
+
+impl Unit {
+    /// A unit with no settings beyond those of its type.
+    pub fn empty(name: Name) -> Unit {
+        let body = match name.kind() {
+            Kind::Service => Body::Service(Box::default()),
+            Kind::Socket => Body::Socket(Box::default()),
+            Kind::Mount => Body::Mount(Box::new(Mount {
+                place: name.path().unwrap_or_default(),
+                ..Mount::default()
+            })),
+            Kind::Timer => Body::Timer(Box::default()),
+            Kind::Path => Body::Path(Box::default()),
+            _ => Body::Plain,
+        };
+        Unit {
+            description: name.to_string(),
+            aliases: Vec::new(),
+            load: Load::Loaded,
+            documentation: Vec::new(),
+            source: None,
+            drop_ins: Vec::new(),
+            deps: Deps::new(),
+            // These two hold services to the very end.
+            default_dependencies: !matches!(name.as_str(), "-.slice" | "system.slice"),
+            requires_mounts_for: Vec::new(),
+            wants_mounts_for: Vec::new(),
+            conditions: Vec::new(),
+            asserts: Vec::new(),
+            stop_when_unneeded: false,
+            refuse_manual_start: false,
+            refuse_manual_stop: false,
+            allow_isolate: false,
+            ignore_on_isolate: matches!(
+                name.kind(),
+                Kind::Device | Kind::Slice | Kind::Scope | Kind::Automount
+            ),
+            survive_final_kill: false,
+            on_failure_job_mode: JobMode::Replace,
+            job_timeout: if name.kind() == Kind::Device {
+                90 * SEC
+            } else {
+                INFINITY
+            },
+            job_running_timeout: INFINITY,
+            job_timeout_action: EmergencyAction::None,
+            start_limit_interval: 10 * SEC,
+            start_limit_burst: 5,
+            start_limit_action: EmergencyAction::None,
+            failure_action: EmergencyAction::None,
+            success_action: EmergencyAction::None,
+            install: Install::default(),
+            notices: Vec::new(),
+            body,
+            name,
+        }
+    }
+
+    /// A unit that could not be found, is masked, or does not make sense.
+    pub fn failed(name: Name, load: Load) -> Unit {
+        Unit {
+            load,
+            ..Unit::empty(name)
+        }
+    }
+
+    /// Reads the unit `name` from its fragment, if it has one, and its
+    /// drop-ins, in the order they apply.
+    pub fn parse(name: Name, fragment: Option<&Source>, drop_ins: &[Source], host: &Host) -> Unit {
+        let mut unit = Unit::empty(name.clone());
+        unit.source = fragment.map(|source| source.path.clone());
+        unit.drop_ins = drop_ins.iter().map(|source| source.path.clone()).collect();
+        let scope = Scope {
+            context: Context {
+                host,
+                name: &name,
+                source: fragment.map_or("", |source| &source.path),
+            },
+        };
+        for source in fragment.into_iter().chain(drop_ins) {
+            unit.read(source, &scope);
+        }
+        unit.check();
+        unit
+    }
+
+    fn read(&mut self, source: &Source, scope: &Scope<'_>) {
+        let (assignments, malformed) = file::parse(&source.text);
+        let mut notices = Vec::new();
+        for line in malformed {
+            notices.push((
+                NoticeKind::Invalid,
+                line.line,
+                String::new(),
+                line.problem.to_string(),
+            ));
+        }
+        let own = own_section(self.name.kind());
+        for assignment in assignments {
+            let key = assignment.key.as_str();
+            let section = assignment.section.as_str();
+            // What starts with `X-` is for other programs, which systemd
+            // promises to leave alone.
+            if section.starts_with("X-") || key.starts_with("X-") {
+                continue;
+            }
+            let outcome = match section {
+                "Unit" => self.set(key, &assignment.value, scope),
+                "Install" => self.install(key, &assignment.value, scope),
+                _ if Some(section) == own => self.set_own(key, &assignment.value, scope),
+                _ => {
+                    let text = format!("unknown section [{section}]");
+                    notices.push((NoticeKind::Unknown, assignment.line, key.to_string(), text));
+                    continue;
+                }
+            };
+            let (kind, text) = match outcome {
+                Ok(Outcome::Applied) => continue,
+                Ok(Outcome::Partly(text)) => (NoticeKind::Invalid, format!("{key}=: {text}")),
+                Ok(Outcome::Unknown) => (
+                    NoticeKind::Unknown,
+                    format!("unknown key {key}= in section [{section}]"),
+                ),
+                Ok(Outcome::NotApplied) => {
+                    (NoticeKind::NotApplied, format!("{key}= is not applied"))
+                }
+                Ok(Outcome::Refused(reason)) => {
+                    self.load = Load::Bad(reason.clone());
+                    (NoticeKind::Invalid, reason)
+                }
+                Err(reason) => {
+                    let text = format!("{key}={}: {reason}", assignment.value);
+                    if FAIL_CLOSED.contains(&key) {
+                        self.load = Load::Bad(text.clone());
+                    }
+                    (NoticeKind::Invalid, text)
+                }
+            };
+            notices.push((kind, assignment.line, key.to_string(), text));
+        }
+        self.notices
+            .extend(notices.into_iter().map(|(kind, line, key, text)| Notice {
+                kind,
+                file: source.path.clone(),
+                line,
+                key,
+                text,
+            }));
+    }
+
+    /// The settings with no effect here, each once.
+    pub fn not_applied(&self) -> Vec<&str> {
+        let mut keys: Vec<&str> = self
+            .notices
+            .iter()
+            .filter(|notice| notice.kind == NoticeKind::NotApplied)
+            .map(|notice| notice.key.as_str())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    pub fn deps(&self, dep: Dep) -> &[Name] {
+        self.deps.get(&dep).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn add_dep(&mut self, dep: Dep, name: Name) {
+        if name == self.name {
+            return;
+        }
+        let names = self.deps.entry(dep).or_default();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    fn set(&mut self, key: &str, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
+        if let Some(dep) = Dep::setting(key) {
+            for word in words::split(value).map_err(|error| error.to_string())? {
+                let word = scope.expand(&word)?;
+                let name = Name::parse(&word).ok_or(format!("not a unit name: {word}"))?;
+                self.add_dep(dep, name);
+            }
+            return Ok(Outcome::Applied);
+        }
+        for (prefix, list) in [
+            ("Condition", &mut self.conditions),
+            ("Assert", &mut self.asserts),
+        ] {
+            if let Some(test) = key.strip_prefix(prefix) {
+                return condition(list, test, value, scope);
+            }
+        }
+        match key {
+            "Description" => self.description = scope.expand(value)?,
+            "Documentation" => {
+                if value.is_empty() {
+                    self.documentation.clear();
+                }
+                for word in value.split_whitespace() {
+                    self.documentation.push(scope.expand(word)?);
+                }
+            }
+            "DefaultDependencies" => self.default_dependencies = flag(value)?,
+            "RequiresMountsFor" | "WantsMountsFor" => {
+                let mut paths = Vec::new();
+                for word in words::split(value).map_err(|error| error.to_string())? {
+                    let path = scope.expand(&word)?;
+                    paths.push(normalize_path(&path).ok_or(format!("not a path: {path}"))?);
+                }
+                if key == "RequiresMountsFor" {
+                    self.requires_mounts_for.extend(paths);
+                } else {
+                    self.wants_mounts_for.extend(paths);
+                }
+            }
+            "StopWhenUnneeded" => self.stop_when_unneeded = flag(value)?,
+            "RefuseManualStart" => self.refuse_manual_start = flag(value)?,
+            "RefuseManualStop" => self.refuse_manual_stop = flag(value)?,
+            "AllowIsolate" => self.allow_isolate = flag(value)?,
+            "IgnoreOnIsolate" => self.ignore_on_isolate = flag(value)?,
+            "SurviveFinalKillSignal" => self.survive_final_kill = flag(value)?,
+            "OnFailureJobMode" => {
+                self.on_failure_job_mode = JobMode::parse(value).ok_or("not a job mode")?;
+            }
+            "JobTimeoutSec" => {
+                self.job_timeout = timeout(value)?;
+                self.job_running_timeout = self.job_timeout;
+            }
+            "JobRunningTimeoutSec" => self.job_running_timeout = timeout(value)?,
+            "JobTimeoutAction" => self.job_timeout_action = action(value)?,
+            "StartLimitIntervalSec" | "StartLimitInterval" => {
+                self.start_limit_interval = span(value)?;
+            }
+            "StartLimitBurst" => self.start_limit_burst = number(value, 0, i32::MAX)? as u32,
+            "StartLimitAction" => self.start_limit_action = action(value)?,
+            "FailureAction" => self.failure_action = action(value)?,
+            "SuccessAction" => self.success_action = action(value)?,
+            "SourcePath" => {}
+            "CollectMode"
+            | "DebugInvocation"
+            | "FailureActionExitStatus"
+            | "JobTimeoutRebootArgument"
+            | "JoinsNamespaceOf"
+            | "OnSuccessJobMode"
+            | "RebootArgument"
+            | "SuccessActionExitStatus" => return Ok(Outcome::NotApplied),
+            _ => return Ok(Outcome::Unknown),
+        }
+        Ok(Outcome::Applied)
+    }
+
+    fn install(&mut self, key: &str, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
+        let names = match key {
+            "WantedBy" | "UpheldBy" => &mut self.install.wanted_by,
+            "RequiredBy" => &mut self.install.required_by,
+            "Alias" => &mut self.install.alias,
+            "Also" => return Ok(Outcome::Applied),
+            "DefaultInstance" => {
+                self.install.default_instance = Some(scope.expand(value)?);
+                return Ok(Outcome::Applied);
+            }
+            _ => return Ok(Outcome::Unknown),
+        };
+        list(names, value, scope)?;
+        Ok(Outcome::Applied)
+    }
+
+    fn set_own(&mut self, key: &str, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
+        match &mut self.body {
+            Body::Service(service) => match key {
+                // Where these stood before they moved to [Unit].
+                "StartLimitInterval" | "StartLimitBurst" | "StartLimitAction" | "FailureAction" => {
+                    self.set(key, value, scope)
+                }
+                _ => service.set(key, value, scope),
+            },
+            Body::Socket(socket) => socket.set(key, value, scope),
+            Body::Timer(timer) => timer.set(key, value, scope),
+            Body::Path(path) => path.set(key, value, scope),
+            Body::Mount(mount) => mount.set(key, value, scope),
+            // Slices take the resource controls the manager does not apply.
+            Body::Plain => match exec::Exec::default().set(key, value, scope)? {
+                Outcome::NotApplied => Ok(Outcome::NotApplied),
+                Outcome::Applied => Ok(Outcome::Applied),
+                _ => Ok(Outcome::Unknown),
+            },
+        }
+    }
+
+    /// Finds what makes a unit unusable however its settings read alone.
+    fn check(&mut self) {
+        if self.load != Load::Loaded {
+            return;
+        }
+        match &mut self.body {
+            Body::Service(service) => service.exec.settle_streams(),
+            Body::Socket(socket) => socket.exec.settle_streams(),
+            _ => {}
+        }
+        let name = &self.name;
+        let problem = match &mut self.body {
+            Body::Service(service) => service.check(self.success_action),
+            Body::Socket(socket) => socket.check(),
+            Body::Timer(timer) => timer.check(),
+            Body::Path(path) => path.check(),
+            Body::Mount(mount) => match name.path() {
+                _ if mount.what.is_empty() => Some("no What=".to_string()),
+                Some(path) if path == mount.place => None,
+                _ => Some(format!(
+                    "Where={} does not match the unit name",
+                    mount.place
+                )),
+            },
+            Body::Plain => match name.kind() {
+                Kind::Automount | Kind::Swap | Kind::Scope => {
+                    Some(format!("{} units are not supported", name.kind().suffix()))
+                }
+                _ => None,
+            },
+        };
+        if let Some(problem) = problem {
+            self.load = Load::Bad(problem);
+        }
+    }
+}
+
+impl Mount {
+    fn set(&mut self, key: &str, value: &str, scope: &Scope<'_>) -> Result<Outcome, String> {
+        match key {
+            "What" => self.what = scope.expand(value)?,
+            "Where" => {
+                let path = scope.expand(value)?;
+                self.place = normalize_path(&path).ok_or("not an absolute path")?;
+            }
+            "Type" => self.kind = value.to_string(),
+            "Options" => self.options = scope.expand(value)?,
+            "TimeoutSec" => self.timeout = Some(timeout(value)?),
+            "DirectoryMode" => {
+                self.directory_mode = Some(value::mode(value).ok_or("not a file mode")?);
+            }
+            "SloppyOptions" | "LazyUnmount" | "ReadWriteOnly" | "ForceUnmount" => {
+                return Ok(Outcome::NotApplied);
+            }
+            _ => return exec::Exec::default().set(key, value, scope),
+        }
+        Ok(Outcome::Applied)
+    }
+}
+
+/// The section of a unit's type.
+fn own_section(kind: Kind) -> Option<&'static str> {
+    Some(match kind {
+        Kind::Service => "Service",
+        Kind::Socket => "Socket",
+        Kind::Mount => "Mount",
+        Kind::Automount => "Automount",
+        Kind::Swap => "Swap",
+        Kind::Timer => "Timer",
+        Kind::Path => "Path",
+        Kind::Slice => "Slice",
+        Kind::Scope => "Scope",
+        Kind::Target | Kind::Device => return None,
+    })
+}
+
+const CONDITIONS: [&str; 31] = [
+    "ACPower",
+    "Architecture",
+    "CPUFeature",
+    "CPUPressure",
+    "CPUs",
+    "Capability",
+    "ControlGroupController",
+    "Credential",
+    "DirectoryNotEmpty",
+    "Environment",
+    "FileIsExecutable",
+    "FileNotEmpty",
+    "Firmware",
+    "FirstBoot",
+    "Group",
+    "Host",
+    "IOPressure",
+    "KernelCommandLine",
+    "KernelModuleLoaded",
+    "KernelVersion",
+    "Memory",
+    "MemoryPressure",
+    "NeedsUpdate",
+    "OSRelease",
+    "PathExists",
+    "PathExistsGlob",
+    "PathIsDirectory",
+    "PathIsMountPoint",
+    "PathIsReadWrite",
+    "PathIsSymbolicLink",
+    "Security",
+];
+
+fn condition(
+    list: &mut Vec<Condition>,
+    test: &str,
+    value: &str,
+    scope: &Scope<'_>,
+) -> Result<Outcome, String> {
+    let known = CONDITIONS.contains(&test)
+        || ["User", "Virtualization", "PathIsEncrypted", "Version"].contains(&test);
+    if !known {
+        return Ok(Outcome::Unknown);
+    }
+    if value.is_empty() {
+        list.clear();
+        return Ok(Outcome::Applied);
+    }
+    let (triggering, rest) = match value.strip_prefix('|') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, value),
+    };
+    let (negated, rest) = match rest.strip_prefix('!') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, rest),
+    };
+    list.push(Condition {
+        test: test.to_string(),
+        argument: scope.expand(rest)?,
+        negated,
+        triggering,
+    });
+    Ok(Outcome::Applied)
+}
+
+pub(crate) fn flag(value: &str) -> Result<bool, String> {
+    value::boolean(value).ok_or_else(|| "not a boolean".to_string())
+}
+
+pub(crate) fn span(value: &str) -> Result<Usec, String> {
+    value::span(value).ok_or_else(|| "not a time span".to_string())
+}
+
+/// A span where 0 stands for no limit.
+pub(crate) fn timeout(value: &str) -> Result<Usec, String> {
+    span(value).map(|span| if span == 0 { INFINITY } else { span })
+}
+
+fn action(value: &str) -> Result<EmergencyAction, String> {
+    EmergencyAction::parse(value).ok_or_else(|| "not an action".to_string())
+}
+
+pub(crate) fn number(value: &str, min: i32, max: i32) -> Result<i32, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|number| (min..=max).contains(number))
+        .ok_or_else(|| format!("not a number from {min} to {max}"))
+}
+
+/// Adds the words of `value` to a list; an empty value empties it.
+pub(crate) fn list(list: &mut Vec<String>, value: &str, scope: &Scope<'_>) -> Result<(), String> {
+    if value.is_empty() {
+        list.clear();
+    }
+    for word in words::split(value).map_err(|error| error.to_string())? {
+        list.push(scope.expand(&word)?);
+    }
+    Ok(())
+}

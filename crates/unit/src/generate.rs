@@ -1,0 +1,181 @@
+//! The units made from `/etc/fstab` and the kernel's console, as
+//! `systemd-fstab-generator` and `systemd-getty-generator` make them.
+
+use crate::defaults::is_network;
+use crate::name::{escape, normalize_path, Kind, Name};
+
+/// A file or link to make in `/run/systemd/generator`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Generated {
+    File { path: String, text: String },
+    Link { path: String, target: String },
+}
+
+/// The mount units of an fstab. Lines for swap and those that make no sense
+/// come back as problems.
+pub fn fstab(text: &str) -> (Vec<Generated>, Vec<String>) {
+    let mut generated = Vec::new();
+    let mut problems = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<String> = line.split_whitespace().map(unescape).collect();
+        let [what, place, kind, rest @ ..] = fields.as_slice() else {
+            problems.push(format!("too few fields: {line}"));
+            continue;
+        };
+        if kind == "swap" {
+            problems.push(format!("swap is not supported: {what}"));
+            continue;
+        }
+        let unit = normalize_path(place)
+            .and_then(|place| Some((Name::from_path(&place, Kind::Mount)?, place)));
+        let Some((name, place)) = unit else {
+            problems.push(format!("not a mount point: {place}"));
+            continue;
+        };
+        let options = rest.first().map_or("defaults", String::as_str);
+        generated.extend(mount(&name, what, &place, kind, options));
+    }
+    (generated, problems)
+}
+
+fn mount(name: &Name, what: &str, place: &str, kind: &str, options: &str) -> Vec<Generated> {
+    let mut kept = Vec::new();
+    let mut unit = String::from("[Unit]\nSourcePath=/etc/fstab\n");
+    let (mut automatic, mut required) = (true, true);
+    let network = is_network(kind, options);
+    for option in options.split(',') {
+        let (key, value) = option.split_once('=').unwrap_or((option, ""));
+        let dependency = match key {
+            "noauto" => {
+                automatic = false;
+                continue;
+            }
+            "auto" | "defaults" | "" => continue,
+            "nofail" => {
+                required = false;
+                kept.push(option);
+                continue;
+            }
+            "fail" => continue,
+            "x-systemd.requires" => "Requires",
+            "x-systemd.wants" => "Wants",
+            "x-systemd.after" => "After",
+            "x-systemd.before" => "Before",
+            "x-systemd.requires-mounts-for" => {
+                unit.push_str(&format!("RequiresMountsFor={value}\n"));
+                continue;
+            }
+            // `x-` options are for programs; mount(2) never sees them.
+            _ if key.starts_with("x-") || key == "comment" => continue,
+            _ => {
+                kept.push(option);
+                continue;
+            }
+        };
+        let other = match Name::parse(value) {
+            Some(name) => name,
+            None => match normalize_path(value).and_then(|p| Name::from_path(&p, Kind::Mount)) {
+                Some(name) => name,
+                None => continue,
+            },
+        };
+        unit.push_str(&format!("{dependency}={other}\n"));
+        if dependency == "Requires" || dependency == "Wants" {
+            unit.push_str(&format!("After={other}\n"));
+        }
+    }
+    let target = if network {
+        "remote-fs.target"
+    } else {
+        "local-fs.target"
+    };
+    // Nothing waits for a mount that may fail.
+    if required && place != "/" {
+        unit.push_str(&format!("Before={target}\n"));
+    }
+    let what = source(what);
+    unit.push_str(&format!(
+        "\n[Mount]\nWhat={}\nWhere={}\n",
+        what.replace('%', "%%"),
+        place.replace('%', "%%")
+    ));
+    if kind != "auto" {
+        unit.push_str(&format!("Type={kind}\n"));
+    }
+    if !kept.is_empty() {
+        unit.push_str(&format!("Options={}\n", kept.join(",").replace('%', "%%")));
+    }
+    let mut generated = vec![Generated::File {
+        path: name.to_string(),
+        text: unit,
+    }];
+    if automatic {
+        let relation = if required { "requires" } else { "wants" };
+        generated.push(Generated::Link {
+            path: format!("{target}.{relation}/{name}"),
+            target: format!("../{name}"),
+        });
+    }
+    generated
+}
+
+/// `LABEL=root` and its like as the link udev makes for it.
+fn source(what: &str) -> String {
+    for (tag, dir) in [
+        ("LABEL=", "by-label"),
+        ("UUID=", "by-uuid"),
+        ("PARTLABEL=", "by-partlabel"),
+        ("PARTUUID=", "by-partuuid"),
+        ("ID=", "by-id"),
+    ] {
+        if let Some(value) = what.strip_prefix(tag) {
+            return format!("/dev/disk/{dir}/{}", value.trim_matches('"'));
+        }
+    }
+    what.to_string()
+}
+
+/// The `\040` escapes of fstab.
+fn unescape(field: &str) -> String {
+    let mut text = String::new();
+    let mut rest = field;
+    while let Some(at) = rest.find('\\') {
+        text.push_str(&rest[..at]);
+        let code = rest
+            .get(at + 1..at + 4)
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match code {
+            Some(byte) => {
+                text.push(byte as char);
+                rest = &rest[at + 4..];
+            }
+            None => {
+                text.push('\\');
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    text.push_str(rest);
+    text
+}
+
+/// A login on each serial console the kernel writes to, by the names of
+/// `/sys/class/tty/console/active` or the `console=` of its command line.
+pub fn getty(consoles: &str) -> Vec<Generated> {
+    consoles
+        .split_whitespace()
+        // `tty0` and up are virtual terminals, whose logins units start.
+        .filter(|tty| {
+            !tty.strip_prefix("tty")
+                .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        .map(|tty| Generated::Link {
+            path: format!("getty.target.wants/serial-getty@{}.service", escape(tty)),
+            target: "/etc/systemd/system/serial-getty@.service".to_string(),
+        })
+        .collect()
+}
