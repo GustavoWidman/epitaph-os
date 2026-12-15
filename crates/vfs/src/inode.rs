@@ -7,7 +7,7 @@ use core::ops::Range;
 use abi::{Seals, Timespec};
 
 use crate::inotify::Identity;
-use crate::{Access, Cred, Errno, FileOps, Page, Path, PollHead, Result};
+use crate::{Access, Cred, Errno, FileOps, Page, Path, Result};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -227,13 +227,6 @@ pub trait Inode: Any + Send + Sync {
     /// whatever `readlink` says. `None` for a link that is a name.
     fn target(&self) -> Result<Option<Path>> {
         Ok(None)
-    }
-
-    /// For a file whose readers wait to hear that its text changed: how
-    /// often it has, and where a change is announced. `poll` tells an open
-    /// file of one once.
-    fn changes(&self) -> Option<(u64, Arc<dyn PollHead>)> {
-        None
     }
 
     /// What reads and writes a regular file that `cred` opens, for one that

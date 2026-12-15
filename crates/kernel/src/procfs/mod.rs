@@ -3,8 +3,8 @@
 //!
 //! Every node is a [`Node`] value, made afresh by each lookup: the root
 //! lists the system files, `self`, and one directory per process;
-//! `/proc/self` is a link whose target is the caller's pid. The text of a
-//! file is generated whole on every read, from the state at that moment.
+//! `/proc/self` is a link whose target is the caller's pid. An opening of a
+//! file reads one text of it from the start to the end, see [`Text`].
 
 mod mounts;
 mod pid;
@@ -21,14 +21,18 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{Errno, Timespec};
 use vfs::{
-    inotify::Identity, Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, NewNode,
-    OpenFile, Path, PollHead, Result, SetAttr, WriteAt,
+    inotify::Identity, Access, Cred, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
+    NewNode, OpenFile, Path, PollEvents, PollHead, Result, SetAttr,
 };
 
-use crate::process::{self, current, Pid, Process};
+use crate::{
+    fs::text::Text,
+    process::{self, current, Pid, Process},
+};
 
 const PROC_DEV: Dev = Dev::new(0, 3);
 
@@ -135,6 +139,7 @@ impl Table {
     }
 }
 
+#[derive(Clone)]
 struct ProcInode {
     node: Node,
     /// The process of a node under `/proc/<pid>`. The node shows nothing
@@ -272,13 +277,12 @@ impl Inode for ProcInode {
         }
     }
 
-    fn changes(&self) -> Option<(u64, Arc<dyn PollHead>)> {
-        match self.node {
-            Node::File(File::Pid(_, pid::File::Mounts | pid::File::Mountinfo)) => {
-                Some(mounts::changes())
-            }
-            _ => None,
-        }
+    fn open(&self, _cred: &Cred) -> Option<Arc<dyn FileOps>> {
+        Some(Arc::new(Opened {
+            inode: self.clone(),
+            text: Text::default(),
+            seen: AtomicU64::new(mounts::changes()),
+        }))
     }
 
     /// Only the truncation of opening a control file for writing, which
@@ -293,29 +297,6 @@ impl Inode for ProcInode {
             node if node.writable() && *attr == truncation => Ok(()),
             _ => Err(Errno::EPERM),
         }
-    }
-
-    fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
-        match self.live()? {
-            Node::File(File::System {
-                write: Some(write), ..
-            }) => write(buf)?,
-            Node::File(File::Pid(pid, file)) => pid::write(pid, file, buf)?,
-            _ => return Err(Errno::EINVAL),
-        }
-        let offset = match at {
-            WriteAt::Offset(offset) => offset,
-            WriteAt::End => 0,
-        };
-        Ok((buf.len(), offset + buf.len() as u64))
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let text = self.live()?.text()?;
-        let start = usize::try_from(offset).map_or(text.len(), |offset| offset.min(text.len()));
-        let len = buf.len().min(text.len() - start);
-        buf[..len].copy_from_slice(&text[start..start + len]);
-        Ok(len)
     }
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
@@ -416,6 +397,68 @@ impl Inode for ProcInode {
             Node::Link(Link::Fd(pid, fd)) => pid::fd_target(pid, fd),
             _ => Err(Errno::EINVAL),
         }
+    }
+}
+
+/// A file that somebody opened.
+struct Opened {
+    inode: ProcInode,
+    text: Text,
+    /// How often the mounts had changed when `poll` last told of it.
+    seen: AtomicU64,
+}
+
+impl Opened {
+    /// Whether the file is a table of mounts, whose changes `poll` tells.
+    fn shows_mounts(&self) -> bool {
+        use pid::File::{Mountinfo, Mounts};
+        matches!(
+            self.inode.node,
+            Node::File(File::Pid(_, Mounts | Mountinfo))
+        )
+    }
+}
+
+impl FileOps for Opened {
+    fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> Result<usize> {
+        self.read_at(0, buf)
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> Result<usize> {
+        self.write_at(0, buf)
+    }
+
+    fn size(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.text.read_at(offset, buf, || self.inode.live()?.text())
+    }
+
+    fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize> {
+        match self.inode.live()? {
+            Node::File(File::System {
+                write: Some(write), ..
+            }) => write(buf)?,
+            Node::File(File::Pid(pid, file)) => pid::write(pid, file, buf)?,
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(buf.len())
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        let ready = PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM;
+        let changes = mounts::changes();
+        if self.shows_mounts() && self.seen.swap(changes, Ordering::Relaxed) != changes {
+            ready | PollEvents::PRI | PollEvents::ERR
+        } else {
+            ready
+        }
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        self.shows_mounts().then(mounts::head)
     }
 }
 
