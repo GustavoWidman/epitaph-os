@@ -70,7 +70,7 @@
         # build with, and programs that isolate others with namespaces.
         storePrograms = storePaths (p: [
           p.nix p.bash p.coreutils
-          p.util-linux p.bubblewrap p.runc p.iproute2
+          p.util-linux p.bubblewrap p.runc p.crun p.iproute2
         ]);
         # What the apps image's disk holds, likewise.
         appPrograms = storePaths (p: with p; [

@@ -24,7 +24,7 @@ substituters =
 experimental-features = nix-command
 CONF
     nix-store --load-db < /nix/registration
-    for command in bash ls unshare bwrap runc ip liburing-tests nix; do
+    for command in bash ls unshare bwrap runc crun ip liburing-tests nix; do
         ln -s $(package $command) /nix/var/nix/gcroots/$command
     done
 fi
