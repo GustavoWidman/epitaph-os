@@ -67,7 +67,7 @@ A tmpfs file keeps its data in pages that are frames of their own, so its pages 
 
 A buddy allocator owns every usable frame. Frames the firmware or the loader ran code from are zeroed before they join it: an emulator such as QEMU keeps its translations of a page's old code, and until all of them are gone every store to the page takes its self-modifying-code path. A `PageInfo` array, indexed by frame number, holds a reference count and flags for each frame. Copy-on-write, shared file mappings, and page cache pages all count references there. The kernel reaches any frame through the direct map, so it never maps a page only to touch it.
 
-The kernel heap is a size-class slab allocator for small objects and the buddy allocator for large ones. Both hand out direct-map addresses.
+The kernel heap is a size-class slab allocator for small objects and the buddy allocator for large ones. Both hand out direct-map addresses. The pages that a read or a write adds to a file on a disk come in rows of 16 that lie next to each other, `mm::Row`, as long as the buddy allocator has one: a request to the disk then takes one piece for 64 KiB, and the CPU copies them faster. Each is freed on its own.
 
 Each CPU keeps a cache of up to 64 free single frames and, for each slab size class, a magazine of up to 32 free objects, which it uses with interrupts masked and without a lock. An empty cache refills half of itself from the shared allocator under its lock, and a full one gives half back, so a CPU takes the shared lock once per many allocations. Cached frames count as free. A caller that compares free memory exactly, as the kernel tests do, first has every CPU empty its caches through the reschedule IPI.
 
