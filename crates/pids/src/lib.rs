@@ -1,0 +1,166 @@
+//! The numbers of a pid namespace.
+//!
+//! The kernel knows a process, a thread, a process group and a session by
+//! the id they have in the initial pid namespace. Each further namespace
+//! that can see one gives it a number of its own, and a [`Numbers`] is the
+//! table of one such namespace: it finds the number of an id and the id
+//! behind a number.
+//!
+//! An id keeps its number for as long as somebody holds it: the process or
+//! the thread itself, and every process whose group or session it names.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+
+use abi::Errno;
+
+/// An id in the initial namespace, or a number in another.
+pub type Pid = i32;
+
+/// The number of the process that takes the orphans of a namespace, and
+/// with which the namespace ends.
+pub const REAPER: Pid = 1;
+
+/// Every number is below it.
+pub const MAX: Pid = 1 << 22;
+
+/// Where numbers start over past the highest, which leaves the low ones to
+/// the programs that started first.
+pub const FIRST_REUSED: Pid = 300;
+
+/// The table of one namespace.
+#[derive(Debug)]
+pub struct Numbers {
+    names: BTreeMap<Pid, Name>,
+    ids: BTreeMap<Pid, Pid>,
+    next: Pid,
+    closed: bool,
+}
+
+/// What the namespace calls an id, and how many hold that.
+#[derive(Debug)]
+struct Name {
+    number: Pid,
+    holds: usize,
+}
+
+impl Default for Numbers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Numbers {
+    pub const fn new() -> Numbers {
+        Numbers {
+            names: BTreeMap::new(),
+            ids: BTreeMap::new(),
+            next: REAPER,
+            closed: false,
+        }
+    }
+
+    /// Gives `id`, which has none, a number and holds it once: `wanted`, or
+    /// the next free one. `ENOMEM` when the namespace is closed, `EAGAIN`
+    /// without a free number. For a number asked for, `EINVAL` if there is
+    /// no such or it is not the first one's, `EEXIST` if it is in use.
+    pub fn enter(&mut self, id: Pid, wanted: Option<Pid>) -> Result<Pid, Errno> {
+        if let Some(wanted) = wanted {
+            let is_first = self.next == REAPER;
+            if !(1..MAX).contains(&wanted) || is_first && wanted != REAPER {
+                return Err(Errno::EINVAL);
+            }
+            if self.ids.contains_key(&wanted) {
+                return Err(Errno::EEXIST);
+            }
+        }
+        if self.closed {
+            return Err(Errno::ENOMEM);
+        }
+        let number = match wanted {
+            Some(wanted) => wanted,
+            None => self.free()?,
+        };
+        if number == self.next {
+            self.next += 1;
+        }
+        self.names.insert(id, Name { number, holds: 1 });
+        self.ids.insert(number, id);
+        Ok(number)
+    }
+
+    /// The first free number from `next` on, which becomes `next`.
+    fn free(&mut self) -> Result<Pid, Errno> {
+        let from = |start: Pid| {
+            let mut free = start;
+            for &used in self.ids.range(start..).map(|(number, _)| number) {
+                if used != free {
+                    break;
+                }
+                free += 1;
+            }
+            (free < MAX).then_some(free)
+        };
+        self.next = from(self.next)
+            .or_else(|| from(FIRST_REUSED))
+            .ok_or(Errno::EAGAIN)?;
+        Ok(self.next)
+    }
+
+    /// Holds the number of `id`, if it has one.
+    pub fn hold(&mut self, id: Pid) {
+        if let Some(name) = self.names.get_mut(&id) {
+            name.holds += 1;
+        }
+    }
+
+    /// Takes one hold off the number of `id`, if it has one. Without any
+    /// the number is free, and a namespace whose first process never came
+    /// to be starts over.
+    pub fn let_go(&mut self, id: Pid) {
+        let Some(name) = self.names.get_mut(&id) else {
+            return;
+        };
+        name.holds -= 1;
+        if name.holds == 0 {
+            self.ids.remove(&name.number);
+            self.names.remove(&id);
+            if self.names.is_empty() {
+                self.next = REAPER;
+            }
+        }
+    }
+
+    pub fn number(&self, id: Pid) -> Option<Pid> {
+        self.names.get(&id).map(|name| name.number)
+    }
+
+    pub fn id(&self, number: Pid) -> Option<Pid> {
+        self.ids.get(&number).copied()
+    }
+
+    /// Every id with a number.
+    pub fn ids(&self) -> impl Iterator<Item = Pid> + '_ {
+        self.names.keys().copied()
+    }
+
+    /// The number given out last; 0 before the first.
+    pub fn last(&self) -> Pid {
+        self.next - 1
+    }
+
+    /// Gives out no more numbers.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+#[cfg(test)]
+mod tests;
