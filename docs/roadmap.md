@@ -58,6 +58,8 @@ Status: the nixpkgs nix runs on an ext4 root. It evaluates, builds derivations s
 
 Status: the calls that PostgreSQL, the JVM, Valkey and a time daemon make besides those of the services above exist: System V and POSIX IPC, POSIX timers, setting and steering the clock, and scheduling policies (`user::sysv_*`, `user::mqueue`, `user::posix_timers`, `user::clock_setting`, `user::sched_*`), on both architectures, on Epitaph and on Linux.
 
+Podman runs containers, as root and as a user, on its overlay driver with `crun` and `runc` (`apps::podman`, `store::crun`): overlayfs, ID-mapped mounts, unnamed files, keyrings and the BPF programs that limit devices are there. What its default network needs is not: bridges, forwarding between interfaces and nftables. Until then its containers run with `--network none` or the network of the host.
+
 ## Performance rules
 
 Speed claims come from one harness. It boots the same nixpkgs binaries in the same virtual machine, once on the nixpkgs Linux kernel and once on Epitaph, with identical CPU count, memory, and devices, and reports both numbers side by side.

@@ -62,7 +62,7 @@ The time includes mounting the root in the initramfs and NixOS's activation, whi
 
 [architecture.md](architecture.md#the-service-manager) describes how it works. A setting it knows and does not apply is named once for each unit in the log, when the unit first starts, and by `systemctl status` in the line `Not applied`. The sandbox that nixpkgs gives nginx and the rest applies whole. In the unit files of this configuration these are left:
 
-- what systemd keeps with BPF programs on a cgroup: `DevicePolicy`, `DeviceAllow`, `IPAddressDeny`
+- what systemd keeps with BPF programs on a cgroup: `DevicePolicy` and `DeviceAllow`, whose programs the kernel would run but the manager does not make, and `IPAddressDeny`
 - resources: `MemoryPressureWatch`
 - logins and terminals: `PAMName`, `UtmpIdentifier`, `TTYVTDisallocate`
 - sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `CoredumpReceive`, `LogExtraFields`
