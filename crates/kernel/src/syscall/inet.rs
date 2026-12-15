@@ -135,6 +135,18 @@ pub fn is_inet(domain: u32) -> bool {
     domain == AF_INET || domain == AF_INET6
 }
 
+/// Whether one of the caller's groups is in `ping_group_range`, which none
+/// is by default.
+fn may_ping(net: &Net) -> Result<()> {
+    let (first, last) = net.inet.settings.ping_range();
+    let cred = cred();
+    let mut groups = core::iter::once(&cred.egid).chain(cred.groups.iter());
+    if groups.any(|group| (first..=last).contains(group)) {
+        return Ok(());
+    }
+    Err(Errno::EACCES)
+}
+
 /// A new socket, open without a descriptor.
 pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>> {
     if raw_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
@@ -158,9 +170,10 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
         },
         SOCK_DGRAM => match protocol {
             0 | IPPROTO_UDP => UdpSocket::new(family, uid, net),
-            // Ping sockets, which there are none of: the answer is that of
-            // a `ping_group_range` without the caller's groups.
-            protocol if protocol == icmp => return Err(Errno::EACCES),
+            protocol if protocol == icmp => {
+                may_ping(&net)?;
+                RawSocket::new_ping(family, uid, net)
+            }
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
         SOCK_RAW => {
@@ -317,7 +330,9 @@ fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
     if !common(socket).bindable(socket.net(), address.ip()) {
         return Err(Errno::EADDRNOTAVAIL);
     }
-    let privileged = (1..socket.net().inet.unprivileged.start()).contains(&address.port());
+    let port = !matches!(socket, Socket::Raw(_));
+    let start = socket.net().inet.unprivileged.start();
+    let privileged = port && (1..start).contains(&address.port());
     if privileged && !socket.net().allows(Capability::NetBindService) {
         return Err(Errno::EACCES);
     }
@@ -530,6 +545,7 @@ fn kind(socket: &Socket) -> u32 {
     match socket {
         Socket::Tcp(_) => SOCK_STREAM,
         Socket::Udp(_) => SOCK_DGRAM,
+        Socket::Raw(raw) if raw.ping => SOCK_DGRAM,
         Socket::Raw(_) => SOCK_RAW,
     }
 }
@@ -659,13 +675,12 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_MTU_DISCOVER | IPV6_RECVERR | IPV6_MULTICAST_IF => int(0),
             _ => return Err(Errno::ENOPROTOOPT),
         },
-        (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V6 => {
-            raw.icmp_filter()
-                .iter()
-                .flat_map(|word| word.to_ne_bytes())
-                .collect()
-        }
-        (SOL_RAW, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V4 => {
+        (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V6) => raw
+            .icmp_filter()
+            .iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect(),
+        (SOL_RAW, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V4) => {
             raw.icmp_filter()[0].to_ne_bytes().to_vec()
         }
         (IPPROTO_TCP, _) | (IPPROTO_IPV6, _) | (IPPROTO_ICMPV6, _) | (SOL_RAW, _) => {
@@ -1035,14 +1050,14 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
             }
             _ => return Err(Errno::ENOPROTOOPT),
         },
-        (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V6 => {
+        (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V6) => {
             if length < 32 {
                 return Err(Errno::EINVAL);
             }
             let filter: [u32; 8] = uaccess::read(value)?;
             raw.set_icmp_filter(filter);
         }
-        (SOL_RAW, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V4 => {
+        (SOL_RAW, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V4) => {
             if length < 4 {
                 return Err(Errno::EINVAL);
             }

@@ -1,7 +1,9 @@
 //! ICMP and ICMPv6: echo replies, the errors the stack sends for traffic
 //! nothing takes, the errors it acts on, and raw sockets, which see every
 //! datagram of their family and protocol: every ICMP message, as `ping`
-//! needs, or any other protocol's. Neighbor Discovery goes to `netdev`.
+//! needs, or any other protocol's. A ping socket, which takes no privilege,
+//! sends echo requests and sees the replies to them. Neighbor Discovery goes
+//! to `netdev`.
 
 use alloc::{
     format,
@@ -10,7 +12,7 @@ use alloc::{
 };
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicI32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicU16, AtomicUsize, Ordering},
 };
 
 use abi::{Errno, Ioctl};
@@ -111,16 +113,31 @@ pub fn error(datagram: &Datagram, error: Error, index: u32, out: &mut Queue) {
 
 /// A router or a host says that the datagram of `quoted`, one of this
 /// machine's, did not get there, for `error`; `hard` unless that may pass.
-/// A TCP connection that is being made fails, and a connected UDP socket
-/// hears of a hard one.
+/// A TCP connection that is being made fails, and a connected UDP or ping
+/// socket hears of a hard one.
 pub fn unreachable(quoted: &Quoted, error: Errno, hard: bool, out: &mut Queue) {
     let local = SocketAddr::new(quoted.src, quoted.source_port());
     let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
     match quoted.protocol {
         ip::UDP if hard => super::udp::failed(out.net, local, remote, error),
         ip::TCP => super::tcp::failed((local, remote), quoted.sequence(), error, out),
+        ip::ICMP | ip::ICMPV6 if hard => {
+            if let Some(socket) = pinged(out.net, quoted) {
+                socket.failed(error);
+            }
+        }
         _ => {}
     }
+}
+
+/// The ping socket that sent the echo request of `quoted`.
+fn pinged(net: &Net, quoted: &Quoted) -> Option<Arc<RawSocket>> {
+    let family = family_of(quoted.dst);
+    if quoted.upper[0] != echo_request(family) {
+        return None;
+    }
+    let ident = u16::from_be_bytes([quoted.upper[4], quoted.upper[5]]);
+    net.inet.raw.ping(family, ident, quoted.src, None)
 }
 
 /// The path of the datagram of `quoted`, one of this machine's, takes
@@ -144,7 +161,10 @@ pub fn too_big(quoted: &Quoted, mtu: usize, out: &mut Queue) {
                 .lookup(local.port(), local.ip(), remote, None, |_| true)
                 .is_some()
         }
-        protocol => !net.inet.raw.of(family_of(quoted.dst), protocol).is_empty(),
+        protocol => {
+            !net.inet.raw.of(family_of(quoted.dst), protocol).is_empty()
+                || pinged(net, quoted).is_some()
+        }
     };
     if sent {
         net.inet.learned.learn(quoted.dst, |known| {
@@ -197,12 +217,8 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let settings = &net.inet.settings;
     let off = |setting: &AtomicI32| setting.load(Ordering::Relaxed) == 0;
     let here = net.is_local(datagram.dst);
-    let echo = if v6 {
-        icmp::v6::ECHO_REQUEST
-    } else {
-        icmp::v4::ECHO_REQUEST
-    };
-    if header.kind == echo {
+    let family = family_of(datagram.dst);
+    if header.kind == echo_request(family) {
         let answers = off(&settings.ignore_echo) && (here || off(&settings.ignore_broadcast_echo));
         let from = if here {
             Some(datagram.dst)
@@ -213,11 +229,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
             return;
         };
         let reply = Header {
-            kind: if v6 {
-                icmp::v6::ECHO_REPLY
-            } else {
-                icmp::v4::ECHO_REPLY
-            },
+            kind: echo_reply(family),
             code: 0,
             checksum: 0,
             rest: header.rest,
@@ -319,6 +331,8 @@ fn redirected(net: &Net, from: IpAddr, index: u32, dst: IpAddr, gateway: Ipv4Add
 pub struct RawSockets {
     all: IrqSpinLock<Vec<Weak<RawSocket>>>,
     open: AtomicUsize,
+    /// Where the search for a free ident starts.
+    hint: AtomicU16,
 }
 
 impl RawSockets {
@@ -344,13 +358,89 @@ impl RawSockets {
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|socket| socket.family == family && socket.protocol == protocol)
+            .filter(|socket| !socket.ping)
             .collect()
+    }
+
+    /// Every socket of the namespace.
+    pub fn sockets(&self) -> Vec<Arc<RawSocket>> {
+        self.all.lock().iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// The ping socket whose requests carry `ident`, for a message to `dst`
+    /// that came by interface `index`.
+    fn ping(
+        &self,
+        family: Family,
+        ident: u16,
+        dst: IpAddr,
+        index: Option<u32>,
+    ) -> Option<Arc<RawSocket>> {
+        if self.open.load(Ordering::Relaxed) == 0 || ident == 0 {
+            return None;
+        }
+        let takes = |socket: &Arc<RawSocket>| {
+            let same = socket.ping && socket.family == family && socket.ident() == ident;
+            same && {
+                let state = socket.state.lock();
+                let device = state.options.device;
+                state.local.is_none_or(|local| local == dst)
+                    && index.is_none_or(|index| device == 0 || device == index)
+            }
+        };
+        let all = self.all.lock();
+        // The last one made, of those that share an ident.
+        all.iter().rev().filter_map(Weak::upgrade).find(takes)
+    }
+
+    /// Gives `socket` the ident `wanted`, or a free one for zero. Two sockets
+    /// share one only if both have `SO_REUSEADDR`, which they start with.
+    fn name(&self, socket: &RawSocket, wanted: u16, shares: bool) -> Result<(), Errno> {
+        let all = self.all.lock();
+        let held: Vec<Arc<RawSocket>> = all
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|held| held.ping && !core::ptr::eq(&**held, socket))
+            .collect();
+        let taken = |ident: u16| {
+            let by = |held: &&Arc<RawSocket>| held.ident() == ident;
+            held.iter()
+                .filter(by)
+                .any(|held| !(shares && held.options().reuseaddr))
+        };
+        let ident = match wanted {
+            0 => {
+                let start = self.hint.fetch_add(1, Ordering::Relaxed);
+                (0..=u16::MAX)
+                    .map(|step| start.wrapping_add(step))
+                    .find(|&ident| ident != 0 && !held.iter().any(|held| held.ident() == ident))
+            }
+            wanted => Some(wanted).filter(|&ident| !taken(ident)),
+        };
+        socket
+            .ident
+            .store(ident.ok_or(Errno::EADDRINUSE)?, Ordering::Relaxed);
+        Ok(())
     }
 }
 
 /// `IPPROTO_RAW`: a socket that sends whole IPv4 datagrams and receives
 /// nothing.
 pub const RAW_PROTOCOL: u8 = 255;
+
+fn echo_request(family: Family) -> u8 {
+    match family {
+        Family::V4 => icmp::v4::ECHO_REQUEST,
+        Family::V6 => icmp::v6::ECHO_REQUEST,
+    }
+}
+
+fn echo_reply(family: Family) -> u8 {
+    match family {
+        Family::V4 => icmp::v4::ECHO_REPLY,
+        Family::V6 => icmp::v6::ECHO_REPLY,
+    }
+}
 
 fn family_of(address: IpAddr) -> Family {
     if address.is_ipv6() {
@@ -390,6 +480,12 @@ fn raw_data(datagram: &Datagram, family: Family) -> Payload {
 
 fn deliver_icmp(net: &Net, datagram: &Datagram, header: Header, index: u32) {
     let family = family_of(datagram.dst);
+    if header.kind == echo_reply(family) {
+        let ident = u16::from_be_bytes([header.rest[0], header.rest[1]]);
+        if let Some(socket) = net.inet.raw.ping(family, ident, datagram.dst, Some(index)) {
+            socket.deliver(datagram, None, &datagram.upper_payload(), index);
+        }
+    }
     let sockets = net.inet.raw.of(family, datagram.protocol);
     if sockets.is_empty() {
         return;
@@ -402,6 +498,8 @@ fn deliver_icmp(net: &Net, datagram: &Datagram, header: Header, index: u32) {
 
 struct State {
     local: Option<IpAddr>,
+    /// The program chose `local`, which else is there while connected.
+    bound: bool,
     remote: Option<IpAddr>,
     options: Common,
     inbox: Inbox,
@@ -413,10 +511,15 @@ struct State {
 
 /// A raw socket of one protocol: ICMP or ICMPv6, whose checksums the
 /// stack fills in, `IPPROTO_RAW`, which sends whole IPv4 datagrams, or any
-/// other, whose datagrams it sends and receives as they are.
+/// other, whose datagrams it sends and receives as they are. Or a ping
+/// socket, a datagram socket of ICMP or ICMPv6.
 pub struct RawSocket {
     pub family: Family,
     pub protocol: u8,
+    pub ping: bool,
+    /// What the echo requests of a ping socket carry, in place of a port;
+    /// zero until it has one.
+    ident: AtomicU16,
     pub net: NetNs,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
@@ -425,15 +528,33 @@ pub struct RawSocket {
 
 impl RawSocket {
     pub fn new(family: Family, protocol: u8, uid: u32, net: NetNs) -> Arc<RawSocket> {
+        RawSocket::of(family, protocol, false, uid, net)
+    }
+
+    /// A socket for echo requests and their replies.
+    pub fn new_ping(family: Family, uid: u32, net: NetNs) -> Arc<RawSocket> {
+        let protocol = match family {
+            Family::V4 => ip::ICMP,
+            Family::V6 => ip::ICMPV6,
+        };
+        RawSocket::of(family, protocol, true, uid, net)
+    }
+
+    fn of(family: Family, protocol: u8, ping: bool, uid: u32, net: NetNs) -> Arc<RawSocket> {
         let socket = Arc::new(RawSocket {
             family,
             protocol,
+            ping,
+            ident: AtomicU16::new(0),
             net,
             state: IrqSpinLock::new(State {
                 local: None,
+                bound: false,
                 remote: None,
                 options: Common {
                     uid,
+                    // As Linux makes ICMP's datagram sockets.
+                    reuseaddr: ping,
                     ..Common::default()
                 },
                 inbox: Inbox::default(),
@@ -454,6 +575,41 @@ impl RawSocket {
         options.flow(self.protocol, port(src), port(dst))
     }
 
+    /// What stands for a port of a ping socket, zero before it has one.
+    pub fn ident(&self) -> u16 {
+        self.ident.load(Ordering::Relaxed)
+    }
+
+    pub fn inode_number(&self) -> u64 {
+        self.inode.ino
+    }
+
+    /// The bytes that wait to be received.
+    pub fn queued(&self) -> usize {
+        self.state.lock().inbox.queued()
+    }
+
+    /// Gives a ping socket without an ident one.
+    fn autobind(&self) -> Result<(), Errno> {
+        if self.ping && self.ident() == 0 {
+            self.net.inet.raw.name(self, 0, false)?;
+        }
+        Ok(())
+    }
+
+    /// Tells a connected socket of `error`, once.
+    fn failed(&self, error: Errno) {
+        {
+            let mut state = self.state.lock();
+            if state.remote.is_none() {
+                return;
+            }
+            state.error = Some(error);
+        }
+        self.head
+            .notify(PollEvents::ERR | PollEvents::IN | PollEvents::OUT);
+    }
+
     fn is_icmp(&self) -> bool {
         self.protocol == ip::ICMP || self.protocol == ip::ICMPV6
     }
@@ -464,16 +620,19 @@ impl RawSocket {
             let blocked = header.is_some_and(|header| {
                 state.icmp_filter[usize::from(header.kind) / 32] & (1 << (header.kind % 32)) != 0
             });
+            let device = state.options.device;
+            let elsewhere = device != 0 && device != index;
+            // A ping socket takes the replies to its requests from anybody.
             let mismatch = state.local.is_some_and(|local| local != datagram.dst)
-                || state.remote.is_some_and(|remote| remote != datagram.src);
-            if blocked || mismatch {
+                || (!self.ping && state.remote.is_some_and(|remote| remote != datagram.src));
+            if blocked || elsewhere || mismatch {
                 return;
             }
             let limit = state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
             // The same bytes as `raw_data` gives.
             let start = match self.family {
-                Family::V4 => 0,
-                Family::V6 => datagram.upper,
+                Family::V4 if !self.ping => 0,
+                _ => datagram.upper,
             };
             let keep = state
                 .filter
@@ -495,17 +654,39 @@ impl RawSocket {
     }
 
     pub fn bind(&self, addr: SocketAddr) -> Result<(), Errno> {
-        self.state.lock().local = (!addr.ip().is_unspecified()).then_some(addr.ip());
+        if self.ping {
+            if self.ident() != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let shares = self.options().reuseaddr;
+            self.net.inet.raw.name(self, addr.port(), shares)?;
+        }
+        let mut state = self.state.lock();
+        state.local = (!addr.ip().is_unspecified()).then_some(addr.ip());
+        state.bound = state.local.is_some();
         Ok(())
     }
 
     pub fn connect(&self, remote: Option<SocketAddr>) -> Result<(), Errno> {
-        let mut state = self.state.lock();
         let remote = remote.map(|remote| super::destination(remote).ip());
-        if let Some(remote) = remote {
-            let flow = self.flow(&state.options, state.local, remote);
-            super::path(&self.net, flow)?;
+        if remote.is_some() {
+            self.autobind()?;
         }
+        let mut state = self.state.lock();
+        let bound = state.local.filter(|_| state.bound);
+        state.local = match remote {
+            Some(remote) if remote.is_ipv6() != (self.family == Family::V6) => {
+                return Err(Errno::EINVAL);
+            }
+            Some(remote) => {
+                let path = super::path(&self.net, self.flow(&state.options, bound, remote))?;
+                if path.broadcast && !state.options.broadcast {
+                    return Err(Errno::EACCES);
+                }
+                Some(bound.map_or_else(|| path.source(), Ok)?)
+            }
+            None => bound,
+        };
         state.remote = remote;
         Ok(())
     }
@@ -513,7 +694,8 @@ impl RawSocket {
     /// Sends `data` to `to`, or to the connected peer: an ICMP message
     /// from its header on, whose checksum the stack fills in, a whole IPv4
     /// datagram for `IPPROTO_RAW`, or the payload of a datagram of the
-    /// socket's protocol; as `asked`.
+    /// socket's protocol; as `asked`. A ping socket sends echo requests
+    /// only, with its own ident.
     pub fn send(&self, data: &[u8], to: Option<SocketAddr>, asked: &Asked) -> Result<usize, Errno> {
         let (local, dst, options) = {
             let state = self.state.lock();
@@ -527,6 +709,13 @@ impl RawSocket {
         };
         if dst.is_ipv6() != (self.family == Family::V6) {
             return Err(Errno::EINVAL);
+        }
+        if self.ping {
+            let request = [echo_request(self.family), 0];
+            if data.len() < icmp::HEADER || data[..2] != request {
+                return Err(Errno::EINVAL);
+            }
+            self.autobind()?;
         }
         if let Some(source) = local.filter(|_| asked.source.is_some() || options.freebind) {
             options.check_source(&self.net, source)?;
@@ -567,6 +756,9 @@ impl RawSocket {
             }
             let mut header = Header::parse(data).expect("a whole header");
             header.checksum = 0;
+            if self.ping {
+                header.rest[..2].copy_from_slice(&self.ident().to_be_bytes());
+            }
             let payload = Payload::from_bytes(Bytes::copy_from(&data[icmp::HEADER..]));
             send(route, header, payload, sender, &mut out);
         } else {
@@ -656,7 +848,7 @@ impl RawSocket {
 
     pub fn local_address(&self) -> SocketAddr {
         let local = self.state.lock().local;
-        SocketAddr::new(local.unwrap_or_else(|| self.family.any()), 0)
+        SocketAddr::new(local.unwrap_or_else(|| self.family.any()), self.ident())
     }
 
     pub fn peer_address(&self) -> Result<SocketAddr, Errno> {
@@ -670,6 +862,12 @@ impl RawSocket {
 
     pub fn set_options(&self, change: impl FnOnce(&mut Common)) {
         change(&mut self.state.lock().options);
+    }
+
+    /// Whether the socket is one of `family` that chooses among the types of
+    /// ICMP messages.
+    pub fn filters(&self, family: Family) -> bool {
+        self.family == family && !self.ping
     }
 
     pub fn icmp_filter(&self) -> [u32; 8] {
