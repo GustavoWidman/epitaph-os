@@ -2,6 +2,7 @@
 
 use std::fmt::Display;
 
+pub mod bench;
 pub mod identity;
 pub mod pty;
 pub mod raw;
