@@ -54,7 +54,11 @@ static SYS: Table = Table {
 static NET: Table = Table {
     id: 7,
     entries: &[
+        ("arp", Entry::File(netdev::proc::arp)),
         ("dev", Entry::File(netdev::proc::dev)),
+        ("if_inet6", Entry::File(netdev::proc::if_inet6)),
+        ("ipv6_route", Entry::File(netdev::proc::ipv6_route)),
+        ("route", Entry::File(netdev::proc::route)),
         ("tcp", Entry::File(inet::proc::tcp4)),
         ("tcp6", Entry::File(inet::proc::tcp6)),
         ("udp", Entry::File(inet::proc::udp4)),
@@ -64,15 +68,36 @@ static NET: Table = Table {
 
 static SYS_NET: Table = Table {
     id: 8,
-    entries: &[("ipv4", Entry::Dir(&SYS_NET_IPV4))],
+    entries: &[
+        ("ipv4", Entry::Dir(&SYS_NET_IPV4)),
+        ("ipv6", Entry::Dir(&SYS_NET_IPV6)),
+    ],
 };
 
 static SYS_NET_IPV4: Table = Table {
     id: 9,
-    entries: &[(
-        "ip_local_port_range",
-        Entry::Control(inet::proc::port_range, inet::proc::set_port_range),
-    )],
+    entries: &[
+        ("ip_forward", Entry::File(netdev::proc::forwarding)),
+        (
+            "ip_local_port_range",
+            Entry::Control(inet::proc::port_range, inet::proc::set_port_range),
+        ),
+    ],
+};
+
+static SYS_NET_IPV6: Table = Table {
+    id: 10,
+    entries: &[("conf", Entry::Dir(&SYS_NET_IPV6_CONF))],
+};
+
+static SYS_NET_IPV6_CONF: Table = Table {
+    id: 11,
+    entries: &[("all", Entry::Dir(&SYS_NET_IPV6_CONF_ALL))],
+};
+
+static SYS_NET_IPV6_CONF_ALL: Table = Table {
+    id: 12,
+    entries: &[("forwarding", Entry::File(netdev::proc::forwarding))],
 };
 
 static SYS_FS: Table = Table {
