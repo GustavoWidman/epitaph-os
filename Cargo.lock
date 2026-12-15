@@ -305,6 +305,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipc"
+version = "0.65.0"
+dependencies = [
+ "abi",
+ "cred",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -342,6 +350,7 @@ dependencies = [
  "epitaph-boot",
  "ext4",
  "gpt 0.65.0",
+ "ipc",
  "net",
  "nvme",
  "random",

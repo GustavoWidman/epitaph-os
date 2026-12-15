@@ -1,0 +1,270 @@
+//! The table of one kind of object.
+//!
+//! An id is the place of the object in the table and, above it, a number
+//! that changes when places are used again, so the id of an object that is
+//! gone does not name the next one.
+
+use alloc::collections::BTreeMap;
+
+use abi::Errno;
+use cred::Cred;
+
+use super::{Perm, Result, IPC_PRIVATE};
+
+/// How many bits of an id are the place in the table.
+pub const INDEX_BITS: u32 = 15;
+const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
+const SEQUENCES: u32 = 1 << (31 - INDEX_BITS);
+/// Places are used again only after this many others, if there are so few
+/// objects.
+const CYCLE: u32 = 64;
+
+const IPC_CREAT: u32 = 0o1000;
+const IPC_EXCL: u32 = 0o2000;
+
+pub struct Ids<T> {
+    entries: BTreeMap<u32, Entry<T>>,
+    /// The place to try first for the next object.
+    next: u32,
+    last: Option<u32>,
+    sequence: u32,
+}
+
+struct Entry<T> {
+    sequence: u32,
+    perm: Perm,
+    object: T,
+}
+
+impl<T> Default for Ids<T> {
+    fn default() -> Self {
+        Ids::new()
+    }
+}
+
+fn id_of(index: u32, sequence: u32) -> i32 {
+    (sequence << INDEX_BITS | index) as i32
+}
+
+fn index_of(id: i32) -> Result<u32> {
+    let id = u32::try_from(id).map_err(|_| Errno::EINVAL)?;
+    Ok(id & INDEX_MASK)
+}
+
+impl<T> Ids<T> {
+    pub const fn new() -> Ids<T> {
+        Ids {
+            entries: BTreeMap::new(),
+            next: 0,
+            last: None,
+            sequence: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// What `shmget` and its like do with `key` and `flags`: the id of the
+    /// object that has the key, if `suits` finds it good enough and `cred`
+    /// may use it as the mode in `flags` asks, or `None` when the caller has
+    /// to make one.
+    pub fn find(
+        &self,
+        key: i32,
+        flags: u32,
+        cred: &Cred,
+        suits: impl FnOnce(&T) -> bool,
+    ) -> Result<Option<i32>> {
+        if key == IPC_PRIVATE {
+            return Ok(None);
+        }
+        let found = self.entries.iter().find(|(_, entry)| entry.perm.key == key);
+        let Some((&index, entry)) = found else {
+            return match flags & IPC_CREAT {
+                0 => Err(Errno::ENOENT),
+                _ => Ok(None),
+            };
+        };
+        if flags & (IPC_CREAT | IPC_EXCL) == IPC_CREAT | IPC_EXCL {
+            return Err(Errno::EEXIST);
+        }
+        if !suits(&entry.object) {
+            return Err(Errno::EINVAL);
+        }
+        if !entry.perm.allows(cred, flags & 0o777) {
+            return Err(Errno::EACCES);
+        }
+        Ok(Some(id_of(index, entry.sequence)))
+    }
+
+    /// Adds an object and returns its id; `ENOSPC` when there are `limit`
+    /// already.
+    pub fn insert(&mut self, limit: usize, perm: Perm, object: T) -> Result<i32> {
+        let count = self.entries.len();
+        if count >= limit.min(1 << INDEX_BITS) {
+            return Err(Errno::ENOSPC);
+        }
+        let end = (count as u32 * 3 / 2).clamp(CYCLE, 1 << INDEX_BITS);
+        let start = if self.next < end { self.next } else { 0 };
+        let mut places = (start..end).chain(0..start);
+        let index = places.find(|index| !self.entries.contains_key(index));
+        let index = index.expect("there are more places than objects");
+        self.next = index + 1;
+        if self.last.is_some_and(|last| index <= last) {
+            self.sequence = (self.sequence + 1) % SEQUENCES;
+        }
+        self.last = Some(index);
+        let entry = Entry {
+            sequence: self.sequence,
+            perm,
+            object,
+        };
+        self.entries.insert(index, entry);
+        Ok(id_of(index, self.sequence))
+    }
+
+    fn entry(&self, id: i32) -> Result<&Entry<T>> {
+        let entry = self.entries.get(&index_of(id)?).ok_or(Errno::EINVAL)?;
+        match id as u32 >> INDEX_BITS == entry.sequence {
+            true => Ok(entry),
+            false => Err(Errno::EIDRM),
+        }
+    }
+
+    /// The object `id`: `EINVAL` if its place is empty and `EIDRM` if
+    /// another has taken it.
+    pub fn get(&self, id: i32) -> Result<(&Perm, &T)> {
+        self.entry(id).map(|entry| (&entry.perm, &entry.object))
+    }
+
+    pub fn get_mut(&mut self, id: i32) -> Result<(&mut Perm, &mut T)> {
+        self.entry(id)?;
+        let entry = self.entries.get_mut(&index_of(id)?);
+        let entry = entry.expect("it was there just now");
+        Ok((&mut entry.perm, &mut entry.object))
+    }
+
+    /// The object `id` if `cred` has the rights `want`.
+    pub fn access(&mut self, id: i32, cred: &Cred, want: u32) -> Result<(&mut Perm, &mut T)> {
+        let (perm, object) = self.get_mut(id)?;
+        match perm.allows(cred, want) {
+            true => Ok((perm, object)),
+            false => Err(Errno::EACCES),
+        }
+    }
+
+    /// The object `id` if `cred` may change its owner and remove it.
+    pub fn own(&mut self, id: i32, cred: &Cred) -> Result<(&mut Perm, &mut T)> {
+        let (perm, object) = self.get_mut(id)?;
+        match perm.owned_by(cred) {
+            true => Ok((perm, object)),
+            false => Err(Errno::EPERM),
+        }
+    }
+
+    pub fn remove(&mut self, id: i32) -> Result<T> {
+        self.entry(id)?;
+        let entry = self.entries.remove(&index_of(id)?);
+        Ok(entry.expect("it was there just now").object)
+    }
+
+    /// The id of whatever is in the place `index`, as `SHM_STAT` and its
+    /// like name objects.
+    pub fn at(&self, index: i32) -> Result<i32> {
+        let index = index_of(index)?;
+        let entry = self.entries.get(&index).ok_or(Errno::EINVAL)?;
+        Ok(id_of(index, entry.sequence))
+    }
+
+    /// The highest place in use, 0 when there is none, as `SHM_INFO` and
+    /// its like return it.
+    pub fn highest(&self) -> i32 {
+        let last = self.entries.last_key_value();
+        last.map_or(0, |(&index, _)| index as i32)
+    }
+
+    /// Every object with its id, in the order of their places.
+    pub fn iter(&self) -> impl Iterator<Item = (i32, &Perm, &T)> {
+        self.entries
+            .iter()
+            .map(|(&index, entry)| (id_of(index, entry.sequence), &entry.perm, &entry.object))
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.values_mut().map(|entry| &mut entry.object)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{READ, WRITE};
+
+    fn add(ids: &mut Ids<u32>, key: i32, object: u32) -> i32 {
+        let perm = Perm::new(key, &Cred::user(1, 1), 0o600);
+        ids.insert(100, perm, object).unwrap()
+    }
+
+    #[test]
+    fn ids_of_the_gone_name_nothing_else() {
+        let mut ids = Ids::default();
+        let first = add(&mut ids, 0, 1);
+        assert_eq!(ids.remove(first), Ok(1));
+        assert_eq!(ids.get(first).err(), Some(Errno::EINVAL));
+        for _ in 0..CYCLE {
+            let id = add(&mut ids, 0, 2);
+            assert_ne!(id, first);
+            if index_of(id) == index_of(first) {
+                assert_eq!(ids.get(first).err(), Some(Errno::EIDRM));
+                assert_eq!(ids.at(index_of(first).unwrap() as i32), Ok(id));
+            }
+            ids.remove(id).unwrap();
+        }
+        assert_eq!(ids.get(-1).err(), Some(Errno::EINVAL));
+    }
+
+    #[test]
+    fn keys_find_objects() {
+        let mut ids = Ids::default();
+        let (owner, other) = (Cred::user(1, 1), Cred::user(2, 2));
+        let find = |ids: &Ids<u32>, key, flags, cred| ids.find(key, flags, cred, |it| *it == 5);
+        assert_eq!(find(&ids, 9, 0o600, &owner), Err(Errno::ENOENT));
+        assert_eq!(find(&ids, 9, 0o1600, &owner), Ok(None));
+        let id = add(&mut ids, 9, 5);
+        add(&mut ids, IPC_PRIVATE, 5);
+        assert_eq!(find(&ids, IPC_PRIVATE, 0, &owner), Ok(None));
+        assert_eq!(find(&ids, 9, 0o1600, &owner), Ok(Some(id)));
+        assert_eq!(find(&ids, 9, 0o3600, &owner), Err(Errno::EEXIST));
+        assert_eq!(find(&ids, 9, 0o600, &other), Err(Errno::EACCES));
+        assert_eq!(find(&ids, 9, 0, &other), Ok(Some(id)));
+        assert_eq!(ids.find(9, 0, &owner, |_| false), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn rights_are_checked() {
+        let mut ids = Ids::default();
+        let id = add(&mut ids, 0, 1);
+        let (owner, other) = (Cred::user(1, 1), Cred::user(2, 2));
+        assert!(ids.access(id, &owner, READ | WRITE).is_ok());
+        assert_eq!(ids.access(id, &other, READ).err(), Some(Errno::EACCES));
+        assert_eq!(ids.own(id, &other).err(), Some(Errno::EPERM));
+        assert!(ids.own(id, &owner).is_ok());
+    }
+
+    #[test]
+    fn the_table_fills_up() {
+        let mut ids = Ids::default();
+        let perm = Perm::new(0, &Cred::root(), 0);
+        for at in 0..100 {
+            let id = ids.insert(100, perm, at).unwrap();
+            assert_eq!(ids.get(id).unwrap().1, &at);
+        }
+        assert_eq!(ids.insert(100, perm, 0), Err(Errno::ENOSPC));
+        assert_eq!((ids.len(), ids.highest()), (100, 99));
+    }
+}
