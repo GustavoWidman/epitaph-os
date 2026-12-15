@@ -5,6 +5,8 @@ use core::net::Ipv6Addr;
 use super::{be16, protocol, Malformed, Result};
 
 pub const HEADER: usize = 40;
+/// The MTU every link has at least.
+pub const MIN_MTU: usize = 1280;
 /// The most extension headers one packet may chain before it is dropped.
 const MAX_EXTENSIONS: usize = 8;
 
