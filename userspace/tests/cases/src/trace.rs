@@ -477,3 +477,69 @@ pub fn watchpoints_hang() -> bool {
     #[cfg(not(target_arch = "x86_64"))]
     false
 }
+
+/// The letter that `/proc/<pid>/stat` shows for the state of `pid`.
+pub fn state_of(pid: Pid) -> char {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let state = stat
+        .rsplit_once(") ")
+        .and_then(|(_, rest)| rest.chars().next());
+    state.unwrap_or('?')
+}
+
+/// `struct ptrace_syscall_info`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CallInfo {
+    /// 0 for none, 1 for an entry, 2 for an exit, 3 for a filter's stop.
+    pub op: u8,
+    pub reserved: u8,
+    pub flags: u16,
+    pub arch: u32,
+    pub pc: u64,
+    pub sp: u64,
+    /// The number and the arguments, or the result and whether it is an
+    /// error. A filter's 16 bits come behind the arguments.
+    pub data: [u64; 8],
+}
+
+impl CallInfo {
+    pub fn number(&self) -> u64 {
+        self.data[0]
+    }
+}
+
+/// What the stop of the tracee says of a system call.
+pub fn call_info(pid: Pid) -> CallInfo {
+    let mut info = CallInfo::default();
+    let size = size_of::<CallInfo>() as u64;
+    let result = ptrace(GET_SYSCALL_INFO, pid, size, &raw mut info as u64);
+    must(result, "PTRACE_GET_SYSCALL_INFO");
+    std::hint::black_box(info)
+}
+
+/// How many bytes `PTRACE_GET_SYSCALL_INFO` has to say.
+pub fn call_info_size(pid: Pid) -> u64 {
+    let mut byte = 0u8;
+    let result = ptrace(GET_SYSCALL_INFO, pid, 1, &raw mut byte as u64);
+    must(result, "PTRACE_GET_SYSCALL_INFO")
+}
+
+pub fn set_call_info(pid: Pid, info: &CallInfo) -> Result<u64, i32> {
+    let size = size_of::<CallInfo>() as u64;
+    ptrace(SET_SYSCALL_INFO, pid, size, &raw const *info as u64)
+}
+
+/// The field `name` of `/proc/<pid>/status`.
+pub fn status_field(pid: Pid, name: &str) -> Option<String> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut lines = status.lines();
+    let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
+    Some(value.trim().to_owned())
+}
+
+/// The tracer that `/proc/<pid>/status` shows, 0 for none.
+pub fn tracer_of(pid: Pid) -> Pid {
+    let tracer = status_field(pid, "TracerPid").and_then(|tracer| tracer.parse().ok());
+    tracer.unwrap_or(-1)
+}
