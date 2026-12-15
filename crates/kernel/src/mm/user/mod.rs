@@ -15,6 +15,7 @@ use core::{
 use abi::{Errno, ProtFlags};
 use vfs::MountFlags;
 
+use self::object::shared_ref;
 pub use self::{
     fault::{Access, Fault},
     file::FileObject,
@@ -22,7 +23,7 @@ pub use self::{
 };
 use super::{
     frame,
-    paging::{self, PageFlags},
+    paging::{self, LeafTable, PageFlags},
     tlb::{self, Batch},
     PhysAddr, VirtAddr, PAGE_SIZE, USER_END,
 };
@@ -387,14 +388,14 @@ impl AddressSpace {
         for vma in self.vmas.range_mut(start..end).map(|(_, vma)| vma) {
             vma.protection = protection;
             let shared = vma.sharing == Sharing::Shared;
-            paging::leaves(root, vma.start, vma.end, |leaf| {
+            paging::leaves(root, vma.start, vma.end, |mut leaf| {
                 // A private page keeps its write right only if it already has
                 // it: a read-only private page may be shared copy-on-write.
                 let writable = protection.contains(Protection::WRITE)
-                    && (shared || leaf.flags.contains(PageFlags::WRITE));
+                    && (shared || leaf.flags().contains(PageFlags::WRITE));
                 let flags = page_flags(protection, writable);
-                if flags != leaf.flags {
-                    let _ = paging::protect(root, leaf.virt, flags);
+                if flags != leaf.flags() {
+                    leaf.protect(flags);
                     batch.page(leaf.virt);
                 }
             });
@@ -500,25 +501,28 @@ impl AddressSpace {
         child.image = self.image.clone();
         let (root, child_root) = (self.root, child.root);
         let mut result = Ok(());
+        let mut table: Option<LeafTable> = None;
         // Other threads of this process may still write through the old
         // entries until every CPU has flushed them.
         let mut batch = Batch::new(root);
         for vma in self.vmas.values() {
             let private = vma.sharing == Sharing::Private;
-            paging::leaves(root, vma.start, vma.end, |leaf| {
+            paging::leaves(root, vma.start, vma.end, |mut leaf| {
                 if result.is_err() {
                     return;
                 }
-                let mut flags = leaf.flags;
-                if private && flags.contains(PageFlags::WRITE) {
-                    flags = page_flags(vma.protection, false);
-                    let _ = paging::protect(root, leaf.virt, flags);
+                if private && leaf.flags().contains(PageFlags::WRITE) {
+                    leaf.protect(page_flags(vma.protection, false));
                     batch.page(leaf.virt);
                 }
-                frame::page_info(leaf.frame).get();
-                if paging::map(child_root, leaf.virt, leaf.frame, flags).is_err() {
-                    frame::put_frames(leaf.frame);
-                    result = Err(Errno::ENOMEM);
+                if !table.as_ref().is_some_and(|table| table.covers(leaf.virt)) {
+                    table = LeafTable::make(child_root, leaf.virt).ok();
+                }
+                match &mut table {
+                    Some(table) => {
+                        table.map(leaf.virt, shared_ref(leaf.frame()), leaf.flags());
+                    }
+                    None => result = Err(Errno::ENOMEM),
                 }
             });
         }
@@ -630,18 +634,18 @@ impl AddressSpace {
         let kept = (end - start).min(new_len);
         let mut leaves = Vec::new();
         paging::leaves(root, VirtAddr::new(start), VirtAddr::new(end), |leaf| {
-            leaves.push(leaf)
+            let flags = leaf.flags();
+            leaves.push((leaf.virt, leaf.unmap(), flags));
         });
         let mut failed = false;
         let mut batch = Batch::new(root);
-        for leaf in leaves {
-            let _ = paging::unmap(root, leaf.virt);
-            batch.page(leaf.virt);
-            let offset = leaf.virt.as_u64() - start;
+        for (virt, frame, flags) in leaves {
+            batch.page(virt);
+            let offset = virt.as_u64() - start;
             let moved_to = VirtAddr::new(target + offset);
-            if offset >= kept || paging::map(root, moved_to, leaf.frame, leaf.flags).is_err() {
+            if offset >= kept || paging::map(root, moved_to, frame, flags).is_err() {
                 failed |= offset < kept;
-                batch.release(leaf.frame);
+                batch.release(frame);
             }
         }
         drop(batch);
@@ -715,7 +719,7 @@ impl Drop for AddressSpace {
             self.root,
             VirtAddr::new(0),
             VirtAddr::new(USER_END),
-            |leaf| frame::put_frames(leaf.frame),
+            |leaf| frame::put_frames(leaf.frame()),
         );
         paging::free_user_root(self.root);
     }
@@ -731,9 +735,8 @@ pub fn deactivate() {
 fn release_pages(root: PhysAddr, start: VirtAddr, end: VirtAddr) {
     let mut batch = Batch::new(root);
     paging::leaves(root, start, end, |leaf| {
-        let _ = paging::unmap(root, leaf.virt);
         batch.page(leaf.virt);
-        batch.release(leaf.frame);
+        batch.release(leaf.unmap());
     });
 }
 
