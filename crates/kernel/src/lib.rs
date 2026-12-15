@@ -22,6 +22,7 @@ pub mod initrd;
 pub mod irq;
 pub mod locks;
 pub mod mm;
+mod mmio;
 pub mod netdev;
 pub mod pci;
 pub mod percpu;

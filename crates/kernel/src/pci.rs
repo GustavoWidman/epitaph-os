@@ -15,6 +15,7 @@ use crate::{
     irq::Msi,
     kprintln,
     mm::{paging::map_mmio, PhysAddr},
+    mmio,
     sync::IrqSpinLock,
 };
 
@@ -96,19 +97,19 @@ impl Function {
     pub fn read8(&self, offset: u16) -> u8 {
         // SAFETY: `config` maps the function's 4 KiB of configuration
         // space, and every offset the kernel passes is below 4096.
-        unsafe { ((self.config + usize::from(offset & 0xfff)) as *const u8).read_volatile() }
+        unsafe { mmio::read::<u8>(self.config + usize::from(offset & 0xfff)) }
     }
 
     pub fn read16(&self, offset: u16) -> u16 {
-        unsafe { ((self.config + usize::from(offset & 0xffe)) as *const u16).read_volatile() }
+        unsafe { mmio::read::<u16>(self.config + usize::from(offset & 0xffe)) }
     }
 
     pub fn read32(&self, offset: u16) -> u32 {
-        unsafe { ((self.config + usize::from(offset & 0xffc)) as *const u32).read_volatile() }
+        unsafe { mmio::read::<u32>(self.config + usize::from(offset & 0xffc)) }
     }
 
     pub fn write16(&self, offset: u16, value: u16) {
-        unsafe { ((self.config + usize::from(offset & 0xffe)) as *mut u16).write_volatile(value) }
+        unsafe { mmio::write::<u16>(self.config + usize::from(offset & 0xffe), value) }
     }
 
     /// Turns on memory decoding and bus mastering, so the device answers
@@ -220,9 +221,9 @@ impl Function {
             // SAFETY: the entry lies in the mapped table.
             unsafe {
                 for (word, value) in words.into_iter().enumerate() {
-                    ((entry + word * 4) as *mut u32).write_volatile(value);
+                    mmio::write::<u32>(entry + word * 4, value);
                 }
-                ((entry + 12) as *mut u32).write_volatile(control);
+                mmio::write::<u32>(entry + 12, control);
             }
         }
         self.write16(cap + 2, (control | MSIX_ENABLE) & !MSIX_FUNCTION_MASK);
