@@ -2,7 +2,9 @@
 //! physical blocks, writes that cover neither a whole block nor one alone,
 //! and `BLKDISCARD`, which fails with `EINVAL` off the logical block and
 //! otherwise leaves zeros in its range and everything around it alone. The
-//! room between the partition and the backup GPT is what it discards.
+//! room between the partition and the backup GPT is what it discards. A
+//! descriptor open for reading alone discards and zeroes nothing, and
+//! `BLKFLSBUF` takes a superuser.
 
 use std::ffi::{c_int, c_ulong};
 use std::fs::{File, OpenOptions};
@@ -17,8 +19,11 @@ use disk::written::{must, Rng};
 const BLKFLSBUF: c_ulong = 0x1261;
 const BLKSSZGET: c_ulong = 0x1268;
 const BLKDISCARD: c_ulong = 0x1277;
+const BLKZEROOUT: c_ulong = 0x127f;
 const BLKPBSZGET: c_ulong = 0x127b;
 const BLKGETSIZE64: c_ulong = 0x8008_1272;
+const EBADF: i32 = 9;
+const EACCES: i32 = 13;
 const EINVAL: i32 = 22;
 
 /// The room after the partition, in which the backup GPT comes last.
@@ -29,6 +34,7 @@ const DISCARDED: std::ops::Range<usize> = 64 * 1024..192 * 1024;
 
 extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    fn seteuid(user: u32) -> c_int;
 }
 
 fn call<T>(disk: &File, request: c_ulong, argument: &mut T) -> io::Result<()> {
@@ -43,6 +49,29 @@ fn get<T: Default>(disk: &File, request: c_ulong, what: &str) -> T {
     let mut value = T::default();
     must(call(disk, request, &mut value), what);
     value
+}
+
+fn refused(result: io::Result<()>, errno: i32, what: &str) {
+    match result {
+        Err(err) if err.raw_os_error() == Some(errno) => {}
+        other => fail(format!("{what}: {other:?}, errno {errno} expected")),
+    }
+}
+
+/// What the descriptor and the caller must have for the calls that change
+/// the disk or flush it.
+fn permissions(path: &str, range: [u64; 2]) {
+    let disk = must(File::open(path), "opening the disk for reading");
+    for request in [BLKDISCARD, BLKZEROOUT] {
+        let what = format!("ioctl {request:#x} of a disk open for reading");
+        refused(call(&disk, request, &mut range.clone()), EBADF, &what);
+    }
+    // SAFETY: the program has one thread, and takes its user back.
+    unsafe { seteuid(1000) };
+    let flushed = call(&disk, BLKFLSBUF, &mut 0u64);
+    // SAFETY: as above.
+    unsafe { seteuid(0) };
+    refused(flushed, EACCES, "BLKFLSBUF as a user");
 }
 
 fn main() {
@@ -79,12 +108,12 @@ fn main() {
 
     let start = at + DISCARDED.start as u64;
     let len = DISCARDED.len() as u64;
-    match call(&disk, BLKDISCARD, &mut [start + 256, len]) {
-        Err(err) if err.raw_os_error() == Some(EINVAL) => {}
-        other => fail(format!(
-            "a discard off the block: {other:?}, EINVAL expected"
-        )),
-    }
+    permissions(&path, [start, len]);
+    refused(
+        call(&disk, BLKDISCARD, &mut [start + 256, len]),
+        EINVAL,
+        "a discard off the block",
+    );
     let before = device::counters(number).discards;
     must(call(&disk, BLKDISCARD, &mut [start, len]), "BLKDISCARD");
     if device::counters(number).discards == before {

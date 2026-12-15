@@ -4,10 +4,11 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
+use cred::Capability;
 use vfs::{FileOps, OpenFile, PollEvents, PAGE_SIZE};
 
 use super::{BlockDevice, Op, SECTOR_SIZE};
-use crate::uaccess;
+use crate::{process, uaccess};
 
 const BLKROGET: u32 = 0x125e;
 const BLKGETSIZE: u32 = 0x1260;
@@ -25,7 +26,11 @@ pub struct BlockFile {
 impl BlockFile {
     /// Discards or zeroes the byte range `arg` points at, a `u64` start and
     /// length, which must be whole logical blocks.
-    fn erase(&self, op: Op, arg: u64) -> Result<(), Errno> {
+    /// Takes a descriptor open for writing.
+    fn erase(&self, file: &OpenFile, op: Op, arg: u64) -> Result<(), Errno> {
+        if !file.access().is_some_and(|access| access.writable()) {
+            return Err(Errno::EBADF);
+        }
         let [start, len]: [u64; 2] = uaccess::read(arg)?;
         let block = u64::from(self.device.disk.sector_size);
         if start % block != 0 || len % block != 0 {
@@ -86,7 +91,7 @@ impl FileOps for BlockFile {
         Ok(len)
     }
 
-    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+    fn ioctl(&self, file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
         let device = &self.device;
         match cmd {
             BLKGETSIZE64 => uaccess::write(arg, &device.bytes())?,
@@ -95,11 +100,14 @@ impl FileOps for BlockFile {
             BLKPBSZGET => uaccess::write(arg, &device.disk.physical_sector_size)?,
             BLKROGET => uaccess::write(arg, &i32::from(device.read_only()))?,
             BLKFLSBUF => {
+                if !process::capable(Capability::SysAdmin) {
+                    return Err(Errno::EACCES);
+                }
                 device.flush()?;
                 device.cache.drop_unused();
             }
-            BLKDISCARD => self.erase(Op::Discard, arg)?,
-            BLKZEROOUT => self.erase(Op::WriteZeroes, arg)?,
+            BLKDISCARD => self.erase(file, Op::Discard, arg)?,
+            BLKZEROOUT => self.erase(file, Op::WriteZeroes, arg)?,
             _ => return Err(Errno::ENOTTY),
         }
         Ok(0)

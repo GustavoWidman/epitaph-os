@@ -1,6 +1,7 @@
-# The root partition and the disk it is on carry the names, numbers and
-# sizes Linux gives them, with the logical block the disk was attached
-# with, in stat, /proc/partitions and the ioctls, and flushing them works.
+# The root partition and the disk it is on carry the names, owner, mode,
+# numbers and sizes Linux gives them, with the logical block the disk was
+# attached with, in stat, /proc/partitions and the ioctls, and flushing them
+# works.
 # The disk starts with a protective MBR and a GPT header, keeps the backup
 # header in its last sector, and the partition starts with an ext4
 # superblock.
@@ -40,6 +41,7 @@ for spec in "$disk $disk_bytes ${numbers% *}" "$root $part_bytes ${numbers#* }";
     set +f
     dev=$1 size=$2 want=$3
     [ -b "$dev" ] || fail "$dev is not a block device"
+    [ "$(stat -c '%a %u %g' "$dev")" = "600 0 0" ] || fail "$dev has mode, owner and group $(stat -c '%a %u %g' "$dev"), not 600 0 0"
     got=$(stat -c '%t %T' "$dev")
     got=$((0x${got% *})):$((0x${got#* }))
     case $got in
