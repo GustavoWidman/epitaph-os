@@ -27,6 +27,7 @@ pub mod kind {
     pub const MIN: u16 = 0x10;
 
     pub const NEW_LINK: u16 = 16;
+    pub const DEL_LINK: u16 = 17;
     pub const GET_LINK: u16 = 18;
     pub const SET_LINK: u16 = 19;
     pub const NEW_ADDRESS: u16 = 20;
@@ -65,21 +66,33 @@ pub mod ifla {
     pub const BROADCAST: u16 = 2;
     pub const IFNAME: u16 = 3;
     pub const MTU: u16 = 4;
+    pub const LINK: u16 = 5;
     pub const QDISC: u16 = 6;
     pub const STATS: u16 = 7;
     pub const TXQLEN: u16 = 13;
     pub const OPERSTATE: u16 = 16;
     pub const LINKMODE: u16 = 17;
+    pub const LINKINFO: u16 = 18;
+    pub const NET_NS_PID: u16 = 19;
     pub const STATS64: u16 = 23;
     pub const GROUP: u16 = 27;
+    pub const NET_NS_FD: u16 = 28;
     pub const EXT_MASK: u16 = 29;
     pub const PROMISCUITY: u16 = 30;
     pub const NUM_TX_QUEUES: u16 = 31;
     pub const NUM_RX_QUEUES: u16 = 32;
     pub const CARRIER: u16 = 33;
+    pub const LINK_NETNSID: u16 = 37;
     pub const MIN_MTU: u16 = 50;
     pub const MAX_MTU: u16 = 51;
     pub const ALLMULTI: u16 = 61;
+}
+
+/// Attributes in `IFLA_LINKINFO`, and in its `IFLA_INFO_DATA` for a `veth`.
+pub mod info {
+    pub const KIND: u16 = 1;
+    pub const DATA: u16 = 2;
+    pub const PEER: u16 = 1;
 }
 
 /// Attributes of an address.
@@ -534,6 +547,13 @@ impl AttributeWriter<'_> {
             IpAddr::V4(v4) => self.bytes(kind, &v4.octets()),
             IpAddr::V6(v6) => self.bytes(kind, &v6.octets()),
         }
+    }
+
+    /// Attributes in an attribute.
+    pub fn nested(&mut self, kind: u16, fill: impl FnOnce(&mut AttributeWriter)) {
+        let mut bytes = Vec::new();
+        fill(&mut AttributeWriter(&mut bytes));
+        self.bytes(kind, &bytes);
     }
 
     /// A string with the zero that ends it.
