@@ -6,6 +6,7 @@ use alloc::{format, string::String};
 use core::fmt::Write;
 
 use abi::Timespec;
+use vfs::MountFlags;
 
 use super::{Entry, Table};
 use crate::{
@@ -246,9 +247,19 @@ fn mounts() -> String {
         let name = mount.filesystem_name();
         let source = mount.filesystem().source();
         let mode = if mount.read_only() { "ro" } else { "rw" };
+        let flags = [
+            (MountFlags::NOSUID, ",nosuid"),
+            (MountFlags::NODEV, ",nodev"),
+            (MountFlags::NOEXEC, ",noexec"),
+        ];
+        let options: String = flags
+            .iter()
+            .filter(|(flag, _)| mount.mount_flags().contains(*flag))
+            .map(|&(_, option)| option)
+            .collect();
         let _ = writeln!(
             out,
-            "{} {} {name} {mode},relatime 0 0",
+            "{} {} {name} {mode}{options},relatime 0 0",
             source.as_deref().unwrap_or(name),
             String::from_utf8_lossy(&at)
         );

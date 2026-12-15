@@ -10,6 +10,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use abi::{Errno, ProtFlags};
+use vfs::MountFlags;
 
 pub use self::{
     fault::{Access, Fault},
@@ -366,6 +367,9 @@ impl AddressSpace {
         if protection.contains(Protection::WRITE) && self.has_unwritable_shared(start, end) {
             return Err(Errno::EACCES);
         }
+        if protection.contains(Protection::EXEC) && self.has_noexec_file(start, end) {
+            return Err(Errno::EACCES);
+        }
 
         self.split_at(start);
         self.split_at(end);
@@ -389,17 +393,33 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Whether a mapping in `start..end` is of a file on a mount that runs
+    /// no programs.
+    fn has_noexec_file(&self, start: u64, end: u64) -> bool {
+        self.overlapping(start, end).any(|vma| match &vma.backing {
+            Backing::Object { object, .. } => object
+                .file()
+                .is_some_and(|file| file.mount_flags().contains(MountFlags::NOEXEC)),
+            Backing::Anonymous => false,
+        })
+    }
+
     /// Whether a shared mapping in `start..end` maps pages it may not store
     /// to, so that no change of protection can make it writable.
     fn has_unwritable_shared(&self, start: u64, end: u64) -> bool {
+        self.overlapping(start, end).any(|vma| {
+            vma.sharing == Sharing::Shared
+                && matches!(&vma.backing, Backing::Object { object, .. } if !object.writable())
+        })
+    }
+
+    /// The mappings that have pages in `start..end`, from the last.
+    fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = &Vma> {
         self.vmas
             .range(..end)
             .rev()
-            .take_while(|(_, vma)| vma.end.as_u64() > start)
-            .any(|(_, vma)| {
-                vma.sharing == Sharing::Shared
-                    && matches!(&vma.backing, Backing::Object { object, .. } if !object.writable())
-            })
+            .map(|(_, vma)| vma)
+            .take_while(move |vma| vma.end.as_u64() > start)
     }
 
     /// The current program break.

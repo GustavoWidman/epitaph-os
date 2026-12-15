@@ -111,13 +111,35 @@ fn write_all_from(file: &OpenFile, buf: u64, count: u64) -> Option<Result> {
     Some(Ok(done))
 }
 
+/// Runs `write`, which changes the contents of `file`, and takes the
+/// set-ID bits and the file capabilities away from a program on both sides
+/// of it: before, so that nobody runs what it writes with them, and after,
+/// for those set while it ran.
+pub(super) fn writing<T>(file: &OpenFile, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    shed_privileges(file)?;
+    let result = write();
+    shed_privileges(file)?;
+    result
+}
+
+fn shed_privileges(file: &OpenFile) -> Result<()> {
+    match file.path() {
+        Some(location) if file.writes_privileged() => location.shed_privileges(&process::cred()),
+        _ => Ok(()),
+    }
+}
+
 pub fn write(fd: i32, buf: u64, count: u64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
-    if let Some(written) = write_all_from(&file, buf, count) {
-        return written;
+    let write = || match write_all_from(&file, buf, count) {
+        Some(written) => written,
+        None => write_all(&file, buf, count, |file, data| file.write(data)),
+    };
+    if count == 0 {
+        return write();
     }
-    write_all(&file, buf, count, |file, data| file.write(data))
+    writing(&file, write)
 }
 
 pub(super) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
@@ -164,7 +186,7 @@ pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
     if data.is_empty() {
         return Ok(0);
     }
-    Ok(file.write(&data)? as u64)
+    writing(&file, || Ok(file.write(&data)? as u64))
 }
 
 pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
@@ -178,11 +200,14 @@ pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     let file = file(fd)?;
     check_direct(&file, buf)?;
     let len = count.min(IO_CHUNK as u64) as usize;
-    if let Some(written) = file.pwrite_from(len, offset, &mut from_user(buf)) {
-        return Ok(written? as u64);
+    let write = || match file.pwrite_from(len, offset, &mut from_user(buf)) {
+        Some(written) => Ok(written? as u64),
+        None => Ok(file.pwrite(&uaccess::read_vec(buf, len)?, offset)? as u64),
+    };
+    if count == 0 {
+        return write();
     }
-    let data = uaccess::read_vec(buf, count.min(IO_CHUNK as u64) as usize)?;
-    Ok(file.pwrite(&data, offset)? as u64)
+    writing(&file, write)
 }
 
 /// Whether `file` is `/dev/null` open for writing, which takes any write
@@ -405,9 +430,16 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
             crate::pipe::set_size(&file, arg, privileged).map(|size| size as u64)
         }
         FcntlCmd::F_SETFL => {
-            files
-                .get(fd)?
-                .set_status_flags(OpenFlags::decode(personality, arg as u32));
+            let file = files.get(fd)?;
+            let flags = OpenFlags::decode(personality, arg as u32);
+            let hides = flags.contains(OpenFlags::O_NOATIME)
+                && !file.flags().contains(OpenFlags::O_NOATIME);
+            if let (true, Some(location)) = (hides, file.path()) {
+                if !location.metadata().owned_by(&process::cred()) {
+                    return Err(Errno::EPERM);
+                }
+            }
+            file.set_status_flags(flags);
             Ok(0)
         }
         _ => Err(Errno::EINVAL),

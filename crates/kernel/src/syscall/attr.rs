@@ -1,11 +1,11 @@
 //! Names and metadata: links, renames, permissions, owners, times, sizes,
 //! and what a filesystem reports about itself.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 
 use abi::{AtFlags, Errno, Statfs, Timespec, AT_FDCWD};
-use cred::Capability;
-use vfs::{Caller, Dev, OpenFile, Path, TimeSet};
+use cred::{Capability, FileCaps, FILE_CAPS_XATTR};
+use vfs::{Access, Caller, Dev, FileType, MountFlags, OpenFile, Path, TimeSet, S_ISVTX};
 
 use super::{read_path, with_caller, Result};
 use crate::{
@@ -63,7 +63,7 @@ pub fn fchmodat(dirfd: i32, path: u64, mode: u32, flags: u32) -> Result {
     let path = read_path(path)?;
     with_caller(|caller| {
         let location = lookup(caller, dirfd, &path, flags)?;
-        if location.file_type() == vfs::FileType::Symlink {
+        if location.file_type() == FileType::Symlink {
             return Err(Errno::EOPNOTSUPP);
         }
         location.chmod(caller.cred, mode)
@@ -151,7 +151,7 @@ pub fn truncate(path: u64, size: i64) -> Result {
 
 pub fn ftruncate(fd: i32, size: i64) -> Result {
     let file = file(fd)?;
-    file.truncate(size)?;
+    super::fs::writing(&file, || file.truncate(size))?;
     if let Some(location) = file.path() {
         unmap_truncated(location);
     }
@@ -198,7 +198,7 @@ pub fn sync_file_range(fd: i32, offset: i64, len: i64, flags: u32) -> Result {
     let file = file(fd)?;
     let location = file.path().ok_or(Errno::ESPIPE)?;
     match location.file_type() {
-        vfs::FileType::Regular | vfs::FileType::Directory | vfs::FileType::BlockDevice => {}
+        FileType::Regular | FileType::Directory | FileType::BlockDevice => {}
         _ => return Err(Errno::ESPIPE),
     }
     let wait = SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER;
@@ -220,17 +220,17 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
     }
     let location = file.path().ok_or(Errno::ESPIPE)?;
     match location.file_type() {
-        vfs::FileType::Regular => {}
-        vfs::FileType::Directory => return Err(Errno::EISDIR),
-        vfs::FileType::Fifo | vfs::FileType::Socket => return Err(Errno::ESPIPE),
+        FileType::Regular => {}
+        FileType::Directory => return Err(Errno::EISDIR),
+        FileType::Fifo | FileType::Socket => return Err(Errno::ESPIPE),
         _ => return Err(Errno::ENODEV),
     }
     if location.read_only() {
         return Err(Errno::EROFS);
     }
-    location
-        .inode()
-        .fallocate(mode, offset as u64, len as u64)?;
+    super::fs::writing(&file, || {
+        location.inode().fallocate(mode, offset as u64, len as u64)
+    })?;
     if mode & 0x2 != 0 || mode & 0x10 != 0 {
         unmap_truncated(location);
     }
@@ -274,7 +274,8 @@ const ST_VALID: i64 = 0x20;
 /// ones in memory.
 fn statfs_of(location: &Path) -> Statfs {
     let dev = location.stat().dev;
-    let flags = ST_VALID | if location.read_only() { ST_RDONLY } else { 0 };
+    let read_only = if location.read_only() { ST_RDONLY } else { 0 };
+    let flags = ST_VALID | read_only | i64::from(location.mount_flags().0);
     if let Some(stats) = location.filesystem().stats() {
         return Statfs {
             f_type: stats.magic,
@@ -353,9 +354,10 @@ const MS_SILENT: u64 = 32768;
 const MS_RELATIME: u64 = 1 << 21;
 const MS_STRICTATIME: u64 = 1 << 24;
 const MS_MGC_VAL: u64 = 0xc0ed_0000;
-/// The flags that only qualify a mount, which every mount here takes and
-/// ignores but `MS_RDONLY`, which a disk filesystem follows: the others
-/// mount read-write, and access times follow `relatime`.
+/// The flags that only qualify a mount, which every mount here takes.
+/// `MS_NOSUID`, `MS_NODEV` and `MS_NOEXEC` hold for the mount, and
+/// `MS_RDONLY` for a disk filesystem: the others mount read-write. Access
+/// times follow `relatime` whatever the flags say.
 const QUALIFIERS: u64 = MS_RDONLY
     | MS_NOSUID
     | MS_NODEV
@@ -368,8 +370,8 @@ const QUALIFIERS: u64 = MS_RDONLY
 
 /// `mount` of a new tmpfs or procfs, of the devtmpfs, or of the ext4 on
 /// the block device `source`, on a directory; `MS_MOVE` of a mount to
-/// another directory; and `MS_REMOUNT`, which makes an ext4 read-only or
-/// read-write and changes nothing for the others. Bind mounts and other
+/// another directory; and `MS_REMOUNT`, which changes the mount's flags and
+/// makes an ext4 read-only or read-write. Bind mounts and other
 /// filesystems fail.
 pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> Result {
     let flags = if flags & 0xffff_0000 == MS_MGC_VAL {
@@ -381,7 +383,11 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R
     let target = read_path(target)?;
     let at = with_caller(|caller| lookup(caller, AT_FDCWD, &target, AtFlags::empty()))?;
     if flags & MS_REMOUNT != 0 {
+        if !at.is_mount_root() {
+            return Err(Errno::EINVAL);
+        }
         at.filesystem().remount(flags & MS_RDONLY != 0)?;
+        at.set_mount_flags(mount_flags(flags));
         return Ok(0);
     }
     if flags & MS_MOVE != 0 {
@@ -399,7 +405,7 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R
             let source = read_path(source)?;
             let device = with_caller(|caller| lookup(caller, AT_FDCWD, &source, AtFlags::empty()))?;
             let meta = device.metadata();
-            if meta.file_type != vfs::FileType::BlockDevice {
+            if meta.file_type != FileType::BlockDevice {
                 return Err(Errno::ENOTBLK);
             }
             let device = crate::block::device(meta.rdev).ok_or(Errno::ENXIO)?;
@@ -408,8 +414,20 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R
         }
         _ => crate::fs::filesystem(&fstype)?,
     };
-    vfs().mount(&at, filesystem, vfs::MountFlags::default())?;
+    vfs().mount(&at, filesystem, mount_flags(flags))?;
     Ok(0)
+}
+
+/// What `flags` say a mount does not let its files do.
+fn mount_flags(flags: u64) -> MountFlags {
+    [
+        (MS_NOSUID, MountFlags::NOSUID),
+        (MS_NODEV, MountFlags::NODEV),
+        (MS_NOEXEC, MountFlags::NOEXEC),
+    ]
+    .into_iter()
+    .filter(|&(flag, _)| flags & flag != 0)
+    .fold(MountFlags::default(), |all, (_, held)| all | held)
 }
 
 /// Which file an extended attribute call names: a path, followed or not,
@@ -446,7 +464,7 @@ const XATTR_SIZE_MAX: usize = 65536;
 
 /// The name of an attribute call: `ERANGE` past 255 bytes, and
 /// `EOPNOTSUPP` outside the namespaces Linux knows.
-fn xattr_name(name: u64) -> Result<alloc::vec::Vec<u8>> {
+fn xattr_name(name: u64) -> Result<Vec<u8>> {
     let name = match uaccess::read_c_string(name, XATTR_NAME_MAX + 1) {
         Err(Errno::ENAMETOOLONG) => return Err(Errno::ERANGE),
         other => other?,
@@ -475,43 +493,87 @@ fn xattr_out(bytes: &[u8], buf: u64, size: u64) -> Result {
 }
 
 pub fn getxattr(target: XattrTarget, name: u64, value: u64, size: u64) -> Result {
-    let inode = target.resolve()?;
+    let location = target.resolve()?;
     let name = xattr_name(name)?;
-    let value_bytes = inode.ok_or(Errno::ENODATA)?.inode().getxattr(&name)?;
+    let location = location.ok_or(Errno::ENODATA)?;
+    with_caller(|caller| may_use_xattr(caller, &location, &name, Access::READ))?;
+    let value_bytes = location.inode().getxattr(&name)?;
     if value_bytes.len() > XATTR_SIZE_MAX {
         return Err(Errno::E2BIG);
     }
     xattr_out(&value_bytes, value, size)
 }
 
-/// The names of a file's extended attributes, each ended by a NUL.
+/// The names of a file's extended attributes, each ended by a NUL. Those
+/// under `trusted.` show only to a caller that may read them.
 pub fn listxattr(target: XattrTarget, list: u64, size: u64) -> Result {
-    let names = match target.resolve()? {
+    let mut names = match target.resolve()? {
         Some(location) => location.inode().listxattr()?,
-        None => alloc::vec::Vec::new(),
+        None => Vec::new(),
     };
+    if !process::capable(Capability::SysAdmin) {
+        names = names
+            .split_inclusive(|&byte| byte == 0)
+            .filter(|name| !name.starts_with(b"trusted."))
+            .flatten()
+            .copied()
+            .collect();
+    }
     xattr_out(&names, list, size)
 }
 
-/// Whether the caller may change attribute `name` of `location`: a
-/// `user.` attribute needs write permission on a regular file or a
-/// directory, the others `CAP_SYS_ADMIN`.
-fn may_change_xattr(location: &Path, name: &[u8]) -> Result<()> {
+/// Whether the caller may read or change attribute `name` of `location`.
+/// `user.` attributes belong to the contents of regular files and
+/// directories, and follow their permission bits; `trusted.` ones take
+/// `CAP_SYS_ADMIN`, and without it are not there to read. The others are
+/// anyone's to read, and [`may_change_xattr`] says who changes them.
+fn may_use_xattr(caller: &Caller, location: &Path, name: &[u8], access: Access) -> Result<()> {
+    let refused = match access {
+        Access::READ => Errno::ENODATA,
+        _ => Errno::EPERM,
+    };
+    if name.starts_with(b"trusted.") {
+        let trusted = caller.cred.capable(Capability::SysAdmin);
+        return if trusted { Ok(()) } else { Err(refused) };
+    }
+    if !name.starts_with(b"user.") {
+        return Ok(());
+    }
+    let meta = location.metadata();
+    if !matches!(meta.file_type, FileType::Regular | FileType::Directory) {
+        return Err(refused);
+    }
+    // Everyone may write to a directory such as `/tmp`, and only its owner
+    // to its attributes.
+    let sticky = meta.is_dir() && meta.perm & S_ISVTX != 0;
+    if sticky && access == Access::WRITE && !meta.owned_by(caller.cred) {
+        return Err(Errno::EPERM);
+    }
+    location.access(caller.cred, access)
+}
+
+/// Whether the caller may set attribute `name` of `location` to `value`, or
+/// remove it.
+fn may_change_xattr(location: &Path, name: &[u8], value: Option<&[u8]>) -> Result<()> {
     if location.read_only() {
         return Err(Errno::EROFS);
     }
-    let meta = location.metadata();
     with_caller(|caller| {
-        if name.starts_with(b"user.") {
-            if !matches!(
-                meta.file_type,
-                vfs::FileType::Regular | vfs::FileType::Directory
-            ) {
-                return Err(Errno::EPERM);
+        may_use_xattr(caller, location, name, Access::WRITE)?;
+        if name == FILE_CAPS_XATTR {
+            if value.is_some_and(|value| !FileCaps::is_settable(value)) {
+                return Err(Errno::EINVAL);
             }
-            return location.access(caller.cred, vfs::Access::WRITE);
+            return caller.cred.require(Capability::Setfcap);
         }
-        caller.cred.require(Capability::SysAdmin)
+        if name.starts_with(b"security.") {
+            return caller.cred.require(Capability::SysAdmin);
+        }
+        // Access control lists, which no check here follows.
+        if name.starts_with(b"system.") {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok(())
     })
 }
 
@@ -526,7 +588,7 @@ pub fn setxattr(target: XattrTarget, name: u64, value: u64, size: u64, flags: u3
         return Err(Errno::E2BIG);
     }
     let value = uaccess::read_vec(value, size as usize)?;
-    may_change_xattr(&location, &name)?;
+    may_change_xattr(&location, &name, Some(&value))?;
     location.inode().setxattr(&name, &value, flags)?;
     Ok(0)
 }
@@ -534,7 +596,7 @@ pub fn setxattr(target: XattrTarget, name: u64, value: u64, size: u64, flags: u3
 pub fn removexattr(target: XattrTarget, name: u64) -> Result {
     let location = target.resolve()?.ok_or(Errno::EOPNOTSUPP)?;
     let name = xattr_name(name)?;
-    may_change_xattr(&location, &name)?;
+    may_change_xattr(&location, &name, None)?;
     location.inode().removexattr(&name)?;
     Ok(0)
 }
