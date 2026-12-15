@@ -1,5 +1,5 @@
-//! What the tests of System V IPC share: the flags and commands, and what a
-//! test reads of other processes and of `/proc`.
+//! What the tests of System V IPC and of POSIX message queues share: the
+//! flags and commands, and what a test reads of other processes and of `/proc`.
 
 use std::ffi::c_int;
 use std::fs;
@@ -88,9 +88,9 @@ pub fn columns(name: &str) -> String {
     text.lines().next().unwrap_or_default().to_string()
 }
 
-/// Runs `test` with the limit `/proc/sys/kernel/<name>` at `value`.
+/// Runs `test` with the limit `/proc/sys/<name>` at `value`.
 pub fn with_limit(name: &str, value: &str, test: impl FnOnce()) {
-    let path = format!("/proc/sys/kernel/{name}");
+    let path = format!("/proc/sys/{name}");
     let before = fs::read_to_string(&path).unwrap_or_else(|err| fail(format!("{path}: {err}")));
     let set = |value: &str| {
         fs::write(&path, value).unwrap_or_else(|err| fail(format!("{path}: {err}")));

@@ -390,17 +390,21 @@ fn lists_and_limits() {
         "32000\t1024000000\t500\t32000\n",
         "the limits",
     );
-    with_limit("sem", "5 1024000000 2 32000", || {
+    with_limit("kernel/sem", "5 1024000000 2 32000", || {
         expect(get(IPC_PRIVATE, 6, 0), Err(EINVAL), "a large set");
         let ops = [with(0, 1, NOWAIT); 3];
         expect(operate(id, &ops), Err(E2BIG), "three operations");
     });
-    with_limit("sem", &format!("32000 {}", info[9] + 1), || {
+    with_limit("kernel/sem", &format!("32000 {}", info[9] + 1), || {
         expect(get(IPC_PRIVATE, 2, 0), Err(ENOSPC), "too many semaphores");
     });
-    with_limit("sem", &format!("32000 32000 500 {}", info[7]), || {
-        expect(get(IPC_PRIVATE, 1, 0), Err(ENOSPC), "too many sets");
-    });
+    with_limit(
+        "kernel/sem",
+        &format!("32000 32000 500 {}", info[7]),
+        || {
+            expect(get(IPC_PRIVATE, 1, 0), Err(ENOSPC), "too many sets");
+        },
+    );
     remove(id);
 }
 

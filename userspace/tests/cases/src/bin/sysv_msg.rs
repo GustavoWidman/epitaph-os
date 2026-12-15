@@ -303,13 +303,13 @@ fn lists_and_limits() {
     let want = [KEY as u64, id as u64, 0o620, 5, 2, me, 0, 0, 0, 0, 0];
     expect(&row[..11], &want, "the queue in /proc/sysvipc/msg");
 
-    with_limit("msgmax", "4", || {
+    with_limit("kernel/msgmax", "4", || {
         expect(send_with(id, 1, b"12345", 0), Err(EINVAL), "msgmax");
     });
-    with_limit("msgmni", &info[0].to_string(), || {
+    with_limit("kernel/msgmni", &info[0].to_string(), || {
         expect(get(IPC_PRIVATE, 0), Err(ENOSPC), "msgmni");
     });
-    with_limit("msgmnb", "77", || {
+    with_limit("kernel/msgmnb", "77", || {
         let id = create();
         expect(must(stat(id), "IPC_STAT").room, 77, "msgmnb");
         remove(id);

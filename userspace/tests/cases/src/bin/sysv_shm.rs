@@ -419,11 +419,13 @@ fn lists_and_limits() {
     expect(row[14], PAGE, "its memory");
 
     let one_more = |what| expect(get(IPC_PRIVATE, 2 * PAGE, 0), Err(ENOSPC), what);
-    with_limit("shmmni", &info.used.to_string(), || one_more("shmmni"));
-    with_limit("shmall", &(info.total + 1).to_string(), || {
+    with_limit("kernel/shmmni", &info.used.to_string(), || {
+        one_more("shmmni")
+    });
+    with_limit("kernel/shmall", &(info.total + 1).to_string(), || {
         one_more("shmall")
     });
-    with_limit("shmmax", "4096", || {
+    with_limit("kernel/shmmax", "4096", || {
         expect(get(IPC_PRIVATE, PAGE + 1, 0), Err(EINVAL), "shmmax");
         remove(create(PAGE));
     });
