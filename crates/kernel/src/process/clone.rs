@@ -163,7 +163,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
         };
         let (family_parent, exit_signal) = if args.has(CloneFlags::CLONE_PARENT) {
             let grandparent = parent.parent().ok_or(Errno::EINVAL)?;
-            (grandparent, parent.exit_signal)
+            (grandparent, parent.family.lock().exit_signal)
         } else {
             let signal = (args.exit_signal != 0).then_some(Signal(args.exit_signal as u32));
             (parent.clone(), signal)

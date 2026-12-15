@@ -532,6 +532,8 @@ const PR_CAPBSET_DROP: u32 = 24;
 const PR_GET_SECUREBITS: u32 = 27;
 const PR_SET_SECUREBITS: u32 = 28;
 const PR_SET_MM: u32 = 35;
+const PR_SET_CHILD_SUBREAPER: u32 = 36;
+const PR_GET_CHILD_SUBREAPER: u32 = 37;
 const PR_SET_NO_NEW_PRIVS: u32 = 38;
 const PR_GET_NO_NEW_PRIVS: u32 = 39;
 const PR_CAP_AMBIENT: u32 = 47;
@@ -586,6 +588,15 @@ pub fn prctl(option: u32, [arg2, arg3, arg4, arg5]: [u64; 4]) -> Result {
             Ok(0)
         }
         PR_SET_MM => set_mm(arg2, arg3),
+        PR_SET_CHILD_SUBREAPER => {
+            controls.subreaper.store(arg2 != 0, Ordering::Relaxed);
+            Ok(0)
+        }
+        PR_GET_CHILD_SUBREAPER => {
+            let subreaper = controls.subreaper.load(Ordering::Relaxed);
+            uaccess::write(arg2, &i32::from(subreaper))?;
+            Ok(0)
+        }
         PR_SET_NO_NEW_PRIVS => {
             if [arg2, arg3, arg4, arg5] != [1, 0, 0, 0] {
                 return Err(Errno::EINVAL);

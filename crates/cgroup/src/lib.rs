@@ -508,7 +508,11 @@ impl<T: Clone> Tree<T> {
     pub fn uncharge(&mut self, id: Id, count: u64) {
         let mut at = id;
         while let Some(above) = self.group(at).parent {
-            self.group_mut(at).pids.current -= count;
+            let pids = &mut self.group_mut(at).pids;
+            let Some(left) = pids.current.checked_sub(count) else {
+                panic!("{count} leave group {at}, which counts {}", pids.current);
+            };
+            pids.current = left;
             at = above;
         }
         if count > 0 {

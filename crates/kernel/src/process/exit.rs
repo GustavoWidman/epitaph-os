@@ -84,15 +84,18 @@ pub fn exit_thread(status: ExitStatus) -> ! {
     sched::exit()
 }
 
-/// The last thread of `process` has gone: hands its children to init,
-/// gives its terminal up if it led a session, and tells the parent.
+/// The last thread of `process` has gone: hands its children on, gives its terminal up if it led a session, and tells the parent.
 fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     if process.pid == 1 {
         kprintln!("Epitaph init exited status={status}");
     }
     // The timer holds the process until it is taken back.
     process.set_alarm(Setting::default());
-    let children: Vec<Arc<Process>> = core::mem::take(&mut process.family.lock().children);
+    let children = {
+        let mut family = process.family.lock();
+        family.closed = true;
+        core::mem::take(&mut family.children)
+    };
     job::process_ends(process, &children);
     for child in &children {
         let death_signal = child.controls.death_signal.load(Ordering::Relaxed);
@@ -104,30 +107,39 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
         }
     }
     if !children.is_empty() {
-        adopt(children);
+        adopt(process, children);
     }
     process.state.lock().life = Life::Zombie(status);
     process.ended.notify(PollEvents::IN | PollEvents::RDNORM);
 
-    let Some(parent) = process.parent() else {
-        release(process);
-        return;
+    let (parent, exit_signal) = {
+        let family = process.family.lock();
+        (family.parent.upgrade(), family.exit_signal)
     };
+    match parent {
+        Some(parent) => tell(&parent, process, exit_signal, status),
+        None => release(process),
+    }
+}
+
+/// Tells `parent` that its child `process` has ended. One that ignores
+/// `SIGCHLD` gets no zombie to reap.
+fn tell(
+    parent: &Arc<Process>,
+    process: &Arc<Process>,
+    exit_signal: Option<Signal>,
+    status: ExitStatus,
+) {
     let action = parent.signal_handlers().action(Signal::SIGCHLD);
     let ignores = action.sa_handler == SIG_IGN;
-    let reaps_itself = process.exit_signal == Some(Signal::SIGCHLD)
+    let reaps_itself = exit_signal == Some(Signal::SIGCHLD)
         && (ignores || action.sa_flags & SigactionFlags::SA_NOCLDWAIT.0 != 0);
-    if let Some(exit_signal) = process.exit_signal {
+    if let Some(exit_signal) = exit_signal {
         if !(exit_signal == Signal::SIGCHLD && ignores) {
-            let _ = signal::send_process(&parent, child_info(process, exit_signal, status));
+            let _ = signal::send_process(parent, child_info(process, exit_signal, status));
         }
     }
-    if reaps_itself {
-        parent
-            .family
-            .lock()
-            .children
-            .retain(|child| !Arc::ptr_eq(child, process));
+    if reaps_itself && parent.family.lock().remove(process) {
         release(process);
     }
     parent.child_events.wake_all();
@@ -144,19 +156,37 @@ fn child_info(child: &Process, signal: Signal, status: ExitStatus) -> abi::Sigin
     signal::info_child(signal, code, child.pid, child.cred().uid, value)
 }
 
-/// Makes init the parent of `orphans`, and tells it about the ones that
-/// have already ended.
-fn adopt(orphans: Vec<Arc<Process>>) {
+/// Gives the `orphans` of `process` a new parent, the nearest process above
+/// it that takes orphans or else init, and tells that one of those that have
+/// already ended.
+fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
     let Some(init) = super::find(1) else {
         return;
     };
-    let mut ended = false;
+    let mut above = process.parent();
+    let reaper = loop {
+        let reaper = above
+            .filter(|above| above.pid != init.pid)
+            .unwrap_or_else(|| init.clone());
+        let takes = reaper.pid == init.pid || reaper.controls.subreaper.load(Ordering::Relaxed);
+        if takes {
+            for orphan in &orphans {
+                let mut family = orphan.family.lock();
+                family.parent = Arc::downgrade(&reaper);
+                family.exit_signal = Some(Signal::SIGCHLD);
+            }
+            let mut family = reaper.family.lock();
+            if !family.closed || reaper.pid == init.pid {
+                family.children.extend(orphans.iter().cloned());
+                break reaper.clone();
+            }
+        }
+        above = reaper.parent();
+    };
     for orphan in &orphans {
-        orphan.family.lock().parent = Arc::downgrade(&init);
-        ended |= matches!(orphan.life(), Life::Zombie(_));
-    }
-    init.family.lock().children.extend(orphans);
-    if ended {
-        init.child_events.wake_all();
+        // One that ends from here on sees its new parent and tells it.
+        if let Life::Zombie(status) = orphan.life() {
+            tell(&reaper, orphan, Some(Signal::SIGCHLD), status);
+        }
     }
 }

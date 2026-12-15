@@ -170,6 +170,8 @@ pub fn group_exists(pgid: Pid, sid: Option<Pid>) -> bool {
 /// Forgets a reaped process: its pid no longer names anything, and its
 /// user has one thread less.
 pub(crate) fn release(process: &Process) {
+    let reaped = process.reaped.load(Ordering::Relaxed);
+    assert!(!reaped, "process {} was reaped twice", process.pid);
     PROCESSES.lock().remove(&process.pid);
     process.leave_group();
     drop(process.counted.lock().take());
@@ -252,16 +254,27 @@ struct State {
 struct Family {
     /// Init's parent is no process.
     parent: Weak<Process>,
-    /// Living children and zombies the process has not reaped.
+    /// What the parent hears when the process ends: the low byte of the
+    /// `clone` flags, usually `SIGCHLD`.
+    exit_signal: Option<Signal>,
+    /// Living children and zombies nobody has reaped. Whoever takes a zombie
+    /// out reaps it, which makes it one alone.
     children: Vec<Arc<Process>>,
+    /// The process has ended and takes no more children.
+    closed: bool,
+}
+
+impl Family {
+    /// Takes `child` out of the children; reports whether it was there.
+    fn remove(&mut self, child: &Arc<Process>) -> bool {
+        let place = self.children.iter().position(|one| Arc::ptr_eq(one, child));
+        place.map(|at| self.children.remove(at)).is_some()
+    }
 }
 
 /// A thread group.
 pub struct Process {
     pid: Pid,
-    /// What the parent hears when the process ends: the low byte of the
-    /// `clone` flags, usually `SIGCHLD`.
-    exit_signal: Option<Signal>,
     family: IrqSpinLock<Family>,
     group: IrqSpinLock<Group>,
     /// The first thread's credentials.
@@ -320,6 +333,8 @@ struct Birth {
 pub struct Controls {
     /// The signal the process gets when its parent ends, or 0.
     pub death_signal: AtomicU32,
+    /// Whether the orphans below the process come to it rather than to init.
+    pub subreaper: AtomicBool,
     /// Whether the process could not dump core, so that only
     /// `CAP_SYS_PTRACE` lets another look into it: `PR_SET_DUMPABLE` says
     /// so, and so does a change of who it acts as.
@@ -346,10 +361,11 @@ impl Process {
         } = birth;
         Arc::new(Process {
             pid,
-            exit_signal,
             family: IrqSpinLock::new(Family {
                 parent,
+                exit_signal,
                 children: Vec::new(),
+                closed: false,
             }),
             group: IrqSpinLock::new(group),
             cred: IrqSpinLock::new(cred),
