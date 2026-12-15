@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 
 use super::expect::{self, Script};
-use crate::commands::{DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
+use crate::commands::{scaled, DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::disk::{disk_image_path, store_image_path};
 use crate::nixos::{self, Manager};
 use crate::platform::{Accel, ExceptionKind, Target};
@@ -316,8 +316,9 @@ impl Image {
     }
 
     /// Files the host puts in `/etc` of the boot's disk before it boots:
-    /// the suite and the tests the runner runs in place of `/tests`, of
-    /// the `expected` ones.
+    /// the suite, the tests the runner runs in place of `/tests`, of the
+    /// `expected` ones, and how long one may take if the boots that share
+    /// the disk have another limit.
     pub(crate) fn etc(self, expected: &[String]) -> Vec<(&'static str, String)> {
         let suite = self.as_str();
         match self {
@@ -355,6 +356,10 @@ impl Image {
             }
             Self::Pressure => vec![
                 ("test-suite", "pressure\n".to_string()),
+                (
+                    "test-deadline-ms",
+                    format!("{}\n", scaled(self.test_deadline()).as_millis()),
+                ),
                 (
                     "test-run",
                     format!(
