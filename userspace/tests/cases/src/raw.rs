@@ -25,6 +25,7 @@ macro_rules! numbers {
 }
 
 numbers! {
+    add_key 248 217
     adjtimex 159 171
     arch_prctl 158 -1
     bind 49 200
@@ -99,6 +100,7 @@ numbers! {
     ioprio_get 252 31
     ioprio_set 251 30
     kcmp 312 272
+    keyctl 250 219
     kill 62 129
     landlock_add_rule 445 445
     landlock_create_ruleset 444 444
@@ -169,6 +171,7 @@ numbers! {
     reboot 169 142
     removexattr 197 14
     renameat2 316 276
+    request_key 249 218
     rseq 334 293
     rt_sigpending 127 136
     rt_sigprocmask 14 135
@@ -305,6 +308,7 @@ pub const ENOSPC: i32 = 28;
 pub const ESPIPE: i32 = 29;
 pub const EROFS: i32 = 30;
 pub const ERANGE: i32 = 34;
+pub const EDEADLK: i32 = 35;
 pub const ENOSYS: i32 = 38;
 pub const ENOTEMPTY: i32 = 39;
 pub const ELOOP: i32 = 40;
@@ -321,4 +325,8 @@ pub const ETIMEDOUT: i32 = 110;
 pub const EALREADY: i32 = 114;
 pub const EINPROGRESS: i32 = 115;
 pub const ESTALE: i32 = 116;
+pub const EDQUOT: i32 = 122;
 pub const ECANCELED: i32 = 125;
+pub const ENOKEY: i32 = 126;
+pub const EKEYEXPIRED: i32 = 127;
+pub const EKEYREVOKED: i32 = 128;
