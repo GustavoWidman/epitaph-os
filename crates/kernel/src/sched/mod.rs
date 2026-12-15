@@ -106,8 +106,8 @@ pub(crate) struct CpuSched {
     ticks: u32,
     /// When a group of the current task has no time left to run it.
     runs_out: Option<Instant>,
-    /// When the timer interrupt will come, if it is armed.
-    armed: Option<Instant>,
+    /// When the timer interrupt will come.
+    armed: Instant,
 }
 
 impl CpuSched {
@@ -126,7 +126,7 @@ impl CpuSched {
             tick: None,
             ticks: 0,
             runs_out: None,
-            armed: None,
+            armed: Instant::NEVER,
         }
     }
 
@@ -136,16 +136,21 @@ impl CpuSched {
             .is_some_and(|idle| ptr::eq(Arc::as_ptr(idle), task))
     }
 
-    fn next_deadline(&self) -> Option<Instant> {
+    /// When the timer interrupt has something to do next.
+    fn next_deadline(&self) -> Instant {
         let slice = self.slice_end.filter(|_| !self.queue.is_empty());
-        let sleeper = self.sleepers.keys().next().map(|&(deadline, _)| deadline);
-        slice
-            .into_iter()
-            .chain(sleeper)
-            .chain(self.timers.next())
-            .chain(self.tick)
-            .chain(self.runs_out)
-            .min()
+        let sleeper = self.sleepers.first_key_value();
+        // Each switch asks, so without a branch for each.
+        [
+            slice,
+            sleeper.map(|(&(deadline, _), _)| deadline),
+            self.timers.next(),
+            self.tick,
+            self.runs_out,
+        ]
+        .map(|deadline| deadline.unwrap_or(Instant::NEVER))
+        .into_iter()
+        .fold(Instant::NEVER, Instant::min)
     }
 
     /// Makes sure that the timer interrupt of this CPU, whose state this
@@ -153,11 +158,9 @@ impl CpuSched {
     /// it finds nothing due and arms the next, which is cheaper than
     /// setting the timer at each switch.
     fn arm(&mut self) {
-        let Some(next) = self.next_deadline() else {
-            return;
-        };
-        if self.armed.is_none_or(|armed| armed > next) {
-            self.armed = Some(next);
+        let next = self.next_deadline();
+        if self.armed > next {
+            self.armed = next;
             CurrentArch::arm_timer(next);
         }
     }
@@ -506,7 +509,7 @@ pub(crate) fn on_timer_interrupt(user: bool) {
         cpu.starved.store(false, Ordering::Relaxed);
         cpu.need_resched.store(true, Ordering::Relaxed);
     }
-    sched.armed = None;
+    sched.armed = Instant::NEVER;
     sched.arm();
     let balances = ticked && sched.ticks.is_multiple_of(BALANCE_TICKS);
     drop(sched);
