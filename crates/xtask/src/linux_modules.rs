@@ -27,9 +27,17 @@ pub(crate) const DISK: [&str; 10] = [
     "veth",
     "overlay",
 ];
-/// What the user boot loads: the packet sockets and the pairs of interfaces
-/// its tests open, and the overlays they mount.
-pub(crate) const USER: [&str; 3] = ["af_packet", "veth", "overlay"];
+/// What the user boot loads: the packet sockets its tests open, the interfaces
+/// they make, and the overlays they mount.
+pub(crate) const USER: [&str; 7] = [
+    "af_packet",
+    "overlay",
+    "veth",
+    "dummy",
+    "bridge",
+    "8021q",
+    "macvlan",
+];
 
 /// Fetches the modules of the Linux kernel of `target` and returns those
 /// that load `wanted`, decompressed, as `(file name, contents)`, named so

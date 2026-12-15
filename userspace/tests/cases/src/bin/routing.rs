@@ -673,7 +673,11 @@ fn packet_information() {
     let info = [[0; 4], [10, 66, 0, 1], [0; 4]].concat();
     let sent = send_with(&wild, from, pktinfo, &info);
     let code = sent.map_err(|error| error.raw_os_error());
-    expect(code, Err(Some(ENETUNREACH)), "an answer from another machine");
+    expect(
+        code,
+        Err(Some(ENETUNREACH)),
+        "an answer from another machine",
+    );
     // Out of the interface said, where the table leads to the other.
     let server = must(left.on(|| UdpSocket::bind(("10.9.0.1", PORT))), "a server");
     must(server.set_read_timeout(timeout), "a timeout");

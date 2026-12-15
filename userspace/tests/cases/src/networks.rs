@@ -2,7 +2,7 @@
 //! `veth` interfaces and set up through netlink.
 
 use std::fs::{self, File};
-use std::net::IpAddr;
+use std::net::{IpAddr, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -17,10 +17,14 @@ use crate::raw::{call, Sys};
 const IFA_FLAGS: u16 = 8;
 /// An address that is usable at once.
 const IFA_F_NODAD: u32 = 0x2;
-const IFLA_LINKINFO: u16 = 18;
-const IFLA_NET_NS_FD: u16 = 28;
-const INFO_KIND: u16 = 1;
-const INFO_DATA: u16 = 2;
+pub const IFLA_LINK: u16 = 5;
+pub const IFLA_MASTER: u16 = 10;
+pub const IFLA_LINKINFO: u16 = 18;
+pub const IFLA_NET_NS_FD: u16 = 28;
+pub const INFO_KIND: u16 = 1;
+pub const INFO_DATA: u16 = 2;
+pub const INFO_SLAVE_DATA: u16 = 5;
+const RTM_DELLINK: u16 = 17;
 const VETH_PEER: u16 = 1;
 const RT_SCOPE_NOWHERE: u8 = 255;
 pub const RTA_GATEWAY: u16 = 5;
@@ -185,9 +189,84 @@ impl Machine {
 
     /// Whether interface `name` is up and its link is.
     pub fn runs(&self, name: &str) -> bool {
-        let link = link_of(&self.netlink, self.index(name), 8);
-        let flags = u32::from_ne_bytes(link.body[8..12].try_into().unwrap());
-        flags & IFF_RUNNING != 0
+        self.flags(name) & IFF_RUNNING != 0
+    }
+
+    /// Asks for an interface of `kind`, with what is particular to the kind in
+    /// `data`.
+    pub fn add(&self, kind: &str, name: &str, data: &[(u16, &[u8])], more: &[(u16, &[u8])]) -> i32 {
+        let data = nest(data);
+        let info = nest(&[(INFO_KIND, kind.as_bytes()), (INFO_DATA, &data)]);
+        let mut attributes = vec![(IFLA_IFNAME, name.as_bytes()), (IFLA_LINKINFO, &info)];
+        attributes.extend(more);
+        self.ask(RTM_NEWLINK, CREATE, &link_body(0, 0, 0), &attributes)
+    }
+
+    /// Deletes interface `name`.
+    pub fn remove(&self, name: &str) -> i32 {
+        self.ask(RTM_DELLINK, 0, &link_body(self.index(name), 0, 0), &[])
+    }
+
+    /// Asks for other attributes of interface `name`.
+    pub fn change(&self, name: &str, attributes: &[(u16, &[u8])]) -> i32 {
+        self.ask(
+            RTM_NEWLINK,
+            0,
+            &link_body(self.index(name), 0, 0),
+            attributes,
+        )
+    }
+
+    /// Asks for interface `name` as a port of the bridge `master`, or of none
+    /// if that is empty.
+    pub fn enslave(&self, name: &str, master: &str) -> i32 {
+        let master = match master {
+            "" => 0,
+            master => self.index(master),
+        };
+        self.change(name, &[(IFLA_MASTER, &master.to_ne_bytes())])
+    }
+
+    /// The names of the interfaces, in the order they are listed.
+    pub fn names(&self) -> Vec<String> {
+        let request = Request::new(RTM_GETLINK, NLM_F_DUMP, 8, &link_body(0, 0, 0));
+        let links = dump(&self.netlink, request, RTM_NEWLINK, 8);
+        let name = |link: &Message| {
+            let name = link.attr(16, IFLA_IFNAME).expect("a name");
+            String::from_utf8_lossy(&name[..name.len() - 1]).into()
+        };
+        links.iter().map(name).collect()
+    }
+
+    /// What is said of interface `name`.
+    pub fn link(&self, name: &str) -> Message {
+        link_of(&self.netlink, self.index(name), 8)
+    }
+
+    /// The flags of interface `name`.
+    pub fn flags(&self, name: &str) -> u32 {
+        u32::from_ne_bytes(self.link(name).body[8..12].try_into().unwrap())
+    }
+
+    /// Whether a datagram from here to `address` comes to `other` within
+    /// `wait`.
+    pub fn reaches(&self, other: &Machine, address: &str, wait: Duration) -> bool {
+        let address = parse(address);
+        let any = match address {
+            IpAddr::V4(_) => "0.0.0.0:0",
+            IpAddr::V6(_) => "[::]:0",
+        };
+        let bind = || must(UdpSocket::bind(any), "a datagram socket");
+        let (there, here) = (other.on(bind), self.on(bind));
+        must(there.set_read_timeout(Some(wait)), "a timeout");
+        let port = must(there.local_addr(), "an address").port();
+        if here.send_to(b"here", (address, port)).is_err() {
+            return false;
+        }
+        let mut bytes = [0; 16];
+        there
+            .recv(&mut bytes)
+            .is_ok_and(|length| &bytes[..length] == b"here")
     }
 
     pub fn mtu(&self, name: &str, mtu: u32) {
