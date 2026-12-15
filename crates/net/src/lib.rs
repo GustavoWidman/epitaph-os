@@ -34,5 +34,5 @@ pub mod tcp;
 pub mod time;
 pub mod wire;
 
-pub use bytes::{Bytes, Packet, Payload};
+pub use bytes::{Bytes, Packet, Payload, View};
 pub use time::Instant;
