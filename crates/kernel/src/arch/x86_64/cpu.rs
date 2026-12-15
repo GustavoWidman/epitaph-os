@@ -19,6 +19,11 @@ impl cpu::Cpu for Cpu {
         }
     }
 
+    fn synchronize_code(self) {
+        // `cpuid` is a serializing instruction.
+        __cpuid(0);
+    }
+
     fn disable_interrupts(self) -> bool {
         let rflags: u64;
         unsafe { asm!("pushfq", "pop {}", "cli", out(reg) rflags, options(nomem)) };

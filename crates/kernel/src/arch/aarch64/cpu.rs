@@ -19,6 +19,11 @@ impl cpu::Cpu for Cpu {
         }
     }
 
+    fn synchronize_code(self) {
+        // SAFETY: it only empties the pipeline.
+        unsafe { asm!("isb", options(nostack, preserves_flags)) };
+    }
+
     fn disable_interrupts(self) -> bool {
         let daif: u64;
         unsafe { asm!("mrs {}, daif", "msr daifset, #3", out(reg) daif, options(nomem, nostack)) };

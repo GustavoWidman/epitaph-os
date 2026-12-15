@@ -134,7 +134,7 @@ impl Root {
     /// Makes every CPU that translates through this root leave it, so its
     /// tables can be freed, and gives its tag back.
     pub fn release(&self) {
-        shoot(Scope::User(self), Pages::All, true);
+        shoot(Scope::User(self), Pages::All, Action::Leave);
         TAGS.lock().give_back(self.tag);
     }
 }
@@ -222,10 +222,20 @@ impl Pages {
 struct Request<'a> {
     scope: Scope<'a>,
     pages: Pages,
+    action: Action,
+    remaining: AtomicUsize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Flush,
     /// Leave the root instead of flushing it, because it is about to be
     /// freed.
-    leave: bool,
-    remaining: AtomicUsize,
+    Leave,
+    /// Order the memory accesses of the CPU around this.
+    Order,
+    /// [`Action::Order`], and see code that changed.
+    OrderCode,
 }
 
 /// Leaves no user address mapped on this CPU.
@@ -278,7 +288,7 @@ impl<'a> Batch<'a> {
     pub fn flush(&mut self) {
         let pages = core::mem::replace(&mut self.pages, Pages::NONE);
         if !matches!(pages, Pages::Some(_, 0)) {
-            shoot(self.scope, pages, false);
+            shoot(self.scope, pages, Action::Flush);
         }
         for frame in self.frames.drain(..) {
             frame::put_frames(frame);
@@ -306,10 +316,10 @@ pub fn flush_grant(root: &Root, virt: VirtAddr) {
     CurrentArch::flush_pages(Entries::User(root.tag), &[virt.as_u64()], Reach::ThisCpu);
 }
 
-/// Every other CPU that has to carry out a request for `scope`. Those that
+/// Every other CPU that has to carry out `action` for `scope`. Those that
 /// do not translate through a user root lose their claim that its entries
-/// are current.
-fn targets(scope: Scope) -> u64 {
+/// are current, unless the entries stay as they are.
+fn targets(scope: Scope, action: Action) -> u64 {
     let others = percpu::online().0 & !(1 << percpu::this().id);
     let Scope::User(root) = scope else {
         return others;
@@ -321,6 +331,9 @@ fn targets(scope: Scope) -> u64 {
             .fold(0, |cpus, cpu| cpus | 1 << cpu)
     };
     let active = translating();
+    if matches!(action, Action::Order | Action::OrderCode) {
+        return active;
+    }
     let stale = root.current.load(Ordering::SeqCst) & others & !active;
     if stale == 0 {
         return active;
@@ -331,11 +344,27 @@ fn targets(scope: Scope) -> u64 {
     active | translating()
 }
 
-fn shoot(scope: Scope, pages: Pages, leave: bool) {
+/// Orders the memory accesses of every CPU that runs in `scope` around this
+/// call, as if each had executed a full barrier in the middle of it, and
+/// with `code` makes each see code that changed before.
+///
+/// A CPU that enters the scope later orders its accesses as it does.
+pub fn barrier(scope: Scope, code: bool) {
+    let action = match code {
+        true => Action::OrderCode,
+        false => Action::Order,
+    };
+    let interrupts = CurrentArch::cpu().disable_interrupts();
+    shoot(scope, Pages::NONE, action);
+    fence(Ordering::SeqCst);
+    CurrentArch::cpu().restore_interrupts(interrupts);
+}
+
+fn shoot(scope: Scope, pages: Pages, action: Action) {
     // The entries changed before this. A CPU that enters the root later than
     // what follows looks sees them.
     fence(Ordering::SeqCst);
-    if CurrentArch::FLUSH_BROADCASTS && !leave {
+    if CurrentArch::FLUSH_BROADCASTS && action == Action::Flush {
         let reach = match scope {
             Scope::User(root)
                 if root.current.load(Ordering::SeqCst) & !(1 << percpu::this().id) == 0 =>
@@ -349,14 +378,14 @@ fn shoot(scope: Scope, pages: Pages, leave: bool) {
     let request = Request {
         scope,
         pages,
-        leave,
+        action,
         remaining: AtomicUsize::new(0),
     };
     handle(&request);
     if !percpu::ready() {
         return;
     }
-    let targets = targets(scope);
+    let targets = targets(scope, action);
     if targets == 0 {
         return;
     }
@@ -395,10 +424,17 @@ pub fn poll() {
 
 /// Carries out `request` on this CPU.
 fn handle(request: &Request) {
+    if matches!(request.action, Action::Order | Action::OrderCode) {
+        fence(Ordering::SeqCst);
+        if request.action == Action::OrderCode {
+            CurrentArch::cpu().synchronize_code();
+        }
+        return;
+    }
     if let Scope::User(root) = request.scope {
         let cpu = percpu::this();
         let active = cpu.tlb.translates_through(root);
-        if request.leave {
+        if request.action == Action::Leave {
             if active {
                 deactivate();
             }
