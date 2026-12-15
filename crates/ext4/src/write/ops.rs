@@ -281,14 +281,14 @@ impl<S: BlockSource> Filesystem<S> {
         let moved_dir = moved.file_type() == FileType::Directory;
         if let Some(target) = target {
             if target.ino == source.ino {
-                return match mode {
-                    Rename::NoReplace => Err(Error::Exists),
-                    _ => Ok(None),
+                return match mode.spares_target() {
+                    true => Err(Error::Exists),
+                    false => Ok(None),
                 };
             }
         }
         match (mode, target) {
-            (Rename::NoReplace, Some(_)) => return Err(Error::Exists),
+            (mode, Some(_)) if mode.spares_target() => return Err(Error::Exists),
             (Rename::Exchange, None) => return Err(Error::NotFound),
             _ => {}
         }
@@ -338,16 +338,31 @@ impl<S: BlockSource> Filesystem<S> {
             return Ok(None);
         }
 
-        let mut replaced = None;
-        if let Some(target) = target {
-            let mut victim = self.read_inode(target.ino, false)?;
-            let victim_dir = victim.file_type() == FileType::Directory;
-            match (moved_dir, victim_dir) {
+        let victim = target.map(|target| self.read_inode(target.ino, false));
+        let victim = victim.transpose()?;
+        if let Some(victim) = &victim {
+            match (moved_dir, victim.file_type() == FileType::Directory) {
                 (true, false) => return Err(Error::NotDir),
                 (false, true) => return Err(Error::IsDir),
-                (true, true) if !self.dir_is_empty(&victim)? => return Err(Error::NotEmpty),
+                (true, true) if !self.dir_is_empty(victim)? => return Err(Error::NotEmpty),
                 _ => {}
             }
+        }
+        // Made before any entry changes, as there may be no inode left.
+        let whiteout = match mode {
+            Rename::Whiteout { uid, gid, .. } => {
+                let ino = self.alloc_inode(old_dir, false)?;
+                let mut inode = self.fresh_inode(ino, FileType::CharDevice, 0, uid, gid, now)?;
+                inode.links = 1;
+                encode_dev(&mut inode.block, 0, 0);
+                self.write_inode(&inode)?;
+                Some(ino)
+            }
+            _ => None,
+        };
+        let mut replaced = None;
+        if let Some(mut victim) = victim {
+            let victim_dir = victim.file_type() == FileType::Directory;
             if same {
                 self.dir_retarget(&mut from, new_name, moved.ino, moved_kind)?;
             } else {
@@ -372,7 +387,15 @@ impl<S: BlockSource> Filesystem<S> {
         } else {
             self.dir_add(&mut to, new_name, moved.ino, moved_kind)?;
         }
-        self.dir_remove(&mut from, old_name)?;
+        match whiteout {
+            Some(ino) => {
+                let kind = self.dirent_type(FileType::CharDevice);
+                self.dir_retarget(&mut from, old_name, ino, kind)?;
+            }
+            None => {
+                self.dir_remove(&mut from, old_name)?;
+            }
+        }
         if moved_dir && !same {
             self.dir_set_parent(&mut moved, new_dir)?;
             Self::drop_dir_link(&mut from);

@@ -37,6 +37,42 @@ fn creates_files_directories_and_links() {
     rig.finish();
 }
 
+/// The whiteout takes the place of the source in the same directory block,
+/// whether the source is a directory, and whether a target is replaced.
+#[test]
+fn a_rename_leaves_a_whiteout() {
+    let mut rig = Rig::mount(ext4_image(32 * MIB, &[]));
+    let dir = rig.create(ROOT, b"dir", NodeKind::Directory).unwrap();
+    for name in [&b"a"[..], b"b", b"c"] {
+        rig.create(ROOT, name, NodeKind::Regular).unwrap();
+    }
+    let whiteout = |replace| Rename::Whiteout {
+        replace,
+        uid: 7,
+        gid: 8,
+    };
+    rig.rename(ROOT, b"a", ROOT, b"moved", whiteout(false))
+        .unwrap();
+    rig.rename(ROOT, b"b", dir, b"moved", whiteout(true))
+        .unwrap();
+    let taken = rig.rename(ROOT, b"c", ROOT, b"moved", whiteout(false));
+    assert!(matches!(taken, Err(Error::Exists)), "{taken:?}");
+    rig.rename(ROOT, b"c", ROOT, b"moved", whiteout(true))
+        .unwrap();
+    rig.create(ROOT, b"other", NodeKind::Directory).unwrap();
+    rig.rename(ROOT, b"other", dir, b"other", whiteout(false))
+        .unwrap();
+    let root = rig.fs.root().unwrap();
+    for name in [&b"a"[..], b"b", b"c", b"other"] {
+        let ino = rig.fs.lookup(&root, name).unwrap().unwrap().ino;
+        let inode = rig.fs.inode(ino).unwrap();
+        assert_eq!((inode.uid, inode.gid, inode.perm()), (7, 8, 0));
+        assert_eq!(inode.links, 1);
+    }
+    rig.check_live();
+    rig.finish();
+}
+
 fn churn_image(image: Vec<u8>, seeds: std::ops::RangeInclusive<u64>, steps: usize, max_write: u64) {
     for seed in seeds {
         let mut rig = Rig::mount(image.clone());

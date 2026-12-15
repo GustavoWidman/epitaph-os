@@ -160,9 +160,14 @@ pub fn churn(rig: &mut Rig, seed: u64, steps: usize, max_write: u64) {
                         continue;
                     }
                     let target = rig.model_get(to, &name);
-                    let mode = match rng.below(3) {
+                    let mode = match rng.below(4) {
                         0 => Rename::Replace,
                         1 => Rename::NoReplace,
+                        2 => Rename::Whiteout {
+                            replace: true,
+                            uid: 1,
+                            gid: 2,
+                        },
                         _ => Rename::Exchange,
                     };
                     if mode == Rename::Exchange {
@@ -204,7 +209,7 @@ fn expected_rename(
         (Rename::NoReplace, Some(_)) => Some(ext4::Error::Exists),
         (Rename::Exchange, None) => Some(ext4::Error::NotFound),
         (Rename::Exchange, Some(_)) | (_, None) => None,
-        (Rename::Replace, Some(t)) => match (is_dir(moved), is_dir(t)) {
+        (Rename::Replace | Rename::Whiteout { .. }, Some(t)) => match (is_dir(moved), is_dir(t)) {
             (true, false) => Some(ext4::Error::NotDir),
             (false, true) => Some(ext4::Error::IsDir),
             (true, true) if !matches!(&rig.model.nodes[&t], Node::Dir(e) if e.is_empty()) => {

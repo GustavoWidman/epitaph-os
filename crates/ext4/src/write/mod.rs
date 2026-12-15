@@ -82,6 +82,19 @@ pub enum Rename {
     NoReplace,
     /// Swap source and target, which must both exist.
     Exchange,
+    /// Put a character device with number 0, 0 of this owner where the
+    /// source was, in the same transaction. An existing target is replaced
+    /// only with `replace`.
+    Whiteout { replace: bool, uid: u32, gid: u32 },
+}
+
+impl Rename {
+    fn spares_target(self) -> bool {
+        matches!(
+            self,
+            Rename::NoReplace | Rename::Whiteout { replace: false, .. }
+        )
+    }
 }
 
 /// How `set_xattr` treats an attribute that exists, or not.
