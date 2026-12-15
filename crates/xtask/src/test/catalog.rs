@@ -71,12 +71,16 @@ pub(crate) enum Image {
     /// A disk with nix and the database of its store, whose `/init` runs the
     /// tests under `userspace/tests/store`.
     Store,
+    /// A disk with nix, a compiler and the derivation of a package, whose
+    /// `/init` runs the tests under `userspace/tests/hello`. Only runs when a
+    /// filter names it.
+    Hello,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
@@ -87,6 +91,7 @@ impl Image {
         Self::Net,
         Self::Bench,
         Self::Store,
+        Self::Hello,
         Self::Default,
     ];
 
@@ -102,6 +107,7 @@ impl Image {
             Self::Net => "net",
             Self::Bench => "fsbench",
             Self::Store => "store",
+            Self::Hello => "hello",
             Self::Default => "default",
         }
     }
@@ -123,13 +129,14 @@ impl Image {
             Self::Net => Some("net"),
             Self::Bench => Some("fsbench"),
             Self::Store => Some("store"),
+            Self::Hello => Some("hello"),
             Self::Default => None,
         }
     }
 
     /// Whether it runs only when a filter names one of its tests.
     pub(crate) fn on_request(self) -> bool {
-        self == Self::Bench
+        matches!(self, Self::Bench | Self::Hello)
     }
 
     fn runs_on(self, kernel: Kernel) -> bool {
@@ -156,7 +163,8 @@ impl Image {
             | Self::Nvme
             | Self::Net
             | Self::Bench
-            | Self::Store => "2G".to_string(),
+            | Self::Store
+            | Self::Hello => "2G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
         }
@@ -168,6 +176,7 @@ impl Image {
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
             Self::User | Self::Disk | Self::Store => Duration::from_secs(120),
+            Self::Hello => Duration::from_secs(660),
             _ => Duration::from_secs(60),
         }
     }
@@ -177,6 +186,7 @@ impl Image {
     pub(crate) fn test_deadline(self) -> Duration {
         match self {
             Self::Store => Duration::from_secs(20),
+            Self::Hello => Duration::from_secs(600),
             _ => Duration::from_secs(10),
         }
     }
@@ -188,7 +198,11 @@ impl Image {
 
     /// Whether it boots from a copy of the data disk.
     pub(crate) fn uses_disk(self) -> bool {
-        self.has_spare() || matches!(self, Self::Pressure | Self::Net | Self::Bench | Self::Store)
+        self.has_spare()
+            || matches!(
+                self,
+                Self::Pressure | Self::Net | Self::Bench | Self::Store | Self::Hello
+            )
     }
 
     /// Whether the spare disk, with its bad blocks, comes before its data
@@ -217,6 +231,7 @@ impl Image {
             Self::Pressure => &["pressure::fsck"],
             Self::Bench => &["fsbench::fsck"],
             Self::Store => &["store::fsck"],
+            Self::Hello => &["hello::fsck"],
             _ => &[],
         }
     }
@@ -498,6 +513,8 @@ pub(crate) struct Suites {
     pub(crate) bench: Vec<UserTest>,
     /// The scripts of `userspace/tests/store`.
     pub(crate) store: Vec<UserTest>,
+    /// The scripts of `userspace/tests/hello`.
+    pub(crate) hello: Vec<UserTest>,
 }
 
 impl Suites {
@@ -510,6 +527,7 @@ impl Suites {
             net: suite(None, &dir.join("net"))?,
             bench: suite(None, &dir.join("fsbench"))?,
             store: suite(None, &dir.join("store"))?,
+            hello: suite(None, &dir.join("hello"))?,
         })
     }
 
@@ -521,6 +539,7 @@ impl Suites {
             Image::Net => &self.net,
             Image::Bench => &self.bench,
             Image::Store => &self.store,
+            Image::Hello => &self.hello,
             Image::Ktest | Image::Scsi | Image::Nvme | Image::Pressure | Image::Default => &[],
         }
     }

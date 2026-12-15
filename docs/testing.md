@@ -29,7 +29,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--list` | | Print the boots and tests that would run, then exit |
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
-The `fsbench` boot runs only when a filter names it, such as `fsbench`. A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter keeps the boots of every CPU count; `--cpus` narrows them.
+The `fsbench` and `hello` boots run only when a filter names them. A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 ## What runs
 
@@ -48,6 +48,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4` with `-accel tcg,thread=mul
 | `net` | Epitaph, Linux | 4 | The disk boot with a network card on QEMU's user network, running the scripts of `userspace/tests/net` against servers xtask runs on the host; see [the net boot](#the-net-boot). |
 | `crash::<writer>-<checker>::<workload>-<n>` | Epitaph, Linux | 4 | Two boots of one disk with a power cut between them; see [crash tests](#crash-tests). |
 | `store` | Epitaph, Linux | 4 | An ext4 root with nix, bash and coreutils from nixpkgs in its store, and the scripts of `userspace/tests/store`, which have nix evaluate, build, substitute and collect garbage. The machine has 2 GiB. |
+| `hello` | Epitaph, Linux | 4 | The store boot's disk with the compiler, the source and the nixpkgs derivation of GNU hello, which nix builds. Only on request. |
 | `fsbench` | Epitaph, Linux | 4 | The disk boot running the timings of `userspace/tests/fsbench`. Only on request. |
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
 | `exception::<kind>` | Epitaph | 4 | The `probe` kernel. xtask patches a faulting instruction in through the QEMU gdbstub and checks the exception report. |
@@ -183,6 +184,12 @@ A shell script `userspace/tests/store/<name>.sh` is the test `store::<name>`, ru
 `store::evaluate` checks values, imports and an error; `store::build` nine derivations built four at a time, the modes, owners and mtimes of what they leave, a rebuild that does nothing, `--check` and a failure; `store::substitute` a binary cache served over loopback HTTP and one with damaged archives; `store::daemon` an ordinary user who builds through `nix-daemon`'s socket; `store::collect` garbage collection; `store::verify` the hash of every path that came with the disk. `store::bench` prints the times of `nix --version`, of an evaluation, of ten builds and of none. After the boot, `store::fsck` has `e2fsck` look at the disk.
 
 The dev shell names the store paths in `EPITAPH_STORE_X86_64` and `EPITAPH_STORE_AARCH64`, which are fetched as the nix boot's are. The disk is `build/<arch>/store.img`.
+
+### The hello boot
+
+`cargo xtask test hello --release` has nix build GNU hello from the derivation nixpkgs has for it: the stdenv unpacks the source, patches and runs `configure`, compiles, links, runs the package's own tests and installs, in some thousands of processes. `hello::build` passes when the program greets and the store path hashes to what the binary cache has for it, so every byte that the kernel moved on the way was right. It prints the time as `bench hello_build`. The boot takes two to four minutes, so it runs only when a filter names it.
+
+`EPITAPH_HELLO_X86_64` and `EPITAPH_HELLO_AARCH64` name the derivations, which entering the dev shell instantiates. Building the disk, `build/<arch>/hello.img`, fetches what they are built from out of the binary cache.
 
 ### A disk test
 
