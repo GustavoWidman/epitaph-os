@@ -55,7 +55,7 @@ fn line(vma: &Vma, root: &vfs::Path) -> String {
         (VmaName::Stack, None) => b"[stack]".to_vec(),
         (VmaName::Vdso, None) => b"[vdso]".to_vec(),
         (VmaName::Vvar, None) => b"[vvar]".to_vec(),
-        (VmaName::Anonymous, None) => Vec::new(),
+        (VmaName::Anonymous | VmaName::Segment(_), None) => Vec::new(),
     };
     let mut line = format!(
         "{:08x}-{:08x} {}{}{}{} {offset:08x} {:02x}:{:02x} {ino}",

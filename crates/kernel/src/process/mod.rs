@@ -68,6 +68,7 @@ pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
     arch::UserContext,
     cgroup::memory::{self, Preference},
+    ipc::{sem::Undo, Namespace},
     mm::{
         tlb::{self, Root, Scope},
         user::{self, Access, AddressSpace, Fault, Missing},
@@ -331,6 +332,8 @@ pub struct Process {
     alarm: Alarm,
     timers: Timers,
     account: Account,
+    /// The System V IPC objects the process finds.
+    ipc: Arc<Namespace>,
     /// The terminal that controls the process.
     pub controlling: IrqSpinLock<Controlling>,
 }
@@ -344,6 +347,7 @@ struct Birth {
     personality: Personality,
     rlimits: [Rlimit; RLIMIT_COUNT],
     signal_handlers: Arc<SignalHandlers>,
+    ipc: Arc<Namespace>,
 }
 
 /// The process attributes `prctl` sets and reads.
@@ -370,6 +374,7 @@ impl Process {
             personality,
             rlimits,
             signal_handlers,
+            ipc,
         } = birth;
         Arc::new(Process {
             pid,
@@ -405,6 +410,7 @@ impl Process {
             alarm: Alarm::default(),
             timers: Timers::default(),
             account: Account::new(rlimits[RLIMIT_CPU]),
+            ipc,
             controlling: IrqSpinLock::new(Controlling::default()),
         })
     }
@@ -452,6 +458,10 @@ impl Process {
 
     pub fn signal_handlers(&self) -> Arc<SignalHandlers> {
         self.signal_handlers.lock().clone()
+    }
+
+    pub fn ipc(&self) -> Arc<Namespace> {
+        self.ipc.clone()
     }
 
     pub fn signal_head(&self) -> &Arc<Head> {
@@ -665,6 +675,8 @@ struct Resources {
     mm: Option<Arc<Mm>>,
     files: Option<Arc<FdTable>>,
     fs: Option<Arc<FsContext>>,
+    /// The semaphore operations to take back, once there may be some.
+    undo: Option<Arc<Undo>>,
 }
 
 impl Resources {
@@ -673,6 +685,7 @@ impl Resources {
             mm,
             files: Some(files),
             fs: Some(fs),
+            undo: None,
         }
     }
 }
@@ -909,6 +922,14 @@ impl Thread {
         if let Some(files) = &resources.files {
             resources.files = Some(Arc::new(files.fork()));
         }
+    }
+
+    /// What takes back the thread's semaphore operations at its end.
+    pub fn semaphore_undo(&self) -> Arc<Undo> {
+        let mut resources = self.resources.lock();
+        let undo = &mut resources.undo;
+        undo.get_or_insert_with(|| Undo::new(self.process.ipc()))
+            .clone()
     }
 
     /// The calling thread's filesystem context.

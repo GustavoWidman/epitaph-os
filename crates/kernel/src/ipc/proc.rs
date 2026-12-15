@@ -1,0 +1,162 @@
+//! `/proc/sysvipc`, and the limits in `/proc/sys/kernel`, of the reader's
+//! namespace.
+
+use alloc::{format, string::String, sync::Arc};
+use core::str::FromStr;
+
+use abi::Errno;
+
+use super::{Limit, Namespace};
+use crate::{mm::PAGE_SIZE, process::current};
+
+/// The places in a table, which bound how many objects there can be.
+const PLACES: u64 = 1 << ::ipc::INDEX_BITS;
+
+fn namespace() -> Arc<Namespace> {
+    current().process().ipc()
+}
+
+pub fn shm() -> String {
+    let mut text = String::from(
+        "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  \
+         cgid      atime      dtime      ctime                   rss                  swap\n",
+    );
+    for (id, perm, it) in namespace().shm.list() {
+        text += &format!(
+            "{:10} {id:10}  {:4o} {:21} {:5} {:5}  {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10} \
+             {:21} {:21}\n",
+            perm.key,
+            perm.mode,
+            it.size,
+            it.creator,
+            it.last,
+            it.attached,
+            perm.uid,
+            perm.gid,
+            perm.cuid,
+            perm.cgid,
+            it.attach_time,
+            it.detach_time,
+            it.change_time,
+            it.resident().next_multiple_of(PAGE_SIZE as u64),
+            0,
+        );
+    }
+    text
+}
+
+pub fn sem() -> String {
+    let mut text = String::from(
+        "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
+    );
+    for (id, it) in namespace().sem.list() {
+        let perm = it.perm;
+        text += &format!(
+            "{:10} {id:10}  {:4o} {:10} {:5} {:5} {:5} {:5} {:10} {:10}\n",
+            perm.key,
+            perm.mode,
+            it.count,
+            perm.uid,
+            perm.gid,
+            perm.cuid,
+            perm.cgid,
+            it.operated,
+            it.changed,
+        );
+    }
+    text
+}
+
+pub fn msg() -> String {
+    let mut text = String::from(
+        "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      \
+         stime      rtime      ctime\n",
+    );
+    for (id, it) in namespace().msg.list() {
+        let (perm, times) = (it.perm, it.times);
+        text += &format!(
+            "{:10} {id:10}  {:4o}  {:10} {:10} {:5} {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10}\n",
+            perm.key,
+            perm.mode,
+            it.bytes,
+            it.messages,
+            times.sender,
+            times.receiver,
+            perm.uid,
+            perm.gid,
+            perm.cuid,
+            perm.cgid,
+            times.sent,
+            times.received,
+            times.changed,
+        );
+    }
+    text
+}
+
+fn show(limit: fn(&Namespace) -> &Limit) -> String {
+    format!("{}\n", limit(&namespace()).get())
+}
+
+/// Sets the limit to the number in `text`, which is at most `max`.
+fn set(limit: fn(&Namespace) -> &Limit, max: u64, text: &[u8]) -> vfs::Result<()> {
+    let number = parse(
+        core::str::from_utf8(text)
+            .map_err(|_| Errno::EINVAL)?
+            .trim(),
+    );
+    let number = number.filter(|&number| number <= max);
+    limit(&namespace()).set(number.ok_or(Errno::EINVAL)?);
+    Ok(())
+}
+
+fn parse(text: &str) -> Option<u64> {
+    u64::from_str(text).ok()
+}
+
+/// The text and the write of a limit, which is at most `$max`.
+macro_rules! limit {
+    ($show:ident, $set:ident, $($field:ident).+, $max:expr) => {
+        pub fn $show() -> String {
+            show(|namespace| &namespace.$($field).+)
+        }
+
+        pub fn $set(text: &[u8]) -> vfs::Result<()> {
+            set(|namespace| &namespace.$($field).+, $max, text)
+        }
+    };
+}
+
+const INT_MAX: u64 = i32::MAX as u64;
+
+limit!(shmmax, set_shmmax, shm.max, u64::MAX);
+limit!(shmall, set_shmall, shm.all, u64::MAX);
+limit!(shmmni, set_shmmni, shm.count, PLACES);
+limit!(msgmax, set_msgmax, msg.message, INT_MAX);
+limit!(msgmnb, set_msgmnb, msg.room, INT_MAX);
+limit!(msgmni, set_msgmni, msg.count, PLACES);
+
+/// `/proc/sys/kernel/sem`: the semaphores in a set and in all, the
+/// operations in a call, and the sets.
+pub fn sem_limits() -> String {
+    let sem = &namespace().sem;
+    let [per_set, all, ops, count] = [&sem.per_set, &sem.all, &sem.ops, &sem.count].map(Limit::get);
+    format!("{per_set}\t{all}\t{ops}\t{count}\n")
+}
+
+/// Sets the limits from the first on, as many as `text` has.
+pub fn set_sem_limits(text: &[u8]) -> vfs::Result<()> {
+    let text = core::str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
+    let sem = &namespace().sem;
+    let limits = [
+        (&sem.per_set, INT_MAX),
+        (&sem.all, INT_MAX),
+        (&sem.ops, INT_MAX),
+        (&sem.count, PLACES),
+    ];
+    for ((limit, max), number) in limits.into_iter().zip(text.split_whitespace()) {
+        let number = parse(number).filter(|&number| number <= max);
+        limit.set(number.ok_or(Errno::EINVAL)?);
+    }
+    Ok(())
+}

@@ -1,0 +1,380 @@
+//! Semaphore sets, and the threads that wait for them.
+//!
+//! Whoever changes a set also does the operations that were waiting for the
+//! change, under the set's lock, and then wakes the threads they belong to,
+//! which only learn how it went.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub use ::ipc::sem::Op;
+use ::ipc::{
+    sem::{Attempt, Caller, Finished, Owner, Set},
+    Ids, Perm, READ, WRITE,
+};
+use abi::Errno;
+
+use super::{now, Limit, Namespace};
+use crate::{
+    process::{current, signal, Pid, Restart},
+    sched::WaitQueue,
+    sync::IrqSpinLock,
+    time::Instant,
+};
+
+/// The sets of a namespace. The table's lock comes before that of a set.
+pub struct Sets {
+    table: IrqSpinLock<Table>,
+    /// The most semaphores in a set.
+    pub per_set: Limit,
+    /// The most semaphores in all sets.
+    pub all: Limit,
+    /// The most operations in a call.
+    pub ops: Limit,
+    /// The most sets.
+    pub count: Limit,
+}
+
+struct Table {
+    ids: Ids<Arc<Shared>>,
+    /// The semaphores of all sets.
+    semaphores: usize,
+}
+
+/// A set with those who wait for it.
+struct Shared {
+    count: usize,
+    state: IrqSpinLock<State>,
+}
+
+struct State {
+    /// None once the set was removed.
+    set: Option<Set<Arc<Waiter>>>,
+    /// When something was done to it last.
+    operated: i64,
+    changed: i64,
+}
+
+/// A thread that waits for its operations to be done.
+struct Waiter {
+    outcome: IrqSpinLock<Option<Result<(), Errno>>>,
+    done: WaitQueue,
+}
+
+impl PartialEq for Waiter {
+    fn eq(&self, other: &Waiter) -> bool {
+        core::ptr::eq(self, other)
+    }
+}
+
+fn wake(finished: Finished<Arc<Waiter>>) {
+    for (waiter, outcome) in finished {
+        *waiter.outcome.lock() = Some(outcome);
+        waiter.done.wake_all();
+    }
+}
+
+/// A set, as `semctl` reports it.
+pub struct Status {
+    pub perm: Perm,
+    pub count: usize,
+    pub operated: i64,
+    pub changed: i64,
+}
+
+impl Shared {
+    /// Runs `f` on the set, and then wakes whom it let go on. `EIDRM` if the
+    /// set was removed.
+    fn with<R>(
+        &self,
+        f: impl FnOnce(&mut Set<Arc<Waiter>>, &mut Finished<Arc<Waiter>>) -> Result<(R, Touched), Errno>,
+    ) -> Result<R, Errno> {
+        let mut finished = Vec::new();
+        let outcome = {
+            let mut state = self.state.lock();
+            let state = &mut *state;
+            let set = state.set.as_mut().ok_or(Errno::EIDRM)?;
+            f(set, &mut finished).map(|(result, touched)| {
+                match touched {
+                    Touched::No => {}
+                    Touched::Operated => state.operated = now(),
+                    Touched::Changed => state.changed = now(),
+                }
+                result
+            })
+        };
+        wake(finished);
+        outcome
+    }
+
+    fn status(&self, perm: &Perm) -> Status {
+        let state = self.state.lock();
+        Status {
+            perm: *perm,
+            count: self.count,
+            operated: state.operated,
+            changed: state.changed,
+        }
+    }
+}
+
+/// Which time of a set a call moves.
+enum Touched {
+    No,
+    Operated,
+    Changed,
+}
+
+/// Something `semctl` reads of one semaphore.
+#[derive(Clone, Copy)]
+pub enum Query {
+    Value,
+    Pid,
+    /// How many wait for it to rise.
+    Waiting,
+    /// How many wait for it to be zero.
+    WaitingForZero,
+}
+
+impl Sets {
+    pub(super) const fn new() -> Sets {
+        Sets {
+            table: IrqSpinLock::new(Table {
+                ids: Ids::new(),
+                semaphores: 0,
+            }),
+            per_set: Limit::new(32000),
+            all: Limit::new(32000 * 32000),
+            ops: Limit::new(500),
+            count: Limit::new(32000),
+        }
+    }
+
+    /// `semget`: the set `key` names, or a new one of `count` semaphores.
+    pub fn get(&self, key: i32, count: i32, flags: u32) -> Result<i32, Errno> {
+        let count = usize::try_from(count).map_err(|_| Errno::EINVAL)?;
+        if count > self.per_set.count() {
+            return Err(Errno::EINVAL);
+        }
+        let cred = current().thread().cred();
+        let mut table = self.table.lock();
+        let suits = |set: &Arc<Shared>| set.count >= count;
+        if let Some(id) = table.ids.find(key, flags, &cred, suits)? {
+            return Ok(id);
+        }
+        if count == 0 {
+            return Err(Errno::EINVAL);
+        }
+        if table.semaphores + count > self.all.count() {
+            return Err(Errno::ENOSPC);
+        }
+        let set = Shared {
+            count,
+            state: IrqSpinLock::new(State {
+                set: Some(Set::new(count)),
+                operated: 0,
+                changed: now(),
+            }),
+        };
+        let perm = Perm::new(key, &cred, flags);
+        let id = table.ids.insert(self.count.count(), perm, Arc::new(set))?;
+        table.semaphores += count;
+        Ok(id)
+    }
+
+    fn access(&self, id: i32, want: u32) -> Result<Arc<Shared>, Errno> {
+        let cred = current().thread().cred();
+        let mut table = self.table.lock();
+        let (_, set) = table.ids.access(id, &cred, want)?;
+        Ok(set.clone())
+    }
+
+    /// `semop`: does all of `ops`, waiting until `deadline` for what stands
+    /// in their way (`EAGAIN`).
+    pub fn operate(&self, id: i32, ops: Vec<Op>, deadline: Option<Instant>) -> Result<(), Errno> {
+        let changes = ops.iter().any(|op| op.change != 0);
+        let set = {
+            let cred = current().thread().cred();
+            let mut table = self.table.lock();
+            let (perm, set) = table.ids.get_mut(id)?;
+            if ops.iter().any(|op| op.semaphore >= set.count) {
+                return Err(Errno::EFBIG);
+            }
+            if !perm.allows(&cred, if changes { WRITE } else { READ }) {
+                return Err(Errno::EACCES);
+            }
+            set.clone()
+        };
+        let current = current();
+        let undone = ops.iter().any(|op| op.undo);
+        let caller = Caller {
+            pid: current.process().pid(),
+            owner: match undone {
+                true => current.thread().semaphore_undo().owner,
+                false => 0,
+            },
+        };
+        let waiter = set.with(|set, finished| match set.operate(&ops, caller, finished)? {
+            Attempt::Done => Ok((None, Touched::Operated)),
+            Attempt::Blocked(blocking) => {
+                let waiter = Arc::new(Waiter {
+                    outcome: IrqSpinLock::new(None),
+                    done: WaitQueue::new(),
+                });
+                set.wait(ops, caller, blocking, waiter.clone());
+                Ok((Some(waiter), Touched::No))
+            }
+        })?;
+        let Some(waiter) = waiter else {
+            return Ok(());
+        };
+        let outcome = || *waiter.outcome.lock();
+        let given_up = match signal::wait(&waiter.done, deadline, Restart::Never, outcome) {
+            Ok(Some(outcome)) => return outcome,
+            Ok(None) => Errno::EAGAIN,
+            Err(err) => err,
+        };
+        let cancelled = set.with(|set, _| Ok((set.cancel(&waiter), Touched::No)));
+        match cancelled {
+            Ok(true) => Err(given_up),
+            // It was done, or the set removed, just before.
+            _ => waiter.done.wait_until(outcome),
+        }
+    }
+
+    /// The id of the set in the place `index`.
+    pub fn at(&self, index: i32) -> Result<i32, Errno> {
+        self.table.lock().ids.at(index)
+    }
+
+    pub fn status(&self, id: i32, anyone: bool) -> Result<Status, Errno> {
+        let want = if anyone { 0 } else { READ };
+        let cred = current().thread().cred();
+        let mut table = self.table.lock();
+        let (perm, set) = table.ids.access(id, &cred, want)?;
+        Ok(set.status(perm))
+    }
+
+    pub fn query(&self, id: i32, number: i32, query: Query) -> Result<i32, Errno> {
+        let set = self.access(id, READ)?;
+        let number = usize::try_from(number).map_err(|_| Errno::EINVAL)?;
+        set.with(|set, _| {
+            let found = match query {
+                Query::Value => set.value(number)?,
+                Query::Pid => set.pid(number)?,
+                Query::Waiting => set.waiting(number, false)? as i32,
+                Query::WaitingForZero => set.waiting(number, true)? as i32,
+            };
+            Ok((found, Touched::No))
+        })
+    }
+
+    pub fn values(&self, id: i32) -> Result<Vec<u16>, Errno> {
+        let set = self.access(id, READ)?;
+        set.with(|set, _| {
+            let values = set.values().map(|value| value as u16).collect();
+            Ok((values, Touched::No))
+        })
+    }
+
+    pub fn set_value(&self, id: i32, number: i32, value: i32) -> Result<(), Errno> {
+        let set = self.access(id, WRITE)?;
+        let number = usize::try_from(number).map_err(|_| Errno::EINVAL)?;
+        let pid = current().process().pid();
+        set.with(|set, finished| {
+            set.set_value(number, value, pid, finished)?;
+            Ok(((), Touched::Changed))
+        })
+    }
+
+    /// How many values [`Sets::set_values`] takes.
+    pub fn writable_len(&self, id: i32) -> Result<usize, Errno> {
+        Ok(self.access(id, WRITE)?.count)
+    }
+
+    pub fn set_values(&self, id: i32, values: &[u16]) -> Result<(), Errno> {
+        let set = self.access(id, WRITE)?;
+        let pid = current().process().pid();
+        set.with(|set, finished| {
+            set.set_values(values, pid, finished)?;
+            Ok(((), Touched::Changed))
+        })
+    }
+
+    pub fn set(&self, id: i32, uid: u32, gid: u32, mode: u32) -> Result<(), Errno> {
+        let cred = current().thread().cred();
+        let mut table = self.table.lock();
+        let (perm, set) = table.ids.own(id, &cred)?;
+        perm.change(uid, gid, mode);
+        set.state.lock().changed = now();
+        Ok(())
+    }
+
+    /// Takes the set away. Those who wait for it fail with `EIDRM`.
+    pub fn remove(&self, id: i32) -> Result<(), Errno> {
+        let cred = current().thread().cred();
+        let removed = {
+            let mut table = self.table.lock();
+            table.ids.own(id, &cred)?;
+            let removed = table.ids.remove(id)?;
+            table.semaphores -= removed.count;
+            removed
+        };
+        let set = removed.state.lock().set.take();
+        wake(set.map(Set::remove).unwrap_or_default());
+        Ok(())
+    }
+
+    pub fn highest(&self) -> i32 {
+        self.table.lock().ids.highest()
+    }
+
+    /// How many sets there are, and how many semaphores in them.
+    pub fn usage(&self) -> (usize, usize) {
+        let table = self.table.lock();
+        (table.ids.len(), table.semaphores)
+    }
+
+    pub fn list(&self) -> Vec<(i32, Status)> {
+        let table = self.table.lock();
+        let each = table.ids.iter();
+        each.map(|(id, perm, set)| (id, set.status(perm))).collect()
+    }
+}
+
+/// Whose operations with `SEM_UNDO` are taken back together, when the last
+/// thread that shares this ends.
+pub struct Undo {
+    owner: Owner,
+    namespace: Arc<Namespace>,
+}
+
+impl Undo {
+    pub fn new(namespace: Arc<Namespace>) -> Arc<Undo> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let owner = NEXT.fetch_add(1, Ordering::Relaxed);
+        Arc::new(Undo { owner, namespace })
+    }
+
+    /// A thread of `pid` ends and lets go of `undo`.
+    pub fn leave(undo: Arc<Undo>, pid: Pid) {
+        let Some(undo) = Arc::into_inner(undo) else {
+            return;
+        };
+        let owner = undo.owner;
+        let sets: Vec<_> = {
+            let table = undo.namespace.sem.table.lock();
+            table.ids.iter().map(|(_, _, set)| set.clone()).collect()
+        };
+        for set in sets {
+            // One that was removed meanwhile has nothing to take back.
+            let _ = set.with(|set, finished| {
+                let touched = match set.end(Caller { pid, owner }, finished) {
+                    true => Touched::Operated,
+                    false => Touched::No,
+                };
+                Ok(((), touched))
+            });
+        }
+    }
+}

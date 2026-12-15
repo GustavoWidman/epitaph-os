@@ -18,7 +18,9 @@ use crate::profile;
 use crate::{
     block, cgroup,
     fs::{self, devpts},
-    inet, locks,
+    inet,
+    ipc::proc as ipc,
+    locks,
     mm::{self, user::layout},
     netdev, percpu,
     process::{self, pid::PID_MAX},
@@ -50,6 +52,7 @@ pub(super) static ROOT: Table = Table {
         ("profile", Entry::Control(String::new, profile::control)),
         ("stat", Entry::File(stat)),
         ("sys", Entry::Dir(&SYS)),
+        ("sysvipc", Entry::Dir(&SYSVIPC)),
         ("uptime", Entry::File(uptime)),
         ("version", Entry::File(version)),
     ],
@@ -62,6 +65,15 @@ static SYS: Table = Table {
         ("kernel", Entry::Dir(&SYS_KERNEL)),
         ("net", Entry::Dir(&SYS_NET)),
         ("vm", Entry::Dir(&SYS_VM)),
+    ],
+};
+
+static SYSVIPC: Table = Table {
+    id: 15,
+    entries: &[
+        ("msg", Entry::File(ipc::msg)),
+        ("sem", Entry::File(ipc::sem)),
+        ("shm", Entry::File(ipc::shm)),
     ],
 };
 
@@ -163,6 +175,9 @@ static SYS_KERNEL: Table = Table {
             Entry::Control(|| uts::HOST.line(), |text| uts::HOST.set_line(text)),
         ),
         ("modprobe", Entry::Control(modprobe, set_modprobe)),
+        ("msgmax", Entry::Control(ipc::msgmax, ipc::set_msgmax)),
+        ("msgmnb", Entry::Control(ipc::msgmnb, ipc::set_msgmnb)),
+        ("msgmni", Entry::Control(ipc::msgmni, ipc::set_msgmni)),
         ("ngroups_max", Entry::File(|| line(65536))),
         ("osrelease", Entry::File(|| text(RELEASE))),
         ("ostype", Entry::File(|| text("Linux"))),
@@ -176,6 +191,10 @@ static SYS_KERNEL: Table = Table {
                 |text| set_limit(&layout::RANDOMIZE, text),
             ),
         ),
+        ("sem", Entry::Control(ipc::sem_limits, ipc::set_sem_limits)),
+        ("shmall", Entry::Control(ipc::shmall, ipc::set_shmall)),
+        ("shmmax", Entry::Control(ipc::shmmax, ipc::set_shmmax)),
+        ("shmmni", Entry::Control(ipc::shmmni, ipc::set_shmmni)),
         ("threads-max", Entry::File(|| line(65536))),
         ("version", Entry::File(|| text(VERSION))),
     ],

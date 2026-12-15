@@ -175,6 +175,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             personality: parent.personality(),
             rlimits: *parent.rlimits.lock(),
             signal_handlers: handlers,
+            ipc: parent.ipc(),
         };
         let child = Process::new(tid, birth);
         job::inherit(parent, &child);
@@ -198,12 +199,16 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     if args.has(CloneFlags::CLONE_SETTLS) {
         CurrentArch::set_context_tls(&mut context, args.tls);
     }
+    let mut resources = Resources::new(Some(mm.clone()), files, fs);
+    if args.has(CloneFlags::CLONE_SYSVSEM) {
+        resources.undo = Some(thread.semaphore_undo());
+    }
     let child = Thread::new(
         tid,
         process.clone(),
         cred,
         counted,
-        Resources::new(Some(mm.clone()), files, fs),
+        resources,
         ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
         context,
     );
