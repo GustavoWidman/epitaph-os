@@ -61,8 +61,8 @@ behind that sit the pieces a linux program expects to find:
   `localhost` unmodified.
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
-  virtio-blk with a queue per cpu when the device offers several, gpt partitions, and a 16550 or
-  pl011 serial console.
+  virtio-blk, virtio-scsi and nvme disks with a queue per cpu when the device offers several, gpt
+  partitions, and a 16550 or pl011 serial console.
 
 in the same qemu, with the same nixpkgs binaries, epitaph starts `bash -c true` in 4.4 ms where
 linux takes 6.1 on x86_64, and in 3.3 ms where linux takes 10.7 on aarch64. both numbers are
@@ -79,6 +79,9 @@ nix develop
 # ctrl-a b then t lists what every task is doing
 cargo xtask run x86_64
 cargo xtask run aarch64 --smp 2
+
+# the boot disk on nvme, or on virtio-scsi
+cargo xtask run x86_64 --disk nvme
 
 # just the image, to boot somewhere else
 cargo xtask image aarch64
@@ -132,7 +135,8 @@ build of the kernel. the userspace tests, busybox scripts and rust programs in
 `userspace/tests`, run under a small runner that is `/init` of their image and powers the
 machine off when it's done. the `nix` image adds the glibc bash, coreutils, python3 and openssh closure,
 and the `disk` image puts that closure on an ext4 partition of a virtio disk, switches root into
-it read-write, and has `e2fsck` look at what's left once the machine is off. the crash tests pull
+it read-write, and has `e2fsck` look at what's left once the machine is off. the `scsi` and `nvme`
+boots do it again on those disks, beside one with sectors that fail on purpose. the crash tests pull
 the plug on qemu mid-write, on either kernel, and boot the other one to check that every fsync'd
 file is still there. console scripts in `tests/console` type into the serial console and wait for regexes.
 every userspace test, and every console script not marked `kernel epitaph`, also runs on the
@@ -193,6 +197,8 @@ add each kind of test.
 │   ├── ext4/          # ext4 and its jbd2 journal, tested against e2fsck and linux
 │   ├── gpt/           # gpt partition tables
 │   ├── virtio/        # virtqueues
+│   ├── scsi/          # scsi disk commands and the answers to them
+│   ├── nvme/          # nvme queue pairs, commands and identify data
 │   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links
 │   ├── cpio/          # the initramfs format
 │   └── xtask/         # images, qemu, the test runner and the abi generator
