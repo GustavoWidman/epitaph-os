@@ -14,12 +14,12 @@ use crate::utils::path_as_str;
 
 /// The functions each address lies in, with the place in the source: the
 /// one inlined deepest first, the one the others are inlined into last.
-pub(super) struct Names(BTreeMap<u64, Vec<String>>);
+pub(crate) struct Names(BTreeMap<u64, Vec<String>>);
 
 impl Names {
     /// Names `addresses` of `kernel`; none when that fails, which it says
     /// on stderr, so that a report has at least the numbers.
-    pub(super) fn find(kernel: &Path, addresses: BTreeSet<u64>) -> Self {
+    pub(crate) fn find(kernel: &Path, addresses: BTreeSet<u64>) -> Self {
         Self(symbolize(kernel, &addresses).unwrap_or_else(|err| {
             eprintln!("cannot name the kernel's functions: {err}");
             BTreeMap::new()
@@ -27,7 +27,7 @@ impl Names {
     }
 
     /// Writes the functions at each of `addresses`, a line each.
-    pub(super) fn write(&self, report: &mut String, addresses: &[u64]) {
+    pub(crate) fn write(&self, report: &mut String, addresses: &[u64]) {
         for address in addresses {
             match self.0.get(address) {
                 Some(names) => {
@@ -44,7 +44,7 @@ impl Names {
 
     /// The function at `address` that nothing is inlined around, with the
     /// place in the source.
-    pub(super) fn caller(&self, address: u64) -> String {
+    pub(crate) fn caller(&self, address: u64) -> String {
         match self.0.get(&address).and_then(|names| names.last()) {
             Some(name) => name.clone(),
             None => format!("{address:#x}"),
@@ -52,19 +52,19 @@ impl Names {
     }
 
     /// The same function without the place.
-    pub(super) fn function(&self, address: u64) -> &str {
+    pub(crate) fn function(&self, address: u64) -> &str {
         let names = self.0.get(&address).and_then(|names| names.last());
         names.map_or(UNKNOWN, |name| without_place(name))
     }
 
     /// The functions at `address`, outermost first.
-    pub(super) fn functions(&self, address: u64) -> impl Iterator<Item = &str> {
+    pub(crate) fn functions(&self, address: u64) -> impl Iterator<Item = &str> {
         let names = self.0.get(&address).into_iter().flatten().rev();
         names.map(|name| without_place(name))
     }
 
     /// The function inlined deepest at `address`, with the place.
-    pub(super) fn place(&self, address: u64) -> &str {
+    pub(crate) fn place(&self, address: u64) -> &str {
         let names = self.0.get(&address).and_then(|names| names.first());
         names.map_or(UNKNOWN, String::as_str)
     }

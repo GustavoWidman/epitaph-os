@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use super::build::{image_path, initramfs_path, kernel_path};
 use super::catalog::{Boot, BootKind, Image, Kernel, SHUTDOWN_TEST};
 use super::expect::{Script, Step};
-use super::hang::{self, Description};
+use super::hang;
 use super::net::Host;
 use super::protocol::{self, End, Suite};
 use super::report::{Raw, Status};
@@ -27,6 +27,7 @@ use crate::disk::{
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::net::Card;
+use crate::stop::{describe_stop, Description, STOPPED};
 use crate::utils::copy_file;
 
 /// How long a machine may take to finish printing after a fatal line, and to
@@ -425,7 +426,7 @@ impl Session {
             Some((tail, description)) => (tail, "The machine hung:", Some(description)),
             None => {
                 let failed = stopped.is_err() && boot.kernel == Kernel::Epitaph;
-                let stop = failed.then(|| hang::describe_stop(&output, &kernel));
+                let stop = failed.then(|| describe_stop(&output, &kernel));
                 (tail(&output), "The kernel stopped in:", stop.flatten())
             }
         };
@@ -657,7 +658,7 @@ fn tail(output: &str) -> String {
     let lines: Vec<&str> = output
         .lines()
         .map(|line| line.trim_end_matches('\r'))
-        .filter(|line| !line.trim().is_empty() && !line.starts_with(hang::STOPPED))
+        .filter(|line| !line.trim().is_empty() && !line.starts_with(STOPPED))
         .collect();
     lines[lines.len().saturating_sub(TAIL_LINES)..]
         .iter()

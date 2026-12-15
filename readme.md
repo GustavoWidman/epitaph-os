@@ -100,7 +100,8 @@ nix develop
 
 # build the image and boot it, serial console on this terminal.
 # `exit` powers it off, ctrl-a x kills qemu, and ctrl-a b then t lists
-# what every task is doing
+# what every task is doing. if the kernel panics, qemu ends and you get the
+# names of the functions it was in
 cargo xtask run x86_64
 cargo xtask run aarch64 --smp 2
 

@@ -1,7 +1,9 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
 use std::time::Duration;
 
 use clap::Args;
@@ -15,7 +17,10 @@ use crate::initramfs::build_disk_initramfs;
 use crate::net::Card;
 use crate::nix_store::fetch_packages;
 use crate::platform::{Accel, AccelChoice, Target};
-use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
+use crate::stop::{describe_stop, stands_still};
+use crate::utils::{
+    build_dir, copy_file, image_path_as_str, make_writable, path_as_str, required_env,
+};
 
 /// The memory of a machine, as QEMU's `-m` takes it, unless its image needs
 /// more.
@@ -68,10 +73,23 @@ const X86_64_CPU: &str = "qemu64,+rdrand,+rdtscp,+smep,+smap";
 /// Privileged Access Never.
 const AARCH64_CPU: &str = "neoverse-n1";
 
-/// No window, the serial console on this terminal and QEMU's monitor behind
-/// Ctrl-A: `x` quits, `b` sends a break and `c` switches to the monitor.
-/// Every other key, Ctrl-C too, goes to the machine.
-const INTERACTIVE: [&str; 4] = ["-display", "none", "-serial", "mon:stdio"];
+/// No window, the serial console on this terminal, with what it shows in
+/// `log` too, and QEMU's monitor behind Ctrl-A: `x` quits, `b` sends a break
+/// and `c` switches to the monitor. Every other key, Ctrl-C too, goes to the
+/// machine.
+fn interactive_args(log: &Path) -> Result<Vec<String>, String> {
+    let chardev = format!(
+        "stdio,id=console,mux=on,signal=off,logfile={}",
+        path_as_str(log)?
+    );
+    let args = ["-display", "none", "-chardev", &chardev];
+    let console = ["-serial", "chardev:console", "-mon", "chardev=console"];
+    Ok(args
+        .into_iter()
+        .chain(console)
+        .map(str::to_string)
+        .collect())
+}
 
 /// No window, the serial console on QEMU's stdin and stdout, and a machine
 /// that exits instead of rebooting.
@@ -172,18 +190,70 @@ pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
     if options.net {
         command.args(Card::default().args());
     }
-    let status = command
-        .args(RNG_ARGS)
-        .args(INTERACTIVE)
-        .status()
-        .map_err(|err| format!("failed to start qemu for {}: {err}", target.as_str()))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("qemu exited with {status}"))
+    command.args(RNG_ARGS);
+    // A build while the machine runs replaces the kernel that its addresses
+    // are from.
+    let kernel = dir.join("kernel-running.elf");
+    copy_file(&target.kernel_output_path(flavor), &kernel)?;
+    let console = dir.join("console.log");
+    match run_interactive(command, &console)? {
+        End::Exited(status) if status.success() => Ok(()),
+        End::Exited(status) => Err(format!("qemu exited with {status}")),
+        End::Stopped(said) => {
+            let calls = describe_stop(&said, &kernel).map(|stop| stop.report);
+            Err(format!(
+                "the kernel stopped in\n{}and {} has what the console showed",
+                calls.unwrap_or_default(),
+                console.display()
+            ))
+        }
     }
 }
+
+/// Why a machine is no more.
+enum End {
+    Exited(ExitStatus),
+    /// Its kernel stopped, with this at the end of the console.
+    Stopped(String),
+}
+
+/// Runs the machine of `command` on this terminal until QEMU exits, or the
+/// kernel stops for good. The console goes to `log` too.
+fn run_interactive(mut command: Command, log: &Path) -> Result<End, String> {
+    let read = |err| format!("failed to read {}: {err}", log.display());
+    let wait = |err| format!("failed to wait for qemu: {err}");
+    // QEMU empties the file and writes to it, so it is there to be read.
+    let mut printed = File::create(log)
+        .and_then(|_| File::open(log))
+        .map_err(read)?;
+    let mut qemu = command
+        .args(interactive_args(log)?)
+        .spawn()
+        .map_err(|err| format!("failed to start qemu: {err}"))?;
+    let mut end = Vec::new();
+    loop {
+        if let Some(status) = qemu.try_wait().map_err(wait)? {
+            return Ok(End::Exited(status));
+        }
+        thread::sleep(CONSOLE_POLL);
+        let grown = printed.read_to_end(&mut end).map_err(read)? > 0;
+        end.drain(..end.len().saturating_sub(CONSOLE_END));
+        let said = String::from_utf8_lossy(&end);
+        if !grown && stands_still(&said) {
+            // On this signal, QEMU gives the terminal its settings back.
+            // SAFETY: no memory is involved, and the child was not waited
+            // for, so the pid is still its own.
+            unsafe { libc::kill(qemu.id() as libc::pid_t, libc::SIGTERM) };
+            qemu.wait().map_err(wait)?;
+            return Ok(End::Stopped(said.into_owned()));
+        }
+    }
+}
+
+/// How often the console is looked at for a stopped kernel.
+const CONSOLE_POLL: Duration = Duration::from_millis(200);
+/// How much of its end is.
+const CONSOLE_END: usize = 16 << 10;
 
 /// What the kernel's command line tells `/init` of this terminal: its type
 /// and its size, which a serial console knows nothing of.
