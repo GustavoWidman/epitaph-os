@@ -29,9 +29,12 @@ use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::net::Card;
 
-/// How long a machine may take to power off after its suite ends, and to
-/// finish printing after a fatal line.
+/// How long a machine may take to finish printing after a fatal line, and to
+/// list its tasks.
 const GRACE: Duration = Duration::from_secs(3);
+/// How long it may take to power off after its suite ends, with what the
+/// tests left in its caches to write to a disk of a host that may be busy.
+const POWER_OFF: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(20);
 const TAIL_LINES: usize = 15;
 
@@ -369,7 +372,7 @@ impl Session {
                     break Ok(());
                 }
                 let since = *done_at.get_or_insert(now);
-                if now.duration_since(since) > scaled(GRACE) {
+                if now.duration_since(since) > scaled(POWER_OFF) {
                     break Err(Stop::Hung(
                         "the machine did not power off after the suite ended".into(),
                     ));
