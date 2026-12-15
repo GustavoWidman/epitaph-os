@@ -27,7 +27,7 @@ use super::{with_tree, MOVE};
 use crate::{
     fs::{attributes::Attributes, text::Text},
     poll::Head,
-    process,
+    process, sched,
     sync::IrqSpinLock,
 };
 
@@ -126,6 +126,8 @@ impl FileSystem for Filesystem {
 /// The directory of a group, which is also its handle in the hierarchy.
 pub struct Dir {
     id: Id,
+    /// The group as the scheduler has it.
+    cpu: Arc<sched::Group>,
     attributes: Attributes,
     xattrs: IrqSpinLock<Xattrs>,
     /// How many groups are directly below.
@@ -135,9 +137,9 @@ pub struct Dir {
 }
 
 impl Dir {
-    /// The directory of group `id`, whose files belong to `uid` and `gid`
-    /// as it does.
-    pub fn new(id: Id, perm: u32, uid: u32, gid: u32) -> Arc<Dir> {
+    /// The directory of group `id` in that of `above`, whose files belong to
+    /// `uid` and `gid` as it does.
+    pub fn new(id: Id, perm: u32, uid: u32, gid: u32, above: Option<&Dir>) -> Arc<Dir> {
         let node = |file: File| {
             Arc::new_cyclic(|this| Node {
                 group: id,
@@ -149,8 +151,10 @@ impl Dir {
                 this: this.clone(),
             })
         };
+        let above = above.filter(|above| above.id != ROOT);
         Arc::new(Dir {
             id,
+            cpu: sched::Group::new(id, above.map(|above| above.cpu.clone())),
             attributes: Attributes::new(perm, uid, gid),
             xattrs: IrqSpinLock::new(Xattrs::new()),
             children: AtomicU32::new(0),
@@ -166,6 +170,10 @@ impl Dir {
 
     pub fn id(&self) -> Id {
         self.id
+    }
+
+    pub fn cpu(&self) -> &Arc<sched::Group> {
+        &self.cpu
     }
 
     fn file(&self, file: File) -> &Arc<Node> {
@@ -239,7 +247,7 @@ impl Inode for Dir {
                 return Err(Errno::EEXIST);
             }
             let child = tree.create(self.id, name, |id| {
-                Dir::new(id, node.perm, node.uid, node.gid)
+                Dir::new(id, node.perm, node.uid, node.gid, Some(self))
             })?;
             self.children.fetch_add(1, Ordering::Relaxed);
             Ok(child)
@@ -258,7 +266,11 @@ impl Inode for Dir {
 
     fn rmdir(&self, name: &[u8]) -> Result<()> {
         with_tree(|tree| {
+            let child = tree.child(self.id, name);
             tree.remove(self.id, name)?;
+            if let Some(child) = child {
+                child.cpu.retire();
+            }
             self.children.fetch_sub(1, Ordering::Relaxed);
             Ok::<_, Errno>(())
         })?;

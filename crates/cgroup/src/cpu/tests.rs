@@ -1,0 +1,380 @@
+use std::{sync::Arc, vec::Vec};
+
+use abi::Errno;
+
+use super::{Task as _, *};
+use crate::Id;
+
+struct Shared {
+    id: Id,
+    above: Option<G>,
+    share: Share,
+}
+
+type G = Arc<Shared>;
+
+impl Group for Shared {
+    fn id(&self) -> Id {
+        self.id
+    }
+
+    fn above(&self) -> Option<&Arc<Shared>> {
+        self.above.as_ref()
+    }
+
+    fn share(&self) -> &Share {
+        &self.share
+    }
+}
+
+fn group(id: Id, above: Option<&G>, weight: u32) -> G {
+    Arc::new(Shared {
+        id,
+        above: above.cloned(),
+        share: Share::new(weight * TASK_SHARES / 100),
+    })
+}
+
+const MS: u64 = 1_000_000;
+
+struct Task {
+    group: Option<G>,
+    number: usize,
+    /// How long it runs before it waits for something, and how long that
+    /// takes.
+    burst: u64,
+    rest: u64,
+}
+
+impl super::Task for Task {
+    fn is_busy(&self) -> bool {
+        self.burst == u64::MAX
+    }
+}
+
+fn busy(group: Option<&G>, number: usize) -> Task {
+    Task {
+        group: group.cloned(),
+        number,
+        burst: u64::MAX,
+        rest: 0,
+    }
+}
+
+type Queue = RunQueue<Shared, Task>;
+
+fn add(queue: &mut Queue, task: Arc<Task>) {
+    queue.join(task.group.as_ref(), task.is_busy());
+    queue.push(task.group.clone().as_ref(), task);
+}
+
+/// Runs `tasks` on one CPU for `time` with slices of 10 ms, and returns how
+/// long each ran.
+fn run(queue: &mut Queue, tasks: Vec<Task>, time: u64) -> Vec<u64> {
+    let mut ran = std::vec![0; tasks.len()];
+    let mut asleep: Vec<(u64, Arc<Task>)> = Vec::new();
+    let mut left: Vec<u64> = tasks.iter().map(|task| task.burst).collect();
+    for task in tasks {
+        add(queue, Arc::new(task));
+    }
+    let mut now = 0;
+    while now < time {
+        let due = asleep.extract_if(.., |(at, _)| *at <= now);
+        for (_, task) in due {
+            add(queue, task);
+        }
+        let Some(task) = queue.pop() else {
+            now += MS;
+            continue;
+        };
+        let group = task.group.clone();
+        let span = left[task.number].min(10 * MS);
+        now += span;
+        ran[task.number] += span;
+        left[task.number] -= span;
+        queue.charge(group.as_ref(), span);
+        if left[task.number] == 0 {
+            left[task.number] = task.burst;
+            queue.leave(group.as_ref(), task.is_busy());
+            asleep.push((now + task.rest, task));
+        } else {
+            queue.push(group.as_ref(), task);
+        }
+    }
+    ran
+}
+
+/// Fails unless `ran` is shared as `parts`, but for a slice or two.
+#[track_caller]
+fn shared(ran: &[u64], parts: &[u64]) {
+    let (time, all): (u64, u64) = (ran.iter().sum(), parts.iter().sum());
+    for (&ran, &part) in ran.iter().zip(parts) {
+        let due = time * part / all;
+        assert!(ran.abs_diff(due) <= 25 * MS, "{ran} of {time}, not {due}");
+    }
+}
+
+#[test]
+fn tasks_outside_groups_take_turns() {
+    let mut queue = Queue::new();
+    for number in 0..3 {
+        add(&mut queue, Arc::new(busy(None, number)));
+    }
+    assert_eq!((queue.len(), queue.load()), (3, 3 << 20));
+    for turn in 0..7 {
+        let task = queue.pop().unwrap();
+        assert_eq!(task.number, turn % 3);
+        queue.charge(None, 10 * MS);
+        queue.push(None, task);
+    }
+    for _ in 0..3 {
+        queue.pop().unwrap();
+        queue.leave(None, true);
+    }
+    assert!(queue.is_empty() && queue.pop().is_none());
+    assert_eq!(queue.load(), 0);
+}
+
+#[test]
+fn weights_share_a_cpu() {
+    let (a, b) = (group(2, None, 100), group(3, None, 300));
+    let mut tasks: Vec<Task> = (0..3).map(|number| busy(Some(&a), number)).collect();
+    tasks.push(busy(Some(&b), 3));
+    tasks.push(busy(None, 4));
+    let ran = run(&mut Queue::new(), tasks, 10_000 * MS);
+    // However many tasks a group has; one outside weighs 100.
+    shared(&ran, &[1, 1, 1, 9, 3]);
+}
+
+#[test]
+fn a_group_shares_what_the_one_above_gets() {
+    let (a, b) = (group(2, None, 100), group(3, None, 100));
+    let (low, high) = (group(4, Some(&a), 100), group(5, Some(&a), 400));
+    let tasks = std::vec![
+        busy(Some(&low), 0),
+        busy(Some(&high), 1),
+        busy(Some(&b), 2),
+        // Own tasks of a group compete with those below it.
+        busy(Some(&a), 3),
+    ];
+    let ran = run(&mut Queue::new(), tasks, 10_000 * MS);
+    shared(&ran, &[1, 4, 6, 1]);
+}
+
+#[test]
+fn sleeping_saves_nothing_up() {
+    let (a, b) = (group(2, None, 100), group(3, None, 100));
+    let mut queue = Queue::new();
+    run(&mut queue, std::vec![busy(Some(&a), 0)], 5_000 * MS);
+    // `a` ran alone for long. `b`, which comes now, owes it nothing and
+    // gets no more than its half.
+    queue.pop();
+    queue.leave(Some(&a), true);
+    let ran = run(
+        &mut queue,
+        std::vec![busy(Some(&a), 0), busy(Some(&b), 1)],
+        1_000 * MS,
+    );
+    shared(&ran, &[1, 1]);
+}
+
+#[test]
+fn a_group_that_sleeps_often_gets_no_more_than_its_part() {
+    let light = group(2, None, 1);
+    let mut queue = Queue::new();
+    let naps = Task {
+        burst: 5 * MS,
+        rest: MS,
+        ..busy(Some(&light), 1)
+    };
+    let ran = run(&mut queue, std::vec![busy(None, 0), naps], 10_000 * MS);
+    assert!(ran[1] <= 10_000 * MS / 50, "{} of 10 s", ran[1] / MS);
+}
+
+#[test]
+fn a_group_weighs_where_its_tasks_are() {
+    let (a, b) = (group(2, None, 100), group(3, None, 100));
+    let mut queues = [Queue::new(), Queue::new()];
+    // Three of the tasks of `a` are elsewhere.
+    for number in 0..3 {
+        add(&mut queues[1], Arc::new(busy(Some(&a), number)));
+    }
+    let tasks = std::vec![busy(Some(&a), 0), busy(Some(&b), 1)];
+    let ran = run(&mut queues[0], tasks, 5_000 * MS);
+    shared(&ran, &[1, 4]);
+    // `a` and `b` together weigh two tasks.
+    assert_eq!(queues[0].load() + queues[1].load(), 2 << 20);
+}
+
+#[test]
+fn moving_the_load_moves_what_fits() {
+    let (light, heavy) = (group(2, None, 50), group(3, None, 400));
+    let mut queue = Queue::new();
+    for (at, number) in [(&light, 0), (&light, 1), (&heavy, 2), (&heavy, 3)] {
+        add(&mut queue, Arc::new(busy(Some(at), number)));
+    }
+    let number = |task: Option<Arc<Task>>| task.map(|task| task.number);
+    let unit = 1 << 20;
+    assert_eq!(queue.load(), unit * 9 / 2);
+    assert_eq!(number(queue.take_lighter(unit / 4, |_| true)), None);
+    let taken = queue.take_lighter(unit * 3, |task| task.number != 3);
+    assert_eq!(number(taken), Some(2));
+    assert_eq!(number(queue.take_lighter(unit, |_| true)), Some(1));
+    assert!(queue.steal(|_| true).is_some());
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.count(&light) + queue.count(&heavy), 1);
+}
+
+#[test]
+fn only_busy_tasks_are_a_load() {
+    let a = group(2, None, 100);
+    let mut queue = Queue::new();
+    for at in [None, Some(&a)] {
+        let naps = Task {
+            burst: MS,
+            ..busy(at, 0)
+        };
+        add(&mut queue, Arc::new(naps));
+    }
+    assert_eq!(queue.load(), 0);
+    assert!(queue.take_lighter(u64::MAX, |_| true).is_none());
+    // The one outside runs for longer than anybody thought.
+    queue.pop().unwrap();
+    queue.turn_busy(None);
+    assert_eq!(queue.load(), 1 << 20);
+    queue.leave(None, true);
+    assert_eq!(queue.load(), 0);
+    // An idle CPU takes whatever waits.
+    assert!(queue.steal(|_| true).is_some());
+}
+
+#[test]
+fn a_task_is_found_in_its_group_and_a_group_is_let_go() {
+    let (a, b) = (group(2, None, 100), group(3, None, 100));
+    let mut queue = Queue::new();
+    add(&mut queue, Arc::new(busy(Some(&a), 7)));
+    assert!(queue.remove(Some(&b), |_| true).is_none());
+    let found = queue.remove(Some(&a), |task| task.number == 7);
+    assert_eq!(found.map(|task| task.number), Some(7));
+    assert!(queue.is_empty());
+    queue.forget(a.id());
+    queue.forget(b.id());
+    assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 1));
+}
+
+#[test]
+fn numbers_of_the_files() {
+    let mut settings = Settings::DEFAULT;
+    assert_eq!((settings.weight(), settings.nice()), (100, 0));
+    // As Linux answers, which rounds to what it keeps.
+    for (text, weight, nice) in [
+        ("1", 1, 19),
+        ("2", 2, 18),
+        ("3", 3, 16),
+        ("50", 50, 3),
+        ("150", 150, -2),
+        ("9999", 9999, -20),
+        ("0x20", 32, 5),
+    ] {
+        settings.set_weight(text).unwrap();
+        assert_eq!((settings.weight(), settings.nice()), (weight, nice));
+    }
+    for (text, error) in [
+        ("0", Errno::ERANGE),
+        ("10001", Errno::ERANGE),
+        ("-1", Errno::EINVAL),
+        ("x", Errno::EINVAL),
+    ] {
+        assert_eq!(settings.set_weight(text), Err(error));
+    }
+    for (text, weight) in [("-20", 8668), ("-7", 479), ("1", 80), ("19", 1)] {
+        settings.set_nice(text).unwrap();
+        assert_eq!(settings.weight(), weight);
+        assert_eq!(settings.nice(), text.parse().unwrap());
+    }
+    assert_eq!(settings.set_nice("20"), Err(Errno::ERANGE));
+    assert_eq!(settings.set_nice("-21"), Err(Errno::ERANGE));
+
+    let mut limit = Limit::NONE;
+    for (text, line) in [
+        ("50000", "50000 100000\n"),
+        ("1000 1000", "1000 1000\n"),
+        ("max", "max 1000\n"),
+        ("18446744073709551615 100000", "max 100000\n"),
+        ("5000  20000 1", "5000 20000\n"),
+        ("17592186044415", "17592186044415 20000\n"),
+    ] {
+        limit = limit.parse(text).unwrap();
+        assert_eq!(limit.line(), line);
+    }
+    for text in [
+        "",
+        "x",
+        "999",
+        "5 x",
+        "-1",
+        "0x2710",
+        "5000 0x2710",
+        "1000 1000001",
+        "1000 999",
+        "max 0",
+        "17592186044416",
+    ] {
+        assert_eq!(limit.parse(text), Err(Errno::EINVAL), "{text:?}");
+    }
+}
+
+#[test]
+fn a_pool_fills_each_period() {
+    let mut pool = Pool::new();
+    let limit = Limit {
+        quota: Some(8_000),
+        period: 20_000,
+    };
+    assert!(!pool.set(limit, 100 * MS));
+    assert_eq!(pool.take(5 * MS, 100 * MS), 5 * MS);
+    assert_eq!(pool.take(5 * MS, 101 * MS), 3 * MS);
+    assert_eq!(pool.take(5 * MS, 119 * MS), 0);
+    pool.give(MS);
+    assert_eq!(pool.take(5 * MS, 119 * MS), MS);
+    // The next period, with nothing left over from this one.
+    assert_eq!(pool.take(20 * MS, 120 * MS), 8 * MS);
+    assert_eq!((pool.periods, pool.throttled_periods), (1, 0));
+    // One that nobody used does not count.
+    pool.look(141 * MS);
+    pool.look(161 * MS);
+    assert_eq!(pool.periods, 2);
+    // What is given back late does not add to a whole quota.
+    pool.give(5 * MS);
+    assert_eq!(pool.take(20 * MS, 161 * MS), 8 * MS);
+}
+
+#[test]
+fn a_pool_counts_what_had_to_stop() {
+    let mut pool = Pool::new();
+    let limit = Limit {
+        quota: Some(5_000),
+        period: 20_000,
+    };
+    pool.set(limit, 0);
+    pool.take(5 * MS, 0);
+    assert!(!pool.can_release());
+    pool.starve(0, 5 * MS);
+    pool.starve(1, 8 * MS);
+    assert_eq!(pool.end(), 20 * MS);
+    assert!(pool.is_starving() && !pool.can_release());
+    let before = pool.releases();
+    pool.look(20 * MS);
+    assert!(pool.can_release());
+    assert!(pool.release(20 * MS));
+    assert_eq!(pool.releases(), before + 1);
+    assert_eq!((pool.periods, pool.throttled_periods), (1, 1));
+    assert_eq!(pool.throttled_time, 15 * MS + 12 * MS);
+    // Periods that pass while it is stopped count each.
+    pool.starve(0, 21 * MS);
+    pool.look(85 * MS);
+    assert_eq!((pool.periods, pool.throttled_periods), (4, 4));
+    // A new limit lets everybody go on.
+    assert!(pool.set(Limit::NONE, 90 * MS));
+    assert!(!pool.is_starving());
+}

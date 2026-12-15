@@ -92,12 +92,12 @@ fn controllers_go_down_one_group_at_a_time() {
     assert_eq!(give(&mut tree, ROOT, "pids"), Err(Errno::EINVAL));
     assert_eq!(
         give(&mut tree, ROOT, ""),
-        Ok(Effect::Enabled(Controllers::NONE))
+        Ok(Effect::Control(Controllers::NONE, Controllers::NONE))
     );
     let new = Controllers::PIDS.with(Controllers::CPU);
     assert_eq!(
         give(&mut tree, ROOT, "+pids  +cpu\n"),
-        Ok(Effect::Enabled(new))
+        Ok(Effect::Control(new, Controllers::NONE))
     );
     assert_eq!(read(&tree, ROOT, File::SubtreeControl), "cpu pids\n");
     give(&mut tree, a, "+pids").unwrap();
@@ -451,4 +451,46 @@ fn counts_agree_with_the_members_whatever_happens() {
             check(&tree, &members, &charges);
         }
     }
+}
+
+#[test]
+fn the_cpu_controller_comes_and_goes() {
+    let mut tree = tree();
+    let top = make(&mut tree, ROOT, "top");
+    let low = make(&mut tree, top, "low");
+    // Every group says what it used, and only the caller knows.
+    assert_eq!(tree.read(top, File::CpuStat), Ok(None));
+    assert_eq!(tree.nearest_with(low, Controllers::CPU), None);
+    assert!(!tree.has(top, File::CpuMax));
+
+    let given = Effect::Control(Controllers::CPU, Controllers::NONE);
+    assert_eq!(give(&mut tree, ROOT, "+cpu"), Ok(given));
+    assert_eq!(tree.nearest_with(low, Controllers::CPU), Some(top));
+    assert_eq!(tree.nearest_with(ROOT, Controllers::CPU), None);
+    assert_eq!(read(&tree, top, File::CpuMax), "max 100000\n");
+    assert_eq!(
+        write(&mut tree, top, File::CpuMax, "5000 20000\n"),
+        Ok(Effect::Cpu)
+    );
+    assert_eq!(
+        write(&mut tree, top, File::CpuWeightNice, "5"),
+        Ok(Effect::Cpu)
+    );
+    assert_eq!(read(&tree, top, File::CpuWeight), "33\n");
+    assert_eq!(tree.cpu(top).limit.quota, Some(5000));
+    assert_eq!(
+        write(&mut tree, top, File::CpuWeight, "0"),
+        Err(Errno::ERANGE)
+    );
+
+    give(&mut tree, top, "+cpu").unwrap();
+    assert_eq!(tree.nearest_with(low, Controllers::CPU), Some(low));
+    assert_eq!(give(&mut tree, ROOT, "-cpu"), Err(Errno::EBUSY));
+    give(&mut tree, top, "-cpu").unwrap();
+    let taken = Effect::Control(Controllers::NONE, Controllers::CPU);
+    assert_eq!(give(&mut tree, ROOT, "-cpu"), Ok(taken));
+    // It begins again when it comes back.
+    give(&mut tree, ROOT, "+cpu").unwrap();
+    assert_eq!(tree.cpu(top), cpu::Settings::DEFAULT);
+    assert_eq!(tree.within(top), [top, low]);
 }

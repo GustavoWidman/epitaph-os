@@ -3,7 +3,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
-use super::cputime::Counter;
+use super::{cputime::Counter, group::Place};
 use crate::{
     arch::{Context, CurrentArch, TrapFrame},
     mm::stack::KernelStack,
@@ -72,6 +72,14 @@ pub struct Task {
     /// change; see `poll::block`.
     woken: AtomicBool,
     pub(super) time: Counter,
+    /// A tick found the task running since it last blocked. Changes under
+    /// the lock of the CPU the task is on.
+    pub(super) busy: AtomicBool,
+    /// The control group the task is in, if not the root.
+    place: IrqSpinLock<Option<Place>>,
+    /// Whether there is a `place`, so that a task without one takes no
+    /// lock to find out.
+    placed: AtomicBool,
     user: Option<Thread>,
 }
 
@@ -79,6 +87,12 @@ pub struct Task {
 // task, before it clears `on_cpu`, and read by the CPU that switches to it,
 // after it has seen `on_cpu` clear.
 unsafe impl Sync for Task {}
+
+impl cgroup::cpu::Task for Task {
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed)
+    }
+}
 
 impl Task {
     pub(super) fn new(
@@ -106,6 +120,9 @@ impl Task {
             kernel_stack: IrqSpinLock::new(Some(stack)),
             woken: AtomicBool::new(false),
             time: Counter::new(),
+            busy: AtomicBool::new(false),
+            place: IrqSpinLock::new(None),
+            placed: AtomicBool::new(false),
             user,
         }
     }
@@ -126,6 +143,9 @@ impl Task {
             kernel_stack: IrqSpinLock::new(None),
             woken: AtomicBool::new(false),
             time: Counter::new(),
+            busy: AtomicBool::new(false),
+            place: IrqSpinLock::new(None),
+            placed: AtomicBool::new(false),
             user: None,
         }
     }
@@ -214,6 +234,25 @@ impl Task {
 
     pub fn take_woken(&self) -> bool {
         self.woken.swap(false, Ordering::AcqRel)
+    }
+
+    /// Runs `f` on where the task is, `None` in the root. The caller has the
+    /// lock of the CPU the task is on, its `wake_lock`, or is the task.
+    pub(super) fn in_place<R>(&self, f: impl FnOnce(Option<&Place>) -> R) -> R {
+        if self.is_placed() {
+            f(self.place.lock().as_ref())
+        } else {
+            f(None)
+        }
+    }
+
+    pub(super) fn is_placed(&self) -> bool {
+        self.placed.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn change_place(&self, place: Option<Place>) {
+        self.placed.store(place.is_some(), Ordering::Relaxed);
+        *self.place.lock() = place;
     }
 
     pub(super) fn release_stack(&self) {

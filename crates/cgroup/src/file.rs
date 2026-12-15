@@ -27,6 +27,10 @@ pub enum File {
     SubtreeControl,
     Threads,
     Type,
+    CpuMax,
+    CpuStat,
+    CpuWeight,
+    CpuWeightNice,
     PidsCurrent,
     PidsEvents,
     PidsEventsLocal,
@@ -37,7 +41,7 @@ pub enum File {
 impl File {
     /// Each with its name, by which they are in order, and its permission
     /// bits.
-    const NAMED: [(File, &'static str, u32); 16] = [
+    const NAMED: [(File, &'static str, u32); 20] = [
         (File::Controllers, "cgroup.controllers", 0o444),
         (File::Events, "cgroup.events", 0o444),
         (File::Freeze, "cgroup.freeze", 0o644),
@@ -49,6 +53,10 @@ impl File {
         (File::SubtreeControl, "cgroup.subtree_control", 0o644),
         (File::Threads, "cgroup.threads", 0o644),
         (File::Type, "cgroup.type", 0o644),
+        (File::CpuMax, "cpu.max", 0o644),
+        (File::CpuStat, "cpu.stat", 0o444),
+        (File::CpuWeight, "cpu.weight", 0o644),
+        (File::CpuWeightNice, "cpu.weight.nice", 0o644),
         (File::PidsCurrent, "pids.current", 0o444),
         (File::PidsEvents, "pids.events", 0o444),
         (File::PidsEventsLocal, "pids.events.local", 0o444),
@@ -78,6 +86,7 @@ impl File {
     /// The controller the file belongs to, if not to every group.
     pub fn controller(self) -> Controllers {
         match self {
+            File::CpuMax | File::CpuWeight | File::CpuWeightNice => Controllers::CPU,
             File::PidsCurrent
             | File::PidsEvents
             | File::PidsEventsLocal
@@ -103,8 +112,11 @@ pub enum Effect {
     /// [`Tree::freezing`] may have changed.
     Freeze,
     Kill,
-    /// These were not the children's to use until now.
-    Enabled(Controllers),
+    /// The children have the first controllers from now on, and the second
+    /// ones no more.
+    Control(Controllers, Controllers),
+    /// [`Tree::cpu`] says something else.
+    Cpu,
 }
 
 impl<T: Clone> Tree<T> {
@@ -116,8 +128,8 @@ impl<T: Clone> Tree<T> {
         (id != ROOT || file.in_root()) && self.controllers(id).contains(file.controller())
     }
 
-    /// What `file` of group `id` says. `None` for the lists of members,
-    /// which the tree does not know, and `EINVAL` for a file that says
+    /// What `file` of group `id` says. `None` for the lists of members and
+    /// for what they used, which the tree does not know, and `EINVAL` for a file that says
     /// nothing.
     pub fn read(&self, id: Id, file: File) -> Result<Option<String>> {
         if !self.has(id, file) {
@@ -139,10 +151,13 @@ impl<T: Clone> Tree<T> {
             File::Kill => return Err(Errno::EINVAL),
             File::MaxDepth => limit(group.max_depth),
             File::MaxDescendants => limit(group.max_descendants),
-            File::Procs | File::Threads => return Ok(None),
+            File::Procs | File::Threads | File::CpuStat => return Ok(None),
             File::Stat => self.stat(id),
             File::SubtreeControl => group.subtree_control.line(),
             File::Type => self.kind(id).into(),
+            File::CpuMax => group.cpu.limit.line(),
+            File::CpuWeight => format!("{}\n", group.cpu.weight()),
+            File::CpuWeightNice => format!("{}\n", group.cpu.nice()),
             File::PidsCurrent => format!("{}\n", group.pids.current),
             File::PidsEvents => format!("max {}\n", group.pids.events),
             File::PidsEventsLocal => format!("max {}\n", group.pids.local_events),
@@ -202,10 +217,21 @@ impl<T: Clone> Tree<T> {
             File::MaxDepth => self.group_mut(id).max_depth = limit()?,
             File::MaxDescendants => self.group_mut(id).max_descendants = limit()?,
             File::SubtreeControl => {
-                let before = self.group(id).subtree_control;
-                self.set_subtree_control(id, text)?;
-                let new = self.group(id).subtree_control.without(before);
-                return Ok(Effect::Enabled(new));
+                let (enabled, disabled) = self.set_subtree_control(id, text)?;
+                return Ok(Effect::Control(enabled, disabled));
+            }
+            File::CpuMax => {
+                let limit = &mut self.group_mut(id).cpu.limit;
+                *limit = limit.parse(text)?;
+                return Ok(Effect::Cpu);
+            }
+            File::CpuWeight => {
+                self.group_mut(id).cpu.set_weight(text)?;
+                return Ok(Effect::Cpu);
+            }
+            File::CpuWeightNice => {
+                self.group_mut(id).cpu.set_nice(text)?;
+                return Ok(Effect::Cpu);
             }
             // Groups of threads are the one other type there is.
             File::Type if text == "threaded" => return Err(Errno::EOPNOTSUPP),
