@@ -61,7 +61,6 @@ pub struct Config {
     pub redirect: Redirect,
     pub index: bool,
     pub uuid: Uuid,
-    pub nfs_export: bool,
     pub xino: Xino,
     pub metacopy: bool,
     pub durable: Durable,
@@ -76,7 +75,6 @@ impl Config {
         redirect: Redirect::Follow,
         index: false,
         uuid: Uuid::Auto,
-        nfs_export: false,
         xino: Xino::Off,
         metacopy: false,
         durable: Durable::Auto,
@@ -128,7 +126,6 @@ struct Given {
     redirect: bool,
     metacopy: bool,
     index: bool,
-    nfs_export: bool,
 }
 
 /// How a path in an option is found.
@@ -267,8 +264,10 @@ impl Asked {
                 config.uuid = choice(&value, &choices)?;
             }
             b"nfs_export" => {
-                config.nfs_export = choice(&value, SWITCH)?;
-                self.given.nfs_export = true;
+                // The files of an overlay have no handles to give out.
+                if choice(&value, SWITCH)? {
+                    return Err(Errno::EINVAL);
+                }
             }
             b"xino" => {
                 let choices = [("off", Xino::Off), ("auto", Xino::Auto), ("on", Xino::On)];
@@ -390,23 +389,6 @@ impl Asked {
                 _ => config.redirect = Redirect::On,
             }
         }
-        if config.nfs_export && !config.index {
-            if self.upper.is_none() && config.redirect != Redirect::NoFollow {
-                config.nfs_export = false;
-            } else if given.nfs_export && given.index {
-                return Err(Errno::EINVAL);
-            } else {
-                config.index = !given.index && self.upper.is_some();
-                config.nfs_export = config.index;
-            }
-        }
-        if config.nfs_export && config.metacopy {
-            match (given.nfs_export, given.metacopy) {
-                (true, true) => return Err(Errno::EINVAL),
-                (_, true) => config.nfs_export = false,
-                _ => config.metacopy = false,
-            }
-        }
         if config.userxattr {
             let redirects = given.redirect && config.redirect != Redirect::NoFollow;
             if redirects || config.metacopy && given.metacopy {
@@ -424,8 +406,6 @@ impl Asked {
                 return Err(Errno::EPERM);
             }
         }
-        // Nothing here hands out the handles of files that it needs.
-        config.nfs_export = false;
         Ok(())
     }
 }

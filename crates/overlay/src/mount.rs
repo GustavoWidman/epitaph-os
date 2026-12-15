@@ -515,6 +515,7 @@ fn own_uuid(
         config.uuid = Uuid::Null;
         return None;
     }
+    config.uuid = Uuid::On;
     Some(uuid)
 }
 
