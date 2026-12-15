@@ -45,6 +45,8 @@ const MS_SLAVE: u64 = 1 << 19;
 const MS_SHARED: u64 = 1 << 20;
 const MS_RELATIME: u64 = 1 << 21;
 const MS_STRICTATIME: u64 = 1 << 24;
+/// For the kernel's own filesystems, which are no business of a program's.
+const MS_NOUSER: u64 = 1 << 31;
 const MS_MGC_VAL: u64 = 0xc0ed_0000;
 /// When reads count, which a remount that says nothing of it leaves alone.
 const MS_ATIME: u64 = MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME;
@@ -98,6 +100,7 @@ pub fn umount2(target: u64, flags: u32) -> Result {
     };
     let at = named(AT_FDCWD, &target, follow)?;
     let mounts = may_mount()?;
+    mounts.may_unmount(&at)?;
     may_rearrange()?;
     if flags & MNT_FORCE != 0 {
         process::cred().require_in(at.filesystem_owner(), Capability::SysAdmin)?;
@@ -133,6 +136,9 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
         address => uaccess::read_c_string(address, PAGE_SIZE)?,
     };
     let at = named(AT_FDCWD, &target, AtFlags::empty())?;
+    if flags & MS_NOUSER != 0 {
+        return Err(Errno::EINVAL);
+    }
     let mounts = may_mount()?;
     may_rearrange()?;
     let from = || named(AT_FDCWD, &read_path(source)?, AtFlags::empty());
