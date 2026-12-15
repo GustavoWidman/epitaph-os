@@ -59,6 +59,7 @@ numbers! {
     get_robust_list 274 100
     getgroups 115 158
     getitimer 36 102
+    getpgid 121 155
     getpid 39 172
     getppid 110 173
     getpriority 140 141
@@ -67,6 +68,7 @@ numbers! {
     getresuid 118 148
     getrusage 98 165
     getsockopt 55 209
+    getsid 124 156
     gettid 186 178
     gettimeofday 96 169
     getuid 102 174
