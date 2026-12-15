@@ -49,6 +49,11 @@ pub mod address_flags {
 /// route a router advertises, as Linux has them.
 pub const V6_PREFIX_METRIC: u32 = 256;
 pub const V6_ROUTER_METRIC: u32 = 1024;
+/// The most addresses an interface forms from advertised prefixes, Linux's
+/// `max_addresses`, and the most routes it takes from advertisements: any
+/// station on the link can send one.
+pub const MAX_ADVERTISED_ADDRESSES: usize = 16;
+pub const MAX_ADVERTISED_ROUTES: usize = 32;
 
 /// A link as configured.
 #[derive(Clone)]
@@ -176,7 +181,7 @@ pub struct Config {
     pub addresses: Vec<Address>,
     pub routes: route::Table,
     /// Routes a router advertised, and when they end.
-    pub timed_routes: Vec<(Route, net::Instant)>,
+    pub timed_routes: Vec<(Route, Option<net::Instant>)>,
 }
 
 /// Where packets to a destination go, as the route says.
@@ -294,7 +299,7 @@ impl Config {
                 .filter(|_| address.flags & address_flags::DEPRECATED == 0);
             address.valid_until.into_iter().chain(preferred)
         });
-        let routes = self.timed_routes.iter().map(|&(_, at)| at);
+        let routes = self.timed_routes.iter().filter_map(|&(_, at)| at);
         addresses.chain(routes).min()
     }
 }
@@ -621,8 +626,7 @@ impl Draft {
             protocol: protocol::RA,
             scope: scope::UNIVERSE,
         };
-        let lifetime = Duration::from_secs(u64::from(advert.lifetime));
-        self.set_timed_route(default, (advert.lifetime > 0).then(|| now + lifetime));
+        self.set_timed_route(default, u32::from(advert.lifetime), now);
         for prefix in &advert.prefixes {
             let addr = IpAddr::V6(prefix.prefix);
             if prefix.prefix.is_multicast() || scope_of(addr) == scope::LINK || prefix.len > 128 {
@@ -644,7 +648,7 @@ impl Draft {
                     protocol: protocol::KERNEL,
                     scope: scope::UNIVERSE,
                 };
-                self.set_timed_route(route, (prefix.valid > 0).then_some(valid).flatten());
+                self.set_timed_route(route, prefix.valid, now);
                 if prefix.valid == 0 {
                     continue;
                 }
@@ -672,6 +676,14 @@ impl Draft {
                     self.changes.push(Change::NewAddress(address));
                 }
             } else if prefix.valid > 0 {
+                let formed_before = self
+                    .config
+                    .addresses_of(index)
+                    .filter(|a| a.addr.is_ipv6() && a.flags & address_flags::PERMANENT == 0)
+                    .count();
+                if formed_before >= MAX_ADVERTISED_ADDRESSES {
+                    continue;
+                }
                 let address = Address {
                     ifindex: index,
                     addr: formed,
@@ -691,9 +703,9 @@ impl Draft {
         }
     }
 
-    /// Puts `route` in the table until `until`, or for good; `None` with a
-    /// zero lifetime removes it.
-    fn set_timed_route(&mut self, route: Route, until: Option<net::Instant>) {
+    /// Puts an advertised `route` in the table for `seconds` from `now`, for
+    /// good when they are all ones; none removes it.
+    fn set_timed_route(&mut self, route: Route, seconds: u32, now: net::Instant) {
         let mut selector = Selector::new(route.table, route.dst);
         selector.oif = Some(route.oif);
         selector.gateway = route.gateway;
@@ -703,19 +715,20 @@ impl Draft {
             .timed_routes
             .retain(|(timed, _)| !selector.matches(timed));
         let present = self.config.routes.iter().any(|r| selector.matches(r));
-        match until {
-            Some(until) => {
-                if !present {
-                    self.add_kernel_route(route);
-                }
-                self.config.timed_routes.push((route, until));
+        if seconds == 0 {
+            if present {
+                let _ = self.delete_route(&selector);
             }
-            None => {
-                if present {
-                    let _ = self.delete_route(&selector);
-                }
-            }
+            return;
         }
+        if !present {
+            let learned = self.config.timed_routes.iter();
+            if learned.filter(|(r, _)| r.oif == route.oif).count() >= MAX_ADVERTISED_ROUTES {
+                return;
+            }
+            self.add_kernel_route(route);
+        }
+        self.config.timed_routes.push((route, until(now, seconds)));
     }
 
     /// Ends what was advertised until `now`: addresses whose valid
@@ -744,11 +757,11 @@ impl Draft {
             .config
             .timed_routes
             .iter()
-            .filter(|&&(_, until)| until <= now)
+            .filter(|(_, until)| until.is_some_and(|until| until <= now))
             .map(|&(route, _)| route)
             .collect();
         for route in ended {
-            self.set_timed_route(route, None);
+            self.set_timed_route(route, 0, now);
         }
     }
 }
