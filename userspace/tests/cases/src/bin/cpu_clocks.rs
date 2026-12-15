@@ -237,11 +237,20 @@ fn others() {
 /// The clocks are as fine as they say, also while a thread runs.
 fn resolutions() {
     for id in [CLOCK_PROCESS, CLOCK_THREAD] {
-        let reads: Vec<_> = (0..100).map(|_| clock(id)).collect();
-        expect(reads.is_sorted(), true, "a clock that never goes back");
-        // Linux may read the same time twice.
-        let steps = reads.windows(2).filter(|two| two[0] < two[1]).count();
-        expect(steps > 50, true, &format!("{steps} steps of a clock"));
+        // Linux may read the same time over and over until the next tick, so
+        // the reads go on until they saw enough of the short steps.
+        let start = Instant::now();
+        let mut last = clock(id);
+        let mut steps = 0;
+        while steps < 50 {
+            let time = clock(id);
+            expect(time >= last, true, "a clock that never goes back");
+            steps += usize::from(time > last && time - last < ms(1));
+            last = time;
+            if start.elapsed() > ms(4000) {
+                fail(format!("{steps} short steps of a clock in 4 s"));
+            }
+        }
     }
     let resolution = |id: i32| {
         let mut spec = [-1i64; 2];
