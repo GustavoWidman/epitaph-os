@@ -27,6 +27,7 @@ use crate::disk::{
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 use crate::net::Card;
+use crate::utils::copy_file;
 
 /// How long a machine may take to finish printing after a fatal line, and to
 /// list its tasks.
@@ -168,15 +169,19 @@ impl Session {
             let faults = spare_faults_path(boot.target);
             let mut drives = Vec::new();
             if image.has_spare() {
-                copy(&spare_image_path(boot.target), &spare)?;
+                copy_file(&spare_image_path(boot.target), &spare)?;
                 drives.push(Drive {
                     id: "spare",
                     image: &spare,
                     faults: Some(&faults),
                     boots: false,
+                    flushes: false,
                 });
             }
-            drives.push(data_drive(&disk));
+            drives.push(Drive {
+                flushes: image == Image::Bench,
+                ..data_drive(&disk)
+            });
             disks = drive_args(boot.disk, &drives)?;
         }
         let card = host.as_ref().map(Host::card);
@@ -606,29 +611,18 @@ pub(super) fn data_drive(image: &Path) -> Drive<'_> {
         image,
         faults: None,
         boots: false,
+        flushes: false,
     }
 }
 
 /// A copy of the disk image `from` in `work_dir`, for `boot` alone to write.
 pub(super) fn copy_disk(boot: &Boot, from: &Path, work_dir: &Path) -> Result<PathBuf, String> {
     let disk = work_dir.join(DISK);
-    copy(from, &disk)?;
+    copy_file(from, &disk)?;
     if boot.disk.logical_block() != 512 {
         disk::write_table(&disk, boot.disk.logical_block())?;
     }
     Ok(disk)
-}
-
-/// Copies `from` to `to`, which clones the file where the host filesystem
-/// can.
-fn copy(from: &Path, to: &Path) -> Result<(), String> {
-    fs::copy(from, to).map(drop).map_err(|err| {
-        format!(
-            "failed to copy {} to {}: {err}",
-            from.display(),
-            to.display()
-        )
-    })
 }
 
 fn or_unreported(why: &str) -> &str {

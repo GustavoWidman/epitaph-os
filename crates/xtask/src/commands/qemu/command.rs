@@ -95,6 +95,7 @@ pub(super) fn run_qemu(
                 image: &runtime_image,
                 faults: None,
                 boots: true,
+                flushes: true,
             };
             drive_args(device, &[boot])?
         }

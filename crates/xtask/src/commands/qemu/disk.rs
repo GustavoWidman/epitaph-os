@@ -45,6 +45,10 @@ pub(crate) struct Drive<'a> {
     pub(crate) faults: Option<&'a Path>,
     /// Whether the firmware boots from it.
     pub(crate) boots: bool,
+    /// Whether a flush takes what the machine wrote to the host's disk. It is
+    /// in the host's cache without one, which outlives QEMU, however QEMU
+    /// ends.
+    pub(crate) flushes: bool,
 }
 
 /// `drives`, each on a `device` of its own, in the order a kernel finds
@@ -61,9 +65,13 @@ pub(crate) fn drive_args(device: DiskDevice, drives: &[Drive]) -> Result<Vec<Str
             file = format!("blkdebug:{}:{file}", path_as_str(faults)?);
         }
         let id = drive.id;
+        let flush = match drive.flushes {
+            true => "",
+            false => ",cache.no-flush=on",
+        };
         add(
             "-drive",
-            format!("if=none,id={id},format=raw,discard=unmap,file={file}"),
+            format!("if=none,id={id},format=raw,discard=unmap{flush},file={file}"),
         );
         let model = match device {
             DiskDevice::VirtioBlk => "virtio-blk-pci".to_string(),
@@ -109,6 +117,7 @@ mod tests {
             image: Path::new("disk.img"),
             faults: None,
             boots,
+            flushes: true,
         }
     }
 
