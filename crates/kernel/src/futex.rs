@@ -12,7 +12,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use abi::Errno;
+use abi::{futex::*, Errno, Pod};
 
 use crate::{
     mm::VirtAddr,
@@ -145,6 +145,64 @@ pub fn wait(
     }
 }
 
+/// A word that `wait_any` waits on.
+pub struct Wanted {
+    pub address: u64,
+    pub key: Key,
+    pub expected: u32,
+}
+
+/// `futex_waitv`: sleeps while every word holds what is expected of it,
+/// until one is woken, `deadline`, or a signal. Returns the index of one that
+/// was woken.
+pub fn wait_any(words: &[Wanted], deadline: Deadline) -> Result<u64, Errno> {
+    let mut tickets: Vec<Arc<Ticket>> = Vec::with_capacity(words.len());
+    // Takes every ticket back, so that nobody can wake another, and returns
+    // the last that was woken.
+    let leave = |tickets: &[Arc<Ticket>]| {
+        let mut last = None;
+        for (index, ticket) in tickets.iter().enumerate() {
+            if !dequeue(ticket) {
+                last = Some(index as u64);
+            }
+        }
+        last
+    };
+    for word in words {
+        let bucket = word.key.bucket();
+        let ticket = Arc::new(Ticket {
+            task: sched::current(),
+            bucket: AtomicUsize::new(bucket),
+            queued: AtomicBool::new(true),
+        });
+        let mut waiters = WAITERS[bucket].lock();
+        let holds = read_word(word.address).and_then(|value| match value == word.expected {
+            true => Ok(()),
+            false => Err(Errno::EAGAIN),
+        });
+        if let Err(error) = holds {
+            drop(waiters);
+            return leave(&tickets).ok_or(error);
+        }
+        waiters.push(Waiter {
+            key: word.key,
+            bitset: MATCH_ANY,
+            ticket: ticket.clone(),
+        });
+        drop(waiters);
+        tickets.push(ticket);
+    }
+    wall::sleep_until_woken(deadline, || {
+        let woken = |ticket: &Arc<Ticket>| !ticket.queued.load(Ordering::Acquire);
+        tickets.iter().any(woken) || signal::pending()
+    });
+    match leave(&tickets) {
+        Some(index) => Ok(index),
+        None if signal::pending() => Err(signal::interrupted(Restart::Sys)),
+        None => Err(Errno::ETIMEDOUT),
+    }
+}
+
 /// Takes a waiter that stopped waiting out of its bucket, and reports
 /// whether it was still there, which means no wake took it.
 fn dequeue(ticket: &Arc<Ticket>) -> bool {
@@ -256,4 +314,63 @@ pub fn wake_address(mm: &Arc<Mm>, address: u64, count: u32) {
     if let Ok(key) = key(mm, address, false) {
         let _ = wake(key, count, MATCH_ANY);
     }
+}
+
+/// Lets go of the futexes that thread `tid` holds and has on the robust list
+/// at `head` in `mm`, as it will not come back to them: marks each as left
+/// by its owner and wakes a thread that waits for it, which then repairs
+/// what the futex protects. The list is user memory and may say anything.
+pub fn leave_robust(mm: &Arc<Mm>, tid: u32, head: u64) {
+    // An entry's lowest bit says that the kernel hands the futex over
+    // itself, which a thread cannot ask for here.
+    let entry = |pointer: u64| pointer & !1;
+    let Some(list) = read_in::<RobustListHead>(mm, head) else {
+        return;
+    };
+    let futex = |entry: u64| entry.wrapping_add_signed(list.futex_offset);
+    let pending = entry(list.list_op_pending);
+    let mut at = entry(list.list);
+    for _ in 0..ROBUST_LIST_LIMIT {
+        if at == head {
+            break;
+        }
+        // Whoever gets the futex may take the entry apart.
+        let next = read_in::<u64>(mm, at);
+        if at != pending {
+            leave_word(mm, tid, futex(at), false);
+        }
+        let Some(next) = next else {
+            return;
+        };
+        at = entry(next);
+    }
+    if pending != 0 {
+        leave_word(mm, tid, futex(pending), true);
+    }
+}
+
+/// Lets go of the futex at `address` if `tid` holds it. While it was being
+/// `changed`, the thread may have let go of it but woken nobody.
+fn leave_word(mm: &Arc<Mm>, tid: u32, address: u64, changed: bool) {
+    if !address.is_multiple_of(4) {
+        return;
+    }
+    let left = |word: u32| {
+        let held = word & FUTEX_TID_MASK == tid;
+        held.then_some(word & FUTEX_WAITERS | FUTEX_OWNER_DIED)
+    };
+    let word = mm.with_faults(|space| space.update_word(VirtAddr::new(address), left));
+    match word {
+        Ok(Ok(word)) if word & FUTEX_WAITERS != 0 => wake_address(mm, address, 1),
+        Ok(Err(0)) if changed => wake_address(mm, address, 1),
+        _ => {}
+    }
+}
+
+fn read_in<T: Pod>(mm: &Arc<Mm>, address: u64) -> Option<T> {
+    let mut bytes = [0; size_of::<RobustListHead>()];
+    let bytes = &mut bytes[..size_of::<T>()];
+    mm.with_faults(|space| space.copy_from_user(VirtAddr::new(address), bytes))
+        .ok()?;
+    T::read_from(bytes)
 }

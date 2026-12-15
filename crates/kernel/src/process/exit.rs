@@ -42,6 +42,10 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         let thread = current.thread();
         let process = thread.process().clone();
         let mm = thread.resources.lock().mm.clone();
+        let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
+        if let (Some(mm), true) = (&mm, robust_list != 0) {
+            futex::leave_robust(mm, thread.tid() as u32, robust_list);
+        }
         let clear_child_tid = thread.clear_child_tid.swap(0, Ordering::Relaxed);
         if let (Some(mm), true) = (&mm, clear_child_tid != 0) {
             let cleared = mm.with(|space| {

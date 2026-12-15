@@ -13,7 +13,7 @@ use super::{
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded},
-    fs,
+    fs, futex,
     mm::user::{layout::Layout, FileObject, MemoryObject},
     sched::Task,
 };
@@ -74,6 +74,10 @@ pub fn execve(
         process.cap_stack_limit();
     }
 
+    let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
+    if robust_list != 0 {
+        futex::leave_robust(&thread.mm(), thread.tid() as u32, robust_list);
+    }
     let mm = Mm::new(image.address_space);
     mm.activate();
     let (old, files) = {
@@ -102,7 +106,6 @@ pub fn execve(
     }
     thread.with_signals(|signals| signals.altstack = super::NO_ALTSTACK);
     thread.set_clear_child_tid(0);
-    thread.set_robust_list(0);
     thread.finish_vfork();
     thread.set_comm(path.rsplit(|&byte| byte == b'/').next().unwrap_or(path));
     let fresh = CurrentArch::new_user_context();
