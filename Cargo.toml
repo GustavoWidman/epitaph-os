@@ -11,6 +11,7 @@ members = [
   "crates/kernel",
   "crates/loader",
   "crates/net",
+  "crates/nvme",
   "crates/scsi",
   "crates/tty",
   "crates/vfs",
