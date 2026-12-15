@@ -40,13 +40,23 @@ stream() {
     mkdir -p /run
     ip netns exec $to iperf3 --server --one-off --daemon --bind $address \
         --pidfile /run/iperf3-$to || fail "no iperf3 in $to"
-    for i in $(seq 50); do
-        [ -z "$(ip netns exec $to ss -Htln sport = 5201)" ] || break
-        sleep 0.1
-    done
+    listens $to yes
     result=$(ip netns exec $from iperf3 --client $address --time 1 --format M "$@") \
         || fail "$name: $result"
     result=$(echo "$result" | sed -n 's/.* \([0-9.]*\) MBytes\/sec .*receiver/\1/p')
     [ -n "$result" ] || fail "$name moved nothing"
     echo "bench $name $result MiB/s" > /dev/console
+    # The next one must not reach this server on its way out.
+    listens $to ""
+}
+# Waits until an iperf3 listens in namespace `$1`, or none does if `$2` is
+# empty.
+listens() {
+    local i found
+    for i in $(seq 50); do
+        found=$(ip netns exec $1 ss -Htln sport = 5201)
+        [ "${found:+yes}" != "$2" ] || return 0
+        sleep 0.1
+    done
+    fail "iperf3 in $1: '$found'"
 }
