@@ -41,7 +41,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
-use ::cred::Cred;
+use ::cred::{Cred, UserNs};
 use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use vfs::{FdTable, FsContext, PollEvents, PollHead, Watcher};
 
@@ -296,6 +296,9 @@ pub struct Process {
     group: IrqSpinLock<Group>,
     /// The first thread's credentials.
     cred: IrqSpinLock<Arc<Cred>>,
+    /// The user namespace its program was started in, which guards the
+    /// program's memory once it may not be dumped.
+    program_ns: IrqSpinLock<UserNs>,
     personality: IrqSpinLock<Personality>,
     rlimits: IrqSpinLock<[Rlimit; RLIMIT_COUNT]>,
     /// Shared with other processes only through `CLONE_SIGHAND` without
@@ -346,6 +349,7 @@ struct Birth {
     exit_signal: Option<Signal>,
     group: Group,
     cred: Arc<Cred>,
+    program_ns: UserNs,
     personality: Personality,
     rlimits: [Rlimit; RLIMIT_COUNT],
     signal_handlers: Arc<SignalHandlers>,
@@ -380,6 +384,7 @@ impl Process {
             exit_signal,
             group,
             cred,
+            program_ns,
             personality,
             rlimits,
             signal_handlers,
@@ -395,6 +400,7 @@ impl Process {
             }),
             group: IrqSpinLock::new(group),
             cred: IrqSpinLock::new(cred),
+            program_ns: IrqSpinLock::new(program_ns),
             personality: IrqSpinLock::new(personality),
             rlimits: IrqSpinLock::new(rlimits),
             signal_handlers: IrqSpinLock::new(signal_handlers),

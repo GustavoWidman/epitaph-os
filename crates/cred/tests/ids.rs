@@ -1,7 +1,7 @@
 //! The calls that change ids, as tables of who may go where.
 
 use abi::Errno;
-use cred::{CapSet, Capability, Cred, Securebits};
+use cred::{CapSet, Capability, Cred, Securebits, UserNs};
 
 /// Real, effective, saved and filesystem user ids.
 type Ids = [u32; 4];
@@ -245,8 +245,11 @@ fn who_may_act_on_whom() {
     assert!(alice.may_signal(&alice) && !alice.may_signal(&bob) && root.may_signal(&bob));
     assert!(alice.may_limit(&alice) && !alice.may_limit(&bob) && root.may_limit(&bob));
     assert!(alice.may_schedule(&alice) && !alice.may_schedule(&root));
-    assert!(alice.may_inspect(&alice, true) && !alice.may_inspect(&bob, true));
-    assert!(!alice.may_inspect(&alice, false) && root.may_inspect(&alice, false));
+    assert!(alice.may_inspect(&alice, None) && !alice.may_inspect(&bob, None));
+    assert!(
+        !alice.may_inspect(&alice, Some(&UserNs::INITIAL))
+            && root.may_inspect(&alice, Some(&UserNs::INITIAL))
+    );
 
     // A set-user-ID program alice runs: she may signal it, since it is
     // hers, but neither look into it nor limit it.
@@ -254,7 +257,7 @@ fn who_may_act_on_whom() {
     setuid.euid = 1001;
     setuid.suid = 1001;
     assert!(alice.may_signal(&setuid));
-    assert!(!alice.may_inspect(&setuid, true) && !alice.may_limit(&setuid));
+    assert!(!alice.may_inspect(&setuid, None) && !alice.may_limit(&setuid));
     // Bob may not signal it either, though it acts as him.
     assert!(bob.may_signal(&setuid), "the saved id is his");
     setuid.suid = 1000;
@@ -263,5 +266,5 @@ fn who_may_act_on_whom() {
     // One that holds capabilities its user lacks stays closed to them.
     let mut capable = alice.clone();
     capable.permitted = CapSet::of(&[Capability::NetRaw]);
-    assert!(!alice.may_inspect(&capable, true));
+    assert!(!alice.may_inspect(&capable, None));
 }

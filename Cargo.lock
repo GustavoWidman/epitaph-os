@@ -190,6 +190,7 @@ name = "cred"
 version = "0.66.0"
 dependencies = [
  "abi",
+ "spin",
 ]
 
 [[package]]

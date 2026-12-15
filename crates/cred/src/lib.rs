@@ -8,6 +8,11 @@
 //!
 //! The kernel asks [`Cred::capable`] wherever Linux asks for a capability;
 //! nothing compares a user id with 0 to find out whether it is privileged.
+//! That answer is about the whole system. Over what belongs to one user
+//! namespace the question is [`Cred::capable_in`], and
+//! [`Cred::capable_over_file`] for a file.
+//!
+//! Every id is as the initial user namespace has it; see [`UserNs`].
 
 #![no_std]
 
@@ -15,14 +20,20 @@ extern crate alloc;
 
 mod caps;
 mod exec;
+mod idmap;
 mod ids;
+mod quota;
 mod sets;
+mod user_ns;
 
 use alloc::sync::Arc;
 
 pub use self::caps::{CapSet, Capability, FileCaps, FILE_CAPS_XATTR, LAST_CAP};
 pub use self::exec::{ExecFile, Executed};
+pub use self::idmap::{Extent, IdMap};
+pub use self::quota::NsKind;
 pub use self::sets::{Ambient, Securebits};
+pub use self::user_ns::{IdKind, NsCount, UserNs, OVERFLOW_ID};
 
 pub type Result<T> = core::result::Result<T, abi::Errno>;
 
@@ -55,6 +66,8 @@ pub struct Cred {
     /// What `execve` of a file without privileges keeps.
     pub ambient: CapSet,
     pub securebits: Securebits,
+    /// What the ids are named in, and what the capabilities hold over.
+    pub user_ns: UserNs,
 }
 
 impl Cred {
@@ -86,14 +99,27 @@ impl Cred {
             bounding: CapSet::FULL,
             ambient: CapSet::EMPTY,
             securebits: Securebits::default(),
+            user_ns: UserNs::INITIAL,
         }
     }
 
+    /// Whether the thread has `capability` over the whole system, which
+    /// nobody in a user namespace of its own has.
+    #[inline]
     pub fn capable(&self, capability: Capability) -> bool {
-        self.effective.has(capability)
+        self.effective.has(capability) && self.user_ns.is_initial()
     }
 
-    /// `EPERM` unless the thread has `capability` in effect.
+    /// `EPERM` unless the thread has `capability` in its own namespace.
+    fn require_here(&self, capability: Capability) -> Result<()> {
+        if self.effective.has(capability) {
+            Ok(())
+        } else {
+            Err(abi::Errno::EPERM)
+        }
+    }
+
+    /// `EPERM` unless [`Cred::capable`] holds.
     pub fn require(&self, capability: Capability) -> Result<()> {
         if self.capable(capability) {
             Ok(())
@@ -119,7 +145,7 @@ impl Cred {
         cred.fsuid = self.uid;
         cred.fsgid = self.gid;
         if !self.securebits.has(Securebits::NO_SETUID_FIXUP) {
-            cred.effective = if self.uid == 0 {
+            cred.effective = if self.is_root(self.uid) {
                 self.permitted
             } else {
                 CapSet::EMPTY
@@ -129,15 +155,18 @@ impl Cred {
     }
 
     /// Whether the caller may look into a process with credentials
-    /// `target`, whose memory may be dumped when `dumpable`, as
-    /// `ptrace_may_access` says for the reads of `/proc/<pid>`.
-    pub fn may_inspect(&self, target: &Cred, dumpable: bool) -> bool {
-        if self.capable(Capability::SysPtrace) {
-            return true;
-        }
+    /// `target`, as `ptrace_may_access` says for the reads of
+    /// `/proc/<pid>`. A process whose memory may not be dumped is `guarded`
+    /// by the user namespace its program started in, and takes
+    /// `CAP_SYS_PTRACE` over that one whoever it is now.
+    pub fn may_inspect(&self, target: &Cred, guarded: Option<&UserNs>) -> bool {
+        let tracer = |ns: &UserNs| self.capable_in(ns, Capability::SysPtrace);
         let same_user = [target.uid, target.euid, target.suid] == [self.fsuid; 3];
         let same_group = [target.gid, target.egid, target.sgid] == [self.fsgid; 3];
-        same_user && same_group && dumpable && target.permitted.is_subset(self.effective)
+        let no_stronger =
+            target.user_ns == self.user_ns && target.permitted.is_subset(self.effective);
+        let allowed = same_user && same_group && no_stronger || tracer(&target.user_ns);
+        allowed && guarded.is_none_or(tracer)
     }
 
     /// Whether the caller may signal a process with credentials `target`.
@@ -145,7 +174,7 @@ impl Cred {
         [target.uid, target.suid]
             .iter()
             .any(|&id| id == self.euid || id == self.uid)
-            || self.capable(Capability::Kill)
+            || self.capable_in(&target.user_ns, Capability::Kill)
     }
 
     /// Whether the caller may read and set the resource limits of a
@@ -153,13 +182,14 @@ impl Cred {
     pub fn may_limit(&self, target: &Cred) -> bool {
         let same_user = [target.uid, target.euid, target.suid] == [self.uid; 3];
         let same_group = [target.gid, target.egid, target.sgid] == [self.gid; 3];
-        same_user && same_group || self.capable(Capability::SysResource)
+        same_user && same_group || self.capable_in(&target.user_ns, Capability::SysResource)
     }
 
     /// Whether the caller may change how a thread with credentials
     /// `target` is scheduled.
     pub fn may_schedule(&self, target: &Cred) -> bool {
-        [target.uid, target.euid].contains(&self.euid) || self.capable(Capability::SysNice)
+        [target.uid, target.euid].contains(&self.euid)
+            || self.capable_in(&target.user_ns, Capability::SysNice)
     }
 
     /// Whether going from `self` to `new` gains or changes who the process
@@ -170,6 +200,22 @@ impl Cred {
             || self.egid != new.egid
             || self.fsuid != new.fsuid
             || self.fsgid != new.fsgid
-            || !new.permitted.is_subset(self.permitted)
+            || !self.covers(new)
+    }
+
+    /// Whether `self` may do all that `new` may: the same or less in the
+    /// same namespace, or anything in one that is made by `self`.
+    fn covers(&self, new: &Cred) -> bool {
+        if self.user_ns == new.user_ns {
+            return new.permitted.is_subset(self.permitted);
+        }
+        let mut at = &new.user_ns;
+        while let Some(parent) = at.parent() {
+            if *parent == self.user_ns && at.owner() == self.euid {
+                return true;
+            }
+            at = parent;
+        }
+        false
     }
 }

@@ -172,6 +172,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             exit_signal,
             group: parent.group(),
             cred: cred.clone(),
+            program_ns: parent.program_ns.lock().clone(),
             personality: parent.personality(),
             rlimits: *parent.rlimits.lock(),
             signal_handlers: handlers,

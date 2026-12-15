@@ -17,6 +17,7 @@ fn file_caps(permitted: CapSet, inheritable: CapSet, effective: bool) -> ExecFil
             permitted,
             inheritable,
             effective,
+            root: 0,
         }),
         ..ExecFile::default()
     }
@@ -318,6 +319,7 @@ fn file_capability_attributes() {
             permitted: NET_RAW | CapSet::of(&[Capability::CheckpointRestore]),
             inheritable: NET_BIND,
             effective: true,
+            root: 0,
         })
     );
     assert!(FileCaps::is_settable(&v2));
@@ -326,9 +328,9 @@ fn file_capability_attributes() {
     assert!(!FileCaps::is_settable(&v1));
     let v3 = words(&[0x0300_0000, 1 << 13, 0, 0, 0, 0]);
     assert_eq!(FileCaps::parse(&v3).unwrap().permitted, NET_RAW);
-    // Another namespace's root, and shapes no revision has.
+    let other_root = words(&[0x0300_0000, 1 << 13, 0, 0, 0, 1000]);
+    assert_eq!(FileCaps::parse(&other_root).unwrap().root, 1000);
     for bad in [
-        words(&[0x0300_0000, 1 << 13, 0, 0, 0, 1000]),
         words(&[0x0200_0000, 1 << 13, 0, 0]),
         words(&[0x0400_0000, 1 << 13, 0, 0, 0]),
         words(&[0x0200_0000, 1 << 13, 0, 0, 0, 0]),

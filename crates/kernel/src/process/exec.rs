@@ -2,7 +2,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{cell::Cell, sync::atomic::Ordering};
 
 use abi::{AtFlags, Errno, Signal, AT_FDCWD};
-use cred::{Cred, Executed, FileCaps, FILE_CAPS_XATTR};
+use cred::{Cred, Executed, FileCaps, UserNs, FILE_CAPS_XATTR};
 use vfs::{Access, Caller, MountFlags, OpenFile, S_ISGID, S_ISUID};
 
 use super::{
@@ -70,6 +70,11 @@ pub fn execve(
         let mut resources = thread.resources.lock();
         resources.fs = resources.fs.as_ref().map(|fs| Arc::new(fs.fork()));
     }
+    *process.program_ns.lock() = if readable {
+        cred.user_ns.clone()
+    } else {
+        UserNs::INITIAL
+    };
     thread.set_cred(cred);
     if secure {
         process.cap_stack_limit();
@@ -228,7 +233,8 @@ fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Exec
             .inode()
             .getxattr(FILE_CAPS_XATTR)
             .ok()
-            .and_then(|data| FileCaps::parse(&data));
+            .and_then(|data| FileCaps::parse(&data))
+            .filter(|caps| caps.holds_in(&cred.user_ns));
         program.shared_fs = shares_fs(thread);
     }
     cred.exec(&program)

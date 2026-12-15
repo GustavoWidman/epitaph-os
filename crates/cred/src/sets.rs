@@ -62,7 +62,7 @@ impl Cred {
         inheritable: CapSet,
         permitted: CapSet,
     ) -> Result<()> {
-        let inheritable_allowed = self.capable(Capability::Setpcap)
+        let inheritable_allowed = self.effective.has(Capability::Setpcap)
             || inheritable.is_subset(self.inheritable | self.permitted);
         if !inheritable_allowed
             || !inheritable.is_subset(self.inheritable | self.bounding)
@@ -81,7 +81,7 @@ impl Cred {
 
     /// `PR_CAPBSET_DROP`.
     pub fn drop_bounding(&mut self, capability: u64) -> Result<()> {
-        self.require(Capability::Setpcap)?;
+        self.require_here(Capability::Setpcap)?;
         let capability = CapSet::single(capability).ok_or(Errno::EINVAL)?;
         self.bounding = self.bounding & !capability;
         Ok(())
@@ -126,7 +126,7 @@ impl Cred {
             return Err(Errno::EPERM);
         }
         if (old ^ new) & !Securebits::UNPRIVILEGED != 0 || old == new {
-            self.require(Capability::Setpcap)?;
+            self.require_here(Capability::Setpcap)?;
         }
         self.securebits.0 = new;
         Ok(())

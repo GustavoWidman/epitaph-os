@@ -1,6 +1,9 @@
 //! Capabilities, sets of them, and the ones a file carries.
 
+use alloc::vec::Vec;
 use core::ops::{BitAnd, BitOr, Not};
+
+use crate::UserNs;
 
 /// The privileges root's power is split into, by Linux's numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +152,19 @@ impl Not for CapSet {
     }
 }
 
+/// The attribute `data` of revision 2 or 3 for the root `root`: the former
+/// for the initial namespace's.
+fn with_root(data: &[u8], root: u32) -> Vec<u8> {
+    let mut data = data.to_vec();
+    data.truncate(20);
+    let revision = if root == 0 { REVISION_2 } else { REVISION_3 };
+    data[3] = (revision >> 24) as u8;
+    if root != 0 {
+        data.extend_from_slice(&root.to_le_bytes());
+    }
+    data
+}
+
 /// The extended attribute that holds a file's capabilities.
 pub const FILE_CAPS_XATTR: &[u8] = b"security.capability";
 
@@ -159,6 +175,9 @@ pub struct FileCaps {
     pub inheritable: CapSet,
     /// The program starts with what it is permitted in effect.
     pub effective: bool,
+    /// The user that is root where they hold, as the initial user namespace
+    /// has it.
+    pub root: u32,
 }
 
 const REVISION_MASK: u32 = 0xff00_0000;
@@ -168,9 +187,8 @@ const REVISION_3: u32 = 0x0300_0000;
 const FLAG_EFFECTIVE: u32 = 1;
 
 impl FileCaps {
-    /// Reads a `struct vfs_cap_data` of any revision. `None` for one that
-    /// grants nothing here: a malformed one, or one for the root of
-    /// another user namespace.
+    /// Reads a `struct vfs_cap_data` of any revision. `None` for a malformed
+    /// one, which grants nothing.
     pub fn parse(data: &[u8]) -> Option<FileCaps> {
         let word = |index: usize| {
             let bytes = data.get(index * 4..index * 4 + 4)?;
@@ -180,7 +198,7 @@ impl FileCaps {
         let (words, high) = match magic & REVISION_MASK {
             REVISION_1 => (3, false),
             REVISION_2 => (5, true),
-            REVISION_3 if word(5)? == 0 => (6, true),
+            REVISION_3 => (6, true),
             _ => return None,
         };
         if data.len() != words * 4 {
@@ -196,7 +214,46 @@ impl FileCaps {
             permitted: set(1)?,
             inheritable: set(2)?,
             effective: magic & FLAG_EFFECTIVE != 0,
+            root: if words == 6 { word(5)? } else { 0 },
         })
+    }
+
+    /// Whether the capabilities hold for members of `ns`: their root is
+    /// user 0 there, or in a namespace above.
+    pub fn holds_in(&self, ns: &UserNs) -> bool {
+        let mut at = Some(ns);
+        while let Some(ns) = at {
+            if ns.local_uid(self.root) == Some(0) {
+                return true;
+            }
+            at = ns.parent();
+        }
+        false
+    }
+
+    /// The attribute `data`, which [`FileCaps::is_settable`] takes, as a
+    /// file keeps it when a member of `ns` sets it: for the root it names
+    /// there, which is the user 0 of `ns` if it names none. `EINVAL` for a
+    /// root without a name.
+    pub fn from_member(data: &[u8], ns: &UserNs) -> crate::Result<Vec<u8>> {
+        let root = data.get(20..24).map_or(0, |bytes| {
+            u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+        });
+        let root = ns.global_uid(root).ok_or(abi::Errno::EINVAL)?;
+        Ok(with_root(data, root))
+    }
+
+    /// The attribute `data` of a file as a member of `ns` reads it.
+    /// `EOVERFLOW` for one whose root is none to it.
+    pub fn for_member(data: Vec<u8>, ns: &UserNs) -> crate::Result<Vec<u8>> {
+        let Some(caps) = FileCaps::parse(&data) else {
+            return Ok(data);
+        };
+        match ns.local_uid(caps.root) {
+            Some(root) if root != 0 => Ok(with_root(&data, root)),
+            _ if caps.holds_in(ns) => Ok(with_root(&data, 0)),
+            _ => Err(abi::Errno::EOVERFLOW),
+        }
     }
 
     /// Whether `setxattr` takes `data` as an attribute: revision 2 or 3
