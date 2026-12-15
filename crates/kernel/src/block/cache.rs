@@ -51,12 +51,14 @@ impl Cache {
 
     /// The page at `index` of `device`, read from the disk if the cache
     /// does not hold it. Fails with `EIO` past the end of the device or
-    /// when the disk fails the read.
+    /// when the disk fails the read of the page: one that failed together
+    /// with other pages is read once more on its own.
     pub fn page(&self, device: &BlockDevice, index: u64) -> Result<Arc<Page>, Errno> {
         let pages = device.sectors.div_ceil(SECTORS_PER_PAGE);
         if index >= pages {
             return Err(Errno::EIO);
         }
+        let mut ahead = READAHEAD;
         loop {
             let (page, done) = match self.shard(index).get(index) {
                 Lookup::Ready(page) => return Ok(page),
@@ -64,11 +66,14 @@ impl Cache {
                 Lookup::Absent => {
                     // Either this reader starts the read, or another one
                     // did meanwhile: the next look finds it loading.
-                    self.load(device, index, pages.min(index + 1 + READAHEAD))?;
+                    self.load(device, index, pages.min(index + 1 + ahead))?;
                     continue;
                 }
             };
-            return self.shard(index).wait(index, page, &done);
+            match self.shard(index).wait(index, page, &done) {
+                Err(_) if ahead != 0 => ahead = 0,
+                result => return result,
+            }
         }
     }
 
