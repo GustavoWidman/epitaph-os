@@ -6,7 +6,8 @@ use super::{check, Test, TestResult};
 use crate::mm::{
     self,
     user::{
-        Access, AddressSpace, Backing, Fault, Placement, Protection, Sharing, VmaName, MMAP_BASE,
+        layout::STACK_GUARD, Access, AddressSpace, Backing, Fault, Placement, Protection, Sharing,
+        Traits, VmaName,
     },
     VirtAddr, PAGE_SIZE,
 };
@@ -20,6 +21,7 @@ pub(super) const TESTS: &[Test] = &[
     ("protect_splits", || in_new_space(protect_splits)),
     ("brk", || in_new_space(brk)),
     ("copies", || in_new_space(copies)),
+    ("stack_guard", || in_new_space(stack_guard)),
     ("fork", fork),
     ("returns_memory", returns_memory),
     ("cow_returns_memory", cow_returns_memory),
@@ -90,7 +92,7 @@ fn layout(space: &AddressSpace, start: VirtAddr, end: VirtAddr) -> Vec<(u64, u64
 fn demand_zero(space: &mut AddressSpace) -> TestResult {
     let base = anonymous(space, Placement::Anywhere, 3, RW, Sharing::Private)?;
     check(
-        base.is_page_aligned() && base.as_u64() + 3 * PAGE <= MMAP_BASE,
+        base.is_page_aligned() && base.as_u64() + 3 * PAGE <= space.layout().mmap_top,
         "anywhere mapping is misplaced",
     )?;
     let mut zeroes = vec![0xffu8; 3 * PAGE_SIZE];
@@ -133,8 +135,9 @@ fn demand_zero(space: &mut AddressSpace) -> TestResult {
         space.handle_fault(read_only, Access::Read) == Ok(()),
         "read of a read-only mapping faulted",
     )?;
+    let above = VirtAddr::new(space.layout().mmap_top + PAGE);
     check(
-        space.handle_fault(VirtAddr::new(MMAP_BASE + PAGE), Access::Read) == Err(Fault::Unmapped),
+        space.handle_fault(above, Access::Read) == Err(Fault::Unmapped),
         "fault outside every mapping was not reported as unmapped",
     )
 }
@@ -344,7 +347,7 @@ fn copies(space: &mut AddressSpace) -> TestResult {
         "clear_user across a page boundary cleared the wrong bytes",
     )?;
 
-    let unmapped = VirtAddr::new(MMAP_BASE + 16 * PAGE);
+    let unmapped = VirtAddr::new(space.layout().mmap_top + 16 * PAGE);
     check(
         read::<8>(space, unmapped) == Err(Errno::EFAULT),
         "copy_from_user of an unmapped address did not fail with EFAULT",
@@ -361,6 +364,35 @@ fn copies(space: &mut AddressSpace) -> TestResult {
         space.read_c_string(VirtAddr::new(0xffff_8000_0000_0000), 16) == Err(Errno::EFAULT),
         "reading a kernel address did not fail with EFAULT",
     )
+}
+
+/// What stays free below a stack stays so when the stack grows, wherever the
+/// last search for room ended.
+fn stack_guard(space: &mut AddressSpace) -> TestResult {
+    let stack = anonymous(space, Placement::Anywhere, 1, RW, Sharing::Private)?;
+    let (start, end) = (stack.as_u64(), stack.as_u64() + PAGE);
+    space.change_traits(start..end, Traits::GROWS_DOWN, Traits::NONE);
+    for depth in [0, 16, 400] {
+        let start = start - depth * PAGE;
+        check(
+            space.handle_fault(VirtAddr::new(start), Access::Write) == Ok(()),
+            "a stack did not grow",
+        )?;
+        let below = anonymous(space, Placement::Anywhere, 4, RW, Sharing::Private)?;
+        check(
+            below.as_u64() + 4 * PAGE == start - STACK_GUARD,
+            "a mapping is not right below what a stack needs",
+        )?;
+        check(
+            space.handle_fault(before(VirtAddr::new(start), PAGE), Access::Write)
+                == Err(Fault::Unmapped),
+            "a stack grew too close to a mapping",
+        )?;
+        space
+            .unmap(below, 4 * PAGE_SIZE)
+            .map_err(|_| "could not unmap")?;
+    }
+    Ok(())
 }
 
 fn fork() -> TestResult {

@@ -7,7 +7,7 @@ use core::{ops::BitOr, ptr};
 use abi::ProtFlags;
 use vfs::ahead::Nearby;
 
-use super::{Access, MemoryObject};
+use super::{layout::STACK_GUARD, Access, MemoryObject};
 use crate::mm::{VirtAddr, PAGE_SIZE};
 
 /// Who may do what with a mapping, with the `PROT_*` bit values.
@@ -73,7 +73,8 @@ pub enum VmaName {
     Path(Arc<[u8]>),
 }
 
-/// What a program asked of a mapping with `madvise`, `mlock` and `mseal`.
+/// What a program asked of a mapping with the flags of `mmap`, `madvise`,
+/// `mlock` and `mseal`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Traits(u16);
 
@@ -100,6 +101,8 @@ impl Traits {
     /// `MAP_DROPPABLE`: the kernel may take its pages at any time, which it
     /// never does. It cannot be locked, and a child always finds it empty.
     pub const DROPPABLE: Self = Self(1 << 11);
+    /// A stack: a fault below it makes it longer, up to a limit.
+    pub const GROWS_DOWN: Self = Self(1 << 12);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -148,18 +151,27 @@ impl Vma {
         (self.end.as_u64() - self.start.as_u64()) / PAGE_SIZE as u64
     }
 
+    /// The lowest address that has to stay free for it: below a stack there
+    /// is nothing that a program could run into from it.
+    pub(super) fn needs_from(&self) -> u64 {
+        match self.traits.contains(Traits::GROWS_DOWN) {
+            true => self.start.as_u64().saturating_sub(STACK_GUARD),
+            false => self.start.as_u64(),
+        }
+    }
+
     /// Whether nobody but this address space has its pages, and no file
     /// does.
     pub fn is_anonymous(&self) -> bool {
         matches!(self.backing, Backing::Anonymous)
     }
 
-    /// Whether it is private memory that the program may change, and not the
+    /// Whether it is private memory that the program may change, and not a
     /// stack.
     pub fn is_data(&self) -> bool {
         self.sharing == Sharing::Private
             && self.protection.contains(Protection::WRITE)
-            && self.name != VmaName::Stack
+            && !self.traits.contains(Traits::GROWS_DOWN)
     }
 
     /// Whether stores through a shared mapping may reach what backs it.

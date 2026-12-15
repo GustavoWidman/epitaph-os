@@ -10,12 +10,11 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use abi::{Errno, Personality};
 
 use crate::mm::{
-    user::{AddressSpace, MemoryObject},
+    user::{layout::Layout, AddressSpace, MemoryObject},
     VirtAddr,
 };
 
 use self::elf::Role;
-pub use self::elf::ET_DYN_BASE;
 pub use self::stack::hwcap;
 
 /// The personality of the binaries this CPU runs natively.
@@ -70,6 +69,9 @@ pub struct ExecArgs<'a> {
     pub argv: &'a [&'a [u8]],
     pub envp: &'a [&'a [u8]],
     pub credentials: Credentials,
+    /// Where its parts go, for a stack of up to `stack_limit` bytes.
+    pub layout: Layout,
+    pub stack_limit: u64,
 }
 
 /// A program ready to enter user mode: activate `address_space`, then jump
@@ -112,7 +114,7 @@ pub fn load(
         return Ok(Loaded::Script(script));
     }
 
-    let mut address_space = AddressSpace::new()?;
+    let mut address_space = AddressSpace::with_layout(args.layout)?;
     let program = elf::load(&mut address_space, file, args.path, Role::Program)?;
     let interpreter = match &program.interpreter {
         Some(path) => {

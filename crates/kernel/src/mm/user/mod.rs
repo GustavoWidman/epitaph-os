@@ -6,6 +6,7 @@ mod advice;
 mod fault;
 mod file;
 mod gaps;
+pub mod layout;
 mod object;
 mod usage;
 mod vma;
@@ -29,6 +30,7 @@ pub use self::{
 };
 use self::{
     gaps::Gaps,
+    layout::Layout,
     object::{is_guard, shared_ref},
     usage::Counts,
 };
@@ -41,12 +43,6 @@ use super::{
 
 /// The lowest address a mapping may take, Linux's default `mmap_min_addr`.
 pub const MMAP_MIN: u64 = 0x1_0000;
-/// The top of the initial stack.
-pub const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
-/// The size of the stack mapping, the default `RLIMIT_STACK`.
-pub const STACK_SIZE: u64 = 8 << 20;
-/// Mappings placed anywhere go top-down from here.
-pub const MMAP_BASE: u64 = STACK_TOP - (256 << 20);
 /// How many mappings `mmap` gives an address space, which
 /// `/proc/sys/vm/max_map_count` sets.
 pub static MAP_COUNT: AtomicUsize = AtomicUsize::new(65530);
@@ -58,7 +54,7 @@ pub(super) fn init() {
 /// Where `map` puts a new mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// Below `MMAP_BASE`, in the highest gap that fits.
+    /// Below the layout's `mmap_top`, in the highest gap that fits.
     Anywhere,
     /// At the address if the range is free, otherwise anywhere.
     Hint(VirtAddr),
@@ -70,6 +66,7 @@ pub enum Placement {
 
 pub struct AddressSpace {
     root: Arc<Root>,
+    layout: Layout,
     /// Keyed by start address; the ranges never overlap.
     vmas: BTreeMap<u64, Vma>,
     /// What mappings start out with, which `mlockall` sets.
@@ -146,9 +143,16 @@ pub struct Image {
 }
 
 impl AddressSpace {
+    /// An empty one, whose parts will go to the same places as in any other
+    /// from here.
     pub fn new() -> Result<Self, Errno> {
+        Self::with_layout(Layout::fixed(layout::STACK_LIMIT))
+    }
+
+    pub fn with_layout(layout: Layout) -> Result<Self, Errno> {
         Ok(Self {
             root: Arc::new(Root::new(paging::new_user_root().ok_or(Errno::ENOMEM)?)),
+            layout,
             vmas: BTreeMap::new(),
             future: Traits::NONE,
             brk_start: 0,
@@ -158,7 +162,7 @@ impl AddressSpace {
             image: Image::default(),
             missing: None,
             counts: Counts::default(),
-            gaps: Gaps::new(),
+            gaps: Gaps::new(layout.mmap_top),
         })
     }
 
@@ -166,6 +170,10 @@ impl AddressSpace {
     /// [`Missing::resolve`].
     pub fn take_missing(&mut self) -> Option<Missing> {
         self.missing.take()
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
     }
 
     pub fn image(&self) -> &Image {
@@ -176,8 +184,8 @@ impl AddressSpace {
         &mut self.image
     }
 
-    /// Maps the vDSO's data page read-only at `hint` or, when that is
-    /// taken, anywhere, with its image after it, read-only and executable.
+    /// Maps the vDSO's data page read-only, with its image after it,
+    /// read-only and executable.
     /// Page 0 of `pages` is the data page and the rest the image;
     /// `sigreturn` is where in the image a signal handler whose action names
     /// no restorer returns. Returns the start of the image.
@@ -186,11 +194,10 @@ impl AddressSpace {
         pages: Arc<KernelPages>,
         image_pages: u64,
         sigreturn: Option<u64>,
-        hint: VirtAddr,
     ) -> Result<VirtAddr, Errno> {
         let page = PAGE_SIZE as u64;
         let data = self.map(
-            Placement::Hint(hint),
+            Placement::Anywhere,
             ((1 + image_pages) * page) as usize,
             Protection::READ,
             Sharing::Private,
@@ -275,13 +282,10 @@ impl AddressSpace {
                 }
                 start
             }
-            Placement::Hint(addr) => {
-                let hint = page_floor(addr.as_u64());
-                match checked_range(VirtAddr::new(hint), len) {
-                    Ok(start) if !self.overlaps(start, start + len) => start,
-                    _ => self.find_gap(len).ok_or(Errno::ENOMEM)?,
-                }
-            }
+            Placement::Hint(addr) => self
+                .free_at(addr, len)
+                .or_else(|| self.find_gap(len))
+                .ok_or(Errno::ENOMEM)?,
             Placement::Anywhere => self.find_gap(len).ok_or(Errno::ENOMEM)?,
         };
         if self.vmas.len() > MAP_COUNT.load(Ordering::Relaxed) {
@@ -433,7 +437,7 @@ impl AddressSpace {
         if self.brk_start == 0 || requested < self.brk_start {
             return self.brk();
         }
-        let Some(new_end) = page_ceil(requested).filter(|&end| end <= MMAP_BASE) else {
+        let Some(new_end) = page_ceil(requested).filter(|&end| end < USER_END) else {
             return self.brk();
         };
         let old_end = page_ceil(self.brk).expect("break below the user end");
@@ -443,7 +447,7 @@ impl AddressSpace {
             }
             self.remove_range(new_end, old_end);
         } else if new_end > old_end {
-            if self.overlaps(old_end, new_end) {
+            if !self.is_free(old_end, new_end + PAGE_SIZE as u64) {
                 return self.brk();
             }
             let heap = self
@@ -486,7 +490,7 @@ impl AddressSpace {
     /// Shared pages stay shared. A mapping that is wiped comes without its
     /// pages, so the child finds zeros.
     pub fn fork(&mut self) -> Result<AddressSpace, Errno> {
-        let mut child = AddressSpace::new()?;
+        let mut child = AddressSpace::with_layout(self.layout)?;
         child.vmas = self.vmas.clone();
         child.brk_start = self.brk_start;
         child.brk = self.brk;
@@ -684,6 +688,20 @@ impl AddressSpace {
         Ok(VirtAddr::new(target))
     }
 
+    /// The page of `addr`, if a mapping of `len` bytes may start there and
+    /// they are free.
+    fn free_at(&self, addr: VirtAddr, len: u64) -> Option<u64> {
+        let start = checked_range(VirtAddr::new(page_floor(addr.as_u64())), len).ok()?;
+        self.is_free(start, start + len).then_some(start)
+    }
+
+    /// Whether `start..end` is free and no stack above it needs it to stay
+    /// so.
+    fn is_free(&self, start: u64, end: u64) -> bool {
+        let next = self.vmas.range(start..).next();
+        !self.overlaps(start, end) && next.is_none_or(|(_, vma)| vma.needs_from() >= end)
+    }
+
     fn overlaps(&self, start: u64, end: u64) -> bool {
         self.vmas
             .range(..end)
@@ -832,6 +850,6 @@ const fn page_floor(addr: u64) -> u64 {
     addr & !(PAGE_SIZE as u64 - 1)
 }
 
-fn page_ceil(addr: u64) -> Option<u64> {
+pub(crate) fn page_ceil(addr: u64) -> Option<u64> {
     Some(addr.checked_add(PAGE_SIZE as u64 - 1)? & !(PAGE_SIZE as u64 - 1))
 }

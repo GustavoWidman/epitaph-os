@@ -13,9 +13,7 @@ use super::{
 };
 use crate::{
     mm::{
-        user::{
-            AddressSpace, Backing, Placement, Protection, Sharing, VmaName, STACK_SIZE, STACK_TOP,
-        },
+        user::{page_ceil, AddressSpace, Backing, Placement, Protection, Sharing, Traits, VmaName},
         VirtAddr, PAGE_SIZE,
     },
     random, time,
@@ -25,6 +23,12 @@ use crate::{
 pub fn hwcap() -> u64 {
     hwcap::hwcap()
 }
+
+/// The free part of a stack that is there before anything needs it.
+const SPARE: u64 = 128 << 10;
+/// More than everything on it takes but for the strings and the pointers to
+/// them.
+const OTHERS: u64 = PAGE_SIZE as u64;
 
 /// Maps the stack and fills it, returning the initial stack pointer.
 pub(super) fn build(
@@ -37,30 +41,26 @@ pub(super) fn build(
     if program.executable_stack {
         protection = protection.union(Protection::EXEC);
     }
+    let top = args.layout.stack_top;
+    let strings = [args.path].into_iter().chain(args.argv.iter().copied());
+    let strings = strings.chain(args.envp.iter().copied());
+    let strings: u64 = strings.map(|string| string.len() as u64 + 1).sum();
+    let pointers = 8 * (args.argv.len() + args.envp.len()) as u64;
+    let used = strings + pointers + OTHERS;
+    let size = (used + SPARE).min(args.stack_limit).max(used);
+    let size = page_ceil(size).ok_or(Errno::E2BIG)?;
+    let start = VirtAddr::new(top.checked_sub(size).ok_or(Errno::E2BIG)?);
     space.map(
-        Placement::Fixed(VirtAddr::new(STACK_TOP - STACK_SIZE)),
-        STACK_SIZE as usize,
+        Placement::Fixed(start),
+        size as usize,
         protection,
         Sharing::Private,
         Backing::Anonymous,
         VmaName::Stack,
     )?;
+    space.change_traits(start.as_u64()..top, Traits::GROWS_DOWN, Traits::NONE);
 
-    // Linux allows the strings a quarter of the stack.
-    let strings: usize = [args.path]
-        .iter()
-        .chain(args.argv)
-        .chain(args.envp)
-        .map(|string| string.len() + 1)
-        .sum();
-    if strings > STACK_SIZE as usize / 4 {
-        return Err(Errno::E2BIG);
-    }
-
-    let mut stack = Stack {
-        space,
-        top: STACK_TOP,
-    };
+    let mut stack = Stack { space, top };
     let execfn = stack.push_string(args.path)?;
     let envp = stack.push_strings(args.envp)?;
     let env_start = stack.top;

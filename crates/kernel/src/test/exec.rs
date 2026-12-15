@@ -4,11 +4,16 @@ use abi::{AuxType, Errno};
 
 use super::{check, Test, TestResult};
 use crate::{
-    exec::{
-        self, Credentials, ExecArgs, ExecFile, Image, Loaded, Script, ET_DYN_BASE, HOST_PERSONALITY,
-    },
+    exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded, Script, HOST_PERSONALITY},
     initrd,
-    mm::{self, user, VirtAddr},
+    mm::{
+        self,
+        user::{
+            self,
+            layout::{Layout, PROGRAM, STACK_LIMIT},
+        },
+        VirtAddr,
+    },
     uaccess,
 };
 
@@ -59,6 +64,8 @@ fn args<'a>(path: &'a [u8], argv: &'a [&'a [u8]]) -> ExecArgs<'a> {
             egid: 100,
             secure: false,
         },
+        layout: Layout::fixed(STACK_LIMIT),
+        stack_limit: STACK_LIMIT,
     }
 }
 
@@ -328,13 +335,15 @@ fn static_busybox(busybox: &[u8]) -> TestResult {
         .vma_at(image.stack_pointer)
         .ok_or("stack pointer is outside every mapping")?;
     check(
-        stack.name == user::VmaName::Stack && stack.end.as_u64() - stack.start.as_u64() == 8 << 20,
-        "stack mapping is not an 8 MiB [stack]",
+        stack.name == user::VmaName::Stack
+            && stack.traits.contains(user::Traits::GROWS_DOWN)
+            && image.stack_pointer.as_u64() - stack.start.as_u64() >= 128 << 10,
+        "stack mapping is not a [stack] with room to spare",
     )
 }
 
 /// A position-independent program whose `PT_INTERP` names busybox: the
-/// program loads at `ET_DYN_BASE` and starts at busybox's entry.
+/// program loads at `PROGRAM` and starts at busybox's entry.
 fn pie_with_interpreter(busybox: &'static [u8]) -> TestResult {
     const CODE: u64 = 0x200;
     let mut file = vec![0u8; 0x300];
@@ -384,12 +393,11 @@ fn pie_with_interpreter(busybox: &'static [u8]) -> TestResult {
     let stack = decode_stack(&mut image)?;
     let aux = |kind: AuxType| stack.auxv.get(&kind.0).copied();
     check(
-        aux(AuxType::AT_ENTRY) == Some(ET_DYN_BASE + CODE),
+        aux(AuxType::AT_ENTRY) == Some(PROGRAM + CODE),
         "AT_ENTRY of a PIE is not its entry at the load bias",
     )?;
     check(
-        aux(AuxType::AT_PHDR) == Some(ET_DYN_BASE + phoff as u64)
-            && aux(AuxType::AT_PHNUM) == Some(3),
+        aux(AuxType::AT_PHDR) == Some(PROGRAM + phoff as u64) && aux(AuxType::AT_PHNUM) == Some(3),
         "AT_PHDR of a PIE does not follow PT_PHDR at the load bias",
     )?;
     check(
@@ -397,7 +405,7 @@ fn pie_with_interpreter(busybox: &'static [u8]) -> TestResult {
         "AT_BASE is not the load bias of a fixed-address interpreter",
     )?;
     check(
-        read(&mut image.address_space, ET_DYN_BASE + CODE, 0x100)? == file[CODE as usize..],
+        read(&mut image.address_space, PROGRAM + CODE, 0x100)? == file[CODE as usize..],
         "PIE bytes at the load bias differ from the file",
     )?;
     let offset = file_offset(&parse(busybox), busybox_entry).ok_or("entry is outside busybox")?;
@@ -406,11 +414,7 @@ fn pie_with_interpreter(busybox: &'static [u8]) -> TestResult {
         "interpreter bytes differ from its file",
     )?;
     check(
-        read(
-            &mut image.address_space,
-            ET_DYN_BASE + file.len() as u64,
-            0x100,
-        )? == [0; 0x100],
+        read(&mut image.address_space, PROGRAM + file.len() as u64, 0x100)? == [0; 0x100],
         "PIE bss is not zero",
     )
 }

@@ -6,7 +6,7 @@ use abi::{Errno, MapFlags, ProtFlags};
 use vfs::{FileType, Inode, MountFlags};
 
 use super::{
-    advice::{may_lock, may_lock_more, populate_new},
+    advice::{may_lock, populate_new},
     Result,
 };
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
         user::{Backing, FileObject, Placement, Protection, Sharing, Traits, Vma, VmaName},
         VirtAddr, PAGE_SIZE,
     },
-    process::current,
+    process::{current, may_lock_more},
 };
 
 pub fn brk(address: u64) -> Result {
@@ -86,6 +86,12 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         }
         _ => return Err(Errno::EINVAL),
     };
+    if flags.contains(MapFlags::MAP_GROWSDOWN) {
+        if sharing == Sharing::Shared || !flags.contains(MapFlags::MAP_ANONYMOUS) {
+            return Err(Errno::EINVAL);
+        }
+        asked = asked | Traits::GROWS_DOWN;
+    }
     let validate = flags & MapFlags::MAP_TYPE == MapFlags::MAP_SHARED_VALIDATE;
     if validate && flags.intersects(!KNOWN_FLAGS) {
         return Err(Errno::EOPNOTSUPP);
@@ -110,7 +116,7 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     let mm = thread.thread().mm();
     if flags.contains(MapFlags::MAP_LOCKED) {
         may_lock()?;
-        asked = Traits::LOCKED;
+        asked = asked | Traits::LOCKED;
     }
     let refused = match asked.contains(Traits::DROPPABLE) {
         true => Traits::LOCK,
@@ -199,14 +205,31 @@ pub fn munmap(address: u64, len: u64) -> Result {
     Ok(0)
 }
 
-pub fn mprotect(address: u64, len: u64, prot: u32) -> Result {
+pub fn mprotect(mut address: u64, mut len: u64, prot: u32) -> Result {
     let protection = Protection::from_prot(ProtFlags(prot));
+    let down = ProtFlags(prot).contains(ProtFlags::PROT_GROWSDOWN);
+    if ProtFlags(prot).contains(ProtFlags::PROT_GROWSUP) {
+        // No mapping here grows up.
+        return Err(Errno::EINVAL);
+    }
     let current = current();
     current.thread().mm().with(|space| {
+        if down {
+            // Everything from the start of the stack that the address is in.
+            let end = address.saturating_add(len);
+            let stack = space.vma_at(VirtAddr::new(address));
+            let stack = stack.ok_or(Errno::ENOMEM)?;
+            if !stack.traits.contains(Traits::GROWS_DOWN) {
+                return Err(Errno::EINVAL);
+            }
+            address = stack.start.as_u64();
+            len = end - address;
+        }
         if protection.contains(Protection::WRITE) {
             let range = address..address.saturating_add(len);
             let becomes_data = |vma: &Vma| {
-                vma.sharing == Sharing::Private && vma.name != VmaName::Stack && !vma.is_data()
+                let is_stack = vma.traits.contains(Traits::GROWS_DOWN);
+                vma.sharing == Sharing::Private && !is_stack && !vma.is_data()
             };
             let more = space.pages_within(range, becomes_data);
             if more > 0 && !current.process().may_change(space, more) {

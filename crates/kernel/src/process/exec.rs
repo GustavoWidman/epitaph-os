@@ -14,7 +14,7 @@ use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded},
     fs,
-    mm::user::{FileObject, MemoryObject},
+    mm::user::{layout::Layout, FileObject, MemoryObject},
     sched::Task,
 };
 
@@ -68,6 +68,9 @@ pub fn execve(
         resources.fs = resources.fs.as_ref().map(|fs| Arc::new(fs.fork()));
     }
     thread.set_cred(cred);
+    if secure {
+        process.cap_stack_limit();
+    }
 
     let mm = Mm::new(image.address_space);
     mm.activate();
@@ -150,12 +153,15 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
             egid: ids.egid,
             secure,
         };
+        let stack_limit = super::stack_limit(secure);
         let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
         let args = ExecArgs {
             path: &path,
             argv: &argv_slices,
             envp: &envp,
             credentials,
+            layout: Layout::fixed(stack_limit),
+            stack_limit,
         };
         let mut open_interpreter =
             |name: &[u8]| -> Result<Box<dyn ExecFile>, Errno> { Ok(Box::new(open(name)?)) };

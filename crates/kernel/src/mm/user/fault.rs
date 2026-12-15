@@ -4,9 +4,10 @@ use core::ops::Range;
 use cgroup::memory::Kind;
 
 use super::{
+    layout::STACK_GUARD,
     object::{copy_frame, is_guard, shared_ref, zero_page},
     page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Need, Protection,
-    Resident, Sharing, Vma,
+    Resident, Sharing, Traits, Vma, MMAP_MIN,
 };
 use crate::{
     cgroup::memory,
@@ -16,6 +17,7 @@ use crate::{
         tlb::{self, Scope},
         PhysAddr, VirtAddr, PAGE_SIZE,
     },
+    process::may_grow_stack,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +65,36 @@ impl AddressSpace {
             .map_err(|_| abi::Errno::EFAULT)
     }
 
+    /// Makes the stack above `addr` reach down to it, unless that is more
+    /// than the calling process may have or too close to what is below.
+    #[cold]
+    fn grow_stack(&mut self, addr: VirtAddr) -> Result<(), Fault> {
+        let page = page_floor(addr.as_u64());
+        let (&start, stack) = self.vmas.range(page..).next().ok_or(Fault::Unmapped)?;
+        let traits = stack.traits;
+        if !traits.contains(Traits::GROWS_DOWN) || page < MMAP_MIN {
+            return Err(Fault::Unmapped);
+        }
+        if let Some((_, below)) = self.vmas.range(..page).next_back() {
+            let guards = below.protection == Protection::NONE;
+            let is_stack = below.traits.contains(Traits::GROWS_DOWN);
+            if page - below.end.as_u64() < STACK_GUARD && !guards && !is_stack {
+                return Err(Fault::Unmapped);
+            }
+        }
+        let size = stack.end.as_u64() - page;
+        let more = (start - page) / PAGE_SIZE as u64;
+        if !may_grow_stack(self, size, more, traits.contains(Traits::LOCKED)) {
+            return Err(Fault::Unmapped);
+        }
+        let mut stack = self.vmas.remove(&start).expect("it is there");
+        stack.start = VirtAddr::new(page);
+        self.note_needed(stack.needs_from());
+        self.vmas.insert(page, stack);
+        self.counts.grow(more);
+        Ok(())
+    }
+
     /// Like `handle_fault`, and returns the frame now at `addr`. Without
     /// `check_protection`, a write leaves a private page this address space
     /// owns alone but keeps the mapping's protection, which is how `exec`
@@ -73,7 +105,13 @@ impl AddressSpace {
         access: Access,
         check_protection: bool,
     ) -> Result<PhysAddr, Fault> {
-        let vma = self.vma_at(addr).ok_or(Fault::Unmapped)?;
+        let vma = match self.vma_at(addr) {
+            Some(vma) => vma,
+            None => {
+                self.grow_stack(addr)?;
+                self.vma_at(addr).ok_or(Fault::Unmapped)?
+            }
+        };
         if check_protection && !vma.protection.allows(access) {
             return Err(Fault::Forbidden);
         }
