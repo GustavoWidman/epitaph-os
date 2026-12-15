@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "aho-corasick"
@@ -73,7 +73,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "backtrace"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "bit_field"
@@ -89,7 +89,7 @@ checksum = "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3"
 
 [[package]]
 name = "bpf"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "bumpalo"
@@ -105,7 +105,7 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "cgroup"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
 ]
@@ -152,7 +152,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "clock"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
 ]
@@ -165,7 +165,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "cpio"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "cpio",
 ]
@@ -187,7 +187,7 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "cred"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
  "landlock",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "epitaph-boot"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "equivalent"
@@ -206,7 +206,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "ext4"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "ext4",
 ]
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "gpt"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "gpt"
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "ipc"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
  "cred",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
  "backtrace",
@@ -354,7 +354,7 @@ dependencies = [
  "cred",
  "epitaph-boot",
  "ext4",
- "gpt 0.72.1",
+ "gpt 0.72.2",
  "ipc",
  "klog",
  "landlock",
@@ -372,11 +372,11 @@ dependencies = [
 
 [[package]]
 name = "klog"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "landlock"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
 ]
@@ -395,7 +395,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "loader"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "epitaph-boot",
  "uefi",
@@ -415,11 +415,11 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "net"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "nvme"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "once_cell"
@@ -435,7 +435,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "pids"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
 ]
@@ -502,7 +502,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "random"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "regex"
@@ -547,14 +547,14 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
 name = "sched"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
 ]
 
 [[package]]
 name = "scsi"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "semver"
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "tty"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
 ]
@@ -724,7 +724,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "unit"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
  "bpf",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "vfs"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "abi",
  "cpio",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "virtio"
-version = "0.72.1"
+version = "0.72.2"
 
 [[package]]
 name = "wasip2"
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.72.1"
+version = "0.72.2"
 dependencies = [
  "backtrace",
  "clap",
