@@ -227,6 +227,7 @@ impl Transport {
         Ok(Queue {
             ring,
             index,
+            memory: (memory, order),
             doorbell: self.notify + notify_off as usize,
         })
     }
@@ -277,10 +278,22 @@ impl Config {
 pub struct Queue {
     pub ring: SplitQueue,
     pub index: u16,
+    /// The frames of its areas, and their order.
+    memory: (PhysAddr, usize),
     doorbell: usize,
 }
 
 impl Queue {
+    /// Frees the queue's memory.
+    ///
+    /// # Safety
+    ///
+    /// The device was reset after the queue was set up.
+    pub unsafe fn free(self) {
+        let (memory, order) = self.memory;
+        frame::free_frames(memory, order);
+    }
+
     /// Publishes what was added and rings the doorbell if the device asked
     /// to be told.
     pub fn kick(&mut self) {
