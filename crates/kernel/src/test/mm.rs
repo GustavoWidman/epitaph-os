@@ -20,9 +20,9 @@ pub(super) const TESTS: &[Test] = &[
     ("returns_memory", returns_memory),
 ];
 
-/// `memcpy`, `memmove` and `memset` of every length that takes a path of its
-/// own, at every alignment, against a byte at a time, with the bytes around
-/// them.
+/// `memcpy`, `memmove`, `memset` and `memcmp` of every length that takes a
+/// path of its own, at every alignment, against a byte at a time, with the
+/// bytes around them.
 fn memory_routines() -> TestResult {
     const SPAN: usize = 1600;
     let lengths = || (0..=300).chain([511, 512, 513, 1000, 1024]);
@@ -61,6 +61,22 @@ fn memory_routines() -> TestResult {
                 _ => fresh[at],
             };
             check((0..SPAN).all(|at| memory[at] == set(at)), "memset")?;
+        }
+        // One byte differs, or none, and those after the end do.
+        for (from, to) in (0..8).map(|at| (64 + at, 64 + (3 * at + 1) % 8)) {
+            memory.copy_from_slice(&fresh);
+            memory[to..to + len].copy_from_slice(&fresh[from..from + len]);
+            memory[to + len] = !fresh[from + len];
+            check(memory[to..to + len] == fresh[from..from + len], "memcmp")?;
+            for at in (0..len).filter(|at| len <= 64 || *at % 31 == 0) {
+                for by in [1, 0x80] {
+                    let (old, new) = (memory[to + at], memory[to + at].wrapping_add(by));
+                    memory[to + at] = new;
+                    let order = memory[to..to + len].cmp(&fresh[from..from + len]);
+                    check(order == new.cmp(&old), "memcmp")?;
+                    memory[to + at] = old;
+                }
+            }
         }
     }
     Ok(())
