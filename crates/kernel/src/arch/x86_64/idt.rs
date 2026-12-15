@@ -88,4 +88,6 @@ pub(super) struct InterruptFrame {
     pub(super) rip: u64,
     pub(super) cs: u64,
     pub(super) rflags: u64,
+    pub(super) rsp: u64,
+    pub(super) ss: u64,
 }

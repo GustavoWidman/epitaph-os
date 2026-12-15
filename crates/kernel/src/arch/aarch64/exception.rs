@@ -100,21 +100,51 @@ pub(crate) fn run_probe_loop() -> ! {
 /// routine resumes at its fixup, and anything else is fatal.
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_kernel_sync_entry(frame: &mut KernelFrame) {
-    let (esr, far): (u64, u64);
+    let (metadata, far) = read_syndrome();
+    let class = metadata.exception_class();
+    if class == DATA_ABORT_CURRENT_EL_EXCEPTION_CLASS && uaccess::fixup(frame, far) {
+        return;
+    }
+    // The frame sits right below what the stack held.
+    let stack_pointer = (&raw const *frame).addr() + size_of::<KernelFrame>();
+    let context = ExceptionContext {
+        kind: Exceptions.classify(class),
+        faulting_address: far_is_valid(class).then_some(far as usize),
+        instruction_pointer: Some(frame.elr as usize),
+        stack_pointer: Some(stack_pointer),
+        link_register: Some(frame.lr as usize),
+    };
+    handle_exception(context, metadata)
+}
+
+/// A synchronous exception at EL1 whose stack has no room for a frame,
+/// taken on the overflow stack. `sp` and `link` are the interrupted code's.
+#[unsafe(no_mangle)]
+extern "C" fn aarch64_stack_overflow_entry(sp: usize, link: usize, elr: usize) -> ! {
+    let (metadata, far) = read_syndrome();
+    let context = ExceptionContext {
+        kind: ExceptionKind::StackOverflow,
+        faulting_address: Some(far as usize),
+        instruction_pointer: Some(elr),
+        stack_pointer: Some(sp),
+        link_register: Some(link),
+    };
+    handle_exception(context, metadata)
+}
+
+/// What the last synchronous exception was, and its address.
+fn read_syndrome() -> (Aarch64ExceptionMetadata, u64) {
+    let (esr_el1, far): (u64, u64);
     unsafe {
         asm!(
             "mrs {}, esr_el1",
             "mrs {}, far_el1",
-            out(reg) esr,
+            out(reg) esr_el1,
             out(reg) far,
             options(nomem, nostack, preserves_flags)
         )
     };
-    let class = ((esr >> ESR_EXCEPTION_CLASS_SHIFT) & ESR_EXCEPTION_CLASS_MASK) as u8;
-    if class == DATA_ABORT_CURRENT_EL_EXCEPTION_CLASS && uaccess::fixup(frame, far) {
-        return;
-    }
-    aarch64_current_el_sync_entry(esr, frame.elr, far)
+    (Aarch64ExceptionMetadata { esr_el1 }, far)
 }
 
 #[unsafe(no_mangle)]
@@ -143,6 +173,8 @@ extern "C" fn aarch64_unhandled_exception_entry(
             kind: ExceptionKind::Unknown,
             faulting_address: far_is_valid(exception_class).then_some(far_el1 as usize),
             instruction_pointer: Some(elr_el1 as usize),
+            stack_pointer: None,
+            link_register: None,
         },
         metadata,
     )

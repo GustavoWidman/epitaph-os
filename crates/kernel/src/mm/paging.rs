@@ -256,6 +256,11 @@ pub fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
     ))
 }
 
+/// Whether an access to `virt` finds a page or a block there.
+pub fn is_mapped(root: PhysAddr, virt: VirtAddr) -> bool {
+    !matches!(leaf(root, virt), Err(UnmapError::NotMapped))
+}
+
 /// Reserves `pages` pages of the kernel dynamic region, followed by an
 /// unmapped guard page.
 pub fn reserve_kernel_pages(pages: usize) -> Result<VirtAddr, MapError> {

@@ -52,8 +52,14 @@ impl ExceptionCase {
         self.kind.patch_bytes_for_target(self.target)
     }
 
+    /// The report of the exception, up to the address for an overflow, whose
+    /// stack may be anywhere.
     fn expected_report(self, patch_point: u64) -> String {
         let mut report = format!("Epitaph exception kind={}", self.kind.as_str());
+        if self.kind == ExceptionKind::StackOverflow {
+            report.push_str(" fault_addr=0xffff");
+            return report;
+        }
         if let Some(fault_address) = self.expected_fault_address() {
             report.push_str(&format!(" fault_addr=0x{fault_address:016x}"));
         }
@@ -73,6 +79,7 @@ impl ExceptionCase {
 
     fn expected_raw_metadata(self) -> &'static str {
         match (self.kind, self.target) {
+            (ExceptionKind::StackOverflow, _) => "",
             (ExceptionKind::Breakpoint, Target::X86_64) => " x86_vector=0x03",
             (ExceptionKind::PageFault, Target::X86_64) => {
                 " x86_vector=0x0e x86_error_code=0x0000000000000000"
@@ -155,16 +162,18 @@ fn test_qemu_gdbstub_exception(
         client.write_memory(patch_point, &case.patch_bytes())?;
         client.continue_exec()?;
 
-        let expected_report = case.expected_report(patch_point);
-        wait_for_serial_contains(
-            &mut child,
-            &rx,
-            deadline,
-            &mut stdout_bytes,
-            &mut stderr_text,
-            expected_report.as_bytes(),
-        )?;
-
+        // The second line has the calls: at least the probe's loop.
+        let stopped = format!("Epitaph stopped at {patch_point:#x} in 0x");
+        for expected in [case.expected_report(patch_point), stopped] {
+            wait_for_serial_contains(
+                &mut child,
+                &rx,
+                deadline,
+                &mut stdout_bytes,
+                &mut stderr_text,
+                expected.as_bytes(),
+            )?;
+        }
         Ok(())
     })();
 
