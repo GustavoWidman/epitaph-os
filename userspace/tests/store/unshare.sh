@@ -2,7 +2,7 @@
 # and the way back into them.
 . /libexec/store/setup.sh
 dir=$(mktemp -d)
-trap 'umount $dir/uts 2>/dev/null || true; rm -rf $dir' EXIT
+trap 'umount $dir/uts 2>/dev/null || true; rm -rf $dir /mapped' EXIT
 mkdir $dir/mnt
 chmod 755 $dir
 host=$(hostname)
@@ -42,3 +42,30 @@ is "an ordinary user's unshare" "$(/bin/su user -s /bin/sh -c "
         sh -c 'mount -t tmpfs none $dir/mnt; id -u; stat -c %u /etc'
 ")" "0
 65534"
+
+# On the disk a file has the owner it has outside, whoever made it.
+mkdir /mapped
+chown 70000:80000 /mapped
+echo mine > /mapped/outside
+unshare --user sleep 60 &
+for i in $(seq 100); do
+    [ "$(readlink /proc/$!/ns/user)" = "$(readlink /proc/self/ns/user)" ] || break
+    sleep 0.01
+done
+echo 0 70000 10 > /proc/$!/uid_map
+echo 0 80000 10 > /proc/$!/gid_map
+out=$(nsenter --user --target $! --setuid 0 --setgid 0 sh -c '
+    cd /mapped
+    touch inside
+    chown 3:4 inside
+    stat -c "%n %u:%g" . inside outside
+    chown 3:10 inside 2>&1
+    chown 0:0 outside 2>&1
+') || true
+kill $!
+is "the owners inside" "$out" ". 0:0
+inside 3:4
+outside 65534:65534
+chown: changing ownership of 'inside': Invalid argument
+chown: changing ownership of 'outside': Operation not permitted"
+is "the owners outside" "$(stat -c '%u:%g' /mapped/inside /mapped/outside | xargs)" "70003:80004 0:0"
