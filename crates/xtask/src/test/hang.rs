@@ -179,7 +179,7 @@ pub(super) fn describe(
                 } else {
                     "in the kernel"
                 };
-                let _ = writeln!(summary, "CPU {index} {place}: {}", names.function(at));
+                let _ = writeln!(summary, "CPU {index} {place}: {}", names.caller(at));
                 let _ = writeln!(report, "CPU {index} {place}:");
                 names.write(&mut report, &cpu.places);
             }

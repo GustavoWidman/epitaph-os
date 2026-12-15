@@ -16,6 +16,7 @@ nix develop -c cargo xtask test services nixos         # the service manager, an
 nix develop -c cargo xtask test nixos nixos-systemd --release  # time to nginx listening, next to systemd
 nix develop -c cargo xtask test user --cpus 1          # only the boots with one CPU
 nix develop -c cargo xtask test --list                 # what would run
+nix develop -c cargo xtask test user::call_bench --profile --arch aarch64  # where its time goes
 nix develop -c cargo xtask test --json build/results.json
 ```
 
@@ -31,6 +32,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--disk DEVICE` | none | Run only the boots with a data disk on virtio-blk, with the disk attached as `virtio-blk`, `virtio-scsi`, `nvme` or `nvme-4k` instead |
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
+| `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
 The `fsbench`, `hello` and `nixos-systemd` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
@@ -140,6 +142,23 @@ Every guest test reports through line records on the console. A record starts wi
 Fields are `key=value` and separated by one space. `reason` is always the last field and runs to the end of the line, so it may hold spaces. Parsers skip fields they do not know. Names hold letters, digits, `_`, `-`, `.` and `:`. A test's full name is its suite and its name: `ktest::mm::heap_churn`.
 
 A suite starts once and then ends or aborts once, and an abort counts for the boot's suite whichever one it names. A test that started and has no result when its suite aborts failed with the abort's reason.
+
+## Profiles
+
+`cargo xtask test <filters> --profile` boots optimized Epitaph kernels that sample themselves, and prints for each test the share of CPU time in user mode, in the kernel and in interrupts, the tasks, the system calls and page faults with their count, mean duration and CPU time, and the kernel's functions and source lines by time. It also writes every stack to `build/profiles/<boot>-<test>.folded`, one line each with its microseconds, which [speedscope](https://speedscope.app), `inferno` and `flamegraph.pl` draw.
+
+The kernel's `profile` feature, with frame pointers in all of its code, has each CPU that runs a task note every 97 µs what it was doing: the task, the system call it is in, and the calls on its kernel stack. An interrupt takes the samples, so code that runs with interrupts masked shows up where it lets them in again, and what an interrupt handler does is counted and timed as a whole instead. User mode is one entry per task. System calls and page faults are timed from start to end, waiting included, which adds some 30 ns to each; that shows as `kernel::profile::measure` in tests that make many short ones. Percentages of an emulated machine say little about a real one.
+
+The runner starts and stops the kernel's profile around each test through `/proc/profile`, which only these kernels have, and the kernel prints it on the console in lines that xtask takes out of the boot's log:
+
+```
+\x1eEPP start cpus=4 ns=11100000 period=97007
+\x1eEPP interrupts <count> <ns>
+\x1eEPP work <system call|page-fault> <count> <ns>
+\x1eEPP sample <samples> <task> <work> user
+\x1eEPP sample <samples> <task> <work> <link register or 0> <pc> <return address>...
+\x1eEPP end
+```
 
 ## Adding tests
 

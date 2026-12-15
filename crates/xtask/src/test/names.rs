@@ -42,12 +42,46 @@ impl Names {
         }
     }
 
-    /// The function at `address` that nothing is inlined around.
-    pub(super) fn function(&self, address: u64) -> String {
+    /// The function at `address` that nothing is inlined around, with the
+    /// place in the source.
+    pub(super) fn caller(&self, address: u64) -> String {
         match self.0.get(&address).and_then(|names| names.last()) {
             Some(name) => name.clone(),
             None => format!("{address:#x}"),
         }
+    }
+
+    /// The same function without the place.
+    pub(super) fn function(&self, address: u64) -> &str {
+        let names = self.0.get(&address).and_then(|names| names.last());
+        names.map_or(UNKNOWN, |name| without_place(name))
+    }
+
+    /// The functions at `address`, outermost first.
+    pub(super) fn functions(&self, address: u64) -> impl Iterator<Item = &str> {
+        let names = self.0.get(&address).into_iter().flatten().rev();
+        names.map(|name| without_place(name))
+    }
+
+    /// The function inlined deepest at `address`, with the place.
+    pub(super) fn place(&self, address: u64) -> &str {
+        let names = self.0.get(&address).and_then(|names| names.first());
+        names.map_or(UNKNOWN, String::as_str)
+    }
+}
+
+/// What code without a symbol is called.
+const UNKNOWN: &str = "unknown";
+
+fn without_place(name: &str) -> &str {
+    name.rsplit_once(" at ")
+        .map_or(name, |(function, _)| function)
+}
+
+#[cfg(test)]
+impl<const N: usize> From<[(u64, Vec<String>); N]> for Names {
+    fn from(names: [(u64, Vec<String>); N]) -> Self {
+        Self(names.into())
     }
 }
 

@@ -10,6 +10,7 @@ mod expect;
 mod hang;
 mod names;
 mod net;
+mod profile;
 mod protocol;
 mod report;
 
@@ -24,6 +25,7 @@ use clap::{Args, ValueEnum};
 
 use self::catalog::{Boot, BootKind, Image, Kernel};
 use self::report::{Entry, ExpectedFailures, Outcome};
+use crate::commands::build::Flavor;
 use crate::commands::DiskDevice;
 use crate::platform::{AccelChoice, Target};
 use crate::utils::workspace_root;
@@ -63,6 +65,11 @@ pub(crate) struct Options {
     /// Boot optimized kernels, as for timing.
     #[arg(long)]
     release: bool,
+    /// Boot optimized Epitaph kernels that sample themselves, one machine at
+    /// a time unless `--jobs` says otherwise, and report where each test's
+    /// time went.
+    #[arg(long)]
+    profile: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -107,7 +114,16 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         .into_iter()
         .map(|target| Ok((target, options.accel.of(target)?)))
         .collect::<Result<Vec<_>, String>>()?;
+    let flavor = match (options.profile, options.release) {
+        (true, _) => Flavor::Profile,
+        (false, true) => Flavor::Release,
+        (false, false) => Flavor::Debug,
+    };
     let kernels = match options.kernel {
+        KernelChoice::Linux if options.profile => {
+            return Err("only Epitaph has a profiler; use perf for Linux".to_string())
+        }
+        _ if options.profile => vec![Kernel::Epitaph],
         KernelChoice::Epitaph => vec![Kernel::Epitaph],
         KernelChoice::Linux => vec![Kernel::Linux],
         KernelChoice::Both => vec![Kernel::Linux, Kernel::Epitaph],
@@ -150,13 +166,14 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         return Ok(());
     }
 
-    build::build(&boots, &suites, options.release)?;
+    build::build(&boots, &suites, flavor)?;
     let root = workspace_root()
         .canonicalize()
         .map_err(|err| format!("failed to resolve the workspace root: {err}"))?;
     let logs = root.join("build").join("test-logs");
     let runs = root.join("build").join("test-runs");
-    for dir in [&logs, &runs] {
+    let profiles = root.join("build").join("profiles");
+    for dir in [&logs, &runs, &profiles] {
         let _ = fs::remove_dir_all(dir);
         fs::create_dir_all(dir)
             .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
@@ -164,6 +181,7 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
 
     let jobs = options
         .jobs
+        .or(options.profile.then_some(1))
         .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
         .unwrap_or(1)
         .clamp(1, boots.len());
@@ -177,18 +195,19 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     thread::scope(|scope| {
         for _ in 0..jobs {
             let tx = tx.clone();
-            let (queue, logs, runs) = (&queue, &logs, &runs);
+            let (queue, logs, runs, profiles) = (&queue, &logs, &runs, &profiles);
             scope.spawn(move || loop {
                 let next = queue.lock().unwrap().pop_front();
                 let Some(boot) = next else { break };
                 let log = logs.join(format!("{}.log", boot.id()));
                 let report = boot::run(boot, &runs.join(boot.id()), &log);
                 let _ = fs::remove_dir_all(runs.join(boot.id()));
-                let _ = tx.send((boot, log, report));
+                let taken = options.profile.then(|| profile::take(boot, &log, profiles));
+                let _ = tx.send((boot, log, report, taken));
             });
         }
         drop(tx);
-        for (boot, log, report) in rx {
+        for (boot, log, report, taken) in rx {
             let boot_name = boot.name();
             for raw in report.results {
                 let shown = raw.name == boot_name || matches_any(&raw.name, &options.filters);
@@ -210,6 +229,11 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
                 };
                 println!("{}", report::line(&entry));
                 entries.push(entry);
+            }
+            match taken {
+                Some(Ok(profiles)) => profiles.iter().for_each(|shown| println!("\n{shown}")),
+                Some(Err(why)) => eprintln!("no profile of {}: {why}", boot.id()),
+                None => {}
             }
         }
     });
@@ -272,30 +296,6 @@ fn select<'a>(boots: Vec<Boot<'a>>, filters: &[String]) -> Vec<Boot<'a>> {
         .collect()
 }
 
-fn matches_any(name: &str, filters: &[String]) -> bool {
-    filters.is_empty() || filters.iter().any(|filter| matches(name, filter))
-}
-
-/// Whether the `::` segments of `filter` appear in a row in `name`.
-fn matches(name: &str, filter: &str) -> bool {
-    let name: Vec<&str> = name.split("::").collect();
-    let filter: Vec<&str> = filter.split("::").collect();
-    name.windows(filter.len()).any(|window| window == filter)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::matches;
-
-    #[test]
-    fn filters_match_whole_segments_in_a_row() {
-        assert!(matches("ktest::mm::heap_churn", "mm"));
-        assert!(matches("ktest::mm::heap_churn", "ktest::mm"));
-        assert!(matches("ktest::mm::heap_churn", "mm::heap_churn"));
-        assert!(!matches("ktest::user_mm::fork", "mm"));
-        assert!(!matches("ktest::mm::heap_churn", "ktest::heap_churn"));
-    }
-}
 /// Tests that run only together: what the host does, and the guest's end of
 /// it.
 const PAIRS: [[&str; 2]; 2] = [
@@ -334,4 +334,29 @@ fn narrow(boot: &mut Boot, filters: &[String]) {
     boot.expected.retain(|name| matches_any(name, only));
     boot.scripts
         .retain(|script| matches_any(&script.name, only));
+}
+
+fn matches_any(name: &str, filters: &[String]) -> bool {
+    filters.is_empty() || filters.iter().any(|filter| matches(name, filter))
+}
+
+/// Whether the `::` segments of `filter` appear in a row in `name`.
+fn matches(name: &str, filter: &str) -> bool {
+    let name: Vec<&str> = name.split("::").collect();
+    let filter: Vec<&str> = filter.split("::").collect();
+    name.windows(filter.len()).any(|window| window == filter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches;
+
+    #[test]
+    fn filters_match_whole_segments_in_a_row() {
+        assert!(matches("ktest::mm::heap_churn", "mm"));
+        assert!(matches("ktest::mm::heap_churn", "ktest::mm"));
+        assert!(matches("ktest::mm::heap_churn", "mm::heap_churn"));
+        assert!(!matches("ktest::user_mm::fork", "mm"));
+        assert!(!matches("ktest::mm::heap_churn", "ktest::heap_churn"));
+    }
 }
