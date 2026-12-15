@@ -35,6 +35,10 @@ pub fn fragment(packet: &Packet, mtu: usize, id: u16) -> Result<Vec<Packet>, Mal
     keep_copied_options(&mut later[ipv4::HEADER..header_len]);
     let data = packet.tail(header_len);
     let length = header.total_len - header_len;
+    // The header of the upper layer stays in the front of the packet that
+    // has it, where everything looks for it.
+    let upper = front.len().min(HEAD).min(header.total_len) - header_len;
+    first[header_len..header_len + upper].copy_from_slice(&front[header_len..header_len + upper]);
     let mut fragments = Vec::with_capacity(length.div_ceil(room).max(1));
     let mut offset = 0;
     loop {
@@ -51,8 +55,13 @@ pub fn fragment(packet: &Packet, mtu: usize, id: u16) -> Result<Vec<Packet>, Mal
         head[10..12].fill(0);
         let sum = checksum::of(head);
         head[10..12].copy_from_slice(&sum.to_be_bytes());
-        let mut payload = data.split_off_front(offset);
-        payload.truncate(take);
+        let upper = if offset == 0 { upper.min(take) } else { 0 };
+        let mut payload = data.split_off_front(offset + upper);
+        payload.truncate(take - upper);
+        let head = match offset {
+            0 => &first[..header_len + upper],
+            _ => &later[..header_len],
+        };
         fragments.push(Packet::new(head, payload, Checksum::Unchecked));
         offset += take;
         if last {
@@ -287,6 +296,7 @@ impl Reassembler {
 mod tests {
     use super::*;
     use crate::{bytes::Payload, ip};
+    use alloc::vec;
 
     fn fragment(id: u16, offset: usize, data: &[u8], more: bool) -> Fragment {
         let header = ipv4::Header {
@@ -336,6 +346,35 @@ mod tests {
         let fragments = super::fragment(packet, mtu, 77).unwrap();
         assert!(fragments.iter().all(|f| f.len() <= mtu));
         fragments
+    }
+
+    /// What a cut packet's receiver and the rules on its way look for is in
+    /// the front, also of one that came in one buffer.
+    #[test]
+    fn ports_stay_in_the_front() {
+        let route = ip::Route {
+            src: Ipv4Addr::new(10, 0, 0, 1).into(),
+            dst: Ipv4Addr::new(10, 0, 0, 2).into(),
+            ttl: 9,
+            tos: 0,
+            dont_fragment: false,
+            offload: false,
+        };
+        let header = [0, 1, 0, 2, 0x07, 0xd8, 0, 0];
+        let data = Payload::from_bytes(Bytes::from_vec(vec![5; 2000]));
+        let built = ip::build(&route, ip::UDP, &header, 6, data);
+        let written = Packet::from_wire(Bytes::from_vec(built.to_wire()));
+        for packet in [built, written] {
+            let [whole] = &fragment_for(&packet, 3000)[..] else {
+                panic!("one packet");
+            };
+            let datagram = ip::parse(whole.clone()).unwrap();
+            let (udp, data) = datagram.udp().unwrap();
+            assert_eq!((udp.src_port, udp.dst_port), (1, 2));
+            assert_eq!(data.to_vec(), vec![5; 2000]);
+            let first = ip::parse(fragment_for(&packet, 1000).remove(0)).unwrap();
+            assert_eq!(first.upper_front()[..4], header[..4]);
+        }
     }
 
     #[test]
