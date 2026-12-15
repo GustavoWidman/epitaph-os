@@ -3,22 +3,19 @@
 //! their weights, metrics, the marks and the packet information of sockets,
 //! neighbors set by hand and answered for.
 
-use std::ffi::c_void;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use cases::identity::{become_user, expect};
 use cases::namespaces::must;
 use cases::net::{
-    self, get_int, set_int, set_opt, Addr, Iovec, MsgHdr, AF_INET, AF_INET6, IPPROTO_IP,
-    IPPROTO_IPV6, SOL_SOCKET,
+    self, get_int, set_int, set_opt, AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, SOL_SOCKET,
 };
+use cases::netlink;
 use cases::netlink::*;
 use cases::networks::*;
 use cases::raw::{EACCES, EADDRNOTAVAIL, EEXIST, EINVAL, ENOENT, EPERM};
-use cases::{fail, netlink};
 
 const EHOSTUNREACH: i32 = 113;
 const ENETUNREACH: i32 = 101;
@@ -589,64 +586,6 @@ fn marks() {
     }
 }
 
-/// The control message of `level` and `kind` that comes with the next
-/// datagram, and who sent it.
-fn told(socket: &UdpSocket, level: i32, kind: i32) -> (Vec<u8>, SocketAddr) {
-    let mut data = [0u8; 64];
-    let mut vector = Iovec {
-        base: data.as_mut_ptr().cast(),
-        len: data.len(),
-    };
-    let mut from = Addr::empty();
-    let mut control = [0u64; 16];
-    let mut header = MsgHdr::new(&mut vector, Some(&mut from));
-    header.control = control.as_mut_ptr().cast::<c_void>();
-    header.controllen = 128;
-    // SAFETY: the header names buffers of the lengths it gives.
-    let received = unsafe { net::raw::recvmsg(socket.as_raw_fd(), &mut header, 0) };
-    if received < 0 {
-        fail(std::io::Error::last_os_error());
-    }
-    from.len = header.namelen;
-    let bytes: Vec<u8> = control.iter().flat_map(|word| word.to_ne_bytes()).collect();
-    let word = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
-    expect((word(8), word(12)), (level, kind), "a control message");
-    let from = from.get().expect("a sender");
-    (bytes[16..word(0) as usize].to_vec(), from)
-}
-
-/// Sends a datagram with one control message.
-fn send_with(
-    socket: &UdpSocket,
-    to: SocketAddr,
-    (level, kind): (i32, i32),
-    data: &[u8],
-) -> std::io::Result<()> {
-    let mut to = Addr::new(to);
-    let mut vector = Iovec {
-        base: b"hi".as_ptr() as *mut c_void,
-        len: 2,
-    };
-    let mut control = [0u64; 16];
-    let mut bytes = (16 + data.len()).to_ne_bytes().to_vec();
-    bytes.extend(level.to_ne_bytes());
-    bytes.extend(kind.to_ne_bytes());
-    bytes.extend(data);
-    for (word, piece) in control.iter_mut().zip(bytes.chunks(8)) {
-        let mut whole = [0; 8];
-        whole[..piece.len()].copy_from_slice(piece);
-        *word = u64::from_ne_bytes(whole);
-    }
-    let mut header = MsgHdr::new(&mut vector, Some(&mut to));
-    header.control = control.as_mut_ptr().cast();
-    header.controllen = bytes.len().next_multiple_of(8) as u32;
-    // SAFETY: the header names buffers of the lengths it gives.
-    match unsafe { net::raw::sendmsg(socket.as_raw_fd(), &header, 0) } {
-        ..0 => Err(std::io::Error::last_os_error()),
-        _ => Ok(()),
-    }
-}
-
 /// Where a datagram came in, and by where the answer goes.
 fn packet_information() {
     let fork = Fork::parted();
@@ -661,17 +600,17 @@ fn packet_information() {
     let there = must(left.on(|| UdpSocket::bind("10.1.0.2:0")), "a client");
     must(there.set_read_timeout(timeout), "a timeout");
     must(there.send_to(b"hi", ("10.1.0.5", PORT)), "a datagram");
-    let (info, from) = told(&wild, IPPROTO_IP, IP_PKTINFO);
+    let (_, info, from) = told(&wild, &mut [0; 64], IPPROTO_IP, IP_PKTINFO);
     let want = [&index[..], &[10, 1, 0, 5], &[10, 1, 0, 5]].concat();
     expect(&info, &want, "where an IPv4 datagram came in");
     // The answer from the address that was asked.
     let info = [[0; 4], [10, 1, 0, 5], [0; 4]].concat();
     let pktinfo = (IPPROTO_IP, IP_PKTINFO);
-    must(send_with(&wild, from, pktinfo, &info), "an answer");
+    must(send_with(&wild, from, pktinfo, &info, b"hi"), "an answer");
     let (_, from) = must(there.recv_from(&mut [0; 8]), "the answer");
     expect(from.to_string(), format!("10.1.0.5:{PORT}"), "its source");
     let info = [[0; 4], [10, 66, 0, 1], [0; 4]].concat();
-    let sent = send_with(&wild, from, pktinfo, &info);
+    let sent = send_with(&wild, from, pktinfo, &info, b"hi");
     let code = sent.map_err(|error| error.raw_os_error());
     expect(
         code,
@@ -688,7 +627,7 @@ fn packet_information() {
     expect(code, 0, "a rule");
     let info = [index, [0; 4], [0; 4]].concat();
     let to: SocketAddr = format!("10.9.0.1:{PORT}").parse().unwrap();
-    must(send_with(&wild, to, pktinfo, &info), "a datagram");
+    must(send_with(&wild, to, pktinfo, &info, b"hi"), "a datagram");
     let (_, from) = must(server.recv_from(&mut [0; 8]), "a datagram");
     let sources = ["10.1.0.1", "10.1.0.5"].map(|ip| ip.parse::<IpAddr>().unwrap());
     expect(sources.contains(&from.ip()), true, "the source it got");
@@ -703,12 +642,12 @@ fn packet_information() {
     let there = must(left.on(|| UdpSocket::bind("[fd01::2]:0")), "a client");
     must(there.set_read_timeout(timeout), "a timeout");
     must(there.send_to(b"hi", ("fd01::1", PORT)), "a datagram");
-    let (info, from) = told(&wild, IPPROTO_IPV6, IPV6_PKTINFO);
+    let (_, info, from) = told(&wild, &mut [0; 64], IPPROTO_IPV6, IPV6_PKTINFO);
     let source = octets("fd01::1".parse().unwrap()).1;
     let want = [&source[..], &index].concat();
     expect(&info, &want, "where an IPv6 datagram came in");
     let pktinfo = (IPPROTO_IPV6, IPV6_PKTINFO);
-    must(send_with(&wild, from, pktinfo, &info), "an answer");
+    must(send_with(&wild, from, pktinfo, &info, b"hi"), "an answer");
     let (_, from) = must(there.recv_from(&mut [0; 8]), "the answer");
     expect(from.ip().to_string(), "fd01::1".into(), "its source");
 }

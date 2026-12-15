@@ -11,7 +11,7 @@ use std::time::Duration;
 use cases::identity::expect;
 use cases::namespaces::must;
 use cases::net::{
-    set_int, socket_of, AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IP_TTL, SOCK_RAW,
+    get_int, set_int, socket_of, AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IP_TTL, SOCK_RAW,
 };
 use cases::networks::*;
 
@@ -21,6 +21,8 @@ const IP_MTU_DISCOVER: i32 = 10;
 const IPV6_UNICAST_HOPS: i32 = 16;
 const IPV6_MTU_DISCOVER: i32 = 23;
 const PMTUDISC_DONT: i32 = 0;
+const PMTUDISC_WANT: i32 = 1;
+const PMTUDISC_DO: i32 = 2;
 /// Sets the bit that forbids cutting, whatever is known of the path.
 const PMTUDISC_PROBE: i32 = 3;
 
@@ -29,6 +31,7 @@ const RTN_UNREACHABLE: u8 = 7;
 const RTN_PROHIBIT: u8 = 8;
 
 const PORT: u16 = 7000;
+const EMSGSIZE: i32 = 90;
 
 /// A client and a server with a router between them.
 struct Network {
@@ -322,10 +325,22 @@ fn sizes() {
     let near = datagrams(&net.client, "10.1.0.2", 0);
     let far = datagrams(&net.server, "10.2.0.2", PORT);
     let heard = listener(&net.client, false);
+    let mode = get_int(&near, IPPROTO_IP, IP_MTU_DISCOVER);
+    expect(mode.ok(), Some(PMTUDISC_WANT), "what a socket starts with");
     set(&near, false, IP_MTU_DISCOVER, 0, PMTUDISC_PROBE);
-    send(&near, "10.2.0.2", 1400);
-    let want = Some(error(3, 4, 1300, "10.1.0.1"));
-    expect(hear(&heard, "10.2.0.2"), want, "a packet not to be cut");
+    // The second as well, though the first showed what the path takes.
+    for _ in 0..2 {
+        send(&near, "10.2.0.2", 1400);
+        let want = Some(error(3, 4, 1300, "10.1.0.1"));
+        expect(hear(&heard, "10.2.0.2"), want, "a packet not to be cut");
+    }
+    set(&near, false, IP_MTU_DISCOVER, 0, PMTUDISC_DO);
+    let sent = near.send_to(&[0; 1400], ("10.2.0.2", PORT));
+    expect(
+        sent.err().and_then(|error| error.raw_os_error()),
+        Some(EMSGSIZE),
+        "a send past what the path takes",
+    );
     set(&near, false, IP_MTU_DISCOVER, 0, PMTUDISC_DONT);
     for length in [1400, 4000, 60000] {
         send(&near, "10.2.0.2", length);

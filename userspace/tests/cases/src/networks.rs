@@ -1,9 +1,10 @@
 //! Networks of machines, each a network namespace, joined by pairs of
 //! `veth` interfaces and set up through netlink.
 
+use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -11,7 +12,9 @@ use std::time::{Duration, Instant};
 use crate::fail;
 use crate::identity::expect;
 use crate::namespaces::{must, unshare, CLONE_NEWNET};
-use crate::net::{if_index, AF_INET, AF_INET6, AF_UNSPEC, IFF_RUNNING, IFF_UP};
+use crate::net::{
+    self, if_index, Addr, Iovec, MsgHdr, AF_INET, AF_INET6, AF_UNSPEC, IFF_RUNNING, IFF_UP,
+};
 use crate::netlink::{self, *};
 use crate::raw::{call, Sys};
 
@@ -365,4 +368,72 @@ pub fn eventually(what: &str, mut done: impl FnMut() -> bool) {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Receives a datagram into `data`, and returns its length, the control
+/// message of `level` and `kind` that comes with it, and who sent it.
+pub fn told(
+    socket: &UdpSocket,
+    data: &mut [u8],
+    level: i32,
+    kind: i32,
+) -> (usize, Vec<u8>, SocketAddr) {
+    let mut vector = Iovec {
+        base: data.as_mut_ptr().cast(),
+        len: data.len(),
+    };
+    let mut from = Addr::empty();
+    let mut control = [0u64; 16];
+    let mut header = MsgHdr::new(&mut vector, Some(&mut from));
+    header.control = control.as_mut_ptr().cast::<c_void>();
+    header.controllen = 128;
+    // SAFETY: the header names buffers of the lengths it gives.
+    let received = unsafe { net::raw::recvmsg(socket.as_raw_fd(), &mut header, 0) };
+    if received < 0 {
+        fail(std::io::Error::last_os_error());
+    }
+    from.len = header.namelen;
+    let bytes: Vec<u8> = control.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let word = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+    expect((word(8), word(12)), (level, kind), "a control message");
+    let from = from.get().expect("a sender");
+    (
+        received as usize,
+        bytes[16..word(0) as usize].to_vec(),
+        from,
+    )
+}
+
+/// Sends `data` with one control message, which holds `asked`.
+pub fn send_with(
+    socket: &UdpSocket,
+    to: SocketAddr,
+    (level, kind): (i32, i32),
+    asked: &[u8],
+    data: &[u8],
+) -> std::io::Result<()> {
+    let mut to = Addr::new(to);
+    let mut vector = Iovec {
+        base: data.as_ptr() as *mut c_void,
+        len: data.len(),
+    };
+    let mut control = [0u64; 16];
+    let mut bytes = (16 + asked.len()).to_ne_bytes().to_vec();
+    bytes.extend(level.to_ne_bytes());
+    bytes.extend(kind.to_ne_bytes());
+    bytes.extend(asked);
+    for (word, piece) in control.iter_mut().zip(bytes.chunks(8)) {
+        let mut whole = [0; 8];
+        whole[..piece.len()].copy_from_slice(piece);
+        *word = u64::from_ne_bytes(whole);
+    }
+    let mut header = MsgHdr::new(&mut vector, Some(&mut to));
+    header.control = control.as_mut_ptr().cast::<c_void>();
+    header.controllen = bytes.len().next_multiple_of(8) as u32;
+    // SAFETY: the header names buffers of the lengths it gives.
+    let sent = unsafe { net::raw::sendmsg(socket.as_raw_fd(), &header, 0) };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
