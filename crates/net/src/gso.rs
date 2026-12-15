@@ -1,10 +1,10 @@
 //! Segmentation and checksum offload done in software, and the partial
 //! checksum a device finishes.
 //!
-//! [`segment`] splits a TCP super-segment, a packet carrying several
-//! MSS of payload, into the segments a device with TCP segmentation
-//! offload would send. The segments share the super-segment's payload
-//! buffers; only their headers are written.
+//! [`segment`] splits a super-segment, a TCP packet carrying several MSS of
+//! payload or a UDP packet carrying the data of several datagrams, into the
+//! packets a device with segmentation offload would send. They share the
+//! super-segment's payload buffers; only their headers are written.
 //!
 //! [`partial_checksum`] leaves a TCP or UDP checksum for the device, as
 //! virtio's `VIRTIO_NET_HDR_F_NEEDS_CSUM` expects: the field holds the
@@ -31,6 +31,20 @@ pub struct Offload {
     pub csum_start: usize,
     pub csum_offset: usize,
     pub header_len: usize,
+}
+
+/// The most datagrams that one UDP packet carries.
+pub const MOST_DATAGRAMS: usize = 128;
+
+/// Whether a super-segment is one of UDP and not of TCP.
+#[inline]
+pub fn is_udp(packet: &Packet) -> bool {
+    let front = packet.front();
+    let at = match front.first() {
+        Some(first) if first >> 4 == 4 => 9,
+        _ => 6,
+    };
+    front.get(at) == Some(&protocol::UDP)
 }
 
 /// The headers of a whole TCP or UDP packet.
@@ -154,20 +168,22 @@ pub fn finish_checksum(packet: &mut Packet) -> Result<()> {
     Ok(())
 }
 
-/// Splits a TCP packet into segments of at most `mss` payload bytes, their
-/// checksums missing. Sequence numbers advance; FIN and PSH stay on the
-/// last segment, CWR on the first; each IPv4 segment takes the next id and
-/// its own header checksum. The segments keep the packet's header layout,
-/// so the [`Offload`] of the packet holds for each.
+/// Splits a packet into segments of at most `mss` payload bytes, their
+/// checksums missing. TCP's sequence numbers advance; FIN and PSH stay on
+/// the last segment, CWR on the first; each UDP segment is a datagram of its
+/// own, and each IPv4 segment takes the next id and its own header checksum.
+/// The segments keep the packet's header layout, so the [`Offload`] of the
+/// packet holds for each.
 pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
     let headers = Headers::parse(packet)?;
-    if headers.protocol != protocol::TCP || mss == 0 || headers.end > HEAD {
+    if mss == 0 || headers.end > HEAD {
         return Err(Malformed::BadField);
     }
+    let tcp = headers.protocol == protocol::TCP;
     let data = packet.tail(headers.end);
     let template = &packet.front()[..headers.end];
     let upper = headers.upper;
-    let seq = be32(template, upper + 4);
+    let seq = if tcp { be32(template, upper + 4) } else { 0 };
     let count = data.len().div_ceil(mss).max(1);
     let mut segments = Vec::with_capacity(count);
     for index in 0..count {
@@ -176,15 +192,20 @@ pub fn segment(packet: &Packet, mss: usize) -> Result<Vec<Packet>> {
         let mut head = [0u8; HEAD];
         let head = &mut head[..headers.end];
         head.copy_from_slice(template);
-        head[upper + 4..upper + 8].copy_from_slice(&seq.wrapping_add(offset as u32).to_be_bytes());
-        if index + 1 < count {
-            head[upper + 13] &= !(tcp::Flags::FIN.0 | tcp::Flags::PSH.0);
-        }
-        if index > 0 {
-            // CWR.
-            head[upper + 13] &= !0x80;
-        }
         let transport_len = headers.end - upper + length;
+        if tcp {
+            let seq = seq.wrapping_add(offset as u32);
+            head[upper + 4..upper + 8].copy_from_slice(&seq.to_be_bytes());
+            if index + 1 < count {
+                head[upper + 13] &= !(tcp::Flags::FIN.0 | tcp::Flags::PSH.0);
+            }
+            if index > 0 {
+                // CWR.
+                head[upper + 13] &= !0x80;
+            }
+        } else {
+            head[upper + 4..upper + 6].copy_from_slice(&(transport_len as u16).to_be_bytes());
+        }
         match headers.v4 {
             Some(v4) => {
                 let id = v4.id.wrapping_add(index as u16);
@@ -395,8 +416,44 @@ mod tests {
         assert_eq!(one.len(), 1);
         assert!(receive(finished(one[0].clone()).to_wire()).has(Flags::FIN));
         assert_eq!(segment(&packet, 0).err(), Some(Malformed::BadField));
-        // Not TCP.
-        let udp = ip::build(&route, ip::UDP, &[0; 8], 6, Payload::new());
-        assert_eq!(segment(&udp, 1448).err(), Some(Malformed::BadField));
+        // Neither TCP nor UDP.
+        let echo = ip::build(&route, ip::ICMP, &[0; 8], 2, Payload::new());
+        assert_eq!(segment(&echo, 1448).err(), Some(Malformed::BadField));
+    }
+
+    #[test]
+    fn datagrams_of_one_packet() {
+        let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+        for route in routes() {
+            let mut header = [0u8; udp::HEADER];
+            udp::Header {
+                src_port: 1000,
+                dst_port: 2000,
+                length: udp::HEADER + data.len(),
+                checksum: 0,
+            }
+            .emit(&mut header);
+            let payload = Payload::from_bytes(Bytes::copy_from(&data));
+            let mut packet = ip::build(&route, ip::UDP, &header, 6, payload);
+            packet.gso = Some(1200);
+            assert!(is_udp(&packet));
+            assert!(!is_udp(&super_segment(&route, &data)));
+            let headers = if route.dst.is_ipv4() { 28 } else { 48 };
+            assert_eq!(ip::packet_size(&packet), headers + 1200);
+            let mut received = Vec::new();
+            for (segment, length) in segment(&packet, 1200)
+                .unwrap()
+                .into_iter()
+                .zip([1200, 1200, 600])
+            {
+                assert_eq!(segment.len(), headers + length);
+                let wire = finished(segment).to_wire();
+                let datagram = ip::parse(Packet::from_wire(Bytes::from_vec(wire))).unwrap();
+                let (header, payload) = datagram.udp().unwrap();
+                assert_eq!((header.src_port, header.dst_port), (1000, 2000));
+                received.extend(payload.to_vec());
+            }
+            assert_eq!(received, data);
+        }
     }
 }

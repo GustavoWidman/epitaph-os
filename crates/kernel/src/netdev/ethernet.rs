@@ -234,11 +234,12 @@ pub fn finish(
         send(frame);
         Ok(())
     };
-    let able = match frame.header.ethertype {
+    let able = |_: &u16| match frame.header.ethertype {
+        _ if gso::is_udp(&frame.packet) => offloads.uso,
         ethertype::IPV6 => offloads.tso6,
         _ => offloads.tso4,
     };
-    let Some(mss) = frame.packet.gso.filter(|_| !able) else {
+    let Some(mss) = frame.packet.gso.filter(|mss| !able(mss)) else {
         return finish(frame);
     };
     for packet in gso::segment(&frame.packet, usize::from(mss))? {

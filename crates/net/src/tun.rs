@@ -43,10 +43,18 @@ pub mod offload {
     pub const TSO6: u32 = 0x4;
     pub const TSO_ECN: u32 = 0x8;
     pub const UFO: u32 = 0x10;
+    pub const USO4: u32 = 0x20;
+    pub const USO6: u32 = 0x40;
 
     /// Whether a device can have `wanted`. Whoever cuts segments finishes
-    /// their checksums, so all others need [`CSUM`].
+    /// their checksums, so all others need [`CSUM`]. Datagrams are cut over
+    /// both versions of IP or over none.
     pub fn possible(wanted: u32) -> bool {
+        let both = USO4 | USO6;
+        let wanted = match wanted & (both | CSUM) == both | CSUM {
+            true => wanted & !both,
+            false => wanted,
+        };
         let segments = wanted & (TSO4 | TSO6) != 0;
         let known = match (wanted & CSUM != 0, segments) {
             (false, _) => 0,
@@ -382,8 +390,10 @@ mod tests {
 
     #[test]
     fn offloads_need_a_finished_checksum() {
-        use offload::{possible, CSUM, TSO4, TSO6, TSO_ECN, UFO};
-        for wanted in [0, CSUM, CSUM | TSO4, CSUM | TSO4 | TSO6 | TSO_ECN | UFO] {
+        use offload::{possible, CSUM, TSO4, TSO6, TSO_ECN, UFO, USO4, USO6};
+        let datagrams = CSUM | USO4 | USO6;
+        let all = datagrams | TSO4 | TSO6 | TSO_ECN | UFO;
+        for wanted in [0, CSUM, CSUM | TSO4, datagrams, all] {
             assert!(possible(wanted), "{wanted:#x}");
         }
         for wanted in [TSO4, TSO_ECN, CSUM | TSO_ECN, CSUM | 0x20, 0x80] {

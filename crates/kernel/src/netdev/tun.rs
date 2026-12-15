@@ -187,6 +187,7 @@ impl Device for Tun {
             checksum: does & offload::CSUM != 0,
             tso4: does & offload::TSO4 != 0,
             tso6: does & offload::TSO6 != 0,
+            uso: does & offload::USO4 != 0,
         }
     }
 

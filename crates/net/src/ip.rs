@@ -9,6 +9,7 @@ use core::{
 use crate::{
     bytes::{Checksum, Packet, Payload, View, HEAD},
     checksum::Sum,
+    gso,
     route::Flow,
     wire::{be16, icmp, ipv4, ipv6, protocol, tcp, udp, Malformed, Result},
 };
@@ -290,10 +291,13 @@ pub fn packet_size(packet: &Packet) -> usize {
         Some(first) if first >> 4 == 4 => usize::from(first & 0xf) * 4,
         _ => ipv6::HEADER,
     };
-    let tcp = front
-        .get(upper + 12)
-        .map_or(0, |byte| usize::from(byte >> 4) * 4);
-    (upper + tcp + usize::from(mss)).min(packet.len())
+    let transport = match gso::is_udp(packet) {
+        true => udp::HEADER,
+        false => front
+            .get(upper + 12)
+            .map_or(0, |byte| usize::from(byte >> 4) * 4),
+    };
+    (upper + transport + usize::from(mss)).min(packet.len())
 }
 
 /// Whether a router, or this machine, may cut `packet`: an IPv4 one that

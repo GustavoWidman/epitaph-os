@@ -183,6 +183,8 @@ pub struct Offloads {
     /// It segments TCP super-segments over IPv4 and over IPv6.
     pub tso4: bool,
     pub tso6: bool,
+    /// It cuts packets that carry several UDP datagrams, over either.
+    pub uso: bool,
 }
 
 impl Offloads {
@@ -192,6 +194,7 @@ impl Offloads {
         checksum: true,
         tso4: true,
         tso6: true,
+        uso: true,
     };
 }
 

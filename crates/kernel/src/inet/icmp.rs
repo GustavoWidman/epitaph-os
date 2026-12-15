@@ -740,10 +740,7 @@ impl RawSocket {
             return Err(Errno::EMSGSIZE);
         }
         let header_len = if dst.is_ipv6() { 40 } else { 20 };
-        let whole = path.local || header_len + data.len() <= path.mtu;
-        if !whole && dst.is_ipv6() {
-            return Err(Errno::EMSGSIZE);
-        }
+        let whole = options.forbids_cutting(&path, dst, header_len + data.len())?;
         let route = Route {
             src,
             dst,
@@ -795,7 +792,7 @@ impl RawSocket {
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
-        if !path.local && data.len() > path.mtu {
+        if !path.local && data.len() > options.mtu(&path) {
             return Err(Errno::EMSGSIZE);
         }
         if head[12..16] == [0; 4] {
