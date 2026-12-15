@@ -10,6 +10,7 @@ use core::{
 
 use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption, Timeval};
 use cred::Capability;
+use landlock::Net as Ports;
 use net::{tcp::Info, Bytes};
 use vfs::OpenFile;
 
@@ -304,6 +305,17 @@ fn local_address(socket: &Socket) -> SocketAddr {
     }
 }
 
+/// `EACCES` if the Landlock domain of the caller withholds `right` on the
+/// port from a TCP socket.
+fn confine(socket: &Socket, right: Ports, port: u16) -> Result<()> {
+    match &cred().domain {
+        Some(domain) if matches!(socket, Socket::Tcp(_)) && !domain.allows_port(right, port) => {
+            Err(Errno::EACCES)
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn bind(socket: Socket, address: u64, length: u32) -> Result {
     let family = socket.family();
     let address = match read_address(family, address, length, false)? {
@@ -314,6 +326,8 @@ pub fn bind(socket: Socket, address: u64, length: u32) -> Result {
         }
         Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
     };
+    let right = Ports::LANDLOCK_ACCESS_NET_BIND_TCP;
+    confine(&socket, right, address.port())?;
     check_bind(&socket, address)?;
     match socket {
         Socket::Tcp(socket) => socket.bind(address)?,
@@ -373,7 +387,11 @@ pub fn connect(file: &OpenFile, socket: Socket, address: u64, length: u32) -> Re
     let datagram = !matches!(socket, Socket::Tcp(_));
     let target = read_address(socket.family(), address, length, datagram)?;
     let address = match target {
-        Target::Address(address) => Some(peer(&socket, address)?),
+        Target::Address(address) => {
+            let right = Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP;
+            confine(&socket, right, address.port())?;
+            Some(peer(&socket, address)?)
+        }
         Target::Unspecified => None,
     };
     match (socket, address) {

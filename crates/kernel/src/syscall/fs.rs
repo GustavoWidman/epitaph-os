@@ -7,6 +7,7 @@ use abi::{
     Stat, AT_FDCWD,
 };
 use cred::Capability;
+use landlock::Fs;
 use vfs::{Access, FileType, OpenFile, Whence};
 
 use super::{mount_ids, read_path, with_caller, Result};
@@ -812,8 +813,19 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
             let on: i32 = uaccess::read(arg)?;
             sigio::set_async(&file, on != 0).map(|()| 0)
         }
+        _ if is_device(&file) && !file.has_rights(Fs::LANDLOCK_ACCESS_FS_IOCTL_DEV) => {
+            Err(Errno::EACCES)
+        }
         _ => file.ioctl(cmd, arg),
     }
+}
+
+fn is_device(file: &OpenFile) -> bool {
+    let file_type = file.path().map(|path| path.file_type());
+    matches!(
+        file_type,
+        Some(FileType::CharDevice | FileType::BlockDevice)
+    )
 }
 
 pub fn mkdirat(dirfd: i32, path: u64, mode: u32) -> Result {

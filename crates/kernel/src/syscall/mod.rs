@@ -13,6 +13,7 @@ mod futex;
 mod inet;
 mod ipc;
 mod kcmp;
+mod landlock;
 mod link;
 mod mm;
 pub(crate) mod mount;
@@ -335,6 +336,9 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::capset => cred::capset(a0, a1),
         Sysno::prctl => process::prctl(a0 as u32, [a1, a2, a3, a4]),
         Sysno::seccomp => seccomp::seccomp(a0 as u32, a1, a2),
+        Sysno::landlock_create_ruleset => landlock::create_ruleset(a0, a1, a2 as u32),
+        Sysno::landlock_add_rule => landlock::add_rule(a0 as i32, a1 as u32, a2, a3 as u32),
+        Sysno::landlock_restrict_self => landlock::restrict_self(a0 as i32, a1 as u32),
         Sysno::sched_getaffinity => sched::sched_getaffinity(a0 as i32, a1, a2),
         Sysno::sched_setaffinity => sched::sched_setaffinity(a0 as i32, a1, a2),
         Sysno::sched_getscheduler => sched::sched_getscheduler(a0 as i32),

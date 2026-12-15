@@ -14,6 +14,7 @@ use core::sync::atomic::Ordering;
 
 use abi::{Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack, Siginfo, Signal, Sysno};
 use cred::OVERFLOW_ID;
+use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{current, exit, timers::Shot, Life, Notice, Pid, Process, Thread, NSIG, SS_DISABLE};
@@ -342,13 +343,18 @@ fn ignored(process: &Process, signal: Signal, blocked: u64) -> bool {
 
 /// Whether the caller may send `signal` to `target`: to itself, to a
 /// process of its user, with `CAP_KILL` to any. `SIGCONT` also reaches any
-/// process in the caller's session.
+/// process in the caller's session. A Landlock domain may keep any of them
+/// from the others.
 pub fn may_signal(target: &Process, signal: Signal) -> bool {
     let current = current();
     let sender = current.process();
-    core::ptr::eq(&**sender, target)
-        || super::cred().may_signal(&target.cred())
-        || (signal == Signal::SIGCONT && sender.group().sid == target.group().sid)
+    if core::ptr::eq(&**sender, target) {
+        return true;
+    }
+    let (caller, theirs) = (super::cred(), target.cred());
+    let in_session = signal == Signal::SIGCONT && sender.group().sid == target.group().sid;
+    caller.may_signal(&theirs)
+        || in_session && caller.reaches(&theirs, Scope::LANDLOCK_SCOPE_SIGNAL)
 }
 
 /// Whether a signal sent to `process` does nothing unless it is blocked.
