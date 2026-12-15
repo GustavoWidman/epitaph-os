@@ -13,6 +13,7 @@
 
 pub mod aarch64;
 mod consts;
+pub mod futex;
 mod generated;
 pub mod ipc;
 mod personality;
