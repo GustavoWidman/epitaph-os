@@ -858,6 +858,10 @@ impl FileSystem for Ext4Fs {
         Ok(())
     }
 
+    fn keeps_dentries(&self) -> bool {
+        true
+    }
+
     fn unmounted(&self) {
         if self.shared.mounts.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.shared.shut_down();

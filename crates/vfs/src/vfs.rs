@@ -168,7 +168,15 @@ impl Vfs {
         drop(mounts);
         drop(nested);
         drop(at);
+        // Kept dentries would hold the filesystem's inodes on.
+        crate::dentry::forget_kept();
         Ok(())
+    }
+
+    /// Lets go of the directory dentries kept for walks, for
+    /// `drop_caches`: the inodes they hold may go then.
+    pub fn forget_dentries(&self) {
+        crate::dentry::forget_kept();
     }
 
     /// The root of `fs` mounted nowhere in the tree, for files the kernel
