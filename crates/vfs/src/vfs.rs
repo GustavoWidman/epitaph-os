@@ -430,7 +430,10 @@ impl Vfs {
                         ..SetAttr::default()
                     })?;
                 }
-                OpenFile::open_inode(target, access, flags)
+                match target.inode().open(caller.cred) {
+                    Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags),
+                    None => OpenFile::open_inode(target, access, flags),
+                }
             }
             FileType::Directory => OpenFile::open_inode(target, access, flags),
             FileType::CharDevice => return self.open_device(target, flags),
