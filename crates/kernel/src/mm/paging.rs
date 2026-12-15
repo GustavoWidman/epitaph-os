@@ -99,11 +99,25 @@ pub fn map(
     frame: PhysAddr,
     flags: PageFlags,
 ) -> Result<(), MapError> {
-    let _kernel = (root == kernel_root()).then(|| KERNEL_TABLES.lock());
-    match LeafTable::make(root, virt)?.map(virt, frame, flags) {
+    let place = |mut table: LeafTable| match table.map(virt, frame, flags) {
         true => Ok(()),
         false => Err(MapError::AlreadyMapped),
+    };
+    if root != kernel_root() {
+        return place(LeafTable::make(root, virt)?);
     }
+    // What a reclaim frees may be mapped in the kernel half, whose lock it
+    // then takes, so it runs without the lock.
+    for _ in 0..frame::RECLAIM_TRIES {
+        let mapped = {
+            let _kernel = KERNEL_TABLES.lock();
+            LeafTable::make_from(root, virt, frame::alloc_zeroed_frame_once).and_then(place)
+        };
+        if mapped != Err(MapError::OutOfMemory) || !frame::reclaim_for(0) {
+            return mapped;
+        }
+    }
+    Err(MapError::OutOfMemory)
 }
 
 /// A last-level table, to map several pages close to each other with one
@@ -117,11 +131,20 @@ pub struct LeafTable {
 impl LeafTable {
     /// The table of `root` that covers `virt`, made if it is missing.
     pub fn make(root: PhysAddr, virt: VirtAddr) -> Result<LeafTable, MapError> {
+        Self::make_from(root, virt, allocate_table)
+    }
+
+    /// [`LeafTable::make`] out of the zeroed frames of `allocate`.
+    fn make_from(
+        root: PhysAddr,
+        virt: VirtAddr,
+        allocate: impl Fn() -> Option<PhysAddr>,
+    ) -> Result<LeafTable, MapError> {
         let mut current = root;
         for level in (2..=LEVELS).rev() {
             let entry = &mut table(current)[index(virt, level)];
             if !CurrentArch::is_present(*entry) {
-                let next = allocate_table().ok_or(MapError::OutOfMemory)?;
+                let next = allocate().ok_or(MapError::OutOfMemory)?;
                 *entry = CurrentArch::table_entry(next);
             } else if !CurrentArch::is_table(*entry) {
                 return Err(MapError::BlockInTheWay);

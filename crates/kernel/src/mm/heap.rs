@@ -1,5 +1,7 @@
 //! The kernel heap: slab caches for small objects, whole buddy blocks for
-//! everything else. Every address it returns is in the direct map.
+//! everything else, both in the direct map. When no block of the size is
+//! free, what is larger than a page is made of single frames instead, in
+//! [`scattered`].
 //!
 //! A small object comes from this CPU's magazine for its size class, which
 //! refills from and drains to the shared slab caches in batches.
@@ -17,7 +19,7 @@ use core::{
 use super::{
     cache,
     frame::{self, MAX_ORDER},
-    PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
+    scattered, PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
 };
 use crate::sync::IrqSpinLock;
 
@@ -89,11 +91,7 @@ impl KernelAllocator {
                 magazine.pop().unwrap_or(null_mut())
             })
             .unwrap_or_else(|| HEAP.lock().allocate(class)),
-            None => match large_order(layout) {
-                Some(order) => frame::alloc_frames(order)
-                    .map_or(null_mut(), |frames| frames.to_virt().as_ptr()),
-                None => null_mut(),
-            },
+            None => alloc_large(pages_of(layout)).map_or(null_mut(), VirtAddr::as_ptr),
         }
     }
 }
@@ -103,7 +101,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
         let mut object = unsafe { self.alloc_once(layout) };
         // A slab that found no frame held the heap's lock; reclaim and try
         // again now that nothing here holds it. A large allocation has
-        // reclaimed already, in `alloc_frames`.
+        // reclaimed already, in `alloc_large`.
         if size_class(layout).is_some() {
             for _ in 0..frame::RECLAIM_TRIES {
                 if !object.is_null() || !frame::reclaim_for(0) {
@@ -131,8 +129,11 @@ unsafe impl GlobalAlloc for KernelAllocator {
                 }
             }
             None => {
-                large_order(layout).expect("freeing an impossible allocation");
-                frame::put_frames(direct_map_phys(ptr));
+                if scattered::contains(ptr as u64) {
+                    scattered::free(VirtAddr::new(ptr as u64), pages_of(layout));
+                } else {
+                    frame::put_frames(direct_map_phys(ptr));
+                }
             }
         }
     }
@@ -250,10 +251,23 @@ fn size_class(layout: Layout) -> Option<usize> {
     SIZE_CLASSES.iter().position(|&class| class >= size)
 }
 
-fn large_order(layout: Layout) -> Option<usize> {
-    let pages = layout.size().max(layout.align()).div_ceil(PAGE_SIZE);
+fn pages_of(layout: Layout) -> usize {
+    layout.size().max(layout.align()).div_ceil(PAGE_SIZE)
+}
+
+/// `pages` pages for the heap. Memory is not reclaimed for a block, as
+/// single frames serve as well.
+fn alloc_large(pages: usize) -> Option<VirtAddr> {
+    if pages == 1 {
+        return frame::alloc_frames(0).map(PhysAddr::to_virt);
+    }
     let order = pages.next_power_of_two().trailing_zeros() as usize;
-    (order <= MAX_ORDER).then_some(order)
+    let block = (order <= MAX_ORDER).then(|| frame::alloc_frames_once(order));
+    match block.flatten() {
+        Some(block) => Some(block.to_virt()),
+        None if pages <= scattered::MAX_PAGES => scattered::alloc(pages),
+        None => None,
+    }
 }
 
 fn direct_map_phys(ptr: *mut u8) -> PhysAddr {

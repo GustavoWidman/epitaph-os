@@ -31,7 +31,8 @@ Both architectures use 4 KiB pages, four translation levels, and 48-bit virtual 
 | --- | --- |
 | `0x0000_0000_0000_0000` to `0x0000_7fff_ffff_ffff` | User space |
 | `0xffff_8000_0000_0000` to `0xffff_bfff_ffff_ffff` | Direct map of all physical memory, `virt = phys + PHYS_OFFSET` |
-| `0xffff_c000_0000_0000` to `0xffff_dfff_ffff_ffff` | Kernel dynamic mappings: kernel stacks with guard pages, device MMIO |
+| `0xffff_c000_0000_0000` to `0xffff_c03f_ffff_ffff` | Kernel dynamic mappings: kernel stacks with guard pages, device MMIO |
+| `0xffff_c040_0000_0000` to `0xffff_c047_ffff_ffff` | Large kernel buffers made of single frames, in slots of 8 MiB |
 | `0xffff_ffff_8000_0000` to the top | Kernel image |
 
 On `x86_64`, PML4 slots 256 to 511 belong to the kernel. The kernel allocates their next-level tables at boot and copies the 256 entries into every new address space, so later kernel mappings appear everywhere without a sync step. On `aarch64`, `TTBR1_EL1` holds the kernel tables and `TTBR0_EL1` holds the current process tables.
@@ -73,7 +74,7 @@ The stack starts with the strings, what else `execve` puts there and 128 KiB to 
 
 A buddy allocator owns every usable frame. Frames the firmware or the loader ran code from are zeroed before they join it: an emulator such as QEMU keeps its translations of a page's old code, and until all of them are gone every store to the page takes its self-modifying-code path. A `PageInfo` array, indexed by frame number, holds a reference count and flags for each frame. Copy-on-write, shared file mappings, and page cache pages all count references there. The kernel reaches any frame through the direct map, so it never maps a page only to touch it.
 
-The kernel heap is a size-class slab allocator for small objects and the buddy allocator for large ones. Both hand out direct-map addresses. The pages that a read or a write adds to a file on a disk come in rows of 16 that lie next to each other, `mm::Row`, as long as the buddy allocator has one: a request to the disk then takes one piece for 64 KiB, and the CPU copies them faster. Each is freed on its own.
+The kernel heap is a size-class slab allocator for small objects and the buddy allocator for large ones. Both hand out direct-map addresses. When no block is large enough, because memory is in pieces or full of file pages, a buffer of more than a page is made of single frames mapped next to each other instead, so it fails only for want of frames and costs no file page its place. A device cannot reach such a buffer from one address: the network driver describes it page by page, and what other drivers hand to a device is at most a page long or made of whole page cache frames. The pages that a read or a write adds to a file on a disk come in rows of 16 that lie next to each other, `mm::Row`, as long as the buddy allocator has one: a request to the disk then takes one piece for 64 KiB, and the CPU copies them faster. Each is freed on its own.
 
 Each CPU keeps a cache of up to 64 free single frames and, for each slab size class, a magazine of up to 32 free objects, which it uses with interrupts masked and without a lock. An empty cache refills half of itself from the shared allocator under its lock, and a full one gives half back, so a CPU takes the shared lock once per many allocations. Cached frames count as free. A caller that compares free memory exactly, as the kernel tests do, first has every CPU empty its caches through the reschedule IPI.
 

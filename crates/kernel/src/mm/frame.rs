@@ -340,7 +340,7 @@ fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>) -> Option<u32>
 /// Allocates `2^order` contiguous frames, aligned to their size, that are a
 /// block each: every one has a reference of its own and is freed on its own.
 /// Does not reclaim when there are none, as single frames serve as well.
-pub(super) fn alloc_row(order: usize) -> Option<PhysAddr> {
+pub(crate) fn alloc_row(order: usize) -> Option<PhysAddr> {
     FRAMES.lock().allocate_row(order).map(PhysAddr::from_pfn)
 }
 
@@ -380,9 +380,19 @@ fn release(pfn: usize, order: usize) {
 
 /// Like `alloc_frames`, with the frames filled with zeroes.
 pub fn alloc_zeroed_frames(order: usize) -> Option<PhysAddr> {
-    let frames = alloc_frames(order)?;
+    alloc_frames(order).map(|frames| zeroed(frames, order))
+}
+
+/// A frame filled with zeroes, without reclaiming for it.
+pub(super) fn alloc_zeroed_frame_once() -> Option<PhysAddr> {
+    alloc_frames_once(0).map(|frame| zeroed(frame, 0))
+}
+
+/// Fills a new block with zeroes.
+fn zeroed(frames: PhysAddr, order: usize) -> PhysAddr {
+    // SAFETY: the block is the caller's alone.
     unsafe { ptr::write_bytes(frames.to_virt().as_ptr::<u8>(), 0, PAGE_SIZE << order) };
-    Some(frames)
+    frames
 }
 
 /// Returns a block from `alloc_frames` regardless of its reference count.

@@ -14,6 +14,7 @@ pub(super) const TESTS: &[Test] = &[
     ("memory_routines", memory_routines),
     ("heap_churn", heap_churn),
     ("frame_blocks", frame_blocks),
+    ("scattered_buffers", scattered_buffers),
     ("pages_in_rows", pages_in_rows),
     ("map_round_trip", map_round_trip),
     ("returns_memory", returns_memory),
@@ -207,6 +208,77 @@ fn frame_blocks() -> TestResult {
                 "shared block lost its owner",
             )?;
             frame::put_frames(block);
+        }
+    }
+    Ok(())
+}
+
+/// The heap makes large buffers while every free block is a single frame,
+/// and gives their memory back.
+fn scattered_buffers() -> TestResult {
+    const PAGES: usize = 36;
+    const LEN: usize = PAGES * PAGE_SIZE - 100;
+    // Every second frame of each block stays in use, so none of the others
+    // finds its neighbour.
+    let mut held = Vec::with_capacity(mm::stats().total_bytes as usize / PAGE_SIZE / 2);
+    for order in (1..=frame::MAX_ORDER).rev() {
+        while let Some(block) = frame::alloc_row(order) {
+            for pair in (0..1 << order).step_by(2) {
+                frame::free_frames(PhysAddr::from_pfn(block.pfn() + pair), 0);
+                held.push(PhysAddr::from_pfn(block.pfn() + pair + 1));
+            }
+        }
+    }
+    let result = use_scattered_buffers(LEN);
+    for frame in held {
+        frame::free_frames(frame, 0);
+    }
+    result?;
+    let buffer = vec![1u8; LEN];
+    check(!mm::is_scattered(&buffer), "a block is free, and not used")
+}
+
+fn use_scattered_buffers(len: usize) -> TestResult {
+    let free = || mm::stats().free_bytes / PAGE_SIZE as u64;
+    let mut before = 0;
+    // The first round allocates the page tables, which stay.
+    for round in 0..3 {
+        let mut buffers: Vec<Vec<u8>> = (0..20u8).map(|number| vec![number; len]).collect();
+        check(
+            buffers.iter().all(|buffer| mm::is_scattered(buffer)),
+            "a buffer is a block",
+        )?;
+        for (number, buffer) in buffers.iter_mut().enumerate() {
+            buffer[len - 1] = number as u8 + 100;
+            check(
+                buffer[..len - 1].iter().all(|&byte| byte == number as u8),
+                "two buffers overlap",
+            )?;
+        }
+        let part = &buffers[7][5000..5000 + 2 * PAGE_SIZE];
+        let runs: Vec<(PhysAddr, usize)> = mm::physical_runs(part).collect();
+        let lengths: Vec<usize> = runs.iter().map(|&(_, len)| len).collect();
+        check(
+            lengths == [2 * PAGE_SIZE - 5000, PAGE_SIZE, 5000 - PAGE_SIZE],
+            "the runs of a buffer",
+        )?;
+        for (phys, len) in runs {
+            // SAFETY: the memory is the test's, and only read.
+            let seen = unsafe { core::slice::from_raw_parts(phys.to_virt().as_ptr::<u8>(), len) };
+            check(seen.iter().all(|&byte| byte == 7), "a run is elsewhere")?;
+        }
+        // A buffer that grows moves, with what is in it.
+        let mut grown = buffers.swap_remove(3);
+        grown.resize(3 * len, 9);
+        check(
+            grown[..len - 1].iter().all(|&byte| byte == 3) && grown[len..] == vec![9; 2 * len],
+            "a buffer that grew",
+        )?;
+        drop((buffers, grown));
+        match round {
+            0 => {}
+            1 => before = free(),
+            _ => check(free() >= before, "buffers kept their memory")?,
         }
     }
     Ok(())
