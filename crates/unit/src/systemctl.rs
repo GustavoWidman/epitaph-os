@@ -1,0 +1,787 @@
+//! What `systemctl` is asked and what it answers. The program sends its
+//! arguments to the manager, which plans the jobs they ask for or answers
+//! from what it knows.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+
+use crate::config::{EmergencyAction, JobMode, Load};
+use crate::journal::{matches, Filter, Journal, Output};
+use crate::load::Files;
+use crate::manager::{Active, JobResult, Manager, Pid, Request, UnitId};
+use crate::name::{Kind, Name};
+use crate::value::{format_span, Exit, Usec, MSEC, SEC};
+
+/// What a tool prints and the status it ends with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub out: String,
+    pub err: String,
+    pub status: i32,
+}
+
+impl Reply {
+    pub fn refused(problem: impl Into<String>) -> Reply {
+        Reply {
+            out: String::new(),
+            err: problem.into() + "\n",
+            status: 1,
+        }
+    }
+}
+
+/// What a command line asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Call {
+    Jobs {
+        request: Request,
+        units: Vec<Name>,
+        mode: JobMode,
+        /// Answer when the jobs have ended, rather than at once.
+        wait: bool,
+        quiet: bool,
+    },
+    ResetFailed(Vec<Name>),
+    DaemonReload,
+    /// Ends the system without stopping its units.
+    System(EmergencyAction),
+    Query(Query),
+}
+
+impl Call {
+    /// Whether only root may ask for it.
+    pub fn changes_state(&self) -> bool {
+        !matches!(self, Call::Query(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    kind: QueryKind,
+    patterns: Vec<String>,
+    options: Options,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryKind {
+    Status,
+    Show,
+    Cat,
+    ListUnits,
+    ListJobs,
+    ListDependencies,
+    IsActive,
+    IsFailed,
+    IsSystemRunning,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Options {
+    all: bool,
+    quiet: bool,
+    no_block: bool,
+    no_legend: bool,
+    plain: bool,
+    reverse: bool,
+    value: bool,
+    force: u32,
+    lines: Option<usize>,
+    mode: Option<JobMode>,
+    properties: Vec<String>,
+    states: Vec<String>,
+    types: Vec<String>,
+}
+
+/// What the manager's machine knows that its units do not say.
+pub trait System {
+    /// The processes of a unit with their command lines, in order.
+    fn processes(&self, unit: &Name) -> Vec<(Pid, String)>;
+    /// The name of the program a process runs.
+    fn program(&self, pid: Pid) -> Option<String>;
+    /// How many descriptors are held for a unit.
+    fn stored(&self, unit: &Name) -> usize;
+    fn journal(&self) -> &Journal;
+    fn boot_id(&self) -> &str;
+    fn hostname(&self) -> &str;
+}
+
+/// Reads the arguments of `systemctl`, without its own name.
+pub fn parse(arguments: &[String]) -> Result<Call, String> {
+    let (options, words) = options(arguments)?;
+    let mut words = words.into_iter();
+    let verb = words.next();
+    let verb = verb.as_deref().unwrap_or("list-units");
+    let patterns: Vec<String> = words.collect();
+    let names = || -> Result<Vec<Name>, String> {
+        match patterns.as_slice() {
+            [] => Err("Too few arguments.".to_string()),
+            names => names.iter().map(|text| unit_name(text)).collect(),
+        }
+    };
+    let jobs = |request, units, mode| Call::Jobs {
+        request,
+        units,
+        mode: options.mode.unwrap_or(mode),
+        wait: !options.no_block,
+        quiet: options.quiet,
+    };
+    let target = |name: &str, mode| jobs(Request::Start, vec![Name::new(name)], mode);
+    // The system is on its way down before the jobs end.
+    let down = |name: &str, action| match options.force {
+        0 => Call::Jobs {
+            request: Request::Start,
+            units: vec![Name::new(name)],
+            mode: JobMode::ReplaceIrreversibly,
+            wait: false,
+            quiet: options.quiet,
+        },
+        _ => Call::System(action),
+    };
+    let query = |kind| {
+        Call::Query(Query {
+            kind,
+            patterns: patterns.clone(),
+            options: options.clone(),
+        })
+    };
+    Ok(match verb {
+        "start" => jobs(Request::Start, names()?, JobMode::Replace),
+        "stop" => jobs(Request::Stop, names()?, JobMode::Replace),
+        "restart" => jobs(Request::Restart, names()?, JobMode::Replace),
+        "reload" => jobs(Request::Reload, names()?, JobMode::Replace),
+        "try-restart" | "condrestart" => jobs(Request::TryRestart, names()?, JobMode::Replace),
+        "reload-or-restart" => jobs(Request::ReloadOrRestart, names()?, JobMode::Replace),
+        "isolate" => jobs(Request::Start, names()?, JobMode::Isolate),
+        "default" => target("default.target", JobMode::Isolate),
+        "rescue" => target("rescue.target", JobMode::Isolate),
+        "emergency" => target("emergency.target", JobMode::Isolate),
+        "poweroff" => down("poweroff.target", EmergencyAction::PoweroffForce),
+        "reboot" => down("reboot.target", EmergencyAction::RebootForce),
+        "halt" => down("halt.target", EmergencyAction::HaltForce),
+        "daemon-reload" | "daemon-reexec" => Call::DaemonReload,
+        "reset-failed" if patterns.is_empty() => Call::ResetFailed(Vec::new()),
+        "reset-failed" => Call::ResetFailed(names()?),
+        "status" => query(QueryKind::Status),
+        "show" => query(QueryKind::Show),
+        "cat" => query(QueryKind::Cat),
+        "list-units" => query(QueryKind::ListUnits),
+        "list-jobs" => query(QueryKind::ListJobs),
+        "list-dependencies" => query(QueryKind::ListDependencies),
+        "is-active" => query(QueryKind::IsActive),
+        "is-failed" => query(QueryKind::IsFailed),
+        "is-system-running" => query(QueryKind::IsSystemRunning),
+        _ => return Err(format!("Unknown command verb '{verb}'.")),
+    })
+}
+
+/// Takes the options out of `arguments`, wherever they are.
+fn options(arguments: &[String]) -> Result<(Options, Vec<String>), String> {
+    let mut options = Options::default();
+    let mut words = Vec::new();
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        if argument == "--" {
+            words.extend(rest.cloned());
+            break;
+        }
+        if !argument.starts_with('-') || argument == "-" {
+            words.push(argument.clone());
+            continue;
+        }
+        // Each option of `-aql` on its own; the rest of `-pId` is a value.
+        let mut flags: Vec<(String, Option<String>)> = Vec::new();
+        match argument.strip_prefix("--") {
+            Some(long) => flags.push(match long.split_once('=') {
+                Some((name, value)) => (format!("--{name}"), Some(value.to_string())),
+                None => (argument.clone(), None),
+            }),
+            None => {
+                for (at, flag) in argument.char_indices().skip(1) {
+                    let after = &argument[at + flag.len_utf8()..];
+                    if "ptnH".contains(flag) && !after.is_empty() {
+                        flags.push((format!("-{flag}"), Some(after.to_string())));
+                        break;
+                    }
+                    flags.push((format!("-{flag}"), None));
+                }
+            }
+        }
+        for (flag, value) in flags {
+            let mut value = || {
+                value
+                    .clone()
+                    .or_else(|| rest.next().cloned())
+                    .ok_or_else(|| format!("{flag} needs a value"))
+            };
+            let list = |text: String| text.split(',').map(str::to_string).collect::<Vec<_>>();
+            match flag.as_str() {
+                "-a" | "--all" => options.all = true,
+                "-q" | "--quiet" => options.quiet = true,
+                "-f" | "--force" => options.force += 1,
+                "--no-block" => options.no_block = true,
+                "--no-legend" | "--legend" => options.no_legend = true,
+                "--plain" => options.plain = true,
+                "--reverse" => options.reverse = true,
+                "--value" => options.value = true,
+                "--failed" => options.states.push("failed".to_string()),
+                "--fail" => options.mode = Some(JobMode::Fail),
+                "-p" | "--property" => options.properties.extend(list(value()?)),
+                "-P" => {
+                    options.properties.extend(list(value()?));
+                    options.value = true;
+                }
+                "--state" => options.states.extend(list(value()?)),
+                "-t" | "--type" => options.types.extend(list(value()?)),
+                "-n" | "--lines" => {
+                    let lines = value()?;
+                    let lines = lines
+                        .parse()
+                        .map_err(|_| format!("not a number: {lines}"))?;
+                    options.lines = Some(lines);
+                }
+                "--job-mode" => {
+                    let mode = value()?;
+                    options.mode =
+                        Some(JobMode::parse(&mode).ok_or_else(|| format!("no job mode {mode}"))?);
+                }
+                // These ask for what is done anyway.
+                "-l" | "--full" | "--no-pager" | "--system" | "--no-ask-password" | "-r"
+                | "--recursive" | "--no-wall" | "--no-warn" => {}
+                _ => return Err(format!("unrecognized option '{flag}'")),
+            }
+        }
+    }
+    Ok((options, words))
+}
+
+/// A unit as it is named on a command line: without a suffix it is a service,
+/// and a path is the mount there.
+fn unit_name(text: &str) -> Result<Name, String> {
+    let name = match text.starts_with('/') {
+        true if text.starts_with("/dev/") => Name::from_path(text, Kind::Device),
+        true => Name::from_path(text, Kind::Mount),
+        false => Name::parse(text).or_else(|| Name::parse(&format!("{text}.service"))),
+    };
+    name.ok_or_else(|| format!("Invalid unit name \"{text}\"."))
+}
+
+/// How a request for jobs came out. `problems` are those that could not be
+/// planned.
+pub fn finished(problems: &[String], results: &[(Name, JobResult)], quiet: bool) -> Reply {
+    let mut reply = Reply::default();
+    for problem in problems {
+        reply.status = 1;
+        let _ = writeln!(reply.err, "{problem}");
+    }
+    for (name, result) in results {
+        let reason = match result {
+            JobResult::Done => continue,
+            JobResult::Skipped => {
+                format!("Unit {name} cannot be reloaded.")
+            }
+            JobResult::Canceled => format!("Job for {name} canceled."),
+            JobResult::Dependency => {
+                format!("A dependency job for {name} failed. See 'journalctl -xe' for details.")
+            }
+            JobResult::Timeout => format!("Job for {name} timed out."),
+            JobResult::Assert => format!("Assertion failed on job for {name}."),
+            JobResult::Failed | JobResult::Again => format!(
+                "Job for {name} failed.\nSee \"systemctl status {name}\" and \
+                 \"journalctl -xeu {name}\" for details."
+            ),
+        };
+        reply.status = 1;
+        let _ = writeln!(reply.err, "{reason}");
+    }
+    if quiet {
+        reply.err.clear();
+    }
+    reply
+}
+
+impl Query {
+    pub fn answer<F: Files>(&self, manager: &mut Manager<F>, system: &dyn System) -> Reply {
+        match self.kind {
+            QueryKind::Status => self.status(manager, system),
+            QueryKind::Show => self.show(manager, system),
+            QueryKind::Cat => self.cat(manager),
+            QueryKind::ListUnits => self.list_units(manager),
+            QueryKind::ListJobs => self.list_jobs(manager),
+            QueryKind::ListDependencies => self.list_dependencies(manager),
+            QueryKind::IsActive => self.check(manager, 3, Active::is_up),
+            QueryKind::IsFailed => self.check(manager, 1, |active| active == Active::Failed),
+            QueryKind::IsSystemRunning => {
+                let state = manager.system_state();
+                Reply {
+                    out: self.unless_quiet(format!("{state}\n")),
+                    status: i32::from(state != "running"),
+                    ..Reply::default()
+                }
+            }
+        }
+    }
+
+    fn unless_quiet(&self, text: String) -> String {
+        match self.options.quiet {
+            true => String::new(),
+            false => text,
+        }
+    }
+
+    /// The units the patterns name, loading those that are not.
+    fn units<F: Files>(&self, manager: &mut Manager<F>, reply: &mut Reply) -> Vec<UnitId> {
+        let mut units = Vec::new();
+        for pattern in &self.patterns {
+            if pattern.contains(['*', '?', '[']) {
+                let names = manager.list();
+                let names = names
+                    .iter()
+                    .filter(|info| matches(pattern, info.name.as_str()));
+                units.extend(names.filter_map(|info| manager.find(&info.name)));
+                continue;
+            }
+            // `status` also takes the ID of a process.
+            if let Some(pid) = pattern.parse::<Pid>().ok().filter(|pid| *pid > 0) {
+                match manager.owner(pid) {
+                    Some(unit) => units.push(unit),
+                    None => {
+                        let _ = writeln!(reply.err, "PID {pid} does not belong to any unit.");
+                        reply.status = 4;
+                    }
+                }
+                continue;
+            }
+            match unit_name(pattern) {
+                Ok(name) => units.push(manager.look_up(&name)),
+                Err(problem) => {
+                    let _ = writeln!(reply.err, "{problem}");
+                    reply.status = 1;
+                }
+            }
+        }
+        units
+    }
+
+    fn check<F: Files>(
+        &self,
+        manager: &mut Manager<F>,
+        otherwise: i32,
+        holds: fn(Active) -> bool,
+    ) -> Reply {
+        let mut reply = Reply::default();
+        let units = self.units(manager, &mut reply);
+        let mut any = false;
+        let mut found = false;
+        for unit in units {
+            let state = manager.state(unit);
+            any |= holds(state);
+            found |= manager.config(unit).load != Load::NotFound;
+            reply.out.push_str(state.as_str());
+            reply.out.push('\n');
+        }
+        reply.out = self.unless_quiet(reply.out);
+        reply.status = match (any, found) {
+            (true, _) => 0,
+            (false, false) if otherwise == 3 => 4,
+            _ => otherwise,
+        };
+        reply
+    }
+
+    fn cat<F: Files>(&self, manager: &mut Manager<F>) -> Reply {
+        let mut reply = Reply::default();
+        for unit in self.units(manager, &mut reply) {
+            let config = manager.config(unit);
+            let files: Vec<String> = config
+                .source
+                .iter()
+                .chain(&config.drop_ins)
+                .cloned()
+                .collect();
+            if files.is_empty() {
+                let _ = writeln!(reply.err, "No files found for {}.", config.name);
+                reply.status = 1;
+            }
+            for file in files {
+                let Some(text) = manager.loader().files().read(&file) else {
+                    continue;
+                };
+                if !reply.out.is_empty() {
+                    reply.out.push('\n');
+                }
+                let _ = writeln!(reply.out, "# {file}");
+                reply.out.push_str(&text);
+                if !text.is_empty() && !text.ends_with('\n') {
+                    reply.out.push('\n');
+                }
+            }
+        }
+        reply
+    }
+
+    fn show<F: Files>(&self, manager: &mut Manager<F>, system: &dyn System) -> Reply {
+        let mut reply = Reply::default();
+        let mut blocks: Vec<Vec<(&'static str, String)>> = Vec::new();
+        if self.patterns.is_empty() {
+            let failed = manager.list();
+            let failed = failed.iter().filter(|unit| unit.active == Active::Failed);
+            blocks.push(vec![
+                ("SystemState", manager.system_state().to_string()),
+                ("NFailedUnits", failed.count().to_string()),
+                ("NNames", manager.list().len().to_string()),
+                ("NJobs", manager.jobs().len().to_string()),
+            ]);
+        }
+        for unit in self.units(manager, &mut reply) {
+            let mut block = manager.properties(unit);
+            let name = manager.name_of(unit);
+            if name.kind() == Kind::Service {
+                block.push(("NFileDescriptorStore", system.stored(name).to_string()));
+            }
+            blocks.push(block);
+        }
+        let wanted = &self.options.properties;
+        for (index, block) in blocks.iter().enumerate() {
+            if index > 0 {
+                reply.out.push('\n');
+            }
+            for (name, value) in block {
+                if !wanted.is_empty() && !wanted.iter().any(|want| want == name) {
+                    continue;
+                }
+                // Asked for everything, an empty property needs `--all`.
+                if value.is_empty() && wanted.is_empty() && !self.options.all {
+                    continue;
+                }
+                let _ = match self.options.value {
+                    true => writeln!(reply.out, "{value}"),
+                    false => writeln!(reply.out, "{name}={value}"),
+                };
+            }
+        }
+        reply
+    }
+
+    fn list_units<F: Files>(&self, manager: &mut Manager<F>) -> Reply {
+        let options = &self.options;
+        let with_jobs: HashSet<Name> = manager.jobs().into_iter().map(|job| job.unit).collect();
+        let rows: Vec<[String; 6]> = manager
+            .list()
+            .into_iter()
+            .filter(|unit| {
+                let states = [unit.load, unit.active.as_str(), unit.sub];
+                let shown = match options.states.is_empty() {
+                    true => {
+                        options.all
+                            || unit.active != Active::Inactive
+                            || with_jobs.contains(&unit.name)
+                    }
+                    false => options
+                        .states
+                        .iter()
+                        .any(|want| states.contains(&want.as_str())),
+                };
+                let kind = unit.name.kind().suffix();
+                shown
+                    && (options.types.is_empty() || options.types.iter().any(|want| want == kind))
+                    && (self.patterns.is_empty()
+                        || self
+                            .patterns
+                            .iter()
+                            .any(|glob| matches(glob, unit.name.as_str())))
+            })
+            .map(|unit| {
+                let mark = match (unit.active, unit.load) {
+                    (Active::Failed, _) => "●",
+                    (_, "loaded") => " ",
+                    _ => "●",
+                };
+                [
+                    mark.to_string(),
+                    unit.name.to_string(),
+                    unit.load.to_string(),
+                    unit.active.as_str().to_string(),
+                    unit.sub.to_string(),
+                    unit.description,
+                ]
+            })
+            .collect();
+        let count = rows.len();
+        let mut out = String::new();
+        let header = [" ", "UNIT", "LOAD", "ACTIVE", "SUB", "DESCRIPTION"].map(str::to_string);
+        let legend = !options.no_legend;
+        let rows: Vec<[String; 6]> = legend.then_some(header).into_iter().chain(rows).collect();
+        table(&rows, options.plain, &mut out);
+        if legend {
+            let _ = write!(out, "\n{count} loaded units listed.");
+            if !options.all && options.states.is_empty() {
+                out.push_str(" Pass --all to see loaded but inactive units, too.");
+            }
+            out.push('\n');
+        }
+        Reply {
+            out,
+            ..Reply::default()
+        }
+    }
+
+    fn list_jobs<F: Files>(&self, manager: &mut Manager<F>) -> Reply {
+        let jobs = manager.jobs();
+        let mut out = String::new();
+        if jobs.is_empty() {
+            out.push_str("No jobs running.\n");
+        } else {
+            let header = ["JOB", "UNIT", "TYPE", "STATE"].map(str::to_string);
+            let rows = jobs.iter().map(|job| {
+                let state = if job.running { "running" } else { "waiting" };
+                [
+                    job.id.to_string(),
+                    job.unit.to_string(),
+                    job.kind.to_string(),
+                    state.to_string(),
+                ]
+            });
+            let rows: Vec<[String; 4]> = std::iter::once(header).chain(rows).collect();
+            table(&rows, true, &mut out);
+            let _ = writeln!(out, "\n{} jobs listed.", jobs.len());
+        }
+        Reply {
+            out,
+            ..Reply::default()
+        }
+    }
+
+    fn list_dependencies<F: Files>(&self, manager: &mut Manager<F>) -> Reply {
+        let mut reply = Reply::default();
+        let units = match self.patterns.is_empty() {
+            true => vec![manager.look_up(&Name::new("default.target"))],
+            false => self.units(manager, &mut reply),
+        };
+        for unit in units {
+            let _ = writeln!(reply.out, "{}", manager.name_of(unit));
+            let mut above = vec![unit];
+            self.branch(manager, unit, "", &mut above, &mut reply.out);
+        }
+        reply
+    }
+
+    /// The lines below `unit`. Only targets are followed further, unless all
+    /// are asked for.
+    fn branch<F: Files>(
+        &self,
+        manager: &Manager<F>,
+        unit: UnitId,
+        indent: &str,
+        above: &mut Vec<UnitId>,
+        out: &mut String,
+    ) {
+        let children = manager.dependencies(unit, self.options.reverse);
+        for (index, child) in children.iter().enumerate() {
+            let last = index + 1 == children.len();
+            let name = manager.name_of(*child);
+            let mark = dot(manager.state(*child));
+            let _ = match self.options.plain {
+                true => writeln!(out, "{mark} {}{name}", "  ".repeat(above.len())),
+                false => writeln!(
+                    out,
+                    "{mark} {indent}{}{name}",
+                    if last { "└─" } else { "├─" }
+                ),
+            };
+            let follow = self.options.all || name.kind() == Kind::Target;
+            if follow && !above.contains(child) {
+                let deeper = format!("{indent}{}", if last { "  " } else { "│ " });
+                above.push(*child);
+                self.branch(manager, *child, &deeper, above, out);
+                above.pop();
+            }
+        }
+    }
+
+    fn status<F: Files>(&self, manager: &mut Manager<F>, system: &dyn System) -> Reply {
+        let mut reply = Reply::default();
+        if self.patterns.is_empty() {
+            let failed = manager.list();
+            let failed = failed.iter().filter(|unit| unit.active == Active::Failed);
+            let _ = write!(
+                reply.out,
+                "● {}\n    State: {}\n    Units: {} loaded\n     Jobs: {} queued\n   Failed: {} units\n",
+                system.hostname(),
+                manager.system_state(),
+                manager.list().len(),
+                manager.jobs().len(),
+                failed.count()
+            );
+            return reply;
+        }
+        for (index, unit) in self.units(manager, &mut reply).into_iter().enumerate() {
+            if index > 0 {
+                reply.out.push('\n');
+            }
+            self.unit_status(manager, unit, system, &mut reply.out);
+            let status = match (manager.state(unit), &manager.config(unit).load) {
+                (_, Load::NotFound) => {
+                    let name = manager.name_of(unit);
+                    let _ = writeln!(reply.err, "Unit {name} could not be found.");
+                    4
+                }
+                (active, _) if active.is_up() || active == Active::Activating => 0,
+                _ => 3,
+            };
+            reply.status = reply.status.max(status);
+        }
+        reply
+    }
+
+    fn unit_status<F: Files>(
+        &self,
+        manager: &Manager<F>,
+        unit: UnitId,
+        system: &dyn System,
+        out: &mut String,
+    ) {
+        let config = manager.config(unit);
+        if config.load == Load::NotFound {
+            return;
+        }
+        let info = manager.info(unit);
+        let properties: BTreeMap<&str, String> = manager.properties(unit).into_iter().collect();
+        let property = |name: &str| properties.get(name).map_or("", String::as_str);
+        let _ = write!(out, "{} {}", dot(info.active), info.name);
+        if !info.description.is_empty() && info.description != info.name.as_str() {
+            let _ = write!(out, " - {}", info.description);
+        }
+        out.push('\n');
+        let mut line = |label: &str, value: &str| {
+            let _ = writeln!(out, "{label:>11}: {value}");
+        };
+        let loaded = match (&config.load, &config.source) {
+            (Load::Loaded, Some(source)) => format!("loaded ({source})"),
+            (Load::Bad(problem), _) => format!("bad-setting ({problem})"),
+            (load, _) => load.as_str().to_string(),
+        };
+        line("Loaded", &loaded);
+        if !config.drop_ins.is_empty() {
+            line("Drop-In", &config.drop_ins.join(" "));
+        }
+
+        let mut active = info.active.as_str().to_string();
+        let result = property("Result");
+        if info.sub != active {
+            let _ = write!(active, " ({})", info.sub);
+        }
+        if !matches!(result, "" | "success") {
+            let _ = write!(active, " (Result: {result})");
+        }
+        let since = match info.active {
+            Active::Active | Active::Reloading => "ActiveEnterTimestamp",
+            Active::Inactive | Active::Failed => "InactiveEnterTimestamp",
+            Active::Activating => "InactiveExitTimestamp",
+            Active::Deactivating => "ActiveExitTimestamp",
+        };
+        if !property(since).is_empty() {
+            let monotonic: Usec = property(&format!("{since}Monotonic")).parse().unwrap_or(0);
+            let ago = manager.now().monotonic.saturating_sub(monotonic);
+            // Whole seconds are precise enough past the first.
+            let ago = match ago {
+                ago if ago >= SEC => ago / SEC * SEC,
+                ago => ago / MSEC * MSEC,
+            };
+            let _ = write!(
+                active,
+                " since {}; {} ago",
+                property(since),
+                format_span(ago)
+            );
+        }
+        line("Active", &active);
+        if property("ConditionResult") == "no" && info.active == Active::Inactive {
+            line("Condition", "start condition unmet");
+        }
+        for (label, name) in [("TriggeredBy", "TriggeredBy"), ("Triggers", "Triggers")] {
+            if !property(name).is_empty() {
+                line(label, property(name));
+            }
+        }
+        if !property("Listen").is_empty() {
+            line("Listen", property("Listen"));
+        }
+        if !config.documentation.is_empty() {
+            line("Docs", &config.documentation.join(" "));
+        }
+        let processes = system.processes(&info.name);
+        let main: Pid = property("ExecMainPID").parse().unwrap_or(0);
+        if main > 0 {
+            let number = property("ExecMainStatus").parse().unwrap_or(0);
+            let about = match property("ExecMainCode") {
+                "0" => system.program(main).unwrap_or("n/a".to_string()),
+                "1" => Exit::Status(number).to_string(),
+                code => {
+                    let core = code == "3";
+                    let signal = number;
+                    Exit::Signal { signal, core }.to_string()
+                }
+            };
+            line("Main PID", &format!("{main} ({about})"));
+        }
+        if !property("StatusText").is_empty() {
+            line("Status", &format!("\"{}\"", property("StatusText")));
+        }
+        if !property("SettingsNotApplied").is_empty() {
+            line("Not applied", property("SettingsNotApplied"));
+        }
+        if !processes.is_empty() {
+            line("Tasks", &processes.len().to_string());
+            line("CGroup", &format!("/{}/{}", config.slice(), info.name));
+            for (index, (pid, command)) in processes.iter().enumerate() {
+                let last = index + 1 == processes.len();
+                let _ = writeln!(
+                    out,
+                    "             {}{pid} {command}",
+                    if last { "└─" } else { "├─" }
+                );
+            }
+        }
+
+        let filter = Filter {
+            units: vec![info.name.to_string()],
+            ..Filter::default()
+        };
+        let journal = system.journal();
+        let lines = self.options.lines.unwrap_or(10);
+        let mut log = String::new();
+        for number in journal.tail(&filter, lines)..journal.range().end {
+            let entry = journal.get(number).filter(|entry| filter.admits(entry));
+            if let Some(entry) = entry {
+                Output::Short.print(entry, system.hostname(), system.boot_id(), &mut log);
+            }
+        }
+        if !log.is_empty() {
+            let _ = write!(out, "\n{log}");
+        }
+    }
+}
+
+fn dot(active: Active) -> &'static str {
+    match active {
+        Active::Inactive => "○",
+        Active::Failed => "×",
+        _ => "●",
+    }
+}
+
+/// Prints rows in columns as wide as their widest cell. The first column is
+/// left out if `plain` and it is the mark of a unit.
+fn table<const N: usize>(rows: &[[String; N]], plain: bool, out: &mut String) {
+    let first = usize::from(plain && rows.iter().all(|row| [" ", "●"].contains(&row[0].as_str())));
+    let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max();
+    let widths: Vec<usize> = (0..N).map(|column| width(column).unwrap_or(0)).collect();
+    for row in rows {
+        let mut text = String::new();
+        for column in first..N {
+            let _ = write!(text, "{:<1$} ", row[column], widths[column]);
+        }
+        out.push_str(text.trim_end());
+        out.push('\n');
+    }
+}
