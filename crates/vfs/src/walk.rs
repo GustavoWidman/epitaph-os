@@ -152,14 +152,14 @@ impl<'a> Walk<'a> {
             return Err(Errno::ENOTDIR);
         }
         self.cred.check(&dir.metadata(), Access::EXEC)?;
-        if dir.mount.fs.keeps_dentries() {
-            crate::dentry::keep(&dir.dentry);
-        }
         match component {
             b"." => Ok(dir.clone()),
             b".." => Ok(self.up(dir)),
             name => {
                 let dentry = dir.dentry.lookup(name)?;
+                if dir.mount.fs.keeps_dentries() {
+                    crate::dentry::keep(&dentry);
+                }
                 Ok(self.vfs.cover(Path {
                     mount: dir.mount.clone(),
                     dentry,
