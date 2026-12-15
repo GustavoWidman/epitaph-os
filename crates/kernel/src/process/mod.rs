@@ -646,6 +646,15 @@ impl Thread {
         self.live_fs().expect("thread has exited")
     }
 
+    /// Whether the thread has `fs` for its filesystem context.
+    fn uses_fs(&self, fs: &Arc<FsContext>) -> bool {
+        let resources = self.resources.lock();
+        resources
+            .fs
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, fs))
+    }
+
     /// Runs `f` on the thread's signal state. A change that may unblock a
     /// pending signal must call `notify`.
     pub fn with_signals<R>(&self, f: impl FnOnce(&mut ThreadSignals) -> R) -> R {

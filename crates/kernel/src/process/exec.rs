@@ -1,10 +1,11 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::sync::atomic::Ordering;
+use core::{cell::Cell, sync::atomic::Ordering};
 
 use abi::{AtFlags, Errno, AT_FDCWD};
-use vfs::{Caller, OpenFile};
+use cred::{Cred, Executed, FileCaps, FILE_CAPS_XATTR};
+use vfs::{Access, Caller, MountFlags, OpenFile, S_ISGID, S_ISUID};
 
-use super::{current, signal, Mm, Process};
+use super::{current, signal, Mm, Process, Thread};
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded},
@@ -17,19 +18,41 @@ use crate::{
 const MAX_INTERPRETERS: usize = 4;
 
 /// Replaces the calling process's image with the program at `path`, and
-/// points `frame` at its entry. Resolves `#!` scripts. On failure the old
-/// image is untouched.
+/// points `frame` at its entry. Resolves `#!` scripts. A set-user-ID or
+/// set-group-ID program, and one with file capabilities, starts with the
+/// credentials they give. On failure the old image is untouched.
 pub fn execve(
     path: &[u8],
     argv: Vec<Vec<u8>>,
     envp: Vec<Vec<u8>>,
     frame: &mut TrapFrame,
 ) -> Result<(), Errno> {
-    let image = load(path, argv, envp)?;
+    let Program {
+        image,
+        executed: Executed { cred, secure },
+        readable,
+    } = load(path, argv, envp)?;
     let current = current();
     let thread = current.thread();
     let process = thread.process();
     end_other_threads(process, current.task());
+    thread.tid.store(process.pid(), Ordering::Relaxed);
+
+    let old = thread.cred();
+    let gained = old.changes_identity(&cred);
+    let dumpable = readable && !gained && old.euid == old.uid && old.egid == old.gid;
+    process
+        .controls
+        .undumpable
+        .store(!dumpable, Ordering::Relaxed);
+    if gained || secure {
+        process.controls.death_signal.store(0, Ordering::Relaxed);
+        // Whoever came to share the filesystem context since the check
+        // must not move the program's root or working directory.
+        let mut resources = thread.resources.lock();
+        resources.fs = resources.fs.as_ref().map(|fs| Arc::new(fs.fork()));
+    }
+    thread.set_cred(cred);
 
     let mm = Mm::new(image.address_space);
     mm.activate();
@@ -66,29 +89,50 @@ pub fn execve(
     Ok(())
 }
 
+/// A program loaded and ready to run.
+struct Program {
+    image: Image,
+    executed: Executed,
+    /// The caller may read every file the program comes from.
+    readable: bool,
+}
+
 /// Loads the program at `path` into a new address space, following `#!`
-/// interpreters.
-fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Image, Errno> {
+/// interpreters, whose files then say what privileges the program has.
+fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Program, Errno> {
     let current = current();
     let thread = current.thread();
-    let cred = thread.process().cred();
+    let cred = thread.cred();
     let (files, fs_context) = (thread.files(), thread.fs());
     let caller = Caller {
         fs: &fs_context,
         files: &files,
         cred: &cred,
     };
-    let credentials = Credentials {
-        uid: cred.uid,
-        euid: cred.euid,
-        gid: cred.gid,
-        egid: cred.egid,
+    let readable = Cell::new(true);
+    let open = |path: &[u8]| -> Result<VfsFile, Errno> {
+        let file = open_executable(&caller, path)?;
+        let location = file.0.path().ok_or(Errno::EACCES)?;
+        readable.set(readable.get() && location.access(&cred, Access::READ).is_ok());
+        Ok(file)
     };
     let envp: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
     let mut path = path.to_vec();
 
     for _ in 0..=MAX_INTERPRETERS {
-        let file = open_executable(&caller, &path)?;
+        let file = open(&path)?;
+        let executed = file_credentials(thread, &cred, &file);
+        let (ids, secure) = match &executed {
+            Ok(executed) => (&executed.cred, executed.secure),
+            Err(_) => (&*cred, false),
+        };
+        let credentials = Credentials {
+            uid: ids.uid,
+            euid: ids.euid,
+            gid: ids.gid,
+            egid: ids.egid,
+            secure,
+        };
         let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
         let args = ExecArgs {
             path: &path,
@@ -96,9 +140,8 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Image
             envp: &envp,
             credentials,
         };
-        let mut open_interpreter = |name: &[u8]| -> Result<Box<dyn ExecFile>, Errno> {
-            Ok(Box::new(open_executable(&caller, name)?))
-        };
+        let mut open_interpreter =
+            |name: &[u8]| -> Result<Box<dyn ExecFile>, Errno> { Ok(Box::new(open(name)?)) };
         match exec::load(&file, &args, &mut open_interpreter)? {
             Loaded::Script(script) => {
                 let mut script_argv = Vec::with_capacity(argv.len() + 2);
@@ -111,11 +154,58 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Image
             }
             Loaded::Image(mut image) => {
                 image.address_space.image_mut().exe = file.0.path().cloned();
-                return Ok(image);
+                return Ok(Program {
+                    image,
+                    executed: executed?,
+                    readable: readable.get(),
+                });
             }
         }
     }
     Err(Errno::ELOOP)
+}
+
+/// The credentials `thread`, which has `cred`, runs the program in `file`
+/// with. A mount with `nosuid` gives its programs none of their own.
+fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Executed, Errno> {
+    let mut program = cred::ExecFile {
+        no_new_privs: thread.no_new_privs(),
+        ..cred::ExecFile::default()
+    };
+    let location = file.0.path().ok_or(Errno::EACCES)?;
+    let privileged = location.inode().privileged();
+    if privileged && !location.mount_flags().contains(MountFlags::NOSUID) {
+        let meta = location.metadata();
+        // Without the group's execute bit, set-group-ID means something else.
+        let runs_as_group = S_ISGID | 0o010;
+        program.setuid = (meta.perm & S_ISUID != 0).then_some(meta.uid);
+        program.setgid = (meta.perm & runs_as_group == runs_as_group).then_some(meta.gid);
+        program.caps = location
+            .inode()
+            .getxattr(FILE_CAPS_XATTR)
+            .ok()
+            .and_then(|data| FileCaps::parse(&data));
+        program.shared_fs = shares_fs(thread);
+    }
+    cred.exec(&program)
+}
+
+/// Whether another process shares `thread`'s root and working directory.
+fn shares_fs(thread: &Thread) -> bool {
+    let fs = thread.fs();
+    let mut shared = false;
+    super::for_each(|process| {
+        if process.pid() == thread.process().pid() {
+            return;
+        }
+        shared |= process.with_threads(|threads| {
+            threads
+                .iter()
+                .filter_map(|task| task.user())
+                .any(|other| other.uses_fs(&fs))
+        });
+    });
+    shared
 }
 
 /// Ends every other thread of `process` and waits until they are gone, so
