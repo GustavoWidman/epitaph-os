@@ -870,6 +870,83 @@ struct Readahead {
     frontier: u64,
 }
 
+/// Page-aligned kernel memory that direct I/O moves file data through,
+/// so every page of it is one frame the disk can reach.
+struct Bounce {
+    ptr: core::ptr::NonNull<u8>,
+    layout: core::alloc::Layout,
+}
+
+impl Bounce {
+    fn new(len: usize) -> Result<Self, Errno> {
+        let layout = core::alloc::Layout::from_size_align(len.max(1), PAGE_SIZE)
+            .map_err(|_| Errno::EINVAL)?;
+        // SAFETY: the layout has a non-zero size.
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        let ptr = core::ptr::NonNull::new(ptr).ok_or(Errno::ENOMEM)?;
+        Ok(Self { ptr, layout })
+    }
+
+    /// Copies `bytes` in from the start.
+    fn fill(&mut self, bytes: &[u8]) {
+        assert!(bytes.len() <= self.layout.size());
+        // SAFETY: the allocation holds `layout.size()` bytes, ours alone.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.as_ptr(), bytes.len()) };
+    }
+
+    /// Zeroes `len` bytes at `pos`.
+    fn zero(&mut self, pos: usize, len: usize) {
+        assert!(pos + len <= self.layout.size());
+        // SAFETY: as above.
+        unsafe { core::ptr::write_bytes(self.ptr.as_ptr().add(pos), 0, len) };
+    }
+
+    /// Copies the first `out.len()` bytes out, which a read or `zero`
+    /// filled.
+    fn copy_to(&self, out: &mut [u8]) {
+        assert!(out.len() <= self.layout.size());
+        // SAFETY: as above.
+        unsafe { core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.as_mut_ptr(), out.len()) };
+    }
+
+    /// Adds `op` of `len` bytes at `pos` to `batch`, from `sector` on, in
+    /// pieces that each stay inside one page of the buffer.
+    fn push(
+        &mut self,
+        batch: &mut Batch<'_>,
+        op: Op,
+        mut sector: u64,
+        mut pos: usize,
+        len: usize,
+    ) -> Result<(), Errno> {
+        let end = pos + len;
+        while pos < end {
+            let piece = (pos / PAGE_SIZE + 1) * PAGE_SIZE;
+            let piece = piece.min(end) - pos;
+            // SAFETY: `pos` lies inside the allocation.
+            let virt = unsafe { self.ptr.as_ptr().add(pos) } as u64;
+            let segment = Segment {
+                phys: crate::mm::PhysAddr::from_direct(virt).as_u64(),
+                len: piece as u32,
+            };
+            match op {
+                Op::Read => batch.read(sector, segment)?,
+                _ => batch.write(sector, segment)?,
+            }
+            sector += piece as u64 / SECTOR_SIZE;
+            pos += piece;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Bounce {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with this layout.
+        unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
 /// A file's writeback on its way to the disk, from
 /// [`Node::start_write_back`]; [`Writeback::finish`] waits for it and
 /// records what it wrote.
@@ -1813,6 +1890,133 @@ impl Inode for Node {
         self.mark_dirty(first..reached);
         self.size.fetch_max(end, Ordering::AcqRel);
         Ok((written, end))
+    }
+
+    fn direct_alignment(&self) -> Option<u64> {
+        self.data().ok()?;
+        Some(u64::from(self.shared.device.disk.sector_size))
+    }
+
+    /// Reads sectors straight from the file's blocks, after any change the
+    /// cache holds has reached them; holes and unwritten blocks read as
+    /// zeros. Writers wait meanwhile, so a truncate cannot free the blocks
+    /// under the read.
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> vfs::Result<usize> {
+        self.data()?;
+        let _io = self.io.lock();
+        let size = self.size();
+        if offset >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (buf.len() as u64).min(size - offset) as usize;
+        if self.raw().is_inline() {
+            return self.read_at(offset, &mut buf[..want]);
+        }
+        // Waits for writeback in flight too.
+        self.write_back()?;
+        let span = want.next_multiple_of(SECTOR_SIZE as usize);
+        let mut bounce = Bounce::new(span)?;
+        let raw = self.raw();
+        let device = &self.shared.device;
+        let mut batch = Batch::new(device);
+        let mut at = offset;
+        let end = offset + span as u64;
+        {
+            let fs = self.shared.fs.read();
+            while at < end {
+                let index = at / PAGE;
+                let piece = ((index + 1) * PAGE).min(end) - at;
+                let pos = (at - offset) as usize;
+                match fs.map(&raw, index).map_err(report)?.physical {
+                    Some(block) => {
+                        let sector = (block * PAGE + at % PAGE) / SECTOR_SIZE;
+                        bounce.push(&mut batch, Op::Read, sector, pos, piece as usize)?;
+                    }
+                    None => bounce.zero(pos, piece as usize),
+                }
+                at += piece;
+            }
+        }
+        batch.submit().wait()?;
+        bounce.copy_to(&mut buf[..want]);
+        Ok(want)
+    }
+
+    /// Writes whole pages straight to the file's blocks: holes get blocks
+    /// as unwritten extents first, marked written once the data is on
+    /// them, so a commit in between exposes zeros. A write that is not of
+    /// whole pages, or that meets pages the cache holds, goes through the
+    /// cache and is written back before it returns.
+    fn write_direct(&self, at: WriteAt, buf: &[u8]) -> vfs::Result<(usize, u64)> {
+        self.data()?;
+        self.shared.writable()?;
+        let io = self.io.lock();
+        let offset = match at {
+            WriteAt::Offset(offset) => offset,
+            WriteAt::End => self.size(),
+        };
+        if buf.is_empty() {
+            return Ok((0, offset));
+        }
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .filter(|&end| end <= MAX_FILE)
+            .ok_or(Errno::EFBIG)?;
+        self.uninline()?;
+        let (first, last) = (offset / PAGE, end.div_ceil(PAGE));
+        if !offset.is_multiple_of(PAGE)
+            || !end.is_multiple_of(PAGE)
+            || self.pages.holds_any(first..last)
+        {
+            drop(io);
+            let written = self.write_at(WriteAt::Offset(offset), buf)?;
+            self.write_back()?;
+            return Ok(written);
+        }
+        let mut bounce = Bounce::new(buf.len())?;
+        bounce.fill(buf);
+        // The reservation makes sure the blocks do not come out of what
+        // delayed pages were promised.
+        let reserved = self.delay(first..last)?;
+        let runs = {
+            let mut fs = self.shared.fs.write();
+            let runs = fs.allocate_unwritten(self.ino, first, last - first);
+            if let Ok(raw) = fs.unlinked_inode(self.ino) {
+                *self.raw.lock() = raw;
+            }
+            runs
+        };
+        self.forget_reserved(reserved.into_iter());
+        let runs = runs.map_err(report)?;
+        let device = &self.shared.device;
+        let mut batch = Batch::new(device);
+        for run in &runs {
+            for at in 0..run.len {
+                let pos = ((run.logical + at - first) * PAGE) as usize;
+                let sector = (run.physical + at) * PAGE / SECTOR_SIZE;
+                bounce.push(&mut batch, Op::Write, sector, pos, PAGE_SIZE)?;
+            }
+        }
+        let written = batch.submit().wait();
+        // A page a reader loaded meanwhile holds what the disk had before.
+        self.pages.forget(first..last);
+        written?;
+        let mut fs = self.shared.fs.write();
+        for run in runs.iter().filter(|run| run.unwritten) {
+            fs.written(self.ino, run.logical, run.len, 0, None)
+                .map_err(report)?;
+        }
+        let grows = end > self.raw.lock().size;
+        let fresh = runs.iter().any(|run| run.unwritten);
+        let raw = fs
+            .written(self.ino, 0, 0, if grows { end } else { 0 }, Some(now()))
+            .map_err(report)?;
+        self.changed(&fs, raw, grows || fresh);
+        drop(fs);
+        // The time just written is newer than any a buffered write left.
+        *self.mtime.lock() = None;
+        self.size.fetch_max(end, Ordering::AcqRel);
+        Ok((buf.len(), end))
     }
 
     fn with_page(

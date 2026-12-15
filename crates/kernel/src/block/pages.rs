@@ -119,6 +119,11 @@ impl Pages {
         true
     }
 
+    /// Whether the cache holds any page of `range`, ready or being read.
+    pub fn holds_any(&self, range: Range<u64>) -> bool {
+        self.slots.lock().range(range).next().is_some()
+    }
+
     /// The page at `index`: the one the cache holds, once any read of it
     /// finished, or a new zeroed one put in the empty slot, for a writer
     /// that overwrites it or a page past the end of a file. Fails with
