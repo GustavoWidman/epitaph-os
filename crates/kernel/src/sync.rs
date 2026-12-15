@@ -97,6 +97,76 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
     }
 }
 
+/// A spinlock that leaves interrupts alone, for state no interrupt handler
+/// touches. The kernel does not preempt a task, so its holder runs on
+/// until it lets go; an interrupt that lands meanwhile returns to it.
+pub struct SpinLock<T> {
+    locked: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: the guard serializes every access to the value.
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+impl<T> SpinLock<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.locked.load(Ordering::Relaxed) {
+                if percpu::ready() {
+                    tlb::poll();
+                }
+                spin_loop();
+            }
+        }
+        SpinLockGuard { lock: self }
+    }
+
+    /// Takes the lock if it is free.
+    pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+            .then_some(SpinLockGuard { lock: self })
+    }
+}
+
+pub struct SpinLockGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> Deref for SpinLockGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: the guard holds the lock.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for SpinLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the guard holds the lock.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for SpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
 /// A lock whose waiters sleep, for state held across disk I/O. Only a
 /// task may take it, never an interrupt handler.
 pub struct Mutex<T> {
@@ -170,7 +240,7 @@ struct RwState {
 /// reading twice: a writer queued in between makes the second wait
 /// forever.
 pub struct RwLock<T> {
-    state: IrqSpinLock<RwState>,
+    state: SpinLock<RwState>,
     waiters: WaitQueue,
     value: UnsafeCell<T>,
 }
@@ -184,7 +254,7 @@ unsafe impl<T: Send> Send for RwLock<T> {}
 impl<T> RwLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            state: IrqSpinLock::new(RwState {
+            state: SpinLock::new(RwState {
                 readers: 0,
                 writer: false,
                 queued_writers: 0,
