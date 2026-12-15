@@ -155,6 +155,47 @@ pod! {
 }
 
 pod! {
+    /// `struct open_how`, the argument of `openat2`.
+    pub struct OpenHow {
+        pub flags: u64,
+        pub mode: u64,
+        pub resolve: u64,
+    }
+    size = 24;
+}
+
+pod! {
+    /// `struct file_handle` of `name_to_handle_at`, before the handle's
+    /// bytes.
+    pub struct FileHandle {
+        pub handle_bytes: u32,
+        pub handle_type: i32,
+    }
+    size = 8;
+}
+
+pod! {
+    /// `struct cachestat_range`
+    pub struct CachestatRange {
+        pub off: u64,
+        pub len: u64,
+    }
+    size = 16;
+}
+
+pod! {
+    /// `struct cachestat`, in pages.
+    pub struct Cachestat {
+        pub nr_cache: u64,
+        pub nr_dirty: u64,
+        pub nr_writeback: u64,
+        pub nr_evicted: u64,
+        pub nr_recently_evicted: u64,
+    }
+    size = 40;
+}
+
+pod! {
     /// `struct termios`, the kernel layout `TCGETS` uses.
     pub struct Termios {
         pub c_iflag: u32,
