@@ -142,8 +142,9 @@ fn counts() {
         about(group, "memory.stat", "anon ", 8 * M);
         about(group, "memory.stat", "shmem ", 4 * M);
         about(group, "memory.stat", "file ", 4 * M);
+        // One fault may bring in up to 64 KiB of the private memory.
         let faults = group.number("memory.stat", "pgfault ");
-        expect(faults >= 8 * M / 4096, true, &format!("{faults} faults"));
+        expect(faults >= (8 * M) >> 16, true, &format!("{faults} faults"));
         let peak = group.number("memory.peak", "");
         expect(peak >= 12 * M, true, &format!("a peak of {peak}"));
     }

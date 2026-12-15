@@ -244,11 +244,34 @@ impl Payer {
                 1
             }
         };
-        let past = |account: &Account| account.pages() > account.max().min(account.high());
-        if account.upward().any(past) {
-            thread.owe_memory();
-        }
+        owe_past_limits(thread, account);
         Ok(Charged::Pages(account.owner.number(), pages))
+    }
+
+    /// Charges exactly `pages`, from what this CPU charged ahead if it has
+    /// them. Returns the number of the account, 0 if nobody pays; `None` if
+    /// a limit is in the way.
+    fn charge_all(&self, thread: &Thread, pages: u32) -> Option<u32> {
+        let number = self.number.load(Ordering::Relaxed);
+        if percpu::this().stock.take_all(number, pages) {
+            return Some(number);
+        }
+        let guard = self.account.lock();
+        let Some(account) = &*guard else {
+            return Some(0);
+        };
+        account.try_charge(pages.into()).ok()?;
+        owe_past_limits(thread, account);
+        Some(account.owner.number())
+    }
+}
+
+/// Leaves it to `thread` to settle what `account` or one above it is past
+/// its limits.
+fn owe_past_limits(thread: &Thread, account: &Account) {
+    let past = |account: &Account| account.pages() > account.max().min(account.high());
+    if account.upward().any(past) {
+        thread.owe_memory();
     }
 }
 
@@ -326,6 +349,25 @@ pub(crate) fn charge_to(thread: &Thread, frame: PhysAddr, kind: Kind) {
     }
     held(number).add(cpu.id, kind, 1);
     frame::page_info(frame).set_note(note(number, kind));
+}
+
+/// [`charge`] for `pages` new pages in a row from `first`, or for none of
+/// them and `false` if a limit of the group is in the way.
+pub fn charge_row(first: PhysAddr, pages: u32, kind: Kind) -> bool {
+    let charge = |thread: &Thread| {
+        let payer = thread.process().membership().payer();
+        payer.charge_all(thread, pages)
+    };
+    let Some(number) = with_paying(charge).unwrap_or(Some(0)) else {
+        return false;
+    };
+    for pfn in first.pfn()..first.pfn() + pages as usize {
+        frame::page_info(PhysAddr::from_pfn(pfn)).set_note(note(number, kind));
+    }
+    if number != 0 {
+        held(number).add(percpu::this().id, kind, pages.into());
+    }
+    true
 }
 
 /// Takes back what [`charge`] noted of a page, which is free.

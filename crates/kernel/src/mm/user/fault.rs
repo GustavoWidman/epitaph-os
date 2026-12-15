@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::ops::Range;
+use core::{ops::Range, ptr};
 
 use cgroup::memory::Kind;
 
@@ -165,6 +165,12 @@ impl AddressSpace {
 
         let (frame, writable) = match &vma.backing {
             Backing::Anonymous if write => {
+                let mut come = Resident::default();
+                let flags = page_flags(protection, may_write);
+                if let Some(frame) = map_next_group(table, vma, page, flags, &mut come) {
+                    self.counts.bring(come);
+                    return Ok(frame);
+                }
                 let frame = frame::alloc_zeroed_frames(0).ok_or(Fault::OutOfMemory)?;
                 memory::charge(frame, Kind::Private);
                 (frame, may_write)
@@ -234,9 +240,54 @@ impl AddressSpace {
     }
 }
 
-/// How many pages a read fault on an object mapping maps at once: the
-/// aligned group around the faulting page.
-const FAULT_AROUND: u64 = 16;
+/// How many pages a fault may map at once, as a power of two: the aligned
+/// group around the faulting page.
+const GROUP_ORDER: usize = 4;
+const FAULT_AROUND: u64 = 1 << GROUP_ORDER;
+
+/// Maps new zeroed pages for the whole group that `page` is the first of, if
+/// the program seems to go through `vma` from one page to the next: all of
+/// the group before is mapped, and nothing of this one. Counts them in
+/// `mapped` and returns the frame of `page`. A program that stops there, or
+/// uses one page of each group, has a group's memory more than it needs for
+/// each that it filled. `None` as well if its memory cgroup may not have the
+/// whole group.
+fn map_next_group(
+    table: PhysAddr,
+    vma: &Vma,
+    page: VirtAddr,
+    flags: PageFlags,
+    mapped: &mut Resident,
+) -> Option<PhysAddr> {
+    const SPAN: u64 = FAULT_AROUND * PAGE_SIZE as u64;
+    let start = page.as_u64();
+    if !start.is_multiple_of(SPAN)
+        || vma.end.as_u64() - start < SPAN
+        || start - vma.start.as_u64() < SPAN
+        || vma.traits.contains(Traits::NO_HUGE)
+        || vma.traits.contains(Traits::RANDOM)
+        || !LeafTable::find(table, VirtAddr::new(start - SPAN))?.holds(start - SPAN..start)
+    {
+        return None;
+    }
+    let mut leaves = LeafTable::make(table, page).ok()?;
+    if !leaves.is_free(start..start + SPAN) {
+        return None;
+    }
+    let row = frame::alloc_row(GROUP_ORDER)?;
+    let frames = (0..FAULT_AROUND).map(|at| (at, PhysAddr::from_pfn(row.pfn() + at as usize)));
+    if !memory::charge_row(row, FAULT_AROUND as u32, Kind::Private) {
+        frames.for_each(|(_, frame)| frame::put_frames(frame));
+        return None;
+    }
+    // SAFETY: the frames are new, so nobody else has them.
+    unsafe { ptr::write_bytes(row.to_virt().as_ptr::<u8>(), 0, SPAN as usize) };
+    for (at, frame) in frames {
+        leaves.map(VirtAddr::new(start + at * PAGE_SIZE as u64), frame, flags);
+        mapped.count(frame);
+    }
+    Some(row)
+}
 
 /// Maps the pages `object` already holds in the aligned group around
 /// `page`, within `vma`, where nothing is mapped yet. One table, `table`,

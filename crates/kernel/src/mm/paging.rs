@@ -134,6 +134,44 @@ impl LeafTable {
         })
     }
 
+    /// The table of `root` that covers `virt`, if there is one.
+    pub fn find(root: PhysAddr, virt: VirtAddr) -> Option<LeafTable> {
+        let mut current = root;
+        for level in (2..=LEVELS).rev() {
+            let entry = table(current)[index(virt, level)];
+            if !CurrentArch::is_present(entry) || !CurrentArch::is_table(entry) {
+                return None;
+            }
+            current = CurrentArch::entry_address(entry);
+        }
+        Some(LeafTable {
+            base: virt.as_u64() & !(span(2) - 1),
+            frame: current,
+        })
+    }
+
+    /// The entries of the pages of `range`, which the table covers.
+    fn entries(&self, range: Range<u64>) -> &[u64] {
+        let first = index(VirtAddr::new(range.start), 1);
+        let pages = (range.end - range.start) / PAGE_SIZE as u64;
+        &table(self.frame)[first..first + pages as usize]
+    }
+
+    /// Whether every page of `range`, which the table covers, is mapped.
+    pub fn holds(&self, range: Range<u64>) -> bool {
+        self.entries(range)
+            .iter()
+            .all(|&entry| CurrentArch::is_present(entry))
+    }
+
+    /// Whether no page of `range`, which the table covers, is mapped.
+    pub fn is_free(&self, range: Range<u64>) -> bool {
+        !self
+            .entries(range)
+            .iter()
+            .any(|&entry| CurrentArch::is_present(entry))
+    }
+
     pub fn covers(&self, virt: VirtAddr) -> bool {
         virt.as_u64() & !(span(2) - 1) == self.base
     }
