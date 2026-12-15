@@ -9,11 +9,58 @@ use crate::mm::{
 };
 
 pub(super) const TESTS: &[Test] = &[
+    ("memory_routines", memory_routines),
     ("heap_churn", heap_churn),
     ("frame_blocks", frame_blocks),
     ("map_round_trip", map_round_trip),
     ("returns_memory", returns_memory),
 ];
+
+/// `memcpy`, `memmove` and `memset` of every length that takes a path of its
+/// own, at every alignment, against a byte at a time, with the bytes around
+/// them.
+fn memory_routines() -> TestResult {
+    const SPAN: usize = 1600;
+    let lengths = || (0..=300).chain([511, 512, 513, 1000, 1024]);
+    let fresh: Vec<u8> = (0..SPAN).map(|at| (at * 7 % 251) as u8).collect();
+    let mut memory = fresh.clone();
+    for len in lengths() {
+        // Never from an address to one of the same alignment, where the bytes
+        // are alike.
+        for (from, to) in (0..16).map(|at| (64 + at, 64 + (7 * at + 3) % 16)) {
+            memory.copy_from_slice(&fresh);
+            memory[to..to + len].copy_from_slice(&fresh[from..from + len]);
+            let copied = |at: usize| match at.checked_sub(to) {
+                Some(offset) if offset < len => fresh[from + offset],
+                _ => fresh[at],
+            };
+            check((0..SPAN).all(|at| memory[at] == copied(at)), "memcpy")?;
+        }
+        // Over itself, to both sides, by less and more than a block.
+        for (from, to) in [1, 7, 8, 16, 33, 64, 100]
+            .into_iter()
+            .flat_map(|by| [(200, 200 + by), (200 + by, 200)])
+        {
+            memory.copy_from_slice(&fresh);
+            memory.copy_within(from..from + len, to);
+            let moved = |at: usize| match at.checked_sub(to) {
+                Some(offset) if offset < len => fresh[from + offset],
+                _ => fresh[at],
+            };
+            check((0..SPAN).all(|at| memory[at] == moved(at)), "memmove")?;
+        }
+        for (start, byte) in (64..80).zip([0, 0xa5].into_iter().cycle()) {
+            memory.copy_from_slice(&fresh);
+            memory[start..start + len].fill(byte);
+            let set = |at: usize| match at.checked_sub(start) {
+                Some(offset) if offset < len => byte,
+                _ => fresh[at],
+            };
+            check((0..SPAN).all(|at| memory[at] == set(at)), "memset")?;
+        }
+    }
+    Ok(())
+}
 
 fn returns_memory() -> TestResult {
     // The first mapping in the dynamic region allocates intermediate tables
