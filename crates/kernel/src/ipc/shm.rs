@@ -14,7 +14,7 @@ use core::fmt;
 
 use ::ipc::{Ids, Perm, IPC_PRIVATE, READ, WRITE};
 use abi::{Errno, OpenFlags};
-use cred::{Capability, Cred};
+use cred::{Capability, Cred, UserNs};
 use vfs::{OpenFile, Path};
 
 use super::{now, Limit, Namespace};
@@ -151,10 +151,10 @@ pub struct Attach {
 }
 
 impl Segments {
-    pub(super) const fn new() -> Segments {
+    pub(super) const fn new(owner: UserNs) -> Segments {
         Segments {
             table: IrqSpinLock::new(Table {
-                ids: Ids::new(),
+                ids: Ids::new(owner),
                 pages: 0,
             }),
             max: Limit::new(DEFAULT_MAX),
@@ -270,11 +270,12 @@ impl Segments {
     pub fn lock(&self, id: i32, locked: bool) -> Result<(), Errno> {
         let cred = current().thread().cred();
         let mut table = self.table.lock();
-        let (perm, _) = table.ids.get_mut(id)?;
+        let (perm, _) = table.ids.get(id)?;
         let owns = cred.euid == perm.uid || cred.euid == perm.cuid;
-        if !owns && !cred.capable(Capability::IpcLock) {
+        if !owns && !cred.capable_in(table.ids.owner(), Capability::IpcLock) {
             return Err(Errno::EPERM);
         }
+        let (perm, _) = table.ids.get_mut(id)?;
         perm.mode = if locked {
             perm.mode | LOCKED
         } else {
@@ -308,7 +309,7 @@ impl Segments {
 pub fn attach(id: i32, how: Attach) -> Result<VirtAddr, Errno> {
     let current = current();
     let cred: Arc<Cred> = current.thread().cred();
-    let namespace = current.process().ipc();
+    let namespace = Namespace::current();
     let mut want = READ;
     if how.writable {
         want |= WRITE;

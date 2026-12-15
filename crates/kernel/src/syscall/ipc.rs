@@ -14,21 +14,17 @@ use crate::{
         Namespace,
     },
     mm::{user::Placement, VirtAddr, PAGE_SIZE},
-    process::{self, current},
-    uaccess,
+    process, uaccess,
 };
 
-fn namespace() -> alloc::sync::Arc<Namespace> {
-    current().process().ipc()
-}
-
 fn encode_perm(id: i32, perm: &Perm) -> IpcPerm {
+    let names = process::user_ns();
     IpcPerm {
         key: perm.key,
-        uid: perm.uid,
-        gid: perm.gid,
-        cuid: perm.cuid,
-        cgid: perm.cgid,
+        uid: names.shown_uid(perm.uid),
+        gid: names.shown_gid(perm.gid),
+        cuid: names.shown_uid(perm.cuid),
+        cgid: names.shown_gid(perm.cgid),
         mode: perm.mode,
         seq: (id >> INDEX_BITS) as u16,
         ..IpcPerm::zeroed()
@@ -37,10 +33,10 @@ fn encode_perm(id: i32, perm: &Perm) -> IpcPerm {
 
 /// The owner, group and mode `IPC_SET` gives an object.
 fn new_owner(perm: &IpcPerm) -> Result<(u32, u32, u32)> {
-    if perm.uid == u32::MAX || perm.gid == u32::MAX {
-        return Err(Errno::EINVAL);
-    }
-    Ok((perm.uid, perm.gid, perm.mode))
+    let names = process::user_ns();
+    let uid = names.global_uid(perm.uid).ok_or(Errno::EINVAL)?;
+    let gid = names.global_gid(perm.gid).ok_or(Errno::EINVAL)?;
+    Ok((uid, gid, perm.mode))
 }
 
 /// Memory is never in huge pages set aside for it.
@@ -57,7 +53,7 @@ const SHM_NORESERVE: u32 = 0o10000;
 pub fn shmget(key: i32, size: u64, flags: u32) -> Result {
     shm_huge(flags)?;
     let reserve = flags & SHM_NORESERVE == 0;
-    let id = namespace().shm.get(key, size, flags, reserve)?;
+    let id = Namespace::current().shm.get(key, size, flags, reserve)?;
     Ok(id as u64)
 }
 
@@ -116,7 +112,7 @@ pub fn shmctl(id: i32, command: i32, buf: u64) -> Result {
     if id < 0 || command < 0 {
         return Err(Errno::EINVAL);
     }
-    let namespace = namespace();
+    let namespace = Namespace::current();
     let shm = &namespace.shm;
     match command {
         IPC_INFO => {
@@ -163,7 +159,7 @@ pub fn shmctl(id: i32, command: i32, buf: u64) -> Result {
 }
 
 pub fn semget(key: i32, count: i32, flags: u32) -> Result {
-    let id = namespace().sem.get(key, count, flags)?;
+    let id = Namespace::current().sem.get(key, count, flags)?;
     Ok(id as u64)
 }
 
@@ -176,7 +172,7 @@ pub fn semtimedop(id: i32, ops: u64, count: u32, timeout: u64) -> Result {
         0 => None,
         address => Some(time::duration(uaccess::read(address)?)?),
     };
-    let namespace = namespace();
+    let namespace = Namespace::current();
     if count == 0 || id < 0 {
         return Err(Errno::EINVAL);
     }
@@ -221,7 +217,7 @@ pub fn semctl(personality: Personality, id: i32, number: i32, command: i32, arg:
     if id < 0 {
         return Err(Errno::EINVAL);
     }
-    let namespace = namespace();
+    let namespace = Namespace::current();
     let sem = &namespace.sem;
     let query = |query| sem.query(id, number, query).map(|found| found as u64);
     match command {
@@ -290,7 +286,7 @@ pub fn semctl(personality: Personality, id: i32, number: i32, command: i32, arg:
 }
 
 pub fn msgget(key: i32, flags: u32) -> Result {
-    let id = namespace().msg.get(key, flags)?;
+    let id = Namespace::current().msg.get(key, flags)?;
     Ok(id as u64)
 }
 
@@ -298,7 +294,7 @@ pub fn msgget(key: i32, flags: u32) -> Result {
 const MTYPE: u64 = size_of::<i64>() as u64;
 
 pub fn msgsnd(id: i32, buf: u64, len: u64, flags: u32) -> Result {
-    let namespace = namespace();
+    let namespace = Namespace::current();
     let kind: i64 = uaccess::read(buf)?;
     if id < 0 || kind < 1 || len > namespace.msg.message.get() {
         return Err(Errno::EINVAL);
@@ -314,7 +310,7 @@ pub fn msgrcv(id: i32, buf: u64, len: u64, kind: i64, flags: u32) -> Result {
     if id < 0 || len > i64::MAX as u64 {
         return Err(Errno::EINVAL);
     }
-    let namespace = namespace();
+    let namespace = Namespace::current();
     let nowait = flags & IPC_NOWAIT != 0;
     let cut = flags & MSG_NOERROR != 0;
     let message = if flags & MSG_COPY != 0 {
@@ -363,7 +359,7 @@ pub fn msgctl(id: i32, command: i32, buf: u64) -> Result {
     if id < 0 || command < 0 {
         return Err(Errno::EINVAL);
     }
-    let namespace = namespace();
+    let namespace = Namespace::current();
     let msg = &namespace.msg;
     match command {
         IPC_INFO | MSG_INFO => {

@@ -10,9 +10,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, User},
-    exec, fs, inotify,
-    ipc::Namespace,
-    kprintln,
+    exec, fs, inotify, kprintln,
     mm::paging::MapError,
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
@@ -79,7 +77,6 @@ pub(crate) fn orphan(
         personality: exec::HOST_PERSONALITY,
         rlimits: limits::default_limits(),
         signal_handlers: SignalHandlers::new(),
-        ipc: Namespace::new(),
     };
     let process = Process::new(Identity::of_host(pid), birth);
     let thread = Thread::new(

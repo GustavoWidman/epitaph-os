@@ -19,7 +19,7 @@ use core::{
 
 pub use ::ipc::mq::{Letter, Room};
 use abi::{Errno, MqAttr, OpenFlags, Siginfo, WatchMask};
-use cred::{Capability, Cred};
+use cred::{Capability, Cred, UserNs, OVERFLOW_ID};
 use vfs::{
     inotify, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata, NewNode, NodeKind,
     OpenFile, PollEvents, PollHead, RenameMode, Result, SetAttr,
@@ -67,12 +67,15 @@ pub struct Queues {
 }
 
 impl Queues {
-    pub(super) fn new() -> Arc<Queues> {
+    /// Those of a namespace of `owner`, whose root the directory belongs to.
+    pub(super) fn new(owner: &UserNs) -> Arc<Queues> {
+        let uid = owner.global_uid(0).unwrap_or(OVERFLOW_ID);
+        let gid = owner.global_gid(0).unwrap_or(OVERFLOW_ID);
         Arc::new_cyclic(|this| Queues {
             dev: fs::next_dev(),
             root: Arc::new(Root {
                 queues: this.clone(),
-                attributes: Attributes::new(0o1777, 0, 0),
+                attributes: Attributes::new(0o1777, uid, gid),
             }),
             names: IrqSpinLock::new(BTreeMap::new()),
             next_ino: AtomicU64::new(ROOT_INO + 1),

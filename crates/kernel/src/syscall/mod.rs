@@ -44,7 +44,6 @@ use crate::{
     kprintln,
     process::{current, seccomp::Mode, Restart},
     profile::{self, Work},
-    uts,
 };
 
 pub(crate) type Result<T = u64> = core::result::Result<T, Errno>;
@@ -182,8 +181,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::kcmp => kcmp::kcmp(a0 as i32, a1 as i32, a2 as u32, a3, a4),
         Sysno::syslog => system::syslog(a0 as i32, a1, a2 as i32),
         Sysno::uname => system::uname(personality, a0),
-        Sysno::sethostname => system::set_name(&uts::HOST, a0, a1 as i32),
-        Sysno::setdomainname => system::set_name(&uts::DOMAIN, a0, a1 as i32),
+        Sysno::sethostname => system::set_name(|uts| &uts.host, a0, a1 as i32),
+        Sysno::setdomainname => system::set_name(|uts| &uts.domain, a0, a1 as i32),
         Sysno::sysinfo => system::sysinfo(a0),
         Sysno::getrandom => system::getrandom(a0, a1, a2 as u32),
         Sysno::getpid => process::getpid(),

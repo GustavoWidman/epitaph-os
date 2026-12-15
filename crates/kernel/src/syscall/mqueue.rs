@@ -52,7 +52,7 @@ pub fn mq_open(name: u64, flags: u32, mode: u32, attr: u64) -> Result {
     };
     let name = read_name(name)?;
     let flags = OpenFlags(flags);
-    let namespace = current().process().ipc();
+    let namespace = Namespace::current();
     let umask = current().thread().fs().umask();
     let fd = in_queues(&namespace, |caller| {
         let creates = flags.contains(OpenFlags::O_CREAT);
@@ -105,7 +105,7 @@ fn open(at: Path, flags: OpenFlags, caller: &Caller) -> Result<Arc<OpenFile>> {
 
 pub fn mq_unlink(name: u64) -> Result {
     let name = read_name(name)?;
-    let namespace = current().process().ipc();
+    let namespace = Namespace::current();
     in_queues(&namespace, |caller| {
         vfs().unlinkat(caller, AT_FDCWD, &name, AtFlags::empty())
     })?;

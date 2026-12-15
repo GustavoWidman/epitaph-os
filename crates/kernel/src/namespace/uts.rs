@@ -1,29 +1,57 @@
-//! The names the system goes by: what `uname` reports and `sethostname`
-//! and `setdomainname` change.
+//! UTS namespaces: the names the system goes by, which `uname` reports and
+//! `sethostname` and `setdomainname` change.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 use abi::Errno;
+use cred::{Cred, NsKind};
 
-use crate::sync::IrqSpinLock;
+use super::Origin;
+use crate::{process::current, sync::IrqSpinLock};
 
 /// `__NEW_UTS_LEN`.
 pub const NAME_MAX: usize = 64;
 
+/// The number Linux keeps for the initial one.
+const INITIAL: u32 = 0xeffffffe;
+
+pub struct UtsNs {
+    pub origin: Origin,
+    pub host: Name,
+    pub domain: Name,
+}
+
+impl UtsNs {
+    pub fn initial() -> Arc<UtsNs> {
+        Arc::new(UtsNs {
+            origin: Origin::initial(INITIAL),
+            host: Name::new(b"epitaph"),
+            domain: Name::new(b"(none)"),
+        })
+    }
+
+    /// The calling thread's.
+    pub fn current() -> Arc<UtsNs> {
+        current().thread().namespaces().uts.clone()
+    }
+
+    /// A new one for a thread with `cred`, with the names that this has.
+    pub fn copy(&self, cred: &Cred) -> Result<Arc<UtsNs>, Errno> {
+        Ok(Arc::new(UtsNs {
+            origin: Origin::new(NsKind::Uts, cred)?,
+            host: Name(IrqSpinLock::new(*self.host.0.lock())),
+            domain: Name(IrqSpinLock::new(*self.domain.0.lock())),
+        }))
+    }
+}
+
 /// One of the names, of at most [`NAME_MAX`] bytes.
 pub struct Name(IrqSpinLock<([u8; NAME_MAX], usize)>);
 
-pub static HOST: Name = Name::new(b"epitaph");
-pub static DOMAIN: Name = Name::new(b"(none)");
-
 impl Name {
-    const fn new(text: &[u8]) -> Name {
+    fn new(text: &[u8]) -> Name {
         let mut name = [0; NAME_MAX];
-        let mut index = 0;
-        while index < text.len() {
-            name[index] = text[index];
-            index += 1;
-        }
+        name[..text.len()].copy_from_slice(text);
         Name(IrqSpinLock::new((name, text.len())))
     }
 

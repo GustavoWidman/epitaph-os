@@ -13,6 +13,7 @@ use ::ipc::{
     Ids, Perm, READ, WRITE,
 };
 use abi::Errno;
+use cred::UserNs;
 
 use super::{now, Limit, Namespace};
 use crate::{
@@ -137,10 +138,10 @@ pub enum Query {
 }
 
 impl Sets {
-    pub(super) const fn new() -> Sets {
+    pub(super) const fn new(owner: UserNs) -> Sets {
         Sets {
             table: IrqSpinLock::new(Table {
-                ids: Ids::new(),
+                ids: Ids::new(owner),
                 semaphores: 0,
             }),
             per_set: Limit::new(32000),
@@ -195,12 +196,13 @@ impl Sets {
         let changes = ops.iter().any(|op| op.change != 0);
         let set = {
             let cred = current().thread().cred();
-            let mut table = self.table.lock();
-            let (perm, set) = table.ids.get_mut(id)?;
+            let table = self.table.lock();
+            let (perm, set) = table.ids.get(id)?;
             if ops.iter().any(|op| op.semaphore >= set.count) {
                 return Err(Errno::EFBIG);
             }
-            if !perm.allows(&cred, if changes { WRITE } else { READ }) {
+            let want = if changes { WRITE } else { READ };
+            if !perm.allows(&cred, want, table.ids.owner()) {
                 return Err(Errno::EACCES);
             }
             set.clone()

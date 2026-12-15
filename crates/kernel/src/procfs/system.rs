@@ -23,13 +23,13 @@ use crate::{
     ipc::proc as ipc,
     locks,
     mm::{self, user::layout},
+    namespace::UtsNs,
     netdev, percpu,
     process::{self, pid::PID_MAX},
     random::{self, NEEDED},
     sched,
     sync::IrqSpinLock,
     time::{self, user_hz_ticks},
-    uts,
 };
 
 /// The release `uname` reports.
@@ -211,11 +211,17 @@ static SYS_KERNEL: Table = Table {
         ("cap_last_cap", Entry::File(|| line(40))),
         (
             "domainname",
-            Entry::Control(|| uts::DOMAIN.line(), |text| uts::DOMAIN.set_line(text)),
+            Entry::Control(
+                || UtsNs::current().domain.line(),
+                |text| UtsNs::current().domain.set_line(text),
+            ),
         ),
         (
             "hostname",
-            Entry::Control(|| uts::HOST.line(), |text| uts::HOST.set_line(text)),
+            Entry::Control(
+                || UtsNs::current().host.line(),
+                |text| UtsNs::current().host.set_line(text),
+            ),
         ),
         ("modprobe", Entry::Control(modprobe, set_modprobe)),
         ("msgmax", Entry::Control(ipc::msgmax, ipc::set_msgmax)),
