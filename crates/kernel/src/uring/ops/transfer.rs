@@ -144,14 +144,17 @@ impl Transfer {
             self.wanted = rw::total(&self.memory.vectors);
         }
         let waits = context.stage == Stage::Worker;
-        if !waits && file.direct_alignment().is_some() {
-            return match self.start(file, manner) {
-                Ok(Some(direct)) => Flow::Direct(direct),
+        // A worker leaves the disk alone with a write as well, but what a
+        // read brings is the request's thread's to take.
+        if file.direct_alignment().is_some() && (!waits || self.is_write) {
+            match manner.run(|| self.start(file, manner)) {
+                Ok(Some(direct)) => return Flow::Direct(direct),
                 // The disk alone cannot do it.
-                Ok(None) if manner.nowait => Flow::Done(Outcome::error(Errno::EAGAIN)),
-                Ok(None) => Flow::Worker(Class::Bounded),
-                Err(err) => self.end(Err(err)),
-            };
+                Ok(None) if waits => {}
+                Ok(None) if manner.nowait => return self.end(Err(Errno::EAGAIN)),
+                Ok(None) => return Flow::Worker(Class::Bounded),
+                Err(err) => return self.end(Err(err)),
+            }
         }
         loop {
             let moved = match waits {

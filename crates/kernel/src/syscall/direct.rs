@@ -11,7 +11,7 @@ use super::{
     rw::{self, Manner},
     Result,
 };
-use crate::{cgroup::memory, mm, sched};
+use crate::{cgroup::memory, mm};
 
 /// The longest transfer that is started this way.
 const LONGEST: u64 = 1 << 20;
@@ -95,7 +95,7 @@ impl Direct {
         else {
             return Ok(None);
         };
-        match sched::attempt(|| start(len as usize)) {
+        match start(len as usize) {
             Ok(io) => Ok(io.map(|io| Direct {
                 io,
                 is_write,

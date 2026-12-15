@@ -476,10 +476,14 @@ impl Request {
 
     fn finish_disk(self: &Arc<Self>, mut body: Body) {
         let (direct, expected) = body.direct.take().expect("it waited for the disk");
-        let file = body.file.as_ref().expect("a transfer has a file");
-        let outcome = acting_as(self.cred.as_ref(), || body.action.finish(file, direct));
+        let outcome = self.finish_direct(&mut body, direct);
         self.conclude(body, outcome);
         drop(expected);
+    }
+
+    fn finish_direct(&self, body: &mut Body, direct: Direct) -> Outcome {
+        let file = body.file.as_ref().expect("a transfer has a file");
+        acting_as(self.cred.as_ref(), || body.action.finish(file, direct))
     }
 
     fn hand_in(self: &Arc<Self>, body: Body, class: Class) {
@@ -653,6 +657,13 @@ impl Job for Request {
                 Outcome::error(Errno::ECANCELED)
             }
             Flow::Done(outcome) => outcome,
+            Flow::Direct(direct) => match Expected::by(&self.owner) {
+                Some(expected) => {
+                    body.direct = Some((direct, expected));
+                    return self.watch_disk(body);
+                }
+                None => self.finish_direct(&mut body, direct),
+            },
             _ => Outcome::error(Errno::EAGAIN),
         };
         self.conclude(body, outcome);
