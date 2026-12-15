@@ -10,7 +10,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use abi::Errno;
-use vfs::{Inode, Page, PageSet, Path};
+use vfs::{Inode, OpenFile, Page, PageSet, Path};
 
 use super::{
     object::{shared_ref, zero_page},
@@ -23,7 +23,9 @@ use crate::mm::{
 
 /// The pages of one file, as a mapping sees them.
 pub struct FileObject {
-    path: Path,
+    /// What it was mapped through, which stays open while the mapping is
+    /// there.
+    file: Arc<OpenFile>,
     /// Whether the descriptor it was mapped through could write the file.
     writable: bool,
     /// Whether it counts as a shared mapping that may write the file, which
@@ -32,25 +34,33 @@ pub struct FileObject {
 }
 
 impl FileObject {
-    /// The file `path` names, if its data lives in pages a mapping can map.
-    /// `writable` says whether the descriptor behind the mapping may write
-    /// the file, which bounds what a shared mapping may ever store.
-    pub fn new(path: Path, writable: bool) -> Option<FileObject> {
-        match path.inode().with_page(0, false, &mut |_| {}) {
+    /// The pages of `file`, if its data lives in pages a mapping can map.
+    /// Whether the description may write the file bounds what a shared
+    /// mapping may ever store.
+    pub fn new(file: Arc<OpenFile>) -> Option<FileObject> {
+        match file.path()?.inode().with_page(0, false, &mut |_| {}) {
             Err(Errno::ENODEV) => None,
             _ => Some(FileObject {
-                path,
-                writable,
+                writable: file.access().is_some_and(|access| access.writable()),
+                file,
                 holds_writes: false,
             }),
         }
+    }
+
+    fn path(&self) -> &Path {
+        self.file.path().expect("a mapped file has a path")
+    }
+
+    fn inode(&self) -> &Arc<dyn Inode> {
+        self.path().inode()
     }
 
     /// Makes this object the pages of a shared mapping that may write the
     /// file. A file sealed against writes refuses with `EPERM`.
     pub fn hold_writes(&mut self) -> Result<(), Errno> {
         if self.writable && !self.holds_writes {
-            self.path.inode().map_writable()?;
+            self.inode().map_writable()?;
             self.holds_writes = true;
         }
         Ok(())
@@ -65,7 +75,7 @@ impl FileObject {
 impl Drop for FileObject {
     fn drop(&mut self) {
         if self.holds_writes {
-            self.path.inode().unmap_writable();
+            self.inode().unmap_writable();
         }
     }
 }
@@ -73,7 +83,7 @@ impl Drop for FileObject {
 impl MemoryObject for FileObject {
     fn frame(&self, index: u64, create: bool) -> Result<PhysAddr, Fault> {
         let mut frame = None;
-        let found = self.path.inode().with_page(index, create, &mut |page| {
+        let found = self.inode().with_page(index, create, &mut |page| {
             frame = page.map(|page| shared_ref(page_frame(page)));
         });
         match found {
@@ -85,7 +95,7 @@ impl MemoryObject for FileObject {
     }
 
     fn load(&self, index: u64) -> Result<(), Fault> {
-        match self.path.inode().load_page(index) {
+        match self.inode().load_page(index) {
             Ok(()) => Ok(()),
             Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
             Err(_) => Err(Fault::Bus),
@@ -94,21 +104,20 @@ impl MemoryObject for FileObject {
 
     fn frames_in(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, PhysAddr)) {
         let _ = self
-            .path
             .inode()
             .with_pages(range, &mut |index, page| visit(index, page_frame(page)));
     }
 
     fn tracks_writes(&self) -> bool {
-        self.path.inode().tracks_writes()
+        self.inode().tracks_writes()
     }
 
     fn page_writable(&self, index: u64) -> bool {
-        self.path.inode().page_writable(index)
+        self.inode().page_writable(index)
     }
 
     fn prepare_write(&self, index: u64) -> Result<(), Fault> {
-        match self.path.inode().page_mkwrite(index) {
+        match self.inode().page_mkwrite(index) {
             Ok(()) => Ok(()),
             Err(Errno::ENOMEM) => Err(Fault::OutOfMemory),
             Err(_) => Err(Fault::Bus),
@@ -116,7 +125,7 @@ impl MemoryObject for FileObject {
     }
 
     fn file(&self) -> Option<&Path> {
-        Some(&self.path)
+        Some(self.path())
     }
 
     fn writable(&self) -> bool {
