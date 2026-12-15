@@ -3,3 +3,5 @@
 # Linux loses a write past the end of an inline_data file that a truncate
 # grew within the page.
 linux * disk::inline_grow
+# PostgreSQL asks for System V shared memory, which Epitaph has not.
+epitaph * apps::postgres

@@ -69,6 +69,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Bench
             | Image::Store
             | Image::Hello
+            | Image::Apps
             | Image::Nixos
             | Image::NixosSystemd,
         )
@@ -138,15 +139,16 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             .into_iter()
             .filter(|&manager| uses(nixos::disk_path(target, manager)))
             .collect();
-        let (user, nix, disk, store, hello, services) = (
+        let (user, nix, disk, store, hello, apps, services) = (
             needs(Initramfs::User, None),
             needs(Initramfs::Nix, None),
             uses(disk_image_path(target)),
             uses(store_image_path(target, "store")),
             uses(store_image_path(target, "hello")),
+            uses(store_image_path(target, "apps")),
             needs(Initramfs::Services, None),
         );
-        if user || nix || disk || store || hello || services || !managers.is_empty() {
+        if user || nix || disk || store || hello || apps || services || !managers.is_empty() {
             let binaries = build_userspace(target)?;
             let runner = binaries.join("runner");
             let programs = |names: &[&str]| -> Vec<(String, PathBuf)> {
@@ -239,6 +241,20 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     )?;
                     build_spare(target)?;
                 }
+            }
+            if apps {
+                build_store_disk(
+                    target,
+                    Image::Apps.as_str(),
+                    Image::Apps.test_deadline(),
+                    &runner,
+                    &files(&suites.apps, &binaries),
+                    &[(
+                        "apps/setup.sh".to_string(),
+                        userspace_dir().join("apps/lib/setup.sh"),
+                    )],
+                    &nix_store::fetch(target.apps_env())?,
+                )?;
             }
             if store || hello {
                 let lib = userspace_dir().join("store/lib");

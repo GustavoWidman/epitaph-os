@@ -77,6 +77,10 @@ pub(crate) enum Image {
     /// `/init` runs the tests under `userspace/tests/hello`. Only runs when a
     /// filter names it.
     Hello,
+    /// A disk with programs people run on servers, databases and language
+    /// runtimes among them, whose `/init` runs the tests under
+    /// `userspace/tests/apps`. Only runs when a filter names it.
+    Apps,
     /// The units of `userspace/tests/services` under Epitaph's service
     /// manager, which is the `/init` of the image. One of them runs the
     /// tests beside them.
@@ -93,7 +97,7 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
@@ -105,6 +109,7 @@ impl Image {
         Self::Bench,
         Self::Store,
         Self::Hello,
+        Self::Apps,
         Self::Services,
         Self::Nixos,
         Self::NixosSystemd,
@@ -124,6 +129,7 @@ impl Image {
             Self::Bench => "fsbench",
             Self::Store => "store",
             Self::Hello => "hello",
+            Self::Apps => "apps",
             Self::Services => "services",
             Self::Nixos => Manager::Epitaph.suite(),
             Self::NixosSystemd => Manager::Systemd.suite(),
@@ -149,6 +155,7 @@ impl Image {
             Self::Bench => Some("fsbench"),
             Self::Store => Some("store"),
             Self::Hello => Some("hello"),
+            Self::Apps => Some("apps"),
             Self::Services => Some("services"),
             Self::Nixos | Self::NixosSystemd => Some(self.as_str()),
             Self::Default => None,
@@ -157,7 +164,10 @@ impl Image {
 
     /// Whether it runs only when a filter names one of its tests.
     pub(crate) fn on_request(self) -> bool {
-        matches!(self, Self::Bench | Self::Hello | Self::NixosSystemd)
+        matches!(
+            self,
+            Self::Bench | Self::Hello | Self::Apps | Self::NixosSystemd
+        )
     }
 
     fn runs_on(self, kernel: Kernel) -> bool {
@@ -191,6 +201,7 @@ impl Image {
             | Self::Bench
             | Self::Store
             | Self::Hello
+            | Self::Apps
             | Self::Nixos
             | Self::NixosSystemd => "2G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
@@ -207,6 +218,7 @@ impl Image {
                 Duration::from_secs(120)
             }
             Self::Hello => Duration::from_secs(660),
+            Self::Apps => Duration::from_secs(300),
             _ => Duration::from_secs(60),
         }
     }
@@ -217,6 +229,7 @@ impl Image {
         match self {
             Self::Store => Duration::from_secs(20),
             Self::Hello => Duration::from_secs(600),
+            Self::Apps => Duration::from_secs(60),
             _ => Duration::from_secs(10),
         }
     }
@@ -248,7 +261,7 @@ impl Image {
             Self::Disk | Self::Scsi | Self::Nvme | Self::Pressure | Self::Net | Self::Bench => {
                 Some(disk_image_path(target))
             }
-            Self::Store | Self::Hello => Some(store_image_path(target, self.as_str())),
+            Self::Store | Self::Hello | Self::Apps => Some(store_image_path(target, self.as_str())),
             Self::Nixos => Some(nixos::disk_path(target, Manager::Epitaph)),
             Self::NixosSystemd => Some(nixos::disk_path(target, Manager::Systemd)),
             Self::Ktest | Self::User | Self::Nix | Self::Services | Self::Default => None,
@@ -282,6 +295,7 @@ impl Image {
             Self::Bench => &["fsbench::fsck"],
             Self::Store => &["store::fsck"],
             Self::Hello => &["hello::fsck"],
+            Self::Apps => &["apps::fsck"],
             Self::Services => &[SHUTDOWN_TEST],
             Self::Nixos => &["nixos::fsck"],
             _ => &[],
@@ -584,6 +598,8 @@ pub(crate) struct Suites {
     pub(crate) store: Vec<UserTest>,
     /// The scripts of `userspace/tests/hello`.
     pub(crate) hello: Vec<UserTest>,
+    /// The scripts of `userspace/tests/apps`.
+    pub(crate) apps: Vec<UserTest>,
     /// The scripts of `userspace/tests/nixos`.
     pub(crate) nixos: Vec<UserTest>,
     /// The scripts of `userspace/tests/services`.
@@ -601,6 +617,7 @@ impl Suites {
             bench: suite(None, &dir.join("fsbench"))?,
             store: suite(None, &dir.join("store"))?,
             hello: suite(None, &dir.join("hello"))?,
+            apps: suite(None, &dir.join("apps"))?,
             nixos: suite(None, &dir.join("nixos"))?,
             services: suite(None, &dir.join("services"))?,
         })
@@ -615,6 +632,7 @@ impl Suites {
             Image::Bench => &self.bench,
             Image::Store => &self.store,
             Image::Hello => &self.hello,
+            Image::Apps => &self.apps,
             Image::Services => &self.services,
             Image::Nixos | Image::NixosSystemd => &self.nixos,
             Image::Ktest | Image::Scsi | Image::Nvme | Image::Pressure | Image::Default => &[],
