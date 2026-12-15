@@ -639,6 +639,44 @@ constants! {
 }
 
 constants! {
+    /// What an inotify watch asks for and what an event says happened.
+    pub struct WatchMask(u32);
+    IN_ACCESS = 0x1;
+    IN_MODIFY = 0x2;
+    IN_ATTRIB = 0x4;
+    IN_CLOSE_WRITE = 0x8;
+    IN_CLOSE_NOWRITE = 0x10;
+    IN_OPEN = 0x20;
+    IN_MOVED_FROM = 0x40;
+    IN_MOVED_TO = 0x80;
+    IN_CREATE = 0x100;
+    IN_DELETE = 0x200;
+    IN_DELETE_SELF = 0x400;
+    IN_MOVE_SELF = 0x800;
+    /// Every event a watch can ask for.
+    IN_ALL_EVENTS = 0xfff;
+    IN_UNMOUNT = 0x2000;
+    IN_Q_OVERFLOW = 0x4000;
+    IN_IGNORED = 0x8000;
+    IN_ONLYDIR = 1 << 24;
+    IN_DONT_FOLLOW = 1 << 25;
+    IN_EXCL_UNLINK = 1 << 26;
+    IN_MASK_CREATE = 1 << 28;
+    IN_MASK_ADD = 1 << 29;
+    IN_ISDIR = 1 << 30;
+    IN_ONESHOT = 1 << 31;
+}
+bitflags!(WatchMask);
+
+constants! {
+    /// `inotify_init1` flags: `O_CLOEXEC` and `O_NONBLOCK`.
+    pub struct WatchFlags(u32);
+    IN_CLOEXEC = 0o2000000;
+    IN_NONBLOCK = 0o4000;
+}
+bitflags!(WatchFlags);
+
+constants! {
     /// `memfd_create` flags.
     pub struct MemfdFlags(u32);
     MFD_CLOEXEC = 1;

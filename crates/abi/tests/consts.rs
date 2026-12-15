@@ -6,7 +6,7 @@ use abi::{
     aarch64, x86_64, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
     Errno, EventFlags, FcntlCmd, FlockOp, FlushQueue, InputFlags, Ioctl, LocalFlags, LockType,
     MapFlags, MemfdFlags, OpenFlags, OutputFlags, Personality, ProtFlags, Seals, SigactionFlags,
-    Signal, SocketOption, AT_FDCWD,
+    Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
 use common::{defines, read_header, CheckFile};
 
@@ -152,6 +152,7 @@ fn shared_constants_match_both_headers() {
                 "linux/eventfd.h",
                 "linux/timerfd.h",
                 "linux/signalfd.h",
+                "linux/inotify.h",
                 "linux/memfd.h",
                 "asm/socket.h",
             ],
@@ -177,6 +178,8 @@ fn shared_constants_match_both_headers() {
         check_group(&mut file, personality, EpollFlags::ALL, |v| v.0.into());
         check_group(&mut file, personality, EpollCtl::ALL, |v| v.0.into());
         check_group(&mut file, personality, EventFlags::ALL, |v| v.0.into());
+        check_group(&mut file, personality, WatchMask::ALL, |v| v.0.into());
+        check_group(&mut file, personality, WatchFlags::ALL, |v| v.0.into());
         check_group(&mut file, personality, MemfdFlags::ALL, |v| v.0.into());
         check_group(&mut file, personality, Seals::ALL, |v| v.0.into());
         check_group(&mut file, personality, SocketOption::ALL, |v| v.0.into());
