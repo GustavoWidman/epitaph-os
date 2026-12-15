@@ -64,6 +64,8 @@ numbers! {
     inotify_init1 294 26
     inotify_rm_watch 255 28
     ioctl 16 29
+    ioprio_get 252 31
+    ioprio_set 251 30
     kill 62 129
     linkat 265 37
     listxattr 194 11
@@ -114,7 +116,17 @@ numbers! {
     rt_sigprocmask 14 135
     rt_sigsuspend 130 133
     rt_sigtimedwait 128 137
+    sched_get_priority_max 146 125
+    sched_get_priority_min 147 126
+    sched_getattr 315 275
+    sched_getparam 143 121
+    sched_getscheduler 145 120
+    sched_rr_get_interval 148 127
     sched_setaffinity 203 122
+    sched_setattr 314 274
+    sched_setparam 142 118
+    sched_setscheduler 144 119
+    sched_yield 24 124
     seccomp 317 277
     semctl 66 191
     semget 64 190
