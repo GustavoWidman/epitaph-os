@@ -6,9 +6,10 @@ use std::io::ErrorKind;
 
 use cases::fail;
 use cases::identity::expect;
-use cases::raw::{call, Sys, EACCES, EINVAL};
+use cases::raw::{at, call, text, Sys, CWD, EACCES, EINVAL};
 
 const PR_SET_DUMPABLE: u64 = 4;
+const W_OK: u64 = 2;
 
 fn must<T>(result: Result<T, impl Display>, what: &str) -> T {
     result.unwrap_or_else(|err| fail(format!("{what} failed: {err}")))
@@ -36,6 +37,20 @@ fn main() {
         program,
     );
     must(fs::write(program, before), program);
+
+    let directory = text("/proc/sys/kernel");
+    let writes = call(Sys::faccessat2, [CWD, at(&directory), W_OK, 0]);
+    expect(writes, Err(EACCES), "a directory of settings");
+
+    let name = "/proc/self/comm";
+    must(fs::write(name, "a name that is far too long"), name);
+    expect(
+        fs::read_to_string(name).ok(),
+        Some("a name that is \n".into()),
+        name,
+    );
+    let others = fs::write("/proc/1/comm", "other").map_err(|err| err.raw_os_error());
+    expect(others, Err(Some(EINVAL)), "another process's name");
 
     let adjust = "/proc/self/oom_score_adj";
     expect(
