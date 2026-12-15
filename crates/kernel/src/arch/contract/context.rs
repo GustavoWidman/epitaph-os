@@ -3,6 +3,9 @@ pub trait Context {
     /// Architecture state that lives in each CPU's per-CPU block.
     type CpuLocal: Sync;
 
+    /// How this architecture's calls look in the kernel's code.
+    const MACHINE: backtrace::Machine;
+
     fn new_cpu_local() -> Self::CpuLocal;
 
     /// Loads this CPU's tables from `local` and points the per-CPU register

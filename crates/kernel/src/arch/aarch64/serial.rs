@@ -1,6 +1,9 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{arch::contract::serial, mm::paging::map_mmio, mm::PhysAddr};
+use crate::{
+    arch::contract::serial::{self, Input},
+    mm::{paging::map_mmio, PhysAddr},
+};
 
 /// PL011 on QEMU `virt`.
 const UART_PHYS: u64 = 0x0900_0000;
@@ -8,6 +11,8 @@ const UART_DR: usize = 0x000;
 const UART_FR: usize = 0x018;
 const UART_IMSC: usize = 0x038;
 const UART_ICR: usize = 0x044;
+/// Set beside the byte of zeros a break comes with.
+const DR_BREAK: u32 = 1 << 10;
 const FR_RX_EMPTY: u32 = 1 << 4;
 const FR_TX_FULL: u32 = 1 << 5;
 /// Receive, and receive timeout for bytes left below the FIFO level.
@@ -70,9 +75,19 @@ impl serial::Serial for SerialPort {
         }
     }
 
-    fn read_byte(&self) -> Option<u8> {
+    fn read(&self) -> Option<Input> {
         let flags = self.register(UART_FR)?;
         let data = self.register(UART_DR)?;
-        unsafe { (flags.read_volatile() & FR_RX_EMPTY == 0).then(|| data.read_volatile() as u8) }
+        // SAFETY: both registers lie in the UART's mapping.
+        let received = unsafe {
+            if flags.read_volatile() & FR_RX_EMPTY != 0 {
+                return None;
+            }
+            data.read_volatile()
+        };
+        Some(match received & DR_BREAK {
+            0 => Input::Byte(received as u8),
+            _ => Input::Break,
+        })
     }
 }

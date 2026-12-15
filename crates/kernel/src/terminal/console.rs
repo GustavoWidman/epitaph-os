@@ -10,8 +10,8 @@ use vfs::Dev;
 
 use super::{Line, Terminal, TerminalFile, INPUT};
 use crate::{
-    arch::{Arch, CurrentArch, Serial},
-    console,
+    arch::{Arch, CurrentArch, Input, Serial},
+    console, sysrq,
 };
 
 pub const DEV: Dev = Dev::new(5, 1);
@@ -35,12 +35,24 @@ pub fn open() -> TerminalFile {
     }
 }
 
-/// The receive interrupt: feeds every waiting byte to the line discipline.
+/// The receive interrupt: feeds every waiting byte to the line discipline,
+/// but for the commands to the kernel itself.
 pub(crate) fn receive() {
     let serial = CurrentArch::serial();
+    let mut command = None;
+    let mut next = || loop {
+        match serial.read()? {
+            Input::Break => sysrq::on_break(),
+            Input::Byte(byte) if sysrq::takes_next() => command = Some(byte),
+            Input::Byte(byte) => return Some(byte),
+        }
+    };
     match CONSOLE.get() {
-        Some(terminal) => terminal.receive(|_| serial.read_byte()),
-        None => while serial.read_byte().is_some() {},
+        Some(terminal) => terminal.receive(|_| next()),
+        None => while next().is_some() {},
+    }
+    if let Some(key) = command {
+        sysrq::run(key);
     }
 }
 

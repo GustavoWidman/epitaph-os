@@ -34,6 +34,13 @@ pub fn print(args: fmt::Arguments<'_>) {
     let _ = SerialWriter.write_fmt(args);
 }
 
+/// Hands the serial port to `report`, whose lines nothing else comes
+/// between. Goes on without the output lock if a hung CPU holds it.
+pub(crate) fn with_output(report: impl FnOnce(&mut dyn Write) -> fmt::Result) {
+    let _guard = OUTPUT.lock_patiently();
+    let _ = report(&mut SerialWriter);
+}
+
 /// Writes without the output lock, for a panic that may have interrupted a
 /// message on this CPU.
 pub fn print_unlocked(args: fmt::Arguments<'_>) {

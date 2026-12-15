@@ -3,6 +3,7 @@ use core::{
     hint::spin_loop,
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 use crate::{
@@ -10,7 +11,11 @@ use crate::{
     mm::tlb,
     percpu,
     sched::WaitQueue,
+    time,
 };
+
+/// Far longer than any spinlock is held.
+const PATIENCE: Duration = Duration::from_millis(100);
 
 /// A spinlock that masks interrupts on the local CPU while held, so an
 /// interrupt handler may take it too. A CPU that spins for it serves the
@@ -67,6 +72,22 @@ impl<T> IrqSpinLock<T> {
                 CurrentArch::cpu().restore_interrupts(interrupts_enabled);
                 None
             }
+        }
+    }
+
+    /// Takes the lock unless its holder keeps it for [`PATIENCE`], for a
+    /// report on a kernel that may hang.
+    pub fn lock_patiently(&self) -> Option<IrqSpinLockGuard<'_, T>> {
+        let deadline = time::now() + PATIENCE;
+        loop {
+            if let Some(guard) = self.try_lock() {
+                return Some(guard);
+            }
+            if time::now() >= deadline {
+                return None;
+            }
+            tlb::poll();
+            spin_loop();
         }
     }
 }

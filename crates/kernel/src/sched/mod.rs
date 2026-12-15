@@ -17,6 +17,7 @@
 //! `wake_lock`, then one CPU's scheduler lock; no code holds two scheduler
 //! locks.
 
+pub(crate) mod report;
 mod task;
 pub mod timer;
 mod wait;
@@ -163,6 +164,7 @@ fn spawn_task(
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
     let task = new_task(name, thread, cpus, body)?;
+    report::remember(&task);
     wake(&task);
     Ok(task)
 }
@@ -197,7 +199,11 @@ extern "C" fn kernel_thread_entry(body: usize) -> ! {
 
 /// Ends the current kernel thread.
 pub fn exit() -> ! {
-    current().set_state(State::Dead);
+    {
+        let task = current();
+        report::forget(&task);
+        task.set_state(State::Dead);
+    }
     schedule();
     unreachable!("a dead task was switched back in")
 }

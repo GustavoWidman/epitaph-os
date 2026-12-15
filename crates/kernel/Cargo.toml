@@ -17,6 +17,7 @@ probe = []
 
 [dependencies]
 abi.workspace = true
+backtrace.workspace = true
 bpf.workspace = true
 cpio.workspace = true
 cred.workspace = true

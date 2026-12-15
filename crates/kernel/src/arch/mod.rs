@@ -10,7 +10,7 @@ pub use contract::{
     cpu::Cpu,
     paging::Paging,
     platform::Platform,
-    serial::Serial,
+    serial::{Input, Serial},
     user::{SignalDelivery, SignalReturn, TrapFrame as UserFrame, User},
     Arch,
 };

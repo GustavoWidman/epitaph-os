@@ -1,6 +1,6 @@
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -71,6 +71,7 @@ pub(super) const TESTS: &[Test] = &[
     ("sleep", sleep),
     ("yield_order", yield_order),
     ("exits_free_stacks", exits_free_stacks),
+    ("task_report", task_report),
 ];
 
 fn ping_pong() -> TestResult {
@@ -171,5 +172,57 @@ fn exits_free_stacks() -> TestResult {
     check(
         mm::settled_stats().free_bytes + LEAK_SLACK_PAGES * PAGE_SIZE as u64 >= baseline,
         "exited threads kept their stacks",
+    )
+}
+
+/// The report names every CPU and shows a sleeping thread with the call it
+/// sleeps in.
+fn task_report() -> TestResult {
+    static GATE: WaitQueue = WaitQueue::new();
+    static OPEN: AtomicBool = AtomicBool::new(false);
+
+    #[inline(never)]
+    fn wait_at_the_gate() {
+        GATE.wait_until(|| OPEN.load(Ordering::Acquire).then_some(()));
+    }
+
+    let join = Join::new();
+    let task = join.spawn_on(CpuSet::ALL, || {
+        wait_at_the_gate();
+        Ok(())
+    })?;
+    let deadline = time::now() + Duration::from_secs(2);
+    while task.state() != sched::State::Blocked && time::now() < deadline {
+        sched::sleep(Duration::from_millis(1));
+    }
+    // It is marked blocked just before it leaves its stack.
+    sched::sleep(Duration::from_millis(5));
+
+    let mut report = String::new();
+    let written = sched::report::write(&mut report);
+    OPEN.store(true, Ordering::Release);
+    GATE.wake_all();
+    join.wait(1)?;
+
+    check(written.is_ok(), "the report could not be written")?;
+    let line = |start: &str| report.lines().find(|line| line.starts_with(start));
+    for cpu in percpu::all() {
+        check(
+            line(&format!("Epitaph cpu {} runs task ", cpu.id)).is_some(),
+            "a CPU is missing from the report",
+        )?;
+    }
+    let start = format!("Epitaph task {} \"ktest\" blocked ", task.id().as_u64());
+    let shown = line(&start).ok_or("the sleeping thread is missing from the report")?;
+    let function = wait_at_the_gate as fn() as usize;
+    let calls = shown.split(" in ").nth(1).unwrap_or_default();
+    let shows_the_call = calls
+        .split(' ')
+        .filter_map(|call| usize::from_str_radix(call.trim_start_matches("0x"), 16).ok())
+        .any(|call| (function..function + 1024).contains(&call));
+    check(shows_the_call, "the call the thread sleeps in is not shown")?;
+    check(
+        report.ends_with("Epitaph tasks end\n"),
+        "the report is not complete",
     )
 }

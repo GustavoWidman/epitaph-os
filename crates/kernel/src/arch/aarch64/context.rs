@@ -14,6 +14,8 @@ unsafe extern "C" {
 impl Context for Aarch64 {
     type CpuLocal = ();
 
+    const MACHINE: backtrace::Machine = backtrace::Machine::Aarch64;
+
     fn new_cpu_local() -> Self::CpuLocal {}
 
     unsafe fn install_cpu_local(_local: &'static Self::CpuLocal, percpu: usize) {
