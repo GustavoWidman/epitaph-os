@@ -230,6 +230,16 @@ impl MountNs {
         }
     }
 
+    /// `EINVAL` unless the mount of `path` is in the namespace's tree or in
+    /// one that a descriptor holds, which is returned.
+    fn check_changeable(&self, path: &Path) -> Result<bool> {
+        let anonymous = path.mount.ns().is_some_and(|ns| ns.anonymous);
+        if !anonymous {
+            self.check(path)?;
+        }
+        Ok(anonymous)
+    }
+
     /// Attaches `fs` on `at`, over whatever is mounted there. Fails with
     /// `ENOTDIR` if `at` is no directory.
     pub fn mount(
@@ -516,7 +526,7 @@ impl MountNs {
             return Err(Errno::EINVAL);
         }
         let _tree = TREE.lock();
-        self.check(at)?;
+        self.check_changeable(at)?;
         for mount in part(&at.mount, recursive) {
             propagation::change(&mount, to);
         }
@@ -542,10 +552,7 @@ impl MountNs {
             return Err(Errno::EINVAL);
         }
         let _tree = TREE.lock();
-        let anonymous = at.mount.ns().is_some_and(|ns| ns.anonymous);
-        if !anonymous {
-            self.check(at)?;
-        }
+        let anonymous = self.check_changeable(at)?;
         let mounts = part(&at.mount, recursive);
         if !mounts.iter().all(|it| it.may_set_flags(change(it.flags()))) {
             return Err(Errno::EPERM);
