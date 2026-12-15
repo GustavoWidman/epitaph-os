@@ -319,11 +319,14 @@ impl Ring {
         }
     }
 
-    /// Submits the next `wanted` entries, or as many as there are, and
-    /// returns how many that was. One that asks for what cannot be ends the
-    /// submission, unless the ring is to go on.
+    /// Submits the next `wanted` entries, or as many as there are when it
+    /// begins, and returns how many that was. One that asks for what cannot
+    /// be ends the submission, unless the ring is to go on.
     pub(super) fn submit(self: &Arc<Self>, wanted: u32) -> Result<u32> {
         self.check_backlog()?;
+        // The program may add to the queue, or claim to, for as long as this
+        // takes entries out of it.
+        let wanted = wanted.min(self.to_submit());
         self.submissions.lock().busy += 1;
         let files = current().thread().files();
         let mut chain = Chain::default();

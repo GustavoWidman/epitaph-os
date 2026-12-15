@@ -208,6 +208,20 @@ fn mistakes() {
     wrong(Sqe::new(Op::READ, 1).slot(0), EBADF, "no registered file");
 }
 
+/// A queue that claims to hold more entries than it has room for.
+fn false_tail() {
+    let ring = Ring::new(8);
+    let tail = ring.word(ring.params.sq_off.tail);
+    let head = ring.word(ring.params.sq_off.head);
+    tail.store(0x8000_0000, std::sync::atomic::Ordering::Release);
+    for round in 1..=2 {
+        expect(ring.enter(u32::MAX, 0, 0), Ok(8), "all there is room for");
+        let seen = head.load(std::sync::atomic::Ordering::Acquire);
+        expect(seen, 8 * round, "what was taken");
+        expect(ring.results(8), vec![(0, 0); 8], "entries never written");
+    }
+}
+
 fn waiting() {
     let ring = Ring::new(8);
     ring.push_all(&[Sqe::nop(1), Sqe::nop(2)]);
@@ -402,6 +416,7 @@ fn main() {
     given_memory();
     submission();
     mistakes();
+    false_tail();
     waiting();
     signals();
     overflow();
