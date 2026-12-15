@@ -4,7 +4,7 @@
 
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
@@ -183,44 +183,89 @@ enum Target {
     Unspecified,
 }
 
-/// A `sockaddr_in` or `sockaddr_in6` from user memory, for a socket of
-/// `family`. An IPv4-mapped address comes back as the IPv4 one.
-fn read_address(family: Family, address: u64, length: u32, datagram: bool) -> Result<Target> {
-    if length > SOCKADDR_STORAGE {
-        return Err(Errno::EINVAL);
-    }
-    let length = length as usize;
-    if length < 2 {
-        return Err(Errno::EINVAL);
-    }
-    let mut bytes = [0u8; SOCKADDR_IN6];
-    let take = length.min(SOCKADDR_IN6);
-    uaccess::copy_from_user(address, &mut bytes[..take])?;
-    let raw_family = u32::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
-    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
-    if raw_family == AF_UNSPEC {
-        return Ok(Target::Unspecified);
-    }
-    let v4 = |bytes: &[u8; SOCKADDR_IN6]| -> Result<SocketAddr> {
-        if length < SOCKADDR_IN {
+/// A socket address from user memory, of whatever family.
+struct Argument {
+    bytes: [u8; SOCKADDR_IN6],
+    /// The length the caller gave, which may be more than `bytes` has.
+    length: usize,
+}
+
+impl Argument {
+    fn read(address: u64, length: u32) -> Result<Argument> {
+        if length > SOCKADDR_STORAGE {
             return Err(Errno::EINVAL);
         }
-        let ip = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
-        Ok(SocketAddr::new(IpAddr::V4(ip), port))
-    };
-    match (family, raw_family) {
-        (Family::V4, AF_INET) => Ok(Target::Address(v4(&bytes)?)),
-        // An IPv6 datagram socket takes IPv4 peers too, as on Linux.
-        (Family::V6, AF_INET) if datagram => Ok(Target::Address(v4(&bytes)?)),
-        (Family::V6, AF_INET6) => {
-            if length < SOCKADDR_IN6_SHORT {
-                return Err(Errno::EINVAL);
-            }
-            let octets: [u8; 16] = bytes[8..24].try_into().expect("16 bytes");
-            let ip = net::ip::unmap(IpAddr::V6(Ipv6Addr::from(octets)));
-            Ok(Target::Address(SocketAddr::new(ip, port)))
+        let length = length as usize;
+        if length < 2 {
+            return Err(Errno::EINVAL);
         }
-        _ => Err(Errno::EAFNOSUPPORT),
+        let mut bytes = [0u8; SOCKADDR_IN6];
+        let take = length.min(SOCKADDR_IN6);
+        uaccess::copy_from_user(address, &mut bytes[..take])?;
+        Ok(Argument { bytes, length })
+    }
+
+    fn family(&self) -> u32 {
+        u32::from(u16::from_ne_bytes([self.bytes[0], self.bytes[1]]))
+    }
+
+    /// `EINVAL` if it is shorter than `length`.
+    fn holds(&self, length: usize) -> Result<()> {
+        match self.length < length {
+            true => Err(Errno::EINVAL),
+            false => Ok(()),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        u16::from_be_bytes([self.bytes[2], self.bytes[3]])
+    }
+
+    fn v4(&self) -> Result<SocketAddr> {
+        self.holds(SOCKADDR_IN)?;
+        let ip: [u8; 4] = self.bytes[4..8].try_into().expect("4 bytes");
+        Ok(SocketAddr::new(IpAddr::V4(ip.into()), self.port()))
+    }
+
+    /// What a socket of `family` takes it for. An IPv4-mapped address comes
+    /// back as the IPv4 one.
+    fn target(&self, family: Family, datagram: bool) -> Result<Target> {
+        match (family, self.family()) {
+            (_, AF_UNSPEC) => Ok(Target::Unspecified),
+            (Family::V4, AF_INET) => self.v4().map(Target::Address),
+            (Family::V4, _) => {
+                self.holds(SOCKADDR_IN)?;
+                Err(Errno::EAFNOSUPPORT)
+            }
+            // An IPv6 datagram socket takes IPv4 peers too, as on Linux.
+            (Family::V6, AF_INET) if datagram => self.v4().map(Target::Address),
+            (Family::V6, AF_INET6) => {
+                self.holds(SOCKADDR_IN6_SHORT)?;
+                let octets: [u8; 16] = self.bytes[8..24].try_into().expect("16 bytes");
+                let ip = net::ip::unmap(IpAddr::V6(Ipv6Addr::from(octets)));
+                Ok(Target::Address(SocketAddr::new(ip, self.port())))
+            }
+            (Family::V6, _) => {
+                self.holds(SOCKADDR_IN6_SHORT)?;
+                Err(Errno::EAFNOSUPPORT)
+            }
+        }
+    }
+
+    /// The address a socket of `family` binds to. Linux takes `AF_UNSPEC`
+    /// with the IPv4 wildcard for that, for old programs.
+    fn to_bind(&self, family: Family) -> Result<SocketAddr> {
+        match (self.target(family, false)?, family) {
+            (Target::Address(address), _) => Ok(address),
+            (Target::Unspecified, Family::V4) => match self.v4()? {
+                address if address.ip().is_unspecified() => Ok(address),
+                _ => Err(Errno::EAFNOSUPPORT),
+            },
+            (Target::Unspecified, Family::V6) => {
+                self.holds(SOCKADDR_IN6_SHORT)?;
+                Err(Errno::EAFNOSUPPORT)
+            }
+        }
     }
 }
 
@@ -305,29 +350,38 @@ fn local_address(socket: &Socket) -> SocketAddr {
     }
 }
 
-/// `EACCES` if the Landlock domain of the caller withholds `right` on the
-/// port from a TCP socket.
-fn confine(socket: &Socket, right: Ports, port: u16) -> Result<()> {
-    match &cred().domain {
-        Some(domain) if matches!(socket, Socket::Tcp(_)) && !domain.allows_port(right, port) => {
-            Err(Errno::EACCES)
+/// `taken`, which is what a socket takes `argument` for, unless it is a TCP
+/// socket and the Landlock domain of the caller withholds `right` on the port:
+/// `EACCES`. Such a domain also has `EINVAL` for an address of the other IP
+/// family.
+fn confine<T>(socket: &Socket, right: Ports, argument: &Argument, taken: Result<T>) -> Result<T> {
+    let cred = cred();
+    let domain = cred.domain.as_ref();
+    let Some(domain) = domain.filter(|domain| domain.handles_port(right)) else {
+        return taken;
+    };
+    if !matches!(socket, Socket::Tcp(_)) {
+        return taken;
+    }
+    match (socket.family(), argument.family()) {
+        (Family::V4, AF_INET6) | (Family::V6, AF_INET) => Err(Errno::EINVAL),
+        // To end a connection is always allowed.
+        (_, AF_UNSPEC) if right == Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP => taken,
+        _ => {
+            let taken = taken?;
+            match domain.allows_port(right, argument.port()) {
+                true => Ok(taken),
+                false => Err(Errno::EACCES),
+            }
         }
-        _ => Ok(()),
     }
 }
 
 pub fn bind(socket: Socket, address: u64, length: u32) -> Result {
-    let family = socket.family();
-    let address = match read_address(family, address, length, false)? {
-        Target::Address(address) => address,
-        // Linux takes `AF_UNSPEC` for the IPv4 wildcard, for old programs.
-        Target::Unspecified if family == Family::V4 => {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        }
-        Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
-    };
+    let argument = Argument::read(address, length)?;
+    let address = argument.to_bind(socket.family());
     let right = Ports::LANDLOCK_ACCESS_NET_BIND_TCP;
-    confine(&socket, right, address.port())?;
+    let address = confine(&socket, right, &argument, address)?;
     check_bind(&socket, address)?;
     match socket {
         Socket::Tcp(socket) => socket.bind(address)?,
@@ -385,13 +439,11 @@ fn bound_device(socket: &Socket) -> Vec<u8> {
 
 pub fn connect(file: &OpenFile, socket: Socket, address: u64, length: u32) -> Result {
     let datagram = !matches!(socket, Socket::Tcp(_));
-    let target = read_address(socket.family(), address, length, datagram)?;
-    let address = match target {
-        Target::Address(address) => {
-            let right = Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP;
-            confine(&socket, right, address.port())?;
-            Some(peer(&socket, address)?)
-        }
+    let argument = Argument::read(address, length)?;
+    let target = argument.target(socket.family(), datagram);
+    let right = Ports::LANDLOCK_ACCESS_NET_CONNECT_TCP;
+    let address = match confine(&socket, right, &argument, target)? {
+        Target::Address(address) => Some(peer(&socket, address)?),
         Target::Unspecified => None,
     };
     match (socket, address) {
@@ -1024,7 +1076,7 @@ fn send(
     let to = match to {
         0 => None,
         _ if matches!(socket, Socket::Tcp(_)) => None,
-        to => match read_address(socket.family(), to, to_length, true)? {
+        to => match Argument::read(to, to_length)?.target(socket.family(), true)? {
             Target::Address(address) => Some(peer(socket, address)?),
             Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
         },
