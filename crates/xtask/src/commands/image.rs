@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::build::{build, build_loader};
+use super::build::{build, build_loader, Flavor};
 use crate::image::{
     copy_into_image, create_esp_layout, create_fat_image, systemd_boot_path, write_loader_configs,
 };
@@ -15,7 +15,7 @@ pub(crate) fn image(target: Target) -> Result<(), String> {
     let initramfs = build_initramfs(target)?;
     assemble(
         target,
-        &target.kernel_output_path(false),
+        &target.kernel_output_path(Flavor::Debug),
         &initramfs,
         &target.image_path(),
     )

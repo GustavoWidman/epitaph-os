@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
-use crate::commands::build::{build_kernel, build_loader};
+use crate::commands::build::{build_kernel, build_loader, Flavor};
 use crate::commands::image::assemble;
 use crate::disk::{
     build_disk, build_spare, build_store_disk, disk_image_path, store_image_path, write_file,
@@ -113,9 +113,8 @@ pub(crate) fn image_path(target: Target, kind: BootKind) -> PathBuf {
     test_dir(target).join(format!("{}-{initramfs}.img", kernel.as_str()))
 }
 
-/// Builds every image `boots` need, with optimized kernels when `release`
-/// is set.
-pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<(), String> {
+/// Builds every image `boots` need, with kernels of the given flavor.
+pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(), String> {
     let mut targets: Vec<Target> = boots.iter().map(|boot| boot.target).collect();
     targets.sort();
     targets.dedup();
@@ -298,9 +297,9 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
             if !built.contains(&kernel) {
                 // Every feature set builds to the same output path, so each
                 // build is copied away before the next.
-                build_kernel(target, kernel.features(), release)?;
+                build_kernel(target, kernel.features(), flavor)?;
                 copy_file(
-                    &target.kernel_output_path(release),
+                    &target.kernel_output_path(flavor),
                     &kernel_path(target, kind),
                 )?;
                 built.push(kernel);

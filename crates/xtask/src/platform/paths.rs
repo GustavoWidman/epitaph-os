@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use super::Target;
+use crate::commands::build::Flavor;
 use crate::utils::{build_dir, workspace_root};
 
 impl Target {
@@ -16,11 +17,14 @@ impl Target {
             .join("loader.efi")
     }
 
-    pub(crate) fn kernel_output_path(self, release: bool) -> PathBuf {
+    pub(crate) fn kernel_output_path(self, flavor: Flavor) -> PathBuf {
         workspace_root()
-            .join("target")
+            .join(flavor.target_dir())
             .join(self.kernel_target())
-            .join(if release { "release" } else { "debug" })
+            .join(match flavor {
+                Flavor::Debug => "debug",
+                Flavor::Release | Flavor::Profile => "release",
+            })
             .join("kernel")
     }
 
