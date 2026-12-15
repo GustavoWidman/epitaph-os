@@ -378,7 +378,6 @@ pub fn setsid() -> Result {
 }
 
 pub fn prlimit64(pid: Pid, resource: u32, new: u64, old: u64) -> Result {
-    let process = process_or_self(pid)?;
     let resource = resource as usize;
     if resource >= RLIMIT_COUNT {
         return Err(Errno::EINVAL);
@@ -396,14 +395,17 @@ pub fn prlimit64(pid: Pid, resource: u32, new: u64, old: u64) -> Result {
             Some(limit)
         }
     };
-    if old != 0 {
-        uaccess::write(old, &process.rlimit(resource))?;
+    let process = process_or_self(pid)?;
+    let own = Arc::ptr_eq(&process, current().process());
+    if !own && !process::cred().may_limit(&process.cred()) {
+        return Err(Errno::EPERM);
     }
-    if let Some(limit) = new {
-        process.set_rlimit(resource, limit);
-        if resource == RLIMIT_NOFILE && Arc::ptr_eq(&process, current().process()) {
-            current().thread().files().set_limit(limit.rlim_cur as u32);
-        }
+    let previous = match new {
+        Some(limit) => process.set_rlimit(resource, limit)?,
+        None => process.rlimit(resource),
+    };
+    if old != 0 {
+        uaccess::write(old, &previous)?;
     }
     Ok(0)
 }

@@ -69,6 +69,10 @@ pub fn exit_thread(status: ExitStatus) -> ! {
             threads.retain(|task| !Arc::ptr_eq(task, current.task()));
             threads.is_empty()
         };
+        let counted = thread.counted.lock().take();
+        if last {
+            *process.counted.lock() = counted;
+        }
         process.thread_exited.wake_all();
         if last {
             let status = match process.life() {

@@ -17,6 +17,8 @@ use crate::{
 
 const UTIME_NOW: i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = (1 << 30) - 2;
+/// `fallocate` leaves the size of the file as it is.
+const FALLOC_FL_KEEP_SIZE: u32 = 1;
 
 fn file(fd: i32) -> Result<Arc<OpenFile>> {
     current().thread().files().get(fd)
@@ -138,10 +140,22 @@ fn time_set(time: Timespec) -> Result<Option<TimeSet>> {
     }
 }
 
+/// `EFBIG` when growing a file to `size` takes it past `RLIMIT_FSIZE`.
+fn check_new_size(location: &Path, size: u64) -> Result<()> {
+    if process::limits_file_size()
+        && location.file_type() == FileType::Regular
+        && size > location.metadata().size
+    {
+        process::file_size_room(size - 1, 1)?;
+    }
+    Ok(())
+}
+
 pub fn truncate(path: u64, size: i64) -> Result {
     let path = read_path(path)?;
     let location = with_caller(|caller| {
         let location = lookup(caller, AT_FDCWD, &path, AtFlags::empty())?;
+        check_new_size(&location, size.max(0) as u64)?;
         location.truncate(caller.cred, size)?;
         Ok(location)
     })?;
@@ -151,6 +165,9 @@ pub fn truncate(path: u64, size: i64) -> Result {
 
 pub fn ftruncate(fd: i32, size: i64) -> Result {
     let file = file(fd)?;
+    if let Some(location) = file.path() {
+        check_new_size(location, size.max(0) as u64)?;
+    }
     super::fs::writing(&file, || file.truncate(size))?;
     if let Some(location) = file.path() {
         unmap_truncated(location);
@@ -227,6 +244,9 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
     }
     if location.read_only() {
         return Err(Errno::EROFS);
+    }
+    if mode & FALLOC_FL_KEEP_SIZE == 0 {
+        check_new_size(location, offset.saturating_add(len) as u64)?;
     }
     super::fs::writing(&file, || {
         location.inode().fallocate(mode, offset as u64, len as u64)

@@ -7,8 +7,8 @@ use core::sync::atomic::Ordering;
 use abi::{CloneFlags, Errno, Signal};
 
 use super::{
-    allocate_pid, current, Completion, Life, Mm, Pid, Process, Resources, Thread, ThreadSignals,
-    NO_ALTSTACK,
+    allocate_pid, current, limits::count_new_thread, Completion, Life, Mm, Pid, Process, Resources,
+    Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -91,6 +91,9 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let thread = current.thread();
     let parent = current.process();
 
+    let cred = thread.cred();
+    let counted = count_new_thread(parent, &cred)?;
+
     let mm = thread.mm();
     let mm = if args.has(CloneFlags::CLONE_VM) {
         mm
@@ -131,7 +134,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             Arc::downgrade(&family_parent),
             exit_signal,
             parent.group(),
-            thread.cred(),
+            cred.clone(),
             parent.personality(),
             *parent.rlimits.lock(),
             handlers,
@@ -163,7 +166,8 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let child = Thread::new(
         tid,
         process.clone(),
-        thread.cred(),
+        cred,
+        counted,
         Resources::new(Some(mm.clone()), files, fs),
         ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
         context,

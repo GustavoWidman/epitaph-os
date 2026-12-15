@@ -598,6 +598,7 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
                 if SYNCHRONOUS & bit(signal) != 0 {
                     report_fault(frame, process, signal, &info);
                 }
+                let core = core && process.dumps_core();
                 return Outcome::ExitGroup(super::ExitStatus::Killed { signal, core });
             }
             Action::Handler(action) => {

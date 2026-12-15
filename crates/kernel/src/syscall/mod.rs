@@ -143,6 +143,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::setsid => process::setsid(),
         Sysno::prlimit64 => process::prlimit64(a0 as i32, a1 as u32, a2, a3),
         Sysno::getrlimit => process::prlimit64(0, a0 as u32, 0, a1),
+        Sysno::setrlimit => process::prlimit64(0, a0 as u32, a1, 0),
         Sysno::sched_yield => process::sched_yield(),
         Sysno::rt_sigaction => signal::rt_sigaction(a0 as u32, a1, a2, a3),
         Sysno::rt_sigprocmask => signal::rt_sigprocmask(a0 as u32, a1, a2, a3),

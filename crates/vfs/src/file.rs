@@ -819,6 +819,14 @@ impl OpenFile {
         Ok(out.written)
     }
 
+    /// Where the next write of a file read and written by position goes.
+    pub fn write_offset(&self) -> u64 {
+        match self.path() {
+            Some(path) if self.flags().contains(OpenFlags::O_APPEND) => path.metadata().size,
+            _ => *self.offset.lock(),
+        }
+    }
+
     /// `ftruncate`: only for a regular file open for writing.
     pub fn truncate(&self, size: i64) -> Result<()> {
         match &self.io {

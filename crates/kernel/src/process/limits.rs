@@ -1,0 +1,189 @@
+//! Resource limits, and the count of each user's threads that
+//! `RLIMIT_NPROC` bounds.
+
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::sync::atomic::Ordering;
+
+use abi::{Errno, Rlimit, Signal};
+use cred::{Capability, Cred};
+
+use super::{current, signal, Process, Thread};
+use crate::{
+    mm::{self, user},
+    sync::IrqSpinLock,
+};
+
+/// `RLIMIT_NLIMITS`.
+pub const RLIMIT_COUNT: usize = 16;
+pub const RLIMIT_FSIZE: usize = 1;
+pub const RLIMIT_STACK: usize = 3;
+const RLIMIT_CORE: usize = 4;
+const RLIMIT_NPROC: usize = 6;
+pub const RLIMIT_NOFILE: usize = 7;
+const RLIMIT_MEMLOCK: usize = 8;
+const RLIMIT_SIGPENDING: usize = 11;
+const RLIMIT_MSGQUEUE: usize = 12;
+const RLIMIT_NICE: usize = 13;
+const RLIMIT_RTPRIO: usize = 14;
+pub const RLIM_INFINITY: u64 = u64::MAX;
+
+/// The smallest `RLIMIT_CORE` a core file fits in.
+const MIN_CORE: u64 = 4096;
+/// The memory the kernel sets aside per thread when it works out how many
+/// may run.
+const MEMORY_PER_THREAD: u64 = 128 << 10;
+
+/// How many threads run as each real user, zombies included.
+static THREADS: IrqSpinLock<BTreeMap<u32, u64>> = IrqSpinLock::new(BTreeMap::new());
+
+/// One thread in the count of its real user.
+pub(super) struct Counted(u32);
+
+impl Counted {
+    pub(super) fn new(uid: u32) -> Counted {
+        *THREADS.lock().entry(uid).or_insert(0) += 1;
+        Counted(uid)
+    }
+
+    /// Counts one more thread of `uid`; `None` if that makes more than
+    /// `limit`.
+    fn within(uid: u32, limit: u64) -> Option<Counted> {
+        let mut threads = THREADS.lock();
+        let count = threads.entry(uid).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(Counted(uid))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let mut threads = THREADS.lock();
+        if let Some(count) = threads.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                threads.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn count_of(uid: u32) -> u64 {
+    THREADS.lock().get(&uid).copied().unwrap_or(0)
+}
+
+/// Counts the thread a caller with `cred` is about to make. `EAGAIN` past
+/// its `RLIMIT_NPROC`, which does not hold root back, nor who may raise it.
+pub(super) fn count_new_thread(process: &Process, cred: &Cred) -> Result<Counted, Errno> {
+    let unlimited = cred.uid == 0
+        || cred.capable(Capability::SysResource)
+        || cred.capable(Capability::SysAdmin);
+    if unlimited {
+        return Ok(Counted::new(cred.uid));
+    }
+    Counted::within(cred.uid, process.rlimit(RLIMIT_NPROC).rlim_cur).ok_or(Errno::EAGAIN)
+}
+
+/// The resource limits the first process starts with, as Linux sets them.
+pub(super) fn default_limits() -> [Rlimit; RLIMIT_COUNT] {
+    let limit = |rlim_cur, rlim_max| Rlimit { rlim_cur, rlim_max };
+    let threads = mm::stats().total_bytes / MEMORY_PER_THREAD / 2;
+    let mut limits = [limit(RLIM_INFINITY, RLIM_INFINITY); RLIMIT_COUNT];
+    limits[RLIMIT_STACK].rlim_cur = user::STACK_SIZE;
+    limits[RLIMIT_CORE].rlim_cur = 0;
+    limits[RLIMIT_NPROC] = limit(threads, threads);
+    limits[RLIMIT_NOFILE] = limit(vfs::DEFAULT_NOFILE.into(), 4096);
+    limits[RLIMIT_MEMLOCK] = limit(8 << 20, 8 << 20);
+    limits[RLIMIT_SIGPENDING] = limit(threads, threads);
+    limits[RLIMIT_MSGQUEUE] = limit(819_200, 819_200);
+    limits[RLIMIT_NICE] = limit(0, 0);
+    limits[RLIMIT_RTPRIO] = limit(0, 0);
+    limits
+}
+
+impl Process {
+    pub fn rlimit(&self, resource: usize) -> Rlimit {
+        self.rlimits.lock()[resource]
+    }
+
+    /// Replaces the limit of `resource` and returns the old one. Raising
+    /// the hard limit takes `CAP_SYS_RESOURCE`.
+    pub fn set_rlimit(&self, resource: usize, limit: Rlimit) -> Result<Rlimit, Errno> {
+        let may_raise = super::capable(Capability::SysResource);
+        let old = {
+            let mut limits = self.rlimits.lock();
+            let old = limits[resource];
+            if limit.rlim_max > old.rlim_max && !may_raise {
+                return Err(Errno::EPERM);
+            }
+            limits[resource] = limit;
+            old
+        };
+        if resource == RLIMIT_NOFILE {
+            for task in self.with_threads(|threads| threads.to_vec()) {
+                if let Some(files) = task.user().and_then(|thread| thread.live_files()) {
+                    files.set_limit(limit.rlim_cur.min(u32::MAX.into()) as u32);
+                }
+            }
+        }
+        Ok(old)
+    }
+
+    /// Whether a signal that dumps core leaves one: `RLIMIT_CORE` has room
+    /// for it, and the process lets others see its memory.
+    pub(super) fn dumps_core(&self) -> bool {
+        self.rlimit(RLIMIT_CORE).rlim_cur >= MIN_CORE && self.dumpable()
+    }
+}
+
+impl Thread {
+    /// Moves the thread to the count of its new real user. It may make
+    /// that user go over `RLIMIT_NPROC`, which its next `execve` finds.
+    pub(super) fn count_as(&self, uid: u32) {
+        let limit = self.process().rlimit(RLIMIT_NPROC).rlim_cur;
+        let over = uid != 0 && count_of(uid) > limit;
+        self.over_nproc.store(over, Ordering::Relaxed);
+        let old = self.counted.lock().replace(Counted::new(uid));
+        drop(old);
+    }
+
+    /// `EAGAIN` for the `execve` of a thread that changed to a user with
+    /// too many, and still has them.
+    pub(super) fn check_exec_limit(&self) -> Result<(), Errno> {
+        let over = self.over_nproc.swap(false, Ordering::Relaxed);
+        let limit = self.process().rlimit(RLIMIT_NPROC).rlim_cur;
+        if over && count_of(self.cred().uid) > limit {
+            return Err(Errno::EAGAIN);
+        }
+        Ok(())
+    }
+}
+
+/// Whether the calling process has an `RLIMIT_FSIZE` at all.
+pub fn limits_file_size() -> bool {
+    current().process().rlimit(RLIMIT_FSIZE).rlim_cur != RLIM_INFINITY
+}
+
+/// How many of `count` bytes the calling process may write at `offset` of
+/// a file under its `RLIMIT_FSIZE`. Past it, `EFBIG` and a `SIGXFSZ`.
+pub fn file_size_room(offset: u64, count: u64) -> Result<u64, Errno> {
+    let current = current();
+    let process: &Arc<Process> = current.process();
+    let limit = process.rlimit(RLIMIT_FSIZE).rlim_cur;
+    if limit == RLIM_INFINITY || count == 0 {
+        return Ok(count);
+    }
+    if offset >= limit {
+        let info = signal::info_from(
+            Signal::SIGXFSZ,
+            signal::SI_USER,
+            process.pid(),
+            super::cred().uid,
+        );
+        let _ = signal::send_thread(current.task(), info);
+        return Err(Errno::EFBIG);
+    }
+    Ok(count.min(limit - offset))
+}

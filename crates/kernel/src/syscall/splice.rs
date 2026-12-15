@@ -12,7 +12,10 @@ use alloc::{sync::Arc, vec};
 use abi::{Errno, OpenFlags};
 use vfs::{FileType, OpenFile, Whence};
 
-use super::{fs::writing, Result};
+use super::{
+    fs::{write_room, writing},
+    Result,
+};
 use crate::{pipe, process::current, uaccess};
 
 /// The most one call moves, Linux's `MAX_RW_COUNT`.
@@ -152,6 +155,8 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
 /// change of its contents.
 fn copy_to(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Result<usize> {
     let file = output.file;
+    let offset = output.offset.as_ref().map(|offset| offset.value);
+    let len = write_room(file, offset, len as u64)? as usize;
     writing(file, || copy(input, output, len, nonblocking))
 }
 
