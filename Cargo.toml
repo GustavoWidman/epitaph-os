@@ -13,6 +13,7 @@ members = [
   "crates/loader",
   "crates/net",
   "crates/nvme",
+  "crates/random",
   "crates/scsi",
   "crates/tty",
   "crates/unit",
