@@ -55,6 +55,7 @@ pub fn process_vm(
     if local.iter().all(|vector| vector.iov_len == 0) {
         return Ok(0);
     }
+    let pid = process::named(pid).ok_or(Errno::ESRCH)?;
     let process = process::find(pid)
         .or_else(|| process::find_thread_end(pid).map(|(process, _)| process))
         .ok_or(Errno::ESRCH)?;

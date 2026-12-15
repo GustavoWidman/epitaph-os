@@ -15,7 +15,7 @@ use super::{
 use crate::{
     cgroup,
     mm::{VirtAddr, PAGE_SIZE},
-    namespace::{self, Namespace},
+    namespace::{self, Namespace, PidNs},
     pipe,
     process::{self, capable, current, Life, Mm, Pid, Process, Thread},
     sched::{State, Task},
@@ -192,9 +192,11 @@ pub(super) fn namespace_links(pid: Pid) -> Vec<(&'static str, Node)> {
 /// The namespace that link `index` of `/proc/<pid>/ns` stands for, for who
 /// may look into the process.
 pub(super) fn namespace(pid: Pid, index: usize) -> Result<Namespace> {
-    inspect(pid, |_, thread| {
+    inspect(pid, |process, thread| {
         let namespaces = thread.live_namespaces().ok_or(Errno::ENOENT)?;
-        Ok(namespaces.link(index, &thread.cred()))
+        namespaces
+            .link(index, process, &thread.cred())
+            .ok_or(Errno::ENOENT)
     })
 }
 
@@ -269,7 +271,9 @@ pub(super) fn fdinfo(pid: Pid, fd: i32) -> Result<Vec<u8>> {
     Ok(file.fdinfo(flags.encode(personality)).into_bytes())
 }
 
-pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
+/// What `file` of process `pid` says, with processes as `view` numbers
+/// them.
+pub(super) fn read(pid: Pid, file: File, view: &PidNs) -> Result<Vec<u8>> {
     match file {
         File::Cmdline => {
             let mm = mm(pid)?;
@@ -318,9 +322,9 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             };
             Ok(says.into())
         }
-        File::Stat => stat(pid).map(String::into_bytes),
+        File::Stat => stat(pid, view).map(String::into_bytes),
         File::Statm => Ok(Sizes::of(&*mm(pid)?).statm().into_bytes()),
-        File::Status => status(pid).map(String::into_bytes),
+        File::Status => status(pid, view).map(String::into_bytes),
         File::Timers => Ok(process(pid)?.show_timers().into_bytes()),
     }
 }
@@ -413,7 +417,7 @@ fn state(process: &Process) -> (char, &'static str) {
     }
 }
 
-fn stat(pid: Pid) -> Result<String> {
+fn stat(pid: Pid, view: &PidNs) -> Result<String> {
     with_thread(pid, |process, thread| {
         let group = process.group();
         let (threads, scheduling) = process.with_threads(|threads| {
@@ -435,16 +439,17 @@ fn stat(pid: Pid) -> Result<String> {
         let (terminal, foreground) = match job::of(process) {
             Some(terminal) => {
                 let (dev, foreground) = terminal.dev_and_foreground();
-                (dev.encode(), foreground)
+                (dev.encode(), view.shown(foreground))
             }
             None => (0, -1),
         };
         let mut out = format!(
-            "{pid} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 {} {} {} {} {} {} {} {} {} {nice} {threads} 0 0 {} {resident}",
+            "{} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 {} {} {} {} {} {} {} {} {} {nice} {threads} 0 0 {} {resident}",
+            process.identity().shown(view),
             state(process).0,
-            process.ppid(),
-            group.pgid,
-            group.sid,
+            process.ppid(view),
+            view.shown(group.pgid),
+            view.shown(group.sid),
             own.events.faults.minor,
             children.events.faults.minor,
             own.events.faults.major,
@@ -473,7 +478,7 @@ fn stat(pid: Pid) -> Result<String> {
     })
 }
 
-fn status(pid: Pid) -> Result<String> {
+fn status(pid: Pid, view: &PidNs) -> Result<String> {
     let switches = leader(&*process(pid)?)?.switches();
     with_thread(pid, |process, thread| {
         let cred = thread.cred();
@@ -492,6 +497,12 @@ fn status(pid: Pid) -> Result<String> {
                 _ => caught |= 1 << (number - 1),
             }
         }
+        let number = process.identity().shown(view);
+        let numbers = |pid: Pid| {
+            let numbers = process.pid_ns().numbers_from(view, pid).into_iter();
+            let numbers: Vec<String> = numbers.map(|number| format!("{number}")).collect();
+            numbers.join("\t")
+        };
         let names = process::user_ns();
         let uids = [cred.uid, cred.euid, cred.suid, cred.fsuid].map(|id| names.shown_uid(id));
         let gids = [cred.gid, cred.egid, cred.sgid, cred.fsgid].map(|id| names.shown_gid(id));
@@ -509,17 +520,17 @@ fn status(pid: Pid) -> Result<String> {
             "Name:\t{}\n\
              Umask:\t{umask:04o}\n\
              State:\t{}\n\
-             Tgid:\t{pid}\n\
+             Tgid:\t{number}\n\
              Ngid:\t0\n\
-             Pid:\t{pid}\n\
+             Pid:\t{number}\n\
              PPid:\t{}\n\
              TracerPid:\t0\n\
              Uid:\t{}\t{}\t{}\t{}\n\
              Gid:\t{}\t{}\t{}\t{}\n\
              FDSize:\t{fd_size}\n\
              Groups:\t{groups}\n\
-             NStgid:\t{pid}\n\
-             NSpid:\t{pid}\n\
+             NStgid:\t{}\n\
+             NSpid:\t{}\n\
              NSpgid:\t{}\n\
              NSsid:\t{}\n\
              {memory}\
@@ -546,7 +557,7 @@ fn status(pid: Pid) -> Result<String> {
              nonvoluntary_ctxt_switches:\t{}\n",
             String::from_utf8_lossy(&thread.comm()),
             state(process).1,
-            process.ppid(),
+            process.ppid(view),
             uids[0],
             uids[1],
             uids[2],
@@ -555,8 +566,10 @@ fn status(pid: Pid) -> Result<String> {
             gids[1],
             gids[2],
             gids[3],
-            group.pgid,
-            group.sid,
+            numbers(pid),
+            numbers(pid),
+            numbers(group.pgid),
+            numbers(group.sid),
             cred.inheritable.bits(),
             cred.permitted.bits(),
             cred.effective.bits(),

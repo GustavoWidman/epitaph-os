@@ -69,7 +69,7 @@ fn filter(flags: u64, argument: u64) -> Result {
         Ok(()) => Ok(0),
         Err(Refusal::Error(err)) => Err(err),
         Err(Refusal::Thread(_)) if flags & FLAG_TSYNC_ESRCH != 0 => Err(Errno::ESRCH),
-        Err(Refusal::Thread(tid)) => Ok(tid as u64),
+        Err(Refusal::Thread(tid)) => Ok(process::shown(tid) as u64),
     }
 }
 

@@ -13,7 +13,7 @@ use crate::{
     pidfd::{self, PidFd, Target},
     process::{
         self, current,
-        signal::{self, SI_TKILL, SI_USER},
+        signal::{self, Message, SI_TKILL, SI_USER},
         Pid, Process,
     },
     procfs, uaccess,
@@ -41,6 +41,7 @@ pub fn pidfd_open(pid: Pid, flags: u32) -> Result {
     if flags & !(PIDFD_NONBLOCK | PIDFD_THREAD) != 0 || pid <= 0 {
         return Err(Errno::EINVAL);
     }
+    let pid = process::named(pid).ok_or(Errno::ESRCH)?;
     let pidfd = match process::find(pid) {
         Some(process) => PidFd::of_process(process),
         None => {
@@ -56,7 +57,7 @@ pub fn pidfd_open(pid: Pid, flags: u32) -> Result {
 
 /// `pidfd_send_signal`: to the process, unless the descriptor or `flags`
 /// says to a thread or a process group. It takes a `/proc/<pid>` directory
-/// too.
+/// too. `EINVAL` for a process outside the caller's pid namespace.
 pub fn pidfd_send_signal(fd: i32, number: u32, info: u64, flags: u32) -> Result {
     let scopes = PIDFD_SIGNAL_THREAD | PIDFD_SIGNAL_THREAD_GROUP | PIDFD_SIGNAL_PROCESS_GROUP;
     if flags & !scopes != 0 || flags.count_ones() > 1 {
@@ -67,6 +68,9 @@ pub fn pidfd_send_signal(fd: i32, number: u32, info: u64, flags: u32) -> Result 
         Some(pidfd) => pidfd.target().clone(),
         None => Target::Process(procfs::process_of(&file)?),
     };
+    if !target.pid_ns().is_within(current().process().pid_ns()) {
+        return Err(Errno::EINVAL);
+    }
     let to_thread = match flags {
         0 => file.flags().0 & PIDFD_THREAD != 0,
         flags => flags == PIDFD_SIGNAL_THREAD,
@@ -83,13 +87,14 @@ pub fn pidfd_send_signal(fd: i32, number: u32, info: u64, flags: u32) -> Result 
             if !own && (info.si_code >= 0 || info.si_code == SI_TKILL) {
                 return Err(Errno::EPERM);
             }
-            Some(info)
+            Some(Message::claimed(info))
         }
     };
     if to_group {
         let pgid = target.id().ok_or(Errno::ESRCH)?;
         let signal = signal_number(number)?;
-        let info = signal.map(|signal| info.unwrap_or_else(|| sent_by_caller(signal, SI_USER)));
+        let info =
+            signal.map(|signal| info.unwrap_or_else(|| sent_by_caller(signal, SI_USER).into()));
         return signal::send_group(pgid, info, true).map(|()| 0);
     }
     let process = target.process()?;
@@ -103,11 +108,11 @@ pub fn pidfd_send_signal(fd: i32, number: u32, info: u64, flags: u32) -> Result 
     if to_thread {
         // A first thread that ended before its process takes no signals.
         if let Some(task) = target.task() {
-            let info = info.unwrap_or_else(|| sent_by_caller(signal, SI_TKILL));
+            let info = info.unwrap_or_else(|| sent_by_caller(signal, SI_TKILL).into());
             signal::send_thread(&task, info)?;
         }
     } else {
-        let info = info.unwrap_or_else(|| sent_by_caller(signal, SI_USER));
+        let info = info.unwrap_or_else(|| sent_by_caller(signal, SI_USER).into());
         signal::send_process(process, info)?;
     }
     Ok(0)

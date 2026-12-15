@@ -207,7 +207,7 @@ pub fn capget(header: u64, data: u64) -> Result {
     if pid < 0 {
         return Err(Errno::EINVAL);
     }
-    let cred = if pid == 0 || pid == current().thread().tid() {
+    let cred = if pid == 0 || pid == current().thread().shown_tid() {
         cred()
     } else {
         let (_, task) = find_thread(None, pid)?;
@@ -226,7 +226,7 @@ pub fn capget(header: u64, data: u64) -> Result {
 
 pub fn capset(header: u64, data: u64) -> Result {
     let (count, pid) = capability_header(header)?;
-    if pid != 0 && pid != current().thread().tid() {
+    if pid != 0 && pid != current().thread().shown_tid() {
         return Err(Errno::EPERM);
     }
     let mut bytes = vec![0u8; count * CAPABILITY_DATA_SIZE];

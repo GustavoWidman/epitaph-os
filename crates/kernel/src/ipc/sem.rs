@@ -16,7 +16,7 @@ use abi::Errno;
 
 use super::{now, Limit, Namespace};
 use crate::{
-    process::{current, signal, Pid, Restart},
+    process::{self, current, signal, Pid, Restart},
     sched::WaitQueue,
     sync::IrqSpinLock,
     time::Instant,
@@ -261,7 +261,7 @@ impl Sets {
         set.with(|set, _| {
             let found = match query {
                 Query::Value => set.value(number)?,
-                Query::Pid => set.pid(number)?,
+                Query::Pid => process::shown(set.pid(number)?),
                 Query::Waiting => set.waiting(number, false)? as i32,
                 Query::WaitingForZero => set.waiting(number, true)? as i32,
             };

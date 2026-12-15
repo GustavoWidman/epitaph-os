@@ -6,6 +6,8 @@
 //! namespace owns the others made in it: a capability over one of them is a
 //! capability over its owner.
 
+mod pid;
+
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -13,10 +15,15 @@ use abi::{CloneFlags, Errno};
 use cred::{Capability, Cred, NsKind, UserNs};
 use vfs::{FsContext, MountNs, Path};
 
+pub use self::pid::{Identity, PidNs};
+use crate::process::Process;
+
 /// What a thread sees the system through.
 #[derive(Clone)]
 pub struct Namespaces {
     pub mounts: Arc<MountNs>,
+    /// The one its children go into. It is in that of its process itself.
+    pub pids: PidNs,
 }
 
 /// One namespace of any kind, as its file in `/proc/<pid>/ns` stands for it.
@@ -24,10 +31,15 @@ pub struct Namespaces {
 pub enum Namespace {
     User(UserNs),
     Mount(Arc<MountNs>),
+    Pid(PidNs),
 }
 
 /// The flags that ask `clone` and `unshare` for namespaces this makes.
-pub const KINDS: u64 = CloneFlags::CLONE_NEWNS.0 | CloneFlags::CLONE_NEWUSER.0;
+pub const KINDS: u64 =
+    CloneFlags::CLONE_NEWNS.0 | CloneFlags::CLONE_NEWUSER.0 | CloneFlags::CLONE_NEWPID.0;
+
+/// The number Linux keeps for the initial pid namespace.
+const INITIAL_PID: u32 = 0xeffffffc;
 
 /// The number of the next namespace, past those that Linux keeps for the
 /// initial ones.
@@ -37,24 +49,30 @@ pub fn next_inode() -> u32 {
 }
 
 /// The links of `/proc/<pid>/ns`, by name.
-pub const LINKS: [&str; 2] = ["mnt", "user"];
+pub const LINKS: [&str; 4] = ["mnt", "pid", "pid_for_children", "user"];
 
 impl Namespaces {
-    /// What link `index` of [`LINKS`] stands for, for a thread with `cred`.
-    pub fn link(&self, index: usize, cred: &Cred) -> Namespace {
-        match LINKS[index] {
+    /// What link `index` of [`LINKS`] stands for, for a thread of `process`
+    /// with `cred`. `None` for a pid namespace without a process so far.
+    pub fn link(&self, index: usize, process: &Process, cred: &Cred) -> Option<Namespace> {
+        Some(match LINKS[index] {
             "mnt" => Namespace::Mount(self.mounts.clone()),
+            "pid" => Namespace::Pid(process.pid_ns().clone()),
+            "pid_for_children" if !self.pids.is_started() => return None,
+            "pid_for_children" => Namespace::Pid(self.pids.clone()),
             "user" => Namespace::User(cred.user_ns.clone()),
             _ => unreachable!("every link has a namespace"),
-        }
+        })
     }
 
-    /// Those of the kinds `flags` asks for of a thread with `cred`, the
-    /// user namespace first, whose capabilities the others may take.
-    pub fn of_kinds(&self, flags: u64, cred: &Cred) -> Vec<Namespace> {
+    /// Those of the kinds `flags` asks for of a thread of `process` with
+    /// `cred`, the user namespace first, whose capabilities the others may
+    /// take.
+    pub fn of_kinds(&self, flags: u64, process: &Process, cred: &Cred) -> Vec<Namespace> {
         let all = [
             Namespace::User(cred.user_ns.clone()),
             Namespace::Mount(self.mounts.clone()),
+            Namespace::Pid(process.pid_ns().clone()),
         ];
         all.into_iter()
             .filter(|namespace| flags & namespace.flag() != 0)
@@ -63,18 +81,23 @@ impl Namespaces {
 
     /// What the first process sees, with `mounts` for the tree of files.
     pub fn initial(mounts: Arc<MountNs>) -> Arc<Namespaces> {
-        Arc::new(Namespaces { mounts })
+        Arc::new(Namespaces {
+            mounts,
+            pids: PidNs::INITIAL,
+        })
     }
 
     /// New namespaces of the kinds `flags` asks for other than user ones,
-    /// and these for the rest, for a thread that then has `cred` and `fs`, whose places go
-    /// over to a new tree of mounts. `EPERM` without `CAP_SYS_ADMIN` in the
-    /// thread's user namespace.
+    /// and these for the rest, for a thread that then has `cred` and `fs`,
+    /// whose places go over to a new tree of mounts. `pid_ns` is the one the
+    /// thread is in, below which a new one goes. `EPERM` without
+    /// `CAP_SYS_ADMIN` in the thread's user namespace.
     pub fn with_new(
         self: &Arc<Self>,
         flags: u64,
         cred: &Cred,
         fs: &FsContext,
+        pid_ns: &PidNs,
     ) -> Result<Arc<Namespaces>, Errno> {
         if flags & KINDS & !CloneFlags::CLONE_NEWUSER.0 == 0 {
             return Ok(self.clone());
@@ -86,6 +109,13 @@ impl Namespaces {
         if flags & CloneFlags::CLONE_NEWNS.0 != 0 {
             let counted = count(NsKind::Mount)?;
             new.mounts = self.mounts.copy(owner.clone(), next_inode(), counted, fs);
+        }
+        if flags & CloneFlags::CLONE_NEWPID.0 != 0 {
+            // Its children go into another one already.
+            if self.pids != *pid_ns {
+                return Err(Errno::EINVAL);
+            }
+            new.pids = pid_ns.nest(cred, next_inode())?;
         }
         Ok(Arc::new(new))
     }
@@ -107,6 +137,7 @@ impl Namespace {
         match self {
             Namespace::User(_) => CloneFlags::CLONE_NEWUSER.0,
             Namespace::Mount(_) => CloneFlags::CLONE_NEWNS.0,
+            Namespace::Pid(_) => CloneFlags::CLONE_NEWPID.0,
         }
     }
 
@@ -115,6 +146,7 @@ impl Namespace {
         match self {
             Namespace::User(_) => "user",
             Namespace::Mount(_) => "mnt",
+            Namespace::Pid(_) => "pid",
         }
     }
 
@@ -122,6 +154,7 @@ impl Namespace {
         match self {
             Namespace::User(ns) => ns.inode(),
             Namespace::Mount(ns) => ns.inode(),
+            Namespace::Pid(ns) => ns.inode(),
         }
     }
 
@@ -131,6 +164,7 @@ impl Namespace {
         match self {
             Namespace::User(ns) => ns.parent().cloned(),
             Namespace::Mount(ns) => Some(ns.owner().clone()),
+            Namespace::Pid(ns) => Some(ns.owner().clone()),
         }
     }
 }

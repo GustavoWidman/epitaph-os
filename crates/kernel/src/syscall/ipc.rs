@@ -14,7 +14,7 @@ use crate::{
         Namespace,
     },
     mm::{user::Placement, VirtAddr, PAGE_SIZE},
-    process::current,
+    process::{self, current},
     uaccess,
 };
 
@@ -105,8 +105,8 @@ fn encode_segment(id: i32, perm: &Perm, segment: &Segment) -> ShmidDs {
         shm_atime: segment.attach_time,
         shm_dtime: segment.detach_time,
         shm_ctime: segment.change_time,
-        shm_cpid: segment.creator,
-        shm_lpid: segment.last,
+        shm_cpid: process::shown(segment.creator),
+        shm_lpid: process::shown(segment.last),
         shm_nattch: segment.attached,
         ..ShmidDs::zeroed()
     }
@@ -353,8 +353,8 @@ fn encode_queue(id: i32, status: &msg::Status) -> MsqidDs {
         msg_cbytes: status.bytes as u64,
         msg_qnum: status.messages as u64,
         msg_qbytes: times.room,
-        msg_lspid: times.sender,
-        msg_lrpid: times.receiver,
+        msg_lspid: process::shown(times.sender),
+        msg_lrpid: process::shown(times.receiver),
         ..MsqidDs::zeroed()
     }
 }

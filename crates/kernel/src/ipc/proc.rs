@@ -8,7 +8,10 @@ use ::ipc::mq::{LONGEST_MESSAGE, MOST_MESSAGES};
 use abi::Errno;
 
 use super::{Limit, Namespace};
-use crate::{mm::PAGE_SIZE, process::current};
+use crate::{
+    mm::PAGE_SIZE,
+    process::{self, current},
+};
 
 /// The places in a table, which bound how many objects there can be.
 const PLACES: u64 = 1 << ::ipc::INDEX_BITS;
@@ -29,8 +32,8 @@ pub fn shm() -> String {
             perm.key,
             perm.mode,
             it.size,
-            it.creator,
-            it.last,
+            process::shown(it.creator),
+            process::shown(it.last),
             it.attached,
             perm.uid,
             perm.gid,
@@ -81,8 +84,8 @@ pub fn msg() -> String {
             perm.mode,
             it.bytes,
             it.messages,
-            times.sender,
-            times.receiver,
+            process::shown(times.sender),
+            process::shown(times.receiver),
             perm.uid,
             perm.gid,
             perm.cuid,

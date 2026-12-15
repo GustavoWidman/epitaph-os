@@ -52,21 +52,23 @@ pub fn personality(persona: u32) -> Result {
 }
 
 pub fn getpid() -> Result {
-    Ok(current().process().pid() as u64)
+    Ok(current().process().identity().own() as u64)
 }
 
 pub fn getppid() -> Result {
-    Ok(current().process().ppid() as u64)
+    let current = current();
+    let process = current.process();
+    Ok(process.ppid(process.pid_ns()) as u64)
 }
 
 pub fn gettid() -> Result {
-    Ok(current().thread().tid() as u64)
+    Ok(current().thread().shown_tid() as u64)
 }
 
 pub fn set_tid_address(address: u64) -> Result {
     let current = current();
     current.thread().set_clear_child_tid(address);
-    Ok(current.thread().tid() as u64)
+    Ok(current.thread().shown_tid() as u64)
 }
 
 pub fn set_robust_list(head: u64, len: u64) -> Result {
@@ -141,6 +143,8 @@ pub fn clone(
 
 /// The size of `struct clone_args` before it had `set_tid`.
 const CLONE_ARGS_SIZE_VER0: u64 = 64;
+/// The most numbers `clone3` takes for a child, one for each pid namespace.
+const MAX_PID_NS_LEVEL: u64 = 32;
 /// The largest `struct clone_args` read; later fields must be zero.
 const CLONE_ARGS_SIZE_MAX: u64 = 4096;
 
@@ -167,10 +171,11 @@ pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
     {
         return Err(Errno::EINVAL);
     }
-    let tid = match (args.set_tid, args.set_tid_size) {
-        (0, 0) => None,
-        // One id for each pid namespace the child is in, and there is one.
-        (address, 1) if address != 0 => Some(uaccess::read::<Pid>(address)?),
+    let tids = match (args.set_tid, args.set_tid_size) {
+        (0, 0) => Vec::new(),
+        (address, count @ 1..=MAX_PID_NS_LEVEL) if address != 0 => (0..count)
+            .map(|index| uaccess::read::<Pid>(address + index * size_of::<Pid>() as u64))
+            .collect::<Result<_>>()?,
         _ => return Err(Errno::EINVAL),
     };
     if (args.stack == 0) != (args.stack_size == 0) {
@@ -184,7 +189,7 @@ pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
         child_tid: args.child_tid,
         tls: args.tls,
         pidfd: args.pidfd,
-        tid,
+        tids,
         cgroup: args.cgroup as i32,
     };
     Ok(process::clone(frame, clone_args)? as u64)
@@ -220,8 +225,8 @@ pub fn wait4(pid: Pid, status: u64, options: u32, rusage: u64) -> Result {
         i32::MIN => return Err(Errno::ESRCH),
         -1 => Selector::Any,
         0 => Selector::Group(current().process().group().pgid),
-        pid if pid < 0 => Selector::Group(-pid),
-        pid => Selector::Pid(pid),
+        pid if pid < 0 => Selector::Group(process::named(-pid).ok_or(Errno::ECHILD)?),
+        pid => Selector::Pid(process::named(pid).ok_or(Errno::ECHILD)?),
     };
     let options = WaitOptions {
         exited: true,
@@ -250,9 +255,9 @@ pub fn waitid(id_type: u32, id: Pid, info: u64, options: u32, rusage: u64) -> Re
     let mut never_blocks = false;
     let selector = match id_type {
         P_ALL => Selector::Any,
-        P_PID if id > 0 => Selector::Pid(id),
+        P_PID if id > 0 => Selector::Pid(process::named(id).ok_or(Errno::ECHILD)?),
         P_PGID if id == 0 => Selector::Group(current().process().group().pgid),
-        P_PGID if id > 0 => Selector::Group(id),
+        P_PGID if id > 0 => Selector::Group(process::named(id).ok_or(Errno::ECHILD)?),
         P_PIDFD if id >= 0 => {
             let (process, nonblocking) = pidfd::waited(id)?;
             never_blocks = nonblocking && options & WNOHANG == 0;
@@ -454,13 +459,26 @@ const REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
 const REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
 
 /// `reboot`, with `CAP_SYS_BOOT`: power off, halt or reset the machine, with
-/// the disks' own caches emptied first.
+/// the disks' own caches emptied first. In a pid namespace it ends that
+/// with a signal that tells how.
 /// Ctrl-Alt-Del has no meaning on a serial console, so its setting is
 /// accepted and ignored.
 pub fn reboot(magic1: u32, magic2: u32, cmd: u32) -> Result {
-    process::require(Capability::SysBoot)?;
+    let process = current().process().clone();
+    let ns = process.pid_ns();
+    process::cred().require_in(ns.owner(), Capability::SysBoot)?;
     if magic1 != REBOOT_MAGIC1 || !REBOOT_MAGIC2.contains(&magic2) {
         return Err(Errno::EINVAL);
+    }
+    if let Some(reaper) = ns.reaper() {
+        let signal = match cmd {
+            REBOOT_CMD_RESTART | REBOOT_CMD_RESTART2 => Signal::SIGHUP,
+            REBOOT_CMD_POWER_OFF | REBOOT_CMD_HALT => Signal::SIGINT,
+            _ => return Err(Errno::EINVAL),
+        };
+        ns.set_reboot_signal(signal);
+        signal::send_process(&reaper, signal::info(Signal::SIGKILL, signal::SI_KERNEL))?;
+        return Ok(0);
     }
     match cmd {
         REBOOT_CMD_CAD_ON | REBOOT_CMD_CAD_OFF => Ok(0),
@@ -522,12 +540,12 @@ pub fn execve(frame: &mut TrapFrame, path: u64, argv: u64, envp: u64) -> Result 
     Ok(0)
 }
 
-/// The process `pid` names for the calls where 0 means the caller.
+/// The process the caller knows as `pid`, for the calls where 0 means the caller.
 pub(super) fn process_or_self(pid: Pid) -> Result<Arc<Process>> {
     match pid {
         0 => Ok(current().process().clone()),
         pid if pid < 0 => Err(Errno::ESRCH),
-        pid => process::find(pid).ok_or(Errno::ESRCH),
+        pid => process::find_here(pid).ok_or(Errno::ESRCH),
     }
 }
 
@@ -543,7 +561,10 @@ pub fn setpgid(pid: Pid, pgid: Pid) -> Result {
     if pgid < 0 {
         return Err(Errno::EINVAL);
     }
-    let pgid = if pgid == 0 { target.pid() } else { pgid };
+    let pgid = match pgid {
+        0 => target.pid(),
+        pgid => process::named(pgid).ok_or(Errno::EPERM)?,
+    };
     let group = target.group();
     let session = caller.group().sid;
     if group.sid != session || group.sid == target.pid() {
@@ -557,17 +578,17 @@ pub fn setpgid(pid: Pid, pgid: Pid) -> Result {
 }
 
 pub fn getpgid(pid: Pid) -> Result {
-    Ok(process_or_self(pid)?.group().pgid as u64)
+    Ok(process::shown(process_or_self(pid)?.group().pgid) as u64)
 }
 
 pub fn getsid(pid: Pid) -> Result {
-    Ok(process_or_self(pid)?.group().sid as u64)
+    Ok(process::shown(process_or_self(pid)?.group().sid) as u64)
 }
 
 pub fn setsid() -> Result {
     let process = current().process().clone();
     job::start_session(&process)?;
-    Ok(process.pid() as u64)
+    Ok(process.identity().own() as u64)
 }
 
 pub fn prlimit64(pid: Pid, resource: u32, new: u64, old: u64) -> Result {

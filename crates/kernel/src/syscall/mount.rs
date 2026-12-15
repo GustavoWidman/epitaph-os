@@ -209,11 +209,12 @@ fn mount_flags(flags: u64) -> MountFlags {
 }
 
 /// The user namespace a filesystem of type `kind` belongs to when `cred`
-/// mounts it. The host's are those that trust what is on a disk, and those
-/// that show what the host's namespaces hold.
+/// mounts it: that of the namespace it shows, if it shows one. The host's
+/// are those that trust what is on a disk and those that show the host.
 fn owner_of(kind: &[u8], cred: &Cred) -> UserNs {
     match kind {
         b"tmpfs" | b"ramfs" | b"devpts" => cred.user_ns.clone(),
+        b"proc" => current().process().pid_ns().owner().clone(),
         _ => UserNs::INITIAL,
     }
 }

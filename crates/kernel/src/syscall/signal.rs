@@ -10,7 +10,7 @@ use crate::{
     arch::{TrapFrame, UserFrame},
     process::{
         self, current,
-        signal::{self, bit, Restart, SIG_DFL, SIG_IGN, SI_TKILL, SI_USER, UNBLOCKABLE},
+        signal::{self, bit, Message, Restart, SIG_DFL, SIG_IGN, SI_TKILL, SI_USER, UNBLOCKABLE},
         Life, Pid, Process,
     },
     sched::{self, Task},
@@ -222,11 +222,11 @@ pub(super) fn sent_by_caller(signal: Signal, code: i32) -> Siginfo {
 
 pub fn kill(pid: Pid, number: u32) -> Result {
     let signal = signal_number(number)?;
-    let info = signal.map(|signal| sent_by_caller(signal, SI_USER));
+    let info: Option<Message> = signal.map(|signal| sent_by_caller(signal, SI_USER).into());
     let check_only = Signal(0);
     match pid {
         pid if pid > 0 => {
-            let target = process::find(pid).ok_or(Errno::ESRCH)?;
+            let target = process::find_here(pid).ok_or(Errno::ESRCH)?;
             if !signal::may_signal(&target, signal.unwrap_or(check_only)) {
                 return Err(Errno::EPERM);
             }
@@ -238,21 +238,21 @@ pub fn kill(pid: Pid, number: u32) -> Result {
         -1 => signal::send_all(info).map(|()| 0),
         pid if pid == i32::MIN => Err(Errno::ESRCH),
         pid => {
-            let pgid = if pid == 0 {
-                current().process().group().pgid
-            } else {
-                -pid
+            let pgid = match pid {
+                0 => current().process().group().pgid,
+                pid => process::named(-pid).ok_or(Errno::ESRCH)?,
             };
             signal::send_group(pgid, info, true).map(|()| 0)
         }
     }
 }
 
-/// The thread `tid`, in process `tgid` when given.
+/// The thread the caller knows as `tid`, in process `tgid` when given.
 pub(super) fn find_thread(tgid: Option<Pid>, tid: Pid) -> Result<(Arc<Process>, Arc<Task>)> {
     if tid <= 0 || tgid.is_some_and(|tgid| tgid <= 0) {
         return Err(Errno::EINVAL);
     }
+    let tid = process::named(tid).ok_or(Errno::ESRCH)?;
     let search = |process: &Arc<Process>| {
         process.with_threads(|threads| {
             threads
@@ -262,7 +262,7 @@ pub(super) fn find_thread(tgid: Option<Pid>, tid: Pid) -> Result<(Arc<Process>, 
         })
     };
     if let Some(tgid) = tgid {
-        let process = process::find(tgid).ok_or(Errno::ESRCH)?;
+        let process = process::find_here(tgid).ok_or(Errno::ESRCH)?;
         let task = search(&process).ok_or(Errno::ESRCH)?;
         return Ok((process, task));
     }
@@ -275,14 +275,14 @@ pub(super) fn find_thread(tgid: Option<Pid>, tid: Pid) -> Result<(Arc<Process>, 
     found.ok_or(Errno::ESRCH)
 }
 
-fn send_to_thread(tgid: Option<Pid>, tid: Pid, number: u32, info: Option<Siginfo>) -> Result {
+fn send_to_thread(tgid: Option<Pid>, tid: Pid, number: u32, info: Option<Message>) -> Result {
     let signal = signal_number(number)?;
     let (process, task) = find_thread(tgid, tid)?;
     if !signal::may_signal(&process, signal.unwrap_or(Signal(0))) {
         return Err(Errno::EPERM);
     }
     if let Some(signal) = signal {
-        let info = info.unwrap_or_else(|| sent_by_caller(signal, SI_TKILL));
+        let info = info.unwrap_or_else(|| sent_by_caller(signal, SI_TKILL).into());
         signal::send_thread(&task, info)?;
     }
     Ok(0)
@@ -296,21 +296,23 @@ pub fn tgkill(tgid: Pid, tid: Pid, number: u32) -> Result {
     send_to_thread(Some(tgid), tid, number, None)
 }
 
-/// The `siginfo_t` a caller of `rt_sigqueueinfo` passes. Only a process
+/// The signal a caller of `rt_sigqueueinfo` makes up. Only a process
 /// signalling itself may claim the codes the kernel uses.
-fn queued_info(tgid: Pid, number: u32, address: u64) -> Result<Siginfo> {
+fn queued_info(tgid: Pid, number: u32, address: u64) -> Result<Message> {
     let mut info: Siginfo = uaccess::read(address)?;
-    if (info.si_code >= 0 || info.si_code == SI_TKILL) && tgid != current().process().pid() {
+    if (info.si_code >= 0 || info.si_code == SI_TKILL)
+        && tgid != current().process().identity().own()
+    {
         return Err(Errno::EPERM);
     }
     info.si_signo = number as i32;
-    Ok(signal::claimed(info))
+    Ok(Message::claimed(info))
 }
 
 pub fn rt_sigqueueinfo(tgid: Pid, number: u32, info: u64) -> Result {
     let signal = signal_number(number)?;
     let info = queued_info(tgid, number, info)?;
-    let target = process::find(tgid).ok_or(Errno::ESRCH)?;
+    let target = process::find_here(tgid).ok_or(Errno::ESRCH)?;
     if !signal::may_signal(&target, signal.unwrap_or(Signal(0))) {
         return Err(Errno::EPERM);
     }

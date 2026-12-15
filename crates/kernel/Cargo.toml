@@ -35,6 +35,7 @@ ext4 = { path = "../ext4" }
 gpt = { path = "../gpt" }
 net = { path = "../net" }
 nvme = { path = "../nvme" }
+pids = { path = "../pids" }
 random = { path = "../random" }
 scsi = { path = "../scsi" }
 tty = { path = "../tty" }

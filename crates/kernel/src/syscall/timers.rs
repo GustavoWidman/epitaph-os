@@ -16,7 +16,6 @@ use crate::{
         current, signal,
         timers::{Clock, Notify, Setting},
     },
-    sched::Task,
     uaccess,
 };
 
@@ -87,11 +86,8 @@ fn notification(event: u64) -> Result<Notify> {
     let thread = match thread {
         None => None,
         Some(tid) => {
-            let task = current().process().with_threads(|threads| {
-                let named = |task: &&Arc<Task>| task.user().is_some_and(|it| it.tid() == tid);
-                threads.iter().find(named).map(Arc::downgrade)
-            });
-            Some((tid, task.ok_or(Errno::EINVAL)?))
+            let task = process::sibling(tid).ok_or(Errno::EINVAL)?;
+            Some((tid, Arc::downgrade(&task)))
         }
     };
     if !signal::valid(number as u32) {

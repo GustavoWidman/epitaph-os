@@ -49,7 +49,9 @@ pub fn unshare(mut flags: u64) -> Result {
         true => Arc::new(thread.fs().fork()),
         false => thread.fs(),
     };
-    let namespaces = thread.namespaces().with_new(flags, &cred, &fs)?;
+    let namespaces = thread
+        .namespaces()
+        .with_new(flags, &cred, &fs, current.process().pid_ns())?;
     if has(CloneFlags::CLONE_FILES) {
         thread.unshare_files();
     }
@@ -90,7 +92,7 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
         let task = target.task().ok_or(Errno::ESRCH)?;
         let thread = task.user().ok_or(Errno::ESRCH)?;
         let namespaces = thread.live_namespaces().ok_or(Errno::ESRCH)?;
-        namespaces.of_kinds(kinds, &thread.cred())
+        namespaces.of_kinds(kinds, process, &thread.cred())
     } else {
         return Err(Errno::EINVAL);
     };
@@ -115,6 +117,14 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
                 }
                 root = Some(mounts.root());
                 new.mounts = mounts;
+            }
+            // For its children: a process stays in the one it was made in.
+            Namespace::Pid(ns) => {
+                may_enter(&cred, ns.owner())?;
+                if !ns.is_within(current.process().pid_ns()) {
+                    return Err(Errno::EINVAL);
+                }
+                new.pids = ns;
             }
         }
     }

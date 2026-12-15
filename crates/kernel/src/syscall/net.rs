@@ -18,7 +18,7 @@ use crate::{
     pidfd::{self, PidFd},
     process::{self, current},
     uaccess,
-    unix::{self, Address, Ancillary, Flags, Kind, Received, Socket},
+    unix::{self, Address, Ancillary, Flags, Kind, Received, Sender, Socket},
 };
 
 /// `offsetof(struct sockaddr_un, sun_path)`.
@@ -334,7 +334,7 @@ pub fn getsockopt(fd: i32, level: u32, name: u32, value: u64, length: u64) -> Re
                     uid: OVERFLOW_ID,
                     gid: OVERFLOW_ID,
                 },
-                unix::shown_cred,
+                |cred| cred.shown(),
             );
             cred.as_bytes().to_vec()
         }
@@ -577,19 +577,30 @@ fn read_control(address: u64, length: u64) -> Result<Ancillary> {
 /// The credentials a sender claims, as the host knows them. It may claim
 /// only its own process and ids, and others of its namespaces with the
 /// capability to become them.
-fn claimed_cred(claimed: Ucred) -> Result<Ucred> {
+fn claimed_cred(claimed: Ucred) -> Result<Sender> {
     let cred = process::cred();
     let names = &cred.user_ns;
-    let claimed = Ucred {
-        pid: claimed.pid,
+    let current = current();
+    let own = current.process().identity();
+    let pid_ok = claimed.pid == own.own();
+    if !pid_ok {
+        cred.require_in(own.ns().owner(), Capability::SysAdmin)?;
+    }
+    let process = match pid_ok {
+        true => own.clone(),
+        false => {
+            let process = process::find_here(claimed.pid).ok_or(Errno::ESRCH)?;
+            process.identity().clone()
+        }
+    };
+    let claimed = Sender {
+        process,
         uid: names.global_uid(claimed.uid).ok_or(Errno::EINVAL)?,
         gid: names.global_gid(claimed.gid).ok_or(Errno::EINVAL)?,
     };
-    let pid_ok = claimed.pid == current().process().pid();
     let uid_ok = [cred.uid, cred.euid, cred.suid].contains(&claimed.uid);
     let gid_ok = [cred.gid, cred.egid, cred.sgid].contains(&claimed.gid);
-    if (pid_ok || cred.capable(Capability::SysAdmin))
-        && (uid_ok || cred.capable_here(Capability::Setuid))
+    if (uid_ok || cred.capable_here(Capability::Setuid))
         && (gid_ok || cred.capable_here(Capability::Setgid))
     {
         Ok(claimed)
@@ -674,7 +685,7 @@ fn write_control(header: &Msghdr, received: Received, raw_flags: u32) -> Result<
     };
     if let Some(cred) = received.cred {
         if out.len() + size_of::<Cmsghdr>() + size_of::<Ucred>() <= room {
-            put(&mut out, SCM_CREDENTIALS, unix::shown_cred(cred).as_bytes());
+            put(&mut out, SCM_CREDENTIALS, cred.shown().as_bytes());
         } else {
             cut = true;
         }

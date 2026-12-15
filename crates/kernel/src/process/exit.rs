@@ -4,7 +4,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use abi::{SigactionFlags, Signal};
+use abi::{KernelSigaction, Pod, SigactionFlags, Signal};
 use vfs::PollEvents;
 
 use super::{
@@ -44,7 +44,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         let mm = thread.resources.lock().mm.clone();
         let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
         if let (Some(mm), true) = (&mm, robust_list != 0) {
-            futex::leave_robust(mm, thread.tid() as u32, robust_list);
+            futex::leave_robust(mm, thread.shown_tid() as u32, robust_list);
         }
         let clear_child_tid = thread.clear_child_tid.swap(0, Ordering::Relaxed);
         if let (Some(mm), true) = (&mm, clear_child_tid != 0) {
@@ -86,14 +86,67 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         }
         process.thread_exited.wake_all();
         if last {
-            let status = match process.life() {
+            let mut status = match process.life() {
                 Life::Exiting(status) => status,
                 _ => status,
             };
+            if process.identity.is_reaper() {
+                end_namespace(&process);
+                if let Some(signal) = process.pid_ns().reboot_signal() {
+                    status = ExitStatus::Killed {
+                        signal,
+                        core: false,
+                    };
+                }
+            }
             become_zombie(&process, status);
         }
     }
     sched::exit()
+}
+
+/// Ends every other process of the pid namespace whose first one `process`,
+/// the caller's, is, and waits until all of them are gone.
+fn end_namespace(process: &Arc<Process>) {
+    let ns = process.pid_ns();
+    ns.close();
+    // Nobody will wait for those that end from here on.
+    process.signal_handlers().set_action(
+        Signal::SIGCHLD,
+        KernelSigaction {
+            sa_handler: SIG_IGN,
+            ..KernelSigaction::zeroed()
+        },
+    );
+    super::for_each(|other| {
+        if !Arc::ptr_eq(other, process) && other.pid_ns().is_within(ns) {
+            let _ = signal::send_process(other, signal::info(Signal::SIGKILL, signal::SI_KERNEL));
+        }
+    });
+    let group = process.group();
+    let own = [process.pid, group.pgid, group.sid];
+    loop {
+        let next = process
+            .child_events
+            .wait_until(|| match process.take_ended() {
+                Some(child) => Some(Some(child)),
+                None => ns.holds_only(&own).then_some(None),
+            });
+        match next {
+            Some(child) => release(&child),
+            None => return,
+        }
+    }
+}
+
+impl Process {
+    /// Takes a child that has ended out of the children, if there is one.
+    fn take_ended(&self) -> Option<Arc<Process>> {
+        let mut family = self.family.lock();
+        let ended = |child: &Arc<Process>| matches!(child.life(), Life::Zombie(_));
+        let place = family.children.iter().position(ended)?;
+        Some(family.children.remove(place))
+    }
 }
 
 /// The last thread of `process` has gone: hands its children on, gives its terminal up if it led a session, and tells the parent.
@@ -190,16 +243,18 @@ fn child_info(child: &Process, signal: Signal, status: ExitStatus) -> abi::Sigin
 }
 
 /// Gives the `orphans` of `process` a new parent, the nearest process above
-/// it that takes orphans or else init, and tells that one of those that have
+/// it in its pid namespace that takes orphans or else the first one there,
+/// and tells that one of those that have
 /// already ended.
 fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
-    let Some(init) = super::find(1) else {
+    let ns = process.pid_ns();
+    let Some(init) = ns.reaper().or_else(|| super::find(1)) else {
         return;
     };
     let mut above = process.parent();
     let reaper = loop {
         let reaper = above
-            .filter(|above| above.pid != init.pid)
+            .filter(|above| above.pid != init.pid && above.pid_ns().level() == ns.level())
             .unwrap_or_else(|| init.clone());
         let takes = reaper.pid == init.pid || reaper.controls.subreaper.load(Ordering::Relaxed);
         if takes {

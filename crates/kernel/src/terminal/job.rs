@@ -332,6 +332,7 @@ pub fn set_foreground(terminal: &Arc<Terminal>, arg: u64) -> Result<(), Errno> {
     if !is_controlling(terminal) || terminal.state.lock().session != Some(sid) {
         return Err(Errno::ENOTTY);
     }
+    let pgid = process::named(pgid).ok_or(Errno::ESRCH)?;
     if session_of(pgid).ok_or(Errno::ESRCH)? != sid {
         return Err(Errno::EPERM);
     }
