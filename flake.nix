@@ -76,10 +76,12 @@
         appPrograms = storePaths (p: with p; [
           bash
           coreutils
+          fio
           git
           jdk25_headless
           nodejs
           postgresql
+          qemu-utils
           valkey
         ]);
         # A derivation the hello image's nix builds, from sources and a
@@ -87,6 +89,11 @@
         helloDerivation = system:
           builtins.unsafeDiscardOutputDependency
             nixpkgs.legacyPackages.${system}.hello.drvPath;
+        # liburing's tests, which the store and apps images' disks also hold.
+        liburingTests = target: import ./userspace/tests/liburing {
+          host = pkgs;
+          target = nixpkgs.legacyPackages.${target};
+        };
         storePaths = select: system:
           builtins.concatStringsSep " "
             (map (pkg: builtins.unsafeDiscardStringContext (toString pkg))
@@ -145,6 +152,8 @@
           nixos-aarch64 = tested system "aarch64" [ ./nixos/epitaph.nix ];
           nixos-x86_64-systemd = tested system "x86_64" [ ./nixos/without-bus.nix ];
           nixos-aarch64-systemd = tested system "aarch64" [ ./nixos/without-bus.nix ];
+          liburing-tests-x86_64 = liburingTests "x86_64-linux";
+          liburing-tests-aarch64 = liburingTests "aarch64-linux";
         };
 
         # What `cargo xtask test` and the lints need, and nothing that only a

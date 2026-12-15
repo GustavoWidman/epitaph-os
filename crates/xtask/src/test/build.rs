@@ -248,6 +248,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 }
             }
             if apps {
+                let mut paths = nix_store::fetch(target.apps_env())?;
+                paths.add(liburing_tests(target)?)?;
                 build_store_disk(
                     target,
                     Image::Apps.as_str(),
@@ -258,7 +260,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                         "apps/setup.sh".to_string(),
                         userspace_dir().join("apps/lib/setup.sh"),
                     )],
-                    &nix_store::fetch(target.apps_env())?,
+                    &paths,
                 )?;
             }
             if store || hello {
@@ -279,6 +281,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     )
                 };
                 if store {
+                    let mut paths = paths.clone();
+                    paths.add(liburing_tests(target)?)?;
                     build(Image::Store, &suites.store, &programs, &paths)?;
                 }
                 if hello {
@@ -341,6 +345,11 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
         }
     }
     Ok(())
+}
+
+/// The store path of liburing's tests.
+fn liburing_tests(target: Target) -> Result<PathBuf, String> {
+    nix_store::build(&format!("liburing-tests-{}", target.as_str()))
 }
 
 /// Builds the runner and the test programs, and returns the directory that
