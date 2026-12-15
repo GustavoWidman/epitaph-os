@@ -1,17 +1,28 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use clap::Args;
+
 use super::disk::{drive_args, DiskDevice, Drive, RNG_ARGS};
+use crate::commands::image::{image, image_with};
+use crate::commands::Flavor;
+use crate::disk::{build_packages_disk, ROOT_LABEL};
+use crate::image::set_kernel_options;
+use crate::initramfs::build_disk_initramfs;
 use crate::net::Card;
+use crate::nix_store::fetch_packages;
 use crate::platform::{Accel, AccelChoice, Target};
 use crate::utils::{build_dir, image_path_as_str, make_writable, path_as_str, required_env};
 
 /// The memory of a machine, as QEMU's `-m` takes it, unless its image needs
 /// more.
 pub(crate) const DEFAULT_MEMORY: &str = "512M";
+
+/// The memory of a machine that runs packages.
+const PACKAGES_MEMORY: &str = "4G";
 
 /// The CPUs of a machine, as QEMU's `-smp` takes it, unless a boot asks for
 /// another count.
@@ -66,42 +77,99 @@ const INTERACTIVE: [&str; 4] = ["-display", "none", "-serial", "mon:stdio"];
 /// that exits instead of rebooting.
 pub(crate) const HEADLESS: [&str; 5] = ["-display", "none", "-serial", "stdio", "-no-reboot"];
 
-/// Builds the boot image from the current tree, then boots it with the
-/// serial console on this terminal, from a disk on `device` if given, and
-/// with a network card on QEMU's user network if `net` is set.
-pub(super) fn run_qemu(
+/// What `cargo xtask run` boots, and on which machine.
+#[derive(Args)]
+pub(crate) struct RunOptions {
     target: Target,
+    /// Whether the machine runs on the host's own CPUs.
+    #[arg(long, value_enum, default_value_t)]
     accel: AccelChoice,
-    cpus: u32,
-    device: Option<DiskDevice>,
+    /// CPUs of the machine.
+    #[arg(long, default_value_t = DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..))]
+    smp: u32,
+    /// Memory of the machine, as `2G` or `512M`: 512M, or 4G with packages.
+    #[arg(long)]
+    memory: Option<String>,
+    /// The device the disks are on, when the boot disk is not on the
+    /// machine's own.
+    #[arg(long, value_enum)]
+    disk: Option<DiskDevice>,
+    /// Give the machine a network card on QEMU's user network.
+    #[arg(long)]
     net: bool,
-) -> Result<(), String> {
+    /// Boot into a disk with these packages of nixpkgs, as in
+    /// `--with python3,curl`.
+    #[arg(long, value_delimiter = ',', value_name = "PACKAGES")]
+    with: Vec<String>,
+    /// Build the kernel without its debug assertions.
+    #[arg(long)]
+    release: bool,
+}
+
+/// Builds the boot image from the current tree, then boots it with the
+/// serial console on this terminal. Given packages, the machine has a second
+/// disk with them, which is its root.
+pub(crate) fn run_qemu(options: &RunOptions) -> Result<(), String> {
+    let target = options.target;
+    let has_packages = !options.with.is_empty();
+    let memory = match has_packages {
+        true => PACKAGES_MEMORY,
+        false => DEFAULT_MEMORY,
+    };
     let machine = Machine {
         target,
-        accel: accel.of(target)?,
-        cpus,
-        memory: DEFAULT_MEMORY,
+        accel: options.accel.of(target)?,
+        cpus: options.smp,
+        memory: options.memory.as_deref().unwrap_or(memory),
     };
-    crate::commands::image(target)?;
-    let image_path = target.image_path();
+    let flavor = match options.release {
+        true => Flavor::Release,
+        false => Flavor::Debug,
+    };
+    let mut kernel_options = terminal_options();
+    let root = if has_packages {
+        let store = fetch_packages(target, &options.with)?;
+        let root = build_packages_disk(target, &store)?;
+        image_with(target, flavor, &build_disk_initramfs(target, "run", &[])?)?;
+        kernel_options.push(format!("root=LABEL={ROOT_LABEL}"));
+        Some(root)
+    } else {
+        image(target, flavor)?;
+        None
+    };
 
-    let firmware_vars = prepare_firmware_vars(target, &build_dir(target))?;
-    let runtime_image = prepare_runtime_image(&build_dir(target), &image_path)?;
-    let disks = match device {
-        None => boot_disk_args(target, &runtime_image)?,
+    let dir = build_dir(target);
+    let firmware_vars = prepare_firmware_vars(target, &dir)?;
+    let runtime_image = prepare_runtime_image(&dir, &target.image_path())?;
+    set_kernel_options(target, &runtime_image, &kernel_options.join(" "), &dir)?;
+
+    let boot = Drive {
+        id: "boot",
+        image: &runtime_image,
+        faults: None,
+        boots: true,
+        flushes: true,
+    };
+    let root = root.as_deref().map(|image| Drive {
+        id: "root",
+        image,
+        boots: false,
+        flushes: false,
+        ..boot
+    });
+    let disks = match options.disk {
         Some(device) => {
-            let boot = Drive {
-                id: "boot",
-                image: &runtime_image,
-                faults: None,
-                boots: true,
-                flushes: true,
-            };
-            drive_args(device, &[boot])?
+            let drives: Vec<Drive> = [Some(boot), root].into_iter().flatten().collect();
+            drive_args(device, &drives)?
+        }
+        None => {
+            let mut disks = boot_disk_args(target, &runtime_image)?;
+            disks.extend(drive_args(DiskDevice::VirtioBlk, root.as_slice())?);
+            disks
         }
     };
     let mut command = qemu_command(machine, &firmware_vars, &disks)?;
-    if net {
+    if options.net {
         command.args(Card::default().args());
     }
     let status = command
@@ -115,6 +183,30 @@ pub(super) fn run_qemu(
     } else {
         Err(format!("qemu exited with {status}"))
     }
+}
+
+/// What the kernel's command line tells `/init` of this terminal: its type
+/// and its size, which a serial console knows nothing of.
+fn terminal_options() -> Vec<String> {
+    let term = env::var("TERM")
+        .ok()
+        .filter(|term| !term.is_empty() && !term.contains(char::is_whitespace));
+    let size = Command::new("stty")
+        .arg("size")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|output| {
+            let text = String::from_utf8(output.stdout).ok()?;
+            let (rows, columns) = text.trim().split_once(' ')?;
+            let (rows, columns): (u16, u16) = (rows.parse().ok()?, columns.parse().ok()?);
+            (rows > 0 && columns > 0).then(|| format!("terminal={rows}x{columns}"))
+        });
+    term.map(|term| format!("TERM={term}"))
+        .into_iter()
+        .chain(size)
+        .collect()
 }
 
 /// Copies `source` into `dir`, since QEMU writes to the image it boots.

@@ -16,7 +16,7 @@ use std::time::Duration;
 use cpio::Device;
 
 use crate::commands::scaled;
-use crate::nix_store::Store;
+use crate::nix_store::{registration, Store};
 use crate::platform::Target;
 use crate::tree::{add_store_path, link_target, read, read_dir, write_archive, Node, Tree};
 use crate::utils::{build_dir, required_env, workspace_root};
@@ -136,6 +136,32 @@ pub(crate) fn test_root(
     store: &Store,
 ) -> Result<Tree, String> {
     let extra = test_files(suite, deadline, runner, tests, Some(store))?;
+    tree(&required_env(target.busybox_env())?, &overlay_dir(), extra)
+}
+
+/// The files of a disk that boots into a shell with the commands of `store`
+/// in its path. When nix is one of them, `/nix/registration` has what it is
+/// to know of the store paths, and `/etc/nix/nix.conf` sets it up for a
+/// machine whose only user is root.
+pub(crate) fn packages_root(target: Target, store: &Store) -> Result<Tree, String> {
+    const NIX_CONF: &str = "build-users-group =\n\
+        sandbox = false\n\
+        experimental-features = nix-command flakes\n\
+        nix-path = nixpkgs=flake:nixpkgs\n";
+    let mut extra = Tree::new();
+    for dir in ["run", "usr", "usr/bin", "var"] {
+        extra.insert(dir.to_string(), Node::directory(0o755));
+    }
+    extra.insert("usr/bin/env".to_string(), Node::symlink("/bin/env"));
+    add_store(&mut extra, store)?;
+    if extra.contains_key("nix/profile/bin/nix") {
+        extra.insert("etc/nix".to_string(), Node::directory(0o755));
+        extra.insert("etc/nix/nix.conf".to_string(), Node::file(0o644, NIX_CONF));
+        extra.insert(
+            "nix/registration".to_string(),
+            Node::file(0o444, registration(&store.closure)?),
+        );
+    }
     tree(&required_env(target.busybox_env())?, &overlay_dir(), extra)
 }
 

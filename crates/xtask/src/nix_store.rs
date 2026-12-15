@@ -4,10 +4,11 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::slice;
 
-use crate::utils::run_command;
+use crate::platform::Target;
+use crate::utils::{path_as_str, run_command, workspace_root};
 
 pub(crate) struct Store {
     /// The programs, whose `bin` directories the image links into its
@@ -30,6 +31,43 @@ pub(crate) fn fetch(name: &str) -> Result<Store, String> {
     }
     realize(&programs, &format!("the programs of ${name}"))?;
     let programs: Vec<PathBuf> = programs.into_iter().map(PathBuf::from).collect();
+    Ok(Store {
+        closure: closure(&programs)?,
+        programs,
+    })
+}
+
+/// What an image with any packages has besides them: the shell its `/init`
+/// starts, and the certificates that HTTPS takes.
+const BASE_PACKAGES: [&str; 2] = ["bash", "cacert"];
+
+/// Fetches `packages` of the workspace's nixpkgs for `target`, each named by
+/// its attribute, and [`BASE_PACKAGES`], with their closure.
+pub(crate) fn fetch_packages(target: Target, packages: &[String]) -> Result<Store, String> {
+    let root = workspace_root();
+    let installables = packages
+        .iter()
+        .map(String::as_str)
+        .chain(BASE_PACKAGES)
+        .map(|name| format!("nixpkgs#legacyPackages.{}-linux.{name}", target.as_str()));
+    let output = Command::new("nix")
+        .args(["build", "--max-jobs", "0", "--no-link", "--print-out-paths"])
+        .args(["--inputs-from", path_as_str(&root)?])
+        .args(installables)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|err| format!("failed to start nix build: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "nix could not fetch {}: {}",
+            packages.join(", "),
+            output.status
+        ));
+    }
+    let programs: Vec<PathBuf> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(PathBuf::from)
+        .collect();
     Ok(Store {
         closure: closure(&programs)?,
         programs,

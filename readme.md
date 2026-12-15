@@ -29,8 +29,8 @@ epitaph's own uefi loader. the loader reads the kernel elf and the initramfs, bu
 page tables, takes the memory map as it exits boot services, and jumps to the kernel at its
 high-half address. the kernel brings up every cpu the acpi tables list, unpacks the
 initramfs into tmpfs, mounts devtmpfs on `/dev`, and runs `/init` as pid 1. in the default image
-`/init` is a short shell script that mounts `/proc`, `/dev/pts` and `/sys/fs/cgroup` and execs
-busybox `sh` on the serial console.
+`/init` is a short shell script that mounts `/proc`, `/sys` and the like, runs busybox `sh` on the
+serial console and powers the machine off when that exits.
 
 ## how linux programs run on it
 
@@ -97,10 +97,13 @@ the bottom three are on the list.
 nix develop
 
 # build the image and boot it, serial console on this terminal.
-# `poweroff -f` in the guest powers it off, ctrl-a x kills qemu, and
-# ctrl-a b then t lists what every task is doing
+# `exit` powers it off, ctrl-a x kills qemu, and ctrl-a b then t lists
+# what every task is doing
 cargo xtask run x86_64
 cargo xtask run aarch64 --smp 2
+
+# the same with packages from nixpkgs, network, and no debug assertions
+cargo xtask run aarch64 --net --release --with python3,curl,git
 
 # on the host's own cpu if it has the architecture and a hypervisor, which is
 # the default, or on an emulated one
@@ -131,7 +134,6 @@ Epitaph cpu 1 up hardware_id=0x1 clock_skew_ns=0
 Epitaph cpu 2 up hardware_id=0x2 clock_skew_ns=0
 Epitaph cpu 3 up hardware_id=0x3 clock_skew_ns=0
 epitaph init started
-/bin/sh: can't access tty; job control turned off
 / # uname -sm
 Linux x86_64
 / # echo hello | tr a-z A-Z
@@ -139,6 +141,17 @@ HELLO
 ```
 
 yes, `uname` says linux. programs ask, and lying is the polite thing to do.
+
+`--with` takes any attribute of nixpkgs. the binaries are the ones nixos gets, straight from its
+cache, on an ext4 disk that is made anew for every run. give it `nix` and the machine can fetch
+the rest by itself:
+
+```text
+$ cargo xtask run aarch64 --net --release --with nix
+epitaph:~# nix run nixpkgs#hello
+Hello, world!
+epitaph:~# nix-shell -p 'python3.withPackages (p: [ p.numpy ])'
+```
 
 ## testing
 

@@ -2,9 +2,9 @@ use clap::{Parser, Subcommand};
 
 use crate::test;
 
-use crate::commands;
+use crate::commands::{self, Flavor};
 use crate::gen_abi;
-use crate::platform::{AccelChoice, Target};
+use crate::platform::Target;
 
 #[derive(Parser)]
 #[command(disable_version_flag = true, arg_required_else_help = true)]
@@ -18,19 +18,13 @@ impl Cli {
         match self.command {
             CommandLine::Build { target } => commands::build(target),
             CommandLine::Initramfs { target } => commands::initramfs(target),
-            CommandLine::Image { target } => commands::image(target),
+            CommandLine::Image { target } => commands::image(target, Flavor::Debug),
             CommandLine::Flash {
                 target,
                 destination,
                 force,
             } => commands::flash(target, &destination, force),
-            CommandLine::Run {
-                target,
-                accel,
-                smp,
-                disk,
-                net,
-            } => commands::run_qemu(target, accel, smp, disk, net),
+            CommandLine::Run(options) => commands::run_qemu(&options),
             CommandLine::Test(options) => test::run(options),
             CommandLine::Lint => commands::lint(),
             CommandLine::GenAbi => gen_abi::gen_abi(),
@@ -54,21 +48,7 @@ enum CommandLine {
         force: bool,
     },
     #[command(about = "Build the boot image and run it in QEMU")]
-    Run {
-        target: Target,
-        /// Whether the machine runs on the host's own CPUs.
-        #[arg(long, value_enum, default_value_t)]
-        accel: AccelChoice,
-        /// CPUs of the machine.
-        #[arg(long, default_value_t = commands::DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..))]
-        smp: u32,
-        /// The device the boot disk is on, when not the machine's own.
-        #[arg(long, value_enum)]
-        disk: Option<commands::DiskDevice>,
-        /// Give the machine a network card on QEMU's user network.
-        #[arg(long)]
-        net: bool,
-    },
+    Run(commands::RunOptions),
     #[command(about = "Run the QEMU test suites on Epitaph and Linux")]
     Test(test::Options),
     #[command(about = "Check the format and the lints of every crate, workflow and script")]
