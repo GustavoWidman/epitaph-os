@@ -258,16 +258,26 @@ enum Charged {
     Pages(u32, u32),
 }
 
-/// Charges the new page at `frame` to the group of the calling process.
-pub fn charge(frame: PhysAddr, kind: Kind) {
+/// Runs `f` on the calling thread if a group pays for its memory.
+#[inline(always)]
+fn with_paying<R>(f: impl FnOnce(&Thread) -> R) -> Option<R> {
     sched::with_current(|task| {
-        if let Some(thread) = task.user() {
-            charge_to(thread, frame, kind);
-        }
-    });
+        let pays = |thread: &&Thread| {
+            let payer = thread.process().membership().payer();
+            payer.number.load(Ordering::Relaxed) != 0
+        };
+        task.user().filter(pays).map(f)
+    })
+}
+
+/// Charges the new page at `frame` to the group of the calling process.
+#[inline]
+pub fn charge(frame: PhysAddr, kind: Kind) {
+    with_paying(|thread| charge_to(thread, frame, kind));
 }
 
 /// [`charge`] as `thread`, which is the caller but in a test.
+#[inline(never)]
 pub(crate) fn charge_to(thread: &Thread, frame: PhysAddr, kind: Kind) {
     let payer = thread.process().membership().payer();
     let mut number = payer.number.load(Ordering::Relaxed);
@@ -379,44 +389,47 @@ pub fn used(account: &Account) -> u64 {
 /// gets fits its group's limits: what is in the way goes first. Called from
 /// user mode with nothing held. `false` if the thread has something else to
 /// do first, such as to end for that limit: the fault is then left as it is.
+#[inline]
 pub fn before_fault() -> bool {
-    sched::with_current(|task| {
-        let thread = task.user().expect("a user task faults");
-        let payer = thread.process().membership().payer();
-        loop {
-            let number = payer.number.load(Ordering::Relaxed);
-            if number == 0 {
-                return true;
-            }
-            let cpu = percpu::this();
-            if cpu.stock.take(number) {
-                held(number).faulted(cpu.id);
-                give_back(cpu.stock.put_back(number));
-                return true;
-            }
-            let full = match payer.charge(thread, false) {
-                Ok(Charged::Pages(number, pages)) => {
-                    give_back(cpu.stock.put(number, pages));
-                    continue;
-                }
-                Ok(Charged::Nobody) => return true,
-                Err(full) => full,
-            };
-            let Some(full) = find(full) else {
-                continue;
-            };
-            // Nothing that could go is like a machine without memory: the
-            // thread tries until something is free.
-            let wait = match make_room(&full, 1, false) {
-                Room::Made => continue,
-                Room::Soon => SOON,
-                Room::Never => LATER,
-            };
-            if !rest(thread, wait) {
-                return false;
-            }
+    with_paying(before_fault_of).unwrap_or(true)
+}
+
+#[inline(never)]
+fn before_fault_of(thread: &Thread) -> bool {
+    let payer = thread.process().membership().payer();
+    loop {
+        let number = payer.number.load(Ordering::Relaxed);
+        if number == 0 {
+            return true;
         }
-    })
+        let cpu = percpu::this();
+        if cpu.stock.take(number) {
+            held(number).faulted(cpu.id);
+            give_back(cpu.stock.put_back(number));
+            return true;
+        }
+        let full = match payer.charge(thread, false) {
+            Ok(Charged::Pages(number, pages)) => {
+                give_back(cpu.stock.put(number, pages));
+                continue;
+            }
+            Ok(Charged::Nobody) => return true,
+            Err(full) => full,
+        };
+        let Some(full) = find(full) else {
+            continue;
+        };
+        // Nothing that could go is like a machine without memory: the
+        // thread tries until something is free.
+        let wait = match make_room(&full, 1, false) {
+            Room::Made => continue,
+            Room::Soon => SOON,
+            Room::Never => LATER,
+        };
+        if !rest(thread, wait) {
+            return false;
+        }
+    }
 }
 
 /// Counts a page fault of the calling process that read from a disk.
@@ -441,6 +454,7 @@ fn rest(thread: &Thread, time: Duration) -> bool {
 /// nothing held: on its way to user mode, or in between two steps of a long
 /// system call. `ENOMEM` if nothing is left that could go, and `EINTR` if
 /// the thread ends first.
+#[inline]
 pub fn settle() -> Result<(), Errno> {
     sched::with_current(|task| match task.user() {
         Some(thread) if thread.take_owed_memory() => settle_for(thread),
@@ -448,6 +462,7 @@ pub fn settle() -> Result<(), Errno> {
     })
 }
 
+#[cold]
 fn settle_for(thread: &Thread) -> Result<(), Errno> {
     let Some(account) = thread.process().membership().payer().account() else {
         return Ok(());
@@ -496,21 +511,18 @@ pub fn settle_later() -> bool {
 
 /// `ENOMEM` if the calling process may not use more memory, because its
 /// group is past its limit and has nothing that could go.
+#[inline]
 pub fn check() -> Result<(), Errno> {
-    sched::with_current(|task| {
-        let Some(thread) = task.user() else {
-            return Ok(());
-        };
-        let payer = thread.process().membership().payer();
-        if payer.number.load(Ordering::Relaxed) == 0 {
-            return Ok(());
-        }
-        let Some(account) = payer.account() else {
-            return Ok(());
-        };
-        let mut above = account.upward();
-        above.try_for_each(|above| keep_below_max(thread, above))
-    })
+    with_paying(check_for).unwrap_or(Ok(()))
+}
+
+#[inline(never)]
+fn check_for(thread: &Thread) -> Result<(), Errno> {
+    let Some(account) = thread.process().membership().payer().account() else {
+        return Ok(());
+    };
+    let mut above = account.upward();
+    above.try_for_each(|above| keep_below_max(thread, above))
 }
 
 /// What [`make_room`] came to.
