@@ -1,0 +1,786 @@
+//! The files of an overlay.
+
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{any::Any, ops::Range, sync::atomic::Ordering};
+
+use abi::FallocFlags;
+use spin::{Mutex, RwLock};
+use vfs::{
+    ahead::Nearby, Access, Arrival, Cached, Change, Dev, DirEntry, DirectIo, Errno, FileType,
+    FileUsage, Inode, Metadata, NewNode, Page, RenameMode, Result, SetAttr, SleepyMutex, Watcher,
+    WriteAt,
+};
+
+use crate::{
+    layer::Real,
+    listing::Listing,
+    marks::Seen,
+    raise::Want,
+    search::{search, search_data, verify},
+    shared::{self, Numbers, Shared},
+};
+
+/// The file of a lower layer that a file of the upper one was copied from,
+/// by the number of its filesystem and its own in there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Came {
+    pub fs: usize,
+    pub ino: u64,
+}
+
+impl Came {
+    pub fn from(real: &Real) -> Came {
+        Came {
+            fs: real.layer.fs,
+            ino: real.metadata().ino,
+        }
+    }
+}
+
+/// The files of the layers that a file of the overlay stands for.
+#[derive(Clone)]
+pub struct Body {
+    pub upper: Option<Real>,
+    /// Those below, from the top one down: the directories that are merged,
+    /// or, where there is data to find, the files that lead to it, with that
+    /// of the data as the last one.
+    pub lower: Arc<[Real]>,
+    /// Whether the upper file has its data, if there is one.
+    pub whole: bool,
+    /// Where the data is, in the layers with nothing but data, if nobody
+    /// looked there yet.
+    pub lazy: Option<Vec<u8>>,
+    /// Whose number the copy in the upper layer has.
+    pub came: Option<Came>,
+    /// The name of the upper file in the layers below, if it is another.
+    pub redirect: Option<Vec<u8>>,
+    /// Nothing below counts for what is in the directory.
+    pub opaque: bool,
+    /// The upper directory may have entries that came from below.
+    pub impure: bool,
+    /// Whiteouts in the directory may be regular files.
+    pub marked: bool,
+    /// How many names the file has in the overlay, if it is in the index.
+    pub indexed: Option<u32>,
+    /// The directory was removed.
+    pub gone: bool,
+}
+
+impl Body {
+    /// Of a file that only the upper layer has.
+    pub fn of_upper(upper: Real) -> Body {
+        Body {
+            upper: Some(upper),
+            lower: Arc::new([]),
+            whole: true,
+            lazy: None,
+            came: None,
+            redirect: None,
+            opaque: false,
+            impure: false,
+            marked: false,
+            indexed: None,
+            gone: false,
+        }
+    }
+
+    /// The file whose attributes are those of the overlay's.
+    pub fn top(&self) -> &Real {
+        match &self.upper {
+            Some(upper) => upper,
+            None => &self.lower[0],
+        }
+    }
+
+    /// The file that holds the data.
+    pub fn data(&self) -> Result<&Real> {
+        match &self.upper {
+            Some(upper) if self.whole => Ok(upper),
+            _ if self.lazy.is_some() => Err(Errno::EIO),
+            _ => self.lower.last().ok_or(Errno::EIO),
+        }
+    }
+
+    /// Whether more than one layer has a say in what is in the directory.
+    pub fn is_merged(&self) -> bool {
+        self.upper.is_some() && !self.lower.is_empty() || self.lower.len() > 1
+    }
+
+    /// What the node is found by: the upper file, and the lower one unless
+    /// its other names will not be those of the same file any more once one
+    /// of them is copied up.
+    pub fn keys(&self, shared: &Shared) -> [Option<usize>; 2] {
+        let below = self.lower.first().filter(|lower| {
+            let meta = lower.metadata();
+            let splits = shared.index.is_none() && shared.upper.is_some();
+            meta.is_dir() || meta.nlink == 1 || !splits
+        });
+        [self.upper.as_ref(), below].map(|real| real.map(Real::address))
+    }
+}
+
+/// Where a file is.
+#[derive(Clone)]
+pub struct Place {
+    pub dir: Arc<Node>,
+    pub name: Box<[u8]>,
+}
+
+/// What a directory remembers of one of its names.
+enum Known {
+    Held(Arc<Node>),
+    /// The file, for as long as somebody else holds it: a file that is in
+    /// use has one node.
+    Loose(Weak<Node>),
+    Absent,
+}
+
+/// The names a directory remembers.
+#[derive(Default)]
+struct Names {
+    /// Counts the changes of the directory: what was looked up before one is
+    /// not remembered after it.
+    version: u64,
+    known: BTreeMap<Box<[u8]>, Known>,
+}
+
+/// A file of an overlay.
+pub struct Node {
+    me: Weak<Node>,
+    pub shared: Arc<Shared>,
+    pub file_type: FileType,
+    /// The number the overlay gives it where that of its layer does not do.
+    made: u64,
+    /// Held while the file is copied up.
+    pub raising: SleepyMutex<()>,
+    body: RwLock<Arc<Body>>,
+    place: Mutex<Option<Place>>,
+    names: Mutex<Names>,
+    pub listing: Mutex<Option<Arc<Listing>>>,
+    usage: FileUsage,
+}
+
+impl Node {
+    pub fn new(shared: &Arc<Shared>, body: Body) -> Arc<Node> {
+        let file_type = body.top().metadata().file_type;
+        Arc::new_cyclic(|me| Node {
+            me: me.clone(),
+            shared: shared.clone(),
+            file_type,
+            made: shared.next_number.fetch_add(1, Ordering::Relaxed),
+            raising: SleepyMutex::new(()),
+            body: RwLock::new(Arc::new(body)),
+            place: Mutex::new(None),
+            names: Mutex::new(Names::default()),
+            listing: Mutex::new(None),
+            usage: FileUsage::default(),
+        })
+    }
+
+    /// The node itself, which whoever calls one of its methods holds.
+    pub fn this(&self) -> Result<Arc<Node>> {
+        self.me.upgrade().ok_or(Errno::ESTALE)
+    }
+
+    pub fn body(&self) -> Arc<Body> {
+        self.body.read().clone()
+    }
+
+    /// Changes what the node stands for.
+    pub fn update(&self, change: impl FnOnce(&mut Body)) {
+        let mut new = Body::clone(&self.body());
+        change(&mut new);
+        let old = core::mem::replace(&mut *self.body.write(), Arc::new(new));
+        drop(old);
+    }
+
+    /// Whether `other`, found by one of the files of this node, is the same
+    /// file, before or after it was copied up.
+    pub fn stands_for(&self, other: &Node) -> bool {
+        let (mine, other) = (self.body(), other.body());
+        let same = |a: Option<&Real>, b: Option<&Real>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.is(b)),
+            _ => None,
+        };
+        same(mine.upper.as_ref(), other.upper.as_ref())
+            .or_else(|| same(mine.lower.first(), other.lower.first()))
+            .unwrap_or(false)
+    }
+
+    pub fn place(&self) -> Option<Place> {
+        self.place.lock().clone()
+    }
+
+    /// Notes where the node is, or that it is nowhere any more.
+    fn put(&self, place: Option<Place>) {
+        let old = core::mem::replace(&mut *self.place.lock(), place);
+        drop(old);
+    }
+
+    /// Forgets the name the file had as entry `name` of `dir`.
+    pub fn unname(&self, dir: &Node, name: &[u8]) {
+        let old = {
+            let mut place = self.place.lock();
+            place.take_if(|place| core::ptr::eq(&*place.dir, dir) && *place.name == *name)
+        };
+        drop(old);
+    }
+
+    /// The file that entry `name` is, or `None` without one; `Err` with the
+    /// version of the names when the layers have to be asked.
+    fn known(&self, name: &[u8]) -> core::result::Result<Option<Arc<Node>>, u64> {
+        let names = self.names.lock();
+        match names.known.get(name) {
+            Some(Known::Held(node)) => Ok(Some(node.clone())),
+            Some(Known::Absent) => Ok(None),
+            Some(Known::Loose(node)) => node.upgrade().map(Some).ok_or(names.version),
+            None => Err(names.version),
+        }
+    }
+
+    /// Entry `name` of the directory.
+    pub fn child(&self, name: &[u8]) -> Result<Option<Arc<Node>>> {
+        let this = self.this()?;
+        loop {
+            let version = match self.known(name) {
+                Ok(known) => return Ok(known),
+                Err(version) => version,
+            };
+            let body = self.body();
+            if body.gone {
+                return Ok(None);
+            }
+            let found = search(&self.shared, &body, name)?;
+            let found = found.map(|body| self.shared.node(body));
+            if self.remember(&this, name, found.clone(), Some(version)) {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// Remembers what entry `name` is. With `seen`, only if nothing changed
+    /// since the names had that version; without, it is a change.
+    fn remember(
+        &self,
+        this: &Arc<Node>,
+        name: &[u8],
+        found: Option<Arc<Node>>,
+        seen: Option<u64>,
+    ) -> bool {
+        let keeps = self.shared.remembers.load(Ordering::Relaxed);
+        let known = match &found {
+            Some(node) if keeps => Some(Known::Held(node.clone())),
+            Some(node) => Some(Known::Loose(Arc::downgrade(node))),
+            None => keeps.then_some(Known::Absent),
+        };
+        let place = Place {
+            dir: this.clone(),
+            name: name.into(),
+        };
+        let old = {
+            let mut names = self.names.lock();
+            match seen {
+                Some(seen) if seen != names.version => return false,
+                Some(_) => {
+                    // Somebody else found it first.
+                    let other = match names.known.get(name) {
+                        Some(Known::Held(_) | Known::Absent) => true,
+                        Some(Known::Loose(node)) => node.strong_count() > 0,
+                        None => false,
+                    };
+                    if other {
+                        return false;
+                    }
+                }
+                None => names.version += 1,
+            }
+            match known {
+                Some(known) => names.known.insert(name.into(), known),
+                None => names.known.remove(name),
+            }
+        };
+        drop(old);
+        if let Some(node) = &found {
+            node.put(Some(place));
+        }
+        if keeps {
+            shared::keep(this, name);
+        }
+        true
+    }
+
+    /// Entry `name` became `node`, or went away.
+    pub fn set_child(&self, name: &[u8], node: Option<&Arc<Node>>) {
+        if let Ok(this) = self.this() {
+            self.remember(&this, name, node.cloned(), None);
+        }
+        self.relist(name, node.map(|node| node.file_type));
+    }
+
+    /// Notes in the listing that entry `name` is a file of the upper layer,
+    /// of this type, or gone.
+    pub fn relist(&self, name: &[u8], file_type: Option<FileType>) {
+        let listing = self.listing.lock().clone();
+        if let Some(listing) = listing {
+            listing.set(&self.shared, name, file_type);
+        }
+    }
+
+    pub fn weak(&self) -> Weak<Node> {
+        self.me.clone()
+    }
+
+    /// Lets go of entry `name`.
+    pub fn forget(&self, name: &[u8]) {
+        let old = {
+            let mut names = self.names.lock();
+            match names.known.get_mut(name) {
+                Some(known @ Known::Held(_)) => {
+                    let Known::Held(node) = &*known else { return };
+                    let loose = Known::Loose(Arc::downgrade(node));
+                    Some(core::mem::replace(known, loose))
+                }
+                Some(Known::Absent) => names.known.remove(name),
+                _ => None,
+            }
+        };
+        drop(old);
+    }
+
+    /// Lets go of all entries.
+    pub fn forget_all(&self) {
+        let old: Vec<Known> = {
+            let mut names = self.names.lock();
+            names
+                .known
+                .retain(|_, known| !matches!(known, Known::Absent));
+            let held = names.known.values_mut().filter_map(|known| {
+                let Known::Held(node) = &*known else {
+                    return None;
+                };
+                let loose = Known::Loose(Arc::downgrade(node));
+                Some(core::mem::replace(known, loose))
+            });
+            held.collect()
+        };
+        drop(old);
+        let listing = self.listing.lock().take();
+        drop(listing);
+    }
+
+    /// The device and the number of the file.
+    pub fn number(&self, body: &Body, ino: u64) -> (Dev, u64) {
+        let Came { fs, ino } = body.came.unwrap_or(Came {
+            fs: body.top().layer.fs,
+            ino,
+        });
+        let is_dir = self.file_type == FileType::Directory;
+        self.shared.number(fs, ino, is_dir, self.made)
+    }
+
+    /// What holds the data of the file.
+    fn data(&self) -> Result<Arc<dyn Inode>> {
+        let body = self.body.read();
+        Ok(body.data()?.inode.clone())
+    }
+
+    /// What holds the data of the file, for a change of it.
+    fn own_data(&self) -> Result<Arc<dyn Inode>> {
+        {
+            let body = self.body.read();
+            if let Some(upper) = body.upper.as_ref().filter(|_| body.whole) {
+                return Ok(upper.inode.clone());
+            }
+        }
+        self.raise(Want::Data)?;
+        self.data()
+    }
+
+    /// Finds the data of the file in the layers that have nothing else, if
+    /// nobody did yet.
+    pub fn find_data(&self) -> Result<()> {
+        let body = self.body();
+        if body.upper.is_some() && body.whole {
+            return Ok(());
+        }
+        if body.lazy.is_some() {
+            let _raising = self.raising.lock();
+            // Somebody else may have found it meanwhile.
+            if let Some(path) = &self.body().lazy {
+                let found = search_data(&self.shared, path)?;
+                self.update(|body| {
+                    body.lower = body.lower.iter().cloned().chain([found]).collect();
+                    body.lazy = None;
+                });
+            }
+        }
+        let body = self.body();
+        match body.upper.is_some() || body.lower.len() > 1 {
+            true => verify(&self.shared, body.top()),
+            false => Ok(()),
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let this: *const Node = self;
+        let keys = self.body.get_mut().keys(&self.shared);
+        {
+            let mut nodes = self.shared.nodes.lock();
+            for key in keys.into_iter().flatten() {
+                if nodes.get(&key).is_some_and(|node| node.as_ptr() == this) {
+                    nodes.remove(&key);
+                }
+            }
+        }
+        // The directories above go one after the other, not one within the
+        // other: a tree has no greatest depth.
+        let mut next = self.place.get_mut().take();
+        if let Some(place) = &next {
+            place.leave(this);
+        }
+        while let Some(Place { dir, .. }) = next {
+            let Some(mut dir) = Arc::into_inner(dir) else {
+                break;
+            };
+            next = dir.place.get_mut().take();
+            if let Some(place) = &next {
+                place.leave(dir.me.as_ptr());
+            }
+            // Without a place its own drop goes no further.
+            drop(dir);
+        }
+    }
+}
+
+impl Place {
+    /// Has the directory forget `node`, which goes away.
+    fn leave(&self, node: *const Node) {
+        let mut names = self.dir.names.lock();
+        let known = names.known.get(&self.name);
+        if matches!(known, Some(Known::Loose(known)) if known.as_ptr() == node) {
+            names.known.remove(&self.name);
+        }
+    }
+}
+
+impl Inode for Node {
+    fn metadata(&self) -> Metadata {
+        let body = self.body();
+        let mut meta = body.top().metadata();
+        (_, meta.ino) = self.number(&body, meta.ino);
+        if body.gone {
+            meta.nlink = 0;
+        } else if meta.is_dir() && body.is_merged() {
+            // Nobody counted the directories in it.
+            meta.nlink = 1;
+        }
+        if let Some(links) = body.indexed {
+            meta.nlink = links;
+        }
+        if meta.file_type == FileType::Regular && (body.lower.len() > 1 || body.lazy.is_some()) {
+            // The file with the attributes has no room on the disk.
+            let data = body.data().map(Real::metadata);
+            meta.blocks = data.map_or(meta.size.div_ceil(512), |data| data.blocks);
+        } else if !body.whole {
+            meta.blocks = body.data().map_or(0, |data| data.metadata().blocks);
+        }
+        meta
+    }
+
+    fn dev(&self) -> Option<Dev> {
+        if self.shared.numbers == Numbers::Same {
+            return Some(self.shared.dev);
+        }
+        let body = self.body();
+        let ino = match body.came {
+            Some(came) => came.ino,
+            None => body.top().metadata().ino,
+        };
+        Some(self.number(&body, ino).0)
+    }
+
+    fn backing(&self) -> Option<Arc<dyn Inode>> {
+        match self.file_type {
+            FileType::Regular => self.data().ok(),
+            _ => None,
+        }
+    }
+
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        let upper = self.raise(match attr.size {
+            None => Want::Attributes,
+            Some(0) => Want::Nothing,
+            Some(_) => Want::Data,
+        })?;
+        upper.inode.setattr(attr)
+    }
+
+    fn lends(&self, access: Access) -> Result<()> {
+        let Some(mounter) = self.shared.mounter() else {
+            return Ok(());
+        };
+        let body = self.body();
+        let real = body.top();
+        let kept = matches!(
+            self.file_type,
+            FileType::Regular | FileType::Directory | FileType::Symlink
+        );
+        // It is the copy that is written.
+        let wanted = match access.contains(Access::WRITE) && body.upper.is_none() && kept {
+            true if access.contains(Access::EXEC) => Access::READ | Access::EXEC,
+            true => Access::READ,
+            false => access,
+        };
+        real.metadata().permits(mounter, wanted)
+    }
+
+    fn ready_change(&self, change: Change) -> Result<()> {
+        let want = match change {
+            Change::Names => Want::Attributes,
+            Change::Data => Want::Data,
+            Change::Emptied => Want::Nothing,
+        };
+        self.raise(want).map(drop)
+    }
+
+    fn check_open(&self, access: Access) -> Result<()> {
+        if self.file_type == FileType::Regular {
+            self.find_data()?;
+        }
+        self.body().top().inode.check_open(access)
+    }
+
+    fn privileged(&self) -> bool {
+        self.body().top().inode.privileged()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.data()?.read_at(offset, buf)
+    }
+
+    fn read_to(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        self.data()?.read_to(offset, len, sink)
+    }
+
+    fn next_data(&self, from: u64) -> Result<Option<Range<u64>>> {
+        self.data()?.next_data(from)
+    }
+
+    fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        self.own_data()?.write_at(at, buf)
+    }
+
+    fn direct_alignment(&self) -> Option<u64> {
+        self.data().ok()?.direct_alignment()
+    }
+
+    fn read_direct(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        self.data()?.read_direct(offset, len, sink)
+    }
+
+    fn write_direct(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
+        self.own_data()?.write_direct(at, buf)
+    }
+
+    fn start_direct_read(&self, offset: u64, len: usize) -> Result<Box<dyn DirectIo>> {
+        self.data()?.start_direct_read(offset, len)
+    }
+
+    fn start_direct_write(
+        &self,
+        offset: u64,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Option<Box<dyn DirectIo>>> {
+        self.own_data()?.start_direct_write(offset, len, fill)
+    }
+
+    fn arrival(&self, offset: u64, watcher: &Arc<dyn Watcher>) -> Arrival {
+        match self.data() {
+            Ok(data) => data.arrival(offset, watcher),
+            Err(_) => Arrival::Unknown,
+        }
+    }
+
+    fn usage(&self) -> Option<&FileUsage> {
+        Some(&self.usage)
+    }
+
+    fn write_from(
+        &self,
+        at: WriteAt,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
+    ) -> Result<(usize, u64)> {
+        self.own_data()?.write_from(at, len, fill)
+    }
+
+    fn with_page(
+        &self,
+        index: u64,
+        create: bool,
+        visit: &mut dyn FnMut(Option<&Page>),
+    ) -> Result<()> {
+        self.data()?.with_page(index, create, visit)
+    }
+
+    fn load_page(&self, index: u64, nearby: Nearby) -> Result<()> {
+        self.data()?.load_page(index, nearby)
+    }
+
+    fn with_pages(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) -> Result<()> {
+        self.data()?.with_pages(range, visit)
+    }
+
+    fn map_writable(&self) -> Result<()> {
+        self.own_data()?.map_writable()
+    }
+
+    fn unmap_writable(&self) {
+        if let Ok(data) = self.data() {
+            data.unmap_writable();
+        }
+    }
+
+    fn writer_closed(&self) {
+        if let Ok(data) = self.data() {
+            data.writer_closed();
+        }
+    }
+
+    fn fsync(&self, datasync: bool) -> Result<()> {
+        match &self.body().upper {
+            Some(upper) if self.shared.syncs() => upper.inode.fsync(datasync),
+            // What is below does not change.
+            _ => Ok(()),
+        }
+    }
+
+    fn fallocate(&self, mode: FallocFlags, offset: u64, len: u64) -> Result<()> {
+        self.own_data()?.fallocate(mode, offset, len)
+    }
+
+    fn will_need(&self, range: Range<u64>) {
+        if let Ok(data) = self.data() {
+            data.will_need(range);
+        }
+    }
+
+    fn wont_need(&self, range: Range<u64>) {
+        if let Ok(data) = self.data() {
+            data.wont_need(range);
+        }
+    }
+
+    fn cached(&self, range: Range<u64>) -> Result<Cached> {
+        self.data()?.cached(range)
+    }
+
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        if self.file_type != FileType::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(self.child(name)?.ok_or(Errno::ENOENT)?)
+    }
+
+    fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        Ok(self.create_child(name, node)?)
+    }
+
+    fn unnamed(&self, node: NewNode<'_>, linkable: bool) -> Result<Arc<dyn Inode>> {
+        Ok(self.unnamed_child(node, linkable)?)
+    }
+
+    fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> Result<()> {
+        self.link_child(name, &self.same_overlay(inode)?)
+    }
+
+    fn unlink(&self, name: &[u8]) -> Result<()> {
+        self.remove_child(name, false)
+    }
+
+    fn rmdir(&self, name: &[u8]) -> Result<()> {
+        self.remove_child(name, true)
+    }
+
+    fn rename(
+        &self,
+        old_name: &[u8],
+        new_dir: &Arc<dyn Inode>,
+        new_name: &[u8],
+        mode: RenameMode,
+    ) -> Result<()> {
+        self.move_child(old_name, &self.same_overlay(new_dir)?, new_name, mode)
+    }
+
+    fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        self.list(cookie, emit)
+    }
+
+    fn readlink(&self) -> Result<Vec<u8>> {
+        self.body().top().inode.readlink()
+    }
+
+    fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
+        let name = self.shared.prefix.stored(name);
+        self.body().top().inode.getxattr(&name)
+    }
+
+    fn listxattr(&self) -> Result<Vec<u8>> {
+        let stored = self.body().top().inode.listxattr()?;
+        let mut names = Vec::with_capacity(stored.len());
+        for name in stored
+            .split(|&byte| byte == 0)
+            .filter(|name| !name.is_empty())
+        {
+            if let Seen::As(name) = self.shared.prefix.seen(name) {
+                names.extend_from_slice(&name);
+                names.push(0);
+            }
+        }
+        Ok(names)
+    }
+
+    fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        let name = self.shared.prefix.stored(name);
+        let upper = self.raise(Want::Attributes)?;
+        upper.inode.setxattr(&name, value, flags)
+    }
+
+    fn removexattr(&self, name: &[u8]) -> Result<()> {
+        let name = self.shared.prefix.stored(name);
+        // Nothing is copied to remove what is not there.
+        self.body().top().inode.getxattr(&name)?;
+        let upper = self.raise(Want::Attributes)?;
+        upper.inode.removexattr(&name)
+    }
+}
+
+impl Node {
+    /// The node `inode` is, if it is one of this overlay's.
+    pub fn same_overlay(&self, inode: &Arc<dyn Inode>) -> Result<Arc<Node>> {
+        let inode: Arc<dyn Any + Send + Sync> = inode.clone();
+        let node = inode.downcast::<Node>().map_err(|_| Errno::EXDEV)?;
+        match Arc::ptr_eq(&node.shared, &self.shared) {
+            true => Ok(node),
+            false => Err(Errno::EXDEV),
+        }
+    }
+}
