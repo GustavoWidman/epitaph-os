@@ -13,7 +13,8 @@
 //! filesystem's lock. A `write` copies into the file's pages, marks them
 //! dirty and sets the file's size and time in memory; a page over a hole
 //! has a block reserved, not allocated, so a write fails with `ENOSPC` at
-//! once when the disk is full, and touches no metadata. Writeback gives
+//! once when the disk is full, after a commit if that frees blocks, and
+//! touches no metadata. Writeback gives
 //! the holes blocks in runs as long as the dirty pages allow, as unwritten
 //! extents, writes the data, then marks the blocks written and grows the
 //! size on disk to cover them: a commit at any moment exposes zeros at
@@ -26,7 +27,8 @@
 //! file back and commits every 5 s, as do `sync`, `syncfs` and unmount.
 //! `fsync` writes back its own file, then commits only if a transaction
 //! not yet durable changed the file's inode, `fdatasync` only if it changed
-//! the size or blocks, and otherwise flushes the disk. A writer past a
+//! the size or blocks, and otherwise flushes the disk if it may still hold
+//! file data in its cache. A writer past a
 //! fifth of memory in dirty pages writes its own file back. A shared
 //! writable mapping maps a clean page read-only; its first store faults and
 //! marks the page dirty, and writeback maps it read-only again before it
@@ -88,6 +90,9 @@ const FAULT_CLUSTER: u64 = 32;
 /// How long a change waits in memory before the flusher commits it, as
 /// Linux's default `commit=` does.
 const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
+/// The most blocks adding a name or a small file takes: the new inode's,
+/// and the directory's as it grows or turns into an indexed one.
+const NAME_CHANGE_BLOCKS: u64 = 8;
 /// The largest file a 4 KiB-block filesystem addresses: 2^32 blocks.
 const MAX_FILE: u64 = PAGE << 32;
 const FALLOC_FL_KEEP_SIZE: u32 = 0x1;
@@ -213,13 +218,14 @@ fn after(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 
-/// A transaction sequence a node remembers, in an atomic: 0 for none.
-fn sequence_of(value: u64) -> Option<u32> {
-    (value != 0).then_some(value as u32)
+/// A transaction sequence a node remembers, in an atomic; `u64::MAX` on a
+/// filesystem without a journal, whose transactions have none.
+fn sequence_value(sequence: Option<u32>) -> u64 {
+    sequence.map_or(u64::MAX, u64::from)
 }
 
-fn sequence_value(sequence: Option<u32>) -> u64 {
-    sequence.map_or(0, |sequence| u64::from(sequence) | 1 << 32)
+fn sequence_of(value: u64) -> Option<u32> {
+    u32::try_from(value).ok()
 }
 
 fn ext4_time(time: Timespec) -> ext4::Time {
@@ -247,8 +253,15 @@ struct Shared {
     changes: RwLock<()>,
     /// One commit or checkpoint on its way to the disk at a time.
     committing: Mutex<()>,
-    /// The files with dirty pages or times not yet in the transaction.
+    /// The files with dirty pages, writeback in flight, or times not yet
+    /// in the transaction.
     dirty: SpinLock<BTreeMap<u32, Arc<Node>>>,
+    /// How many writes of file data the disk has finished, and how many of
+    /// them it had finished when the last flush or commit that went well
+    /// began: while the first is larger, some data may sit in the disk's
+    /// own cache.
+    data_writes: AtomicU64,
+    flushed_writes: AtomicU64,
     /// Blocks promised to dirty pages that have none yet; they count as
     /// used, so a write that would not find room at writeback fails at
     /// once with `ENOSPC`.
@@ -290,42 +303,76 @@ impl Shared {
     /// transaction maps either got its data before it was marked written,
     /// or is unwritten and reads as zeros.
     fn commit(&self) -> Result<(), Errno> {
-        self.commit_through(None).map(drop)
+        match self.read_only.load(Ordering::Relaxed) {
+            true => Ok(()),
+            false => self.commit_through(None).map(drop),
+        }
     }
 
     /// Commits unless the transaction `sequence` is durable already, as a
     /// commit that ran while this one waited may have made it; returns
     /// whether this call committed. `None` commits whatever runs.
     fn commit_through(&self, sequence: Option<u32>) -> Result<bool, Errno> {
-        if self.read_only.load(Ordering::Relaxed) {
+        let _one = self.committing.lock();
+        if !self.fs.read().writable() {
             return Ok(false);
         }
-        let _one = self.committing.lock();
         if let Some(sequence) = sequence {
             let committed = self.fs.read().committed_sequence();
             if committed.is_some_and(|committed| !after(sequence, committed)) {
                 return Ok(false);
             }
         }
-        self.reap();
+        if !self.read_only.load(Ordering::Relaxed) {
+            self.reap();
+        }
         self.checkpoint_if_needed()?;
         let commit = {
             let _changes = self.changes.write();
-            let mut fs = self.fs.write();
-            if !fs.writable() {
-                return Ok(false);
-            }
-            fs.prepare_commit().map_err(report)?
+            self.fs.write().prepare_commit().map_err(report)?
         };
         let Some(commit) = commit else {
             return Ok(false);
         };
+        let data = self.data_writes.load(Ordering::Acquire);
         let written = commit.write(&self.source());
         self.fs
             .write()
             .finish_commit(commit, written)
             .map_err(report)?;
+        self.flushed_writes.fetch_max(data, Ordering::AcqRel);
         Ok(true)
+    }
+
+    /// Flushes the disk's cache if it may hold file data that no flush or
+    /// commit has covered.
+    fn flush_data(&self) -> Result<(), Errno> {
+        let data = self.data_writes.load(Ordering::Acquire);
+        if self.flushed_writes.load(Ordering::Acquire) < data {
+            self.device.flush()?;
+            self.flushed_writes.fetch_max(data, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// Makes `change` to the filesystem, with a commit first if the running
+    /// transaction is near what the journal holds, and with one commit and
+    /// another try if it finds no room, since blocks freed by the running
+    /// transaction come back only then. A failed try must leave the
+    /// filesystem whole. The caller holds none of the locks a commit takes.
+    fn change<T>(
+        &self,
+        change: impl Fn(&mut Filesystem<Source>) -> Result<T, Error>,
+    ) -> Result<T, Errno> {
+        self.after_change();
+        let first = change(&mut self.fs.write());
+        match first {
+            Err(Error::NoSpace) => {
+                self.commit_through(None)?;
+                change(&mut self.fs.write()).map_err(report)
+            }
+            result => result.map_err(report),
+        }
     }
 
     /// Writes the blocks the log holds to their places when the log lacks
@@ -350,32 +397,46 @@ impl Shared {
             .map_err(report)
     }
 
-    /// Writes every file's dirty pages and times, then commits, and flushes
-    /// the disk if the commit did not, so everything written so far is
-    /// durable: `sync`, `syncfs`, the flusher and unmount.
+    /// Makes everything written so far durable: `sync`, `syncfs` and the
+    /// flusher.
     fn sync(&self) -> Result<(), Errno> {
-        if self.read_only.load(Ordering::Relaxed) {
-            return Ok(());
+        match self.read_only.load(Ordering::Relaxed) {
+            true => Ok(()),
+            false => self.write_out(),
         }
-        let written = self.write_back_all();
-        let committed = self.commit_through(None);
-        let flushed = match (&written, &committed) {
-            (Ok(true), Ok(false)) => self.device.flush(),
-            _ => Ok(()),
-        };
-        written.and(committed).and(flushed).map(drop)
     }
 
-    /// Writes back every file with dirty pages or times; returns whether
-    /// any data went to the disk.
+    /// Writes every file's dirty pages and times, then commits, and flushes
+    /// the disk if the commit did not.
+    fn write_out(&self) -> Result<(), Errno> {
+        let written = self.write_back_all();
+        let committed = self.commit_through(None).map(drop);
+        let flushed = self.flush_data();
+        written.and(committed).and(flushed)
+    }
+
+    /// Writes everything out and marks the disk cleanly unmounted, once
+    /// nothing changes the filesystem any more but a writeback or a commit
+    /// on its way.
+    fn close(&self) -> Result<(), Errno> {
+        self.write_out()?;
+        let _one = self.committing.lock();
+        let mut fs = self.fs.write();
+        match fs.writable() {
+            true => fs.unmount().map_err(report),
+            false => Ok(()),
+        }
+    }
+
+    /// Writes back every file with dirty pages or times, and waits for the
+    /// writebacks others have in flight.
     ///
     /// The files go in waves, each file's data sent before the wave waits
     /// for any, so their writes reach the disk together. A wave holds its
     /// files' writeback locks, taken in inode order like every other
     /// holder of more than one.
-    fn write_back_all(&self) -> Result<bool, Errno> {
+    fn write_back_all(&self) -> Result<(), Errno> {
         let nodes: Vec<Arc<Node>> = self.dirty.lock().values().cloned().collect();
-        let mut any = false;
         let mut result = Ok(());
         for wave in nodes.chunks(WRITEBACK_WAVE) {
             let mut pending = Vec::with_capacity(wave.len());
@@ -387,13 +448,12 @@ impl Shared {
                 }
             }
             for started in pending {
-                match started.finish() {
-                    Ok(wrote) => any |= wrote,
-                    Err(err) => result = Err(err),
+                if let Err(err) = started.finish() {
+                    result = Err(err);
                 }
             }
         }
-        result.map(|()| any)
+        result
     }
 
     /// Commits when the transaction nears what the journal holds. Called
@@ -429,18 +489,64 @@ impl Shared {
     /// Promises `blocks` blocks to pages that have none yet, if the
     /// filesystem has them beside its other promises and a margin for the
     /// extent tree blocks their writeback may need, as Linux keeps one.
-    fn reserve(&self, fs: &Filesystem<Source>, blocks: u64) -> Result<(), Errno> {
+    /// `None` when it may have them after a commit.
+    fn reserve(&self, fs: &Filesystem<Source>, blocks: u64) -> Result<Option<()>, Errno> {
         if blocks == 0 {
-            return Ok(());
+            return Ok(Some(()));
         }
         let stats = fs.stats();
         let margin = (stats.blocks / 50).clamp(16, 4096);
-        self.reserved
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
-                (promised + blocks + margin <= stats.free_blocks).then_some(promised + blocks)
-            })
-            .map(drop)
-            .map_err(|_| Errno::ENOSPC)
+        let promised =
+            self.reserved
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |promised| {
+                    let free = stats.free_blocks - stats.uncommitted_blocks;
+                    (promised + blocks + margin <= free).then_some(promised + blocks)
+                });
+        match promised {
+            Ok(_) => Ok(Some(())),
+            Err(promised) => self.after_commit(&stats, promised + blocks + margin),
+        }
+    }
+
+    /// Makes sure a change of names finds the few blocks it may need beside
+    /// those promised to pages, or fails with `ENOSPC`.
+    fn room_for_names(&self) -> Result<(), Errno> {
+        self.with_room(|fs| {
+            let stats = fs.stats();
+            let promised = self.reserved.load(Ordering::Relaxed);
+            let needed = promised + NAME_CHANGE_BLOCKS;
+            if promised + stats.uncommitted_blocks == 0
+                || needed <= stats.free_blocks - stats.uncommitted_blocks
+            {
+                return Ok(Some(()));
+            }
+            self.after_commit(&stats, needed)
+        })
+    }
+
+    /// `None` if a commit may bring the free blocks up to `needed`, with
+    /// those freed since the last one and those of unlinked files that
+    /// nothing holds any more; `ENOSPC` if not.
+    fn after_commit<T>(&self, stats: &ext4::Stats, needed: u64) -> Result<Option<T>, Errno> {
+        match needed <= stats.free_blocks || !self.orphans.lock().is_empty() {
+            true => Ok(None),
+            false => Err(Errno::ENOSPC),
+        }
+    }
+
+    /// What `attempt` makes of the filesystem, tried again after a commit
+    /// if it says with `None` that it needs the blocks a commit frees.
+    /// The caller holds none of the locks a commit takes.
+    fn with_room<T>(
+        &self,
+        attempt: impl Fn(&Filesystem<Source>) -> Result<Option<T>, Errno>,
+    ) -> Result<T, Errno> {
+        let first = attempt(&self.fs.read())?;
+        if let Some(done) = first {
+            return Ok(done);
+        }
+        self.commit_through(None)?;
+        attempt(&self.fs.read())?.ok_or(Errno::ENOSPC)
     }
 
     fn unreserve(&self, blocks: u64) {
@@ -539,9 +645,9 @@ impl Shared {
                 return dropped;
             }
             dropped += node.pages.reclaim(want - dropped, &|index| {
-                node.dirty
+                node.unsaved
                     .try_lock()
-                    .is_none_or(|dirty| dirty.contains(index))
+                    .is_none_or(|unsaved| unsaved.contains(index))
             });
         }
         drop(nodes);
@@ -554,16 +660,9 @@ impl Shared {
         self.stop.store(true, Ordering::Release);
         self.flusher.wake_all();
         if !self.read_only.load(Ordering::Relaxed) {
-            if let Err(err) = self.sync() {
+            if let Err(err) = self.close() {
                 kprintln!(
-                    "Epitaph ext4: final commit of {} failed: {err:?}",
-                    self.device.name
-                );
-            }
-            let mut fs = self.fs.write();
-            if let Err(err) = fs.unmount() {
-                kprintln!(
-                    "Epitaph ext4: unmounting {} failed: {err}",
+                    "Epitaph ext4: unmounting {} failed: {err:?}",
                     self.device.name
                 );
             }
@@ -742,6 +841,8 @@ fn start(
         changes: RwLock::new(()),
         committing: Mutex::new(()),
         dirty: SpinLock::new(BTreeMap::new()),
+        data_writes: AtomicU64::new(0),
+        flushed_writes: AtomicU64::new(0),
         reserved: AtomicU64::new(0),
         orphans: SpinLock::new(BTreeSet::new()),
         kick: AtomicBool::new(false),
@@ -831,12 +932,12 @@ impl FileSystem for Ext4Fs {
         }
         if read_only {
             shared.sync()?;
-            let mut fs = shared.fs.write();
+            // No change starts from here on; those on their way are out
+            // once the filesystem is closed.
             shared.read_only.store(true, Ordering::Relaxed);
-            if fs.writable() {
-                fs.unmount().map_err(report)?;
-            }
-            return Ok(());
+            return shared.close().inspect_err(|_| {
+                shared.read_only.store(false, Ordering::Relaxed);
+            });
         }
         if shared.device.read_only() {
             return Err(Errno::EROFS);
@@ -967,7 +1068,7 @@ struct Writeback<'a> {
     done: Arc<Completion>,
     /// An error sending the pages.
     result: Result<(), Errno>,
-    /// The pages being written, kept in the cache until they are.
+    /// The pages being written.
     held: Vec<Arc<Page>>,
     runs: Vec<ext4::Run>,
     /// The end of the last run of dirty pages, in bytes.
@@ -979,40 +1080,59 @@ struct Writeback<'a> {
 
 impl Writeback<'_> {
     /// Waits for the data, then marks the blocks it went to written and
-    /// raises the size on disk to cover it, in the running transaction;
-    /// returns whether any data went to the disk.
-    fn finish(self) -> Result<bool, Errno> {
+    /// raises the size on disk to cover it, in the running transaction.
+    /// The pages of a write the disk failed count as clean, as on Linux:
+    /// the file's next `fsync` says so.
+    fn finish(self) -> Result<(), Errno> {
         let node = self.node;
+        let shared = &node.shared;
         let written = self.done.wait();
-        if written.is_err() {
+        if !self.held.is_empty() {
+            shared.data_writes.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(self.held);
+        let data = self.result.and(written);
+        if data.is_err() {
             kprintln!(
                 "Epitaph ext4: writing file data to {} failed",
-                node.shared.device.name
+                shared.device.name
             );
         }
-        let result = self.result.and(written);
-        let end = self.end.map_or(0, |end| end.min(node.size()));
-        let mut fs = node.shared.fs.write();
-        let raw_size = node.raw.lock().size;
-        let grows = result.is_ok() && end > raw_size;
-        let mut stored = Ok(());
-        if result.is_ok() {
-            for run in self.runs.iter().filter(|run| run.unwritten) {
-                if let Err(err) = fs.written(node.ino, run.logical, run.len, 0, None) {
-                    stored = Err(report(err));
+        let end = match data {
+            Ok(()) => self.end.map_or(0, |end| end.min(node.size())),
+            Err(_) => 0,
+        };
+        let recorded = shared.change(|fs| {
+            if data.is_ok() {
+                for run in self.runs.iter().filter(|run| run.unwritten) {
+                    fs.written(node.ino, run.logical, run.len, 0, None)?;
                 }
             }
-        }
-        let size = if grows { end } else { 0 };
-        if grows || self.mtime.is_some() || self.fresh {
-            match fs.written(node.ino, 0, 0, size, self.mtime) {
-                Ok(raw) => node.changed(&fs, raw, grows || self.fresh),
-                Err(err) => stored = Err(report(err)),
+            let grows = end > node.raw.lock().size;
+            if grows || self.mtime.is_some() || self.fresh {
+                let size = if grows { end } else { 0 };
+                let raw = fs.written(node.ino, 0, 0, size, self.mtime)?;
+                node.changed(fs, raw, grows || self.fresh);
             }
-        }
-        drop(fs);
-        drop(self.held);
-        result.and(stored).map(|()| self.end.is_some())
+            Ok(())
+        });
+        node.settle(data.and(recorded), self.mtime)
+    }
+}
+
+/// The cached pages of a file that differ from the disk.
+#[derive(Default)]
+struct Unsaved {
+    /// Changed since a writeback last took them.
+    dirty: PageSet,
+    /// On their way to the disk, in the writeback that holds the file's
+    /// writeback lock. They stay in the cache until it has recorded them.
+    writing: PageSet,
+}
+
+impl Unsaved {
+    fn contains(&self, index: u64) -> bool {
+        self.dirty.contains(index) || self.writing.contains(index)
     }
 }
 
@@ -1030,8 +1150,9 @@ struct Node {
     /// memory and writeback stores it, as Linux keeps the inode dirty.
     mtime: SpinLock<Option<ext4::Time>>,
     pages: Pages,
-    /// Pages changed since the disk had them.
-    dirty: SpinLock<PageSet>,
+    unsaved: SpinLock<Unsaved>,
+    /// A writeback lost data: the next `fsync` fails.
+    failed: AtomicBool,
     /// Dirty pages whose blocks are holes, each with a block reserved:
     /// writeback gives them blocks, in runs as long as the file's dirty
     /// pages allow.
@@ -1062,12 +1183,16 @@ impl Node {
         if let Some(node) = shared.nodes.lock().get(&ino) {
             return Ok(node.clone());
         }
-        let raw = shared.fs.read().inode(ino).map_err(report)?;
-        Ok(Node::insert(shared, raw))
+        let fs = shared.fs.read();
+        let raw = fs.inode(ino).map_err(report)?;
+        Ok(Node::insert(shared, &fs, raw))
     }
 
-    /// The node of `raw`, made from it unless one is cached.
-    fn insert(shared: &Arc<Shared>, raw: ext4::Inode) -> Arc<Node> {
+    /// The node of `raw`, as `fs` has it, made from it unless one is
+    /// cached. Which transaction changed the inode last is not known any
+    /// more, so it is taken to be the running one.
+    fn insert(shared: &Arc<Shared>, fs: &Filesystem<Source>, raw: ext4::Inode) -> Arc<Node> {
+        let sequence = sequence_value(fs.running_sequence());
         let mut nodes = shared.nodes.lock();
         if let Some(node) = nodes.get(&raw.ino) {
             return node.clone();
@@ -1080,11 +1205,12 @@ impl Node {
             raw: SpinLock::new(raw),
             mtime: SpinLock::new(None),
             pages: Pages::new(),
-            dirty: SpinLock::new(PageSet::new()),
+            unsaved: SpinLock::new(Unsaved::default()),
+            failed: AtomicBool::new(false),
             delayed: SpinLock::new(PageSet::new()),
             writeback: Mutex::new(()),
-            changed: AtomicU64::new(0),
-            data_changed: AtomicU64::new(0),
+            changed: AtomicU64::new(sequence),
+            data_changed: AtomicU64::new(sequence),
             readahead: SpinLock::new(Readahead::default()),
             names: SpinLock::new(BTreeMap::new()),
             io: Mutex::new(()),
@@ -1147,7 +1273,7 @@ impl Node {
 
     /// Counts the pages of `range` as changed since the disk had them.
     fn mark_dirty(&self, range: Range<u64>) {
-        let added = self.dirty.lock().insert(range);
+        let added = self.unsaved.lock().dirty.insert(range);
         DIRTY.fetch_add(added, Ordering::Relaxed);
         self.listed();
     }
@@ -1162,7 +1288,7 @@ impl Node {
     /// Forgets the dirty pages in `range`, which a truncate or a punched
     /// hole cut, and the blocks reserved for them.
     fn forget_dirty(&self, range: Range<u64>) {
-        let gone = self.dirty.lock().remove(range.clone());
+        let gone = self.unsaved.lock().dirty.remove(range.clone());
         DIRTY.fetch_sub(gone, Ordering::Relaxed);
         self.forget_delayed(range);
     }
@@ -1174,15 +1300,16 @@ impl Node {
     }
 
     /// Writes the file's dirty pages to the disk and its time to the
-    /// transaction; returns whether any data went to the disk. Holes get
-    /// blocks first, as unwritten extents in the running transaction, so a
-    /// commit while the data is on its way exposes zeros at worst; once the
-    /// data is written, the blocks are marked written and the size on disk
-    /// grows to cover them, in whichever transaction runs then.
-    fn write_back(&self) -> Result<bool, Errno> {
+    /// transaction, and waits for a writeback another caller has in flight.
+    /// Holes get blocks first, as unwritten extents in the running
+    /// transaction, so a commit while the data is on its way exposes zeros
+    /// at worst; once the data is written, the blocks are marked written
+    /// and the size on disk grows to cover them, in whichever transaction
+    /// runs then.
+    fn write_back(&self) -> Result<(), Errno> {
         match self.start_write_back()? {
             Some(pending) => pending.finish(),
-            None => Ok(false),
+            None => Ok(()),
         }
     }
 
@@ -1191,53 +1318,36 @@ impl Node {
     /// waiting for them. `None` when the file had nothing to write.
     fn start_write_back(&self) -> Result<Option<Writeback<'_>>, Errno> {
         let one = self.writeback.lock();
-        // A writer that dirties the file from here on lists it again.
-        self.shared.dirty.lock().remove(&self.ino);
-        let indexes = core::mem::take(&mut *self.dirty.lock());
+        let indexes = {
+            let mut unsaved = self.unsaved.lock();
+            unsaved.writing = core::mem::take(&mut unsaved.dirty);
+            unsaved.writing.clone()
+        };
         let mtime = self.mtime.lock().take();
         if indexes.is_empty() && mtime.is_none() {
+            self.unlisted();
             return Ok(None);
         }
         DIRTY.fetch_sub(indexes.len(), Ordering::Relaxed);
         self.write_protect(&indexes);
-        let pages_end = self.file_pages();
         // Runs of consecutive dirty pages inside the file.
-        let ranges: Vec<Range<u64>> = indexes.runs(0..pages_end).collect();
-        let promised: usize = {
-            let mut delayed = self.delayed.lock();
-            ranges
-                .iter()
-                .map(|range| delayed.remove(range.clone()))
-                .sum()
-        };
+        let ranges: Vec<Range<u64>> = indexes.runs(0..self.file_pages()).collect();
         let mut runs = Vec::new();
-        let mut result = Ok(());
-        if !ranges.is_empty() {
-            let mut fs = self.shared.fs.write();
-            for range in &ranges {
-                match fs.allocate_unwritten(self.ino, range.start, range.end - range.start) {
-                    Ok(found) => runs.extend(found),
-                    Err(err) => {
-                        result = Err(report(err));
-                        break;
-                    }
+        for range in &ranges {
+            let found = self.shared.change(|fs| {
+                let found = fs.allocate_unwritten(self.ino, range.start, range.end - range.start);
+                if let Ok(raw) = fs.unlinked_inode(self.ino) {
+                    *self.raw.lock() = raw;
                 }
+                found
+            });
+            match found {
+                Ok(found) => runs.extend(found),
+                Err(err) => return self.settle(Err(err), mtime).map(|()| None),
             }
-            if let Ok(raw) = fs.unlinked_inode(self.ino) {
-                *self.raw.lock() = raw;
-            }
+            self.forget_delayed(range.clone());
         }
-        self.shared.unreserve(promised as u64);
-        if let Err(err) = result {
-            // The pages stay dirty, for a later try.
-            let mut dirty = self.dirty.lock();
-            let before = dirty.len();
-            dirty.union(&indexes);
-            DIRTY.fetch_add(dirty.len() - before, Ordering::Relaxed);
-            drop(dirty);
-            self.listed();
-            return Err(err);
-        }
+        let mut result = Ok(());
         let device = &self.shared.device;
         let mut batch = Batch::new(device);
         let mut held = Vec::with_capacity(indexes.len());
@@ -1250,6 +1360,7 @@ impl Node {
                     continue;
                 }
                 let Lookup::Ready(page) = self.pages.get(index) else {
+                    result = Err(Errno::EIO);
                     continue;
                 };
                 let segment = Segment {
@@ -1276,9 +1387,43 @@ impl Node {
         }))
     }
 
+    /// Ends a writeback that came to `result`, and returns it. What it took
+    /// is clean, or, when the disk was full, dirty again for a later try.
+    /// Any other failure is the next `fsync`'s to tell too.
+    fn settle(&self, result: Result<(), Errno>, mtime: Option<ext4::Time>) -> Result<(), Errno> {
+        {
+            let mut unsaved = self.unsaved.lock();
+            let taken = core::mem::take(&mut unsaved.writing);
+            if result == Err(Errno::ENOSPC) {
+                let before = unsaved.dirty.len();
+                unsaved.dirty.union(&taken);
+                DIRTY.fetch_add(unsaved.dirty.len() - before, Ordering::Relaxed);
+            }
+        }
+        match result {
+            Ok(()) => {}
+            Err(Errno::ENOSPC) => {
+                let mut kept = self.mtime.lock();
+                *kept = kept.or(mtime);
+            }
+            Err(_) => self.failed.store(true, Ordering::Release),
+        }
+        self.unlisted();
+        result
+    }
+
+    /// Takes the file off the list of files to write back, unless it
+    /// changed meanwhile.
+    fn unlisted(&self) {
+        let mut listed = self.shared.dirty.lock();
+        if self.unsaved.lock().dirty.is_empty() && self.mtime.lock().is_none() {
+            listed.remove(&self.ino);
+        }
+    }
+
     /// Drops every clean page no one holds or maps; returns how many.
     fn drop_clean(&self) -> usize {
-        let keep = |index| self.dirty.lock().contains(index);
+        let keep = |index| self.unsaved.lock().contains(index);
         self.pages.reclaim(usize::MAX, &keep)
     }
 
@@ -1306,9 +1451,11 @@ impl Node {
             return Ok(());
         }
         make_room();
-        let raw = self.raw();
         let device = &self.shared.device;
+        // The inode is read under the filesystem's lock: a change of both
+        // comes before this read of them or after it.
         let fs = self.shared.fs.read();
+        let raw = self.raw();
         let mut batch = Batch::new(device);
         let done = batch.completion();
         let block_size = u64::from(fs.block_size());
@@ -1499,14 +1646,20 @@ impl Node {
     }
 
     /// Moves inline data out of the inode into a block of its own, so the
-    /// file can grow past what the inode holds. The data goes to page 0
-    /// and to its block on the disk before any commit can take the
-    /// transaction that names the block: inline data was durable, and a
-    /// crash must not turn it into zeros.
+    /// file can grow past what the inode holds. Page 0 takes the data
+    /// before the inode lets go of it, so no reader looks at the block
+    /// early, and it goes to the block on the disk before any commit can
+    /// take the transaction that names the block: inline data was durable,
+    /// and a crash must not turn it into zeros.
     fn uninline(&self) -> Result<(), Errno> {
         if !self.raw.lock().is_inline() {
             return Ok(());
         }
+        self.shared.room_for_names()?;
+        let page = match self.page(0, 0..1) {
+            Err(Errno::ENXIO) => None,
+            page => Some(page?),
+        };
         let _changes = self.shared.changes.read();
         let moved = {
             let mut fs = self.shared.fs.write();
@@ -1515,52 +1668,123 @@ impl Node {
             self.changed(&fs, raw, true);
             moved
         };
-        let Some((physical, bytes)) = moved else {
+        // An empty file has neither.
+        let (Some((physical, _)), Some(page)) = (moved, page) else {
             return Ok(());
         };
-        self.pages.remove(0..1);
-        let page = Arc::new(Page::new()?);
-        // SAFETY: the page is new and no one else sees it yet.
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), page.as_ptr(), PAGE_SIZE);
-        }
         let mut batch = Batch::new(&self.shared.device);
         let segment = Segment {
             phys: page_address(&page, 0),
             len: PAGE as u32,
         };
         batch.write(physical * PAGE / SECTOR_SIZE, segment)?;
-        batch.submit().wait()?;
-        self.pages.insert(0, page);
-        Ok(())
+        batch.submit().wait()
     }
 
     /// Reserves a block for each page of `range` whose block is a hole and
     /// has none reserved yet, or fails with `ENOSPC`; writeback gives
     /// them blocks. Returns the pages it reserved for.
     fn delay(&self, range: Range<u64>) -> Result<PageSet, Errno> {
+        self.shared.with_room(|fs| {
+            let mut holes = PageSet::new();
+            for hole in self.holes(fs, range.clone())? {
+                holes.insert(hole);
+            }
+            if holes.is_empty() {
+                return Ok(Some(holes));
+            }
+            let mut delayed = self.delayed.lock();
+            for run in delayed.runs(range.clone()) {
+                holes.remove(run);
+            }
+            Ok(self.shared.reserve(fs, holes.len() as u64)?.map(|()| {
+                delayed.union(&holes);
+                holes
+            }))
+        })
+    }
+
+    /// Reserves the blocks an `fallocate` of `range` takes beside those its
+    /// delayed pages have; the caller gives them back once it has run.
+    fn reserve_holes(&self, range: Range<u64>) -> Result<u64, Errno> {
+        self.shared.with_room(|fs| {
+            let holes = self.holes(fs, range.clone())?;
+            let all: u64 = holes.iter().map(|hole| hole.end - hole.start).sum();
+            let delayed: u64 = {
+                let delayed = self.delayed.lock();
+                delayed
+                    .runs(range.clone())
+                    .map(|run| run.end - run.start)
+                    .sum()
+            };
+            let blocks = all.saturating_sub(delayed);
+            Ok(self.shared.reserve(fs, blocks)?.map(|()| blocks))
+        })
+    }
+
+    /// The runs of `range` that no block is mapped to.
+    fn holes(&self, fs: &Filesystem<Source>, range: Range<u64>) -> Result<Vec<Range<u64>>, Errno> {
         let raw = self.raw();
-        let fs = self.shared.fs.read();
-        let mut holes = PageSet::new();
+        let mut holes = Vec::new();
         let mut index = range.start;
         while index < range.end {
             let mapping = fs.map(&raw, index).map_err(report)?;
             let len = mapping.len.clamp(1, range.end - index);
             if mapping.physical.is_none() {
-                holes.insert(index..index + len);
+                holes.push(index..index + len);
             }
             index += len;
         }
-        if holes.is_empty() {
-            return Ok(holes);
-        }
-        let mut delayed = self.delayed.lock();
-        for run in delayed.runs(range) {
-            holes.remove(run);
-        }
-        self.shared.reserve(&fs, holes.len() as u64)?;
-        delayed.union(&holes);
         Ok(holes)
+    }
+
+    /// Writes back the file `old_name` of this directory before a rename
+    /// puts it in the place of `new_name` of `target`, so a crash after the
+    /// rename finds the old contents or the new, not an empty file. Programs
+    /// replace files that way without an `fsync`, and Linux starts the
+    /// writeback then too.
+    fn write_back_source(
+        &self,
+        old_name: &[u8],
+        target: &Node,
+        new_name: &[u8],
+    ) -> Result<(), Errno> {
+        let source = {
+            let fs = self.shared.fs.read();
+            let named = |dir: &Node, name| fs.lookup(&dir.raw(), name).map_err(report);
+            match (named(self, old_name)?, named(target, new_name)?) {
+                (Some(source), Some(_)) => source.ino,
+                _ => return Ok(()),
+            }
+        };
+        let node = self.shared.nodes.lock().get(&source).cloned();
+        if let Some(node) = node {
+            // An error is the file's next `fsync`'s to tell.
+            let _ = node.write_back();
+        }
+        Ok(())
+    }
+
+    /// Copies what a direct write put on the disk from page `first` on into
+    /// the pages a reader loaded meanwhile, which may hold what the disk had
+    /// before.
+    fn refill(&self, first: u64, data: &Bounce) {
+        for (index, at) in (first..).zip((0..data.layout.size()).step_by(PAGE_SIZE)) {
+            let page = match self.pages.get(index) {
+                Lookup::Ready(page) => page,
+                // A read that failed leaves no page.
+                Lookup::Loading(page, done) => match self.pages.wait(index, page, &done) {
+                    Ok(page) => page,
+                    Err(_) => continue,
+                },
+                Lookup::Absent => continue,
+            };
+            // SAFETY: the buffer holds whole pages, and the Arc keeps the
+            // page alive. Readers see the old bytes or the new.
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.ptr.as_ptr().add(at), page.as_ptr(), PAGE_SIZE)
+            };
+        }
     }
 
     /// Gives back the reservations of the pages of `reserved` from `first`
@@ -1588,15 +1812,10 @@ impl Node {
                 (end - start) as usize,
             );
         }
-        let raw = self.raw();
-        let mapped = self
-            .shared
-            .fs
-            .read()
-            .map(&raw, index)
-            .map_err(report)?
-            .physical
-            .is_some();
+        let mapped = {
+            let fs = self.shared.fs.read();
+            self.holes(&fs, index..index + 1)?.is_empty()
+        };
         if mapped || self.delayed.lock().contains(index) {
             self.mark_dirty(index..index + 1);
         }
@@ -1629,7 +1848,8 @@ impl Node {
     /// Changes the size: the pages past a smaller one leave the cache and
     /// their blocks are freed, and the bytes of the last page past the
     /// size are zeroed, so they read as zeros if the file grows again.
-    /// The caller holds `io`.
+    /// The zeros reach the disk before a larger size enters the running
+    /// transaction, so they do after a crash too. The caller holds `io`.
     fn truncate(&self, size: u64, now: ext4::Time) -> Result<(), Errno> {
         if size > MAX_FILE {
             return Err(Errno::EFBIG);
@@ -1652,20 +1872,29 @@ impl Node {
                 Err(err) => return Err(report(err)),
             }
         }
+        if size > old {
+            self.zero_in_page(old, old.next_multiple_of(PAGE))?;
+            self.write_back()?;
+        }
         // A writeback in flight may be writing the blocks this frees.
         let _writeback = self.writeback.lock();
-        let edge = old.min(size);
-        if !edge.is_multiple_of(PAGE) && edge < old {
-            self.zero_in_page(edge, edge.next_multiple_of(PAGE))?;
-        }
+        let cut = size.div_ceil(PAGE)..u64::MAX;
         if size < old {
-            let first = size.div_ceil(PAGE);
-            self.pages.remove(first..u64::MAX);
-            self.forget_dirty(first..u64::MAX);
+            self.zero_in_page(size, size.next_multiple_of(PAGE))?;
+            self.size.store(size, Ordering::Release);
+            self.pages.remove(cut.clone());
+            self.forget_dirty(cut.clone());
         }
-        let mut fs = self.shared.fs.write();
-        let raw = fs.truncate(self.ino, size, now).map_err(report)?;
-        self.changed(&fs, raw, true);
+        let raw = {
+            let mut fs = self.shared.fs.write();
+            fs.truncate(self.ino, size, now)
+                .map(|raw| self.changed(&fs, raw, true))
+        };
+        raw.map_err(report)?;
+        if size < old {
+            // A reader that saw the old size may have read more since.
+            self.pages.remove(cut);
+        }
         self.size.store(size, Ordering::Release);
         *self.mtime.lock() = None;
         Ok(())
@@ -1803,6 +2032,9 @@ impl Inode for Node {
             .ok_or(Errno::EFBIG)?;
         self.uninline()?;
         let old_size = self.size();
+        if offset > old_size {
+            self.zero_in_page(old_size, offset.min(old_size.next_multiple_of(PAGE)))?;
+        }
         let (first, last) = (offset / PAGE, (end - 1) / PAGE);
         let reserved = self.delay(first..last + 1)?;
         // The pages are held until they are dirty, so reclaim cannot drop
@@ -1875,9 +2107,10 @@ impl Inode for Node {
             result?;
             return Err(Errno::EFAULT);
         }
+        // The size first: a writeback leaves out dirty pages past it.
+        self.size.fetch_max(end, Ordering::AcqRel);
         *self.mtime.lock() = Some(now());
         self.mark_dirty(first..reached);
-        self.size.fetch_max(end, Ordering::AcqRel);
         Ok((written, end))
     }
 
@@ -1905,13 +2138,13 @@ impl Inode for Node {
         self.write_back()?;
         let span = want.next_multiple_of(SECTOR_SIZE as usize);
         let mut bounce = Bounce::new(span)?;
-        let raw = self.raw();
         let device = &self.shared.device;
         let mut batch = Batch::new(device);
         let mut at = offset;
         let end = offset + span as u64;
         {
             let fs = self.shared.fs.read();
+            let raw = self.raw();
             while at < end {
                 let index = at / PAGE;
                 let piece = ((index + 1) * PAGE).min(end) - at;
@@ -1958,27 +2191,32 @@ impl Inode for Node {
             || self.pages.holds_any(first..last)
         {
             drop(io);
-            let written = self.write_at(WriteAt::Offset(offset), buf)?;
+            let written = self.write_at(at, buf)?;
             self.write_back()?;
             return Ok(written);
+        }
+        let old_size = self.size();
+        if offset > old_size {
+            // As in `truncate`, zeros go before the size covers them.
+            self.zero_in_page(old_size, old_size.next_multiple_of(PAGE))?;
+            self.write_back()?;
         }
         let mut bounce = Bounce::new(buf.len())?;
         bounce.fill(buf);
         // The reservation makes sure the blocks do not come out of what
         // delayed pages were promised.
         let reserved = self.delay(first..last)?;
-        let runs = {
-            let mut fs = self.shared.fs.write();
+        // No truncate frees the blocks meanwhile: it needs `io`.
+        let runs = self.shared.change(|fs| {
             let runs = fs.allocate_unwritten(self.ino, first, last - first);
             if let Ok(raw) = fs.unlinked_inode(self.ino) {
                 *self.raw.lock() = raw;
             }
             runs
-        };
+        });
         self.forget_reserved(&reserved, first);
-        let runs = runs.map_err(report)?;
-        let device = &self.shared.device;
-        let mut batch = Batch::new(device);
+        let runs = runs?;
+        let mut batch = Batch::new(&self.shared.device);
         for run in &runs {
             for at in 0..run.len {
                 let pos = ((run.logical + at - first) * PAGE) as usize;
@@ -1987,24 +2225,25 @@ impl Inode for Node {
             }
         }
         let written = batch.submit().wait();
-        // A page a reader loaded meanwhile holds what the disk had before.
-        self.pages.forget(first..last);
+        self.shared.data_writes.fetch_add(1, Ordering::AcqRel);
         written?;
-        let mut fs = self.shared.fs.write();
-        for run in runs.iter().filter(|run| run.unwritten) {
-            fs.written(self.ino, run.logical, run.len, 0, None)
-                .map_err(report)?;
-        }
-        let grows = end > self.raw.lock().size;
         let fresh = runs.iter().any(|run| run.unwritten);
-        let raw = fs
-            .written(self.ino, 0, 0, if grows { end } else { 0 }, Some(now()))
-            .map_err(report)?;
-        self.changed(&fs, raw, grows || fresh);
-        drop(fs);
+        let time = now();
+        self.shared.change(|fs| {
+            for run in runs.iter().filter(|run| run.unwritten) {
+                fs.written(self.ino, run.logical, run.len, 0, None)?;
+            }
+            let grows = end > self.raw.lock().size;
+            let size = if grows { end } else { 0 };
+            let raw = fs.written(self.ino, 0, 0, size, Some(time))?;
+            self.changed(fs, raw, grows || fresh);
+            Ok(())
+        })?;
         // The time just written is newer than any a buffered write left.
         *self.mtime.lock() = None;
         self.size.fetch_max(end, Ordering::AcqRel);
+        self.refill(first, &bounce);
+        self.shared.after_change();
         Ok((buf.len(), end))
     }
 
@@ -2057,7 +2296,7 @@ impl Inode for Node {
     }
 
     fn page_writable(&self, index: u64) -> bool {
-        self.dirty.lock().contains(index)
+        self.unsaved.lock().dirty.contains(index)
     }
 
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {
@@ -2081,19 +2320,20 @@ impl Inode for Node {
         if self.raw.lock().file_type() != ext4::FileType::Regular {
             return self.shared.commit();
         }
-        let wrote = self.write_back()?;
+        let written = self.write_back();
+        if self.failed.swap(false, Ordering::AcqRel) {
+            return Err(Errno::EIO);
+        }
+        written?;
         let changed = match datasync {
             true => &self.data_changed,
             false => &self.changed,
         };
-        let committed = match sequence_of(changed.load(Ordering::Acquire)) {
-            Some(sequence) => self.shared.commit_through(Some(sequence))?,
-            None => false,
-        };
-        if wrote && !committed {
-            self.shared.device.flush()?;
+        let sequence = sequence_of(changed.load(Ordering::Acquire));
+        match self.shared.commit_through(sequence)? {
+            true => Ok(()),
+            false => self.shared.flush_data(),
         }
-        Ok(())
     }
 
     fn fallocate(&self, mode: u32, offset: u64, len: u64) -> vfs::Result<()> {
@@ -2111,42 +2351,57 @@ impl Inode for Node {
         {
             let _io = self.io.lock();
             self.uninline()?;
-            // A writeback in flight may be writing blocks a punch frees.
-            let _writeback = self.writeback.lock();
-            match mode & !FALLOC_FL_KEEP_SIZE {
-                0 => {}
-                FALLOC_FL_PUNCH_HOLE if keep_size => {
-                    self.zero_range(offset, end.min(self.size()))?;
-                }
-                FALLOC_FL_ZERO_RANGE => {
-                    self.zero_range(offset, end.min(self.size()))?;
-                }
+            let old_size = self.size();
+            let pages = offset / PAGE..end.div_ceil(PAGE);
+            let whole = offset.div_ceil(PAGE)..end / PAGE;
+            let kind = mode & !FALLOC_FL_KEEP_SIZE;
+            match kind {
+                0 | FALLOC_FL_ZERO_RANGE => {}
+                FALLOC_FL_PUNCH_HOLE if keep_size => {}
                 _ => return Err(Errno::EOPNOTSUPP),
             }
-            let mut fs = self.shared.fs.write();
-            let raw = match mode & !FALLOC_FL_KEEP_SIZE {
-                0 => fs.fallocate(self.ino, offset, len, keep_size, now),
-                FALLOC_FL_PUNCH_HOLE => fs.punch(self.ino, offset, len, now),
-                _ => {
-                    // Whole blocks become unwritten, which read as zeros.
-                    let first = offset.next_multiple_of(PAGE);
-                    let last = end / PAGE * PAGE;
-                    if first < last {
-                        fs.punch(self.ino, first, last - first, now)
-                            .map_err(report)?;
-                    }
-                    fs.fallocate(self.ino, offset, len, keep_size, now)
-                }
+            if !keep_size && end > old_size {
+                // As in `truncate`, zeros go before the size covers them.
+                self.zero_in_page(old_size, old_size.next_multiple_of(PAGE))?;
+                self.write_back()?;
             }
-            .map_err(report)?;
+            // A writeback in flight may be writing blocks a punch frees.
+            let _writeback = self.writeback.lock();
+            if kind != 0 {
+                self.zero_range(offset, end.min(old_size))?;
+            }
+            let reserved = match kind {
+                FALLOC_FL_PUNCH_HOLE => 0,
+                _ => self.reserve_holes(pages.clone())?,
+            };
+            let changed = self.shared.change(|fs| {
+                let raw = match kind {
+                    0 => fs.fallocate(self.ino, offset, len, keep_size, now),
+                    FALLOC_FL_PUNCH_HOLE => fs.punch(self.ino, offset, len, now),
+                    _ => {
+                        // Whole blocks become unwritten, which read as zeros.
+                        if !whole.is_empty() {
+                            let bytes = (whole.end - whole.start) * PAGE;
+                            fs.punch(self.ino, whole.start * PAGE, bytes, now)?;
+                        }
+                        fs.fallocate(self.ino, offset, len, keep_size, now)
+                    }
+                }?;
+                self.changed(fs, raw, true);
+                Ok(())
+            });
+            self.shared.unreserve(reserved);
+            changed?;
+            if kind != 0 && !whole.is_empty() {
+                // A reader may have read what was there before the change.
+                self.pages.remove(whole);
+            }
             if !keep_size {
                 self.size.fetch_max(end, Ordering::AcqRel);
             }
-            self.changed(&fs, raw, true);
-            drop(fs);
             // Pages waiting for blocks in the range have them now.
-            if mode & !FALLOC_FL_KEEP_SIZE != FALLOC_FL_PUNCH_HOLE {
-                self.forget_delayed(offset / PAGE..end.div_ceil(PAGE));
+            if kind != FALLOC_FL_PUNCH_HOLE {
+                self.forget_delayed(pages);
             }
         }
         self.shared.after_change();
@@ -2193,16 +2448,14 @@ impl Inode for Node {
             uid: node.uid,
             gid: node.gid,
         };
-        let (raw, sequence) = {
+        self.shared.room_for_names()?;
+        let child = {
             let mut fs = self.shared.fs.write();
             let raw = fs.create(self.ino, name, new, now()).map_err(report)?;
             self.shared.refresh(&fs, self.ino);
-            (raw, sequence_value(fs.running_sequence()))
+            Node::insert(&self.shared, &fs, raw)
         };
-        self.names.lock().insert(name.to_vec(), Some(raw.ino));
-        let child = Node::insert(&self.shared, raw);
-        child.changed.store(sequence, Ordering::Release);
-        child.data_changed.store(sequence, Ordering::Release);
+        self.names.lock().insert(name.to_vec(), Some(child.ino));
         self.shared.after_change();
         Ok(child)
     }
@@ -2211,6 +2464,7 @@ impl Inode for Node {
         self.dir()?;
         self.shared.writable()?;
         let target = self.of(inode)?;
+        self.shared.room_for_names()?;
         {
             let mut fs = self.shared.fs.write();
             let raw = fs.link(self.ino, name, target.ino, now()).map_err(report)?;
@@ -2270,6 +2524,10 @@ impl Inode for Node {
             RenameMode::NoReplace => ext4::Rename::NoReplace,
             RenameMode::Exchange => ext4::Rename::Exchange,
         };
+        self.shared.room_for_names()?;
+        if mode == RenameMode::Replace {
+            self.write_back_source(old_name, target, new_name)?;
+        }
         {
             let mut fs = self.shared.fs.write();
             let moved = fs

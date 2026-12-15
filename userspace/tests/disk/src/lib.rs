@@ -169,6 +169,7 @@ pub mod device {
         pub read_sectors: u64,
         pub writes: u64,
         pub write_sectors: u64,
+        pub flushes: u64,
     }
 
     /// The device that holds `path`, as its `(major, minor)`.
@@ -177,6 +178,12 @@ pub mod device {
         let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
         let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
         (major, minor)
+    }
+
+    /// The whole disk the partition `device` is on, which flushes count
+    /// for: a virtio disk has 16 minors.
+    pub fn whole((major, minor): (u64, u64)) -> (u64, u64) {
+        (major, minor & !15)
     }
 
     /// The counters `/proc/diskstats` shows for `device` now.
@@ -199,6 +206,7 @@ pub mod device {
                 read_sectors: field(5),
                 writes: field(7),
                 write_sectors: field(9),
+                flushes: field(18),
             };
         }
         fail(format!("/proc/diskstats has no line for device {device:?}"))

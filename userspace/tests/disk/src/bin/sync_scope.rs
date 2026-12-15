@@ -3,15 +3,17 @@
 //! journal, not the data another file holds dirty, and `fdatasync` after
 //! an overwrite writes the data alone, with no journal commit. Writeback
 //! the kernel starts on its own can land inside a count, so each count
-//! gets a few tries. The files stay under `/written/scope` with a manifest
+//! gets a few tries. The other way around, `fdatasync` flushes the disk's
+//! cache after a direct overwrite that left nothing to write, and `fsync`
+//! commits a mode changed before the caches were dropped. The files stay under `/written/scope` with a manifest
 //! xtask checks on the host.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 
 use cases::fail;
-use disk::device;
+use disk::device::{self, Aligned, O_DIRECT};
 use disk::written::{finish, must, write_new, Model, Rng, PAGE};
 
 const ROOT: &str = "/written/scope";
@@ -90,11 +92,66 @@ fn overwrite(model: &mut Model, rng: &mut Rng) {
     });
 }
 
+/// `fdatasync` after a direct overwrite of blocks the file has writes
+/// nothing, but the data may still sit in the disk's cache.
+fn direct_overwrite(model: &mut Model, rng: &mut Rng) {
+    let disk = device::whole(device::of(ROOT));
+    let path = format!("{ROOT}/direct");
+    let file = must(
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .custom_flags(O_DIRECT)
+            .open(&path),
+        "opening with O_DIRECT",
+    );
+    let mut data = Aligned::from(&rng.bytes(4 * PAGE));
+    must(file.write_all_at(&data, 0), "writing");
+    must(file.sync_all(), "fsync");
+    data[PAGE..2 * PAGE].copy_from_slice(&rng.bytes(PAGE));
+    must(
+        file.write_all_at(&data[PAGE..2 * PAGE], PAGE as u64),
+        "overwriting",
+    );
+    model.insert(path, data.to_vec());
+    let before = device::counters(disk);
+    must(file.sync_data(), "fdatasync");
+    if device::counters(disk).flushes == before.flushes {
+        fail("fdatasync after a direct overwrite flushed nothing");
+    }
+}
+
+/// A change of the inode alone is committed by `fsync` through a
+/// descriptor opened after the kernel dropped the inode from memory.
+fn forgotten(model: &mut Model, rng: &mut Rng) {
+    let disk = device::of(ROOT);
+    let path = format!("{ROOT}/forgotten");
+    write_new(model, path.clone(), rng.bytes(PAGE));
+    // SAFETY: a plain call.
+    unsafe { sync() };
+    let before = device::counters(disk);
+    must(
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)),
+        "chmod",
+    );
+    must(
+        fs::write("/proc/sys/vm/drop_caches", "3"),
+        "dropping caches",
+    );
+    let file = must(OpenOptions::new().read(true).open(&path), "opening again");
+    must(file.sync_all(), "fsync");
+    if device::counters(disk).write_sectors == before.write_sectors {
+        fail("fsync left a mode changed before drop_caches in memory");
+    }
+}
+
 fn main() {
     let mut rng = Rng(0x0073_636f_7065);
     let mut model = Model::new();
     must(fs::create_dir_all(ROOT), "creating /written/scope");
     other_dirty(&mut model, &mut rng);
     overwrite(&mut model, &mut rng);
+    direct_overwrite(&mut model, &mut rng);
+    forgotten(&mut model, &mut rng);
     finish(&model, ROOT);
 }
