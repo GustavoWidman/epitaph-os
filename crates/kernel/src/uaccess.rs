@@ -39,7 +39,8 @@ enum Resolve {
 /// The bytes `copy` moved before the first it could not reach, out of
 /// `len`. `copy(done, bytewise)` copies from byte `done` on, a byte at a
 /// time when `bytewise`, which finds the exact end of what is reachable
-/// once a fault does not resolve.
+/// once a fault does not resolve. One that did resolve may come back: a
+/// `fork` of another thread can make the page copy-on-write again first.
 fn run(
     len: usize,
     resolve: &mut dyn FnMut(VirtAddr) -> bool,
@@ -47,7 +48,6 @@ fn run(
 ) -> usize {
     let mut done = 0;
     let mut bytewise = false;
-    let mut last_fault = None;
     loop {
         let copied = copy(done, bytewise);
         done = len - copied.left;
@@ -59,15 +59,13 @@ fn run(
             "a user copy faulted on kernel address {:#x}",
             copied.fault
         );
-        if last_fault != Some(copied.fault) && resolve(VirtAddr::new(copied.fault)) {
-            last_fault = Some(copied.fault);
+        if resolve(VirtAddr::new(copied.fault)) {
             continue;
         }
         if bytewise {
             return done;
         }
         bytewise = true;
-        last_fault = None;
     }
 }
 
@@ -126,7 +124,11 @@ pub fn copy_to_user_partial(dst: u64, src: &[u8]) -> usize {
     )
 }
 
-fn copy_to_user_with(dst: u64, src: &[u8], resolve: &mut dyn FnMut(VirtAddr) -> bool) -> usize {
+pub(crate) fn copy_to_user_with(
+    dst: u64,
+    src: &[u8],
+    resolve: &mut dyn FnMut(VirtAddr) -> bool,
+) -> usize {
     let len = src.len();
     if len == 0 || !user_range(dst, len) {
         return 0;

@@ -2,9 +2,11 @@
 //! CPU: a fault inside one resolves as a fault from user mode would, or
 //! ends the copy at the first byte out of reach.
 
+use alloc::vec::Vec;
+
 use super::{check, Test, TestResult};
 use crate::{
-    mm::user::{self, AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
+    mm::user::{self, Access, AddressSpace, Backing, Placement, Protection, Sharing, VmaName},
     mm::{VirtAddr, PAGE_SIZE},
     uaccess,
 };
@@ -17,6 +19,7 @@ pub(super) const TESTS: &[Test] = &[
     ("read_only", read_only),
     ("no_access", no_access),
     ("copy_on_write", copy_on_write),
+    ("forks_during_copy", forks_during_copy),
 ];
 
 /// Runs `test` with `space` loaded on this CPU.
@@ -153,4 +156,29 @@ fn copy_on_write() -> TestResult {
         bytes == *b"parent",
         "a copy after fork reached the other address space",
     )
+}
+
+/// A copy gets through even when other threads fork each time it has made
+/// the page writable, before it stores.
+fn forks_during_copy() -> TestResult {
+    let mut space = new_space()?;
+    let base = map(&mut space, 1, RW)?;
+    space
+        .copy_to_user(VirtAddr::new(base), b"before")
+        .map_err(|_| "writing the page failed")?;
+    let mut children = Vec::from([space.fork().map_err(|_| "fork failed")?]);
+    loaded(space, |mm| {
+        let mut resolve = |address| {
+            let resolved = mm.handle_fault(address, Access::Write).is_ok();
+            if children.len() < 5 {
+                children.extend(mm.fork());
+            }
+            resolved
+        };
+        check(
+            uaccess::copy_to_user_with(base, b"after!", &mut resolve) == 6,
+            "a copy gave up on a page that forks kept copy-on-write",
+        )?;
+        check(children.len() == 5, "the page was not shared again")
+    })
 }
