@@ -230,7 +230,7 @@ pub fn watch_closes(files: &FdTable) {
 pub fn has_type(name: &[u8]) -> bool {
     matches!(
         name,
-        b"tmpfs" | b"ramfs" | b"sysfs" | b"devpts" | b"proc" | b"cgroup2" | b"devtmpfs"
+        b"tmpfs" | b"ramfs" | b"sysfs" | b"devpts" | b"proc" | b"cgroup2" | b"mqueue" | b"devtmpfs"
     )
 }
 
