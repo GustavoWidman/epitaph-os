@@ -13,7 +13,7 @@ use spin::Once;
 use crate::{
     acpi::{self, EcamWindow},
     irq::Msi,
-    kprintln,
+    log,
     mm::{paging::map_mmio, PhysAddr},
     mmio,
     sync::IrqSpinLock,
@@ -52,7 +52,10 @@ pub fn init(rsdp: u64) {
     let windows = match acpi::ecam_windows(rsdp) {
         Ok(windows) => windows,
         Err(err) => {
-            kprintln!("Epitaph has no PCI: cannot read the ACPI MCFG: {err:?}");
+            log!(
+                Warning,
+                "Epitaph has no PCI: cannot read the ACPI MCFG: {err:?}"
+            );
             Vec::new()
         }
     };

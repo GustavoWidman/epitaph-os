@@ -13,7 +13,7 @@ use core::{
 };
 
 use crate::{
-    kprintln,
+    log,
     sched::{self, WaitQueue},
     sync::SpinLock,
 };
@@ -77,7 +77,10 @@ pub fn watch(driver: Arc<dyn Watched>) {
         watched.len() == 1
     };
     if first && sched::spawn("block-watchdog", run).is_err() {
-        kprintln!("Epitaph cannot watch for disk timeouts: no memory for a thread");
+        log!(
+            Error,
+            "Epitaph cannot watch for disk timeouts: no memory for a thread"
+        );
     }
 }
 

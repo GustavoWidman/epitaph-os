@@ -13,7 +13,7 @@ use virtio::Segment;
 use super::{credit, mix, seeded};
 use crate::{
     irq::{self, Handler},
-    kprintln,
+    log,
     pci::Function,
     percpu,
     sync::IrqSpinLock,
@@ -55,7 +55,7 @@ pub fn probe(function: Function) {
             DEVICE.call_once(|| device);
             refresh();
         }
-        Err(err) => kprintln!("Epitaph virtio-rng {address}: {err}"),
+        Err(err) => log!(Warning, "Epitaph virtio-rng {address}: {err}"),
     }
 }
 

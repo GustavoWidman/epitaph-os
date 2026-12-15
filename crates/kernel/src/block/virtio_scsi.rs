@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     irq::{self, Handler},
-    kprintln,
+    log,
     mm::PAGE_SIZE,
     pci::Function,
     percpu,
@@ -82,7 +82,7 @@ pub fn matches(function: &Function) -> bool {
 pub fn probe(function: Function) {
     let address = function.address;
     if let Err(err) = setup(function) {
-        kprintln!("Epitaph virtio-scsi {address}: {err}");
+        log!(Error, "Epitaph virtio-scsi {address}: {err}");
     }
 }
 
@@ -374,7 +374,7 @@ impl Host {
                     continue;
                 }
                 if let Err(why) = self.add_unit(address(target, lun), config) {
-                    kprintln!("Epitaph scsi target {target} unit {lun}: {why}");
+                    log!(Warning, "Epitaph scsi target {target} unit {lun}: {why}");
                 }
             }
         }
@@ -649,7 +649,7 @@ impl Host {
                 }
             }
             Err(why) => {
-                kprintln!("Epitaph virtio-scsi is gone: {why}");
+                log!(Critical, "Epitaph virtio-scsi is gone: {why}");
                 for queue in self.queues() {
                     let failed = {
                         let mut queue = queue.lock();
@@ -680,7 +680,10 @@ impl Watched for Host {
             }
         }
         if late {
-            kprintln!("Epitaph virtio-scsi: a command timed out; resetting");
+            log!(
+                Warning,
+                "Epitaph virtio-scsi: a command timed out; resetting"
+            );
             self.reset(expired);
         }
         self.queues()
@@ -718,8 +721,7 @@ impl Command {
                 };
                 if !ok {
                     let [_, target, high, low, ..] = self.unit;
-                    kprintln!(
-                        "Epitaph scsi target {target} unit {}: {op:?} failed: {:?}, {} bytes left, command {:02x?}",
+                    log!(Error, "Epitaph scsi target {target} unit {}: {op:?} failed: {:?}, {} bytes left, command {:02x?}",
                         u16::from_be_bytes([high & 0x3f, low]),
                         answer.outcome,
                         answer.residual,

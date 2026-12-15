@@ -34,7 +34,7 @@ use cgroup::{
 use super::with_tree;
 use crate::{
     fs::ext4,
-    kprintln,
+    log,
     mm::{frame, PhysAddr, PAGE_SIZE},
     percpu,
     process::{
@@ -1004,7 +1004,8 @@ fn end_one(short: Short) -> Room {
         Short::Group(_) => format_args!("{path} is at its limit"),
         Short::Machine => format_args!("the machine is out of it"),
     };
-    kprintln!(
+    log!(
+        Error,
         "Epitaph memory: {why}, ending process {} \"{}\" with {kib} KiB",
         victim.pid(),
         String::from_utf8_lossy(&name),

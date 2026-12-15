@@ -17,7 +17,7 @@ use core::{
 use crate::{
     acpi::Madt,
     arch::{CurrentArch, Platform},
-    kprintln,
+    kprintln, log,
     mm::stack::{KernelStack, TASK_STACK_PAGES},
     percpu::{self, PerCpu, MAX_CPUS},
     sched, time,
@@ -67,7 +67,11 @@ pub fn start_secondary_cpus(madt: &Madt) {
             continue;
         }
         if listed == MAX_CPUS {
-            kprintln!("Epitaph cpu limit reached: {} CPUs listed", madt.cpus.len());
+            log!(
+                Warning,
+                "Epitaph cpu limit reached: {} CPUs listed",
+                madt.cpus.len()
+            );
             break;
         }
         listed += 1;
@@ -87,7 +91,10 @@ pub fn listed_cpus() -> usize {
 /// Starts one CPU as number `id`, and reports whether it came up.
 fn start(id: usize, hardware_id: u64) -> bool {
     let fail = |reason: &str| {
-        kprintln!("Epitaph cpu {id} failed hardware_id={hardware_id:#x}: {reason}");
+        log!(
+            Error,
+            "Epitaph cpu {id} failed hardware_id={hardware_id:#x}: {reason}"
+        );
         false
     };
     let Ok(stack) = KernelStack::new(TASK_STACK_PAGES) else {

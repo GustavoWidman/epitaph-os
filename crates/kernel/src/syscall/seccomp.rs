@@ -7,7 +7,7 @@ use bpf::{Program, SeccompData};
 use super::{filter::Listing, Result};
 use crate::{
     arch::{TrapFrame, UserFrame},
-    kprintln,
+    log,
     process::{
         self, current,
         seccomp::{self, Action, Mode, Refusal},
@@ -180,6 +180,9 @@ fn report(number: u32, what: &str) {
     }
     if LINES.fetch_add(1, Ordering::Relaxed) < PER_SECOND {
         let pid = current().process().pid();
-        kprintln!("Epitaph seccomp pid={pid} system call {number} {what}");
+        log!(
+            Notice,
+            "Epitaph seccomp pid={pid} system call {number} {what}"
+        );
     }
 }
