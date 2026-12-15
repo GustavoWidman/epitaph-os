@@ -60,14 +60,25 @@ The time includes mounting the root in the initramfs and NixOS's activation, whi
 
 ## The service manager
 
-[architecture.md](architecture.md#the-service-manager) describes how it works. A setting it knows and does not apply is named once for each unit in the log, when the unit first starts, and by `systemctl status` in the line `Not applied`. For the units of this configuration that is mostly the sandboxing that needs namespaces:
+[architecture.md](architecture.md#the-service-manager) describes how it works. A setting it knows and does not apply is named once for each unit in the log, when the unit first starts, and by `systemctl status` in the line `Not applied`. The sandbox that nixpkgs gives nginx and the rest applies whole. In the unit files of this configuration these are left:
 
-- files: `PrivateTmp`, `PrivateDevices`, `PrivateMounts`, `ProtectSystem`, `ProtectHome`, `ProtectProc`, `ProcSubset`, `ReadWritePaths`, `DevicePolicy`, `DeviceAllow`
-- kernel: `ProtectClock`, `ProtectControlGroups`, `ProtectHostname`, `ProtectKernelLogs`, `ProtectKernelModules`, `ProtectKernelTunables`
-- processes: `PrivateUsers`, `PrivateNetwork`, `RestrictNamespaces`, `RestrictAddressFamilies`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `MemoryDenyWriteExecute`, `IPAddressDeny`, `RemoveIPC`
+- what systemd keeps with BPF programs on a cgroup: `DevicePolicy`, `DeviceAllow`, `IPAddressDeny`
 - resources: `MemoryPressureWatch`
 - logins and terminals: `PAMName`, `UtmpIdentifier`, `TTYVTDisallocate`
-- sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `CoredumpReceive`
+- sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `CoredumpReceive`, `LogExtraFields`
+
+A unit of another configuration may also name `RestrictFileSystems` and `PrivateBPF`, which need BPF too, `SystemCallLog` and `NUMAPolicy`. One that asks for a disk image as its root or part of it, for encrypted credentials, `PrivateUsers=managed`, `LogNamespace`, or a label of SELinux, AppArmor or Smack does not load.
+
+The sandbox costs a start little. From the fork to the program, the best of four medians of 15 starts with release kernels on aarch64, under Apple's hypervisor with 4 CPUs:
+
+| Settings | Epitaph | Linux |
+| --- | --- | --- |
+| none | 60 µs | 90 µs |
+| those about files that nginx has | 360 µs | 601 µs |
+| those about system calls that nginx has | 97 µs | 250 µs |
+| all of nginx's | 387 µs | 641 µs |
+
+`services::bench` measures them.
 
 `cargo test -p unit --test nixos` with `NIXOS_UNITS` set to the `etc/systemd/system` of a built system loads every unit file in it, fails on a key the manager does not know, and prints those it does not apply.
 
