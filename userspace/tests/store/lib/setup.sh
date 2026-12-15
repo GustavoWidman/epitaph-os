@@ -24,9 +24,29 @@ substituters =
 experimental-features = nix-command
 CONF
     nix-store --load-db < /nix/registration
-    for command in bash ls unshare bwrap runc crun ip liburing-tests nix; do
+    for command in bash ls unshare bwrap runc crun ip iperf3 wireguard-go wg liburing-tests \
+        nix; do
         ln -s $(package $command) /nix/var/nix/gcroots/$command
     done
 fi
 # Fails unless `$2`, what `$1` gave, is `$3`.
 is() { [ "$2" = "$3" ] || fail "$1 gave '$2', not '$3'"; }
+# Sends for a second from namespace `$1` to the iperf3 that namespace `$2` has
+# at `$3`, with the options that follow `$4`, and prints the throughput as
+# `bench <$4> <value> MiB/s` to the console. The number is not judged.
+stream() {
+    local from=$1 to=$2 address=$3 name=$4 result
+    shift 4
+    mkdir -p /run
+    ip netns exec $to iperf3 --server --one-off --daemon --bind $address \
+        --pidfile /run/iperf3-$to || fail "no iperf3 in $to"
+    for i in $(seq 50); do
+        [ -z "$(ip netns exec $to ss -Htln sport = 5201)" ] || break
+        sleep 0.1
+    done
+    result=$(ip netns exec $from iperf3 --client $address --time 1 --format M "$@") \
+        || fail "$name: $result"
+    result=$(echo "$result" | sed -n 's/.* \([0-9.]*\) MBytes\/sec .*receiver/\1/p')
+    [ -n "$result" ] || fail "$name moved nothing"
+    echo "bench $name $result MiB/s" > /dev/console
+}

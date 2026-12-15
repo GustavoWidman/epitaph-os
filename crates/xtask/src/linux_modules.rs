@@ -14,8 +14,8 @@ use crate::utils::{path_as_str, required_env};
 /// of virtio, the drivers of every disk a test boots from and ext4; and for
 /// the network boot, which boots the same initramfs, the virtio network
 /// driver and the packet sockets DHCP uses; and for the store boot the
-/// pairs of interfaces and the overlays containers use.
-pub(crate) const DISK: [&str; 10] = [
+/// interfaces and overlays of containers and tunnels, and what lists sockets.
+pub(crate) const DISK: [&str; 15] = [
     "virtio_pci",
     "virtio_blk",
     "virtio_scsi",
@@ -26,6 +26,11 @@ pub(crate) const DISK: [&str; 10] = [
     "af_packet",
     "veth",
     "overlay",
+    "bridge",
+    "8021q",
+    "tun",
+    "tcp_diag",
+    "udp_diag",
 ];
 /// What the user boot loads: the packet sockets its tests open, the interfaces
 /// they make, the overlays they mount, and what lists sockets.
