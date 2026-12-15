@@ -253,6 +253,8 @@ pub enum Notice {
 struct State {
     life: Life,
     notice: Option<Notice>,
+    /// It ended with a parent that reaps no zombies, so no wait finds it.
+    alone: bool,
 }
 
 struct Family {
@@ -379,6 +381,7 @@ impl Process {
             state: IrqSpinLock::new(State {
                 life: Life::Running,
                 notice: None,
+                alone: false,
             }),
             pending: IrqSpinLock::new(Pending::default()),
             child_events: WaitQueue::new(),

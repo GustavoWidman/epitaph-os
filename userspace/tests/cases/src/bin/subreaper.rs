@@ -145,21 +145,24 @@ fn unheard_orphan() {
     subreaper("one that ignores SIGCHLD", || {
         let [orphan] = shared::<1>();
         sys::set_handler(SIGCHLD, SIG_IGN, 0);
-        leaves(
-            || {
-                sys::set_handler(SIGCHLD, SIG_DFL, 0);
-                7
-            },
-            |pid| {
-                orphan.store(pid as u64, std::sync::atomic::Ordering::Relaxed);
-            },
-        );
-        expect(reap(0), Err(ECHILD), "a wait for children that end alone");
-        let pid = orphan.load(std::sync::atomic::Ordering::Relaxed);
-        // Linux lets the wait go on before it gives up the id.
-        until("the orphan to be gone", || {
-            call(Sys::kill, [pid, 0]) == Err(ESRCH)
-        });
+        // The wait runs into the end of either at any point of it.
+        for _ in 0..100 {
+            leaves(
+                || {
+                    sys::set_handler(SIGCHLD, SIG_DFL, 0);
+                    7
+                },
+                |pid| {
+                    orphan.store(pid as u64, std::sync::atomic::Ordering::Relaxed);
+                },
+            );
+            expect(reap(0), Err(ECHILD), "a wait for children that end alone");
+            let pid = orphan.load(std::sync::atomic::Ordering::Relaxed);
+            // Linux lets the wait go on before it gives up the id.
+            until("the orphan to be gone", || {
+                call(Sys::kill, [pid, 0]) == Err(ESRCH)
+            });
+        }
     });
 }
 
