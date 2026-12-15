@@ -12,7 +12,7 @@ use super::{Entry, Table};
 use crate::{
     block,
     fs::{self, devpts},
-    inet, mm, percpu,
+    inet, locks, mm, percpu,
     process::{self, current},
     random, sched, time, uts,
 };
@@ -29,6 +29,7 @@ pub(super) static ROOT: Table = Table {
         ("diskstats", Entry::File(diskstats)),
         ("filesystems", Entry::File(filesystems)),
         ("loadavg", Entry::File(loadavg)),
+        ("locks", Entry::File(locks::table)),
         ("meminfo", Entry::File(meminfo)),
         ("mounts", Entry::File(mounts)),
         ("net", Entry::Dir(&NET)),

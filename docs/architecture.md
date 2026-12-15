@@ -202,6 +202,8 @@ procfs keeps no state: each file is written whole from the current state of the 
 
 `memfd_create` makes a regular file in a tmpfs that is mounted nowhere, so its pages are the page cache and map shared like any tmpfs file; its `/proc` link reads `/memfd:<name> (deleted)`. A tmpfs regular file carries `F_SEAL_*` seals, which `F_ADD_SEALS` adds to a memfd made with `MFD_ALLOW_SEALING`; every other file starts sealed with `F_SEAL_SEAL`. Shrink, grow, write, future-write and exec seals refuse the change they name with `EPERM`. Each shared mapping that may write the file holds a count on it: `F_SEAL_WRITE` fails with `EBUSY` while the count is not zero, and a write-sealed file maps shared only read-only, never to be made writable by `mprotect`.
 
+Advisory locks live in `locks.rs`, in a table by inode that has an entry only while something holds or awaits a lock on the file. `vfs::Locks` keeps the ranges of one file in the order of their first byte and splits, merges and converts them without knowing who the owners are. An open file description owns what `flock` and `F_OFD_SETLK` take, a descriptor table owns what `F_SETLK` takes, and the two kinds do not see each other. The first lock a description or a table takes sets the hook that gives its locks up, so closing a file nobody locked costs one load. A waiter for a record lock enters a list of who waits for whom, and one that would close a circle gets `EDEADLK` instead. `/proc/locks` lists the holders.
+
 A file without a path, such as a pipe end, still has an inode for `fstat` and `statx` on its descriptor: a pipe is a FIFO with mode 0600 and the inode number its `/proc` link shows. glibc programs stat their standard streams before they use them.
 
 ## PCI and virtio

@@ -3,8 +3,8 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{
-    AtFlags, Errno, FcntlCmd, Ioctl, Iovec, MemfdFlags, OpenFlags, Personality, Pod, Seals, Stat,
-    AT_FDCWD,
+    AtFlags, Errno, FcntlCmd, Flock, Ioctl, Iovec, MemfdFlags, OpenFlags, Personality, Pod, Seals,
+    Stat, AT_FDCWD,
 };
 use cred::Capability;
 use vfs::{Access, FileType, OpenFile, Whence};
@@ -12,6 +12,7 @@ use vfs::{Access, FileType, OpenFile, Whence};
 use super::{read_path, with_caller, Result};
 use crate::{
     fs::vfs,
+    locks,
     process::{self, current},
     uaccess,
 };
@@ -462,8 +463,24 @@ pub fn fcntl(personality: Personality, fd: i32, cmd: u32, arg: u64) -> Result {
             file.set_status_flags(flags);
             Ok(0)
         }
+        command @ (FcntlCmd::F_GETLK
+        | FcntlCmd::F_SETLK
+        | FcntlCmd::F_SETLKW
+        | FcntlCmd::F_OFD_GETLK
+        | FcntlCmd::F_OFD_SETLK
+        | FcntlCmd::F_OFD_SETLKW) => {
+            let flock: Flock = uaccess::read(arg)?;
+            if let Some(answer) = locks::fcntl(&files, fd, command, &flock)? {
+                uaccess::write(arg, &answer)?;
+            }
+            Ok(0)
+        }
         _ => Err(Errno::EINVAL),
     }
+}
+
+pub fn flock(fd: i32, operation: u32) -> Result {
+    locks::flock(&*file(fd)?, operation)
 }
 
 /// Every seal `F_ADD_SEALS` knows.

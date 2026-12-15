@@ -20,6 +20,7 @@ pub mod futex;
 pub mod inet;
 pub mod initrd;
 pub mod irq;
+pub mod locks;
 pub mod mm;
 pub mod pci;
 pub mod percpu;
