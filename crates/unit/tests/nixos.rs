@@ -26,6 +26,11 @@ impl Files for Disk {
         let target = std::fs::read_link(Path::new(path)).ok()?;
         Some(target.to_string_lossy().into_owned())
     }
+
+    /// The directory stays as it is.
+    fn stamp(&self, _path: &str) -> u128 {
+        0
+    }
 }
 
 #[test]

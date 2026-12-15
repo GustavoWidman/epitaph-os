@@ -5,6 +5,7 @@ pub mod world;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use unit::config::Unit;
@@ -92,6 +93,12 @@ impl Files for Tree {
             Node::Link(target) => Some(target.clone()),
             Node::File(_) => None,
         }
+    }
+
+    fn stamp(&self, path: &str) -> u128 {
+        let mut hasher = DefaultHasher::new();
+        self.list(path).hash(&mut hasher);
+        hasher.finish().into()
     }
 }
 

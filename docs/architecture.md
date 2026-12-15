@@ -326,6 +326,8 @@ The program around it is one thread on `epoll`. It forks for each `Exec` line, a
 
 The processes of a unit are those of its cgroup, which the manager makes under `/sys/fs/cgroup` inside the groups of its slices. `populated` in `cgroup.events` says when the last is gone and `cgroup.kill` ends them all at once, so a process that leaves its session and loses its parent still ends with its service.
 
+A unit's files are read when something first asks for the unit, with whatever has been written since the manager last looked at the directories, and again at `systemctl daemon-reload`, which answers once the new settings hold.
+
 Sockets are opened before the services they belong to and handed over as `LISTEN_FDS`, or one instance is started per connection with `Accept=yes`. Services of `Type=notify` report over `NOTIFY_SOCKET`, where the sender's credentials decide whose message it is, and may leave descriptors with the manager that survive a restart.
 
 Output of services, `/dev/log`, journald's native socket and the manager's own messages go to one log in memory, of 8 MiB at most, with the oldest dropped first. A unit that logs more than 10,000 messages in 30 seconds, or what `LogRateLimitIntervalSec=` and `LogRateLimitBurst=` say, has the rest counted and dropped. `journalctl` asks the manager, so only root reads the log, and nothing of it outlives the boot. The console shows errors of the manager; `systemd.show_status` on the kernel's command line adds what it starts and stops, and `systemd.journald.forward_to_console` the whole log.

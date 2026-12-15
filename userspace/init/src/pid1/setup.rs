@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use unit::file;
 use unit::generate::{self, Generated};
@@ -270,5 +271,13 @@ impl Files for Disk {
     fn link(&self, path: &str) -> Option<String> {
         let target = fs::read_link(path).ok()?;
         Some(target.to_string_lossy().into_owned())
+    }
+
+    fn stamp(&self, path: &str) -> u128 {
+        let changed = fs::metadata(path).and_then(|metadata| metadata.modified());
+        changed
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |at| at.as_nanos())
     }
 }
