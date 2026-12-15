@@ -71,6 +71,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
                 futex::wake_address(mm, clear_child_tid, 1);
             }
         }
+        thread.seccomp.end();
         thread.finish_vfork();
         let released = {
             let mut resources = thread.resources.lock();

@@ -765,6 +765,15 @@ pub fn has_arrived() -> bool {
     interrupted && !coredump::goes_on(thread)
 }
 
+/// Whether `thread`, which is the caller, is on its way out, which is all
+/// that interrupts some waits.
+pub(super) fn is_killed(thread: &Thread) -> bool {
+    thread
+        .exit_requested
+        .load(core::sync::atomic::Ordering::Acquire)
+        || is_ending(thread.process())
+}
+
 /// Whether a signal is pending that `thread` does not block.
 fn deliverable(thread: &Thread) -> bool {
     let (mask, own) = thread.with_signals(|signals| (signals.mask, signals.pending.set()));
