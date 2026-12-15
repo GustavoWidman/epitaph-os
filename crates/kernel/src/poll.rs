@@ -7,11 +7,11 @@
 //! file itself, or an `epoll` interest. A task watches with itself, so a
 //! wait allocates nothing once its head has room for it.
 
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use abi::Errno;
-use vfs::{same_watcher, PollEvents, PollHead, Watcher};
+use vfs::{PollEvents, PollHead, Watcher, Watchers};
 
 use crate::{
     percpu,
@@ -33,20 +33,15 @@ pub const ALWAYS: PollEvents = PollEvents(PollEvents::ERR.0 | PollEvents::HUP.0)
 /// call its own ring again and again.
 pub const BY_RING: PollEvents = PollEvents(1 << 27);
 
-struct Entry {
-    watcher: Arc<dyn Watcher>,
-    events: PollEvents,
-}
-
 /// The watchers of one file.
 pub struct Head {
-    watchers: IrqSpinLock<Vec<Entry>>,
+    watchers: IrqSpinLock<Watchers>,
 }
 
 impl Head {
     pub const fn new() -> Head {
         Head {
-            watchers: IrqSpinLock::new(Vec::new()),
+            watchers: IrqSpinLock::new(Watchers::new()),
         }
     }
 
@@ -59,10 +54,8 @@ impl Head {
             // the depth are the caller's.
             let depth = &percpu::this().echoes.depth;
             depth.store(depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-            for entry in watchers.iter() {
-                if entry.events.intersects(events) {
-                    entry.watcher.clone().wake(events);
-                }
+            for watcher in watchers.of(events) {
+                watcher.clone().wake(events);
             }
             depth.store(depth.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
         }
@@ -202,14 +195,11 @@ impl Default for Head {
 
 impl PollHead for Head {
     fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
-        let events = events | ALWAYS;
-        self.watchers.lock().push(Entry { watcher, events });
+        self.watchers.lock().add(watcher, events | ALWAYS);
     }
 
     fn unwatch(&self, watcher: &Arc<dyn Watcher>) {
-        self.watchers
-            .lock()
-            .retain(|entry| !same_watcher(&entry.watcher, watcher));
+        self.watchers.lock().remove(watcher);
     }
 }
 

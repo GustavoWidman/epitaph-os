@@ -27,6 +27,7 @@ mod idmap;
 mod initramfs;
 mod inode;
 pub mod inotify;
+mod line;
 mod lock;
 mod mount;
 mod mount_ns;
@@ -55,6 +56,7 @@ pub use self::inode::{
     FsStats, Handle, Host, Inode, Metadata, NewNode, NodeKind, RenameMode, SetAttr, TimeSet,
     WriteAt, S_ISGID, S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
+pub use self::line::{Line, Watchers};
 pub use self::lock::{Lock, LockKind, Locks, Span, LAST_BYTE};
 pub use self::mount::MountFlags;
 pub use self::mount_ns::{MountNs, NewMount};
