@@ -119,7 +119,7 @@ const HANGUP: PollEvents = PollEvents(
         | PollEvents::HUP.0,
 );
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Stream,
     Datagram,
@@ -165,8 +165,9 @@ pub enum Address {
 enum Key {
     /// The socket inode's address, which the bound socket keeps alive.
     Inode(usize),
-    /// An abstract name, in the network namespace of this number.
-    Abstract(u32, Vec<u8>),
+    /// An abstract name, in the network namespace of this number. Sockets of
+    /// each kind have names of their own.
+    Abstract(u32, Kind, Vec<u8>),
 }
 
 static NAMES: IrqSpinLock<BTreeMap<Key, Weak<Socket>>> = IrqSpinLock::new(BTreeMap::new());
@@ -378,7 +379,7 @@ impl Socket {
 
     /// The key of the abstract name `name`.
     fn abstract_key(&self, name: &[u8]) -> Key {
-        Key::Abstract(self.net.origin.inode, name.to_vec())
+        Key::Abstract(self.net.origin.inode, self.kind, name.to_vec())
     }
 
     /// `EPERM` if the Landlock domain of the caller keeps it from a socket
@@ -500,9 +501,6 @@ impl Socket {
 
     /// `connect`: to the socket bound at `target`, found by `find`.
     pub fn connect(&self, target: Arc<Socket>, nonblocking: bool) -> Result<(), Errno> {
-        if target.kind != self.kind {
-            return Err(Errno::EPROTOTYPE);
-        }
         if !self.kind.connected() {
             if target.state.lock().closed {
                 return Err(Errno::ECONNREFUSED);
@@ -1134,6 +1132,9 @@ pub fn find(
     let found = found
         .filter(|socket| !socket.state.lock().closed)
         .ok_or(Errno::ECONNREFUSED)?;
+    if found.kind != from.kind {
+        return Err(Errno::EPROTOTYPE);
+    }
     if matches!(address, Address::Abstract(_)) {
         from.may_reach(&found)?;
     }
