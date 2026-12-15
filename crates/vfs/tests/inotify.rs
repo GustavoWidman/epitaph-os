@@ -72,13 +72,18 @@ fn a_watch_keeps_its_file_until_the_instance_goes() {
 
     let (closed, open) = (instance(2), instance(2));
     let file = Arc::downgrade(world.lookup("/mnt/file").unwrap().inode());
-    for instance in [&closed, &open] {
+    let watch = |instance: &Instance| {
         for name in ["/mnt", "/mnt/file"] {
             let path = world.lookup(name).unwrap();
             instance.watch(&path, WatchMask::IN_OPEN).unwrap();
         }
-    }
+    };
+    watch(&open);
+    let holders = file.strong_count();
+    watch(&closed);
+    assert_eq!(file.strong_count(), holders + 1);
     drop(closed);
+    assert_eq!(file.strong_count(), holders, "a closed instance held on");
     let root = world.lookup("/mnt").unwrap();
     world.vfs.unmount(root, false).unwrap();
     let mut heard = masks(&open);
