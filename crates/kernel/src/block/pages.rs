@@ -10,7 +10,7 @@
 //! last passed it is spared once, and a page nobody else holds or maps is
 //! dropped.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
@@ -21,6 +21,7 @@ use vfs::{Page, PageMap};
 
 use super::{cache::page_address, Completion};
 use crate::{
+    cgroup::memory::{self, Account, Payers},
     mm::{frame, PhysAddr},
     sync::IrqSpinLock,
 };
@@ -43,6 +44,8 @@ pub struct Pages {
     slots: IrqSpinLock<PageMap<Slot>>,
     /// Where reclaim's sweep goes on from.
     hand: AtomicU64,
+    /// The control groups the pages are charged to, for pages of a file.
+    payers: Option<Payers>,
 }
 
 impl Default for Pages {
@@ -56,6 +59,23 @@ impl Pages {
         Pages {
             slots: IrqSpinLock::new(PageMap::new()),
             hand: AtomicU64::new(0),
+            payers: None,
+        }
+    }
+
+    /// The pages of a file, each of which is charged to the control group
+    /// of the process that brings it into memory.
+    pub fn of_file() -> Pages {
+        Pages {
+            payers: Some(Payers::default()),
+            ..Pages::new()
+        }
+    }
+
+    /// Charges `page`, which is new.
+    fn charge(&self, page: &Page) {
+        if let Some(payers) = &self.payers {
+            payers.charge(frame_of(page));
         }
     }
 
@@ -100,13 +120,15 @@ impl Pages {
     /// Claims the empty slot at `index` for `page`, which `done` reads;
     /// `false` if the slot is taken.
     pub fn begin(&self, index: u64, page: &Arc<Page>, done: &Arc<Completion>) -> bool {
+        self.charge(page);
         let slot = Slot::Loading(page.clone(), done.clone());
         self.slots.lock().insert(index, slot)
     }
 
-    /// Puts `page`, which needs no read, in the empty slot at `index`;
-    /// `false` if the slot is taken.
+    /// Puts `page`, which is new and needs no read, in the empty slot at
+    /// `index`; `false` if the slot is taken.
     pub fn insert(&self, index: u64, page: Arc<Page>) -> bool {
+        self.charge(&page);
         self.slots.lock().insert(index, Slot::Ready(page, true))
     }
 
@@ -213,6 +235,53 @@ impl Pages {
         let Some(mut slots) = self.slots.try_lock() else {
             return 0;
         };
+        self.sweep(&mut slots, want, &|_| true, keep)
+    }
+
+    /// Whether some page may be charged to `account` or below it.
+    pub fn has_of(&self, account: &Account) -> bool {
+        self.payers.as_ref().is_some_and(|all| all.has(account))
+    }
+
+    /// Drops up to `want` pages like [`Pages::reclaim`], of those charged
+    /// to `account` or below it. Waits for the lock.
+    pub fn reclaim_of(&self, account: &Account, want: usize, keep: &dyn Fn(u64) -> bool) -> usize {
+        let mine = |page: &Page| memory::is_charged_to(frame_of(page), account);
+        self.sweep(&mut self.slots.lock(), want, &mine, keep)
+    }
+
+    /// Up to `want` pages charged to `account` or below it that a user
+    /// mapping holds, in order, without those that `keep` claims.
+    pub fn mapped_of(
+        &self,
+        account: &Account,
+        want: usize,
+        keep: &dyn Fn(u64) -> bool,
+    ) -> Vec<(u64, Arc<Page>)> {
+        let slots = self.slots.lock();
+        let ready = slots
+            .range(0..u64::MAX)
+            .filter_map(|(index, slot)| match slot {
+                Slot::Ready(page, _) => Some((index, page)),
+                Slot::Loading(..) => None,
+            });
+        ready
+            .filter(|(index, page)| {
+                mapped(page) && memory::is_charged_to(frame_of(page), account) && !keep(*index)
+            })
+            .take(want)
+            .map(|(index, page)| (index, page.clone()))
+            .collect()
+    }
+
+    /// The sweep of [`Pages::reclaim`], over the pages that `wanted` names.
+    fn sweep(
+        &self,
+        slots: &mut PageMap<Slot>,
+        want: usize,
+        wanted: &dyn Fn(&Page) -> bool,
+        keep: &dyn Fn(u64) -> bool,
+    ) -> usize {
         // Twice around at most, one slot at a time, so that it allocates
         // nothing: it may run because an allocation failed.
         let mut cursor = self.hand.load(Ordering::Relaxed);
@@ -229,10 +298,10 @@ impl Pages {
                 break;
             };
             cursor = index + 1;
-            let Some(Slot::Ready(page, used)) = slots.get_mut(index) else {
+            let Some(Slot::Ready(page, used)) = settled(slots, index) else {
                 continue;
             };
-            if core::mem::take(used) {
+            if !wanted(page) || core::mem::take(used) {
                 continue;
             }
             if Arc::strong_count(page) == 1 && !mapped(page) && !keep(index) {
@@ -273,8 +342,11 @@ fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
     Some(slot)
 }
 
+fn frame_of(page: &Page) -> PhysAddr {
+    PhysAddr::new(page_address(page, 0))
+}
+
 /// Whether a user mapping holds the frame of `page` besides the cache.
 fn mapped(page: &Page) -> bool {
-    let frame = PhysAddr::new(page_address(page, 0));
-    frame::page_info(frame).refcount() > 1
+    frame::page_info(frame_of(page)).refcount() > 1
 }

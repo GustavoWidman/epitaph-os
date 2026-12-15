@@ -74,6 +74,7 @@ use crate::{
         pages::{Lookup, Pages},
         Batch, BlockDevice, Completion, Op, Segment, SECTOR_SIZE,
     },
+    cgroup::memory::Account,
     kprintln, process, sched,
     sync::{Mutex, MutexGuard, RwLock, SpinLock},
     time,
@@ -680,6 +681,13 @@ impl Shared {
         dropped + self.device.cache.reclaim(want.saturating_sub(dropped))
     }
 
+    /// The files that may have pages charged to `account` or below it.
+    fn nodes_of(&self, account: &Account) -> Vec<Arc<Node>> {
+        let nodes = self.nodes.lock();
+        let mine = nodes.values().filter(|node| node.pages.has_of(account));
+        mine.cloned().collect()
+    }
+
     /// Stops the flusher, writes everything out, frees every unlinked
     /// inode and marks the disk cleanly unmounted.
     fn shut_down(&self) {
@@ -775,10 +783,65 @@ pub fn reclaim(want: usize) -> usize {
     dropped
 }
 
+/// The mounted filesystems.
+fn mounted() -> Vec<Arc<Shared>> {
+    MOUNTED.lock().iter().filter_map(Weak::upgrade).collect()
+}
+
+/// Drops up to about `want` clean file pages that are charged to `account`
+/// or below it and that no one maps, and returns how many. Waits for spin
+/// locks only.
+pub fn reclaim_of(account: &Account, want: usize) -> usize {
+    let mut dropped = 0;
+    for shared in mounted() {
+        for node in shared.nodes.lock().values() {
+            if dropped >= want {
+                return dropped;
+            }
+            if node.pages.has_of(account) {
+                let keep = |index| node.unsaved.lock().contains(index);
+                dropped += node.pages.reclaim_of(account, want - dropped, &keep);
+            }
+        }
+    }
+    dropped
+}
+
+/// Unmaps up to about `want` clean file pages that are charged to `account`
+/// or below it from every address space, and returns how many. Waits for
+/// spin locks only.
+pub fn unmap_of(account: &Account, want: usize) -> usize {
+    let mut unmapped = 0;
+    for shared in mounted() {
+        for node in shared.nodes_of(account) {
+            if unmapped >= want {
+                return unmapped;
+            }
+            unmapped += node.unmap_of(account, want - unmapped);
+        }
+    }
+    unmapped
+}
+
+/// Writes every file back that has pages charged to `account` or below it.
+pub fn write_back_of(account: &Account) {
+    for shared in mounted() {
+        if shared.read_only.load(Ordering::Relaxed) {
+            continue;
+        }
+        let dirty: Vec<Arc<Node>> = {
+            let dirty = shared.dirty.lock();
+            let mine = dirty.values().filter(|node| node.pages.has_of(account));
+            mine.cloned().collect()
+        };
+        // An error is the file's next `fsync`'s to tell.
+        let _ = shared.write_back_files(&dirty);
+    }
+}
+
 /// Writes back and commits every mounted filesystem, as `sync` asks.
 pub fn sync_all() {
-    let mounted: Vec<Arc<Shared>> = MOUNTED.lock().iter().filter_map(Weak::upgrade).collect();
-    for shared in mounted {
+    for shared in mounted() {
         let _ = shared.sync();
     }
 }
@@ -1269,7 +1332,7 @@ impl Node {
             size: AtomicU64::new(raw.size),
             raw: SpinLock::new(raw),
             mtime: SpinLock::new(None),
-            pages: Pages::new(),
+            pages: Pages::of_file(),
             unsaved: SpinLock::new(Unsaved::default()),
             failed: AtomicBool::new(false),
             delayed: SpinLock::new(PageSet::new()),
@@ -1492,6 +1555,20 @@ impl Node {
     fn drop_clean(&self) -> usize {
         let keep = |index| self.unsaved.lock().contains(index);
         self.pages.reclaim(usize::MAX, &keep)
+    }
+
+    /// Unmaps up to `want` clean pages that are charged to `account` or
+    /// below it wherever they are mapped, and returns how many.
+    fn unmap_of(&self, account: &Account, want: usize) -> usize {
+        let keep = |index| self.unsaved.lock().contains(index);
+        // Holding them, no other page comes to be at their addresses.
+        let pages = self.pages.mapped_of(account, want, &keep);
+        let Some(me) = self.me.upgrade().filter(|_| !pages.is_empty()) else {
+            return 0;
+        };
+        let inode: Arc<dyn Inode> = me;
+        process::for_each_mm(|mm| mm.with(|space| space.unmap_file(&inode, &pages)));
+        pages.len()
     }
 
     /// Maps the pages of `indexes` read-only in every shared mapping, so

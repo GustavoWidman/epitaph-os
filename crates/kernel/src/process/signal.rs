@@ -848,6 +848,12 @@ pub(crate) fn ends(thread: &Thread) -> bool {
         || deadly(thread).is_some()
 }
 
+/// Whether `process` is on its way out, whatever its threads are at.
+pub(crate) fn is_ending(process: &Process) -> bool {
+    matches!(process.life(), Life::Exiting(_))
+        || process.pending.lock().set() & bit(Signal::SIGKILL) != 0
+}
+
 /// The pending signal that ends the process the moment `thread`, which is
 /// the caller, takes it: one without a handler, and without a core dump to
 /// write first.

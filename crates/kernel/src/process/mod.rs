@@ -61,6 +61,7 @@ pub use self::signal::Restart;
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
     arch::UserContext,
+    cgroup::memory,
     mm::{
         tlb::Root,
         user::{self, AddressSpace},
@@ -526,7 +527,7 @@ impl Mm {
                 (result, space.take_missing())
             };
             match missing {
-                Some(missing) if missing.resolve().is_ok() => continue,
+                Some(missing) if missing.resolve().is_ok() => memory::fault_read(),
                 _ => return result,
             }
         }
@@ -677,6 +678,9 @@ pub struct Thread {
     /// Set when the thread may have something to do on its way back to
     /// user mode: a signal to take, a stop, or an exit.
     notify: AtomicBool,
+    /// The thread took its control group past a limit on memory and has yet
+    /// to settle that.
+    owes_memory: AtomicBool,
     /// Another thread's `execve` ends this one.
     exit_requested: AtomicBool,
     /// Something holds the thread in the kernel for as long as a freeze of
@@ -732,6 +736,7 @@ impl Thread {
             resources: IrqSpinLock::new(resources),
             signals: IrqSpinLock::new(signals),
             notify: AtomicBool::new(false),
+            owes_memory: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
             resting: AtomicBool::new(false),
             restart: IrqSpinLock::new(None),
@@ -864,6 +869,21 @@ impl Thread {
 
     pub(crate) fn take_notify(&self) -> bool {
         self.notify.swap(false, Ordering::AcqRel)
+    }
+
+    /// Has the thread, which is the caller, settle with its group's limits on
+    /// memory before it is in user mode again.
+    pub(crate) fn owe_memory(&self) {
+        self.owes_memory.store(true, Ordering::Relaxed);
+        self.notify();
+    }
+
+    pub(crate) fn owes_memory(&self) -> bool {
+        self.owes_memory.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn take_owed_memory(&self) -> bool {
+        self.owes_memory() && self.owes_memory.swap(false, Ordering::Relaxed)
     }
 
     /// Records how to restart the call a signal is interrupting.

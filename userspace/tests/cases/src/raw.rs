@@ -59,6 +59,7 @@ numbers! {
     lsetxattr 189 6
     mkdirat 258 34
     mknodat 259 33
+    memfd_create 319 279
     mmap 9 222
     mount 165 40
     mprotect 10 226

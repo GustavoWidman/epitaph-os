@@ -14,10 +14,13 @@ pub const S_ISGID: u32 = 0o2000;
 pub const S_ISVTX: u32 = 0o1000;
 const S_IFMT: u32 = 0o170000;
 
-/// The time source a filesystem stamps inodes with.
-pub trait Clock: Send + Sync {
-    /// The current wall-clock time.
+/// What a filesystem that lives in memory needs of the system around it.
+pub trait Host: Send + Sync {
+    /// The current wall-clock time, which inodes are stamped with.
     fn now(&self) -> Timespec;
+
+    /// Tells of `page`, which a file is about to keep contents in.
+    fn page_added(&self, _page: &Page) {}
 }
 
 /// A device number, as `stat` reports in `st_dev` and `st_rdev`.

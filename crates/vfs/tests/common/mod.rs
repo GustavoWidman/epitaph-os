@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use abi::{AtFlags, Dirent64, OpenFlags, Pod, Stat, Timespec, AT_FDCWD};
 use vfs::tmpfs::Tmpfs;
 use vfs::{
-    Caller, Clock, Cred, Dev, Errno, FdTable, FileOps, FsContext, OpenFile, Path, PollEvents,
+    Caller, Cred, Dev, Errno, FdTable, FileOps, FsContext, Host, OpenFile, Path, PollEvents,
     Result, SpecialFiles, Vfs,
 };
 
@@ -21,7 +21,7 @@ impl FakeClock {
     }
 }
 
-impl Clock for FakeClock {
+impl Host for FakeClock {
     fn now(&self) -> Timespec {
         Timespec {
             tv_sec: self.0.load(Ordering::Relaxed),

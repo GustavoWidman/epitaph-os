@@ -10,14 +10,15 @@ pub mod text;
 use alloc::{format, string::String, sync::Arc};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use ::cgroup::memory::Kind;
 use abi::{AtFlags, Errno, Seals, Timespec, AT_FDCWD};
 use spin::Once;
 use vfs::{
-    tmpfs::Tmpfs, unpack_initramfs, Caller, Clock, Cred, Dev, FdTable, FileSystem, FsContext,
-    Inode, MountFlags, NewNode, NodeKind, Path, Vfs,
+    tmpfs::Tmpfs, unpack_initramfs, Caller, Cred, Dev, FdTable, FileSystem, FsContext, Host, Inode,
+    MountFlags, NewNode, NodeKind, Page, Path, Vfs,
 };
 
-use crate::{block, cgroup, dev, initrd, kprintln, procfs, sysfs, time};
+use crate::{block, cgroup, dev, initrd, kprintln, mm::PhysAddr, procfs, sysfs, time};
 
 static VFS: Once<Vfs> = Once::new();
 /// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
@@ -50,9 +51,9 @@ fn relax() {
     }
 }
 
-struct WallClock;
+struct Kernel;
 
-impl Clock for WallClock {
+impl Host for Kernel {
     fn now(&self) -> Timespec {
         let now = time::realtime();
         Timespec {
@@ -60,14 +61,19 @@ impl Clock for WallClock {
             tv_nsec: i64::from(now.subsec_nanos()),
         }
     }
+
+    fn page_added(&self, page: &Page) {
+        let frame = PhysAddr::from_direct(page.as_ptr() as u64);
+        cgroup::memory::charge(frame, Kind::Shared);
+    }
 }
 
 /// Builds the root filesystem from the initramfs, hands the initramfs
 /// frames back to the allocator, and mounts devfs on `/dev`.
 pub fn init() -> &'static Vfs {
     VFS.call_once(|| {
-        let clock: Arc<dyn Clock> = Arc::new(WallClock);
-        let root = Tmpfs::new(ROOT_DEV, clock.clone(), 0o755);
+        let host: Arc<dyn Host> = Arc::new(Kernel);
+        let root = Tmpfs::new(ROOT_DEV, host.clone(), 0o755);
         if let Err(err) = unpack_initramfs(&root.root(), initrd::archive()) {
             kprintln!("Epitaph initramfs unpack failed: {err}");
         }
@@ -76,16 +82,16 @@ pub fn init() -> &'static Vfs {
         vfs::set_relax(relax);
         crate::mm::frame::set_reclaim(ext4::reclaim);
         let vfs = Vfs::new(root, Arc::new(dev::Devices));
-        if let Err(err) = mount_devfs(&vfs, clock) {
+        if let Err(err) = mount_devfs(&vfs, host) {
             kprintln!("Epitaph devfs mount failed: {err:?}");
         }
         vfs
     })
 }
 
-fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
+fn mount_devfs(vfs: &Vfs, host: Arc<dyn Host>) -> vfs::Result<()> {
     let devfs = DEVFS
-        .call_once(|| Tmpfs::named("devtmpfs", DEVFS_DEV, clock, 0o755))
+        .call_once(|| Tmpfs::named("devtmpfs", DEVFS_DEV, host, 0o755))
         .clone();
     let root = devfs.root();
     for node in dev::NODES {
@@ -186,8 +192,8 @@ fn next_dev() -> Dev {
 /// swaps. `ENODEV` for a type the kernel does not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
-        b"tmpfs" => Tmpfs::mounted(next_dev(), Arc::new(WallClock), options)?,
-        b"ramfs" => Tmpfs::named("ramfs", next_dev(), Arc::new(WallClock), 0o755),
+        b"tmpfs" => Tmpfs::mounted(next_dev(), Arc::new(Kernel), options)?,
+        b"ramfs" => Tmpfs::named("ramfs", next_dev(), Arc::new(Kernel), 0o755),
         b"sysfs" => sysfs::SysFs::new(),
         b"devpts" => devpts::DevPts::new(next_dev(), options)?,
         b"proc" => procfs::ProcFs::new(),
@@ -214,7 +220,7 @@ pub fn drop_caches() {
 /// `seals`; otherwise it is sealed against them.
 pub fn memfd(name: &[u8], perm: u32, cred: &Cred, sealable: bool, seals: Seals) -> Path {
     let (fs, root) = MEMFD.call_once(|| {
-        let fs = Tmpfs::new(MEMFD_DEV, Arc::new(WallClock), 0o1777);
+        let fs = Tmpfs::new(MEMFD_DEV, Arc::new(Kernel), 0o1777);
         let root = vfs().detached(fs.clone());
         (fs, root)
     });

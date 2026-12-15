@@ -11,6 +11,7 @@ use vfs::{Access, FileType, OpenFile, Whence};
 
 use super::{read_path, with_caller, Result};
 use crate::{
+    cgroup::memory,
     fs::vfs,
     locks,
     process::{self, current},
@@ -78,7 +79,7 @@ fn write_all(
         match write(file, &chunk) {
             Ok(written) => {
                 done += written as u64;
-                if written < chunk.len() {
+                if written < chunk.len() || memory::settle().is_err() {
                     break;
                 }
             }
@@ -105,7 +106,7 @@ fn write_all_from(file: &OpenFile, buf: u64, count: u64) -> Option<Result> {
         match file.write_from(len, &mut from_user(buf + done))? {
             Ok(written) => {
                 done += written as u64;
-                if written < len {
+                if written < len || memory::settle().is_err() {
                     break;
                 }
             }
@@ -119,12 +120,21 @@ fn write_all_from(file: &OpenFile, buf: u64, count: u64) -> Option<Result> {
 /// Runs `write`, which changes the contents of `file`, and takes the
 /// set-ID bits and the file capabilities away from a program on both sides
 /// of it: before, so that nobody runs what it writes with them, and after,
-/// for those set while it ran.
+/// for those set while it ran. `ENOMEM` if the contents would need memory
+/// that the caller's control group may not have.
 pub(super) fn writing<T>(file: &OpenFile, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    if is_regular(file) {
+        memory::check()?;
+    }
     shed_privileges(file)?;
     let result = write();
     shed_privileges(file)?;
     result
+}
+
+fn is_regular(file: &OpenFile) -> bool {
+    file.path()
+        .is_some_and(|path| path.file_type() == FileType::Regular)
 }
 
 fn shed_privileges(file: &OpenFile) -> Result<()> {
@@ -138,8 +148,7 @@ fn shed_privileges(file: &OpenFile) -> Result<()> {
 /// position: all, unless it is a regular file and they end past
 /// `RLIMIT_FSIZE`.
 pub(super) fn write_room(file: &OpenFile, offset: Option<i64>, count: u64) -> Result {
-    let regular = |path: &vfs::Path| path.file_type() == FileType::Regular;
-    if !process::limits_file_size() || !file.path().is_some_and(regular) {
+    if !process::limits_file_size() || !is_regular(file) {
         return Ok(count);
     }
     let offset = match offset {

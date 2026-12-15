@@ -186,6 +186,15 @@ pub fn current() -> Arc<Task> {
     }
 }
 
+/// Runs `f` on the task running on this CPU, which stays the caller
+/// wherever it goes on if `f` blocks.
+pub(crate) fn with_current<R>(f: impl FnOnce(&Task) -> R) -> R {
+    let task = percpu::this().current.load(Ordering::Acquire);
+    // SAFETY: the scheduler keeps the running task, and one that is blocked
+    // in `f` comes back here.
+    f(unsafe { &*task })
+}
+
 /// Starts a kernel thread running `body`, then `exit`.
 pub fn spawn(
     name: &'static str,

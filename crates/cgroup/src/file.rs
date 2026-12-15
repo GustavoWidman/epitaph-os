@@ -8,6 +8,7 @@ use abi::Errno;
 
 use super::{
     control::Controllers,
+    memory,
     number::{int, integer, trimmed},
     Id, Result, Tree, PIDS_MAX, ROOT,
 };
@@ -31,6 +32,15 @@ pub enum File {
     CpuStat,
     CpuWeight,
     CpuWeightNice,
+    MemoryCurrent,
+    MemoryEvents,
+    MemoryEventsLocal,
+    MemoryHigh,
+    MemoryMax,
+    MemoryOomGroup,
+    MemoryPeak,
+    MemoryReclaim,
+    MemoryStat,
     PidsCurrent,
     PidsEvents,
     PidsEventsLocal,
@@ -41,7 +51,7 @@ pub enum File {
 impl File {
     /// Each with its name, by which they are in order, and its permission
     /// bits.
-    const NAMED: [(File, &'static str, u32); 20] = [
+    const NAMED: [(File, &'static str, u32); 29] = [
         (File::Controllers, "cgroup.controllers", 0o444),
         (File::Events, "cgroup.events", 0o444),
         (File::Freeze, "cgroup.freeze", 0o644),
@@ -57,6 +67,15 @@ impl File {
         (File::CpuStat, "cpu.stat", 0o444),
         (File::CpuWeight, "cpu.weight", 0o644),
         (File::CpuWeightNice, "cpu.weight.nice", 0o644),
+        (File::MemoryCurrent, "memory.current", 0o444),
+        (File::MemoryEvents, "memory.events", 0o444),
+        (File::MemoryEventsLocal, "memory.events.local", 0o444),
+        (File::MemoryHigh, "memory.high", 0o644),
+        (File::MemoryMax, "memory.max", 0o644),
+        (File::MemoryOomGroup, "memory.oom.group", 0o644),
+        (File::MemoryPeak, "memory.peak", 0o644),
+        (File::MemoryReclaim, "memory.reclaim", 0o200),
+        (File::MemoryStat, "memory.stat", 0o444),
         (File::PidsCurrent, "pids.current", 0o444),
         (File::PidsEvents, "pids.events", 0o444),
         (File::PidsEventsLocal, "pids.events.local", 0o444),
@@ -87,6 +106,15 @@ impl File {
     pub fn controller(self) -> Controllers {
         match self {
             File::CpuMax | File::CpuWeight | File::CpuWeightNice => Controllers::CPU,
+            File::MemoryCurrent
+            | File::MemoryEvents
+            | File::MemoryEventsLocal
+            | File::MemoryHigh
+            | File::MemoryMax
+            | File::MemoryOomGroup
+            | File::MemoryPeak
+            | File::MemoryReclaim
+            | File::MemoryStat => Controllers::MEMORY,
             File::PidsCurrent
             | File::PidsEvents
             | File::PidsEventsLocal
@@ -117,6 +145,10 @@ pub enum Effect {
     Control(Controllers, Controllers),
     /// [`Tree::cpu`] says something else.
     Cpu,
+    /// [`Tree::memory`] says something else.
+    Memory,
+    /// So many pages are to be taken back.
+    Reclaim(u64),
 }
 
 impl<T: Clone> Tree<T> {
@@ -129,8 +161,8 @@ impl<T: Clone> Tree<T> {
     }
 
     /// What `file` of group `id` says. `None` for the lists of members and
-    /// for what they used, which the tree does not know, and `EINVAL` for a file that says
-    /// nothing.
+    /// for what they use, which the tree does not know, and `EINVAL` for a
+    /// file that says nothing.
     pub fn read(&self, id: Id, file: File) -> Result<Option<String>> {
         if !self.has(id, file) {
             return Err(Errno::ENODEV);
@@ -148,16 +180,26 @@ impl<T: Clone> Tree<T> {
                 u8::from(group.frozen)
             ),
             File::Freeze => format!("{}\n", u8::from(group.freeze)),
-            File::Kill => return Err(Errno::EINVAL),
+            File::Kill | File::MemoryReclaim => return Err(Errno::EINVAL),
             File::MaxDepth => limit(group.max_depth),
             File::MaxDescendants => limit(group.max_descendants),
-            File::Procs | File::Threads | File::CpuStat => return Ok(None),
+            File::Procs
+            | File::Threads
+            | File::CpuStat
+            | File::MemoryCurrent
+            | File::MemoryPeak
+            | File::MemoryStat => return Ok(None),
             File::Stat => self.stat(id),
             File::SubtreeControl => group.subtree_control.line(),
             File::Type => self.kind(id).into(),
             File::CpuMax => group.cpu.limit.line(),
             File::CpuWeight => format!("{}\n", group.cpu.weight()),
             File::CpuWeightNice => format!("{}\n", group.cpu.nice()),
+            File::MemoryEvents => group.memory.events.text(),
+            File::MemoryEventsLocal => group.memory.local_events.text(),
+            File::MemoryHigh => memory::line(group.memory.settings.high),
+            File::MemoryMax => memory::line(group.memory.settings.max),
+            File::MemoryOomGroup => format!("{}\n", u8::from(group.memory.settings.whole)),
             File::PidsCurrent => format!("{}\n", group.pids.current),
             File::PidsEvents => format!("max {}\n", group.pids.events),
             File::PidsEventsLocal => format!("max {}\n", group.pids.local_events),
@@ -233,6 +275,24 @@ impl<T: Clone> Tree<T> {
                 self.group_mut(id).cpu.set_nice(text)?;
                 return Ok(Effect::Cpu);
             }
+            File::MemoryHigh => {
+                self.group_mut(id).memory.settings.high = memory::limit(text)?;
+                return Ok(Effect::Memory);
+            }
+            File::MemoryMax => {
+                self.group_mut(id).memory.settings.max = memory::limit(text)?;
+                return Ok(Effect::Memory);
+            }
+            File::MemoryOomGroup => {
+                self.group_mut(id).memory.settings.whole = match int(text)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Errno::EINVAL),
+                };
+            }
+            // What it says changes for who writes to it alone.
+            File::MemoryPeak => {}
+            File::MemoryReclaim => return Ok(Effect::Reclaim(memory::amount(text)?)),
             // Groups of threads are the one other type there is.
             File::Type if text == "threaded" => return Err(Errno::EOPNOTSUPP),
             File::PidsMax => {

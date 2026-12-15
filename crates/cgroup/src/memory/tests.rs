@@ -1,0 +1,241 @@
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+};
+
+use abi::Errno;
+
+use super::{amount, limit, line, Account, Kind, Settings, Stock, BATCH, NO_LIMIT};
+
+fn account(
+    name: &'static str,
+    parent: Option<&Arc<Account<&'static str>>>,
+) -> Arc<Account<&'static str>> {
+    Account::new(name, parent.cloned(), 4)
+}
+
+fn limited(max: u64, high: u64) -> Settings {
+    Settings {
+        max,
+        high,
+        whole: false,
+    }
+}
+
+/// What Linux 7.0 makes of the same text.
+#[test]
+fn limits_are_read_as_linux_reads_them() {
+    for (text, pages) in [
+        ("max", NO_LIMIT),
+        ("", 0),
+        ("0", 0),
+        ("4095", 0),
+        ("4096", 1),
+        ("5000", 1),
+        ("1K", 0),
+        ("8k", 2),
+        ("1M", 256),
+        ("1m", 256),
+        ("2G", 1 << 19),
+        ("1T", 1 << 28),
+        ("1E", 1 << 48),
+        ("16E", 0),
+        ("0x10000", 16),
+        ("010000", 1),
+        ("9223372036854771712", NO_LIMIT),
+        ("18446744073709551615", NO_LIMIT),
+        ("18446744073709551616", 0),
+    ] {
+        assert_eq!(limit(text), Ok(pages), "{text:?}");
+    }
+    for text in [
+        "1.5M", "-1", "+8192", "8192x", "8 192", "8192 k", "MAX", "10KB", "0x", "089",
+    ] {
+        assert_eq!(limit(text), Err(Errno::EINVAL), "{text:?}");
+    }
+    assert_eq!(line(NO_LIMIT), "max\n");
+    assert_eq!(line(2), "8192\n");
+}
+
+#[test]
+fn an_amount_to_reclaim_is_not_a_limit() {
+    assert_eq!(amount("1M"), Ok(256));
+    assert_eq!(amount("1M swappiness=0"), Ok(256));
+    assert_eq!(amount("1M swappiness=max"), Ok(256));
+    for text in ["", "max", "1M 1M", "1M swappiness=201", "1M swappiness="] {
+        assert_eq!(amount(text), Err(Errno::EINVAL), "{text:?}");
+    }
+}
+
+#[test]
+fn a_limit_above_stops_a_charge_below() {
+    let top = account("top", None);
+    let middle = account("middle", Some(&top));
+    let low = account("low", Some(&middle));
+    middle.configure(limited(10, NO_LIMIT));
+    low.configure(limited(20, NO_LIMIT));
+    assert!(low.try_charge(10).is_ok());
+    let full = low.try_charge(1).expect_err("the middle is full");
+    assert_eq!(full.owner, "middle");
+    // Nothing of the failed charge stays, above or below the limit.
+    assert_eq!([&top, &middle, &low].map(|a| a.pages()), [10; 3]);
+    assert!(top.try_charge(5).is_ok());
+    assert_eq!([&top, &middle, &low].map(|a| a.pages()), [15, 10, 10]);
+    low.charge(1);
+    assert_eq!([&top, &middle, &low].map(|a| a.pages()), [16, 11, 11]);
+}
+
+#[test]
+fn peaks_stay() {
+    let group = account("group", None);
+    group.charge(7);
+    group.uncharge(5, |_| panic!("the group is there"));
+    assert_eq!(
+        (group.pages(), group.peak(), group.recent_peak()),
+        (2, 7, 7)
+    );
+    assert_eq!(group.watch_peak(), 2);
+    group.charge(3);
+    assert_eq!((group.peak(), group.recent_peak()), (7, 5));
+}
+
+#[test]
+fn an_account_goes_with_its_last_page() {
+    let top = account("top", None);
+    let low = account("low", Some(&top));
+    low.charge(2);
+    assert!(!low.retire());
+    assert_eq!(top.pages(), 2, "a group that is gone still counts above");
+    low.uncharge(1, |_| panic!("a page is left"));
+    let mut gone = Vec::new();
+    low.uncharge(1, |account| gone.push(account.owner));
+    assert_eq!(gone, ["low"]);
+    assert!(top.retire());
+
+    // Both go at once when both are gone.
+    let top = account("top", None);
+    let low = account("low", Some(&top));
+    low.charge(1);
+    assert!(!low.retire() && !top.retire());
+    low.uncharge(1, |account| gone.push(account.owner));
+    assert_eq!(gone, ["low", "low", "top"]);
+}
+
+/// Whichever of the last page and the group is the last, exactly one says
+/// that nothing is left.
+#[test]
+fn one_of_many_ends_an_account() {
+    for _ in 0..200 {
+        let group = account("group", None);
+        group.charge(8);
+        let ends = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..2 {
+                        group.uncharge(1, |_| {
+                            ends.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                });
+            }
+            scope.spawn(|| ends.fetch_add(group.retire().into(), Ordering::Relaxed));
+        });
+        assert_eq!(ends.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn tallies_add_up_over_groups_and_cpus() {
+    let top = account("top", None);
+    let low = account("low", Some(&top));
+    low.add(0, Kind::Private);
+    low.add(1, Kind::File);
+    low.add(1, Kind::Shared);
+    top.add(2, Kind::File);
+    low.faulted(3);
+    low.read(3);
+    low.reclaimed(0, 9);
+    // Freed on another CPU than it was first used on.
+    low.remove(3, Kind::Private);
+    let (low, top) = (low.tally(), top.tally());
+    assert_eq!((low.private, low.files, low.shared), (0, 1, 1));
+    assert_eq!((top.private, top.files, top.shared), (0, 2, 1));
+    assert_eq!((top.faults, top.major_faults, top.reclaimed), (1, 1, 9));
+    let text = top.text();
+    for line in [
+        "anon 0",
+        "file 12288",
+        "shmem 4096",
+        "inactive_file 8192",
+        "pgfault 1",
+    ] {
+        assert!(text.lines().any(|found| found == line), "{line} in {text}");
+    }
+}
+
+#[test]
+fn a_stock_holds_pages_of_one_account() {
+    let stock = Stock::new();
+    assert!(!stock.take(1));
+    assert_eq!(stock.put(1, BATCH), None);
+    assert!(!stock.take(2), "the pages of another");
+    assert!(stock.take(1));
+    assert_eq!(stock.get(), (1, BATCH - 1));
+    assert_eq!(stock.put(2, 3), Some((1, BATCH - 1)), "all that 1 had");
+    assert_eq!(stock.put(2, 2 * BATCH - 3), None);
+    assert_eq!(stock.put(2, 1), Some((2, BATCH + 1)), "more than fits");
+    assert_eq!(stock.get(), (2, BATCH));
+    assert_eq!(stock.empty(|account| account == 1), None);
+    assert_eq!(stock.empty(|account| account == 2), Some((2, BATCH)));
+    assert_eq!(stock.empty(|_| true), None);
+    assert!(!stock.take(0), "no account");
+}
+
+#[test]
+fn freed_pages_fill_the_stock_of_their_account_only() {
+    let stock = Stock::new();
+    for _ in 0..2 * BATCH {
+        assert_eq!(stock.put_back(1), None);
+    }
+    assert_eq!(stock.put_back(1), Some((1, BATCH + 1)));
+    assert_eq!(stock.get(), (1, BATCH));
+    assert_eq!(stock.put_back(2), Some((2, 1)));
+    assert_eq!(stock.get(), (1, BATCH));
+}
+
+/// A page is in the stock, with a thread or given back, whoever empties the
+/// stock meanwhile.
+#[test]
+fn stocked_pages_are_not_lost() {
+    let group = Mutex::new(0u64);
+    let stock = Stock::new();
+    let give = |spilled: Option<(u32, u32)>| {
+        if let Some((1, pages)) = spilled {
+            *group.lock().unwrap() -= u64::from(pages);
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                for _ in 0..20_000 {
+                    if !stock.take(1) {
+                        *group.lock().unwrap() += u64::from(BATCH);
+                        give(stock.put(1, BATCH - 1));
+                    }
+                    give(stock.put_back(1));
+                }
+            });
+        }
+        scope.spawn(|| {
+            for _ in 0..20_000 {
+                give(stock.empty(|_| true));
+            }
+        });
+    });
+    give(stock.empty(|_| true));
+    assert_eq!(*group.lock().unwrap(), 0);
+}

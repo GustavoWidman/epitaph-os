@@ -6,8 +6,8 @@
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use ::cgroup::{memory::Kind, Effect, File, Id, ROOT};
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
-use cgroup::{File, Id};
 use vfs::{
     inotify::Instance, Caller, Cred, Dev, Errno, FdTable, FileSystem, FsContext, OpenFile, Path,
     Vfs,
@@ -16,18 +16,22 @@ use vfs::{
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     cgroup::{
+        self,
         files::{filesystem, Dir},
-        with_tree,
+        memory, with_tree,
     },
     dev,
+    mm::{frame, PAGE_SIZE},
     process::{self, init::orphan, membership::Birthplace, pid, Process},
     sched::Task,
+    sync::IrqSpinLock,
 };
 
 pub(super) const TESTS: &[Test] = &[
     ("fork_meets_changes", fork_meets_changes),
     ("fork_into_a_group", fork_into_a_group),
     ("races", races),
+    ("memory_races", memory_races),
 ];
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -98,11 +102,17 @@ impl World {
         String::from_utf8(text).map_err(|_| "a file is not text")
     }
 
-    fn write(&self, path: &str, text: &str) -> Result<()> {
-        self.open(path, OpenFlags::O_WRONLY)?
-            .write(text.as_bytes())
-            .map(drop)
-            .map_err(|_| "cannot write a file of a group")
+    /// Writes `change` to the `cgroup.subtree_control` of group `id`, which
+    /// takes a user thread otherwise.
+    fn control(&self, id: Id, change: &[u8]) -> TestResult {
+        with_tree(|tree| match tree.write(id, File::SubtreeControl, change)? {
+            Effect::Control(enabled, disabled) => {
+                cgroup::control(tree, id, (enabled, disabled), &self.cred);
+                Ok(())
+            }
+            _ => Err(Errno::EINVAL),
+        })
+        .map_err(|_| "the controller stays as it is")
     }
 
     /// Whether the group at `path` counts `pids` threads and says
@@ -189,7 +199,7 @@ fn parent_in(world: &World, path: &str) -> Result<(Still, Id)> {
 /// the group since the fork began.
 fn fork_meets_changes() -> TestResult {
     let world = World::new()?;
-    world.write("/cgroup.subtree_control", "+pids")?;
+    world.control(ROOT, b"+pids")?;
     let (parent, a) = parent_in(&world, "/a")?;
     let b = world.create("/b")?;
 
@@ -274,7 +284,7 @@ const FORKS: usize = 150;
 /// Nothing is lost in the counts.
 fn races() -> TestResult {
     let world = World::new()?;
-    world.write("/cgroup.subtree_control", "+pids")?;
+    world.control(ROOT, b"+pids")?;
     let (first, a) = parent_in(&world, "/a")?;
     let b = world.create("/b")?;
     let mut parents = alloc::vec![first];
@@ -352,4 +362,124 @@ fn races() -> TestResult {
         world.remove(group).map_err(|_| "a group stays busy")?;
     }
     Ok(())
+}
+
+/// Charges pages for a process in the group at `/top/<name>` while the
+/// process moves, the controller goes and comes back, and groups come and
+/// go, and frees them on whichever CPU. Every page is taken off the account
+/// it was charged to, and no account is left without a group or a page.
+fn memory_races() -> TestResult {
+    const CHARGERS: usize = 3;
+    const ROUNDS: usize = 200;
+
+    let accounts = memory::accounts();
+    let world = World::new()?;
+    world.control(ROOT, b"+pids")?;
+    world.control(ROOT, b"+memory")?;
+    let top = world.create("/top")?;
+    world.control(top, b"+memory")?;
+    let (first, a) = parent_in(&world, "/top/a")?;
+    let b = world.create("/top/b")?;
+    let mut payers = alloc::vec![first];
+    for _ in 1..CHARGERS {
+        payers.push(Still::child_of(&payers[0], &world)?);
+    }
+    let payers = Arc::new(payers);
+    let pages = Arc::new(IrqSpinLock::new(Vec::new()));
+    let over = Arc::new(AtomicBool::new(false));
+    let (charges, others) = (Join::new(), Join::new());
+    for charger in 0..CHARGERS {
+        let (payers, pages, over) = (payers.clone(), pages.clone(), over.clone());
+        charges.spawn(move || {
+            let mut round = 0;
+            while !over.load(Ordering::Acquire) {
+                round += 1;
+                let frame = frame::alloc_frames(0).ok_or("no frame")?;
+                let kind = [Kind::Private, Kind::File, Kind::Shared][round % 3];
+                memory::charge_to(payers[charger].thread(), frame, kind);
+                let before = {
+                    let mut pages = pages.lock();
+                    pages.push(frame);
+                    let at = round % pages.len();
+                    (pages.len() > 100).then(|| pages.swap_remove(at))
+                };
+                before.into_iter().for_each(frame::put_frames);
+                if round % 16 == 0 {
+                    crate::sched::yield_now();
+                }
+            }
+            Ok(())
+        })?;
+    }
+    {
+        let payers = payers.clone();
+        others.spawn(move || {
+            for _ in 0..ROUNDS {
+                for id in [b, a] {
+                    payers.iter().for_each(|payer| payer.move_to(id));
+                }
+                crate::sched::yield_now();
+            }
+            Ok(())
+        })?;
+    }
+    {
+        let world = world.clone();
+        others.spawn(move || {
+            for _ in 0..ROUNDS {
+                world.control(top, b"-memory")?;
+                world.read("/top/memory.current")?;
+                world.control(top, b"+memory")?;
+                world.read("/top/a/memory.stat")?;
+                crate::sched::yield_now();
+            }
+            Ok(())
+        })?;
+    }
+    {
+        let (world, pages) = (world.clone(), pages.clone());
+        others.spawn(move || {
+            for _ in 0..ROUNDS {
+                let (payer, _) = parent_in(&world, "/top/c")?;
+                let frame = frame::alloc_frames(0).ok_or("no frame")?;
+                memory::charge_to(payer.thread(), frame, Kind::Private);
+                pages.lock().push(frame);
+                payer.end();
+                world.remove("/top/c").map_err(|_| "a group stays busy")?;
+                crate::sched::yield_now();
+            }
+            Ok(())
+        })?;
+    }
+    let disturbed = others.wait(3);
+    over.store(true, Ordering::Release);
+    charges.wait(CHARGERS)?;
+    disturbed?;
+
+    let left = core::mem::take(&mut *pages.lock());
+    check(left.len() > 1, "no page is left")?;
+    let used = world.read("/top/memory.current")?;
+    check(
+        used == format!("{}\n", left.len() * PAGE_SIZE),
+        "the pages in use are miscounted",
+    )?;
+    left.into_iter().for_each(frame::put_frames);
+    for group in ["/top", "/top/a", "/top/b"] {
+        let used = world.read(&format!("{group}/memory.current"))?;
+        check(used == "0\n", "pages are in use that are free")?;
+        let stat = world.read(&format!("{group}/memory.stat"))?;
+        let none = |key| stat.lines().any(|line| line == format!("{key} 0"));
+        check(
+            none("anon") && none("file") && none("shmem"),
+            "a kind of page is miscounted",
+        )?;
+    }
+    Arc::try_unwrap(payers)
+        .map_err(|_| "a thread is left")?
+        .into_iter()
+        .for_each(Still::end);
+    for group in ["/top/a", "/top/b", "/top"] {
+        world.remove(group).map_err(|_| "a group stays busy")?;
+    }
+    check(memory::accounts() == accounts, "an account is left")
 }

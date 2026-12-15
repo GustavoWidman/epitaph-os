@@ -15,6 +15,7 @@ extern crate alloc;
 mod control;
 pub mod cpu;
 mod file;
+pub mod memory;
 mod number;
 #[cfg(test)]
 mod tests;
@@ -115,6 +116,7 @@ struct Group<T> {
     /// Children whose `frozen` does not hold.
     thawed_children: u32,
     cpu: cpu::Settings,
+    memory: memory::Memory,
     pids: Pids,
 }
 
@@ -166,6 +168,7 @@ impl<T: Clone> Tree<T> {
             frozen: freezing,
             thawed_children: 0,
             cpu: cpu::Settings::DEFAULT,
+            memory: memory::Memory::new(),
             pids: Pids::new(0),
         };
         self.groups.insert(id, group);
