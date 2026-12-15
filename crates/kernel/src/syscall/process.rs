@@ -5,10 +5,11 @@ use core::{sync::atomic::Ordering, time::Duration};
 
 use ::cred::Capability;
 use abi::{
-    CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal, Timeval,
+    futex::RobustListHead, CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage,
+    Siginfo, Signal, Timeval,
 };
 
-use super::{cred, pidfd, read_path, seccomp, Result, ARG_MAX};
+use super::{cred, pidfd, read_path, seccomp, signal::find_thread, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
     mm::{PAGE_SIZE, USER_END},
@@ -25,8 +26,7 @@ use crate::{
 
 const ARCH_SET_FS: u32 = 0x1002;
 const ARCH_GET_FS: u32 = 0x1003;
-/// `sizeof(struct robust_list_head)`.
-const ROBUST_LIST_HEAD_SIZE: u64 = 24;
+const ROBUST_LIST_HEAD_SIZE: u64 = size_of::<RobustListHead>() as u64;
 /// The most that the arguments and the environment of `execve` may take,
 /// whatever the limit of the stack.
 const MOST_STRINGS: u64 = 6 << 20;
@@ -56,6 +56,21 @@ pub fn set_robust_list(head: u64, len: u64) -> Result {
         return Err(Errno::EINVAL);
     }
     current().thread().set_robust_list(head);
+    Ok(0)
+}
+
+/// Where thread `tid`, the caller for 0, has its robust list, which the
+/// caller may know if it may look into the process.
+pub fn get_robust_list(tid: Pid, head: u64, len: u64) -> Result {
+    let task = match tid {
+        0 => current().task().clone(),
+        tid => find_thread(None, tid)?.1,
+    };
+    let thread = task.user().ok_or(Errno::ESRCH)?;
+    let allowed = thread.process().check_inspect();
+    allowed.map_err(|_| Errno::EPERM)?;
+    uaccess::write(len, &ROBUST_LIST_HEAD_SIZE)?;
+    uaccess::write(head, &thread.robust_list())?;
     Ok(0)
 }
 

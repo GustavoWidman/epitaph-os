@@ -1000,6 +1000,10 @@ impl Thread {
         self.robust_list.store(head, Ordering::Relaxed);
     }
 
+    pub fn robust_list(&self) -> u64 {
+        self.robust_list.load(Ordering::Relaxed)
+    }
+
     /// Lets the `vfork` parent go, once.
     fn finish_vfork(&self) {
         if let Some(completion) = self.vfork.lock().take() {

@@ -1,15 +1,18 @@
 //! `futex`.
 
-use abi::Errno;
+use alloc::vec::Vec;
+
+use abi::{futex::*, Errno};
 
 use super::{
     time::{deadline_after, monotonic, read_duration},
     Result,
 };
 use crate::{
-    futex::{self, MATCH_ANY},
+    futex::{self, Key, Wanted, MATCH_ANY},
     process::current,
     time::wall::Deadline,
+    uaccess,
 };
 
 const FUTEX_WAIT: u32 = 0;
@@ -71,4 +74,106 @@ fn absolute_deadline(timeout: u64, realtime: bool) -> Result<Deadline> {
         true => Deadline::Wall(end),
         false => Deadline::At(monotonic(end)),
     })
+}
+
+const CLOCK_REALTIME: i32 = 0;
+const CLOCK_MONOTONIC: i32 = 1;
+
+/// The key of the word that one of the `futex_*` calls names with `flags`,
+/// which has to be of 32 bits.
+fn key(address: u64, flags: u32) -> Result<Key> {
+    check_flags(flags)?;
+    let private = flags & FUTEX2_PRIVATE != 0;
+    futex::key(&current().thread().mm(), address, private)
+}
+
+fn check_flags(flags: u32) -> Result<()> {
+    match flags & !FUTEX2_PRIVATE == FUTEX2_SIZE_U32 {
+        true => Ok(()),
+        false => Err(Errno::EINVAL),
+    }
+}
+
+/// A 32-bit value or bitset, which the calls take as one of 64.
+fn word(value: u64) -> Result<u32> {
+    u32::try_from(value).map_err(|_| Errno::EINVAL)
+}
+
+/// The absolute timeout at `timeout` on `clock`, if there is one.
+fn deadline(timeout: u64, clock: i32) -> Result<Deadline> {
+    match (timeout, clock) {
+        (0, _) => Ok(Deadline::Never),
+        (_, CLOCK_REALTIME | CLOCK_MONOTONIC) => {
+            absolute_deadline(timeout, clock == CLOCK_REALTIME)
+        }
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+pub fn futex_wait(
+    address: u64,
+    expected: u64,
+    bitset: u64,
+    flags: u32,
+    timeout: u64,
+    clock: i32,
+) -> Result {
+    check_flags(flags)?;
+    let (expected, bitset) = (word(expected)?, word(bitset)?);
+    let deadline = deadline(timeout, clock)?;
+    futex::wait(address, key(address, flags)?, expected, bitset, deadline)
+}
+
+pub fn futex_wake(address: u64, bitset: u64, count: i32, flags: u32) -> Result {
+    check_flags(flags)?;
+    let bitset = word(bitset)?;
+    futex::wake(key(address, flags)?, count.max(0) as u32, bitset)
+}
+
+/// The `count` words at `words`.
+fn read_wanted(words: u64, count: u32) -> Result<Vec<FutexWaitv>> {
+    let size = size_of::<FutexWaitv>() as u64;
+    (0..u64::from(count))
+        .map(|index| {
+            let wanted: FutexWaitv = uaccess::read(words + index * size)?;
+            check_flags(wanted.flags)?;
+            word(wanted.val)?;
+            match wanted.__reserved {
+                0 => Ok(wanted),
+                _ => Err(Errno::EINVAL),
+            }
+        })
+        .collect()
+}
+
+/// Wakes waiters of the first of two words at `words` and moves more to the
+/// second, if the first holds the value that comes with it.
+pub fn futex_requeue(words: u64, flags: u32, wake: i32, moves: i32) -> Result {
+    if flags != 0 || words == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let words = read_wanted(words, 2)?;
+    let (Ok(wake), Ok(moves)) = (u32::try_from(wake), u32::try_from(moves)) else {
+        return Err(Errno::EINVAL);
+    };
+    let from = key(words[0].uaddr, words[0].flags)?;
+    let to = key(words[1].uaddr, words[1].flags)?;
+    let expected = Some(word(words[0].val)?);
+    futex::requeue(words[0].uaddr, from, to, wake, moves, expected)
+}
+
+pub fn futex_waitv(words: u64, count: u32, flags: u32, timeout: u64, clock: i32) -> Result {
+    if flags != 0 || words == 0 || !(1..=FUTEX_WAITV_MAX).contains(&count) {
+        return Err(Errno::EINVAL);
+    }
+    let deadline = deadline(timeout, clock)?;
+    let wanted = read_wanted(words, count)?.into_iter().map(|wanted| {
+        Ok(Wanted {
+            address: wanted.uaddr,
+            key: key(wanted.uaddr, wanted.flags)?,
+            expected: word(wanted.val)?,
+        })
+    });
+    let wanted = wanted.collect::<Result<Vec<_>>>()?;
+    futex::wait_any(&wanted, deadline)
 }

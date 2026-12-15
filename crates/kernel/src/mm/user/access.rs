@@ -4,7 +4,10 @@
 //! resolved the way a fault from user mode would resolve it.
 
 use alloc::vec::Vec;
-use core::slice;
+use core::{
+    slice,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use abi::Errno;
 
@@ -31,6 +34,26 @@ impl AddressSpace {
             copied += chunk.len();
             true
         })
+    }
+
+    /// Changes the aligned word at `addr` to what `change` makes of it, or
+    /// leaves it for `None`, while other threads may change it too. Returns
+    /// what it was, as an error if it stays.
+    pub fn update_word(
+        &mut self,
+        addr: VirtAddr,
+        change: impl Fn(u32) -> Option<u32>,
+    ) -> Result<Result<u32, u32>, Errno> {
+        assert!(addr.as_u64().is_multiple_of(4));
+        let mut word = Err(0);
+        self.for_each_chunk(addr, 4, Access::Write, true, |chunk| {
+            // SAFETY: the word is aligned, so it lies in one page, which
+            // this maps; others that map it use it as an atomic.
+            let found = unsafe { AtomicU32::from_ptr(chunk.as_mut_ptr().cast()) };
+            word = found.fetch_update(Ordering::SeqCst, Ordering::SeqCst, &change);
+            true
+        })?;
+        Ok(word)
     }
 
     /// Fills `len` bytes at `dst` with zeroes.
