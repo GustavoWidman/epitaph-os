@@ -74,6 +74,14 @@ impl Page {
         }
     }
 
+    /// Whether every byte is zero.
+    pub(crate) fn is_zero(&self) -> bool {
+        // SAFETY: the words are inside the allocation, which is aligned for
+        // them.
+        (0..PAGE_SIZE / 8)
+            .all(|word| unsafe { self.as_ptr().cast::<u64>().add(word).read_volatile() } == 0)
+    }
+
     /// Zeroes from `offset` to the end of the page.
     pub(crate) fn zero_from(&self, offset: usize) {
         assert!(offset <= PAGE_SIZE);

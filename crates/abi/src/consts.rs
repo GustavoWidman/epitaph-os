@@ -729,6 +729,19 @@ constants! {
 bitflags!(Seals);
 
 constants! {
+    /// What `fallocate` does with its range besides giving it room.
+    pub struct FallocFlags(u32);
+    FALLOC_FL_KEEP_SIZE = 1;
+    FALLOC_FL_PUNCH_HOLE = 2;
+    FALLOC_FL_NO_HIDE_STALE = 4;
+    FALLOC_FL_COLLAPSE_RANGE = 8;
+    FALLOC_FL_ZERO_RANGE = 0x10;
+    FALLOC_FL_INSERT_RANGE = 0x20;
+    FALLOC_FL_UNSHARE_RANGE = 0x40;
+}
+bitflags!(FallocFlags);
+
+constants! {
     /// `SOL_SOCKET` and its options, which both personalities take from
     /// `asm-generic/socket.h`.
     pub struct SocketOption(u32);

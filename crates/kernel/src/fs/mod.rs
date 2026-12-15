@@ -18,7 +18,11 @@ use vfs::{
     MountFlags, NewNode, NodeKind, Page, Path, Vfs,
 };
 
-use crate::{block, cgroup, dev, initrd, kprintln, mm::PhysAddr, procfs, sysfs, time};
+use crate::{
+    block, cgroup, dev, initrd, kprintln,
+    mm::{self, PhysAddr, PAGE_SIZE},
+    procfs, sysfs, time,
+};
 
 static VFS: Once<Vfs> = Once::new();
 /// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
@@ -65,6 +69,10 @@ impl Host for Kernel {
     fn page_added(&self, page: &Page) {
         let frame = PhysAddr::from_direct(page.as_ptr() as u64);
         cgroup::memory::charge(frame, Kind::Shared);
+    }
+
+    fn free_pages(&self) -> u64 {
+        mm::stats().free_bytes / PAGE_SIZE as u64
     }
 }
 

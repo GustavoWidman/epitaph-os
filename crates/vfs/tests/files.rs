@@ -1,11 +1,11 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, Arc};
 
-use abi::{OpenFlags, Timespec, AT_FDCWD};
+use abi::{FallocFlags, OpenFlags, Timespec, AT_FDCWD};
 use common::*;
-use vfs::{Errno, MountFlags, PollEvents, TimeSet, Whence, PAGE_SIZE};
+use vfs::{tmpfs::Tmpfs, Dev, Errno, Host, MountFlags, PollEvents, TimeSet, Whence, PAGE_SIZE};
 
 #[test]
 fn holes_read_as_zeros() {
@@ -408,6 +408,82 @@ fn file_pages_back_reads_and_writes() {
         dir.inode().with_page(0, false, &mut |_| {}),
         Err(Errno::ENODEV)
     );
+}
+
+#[test]
+fn fallocate_makes_room_and_holes() {
+    let world = World::new();
+    let file = world.file(world.open("/f", CREAT | RDWR, 0o644).unwrap());
+    let inode = file.path().unwrap().inode().clone();
+    let page = PAGE_SIZE as u64;
+    let pages = || {
+        let mut present = Vec::new();
+        let note = &mut |index, _: &vfs::Page| present.push(index);
+        inode.with_pages(0..16, note).unwrap();
+        (file.path().unwrap().stat().size as u64, present)
+    };
+    let keep = FallocFlags::FALLOC_FL_KEEP_SIZE;
+    let punch = FallocFlags::FALLOC_FL_PUNCH_HOLE | keep;
+    let grow = FallocFlags::empty();
+
+    inode.fallocate(grow, 10, page).unwrap();
+    assert_eq!(pages(), (page + 10, vec![0, 1]));
+    inode.fallocate(keep, 3 * page, page).unwrap();
+    assert_eq!(pages(), (page + 10, vec![0, 1]), "the end stays");
+    let blocks = file.path().unwrap().stat().blocks;
+    assert_eq!(blocks, 3 * page as i64 / 512, "room past the end");
+    inode.fallocate(grow, 0, 10).unwrap();
+    assert_eq!(pages().0, page + 10, "room within the file");
+
+    file.pwrite(&vec![7; 4 * PAGE_SIZE], 0).unwrap();
+    let zeros = || {
+        let mut bytes = vec![0; 4 * PAGE_SIZE];
+        assert_eq!(file.pread(&mut bytes, 0), Ok(4 * PAGE_SIZE));
+        let first = bytes.iter().position(|&byte| byte == 0);
+        let last = bytes.iter().rposition(|&byte| byte == 0);
+        let inside = &bytes[first.unwrap()..=last.unwrap()];
+        assert!(inside.iter().all(|&byte| byte == 0), "one hole");
+        (first.unwrap(), last.unwrap() + 1)
+    };
+    inode.fallocate(punch, 100, 20).unwrap();
+    assert_eq!(zeros(), (100, 120), "within a page");
+    file.pwrite(&[7; 20], 100).unwrap();
+    inode.fallocate(punch, page - 5, 10).unwrap();
+    assert_eq!(zeros(), (PAGE_SIZE - 5, PAGE_SIZE + 5), "across two");
+    assert_eq!(pages().1, [0, 1, 2, 3]);
+    inode.fallocate(punch, page - 5, 2 * page + 5).unwrap();
+    assert_eq!(zeros(), (PAGE_SIZE - 5, 3 * PAGE_SIZE), "whole pages");
+    assert_eq!(pages(), (4 * page, vec![0, 3]));
+    inode.fallocate(punch, 3 * page, 100 * page).unwrap();
+    assert_eq!(pages(), (4 * page, vec![0]), "past the end");
+
+    let zero = FallocFlags::FALLOC_FL_ZERO_RANGE;
+    for refused in [FallocFlags::FALLOC_FL_PUNCH_HOLE, zero] {
+        assert_eq!(inode.fallocate(refused, 0, 1), Err(Errno::EOPNOTSUPP));
+    }
+    assert_eq!(inode.fallocate(grow, u64::MAX, 1), Err(Errno::EFBIG));
+}
+
+#[test]
+fn fallocate_takes_all_its_room_or_none() {
+    struct Tight;
+    impl Host for Tight {
+        fn now(&self) -> Timespec {
+            Timespec::default()
+        }
+        fn free_pages(&self) -> u64 {
+            4
+        }
+    }
+    let fs = Tmpfs::new(Dev::new(0, 9), Arc::new(Tight), 0o755);
+    let inode = fs.unnamed_file(0o600, 0, 0, false, abi::Seals::empty());
+    let page = PAGE_SIZE as u64;
+    let grow = FallocFlags::empty();
+    assert_eq!(inode.fallocate(grow, 0, 5 * page), Err(Errno::ENOSPC));
+    assert_eq!(inode.metadata().size, 0);
+    assert_eq!(inode.fallocate(grow, 0, 3 * page), Ok(()));
+    assert_eq!(inode.fallocate(grow, 0, 7 * page), Ok(()), "four more");
+    assert_eq!(inode.metadata().size, 7 * page);
 }
 
 #[test]
