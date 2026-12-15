@@ -78,10 +78,10 @@ fn exit_to_user(frame: &mut TrapFrame, mut restart: Option<Restart>) {
             sched::reschedule_if_needed();
             continue;
         }
-        let notified = sched::current()
-            .user()
-            .expect("only a user task returns to user mode")
-            .take_notify();
+        let notified = sched::with_current(|task| {
+            let thread = task.user().expect("only a user task returns to user mode");
+            thread.take_notify()
+        });
         if !notified && restart.is_none() {
             return;
         }

@@ -178,6 +178,7 @@ pub fn init_cpu() {
 }
 
 /// The task running on this CPU.
+#[inline(always)]
 pub fn current() -> Arc<Task> {
     let task = percpu::this().current.load(Ordering::Acquire);
     unsafe {
@@ -188,6 +189,7 @@ pub fn current() -> Arc<Task> {
 
 /// Runs `f` on the task running on this CPU, which stays the caller
 /// wherever it goes on if `f` blocks.
+#[inline(always)]
 pub(crate) fn with_current<R>(f: impl FnOnce(&Task) -> R) -> R {
     let task = percpu::this().current.load(Ordering::Acquire);
     // SAFETY: the scheduler keeps the running task, and one that is blocked

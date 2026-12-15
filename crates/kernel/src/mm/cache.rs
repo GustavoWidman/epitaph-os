@@ -112,11 +112,13 @@ impl<T: Copy, const N: usize> Stack<T, N> {
 
 /// Runs `f` on this CPU's frame cache, or returns `None` before the CPU
 /// has its per-CPU block.
+#[inline(always)]
 pub(super) fn with_frames<R>(f: impl FnOnce(&mut Stack<u32, FRAMES>) -> R) -> Option<R> {
     with(|caches| f(unsafe { &mut *caches.frames.get() }))
 }
 
 /// Runs `f` on this CPU's magazine for heap size class `class`.
+#[inline(always)]
 pub(super) fn with_objects<R>(
     class: usize,
     f: impl FnOnce(&mut Stack<*mut u8, OBJECTS>) -> R,
@@ -128,6 +130,7 @@ pub(super) fn with_objects<R>(
 /// this is an interrupt that landed while the CPU was changing them, or an
 /// allocation made from inside `f`. A task is not preempted, so it stays
 /// on this CPU throughout.
+#[inline(always)]
 fn with<R>(f: impl FnOnce(&CpuCaches) -> R) -> Option<R> {
     if !percpu::ready() {
         return None;

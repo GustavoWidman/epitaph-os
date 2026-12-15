@@ -432,6 +432,7 @@ impl Process {
     }
 
     /// The ABI the process's image speaks, which `execve` sets.
+    #[inline]
     pub fn personality(&self) -> Personality {
         *self.personality.lock()
     }
@@ -444,6 +445,7 @@ impl Process {
         &self.signal_head
     }
 
+    #[inline]
     pub fn life(&self) -> Life {
         self.state.lock().life
     }
@@ -811,6 +813,7 @@ impl Thread {
     }
 
     /// The calling thread's descriptor table.
+    #[inline]
     pub fn files(&self) -> Arc<FdTable> {
         self.live_files().expect("thread has exited")
     }
@@ -854,6 +857,7 @@ impl Thread {
 
     /// Runs `f` on the thread's signal state. After a change that may
     /// unblock a pending signal comes `signal::mask_changed`.
+    #[inline]
     pub fn with_signals<R>(&self, f: impl FnOnce(&mut ThreadSignals) -> R) -> R {
         f(&mut self.signals.lock())
     }
@@ -888,6 +892,7 @@ impl Thread {
         *self.restart.lock() = Some(restart);
     }
 
+    #[inline]
     pub fn take_restart(&self) -> Option<Restart> {
         self.restart.lock().take()
     }
@@ -917,6 +922,7 @@ impl Thread {
 
     /// Makes the CPU translate this thread's user addresses, or none once
     /// it has exited.
+    #[inline]
     pub(crate) fn activate_address_space(&self) {
         match &self.resources.lock().mm {
             Some(mm) => mm.activate(),
@@ -956,6 +962,7 @@ impl Current {
 }
 
 /// The running user task. Panics in a kernel thread.
+#[inline(always)]
 pub fn current() -> Current {
     let task = sched::current();
     assert!(task.user().is_some(), "a kernel thread has no user side");
