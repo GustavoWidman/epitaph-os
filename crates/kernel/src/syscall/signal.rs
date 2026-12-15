@@ -277,8 +277,9 @@ pub(super) fn find_thread(tgid: Option<Pid>, tid: Pid) -> Result<(Arc<Process>, 
 
 fn send_to_thread(tgid: Option<Pid>, tid: Pid, number: u32, info: Option<Message>) -> Result {
     let signal = signal_number(number)?;
-    let (process, task) = find_thread(tgid, tid)?;
-    if !signal::may_signal(&process, signal.unwrap_or(Signal(0))) {
+    let (_, task) = find_thread(tgid, tid)?;
+    let thread = task.user().expect("a signal goes to a user thread");
+    if !signal::may_signal_thread(thread, signal.unwrap_or(Signal(0))) {
         return Err(Errno::EPERM);
     }
     if let Some(signal) = signal {

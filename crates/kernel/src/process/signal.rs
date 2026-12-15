@@ -13,7 +13,7 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use abi::{Errno, KernelSigaction, Pod, SigactionFlags, SigaltStack, Siginfo, Signal, Sysno};
-use cred::OVERFLOW_ID;
+use cred::{Cred, OVERFLOW_ID};
 use landlock::Scope;
 use vfs::PollEvents;
 
@@ -346,15 +346,24 @@ fn ignored(process: &Process, signal: Signal, blocked: u64) -> bool {
 /// process in the caller's session. A Landlock domain may keep any of them
 /// from the others.
 pub fn may_signal(target: &Process, signal: Signal) -> bool {
+    may_signal_one(target, &target.cred(), signal)
+}
+
+/// [`may_signal`] for one thread, which may be in another domain than the
+/// first of its process, or have another user.
+pub fn may_signal_thread(target: &Thread, signal: Signal) -> bool {
+    may_signal_one(target.process(), &target.cred(), signal)
+}
+
+fn may_signal_one(target: &Process, theirs: &Cred, signal: Signal) -> bool {
     let current = current();
     let sender = current.process();
     if core::ptr::eq(&**sender, target) {
         return true;
     }
-    let (caller, theirs) = (super::cred(), target.cred());
+    let caller = super::cred();
     let in_session = signal == Signal::SIGCONT && sender.group().sid == target.group().sid;
-    caller.may_signal(&theirs)
-        || in_session && caller.reaches(&theirs, Scope::LANDLOCK_SCOPE_SIGNAL)
+    caller.may_signal(theirs) || in_session && caller.reaches(theirs, Scope::LANDLOCK_SCOPE_SIGNAL)
 }
 
 /// Whether a signal sent to `process` does nothing unless it is blocked.

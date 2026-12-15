@@ -99,15 +99,24 @@ pub fn pidfd_send_signal(fd: i32, number: u32, info: u64, flags: u32) -> Result 
     }
     let process = target.process()?;
     let signal = signal_number(number)?;
-    if !signal::may_signal(process, signal.unwrap_or(Signal(0))) {
+    // Whom the descriptor names is who is asked about, even when the whole
+    // process gets the signal. A first thread that ended before its process
+    // stands for it still.
+    let task = target.task();
+    let check = signal.unwrap_or(Signal(0));
+    let allowed = match task.as_ref().and_then(|task| task.user()) {
+        Some(thread) => signal::may_signal_thread(thread, check),
+        None => signal::may_signal(process, check),
+    };
+    if !allowed {
         return Err(Errno::EPERM);
     }
     let Some(signal) = signal else {
         return Ok(0);
     };
     if to_thread {
-        // A first thread that ended before its process takes no signals.
-        if let Some(task) = target.task() {
+        // It takes no signals then.
+        if let Some(task) = task {
             let info = info.unwrap_or_else(|| sent_by_caller(signal, SI_TKILL).into());
             signal::send_thread(&task, info)?;
         }
