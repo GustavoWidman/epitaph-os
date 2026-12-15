@@ -1,6 +1,9 @@
 #![no_std]
 
-pub const BOOT_INFO_VERSION: u32 = 4;
+pub const BOOT_INFO_VERSION: u32 = 5;
+
+/// The most bytes of random seed the loader hands over.
+pub const SEED_MAX: usize = 64;
 
 /// Virtual address of physical address 0 in the direct map.
 pub const PHYS_OFFSET: u64 = 0xffff_8000_0000_0000;
@@ -53,6 +56,11 @@ pub struct BootInfo {
     /// The command line, in ASCII. It lies in `MEMORY_TYPE_BOOT_DATA`.
     pub cmdline_phys: u64,
     pub cmdline_len: u64,
+    /// Random bytes for the kernel's generator, at most `SEED_MAX` and
+    /// maybe none, in `MEMORY_TYPE_BOOT_DATA`. Each is as good as the
+    /// firmware's own randomness. The kernel wipes them once it took them.
+    pub seed_phys: u64,
+    pub seed_len: u64,
 }
 
 #[repr(C)]

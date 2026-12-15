@@ -1,9 +1,11 @@
+mod seed;
+
 use core::convert::Infallible;
 use core::slice;
 
 use epitaph_boot::{
     BootInfo, BOOT_INFO_VERSION, MEMORY_TYPE_BOOT_DATA, MEMORY_TYPE_INITRD,
-    MEMORY_TYPE_KERNEL_IMAGE, PHYS_OFFSET,
+    MEMORY_TYPE_KERNEL_IMAGE, PHYS_OFFSET, SEED_MAX,
 };
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::{MemoryMap as _, MemoryMapMut as _};
@@ -26,10 +28,13 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
     let image = KernelImage::parse(file).map_err(|_| Status::LOAD_ERROR)?;
     let kernel = load_kernel(&image)?;
 
-    // `BootInfo`, with the command line after it.
+    // `BootInfo`, with the random seed and the command line after it.
     let boot_info_page = allocate(MemoryType(MEMORY_TYPE_BOOT_DATA), 1)?;
-    let cmdline_phys = boot_info_page + size_of::<BootInfo>() as u64;
-    let cmdline_room = PAGE_SIZE as usize - size_of::<BootInfo>();
+    let seed_phys = boot_info_page + size_of::<BootInfo>() as u64;
+    // SAFETY: that part of the page is this array's alone.
+    let seed_len = seed::gather(unsafe { &mut *(seed_phys as *mut [u8; SEED_MAX]) });
+    let cmdline_phys = seed_phys + SEED_MAX as u64;
+    let cmdline_room = (boot_info_page + PAGE_SIZE - cmdline_phys) as usize;
     // SAFETY: the rest of the page is this slice's alone.
     let cmdline_len = read_command_line(unsafe {
         slice::from_raw_parts_mut(cmdline_phys as *mut u8, cmdline_room)
@@ -71,6 +76,8 @@ pub(crate) fn boot() -> Result<Infallible, Status> {
             initrd_len: initrd.len() as u64,
             cmdline_phys,
             cmdline_len: cmdline_len as u64,
+            seed_phys,
+            seed_len: seed_len as u64,
         });
     }
     core::mem::forget(memory_map);
