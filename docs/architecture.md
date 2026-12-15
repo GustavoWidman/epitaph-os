@@ -32,7 +32,7 @@ Both architectures use 4 KiB pages, four translation levels, and 48-bit virtual 
 | `0x0000_0000_0000_0000` to `0x0000_7fff_ffff_ffff` | User space |
 | `0xffff_8000_0000_0000` to `0xffff_bfff_ffff_ffff` | Direct map of all physical memory, `virt = phys + PHYS_OFFSET` |
 | `0xffff_c000_0000_0000` to `0xffff_c03f_ffff_ffff` | Kernel dynamic mappings: kernel stacks with guard pages, device MMIO |
-| `0xffff_c040_0000_0000` to `0xffff_c047_ffff_ffff` | Large kernel buffers made of single frames, in slots of 8 MiB |
+| `0xffff_c040_0000_0000` to `0xffff_c047_ffff_ffff` | Large kernel buffers made of single frames, each in one or more slots of 8 MiB |
 | `0xffff_ffff_8000_0000` to the top | Kernel image |
 
 On `x86_64`, PML4 slots 256 to 511 belong to the kernel. The kernel allocates their next-level tables at boot and copies the 256 entries into every new address space, so later kernel mappings appear everywhere without a sync step. On `aarch64`, `TTBR1_EL1` holds the kernel tables and `TTBR0_EL1` holds the current process tables.

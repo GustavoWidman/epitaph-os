@@ -15,6 +15,7 @@ pub(super) const TESTS: &[Test] = &[
     ("heap_churn", heap_churn),
     ("frame_blocks", frame_blocks),
     ("scattered_buffers", scattered_buffers),
+    ("largest_buffers", largest_buffers),
     ("pages_in_rows", pages_in_rows),
     ("map_round_trip", map_round_trip),
     ("returns_memory", returns_memory),
@@ -298,6 +299,35 @@ fn use_scattered_buffers(len: usize) -> TestResult {
         }
     }
     Ok(())
+}
+
+/// Buffers that are larger than any block, next to small ones, as queues that
+/// grow need them.
+fn largest_buffers() -> TestResult {
+    const MIB: usize = 1 << 20;
+    const SIZES: [usize; 4] = [9 * MIB, 8 * MIB, 33 * MIB + 5, 5 * MIB];
+    for _ in 0..2 {
+        let mut buffers: Vec<Vec<u8>> = (1..)
+            .zip(SIZES)
+            .map(|(fill, len)| vec![fill; len])
+            .collect();
+        // One that comes where another was.
+        buffers[1] = vec![2; 17 * MIB];
+        for (fill, buffer) in (1..).zip(&buffers) {
+            let ends = [
+                buffer[0],
+                buffer[buffer.len() / 2],
+                buffer[buffer.len() - 1],
+            ];
+            check(ends == [fill; 3], "two large buffers overlap")?;
+        }
+    }
+    let mut queue = alloc::collections::VecDeque::new();
+    (0..1_100_000u64).for_each(|number| queue.push_back([number; 2]));
+    check(
+        (0..).zip(&queue).all(|(number, held)| *held == [number; 2]),
+        "a queue that grew",
+    )
 }
 
 /// A file's pages lie next to each other from the first index that starts a
