@@ -10,6 +10,7 @@ use std::slice;
 use crate::platform::Target;
 use crate::utils::{path_as_str, run_command, workspace_root};
 
+#[derive(Clone)]
 pub(crate) struct Store {
     /// The programs, whose `bin` directories the image links into its
     /// profile.
@@ -74,6 +75,17 @@ pub(crate) fn fetch_packages(target: Target, packages: &[String]) -> Result<Stor
     })
 }
 
+impl Store {
+    /// Adds `program` and what it needs.
+    pub(crate) fn add(&mut self, program: PathBuf) -> Result<(), String> {
+        self.closure.extend(closure(slice::from_ref(&program))?);
+        self.closure.sort();
+        self.closure.dedup();
+        self.programs.push(program);
+        Ok(())
+    }
+}
+
 /// Every store path that `paths` need, themselves included, sorted.
 pub(crate) fn closure(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let output = run("nix", &["path-info", "--recursive"], paths)?;
@@ -127,6 +139,23 @@ pub(crate) fn fetch_inputs(name: &str) -> Result<Package, String> {
             hash.trim()
         ),
     })
+}
+
+/// The store path of the flake's package `name`, built if the store has it
+/// not, by this machine alone.
+pub(crate) fn build(name: &str) -> Result<PathBuf, String> {
+    let output = Command::new("nix")
+        .current_dir(workspace_root())
+        .args(["build", "--no-link", "--print-out-paths", "--builders", ""])
+        .arg(format!(".#{name}"))
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|err| format!("failed to start nix build: {err}"))?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || path.is_empty() {
+        return Err(format!("nix build .#{name} failed: {}", output.status));
+    }
+    Ok(PathBuf::from(path))
 }
 
 /// What the local store's database knows of `paths`, as `nix-store

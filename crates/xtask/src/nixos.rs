@@ -3,15 +3,14 @@
 //! See docs/nixos.md.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::disk::{write_disk, Size, MIB};
 use crate::initramfs::add_tests;
-use crate::nix_store::closure;
+use crate::nix_store::{self, closure};
 use crate::platform::Target;
 use crate::tree::{add_store_path, read, Node, Tree};
-use crate::utils::{build_dir, path_as_str, workspace_root};
+use crate::utils::{build_dir, path_as_str};
 
 /// The service manager a system boots with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,19 +73,7 @@ pub(crate) fn disk_path(target: Target, manager: Manager) -> PathBuf {
 /// packages come from the binary cache and the rest is put together here,
 /// so no builder is asked for.
 pub(crate) fn system(target: Target, manager: Manager) -> Result<PathBuf, String> {
-    let package = manager.package(target);
-    let output = Command::new("nix")
-        .current_dir(workspace_root())
-        .args(["build", "--no-link", "--print-out-paths", "--builders", ""])
-        .arg(format!(".#{package}"))
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|err| format!("failed to start nix build: {err}"))?;
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() || path.is_empty() {
-        return Err(format!("nix build .#{package} failed: {}", output.status));
-    }
-    Ok(PathBuf::from(path))
+    nix_store::build(&manager.package(target))
 }
 
 /// Builds the disk of `target` that boots under `manager`: each `(name,
