@@ -32,10 +32,12 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | --- | --- |
 | `0x8000_0000` | Kernel image |
 | `0x8000_0001` | Page tables built by the loader |
-| `0x8000_0002` | `BootInfo`, the command line and the final memory map |
+| `0x8000_0002` | `BootInfo`, the command line, the random seed and the final memory map |
 | `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
 
 A missing initramfs leaves `initrd_phys` and `initrd_len` zero. The kernel reads the archive through the direct map and can hand its frames to the allocator once nothing reads it.
+
+The loader gathers a seed for the kernel's random number generator: 32 bytes from the firmware's `EFI_RNG_PROTOCOL`, and up to 32 that a boot loader before it, such as systemd-boot, left in the `LINUX_EFI_RANDOM_SEED_TABLE` configuration table, which it wipes. The kernel wipes the seed in turn once it is mixed in. `seed_len` is zero when neither is there. OVMF has the protocol on a CPU with RDRAND; edk2 for QEMU's `virt` machine has it with a virtio entropy device. The device tree's `/chosen/rng-seed` is out of reach, since that firmware describes the machine with ACPI and passes on no device tree.
 
 It then exits boot services and jumps to the kernel entry with the direct-map address of `BootInfo` in the first argument register. `BootInfo` fields that name loader buffers hold physical addresses.
 

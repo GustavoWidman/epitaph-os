@@ -33,7 +33,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
-| `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
+| `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::random_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
 The `fsbench`, `hello` and `nixos-systemd` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
@@ -47,7 +47,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 
 | Boot | Kernels | CPUs | What it holds |
 | --- | --- | --- | --- |
-| `ktest` | Epitaph | 4, 1 | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. The machine has a virtio-scsi and an NVMe disk that read as zeros. |
+| `ktest` | Epitaph | 4, 1 | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. The machine has a virtio-scsi and an NVMe disk that read as zeros, and a virtio entropy device. |
 | `user` | Epitaph, Linux | 4; Epitaph also 1 | The test initramfs: `/init` is the test runner, which loads the modules under `/lib/modules`, brings the loopback interface up, runs everything under `/tests`, then powers off. Linux's carries `af_packet`, which the x86_64 kernel builds as a module. |
 | `nix` | Epitaph, Linux | 4 | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils, python3, openssh and curl, the CA certificates, and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
 | `disk` | Epitaph, Linux | 4 | A data disk with an ext4 root that holds the test runner, the scripts and programs of `userspace/tests/disk`, the nix image's store and fixtures, and an initramfs that mounts it read-write and switches to it. The runner then runs the disk tests, remounts the root read-only and powers off, and xtask checks the disk the boot leaves. The machine has 2 GiB. |
@@ -242,6 +242,12 @@ The scripts of `userspace/tests/fsbench` are the tests of the `fsbench` boot and
 ### The ext4 crate
 
 `cargo test -p ext4` tests the reader and the writer on the host, with e2fsprogs from the dev shell. `read.rs` and `mke2fs.rs` read crafted images and one mke2fs made, `features.rs` checks which features open, open only read-only or refuse, and `hostile.rs` damages images, which must give errors, never a panic, an overflow or an endless read. `write.rs` changes images mke2fs made, unmounts them and has `e2fsck -fn` find them clean; `rw/churn.rs` runs random operation sequences against a model of the tree. `crash.rs` records every write and flush of a workload and rebuilds the disk as a power cut would leave it at many points, each write since the last flush kept or lost at random; this writer's replay and e2fsck's must both leave a clean filesystem holding what the last finished commit made durable. `log.rs` checks the log this writer keeps: many committed transactions replayed with a torn one ignored, the log wrapping around a 1024-block journal between checkpoints, revoke records that keep old copies off reused blocks, and commits and checkpoints split around their I/O, each under power cuts. `journal.rs` replays logs that debugfs's journal writer made, compares them with e2fsck's replay, damages them on purpose, and releases an orphan file left the way Linux leaves it. Journals Linux itself wrote are replayed by the `crash::linux-epitaph` boots.
+
+### The random crate
+
+`cargo test -p random` checks ChaCha20 against RFC 8439 and BLAKE2s against RFC 7693, the assembly against a plain one-block ChaCha20, and the properties the kernel counts on: a key is replaced in the expansion it makes, bytes are wiped as they are taken, and the generators of two CPUs never agree. `ktest::random` repeats the first vectors on the kernel's own target and takes the seed away for a moment to see who waits. `user::vdso_getrandom` calls the vDSO's function itself, since musl does not, and `nix::getrandom` has glibc call it under a filter that refuses the system call.
+
+An `aarch64` machine other than `ktest`'s may have no source of random bytes but time: without `RNDR` in its CPU its firmware has no seed either, and Epitaph seeds its pool from late sleeps. Linux, booted without firmware, gets a seed from QEMU's device tree there.
 
 ### The disk drivers
 
