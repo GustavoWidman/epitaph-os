@@ -1,0 +1,69 @@
+//! Signals the calling thread blocks and takes with `rt_sigtimedwait`.
+
+use std::time::Duration;
+
+use super::fail;
+use super::identity::must;
+use super::raw::{call, Sys, EAGAIN};
+
+const SIG_BLOCK: u64 = 0;
+
+pub const SI_TIMER: i32 = -2;
+pub const SI_MESGQ: i32 = -3;
+
+/// The kernel's `siginfo_t` of a signal that carries a value.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Taken {
+    pub signo: i32,
+    pub errno: i32,
+    pub code: i32,
+    _pad: i32,
+    /// The timer and its overruns, or the sender's pid and uid.
+    pub first: i32,
+    pub second: i32,
+    pub value: u64,
+    rest: [u64; 12],
+}
+
+const _: () = assert!(size_of::<Taken>() == 128);
+
+/// Blocks `signals` in the calling thread.
+pub fn block(signals: &[i32]) {
+    let set = signals.iter().fold(0u64, |set, it| set | 1 << (it - 1));
+    let args = [SIG_BLOCK, &raw const set as u64, 0, 8];
+    must(call(Sys::rt_sigprocmask, args), "rt_sigprocmask");
+}
+
+/// Takes `signal`, which is blocked, if it comes within `timeout`.
+pub fn take_within(signal: i32, timeout: Duration) -> Option<Taken> {
+    let set = 1u64 << (signal - 1);
+    let mut taken = Taken::default();
+    let timeout = [timeout.as_secs(), timeout.subsec_nanos().into()];
+    let args = [
+        &raw const set as u64,
+        &raw mut taken as u64,
+        timeout.as_ptr() as u64,
+        8,
+    ];
+    match call(Sys::rt_sigtimedwait, args) {
+        Ok(_) => Some(taken),
+        Err(EAGAIN) => None,
+        Err(errno) => fail(format!("rt_sigtimedwait failed with {errno}")),
+    }
+}
+
+/// Takes `signal`, which is blocked, and fails the test if it does not
+/// come.
+pub fn take(signal: i32) -> Taken {
+    let taken = take_within(signal, Duration::from_secs(20));
+    taken.unwrap_or_else(|| fail(format!("signal {signal} did not come")))
+}
+
+/// Whether `signal` is pending for the calling thread or its process.
+pub fn pending(signal: i32) -> bool {
+    let mut set = 0u64;
+    let args = [&raw mut set as u64, 8];
+    must(call(Sys::rt_sigpending, args), "rt_sigpending");
+    set & 1 << (signal - 1) != 0
+}

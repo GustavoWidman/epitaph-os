@@ -11,6 +11,7 @@ pub mod netlink;
 pub mod packet;
 pub mod pty;
 pub mod raw;
+pub mod signals;
 pub mod supervise;
 pub mod vgetrandom;
 pub mod watch_table;
