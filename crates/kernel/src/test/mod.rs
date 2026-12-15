@@ -3,7 +3,8 @@
 //! `SUITES`, in order, each reported as `<module>::<test>` through the result
 //! protocol in `docs/testing.md`. The machine powers off after the last one.
 //! A panic or a fatal exception fails the running test, aborts the suite and
-//! powers off too. The console test waits for input and comes last.
+//! powers off too. The console test waits for input and comes last. `tests=` on
+//! the command line picks some of them.
 
 mod cgroup;
 mod console;
@@ -19,12 +20,13 @@ mod storage;
 mod uaccess;
 mod user_mm;
 
+use alloc::vec::Vec;
 use core::{
     fmt::{self, Display, Write},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::{block, console::print_unlocked, kprintln, power, time};
+use crate::{block, cmdline, console::print_unlocked, kprintln, power, time};
 
 type TestResult = Result<(), &'static str>;
 type Test = (&'static str, fn() -> TestResult);
@@ -60,6 +62,9 @@ pub(crate) fn run() -> ! {
     RUNNING.store(true, Ordering::Release);
     let (mut passed, mut failed) = (0, 0);
     for (index, (name, test)) in tests().enumerate() {
+        if !wanted(&name) {
+            continue;
+        }
         record(format_args!("test {name} start"));
         let since = time::now().as_nanos();
         CURRENT_SINCE.store(since, Ordering::Relaxed);
@@ -132,6 +137,23 @@ fn tests() -> impl Iterator<Item = (Name, fn() -> TestResult)> {
         tests
             .iter()
             .map(move |&(test, run)| (Name { suite, test }, run))
+    })
+}
+
+/// Whether the command line asks for a test: with `tests=`, only for those
+/// whose name has the `::` segments of one of its filters, which commas
+/// separate, in a row.
+fn wanted(name: &Name) -> bool {
+    let options = core::str::from_utf8(cmdline::get()).unwrap_or_default();
+    let filters = options
+        .split_whitespace()
+        .find_map(|option| option.strip_prefix("tests="));
+    let name = ["ktest", name.suite, name.test];
+    filters.is_none_or(|filters| {
+        filters.split(',').any(|filter| {
+            let segments: Vec<&str> = filter.split("::").collect();
+            name.windows(segments.len()).any(|part| part == segments)
+        })
     })
 }
 

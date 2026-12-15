@@ -1,7 +1,8 @@
 //! Runs every test under `/tests`, or the ones `/etc/test-run` lists as
 //! `name program args...` lines, and reports each one on the console in the
 //! result protocol of `docs/testing.md` as part of the suite
-//! `/etc/test-suite` names.
+//! `/etc/test-suite` names. `tests=` on the kernel's command line picks some
+//! of them.
 //!
 //! As `/init` of a test initramfs it first mounts the kernel's filesystems,
 //! loads the modules under `/lib/modules` and brings the loopback interface
@@ -20,6 +21,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const COMMAND_LINE_PATH: &str = "/proc/cmdline";
 const TESTS_DIR: &str = "/tests";
 const MODULES_DIR: &str = "/lib/modules";
 const SUITE_PATH: &str = "/etc/test-suite";
@@ -111,7 +113,11 @@ fn main() {
         Some(path) if !init => path,
         _ => OsString::from("/bin:/sbin"),
     };
+    let wanted = Wanted::read();
     for (name, command) in discover() {
+        if !wanted.has(&format!("{suite}::{name}")) {
+            continue;
+        }
         record(&mut console, &format!("test {name} start"));
         let start = Instant::now();
         let end = run(command, &path);
@@ -271,6 +277,34 @@ fn loopback_up() {
             ioctl(fd, SIOCSIFFLAGS, &request);
         }
         close(fd);
+    }
+}
+
+/// The tests the kernel's command line asks for in `tests=`: those whose name
+/// has the `::` segments of one of its filters, which commas separate, in a
+/// row. All, if it has no such option.
+struct Wanted(Option<Vec<Vec<String>>>);
+
+fn segments(name: &str) -> Vec<String> {
+    name.split("::").map(str::to_owned).collect()
+}
+
+impl Wanted {
+    fn read() -> Self {
+        let line = fs::read_to_string(COMMAND_LINE_PATH).unwrap_or_default();
+        let option = line
+            .split_whitespace()
+            .find_map(|option| option.strip_prefix("tests="));
+        Self(option.map(|filters| filters.split(',').map(segments).collect()))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        let name = segments(name);
+        self.0.as_ref().is_none_or(|filters| {
+            filters
+                .iter()
+                .any(|filter| name.windows(filter.len()).any(|part| part == filter))
+        })
     }
 }
 

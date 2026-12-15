@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use clap::{Args, ValueEnum};
 
-use self::catalog::{Boot, BootKind, Kernel};
+use self::catalog::{Boot, BootKind, Image, Kernel};
 use self::report::{Entry, ExpectedFailures, Outcome};
 use crate::commands::DiskDevice;
 use crate::platform::{AccelChoice, Target};
@@ -122,7 +122,10 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
         all.retain(|boot| boot.disk == DiskDevice::VirtioBlk && boot.uses_disk());
         all.iter_mut().for_each(|boot| boot.disk = disk);
     }
-    let boots = select(all, &options.filters);
+    let mut boots = select(all, &options.filters);
+    for boot in &mut boots {
+        narrow(boot, &options.filters);
+    }
     if boots.is_empty() {
         return Err(format!(
             "no tests matched filters: {}{}",
@@ -225,14 +228,14 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     if failed > 0 {
         return Err(format!("{failed} test(s) failed"));
     }
-    let matched = entries
+    let unmatched: Vec<&str> = options
+        .filters
         .iter()
-        .any(|e| matches_any(&e.raw.name, &options.filters));
-    if !matched {
-        return Err(format!(
-            "no tests matched filters: {}",
-            options.filters.join(", ")
-        ));
+        .map(String::as_str)
+        .filter(|filter| !entries.iter().any(|e| matches(&e.raw.name, filter)))
+        .collect();
+    if !unmatched.is_empty() {
+        return Err(format!("no tests matched: {}", unmatched.join(", ")));
     }
     Ok(())
 }
@@ -292,4 +295,43 @@ mod tests {
         assert!(!matches("ktest::user_mm::fork", "mm"));
         assert!(!matches("ktest::mm::heap_churn", "ktest::heap_churn"));
     }
+}
+/// Tests that run only together: what the host does, and the guest's end of
+/// it.
+const PAIRS: [[&str; 2]; 2] = [
+    [net::HOSTFWD_TEST, "net::hostfwd"],
+    ["console::console_input", "ktest::console::echo"],
+];
+
+/// Has `boot` run only the tests the filters name. It runs all of them when a
+/// filter names the boot itself, or nothing but the host's checks of what the
+/// tests leave.
+fn narrow(boot: &mut Boot, filters: &[String]) {
+    let BootKind::Image(image) = boot.kind else {
+        return;
+    };
+    let names_test = boot
+        .known_names()
+        .filter(|name| !image.host_checks().contains(&name.as_str()))
+        .any(|name| matches_any(&name, filters));
+    if filters.is_empty()
+        || matches_any(&boot.name(), filters)
+        || !(names_test || boot.reports_unknown())
+    {
+        return;
+    }
+    boot.only = filters.to_vec();
+    for pair in PAIRS {
+        if pair.iter().any(|name| matches_any(name, filters)) {
+            boot.only.extend(pair.map(str::to_string));
+        }
+    }
+    if image == Image::Net {
+        // It leases the address the others use.
+        boot.only.push(format!("net::{}", net::FIRST_TEST));
+    }
+    let only = &boot.only;
+    boot.expected.retain(|name| matches_any(name, only));
+    boot.scripts
+        .retain(|script| matches_any(&script.name, only));
 }
