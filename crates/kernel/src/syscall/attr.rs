@@ -286,6 +286,7 @@ pub fn umount2(target: u64, flags: u32) -> Result {
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
 const ST_RDONLY: i64 = 1;
 const ST_VALID: i64 = 0x20;
 
@@ -316,6 +317,7 @@ fn statfs_of(location: &Path) -> Statfs {
     let page = PAGE_SIZE as u64;
     let magic = match location.filesystem_name() {
         "proc" => PROC_SUPER_MAGIC,
+        "devpts" => DEVPTS_SUPER_MAGIC,
         _ => TMPFS_MAGIC,
     };
     Statfs {
@@ -393,7 +395,7 @@ const QUALIFIERS: u64 = MS_RDONLY
 /// another directory; and `MS_REMOUNT`, which changes the mount's flags and
 /// makes an ext4 read-only or read-write. Bind mounts and other
 /// filesystems fail.
-pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> Result {
+pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Result {
     let flags = if flags & 0xffff_0000 == MS_MGC_VAL {
         flags & 0xffff
     } else {
@@ -401,11 +403,16 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R
     };
     process::require(Capability::SysAdmin)?;
     let target = read_path(target)?;
+    let options = match data {
+        0 => Vec::new(),
+        address => uaccess::read_c_string(address, PAGE_SIZE)?,
+    };
     let at = with_caller(|caller| lookup(caller, AT_FDCWD, &target, AtFlags::empty()))?;
     if flags & MS_REMOUNT != 0 {
         if !at.is_mount_root() {
             return Err(Errno::EINVAL);
         }
+        at.filesystem().reconfigure(&options)?;
         at.filesystem().remount(flags & MS_RDONLY != 0)?;
         at.set_mount_flags(mount_flags(flags));
         return Ok(0);
@@ -432,7 +439,7 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, _data: u64) -> R
             let name = alloc::string::String::from_utf8_lossy(&source).into_owned();
             crate::fs::ext4::mount(device, name, flags & MS_RDONLY != 0)?
         }
-        _ => crate::fs::filesystem(&fstype)?,
+        _ => crate::fs::filesystem(&fstype, &options)?,
     };
     vfs().mount(&at, filesystem, mount_flags(flags))?;
     Ok(0)

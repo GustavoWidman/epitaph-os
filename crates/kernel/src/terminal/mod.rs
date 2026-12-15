@@ -1,0 +1,522 @@
+//! Terminals: the N_TTY line discipline between the programs on a terminal
+//! and what is at its other end, the serial port or the master of a
+//! pseudo-terminal.
+//!
+//! A [`Terminal`] has one lock around its [`Tty`] and who controls it.
+//! Every change to it goes through [`Terminal::change`], which compares
+//! what readers and writers could do before and after, and wakes those who
+//! can go on.
+
+pub mod console;
+pub mod job;
+pub mod pty;
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use abi::{
+    Errno, Flow, FlushQueue, Ioctl, LocalFlags, OpenFlags, Signal, Termios, Termios2, Winsize,
+};
+use cred::Capability;
+use tty::{Read, Tty};
+use vfs::{Dev, FileOps, OpenFile, PollEvents, PollHead};
+
+use self::pty::{Ends, Master};
+use crate::{
+    poll::Head,
+    process::{
+        self,
+        signal::{self, Restart, SI_KERNEL},
+        Pid,
+    },
+    sync::IrqSpinLock,
+    time, uaccess,
+};
+
+const INPUT: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
+const OUTPUT: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0);
+/// What a file whose terminal hung up is ready for: every call returns.
+const HUNG_UP: PollEvents = PollEvents(INPUT.0 | OUTPUT.0 | PollEvents::ERR.0 | PollEvents::HUP.0);
+
+/// One end of a terminal: who waits there, and how often something
+/// happened that they wait for.
+struct Side {
+    changes: AtomicU64,
+    head: Arc<Head>,
+}
+
+impl Side {
+    fn new() -> Side {
+        Side {
+            changes: AtomicU64::new(0),
+            head: Arc::new(Head::new()),
+        }
+    }
+
+    fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+
+    fn announce(&self, events: PollEvents) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
+        self.head.notify(events);
+    }
+
+    /// Blocks until something happens after `seen`; `false` once
+    /// `deadline` passes.
+    fn wait(
+        &self,
+        events: PollEvents,
+        seen: u64,
+        deadline: Option<time::Instant>,
+    ) -> Result<bool, Errno> {
+        let changed = || (self.changes() != seen).then_some(());
+        let woken = self.head.wait(events, deadline, Restart::Sys, changed)?;
+        Ok(woken.is_some())
+    }
+}
+
+/// What is at the other end of a terminal.
+enum Line {
+    Serial,
+    Pty(Master),
+}
+
+struct State {
+    tty: Tty,
+    /// The session whose controlling terminal this is.
+    session: Option<Pid>,
+    /// `TIOCEXCL`: only `CAP_SYS_ADMIN` opens it again.
+    exclusive: bool,
+    ends: Ends,
+}
+
+impl State {
+    /// The process group the keys and a change of size signal.
+    fn foreground(&self) -> Option<Pid> {
+        self.session.and(self.tty.foreground_group())
+    }
+
+    /// Whether a master has something to read.
+    fn master_readable(&self) -> bool {
+        self.tty.pending_output() > 0 || self.ends.packet && self.tty.has_packet_status()
+    }
+}
+
+/// Who a change may have let go on, beyond what [`Terminal::change`] sees
+/// for itself.
+#[derive(Default)]
+struct News {
+    /// The programs reading from the terminal.
+    readers: bool,
+}
+
+pub struct Terminal {
+    /// The device number, which `/proc/<pid>/stat` shows.
+    dev: Dev,
+    line: Line,
+    state: IrqSpinLock<State>,
+    /// Where the programs on the terminal wait.
+    side: Side,
+    /// How often the terminal hung up. A file opened before the last time
+    /// reads nothing and writes nowhere.
+    hangups: AtomicU32,
+}
+
+impl Terminal {
+    fn new(dev: Dev, line: Line, tty: Tty) -> Terminal {
+        Terminal {
+            dev,
+            line,
+            state: IrqSpinLock::new(State {
+                tty,
+                session: None,
+                exclusive: false,
+                ends: Ends::default(),
+            }),
+            side: Side::new(),
+            hangups: AtomicU32::new(0),
+        }
+    }
+
+    fn master(&self) -> Option<&Master> {
+        match &self.line {
+            Line::Serial => None,
+            Line::Pty(master) => Some(master),
+        }
+    }
+
+    /// The device number and the foreground process group, 0 for none.
+    pub fn dev_and_foreground(&self) -> (Dev, Pid) {
+        (self.dev, self.state.lock().foreground().unwrap_or(0))
+    }
+
+    /// Runs `f` on the state, sends what it left to send, and wakes who
+    /// may go on.
+    fn change<R>(&self, f: impl FnOnce(&mut State, &mut News) -> R) -> R {
+        let mut news = News::default();
+        let (result, writers, master_readers, master_writers);
+        {
+            let mut state = self.state.lock();
+            let writable = state.tty.writable();
+            let room = state.tty.input_room() > 0;
+            let available = state.tty.bytes_available();
+            let output = state.tty.pending_output();
+            let status = state.tty.has_packet_status();
+            result = f(&mut state, &mut news);
+            if let Line::Serial = self.line {
+                console::transmit(&mut state.tty);
+            }
+            news.readers |= state.tty.bytes_available() > available;
+            writers = !writable && state.tty.writable();
+            master_readers = state.tty.pending_output() > output
+                || state.ends.packet && !status && state.tty.has_packet_status();
+            master_writers = !room && state.tty.input_room() > 0;
+        }
+        if news.readers {
+            self.side.announce(INPUT);
+        }
+        if writers {
+            self.side.announce(OUTPUT);
+        }
+        if let Line::Pty(master) = &self.line {
+            if master_readers {
+                master.side.announce(INPUT | PollEvents::PRI);
+            }
+            if master_writers {
+                master.side.announce(OUTPUT);
+            }
+        }
+        result
+    }
+
+    /// Feeds the bytes `next` gives to the line discipline, as typed, and
+    /// signals the foreground process group for those that ask it.
+    fn receive(&self, mut next: impl FnMut(&Tty) -> Option<u8>) {
+        let mut signals = [None; 3];
+        let foreground = self.change(|state, news| {
+            while let Some(byte) = next(&state.tty) {
+                let received = state.tty.receive(byte);
+                news.readers |= received.wake_readers;
+                if let Some(slot) = signals.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = received.signal;
+                }
+            }
+            state.foreground()
+        });
+        for signal in signals.into_iter().flatten() {
+            signal_group(foreground, signal);
+        }
+    }
+
+    /// The read loop: `wait(seen, deadline)` blocks until something happens
+    /// after `seen` (`true`) or `deadline` passes (`false`). `gone` says
+    /// whether the file reading has hung up.
+    fn read(
+        &self,
+        buf: &mut [u8],
+        nonblocking: bool,
+        gone: impl Fn() -> bool,
+        wait: impl Fn(u64, Option<time::Instant>) -> Result<bool, Errno>,
+    ) -> Result<usize, Errno> {
+        loop {
+            let seen = self.side.changes();
+            if gone() {
+                return Ok(0);
+            }
+            let (outcome, closed) =
+                self.change(|state, _| (state.tty.read(buf), state.ends.master_closed));
+            let timeout = match outcome {
+                Read::Done(count) => return Ok(count),
+                Read::Block { .. } if closed => return Err(Errno::EIO),
+                Read::Block { .. } if nonblocking => return Err(Errno::EAGAIN),
+                Read::Block { timeout } => timeout,
+            };
+            let deadline = timeout.map(|timeout| time::now() + timeout);
+            if !wait(seen, deadline)? {
+                return Ok(self.change(|state, _| state.tty.read_timed_out(buf)));
+            }
+        }
+    }
+}
+
+/// Sends `signal` from a terminal to a process group.
+fn signal_group(group: Option<Pid>, signal: Signal) {
+    if let Some(pgid) = group {
+        let _ = signal::send_group(pgid, Some(signal::info(signal, SI_KERNEL)), false);
+    }
+}
+
+/// A terminal as the programs on it have it open: `/dev/console`,
+/// `/dev/tty` and `/dev/pts/<n>`.
+pub struct TerminalFile {
+    terminal: Arc<Terminal>,
+    /// The terminal's hangups when the file was opened; `None` for a file
+    /// no hangup ends, as `/dev/console`.
+    hangups: Option<u32>,
+}
+
+impl TerminalFile {
+    /// Opens `terminal`. The leader of a session without a controlling
+    /// terminal that may read it gets it as its own, unless `flags` or
+    /// `keep_off` say not to.
+    pub fn open(
+        terminal: Arc<Terminal>,
+        flags: OpenFlags,
+        keep_off: bool,
+    ) -> Result<TerminalFile, Errno> {
+        // Read first, so that a hangup meanwhile ends this file too.
+        let hangups = terminal.hangups.load(Ordering::Acquire);
+        {
+            let mut state = terminal.state.lock();
+            state.ends.check_open()?;
+            if state.exclusive && !process::capable(Capability::SysAdmin) {
+                return Err(Errno::EBUSY);
+            }
+            state.ends.opened();
+        }
+        let readable = flags & OpenFlags::O_ACCMODE != OpenFlags::O_WRONLY;
+        if readable && !keep_off && !flags.contains(OpenFlags::O_NOCTTY) {
+            job::take_if_free(&terminal);
+        }
+        Ok(TerminalFile {
+            hangups: Some(hangups),
+            terminal,
+        })
+    }
+
+    fn hung_up(&self) -> bool {
+        self.hangups
+            .is_some_and(|at_open| at_open != self.terminal.hangups.load(Ordering::Acquire))
+    }
+}
+
+impl FileOps for TerminalFile {
+    fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        if self.hung_up() {
+            return Ok(0);
+        }
+        let terminal = &self.terminal;
+        job::check_foreground(terminal, Signal::SIGTTIN)?;
+        let wait = |seen, deadline| terminal.side.wait(INPUT, seen, deadline);
+        terminal.read(buf, file.nonblocking(), || self.hung_up(), wait)
+    }
+
+    fn write(&self, file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        let terminal = &self.terminal;
+        if self.hung_up() {
+            return Err(Errno::EIO);
+        }
+        if terminal.state.lock().tty.termios().c_lflag & LocalFlags::TOSTOP.0 != 0 {
+            job::check_foreground(terminal, Signal::SIGTTOU)?;
+        }
+        let mut written = 0;
+        // What a write that cannot go on returns.
+        let so_far = |written: usize, err: Errno| match written {
+            0 => Err(err),
+            _ => Ok(written),
+        };
+        loop {
+            let seen = terminal.side.changes();
+            let (taken, full) = terminal.change(|state, _| {
+                if state.ends.master_closed || self.hung_up() {
+                    return (None, false);
+                }
+                let taken = state.tty.write(&buf[written..]);
+                (Some(taken), !state.tty.writable())
+            });
+            match taken {
+                None => return so_far(written, Errno::EIO),
+                Some(taken) => written += taken,
+            }
+            if written == buf.len() {
+                return Ok(written);
+            }
+            // A serial line has sent what filled the queue by now.
+            if full && terminal.state.lock().tty.writable() {
+                continue;
+            }
+            if file.nonblocking() {
+                return so_far(written, Errno::EAGAIN);
+            }
+            if let Err(err) = terminal.side.wait(OUTPUT, seen, None) {
+                return so_far(written, err);
+            }
+        }
+    }
+
+    fn ioctl(&self, file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        if self.hung_up() {
+            return Err(match Ioctl(cmd) {
+                Ioctl::TIOCSPGRP => Errno::ENOTTY,
+                _ => Errno::EIO,
+            });
+        }
+        match Ioctl(cmd) {
+            Ioctl::TCSETS
+            | Ioctl::TCSETSW
+            | Ioctl::TCSETSF
+            | Ioctl::TCSETS2
+            | Ioctl::TCSETSW2
+            | Ioctl::TCSETSF2
+            | Ioctl::TCFLSH
+            | Ioctl::TCXONC
+            | Ioctl::TCSBRK
+            | Ioctl::TCSBRKP
+            | Ioctl::TIOCSETD
+            | Ioctl::TIOCSBRK
+            | Ioctl::TIOCCBRK => job::check_foreground(&self.terminal, Signal::SIGTTOU)?,
+            _ => {}
+        }
+        match Ioctl(cmd) {
+            Ioctl::FIONREAD => {
+                let available = self.terminal.state.lock().tty.bytes_available();
+                uaccess::write(arg, &(available as i32))?;
+            }
+            Ioctl::TCFLSH => {
+                let queue = FlushQueue(arg as u32);
+                self.terminal.change(|state, _| state.tty.flush(queue))?;
+            }
+            Ioctl::TCXONC => {
+                let action = Flow(arg as u32);
+                self.terminal.change(|state, _| state.tty.flow(action))?;
+            }
+            Ioctl::TIOCNOTTY => job::give_up(&self.terminal)?,
+            Ioctl::TIOCGPGRP | Ioctl::TIOCGSID if !job::is_controlling(&self.terminal) => {
+                return Err(Errno::ENOTTY)
+            }
+            _ => return self.terminal.ioctl(file, cmd, arg),
+        }
+        Ok(0)
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.terminal.side.head.clone())
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        let state = self.terminal.state.lock();
+        if self.hung_up() || state.ends.master_closed {
+            return HUNG_UP;
+        }
+        let mut events = PollEvents(0);
+        if state.tty.readable() {
+            events = events | INPUT;
+        }
+        if state.tty.writable() {
+            events = events | OUTPUT;
+        }
+        events
+    }
+
+    fn release(&self, _file: &OpenFile) {
+        self.terminal.closed();
+    }
+}
+
+impl Terminal {
+    /// The calls that mean the same on a terminal and on its master.
+    fn ioctl(self: &Arc<Self>, file: &OpenFile, cmd: u32, arg: u64) -> Result<u64, Errno> {
+        match Ioctl(cmd) {
+            Ioctl::TCGETS => {
+                let termios = self.state.lock().tty.termios();
+                uaccess::write(arg, &termios)?;
+            }
+            Ioctl::TCGETS2 => {
+                let termios = self.state.lock().tty.termios2();
+                uaccess::write(arg, &termios)?;
+            }
+            // A master sees output as it is written and the UART has it by
+            // then, so there is never any left to drain for TCSETSW.
+            Ioctl::TCSETS | Ioctl::TCSETSW | Ioctl::TCSETSF => {
+                let termios: Termios = uaccess::read(arg)?;
+                let flush = Ioctl(cmd) == Ioctl::TCSETSF;
+                self.set_termios(flush, |tty| tty.set_termios(termios))?;
+            }
+            Ioctl::TCSETS2 | Ioctl::TCSETSW2 | Ioctl::TCSETSF2 => {
+                let termios: Termios2 = uaccess::read(arg)?;
+                let flush = Ioctl(cmd) == Ioctl::TCSETSF2;
+                self.set_termios(flush, |tty| tty.set_termios2(termios))?;
+            }
+            Ioctl::TIOCGWINSZ => {
+                let window = self.state.lock().tty.window_size();
+                uaccess::write(arg, &window)?;
+            }
+            Ioctl::TIOCSWINSZ => {
+                let window: Winsize = uaccess::read(arg)?;
+                let (signal, foreground) = self.change(|state, _| {
+                    let signal = state.tty.set_window_size(window);
+                    (signal, state.foreground())
+                });
+                if let Some(signal) = signal {
+                    signal_group(foreground, signal);
+                }
+            }
+            Ioctl::TIOCGPGRP => {
+                // No foreground group reads as 0.
+                let group = self.state.lock().foreground().unwrap_or(0);
+                uaccess::write(arg, &group)?;
+            }
+            Ioctl::TIOCSPGRP => job::set_foreground(self, arg)?,
+            Ioctl::TIOCSCTTY => job::take(self, file, arg == 1)?,
+            Ioctl::TIOCGSID => {
+                let session = self.state.lock().session.ok_or(Errno::ENOTTY)?;
+                uaccess::write(arg, &session)?;
+            }
+            Ioctl::TIOCEXCL => self.state.lock().exclusive = true,
+            Ioctl::TIOCNXCL => self.state.lock().exclusive = false,
+            Ioctl::TIOCGEXCL => {
+                let exclusive = self.state.lock().exclusive;
+                uaccess::write(arg, &i32::from(exclusive))?;
+            }
+            Ioctl::TIOCGETD => uaccess::write(arg, &0i32)?,
+            Ioctl::TIOCSETD => {
+                // N_TTY is the only line discipline.
+                if uaccess::read::<i32>(arg)? != 0 {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            Ioctl::TIOCGDEV => uaccess::write(arg, &(self.dev.encode() as u32))?,
+            Ioctl::TIOCOUTQ => uaccess::write(arg, &0i32)?,
+            Ioctl::TIOCSTI => {
+                // A program that could type for someone else would get at
+                // the shell root started it from.
+                process::require(Capability::SysAdmin).map_err(|_| Errno::EIO)?;
+                let mut byte = Some(uaccess::read::<u8>(arg)?);
+                self.receive(|_| byte.take());
+            }
+            Ioctl::TIOCVHANGUP => {
+                process::require(Capability::SysAdmin)?;
+                job::hang_up(self, false);
+            }
+            Ioctl::TCSBRK | Ioctl::TCSBRKP | Ioctl::TIOCSBRK | Ioctl::TIOCCBRK => {}
+            _ => return Err(Errno::ENOTTY),
+        }
+        Ok(0)
+    }
+
+    fn set_termios(&self, flush: bool, set: impl FnOnce(&mut Tty)) -> Result<(), Errno> {
+        self.change(|state, news| {
+            if flush {
+                state.tty.flush(FlushQueue::TCIFLUSH)?;
+            }
+            set(&mut state.tty);
+            // Input may be readable by the new rules.
+            news.readers = true;
+            Ok(())
+        })
+    }
+
+    /// A program closed the terminal. When it was the last to have a
+    /// pseudo-terminal open, the master reads the end, and the terminal
+    /// stops controlling a session.
+    fn closed(&self) {
+        let Some(master) = self.master() else {
+            return;
+        };
+        if self.state.lock().ends.closed() {
+            job::release(self);
+            master.side.announce(INPUT | PollEvents::HUP);
+        }
+    }
+}

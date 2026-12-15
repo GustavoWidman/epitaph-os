@@ -77,6 +77,17 @@ fn main() {
     // Mount errors are ignored: a kernel without devtmpfs or procfs still runs
     // the tests that need neither.
     try_mount(c"devtmpfs", c"/dev", c"devtmpfs");
+    let _ = fs::create_dir("/dev/pts");
+    // SAFETY: every pointer is a NUL-terminated string.
+    unsafe {
+        mount(
+            c"devpts".as_ptr(),
+            c"/dev/pts".as_ptr(),
+            c"devpts".as_ptr(),
+            0,
+            c"gid=5,mode=620,ptmxmode=666".as_ptr().cast(),
+        );
+    }
     try_mount(c"proc", c"/proc", c"proc");
     loopback_up();
 

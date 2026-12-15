@@ -528,6 +528,18 @@ pub trait FileSystem: Send + Sync {
         Ok(())
     }
 
+    /// The options `/proc/mounts` shows after those every mount has, each
+    /// after a comma.
+    fn options(&self) -> String {
+        String::new()
+    }
+
+    /// `MS_REMOUNT`: takes the options of the filesystem's own from the
+    /// text `mount` passes. `EINVAL` for one it does not have.
+    fn reconfigure(&self, _options: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
     /// The last mount of the filesystem went away: nothing reaches it
     /// through the tree any more. A disk filesystem writes everything out
     /// and leaves its disk clean.

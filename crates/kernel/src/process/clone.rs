@@ -14,6 +14,7 @@ use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     mm::VirtAddr,
     sched,
+    terminal::job,
 };
 
 /// The flags `clone` acts on or accepts without effect.
@@ -139,6 +140,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             *parent.rlimits.lock(),
             handlers,
         );
+        job::inherit(parent, &child);
         // The death signal starts afresh.
         let undumpable = parent.controls.undumpable.load(Ordering::Relaxed);
         child

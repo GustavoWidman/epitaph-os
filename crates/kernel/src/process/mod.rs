@@ -60,6 +60,7 @@ use crate::{
     poll::Head,
     sched::{self, Task, WaitQueue},
     sync::IrqSpinLock,
+    terminal::job::Controlling,
     time::Instant,
 };
 
@@ -247,6 +248,8 @@ pub struct Process {
     signal_head: Arc<Head>,
     /// What `prctl` sets.
     pub controls: Controls,
+    /// The terminal that controls the process.
+    pub controlling: IrqSpinLock<Controlling>,
 }
 
 /// The process attributes `prctl` sets and reads.
@@ -294,6 +297,7 @@ impl Process {
             thread_exited: WaitQueue::new(),
             signal_head: Arc::new(Head::new()),
             controls: Controls::default(),
+            controlling: IrqSpinLock::new(Controlling::default()),
         });
         PROCESSES
             .lock()

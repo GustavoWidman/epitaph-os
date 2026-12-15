@@ -10,7 +10,9 @@ use vfs::MountFlags;
 
 use super::{Entry, Table};
 use crate::{
-    block, fs, inet, mm, percpu,
+    block,
+    fs::{self, devpts},
+    inet, mm, percpu,
     process::{self, current},
     random, sched, time, uts,
 };
@@ -94,9 +96,18 @@ static SYS_KERNEL: Table = Table {
         ("osrelease", Entry::File(|| text(RELEASE))),
         ("ostype", Entry::File(|| text("Linux"))),
         ("pid_max", Entry::File(|| line(4_194_304))),
+        ("pty", Entry::Dir(&SYS_KERNEL_PTY)),
         ("random", Entry::Dir(&SYS_KERNEL_RANDOM)),
         ("threads-max", Entry::File(|| line(65536))),
         ("version", Entry::File(|| text(VERSION))),
+    ],
+};
+
+static SYS_KERNEL_PTY: Table = Table {
+    id: 10,
+    entries: &[
+        ("max", Entry::File(|| line(devpts::MAX.into()))),
+        ("nr", Entry::File(|| line(devpts::count().into()))),
     ],
 };
 
@@ -235,7 +246,7 @@ fn version() -> String {
 }
 
 fn filesystems() -> String {
-    String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\n\text4\n")
+    String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tdevpts\n\text4\n")
 }
 
 /// The mounts as the caller sees them from its root.
@@ -264,9 +275,10 @@ fn mounts() -> String {
             .collect();
         let _ = writeln!(
             out,
-            "{} {} {name} {mode}{options},relatime 0 0",
+            "{} {} {name} {mode}{options},relatime{} 0 0",
             source.as_deref().unwrap_or(name),
-            String::from_utf8_lossy(&at)
+            String::from_utf8_lossy(&at),
+            mount.filesystem().options()
         );
     }
     out

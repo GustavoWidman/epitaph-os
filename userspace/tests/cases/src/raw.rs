@@ -36,6 +36,7 @@ numbers! {
     fcntl 72 25
     getgroups 115 158
     getpid 39 172
+    getppid 110 173
     getresgid 120 150
     getresuid 118 148
     gettid 186 178
@@ -66,6 +67,8 @@ numbers! {
     setresgid 119 149
     setresuid 117 147
     setreuid 113 145
+    setsid 112 157
+    setpgid 109 154
     setuid 105 146
     setxattr 188 5
     socket 41 198
@@ -75,6 +78,7 @@ numbers! {
     umount2 166 39
     unlinkat 263 35
     utimensat 280 88
+    vhangup 153 58
 }
 
 /// Makes the call and returns its result, or its error number.

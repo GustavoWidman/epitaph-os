@@ -15,7 +15,9 @@ use crate::{
         self, current, signal, CloneArgs, Event, ExitStatus, Group, Pid, Process, Selector,
         WaitOptions, RLIMIT_COUNT, RLIMIT_NOFILE,
     },
-    sched, uaccess,
+    sched,
+    terminal::job,
+    uaccess,
 };
 
 const ARCH_SET_FS: u32 = 0x1002;
@@ -366,15 +368,8 @@ pub fn getsid(pid: Pid) -> Result {
 
 pub fn setsid() -> Result {
     let process = current().process().clone();
-    let pid = process.pid();
-    if process::group_exists(pid, None) {
-        return Err(Errno::EPERM);
-    }
-    process.set_group(Group {
-        pgid: pid,
-        sid: pid,
-    });
-    Ok(pid as u64)
+    job::start_session(&process)?;
+    Ok(process.pid() as u64)
 }
 
 pub fn prlimit64(pid: Pid, resource: u32, new: u64, old: u64) -> Result {

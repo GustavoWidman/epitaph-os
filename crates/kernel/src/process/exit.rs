@@ -11,7 +11,7 @@ use super::{
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
     ExitStatus, Life, Process,
 };
-use crate::{dev, futex, kprintln, mm::user, sched};
+use crate::{futex, kprintln, mm::user, sched, terminal::job};
 
 /// `exit_group`: ends every thread of the calling process. The process
 /// ends with `status` unless it is already ending with another.
@@ -86,17 +86,13 @@ pub fn exit_thread(status: ExitStatus) -> ! {
 }
 
 /// The last thread of `process` has gone: hands its children to init,
-/// leaves the console if it led the console's session, and tells the
-/// parent.
+/// gives its terminal up if it led a session, and tells the parent.
 fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     if process.pid == 1 {
         kprintln!("Epitaph init exited status={status}");
     }
-    let group = process.group();
-    if group.sid == process.pid {
-        dev::console::session_ended(group.sid);
-    }
     let children: Vec<Arc<Process>> = core::mem::take(&mut process.family.lock().children);
+    job::process_ends(process, &children);
     for child in &children {
         let death_signal = child.controls.death_signal.load(Ordering::Relaxed);
         if death_signal != 0 {

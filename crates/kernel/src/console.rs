@@ -1,5 +1,5 @@
 //! The kernel console on the boot serial port: formatted output from any
-//! context. Input goes to the console tty in `dev::console`.
+//! context. Input goes to the console tty in `terminal::console`.
 
 use core::fmt::{self, Write};
 
@@ -67,10 +67,10 @@ pub(crate) fn write_raw(bytes: &[u8]) {
 /// Blocks until the console tty has input, then reads up to
 /// `buffer.len()` bytes of it and returns how many.
 pub fn read(buffer: &mut [u8]) -> usize {
-    crate::dev::console::read(buffer)
+    crate::terminal::console::read(buffer)
 }
 
 /// The receive interrupt.
 pub(crate) fn on_input_interrupt() {
-    crate::dev::console::receive();
+    crate::terminal::console::receive();
 }
