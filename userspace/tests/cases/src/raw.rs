@@ -68,6 +68,8 @@ numbers! {
     reboot 169 142
     removexattr 197 14
     renameat2 316 276
+    rt_sigprocmask 14 135
+    rt_sigsuspend 130 133
     sched_setaffinity 203 122
     seccomp 317 277
     setdomainname 171 162

@@ -13,7 +13,10 @@ use vfs::{OpenFile, PollEvents, PollHead, Watcher};
 use super::{signal::check_set_size, time::deadline_after, time::read_duration, Result};
 use crate::{
     poll::{self, ALWAYS},
-    process::{current, signal::Restart, signal::UNBLOCKABLE},
+    process::{
+        current,
+        signal::{self, Restart, UNBLOCKABLE},
+    },
     sched, time,
     time::Instant,
     uaccess,
@@ -107,11 +110,7 @@ pub(super) fn with_sigmask(sigmask: u64, set_size: u64, call: impl FnOnce() -> R
     if result != Err(Errno::EINTR) {
         // The handler of the signal that interrupts the call runs under the
         // call's mask; delivery puts the saved mask back afterwards.
-        thread.with_signals(|signals| {
-            if let Some(saved) = signals.saved_mask.take() {
-                signals.mask = saved;
-            }
-        });
+        signal::restore_mask(thread);
     }
     result
 }

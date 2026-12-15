@@ -374,13 +374,17 @@ fn generate(
             let user = task.user().expect("a process's tasks are user tasks");
             user.with_signals(|signals| signals.pending.add(info))?;
             process.signal_head().notify(QUEUED);
-            if !blocking {
+            // A thread that unblocked the signal meanwhile may have looked
+            // for it before it was there.
+            if !blocking || !blocked(&task) {
                 wake(&task);
             }
         }
         None => {
-            let target =
-                process.with_threads(|threads| threads.iter().find(|task| !blocked(task)).cloned());
+            let unblocked = || {
+                process.with_threads(|threads| threads.iter().find(|task| !blocked(task)).cloned())
+            };
+            let target = unblocked();
             if ignored(
                 process,
                 signal,
@@ -390,7 +394,8 @@ fn generate(
             }
             process.pending.lock().add(info)?;
             process.signal_head().notify(QUEUED);
-            if let Some(task) = target {
+            // As above, for any of the threads.
+            if let Some(task) = target.or_else(unblocked) {
                 wake(&task);
             }
         }
@@ -483,9 +488,34 @@ pub fn pending() -> bool {
     if !matches!(process.life(), Life::Running) || process.membership().freezing() {
         return true;
     }
+    deliverable(thread)
+}
+
+/// Whether a signal is pending that `thread` does not block.
+fn deliverable(thread: &Thread) -> bool {
     let (mask, own) = thread.with_signals(|signals| (signals.mask, signals.pending.set()));
-    let shared = process.pending.lock().set();
+    let shared = thread.process().pending.lock().set();
     (own | shared) & !mask != 0
+}
+
+/// Puts back the mask that a call such as `ppoll` replaced while it waited.
+pub fn restore_mask(thread: &Thread) {
+    let saved = thread.with_signals(|signals| {
+        let saved = signals.saved_mask.take();
+        signals.mask = saved.unwrap_or(signals.mask);
+        saved
+    });
+    if saved.is_some() {
+        mask_changed(thread);
+    }
+}
+
+/// Has the calling thread, which changed its mask, take a signal that it
+/// lets through on the way back to user mode.
+pub fn mask_changed(thread: &Thread) {
+    if deliverable(thread) {
+        thread.notify();
+    }
 }
 
 /// The error a wait returns when a signal interrupts it, recording how
@@ -626,11 +656,7 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
         }
     }
     finish_restart(frame, restart.take(), None);
-    thread.with_signals(|signals| {
-        if let Some(saved) = signals.saved_mask.take() {
-            signals.mask = saved;
-        }
-    });
+    restore_mask(thread);
     Outcome::Continue
 }
 
@@ -730,7 +756,7 @@ fn run_handler(
     }
     // More pending signals stack their frames on this one before the
     // handler runs, as on Linux.
-    thread.notify();
+    mask_changed(thread);
     Ok(())
 }
 
@@ -763,7 +789,7 @@ fn restore_frame(frame: &mut TrapFrame) -> Result<u64, ()> {
             signals.altstack = valid_altstack(saved.altstack).unwrap_or(signals.altstack);
         }
     });
-    thread.notify();
+    mask_changed(thread);
     Ok(frame.return_value())
 }
 
