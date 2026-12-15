@@ -24,6 +24,7 @@ pub mod signals;
 pub mod supervise;
 pub mod trace;
 pub mod ucred;
+pub mod unnamed_files;
 pub mod uring;
 pub mod vgetrandom;
 pub mod watch_table;
