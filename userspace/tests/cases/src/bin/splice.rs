@@ -59,6 +59,7 @@ fn read_exact(fd: i32, len: usize) -> Vec<u8> {
 fn main() {
     pipe_size();
     send_file();
+    send_all_of_a_small_file();
     copy_range();
     splice_both_ways();
     tee_copies();
@@ -172,6 +173,20 @@ fn send_file() {
     unsafe {
         close(r);
         close(w);
+    }
+}
+
+/// The count says how much may move, not how much there is to make room for.
+fn send_all_of_a_small_file() {
+    let version = std::fs::read("/proc/version").unwrap_or_else(|err| fail(err));
+    let src = std::fs::File::open("/proc/version").unwrap_or_else(|err| fail(err));
+    let dst = std::fs::File::create("/tmp/splice-dst").unwrap_or_else(|err| fail(err));
+    let (from, to) = (src.as_raw_fd(), dst.as_raw_fd());
+    // SAFETY: plain call.
+    let sent = unsafe { sendfile(to, from, std::ptr::null_mut(), 0x7fff_f000) };
+    must(sent, "sendfile of 2 GiB from /proc/version");
+    if std::fs::read("/tmp/splice-dst").ok() != Some(version) {
+        fail("sendfile from /proc/version sent something else");
     }
 }
 
