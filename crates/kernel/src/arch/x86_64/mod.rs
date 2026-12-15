@@ -1,5 +1,7 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_entry.asm"));
+#[cfg(not(test))]
+core::arch::global_asm!(include_str!("../../asm/x86_64_memory.asm"));
 
 use crate::arch::contract;
 
