@@ -2,7 +2,8 @@
 //! `veth` interfaces and set up through netlink.
 
 use std::fs::{self, File};
-use std::net::{IpAddr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -267,6 +268,27 @@ impl Machine {
         there
             .recv(&mut bytes)
             .is_ok_and(|length| &bytes[..length] == b"here")
+    }
+
+    /// Sends `length` bytes over TCP from here to `address` of `other`, and
+    /// checks that they come as they were sent.
+    pub fn streams(&self, other: &Machine, address: &str, length: usize) {
+        let listener = other.on(|| TcpListener::bind((address, 0)));
+        let listener = must(listener, "a listener");
+        let port = must(listener.local_addr(), "an address").port();
+        let reader = std::thread::spawn(move || {
+            let (mut stream, _) = must(listener.accept(), "a connection");
+            let mut bytes = Vec::new();
+            must(stream.read_to_end(&mut bytes), "a stream");
+            let right = |(at, byte): (usize, &u8)| *byte == (at / 7) as u8;
+            bytes.len() == length && bytes.iter().enumerate().all(right)
+        });
+        let stream = self.on(|| TcpStream::connect((address, port)));
+        let mut stream = must(stream, "a connection");
+        let bytes: Vec<u8> = (0..length).map(|at| (at / 7) as u8).collect();
+        must(stream.write_all(&bytes), "a stream");
+        drop(stream);
+        expect(reader.join().unwrap(), true, "what came through");
     }
 
     pub fn mtu(&self, name: &str, mtu: u32) {
