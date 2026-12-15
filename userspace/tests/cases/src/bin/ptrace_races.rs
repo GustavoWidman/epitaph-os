@@ -251,6 +251,27 @@ fn stops_meanwhile() {
     put_down(pid);
 }
 
+/// Of stop signals and `SIGCONT` in quick succession the last one holds,
+/// also while the process is about to act on one before it.
+fn last_signal_holds() {
+    let [counter] = shared();
+    let pid = sys::spawn(|| {
+        end_with_parent();
+        count(counter)
+    });
+    for_a_while(|| {
+        for signal in [SIGSTOP, SIGCONT, SIGSTOP] {
+            must(kill(pid, signal), "kill");
+        }
+        until("the process stops after SIGCONT", || state_of(pid) == 'T');
+        for signal in [SIGCONT, SIGSTOP, SIGCONT] {
+            must(kill(pid, signal), "kill");
+        }
+        until_counted("the process goes on after SIGSTOP", counter);
+    });
+    put_down(pid);
+}
+
 /// Tracers die in the midst of things. The process is none the worse.
 fn tracers_die() {
     let [counter] = shared();
@@ -332,4 +353,5 @@ fn main() {
     stops_meanwhile();
     tracers_die();
     programs_replace_threads();
+    last_signal_holds();
 }
