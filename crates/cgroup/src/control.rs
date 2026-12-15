@@ -1,0 +1,203 @@
+//! The controllers, which group may give them to its children, and what
+//! that lets a group host.
+
+use alloc::{string::String, vec::Vec};
+
+use abi::Errno;
+
+use super::{Group, Id, Pids, Result, Tree, ROOT};
+
+/// A set of controllers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Controllers(u8);
+
+impl Controllers {
+    pub const NONE: Controllers = Controllers(0);
+    pub const CPU: Controllers = Controllers(1);
+    pub const MEMORY: Controllers = Controllers(2);
+    pub const PIDS: Controllers = Controllers(4);
+    /// Each with its name, in the order Linux lists them.
+    const NAMED: [(Controllers, &'static str); 3] = [
+        (Controllers::CPU, "cpu"),
+        (Controllers::MEMORY, "memory"),
+        (Controllers::PIDS, "pids"),
+    ];
+    /// The controllers that tell the threads of one process apart, so that
+    /// a group's own processes may compete with its children.
+    const THREADED: Controllers = Controllers(Controllers::CPU.0 | Controllers::PIDS.0);
+
+    pub const fn with(self, other: Controllers) -> Controllers {
+        Controllers(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Controllers) -> Controllers {
+        Controllers(self.0 & !other.0)
+    }
+
+    pub const fn contains(self, other: Controllers) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    const fn intersects(self, other: Controllers) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Each controller of the set with its name.
+    pub(crate) fn named(self) -> impl Iterator<Item = (Controllers, &'static str)> {
+        Self::NAMED
+            .into_iter()
+            .filter(move |&(controller, _)| self.contains(controller))
+    }
+
+    /// The names on one line, which is empty without its end for none.
+    pub(crate) fn line(self) -> String {
+        let names: Vec<&str> = self.named().map(|(_, name)| name).collect();
+        let mut line = names.join(" ");
+        if !line.is_empty() {
+            line.push('\n');
+        }
+        line
+    }
+}
+
+impl<T> Group<T> {
+    /// Whether the group could hold threads that its children share: its
+    /// children hold nothing of their own, and no controller needs whole
+    /// processes.
+    fn may_share_threads(&self) -> bool {
+        self.populated_children == 0
+            && self
+                .subtree_control
+                .without(Controllers::THREADED)
+                .is_empty()
+    }
+
+    /// Whether the group's own processes compete with its children for what
+    /// a threaded controller gives.
+    fn shares_threads(&self) -> bool {
+        self.members.processes > 0 && self.subtree_control.intersects(Controllers::THREADED)
+    }
+}
+
+impl<T: Clone> Tree<T> {
+    /// The controllers group `id` may use and give on.
+    pub fn controllers(&self, id: Id) -> Controllers {
+        match self.group(id).parent {
+            Some(parent) => self.group(parent).subtree_control,
+            None => self.available,
+        }
+    }
+
+    /// What `cgroup.type` says.
+    pub(crate) fn kind(&self, id: Id) -> &'static str {
+        if !self.may_host(id) {
+            "domain invalid\n"
+        } else if self.group(id).shares_threads() {
+            "domain threaded\n"
+        } else {
+            "domain\n"
+        }
+    }
+
+    /// Whether processes may be in group `id` at all: none above it shares
+    /// its threads with it.
+    fn may_host(&self, id: Id) -> bool {
+        self.upward(id)
+            .skip(1)
+            .all(|above| above == ROOT || !self.group(above).shares_threads())
+    }
+
+    /// Whether a process may be put in group `id`. A group that gives its
+    /// children a controller has no processes of its own, unless all it
+    /// gives are threaded ones and the children have no processes.
+    pub fn check_host(&self, id: Id) -> Result<()> {
+        let group = self.live(id)?;
+        if !self.may_host(id) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let shares = id == ROOT || group.may_share_threads();
+        if !shares && !group.subtree_control.is_empty() {
+            return Err(Errno::EBUSY);
+        }
+        Ok(())
+    }
+
+    /// Whether group `id` may come to give `controllers` to its children.
+    fn check_enable(&self, id: Id, controllers: Controllers) -> Result<()> {
+        if controllers.is_empty() {
+            return Ok(());
+        }
+        if !self.may_host(id) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if id == ROOT {
+            return Ok(());
+        }
+        let group = self.group(id);
+        if !controllers.without(Controllers::THREADED).is_empty() {
+            if group.shares_threads() {
+                return Err(Errno::EOPNOTSUPP);
+            }
+        } else if group.may_share_threads() {
+            return Ok(());
+        }
+        if group.members.processes > 0 {
+            return Err(Errno::EBUSY);
+        }
+        Ok(())
+    }
+
+    /// A write to `cgroup.subtree_control`: names after `+` and `-`.
+    pub(crate) fn set_subtree_control(&mut self, id: Id, text: &str) -> Result<()> {
+        let (mut enable, mut disable) = (Controllers::NONE, Controllers::NONE);
+        for word in text.split(' ').filter(|word| !word.is_empty()) {
+            let (on, name) = match word.split_at_checked(1) {
+                Some(("+", name)) => (true, name),
+                Some(("-", name)) => (false, name),
+                _ => return Err(Errno::EINVAL),
+            };
+            let (controller, _) = self
+                .available
+                .named()
+                .find(|&(_, known)| known == name)
+                .ok_or(Errno::EINVAL)?;
+            if on {
+                enable = enable.with(controller);
+                disable = disable.without(controller);
+            } else {
+                disable = disable.with(controller);
+                enable = enable.without(controller);
+            }
+        }
+        let group = self.live(id)?;
+        let given = group.subtree_control;
+        enable = enable.without(given);
+        disable = Controllers(disable.0 & given.0);
+        if !self.controllers(id).contains(enable) {
+            return Err(Errno::ENOENT);
+        }
+        let used = |controllers: Controllers| {
+            group
+                .children
+                .values()
+                .any(|&child| self.group(child).subtree_control.intersects(controllers))
+        };
+        if used(disable) {
+            return Err(Errno::EBUSY);
+        }
+        self.check_enable(id, enable)?;
+        let children: Vec<Id> = group.children.values().copied().collect();
+        self.group_mut(id).subtree_control = given.with(enable).without(disable);
+        if enable.with(disable).contains(Controllers::PIDS) {
+            for child in children {
+                let pids = &mut self.group_mut(child).pids;
+                *pids = Pids::new(pids.current);
+            }
+        }
+        Ok(())
+    }
+}
