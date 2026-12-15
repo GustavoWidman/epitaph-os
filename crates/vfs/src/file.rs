@@ -842,8 +842,10 @@ impl Drop for OpenFile {
         for hook in core::mem::take(&mut *self.release_hooks.lock()) {
             hook.released();
         }
-        if let Io::Ops(_, ops) = &self.io {
-            ops.release(self);
+        match (&self.io, &self.path) {
+            (Io::Ops(_, ops), _) => ops.release(self),
+            (Io::Inode(access), Some(path)) if access.writable() => path.inode().writer_closed(),
+            _ => {}
         }
     }
 }
