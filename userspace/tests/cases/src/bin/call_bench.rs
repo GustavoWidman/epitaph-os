@@ -5,15 +5,13 @@
 
 use std::time::Instant;
 
-use cases::bench::{self, mib_per_second, micros_per};
+use cases::bench::{self, least_micros_per, mib_per_second};
 use cases::identity::must;
 use cases::raw::{call, Sys};
 use cases::{pty, sys};
 
 const NULL_CALLS: u32 = 5000;
 const OPENS: u32 = 1000;
-/// The short calls are timed this often, for the round nothing disturbed.
-const ROUNDS: usize = 4;
 const PTY_BYTES: usize = 2 << 20;
 const PTY_CHUNK: usize = 4 << 10;
 
@@ -58,11 +56,4 @@ fn pty_throughput() -> f64 {
     pty::close(terminal);
     pty::close(master);
     mib_per_second(got, elapsed)
-}
-
-/// [`micros_per`], the least of [`ROUNDS`].
-fn least_micros_per(rounds: u32, mut round: impl FnMut()) -> f64 {
-    (0..ROUNDS)
-        .map(|_| micros_per(rounds, &mut round))
-        .fold(f64::INFINITY, f64::min)
 }
