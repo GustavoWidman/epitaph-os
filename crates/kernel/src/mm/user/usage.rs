@@ -1,7 +1,7 @@
 //! What of an address space is in memory, for the files in `/proc/<pid>`
 //! and for picking what to end when memory runs out.
 
-use core::ops::AddAssign;
+use core::ops::{AddAssign, SubAssign};
 
 use cgroup::memory::Kind;
 
@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// How many pages are in memory, by what they hold.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resident {
     pub anonymous: u64,
     pub file: u64,
@@ -26,6 +26,67 @@ pub struct Resident {
 impl Resident {
     pub fn total(&self) -> u64 {
         self.anonymous + self.file + self.shared
+    }
+
+    /// Counts the page at `frame`, which is mapped or goes out of a mapping.
+    /// What it holds stays the same for as long as it is mapped.
+    #[inline]
+    pub(super) fn count(&mut self, frame: PhysAddr) {
+        if is_memory(frame) {
+            *match memory::kind_of(frame) {
+                Some(Kind::Private) => &mut self.anonymous,
+                Some(Kind::Shared) => &mut self.shared,
+                Some(Kind::File) | None => &mut self.file,
+            } += 1;
+        }
+    }
+}
+
+impl AddAssign for Resident {
+    fn add_assign(&mut self, other: Resident) {
+        self.anonymous += other.anonymous;
+        self.file += other.file;
+        self.shared += other.shared;
+    }
+}
+
+impl SubAssign for Resident {
+    fn sub_assign(&mut self, other: Resident) {
+        self.anonymous -= other.anonymous;
+        self.file -= other.file;
+        self.shared -= other.shared;
+    }
+}
+
+/// The size of an address space, which everything that changes it keeps up
+/// to date.
+#[derive(Default)]
+pub(super) struct Counts {
+    /// The pages that mappings cover, and the most they ever did.
+    mapped: u64,
+    most_mapped: u64,
+    resident: Resident,
+    /// The most pages that were in memory when some of them went.
+    most_resident: u64,
+}
+
+impl Counts {
+    pub fn grow(&mut self, pages: u64) {
+        self.mapped += pages;
+        self.most_mapped = self.most_mapped.max(self.mapped);
+    }
+
+    pub fn shrink(&mut self, pages: u64) {
+        self.mapped -= pages;
+    }
+
+    pub fn bring(&mut self, pages: Resident) {
+        self.resident += pages;
+    }
+
+    pub fn take(&mut self, pages: Resident) {
+        self.most_resident = self.most_resident.max(self.resident.total());
+        self.resident -= pages;
     }
 }
 
@@ -101,22 +162,25 @@ impl Usage {
 }
 
 impl AddressSpace {
-    /// How many pages are mapped, whoever else has them.
+    /// How many of the pages are in memory, whoever else has them.
     pub fn resident(&self) -> Resident {
-        let mut pages = Resident::default();
-        for vma in self.vmas() {
-            paging::leaves(self.root().table(), vma.start, vma.end, |leaf| {
-                let frame = leaf.frame();
-                if is_memory(frame) {
-                    *match memory::kind_of(frame) {
-                        Some(Kind::Private) => &mut pages.anonymous,
-                        Some(Kind::Shared) => &mut pages.shared,
-                        Some(Kind::File) | None => &mut pages.file,
-                    } += 1;
-                }
-            });
-        }
-        pages
+        self.counts.resident
+    }
+
+    /// The most pages there ever were in memory.
+    pub fn most_resident(&self) -> u64 {
+        let counts = &self.counts;
+        counts.most_resident.max(counts.resident.total())
+    }
+
+    /// The pages that mappings cover.
+    pub fn mapped(&self) -> u64 {
+        self.counts.mapped
+    }
+
+    /// The most pages that mappings ever covered.
+    pub fn most_mapped(&self) -> u64 {
+        self.counts.most_mapped
     }
 
     /// How many pages the tables take that translate user addresses.

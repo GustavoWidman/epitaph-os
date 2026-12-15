@@ -13,7 +13,6 @@ use super::{
 };
 use crate::mm::{
     paging::{self, LeafTable, PageFlags},
-    tlb::{Batch, Scope},
     VirtAddr, PAGE_SIZE,
 };
 
@@ -140,22 +139,13 @@ impl AddressSpace {
     /// that nobody else has goes, and is zeroes or the file's contents at
     /// the next access.
     fn discard(&mut self, range: Range<u64>) {
-        self.unmap_where(range, |guard| !guard);
+        let (start, end) = (VirtAddr::new(range.start), VirtAddr::new(range.end));
+        self.unmap_where(start, end, |frame| !is_guard(frame));
     }
 
     fn unguard(&mut self, range: Range<u64>) {
-        self.unmap_where(range, |guard| guard);
-    }
-
-    fn unmap_where(&mut self, range: Range<u64>, wanted: impl Fn(bool) -> bool) {
-        let mut batch = Batch::new(Scope::User(&self.root));
         let (start, end) = (VirtAddr::new(range.start), VirtAddr::new(range.end));
-        paging::leaves(self.root.table(), start, end, |leaf| {
-            if wanted(is_guard(leaf.frame())) {
-                batch.page(leaf.virt);
-                batch.release(leaf.unmap());
-            }
-        });
+        self.unmap_where(start, end, is_guard);
     }
 
     /// Lets no access through to the pages of `range`, whose contents go.

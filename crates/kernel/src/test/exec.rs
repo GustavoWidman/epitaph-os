@@ -74,7 +74,7 @@ fn load(file: &[u8], path: &[u8], interpreter: Option<&'static [u8]>) -> Result<
 
 fn image(loaded: Result<Loaded, Errno>) -> Result<Image, &'static str> {
     match loaded {
-        Ok(Loaded::Image(image)) => Ok(image),
+        Ok(Loaded::Image(image)) => Ok(*image),
         Ok(Loaded::Script(_)) => Err("an ELF file loaded as a script"),
         Err(_) => Err("exec failed"),
     }

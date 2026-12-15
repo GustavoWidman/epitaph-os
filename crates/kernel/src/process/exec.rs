@@ -170,7 +170,7 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
             Loaded::Image(mut image) => {
                 image.address_space.image_mut().exe = file.0.path().cloned();
                 return Ok(Program {
-                    image,
+                    image: *image,
                     executed: executed?,
                     readable: readable.get(),
                 });

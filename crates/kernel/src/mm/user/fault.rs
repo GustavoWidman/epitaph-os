@@ -4,7 +4,8 @@ use cgroup::memory::Kind;
 
 use super::{
     object::{copy_frame, is_guard, shared_ref, zero_page},
-    page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Protection, Sharing, Vma,
+    page_flags, page_floor, AddressSpace, Backing, MemoryObject, Missing, Protection, Resident,
+    Sharing, Vma,
 };
 use crate::{
     cgroup::memory,
@@ -114,6 +115,11 @@ impl AddressSpace {
             let copy = copy_frame(frame).ok_or(Fault::OutOfMemory)?;
             let flags = page_flags(protection, may_write);
             let _ = paging::remap(Scope::User(&self.root), page, copy, flags);
+            let (mut gone, mut come) = (Resident::default(), Resident::default());
+            gone.count(frame);
+            come.count(copy);
+            self.counts.take(gone);
+            self.counts.bring(come);
             frame::put_frames(frame);
             return Ok(copy);
         }
@@ -167,14 +173,17 @@ impl AddressSpace {
             frame::put_frames(frame);
             return Err(Fault::OutOfMemory);
         }
+        let mut come = Resident::default();
+        come.count(frame);
         if let (Backing::Object { object, first_page }, false) = (&vma.backing, write) {
             if protection != Protection::NONE {
                 // The page is mapped, so its table is there.
                 if let Ok(leaves) = LeafTable::make(table, page) {
-                    map_around(leaves, vma, object, *first_page, page);
+                    map_around(leaves, vma, object, *first_page, page, &mut come);
                 }
             }
         }
+        self.counts.bring(come);
         Ok(frame)
     }
 }
@@ -186,13 +195,14 @@ const FAULT_AROUND: u64 = 16;
 /// Maps the pages `object` already holds in the aligned group around
 /// `page`, within `vma`, where nothing is mapped yet. One table, `table`,
 /// covers the whole group. A private mapping gets them read-only, to copy on
-/// write.
+/// write. Counts them in `mapped`.
 fn map_around(
     mut table: LeafTable,
     vma: &Vma,
     object: &Arc<dyn MemoryObject>,
     first_page: u64,
     page: VirtAddr,
+    mapped: &mut Resident,
 ) {
     let group = FAULT_AROUND * PAGE_SIZE as u64;
     let start = (page.as_u64() & !(group - 1)).max(vma.start.as_u64());
@@ -208,6 +218,7 @@ fn map_around(
         let flags = page_flags(vma.protection, writable);
         if table.map(virt, frame, flags) {
             shared_ref(frame);
+            mapped.count(frame);
         }
     });
 }

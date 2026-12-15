@@ -92,7 +92,7 @@ pub struct Script {
 }
 
 pub enum Loaded {
-    Image(Image),
+    Image(Box<Image>),
     Script(Script),
 }
 
@@ -137,12 +137,12 @@ pub fn load(
     let entry = interpreter
         .as_ref()
         .map_or(program.entry, |interpreter| interpreter.entry);
-    Ok(Loaded::Image(Image {
+    Ok(Loaded::Image(Box::new(Image {
         address_space,
         entry,
         stack_pointer,
         personality: program.personality,
-    }))
+    })))
 }
 
 /// `BINPRM_BUF_SIZE`: how much of a script's first line counts.

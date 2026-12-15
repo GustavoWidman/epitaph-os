@@ -15,7 +15,7 @@ use vfs::{Inode, OpenFile, Page, PageSet, Path};
 
 use super::{
     object::{is_guard, shared_ref, zero_page},
-    page_flags, AddressSpace, Backing, Fault, MemoryObject, Sharing, Traits,
+    page_flags, AddressSpace, Backing, Fault, MemoryObject, Resident, Sharing, Traits,
 };
 use crate::{
     cgroup::memory,
@@ -189,6 +189,7 @@ impl AddressSpace {
         range: Range<u64>,
         copies: bool,
     ) {
+        let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(self.root()));
         for vma in self.vmas() {
             let Backing::Object { object, first_page } = &vma.backing else {
@@ -207,10 +208,13 @@ impl AddressSpace {
                 let copy = memory::kind_of(frame) == Some(Kind::Private) || is_guard(frame);
                 if copies || !copy {
                     batch.page(leaf.virt);
+                    gone.count(frame);
                     batch.release(leaf.unmap());
                 }
             });
         }
+        drop(batch);
+        self.counts.take(gone);
     }
 }
 
@@ -260,6 +264,7 @@ impl AddressSpace {
     /// them again.
     pub fn unmap_file(&mut self, inode: &Arc<dyn Inode>, pages: &[(u64, Arc<Page>)]) {
         let table = self.root().table();
+        let mut gone = Resident::default();
         let mut batch = Batch::new(Scope::User(self.root()));
         for vma in self.vmas() {
             let Backing::Object { object, first_page } = &vma.backing else {
@@ -281,10 +286,13 @@ impl AddressSpace {
                 });
                 if mapped && paging::unmap(table, virt).is_ok() {
                     batch.page(virt);
+                    gone.count(frame);
                     batch.release(frame);
                 }
             }
         }
+        drop(batch);
+        self.counts.take(gone);
     }
 }
 
