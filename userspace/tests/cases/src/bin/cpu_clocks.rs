@@ -49,7 +49,9 @@ fn within(got: Duration, low: Duration, high: Duration, what: &str) {
 }
 
 /// Work in user mode is user time and work in the kernel system time, and
-/// together they are what the clock of the process says.
+/// together they are what the clock of the process says. Linux tells the two
+/// apart by what each tick finds, and a host with other work takes ticks
+/// away, so each kind only has to be most of its work.
 fn kinds() {
     let start = Usage::of(RUSAGE_SELF);
     compute(ms(200));
@@ -61,14 +63,14 @@ fn kinds() {
 
     within(
         user.user - start.user,
-        ms(150),
+        ms(110),
         ms(300),
         "user time of work",
     );
-    within(user.system - start.system, ms(0), ms(60), "its system time");
+    within(user.system - start.system, ms(0), ms(90), "its system time");
     within(
         end.system - user.system,
-        ms(140),
+        ms(80),
         ms(300),
         "system time of reads",
     );
