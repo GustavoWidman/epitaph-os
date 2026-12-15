@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::build::{image_path, initramfs_path, kernel_path};
-use super::catalog::{Boot, BootKind, Image, Kernel};
+use super::catalog::{Boot, BootKind, Image, Kernel, SHUTDOWN_TEST};
 use super::expect::{Script, Step};
 use super::hang::{self, Description};
 use super::net::Host;
@@ -102,7 +102,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
                 },
             };
             if image.disk_path(boot.target).is_some() {
-                report.results.extend(check_disk(image, work_dir));
+                report.results.extend(check_disk(boot, work_dir));
             }
             return report;
         }
@@ -209,12 +209,15 @@ impl Session {
         work_dir: &Path,
     ) -> Result<Self, String> {
         let root = boot.uses_disk().then(|| root_option(kernel, boot.disk));
+        let tests = (!boot.only.is_empty()).then(|| format!("tests={}", boot.only.join(",")));
+        let options: Vec<String> = root.into_iter().chain(tests).collect();
+        let options = options.join(" ");
         let mut command = match kernel {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
                 let image = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
-                if let Some(root) = &root {
-                    set_kernel_options(boot.target, &image, root, work_dir)?;
+                if !options.is_empty() {
+                    set_kernel_options(boot.target, &image, &options, work_dir)?;
                 }
                 disks.extend(boot_disk_args(boot.target, &image)?);
                 qemu_command(boot.machine(memory), &vars, &disks)?
@@ -222,7 +225,7 @@ impl Session {
             Kernel::Linux => linux_command(
                 boot.machine(memory),
                 &initramfs_path(boot.target, kernel, boot.kind),
-                root.as_deref().unwrap_or_default(),
+                &options,
                 &disks,
             )?,
         };
@@ -458,9 +461,12 @@ impl Session {
             }
         }
         results.extend(driver.finish(&why));
-        if image == Image::Services {
-            results.push(check_shutdown(image, &output));
-        }
+        results.extend(
+            boot.expected
+                .iter()
+                .filter(|name| *name == SHUTDOWN_TEST)
+                .map(|_| check_shutdown(&output)),
+        );
         let elapsed = start.elapsed();
         let tail = stopped.is_err().then_some(tail);
         results.push(match stopped {
@@ -547,15 +553,19 @@ impl Hooks {
     }
 }
 
-/// The host's checks of the disk a boot of `image` leaves, as
-/// `Image::host_checks` names them: that `e2fsck -fn` finds it clean,
+/// The host's checks of the disk `boot` leaves, those `Image::host_checks`
+/// names that the boot is to report: that `e2fsck -fn` finds it clean,
 /// that the files the tests wrote under `/written` hold what they say, and
 /// that the inodes under `/meta` show what they were set to.
-fn check_disk(image: Image, work_dir: &Path) -> Vec<Raw> {
+fn check_disk(boot: &Boot, work_dir: &Path) -> Vec<Raw> {
+    let BootKind::Image(image) = boot.kind else {
+        return Vec::new();
+    };
     let disk = work_dir.join(DISK);
     image
         .host_checks()
         .iter()
+        .filter(|&&name| boot.expected.iter().any(|expected| expected == name))
         .map(|&name| {
             let start = Instant::now();
             let checked = if name.ends_with("::fsck") {
@@ -575,8 +585,8 @@ fn check_disk(image: Image, work_dir: &Path) -> Vec<Raw> {
 
 /// Whether the units of `userspace/tests/services` that say so on the
 /// console as they stop did it in the reverse of the order they started in.
-fn check_shutdown(image: Image, output: &str) -> Raw {
-    let name = image.host_checks()[0].to_string();
+fn check_shutdown(output: &str) -> Raw {
+    let name = SHUTDOWN_TEST.to_string();
     let said: Vec<&str> = output
         .lines()
         .filter_map(|line| line.trim().strip_prefix("stopped: "))

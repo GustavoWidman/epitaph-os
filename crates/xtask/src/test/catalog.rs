@@ -282,7 +282,7 @@ impl Image {
             Self::Bench => &["fsbench::fsck"],
             Self::Store => &["store::fsck"],
             Self::Hello => &["hello::fsck"],
-            Self::Services => &["services::shutdown"],
+            Self::Services => &[SHUTDOWN_TEST],
             Self::Nixos => &["nixos::fsck"],
             _ => &[],
         }
@@ -365,6 +365,9 @@ impl Image {
         }
     }
 }
+
+/// The host's check that the units of the services boot stop in order.
+pub(crate) const SHUTDOWN_TEST: &str = "services::shutdown";
 
 /// The files of the disk suite that depend on the disk's device, which the
 /// boots on other devices run too.
@@ -466,6 +469,9 @@ pub(crate) struct Boot<'a> {
     pub(crate) scripts: Vec<&'a Script>,
     /// The protocol tests it must report, beyond any it reports unasked.
     pub(crate) expected: Vec<String>,
+    /// The filters that say which of its tests it runs: all, if there are
+    /// none.
+    pub(crate) only: Vec<String>,
 }
 
 impl Boot<'_> {
@@ -691,6 +697,7 @@ pub(crate) fn boots<'a>(
                     kind: BootKind::Image(image),
                     scripts: scripts.clone(),
                     expected: expected.clone(),
+                    only: Vec::new(),
                 }));
             }
             for (writer, checker, workload, disk, seeds) in CRASHES {
@@ -718,6 +725,7 @@ pub(crate) fn boots<'a>(
                     }),
                     scripts: Vec::new(),
                     expected: Vec::new(),
+                    only: Vec::new(),
                 }));
             }
             if kernel == Kernel::Epitaph {
@@ -730,6 +738,7 @@ pub(crate) fn boots<'a>(
                     kind: BootKind::Exception(kind),
                     scripts: Vec::new(),
                     expected: Vec::new(),
+                    only: Vec::new(),
                 }));
             }
         }

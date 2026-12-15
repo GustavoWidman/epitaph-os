@@ -1,5 +1,5 @@
-//! The command line the boot entry gave the kernel. The kernel itself
-//! takes nothing from it: `/init` reads it in `/proc/cmdline`.
+//! The command line the boot entry gave the kernel. Only its own tests take
+//! something from it: `/init` reads it in `/proc/cmdline`.
 
 use core::{
     slice,
