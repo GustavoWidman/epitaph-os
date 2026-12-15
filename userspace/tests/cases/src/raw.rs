@@ -35,6 +35,8 @@ numbers! {
     execve 59 221
     exit 60 93
     faccessat2 439 439
+    fadvise64 221 223
+    fallocate 285 47
     fchmodat 268 53
     fchownat 260 54
     fcntl 72 25
@@ -46,9 +48,9 @@ numbers! {
     getrandom 318 278
     getresgid 120 150
     getresuid 118 148
-    gettid 186 178
     getrusage 98 165
     getsockopt 55 209
+    gettid 186 178
     getxattr 191 8
     inotify_add_watch 254 27
     inotify_init1 294 26
@@ -56,15 +58,16 @@ numbers! {
     ioctl 16 29
     kill 62 129
     linkat 265 37
-    madvise 28 233
     listxattr 194 11
     lsetxattr 189 6
+    madvise 28 233
+    memfd_create 319 279
     mkdirat 258 34
     mknodat 259 33
-    memfd_create 319 279
     mmap 9 222
     mount 165 40
     mprotect 10 226
+    mremap 25 216
     munmap 11 215
     openat 257 56
     pidfd_getfd 438 438
@@ -74,6 +77,7 @@ numbers! {
     prctl 157 167
     prlimit64 302 261
     read 0 63
+    readahead 187 213
     reboot 169 142
     removexattr 197 14
     renameat2 316 276
@@ -86,15 +90,15 @@ numbers! {
     setfsuid 122 151
     setgid 106 144
     setgroups 116 159
-    setitimer 38 103
     sethostname 170 161
+    setitimer 38 103
+    setpgid 109 154
     setpriority 141 140
     setregid 114 143
     setresgid 119 149
     setresuid 117 147
     setreuid 113 145
     setsid 112 157
-    setpgid 109 154
     setuid 105 146
     setxattr 188 5
     socket 41 198
@@ -153,9 +157,11 @@ pub const EACCES: i32 = 13;
 pub const EFAULT: i32 = 14;
 pub const EBUSY: i32 = 16;
 pub const EEXIST: i32 = 17;
+pub const EISDIR: i32 = 21;
 pub const EINVAL: i32 = 22;
 pub const EMFILE: i32 = 24;
 pub const ENOTTY: i32 = 25;
+pub const ESPIPE: i32 = 29;
 pub const EROFS: i32 = 30;
 pub const ENOSYS: i32 = 38;
 pub const ENODATA: i32 = 61;
