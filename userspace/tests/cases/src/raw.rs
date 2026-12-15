@@ -29,6 +29,7 @@ numbers! {
     brk 12 214
     capget 125 90
     capset 126 91
+    chdir 80 49
     chroot 161 51
     clock_adjtime 305 266
     clock_getres 229 114
@@ -45,6 +46,10 @@ numbers! {
     fchmodat 268 53
     fchownat 260 54
     fcntl 72 25
+    fsconfig 431 431
+    fsmount 432 432
+    fsopen 430 430
+    fspick 433 433
     futex 202 98
     futex_requeue 456 456
     futex_wait 455 455
@@ -85,6 +90,8 @@ numbers! {
     mknodat 259 33
     mmap 9 222
     mount 165 40
+    mount_setattr 442 442
+    move_mount 429 429
     move_pages 279 239
     mprotect 10 226
     mq_getsetattr 245 185
@@ -100,11 +107,13 @@ numbers! {
     msgrcv 70 188
     msgsnd 69 189
     munmap 11 215
+    open_tree 428 428
     openat 257 56
     personality 135 92
     pidfd_getfd 438 438
     pidfd_open 434 434
     pidfd_send_signal 424 424
+    pivot_root 155 41
     pkey_alloc 330 289
     pkey_free 331 290
     pkey_mprotect 329 288
@@ -151,6 +160,7 @@ numbers! {
     setgroups 116 159
     sethostname 170 161
     setitimer 38 103
+    setns 308 268
     setpgid 109 154
     setpriority 141 140
     setregid 114 143
@@ -181,6 +191,7 @@ numbers! {
     truncate 76 45
     umount2 166 39
     unlinkat 263 35
+    unshare 272 97
     utimensat 280 88
     vhangup 153 58
     wait4 61 260
