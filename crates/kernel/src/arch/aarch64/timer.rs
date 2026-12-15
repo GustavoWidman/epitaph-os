@@ -3,7 +3,10 @@
 
 use core::arch::asm;
 
-use crate::mm::{paging::map_mmio, PhysAddr};
+use crate::{
+    mm::{paging::map_mmio, PhysAddr},
+    mmio,
+};
 
 /// PL031 on QEMU `virt`.
 const RTC_PHYS: u64 = 0x0901_0000;
@@ -51,6 +54,5 @@ pub(super) fn disarm() {
 
 pub(super) fn rtc_unix_seconds() -> u64 {
     let rtc = map_mmio(PhysAddr::new(RTC_PHYS), 4096).expect("cannot map the RTC");
-    let seconds = (rtc.as_u64() as usize + RTC_DATA) as *const u32;
-    u64::from(unsafe { seconds.read_volatile() })
+    u64::from(unsafe { mmio::read::<u32>(rtc.as_u64() as usize + RTC_DATA) })
 }
