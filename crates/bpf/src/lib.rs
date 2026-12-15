@@ -6,10 +6,15 @@
 //! express a bad one: no operation outside the language, no jump past the
 //! end, no read of scratch memory nothing stored to, and a return at the
 //! end. Every jump goes forward, so a checked program ends.
+//!
+//! [`device`] has the extended programs that limit the devices of a control
+//! group.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+
+pub mod device;
 
 use alloc::{vec, vec::Vec};
 
