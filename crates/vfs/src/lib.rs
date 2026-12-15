@@ -27,6 +27,7 @@ mod path;
 pub mod tmpfs;
 mod vfs;
 mod walk;
+mod xattr;
 
 pub use abi::Errno;
 pub use cred::Cred;
@@ -47,6 +48,7 @@ pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet};
 pub use self::path::{FsContext, MountFlags, Path};
 pub use self::vfs::{Caller, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
+pub use self::xattr::Xattrs;
 
 pub type Result<T> = core::result::Result<T, Errno>;
 
