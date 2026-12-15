@@ -246,6 +246,9 @@ impl Vfs {
             }
             target.access(caller.cred, wanted)?;
             target.inode().check_open(wanted)?;
+            if wanted.contains(Access::WRITE) {
+                target.inode().ready_change(truncate)?;
+            }
         }
         if flags.contains(OpenFlags::O_NOATIME) && !meta.owned_by(caller.cred) {
             return Err(Errno::EPERM);
@@ -636,6 +639,10 @@ impl Vfs {
         if !Arc::ptr_eq(&old.mount, &dir.mount) {
             return Err(Errno::EXDEV);
         }
+        // What fails here fails again below, in the order errors have.
+        if !old.is_dir() && dir.access(caller.cred, Access::WRITE | Access::EXEC).is_ok() {
+            old.inode().ready_change(false)?;
+        }
         let _namespace = self.namespace.lock();
         // A link to a directory is none, and the root of a mount is one.
         if let Some(dentry) = old.dentry.parent() {
@@ -768,6 +775,16 @@ impl Vfs {
             return Err(Errno::EROFS);
         }
         let walk = self.walk(caller);
+        // What fails here fails again below, in the order errors have.
+        let ready = |from: &Parent, name| {
+            let moved = walk.step(&from.dir, name)?;
+            self.may_delete(caller.cred, &from.dir, &moved)?;
+            moved.inode().ready_change(false)
+        };
+        let _ = ready(&old, old_name);
+        if mode == RenameMode::Exchange {
+            let _ = ready(&new, new_name);
+        }
         let _namespace = self.namespace.lock();
         let source = walk.step(&old.dir, old_name)?;
         let target = match walk.step(&new.dir, new_name) {

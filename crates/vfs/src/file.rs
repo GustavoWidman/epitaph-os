@@ -12,6 +12,7 @@ use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
 use landlock::Fs;
 use spin::{Mutex, Once};
 
+use crate::inode::holder_of;
 use crate::inotify;
 use crate::path::{Path, STATX_BASIC_STATS};
 use crate::{
@@ -365,6 +366,9 @@ pub struct OpenFile {
     writes: bool,
     /// Who opened it, when it was opened by a name.
     pub(crate) opener: Option<Arc<Cred>>,
+    /// What held the data of a regular file when it was opened, if another
+    /// filesystem does.
+    backing: Option<Arc<dyn Inode>>,
 }
 
 /// Where a write with `flags` goes: to the end with `O_APPEND`, otherwise to
@@ -412,7 +416,10 @@ impl OpenFile {
     }
 
     pub(crate) fn open_inode(path: Path, access: AccessMode, flags: OpenFlags) -> Result<OpenFile> {
-        OpenFile::counted(Some(path), Io::Inode(access), flags)
+        let backing = path.inode().backing();
+        let mut file = OpenFile::counted(Some(path), Io::Inode(access), flags)?;
+        file.backing = backing;
+        Ok(file)
     }
 
     pub(crate) fn open_ops(
@@ -494,6 +501,7 @@ impl OpenFile {
             rights: !Fs(0),
             writes: false,
             opener: None,
+            backing: None,
         }
     }
 
@@ -586,6 +594,17 @@ impl OpenFile {
             Io::Ops(_, ops) => ops.name(),
             _ => b"anon_inode:[unknown]".to_vec(),
         }
+    }
+
+    /// The inode that held the data of the regular file when it was opened,
+    /// whose pages a mapping of the description maps. `None` for what has
+    /// no path.
+    pub fn holder(&self) -> Option<Arc<dyn Inode>> {
+        let inode = self
+            .backing
+            .as_ref()
+            .or(self.path.as_ref().map(Path::inode));
+        inode.map(holder_of)
     }
 
     /// What `/proc/<pid>/fdinfo/<fd>` shows, with the status flags in the

@@ -121,9 +121,10 @@ impl Path {
             return Err(Errno::EACCES);
         }
         match meta.permits(cred, access) {
-            Err(Errno::EACCES) if self.inode().grants(access) => Ok(()),
-            checked => checked,
+            Err(Errno::EACCES) if self.inode().grants(access) => {}
+            checked => checked?,
         }
+        self.inode().lends(access)
     }
 
     /// Takes the set-user-ID and set-group-ID bits and the file

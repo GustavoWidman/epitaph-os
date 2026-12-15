@@ -348,6 +348,18 @@ pub const WHITEOUT_DEV: Dev = Dev::new(0, 0);
 pub trait Inode: Any + Send + Sync {
     fn metadata(&self) -> Metadata;
 
+    /// The `st_dev` of the object, if it is not that of its filesystem.
+    fn dev(&self) -> Option<Dev> {
+        None
+    }
+
+    /// The inode of another filesystem that holds the data of this regular
+    /// file, whose pages a mapping maps; `None` for a file that holds its
+    /// own.
+    fn backing(&self) -> Option<Arc<dyn Inode>> {
+        None
+    }
+
     /// What tells the object from every other, for the watches on it. A
     /// filesystem that makes an inode anew at each lookup names the object
     /// itself here.
@@ -369,6 +381,20 @@ pub trait Inode: Any + Send + Sync {
     /// would let it: the bits of a setting in `/proc/sys` hold for root.
     fn withholds(&self, _access: Access) -> bool {
         false
+    }
+
+    /// Whether the filesystem itself may use the file in the ways `access`
+    /// says, which the permission bits let the calling thread do: one made
+    /// of files of others has the rights over them of who mounted it.
+    fn lends(&self, _access: Access) -> Result<()> {
+        Ok(())
+    }
+
+    /// Readies the object for a change that may take long to ready, before
+    /// the caller takes any lock for the change. `emptied` says that the
+    /// contents of a regular file go away first.
+    fn ready_change(&self, _emptied: bool) -> Result<()> {
+        Ok(())
     }
 
     /// Asked of the calling thread when it opens the file to use it in the
@@ -836,6 +862,15 @@ pub trait FileSystem: Send + Sync {
 /// hand out another inode for it at each lookup.
 pub(crate) fn same_object(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {
     same_inode(a, b) || a.identity() == b.identity()
+}
+
+/// The inode whose pages hold the data of the regular file `inode`.
+pub fn holder_of(inode: &Arc<dyn Inode>) -> Arc<dyn Inode> {
+    let mut holder = inode.clone();
+    while let Some(backing) = holder.backing() {
+        holder = backing;
+    }
+    holder
 }
 
 pub(crate) fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {

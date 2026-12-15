@@ -50,9 +50,9 @@ pub use self::file::{
 };
 pub use self::initramfs::{unpack_initramfs, UnpackError};
 pub use self::inode::{
-    Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage, FsStats, Handle,
-    Host, Inode, Metadata, NewNode, NodeKind, RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID,
-    S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
+    holder_of, Arrival, Cached, Dev, DirEntry, DirectIo, FileSystem, FileType, FileUsage, FsStats,
+    Handle, Host, Inode, Metadata, NewNode, NodeKind, RenameMode, SetAttr, TimeSet, WriteAt,
+    S_ISGID, S_ISUID, S_ISVTX, WHITEOUT_DEV, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::lock::{Lock, LockKind, Locks, Span, LAST_BYTE};
 pub use self::mount::MountFlags;

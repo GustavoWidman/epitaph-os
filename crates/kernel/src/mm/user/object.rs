@@ -95,6 +95,12 @@ pub trait MemoryObject: Send + Sync {
         None
     }
 
+    /// The inode whose pages these are, which may be of another filesystem
+    /// than the file.
+    fn inode(&self) -> Option<&alloc::sync::Arc<dyn vfs::Inode>> {
+        None
+    }
+
     /// Whether a shared mapping may store to these pages: not when they are
     /// a file mapped through a descriptor opened without write access.
     fn writable(&self) -> bool {
