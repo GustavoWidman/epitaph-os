@@ -67,6 +67,9 @@ behind that sit the pieces a linux program expects to find:
   `veth` pairs. `unshare`, `bubblewrap`, `iproute2` and a rootless `runc` container run unmodified.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, posix timers, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
+- **asynchronous i/o** through `io_uring` and linux's older aio. what can finish at once does so in
+  the submitting call, sockets and disks call back when they are ready, and a thread is only
+  used for what has to sleep. liburing's own tests and qemu's block layer run on it.
 - **tcp/ip** over loopback and virtio-net cards: tcp, udp, icmp and raw sockets for ipv4 and
   ipv6, with arp, neighbor discovery, slaac and a routing table, and no lock shared by every
   packet. python's `http.server` answers `urllib` over `127.0.0.1`, `::1` and `localhost`
