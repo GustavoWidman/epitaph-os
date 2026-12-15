@@ -244,14 +244,19 @@ impl<T: Clone> Publisher<'_, T> {
         self.current.as_ref()
     }
 
-    /// Publishes `value`: every CPU reads it once this returns.
+    /// Publishes `value`: every CPU reads it once this returns. A CPU that
+    /// comes up later shares the writer's copy until the next one.
     pub fn publish(&mut self, value: T) {
-        for slot in self.slots {
-            let copy = Some(Arc::new(value.clone()));
-            let old = core::mem::replace(&mut *slot.lock(), copy);
+        let value = Arc::new(value);
+        for (cpu, slot) in self.slots.iter().enumerate() {
+            let copy = match percpu::get(cpu) {
+                Some(_) => Arc::new(T::clone(&value)),
+                None => value.clone(),
+            };
+            let old = slot.lock().replace(copy);
             drop(old);
         }
-        *self.current = Some(Arc::new(value));
+        *self.current = Some(value);
     }
 }
 

@@ -111,8 +111,8 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         CurrentArch::clock_hz(),
         time::realtime().as_secs(),
     );
-    netdev::init();
     smp::start_secondary_cpus(&madt);
+    netdev::init();
 
     if let Err(err) = sched::spawn("init", finish_boot) {
         fail(format_args!("cannot start the init thread: {err:?}"));
