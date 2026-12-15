@@ -154,6 +154,7 @@ fn shared_constants_match_both_headers() {
                 "linux/signalfd.h",
                 "linux/inotify.h",
                 "linux/memfd.h",
+                "linux/random.h",
                 "asm/socket.h",
             ],
         );
