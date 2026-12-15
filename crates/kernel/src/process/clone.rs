@@ -44,8 +44,6 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_IO.0
     | CloneFlags::CLONE_INTO_CGROUP.0
     | namespace::KINDS;
-/// Namespaces, which the kernel does not have.
-const NAMESPACES: u64 = CloneFlags::CLONE_NEWNET.0;
 
 /// A `clone` or `clone3` request in one form.
 #[derive(Clone, Debug, Default)]
@@ -73,9 +71,6 @@ impl CloneArgs {
     }
 
     fn validate(&self) -> Result<(), Errno> {
-        if self.flags & NAMESPACES != 0 {
-            return Err(Errno::EPERM);
-        }
         if self.flags & !SUPPORTED != 0 || self.exit_signal > 64 {
             return Err(Errno::EINVAL);
         }

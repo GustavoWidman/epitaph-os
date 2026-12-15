@@ -54,6 +54,7 @@ pub enum Namespace {
     Uts(Arc<UtsNs>),
     Ipc(Arc<ipc::Namespace>),
     Cgroup(Arc<CgroupNs>),
+    Net(NetNs),
     Time(Arc<TimeNs>),
 }
 
@@ -64,6 +65,7 @@ pub const KINDS: u64 = CloneFlags::CLONE_NEWNS.0
     | CloneFlags::CLONE_NEWUTS.0
     | CloneFlags::CLONE_NEWIPC.0
     | CloneFlags::CLONE_NEWCGROUP.0
+    | CloneFlags::CLONE_NEWNET.0
     | CloneFlags::CLONE_NEWTIME.0;
 
 /// The number Linux keeps for the initial one.
@@ -77,10 +79,11 @@ pub fn next_inode() -> u32 {
 }
 
 /// The links of `/proc/<pid>/ns`, by name.
-pub const LINKS: [&str; 9] = [
+pub const LINKS: [&str; 10] = [
     "cgroup",
     "ipc",
     "mnt",
+    "net",
     "pid",
     "pid_for_children",
     "time",
@@ -97,6 +100,7 @@ impl Namespaces {
             "cgroup" => Namespace::Cgroup(self.cgroup.clone()),
             "ipc" => Namespace::Ipc(self.ipc.clone()),
             "mnt" => Namespace::Mount(self.mounts.clone()),
+            "net" => Namespace::Net(self.net.clone()),
             "pid" => Namespace::Pid(process.pid_ns().clone()),
             "pid_for_children" if !self.pids.is_started() => return None,
             "pid_for_children" => Namespace::Pid(self.pids.clone()),
@@ -119,6 +123,7 @@ impl Namespaces {
             Namespace::Uts(self.uts.clone()),
             Namespace::Ipc(self.ipc.clone()),
             Namespace::Cgroup(self.cgroup.clone()),
+            Namespace::Net(self.net.clone()),
             Namespace::Time(self.time.clone()),
         ];
         all.into_iter()
@@ -173,6 +178,9 @@ impl Namespaces {
         if has(CloneFlags::CLONE_NEWCGROUP) {
             new.cgroup = CgroupNs::here(cred)?;
         }
+        if has(CloneFlags::CLONE_NEWNET) {
+            new.net = NetNs::new(cred)?;
+        }
         if has(CloneFlags::CLONE_NEWTIME) {
             new.time_for_children = self.time_for_children.copy(cred)?;
         }
@@ -226,6 +234,7 @@ impl Namespace {
             Namespace::Uts(_) => CloneFlags::CLONE_NEWUTS.0,
             Namespace::Ipc(_) => CloneFlags::CLONE_NEWIPC.0,
             Namespace::Cgroup(_) => CloneFlags::CLONE_NEWCGROUP.0,
+            Namespace::Net(_) => CloneFlags::CLONE_NEWNET.0,
             Namespace::Time(_) => CloneFlags::CLONE_NEWTIME.0,
         }
     }
@@ -239,6 +248,7 @@ impl Namespace {
             Namespace::Uts(_) => "uts",
             Namespace::Ipc(_) => "ipc",
             Namespace::Cgroup(_) => "cgroup",
+            Namespace::Net(_) => "net",
             Namespace::Time(_) => "time",
         }
     }
@@ -251,6 +261,7 @@ impl Namespace {
             Namespace::Uts(ns) => ns.origin.inode,
             Namespace::Ipc(ns) => ns.origin.inode,
             Namespace::Cgroup(ns) => ns.origin.inode,
+            Namespace::Net(ns) => ns.origin.inode,
             Namespace::Time(ns) => ns.origin.inode,
         }
     }
@@ -265,6 +276,7 @@ impl Namespace {
             Namespace::Uts(ns) => Some(ns.origin.owner.clone()),
             Namespace::Ipc(ns) => Some(ns.origin.owner.clone()),
             Namespace::Cgroup(ns) => Some(ns.origin.owner.clone()),
+            Namespace::Net(ns) => Some(ns.origin.owner.clone()),
             Namespace::Time(ns) => Some(ns.origin.owner.clone()),
         }
     }
