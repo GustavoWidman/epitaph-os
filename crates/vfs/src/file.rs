@@ -1028,11 +1028,10 @@ impl OpenFile {
 
     /// The inode of a regular file opened for data.
     fn data_inode(&self) -> Result<&Arc<dyn Inode>> {
-        let inode = self.inode_of_path()?;
-        if inode.metadata().is_dir() {
-            return Err(Errno::EISDIR);
+        match &self.path {
+            Some(path) if path.is_dir() => Err(Errno::EISDIR),
+            _ => self.inode_of_path(),
         }
-        Ok(inode)
     }
 
     fn inode_of_path(&self) -> Result<&Arc<dyn Inode>> {

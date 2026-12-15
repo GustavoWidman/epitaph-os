@@ -590,6 +590,70 @@ impl Node {
         }
     }
 
+    /// [`Inode::read_to`]. Takes references to the pages it reads under the
+    /// file's lock, as many as `BATCH` at a time, and hands their bytes to
+    /// `sink` with the lock let go, so `sink` may copy them to a mapping of
+    /// this same file and fault. A write that races the read may show in it
+    /// partly, as on Linux.
+    fn read_batches<const BATCH: usize>(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        static ZEROES: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+        let mut done = 0;
+        while done < len {
+            let mut pieces: [(Option<Arc<Page>>, usize, usize); BATCH] =
+                [const { (None, 0, 0) }; BATCH];
+            let mut count = 0;
+            {
+                let now = self.now();
+                let mut state = self.state.lock();
+                let data = match &state.body {
+                    Body::Regular(data) => data,
+                    Body::Directory(_) => return Err(Errno::EISDIR),
+                    _ => return Err(Errno::EINVAL),
+                };
+                let end = data.size.min(offset.saturating_add(len as u64));
+                let mut at = offset + done as u64;
+                while at < end && count < BATCH {
+                    let in_page = (at % PAGE_SIZE as u64) as usize;
+                    let chunk = (PAGE_SIZE - in_page).min((end - at) as usize);
+                    let page = data.pages.get(at / PAGE_SIZE as u64).cloned();
+                    pieces[count] = (page, in_page, chunk);
+                    count += 1;
+                    at += chunk as u64;
+                }
+                Node::touch_atime(&mut state, now);
+            }
+            if count == 0 {
+                break;
+            }
+            for (page, in_page, chunk) in &pieces[..count] {
+                let bytes = match page {
+                    // SAFETY: the range lies inside the page, which the Arc
+                    // keeps alive.
+                    Some(page) => unsafe {
+                        core::slice::from_raw_parts(page.as_ptr().add(*in_page), *chunk)
+                    },
+                    None => &ZEROES[..*chunk],
+                };
+                match sink(bytes) {
+                    Ok(taken) => {
+                        done += taken;
+                        if taken < *chunk {
+                            return Ok(done);
+                        }
+                    }
+                    Err(err) if done == 0 => return Err(err),
+                    Err(_) => return Ok(done),
+                }
+            }
+        }
+        Ok(done)
+    }
+
     fn downcast(&self, inode: &Arc<dyn Inode>) -> Result<Arc<Node>> {
         let any: Arc<dyn Any + Send + Sync> = inode.clone();
         let node = any.downcast::<Node>().map_err(|_| Errno::EXDEV)?;
@@ -704,69 +768,16 @@ impl Inode for Node {
         Ok(read)
     }
 
-    /// Takes references to the pages it reads under the file's lock, a
-    /// batch at a time, and hands their bytes to `sink` with the lock let
-    /// go, so `sink` may copy them to a mapping of this same file and
-    /// fault. A write that races the read may show in it partly, as on
-    /// Linux.
     fn read_to(
         &self,
         offset: u64,
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
-        const BATCH: usize = 16;
-        static ZEROES: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
-        let mut done = 0;
-        while done < len {
-            let mut pieces: [(Option<Arc<Page>>, usize, usize); BATCH] =
-                [const { (None, 0, 0) }; BATCH];
-            let mut count = 0;
-            {
-                let now = self.now();
-                let mut state = self.state.lock();
-                let data = match &state.body {
-                    Body::Regular(data) => data,
-                    Body::Directory(_) => return Err(Errno::EISDIR),
-                    _ => return Err(Errno::EINVAL),
-                };
-                let end = data.size.min(offset.saturating_add(len as u64));
-                let mut at = offset + done as u64;
-                while at < end && count < BATCH {
-                    let in_page = (at % PAGE_SIZE as u64) as usize;
-                    let chunk = (PAGE_SIZE - in_page).min((end - at) as usize);
-                    let page = data.pages.get(at / PAGE_SIZE as u64).cloned();
-                    pieces[count] = (page, in_page, chunk);
-                    count += 1;
-                    at += chunk as u64;
-                }
-                Node::touch_atime(&mut state, now);
-            }
-            if count == 0 {
-                break;
-            }
-            for (page, in_page, chunk) in &pieces[..count] {
-                let bytes = match page {
-                    // SAFETY: the range lies inside the page, which the Arc
-                    // keeps alive.
-                    Some(page) => unsafe {
-                        core::slice::from_raw_parts(page.as_ptr().add(*in_page), *chunk)
-                    },
-                    None => &ZEROES[..*chunk],
-                };
-                match sink(bytes) {
-                    Ok(taken) => {
-                        done += taken;
-                        if taken < *chunk {
-                            return Ok(done);
-                        }
-                    }
-                    Err(err) if done == 0 => return Err(err),
-                    Err(_) => return Ok(done),
-                }
-            }
+        match len {
+            ..=PAGE_SIZE => self.read_batches::<2>(offset, len, sink),
+            _ => self.read_batches::<16>(offset, len, sink),
         }
-        Ok(done)
     }
 
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
