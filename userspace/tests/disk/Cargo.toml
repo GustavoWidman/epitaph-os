@@ -21,3 +21,7 @@ path = "src/pressure.rs"
 [[bin]]
 name = "fsync_append"
 path = "src/fsync_append.rs"
+
+[[bin]]
+name = "direct_reads"
+path = "src/direct_reads.rs"

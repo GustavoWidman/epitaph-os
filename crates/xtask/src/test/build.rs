@@ -129,7 +129,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                 }
                 if disk {
                     let mut programs: Vec<(String, PathBuf)> =
-                        ["crash", "pressure", "fsync_append"]
+                        ["crash", "pressure", "fsync_append", "direct_reads"]
                             .iter()
                             .map(|name| (name.to_string(), binaries.join(name)))
                             .collect();
