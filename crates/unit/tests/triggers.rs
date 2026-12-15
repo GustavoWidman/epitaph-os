@@ -1,0 +1,370 @@
+//! Units that start others, sockets, timers and paths, and mounts.
+
+mod common;
+
+use common::world::World;
+use unit::config::JobMode;
+use unit::manager::{Event, JobResult, Request};
+use unit::value::Exit;
+
+const DAEMON: &str = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/daemon\n";
+
+fn socket(settings: &str) -> String {
+    format!("[Unit]\nDefaultDependencies=no\n[Socket]\n{settings}\n")
+}
+
+#[test]
+fn a_connection_starts_the_service_with_the_socket() {
+    let mut world = World::new(&[
+        ("a.socket", &socket("ListenStream=/run/a")),
+        ("a.service", DAEMON),
+    ]);
+    world.start("a.socket");
+    assert_eq!(world.state("a.socket"), "active (listening)");
+    assert!(world.started.is_empty());
+    world.connect("a.socket");
+    assert_eq!(world.state("a.socket"), "active (running)");
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(
+        world.processes[0].sockets,
+        [unit::name::Name::new("a.socket")]
+    );
+    assert!(world.watched.is_empty(), "the service has the socket");
+    // What is left unread once it ends starts it again.
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.socket"), "active (listening)");
+    world.connect("a.socket");
+    assert_eq!(world.started.len(), 2);
+}
+
+#[test]
+fn a_service_has_its_sockets_however_it_is_started() {
+    let mut world = World::new(&[
+        ("a.socket", &socket("ListenStream=/run/a")),
+        (
+            "b.socket",
+            &socket("ListenStream=/run/b\nService=a.service"),
+        ),
+        ("a.service", DAEMON),
+    ]);
+    world.start("a.socket");
+    world.start("b.socket");
+    world.start("a.service");
+    assert_eq!(world.processes[0].sockets.len(), 2);
+    assert_eq!(world.state("a.socket"), "active (running)");
+}
+
+#[test]
+fn accept_starts_an_instance_for_each_connection() {
+    let mut world = World::new(&[
+        (
+            "a.socket",
+            &socket("ListenStream=/run/a\nAccept=yes\nMaxConnections=2"),
+        ),
+        ("a@.service", DAEMON),
+    ]);
+    world.start("a.socket");
+    world.connect("a.socket");
+    world.connect("a.socket");
+    assert_eq!(world.processes.len(), 2);
+    assert_ne!(world.processes[0].name, world.processes[1].name);
+    assert_eq!(
+        world.state("a.socket"),
+        "active (running)",
+        "no more than two"
+    );
+    let pid = world.processes[0].pid;
+    let name = world.processes[0].name.clone();
+    world.exit_pid(pid, Exit::SUCCESS);
+    assert_eq!(world.open_connections.len(), 1);
+    assert_eq!(world.state("a.socket"), "active (listening)");
+    assert!(world.manager.find(&unit::name::Name::new(&name)).is_none());
+    assert_eq!(world.property("a.socket", "NAccepted"), "2");
+}
+
+#[test]
+fn a_service_that_keeps_failing_takes_its_socket_down() {
+    let mut world = World::new(&[
+        ("a.socket", &socket("ListenStream=/run/a")),
+        ("a.service", &DAEMON.replace("/daemon", "/false")),
+    ]);
+    world.start("a.socket");
+    for _ in 0..10 {
+        world.connect("a.socket");
+    }
+    assert_eq!(world.started.len(), 5);
+    assert_eq!(world.state("a.socket"), "failed (failed)");
+    assert_eq!(world.result("a.socket"), "service-start-limit-hit");
+    assert!(world.listening.is_empty());
+}
+
+#[test]
+fn a_socket_triggered_too_often_stops() {
+    let mut world = World::new(&[
+        (
+            "a.socket",
+            &socket("ListenStream=/run/a\nTriggerLimitBurst=3"),
+        ),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\nStartLimitBurst=0\n[Service]\nExecStart=/true\n",
+        ),
+    ]);
+    world.start("a.socket");
+    for _ in 0..10 {
+        world.connect("a.socket");
+    }
+    assert_eq!(world.started.len(), 3);
+    assert_eq!(world.result("a.socket"), "trigger-limit-hit");
+}
+
+#[test]
+fn stopping_a_socket_closes_it_and_leaves_its_service() {
+    let mut world = World::new(&[
+        (
+            "a.socket",
+            &socket("ListenStream=/run/a\nExecStartPre=/true pre\nExecStopPost=/true post"),
+        ),
+        ("a.service", DAEMON),
+    ]);
+    world.start("a.socket");
+    world.connect("a.socket");
+    world.stop("a.socket");
+    assert_eq!(world.state("a.socket"), "inactive (dead)");
+    assert!(world.listening.is_empty());
+    assert_eq!(world.state("a.service"), "active (running)");
+    world.assert_order(&[
+        "a.socket: /true pre",
+        "a.service: /daemon",
+        "a.socket: /true post",
+    ]);
+}
+
+#[test]
+fn a_socket_whose_commands_fail_or_hang_does_not_come_up() {
+    let mut world = World::new(&[
+        (
+            "a.socket",
+            &socket("ListenStream=/run/a\nExecStartPre=/false"),
+        ),
+        (
+            "b.socket",
+            &socket("ListenStream=/run/b\nExecStartPost=/daemon\nTimeoutSec=3"),
+        ),
+        ("a.service", DAEMON),
+        ("b.service", DAEMON),
+    ]);
+    world.start("a.socket");
+    assert_eq!(world.state("a.socket"), "failed (failed)");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    world.start("b.socket");
+    assert_eq!(world.state("b.socket"), "activating (start-post)");
+    world.pass(10.0);
+    assert_eq!(world.state("b.socket"), "failed (failed)");
+    assert!(world.listening.is_empty() && world.processes.is_empty());
+}
+
+#[test]
+fn a_mount_and_what_needs_it() {
+    let mut world = World::new(&[
+        (
+            "srv.mount",
+            "[Unit]\nDefaultDependencies=no\n[Mount]\nWhat=tmpfs\nWhere=/srv\nType=tmpfs",
+        ),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\nRequiresMountsFor=/srv/data\n\
+             [Service]\nExecStart=/daemon",
+        ),
+    ]);
+    world.start("a.service");
+    assert_eq!(world.mounts, ["/srv"]);
+    assert_eq!(world.state("srv.mount"), "active (mounted)");
+    world.assert_order(&["srv.mount: /true", "a.service: /daemon"]);
+    world.stop("srv.mount");
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert!(world.mounts.is_empty());
+}
+
+#[test]
+fn the_kernels_table_decides_about_mounts() {
+    let mut world = World::new(&[
+        (
+            "srv.mount",
+            "[Unit]\nDefaultDependencies=no\n[Mount]\nWhat=tmpfs\nWhere=/srv\nType=tmpfs",
+        ),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\nBindsTo=srv.mount\nAfter=srv.mount\n\
+             [Service]\nExecStart=/daemon",
+        ),
+    ]);
+    world.set_mounts(&["/", "/proc", "/srv", "/mnt"]);
+    assert_eq!(world.state("srv.mount"), "active (mounted)");
+    assert_eq!(world.state("mnt.mount"), "active (mounted)");
+    assert_eq!(world.state("-.mount"), "active (mounted)");
+    world.start("a.service");
+    assert_eq!(
+        world.started,
+        ["a.service: /daemon"],
+        "it is mounted already"
+    );
+    world.set_mounts(&["/", "/proc"]);
+    assert_eq!(world.state("srv.mount"), "inactive (dead)");
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+}
+
+#[test]
+fn monotonic_timers_elapse_once_or_repeat() {
+    let oneshot = "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/true";
+    let timer = |settings: &str| {
+        let text = format!("[Unit]\nDefaultDependencies=no\n[Timer]\n{settings}\n");
+        let mut world = World::new(&[("a.timer", &text), ("a.service", oneshot)]);
+        world.start("a.timer");
+        world
+    };
+    let mut world = timer("OnActiveSec=5");
+    assert_eq!(world.state("a.timer"), "active (waiting)");
+    world.pass(4.0);
+    assert!(world.started.is_empty());
+    world.pass(1.0);
+    assert_eq!(world.started.len(), 1);
+    world.pass(1000.0);
+    assert_eq!(world.started.len(), 1);
+    assert_eq!(world.state("a.timer"), "active (elapsed)");
+    let mut world = timer("OnActiveSec=5\nRemainAfterElapse=no");
+    assert_eq!(world.state("a.timer"), "active (waiting)");
+    world.pass(6.0);
+    assert_eq!(world.started.len(), 1);
+    assert_eq!(world.state("a.timer"), "inactive (dead)");
+
+    let mut world = timer("OnBootSec=12\nOnUnitActiveSec=10");
+    world.pass(2.0);
+    assert_eq!(world.started.len(), 1, "ten seconds had passed since boot");
+    world.pass(35.0);
+    assert_eq!(world.started.len(), 4);
+    world.stop("a.timer");
+    world.pass(35.0);
+    assert_eq!(world.started.len(), 4);
+}
+
+#[test]
+fn calendar_timers_elapse_at_their_time() {
+    // The world begins on a Friday at 08:00:00.
+    let text = "[Unit]\nDefaultDependencies=no\n[Timer]\nOnCalendar=*-*-* 08:01:00\n\
+                OnCalendar=Sat 09:00\nPersistent=yes";
+    let units = [
+        ("a.timer", text),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/true",
+        ),
+    ];
+    let mut world = World::new(&units);
+    world.start("a.timer");
+    world.pass(59.0);
+    assert!(world.started.is_empty());
+    world.pass(1.0);
+    assert_eq!(world.started.len(), 1);
+    world.pass(86_400.0);
+    assert_eq!(world.started.len(), 2);
+    world.pass(3_600.0);
+    assert_eq!(world.started.len(), 3);
+
+    // A day was missed while the machine was off.
+    let stamps = world.stamps.clone();
+    let mut world = World::new(&units);
+    world.stamps = stamps;
+    *world.stamps.get_mut("a.timer").expect("it left one") -= 3 * unit::value::DAY;
+    world.start("a.timer");
+    world.pass(0.0);
+    assert_eq!(world.started.len(), 1);
+}
+
+#[test]
+fn a_path_starts_its_unit() {
+    let units = [
+        (
+            "a.path",
+            "[Unit]\nDefaultDependencies=no\n[Path]\nPathExists=/run/x",
+        ),
+        (
+            "b.path",
+            "[Unit]\nDefaultDependencies=no\n[Path]\nPathChanged=/run/x",
+        ),
+        ("a.service", DAEMON),
+        ("b.service", DAEMON),
+    ];
+    let mut world = World::new(&units);
+    world.start("a.path");
+    assert_eq!(world.state("a.path"), "active (waiting)");
+    let event = |world: &World, name: &str, holds| Event::PathChanged {
+        unit: world.id(name),
+        holds,
+        changed: true,
+    };
+    world.event(event(&world, "a.path", false));
+    assert!(world.started.is_empty());
+    world.event(event(&world, "a.path", true));
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.state("a.path"), "active (running)");
+    // As long as the path is there, its unit is started again.
+    world.path_holds = true;
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.started.len(), 2);
+
+    let mut world = World::new(&units);
+    world.start("b.path");
+    world.event(event(&world, "b.path", false));
+    assert_eq!(world.state("b.service"), "active (running)");
+    world.event(event(&world, "b.path", false));
+    world.exit("b.service", Exit::SUCCESS);
+    assert_eq!(
+        world.started.len(),
+        2,
+        "it changed again while the unit ran"
+    );
+}
+
+#[test]
+fn a_path_that_cannot_be_watched_fails() {
+    let path = "[Unit]\nDefaultDependencies=no\n[Path]\nPathExists=/run/x";
+    let mut world = World::new(&[("a.path", path), ("a.service", DAEMON)]);
+    world.path_fails = true;
+    world.start("a.path");
+    assert_eq!(world.state("a.path"), "failed (failed)");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    world.path_fails = false;
+    world.start("a.path");
+    assert_eq!(world.state("a.path"), "active (waiting)");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+}
+
+#[test]
+fn a_trigger_whose_unit_cannot_start_fails() {
+    let mut world = World::new(&[
+        ("a.socket", &socket("ListenStream=/run/a")),
+        (
+            "a.timer",
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=1",
+        ),
+        (
+            "a.path",
+            "[Unit]\nDefaultDependencies=no\n[Path]\nPathExists=/x",
+        ),
+        (
+            "a.service",
+            "[Unit]\nDefaultDependencies=no\nRequires=gone.service\n[Service]\nExecStart=/daemon",
+        ),
+    ]);
+    world.path_holds = true;
+    for name in ["a.socket", "a.timer", "a.path"] {
+        world.request(Request::Start, name, JobMode::Replace);
+    }
+    world.connect("a.socket");
+    world.pass(1.0);
+    for name in ["a.socket", "a.timer", "a.path"] {
+        assert_eq!(world.state(name), "failed (failed)");
+    }
+    assert!(world.started.is_empty());
+}

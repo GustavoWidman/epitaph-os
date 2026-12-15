@@ -1,0 +1,405 @@
+//! Timers and path units.
+
+use std::collections::VecDeque;
+
+use super::{Action, Active, Clock, Manager, Request, State, UnitId};
+use crate::config::trigger::{Base, PathWatch, Timer, Watch};
+use crate::config::{Body, Dep, JobMode};
+use crate::load::Files;
+use crate::value::{Usec, INFINITY, SEC};
+
+#[derive(Debug, Default)]
+pub(super) struct TimerState {
+    up: bool,
+    failed: bool,
+    /// The unit it starts runs.
+    running: bool,
+    elapsed: bool,
+    started: Clock,
+    /// The next times, on each clock.
+    monotonic: Option<Usec>,
+    realtime: Option<Usec>,
+    /// When a calendar timer last elapsed, since the epoch.
+    pub last: Usec,
+    last_monotonic: Usec,
+    waiting_for_stamp: bool,
+}
+
+impl TimerState {
+    pub fn active(&self) -> Active {
+        match (self.up, self.failed) {
+            (true, _) => Active::Active,
+            (false, true) => Active::Failed,
+            (false, false) => Active::Inactive,
+        }
+    }
+
+    pub fn sub_state(&self) -> &'static str {
+        match (self.up, self.failed) {
+            (true, _) if self.running => "running",
+            (true, _) if self.elapsed => "elapsed",
+            (true, _) => "waiting",
+            (false, true) => "failed",
+            (false, false) => "dead",
+        }
+    }
+
+    pub fn reset_failed(&mut self) {
+        self.failed = false;
+    }
+
+    pub fn fail(&mut self) {
+        self.up = false;
+        self.failed = true;
+    }
+
+    /// When it is due next, on the monotonic clock.
+    pub fn deadline(&self, clock: Clock) -> Option<Usec> {
+        if !self.up || self.running {
+            return None;
+        }
+        let realtime = self.realtime.map(|at| {
+            clock
+                .monotonic
+                .saturating_add(at.saturating_sub(clock.realtime))
+        });
+        self.monotonic.into_iter().chain(realtime).min()
+    }
+
+    /// The same, since the epoch.
+    pub fn next(&self, clock: Clock) -> Option<Usec> {
+        let at = self.deadline(clock)?;
+        Some(clock.realtime + at.saturating_sub(clock.monotonic))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PathState {
+    up: bool,
+    /// Waits to hear that its paths are watched.
+    starting: bool,
+    failed: bool,
+    running: bool,
+    /// The condition held while the unit ran, so it starts again after.
+    pending: bool,
+    /// The starts that count against `TriggerLimitBurst=`.
+    triggers: VecDeque<Usec>,
+}
+
+impl PathState {
+    pub fn active(&self) -> Active {
+        match (self.up, self.failed) {
+            (true, _) => Active::Active,
+            (false, true) => Active::Failed,
+            (false, false) => Active::Inactive,
+        }
+    }
+
+    pub fn sub_state(&self) -> &'static str {
+        match (self.up, self.failed) {
+            (true, _) if self.running => "running",
+            (true, _) => "waiting",
+            (false, true) => "failed",
+            (false, false) => "dead",
+        }
+    }
+
+    pub fn reset_failed(&mut self) {
+        self.failed = false;
+    }
+
+    pub fn fail(&mut self) {
+        self.up = false;
+        self.failed = true;
+    }
+}
+
+impl<F: Files> Manager<F> {
+    fn timer(&self, unit: UnitId) -> &Timer {
+        match &self.units[unit].unit.body {
+            Body::Timer(timer) => timer,
+            _ => unreachable!("{} is no timer", self.units[unit].unit.name),
+        }
+    }
+
+    fn timer_state(&mut self, unit: UnitId) -> &mut TimerState {
+        match &mut self.units[unit].state {
+            State::Timer(state) => state,
+            _ => unreachable!("not a timer"),
+        }
+    }
+
+    pub(super) fn timer_start(&mut self, unit: UnitId) {
+        let clock = self.clock;
+        let persistent = self.timer(unit).persistent && !self.timer(unit).calendar.is_empty();
+        *self.timer_state(unit) = TimerState {
+            up: true,
+            started: clock,
+            last: clock.realtime,
+            waiting_for_stamp: persistent,
+            ..TimerState::default()
+        };
+        if persistent {
+            let name = self.name(unit);
+            self.actions.push(Action::ReadStamp { unit, name });
+        } else {
+            self.set_timer(unit);
+        }
+        self.changed(unit, Active::Inactive, true);
+    }
+
+    /// The time a persistent timer last elapsed, from an earlier boot too.
+    pub(super) fn timer_stamp(&mut self, unit: UnitId, realtime: Option<Usec>) {
+        let now = self.clock.realtime;
+        let State::Timer(state) = &mut self.units[unit].state else {
+            return;
+        };
+        if std::mem::take(&mut state.waiting_for_stamp) {
+            match realtime {
+                Some(last) => state.last = last.min(now),
+                // From now on there is a time to compare with.
+                None => {
+                    let name = self.name(unit);
+                    self.actions.push(Action::WriteStamp { name });
+                }
+            }
+            self.set_timer(unit);
+        }
+    }
+
+    pub(super) fn timer_stop(&mut self, unit: UnitId) {
+        self.timer_state(unit).up = false;
+        self.changed(unit, Active::Active, true);
+    }
+
+    /// Works out when the timer is due next.
+    fn set_timer(&mut self, unit: UnitId) {
+        let timer = self.timer(unit);
+        let triggered = self.related(unit, &[Dep::Triggers]).first().copied();
+        let State::Timer(state) = &self.units[unit].state else {
+            return;
+        };
+        let times = triggered.map(|unit| self.units[unit].times);
+        let up = triggered.is_some_and(|unit| !self.active(unit).is_down());
+        let mut monotonic: Option<Usec> = None;
+        for (base, span) in &timer.monotonic {
+            let from = match base {
+                Base::Boot => 0,
+                Base::Startup => self.startup.monotonic,
+                Base::Active => state.started.monotonic,
+                Base::UnitActive => match times {
+                    _ if up => continue,
+                    Some(times) if times.inactive_exit.monotonic > 0 => {
+                        times.inactive_exit.monotonic
+                    }
+                    _ => continue,
+                },
+                Base::UnitInactive => match times {
+                    Some(times) if times.inactive_enter.monotonic > 0 => {
+                        times.inactive_enter.monotonic
+                    }
+                    _ => continue,
+                },
+            };
+            let repeats = matches!(base, Base::UnitActive | Base::UnitInactive);
+            // A unit that did not start when it was to did not enter or leave
+            // any state either.
+            let from = match repeats {
+                true => from.max(state.last_monotonic),
+                false => from,
+            };
+            let at = from.saturating_add(*span);
+            // What elapsed before has been dealt with, unless the timer has
+            // just begun and the time passed before it did.
+            let dealt_with = state.last_monotonic > 0 && at <= state.last_monotonic;
+            if at == INFINITY || dealt_with && !repeats {
+                continue;
+            }
+            monotonic = Some(monotonic.map_or(at, |other| other.min(at)));
+        }
+        let after = (state.last / SEC) as i64;
+        let realtime = timer
+            .calendar
+            .iter()
+            .filter_map(|calendar| calendar.next(after))
+            .map(|seconds| seconds as Usec * SEC)
+            .min();
+        // Spread the load as asked, the same way for the same boot and timer.
+        let delay = match timer.random_delay {
+            0 => 0,
+            most => {
+                let hash = unit as u64 ^ self.seed ^ after as u64;
+                hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) % most
+            }
+        };
+        let elapsed = monotonic.is_none() && realtime.is_none();
+        let state = self.timer_state(unit);
+        state.monotonic = monotonic.map(|at| at.saturating_add(delay));
+        state.realtime = realtime.map(|at| at.saturating_add(delay));
+        state.elapsed = elapsed;
+        state.running = up;
+    }
+
+    pub(super) fn timer_elapsed(&mut self, unit: UnitId) {
+        let clock = self.clock;
+        let persistent = self.timer(unit).persistent;
+        let state = self.timer_state(unit);
+        state.last = clock.realtime;
+        state.last_monotonic = clock.monotonic;
+        state.monotonic = None;
+        state.realtime = None;
+        state.running = true;
+        if persistent {
+            let name = self.name(unit);
+            self.actions.push(Action::WriteStamp { name });
+        }
+        let Some(&triggered) = self.related(unit, &[Dep::Triggers]).first() else {
+            return;
+        };
+        if !self.enqueue(triggered, Request::Start, JobMode::Replace) {
+            let state = self.timer_state(unit);
+            state.fail();
+            self.changed(unit, Active::Active, true);
+        }
+    }
+
+    pub(super) fn timer_unit_changed(&mut self, unit: UnitId, triggered: UnitId) {
+        let state = self.timer_state(unit);
+        if !state.up || state.waiting_for_stamp {
+            return;
+        }
+        if self.active(triggered).is_down() {
+            self.set_timer(unit);
+            let state = self.timer_state(unit);
+            let over = state.elapsed && state.last_monotonic > 0;
+            if over && !self.timer(unit).remain_after_elapse {
+                self.timer_stop(unit);
+            }
+        }
+    }
+
+    // Paths.
+
+    fn path(&self, unit: UnitId) -> &PathWatch {
+        match &self.units[unit].unit.body {
+            Body::Path(path) => path,
+            _ => unreachable!("{} is no path", self.units[unit].unit.name),
+        }
+    }
+
+    fn path_state(&mut self, unit: UnitId) -> &mut PathState {
+        match &mut self.units[unit].state {
+            State::Path(state) => state,
+            _ => unreachable!("not a path"),
+        }
+    }
+
+    pub(super) fn path_start(&mut self, unit: UnitId) {
+        let path = self.path(unit);
+        let paths = path.watches.clone();
+        if path.make_directory {
+            let mode = path.directory_mode;
+            for (watch, path) in &paths {
+                if !matches!(watch, Watch::Exists | Watch::ExistsGlob) {
+                    let path = path.clone();
+                    self.actions.push(Action::MakeDirectory { path, mode });
+                }
+            }
+        }
+        *self.path_state(unit) = PathState {
+            starting: true,
+            ..PathState::default()
+        };
+        self.actions.push(Action::WatchPaths { unit, paths });
+    }
+
+    pub(super) fn path_stop(&mut self, unit: UnitId) {
+        self.path_state(unit).up = false;
+        self.actions.push(Action::UnwatchPaths { unit });
+        self.changed(unit, Active::Active, true);
+    }
+
+    pub(super) fn path_changed(&mut self, unit: UnitId, holds: bool, changed: bool) {
+        let edge = changed
+            && self
+                .path(unit)
+                .watches
+                .iter()
+                .any(|(watch, _)| matches!(watch, Watch::Changed | Watch::Modified));
+        let state = self.path_state(unit);
+        if std::mem::take(&mut state.starting) {
+            state.up = true;
+            self.changed(unit, Active::Inactive, true);
+        }
+        let state = self.path_state(unit);
+        if !state.up {
+            return;
+        }
+        if state.running {
+            state.pending = holds || edge;
+        } else if holds || edge {
+            self.trigger_path(unit);
+        }
+    }
+
+    fn trigger_path(&mut self, unit: UnitId) {
+        let Some(&triggered) = self.related(unit, &[Dep::Triggers]).first() else {
+            return;
+        };
+        let now = self.clock.monotonic;
+        let limit = self.path(unit).trigger_limit;
+        let state = self.path_state(unit);
+        state.running = true;
+        state.pending = false;
+        if !limit.count(&mut state.triggers, now) {
+            self.log_unit(unit, 3, "triggered too often, refusing to watch on");
+            self.path_failed(unit);
+        } else if !self.enqueue(triggered, Request::Start, JobMode::Replace) {
+            self.path_failed(unit);
+        }
+    }
+
+    /// The paths of a unit cannot be watched.
+    pub(super) fn path_unwatched(&mut self, unit: UnitId, problem: &str) {
+        self.log_unit(unit, 3, format!("cannot watch its paths: {problem}"));
+        let before = self.active(unit);
+        self.path_state(unit).starting = false;
+        self.path_state(unit).fail();
+        self.changed(unit, before, true);
+    }
+
+    fn path_failed(&mut self, unit: UnitId) {
+        self.path_state(unit).fail();
+        self.actions.push(Action::UnwatchPaths { unit });
+        self.changed(unit, Active::Active, true);
+    }
+
+    pub(super) fn path_unit_changed(&mut self, unit: UnitId, triggered: UnitId) {
+        let down = self.active(triggered).is_down();
+        let gave_up = self.units[triggered].limited;
+        let state = self.path_state(unit);
+        if !state.up {
+            return;
+        }
+        if down && gave_up {
+            self.log_unit(
+                unit,
+                3,
+                "its unit was started too often, refusing to watch on",
+            );
+            self.path_failed(unit);
+            return;
+        }
+        if !down {
+            state.running = true;
+        } else if state.running {
+            state.running = false;
+            // Look again: what it was started for may still be there.
+            let paths = self.path(unit).watches.clone();
+            self.actions.push(Action::WatchPaths { unit, paths });
+            if std::mem::take(&mut self.path_state(unit).pending) {
+                self.trigger_path(unit);
+            }
+        }
+    }
+}

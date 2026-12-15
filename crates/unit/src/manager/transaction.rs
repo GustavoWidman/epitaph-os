@@ -1,0 +1,558 @@
+//! Transactions: the jobs one request needs, made consistent before any is
+//! put in place.
+//!
+//! The steps and the choices they make are systemd's. A request's own job is
+//! the anchor; a job matters to it if it got there through dependencies that
+//! must hold. Only jobs that do not matter may be dropped, to break an
+//! ordering cycle or a conflict.
+
+use std::collections::{BTreeMap, HashMap};
+
+use super::job::{order, JobId, JobKind, JobResult, JobState, Order};
+use super::{Manager, UnitId};
+use crate::config::{Dep, JobMode, Load};
+use crate::load::Files;
+
+/// A job that may come to be.
+struct Planned {
+    unit: UnitId,
+    kind: JobKind,
+    gone: bool,
+    matters: bool,
+    links: Vec<Link>,
+}
+
+/// Why a job is there: another one asked for it.
+struct Link {
+    from: usize,
+    matters: bool,
+    conflict: bool,
+}
+
+#[derive(Default)]
+struct Plan {
+    jobs: Vec<Planned>,
+    of_unit: BTreeMap<UnitId, Vec<usize>>,
+}
+
+impl Plan {
+    fn jobs_of(&self, unit: UnitId) -> impl Iterator<Item = usize> + '_ {
+        self.of_unit
+            .get(&unit)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|job| !self.jobs[*job].gone)
+    }
+
+    fn live(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.jobs.len()).filter(|job| !self.jobs[*job].gone)
+    }
+
+    /// Marks the jobs the anchor, the first one, depends on.
+    fn mark_matters(&mut self) {
+        for job in &mut self.jobs {
+            job.matters = false;
+        }
+        let mut reached = vec![0];
+        self.jobs[0].matters = true;
+        while let Some(from) = reached.pop() {
+            for job in 0..self.jobs.len() {
+                let planned = &self.jobs[job];
+                let pulled = !planned.gone
+                    && !planned.matters
+                    && planned
+                        .links
+                        .iter()
+                        .any(|link| link.from == from && link.matters);
+                if pulled {
+                    self.jobs[job].matters = true;
+                    reached.push(job);
+                }
+            }
+        }
+    }
+
+    /// Drops a job, and those that cannot do without it.
+    fn drop_job(&mut self, job: usize) {
+        let mut doomed = vec![job];
+        while let Some(job) = doomed.pop() {
+            if std::mem::replace(&mut self.jobs[job].gone, true) {
+                continue;
+            }
+            let links = std::mem::take(&mut self.jobs[job].links);
+            doomed.extend(
+                links
+                    .iter()
+                    .filter(|link| link.matters)
+                    .map(|link| link.from),
+            );
+        }
+    }
+
+    fn drop_unit(&mut self, unit: UnitId) {
+        for job in self.jobs_of(unit).collect::<Vec<_>>() {
+            self.drop_job(job);
+        }
+    }
+
+    /// Drops the jobs that only dropped ones had asked for.
+    fn collect_garbage(&mut self) {
+        loop {
+            let orphan = self.live().find(|&job| {
+                job != 0
+                    && !self.jobs[job]
+                        .links
+                        .iter()
+                        .any(|link| !self.jobs[link.from].gone)
+            });
+            match orphan {
+                Some(job) => self.jobs[job].gone = true,
+                None => return,
+            }
+        }
+    }
+}
+
+impl<F: Files> Manager<F> {
+    /// Plans `kind` for `unit` with everything it entails, and puts the jobs
+    /// in place.
+    pub(super) fn plan(
+        &mut self,
+        unit: UnitId,
+        kind: JobKind,
+        mode: JobMode,
+    ) -> Result<Vec<JobId>, String> {
+        let mut plan = Plan::default();
+        let alone = mode == JobMode::IgnoreDependencies;
+        self.pull(&mut plan, unit, kind, None, alone)?;
+        if mode == JobMode::Isolate {
+            self.isolate(&mut plan);
+        }
+        plan.mark_matters();
+        self.drop_redundant(&mut plan);
+        self.break_cycles(&mut plan, mode)?;
+        self.merge(&mut plan)?;
+        // With one job left for each unit the order may differ.
+        self.break_cycles(&mut plan, mode)?;
+        self.drop_redundant(&mut plan);
+        self.check_installed(&plan, mode)?;
+
+        if mode == JobMode::Isolate {
+            let stale: Vec<JobId> = self
+                .jobs
+                .iter()
+                .filter(|(_, job)| plan.jobs_of(job.unit).next().is_none())
+                .filter(|(_, job)| !self.units[job.unit].unit.ignore_on_isolate)
+                .map(|(id, _)| *id)
+                .collect();
+            for job in stale {
+                self.finish_job(job, super::JobResult::Canceled);
+            }
+        }
+        let irreversible = mode == JobMode::ReplaceIrreversibly;
+        let jobs: Vec<(UnitId, JobKind)> = plan
+            .live()
+            .map(|job| (plan.jobs[job].unit, plan.jobs[job].kind))
+            .collect();
+        Ok(jobs
+            .into_iter()
+            .map(|(unit, kind)| self.install(unit, kind, irreversible, alone))
+            .collect())
+    }
+
+    /// Adds a job and, recursively, what it entails.
+    fn pull(
+        &mut self,
+        plan: &mut Plan,
+        unit: UnitId,
+        kind: JobKind,
+        by: Option<Link>,
+        alone: bool,
+    ) -> Result<(), String> {
+        let starts = !matches!(kind, JobKind::Stop | JobKind::Nothing);
+        if starts && by.is_none() {
+            // Asked for by name: a file that has appeared since counts.
+            if self.units[unit].unit.load == Load::NotFound {
+                self.retry_load(unit);
+            }
+        }
+        if starts {
+            let name = &self.units[unit].unit.name;
+            match &self.units[unit].unit.load {
+                Load::Loaded => {}
+                Load::NotFound => return Err(format!("{name} not found")),
+                Load::Masked => return Err(format!("{name} is masked")),
+                Load::Bad(problem) => return Err(format!("{name} cannot be used: {problem}")),
+            }
+        }
+        if kind == JobKind::Reload && !self.can_reload(unit) {
+            return match by {
+                None => Err(format!("{} cannot reload", self.units[unit].unit.name)),
+                Some(_) => Ok(()),
+            };
+        }
+        let same = plan.jobs_of(unit).find(|job| plan.jobs[*job].kind == kind);
+        if let Some(job) = same {
+            plan.jobs[job].links.extend(by);
+            return Ok(());
+        }
+        let job = plan.jobs.len();
+        plan.jobs.push(Planned {
+            unit,
+            kind,
+            gone: false,
+            matters: false,
+            links: by.into_iter().collect(),
+        });
+        plan.of_unit.entry(unit).or_default().push(job);
+        if alone || kind == JobKind::Nothing {
+            return Ok(());
+        }
+
+        let link = |matters, conflict| {
+            Some(Link {
+                from: job,
+                matters,
+                conflict,
+            })
+        };
+        if matches!(kind, JobKind::Start | JobKind::Restart) {
+            for other in self.related(unit, &[Dep::Requires, Dep::BindsTo]) {
+                let pulled = self.pull(plan, other, JobKind::Start, link(true, false), false);
+                if let Err(problem) = pulled {
+                    plan.drop_job(job);
+                    return Err(problem);
+                }
+            }
+            for other in self.related(unit, &[Dep::Wants, Dep::Upholds]) {
+                if let Err(problem) =
+                    self.pull(plan, other, JobKind::Start, link(false, false), false)
+                {
+                    // It is nobody's problem that a wanted unit is not there,
+                    // on purpose or not.
+                    if !matches!(self.units[other].unit.load, Load::NotFound | Load::Masked) {
+                        self.log_unit(unit, 6, format!("doing without: {problem}"));
+                    }
+                }
+            }
+            for other in self.related(unit, &[Dep::Requisite]) {
+                self.pull(plan, other, JobKind::VerifyActive, link(true, false), false)?;
+            }
+            for other in self.related(unit, &[Dep::Conflicts]) {
+                self.pull(plan, other, JobKind::Stop, link(true, true), false)?;
+            }
+            for other in self.related(unit, &[Dep::ConflictedBy]) {
+                self.pull(plan, other, JobKind::Stop, link(false, false), false)?;
+            }
+        }
+        if matches!(kind, JobKind::Stop | JobKind::Restart) {
+            let deps = [
+                Dep::RequiredBy,
+                Dep::RequisiteOf,
+                Dep::BoundBy,
+                Dep::ConsistsOf,
+                Dep::PropagatesStopTo,
+            ];
+            for other in self.related(unit, &deps) {
+                // Restarting leaves alone what is down.
+                let kind = match kind {
+                    JobKind::Restart if self.active(other).is_down() => continue,
+                    JobKind::Restart => JobKind::Restart,
+                    _ => JobKind::Stop,
+                };
+                self.pull(plan, other, kind, link(true, false), false)?;
+            }
+        }
+        if kind == JobKind::Reload {
+            for other in self.related(unit, &[Dep::PropagatesReloadTo]) {
+                if self.active(other).is_up() {
+                    let pulled = self.pull(plan, other, JobKind::Reload, link(false, false), false);
+                    if let Err(problem) = pulled {
+                        self.log_unit(unit, 4, problem);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks for a unit's files again, without disturbing the others.
+    fn retry_load(&mut self, unit: UnitId) {
+        self.loader.rescan();
+        let name = self.units[unit].unit.name.clone();
+        if !self.loader.exists(&name) {
+            return;
+        }
+        let fresh = self.read(&name);
+        let first = self.units.len();
+        self.units[unit].state = super::State::initial(&fresh);
+        self.units[unit].unit = fresh;
+        self.report_load(unit);
+        self.link(unit);
+        let mut next = first;
+        while next < self.units.len() {
+            self.link(next);
+            next += 1;
+        }
+        for unit in (first..self.units.len()).chain([unit]) {
+            self.order_target(unit);
+        }
+    }
+
+    /// Adds a stop for every unit the plan does not mention.
+    fn isolate(&mut self, plan: &mut Plan) {
+        for unit in 0..self.units.len() {
+            let idle = self.active(unit).is_down() && self.units[unit].job.is_none();
+            if self.units[unit].unit.ignore_on_isolate
+                || plan.jobs_of(unit).next().is_some()
+                || idle
+            {
+                continue;
+            }
+            let job = plan.jobs.len();
+            plan.jobs.push(Planned {
+                unit,
+                kind: JobKind::Stop,
+                gone: false,
+                matters: false,
+                links: vec![Link {
+                    from: 0,
+                    matters: false,
+                    conflict: false,
+                }],
+            });
+            plan.of_unit.entry(unit).or_default().push(job);
+        }
+    }
+
+    /// Drops the jobs whose units are already where they lead, unless another
+    /// job is about to change that.
+    fn drop_redundant(&self, plan: &mut Plan) {
+        let units: Vec<UnitId> = plan.of_unit.keys().copied().collect();
+        for unit in units {
+            let redundant = plan.jobs_of(unit).all(|job| {
+                let kind = plan.jobs[job].kind;
+                job != 0
+                    && kind.is_redundant(self.active(unit))
+                    && self.units[unit]
+                        .job
+                        .is_none_or(|old| self.jobs[&old].kind.merge(kind).is_some())
+            });
+            if redundant {
+                for job in plan.jobs_of(unit).collect::<Vec<_>>() {
+                    plan.jobs[job].gone = true;
+                }
+            }
+        }
+    }
+
+    /// Finds cycles in the order the jobs would run in, and drops a job that
+    /// does not matter from each.
+    fn break_cycles(&mut self, plan: &mut Plan, mode: JobMode) -> Result<(), String> {
+        if mode == JobMode::IgnoreDependencies {
+            return Ok(());
+        }
+        loop {
+            plan.collect_garbage();
+            let roots = plan.live().map(|job| plan.jobs[job].unit).collect();
+            let Some(cycle) = self.find_cycle(plan, roots) else {
+                return Ok(());
+            };
+            let path = self.describe(&cycle);
+            let victim = cycle.iter().copied().find(|unit| {
+                let mut jobs = plan.jobs_of(*unit).peekable();
+                jobs.peek().is_some() && jobs.all(|job| !plan.jobs[job].matters)
+            });
+            let Some(victim) = victim else {
+                return Err(format!("the order of these units is a cycle: {path}"));
+            };
+            self.log_unit(
+                victim,
+                3,
+                format!("dropped to break an ordering cycle: {path}"),
+            );
+            plan.drop_unit(victim);
+        }
+    }
+
+    /// Drops jobs in place that wait for each other, as they may once the
+    /// units' files have changed.
+    pub(super) fn untangle(&mut self) {
+        loop {
+            let roots = self.jobs.values().map(|job| job.unit).collect();
+            let Some(cycle) = self.find_cycle(&Plan::default(), roots) else {
+                return;
+            };
+            let waiting = cycle.iter().find_map(|unit| {
+                let id = self.units[*unit].job?;
+                (self.jobs[&id].state == JobState::Waiting).then_some((*unit, id))
+            });
+            let Some((unit, id)) = waiting else {
+                return;
+            };
+            let path = self.describe(&cycle);
+            self.log_unit(
+                unit,
+                3,
+                format!("dropped to break an ordering cycle: {path}"),
+            );
+            self.finish_job(id, JobResult::Canceled);
+        }
+    }
+
+    fn describe(&self, units: &[UnitId]) -> String {
+        let names = units
+            .iter()
+            .map(|unit| self.units[*unit].unit.name.as_str());
+        names.collect::<Vec<_>>().join(", ")
+    }
+
+    /// The units of one cycle that a unit of `roots` leads to, from its end
+    /// back to its start.
+    fn find_cycle(&self, plan: &Plan, roots: Vec<UnitId>) -> Option<Vec<UnitId>> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mark {
+            OnPath,
+            Done,
+        }
+        let mut marks: HashMap<UnitId, Mark> = HashMap::new();
+        for root in roots {
+            if marks.contains_key(&root) {
+                continue;
+            }
+            // The path, with the jobs left to follow from each unit on it.
+            let mut path = vec![(root, self.jobs_after(plan, root))];
+            marks.insert(root, Mark::OnPath);
+            while let Some((unit, next)) = path.last_mut() {
+                let Some(other) = next.pop() else {
+                    marks.insert(*unit, Mark::Done);
+                    path.pop();
+                    continue;
+                };
+                match marks.get(&other) {
+                    Some(Mark::Done) => {}
+                    Some(Mark::OnPath) => {
+                        let mut cycle: Vec<UnitId> =
+                            path.iter().rev().map(|(unit, _)| *unit).collect();
+                        let start = cycle.iter().position(|unit| *unit == other)?;
+                        cycle.truncate(start + 1);
+                        return Some(cycle);
+                    }
+                    None => {
+                        marks.insert(other, Mark::OnPath);
+                        let after = self.jobs_after(plan, other);
+                        path.push((other, after));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The units whose jobs, planned or in place, wait for that of `unit`.
+    fn jobs_after(&self, plan: &Plan, unit: UnitId) -> Vec<UnitId> {
+        let kind_of = |unit: UnitId| {
+            plan.jobs_of(unit)
+                .next()
+                .map(|job| plan.jobs[job].kind)
+                .or_else(|| self.units[unit].job.map(|job| self.jobs[&job].kind))
+        };
+        let Some(kind) = kind_of(unit) else {
+            return Vec::new();
+        };
+        [Dep::Before, Dep::After]
+            .into_iter()
+            .flat_map(|dep| self.edges(unit, dep).iter().map(move |other| (dep, *other)))
+            .filter(|(dep, other)| {
+                kind_of(*other).is_some_and(|other| order(kind, other, *dep) == Order::First)
+            })
+            .map(|(_, other)| other)
+            .collect()
+    }
+
+    /// Leaves one job for each unit.
+    fn merge(&mut self, plan: &mut Plan) -> Result<(), String> {
+        loop {
+            let conflict = plan.of_unit.keys().find_map(|&unit| {
+                let jobs: Vec<usize> = plan.jobs_of(unit).collect();
+                jobs.iter().enumerate().find_map(|(index, &a)| {
+                    let clashes =
+                        |&&b: &&usize| plan.jobs[a].kind.merge(plan.jobs[b].kind).is_none();
+                    jobs[index + 1..].iter().find(clashes).map(|&b| (a, b))
+                })
+            });
+            let Some((a, b)) = conflict else {
+                break;
+            };
+            let loser = match (plan.jobs[a].matters, plan.jobs[b].matters) {
+                (true, false) => b,
+                (false, true) => a,
+                (false, false) => {
+                    // A stop that a conflict asks for wins over a start that
+                    // is only wanted.
+                    let stops = |job: usize| {
+                        plan.jobs[job].kind == JobKind::Stop
+                            && plan.jobs[job].links.iter().any(|link| link.conflict)
+                    };
+                    if stops(a) {
+                        b
+                    } else {
+                        a
+                    }
+                }
+                (true, true) => {
+                    let name = &self.units[plan.jobs[a].unit].unit.name;
+                    return Err(format!("{name} would have to start and stop"));
+                }
+            };
+            let unit = plan.jobs[loser].unit;
+            let kind = plan.jobs[loser].kind.as_str();
+            self.log_unit(
+                unit,
+                6,
+                format!("{kind} dropped, it conflicts with another job"),
+            );
+            plan.drop_job(loser);
+            plan.collect_garbage();
+            if plan.jobs[0].gone {
+                return Err("its requirements conflict".to_string());
+            }
+        }
+        let groups: Vec<Vec<usize>> = plan.of_unit.values().cloned().collect();
+        for jobs in groups {
+            let live: Vec<usize> = jobs
+                .into_iter()
+                .filter(|job| !plan.jobs[*job].gone)
+                .collect();
+            let Some((first, rest)) = live.split_first() else {
+                continue;
+            };
+            for job in rest {
+                let merged = plan.jobs[*first]
+                    .kind
+                    .merge(plan.jobs[*job].kind)
+                    .expect("conflicts are gone");
+                plan.jobs[*first].kind = merged;
+                plan.jobs[*job].gone = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a plan that would replace a job that must run.
+    fn check_installed(&self, plan: &Plan, mode: JobMode) -> Result<(), String> {
+        for job in plan.live() {
+            let planned = &plan.jobs[job];
+            let Some(old) = self.units[planned.unit].job.map(|old| &self.jobs[&old]) else {
+                continue;
+            };
+            let clashes = old.kind.merge(planned.kind).is_none();
+            if clashes && (mode == JobMode::Fail || old.irreversible) {
+                let name = &self.units[planned.unit].unit.name;
+                return Err(format!("{name} has a {} job in the way", old.kind.as_str()));
+            }
+        }
+        Ok(())
+    }
+}

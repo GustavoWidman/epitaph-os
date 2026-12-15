@@ -1,0 +1,1231 @@
+//! The state machine of a service, with the states of `systemctl`.
+
+use std::rc::Rc;
+
+use super::{
+    Action, Active, JobKind, JobResult, Manager, Notification, Pid, Request, Role, Spawn,
+    SpawnWith, State, Task, UnitId, Whom,
+};
+use crate::config::exec::Command;
+use crate::config::service::{KillMode, NotifyAccess, Restart, Service, Type};
+use crate::config::{Body, Dep, JobMode};
+use crate::load::Files;
+use crate::name::Name;
+use crate::value::{format_span, Exit, Usec, INFINITY, SIGCONT, SIGHUP, SIGKILL};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Phase {
+    #[default]
+    Dead,
+    Condition,
+    StartPre,
+    Start,
+    StartPost,
+    Running,
+    /// Every process has ended and the service still counts as up.
+    Exited,
+    Reload,
+    /// The reload signal was sent; `RELOADING=1` has to follow.
+    ReloadSignal,
+    /// It said `RELOADING=1`; `READY=1` has to follow.
+    ReloadNotify,
+    Stop,
+    StopWatchdog,
+    StopSigterm,
+    StopSigkill,
+    StopPost,
+    FinalSigterm,
+    FinalSigkill,
+    Failed,
+    /// Waiting for `RestartSec=` to pass.
+    AutoRestart,
+}
+
+/// Why a service is not all right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Outcome {
+    #[default]
+    Success,
+    Resources,
+    Protocol,
+    Timeout,
+    ExitCode,
+    Signal,
+    CoreDump,
+    Watchdog,
+    StartLimit,
+    /// `ExecCondition=` said not to start.
+    Condition,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Success => "success",
+            Outcome::Resources => "resources",
+            Outcome::Protocol => "protocol",
+            Outcome::Timeout => "timeout",
+            Outcome::ExitCode => "exit-code",
+            Outcome::Signal => "signal",
+            Outcome::CoreDump => "core-dump",
+            Outcome::Watchdog => "watchdog",
+            Outcome::StartLimit => "start-limit-hit",
+            Outcome::Condition => "exec-condition",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ServiceState {
+    pub phase: Phase,
+    pub outcome: Outcome,
+    reload_failed: bool,
+    pub main: Option<Pid>,
+    /// The main process that ended, until there is another.
+    pub last_main: Option<Pid>,
+    pub control: Option<Pid>,
+    /// Commands are run one after another; this is the one that runs.
+    command: usize,
+    /// How the main process ended, and when it ran.
+    pub main_exit: Option<Exit>,
+    pub main_started: Usec,
+    pub main_exited: Usec,
+    deadline: Option<Usec>,
+    watchdog: Usec,
+    watchdog_deadline: Option<Usec>,
+    runtime_deadline: Option<Usec>,
+    pub restarts: u32,
+    /// A `systemctl stop` is not undone by `Restart=`.
+    stopped_on_purpose: bool,
+    /// A restart is due, so this failure is not the last word.
+    restart_due: bool,
+    ready: bool,
+    pub status: Option<String>,
+    /// The connection an `Accept=yes` instance serves.
+    pub connection: Option<u64>,
+    waiting_idle: bool,
+}
+
+impl ServiceState {
+    pub fn active(&self) -> Active {
+        match self.phase {
+            Phase::Dead => Active::Inactive,
+            Phase::Failed => Active::Failed,
+            Phase::Condition
+            | Phase::StartPre
+            | Phase::Start
+            | Phase::StartPost
+            | Phase::AutoRestart => Active::Activating,
+            Phase::Running | Phase::Exited => Active::Active,
+            Phase::Reload | Phase::ReloadSignal | Phase::ReloadNotify => Active::Reloading,
+            _ => Active::Deactivating,
+        }
+    }
+
+    pub fn sub_state(&self) -> &'static str {
+        match self.phase {
+            Phase::Dead => "dead",
+            Phase::Condition => "condition",
+            Phase::StartPre => "start-pre",
+            Phase::Start => "start",
+            Phase::StartPost => "start-post",
+            Phase::Running => "running",
+            Phase::Exited => "exited",
+            Phase::Reload => "reload",
+            Phase::ReloadSignal => "reload-signal",
+            Phase::ReloadNotify => "reload-notify",
+            Phase::Stop => "stop",
+            Phase::StopWatchdog => "stop-watchdog",
+            Phase::StopSigterm => "stop-sigterm",
+            Phase::StopSigkill => "stop-sigkill",
+            Phase::StopPost => "stop-post",
+            Phase::FinalSigterm => "final-sigterm",
+            Phase::FinalSigkill => "final-sigkill",
+            Phase::Failed => "failed",
+            Phase::AutoRestart => "auto-restart",
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Usec> {
+        [self.deadline, self.watchdog_deadline, self.runtime_deadline]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    pub fn will_restart(&self) -> bool {
+        self.restart_due
+    }
+
+    pub fn reset_failed(&mut self) {
+        if self.phase == Phase::Failed {
+            self.phase = Phase::Dead;
+        }
+        self.outcome = Outcome::Success;
+        self.restarts = 0;
+    }
+
+    pub fn start_under_way(&self) -> Option<Result<(), JobResult>> {
+        match self.phase {
+            Phase::Dead | Phase::Failed => None,
+            // The restart the manager itself asked for stops the unit first,
+            // so a start that finds it waiting is somebody else's.
+            Phase::AutoRestart => None,
+            phase if phase.is_stopping() => Some(Err(JobResult::Again)),
+            _ => Some(Ok(())),
+        }
+    }
+}
+
+impl Phase {
+    fn is_stopping(self) -> bool {
+        matches!(
+            self,
+            Phase::Stop
+                | Phase::StopWatchdog
+                | Phase::StopSigterm
+                | Phase::StopSigkill
+                | Phase::StopPost
+                | Phase::FinalSigterm
+                | Phase::FinalSigkill
+        )
+    }
+}
+
+impl<F: Files> Manager<F> {
+    fn service(&self, unit: UnitId) -> &Service {
+        match &self.units[unit].unit.body {
+            Body::Service(service) => service,
+            _ => unreachable!("{} is no service", self.units[unit].unit.name),
+        }
+    }
+
+    fn service_state(&self, unit: UnitId) -> &ServiceState {
+        match &self.units[unit].state {
+            State::Service(state) => state,
+            _ => unreachable!("{} is no service", self.units[unit].unit.name),
+        }
+    }
+
+    pub(super) fn service_state_mut(&mut self, unit: UnitId) -> &mut ServiceState {
+        match &mut self.units[unit].state {
+            State::Service(state) => state,
+            _ => unreachable!("not a service"),
+        }
+    }
+
+    pub(super) fn can_reload(&self, unit: UnitId) -> bool {
+        match &self.units[unit].unit.body {
+            Body::Service(service) => {
+                !service.reload.is_empty() || service.kind == Type::NotifyReload
+            }
+            _ => false,
+        }
+    }
+
+    /// Enters a phase, with the time it may take.
+    fn set_phase(&mut self, unit: UnitId, phase: Phase, timeout: Usec) {
+        let now = self.clock.monotonic;
+        let before = self.active(unit);
+        let state = self.service_state_mut(unit);
+        state.phase = phase;
+        state.deadline = match timeout {
+            INFINITY => None,
+            timeout => Some(now.saturating_add(timeout)),
+        };
+        if !matches!(
+            phase,
+            Phase::Start
+                | Phase::StartPost
+                | Phase::Running
+                | Phase::Reload
+                | Phase::ReloadSignal
+                | Phase::ReloadNotify
+        ) {
+            state.watchdog_deadline = None;
+            state.runtime_deadline = None;
+        }
+        let reloaded = !std::mem::take(&mut self.service_state_mut(unit).reload_failed);
+        self.changed(unit, before, reloaded);
+    }
+
+    // Starting.
+
+    pub(super) fn service_start(&mut self, unit: UnitId) {
+        let watchdog = self.service(unit).watchdog;
+        let state = self.service_state_mut(unit);
+        let restarts = if state.restart_due || state.phase == Phase::AutoRestart {
+            state.restarts
+        } else {
+            0
+        };
+        let connection = state.connection.take();
+        *state = ServiceState {
+            phase: state.phase,
+            restarts,
+            connection,
+            watchdog,
+            ..ServiceState::default()
+        };
+        self.start_commands(unit, Phase::Condition);
+    }
+
+    /// Runs the commands of `phase`, or goes on to the next if it has none.
+    fn start_commands(&mut self, unit: UnitId, phase: Phase) {
+        let service = self.service(unit);
+        let timeout = service.start_timeout();
+        let commands = match phase {
+            Phase::Condition => &service.condition,
+            Phase::StartPre => &service.start_pre,
+            Phase::StartPost => &service.start_post,
+            _ => unreachable!("not a phase before or after the start"),
+        };
+        match commands.first().cloned() {
+            Some(command) => {
+                self.service_state_mut(unit).command = 0;
+                self.set_phase(unit, phase, timeout);
+                self.run_control(unit, command);
+            }
+            None => self.after_commands(unit, phase),
+        }
+    }
+
+    fn after_commands(&mut self, unit: UnitId, phase: Phase) {
+        match phase {
+            Phase::Condition => self.start_commands(unit, Phase::StartPre),
+            Phase::StartPre => self.start_main(unit),
+            _ => self.enter_running(unit, Outcome::Success),
+        }
+    }
+
+    fn start_main(&mut self, unit: UnitId) {
+        let service = self.service(unit);
+        let kind = service.kind;
+        let timeout = service.start_timeout();
+        let command = service.start.first().cloned();
+        self.service_state_mut(unit).command = 0;
+        let Some(command) = command else {
+            // A oneshot service with nothing to run.
+            self.start_commands(unit, Phase::StartPost);
+            return;
+        };
+        if kind == Type::Idle && self.others_have_jobs(unit) {
+            self.set_phase(unit, Phase::Start, timeout);
+            self.service_state_mut(unit).waiting_idle = true;
+            self.wait_idle();
+            return;
+        }
+        self.set_phase(unit, Phase::Start, timeout);
+        match kind {
+            Type::Forking => self.run_control(unit, command),
+            _ => self.run_main(unit, command),
+        }
+    }
+
+    /// Whether any job is left but those of services that wait like this one.
+    fn others_have_jobs(&self, unit: UnitId) -> bool {
+        self.jobs
+            .values()
+            .any(|job| job.unit != unit && !self.waits_idle(job.unit))
+    }
+
+    pub(super) fn waits_idle(&self, unit: UnitId) -> bool {
+        matches!(&self.units[unit].state, State::Service(state) if state.waiting_idle)
+            || matches!(&self.units[unit].unit.body,
+                Body::Service(service) if service.kind == Type::Idle)
+    }
+
+    /// Starts the `idle` services that waited.
+    pub(super) fn release_idle(&mut self) {
+        for unit in 0..self.units.len() {
+            let State::Service(state) = &mut self.units[unit].state else {
+                continue;
+            };
+            if std::mem::take(&mut state.waiting_idle) && state.phase == Phase::Start {
+                if let Some(command) = self.service(unit).start.first().cloned() {
+                    self.run_main(unit, command);
+                }
+            }
+        }
+    }
+
+    fn run_main(&mut self, unit: UnitId, command: Command) {
+        self.run_service(unit, Role::Main, command);
+    }
+
+    fn run_control(&mut self, unit: UnitId, command: Command) {
+        self.run_service(unit, Role::Control, command);
+    }
+
+    fn run_service(&mut self, unit: UnitId, role: Role, command: Command) {
+        let service = self.service(unit);
+        let exec = Rc::new(service.exec.clone());
+        let report_exec = role == Role::Main && service.kind == Type::Exec;
+        let notify = service.notify_access() != NotifyAccess::None;
+        let state = self.service_state(unit);
+        let mut environment = Vec::new();
+        let mut set = |name: &str, value: String| environment.push((name.to_string(), value));
+        if let Some(pid) = state.main {
+            set("MAINPID", pid.to_string());
+        }
+        if state.watchdog > 0 && role == Role::Main {
+            set("WATCHDOG_USEC", state.watchdog.to_string());
+        }
+        if matches!(state.phase, Phase::Stop | Phase::StopPost) {
+            set("SERVICE_RESULT", state.outcome.as_str().to_string());
+            if let Some(exit) = state.main_exit {
+                set("EXIT_CODE", exit.code().to_string());
+                set("EXIT_STATUS", exit.status());
+            }
+        }
+        let connection = state.connection.filter(|_| role == Role::Main);
+        let sockets = match role {
+            Role::Main if connection.is_none() => self.sockets_for(unit),
+            _ => Vec::new(),
+        };
+        let non_blocking = self.service(unit).non_blocking;
+        self.spawn(
+            unit,
+            role,
+            Task::Run(command),
+            exec,
+            SpawnWith {
+                environment,
+                sockets,
+                connection,
+                non_blocking,
+                notify,
+                report_exec,
+            },
+        );
+    }
+
+    /// The sockets whose descriptors a service inherits: those that trigger
+    /// it and those `Sockets=` names.
+    fn sockets_for(&self, unit: UnitId) -> Vec<Name> {
+        let mut sockets: Vec<Name> = self.service(unit).socket_names().collect();
+        for trigger in self.related(unit, &[Dep::TriggeredBy]) {
+            let name = self.name(trigger);
+            if matches!(self.units[trigger].state, State::Socket(_)) && !sockets.contains(&name) {
+                sockets.push(name);
+            }
+        }
+        sockets.retain(|name| {
+            self.names
+                .get(name)
+                .is_some_and(|unit| !self.active(*unit).is_down())
+        });
+        sockets
+    }
+
+    pub(super) fn service_spawned(&mut self, unit: UnitId, role: Role, pid: Option<Pid>) {
+        let now = self.clock.monotonic;
+        let Some(pid) = pid else {
+            let phase = self.service_state(unit).phase;
+            self.spawn_failed(unit, phase);
+            return;
+        };
+        let state = self.service_state_mut(unit);
+        match role {
+            Role::Control => {
+                state.control = Some(pid);
+                return;
+            }
+            Role::Main => {
+                state.main = Some(pid);
+                state.main_exit = None;
+                state.main_started = now;
+                state.main_exited = 0;
+            }
+        }
+        match self.service(unit).kind {
+            Type::Simple | Type::Idle => self.start_commands(unit, Phase::StartPost),
+            Type::Notify | Type::NotifyReload => self.arm_watchdog(unit),
+            _ => {}
+        }
+    }
+
+    fn spawn_failed(&mut self, unit: UnitId, phase: Phase) {
+        match phase {
+            Phase::Reload => {
+                self.service_state_mut(unit).reload_failed = true;
+                self.enter_running(unit, Outcome::Success);
+            }
+            Phase::Stop => self.enter_signal(unit, Phase::StopSigterm, Outcome::Resources),
+            Phase::StopPost => self.enter_signal(unit, Phase::FinalSigterm, Outcome::Resources),
+            _ => self.enter_dead(unit, Outcome::Resources, true),
+        }
+    }
+
+    pub(super) fn service_executed(&mut self, unit: UnitId, pid: Pid) {
+        let State::Service(state) = &self.units[unit].state else {
+            return;
+        };
+        if state.main == Some(pid)
+            && state.phase == Phase::Start
+            && self.service(unit).kind == Type::Exec
+        {
+            self.start_commands(unit, Phase::StartPost);
+        }
+    }
+
+    fn arm_watchdog(&mut self, unit: UnitId) {
+        let now = self.clock.monotonic;
+        let state = self.service_state_mut(unit);
+        state.watchdog_deadline = (state.watchdog > 0).then(|| now.saturating_add(state.watchdog));
+    }
+
+    fn enter_running(&mut self, unit: UnitId, outcome: Outcome) {
+        let now = self.clock.monotonic;
+        self.note(unit, outcome);
+        let service = self.service(unit);
+        let remain = service.remain_after_exit;
+        let kind = service.kind;
+        let runtime_max = service.runtime_max;
+        let runs = self.main_lives(unit);
+        let state = self.service_state(unit);
+        if state.outcome != Outcome::Success {
+            self.enter_signal(unit, Phase::StopSigterm, outcome);
+        } else if runs {
+            let first = self.service_state(unit).runtime_deadline.is_none();
+            if first && runtime_max != INFINITY {
+                let at = now.saturating_add(runtime_max);
+                self.service_state_mut(unit).runtime_deadline = Some(at);
+            }
+            if self.service_state(unit).watchdog_deadline.is_none() && kind != Type::Forking {
+                self.arm_watchdog(unit);
+            }
+            self.set_phase(unit, Phase::Running, INFINITY);
+        } else if remain {
+            self.set_phase(unit, Phase::Exited, INFINITY);
+        } else {
+            self.enter_stop(unit, Outcome::Success);
+        }
+    }
+
+    /// Whether the main process lives. Where nobody knows it, as after a
+    /// daemon forked away without a PID file, the unit's other processes do.
+    fn main_lives(&self, unit: UnitId) -> bool {
+        let state = self.service_state(unit);
+        state.main.is_some()
+            || state.main_exit.is_none() && self.service(unit).kind == Type::Forking
+    }
+
+    // Reloading.
+
+    pub(super) fn reload(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        let State::Service(state) = &self.units[unit].state else {
+            return Err(JobResult::Skipped);
+        };
+        match state.phase {
+            Phase::Running | Phase::Exited => {}
+            _ if self.active(unit) == Active::Reloading => return Ok(()),
+            _ if self.active(unit) == Active::Activating => return Err(JobResult::Again),
+            _ => return Err(JobResult::Failed),
+        }
+        let service = self.service(unit);
+        let timeout = service.start_timeout();
+        let signal = service.reload_signal;
+        let command = service.reload.first().cloned();
+        if service.kind == Type::NotifyReload {
+            if let Some(pid) = self.service_state(unit).main {
+                self.set_phase(unit, Phase::ReloadSignal, timeout);
+                self.signal(unit, Whom::Process(pid), signal, Vec::new());
+                return Ok(());
+            }
+        }
+        let Some(command) = command else {
+            return Err(JobResult::Skipped);
+        };
+        self.service_state_mut(unit).command = 0;
+        self.set_phase(unit, Phase::Reload, timeout);
+        self.run_control(unit, command);
+        Ok(())
+    }
+
+    // Stopping.
+
+    /// Whether the unit is to start again once it has stopped.
+    fn is_restarting(&self, unit: UnitId) -> bool {
+        self.units[unit]
+            .job
+            .is_some_and(|job| self.jobs[&job].kind == JobKind::Restart)
+    }
+
+    pub(super) fn service_stop(&mut self, unit: UnitId) {
+        let restarting = self.is_restarting(unit);
+        let state = self.service_state_mut(unit);
+        if !restarting {
+            state.stopped_on_purpose = true;
+        }
+        state.waiting_idle = false;
+        match state.phase {
+            Phase::AutoRestart => {
+                let outcome = state.outcome;
+                state.restart_due = restarting;
+                let phase = if outcome == Outcome::Success || restarting {
+                    Phase::Dead
+                } else {
+                    Phase::Failed
+                };
+                self.set_phase(unit, phase, INFINITY);
+            }
+            Phase::Condition | Phase::StartPre | Phase::Start | Phase::StartPost => {
+                self.enter_signal(unit, Phase::StopSigterm, Outcome::Success);
+            }
+            Phase::Reload => {
+                if let Some(pid) = state.control.take() {
+                    self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
+                }
+                self.enter_stop(unit, Outcome::Success);
+            }
+            Phase::Running | Phase::Exited | Phase::ReloadSignal | Phase::ReloadNotify => {
+                self.enter_stop(unit, Outcome::Success);
+            }
+            _ => {}
+        }
+    }
+
+    /// Keeps the first thing that went wrong.
+    fn note(&mut self, unit: UnitId, outcome: Outcome) {
+        let state = self.service_state_mut(unit);
+        if state.outcome == Outcome::Success {
+            state.outcome = outcome;
+        }
+    }
+
+    fn enter_stop(&mut self, unit: UnitId, outcome: Outcome) {
+        self.note(unit, outcome);
+        let service = self.service(unit);
+        let timeout = service.stop_timeout;
+        match service.stop.first().cloned() {
+            Some(command) => {
+                self.service_state_mut(unit).command = 0;
+                self.set_phase(unit, Phase::Stop, timeout);
+                self.run_control(unit, command);
+            }
+            None => self.enter_signal(unit, Phase::StopSigterm, Outcome::Success),
+        }
+    }
+
+    fn enter_stop_post(&mut self, unit: UnitId, outcome: Outcome) {
+        self.note(unit, outcome);
+        let service = self.service(unit);
+        let timeout = service.stop_timeout;
+        match service.stop_post.first().cloned() {
+            Some(command) => {
+                self.service_state_mut(unit).command = 0;
+                self.set_phase(unit, Phase::StopPost, timeout);
+                self.run_control(unit, command);
+            }
+            None => self.enter_signal(unit, Phase::FinalSigterm, Outcome::Success),
+        }
+    }
+
+    /// Signals the processes as `KillMode=` says and waits for them in
+    /// `phase`.
+    fn enter_signal(&mut self, unit: UnitId, phase: Phase, outcome: Outcome) {
+        self.note(unit, outcome);
+        let service = self.service(unit);
+        let kill = service.kill.clone();
+        let timeout = match phase {
+            Phase::StopWatchdog => service.abort_timeout.unwrap_or(service.stop_timeout),
+            _ => service.stop_timeout,
+        };
+        let restarting = self.is_restarting(unit);
+        let hard = matches!(phase, Phase::StopSigkill | Phase::FinalSigkill);
+        let signal = match phase {
+            Phase::StopSigkill | Phase::FinalSigkill => kill.final_signal,
+            Phase::StopWatchdog => kill.watchdog_signal,
+            _ if restarting => kill.restart_signal.unwrap_or(kill.signal),
+            _ => kill.signal,
+        };
+        self.set_phase(unit, phase, timeout);
+        let state = self.service_state(unit);
+        let known: Vec<Pid> = state.main.into_iter().chain(state.control).collect();
+        let whom = match kill.mode {
+            KillMode::None => None,
+            KillMode::ControlGroup => Some(Whom::All),
+            KillMode::Mixed if hard => Some(Whom::All),
+            // The last processes are the unit's leftovers, which only the
+            // final kill of `mixed` is for.
+            KillMode::Mixed | KillMode::Process => known.first().copied().map(Whom::Process),
+        };
+        match whom {
+            Some(whom) => {
+                let mut then = Vec::new();
+                if !hard {
+                    if kill.send_sighup {
+                        then.push(SIGHUP);
+                    }
+                    then.push(SIGCONT);
+                }
+                self.signal(unit, whom, signal, then);
+            }
+            None => self.service_nothing_to_kill(unit),
+        }
+    }
+
+    pub(super) fn signal(&mut self, unit: UnitId, whom: Whom, signal: i32, then: Vec<i32>) {
+        let name = self.name(unit);
+        self.actions.push(Action::Signal {
+            unit,
+            name,
+            whom,
+            signal,
+            then,
+        });
+    }
+
+    /// Nothing was left to signal, or nobody is to be.
+    pub(super) fn service_nothing_to_kill(&mut self, unit: UnitId) {
+        let kill = &self.service(unit).kill;
+        // `mixed` spared all but the main process up to here.
+        let spared = kill.mode == KillMode::Mixed && kill.send_sigkill;
+        match self.service_state(unit).phase {
+            Phase::StopWatchdog | Phase::StopSigterm if spared => {
+                self.enter_signal(unit, Phase::StopSigkill, Outcome::Success);
+            }
+            Phase::FinalSigterm if spared => {
+                self.enter_signal(unit, Phase::FinalSigkill, Outcome::Success);
+            }
+            Phase::StopWatchdog | Phase::StopSigterm | Phase::StopSigkill => {
+                self.enter_stop_post(unit, Outcome::Success);
+            }
+            Phase::FinalSigterm | Phase::FinalSigkill => {
+                self.enter_dead(unit, Outcome::Success, true);
+            }
+            // A reload signal that found nobody: the exit is on its way.
+            _ => {}
+        }
+    }
+
+    fn enter_dead(&mut self, unit: UnitId, outcome: Outcome, allow_restart: bool) {
+        self.note(unit, outcome);
+        let restart = allow_restart && self.should_restart(unit);
+        let now = self.clock.monotonic;
+        let state = self.service_state_mut(unit);
+        state.restart_due = restart;
+        state.main = None;
+        state.control = None;
+        state.ready = false;
+        state.waiting_idle = false;
+        state.status = None;
+        let failed = !matches!(state.outcome, Outcome::Success | Outcome::Condition);
+        let connection = state.connection.take();
+        let phase = if failed { Phase::Failed } else { Phase::Dead };
+        let outcome = state.outcome;
+        let exit = state.main_exit;
+        if let Some(connection) = connection {
+            self.actions.push(Action::CloseConnection(connection));
+        }
+        if failed {
+            let cause = match exit {
+                Some(exit) if outcome != Outcome::Timeout => format!(" ({exit})"),
+                _ => String::new(),
+            };
+            let text = format!("failed with result '{}'{cause}", outcome.as_str());
+            self.log_unit(unit, 4, text);
+        }
+        let service = self.service(unit);
+        let exec = service.exec.clone();
+        let keeps_descriptors = service.fd_store_preserve || service.fd_store_max == 0;
+        self.release(unit, &exec, restart);
+        if !restart && !self.is_restarting(unit) && !keeps_descriptors {
+            let name = self.name(unit);
+            self.actions.push(Action::ForgetDescriptors { name });
+        }
+        self.set_phase(unit, phase, INFINITY);
+        if !restart {
+            return;
+        }
+        let delay = self.service(unit).delay(self.service_state(unit).restarts);
+        self.service_state_mut(unit).restarts += 1;
+        self.set_phase(unit, Phase::AutoRestart, INFINITY);
+        self.service_state_mut(unit).deadline = Some(now.saturating_add(delay));
+    }
+
+    fn should_restart(&self, unit: UnitId) -> bool {
+        let state = self.service_state(unit);
+        let service = self.service(unit);
+        // A stop, whether asked for or a side effect of another, stands.
+        let stopping = self.units[unit]
+            .job
+            .is_some_and(|job| self.jobs[&job].kind == JobKind::Stop);
+        if state.stopped_on_purpose || stopping || state.outcome == Outcome::StartLimit {
+            return false;
+        }
+        if let Some(exit) = state.main_exit {
+            if exit.is_in(&service.restart_prevent) {
+                return false;
+            }
+            if exit.is_in(&service.restart_force) {
+                return true;
+            }
+        }
+        let outcome = state.outcome;
+        match service.restart {
+            Restart::No => false,
+            Restart::Always => outcome != Outcome::Condition,
+            Restart::OnSuccess => outcome == Outcome::Success,
+            Restart::OnFailure => !matches!(outcome, Outcome::Success | Outcome::Condition),
+            Restart::OnAbnormal => !matches!(
+                outcome,
+                Outcome::Success | Outcome::ExitCode | Outcome::Condition
+            ),
+            Restart::OnWatchdog => outcome == Outcome::Watchdog,
+            Restart::OnAbort => matches!(outcome, Outcome::Signal | Outcome::CoreDump),
+        }
+    }
+
+    pub(super) fn service_limited(&mut self, unit: UnitId) {
+        self.service_state_mut(unit).outcome = Outcome::StartLimit;
+        self.enter_dead(unit, Outcome::StartLimit, false);
+    }
+
+    // What happens to its processes.
+
+    pub(super) fn service_exited(&mut self, unit: UnitId, pid: Pid, exit: Exit) {
+        let now = self.clock.monotonic;
+        let state = self.service_state(unit);
+        if state.main == Some(pid) {
+            let state = self.service_state_mut(unit);
+            state.main = None;
+            state.last_main = Some(pid);
+            state.main_exit = Some(exit);
+            state.main_exited = now;
+            self.main_exited(unit, exit);
+        } else if state.control == Some(pid) {
+            self.service_state_mut(unit).control = None;
+            self.control_exited(unit, exit);
+        }
+    }
+
+    fn judge(&self, unit: UnitId, command: Option<&Command>, exit: Exit) -> Outcome {
+        let service = self.service(unit);
+        let phase = self.service_state(unit).phase;
+        // The programs of a oneshot service, and all control processes, are
+        // meant to end by themselves.
+        let long_running = command.is_none() && service.kind != Type::Oneshot;
+        if phase == Phase::Condition {
+            return match exit {
+                Exit::Status(0) => Outcome::Success,
+                Exit::Status(1..=254) => Outcome::Condition,
+                Exit::Status(_) => Outcome::ExitCode,
+                Exit::Signal { .. } => Outcome::Signal,
+            };
+        }
+        let ignored = command.is_some_and(|command| command.ignore_failure);
+        if ignored || exit.is_clean(&service.success, long_running) {
+            return Outcome::Success;
+        }
+        match exit {
+            Exit::Status(_) => Outcome::ExitCode,
+            Exit::Signal { core: true, .. } => Outcome::CoreDump,
+            Exit::Signal { .. } => Outcome::Signal,
+        }
+    }
+
+    fn main_exited(&mut self, unit: UnitId, exit: Exit) {
+        let service = self.service(unit);
+        let kind = service.kind;
+        let index = self.service_state(unit).command;
+        let command = service.start.get(index).cloned();
+        let ignored = command
+            .as_ref()
+            .is_some_and(|command| command.ignore_failure);
+        let outcome = match self.judge(unit, None, exit) {
+            outcome if ignored && outcome != Outcome::Success => Outcome::Success,
+            outcome => outcome,
+        };
+        if outcome != Outcome::Success || exit != Exit::SUCCESS {
+            let priority = if outcome == Outcome::Success { 6 } else { 5 };
+            self.log_unit(unit, priority, format!("main process exited, {exit}"));
+        }
+        let phase = self.service_state(unit).phase;
+        // The programs of a oneshot service run one after another.
+        let next = (kind == Type::Oneshot && phase == Phase::Start && outcome == Outcome::Success)
+            .then(|| self.service(unit).start.get(index + 1).cloned())
+            .flatten();
+        if let Some(next) = next {
+            self.service_state_mut(unit).command += 1;
+            self.run_main(unit, next);
+            return;
+        }
+        self.note(unit, outcome);
+        match phase {
+            Phase::Start if kind == Type::Oneshot => {
+                if outcome == Outcome::Success {
+                    self.start_commands(unit, Phase::StartPost);
+                } else {
+                    self.enter_signal(unit, Phase::StopSigterm, outcome);
+                }
+            }
+            Phase::Start if matches!(kind, Type::Notify | Type::NotifyReload) => {
+                // Ended before it was ready.
+                if outcome == Outcome::Success {
+                    self.log_unit(unit, 4, "ended before it said it was ready");
+                }
+                let outcome = match outcome {
+                    Outcome::Success => Outcome::Protocol,
+                    outcome => outcome,
+                };
+                self.enter_signal(unit, Phase::StopSigterm, outcome);
+            }
+            Phase::Start => {
+                // `exec` whose program could not be run.
+                if outcome == Outcome::Success {
+                    self.start_commands(unit, Phase::StartPost);
+                } else {
+                    self.enter_signal(unit, Phase::StopSigterm, outcome);
+                }
+            }
+            Phase::StartPost | Phase::Reload => {
+                // The control process has the last word.
+            }
+            Phase::Running | Phase::ReloadSignal | Phase::ReloadNotify => {
+                self.enter_running(unit, outcome);
+            }
+            Phase::Stop => {}
+            Phase::StopWatchdog | Phase::StopSigterm | Phase::StopSigkill
+                if self.service_state(unit).control.is_none() =>
+            {
+                self.enter_stop_post(unit, outcome);
+            }
+            Phase::FinalSigterm | Phase::FinalSigkill => self.settle(unit),
+            _ => {}
+        }
+    }
+
+    /// The commands of the phase the service is in.
+    fn phase_commands(&self, unit: UnitId) -> &[Command] {
+        let service = self.service(unit);
+        match self.service_state(unit).phase {
+            Phase::Condition => &service.condition,
+            Phase::StartPre => &service.start_pre,
+            Phase::Start => &service.start,
+            Phase::StartPost => &service.start_post,
+            Phase::Reload => &service.reload,
+            Phase::Stop => &service.stop,
+            Phase::StopPost => &service.stop_post,
+            _ => &[],
+        }
+    }
+
+    fn control_exited(&mut self, unit: UnitId, exit: Exit) {
+        let phase = self.service_state(unit).phase;
+        let index = self.service_state(unit).command;
+        let commands = self.phase_commands(unit);
+        let current = commands.get(index).cloned();
+        let next = commands.get(index + 1).cloned();
+        let outcome = match &current {
+            Some(command) => self.judge(unit, Some(command), exit),
+            // A process of a phase that is over.
+            None => Outcome::Success,
+        };
+        if outcome != Outcome::Success {
+            let priority = if outcome == Outcome::Condition { 6 } else { 5 };
+            self.log_unit(unit, priority, format!("control process exited, {exit}"));
+        } else if let (Some(next), true) = (next, phase != Phase::Start) {
+            self.service_state_mut(unit).command += 1;
+            self.run_control(unit, next);
+            return;
+        }
+        let good = outcome == Outcome::Success;
+        match phase {
+            Phase::Condition | Phase::StartPre if good => self.after_commands(unit, phase),
+            Phase::Condition if outcome == Outcome::Condition => {
+                self.enter_dead(unit, outcome, false);
+            }
+            Phase::Condition | Phase::StartPre => {
+                self.enter_signal(unit, Phase::StopSigterm, outcome);
+            }
+            Phase::Start if good => self.daemon_forked(unit),
+            Phase::Start => self.enter_signal(unit, Phase::StopSigterm, outcome),
+            Phase::StartPost if good => self.enter_running(unit, Outcome::Success),
+            Phase::StartPost => self.enter_stop(unit, outcome),
+            Phase::Reload => {
+                self.service_state_mut(unit).reload_failed = !good;
+                self.enter_running(unit, Outcome::Success);
+            }
+            Phase::Stop => self.enter_signal(unit, Phase::StopSigterm, outcome),
+            Phase::StopWatchdog | Phase::StopSigterm | Phase::StopSigkill
+                if self.service_state(unit).main.is_none() =>
+            {
+                self.enter_stop_post(unit, outcome);
+            }
+            Phase::StopPost => self.enter_signal(unit, Phase::FinalSigterm, outcome),
+            Phase::FinalSigterm | Phase::FinalSigkill => {
+                self.note(unit, outcome);
+                self.settle(unit);
+            }
+            _ => {}
+        }
+    }
+
+    /// The first process of a `forking` service ended, which says the daemon
+    /// it left behind is up.
+    fn daemon_forked(&mut self, unit: UnitId) {
+        match self.service(unit).pid_file.clone() {
+            Some(path) => self.actions.push(Action::ReadPidFile { unit, path }),
+            None => self.start_commands(unit, Phase::StartPost),
+        }
+    }
+
+    pub(super) fn service_pid_file(&mut self, unit: UnitId, pid: Option<Pid>) {
+        let State::Service(state) = &mut self.units[unit].state else {
+            return;
+        };
+        if state.phase != Phase::Start {
+            return;
+        }
+        if pid.is_none() {
+            // Some daemons write it after the parent has gone.
+            let text = "no main process in its PID file, going on without";
+            self.log_unit(unit, 5, text);
+        }
+        let now = self.clock.monotonic;
+        let state = self.service_state_mut(unit);
+        state.main = pid;
+        state.main_started = now;
+        self.start_commands(unit, Phase::StartPost);
+    }
+
+    /// The last process of the service's cgroup is gone.
+    pub(super) fn service_empty(&mut self, unit: UnitId) {
+        let state = self.service_state(unit);
+        // Its exit, when it comes, says more.
+        if state.main.is_some() || state.control.is_some() {
+            return;
+        }
+        match state.phase {
+            Phase::Start if self.service(unit).kind == Type::Forking => {
+                // Waiting for the PID file's answer.
+            }
+            Phase::Running => {
+                // A daemon whose main process nobody knew.
+                let state = self.service_state_mut(unit);
+                state.main_exit.get_or_insert(Exit::SUCCESS);
+                self.enter_running(unit, Outcome::Success);
+            }
+            Phase::StopWatchdog | Phase::StopSigterm | Phase::StopSigkill => {
+                self.enter_stop_post(unit, Outcome::Success);
+            }
+            Phase::FinalSigterm | Phase::FinalSigkill => {
+                self.enter_dead(unit, Outcome::Success, true);
+            }
+            _ => {}
+        }
+    }
+
+    /// Nothing known is left in a final phase. What else is in the cgroup
+    /// ends the phase through [`Event::Empty`] or its timeout.
+    ///
+    /// [`Event::Empty`]: super::Event::Empty
+    fn settle(&mut self, unit: UnitId) {
+        let state = self.service_state(unit);
+        if state.main.is_some() || state.control.is_some() {
+            return;
+        }
+        let hard = state.phase == Phase::FinalSigkill;
+        match self.service(unit).kill.mode {
+            KillMode::ControlGroup => {
+                // Ask again who is left.
+                let signal = match hard {
+                    true => self.service(unit).kill.final_signal,
+                    false => self.service(unit).kill.signal,
+                };
+                self.signal(unit, Whom::All, signal, Vec::new());
+            }
+            KillMode::Mixed => self.signal(unit, Whom::All, SIGKILL, Vec::new()),
+            KillMode::Process | KillMode::None => self.enter_dead(unit, Outcome::Success, true),
+        }
+    }
+
+    // Notifications.
+
+    pub(super) fn service_notified(&mut self, unit: UnitId, pid: Pid, message: &Notification) {
+        let State::Service(state) = &self.units[unit].state else {
+            return;
+        };
+        let allowed = match self.service(unit).notify_access() {
+            NotifyAccess::None => false,
+            NotifyAccess::Main => state.main == Some(pid),
+            NotifyAccess::Exec => state.main == Some(pid) || state.control == Some(pid),
+            NotifyAccess::All => true,
+        };
+        if !allowed {
+            let text = format!("ignored a notification from process {pid}, which may not send any");
+            self.log_unit(unit, 4, text);
+            return;
+        }
+        let now = self.clock.monotonic;
+        let kind = self.service(unit).kind;
+        let notifies = matches!(kind, Type::Notify | Type::NotifyReload);
+        let state = self.service_state_mut(unit);
+        if let Some(main) = message.main_pid {
+            if matches!(
+                state.phase,
+                Phase::Start | Phase::StartPost | Phase::Running | Phase::Stop
+            ) || state.phase == Phase::ReloadSignal
+                || state.phase == Phase::ReloadNotify
+                || state.phase == Phase::Reload
+            {
+                state.main = Some(main);
+                state.main_exit = None;
+            }
+        }
+        if let Some(status) = &message.status {
+            state.status = Some(status.clone()).filter(|status| !status.is_empty());
+        }
+        if let Some(extra) = message.extend_timeout {
+            for deadline in [&mut state.deadline, &mut state.runtime_deadline]
+                .into_iter()
+                .flatten()
+            {
+                *deadline = (*deadline).max(now.saturating_add(extra));
+            }
+        }
+        if let Some(watchdog) = message.watchdog_usec {
+            state.watchdog = watchdog;
+        }
+        if message.watchdog || message.watchdog_usec.is_some() {
+            self.arm_watchdog(unit);
+        }
+        if message.stopping && self.service_state(unit).phase == Phase::Running {
+            let timeout = self.service(unit).stop_timeout;
+            self.set_phase(unit, Phase::StopSigterm, timeout);
+        }
+        let state = self.service_state_mut(unit);
+        let phase = state.phase;
+        if message.ready {
+            state.ready = true;
+            match phase {
+                Phase::Start if notifies => {
+                    self.start_commands(unit, Phase::StartPost);
+                    return;
+                }
+                Phase::ReloadNotify if !message.reloading => {
+                    self.enter_running(unit, Outcome::Success);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if message.reloading {
+            let timeout = self.service(unit).start_timeout();
+            match phase {
+                Phase::ReloadSignal => self.set_phase(unit, Phase::ReloadNotify, timeout),
+                // A reload of its own accord.
+                Phase::Running if !message.ready => {
+                    self.set_phase(unit, Phase::ReloadNotify, timeout);
+                }
+                _ => {}
+            }
+        }
+        if message.watchdog_trigger {
+            self.watchdog_failed(unit);
+        }
+    }
+
+    fn watchdog_failed(&mut self, unit: UnitId) {
+        self.log_unit(unit, 3, "its watchdog was not fed in time");
+        self.service_state_mut(unit).watchdog_deadline = None;
+        self.enter_signal(unit, Phase::StopWatchdog, Outcome::Watchdog);
+    }
+
+    // Timeouts.
+
+    pub(super) fn service_timeout(&mut self, unit: UnitId) {
+        let now = self.clock.monotonic;
+        let due = |at: Option<Usec>| at.is_some_and(|at| at <= now);
+        let state = self.service_state(unit);
+        if due(state.watchdog_deadline) {
+            self.watchdog_failed(unit);
+            return;
+        }
+        if due(state.runtime_deadline) {
+            self.log_unit(unit, 4, "ran longer than RuntimeMaxSec=");
+            self.service_state_mut(unit).runtime_deadline = None;
+            self.enter_stop(unit, Outcome::Timeout);
+            return;
+        }
+        let phase = state.phase;
+        let sigkill = self.service(unit).kill.send_sigkill;
+        self.service_state_mut(unit).deadline = None;
+        let late = |what: &str| format!("{what} took too long");
+        match phase {
+            Phase::Condition | Phase::StartPre | Phase::Start => {
+                let allowed = format_span(self.service(unit).start_timeout());
+                self.log_unit(unit, 4, format!("starting took longer than {allowed}"));
+                self.enter_signal(unit, Phase::StopSigterm, Outcome::Timeout);
+            }
+            Phase::StartPost => {
+                self.log_unit(unit, 4, late("ExecStartPost="));
+                self.enter_stop(unit, Outcome::Timeout);
+            }
+            Phase::Reload | Phase::ReloadSignal | Phase::ReloadNotify => {
+                self.log_unit(unit, 4, late("reloading"));
+                let state = self.service_state_mut(unit);
+                state.reload_failed = true;
+                if let Some(pid) = state.control.take() {
+                    self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
+                }
+                self.enter_running(unit, Outcome::Success);
+            }
+            Phase::Stop => {
+                self.log_unit(unit, 4, late("ExecStop="));
+                self.enter_signal(unit, Phase::StopSigterm, Outcome::Timeout);
+            }
+            Phase::StopWatchdog | Phase::StopSigterm if sigkill => {
+                let kill = "stopping took too long, killing what is left";
+                self.log_unit(unit, 4, kill);
+                self.enter_signal(unit, Phase::StopSigkill, Outcome::Timeout);
+            }
+            Phase::StopWatchdog | Phase::StopSigterm | Phase::StopSigkill => {
+                self.log_unit(unit, 4, "processes of it do not end");
+                self.enter_stop_post(unit, Outcome::Timeout);
+            }
+            Phase::StopPost => {
+                self.log_unit(unit, 4, late("ExecStopPost="));
+                self.enter_signal(unit, Phase::FinalSigterm, Outcome::Timeout);
+            }
+            Phase::FinalSigterm if sigkill => {
+                self.log_unit(unit, 4, "killing what is left");
+                self.enter_signal(unit, Phase::FinalSigkill, Outcome::Timeout);
+            }
+            Phase::FinalSigterm | Phase::FinalSigkill => {
+                self.log_unit(unit, 4, "processes of it do not end, giving up on them");
+                self.enter_dead(unit, Outcome::Timeout, true);
+            }
+            Phase::AutoRestart => {
+                let stopping = self.units[unit]
+                    .job
+                    .is_some_and(|job| self.jobs[&job].kind == JobKind::Stop);
+                if !stopping {
+                    let count = self.service_state(unit).restarts;
+                    self.log_unit(
+                        unit,
+                        5,
+                        format!("restarting, restart counter is at {count}"),
+                    );
+                    if !self.enqueue(unit, Request::Restart, JobMode::Replace) {
+                        self.service_state_mut(unit).restart_due = false;
+                        self.enter_dead(unit, Outcome::Resources, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Spawn {
+    /// The command, if it is one.
+    pub fn command(&self) -> Option<&Command> {
+        match &self.task {
+            Task::Run(command) => Some(command),
+            _ => None,
+        }
+    }
+}

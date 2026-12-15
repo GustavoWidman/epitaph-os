@@ -7,6 +7,7 @@ pub mod defaults;
 pub mod file;
 pub mod generate;
 pub mod load;
+pub mod manager;
 pub mod mount;
 pub mod name;
 pub mod seccomp;
