@@ -5,6 +5,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use abi::{SigactionFlags, Signal};
+use vfs::PollEvents;
 
 use super::{
     alarm::Setting,
@@ -70,6 +71,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
             threads.retain(|task| !Arc::ptr_eq(task, current.task()));
             threads.is_empty()
         };
+        thread.finish_end();
         let counted = thread.counted.lock().take();
         if last {
             *process.counted.lock() = counted;
@@ -109,6 +111,7 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
         adopt(children);
     }
     process.state.lock().life = Life::Zombie(status);
+    process.ended.notify(PollEvents::IN | PollEvents::RDNORM);
 
     let Some(parent) = process.parent() else {
         release(process);

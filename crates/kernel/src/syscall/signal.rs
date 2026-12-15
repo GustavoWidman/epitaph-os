@@ -33,7 +33,7 @@ pub(super) fn check_set_size(size: u64) -> Result<()> {
 
 /// A signal number from user space, 0 included for the existence checks
 /// of `kill`.
-fn signal_number(number: u32) -> Result<Option<Signal>> {
+pub(super) fn signal_number(number: u32) -> Result<Option<Signal>> {
     match number {
         0 => Ok(None),
         n if signal::valid(n) => Ok(Some(Signal(n))),
@@ -209,7 +209,7 @@ pub fn sigaltstack(personality: Personality, frame: &TrapFrame, new: u64, old: u
 }
 
 /// The `siginfo_t` of a signal the caller sends.
-fn sent_by_caller(signal: Signal, code: i32) -> Siginfo {
+pub(super) fn sent_by_caller(signal: Signal, code: i32) -> Siginfo {
     let current = current();
     let process = current.process();
     signal::info_from(signal, code, process.pid(), process.cred().uid)

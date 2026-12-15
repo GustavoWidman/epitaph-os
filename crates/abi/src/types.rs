@@ -266,7 +266,8 @@ pod! {
 }
 
 pod! {
-    /// `struct clone_args` of `clone3`, as far as `CLONE_ARGS_SIZE_VER0`.
+    /// `struct clone_args` of `clone3`. The first version ends before
+    /// `set_tid`, the second before `cgroup`.
     pub struct CloneArgs {
         pub flags: u64,
         pub pidfd: u64,
@@ -276,8 +277,11 @@ pod! {
         pub stack: u64,
         pub stack_size: u64,
         pub tls: u64,
+        pub set_tid: u64,
+        pub set_tid_size: u64,
+        pub cgroup: u64,
     }
-    size = 64;
+    size = 88;
 }
 
 pod! {

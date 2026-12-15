@@ -25,6 +25,7 @@ pub mod mm;
 pub mod netdev;
 pub mod pci;
 pub mod percpu;
+pub mod pidfd;
 pub mod pipe;
 pub mod poll;
 pub mod power;

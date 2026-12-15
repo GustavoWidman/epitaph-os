@@ -12,6 +12,7 @@ mod inet;
 mod link;
 mod mm;
 mod net;
+mod pidfd;
 mod poll;
 mod process;
 mod sched;
@@ -178,6 +179,9 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::tgkill => signal::tgkill(a0 as i32, a1 as i32, a2 as u32),
         Sysno::rt_sigqueueinfo => signal::rt_sigqueueinfo(a0 as i32, a1 as u32, a2),
         Sysno::rt_tgsigqueueinfo => signal::rt_tgsigqueueinfo(a0 as i32, a1 as i32, a2 as u32, a3),
+        Sysno::pidfd_open => pidfd::pidfd_open(a0 as i32, a1 as u32),
+        Sysno::pidfd_send_signal => pidfd::pidfd_send_signal(fd(a0), a1 as u32, a2, a3 as u32),
+        Sysno::pidfd_getfd => pidfd::pidfd_getfd(fd(a0), fd(a1), a2 as u32),
         Sysno::pipe2 => fs::pipe2(personality, a0, a1 as u32),
         Sysno::memfd_create => fs::memfd_create(a0, a1 as u32),
         Sysno::splice => splice::splice(fd(a0), a1, fd(a2), a3, a4, a5 as u32),
