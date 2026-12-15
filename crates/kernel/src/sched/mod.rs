@@ -362,18 +362,13 @@ fn choose_cpu(task: &Task, home: usize) -> usize {
         return home;
     }
     let me = percpu::this().id;
-    let from_me = |set: CpuSet| {
-        (0..MAX_CPUS)
-            .map(|step| (me + step) % MAX_CPUS)
-            .find(|&cpu| set.contains(cpu))
-    };
-    if let Some(cpu) = from_me(idle) {
+    if let Some(cpu) = idle.first_from(me) {
         return cpu;
     }
     if allowed.contains(home) {
         return home;
     }
-    from_me(allowed).unwrap_or(me)
+    allowed.first_from(me).unwrap_or(me)
 }
 
 /// Puts a runnable task at the back of `cpu`'s queue, and tells that CPU
