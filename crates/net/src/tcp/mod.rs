@@ -57,7 +57,7 @@ pub struct Config {
     pub ttl: u8,
     pub tos: u8,
     /// The packets never leave the machine, so checksums are skipped.
-    pub trusted: bool,
+    pub offload: bool,
     /// The most payload one packet may carry when the output path segments
     /// it: whole segments of the MSS, the packet marked with the MSS in
     /// `Packet::gso`. Below one MSS, every packet is one segment.
@@ -81,7 +81,7 @@ impl Default for Config {
             syn_retries: 6,
             ttl: 64,
             tos: 0,
-            trusted: false,
+            offload: false,
             segment_limit: 0,
         }
     }
@@ -234,7 +234,7 @@ pub fn reset_for(
     segment: &Segment,
     local: SocketAddr,
     remote: SocketAddr,
-    trusted: bool,
+    offload: bool,
 ) -> Option<Packet> {
     if segment.has(tcp::Flags::RST) {
         return None;
@@ -262,7 +262,7 @@ pub fn reset_for(
             dst: remote.ip(),
             ttl: 64,
             tos: 0,
-            trusted,
+            offload,
         },
         &header,
         Payload::new(),

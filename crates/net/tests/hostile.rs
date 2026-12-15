@@ -7,7 +7,7 @@ mod sim;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use net::bytes::Packet;
-use net::ip::{self, Parsed};
+use net::ip;
 use net::neighbor::{Cache, Config, Key, Resolve, Update};
 use net::wire::{
     arp,
@@ -57,7 +57,7 @@ fn receive(cache: &mut Cache<Packet>, now: Instant, frame: &[u8]) {
         }
         ethertype::IPV4 | ethertype::IPV6 => {
             let packet = Packet::from_wire(Bytes::copy_from(body));
-            let Ok(Parsed::Datagram(datagram)) = ip::parse(packet) else {
+            let Ok(datagram) = ip::parse(packet) else {
                 return;
             };
             let (IpAddr::V6(src), IpAddr::V6(dst)) = (datagram.src, datagram.dst) else {

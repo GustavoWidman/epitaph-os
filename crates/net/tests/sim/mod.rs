@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use net::gso::{self, Checksum};
-use net::ip::{self, Parsed};
+use net::gso;
+use net::ip;
 use net::tcp::{self, Config, Connection, Events, Segment, Seq, State};
 use net::wire::tcp::Flags;
 use net::{Bytes, Instant, Packet};
@@ -137,7 +137,7 @@ impl Host {
 
     /// Receives one packet off the wire.
     pub fn receive(&mut self, now: Instant, packet: Packet, out: &mut Vec<Packet>) {
-        let Ok(Parsed::Datagram(datagram)) = ip::parse(packet) else {
+        let Ok(datagram) = ip::parse(packet) else {
             return;
         };
         if datagram.protocol != ip::TCP || datagram.dst != self.addr {
@@ -330,13 +330,14 @@ impl Net {
                 Some(mss) => {
                     let mss = usize::from(mss);
                     self.super_segments.push((packet.payload.len(), mss));
-                    let split = gso::segment(&packet, mss, Checksum::Full);
+                    let split = gso::segment(&packet, mss);
                     segments.extend(split.expect("a TCP super-segment"));
                 }
                 None => segments.push(packet),
             }
         }
-        for packet in segments {
+        for mut packet in segments {
+            gso::finish_checksum(&mut packet).expect("a TCP segment");
             let bytes = packet.to_wire();
             let seen = seen(&bytes);
             self.trace

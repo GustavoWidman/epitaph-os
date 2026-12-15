@@ -4,7 +4,7 @@
 
 use core::net::IpAddr;
 
-use crate::bytes::Payload;
+use crate::bytes::{Payload, View};
 
 /// A running ones' complement sum. Bytes may arrive in pieces of any
 /// length; an odd piece leaves its last byte waiting for the next one.
@@ -51,6 +51,12 @@ impl Sum {
     pub fn add_payload(&mut self, payload: &Payload) {
         for piece in payload.pieces() {
             self.add(piece.as_slice());
+        }
+    }
+
+    pub fn add_view(&mut self, view: &View) {
+        for piece in view.pieces() {
+            self.add(piece);
         }
     }
 

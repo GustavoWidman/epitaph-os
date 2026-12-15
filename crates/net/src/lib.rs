@@ -5,7 +5,8 @@
 //! Below IP, the link layer of an Ethernet card: Ethernet, ARP and
 //! Neighbor Discovery frames, the neighbor cache both resolve through, the
 //! routing table, SLAAC addresses, segmentation of TCP super-segments and
-//! partial checksums for a device, the classic BPF that packet sockets
+//! partial checksums for a device, the header virtio and TUN devices say
+//! so in, the classic BPF that packet sockets
 //! filter with, and the netlink messages that configure interfaces.
 //!
 //! Nothing here locks, sleeps or reads a clock. The kernel owns the sockets,
@@ -33,6 +34,7 @@ pub mod route;
 pub mod slaac;
 pub mod tcp;
 pub mod time;
+pub mod vnet;
 pub mod wire;
 
 pub use bytes::{Bytes, Packet, Payload, View};
