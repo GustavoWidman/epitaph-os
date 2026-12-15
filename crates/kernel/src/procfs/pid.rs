@@ -5,7 +5,7 @@ use core::fmt::Write;
 
 use abi::{Errno, Signal};
 use cred::Capability;
-use vfs::{FdTable, Result};
+use vfs::{FdTable, OpenFile, Result};
 
 use super::{Dir, File as ProcFile, Link as ProcLink, Node};
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
         user::{Backing, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
     },
+    pipe,
     process::{self, capable, current, Life, Mm, Pid, Process, Thread},
     sched::Task,
     terminal::job,
@@ -126,8 +127,12 @@ fn caller_root() -> vfs::Path {
 }
 
 pub(super) fn readlink(pid: Pid, link: Link) -> Result<Vec<u8>> {
-    let root = caller_root();
-    let target = inspect(pid, |_, thread| {
+    Ok(path_name(&link_target(pid, link)?, &caller_root()))
+}
+
+/// The file that `link` of process `pid` stands for.
+pub(super) fn link_target(pid: Pid, link: Link) -> Result<vfs::Path> {
+    inspect(pid, |_, thread| {
         match link {
             Link::Cwd => thread.live_fs().map(|fs| fs.cwd()),
             Link::Root => thread.live_fs().map(|fs| fs.root()),
@@ -136,8 +141,7 @@ pub(super) fn readlink(pid: Pid, link: Link) -> Result<Vec<u8>> {
                 .and_then(|mm| mm.with(|space| space.image().exe.clone())),
         }
         .ok_or(Errno::ENOENT)
-    })?;
-    Ok(path_name(&target, &root))
+    })
 }
 
 fn path_name(path: &vfs::Path, root: &vfs::Path) -> Vec<u8> {
@@ -148,9 +152,23 @@ fn path_name(path: &vfs::Path, root: &vfs::Path) -> Vec<u8> {
     name
 }
 
-pub(super) fn fd_target(pid: Pid, fd: i32) -> Result<Vec<u8>> {
+fn open_file(pid: Pid, fd: i32) -> Result<Arc<OpenFile>> {
     let files = inspect(pid, |_, thread| thread.live_files().ok_or(Errno::ENOENT))?;
-    let file = files.get(fd).map_err(|_| Errno::ENOENT)?;
+    files.get(fd).map_err(|_| Errno::ENOENT)
+}
+
+/// The file open as `fd` in process `pid`, for who opens it again. `None`
+/// for one that has no path and cannot be opened again either.
+pub(super) fn fd_file(pid: Pid, fd: i32) -> Result<Option<vfs::Path>> {
+    let file = open_file(pid, fd)?;
+    Ok(match file.path() {
+        Some(path) => Some(path.clone()),
+        None => pipe::nameless(&file),
+    })
+}
+
+pub(super) fn fd_target(pid: Pid, fd: i32) -> Result<Vec<u8>> {
+    let file = open_file(pid, fd)?;
     Ok(match file.path() {
         Some(path) => path_name(path, &caller_root()),
         None => file.anonymous_name(),

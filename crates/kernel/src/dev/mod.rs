@@ -91,7 +91,7 @@ impl SpecialFiles for Devices {
         Ok(Arc::new(crate::block::BlockFile { device }))
     }
 
-    fn open_fifo(&self, _fifo: &Path, _flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {
-        Err(Errno::ENXIO)
+    fn open_fifo(&self, fifo: &Path, flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {
+        crate::pipe::open_fifo(fifo, flags)
     }
 }

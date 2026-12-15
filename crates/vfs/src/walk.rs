@@ -13,13 +13,16 @@ pub(crate) enum Last {
     DotDot,
     /// The path names the root itself, as `/` does.
     Root,
+    /// A link went straight to the file, which is the `dir` of the
+    /// [`Parent`] though it may be no directory.
+    Here,
 }
 
 impl Last {
     fn as_component(&self) -> &[u8] {
         match self {
             Last::Name(name) => name,
-            Last::Dot | Last::Root => b".",
+            Last::Dot | Last::Root | Last::Here => b".",
             Last::DotDot => b"..",
         }
     }
@@ -102,6 +105,12 @@ impl<'a> Walk<'a> {
     /// [`Walk::resolve`] does.
     pub(crate) fn finish(&mut self, mut parent: Parent, follow: bool) -> Result<Path> {
         loop {
+            if parent.last == Last::Here {
+                if parent.trailing_slash && !parent.dir.is_dir() {
+                    return Err(Errno::ENOTDIR);
+                }
+                return Ok(parent.dir);
+            }
             let child = self.step(&parent.dir, parent.last.as_component())?;
             let file_type = child.file_type();
             if file_type == FileType::Symlink && (follow || parent.trailing_slash) {
@@ -123,6 +132,13 @@ impl<'a> Walk<'a> {
         self.links += 1;
         if self.links > MAX_SYMLINKS {
             return Err(Errno::ELOOP);
+        }
+        if let Some(target) = link.inode().target()? {
+            return Ok(Parent {
+                dir: target,
+                last: Last::Here,
+                trailing_slash: false,
+            });
         }
         let target = link.inode().readlink()?;
         self.parent(dir.clone(), &target)

@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use abi::{Seals, Timespec};
 
-use crate::{Access, Errno, Page, Result};
+use crate::{Access, Errno, Page, Path, Result};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -212,6 +212,13 @@ pub trait Inode: Any + Send + Sync {
     /// permission bits say.
     fn check_open(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// For a symbolic link that stands for a file itself rather than for a
+    /// name, as those of `/proc/<pid>/fd` do: the file. A walk goes there
+    /// whatever `readlink` says. `None` for a link that is a name.
+    fn target(&self) -> Result<Option<Path>> {
+        Ok(None)
     }
 
     /// Whether running the file may give privileges: it is set-user-ID or

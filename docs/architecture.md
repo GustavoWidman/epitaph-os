@@ -190,6 +190,8 @@ A futex word is known by its address space and address, or by its physical addre
 
 A pipe is a ring shared by its two ends, 64 KiB until `F_SETPIPE_SZ` resizes it to a power-of-two number of pages (up to 1 MiB without privilege, never below what it holds). A write of up to `PIPE_BUF` (4 KiB) bytes goes in whole or waits; a larger one goes in pieces as room appears. Reading with no writers left gives end of file; writing with no readers left raises `SIGPIPE` and fails with `EPIPE`. Each change notifies the pipe's readiness head, below.
 
+A FIFO in a filesystem has such a pipe while anyone has it open, found by its inode. Opening one end waits for the other, unless it is opened with `O_NONBLOCK` or for both. The links of `/proc/<pid>` that stand for a file (`fd/<n>`, `exe`, `cwd`, `root`) lead a walk to the file itself and not to its name, so a pipe, a removed file or a memfd opens again through `/dev/fd/<n>`, as process substitution in a shell needs.
+
 `splice`, `sendfile` and `copy_file_range` from a file hand the file's pages to the writing side, which copies their bytes once, straight from the page cache, or takes them without a copy when it is `/dev/null`. `splice` and `tee` from a pipe peek it into a 64 KiB kernel buffer; the pipe gives up only the bytes the writing side took, so a short write loses nothing, and a pipe on the writing side is offered only what it has room for. A `write` to `/dev/null` takes every byte without reading one, as on Linux.
 
 ## Files
