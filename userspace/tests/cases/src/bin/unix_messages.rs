@@ -8,15 +8,20 @@ use cases::ev::*;
 use cases::fail;
 
 const AF_UNIX: i32 = 1;
+const SOCK_STREAM: i32 = 1;
 const SOCK_SEQPACKET: i32 = 5;
 const MSG_PEEK: i32 = 2;
 const MSG_TRUNC: i32 = 0x20;
 const MSG_DONTWAIT: i32 = 0x40;
+const MSG_NOSIGNAL: i32 = 0x4000;
+const SHUT_WR: i32 = 1;
+const EPIPE: i32 = 32;
 
 extern "C" {
     fn socketpair(domain: i32, kind: i32, protocol: i32, fds: *mut [i32; 2]) -> i32;
     fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
     fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+    fn shutdown(fd: i32, how: i32) -> i32;
 }
 
 fn pair(kind: i32) -> (i32, i32) {
@@ -44,6 +49,45 @@ fn main() {
     seqpacket();
     named_datagrams();
     pair_readiness();
+    measured();
+    shut_alone();
+}
+
+/// A socket whose peer has gone may be shut down like one that has it.
+fn shut_alone() {
+    for kind in [SOCK_STREAM, SOCK_SEQPACKET] {
+        let (a, b) = pair(kind);
+        // SAFETY: the descriptor is the test's own.
+        must(unsafe { close(b) } as isize, "close");
+        // SAFETY: it takes no pointers.
+        must(unsafe { shutdown(a, SHUT_WR) } as isize, "shutdown");
+        must_fail(send_bytes(a, b"late", MSG_NOSIGNAL), EPIPE, "a send");
+        let n = must(recv_bytes(a, &mut [0; 4], 0), "recv");
+        if n != 0 {
+            fail(format!("type {kind}: {n} bytes from nobody"));
+        }
+    }
+}
+
+/// A receive without room for a byte waits for a message like any other,
+/// and tells with MSG_TRUNC how long the next one is.
+fn measured() {
+    for kind in [SOCK_STREAM, SOCK_SEQPACKET] {
+        let (a, b) = pair(kind);
+        let early = recv_bytes(b, &mut [], MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+        must_fail(early, EAGAIN, "a receive of nothing from an empty socket");
+        must(send_bytes(a, b"seven b", 0), "send");
+        let length = must(recv_bytes(b, &mut [], MSG_PEEK | MSG_TRUNC), "a peek");
+        let whole = if kind == SOCK_STREAM { 0 } else { 7 };
+        if length != whole {
+            fail(format!("type {kind}: a peek without room gave {length}"));
+        }
+        let mut buf = [0u8; 16];
+        let n = must(recv_bytes(b, &mut buf, 0), "recv") as usize;
+        if &buf[..n] != b"seven b" {
+            fail(format!("type {kind}: read {:?} after the peek", &buf[..n]));
+        }
+    }
 }
 
 /// Each send is one message: reads never join or split them, a short

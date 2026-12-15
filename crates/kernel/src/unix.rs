@@ -556,6 +556,8 @@ impl Socket {
         Ok(server)
     }
 
+    /// `shutdown`, which a socket without a peer, or with one that has gone,
+    /// takes too.
     pub fn shutdown(&self, how: u32) -> Result<(), Errno> {
         let (read, write) = match how {
             abi::socket::SHUT_RD => (true, false),
@@ -572,7 +574,6 @@ impl Socket {
                     state.write_shut |= write;
                     peer
                 }
-                _ if self.kind.connected() => return Err(Errno::ENOTCONN),
                 _ => {
                     state.read_shut |= read;
                     state.write_shut |= write;
@@ -765,7 +766,8 @@ impl Socket {
         Ok(data.len())
     }
 
-    /// `recv` into `buf`.
+    /// `recv` into `buf`, which waits for a message even without room for a
+    /// byte of it.
     pub fn recv(&self, buf: &mut [u8], flags: Flags, nonblocking: bool) -> Result<Received, Errno> {
         let nonblocking = nonblocking || flags.dont_wait;
         let mut take = || -> Result<Option<Received>, Errno> {
@@ -779,7 +781,7 @@ impl Socket {
                 }
                 let ended = state.read_shut
                     || (self.kind.connected() && matches!(state.role, Role::Disconnected));
-                if ended || buf.is_empty() {
+                if ended {
                     return Ok(Some(Received {
                         copied: 0,
                         length: 0,
@@ -1134,6 +1136,9 @@ impl Socket {
 
 impl FileOps for Socket {
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let received = self.recv(buf, Flags::default(), file.nonblocking())?;
         Ok(received.copied)
     }
