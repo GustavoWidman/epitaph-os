@@ -245,6 +245,7 @@ pub(super) fn reclaim_for(order: usize) -> bool {
         Err(_) => {
             // Another CPU frees memory; the caller tries what it freed.
             while RECLAIMING.load(Ordering::Acquire) != 0 {
+                super::tlb::poll();
                 core::hint::spin_loop();
             }
             return true;
