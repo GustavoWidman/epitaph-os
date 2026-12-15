@@ -1,0 +1,972 @@
+//! The configuration of every interface: its flags and MTU, its addresses,
+//! and the routing table they make.
+//!
+//! Every packet reads the configuration and few calls change it, so it is
+//! an immutable snapshot. Each CPU holds its own copy in a slot under a
+//! lock of its own: a reader locks only its CPU's slot and takes a
+//! reference to that copy, which no other CPU's reader touches. A writer
+//! takes the writer lock, builds the next snapshot from the last one in a
+//! [`Draft`], and stores a copy of it into every CPU's slot. A reader that
+//! took the snapshot before keeps reading the old one until it lets go.
+//!
+//! The changes a draft makes follow Linux's side effects: an IPv4 address
+//! brings its local, prefix and broadcast routes, an interface going down
+//! loses its routes and IPv6 addresses and gets them back when it comes up,
+//! and `lo` comes up with 127.0.0.1/8 and ::1. Each change is announced
+//! through [`announce`] once it is published.
+
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
+
+use abi::Errno;
+use net::{
+    route::{self, protocol, scope, table, Insert, Kind as RouteKind, Prefix, Route, Selector},
+    slaac,
+    wire::ndp::RouterAdvert,
+};
+use spin::Once;
+
+use super::{flags, Interface, Kind, Name, LOOPBACK};
+use crate::{
+    inet,
+    percpu::{self, MAX_CPUS},
+    sched::timer::{self, Expiry, TimerKey},
+    sync::IrqSpinLock,
+};
+
+/// The `IFA_F_*` flags of an address.
+pub mod address_flags {
+    pub const SECONDARY: u32 = 0x01;
+    pub const NODAD: u32 = 0x02;
+    pub const DEPRECATED: u32 = 0x20;
+    pub const PERMANENT: u32 = 0x80;
+}
+
+/// The metric of the IPv6 prefix routes the kernel adds, and of a default
+/// route a router advertises, as Linux has them.
+pub const V6_PREFIX_METRIC: u32 = 256;
+pub const V6_ROUTER_METRIC: u32 = 1024;
+
+/// A link as configured.
+#[derive(Clone)]
+pub struct Link {
+    pub interface: Arc<Interface>,
+    /// The flags an administrator set: `IFF_UP`, `IFF_PROMISC`,
+    /// `IFF_ALLMULTI`.
+    pub flags: u32,
+    pub mtu: usize,
+}
+
+impl Link {
+    pub fn is_up(&self) -> bool {
+        self.flags & flags::UP != 0
+    }
+
+    /// Every flag, as `SIOCGIFFLAGS` reports them.
+    pub fn all_flags(&self) -> u32 {
+        let kind = match self.interface.kind {
+            Kind::Loopback => flags::LOOPBACK,
+            Kind::Ethernet => flags::BROADCAST | flags::MULTICAST,
+        };
+        let running = if self.is_up() && self.interface.carrier() {
+            flags::RUNNING | flags::LOWER_UP
+        } else {
+            0
+        };
+        self.flags | kind | running
+    }
+
+    pub fn index(&self) -> u32 {
+        self.interface.index
+    }
+}
+
+/// An address of an interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub ifindex: u32,
+    pub addr: IpAddr,
+    pub prefix_len: u8,
+    /// The IPv4 broadcast address.
+    pub broadcast: Option<Ipv4Addr>,
+    /// The IPv4 label, the interface's name or an alias of it.
+    pub label: Name,
+    /// `ifa_scope`.
+    pub scope: u8,
+    /// `IFA_F_*`.
+    pub flags: u32,
+    /// When a router advertised the address to end, and to be deprecated;
+    /// `None` for an address that lasts.
+    pub valid_until: Option<net::Instant>,
+    pub preferred_until: Option<net::Instant>,
+}
+
+impl Address {
+    /// An address an administrator set, lasting until removed.
+    pub fn permanent(ifindex: u32, label: Name, addr: IpAddr, prefix_len: u8) -> Address {
+        Address {
+            ifindex,
+            addr,
+            prefix_len,
+            broadcast: None,
+            label,
+            scope: scope_of(addr),
+            flags: address_flags::PERMANENT,
+            valid_until: None,
+            preferred_until: None,
+        }
+    }
+
+    /// The IPv4 netmask.
+    pub fn netmask(&self) -> Ipv4Addr {
+        Ipv4Addr::from(
+            u32::MAX
+                .checked_shl(32 - u32::from(self.prefix_len))
+                .unwrap_or(0),
+        )
+    }
+
+    pub fn prefix(&self) -> Prefix {
+        Prefix::masked(self.addr, self.prefix_len).expect("a valid prefix length")
+    }
+}
+
+/// The scope Linux gives an address: host for loopback, link for IPv6
+/// link-local, site for IPv6 site-local, else global.
+pub fn scope_of(addr: IpAddr) -> u8 {
+    match addr {
+        IpAddr::V4(v4) if v4.is_loopback() => scope::HOST,
+        IpAddr::V4(_) => scope::UNIVERSE,
+        IpAddr::V6(v6) if v6.is_loopback() => scope::HOST,
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => scope::LINK,
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfec0 => scope::SITE,
+        IpAddr::V6(_) => scope::UNIVERSE,
+    }
+}
+
+/// One change to the configuration, as netlink announces it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// A link's flags, MTU or carrier changed, or it appeared.
+    Link(u32),
+    NewAddress(Address),
+    DelAddress(Address),
+    NewRoute(Route),
+    DelRoute(Route),
+}
+
+/// Every published change to the configuration, and every change of a
+/// link's carrier, passes here once readers can see it, for netlink route
+/// sockets to announce to their groups. It may run in interrupt context,
+/// so it must not block.
+pub fn announce(_change: &Change) {}
+
+/// The configuration of every interface.
+#[derive(Clone, Default)]
+pub struct Config {
+    /// Counts the published snapshots.
+    pub generation: u64,
+    /// By index.
+    pub links: Vec<Link>,
+    /// IPv4 addresses first of each interface in the order added, as Linux
+    /// lists them, the primary first.
+    pub addresses: Vec<Address>,
+    pub routes: route::Table,
+    /// Routes a router advertised, and when they end.
+    pub timed_routes: Vec<(Route, net::Instant)>,
+}
+
+/// Where packets to a destination go, as the route says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Path {
+    pub route: Route,
+    pub mtu: usize,
+    /// The destination is this machine: the packets never leave it.
+    pub local: bool,
+}
+
+impl Config {
+    pub fn link(&self, index: u32) -> Option<&Link> {
+        self.links.iter().find(|link| link.index() == index)
+    }
+
+    pub fn link_named(&self, name: &[u8]) -> Option<&Link> {
+        self.links
+            .iter()
+            .find(|link| link.interface.name.as_bytes() == name)
+    }
+
+    pub fn addresses_of(&self, index: u32) -> impl DoubleEndedIterator<Item = &Address> {
+        self.addresses
+            .iter()
+            .filter(move |address| address.ifindex == index)
+    }
+
+    /// The address `addr` of interface `index`.
+    pub fn address(&self, index: u32, addr: IpAddr) -> Option<&Address> {
+        self.addresses_of(index)
+            .find(|address| address.addr == addr)
+    }
+
+    /// The route for packets to `dst`, through `oif` when not zero. The
+    /// limited broadcast address goes out as broadcast through the route
+    /// that covers it, as on Linux.
+    pub fn route(&self, dst: IpAddr, oif: u32) -> Option<Route> {
+        let mut route = *self.routes.lookup(dst, (oif != 0).then_some(oif))?;
+        if dst == IpAddr::V4(Ipv4Addr::BROADCAST) {
+            route.kind = RouteKind::Broadcast;
+            route.gateway = None;
+        }
+        Some(route)
+    }
+
+    /// Whether `addr` is this machine's: the local table says so.
+    pub fn is_local(&self, addr: IpAddr) -> bool {
+        self.routes
+            .lookup(addr, None)
+            .is_some_and(|route| route.kind == RouteKind::Local)
+    }
+
+    /// Where packets to `dst` go: the route, the MTU of its link, and
+    /// whether they stay on this machine.
+    pub fn path(&self, dst: IpAddr, oif: u32) -> Option<Path> {
+        let route = self.route(dst, oif)?;
+        let local = route.kind == RouteKind::Local;
+        let link = self.link(if local { LOOPBACK } else { route.oif });
+        if !link.is_some_and(Link::is_up) {
+            return None;
+        }
+        if !matches!(
+            route.kind,
+            RouteKind::Local | RouteKind::Unicast | RouteKind::Broadcast | RouteKind::Multicast
+        ) {
+            return None;
+        }
+        Some(Path {
+            route,
+            mtu: link.map_or(super::ETHERNET_MTU, |link| link.mtu),
+            local,
+        })
+    }
+
+    /// The source address for packets to `dst`: the route's preferred
+    /// source, else an address of the route's interface, of the scope
+    /// `dst` needs.
+    pub fn source_for(&self, dst: IpAddr, oif: u32) -> Option<IpAddr> {
+        let path = self.path(dst, oif)?;
+        if let Some(source) = path.route.prefsrc {
+            return Some(source);
+        }
+        if let (true, IpAddr::V6(v6)) = (path.local, dst) {
+            if !v6.is_multicast() {
+                return Some(dst);
+            }
+        }
+        let index = if path.local { LOOPBACK } else { path.route.oif };
+        self.select_source(index, dst)
+    }
+
+    /// An address of interface `index` to send to `dst` from, of the same
+    /// family: one of the scope `dst` needs before others, and one in the
+    /// subnet of `dst` before others, else the first.
+    pub fn select_source(&self, index: u32, dst: IpAddr) -> Option<IpAddr> {
+        self.addresses_of(index)
+            .filter(|a| a.addr.is_ipv4() == dst.is_ipv4())
+            .filter(|a| !ip_is_loopback(a.addr) || ip_is_loopback(dst) || index == LOOPBACK)
+            .rev()
+            .max_by_key(|a| (fits(a, dst), a.prefix().contains(dst)))
+            .map(|a| a.addr)
+    }
+
+    /// The earliest moment an advertised address or route ends or an
+    /// address is deprecated.
+    fn next_deadline(&self) -> Option<net::Instant> {
+        let addresses = self.addresses.iter().flat_map(|address| {
+            let preferred = address
+                .preferred_until
+                .filter(|_| address.flags & address_flags::DEPRECATED == 0);
+            address.valid_until.into_iter().chain(preferred)
+        });
+        let routes = self.timed_routes.iter().map(|&(_, at)| at);
+        addresses.chain(routes).min()
+    }
+}
+
+fn ip_is_loopback(addr: IpAddr) -> bool {
+    net::ip::is_loopback(addr)
+}
+
+/// Whether `address` has the scope packets to `dst` need.
+fn fits(address: &Address, dst: IpAddr) -> bool {
+    match (address.addr, dst) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => true,
+        (IpAddr::V6(addr), IpAddr::V6(dst)) => {
+            let link_scoped = scope_of(IpAddr::V6(dst)) == scope::LINK
+                || (dst.is_multicast() && dst.segments()[0] & 0x000f <= 2);
+            let link_local = scope_of(IpAddr::V6(addr)) == scope::LINK;
+            if dst.is_loopback() {
+                addr.is_loopback()
+            } else {
+                link_scoped == link_local && address.flags & address_flags::DEPRECATED == 0
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Something the packet path does once a change is published.
+enum Effect {
+    /// Announce an IPv4 address with a gratuitous ARP.
+    Announce(Arc<Interface>, Ipv4Addr),
+    /// An Ethernet interface came up: ask for routers.
+    SolicitRouters(Arc<Interface>),
+    /// An interface went down: forget its neighbors.
+    ForgetNeighbors(u32),
+    /// Tell a card which frames to receive, after the flags changed.
+    ReceiveMode(Arc<Interface>, u32),
+}
+
+/// The next configuration, as a change builds it.
+pub struct Draft {
+    config: Config,
+    changes: Vec<Change>,
+    effects: Vec<Effect>,
+}
+
+impl Draft {
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn link_mut(&mut self, index: u32) -> Result<&mut Link, Errno> {
+        self.config
+            .links
+            .iter_mut()
+            .find(|link| link.index() == index)
+            .ok_or(Errno::ENODEV)
+    }
+
+    pub fn add_link(&mut self, link: Link) {
+        let index = link.index();
+        self.config.links.push(link);
+        self.config.links.sort_by_key(Link::index);
+        self.changes.push(Change::Link(index));
+    }
+
+    /// Sets the flags an administrator sets on link `index`; bringing it
+    /// up or down adds or flushes its routes.
+    pub fn set_flags(&mut self, index: u32, wanted: u32) -> Result<(), Errno> {
+        let link = self.link_mut(index)?;
+        let before = link.flags;
+        link.flags = wanted & flags::SETTABLE;
+        let after = link.flags;
+        let link = link.clone();
+        if before == after {
+            return Ok(());
+        }
+        self.changes.push(Change::Link(index));
+        if (before ^ after) & (flags::PROMISC | flags::ALLMULTI) != 0 {
+            self.effects
+                .push(Effect::ReceiveMode(link.interface.clone(), after));
+        }
+        match (before & flags::UP != 0, after & flags::UP != 0) {
+            (false, true) => self.bring_up(&link),
+            (true, false) => self.bring_down(&link),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn bring_up(&mut self, link: &Link) {
+        let index = link.index();
+        let interface = &link.interface;
+        match interface.kind {
+            Kind::Loopback => {
+                if !self.config.addresses_of(index).any(|a| a.addr.is_ipv4()) {
+                    let mut address = Address::permanent(
+                        index,
+                        interface.name,
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        8,
+                    );
+                    address.broadcast = Some(Ipv4Addr::new(127, 255, 255, 255));
+                    self.insert_address(address);
+                }
+                let address =
+                    Address::permanent(index, interface.name, IpAddr::V6(Ipv6Addr::LOCALHOST), 128);
+                self.insert_address(address);
+            }
+            Kind::Ethernet => {
+                let link_local = IpAddr::V6(slaac::link_local(interface.mac));
+                let address = Address::permanent(index, interface.name, link_local, 64);
+                self.insert_address(address);
+                self.add_kernel_route(Route {
+                    table: table::LOCAL,
+                    dst: Prefix::new(IpAddr::V6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0)), 8)
+                        .expect("a prefix"),
+                    kind: RouteKind::Multicast,
+                    gateway: None,
+                    oif: index,
+                    prefsrc: None,
+                    metric: V6_PREFIX_METRIC,
+                    protocol: protocol::KERNEL,
+                    scope: scope::UNIVERSE,
+                });
+                interface
+                    .solicitations
+                    .store(0, core::sync::atomic::Ordering::Relaxed);
+                interface
+                    .advertised
+                    .store(false, core::sync::atomic::Ordering::Relaxed);
+                self.effects.push(Effect::SolicitRouters(interface.clone()));
+            }
+        }
+        let addresses: Vec<Address> = self.config.addresses_of(index).copied().collect();
+        for address in addresses {
+            for route in address_routes(link, &address, true) {
+                self.add_kernel_route(route);
+            }
+            if let (IpAddr::V4(v4), Kind::Ethernet) = (address.addr, interface.kind) {
+                self.effects.push(Effect::Announce(interface.clone(), v4));
+            }
+        }
+    }
+
+    fn bring_down(&mut self, link: &Link) {
+        let index = link.index();
+        let mut gone = Vec::new();
+        self.config.routes.retain(|route| {
+            let keep = route.oif != index;
+            if !keep {
+                gone.push(*route);
+            }
+            keep
+        });
+        self.config
+            .timed_routes
+            .retain(|(route, _)| route.oif != index);
+        self.changes.extend(gone.into_iter().map(Change::DelRoute));
+        let mut removed = Vec::new();
+        self.config.addresses.retain(|address| {
+            let keep = address.ifindex != index || address.addr.is_ipv4();
+            if !keep {
+                removed.push(*address);
+            }
+            keep
+        });
+        self.changes
+            .extend(removed.into_iter().map(Change::DelAddress));
+        self.effects.push(Effect::ForgetNeighbors(index));
+    }
+
+    /// Sets link `index`'s MTU, within what its device takes.
+    pub fn set_mtu(&mut self, index: u32, mtu: usize) -> Result<(), Errno> {
+        let link = self.link_mut(index)?;
+        if mtu < super::MIN_MTU || mtu > link.interface.max_mtu {
+            return Err(Errno::EINVAL);
+        }
+        if link.mtu != mtu {
+            link.mtu = mtu;
+            self.changes.push(Change::Link(index));
+        }
+        Ok(())
+    }
+
+    /// Adds `address` and the routes it brings: `EEXIST` if the interface
+    /// has it already.
+    pub fn add_address(&mut self, address: Address) -> Result<(), Errno> {
+        let link = self
+            .config
+            .link(address.ifindex)
+            .ok_or(Errno::ENODEV)?
+            .clone();
+        if self
+            .config
+            .addresses_of(address.ifindex)
+            .any(|a| a.addr == address.addr)
+        {
+            return Err(Errno::EEXIST);
+        }
+        self.insert_address(address);
+        for route in address_routes(&link, &address, link.is_up()) {
+            self.add_kernel_route(route);
+        }
+        if let (IpAddr::V4(v4), Kind::Ethernet, true) =
+            (address.addr, link.interface.kind, link.is_up())
+        {
+            self.effects
+                .push(Effect::Announce(link.interface.clone(), v4));
+        }
+        Ok(())
+    }
+
+    fn insert_address(&mut self, mut address: Address) {
+        if self
+            .config
+            .addresses_of(address.ifindex)
+            .any(|a| a.addr == address.addr)
+        {
+            return;
+        }
+        if address.addr.is_ipv4()
+            && self
+                .config
+                .addresses_of(address.ifindex)
+                .any(|a| a.addr.is_ipv4() && a.prefix() == address.prefix())
+        {
+            address.flags |= address_flags::SECONDARY;
+        }
+        // By interface, its IPv4 addresses first, each family in the order
+        // added.
+        let key = |a: &Address| (a.ifindex, a.addr.is_ipv6());
+        let at = self
+            .config
+            .addresses
+            .partition_point(|a| key(a) <= key(&address));
+        self.config.addresses.insert(at, address);
+        self.changes.push(Change::NewAddress(address));
+    }
+
+    /// Removes address `addr` of interface `index` and its routes.
+    pub fn remove_address(&mut self, index: u32, addr: IpAddr) -> Result<Address, Errno> {
+        let at = self
+            .config
+            .addresses
+            .iter()
+            .position(|a| a.ifindex == index && a.addr == addr)
+            .ok_or(Errno::EADDRNOTAVAIL)?;
+        let address = self.config.addresses.remove(at);
+        let link = self.config.link(index).cloned();
+        if let Some(link) = link {
+            for route in address_routes(&link, &address, true) {
+                let mut selector = Selector::new(route.table, route.dst);
+                selector.kind = Some(route.kind);
+                selector.oif = Some(route.oif);
+                selector.protocol = Some(protocol::KERNEL);
+                selector.prefsrc = route.prefsrc;
+                if let Ok(route) = self.config.routes.delete(&selector) {
+                    self.changes.push(Change::DelRoute(route));
+                }
+            }
+        }
+        self.changes.push(Change::DelAddress(address));
+        Ok(address)
+    }
+
+    /// Adds `route` as `RTM_NEWROUTE` with `flags` would.
+    pub fn add_route(&mut self, route: Route, flags: Insert) -> Result<(), Errno> {
+        self.config
+            .routes
+            .insert(route, flags)
+            .map_err(|err| match err {
+                route::Error::Exists => Errno::EEXIST,
+                route::Error::NotFound => Errno::ENOENT,
+            })?;
+        self.changes.push(Change::NewRoute(route));
+        Ok(())
+    }
+
+    fn add_kernel_route(&mut self, route: Route) {
+        if self.config.routes.insert(route, Insert::ADD).is_ok() {
+            self.changes.push(Change::NewRoute(route));
+        }
+    }
+
+    /// Deletes the first route `selector` matches: `ESRCH` if none does.
+    pub fn delete_route(&mut self, selector: &Selector) -> Result<Route, Errno> {
+        let route = self
+            .config
+            .routes
+            .delete(selector)
+            .map_err(|_| Errno::ESRCH)?;
+        self.config
+            .timed_routes
+            .retain(|(timed, _)| *timed != route);
+        self.changes.push(Change::DelRoute(route));
+        Ok(route)
+    }
+
+    /// Takes in a router advertisement from `router` on interface
+    /// `index`: its default route and the prefixes it says are on the link
+    /// or forms addresses in, for as long as it says (RFC 4861 section 6.3.4
+    /// and RFC 4862 section 5.5.3).
+    pub fn router_advert(
+        &mut self,
+        index: u32,
+        router: Ipv6Addr,
+        advert: &RouterAdvert,
+        now: net::Instant,
+    ) {
+        let Some(link) = self.config.link(index).cloned() else {
+            return;
+        };
+        if !link.is_up() {
+            return;
+        }
+        let default = Route {
+            table: table::MAIN,
+            dst: Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("a prefix"),
+            kind: RouteKind::Unicast,
+            gateway: Some(IpAddr::V6(router)),
+            oif: index,
+            prefsrc: None,
+            metric: V6_ROUTER_METRIC,
+            protocol: protocol::RA,
+            scope: scope::UNIVERSE,
+        };
+        let lifetime = Duration::from_secs(u64::from(advert.lifetime));
+        self.set_timed_route(default, (advert.lifetime > 0).then(|| now + lifetime));
+        for prefix in &advert.prefixes {
+            let addr = IpAddr::V6(prefix.prefix);
+            if prefix.prefix.is_multicast() || scope_of(addr) == scope::LINK || prefix.len > 128 {
+                continue;
+            }
+            let Some(dst) = Prefix::masked(addr, prefix.len) else {
+                continue;
+            };
+            let valid = until(now, prefix.valid);
+            if prefix.on_link {
+                let route = Route {
+                    table: table::MAIN,
+                    dst,
+                    kind: RouteKind::Unicast,
+                    gateway: None,
+                    oif: index,
+                    prefsrc: None,
+                    metric: V6_PREFIX_METRIC,
+                    protocol: protocol::KERNEL,
+                    scope: scope::UNIVERSE,
+                };
+                self.set_timed_route(route, (prefix.valid > 0).then_some(valid).flatten());
+                if prefix.valid == 0 {
+                    continue;
+                }
+            }
+            let Some(formed) = slaac::from_prefix(prefix, link.interface.mac) else {
+                continue;
+            };
+            let formed = IpAddr::V6(formed);
+            let preferred = until(now, prefix.preferred);
+            if let Some(at) = self
+                .config
+                .addresses
+                .iter()
+                .position(|a| a.ifindex == index && a.addr == formed)
+            {
+                let mut address = self.config.addresses[at];
+                if address.flags & address_flags::PERMANENT != 0 {
+                    continue;
+                }
+                address.valid_until = two_hour_rule(address.valid_until, prefix.valid, now);
+                address.preferred_until = preferred;
+                address.flags &= !address_flags::DEPRECATED;
+                if self.config.addresses[at] != address {
+                    self.config.addresses[at] = address;
+                    self.changes.push(Change::NewAddress(address));
+                }
+            } else if prefix.valid > 0 {
+                let address = Address {
+                    ifindex: index,
+                    addr: formed,
+                    prefix_len: prefix.len,
+                    broadcast: None,
+                    label: link.interface.name,
+                    scope: scope_of(formed),
+                    flags: 0,
+                    valid_until: valid,
+                    preferred_until: preferred,
+                };
+                self.insert_address(address);
+                for route in address_routes(&link, &address, true) {
+                    self.add_kernel_route(route);
+                }
+            }
+        }
+    }
+
+    /// Puts `route` in the table until `until`, or for good; `None` with a
+    /// zero lifetime removes it.
+    fn set_timed_route(&mut self, route: Route, until: Option<net::Instant>) {
+        let mut selector = Selector::new(route.table, route.dst);
+        selector.oif = Some(route.oif);
+        selector.gateway = route.gateway;
+        selector.metric = Some(route.metric);
+        selector.protocol = Some(route.protocol);
+        self.config
+            .timed_routes
+            .retain(|(timed, _)| !selector.matches(timed));
+        let present = self.config.routes.iter().any(|r| selector.matches(r));
+        match until {
+            Some(until) => {
+                if !present {
+                    self.add_kernel_route(route);
+                }
+                self.config.timed_routes.push((route, until));
+            }
+            None => {
+                if present {
+                    let _ = self.delete_route(&selector);
+                }
+            }
+        }
+    }
+
+    /// Ends what was advertised until `now`: addresses whose valid
+    /// lifetime ran out go, those whose preferred one did are deprecated,
+    /// and routes go.
+    pub fn expire(&mut self, now: net::Instant) {
+        let ended: Vec<Address> = self
+            .config
+            .addresses
+            .iter()
+            .filter(|a| a.valid_until.is_some_and(|until| until <= now))
+            .copied()
+            .collect();
+        for address in ended {
+            let _ = self.remove_address(address.ifindex, address.addr);
+        }
+        for address in &mut self.config.addresses {
+            if address.flags & address_flags::DEPRECATED == 0
+                && address.preferred_until.is_some_and(|until| until <= now)
+            {
+                address.flags |= address_flags::DEPRECATED;
+                self.changes.push(Change::NewAddress(*address));
+            }
+        }
+        let ended: Vec<Route> = self
+            .config
+            .timed_routes
+            .iter()
+            .filter(|&&(_, until)| until <= now)
+            .map(|&(route, _)| route)
+            .collect();
+        for route in ended {
+            self.set_timed_route(route, None);
+        }
+    }
+}
+
+/// When a lifetime of `seconds` from `now` ends; the all-ones lifetime is
+/// infinite.
+fn until(now: net::Instant, seconds: u32) -> Option<net::Instant> {
+    (seconds != u32::MAX).then(|| now + Duration::from_secs(u64::from(seconds)))
+}
+
+/// The valid lifetime RFC 4862 section 5.5.3 e) lets an advertisement give
+/// an address that has `current`: a longer one or one past two hours
+/// always, a shorter one at most down to two hours.
+fn two_hour_rule(
+    current: Option<net::Instant>,
+    advertised: u32,
+    now: net::Instant,
+) -> Option<net::Instant> {
+    const TWO_HOURS: Duration = Duration::from_secs(2 * 60 * 60);
+    let wanted = until(now, advertised);
+    let remaining = current.map(|current| current.since(now));
+    let advertised = Duration::from_secs(u64::from(advertised));
+    match remaining {
+        None => current,
+        _ if wanted.is_none() || advertised > TWO_HOURS => wanted,
+        Some(remaining) if advertised > remaining => wanted,
+        Some(remaining) if remaining <= TWO_HOURS => current,
+        Some(_) => Some(now + TWO_HOURS),
+    }
+}
+
+/// The routes an address brings, as Linux's `fib_add_ifaddr` and
+/// `addrconf` add them. With `up` false only the local route, which an
+/// IPv4 address has even on an interface that is down.
+fn address_routes(link: &Link, address: &Address, up: bool) -> Vec<Route> {
+    let index = link.index();
+    let loopback = link.interface.kind == Kind::Loopback;
+    let host = |addr: IpAddr| {
+        let len = if addr.is_ipv4() { 32 } else { 128 };
+        Prefix::new(addr, len).expect("a host prefix")
+    };
+    let base = Route {
+        table: table::LOCAL,
+        dst: host(address.addr),
+        kind: RouteKind::Local,
+        gateway: None,
+        oif: index,
+        prefsrc: None,
+        metric: 0,
+        protocol: protocol::KERNEL,
+        scope: scope::HOST,
+    };
+    match address.addr {
+        IpAddr::V4(_) => {
+            let src = Some(address.addr);
+            let mut routes = vec![Route {
+                prefsrc: src,
+                ..base
+            }];
+            if !up {
+                return routes;
+            }
+            if address.prefix_len < 32 && address.flags & address_flags::SECONDARY == 0 {
+                let prefix = address.prefix();
+                routes.push(if loopback {
+                    Route {
+                        dst: prefix,
+                        prefsrc: src,
+                        ..base
+                    }
+                } else {
+                    Route {
+                        table: table::MAIN,
+                        dst: prefix,
+                        kind: RouteKind::Unicast,
+                        prefsrc: src,
+                        scope: scope::LINK,
+                        ..base
+                    }
+                });
+            }
+            if let Some(broadcast) = address.broadcast.filter(|b| *b != Ipv4Addr::BROADCAST) {
+                routes.push(Route {
+                    dst: host(IpAddr::V4(broadcast)),
+                    kind: RouteKind::Broadcast,
+                    prefsrc: src,
+                    scope: scope::LINK,
+                    ..base
+                });
+            }
+            routes
+        }
+        IpAddr::V6(_) => {
+            if !up {
+                return Vec::new();
+            }
+            let mut routes = vec![Route {
+                scope: scope::UNIVERSE,
+                ..base
+            }];
+            // An advertised address has the prefix route the advertisement
+            // put on the link.
+            if address.valid_until.is_none() {
+                routes.push(Route {
+                    table: table::MAIN,
+                    dst: address.prefix(),
+                    kind: RouteKind::Unicast,
+                    metric: V6_PREFIX_METRIC,
+                    scope: scope::UNIVERSE,
+                    ..base
+                });
+            }
+            routes
+        }
+    }
+}
+
+/// The configuration as last published, and the lock writers take.
+static WRITER: IrqSpinLock<Option<Arc<Config>>> = IrqSpinLock::new(None);
+/// Each CPU's copy.
+static SLOTS: [IrqSpinLock<Option<Arc<Config>>>; MAX_CPUS] =
+    [const { IrqSpinLock::new(None) }; MAX_CPUS];
+
+/// Publishes the first configuration, with `lo` down.
+pub(super) fn init(lo: Link) {
+    let config = Config {
+        generation: 1,
+        links: vec![lo],
+        ..Config::default()
+    };
+    publish(&mut WRITER.lock(), config);
+}
+
+fn publish(writer: &mut Option<Arc<Config>>, config: Config) {
+    for slot in &SLOTS {
+        *slot.lock() = Some(Arc::new(config.clone()));
+    }
+    *writer = Some(Arc::new(config));
+}
+
+/// The configuration as this CPU sees it.
+pub fn config() -> Arc<Config> {
+    let slot = SLOTS[percpu::this().id].lock().clone();
+    slot.unwrap_or_default()
+}
+
+/// Changes the configuration through `edit`, which builds the next one
+/// from the current one. When it fails, nothing changes.
+pub fn change<T>(edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T, Errno> {
+    let (result, changes, effects, deadline) = {
+        let mut writer = WRITER.lock();
+        let Some(current) = writer.as_ref() else {
+            return Err(Errno::ENODEV);
+        };
+        let mut draft = Draft {
+            config: Config::clone(current),
+            changes: Vec::new(),
+            effects: Vec::new(),
+        };
+        let result = edit(&mut draft)?;
+        if draft.changes.is_empty() {
+            return Ok(result);
+        }
+        draft.config.generation += 1;
+        let deadline = draft.config.next_deadline();
+        publish(&mut writer, draft.config);
+        (result, draft.changes, draft.effects, deadline)
+    };
+    if let Some(deadline) = deadline {
+        arm_expiry(deadline);
+    }
+    for change in &changes {
+        announce(change);
+    }
+    for effect in effects {
+        match effect {
+            Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
+            Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
+            Effect::ForgetNeighbors(index) => super::neighbor::flush(index),
+            Effect::ReceiveMode(interface, wanted) => {
+                if let Some(device) = interface.device() {
+                    device.set_receive_mode(
+                        wanted & flags::PROMISC != 0,
+                        wanted & flags::ALLMULTI != 0,
+                    );
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// The timer that ends advertised addresses and routes.
+struct Expiration;
+
+impl Expiry for Expiration {
+    fn expire(self: Arc<Self>, key: TimerKey) {
+        {
+            let mut armed = ARMED.lock();
+            if *armed == Some(key) {
+                *armed = None;
+            }
+        }
+        let _ = change(|draft| {
+            draft.expire(inet::now());
+            Ok(())
+        });
+    }
+}
+
+static ARMED: IrqSpinLock<Option<TimerKey>> = IrqSpinLock::new(None);
+
+fn arm_expiry(deadline: net::Instant) {
+    static EXPIRATION: Once<Arc<Expiration>> = Once::new();
+    let expiry = EXPIRATION.call_once(|| Arc::new(Expiration)).clone();
+    let at = inet::kernel_instant(deadline);
+    let mut armed = ARMED.lock();
+    if armed.is_some_and(|key| key.deadline() <= at) {
+        return;
+    }
+    if let Some(old) = armed.take() {
+        timer::cancel(old);
+    }
+    *armed = Some(timer::arm(at, expiry));
+}

@@ -12,7 +12,7 @@ use super::{Entry, Table};
 use crate::{
     block,
     fs::{self, devpts},
-    inet, locks, mm, percpu,
+    inet, locks, mm, netdev, percpu,
     process::{self, current},
     random, sched, time, uts,
 };
@@ -54,7 +54,7 @@ static SYS: Table = Table {
 static NET: Table = Table {
     id: 7,
     entries: &[
-        ("dev", Entry::File(inet::proc::dev)),
+        ("dev", Entry::File(netdev::proc::dev)),
         ("tcp", Entry::File(inet::proc::tcp4)),
         ("tcp6", Entry::File(inet::proc::tcp6)),
         ("udp", Entry::File(inet::proc::udp4)),

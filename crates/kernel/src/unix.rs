@@ -1094,7 +1094,7 @@ impl FileOps for Socket {
                 uaccess::write(arg, &(self.readable_bytes() as i32))?;
                 Ok(0)
             }
-            _ => Err(Errno::ENOTTY),
+            _ => crate::netdev::ioctl::ioctl(cmd, arg, crate::netdev::ioctl::Scope::Link),
         }
     }
 

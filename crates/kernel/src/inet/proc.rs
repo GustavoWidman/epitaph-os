@@ -117,21 +117,6 @@ pub fn udp6() -> String {
     table(udp_lines(), true, true)
 }
 
-/// `/proc/net/dev`: `lo`, whose every packet is both sent and received.
-pub fn dev() -> String {
-    let (packets, bytes, dropped) = super::loopback_counters();
-    let mut out = String::from(
-        "Inter-|   Receive                                                |  Transmit\n \
-         face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
-    );
-    let _ = writeln!(
-        out,
-        "{:>6}:{bytes:8} {packets:7} {:4} {dropped:4} {:4} {:5} {:10} {:9} {bytes:8} {packets:7} {:4} {:4} {:4} {:5} {:7} {:10}",
-        "lo", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-    );
-    out
-}
-
 /// `/proc/sys/net/ipv4/ip_local_port_range`.
 pub fn port_range() -> String {
     let (low, high) = ports::range();
