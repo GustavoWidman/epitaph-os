@@ -66,7 +66,7 @@ pub fn with_tree<R>(f: impl FnOnce(&mut Tree) -> R) -> R {
 pub fn path_of(process: &Process) -> Vec<u8> {
     match process.membership().group() {
         ROOT => b"/".to_vec(),
-        _ => with_tree(|tree| tree.path(process.membership().group())),
+        _ => with_tree(|tree| tree.path(process.membership().group(), ROOT)),
     }
 }
 

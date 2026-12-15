@@ -785,7 +785,7 @@ fn end_one(account: &Account) -> Room {
             false => None,
         };
         let whole = whole.map(|whole| (whole, super::processes_within(tree, whole)));
-        (tree.path(group), whole)
+        (tree.path(group, cgroup::ROOT), whole)
     });
     let mm = memory_of(victim);
     let kib = mm
