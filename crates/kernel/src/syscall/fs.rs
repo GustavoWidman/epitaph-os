@@ -34,8 +34,18 @@ fn to_user(mut buf: u64) -> impl FnMut(&[u8]) -> vfs::Result<usize> {
     }
 }
 
+/// `EINVAL` for a user buffer `O_DIRECT` cannot take: one not aligned as
+/// the file's disk needs.
+fn check_direct(file: &OpenFile, buf: u64) -> Result<()> {
+    match file.direct_alignment() {
+        Some(align) if !buf.is_multiple_of(align) => Err(Errno::EINVAL),
+        _ => Ok(()),
+    }
+}
+
 pub fn read(fd: i32, buf: u64, count: u64) -> Result {
     let file = file(fd)?;
+    check_direct(&file, buf)?;
     let read = file.read_to((count as usize).min(IO_CHUNK), &mut to_user(buf))?;
     Ok(read as u64)
 }
@@ -98,6 +108,7 @@ fn write_all_from(file: &OpenFile, buf: u64, count: u64) -> Option<Result> {
 
 pub fn write(fd: i32, buf: u64, count: u64) -> Result {
     let file = file(fd)?;
+    check_direct(&file, buf)?;
     if let Some(written) = write_all_from(&file, buf, count) {
         return written;
     }
@@ -153,12 +164,14 @@ pub fn writev(fd: i32, iov: u64, count: u64) -> Result {
 
 pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     let file = file(fd)?;
+    check_direct(&file, buf)?;
     let read = file.pread_to((count as usize).min(IO_CHUNK), offset, &mut to_user(buf))?;
     Ok(read as u64)
 }
 
 pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     let file = file(fd)?;
+    check_direct(&file, buf)?;
     let len = count.min(IO_CHUNK as u64) as usize;
     if let Some(written) = file.pwrite_from(len, offset, &mut from_user(buf)) {
         return Ok(written? as u64);

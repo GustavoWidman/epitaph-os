@@ -234,6 +234,27 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EINVAL)
     }
 
+    /// The alignment `O_DIRECT` I/O on this file needs of its offsets,
+    /// lengths and user buffers, when the file reads and writes its disk
+    /// directly; `None` when `O_DIRECT` goes through the page cache.
+    fn direct_alignment(&self) -> Option<u64> {
+        None
+    }
+
+    /// Reads up to `buf.len()` bytes at `offset` from the disk, past the
+    /// page cache, for `O_DIRECT`: what the cache holds changed reaches the
+    /// disk first. Both are aligned as [`Inode::direct_alignment`] says.
+    fn read_direct(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Writes `buf` to the disk past the page cache, for `O_DIRECT`, and
+    /// returns what [`Inode::write_at`] does. The data is on the disk when
+    /// it returns; the metadata that finds it, as after any write.
+    fn write_direct(&self, _at: WriteAt, _buf: &[u8]) -> Result<(usize, u64)> {
+        Err(Errno::EINVAL)
+    }
+
     /// Writes `len` bytes like [`Inode::write_at`], which `fill` copies in
     /// a piece at a time: `fill(done, dst)` fills `dst` with the bytes from
     /// `done` on and returns how many it filled, fewer when it reached

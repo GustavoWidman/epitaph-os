@@ -443,7 +443,10 @@ impl OpenFile {
             Io::Inode(_) => {
                 let inode = self.data_inode()?;
                 let offset = *self.offset.lock();
-                let read = inode.read_at(offset, buf)?;
+                let read = match self.direct(inode, offset, buf.len())? {
+                    true => inode.read_direct(offset, buf)?,
+                    false => inode.read_at(offset, buf)?,
+                };
                 *self.offset.lock() = offset + read as u64;
                 Ok(read)
             }
@@ -469,7 +472,10 @@ impl OpenFile {
             Io::Inode(access) if access.readable() => {
                 let inode = self.data_inode()?;
                 let offset = *self.offset.lock();
-                let read = inode.read_to(offset, len, sink)?;
+                let read = match self.direct(inode, offset, len)? {
+                    true => read_direct_to(inode, offset, len, sink)?,
+                    false => inode.read_to(offset, len, sink)?,
+                };
                 *self.offset.lock() = offset + read as u64;
                 Ok(read)
             }
@@ -496,6 +502,9 @@ impl OpenFile {
     ) -> Result<usize> {
         if let Io::Inode(_) = &self.io {
             let inode = self.positional(offset, |access| access.readable())?;
+            if self.direct(inode, offset as u64, len)? {
+                return read_direct_to(inode, offset as u64, len, sink);
+            }
             return inode.read_to(offset as u64, len, sink);
         }
         let mut buf = alloc::vec![0u8; len];
@@ -518,7 +527,10 @@ impl OpenFile {
                 } else {
                     WriteAt::Offset(*offset)
                 };
-                let (written, end) = inode.write_at(at, buf)?;
+                let (written, end) = match self.direct_at(inode, at, buf.len())? {
+                    true => inode.write_direct(at, buf)?,
+                    false => inode.write_at(at, buf)?,
+                };
                 *offset = end;
                 drop(offset);
                 self.sync_written(inode)?;
@@ -554,6 +566,9 @@ impl OpenFile {
         let Io::Inode(access) = &self.io else {
             return None;
         };
+        if self.direct_alignment().is_some() {
+            return None;
+        }
         if !access.writable() {
             return Some(Err(Errno::EBADF));
         }
@@ -581,7 +596,7 @@ impl OpenFile {
         offset: i64,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<usize>,
     ) -> Option<Result<usize>> {
-        if !matches!(self.io, Io::Inode(_)) {
+        if !matches!(self.io, Io::Inode(_)) || self.direct_alignment().is_some() {
             return None;
         }
         Some((|| {
@@ -609,23 +624,69 @@ impl OpenFile {
         } else {
             WriteAt::Offset(offset as u64)
         };
-        let written = inode.write_at(at, buf)?.0;
+        let written = match self.direct_at(inode, at, buf.len())? {
+            true => inode.write_direct(at, buf)?.0,
+            false => inode.write_at(at, buf)?.0,
+        };
         self.sync_written(inode)?;
         Ok(written)
     }
 
     /// Makes a write durable before it returns when the description asks:
-    /// `O_SYNC` with the metadata, `O_DSYNC` the data. `O_DIRECT` is taken
-    /// as `O_DSYNC`: the data goes through the page cache, but is on the
-    /// disk when the write returns.
+    /// `O_SYNC` with the metadata, `O_DSYNC` the data. On a file with no
+    /// direct path to its disk, `O_DIRECT` is taken as `O_DSYNC`: the data
+    /// goes through the page cache, but is on the disk when the write
+    /// returns.
     fn sync_written(&self, inode: &Arc<dyn Inode>) -> Result<()> {
         let flags = self.flags();
+        let direct = flags.contains(OpenFlags::O_DIRECT) && inode.direct_alignment().is_none();
         if flags.contains(OpenFlags::O_SYNC) {
             inode.fsync(false)
-        } else if flags.contains(OpenFlags::O_DSYNC) || flags.contains(OpenFlags::O_DIRECT) {
+        } else if flags.contains(OpenFlags::O_DSYNC) || direct {
             inode.fsync(true)
         } else {
             Ok(())
+        }
+    }
+
+    /// The alignment `O_DIRECT` needs of this description's offsets,
+    /// lengths and user buffers, when it is open `O_DIRECT` on a file that
+    /// reads and writes its disk directly.
+    pub fn direct_alignment(&self) -> Option<u64> {
+        if !self.flags().contains(OpenFlags::O_DIRECT) {
+            return None;
+        }
+        match (&self.io, &self.path) {
+            (Io::Inode(_), Some(path)) => path.inode().direct_alignment(),
+            _ => None,
+        }
+    }
+
+    /// [`OpenFile::direct`] for a write of `len` bytes at `at`.
+    fn direct_at(&self, inode: &Arc<dyn Inode>, at: WriteAt, len: usize) -> Result<bool> {
+        if !self.flags().contains(OpenFlags::O_DIRECT) {
+            return Ok(false);
+        }
+        let offset = match at {
+            WriteAt::Offset(offset) => offset,
+            WriteAt::End => inode.metadata().size,
+        };
+        self.direct(inode, offset, len)
+    }
+
+    /// Whether I/O of `len` bytes at `offset` goes past the page cache:
+    /// `EINVAL` when the description is open `O_DIRECT` on a file that
+    /// reads and writes its disk directly and they are not aligned.
+    fn direct(&self, inode: &Arc<dyn Inode>, offset: u64, len: usize) -> Result<bool> {
+        if !self.flags().contains(OpenFlags::O_DIRECT) {
+            return Ok(false);
+        }
+        match inode.direct_alignment() {
+            Some(align) if !offset.is_multiple_of(align) || !(len as u64).is_multiple_of(align) => {
+                Err(Errno::EINVAL)
+            }
+            Some(_) => Ok(true),
+            None => Ok(false),
         }
     }
 
@@ -815,4 +876,20 @@ impl DirentWriter<'_> {
         self.position = next;
         true
     }
+}
+
+/// Reads `len` bytes at `offset` past the page cache into a buffer and
+/// hands them to `sink`, as [`Inode::read_to`] does.
+fn read_direct_to(
+    inode: &Arc<dyn Inode>,
+    offset: u64,
+    len: usize,
+    sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+) -> Result<usize> {
+    let mut buf = alloc::vec![0u8; len];
+    let read = inode.read_direct(offset, &mut buf)?;
+    if read == 0 {
+        return Ok(0);
+    }
+    sink(&buf[..read])
 }
