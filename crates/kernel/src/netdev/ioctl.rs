@@ -45,7 +45,7 @@ const IFREQ: usize = 40;
 /// `sizeof(struct rtentry)`.
 const RTENTRY: usize = 120;
 /// Linux's default `txqueuelen`.
-const TX_QUEUE_LEN: i32 = 1000;
+pub const TX_QUEUE_LEN: i32 = 1000;
 
 const RTF_GATEWAY: u16 = 0x2;
 const RTF_HOST: u16 = 0x4;

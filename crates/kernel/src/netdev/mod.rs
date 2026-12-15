@@ -11,12 +11,15 @@
 //! it: ARP and Neighbor Discovery resolve next hops through the sharded
 //! neighbor cache of [`neighbor`], and router advertisements configure
 //! IPv6 addresses. [`virtio_net`] drives the cards. Frames pass the packet
-//! sockets of [`packet`] on their way in and out.
+//! sockets of [`packet`] on their way in and out, and programs configure
+//! interfaces through the calls of [`ioctl`] or the sockets of
+//! [`netlink`].
 
 pub mod config;
 pub mod ethernet;
 pub mod ioctl;
 pub mod neighbor;
+pub mod netlink;
 pub mod packet;
 pub mod proc;
 pub mod socket;

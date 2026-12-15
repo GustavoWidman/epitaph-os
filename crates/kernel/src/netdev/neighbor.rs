@@ -242,6 +242,18 @@ pub fn flush(index: u32) {
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
+/// Forgets neighbor `addr` of interface `index`, and what waits for it;
+/// false when there is none.
+pub fn remove(index: u32, addr: IpAddr) -> bool {
+    let key = Key {
+        ifindex: index,
+        addr,
+    };
+    let removed = shards().shards[shard_of(key)].lock().cache.remove(key);
+    GENERATION.fetch_add(1, Ordering::Release);
+    removed
+}
+
 /// Every neighbor, by interface and address.
 pub fn entries() -> Vec<Neighbor> {
     let mut all: Vec<Neighbor> = shards()

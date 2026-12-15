@@ -1,7 +1,7 @@
 //! The socket calls. `AF_INET` and `AF_INET6` sockets go to `inet`, and
-//! packet sockets to `link`; `AF_UNIX` is here, and other families fail with `EAFNOSUPPORT`. These
-//! handlers move addresses, messages and control data between user memory
-//! and the canonical types of `unix`.
+//! packet and netlink ones to `link`; `AF_UNIX` is here, and other families
+//! fail with `EAFNOSUPPORT`. These handlers move addresses, messages and
+//! control data between user memory and the canonical types of `unix`.
 
 use alloc::{sync::Arc, vec, vec::Vec};
 
@@ -100,7 +100,7 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
         return inet::socket(domain, raw_type, protocol);
     }
     if link::is_link(domain) {
-        return link::socket(raw_type, protocol);
+        return link::socket(domain, raw_type, protocol);
     }
     check_family(domain, protocol)?;
     let (kind, nonblocking, cloexec) = kind_and_flags(raw_type)?;
