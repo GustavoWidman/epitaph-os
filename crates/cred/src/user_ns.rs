@@ -195,11 +195,12 @@ impl UserNs {
         self.global(IdKind::Group, gid)
     }
 
-    /// What the id `id` of the initial namespace is here.
+    /// What the id `id` of the initial namespace is here. `u32::MAX` is
+    /// nobody's id and has no name anywhere.
     #[inline]
-    fn local(&self, kind: IdKind, id: u32) -> Option<u32> {
+    pub fn local(&self, kind: IdKind, id: u32) -> Option<u32> {
         match &self.0 {
-            None => Some(id),
+            None => (id != u32::MAX).then_some(id),
             Some(nested) => UserNs::map(nested, kind).get()?.inward(id),
         }
     }
