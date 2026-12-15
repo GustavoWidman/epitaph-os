@@ -8,13 +8,13 @@ use abi::{Errno, OpenFlags, Signal};
 use cred::Capability;
 use vfs::{FdTable, OpenFile, Result};
 
-use super::{mounts, Dir, File as ProcFile, Link as ProcLink, Node};
+use super::{
+    memory::{self, Sizes},
+    mounts, Dir, File as ProcFile, Link as ProcLink, Node,
+};
 use crate::{
     cgroup,
-    mm::{
-        user::{Backing, Protection, Sharing, VmaName},
-        VirtAddr, PAGE_SIZE,
-    },
+    mm::{VirtAddr, PAGE_SIZE},
     pipe,
     process::{self, capable, current, Life, Mm, Pid, Process, Thread},
     sched::Task,
@@ -35,6 +35,8 @@ pub(super) enum File {
     Mounts,
     OomScore,
     OomScoreAdj,
+    Smaps,
+    SmapsRollup,
     Stat,
     Statm,
     Status,
@@ -49,7 +51,7 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 17] {
+fn names(pid: Pid) -> [(&'static str, Node); 19] {
     [
         ("cgroup", Node::File(ProcFile::Pid(pid, File::Cgroup))),
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
@@ -68,6 +70,11 @@ fn names(pid: Pid) -> [(&'static str, Node); 17] {
             Node::File(ProcFile::Pid(pid, File::OomScoreAdj)),
         ),
         ("root", Node::Link(ProcLink::Pid(pid, Link::Root))),
+        ("smaps", Node::File(ProcFile::Pid(pid, File::Smaps))),
+        (
+            "smaps_rollup",
+            Node::File(ProcFile::Pid(pid, File::SmapsRollup)),
+        ),
         ("stat", Node::File(ProcFile::Pid(pid, File::Stat))),
         ("statm", Node::File(ProcFile::Pid(pid, File::Statm))),
         ("status", Node::File(ProcFile::Pid(pid, File::Status))),
@@ -120,12 +127,14 @@ fn inspect<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> Resul
 /// the whole system may read every memory map.
 pub(super) fn check_open(pid: Pid, file: File) -> Result<()> {
     match file {
-        File::Environ | File::Maps
+        File::Environ | File::Maps | File::Smaps | File::SmapsRollup
             if capable(Capability::Perfmon) || capable(Capability::SysAdmin) =>
         {
             Ok(())
         }
-        File::Environ | File::Maps => process(pid)?.check_inspect(),
+        File::Environ | File::Maps | File::Smaps | File::SmapsRollup => {
+            process(pid)?.check_inspect()
+        }
         _ => Ok(()),
     }
 }
@@ -146,7 +155,7 @@ fn root(pid: Pid) -> Result<vfs::Path> {
 }
 
 /// What the caller sees as the root, to name paths from.
-fn caller_root() -> vfs::Path {
+pub(super) fn caller_root() -> vfs::Path {
     current().thread().fs().root()
 }
 
@@ -168,7 +177,7 @@ pub(super) fn link_target(pid: Pid, link: Link) -> Result<vfs::Path> {
     })
 }
 
-fn path_name(path: &vfs::Path, root: &vfs::Path) -> Vec<u8> {
+pub(super) fn path_name(path: &vfs::Path, root: &vfs::Path) -> Vec<u8> {
     let mut name = path.name_from(root);
     if path.is_unlinked() {
         name.extend_from_slice(b" (deleted)");
@@ -238,9 +247,16 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             comm.push(b'\n');
             Ok(comm)
         }),
-        File::Maps => check_open(pid, file)
-            .and_then(|()| maps(pid))
-            .map(String::into_bytes),
+        File::Maps | File::Smaps | File::SmapsRollup => {
+            check_open(pid, file)?;
+            let mm = mm(pid)?;
+            let text = match file {
+                File::Maps => memory::maps(&mm),
+                File::Smaps => memory::smaps(&mm),
+                _ => memory::smaps_rollup(&mm),
+            };
+            Ok(text.into_bytes())
+        }
         File::Mountinfo => Ok(mounts::info(&root(pid)?).into_bytes()),
         File::Mounts => Ok(mounts::table(&root(pid)?).into_bytes()),
         File::OomScore => {
@@ -249,10 +265,7 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
         }
         File::OomScoreAdj => Ok(format!("{}\n", process(pid)?.oom.get()).into_bytes()),
         File::Stat => stat(pid).map(String::into_bytes),
-        File::Statm => {
-            let (size, resident) = memory_pages(&*mm(pid)?);
-            Ok(format!("{size} {resident} 0 0 0 0 0\n").into_bytes())
-        }
+        File::Statm => Ok(Sizes::of(&*mm(pid)?).statm().into_bytes()),
         File::Status => status(pid).map(String::into_bytes),
     }
 }
@@ -291,84 +304,6 @@ fn user_bytes(
     })
 }
 
-/// The pages mapped and the pages present.
-fn memory_pages(mm: &Mm) -> (u64, u64) {
-    mm.with(|space| {
-        let mut size = 0;
-        for vma in space.vmas() {
-            size += (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
-        }
-        (size, space.resident() as u64)
-    })
-}
-
-fn maps(pid: Pid) -> Result<String> {
-    let root = caller_root();
-    let mm = mm(pid)?;
-    let mut out = String::new();
-    mm.with(|space| {
-        for vma in space.vmas() {
-            let protection = vma.protection;
-            let flag = |right: Protection, letter: char| {
-                if protection.contains(right) && protection != Protection::NONE {
-                    letter
-                } else {
-                    '-'
-                }
-            };
-            let (offset, dev, ino, file_name) = match &vma.backing {
-                Backing::Object { object, first_page } => match object.file() {
-                    Some(file) => {
-                        let stat = file.stat();
-                        let dev = vfs::Dev::decode(stat.dev);
-                        (
-                            first_page * PAGE_SIZE as u64,
-                            dev,
-                            stat.ino,
-                            Some(path_name(file, &root)),
-                        )
-                    }
-                    None => (0, vfs::Dev::default(), 0, None),
-                },
-                Backing::Anonymous => (0, vfs::Dev::default(), 0, None),
-            };
-            let name = match (&vma.name, file_name) {
-                (_, Some(name)) => name,
-                (VmaName::Path(name), None) => name.to_vec(),
-                (VmaName::Heap, None) => b"[heap]".to_vec(),
-                (VmaName::Stack, None) => b"[stack]".to_vec(),
-                (VmaName::Vdso, None) => b"[vdso]".to_vec(),
-                (VmaName::Vvar, None) => b"[vvar]".to_vec(),
-                (VmaName::Anonymous, None) => Vec::new(),
-            };
-            let line = format!(
-                "{:08x}-{:08x} {}{}{}{} {offset:08x} {:02x}:{:02x} {ino}",
-                vma.start.as_u64(),
-                vma.end.as_u64(),
-                flag(Protection::READ, 'r'),
-                flag(Protection::WRITE, 'w'),
-                flag(Protection::EXEC, 'x'),
-                if vma.sharing == Sharing::Shared {
-                    's'
-                } else {
-                    'p'
-                },
-                dev.major,
-                dev.minor,
-            );
-            out.push_str(&line);
-            if !name.is_empty() {
-                for _ in line.len()..73 {
-                    out.push(' ');
-                }
-                out.push_str(&String::from_utf8_lossy(&name));
-            }
-            out.push('\n');
-        }
-    });
-    Ok(out)
-}
-
 /// The one-letter state `stat` and `status` show.
 fn state(process: &Process) -> (char, &'static str) {
     match process.life() {
@@ -388,7 +323,8 @@ fn stat(pid: Pid) -> Result<String> {
         });
         let comm = String::from_utf8_lossy(&thread.comm()).into_owned();
         let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
-        let (size, resident) = memory_pages(&mm);
+        let sizes = Sizes::of(&mm);
+        let resident = sizes.resident();
         // Where a process keeps things is not for everyone to know.
         let (args, env) = match process.check_inspect() {
             Ok(()) => mm.with(|space| (space.image().args.clone(), space.image().env.clone())),
@@ -414,7 +350,7 @@ fn stat(pid: Pid) -> Result<String> {
             user_hz_ticks(children.user),
             user_hz_ticks(children.system),
             20 + nice,
-            size * PAGE_SIZE as u64,
+            sizes.mapped * PAGE_SIZE as u64,
         );
         let _ = writeln!(
             out,
@@ -435,8 +371,7 @@ fn status(pid: Pid) -> Result<String> {
         let group = process.group();
         let threads = process.with_threads(|threads| threads.len());
         let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
-        let (size, resident) = memory_pages(&mm);
-        let kib = |pages: u64| pages * PAGE_SIZE as u64 / 1024;
+        let memory = Sizes::of(&mm).status();
         let blocked = thread.with_signals(|signals| signals.mask);
         let handlers = process.signal_handlers();
         let (mut ignored, mut caught) = (0u64, 0u64);
@@ -474,9 +409,7 @@ fn status(pid: Pid) -> Result<String> {
              NSpid:\t{pid}\n\
              NSpgid:\t{}\n\
              NSsid:\t{}\n\
-             VmPeak:\t{:8} kB\n\
-             VmSize:\t{:8} kB\n\
-             VmRSS:\t{:8} kB\n\
+             {memory}\
              Threads:\t{threads}\n\
              SigQ:\t0/0\n\
              SigPnd:\t0000000000000000\n\
@@ -511,9 +444,6 @@ fn status(pid: Pid) -> Result<String> {
             cred.fsgid,
             group.pgid,
             group.sid,
-            kib(size),
-            kib(size),
-            kib(resident),
             cred.inheritable.bits(),
             cred.permitted.bits(),
             cred.effective.bits(),
