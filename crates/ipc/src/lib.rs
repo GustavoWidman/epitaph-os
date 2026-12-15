@@ -1,7 +1,7 @@
-//! What System V IPC keeps and decides, without a kernel: the table that
-//! gives objects their ids and finds them by key, who may use one,
-//! semaphore sets with their undo lists and the operations that wait on
-//! them, and message queues.
+//! What System V IPC and POSIX message queues keep and decide, without a
+//! kernel: the table that gives objects their ids and finds them by key,
+//! who may use one, semaphore sets with their undo lists and the operations
+//! that wait on them, and both kinds of message queue.
 //!
 //! Nothing here sleeps. A call that has to wait says so, and whatever lets
 //! it go on says whom to wake.
@@ -11,6 +11,7 @@
 extern crate alloc;
 
 mod ids;
+pub mod mq;
 pub mod msg;
 mod perm;
 pub mod sem;
