@@ -4,6 +4,7 @@ use alloc::{string::String, vec::Vec};
 use core::{
     fmt::Write,
     net::{IpAddr, SocketAddr},
+    str::FromStr,
 };
 
 use abi::Errno;
@@ -130,12 +131,72 @@ pub fn port_range(net: &Net) -> String {
 }
 
 /// Writing `/proc/sys/net/ipv4/ip_local_port_range`: two ports, the
-/// lower first.
+/// lower first, and neither one that takes a privilege.
 pub fn set_port_range(net: &Net, text: &[u8]) -> Result<(), Errno> {
-    let text = core::str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
-    let mut fields = text.split_whitespace().map(str::parse::<u16>);
-    match (fields.next(), fields.next(), fields.next()) {
-        (Some(Ok(low)), Some(Ok(high)), None) => net.inet.range.set(low, high),
-        _ => Err(Errno::EINVAL),
+    let [low, high] = numbers(text)?;
+    match low < net.inet.unprivileged.start() {
+        true => Err(Errno::EINVAL),
+        false => net.inet.range.set(low, high),
     }
+}
+
+/// The `N` numbers that `text` consists of.
+fn numbers<T: FromStr + Copy + Default, const N: usize>(text: &[u8]) -> Result<[T; N], Errno> {
+    let text = core::str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
+    let mut fields = text.split_whitespace();
+    let mut numbers = [T::default(); N];
+    for number in &mut numbers {
+        let field = fields.next().and_then(|field| field.parse().ok());
+        *number = field.ok_or(Errno::EINVAL)?;
+    }
+    match fields.next() {
+        None => Ok(numbers),
+        Some(_) => Err(Errno::EINVAL),
+    }
+}
+
+/// `/proc/sys/net/ipv4/ip_unprivileged_port_start`.
+pub fn port_start(net: &Net) -> String {
+    alloc::format!("{}\n", net.inet.unprivileged.start())
+}
+
+pub fn set_port_start(net: &Net, text: &[u8]) -> Result<(), Errno> {
+    let [start] = numbers(text)?;
+    if start > net.inet.range.get().0 {
+        return Err(Errno::EINVAL);
+    }
+    net.inet.unprivileged.set_start(start);
+    Ok(())
+}
+
+/// Two group ids of the initial user namespace.
+pub struct Pingers(u32, u32);
+
+/// Nobody.
+impl Default for Pingers {
+    fn default() -> Pingers {
+        Pingers(1, 0)
+    }
+}
+
+/// `/proc/sys/net/ipv4/ping_group_range`.
+pub fn pingers(net: &Net) -> String {
+    let Pingers(first, last) = *net.inet.pingers.lock();
+    let ns = process::user_ns();
+    let (first, last) = (ns.shown_gid(first), ns.shown_gid(last));
+    alloc::format!("{first}\t{last}\n")
+}
+
+/// Writing `/proc/sys/net/ipv4/ping_group_range`: the first group and the
+/// last, by their names in the caller's user namespace.
+pub fn set_pingers(net: &Net, text: &[u8]) -> Result<(), Errno> {
+    let [first, last] = numbers(text)?;
+    let ns = process::user_ns();
+    let global = |gid| ns.global_gid(gid).ok_or(Errno::EINVAL);
+    let range = Pingers(global(first)?, global(last)?);
+    *net.inet.pingers.lock() = match first > last || range.0 > range.1 {
+        true => Pingers::default(),
+        false => range,
+    };
+    Ok(())
 }

@@ -164,6 +164,41 @@ fn apart() {
     );
 }
 
+/// The first port for everyone and the groups that may ping are settings of
+/// a namespace too, which its owner changes.
+fn settings() {
+    const START: &str = "/proc/sys/net/ipv4/ip_unprivileged_port_start";
+    const PINGERS: &str = "/proc/sys/net/ipv4/ping_group_range";
+    let set = |path: &str, text: &str| fs::write(path, text).map_err(code).err();
+    let get = |path: &str| must(fs::read_to_string(path), path);
+    let before = [START, PINGERS].map(get);
+    expect(&before[0][..], "1024\n", START);
+    isolated(|| {
+        must(unshare(CLONE_NEWNET), "unshare");
+        must(raise(&udp()), "lo up");
+        expect(&get(PINGERS)[..], "1\t0\n", "who may ping");
+        for (path, text, want) in [
+            (START, "32769", Some(EINVAL)),
+            (START, "80", None),
+            (PORTS, "79 60000", Some(EINVAL)),
+            (PINGERS, "5 x", Some(EINVAL)),
+            (PINGERS, "0 4294967295", Some(EINVAL)),
+            (PINGERS, "100 200", None),
+        ] {
+            expect(set(path, text), want, &format!("{path} set to {text}"));
+        }
+        expect(&get(PINGERS)[..], "100\t200\n", "who may ping");
+        expect(set(PINGERS, "200 100"), None, "nobody may");
+        expect(&get(PINGERS)[..], "1\t0\n", "who may ping");
+        become_user(1000, 100, &[]);
+        let bind = |port| UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).map_err(code);
+        expect(bind(79).err(), Some(EACCES), "a port below the first");
+        expect(bind(80).err(), None, "the first");
+        expect(set(START, "0"), Some(EACCES), "a user");
+    });
+    expect([START, PINGERS].map(get), before, "the settings outside");
+}
+
 /// Abstract names are of a namespace; paths are not.
 fn unix_names() {
     let name = must(UnixAddr::from_abstract_name("net_namespaces"), "a name");
@@ -303,6 +338,7 @@ fn main() {
     );
     alone();
     apart();
+    settings();
     unix_names();
     capabilities();
     links();

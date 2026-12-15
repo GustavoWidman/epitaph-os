@@ -137,6 +137,14 @@ static SYS_NET_IPV4: Table = Table {
             "ip_local_port_range",
             Entry::NetSetting(inet::proc::port_range, inet::proc::set_port_range),
         ),
+        (
+            "ip_unprivileged_port_start",
+            Entry::NetSetting(inet::proc::port_start, inet::proc::set_port_start),
+        ),
+        (
+            "ping_group_range",
+            Entry::NetSetting(inet::proc::pingers, inet::proc::set_pingers),
+        ),
     ],
 };
 

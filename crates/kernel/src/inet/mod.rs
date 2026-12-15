@@ -139,6 +139,10 @@ pub struct Tables {
     pub udp: ports::Ports<udp::UdpSocket>,
     pub raw: icmp::RawSockets,
     pub range: ports::Range,
+    pub unprivileged: ports::Unprivileged,
+    /// The groups, from the first to the second, whose members may open ping
+    /// sockets once there are any.
+    pub pingers: IrqSpinLock<proc::Pingers>,
     reassembler: IrqSpinLock<Reassembler>,
 }
 

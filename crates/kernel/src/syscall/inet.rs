@@ -41,9 +41,6 @@ const SOCKADDR_IN6_SHORT: usize = 24;
 /// `sizeof(struct sockaddr_storage)`.
 /// The most bytes a call gathers from user memory at a time.
 const CHUNK: usize = 1 << 20;
-/// Ports below this one take root, as Linux's
-/// `ip_unprivileged_port_start` has it.
-const PRIVILEGED_PORTS: u16 = 1024;
 
 const IPPROTO_IP: u32 = 0;
 const IPPROTO_ICMP: u32 = 1;
@@ -154,8 +151,8 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result<Arc<OpenFile>
         },
         SOCK_DGRAM => match protocol {
             0 | IPPROTO_UDP => UdpSocket::new(family, uid, net),
-            // Ping sockets, which `ping_group_range` lets no group open
-            // by default.
+            // Ping sockets, which there are none of: the answer is that of
+            // a `ping_group_range` without the caller's groups.
             protocol if protocol == icmp => return Err(Errno::EACCES),
             _ => return Err(Errno::EPROTONOSUPPORT),
         },
@@ -313,7 +310,7 @@ fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
     if !inet::bindable(socket.net(), address.ip()) {
         return Err(Errno::EADDRNOTAVAIL);
     }
-    let privileged = (1..PRIVILEGED_PORTS).contains(&address.port());
+    let privileged = (1..socket.net().inet.unprivileged.start()).contains(&address.port());
     if privileged && !socket.net().allows(Capability::NetBindService) {
         return Err(Errno::EACCES);
     }
