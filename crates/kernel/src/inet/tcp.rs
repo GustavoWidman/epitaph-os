@@ -363,8 +363,8 @@ impl TcpSocket {
         Ok(())
     }
 
-    /// `connect` to `remote`, a reachable address of the socket's own
-    /// family after unmapping.
+    /// `connect` to `remote`, an address of the socket's own family after
+    /// unmapping; `ENETUNREACH` without a route to it.
     pub fn connect(&self, remote: SocketAddr, nonblocking: bool) -> Result<(), Errno> {
         let mut out = Queue::new();
         let mut recycled = None;
@@ -410,7 +410,7 @@ impl TcpSocket {
                 }
                 local.ip()
             }
-            _ => super::source_for(remote.ip(), device)?,
+            _ => path.source()?,
         };
         let automatic = state.local.is_none();
         let port = match state.local {
@@ -854,6 +854,7 @@ impl TcpSocket {
                     local: connection.config.trusted,
                     broadcast: false,
                     segment_limit: connection.config.segment_limit,
+                    source: None,
                 });
                 connection.config.nodelay = config.nodelay;
                 connection.config.cork = config.cork;
