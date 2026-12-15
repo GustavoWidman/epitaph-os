@@ -1,6 +1,7 @@
 //! Character devices and the `SpecialFiles` provider that opens them.
 
 pub(crate) mod mem;
+mod random;
 
 use alloc::sync::Arc;
 
@@ -105,7 +106,9 @@ impl SpecialFiles for Devices {
         Ok(match rdev {
             NULL => Arc::new(mem::Null),
             ZERO => Arc::new(mem::Zero),
-            RANDOM | URANDOM => Arc::new(mem::Random),
+            RANDOM | URANDOM => Arc::new(random::Random {
+                waits: rdev == RANDOM,
+            }),
             TTY => {
                 let terminal = job::controlling().ok_or(Errno::ENXIO)?;
                 Arc::new(TerminalFile::open(terminal, flags, true)?)

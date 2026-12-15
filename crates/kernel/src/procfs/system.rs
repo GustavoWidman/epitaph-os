@@ -19,7 +19,8 @@ use crate::{
     fs::{self, devpts},
     inet, locks, mm, netdev, percpu,
     process::{self, pid::PID_MAX},
-    random, sched,
+    random::{self, NEEDED},
+    sched,
     sync::IrqSpinLock,
     time::{self, user_hz_ticks},
     uts,
@@ -182,9 +183,17 @@ static SYS_KERNEL_RANDOM: Table = Table {
     id: 5,
     entries: &[
         ("boot_id", Entry::File(boot_id)),
-        ("entropy_avail", Entry::File(|| line(256))),
-        ("poolsize", Entry::File(|| line(256))),
+        ("entropy_avail", Entry::File(|| line(random::bits().into()))),
+        ("poolsize", Entry::File(|| line(NEEDED.into()))),
+        (
+            "urandom_min_reseed_secs",
+            Entry::Control(|| line(60), ignore),
+        ),
         ("uuid", Entry::File(uuid)),
+        (
+            "write_wakeup_threshold",
+            Entry::Control(|| line(NEEDED.into()), ignore),
+        ),
     ],
 };
 
@@ -202,6 +211,12 @@ static SYS_VM: Table = Table {
         ("overcommit_memory", Entry::File(|| line(0))),
     ],
 };
+
+/// Takes a write to a file whose value stays as it is, as Linux does for
+/// the settings its random number generator has outgrown.
+fn ignore(_text: &[u8]) -> vfs::Result<()> {
+    Ok(())
+}
 
 /// `/proc/sys/vm/drop_caches`: 1, 2 or 3 drops the cached pages no one
 /// uses. Inodes go with their pages, so every value does the same.
