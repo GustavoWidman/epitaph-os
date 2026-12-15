@@ -50,7 +50,25 @@ use crate::{
     time::{self, Instant},
 };
 
+/// The time slice of a task that is neither nice nor the opposite.
 const TIME_SLICE: Duration = Duration::from_millis(10);
+/// The longest and the shortest time slice: no task keeps the others from
+/// running for long, nor spends its time on being switched to.
+const SLICES: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(100));
+
+/// The time slice of a task, a quarter longer for each step that it is less
+/// nice, so that tasks that compete for a CPU share it as they do on Linux
+/// wherever [`SLICES`] lets them.
+fn slice(nice: i32) -> Duration {
+    let mut nanos = TIME_SLICE.as_nanos() as u64;
+    for _ in 0..nice.unsigned_abs() {
+        nanos = match nice > 0 {
+            true => nanos * 4 / 5,
+            false => nanos * 5 / 4,
+        };
+    }
+    Duration::from_nanos(nanos).clamp(SLICES.0, SLICES.1)
+}
 
 /// The CPUs whose current task is their idle task.
 static IDLE: AtomicU64 = AtomicU64::new(0);
@@ -186,6 +204,9 @@ fn new_task(
         thread,
     ));
     task.store_affinity(cpus);
+    if task.user().is_some() {
+        task.set_nice(current().nice());
+    }
     Ok(task)
 }
 
@@ -524,7 +545,7 @@ fn schedule() {
     } else if prev_idle {
         IDLE.fetch_and(!(1 << cpu.id), Ordering::AcqRel);
     }
-    sched.slice_end = (!next_idle).then(|| now + TIME_SLICE);
+    sched.slice_end = (!next_idle).then(|| now + slice(next.nice()));
     cpu.kernel_stack_top
         .store(next.kernel_stack_top(), Ordering::Relaxed);
     CurrentArch::set_kernel_stack(&cpu.arch, next.kernel_stack_top());

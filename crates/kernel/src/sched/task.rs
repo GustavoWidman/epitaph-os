@@ -1,6 +1,6 @@
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI8, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
 use crate::{
@@ -53,6 +53,9 @@ pub struct Task {
     cpu: AtomicUsize,
     /// The CPUs the task may run on.
     affinity: AtomicU64,
+    /// How much the task gives way to others, -20 to 19: the length of its
+    /// time slice.
+    nice: AtomicI8,
     /// Set while a CPU runs on the task's stack, from the switch to it
     /// until the switch away from it has finished; another CPU waits for
     /// it to clear before it switches to the task.
@@ -92,6 +95,7 @@ impl Task {
             name,
             cpu: AtomicUsize::new(cpu),
             affinity: AtomicU64::new(CpuSet::ALL.0),
+            nice: AtomicI8::new(0),
             on_cpu: AtomicBool::new(false),
             wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Blocked as u8),
@@ -110,6 +114,7 @@ impl Task {
             name,
             cpu: AtomicUsize::new(cpu),
             affinity: AtomicU64::new(1 << cpu),
+            nice: AtomicI8::new(0),
             on_cpu: AtomicBool::new(true),
             wake_lock: IrqSpinLock::new(()),
             state: AtomicU8::new(State::Running as u8),
@@ -146,6 +151,16 @@ impl Task {
 
     pub(super) fn store_affinity(&self, cpus: CpuSet) {
         self.affinity.store(cpus.0, Ordering::Release);
+    }
+
+    pub fn nice(&self) -> i32 {
+        self.nice.load(Ordering::Relaxed).into()
+    }
+
+    /// Takes effect with the task's next time slice.
+    pub fn set_nice(&self, nice: i32) {
+        self.nice
+            .store(nice.clamp(-20, 19) as i8, Ordering::Relaxed);
     }
 
     pub fn state(&self) -> State {

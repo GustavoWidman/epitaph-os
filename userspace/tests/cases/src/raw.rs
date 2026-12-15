@@ -40,6 +40,7 @@ numbers! {
     getitimer 36 102
     getpid 39 172
     getppid 110 173
+    getpriority 140 141
     getresgid 120 150
     getresuid 118 148
     gettid 186 178
@@ -80,6 +81,7 @@ numbers! {
     setgroups 116 159
     setitimer 38 103
     sethostname 170 161
+    setpriority 141 140
     setregid 114 143
     setresgid 119 149
     setresuid 117 147
