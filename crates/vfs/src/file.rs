@@ -460,7 +460,10 @@ impl OpenFile {
                 let inode = self.data_inode()?;
                 let offset = *self.offset.lock();
                 let read = match self.direct(inode, offset, buf.len())? {
-                    true => inode.read_direct(offset, buf)?,
+                    true => inode.read_direct(offset, buf.len(), &mut |piece| {
+                        buf[..piece.len()].copy_from_slice(piece);
+                        Ok(piece.len())
+                    })?,
                     false => inode.read_at(offset, buf)?,
                 };
                 *self.offset.lock() = offset + read as u64;
@@ -489,7 +492,7 @@ impl OpenFile {
                 let inode = self.data_inode()?;
                 let offset = *self.offset.lock();
                 let read = match self.direct(inode, offset, len)? {
-                    true => read_direct_to(inode, offset, len, sink)?,
+                    true => inode.read_direct(offset, len, sink)?,
                     false => inode.read_to(offset, len, sink)?,
                 };
                 *self.offset.lock() = offset + read as u64;
@@ -519,7 +522,7 @@ impl OpenFile {
         if let Io::Inode(_) = &self.io {
             let inode = self.positional(offset, |access| access.readable())?;
             if self.direct(inode, offset as u64, len)? {
-                return read_direct_to(inode, offset as u64, len, sink);
+                return inode.read_direct(offset as u64, len, sink);
             }
             return inode.read_to(offset as u64, len, sink);
         }
@@ -902,20 +905,4 @@ impl DirentWriter<'_> {
         self.position = next;
         true
     }
-}
-
-/// Reads `len` bytes at `offset` past the page cache into a buffer and
-/// hands them to `sink`, as [`Inode::read_to`] does.
-fn read_direct_to(
-    inode: &Arc<dyn Inode>,
-    offset: u64,
-    len: usize,
-    sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
-) -> Result<usize> {
-    let mut buf = alloc::vec![0u8; len];
-    let read = inode.read_direct(offset, &mut buf)?;
-    if read == 0 {
-        return Ok(0);
-    }
-    sink(&buf[..read])
 }

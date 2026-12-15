@@ -261,10 +261,16 @@ pub trait Inode: Any + Send + Sync {
         None
     }
 
-    /// Reads up to `buf.len()` bytes at `offset` from the disk, past the
-    /// page cache, for `O_DIRECT`: what the cache holds changed reaches the
+    /// Reads up to `len` bytes at `offset` from the disk, past the page
+    /// cache, for `O_DIRECT`, and hands them to `sink` as
+    /// [`Inode::read_to`] does: what the cache holds changed reaches the
     /// disk first. Both are aligned as [`Inode::direct_alignment`] says.
-    fn read_direct(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
+    fn read_direct(
+        &self,
+        _offset: u64,
+        _len: usize,
+        _sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
         Err(Errno::EINVAL)
     }
 

@@ -1071,12 +1071,10 @@ impl Bounce {
         unsafe { core::ptr::write_bytes(self.ptr.as_ptr().add(pos), 0, len) };
     }
 
-    /// Copies the first `out.len()` bytes out, which a read or `zero`
-    /// filled.
-    fn copy_to(&self, out: &mut [u8]) {
-        assert!(out.len() <= self.layout.size());
+    /// Its bytes, all of which a read or `zero` filled.
+    fn bytes(&self) -> &[u8] {
         // SAFETY: as above.
-        unsafe { core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.as_mut_ptr(), out.len()) };
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size()) }
     }
 
     /// Adds `op` of `len` bytes at `pos` to `batch`, from `sector` on, in
@@ -1229,8 +1227,9 @@ struct Node {
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
     names: SpinLock<BTreeMap<Vec<u8>, Option<u32>>>,
-    /// Serializes the changes to the file's data and size.
-    io: Mutex<()>,
+    /// Serializes the changes to the file's data and size, and holds them
+    /// off while direct reads are on their way.
+    io: RwLock<()>,
     /// Shared mappings that may store to the file.
     writable_maps: AtomicUsize,
     /// A truncate to nothing cut contents, and no writer closed the file
@@ -1279,7 +1278,7 @@ impl Node {
             data_changed: AtomicU64::new(sequence),
             readahead: SpinLock::new(Readahead::default()),
             names: SpinLock::new(BTreeMap::new()),
-            io: Mutex::new(()),
+            io: RwLock::new(()),
             writable_maps: AtomicUsize::new(0),
             emptied: AtomicBool::new(false),
             file_caps: AtomicU8::new(FILE_CAPS_UNKNOWN),
@@ -2031,7 +2030,7 @@ impl Inode for Node {
         let now = now();
         if let Some(size) = attr.size {
             self.data()?;
-            let _io = self.io.lock();
+            let _io = self.io.write();
             let had_contents = self.size() > 0;
             self.truncate(size, now)?;
             if size == 0 && had_contents {
@@ -2097,7 +2096,7 @@ impl Inode for Node {
         self.data()?;
         self.shared.writable()?;
         self.shared.throttle(self);
-        let _io = self.io.lock();
+        let _io = self.io.write();
         let offset = match at {
             WriteAt::Offset(offset) => offset,
             WriteAt::End => self.size(),
@@ -2202,16 +2201,22 @@ impl Inode for Node {
     /// cache holds has reached them; holes and unwritten blocks read as
     /// zeros. Writers wait meanwhile, so a truncate cannot free the blocks
     /// under the read.
-    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> vfs::Result<usize> {
+    fn read_direct(
+        &self,
+        offset: u64,
+        len: usize,
+        sink: &mut dyn FnMut(&[u8]) -> vfs::Result<usize>,
+    ) -> vfs::Result<usize> {
         self.data()?;
-        let _io = self.io.lock();
+        let io = self.io.read();
         let size = self.size();
-        if offset >= size || buf.is_empty() {
+        if offset >= size || len == 0 {
             return Ok(0);
         }
-        let want = (buf.len() as u64).min(size - offset) as usize;
+        let want = (len as u64).min(size - offset) as usize;
         if self.raw().is_inline() {
-            return self.read_at(offset, &mut buf[..want]);
+            drop(io);
+            return self.read_to(offset, want, sink);
         }
         // Waits for writeback in flight too.
         self.write_back()?;
@@ -2226,9 +2231,10 @@ impl Inode for Node {
             let raw = self.raw();
             while at < end {
                 let index = at / PAGE;
-                let piece = ((index + 1) * PAGE).min(end) - at;
+                let run = fs.map(&raw, index).map_err(report)?;
+                let piece = (index + run.len).saturating_mul(PAGE).min(end) - at;
                 let pos = (at - offset) as usize;
-                match fs.map(&raw, index).map_err(report)?.physical {
+                match run.physical {
                     Some(block) => {
                         let sector = (block * PAGE + at % PAGE) / SECTOR_SIZE;
                         bounce.push(&mut batch, Op::Read, sector, pos, piece as usize)?;
@@ -2239,8 +2245,9 @@ impl Inode for Node {
             }
         }
         batch.submit().wait()?;
-        bounce.copy_to(&mut buf[..want]);
-        Ok(want)
+        // The memory `sink` copies to may be a mapping of this very file.
+        drop(io);
+        sink(&bounce.bytes()[..want])
     }
 
     /// Writes whole pages straight to the file's blocks: holes get blocks
@@ -2251,7 +2258,7 @@ impl Inode for Node {
     fn write_direct(&self, at: WriteAt, buf: &[u8]) -> vfs::Result<(usize, u64)> {
         self.data()?;
         self.shared.writable()?;
-        let io = self.io.lock();
+        let io = self.io.write();
         let offset = match at {
             WriteAt::Offset(offset) => offset,
             WriteAt::End => self.size(),
@@ -2393,7 +2400,7 @@ impl Inode for Node {
         self.data()?;
         self.shared.writable()?;
         self.shared.throttle(self);
-        let _io = self.io.lock();
+        let _io = self.io.write();
         if index >= self.file_pages() {
             return Err(Errno::ENXIO);
         }
@@ -2439,7 +2446,7 @@ impl Inode for Node {
         let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
         let now = now();
         {
-            let _io = self.io.lock();
+            let _io = self.io.write();
             self.uninline()?;
             let old_size = self.size();
             let pages = offset / PAGE..end.div_ceil(PAGE);
