@@ -11,8 +11,9 @@ use super::{
 use crate::{
     arch::{CurrentArch, User},
     exec, fs, inotify, kprintln,
+    mm::paging::MapError,
     percpu::CpuSet,
-    sched,
+    sched::{self, Task},
 };
 
 const INIT_PATH: &[u8] = b"/init";
@@ -26,21 +27,10 @@ pub fn start_init() {
     let vfs = fs::init();
     inotify::init();
     let number = pid::allocate().expect("no process has taken an id");
-    let birth = Birth {
-        parent: alloc::sync::Weak::new(),
-        exit_signal: None,
-        group: Group { pgid: 1, sid: 1 },
-        cred: Arc::new(Cred::root()),
-        personality: exec::HOST_PERSONALITY,
-        rlimits: limits::default_limits(),
-        signal_handlers: SignalHandlers::new(),
-    };
-    let process = Process::new(number.get(), birth);
-    debug_assert_eq!(process.pid(), 1);
-    process.publish();
+    debug_assert_eq!(number.get(), 1);
     let files = Arc::new(FdTable::new(vfs::DEFAULT_NOFILE));
     let fs_context = Arc::new(FsContext::new(vfs.root()));
-    let cred = process.cred();
+    let cred = Cred::root();
     let caller = Caller {
         fs: &fs_context,
         files: &files,
@@ -52,22 +42,50 @@ pub fn start_init() {
             return;
         }
     }
-    let thread = Thread::new(
-        process.pid(),
-        process.clone(),
-        cred,
-        Counted::new(0),
-        Resources::new(None, files, fs_context),
-        ThreadSignals::new(0, NO_ALTSTACK),
-        CurrentArch::new_user_context(),
-    );
-    match sched::new_user_task("init", thread, CpuSet::ALL, run_init) {
-        Ok(task) => {
+    match orphan(&number, files, fs_context, run_init) {
+        Ok((process, task)) => {
+            process.publish();
             process.threads.lock().push(task.clone());
             sched::wake(&task);
         }
         Err(err) => kprintln!("Epitaph init failed: no kernel stack: {err:?}"),
     }
+}
+
+/// A process of root's without a parent or an address space, that nothing
+/// finds until [`Process::publish`], and the task for its first thread,
+/// which runs `body` once it is in the process and woken.
+pub(crate) fn orphan(
+    number: &pid::NewPid,
+    files: Arc<FdTable>,
+    fs: Arc<FsContext>,
+    body: fn(),
+) -> Result<(Arc<Process>, Arc<Task>), MapError> {
+    let pid = number.get();
+    let birth = Birth {
+        parent: alloc::sync::Weak::new(),
+        exit_signal: None,
+        group: Group {
+            pgid: pid,
+            sid: pid,
+        },
+        cred: Arc::new(Cred::root()),
+        personality: exec::HOST_PERSONALITY,
+        rlimits: limits::default_limits(),
+        signal_handlers: SignalHandlers::new(),
+    };
+    let process = Process::new(pid, birth);
+    let thread = Thread::new(
+        pid,
+        process.clone(),
+        process.cred(),
+        Counted::new(0),
+        Resources::new(None, files, fs),
+        ThreadSignals::new(0, NO_ALTSTACK),
+        CurrentArch::new_user_context(),
+    );
+    let task = sched::new_user_task("init", thread, CpuSet::ALL, body)?;
+    Ok((process, task))
 }
 
 fn run_init() {

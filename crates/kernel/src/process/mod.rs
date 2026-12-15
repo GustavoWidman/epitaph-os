@@ -17,9 +17,9 @@ mod clone;
 mod cred;
 mod exec;
 mod exit;
-mod init;
+pub(crate) mod init;
 mod limits;
-mod membership;
+pub(crate) mod membership;
 pub mod pid;
 pub mod seccomp;
 pub mod signal;
@@ -170,7 +170,7 @@ pub fn group_exists(pgid: Pid, sid: Option<Pid>) -> bool {
 
 /// Forgets a reaped process: its pid no longer names anything, and its
 /// user has one thread less.
-fn release(process: &Process) {
+pub(crate) fn release(process: &Process) {
     PROCESSES.lock().remove(&process.pid);
     process.leave_group();
     drop(process.counted.lock().take());
