@@ -29,7 +29,7 @@ use super::{
 use crate::{
     arch::{CurrentArch, Platform},
     irq::{self, Handler},
-    kprintln,
+    kprintln, log,
     mm::{frame, PhysAddr},
     mmio,
     pci::Function,
@@ -86,7 +86,7 @@ pub fn matches(function: &Function) -> bool {
 pub fn probe(function: Function) {
     let address = function.address;
     if let Err(err) = setup(function) {
-        kprintln!("Epitaph nvme {address}: {err}");
+        log!(Error, "Epitaph nvme {address}: {err}");
     }
 }
 
@@ -239,7 +239,8 @@ fn setup(function: Function) -> Result<(), &'static str> {
             ordinal += 1;
             match nvme::namespace(admin.page()) {
                 Ok(found) => add_namespace(&controller, &identity, ordinal, id, &found),
-                Err(why) => kprintln!(
+                Err(why) => log!(
+                    Warning,
                     "Epitaph nvme{} ignores namespace {id}: {why}",
                     controller.index
                 ),
@@ -537,7 +538,8 @@ impl Controller {
     }
 
     fn report(&self, io: &Io, why: core::fmt::Arguments) {
-        kprintln!(
+        log!(
+            Error,
             "Epitaph nvme{}: {:?} of {} sectors at {} in namespace {} failed: {why}",
             self.index,
             io.request.op,
@@ -599,7 +601,7 @@ impl Controller {
 
     /// Fails every request there is and every one to come.
     fn give_up(&self, why: &str) {
-        kprintln!("Epitaph nvme{} is gone: {why}", self.index);
+        log!(Critical, "Epitaph nvme{} is gone: {why}", self.index);
         for queue in self.queues() {
             let failed: Vec<Io> = {
                 let mut queue = queue.lock();
@@ -626,7 +628,11 @@ impl Watched for Controller {
             }
         }
         if late {
-            kprintln!("Epitaph nvme{}: a command timed out; resetting", self.index);
+            log!(
+                Warning,
+                "Epitaph nvme{}: a command timed out; resetting",
+                self.index
+            );
             self.reset(expired);
         }
         self.queues()
@@ -734,7 +740,11 @@ impl Driver for Namespace {
         });
         match done {
             true => kprintln!("Epitaph nvme{} shut down", controller.index),
-            false => kprintln!("Epitaph nvme{} did not shut down in time", controller.index),
+            false => log!(
+                Warning,
+                "Epitaph nvme{} did not shut down in time",
+                controller.index
+            ),
         }
     }
 }

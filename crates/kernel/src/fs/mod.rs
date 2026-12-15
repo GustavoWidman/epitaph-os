@@ -22,7 +22,7 @@ use vfs::{
 use crate::{
     block, cgroup, dev, initrd,
     ipc::mqueue,
-    kprintln, locks,
+    locks, log,
     mm::{self, PhysAddr, PAGE_SIZE},
     namespace::CgroupNs,
     process, procfs, sysfs, time,
@@ -95,7 +95,7 @@ pub fn init() -> &'static Vfs {
         let host: Arc<dyn Host> = Arc::new(Kernel);
         let root = Tmpfs::new(ROOT_DEV, host.clone(), 0o755);
         if let Err(err) = unpack_initramfs(&root.root(), initrd::archive()) {
-            kprintln!("Epitaph initramfs unpack failed: {err}");
+            log!(Error, "Epitaph initramfs unpack failed: {err}");
         }
         // SAFETY: the archive was only read by the unpacking above.
         unsafe { initrd::release() };
@@ -103,7 +103,7 @@ pub fn init() -> &'static Vfs {
         crate::mm::frame::set_reclaim(ext4::reclaim);
         let vfs = Vfs::new(root, Arc::new(dev::Devices));
         if let Err(err) = mount_devfs(&vfs, host) {
-            kprintln!("Epitaph devfs mount failed: {err:?}");
+            log!(Error, "Epitaph devfs mount failed: {err:?}");
         }
         vfs
     })

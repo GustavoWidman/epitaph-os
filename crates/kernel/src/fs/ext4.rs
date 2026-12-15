@@ -77,7 +77,7 @@ use crate::{
         Batch, BlockDevice, Completion, Op, Segment, SECTOR_SIZE,
     },
     cgroup::memory::{self, Account},
-    kprintln,
+    log,
     mm::Row,
     process, sched,
     sync::{Mutex, MutexGuard, RwLock, SpinLock},
@@ -226,7 +226,7 @@ fn report(err: Error) -> Errno {
         err,
         Error::Io | Error::Corrupt(_) | Error::Checksum(_) | Error::Unsupported(_)
     ) {
-        kprintln!("Epitaph {err}");
+        log!(Error, "Epitaph {err}");
     }
     errno(err)
 }
@@ -632,7 +632,11 @@ impl Shared {
         for node in doomed {
             node.forget_dirty(0..u64::MAX);
             if let Err(err) = fs.release(node.ino, now()) {
-                kprintln!("Epitaph ext4: freeing inode {} failed: {err}", node.ino);
+                log!(
+                    Error,
+                    "Epitaph ext4: freeing inode {} failed: {err}",
+                    node.ino
+                );
             }
         }
     }
@@ -737,7 +741,8 @@ impl Shared {
         self.flusher.wake_all();
         if !self.read_only.load(Ordering::Relaxed) {
             if let Err(err) = self.close() {
-                kprintln!(
+                log!(
+                    Error,
                     "Epitaph ext4: unmounting {} failed: {err:?}",
                     self.device.name
                 );
@@ -789,7 +794,8 @@ fn flusher(shared: Arc<Shared>) {
             continue;
         }
         if let Err(err) = shared.sync() {
-            kprintln!(
+            log!(
+                Error,
                 "Epitaph ext4: commit on {} failed: {err:?}",
                 shared.device.name
             );
@@ -959,7 +965,8 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
     let stats = opened.stats();
     let bytes = stats.blocks.checked_mul(u64::from(stats.block_size));
     if bytes.is_none_or(|bytes| bytes > device.bytes()) {
-        kprintln!(
+        log!(
+            Error,
             "Epitaph ext4: {} blocks of {} bytes do not fit {}",
             stats.blocks,
             stats.block_size,
@@ -968,7 +975,8 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
         return Err(Errno::EINVAL);
     }
     if stats.block_size < device.disk.sector_size {
-        kprintln!(
+        log!(
+            Error,
             "Epitaph ext4: {} has {}-byte blocks on a disk of {}-byte ones",
             device.name,
             stats.block_size,
@@ -978,7 +986,8 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
     }
     let fs = if !read_only || (opened.needs_recovery() && !device.read_only()) {
         if stats.block_size != PAGE_SIZE as u32 && !read_only {
-            kprintln!(
+            log!(
+                Error,
                 "Epitaph ext4: {} has {}-byte blocks; only 4096-byte blocks mount read-write",
                 device.name,
                 stats.block_size
@@ -993,7 +1002,8 @@ fn open(device: &Arc<BlockDevice>, read_only: bool) -> Result<Filesystem<Source>
         fs
     } else {
         if opened.needs_recovery() {
-            kprintln!(
+            log!(
+                Warning,
                 "Epitaph ext4: {} needs journal recovery; reading it as it is on disk",
                 device.name
             );
@@ -1032,7 +1042,7 @@ fn start(
     });
     let root = Node::get(&shared, ROOT_INO)?;
     if root.raw().file_type() != ext4::FileType::Directory {
-        kprintln!("Epitaph ext4: the root is not a directory");
+        log!(Error, "Epitaph ext4: the root is not a directory");
         return Err(Errno::EUCLEAN);
     }
     let thread = shared.clone();
@@ -1259,7 +1269,8 @@ impl Writeback<'_> {
         drop(self.held);
         let data = self.result.and(written);
         if data.is_err() {
-            kprintln!(
+            log!(
+                Error,
                 "Epitaph ext4: writing file data to {} failed",
                 shared.device.name
             );
@@ -1746,7 +1757,8 @@ impl Node {
                     len: block_size as u32,
                 };
                 if let Err(err) = batch.read(physical * block_size / SECTOR_SIZE, segment) {
-                    kprintln!(
+                    log!(
+                        Error,
                         "Epitaph ext4: inode {} maps block {physical} past the device",
                         raw.ino
                     );

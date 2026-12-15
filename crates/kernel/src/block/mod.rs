@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use abi::Errno;
 use vfs::{Dev, Page};
 
-use crate::{kprintln, mm::PAGE_SIZE, sched::WaitQueue, sync::IrqSpinLock};
+use crate::{kprintln, log, mm::PAGE_SIZE, sched::WaitQueue, sync::IrqSpinLock};
 
 pub use cache::Cache;
 pub use file::BlockFile;
@@ -648,7 +648,11 @@ fn partitions(whole: &Arc<BlockDevice>, numbers: &Numbers) -> Vec<Arc<BlockDevic
         Ok(Some(found)) => found,
         Ok(None) => return Vec::new(),
         Err(err) => {
-            kprintln!("Epitaph disk {} has an unreadable GPT: {err:?}", whole.name);
+            log!(
+                Warning,
+                "Epitaph disk {} has an unreadable GPT: {err:?}",
+                whole.name
+            );
             return Vec::new();
         }
     };
@@ -683,7 +687,11 @@ pub fn shut_down() {
     disks.retain(|device| device.is_whole());
     for disk in &disks {
         if let Err(err) = disk.flush() {
-            kprintln!("Epitaph disk {}: the last flush failed: {err:?}", disk.name);
+            log!(
+                Error,
+                "Epitaph disk {}: the last flush failed: {err:?}",
+                disk.name
+            );
         }
     }
     for disk in &disks {

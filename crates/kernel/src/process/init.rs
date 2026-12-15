@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     arch::{CurrentArch, User},
-    exec, fs, inotify, kprintln,
+    exec, fs, inotify, log,
     mm::paging::MapError,
     namespace::{Identity, Namespaces},
     percpu::CpuSet,
@@ -39,7 +39,10 @@ pub fn start_init() {
     };
     for _ in 0..3 {
         if let Err(err) = vfs.openat(&caller, AT_FDCWD, b"/dev/console", OpenFlags::O_RDWR, 0) {
-            kprintln!("Epitaph init failed: cannot open /dev/console: {err:?}");
+            log!(
+                Emergency,
+                "Epitaph init failed: cannot open /dev/console: {err:?}"
+            );
             return;
         }
     }
@@ -50,7 +53,7 @@ pub fn start_init() {
             process.threads.lock().push(task.clone());
             sched::wake(&task);
         }
-        Err(err) => kprintln!("Epitaph init failed: no kernel stack: {err:?}"),
+        Err(err) => log!(Emergency, "Epitaph init failed: no kernel stack: {err:?}"),
     }
 }
 
@@ -99,7 +102,7 @@ fn run_init() {
     let argv: Vec<Vec<u8>> = vec![INIT_PATH.to_vec()];
     let envp: Vec<Vec<u8>> = INIT_ENV.iter().map(|var| var.to_vec()).collect();
     if let Err(err) = super::execve(INIT_PATH, argv, envp, frame) {
-        kprintln!("Epitaph init failed: cannot run /init: {err:?}");
+        log!(Emergency, "Epitaph init failed: cannot run /init: {err:?}");
         exit_thread(ExitStatus::Exited(127));
     }
     crate::trap::return_to_user(frame);

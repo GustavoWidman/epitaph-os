@@ -15,7 +15,7 @@ use virtio::{fill_indirect, Descriptor, Segment as Buffer};
 use super::{Disk, Driver, Features, Kind, Limits, Op, Request};
 use crate::{
     irq::{self, Handler},
-    kprintln,
+    log,
     pci::Function,
     percpu,
     sync::IrqSpinLock,
@@ -111,7 +111,7 @@ struct Blk {
 pub fn probe(function: Function) {
     let address = function.address;
     if let Err(err) = setup(function) {
-        kprintln!("Epitaph virtio-blk {address}: {err}");
+        log!(Error, "Epitaph virtio-blk {address}: {err}");
     }
 }
 

@@ -4,7 +4,7 @@
 use crate::{
     acpi::Fadt,
     arch::{Arch, CurrentArch, Platform},
-    kprintln,
+    log,
     sync::IrqSpinLock,
 };
 
@@ -19,7 +19,10 @@ static FADT: IrqSpinLock<Fadt> = IrqSpinLock::new(Fadt {
 pub fn init(rsdp: u64) {
     match Fadt::read(rsdp) {
         Ok(fadt) => *FADT.lock() = fadt,
-        Err(err) => kprintln!("Epitaph cannot power off: cannot read the ACPI FADT: {err:?}"),
+        Err(err) => log!(
+            Warning,
+            "Epitaph cannot power off: cannot read the ACPI FADT: {err:?}"
+        ),
     }
 }
 

@@ -5,7 +5,7 @@ use core::time::Duration;
 
 use super::{jitter, reseed, seeded, virtio_rng};
 use crate::{
-    kprintln, sched,
+    log, sched,
     sched::timer::{self, Expiry, TimerKey},
     time::{self, Instant},
 };
@@ -42,7 +42,10 @@ pub fn start() {
     timer::arm(next(), Arc::new(Reseed));
     if !seeded() {
         if let Err(err) = sched::spawn("random", jitter::gather) {
-            kprintln!("Epitaph random: cannot start the thread that gathers a seed: {err:?}");
+            log!(
+                Warning,
+                "Epitaph random: cannot start the thread that gathers a seed: {err:?}"
+            );
         }
     }
 }

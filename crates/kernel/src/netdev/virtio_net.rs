@@ -43,7 +43,7 @@ use virtio::{fill_indirect, Descriptor, Segment};
 use super::{Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU};
 use crate::{
     irq::{self, Handler},
-    kprintln, mm,
+    kprintln, log, mm,
     pci::Function,
     percpu::{self, CpuSet},
     random,
@@ -201,7 +201,7 @@ struct Net {
 pub fn probe(function: Function) {
     let address = function.address;
     if let Err(err) = setup(function) {
-        kprintln!("Epitaph virtio-net {address}: {err}");
+        log!(Error, "Epitaph virtio-net {address}: {err}");
     }
 }
 
@@ -840,7 +840,8 @@ impl Device for Net {
         let promisc = self.command(CTRL_RX, CTRL_RX_PROMISC, &[u8::from(promiscuous)]);
         let allmulti = self.command(CTRL_RX, CTRL_RX_ALLMULTI, &[1]);
         if let Err(err) = promisc.and(allmulti) {
-            kprintln!(
+            log!(
+                Warning,
                 "Epitaph virtio-net {}: {err}",
                 self.transport.function.address
             );

@@ -13,7 +13,7 @@ use super::{
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
     ExitStatus, Life, Process,
 };
-use crate::{futex, kprintln, mm::user, sched, terminal::job};
+use crate::{futex, log, mm::user, sched, terminal::job};
 
 /// `exit_group`: ends every thread of the calling process. The process
 /// ends with `status` unless it is already ending with another.
@@ -151,7 +151,7 @@ impl Process {
 /// terminal up if it led a session, and tells the parent.
 fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     if process.pid == 1 {
-        kprintln!("Epitaph init exited status={status}");
+        log!(Emergency, "Epitaph init exited status={status}");
     }
     // The timer holds the process until it is taken back.
     process.set_alarm(Setting::default());
