@@ -1,4 +1,7 @@
-use crate::arch::{Arch, CurrentArch};
+use crate::{
+    arch::{Arch, CurrentArch},
+    calls::Stop,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExceptionKind {
@@ -7,6 +10,7 @@ pub enum ExceptionKind {
     UndefinedInstruction,
     GeneralProtection,
     DoubleFault,
+    StackOverflow,
     Unknown,
 }
 
@@ -18,6 +22,7 @@ impl ExceptionKind {
             Self::UndefinedInstruction => "undefined_instruction",
             Self::GeneralProtection => "general_protection",
             Self::DoubleFault => "double_fault",
+            Self::StackOverflow => "stack_overflow",
             Self::Unknown => "unknown",
         }
     }
@@ -28,6 +33,10 @@ pub struct ExceptionContext {
     pub kind: ExceptionKind,
     pub faulting_address: Option<usize>,
     pub instruction_pointer: Option<usize>,
+    /// The stack pointer at the exception, and the link register on a
+    /// machine with one.
+    pub stack_pointer: Option<usize>,
+    pub link_register: Option<usize>,
 }
 
 impl ExceptionContext {
@@ -36,6 +45,8 @@ impl ExceptionContext {
             kind,
             faulting_address: None,
             instruction_pointer: None,
+            stack_pointer: None,
+            link_register: None,
         }
     }
 }
@@ -80,6 +91,14 @@ impl SerialExceptionSink {
         CurrentArch::serial().write_str("Epitaph ");
         write_report();
         CurrentArch::serial().write_str("\r\n");
+        if let Some(stack_pointer) = context.stack_pointer {
+            let stop = Stop {
+                at: context.instruction_pointer,
+                link: context.link_register,
+                stack_pointer,
+            };
+            stop.print();
+        }
         #[cfg(feature = "ktest")]
         crate::test::abort_on_exception(&write_report);
         #[cfg(not(feature = "ktest"))]

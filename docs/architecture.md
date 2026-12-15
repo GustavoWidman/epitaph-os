@@ -122,6 +122,8 @@ A break on the serial line followed within 5 seconds by `t` has the kernel list 
 
 The kernel is built without frame pointers or unwind tables, so a stack is read by the `backtrace` crate: it goes through every word from the saved stack pointer up and keeps those that point into the kernel's code right after a call instruction. That finds every real return address, and some that an earlier, deeper call left behind. A name in such a list that does not fit between its neighbours is one of those.
 
+A panic or an exception in kernel code that stops the kernel is followed by a line `Epitaph stopped at 0x… in 0x…` with the instruction, if one failed, and the calls on the stack. A kernel stack has an unmapped page on each side, so one that overflows faults, and the fault has no stack to be handled on. On `x86_64` that raises a double fault, which has a stack of its own per CPU. On `aarch64` the vector asks the MMU with `at s1e1w` whether the stack can take the exception's frame, and otherwise moves to a stack that all CPUs share, which the first one to overflow keeps. Either way the report is `exception kind=stack_overflow` with the faulting address and the calls that filled the stack.
+
 The kernel prints addresses only. xtask names them from the ELF, as [testing.md](testing.md) describes. The serial interrupt goes to the boot CPU alone, so a boot CPU stuck with interrupts masked lists nothing, and what xtask reads of the CPUs from outside is all there is.
 
 ## Processes

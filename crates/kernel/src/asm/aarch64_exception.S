@@ -2,6 +2,7 @@
 .arch_extension simd
 .extern aarch64_current_el_sync_entry
 .extern aarch64_kernel_sync_entry
+.extern aarch64_stack_overflow_entry
 .extern aarch64_unhandled_exception_entry
 .extern aarch64_irq_entry
 .extern aarch64_el0_sync_entry
@@ -118,7 +119,19 @@ aarch64_return_to_el1:
 // A synchronous exception taken at EL1 on SP_EL1. Saves what the call may
 // clobber, plus ELR and SPSR, in the layout of `uaccess::KernelFrame`, so
 // that a fault in a user-access routine can resume at its fixup.
+//
+// A stack that ran into the unmapped page below it cannot take the frame,
+// and storing there would raise the same exception without end, so the
+// address translation instruction asks first. SP_EL0 is free to hold x0
+// meanwhile: the user's is in the `TrapFrame`.
 aarch64_kernel_sync:
+    msr sp_el0, x0
+    sub x0, sp, #176
+    at s1e1w, x0
+    isb
+    mrs x0, par_el1
+    tbnz x0, #0, aarch64_stack_overflow
+    mrs x0, sp_el0
     sub sp, sp, #176
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
@@ -136,6 +149,34 @@ aarch64_kernel_sync:
     mov x0, sp
     bl aarch64_kernel_sync_entry
     b aarch64_return_to_el1
+
+// Reports an overflow from a stack all CPUs share. The first to get here
+// has it, and any other stops.
+aarch64_stack_overflow:
+    adrp x1, overflow_stack_taken
+    add x1, x1, :lo12:overflow_stack_taken
+    mov w2, #1
+1:  ldaxr w0, [x1]
+    cbnz w0, 2f
+    stxr w0, w2, [x1]
+    cbnz w0, 1b
+    mov x0, sp
+    mov x1, x30
+    mrs x2, elr_el1
+    adrp x3, overflow_stack_top
+    add x3, x3, :lo12:overflow_stack_top
+    mov sp, x3
+    bl aarch64_stack_overflow_entry
+2:  wfe
+    b 2b
+
+.section .bss.overflow_stack, "aw", %nobits
+.balign 16
+.skip 16384
+overflow_stack_top:
+overflow_stack_taken:
+    .skip 4
+.text
 
 // An exception from EL0 lands on SP_EL1, the top of the task's kernel
 // stack, and saves the whole user register file there.

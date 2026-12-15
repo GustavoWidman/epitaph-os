@@ -17,20 +17,16 @@ use core::{
     sync::atomic::Ordering,
 };
 
-use backtrace::Text;
-
 use super::{State, Task};
 use crate::{
-    arch::{Context, CurrentArch, TrapFrame},
+    arch::TrapFrame,
+    calls,
     mm::{stack::TASK_STACK_PAGES, PAGE_SIZE},
     percpu::{self, PerCpu},
     process::{self, Held},
     sync::IrqSpinLock,
     time,
 };
-
-/// The most calls shown for one task.
-const MAX_CALLS: usize = 48;
 
 /// The kernel threads that have not ended.
 static KERNEL_THREADS: IrqSpinLock<Vec<Weak<Task>>> = IrqSpinLock::new(Vec::new());
@@ -128,32 +124,8 @@ fn write_task(out: &mut dyn Write, task: &Task) -> fmt::Result {
         State::Dead => "dead",
     };
     write!(out, " {state} on cpu {}", task.cpu())?;
-    let text = text();
-    let mut calls = text.calls(stack(task));
-    if let Some(first) = calls.next() {
-        write!(out, " in")?;
-        for call in core::iter::once(first).chain(calls.take(MAX_CALLS - 1)) {
-            write!(out, " {call:#x}")?;
-        }
-    }
+    calls::write(out, stack(task))?;
     writeln!(out)
-}
-
-/// The kernel's code.
-fn text() -> Text<'static> {
-    extern "C" {
-        static __text_start: u8;
-        static __text_end: u8;
-    }
-    let start = &raw const __text_start;
-    let len = (&raw const __text_end).addr() - start.addr();
-    Text {
-        machine: CurrentArch::MACHINE,
-        base: start.addr() as u64,
-        // SAFETY: the linker script puts both around the kernel's code,
-        // which stays mapped and never changes.
-        bytes: unsafe { core::slice::from_raw_parts(start, len) },
-    }
 }
 
 /// The words on the kernel stack of a task that is switched out, from where

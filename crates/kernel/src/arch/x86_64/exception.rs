@@ -9,7 +9,7 @@ use crate::arch::{contract::exception as contract, Arch};
 use crate::exception::{
     write_u64_hex, ExceptionContext, ExceptionKind, RawExceptionMetadata, SerialExceptionSink,
 };
-use crate::mm::user::Access;
+use crate::mm::{paging, user::Access, VirtAddr, PAGE_SIZE};
 use crate::process::signal;
 
 use super::{
@@ -201,6 +201,7 @@ fn report_kernel_exception(frame: &TrapFrame) -> ! {
         context.faulting_address = Some(read_cr2() as usize);
     }
     context.instruction_pointer = Some(adjusted_instruction_pointer(vector, frame.rip) as usize);
+    context.stack_pointer = Some(frame.rsp as usize);
     let metadata = X86ExceptionMetadata {
         vector,
         error_code: error_code_for_vector(vector, frame.error_code),
@@ -218,15 +219,27 @@ extern "C" fn x86_64_exception_entry(
     let frame = unsafe { &mut *frame };
     let vector = vector as u8;
     let mut context = ExceptionContext::new(Exceptions.classify(vector));
-    if vector == PAGE_FAULT_VECTOR {
+    if vector == DOUBLE_FAULT_VECTOR && is_stack_overflow(read_cr2(), frame.rsp) {
+        context.kind = ExceptionKind::StackOverflow;
         context.faulting_address = Some(read_cr2() as usize);
     }
-    context.instruction_pointer = Some(adjusted_instruction_pointer(vector, frame.rip) as usize);
+    context.instruction_pointer = Some(frame.rip as usize);
+    context.stack_pointer = Some(frame.rsp as usize);
     let metadata = X86ExceptionMetadata {
         vector,
         error_code: error_code_for_vector(vector, error_code),
     };
     SerialExceptionSink::new().handle_with_metadata(&context, &metadata)
+}
+
+/// Whether a double fault came from a stack that ran into the unmapped page
+/// below it. The access that faults there, at `fault`, pushes no frame for
+/// its page fault on the same stack, which raises the double fault. A
+/// function touches each page of its frame in turn, so `fault` lies within
+/// a page of the stack pointer.
+fn is_stack_overflow(fault: u64, stack_pointer: u64) -> bool {
+    fault.abs_diff(stack_pointer) <= PAGE_SIZE as u64
+        && !paging::is_mapped(paging::kernel_root(), VirtAddr::new(fault))
 }
 
 fn read_cr2() -> u64 {

@@ -7,6 +7,7 @@ extern crate std;
 pub mod acpi;
 pub mod arch;
 pub mod block;
+mod calls;
 pub mod cmdline;
 pub mod console;
 pub mod dev;
@@ -151,6 +152,7 @@ fn probe_devices() {
 pub fn panic(info: &PanicInfo<'_>) -> ! {
     let panic = Panic(info);
     console::print_unlocked(format_args!("Epitaph panic: {panic}\n"));
+    calls::Stop::here().print();
     #[cfg(feature = "ktest")]
     test::abort_on_panic(&panic);
     #[cfg(not(feature = "ktest"))]
