@@ -1,4 +1,5 @@
 use alloc::{vec, vec::Vec};
+use core::sync::atomic::Ordering;
 
 use abi::Errno;
 
@@ -6,10 +7,10 @@ use super::{check, Test, TestResult};
 use crate::mm::{
     self,
     user::{
-        layout::STACK_GUARD, Access, AddressSpace, Backing, Fault, Placement, Protection, Sharing,
-        Traits, VmaName,
+        layout::{Layout, RANDOM_BITS, RANDOM_BITS_RANGE, STACK_GUARD, STACK_LIMIT},
+        Access, AddressSpace, Backing, Fault, Placement, Protection, Sharing, Traits, VmaName,
     },
-    VirtAddr, PAGE_SIZE,
+    VirtAddr, PAGE_SIZE, USER_END,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
@@ -22,6 +23,7 @@ pub(super) const TESTS: &[Test] = &[
     ("brk", || in_new_space(brk)),
     ("copies", || in_new_space(copies)),
     ("stack_guard", || in_new_space(stack_guard)),
+    ("layouts", layouts),
     ("fork", fork),
     ("returns_memory", returns_memory),
     ("cow_returns_memory", cow_returns_memory),
@@ -393,6 +395,30 @@ fn stack_guard(space: &mut AddressSpace) -> TestResult {
             .map_err(|_| "could not unmap")?;
     }
     Ok(())
+}
+
+/// Every program has room for its stack and for its mappings, however random
+/// their places.
+fn layouts() -> TestResult {
+    const TIB: u64 = 1 << 40;
+    let bits = RANDOM_BITS.load(Ordering::Relaxed);
+    let mut result = Ok(());
+    for bits in [*RANDOM_BITS_RANGE.start(), *RANDOM_BITS_RANGE.end()] {
+        RANDOM_BITS.store(bits, Ordering::Relaxed);
+        for limit in [0, STACK_LIMIT, 1 << 30, 1 << 45, u64::MAX] {
+            for _ in 0..100 {
+                let layout = Layout::new(limit);
+                let room = layout.stack_top - layout.mmap_top;
+                let fits = room >= limit.min(USER_END / 4 * 3)
+                    && layout.stack_top < USER_END
+                    && layout.mmap_top > 8 * TIB
+                    && layout.program + layout.before_heap < USER_END - 8 * TIB;
+                result = result.and(check(fits, "a layout leaves too little room"));
+            }
+        }
+    }
+    RANDOM_BITS.store(bits, Ordering::Relaxed);
+    result
 }
 
 fn fork() -> TestResult {

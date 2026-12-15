@@ -41,12 +41,12 @@ pub(super) fn build(
     if program.executable_stack {
         protection = protection.union(Protection::EXEC);
     }
-    let top = args.layout.stack_top;
+    let (top, below_strings) = (args.layout.stack_top, args.layout.below_strings);
     let strings = [args.path].into_iter().chain(args.argv.iter().copied());
     let strings = strings.chain(args.envp.iter().copied());
     let strings: u64 = strings.map(|string| string.len() as u64 + 1).sum();
     let pointers = 8 * (args.argv.len() + args.envp.len()) as u64;
-    let used = strings + pointers + OTHERS;
+    let used = strings + below_strings + pointers + OTHERS;
     let size = (used + SPARE).min(args.stack_limit).max(used);
     let size = page_ceil(size).ok_or(Errno::E2BIG)?;
     let start = VirtAddr::new(top.checked_sub(size).ok_or(Errno::E2BIG)?);
@@ -69,6 +69,7 @@ pub(super) fn build(
     let image = stack.space.image_mut();
     image.args = arg_start..env_start;
     image.env = env_start..execfn;
+    stack.top -= below_strings;
     let platform = stack.push_string(platform(program.personality))?;
     let mut random_bytes = [0u8; 16];
     random::fill(&mut random_bytes);

@@ -132,7 +132,8 @@ pub fn load(
         }
         None => None,
     };
-    address_space.init_brk(program.end);
+    let heap = program.end.as_u64() + args.layout.before_heap;
+    address_space.init_brk(VirtAddr::new(heap));
 
     crate::vdso::map(&mut address_space)?;
     let stack_pointer = stack::build(&mut address_space, &program, interpreter.as_ref(), args)?;

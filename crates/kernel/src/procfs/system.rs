@@ -5,6 +5,7 @@
 use alloc::{format, string::String};
 use core::{
     fmt::Write,
+    ops::RangeInclusive,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -17,7 +18,9 @@ use crate::profile;
 use crate::{
     block, cgroup,
     fs::{self, devpts},
-    inet, locks, mm, netdev, percpu,
+    inet, locks,
+    mm::{self, user::layout},
+    netdev, percpu,
     process::{self, pid::PID_MAX},
     random::{self, NEEDED},
     sched,
@@ -166,6 +169,13 @@ static SYS_KERNEL: Table = Table {
         ("pid_max", Entry::File(|| line(PID_MAX as u64))),
         ("pty", Entry::Dir(&SYS_KERNEL_PTY)),
         ("random", Entry::Dir(&SYS_KERNEL_RANDOM)),
+        (
+            "randomize_va_space",
+            Entry::Control(
+                || limit(&layout::RANDOMIZE),
+                |text| set_limit(&layout::RANDOMIZE, text),
+            ),
+        ),
         ("threads-max", Entry::File(|| line(65536))),
         ("version", Entry::File(|| text(VERSION))),
     ],
@@ -206,6 +216,14 @@ static SYS_VM: Table = Table {
             Entry::Control(
                 || line(mm::user::MAP_COUNT.load(Ordering::Relaxed) as u64),
                 set_map_count,
+            ),
+        ),
+        ("mmap_min_addr", Entry::File(|| line(mm::user::MMAP_MIN))),
+        (
+            "mmap_rnd_bits",
+            Entry::Control(
+                || limit(&layout::RANDOM_BITS),
+                |text| set_within(&layout::RANDOM_BITS, layout::RANDOM_BITS_RANGE, text),
             ),
         ),
         ("overcommit_memory", Entry::File(|| line(0))),
@@ -266,9 +284,14 @@ fn limit(limit: &AtomicU32) -> String {
 
 /// Sets `limit` to the number in `text`, which Linux keeps in an `int`.
 fn set_limit(limit: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
+    set_within(limit, 0..=i32::MAX as u32, text)
+}
+
+/// Sets `limit` to the number in `text`, which has to be in `range`.
+fn set_within(limit: &AtomicU32, range: RangeInclusive<u32>, text: &[u8]) -> vfs::Result<()> {
     let number = core::str::from_utf8(text).ok().map(str::trim);
     let number = number.and_then(|number| number.parse::<u32>().ok());
-    let number = number.filter(|&number| number <= i32::MAX as u32);
+    let number = number.filter(|number| range.contains(number));
     limit.store(number.ok_or(abi::Errno::EINVAL)?, Ordering::Relaxed);
     Ok(())
 }
