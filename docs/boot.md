@@ -14,7 +14,7 @@ The image layout is:
 - `/loader/loader.conf`
 - `/loader/entries/epitaph.conf`
 
-An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The kernel takes nothing from it. `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`). `/init` of `cargo xtask run`'s images reads `TERM=` and `terminal=ROWSxCOLUMNS`, the type and the size of the terminal xtask runs on.
+An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The kernel takes `panic=` from it, the seconds from a panic to a reset, and the options of [its log](architecture.md#the-kernels-log). `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`). `/init` of `cargo xtask run`'s images reads `TERM=` and `terminal=ROWSxCOLUMNS`, the type and the size of the terminal xtask runs on.
 
 ## Loader handoff
 
