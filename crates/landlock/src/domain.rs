@@ -103,6 +103,13 @@ impl Domain {
         }
     }
 
+    /// Whether the domain limits the TCP ports that `right` is about.
+    pub fn handles_port(&self, right: Net) -> bool {
+        self.0
+            .iter()
+            .any(|layer| layer.handled.net.intersects(right))
+    }
+
     /// Whether every layer allows `right` on the TCP port `port`.
     pub fn allows_port(&self, right: Net, port: u16) -> bool {
         self.0.iter().all(|layer| {
