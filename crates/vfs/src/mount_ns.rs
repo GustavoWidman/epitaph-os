@@ -440,6 +440,19 @@ impl MountNs {
         }
     }
 
+    /// `EINVAL` if `at` is no root of a mount here, or of one that must stay.
+    pub fn may_unmount(&self, at: &Path) -> Result<()> {
+        if !at.is_mount_root() {
+            return Err(Errno::EINVAL);
+        }
+        let at = cover(at.clone());
+        self.check(&at)?;
+        match at.mount.is_locked() {
+            true => Err(Errno::EINVAL),
+            false => Ok(()),
+        }
+    }
+
     /// `umount2`: takes the mount whose root is `at` out of the tree, and
     /// what hears of it out of the others. Fails with `EINVAL` if `at` is no
     /// mount's root, is the root of the tree or must stay, and with `EBUSY`
@@ -449,11 +462,8 @@ impl MountNs {
     /// mounts inside it, and the filesystem learns it is unmounted once the
     /// last place in it goes.
     pub fn unmount(&self, at: Path, detach: bool) -> Result<()> {
-        if !at.is_mount_root() {
-            return Err(Errno::EINVAL);
-        }
+        self.may_unmount(&at)?;
         let at = cover(at);
-        self.check(&at)?;
         let mut gone = Gone::default();
         {
             let _tree = TREE.lock();
