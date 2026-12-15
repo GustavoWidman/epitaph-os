@@ -71,6 +71,8 @@ Each boot reports `boot::<image>`: it passes when the boot ended the way it shou
 
 An Epitaph boot that fails because nothing moves any more, for the silence, the missing power-off or the timeout, is looked into before it is killed. xtask stops the machine through QEMU's gdbstub, reads the registers and the stack of each CPU, then lets it run, sends a break and `t` down the serial line, and collects the kernel's [list of its tasks](architecture.md#looking-into-a-hung-machine). The log ends with the report: the calls each CPU was in, innermost first, the calls each task sleeps in, and all registers. The summary adds a line for each CPU to the tail:
 
+One Linux boot in some hundreds on an emulated x86_64 loses a CPU's timer interrupt, after which everything that sleeps on that CPU sleeps for good, and Linux prints `Possible timer handling issue on cpu=`. xtask boots it once more, says so, and keeps the first log as `<boot>.lost-timer.log`.
+
 ```
 CPU 2 in the kernel with interrupts masked: kernel::test::sched::wedge::hold_forever at crates/kernel/src/test/sched.rs:87:13
 CPU 3 in the kernel with interrupts masked: kernel::sync::IrqSpinLock<T>::lock at crates/kernel/src/sync.rs:51:17
