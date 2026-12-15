@@ -1,6 +1,6 @@
-//! `/dev/null` and `/dev/zero`.
+//! `/dev/null`, `/dev/zero` and `/dev/full`.
 
-use vfs::{FileOps, OpenFile, PollEvents};
+use vfs::{Errno, FileOps, OpenFile, PollEvents};
 
 use super::in_pieces;
 use crate::mm::PAGE_SIZE;
@@ -28,7 +28,10 @@ impl FileOps for Null {
     }
 }
 
-pub struct Zero;
+/// `/dev/zero`, and `/dev/full`, which has no room for what is written.
+pub struct Zero {
+    pub full: bool,
+}
 
 /// What `/dev/zero` hands a reader a piece at a time.
 static ZEROES: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
@@ -54,6 +57,9 @@ impl FileOps for Zero {
     }
 
     fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
+        if self.full {
+            return Err(Errno::ENOSPC);
+        }
         Ok(buf.len())
     }
 

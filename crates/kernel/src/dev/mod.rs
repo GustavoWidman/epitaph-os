@@ -24,11 +24,12 @@ pub struct Node {
 
 const NULL: Dev = Dev::new(1, 3);
 const ZERO: Dev = Dev::new(1, 5);
+const FULL: Dev = Dev::new(1, 7);
 const RANDOM: Dev = Dev::new(1, 8);
 const URANDOM: Dev = Dev::new(1, 9);
 const TTY: Dev = Dev::new(5, 0);
 
-pub const NODES: [Node; 7] = [
+pub const NODES: [Node; 8] = [
     Node {
         name: b"console",
         dev: console::DEV,
@@ -52,6 +53,11 @@ pub const NODES: [Node; 7] = [
     Node {
         name: b"zero",
         dev: ZERO,
+        perm: 0o666,
+    },
+    Node {
+        name: b"full",
+        dev: FULL,
         perm: 0o666,
     },
     Node {
@@ -105,7 +111,7 @@ impl SpecialFiles for Devices {
     ) -> vfs::Result<Arc<dyn FileOps>> {
         Ok(match rdev {
             NULL => Arc::new(mem::Null),
-            ZERO => Arc::new(mem::Zero),
+            ZERO | FULL => Arc::new(mem::Zero { full: rdev == FULL }),
             RANDOM | URANDOM => Arc::new(random::Random {
                 waits: rdev == RANDOM,
             }),
