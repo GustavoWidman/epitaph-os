@@ -6,9 +6,10 @@ pub(crate) mod random;
 use alloc::sync::Arc;
 
 use abi::OpenFlags;
-use vfs::{Dev, Errno, FileOps, Path, SpecialFiles};
+use vfs::{AccessMode, Dev, Errno, FileOps, Path, SpecialFiles};
 
 use crate::{
+    log::kmsg::Kmsg,
     mm::PAGE_SIZE,
     process::signal,
     sched,
@@ -27,9 +28,10 @@ const ZERO: Dev = Dev::new(1, 5);
 const FULL: Dev = Dev::new(1, 7);
 const RANDOM: Dev = Dev::new(1, 8);
 const URANDOM: Dev = Dev::new(1, 9);
+const KMSG: Dev = Dev::new(1, 11);
 const TTY: Dev = Dev::new(5, 0);
 
-pub const NODES: [Node; 8] = [
+pub const NODES: [Node; 9] = [
     Node {
         name: b"console",
         dev: console::DEV,
@@ -69,6 +71,11 @@ pub const NODES: [Node; 8] = [
         name: b"urandom",
         dev: URANDOM,
         perm: 0o666,
+    },
+    Node {
+        name: b"kmsg",
+        dev: KMSG,
+        perm: 0o644,
     },
 ];
 
@@ -115,6 +122,7 @@ impl SpecialFiles for Devices {
             RANDOM | URANDOM => Arc::new(random::Random {
                 waits: rdev == RANDOM,
             }),
+            KMSG => Arc::new(Kmsg::open(AccessMode::from_flags(flags)?)?),
             TTY => {
                 let terminal = job::controlling().ok_or(Errno::ENXIO)?;
                 Arc::new(TerminalFile::open(terminal, flags, true)?)

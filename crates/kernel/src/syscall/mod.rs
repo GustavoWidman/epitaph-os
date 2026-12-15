@@ -30,6 +30,7 @@ mod sched;
 mod seccomp;
 mod signal;
 mod splice;
+mod syslog;
 mod system;
 mod time;
 mod timers;
@@ -43,7 +44,7 @@ use self::{attr::XattrTarget, remote::Direction};
 
 use crate::{
     arch::{TrapFrame, UserFrame},
-    kprintln,
+    log,
     process::{current, seccomp::Mode, Restart},
     profile::{self, Work},
 };
@@ -183,7 +184,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::msync => mm::msync(a0, a1, a2 as u32),
         Sysno::personality => process::personality(a0 as u32),
         Sysno::kcmp => kcmp::kcmp(a0 as i32, a1 as i32, a2 as u32, a3, a4),
-        Sysno::syslog => system::syslog(a0 as i32, a1, a2 as i32),
+        Sysno::syslog => syslog::syslog(a0 as i32, a1, a2 as i32),
         Sysno::uname => system::uname(personality, a0),
         Sysno::sethostname => system::set_name(|uts| &uts.host, a0, a1 as i32),
         Sysno::setdomainname => system::set_name(|uts| &uts.domain, a0, a1 as i32),
@@ -375,13 +376,20 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
     }
 }
 
-/// Fails with `ENOSYS` and names the call on the console the first time.
+/// Fails with `ENOSYS` and names the call in the log the first time.
 fn unimplemented(sysno: Sysno) -> Result {
     static REPORTED: [AtomicU64; Sysno::COUNT.div_ceil(64)] =
         [const { AtomicU64::new(0) }; Sysno::COUNT.div_ceil(64)];
     let (word, bit) = (sysno as usize / 64, 1u64 << (sysno as usize % 64));
     if REPORTED[word].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        kprintln!("Epitaph syscall unimplemented {}", sysno.name());
+        let thread = current();
+        let comm = thread.thread().comm();
+        log!(
+            Debug,
+            "Epitaph syscall unimplemented {} of {}",
+            sysno.name(),
+            alloc::string::String::from_utf8_lossy(&comm)
+        );
     }
     Err(Errno::ENOSYS)
 }

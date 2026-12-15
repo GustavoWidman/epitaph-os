@@ -26,11 +26,16 @@ pub fn get() -> &'static [u8] {
     unsafe { slice::from_raw_parts(start.as_ptr(), LEN.load(Ordering::Relaxed) as usize) }
 }
 
+/// What it says, up to `--`, after which it is for `/init` alone.
+pub fn options() -> impl Iterator<Item = &'static str> {
+    let text = core::str::from_utf8(get()).unwrap_or_default();
+    text.split_whitespace().take_while(|&option| option != "--")
+}
+
 /// What follows `<key>=` the last time it is there.
 pub fn value(key: &str) -> Option<&'static str> {
-    let options = core::str::from_utf8(get()).ok()?.split_whitespace();
-    options
+    options()
         .filter_map(|option| option.split_once('='))
         .filter_map(|(name, value)| (name == key).then_some(value))
-        .next_back()
+        .last()
 }

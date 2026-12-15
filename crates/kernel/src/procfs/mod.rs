@@ -103,6 +103,7 @@ enum Dir {
 
 /// What a write to a control file does with the bytes written.
 type Control = fn(&[u8]) -> Result<()>;
+type Open = fn() -> Result<Arc<dyn FileOps>>;
 type NetControl = fn(&Net, &[u8]) -> Result<()>;
 
 #[derive(Clone, Copy)]
@@ -115,6 +116,11 @@ enum File {
     },
     Trigger {
         write: Control,
+        ino: u64,
+    },
+    /// A file for root to read, whose openings have operations of their own.
+    Own {
+        open: Open,
         ino: u64,
     },
     /// How many namespaces of a kind each user of the caller's user
@@ -163,6 +169,7 @@ enum Entry {
     Control(fn() -> String, Control),
     /// A file that takes nothing but writes.
     Trigger(Control),
+    Own(Open),
     NetSetting(fn(&Net) -> String, NetControl),
     Limit(NsKind),
     Dir(&'static Table),
@@ -184,6 +191,10 @@ impl Table {
             }),
             Entry::Trigger(write) => Node::File(File::Trigger {
                 write,
+                ino: (self.id << 8) | (index as u64 + 1),
+            }),
+            Entry::Own(open) => Node::File(File::Own {
+                open,
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::NetSetting(text, write) => Node::File(File::NetSetting {
@@ -266,6 +277,7 @@ impl Node {
             Node::File(
                 File::System { ino, .. }
                 | File::Trigger { ino, .. }
+                | File::Own { ino, .. }
                 | File::Limit { ino, .. }
                 | File::NetSetting { ino, .. },
             ) => ino,
@@ -308,7 +320,7 @@ impl Node {
             }
             Node::File(File::Pid(pid, file)) => pid::read(pid, file, view),
             Node::File(File::FdInfo(pid, fd)) => pid::fdinfo(pid, fd),
-            Node::File(File::Trigger { .. }) => Err(Errno::EIO),
+            Node::File(File::Trigger { .. } | File::Own { .. }) => Err(Errno::EIO),
             _ => Err(Errno::EISDIR),
         }
     }
@@ -321,7 +333,7 @@ impl Inode for ProcInode {
             Node::Dir(Dir::Fds(_)) => (0o500, 2),
             Node::Dir(Dir::Namespaces(_)) => (0o511, 2),
             Node::Dir(_) => (0o555, 2),
-            Node::File(File::Pid(_, pid::File::Environ)) => (0o400, 1),
+            Node::File(File::Pid(_, pid::File::Environ) | File::Own { .. }) => (0o400, 1),
             Node::File(File::Trigger { .. }) => (0o200, 1),
             _ if node.writable() => (0o644, 1),
             Node::File(_) => (0o444, 1),
@@ -398,6 +410,9 @@ impl Inode for ProcInode {
     }
 
     fn open(&self, _cred: &Cred) -> Result<Option<Arc<dyn FileOps>>> {
+        if let Node::File(File::Own { open, .. }) = self.node {
+            return open().map(Some);
+        }
         Ok(Some(Arc::new(Opened {
             inode: self.clone(),
             text: Text::default(),

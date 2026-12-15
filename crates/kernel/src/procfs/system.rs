@@ -2,7 +2,7 @@
 //! `/proc/stat`, `/proc/cmdline`, `/proc/partitions`, `/proc/diskstats`, and
 //! the `/proc/sys` tree.
 
-use alloc::{format, string::String};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write,
     ops::RangeInclusive,
@@ -11,7 +11,7 @@ use core::{
 
 use ::cgroup::memory::Kind;
 use abi::Timespec;
-use cred::{NsKind, OVERFLOW_ID};
+use cred::{Capability, NsKind, OVERFLOW_ID};
 use vfs::inotify::LIMITS;
 
 use super::{Entry, Table};
@@ -25,6 +25,7 @@ use crate::{
     inet,
     ipc::proc as ipc,
     locks,
+    log::{self, kmsg, syslog, LEVELS},
     mm::{self, user::layout},
     namespace::{Clock, Net, UtsNs},
     netdev, percpu,
@@ -48,6 +49,7 @@ pub(super) static ROOT: Table = Table {
         ("cpuinfo", Entry::File(cpuinfo)),
         ("diskstats", Entry::File(diskstats)),
         ("filesystems", Entry::File(filesystems)),
+        ("kmsg", Entry::Own(|| Ok(Arc::new(syslog::File::open()?)))),
         ("loadavg", Entry::File(loadavg)),
         ("locks", Entry::File(locks::table)),
         ("meminfo", Entry::File(meminfo)),
@@ -214,6 +216,10 @@ static SYS_KERNEL: Table = Table {
     entries: &[
         ("cap_last_cap", Entry::File(|| line(40))),
         (
+            "dmesg_restrict",
+            Entry::Control(|| limit(&log::RESTRICTED), set_dmesg_restrict),
+        ),
+        (
             "domainname",
             Entry::Control(
                 || UtsNs::current().domain.line(),
@@ -240,6 +246,11 @@ static SYS_KERNEL: Table = Table {
         // There is nothing that the kernel goes on after.
         ("panic_on_oops", Entry::Control(|| line(1), ignore)),
         ("pid_max", Entry::File(|| line(PID_MAX as u64))),
+        ("printk", Entry::Control(printk, set_printk)),
+        (
+            "printk_devkmsg",
+            Entry::Control(kmsg::shown_writers, kmsg::set_writers),
+        ),
         ("pty", Entry::Dir(&SYS_KERNEL_PTY)),
         ("random", Entry::Dir(&SYS_KERNEL_RANDOM)),
         (
@@ -354,6 +365,31 @@ fn set_modprobe(text: &[u8]) -> vfs::Result<()> {
     let path = core::str::from_utf8(text).map_err(|_| abi::Errno::EINVAL)?;
     let path: String = path.trim_end().chars().take(LONGEST - 1).collect();
     *MODPROBE.lock() = Some(path);
+    Ok(())
+}
+
+fn set_dmesg_restrict(text: &[u8]) -> vfs::Result<()> {
+    process::require(Capability::SysAdmin)?;
+    set_within(&log::RESTRICTED, 0..=1, text)
+}
+
+/// `/proc/sys/kernel/printk`.
+fn printk() -> String {
+    let levels = LEVELS.all().map(|level| level.load(Ordering::Relaxed));
+    let [console, message, least, first] = levels;
+    format!("{console}\t{message}\t{least}\t{first}\n")
+}
+
+/// Sets as many of the levels as `text` has numbers.
+fn set_printk(text: &[u8]) -> vfs::Result<()> {
+    let text = core::str::from_utf8(text).map_err(|_| abi::Errno::EINVAL)?;
+    let numbers: Vec<u32> = text
+        .split_whitespace()
+        .map(|number| number.parse().map_err(|_| abi::Errno::EINVAL))
+        .collect::<vfs::Result<_>>()?;
+    for (level, number) in LEVELS.all().into_iter().zip(numbers) {
+        level.store(number, Ordering::Relaxed);
+    }
     Ok(())
 }
 
