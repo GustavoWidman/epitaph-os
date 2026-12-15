@@ -5,7 +5,7 @@ mod common;
 
 use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use common::{at, getxattr, mkdirs, mount, setxattr, unmount, write_at, World};
-use cred::Cred;
+use cred::{Cred, IdKind, UserNs};
 use vfs::{Dev, FileSystem, SetAttr, WHITEOUT_DEV};
 
 const LAYERS: &str = "lowerdir=/a:/b,upperdir=/u,workdir=/w";
@@ -589,4 +589,74 @@ fn a_whiteout_is_not_made_by_hand() {
     assert_eq!(made(Dev::new(1, 3)), Ok(()));
     let moved = world.rename("/m/dev", "/m/null", vfs::RENAME_WHITEOUT);
     assert_eq!(moved, Err(Errno::EINVAL));
+}
+
+/// A user namespace whose user 0 is `first` outside.
+fn owners(first: u32) -> UserNs {
+    let root = Cred::root();
+    let member = root.enter_new_user_ns(7).unwrap();
+    let map = format!("0 {first} 1000");
+    for kind in [IdKind::User, IdKind::Group] {
+        let set = member.user_ns.set_map(kind, map.as_bytes(), &root, &root);
+        set.unwrap();
+    }
+    member.user_ns
+}
+
+/// Gives the files of the mount at `path` other owners, and mounts it over
+/// itself.
+fn give(world: &World, path: &str, owners: &UserNs) {
+    let at = world.lookup(path).unwrap();
+    let (root, apart) = world.mounts.copy_apart(&at, false).unwrap();
+    let owners = Some((owners, &*world.cred));
+    apart
+        .set_flags(&root, false, owners, |flags| flags)
+        .unwrap();
+    world.mounts.move_mount(&root, &at).unwrap();
+}
+
+#[test]
+fn layers_and_the_overlay_may_have_other_owners() {
+    let world = world();
+    mkdirs(&world, &["/b/d", "/up", "/up/u", "/up/w"]);
+    world.write_file("/b/d/f", b"data");
+    let file = at(&world, "/b/d/f");
+    file.chown(&world.cred, Some(3), Some(4)).unwrap();
+    give(&world, "/b", &owners(10_000));
+    let options = "lowerdir=/b,upperdir=/up/u,workdir=/up/w";
+    mount(&world, "/m", options).unwrap();
+    let owner = |path: &str| {
+        let stat = world.stat(path).unwrap();
+        (stat.uid, stat.gid)
+    };
+    // What is copied up belongs to whom it showed as belonging to.
+    assert_eq!(owner("/m/d/f"), (10_003, 10_004));
+    write_at(&world, "/m/d/f", b"new", 0).unwrap();
+    assert_eq!(owner("/m/d/f"), (10_003, 10_004));
+    assert_eq!(owner("/up/u/d/f"), (10_003, 10_004));
+    unmount(&world, "/m");
+
+    // An upper layer keeps what its filesystem calls the owners.
+    give(&world, "/up", &owners(10_000));
+    at(&world, "/up/u")
+        .chown(&world.cred, Some(10_000), None)
+        .unwrap();
+    let anyone = world
+        .vfs
+        .mkdirat(&world.caller(), AT_FDCWD, b"/up/u/x", 0o755);
+    assert_eq!(anyone, Err(Errno::EOVERFLOW));
+}
+
+#[test]
+fn an_overlay_gives_its_files_other_owners() {
+    let world = world();
+    mkdirs(&world, &["/b/d"]);
+    world.write_file("/b/d/f", b"data");
+    mount(&world, "/m", LAYERS).unwrap();
+    give(&world, "/m", &owners(10_000));
+    let file = at(&world, "/m/d/f");
+    assert_eq!(file.metadata().uid, 10_000);
+    file.chown(&world.cred, Some(10_009), None).unwrap();
+    assert_eq!(world.stat("/m/d/f").unwrap().uid, 10_009);
+    assert_eq!(world.stat("/u/d/f").unwrap().uid, 9);
 }

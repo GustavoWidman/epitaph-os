@@ -519,7 +519,7 @@ impl Inode for Node {
             Some(0) => Want::Nothing,
             Some(_) => Want::Data,
         })?;
-        upper.inode.setattr(attr)
+        upper.set(attr)
     }
 
     fn lends(&self, access: Access) -> Result<()> {

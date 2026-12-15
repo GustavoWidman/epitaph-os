@@ -122,6 +122,7 @@ impl Node {
             uid: meta.uid,
             gid: meta.gid,
         };
+        let node = shared.writable()?.owned(node)?;
         let (temporary, copy) = match regular {
             true => {
                 let work = shared.writable()?;

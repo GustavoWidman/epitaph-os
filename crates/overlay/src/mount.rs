@@ -104,6 +104,7 @@ impl Overlay {
 
         let mut upper = None;
         let mut work = None;
+        let mut owner = (0, 0);
         if let Some(asked_upper) = &asked.upper {
             let asked_work = asked.work.as_ref().ok_or(Errno::EINVAL)?;
             let layer = layer_of(&asked_upper.path, 0, 0);
@@ -111,7 +112,7 @@ impl Overlay {
             claims.claim(&Real::root(&layer), config.index)?;
             let base = work_base(&layer, &asked_upper.path, &asked_work.path)?;
             claims.claim(&base, config.index)?;
-            let owner = (cred.fsuid, cred.fsgid);
+            owner = asked_upper.path.stored(cred.fsuid, cred.fsgid)?;
             work = make_work(&base, owner)?.filter(|_| !asked_upper.path.read_only());
             if let Some(work) = &work {
                 marks = trusted || prefix == Prefix::User;
@@ -191,7 +192,7 @@ impl Overlay {
                 true => None,
                 false => Some(cred.clone()),
             },
-            owner: (cred.fsuid, cred.fsgid),
+            owner,
             ns: cred.user_ns.clone(),
             trusted,
             work,
@@ -262,6 +263,10 @@ impl FileSystem for Overlay {
             stats.fsid = [word(0) ^ word(8), word(4) ^ word(12)].map(|word| word as i32);
         }
         Some(stats)
+    }
+
+    fn takes_owners(&self) -> bool {
+        true
     }
 
     fn keeps_dentries(&self) -> bool {
