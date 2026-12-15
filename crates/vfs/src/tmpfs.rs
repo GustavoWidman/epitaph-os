@@ -10,6 +10,8 @@
 //! change, so they lock one node at a time and never two at once.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -31,9 +33,47 @@ const MAX_FILE_SIZE: u64 = i64::MAX as u64;
 const DIRENT_SIZE: u64 = 20;
 const RELATIME_INTERVAL: i64 = 24 * 60 * 60;
 
+/// The permissions of a tmpfs's root that no mount option says otherwise of.
+const ROOT_PERM: u32 = 0o1777;
+
 pub struct Tmpfs {
     shared: Arc<Shared>,
     root: Arc<Node>,
+    options: Options,
+}
+
+/// The mount options that have an effect. `size` and `nr_inodes`, among
+/// others, have none: what a tmpfs holds is bounded by memory alone.
+#[derive(Clone, Copy)]
+struct Options {
+    perm: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl Options {
+    /// `EINVAL` for an option tmpfs does not have.
+    fn parse(text: &[u8]) -> Result<Options> {
+        let mut options = Options {
+            perm: ROOT_PERM,
+            uid: 0,
+            gid: 0,
+        };
+        let text = core::str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
+        for option in text.split(',').filter(|option| !option.is_empty()) {
+            let (name, value) = option.split_once('=').unwrap_or((option, ""));
+            let number = |radix| u32::from_str_radix(value, radix).map_err(|_| Errno::EINVAL);
+            match name {
+                "mode" => options.perm = number(8)? & 0o7777,
+                "uid" => options.uid = number(10)?,
+                "gid" => options.gid = number(10)?,
+                "size" | "nr_blocks" | "nr_inodes" | "huge" | "mpol" | "inode32" | "inode64"
+                | "noswap" => {}
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+        Ok(options)
+    }
 }
 
 struct Shared {
@@ -58,6 +98,20 @@ impl Tmpfs {
         clock: Arc<dyn Clock>,
         root_perm: u32,
     ) -> Arc<Tmpfs> {
+        let options = Options {
+            perm: root_perm & 0o7777,
+            uid: 0,
+            gid: 0,
+        };
+        Tmpfs::with(name, dev, clock, options)
+    }
+
+    /// A tmpfs as `mount` makes it with `options`.
+    pub fn mounted(dev: Dev, clock: Arc<dyn Clock>, options: &[u8]) -> Result<Arc<Tmpfs>> {
+        Ok(Tmpfs::with("tmpfs", dev, clock, Options::parse(options)?))
+    }
+
+    fn with(name: &'static str, dev: Dev, clock: Arc<dyn Clock>, options: Options) -> Arc<Tmpfs> {
         let shared = Arc::new(Shared {
             name,
             dev,
@@ -69,12 +123,16 @@ impl Tmpfs {
             &shared,
             FileType::Directory,
             Body::Directory(Directory::default()),
-            root_perm & 0o7777,
-            0,
-            0,
+            options.perm,
+            options.uid,
+            options.gid,
         );
         root.state.lock().nlink = 2;
-        Arc::new(Tmpfs { shared, root })
+        Arc::new(Tmpfs {
+            shared,
+            root,
+            options,
+        })
     }
 }
 
@@ -115,6 +173,25 @@ impl FileSystem for Tmpfs {
 
     fn name(&self) -> &'static str {
         self.shared.name
+    }
+
+    fn options(&self) -> String {
+        let Options { perm, uid, gid } = self.options;
+        let mut text = String::new();
+        if self.shared.name == "tmpfs" && perm != ROOT_PERM {
+            text += &format!(",mode={perm:o}");
+        }
+        for (name, id) in [("uid", uid), ("gid", gid)] {
+            if id != 0 {
+                text += &format!(",{name}={id}");
+            }
+        }
+        text
+    }
+
+    /// The root keeps its owner and permissions.
+    fn reconfigure(&self, options: &[u8]) -> Result<()> {
+        Options::parse(options).map(drop)
     }
 }
 
