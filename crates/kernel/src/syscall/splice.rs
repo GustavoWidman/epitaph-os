@@ -13,13 +13,11 @@ use abi::{Errno, OpenFlags};
 use vfs::{FileType, OpenFile, Whence};
 
 use super::{
-    fs::{write_room, writing},
+    fs::{write_room, writing, MAX_COUNT},
     Result,
 };
 use crate::{pipe, process::current, uaccess};
 
-/// The most one call moves, Linux's `MAX_RW_COUNT`.
-const MAX_COUNT: usize = 0x7fff_f000;
 /// The kernel buffer one call copies through.
 const CHUNK: usize = 64 * 1024;
 /// The most one read of a file that is not a pipe asks for. One that does

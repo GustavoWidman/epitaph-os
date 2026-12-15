@@ -99,6 +99,7 @@ numbers! {
     utimensat 280 88
     vhangup 153 58
     waitid 247 95
+    writev 20 66
 }
 
 /// Makes the call and returns its result, or its error number.
