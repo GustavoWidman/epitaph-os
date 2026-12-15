@@ -8,7 +8,7 @@ use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use crate::identity::{become_user, expect, install, isolated, run};
 use crate::mount_fds::{attach, close};
 use crate::namespaces::{inside, map_to_root, mount, mount_at, must, put, turns, umount, unshare};
-use crate::namespaces::{CLONE_NEWUSER, MS_BIND};
+use crate::namespaces::{CLONE_NEWUSER, MS_BIND, MS_PRIVATE};
 use crate::overlays::{self, attribute, set_attribute};
 use crate::raw::*;
 use crate::sys;
@@ -62,10 +62,15 @@ fn give(mount: u64, owners: &File) -> Result<u64, i32> {
     set(mount, MOUNT_ATTR_IDMAP, 0, owners.as_raw_fd() as u64)
 }
 
-/// Mounts `from` on `to` with other `owners`.
+/// Mounts `from` on `to` with other `owners`, as a container's storage does:
+/// the call that gives them makes the mounts private too.
 pub fn mount_with(from: &str, to: &str, owners: &File) {
     let tree = copy(from);
-    must(give(tree, owners), "MOUNT_ATTR_IDMAP");
+    let empty = text("");
+    let attr = [MOUNT_ATTR_IDMAP, 0, MS_PRIVATE, owners.as_raw_fd() as u64];
+    let flags = AT_EMPTY_PATH | AT_RECURSIVE;
+    let args = [tree, at(&empty), flags, attr.as_ptr() as u64, 32];
+    must(call(Sys::mount_setattr, args), "MOUNT_ATTR_IDMAP");
     must(attach(tree, to), "move_mount");
     close(tree);
 }
