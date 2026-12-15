@@ -461,45 +461,42 @@ impl Net {
     }
 
     /// Takes up to `budget` frames off the receive queue of `pair` and
-    /// hands them to the stack. Returns whether more wait, leaving the
+    /// hands them to the stack. Returns whether more may wait, leaving the
     /// queue's interrupts off; else they are back on, and the poller, when
-    /// `poller` says it is the caller, has stopped.
+    /// `poller` says it is the caller, has stopped. Interrupts come back
+    /// only once every frame taken has been handed on, so one cannot hand
+    /// on a newer frame first.
     fn poll(&self, pair: &Pair, budget: usize, poller: bool) -> bool {
         let mut frames = Vec::with_capacity(budget);
-        let more = {
-            let mut rx = pair.rx.lock();
+        let mut left = budget;
+        while left > 0 {
             let mut taken = 0;
-            let more = loop {
-                while taken < budget {
+            {
+                let mut rx = pair.rx.lock();
+                rx.queue.ring.disable_interrupts();
+                while taken < left {
                     let Some((head, len)) = rx.queue.ring.pop_used() else {
                         break;
                     };
                     self.take(&mut rx, head, len, &mut frames);
                     taken += 1;
                 }
-                if taken >= budget {
-                    rx.queue.ring.disable_interrupts();
-                    break true;
-                }
-                if !rx.queue.ring.enable_interrupts() {
+                self.refill(&mut rx);
+                if taken == 0 && !rx.queue.ring.enable_interrupts() {
                     if poller {
                         pair.polling.store(false, Ordering::Release);
                     }
-                    break false;
+                    return false;
                 }
-            };
-            self.refill(&mut rx);
-            more
-        };
-        match self.interface.get() {
-            Some(interface) => {
-                for (frame, trusted) in frames {
+            }
+            left -= taken;
+            for (frame, trusted) in frames.drain(..) {
+                if let Some(interface) = self.interface.get() {
                     super::ethernet::receive(interface, frame, trusted);
                 }
             }
-            None => drop(frames),
         }
-        more
+        true
     }
 
     /// A receive interrupt: polls once, and leaves the rest to the thread.
