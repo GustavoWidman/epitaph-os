@@ -123,7 +123,7 @@ pub fn pidfd_getfd(fd: i32, theirs: i32, flags: u32) -> Result {
     let process = target.process()?;
     if !Arc::ptr_eq(process, current().process()) {
         let caller = process::cred().for_access();
-        if !caller.may_inspect(&process.cred(), process.dumpable()) {
+        if !process.may_be_inspected(&caller) {
             return Err(Errno::EPERM);
         }
     }

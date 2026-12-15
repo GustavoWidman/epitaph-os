@@ -88,13 +88,19 @@ impl Process {
         !self.controls.undumpable.load(Ordering::Relaxed)
     }
 
+    /// Whether a caller with `cred` may look into the process.
+    pub fn may_be_inspected(&self, cred: &Cred) -> bool {
+        let guard = (!self.dumpable()).then(|| self.program_ns.lock().clone());
+        cred.may_inspect(&self.cred(), guard.as_ref())
+    }
+
     /// Whether the calling thread may look into the process: its memory
     /// map, its environment, its descriptors. `EACCES` if not.
     pub fn check_inspect(&self) -> Result<(), Errno> {
         if current().process().pid() == self.pid() {
             return Ok(());
         }
-        if cred().may_inspect(&self.cred(), self.dumpable()) {
+        if self.may_be_inspected(&cred()) {
             Ok(())
         } else {
             Err(Errno::EACCES)

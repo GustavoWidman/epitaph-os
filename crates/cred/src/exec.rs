@@ -35,7 +35,14 @@ impl Cred {
     pub fn exec(&self, file: &ExecFile) -> crate::Result<Executed> {
         let mut new = self.clone();
         // A file's privileges are nothing to a thread that gets no new ones.
-        if !file.no_new_privs {
+        // Nor are the set-ID bits of a file whose owner has no name here.
+        let named = [
+            file.setuid
+                .is_none_or(|uid| self.user_ns.local_uid(uid).is_some()),
+            file.setgid
+                .is_none_or(|gid| self.user_ns.local_gid(gid).is_some()),
+        ];
+        if !file.no_new_privs && named == [true; 2] {
             new.euid = file.setuid.unwrap_or(self.euid);
             new.egid = file.setgid.unwrap_or(self.egid);
         }
@@ -55,12 +62,13 @@ impl Cred {
         // User 0 runs every program as if its file had every capability,
         // but a set-user-ID root file with capabilities of its own gets
         // only those.
-        let root_by_file = file.caps.is_some() && new.uid != 0 && new.euid == 0;
+        let (is_root, acts_as_root) = (new.is_root(new.uid), new.is_root(new.euid));
+        let root_by_file = file.caps.is_some() && !is_root && acts_as_root;
         if !self.securebits.has(Securebits::NOROOT) && !root_by_file {
-            if new.euid == 0 || new.uid == 0 {
+            if acts_as_root || is_root {
                 new.permitted = self.bounding | self.inheritable;
             }
-            if new.euid == 0 {
+            if acts_as_root {
                 effective = true;
             }
         }
@@ -68,7 +76,7 @@ impl Cred {
         let changed = new.euid != self.euid || !self.in_group(new.egid);
         let gained = !new.permitted.is_subset(self.permitted);
         if (changed || gained) && (file.no_new_privs || file.shared_fs) {
-            if file.no_new_privs || !self.capable(Capability::Setuid) {
+            if file.no_new_privs || !self.effective.has(Capability::Setuid) {
                 new.euid = self.uid;
                 new.egid = self.gid;
             }
@@ -95,7 +103,7 @@ impl Cred {
         let secure = changed
             || new.euid != self.uid
             || new.egid != self.gid
-            || new.uid != 0 && (effective || grew);
+            || !is_root && (effective || grew);
         Ok(Executed { cred: new, secure })
     }
 }

@@ -1,7 +1,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
 use abi::{OpenFlags, AT_FDCWD};
-use cred::Cred;
+use cred::{Cred, UserNs};
 use vfs::{Caller, FdTable, FsContext};
 
 use super::{
@@ -72,6 +72,7 @@ pub(crate) fn orphan(
             sid: pid,
         },
         cred: Arc::new(Cred::root()),
+        program_ns: UserNs::INITIAL,
         personality: exec::HOST_PERSONALITY,
         rlimits: limits::default_limits(),
         signal_handlers: SignalHandlers::new(),

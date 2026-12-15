@@ -15,7 +15,7 @@ impl Cred {
     pub fn setuid(&mut self, uid: u32) -> Result<()> {
         valid(uid)?;
         let old = self.clone();
-        if self.capable(Capability::Setuid) {
+        if self.effective.has(Capability::Setuid) {
             self.uid = uid;
             self.suid = uid;
         } else if uid != self.uid && uid != self.suid {
@@ -30,7 +30,7 @@ impl Cred {
     /// `setgid`, the same for groups.
     pub fn setgid(&mut self, gid: u32) -> Result<()> {
         valid(gid)?;
-        if self.capable(Capability::Setgid) {
+        if self.effective.has(Capability::Setgid) {
             self.gid = gid;
             self.sgid = gid;
         } else if gid != self.gid && gid != self.sgid {
@@ -46,7 +46,7 @@ impl Cred {
     /// the old real one.
     pub fn setreuid(&mut self, real: Option<u32>, effective: Option<u32>) -> Result<()> {
         let old = self.clone();
-        let privileged = self.capable(Capability::Setuid);
+        let privileged = self.effective.has(Capability::Setuid);
         let allowed =
             |id: Option<u32>, ids: &[u32]| id.is_none_or(|id| privileged || ids.contains(&id));
         if !allowed(real, &[old.uid, old.euid])
@@ -67,7 +67,7 @@ impl Cred {
     /// `setregid`, the same for groups.
     pub fn setregid(&mut self, real: Option<u32>, effective: Option<u32>) -> Result<()> {
         let (gid, egid, sgid) = (self.gid, self.egid, self.sgid);
-        let privileged = self.capable(Capability::Setgid);
+        let privileged = self.effective.has(Capability::Setgid);
         let allowed =
             |id: Option<u32>, ids: &[u32]| id.is_none_or(|id| privileged || ids.contains(&id));
         if !allowed(real, &[gid, egid]) || !allowed(effective, &[gid, egid, sgid]) {
@@ -87,7 +87,9 @@ impl Cred {
     pub fn setresuid(&mut self, ids: [Option<u32>; 3]) -> Result<()> {
         let old = self.clone();
         let now = [old.uid, old.euid, old.suid];
-        if !self.capable(Capability::Setuid) && ids.iter().flatten().any(|id| !now.contains(id)) {
+        if !self.effective.has(Capability::Setuid)
+            && ids.iter().flatten().any(|id| !now.contains(id))
+        {
             return Err(Errno::EPERM);
         }
         let [real, effective, saved] = ids;
@@ -102,7 +104,9 @@ impl Cred {
     /// `setresgid`, the same for groups.
     pub fn setresgid(&mut self, ids: [Option<u32>; 3]) -> Result<()> {
         let now = [self.gid, self.egid, self.sgid];
-        if !self.capable(Capability::Setgid) && ids.iter().flatten().any(|id| !now.contains(id)) {
+        if !self.effective.has(Capability::Setgid)
+            && ids.iter().flatten().any(|id| !now.contains(id))
+        {
             return Err(Errno::EPERM);
         }
         let [real, effective, saved] = ids;
@@ -118,14 +122,14 @@ impl Cred {
     pub fn setfsuid(&mut self, uid: u32) -> u32 {
         let old = self.fsuid;
         let own = [self.uid, self.euid, self.suid, self.fsuid].contains(&uid);
-        if uid == u32::MAX || !(own || self.capable(Capability::Setuid)) {
+        if uid == u32::MAX || !(own || self.effective.has(Capability::Setuid)) {
             return old;
         }
         self.fsuid = uid;
         if !self.securebits.has(Securebits::NO_SETUID_FIXUP) {
-            if old == 0 && uid != 0 {
+            if self.is_root(old) && !self.is_root(uid) {
                 self.effective = self.effective & !CapSet::FILESYSTEM;
-            } else if old != 0 && uid == 0 {
+            } else if !self.is_root(old) && self.is_root(uid) {
                 self.effective = self.effective | (CapSet::FILESYSTEM & self.permitted);
             }
         }
@@ -136,7 +140,7 @@ impl Cred {
     pub fn setfsgid(&mut self, gid: u32) -> u32 {
         let old = self.fsgid;
         let own = [self.gid, self.egid, self.sgid, self.fsgid].contains(&gid);
-        if gid != u32::MAX && (own || self.capable(Capability::Setgid)) {
+        if gid != u32::MAX && (own || self.effective.has(Capability::Setgid)) {
             self.fsgid = gid;
         }
         old
@@ -145,7 +149,10 @@ impl Cred {
     /// Whether `setgroups` may take `count` groups, checked before they
     /// are read.
     pub fn may_setgroups(&self, count: usize) -> Result<()> {
-        self.require(Capability::Setgid)?;
+        self.require_here(Capability::Setgid)?;
+        if !self.user_ns.may_setgroups() {
+            return Err(Errno::EPERM);
+        }
         if count > GROUPS_MAX {
             return Err(Errno::EINVAL);
         }
@@ -172,8 +179,10 @@ impl Cred {
         if self.securebits.has(Securebits::NO_SETUID_FIXUP) {
             return;
         }
-        let had_root = [old.uid, old.euid, old.suid].contains(&0);
-        let has_root = [self.uid, self.euid, self.suid].contains(&0);
+        let is_root = |uid: u32| self.user_ns.local_uid(uid) == Some(0);
+        let had_root = [old.uid, old.euid, old.suid].into_iter().any(is_root);
+        let has_root = [self.uid, self.euid, self.suid].into_iter().any(is_root);
+        let (was_root, acts_as_root) = (is_root(old.euid), is_root(self.euid));
         if had_root && !has_root {
             if !self.securebits.has(Securebits::KEEP_CAPS) {
                 self.permitted = CapSet::EMPTY;
@@ -181,10 +190,10 @@ impl Cred {
             }
             self.ambient = CapSet::EMPTY;
         }
-        if old.euid == 0 && self.euid != 0 {
+        if was_root && !acts_as_root {
             self.effective = CapSet::EMPTY;
         }
-        if old.euid != 0 && self.euid == 0 {
+        if !was_root && acts_as_root {
             self.effective = self.permitted;
         }
     }
