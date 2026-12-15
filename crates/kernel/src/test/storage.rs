@@ -9,7 +9,7 @@ use core::ptr::NonNull;
 
 use abi::Errno;
 use ext4::craft::{Builder, DirFormat, Options, Piece, ROOT};
-use vfs::{Dev, FileSystem, FileType, PAGE_SIZE};
+use vfs::{ahead::Nearby, Dev, FileSystem, FileType, PAGE_SIZE};
 use virtio::{Descriptor, Layout, Segment as Buffer, SplitQueue, DESC_F_NEXT, DESC_F_WRITE};
 
 use super::{check, Test, TestResult};
@@ -564,7 +564,8 @@ fn ext4_mapped_pages() -> TestResult {
         file.with_page(0, false, &mut |_| {}) == Err(Errno::EAGAIN),
         "a page not yet read was handed out",
     )?;
-    file.load_page(0).map_err(|_| "the page did not load")?;
+    file.load_page(0, Nearby::Unknown)
+        .map_err(|_| "the page did not load")?;
     let mut first = None;
     file.with_page(0, false, &mut |page| {
         first = page.map(|page| unsafe { page.as_ptr().read() });

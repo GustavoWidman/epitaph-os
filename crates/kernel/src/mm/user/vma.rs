@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use core::{ops::BitOr, ptr};
 
 use abi::ProtFlags;
+use vfs::ahead::Nearby;
 
 use super::{Access, MemoryObject};
 use crate::mm::{VirtAddr, PAGE_SIZE};
@@ -108,6 +109,17 @@ impl Traits {
     #[must_use]
     pub const fn changed(self, add: Self, remove: Self) -> Self {
         Self(self.0 & !remove.0 | add.0)
+    }
+
+    /// How a program that asked for these goes on from one page.
+    pub fn nearby(self) -> Nearby {
+        if self.contains(Self::RANDOM) {
+            Nearby::Unlikely
+        } else if self.contains(Self::SEQUENTIAL) {
+            Nearby::Following
+        } else {
+            Nearby::Unknown
+        }
     }
 }
 

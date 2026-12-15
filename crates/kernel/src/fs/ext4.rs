@@ -5,8 +5,9 @@
 //! per inode: a missing page is read straight from the disk blocks the
 //! extent tree names into the page that `read`, `mmap` and `execve` then
 //! share. Sequential reads grow a read-ahead window up to 4 MiB and keep
-//! the next window in flight; a fault reads the aligned 128 KiB around the
-//! page it needs.
+//! the next window in flight, and so does a program that goes through a
+//! mapping in order. Any other fault reads the 1 MiB around its page and
+//! waits for 128 KiB of it; see `vfs::ahead`.
 //!
 //! A read-write mount writes through the crate's journal. Every change to
 //! metadata goes into the crate's running transaction under the
@@ -63,8 +64,9 @@ use abi::{Errno, FallocFlags, Timespec};
 use cred::FILE_CAPS_XATTR;
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
-    ahead::Reads, Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, Page,
-    PageSet, RenameMode, SetAttr, TimeSet, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
+    ahead::{Faults, Marks, Nearby, Reads},
+    Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, Page, PageSet,
+    RenameMode, SetAttr, TimeSet, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
     XATTR_REPLACE,
 };
 
@@ -84,8 +86,6 @@ const PAGE: u64 = PAGE_SIZE as u64;
 /// Files whose writeback is in flight at once.
 const WRITEBACK_WAVE: usize = 64;
 const EXT4_SUPER_MAGIC: i64 = 0xef53;
-/// The aligned cluster of pages a fault reads.
-const FAULT_CLUSTER: u64 = 32;
 /// How long a change waits in memory before the flusher commits it, as
 /// Linux's default `commit=` does.
 const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
@@ -1269,6 +1269,10 @@ struct Node {
     changed: AtomicU64,
     data_changed: AtomicU64,
     reads: SpinLock<Reads>,
+    faults: SpinLock<Faults>,
+    marks: Marks,
+    /// Somebody mapped the file to run code in it.
+    runs: AtomicBool,
     /// The names this directory was asked for: the inode each names, or
     /// `None` for a name it does not have.
     names: SpinLock<BTreeMap<Vec<u8>, Option<u32>>>,
@@ -1322,6 +1326,9 @@ impl Node {
             changed: AtomicU64::new(sequence),
             data_changed: AtomicU64::new(sequence),
             reads: SpinLock::new(Reads::default()),
+            faults: SpinLock::new(Faults::default()),
+            marks: Marks::default(),
+            runs: AtomicBool::new(false),
             names: SpinLock::new(BTreeMap::new()),
             io: RwLock::new(()),
             writable_maps: AtomicUsize::new(0),
@@ -2395,13 +2402,38 @@ impl Inode for Node {
         })
     }
 
-    fn load_page(&self, index: u64) -> vfs::Result<()> {
+    fn reads_on(&self, mapped: &Range<u64>) -> bool {
+        self.marks.any_in(mapped)
+    }
+
+    fn read_on(&self, mapped: &Range<u64>) {
+        let holds = |index| !matches!(self.pages.get(index), Lookup::Absent);
+        let next = self.faults.lock().read_on(&self.marks, mapped, holds);
+        if let Some(next) = next {
+            // A page that cannot be read fails its own reader.
+            let _ = self.load(next);
+        }
+    }
+
+    fn will_run(&self) {
+        self.runs.store(true, Ordering::Relaxed);
+    }
+
+    fn load_page(&self, index: u64, nearby: Nearby) -> vfs::Result<()> {
         self.data()?;
         if index >= self.file_pages() {
             return Err(Errno::ENXIO);
         }
-        let start = index & !(FAULT_CLUSTER - 1);
-        self.page(index, start..start + FAULT_CLUSTER).map(drop)
+        if matches!(self.pages.get(index), Lookup::Absent) {
+            let runs = self.runs.load(Ordering::Relaxed);
+            let (first, all) = self.faults.lock().plan(&self.marks, index, nearby, runs);
+            // In requests of their own, so that this fault waits for few.
+            // A page that cannot be read fails its own reader.
+            for range in [first.clone(), first.end..all.end, all.start..first.start] {
+                let _ = self.load(range);
+            }
+        }
+        self.page(index, index..index + 1).map(drop)
     }
 
     fn with_pages(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) -> vfs::Result<()> {

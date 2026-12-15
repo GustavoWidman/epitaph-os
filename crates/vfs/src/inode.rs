@@ -6,6 +6,7 @@ use core::ops::Range;
 
 use abi::{FallocFlags, Seals, Timespec};
 
+use crate::ahead::Nearby;
 use crate::inotify::Identity;
 use crate::{Access, Cred, Errno, FileOps, Page, Path, Result};
 
@@ -351,9 +352,23 @@ pub trait Inode: Any + Send + Sync {
     /// disk if it must, so that a later [`Inode::with_page`] finds it.
     /// [`Inode::with_page`] fails with `EAGAIN` for a page it must not
     /// sleep to read; a file whose pages are all in memory never does.
-    fn load_page(&self, _index: u64) -> Result<()> {
+    /// `nearby` says what is known of the use of the pages around it.
+    fn load_page(&self, _index: u64, _nearby: Nearby) -> Result<()> {
         Ok(())
     }
+
+    /// Whether [`Inode::read_on`] has something to read once a mapping has
+    /// the pages of `mapped`. Never sleeps.
+    fn reads_on(&self, _mapped: &Range<u64>) -> bool {
+        false
+    }
+
+    /// Starts to read what follows the pages of `mapped`, without waiting for
+    /// it: a program seems to go through a mapping of the file in order.
+    fn read_on(&self, _mapped: &Range<u64>) {}
+
+    /// Somebody maps the file to run code in it. Never sleeps.
+    fn will_run(&self) {}
 
     /// Hands `visit` every page the file holds in `range` of page indexes,
     /// in order, under the file's lock. Holes and the range past the end of

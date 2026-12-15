@@ -547,7 +547,8 @@ impl Mm {
     /// it found a file page missing from memory, reads the page with the
     /// lock dropped and runs `f` again. `f` must not block, and must be
     /// safe to run again from the start. A page that cannot be read leaves
-    /// `f`'s result as it was.
+    /// `f`'s result as it was. Pages that a program may need after those
+    /// that `f` mapped are read ahead, and `f` does not wait for them.
     pub fn with_faults<R>(&self, f: impl FnMut(&mut AddressSpace) -> R) -> R {
         self.with_reads(f).0
     }
@@ -563,6 +564,10 @@ impl Mm {
             };
             let read = |missing: &Missing| profile::measure(Work::PAGE_READ, || missing.resolve());
             match missing {
+                Some(next) if next.is_next() => {
+                    let _ = read(&next);
+                    return (result, has_read);
+                }
                 Some(missing) if read(&missing).is_ok() => {
                     has_read |= !missing.is_write();
                     memory::fault_read();
