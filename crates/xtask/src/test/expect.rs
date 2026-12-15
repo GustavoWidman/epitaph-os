@@ -25,6 +25,8 @@ pub(crate) enum Step {
         line: usize,
     },
     Send(Vec<u8>),
+    /// Adds the report of a hung boot to the console's text.
+    Report,
 }
 
 pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
@@ -75,9 +77,13 @@ pub(crate) fn parse(stem: &str, text: &str) -> Result<Script, String> {
                 bytes.push(b'\n');
                 steps.push(Step::Send(bytes));
             }
+            "report" => steps.push(Step::Report),
             "sendraw" => steps.push(Step::Send(unescape(argument).map_err(error)?)),
             _ => return Err(error(format!("unknown directive `{directive}`"))),
         }
+    }
+    if kernel != Some(Kernel::Epitaph) && steps.iter().any(|step| matches!(step, Step::Report)) {
+        return Err("`report` needs `kernel epitaph`".into());
     }
     Ok(Script {
         name: format!("console::{stem}"),
@@ -135,7 +141,7 @@ mod tests {
                 assert!(regex.is_match("$ echo\n42\n/ # "));
                 assert_eq!(*timeout, Duration::from_secs(2));
             }
-            Step::Send(_) => panic!("expected an expect step"),
+            _ => panic!("expected an expect step"),
         }
     }
 
@@ -144,5 +150,7 @@ mod tests {
         assert!(parse("x", "expect a\n").is_err());
         assert!(parse("x", "boot nowhere\n").is_err());
         assert!(parse("x", "boot default\nwait 3\n").is_err());
+        assert!(parse("x", "boot default\nreport\n").is_err());
+        assert!(parse("x", "boot default\nkernel epitaph\nreport\n").is_ok());
     }
 }

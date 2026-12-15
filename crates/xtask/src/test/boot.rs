@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use super::build::{image_path, initramfs_path, kernel_path};
 use super::catalog::{Boot, BootKind, Image, Kernel};
 use super::expect::{Script, Step};
+use super::hang::{self, Description};
 use super::protocol::{self, End, Suite};
 use super::report::Raw;
 use crate::commands::{
@@ -18,6 +19,7 @@ use crate::commands::{
     scaled, spawn_stderr_reader, spawn_stdout_reader, QemuOutput, HEADLESS,
 };
 use crate::disk::{self, disk_image_path};
+use crate::gdbstub::GdbSocket;
 use crate::platform::Target;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -90,6 +92,15 @@ pub(super) struct Session {
     pub(super) child: Child,
     stdin: ChildStdin,
     pub(super) rx: mpsc::Receiver<QemuOutput>,
+    /// The machine's gdbstub, when it runs Epitaph.
+    gdb: Option<GdbSocket>,
+}
+
+/// Why a boot did not go to its end.
+enum Stop {
+    Failed(String),
+    /// The machine went on running without getting anywhere.
+    Hung(String),
 }
 
 impl Session {
@@ -142,6 +153,10 @@ impl Session {
                 boot.cpus,
             )?,
         };
+        let gdb = (kernel == Kernel::Epitaph).then(GdbSocket::new);
+        if let Some(gdb) = &gdb {
+            command.args(gdb.args()?);
+        }
         command
             .args(HEADLESS)
             .stdin(Stdio::piped())
@@ -154,7 +169,40 @@ impl Session {
         spawn_stdout_reader(child.stdout.take().expect("piped stdout"), tx.clone());
         spawn_stderr_reader(child.stderr.take().expect("piped stderr"), tx);
         let stdin = child.stdin.take().expect("piped stdin");
-        Ok(Self { child, stdin, rx })
+        Ok(Self {
+            child,
+            stdin,
+            rx,
+            gdb,
+        })
+    }
+
+    /// What the machine is doing, if it runs Epitaph. What it prints
+    /// meanwhile is added to `console` and `stderr`.
+    fn describe(
+        &mut self,
+        kernel: &Path,
+        console: &mut Vec<u8>,
+        stderr: &mut String,
+    ) -> Option<Description> {
+        let start = console.len();
+        let snapshot = hang::snapshot(self.gdb.as_ref()?, kernel);
+        if snapshot.is_ok() {
+            let _ = self.stdin.write_all(hang::TASKS_KEY);
+            let deadline = Instant::now() + scaled(GRACE);
+            while Instant::now() < deadline
+                && !hang::has_tasks(&String::from_utf8_lossy(&console[start..]))
+            {
+                match self.rx.recv_timeout(POLL) {
+                    Ok(QemuOutput::Stdout(chunk)) => console.extend_from_slice(&chunk),
+                    Ok(QemuOutput::Stderr(text)) => stderr.push_str(&text),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+        let printed = String::from_utf8_lossy(&console[start..]);
+        Some(hang::describe(snapshot, &printed, kernel))
     }
 
     fn run(mut self, boot: &Boot, log: &Path) -> Report {
@@ -163,6 +211,7 @@ impl Session {
             unreachable!("exception and crash boots have their own drivers")
         };
         let limit = scaled(image.boot_timeout());
+        let kernel = kernel_path(boot.target, boot.kind);
         let mut suite = image.suite().map(Suite::new);
         let mut driver = Driver::new(&boot.scripts, start);
         let mut console = Vec::new();
@@ -173,7 +222,7 @@ impl Session {
         let mut done_at = None;
         let mut drained = false;
 
-        let stopped: Result<(), String> = loop {
+        let stopped: Result<(), Stop> = loop {
             match self.rx.recv_timeout(POLL) {
                 Ok(QemuOutput::Stdout(chunk)) => {
                     console.extend_from_slice(&chunk);
@@ -198,7 +247,16 @@ impl Session {
                 }
             }
             parsed = complete;
-            driver.poll(&text, &mut self.stdin, now);
+            if driver.poll(&text, &mut self.stdin, now) {
+                if let Some(Description { report, .. }) =
+                    self.describe(&kernel, &mut console, &mut stderr)
+                {
+                    console.extend_from_slice(format!("\n{report}").as_bytes());
+                }
+                last_output = Instant::now();
+                driver.advance(last_output);
+                continue;
+            }
 
             if let Ok(Some(status)) = self.child.try_wait() {
                 // QEMU may exit with console output its readers have not
@@ -211,12 +269,14 @@ impl Session {
                 break if finished && driver.done() {
                     Ok(())
                 } else {
-                    Err(format!("QEMU exited ({status}) before the boot finished"))
+                    Err(Stop::Failed(format!(
+                        "QEMU exited ({status}) before the boot finished"
+                    )))
                 };
             }
             if let Some((line, at)) = &fatal {
                 if now.duration_since(*at) > scaled(GRACE) {
-                    break Err(line.clone());
+                    break Err(Stop::Failed(line.clone()));
                 }
                 continue;
             }
@@ -226,24 +286,36 @@ impl Session {
                 }
                 let since = *done_at.get_or_insert(now);
                 if now.duration_since(since) > scaled(GRACE) {
-                    break Err("the machine did not power off after the suite ended".into());
+                    break Err(Stop::Hung(
+                        "the machine did not power off after the suite ended".into(),
+                    ));
                 }
             }
             if now.duration_since(start) > limit {
-                break Err(format!("the boot took longer than {} s", limit.as_secs()));
+                break Err(Stop::Hung(format!(
+                    "the boot took longer than {} s",
+                    limit.as_secs()
+                )));
             }
             let records_due = suite.as_ref().is_some_and(Suite::in_progress);
             if (records_due || !driver.waiting(now))
                 && done_at.is_none()
                 && now.duration_since(last_output) > scaled(IDLE_TIMEOUT)
             {
-                break Err(format!(
+                break Err(Stop::Hung(format!(
                     "the console was silent for {} s",
                     scaled(IDLE_TIMEOUT).as_secs()
-                ));
+                )));
             }
         };
 
+        let mut hung = None;
+        if let Err(Stop::Hung(_)) = &stopped {
+            let tail = tail(&String::from_utf8_lossy(&console));
+            hung = self
+                .describe(&kernel, &mut console, &mut stderr)
+                .map(|description| (tail, description));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         while let Ok(output) = self.rx.recv_timeout(POLL) {
@@ -254,8 +326,18 @@ impl Session {
         }
         let mut output = String::from_utf8_lossy(&console).into_owned();
         output.push_str(&stderr);
+        let tail = match hung {
+            Some((tail, Description { summary, report })) => {
+                output.push_str(&format!("\nThe machine hung:\n{report}"));
+                format!("{tail}\n{}", summary.trim_end())
+            }
+            None => tail(&output),
+        };
         let _ = fs::write(log, &output);
 
+        let stopped = stopped.map_err(|stop| match stop {
+            Stop::Failed(why) | Stop::Hung(why) => why,
+        });
         let stopped = stopped.and_then(|()| match suite.as_ref().and_then(Suite::end) {
             Some(End::Aborted(reason)) => Err(format!("suite aborted: {reason}")),
             _ => match suite.as_ref().and_then(|suite| suite.errors.first()) {
@@ -282,7 +364,7 @@ impl Session {
         }
         results.extend(driver.finish(&why));
         let elapsed = start.elapsed();
-        let tail = stopped.is_err().then(|| tail(&output));
+        let tail = stopped.is_err().then_some(tail);
         results.push(match stopped {
             Ok(()) => Raw::pass(boot.name(), elapsed),
             Err(reason) => Raw::fail(boot.name(), Some(elapsed), reason),
@@ -409,7 +491,9 @@ impl<'a> Driver<'a> {
         self.scripts.get(self.script)?.steps.get(self.step)
     }
 
-    fn poll(&mut self, text: &str, stdin: &mut ChildStdin, now: Instant) {
+    /// Runs steps up to one that has to wait. True at a `report`, which the
+    /// caller adds to the console's text before it goes on to the next step.
+    fn poll(&mut self, text: &str, stdin: &mut ChildStdin, now: Instant) -> bool {
         while let Some(step) = self.current() {
             match step {
                 Step::Send(bytes) => {
@@ -433,12 +517,14 @@ impl<'a> Driver<'a> {
                                 last_line(unread)
                             ));
                         }
-                        None => return,
+                        None => return false,
                     }
                 }
+                Step::Report => return true,
             }
             self.advance(now);
         }
+        false
     }
 
     fn advance(&mut self, now: Instant) {

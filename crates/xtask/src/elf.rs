@@ -1,3 +1,5 @@
+use backtrace::{Machine, Text};
+
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LE: u8 = 1;
@@ -5,6 +7,8 @@ const ET_EXEC: u16 = 2;
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 const SHT_SYMTAB: u32 = 2;
+const PT_LOAD: u32 = 1;
+const PF_X: u32 = 1;
 const STT_FUNC: u8 = 2;
 const ELF_HEADER_SIZE: usize = 64;
 const SECTION_HEADER_SIZE: usize = 64;
@@ -70,6 +74,34 @@ pub(crate) fn resolve_kernel_symbol(data: &[u8], name: &str) -> Result<u64, Stri
     }
 
     Err(format!("kernel ELF symbol not found: {name}"))
+}
+
+/// The kernel's code, its one executable segment, and the address it runs
+/// at.
+pub(crate) fn kernel_text(data: &[u8]) -> Result<Text<'_>, String> {
+    validate_kernel_elf(data)?;
+    let machine = match read_u16(data, 18)? {
+        EM_X86_64 => Machine::X86_64,
+        _ => Machine::Aarch64,
+    };
+    let phoff = to_usize(read_u64(data, 32)?)?;
+    let phentsize = usize::from(read_u16(data, 54)?);
+    let phnum = usize::from(read_u16(data, 56)?);
+    for index in 0..phnum {
+        let header = phoff + index * phentsize;
+        if read_u32(data, header)? != PT_LOAD || read_u32(data, header + 4)? & PF_X == 0 {
+            continue;
+        }
+        let offset = to_usize(read_u64(data, header + 8)?)?;
+        let size = to_usize(read_u64(data, header + 32)?)?;
+        checked_range(data.len(), offset, size)?;
+        return Ok(Text {
+            machine,
+            base: read_u64(data, header + 16)?,
+            bytes: &data[offset..offset + size],
+        });
+    }
+    Err("kernel ELF has no executable segment".to_string())
 }
 
 fn section_data(

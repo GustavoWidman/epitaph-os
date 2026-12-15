@@ -1,0 +1,14 @@
+# The report of a hung boot names the calls of each CPU and of each task that
+# sleeps: the shell waits for its child, and that for its timer.
+boot default
+kernel epitaph
+expect # $
+send sleep 5 & until grep -q '(sleep) S' /proc/$!/stat; do :; done; echo asleep; wait
+expect ^asleep$
+report
+expect ^CPU 0 in the kernel
+expect ^    kernel::sched::idle at crates/kernel/src/sched/mod\.rs:\d+:\d+$
+expect ^task \d+ pid 1 tid 1 "\w+" blocked on cpu \d+$
+expect ^    kernel::sched::sleep_until_woken at
+expect ^task \d+ pid \d+ tid \d+ "sleep" blocked on cpu \d+$
+expect ^    kernel::syscall::time::nanosleep at

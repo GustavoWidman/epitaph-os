@@ -66,6 +66,15 @@ A crash test boots its writer kernel on a copy of the disk, running `/libexec/cr
 
 Each boot reports `boot::<image>`: it passes when the boot ended the way it should, a powered-off machine after a finished suite or a finished last script. A boot fails when QEMU exits early, when the kernel prints a fatal line (`Epitaph panic:`, `Epitaph init exited`, `Kernel panic - not syncing` and the like), when the console stays silent for the idle timeout while a suite runs or nothing else waits, when the machine does not power off after its suite, or when the boot outlives its timeout. The summary prints the tail of its log.
 
+An Epitaph boot that fails because nothing moves any more, for the silence, the missing power-off or the timeout, is looked into before it is killed. xtask stops the machine through QEMU's gdbstub, reads the registers and the stack of each CPU, then lets it run, sends a break and `t` down the serial line, and collects the kernel's [list of its tasks](architecture.md#looking-into-a-hung-machine). The log ends with the report: the calls each CPU was in, innermost first, the calls each task sleeps in, and all registers. The summary adds a line for each CPU to the tail:
+
+```
+CPU 2 in the kernel with interrupts masked: kernel::test::sched::wedge::hold_forever at crates/kernel/src/test/sched.rs:87:13
+CPU 3 in the kernel with interrupts masked: kernel::sync::IrqSpinLock<T>::lock at crates/kernel/src/sync.rs:51:17
+```
+
+An idle CPU is in `wait_for_interrupt`, which `aarch64` runs with interrupts masked.
+
 ## Results
 
 Each result prints on one line:
@@ -179,6 +188,7 @@ expect ^hello-42$
 | `expect <regex>` | Wait until the regex matches console output that no earlier `expect` consumed |
 | `send <text>` | Type the text and a newline |
 | `sendraw <text>` | Type the text alone |
+| `report` | Look into the machine as for a hung boot, and add the report to the console output; needs `kernel epitaph` |
 
 Lines starting with `#` are comments. The regex is multi-line, so `^` and `$` match at line breaks and `$` also at the end of output, which matches a prompt; carriage returns are dropped first. `send` and `sendraw` understand `\n`, `\r`, `\t`, `\\` and `\xNN`. An `expect` waits from the moment the step before it ended, so the first one of a boot includes firmware and kernel start. All scripts for one boot run in that boot, in name order, and each one starts reading where the previous one stopped. A script that fails hands the console to the next one.
 
