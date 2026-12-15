@@ -79,10 +79,11 @@ fn scan(
     selector: &Selector,
     options: WaitOptions,
 ) -> Result<Option<Waited>, Errno> {
+    let reaps = options.exited && !options.nowait;
     let mut any = false;
     let mut found = None;
     {
-        let family = process.family.lock();
+        let mut family = process.family.lock();
         for child in family.children.iter() {
             if !selector.matches(child) {
                 continue;
@@ -108,6 +109,9 @@ fn scan(
             found = Some((child.clone(), event));
             break;
         }
+        if let Some((child, Event::Exited(_))) = found.as_ref().filter(|_| reaps) {
+            family.remove(child);
+        }
     }
     if !any {
         return Err(Errno::ECHILD);
@@ -115,12 +119,7 @@ fn scan(
     let Some((child, event)) = found else {
         return Ok(None);
     };
-    if matches!(event, Event::Exited(_)) && !options.nowait {
-        process
-            .family
-            .lock()
-            .children
-            .retain(|candidate| !Arc::ptr_eq(candidate, &child));
+    if matches!(event, Event::Exited(_)) && reaps {
         release(&child);
     }
     Ok(Some(Waited {
