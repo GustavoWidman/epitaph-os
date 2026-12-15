@@ -131,17 +131,17 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
             Arc::downgrade(&family_parent),
             exit_signal,
             parent.group(),
-            parent.cred(),
+            thread.cred(),
             parent.personality(),
             *parent.rlimits.lock(),
             handlers,
         );
-        // The death signal and dumpability start afresh; no_new_privs stays.
-        let no_new_privs = parent.controls.no_new_privs.load(Ordering::Relaxed);
+        // The death signal starts afresh.
+        let undumpable = parent.controls.undumpable.load(Ordering::Relaxed);
         child
             .controls
-            .no_new_privs
-            .store(no_new_privs, Ordering::Relaxed);
+            .undumpable
+            .store(undumpable, Ordering::Relaxed);
         child
     };
     let tid = if args.has(CloneFlags::CLONE_THREAD) {
@@ -163,11 +163,15 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let child = Thread::new(
         tid,
         process.clone(),
+        thread.cred(),
         Resources::new(Some(mm.clone()), files, fs),
         ThreadSignals::new(mask, if shares_stack { altstack } else { NO_ALTSTACK }),
         context,
     );
-    child.set_comm(&super::current().thread().comm());
+    child.set_comm(&thread.comm());
+    if thread.no_new_privs() {
+        child.set_no_new_privs();
+    }
     if args.has(CloneFlags::CLONE_CHILD_CLEARTID) {
         child.set_clear_child_tid(args.child_tid);
     }

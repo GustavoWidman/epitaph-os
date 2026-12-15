@@ -3,10 +3,10 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::sync::atomic::Ordering;
 
+use ::cred::Capability;
 use abi::{CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal};
-use cred::Capability;
 
-use super::{read_path, Result, ARG_MAX};
+use super::{cred, read_path, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
     mm::USER_END,
@@ -37,61 +37,6 @@ pub fn getppid() -> Result {
 
 pub fn gettid() -> Result {
     Ok(current().thread().tid() as u64)
-}
-
-pub fn getuid() -> Result {
-    Ok(current().process().cred().uid.into())
-}
-
-pub fn geteuid() -> Result {
-    Ok(current().process().cred().euid.into())
-}
-
-pub fn getgid() -> Result {
-    Ok(current().process().cred().gid.into())
-}
-
-pub fn getegid() -> Result {
-    Ok(current().process().cred().egid.into())
-}
-
-/// There are no saved ids apart from the effective ones.
-pub fn getresuid(real: u64, effective: u64, saved: u64) -> Result {
-    let cred = current().process().cred();
-    write_ids([real, effective, saved], [cred.uid, cred.euid, cred.euid])
-}
-
-pub fn getresgid(real: u64, effective: u64, saved: u64) -> Result {
-    let cred = current().process().cred();
-    write_ids([real, effective, saved], [cred.gid, cred.egid, cred.egid])
-}
-
-fn write_ids(addresses: [u64; 3], ids: [u32; 3]) -> Result {
-    for (address, id) in addresses.into_iter().zip(ids) {
-        uaccess::write(address, &id)?;
-    }
-    Ok(0)
-}
-
-pub fn getgroups(size: i32, list: u64) -> Result {
-    let cred = current().process().cred();
-    let count = cred.groups.len();
-    if size < 0 {
-        return Err(Errno::EINVAL);
-    }
-    if size == 0 {
-        return Ok(count as u64);
-    }
-    if (size as usize) < count {
-        return Err(Errno::EINVAL);
-    }
-    let bytes: Vec<u8> = cred
-        .groups
-        .iter()
-        .flat_map(|gid| gid.to_le_bytes())
-        .collect();
-    uaccess::copy_to_user(list, &bytes)?;
-    Ok(count as u64)
 }
 
 pub fn set_tid_address(address: u64) -> Result {
@@ -467,11 +412,18 @@ const PR_SET_PDEATHSIG: u32 = 1;
 const PR_GET_PDEATHSIG: u32 = 2;
 const PR_GET_DUMPABLE: u32 = 3;
 const PR_SET_DUMPABLE: u32 = 4;
+const PR_GET_KEEPCAPS: u32 = 7;
+const PR_SET_KEEPCAPS: u32 = 8;
 const PR_SET_NAME: u32 = 15;
 const PR_GET_NAME: u32 = 16;
+const PR_CAPBSET_READ: u32 = 23;
+const PR_CAPBSET_DROP: u32 = 24;
+const PR_GET_SECUREBITS: u32 = 27;
+const PR_SET_SECUREBITS: u32 = 28;
 const PR_SET_MM: u32 = 35;
 const PR_SET_NO_NEW_PRIVS: u32 = 38;
 const PR_GET_NO_NEW_PRIVS: u32 = 39;
+const PR_CAP_AMBIENT: u32 = 47;
 const PR_SET_MM_ARG_START: u64 = 8;
 const PR_SET_MM_ARG_END: u64 = 9;
 const PR_SET_MM_ENV_START: u64 = 10;
@@ -481,7 +433,7 @@ const SIGRTMAX: u64 = 64;
 
 /// The process controls Linux programs use. Every other option fails with
 /// `EINVAL`, as an option Linux does not know does.
-pub fn prctl(option: u32, arg2: u64, arg3: u64) -> Result {
+pub fn prctl(option: u32, [arg2, arg3, arg4, arg5]: [u64; 4]) -> Result {
     let thread = current();
     let process = thread.process();
     let controls = &process.controls;
@@ -524,13 +476,22 @@ pub fn prctl(option: u32, arg2: u64, arg3: u64) -> Result {
         }
         PR_SET_MM => set_mm(arg2, arg3),
         PR_SET_NO_NEW_PRIVS => {
-            if arg2 != 1 {
+            if [arg2, arg3, arg4, arg5] != [1, 0, 0, 0] {
                 return Err(Errno::EINVAL);
             }
-            controls.no_new_privs.store(true, Ordering::Relaxed);
+            thread.thread().set_no_new_privs();
             Ok(0)
         }
-        PR_GET_NO_NEW_PRIVS => Ok(u64::from(controls.no_new_privs.load(Ordering::Relaxed))),
+        PR_GET_NO_NEW_PRIVS if [arg2, arg3, arg4, arg5] == [0; 4] => {
+            Ok(thread.thread().no_new_privs().into())
+        }
+        PR_GET_KEEPCAPS => cred::keepcaps(),
+        PR_SET_KEEPCAPS => cred::set_keepcaps(arg2),
+        PR_CAPBSET_READ => cred::bounding_has(arg2),
+        PR_CAPBSET_DROP => cred::bounding_drop(arg2),
+        PR_GET_SECUREBITS => cred::securebits(),
+        PR_SET_SECUREBITS => cred::set_securebits(arg2),
+        PR_CAP_AMBIENT if [arg4, arg5] == [0, 0] => cred::ambient(arg2, arg3),
         _ => Err(Errno::EINVAL),
     }
 }

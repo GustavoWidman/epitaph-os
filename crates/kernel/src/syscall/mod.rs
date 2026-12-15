@@ -3,6 +3,7 @@
 //! canonical types, in the module for its area.
 
 mod attr;
+mod cred;
 mod event;
 mod fs;
 mod futex;
@@ -117,11 +118,11 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::getpid => process::getpid(),
         Sysno::getppid => process::getppid(),
         Sysno::gettid => process::gettid(),
-        Sysno::getuid => process::getuid(),
-        Sysno::geteuid => process::geteuid(),
-        Sysno::getgid => process::getgid(),
-        Sysno::getegid => process::getegid(),
-        Sysno::getgroups => process::getgroups(a0 as i32, a1),
+        Sysno::getuid => cred::getuid(),
+        Sysno::geteuid => cred::geteuid(),
+        Sysno::getgid => cred::getgid(),
+        Sysno::getegid => cred::getegid(),
+        Sysno::getgroups => cred::getgroups(a0 as i32, a1),
         Sysno::set_tid_address => process::set_tid_address(a0),
         Sysno::set_robust_list => process::set_robust_list(a0, a1),
         Sysno::arch_prctl => process::arch_prctl(a0 as u32, a1),
@@ -203,9 +204,20 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::recvmmsg => net::recvmmsg(fd(a0), a1, a2 as u32, a3 as u32, a4),
         Sysno::select => poll::select(a0 as i32, [a1, a2, a3], a4),
         Sysno::pselect6 => poll::pselect6(a0 as i32, [a1, a2, a3], a4, a5),
-        Sysno::getresuid => process::getresuid(a0, a1, a2),
-        Sysno::getresgid => process::getresgid(a0, a1, a2),
-        Sysno::prctl => process::prctl(a0 as u32, a1, a2),
+        Sysno::getresuid => cred::getresuid(a0, a1, a2),
+        Sysno::getresgid => cred::getresgid(a0, a1, a2),
+        Sysno::setuid => cred::setuid(a0 as u32),
+        Sysno::setgid => cred::setgid(a0 as u32),
+        Sysno::setreuid => cred::setreuid(a0 as u32, a1 as u32),
+        Sysno::setregid => cred::setregid(a0 as u32, a1 as u32),
+        Sysno::setresuid => cred::setresuid([a0 as u32, a1 as u32, a2 as u32]),
+        Sysno::setresgid => cred::setresgid([a0 as u32, a1 as u32, a2 as u32]),
+        Sysno::setfsuid => cred::setfsuid(a0 as u32),
+        Sysno::setfsgid => cred::setfsgid(a0 as u32),
+        Sysno::setgroups => cred::setgroups(a0 as i32, a1),
+        Sysno::capget => cred::capget(a0, a1),
+        Sysno::capset => cred::capset(a0, a1),
+        Sysno::prctl => process::prctl(a0 as u32, [a1, a2, a3, a4]),
         Sysno::sched_getaffinity => sched::sched_getaffinity(a0 as i32, a1, a2),
         Sysno::sched_setaffinity => sched::sched_setaffinity(a0 as i32, a1, a2),
         Sysno::sched_getscheduler => sched::sched_getscheduler(a0 as i32),

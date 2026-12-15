@@ -1,0 +1,127 @@
+//! System calls made directly. The C library's `setuid` and its relatives
+//! change every thread's ids; the kernel's change only the caller's.
+
+use std::ffi::{c_char, c_long, CString};
+
+extern "C" {
+    fn syscall(number: c_long, ...) -> c_long;
+}
+
+macro_rules! numbers {
+    ($($name:ident $x86_64:literal $aarch64:literal)*) => {
+        /// The number of each system call the tests make themselves.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[allow(non_camel_case_types)]
+        pub enum Sys { $($name),* }
+
+        impl Sys {
+            pub fn number(self) -> c_long {
+                match self {
+                    $(Sys::$name => if cfg!(target_arch = "x86_64") { $x86_64 } else { $aarch64 }),*
+                }
+            }
+        }
+    };
+}
+
+numbers! {
+    capget 125 90
+    capset 126 91
+    chroot 161 51
+    clone 56 220
+    execve 59 221
+    faccessat2 439 439
+    fchmodat 268 53
+    fchownat 260 54
+    fcntl 72 25
+    getgroups 115 158
+    getpid 39 172
+    getresgid 120 150
+    getresuid 118 148
+    gettid 186 178
+    getxattr 191 8
+    ioctl 16 29
+    kill 62 129
+    linkat 265 37
+    listxattr 194 11
+    lsetxattr 189 6
+    mkdirat 258 34
+    mknodat 259 33
+    mount 165 40
+    openat 257 56
+    prctl 157 167
+    prlimit64 302 261
+    reboot 169 142
+    removexattr 197 14
+    renameat2 316 276
+    sched_setaffinity 203 122
+    seccomp 317 277
+    setdomainname 171 162
+    setfsgid 123 152
+    setfsuid 122 151
+    setgid 106 144
+    setgroups 116 159
+    sethostname 170 161
+    setregid 114 143
+    setresgid 119 149
+    setresuid 117 147
+    setreuid 113 145
+    setuid 105 146
+    setxattr 188 5
+    socket 41 198
+    symlinkat 266 36
+    tgkill 234 131
+    truncate 76 45
+    umount2 166 39
+    unlinkat 263 35
+    utimensat 280 88
+}
+
+/// Makes the call and returns its result, or its error number.
+pub fn call<const N: usize>(sys: Sys, args: [u64; N]) -> Result<u64, i32> {
+    let mut all = [0u64; 6];
+    all[..N].copy_from_slice(&args);
+    let [a, b, c, d, e, f] = all;
+    // SAFETY: the callers pass arguments the call they name takes.
+    let result = unsafe { syscall(sys.number(), a, b, c, d, e, f) };
+    if result == -1 {
+        Err(super::sys::errno())
+    } else {
+        Ok(result as u64)
+    }
+}
+
+/// A string argument. It must outlive the call.
+pub fn text(string: &str) -> CString {
+    CString::new(string).expect("no NUL inside")
+}
+
+/// The address of a string argument.
+pub fn at(string: &CString) -> u64 {
+    string.as_ptr() as *const c_char as u64
+}
+
+/// `AT_FDCWD` as an argument.
+pub const CWD: u64 = -100i64 as u64;
+/// An id or a number of -1.
+pub const KEEP: u32 = u32::MAX;
+
+pub const EPERM: i32 = 1;
+pub const ENOENT: i32 = 2;
+pub const ESRCH: i32 = 3;
+pub const EIO: i32 = 5;
+pub const ENXIO: i32 = 6;
+pub const EBADF: i32 = 9;
+pub const EAGAIN: i32 = 11;
+pub const ENOMEM: i32 = 12;
+pub const EACCES: i32 = 13;
+pub const EFAULT: i32 = 14;
+pub const EBUSY: i32 = 16;
+pub const EEXIST: i32 = 17;
+pub const EINVAL: i32 = 22;
+pub const EMFILE: i32 = 24;
+pub const ENOTTY: i32 = 25;
+pub const EROFS: i32 = 30;
+pub const ENOSYS: i32 = 38;
+pub const ENODATA: i32 = 61;
+pub const EOPNOTSUPP: i32 = 95;

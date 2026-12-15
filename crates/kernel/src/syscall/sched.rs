@@ -7,7 +7,7 @@ use abi::Errno;
 use super::{process::process_or_self, signal::find_thread, Result};
 use crate::{
     percpu::{self, CpuSet},
-    process::{current, Pid},
+    process::{self, current, Pid},
     sched::{self, Task},
     uaccess,
 };
@@ -44,10 +44,14 @@ pub fn sched_getaffinity(tid: Pid, len: u64, mask: u64) -> Result {
 /// be at least one. Bits past the kernel's mask name CPUs that do not
 /// exist.
 pub fn sched_setaffinity(tid: Pid, len: u64, mask: u64) -> Result {
-    let task = thread(tid)?;
     let mut bytes = [0u8; CPU_MASK_BYTES as usize];
     let read = len.min(CPU_MASK_BYTES) as usize;
     uaccess::copy_from_user(mask, &mut bytes[..read])?;
+    let task = thread(tid)?;
+    let target = task.user().ok_or(Errno::ESRCH)?;
+    if !process::cred().may_schedule(&target.cred()) {
+        return Err(Errno::EPERM);
+    }
     let cpus = CpuSet(u64::from_le_bytes(bytes)).intersect(percpu::online());
     if cpus.is_empty() {
         return Err(Errno::EINVAL);
