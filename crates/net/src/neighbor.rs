@@ -85,6 +85,9 @@ pub enum State {
     Delay,
     Probe,
     Failed,
+    /// Set by hand for a network that resolves nothing, and for good.
+    NoArp,
+    Permanent,
 }
 
 impl State {
@@ -97,7 +100,20 @@ impl State {
             State::Delay => 0x08,
             State::Probe => 0x10,
             State::Failed => 0x20,
+            State::NoArp => 0x40,
+            State::Permanent => 0x80,
         }
+    }
+
+    /// The state an `ndm_state` asks for: the first it has a bit of, from
+    /// the one that says most.
+    pub fn from_nud(value: u16) -> Option<State> {
+        use State::*;
+        [
+            Permanent, NoArp, Reachable, Probe, Stale, Delay, Incomplete, Failed,
+        ]
+        .into_iter()
+        .find(|state| value & state.nud() != 0)
     }
 }
 
@@ -204,6 +220,8 @@ enum Phase<P> {
         probes: u32,
     },
     Failed,
+    /// An administrator's, which no message changes.
+    Fixed(Mac, State),
 }
 
 impl<P> Phase<P> {
@@ -215,6 +233,7 @@ impl<P> Phase<P> {
             Phase::Delay(_) => State::Delay,
             Phase::Probe { .. } => State::Probe,
             Phase::Failed => State::Failed,
+            Phase::Fixed(_, state) => *state,
         }
     }
 
@@ -223,6 +242,7 @@ impl<P> Phase<P> {
             Phase::Reachable(mac)
             | Phase::Stale(mac)
             | Phase::Delay(mac)
+            | Phase::Fixed(mac, _)
             | Phase::Probe { mac, .. } => Some(mac),
             Phase::Incomplete { .. } | Phase::Failed => None,
         }
@@ -250,7 +270,12 @@ pub struct Cache<P> {
     pub config: Config,
     entries: BTreeMap<Key, Entry<P>>,
     timers: BTreeSet<(Instant, Key)>,
+    /// How many entries are an administrator's.
+    fixed: usize,
 }
+
+/// The timer of an entry that stays.
+const NEVER: Instant = Instant(u64::MAX);
 
 impl<P> Cache<P> {
     pub fn new(config: Config) -> Cache<P> {
@@ -258,6 +283,7 @@ impl<P> Cache<P> {
             config,
             entries: BTreeMap::new(),
             timers: BTreeSet::new(),
+            fixed: 0,
         }
     }
 
@@ -290,7 +316,8 @@ impl<P> Cache<P> {
 
     /// The earliest timer.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.timers.first().map(|&(at, _)| at)
+        let first = self.timers.first().map(|&(at, _)| at);
+        first.filter(|&at| at != NEVER)
     }
 
     /// Sends `packet`, of `bytes` bytes, to `key`: at once when its MAC is
@@ -311,9 +338,10 @@ impl<P> Cache<P> {
         };
         entry.used = now;
         match &mut entry.phase {
-            Phase::Reachable(mac) | Phase::Delay(mac) | Phase::Probe { mac, .. } => {
-                Resolve::Send(*mac, packet)
-            }
+            Phase::Reachable(mac)
+            | Phase::Delay(mac)
+            | Phase::Fixed(mac, _)
+            | Phase::Probe { mac, .. } => Resolve::Send(*mac, packet),
             Phase::Stale(mac) => {
                 let mac = *mac;
                 entry.phase = Phase::Delay(mac);
@@ -366,6 +394,9 @@ impl<P> Cache<P> {
             }
             return Vec::new();
         };
+        if let Phase::Fixed(..) = entry.phase {
+            return Vec::new();
+        }
         let Some(old) = entry.phase.mac() else {
             // Resolving or failed: only a MAC helps.
             let Some(mac) = mac else {
@@ -414,6 +445,9 @@ impl<P> Cache<P> {
         let Some(entry) = self.entries.get_mut(&key) else {
             return;
         };
+        if let Phase::Fixed(..) = entry.phase {
+            return;
+        }
         if let Some(mac) = entry.phase.mac() {
             entry.phase = Phase::Reachable(mac);
             arm(&mut self.timers, key, entry, at);
@@ -470,7 +504,7 @@ impl<P> Cache<P> {
                     actions.push(Action::Solicit { key, to: Some(mac) });
                     Some(now + config.retrans_time)
                 }
-                Phase::Stale(_) | Phase::Failed => None,
+                Phase::Stale(_) | Phase::Failed | Phase::Fixed(..) => None,
             };
             match next {
                 Some(at) => arm(&mut self.timers, key, entry, at),
@@ -488,7 +522,42 @@ impl<P> Cache<P> {
             return false;
         };
         self.timers.remove(&(entry.timer, key));
+        self.fixed -= usize::from(entry.timer == NEVER);
         true
+    }
+
+    /// Makes `key` what an administrator says it is, `mac` in `state`, and
+    /// returns the packets that were waiting for that. False when there is
+    /// no room for it.
+    pub fn set(&mut self, now: Instant, key: Key, mac: Mac, state: State) -> (Vec<(Mac, P)>, bool) {
+        let config = self.config;
+        let (phase, timer) = match state {
+            State::Reachable => (Phase::Reachable(mac), now + config.reachable_time),
+            State::Stale => (Phase::Stale(mac), now + config.stale_time),
+            State::Delay => (Phase::Delay(mac), now + config.delay),
+            State::Probe => (Phase::Probe { mac, probes: 0 }, now + config.retrans_time),
+            State::Incomplete | State::Failed => (Phase::Failed, now + config.failed_time),
+            State::NoArp | State::Permanent => (Phase::Fixed(mac, state), NEVER),
+        };
+        let resolved = phase.mac().is_some();
+        let old = match self.entries.remove(&key) {
+            Some(old) => {
+                self.timers.remove(&(old.timer, key));
+                self.fixed -= usize::from(old.timer == NEVER);
+                Some(old.phase)
+            }
+            None if timer != NEVER && !self.make_room() => return (Vec::new(), false),
+            None => None,
+        };
+        self.fixed += usize::from(timer == NEVER);
+        self.insert(key, phase, timer, now);
+        let waiting = match old {
+            Some(Phase::Incomplete { queue, .. }) if resolved => {
+                queue.into_iter().map(|(packet, _)| (mac, packet)).collect()
+            }
+            _ => Vec::new(),
+        };
+        (waiting, true)
     }
 
     /// Forgets every neighbor on an interface, as when it goes down.
@@ -521,7 +590,8 @@ impl<P> Cache<P> {
     /// least recently used stale ones down to half the capacity when the
     /// cache is full, as Linux's forced collection does.
     fn make_room(&mut self) -> bool {
-        if self.entries.len() < self.config.capacity {
+        // What an administrator set stays, and takes nobody's place.
+        if self.entries.len() - self.fixed < self.config.capacity {
             return true;
         }
         let mut victims: Vec<(bool, Instant, Key)> = self
@@ -534,11 +604,11 @@ impl<P> Cache<P> {
             })
             .collect();
         victims.sort_unstable();
-        let excess = self.entries.len() - self.config.capacity / 2;
+        let excess = self.entries.len() - self.fixed - self.config.capacity / 2;
         for (_, _, key) in victims.into_iter().take(excess) {
             self.remove(key);
         }
-        self.entries.len() < self.config.capacity
+        self.entries.len() - self.fixed < self.config.capacity
     }
 }
 

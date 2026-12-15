@@ -8,12 +8,21 @@ pub const HEADER: usize = 8;
 pub mod v4 {
     pub const ECHO_REPLY: u8 = 0;
     pub const DEST_UNREACHABLE: u8 = 3;
+    pub const REDIRECT: u8 = 5;
     pub const ECHO_REQUEST: u8 = 8;
     pub const TIME_EXCEEDED: u8 = 11;
     pub const PARAMETER_PROBLEM: u8 = 12;
 
+    // The codes of a destination that is unreachable.
+    pub const NET_UNREACHABLE: u8 = 0;
+    pub const HOST_UNREACHABLE: u8 = 1;
     pub const PROTOCOL_UNREACHABLE: u8 = 2;
     pub const PORT_UNREACHABLE: u8 = 3;
+    pub const FRAGMENTATION_NEEDED: u8 = 4;
+    pub const PROHIBITED: u8 = 13;
+
+    /// The code of a redirect for one host.
+    pub const REDIRECT_HOST: u8 = 1;
 }
 
 pub mod v6 {
@@ -24,7 +33,15 @@ pub mod v6 {
     pub const ECHO_REQUEST: u8 = 128;
     pub const ECHO_REPLY: u8 = 129;
 
+    // The codes of a destination that is unreachable.
+    pub const NO_ROUTE: u8 = 0;
+    pub const PROHIBITED: u8 = 1;
+    pub const BEYOND_SCOPE: u8 = 2;
+    pub const ADDRESS_UNREACHABLE: u8 = 3;
     pub const PORT_UNREACHABLE: u8 = 4;
+
+    /// The code of a parameter problem about a protocol nobody has.
+    pub const UNKNOWN_NEXT_HEADER: u8 = 1;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +80,7 @@ impl Header {
         } else {
             matches!(
                 self.kind,
-                v4::DEST_UNREACHABLE | v4::TIME_EXCEEDED | v4::PARAMETER_PROBLEM
+                v4::DEST_UNREACHABLE | v4::REDIRECT | v4::TIME_EXCEEDED | v4::PARAMETER_PROBLEM
             )
         }
     }
