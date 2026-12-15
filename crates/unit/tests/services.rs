@@ -1,0 +1,646 @@
+//! The state machine of each service type, with failures and timeouts at
+//! every step.
+
+mod common;
+
+use common::world::World;
+use unit::config::JobMode;
+use unit::manager::{JobResult, Request};
+use unit::value::{Exit, SIGABRT, SIGHUP, SIGKILL, SIGTERM};
+
+fn service(settings: &str) -> String {
+    format!("[Unit]\nDefaultDependencies=no\n[Service]\n{settings}\n")
+}
+
+fn world(settings: &str) -> World {
+    World::new(&[("a.service", &service(settings))])
+}
+
+/// The world with `a.service` asked to start.
+fn started(settings: &str) -> World {
+    let mut world = world(settings);
+    world.start("a.service");
+    world
+}
+
+fn killed(signal: i32) -> Exit {
+    Exit::Signal {
+        signal,
+        core: false,
+    }
+}
+
+// Types.
+
+#[test]
+fn simple_is_up_once_its_process_is_there() {
+    let mut world = started("ExecStart=/daemon");
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert_eq!(world.result("a.service"), "success");
+    assert!(world.released.iter().any(|name| name == "a.service"));
+
+    // Its type does not wait for the program, so the start went well.
+    let world = started("ExecStart=/false");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.result("a.service"), "exit-code");
+}
+
+#[test]
+fn a_process_that_cannot_be_started_fails_the_service() {
+    for kind in ["simple", "exec", "forking", "oneshot", "notify", "idle"] {
+        let world = started(&format!("Type={kind}\nExecStart=/absent"));
+        assert_eq!(world.last_result(), Some(JobResult::Failed), "{kind}");
+        assert_eq!(world.state("a.service"), "failed (failed)", "{kind}");
+        assert_eq!(world.result("a.service"), "resources", "{kind}");
+        world.assert_idle();
+    }
+}
+
+#[test]
+fn exec_waits_for_the_program_to_run() {
+    let world = started("Type=exec\nExecStart=/daemon");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.state("a.service"), "active (running)");
+}
+
+#[test]
+fn oneshot_is_up_when_its_commands_have_ended() {
+    let mut world = started("Type=oneshot\nExecStart=/sleep 1 a\nExecStart=/sleep 1 b");
+    assert_eq!(world.state("a.service"), "activating (start)");
+    assert_eq!(world.started, ["a.service: /sleep 1 a"]);
+    world.pass(2.0);
+    assert_eq!(world.started.len(), 2);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+
+    let world = started("Type=oneshot\nExecStart=/true\nRemainAfterExit=yes");
+    assert_eq!(world.state("a.service"), "active (exited)");
+}
+
+#[test]
+fn oneshot_stops_at_the_first_command_that_fails() {
+    let world = started("Type=oneshot\nExecStart=/false\nExecStart=/true");
+    assert_eq!(world.started, ["a.service: /false"]);
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    let world = started("Type=oneshot\nExecStart=-/false\nExecStart=/true");
+    assert_eq!(world.started.len(), 2);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+}
+
+#[test]
+fn oneshot_has_no_start_timeout_but_one_it_is_given() {
+    let mut world = started("Type=oneshot\nExecStart=/sleep 4000");
+    world.pass(3999.0);
+    assert_eq!(world.state("a.service"), "activating (start)");
+    let mut world = started("Type=oneshot\nExecStart=/sleep 4000\nTimeoutStartSec=5");
+    world.pass(5.0);
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.result("a.service"), "timeout");
+}
+
+#[test]
+fn forking_is_up_when_its_first_process_ends() {
+    let mut world = world("Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork");
+    world.pid_files.insert("/run/a.pid".to_string(), 101);
+    world.start("a.service");
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.main_pid("a.service"), 101);
+    world.exit("a.service", Exit::Status(4));
+    assert_eq!(world.result("a.service"), "exit-code");
+}
+
+#[test]
+fn forking_without_a_pid_file_lives_as_long_as_its_processes() {
+    let mut world = started("Type=forking\nExecStart=/fork");
+    assert_eq!(world.state("a.service"), "active (running)");
+    let daemon = world.running("a.service")[0].pid;
+    world.exit_pid(daemon, Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+}
+
+#[test]
+fn forking_fails_with_its_first_process() {
+    let world = started("Type=forking\nExecStart=/false");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    let mut world = started("Type=forking\nExecStart=/daemon\nTimeoutStartSec=3");
+    assert_eq!(world.state("a.service"), "activating (start)");
+    world.pass(3.0);
+    assert_eq!(world.result("a.service"), "timeout");
+}
+
+#[test]
+fn notify_is_up_when_it_says_so() {
+    let mut world = started("Type=notify\nExecStart=/daemon");
+    assert_eq!(world.state("a.service"), "activating (start)");
+    world.notify("a.service", "STATUS=warming up");
+    assert_eq!(world.property("a.service", "StatusText"), "warming up");
+    assert!(world.finished.is_empty());
+    world.notify("a.service", "READY=1\nSTATUS=serving");
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.property("a.service", "StatusText"), "serving");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+}
+
+#[test]
+fn notify_that_ends_or_waits_too_long_fails() {
+    let mut world = started("Type=notify\nExecStart=/daemon");
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.result("a.service"), "protocol");
+    let mut world = started("Type=notify\nExecStart=/daemon\nTimeoutStartSec=3");
+    world.pass(2.0);
+    world.notify("a.service", "EXTEND_TIMEOUT_USEC=5000000");
+    world.pass(4.0);
+    assert_eq!(world.state("a.service"), "activating (start)");
+    world.pass(1.0);
+    assert_eq!(world.result("a.service"), "timeout");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+}
+
+#[test]
+fn only_those_allowed_may_notify() {
+    for (access, main, other) in [
+        ("main", true, false),
+        ("all", true, true),
+        ("exec", true, false),
+    ] {
+        let settings = format!("Type=notify\nNotifyAccess={access}\nExecStart=/daemon");
+        for (from_main, expected) in [(true, main), (false, other)] {
+            let mut world = started(&settings);
+            let pid = if from_main {
+                world.main_pid("a.service")
+            } else {
+                4
+            };
+            world.notify_from("a.service", pid, "READY=1");
+            let up = world.state("a.service") == "active (running)";
+            assert_eq!(up, expected, "{access}, from main: {from_main}");
+        }
+    }
+}
+
+#[test]
+fn a_service_names_its_main_process() {
+    let mut world = started("Type=notify\nNotifyAccess=all\nExecStart=/daemon");
+    world.notify("a.service", "READY=1\nMAINPID=4321");
+    assert_eq!(world.property("a.service", "MainPID"), "4321");
+}
+
+#[test]
+fn notify_reload_goes_through_a_signal_and_two_messages() {
+    let mut world = started("Type=notify-reload\nExecStart=/daemon");
+    world.notify("a.service", "READY=1");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_eq!(world.state("a.service"), "reloading (reload-signal)");
+    assert_eq!(world.signals, [("a.service".to_string(), SIGHUP)]);
+    world.notify("a.service", "RELOADING=1\nMONOTONIC_USEC=1");
+    assert_eq!(world.state("a.service"), "reloading (reload-notify)");
+    world.notify("a.service", "READY=1");
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+}
+
+#[test]
+fn idle_waits_for_the_other_jobs() {
+    let mut world = World::new(&[
+        (
+            "all.target",
+            "[Unit]\nDefaultDependencies=no\nWants=a.service b.service\n",
+        ),
+        ("a.service", &service("Type=idle\nExecStart=/daemon")),
+        ("b.service", &service("Type=oneshot\nExecStart=/sleep 2")),
+    ]);
+    world.start("all.target");
+    assert_eq!(world.started, ["b.service: /sleep 2"]);
+    world.pass(2.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    // Nor does it wait for ever.
+    world
+        .tree
+        .unit("b.service", &service("Type=oneshot\nExecStart=/sleep 99"));
+    world.event(unit::manager::Event::DaemonReload);
+    world.stop("a.service");
+    world.request(Request::Restart, "all.target", JobMode::Replace);
+    assert_eq!(world.state("a.service"), "activating (start)");
+    world.pass(5.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+}
+
+// The commands around the main one.
+
+#[test]
+fn commands_run_in_order() {
+    let mut world = started(
+        "ExecCondition=/true cond\nExecStartPre=/true pre1\nExecStartPre=-/false pre2\n\
+         ExecStart=/daemon\nExecStartPost=/true post\nExecStop=/true stop\n\
+         ExecStopPost=/true stop-post\nExecReload=/true reload",
+    );
+    assert_eq!(world.state("a.service"), "active (running)");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    world.stop("a.service");
+    assert_eq!(
+        world.started,
+        [
+            "/true cond",
+            "/true pre1",
+            "/false pre2",
+            "/daemon",
+            "/true post",
+            "/true reload",
+            "/true stop",
+            "/true stop-post"
+        ]
+        .map(|command| format!("a.service: {command}"))
+    );
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+}
+
+#[test]
+fn a_failed_start_pre_keeps_the_service_down() {
+    let world = started("ExecStartPre=/false\nExecStart=/daemon\nExecStopPost=/true post");
+    assert_eq!(
+        world.started,
+        ["a.service: /false", "a.service: /true post"]
+    );
+    assert_eq!(world.result("a.service"), "exit-code");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+}
+
+#[test]
+fn a_failed_start_post_ends_the_service() {
+    let world = started("ExecStart=/daemon\nExecStartPost=/false\nExecStop=/true stop");
+    assert!(world.running("a.service").is_empty());
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.position("a.service: /true stop"), 2);
+}
+
+#[test]
+fn exec_condition_skips_without_failing() {
+    let world = started("ExecCondition=/exit 1\nExecStart=/daemon");
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert_eq!(world.result("a.service"), "exec-condition");
+    let world = started("ExecCondition=/exit 255\nExecStart=/daemon");
+    assert_eq!(world.state("a.service"), "failed (failed)");
+}
+
+#[test]
+fn a_failed_reload_leaves_the_service_up() {
+    let mut world = started("ExecStart=/daemon\nExecReload=/false");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    assert_eq!(world.state("a.service"), "active (running)");
+    let mut world = started("ExecStart=/daemon\nExecReload=/daemon 2\nTimeoutStartSec=4");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_eq!(world.state("a.service"), "reloading (reload)");
+    world.pass(4.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    assert_eq!(world.running("a.service").len(), 1);
+}
+
+#[test]
+fn a_reload_of_a_service_that_has_none_or_is_down_does_not_happen() {
+    let mut world = started("ExecStart=/daemon");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_ne!(world.last_result(), Some(JobResult::Done));
+    world.request(Request::ReloadOrRestart, "a.service", JobMode::Replace);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+    assert_eq!(world.started.len(), 2);
+    world.stop("a.service");
+    world.request(Request::TryRestart, "a.service", JobMode::Replace);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    world.request(Request::Reload, "a.service", JobMode::Replace);
+    assert_ne!(world.last_result(), Some(JobResult::Done));
+    world.assert_idle();
+}
+
+#[test]
+fn commands_see_what_became_of_the_service() {
+    let mut world = started("ExecStart=/daemon\nExecStop=/daemon stop\nExecStopPost=/daemon post");
+    let main = world.main_pid("a.service").to_string();
+    let variable = |world: &World, command: &str, name: &str| {
+        let process = world.processes.iter().find(|it| it.command == command);
+        let environment = &process.expect("it runs").environment;
+        let value = environment.iter().find(|(key, _)| key == name);
+        value.map(|(_, value)| value.clone())
+    };
+    let invocation = variable(&world, "/daemon", "INVOCATION_ID").expect("it has one");
+    assert_eq!(invocation.len(), 32);
+    world.stop("a.service");
+    assert_eq!(variable(&world, "/daemon stop", "MAINPID"), Some(main));
+    world.exit("a.service", killed(SIGKILL));
+    let control = world.running("a.service")[0].pid;
+    world.exit_pid(control, Exit::SUCCESS);
+    let of_post = |name| variable(&world, "/daemon post", name);
+    assert_eq!(of_post("SERVICE_RESULT").as_deref(), Some("signal"));
+    assert_eq!(of_post("EXIT_CODE").as_deref(), Some("killed"));
+    assert_eq!(of_post("EXIT_STATUS").as_deref(), Some("KILL"));
+    assert_eq!(of_post("INVOCATION_ID"), Some(invocation));
+}
+
+// Stopping.
+
+#[test]
+fn stopping_escalates_to_sigkill() {
+    let mut world = started("ExecStart=/stubborn\nTimeoutStopSec=7");
+    world.stop("a.service");
+    assert_eq!(world.state("a.service"), "deactivating (stop-sigterm)");
+    world.pass(6.0);
+    assert_eq!(world.signals.len(), 1);
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.result("a.service"), "timeout");
+    let signals: Vec<i32> = world.signals.iter().map(|(_, signal)| *signal).collect();
+    assert_eq!(signals[..2], [SIGTERM, SIGKILL]);
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+}
+
+#[test]
+fn processes_nothing_can_end_are_given_up_on() {
+    let mut world = started("ExecStart=/stubborn\nTimeoutStopSec=1");
+    world.unkillable.push("a.service".to_string());
+    world.stop("a.service");
+    world.pass(10.0);
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    world.assert_idle();
+}
+
+#[test]
+fn kill_mode_chooses_who_is_signalled() {
+    for (mode, left) in [
+        ("control-group", 0),
+        ("mixed", 0),
+        ("process", 1),
+        ("none", 2),
+    ] {
+        let mut world = world(&format!(
+            "Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork\nExecStartPost=/fork\n\
+             KillMode={mode}"
+        ));
+        world.pid_files.insert("/run/a.pid".to_string(), 101);
+        world.start("a.service");
+        assert_eq!(world.running("a.service").len(), 2, "{mode}");
+        world.stop("a.service");
+        assert_eq!(world.running("a.service").len(), left, "{mode}");
+        assert_eq!(world.state("a.service"), "inactive (dead)", "{mode}");
+    }
+}
+
+#[test]
+fn mixed_ends_the_others_without_asking() {
+    let mut world = world(
+        "Type=forking\nPIDFile=/run/a.pid\nExecStart=/fork\nExecStartPost=/fork\nKillMode=mixed",
+    );
+    world.pid_files.insert("/run/a.pid".to_string(), 101);
+    world.start("a.service");
+    world.stop("a.service");
+    let signals: Vec<i32> = world.signals.iter().map(|(_, signal)| *signal).collect();
+    assert_eq!(signals[..2], [SIGTERM, SIGKILL]);
+}
+
+#[test]
+fn kill_signal_and_its_siblings() {
+    let mut world = started("ExecStart=/stubborn\nKillSignal=SIGQUIT\nRestartKillSignal=SIGINT");
+    world.request(Request::Restart, "a.service", JobMode::Replace);
+    assert_eq!(world.signals[0].1, 2);
+    world.stop("a.service");
+    assert!(world.signals.iter().any(|(_, signal)| *signal == 3));
+    let mut world = started("ExecStart=/stubborn\nSendSIGKILL=no\nTimeoutStopSec=1");
+    world.stop("a.service");
+    world.pass(10.0);
+    assert!(world.signals.iter().all(|(_, signal)| *signal != SIGKILL));
+    assert_eq!(world.running("a.service").len(), 1);
+}
+
+#[test]
+fn a_stop_while_starting_ends_the_start() {
+    let mut world = started("ExecStartPre=/daemon pre\nExecStart=/daemon");
+    assert_eq!(world.state("a.service"), "activating (start-pre)");
+    world.stop("a.service");
+    assert!(world.processes.is_empty());
+    assert_eq!(world.started.len(), 1);
+    world.assert_idle();
+}
+
+#[test]
+fn a_service_that_says_it_stops_is_not_signalled() {
+    let mut world = started("Type=notify\nExecStart=/daemon");
+    world.notify("a.service", "READY=1");
+    world.notify("a.service", "STOPPING=1");
+    assert_eq!(world.state("a.service"), "deactivating (stop-sigterm)");
+    assert!(world.signals.is_empty());
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+}
+
+#[test]
+fn runtime_max_ends_a_service() {
+    let mut world = started("ExecStart=/daemon\nRuntimeMaxSec=5");
+    world.pass(4.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    world.pass(1.0);
+    assert_eq!(world.result("a.service"), "timeout");
+}
+
+#[test]
+fn leftover_processes_go_with_the_main_one() {
+    let mut world = started("ExecStart=/daemon\nExecStartPost=/fork");
+    assert_eq!(world.running("a.service").len(), 2);
+    world.exit("a.service", Exit::SUCCESS);
+    assert!(world.processes.is_empty());
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+}
+
+// Exit statuses and restarts.
+
+#[test]
+fn restart_table() {
+    // The table of systemd.service(5): what each setting does after a clean
+    // exit, an unclean one, a signal, a timeout and a missed watchdog.
+    let table = [
+        ("no", [false, false, false, false, false]),
+        ("always", [true, true, true, true, true]),
+        ("on-success", [true, false, false, false, false]),
+        ("on-failure", [false, true, true, true, true]),
+        ("on-abnormal", [false, false, true, true, true]),
+        ("on-abort", [false, false, true, false, false]),
+        ("on-watchdog", [false, false, false, false, true]),
+    ];
+    for (restart, expected) in table {
+        for (cause, expected) in expected.into_iter().enumerate() {
+            let mut world = started(&format!(
+                "Type=notify\nExecStart=/daemon\nRestart={restart}\nRestartSec=1\n\
+                 TimeoutStartSec=5\nWatchdogSec=5"
+            ));
+            if cause != 3 {
+                world.notify("a.service", "READY=1");
+            }
+            match cause {
+                0 => world.exit("a.service", Exit::SUCCESS),
+                1 => world.exit("a.service", Exit::Status(1)),
+                2 => world.exit("a.service", killed(SIGKILL)),
+                3 => {
+                    // The watchdog is off until it is up.
+                    world.notify("a.service", "WATCHDOG_USEC=900000000");
+                    world.pass(5.0);
+                }
+                _ => world.pass(5.0),
+            }
+            let restarts = world.state("a.service") == "activating (auto-restart)";
+            assert_eq!(restarts, expected, "{restart}, cause {cause}");
+            world.pass(1.5);
+            assert_eq!(world.started.len(), 1 + usize::from(expected));
+        }
+    }
+}
+
+#[test]
+fn a_stop_is_not_undone_by_a_restart() {
+    let mut world = started("ExecStart=/daemon\nRestart=always");
+    world.stop("a.service");
+    world.pass(5.0);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    world.start("a.service");
+    world.exit("a.service", Exit::SUCCESS);
+    assert_eq!(world.state("a.service"), "activating (auto-restart)");
+    world.stop("a.service");
+    world.pass(5.0);
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    assert_eq!(world.started.len(), 2);
+}
+
+#[test]
+fn restarts_stop_at_the_start_limit() {
+    let units = "[Unit]\nDefaultDependencies=no\nStartLimitBurst=3\nStartLimitIntervalSec=20\n\
+                 OnFailure=b.service\n[Service]\nExecStart=/false\nRestart=on-failure\n";
+    let mut world = World::new(&[
+        ("a.service", units),
+        ("b.service", &service("ExecStart=/daemon")),
+    ]);
+    world.start("a.service");
+    world.pass(5.0);
+    assert_eq!(world.state("a.service"), "failed (failed)");
+    assert_eq!(world.result("a.service"), "start-limit-hit");
+    assert_eq!(world.started.len(), 4, "three tries and OnFailure=");
+    assert_eq!(world.state("b.service"), "active (running)");
+    world.start("a.service");
+    assert_eq!(world.last_result(), Some(JobResult::Failed));
+    world.event(unit::manager::Event::ResetFailed(vec![
+        unit::name::Name::new("a.service"),
+    ]));
+    assert_eq!(world.state("a.service"), "inactive (dead)");
+    world.start("a.service");
+    assert_eq!(world.last_result(), Some(JobResult::Done));
+}
+
+#[test]
+fn the_start_limit_forgets() {
+    let mut world = started("ExecStart=/false\nRestart=on-failure\nRestartSec=4");
+    world.pass(100.0);
+    assert!(world.started.len() > 20, "{}", world.started.len());
+    world.assert_idle();
+}
+
+#[test]
+fn stored_descriptors_last_through_restarts() {
+    let mut world = started("ExecStart=/daemon\nRestart=on-failure\nFileDescriptorStoreMax=1");
+    world.request(Request::Restart, "a.service", JobMode::Replace);
+    world.exit("a.service", killed(SIGKILL));
+    world.pass(1.0);
+    assert_eq!(world.state("a.service"), "active (running)");
+    assert_eq!(world.forgotten, [""; 0]);
+    world.stop("a.service");
+    assert_eq!(world.forgotten, ["a.service"]);
+}
+
+#[test]
+fn restart_prevent_and_force_statuses() {
+    let settings = "ExecStart=/daemon\nRestart=on-failure\nRestartPreventExitStatus=7 SIGUSR1\n\
+                    RestartForceExitStatus=0";
+    for (exit, restarts) in [
+        (Exit::Status(7), false),
+        (killed(10), false),
+        (Exit::Status(0), true),
+        (Exit::Status(8), true),
+    ] {
+        let mut world = started(settings);
+        world.exit("a.service", exit);
+        let state = world.state("a.service");
+        assert_eq!(state == "activating (auto-restart)", restarts, "{exit}");
+    }
+}
+
+#[test]
+fn success_exit_status_adds_to_the_clean_ones() {
+    let settings = "ExecStart=/daemon\nSuccessExitStatus=42 TEMPFAIL SIGKILL";
+    for (exit, result) in [
+        (Exit::Status(42), "success"),
+        (Exit::Status(75), "success"),
+        (killed(SIGKILL), "success"),
+        (killed(SIGTERM), "success"),
+        (killed(SIGABRT), "signal"),
+        (Exit::Status(43), "exit-code"),
+        (
+            Exit::Signal {
+                signal: SIGABRT,
+                core: true,
+            },
+            "core-dump",
+        ),
+    ] {
+        let mut world = started(settings);
+        world.exit("a.service", exit);
+        assert_eq!(world.result("a.service"), result, "{exit}");
+    }
+}
+
+#[test]
+fn a_restart_takes_dependents_along() {
+    let mut world = World::new(&[
+        ("a.service", &service("ExecStart=/daemon a")),
+        (
+            "b.service",
+            "[Unit]\nDefaultDependencies=no\nRequires=a.service\nAfter=a.service\n\
+             [Service]\nExecStart=/daemon b\n",
+        ),
+    ]);
+    world.start("b.service");
+    world.started.clear();
+    world.request(Request::Restart, "a.service", JobMode::Replace);
+    assert_eq!(
+        world.started,
+        ["a.service: /daemon a", "b.service: /daemon b"]
+    );
+}
+
+// The watchdog.
+
+#[test]
+fn a_watchdog_has_to_be_fed() {
+    let mut world = started("Type=notify\nExecStart=/stubborn\nWatchdogSec=10\nTimeoutStopSec=1");
+    world.notify("a.service", "READY=1");
+    for _ in 0..5 {
+        world.pass(9.0);
+        world.notify("a.service", "WATCHDOG=1");
+    }
+    assert_eq!(world.state("a.service"), "active (running)");
+    world.pass(10.0);
+    assert_eq!(world.result("a.service"), "watchdog");
+    assert_eq!(world.signals[0], ("a.service".to_string(), SIGABRT));
+}
+
+#[test]
+fn a_service_changes_or_trips_its_watchdog() {
+    let mut world = started("Type=notify\nExecStart=/daemon\nWatchdogSec=10");
+    world.notify("a.service", "READY=1\nWATCHDOG_USEC=2000000");
+    world.pass(2.0);
+    assert_eq!(world.result("a.service"), "watchdog");
+    let mut world = started("Type=notify\nExecStart=/daemon");
+    world.notify("a.service", "READY=1");
+    world.notify("a.service", "WATCHDOG=trigger");
+    assert_eq!(world.result("a.service"), "watchdog");
+}

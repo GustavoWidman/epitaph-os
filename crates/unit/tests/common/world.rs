@@ -1,0 +1,540 @@
+//! A system for the manager to run, with processes that do what their
+//! command line says.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use unit::config::JobMode;
+use unit::manager::{
+    Action, Active, Clock, Event, JobResult, Manager, Mounted, Notification, Pid, Request, Role,
+    Spawn, Task, UnitId, Whom,
+};
+use unit::name::Name;
+use unit::value::{Exit, Usec, SEC, SIGHUP, SIGKILL, SIGTERM};
+
+use super::Tree;
+
+pub struct Process {
+    pub pid: Pid,
+    pub unit: UnitId,
+    pub name: String,
+    pub role: Role,
+    pub command: String,
+    pub environment: Vec<(String, String)>,
+    pub sockets: Vec<Name>,
+    ends: Option<(Usec, Exit)>,
+}
+
+/// What processes do, by the first word of their command:
+///
+/// - `/true` and `/false` end at once, with status 0 and 1;
+/// - `/exit N` ends at once with that status, `/sleep N` after N seconds;
+/// - `/daemon` runs until a signal ends it, `/stubborn` until `SIGKILL`;
+/// - `/fork` leaves a `/daemon` behind and ends;
+/// - `/absent` cannot be started.
+pub struct World {
+    pub tree: Tree,
+    pub manager: Manager<Tree>,
+    pub clock: Clock,
+    pub processes: Vec<Process>,
+    /// Units whose processes outlive even `SIGKILL`.
+    pub unkillable: Vec<String>,
+    /// Commands in the order they were started, as `unit: command`.
+    pub started: Vec<String>,
+    pub log: Vec<String>,
+    pub finished: Vec<(u64, String, JobResult)>,
+    /// Whether each tested path, and everything else a condition asks of,
+    /// holds.
+    pub holds: bool,
+    pub devices: Vec<String>,
+    pub pid_files: BTreeMap<String, Pid>,
+    pub mounts: Vec<String>,
+    pub listening: Vec<String>,
+    pub watched: Vec<String>,
+    pub open_connections: Vec<u64>,
+    pub path_holds: bool,
+    /// Whether paths cannot be watched.
+    pub path_fails: bool,
+    pub stamps: BTreeMap<String, Usec>,
+    pub system: Vec<String>,
+    pub released: Vec<String>,
+    /// Units whose stored descriptors were closed.
+    pub forgotten: Vec<String>,
+    pub signals: Vec<(String, i32)>,
+    /// Events handled since time last moved.
+    events: usize,
+    next_pid: Pid,
+    next_connection: u64,
+    external: VecDeque<Event>,
+}
+
+impl World {
+    pub fn new(units: &[(&str, &str)]) -> World {
+        World::on(Tree::units(units))
+    }
+
+    pub fn on(tree: Tree) -> World {
+        let clock = Clock {
+            monotonic: 10 * SEC,
+            realtime: 1_800_000_000 * SEC,
+        };
+        World {
+            manager: Manager::new(tree.loader(), clock, 7),
+            tree,
+            clock,
+            processes: Vec::new(),
+            unkillable: Vec::new(),
+            started: Vec::new(),
+            log: Vec::new(),
+            finished: Vec::new(),
+            holds: true,
+            devices: Vec::new(),
+            pid_files: BTreeMap::new(),
+            mounts: Vec::new(),
+            listening: Vec::new(),
+            watched: Vec::new(),
+            open_connections: Vec::new(),
+            path_holds: false,
+            path_fails: false,
+            stamps: BTreeMap::new(),
+            system: Vec::new(),
+            released: Vec::new(),
+            forgotten: Vec::new(),
+            signals: Vec::new(),
+            events: 0,
+            next_pid: 100,
+            next_connection: 1,
+            external: VecDeque::new(),
+        }
+    }
+
+    /// Hands the manager an event, performs what it asks for, and goes on
+    /// until nothing is left to do at this time.
+    pub fn event(&mut self, event: Event) {
+        self.external.push_back(event);
+        while let Some(event) = self.external.pop_front() {
+            self.events += 1;
+            if self.events > 20_000 {
+                let from = self.log.len().saturating_sub(30);
+                panic!("it goes on for ever: {event:?}\n{:#?}", &self.log[from..]);
+            }
+            let mut actions = VecDeque::from(self.manager.handle(self.clock, event));
+            while let Some(action) = actions.pop_front() {
+                if let Some(answer) = self.perform(action) {
+                    self.events += 1;
+                    assert!(
+                        self.events < 20_000,
+                        "{answer:?} again and again: {:#?}",
+                        self.log
+                    );
+                    actions.extend(self.manager.handle(self.clock, answer));
+                }
+            }
+        }
+    }
+
+    fn perform(&mut self, action: Action) -> Option<Event> {
+        match action {
+            Action::Spawn(spawn) => return Some(self.spawn(*spawn)),
+            Action::Signal {
+                unit,
+                name,
+                whom,
+                signal,
+                ..
+            } => {
+                self.signals.push((name.to_string(), signal));
+                let any = self.signal(unit, &whom, signal);
+                return Some(Event::Signalled { unit, any });
+            }
+            Action::Check {
+                unit,
+                conditions,
+                asserts,
+            } => {
+                return Some(Event::Checked {
+                    unit,
+                    conditions: self.holds || conditions.is_empty(),
+                    asserts: self.holds || asserts.is_empty(),
+                })
+            }
+            Action::Release { name, .. } => self.released.push(name.to_string()),
+            Action::Listen { unit, name, .. } => {
+                self.listening.push(name.to_string());
+                return Some(Event::Listening {
+                    unit,
+                    result: Ok(()),
+                });
+            }
+            Action::WatchSocket { name, on, .. } => {
+                self.watched.retain(|watched| *watched != name.as_str());
+                if on {
+                    self.watched.push(name.to_string());
+                }
+            }
+            Action::Accept { unit, .. } => {
+                let connection = self.next_connection;
+                self.next_connection += 1;
+                self.open_connections.push(connection);
+                return Some(Event::Accepted { unit, connection });
+            }
+            Action::CloseSocket { name, .. } => {
+                self.listening.retain(|open| *open != name.as_str());
+            }
+            Action::CloseConnection(connection) => {
+                self.open_connections.retain(|open| *open != connection);
+            }
+            Action::WatchPaths { unit, .. } if self.path_fails => {
+                let problem = "no such call".to_string();
+                return Some(Event::Unwatched { unit, problem });
+            }
+            Action::WatchPaths { unit, .. } => {
+                return Some(Event::PathChanged {
+                    unit,
+                    holds: self.path_holds,
+                    changed: false,
+                })
+            }
+            Action::FindDevice { unit, path } => {
+                return Some(Event::Device {
+                    unit,
+                    present: self.devices.contains(&path),
+                })
+            }
+            Action::ReadStamp { unit, name } => {
+                return Some(Event::Stamp {
+                    unit,
+                    realtime: self.stamps.get(name.as_str()).copied(),
+                })
+            }
+            Action::WriteStamp { name } => {
+                self.stamps.insert(name.to_string(), self.clock.realtime);
+            }
+            Action::ReadPidFile { unit, path } => {
+                return Some(Event::PidFile {
+                    unit,
+                    pid: self.pid_files.get(&path).copied(),
+                })
+            }
+            Action::Log { unit, text, .. } => {
+                let unit = unit.map_or("manager".to_string(), |unit| unit.to_string());
+                self.log.push(format!("{unit}: {text}"));
+            }
+            Action::Refused {
+                client,
+                name,
+                problem,
+            } => {
+                self.log.push(format!("{name}: {problem}"));
+                self.finished
+                    .push((client, name.to_string(), JobResult::Failed));
+            }
+            Action::Finished { client, results } => {
+                for (name, result) in results {
+                    self.finished.push((client, name.to_string(), result));
+                }
+            }
+            Action::System(action) => self.system.push(format!("{action:?}")),
+            Action::ForgetDescriptors { name } => self.forgotten.push(name.to_string()),
+            Action::UnwatchPaths { .. } | Action::MakeDirectory { .. } => {}
+        }
+        None
+    }
+
+    fn spawn(&mut self, spawn: Spawn) -> Event {
+        let now = self.clock.monotonic;
+        let command = match &spawn.task {
+            Task::Run(command) => command.arguments.join(" "),
+            Task::Mount { place, .. } => {
+                self.mounts.push(place.clone());
+                "/true".to_string()
+            }
+            Task::Unmount { place } => {
+                self.mounts.retain(|mount| mount != place);
+                "/true".to_string()
+            }
+        };
+        self.started.push(format!("{}: {command}", spawn.name));
+        let (program, argument) = command.split_once(' ').unwrap_or((&command, ""));
+        let number = argument
+            .split(' ')
+            .next()
+            .and_then(|it| it.parse::<i32>().ok());
+        let number = number.unwrap_or(0);
+        let mut left_behind = false;
+        let ends = match program {
+            "/true" => Some((now, Exit::SUCCESS)),
+            "/false" => Some((now, Exit::Status(1))),
+            "/exit" => Some((now, Exit::Status(number))),
+            "/sleep" => Some((now + number as u64 * SEC, Exit::SUCCESS)),
+            "/fork" => {
+                left_behind = true;
+                Some((now, Exit::SUCCESS))
+            }
+            "/absent" => {
+                return Event::Spawned {
+                    unit: spawn.unit,
+                    role: spawn.role,
+                    pid: Err("no such program".to_string()),
+                }
+            }
+            _ => None,
+        };
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        let process = |pid, command, ends| Process {
+            pid,
+            unit: spawn.unit,
+            name: spawn.name.to_string(),
+            role: spawn.role,
+            command,
+            environment: spawn.environment.clone(),
+            sockets: spawn.sockets.clone(),
+            ends,
+        };
+        if left_behind {
+            let daemon = process(self.next_pid, "/daemon".to_string(), None);
+            self.next_pid += 1;
+            self.processes.push(daemon);
+        }
+        self.processes.push(process(pid, command, ends));
+        if spawn.report_exec {
+            self.external.push_back(Event::Executed {
+                unit: spawn.unit,
+                pid,
+            });
+        }
+        Event::Spawned {
+            unit: spawn.unit,
+            role: spawn.role,
+            pid: Ok(pid),
+        }
+    }
+
+    fn signal(&mut self, unit: UnitId, whom: &Whom, signal: i32) -> bool {
+        let now = self.clock.monotonic;
+        let mut any = false;
+        for process in self.processes.iter_mut().filter(|it| it.unit == unit) {
+            let meant = match whom {
+                Whom::Process(pid) => process.pid == *pid,
+                Whom::All => true,
+                Whom::Others(but) => !but.contains(&process.pid),
+            };
+            if !meant {
+                continue;
+            }
+            any = true;
+            let resists = match signal {
+                SIGKILL => self.unkillable.contains(&process.name),
+                SIGTERM => process.command.starts_with("/stubborn"),
+                SIGHUP => true,
+                _ => false,
+            };
+            if !resists {
+                process.ends = Some((
+                    now,
+                    Exit::Signal {
+                        signal,
+                        core: false,
+                    },
+                ));
+            }
+        }
+        any
+    }
+
+    /// Lets every process end whose time has come.
+    fn reap(&mut self) -> bool {
+        let now = self.clock.monotonic;
+        let due = |process: &Process| process.ends.is_some_and(|(at, _)| at <= now);
+        let Some(at) = self.processes.iter().position(due) else {
+            return false;
+        };
+        let process = self.processes.remove(at);
+        let (_, exit) = process.ends.expect("it is due");
+        self.gone(process, exit);
+        true
+    }
+
+    fn gone(&mut self, process: Process, exit: Exit) {
+        let unit = process.unit;
+        self.event(Event::Exited {
+            unit,
+            pid: process.pid,
+            exit,
+        });
+        if !self.processes.iter().any(|other| other.unit == unit) {
+            self.event(Event::Empty { unit });
+        }
+    }
+
+    /// Runs until nothing more happens at this time.
+    pub fn settle(&mut self) {
+        while self.reap() {}
+    }
+
+    /// Lets `seconds` pass, with everything that is due on the way.
+    pub fn pass(&mut self, seconds: f64) {
+        let end = self.clock.monotonic + (seconds * SEC as f64) as Usec;
+        self.settle();
+        loop {
+            let ends = self.processes.iter().filter_map(|it| it.ends);
+            let next = ends
+                .map(|(at, _)| at)
+                .chain(self.manager.deadline())
+                .min()
+                .filter(|at| *at <= end);
+            let Some(next) = next else {
+                break;
+            };
+            self.advance(next.max(self.clock.monotonic));
+            self.event(Event::Tick);
+            self.settle();
+        }
+        self.advance(end);
+        self.event(Event::Tick);
+        self.settle();
+    }
+
+    fn advance(&mut self, to: Usec) {
+        if to > self.clock.monotonic {
+            self.events = 0;
+        }
+        self.clock.realtime += to - self.clock.monotonic;
+        self.clock.monotonic = to;
+    }
+
+    pub fn request(&mut self, request: Request, name: &str, mode: JobMode) {
+        self.event(Event::Request {
+            client: Some(0),
+            request,
+            units: vec![Name::new(name)],
+            mode,
+        });
+        self.settle();
+    }
+
+    pub fn start(&mut self, name: &str) {
+        self.request(Request::Start, name, JobMode::Replace);
+    }
+
+    pub fn stop(&mut self, name: &str) {
+        self.request(Request::Stop, name, JobMode::Replace);
+    }
+
+    pub fn id(&self, name: &str) -> UnitId {
+        self.manager
+            .find(&Name::new(name))
+            .unwrap_or_else(|| panic!("{name} is not loaded"))
+    }
+
+    pub fn active(&self, name: &str) -> Active {
+        self.manager.state(self.id(name))
+    }
+
+    /// The unit's state as `systemctl` shows it, such as `active (running)`.
+    pub fn state(&self, name: &str) -> String {
+        let info = self.manager.info(self.id(name));
+        format!("{} ({})", info.active.as_str(), info.sub)
+    }
+
+    pub fn property(&self, name: &str, property: &str) -> String {
+        self.manager
+            .properties(self.id(name))
+            .into_iter()
+            .find(|(key, _)| *key == property)
+            .map(|(_, value)| value)
+            .unwrap_or_else(|| panic!("{name} has no {property}"))
+    }
+
+    pub fn result(&self, name: &str) -> String {
+        self.property(name, "Result")
+    }
+
+    /// The running processes of a unit.
+    pub fn running(&self, name: &str) -> Vec<&Process> {
+        self.processes.iter().filter(|it| it.name == name).collect()
+    }
+
+    pub fn main_pid(&self, name: &str) -> Pid {
+        let pid = self.property(name, "MainPID").parse().expect("a number");
+        assert_ne!(pid, 0, "{name} has no main process");
+        pid
+    }
+
+    /// Ends the unit's main process.
+    pub fn exit(&mut self, name: &str, exit: Exit) {
+        let pid = self.main_pid(name);
+        self.exit_pid(pid, exit);
+    }
+
+    pub fn exit_pid(&mut self, pid: Pid, exit: Exit) {
+        let at = self.processes.iter().position(|it| it.pid == pid);
+        let process = self.processes.remove(at.expect("no such process"));
+        self.gone(process, exit);
+        self.settle();
+    }
+
+    /// Says `message` from the unit's main process.
+    pub fn notify(&mut self, name: &str, message: &str) {
+        let pid = self.main_pid(name);
+        self.notify_from(name, pid, message);
+    }
+
+    pub fn notify_from(&mut self, name: &str, pid: Pid, message: &str) {
+        self.event(Event::Notified {
+            unit: self.id(name),
+            pid,
+            message: Notification::parse(message),
+        });
+        self.settle();
+    }
+
+    pub fn connect(&mut self, name: &str) {
+        if self.watched.iter().any(|watched| watched == name) {
+            self.event(Event::Ready {
+                unit: self.id(name),
+            });
+            self.settle();
+        }
+    }
+
+    pub fn set_mounts(&mut self, places: &[&str]) {
+        self.mounts = places.iter().map(ToString::to_string).collect();
+        let mounts = self.mounts.iter().map(|place| Mounted {
+            place: place.clone(),
+            what: "none".to_string(),
+            kind: "tmpfs".to_string(),
+            options: "rw".to_string(),
+        });
+        self.event(Event::Mounts(mounts.collect()));
+        self.settle();
+    }
+
+    /// Where `what` stands among the commands that were started.
+    pub fn position(&self, what: &str) -> usize {
+        self.started
+            .iter()
+            .position(|started| started == what)
+            .unwrap_or_else(|| panic!("{what} was not started, but {:?} were", self.started))
+    }
+
+    pub fn logged(&self, what: &str) -> bool {
+        self.log.iter().any(|line| line.contains(what))
+    }
+
+    #[track_caller]
+    pub fn assert_idle(&self) {
+        let jobs = self.manager.jobs();
+        assert!(jobs.is_empty(), "jobs are left: {jobs:?}\n{:#?}", self.log);
+    }
+
+    #[track_caller]
+    pub fn assert_order(&self, commands: &[&str]) {
+        let at: Vec<usize> = commands.iter().map(|it| self.position(it)).collect();
+        assert!(at.is_sorted(), "{commands:?} ran as {:?}", self.started);
+    }
+
+    pub fn last_result(&self) -> Option<JobResult> {
+        self.finished.last().map(|(_, _, result)| *result)
+    }
+}

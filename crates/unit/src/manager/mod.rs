@@ -1,0 +1,1358 @@
+//! The service manager as a machine: events in, actions out.
+//!
+//! [`Manager::handle`] takes one [`Event`] and returns the [`Action`]s it
+//! calls for, in order. The program around it performs each and, for those
+//! that say so, hands the answer back as an event before it handles any event
+//! from outside. Time passes only through the [`Clock`] of each call;
+//! [`Manager::deadline`] is when the next call is due at the latest.
+
+mod job;
+mod mount;
+mod query;
+mod service;
+mod socket;
+mod transaction;
+mod trigger;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
+use std::rc::Rc;
+
+use crate::config::exec::{Command, DirectoryKind, Exec, Preserve};
+use crate::config::socket::Socket;
+use crate::config::trigger::Watch;
+use crate::config::{Body, Condition, Dep, EmergencyAction, JobMode, Load, Unit};
+use crate::load::{Files, Loader};
+use crate::name::{Kind, Name};
+use crate::value::{Exit, Usec, INFINITY};
+
+use self::job::{Job, JobState};
+pub use self::job::{JobId, JobKind, JobResult, Request};
+use self::mount::MountState;
+pub use self::query::{JobInfo, UnitInfo};
+use self::service::ServiceState;
+use self::socket::SocketState;
+use self::trigger::{PathState, TimerState};
+
+pub type UnitId = usize;
+pub type Pid = i32;
+
+/// The time, as microseconds since boot and since the epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clock {
+    pub monotonic: Usec,
+    pub realtime: Usec,
+}
+
+/// The state every unit has, whatever its type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Active {
+    Active,
+    Reloading,
+    Inactive,
+    Failed,
+    Activating,
+    Deactivating,
+}
+
+impl Active {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Active::Active => "active",
+            Active::Reloading => "reloading",
+            Active::Inactive => "inactive",
+            Active::Failed => "failed",
+            Active::Activating => "activating",
+            Active::Deactivating => "deactivating",
+        }
+    }
+
+    pub fn is_up(self) -> bool {
+        matches!(self, Active::Active | Active::Reloading)
+    }
+
+    pub fn is_down(self) -> bool {
+        matches!(self, Active::Inactive | Active::Failed)
+    }
+}
+
+/// What a process of a unit is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Main,
+    Control,
+}
+
+/// What a unit's process does.
+#[derive(Clone, Debug)]
+pub enum Task {
+    Run(Command),
+    Mount {
+        what: String,
+        place: String,
+        kind: String,
+        options: String,
+        directory_mode: u32,
+    },
+    Unmount {
+        place: String,
+    },
+}
+
+/// A process to start.
+#[derive(Clone, Debug)]
+pub struct Spawn {
+    pub unit: UnitId,
+    pub name: Name,
+    pub slice: Name,
+    pub role: Role,
+    pub task: Task,
+    pub exec: Rc<Exec>,
+    /// Variables of the manager's own, such as `MAINPID`.
+    pub environment: Vec<(String, String)>,
+    /// The socket units whose descriptors it inherits.
+    pub sockets: Vec<Name>,
+    /// The connection it serves, as [`Event::Accepted`] named it.
+    pub connection: Option<u64>,
+    /// Whether those sockets and that connection are to be non-blocking.
+    pub non_blocking: bool,
+    pub notify: bool,
+    /// Report [`Event::Executed`] once its program runs.
+    pub report_exec: bool,
+}
+
+/// Which of a unit's processes a signal is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whom {
+    Process(Pid),
+    /// Every process of the unit.
+    All,
+    /// Every process of the unit but these.
+    Others(Vec<Pid>),
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    /// Answered by [`Event::Spawned`].
+    Spawn(Box<Spawn>),
+    /// Sends `signal`, then each of `then`, and is answered by
+    /// [`Event::Signalled`].
+    Signal {
+        unit: UnitId,
+        name: Name,
+        whom: Whom,
+        signal: i32,
+        then: Vec<i32>,
+    },
+    /// Answered by [`Event::Checked`]. Whoever checks logs what does not hold.
+    Check {
+        unit: UnitId,
+        conditions: Vec<Condition>,
+        asserts: Vec<Condition>,
+    },
+    /// The unit has no processes any more: its cgroup can go, and its
+    /// runtime directories, unless it keeps them.
+    Release {
+        name: Name,
+        directories: Vec<(DirectoryKind, String)>,
+    },
+    /// Answered by [`Event::Listening`].
+    Listen {
+        unit: UnitId,
+        name: Name,
+        socket: Box<Socket>,
+    },
+    /// Report [`Event::Ready`] when a listening socket of the unit is
+    /// readable, until told to stop.
+    WatchSocket {
+        unit: UnitId,
+        name: Name,
+        on: bool,
+    },
+    /// Accepts one connection. Answered by [`Event::Accepted`] if there is
+    /// one.
+    Accept {
+        unit: UnitId,
+        name: Name,
+    },
+    CloseSocket {
+        name: Name,
+        remove: Vec<String>,
+    },
+    CloseConnection(u64),
+    /// Answered by [`Event::PathChanged`], and again whenever a path changes,
+    /// or by [`Event::Unwatched`].
+    WatchPaths {
+        unit: UnitId,
+        paths: Vec<(Watch, String)>,
+    },
+    UnwatchPaths {
+        unit: UnitId,
+    },
+    MakeDirectory {
+        path: String,
+        mode: u32,
+    },
+    /// Looks for a device node. Answered by [`Event::Device`].
+    FindDevice {
+        unit: UnitId,
+        path: String,
+    },
+    /// When a persistent timer last elapsed. Answered by [`Event::Stamp`].
+    ReadStamp {
+        unit: UnitId,
+        name: Name,
+    },
+    WriteStamp {
+        name: Name,
+    },
+    /// Reads the process ID a daemon left. Answered by [`Event::PidFile`].
+    ReadPidFile {
+        unit: UnitId,
+        path: String,
+    },
+    /// Closes the descriptors a service stored.
+    ForgetDescriptors {
+        name: Name,
+    },
+    Log {
+        unit: Option<Name>,
+        priority: u8,
+        text: String,
+    },
+    /// What a client asked for `name` cannot be done.
+    Refused {
+        client: u64,
+        name: Name,
+        problem: String,
+    },
+    /// Jobs of a client's request have ended, or none were needed.
+    /// [`Manager::is_waiting`] says whether any are left.
+    Finished {
+        client: u64,
+        results: Vec<(Name, JobResult)>,
+    },
+    /// Ends the system without stopping any more units.
+    System(EmergencyAction),
+}
+
+/// What a service says over its notification socket.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notification {
+    pub ready: bool,
+    pub reloading: bool,
+    pub stopping: bool,
+    pub status: Option<String>,
+    pub main_pid: Option<Pid>,
+    pub watchdog: bool,
+    /// `WATCHDOG=trigger`: the service found itself broken.
+    pub watchdog_trigger: bool,
+    pub watchdog_usec: Option<Usec>,
+    pub extend_timeout: Option<Usec>,
+    pub errno: Option<i32>,
+    pub monotonic: Option<Usec>,
+}
+
+impl Notification {
+    /// Reads the `KEY=value` lines of a message.
+    pub fn parse(text: &str) -> Notification {
+        let mut message = Notification::default();
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            match key {
+                "READY" => message.ready |= value == "1",
+                "RELOADING" => message.reloading |= value == "1",
+                "STOPPING" => message.stopping |= value == "1",
+                "STATUS" => message.status = Some(value.to_string()),
+                "MAINPID" => message.main_pid = value.parse().ok(),
+                "WATCHDOG" => {
+                    message.watchdog |= value == "1";
+                    message.watchdog_trigger |= value == "trigger";
+                }
+                "WATCHDOG_USEC" => message.watchdog_usec = value.parse().ok(),
+                "EXTEND_TIMEOUT_USEC" => message.extend_timeout = value.parse().ok(),
+                "ERRNO" => message.errno = value.parse().ok(),
+                "MONOTONIC_USEC" => message.monotonic = value.parse().ok(),
+                _ => {}
+            }
+        }
+        message
+    }
+}
+
+/// A mount in the kernel's table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mounted {
+    pub place: String,
+    pub what: String,
+    pub kind: String,
+    pub options: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// Nothing but time passed.
+    Tick,
+    /// A request for jobs. [`Action::Finished`] with the same `client`
+    /// follows unless it could not be planned.
+    Request {
+        client: Option<u64>,
+        request: Request,
+        units: Vec<Name>,
+        mode: JobMode,
+    },
+    ResetFailed(Vec<Name>),
+    DaemonReload,
+    Spawned {
+        unit: UnitId,
+        role: Role,
+        pid: Result<Pid, String>,
+    },
+    /// A process that reports it now runs its program.
+    Executed {
+        unit: UnitId,
+        pid: Pid,
+    },
+    Exited {
+        unit: UnitId,
+        pid: Pid,
+        exit: Exit,
+    },
+    /// The last process of a unit is gone.
+    Empty {
+        unit: UnitId,
+    },
+    /// Whether there was any process to signal.
+    Signalled {
+        unit: UnitId,
+        any: bool,
+    },
+    Checked {
+        unit: UnitId,
+        conditions: bool,
+        asserts: bool,
+    },
+    Notified {
+        unit: UnitId,
+        pid: Pid,
+        message: Notification,
+    },
+    Listening {
+        unit: UnitId,
+        result: Result<(), String>,
+    },
+    Ready {
+        unit: UnitId,
+    },
+    Accepted {
+        unit: UnitId,
+        connection: u64,
+    },
+    PathChanged {
+        unit: UnitId,
+        /// Whether a path is there, or not empty, as the unit asks.
+        holds: bool,
+        /// Whether a path changed, rather than the watch having begun.
+        changed: bool,
+    },
+    Unwatched {
+        unit: UnitId,
+        problem: String,
+    },
+    Device {
+        unit: UnitId,
+        present: bool,
+    },
+    Stamp {
+        unit: UnitId,
+        realtime: Option<Usec>,
+    },
+    PidFile {
+        unit: UnitId,
+        pid: Option<Pid>,
+    },
+    Mounts(Vec<Mounted>),
+}
+
+/// What is special to a unit's type about where it stands.
+enum State {
+    /// Targets and slices.
+    Plain {
+        up: bool,
+    },
+    Device {
+        present: bool,
+        /// When to look for it next, if a job waits for it.
+        look_at: Option<Usec>,
+    },
+    Service(Box<ServiceState>),
+    Socket(Box<SocketState>),
+    Mount(Box<MountState>),
+    Timer(Box<TimerState>),
+    Path(Box<PathState>),
+}
+
+/// When a unit last entered and left its states, for `systemctl` and the
+/// timers that count from them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timestamps {
+    pub inactive_exit: Clock,
+    pub active_enter: Clock,
+    pub active_exit: Clock,
+    pub inactive_enter: Clock,
+}
+
+struct Entry {
+    unit: Unit,
+    edges: BTreeMap<Dep, Vec<UnitId>>,
+    state: State,
+    job: Option<JobId>,
+    times: Timestamps,
+    /// The starts that count against `StartLimitBurst=`.
+    starts: VecDeque<Usec>,
+    /// It was last refused for starting too often.
+    limited: bool,
+    /// When the manager started or stopped it of its own accord, and when it
+    /// may look again after it did so too often.
+    favours: VecDeque<Usec>,
+    doubt_at: Option<Usec>,
+    /// Waiting for [`Event::Checked`].
+    checking: bool,
+    /// How its conditions came out, if they were checked.
+    conditions: Option<bool>,
+    /// The 128-bit ID of its current or last run.
+    invocation: String,
+}
+
+pub struct Manager<F> {
+    loader: Loader<F>,
+    units: Vec<Entry>,
+    names: HashMap<Name, UnitId>,
+    jobs: BTreeMap<JobId, Job>,
+    last_job: JobId,
+    clock: Clock,
+    startup: Clock,
+    actions: Vec<Action>,
+    /// Units whose jobs may have become runnable.
+    queue: VecDeque<JobId>,
+    /// Units to look at once the jobs at hand are planned: whether anything
+    /// still needs them, or still holds them up.
+    doubts: VecDeque<UnitId>,
+    invocations: u64,
+    /// Random bits that set this boot's invocation IDs apart.
+    seed: u64,
+    idle_deadline: Option<Usec>,
+}
+
+impl<F: Files> Manager<F> {
+    pub fn new(loader: Loader<F>, clock: Clock, seed: u64) -> Manager<F> {
+        Manager {
+            loader,
+            units: Vec::new(),
+            names: HashMap::new(),
+            jobs: BTreeMap::new(),
+            last_job: 0,
+            clock,
+            startup: clock,
+            actions: Vec::new(),
+            queue: VecDeque::new(),
+            doubts: VecDeque::new(),
+            invocations: 0,
+            seed,
+            idle_deadline: None,
+        }
+    }
+
+    pub fn handle(&mut self, clock: Clock, event: Event) -> Vec<Action> {
+        self.clock = clock;
+        self.on_event(event);
+        self.expire();
+        loop {
+            self.run_jobs();
+            match self.doubts.pop_front() {
+                Some(unit) => self.resolve_doubt(unit),
+                None if self.queue.is_empty() => break,
+                None => {}
+            }
+        }
+        std::mem::take(&mut self.actions)
+    }
+
+    /// When something is due though no event comes, on the monotonic clock.
+    pub fn deadline(&self) -> Option<Usec> {
+        let units = self.units.iter().filter_map(|entry| match &entry.state {
+            State::Service(service) => service.deadline(),
+            State::Socket(socket) => socket.deadline,
+            State::Mount(mount) => mount.deadline,
+            State::Timer(timer) => timer.deadline(self.clock),
+            State::Device { look_at, .. } => *look_at,
+            _ => None,
+        });
+        let jobs = self.jobs.values().filter_map(|job| job.deadline);
+        let doubts = self.units.iter().filter_map(|entry| entry.doubt_at);
+        units
+            .chain(doubts)
+            .chain(jobs)
+            .chain(self.idle_deadline)
+            .filter(|deadline| *deadline != INFINITY)
+            .min()
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::Tick => {}
+            Event::Request {
+                client,
+                request,
+                units,
+                mode,
+            } => self.request(client, request, &units, mode),
+            Event::ResetFailed(names) => self.reset_failed(&names),
+            Event::DaemonReload => self.reload_files(),
+            Event::Spawned { unit, role, pid } => self.spawned(unit, role, pid),
+            Event::Executed { unit, pid } => self.service_executed(unit, pid),
+            Event::Exited { unit, pid, exit } => match self.units[unit].state {
+                State::Service(_) => self.service_exited(unit, pid, exit),
+                State::Socket(_) => self.socket_exited(unit, pid, exit),
+                State::Mount(_) => self.mount_exited(unit, pid, exit),
+                _ => {}
+            },
+            Event::Empty { unit } => match self.units[unit].state {
+                State::Service(_) => self.service_empty(unit),
+                State::Socket(_) => self.socket_empty(unit),
+                State::Mount(_) => self.mount_empty(unit),
+                _ => {}
+            },
+            Event::Signalled { unit, any } if !any => match self.units[unit].state {
+                State::Service(_) => self.service_nothing_to_kill(unit),
+                State::Socket(_) => self.socket_nothing_to_kill(unit),
+                State::Mount(_) => self.mount_empty(unit),
+                _ => {}
+            },
+            Event::Signalled { .. } => {}
+            Event::Checked {
+                unit,
+                conditions,
+                asserts,
+            } => self.checked(unit, conditions, asserts),
+            Event::Notified { unit, pid, message } => self.service_notified(unit, pid, &message),
+            Event::Listening { unit, result } => self.socket_listening(unit, result),
+            Event::Ready { unit } => self.socket_ready(unit),
+            Event::Accepted { unit, connection } => self.socket_accepted(unit, connection),
+            Event::PathChanged {
+                unit,
+                holds,
+                changed,
+            } => self.path_changed(unit, holds, changed),
+            Event::Unwatched { unit, problem } => self.path_unwatched(unit, &problem),
+            Event::Device { unit, present } => self.device_found(unit, present),
+            Event::Stamp { unit, realtime } => self.timer_stamp(unit, realtime),
+            Event::PidFile { unit, pid } => self.service_pid_file(unit, pid),
+            Event::Mounts(mounts) => self.mounts_changed(&mounts),
+        }
+    }
+
+    /// Lets every deadline that has passed take effect.
+    fn expire(&mut self) {
+        let now = self.clock.monotonic;
+        for unit in 0..self.units.len() {
+            let due = |deadline: Option<Usec>| deadline.is_some_and(|at| at <= now);
+            if due(self.units[unit].doubt_at) {
+                self.units[unit].doubt_at = None;
+                self.doubts.push_back(unit);
+            }
+            match &self.units[unit].state {
+                State::Service(service) if due(service.deadline()) => self.service_timeout(unit),
+                State::Socket(socket) if due(socket.deadline) => self.socket_timeout(unit),
+                State::Mount(mount) if due(mount.deadline) => self.mount_timeout(unit),
+                State::Timer(timer) if due(timer.deadline(self.clock)) => self.timer_elapsed(unit),
+                State::Device { look_at, .. } if due(*look_at) => self.find_device(unit),
+                _ => {}
+            }
+        }
+        let late: Vec<JobId> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.deadline.is_some_and(|at| at <= now))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in late {
+            self.job_timeout(id);
+        }
+        if self.idle_deadline.is_some_and(|at| at <= now) {
+            self.idle_deadline = None;
+            self.release_idle();
+        }
+    }
+
+    // Units and the graph.
+
+    /// The unit called `name`, loaded with everything it refers to if it is
+    /// new.
+    fn unit(&mut self, name: &Name) -> UnitId {
+        if let Some(&unit) = self.names.get(name) {
+            return unit;
+        }
+        let first = self.units.len();
+        let unit = self.add(name);
+        // Every dependency needs an entry, for its ordering if nothing else,
+        // and those entries have dependencies.
+        let mut next = first;
+        while next < self.units.len() {
+            self.link(next);
+            next += 1;
+        }
+        for unit in first..self.units.len() {
+            self.order_target(unit);
+        }
+        unit
+    }
+
+    /// Loads one unit without its dependencies.
+    fn add(&mut self, name: &Name) -> UnitId {
+        if let Some(&unit) = self.names.get(name) {
+            return unit;
+        }
+        let canonical = self.loader.canonical(name);
+        if let Some(&unit) = self.names.get(&canonical) {
+            self.names.insert(name.clone(), unit);
+            return unit;
+        }
+        let unit = self.read(&canonical);
+        let id = self.units.len();
+        let aliases = unit.aliases.clone();
+        self.units.push(Entry {
+            state: State::initial(&unit),
+            unit,
+            edges: BTreeMap::new(),
+            job: None,
+            times: Timestamps::default(),
+            starts: VecDeque::new(),
+            limited: false,
+            favours: VecDeque::new(),
+            doubt_at: None,
+            checking: false,
+            conditions: None,
+            invocation: String::new(),
+        });
+        for name in aliases.into_iter().chain([name.clone(), canonical]) {
+            self.names.insert(name, id);
+        }
+        self.report_load(id);
+        id
+    }
+
+    fn read(&self, name: &Name) -> Unit {
+        let mut unit = self.loader.load(name);
+        if unit.load == Load::Loaded {
+            unit.add_defaults(&|name| self.loader.exists(name) || self.is_mounted(name));
+        }
+        unit
+    }
+
+    /// Whether a mount without a file is there, so that what needs its path
+    /// is ordered with it.
+    fn is_mounted(&self, name: &Name) -> bool {
+        self.names
+            .get(name)
+            .is_some_and(|unit| matches!(self.units[*unit].state, State::Mount(_)))
+    }
+
+    fn report_load(&mut self, unit: UnitId) {
+        let loaded = &self.units[unit].unit;
+        let mut lines = Vec::new();
+        if let Load::Bad(problem) = &loaded.load {
+            lines.push((3, format!("unit cannot be used: {problem}")));
+        }
+        for notice in &loaded.notices {
+            if notice.kind != crate::config::NoticeKind::NotApplied {
+                let text = format!("{}:{}: {}", notice.file, notice.line, notice.text);
+                lines.push((4, text));
+            }
+        }
+        let name = loaded.name.clone();
+        for (priority, text) in lines {
+            self.log(Some(name.clone()), priority, text);
+        }
+    }
+
+    /// Turns a unit's dependencies into edges, with their inverses, loading
+    /// the units at the other end.
+    fn link(&mut self, unit: UnitId) {
+        for (dep, names) in self.units[unit].unit.deps.clone() {
+            for name in names {
+                let other = self.add(&name);
+                self.add_edge(unit, dep, other);
+            }
+        }
+    }
+
+    fn add_edge(&mut self, unit: UnitId, dep: Dep, other: UnitId) {
+        if unit == other {
+            return;
+        }
+        for (from, dep, to) in [(unit, dep, other), (other, dep.inverse(), unit)] {
+            let edges = self.units[from].edges.entry(dep).or_default();
+            if !edges.contains(&to) {
+                edges.push(to);
+            }
+        }
+    }
+
+    /// A target comes after the units it pulls in, unless either side does
+    /// without default dependencies or the order is given the other way.
+    fn order_target(&mut self, unit: UnitId) {
+        let is_target = |entry: &Entry| entry.unit.name.kind() == Kind::Target;
+        let mut pairs = Vec::new();
+        for dep in [Dep::Requires, Dep::Wants, Dep::Requisite, Dep::BindsTo] {
+            if is_target(&self.units[unit]) {
+                pairs.extend(self.edges(unit, dep).iter().map(|&other| (unit, other)));
+            }
+            let pulls = self.edges(unit, dep.inverse()).iter();
+            pairs.extend(pulls.map(|&target| (target, unit)));
+        }
+        for (target, other) in pairs {
+            let applies = is_target(&self.units[target])
+                && self.units[target].unit.default_dependencies
+                && self.units[other].unit.default_dependencies
+                && self.units[other].unit.load == Load::Loaded
+                && !self.edges(target, Dep::Before).contains(&other);
+            if applies {
+                self.add_edge(target, Dep::After, other);
+            }
+        }
+    }
+
+    fn edges(&self, unit: UnitId, dep: Dep) -> &[UnitId] {
+        self.units[unit].edges.get(&dep).map_or(&[], Vec::as_slice)
+    }
+
+    /// The units at the other end of any of `deps`.
+    fn related(&self, unit: UnitId, deps: &[Dep]) -> Vec<UnitId> {
+        deps.iter()
+            .flat_map(|dep| self.edges(unit, *dep).iter().copied())
+            .collect()
+    }
+
+    /// Reads every unit's files again, keeping where each unit stands.
+    fn reload_files(&mut self) {
+        self.loader.rescan();
+        for unit in 0..self.units.len() {
+            self.units[unit].edges.clear();
+            let name = self.units[unit].unit.name.clone();
+            let fresh = self.read(&name);
+            // A unit that runs keeps the settings it runs with if its files
+            // are gone.
+            let running = !self.active(unit).is_down();
+            if fresh.load == Load::Loaded || !running {
+                for alias in &fresh.aliases {
+                    self.names.entry(alias.clone()).or_insert(unit);
+                }
+                self.units[unit].unit = fresh;
+                self.report_load(unit);
+            } else {
+                self.units[unit].unit.load = fresh.load;
+            }
+        }
+        let mut next = 0;
+        while next < self.units.len() {
+            self.link(next);
+            next += 1;
+        }
+        for unit in 0..self.units.len() {
+            self.order_target(unit);
+        }
+        // Jobs may have nothing to wait for any more, or each other.
+        self.untangle();
+        self.queue.extend(self.jobs.keys());
+    }
+
+    fn name(&self, unit: UnitId) -> Name {
+        self.units[unit].unit.name.clone()
+    }
+
+    fn log(&mut self, unit: Option<Name>, priority: u8, text: impl Into<String>) {
+        self.actions.push(Action::Log {
+            unit,
+            priority,
+            text: text.into(),
+        });
+    }
+
+    fn log_unit(&mut self, unit: UnitId, priority: u8, text: impl Into<String>) {
+        let name = self.name(unit);
+        self.log(Some(name), priority, text);
+    }
+
+    // States.
+
+    fn active(&self, unit: UnitId) -> Active {
+        match &self.units[unit].state {
+            State::Plain { up } | State::Device { present: up, .. } => match up {
+                true => Active::Active,
+                false => Active::Inactive,
+            },
+            State::Service(service) => service.active(),
+            State::Socket(socket) => socket.active(),
+            State::Mount(mount) => mount.active(),
+            State::Timer(timer) => timer.active(),
+            State::Path(path) => path.active(),
+        }
+    }
+
+    /// The state of the unit's type, such as `running` or `mounted`.
+    fn sub_state(&self, unit: UnitId) -> &'static str {
+        match &self.units[unit].state {
+            State::Plain { up: true } => "active",
+            State::Device { present: true, .. } => "plugged",
+            State::Plain { .. } | State::Device { .. } => "dead",
+            State::Service(service) => service.sub_state(),
+            State::Socket(socket) => socket.sub_state(),
+            State::Mount(mount) => mount.sub_state(),
+            State::Timer(timer) => timer.sub_state(),
+            State::Path(path) => path.sub_state(),
+        }
+    }
+
+    fn set_plain(&mut self, unit: UnitId, up: bool) {
+        let before = self.active(unit);
+        if let State::Plain { up: state } = &mut self.units[unit].state {
+            *state = up;
+        }
+        self.changed(unit, before, true);
+    }
+
+    /// Follows up on a unit's state having changed from `before`: ends or
+    /// fails its job, and lets the change spread to the units tied to it.
+    /// `reloaded` says whether a reload that ended went well.
+    fn changed(&mut self, unit: UnitId, before: Active, reloaded: bool) {
+        let after = self.active(unit);
+        let clock = self.clock;
+        let times = &mut self.units[unit].times;
+        if before.is_down() && !after.is_down() {
+            times.inactive_exit = clock;
+        }
+        if !before.is_down() && after.is_down() {
+            times.inactive_enter = clock;
+        }
+        if !before.is_up() && after.is_up() {
+            times.active_enter = clock;
+        }
+        if before.is_up() && !after.is_up() {
+            times.active_exit = clock;
+        }
+
+        let unexpected = self.job_follows(unit, after, reloaded);
+        if unexpected && before != after {
+            let was_down = before.is_down() || before == Active::Deactivating;
+            let is_down = after.is_down() || after == Active::Deactivating;
+            if was_down && !is_down {
+                self.pull_along(unit);
+            } else if !was_down && is_down {
+                self.drag_down(unit);
+            }
+        }
+        if before != after {
+            let restarting = match &self.units[unit].state {
+                State::Service(service) => service.will_restart(),
+                _ => false,
+            };
+            if after == Active::Failed && !restarting {
+                let action = self.units[unit].unit.failure_action;
+                self.emergency(unit, action, "failed");
+                self.start_related(unit, Dep::OnFailure);
+            }
+            if after == Active::Inactive && !before.is_down() && !restarting {
+                let action = self.units[unit].unit.success_action;
+                self.emergency(unit, action, "ended");
+                self.start_related(unit, Dep::OnSuccess);
+            }
+            for other in self.related(
+                unit,
+                &[
+                    Dep::Requires,
+                    Dep::Requisite,
+                    Dep::Wants,
+                    Dep::BindsTo,
+                    Dep::UpheldBy,
+                    Dep::BoundBy,
+                ],
+            ) {
+                self.doubts.push_back(other);
+            }
+            self.doubts.push_back(unit);
+        }
+        for trigger in self.related(unit, &[Dep::TriggeredBy]) {
+            match self.units[trigger].state {
+                State::Socket(_) => self.socket_service_changed(trigger, unit),
+                State::Timer(_) => self.timer_unit_changed(trigger, unit),
+                State::Path(_) => self.path_unit_changed(trigger, unit),
+                _ => {}
+            }
+        }
+        self.queue_neighbours(unit);
+    }
+
+    /// A unit came up without a job: start what it needs, stop what it
+    /// conflicts with.
+    fn pull_along(&mut self, unit: UnitId) {
+        for other in self.related(unit, &[Dep::Requires, Dep::BindsTo, Dep::Wants]) {
+            let ordered = self.edges(unit, Dep::After).contains(&other);
+            let exists = self.units[other].unit.load != Load::NotFound;
+            if !ordered && exists && self.active(other).is_down() {
+                self.enqueue(other, Request::Start, JobMode::Replace);
+            }
+        }
+        for other in self.related(unit, &[Dep::Conflicts, Dep::ConflictedBy]) {
+            if !self.active(other).is_down() {
+                self.enqueue(other, Request::Stop, JobMode::Replace);
+            }
+        }
+    }
+
+    /// A unit went down without a job: stop what cannot be without it.
+    fn drag_down(&mut self, unit: UnitId) {
+        for other in self.related(unit, &[Dep::BoundBy]) {
+            if !self.active(other).is_down() {
+                self.enqueue(other, Request::Stop, JobMode::Replace);
+            }
+        }
+    }
+
+    fn start_related(&mut self, unit: UnitId, dep: Dep) {
+        let mode = self.units[unit].unit.on_failure_job_mode;
+        let others = self.related(unit, &[dep]);
+        if others.is_empty() {
+            return;
+        }
+        if !self.count_favour(unit) {
+            let text = format!("{}= dependencies triggered too often", dep.as_str());
+            self.log_unit(unit, 4, text);
+            return;
+        }
+        self.log_unit(
+            unit,
+            5,
+            format!("triggering {}= dependencies", dep.as_str()),
+        );
+        for other in others {
+            self.enqueue(other, Request::Start, mode);
+        }
+    }
+
+    /// Stops a unit that nothing needs, or that has lost what it is bound
+    /// to, and starts one that others hold up.
+    fn resolve_doubt(&mut self, unit: UnitId) {
+        if self.units[unit].job.is_some() || self.units[unit].doubt_at.is_some() {
+            return;
+        }
+        let Some((request, why)) = self.doubt_about(unit) else {
+            return;
+        };
+        // Two units may each undo what the other asks for.
+        if !self.count_favour(unit) {
+            let text = "started or stopped too often by others, leaving it alone for a while";
+            self.log_unit(unit, 4, text);
+            self.units[unit].doubt_at = Some(self.clock.monotonic + FAVOUR_INTERVAL);
+            return;
+        }
+        self.log_unit(unit, 6, why);
+        self.enqueue(unit, request, JobMode::Fail);
+    }
+
+    /// Counts what the manager does for or because of `unit` with nobody
+    /// asking, and says whether it has not been doing so over and over.
+    fn count_favour(&mut self, unit: UnitId) -> bool {
+        let now = self.clock.monotonic;
+        let favours = &mut self.units[unit].favours;
+        favours.retain(|at| now.saturating_sub(*at) < FAVOUR_INTERVAL);
+        let few = favours.len() < FAVOUR_BURST;
+        if few {
+            favours.push_back(now);
+        }
+        few
+    }
+
+    /// What the units around `unit` ask of it as it stands, and why.
+    fn doubt_about(&self, unit: UnitId) -> Option<(Request, &'static str)> {
+        let any = |deps: &[Dep], holds: &dyn Fn(UnitId) -> bool| {
+            self.related(unit, deps).into_iter().any(holds)
+        };
+        let active = self.active(unit);
+        if active.is_down() {
+            let held = any(&[Dep::UpheldBy], &|other| self.active(other).is_up());
+            return held.then_some((Request::Start, "another unit holds it up, starting"));
+        }
+        if !active.is_up() {
+            return None;
+        }
+        let needed_by = [
+            Dep::RequiredBy,
+            Dep::RequisiteOf,
+            Dep::WantedBy,
+            Dep::BoundBy,
+            Dep::UpheldBy,
+        ];
+        let needs =
+            |other: UnitId| self.units[other].job.is_some() || !self.active(other).is_down();
+        if self.units[unit].unit.stop_when_unneeded && !any(&needed_by, &needs) {
+            return Some((Request::Stop, "nothing needs it any more, stopping"));
+        }
+        let lost = any(&[Dep::BindsTo], &|other| {
+            self.units[other].job.is_none() && self.active(other).is_down()
+        });
+        lost.then_some((Request::Stop, "what it is bound to is gone, stopping"))
+    }
+
+    fn emergency(&mut self, unit: UnitId, action: EmergencyAction, why: &str) {
+        let target = match action {
+            EmergencyAction::None => return,
+            EmergencyAction::Poweroff => "poweroff.target",
+            EmergencyAction::Reboot => "reboot.target",
+            EmergencyAction::Halt => "halt.target",
+            force => {
+                self.log_unit(unit, 5, format!("unit {why}, ending the system"));
+                self.actions.push(Action::System(force));
+                return;
+            }
+        };
+        self.log_unit(unit, 5, format!("unit {why}, starting {target}"));
+        let target = self.unit(&Name::new(target));
+        self.enqueue(target, Request::Start, JobMode::ReplaceIrreversibly);
+    }
+
+    fn reset_failed(&mut self, names: &[Name]) {
+        let units: Vec<UnitId> = match names {
+            [] => (0..self.units.len()).collect(),
+            names => names.iter().map(|name| self.unit(name)).collect(),
+        };
+        for unit in units {
+            self.units[unit].starts.clear();
+            self.units[unit].limited = false;
+            let before = self.active(unit);
+            match &mut self.units[unit].state {
+                State::Service(service) => service.reset_failed(),
+                State::Socket(socket) => socket.reset_failed(),
+                State::Mount(mount) => mount.reset_failed(),
+                State::Timer(timer) => timer.reset_failed(),
+                State::Path(path) => path.reset_failed(),
+                _ => {}
+            }
+            if self.active(unit) != before {
+                self.changed(unit, before, true);
+            }
+        }
+    }
+
+    // Starting and stopping, whatever the type.
+
+    /// Begins to start a unit whose job may run.
+    fn start(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        match self.active(unit) {
+            Active::Active | Active::Reloading => return Err(JobResult::Done),
+            _ if self.units[unit].checking => return Ok(()),
+            _ => {}
+        }
+        // Starting what is on its way up already does nothing more, and what
+        // is on its way down has to get there first.
+        if let Some(progress) = self.start_under_way(unit) {
+            return progress;
+        }
+        let lost = self.related(unit, &[Dep::BindsTo]).into_iter().any(|to| {
+            self.edges(unit, Dep::After).contains(&to)
+                && !matches!(self.active(to), Active::Active | Active::Reloading)
+        });
+        if lost {
+            return Err(JobResult::Dependency);
+        }
+        let has_limit = !matches!(
+            self.units[unit].state,
+            State::Plain { .. } | State::Device { .. }
+        );
+        if has_limit && !self.count_start(unit) {
+            self.start_limited(unit);
+            return Err(JobResult::Failed);
+        }
+        let Unit {
+            conditions,
+            asserts,
+            ..
+        } = &self.units[unit].unit;
+        if conditions.is_empty() && asserts.is_empty() {
+            self.units[unit].conditions = Some(true);
+            return self.start_body(unit);
+        }
+        let action = Action::Check {
+            unit,
+            conditions: conditions.clone(),
+            asserts: asserts.clone(),
+        };
+        self.units[unit].checking = true;
+        self.actions.push(action);
+        Ok(())
+    }
+
+    fn start_limited(&mut self, unit: UnitId) {
+        self.log_unit(unit, 3, "started too often, refusing to start");
+        let before = self.active(unit);
+        self.units[unit].limited = true;
+        match &mut self.units[unit].state {
+            State::Service(_) => self.service_limited(unit),
+            State::Socket(_) => self.socket_limited(unit),
+            State::Mount(_) => self.mount_limited(unit),
+            State::Timer(timer) => timer.fail(),
+            State::Path(path) => path.fail(),
+            State::Plain { .. } | State::Device { .. } => {}
+        }
+        if before != self.active(unit) {
+            self.changed(unit, before, true);
+        }
+        let action = self.units[unit].unit.start_limit_action;
+        self.emergency(unit, action, "hit its start limit");
+    }
+
+    fn start_under_way(&self, unit: UnitId) -> Option<Result<(), JobResult>> {
+        match &self.units[unit].state {
+            State::Service(service) => service.start_under_way(),
+            _ => match self.active(unit) {
+                Active::Activating => Some(Ok(())),
+                Active::Deactivating => Some(Err(JobResult::Again)),
+                _ => None,
+            },
+        }
+    }
+
+    fn checked(&mut self, unit: UnitId, conditions: bool, asserts: bool) {
+        self.units[unit].checking = false;
+        self.units[unit].conditions = Some(conditions);
+        let Some(job) = self.units[unit].job else {
+            return;
+        };
+        if !matches!(self.jobs[&job].kind, JobKind::Start) {
+            return;
+        }
+        let result = if !conditions {
+            Err(JobResult::Done)
+        } else if !asserts {
+            Err(JobResult::Assert)
+        } else {
+            self.start_body(unit)
+        };
+        if let Err(result) = result {
+            self.finish_job(job, result);
+        }
+    }
+
+    fn start_body(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        self.report_not_applied(unit);
+        self.new_invocation(unit);
+        match &self.units[unit].state {
+            State::Plain { .. } => self.set_plain(unit, true),
+            State::Device { .. } => self.find_device(unit),
+            State::Service(_) => self.service_start(unit),
+            State::Socket(_) => self.socket_start(unit),
+            State::Mount(_) => self.mount_start(unit),
+            State::Timer(_) => self.timer_start(unit),
+            State::Path(_) => self.path_start(unit),
+        }
+        Ok(())
+    }
+
+    /// Says once what the unit asks for and will not get.
+    fn report_not_applied(&mut self, unit: UnitId) {
+        if !self.units[unit].invocation.is_empty() {
+            return;
+        }
+        let keys = self.units[unit].unit.not_applied().join(", ");
+        if !keys.is_empty() {
+            self.log_unit(unit, 5, format!("settings not applied: {keys}"));
+        }
+    }
+
+    fn new_invocation(&mut self, unit: UnitId) {
+        self.invocations += 1;
+        // splitmix64, to spread a counter over the bits.
+        let mix = |value: u64| {
+            let value = (value ^ value >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let value = (value ^ value >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+            value ^ value >> 31
+        };
+        let high = mix(self.seed.wrapping_add(self.invocations));
+        let low = mix(high.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        self.units[unit].invocation = format!("{high:016x}{low:016x}");
+    }
+
+    /// Counts a start against the limit and says whether it is within it.
+    fn count_start(&mut self, unit: UnitId) -> bool {
+        let now = self.clock.monotonic;
+        let entry = &mut self.units[unit];
+        let interval = entry.unit.start_limit_interval;
+        let burst = entry.unit.start_limit_burst as usize;
+        if interval == 0 || burst == 0 {
+            return true;
+        }
+        while let Some(&first) = entry.starts.front() {
+            if interval != INFINITY && now.saturating_sub(first) >= interval {
+                entry.starts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if entry.starts.len() >= burst {
+            return false;
+        }
+        entry.starts.push_back(now);
+        entry.limited = false;
+        true
+    }
+
+    /// Begins to stop a unit whose job may run.
+    fn stop(&mut self, unit: UnitId) -> Result<(), JobResult> {
+        if self.active(unit).is_down() {
+            return Err(JobResult::Done);
+        }
+        match &self.units[unit].state {
+            State::Plain { .. } => self.set_plain(unit, false),
+            State::Device { .. } => {
+                // The manager cannot unplug a device, only forget it.
+                let before = self.active(unit);
+                self.units[unit].state = State::Device {
+                    present: false,
+                    look_at: None,
+                };
+                self.changed(unit, before, true);
+            }
+            State::Service(_) => self.service_stop(unit),
+            State::Socket(_) => self.socket_stop(unit),
+            State::Mount(_) => self.mount_stop(unit),
+            State::Timer(_) => self.timer_stop(unit),
+            State::Path(_) => self.path_stop(unit),
+        }
+        Ok(())
+    }
+
+    fn find_device(&mut self, unit: UnitId) {
+        let next = self.clock.monotonic + DEVICE_POLL;
+        if let State::Device { look_at, .. } = &mut self.units[unit].state {
+            *look_at = Some(next);
+        }
+        if let Some(path) = self.units[unit].unit.name.path() {
+            self.actions.push(Action::FindDevice { unit, path });
+        }
+    }
+
+    fn device_found(&mut self, unit: UnitId, found: bool) {
+        let before = self.active(unit);
+        if let State::Device { present, look_at } = &mut self.units[unit].state {
+            *present = found;
+            if found {
+                *look_at = None;
+            }
+        }
+        if found {
+            self.changed(unit, before, true);
+        }
+    }
+
+    /// Asks for a process of `unit`.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(&mut self, unit: UnitId, role: Role, task: Task, exec: Rc<Exec>, with: SpawnWith) {
+        let entry = &self.units[unit];
+        let mut environment = with.environment;
+        environment.push(("INVOCATION_ID".to_string(), entry.invocation.clone()));
+        self.actions.push(Action::Spawn(Box::new(Spawn {
+            unit,
+            name: entry.unit.name.clone(),
+            slice: entry.unit.slice(),
+            role,
+            task,
+            exec,
+            environment,
+            sockets: with.sockets,
+            connection: with.connection,
+            non_blocking: with.non_blocking,
+            notify: with.notify,
+            report_exec: with.report_exec,
+        })));
+    }
+
+    fn spawned(&mut self, unit: UnitId, role: Role, pid: Result<Pid, String>) {
+        if let Err(problem) = &pid {
+            self.log_unit(unit, 3, format!("cannot start a process: {problem}"));
+        }
+        let pid = pid.ok();
+        match self.units[unit].state {
+            State::Service(_) => self.service_spawned(unit, role, pid),
+            State::Socket(_) => self.socket_spawned(unit, pid),
+            State::Mount(_) => self.mount_spawned(unit, pid),
+            _ => {}
+        }
+    }
+
+    /// Gives up the cgroup of a unit with no processes, and its runtime
+    /// directories unless `RuntimeDirectoryPreserve=` keeps them.
+    fn release(&mut self, unit: UnitId, exec: &Exec, restarting: bool) {
+        let keep = match exec.runtime_preserve {
+            Preserve::No => false,
+            Preserve::Yes => true,
+            Preserve::Restart => restarting,
+        };
+        let runtime = &exec.directories[0].names;
+        let directories = match keep {
+            true => Vec::new(),
+            false => runtime
+                .iter()
+                .map(|(name, _)| (DirectoryKind::Runtime, name.clone()))
+                .collect(),
+        };
+        let name = self.name(unit);
+        self.actions.push(Action::Release { name, directories });
+    }
+}
+
+/// What a process gets beyond its unit's settings.
+#[derive(Default)]
+struct SpawnWith {
+    environment: Vec<(String, String)>,
+    sockets: Vec<Name>,
+    connection: Option<u64>,
+    non_blocking: bool,
+    notify: bool,
+    report_exec: bool,
+}
+
+/// How often the manager starts or stops a unit for the sake of others.
+const FAVOUR_BURST: usize = 16;
+const FAVOUR_INTERVAL: Usec = 10 * crate::value::SEC;
+
+/// How often a device that has not appeared is looked for.
+const DEVICE_POLL: Usec = 50 * crate::value::MSEC;
+
+impl State {
+    fn initial(unit: &Unit) -> State {
+        match &unit.body {
+            Body::Service(_) => State::Service(Box::default()),
+            Body::Socket(_) => State::Socket(Box::default()),
+            Body::Mount(_) => State::Mount(Box::default()),
+            Body::Timer(_) => State::Timer(Box::default()),
+            Body::Path(_) => State::Path(Box::default()),
+            Body::Plain if unit.name.kind() == Kind::Device => State::Device {
+                present: false,
+                look_at: None,
+            },
+            Body::Plain => State::Plain { up: false },
+        }
+    }
+}
+
+impl<F> fmt::Debug for Manager<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let jobs = self.jobs.values().map(|job| {
+            (
+                &self.units[job.unit].unit.name,
+                job.kind,
+                job.state == JobState::Running,
+            )
+        });
+        f.debug_list().entries(jobs).finish()
+    }
+}

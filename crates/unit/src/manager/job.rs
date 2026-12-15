@@ -1,0 +1,569 @@
+//! Jobs: one change of one unit's state each, run when their ordering lets
+//! them.
+
+use super::{Action, Active, Manager, State, UnitId};
+use crate::config::{Dep, EmergencyAction, JobMode};
+use crate::load::Files;
+use crate::name::Name;
+use crate::value::{Usec, INFINITY, SEC};
+
+pub type JobId = u32;
+
+/// What a job does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobKind {
+    Start,
+    /// Waits for the unit to be active, and fails if nothing makes it.
+    VerifyActive,
+    Stop,
+    Reload,
+    /// Reloads the unit if it is active, starts it if not.
+    ReloadOrStart,
+    /// Stops, then turns into `Start`.
+    Restart,
+    Nothing,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobKind::Start => "start",
+            JobKind::VerifyActive => "verify-active",
+            JobKind::Stop => "stop",
+            JobKind::Reload => "reload",
+            JobKind::ReloadOrStart => "reload-or-start",
+            JobKind::Restart => "restart",
+            JobKind::Nothing => "nop",
+        }
+    }
+
+    /// The one job that does what both do, if there is one.
+    pub(super) fn merge(self, other: JobKind) -> Option<JobKind> {
+        use JobKind::{Reload, ReloadOrStart, Restart, Start, Stop, VerifyActive};
+        Some(match (self, other) {
+            (a, b) if a == b => a,
+            (Stop | JobKind::Nothing, _) | (_, Stop | JobKind::Nothing) => return None,
+            (Restart, _) | (_, Restart) => Restart,
+            (ReloadOrStart, _) | (_, ReloadOrStart) => ReloadOrStart,
+            (Start, Reload) | (Reload, Start) => ReloadOrStart,
+            (Start, _) | (_, Start) => Start,
+            (Reload, VerifyActive) | (VerifyActive, Reload) => Reload,
+            (a, _) => a,
+        })
+    }
+
+    /// Whether the unit's state already is what the job makes it.
+    pub(super) fn is_redundant(self, active: Active) -> bool {
+        match self {
+            JobKind::Start | JobKind::VerifyActive => active.is_up(),
+            JobKind::Stop => active.is_down(),
+            JobKind::Reload => active == Active::Reloading,
+            JobKind::Nothing => true,
+            JobKind::Restart | JobKind::ReloadOrStart => false,
+        }
+    }
+
+    pub(super) fn is_stop(self) -> bool {
+        matches!(self, JobKind::Stop | JobKind::Restart)
+    }
+}
+
+/// What somebody asks for. The last three depend on where the unit stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Start,
+    Stop,
+    Restart,
+    Reload,
+    VerifyActive,
+    /// Restarts a unit that is up, and leaves one that is down.
+    TryRestart,
+    /// Reloads a unit that can and restarts one that cannot.
+    ReloadOrRestart,
+}
+
+/// How a job ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobResult {
+    Done,
+    /// Another job took its place.
+    Canceled,
+    Timeout,
+    Failed,
+    /// A unit it needs did not start.
+    Dependency,
+    /// The unit cannot do this.
+    Skipped,
+    Assert,
+    /// Not an end: the job has to wait some more.
+    Again,
+}
+
+impl JobResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobResult::Done => "done",
+            JobResult::Canceled => "canceled",
+            JobResult::Timeout => "timeout",
+            JobResult::Failed => "failed",
+            JobResult::Dependency => "dependency",
+            JobResult::Skipped => "skipped",
+            JobResult::Assert => "assert",
+            JobResult::Again => "waiting",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JobState {
+    Waiting,
+    Running,
+}
+
+pub(super) struct Job {
+    pub unit: UnitId,
+    pub kind: JobKind,
+    pub state: JobState,
+    pub irreversible: bool,
+    pub ignore_order: bool,
+    pub deadline: Option<Usec>,
+    /// The clients that wait for it.
+    pub clients: Vec<u64>,
+}
+
+/// How long an `idle` service waits for the other jobs.
+const IDLE_TIMEOUT: Usec = 5 * SEC;
+
+impl<F: Files> Manager<F> {
+    pub(super) fn request(
+        &mut self,
+        client: Option<u64>,
+        request: Request,
+        names: &[Name],
+        mode: JobMode,
+    ) {
+        let mut results = Vec::new();
+        let mut waiting = false;
+        for name in names {
+            let unit = self.unit(name);
+            let planned = match client {
+                Some(_) => self.allow(unit, request, mode),
+                None => Ok(()),
+            }
+            .and_then(|()| self.plan(unit, self.kind_for(unit, request), mode));
+            match planned {
+                Ok(jobs) => {
+                    let anchor = jobs.iter().find(|job| self.jobs[job].unit == unit);
+                    match (client, anchor) {
+                        (Some(client), Some(id)) => {
+                            let job = self.jobs.get_mut(id).expect("just planned");
+                            job.clients.push(client);
+                            waiting = true;
+                        }
+                        // Nothing to do: the unit is as it was asked to be.
+                        _ => results.push((name.clone(), JobResult::Done)),
+                    }
+                }
+                Err(problem) => {
+                    self.log_unit(unit, 4, format!("cannot {request:?}: {problem}"));
+                    match client {
+                        Some(client) => self.actions.push(Action::Refused {
+                            client,
+                            name: name.clone(),
+                            problem,
+                        }),
+                        None => results.push((name.clone(), JobResult::Failed)),
+                    }
+                }
+            }
+        }
+        if let (Some(client), true) = (client, !results.is_empty() || !waiting) {
+            self.actions.push(Action::Finished { client, results });
+        }
+    }
+
+    /// Whether somebody outside may ask this of a unit.
+    fn allow(&self, unit: UnitId, request: Request, mode: JobMode) -> Result<(), String> {
+        let config = &self.units[unit].unit;
+        let starts = matches!(
+            request,
+            Request::Start | Request::Restart | Request::TryRestart | Request::ReloadOrRestart
+        );
+        let stops = matches!(
+            request,
+            Request::Stop | Request::Restart | Request::TryRestart | Request::ReloadOrRestart
+        );
+        if starts && config.refuse_manual_start || stops && config.refuse_manual_stop {
+            return Err("it may be requested by dependency only".to_string());
+        }
+        if mode == JobMode::Isolate && !config.allow_isolate {
+            return Err("it may not be isolated".to_string());
+        }
+        Ok(())
+    }
+
+    /// Whether any job of `client` is left.
+    pub fn is_waiting(&self, client: u64) -> bool {
+        self.jobs.values().any(|job| job.clients.contains(&client))
+    }
+
+    fn kind_for(&self, unit: UnitId, request: Request) -> JobKind {
+        let down = self.active(unit).is_down();
+        match request {
+            Request::Start => JobKind::Start,
+            Request::Stop => JobKind::Stop,
+            Request::Restart => JobKind::Restart,
+            Request::Reload => JobKind::Reload,
+            Request::VerifyActive => JobKind::VerifyActive,
+            Request::TryRestart if down => JobKind::Nothing,
+            Request::TryRestart => JobKind::Restart,
+            Request::ReloadOrRestart if down => JobKind::Start,
+            Request::ReloadOrRestart if self.can_reload(unit) => JobKind::Reload,
+            Request::ReloadOrRestart => JobKind::Restart,
+        }
+    }
+
+    /// Plans a job the manager itself wants, and logs if it cannot be.
+    pub(super) fn enqueue(&mut self, unit: UnitId, request: Request, mode: JobMode) -> bool {
+        match self.plan(unit, self.kind_for(unit, request), mode) {
+            Ok(_) => true,
+            Err(problem) => {
+                self.log_unit(unit, 4, format!("cannot {request:?}: {problem}"));
+                false
+            }
+        }
+    }
+
+    /// Puts a planned job in place, merging it with the one its unit has.
+    pub(super) fn install(
+        &mut self,
+        unit: UnitId,
+        kind: JobKind,
+        irreversible: bool,
+        ignore_order: bool,
+    ) -> JobId {
+        if let Some(old) = self.units[unit].job {
+            match self.jobs[&old].kind.merge(kind) {
+                Some(merged) => {
+                    let job = self.jobs.get_mut(&old).expect("installed");
+                    let changed = merged != job.kind;
+                    if changed {
+                        job.kind = merged;
+                        job.state = JobState::Waiting;
+                    }
+                    job.irreversible |= irreversible;
+                    if changed {
+                        // What waited for a start need not wait for a restart.
+                        self.queue_neighbours(unit);
+                    }
+                    self.queue.push_back(old);
+                    return old;
+                }
+                None => self.finish_job_alone(old, JobResult::Canceled),
+            }
+        }
+        self.last_job += 1;
+        let id = self.last_job;
+        let config = &self.units[unit].unit;
+        let deadline = match config.job_timeout {
+            INFINITY => None,
+            timeout => Some(self.clock.monotonic.saturating_add(timeout)),
+        };
+        self.jobs.insert(
+            id,
+            Job {
+                unit,
+                kind,
+                state: JobState::Waiting,
+                irreversible,
+                ignore_order,
+                deadline,
+                clients: Vec::new(),
+            },
+        );
+        self.units[unit].job = Some(id);
+        self.queue.push_back(id);
+        id
+    }
+
+    pub(super) fn run_jobs(&mut self) {
+        while let Some(id) = self.queue.pop_front() {
+            self.run_job(id);
+        }
+        // Once only `idle` services wait, they need not.
+        let busy = self.jobs.values().any(|job| !self.waits_idle(job.unit));
+        if !busy && self.idle_deadline.take().is_some() {
+            self.release_idle();
+        }
+    }
+
+    /// Notes that a service waits for the others' jobs to end.
+    pub(super) fn wait_idle(&mut self) {
+        let at = self.clock.monotonic + IDLE_TIMEOUT;
+        self.idle_deadline.get_or_insert(at);
+    }
+
+    fn run_job(&mut self, id: JobId) {
+        let Some(job) = self.jobs.get(&id) else {
+            return;
+        };
+        if job.state == JobState::Running || self.blockers(job).next().is_some() {
+            return;
+        }
+        let unit = job.unit;
+        let limit = self.units[unit].unit.job_running_timeout;
+        let now = self.clock.monotonic;
+        let job = self.jobs.get_mut(&id).expect("looked up above");
+        job.state = JobState::Running;
+        if limit != INFINITY {
+            let at = now.saturating_add(limit);
+            job.deadline = Some(job.deadline.map_or(at, |deadline| deadline.min(at)));
+        }
+        if job.kind == JobKind::ReloadOrStart {
+            let up = self.active(unit).is_up();
+            let job = self.jobs.get_mut(&id).expect("looked up above");
+            job.kind = if up { JobKind::Reload } else { JobKind::Start };
+        }
+        let result = match self.jobs[&id].kind {
+            JobKind::Start => self.start(unit),
+            JobKind::VerifyActive => match self.active(unit) {
+                active if active.is_up() => Err(JobResult::Done),
+                Active::Activating => Err(JobResult::Again),
+                _ => Err(JobResult::Skipped),
+            },
+            JobKind::Stop | JobKind::Restart => self.stop(unit),
+            JobKind::Reload => self.reload(unit),
+            JobKind::ReloadOrStart | JobKind::Nothing => Err(JobResult::Done),
+        };
+        match result {
+            Ok(()) => {}
+            Err(JobResult::Again) => {
+                // Running it may have ended or replaced it already.
+                if let Some(job) = self.jobs.get_mut(&id) {
+                    job.state = JobState::Waiting;
+                }
+            }
+            Err(result) => self.finish_job(id, result),
+        }
+    }
+
+    /// The jobs this one is ordered after.
+    pub(super) fn blockers<'a>(&'a self, job: &'a Job) -> impl Iterator<Item = JobId> + 'a {
+        let ordered = !job.ignore_order && job.kind != JobKind::Nothing;
+        let deps: &[Dep] = if ordered {
+            &[Dep::After, Dep::Before]
+        } else {
+            &[]
+        };
+        deps.iter().flat_map(move |dep| {
+            let others = self.edges(job.unit, *dep).iter();
+            others.filter_map(move |other| {
+                let id = self.units[*other].job?;
+                let order = order(job.kind, self.jobs[&id].kind, *dep);
+                (order == Order::Second).then_some(id)
+            })
+        })
+    }
+
+    /// Ends a job that a unit's new state settles. Returns whether the change
+    /// came without a job that wanted it.
+    pub(super) fn job_follows(&mut self, unit: UnitId, after: Active, reloaded: bool) -> bool {
+        let Some(id) = self.units[unit].job else {
+            return true;
+        };
+        let job = &self.jobs[&id];
+        let failed = match after {
+            Active::Failed => JobResult::Failed,
+            _ => JobResult::Done,
+        };
+        if job.state != JobState::Running {
+            // It may now be runnable, as one that waits for the unit to end.
+            self.queue.push_back(id);
+            return match job.kind {
+                JobKind::Start | JobKind::VerifyActive => after.is_down(),
+                JobKind::Stop => !after.is_down(),
+                _ => false,
+            };
+        }
+        match job.kind {
+            JobKind::Start | JobKind::VerifyActive => {
+                if after.is_up() {
+                    self.finish_job(id, JobResult::Done);
+                } else if after != Active::Activating {
+                    if after.is_down() {
+                        self.finish_job(id, failed);
+                    }
+                    return true;
+                }
+            }
+            JobKind::Reload | JobKind::ReloadOrStart => {
+                if after == Active::Active {
+                    let result = if reloaded {
+                        JobResult::Done
+                    } else {
+                        JobResult::Failed
+                    };
+                    self.finish_job(id, result);
+                } else if !matches!(after, Active::Activating | Active::Reloading) {
+                    if after.is_down() {
+                        self.finish_job(id, failed);
+                    }
+                    return true;
+                }
+            }
+            JobKind::Stop | JobKind::Restart => {
+                if after.is_down() {
+                    self.finish_job(id, JobResult::Done);
+                } else if after != Active::Deactivating {
+                    self.finish_job(id, JobResult::Failed);
+                    return true;
+                }
+            }
+            JobKind::Nothing => {}
+        }
+        false
+    }
+
+    /// Ends a job, and fails those that needed it to succeed.
+    pub(super) fn finish_job(&mut self, id: JobId, result: JobResult) {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let unit = job.unit;
+        let kind = job.kind;
+        if kind == JobKind::Restart && result == JobResult::Done {
+            job.kind = JobKind::Start;
+            job.state = JobState::Waiting;
+            self.queue_neighbours(unit);
+            // Its place in the order was that of a stop.
+            self.untangle();
+            return;
+        }
+        self.finish_job_alone(id, result);
+        if result != JobResult::Done {
+            let (deps, kinds): (&[Dep], &[JobKind]) = match kind {
+                JobKind::Start | JobKind::VerifyActive => (
+                    &[Dep::RequiredBy, Dep::RequisiteOf, Dep::BoundBy],
+                    &[JobKind::Start, JobKind::VerifyActive],
+                ),
+                JobKind::Stop => (&[Dep::ConflictedBy], &[JobKind::Start]),
+                _ => (&[], &[]),
+            };
+            for other in self.related(unit, deps) {
+                let dependent = self.units[other]
+                    .job
+                    .filter(|job| kinds.contains(&self.jobs[job].kind));
+                if let Some(dependent) = dependent {
+                    let name = self.name(unit);
+                    self.log_unit(other, 3, format!("not started: {name} did not start"));
+                    self.finish_job(dependent, JobResult::Dependency);
+                }
+            }
+            if matches!(result, JobResult::Dependency | JobResult::Timeout)
+                && kind == JobKind::Start
+                && self.active(unit).is_down()
+            {
+                self.start_related(unit, Dep::OnFailure);
+            }
+        }
+    }
+
+    fn finish_job_alone(&mut self, id: JobId, result: JobResult) {
+        let Some(job) = self.jobs.remove(&id) else {
+            return;
+        };
+        let unit = job.unit;
+        self.units[unit].job = None;
+        let verb = match job.kind {
+            JobKind::Start | JobKind::VerifyActive | JobKind::ReloadOrStart => "started",
+            JobKind::Stop => "stopped",
+            JobKind::Reload => "reloaded",
+            JobKind::Restart => "restarted",
+            JobKind::Nothing => "left alone",
+        };
+        let name = self.name(unit);
+        let described = self.units[unit].unit.description.clone();
+        match result {
+            JobResult::Done if self.units[unit].conditions == Some(false) => {}
+            JobResult::Done => self.log(Some(name.clone()), 6, format!("{verb} {described}")),
+            JobResult::Canceled => {
+                self.log(
+                    Some(name.clone()),
+                    7,
+                    format!("{} job replaced", job.kind.as_str()),
+                );
+            }
+            _ => {
+                let text = format!("not {verb} ({}): {described}", result.as_str());
+                self.log(Some(name.clone()), 3, text);
+            }
+        }
+        for client in job.clients {
+            self.actions.push(Action::Finished {
+                client,
+                results: vec![(name.clone(), result)],
+            });
+        }
+        // An assertion or a lost race may leave a unit half way in checking.
+        self.units[unit].checking = false;
+        self.doubts.push_back(unit);
+        self.queue_neighbours(unit);
+    }
+
+    /// Looks again at the jobs that may have waited for this unit's.
+    pub(super) fn queue_neighbours(&mut self, unit: UnitId) {
+        for other in self.related(unit, &[Dep::Before, Dep::After]) {
+            if let Some(job) = self.units[other].job {
+                self.queue.push_back(job);
+            }
+        }
+        if let Some(job) = self.units[unit].job {
+            self.queue.push_back(job);
+        }
+    }
+
+    pub(super) fn job_timeout(&mut self, id: JobId) {
+        let Some(job) = self.jobs.get(&id) else {
+            return;
+        };
+        let unit = job.unit;
+        let action = self.units[unit].unit.job_timeout_action;
+        self.log_unit(unit, 4, "its job took too long");
+        // A device that did not appear is not waited for any more.
+        if let State::Device { look_at, .. } = &mut self.units[unit].state {
+            *look_at = None;
+        }
+        self.finish_job(id, JobResult::Timeout);
+        if action != EmergencyAction::None {
+            self.emergency(unit, action, "had a job that took too long");
+        }
+    }
+}
+
+/// Which of two jobs goes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Order {
+    First,
+    Second,
+    None,
+}
+
+/// Where a job of `kind` stands against one of `other`, whose unit is related
+/// to its own by `dep`, which is [`Dep::After`] or [`Dep::Before`]. A unit
+/// that stops always goes before one that starts; otherwise starting follows
+/// the ordering and stopping reverses it.
+pub(super) fn order(kind: JobKind, other: JobKind, dep: Dep) -> Order {
+    if kind == JobKind::Nothing || other == JobKind::Nothing {
+        return Order::None;
+    }
+    let other_first = match dep {
+        // The later unit of the two is this job's.
+        Dep::After => !kind.is_stop(),
+        _ => other.is_stop(),
+    };
+    if other_first {
+        Order::Second
+    } else {
+        Order::First
+    }
+}

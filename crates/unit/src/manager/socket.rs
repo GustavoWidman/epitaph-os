@@ -1,0 +1,453 @@
+//! The state machine of a socket unit, and the services it starts.
+
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use super::{Action, Active, Manager, Pid, Request, Role, SpawnWith, State, Task, UnitId, Whom};
+use crate::config::exec::Command;
+use crate::config::socket::{Listen, Socket};
+use crate::config::{Body, Dep, JobMode};
+use crate::load::Files;
+use crate::name::{Kind, Name};
+use crate::value::{Exit, ExitSet, Usec, INFINITY, SIGKILL, SIGTERM};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Dead,
+    StartPre,
+    /// The sockets are being opened.
+    Opening,
+    StartPost,
+    Listening,
+    /// Its service has the sockets, or every connection allowed is taken.
+    Running,
+    StopPre,
+    StopPost,
+    /// What is left of its processes is being ended.
+    FinalSigterm,
+    FinalSigkill,
+    Failed,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SocketState {
+    phase: Phase,
+    failed: Option<&'static str>,
+    control: Option<Pid>,
+    command: usize,
+    pub deadline: Option<Usec>,
+    /// How many connections it accepted, and how many are open.
+    pub accepted: u64,
+    pub connections: u32,
+    /// When it last started its service, against `TriggerLimitBurst=`.
+    triggers: VecDeque<Usec>,
+}
+
+impl SocketState {
+    pub fn active(&self) -> Active {
+        match self.phase {
+            Phase::Dead => Active::Inactive,
+            Phase::Failed => Active::Failed,
+            Phase::StartPre | Phase::Opening | Phase::StartPost => Active::Activating,
+            Phase::Listening | Phase::Running => Active::Active,
+            _ => Active::Deactivating,
+        }
+    }
+
+    pub fn sub_state(&self) -> &'static str {
+        match self.phase {
+            Phase::Dead => "dead",
+            Phase::StartPre => "start-pre",
+            Phase::Opening => "start-chown",
+            Phase::StartPost => "start-post",
+            Phase::Listening => "listening",
+            Phase::Running => "running",
+            Phase::StopPre => "stop-pre",
+            Phase::StopPost => "stop-post",
+            Phase::FinalSigterm => "final-sigterm",
+            Phase::FinalSigkill => "final-sigkill",
+            Phase::Failed => "failed",
+        }
+    }
+
+    pub fn result(&self) -> &'static str {
+        self.failed.unwrap_or("success")
+    }
+
+    pub fn reset_failed(&mut self) {
+        if self.phase == Phase::Failed {
+            self.phase = Phase::Dead;
+        }
+        self.failed = None;
+    }
+}
+
+impl<F: Files> Manager<F> {
+    fn socket(&self, unit: UnitId) -> &Socket {
+        match &self.units[unit].unit.body {
+            Body::Socket(socket) => socket,
+            _ => unreachable!("{} is no socket", self.units[unit].unit.name),
+        }
+    }
+
+    fn socket_state(&mut self, unit: UnitId) -> &mut SocketState {
+        match &mut self.units[unit].state {
+            State::Socket(state) => state,
+            _ => unreachable!("not a socket"),
+        }
+    }
+
+    fn set_socket_phase(&mut self, unit: UnitId, phase: Phase) {
+        let before = self.active(unit);
+        let timeout = self.socket(unit).timeout;
+        let now = self.clock.monotonic;
+        let timed = !matches!(
+            phase,
+            Phase::Dead | Phase::Listening | Phase::Running | Phase::Failed
+        );
+        let state = self.socket_state(unit);
+        let watched = state.phase == Phase::Listening;
+        state.phase = phase;
+        state.deadline = (timed && timeout != INFINITY).then(|| now.saturating_add(timeout));
+        let watch = phase == Phase::Listening;
+        if watch != watched {
+            let name = self.name(unit);
+            let on = watch;
+            self.actions.push(Action::WatchSocket { unit, name, on });
+        }
+        self.changed(unit, before, true);
+    }
+
+    pub(super) fn socket_start(&mut self, unit: UnitId) {
+        self.socket_state(unit).failed = None;
+        self.socket_commands(unit, Phase::StartPre);
+    }
+
+    fn commands_of(&self, unit: UnitId, phase: Phase) -> &[Command] {
+        let socket = self.socket(unit);
+        match phase {
+            Phase::StartPre => &socket.start_pre,
+            Phase::StartPost => &socket.start_post,
+            Phase::StopPre => &socket.stop_pre,
+            Phase::StopPost => &socket.stop_post,
+            _ => &[],
+        }
+    }
+
+    fn socket_commands(&mut self, unit: UnitId, phase: Phase) {
+        match self.commands_of(unit, phase).first().cloned() {
+            Some(command) => {
+                self.socket_state(unit).command = 0;
+                self.set_socket_phase(unit, phase);
+                self.run_socket(unit, command);
+            }
+            None => self.after_socket_commands(unit, phase),
+        }
+    }
+
+    fn run_socket(&mut self, unit: UnitId, command: Command) {
+        let exec = Rc::new(self.socket(unit).exec.clone());
+        let task = Task::Run(command);
+        self.spawn(unit, Role::Control, task, exec, SpawnWith::default());
+    }
+
+    fn after_socket_commands(&mut self, unit: UnitId, phase: Phase) {
+        match phase {
+            Phase::StartPre => {
+                self.set_socket_phase(unit, Phase::Opening);
+                let action = Action::Listen {
+                    unit,
+                    name: self.name(unit),
+                    socket: Box::new(self.socket(unit).clone()),
+                };
+                self.actions.push(action);
+            }
+            Phase::StartPost => self.socket_settled(unit),
+            Phase::StopPre => {
+                let socket = self.socket(unit);
+                let remove = match socket.remove_on_stop {
+                    true => socket
+                        .listen
+                        .iter()
+                        .filter_map(Listen::path)
+                        .map(str::to_string)
+                        .chain(socket.symlinks.iter().cloned())
+                        .collect(),
+                    false => Vec::new(),
+                };
+                let name = self.name(unit);
+                self.actions.push(Action::CloseSocket { name, remove });
+                self.socket_commands(unit, Phase::StopPost);
+            }
+            _ => {
+                self.set_socket_phase(unit, Phase::FinalSigterm);
+                self.signal(unit, Whom::All, SIGTERM, Vec::new());
+            }
+        }
+    }
+
+    /// Goes back to listening, or to leaving the sockets to the service that
+    /// runs.
+    fn socket_settled(&mut self, unit: UnitId) {
+        let accept = self.socket(unit).accept;
+        let busy = match accept {
+            true => self.socket_state(unit).connections >= self.connection_limit(unit),
+            false => self
+                .related(unit, &[Dep::Triggers])
+                .into_iter()
+                .any(|service| !self.active(service).is_down()),
+        };
+        let phase = if busy {
+            Phase::Running
+        } else {
+            Phase::Listening
+        };
+        self.set_socket_phase(unit, phase);
+    }
+
+    fn connection_limit(&self, unit: UnitId) -> u32 {
+        match self.socket(unit).max_connections {
+            0 => u32::MAX,
+            limit => limit,
+        }
+    }
+
+    pub(super) fn socket_spawned(&mut self, unit: UnitId, pid: Option<Pid>) {
+        match pid {
+            Some(pid) => self.socket_state(unit).control = Some(pid),
+            None => self.socket_command_ended(unit, Some("resources")),
+        }
+    }
+
+    pub(super) fn socket_exited(&mut self, unit: UnitId, pid: Pid, exit: Exit) {
+        if self.socket_state(unit).control != Some(pid) {
+            return;
+        }
+        self.socket_state(unit).control = None;
+        let (phase, index) = {
+            let state = self.socket_state(unit);
+            (state.phase, state.command)
+        };
+        let command = self.commands_of(unit, phase).get(index);
+        let good = exit.is_clean(&ExitSet::default(), false)
+            || command.is_none_or(|command| command.ignore_failure);
+        let next = self.commands_of(unit, phase).get(index + 1).cloned();
+        if !good {
+            self.log_unit(unit, 5, format!("control process exited, {exit}"));
+            self.socket_command_ended(unit, Some("exit-code"));
+        } else if let Some(next) = next {
+            self.socket_state(unit).command += 1;
+            self.run_socket(unit, next);
+        } else {
+            self.socket_command_ended(unit, None);
+        }
+    }
+
+    fn socket_command_ended(&mut self, unit: UnitId, failure: Option<&'static str>) {
+        let phase = self.socket_state(unit).phase;
+        if let Some(failure) = failure {
+            self.socket_state(unit).failed.get_or_insert(failure);
+        }
+        match (phase, failure) {
+            (Phase::FinalSigterm | Phase::FinalSigkill, _) => {
+                self.signal(unit, Whom::All, SIGKILL, Vec::new());
+            }
+            (Phase::StartPre | Phase::StartPost, Some(_)) => {
+                self.after_socket_commands(unit, Phase::StopPre);
+            }
+            _ => self.after_socket_commands(unit, phase),
+        }
+    }
+
+    pub(super) fn socket_listening(&mut self, unit: UnitId, result: Result<(), String>) {
+        if self.socket_state(unit).phase != Phase::Opening {
+            return;
+        }
+        match result {
+            Ok(()) => self.socket_commands(unit, Phase::StartPost),
+            Err(problem) => {
+                self.log_unit(unit, 3, format!("cannot listen: {problem}"));
+                self.socket_state(unit).failed = Some("resources");
+                self.after_socket_commands(unit, Phase::StopPre);
+            }
+        }
+    }
+
+    pub(super) fn socket_stop(&mut self, unit: UnitId) {
+        if let Some(pid) = self.socket_state(unit).control.take() {
+            self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
+        }
+        if self.active(unit) != Active::Deactivating {
+            self.socket_commands(unit, Phase::StopPre);
+        }
+    }
+
+    pub(super) fn socket_limited(&mut self, unit: UnitId) {
+        self.socket_state(unit).failed = Some("start-limit-hit");
+        self.set_socket_phase(unit, Phase::Failed);
+    }
+
+    pub(super) fn socket_nothing_to_kill(&mut self, unit: UnitId) {
+        if matches!(
+            self.socket_state(unit).phase,
+            Phase::FinalSigterm | Phase::FinalSigkill
+        ) {
+            let failed = self.socket_state(unit).failed.is_some();
+            let exec = self.socket(unit).exec.clone();
+            self.release(unit, &exec, false);
+            let phase = if failed { Phase::Failed } else { Phase::Dead };
+            self.set_socket_phase(unit, phase);
+        }
+    }
+
+    pub(super) fn socket_empty(&mut self, unit: UnitId) {
+        if self.socket_state(unit).control.is_none() {
+            self.socket_nothing_to_kill(unit);
+        }
+    }
+
+    pub(super) fn socket_timeout(&mut self, unit: UnitId) {
+        self.log_unit(unit, 4, "it took too long");
+        let state = self.socket_state(unit);
+        state.failed.get_or_insert("timeout");
+        state.deadline = None;
+        let control = state.control.take();
+        let phase = state.phase;
+        match phase {
+            Phase::FinalSigterm => {
+                self.set_socket_phase(unit, Phase::FinalSigkill);
+                self.signal(unit, Whom::All, SIGKILL, Vec::new());
+            }
+            Phase::FinalSigkill => self.socket_nothing_to_kill(unit),
+            _ => {
+                if let Some(pid) = control {
+                    self.signal(unit, Whom::Process(pid), SIGKILL, Vec::new());
+                }
+                let next = match phase {
+                    Phase::StopPost => Phase::StopPost,
+                    _ => Phase::StopPre,
+                };
+                self.after_socket_commands(unit, next);
+            }
+        }
+    }
+
+    // Traffic.
+
+    pub(super) fn socket_ready(&mut self, unit: UnitId) {
+        let State::Socket(state) = &self.units[unit].state else {
+            return;
+        };
+        if state.phase != Phase::Listening {
+            return;
+        }
+        // A unit on its way down gets no more work.
+        let stopping = self.units[unit]
+            .job
+            .is_some_and(|job| self.jobs[&job].kind.is_stop());
+        if stopping {
+            return;
+        }
+        if !self.count_trigger(unit) {
+            self.log_unit(unit, 3, "triggered too often, refusing to listen on");
+            self.socket_state(unit).failed = Some("trigger-limit-hit");
+            self.socket_commands(unit, Phase::StopPre);
+            return;
+        }
+        if self.socket(unit).accept {
+            let name = self.name(unit);
+            self.actions.push(Action::Accept { unit, name });
+            return;
+        }
+        let Some(service) = self.related(unit, &[Dep::Triggers]).first().copied() else {
+            return;
+        };
+        self.set_socket_phase(unit, Phase::Running);
+        if self.active(service).is_down()
+            && !self.enqueue(service, Request::Start, JobMode::Replace)
+        {
+            self.socket_state(unit).failed = Some("resources");
+            self.socket_commands(unit, Phase::StopPre);
+        }
+    }
+
+    fn count_trigger(&mut self, unit: UnitId) -> bool {
+        let now = self.clock.monotonic;
+        let socket = self.socket(unit);
+        let mut limit = socket.trigger_limit;
+        if socket.accept {
+            // A connection each takes longer to run into the limit.
+            limit.default_burst = 200;
+        }
+        limit.count(&mut self.socket_state(unit).triggers, now)
+    }
+
+    /// Starts an instance of the service for one connection.
+    pub(super) fn socket_accepted(&mut self, unit: UnitId, connection: u64) {
+        let state = self.socket_state(unit);
+        let number = state.accepted;
+        state.accepted += 1;
+        let template = self.name(unit).prefix().to_string();
+        let name = Name::parse(&format!(
+            "{template}@{number}-{connection}.{}",
+            Kind::Service.suffix()
+        ));
+        let started = name.is_some_and(|name| {
+            let service = self.unit(&name);
+            if let State::Service(state) = &mut self.units[service].state {
+                state.connection = Some(connection);
+            }
+            self.add_edge(service, Dep::After, unit);
+            self.add_edge(unit, Dep::Triggers, service);
+            self.enqueue(service, Request::Start, JobMode::Replace)
+        });
+        if !started {
+            self.actions.push(Action::CloseConnection(connection));
+            return;
+        }
+        self.socket_state(unit).connections += 1;
+        self.socket_settled(unit);
+    }
+
+    /// The service a socket starts changed its state.
+    pub(super) fn socket_service_changed(&mut self, unit: UnitId, service: UnitId) {
+        let down = self.active(service).is_down();
+        let accept = self.socket(unit).accept;
+        if accept {
+            let ended = down && self.units[service].job.is_none();
+            if ended {
+                self.forget(service);
+                let state = self.socket_state(unit);
+                state.connections = state.connections.saturating_sub(1);
+            }
+        }
+        if !matches!(
+            self.socket_state(unit).phase,
+            Phase::Running | Phase::Listening
+        ) {
+            return;
+        }
+        let gave_up = self.units[service].limited;
+        let restarting = matches!(&self.units[service].state,
+            State::Service(state) if state.will_restart());
+        if down && gave_up && !accept {
+            self.socket_state(unit).failed = Some("service-start-limit-hit");
+            self.socket_commands(unit, Phase::StopPre);
+        } else if down && !restarting || !down && !accept {
+            self.socket_settled(unit);
+        }
+    }
+
+    /// Takes a finished instance out of the graph. Its slot stays.
+    fn forget(&mut self, unit: UnitId) {
+        for (dep, others) in std::mem::take(&mut self.units[unit].edges) {
+            for other in others {
+                if let Some(edges) = self.units[other].edges.get_mut(&dep.inverse()) {
+                    edges.retain(|edge| *edge != unit);
+                }
+            }
+        }
+        self.names.retain(|_, known| *known != unit);
+    }
+}
