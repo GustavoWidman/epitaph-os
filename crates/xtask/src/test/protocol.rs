@@ -16,8 +16,9 @@ pub(crate) enum Record {
         fail: u64,
         skip: u64,
     },
+    /// Ends the boot's suite whichever one it names: what aborts before the
+    /// runner starts cannot know.
     SuiteAbort {
-        suite: String,
         reason: String,
     },
     TestStart(String),
@@ -64,7 +65,6 @@ fn parse_body(body: &str) -> Option<Record> {
             skip: field("skip")?,
         },
         ("suite", "abort", _) => Record::SuiteAbort {
-            suite: name,
             reason: reason.unwrap_or_default(),
         },
         ("test", "start", _) => Record::TestStart(name),
@@ -138,7 +138,7 @@ impl Suite {
                 }
                 self.end = Some(End::Ended);
             }
-            Record::SuiteAbort { suite, reason } if suite == self.name && self.end.is_none() => {
+            Record::SuiteAbort { reason } if self.end.is_none() => {
                 if let Some(name) = self.running.take() {
                     self.push(
                         name,
