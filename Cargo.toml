@@ -33,14 +33,11 @@ cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
 epitaph-boot = { path = "crates/boot" }
 
+# Debug assertions and overflow checks stay on. Without optimization, the
+# boots of `cargo xtask test` take four to six times as long.
 [profile.dev]
+opt-level = 2
 panic = "abort"
 
 [profile.release]
 panic = "abort"
-
-[profile.dev.package.ext4]
-opt-level = 2
-
-[profile.dev.package.net]
-opt-level = 2

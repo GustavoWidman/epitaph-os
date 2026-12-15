@@ -4,7 +4,7 @@
 //! fills caches. Leaking one 4 KiB page per round loses 1000 KiB, and one
 //! 32 KiB kernel stack per round 7.8 MiB. Free memory on Linux moves by a
 //! few hundred KiB either way over the same rounds. The rounds fit the
-//! runner's 10 s limit on an unoptimized kernel under emulation.
+//! runner's 10 s limit under emulation.
 //!
 //! The test and the programs it starts stay on CPU 0, so the pages they free
 //! pass through the caches of one CPU, which the warm-up fills. Spread over
