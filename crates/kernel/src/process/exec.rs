@@ -15,7 +15,7 @@ use crate::{
     exec::{self, Credentials, ExecArgs, ExecFile, Image, Loaded},
     fs, futex,
     mm::user::{layout::Layout, FileObject, MemoryObject},
-    sched::Task,
+    sched::{self, Task},
 };
 
 /// How many `#!` interpreters one `execve` follows, as Linux allows.
@@ -64,6 +64,7 @@ pub fn execve(
         .store(!dumpable, Ordering::Relaxed);
     if gained || secure {
         process.controls.death_signal.store(0, Ordering::Relaxed);
+        process.controls.persona.store(0, Ordering::Relaxed);
         // Whoever came to share the filesystem context since the check
         // must not move the program's root or working directory.
         let mut resources = thread.resources.lock();
@@ -122,6 +123,17 @@ struct Program {
     readable: bool,
 }
 
+/// Whether the calling process asked for the same addresses in every
+/// program.
+fn fixed_addresses() -> bool {
+    sched::with_current(|task| {
+        let controls = task.user().map(|thread| &thread.process().controls);
+        controls.is_some_and(|controls| {
+            controls.persona.load(Ordering::Relaxed) & super::ADDR_NO_RANDOMIZE != 0
+        })
+    })
+}
+
 /// Loads the program at `path` into a new address space, following `#!`
 /// interpreters, whose files then say what privileges the program has.
 fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Program, Errno> {
@@ -159,13 +171,17 @@ fn load(path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> Result<Progr
             secure,
         };
         let stack_limit = super::stack_limit(secure);
+        let layout = match fixed_addresses() && !secure {
+            true => Layout::fixed(stack_limit),
+            false => Layout::new(stack_limit),
+        };
         let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
         let args = ExecArgs {
             path: &path,
             argv: &argv_slices,
             envp: &envp,
             credentials,
-            layout: Layout::new(stack_limit),
+            layout,
             stack_limit,
         };
         let mut open_interpreter =

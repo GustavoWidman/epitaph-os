@@ -14,6 +14,7 @@
 
 pub mod alarm;
 mod clone;
+mod compare;
 pub mod cputime;
 mod cred;
 mod exec;
@@ -46,6 +47,7 @@ use vfs::{FdTable, FsContext, PollEvents, PollHead, Watcher};
 
 use self::alarm::Alarm;
 pub use self::clone::{clone, CloneArgs};
+pub use self::compare::Shared;
 use self::cputime::Account;
 pub use self::cred::{capable, change_cred, cred, require};
 pub use self::exec::execve;
@@ -361,7 +363,14 @@ pub struct Controls {
     /// `CAP_SYS_PTRACE` lets another look into it: `PR_SET_DUMPABLE` says
     /// so, and so does a change of who it acts as.
     pub undumpable: AtomicBool,
+    /// What `personality` sets besides the ABI, which is that of the
+    /// program.
+    pub persona: AtomicU32,
 }
+
+/// The bit of [`Controls::persona`] that has `execve` put every part of a
+/// program at the same addresses each time.
+pub const ADDR_NO_RANDOMIZE: u32 = 0x004_0000;
 
 impl Process {
     /// A process with `pid` that nothing finds until [`Process::publish`].
