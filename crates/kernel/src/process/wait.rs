@@ -93,6 +93,9 @@ fn scan(
             }
             any = true;
             let mut state = child.state.lock();
+            if state.alone {
+                continue;
+            }
             let event = match (state.life, state.notice) {
                 (Life::Zombie(status), _) if options.exited => Event::Exited(status),
                 (Life::Stopped(_), Some(Notice::Stopped(signal))) if options.stopped => {

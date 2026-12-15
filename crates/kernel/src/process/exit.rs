@@ -109,7 +109,20 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     if !children.is_empty() {
         adopt(process, children);
     }
-    process.state.lock().life = Life::Zombie(status);
+    let parent = {
+        // With the lock that a new parent takes, so that one or the other
+        // sees that the process has ended.
+        let family = process.family.lock();
+        let parent = family.parent.upgrade();
+        let alone = parent
+            .as_ref()
+            .is_some_and(|parent| ends_alone(parent, family.exit_signal));
+        let mut state = process.state.lock();
+        state.alone = alone;
+        state.life = Life::Zombie(status);
+        parent
+    };
+    drop(parent);
     process.ended.notify(PollEvents::IN | PollEvents::RDNORM);
 
     let (parent, exit_signal) = {
@@ -122,8 +135,16 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     }
 }
 
-/// Tells `parent` that its child `process` has ended. One that ignores
-/// `SIGCHLD` gets no zombie to reap.
+/// Whether a child of `parent` that ends with `exit_signal` leaves no zombie
+/// to reap, because the parent ignores `SIGCHLD` or asked for that.
+fn ends_alone(parent: &Process, exit_signal: Option<Signal>) -> bool {
+    let action = parent.signal_handlers().action(Signal::SIGCHLD);
+    exit_signal == Some(Signal::SIGCHLD)
+        && (action.sa_handler == SIG_IGN || action.sa_flags & SigactionFlags::SA_NOCLDWAIT.0 != 0)
+}
+
+/// Tells `parent` that its child `process` has ended, and reaps one that
+/// ended alone.
 fn tell(
     parent: &Arc<Process>,
     process: &Arc<Process>,
@@ -132,14 +153,13 @@ fn tell(
 ) {
     let action = parent.signal_handlers().action(Signal::SIGCHLD);
     let ignores = action.sa_handler == SIG_IGN;
-    let reaps_itself = exit_signal == Some(Signal::SIGCHLD)
-        && (ignores || action.sa_flags & SigactionFlags::SA_NOCLDWAIT.0 != 0);
     if let Some(exit_signal) = exit_signal {
         if !(exit_signal == Signal::SIGCHLD && ignores) {
             let _ = signal::send_process(parent, child_info(process, exit_signal, status));
         }
     }
-    if reaps_itself && parent.family.lock().remove(process) {
+    let alone = process.state.lock().alone;
+    if alone && parent.family.lock().remove(process) {
         release(process);
     }
     parent.child_events.wake_all();
@@ -170,10 +190,15 @@ fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
             .unwrap_or_else(|| init.clone());
         let takes = reaper.pid == init.pid || reaper.controls.subreaper.load(Ordering::Relaxed);
         if takes {
+            let alone = ends_alone(&reaper, Some(Signal::SIGCHLD));
             for orphan in &orphans {
                 let mut family = orphan.family.lock();
                 family.parent = Arc::downgrade(&reaper);
                 family.exit_signal = Some(Signal::SIGCHLD);
+                let mut state = orphan.state.lock();
+                if matches!(state.life, Life::Zombie(_)) {
+                    state.alone = alone;
+                }
             }
             let mut family = reaper.family.lock();
             if !family.closed || reaper.pid == init.pid {
