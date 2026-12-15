@@ -155,6 +155,7 @@ fn tallies_add_up_over_groups_and_cpus() {
     low.add(0, Kind::Private, 1);
     low.add(1, Kind::File, 1);
     low.add(1, Kind::Shared, 1);
+    low.add(2, Kind::Kernel, 3);
     top.add(2, Kind::File, 1);
     low.faulted(3);
     low.read(3);
@@ -164,11 +165,13 @@ fn tallies_add_up_over_groups_and_cpus() {
     let (low, top) = (low.tally(), top.tally());
     assert_eq!((low.private, low.files, low.shared), (0, 1, 1));
     assert_eq!((top.private, top.files, top.shared), (0, 2, 1));
+    assert_eq!((low.kernel, top.kernel), (3, 3));
     assert_eq!((top.faults, top.major_faults, top.reclaimed), (1, 1, 9));
     let text = top.text();
     for line in [
         "anon 0",
         "file 12288",
+        "kernel 12288",
         "shmem 4096",
         "inactive_file 8192",
         "pgfault 1",

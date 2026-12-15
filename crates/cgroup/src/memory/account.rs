@@ -21,6 +21,8 @@ pub enum Kind {
     File,
     /// Shared memory and files that are only in memory.
     Shared,
+    /// What the kernel keeps for a process.
+    Kernel,
 }
 
 /// The charged pages of each [`Kind`], and what happened, since the group
@@ -30,6 +32,7 @@ pub struct Tally {
     pub private: u64,
     pub files: u64,
     pub shared: u64,
+    pub kernel: u64,
     pub reclaimed: u64,
     pub faults: u64,
     pub major_faults: u64,
@@ -40,7 +43,7 @@ pub struct Tally {
 #[derive(Default)]
 #[repr(align(64))]
 struct Counts {
-    pages: [AtomicU64; 3],
+    pages: [AtomicU64; 4],
     reclaimed: AtomicU64,
     faults: AtomicU64,
     major_faults: AtomicU64,
@@ -228,6 +231,7 @@ impl<T> Account<T> {
             private: pages(sum(|cpu| &cpu.pages[Kind::Private as usize])),
             files: pages(sum(|cpu| &cpu.pages[Kind::File as usize])),
             shared: pages(sum(|cpu| &cpu.pages[Kind::Shared as usize])),
+            kernel: pages(sum(|cpu| &cpu.pages[Kind::Kernel as usize])),
             reclaimed: sum(|cpu| &cpu.reclaimed),
             faults: sum(|cpu| &cpu.faults),
             major_faults: sum(|cpu| &cpu.major_faults),
