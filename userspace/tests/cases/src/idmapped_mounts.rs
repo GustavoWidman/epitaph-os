@@ -293,7 +293,8 @@ fn layers(dir: &str) {
 pub fn check(base: &str) {
     crate::identity::report_if_asked();
     let dir = format!("{base}/idmapped");
-    let checks: [(&str, fn(&str)); 5] = [
+    type Check = fn(&str);
+    let checks: [(&str, Check); 5] = [
         ("shown_and_checked", shown_and_checked),
         ("stored", stored),
         ("programs", programs),

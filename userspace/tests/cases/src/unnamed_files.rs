@@ -127,7 +127,7 @@ pub fn check(base: &str) {
         must(link_by_descriptor(&own, &format!("{shared}/own")), "naming");
         let named = OpenOptions::new()
             .read(true)
-            .mode(0)
+            .mode(0o0)
             .open(format!("{shared}/own"));
         let named = must(
             named.and_then(|named| named.metadata()).map_err(|_| 0),
