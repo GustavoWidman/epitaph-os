@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use cases::fail;
 use cases::identity::expect;
 use cases::net::poll_one;
-use cases::raw::{at, call, text, Sys, EINVAL, EPERM, EROFS};
+use cases::raw::{at, call, text, Sys, EBUSY, EINVAL, EPERM, EROFS};
 
 const MS_RDONLY: u64 = 1;
 const MS_NOEXEC: u64 = 8;
@@ -203,6 +203,50 @@ fn owned() {
     expect(unknown, Err(EINVAL), "an option tmpfs does not have");
 }
 
+/// A filesystem there is one of is not mounted on top of itself.
+fn twice() {
+    let place = path("shown");
+    for kind in ["sysfs", "cgroup2"] {
+        must(mount("none", &place, kind, 0), kind);
+        expect(mount("none", &place, kind, 0), Err(EBUSY), kind);
+        must(mount("tmpfs", &place, "tmpfs", 0), "a tmpfs over it");
+        must(mount("none", &place, kind, 0), "one over the tmpfs");
+        for _ in 0..3 {
+            unmount(&place);
+        }
+    }
+    must(mount("tmpfs", &place, "tmpfs", 0), "a tmpfs");
+    must(mount("tmpfs", &place, "tmpfs", 0), "another tmpfs");
+    unmount(&place);
+    unmount(&place);
+}
+
+/// What covers a file or directory of a proc stays there for whoever comes
+/// by, though proc makes its files anew for each of them.
+fn over_proc() {
+    let place = path("shown");
+    must(mount("proc", &place, "proc", 0), "a proc");
+    let sys = format!("{place}/sys");
+    let setting = format!("{sys}/vm/max_map_count");
+    let value = must(fs::read_to_string(&setting), "a setting");
+    bind(&sys, &sys, 0);
+    let flags = MS_BIND | MS_REMOUNT | MS_RDONLY;
+    must(mount("", &sys, "", flags), "a remount");
+    let refused = fs::write(&setting, &value).map_err(|err| err.raw_os_error());
+    expect(refused, Err(Some(EROFS)), "a write to what is read-only");
+    for name in ["version", "1/status"] {
+        let covered = format!("{place}/{name}");
+        bind("/dev/null", &covered, 0);
+        let read = must(fs::read_to_string(&covered), "a covered file");
+        expect(&*read, "", "what covers it");
+        unmount(&covered);
+        expect(must(fs::read(&covered), name).is_empty(), false, name);
+    }
+    unmount(&sys);
+    must(fs::write(&setting, &value), "a write to the setting");
+    unmount(&place);
+}
+
 fn main() {
     cases::identity::isolated(|| {
         cases::identity::become_user(1000, 1000, &[]);
@@ -225,6 +269,8 @@ fn main() {
     moved_away();
     watched();
     owned();
+    twice();
+    over_proc();
     unmount(HERE);
     let _ = fs::remove_dir(HERE);
 }
