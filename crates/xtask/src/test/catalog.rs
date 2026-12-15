@@ -63,12 +63,15 @@ pub(crate) enum Image {
     /// against its ext4 root. Only runs when a filter names it, and is
     /// meant for `--release` kernels.
     Bench,
+    /// A disk with nix and the database of its store, whose `/init` runs the
+    /// tests under `userspace/tests/store`.
+    Store,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
@@ -77,6 +80,7 @@ impl Image {
         Self::Nvme,
         Self::Pressure,
         Self::Bench,
+        Self::Store,
         Self::Default,
     ];
 
@@ -90,6 +94,7 @@ impl Image {
             Self::Nvme => "nvme",
             Self::Pressure => "pressure",
             Self::Bench => "fsbench",
+            Self::Store => "store",
             Self::Default => "default",
         }
     }
@@ -109,6 +114,7 @@ impl Image {
             Self::Nvme => Some("nvme"),
             Self::Pressure => Some("pressure"),
             Self::Bench => Some("fsbench"),
+            Self::Store => Some("store"),
             Self::Default => None,
         }
     }
@@ -136,7 +142,9 @@ impl Image {
     /// unpacked. The disk image caches what it reads of its disk.
     pub(crate) fn memory(self) -> String {
         match self {
-            Self::Nix | Self::Disk | Self::Scsi | Self::Nvme | Self::Bench => "2G".to_string(),
+            Self::Nix | Self::Disk | Self::Scsi | Self::Nvme | Self::Bench | Self::Store => {
+                "2G".to_string()
+            }
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
         }
@@ -147,14 +155,28 @@ impl Image {
     /// test past its own limit.
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
-            Self::User | Self::Disk => Duration::from_secs(120),
+            Self::User | Self::Disk | Self::Store => Duration::from_secs(120),
             _ => Duration::from_secs(60),
         }
     }
 
+    /// How long the runner gives one of its tests before it kills it. One of
+    /// the store's starts nix and syncs its database dozens of times.
+    pub(crate) fn test_deadline(self) -> Duration {
+        match self {
+            Self::Store => Duration::from_secs(20),
+            _ => Duration::from_secs(10),
+        }
+    }
+
+    /// How long its console may stay silent while a test runs.
+    pub(crate) fn idle_timeout(self) -> Duration {
+        self.test_deadline() + Duration::from_secs(5)
+    }
+
     /// Whether it boots from a copy of the data disk.
     pub(crate) fn uses_disk(self) -> bool {
-        self.has_spare() || matches!(self, Self::Pressure | Self::Bench)
+        self.has_spare() || matches!(self, Self::Pressure | Self::Bench | Self::Store)
     }
 
     /// Whether the spare disk, with its bad blocks, comes before its data
@@ -182,6 +204,7 @@ impl Image {
             Self::Nvme => &["nvme::fsck", "nvme::written"],
             Self::Pressure => &["pressure::fsck"],
             Self::Bench => &["fsbench::fsck"],
+            Self::Store => &["store::fsck"],
             _ => &[],
         }
     }
@@ -402,14 +425,6 @@ impl Boot<'_> {
         }
     }
 
-    pub(crate) fn has_data_disk(&self) -> bool {
-        match self.kind {
-            BootKind::Image(image) => image.uses_disk(),
-            BootKind::Crash(_) => true,
-            BootKind::Exception(_) => false,
-        }
-    }
-
     /// Whether it reports tests that only the guest knows of.
     pub(crate) fn reports_unknown(&self) -> bool {
         matches!(self.kind, BootKind::Image(Image::Ktest))
@@ -448,6 +463,8 @@ pub(crate) struct Suites {
     pub(crate) disk: Vec<UserTest>,
     /// The scripts of `userspace/tests/fsbench`.
     pub(crate) bench: Vec<UserTest>,
+    /// The scripts of `userspace/tests/store`.
+    pub(crate) store: Vec<UserTest>,
 }
 
 impl Suites {
@@ -458,6 +475,7 @@ impl Suites {
             nix: suite(None, &dir.join("nix"))?,
             disk: suite(Some(&dir.join("disk/src/bin")), &dir.join("disk"))?,
             bench: suite(None, &dir.join("fsbench"))?,
+            store: suite(None, &dir.join("store"))?,
         })
     }
 
@@ -467,6 +485,7 @@ impl Suites {
             Image::Nix => &self.nix,
             Image::Disk => &self.disk,
             Image::Bench => &self.bench,
+            Image::Store => &self.store,
             Image::Ktest | Image::Scsi | Image::Nvme | Image::Pressure | Image::Default => &[],
         }
     }

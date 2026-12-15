@@ -48,23 +48,20 @@ pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
     write(target, target.initramfs_path(), archive)
 }
 
-/// How long the runner gives one userspace test before it kills it, before
-/// `EPITAPH_TIMEOUT_SCALE`.
-const TEST_DEADLINE: Duration = Duration::from_secs(10);
-
 /// The initramfs of the test suite `suite`: its `/init` is `runner`, each
 /// `(name, file)` of `tests` is at `/tests/<name>`, and `store`, if any, is
-/// under `/nix/store`. `/etc/test-deadline-ms` holds the scaled time each
-/// test may take, and `/etc/test-shared-host` exists when
+/// under `/nix/store`. `/etc/test-deadline-ms` holds `deadline`, the time
+/// each test may take, scaled, and `/etc/test-shared-host` exists when
 /// `EPITAPH_SHARED_HOST` is set.
 pub(crate) fn build_test_initramfs(
     target: Target,
     suite: &str,
+    deadline: Duration,
     runner: &Path,
     tests: &[(String, PathBuf)],
     store: Option<&Store>,
 ) -> Result<PathBuf, String> {
-    let extra = test_files(suite, runner, tests, store)?;
+    let extra = test_files(suite, deadline, runner, tests, store)?;
     let archive = archive(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
     write(target, test_initramfs_path(target, suite), archive)
 }
@@ -74,11 +71,12 @@ pub(crate) fn build_test_initramfs(
 pub(crate) fn test_root(
     target: Target,
     suite: &str,
+    deadline: Duration,
     runner: &Path,
     tests: &[(String, PathBuf)],
     store: &Store,
 ) -> Result<Tree, String> {
-    let extra = test_files(suite, runner, tests, Some(store))?;
+    let extra = test_files(suite, deadline, runner, tests, Some(store))?;
     tree(&required_env(target.busybox_env())?, &overlay_dir(), extra)
 }
 
@@ -110,6 +108,7 @@ pub(crate) fn build_disk_initramfs(
 /// What the test initramfs of `suite` adds to the default one.
 fn test_files(
     suite: &str,
+    deadline: Duration,
     runner: &Path,
     tests: &[(String, PathBuf)],
     store: Option<&Store>,
@@ -124,7 +123,7 @@ fn test_files(
         "etc/test-deadline-ms".to_string(),
         Node::file(
             0o644,
-            format!("{}\n", scaled(TEST_DEADLINE).as_millis()).into_bytes(),
+            format!("{}\n", scaled(deadline).as_millis()).into_bytes(),
         ),
     );
     if shared_host() {

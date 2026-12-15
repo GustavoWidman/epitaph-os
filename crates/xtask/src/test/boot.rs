@@ -20,13 +20,12 @@ use crate::commands::{
     spawn_stdout_reader, DiskDevice, Drive, QemuOutput, HEADLESS,
 };
 use crate::disk::{
-    self, disk_image_path, spare_faults_path, spare_image_path, ROOT_LABEL, ROOT_PARTUUID,
-    ROOT_UUID,
+    self, disk_image_path, spare_faults_path, spare_image_path, store_image_path, ROOT_LABEL,
+    ROOT_PARTUUID, ROOT_UUID,
 };
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a machine may take to power off after its suite ends, and to
 /// finish printing after a fatal line.
 const GRACE: Duration = Duration::from_secs(3);
@@ -351,11 +350,11 @@ impl Session {
             let records_due = suite.as_ref().is_some_and(Suite::in_progress);
             if (records_due || !driver.waiting(now))
                 && done_at.is_none()
-                && now.duration_since(last_output) > scaled(IDLE_TIMEOUT)
+                && now.duration_since(last_output) > scaled(image.idle_timeout())
             {
                 break Err(Stop::Hung(format!(
                     "the console was silent for {} s",
-                    scaled(IDLE_TIMEOUT).as_secs()
+                    scaled(image.idle_timeout()).as_secs()
                 )));
             }
         };
@@ -485,7 +484,11 @@ pub(super) fn data_drive(image: &Path) -> Drive<'_> {
 /// A copy of the disk `boot` needs in `work_dir`, for it alone to write.
 pub(super) fn copy_disk(boot: &Boot, work_dir: &Path) -> Result<PathBuf, String> {
     let disk = work_dir.join(DISK);
-    copy(&disk_image_path(boot.target), &disk)?;
+    let image = match boot.kind {
+        BootKind::Image(Image::Store) => store_image_path(boot.target),
+        _ => disk_image_path(boot.target),
+    };
+    copy(&image, &disk)?;
     if boot.disk.logical_block() != 512 {
         disk::write_table(&disk, boot.disk.logical_block())?;
     }

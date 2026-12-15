@@ -54,6 +54,9 @@ behind that sit the pieces a linux program expects to find:
   `mmap` and `execve` share, so mapping a library or starting a program maps cache pages instead
   of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
   `O_DIRECT` skips the cache.
+- **nix**, the one from nixpkgs, evaluates, builds, pulls from a binary cache, serves ordinary users
+  through `nix-daemon` and collects its garbage on an ext4 root. its sandbox has to wait for
+  namespaces.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
 - **tcp/ip** over the loopback device: tcp, udp and icmp sockets for ipv4 and ipv6, with no lock
@@ -131,17 +134,17 @@ cargo xtask test --json build/results.json
 ```
 
 a boot is one qemu machine with one image on one kernel. the kernel tests run inside a `ktest`
-build of the kernel. the userspace tests, busybox scripts and rust programs in
-`userspace/tests`, run under a small runner that is `/init` of their image and powers the
-machine off when it's done. the `nix` image adds the glibc bash, coreutils, python3 and openssh closure,
-and the `disk` image puts that closure on an ext4 partition of a virtio disk, switches root into
-it read-write, and has `e2fsck` look at what's left once the machine is off. the `scsi` and `nvme`
-boots do it again on those disks, beside one with sectors that fail on purpose. the crash tests pull
-the plug on qemu mid-write, on either kernel, and boot the other one to check that every fsync'd
-file is still there. console scripts in `tests/console` type into the serial console and wait for regexes.
-every userspace test, and every console script not marked `kernel epitaph`, also runs on the
-nixpkgs `linuxPackages_latest` kernel, so a test that fails on linux is a broken test, not an
-epitaph bug.
+build of the kernel. the userspace tests, busybox scripts and rust programs in `userspace/tests`,
+run under a small runner that is `/init` of their image and powers the machine off when it's done.
+the `nix` image adds the glibc bash, coreutils, python3 and openssh closure, and the `disk` image
+puts that closure on an ext4 partition of a virtio disk, switches root into it read-write, and has
+`e2fsck` look at what's left once the machine is off. the `scsi` and `nvme` boots do it again on
+those disks, beside one with sectors that fail on purpose. the `store` boot gives nix a disk of its
+own and has it build things. the crash tests pull the plug on qemu mid-write, on either kernel, and
+boot the other one to check that every fsync'd file is still there. console scripts in
+`tests/console` type into the serial console and wait for regexes. every userspace test, and every
+console script not marked `kernel epitaph`, also runs on the nixpkgs `linuxPackages_latest` kernel,
+so a test that fails on linux is a broken test, not an epitaph bug.
 
 ```text
 running 2 boots, 2 at a time
@@ -205,7 +208,7 @@ add each kind of test.
 ├── userspace/
 │   ├── rootfs/        # files laid over busybox in the default image, /init among them
 │   ├── disk-initramfs/ # the init that mounts the disk and switches root
-│   └── tests/         # the userspace tests, their runner, and the nix and disk suites
+│   └── tests/         # the userspace tests, their runner, and the nix, disk and store suites
 ├── tests/
 │   ├── console/       # console scripts
 │   └── expected-failures
