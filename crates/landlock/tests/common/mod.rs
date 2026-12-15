@@ -6,7 +6,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use landlock::{Domain, Fs, Handled, Object, Pin, Ruleset};
+use landlock::{Anchor, Domain, Fs, Handled, Object, Pin, Ruleset};
 
 pub const READ: Fs = Fs::LANDLOCK_ACCESS_FS_READ_FILE;
 pub const WRITE: Fs = Fs::LANDLOCK_ACCESS_FS_WRITE_FILE;
@@ -18,8 +18,17 @@ pub const MAKE: Fs = Fs::LANDLOCK_ACCESS_FS_MAKE_REG;
 pub const MAKE_DIR: Fs = Fs::LANDLOCK_ACCESS_FS_MAKE_DIR;
 pub const REFER: Fs = Fs::LANDLOCK_ACCESS_FS_REFER;
 
+/// A file that is always there.
+pub struct Standing;
+
+impl Anchor for Standing {
+    fn stands(&self) -> bool {
+        true
+    }
+}
+
 pub fn pin() -> Pin {
-    Arc::new(())
+    Arc::new(Standing)
 }
 
 /// Who does not ask what rules cost.

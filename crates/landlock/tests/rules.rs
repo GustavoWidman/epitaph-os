@@ -112,7 +112,7 @@ fn every_layer_has_to_allow() {
 fn a_rule_written_later_changes_no_domain() {
     let mut files = ruleset(READ, &[]);
     let before = domain(std::slice::from_ref(&files));
-    let pin = Arc::new(());
+    let pin = Arc::new(Standing);
     files
         .allow_beneath(object("/"), true, pin.clone(), READ)
         .unwrap();

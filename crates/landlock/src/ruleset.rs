@@ -1,5 +1,4 @@
 use alloc::sync::Arc;
-use core::any::Any;
 
 use abi::Errno;
 
@@ -30,12 +29,19 @@ pub struct Handled {
 }
 
 /// Keeps the file that an [`Object`] names, so that no other gets the name.
-pub type Pin = Arc<dyn Any + Send + Sync>;
+pub trait Anchor: Send + Sync {
+    /// Whether the file can still be reached. A rule on one that cannot says
+    /// nothing any more, whatever goes by its name.
+    fn stands(&self) -> bool;
+}
+
+/// An [`Anchor`] that the copies of a rule share.
+pub type Pin = Arc<dyn Anchor>;
 
 #[derive(Clone)]
 struct Beneath {
     allowed: Fs,
-    _pin: Pin,
+    pin: Pin,
 }
 
 /// What the rules of a ruleset allow.
@@ -107,9 +113,13 @@ impl Ruleset {
         let rules = self.change(!known)?;
         let new = Beneath {
             allowed: Fs(0),
-            _pin: pin,
+            pin,
         };
-        rules.files.entry(object, new, charge)?.allowed |= rights;
+        let rule = rules.files.entry(object, new.clone(), charge)?;
+        if !rule.pin.stands() {
+            *rule = new;
+        }
+        rule.allowed |= rights;
         rules.count += u32::from(!known);
         Ok(())
     }
@@ -150,7 +160,8 @@ impl Ruleset {
     /// What the rule on `object` itself allows.
     pub(crate) fn on_file(&self, object: Object) -> Fs {
         let rule = self.rules.files.get(object);
-        rule.map_or(Fs(0), |rule| rule.allowed)
+        rule.filter(|rule| rule.pin.stands())
+            .map_or(Fs(0), |rule| rule.allowed)
     }
 
     /// What the rule on `port` allows.

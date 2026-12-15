@@ -25,7 +25,7 @@ pub use abi::{LandlockFs as Fs, LandlockNet as Net, LandlockScope as Scope};
 
 pub use self::domain::{Domain, MAX_LAYERS};
 pub use self::refer::{Moved, Refer};
-pub use self::ruleset::{Handled, Pin, Ruleset, FILE_RIGHTS};
+pub use self::ruleset::{Anchor, Handled, Pin, Ruleset, FILE_RIGHTS};
 pub use self::table::Charge;
 
 pub type Result<T> = core::result::Result<T, abi::Errno>;
