@@ -1,0 +1,739 @@
+//! NVMe controllers over PCI, and their namespaces as disks.
+//!
+//! The controller gets one I/O queue pair per CPU, up to what it grants
+//! and has MSI-X vectors for, each interrupting the CPU that submits on it.
+//! A command names its memory by page: the caller's own frames, through a
+//! list the queue keeps for each slot when there are more than two. Admin
+//! commands are rare and wait for their completion by polling, so they
+//! work while interrupts may be what is broken.
+//!
+//! A command that never ends has the watchdog reset the controller, which
+//! stops all of its memory accesses, set it up again and send what was in
+//! flight once more. A controller that does not come back fails every
+//! request from then on.
+
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
+
+use nvme::{Capabilities, Command, Identify, Pair};
+use spin::Once;
+
+use super::{
+    watchdog::{self, Watched},
+    Disk, Driver, Features, Kind, Limits, Op, Request, SECTOR_SIZE,
+};
+use crate::{
+    arch::{CurrentArch, Platform},
+    irq::{self, Handler},
+    kprintln,
+    mm::{frame, PhysAddr},
+    pci::Function,
+    percpu, sched,
+    sync::{IrqSpinLock, Mutex},
+    time,
+    virtio_pci::bus_address,
+};
+
+/// Mass storage, non-volatile memory, with the NVMe interface.
+const CLASS: u32 = 0x01_0802;
+
+const CAP: usize = 0x00;
+const CC: usize = 0x14;
+const CSTS: usize = 0x1c;
+const AQA: usize = 0x24;
+const ASQ: usize = 0x28;
+const ACQ: usize = 0x30;
+const DOORBELLS: usize = 0x1000;
+
+const CC_ENABLE: u32 = 1;
+/// 64-byte submission and 16-byte completion entries; the NVM command set,
+/// 4 KiB pages and round robin are all zero.
+const CC_ENTRY_SIZES: u32 = 6 << 16 | 4 << 20;
+const CC_SHUTDOWN: u32 = 1 << 14;
+const CSTS_READY: u32 = 1;
+const CSTS_FATAL: u32 = 1 << 1;
+const CSTS_SHUTDOWN: u32 = 0b11 << 2;
+const CSTS_SHUTDOWN_DONE: u32 = 0b10 << 2;
+
+const ADMIN_ENTRIES: u16 = 32;
+/// The largest read or write, in sectors: 512 KiB.
+const MAX_SECTORS: u64 = 1024;
+/// The pages such a request spans beside its first, when it starts inside
+/// one: what a [`PageList`] holds.
+const LIST_ENTRIES: usize = (MAX_SECTORS * SECTOR_SIZE / nvme::PAGE) as usize;
+/// How often a command that failed or timed out is sent again.
+const RETRIES: u8 = 5;
+/// How long an admin command may take.
+const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the controller may take to shut down when it does not say, and
+/// commands in flight to end before it is asked to.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+static CONTROLLERS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether `function` is an NVMe controller.
+pub fn matches(function: &Function) -> bool {
+    function.class() == CLASS
+}
+
+/// Brings up the controller `function` and adds its namespaces as disks.
+pub fn probe(function: Function) {
+    let address = function.address;
+    if let Err(err) = setup(function) {
+        kprintln!("Epitaph nvme {address}: {err}");
+    }
+}
+
+/// Pages a command's memory lies in. A list of [`LIST_ENTRIES`] aligned to
+/// its size lies in one page itself, as the controller asks.
+#[repr(C, align(1024))]
+struct PageList([u64; LIST_ENTRIES]);
+
+/// A request on its way through a queue.
+struct Io {
+    namespace: u32,
+    /// The namespace's logical block is `SECTOR_SIZE << block_shift` bytes.
+    block_shift: u32,
+    request: Request,
+    tries: u8,
+    /// When it was last sent, as the watchdog counts.
+    sent: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Live,
+    /// Requests wait: the controller is being reset or is shut down.
+    Stopped,
+    /// The controller is gone: requests fail.
+    Dead,
+}
+
+struct Queue {
+    pair: Pair,
+    /// Where the controller finds the two queues.
+    memory: [u64; 2],
+    /// What each slot of the pair carries.
+    in_flight: Vec<Option<Io>>,
+    lists: Vec<Option<Box<PageList>>>,
+    waiting: VecDeque<Io>,
+    state: State,
+}
+
+/// The admin queue, and the page identify commands fill.
+struct Admin {
+    pair: Pair,
+    memory: [u64; 2],
+    page: PhysAddr,
+}
+
+struct Controller {
+    function: Function,
+    index: u32,
+    registers: usize,
+    doorbells: usize,
+    capabilities: Capabilities,
+    admin: Mutex<Admin>,
+    /// Queue `n` here is the controller's queue `n + 1`.
+    queues: Once<Vec<IrqSpinLock<Queue>>>,
+    shutdown: Once<Duration>,
+    is_shut_down: AtomicBool,
+}
+
+/// The disk driver of one namespace.
+struct Namespace {
+    controller: Arc<Controller>,
+    id: u32,
+    block_shift: u32,
+}
+
+fn setup(function: Function) -> Result<(), &'static str> {
+    function.enable();
+    let registers = function.map_bar(0, 0, DOORBELLS)?;
+    // SAFETY: the capability register lies in the mapped registers.
+    let capabilities = Capabilities(unsafe { ((registers + CAP) as *const u64).read_volatile() });
+    if !capabilities.usable() {
+        return Err("no NVM command set with 4 KiB pages");
+    }
+    let cpus: Vec<usize> = percpu::online().iter().collect();
+    let wanted = cpus.len().min(function.msix_entries());
+    if wanted == 0 {
+        return Err("no MSI-X vectors");
+    }
+    // The admin queue's doorbells come first.
+    let doorbells = function.map_bar(
+        0,
+        DOORBELLS as u64,
+        2 * (wanted + 1) * capabilities.doorbell_stride(),
+    )?;
+    let requester_id = function.requester_id();
+    let (pair, memory) = allocate_pair(ADMIN_ENTRIES.min(entries(capabilities)))?;
+    let controller = Arc::new(Controller {
+        function,
+        index: CONTROLLERS.fetch_add(1, Ordering::Relaxed),
+        registers,
+        doorbells,
+        capabilities,
+        admin: Mutex::new(Admin {
+            pair,
+            memory,
+            page: frame::alloc_zeroed_frames(0).ok_or("out of memory for an identify page")?,
+        }),
+        queues: Once::new(),
+        shutdown: Once::new(),
+        is_shut_down: AtomicBool::new(false),
+    });
+    let targets = (0..wanted)
+        .map(|queue| {
+            let controller = controller.clone();
+            let handler: Handler = Box::new(move || controller.interrupt(queue));
+            (cpus[queue], handler)
+        })
+        .collect();
+    let messages = irq::allocate_msi(requester_id, targets)?;
+    controller.function.enable_msix(&messages)?;
+
+    let mut admin = controller.admin.lock();
+    controller.enable(&mut admin)?;
+    controller.command(&mut admin, |page| {
+        Command::identify(Identify::Controller, page)
+    })?;
+    let identity = nvme::controller(admin.page());
+    let shutdown = Duration::from_millis(u64::from(identity.shutdown_ms));
+    controller
+        .shutdown
+        .call_once(|| shutdown.max(SHUTDOWN_TIMEOUT));
+    let granted = controller.command(&mut admin, |_| Command::set_queue_count(wanted as u16))?;
+    let count = wanted.min(nvme::granted_queues(granted) as usize);
+    let queues = (0..count)
+        .map(|_| Queue::new(entries(capabilities)).map(IrqSpinLock::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    let queues = controller.queues.call_once(|| queues);
+    controller.create_queues(&mut admin, queues)?;
+    watchdog::watch(controller.clone());
+
+    let mut ordinal = 0;
+    let mut after = 0;
+    loop {
+        controller.command(&mut admin, |page| {
+            Command::identify(Identify::NamespacesAfter(after), page)
+        })?;
+        let listed = nvme::active_namespaces(admin.page());
+        let Some(&last) = listed.last() else {
+            return Ok(());
+        };
+        if last <= after {
+            return Err("a namespace list that does not count up");
+        }
+        after = last;
+        for id in listed {
+            controller.command(&mut admin, |page| {
+                Command::identify(Identify::Namespace(id), page)
+            })?;
+            ordinal += 1;
+            match nvme::namespace(admin.page()) {
+                Ok(found) => add_namespace(&controller, &identity, ordinal, id, &found),
+                Err(why) => kprintln!(
+                    "Epitaph nvme{} ignores namespace {id}: {why}",
+                    controller.index
+                ),
+            }
+        }
+        if after >= u32::MAX - 1 {
+            return Ok(());
+        }
+    }
+}
+
+/// The entries of an I/O queue pair.
+fn entries(capabilities: Capabilities) -> u16 {
+    capabilities
+        .max_entries()
+        .clamp(2, u32::from(Pair::MAX_ENTRIES)) as u16
+}
+
+fn add_namespace(
+    controller: &Arc<Controller>,
+    identity: &nvme::Controller,
+    ordinal: u32,
+    id: u32,
+    found: &nvme::Namespace,
+) {
+    let block_shift = found.block_shift - SECTOR_SIZE.trailing_zeros();
+    let block = 1u32 << found.block_shift;
+    // A power cut must not tear what the disk calls its physical block.
+    let atomic = found.atomic_blocks.unwrap_or(identity.atomic_blocks);
+    let physical_blocks = found.preferred_write.min(atomic);
+    let transfer = identity.max_transfer.unwrap_or(u64::MAX) / SECTOR_SIZE;
+    let disk = Disk {
+        name: Default::default(),
+        sectors: found.blocks << block_shift,
+        sector_size: block,
+        physical_sector_size: block.saturating_mul(physical_blocks),
+        features: Features {
+            read_only: found.write_protected,
+            flush: identity.write_cache,
+            fua: identity.write_cache,
+            discard: identity.deallocate,
+            write_zeroes: false,
+        },
+        limits: Limits {
+            max_segments: LIST_ENTRIES,
+            max_segment_bytes: u32::MAX,
+            max_sectors: MAX_SECTORS.min(transfer),
+            whole_pages: true,
+            max_discard_sectors: u64::from(u32::MAX) << block_shift,
+            max_write_zeroes_sectors: 0,
+        },
+        driver: Arc::new(Namespace {
+            controller: controller.clone(),
+            id,
+            block_shift,
+        }),
+        stats: Default::default(),
+    };
+    let kind = Kind::Nvme {
+        controller: controller.index,
+        namespace: ordinal,
+    };
+    super::add_disk(kind, disk);
+}
+
+/// A queue pair of `entries` entries, and the bus addresses of its halves.
+fn allocate_pair(entries: u16) -> Result<(Pair, [u64; 2]), &'static str> {
+    let mut halves = [NonNull::dangling(); 2];
+    let mut memory = [0; 2];
+    for (half, bytes) in Pair::bytes(entries).into_iter().enumerate() {
+        let order = bytes
+            .div_ceil(nvme::PAGE as usize)
+            .next_power_of_two()
+            .trailing_zeros() as usize;
+        let frames = frame::alloc_zeroed_frames(order).ok_or("out of memory for a queue")?;
+        memory[half] = frames.as_u64();
+        halves[half] = NonNull::new(frames.to_virt().as_ptr()).ok_or("a queue at address 0")?;
+    }
+    // SAFETY: the frames are this pair's for good, as long as it asks.
+    let pair = unsafe { Pair::new(entries, halves[0], halves[1]) };
+    Ok((pair, memory))
+}
+
+impl Admin {
+    /// What the last identify command returned.
+    fn page(&self) -> &[u8; 4096] {
+        // SAFETY: the page is the admin queue's, and the controller writes
+        // it only during a command, which needs `&mut self`.
+        unsafe { &*self.page.to_virt().as_ptr() }
+    }
+}
+
+/// Waits until `done` holds, giving up after `limit`: spins for the moment
+/// hardware usually takes, then sleeps between looks.
+fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = time::now();
+    loop {
+        if done() {
+            return true;
+        }
+        let waited = time::now().saturating_duration_since(start);
+        if waited > limit {
+            return false;
+        }
+        if waited > Duration::from_millis(1) {
+            sched::sleep(Duration::from_millis(1));
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl Controller {
+    fn read(&self, register: usize) -> u32 {
+        // SAFETY: every register named here lies in the mapped registers.
+        unsafe { ((self.registers + register) as *const u32).read_volatile() }
+    }
+
+    fn write(&self, register: usize, value: u32) {
+        // SAFETY: as above.
+        unsafe { ((self.registers + register) as *mut u32).write_volatile(value) }
+    }
+
+    /// Tells the controller the new tail of submission queue `queue`.
+    fn ring_submission(&self, queue: usize, tail: u16) {
+        self.ring(2 * queue, tail);
+    }
+
+    /// Tells the controller how far completion queue `queue` was read.
+    fn ring_completion(&self, queue: usize, head: u16) {
+        self.ring(2 * queue + 1, head);
+    }
+
+    fn ring(&self, doorbell: usize, value: u16) {
+        CurrentArch::io_barrier();
+        let address = self.doorbells + doorbell * self.capabilities.doorbell_stride();
+        // SAFETY: `setup` mapped the doorbells of every queue there is.
+        unsafe { (address as *mut u32).write_volatile(u32::from(value)) };
+    }
+
+    fn ready_timeout(&self) -> Duration {
+        // A controller that says 0 gets a moment all the same.
+        Duration::from_millis(self.capabilities.ready_timeout_ms().max(500))
+    }
+
+    /// Stops the controller, which then reaches no memory.
+    fn disable(&self) -> Result<(), &'static str> {
+        self.write(CC, self.read(CC) & !CC_ENABLE);
+        match poll(self.ready_timeout(), || self.read(CSTS) & CSTS_READY == 0) {
+            true => Ok(()),
+            false => Err("the controller does not stop"),
+        }
+    }
+
+    /// Resets the controller and starts it with an empty admin queue.
+    fn enable(&self, admin: &mut Admin) -> Result<(), &'static str> {
+        self.disable()?;
+        admin.pair.reset();
+        let last = u32::from(admin.pair.size() - 1);
+        self.write(AQA, last << 16 | last);
+        for (register, address) in [ASQ, ACQ].into_iter().zip(admin.memory) {
+            self.write(register, address as u32);
+            self.write(register + 4, (address >> 32) as u32);
+        }
+        CurrentArch::io_barrier();
+        self.write(CC, CC_ENTRY_SIZES | CC_ENABLE);
+        poll(self.ready_timeout(), || {
+            self.read(CSTS) & (CSTS_READY | CSTS_FATAL) != 0
+        });
+        match self.read(CSTS) & (CSTS_READY | CSTS_FATAL) {
+            CSTS_READY => Ok(()),
+            _ => Err("the controller does not start"),
+        }
+    }
+
+    /// Runs the admin command `make` gives, which may have the controller
+    /// fill the page it is given, and returns the command's result.
+    fn command(
+        &self,
+        admin: &mut Admin,
+        make: impl FnOnce(u64) -> Command,
+    ) -> Result<u32, &'static str> {
+        let command = make(admin.page.as_u64());
+        admin
+            .pair
+            .submit(command)
+            .ok_or("the admin queue is full")?;
+        self.ring_submission(0, admin.pair.tail());
+        let mut done = None;
+        poll(ADMIN_TIMEOUT, || {
+            done = admin.pair.complete();
+            done.is_some()
+        });
+        let done = done.ok_or("an admin command never ended")?;
+        self.ring_completion(0, admin.pair.head());
+        match done.status {
+            0 => Ok(done.result),
+            _ => Err("an admin command failed"),
+        }
+    }
+
+    /// Creates the I/O queues on a controller that has none and lets
+    /// requests through.
+    fn create_queues(
+        &self,
+        admin: &mut Admin,
+        queues: &[IrqSpinLock<Queue>],
+    ) -> Result<(), &'static str> {
+        for (index, queue) in queues.iter().enumerate() {
+            let (entries, [submission, completion]) = {
+                let queue = queue.lock();
+                (queue.pair.size(), queue.memory)
+            };
+            let id = index as u16 + 1;
+            self.command(admin, |_| {
+                Command::create_completion_queue(id, entries, completion, index as u16)
+            })?;
+            self.command(admin, |_| {
+                Command::create_submission_queue(id, entries, submission)
+            })?;
+        }
+        for (index, queue) in queues.iter().enumerate() {
+            let mut queue = queue.lock();
+            queue.state = State::Live;
+            self.start(index, &mut queue);
+        }
+        Ok(())
+    }
+
+    fn queues(&self) -> &[IrqSpinLock<Queue>] {
+        self.queues.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Sends waiting requests while the queue has slots, and rings the
+    /// doorbell once for all of them.
+    fn start(&self, index: usize, queue: &mut Queue) {
+        let tail = queue.pair.tail();
+        while queue.state == State::Live {
+            let Some(slot) = queue.pair.next_slot() else {
+                break;
+            };
+            let Some(mut io) = queue.waiting.pop_front() else {
+                break;
+            };
+            let Some(command) = io.command(&mut queue.lists[usize::from(slot)]) else {
+                // The block layer keeps requests to what a list holds.
+                io.request.done.complete(false);
+                continue;
+            };
+            io.sent = watchdog::stamp();
+            queue.pair.submit(command);
+            queue.in_flight[usize::from(slot)] = Some(io);
+        }
+        if queue.pair.tail() != tail {
+            if !watchdog::loses_command() {
+                self.ring_submission(index + 1, queue.pair.tail());
+            }
+            watchdog::sent();
+        }
+    }
+
+    /// Takes the finished commands off queue `index`, refills it, and
+    /// signals the requests' completions once the queue is unlocked.
+    fn interrupt(&self, index: usize) {
+        let Some(queue) = self.queues().get(index) else {
+            return;
+        };
+        let mut finished = Vec::new();
+        {
+            let mut queue = queue.lock();
+            let queue = &mut *queue;
+            let head = queue.pair.head();
+            while let Some(done) = queue.pair.complete() {
+                let Some(mut io) = queue.in_flight[usize::from(done.slot)].take() else {
+                    continue;
+                };
+                if done.status != 0 && !done.permanent && io.tries < RETRIES {
+                    io.tries += 1;
+                    queue.waiting.push_front(io);
+                } else {
+                    finished.push((io, done.status));
+                }
+            }
+            if queue.pair.head() != head {
+                self.ring_completion(index + 1, queue.pair.head());
+            }
+            self.start(index, queue);
+        }
+        for (io, status) in finished {
+            if status != 0 {
+                self.report(&io, format_args!("status {status:#x}"));
+            }
+            io.request.done.complete(status == 0);
+        }
+    }
+
+    fn report(&self, io: &Io, why: core::fmt::Arguments) {
+        kprintln!(
+            "Epitaph nvme{}: {:?} of {} sectors at {} in namespace {} failed: {why}",
+            self.index,
+            io.request.op,
+            io.request.sectors,
+            io.request.sector,
+            io.namespace,
+        );
+    }
+
+    /// Resets the controller and sends again what was in flight, but for
+    /// the commands `expired` holds of that have had all their tries.
+    fn reset(&self, expired: &dyn Fn(u32) -> bool) {
+        let mut admin = self.admin.lock();
+        if self.is_shut_down.load(Ordering::Acquire) {
+            return;
+        }
+        for queue in self.queues() {
+            queue.lock().state = State::Stopped;
+        }
+        if self.disable().is_err() {
+            // It may still write to memory that requests are about to give
+            // back, unless the bus keeps it from doing so.
+            self.function.disable_bus_master();
+            return self.give_up("the controller does not stop");
+        }
+        let mut failed = Vec::new();
+        for queue in self.queues() {
+            let mut queue = queue.lock();
+            let queue = &mut *queue;
+            for mut io in queue.in_flight.iter_mut().filter_map(Option::take) {
+                let late = expired(io.sent);
+                io.tries += u8::from(late);
+                match late && io.tries > RETRIES {
+                    true => failed.push(io),
+                    false => queue.waiting.push_front(io),
+                }
+            }
+            queue.pair.reset();
+        }
+        for io in failed {
+            self.report(&io, format_args!("no answer"));
+            io.request.done.complete(false);
+        }
+        if let Err(why) = self.restart(&mut admin) {
+            let _ = self.disable();
+            self.give_up(why);
+        }
+    }
+
+    fn restart(&self, admin: &mut Admin) -> Result<(), &'static str> {
+        let queues = self.queues();
+        self.enable(admin)?;
+        let granted = self.command(admin, |_| Command::set_queue_count(queues.len() as u16))?;
+        if (nvme::granted_queues(granted) as usize) < queues.len() {
+            return Err("the controller grants fewer queues than before");
+        }
+        self.create_queues(admin, queues)
+    }
+
+    /// Fails every request there is and every one to come.
+    fn give_up(&self, why: &str) {
+        kprintln!("Epitaph nvme{} is gone: {why}", self.index);
+        for queue in self.queues() {
+            let failed: Vec<Io> = {
+                let mut queue = queue.lock();
+                let queue = &mut *queue;
+                queue.state = State::Dead;
+                let in_flight = queue.in_flight.iter_mut().filter_map(Option::take);
+                in_flight.chain(queue.waiting.drain(..)).collect()
+            };
+            for io in failed {
+                io.request.done.complete(false);
+            }
+        }
+    }
+}
+
+impl Watched for Controller {
+    fn check(&self, expired: &dyn Fn(u32) -> bool) -> bool {
+        let mut late = false;
+        for (index, queue) in self.queues().iter().enumerate() {
+            if queue.lock().has(expired) {
+                // It may have ended with its interrupt lost.
+                self.interrupt(index);
+                late |= queue.lock().has(expired);
+            }
+        }
+        if late {
+            kprintln!("Epitaph nvme{}: a command timed out; resetting", self.index);
+            self.reset(expired);
+        }
+        self.queues()
+            .iter()
+            .any(|queue| queue.lock().has(&|_| true))
+    }
+}
+
+impl Queue {
+    fn new(entries: u16) -> Result<Queue, &'static str> {
+        let (pair, memory) = allocate_pair(entries)?;
+        Ok(Queue {
+            pair,
+            memory,
+            in_flight: (0..entries).map(|_| None).collect(),
+            lists: (0..entries).map(|_| None).collect(),
+            waiting: VecDeque::new(),
+            state: State::Stopped,
+        })
+    }
+
+    /// Whether a command is in flight that was sent at such a time.
+    fn has(&self, sent: &dyn Fn(u32) -> bool) -> bool {
+        self.in_flight.iter().flatten().any(|io| sent(io.sent))
+    }
+}
+
+impl Io {
+    /// The command that carries the request out, with `list` made and
+    /// filled if it needs one.
+    fn command(&self, list: &mut Option<Box<PageList>>) -> Option<Command> {
+        let request = &self.request;
+        let block = request.sector >> self.block_shift;
+        let blocks = request.sectors >> self.block_shift;
+        let command = match request.op {
+            Op::Read => Command::read(self.namespace, block, blocks as u16),
+            Op::Write => Command::write(self.namespace, block, blocks as u16, request.fua),
+            Op::Flush => return Some(Command::flush(self.namespace)),
+            Op::Discard => {
+                let list = list.get_or_insert_with(PageList::boxed);
+                list.0[..2].copy_from_slice(&nvme::dataset_range(block, blocks as u32));
+                let memory = [bus_address(list.0.as_ptr()), 0];
+                return Some(Command::deallocate(self.namespace).with_memory(memory));
+            }
+            Op::WriteZeroes => return None,
+        };
+        let pieces = || request.segments.iter().map(|s| (s.phys, s.len));
+        // Two pages at most need no list.
+        let memory = nvme::describe(pieces(), &mut [0], 0).or_else(|| {
+            let list = list.get_or_insert_with(PageList::boxed);
+            let at = bus_address(list.0.as_ptr());
+            nvme::describe(pieces(), &mut list.0, at)
+        })?;
+        Some(command.with_memory(memory))
+    }
+}
+
+impl PageList {
+    fn boxed() -> Box<PageList> {
+        Box::new(PageList([0; LIST_ENTRIES]))
+    }
+}
+
+impl Driver for Namespace {
+    fn submit(&self, requests: Vec<Request>) {
+        let controller = &self.controller;
+        let queues = controller.queues();
+        let index = percpu::this().id % queues.len();
+        {
+            let mut queue = queues[index].lock();
+            if queue.state != State::Dead {
+                queue.waiting.extend(requests.into_iter().map(|request| Io {
+                    namespace: self.id,
+                    block_shift: self.block_shift,
+                    request,
+                    tries: 0,
+                    sent: 0,
+                }));
+                return controller.start(index, &mut queue);
+            }
+        }
+        for request in requests {
+            request.done.complete(false);
+        }
+    }
+
+    fn shut_down(&self) {
+        let controller = &self.controller;
+        let _admin = controller.admin.lock();
+        if controller.is_shut_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let idle = || {
+            controller.queues().iter().all(|queue| {
+                let mut queue = queue.lock();
+                queue.state = State::Stopped;
+                queue.in_flight.iter().all(Option::is_none)
+            })
+        };
+        poll(DRAIN_TIMEOUT, idle);
+        controller.write(CC, controller.read(CC) | CC_SHUTDOWN);
+        let limit = controller.shutdown.get().copied();
+        let done = poll(limit.unwrap_or(SHUTDOWN_TIMEOUT), || {
+            controller.read(CSTS) & CSTS_SHUTDOWN == CSTS_SHUTDOWN_DONE
+        });
+        match done {
+            true => kprintln!("Epitaph nvme{} shut down", controller.index),
+            false => kprintln!("Epitaph nvme{} did not shut down in time", controller.index),
+        }
+    }
+}

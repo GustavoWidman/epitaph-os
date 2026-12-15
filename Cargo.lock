@@ -330,6 +330,7 @@ dependencies = [
  "ext4",
  "gpt 0.51.0",
  "net",
+ "nvme",
  "spin",
  "tty",
  "vfs",

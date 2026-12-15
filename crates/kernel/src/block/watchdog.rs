@@ -1,0 +1,101 @@
+//! Finds the commands a disk's hardware never finished.
+//!
+//! Time here is a count of [`TICK`]s that one thread keeps, so a driver
+//! stamps a command with a load and no clock read. Once a tick the thread
+//! has each driver look for commands sent [`LIMIT`] ticks ago or more and
+//! recover from them, which may sleep. The thread sleeps for good once no
+//! command is out, until a driver sends one.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
+
+use crate::{
+    kprintln,
+    sched::{self, WaitQueue},
+    sync::SpinLock,
+};
+
+/// How often the thread looks, and the age in ticks of a command that has
+/// timed out: 30 to 35 seconds, as Linux gives one 30. The kernel tests,
+/// whose disks answer at once, wait for a quarter to half a second.
+const TICK: Duration = match cfg!(feature = "ktest") {
+    true => Duration::from_millis(250),
+    false => Duration::from_secs(5),
+};
+const LIMIT: u32 = if cfg!(feature = "ktest") { 2 } else { 7 };
+
+/// How many of the next commands the drivers are to keep from their
+/// device, as if it had lost them.
+#[cfg(feature = "ktest")]
+pub static LOSE: AtomicU32 = AtomicU32::new(0);
+
+static TICKS: AtomicU32 = AtomicU32::new(0);
+/// Whether a command was sent since the thread last looked.
+static SENT: AtomicBool = AtomicBool::new(false);
+static WAKE: WaitQueue = WaitQueue::new();
+static WATCHED: SpinLock<Vec<Arc<dyn Watched>>> = SpinLock::new(Vec::new());
+
+pub trait Watched: Send + Sync {
+    /// Recovers from the commands for which `expired` holds of the stamp
+    /// [`stamp`] gave them, and says whether any command is out.
+    fn check(&self, expired: &dyn Fn(u32) -> bool) -> bool;
+}
+
+/// The stamp of a command to be sent now.
+pub fn stamp() -> u32 {
+    TICKS.load(Ordering::Relaxed)
+}
+
+/// Says that commands were sent, after a driver recorded them where
+/// [`Watched::check`] finds them.
+pub fn sent() {
+    if !SENT.load(Ordering::Relaxed) && !SENT.swap(true, Ordering::AcqRel) {
+        WAKE.wake_all();
+    }
+}
+
+/// Whether the driver is to keep the command it just queued from its device.
+pub fn loses_command() -> bool {
+    #[cfg(feature = "ktest")]
+    return LOSE
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok();
+    #[cfg(not(feature = "ktest"))]
+    false
+}
+
+/// Has the thread look after `driver` from now on.
+pub fn watch(driver: Arc<dyn Watched>) {
+    let first = {
+        let mut watched = WATCHED.lock();
+        watched.push(driver);
+        watched.len() == 1
+    };
+    if first && sched::spawn("block-watchdog", run).is_err() {
+        kprintln!("Epitaph cannot watch for disk timeouts: no memory for a thread");
+    }
+}
+
+fn run() {
+    loop {
+        // A command recorded before `SENT` is cleared here is seen by the
+        // check a tick from now; one recorded later sets it again.
+        SENT.store(false, Ordering::Release);
+        sched::sleep(TICK);
+        let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        let expired = |stamp: u32| now.wrapping_sub(stamp) >= LIMIT;
+        let watched = WATCHED.lock().clone();
+        let mut busy = false;
+        for driver in watched {
+            busy |= driver.check(&expired);
+        }
+        if !busy {
+            WAKE.wait_until(|| SENT.load(Ordering::Acquire).then_some(()));
+        }
+    }
+}
