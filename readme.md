@@ -29,8 +29,8 @@ epitaph's own uefi loader. the loader reads the kernel elf and the initramfs, bu
 page tables, takes the memory map as it exits boot services, and jumps to the kernel at its
 high-half address. the kernel brings up every cpu the acpi tables list, unpacks the
 initramfs into tmpfs, mounts devtmpfs on `/dev`, and runs `/init` as pid 1. in the default image
-`/init` is a short shell script that mounts `/proc` and execs busybox `sh` on the serial
-console.
+`/init` is a short shell script that mounts `/proc` and `/dev/pts` and execs busybox `sh` on the
+serial console.
 
 ## how linux programs run on it
 
@@ -45,7 +45,11 @@ behind that sit the pieces a linux program expects to find:
 - **processes** with copy-on-write `fork`, `vfork`, `clone` threads, `execve` of static elf
   files and of dynamic ones through ld-linux, `wait4`, futexes, process groups and sessions, and
   signals delivered with the exact frame layout linux uses.
-- **files** through a vfs with tmpfs, procfs, devtmpfs and ext4, read-write through a jbd2
+- **users** with linux's ids, groups and capabilities, checked wherever linux checks them,
+  set-user-id programs, resource limits, and `seccomp` filters run by a small bpf interpreter.
+- **terminals** on the serial port or as pseudo-terminals from `/dev/ptmx`, with job control.
+  nixpkgs' `sshd` logs an ordinary user in over loopback, privilege separation and sandbox on.
+- **files** through a vfs with tmpfs, procfs, devtmpfs, devpts and ext4, read-write through a jbd2
   journal that replays what linux leaves behind. file data lives in a page cache that `read`,
   `mmap` and `execve` share, so mapping a library or starting a program maps cache pages instead
   of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
@@ -58,7 +62,7 @@ behind that sit the pieces a linux program expects to find:
 - **a vdso**, so glibc and musl read the clock without entering the kernel.
 - **hardware** means every cpu, with per-cpu run queues and tlb shootdown, pci with msi-x,
   virtio-blk with a queue per cpu when the device offers several, gpt partitions, and a 16550 or
-  pl011 serial console with a linux tty line discipline.
+  pl011 serial console.
 
 in the same qemu, with the same nixpkgs binaries, epitaph starts `bash -c true` in 4.4 ms where
 linux takes 6.1 on x86_64, and in 3.3 ms where linux takes 10.7 on aarch64. both numbers are
@@ -125,7 +129,7 @@ cargo xtask test --json build/results.json
 a boot is one qemu machine with one image on one kernel. the kernel tests run inside a `ktest`
 build of the kernel. the userspace tests, busybox scripts and rust programs in
 `userspace/tests`, run under a small runner that is `/init` of their image and powers the
-machine off when it's done. the `nix` image adds the glibc bash, coreutils and python3 closure,
+machine off when it's done. the `nix` image adds the glibc bash, coreutils, python3 and openssh closure,
 and the `disk` image puts that closure on an ext4 partition of a virtio disk, switches root into
 it read-write, and has `e2fsck` look at what's left once the machine is off. the crash tests pull
 the plug on qemu mid-write, on either kernel, and boot the other one to check that every fsync'd
@@ -165,8 +169,8 @@ add each kind of test.
 - **a binary runs only on its own architecture.** both personalities are compiled into every
   kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
   instructions yet.
-- **everything runs as root.** processes carry credentials, but there is no `setuid` to become
-  anyone else.
+- **nobody logs in on their own.** users and their limits work, but nothing starts `sshd` or a
+  `login` at boot, and the console shell is root. ext4 acls are refused rather than enforced.
 - **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
   `virt` machine uses, and no real hardware has booted it.
 - **the console shell has no job control.** the serial console is nobody's controlling terminal
@@ -181,6 +185,8 @@ add each kind of test.
 │   ├── loader/        # the uefi loader systemd-boot starts
 │   ├── boot/          # what the loader hands the kernel
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
+│   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
+│   ├── bpf/           # the checker and interpreter of classic bpf programs
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
 │   ├── tty/           # the linux tty line discipline as a pure state machine
 │   ├── ext4/          # ext4 and its jbd2 journal, tested against e2fsck and linux
