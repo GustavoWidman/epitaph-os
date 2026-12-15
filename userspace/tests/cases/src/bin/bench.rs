@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use cases::bench::{self, mib_per_second, micros_per};
+use cases::identity::must;
+use cases::raw::{call, Sys};
 use cases::{ev, sys};
 
 const FORKS: u32 = 100;
@@ -69,6 +71,12 @@ fn main() {
     );
     report("unix_stream_throughput", unix_stream_throughput(), "MiB/s");
     report("clock_gettime_monotonic", clock_cost(), "ns");
+    scattered_mappings();
+    report(
+        "fork_exit_wait_400maps",
+        micros_per(FORKS, fork_exit_wait),
+        "us",
+    );
 }
 
 /// Raises the descriptor limit toward `want`: both limits as root, or else
@@ -184,6 +192,27 @@ fn clock_cost() -> f64 {
         unsafe { clock_gettime(1, &mut now) };
     }
     start.elapsed().as_secs_f64() * 1e9 / f64::from(CLOCK_READS)
+}
+
+/// Makes 400 mappings of 8 written pages each, with a hole after each: the address
+/// space of a program with a hundred shared libraries.
+fn scattered_mappings() {
+    const PRIVATE_ANONYMOUS: u64 = 0x22;
+    const FIXED: u64 = 0x10;
+    const STRIDE: u64 = 64 << 10;
+    const WRITTEN: u64 = STRIDE / 2;
+    let map = |at: u64, len: u64, prot: u64, flags: u64| {
+        let args = [at, len, prot, PRIVATE_ANONYMOUS | flags, u64::MAX, 0];
+        must(call(Sys::mmap, args), "mmap")
+    };
+    let base = map(0, 400 * STRIDE, 0, 0);
+    for mapping in (0..400).map(|index| base + index * STRIDE) {
+        map(mapping, WRITTEN, 3, FIXED);
+        for page in (mapping..mapping + WRITTEN).step_by(4096) {
+            // SAFETY: the page was just mapped to be written.
+            unsafe { (page as *mut u8).write_volatile(1) };
+        }
+    }
 }
 
 fn fork_exit_wait() {
