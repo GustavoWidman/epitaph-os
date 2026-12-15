@@ -533,12 +533,15 @@ fn files_without_a_path_stat_as_their_inode() {
                 mode: 0o010600,
                 dev: vfs::Dev::new(0, 14),
                 ino: 7,
+                uid: 3,
+                gid: 4,
             }
         }
     }
     let fifo = vfs::OpenFile::anonymous(std::sync::Arc::new(Fifo), abi::OpenFlags::O_RDWR).unwrap();
     let stat = fifo.stat();
     assert_eq!((stat.mode, stat.ino, stat.nlink), (0o010600, 7, 1));
+    assert_eq!((stat.uid, stat.gid), (3, 4));
     assert_eq!(stat.dev, vfs::Dev::new(0, 14).encode());
     let statx = fifo.statx();
     assert_eq!((statx.stx_mode, statx.stx_ino), (0o010600, 7));

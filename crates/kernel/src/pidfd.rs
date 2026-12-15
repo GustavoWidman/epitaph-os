@@ -150,6 +150,7 @@ impl FileOps for PidFd {
                 Target::Process(process) => process.serial(),
                 Target::Thread(_, end) => end.serial,
             },
+            ..AnonymousInode::ANON
         }
     }
 }

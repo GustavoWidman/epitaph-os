@@ -1179,6 +1179,7 @@ impl FileOps for Socket {
             mode: S_IFSOCK | 0o777,
             dev: SOCKET_DEV,
             ino: self.ino(),
+            ..AnonymousInode::ANON
         }
     }
 }

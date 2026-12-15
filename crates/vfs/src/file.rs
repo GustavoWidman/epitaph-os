@@ -109,14 +109,16 @@ pub trait FileOps: Send + Sync + Any {
     }
 }
 
-/// The inode of a file without a path, which `fstat` shows: owned by root,
-/// with one link, no size, and no times.
+/// The inode of a file without a path, which `fstat` shows: with one link,
+/// no size, and no times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnonymousInode {
     /// The file type and permission bits.
     pub mode: u32,
     pub dev: Dev,
     pub ino: u64,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 impl AnonymousInode {
@@ -125,6 +127,8 @@ impl AnonymousInode {
         mode: 0o600,
         dev: Dev::new(0, 15),
         ino: 1,
+        uid: 0,
+        gid: 0,
     };
 
     fn stat(self) -> Stat {
@@ -133,6 +137,8 @@ impl AnonymousInode {
             ino: self.ino,
             nlink: 1,
             mode: self.mode,
+            uid: self.uid,
+            gid: self.gid,
             blksize: PAGE_SIZE as u32,
             ..Stat::default()
         }
@@ -144,6 +150,8 @@ impl AnonymousInode {
         statx.stx_blksize = PAGE_SIZE as u32;
         statx.stx_nlink = 1;
         statx.stx_mode = self.mode as u16;
+        statx.stx_uid = self.uid;
+        statx.stx_gid = self.gid;
         statx.stx_ino = self.ino;
         statx.stx_dev_major = self.dev.major;
         statx.stx_dev_minor = self.dev.minor;

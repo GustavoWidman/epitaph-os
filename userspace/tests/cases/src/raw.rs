@@ -43,7 +43,9 @@ numbers! {
     faccessat2 439 439
     fadvise64 221 223
     fallocate 285 47
+    fchmod 91 52
     fchmodat 268 53
+    fchown 93 55
     fchownat 260 54
     fcntl 72 25
     fsconfig 431 431

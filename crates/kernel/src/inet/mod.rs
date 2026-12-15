@@ -562,5 +562,6 @@ pub fn socket_inode(ino: u64) -> AnonymousInode {
         mode: S_IFSOCK | 0o777,
         dev: Dev::new(0, 8),
         ino,
+        ..AnonymousInode::ANON
     }
 }
