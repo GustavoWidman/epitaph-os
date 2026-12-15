@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{
     x86_64::{Fpstate, Sigcontext, Ucontext},
-    Errno, Pod, SigactionFlags, Siginfo, Signal,
+    Errno, SigactionFlags, Siginfo, Signal,
 };
 
 use super::{
@@ -27,7 +27,8 @@ use super::{
 };
 use crate::{
     arch::{contract::user::User, SignalDelivery, SignalReturn},
-    mm::{user::AddressSpace, VirtAddr, USER_END},
+    mm::USER_END,
+    uaccess::{copy_from_user, copy_to_user, read, write},
 };
 
 const RED_ZONE: u64 = 128;
@@ -56,24 +57,7 @@ fn check_user_pc(pc: u64) -> Result<(), Errno> {
     }
 }
 
-fn copy_out(space: &mut AddressSpace, address: u64, bytes: &[u8]) -> Result<(), Errno> {
-    space.copy_to_user(VirtAddr::new(address), bytes)
-}
-
-fn read<T: Pod>(space: &mut AddressSpace, address: u64) -> Result<T, Errno> {
-    let mut value = T::zeroed();
-    // SAFETY: `T` is `Pod`, so any bytes written over it form a valid value.
-    let bytes =
-        unsafe { core::slice::from_raw_parts_mut((&raw mut value).cast::<u8>(), size_of::<T>()) };
-    space.copy_from_user(VirtAddr::new(address), bytes)?;
-    Ok(value)
-}
-
-pub(super) fn push(
-    frame: &mut TrapFrame,
-    space: &mut AddressSpace,
-    delivery: &SignalDelivery,
-) -> Result<(), Errno> {
+pub(super) fn push(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(), Errno> {
     let action = &delivery.action;
     // `x86_64` has no kernel-provided return path: the C library names
     // one, as Linux requires.
@@ -129,10 +113,10 @@ pub(super) fn push(
         },
         uc_sigmask: delivery.mask,
     };
-    copy_out(space, fpstate, context.fxsave_mut())?;
-    copy_out(space, base, &action.sa_restorer.to_ne_bytes())?;
-    copy_out(space, base + UCONTEXT_OFFSET, ucontext.as_bytes())?;
-    copy_out(space, base + INFO_OFFSET, delivery.info.as_bytes())?;
+    copy_to_user(fpstate, context.fxsave_mut())?;
+    write(base, &action.sa_restorer)?;
+    write(base + UCONTEXT_OFFSET, &ucontext)?;
+    write(base + INFO_OFFSET, &delivery.info)?;
 
     frame.rdi = delivery.info.si_signo as u64;
     frame.rsi = base + INFO_OFFSET;
@@ -151,17 +135,17 @@ pub(super) fn push(
     Ok(())
 }
 
-pub(super) fn pop(frame: &mut TrapFrame, space: &mut AddressSpace) -> Result<SignalReturn, Errno> {
+pub(super) fn pop(frame: &mut TrapFrame) -> Result<SignalReturn, Errno> {
     // The handler's `ret` popped `pretcode`.
     let base = frame.rsp.wrapping_sub(8);
-    let ucontext: Ucontext = read(space, base + UCONTEXT_OFFSET)?;
+    let ucontext: Ucontext = read(base + UCONTEXT_OFFSET)?;
     let sc = ucontext.uc_mcontext;
     check_user_pc(sc.rip)?;
 
     let mut context = X86_64::new_user_context();
     if sc.fpstate != 0 {
         let fxsave = context.fxsave_mut();
-        space.copy_from_user(VirtAddr::new(sc.fpstate), fxsave)?;
+        copy_from_user(sc.fpstate, fxsave)?;
         // Reserved MXCSR bits would fault in FXRSTOR.
         let mut mxcsr = u32::from_le_bytes(fxsave[24..28].try_into().expect("4 bytes"));
         mxcsr &= mxcsr_mask();

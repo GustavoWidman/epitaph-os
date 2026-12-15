@@ -18,6 +18,7 @@ use super::{current, exit, Life, Notice, Pid, Process, SignalHandlers, Thread, N
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
     kprintln,
+    mm::VirtAddr,
     sched::{self, Task, WaitQueue},
     time::Instant,
 };
@@ -699,12 +700,12 @@ fn run_handler(
             ..altstack
         },
         stack_top: use_altstack.then(|| altstack.ss_sp + altstack.ss_size),
+        sigreturn: thread
+            .mm()
+            .with(|space| space.sigreturn())
+            .map(VirtAddr::as_u64),
     };
-    let mm = thread.mm();
-    if mm
-        .with(|space| CurrentArch::push_signal_frame(frame, space, &delivery))
-        .is_err()
-    {
+    if CurrentArch::push_signal_frame(frame, &delivery).is_err() {
         kprintln!(
             "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: no room for a signal frame",
             process.pid(),
@@ -747,10 +748,7 @@ pub fn sigreturn(frame: &mut TrapFrame) -> u64 {
 fn restore_frame(frame: &mut TrapFrame) -> Result<u64, ()> {
     let current = current();
     let thread = current.thread();
-    let restored = thread
-        .mm()
-        .with(|space| CurrentArch::pop_signal_frame(frame, space));
-    let Ok(saved) = restored else {
+    let Ok(saved) = CurrentArch::pop_signal_frame(frame) else {
         kprintln!(
             "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: bad signal frame",
             current.process().pid(),

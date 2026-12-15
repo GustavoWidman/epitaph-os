@@ -32,7 +32,7 @@ core::arch::global_asm!(
 x86_64_uaccess_start:
 
 // x86_64_user_copy(dst, src, len) -> (left, fault): 32 bytes a round, then
-// the tail a byte at a time.
+// 8, then one.
     .global x86_64_user_copy
 x86_64_user_copy:
     mov rcx, rdx
@@ -54,7 +54,23 @@ x86_64_user_copy:
     sub rcx, 32
     cmp rcx, 32
     jae 3b
-4:  rep movsb
+4:  cmp rcx, 8
+    jb 6f
+5:  mov rax, [rsi]
+    mov [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    sub rcx, 8
+    cmp rcx, 8
+    jae 5b
+6:  test rcx, rcx
+    jz x86_64_uaccess_done
+7:  mov al, [rsi]
+    mov [rdi], al
+    inc rsi
+    inc rdi
+    dec rcx
+    jnz 7b
     jmp x86_64_uaccess_done
 
 // x86_64_user_copy_bytes(dst, src, len) -> (left, fault): a byte at a

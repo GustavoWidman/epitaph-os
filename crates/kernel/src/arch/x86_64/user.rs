@@ -12,7 +12,7 @@ use abi::Errno;
 
 use crate::{
     arch::{contract::user, SignalDelivery, SignalReturn},
-    mm::{user::AddressSpace, USER_END},
+    mm::USER_END,
 };
 
 const IA32_EFER: u32 = 0xc000_0080;
@@ -201,19 +201,12 @@ impl user::User for X86_64 {
         context.tls = tls;
     }
 
-    fn push_signal_frame(
-        frame: &mut TrapFrame,
-        space: &mut AddressSpace,
-        delivery: &SignalDelivery,
-    ) -> Result<(), Errno> {
-        super::signal::push(frame, space, delivery)
+    fn push_signal_frame(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(), Errno> {
+        super::signal::push(frame, delivery)
     }
 
-    fn pop_signal_frame(
-        frame: &mut TrapFrame,
-        space: &mut AddressSpace,
-    ) -> Result<SignalReturn, Errno> {
-        super::signal::pop(frame, space)
+    fn pop_signal_frame(frame: &mut TrapFrame) -> Result<SignalReturn, Errno> {
+        super::signal::pop(frame)
     }
 
     unsafe fn enter_user(frame: *const TrapFrame) -> ! {
