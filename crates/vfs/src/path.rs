@@ -58,8 +58,9 @@ impl Path {
         self.dentry.inode()
     }
 
+    /// The metadata of the file, with the owner it has through the mount.
     pub fn metadata(&self) -> Metadata {
-        self.inode().metadata()
+        self.shown(self.inode().metadata())
     }
 
     /// Its name in its directory, empty for the root of a filesystem.
@@ -90,7 +91,11 @@ impl Path {
     /// there.
     pub fn apart(&self) -> Path {
         let (fs, root) = (self.mount.fs.clone(), self.dentry.clone());
-        Mount::new(fs, root, self.mount_flags(), true).root_path()
+        let apart = Mount::new(fs, root, self.mount_flags(), true);
+        if let Some(owners) = self.owners() {
+            apart.set_owners(owners);
+        }
+        apart.root_path()
     }
 
     /// The inodes of the file and of the directories it is in, from the
@@ -417,6 +422,9 @@ impl Path {
         if self.read_only() {
             return Err(Errno::EROFS);
         }
+        if meta.lacks_owner() {
+            return Err(Errno::EOVERFLOW);
+        }
         if !meta.owned_by(cred) {
             return Err(Errno::EPERM);
         }
@@ -445,10 +453,10 @@ impl Path {
         if !allowed {
             return Err(Errno::EPERM);
         }
-        self.holds(uid.unwrap_or(meta.uid), gid.unwrap_or(meta.gid))?;
+        let stored = self.stored(uid.unwrap_or(meta.uid), gid.unwrap_or(meta.gid))?;
         let mut attr = SetAttr {
-            uid,
-            gid,
+            uid: uid.map(|_| stored.0),
+            gid: gid.map(|_| stored.1),
             ..SetAttr::default()
         };
         if !meta.is_dir() {
@@ -464,15 +472,6 @@ impl Path {
         self.change(&attr)
     }
 
-    /// `EOVERFLOW` for an owner without a name in the user namespace the
-    /// filesystem was mounted from, which could not be written down there.
-    pub(crate) fn holds(&self, uid: u32, gid: u32) -> Result<()> {
-        match self.filesystem_owner().names(uid, gid) {
-            true => Ok(()),
-            false => Err(Errno::EOVERFLOW),
-        }
-    }
-
     /// `utimensat`: setting both times to now needs write permission or
     /// ownership; anything else needs ownership.
     pub fn set_times(
@@ -484,7 +483,11 @@ impl Path {
         if self.read_only() {
             return Err(Errno::EROFS);
         }
-        if !self.metadata().owned_by(cred) {
+        let meta = self.metadata();
+        if meta.lacks_owner() {
+            return Err(Errno::EOVERFLOW);
+        }
+        if !meta.owned_by(cred) {
             if (atime, mtime) != (Some(TimeSet::Now), Some(TimeSet::Now)) {
                 return Err(Errno::EPERM);
             }

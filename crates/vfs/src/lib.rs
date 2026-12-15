@@ -23,6 +23,7 @@ mod confine;
 mod dentry;
 mod fdtable;
 mod file;
+mod idmap;
 mod initramfs;
 mod inode;
 pub mod inotify;

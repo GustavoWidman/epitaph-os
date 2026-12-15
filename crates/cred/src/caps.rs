@@ -233,22 +233,34 @@ impl FileCaps {
 
     /// The attribute `data`, which [`FileCaps::is_settable`] takes, as a
     /// file keeps it when a member of `ns` sets it: for the root it names
-    /// there, which is the user 0 of `ns` if it names none. `EINVAL` for a
-    /// root without a name.
-    pub fn from_member(data: &[u8], ns: &UserNs) -> crate::Result<Vec<u8>> {
+    /// there, which is the user 0 of `ns` if it names none. `stored` gives
+    /// the id that the filesystem has for an owner. `EINVAL` for a root
+    /// without a name.
+    pub fn from_member(
+        data: &[u8],
+        ns: &UserNs,
+        stored: impl Fn(u32) -> Option<u32>,
+    ) -> crate::Result<Vec<u8>> {
         let root = data.get(20..24).map_or(0, |bytes| {
             u32::from_le_bytes(bytes.try_into().expect("four bytes"))
         });
-        let root = ns.global_uid(root).ok_or(abi::Errno::EINVAL)?;
+        let root = ns.global_uid(root).and_then(stored);
+        let root = root.ok_or(abi::Errno::EINVAL)?;
         Ok(with_root(data, root))
     }
 
-    /// The attribute `data` of a file as a member of `ns` reads it.
-    /// `EOVERFLOW` for one whose root is none to it.
-    pub fn for_member(data: Vec<u8>, ns: &UserNs) -> crate::Result<Vec<u8>> {
-        let Some(caps) = FileCaps::parse(&data) else {
+    /// The attribute `data` of a file as a member of `ns` reads it. `shown`
+    /// gives the owner that an id of the filesystem stands for. `EOVERFLOW`
+    /// for one whose root is none to it.
+    pub fn for_member(
+        data: Vec<u8>,
+        ns: &UserNs,
+        shown: impl Fn(u32) -> Option<u32>,
+    ) -> crate::Result<Vec<u8>> {
+        let Some(mut caps) = FileCaps::parse(&data) else {
             return Ok(data);
         };
+        caps.root = shown(caps.root).ok_or(abi::Errno::EOVERFLOW)?;
         match ns.local_uid(caps.root) {
             Some(root) if root != 0 => Ok(with_root(&data, root)),
             _ if caps.holds_in(ns) => Ok(with_root(&data, 0)),

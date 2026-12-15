@@ -665,7 +665,8 @@ impl Vfs {
             .check(caller.cred)?;
         }
         dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
-        if old.is_dir() {
+        dir.stored(caller.cred.fsuid, caller.cred.fsgid)?;
+        if old.is_dir() || old.metadata().lacks_owner() {
             return Err(Errno::EPERM);
         }
         takes_names(&dir)?;
@@ -731,7 +732,11 @@ impl Vfs {
     }
 
     /// Write and search permission on `dir`, and the sticky-bit rule.
+    /// `EOVERFLOW` for a file whose owner has no name in the mount.
     fn may_delete(&self, cred: &Cred, dir: &Path, child: &Path) -> Result<()> {
+        if child.metadata().lacks_owner() {
+            return Err(Errno::EOVERFLOW);
+        }
         dir.access(cred, Access::WRITE | Access::EXEC)?;
         if dir.metadata().spares(cred, &child.metadata()) {
             return Err(Errno::EPERM);
@@ -750,18 +755,30 @@ impl Vfs {
         new_path: &[u8],
         flags: u32,
     ) -> Result<()> {
+        let known = [
+            0,
+            RENAME_NOREPLACE,
+            RENAME_EXCHANGE,
+            RENAME_WHITEOUT,
+            RENAME_WHITEOUT_NOREPLACE,
+        ];
+        if !known.contains(&flags) {
+            return Err(Errno::EINVAL);
+        }
+        let old = self.parent(caller, old_dirfd, old_path)?;
         let mode = match flags {
             0 => RenameMode::Replace,
             RENAME_NOREPLACE => RenameMode::NoReplace,
             RENAME_EXCHANGE => RenameMode::Exchange,
-            RENAME_WHITEOUT | RENAME_WHITEOUT_NOREPLACE => RenameMode::Whiteout {
-                replace: flags == RENAME_WHITEOUT,
-                uid: caller.cred.fsuid,
-                gid: caller.cred.fsgid,
-            },
-            _ => return Err(Errno::EINVAL),
+            _ => {
+                let (uid, gid) = old.dir.stored(caller.cred.fsuid, caller.cred.fsgid)?;
+                RenameMode::Whiteout {
+                    replace: flags == RENAME_WHITEOUT,
+                    uid,
+                    gid,
+                }
+            }
         };
-        let old = self.parent(caller, old_dirfd, old_path)?;
         let new = self.parent(caller, new_dirfd, new_path)?;
         if !Arc::ptr_eq(&old.dir.mount, &new.dir.mount) {
             return Err(Errno::EXDEV);
@@ -851,6 +868,7 @@ impl Vfs {
             }
             None => {
                 new.dir.access(caller.cred, Access::WRITE | Access::EXEC)?;
+                new.dir.stored(caller.cred.fsuid, caller.cred.fsgid)?;
                 takes_names(&new.dir)?;
             }
         }
@@ -922,13 +940,14 @@ fn new_node<'a>(
     mut perm: u32,
 ) -> Result<NewNode<'a>> {
     let dir_meta = dir.metadata();
-    let gid = if dir_meta.perm & S_ISGID != 0 {
+    let (uid, own) = dir.stored(caller.cred.fsuid, caller.cred.fsgid)?;
+    let (gid, stored_gid) = if dir_meta.perm & S_ISGID != 0 {
         if kind == NodeKind::Directory {
             perm |= S_ISGID;
         }
-        dir_meta.gid
+        (dir_meta.gid, dir.inode().metadata().gid)
     } else {
-        caller.cred.fsgid
+        (caller.cred.fsgid, own)
     };
     // In a set-group-ID directory a caller outside its group would make a
     // program that runs as it.
@@ -939,13 +958,11 @@ fn new_node<'a>(
     {
         perm &= !S_ISGID;
     }
-    let uid = caller.cred.fsuid;
-    dir.holds(uid, gid)?;
     Ok(NewNode {
         kind,
         perm,
         uid,
-        gid,
+        gid: stored_gid,
     })
 }
 

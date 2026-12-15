@@ -852,6 +852,12 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// Whether a mount may give the files other owners: whether the
+    /// filesystem leaves every look at an owner to who calls it.
+    fn takes_owners(&self) -> bool {
+        false
+    }
+
     /// Whether the dentries that walks look up stay alive between walks,
     /// which pays for a filesystem whose inodes outlive their dentries
     /// anyway, as a disk filesystem's cached inodes do.

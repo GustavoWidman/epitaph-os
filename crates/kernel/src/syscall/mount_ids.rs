@@ -4,11 +4,11 @@
 //! The ids `/proc/<pid>/mountinfo` shows are such ids here already, so the
 //! unique one is that plus [`UNIQUE`], as Linux keeps the two apart.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::mem::size_of;
 
 use abi::{Errno, Pod, Statx};
-use cred::Capability;
+use cred::{Capability, IdKind, UserNs};
 use vfs::{MountNs, Path};
 
 use super::{attr, Result};
@@ -40,7 +40,9 @@ const SB_SOURCE: u64 = 0x200;
 const OPT_ARRAY: u64 = 0x400;
 const OPT_SEC_ARRAY: u64 = 0x800;
 const SUPPORTED_MASK: u64 = 0x1000;
-const SUPPORTED: u64 = 0x1fff;
+const MNT_UIDMAP: u64 = 0x2000;
+const MNT_GIDMAP: u64 = 0x4000;
+const SUPPORTED: u64 = 0x7fff;
 
 const MS_RDONLY: u32 = 1;
 const MS_UNBINDABLE: u64 = 1 << 17;
@@ -85,7 +87,11 @@ struct Statmount {
     opt_sec_num: u32,
     opt_sec_array: u32,
     supported_mask: u64,
-    spare: [u64; 45],
+    mnt_uidmap_num: u32,
+    mnt_uidmap: u32,
+    mnt_gidmap_num: u32,
+    mnt_gidmap: u32,
+    spare: [u64; 43],
 }
 
 // SAFETY: integers without padding between them.
@@ -259,7 +265,7 @@ fn describe(mount: &Path, ns: &MountNs, root: &Path, asked: u64) -> (Statmount, 
         let (id, parent) = (mount.mount_id(), mount.parent_mount_id());
         (out.mnt_id, out.mnt_parent_id) = (unique(id), unique(parent));
         (out.mnt_id_old, out.mnt_parent_id_old) = (id as u32, parent as u32);
-        out.mnt_attr = super::mount::shown_attributes(mount.mount_flags());
+        out.mnt_attr = super::mount::shown_attributes(mount);
         out.mnt_peer_group = groups.shared.map_or(0, u64::from);
         out.mnt_master = groups.master.map_or(0, u64::from);
         let kinds = [
@@ -306,9 +312,34 @@ fn describe(mount: &Path, ns: &MountNs, root: &Path, asked: u64) -> (Statmount, 
     if out.opt_array != 0 {
         out.opt_num = options().split(',').count() as u32;
     }
+    let (text, count) = owners(mount, IdKind::User);
+    (out.mnt_uidmap, out.mnt_uidmap_num) = (texts.put(MNT_UIDMAP, || text), count);
+    let (text, count) = owners(mount, IdKind::Group);
+    (out.mnt_gidmap, out.mnt_gidmap_num) = (texts.put(MNT_GIDMAP, || text), count);
+    if mount.owners().is_some() {
+        out.mask |= asked & (MNT_UIDMAP | MNT_GIDMAP);
+    }
     out.mask |= texts.there;
     out.size = (size_of::<Statmount>() + texts.bytes.len()) as u32;
     (out, texts.bytes)
+}
+
+/// The map of an ID-mapped mount, each extent of those the caller has names
+/// for with a NUL between them, and how many there are.
+fn owners(mount: &Path, kind: IdKind) -> (Vec<u8>, u32) {
+    let reader = process::user_ns();
+    let map = mount
+        .owners()
+        .map(|owners| owners.shown_map(kind, &UserNs::INITIAL));
+    let lines: Vec<String> = map
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|extent| {
+            let outside = reader.local(kind, extent.outside)?;
+            Some(format!("{} {outside} {}", extent.inside, extent.count))
+        })
+        .collect();
+    (lines.join("\0").into(), lines.len() as u32)
 }
 
 /// `listmount`: the ids of the mounts below one, or of all that the caller

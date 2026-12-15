@@ -186,7 +186,7 @@ fn mounts_hold_back_programs_and_devices() {
     let root = world.lookup("/mnt").unwrap();
     world
         .mounts
-        .set_flags(&root, false, |_| MountFlags::NODEV)
+        .set_flags(&root, false, None, |_| MountFlags::NODEV)
         .unwrap();
     assert_eq!(program(b"/mnt/tool", &user(1000)), Ok(()));
 
@@ -206,7 +206,7 @@ fn mounts_hold_back_programs_and_devices() {
     );
     world
         .mounts
-        .set_flags(&root, false, |_| MountFlags::default())
+        .set_flags(&root, false, None, |_| MountFlags::default())
         .unwrap();
     assert!(world.open("/mnt/null", RDONLY, 0).is_ok());
 }

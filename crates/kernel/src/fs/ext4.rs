@@ -1224,6 +1224,10 @@ impl FileSystem for Ext4Fs {
         Ok(())
     }
 
+    fn takes_owners(&self) -> bool {
+        true
+    }
+
     fn keeps_dentries(&self) -> bool {
         true
     }

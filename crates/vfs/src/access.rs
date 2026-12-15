@@ -117,7 +117,8 @@ impl Path {
         if stored && access.contains(Access::WRITE) && self.read_only() {
             return Err(Errno::EROFS);
         }
-        if access.contains(Access::WRITE) && self.inode().withholds(access) {
+        if access.contains(Access::WRITE) && (meta.lacks_owner() || self.inode().withholds(access))
+        {
             return Err(Errno::EACCES);
         }
         match meta.permits(cred, access) {
@@ -136,7 +137,7 @@ impl Path {
         if !inode.privileged() {
             return Ok(());
         }
-        let meta = inode.metadata();
+        let meta = self.metadata();
         if meta.file_type != FileType::Regular {
             return Ok(());
         }
