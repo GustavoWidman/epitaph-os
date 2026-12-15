@@ -10,6 +10,8 @@ pub mod packet;
 pub mod pty;
 pub mod raw;
 pub mod supervise;
+pub mod watch_table;
+pub mod watches;
 
 /// Ends the test as failed, with `message` as the last line of its output so
 /// that it becomes the reason the runner reports.
