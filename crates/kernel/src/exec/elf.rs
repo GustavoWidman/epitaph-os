@@ -7,14 +7,12 @@ use abi::{Errno, Personality};
 
 use super::{ExecFile, HOST_PERSONALITY};
 use crate::mm::{
-    user::{AddressSpace, Backing, MemoryObject, Placement, Protection, Sharing, VmaName},
+    user::{
+        layout::PROGRAM, AddressSpace, Backing, MemoryObject, Placement, Protection, Sharing,
+        VmaName,
+    },
     VirtAddr, PAGE_SIZE, USER_END,
 };
-
-/// Where a position-independent executable loads, as on Linux: two thirds
-/// of the way up the user half, clear of the heap below and the mappings
-/// above.
-pub const ET_DYN_BASE: u64 = 0x5555_5555_4000;
 
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
@@ -33,7 +31,7 @@ const PAGE: u64 = PAGE_SIZE as u64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
-    /// The executable itself: a PIE loads at `ET_DYN_BASE`.
+    /// The executable itself: a PIE loads at `PROGRAM`.
     Program,
     /// The `PT_INTERP` interpreter: a PIE loads wherever there is room.
     Interpreter,
@@ -61,6 +59,7 @@ struct ProgramHeader {
     vaddr: u64,
     filesz: u64,
     memsz: u64,
+    align: u64,
 }
 
 pub(super) fn load(
@@ -96,6 +95,7 @@ pub(super) fn load(
             vaddr: u64_at(raw, 16),
             filesz: u64_at(raw, 32),
             memsz: u64_at(raw, 40),
+            align: u64_at(raw, 48),
         })
         .collect();
 
@@ -127,7 +127,13 @@ pub(super) fn load(
 
     let bias = match (kind, role) {
         (ET_EXEC, _) => 0,
-        (ET_DYN, Role::Program) => ET_DYN_BASE.checked_sub(low).ok_or(Errno::ENOEXEC)?,
+        (ET_DYN, Role::Program) => {
+            let align = loads()
+                .map(|ph| ph.align)
+                .filter(|align| align.is_power_of_two());
+            let start = PROGRAM & !(align.max().unwrap_or(PAGE).max(PAGE) - 1);
+            start.checked_sub(low).ok_or(Errno::ENOEXEC)?
+        }
         (ET_DYN, Role::Interpreter) => {
             let span = (high - low) as usize;
             let base = space.map(

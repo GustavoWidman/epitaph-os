@@ -180,7 +180,7 @@ fn flags(vma: &Vma) -> String {
         ("mw", may_write),
         ("me", true),
         ("ms", shared),
-        ("gd", vma.name == VmaName::Stack),
+        ("gd", is(Traits::GROWS_DOWN)),
         ("lo", is(Traits::LOCKED)),
         ("sr", is(Traits::SEQUENTIAL)),
         ("rr", is(Traits::RANDOM)),

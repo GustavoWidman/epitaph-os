@@ -27,8 +27,9 @@ const ARCH_SET_FS: u32 = 0x1002;
 const ARCH_GET_FS: u32 = 0x1003;
 /// `sizeof(struct robust_list_head)`.
 const ROBUST_LIST_HEAD_SIZE: u64 = 24;
-/// The most arguments plus environment strings `execve` takes.
-const MAX_ARG_STRINGS: usize = 0x7fff_ffff;
+/// The most that the arguments and the environment of `execve` may take,
+/// whatever the limit of the stack.
+const MOST_STRINGS: u64 = 6 << 20;
 /// The highest `RLIMIT_NOFILE` the descriptor table accepts, `nr_open`.
 const NR_OPEN: u64 = 1 << 20;
 
@@ -448,16 +449,22 @@ pub fn sync() -> Result {
     Ok(0)
 }
 
-/// Reads a null-terminated array of string pointers.
-fn read_strings(array: u64) -> Result<Vec<Vec<u8>>> {
+/// How many bytes the strings that `execve` takes may have, with the pointers
+/// to them: a quarter of the stack, but no more than `MOST_STRINGS`.
+fn room_for_strings() -> usize {
+    (process::stack_limit(false) / 4)
+        .min(MOST_STRINGS)
+        .max(ARG_MAX as u64) as usize
+}
+
+/// Reads a null-terminated array of string pointers, as long as they fit in
+/// `room`.
+fn read_strings(array: u64, room: &mut usize) -> Result<Vec<Vec<u8>>> {
     let mut strings = Vec::new();
     if array == 0 {
         return Ok(strings);
     }
     loop {
-        if strings.len() >= MAX_ARG_STRINGS {
-            return Err(Errno::E2BIG);
-        }
         let pointer: u64 = uaccess::read(array + 8 * strings.len() as u64)?;
         if pointer == 0 {
             return Ok(strings);
@@ -466,14 +473,17 @@ fn read_strings(array: u64) -> Result<Vec<Vec<u8>>> {
             Errno::ENAMETOOLONG => Errno::E2BIG,
             err => err,
         })?;
+        let takes = string.len() + 1 + size_of::<u64>();
+        *room = room.checked_sub(takes).ok_or(Errno::E2BIG)?;
         strings.push(string);
     }
 }
 
 pub fn execve(frame: &mut TrapFrame, path: u64, argv: u64, envp: u64) -> Result {
     let path = read_path(path)?;
-    let argv = read_strings(argv)?;
-    let envp = read_strings(envp)?;
+    let mut room = room_for_strings();
+    let argv = read_strings(argv, &mut room)?;
+    let envp = read_strings(envp, &mut room)?;
     process::execve(&path, argv, envp, frame)?;
     Ok(0)
 }

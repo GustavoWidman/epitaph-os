@@ -1,13 +1,15 @@
 //! Where user addresses are free.
 
-use super::{AddressSpace, MMAP_BASE, MMAP_MIN};
+use super::{AddressSpace, MMAP_MIN};
 
 /// What the last searches found out, so that the next one need not pass
 /// every mapping from the top again. A search goes wrong about nothing when
 /// this is out of date: it only takes longer, or finds a lower place.
 #[derive(Clone, Copy)]
 pub(super) struct Gaps {
-    /// Between here and `MMAP_BASE` no free range is longer than `longest`.
+    /// The top of where mappings go.
+    top: u64,
+    /// Between here and `top` no free range is longer than `longest`.
     from: u64,
     longest: u64,
     /// An address in that part which a mapping gave back.
@@ -15,11 +17,12 @@ pub(super) struct Gaps {
 }
 
 impl Gaps {
-    pub const fn new() -> Gaps {
+    pub const fn new(top: u64) -> Gaps {
         Gaps {
-            from: MMAP_BASE,
+            top,
+            from: top,
             longest: 0,
-            freed: MMAP_BASE,
+            freed: top,
         }
     }
 }
@@ -33,10 +36,10 @@ impl AddressSpace {
             if end - start >= len {
                 return Some(end - len);
             }
-            self.gaps = Gaps::new();
+            self.gaps = Gaps::new(self.gaps.top);
         }
         self.search(len).or_else(|| {
-            self.gaps = Gaps::new();
+            self.gaps = Gaps::new(self.gaps.top);
             self.search(len)
         })
     }
@@ -45,7 +48,7 @@ impl AddressSpace {
         let Gaps {
             from: mut top,
             mut longest,
-            freed,
+            ..
         } = self.gaps;
         for vma in self.vmas.range(..top).rev().map(|(_, vma)| vma) {
             let free = top.saturating_sub(vma.end.as_u64());
@@ -53,13 +56,13 @@ impl AddressSpace {
                 break;
             }
             longest = longest.max(free);
-            top = vma.start.as_u64();
+            top = vma.needs_from();
         }
         let start = top.checked_sub(len).filter(|&start| start >= MMAP_MIN)?;
         self.gaps = Gaps {
             from: top,
             longest,
-            freed,
+            ..self.gaps
         };
         Some(start)
     }
@@ -67,7 +70,7 @@ impl AddressSpace {
     /// Takes note that a mapping gave back addresses from `start` to `end`.
     pub(super) fn note_free(&mut self, start: u64, end: u64) {
         // What is free below there, the next search comes upon.
-        if end < self.gaps.from || start >= MMAP_BASE {
+        if end < self.gaps.from || start >= self.gaps.top {
             return;
         }
         let (low, high) = self.gap_around(start);
@@ -79,12 +82,19 @@ impl AddressSpace {
         }
     }
 
+    /// Takes note that what is free from `start` up to where the last search
+    /// ended has to stay so.
+    pub(super) fn note_needed(&mut self, start: u64) {
+        self.gaps.from = self.gaps.from.min(start);
+    }
+
     /// The free range that `addr` is in, or an empty one.
     fn gap_around(&self, addr: u64) -> (u64, u64) {
         let below = self.vmas.range(..=addr).next_back();
         let low = below.map_or(MMAP_MIN, |(_, vma)| vma.end.as_u64());
         let above = self.vmas.range(addr..).next();
-        let high = above.map_or(MMAP_BASE, |(&start, _)| start.min(MMAP_BASE));
+        let top = self.gaps.top;
+        let high = above.map_or(top, |(_, vma)| vma.needs_from().min(top));
         match low <= addr && addr < high {
             true => (low, high),
             false => (addr, addr),

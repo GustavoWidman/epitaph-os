@@ -5,8 +5,8 @@
 //! the kernel's. On aarch64 it also holds `__kernel_rt_sigreturn`, where a
 //! signal handler without `SA_RESTORER` returns. The image is assembled
 //! into the kernel from `asm/vdso_*.S` and copied into pages of its own at
-//! boot; `execve` maps it at a random address and announces it with
-//! `AT_SYSINFO_EHDR`.
+//! boot; `execve` maps it among the mappings of the new program and
+//! announces it with `AT_SYSINFO_EHDR`.
 
 use alloc::sync::Arc;
 use core::{
@@ -19,10 +19,10 @@ use spin::Once;
 
 use crate::{
     mm::{
-        user::{AddressSpace, KernelPages, MMAP_BASE, STACK_SIZE, STACK_TOP},
+        user::{AddressSpace, KernelPages},
         VirtAddr, PAGE_SIZE,
     },
-    random, time,
+    time,
 };
 
 #[cfg(all(not(test), target_arch = "x86_64"))]
@@ -125,16 +125,9 @@ pub(crate) fn set_random_generation(generation: u64) {
     }
 }
 
-/// Maps the vDSO into a new image's address space at a random page in the
-/// gap between the mmap base and the stack, and returns where its image
-/// starts.
+/// Maps the vDSO into a new image's address space and returns where its
+/// image starts.
 pub fn map(space: &mut AddressSpace) -> Result<VirtAddr, Errno> {
     let vdso = VDSO.get().and_then(Option::as_ref).ok_or(Errno::ENOMEM)?;
-    let span = (1 + vdso.image_pages) * PAGE_SIZE as u64;
-    let slots = (STACK_TOP - STACK_SIZE - MMAP_BASE - span) / PAGE_SIZE as u64;
-    let mut random_bytes = [0u8; 8];
-    random::fill(&mut random_bytes);
-    let slot = u64::from_le_bytes(random_bytes) % slots;
-    let hint = VirtAddr::new(MMAP_BASE + slot * PAGE_SIZE as u64);
-    space.map_vdso(vdso.pages.clone(), vdso.image_pages, vdso.sigreturn, hint)
+    space.map_vdso(vdso.pages.clone(), vdso.image_pages, vdso.sigreturn)
 }

@@ -14,7 +14,7 @@ use crate::{
         user::{Access, AddressSpace, Advice, Backing, Fault, MemoryObject, Sharing, Traits, Vma},
         VirtAddr, PAGE_SIZE, USER_END,
     },
-    process::{self, capable, cred, current, Mm, RLIMIT_MEMLOCK},
+    process::{self, capable, cred, current, may_lock_more, Mm, RLIMIT_MEMLOCK},
     uaccess,
 };
 
@@ -190,12 +190,6 @@ fn populate(
 /// Brings the pages of a new mapping in, as far as that works.
 pub(super) fn populate_new(mm: &Mm, range: Range<u64>) {
     let _ = populate(mm, range, AddressSpace::bring_in);
-}
-
-/// Whether a caller that has `locked` bytes locked may lock `more`.
-pub(super) fn may_lock_more(locked: u64, more: u64) -> bool {
-    let limit = current().process().rlimit(RLIMIT_MEMLOCK).rlim_cur;
-    locked.saturating_add(more) / PAGE <= limit / PAGE || capable(Capability::IpcLock)
 }
 
 /// `EPERM` for a caller that may lock no memory at all.

@@ -11,9 +11,10 @@ use super::{current, signal, Process, Thread};
 use crate::{
     mm::{
         self,
-        user::{self, AddressSpace},
+        user::{layout, AddressSpace},
         PAGE_SIZE,
     },
+    sched,
     sync::IrqSpinLock,
 };
 
@@ -98,7 +99,7 @@ pub(super) fn default_limits() -> [Rlimit; RLIMIT_COUNT] {
     let limit = |rlim_cur, rlim_max| Rlimit { rlim_cur, rlim_max };
     let threads = mm::stats().total_bytes / MEMORY_PER_THREAD / 2;
     let mut limits = [limit(RLIM_INFINITY, RLIM_INFINITY); RLIMIT_COUNT];
-    limits[RLIMIT_STACK].rlim_cur = user::STACK_SIZE;
+    limits[RLIMIT_STACK].rlim_cur = layout::STACK_LIMIT;
     limits[RLIMIT_CORE].rlim_cur = 0;
     limits[RLIMIT_NPROC] = limit(threads, threads);
     limits[RLIMIT_NOFILE] = limit(vfs::DEFAULT_NOFILE.into(), 4096);
@@ -163,6 +164,13 @@ impl Process {
         Ok(old)
     }
 
+    /// Takes back what of `RLIMIT_STACK` a program with privileges its caller
+    /// does not have was not given.
+    pub(super) fn cap_stack_limit(&self) {
+        let limit = &mut self.rlimits.lock()[RLIMIT_STACK].rlim_cur;
+        *limit = (*limit).min(layout::STACK_LIMIT);
+    }
+
     /// Whether a signal that dumps core leaves one: `RLIMIT_CORE` has room
     /// for it, and the process lets others see its memory.
     pub fn dumps_core(&self) -> bool {
@@ -191,6 +199,42 @@ impl Thread {
         }
         Ok(())
     }
+}
+
+/// How large a stack the program that the calling process loads may have.
+/// One with privileges its caller does not have gets no more than usual.
+pub(crate) fn stack_limit(secure: bool) -> u64 {
+    let limit = sched::with_current(|task| {
+        let process = task.user().map(|thread| thread.process());
+        process.map(|process| process.rlimit(RLIMIT_STACK).rlim_cur)
+    });
+    let limit = limit.unwrap_or(layout::STACK_LIMIT);
+    match secure {
+        true => limit.min(layout::STACK_LIMIT),
+        false => limit,
+    }
+}
+
+/// Whether the calling process may have a stack of `size` bytes in `space`,
+/// `more` pages of them new, which count as memory it locked if `locked`.
+pub(crate) fn may_grow_stack(space: &AddressSpace, size: u64, more: u64, locked: bool) -> bool {
+    sched::with_current(|task| {
+        let Some(thread) = task.user() else {
+            return size <= layout::STACK_LIMIT;
+        };
+        let process = thread.process();
+        size <= process.rlimit(RLIMIT_STACK).rlim_cur
+            && process.may_map(space, more, false)
+            && (!locked || may_lock_more(space.locked(), more * PAGE_SIZE as u64))
+    })
+}
+
+/// Whether the calling process, which has `locked` bytes in memory for good,
+/// may have `more` there.
+pub fn may_lock_more(locked: u64, more: u64) -> bool {
+    let page = PAGE_SIZE as u64;
+    let limit = current().process().rlimit(RLIMIT_MEMLOCK).rlim_cur;
+    locked.saturating_add(more) / page <= limit / page || super::capable(Capability::IpcLock)
 }
 
 /// Whether the calling process has an `RLIMIT_FSIZE` at all.
