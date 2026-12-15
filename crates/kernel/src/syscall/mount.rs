@@ -13,6 +13,7 @@ use vfs::{
 use super::{read_path, with_caller, Result};
 use crate::{
     fs::{self, vfs},
+    ipc,
     mm::PAGE_SIZE,
     namespace::{CgroupNs, Net},
     process::{self, current},
@@ -224,6 +225,7 @@ fn owner_of(kind: &[u8], cred: &Cred) -> UserNs {
         b"tmpfs" | b"ramfs" | b"devpts" => cred.user_ns.clone(),
         b"proc" => current().process().pid_ns().owner().clone(),
         b"cgroup2" => CgroupNs::current().origin.owner.clone(),
+        b"mqueue" => ipc::Namespace::current().origin.owner.clone(),
         b"sysfs" => Net::current().origin.owner.clone(),
         _ => UserNs::INITIAL,
     }
