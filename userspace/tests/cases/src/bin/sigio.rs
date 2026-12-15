@@ -1,0 +1,104 @@
+//! Signal-driven I/O on sockets and pipes: who gets `SIGIO`, and when.
+
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use cases::fail;
+use cases::identity::{expect, must};
+use cases::raw::{call, Sys, EINVAL, ENOTTY, ESRCH};
+use cases::sys;
+
+const FIOASYNC: u64 = 0x5452;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const F_SETOWN: u64 = 8;
+const F_SETOWN_EX: u64 = 15;
+const F_GETOWN_EX: u64 = 16;
+const F_OWNER_PID: i32 = 1;
+const F_OWNER_PGRP: i32 = 2;
+const O_ASYNC: u64 = 0o20000;
+const SIGIO: i32 = 29;
+
+static HEARD: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn heard(_signal: i32) {
+    HEARD.fetch_add(1, Ordering::SeqCst);
+}
+
+/// How many signals came since the last time it was asked.
+fn signals() -> u32 {
+    HEARD.swap(0, Ordering::SeqCst)
+}
+
+fn fcntl(file: &impl AsRawFd, command: u64, arg: u64) -> Result<u64, i32> {
+    call(Sys::fcntl, [file.as_raw_fd() as u64, command, arg])
+}
+
+fn set_async(file: &impl AsRawFd, on: i32) -> Result<u64, i32> {
+    let args = [file.as_raw_fd() as u64, FIOASYNC, &raw const on as u64];
+    call(Sys::ioctl, args)
+}
+
+fn owner(file: &impl AsRawFd) -> [i32; 2] {
+    let mut owner = [0i32; 2];
+    let address = &raw mut owner as u64;
+    must(fcntl(file, F_GETOWN_EX, address), "F_GETOWN_EX");
+    owner
+}
+
+fn ok<T>(result: std::io::Result<T>, what: &str) -> T {
+    result.unwrap_or_else(|err| fail(format!("{what}: {err}")))
+}
+
+fn main() {
+    sys::set_handler(SIGIO, heard as *const () as usize, 0);
+    let me = std::process::id() as i32;
+    let (mut near, mut far) = ok(UnixStream::pair(), "socketpair");
+
+    expect(owner(&near)[1], 0, "the owner of a new socket");
+    must(set_async(&near, 1), "FIOASYNC");
+    let flags = must(fcntl(&near, F_GETFL, 0), "F_GETFL");
+    expect(flags & O_ASYNC, O_ASYNC, "the flag FIOASYNC sets");
+    ok(far.write_all(b"a"), "write");
+    expect(signals(), 0, "signals without an owner");
+
+    must(fcntl(&near, F_SETOWN, me as u64), "F_SETOWN");
+    expect(owner(&near), [F_OWNER_PID, me], "the owner");
+    ok(far.write_all(b"b"), "write");
+    expect(signals() > 0, true, "a signal for what arrived");
+    let mut bytes = [0; 8];
+    expect(ok(near.read(&mut bytes), "read"), 2, "what arrived");
+    signals();
+
+    // The whole group owns it.
+    must(call(Sys::setpgid, [0, 0]), "setpgid");
+    let group = [F_OWNER_PGRP, me];
+    let address = &raw const group as u64;
+    must(fcntl(&near, F_SETOWN_EX, address), "F_SETOWN_EX");
+    expect(owner(&near), group, "a group that owns it");
+    ok(far.write_all(b"c"), "write");
+    expect(signals() > 0, true, "a signal to the group");
+
+    must(set_async(&near, 0), "FIOASYNC off");
+    ok(far.write_all(b"d"), "write");
+    expect(signals(), 0, "signals once turned off");
+
+    // The same through the flag, on a pipe.
+    let (read, write) = sys::pipe_pair();
+    must(fcntl(&read, F_SETOWN, me as u64), "F_SETOWN");
+    must(fcntl(&read, F_SETFL, O_ASYNC), "F_SETFL");
+    ok(sys::write_all(write, b"e"), "write");
+    expect(signals() > 0, true, "a signal for a pipe");
+
+    expect(
+        fcntl(&near, F_SETOWN, 1 << 30),
+        Err(ESRCH),
+        "an owner that is not there",
+    );
+    let least = i64::from(i32::MIN) as u64;
+    expect(fcntl(&near, F_SETOWN, least), Err(EINVAL), "no such group");
+    let null = ok(std::fs::File::open("/dev/null"), "/dev/null");
+    expect(set_async(&null, 1), Err(ENOTTY), "a device without signals");
+}
