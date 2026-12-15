@@ -56,9 +56,9 @@ impl Stop {
         }
     }
 
-    /// Prints it without the console's lock, as one line. Only the first
-    /// stop is printed: a later one may come from reading a broken stack
-    /// here.
+    /// Prints it as one line, for a caller that holds the console. Only the
+    /// first stop is printed: a later one may come from reading a broken
+    /// stack here.
     pub(crate) fn print(&self) {
         static PRINTED: AtomicBool = AtomicBool::new(false);
         if !PRINTED.swap(true, Ordering::Relaxed) {

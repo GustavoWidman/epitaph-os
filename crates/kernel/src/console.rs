@@ -5,7 +5,7 @@ use core::fmt::{self, Write};
 
 use crate::{
     arch::{Arch, CurrentArch},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, IrqSpinLockGuard},
 };
 
 /// Serializes whole messages, so lines from different CPUs and from
@@ -37,12 +37,20 @@ pub fn print(args: fmt::Arguments<'_>) {
 /// Hands the serial port to `report`, whose lines nothing else comes
 /// between. Goes on without the output lock if a hung CPU holds it.
 pub(crate) fn with_output(report: impl FnOnce(&mut dyn Write) -> fmt::Result) {
-    let _guard = OUTPUT.lock_patiently();
+    let _guard = hold();
     let _ = report(&mut SerialWriter);
 }
 
-/// Writes without the output lock, for a panic that may have interrupted a
-/// message on this CPU.
+/// Keeps the serial port from every other CPU while the guard lives, for
+/// what a CPU prints with [`print_unlocked`] as it stops. There is no guard
+/// when the holder does not let go, which may be a message on this CPU that
+/// a panic interrupted.
+pub(crate) fn hold() -> Option<IrqSpinLockGuard<'static, ()>> {
+    OUTPUT.lock_patiently()
+}
+
+/// Writes without taking the output lock, for a caller that asked for it
+/// with [`hold`].
 pub fn print_unlocked(args: fmt::Arguments<'_>) {
     let _ = SerialWriter.write_fmt(args);
 }
