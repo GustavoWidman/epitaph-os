@@ -2,7 +2,9 @@
 # layers with the files of /nix dealt out among them, so that every
 # directory is merged, beside what they take on the ext4 itself, from a
 # cold page cache and warm. Printed as `bench` lines to /dev/console. Not
-# judged, but for what `find` lists.
+# judged, but for what `find` lists. Skipped where a warm `find` takes so
+# long that the machine must be an emulated one: its times say nothing, and
+# there is not enough time for them all.
 PATH=/nix/profile/bin:/bin
 exec bash -s <<'BENCH'
 set -eu
@@ -18,6 +20,14 @@ run() {
     for ((i = 0; i < runs; i++)); do "$@" > /dev/null; done
     report "$name" $(( ($(micros) - start) / runs )) us
 }
+
+find /nix > /dev/null
+start=$(micros)
+entries=$(find /nix | wc -l)
+if [ $(($(micros) - start)) -gt 100000 ]; then
+    echo "a machine too slow to time" >&2
+    exit 77
+fi
 
 python3 - <<'LAYERS'
 import os
@@ -35,7 +45,6 @@ for dir, dirs, files in os.walk("/nix"):
 LAYERS
 cd /overlay-bench
 mkdir merged
-entries=$(find /nix | wc -l)
 layers=$(for n in {0..19}; do printf ":/overlay-bench/l$n/nix"; done)
 measure() {
     cold
