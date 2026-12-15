@@ -176,6 +176,22 @@ impl Expected {
         queue.expected.fetch_add(1, Ordering::Relaxed);
         Expected(current.task().clone())
     }
+
+    /// For the thread of `task`, unless it has ended.
+    pub fn by(task: &Arc<Task>) -> Option<Expected> {
+        let queue = &task.user()?.work;
+        let left = queue.left.lock();
+        if left.closed {
+            return None;
+        }
+        queue.expected.fetch_add(1, Ordering::Relaxed);
+        Some(Expected(task.clone()))
+    }
+
+    /// The thread.
+    pub fn task(&self) -> &Arc<Task> {
+        &self.0
+    }
 }
 
 impl Drop for Expected {

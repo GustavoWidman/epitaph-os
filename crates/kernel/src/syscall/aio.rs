@@ -268,6 +268,15 @@ impl Transfer {
         }
     }
 
+    /// Starts it as a worker does, which leaves the disk alone with a write.
+    /// What a read brings is the submitter's to take.
+    fn start_write(&self) -> Result<Option<Direct>> {
+        match self.is_write {
+            true => self.start(),
+            false => Ok(None),
+        }
+    }
+
     /// Makes it, waiting as it must.
     fn run(&self) -> Result {
         self.manner.run(|| match self.is_write {
@@ -307,8 +316,8 @@ fn transfer(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, is_write: bool) -> R
         manner,
         is_write,
     };
-    match transfer.start() {
-        Ok(Some(direct)) => Started::watch(reply, transfer, direct),
+    match sched::attempt(|| transfer.start()) {
+        Ok(Some(direct)) => Started::watch(reply, transfer, direct, Expected::new()),
         // The disk alone cannot do it, and the caller is not to wait.
         Ok(None) if transfer.file.direct_alignment().is_some() && !manner.nowait => {
             Handed::hand_in(reply, Task::Transfer(transfer));
@@ -322,17 +331,18 @@ fn transfer(reply: Reply, file: Arc<OpenFile>, iocb: &Iocb, is_write: bool) -> R
 /// A transfer between the disk and the kernel's memory.
 struct Started {
     transfer: Transfer,
+    /// The thread that submitted it.
     owner: Arc<sched::Task>,
     /// `None` once it is over.
     rest: IrqSpinLock<Option<(Direct, Reply, Expected)>>,
 }
 
 impl Started {
-    fn watch(reply: Reply, transfer: Transfer, direct: Direct) {
+    fn watch(reply: Reply, transfer: Transfer, direct: Direct, expected: Expected) {
         let started = Arc::new(Started {
             transfer,
-            owner: current().task().clone(),
-            rest: IrqSpinLock::new(Some((direct, reply, Expected::new()))),
+            owner: expected.task().clone(),
+            rest: IrqSpinLock::new(Some((direct, reply, expected))),
         });
         let watched = {
             let rest = started.rest.lock();
@@ -371,44 +381,44 @@ enum Task {
     Sync { file: Arc<OpenFile>, data: bool },
 }
 
-struct Handed {
-    task: Task,
-    reply: IrqSpinLock<Option<(Reply, Expected)>>,
-}
+struct Handed(IrqSpinLock<Option<(Task, Reply, Expected)>>);
 
 impl Handed {
     fn hand_in(reply: Reply, task: Task) {
-        let job = Arc::new(Handed {
+        let job = Arc::new(Handed(IrqSpinLock::new(Some((
             task,
-            reply: IrqSpinLock::new(Some((reply, Expected::new()))),
-        });
+            reply,
+            Expected::new(),
+        )))));
         let current = current();
         let workers = current.process().workers();
         workers.hand_in(Class::Bounded, Identity::own(), job);
-    }
-
-    fn end(&self, result: Result) {
-        let ended = self.reply.lock().take();
-        if let Some((reply, _expected)) = ended {
-            reply.send(result);
-        }
     }
 }
 
 impl Job for Handed {
     fn perform(self: Arc<Self>) {
-        let result = match &self.task {
-            Task::Transfer(transfer) => transfer.run(),
+        let Some((task, reply, expected)) = self.0.lock().take() else {
+            return;
+        };
+        let result = match task {
+            Task::Transfer(transfer) => match transfer.start_write() {
+                Ok(Some(direct)) => return Started::watch(reply, transfer, direct, expected),
+                Ok(None) => transfer.run(),
+                Err(err) => Err(err),
+            },
             Task::Sync { file, data } => file
                 .path()
-                .map_or(Ok(()), |path| path.inode().fsync(*data))
+                .map_or(Ok(()), |path| path.inode().fsync(data))
                 .map(|()| 0),
         };
-        self.end(result);
+        reply.send(result);
     }
 
     fn withdrawn(self: Arc<Self>) {
-        self.end(Err(Errno::ENOMEM));
+        if let Some((_, reply, _expected)) = self.0.lock().take() {
+            reply.send(Err(Errno::ENOMEM));
+        }
     }
 }
 
