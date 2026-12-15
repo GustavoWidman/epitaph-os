@@ -94,8 +94,10 @@ numbers! {
     reboot 169 142
     removexattr 197 14
     renameat2 316 276
+    rt_sigpending 127 136
     rt_sigprocmask 14 135
     rt_sigsuspend 130 133
+    rt_sigtimedwait 128 137
     sched_setaffinity 203 122
     seccomp 317 277
     set_mempolicy 238 237
@@ -119,6 +121,11 @@ numbers! {
     socket 41 198
     symlinkat 266 36
     tgkill 234 131
+    timer_create 222 107
+    timer_delete 226 111
+    timer_getoverrun 225 109
+    timer_gettime 224 108
+    timer_settime 223 110
     times 100 153
     truncate 76 45
     umount2 166 39
