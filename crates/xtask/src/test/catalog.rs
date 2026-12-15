@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 
 use super::expect::{self, Script};
-use crate::commands::{DEFAULT_CPUS, DEFAULT_MEMORY};
+use crate::commands::{DiskDevice, DEFAULT_CPUS, DEFAULT_MEMORY};
 use crate::platform::{ExceptionKind, Target};
 use crate::utils::workspace_root;
 
@@ -50,6 +50,11 @@ pub(crate) enum Image {
     /// writes a copy of its own, which the host checks with `e2fsck` and
     /// against what the tests say they wrote once the machine is off.
     Disk,
+    /// The disk image on a virtio-scsi disk, running the tests of
+    /// [`DEVICE_TESTS`].
+    Scsi,
+    /// The same on an NVMe namespace with 4 KiB logical blocks.
+    Nvme,
     /// The disk image on a small machine whose one program,
     /// `/libexec/pressure`, takes most of its memory and then writes and
     /// reads back a file larger than what is left.
@@ -63,11 +68,13 @@ pub(crate) enum Image {
 }
 
 impl Image {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
         Self::Disk,
+        Self::Scsi,
+        Self::Nvme,
         Self::Pressure,
         Self::Bench,
         Self::Default,
@@ -79,6 +86,8 @@ impl Image {
             Self::User => "user",
             Self::Nix => "nix",
             Self::Disk => "disk",
+            Self::Scsi => "scsi",
+            Self::Nvme => "nvme",
             Self::Pressure => "pressure",
             Self::Bench => "fsbench",
             Self::Default => "default",
@@ -96,6 +105,8 @@ impl Image {
             Self::User => Some("user"),
             Self::Nix => Some("nix"),
             Self::Disk => Some("disk"),
+            Self::Scsi => Some("scsi"),
+            Self::Nvme => Some("nvme"),
             Self::Pressure => Some("pressure"),
             Self::Bench => Some("fsbench"),
             Self::Default => None,
@@ -125,7 +136,7 @@ impl Image {
     /// unpacked. The disk image caches what it reads of its disk.
     pub(crate) fn memory(self) -> String {
         match self {
-            Self::Nix | Self::Disk | Self::Bench => "2G".to_string(),
+            Self::Nix | Self::Disk | Self::Scsi | Self::Nvme | Self::Bench => "2G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
         }
@@ -143,7 +154,23 @@ impl Image {
 
     /// Whether it boots from a copy of the data disk.
     pub(crate) fn uses_disk(self) -> bool {
-        matches!(self, Self::Disk | Self::Pressure | Self::Bench)
+        self.has_spare() || matches!(self, Self::Pressure | Self::Bench)
+    }
+
+    /// Whether the spare disk, with its bad blocks, comes before its data
+    /// disk.
+    pub(crate) fn has_spare(self) -> bool {
+        matches!(self, Self::Disk | Self::Scsi | Self::Nvme)
+    }
+
+    /// What its disks are attached as, unless the caller asks for another
+    /// device.
+    fn disk(self) -> DiskDevice {
+        match self {
+            Self::Scsi => DiskDevice::VirtioScsi,
+            Self::Nvme => DiskDevice::Nvme4k,
+            _ => DiskDevice::VirtioBlk,
+        }
     }
 
     /// The results the host adds once the machine is off, from its checks
@@ -151,6 +178,8 @@ impl Image {
     pub(crate) fn host_checks(self) -> &'static [&'static str] {
         match self {
             Self::Disk => &["disk::fsck", "disk::written", "disk::metadata"],
+            Self::Scsi => &["scsi::fsck", "scsi::written"],
+            Self::Nvme => &["nvme::fsck", "nvme::written"],
             Self::Pressure => &["pressure::fsck"],
             Self::Bench => &["fsbench::fsck"],
             _ => &[],
@@ -174,6 +203,19 @@ impl Image {
                     ("test-run", run),
                 ]
             }
+            Self::Scsi | Self::Nvme => {
+                let run: String = DEVICE_TESTS
+                    .iter()
+                    .map(|file| match file.strip_suffix(".sh") {
+                        Some(name) => format!("{name} /bin/sh /tests/{file}\n"),
+                        None => format!("{file} /tests/{file}\n"),
+                    })
+                    .collect();
+                vec![
+                    ("test-suite", format!("{}\n", self.as_str())),
+                    ("test-run", run),
+                ]
+            }
             Self::Pressure => vec![
                 ("test-suite", "pressure\n".to_string()),
                 (
@@ -191,10 +233,28 @@ impl Image {
     fn own_tests(self) -> Vec<String> {
         match self {
             Self::Pressure => vec![format!("pressure::{PRESSURE_TEST}")],
+            Self::Scsi | Self::Nvme => DEVICE_TESTS
+                .iter()
+                .map(|file| format!("{}::{}", self.as_str(), file.trim_end_matches(".sh")))
+                .collect(),
             _ => Vec::new(),
         }
     }
 }
+
+/// The files of the disk suite that depend on the disk's device, which the
+/// boots on other devices run too.
+const DEVICE_TESTS: [&str; 9] = [
+    "block_device.sh",
+    "block_ioctls",
+    "direct_io",
+    "disk_errors.sh",
+    "hashes.sh",
+    "mount.sh",
+    "sync_scope",
+    "write_data",
+    "write_sync",
+];
 
 /// Where the disk holds the scripts of `userspace/tests/fsbench`.
 pub(crate) const BENCH_DIR: &str = "/libexec/fsbench";
@@ -216,6 +276,7 @@ pub(crate) struct Crash {
     pub(crate) checker: Kernel,
     pub(crate) workload: Workload,
     pub(crate) seed: u64,
+    pub(crate) disk: DiskDevice,
 }
 
 /// What the writer of a crash test does until the kill.
@@ -241,19 +302,26 @@ impl Workload {
     }
 }
 
-/// The crash tests of each kernel pair and workload, by seed: each
+/// The crash tests of each kernel pair, workload and disk, by seed: each
 /// kernel's own crashes, each replaying the other's, and Linux's own as a
 /// baseline.
-const CRASHES: [(Kernel, Kernel, Workload, u64); 8] = [
-    (Kernel::Epitaph, Kernel::Epitaph, Workload::Mixed, 3),
-    (Kernel::Epitaph, Kernel::Epitaph, Workload::Journal, 2),
-    (Kernel::Epitaph, Kernel::Epitaph, Workload::Datasync, 2),
-    (Kernel::Epitaph, Kernel::Linux, Workload::Mixed, 2),
-    (Kernel::Epitaph, Kernel::Linux, Workload::Journal, 1),
-    (Kernel::Linux, Kernel::Epitaph, Workload::Mixed, 2),
-    (Kernel::Linux, Kernel::Epitaph, Workload::Journal, 1),
-    (Kernel::Linux, Kernel::Linux, Workload::Mixed, 1),
-];
+const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 10] = {
+    use DiskDevice::{Nvme, VirtioBlk, VirtioScsi};
+    use Kernel::{Epitaph, Linux};
+    use Workload::{Datasync, Journal, Mixed};
+    [
+        (Epitaph, Epitaph, Mixed, VirtioBlk, 3),
+        (Epitaph, Epitaph, Mixed, VirtioScsi, 1),
+        (Epitaph, Epitaph, Mixed, Nvme, 1),
+        (Epitaph, Epitaph, Journal, VirtioBlk, 2),
+        (Epitaph, Epitaph, Datasync, VirtioBlk, 2),
+        (Epitaph, Linux, Mixed, VirtioBlk, 2),
+        (Epitaph, Linux, Journal, VirtioBlk, 1),
+        (Linux, Epitaph, Mixed, VirtioBlk, 2),
+        (Linux, Epitaph, Journal, VirtioBlk, 1),
+        (Linux, Linux, Mixed, VirtioBlk, 1),
+    ]
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum BootKind {
@@ -269,6 +337,8 @@ pub(crate) struct Boot<'a> {
     pub(crate) target: Target,
     /// The machine's CPUs, as QEMU's `-smp` takes it.
     pub(crate) cpus: u32,
+    /// What its data disk, if any, is attached as.
+    pub(crate) disk: DiskDevice,
     pub(crate) kind: BootKind,
     /// The console scripts that drive it, in name order.
     pub(crate) scripts: Vec<&'a Script>,
@@ -277,18 +347,33 @@ pub(crate) struct Boot<'a> {
 }
 
 impl Boot<'_> {
+    /// Whether it boots from a copy of the data disk.
+    pub(crate) fn uses_disk(&self) -> bool {
+        match self.kind {
+            BootKind::Image(image) => image.uses_disk(),
+            BootKind::Exception(_) => false,
+            BootKind::Crash(_) => true,
+        }
+    }
+
     /// The result that says whether the boot itself went right.
     pub(crate) fn name(&self) -> String {
         match self.kind {
             BootKind::Image(image) => format!("boot::{}", image.as_str()),
             BootKind::Exception(kind) => format!("exception::{}", kind.as_str()),
-            BootKind::Crash(crash) => format!(
-                "crash::{}-{}::{}-{}",
-                crash.writer.as_str(),
-                crash.checker.as_str(),
-                crash.workload.as_str(),
-                crash.seed
-            ),
+            BootKind::Crash(crash) => {
+                let disk = match crash.disk {
+                    DiskDevice::VirtioBlk => String::new(),
+                    other => format!("{}::", other.as_str()),
+                };
+                format!(
+                    "crash::{}-{}::{disk}{}-{}",
+                    crash.writer.as_str(),
+                    crash.checker.as_str(),
+                    crash.workload.as_str(),
+                    crash.seed
+                )
+            }
         }
     }
 
@@ -314,6 +399,14 @@ impl Boot<'_> {
         match self.kind {
             BootKind::Crash(crash) => vec![crash.writer, crash.checker],
             _ => vec![self.kernel],
+        }
+    }
+
+    pub(crate) fn has_data_disk(&self) -> bool {
+        match self.kind {
+            BootKind::Image(image) => image.uses_disk(),
+            BootKind::Crash(_) => true,
+            BootKind::Exception(_) => false,
         }
     }
 
@@ -374,7 +467,7 @@ impl Suites {
             Image::Nix => &self.nix,
             Image::Disk => &self.disk,
             Image::Bench => &self.bench,
-            Image::Ktest | Image::Pressure | Image::Default => &[],
+            Image::Ktest | Image::Scsi | Image::Nvme | Image::Pressure | Image::Default => &[],
         }
     }
 }
@@ -448,12 +541,13 @@ pub(crate) fn boots<'a>(
                     kernel,
                     target,
                     cpus,
+                    disk: image.disk(),
                     kind: BootKind::Image(image),
                     scripts: scripts.clone(),
                     expected: expected.clone(),
                 }));
             }
-            for (writer, checker, workload, seeds) in CRASHES {
+            for (writer, checker, workload, disk, seeds) in CRASHES {
                 // A pair runs once, under Epitaph's name if it boots Epitaph.
                 let owner = if writer == Kernel::Epitaph || checker == Kernel::Epitaph {
                     Kernel::Epitaph
@@ -467,11 +561,13 @@ pub(crate) fn boots<'a>(
                     kernel,
                     target,
                     cpus: DEFAULT_CPUS,
+                    disk,
                     kind: BootKind::Crash(Crash {
                         writer,
                         checker,
                         workload,
                         seed,
+                        disk,
                     }),
                     scripts: Vec::new(),
                     expected: Vec::new(),
@@ -482,6 +578,7 @@ pub(crate) fn boots<'a>(
                     kernel,
                     target,
                     cpus: DEFAULT_CPUS,
+                    disk: DiskDevice::VirtioBlk,
                     kind: BootKind::Exception(kind),
                     scripts: Vec::new(),
                     expected: Vec::new(),

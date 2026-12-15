@@ -1,0 +1,103 @@
+//! The disk under the root through its device node: its logical and
+//! physical blocks, writes that cover neither a whole block nor one alone,
+//! and `BLKDISCARD`, which fails with `EINVAL` off the logical block and
+//! otherwise leaves zeros in its range and everything around it alone. The
+//! room between the partition and the backup GPT is what it discards.
+
+use std::ffi::{c_int, c_ulong};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+
+use cases::fail;
+use disk::device;
+use disk::written::{must, Rng};
+
+const BLKFLSBUF: c_ulong = 0x1261;
+const BLKSSZGET: c_ulong = 0x1268;
+const BLKDISCARD: c_ulong = 0x1277;
+const BLKPBSZGET: c_ulong = 0x127b;
+const BLKGETSIZE64: c_ulong = 0x8008_1272;
+const EINVAL: i32 = 22;
+
+/// The room after the partition, in which the backup GPT comes last.
+const TAIL: u64 = 1024 * 1024;
+/// What the test writes at the start of that room, and discards of it.
+const WRITTEN: usize = 256 * 1024;
+const DISCARDED: std::ops::Range<usize> = 64 * 1024..192 * 1024;
+
+extern "C" {
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+}
+
+fn call<T>(disk: &File, request: c_ulong, argument: &mut T) -> io::Result<()> {
+    // SAFETY: every request here takes a `T` at most this large, or none.
+    match unsafe { ioctl(disk.as_raw_fd(), request, argument as *mut T) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn get<T: Default>(disk: &File, request: c_ulong, what: &str) -> T {
+    let mut value = T::default();
+    must(call(disk, request, &mut value), what);
+    value
+}
+
+fn main() {
+    let number = device::whole(device::of("/"));
+    let path = format!("/dev/{}", device::name(number));
+    let disk = must(
+        OpenOptions::new().read(true).write(true).open(&path),
+        &format!("opening {path}"),
+    );
+    let logical: c_int = get(&disk, BLKSSZGET, "BLKSSZGET");
+    let physical: u32 = get(&disk, BLKPBSZGET, "BLKPBSZGET");
+    let want = device::logical_block();
+    if logical as usize != want || physical as usize != want {
+        fail(format!(
+            "{path} has logical blocks of {logical} and physical ones of {physical} bytes, not {want}"
+        ));
+    }
+
+    let size: u64 = get(&disk, BLKGETSIZE64, "BLKGETSIZE64");
+    let at = size - TAIL;
+    let mut rng = Rng(0x6469_7363_6172_6473);
+    let mut bytes = rng.bytes(WRITTEN);
+    must(disk.write_all_at(&bytes, at), "writing after the partition");
+    must(disk.sync_all(), "fsync of the disk");
+    for (offset, len) in [(700, 100), (4000, 700), (20_000, 10_000)] {
+        let piece = rng.bytes(len);
+        must(
+            disk.write_all_at(&piece, at + offset as u64),
+            "writing part of a block",
+        );
+        bytes[offset..offset + len].copy_from_slice(&piece);
+    }
+    must(disk.sync_all(), "fsync of the disk");
+
+    let start = at + DISCARDED.start as u64;
+    let len = DISCARDED.len() as u64;
+    match call(&disk, BLKDISCARD, &mut [start + 256, len]) {
+        Err(err) if err.raw_os_error() == Some(EINVAL) => {}
+        other => fail(format!(
+            "a discard off the block: {other:?}, EINVAL expected"
+        )),
+    }
+    let before = device::counters(number).discards;
+    must(call(&disk, BLKDISCARD, &mut [start, len]), "BLKDISCARD");
+    if device::counters(number).discards == before {
+        fail("BLKDISCARD sent the disk nothing");
+    }
+    bytes[DISCARDED].fill(0);
+    must(call(&disk, BLKFLSBUF, &mut 0u64), "BLKFLSBUF");
+    let mut back = vec![0; WRITTEN];
+    must(disk.read_exact_at(&mut back, at), "reading back");
+    if let Some(at) = back.iter().zip(&bytes).position(|(got, want)| got != want) {
+        fail(format!(
+            "byte {at} is {:#x} after the discard, not {:#x}",
+            back[at], bytes[at]
+        ));
+    }
+}

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use super::config::{layout, mtools_image_arg, ESP_OFFSET_BYTES};
-use super::gpt::write_gpt;
+use super::gpt::{write_gpt, Partition};
 use crate::utils::run_command;
 
 /// Creates a GPT image with one FAT ESP large enough for files of
@@ -23,13 +23,14 @@ pub(crate) fn create_fat_image(image_path: &Path, content_bytes: u64) -> Result<
         .map_err(|err| format!("failed to size {}: {err}", image_path.display()))?;
     drop(image);
 
-    write_gpt(
-        image_path,
-        "Epitaph ESP",
-        gpt::partition_types::EFI,
-        ESP_OFFSET_BYTES,
-        esp_end,
-    )?;
+    let esp = Partition {
+        name: "Epitaph ESP",
+        kind: gpt::partition_types::EFI,
+        start: ESP_OFFSET_BYTES,
+        end: esp_end,
+        guid: None,
+    };
+    write_gpt(image_path, 512, &esp)?;
 
     let mtools_image = mtools_image_arg(image_path)?;
     run_command(

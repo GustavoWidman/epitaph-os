@@ -3,13 +3,13 @@
 # stay as they were. /tmp is a tmpfs.
 fail() { echo "$*" >&2; exit 1; }
 
-grep -q '^/dev/vda1 / ext4 rw[, ]' /proc/mounts || fail "/proc/mounts has no read-write ext4 root on /dev/vda1: $(cat /proc/mounts)"
+grep -q '^/dev/[a-z0-9]*1 / ext4 rw[, ]' /proc/mounts || fail "/proc/mounts has no read-write ext4 root on a disk's first partition: $(cat /proc/mounts)"
 [ "$(stat -f -c %t /)" = ef53 ] || fail "statfs type of / is $(stat -f -c %t /)"
 
 dir=/mount-test
 mkdir $dir && echo kept > $dir/file || fail "cannot write the root"
 mount -o remount,ro / || fail "cannot remount the root read-only"
-grep -q '^/dev/vda1 / ext4 ro[, ]' /proc/mounts || fail "/proc/mounts has no read-only root after remounting"
+grep -q '^/dev/[a-z0-9]*1 / ext4 ro[, ]' /proc/mounts || fail "/proc/mounts has no read-only root after remounting"
 for change in "touch $dir/new" "mkdir $dir/new" "rm $dir/file" \
     "mv $dir/file $dir/moved" "ln -s file $dir/link" \
     "chmod 600 $dir/file" "sh -c 'echo x >> $dir/file'"; do

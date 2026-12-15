@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use regex::Regex;
 
-use crate::image::write_gpt;
+use crate::image::{write_gpt, Partition};
 use crate::initramfs::write_test_root;
 use crate::nix_store::Store;
 use crate::platform::Target;
@@ -35,6 +35,10 @@ const MIB: u64 = 1024 * 1024;
 /// Where the partition starts, and the room after it for the backup GPT.
 const GPT_BYTES: u64 = MIB;
 const BLOCK_SIZE: u64 = 4096;
+/// What a boot may name the root partition and its filesystem by.
+pub(crate) const ROOT_PARTUUID: &str = "6f4c2f5e-3a0b-4d7c-9b1e-0a5d5c1f7e21";
+pub(crate) const ROOT_UUID: &str = "b1d6f1a4-52c7-4c0e-8f43-9d2a6f0e7c35";
+pub(crate) const ROOT_LABEL: &str = "epitaph-root";
 /// Free space beyond what the files take, for the tests that write: a
 /// file larger than the memory of the pressure boot, the crash tests and
 /// the benchmarks.
@@ -155,18 +159,12 @@ pub(crate) fn build_disk(
     File::create(&image)
         .and_then(|file| file.set_len(disk_bytes))
         .map_err(|err| format!("failed to create {}: {err}", image.display()))?;
-    write_gpt(
-        &image,
-        "Epitaph root",
-        gpt::partition_types::LINUX_FS,
-        GPT_BYTES,
-        GPT_BYTES + fs_bytes,
-    )?;
+    write_table(&image, 512)?;
     let fs = format!("{}?offset={GPT_BYTES}", path_as_str(&image)?);
     run_command(
         Command::new("mke2fs")
             .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
-            .args(["-O", FEATURES])
+            .args(["-O", FEATURES, "-U", ROOT_UUID, "-L", ROOT_LABEL])
             .args(["-N", &(files + files / 4 + SPARE_INODES).to_string()])
             .args(["-E", &format!("offset={GPT_BYTES},root_owner=0:0")])
             .arg("-d")
@@ -198,6 +196,82 @@ pub(crate) fn build_disk(
     let _ = fs::remove_file(&staged);
     e2fsck(&fs, "-fn", &[0])?;
     Ok(image)
+}
+
+/// Writes the GPT of the disk at `image`, in logical blocks of `block`
+/// bytes, over any it has.
+pub(crate) fn write_table(image: &Path, block: u64) -> Result<(), String> {
+    let failed = |err| format!("failed to clear the GPT of {}: {err}", image.display());
+    let file = File::options().write(true).open(image).map_err(failed)?;
+    let len = file.metadata().map_err(failed)?.len();
+    let zeros = vec![0; GPT_BYTES as usize];
+    for at in [0, len - GPT_BYTES] {
+        file.write_all_at(&zeros, at).map_err(failed)?;
+    }
+    let root = Partition {
+        name: "Epitaph root",
+        kind: gpt::partition_types::LINUX_FS,
+        start: GPT_BYTES,
+        end: len - GPT_BYTES,
+        guid: Some(ROOT_PARTUUID),
+    };
+    write_gpt(image, block, &root)
+}
+
+/// The spare disk: an ext4 filesystem without a partition around it, in
+/// which `/bad-read` has a block that does not read and `/bad-write` one
+/// that does not write. Both are [`BAD_FILE_BLOCKS`] long, with the
+/// trouble in block [`BAD_BLOCK`]. The test `disk_errors` uses it.
+const SPARE_BYTES: u64 = 16 * MIB;
+const BAD_FILE_BLOCKS: u64 = 16;
+const BAD_BLOCK: usize = 9;
+
+pub(crate) fn spare_image_path(target: Target) -> PathBuf {
+    build_dir(target).join("spare.img")
+}
+
+/// The `blkdebug` configuration that fails the spare disk's bad blocks.
+pub(crate) fn spare_faults_path(target: Target) -> PathBuf {
+    build_dir(target).join("spare-faults.conf")
+}
+
+/// Builds the spare disk and its faults.
+pub(crate) fn build_spare(target: Target) -> Result<(), String> {
+    let image = spare_image_path(target);
+    let root = build_dir(target).join("spare-root");
+    remove_tree(&root)?;
+    fs::create_dir_all(&root)
+        .map_err(|err| format!("failed to create {}: {err}", root.display()))?;
+    let content = pattern((BAD_FILE_BLOCKS * BLOCK_SIZE) as usize);
+    for name in ["bad-read", "bad-write"] {
+        write_file(&root.join(name), &content)?;
+    }
+    let _ = fs::remove_file(&image);
+    run_command(
+        Command::new("mke2fs")
+            .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
+            .args(["-O", FEATURES, "-L", "spare", "-E", "root_owner=0:0", "-d"])
+            .arg(&root)
+            .arg(&image)
+            .arg(format!("{}k", SPARE_BYTES / 1024)),
+        &format!("make the ext4 filesystem of {}", image.display()),
+    )?;
+    remove_tree(&root)?;
+    let mut faults = String::new();
+    for (name, event) in [("bad-read", "read_aio"), ("bad-write", "write_aio")] {
+        let blocks = debugfs(path_as_str(&image)?, false, &format!("blocks /{name}\n"))?;
+        let block: u64 = blocks
+            .split_whitespace()
+            .filter_map(|block| block.parse().ok())
+            .nth(BAD_BLOCK)
+            .ok_or_else(|| format!("debugfs lists too few blocks of /{name}: {blocks}"))?;
+        let _ = writeln!(
+            faults,
+            "[inject-error]\nevent = \"{event}\"\nerrno = \"5\"\nsector = \"{}\"",
+            block * BLOCK_SIZE / 512
+        );
+    }
+    write_file(&spare_faults_path(target), faults.as_bytes())
 }
 
 /// The ext4 filesystem on the disk at `image`, as e2fsprogs takes it.

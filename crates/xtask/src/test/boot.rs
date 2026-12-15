@@ -15,12 +15,16 @@ use super::hang::{self, Description};
 use super::protocol::{self, End, Suite};
 use super::report::Raw;
 use crate::commands::{
-    linux_command, prepare_firmware_vars, prepare_runtime_image, qemu_command, run_exception_test,
-    scaled, spawn_stderr_reader, spawn_stdout_reader, QemuOutput, HEADLESS,
+    boot_disk_args, drive_args, linux_command, null_drive_args, prepare_firmware_vars,
+    prepare_runtime_image, qemu_command, run_exception_test, scaled, spawn_stderr_reader,
+    spawn_stdout_reader, DiskDevice, Drive, QemuOutput, HEADLESS,
 };
-use crate::disk::{self, disk_image_path};
+use crate::disk::{
+    self, disk_image_path, spare_faults_path, spare_image_path, ROOT_LABEL, ROOT_PARTUUID,
+    ROOT_UUID,
+};
 use crate::gdbstub::GdbSocket;
-use crate::platform::Target;
+use crate::image::set_kernel_options;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a machine may take to power off after its suite ends, and to
@@ -110,45 +114,62 @@ impl Session {
         };
         fs::create_dir_all(work_dir)
             .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
-        let data_disk = if image.uses_disk() {
-            let disk = copy_disk(boot.target, work_dir)?;
-            let etc = image.etc(&boot.expected);
+        let mut disks = Vec::new();
+        if image == Image::Ktest {
+            disks = null_drive_args();
+        }
+        if image.uses_disk() {
+            let disk = copy_disk(boot, work_dir)?;
+            let mut etc = image.etc(&boot.expected);
+            etc.push(("logical-block", format!("{}\n", boot.disk.logical_block())));
             let etc: Vec<(&str, &[u8])> = etc
                 .iter()
                 .map(|(name, text)| (*name, text.as_bytes()))
                 .collect();
             disk::set_etc(&disk, work_dir, &etc)?;
-            Some(disk)
-        } else {
-            None
-        };
-        Self::spawn(
-            boot.kernel,
-            boot,
-            data_disk.as_deref(),
-            &image.memory(),
-            work_dir,
-        )
+            let spare = work_dir.join("spare.img");
+            let faults = spare_faults_path(boot.target);
+            let mut drives = Vec::new();
+            if image.has_spare() {
+                copy(&spare_image_path(boot.target), &spare)?;
+                drives.push(Drive {
+                    id: "spare",
+                    image: &spare,
+                    faults: Some(&faults),
+                    boots: false,
+                });
+            }
+            drives.push(data_drive(&disk));
+            disks = drive_args(boot.disk, &drives)?;
+        }
+        Self::spawn(boot.kernel, boot, disks, &image.memory(), work_dir)
     }
 
-    /// Boots `kernel` with the image `boot` runs, and `data_disk` if any.
+    /// Boots `kernel` with the image `boot` runs, and the disks `disks`
+    /// attaches before its own.
     pub(super) fn spawn(
         kernel: Kernel,
         boot: &Boot,
-        data_disk: Option<&Path>,
+        mut disks: Vec<String>,
         memory: &str,
         work_dir: &Path,
     ) -> Result<Self, String> {
+        let root = boot.uses_disk().then(|| root_option(kernel, boot.disk));
         let mut command = match kernel {
             Kernel::Epitaph => {
                 let vars = prepare_firmware_vars(boot.target, work_dir)?;
-                let disk = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
-                qemu_command(boot.target, &vars, &disk, data_disk, memory, boot.cpus)?
+                let image = prepare_runtime_image(work_dir, &image_path(boot.target, boot.kind))?;
+                if let Some(root) = &root {
+                    set_kernel_options(boot.target, &image, root, work_dir)?;
+                }
+                disks.extend(boot_disk_args(boot.target, &image)?);
+                qemu_command(boot.target, &vars, &disks, memory, boot.cpus)?
             }
             Kernel::Linux => linux_command(
                 boot.target,
                 &initramfs_path(boot.target, kernel, boot.kind),
-                data_disk,
+                root.as_deref().unwrap_or_default(),
+                &disks,
                 memory,
                 boot.cpus,
             )?,
@@ -402,19 +423,50 @@ fn check_disk(image: Image, work_dir: &Path) -> Vec<Raw> {
 /// The disk image's file in a boot's work directory.
 const DISK: &str = "disk.img";
 
-/// A copy of the disk of `target` in `work_dir`, for one boot to write.
-/// `fs::copy` clones the file where the host filesystem can.
-pub(crate) fn copy_disk(target: Target, work_dir: &Path) -> Result<PathBuf, String> {
-    let from = disk_image_path(target);
-    let to = work_dir.join(DISK);
-    fs::copy(&from, &to).map_err(|err| {
+/// How the command line names the root partition. A machine's disks need
+/// not come up in the order they are attached in, on Linux above all, so it
+/// goes by what is on them. Between them the boots use each name Epitaph's
+/// `/init` takes. A boot without a data disk gets no `root=`, for which Linux
+/// would unpack the initramfs to a ramfs, which has no extended attributes,
+/// instead of a tmpfs.
+fn root_option(kernel: Kernel, disk: DiskDevice) -> String {
+    match (kernel, disk) {
+        (Kernel::Epitaph, DiskDevice::VirtioBlk) => format!("root=LABEL={ROOT_LABEL}"),
+        (Kernel::Epitaph, DiskDevice::VirtioScsi) => format!("root=PARTUUID={ROOT_PARTUUID}"),
+        _ => format!("root=UUID={ROOT_UUID}"),
+    }
+}
+
+/// The data disk at `image`.
+pub(super) fn data_drive(image: &Path) -> Drive<'_> {
+    Drive {
+        id: "data",
+        image,
+        faults: None,
+        boots: false,
+    }
+}
+
+/// A copy of the disk `boot` needs in `work_dir`, for it alone to write.
+pub(super) fn copy_disk(boot: &Boot, work_dir: &Path) -> Result<PathBuf, String> {
+    let disk = work_dir.join(DISK);
+    copy(&disk_image_path(boot.target), &disk)?;
+    if boot.disk.logical_block() != 512 {
+        disk::write_table(&disk, boot.disk.logical_block())?;
+    }
+    Ok(disk)
+}
+
+/// Copies `from` to `to`, which clones the file where the host filesystem
+/// can.
+fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    fs::copy(from, to).map(drop).map_err(|err| {
         format!(
             "failed to copy {} to {}: {err}",
             from.display(),
             to.display()
         )
-    })?;
-    Ok(to)
+    })
 }
 
 fn or_unreported(why: &str) -> &str {

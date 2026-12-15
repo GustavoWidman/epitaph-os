@@ -4,64 +4,72 @@ use std::path::Path;
 use gpt::disk::LogicalBlockSize;
 use gpt::partition_types::Type;
 
-const SECTOR_SIZE: u64 = 512;
+/// A partition to write into a GPT.
+pub(crate) struct Partition<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) kind: Type,
+    /// The bytes it covers, a whole number of logical blocks.
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    /// Its own GUID; a random one if not given.
+    pub(crate) guid: Option<&'a str>,
+}
 
-/// Writes a protective MBR and a GPT, primary and backup, to the image at
-/// `image_path`, with one partition named `name` of type `kind` over the
-/// bytes `start..end`, both multiples of the sector size.
+/// Writes a protective MBR and a GPT, primary and backup, that holds
+/// `partition` to the image at `image_path`, for a disk with logical blocks
+/// of `block` bytes: 512 or 4096.
 pub(crate) fn write_gpt(
     image_path: &Path,
-    name: &str,
-    kind: Type,
-    start: u64,
-    end: u64,
+    block: u64,
+    partition: &Partition,
 ) -> Result<(), String> {
+    let failed = |what: &str, err: &dyn std::fmt::Display| {
+        format!("failed to {what} {}: {err}", image_path.display())
+    };
     let mut image = OpenOptions::new()
         .read(true)
         .write(true)
         .open(image_path)
-        .map_err(|err| format!("failed to open {}: {err}", image_path.display()))?;
-    let image_size = image
-        .metadata()
-        .map_err(|err| format!("failed to stat {}: {err}", image_path.display()))?
-        .len();
+        .map_err(|err| failed("open", &err))?;
+    let image_size = image.metadata().map_err(|err| failed("stat", &err))?.len();
 
     let protective_mbr = gpt::mbr::ProtectiveMBR::with_lb_size(
-        u32::try_from((image_size / SECTOR_SIZE) - 1).unwrap_or(u32::MAX),
+        u32::try_from((image_size / block) - 1).unwrap_or(u32::MAX),
     );
-    protective_mbr.overwrite_lba0(&mut image).map_err(|err| {
-        format!(
-            "failed to write protective MBR to {}: {err}",
-            image_path.display()
-        )
-    })?;
+    protective_mbr
+        .overwrite_lba0(&mut image)
+        .map_err(|err| failed("write a protective MBR to", &err))?;
 
+    let block_size = match block {
+        512 => LogicalBlockSize::Lb512,
+        4096 => LogicalBlockSize::Lb4096,
+        _ => return Err(format!("no GPT has logical blocks of {block} bytes")),
+    };
     let mut disk = gpt::GptConfig::new()
         .writable(true)
-        .logical_block_size(LogicalBlockSize::Lb512)
+        .logical_block_size(block_size)
         .create_from_device(image, None)
-        .map_err(|err| {
-            format!(
-                "failed to initialize GPT for {}: {err}",
-                image_path.display()
-            )
-        })?;
-
+        .map_err(|err| failed("initialize the GPT of", &err))?;
     disk.add_partition_at(
-        name,
+        partition.name,
         1,
-        start / SECTOR_SIZE,
-        (end - start) / SECTOR_SIZE,
-        kind,
+        partition.start / block,
+        (partition.end - partition.start) / block,
+        partition.kind.clone(),
         0,
     )
-    .map_err(|err| {
-        format!(
-            "failed to add partition {name} to {}: {err}",
-            image_path.display()
-        )
-    })?;
+    .map_err(|err| failed("add a partition to", &err))?;
+    if let Some(guid) = partition.guid {
+        let mut partitions = disk.partitions().clone();
+        for partition in partitions.values_mut() {
+            partition.part_guid = guid
+                .parse()
+                .map_err(|err| failed("name the partition of", &err))?;
+        }
+        disk.update_partitions(partitions)
+            .map_err(|err| failed("name the partition of", &err))?;
+    }
     disk.write()
         .map(|_| ())
-        .map_err(|err| format!("failed to write GPT to {}: {err}", image_path.display()))
+        .map_err(|err| failed("write the GPT of", &err))
 }

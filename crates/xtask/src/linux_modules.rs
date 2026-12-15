@@ -1,6 +1,6 @@
 //! The Linux modules the disk boot loads before it mounts its disk: the PCI
-//! transport of virtio, the virtio block driver and ext4, with every module
-//! they depend on. A module the kernel has built in needs nothing.
+//! transport of virtio, the drivers of every disk a test boots from and
+//! ext4, with every module they depend on. A module the kernel has built in needs nothing.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,7 +11,14 @@ use crate::nix_store;
 use crate::platform::Target;
 use crate::utils::{path_as_str, required_env};
 
-const WANTED: [&str; 3] = ["virtio_pci", "virtio_blk", "ext4"];
+const WANTED: [&str; 6] = [
+    "virtio_pci",
+    "virtio_blk",
+    "virtio_scsi",
+    "sd_mod",
+    "nvme",
+    "ext4",
+];
 
 /// Fetches the modules of the Linux kernel of `target` and returns those the
 /// disk boot loads, decompressed, as `(file name, contents)`, named so that

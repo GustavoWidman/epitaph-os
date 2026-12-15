@@ -1,7 +1,7 @@
 //! `O_DIRECT` on the ext4 root: reads and writes of whole sectors go
 //! between the disk and the caller's memory, agree with the page cache both
 //! ways, and fail with `EINVAL` when the buffer, the offset or the length
-//! is not aligned to the disk's sector. Appends through several `O_APPEND`
+//! is not aligned to the disk's sector, its logical block. Appends through several `O_APPEND`
 //! descriptors at once all land. The files stay under
 //! `/written/direct` with a manifest xtask checks on the host.
 
@@ -14,7 +14,6 @@ use disk::device::{self, Aligned, O_DIRECT};
 use disk::written::{finish, must, write_new, Model, Rng, PAGE};
 
 const ROOT: &str = "/written/direct";
-const SECTOR: usize = 512;
 const EINVAL: i32 = 22;
 /// The sectors each thread appends.
 const APPENDS: usize = 64;
@@ -59,7 +58,7 @@ fn same(path: &str, got: &[u8], want: &[u8], when: &str) {
 
 /// A buffer, an offset or a length off the sector fails the whole call;
 /// one on the sector but not on the page works.
-fn misaligned(model: &mut Model, rng: &mut Rng) {
+fn misaligned(model: &mut Model, rng: &mut Rng, sector: usize) {
     let path = format!("{ROOT}/misaligned");
     write_new(model, path.clone(), rng.bytes(4 * PAGE));
     let file = open_direct(&path);
@@ -76,13 +75,17 @@ fn misaligned(model: &mut Model, rng: &mut Rng) {
         file.read_at(&mut buf[..100], 0),
         "a read of a length off the sector",
     );
+    einval(
+        file.read_at(&mut buf[..PAGE], sector as u64 / 2),
+        "a read half a sector in",
+    );
     let bytes = Aligned::from(&rng.bytes(2 * PAGE));
     einval(
         file.write_at(&bytes[1..=PAGE], 0),
         "a write from memory off the sector",
     );
     einval(
-        file.write_at(&bytes[..PAGE], 256),
+        file.write_at(&bytes[..PAGE], sector as u64 / 2),
         "a write at an offset off the sector",
     );
     // Linux may write the mapped blocks before the last sector of such a
@@ -100,18 +103,18 @@ fn misaligned(model: &mut Model, rng: &mut Rng) {
     );
 
     must(
-        file.write_all_at(&bytes[..SECTOR], 3 * SECTOR as u64),
+        file.write_all_at(&bytes[..sector], 3 * sector as u64),
         "a write of one sector",
     );
-    patch(model, &path, 3 * SECTOR, &bytes[..SECTOR]);
+    patch(model, &path, 3 * sector, &bytes[..sector]);
     must(
-        file.read_exact_at(&mut buf[..2 * SECTOR], SECTOR as u64),
+        file.read_exact_at(&mut buf[..2 * sector], sector as u64),
         "a read of two sectors",
     );
     same(
         &path,
-        &buf[..2 * SECTOR],
-        &model[&path][SECTOR..3 * SECTOR],
+        &buf[..2 * sector],
+        &model[&path][sector..3 * sector],
         "read by the sector",
     );
 }
@@ -192,7 +195,7 @@ fn reaches_disk(model: &mut Model, rng: &mut Rng) {
     let file = open_direct(&path);
     let disk = device::of(ROOT);
     let len = 16 * PAGE;
-    let sectors = (len / SECTOR) as u64;
+    let sectors = len as u64 / 512;
     let bytes = Aligned::from(&rng.bytes(len));
     let before = device::counters(disk);
     must(file.write_all_at(&bytes, 0), "a direct write");
@@ -219,7 +222,7 @@ fn reaches_disk(model: &mut Model, rng: &mut Rng) {
 
 /// Threads append sectors at once, each through its own descriptor: no
 /// append lands on another.
-fn appends(model: &mut Model) {
+fn appends(model: &mut Model, sector: usize) {
     let path = format!("{ROOT}/appended");
     must(File::create(&path), "creating the file to append to");
     let append = |byte: u8| {
@@ -230,9 +233,9 @@ fn appends(model: &mut Model) {
                 .open(&path),
             "opening to append with O_DIRECT",
         );
-        let sector = Aligned::from(&[byte; SECTOR]);
+        let bytes = Aligned::from(&vec![byte; sector]);
         for _ in 0..APPENDS {
-            must(file.write_all(&sector), "a direct append");
+            must(file.write_all(&bytes), "a direct append");
         }
     };
     let threads = b'a'..=b'h';
@@ -244,7 +247,7 @@ fn appends(model: &mut Model) {
     let data = must(fs::read(&path), "reading the appended file");
     for byte in threads {
         let found = data
-            .chunks(SECTOR)
+            .chunks(sector)
             .filter(|sector| sector.iter().all(|&b| b == byte))
             .count();
         if found != APPENDS {
@@ -261,9 +264,10 @@ fn main() {
     let mut rng = Rng(0x6469_7265_6374);
     let mut model = Model::new();
     must(fs::create_dir_all(ROOT), "creating /written/direct");
-    misaligned(&mut model, &mut rng);
+    let sector = device::logical_block();
+    misaligned(&mut model, &mut rng, sector);
     coherent(&mut model, &mut rng);
     reaches_disk(&mut model, &mut rng);
-    appends(&mut model);
+    appends(&mut model, sector);
     finish(&model, ROOT);
 }
