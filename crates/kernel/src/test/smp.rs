@@ -25,7 +25,7 @@ use crate::{
     percpu::{self, CpuSet},
     profile::Interrupted,
     sched, smp,
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, SpinLock},
     time,
 };
 
@@ -39,6 +39,7 @@ const NEW: u64 = 0x9e3_f4a3e;
 
 pub(super) const TESTS: &[Test] = &[
     ("every_cpu_up", every_cpu_up),
+    ("failed_try", failed_try),
     ("locked_counter", locked_counter),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
@@ -111,6 +112,17 @@ fn locked_counter() -> TestResult {
         total == threads as u64 * INCREMENTS,
         "increments under the lock were lost",
     )
+}
+
+/// A lock that is held stays so, whoever fails to take it.
+fn failed_try() -> TestResult {
+    let (plain, masking) = (SpinLock::new(()), IrqSpinLock::new(()));
+    let held = (plain.lock(), masking.lock());
+    let tries = || plain.try_lock().is_some() || masking.try_lock().is_some();
+    check(!tries() && !tries(), "a lock was taken twice")?;
+    drop(held);
+    let taken = plain.try_lock().is_some() && masking.try_lock().is_some();
+    check(taken, "a free lock could not be taken")
 }
 
 /// A kernel page that every other CPU reads, then points at another
