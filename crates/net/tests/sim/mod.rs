@@ -282,6 +282,8 @@ pub struct Net {
     /// The payload length and MSS of every super-segment split before the
     /// link.
     pub super_segments: Vec<(usize, usize)>,
+    /// The link takes super-segments whole, as a pair of `veth` does.
+    pub whole: bool,
 }
 
 pub mod tcp_trace {
@@ -318,6 +320,7 @@ impl Net {
             trace: Vec::new(),
             filter: None,
             super_segments: Vec::new(),
+            whole: false,
         }
     }
 
@@ -330,6 +333,10 @@ impl Net {
                 Some(mss) => {
                     let mss = usize::from(mss);
                     self.super_segments.push((packet.payload.len(), mss));
+                    if self.whole {
+                        segments.push(packet);
+                        continue;
+                    }
                     let split = gso::segment(&packet, mss);
                     segments.extend(split.expect("a TCP super-segment"));
                 }

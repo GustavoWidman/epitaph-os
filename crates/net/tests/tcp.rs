@@ -805,6 +805,50 @@ fn super_segments_through_a_lossy_link() {
     }
 }
 
+/// One acknowledgment answers a whole super-segment, and the window grows by
+/// what it covers: twofold every round trip at first, and after a loss by a
+/// segment.
+#[test]
+fn the_window_grows_by_what_is_acknowledged() {
+    let config = Config {
+        segment_limit: 64 << 10,
+        send_buffer: 1 << 20,
+        receive_buffer: 1 << 20,
+        ..config()
+    };
+    let mut net = Net::new(v4(1), v4(2), config, Faults::default(), 51);
+    net.whole = true;
+    let round_trip = net.delay * 2;
+    let (client, server) = handshake(&mut net);
+    let data = pattern(64 << 20, 52);
+    let (mut written, mut got) = (0, Vec::new());
+    let mut run = |net: &mut Net, trips: u32| {
+        let until = net.now + round_trip * trips;
+        net.run(round_trip * trips, |net| {
+            net.act(true, |host, now, out| {
+                host.write(now, client, &data, &mut written, out)
+            });
+            net.act(false, |host, now, out| {
+                host.read(now, server, &mut got, out)
+            });
+            net.now >= until
+        });
+        assert!(written < data.len());
+        net.a.conn(client).info(net.now).snd_cwnd
+    };
+    let start = run(&mut net, 1);
+    let grown = run(&mut net, 3);
+    assert!(grown >= 6 * start, "from {start} to {grown} in three trips");
+    let mut dropped = false;
+    net.filter = Some(Box::new(move |to_b, seen| {
+        to_b && seen.len > 0 && !core::mem::replace(&mut dropped, true)
+    }));
+    // Enough for the loss to be mended.
+    let before = run(&mut net, 10);
+    let after = run(&mut net, 20);
+    assert!((15..=25).contains(&(after - before)), "{before} to {after}");
+}
+
 /// Loopback's sizes: a 64 KiB MTU, 1 MiB buffers, and a reader that takes
 /// 64 KiB at a time while the writer keeps its queue full. The stream must
 /// move without a timer ever firing.

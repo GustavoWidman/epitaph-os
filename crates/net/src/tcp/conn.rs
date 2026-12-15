@@ -941,10 +941,12 @@ impl Connection {
             }
             None => {
                 self.dupacks = 0;
+                // An acknowledgment of a super-segment is one of each of its
+                // segments: double every round trip, then one segment more.
                 if self.cwnd < self.ssthresh {
-                    self.cwnd += acked.min(2 * self.mss);
+                    self.cwnd += acked;
                 } else {
-                    self.cwnd += (self.mss * self.mss / self.cwnd).max(1);
+                    self.cwnd += (self.mss * acked / self.cwnd).clamp(1, self.mss);
                 }
                 self.cwnd = self.cwnd.min(self.config.send_buffer.max(self.mss) * 2);
             }
@@ -995,11 +997,13 @@ impl Connection {
     }
 
     /// Retransmits the first hole at or after `from`: up to the next SACKed
-    /// range, or one segment when nothing past it was SACKed.
+    /// range, a super-segment at most, or one segment when nothing past it
+    /// was SACKed.
     fn retransmit_hole(&mut self, now: Instant, from: Seq, out: &mut impl Output) {
-        let (start, end) = match self.scoreboard.next_hole(from) {
-            Some(hole) => hole,
-            None if from == self.snd_una => (from, self.snd_max),
+        let limit = self.mss.max(self.config.segment_limit);
+        let (start, end, most) = match self.scoreboard.next_hole(from) {
+            Some((start, end)) => (start, end, limit),
+            None if from == self.snd_una => (from, self.snd_max, self.mss),
             None => return,
         };
         if start >= self.snd_max {
@@ -1007,8 +1011,9 @@ impl Connection {
         }
         let fin_at = self.fin_wanted.then_some(self.snd_end);
         let data_end = end.min(self.snd_end);
-        let length = data_end.since(start).min(self.mss);
-        let payload = self.send.payload(start.since(self.snd_una), length);
+        let length = data_end.since(start).min(most);
+        let mut payload = self.send.payload(start.since(self.snd_una), length);
+        payload.truncate(whole_segments(payload.len(), self.mss));
         let length = payload.len();
         let fin = fin_at.is_some_and(|fin| start + length == fin && fin < end);
         if length == 0 && !fin {
