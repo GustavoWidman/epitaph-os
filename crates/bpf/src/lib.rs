@@ -1,5 +1,5 @@
 //! Classic BPF: the little programs a process hands the kernel to judge
-//! its system calls with.
+//! its system calls and a socket's packets with.
 //!
 //! [`Program::for_packets`] and [`Program::for_seccomp`] check the raw
 //! instructions the way Linux does and decode them into a form that cannot
@@ -81,6 +81,38 @@ pub trait Data {
 
     /// The value at `offset`, or `None` if it does not lie within the data.
     fn load(&self, offset: u32, size: Size) -> Option<u32>;
+
+    /// What is known about the data besides its bytes. A program that asks
+    /// for what is not ends with 0.
+    fn ancillary(&self, _what: Ancillary) -> Option<u32> {
+        None
+    }
+}
+
+/// What a program may ask about a packet besides its bytes, with a load at
+/// an offset from `SKF_AD_OFF` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ancillary {
+    /// The ethertype the packet came with.
+    Protocol,
+    /// `PACKET_HOST` and its kin.
+    PacketType,
+    /// The index of the interface it passed.
+    Interface,
+}
+
+impl Ancillary {
+    /// `SKF_AD_OFF`.
+    const START: u32 = 0xffff_f000;
+
+    fn at(offset: u32) -> Option<Ancillary> {
+        match offset.checked_sub(Ancillary::START)? {
+            0 => Some(Ancillary::Protocol),
+            4 => Some(Ancillary::PacketType),
+            8 => Some(Ancillary::Interface),
+            _ => None,
+        }
+    }
 }
 
 /// A packet, whose values are in network order.
@@ -154,6 +186,7 @@ enum Test {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     LoadA(Size, u32),
+    LoadAncillary(Ancillary),
     /// At `X` plus the constant.
     LoadIndirect(Size, u32),
     /// `X` becomes the length of the IP header at the offset.
@@ -183,9 +216,21 @@ pub struct Program(Vec<Op>);
 
 impl Program {
     /// Checks a program that looks at packets, as `SO_ATTACH_FILTER` does.
-    /// Linux's loads of what is not in the packet are not there.
+    /// Of Linux's loads of what is not in the packet it has those of
+    /// [`Ancillary`] and refuses the others, so that a process learns that
+    /// it has to filter by itself.
     pub fn for_packets(raw: &[Instruction]) -> Result<Program, Refused> {
-        Program::check(raw)
+        let mut program = Program::check(raw)?;
+        for (at, op) in program.0.iter_mut().enumerate() {
+            match *op {
+                Op::LoadA(_, offset) if offset >= Ancillary::START => {
+                    let what = Ancillary::at(offset).ok_or(Refused::Load(at))?;
+                    *op = Op::LoadAncillary(what);
+                }
+                _ => {}
+            }
+        }
+        Ok(program)
     }
 
     /// Checks a program that looks at system calls: it loads only aligned
@@ -249,6 +294,7 @@ impl Program {
             at += 1;
             match op {
                 Op::LoadA(size, offset) => a = data.load(offset, size)?,
+                Op::LoadAncillary(what) => a = data.ancillary(what)?,
                 Op::LoadIndirect(size, offset) => a = data.load(x.checked_add(offset)?, size)?,
                 Op::LoadHeaderLength(offset) => {
                     x = (data.load(offset, Size::Byte)? & 0xf) * 4;
