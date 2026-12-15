@@ -422,7 +422,7 @@ fn create(thread: &Thread, name: &[u8], guarded: bool) -> Option<Arc<OpenFile>> 
     let caller = Caller {
         fs: &fs_context,
         files: &thread.files(),
-        cred: &cred,
+        cred: &Arc::new(cred),
     };
     let vfs = fs::vfs();
     if !guarded {
@@ -436,7 +436,7 @@ fn create(thread: &Thread, name: &[u8], guarded: bool) -> Option<Arc<OpenFile>> 
     let meta = file.path()?.metadata();
     let private = meta.file_type == FileType::Regular
         && meta.nlink == 1
-        && meta.uid == cred.fsuid
+        && meta.uid == caller.cred.fsuid
         && meta.perm & 0o677 == 0o600;
     private.then_some(file)
 }
