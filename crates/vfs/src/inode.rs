@@ -326,6 +326,9 @@ pub trait Inode: Any + Send + Sync {
 
     fn unmap_writable(&self) {}
 
+    /// An open file description that could write the file went away.
+    fn writer_closed(&self) {}
+
     /// Whether a shared mapping must call [`Inode::page_mkwrite`] before
     /// its first store to a page, because the file writes its pages back
     /// to a disk and must learn which ones changed. A file whose pages
