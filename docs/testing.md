@@ -12,6 +12,8 @@ nix develop -c cargo xtask test crash pressure         # power cuts and memory p
 nix develop -c cargo xtask test net --kernel linux     # the network card boot on Linux
 nix develop -c cargo xtask test fsbench --release      # ext4 write timings, only on request
 nix develop -c cargo xtask test fsbench --release --disk nvme
+nix develop -c cargo xtask test services nixos         # the service manager, and NixOS under it
+nix develop -c cargo xtask test nixos nixos-systemd --release  # time to nginx listening, next to systemd
 nix develop -c cargo xtask test user --cpus 1          # only the boots with one CPU
 nix develop -c cargo xtask test --list                 # what would run
 nix develop -c cargo xtask test --json build/results.json
@@ -28,9 +30,9 @@ nix develop -c cargo xtask test --json build/results.json
 | `--disk DEVICE` | none | Run only the boots with a data disk on virtio-blk, with the disk attached as `virtio-blk`, `virtio-scsi`, `nvme` or `nvme-4k` instead |
 | `--json PATH` | none | Write every result as JSON |
 | `--list` | | Print the boots and tests that would run, then exit |
-| `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
+| `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
-The `fsbench` and `hello` boots run only when a filter names them. A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter keeps the boots of every CPU count; `--cpus` narrows them.
+The `fsbench`, `hello` and `nixos-systemd` boots run only when a filter names them. A filter picks boots, not tests inside a boot: a boot runs everything it holds, and only the matching results are printed and counted. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 ## What runs
 
@@ -53,6 +55,9 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `store` | Epitaph, Linux | 4 | An ext4 root with nix, bash and coreutils from nixpkgs in its store, and the scripts of `userspace/tests/store`, which have nix evaluate, build, substitute and collect garbage. The machine has 2 GiB. |
 | `hello` | Epitaph, Linux | 4 | The store boot's disk with the compiler, the source and the nixpkgs derivation of GNU hello, which nix builds. Only on request. |
 | `fsbench` | Epitaph, Linux | 4 | The disk boot running the timings of `userspace/tests/fsbench`. Only on request. |
+| `services` | Epitaph, Linux | 4 | An initramfs whose `/init` is Epitaph's service manager, with the units of `userspace/tests/services/units`. One of them runs the scripts of `userspace/tests/services`, then the manager stops everything and powers off. |
+| `nixos` | Epitaph, Linux | 4 | The NixOS system of `nixos/` on an ext4 disk, under Epitaph's service manager; see [nixos.md](nixos.md). A service of it runs the scripts of `userspace/tests/nixos` once the system is up. The machine has 2 GiB. |
+| `nixos-systemd` | Linux | 4 | The same system under systemd, to compare times with. Only on request. |
 | `default` | Epitaph, Linux | 4 | The image a user boots, with the normal initramfs. Console scripts drive it, then xtask stops QEMU. |
 | `exception::<kind>` | Epitaph | 4 | The `probe` kernel. xtask patches a faulting instruction in through the QEMU gdbstub and checks the exception report. |
 
@@ -196,6 +201,16 @@ The dev shell names the store paths in `EPITAPH_STORE_X86_64` and `EPITAPH_STORE
 
 `EPITAPH_HELLO_X86_64` and `EPITAPH_HELLO_AARCH64` name the derivations, which entering the dev shell instantiates. Building the disk, `build/<arch>/hello.img`, fetches what they are built from out of the binary cache.
 
+### A service manager test
+
+A shell script `userspace/tests/services/<name>.sh` is the test `services::<name>`. It runs as part of `tests.service` on the machine the manager runs, acts on the units of `userspace/tests/services/units` through `systemctl` and `journalctl`, and shares the functions of `userspace/tests/services/lib`. `/usr/lib/epitaph/peer`, from `userspace/tests/services/src/peer.rs`, is what the units run where a shell cannot play the service: it takes sockets, sends notifications and looks at its own credentials. `services::shutdown` is xtask's: it checks that two ordered units said on the console that they stopped in the reverse of their order.
+
+What needs no kernel belongs in the host tests of the `unit` crate, `cargo test -p unit`: grammar, loading, transactions, the states of services, sockets, timers and paths, and the output of the tools. They drive the manager through the simulated world of `crates/unit/tests/common/world.rs`.
+
+### A NixOS test
+
+A shell script `userspace/tests/nixos/<name>.sh` is the test `nixos::<name>`, run by the `tests` service that `nixos/tests.nix` adds, with the system's own programs. What the tests need of the machine goes in `nixos/tests.nix`. After the boot, `nixos::fsck` has `e2fsck` look at the disk. `NIXOS_UNITS=$(nix build --no-link --print-out-paths .#nixos-aarch64)/etc/systemd/system cargo test -p unit --test nixos` loads every unit file of the system on the host; CI runs it for both arches.
+
 ### A disk test
 
 A shell script `userspace/tests/disk/<name>.sh` or a Rust program `userspace/tests/disk/src/bin/<name>.rs` is the test `disk::<name>`, run in the `disk` boot from the ext4 root. A test whose outcome depends on the device the disk is on also belongs in `DEVICE_TESTS` of `crates/xtask/src/test/catalog.rs`, which the `scsi` and `nvme` boots run as `scsi::<name>` and `nvme::<name>`; such a test takes the disk's name from `/proc/mounts` and its logical block from `/etc/logical-block`. The programs share the content of `/fixtures/random` through the `disk` crate. A test reads what it checks from `/etc/fixtures` or names it as xtask writes it in `crates/xtask/src/disk.rs`. `disk::bench_read`, `disk::bench_find`, `disk::bench_python` and `disk::random_reads` print `bench` lines like `nix::bench`, measured from a cold page cache, which they drop through `/proc/sys/vm/drop_caches`. `disk::bench_read` then times warm reads of the same file with `cat`, `dd bs=1M` and busybox `cat` (which uses `sendfile`), and `disk::bench_tmpfs` times a warm `dd bs=1M` of a 100 MiB file in `/tmp`.
@@ -242,6 +257,6 @@ Exception tests sit in `crates/xtask/src/commands/qemu/exception.rs` and `crates
 
 ## Timeouts
 
-A boot may run for 60 seconds, each of a crash test's two boots too, and the `user`, `disk` and `store` boots, which do the most, for 120. A userspace test may run for 10, one of the store's for 20, and a console may stay silent for 5 more than that while records are due. An `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its hosts are slow and emulate `aarch64`.
+A boot may run for 60 seconds, each of a crash test's two boots too, and the `user`, `disk`, `store` and `nixos` boots, which do the most, for 120. A userspace test may run for 10, one of the store's for 20, and a console may stay silent for 5 more than that while records are due, that of a `nixos` boot for 90. A machine has 20 seconds to power off once its suite has ended, and 60 under systemd. An `expect` waits 20 unless its script says otherwise. `EPITAPH_TIMEOUT_SCALE` multiplies all of them; CI sets it, because its hosts are slow and emulate `aarch64`.
 
 `EPITAPH_SHARED_HOST=1` tells the tests that the host's cores are shared, as on a CI runner with fewer cores than the boots it runs at once have vCPUs. xtask then puts `/etc/test-shared-host` in the test images, and a test that compares wall-clock times, such as `user::smp_speedup`, skips with its measurements instead of failing (`cases::shared_host`). CI sets it.

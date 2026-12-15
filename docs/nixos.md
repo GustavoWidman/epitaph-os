@@ -1,0 +1,75 @@
+# NixOS
+
+A NixOS configuration boots on Epitaph, and on Linux, under Epitaph's own service manager. The manager reads the unit files NixOS generated. NixOS itself is not patched: the manager goes in through the options `boot.systemdExecutable` and `systemd.package`.
+
+## The configuration
+
+| File | What it holds |
+| --- | --- |
+| `nixos/configuration.nix` | The machine the `nixos` boot runs: an ext4 root, OpenSSH and nginx. An ordinary module. |
+| `nixos/epitaph.nix` | Boots a configuration under Epitaph's service manager. Add it to any module list. |
+| `nixos/without-bus.nix` | Turns off logind, oomd and lingering users, which ask the service manager for things over D-Bus. `epitaph.nix` imports it. |
+| `nixos/tests.nix` | A user to log in as, and the service that runs the tests of `userspace/tests/nixos`. |
+| `nixos/host-builders.nix` | The packages of a Linux system, put together by the host that evaluates it. |
+
+The flake's `lib.nixos` evaluates any module list the same way, on any host:
+
+```nix
+(epitaph.lib.nixos {
+  system = "aarch64-darwin"; # the host
+  target = "aarch64-linux";
+  modules = [ ./my-machine.nix "${epitaph}/nixos/epitaph.nix" ];
+}).config.system.build.toplevel
+```
+
+The manager lives at `/usr/lib/epitaph/init`, outside the store, so a change to it does not change the system. `epitaph.nix` links `systemctl`, `journalctl`, `poweroff`, `reboot`, `halt`, `systemd-notify` and `systemd-tmpfiles` to it in a copy of the systemd package whose other programs are systemd's own.
+
+## No Linux builder
+
+A NixOS system is mostly packages, which the binary cache has, held together by files that exist only for one configuration: unit files, scripts and trees of links. `nixos/host-builders.nix` keeps every package the target's and runs the trivial builders, `writeText`, `runCommand`, `buildEnv` and the like, on the host. So macOS puts an `x86_64-linux` or `aarch64-linux` system together as well as Linux does, and xtask passes `--builders ''` so that nix asks nobody else.
+
+Two things are lost on a host that is not Linux. Checks that need a Linux program, such as `visudo`'s of the sudoers file, accept what they are given, and udev's hardware database is empty. A configuration that needs a package the cache does not have, or an overlay that changes one, still needs a builder of the target's kind.
+
+## The disk
+
+`cargo xtask test nixos` builds `build/<arch>/nixos.img`, a GPT disk with one ext4 partition. It holds the closure of the system under `/nix/store`, the system profile, `/init`, a link to the profile's, the manager under `/usr/lib/epitaph` and the tests. Activation makes the rest at boot, as on any NixOS machine.
+
+The disk carries no kernel. Epitaph starts from its EFI system partition and Linux by QEMU's `-kernel`, both with the disk boot's initramfs, which mounts the partition `root=` names and runs `switch_root` to `/init`. NixOS's stage 2 then activates the system and starts the service manager.
+
+## Booting and measuring
+
+```sh
+nix develop -c cargo xtask test nixos                       # Epitaph and Linux, both arches
+nix develop -c cargo xtask test nixos nixos-systemd --release  # with systemd on Linux beside them
+nix build .#nixos-aarch64                                   # the system alone
+```
+
+`nixos::nginx` prints `bench nixos_nginx_listening`, the time from the start of the kernel until nginx takes connections, which the `listening` service of the configuration notes. The `nixos-systemd` boot runs the same configuration and tests on Linux under systemd and runs only when a filter names it.
+
+Best and median of three runs with release kernels, one machine at a time with 4 CPUs under QEMU's emulator on an Apple M6:
+
+| Kernel | Service manager | aarch64 | x86_64 |
+| --- | --- | --- | --- |
+| Epitaph | Epitaph's | 1.5 s, 1.7 s | 1.8 s, 1.8 s |
+| Linux | Epitaph's | 9.6 s, 9.7 s | 3.9 s, 4.2 s |
+| Linux | systemd | 16.0 s, 16.2 s | 7.6 s, 7.7 s |
+
+The time includes mounting the root in the initramfs and NixOS's activation, which are the same for all three.
+
+## The service manager
+
+[architecture.md](architecture.md#the-service-manager) describes how it works. A setting it knows and does not apply is named once for each unit in the log, when the unit first starts, and by `systemctl status` in the line `Not applied`. For the units of this configuration that is mostly the sandboxing that needs namespaces:
+
+- files: `PrivateTmp`, `PrivateDevices`, `PrivateMounts`, `ProtectSystem`, `ProtectHome`, `ProtectProc`, `ProcSubset`, `ReadWritePaths`, `DevicePolicy`, `DeviceAllow`
+- kernel: `ProtectClock`, `ProtectControlGroups`, `ProtectHostname`, `ProtectKernelLogs`, `ProtectKernelModules`, `ProtectKernelTunables`
+- processes: `PrivateUsers`, `PrivateNetwork`, `RestrictNamespaces`, `RestrictAddressFamilies`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `MemoryDenyWriteExecute`, `IPAddressDeny`, `RemoveIPC`
+- resources: `TasksMax`, `MemoryPressureWatch`
+- logins and terminals: `PAMName`, `UtmpIdentifier`, `TTYVTDisallocate`
+- sockets and messages: `MaxConnectionsPerSource`, `PassSecurity`, `Timestamping`, `DeferTrigger`, `CoredumpReceive`
+
+`cargo test -p unit --test nixos` with `NIXOS_UNITS` set to the `etc/systemd/system` of a built system loads every unit file in it, fails on a key the manager does not know, and prints those it does not apply.
+
+## What does not work
+
+- There is no D-Bus interface, so services of `Type=dbus` do not load, and programs that start units over the bus, such as logind, cannot.
+- There are no user managers (`user@.service`), and the only generators are those for `/etc/fstab` and gettys.
