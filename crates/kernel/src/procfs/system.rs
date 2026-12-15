@@ -29,7 +29,7 @@ use crate::{
     mm::{self, user::layout},
     namespace::{Clock, Net, UtsNs},
     netdev, percpu,
-    process::{self, pid::PID_MAX, trace::access},
+    process::{self, coredump, pid::PID_MAX, trace::access},
     random::{self, NEEDED},
     sched,
     sync::IrqSpinLock,
@@ -164,6 +164,13 @@ static SYS_FS: Table = Table {
         ("inotify", Entry::Dir(&SYS_FS_INOTIFY)),
         ("mqueue", Entry::Dir(&SYS_FS_MQUEUE)),
         ("nr_open", Entry::File(|| line(1 << 20))),
+        (
+            "suid_dumpable",
+            Entry::Control(
+                || line(coredump::guard().into()),
+                |text| coredump::set_guard(number(text)?),
+            ),
+        ),
     ],
 };
 
@@ -224,6 +231,33 @@ static SYS_KERNEL: Table = Table {
     id: 4,
     entries: &[
         ("cap_last_cap", Entry::File(|| line(40))),
+        (
+            "core_pattern",
+            Entry::Control(
+                || text(&String::from_utf8_lossy(&coredump::pattern())),
+                |text| {
+                    coredump::set_pattern(text);
+                    Ok(())
+                },
+            ),
+        ),
+        (
+            "core_pipe_limit",
+            Entry::Control(
+                || limit(&coredump::PIPE_LIMIT),
+                |text| set_limit(&coredump::PIPE_LIMIT, text),
+            ),
+        ),
+        (
+            "core_uses_pid",
+            Entry::Control(
+                || line(coredump::USES_PID.load(Ordering::Relaxed).into()),
+                |text| {
+                    coredump::USES_PID.store(number(text)? != 0, Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+        ),
         (
             "dmesg_restrict",
             Entry::Control(|| limit(&log::RESTRICTED), set_dmesg_restrict),
@@ -448,18 +482,27 @@ fn limit(limit: &AtomicU32) -> String {
     line(limit.load(Ordering::Relaxed).into())
 }
 
-/// Sets `limit` to the number in `text`, which Linux keeps in an `int`.
+/// Sets `limit` to the number in `text`.
 fn set_limit(limit: &AtomicU32, text: &[u8]) -> vfs::Result<()> {
     set_within(limit, 0..=i32::MAX as u32, text)
 }
 
 /// Sets `limit` to the number in `text`, which has to be in `range`.
 fn set_within(limit: &AtomicU32, range: RangeInclusive<u32>, text: &[u8]) -> vfs::Result<()> {
+    let number = number(text)?;
+    if !range.contains(&number) {
+        return Err(abi::Errno::EINVAL);
+    }
+    limit.store(number, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The number in `text`, which Linux keeps in an `int` that is not negative.
+fn number(text: &[u8]) -> vfs::Result<u32> {
     let number = core::str::from_utf8(text).ok().map(str::trim);
     let number = number.and_then(|number| number.parse::<u32>().ok());
-    let number = number.filter(|number| range.contains(number));
-    limit.store(number.ok_or(abi::Errno::EINVAL)?, Ordering::Relaxed);
-    Ok(())
+    let number = number.filter(|&number| number <= i32::MAX as u32);
+    number.ok_or(abi::Errno::EINVAL)
 }
 
 /// The group that may make rings where others may not, -1 for none.

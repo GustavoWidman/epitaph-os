@@ -18,7 +18,8 @@ use landlock::Scope;
 use vfs::PollEvents;
 
 use super::{
-    current, exit, timers::Shot, trace, Life, Notice, Pid, Process, Thread, NSIG, SS_DISABLE,
+    coredump, current, exit, timers::Shot, trace, Life, Notice, Pid, Process, Thread, NSIG,
+    SS_DISABLE,
 };
 use crate::{
     arch::{CurrentArch, SignalDelivery, TrapFrame, User, UserFrame},
@@ -510,6 +511,11 @@ fn generate(
     {
         let mut state = process.state.lock();
         if matches!(state.life, Life::Exiting(_) | Life::Zombie(_)) {
+            if let (Signal::SIGKILL, Some(dump)) = (signal, &mut state.dump) {
+                dump.kill();
+                drop(state);
+                wake_all(process);
+            }
             return Ok(Fate::Ignored);
         }
         if signal == Signal::SIGKILL {
@@ -752,10 +758,11 @@ pub fn has_arrived() -> bool {
         return true;
     }
     let process = thread.process();
-    if process.detains(thread) || process.membership().freezing() || thread.trace().is_due() {
-        return true;
-    }
-    deliverable(thread)
+    let interrupted = process.detains(thread)
+        || process.membership().freezing()
+        || thread.trace().is_due()
+        || deliverable(thread);
+    interrupted && !coredump::goes_on(thread)
 }
 
 /// Whether a signal is pending that `thread` does not block.
@@ -921,13 +928,19 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
                 if SYNCHRONOUS & bit(signal) != 0 {
                     report_fault(frame, process, signal, &info);
                 }
-                let core = core && process.dumps_core();
+                trace::show_restart(thread, frame, restart.take());
+                let core = core && coredump::dump(current.task(), frame, &info);
                 return Outcome::ExitGroup(super::ExitStatus::Killed { signal, core });
             }
             Action::Handler(action) => {
                 finish_restart(frame, restart.take(), Some(action.sa_flags));
                 if run_handler(frame, thread, process, info, action).is_err() {
-                    return Outcome::ExitGroup(SEGV_KILL);
+                    let info = self::info(Signal::SIGSEGV, SI_KERNEL);
+                    let core = coredump::dump(current.task(), frame, &info);
+                    return Outcome::ExitGroup(super::ExitStatus::Killed {
+                        signal: Signal::SIGSEGV,
+                        core,
+                    });
                 }
                 trace::enter_handler(current.task(), frame);
                 return Outcome::Continue;
@@ -939,11 +952,13 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
     Outcome::Continue
 }
 
-/// How a process ends when it cannot take a signal it must take.
-const SEGV_KILL: super::ExitStatus = super::ExitStatus::Killed {
-    signal: Signal::SIGSEGV,
-    core: true,
-};
+/// Ends the process of the calling thread, which came to the kernel with
+/// `frame`, for the signal in `info`, whatever it would do about the signal.
+pub(crate) fn die(frame: &TrapFrame, info: Siginfo) -> ! {
+    let core = coredump::dump(current().task(), frame, &info);
+    let signal = signal_of(&info);
+    exit::exit_group(super::ExitStatus::Killed { signal, core })
+}
 
 /// Restarts the interrupted system call or has it fail with `EINTR`, given
 /// the flags of the handler about to run, if any.
@@ -1047,7 +1062,7 @@ fn run_handler(
 pub fn sigreturn(frame: &mut TrapFrame) -> u64 {
     match restore_frame(frame) {
         Ok(value) => value,
-        Err(()) => exit::exit_group(SEGV_KILL),
+        Err(()) => die(frame, info(Signal::SIGSEGV, SI_KERNEL)),
     }
 }
 
@@ -1096,7 +1111,10 @@ pub fn valid_altstack(stack: SigaltStack) -> Option<SigaltStack> {
 /// nothing, as its tracer had no time to keep the signal from it.
 fn stop(thread: &Thread, caller: &Arc<Task>, signal: Signal, continues: u64) {
     let process = thread.process();
-    if thread.exit_requested.load(core::sync::atomic::Ordering::Acquire) {
+    if thread
+        .exit_requested
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
         return;
     }
     let first = {

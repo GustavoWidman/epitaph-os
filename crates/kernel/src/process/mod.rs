@@ -15,6 +15,7 @@
 pub mod alarm;
 mod clone;
 mod compare;
+pub mod coredump;
 pub mod cputime;
 mod cred;
 mod exec;
@@ -34,6 +35,7 @@ pub mod work;
 pub mod workers;
 
 use alloc::{
+    boxed::Box,
     collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
@@ -369,6 +371,8 @@ struct State {
     lingering: Vec<Pid>,
     /// Every thread has ended.
     over: bool,
+    /// The process dumps core.
+    dump: Option<Box<coredump::Dump>>,
 }
 
 struct Family {
@@ -485,10 +489,8 @@ pub struct Controls {
     pub death_signal: AtomicU32,
     /// Whether the orphans below the process come to it rather than to init.
     pub subreaper: AtomicBool,
-    /// Whether the process could not dump core, so that only
-    /// `CAP_SYS_PTRACE` lets another look into it: `PR_SET_DUMPABLE` says
-    /// so, and so does a change of who it acts as.
-    pub undumpable: AtomicBool,
+    /// Whether the process dumps core and what goes into it.
+    pub core: coredump::Choice,
     /// What `personality` sets besides the ABI, which is that of the
     /// program.
     pub persona: AtomicU32,
@@ -548,6 +550,7 @@ impl Process {
                 tracer: None,
                 lingering: Vec::new(),
                 over: false,
+                dump: None,
             }),
             pending: IrqSpinLock::new(Pending::default()),
             child_events: WaitQueue::new(),
@@ -733,6 +736,11 @@ impl Process {
             Life::Exiting(status) | Life::Zombie(status) => Some(status),
             Life::Running | Life::Stopped(_) => None,
         }
+    }
+
+    /// Whether its core dump is being written.
+    pub fn dumps_core(&self) -> bool {
+        self.state.lock().dump.is_some()
     }
 
     /// Whether the parent has reaped the process, so that its pid no

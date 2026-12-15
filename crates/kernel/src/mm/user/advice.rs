@@ -244,6 +244,18 @@ impl AddressSpace {
         });
     }
 
+    /// For each page of `range`, which lies in one mapping, whether a core
+    /// dump has something to read there: what is in memory, and all of a
+    /// file.
+    pub fn dumpable_pages(&self, range: Range<u64>, pages: &mut Vec<u8>) {
+        let first = pages.len();
+        self.in_memory(range.clone(), pages);
+        let object = self.object_pages(&range);
+        if object.is_some_and(|(object, _)| object.file().is_some()) {
+            pages[first..].fill(1);
+        }
+    }
+
     /// The object behind `range`, which lies in one mapping, and which of
     /// its pages are there.
     pub fn object_pages(&self, range: &Range<u64>) -> Option<(Arc<dyn MemoryObject>, Range<u64>)> {

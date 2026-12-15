@@ -6,9 +6,10 @@ use cred::{Cred, Executed, FileCaps, UserNs, FILE_CAPS_XATTR};
 use vfs::{Access, Caller, OpenFile, Path, S_ISGID, S_ISUID};
 
 use super::{
+    coredump::Dumpable,
     current,
     signal::{self, SI_KERNEL, SI_USER},
-    trace, work, Current, Mm, Pid, Process, Thread,
+    trace, work, Current, Life, Mm, Pid, Process, Thread,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -44,7 +45,7 @@ pub fn execve(
     let current = current();
     let thread = current.thread();
     let process = thread.process();
-    end_other_threads(process, current.task());
+    end_other_threads(process, current.task())?;
     let old_tid = trace::tracer_ns(thread).map_or(0, |ns| ns.shown(thread.tid()));
     if thread.tid() != process.pid() {
         trace::forget_leader(process);
@@ -64,10 +65,10 @@ pub fn execve(
         return Err(Errno::EPERM);
     }
     let dumpable = readable && !gained && old.euid == old.uid && old.egid == old.gid;
-    process
-        .controls
-        .undumpable
-        .store(!dumpable, Ordering::Relaxed);
+    match dumpable {
+        true => process.controls.core.set_dumpable(Dumpable::ToUser),
+        false => process.controls.core.guard(),
+    }
     if gained || secure {
         process.controls.death_signal.store(0, Ordering::Relaxed);
         process.controls.persona.store(0, Ordering::Relaxed);
@@ -367,8 +368,8 @@ fn shares_fs_with(thread: &Thread, which: impl Fn(&Process) -> bool) -> bool {
 
 /// Ends every other thread of `process` and waits until they are gone, so
 /// the new image starts with the caller alone. That takes the tracer of one
-/// to collect it, unless the process is killed.
-fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) {
+/// to collect it. `EAGAIN` if the process itself ends first.
+fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) -> Result<(), Errno> {
     process.with_threads(|threads| {
         for task in threads.iter().filter(|task| !Arc::ptr_eq(task, caller)) {
             if let Some(thread) = task.user() {
@@ -377,13 +378,14 @@ fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) {
         }
     });
     signal::wake_others(process, caller);
-    let alone = || {
-        process.with_threads(|threads| threads.len()) == 1
-            && (!process.has_lingering_threads() || signal::is_ending(process))
-    };
-    process
-        .thread_exited
-        .wait_until(|| alone().then_some(()));
+    let alone =
+        || process.with_threads(|threads| threads.len()) == 1 && !process.has_lingering_threads();
+    process.thread_exited.wait_until(|| {
+        if matches!(process.life(), Life::Exiting(_)) {
+            return Some(Err(Errno::EAGAIN));
+        }
+        alone().then_some(Ok(()))
+    })
 }
 
 /// An open file `exec` reads its image from.

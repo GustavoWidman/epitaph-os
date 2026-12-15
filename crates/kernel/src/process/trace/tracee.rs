@@ -216,6 +216,17 @@ fn show_call(
     answer
 }
 
+/// Has `frame` say how the call that a signal interrupted would go on.
+pub(in crate::process) fn show_restart(
+    thread: &Thread,
+    frame: &mut TrapFrame,
+    restart: Option<Restart>,
+) {
+    if let Some(code) = restart.and_then(|restart| code_of(thread, restart)) {
+        frame.show_restart(code);
+    }
+}
+
 fn code_of(thread: &Thread, restart: Restart) -> Option<RestartCode> {
     match restart {
         Restart::Sys => Some(RestartCode::Sys),

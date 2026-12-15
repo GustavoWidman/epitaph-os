@@ -6,9 +6,13 @@ use alloc::{format, string::ToString, vec, vec::Vec};
 /// What the specifiers stand for.
 #[derive(Clone, Copy, Debug)]
 pub struct Facts<'a> {
+    /// The process, by its number in its own pid namespace, `%p`, and in the
+    /// initial one, `%P`.
     pub pid: i32,
-    /// The thread that took the signal, `%i`.
+    pub global_pid: i32,
+    /// The same of the thread that took the signal, `%i` and `%I`.
     pub tid: i32,
+    pub global_tid: i32,
     pub uid: u32,
     pub gid: u32,
     /// What `PR_GET_DUMPABLE` says, `%d`.
@@ -99,11 +103,13 @@ fn expand(text: &[u8], facts: &Facts, out: &mut Vec<u8>) -> bool {
         };
         match bytes.next() {
             Some(b'%') => out.push(b'%'),
-            Some(b'p' | b'P') => {
+            Some(b'p') => {
                 names_pid = true;
                 number(out, facts.pid as u64);
             }
-            Some(b'i' | b'I') => number(out, facts.tid as u64),
+            Some(b'P') => number(out, facts.global_pid as u64),
+            Some(b'i') => number(out, facts.tid as u64),
+            Some(b'I') => number(out, facts.global_tid as u64),
             Some(b'u') => number(out, facts.uid.into()),
             Some(b'g') => number(out, facts.gid.into()),
             Some(b'd') => number(out, facts.dumpable.into()),
@@ -150,7 +156,9 @@ mod tests {
 
     const FACTS: Facts = Facts {
         pid: 12,
+        global_pid: 112,
         tid: 13,
+        global_tid: 113,
         uid: 1000,
         gid: 100,
         dumpable: 1,
@@ -177,7 +185,7 @@ mod tests {
     fn every_specifier_stands_for_its_fact() {
         names(
             "/tmp/%p-%P-%i-%I-%u-%g-%d-%s-%t-%C",
-            "/tmp/12-12-13-13-1000-100-1-11-1700000000-3",
+            "/tmp/12-112-13-113-1000-100-1-11-1700000000-3",
         );
         names("%h.%e.%f.%E", "nix.a thread.a.out.!bin!a.out");
         names("%c", "18446744073709551615");
@@ -194,6 +202,7 @@ mod tests {
         assert_eq!(expand("core", true), file("core.12"));
         assert_eq!(expand("core-%p", true), file("core-12"));
         assert_eq!(expand("core-%i", true), file("core-13.12"));
+        assert_eq!(expand("core-%P", true), file("core-112.12"));
         assert_eq!(expand("", false), file(""));
     }
 

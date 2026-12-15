@@ -11,7 +11,7 @@ use abi::Errno;
 use cred::{Capability, Cred, UserNs};
 use landlock::Domain;
 
-use super::{current, Process, Thread};
+use super::{coredump::Dumpable, current, Process, Thread};
 use crate::sync::IrqSpinLock;
 
 /// Where a thread or a process has its credentials.
@@ -127,7 +127,7 @@ pub fn change_cred<T>(change: impl FnOnce(&mut Cred) -> Result<T, Errno>) -> Res
         // Others who were the process's user may no longer look into it,
         // and its parent may no longer have a signal sent to it.
         let controls = &thread.process().controls;
-        controls.undumpable.store(true, Ordering::Relaxed);
+        controls.core.guard();
         controls.death_signal.store(0, Ordering::Relaxed);
     }
     thread.set_cred(new);
@@ -265,7 +265,7 @@ impl Process {
 
     /// Whether others of the process's user may look into it.
     pub fn dumpable(&self) -> bool {
-        !self.controls.undumpable.load(Ordering::Relaxed)
+        self.controls.core.dumpable() == Dumpable::ToUser
     }
 
     /// The user and group that own what may not be dumped of the process:

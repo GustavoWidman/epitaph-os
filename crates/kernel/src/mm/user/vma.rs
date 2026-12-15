@@ -27,6 +27,10 @@ impl Protection {
         Self((prot.0 & 7) as u8)
     }
 
+    pub const fn to_prot(self) -> u8 {
+        self.0
+    }
+
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }

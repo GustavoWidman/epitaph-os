@@ -12,7 +12,7 @@ use vfs::PollEvents;
 
 use super::{
     alarm::Setting,
-    current, release,
+    coredump, current, release,
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
     trace, work, ExitStatus, Life, Pid, Process,
 };
@@ -21,18 +21,23 @@ use crate::{futex, log, mm::user, sched, terminal::job, uring};
 /// `exit_group`: ends every thread of the calling process. The process
 /// ends with `status` unless it is already ending with another.
 pub fn exit_group(status: ExitStatus) -> ! {
-    {
+    let status = {
         let current = current();
         let process = current.process();
-        {
+        let status = {
             let mut state = process.state.lock();
-            if !matches!(state.life, Life::Exiting(_) | Life::Zombie(_)) {
-                state.life = Life::Exiting(status);
+            match state.life {
+                Life::Exiting(status) | Life::Zombie(status) => status,
+                _ => {
+                    state.life = Life::Exiting(status);
+                    status
+                }
             }
-        }
+        };
         process.resumed.wake_all();
         signal::wake_others(process, current.task());
-    }
+        status
+    };
     exit_thread(status)
 }
 
@@ -47,6 +52,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         let current = current();
         let thread = current.thread();
         let process = thread.process().clone();
+        coredump::park(current.task());
         trace::exit_event(current.task(), status);
         let mm = thread.resources.lock().mm.clone();
         let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);

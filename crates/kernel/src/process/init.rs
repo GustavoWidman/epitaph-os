@@ -3,14 +3,15 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use abi::{OpenFlags, AT_FDCWD};
+use abi::{Errno, OpenFlags, AT_FDCWD};
 use cred::{Cred, UserNs};
 use vfs::{Caller, FdTable, FsContext};
 
 use super::{
-    exit_thread, limits, pid, work, Birth, Counted, ExitStatus, Group, Process, Resources,
-    SignalHandlers, Thread, ThreadSignals, NO_ALTSTACK,
+    exit_thread, limits, pid, work, Birth, Completion, Counted, ExitStatus, Group, Process,
+    Resources, SignalHandlers, Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, User},
@@ -70,7 +71,7 @@ pub(crate) fn orphan(
     files: Arc<FdTable>,
     fs: Arc<FsContext>,
     namespaces: Arc<Namespaces>,
-    body: fn(),
+    body: impl FnOnce() + Send + 'static,
 ) -> Result<(Arc<Process>, Arc<Task>), MapError> {
     let pid = number.get();
     let birth = Birth {
@@ -102,13 +103,60 @@ pub(crate) fn orphan(
 }
 
 fn run_init() {
+    execute(vec![INIT_PATH.to_vec()], &INIT_ENV, |result| {
+        if let Err(err) = result {
+            log!(Emergency, "Epitaph init failed: cannot run /init: {err:?}");
+        }
+    })
+}
+
+/// Runs the program that `arguments` name, as a child of nobody's that is
+/// root's. `prepare` runs in the new process before that. Returns once the
+/// program runs, or `false` if it does not.
+pub(super) fn run_program(
+    arguments: Vec<Vec<u8>>,
+    files: Arc<FdTable>,
+    (fs, namespaces): (Arc<FsContext>, Arc<Namespaces>),
+    prepare: impl FnOnce(&Process) + Send + 'static,
+) -> bool {
+    let Ok(number) = pid::allocate() else {
+        return false;
+    };
+    let started = Completion::new();
+    let runs = Arc::new(AtomicBool::new(false));
+    let (tell, result) = (started.clone(), runs.clone());
+    let made = orphan(&number, files, fs, namespaces, move || {
+        prepare(super::current().process());
+        execute(arguments, &[], move |ran| {
+            result.store(ran.is_ok(), Ordering::Release);
+            tell.complete();
+        })
+    });
+    let Ok((process, task)) = made else {
+        return false;
+    };
+    process.publish();
+    process.threads.lock().push(task.clone());
+    drop(process);
+    sched::wake(&task);
+    drop(task);
+    (started.finished).wait_until(|| started.is_done().then_some(()));
+    runs.load(Ordering::Acquire)
+}
+
+/// Has the calling task, which is new, run the program that `arguments`
+/// name, and tells `then` whether it does.
+fn execute(arguments: Vec<Vec<u8>>, env: &[&[u8]], then: impl FnOnce(Result<(), Errno>)) {
     // The task's own reference would never drop: entering user mode does
     // not return.
     let frame = unsafe { &mut *sched::current().trap_frame() };
-    let argv: Vec<Vec<u8>> = vec![INIT_PATH.to_vec()];
-    let envp: Vec<Vec<u8>> = INIT_ENV.iter().map(|var| var.to_vec()).collect();
-    if let Err(err) = super::execve(super::Named::path(INIT_PATH), argv, envp, frame) {
-        log!(Emergency, "Epitaph init failed: cannot run /init: {err:?}");
+    let envp: Vec<Vec<u8>> = env.iter().map(|var| var.to_vec()).collect();
+    let path = arguments[0].clone();
+    let result = super::execve(super::Named::path(&path), arguments, envp, frame);
+    drop(path);
+    let failed = result.is_err();
+    then(result);
+    if failed {
         exit_thread(ExitStatus::Exited(127));
     }
     crate::trap::return_to_user(frame);

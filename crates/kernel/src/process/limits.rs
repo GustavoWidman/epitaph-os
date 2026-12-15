@@ -24,7 +24,7 @@ pub const RLIMIT_CPU: usize = 0;
 pub const RLIMIT_FSIZE: usize = 1;
 const RLIMIT_DATA: usize = 2;
 pub const RLIMIT_STACK: usize = 3;
-const RLIMIT_CORE: usize = 4;
+pub const RLIMIT_CORE: usize = 4;
 const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
@@ -36,7 +36,7 @@ pub const RLIMIT_RTPRIO: usize = 14;
 pub const RLIM_INFINITY: u64 = u64::MAX;
 
 /// The smallest `RLIMIT_CORE` a core file fits in.
-const MIN_CORE: u64 = 4096;
+pub(super) const MIN_CORE: u64 = 4096;
 /// The memory the kernel sets aside per thread when it works out how many
 /// may run.
 const MEMORY_PER_THREAD: u64 = 128 << 10;
@@ -195,12 +195,6 @@ impl Process {
     pub(super) fn cap_stack_limit(&self) {
         let limit = &mut self.rlimits.lock()[RLIMIT_STACK].rlim_cur;
         *limit = (*limit).min(layout::STACK_LIMIT);
-    }
-
-    /// Whether a signal that dumps core leaves one: `RLIMIT_CORE` has room
-    /// for it, and the process lets others see its memory.
-    pub fn dumps_core(&self) -> bool {
-        self.rlimit(RLIMIT_CORE).rlim_cur >= MIN_CORE && self.dumpable()
     }
 }
 
