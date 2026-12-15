@@ -289,6 +289,22 @@ impl Waitid {
     /// Waits, and writes what it found to `info` unless that is null.
     pub fn wait(&self, info: u64) -> Result<Option<Waited>> {
         let waited = process::wait(self.selector.clone(), self.options)?;
+        self.answer(waited, info)
+    }
+
+    /// [`Waitid::wait`] without waiting. Reports whether it is over.
+    pub fn look(&self, info: u64) -> Result<bool> {
+        let options = WaitOptions {
+            nohang: true,
+            ..self.options
+        };
+        match process::wait(self.selector.clone(), options)? {
+            None if !self.options.nohang => Ok(false),
+            waited => self.answer(waited, info).map(|_| true),
+        }
+    }
+
+    fn answer(&self, waited: Option<Waited>, info: u64) -> Result<Option<Waited>> {
         if waited.is_none() && self.is_nonblocking {
             return Err(Errno::EAGAIN);
         }

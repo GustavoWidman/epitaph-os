@@ -244,7 +244,7 @@ fn tell(
     if alone && parent.family.lock().remove(process) {
         release(process);
     }
-    parent.child_events.wake_all();
+    parent.tell_of_child();
 }
 
 /// The `siginfo_t` a parent gets when `child` ends.
