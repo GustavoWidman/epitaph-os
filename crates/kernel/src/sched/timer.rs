@@ -4,11 +4,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{
-    arch::{CurrentArch, Platform},
-    percpu,
-    time::Instant,
-};
+use crate::{percpu, time::Instant};
 
 /// What runs when a timer is due. It runs in the timer interrupt, so it
 /// must not block.
@@ -73,7 +69,7 @@ pub fn arm(deadline: Instant, expiry: Arc<dyn Expiry>) -> TimerKey {
     };
     let mut sched = cpu.sched.lock();
     sched.timers.insert(key, expiry);
-    CurrentArch::arm_timer(sched.next_deadline());
+    sched.arm();
     key
 }
 

@@ -18,16 +18,13 @@ use crate::{
         },
         VirtAddr, PAGE_SIZE,
     },
-    random,
+    random, time,
 };
 
 /// The `AT_HWCAP` bits of this CPU, which `/proc/cpuinfo` names too.
 pub fn hwcap() -> u64 {
     hwcap::hwcap()
 }
-
-/// `USER_HZ`, the unit of `times`.
-const CLOCK_TICKS: u64 = 100;
 
 /// Maps the stack and fills it, returning the initial stack pointer.
 pub(super) fn build(
@@ -81,7 +78,7 @@ pub(super) fn build(
     let mut auxv = Vec::from([
         (AuxType::AT_HWCAP, hwcap::hwcap()),
         (AuxType::AT_PAGESZ, PAGE_SIZE as u64),
-        (AuxType::AT_CLKTCK, CLOCK_TICKS),
+        (AuxType::AT_CLKTCK, time::USER_HZ),
         (AuxType::AT_PHDR, program.phdr.as_u64()),
         (AuxType::AT_PHENT, PHDR_SIZE as u64),
         (AuxType::AT_PHNUM, program.phnum as u64),

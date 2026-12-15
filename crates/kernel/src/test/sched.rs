@@ -9,7 +9,7 @@ use super::{check, Test, TestResult};
 use crate::{
     mm::{self, PAGE_SIZE},
     percpu::{self, CpuSet},
-    sched::{self, Task, WaitQueue},
+    sched::{self, Sample, Split, Task, WaitQueue},
     sync::IrqSpinLock,
     time,
 };
@@ -73,7 +73,39 @@ pub(super) const TESTS: &[Test] = &[
     ("yield_order", yield_order),
     ("exits_free_stacks", exits_free_stacks),
     ("task_report", task_report),
+    ("cpu_time_split", cpu_time_split),
 ];
+
+/// User and system time share what a task ran as its ticks do, add up to it,
+/// and never go back.
+fn cpu_time_split() -> TestResult {
+    // Nanoseconds run, ticks in user mode and in the kernel, and the split.
+    let steps = [
+        (7, 0, 0, (7, 0)),
+        (100, 1, 1, (50, 50)),
+        // The ticks say 180 and 20, but 50 were the kernel's before.
+        (200, 9, 1, (150, 50)),
+        (400, 10, 30, (150, 250)),
+        (400, 40, 30, (150, 250)),
+        // A sample from before the last one.
+        (399, 10, 30, (150, 250)),
+        (1000, 40, 60, (400, 600)),
+        (u64::MAX, u64::MAX / 2, 0, (u64::MAX - 600, 600)),
+    ];
+    let mut split = Split::default();
+    for (ran, user_ticks, system_ticks, (user, system)) in steps {
+        let sample = Sample {
+            ran,
+            user_ticks,
+            system_ticks,
+        };
+        check(
+            split.advance(sample) == Split { user, system },
+            "user and system time do not share the time as the ticks do",
+        )?;
+    }
+    Ok(())
+}
 
 fn ping_pong() -> TestResult {
     let join = Join::new();

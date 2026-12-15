@@ -226,11 +226,12 @@ fn write8(address: usize, value: u8) {
 
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_irq_entry() {
-    crate::irq::on_interrupt_stack(handle_irq);
+    crate::irq::on_interrupt_stack(|| handle_irq(false));
 }
 
-/// Acknowledges, handles and ends one pending interrupt.
-pub(super) fn handle_irq() {
+/// Acknowledges, handles and ends one pending interrupt. `user` says
+/// whether it came in user mode.
+pub(super) fn handle_irq(user: bool) {
     let intid: u64;
     unsafe {
         asm!("mrs {}, icc_iar1_el1", out(reg) intid, options(nomem, nostack, preserves_flags))
@@ -242,7 +243,7 @@ pub(super) fn handle_irq() {
     match intid {
         VIRTUAL_TIMER_INTID => {
             timer::disarm();
-            crate::sched::on_timer_interrupt();
+            crate::sched::on_timer_interrupt(user);
         }
         UART_INTID => crate::console::on_input_interrupt(),
         KICK_INTID => {
