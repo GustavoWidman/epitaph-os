@@ -1351,19 +1351,25 @@ struct Direct {
     node: Arc<Node>,
     bounce: Bounce,
     op: Op,
-    offset: u64,
     /// The file's bytes it moves, which may end inside the last sector.
     len: usize,
     done: Arc<Completion>,
-    /// For a write to blocks that were not written before.
+    /// For a write.
     landing: Option<Arc<Landing>>,
 }
 
-/// A direct write to blocks that read as zeros until the filesystem has
-/// them down as written, which it does once the data is there.
+/// A direct write from when it goes to the disk until it is recorded. A page
+/// that the cache reads waits for those on their way to it, so the cache
+/// never holds what one of them replaces.
 struct Landing {
+    pages: Range<u64>,
+    /// The blocks that read as zeros until the filesystem has them down as
+    /// written, which it does once the data is there.
     runs: Vec<ext4::Run>,
     done: Arc<Completion>,
+    /// The writer holds `io` and records the blocks together with a new
+    /// size.
+    grows: bool,
     /// The blocks could not be marked written.
     failed: AtomicBool,
 }
@@ -1395,7 +1401,6 @@ impl DirectIo for Direct {
         }
         *self.node.mtime.lock() = Some(now());
         self.node.listed();
-        sched::patiently(|| self.node.refill(self.offset, &self.bounce));
         Ok(self.len)
     }
 }
@@ -1403,8 +1408,8 @@ impl DirectIo for Direct {
 impl Drop for Direct {
     fn drop(&mut self) {
         let _ = self.done.wait();
-        if let Some(landing) = &self.landing {
-            self.node.forget_landing(landing);
+        if self.landing.is_some() {
+            self.node.land();
         }
         // The completion lets go of the node first, so that its last
         // reference never goes in an interrupt handler.
@@ -1543,8 +1548,9 @@ struct Node {
     /// no change may free meanwhile. Grows only under `io`.
     direct: AtomicUsize,
     direct_done: WaitQueue,
-    /// Those among them, and among the ones just over, whose blocks are yet
-    /// to be marked written. None of these blocks is freed.
+    /// The writes among them, and those just over whose blocks are yet to be
+    /// marked written. None of these blocks is freed. One whose blocks are
+    /// marked leaves under the filesystem's lock.
     landings: SpinLock<Vec<Arc<Landing>>>,
     /// Shared mappings that may store to the file.
     writable_maps: AtomicUsize,
@@ -1655,8 +1661,10 @@ impl Node {
     /// Marks the blocks written that direct writes have reached.
     fn land(&self) {
         let over: Vec<Arc<Landing>> = {
-            let landings = self.landings.lock();
-            let over = landings.iter().filter(|landing| landing.done.is_done());
+            let mut landings = self.landings.lock();
+            let is_over = |landing: &Landing| landing.done.is_done() && !landing.grows;
+            landings.retain(|landing| !is_over(landing) || !landing.runs.is_empty());
+            let over = landings.iter().filter(|landing| is_over(landing));
             over.cloned().collect()
         };
         if over.is_empty() {
@@ -1685,6 +1693,114 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Puts the write of `pages` that `batch` is about to make on the list,
+    /// unless the cache holds any of them: then the write has to go through
+    /// it. The caller holds `io`, has nothing left to wait for before it
+    /// submits the batch, and drops it on `None`.
+    fn announce_landing(
+        &self,
+        batch: &Batch<'_>,
+        pages: Range<u64>,
+        runs: Vec<ext4::Run>,
+        grows: bool,
+    ) -> Option<Arc<Landing>> {
+        let landing = Arc::new(Landing {
+            pages: pages.clone(),
+            runs,
+            done: batch.completion(),
+            grows,
+            failed: AtomicBool::new(false),
+        });
+        // A reader claims its page before it looks at the list, so one of
+        // the two sees the other.
+        self.landings.lock().push(landing.clone());
+        if self.pages.holds_any(pages) {
+            self.forget_landing(&landing);
+            return None;
+        }
+        Some(landing)
+    }
+
+    /// Waits until the disk is done with the direct writes to the page
+    /// `index`, which the caller has claimed in the cache, so that no more
+    /// begin. `EAGAIN` for a caller that must not wait.
+    fn after_landings(&self, index: u64) -> Result<(), Errno> {
+        loop {
+            let on_its_way = {
+                let landings = self.landings.lock();
+                let mut here = landings.iter().filter(|one| one.pages.contains(&index));
+                here.find(|one| !one.done.is_done())
+                    .map(|one| one.done.clone())
+            };
+            match on_its_way {
+                None => return Ok(()),
+                Some(_) if !sched::may_wait() => return Err(Errno::EAGAIN),
+                // Whatever it came to, the disk has what there is.
+                Some(done) => drop(done.wait()),
+            }
+        }
+    }
+
+    /// The block of page `index` that a direct write has reached and that
+    /// the filesystem, which the caller has locked, still takes for
+    /// unwritten.
+    fn landed(&self, index: u64) -> Option<u64> {
+        let landings = self.landings.lock();
+        let over = landings.iter().filter(|one| one.done.succeeded());
+        let mut runs = over.flat_map(|one| &one.runs);
+        runs.find(|run| (run.logical..run.logical + run.len).contains(&index))
+            .map(|run| run.physical + (index - run.logical))
+    }
+
+    /// Marks the blocks written that `landing`, which is over, has reached,
+    /// in the transaction that raises the size on the disk to cover `end`.
+    fn record_growth(
+        &self,
+        landing: &Arc<Landing>,
+        end: u64,
+        time: ext4::Time,
+    ) -> Result<(), Errno> {
+        self.shared.change(|fs| {
+            for run in &landing.runs {
+                fs.written(self.ino, run.logical, run.len, 0, None)?;
+            }
+            let grows = end > self.raw.lock().size;
+            let size = if grows { end } else { 0 };
+            let raw = fs.written(self.ino, 0, 0, size, Some(time))?;
+            self.changed(fs, raw, grows || !landing.runs.is_empty());
+            self.forget_landing(landing);
+            Ok(())
+        })
+    }
+
+    /// Writes `buf` through the cache and back to the disk.
+    fn write_through_cache(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64), Errno> {
+        let written = self.write_at(at, buf)?;
+        self.write_back()?;
+        Ok(written)
+    }
+
+    /// Whether a direct write to the page `index` is on its way.
+    fn is_landing(&self, index: u64) -> bool {
+        let landings = self.landings.lock();
+        let mut here = landings.iter().filter(|one| one.pages.contains(&index));
+        here.any(|one| !one.done.is_done())
+    }
+
+    /// The direct writes on their way to a page of `pages`.
+    fn landings_in(&self, pages: &PageSet) -> Vec<Arc<Completion>> {
+        let landings = self.landings.lock();
+        let on_their_way = landings.iter().filter(|one| !one.done.is_done());
+        on_their_way
+            .filter(|one| pages.runs(one.pages.clone()).next().is_some())
+            .map(|one| one.done.clone())
+            .collect()
+    }
+
+    fn any_landing(&self) -> bool {
+        !self.landings.lock().is_empty()
     }
 
     /// Takes `landing` off the list, and reports whether it was there.
@@ -1812,6 +1928,11 @@ impl Node {
         let mut result = Ok(());
         let device = &self.shared.device;
         let mut batch = Batch::new(device);
+        // A direct write that began before the cache had the page comes
+        // first.
+        for done in self.landings_in(&indexes) {
+            let _ = done.wait();
+        }
         let mut held = Vec::with_capacity(indexes.len());
         let mut fresh = false;
         for run in &runs {
@@ -1927,10 +2048,11 @@ impl Node {
     }
 
     /// Starts reading the pages of `range` the cache does not hold, and
-    /// returns without waiting. Holes stay zero, and the part of a page
-    /// past the end of the file too. A page whose blocks cannot be found,
-    /// or that there is no memory for, ends the range there; that is an error
-    /// only for the first page.
+    /// returns without waiting, but for direct writes on their way to the
+    /// first page. Holes stay zero, and the part of a page past the end of
+    /// the file too. A page whose blocks cannot be found, that there is no
+    /// memory for or that a direct write is on its way to ends the range
+    /// there; that is an error only for the first page.
     fn load(&self, range: Range<u64>) -> Result<(), Errno> {
         let range = range.start..range.end.min(self.file_pages());
         if range.is_empty() {
@@ -1973,6 +2095,19 @@ impl Node {
             if !self.pages.begin(index, &page, &done) {
                 continue;
             }
+            let current = match index == range.start {
+                true => self.after_landings(index),
+                false if self.is_landing(index) => Err(Errno::EAGAIN),
+                false => Ok(()),
+            };
+            if let Err(err) = current {
+                self.pages.abandon(index, &done);
+                batch.submit();
+                return match index == range.start {
+                    true => Err(err),
+                    false => Ok(()),
+                };
+            }
             let first = index * blocks_per_page;
             for at in 0..blocks_per_page as usize {
                 let block = first + at as u64;
@@ -2010,7 +2145,7 @@ impl Node {
                         }
                     },
                 };
-                let Some(physical) = physical else {
+                let Some(physical) = physical.or_else(|| self.landed(block)) else {
                     zero();
                     continue;
                 };
@@ -2246,35 +2381,6 @@ impl Node {
         Ok(())
     }
 
-    /// Copies what a direct write put on the disk from `offset` on into the
-    /// pages a reader loaded meanwhile, which may hold what the disk had
-    /// before.
-    fn refill(&self, offset: u64, data: &Bounce) {
-        let end = offset + data.layout.size() as u64;
-        for index in offset / PAGE..end.div_ceil(PAGE) {
-            let page = match self.pages.get(index) {
-                Lookup::Ready(page) => page,
-                // A read that failed leaves no page.
-                Lookup::Loading(page, done) => match self.pages.wait(index, page, &done) {
-                    Ok(page) => page,
-                    Err(_) => continue,
-                },
-                Lookup::Absent => continue,
-            };
-            let (from, to) = (offset.max(index * PAGE), end.min((index + 1) * PAGE));
-            let bytes = &data.bytes()[(from - offset) as usize..(to - offset) as usize];
-            // SAFETY: the bytes lie inside the page, which the Arc keeps
-            // alive. Readers see the old bytes or the new.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    page.as_ptr().add((from % PAGE) as usize),
-                    bytes.len(),
-                )
-            };
-        }
-    }
-
     /// Hands `visit` each run of the file's `len` bytes from `offset` on:
     /// where it starts in them, the sector of the disk it is at, or `None`
     /// for a hole or unwritten blocks, and its length. Stops, and returns
@@ -2291,10 +2397,13 @@ impl Node {
         while at < end {
             let index = at / PAGE;
             let run = fs.map(&raw, index).map_err(report)?;
-            let piece = (index + run.len).saturating_mul(PAGE).min(end) - at;
-            let sector = run
-                .physical
-                .map(|block| (block * PAGE + at % PAGE) / SECTOR_SIZE);
+            let (block, len) = match run.physical {
+                // Page by page, as a direct write may have reached some.
+                None if self.any_landing() => (self.landed(index), 1),
+                block => (block, run.len),
+            };
+            let piece = (index + len).saturating_mul(PAGE).min(end) - at;
+            let sector = block.map(|block| (block * PAGE + at % PAGE) / SECTOR_SIZE);
             if !visit((at - offset) as usize, sector, piece as usize)? {
                 return Ok(false);
             }
@@ -2303,16 +2412,9 @@ impl Node {
         Ok(true)
     }
 
-    /// Sends `batch`, which moves `len` bytes of the file at `offset`
-    /// through `bounce`, to the disk. The caller holds `io`.
-    fn send_direct(
-        &self,
-        batch: Batch<'_>,
-        bounce: Bounce,
-        op: Op,
-        offset: u64,
-        len: usize,
-    ) -> Box<Direct> {
+    /// Sends `batch`, which moves `len` bytes of the file through `bounce`,
+    /// to the disk. The caller holds `io`.
+    fn send_direct(&self, batch: Batch<'_>, bounce: Bounce, op: Op, len: usize) -> Box<Direct> {
         let node = self.me.upgrade().expect("a node in use has an owner");
         self.direct.fetch_add(1, Ordering::AcqRel);
         let done = batch.submit();
@@ -2323,7 +2425,6 @@ impl Node {
             node,
             bounce,
             op,
-            offset,
             len,
             done,
             landing: None,
@@ -2331,8 +2432,13 @@ impl Node {
     }
 
     /// Sends the whole pages in `bounce` to the file's blocks at `offset`,
-    /// giving it those it lacks. The caller holds `io` and may wait.
-    fn send_to_holes(&self, mut bounce: Bounce, offset: u64) -> Result<Box<dyn DirectIo>, Errno> {
+    /// giving it those it lacks, unless the cache holds any of them. The
+    /// caller holds `io` and may wait.
+    fn send_to_holes(
+        &self,
+        mut bounce: Bounce,
+        offset: u64,
+    ) -> Result<Option<Box<dyn DirectIo>>, Errno> {
         let len = bounce.layout.size();
         let pages = offset / PAGE..(offset + len as u64) / PAGE;
         // The reservation makes sure the blocks do not come out of what
@@ -2343,16 +2449,25 @@ impl Node {
         let mut runs = runs?;
         let mut batch = Batch::new(&self.shared.device);
         bounce.push_runs(&mut batch, &runs, pages.start)?;
-        let mut direct = self.send_direct(batch, bounce, Op::Write, offset, len);
         runs.retain(|run| run.unwritten);
-        let landing = Arc::new(Landing {
-            runs,
-            done: direct.done.clone(),
-            failed: AtomicBool::new(false),
-        });
-        self.landings.lock().push(landing.clone());
+        Ok(self.send_write(batch, bounce, pages, runs, len))
+    }
+
+    /// Sends a write of `len` bytes to `pages` as [`Node::send_direct`] does,
+    /// of which the blocks of `runs` are to be marked written, unless the
+    /// cache holds any of the pages.
+    fn send_write(
+        &self,
+        batch: Batch<'_>,
+        bounce: Bounce,
+        pages: Range<u64>,
+        runs: Vec<ext4::Run>,
+        len: usize,
+    ) -> Option<Box<dyn DirectIo>> {
+        let landing = self.announce_landing(&batch, pages, runs, false)?;
+        let mut direct = self.send_direct(batch, bounce, Op::Write, len);
         direct.landing = Some(landing);
-        Ok(direct)
+        Some(direct)
     }
 
     /// Counts one direct transfer as over.
@@ -2780,7 +2895,7 @@ impl Inode for Node {
                 Ok(true)
             })?;
         }
-        Ok(self.send_direct(batch, bounce, Op::Read, offset, want))
+        Ok(self.send_direct(batch, bounce, Op::Read, want))
     }
 
     /// Writes sectors straight to the file's blocks, when its size stays and
@@ -2806,7 +2921,8 @@ impl Inode for Node {
         let _io = self.steady()?;
         let raw = self.raw();
         let replaces = !raw.is_inline() && end <= raw.size.min(self.size());
-        if !replaces || self.pages.holds_any(offset / PAGE..end.div_ceil(PAGE)) {
+        let pages = offset / PAGE..end.div_ceil(PAGE);
+        if !replaces || self.pages.holds_any(pages.clone()) {
             return Ok(None);
         }
         let mut batch = Batch::new(&self.shared.device);
@@ -2818,18 +2934,12 @@ impl Inode for Node {
             Ok(true)
         })?;
         if written_before {
-            return Ok(Some(self.send_direct(
-                batch,
-                bounce,
-                Op::Write,
-                offset,
-                len,
-            )));
+            return Ok(self.send_write(batch, bounce, pages, Vec::new(), len));
         }
         drop(batch);
         let is_whole = offset.is_multiple_of(PAGE) && end.is_multiple_of(PAGE);
         match is_whole && sched::may_wait() {
-            true => Ok(Some(self.send_to_holes(bounce, offset)?)),
+            true => self.send_to_holes(bounce, offset),
             false => Ok(None),
         }
     }
@@ -2875,9 +2985,7 @@ impl Inode for Node {
             || self.pages.holds_any(first..last)
         {
             drop(io);
-            let written = self.write_at(at, buf)?;
-            self.write_back()?;
-            return Ok(written);
+            return self.write_through_cache(at, buf);
         }
         let old_size = self.size();
         if offset > old_size {
@@ -2896,25 +3004,21 @@ impl Inode for Node {
         let runs = runs?;
         let mut batch = Batch::new(&self.shared.device);
         bounce.push_runs(&mut batch, &runs, first)?;
+        let fresh: Vec<ext4::Run> = runs.into_iter().filter(|run| run.unwritten).collect();
+        let Some(landing) = self.announce_landing(&batch, first..last, fresh, true) else {
+            drop(batch);
+            drop(io);
+            return self.write_through_cache(at, buf);
+        };
         let written = batch.submit().wait();
         self.shared.data_writes.fetch_add(1, Ordering::AcqRel);
-        written?;
-        let fresh = runs.iter().any(|run| run.unwritten);
         let time = now();
-        self.shared.change(|fs| {
-            for run in runs.iter().filter(|run| run.unwritten) {
-                fs.written(self.ino, run.logical, run.len, 0, None)?;
-            }
-            let grows = end > self.raw.lock().size;
-            let size = if grows { end } else { 0 };
-            let raw = fs.written(self.ino, 0, 0, size, Some(time))?;
-            self.changed(fs, raw, grows || fresh);
-            Ok(())
-        })?;
+        let recorded = written.and_then(|()| self.record_growth(&landing, end, time));
+        self.forget_landing(&landing);
+        recorded?;
         // The time just written is newer than any a buffered write left.
         *self.mtime.lock() = None;
         self.size.fetch_max(end, Ordering::AcqRel);
-        self.refill(offset, &bounce);
         self.shared.after_change();
         Ok((buf.len(), end))
     }
