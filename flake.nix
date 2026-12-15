@@ -40,8 +40,8 @@
         pkgs = import nixpkgs {
           inherit overlays system;
         };
-        rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-          extensions = [ "clippy" "rust-src" "rustfmt" ];
+        rustToolchain = extensions: pkgs.rust-bin.stable.latest.minimal.override {
+          extensions = [ "clippy" "rustfmt" ] ++ extensions;
           targets = [
             "x86_64-unknown-none"
             "aarch64-unknown-none-softfloat"
@@ -96,6 +96,12 @@
           pkgs.xz
         ];
         lintPackages = [ pkgs.actionlint pkgs.shellcheck ];
+        # What the tests of the `abi` crate compare it with.
+        abiShellHook = ''
+          export EPITAPH_LINUX_HEADERS_X86_64="${linuxHeaders.x86_64}"
+          export EPITAPH_LINUX_HEADERS_AARCH64="${linuxHeaders.aarch64}"
+          export EPITAPH_CLANG="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
+        '';
         imageShellHook = ''
           export EPITAPH_OVMF_CODE="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_CODE.fd"
           export EPITAPH_OVMF_VARS="${nixpkgs.legacyPackages.x86_64-linux.OVMF.fd}/FV/OVMF_VARS.fd"
@@ -126,16 +132,23 @@
           nixos-aarch64-systemd = tested system "aarch64" [ ./nixos/without-bus.nix ];
         };
 
-        # What `cargo xtask test`, the host tests and the lints need, and
-        # nothing that only a person does.
+        # What `cargo xtask test` and the lints need, and nothing that only a
+        # person does.
         devShells.ci = pkgs.mkShell {
-          packages = [ rustToolchain ] ++ imagePackages ++ lintPackages;
+          packages = [ (rustToolchain [ ]) pkgs.llvmPackages.llvm ] ++ imagePackages ++ lintPackages;
           shellHook = imageShellHook;
         };
 
-        devShells.default = pkgs.mkShell {
+        # What the host tests need.
+        devShells.ci-unit = pkgs.mkShell {
+          packages = [ (rustToolchain [ ]) ] ++ imagePackages;
+          shellHook = abiShellHook + imageShellHook;
+        };
+
+        devShells.default = let toolchain = rustToolchain [ "rust-docs" "rust-src" ];
+        in pkgs.mkShell {
           packages = (with pkgs; [
-            rustToolchain
+            toolchain
             llvmPackages.lld
             llvmPackages.llvm
             cargo-binutils
@@ -145,11 +158,8 @@
           ]) ++ imagePackages ++ lintPackages;
 
           shellHook = ''
-            export RUST_SRC_PATH="${rustToolchain}/lib/rustlib/src/rust/library"
-            export EPITAPH_LINUX_HEADERS_X86_64="${linuxHeaders.x86_64}"
-            export EPITAPH_LINUX_HEADERS_AARCH64="${linuxHeaders.aarch64}"
-            export EPITAPH_CLANG="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
-          '' + imageShellHook;
+            export RUST_SRC_PATH="${toolchain}/lib/rustlib/src/rust/library"
+          '' + abiShellHook + imageShellHook;
         };
       });
 }

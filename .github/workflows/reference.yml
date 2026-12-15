@@ -1,0 +1,55 @@
+name: reference
+
+# The same tests on Linux for aarch64, which say whether a test is right rather
+# than whether Epitaph is. The runners emulate aarch64, so they run apart from
+# the checks a pull request waits for.
+on:
+  push:
+    branches: [main]
+    paths: [flake.lock, flake.nix, crates/xtask/**, userspace/**]
+  workflow_dispatch:
+
+concurrency:
+  group: reference-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: nix develop /tmp/shell --command bash -euo pipefail {0}
+
+jobs:
+  linux:
+    name: Linux for aarch64 on ${{ matrix.root }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        root: [initramfs, disk]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: aarch64-${{ matrix.root }}
+      - name: Boot every test on Linux
+        env:
+          EPITAPH_TIMEOUT_SCALE: "4"
+          EPITAPH_SHARED_HOST: "1"
+        run: >-
+          cargo xtask test --arch aarch64 --root ${{ matrix.root }}
+          --kernel linux --json build/test-results.json
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reference-logs-${{ matrix.root }}
+          path: |
+            build/test-logs/
+            build/test-results.json
+          if-no-files-found: ignore

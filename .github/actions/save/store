@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Writes to a directory, as a binary cache, what cache.nixos.org has not of the
+# CI dev shell, of the flake's inputs and of the installables given.
+#
+#   store <directory> [<installable>...]
+set -euo pipefail
+
+dir=$1
+shift
+public=cache.nixos.org-1:
+inputs=$(nix flake archive --json | jq --raw-output '.. | .path? // empty')
+built=$(if (( $# )); then nix build --no-link --print-out-paths "$@"; fi)
+mapfile -t roots <<< "/tmp/shell"$'\n'"$inputs${built:+$'\n'$built}"
+# The shell itself takes no time to build, and it names derivations, whose
+# sources and compilers would come along.
+nix path-info --recursive --sigs "${roots[@]}" |
+  grep --invert-match --fixed-strings "$public" | awk '{ print $1 }' |
+  grep --invert-match --extended-regexp '(\.drv|-shell-env)$' > "$RUNNER_TEMP/built"
+rm -rf "$dir"
+# A binary cache takes a path only with all it references.
+nix copy --stdin --to "file://$dir?compression=zstd&parallel-compression=true" < "$RUNNER_TEMP/built"
+grep --files-with-matches --fixed-strings "Sig: $public" "$dir"/*.narinfo | xargs rm
+# Paths that hold the same share an archive.
+sed -n 's/^URL: nar\///p' "$dir"/*.narinfo | sort --unique > "$RUNNER_TEMP/kept"
+find "$dir/nar" -type f -printf '%f\n' | sort | comm -13 "$RUNNER_TEMP/kept" - |
+  while read -r archive; do rm "$dir/nar/$archive"; done
+du -sh "$dir"
