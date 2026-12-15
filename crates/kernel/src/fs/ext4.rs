@@ -62,14 +62,16 @@ use crate::{
     block::{
         cache::page_address,
         pages::{Lookup, Pages},
-        Batch, BlockDevice, Op, Segment, SECTOR_SIZE,
+        Batch, BlockDevice, Completion, Op, Segment, SECTOR_SIZE,
     },
     kprintln, process, sched,
-    sync::{Mutex, RwLock, SpinLock},
+    sync::{Mutex, MutexGuard, RwLock, SpinLock},
     time,
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
+/// Files whose writeback is in flight at once.
+const WRITEBACK_WAVE: usize = 64;
 const EXT4_SUPER_MAGIC: i64 = 0xef53;
 /// The first read-ahead window of a sequential reader, and the largest,
 /// in pages.
@@ -360,14 +362,29 @@ impl Shared {
 
     /// Writes back every file with dirty pages or times; returns whether
     /// any data went to the disk.
+    ///
+    /// The files go in waves, each file's data sent before the wave waits
+    /// for any, so their writes reach the disk together. A wave holds its
+    /// files' writeback locks, taken in inode order like every other
+    /// holder of more than one.
     fn write_back_all(&self) -> Result<bool, Errno> {
         let nodes: Vec<Arc<Node>> = self.dirty.lock().values().cloned().collect();
         let mut any = false;
         let mut result = Ok(());
-        for node in nodes {
-            match node.write_back() {
-                Ok(wrote) => any |= wrote,
-                Err(err) => result = Err(err),
+        for wave in nodes.chunks(WRITEBACK_WAVE) {
+            let mut pending = Vec::with_capacity(wave.len());
+            for node in wave {
+                match node.start_write_back() {
+                    Ok(Some(started)) => pending.push(started),
+                    Ok(None) => {}
+                    Err(err) => result = Err(err),
+                }
+            }
+            for started in pending {
+                match started.finish() {
+                    Ok(wrote) => any |= wrote,
+                    Err(err) => result = Err(err),
+                }
             }
         }
         result.map(|()| any)
@@ -853,6 +870,65 @@ struct Readahead {
     frontier: u64,
 }
 
+/// A file's writeback on its way to the disk, from
+/// [`Node::start_write_back`]; [`Writeback::finish`] waits for it and
+/// records what it wrote.
+struct Writeback<'a> {
+    node: &'a Node,
+    /// The file's writeback lock, held until the data is recorded.
+    _one: MutexGuard<'a, ()>,
+    done: Arc<Completion>,
+    /// An error sending the pages.
+    result: Result<(), Errno>,
+    /// The pages being written, kept in the cache until they are.
+    held: Vec<Arc<Page>>,
+    runs: Vec<ext4::Run>,
+    /// The end of the last run of dirty pages, in bytes.
+    end: Option<u64>,
+    mtime: Option<ext4::Time>,
+    /// Whether any block came new or unwritten.
+    fresh: bool,
+}
+
+impl Writeback<'_> {
+    /// Waits for the data, then marks the blocks it went to written and
+    /// raises the size on disk to cover it, in the running transaction;
+    /// returns whether any data went to the disk.
+    fn finish(self) -> Result<bool, Errno> {
+        let node = self.node;
+        let written = self.done.wait();
+        if written.is_err() {
+            kprintln!(
+                "Epitaph ext4: writing file data to {} failed",
+                node.shared.device.name
+            );
+        }
+        let result = self.result.and(written);
+        let end = self.end.map_or(0, |end| end.min(node.size()));
+        let mut fs = node.shared.fs.write();
+        let raw_size = node.raw.lock().size;
+        let grows = result.is_ok() && end > raw_size;
+        let mut stored = Ok(());
+        if result.is_ok() {
+            for run in self.runs.iter().filter(|run| run.unwritten) {
+                if let Err(err) = fs.written(node.ino, run.logical, run.len, 0, None) {
+                    stored = Err(report(err));
+                }
+            }
+        }
+        let size = if grows { end } else { 0 };
+        if grows || self.mtime.is_some() || self.fresh {
+            match fs.written(node.ino, 0, 0, size, self.mtime) {
+                Ok(raw) => node.changed(&fs, raw, grows || self.fresh),
+                Err(err) => stored = Err(report(err)),
+            }
+        }
+        drop(fs);
+        drop(self.held);
+        result.and(stored).map(|()| self.end.is_some())
+    }
+}
+
 struct Node {
     shared: Arc<Shared>,
     ino: u32,
@@ -1034,13 +1110,23 @@ impl Node {
     /// data is written, the blocks are marked written and the size on disk
     /// grows to cover them, in whichever transaction runs then.
     fn write_back(&self) -> Result<bool, Errno> {
-        let _one = self.writeback.lock();
+        match self.start_write_back()? {
+            Some(pending) => pending.finish(),
+            None => Ok(false),
+        }
+    }
+
+    /// Starts writing the file back as [`Node::write_back`] does: gives
+    /// the holes blocks and sends the dirty pages to the disk, without
+    /// waiting for them. `None` when the file had nothing to write.
+    fn start_write_back(&self) -> Result<Option<Writeback<'_>>, Errno> {
+        let one = self.writeback.lock();
         // A writer that dirties the file from here on lists it again.
         self.shared.dirty.lock().remove(&self.ino);
         let indexes = core::mem::take(&mut *self.dirty.lock());
         let mtime = self.mtime.lock().take();
         if indexes.is_empty() && mtime.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         DIRTY.fetch_sub(indexes.len(), Ordering::Relaxed);
         self.write_protect(&indexes);
@@ -1115,39 +1201,17 @@ impl Node {
                 held.push(page);
             }
         }
-        let written = batch.submit().wait();
-        if written.is_err() {
-            kprintln!(
-                "Epitaph ext4: writing file data to {} failed",
-                self.shared.device.name
-            );
-        }
-        let result = result.and(written);
-        let size = self.size();
-        let end = ranges
-            .last()
-            .map_or(0, |range| (range.end * PAGE).min(size));
-        let mut fs = self.shared.fs.write();
-        let raw_size = self.raw.lock().size;
-        let grows = result.is_ok() && end > raw_size;
-        let mut stored = Ok(());
-        if result.is_ok() {
-            for run in runs.iter().filter(|run| run.unwritten) {
-                if let Err(err) = fs.written(self.ino, run.logical, run.len, 0, None) {
-                    stored = Err(report(err));
-                }
-            }
-        }
-        let size = if grows { end } else { 0 };
-        if grows || mtime.is_some() || fresh {
-            match fs.written(self.ino, 0, 0, size, mtime) {
-                Ok(raw) => self.changed(&fs, raw, grows || fresh),
-                Err(err) => stored = Err(report(err)),
-            }
-        }
-        drop(fs);
-        drop(held);
-        result.and(stored).map(|()| !ranges.is_empty())
+        Ok(Some(Writeback {
+            node: self,
+            _one: one,
+            done: batch.submit(),
+            result,
+            held,
+            runs,
+            end: ranges.last().map(|range| range.end * PAGE),
+            mtime,
+            fresh,
+        }))
     }
 
     /// Drops every clean page no one holds or maps; returns how many.
