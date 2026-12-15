@@ -14,6 +14,7 @@ pub mod identity;
 pub mod ipc;
 pub mod landlock;
 pub mod memory;
+pub mod mount_fds;
 pub mod namespaces;
 pub mod netlink;
 pub mod overlays;

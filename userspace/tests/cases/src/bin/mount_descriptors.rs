@@ -5,21 +5,15 @@ use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt};
 
 use cases::identity::{become_user, expect};
+use cases::mount_fds::{self, close, command, fsmount, fsopen, set, CREATE, RECONFIGURE};
 use cases::namespaces::*;
 use cases::raw::{at, call, text, Sys, CWD, EBUSY, EINVAL, ELOOP, ENODEV, EPERM, EROFS};
-use cases::sys;
 
 const HERE: &str = "/tmp/mount_descriptors";
 
 const OPEN_TREE_CLONE: u64 = 1;
 const AT_RECURSIVE: u64 = 0x8000;
 const AT_EMPTY_PATH: u64 = 0x1000;
-const MOVE_MOUNT_F_EMPTY_PATH: u64 = 4;
-
-const SET_FLAG: u64 = 0;
-const SET_STRING: u64 = 1;
-const CREATE: u64 = 6;
-const RECONFIGURE: u64 = 7;
 
 const ATTR_RDONLY: u64 = 1;
 const ATTR_NOSUID: u64 = 2;
@@ -38,33 +32,7 @@ fn open_tree(name: &str, flags: u64) -> Result<u64, i32> {
 
 /// Puts the mount `fd` holds on `name`.
 fn attach(fd: u64, name: &str) -> Result<u64, i32> {
-    let (empty, to) = (text(""), text(&path(name)));
-    let args = [fd, at(&empty), CWD, at(&to), MOVE_MOUNT_F_EMPTY_PATH];
-    call(Sys::move_mount, args)
-}
-
-fn fsopen(kind: &str) -> Result<u64, i32> {
-    let kind = text(kind);
-    call(Sys::fsopen, [at(&kind), 0])
-}
-
-fn set(fd: u64, key: &str, value: Option<&str>) -> Result<u64, i32> {
-    let key = text(key);
-    match value {
-        None => call(Sys::fsconfig, [fd, SET_FLAG, at(&key), 0, 0]),
-        Some(value) => {
-            let value = text(value);
-            call(Sys::fsconfig, [fd, SET_STRING, at(&key), at(&value), 0])
-        }
-    }
-}
-
-fn command(fd: u64, command: u64) -> Result<u64, i32> {
-    call(Sys::fsconfig, [fd, command, 0, 0, 0])
-}
-
-fn fsmount(fd: u64, attributes: u64) -> Result<u64, i32> {
-    call(Sys::fsmount, [fd, 0, attributes])
+    mount_fds::attach(fd, &path(name))
 }
 
 fn setattr(name: &str, flags: u64, on: u64, off: u64, propagation: u64) -> Result<u64, i32> {
@@ -72,11 +40,6 @@ fn setattr(name: &str, flags: u64, on: u64, off: u64, propagation: u64) -> Resul
     let attr = [on, off, propagation, 0u64];
     let args = [CWD, at(&name), flags, attr.as_ptr() as u64, 32];
     call(Sys::mount_setattr, args)
-}
-
-fn close(fd: u64) {
-    // SAFETY: the test opened it and is done with it.
-    unsafe { sys::close(fd as i32) };
 }
 
 /// The error of writing a file in `name`.
