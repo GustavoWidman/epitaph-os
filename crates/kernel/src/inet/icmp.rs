@@ -9,14 +9,18 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::atomic::{AtomicI32, AtomicUsize, Ordering},
 };
 
 use abi::{Errno, Ioctl};
 use net::{
     bytes::Checksum,
+    conf::V4,
+    exception,
+    icmp::{Error, Quoted},
     ip::{self, Datagram, Route},
+    route::{scope, Flow, Kind as RouteKind},
     wire::{
         icmp::{self, Header},
         ipv4, ipv6, ndp,
@@ -27,35 +31,19 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
     filter::Filter,
+    settings,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
-    Common, Family, Queue, Sender, DEFAULT_TTL,
+    Common, Family, Queue, Sender,
 };
 use crate::{
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
-    netdev::ioctl,
+    netdev::{config::scope_of, ioctl},
     poll::Head,
     process::signal::Restart,
     sync::IrqSpinLock,
     uaccess,
 };
-
-/// What an unreachable error says nothing took.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unreachable {
-    Protocol,
-    Port,
-}
-
-/// The most of the offending datagram an error quotes: what keeps an
-/// ICMPv4 error within 576 bytes and an ICMPv6 one within 1280.
-fn quote_limit(v6: bool) -> usize {
-    if v6 {
-        1280 - 40 - icmp::HEADER
-    } else {
-        576 - 20 - icmp::HEADER
-    }
-}
 
 /// The first `max` bytes of the datagram, IP header included.
 fn leading_bytes(datagram: &Datagram, max: usize) -> Vec<u8> {
@@ -74,54 +62,99 @@ fn leading_bytes(datagram: &Datagram, max: usize) -> Vec<u8> {
     out
 }
 
-/// Sends the error that nothing takes `datagram`. No error answers an
-/// ICMP error, as RFC 1122 and RFC 4443 have it, nor a datagram to a
-/// broadcast or multicast address.
-pub fn unreachable(datagram: &Datagram, what: Unreachable, out: &mut Queue) {
-    let v6 = datagram.dst.is_ipv6();
-    if !out.net.is_local(datagram.dst) {
+/// Tells the sender of `datagram`, which came by interface `index`, what
+/// went wrong with it, within the rates the settings give. Nobody hears of
+/// what went to a broadcast or multicast address.
+#[cold]
+pub fn error(datagram: &Datagram, error: Error, index: u32, out: &mut Queue) {
+    let net = out.net;
+    let config = net.config();
+    let (src, dst) = (datagram.src, datagram.dst);
+    let here = config.routes.local(dst, None);
+    if !net::icmp::may_answer(datagram) || here == Some(RouteKind::Broadcast) {
         return;
     }
-    if datagram.protocol == ip::ICMP || datagram.protocol == ip::ICMPV6 {
-        if let Ok((header, _)) = datagram.icmp() {
-            if header.is_error(v6) {
-                return;
-            }
-        }
-    }
-    let (kind, code) = match (v6, what) {
-        (false, Unreachable::Port) => (icmp::v4::DEST_UNREACHABLE, icmp::v4::PORT_UNREACHABLE),
-        (false, Unreachable::Protocol) => {
-            (icmp::v4::DEST_UNREACHABLE, icmp::v4::PROTOCOL_UNREACHABLE)
-        }
-        (true, Unreachable::Port) => (icmp::v6::DEST_UNREACHABLE, icmp::v6::PORT_UNREACHABLE),
-        // ICMPv6 has a parameter problem at the next-header field instead;
-        // it points at byte 6 of a header without extensions.
-        (true, Unreachable::Protocol) => (icmp::v6::PARAMETER_PROBLEM, 1),
+    let link_local = scope_of(src) == scope::LINK;
+    let flow = Flow {
+        oif: if link_local { index } else { 0 },
+        ..Flow::to(src)
     };
-    let mut rest = [0u8; 4];
-    if v6 && what == Unreachable::Protocol {
-        rest = 6u32.to_be_bytes();
+    let Ok(path) = config.path(&flow) else {
+        return;
+    };
+    let from = match here {
+        Some(RouteKind::Local) => Some(dst),
+        _ => config.source_along(&path, src),
+    };
+    let Some((packet, kind)) = from.and_then(|from| net::icmp::message(datagram, error, from))
+    else {
+        return;
+    };
+    let rates = net.inet.settings.rates();
+    if !path.is_local() && net::icmp::limited(&rates, src.is_ipv6(), kind, error) {
+        let rate = if src.is_ipv6() { rates.v6 } else { rates.v4 };
+        let mut limiter = net.inet.limiter.lock();
+        let redirect = matches!(error, Error::Redirect(_));
+        let allowed = limiter.allow_any(super::now(), &rates)
+            && (redirect
+                || limiter.allow(super::now(), super::peer_hash(src), settings::spacing(rate)));
+        if !allowed {
+            return;
+        }
     }
-    let quote = leading_bytes(datagram, quote_limit(v6));
-    send(
-        Route {
-            src: datagram.dst,
-            dst: datagram.src,
-            ttl: DEFAULT_TTL,
-            tos: 0,
-            offload: false,
-        },
-        Header {
-            kind,
-            code,
-            checksum: 0,
-            rest,
-        },
-        Payload::from_bytes(Bytes::from_vec(quote)),
-        Sender::default(),
-        out,
-    );
+    let sender = Sender {
+        device: flow.oif,
+        ..Sender::default()
+    };
+    out.send_from(packet, sender);
+}
+
+/// A router or a host says that the datagram of `quoted`, one of this
+/// machine's, did not get there, for `error`; `hard` unless that may pass.
+/// A TCP connection that is being made fails, and a connected UDP socket
+/// hears of a hard one.
+pub fn unreachable(quoted: &Quoted, error: Errno, hard: bool, out: &mut Queue) {
+    let local = SocketAddr::new(quoted.src, quoted.source_port());
+    let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
+    match quoted.protocol {
+        ip::UDP if hard => super::udp::failed(out.net, local, remote, error),
+        ip::TCP => super::tcp::failed((local, remote), quoted.sequence(), error, out),
+        _ => {}
+    }
+}
+
+/// The path of the datagram of `quoted`, one of this machine's, takes
+/// packets of `mtu` bytes at most. Believed of datagrams some socket can
+/// have sent.
+pub fn too_big(quoted: &Quoted, mtu: usize, out: &mut Queue) {
+    let net = out.net;
+    let local = SocketAddr::new(quoted.src, quoted.source_port());
+    let remote = SocketAddr::new(quoted.dst, quoted.destination_port());
+    let least = if quoted.dst.is_ipv6() {
+        ipv6::MIN_MTU
+    } else {
+        exception::MIN_V4_MTU
+    };
+    let mtu = mtu.max(least);
+    let sent = match quoted.protocol {
+        ip::TCP => super::tcp::too_big((local, remote), quoted.sequence(), mtu, out),
+        ip::UDP => {
+            let ports = &net.inet.udp;
+            ports
+                .lookup(local.port(), local.ip(), remote, |_| true)
+                .is_some()
+        }
+        protocol => !net.inet.raw.of(family_of(quoted.dst), protocol).is_empty(),
+    };
+    if sent {
+        net.inet.learned.learn(quoted.dst, |known| {
+            known.mtu = if known.mtu == 0 {
+                mtu
+            } else {
+                mtu.min(known.mtu)
+            };
+        });
+    }
 }
 
 fn send(route: Route, header: Header, payload: Payload, sender: Sender, out: &mut Queue) {
@@ -160,15 +193,25 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         crate::netdev::ethernet::ndp_input(out.net, index, datagram);
         return;
     }
-    if !out.net.is_local(datagram.dst) {
-        return;
-    }
+    let net = out.net;
+    let settings = &net.inet.settings;
+    let off = |setting: &AtomicI32| setting.load(Ordering::Relaxed) == 0;
+    let here = net.is_local(datagram.dst);
     let echo = if v6 {
         icmp::v6::ECHO_REQUEST
     } else {
         icmp::v4::ECHO_REQUEST
     };
     if header.kind == echo {
+        let answers = off(&settings.ignore_echo) && (here || off(&settings.ignore_broadcast_echo));
+        let from = if here {
+            Some(datagram.dst)
+        } else {
+            net.config().select_source(index, datagram.src)
+        };
+        let Some(from) = from.filter(|_| answers) else {
+            return;
+        };
         let reply = Header {
             kind: if v6 {
                 icmp::v6::ECHO_REPLY
@@ -180,65 +223,93 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
             rest: header.rest,
         };
         let route = Route {
-            src: datagram.dst,
+            src: from,
             dst: datagram.src,
-            ttl: DEFAULT_TTL,
+            ttl: settings.default_ttl(),
             tos: datagram.tos,
+            dont_fragment: false,
             offload: false,
         };
-        send(route, reply, payload, Sender::default(), out);
+        let sender = Sender {
+            // A link-local address is one of the link it came by.
+            device: if scope_of(datagram.src) == scope::LINK {
+                index
+            } else {
+                0
+            },
+            ..Sender::default()
+        };
+        return send(route, reply, payload, sender, out);
+    }
+    if !here || !header.is_error(v6) {
         return;
     }
-    let refused = if v6 {
-        header.kind == icmp::v6::DEST_UNREACHABLE && header.code == icmp::v6::PORT_UNREACHABLE
-    } else {
-        header.kind == icmp::v4::DEST_UNREACHABLE && header.code == icmp::v4::PORT_UNREACHABLE
+    let mut quote = payload;
+    quote.truncate(128);
+    let Some(quoted) = Quoted::parse(&quote.to_vec()).filter(|q| net.is_local(q.src)) else {
+        return;
     };
-    if refused {
-        let quoted = payload.to_vec();
-        if let Some((local, remote)) = quoted_udp(&quoted, v6) {
-            super::udp::refused(out.net, local, remote);
+    let size = u32::from_be_bytes(header.rest) as usize;
+    if v6 {
+        use icmp::v6::*;
+        match (header.kind, header.code) {
+            (PACKET_TOO_BIG, _) => too_big(&quoted, size, out),
+            (DEST_UNREACHABLE, NO_ROUTE) => {
+                unreachable(&quoted, Errno::ENETUNREACH, false, out);
+            }
+            (DEST_UNREACHABLE, BEYOND_SCOPE | ADDRESS_UNREACHABLE) | (TIME_EXCEEDED, _) => {
+                unreachable(&quoted, Errno::EHOSTUNREACH, false, out);
+            }
+            (DEST_UNREACHABLE, PORT_UNREACHABLE) => {
+                unreachable(&quoted, Errno::ECONNREFUSED, true, out);
+            }
+            (DEST_UNREACHABLE, _) => unreachable(&quoted, Errno::EACCES, true, out),
+            _ => {}
+        }
+    } else {
+        use icmp::v4::*;
+        match (header.kind, header.code) {
+            (DEST_UNREACHABLE, FRAGMENTATION_NEEDED) => too_big(&quoted, size & 0xffff, out),
+            (DEST_UNREACHABLE, NET_UNREACHABLE) => {
+                unreachable(&quoted, Errno::ENETUNREACH, false, out);
+            }
+            (DEST_UNREACHABLE, HOST_UNREACHABLE) | (TIME_EXCEEDED, _) => {
+                unreachable(&quoted, Errno::EHOSTUNREACH, false, out);
+            }
+            (DEST_UNREACHABLE, PROTOCOL_UNREACHABLE) => {
+                unreachable(&quoted, Errno::ENOPROTOOPT, true, out);
+            }
+            (DEST_UNREACHABLE, PORT_UNREACHABLE) => {
+                unreachable(&quoted, Errno::ECONNREFUSED, true, out);
+            }
+            (DEST_UNREACHABLE, _) => unreachable(&quoted, Errno::EHOSTUNREACH, true, out),
+            (REDIRECT, _) => {
+                let gateway = Ipv4Addr::from(header.rest);
+                redirected(net, datagram.src, index, quoted.dst, gateway);
+            }
+            _ => {}
         }
     }
 }
 
-/// The addresses of the UDP datagram an error quotes, its sender first.
-fn quoted_udp(quoted: &[u8], v6: bool) -> Option<(SocketAddr, SocketAddr)> {
-    let (src, dst, protocol, upper): (IpAddr, IpAddr, u8, usize) = if v6 {
-        if quoted.len() < 40 {
-            return None;
-        }
-        let src: [u8; 16] = quoted[8..24].try_into().ok()?;
-        let dst: [u8; 16] = quoted[24..40].try_into().ok()?;
-        (
-            Ipv6Addr::from(src).into(),
-            Ipv6Addr::from(dst).into(),
-            quoted[6],
-            40,
-        )
-    } else {
-        if quoted.len() < 20 || quoted[0] >> 4 != 4 {
-            return None;
-        }
-        let header_len = usize::from(quoted[0] & 0xf) * 4;
-        let src: [u8; 4] = quoted[12..16].try_into().ok()?;
-        let dst: [u8; 4] = quoted[16..20].try_into().ok()?;
-        (
-            Ipv4Addr::from(src).into(),
-            Ipv4Addr::from(dst).into(),
-            quoted[9],
-            header_len,
-        )
+/// The router `from` on interface `index` says that `gateway` is nearer to
+/// `dst`. Believed from the router the route has, of a neighbor on the same
+/// link.
+fn redirected(net: &Net, from: IpAddr, index: u32, dst: IpAddr, gateway: Ipv4Addr) {
+    let config = net.config();
+    let Some(link) = config.link(index) else {
+        return;
     };
-    if protocol != ip::UDP || quoted.len() < upper + 4 || upper < 20 {
-        return None;
+    let gateway = IpAddr::V4(gateway);
+    let on_link = config
+        .addresses_of(index)
+        .any(|a| a.prefix().contains(gateway) && a.addr != gateway);
+    let path = config.path(&Flow::to(dst)).ok();
+    let path = path.filter(|path| path.oif == index && path.gateway == Some(from));
+    if on_link && path.is_some() && config.conf4.on(&link.conf4, V4::AcceptRedirects) {
+        let learn = |known: &mut exception::Exception| known.gateway = Some(gateway);
+        net.inet.learned.learn(dst, learn);
     }
-    let src_port = u16::from_be_bytes([quoted[upper], quoted[upper + 1]]);
-    let dst_port = u16::from_be_bytes([quoted[upper + 2], quoted[upper + 3]]);
-    Some((
-        SocketAddr::new(src, src_port),
-        SocketAddr::new(dst, dst_port),
-    ))
 }
 
 /// Every raw socket of a network namespace, few and off the TCP and UDP
@@ -377,6 +448,12 @@ impl RawSocket {
         socket
     }
 
+    fn flow(&self, options: &Common, local: Option<IpAddr>, dst: IpAddr) -> Flow {
+        let port = |addr| SocketAddr::new(addr, 0);
+        let src = local.unwrap_or(self.family.any());
+        options.flow(self.protocol, port(src), port(dst))
+    }
+
     fn is_icmp(&self) -> bool {
         self.protocol == ip::ICMP || self.protocol == ip::ICMPV6
     }
@@ -425,7 +502,8 @@ impl RawSocket {
         let mut state = self.state.lock();
         let remote = remote.map(|remote| super::destination(remote).ip());
         if let Some(remote) = remote {
-            super::path(&self.net, remote, state.options.device)?;
+            let flow = self.flow(&state.options, state.local, remote);
+            super::path(&self.net, flow)?;
         }
         state.remote = remote;
         Ok(())
@@ -450,7 +528,7 @@ impl RawSocket {
         if self.protocol == RAW_PROTOCOL && self.family == Family::V4 {
             return self.send_whole(data, options);
         }
-        let path = super::path(&self.net, dst, options.device)?;
+        let path = super::path(&self.net, self.flow(&options, local, dst))?;
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
@@ -458,11 +536,12 @@ impl RawSocket {
             Some(local) => local,
             None => path.source()?,
         };
-        let header_len = if dst.is_ipv6() { 40 } else { 20 };
         if data.len() > 65_535 - 40 {
             return Err(Errno::EMSGSIZE);
         }
-        if !path.local && header_len + data.len() > path.mtu {
+        let header_len = if dst.is_ipv6() { 40 } else { 20 };
+        let whole = path.local || header_len + data.len() <= path.mtu;
+        if !whole && dst.is_ipv6() {
             return Err(Errno::EMSGSIZE);
         }
         let route = Route {
@@ -470,6 +549,7 @@ impl RawSocket {
             dst,
             ttl: options.ttl,
             tos: options.tos,
+            dont_fragment: whole,
             offload: false,
         };
         let sender = options.sender(&path);
@@ -505,7 +585,10 @@ impl RawSocket {
         }
         let mut head = data[..header_len.min(net::bytes::HEAD)].to_vec();
         let dst = Ipv4Addr::new(head[16], head[17], head[18], head[19]);
-        let path = super::path(&self.net, IpAddr::V4(dst), options.device)?;
+        let src = Ipv4Addr::new(head[12], head[13], head[14], head[15]);
+        let mut flow = self.flow(&options, Some(src.into()), dst.into());
+        flow.protocol = head[9];
+        let path = super::path(&self.net, flow)?;
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
@@ -677,7 +760,7 @@ fn plain(route: &Route, protocol: u8, data: Bytes) -> Packet {
                 header_len: ipv4::HEADER,
                 total_len: ipv4::HEADER + data.len(),
                 id: 0,
-                dont_fragment: true,
+                dont_fragment: route.dont_fragment,
                 more_fragments: false,
                 fragment_offset: 0,
                 ttl: route.ttl,

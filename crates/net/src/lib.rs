@@ -1,13 +1,14 @@
 //! TCP/IP as pure state machines: the wire formats of IPv4, IPv6, ICMP,
-//! ICMPv6, UDP and TCP, IPv4 fragment reassembly, and the TCP connection of
-//! RFC 9293 with its timers, congestion control and loss recovery.
+//! ICMPv6, UDP and TCP, IPv4 fragments, the errors a host or router sends
+//! and their rate limits, and the TCP connection of RFC 9293 with its
+//! timers, congestion control and loss recovery. Routes are in tables that
+//! rules lead to, and what the network says of a path is kept beside them.
 //!
 //! Below IP, the link layer of an Ethernet card: Ethernet, ARP and
-//! Neighbor Discovery frames, the neighbor cache both resolve through, the
-//! routing table, SLAAC addresses, segmentation of TCP super-segments and
-//! partial checksums for a device, the header virtio and TUN devices say
-//! so in, the classic BPF that packet sockets
-//! filter with, and the netlink messages that configure interfaces.
+//! Neighbor Discovery frames, the neighbor cache both resolve through,
+//! SLAAC addresses, segmentation of TCP super-segments and partial
+//! checksums for a device, the header virtio and TUN devices say so in, the
+//! settings of interfaces, and the netlink messages that configure them.
 //!
 //! Nothing here locks, sleeps or reads a clock. The kernel owns the sockets,
 //! their locks and the timers, and calls in with the time; the host tests
@@ -29,6 +30,7 @@ pub mod conf;
 pub mod exception;
 pub mod frag;
 pub mod gso;
+pub mod icmp;
 pub mod ip;
 pub mod neighbor;
 pub mod netlink;

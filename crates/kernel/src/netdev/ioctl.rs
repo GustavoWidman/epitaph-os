@@ -408,9 +408,6 @@ fn route(net: &Net, cmd: u32, arg: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     let mut route = Route {
-        table: table::MAIN,
-        dst: prefix,
-        kind: RouteKind::Unicast,
         gateway,
         oif,
         prefsrc,
@@ -421,6 +418,7 @@ fn route(net: &Net, cmd: u32, arg: u64) -> Result<u64, Errno> {
         } else {
             scope::LINK
         },
+        ..Route::new(table::MAIN, prefix, RouteKind::Unicast)
     };
     if flags & RTF_REJECT != 0 {
         route.kind = RouteKind::Unreachable;
@@ -429,18 +427,10 @@ fn route(net: &Net, cmd: u32, arg: u64) -> Result<u64, Errno> {
         route.oif = 0;
     } else {
         match gateway {
-            Some(gateway) if oif == 0 => {
-                let via = config
-                    .routes
-                    .lookup(gateway, None)
-                    .filter(|via| via.gateway.is_none() && via.kind == RouteKind::Unicast)
-                    .ok_or(Errno::ENETUNREACH)?;
-                route.oif = via.oif;
+            Some(gateway) => {
+                let via = config.routes.on_link(table::MAIN, gateway, oif);
+                route.oif = via.ok_or(Errno::ENETUNREACH)?.hop.oif;
             }
-            Some(gateway) if !config.routes.on_link(gateway, oif) => {
-                return Err(Errno::ENETUNREACH);
-            }
-            Some(_) => {}
             None if oif == 0 => return Err(Errno::ENODEV),
             None => {}
         }

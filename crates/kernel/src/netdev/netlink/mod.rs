@@ -1,5 +1,5 @@
 //! Netlink sockets of `NETLINK_ROUTE`, through which programs read and
-//! change links, addresses, routes and neighbors and hear of changes.
+//! change links, addresses, routes, rules and neighbors and hear of changes.
 //!
 //! A send runs the requests in it before it returns, under the locks of
 //! the configuration they read or change, and queues the answers on the
@@ -14,8 +14,12 @@
 //!
 //! Lock order: the configuration's writer, the sockets' list, a socket.
 
+mod address;
 mod link;
+mod neighbor;
+mod request;
 mod route;
+mod rule;
 
 use alloc::{collections::VecDeque, format, sync::Arc, vec::Vec};
 
@@ -47,12 +51,12 @@ use crate::{
     random,
     sync::IrqSpinLock,
 };
-use route::{Answer, Dump};
+use request::{Answer, Asker, Dump, Refused};
 
 /// Whose privileges a request has: the caller's, and of one that names no
 /// address also those the socket was opened with, as a program may be
 /// tricked into writing to a socket it was handed.
-struct Rights<'a> {
+pub struct Rights<'a> {
     opener: Option<&'a Cred>,
 }
 
@@ -84,6 +88,7 @@ const NETLINK_NO_ENOBUFS: u32 = 5;
 const NETLINK_LIST_MEMBERSHIPS: u32 = 9;
 const NETLINK_CAP_ACK: u32 = 10;
 const NETLINK_EXT_ACK: u32 = 11;
+const NETLINK_GET_STRICT_CHK: u32 = 12;
 
 /// A message waiting to be read.
 #[derive(Clone)]
@@ -122,6 +127,7 @@ struct State {
     no_enobufs: bool,
     cap_ack: bool,
     ext_ack: bool,
+    strict: bool,
 }
 
 impl State {
@@ -213,23 +219,31 @@ pub(super) fn announce(net: &Net, config: &Config, changes: &[Change], origin: O
         return;
     }
     for change in changes {
-        let (data, group) = route::notification(config, change, origin);
-        if data.is_empty() {
-            continue;
+        let (data, group) = request::notification(config, change, origin);
+        if !data.is_empty() {
+            broadcast(&sockets, data, group, echo.map(|echo| echo.port));
         }
-        let message = Queued {
-            data: Bytes::from_vec(data),
-            group,
+    }
+}
+
+/// Sends `data` to the sockets of `net` in `group`.
+fn tell(net: &Net, data: Vec<u8>, group: u32) {
+    broadcast(&net.netlink.lock(), data, group, None);
+}
+
+/// Sends `data` to those of `sockets` in `group` and to the one with `port`.
+fn broadcast(sockets: &[Arc<NetlinkSocket>], data: Vec<u8>, group: u32, port: Option<u32>) {
+    let message = Queued {
+        data: Bytes::from_vec(data),
+        group,
+    };
+    for socket in sockets {
+        let (own, groups) = {
+            let state = socket.state.lock();
+            (state.port, state.groups)
         };
-        for socket in sockets.iter() {
-            let (port, groups) = {
-                let state = socket.state.lock();
-                (state.port, state.groups)
-            };
-            let asked = echo.is_some_and(|echo| echo.port == port);
-            if groups & group_bit(group) != 0 || asked {
-                socket.deliver(message.clone());
-            }
+        if groups & group_bit(group) != 0 || port == Some(own) {
+            socket.deliver(message.clone());
         }
     }
 }
@@ -344,23 +358,32 @@ impl NetlinkSocket {
             } else {
                 Ok(true)
             };
-            let error = match result {
+            let (error, why) = match result {
                 // A dump ends with a message of its own.
                 Ok(false) => continue,
                 Ok(true) if header.flags & flags::ACK == 0 => continue,
-                Ok(true) => 0,
-                Err(error) => error as i32,
+                Ok(true) => (0, None),
+                Err(refused) => (refused.errno as i32, refused.why),
             };
             let mut writer = Writer::new(usize::MAX);
-            let capped = self.state.lock().cap_ack;
-            writer.acknowledge(port, &message, error, capped);
+            let (capped, explained) = {
+                let state = self.state.lock();
+                (state.cap_ack, state.ext_ack)
+            };
+            let why = why.filter(|_| explained);
+            writer.acknowledge(port, &message, error, why, capped);
             self.answer(writer.into_bytes());
         }
     }
 
     /// Runs one request; false when a dump answers it.
-    fn request(&self, port: u32, rights: &Rights, message: &Message) -> Result<bool, Errno> {
-        match route::request(&self.net, port, rights, message)? {
+    fn request(&self, port: u32, rights: &Rights, message: &Message) -> Result<bool, Refused> {
+        let asker = Asker {
+            port,
+            rights,
+            strict: self.state.lock().strict,
+        };
+        match request::request(&self.net, &asker, message)? {
             Answer::Done => Ok(true),
             Answer::Reply(data) => {
                 self.answer(data);
@@ -370,7 +393,7 @@ impl NetlinkSocket {
                 {
                     let mut state = self.state.lock();
                     if state.dump.is_some() {
-                        return Err(Errno::EBUSY);
+                        return Err(Errno::EBUSY.into());
                     }
                     state.dump = Some(dump);
                     state.continue_dump();
@@ -574,6 +597,7 @@ impl LinkSocket for NetlinkSocket {
             NETLINK_NO_ENOBUFS => state.no_enobufs,
             NETLINK_CAP_ACK => state.cap_ack,
             NETLINK_EXT_ACK => state.ext_ack,
+            NETLINK_GET_STRICT_CHK => state.strict,
             _ => return Err(Errno::ENOPROTOOPT),
         };
         if room < size_of::<i32>() {
@@ -610,6 +634,7 @@ impl LinkSocket for NetlinkSocket {
             }
             NETLINK_CAP_ACK => state.cap_ack = value != 0,
             NETLINK_EXT_ACK => state.ext_ack = value != 0,
+            NETLINK_GET_STRICT_CHK => state.strict = value != 0,
             _ => return Err(Errno::ENOPROTOOPT),
         }
         Ok(())

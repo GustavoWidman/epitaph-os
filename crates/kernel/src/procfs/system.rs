@@ -14,7 +14,7 @@ use abi::Timespec;
 use cred::{Capability, NsKind, OVERFLOW_ID};
 use vfs::inotify::LIMITS;
 
-use super::{Entry, Table};
+use super::{conf, Entry, Table};
 #[cfg(feature = "profile")]
 use crate::profile;
 use crate::{
@@ -129,10 +129,49 @@ static SYS_NET: Table = Table {
     ],
 };
 
+/// The entry of a number among the settings of a network namespace, within a
+/// range.
+macro_rules! net_number {
+    ($field:ident, $range:expr) => {
+        Entry::NetSetting(
+            |net| {
+                let value = net.inet.settings.$field.load(Ordering::Relaxed);
+                format!("{value}\n")
+            },
+            |net, text| {
+                let value = conf::parse(text)?;
+                if !$range.contains(&value) {
+                    return Err(abi::Errno::EINVAL);
+                }
+                net.inet.settings.$field.store(value, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+    };
+}
+
 static SYS_NET_IPV4: Table = Table {
     id: 9,
     entries: &[
-        ("ip_forward", Entry::File(netdev::proc::forwarding)),
+        ("conf", Entry::Confs(conf::Family::V4)),
+        (
+            "fib_multipath_hash_policy",
+            net_number!(hash_policy, (0..=1)),
+        ),
+        ("icmp_echo_ignore_all", net_number!(ignore_echo, (0..=1))),
+        (
+            "icmp_echo_ignore_broadcasts",
+            net_number!(ignore_broadcast_echo, (0..=1)),
+        ),
+        ("icmp_msgs_burst", net_number!(icmp_burst, (0..))),
+        ("icmp_msgs_per_sec", net_number!(icmp_per_second, (0..))),
+        ("icmp_ratelimit", net_number!(icmp_rate, (0..))),
+        ("icmp_ratemask", net_number!(icmp_mask, (i32::MIN..))),
+        ("ip_default_ttl", net_number!(ttl, (1..=255))),
+        (
+            "ip_forward",
+            Entry::NetSetting(conf::ip_forward, conf::set_ip_forward),
+        ),
         (
             "ip_local_port_range",
             Entry::NetSetting(inet::proc::port_range, inet::proc::set_port_range),
@@ -143,24 +182,26 @@ static SYS_NET_IPV4: Table = Table {
         ),
         (
             "ping_group_range",
-            Entry::NetSetting(inet::proc::pingers, inet::proc::set_pingers),
+            Entry::NetSetting(inet::proc::ping_range, inet::proc::set_ping_range),
         ),
     ],
 };
 
 static SYS_NET_IPV6: Table = Table {
     id: 10,
-    entries: &[("conf", Entry::Dir(&SYS_NET_IPV6_CONF))],
+    entries: &[
+        ("conf", Entry::Confs(conf::Family::V6)),
+        (
+            "fib_multipath_hash_policy",
+            net_number!(hash_policy6, (0..=1)),
+        ),
+        ("icmp", Entry::Dir(&SYS_NET_IPV6_ICMP)),
+    ],
 };
 
-static SYS_NET_IPV6_CONF: Table = Table {
+static SYS_NET_IPV6_ICMP: Table = Table {
     id: 11,
-    entries: &[("all", Entry::Dir(&SYS_NET_IPV6_CONF_ALL))],
-};
-
-static SYS_NET_IPV6_CONF_ALL: Table = Table {
-    id: 12,
-    entries: &[("forwarding", Entry::File(netdev::proc::forwarding))],
+    entries: &[("ratelimit", net_number!(icmp6_rate, (0..)))],
 };
 
 static SYS_FS: Table = Table {

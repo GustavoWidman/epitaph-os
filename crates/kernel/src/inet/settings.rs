@@ -1,0 +1,93 @@
+//! The numbers of `/proc/sys/net` that are about a network namespace and not
+//! one of its interfaces.
+
+use core::{
+    sync::atomic::{AtomicI32, AtomicU64, Ordering},
+    time::Duration,
+};
+
+use net::icmp::Rates;
+
+pub struct Settings {
+    /// `icmp_ratelimit` and `icmp_ratemask`, `icmp.ratelimit` of IPv6, and
+    /// `icmp_msgs_per_sec` and `icmp_msgs_burst`.
+    pub icmp_rate: AtomicI32,
+    pub icmp_mask: AtomicI32,
+    pub icmp6_rate: AtomicI32,
+    pub icmp_per_second: AtomicI32,
+    pub icmp_burst: AtomicI32,
+    /// `icmp_echo_ignore_all` and `icmp_echo_ignore_broadcasts`.
+    pub ignore_echo: AtomicI32,
+    pub ignore_broadcast_echo: AtomicI32,
+    /// `fib_multipath_hash_policy`: 1 to choose among the hops of a route by
+    /// the ports too.
+    pub hash_policy: AtomicI32,
+    pub hash_policy6: AtomicI32,
+    /// `ip_default_ttl`.
+    pub ttl: AtomicI32,
+    /// `ping_group_range`, the first group in the low half; none by default.
+    pub ping_groups: AtomicU64,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        let rates = Rates::default();
+        Settings {
+            icmp_rate: AtomicI32::new(rates.v4),
+            icmp_mask: AtomicI32::new(rates.v4_mask),
+            icmp6_rate: AtomicI32::new(rates.v6),
+            icmp_per_second: AtomicI32::new(rates.per_second),
+            icmp_burst: AtomicI32::new(rates.burst),
+            ignore_echo: AtomicI32::new(0),
+            ignore_broadcast_echo: AtomicI32::new(1),
+            hash_policy: AtomicI32::new(0),
+            hash_policy6: AtomicI32::new(0),
+            ttl: AtomicI32::new(super::DEFAULT_TTL.into()),
+            ping_groups: AtomicU64::new(1),
+        }
+    }
+}
+
+impl Settings {
+    pub fn rates(&self) -> Rates {
+        let load = |value: &AtomicI32| value.load(Ordering::Relaxed);
+        Rates {
+            v4: load(&self.icmp_rate),
+            v6: load(&self.icmp6_rate),
+            v4_mask: load(&self.icmp_mask),
+            per_second: load(&self.icmp_per_second),
+            burst: load(&self.icmp_burst),
+        }
+    }
+
+    pub fn hashes_ports(&self, v6: bool) -> bool {
+        let policy = if v6 {
+            &self.hash_policy6
+        } else {
+            &self.hash_policy
+        };
+        policy.load(Ordering::Relaxed) == 1
+    }
+
+    /// The hop limit of a packet whose socket sets none.
+    pub fn default_ttl(&self) -> u8 {
+        self.ttl.load(Ordering::Relaxed) as u8
+    }
+
+    /// The groups whose members may open a ping socket, the first and the
+    /// last.
+    pub fn ping_range(&self) -> (u32, u32) {
+        let both = self.ping_groups.load(Ordering::Relaxed);
+        (both as u32, (both >> 32) as u32)
+    }
+
+    pub fn set_ping_range(&self, first: u32, last: u32) {
+        let both = u64::from(first) | u64::from(last) << 32;
+        self.ping_groups.store(both, Ordering::Relaxed);
+    }
+}
+
+/// A rate in milliseconds between two messages.
+pub fn spacing(rate: i32) -> Duration {
+    Duration::from_millis(rate.max(0) as u64)
+}

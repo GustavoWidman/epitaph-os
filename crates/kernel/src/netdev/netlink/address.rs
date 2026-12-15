@@ -1,0 +1,245 @@
+//! The requests about addresses.
+
+use alloc::vec::Vec;
+use core::{net::IpAddr, time::Duration};
+
+use abi::Errno;
+use net::{
+    netlink::{flags as nlm, ifa, kind, AddressBody, Attributes, Header, Message, Writer},
+    Instant,
+};
+
+use super::request::{
+    check_filter, family_of, is_v6, lists, parse, parse_filter, refuse, width, with, Answer, Dump,
+    Result,
+};
+use crate::{
+    inet,
+    namespace::Net,
+    netdev::{
+        config::{address_flags, Address, Origin},
+        Name, LOOPBACK,
+    },
+};
+
+/// The whole seconds from now until `at`; all ones when it never comes.
+fn seconds_until(at: Option<Instant>) -> u32 {
+    at.map_or(u32::MAX, |at| at.since(inet::now()).as_secs() as u32)
+}
+
+pub(super) fn message(writer: &mut Writer, header: Header, address: &Address) -> bool {
+    let v4 = address.addr.is_ipv4();
+    let body = AddressBody {
+        family: family_of(address.addr),
+        prefix_len: address.prefix_len,
+        flags: address.flags as u8,
+        scope: address.scope,
+        index: address.ifindex,
+    };
+    let preferred = if address.flags & address_flags::DEPRECATED != 0 {
+        0
+    } else {
+        seconds_until(address.preferred_until)
+    };
+    let valid = seconds_until(address.valid_until);
+    writer.message(header, &body, |out| {
+        out.ip(ifa::ADDRESS, address.peer.unwrap_or(address.addr));
+        if v4 || address.peer.is_some() {
+            out.ip(ifa::LOCAL, address.addr);
+        }
+        if let Some(broadcast) = address.broadcast {
+            out.ip(ifa::BROADCAST, broadcast.into());
+        }
+        if v4 {
+            out.string(ifa::LABEL, address.label.as_bytes());
+        }
+        if address.protocol != 0 {
+            out.u8(ifa::PROTO, address.protocol);
+        }
+        if address.metric != 0 {
+            out.u32(ifa::RT_PRIORITY, address.metric);
+        }
+        out.u32(ifa::FLAGS, address.flags);
+        // When the address was made and last changed is not kept.
+        out.words(ifa::CACHEINFO, &[preferred, valid, 0, 0]);
+    })
+}
+
+pub(super) fn dump(
+    net: &Net,
+    strict: bool,
+    family: u8,
+    request: &Message,
+    mut header: Header,
+) -> Result<Dump> {
+    let (body, attributes) = parse_filter::<AddressBody>(request, strict)?;
+    check_filter(&attributes, &[], strict)?;
+    let mut only = 0;
+    if strict {
+        if (body.prefix_len, body.flags, body.scope) != (0, 0, 0) {
+            let why = "ipv4: Invalid values in header for address dump request";
+            return refuse(Errno::EINVAL, why);
+        }
+        only = body.index;
+        if only != 0 {
+            net.config().link(only).ok_or(Errno::ENODEV)?;
+            header.flags |= nlm::DUMP_FILTERED;
+        }
+    }
+    let config = net.config();
+    let wanted = |a: &&Address| lists(family, a.addr) && (only == 0 || a.ifindex == only);
+    let mut addresses: Vec<Address> = config.addresses.iter().filter(wanted).copied().collect();
+    addresses.sort_by_key(|a| a.addr.is_ipv6());
+    Ok(Dump::new(header, addresses, |writer, header, address| {
+        message(writer, with(header, kind::NEW_ADDRESS), address)
+    }))
+}
+
+/// The lifetimes of an `IFA_CACHEINFO`: when the address is deprecated and
+/// when it ends, `EINVAL` for one that has ended or is preferred for longer
+/// than it is valid.
+fn lifetimes(attributes: &Attributes, v6: bool) -> Result<(u32, u32)> {
+    let Some(info) = attributes.array::<16>(ifa::CACHEINFO)? else {
+        return Ok((u32::MAX, u32::MAX));
+    };
+    let [p0, p1, p2, p3, v0, v1, v2, v3, ..] = info;
+    let preferred = u32::from_ne_bytes([p0, p1, p2, p3]);
+    let valid = u32::from_ne_bytes([v0, v1, v2, v3]);
+    if valid == 0 || preferred > valid {
+        let why = match (v6, valid) {
+            (true, _) => "address lifetime invalid",
+            (_, 0) => "ipv4: valid_lft is zero",
+            _ => "ipv4: preferred_lft is greater than valid_lft",
+        };
+        return refuse(Errno::EINVAL, why);
+    }
+    Ok((preferred, valid))
+}
+
+pub(super) fn add(net: &Net, request: &Message, origin: Origin) -> Result<()> {
+    let (body, attributes) = parse::<AddressBody>(request)?;
+    let v6 = is_v6(body.family)?;
+    let ip = |kind| attributes.ip(kind, v6);
+    let (local, prefix) = (ip(ifa::LOCAL)?, ip(ifa::ADDRESS)?);
+    // An IPv6 request may name the address as the prefix alone.
+    let addr = if v6 { local.or(prefix) } else { local };
+    if body.prefix_len > width(v6) {
+        let why = if v6 {
+            "IPv6 address prefix length larger than 128"
+        } else {
+            "ipv4: Invalid prefix length"
+        };
+        return refuse(Errno::EINVAL, why);
+    }
+    let Some(addr) = addr else {
+        return refuse(Errno::EINVAL, "ipv4: Local address is not supplied");
+    };
+    let (preferred, valid) = lifetimes(&attributes, v6)?;
+    let config = net.config();
+    let Some(link) = config.link(body.index) else {
+        return refuse(Errno::ENODEV, "ipv4: Device not found");
+    };
+    let label = match attributes.string(ifa::LABEL) {
+        Some(label) if !v6 => Name::new(label).ok_or(Errno::ERANGE)?,
+        _ => link.interface.name,
+    };
+    if addr.is_unspecified() && !v6 {
+        // Linux takes the request and adds nothing.
+        return Ok(());
+    }
+    let loopback = link.index() == LOOPBACK;
+    if v6 && (addr.is_unspecified() || addr.is_multicast() || (addr.is_loopback() && !loopback)) {
+        return refuse(Errno::EADDRNOTAVAIL, "Cannot assign requested address");
+    }
+    if v6 && link.conf6.disabled() {
+        return refuse(Errno::EACCES, "IPv6 is disabled on this device");
+    }
+    let asked = attributes.u32(ifa::FLAGS)?.unwrap_or(body.flags.into());
+    let mut flags = asked & address_flags::NOPREFIXROUTE;
+    if v6 {
+        flags |= asked & address_flags::NODAD;
+    }
+    if valid == u32::MAX {
+        flags |= address_flags::PERMANENT;
+    }
+    if preferred == 0 {
+        flags |= address_flags::DEPRECATED;
+    }
+    let now = inet::now();
+    let after =
+        |seconds: u32| (seconds != u32::MAX).then(|| now + Duration::from_secs(u64::from(seconds)));
+    let mut address = Address::permanent(body.index, label, addr, body.prefix_len);
+    address.peer = prefix.filter(|peer| *peer != addr && !peer.is_unspecified());
+    if !v6 {
+        address.scope = body.scope;
+        address.broadcast = match ip(ifa::BROADCAST)? {
+            Some(IpAddr::V4(broadcast)) if !broadcast.is_unspecified() => Some(broadcast),
+            _ => None,
+        };
+    }
+    address.flags = flags;
+    address.metric = attributes.u32(ifa::RT_PRIORITY)?.unwrap_or(0);
+    address.protocol = attributes.u8(ifa::PROTO)?.unwrap_or(0);
+    address.valid_until = after(valid);
+    address.preferred_until = after(preferred);
+    let header = request.header.flags;
+    let replace = header & nlm::REPLACE != 0 && header & nlm::EXCL == 0;
+    net.change_from(Some(origin), |draft| match draft.add_address(address) {
+        Err(Errno::EEXIST) if replace => Ok(draft.update_address(address)?),
+        Err(Errno::EEXIST) if v6 => refuse(Errno::EEXIST, "address already assigned"),
+        Err(Errno::EEXIST) => refuse(Errno::EEXIST, "ipv4: Address already assigned"),
+        result => Ok(result?),
+    })
+}
+
+pub(super) fn delete(net: &Net, request: &Message, origin: Origin) -> Result<()> {
+    let (body, attributes) = parse::<AddressBody>(request)?;
+    let v6 = is_v6(body.family)?;
+    let ip = |kind| attributes.ip(kind, v6);
+    let (local, prefix) = (ip(ifa::LOCAL)?, ip(ifa::ADDRESS)?);
+    if v6 && (body.prefix_len > 128 || local.or(prefix).is_none()) {
+        return Err(Errno::EINVAL.into());
+    }
+    let label = attributes.string(ifa::LABEL);
+    net.change_from(Some(origin), |draft| {
+        let config = draft.config();
+        if config.link(body.index).is_none() {
+            return refuse(Errno::ENODEV, "ipv4: Device not found");
+        }
+        // Of an IPv4 address, each thing the request names must match.
+        let matches = |a: &&Address| {
+            if v6 {
+                return Some(a.addr) == local.or(prefix) && a.prefix_len == body.prefix_len;
+            }
+            a.addr.is_ipv4()
+                && local.is_none_or(|local| local == a.addr)
+                && label.is_none_or(|label| label == a.label.as_bytes())
+                && prefix.is_none_or(|prefix| {
+                    body.prefix_len == a.prefix_len && a.prefix().contains(prefix)
+                })
+        };
+        let Some(&address) = config.addresses_of(body.index).find(matches) else {
+            return refuse(Errno::EADDRNOTAVAIL, "ipv4: Address not found");
+        };
+        Ok(draft.remove_address(&address)?)
+    })
+}
+
+/// One address: Linux looks up IPv6 ones only.
+pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer> {
+    let (body, attributes) = parse::<AddressBody>(request)?;
+    if !is_v6(body.family)? {
+        return Err(Errno::EOPNOTSUPP.into());
+    }
+    let ip = |kind| attributes.ip(kind, true);
+    let addr = ip(ifa::LOCAL)?.or(ip(ifa::ADDRESS)?).ok_or(Errno::EINVAL)?;
+    let config = net.config();
+    let found = config
+        .addresses
+        .iter()
+        .find(|a| a.addr == addr && (body.index == 0 || a.ifindex == body.index))
+        .ok_or(Errno::EADDRNOTAVAIL)?;
+    let mut writer = Writer::new(usize::MAX);
+    message(&mut writer, with(reply, kind::NEW_ADDRESS), found);
+    Ok(Answer::Reply(writer.into_bytes()))
+}

@@ -177,6 +177,7 @@ mod tests {
             dst: dst.parse().unwrap(),
             ttl: 64,
             tos: 0,
+            dont_fragment: true,
             offload: true,
         };
         let payload = Payload::from_bytes(Bytes::from_vec(data));

@@ -2,10 +2,12 @@
 
 mod sim;
 
+use std::cell::Cell;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::Duration;
 
-use net::tcp::{Config, Error, Events, State};
+use net::tcp::{Config, Error, Events, Seq, State};
 use sim::{pattern, v4, v6, Faults, Key, Net};
 
 const SERVER_PORT: u16 = 80;
@@ -385,6 +387,54 @@ fn sack_retransmits_only_the_hole() {
     let info = net.a.conn(client).info(net.now);
     assert_eq!(info.options & 2, 2);
     assert_eq!(info.total_retrans, 1);
+}
+
+/// A router drops what is too big for its next link and says so, as ICMP
+/// does: the stream goes on in smaller segments at once.
+#[test]
+fn a_path_that_takes_smaller_packets() {
+    for limit in [0, 60_000] {
+        let config = Config {
+            segment_limit: limit,
+            ..config()
+        };
+        let mut net = Net::new(v4(1), v4(2), config, Faults::default(), 41);
+        let (client, server) = handshake(&mut net);
+        let lost = Rc::new(Cell::new(None));
+        let seen_by_router = lost.clone();
+        net.filter = Some(Box::new(move |to_b, seen| {
+            let drop = to_b && seen.len > 948;
+            if drop {
+                seen_by_router.set(Some(seen.seq));
+            }
+            drop
+        }));
+        let data = pattern(200_000, 42);
+        let start = net.now;
+        let (mut written, mut got) = (0, Vec::new());
+        let done = net.run(Duration::from_secs(30), |net| {
+            net.act(true, |host, now, out| {
+                host.write(now, client, &data, &mut written, out)
+            });
+            // What went out may be lost by now.
+            net.act(true, |host, now, out| {
+                if let Some(seq) = lost.take() {
+                    let connection = host.conn(client);
+                    assert!(!connection.path_mtu(Seq(seq.wrapping_sub(1 << 30)), 900));
+                    connection.path_mtu(Seq(seq), 1000);
+                    connection.output(now, out);
+                }
+            });
+            net.act(false, |host, now, out| {
+                host.read(now, server, &mut got, out)
+            });
+            got.len() == data.len()
+        });
+        assert!(done && got == data);
+        assert_eq!(net.a.conn(client).mss(), 948);
+        // No timeout was waited for.
+        assert!(net.now.since(start) < Duration::from_millis(200));
+    }
 }
 
 #[test]

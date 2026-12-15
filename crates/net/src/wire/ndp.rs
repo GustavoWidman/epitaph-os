@@ -15,6 +15,7 @@ pub const ROUTER_SOLICITATION: u8 = 133;
 pub const ROUTER_ADVERTISEMENT: u8 = 134;
 pub const NEIGHBOR_SOLICITATION: u8 = 135;
 pub const NEIGHBOR_ADVERTISEMENT: u8 = 136;
+pub const REDIRECT: u8 = 137;
 
 /// The hop limit every Neighbor Discovery message carries, which proves it
 /// was not forwarded.
@@ -26,6 +27,7 @@ pub const ALL_ROUTERS: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 const SOURCE_LINK_ADDRESS: u8 = 1;
 const TARGET_LINK_ADDRESS: u8 = 2;
 const PREFIX_INFORMATION: u8 = 3;
+const REDIRECTED_HEADER: u8 = 4;
 const MTU: u8 = 5;
 
 /// The solicited-node multicast group of `address`, RFC 4291 section
@@ -299,16 +301,7 @@ impl Message {
     /// The IPv6 packet carrying the message, with its hop limit and
     /// checksum.
     pub fn packet(&self, src: Ipv6Addr, dst: Ipv6Addr) -> Packet {
-        let bytes = self.emit();
-        let route = Route {
-            src: IpAddr::V6(src),
-            dst: IpAddr::V6(dst),
-            ttl: HOP_LIMIT,
-            tos: 0,
-            offload: false,
-        };
-        let rest = Payload::from_bytes(Bytes::copy_from(&bytes[8..]));
-        ip::build(&route, ip::ICMPV6, &bytes[..8], 2, rest)
+        carry(&self.emit(), src, dst)
     }
 }
 
@@ -324,6 +317,46 @@ pub fn solicitation(
     let source = (!src.is_unspecified()).then_some(mac);
     let dst = unicast.unwrap_or_else(|| solicited_node(target));
     Message::NeighborSolicitation { target, source }.packet(src, dst)
+}
+
+/// The message by which the router `src` tells `dst`, the sender of
+/// `packet`, that `target` is nearer to `destination`, or is it, and the MAC
+/// of `target` if it knows that. It quotes what fits into the least MTU.
+pub fn redirect(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    target: Ipv6Addr,
+    destination: Ipv6Addr,
+    mac: Option<Mac>,
+    packet: &[u8],
+) -> Packet {
+    let mut out = alloc::vec![REDIRECT, 0, 0, 0, 0, 0, 0, 0];
+    out.extend_from_slice(&target.octets());
+    out.extend_from_slice(&destination.octets());
+    if let Some(mac) = mac {
+        out.extend_from_slice(&[TARGET_LINK_ADDRESS, 1]);
+        out.extend_from_slice(&mac.0);
+    }
+    let room = super::ipv6::MIN_MTU - super::ipv6::HEADER - out.len() - 8;
+    let quote = &packet[..packet.len().min(room) / 8 * 8];
+    out.extend_from_slice(&[REDIRECTED_HEADER, (quote.len() / 8 + 1) as u8]);
+    out.extend_from_slice(&[0; 6]);
+    out.extend_from_slice(quote);
+    carry(&out, src, dst)
+}
+
+/// The IPv6 packet of the message `bytes`, with its hop limit and checksum.
+fn carry(bytes: &[u8], src: Ipv6Addr, dst: Ipv6Addr) -> Packet {
+    let route = Route {
+        src: IpAddr::V6(src),
+        dst: IpAddr::V6(dst),
+        ttl: HOP_LIMIT,
+        tos: 0,
+        dont_fragment: true,
+        offload: false,
+    };
+    let rest = Payload::from_bytes(Bytes::copy_from(&bytes[8..]));
+    ip::build(&route, ip::ICMPV6, &bytes[..8], 2, rest)
 }
 
 #[cfg(test)]

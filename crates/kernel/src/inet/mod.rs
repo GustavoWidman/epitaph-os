@@ -15,25 +15,36 @@
 //! and its acknowledgment, runs to its end on the calling CPU without a
 //! lock shared by every packet. Timers deliver the same way from the timer
 //! interrupt, and a card's receive path from its interrupt.
+//!
+//! A packet an interface received takes a route as well, which says whether
+//! it is for this machine or for another, to which [`forward`] sends it on
+//! by the same queue. The points on the way where Linux asks netfilter are
+//! named after its hooks.
 
 pub mod filter;
+pub mod forward;
 pub mod icmp;
 pub mod ports;
 pub mod proc;
+pub mod settings;
 pub mod tcp;
 pub mod udp;
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
 use abi::Errno;
 use net::{
-    frag::Reassembler,
+    bytes::Checksum,
+    exception::Exceptions,
+    frag::{self, Reassembler},
+    icmp::{Error, Limiter},
     ip::{self, Datagram},
-    route::Kind as RouteKind,
+    route::{Flow, Kind as RouteKind, NoRoute},
     wire::{
         ethernet::{Header, Mac},
         ipv4, ipv6,
@@ -45,7 +56,7 @@ use vfs::OpenFile;
 
 use crate::{
     namespace::Net,
-    netdev::{self, Config, Count, Direction, Kind, LOOPBACK},
+    netdev::{self, config, Config, Count, Direction, Kind, Link, LOOPBACK},
     percpu::{self, MAX_CPUS},
     random,
     sync::IrqSpinLock,
@@ -107,6 +118,12 @@ pub struct Common {
     /// `SO_BINDTODEVICE`: the interface the socket sends through, zero
     /// for any.
     pub device: u32,
+    /// `SO_MARK`, for the rules that choose a routing table.
+    pub mark: u32,
+    /// `IP_FREEBIND` and `IP_TRANSPARENT`: the socket may have an address
+    /// that is not this machine's.
+    pub freebind: bool,
+    pub transparent: bool,
 }
 
 impl Default for Common {
@@ -126,6 +143,9 @@ impl Default for Common {
             linger: None,
             uid: 0,
             device: 0,
+            mark: 0,
+            freebind: false,
+            transparent: false,
         }
     }
 }
@@ -135,8 +155,32 @@ impl Common {
     pub fn sender(&self, path: &Path) -> Sender {
         Sender {
             device: self.device,
+            mark: self.mark,
+            uid: self.uid,
             local: path.local,
         }
+    }
+
+    /// What the route of a packet of `protocol` from `src`, or from whatever
+    /// address the route has, to `dst` depends on.
+    pub fn flow(&self, protocol: u8, src: SocketAddr, dst: SocketAddr) -> Flow {
+        Flow {
+            src: Some(src.ip()).filter(|src| !src.is_unspecified()),
+            oif: self.device,
+            mark: self.mark,
+            uid: self.uid,
+            tos: self.tos,
+            protocol,
+            sport: src.port(),
+            dport: dst.port(),
+            ..Flow::to(dst.ip())
+        }
+    }
+
+    /// Whether the socket may be bound to `address`: the wildcard, one of
+    /// this machine's, or any if the program asked for that.
+    pub fn bindable(&self, net: &Net, address: IpAddr) -> bool {
+        address.is_unspecified() || self.freebind || self.transparent || net.is_local(address)
     }
 }
 
@@ -150,10 +194,44 @@ pub struct Tables {
     pub raw: icmp::RawSockets,
     pub range: ports::Range,
     pub unprivileged: ports::Unprivileged,
-    /// The groups, from the first to the second, whose members may open ping
-    /// sockets once there are any.
-    pub pingers: IrqSpinLock<proc::Pingers>,
+    pub settings: settings::Settings,
     reassembler: IrqSpinLock<Reassembler>,
+    /// What holds back the errors to senders.
+    limiter: IrqSpinLock<Limiter>,
+    learned: Learned,
+}
+
+/// What routers said of single destinations, and how many those are, so that
+/// a packet looks only when there are some.
+#[derive(Default)]
+struct Learned {
+    exceptions: IrqSpinLock<Exceptions>,
+    count: AtomicUsize,
+}
+
+impl Learned {
+    fn get(&self, dst: IpAddr) -> Option<net::exception::Exception> {
+        if self.count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        self.exceptions.lock().get(now(), dst)
+    }
+
+    fn learn(&self, dst: IpAddr, change: impl FnOnce(&mut net::exception::Exception)) {
+        let mut exceptions = self.exceptions.lock();
+        exceptions.learn(now(), dst, change);
+        self.count.store(exceptions.len(), Ordering::Relaxed);
+    }
+}
+
+/// Forgets what routers said, as it may not hold after the routes changed.
+pub fn routes_changed(net: &Net) {
+    let learned = &net.inet.learned;
+    if learned.count.load(Ordering::Relaxed) != 0 {
+        let mut exceptions = learned.exceptions.lock();
+        exceptions.clear();
+        learned.count.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Resets what closed sockets left in `net`, whose last hold went.
@@ -176,8 +254,10 @@ pub fn kernel_instant(at: net::Instant) -> crate::time::Instant {
 /// Where packets to a destination go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Path {
-    /// The MTU of the link, or of `lo` for this machine.
+    /// The largest packet that gets there, as far as is known.
     pub mtu: usize,
+    /// The MSS to offer to a TCP peer, zero for what the MTU allows.
+    pub advmss: usize,
     /// The packets stay on this machine.
     pub local: bool,
     /// The destination is a broadcast address.
@@ -194,25 +274,46 @@ impl Path {
     }
 }
 
-/// Where packets to `dst` go, through interface `device` unless zero;
-/// `ENETUNREACH` without a route.
-pub fn path(net: &Net, dst: IpAddr, device: u32) -> Result<Path, Errno> {
+/// The errno of a packet without a route.
+pub fn unroutable(error: NoRoute) -> Errno {
+    match error {
+        NoRoute::Network => Errno::ENETUNREACH,
+        NoRoute::Host => Errno::EHOSTUNREACH,
+        NoRoute::Prohibited => Errno::EACCES,
+        NoRoute::Blackhole => Errno::EINVAL,
+    }
+}
+
+/// Where the packets of `flow` go; an error without a route.
+pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
     let config = net.config();
-    let path = config.path(dst, device).ok_or(Errno::ENETUNREACH)?;
+    spread(net, &mut flow);
+    let path = config.path(&flow).map_err(unroutable)?;
+    let mut mtu = path.mtu;
+    if !path.is_local() {
+        if let Some(learned) = net.inet.learned.get(flow.dst).filter(|l| l.mtu != 0) {
+            mtu = mtu.min(learned.mtu);
+        }
+    }
+    // What a path takes less than its link says nothing of the way back.
+    let link = config.link(path.oif).map_or(mtu, |link| link.mtu);
+    let advmss = match path.advmss {
+        0 if mtu < link => net::ip::max_payload(flow.dst, link) - 20,
+        advmss => advmss,
+    };
     Ok(Path {
-        mtu: path.mtu,
-        local: path.local,
-        broadcast: path.route.kind == RouteKind::Broadcast,
-        source: config.source_along(&path, dst),
+        mtu,
+        advmss,
+        local: path.is_local(),
+        broadcast: path.kind == RouteKind::Broadcast,
+        source: config.source_along(&path, flow.dst),
     })
 }
 
-/// The source address for traffic to `dst` through `device` unless zero:
-/// `ENETUNREACH` without a route.
-pub fn source_for(net: &Net, dst: IpAddr, device: u32) -> Result<IpAddr, Errno> {
-    net.config()
-        .source_for(dst, device)
-        .ok_or(Errno::ENETUNREACH)
+/// Sets what chooses among the hops of a route for `flow`.
+fn spread(net: &Net, flow: &mut Flow) {
+    let by_ports = net.inet.settings.hashes_ports(flow.dst.is_ipv6());
+    flow.spread(secret(), by_ports);
 }
 
 /// Where a connection to `dst` goes: the wildcard address means this
@@ -227,12 +328,6 @@ pub fn destination(dst: SocketAddr) -> SocketAddr {
         }
         _ => dst,
     }
-}
-
-/// Whether an address may be bound: the wildcard or one of this
-/// machine's.
-pub fn bindable(net: &Net, address: IpAddr) -> bool {
-    address.is_unspecified() || net.is_local(address)
 }
 
 /// A secret for sequence numbers and port choices, chosen at first use.
@@ -262,6 +357,12 @@ pub fn flow_hash(local: SocketAddr, remote: SocketAddr, salt: u64) -> u64 {
     hash
 }
 
+/// Which of the limiter's slots a peer has.
+fn peer_hash(peer: IpAddr) -> u32 {
+    let peer = SocketAddr::new(peer, 0);
+    (flow_hash(peer, peer, 9) >> 32) as u32
+}
+
 /// The initial sequence number of RFC 6528: a 4 µs clock plus a keyed
 /// hash of the connection's addresses.
 pub fn initial_sequence(local: SocketAddr, remote: SocketAddr) -> net::tcp::Seq {
@@ -281,6 +382,8 @@ const SPARE_ROOM: usize = 64;
 pub struct Sender {
     /// The interface its socket is bound to, zero for none.
     pub device: u32,
+    pub mark: u32,
+    pub uid: u32,
     /// The packet was built for this machine, so it takes no route: should
     /// the address have gone since, the input path drops it.
     pub local: bool,
@@ -365,8 +468,8 @@ fn packet_destination(packet: &Packet) -> Option<IpAddr> {
     }
 }
 
-/// Sends `packet` along its route: back in through `lo` when it is for
-/// this machine, else out its interface.
+/// Sends `packet`, which this machine made, along its route: back in through
+/// `lo` when it is for this machine, else out its interface.
 #[inline]
 fn output(config: &Config, packet: Packet, sender: Sender, out: &mut Queue) {
     if sender.local {
@@ -375,22 +478,85 @@ fn output(config: &Config, packet: Packet, sender: Sender, out: &mut Queue) {
     let Some(dst) = packet_destination(&packet) else {
         return;
     };
-    let Some(route) = config.route(dst, sender.device) else {
+    let mut flow = Flow::to(dst);
+    if !config.routes.by_destination(dst.is_ipv6()) {
+        let Some(whole) = ip::flow(&packet) else {
+            return;
+        };
+        flow = whole;
+        flow.mark = sender.mark;
+        flow.uid = sender.uid;
+        spread(out.net, &mut flow);
+    }
+    flow.oif = sender.device;
+    let Ok(mut path) = config.path(&flow) else {
         return;
     };
-    match route.kind {
-        RouteKind::Local => loopback(config, packet, out),
-        RouteKind::Unicast | RouteKind::Broadcast | RouteKind::Multicast => {
-            let Some(link) = config.link(route.oif).filter(|link| link.is_up()) else {
-                return;
-            };
-            match link.interface.kind {
-                Kind::Loopback => loopback(config, packet, out),
-                Kind::Ethernet => netdev::ethernet::output(link, &route, dst, packet),
+    if path.kind == RouteKind::Unicast {
+        if let Some(learned) = out.net.inet.learned.get(dst) {
+            path.gateway = learned.gateway.or(path.gateway);
+            if learned.mtu != 0 {
+                path.mtu = path.mtu.min(learned.mtu);
             }
         }
-        _ => {}
     }
+    // NF_INET_LOCAL_OUT: a packet of this machine with its route. One that
+    // is changed here takes another route.
+    if let Some(packet) = leave(config, &path, dst, packet, out) {
+        // The path shrank since the sender chose the size.
+        let quoted = net::icmp::Quoted::parse(packet.front());
+        if let Some(quoted) = quoted {
+            icmp::too_big(&quoted, path.mtu, out);
+        }
+    }
+}
+
+/// Sends `packet`, of this machine or forwarded, over the interface of
+/// `path`; gives it back when it is too big and may not be cut.
+#[inline]
+fn leave(
+    config: &Config,
+    path: &config::Path,
+    dst: IpAddr,
+    packet: Packet,
+    out: &mut Queue,
+) -> Option<Packet> {
+    // NF_INET_POST_ROUTING: a packet about to go out, over whatever
+    // interface.
+    let link = config.link(path.oif)?;
+    if link.interface.kind == Kind::Loopback {
+        loopback(config, packet, out);
+        return None;
+    }
+    if ip::packet_size(&packet) <= path.mtu {
+        netdev::ethernet::output(link, path, dst, packet);
+        return None;
+    }
+    if !ip::may_fragment(&packet) {
+        return Some(packet);
+    }
+    for fragment in fragments(packet, path.mtu) {
+        netdev::ethernet::output(link, path, dst, fragment);
+    }
+    None
+}
+
+/// The fragments of `packet` for a path of `mtu`, none if it is broken. A
+/// super-segment is cut into its segments first.
+#[cold]
+fn fragments(mut packet: Packet, mtu: usize) -> Vec<Packet> {
+    if let Some(mss) = packet.gso {
+        let segments = net::gso::segment(&packet, usize::from(mss)).unwrap_or_default();
+        let cut = |segment| fragments(segment, mtu);
+        return segments.into_iter().flat_map(cut).collect();
+    }
+    if packet.checksum == Checksum::Missing && net::gso::finish_checksum(&mut packet).is_err() {
+        return Vec::new();
+    }
+    // Ids that no other machine can guess.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = secret().wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) as u16;
+    frag::fragment(&packet, mtu, id).unwrap_or_default()
 }
 
 /// Hands `packet` back to the input path through `lo`, which counts it as
@@ -413,80 +579,78 @@ fn loopback(config: &Config, packet: Packet, out: &mut Queue) {
             netdev::packet::tap(&lo.interface, &header, &packet, direction);
         }
     }
-    input(config, packet, LOOPBACK, out);
+    input(config, packet, lo, true, out);
 }
 
-/// A packet an interface received, delivered to the sockets it is for,
-/// with what they answer sent along.
-pub fn receive(net: &Net, config: &Config, packet: Packet, interface: u32) {
+/// A packet that arrived on `link`, delivered to the sockets it is for or
+/// sent on, with what they answer sent along. `host` unless its frame was
+/// for a group of stations.
+pub fn receive(net: &Net, config: &Config, packet: Packet, link: &Link, host: bool) {
     let mut out = Queue::new(net);
-    input(config, packet, interface, &mut out);
+    input(config, packet, link, host, &mut out);
     out.flush();
 }
 
-/// A packet arriving on interface `index`. IP forwarding is off, so a
-/// packet for another machine is dropped; broadcast and multicast reach
-/// UDP and ICMP only.
-fn input(config: &Config, packet: Packet, index: u32, out: &mut Queue) {
-    let dropped = || {
-        if let Some(link) = config.link(index) {
-            link.interface.count(Count::ReceiveDropped);
-        }
+/// A packet arriving on `link`: for this machine, for a group, which reaches
+/// UDP and ICMP only, or for another machine.
+fn input(config: &Config, packet: Packet, link: &Link, host: bool, out: &mut Queue) {
+    let index = link.index();
+    let dropped = || link.interface.count(Count::ReceiveDropped);
+    let Ok(datagram) = ip::parse(packet) else {
+        return dropped();
     };
-    let datagram = match ip::parse(packet) {
-        Ok(datagram) if datagram.fragment => {
-            if datagram.dst.is_ipv6() {
-                return dropped();
-            }
-            let mut reassembler = out.net.inet.reassembler.lock();
-            let whole = reassembler.insert(now(), &datagram);
-            drop(reassembler);
-            if let Ok(Some(whole)) = whole {
-                input(config, whole, index, out);
-            }
-            return;
-        }
-        Ok(datagram) => datagram,
-        Err(_) => return dropped(),
-    };
-    // Loopback addresses never come off a wire, nor does a packet from one
-    // of this host's addresses or from a group: Linux takes them for
-    // martians.
-    if index != LOOPBACK {
-        let group = match datagram.src {
-            IpAddr::V4(v4) => v4.is_broadcast() || v4.is_multicast(),
-            IpAddr::V6(v6) => v6.is_multicast(),
-        };
-        if group
-            || ip::is_loopback(datagram.dst)
-            || ip::is_loopback(datagram.src)
-            || config.is_local(datagram.src)
-        {
-            return dropped();
-        }
-    }
-    if !config.is_local(datagram.dst) {
-        let group = match datagram.dst {
-            IpAddr::V4(v4) => {
-                v4.is_broadcast()
-                    || v4.is_multicast()
-                    || config
-                        .routes
-                        .lookup(datagram.dst, Some(index))
-                        .is_some_and(|route| route.kind == RouteKind::Broadcast)
-            }
-            IpAddr::V6(v6) => v6.is_multicast(),
-        };
-        let datagram_protocol = matches!(datagram.protocol, ip::UDP | ip::ICMP | ip::ICMPV6);
-        if !group || !datagram_protocol {
-            return dropped();
-        }
-    }
-    let unspecified_allowed = datagram.protocol == ip::ICMPV6;
-    if datagram.src.is_unspecified() && !unspecified_allowed {
+    // NF_INET_PRE_ROUTING: every packet that arrives, before its route.
+    if index != LOOPBACK && forward::is_martian(config, link, &datagram) {
         return dropped();
     }
-    dispatch(&datagram, index, out);
+    let v6 = datagram.dst.is_ipv6();
+    let group = match datagram.dst {
+        IpAddr::V4(v4) => v4.is_broadcast() || v4.is_multicast(),
+        IpAddr::V6(v6) => v6.is_multicast(),
+    };
+    let mut flow = Flow {
+        src: Some(datagram.src),
+        iif: index,
+        ..Flow::to(datagram.dst)
+    };
+    if !config.routes.by_destination(v6) {
+        flow = datagram.flow(index);
+        spread(out.net, &mut flow);
+    }
+    let kind = if group {
+        RouteKind::Broadcast
+    } else {
+        match config.find(&flow) {
+            Ok(found) => found.route.kind,
+            Err(error) if host => return forward::unroutable(config, link, &datagram, error, out),
+            Err(_) => return dropped(),
+        }
+    };
+    match kind {
+        RouteKind::Local | RouteKind::Broadcast => {}
+        _ if host => return forward::forward(config, link, datagram, &flow, out),
+        _ => return dropped(),
+    }
+    if index != LOOPBACK && !group && !forward::valid_source(config, link, &flow, None) {
+        return forward::martian(config, link, &datagram);
+    }
+    if kind != RouteKind::Local && !matches!(datagram.protocol, ip::UDP | ip::ICMP | ip::ICMPV6) {
+        return dropped();
+    }
+    // NF_INET_LOCAL_IN: a packet for this machine, after it was put together.
+    if !datagram.fragment {
+        return dispatch(&datagram, index, out);
+    }
+    if v6 {
+        return dropped();
+    }
+    let whole = out.net.inet.reassembler.lock().insert(now(), &datagram);
+    if let Ok(Some(whole)) = whole {
+        match ip::parse(whole) {
+            Ok(whole) => dispatch(&whole, index, out),
+            Err(_) => dropped(),
+        }
+    }
 }
 
 fn dispatch(datagram: &Datagram, index: u32, out: &mut Queue) {
@@ -496,7 +660,7 @@ fn dispatch(datagram: &Datagram, index: u32, out: &mut Queue) {
         ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, out),
         protocol => {
             if !icmp::deliver_raw(out.net, datagram, protocol, index) {
-                icmp::unreachable(datagram, icmp::Unreachable::Protocol, out);
+                icmp::error(datagram, Error::Protocol, index, out);
             }
         }
     }
@@ -543,5 +707,8 @@ pub fn errno(error: net::tcp::Error) -> Errno {
         net::tcp::Error::Refused => Errno::ECONNREFUSED,
         net::tcp::Error::Reset => Errno::ECONNRESET,
         net::tcp::Error::TimedOut => Errno::ETIMEDOUT,
+        net::tcp::Error::NoRoute => Errno::ENETUNREACH,
+        net::tcp::Error::NoHost => Errno::EHOSTUNREACH,
+        net::tcp::Error::Forbidden => Errno::EACCES,
     }
 }

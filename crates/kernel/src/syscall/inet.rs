@@ -298,8 +298,8 @@ fn write_address(family: Family, buffer: u64, length: u64, address: SocketAddr) 
     uaccess::write(length, &(whole as u32))
 }
 
-/// Checks an address to bind: one of `lo`'s or the wildcard, and a port
-/// below 1024 only with
+/// Checks an address to bind: one of this machine's or the wildcard, unless
+/// the socket may have any, and a port below 1024 only with
 /// `CAP_NET_BIND_SERVICE`.
 fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
     if let (Socket::Tcp(_) | Socket::Udp(_), IpAddr::V4(_)) = (socket, address.ip()) {
@@ -307,7 +307,7 @@ fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
             return Err(Errno::EINVAL);
         }
     }
-    if !inet::bindable(socket.net(), address.ip()) {
+    if !common(socket).bindable(socket.net(), address.ip()) {
         return Err(Errno::EADDRNOTAVAIL);
     }
     let privileged = (1..socket.net().inet.unprivileged.start()).contains(&address.port());
@@ -412,8 +412,8 @@ fn path_mtu(socket: &Socket) -> Result<Vec<u8>> {
         Socket::Udp(socket) => socket.peer_address(),
         Socket::Raw(socket) => socket.peer_address(),
     }?;
-    let path =
-        inet::path(socket.net(), peer.ip(), common(socket).device).map_err(|_| Errno::ENOTCONN)?;
+    let flow = common(socket).flow(protocol(socket) as u8, local_address(socket), peer);
+    let path = inet::path(socket.net(), flow).map_err(|_| Errno::ENOTCONN)?;
     Ok(int(path.mtu as i64))
 }
 

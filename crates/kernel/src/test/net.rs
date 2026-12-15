@@ -10,7 +10,7 @@ use core::{
 
 use net::{
     bytes::Checksum,
-    route::{protocol, scope, table, Insert, Kind as RouteKind, Prefix, Route, Selector},
+    route::{protocol, table, Flow, Insert, Kind as RouteKind, Prefix, Route, Selector},
     vnet,
     wire::{
         arp,
@@ -418,10 +418,10 @@ fn advert_forever() -> TestResult {
     let index = interface().0.index;
     let prefix = Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 0);
     let on_link = || {
-        let found = Net::INITIAL
-            .config()
-            .route(IpAddr::V6(Ipv6Addr::from(u128::from(prefix) | 7)), 0);
-        found.is_some_and(|r| r.oif == index && r.gateway.is_none())
+        let config = Net::INITIAL.config();
+        let flow = Flow::to(IpAddr::V6(Ipv6Addr::from(u128::from(prefix) | 7)));
+        let found = config.find(&flow);
+        found.is_ok_and(|found| found.hop.oif == index && found.hop.gateway.is_none())
     };
     receive(&advert_frame(1, prefix, u32::MAX, false));
     let present = on_link();
@@ -489,21 +489,17 @@ fn config_on_every_cpu() -> TestResult {
     let index = interface.index;
     let dst = Prefix::new(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 0)), 16).expect("a prefix");
     let route = Route {
-        table: table::MAIN,
-        dst,
-        kind: RouteKind::Unicast,
         gateway: Some(IpAddr::V4(PEER)),
         oif: index,
-        prefsrc: None,
         metric: 7,
         protocol: protocol::STATIC,
-        scope: scope::UNIVERSE,
+        ..Route::new(table::MAIN, dst, RouteKind::Unicast)
     };
     let probe = IpAddr::V4(Ipv4Addr::new(10, 77, 1, 1));
     for present in [true, false] {
         if present {
             Net::INITIAL
-                .change(|draft| draft.add_route(route, Insert::ADD))
+                .change(|draft| draft.add_route(route.clone(), Insert::ADD))
                 .map_err(|_| "adding a route failed")?;
         } else {
             Net::INITIAL
@@ -518,8 +514,8 @@ fn config_on_every_cpu() -> TestResult {
                 let seen = Net::INITIAL.config();
                 check(seen.generation >= generation, "a CPU reads an old snapshot")?;
                 let routed = seen
-                    .route(probe, 0)
-                    .is_some_and(|found| found.dst == dst && found.metric == 7);
+                    .find(&Flow::to(probe))
+                    .is_ok_and(|found| found.route.dst == dst && found.route.metric == 7);
                 check(routed == present, "a CPU's routes disagree with the change")?;
                 check(percpu::this().id == cpu, "a pinned thread ran elsewhere")
             })?;
