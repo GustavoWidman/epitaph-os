@@ -22,6 +22,9 @@ use crate::{pipe, process::current, uaccess};
 const MAX_COUNT: usize = 0x7fff_f000;
 /// The kernel buffer one call copies through.
 const CHUNK: usize = 64 * 1024;
+/// The most one read of a file that is not a pipe asks for. One that does
+/// not keep its data in pages fills a buffer that large.
+const FILE_CHUNK: usize = 1 << 20;
 
 const SPLICE_F_MOVE: u32 = 1;
 const SPLICE_F_NONBLOCK: u32 = 2;
@@ -172,7 +175,8 @@ fn copy_from_file(
     let mut done = 0;
     while done < len {
         let blocking_ends = nonblocking || done > 0;
-        let step = output.room(len - done, blocking_ends).and_then(|want| {
+        let want = (len - done).min(FILE_CHUNK);
+        let step = output.room(want, blocking_ends).and_then(|want| {
             let mut sink = |bytes: &[u8]| output.write(bytes);
             let taken = match &input.offset {
                 Some(offset) => input.file.pread_to(want, offset.value, &mut sink)?,
