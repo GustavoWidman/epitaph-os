@@ -232,7 +232,9 @@ impl Dump {
     }
 
     /// The next messages, at most `limit` bytes of them, and whether they
-    /// are the last.
+    /// are the last. The end of the dump comes on its own, as it does from
+    /// Linux: a program that has found what it looked for may skip the rest
+    /// of what it received, and still read until the end comes.
     pub fn fill(&mut self, limit: usize) -> (Vec<u8>, bool) {
         let mut writer = Writer::new(limit);
         let header = Header {
@@ -254,7 +256,7 @@ impl Dump {
                 advance(neighbors, at, |n| neighbor_message(&mut writer, header, n))
             }
         };
-        let ended = complete && writer.done(self.origin.seq, self.origin.port);
+        let ended = complete && writer.is_empty() && writer.done(self.origin.seq, self.origin.port);
         (writer.into_bytes(), ended)
     }
 }
