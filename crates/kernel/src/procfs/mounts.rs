@@ -93,11 +93,10 @@ fn seen_from(mounts: &MountNs, root: &Path) -> Vec<(Path, Vec<u8>)> {
     mounts
         .mount_roots()
         .into_iter()
-        .map(|mount| {
-            let at = mount.name_from(root);
-            (mount, at)
+        .filter_map(|mount| {
+            let at = mount.name_within(root)?;
+            Some((mount, at))
         })
-        .filter(|(_, at)| at.starts_with(b"/"))
         .collect()
 }
 
