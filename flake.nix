@@ -11,6 +11,29 @@
   };
 
   outputs = { nixpkgs, flake-utils, rust-overlay, systemd-boot-assets, ... }:
+    let
+      # The NixOS system that `modules` describe, for the Linux system
+      # `target`, evaluated and held together on `system` with no builder of
+      # the target's. See docs/nixos.md.
+      nixos = { system, target, modules }:
+        import "${nixpkgs}/nixos/lib/eval-config.nix" {
+          system = null;
+          pkgs = import ./nixos/host-builders.nix {
+            host = nixpkgs.legacyPackages.${system};
+            target = nixpkgs.legacyPackages.${target};
+          };
+          inherit modules;
+        };
+      # The machine of the `nixos` boot, under Epitaph's service manager and,
+      # to compare it with, under systemd.
+      tested = system: arch: modules:
+        (nixos {
+          inherit system;
+          target = "${arch}-linux";
+          modules = [ ./nixos/configuration.nix ./nixos/tests.nix ] ++ modules;
+        }).config.system.build.toplevel;
+    in
+    { lib = { inherit nixos; }; } //
     flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [ rust-overlay.overlays.default ];
@@ -95,6 +118,13 @@
           export EPITAPH_LINUX_MODULES_AARCH64="${linuxModules linuxKernel.aarch64}"
         '';
       in {
+        packages = {
+          nixos-x86_64 = tested system "x86_64" [ ./nixos/epitaph.nix ];
+          nixos-aarch64 = tested system "aarch64" [ ./nixos/epitaph.nix ];
+          nixos-x86_64-systemd = tested system "x86_64" [ ./nixos/without-bus.nix ];
+          nixos-aarch64-systemd = tested system "aarch64" [ ./nixos/without-bus.nix ];
+        };
+
         devShells.default = pkgs.mkShell {
           packages = (with pkgs; [
             rustToolchain
