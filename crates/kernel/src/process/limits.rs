@@ -9,7 +9,11 @@ use cred::{Capability, Cred};
 
 use super::{current, signal, Process, Thread};
 use crate::{
-    mm::{self, user},
+    mm::{
+        self,
+        user::{self, AddressSpace},
+        PAGE_SIZE,
+    },
     sync::IrqSpinLock,
 };
 
@@ -17,11 +21,13 @@ use crate::{
 pub const RLIMIT_COUNT: usize = 16;
 pub const RLIMIT_CPU: usize = 0;
 pub const RLIMIT_FSIZE: usize = 1;
+const RLIMIT_DATA: usize = 2;
 pub const RLIMIT_STACK: usize = 3;
 const RLIMIT_CORE: usize = 4;
 const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
+const RLIMIT_AS: usize = 9;
 const RLIMIT_SIGPENDING: usize = 11;
 const RLIMIT_MSGQUEUE: usize = 12;
 pub const RLIMIT_NICE: usize = 13;
@@ -108,6 +114,27 @@ impl Process {
     #[inline]
     pub fn rlimit(&self, resource: usize) -> Rlimit {
         self.rlimits.lock()[resource]
+    }
+
+    /// Whether the process may map `more` pages besides those of `space`,
+    /// its address space. `data` says whether they are private memory that
+    /// it may change.
+    pub fn may_map(&self, space: &AddressSpace, more: u64, data: bool) -> bool {
+        let (all_limit, data_limit) = {
+            let limits = self.rlimits.lock();
+            (limits[RLIMIT_AS].rlim_cur, limits[RLIMIT_DATA].rlim_cur)
+        };
+        let fits = |pages: u64, limit: u64| pages + more <= limit / PAGE_SIZE as u64;
+        // Only a limit is worth a look at every mapping.
+        fits(space.mapped(), all_limit)
+            && (!data || data_limit == RLIM_INFINITY || fits(space.data(), data_limit))
+    }
+
+    /// Whether `more` pages of `space`, the process's address space, may
+    /// become private memory that it may change.
+    pub fn may_change(&self, space: &AddressSpace, more: u64) -> bool {
+        let limit = self.rlimit(RLIMIT_DATA).rlim_cur;
+        limit == RLIM_INFINITY || space.data() + more <= limit / PAGE_SIZE as u64
     }
 
     /// Replaces the limit of `resource` and returns the old one. Raising

@@ -228,7 +228,8 @@ pub fn mlock(address: u64, len: u64, flags: u32) -> Result {
     };
     let mm = current().thread().mm();
     mm.with(|space| {
-        let others = space.locked() - space.locked_within(range.clone());
+        let is_locked = |vma: &Vma| vma.traits.contains(Traits::LOCKED);
+        let others = space.locked() - space.pages_within(range.clone(), is_locked) * PAGE;
         if !may_lock_more(others, range.end - range.start) {
             return Err(Errno::ENOMEM);
         }

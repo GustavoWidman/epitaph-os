@@ -206,12 +206,13 @@ impl AddressSpace {
             .sum()
     }
 
-    /// The bytes of `range` that `mlock` keeps in memory.
-    pub fn locked_within(&self, range: Range<u64>) -> u64 {
+    /// The pages of `range` that mappings `wanted` picks cover.
+    pub fn pages_within(&self, range: Range<u64>, wanted: impl Fn(&Vma) -> bool) -> u64 {
         self.overlapping(range.start, range.end)
-            .filter(|vma| vma.traits.contains(Traits::LOCKED))
+            .filter(|vma| wanted(vma))
             .map(|vma| vma.end.as_u64().min(range.end) - vma.start.as_u64().max(range.start))
-            .sum()
+            .sum::<u64>()
+            / PAGE_SIZE as u64
     }
 
     /// Has every mapping made from here on start out with `traits`.

@@ -183,6 +183,13 @@ impl AddressSpace {
         self.counts.most_mapped
     }
 
+    /// The pages of private memory that the program may change, but for the
+    /// stack, which is what `RLIMIT_DATA` is about.
+    pub fn data(&self) -> u64 {
+        let data = self.vmas().filter(|vma| vma.is_data());
+        data.map(Vma::pages).sum()
+    }
+
     /// How many pages the tables take that translate user addresses.
     pub fn table_pages(&self) -> u64 {
         paging::user_tables(self.root().table())
