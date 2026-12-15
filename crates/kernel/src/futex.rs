@@ -10,10 +10,10 @@
 //! `requeue` holds two), then what `sched::wake` takes.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use abi::{futex::*, Errno, Pod};
-use vfs::{PollEvents, Watcher};
+use vfs::{Line, PollEvents, Watcher};
 
 use crate::{
     mm::VirtAddr,
@@ -63,6 +63,8 @@ pub struct Ticket {
     /// The bucket the waiter is in, which `requeue` changes under both
     /// buckets' locks.
     bucket: AtomicUsize,
+    /// Its place there, which changes with it.
+    place: AtomicU64,
     /// Cleared, under the bucket's lock, when a waker takes the waiter out.
     queued: AtomicBool,
 }
@@ -72,6 +74,7 @@ impl Ticket {
         Arc::new(Ticket {
             sleeper,
             bucket: AtomicUsize::new(key.bucket()),
+            place: AtomicU64::new(0),
             queued: AtomicBool::new(true),
         })
     }
@@ -88,8 +91,8 @@ struct Waiter {
     ticket: Arc<Ticket>,
 }
 
-static WAITERS: [IrqSpinLock<Vec<Waiter>>; BUCKETS] =
-    [const { IrqSpinLock::new(Vec::new()) }; BUCKETS];
+static WAITERS: [IrqSpinLock<Line<Waiter>>; BUCKETS] =
+    [const { IrqSpinLock::new(Line::new()) }; BUCKETS];
 
 /// The key of the word at `address` in `mm`. `private` is the
 /// `FUTEX_PRIVATE_FLAG`: the caller promises only its own address space
@@ -223,11 +226,12 @@ fn enqueue(
     if read_word(address)? != expected {
         return Err(Errno::EAGAIN);
     }
-    waiters.push(Waiter {
+    let place = waiters.push(Waiter {
         key,
         bitset,
         ticket: ticket.clone(),
     });
+    ticket.place.store(place, Ordering::Relaxed);
     Ok(ticket)
 }
 
@@ -244,11 +248,9 @@ pub fn dequeue(ticket: &Arc<Ticket>) -> bool {
             // Requeued to another bucket since the load above.
             continue;
         }
-        let index = waiters
-            .iter()
-            .position(|waiter| Arc::ptr_eq(&waiter.ticket, ticket))
+        waiters
+            .remove(ticket.place.load(Ordering::Relaxed))
             .expect("a queued waiter is in its bucket");
-        waiters.swap_remove(index);
         ticket.queued.store(false, Ordering::Release);
         return true;
     }
@@ -268,23 +270,15 @@ pub fn wake(key: Key, count: u32, bitset: u32) -> Result<u64, Errno> {
     ))
 }
 
-fn wake_locked(waiters: &mut Vec<Waiter>, key: Key, count: u32, bitset: u32) -> u64 {
-    let mut woken = 0;
-    let mut index = 0;
-    while index < waiters.len() && woken < count {
-        let waiter = &waiters[index];
-        if waiter.key == key && waiter.bitset & bitset != 0 {
-            let waiter = waiters.remove(index);
-            waiter.ticket.queued.store(false, Ordering::Release);
-            match &waiter.ticket.sleeper {
-                Sleeper::Task(task) => sched::wake(task),
-                Sleeper::Watcher(watcher) => watcher.clone().wake(PollEvents::IN),
-            }
-            woken += 1;
-        } else {
-            index += 1;
+fn wake_locked(waiters: &mut Line<Waiter>, key: Key, count: u32, bitset: u32) -> u64 {
+    let is_meant = |waiter: &Waiter| waiter.key == key && waiter.bitset & bitset != 0;
+    let woken = waiters.extract(count, is_meant, |waiter| {
+        waiter.ticket.queued.store(false, Ordering::Release);
+        match &waiter.ticket.sleeper {
+            Sleeper::Task(task) => sched::wake(task),
+            Sleeper::Watcher(watcher) => watcher.clone().wake(PollEvents::IN),
         }
-    }
+    });
     u64::from(woken)
 }
 
@@ -315,27 +309,21 @@ pub fn requeue(
         }
     }
     let woken = wake_locked(source, from, wake_count, MATCH_ANY);
-    let mut moved = 0;
-    let mut index = 0;
-    while index < source.len() && moved < requeue_count {
-        if source[index].key != from {
-            index += 1;
-            continue;
+    let is_meant = |waiter: &Waiter| waiter.key == from;
+    let moved = match target.as_mut() {
+        None => {
+            let waiters = source.iter_mut().filter(|waiter| is_meant(waiter));
+            let moved = waiters.take(requeue_count as usize);
+            moved.map(|waiter| waiter.key = to).count() as u32
         }
-        moved += 1;
-        match target.as_mut() {
-            None => {
-                source[index].key = to;
-                index += 1;
-            }
-            Some(target) => {
-                let mut waiter = source.remove(index);
-                waiter.key = to;
-                waiter.ticket.bucket.store(to_bucket, Ordering::Release);
-                target.push(waiter);
-            }
-        }
-    }
+        Some(target) => source.extract(requeue_count, is_meant, |mut waiter| {
+            let ticket = waiter.ticket.clone();
+            waiter.key = to;
+            // Whoever takes it out looks at both under the locks held here.
+            ticket.bucket.store(to_bucket, Ordering::Release);
+            ticket.place.store(target.push(waiter), Ordering::Relaxed);
+        }),
+    };
     Ok(woken + u64::from(moved))
 }
 
