@@ -13,6 +13,9 @@ static COUNTER: AtomicI32 = AtomicI32::new(0);
 
 static GO_ON: AtomicBool = AtomicBool::new(true);
 
+/// How many threads have come to `waiter`.
+static WAITING: AtomicI32 = AtomicI32::new(0);
+
 #[no_mangle]
 #[inline(never)]
 extern "C" fn triple(number: i32) -> i32 {
@@ -41,6 +44,7 @@ extern "C" fn outer(number: i32) -> i32 {
 #[no_mangle]
 #[inline(never)]
 extern "C" fn waiter(_number: i32) {
+    WAITING.fetch_add(1, Ordering::SeqCst);
     while GO_ON.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(20));
     }
@@ -58,6 +62,10 @@ fn main() {
     let threads: Vec<_> = (0..2)
         .map(|number| thread::spawn(move || waiter(number)))
         .collect();
+    // So that a debugger sees them come there before anything else happens.
+    while WAITING.load(Ordering::SeqCst) < 2 {
+        thread::yield_now();
+    }
     let sum = outer(4);
     println!("sum {sum} counter {}", COUNTER.load(Ordering::SeqCst));
     match task.as_str() {
