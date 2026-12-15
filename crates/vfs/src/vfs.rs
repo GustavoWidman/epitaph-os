@@ -78,7 +78,9 @@ impl Vfs {
             mountpoint: RwLock::new(Some(at.clone())),
             detached: false,
         });
-        self.mounts.write().push(mount);
+        let mut mounts = self.mounts.write();
+        at.dentry.count_mount(true);
+        mounts.push(mount);
         Ok(())
     }
 
@@ -104,7 +106,7 @@ impl Vfs {
             return Err(Errno::ELOOP);
         }
         let mut mounts = self.mounts.write();
-        *from.mount.mountpoint.write() = Some(to.clone());
+        let below = from.mount.mountpoint.write().replace(to.clone());
         // The moved mount goes on top of the mounts already on `to`.
         if let Some(index) = mounts
             .iter()
@@ -112,6 +114,10 @@ impl Vfs {
         {
             let mount = mounts.remove(index);
             mounts.push(mount);
+            if let Some(below) = below {
+                below.dentry.count_mount(false);
+            }
+            to.dentry.count_mount(true);
         }
         Ok(())
     }
@@ -150,7 +156,14 @@ impl Vfs {
             }
         }
         mounts.retain(|mount| {
-            !Arc::ptr_eq(mount, &at.mount) && !nested.iter().any(|gone| Arc::ptr_eq(gone, mount))
+            let gone =
+                Arc::ptr_eq(mount, &at.mount) || nested.iter().any(|gone| Arc::ptr_eq(gone, mount));
+            if gone {
+                if let Some(below) = mount.mountpoint() {
+                    below.dentry.count_mount(false);
+                }
+            }
+            !gone
         });
         drop(mounts);
         drop(nested);
@@ -189,6 +202,9 @@ impl Vfs {
     /// The location after descending through every mount stacked on `path`.
     pub(crate) fn cover(&self, mut path: Path) -> Path {
         loop {
+            if !path.dentry.may_be_mountpoint() {
+                return path;
+            }
             let covering = self
                 .mounts
                 .read()
@@ -209,7 +225,7 @@ impl Vfs {
     }
 
     fn is_mountpoint(&self, path: &Path) -> bool {
-        self.mounts.read().iter().any(|mount| mount.is_on(path))
+        path.dentry.may_be_mountpoint() && self.mounts.read().iter().any(|mount| mount.is_on(path))
     }
 
     /// Where a relative `path` starts: the working directory for `AT_FDCWD`,

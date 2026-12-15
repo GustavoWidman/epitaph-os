@@ -13,7 +13,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use spin::Mutex;
 
@@ -25,6 +25,10 @@ pub(crate) struct Dentry {
     link: Mutex<Link>,
     children: Mutex<BTreeMap<Vec<u8>, Weak<Dentry>>>,
     unlinked: AtomicBool,
+    /// How many mounts of the table sit on this dentry, through any mount
+    /// of its filesystem; changed under the table's lock, so a lookup that
+    /// reads 0 needs no look at the table.
+    mounted: AtomicUsize,
 }
 
 struct Link {
@@ -44,6 +48,7 @@ impl Dentry {
             link: Mutex::new(Link { name, parent }),
             children: Mutex::new(BTreeMap::new()),
             unlinked: AtomicBool::new(false),
+            mounted: AtomicUsize::new(0),
         })
     }
 
@@ -65,6 +70,19 @@ impl Dentry {
 
     pub(crate) fn name(&self) -> Vec<u8> {
         self.link.lock().name.clone()
+    }
+
+    /// Whether a mount of the table may sit on this dentry.
+    pub(crate) fn may_be_mountpoint(&self) -> bool {
+        self.mounted.load(Ordering::Acquire) != 0
+    }
+
+    /// Counts a mount put on this dentry (`true`) or taken off it.
+    pub(crate) fn count_mount(&self, on: bool) {
+        match on {
+            true => self.mounted.fetch_add(1, Ordering::AcqRel),
+            false => self.mounted.fetch_sub(1, Ordering::AcqRel),
+        };
     }
 
     pub(crate) fn is_unlinked(&self) -> bool {
