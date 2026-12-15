@@ -63,8 +63,7 @@ impl Ordered {
         }
         device.flush()?;
         if let Some((at, bytes)) = &self.seal {
-            device.write(&[(*at, bytes)])?;
-            device.flush()?;
+            device.write_durable(&[(*at, bytes)])?;
         }
         Ok(())
     }
@@ -365,8 +364,7 @@ impl<S: BlockDevice> Filesystem<S> {
             let crc = crc32c(!0, &sb[..superblock::CHECKSUM_AT]);
             set32(sb, superblock::CHECKSUM_AT, crc);
         }
-        self.source.write(&[(block << shift, &bytes)])?;
-        self.source.flush()?;
+        self.source.write_durable(&[(block << shift, &bytes)])?;
         let sb = self.sb_mut()?;
         let incompat = le32(sb, 0x60) | INCOMPAT_RECOVER;
         set32(sb, 0x60, incompat);
