@@ -25,6 +25,7 @@ use vfs::{Access, OpenFile};
 use self::files::Dir;
 use crate::{
     mm::PAGE_SIZE,
+    namespace::CgroupNs,
     percpu,
     process::{
         self,
@@ -62,11 +63,12 @@ pub fn with_tree<R>(f: impl FnOnce(&mut Tree) -> R) -> R {
     result
 }
 
-/// What `/proc/<pid>/cgroup` shows of `process`.
+/// What `/proc/<pid>/cgroup` shows of `process` to the caller.
 pub fn path_of(process: &Process) -> Vec<u8> {
+    let from = CgroupNs::current().root();
     match process.membership().group() {
-        ROOT => b"/".to_vec(),
-        _ => with_tree(|tree| tree.path(process.membership().group(), ROOT)),
+        group if group == from => b"/".to_vec(),
+        _ => with_tree(|tree| tree.path(process.membership().group(), from)),
     }
 }
 
@@ -196,10 +198,22 @@ pub fn place(tree: &Tree, id: Id) -> Option<Place> {
     })
 }
 
-/// Writes `data` to `file` of group `id`, which whoever has `cred` opened.
-fn write(id: Id, file: File, data: &[u8], cred: &Cred) -> Result<(), Errno> {
+/// Who does something to a group: for a file of it, whoever opened that.
+pub struct Doer<'a> {
+    pub cred: &'a Cred,
+    /// The group its cgroup namespace starts at.
+    pub from: Id,
+}
+
+/// Writes `data` to `file` of group `id`, which `doer` opened. `EPERM` for
+/// what the group may do, from a namespace that starts at it, when
+/// namespaces are handed groups.
+fn write(id: Id, file: File, data: &[u8], doer: &Doer) -> Result<(), Errno> {
     if matches!(file, File::Procs | File::Threads) {
-        return attach(id, data, cred, file == File::Threads);
+        return attach(id, data, doer, file == File::Threads);
+    }
+    if id == doer.from && id != ROOT && files::delegates() && !file.is_delegated() {
+        return Err(Errno::EPERM);
     }
     let mut account = None;
     let (effect, within) = with_tree(|tree| {
@@ -280,17 +294,17 @@ pub(crate) fn control(
 }
 
 /// Moves the process that `data` names, or one of its threads, to group
-/// `id`. Whoever opened the file, with `cred`, must be one who may move
+/// `id`. `doer`, who opened the file, must be one who may move
 /// processes between the two groups: who may write the `cgroup.procs` of
 /// the nearest group above both.
-fn attach(id: Id, data: &[u8], cred: &Cred, thread: bool) -> Result<(), Errno> {
+fn attach(id: Id, data: &[u8], doer: &Doer, thread: bool) -> Result<(), Errno> {
     let process = with_tree(|tree| {
         if tree.is_removed(id) {
             return Err(Errno::ENODEV);
         }
         let process = named(cgroup::member(data)?)?;
         let from = process.membership().group();
-        check_move(tree, from, id, cred)?;
+        check_move(tree, from, id, doer)?;
         // Threads of one process are in one group.
         if thread && from != id {
             return Err(Errno::EOPNOTSUPP);
@@ -313,11 +327,16 @@ fn named(tid: Pid) -> Result<Arc<Process>, Errno> {
         .ok_or(Errno::ESRCH)
 }
 
-/// Whether whoever has `cred` may put a process of group `from` in group
-/// `to`, and whether that may have any.
-fn check_move(tree: &Tree, from: Id, to: Id, cred: &Cred) -> Result<(), Errno> {
+/// Whether `doer` may put a process of group `from` in group `to`, and
+/// whether that may have any. `ENOENT` for a way out of its namespace, or
+/// into that, when namespaces are handed groups.
+fn check_move(tree: &Tree, from: Id, to: Id, doer: &Doer) -> Result<(), Errno> {
     let above = tree.handle(tree.common(from, to));
-    above.permits_move(cred)?;
+    above.permits_move(doer.cred)?;
+    let inside = |id| tree.is_within(id, doer.from);
+    if files::delegates() && !(inside(from) && inside(to)) {
+        return Err(Errno::ENOENT);
+    }
     tree.check_host(to)
 }
 
@@ -330,14 +349,14 @@ pub fn start_into(
     file: &OpenFile,
     from: Id,
     thread: bool,
-    cred: &Cred,
+    doer: &Doer,
 ) -> Result<Start, Errno> {
     let dir = file.path().and_then(Dir::of).ok_or(Errno::EBADF)?;
     if tree.is_removed(dir.id()) {
         return Err(Errno::ENOENT);
     }
-    dir.permits_move(cred)?;
-    check_move(tree, from, dir.id(), cred)?;
+    dir.permits_move(doer.cred)?;
+    check_move(tree, from, dir.id(), doer)?;
     if thread && from != dir.id() {
         return Err(Errno::EOPNOTSUPP);
     }

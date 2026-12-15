@@ -22,7 +22,7 @@ use crate::{
     },
     dev,
     mm::{frame, PAGE_SIZE},
-    namespace::Namespaces,
+    namespace::{CgroupNs, Namespaces},
     process::{self, init::orphan, membership::Birthplace, pid, Process},
     sched::Task,
     sync::IrqSpinLock,
@@ -47,8 +47,8 @@ struct World {
 
 impl World {
     fn new() -> Result<Arc<World>> {
-        let groups: Arc<dyn FileSystem> =
-            filesystem(|| Dev::new(0, 98), b"", &Cred::root()).map_err(|_| "no hierarchy")?;
+        let groups: Arc<dyn FileSystem> = filesystem(|| Dev::new(0, 98), b"", &CgroupNs::initial())
+            .map_err(|_| "no hierarchy")?;
         let vfs = Vfs::new(groups, Arc::new(dev::Devices));
         Ok(Arc::new(World {
             fs: Arc::new(FsContext::new(vfs.root())),

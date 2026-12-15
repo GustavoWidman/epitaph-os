@@ -6,6 +6,7 @@
 //! namespace owns the others made in it: a capability over one of them is a
 //! capability over its owner.
 
+mod cgroup;
 mod origin;
 mod pid;
 mod uts;
@@ -18,6 +19,7 @@ use cred::{Capability, Cred, NsKind, UserNs};
 use vfs::{FsContext, MountNs, Path};
 
 pub use self::{
+    cgroup::CgroupNs,
     origin::Origin,
     pid::{Identity, PidNs},
     uts::{Name, UtsNs, NAME_MAX},
@@ -32,6 +34,7 @@ pub struct Namespaces {
     pub pids: PidNs,
     pub uts: Arc<UtsNs>,
     pub ipc: Arc<ipc::Namespace>,
+    pub cgroup: Arc<CgroupNs>,
 }
 
 /// One namespace of any kind, as its file in `/proc/<pid>/ns` stands for it.
@@ -42,6 +45,7 @@ pub enum Namespace {
     Pid(PidNs),
     Uts(Arc<UtsNs>),
     Ipc(Arc<ipc::Namespace>),
+    Cgroup(Arc<CgroupNs>),
 }
 
 /// The flags that ask `clone` and `unshare` for namespaces this makes.
@@ -49,7 +53,8 @@ pub const KINDS: u64 = CloneFlags::CLONE_NEWNS.0
     | CloneFlags::CLONE_NEWUSER.0
     | CloneFlags::CLONE_NEWPID.0
     | CloneFlags::CLONE_NEWUTS.0
-    | CloneFlags::CLONE_NEWIPC.0;
+    | CloneFlags::CLONE_NEWIPC.0
+    | CloneFlags::CLONE_NEWCGROUP.0;
 
 /// The number Linux keeps for the initial one.
 const INITIAL_PID: u32 = 0xeffffffc;
@@ -62,13 +67,22 @@ pub fn next_inode() -> u32 {
 }
 
 /// The links of `/proc/<pid>/ns`, by name.
-pub const LINKS: [&str; 6] = ["ipc", "mnt", "pid", "pid_for_children", "user", "uts"];
+pub const LINKS: [&str; 7] = [
+    "cgroup",
+    "ipc",
+    "mnt",
+    "pid",
+    "pid_for_children",
+    "user",
+    "uts",
+];
 
 impl Namespaces {
     /// What link `index` of [`LINKS`] stands for, for a thread of `process`
     /// with `cred`. `None` for a pid namespace without a process so far.
     pub fn link(&self, index: usize, process: &Process, cred: &Cred) -> Option<Namespace> {
         Some(match LINKS[index] {
+            "cgroup" => Namespace::Cgroup(self.cgroup.clone()),
             "ipc" => Namespace::Ipc(self.ipc.clone()),
             "mnt" => Namespace::Mount(self.mounts.clone()),
             "pid" => Namespace::Pid(process.pid_ns().clone()),
@@ -90,6 +104,7 @@ impl Namespaces {
             Namespace::Pid(process.pid_ns().clone()),
             Namespace::Uts(self.uts.clone()),
             Namespace::Ipc(self.ipc.clone()),
+            Namespace::Cgroup(self.cgroup.clone()),
         ];
         all.into_iter()
             .filter(|namespace| flags & namespace.flag() != 0)
@@ -103,6 +118,7 @@ impl Namespaces {
             pids: PidNs::INITIAL,
             uts: UtsNs::initial(),
             ipc: ipc::Namespace::initial(),
+            cgroup: CgroupNs::initial(),
         })
     }
 
@@ -135,6 +151,9 @@ impl Namespaces {
         if has(CloneFlags::CLONE_NEWIPC) {
             new.ipc = ipc::Namespace::new(cred)?;
         }
+        if has(CloneFlags::CLONE_NEWCGROUP) {
+            new.cgroup = CgroupNs::here(cred)?;
+        }
         if has(CloneFlags::CLONE_NEWPID) {
             // Its children go into another one already.
             if self.pids != *pid_ns {
@@ -165,6 +184,7 @@ impl Namespace {
             Namespace::Pid(_) => CloneFlags::CLONE_NEWPID.0,
             Namespace::Uts(_) => CloneFlags::CLONE_NEWUTS.0,
             Namespace::Ipc(_) => CloneFlags::CLONE_NEWIPC.0,
+            Namespace::Cgroup(_) => CloneFlags::CLONE_NEWCGROUP.0,
         }
     }
 
@@ -176,6 +196,7 @@ impl Namespace {
             Namespace::Pid(_) => "pid",
             Namespace::Uts(_) => "uts",
             Namespace::Ipc(_) => "ipc",
+            Namespace::Cgroup(_) => "cgroup",
         }
     }
 
@@ -186,6 +207,7 @@ impl Namespace {
             Namespace::Pid(ns) => ns.inode(),
             Namespace::Uts(ns) => ns.origin.inode,
             Namespace::Ipc(ns) => ns.origin.inode,
+            Namespace::Cgroup(ns) => ns.origin.inode,
         }
     }
 
@@ -198,6 +220,7 @@ impl Namespace {
             Namespace::Pid(ns) => Some(ns.owner().clone()),
             Namespace::Uts(ns) => Some(ns.origin.owner.clone()),
             Namespace::Ipc(ns) => Some(ns.origin.owner.clone()),
+            Namespace::Cgroup(ns) => Some(ns.origin.owner.clone()),
         }
     }
 }

@@ -10,7 +10,7 @@ use vfs::OpenFile;
 
 use super::{Pid, Process, Thread};
 use crate::{
-    cgroup::{self, memory::Payer, Id, Members, ROOT},
+    cgroup::{self, memory::Payer, Doer, Id, Members, ROOT},
     process::signal,
     sched::{self, Task},
 };
@@ -260,11 +260,16 @@ impl Birthplace {
             return Ok(place);
         }
         let cred = thread.cred();
+        let from = match into {
+            Some(_) => thread.namespaces().cgroup.root(),
+            None => ROOT,
+        };
+        let doer = Doer { cred: &cred, from };
         // Outside the hierarchy's lock, which dropping `place` takes.
         let result = cgroup::with_tree(|tree| {
             let mut group = membership.group();
             if let Some(file) = into {
-                let start = cgroup::start_into(tree, file, group, sibling, &cred)?;
+                let start = cgroup::start_into(tree, file, group, sibling, &doer)?;
                 group = start.group();
                 place.into = Some(start);
             }
