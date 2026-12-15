@@ -355,7 +355,8 @@ pub(crate) fn check_written(image: &Path, dir: &str, scratch: &Path) -> Result<(
         let text = fs::read_to_string(local(&manifest))
             .map_err(|err| format!("{manifest} did not reach the disk: {err}"))?;
         let mut listed = 0;
-        for line in text.lines() {
+        // A manifest its inode holds is dumped with its block array's NULs.
+        for line in text.trim_end_matches('\0').lines() {
             let mut fields = line.splitn(3, ' ');
             let (Some(hash), Some(size), Some(path)) =
                 (fields.next(), fields.next(), fields.next())
