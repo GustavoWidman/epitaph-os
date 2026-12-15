@@ -189,8 +189,8 @@ fn pair() {
 
         // It carries frames once both ends are up.
         raise(&fd, one.index);
-        let flags = named(&fd, "one").flags;
-        expect(flags & (IFF_UP | IFF_RUNNING), IFF_UP, "one end up");
+        let up = || named(&fd, "one").flags & (IFF_UP | IFF_RUNNING) == IFF_UP;
+        soon("one end up", up);
         raise(&fd, two.index);
         for name in ["one", "two"] {
             let carries = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
