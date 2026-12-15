@@ -61,7 +61,7 @@ pub use self::signal::Restart;
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
     arch::UserContext,
-    cgroup::memory,
+    cgroup::memory::{self, Preference},
     mm::{
         tlb::Root,
         user::{self, AddressSpace},
@@ -316,6 +316,8 @@ pub struct Process {
     serial: AtomicU64,
     /// What `prctl` sets.
     pub controls: Controls,
+    /// Whether it ends before others when memory runs out.
+    pub oom: Preference,
     alarm: Alarm,
     account: Account,
     /// The terminal that controls the process.
@@ -344,12 +346,6 @@ pub struct Controls {
     /// `CAP_SYS_PTRACE` lets another look into it: `PR_SET_DUMPABLE` says
     /// so, and so does a change of who it acts as.
     pub undumpable: AtomicBool,
-    /// `/proc/<pid>/oom_score_adj`, which children inherit: how willingly
-    /// the process would be killed for memory. The kernel kills none.
-    pub oom_score_adj: AtomicI32,
-    /// The least `oom_score_adj` the process may give itself without
-    /// `CAP_SYS_RESOURCE`: what one with it last set.
-    pub oom_score_adj_min: AtomicI32,
 }
 
 impl Process {
@@ -393,6 +389,7 @@ impl Process {
             ended: Head::new(),
             serial: AtomicU64::new(0),
             controls: Controls::default(),
+            oom: Preference::default(),
             alarm: Alarm::default(),
             account: Account::new(rlimits[RLIMIT_CPU]),
             controlling: IrqSpinLock::new(Controlling::default()),

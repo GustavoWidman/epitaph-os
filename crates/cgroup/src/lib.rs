@@ -16,7 +16,7 @@ mod control;
 pub mod cpu;
 mod file;
 pub mod memory;
-mod number;
+pub mod number;
 #[cfg(test)]
 mod tests;
 

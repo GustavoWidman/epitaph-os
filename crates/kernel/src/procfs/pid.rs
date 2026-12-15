@@ -1,8 +1,9 @@
 //! `/proc/<pid>`: one directory per process.
 
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
-use core::{fmt::Write, sync::atomic::Ordering};
+use core::fmt::Write;
 
+use ::cgroup::number;
 use abi::{Errno, OpenFlags, Signal};
 use cred::Capability;
 use vfs::{FdTable, OpenFile, Result};
@@ -32,6 +33,7 @@ pub(super) enum File {
     Maps,
     Mountinfo,
     Mounts,
+    OomScore,
     OomScoreAdj,
     Stat,
     Statm,
@@ -47,7 +49,7 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 16] {
+fn names(pid: Pid) -> [(&'static str, Node); 17] {
     [
         ("cgroup", Node::File(ProcFile::Pid(pid, File::Cgroup))),
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
@@ -60,6 +62,7 @@ fn names(pid: Pid) -> [(&'static str, Node); 16] {
         ("maps", Node::File(ProcFile::Pid(pid, File::Maps))),
         ("mountinfo", Node::File(ProcFile::Pid(pid, File::Mountinfo))),
         ("mounts", Node::File(ProcFile::Pid(pid, File::Mounts))),
+        ("oom_score", Node::File(ProcFile::Pid(pid, File::OomScore))),
         (
             "oom_score_adj",
             Node::File(ProcFile::Pid(pid, File::OomScoreAdj)),
@@ -240,11 +243,11 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             .map(String::into_bytes),
         File::Mountinfo => Ok(mounts::info(&root(pid)?).into_bytes()),
         File::Mounts => Ok(mounts::table(&root(pid)?).into_bytes()),
-        File::OomScoreAdj => {
-            let process = process(pid)?;
-            let adj = process.controls.oom_score_adj.load(Ordering::Relaxed);
-            Ok(format!("{adj}\n").into_bytes())
+        File::OomScore => {
+            let score = cgroup::memory::score(&*process(pid)?);
+            Ok(format!("{score}\n").into_bytes())
         }
+        File::OomScoreAdj => Ok(format!("{}\n", process(pid)?.oom.get()).into_bytes()),
         File::Stat => stat(pid).map(String::into_bytes),
         File::Statm => {
             let (size, resident) = memory_pages(&*mm(pid)?);
@@ -259,26 +262,17 @@ pub(super) fn writable(file: File) -> bool {
     matches!(file, File::OomScoreAdj)
 }
 
-pub(super) fn write(pid: Pid, file: File, text: &[u8]) -> Result<()> {
-    if !writable(file) {
-        return Err(Errno::EINVAL);
+/// Writes `data` to a [`writable`] file.
+pub(super) fn write(pid: Pid, file: File, data: &[u8]) -> Result<()> {
+    match file {
+        File::OomScoreAdj => {
+            let value = number::int(number::trimmed(data)?)?;
+            process(pid)?
+                .oom
+                .set(value, capable(Capability::SysResource))
+        }
+        _ => Err(Errno::EINVAL),
     }
-    let adj = core::str::from_utf8(text)
-        .ok()
-        .and_then(|text| text.trim().parse::<i32>().ok())
-        .filter(|adj| (-1000..=1000).contains(adj))
-        .ok_or(Errno::EINVAL)?;
-    let process = process(pid)?;
-    let controls = &process.controls;
-    let privileged = capable(Capability::SysResource);
-    if !privileged && adj < controls.oom_score_adj_min.load(Ordering::Relaxed) {
-        return Err(Errno::EACCES);
-    }
-    controls.oom_score_adj.store(adj, Ordering::Relaxed);
-    if privileged {
-        controls.oom_score_adj_min.store(adj, Ordering::Relaxed);
-    }
-    Ok(())
 }
 
 /// The bytes of the range `range` picks out of the image, read from the
@@ -301,12 +295,10 @@ fn user_bytes(
 fn memory_pages(mm: &Mm) -> (u64, u64) {
     mm.with(|space| {
         let mut size = 0;
-        let mut resident = 0;
         for vma in space.vmas() {
             size += (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
-            crate::mm::paging::leaves(space.root().table(), vma.start, vma.end, |_| resident += 1);
         }
-        (size, resident)
+        (size, space.resident() as u64)
     })
 }
 
