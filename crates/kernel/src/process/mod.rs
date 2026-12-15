@@ -19,6 +19,7 @@ mod exec;
 mod exit;
 mod init;
 mod limits;
+pub mod pid;
 pub mod seccomp;
 pub mod signal;
 mod wait;
@@ -37,7 +38,7 @@ use core::{
 
 use ::cred::Cred;
 use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
-use vfs::{FdTable, FsContext};
+use vfs::{FdTable, FsContext, PollEvents, PollHead, Watcher};
 
 use self::alarm::Alarm;
 pub use self::clone::{clone, CloneArgs};
@@ -77,11 +78,6 @@ pub const NSIG: usize = 64;
 /// `TASK_COMM_LEN`: a thread name and its NUL.
 pub const COMM_LEN: usize = 16;
 
-fn allocate_pid() -> Pid {
-    static NEXT: AtomicI32 = AtomicI32::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 /// Every process that has not been reaped, by pid.
 static PROCESSES: IrqSpinLock<BTreeMap<Pid, Weak<Process>>> = IrqSpinLock::new(BTreeMap::new());
 
@@ -102,6 +98,25 @@ pub(crate) fn next_after(pid: Pid) -> Result<Option<Arc<Process>>, Held> {
 /// A lock stayed taken for longer than any is meant to.
 #[derive(Debug)]
 pub(crate) struct Held;
+
+/// The thread `tid`, with its process and its end.
+pub fn find_thread_end(tid: Pid) -> Option<(Arc<Process>, Arc<ThreadEnd>)> {
+    let mut found = None;
+    for_each(|process| {
+        if found.is_some() {
+            return;
+        }
+        let end = process.with_threads(|threads| {
+            threads
+                .iter()
+                .filter_map(|task| task.user())
+                .find(|thread| thread.tid() == tid)
+                .map(Thread::end)
+        });
+        found = end.map(|end| (process.clone(), end));
+    });
+    found
+}
 
 /// Calls `f` on every process that has not been reaped, in pid order,
 /// under the table's lock. `f` must not create or reap a process.
@@ -156,6 +171,14 @@ pub fn group_exists(pgid: Pid, sid: Option<Pid>) -> bool {
 fn release(process: &Process) {
     PROCESSES.lock().remove(&process.pid);
     drop(process.counted.lock().take());
+    process.reaped.store(true, Ordering::Release);
+    process.ended.notify(PollEvents::HUP);
+}
+
+/// The next number that tells what pidfds name apart.
+fn next_serial() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// How a process ended, as `wait4` reports it.
@@ -263,11 +286,30 @@ pub struct Process {
     /// Announces `IN` whenever a signal is queued for the process or one
     /// of its threads; signalfd readers and pollers watch it.
     signal_head: Arc<Head>,
+    /// The parent has taken the zombie.
+    reaped: AtomicBool,
+    /// Announces `IN` when the process becomes a zombie and `HUP` when it
+    /// is reaped; pidfd pollers watch it.
+    ended: Head,
+    /// Tells the process from every other that has its pid before or after
+    /// it. 0 until someone asks.
+    serial: AtomicU64,
     /// What `prctl` sets.
     pub controls: Controls,
     alarm: Alarm,
     /// The terminal that controls the process.
     pub controlling: IrqSpinLock<Controlling>,
+}
+
+/// What a process starts with.
+struct Birth {
+    parent: Weak<Process>,
+    exit_signal: Option<Signal>,
+    group: Group,
+    cred: Arc<Cred>,
+    personality: Personality,
+    rlimits: [Rlimit; RLIMIT_COUNT],
+    signal_handlers: Arc<SignalHandlers>,
 }
 
 /// The process attributes `prctl` sets and reads.
@@ -288,17 +330,19 @@ pub struct Controls {
 }
 
 impl Process {
-    fn new(
-        parent: Weak<Process>,
-        exit_signal: Option<Signal>,
-        group: Group,
-        cred: Arc<Cred>,
-        personality: Personality,
-        rlimits: [Rlimit; RLIMIT_COUNT],
-        signal_handlers: Arc<SignalHandlers>,
-    ) -> Arc<Process> {
-        let process = Arc::new(Process {
-            pid: allocate_pid(),
+    /// A process with `pid` that nothing finds until [`Process::publish`].
+    fn new(pid: Pid, birth: Birth) -> Arc<Process> {
+        let Birth {
+            parent,
+            exit_signal,
+            group,
+            cred,
+            personality,
+            rlimits,
+            signal_handlers,
+        } = birth;
+        Arc::new(Process {
+            pid,
             exit_signal,
             family: IrqSpinLock::new(Family {
                 parent,
@@ -320,14 +364,18 @@ impl Process {
             resumed: WaitQueue::new(),
             thread_exited: WaitQueue::new(),
             signal_head: Arc::new(Head::new()),
+            reaped: AtomicBool::new(false),
+            ended: Head::new(),
+            serial: AtomicU64::new(0),
             controls: Controls::default(),
             alarm: Alarm::default(),
             controlling: IrqSpinLock::new(Controlling::default()),
-        });
-        PROCESSES
-            .lock()
-            .insert(process.pid, Arc::downgrade(&process));
-        process
+        })
+    }
+
+    /// Enters the process in the table that finds it by its pid.
+    fn publish(self: &Arc<Self>) {
+        PROCESSES.lock().insert(self.pid, Arc::downgrade(self));
     }
 
     pub fn pid(&self) -> Pid {
@@ -377,6 +425,24 @@ impl Process {
         self.state.lock().life
     }
 
+    /// Whether the parent has reaped the process, so that its pid no
+    /// longer names it.
+    pub fn reaped(&self) -> bool {
+        self.reaped.load(Ordering::Acquire)
+    }
+
+    /// A number no other process or thread of this boot shares.
+    pub fn serial(&self) -> u64 {
+        let set = self.serial.load(Ordering::Relaxed);
+        if set != 0 {
+            return set;
+        }
+        let new = next_serial();
+        self.serial
+            .compare_exchange(0, new, Ordering::Relaxed, Ordering::Relaxed)
+            .map_or_else(|set| set, |_| new)
+    }
+
     /// Runs `f` on the tasks of the living threads.
     pub fn with_threads<R>(&self, f: impl FnOnce(&[Arc<Task>]) -> R) -> R {
         f(&self.threads.lock())
@@ -388,6 +454,17 @@ impl Process {
         f: impl FnOnce(&[Arc<Task>]) -> R,
     ) -> Result<R, Held> {
         Ok(f(&self.threads.lock_patiently().ok_or(Held)?))
+    }
+}
+
+/// What becomes ready is the end of the process.
+impl PollHead for Process {
+    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
+        self.ended.watch(watcher, events);
+    }
+
+    fn unwatch(&self, watcher: &Arc<dyn Watcher>) {
+        self.ended.unwatch(watcher);
     }
 }
 
@@ -515,6 +592,25 @@ impl Resources {
     }
 }
 
+/// The end of one thread, for the pidfds that name it.
+pub struct ThreadEnd {
+    pub tid: Pid,
+    pub serial: u64,
+    done: AtomicBool,
+    pub head: Arc<Head>,
+}
+
+impl ThreadEnd {
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn complete(&self) {
+        self.done.store(true, Ordering::Release);
+        self.head.notify(PollEvents::IN | PollEvents::HUP);
+    }
+}
+
 /// Something one task waits for and another finishes once.
 pub struct Completion {
     done: AtomicBool,
@@ -568,6 +664,8 @@ pub struct Thread {
     robust_list: AtomicU64,
     /// The `vfork` parent waits for this until the thread execs or exits.
     vfork: IrqSpinLock<Option<Arc<Completion>>>,
+    /// Made when a pidfd first names the thread.
+    end: IrqSpinLock<Option<Arc<ThreadEnd>>>,
     /// The thread's name, `PR_SET_NAME` and `/proc/<pid>/comm`: up to 15
     /// bytes and a NUL.
     comm: IrqSpinLock<[u8; COMM_LEN]>,
@@ -609,6 +707,7 @@ impl Thread {
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
             vfork: IrqSpinLock::new(None),
+            end: IrqSpinLock::new(None),
             comm: IrqSpinLock::new([0; COMM_LEN]),
             context: UnsafeCell::new(context),
         }
@@ -636,6 +735,39 @@ impl Thread {
 
     pub fn process(&self) -> &Arc<Process> {
         &self.process
+    }
+
+    /// The end of the thread, or of its id, which `execve` replaces. Call
+    /// it under the lock of the process's threads, which a thread leaves
+    /// before it ends.
+    pub fn end(&self) -> Arc<ThreadEnd> {
+        self.end
+            .lock()
+            .get_or_insert_with(|| {
+                Arc::new(ThreadEnd {
+                    tid: self.tid(),
+                    serial: next_serial(),
+                    done: AtomicBool::new(false),
+                    head: Arc::new(Head::new()),
+                })
+            })
+            .clone()
+    }
+
+    /// Whether `end` is this thread's.
+    pub fn ends_with(&self, end: &Arc<ThreadEnd>) -> bool {
+        self.end
+            .lock()
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, end))
+    }
+
+    /// The thread's id stops naming it.
+    fn finish_end(&self) {
+        let end = self.end.lock().take();
+        if let Some(end) = end {
+            end.complete();
+        }
     }
 
     /// The calling thread's address space.

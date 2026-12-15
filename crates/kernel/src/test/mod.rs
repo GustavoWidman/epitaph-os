@@ -11,6 +11,7 @@ mod exec;
 mod file_map;
 mod mm;
 mod net;
+mod process;
 mod sched;
 mod smp;
 mod storage;
@@ -33,6 +34,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("uaccess", uaccess::TESTS),
     ("file_map", file_map::TESTS),
     ("exec", exec::TESTS),
+    ("process", process::TESTS),
     ("sched", sched::TESTS),
     ("smp", smp::TESTS),
     ("storage", storage::TESTS),

@@ -5,8 +5,8 @@ use cred::Cred;
 use vfs::{Caller, FdTable, FsContext};
 
 use super::{
-    exit_thread, limits, Counted, ExitStatus, Group, Process, Resources, SignalHandlers, Thread,
-    ThreadSignals, NO_ALTSTACK,
+    exit_thread, limits, pid, Birth, Counted, ExitStatus, Group, Process, Resources,
+    SignalHandlers, Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, User},
@@ -24,17 +24,19 @@ const INIT_ENV: [&[u8]; 3] = [b"PATH=/bin:/sbin", b"HOME=/root", b"TERM=vt100"];
 /// for it with `TIOCSCTTY`.
 pub fn start_init() {
     let vfs = fs::init();
-    let group = Group { pgid: 1, sid: 1 };
-    let process = Process::new(
-        alloc::sync::Weak::new(),
-        None,
-        group,
-        Arc::new(Cred::root()),
-        exec::HOST_PERSONALITY,
-        limits::default_limits(),
-        SignalHandlers::new(),
-    );
+    let number = pid::allocate().expect("no process has taken an id");
+    let birth = Birth {
+        parent: alloc::sync::Weak::new(),
+        exit_signal: None,
+        group: Group { pgid: 1, sid: 1 },
+        cred: Arc::new(Cred::root()),
+        personality: exec::HOST_PERSONALITY,
+        rlimits: limits::default_limits(),
+        signal_handlers: SignalHandlers::new(),
+    };
+    let process = Process::new(number.get(), birth);
     debug_assert_eq!(process.pid(), 1);
+    process.publish();
     let files = Arc::new(FdTable::new(vfs::DEFAULT_NOFILE));
     let fs_context = Arc::new(FsContext::new(vfs.root()));
     let cred = process.cred();

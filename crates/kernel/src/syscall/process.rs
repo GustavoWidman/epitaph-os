@@ -8,7 +8,7 @@ use abi::{
     CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal, Timeval,
 };
 
-use super::{cred, read_path, seccomp, Result, ARG_MAX};
+use super::{cred, pidfd, read_path, seccomp, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
     mm::USER_END,
@@ -98,11 +98,14 @@ pub fn clone(
         parent_tid,
         child_tid,
         tls,
+        pidfd: parent_tid,
+        tid: None,
     };
     Ok(process::clone(frame, args)? as u64)
 }
 
-const CLONE_ARGS_SIZE_VER0: u64 = size_of::<UserCloneArgs>() as u64;
+/// The size of `struct clone_args` before it had `set_tid`.
+const CLONE_ARGS_SIZE_VER0: u64 = 64;
 /// The largest `struct clone_args` read; later fields must be zero.
 const CLONE_ARGS_SIZE_MAX: u64 = 4096;
 
@@ -110,20 +113,26 @@ pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
     if !(CLONE_ARGS_SIZE_VER0..=CLONE_ARGS_SIZE_MAX).contains(&size) {
         return Err(Errno::EINVAL);
     }
-    let mut bytes = vec![0u8; size as usize];
-    uaccess::copy_from_user(address, &mut bytes)?;
-    // `set_tid`, `set_tid_size` and `cgroup` ask for what the kernel does
-    // not have; so does anything past them.
-    if bytes[CLONE_ARGS_SIZE_VER0 as usize..]
-        .iter()
-        .any(|&byte| byte != 0)
-    {
+    const KNOWN: usize = size_of::<UserCloneArgs>();
+    let mut bytes = vec![0u8; KNOWN.max(size as usize)];
+    uaccess::copy_from_user(address, &mut bytes[..size as usize])?;
+    if bytes[KNOWN..].iter().any(|&byte| byte != 0) {
+        return Err(Errno::E2BIG);
+    }
+    let args = UserCloneArgs::read_from(&bytes).expect("every field is there");
+    let has = |flag: CloneFlags| args.flags & flag.0 != 0;
+    if has(CloneFlags::CSIGNAL) || has(CloneFlags::CLONE_DETACHED) || args.exit_signal > 64 {
         return Err(Errno::EINVAL);
     }
-    let args = UserCloneArgs::read_from(&bytes).expect("at least the first version");
-    if args.flags & CloneFlags::CSIGNAL.0 != 0 || args.exit_signal > 64 {
+    if (has(CloneFlags::CLONE_THREAD) || has(CloneFlags::CLONE_PARENT)) && args.exit_signal != 0 {
         return Err(Errno::EINVAL);
     }
+    let tid = match (args.set_tid, args.set_tid_size) {
+        (0, 0) => None,
+        // One id for each pid namespace the child is in, and there is one.
+        (address, 1) if address != 0 => Some(uaccess::read::<Pid>(address)?),
+        _ => return Err(Errno::EINVAL),
+    };
     if (args.stack == 0) != (args.stack_size == 0) {
         return Err(Errno::EINVAL);
     }
@@ -134,6 +143,8 @@ pub fn clone3(frame: &TrapFrame, address: u64, size: u64) -> Result {
         parent_tid: args.parent_tid,
         child_tid: args.child_tid,
         tls: args.tls,
+        pidfd: args.pidfd,
+        tid,
     };
     Ok(process::clone(frame, clone_args)? as u64)
 }
@@ -149,6 +160,7 @@ const WCLONE: u32 = 0x8000_0000;
 const P_ALL: u32 = 0;
 const P_PID: u32 = 1;
 const P_PGID: u32 = 2;
+const P_PIDFD: u32 = 3;
 
 /// The `wait4` status word of `event`.
 fn wait_status(event: Event) -> u32 {
@@ -194,21 +206,30 @@ pub fn waitid(id_type: u32, id: Pid, info: u64, options: u32, rusage: u64) -> Re
     if options & !known != 0 || options & (WEXITED | WUNTRACED | WCONTINUED) == 0 {
         return Err(Errno::EINVAL);
     }
+    let mut never_blocks = false;
     let selector = match id_type {
         P_ALL => Selector::Any,
         P_PID if id > 0 => Selector::Pid(id),
         P_PGID if id == 0 => Selector::Group(current().process().group().pgid),
         P_PGID if id > 0 => Selector::Group(id),
+        P_PIDFD if id >= 0 => {
+            let (process, nonblocking) = pidfd::waited(id)?;
+            never_blocks = nonblocking && options & WNOHANG == 0;
+            Selector::Process(process)
+        }
         _ => return Err(Errno::EINVAL),
     };
     let options = WaitOptions {
         exited: options & WEXITED != 0,
         stopped: options & WUNTRACED != 0,
         continued: options & WCONTINUED != 0,
-        nohang: options & WNOHANG != 0,
+        nohang: options & WNOHANG != 0 || never_blocks,
         nowait: options & WNOWAIT != 0,
     };
     let waited = process::wait(selector, options)?;
+    if waited.is_none() && never_blocks {
+        return Err(Errno::EAGAIN);
+    }
     if info != 0 {
         let siginfo = match waited {
             None => Siginfo::zeroed(),
