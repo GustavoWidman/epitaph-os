@@ -57,9 +57,9 @@ pub(crate) enum Image {
     Scsi,
     /// The same on an NVMe namespace with 4 KiB logical blocks.
     Nvme,
-    /// The disk image on a small machine whose one program,
-    /// `/libexec/pressure`, takes most of its memory and then writes and
-    /// reads back a file larger than what is left.
+    /// The disk image on a small machine. `/libexec/pressure` takes most of
+    /// its memory and then writes and reads back a file larger than what is
+    /// left, and `/libexec/out_of_memory` takes more than there is.
     Pressure,
     /// The disk image with a network card on QEMU's user network, whose
     /// tests under `userspace/tests/net` lease an address over DHCP and
@@ -354,7 +354,8 @@ impl Image {
                 (
                     "test-run",
                     format!(
-                        "{PRESSURE_TEST} /libexec/pressure {PRESSURE_FILE_MIB} {PRESSURE_FREE_MIB}\n"
+                        "{PRESSURE_TEST} /libexec/pressure {PRESSURE_FILE_MIB} {PRESSURE_FREE_MIB}\n\
+                         {OUT_OF_MEMORY_TEST} /libexec/out_of_memory\n"
                     ),
                 ),
             ],
@@ -370,7 +371,10 @@ impl Image {
     /// The protocol tests it runs that no suite of `userspace/tests` lists.
     fn own_tests(self) -> Vec<String> {
         match self {
-            Self::Pressure => vec![format!("pressure::{PRESSURE_TEST}")],
+            Self::Pressure => [PRESSURE_TEST, OUT_OF_MEMORY_TEST]
+                .iter()
+                .map(|test| format!("pressure::{test}"))
+                .collect(),
             Self::Scsi | Self::Nvme => DEVICE_TESTS
                 .iter()
                 .map(|file| format!("{}::{}", self.as_str(), file.trim_end_matches(".sh")))
@@ -403,6 +407,8 @@ const PRESSURE_MEMORY_MIB: u32 = 256;
 const PRESSURE_FILE_MIB: u32 = 48;
 const PRESSURE_FREE_MIB: u32 = 24;
 const PRESSURE_TEST: &str = "write_beyond_memory";
+/// The boot's other test, which runs the machine out of memory.
+const OUT_OF_MEMORY_TEST: &str = "out_of_memory";
 
 /// A crash test: `writer` runs `/libexec/crash` with `workload` on a copy
 /// of the disk until the host kills the machine at a point `seed` picks;

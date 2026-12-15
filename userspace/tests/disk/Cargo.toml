@@ -19,6 +19,10 @@ name = "pressure"
 path = "src/pressure.rs"
 
 [[bin]]
+name = "out_of_memory"
+path = "src/out_of_memory.rs"
+
+[[bin]]
 name = "fsync_append"
 path = "src/fsync_append.rs"
 
