@@ -363,7 +363,9 @@ impl Vfs {
             FileType::CharDevice => return self.open_device(target, flags),
             FileType::Fifo => {
                 let ops = self.special.open_fifo(&target, flags)?;
-                OpenFile::open_ops(Some(target), access, ops, flags)
+                // A pipe without a name stays without one.
+                let path = Some(target).filter(|target| !target.mount.detached);
+                OpenFile::open_ops(path, access, ops, flags)
             }
             FileType::BlockDevice => {
                 let ops = self.special.open_block_device(meta.rdev, flags)?;
@@ -463,8 +465,10 @@ impl Vfs {
         let mut walk = self.walk(caller);
         let mut parent = walk.parent(start, path)?;
         loop {
-            let Last::Name(name) = &parent.last else {
-                return Err(Errno::EISDIR);
+            let name = match &parent.last {
+                Last::Name(name) => name,
+                Last::Here if !parent.dir.is_dir() => return Ok((parent.dir, false)),
+                _ => return Err(Errno::EISDIR),
             };
             if parent.trailing_slash {
                 return Err(Errno::EISDIR);

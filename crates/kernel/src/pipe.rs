@@ -2,13 +2,26 @@
 //! pipe. A write of up to `PIPE_BUF` bytes goes in whole or waits; a
 //! longer one goes in pieces as room frees up. Writing with no reader left
 //! raises `SIGPIPE` and fails with `EPIPE`.
+//!
+//! A FIFO in a filesystem has a pipe while anyone has it open. Opening one
+//! end waits for the other, unless the caller does not wait.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
+use core::any::Any;
 
-use abi::{Errno, Signal};
-use vfs::{AnonymousInode, Dev, FileOps, OpenFile, PollEvents, PollHead};
+use abi::{Errno, OpenFlags, Signal, Timespec};
+use vfs::{
+    Access, AccessMode, AnonymousInode, Dev, FileOps, FileSystem, FileType, Inode, Metadata,
+    OpenFile, Path, PollEvents, PollHead, SetAttr,
+};
 
 use crate::{
+    fs,
     poll::{self, Head},
     process::{
         self, current,
@@ -34,6 +47,11 @@ struct Ring {
     len: usize,
     readers: usize,
     writers: usize,
+    /// How often an end to write to was opened. A reader that did not wait
+    /// for the first writer does not take its absence for the end.
+    writers_ever: u64,
+    /// How often an end to read from was.
+    readers_ever: u64,
 }
 
 impl Ring {
@@ -92,6 +110,46 @@ struct Pipe {
     head: Arc<Head>,
 }
 
+impl Pipe {
+    /// One with no end open.
+    fn new() -> Arc<Pipe> {
+        Arc::new(Pipe {
+            ring: IrqSpinLock::new(Ring {
+                buf: vec![0u8; CAPACITY].into_boxed_slice(),
+                head: 0,
+                len: 0,
+                readers: 0,
+                writers: 0,
+                writers_ever: 0,
+                readers_ever: 0,
+            }),
+            head: Arc::new(Head::new()),
+        })
+    }
+
+    /// Another end of it.
+    fn end(self: &Arc<Pipe>, access: AccessMode) -> End {
+        let mut ring = self.ring.lock();
+        let alone_since = (ring.writers == 0).then_some(ring.writers_ever);
+        if access.readable() {
+            ring.readers += 1;
+            ring.readers_ever += 1;
+        }
+        if access.writable() {
+            ring.writers += 1;
+            ring.writers_ever += 1;
+        }
+        drop(ring);
+        // Who waits to open the other end looks again.
+        self.head.notify(FILLED | DRAINED);
+        End {
+            pipe: self.clone(),
+            access,
+            alone_since,
+        }
+    }
+}
+
 /// Bytes arrived.
 const FILLED: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 /// Room freed up.
@@ -100,51 +158,167 @@ const DRAINED: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0)
 /// One end of a pipe, as the `FileOps` of its open file.
 struct End {
     pipe: Arc<Pipe>,
-    reads: bool,
+    /// Both, for a FIFO opened so.
+    access: AccessMode,
+    /// How many writers the pipe had had when this end was opened, if none
+    /// was left.
+    alone_since: Option<u64>,
 }
 
 /// A new pipe: its read end and its write end.
 pub fn new() -> (Arc<dyn FileOps>, Arc<dyn FileOps>) {
-    let pipe = Arc::new(Pipe {
-        ring: IrqSpinLock::new(Ring {
-            buf: vec![0u8; CAPACITY].into_boxed_slice(),
-            head: 0,
-            len: 0,
-            readers: 1,
-            writers: 1,
-        }),
-        head: Arc::new(Head::new()),
-    });
-    (
-        Arc::new(End {
-            pipe: pipe.clone(),
-            reads: true,
-        }),
-        Arc::new(End { pipe, reads: false }),
-    )
+    let pipe = Pipe::new();
+    let reader = pipe.end(AccessMode::Read);
+    let writer = pipe.end(AccessMode::Write);
+    (Arc::new(reader), Arc::new(writer))
+}
+
+/// The pipe of each FIFO that is open, by the address of its inode, which
+/// the open files hold.
+static FIFOS: IrqSpinLock<BTreeMap<usize, Weak<Pipe>>> = IrqSpinLock::new(BTreeMap::new());
+
+/// Opens an end of the pipe that the FIFO at `fifo` names. A reader waits
+/// for a writer and a writer for a reader, but for one that opens both
+/// ends. With `O_NONBLOCK` neither waits, and a writer without a reader
+/// fails with `ENXIO`.
+pub fn open_fifo(fifo: &Path, flags: OpenFlags) -> Result<Arc<dyn FileOps>, Errno> {
+    let access = AccessMode::from_flags(flags)?;
+    let inode: &dyn Any = &**fifo.inode();
+    if let Some(Nameless(pipe)) = inode.downcast_ref() {
+        return Ok(Arc::new(pipe.end(access)));
+    }
+    let pipe = {
+        let mut fifos = FIFOS.lock();
+        fifos.retain(|_, pipe| pipe.strong_count() > 0);
+        let address = Arc::as_ptr(fifo.inode()).cast::<u8>() as usize;
+        let open = fifos.get(&address).and_then(Weak::upgrade);
+        open.unwrap_or_else(|| {
+            let pipe = Pipe::new();
+            fifos.insert(address, Arc::downgrade(&pipe));
+            pipe
+        })
+    };
+    let nonblocking = flags.contains(OpenFlags::O_NONBLOCK);
+    if access == AccessMode::Write && nonblocking && pipe.ring.lock().readers == 0 {
+        return Err(Errno::ENXIO);
+    }
+    let (readers, writers) = {
+        let ring = pipe.ring.lock();
+        (ring.readers_ever, ring.writers_ever)
+    };
+    let end = pipe.end(access);
+    // An end that came and went while this one waited did come.
+    let came = || {
+        let ring = pipe.ring.lock();
+        let other = match access {
+            AccessMode::Read => ring.writers > 0 || ring.writers_ever != writers,
+            AccessMode::Write => ring.readers > 0 || ring.readers_ever != readers,
+            AccessMode::ReadWrite => true,
+        };
+        other.then_some(())
+    };
+    if !nonblocking {
+        let waited = pipe.head.wait(FILLED | DRAINED, None, Restart::Sys, came);
+        if let Err(err) = waited {
+            end.close();
+            return Err(err);
+        }
+    }
+    Ok(Arc::new(end))
+}
+
+/// A location for the pipe behind `file`, which has no name, through which
+/// [`open_fifo`] opens it again. `None` if `file` is no pipe.
+pub fn nameless(file: &OpenFile) -> Option<Path> {
+    let end = end(file)?;
+    Some(fs::vfs().detached(Arc::new(PipeFs(end.pipe.clone()))))
+}
+
+/// A filesystem of one pipe without a name.
+struct PipeFs(Arc<Pipe>);
+
+impl FileSystem for PipeFs {
+    fn root(&self) -> Arc<dyn Inode> {
+        Arc::new(Nameless(self.0.clone()))
+    }
+
+    fn dev(&self) -> Dev {
+        PIPE_DEV
+    }
+
+    fn name(&self) -> &'static str {
+        "pipefs"
+    }
+}
+
+/// The inode of a pipe without a name.
+struct Nameless(Arc<Pipe>);
+
+impl Inode for Nameless {
+    fn metadata(&self) -> Metadata {
+        Metadata {
+            ino: self.0.ino(),
+            file_type: FileType::Fifo,
+            perm: 0o600,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: Dev::default(),
+            size: 0,
+            blocks: 0,
+            atime: Timespec::default(),
+            mtime: Timespec::default(),
+            ctime: Timespec::default(),
+        }
+    }
+
+    /// Whoever got here could look into a process that has it open.
+    fn grants(&self, _access: Access) -> bool {
+        true
+    }
+
+    fn setattr(&self, _attr: &SetAttr) -> vfs::Result<()> {
+        Err(Errno::EPERM)
+    }
 }
 
 /// The device of every pipe's inode, an anonymous one as on Linux.
 const PIPE_DEV: Dev = Dev::new(0, 14);
 const S_IFIFO: u32 = 0o010000;
 
-impl End {
+impl Pipe {
     /// The pipe's inode number. Its address is as unique while it lives.
-    fn ino(&self) -> u64 {
-        Arc::as_ptr(&self.pipe) as u64 / 64
+    fn ino(self: &Arc<Pipe>) -> u64 {
+        Arc::as_ptr(self) as u64 / 64
+    }
+}
+
+impl End {
+    fn close(&self) {
+        {
+            let mut ring = self.pipe.ring.lock();
+            if self.access.readable() {
+                ring.readers -= 1;
+            }
+            if self.access.writable() {
+                ring.writers -= 1;
+            }
+        }
+        // The other ends see `HUP` or `ERR`, which every watcher hears.
+        self.pipe.head.notify(poll::ALWAYS);
     }
 }
 
 impl FileOps for End {
     fn name(&self) -> Vec<u8> {
-        alloc::format!("pipe:[{}]", self.ino()).into_bytes()
+        alloc::format!("pipe:[{}]", self.pipe.ino()).into_bytes()
     }
 
     fn inode(&self) -> AnonymousInode {
         AnonymousInode {
             mode: S_IFIFO | 0o600,
             dev: PIPE_DEV,
-            ino: self.ino(),
+            ino: self.pipe.ino(),
         }
     }
 
@@ -225,14 +399,15 @@ impl FileOps for End {
     fn poll(&self, _file: &OpenFile) -> PollEvents {
         let ring = self.pipe.ring.lock();
         let mut events = PollEvents(0);
-        if self.reads {
+        if self.access.readable() {
             if ring.len > 0 {
                 events = events | PollEvents::IN | PollEvents::RDNORM;
             }
-            if ring.writers == 0 {
+            if ring.writers == 0 && self.alone_since != Some(ring.writers_ever) {
                 events = events | PollEvents::HUP;
             }
-        } else {
+        }
+        if self.access.writable() {
             if ring.free() >= PIPE_BUF {
                 events = events | PollEvents::OUT | PollEvents::WRNORM;
             }
@@ -244,16 +419,7 @@ impl FileOps for End {
     }
 
     fn release(&self, _file: &OpenFile) {
-        {
-            let mut ring = self.pipe.ring.lock();
-            if self.reads {
-                ring.readers -= 1;
-            } else {
-                ring.writers -= 1;
-            }
-        }
-        // The other ends see `HUP` or `ERR`, which every watcher hears.
-        self.pipe.head.notify(poll::ALWAYS);
+        self.close();
     }
 }
 

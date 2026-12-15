@@ -14,7 +14,9 @@ pub use self::system::{RELEASE, VERSION};
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 
 use abi::{Errno, Timespec};
-use vfs::{Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Result, SetAttr, WriteAt};
+use vfs::{
+    Access, Dev, DirEntry, FileSystem, FileType, Inode, Metadata, Path, Result, SetAttr, WriteAt,
+};
 
 use crate::process::{self, current, Pid};
 
@@ -302,6 +304,14 @@ impl Inode for ProcInode {
             }
         }
         Ok(())
+    }
+
+    fn target(&self) -> Result<Option<Path>> {
+        match self.0 {
+            Node::Link(Link::Pid(pid, link)) => pid::link_target(pid, link).map(Some),
+            Node::Link(Link::Fd(pid, fd)) => pid::fd_file(pid, fd),
+            _ => Ok(None),
+        }
     }
 
     fn readlink(&self) -> Result<Vec<u8>> {
