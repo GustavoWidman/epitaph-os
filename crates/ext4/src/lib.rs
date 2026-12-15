@@ -128,6 +128,13 @@ pub trait BlockDevice: BlockSource {
     /// Returns once every write that returned is durable.
     fn flush(&self) -> Result<(), Error>;
 
+    /// Writes as `write` does and returns once the new bytes are durable.
+    /// A device that writes past its cache need not flush the rest of it.
+    fn write_durable(&self, blocks: &[(u64, &[u8])]) -> Result<(), Error> {
+        self.write(blocks)?;
+        self.flush()
+    }
+
     /// Tells the device that blocks `start..start + len` hold nothing worth
     /// keeping. Freed blocks are discarded after the transaction that freed
     /// them commits; a device without discard ignores it.

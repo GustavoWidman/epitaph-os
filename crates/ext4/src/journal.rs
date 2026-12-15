@@ -533,8 +533,7 @@ impl<S: BlockDevice> Filesystem<S> {
         let sequence = journal.sequence;
         let bytes = journal.superblock_with(start, sequence);
         let at = journal.physical(0)? * self.sb.block_size as u64;
-        self.source.write(&[(at, &bytes)])?;
-        self.source.flush()
+        self.source.write_durable(&[(at, &bytes)])
     }
 
     /// Turns on the records, checksums and block numbers this writer uses:
