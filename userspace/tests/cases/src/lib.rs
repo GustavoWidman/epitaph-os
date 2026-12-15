@@ -6,6 +6,7 @@ pub mod bench;
 pub mod cputime;
 pub mod groups;
 pub mod identity;
+pub mod ipc;
 pub mod memory;
 pub mod netlink;
 pub mod packet;

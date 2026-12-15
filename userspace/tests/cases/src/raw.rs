@@ -75,6 +75,10 @@ numbers! {
     mprotect 10 226
     mremap 25 216
     mseal 462 462
+    msgctl 71 187
+    msgget 68 186
+    msgrcv 70 188
+    msgsnd 69 189
     munmap 11 215
     openat 257 56
     pidfd_getfd 438 438
@@ -100,6 +104,10 @@ numbers! {
     rt_sigtimedwait 128 137
     sched_setaffinity 203 122
     seccomp 317 277
+    semctl 66 191
+    semget 64 190
+    semop 65 193
+    semtimedop 220 192
     set_mempolicy 238 237
     set_mempolicy_home_node 450 450
     setdomainname 171 162
@@ -118,6 +126,10 @@ numbers! {
     setsid 112 157
     setuid 105 146
     setxattr 188 5
+    shmat 30 196
+    shmctl 31 195
+    shmdt 67 197
+    shmget 29 194
     socket 41 198
     symlinkat 266 36
     tgkill 234 131
@@ -170,8 +182,10 @@ pub const KEEP: u32 = u32::MAX;
 pub const EPERM: i32 = 1;
 pub const ENOENT: i32 = 2;
 pub const ESRCH: i32 = 3;
+pub const EINTR: i32 = 4;
 pub const EIO: i32 = 5;
 pub const ENXIO: i32 = 6;
+pub const E2BIG: i32 = 7;
 pub const EBADF: i32 = 9;
 pub const EAGAIN: i32 = 11;
 pub const ENOMEM: i32 = 12;
@@ -184,9 +198,13 @@ pub const EISDIR: i32 = 21;
 pub const EINVAL: i32 = 22;
 pub const EMFILE: i32 = 24;
 pub const ENOTTY: i32 = 25;
+pub const EFBIG: i32 = 27;
 pub const ENOSPC: i32 = 28;
 pub const ESPIPE: i32 = 29;
 pub const EROFS: i32 = 30;
+pub const ERANGE: i32 = 34;
 pub const ENOSYS: i32 = 38;
+pub const ENOMSG: i32 = 42;
+pub const EIDRM: i32 = 43;
 pub const ENODATA: i32 = 61;
 pub const EOPNOTSUPP: i32 = 95;
