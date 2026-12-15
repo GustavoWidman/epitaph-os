@@ -6,6 +6,7 @@ pub(crate) mod advice;
 mod aio;
 pub(crate) mod attr;
 mod barrier;
+mod bpf;
 mod cred;
 pub(crate) mod direct;
 pub(crate) mod event;
@@ -386,6 +387,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::capset => cred::capset(a0, a1),
         Sysno::ptrace => ptrace::ptrace(a0, a1 as i32, a2, a3),
         Sysno::prctl => process::prctl(a0 as u32, [a1, a2, a3, a4]),
+        Sysno::bpf => bpf::bpf(a0 as u32, a1, a2 as u32),
         Sysno::seccomp => seccomp::seccomp(a0 as u32, a1, a2),
         Sysno::landlock_create_ruleset => landlock::create_ruleset(a0, a1, a2 as u32),
         Sysno::landlock_add_rule => landlock::add_rule(a0 as i32, a1 as u32, a2, a3 as u32),

@@ -6,9 +6,10 @@ pub(crate) mod random;
 use alloc::sync::Arc;
 
 use abi::OpenFlags;
-use vfs::{AccessMode, Dev, Errno, FileOps, Path, SpecialFiles};
+use vfs::{AccessMode, Dev, DeviceUse, Errno, FileOps, FileType, Path, SpecialFiles};
 
 use crate::{
+    cgroup,
     log::kmsg::Kmsg,
     mm::PAGE_SIZE,
     process::signal,
@@ -139,6 +140,10 @@ impl SpecialFiles for Devices {
     fn open_block_device(&self, rdev: Dev, _flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {
         let device = crate::block::device(rdev).ok_or(Errno::ENXIO)?;
         Ok(Arc::new(crate::block::BlockFile { device }))
+    }
+
+    fn permit_device(&self, kind: FileType, rdev: Dev, what: DeviceUse) -> vfs::Result<()> {
+        cgroup::permit_device(kind, rdev, what)
     }
 
     fn open_fifo(&self, fifo: &Path, flags: OpenFlags) -> vfs::Result<Arc<dyn FileOps>> {

@@ -46,7 +46,7 @@ pub use self::access::Access;
 pub use self::dentry::forget_removed;
 pub use self::fdtable::{CloseHook, FdTable, DEFAULT_NOFILE};
 pub use self::file::{
-    same_watcher, AccessMode, AnonymousInode, FileOps, OpenFile, PollEvents, PollHead,
+    same_watcher, AccessMode, AnonymousInode, DeviceUse, FileOps, OpenFile, PollEvents, PollHead,
     SpecialFiles, Watcher, Whence,
 };
 pub use self::initramfs::{unpack_initramfs, UnpackError};
