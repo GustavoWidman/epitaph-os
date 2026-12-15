@@ -453,6 +453,9 @@ pub(crate) enum Workload {
     /// Files rewritten in place and appended, through the cache and
     /// `O_DIRECT`, each change made durable with `fdatasync`.
     Datasync,
+    /// Files of the lower layer of overlays changed, each copied to the
+    /// upper layer first.
+    CopyUp,
 }
 
 impl Workload {
@@ -461,6 +464,7 @@ impl Workload {
             Self::Mixed => "mixed",
             Self::Journal => "journal",
             Self::Datasync => "datasync",
+            Self::CopyUp => "copy_up",
         }
     }
 }
@@ -468,20 +472,22 @@ impl Workload {
 /// The crash tests of each kernel pair, workload and disk, by seed: each
 /// kernel's own crashes, each replaying the other's, and Linux's own as a
 /// baseline.
-const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 10] = {
+const CRASHES: [(Kernel, Kernel, Workload, DiskDevice, u64); 12] = {
     use DiskDevice::{Nvme, VirtioBlk, VirtioScsi};
     use Kernel::{Epitaph, Linux};
-    use Workload::{Datasync, Journal, Mixed};
+    use Workload::{CopyUp, Datasync, Journal, Mixed};
     [
         (Epitaph, Epitaph, Mixed, VirtioBlk, 3),
         (Epitaph, Epitaph, Mixed, VirtioScsi, 1),
         (Epitaph, Epitaph, Mixed, Nvme, 1),
         (Epitaph, Epitaph, Journal, VirtioBlk, 2),
         (Epitaph, Epitaph, Datasync, VirtioBlk, 2),
+        (Epitaph, Epitaph, CopyUp, VirtioBlk, 2),
         (Epitaph, Linux, Mixed, VirtioBlk, 2),
         (Epitaph, Linux, Journal, VirtioBlk, 1),
         (Linux, Epitaph, Mixed, VirtioBlk, 2),
         (Linux, Epitaph, Journal, VirtioBlk, 1),
+        (Linux, Epitaph, CopyUp, VirtioBlk, 1),
         (Linux, Linux, Mixed, VirtioBlk, 1),
     ]
 };
