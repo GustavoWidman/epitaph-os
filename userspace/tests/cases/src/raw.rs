@@ -43,6 +43,7 @@ numbers! {
     getpid 39 172
     getppid 110 173
     getpriority 140 141
+    getrandom 318 278
     getresgid 120 150
     getresuid 118 148
     gettid 186 178
@@ -71,6 +72,7 @@ numbers! {
     ppoll 271 73
     prctl 157 167
     prlimit64 302 261
+    read 0 63
     reboot 169 142
     removexattr 197 14
     renameat2 316 276
@@ -105,6 +107,7 @@ numbers! {
     vhangup 153 58
     wait4 61 260
     waitid 247 95
+    write 1 64
     writev 20 66
 }
 

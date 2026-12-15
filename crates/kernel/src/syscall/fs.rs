@@ -34,7 +34,7 @@ fn file(fd: i32) -> Result<Arc<OpenFile>> {
 /// A sink for [`OpenFile::read_to`] that copies each piece to the user
 /// buffer at `buf`, one after the other, up to the first byte it cannot
 /// write, as Linux does.
-fn to_user(mut buf: u64) -> impl FnMut(&[u8]) -> vfs::Result<usize> {
+pub(super) fn to_user(mut buf: u64) -> impl FnMut(&[u8]) -> vfs::Result<usize> {
     move |bytes| {
         let copied = uaccess::copy_to_user_partial(buf, bytes);
         if copied == 0 && !bytes.is_empty() {

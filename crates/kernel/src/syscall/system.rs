@@ -4,7 +4,10 @@ use abi::{Errno, Personality, Pod, Sysinfo, Utsname};
 
 use ::cred::Capability;
 
-use super::Result;
+use super::{
+    fs::{to_user, MAX_COUNT},
+    Result,
+};
 use crate::{
     mm, process, procfs, random, time, uaccess,
     uts::{self, Name},
@@ -13,8 +16,6 @@ use crate::{
 const GRND_NONBLOCK: u32 = 1;
 const GRND_RANDOM: u32 = 2;
 const GRND_INSECURE: u32 = 4;
-/// The most one `getrandom` returns, as on Linux.
-const GETRANDOM_MAX: u64 = 32 << 20;
 
 fn field(text: &[u8]) -> [u8; 65] {
     let mut field = [0u8; 65];
@@ -68,14 +69,12 @@ pub fn getrandom(buf: u64, len: u64, flags: u32) -> Result {
     {
         return Err(Errno::EINVAL);
     }
-    let len = len.min(GETRANDOM_MAX);
-    let mut chunk = [0u8; 256];
-    let mut done = 0;
-    while done < len {
-        let take = (len - done).min(chunk.len() as u64) as usize;
-        random::fill(&mut chunk[..take]);
-        uaccess::copy_to_user(buf + done, &chunk[..take])?;
-        done += take as u64;
+    if flags & GRND_INSECURE == 0 && !random::seeded() {
+        if flags & GRND_NONBLOCK != 0 {
+            return Err(Errno::EAGAIN);
+        }
+        random::wait_until_seeded()?;
     }
-    Ok(len)
+    let len = (len as usize).min(MAX_COUNT);
+    Ok(random::give(len, &mut to_user(buf))? as u64)
 }
