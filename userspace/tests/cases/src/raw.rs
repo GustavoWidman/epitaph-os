@@ -84,6 +84,7 @@ numbers! {
     kcmp 312 272
     kill 62 129
     linkat 265 37
+    listmount 458 458
     listxattr 194 11
     lsetxattr 189 6
     madvise 28 233
@@ -181,6 +182,8 @@ numbers! {
     shmdt 67 197
     shmget 29 194
     socket 41 198
+    statmount 457 457
+    statx 332 291
     symlinkat 266 36
     syslog 103 116
     tgkill 234 131
@@ -264,6 +267,7 @@ pub const ELOOP: i32 = 40;
 pub const ENOMSG: i32 = 42;
 pub const EIDRM: i32 = 43;
 pub const ENODATA: i32 = 61;
+pub const EOVERFLOW: i32 = 75;
 pub const EUSERS: i32 = 87;
 pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;

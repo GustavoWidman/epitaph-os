@@ -320,16 +320,8 @@ fn statfs_of(location: &Path) -> Statfs {
     }
     let memory = crate::mm::stats();
     let page = PAGE_SIZE as u64;
-    let magic = match location.filesystem_name() {
-        "proc" => PROC_SUPER_MAGIC,
-        "ramfs" => RAMFS_MAGIC,
-        "sysfs" => SYSFS_MAGIC,
-        "devpts" => DEVPTS_SUPER_MAGIC,
-        "mqueue" => MQUEUE_MAGIC,
-        _ => TMPFS_MAGIC,
-    };
     Statfs {
-        f_type: magic,
+        f_type: magic_of(location),
         f_bsize: page as i64,
         f_blocks: memory.total_bytes / page,
         f_bfree: memory.free_bytes / page,
@@ -341,6 +333,19 @@ fn statfs_of(location: &Path) -> Statfs {
         f_frsize: page as i64,
         f_flags: flags,
         f_spare: [0; 4],
+    }
+}
+
+/// The number that tells the type of the filesystem `location` is in.
+pub(super) fn magic_of(location: &Path) -> i64 {
+    match (location.filesystem().stats(), location.filesystem_name()) {
+        (Some(stats), _) => stats.magic,
+        (None, "proc") => PROC_SUPER_MAGIC,
+        (None, "ramfs") => RAMFS_MAGIC,
+        (None, "sysfs") => SYSFS_MAGIC,
+        (None, "devpts") => DEVPTS_SUPER_MAGIC,
+        (None, "mqueue") => MQUEUE_MAGIC,
+        (None, _) => TMPFS_MAGIC,
     }
 }
 

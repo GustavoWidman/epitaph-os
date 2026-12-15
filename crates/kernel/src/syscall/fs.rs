@@ -9,7 +9,7 @@ use abi::{
 use cred::Capability;
 use vfs::{Access, FileType, OpenFile, Whence};
 
-use super::{read_path, with_caller, Result};
+use super::{mount_ids, read_path, with_caller, Result};
 use crate::{
     cgroup::memory,
     fs::vfs,
@@ -484,7 +484,7 @@ fn descriptor_itself(dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Option<A
     }
 }
 
-pub fn statx(dirfd: i32, path: u64, flags: u32, buf: u64) -> Result {
+pub fn statx(dirfd: i32, path: u64, flags: u32, mask: u32, buf: u64) -> Result {
     let flags = AtFlags(flags);
     let allowed = AtFlags::AT_SYMLINK_NOFOLLOW
         | AtFlags::AT_EMPTY_PATH
@@ -503,6 +503,7 @@ pub fn statx(dirfd: i32, path: u64, flags: u32, buf: u64) -> Result {
     let names = process::user_ns();
     statx.stx_uid = names.shown_uid(statx.stx_uid);
     statx.stx_gid = names.shown_gid(statx.stx_gid);
+    mount_ids::show_unique(&mut statx, mask);
     uaccess::write(buf, &statx)?;
     Ok(0)
 }

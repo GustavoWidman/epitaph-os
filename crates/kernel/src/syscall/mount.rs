@@ -143,18 +143,18 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
         }
         let fstype = read_path(fstype)?;
         let source = match source {
-            0 => Vec::new(),
-            source => read_path(source)?,
+            0 => None,
+            source => Some(read_path(source)?),
         };
         let read_only = flags & MS_RDONLY != 0;
-        let new = filesystem(&fstype, &source, &options, read_only)?;
+        let new = filesystem(&fstype, source.as_deref(), &options, read_only)?;
         // Linux does not mount a filesystem on top of itself. The kernel has
         // put the devtmpfs on `/dev`, where an init mounts it all the same.
         let there = at.is_mount_root().then(|| at.filesystem().dev());
         if there == Some(new.dev()) && new.name() != "devtmpfs" {
             return Err(Errno::EBUSY);
         }
-        let with = may_show(&mounts, &*new, mount_flags(flags), read_only)?;
+        let with = may_show(&mounts, &*new, mount_flags(flags), read_only, source)?;
         mounts.mount(&at, new, with)?;
     }
     procfs::mounts_changed();
@@ -234,7 +234,7 @@ fn owner_of(kind: &[u8], cred: &Cred) -> UserNs {
 /// A filesystem of type `kind` to mount, for the caller.
 fn filesystem(
     kind: &[u8],
-    source: &[u8],
+    source: Option<&[u8]>,
     options: &[u8],
     read_only: bool,
 ) -> Result<Arc<dyn FileSystem>> {
@@ -243,6 +243,7 @@ fn filesystem(
     if kind != b"ext4" {
         return fs::filesystem(kind, options);
     }
+    let source = source.unwrap_or_default();
     let device = named(AT_FDCWD, source, AtFlags::empty())?;
     let meta = device.metadata();
     if meta.file_type != FileType::BlockDevice {
@@ -261,6 +262,7 @@ fn may_show(
     new: &dyn FileSystem,
     flags: MountFlags,
     read_only: bool,
+    source: Option<Vec<u8>>,
 ) -> Result<NewMount> {
     let name = new.name();
     let tells = matches!(name, "proc" | "sysfs") && !mounts.owner().is_initial();
@@ -275,6 +277,7 @@ fn may_show(
     Ok(NewMount {
         flags,
         owner,
+        source: Some(source.unwrap_or_else(|| b"none".to_vec())),
         read_only,
     })
 }
@@ -553,8 +556,12 @@ impl Setup {
         if state.picked.is_some() {
             return Err(Errno::EBUSY);
         }
-        let source = state.source.unwrap_or_default();
-        let made = filesystem(&state.kind, &source, &state.options, state.read_only)?;
+        let made = filesystem(
+            &state.kind,
+            state.source.as_deref(),
+            &state.options,
+            state.read_only,
+        )?;
         self.0.lock().phase = Phase::Made(made);
         Ok(())
     }
@@ -574,21 +581,34 @@ const MOUNT_ATTR_ATIME: u64 = 0x70;
 const MOUNT_ATTR_NOATIME: u64 = 0x10;
 const MOUNT_ATTR_STRICTATIME: u64 = 0x20;
 
+/// The `MOUNT_ATTR_*` bits, but for those of access times.
+const ATTRIBUTES: [(u64, MountFlags); 6] = [
+    (0x1, MountFlags::RDONLY),
+    (0x2, MountFlags::NOSUID),
+    (0x4, MountFlags::NODEV),
+    (0x8, MountFlags::NOEXEC),
+    (0x80, MountFlags::NODIRATIME),
+    (0x20_0000, MountFlags::NOSYMFOLLOW),
+];
+
+/// The `MOUNT_ATTR_*` bits of a mount with `flags`.
+pub(super) fn shown_attributes(flags: MountFlags) -> u64 {
+    let set = ATTRIBUTES.iter().filter(|(_, flag)| flags.contains(*flag));
+    let bits: u64 = set.map(|(bit, _)| bit).sum();
+    bits | match () {
+        () if flags.contains(MountFlags::NOATIME) => MOUNT_ATTR_NOATIME,
+        () if flags.contains(MountFlags::RELATIME) => 0,
+        () => MOUNT_ATTR_STRICTATIME,
+    }
+}
+
 /// The flags the `MOUNT_ATTR_*` bits other than those of access times say.
 /// `EINVAL` for one the kernel does not have: `MOUNT_ATTR_IDMAP` gives the
 /// files of a mount other owners, which no filesystem here can do.
 fn attributes(bits: u64) -> Result<MountFlags> {
-    let known = [
-        (0x1, MountFlags::RDONLY),
-        (0x2, MountFlags::NOSUID),
-        (0x4, MountFlags::NODEV),
-        (0x8, MountFlags::NOEXEC),
-        (0x80, MountFlags::NODIRATIME),
-        (0x20_0000, MountFlags::NOSYMFOLLOW),
-    ];
     let mut left = bits & !MOUNT_ATTR_ATIME;
     let mut flags = MountFlags::default();
-    for (bit, flag) in known {
+    for (bit, flag) in ATTRIBUTES {
         if left & bit != 0 {
             flags = flags | flag;
             left &= !bit;
@@ -620,16 +640,16 @@ pub fn fsmount(fd: i32, flags: u32, attrs: u64) -> Result {
     let flag = attributes(attrs)? | atime(attrs)?;
     let file = current().thread().files().get(fd)?;
     let setup = setup_of(&file)?;
-    let (phase, read_only) = {
+    let (phase, read_only, source) = {
         let state = setup.0.lock();
-        (state.phase.clone(), state.read_only)
+        (state.phase.clone(), state.read_only, state.source.clone())
     };
     let made = match phase {
         Phase::Made(made) => made,
         Phase::Open => return Err(Errno::EINVAL),
         Phase::Over => return Err(Errno::EBUSY),
     };
-    let with = may_show(&mounts, &*made, flag, read_only)?;
+    let with = may_show(&mounts, &*made, flag, read_only, source)?;
     setup.0.lock().phase = Phase::Over;
     let (root, tree) = mounts.mount_apart(made, with);
     install(root, Some(tree), flags & 1 != 0)

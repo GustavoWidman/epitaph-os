@@ -18,7 +18,7 @@ use spin::{Mutex, RwLock};
 
 use crate::dentry::Dentry;
 use crate::inotify;
-use crate::mount_ns::MountNs;
+use crate::mount_ns::{MountNs, NewMount};
 use crate::propagation::{Copied, Sharing};
 use crate::{FileSystem, Path, Result};
 
@@ -86,17 +86,28 @@ pub(crate) struct Mounted {
     /// The user namespace it was mounted from, which says whose its files
     /// may be.
     pub(crate) owner: UserNs,
+    /// What it was said to be mounted from, if anything was.
+    source: Option<Vec<u8>>,
     /// Whether nothing changes through any mount of it.
     read_only: AtomicBool,
 }
 
 impl Mounted {
-    pub(crate) fn new(fs: Arc<dyn FileSystem>, owner: UserNs, read_only: bool) -> Arc<Mounted> {
+    pub(crate) fn new(fs: Arc<dyn FileSystem>, with: NewMount) -> Arc<Mounted> {
         Arc::new(Mounted {
             fs,
-            owner,
-            read_only: AtomicBool::new(read_only),
+            owner: with.owner,
+            source: with.source,
+            read_only: AtomicBool::new(with.read_only),
         })
+    }
+
+    pub(crate) fn source(&self) -> Vec<u8> {
+        match (&self.source, self.fs.source()) {
+            (Some(source), _) => source.clone(),
+            (None, Some(source)) => source.into_bytes(),
+            (None, None) => self.fs.name().into(),
+        }
     }
 
     pub(crate) fn read_only(&self) -> bool {

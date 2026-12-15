@@ -35,7 +35,7 @@ pub(super) fn table(mounts: &MountNs, root: &Path) -> String {
         let _ = writeln!(
             out,
             "{} {} {} {mode}{}{} 0 0",
-            source(&mount),
+            escape(&mount.filesystem_source()),
             escape(&at),
             mount.filesystem_name(),
             held(&mount),
@@ -52,7 +52,7 @@ pub(super) fn stats(mounts: &MountNs, root: &Path) -> String {
         let _ = writeln!(
             out,
             "device {} mounted on {} with fstype {}",
-            source(&mount),
+            escape(&mount.filesystem_source()),
             escape(&at),
             mount.filesystem_name(),
         );
@@ -63,12 +63,9 @@ pub(super) fn stats(mounts: &MountNs, root: &Path) -> String {
 /// `/proc/<pid>/mountinfo`, as seen from `root`.
 pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
     let mode = |read_only| if read_only { "ro" } else { "rw" };
-    let group = CgroupNs::current().root();
     let mut out = String::new();
     for (mount, at) in seen_from(mounts, root) {
         let dev = mount.filesystem().dev();
-        let part = cgroup::files::name_of(&mount, group);
-        let part = part.unwrap_or_else(|| mount.mounted_part());
         let _ = writeln!(
             out,
             "{} {} {}:{} {} {} {}{}{} - {} {} {}{}",
@@ -76,13 +73,13 @@ pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
             mount.parent_mount_id(),
             dev.major,
             dev.minor,
-            escape(&part),
+            escape(&shown_part(&mount)),
             escape(&at),
             mode(mount.mount_flags().contains(MountFlags::RDONLY)),
             held(&mount),
             shared(&mount, root),
             mount.filesystem_name(),
-            source(&mount),
+            escape(&mount.filesystem_source()),
             mode(mount.filesystem_read_only()),
             mount.filesystem().options()
         );
@@ -104,11 +101,10 @@ fn seen_from(mounts: &MountNs, root: &Path) -> Vec<(Path, Vec<u8>)> {
         .collect()
 }
 
-fn source(mount: &Path) -> String {
-    match mount.filesystem().source() {
-        Some(source) => escape(source.as_bytes()),
-        None => mount.filesystem_name().into(),
-    }
+/// The part of its filesystem that the mount at `mount` shows the caller.
+pub fn shown_part(mount: &Path) -> Vec<u8> {
+    let part = cgroup::files::name_of(mount, CgroupNs::current().root());
+    part.unwrap_or_else(|| mount.mounted_part())
 }
 
 /// The options of the mount itself, each after a comma.
