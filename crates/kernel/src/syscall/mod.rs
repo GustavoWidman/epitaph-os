@@ -4,6 +4,7 @@
 
 mod advice;
 mod attr;
+mod barrier;
 mod cred;
 mod event;
 mod filter;
@@ -135,6 +136,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::pkey_alloc => mm::pkey_alloc(a0, a1),
         Sysno::pkey_free => Err(Errno::EINVAL),
         Sysno::mseal => mm::mseal(a0, a1, a2),
+        Sysno::membarrier => barrier::membarrier(a0 as u32, a1 as u32),
         Sysno::mincore => advice::mincore(a0, a1, a2),
         Sysno::mlock => advice::mlock(a0, a1, 0),
         Sysno::mlock2 => advice::mlock(a0, a1, a2 as u32),

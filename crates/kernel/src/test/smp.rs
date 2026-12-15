@@ -18,7 +18,9 @@ use crate::{
         frame,
         paging::{self, PageFlags},
         stack::TASK_STACK_PAGES,
-        tlb, VirtAddr, PAGE_SIZE,
+        tlb,
+        user::AddressSpace,
+        VirtAddr, PAGE_SIZE,
     },
     percpu::{self, CpuSet},
     profile::Interrupted,
@@ -39,6 +41,7 @@ pub(super) const TESTS: &[Test] = &[
     ("every_cpu_up", every_cpu_up),
     ("locked_counter", locked_counter),
     ("tlb_shootdown", tlb_shootdown),
+    ("barrier_waits", barrier_waits),
     ("work_stealing", work_stealing),
     ("interrupt_stack", interrupt_stack),
 ];
@@ -187,6 +190,61 @@ impl Shootdown {
             "a CPU read the old frame through a stale translation",
         )
     }
+}
+
+/// A barrier returns once every CPU that runs in its scope has taken part,
+/// which one with its interrupts masked cannot, and leaves the others alone.
+fn barrier_waits() -> TestResult {
+    const BUSY: Duration = Duration::from_millis(2);
+    let space = AddressSpace::new().map_err(|_| "no address space")?;
+    let root = space.root().clone();
+    for (inside, code) in [(true, false), (true, true), (false, false)] {
+        // This thread may have moved when it last waited.
+        let me = percpu::this().id;
+        let others: Vec<usize> = percpu::online().iter().filter(|&cpu| cpu != me).collect();
+        let started = Arc::new(AtomicUsize::new(0));
+        let masked = Arc::new(AtomicUsize::new(0));
+        let left = Arc::new(AtomicUsize::new(0));
+        let returned = Arc::new(AtomicBool::new(false));
+        let join = Join::new();
+        for &cpu in &others {
+            let (root, returned) = (root.clone(), returned.clone());
+            let (masked, left) = (masked.clone(), left.clone());
+            let (started, all) = (started.clone(), others.len());
+            join.spawn_on(only(cpu), move || {
+                // Starting a thread may take the CPUs that run already.
+                started.fetch_add(1, Ordering::AcqRel);
+                spin_until(|| started.load(Ordering::Acquire) == all);
+                let interrupts = CurrentArch::cpu().disable_interrupts();
+                if inside {
+                    root.activate();
+                }
+                masked.fetch_add(1, Ordering::AcqRel);
+                let until = time::now() + BUSY;
+                let done = match inside {
+                    true => spin_until(|| time::now() >= until),
+                    false => spin_until(|| returned.load(Ordering::Acquire)),
+                };
+                left.fetch_add(1, Ordering::AcqRel);
+                if inside {
+                    tlb::deactivate();
+                }
+                CurrentArch::cpu().restore_interrupts(interrupts);
+                check(done, "a barrier waited for a CPU outside its scope")
+            })?;
+        }
+        let ready = spin_until(|| masked.load(Ordering::Acquire) == others.len());
+        tlb::barrier(tlb::Scope::User(&root), code);
+        let seen = left.load(Ordering::Acquire);
+        returned.store(true, Ordering::Release);
+        join.wait(others.len())?;
+        check(ready, "a pinned thread did not start")?;
+        check(
+            !inside || seen == others.len(),
+            "a barrier did not wait for a CPU in its scope",
+        )?;
+    }
+    Ok(())
 }
 
 /// A task queued on a busy CPU, which another CPU becomes allowed to run,

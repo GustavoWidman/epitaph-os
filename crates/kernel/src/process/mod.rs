@@ -63,7 +63,7 @@ use crate::{
     arch::UserContext,
     cgroup::memory::{self, Preference},
     mm::{
-        tlb::Root,
+        tlb::{self, Root, Scope},
         user::{self, AddressSpace, Missing},
     },
     poll::Head,
@@ -502,6 +502,9 @@ impl PollHead for Process {
 pub struct Mm {
     root: Arc<Root>,
     space: IrqSpinLock<AddressSpace>,
+    /// The barriers its threads said they would ask for, as the commands of
+    /// `membarrier` that say so.
+    barriers: AtomicU32,
 }
 
 impl Mm {
@@ -509,12 +512,26 @@ impl Mm {
         Arc::new(Mm {
             root: space.root().clone(),
             space: IrqSpinLock::new(space),
+            barriers: AtomicU32::new(0),
         })
     }
 
     /// What a child of `fork` starts with.
     pub fn fork(&self) -> Result<Arc<Mm>, abi::Errno> {
-        Ok(Mm::new(self.with(|space| space.fork())?))
+        let child = Mm::new(self.with(|space| space.fork())?);
+        let barriers = self.barriers.load(Ordering::Relaxed);
+        child.barriers.store(barriers, Ordering::Relaxed);
+        Ok(child)
+    }
+
+    pub fn barriers(&self) -> &AtomicU32 {
+        &self.barriers
+    }
+
+    /// Orders the memory accesses of every thread that shares this address
+    /// space around the call, and with `code` has each see changed code.
+    pub fn barrier(&self, code: bool) {
+        tlb::barrier(Scope::User(&self.root), code);
     }
 
     /// Runs `f` on the address space. `f` must not block.
