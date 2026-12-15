@@ -19,6 +19,7 @@ mod exec;
 mod exit;
 mod init;
 mod limits;
+mod membership;
 pub mod pid;
 pub mod seccomp;
 pub mod signal;
@@ -50,6 +51,7 @@ use self::limits::Counted;
 pub use self::limits::{
     file_size_room, limits_file_size, RLIMIT_COUNT, RLIMIT_NOFILE, RLIM_INFINITY,
 };
+pub use self::membership::Membership;
 use self::seccomp::Seccomp;
 use self::signal::Pending;
 pub use self::signal::Restart;
@@ -170,6 +172,7 @@ pub fn group_exists(pgid: Pid, sid: Option<Pid>) -> bool {
 /// user has one thread less.
 fn release(process: &Process) {
     PROCESSES.lock().remove(&process.pid);
+    process.leave_group();
     drop(process.counted.lock().take());
     process.reaped.store(true, Ordering::Release);
     process.ended.notify(PollEvents::HUP);
@@ -270,6 +273,7 @@ pub struct Process {
     /// `CLONE_THREAD`.
     signal_handlers: IrqSpinLock<Arc<SignalHandlers>>,
     threads: IrqSpinLock<Vec<Arc<Task>>>,
+    membership: Membership,
     /// The last thread in its user's count, from its end until the parent
     /// reaps the process.
     counted: IrqSpinLock<Option<Counted>>,
@@ -354,6 +358,7 @@ impl Process {
             rlimits: IrqSpinLock::new(rlimits),
             signal_handlers: IrqSpinLock::new(signal_handlers),
             threads: IrqSpinLock::new(Vec::new()),
+            membership: Membership::new(),
             counted: IrqSpinLock::new(None),
             state: IrqSpinLock::new(State {
                 life: Life::Running,
@@ -654,6 +659,10 @@ pub struct Thread {
     notify: AtomicBool,
     /// Another thread's `execve` ends this one.
     exit_requested: AtomicBool,
+    /// Something holds the thread in the kernel for as long as a freeze of
+    /// its control group would. Written under the lock of the process's
+    /// threads.
+    resting: AtomicBool,
     /// How to restart the system call a signal interrupts.
     restart: IrqSpinLock<Option<Restart>>,
     /// Where `restart_syscall` resumes an interrupted sleep.
@@ -702,6 +711,7 @@ impl Thread {
             signals: IrqSpinLock::new(signals),
             notify: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
+            resting: AtomicBool::new(false),
             restart: IrqSpinLock::new(None),
             restart_deadline: IrqSpinLock::new(None),
             clear_child_tid: AtomicU64::new(0),

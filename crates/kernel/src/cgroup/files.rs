@@ -1,0 +1,461 @@
+//! cgroup2: the hierarchy as a filesystem, with a directory for each group
+//! and in it the group's files. Every mount shows the same one, and it
+//! outlives them all.
+
+use alloc::{
+    collections::BTreeMap,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
+    any::Any,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
+
+use abi::Errno;
+use cgroup::{Controllers, File, Id, ROOT};
+use cred::Cred;
+use spin::Once;
+use vfs::{
+    Dev, DirEntry, FileOps, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, NodeKind,
+    OpenFile, Path, PollEvents, PollHead, RenameMode, Result, SetAttr, Watcher, Xattrs, PAGE_SIZE,
+};
+
+use super::{with_tree, MOVE};
+use crate::{fs::attributes::Attributes, poll::Head, process, sync::IrqSpinLock};
+
+/// The mount options, each with its bit in [`Filesystem::options`]. They are
+/// taken and shown, and those that set apart what the kernel does not have,
+/// such as namespaces, change nothing.
+const OPTIONS: [&str; 6] = [
+    "nsdelegate",
+    "favordynmods",
+    "memory_localevents",
+    "memory_recursiveprot",
+    "memory_hugetlb_accounting",
+    "pids_localevents",
+];
+
+const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
+/// How many inode numbers each group takes: its own, and one for each file
+/// it can have.
+const INO_STRIDE: u64 = 64;
+
+struct Filesystem {
+    dev: Dev,
+    root: Arc<Dir>,
+    options: AtomicU32,
+}
+
+/// The one cgroup2, for `mount` with `options`. `dev` gives its device
+/// number the first time.
+pub fn filesystem(dev: impl FnOnce() -> Dev, options: &[u8]) -> Result<Arc<dyn FileSystem>> {
+    static FILESYSTEM: Once<Arc<Filesystem>> = Once::new();
+    let options = parse(options)?;
+    let filesystem = FILESYSTEM.call_once(|| {
+        Arc::new(Filesystem {
+            dev: dev(),
+            root: with_tree(|tree| tree.handle(ROOT)),
+            options: AtomicU32::new(0),
+        })
+    });
+    filesystem.options.store(options, Ordering::Relaxed);
+    Ok(filesystem.clone())
+}
+
+fn parse(text: &[u8]) -> Result<u32> {
+    let mut options = 0;
+    for option in text.split(|&byte| byte == b',') {
+        if option.is_empty() {
+            continue;
+        }
+        let known = OPTIONS.iter().position(|name| name.as_bytes() == option);
+        options |= 1 << known.ok_or(Errno::EINVAL)?;
+    }
+    Ok(options)
+}
+
+impl FileSystem for Filesystem {
+    fn root(&self) -> Arc<dyn Inode> {
+        self.root.clone()
+    }
+
+    fn dev(&self) -> Dev {
+        self.dev
+    }
+
+    fn name(&self) -> &'static str {
+        "cgroup2"
+    }
+
+    fn stats(&self) -> Option<FsStats> {
+        Some(FsStats {
+            magic: CGROUP2_SUPER_MAGIC,
+            block_size: PAGE_SIZE as u64,
+            name_max: vfs::NAME_MAX as u64,
+            ..FsStats::default()
+        })
+    }
+
+    fn options(&self) -> String {
+        let options = self.options.load(Ordering::Relaxed);
+        let mut text = String::new();
+        for (bit, name) in OPTIONS.iter().enumerate() {
+            if options & 1 << bit != 0 {
+                text.push(',');
+                text.push_str(name);
+            }
+        }
+        text
+    }
+
+    fn reconfigure(&self, options: &[u8]) -> Result<()> {
+        self.options.store(parse(options)?, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// The directory of a group, which is also its handle in the hierarchy.
+pub struct Dir {
+    id: Id,
+    attributes: Attributes,
+    xattrs: IrqSpinLock<Xattrs>,
+    /// How many groups are directly below.
+    children: AtomicU32,
+    /// Every file a group can have, in the order of [`File`].
+    files: Vec<Arc<Node>>,
+}
+
+impl Dir {
+    /// The directory of group `id`, whose files belong to `uid` and `gid`
+    /// as it does.
+    pub fn new(id: Id, perm: u32, uid: u32, gid: u32) -> Arc<Dir> {
+        let node = |file: File| {
+            Arc::new_cyclic(|this| Node {
+                group: id,
+                file,
+                attributes: Attributes::new(file.mode(), uid, gid),
+                xattrs: IrqSpinLock::new(Xattrs::new()),
+                changes: AtomicU64::new(1),
+                head: Head::new(),
+                this: this.clone(),
+            })
+        };
+        Arc::new(Dir {
+            id,
+            attributes: Attributes::new(perm, uid, gid),
+            xattrs: IrqSpinLock::new(Xattrs::new()),
+            children: AtomicU32::new(0),
+            files: File::all().map(node).collect(),
+        })
+    }
+
+    /// The group whose directory is at `path`.
+    pub fn of(path: &Path) -> Option<&Dir> {
+        let inode: &dyn Any = &**path.inode();
+        inode.downcast_ref()
+    }
+
+    pub fn id(&self) -> Id {
+        self.id
+    }
+
+    fn file(&self, file: File) -> &Arc<Node> {
+        &self.files[file as usize]
+    }
+
+    /// Whether whoever has `cred` may move processes through the group.
+    pub fn permits_move(&self, cred: &Cred) -> Result<()> {
+        self.file(File::Procs).metadata().permits(cred, MOVE)
+    }
+
+    /// Gives the files of `controllers`, which the group comes to have, to
+    /// the caller.
+    pub fn enabled(&self, controllers: Controllers) {
+        let cred = process::cred();
+        for node in &self.files {
+            let controller = node.file.controller();
+            if !controller.is_empty() && controllers.contains(controller) {
+                let mode = node.file.mode();
+                node.attributes.reset(mode, cred.fsuid, cred.fsgid);
+                *node.xattrs.lock() = Xattrs::new();
+            }
+        }
+    }
+
+    /// Tells whoever waits on `file` that it says something else.
+    pub fn changed(&self, file: File) {
+        let node = self.file(file);
+        node.changes.fetch_add(1, Ordering::Release);
+        node.head.notify(PollEvents::PRI | PollEvents::ERR);
+    }
+}
+
+impl Inode for Dir {
+    fn metadata(&self) -> Metadata {
+        let ino = self.id * INO_STRIDE;
+        Metadata {
+            nlink: 2 + self.children.load(Ordering::Relaxed),
+            ..self
+                .attributes
+                .metadata(ino, FileType::Directory, Dev::default())
+        }
+    }
+
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        self.attributes.set(attr)
+    }
+
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
+        let file = File::named(name);
+        with_tree(|tree| {
+            if let Some(file) = file.filter(|&file| tree.has(self.id, file)) {
+                return Ok(self.file(file).clone() as Arc<dyn Inode>);
+            }
+            let child = tree.child(self.id, name).ok_or(Errno::ENOENT)?;
+            Ok(child as Arc<dyn Inode>)
+        })
+    }
+
+    fn create(&self, name: &[u8], node: NewNode<'_>) -> Result<Arc<dyn Inode>> {
+        match node.kind {
+            NodeKind::Directory => {}
+            NodeKind::Regular => return Err(Errno::EACCES),
+            _ => return Err(Errno::EPERM),
+        }
+        let file = File::named(name);
+        let child = with_tree(|tree| {
+            if file.is_some_and(|file| tree.has(self.id, file)) {
+                return Err(Errno::EEXIST);
+            }
+            let child = tree.create(self.id, name, |id| {
+                Dir::new(id, node.perm, node.uid, node.gid)
+            })?;
+            self.children.fetch_add(1, Ordering::Relaxed);
+            Ok(child)
+        })?;
+        self.attributes.modified();
+        Ok(child)
+    }
+
+    fn link(&self, _name: &[u8], _inode: &Arc<dyn Inode>) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+
+    fn unlink(&self, _name: &[u8]) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+
+    fn rmdir(&self, name: &[u8]) -> Result<()> {
+        with_tree(|tree| {
+            tree.remove(self.id, name)?;
+            self.children.fetch_sub(1, Ordering::Relaxed);
+            Ok::<_, Errno>(())
+        })?;
+        self.attributes.modified();
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        _old_name: &[u8],
+        _new_dir: &Arc<dyn Inode>,
+        _new_name: &[u8],
+        _mode: RenameMode,
+    ) -> Result<()> {
+        Err(Errno::EPERM)
+    }
+
+    /// Cookie `n + 1` comes after the file numbered `n`, and
+    /// `INO_STRIDE + id` after group `id`.
+    fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> Result<()> {
+        let (files, children) = with_tree(|tree| {
+            let files: Vec<&Arc<Node>> = self
+                .files
+                .iter()
+                .filter(|node| tree.has(self.id, node.file))
+                .collect();
+            let children: BTreeMap<Id, Vec<u8>> = tree
+                .children(self.id)
+                .into_iter()
+                .map(|(name, dir)| (dir.id, name))
+                .collect();
+            (files, children)
+        });
+        for node in files {
+            let number = node.file as u64;
+            let entry = DirEntry {
+                ino: node.ino(),
+                file_type: FileType::Regular,
+                name: node.file.name().as_bytes(),
+                next: number + 1,
+            };
+            if number >= cookie && !emit(entry) {
+                return Ok(());
+            }
+        }
+        for (id, name) in children {
+            let next = INO_STRIDE + id;
+            let entry = DirEntry {
+                ino: id * INO_STRIDE,
+                file_type: FileType::Directory,
+                name: &name,
+                next,
+            };
+            if next > cookie && !emit(entry) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
+        self.xattrs.lock().get(name)
+    }
+
+    fn listxattr(&self) -> Result<Vec<u8>> {
+        Ok(self.xattrs.lock().list())
+    }
+
+    fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        self.xattrs.lock().set(name, value, flags)
+    }
+
+    fn removexattr(&self, name: &[u8]) -> Result<()> {
+        self.xattrs.lock().remove(name)
+    }
+}
+
+/// A file of a group.
+struct Node {
+    group: Id,
+    file: File,
+    attributes: Attributes,
+    xattrs: IrqSpinLock<Xattrs>,
+    /// Counts what [`Dir::changed`] told.
+    changes: AtomicU64,
+    head: Head,
+    this: Weak<Node>,
+}
+
+impl Node {
+    fn ino(&self) -> u64 {
+        self.group * INO_STRIDE + self.file as u64 + 1
+    }
+}
+
+impl Inode for Node {
+    fn metadata(&self) -> Metadata {
+        self.attributes
+            .metadata(self.ino(), FileType::Regular, Dev::default())
+    }
+
+    /// Takes the truncation of an opening to write, which changes nothing.
+    fn setattr(&self, attr: &SetAttr) -> Result<()> {
+        self.attributes.set(&SetAttr {
+            size: None,
+            ..*attr
+        })
+    }
+
+    fn open(&self, cred: &Cred) -> Option<Arc<dyn FileOps>> {
+        Some(Arc::new(Opened {
+            node: self.this.upgrade()?,
+            cred: cred.clone(),
+            text: IrqSpinLock::new(String::new()),
+            seen: AtomicU64::new(0),
+        }))
+    }
+
+    fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
+        self.xattrs.lock().get(name)
+    }
+
+    fn listxattr(&self) -> Result<Vec<u8>> {
+        Ok(self.xattrs.lock().list())
+    }
+
+    fn setxattr(&self, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
+        self.xattrs.lock().set(name, value, flags)
+    }
+
+    fn removexattr(&self, name: &[u8]) -> Result<()> {
+        self.xattrs.lock().remove(name)
+    }
+}
+
+impl PollHead for Node {
+    fn watch(&self, watcher: Arc<dyn Watcher>, events: PollEvents) {
+        self.head.watch(watcher, events);
+    }
+
+    fn unwatch(&self, watcher: &Arc<dyn Watcher>) {
+        self.head.unwatch(watcher);
+    }
+}
+
+/// A file of a group that somebody opened.
+struct Opened {
+    node: Arc<Node>,
+    /// The opener's, in whose name everything written through it is done.
+    cred: Cred,
+    /// What the file said when it was last read from the start.
+    text: IrqSpinLock<String>,
+    /// [`Node::changes`] as of then.
+    seen: AtomicU64,
+}
+
+impl FileOps for Opened {
+    fn read(&self, _file: &OpenFile, buf: &mut [u8]) -> Result<usize> {
+        self.read_at(0, buf)
+    }
+
+    fn write(&self, _file: &OpenFile, buf: &[u8]) -> Result<usize> {
+        self.write_at(0, buf)
+    }
+
+    fn size(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let node = &self.node;
+        if offset == 0 || self.text.lock().is_empty() {
+            let changes = node.changes.load(Ordering::Acquire);
+            let text = super::read(node.group, node.file)?;
+            self.seen.store(changes, Ordering::Relaxed);
+            *self.text.lock() = text;
+        }
+        let text = self.text.lock();
+        let rest = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| text.as_bytes().get(offset..))
+            .unwrap_or_default();
+        let len = rest.len().min(buf.len());
+        buf[..len].copy_from_slice(&rest[..len]);
+        Ok(len)
+    }
+
+    fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize> {
+        super::write(self.node.group, self.node.file, buf, &self.cred)?;
+        Ok(buf.len())
+    }
+
+    /// Always ready to read and write, and `PRI` while the file says
+    /// something this opening has not read.
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        let ready = PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM;
+        let unseen = self.node.changes.load(Ordering::Acquire) != self.seen.load(Ordering::Relaxed);
+        if unseen || with_tree(|tree| tree.is_removed(self.node.group)) {
+            ready | PollEvents::PRI | PollEvents::ERR
+        } else {
+            ready
+        }
+    }
+
+    fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
+        Some(self.node.clone())
+    }
+}

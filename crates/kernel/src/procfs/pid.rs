@@ -9,6 +9,7 @@ use vfs::{FdTable, OpenFile, Result};
 
 use super::{mounts, Dir, File as ProcFile, Link as ProcLink, Node};
 use crate::{
+    cgroup,
     mm::{
         user::{Backing, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
@@ -23,6 +24,7 @@ use crate::{
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(super) enum File {
+    Cgroup,
     Cmdline,
     Comm,
     Environ,
@@ -44,8 +46,9 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 15] {
+fn names(pid: Pid) -> [(&'static str, Node); 16] {
     [
+        ("cgroup", Node::File(ProcFile::Pid(pid, File::Cgroup))),
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
         ("comm", Node::File(ProcFile::Pid(pid, File::Comm))),
         ("cwd", Node::Link(ProcLink::Pid(pid, Link::Cwd))),
@@ -219,6 +222,12 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             check_open(pid, file)?;
             let mm = mm(pid)?;
             Ok(user_bytes(&mm, |image| image.env.clone()))
+        }
+        File::Cgroup => {
+            let mut text = b"0::".to_vec();
+            text.extend(cgroup::path_of(&*process(pid)?));
+            text.push(b'\n');
+            Ok(text)
         }
         File::Comm => with_thread(pid, |_, thread| {
             let mut comm = thread.comm();

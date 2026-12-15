@@ -21,7 +21,7 @@ use crate::platform::Target;
 use crate::tree::{add_store_path, link_target, read, read_dir, write_archive, Node, Tree};
 use crate::utils::{build_dir, required_env, workspace_root};
 
-const SKELETON: [(&str, u32); 8] = [
+const SKELETON: [(&str, u32); 10] = [
     ("bin", 0o755),
     ("dev", 0o755),
     ("etc", 0o755),
@@ -29,6 +29,8 @@ const SKELETON: [(&str, u32); 8] = [
     ("proc", 0o555),
     ("root", 0o700),
     ("sys", 0o555),
+    ("sys/fs", 0o755),
+    ("sys/fs/cgroup", 0o755),
     ("tmp", 0o1777),
 ];
 
