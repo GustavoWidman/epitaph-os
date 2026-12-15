@@ -28,6 +28,7 @@ ipc.workspace = true
 cpio.workspace = true
 cred.workspace = true
 epitaph-boot.workspace = true
+sched.workspace = true
 spin = { version = "0.9", default-features = false, features = ["once"] }
 ext4 = { path = "../ext4" }
 gpt = { path = "../gpt" }

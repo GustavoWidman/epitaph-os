@@ -16,6 +16,7 @@ members = [
   "crates/net",
   "crates/nvme",
   "crates/random",
+  "crates/sched",
   "crates/scsi",
   "crates/tty",
   "crates/unit",
@@ -40,6 +41,7 @@ cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
 epitaph-boot = { path = "crates/boot" }
 ipc = { path = "crates/ipc" }
+sched = { path = "crates/sched" }
 
 # Debug assertions and overflow checks stay on. Without optimization, the
 # boots of `cargo xtask test` take four to six times as long.
