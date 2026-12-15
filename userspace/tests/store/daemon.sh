@@ -22,7 +22,7 @@ path=$(nix-build --no-out-link "$1")
 echo "$path"
 ! touch /nix/store/mine 2>/dev/null
 SH
-su user -s /bin/sh -c "sh $dir/ask.sh $dir/build.nix" > $dir/out 2> $dir/log ||
+/bin/su user -s /bin/sh -c "sh $dir/ask.sh $dir/build.nix" > $dir/out 2> $dir/log ||
     fail "the user's build failed: $(cat $dir/out $dir/log $dir/daemon.log)"
 grep -q '"trusted":false' $dir/out || fail "the daemon trusts the user: $(cat $dir/out)"
 path=$(tail -n 1 $dir/out)

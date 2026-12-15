@@ -24,7 +24,9 @@ substituters =
 experimental-features = nix-command
 CONF
     nix-store --load-db < /nix/registration
-    ln -s $BASH_PATH /nix/var/nix/gcroots/bash
-    ln -s $COREUTILS_PATH /nix/var/nix/gcroots/coreutils
-    ln -s $(package nix) /nix/var/nix/gcroots/nix
+    for command in bash ls unshare bwrap runc ip nix; do
+        ln -s $(package $command) /nix/var/nix/gcroots/$command
+    done
 fi
+# Fails unless `$2`, what `$1` gave, is `$3`.
+is() { [ "$2" = "$3" ] || fail "$1 gave '$2', not '$3'"; }
