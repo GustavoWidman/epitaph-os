@@ -1,6 +1,14 @@
 //! Performing the manager's actions.
 
+use std::rc::Rc;
+
+use unit::config::exec::Exec;
+use unit::config::socket::Socket;
+
+use super::privileges::Identity;
+use super::shared::Shared;
 use super::*;
+use crate::namespaces as ns;
 
 impl Init {
     /// Does what the manager asks for. Returns the answer, if it waits for
@@ -38,9 +46,12 @@ impl Init {
             }
             Action::Release { name, directories } => self.release(&name, &directories),
             Action::Listen {
-                unit, name, socket, ..
+                unit,
+                name,
+                socket,
+                joins,
             } => {
-                let result = match sockets::listen(name.as_str(), &socket) {
+                let result = match self.listen(&name, &socket, &joins) {
                     Ok(open) => {
                         let tokens = Vec::new();
                         self.sockets.insert(name, Listening { open, tokens });
@@ -121,7 +132,7 @@ impl Init {
                 });
             }
             Action::WriteStamp { name } => {
-                let written = child::make_directories(STAMPS)
+                let written = directories::make_directories(STAMPS)
                     .and_then(|()| File::create(stamp(&name)))
                     .and_then(|file| file.set_modified(SystemTime::now()));
                 if let Err(error) = written {
@@ -229,10 +240,82 @@ impl Init {
             self.account(name);
         }
         self.cgroups.remove(name);
-        let _ = fs::remove_dir_all(child::credentials_directory(name.as_str()));
+        let _ = fs::remove_dir_all(directories::credentials_directory(name.as_str()));
         for (kind, directory) in directories {
-            let _ = fs::remove_dir_all(format!("{}/{directory}", kind.root()));
+            directories::remove(*kind, directory);
         }
+        if let Some(shared) = self.shared.remove(name).and_then(Rc::into_inner) {
+            leftovers::remove_directories(&shared.into_inner().leftovers());
+        }
+        if let Some(claims) = self.owners.remove(name) {
+            self.disown(claims);
+        }
+    }
+
+    /// Removes the IPC objects of a user and a group, if one of the units
+    /// that ran as them wants that and none runs any more.
+    fn disown(&mut self, claims: [Option<Claim>; 2]) {
+        let mut gone = [None; 2];
+        for (kind, claim) in claims.into_iter().enumerate() {
+            let Some((id, true)) = claim.filter(|(id, _)| *id != 0) else {
+                continue;
+            };
+            let mut is_last = true;
+            for (other, removes) in self.owners.values_mut().filter_map(|it| it[kind].as_mut()) {
+                if *other == id {
+                    (*removes, is_last) = (true, false);
+                }
+            }
+            gone[kind] = Some(id).filter(|_| is_last);
+        }
+        if let [None, None] = gone {
+            return;
+        }
+        let [uid, gid] = gone;
+        Owner { uid, gid }.remove_ipc();
+    }
+
+    /// Opens the sockets of a unit, in its network namespace if it has one.
+    fn listen(
+        &mut self,
+        name: &Name,
+        socket: &Socket,
+        joins: &[Name],
+    ) -> io::Result<Vec<(OwnedFd, String)>> {
+        let shared = self.share(name, &socket.exec, joins)?;
+        let shared = shared.as_ref().map(|shared| shared.borrow());
+        let own = shared.as_ref().and_then(|shared| shared.network());
+        let path = socket.exec.sandbox.network_namespace.as_ref();
+        match shared::namespace(path, own)? {
+            Some(network) => ns::within(&network, libc::CLONE_NEWNET, "net", || {
+                sockets::listen(name.as_str(), socket)
+            })?,
+            None => sockets::listen(name.as_str(), socket),
+        }
+    }
+
+    /// What the processes of a unit share, with what `exec` asks for in it:
+    /// that of the unit itself, or of one it joins.
+    fn share(
+        &mut self,
+        name: &Name,
+        exec: &Exec,
+        joins: &[Name],
+    ) -> io::Result<Option<shared::Handle>> {
+        if !Shared::is_wanted(exec) {
+            return Ok(None);
+        }
+        let mut names = [name].into_iter().chain(joins);
+        let shared = names.find_map(|name| self.shared.get(name)).cloned();
+        let shared = shared.unwrap_or_default();
+        self.shared.insert(name.clone(), shared.clone());
+        let missing = shared
+            .borrow_mut()
+            .fill(name.as_str(), &self.host.boot_id, exec)?;
+        for text in missing {
+            self.log.say(Some(name), 4, text);
+        }
+        Ok(Some(shared))
     }
 
     fn watch_socket(&mut self, unit: UnitId, name: &Name, on: bool) {
@@ -304,9 +387,6 @@ impl Init {
                 environment.insert(name.clone(), value);
             }
         }
-        if spawn.notify {
-            environment.insert("NOTIFY_SOCKET".to_string(), NOTIFY.to_string());
-        }
         let wants_journal = [&spawn.exec.stdout, &spawn.exec.stderr]
             .iter()
             .any(|stream| matches!(stream, Output::Journal | Output::Kmsg | Output::Console));
@@ -325,6 +405,30 @@ impl Init {
             }
             false => (None, None),
         };
+        let name = &spawn.group.name;
+        let mut identity = None;
+        let mut shared = None;
+        if is_program {
+            shared = self.share(name, &spawn.exec, &spawn.joins)?;
+            let found = Identity::find(name.as_str(), &spawn.exec);
+            if let Ok(found) = &found {
+                let removes = spawn.exec.sandbox.remove_ipc;
+                let claims = [found.uid(), found.gid].map(|id| Some((id?, removes)));
+                self.owners.insert(name.clone(), claims);
+            }
+            identity = Some(found);
+        }
+        // The first process of a PID namespace is made into it, and the
+        // manager's next one is not.
+        let sandbox = &spawn.exec.sandbox;
+        let home = match is_program && is_main && sandbox.private_pids {
+            true => {
+                let home = ns::own("pid")?;
+                ns::unshare(libc::CLONE_NEWPID)?;
+                Some(home)
+            }
+            false => None,
+        };
         let handed = child::Handed {
             cgroup,
             journal: theirs,
@@ -335,10 +439,17 @@ impl Init {
                 .connection
                 .and_then(|connection| self.connections.remove(&connection)),
             environment,
+            identity,
+            shared,
+            notify: spawn.notify.then_some(NOTIFY),
         };
 
         // SAFETY: this process has one thread, so the child may do anything.
-        let pid = sys::check(unsafe { libc::fork() })?;
+        let forked = sys::check(unsafe { libc::fork() });
+        if let (Some(home), false) = (&home, matches!(forked, Ok(0))) {
+            ns::enter(home, libc::CLONE_NEWPID)?;
+        }
+        let pid = forked?;
         if pid == 0 {
             let failure = child::run(spawn, handed, &self.programs);
             if failure.status != 0 {
@@ -380,7 +491,13 @@ impl Init {
         }
         self.limit(&spawn.group)?;
         let below = resources.subgroup(spawn.role == unit::manager::Role::Main);
-        let door = self.cgroups.door(name, below)?;
+        // A cgroup namespace begins at the unit's own group.
+        let protect = spawn.exec.sandbox.protect_control_groups;
+        let (door, inner) = match below.filter(|_| protect.needs_namespace()) {
+            Some(below) => (None, Some(self.cgroups.door(name, Some(below))?)),
+            None => (below, None),
+        };
+        let door = self.cgroups.door(name, door)?;
         let path = self
             .cgroups
             .path(name)
@@ -389,7 +506,11 @@ impl Init {
             .zip(below)
             .map(|(path, below)| format!("{path}/{below}"));
         let delegated = path.map(str::to_string).into_iter().chain(below).collect();
-        Ok(child::Membership { door, delegated })
+        Ok(child::Membership {
+            door,
+            inner,
+            delegated,
+        })
     }
 
     /// Makes a unit's group if it has none, and sets its limits.
