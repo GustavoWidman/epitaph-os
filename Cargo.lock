@@ -368,6 +368,7 @@ dependencies = [
  "landlock",
  "net",
  "nvme",
+ "overlay",
  "pids",
  "ptrace",
  "random",
