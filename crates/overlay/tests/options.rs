@@ -125,8 +125,7 @@ fn what_contradicts_itself_is_refused() {
         &format!("{layers},metacopy=on,redirect_dir=off"),
         &format!("{layers},userxattr,metacopy=on"),
         &format!("{layers},userxattr,redirect_dir=on"),
-        &format!("{layers},nfs_export=on,index=off"),
-        &format!("{layers},nfs_export=on,metacopy=on"),
+        &format!("{layers},nfs_export=on"),
     ] {
         let refused = overlay(&world, wrong).err();
         assert_eq!(refused, Some(Errno::EINVAL), "{wrong}");
