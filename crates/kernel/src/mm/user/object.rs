@@ -227,6 +227,16 @@ impl KernelPages {
         Some(pages)
     }
 
+    /// None yet, for [`KernelPages::push`].
+    pub(super) fn none() -> KernelPages {
+        KernelPages { frames: Vec::new() }
+    }
+
+    /// Adds a page that others have too, with a reference for this.
+    pub(super) fn push(&mut self, frame: PhysAddr) {
+        self.frames.push(frame);
+    }
+
     /// How many pages there are.
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
