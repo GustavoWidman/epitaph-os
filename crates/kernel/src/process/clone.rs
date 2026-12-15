@@ -18,6 +18,7 @@ use super::{
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
     mm::VirtAddr,
+    namespace,
     pidfd::{self, PidFd},
     sched,
     terminal::job,
@@ -41,10 +42,10 @@ const SUPPORTED: u64 = CloneFlags::CLONE_VM.0
     | CloneFlags::CLONE_UNTRACED.0
     | CloneFlags::CLONE_CHILD_SETTID.0
     | CloneFlags::CLONE_IO.0
-    | CloneFlags::CLONE_INTO_CGROUP.0;
+    | CloneFlags::CLONE_INTO_CGROUP.0
+    | namespace::KINDS;
 /// Namespaces, which the kernel does not have.
-const NAMESPACES: u64 = CloneFlags::CLONE_NEWNS.0
-    | CloneFlags::CLONE_NEWCGROUP.0
+const NAMESPACES: u64 = CloneFlags::CLONE_NEWCGROUP.0
     | CloneFlags::CLONE_NEWUTS.0
     | CloneFlags::CLONE_NEWIPC.0
     | CloneFlags::CLONE_NEWUSER.0
@@ -82,6 +83,10 @@ impl CloneArgs {
             return Err(Errno::EPERM);
         }
         if self.flags & !SUPPORTED != 0 || self.exit_signal > 64 {
+            return Err(Errno::EINVAL);
+        }
+        // A new tree of mounts takes a root and a working directory in it.
+        if self.has(CloneFlags::CLONE_NEWNS) && self.has(CloneFlags::CLONE_FS) {
             return Err(Errno::EINVAL);
         }
         if self.has(CloneFlags::CLONE_SIGHAND) && !self.has(CloneFlags::CLONE_VM) {
@@ -140,6 +145,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     } else {
         Arc::new(fs.fork())
     };
+    let namespaces = thread.namespaces().with_new(args.flags, &cred, &fs)?;
 
     let number = match args.tid {
         Some(pid) => {
@@ -202,7 +208,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     if args.has(CloneFlags::CLONE_SETTLS) {
         CurrentArch::set_context_tls(&mut context, args.tls);
     }
-    let mut resources = Resources::new(Some(mm.clone()), files, fs);
+    let mut resources = Resources::new(Some(mm.clone()), files, fs, namespaces);
     if args.has(CloneFlags::CLONE_SYSVSEM) {
         resources.undo = Some(thread.semaphore_undo());
     }

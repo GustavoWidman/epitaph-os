@@ -31,7 +31,7 @@ use vfs::{
 };
 
 use crate::{
-    fs::text::Text,
+    fs::{nsfs, text::Text},
     process::{self, current, Pid, Process},
 };
 
@@ -79,6 +79,7 @@ enum Dir {
     Pid(Pid),
     Fds(Pid),
     FdInfos(Pid),
+    Namespaces(Pid),
 }
 
 /// What a write to a control file does with the bytes written.
@@ -104,6 +105,8 @@ enum Link {
     Mounts,
     Pid(Pid, pid::Link),
     Fd(Pid, i32),
+    /// The namespace of the kind at this place in the process's list.
+    Namespace(Pid, usize),
 }
 
 /// A directory of fixed entries.
@@ -193,6 +196,8 @@ impl Node {
             Node::Dir(Dir::Pid(pid)) => pid_ino(pid, 1),
             Node::Dir(Dir::Fds(pid)) => pid_ino(pid, 2),
             Node::Dir(Dir::FdInfos(pid)) => pid_ino(pid, 3),
+            Node::Dir(Dir::Namespaces(pid)) => pid_ino(pid, 4),
+            Node::Link(Link::Namespace(pid, index)) => pid_ino(pid, 0x80 + index as u64),
             Node::File(File::Pid(pid, file)) => pid_ino(pid, 0x10 + file as u64),
             Node::Link(Link::Pid(pid, link)) => pid_ino(pid, 0x40 + link as u64),
             Node::Link(Link::Fd(pid, fd)) => pid_ino(pid, 0x1000 + fd as u64),
@@ -224,6 +229,7 @@ impl Inode for ProcInode {
         let node = self.node;
         let (perm, nlink) = match node {
             Node::Dir(Dir::Fds(_)) => (0o500, 2),
+            Node::Dir(Dir::Namespaces(_)) => (0o511, 2),
             Node::Dir(_) => (0o555, 2),
             Node::File(File::Pid(_, pid::File::Environ)) => (0o400, 1),
             _ if node.writable() => (0o644, 1),
@@ -326,6 +332,11 @@ impl Inode for ProcInode {
                 pid::files(pid)?.get(fd).map_err(|_| Errno::ENOENT)?;
                 Node::File(File::FdInfo(pid, fd))
             }
+            Node::Dir(Dir::Namespaces(pid)) => pid::namespace_links(pid)
+                .into_iter()
+                .find(|(entry, _)| entry.as_bytes() == name)
+                .map(|(_, node)| node)
+                .ok_or(Errno::ENOENT)?,
             _ => return Err(Errno::ENOTDIR),
         };
         Ok(Arc::new(ProcInode { node, process }))
@@ -366,6 +377,11 @@ impl Inode for ProcInode {
                     ));
                 }
             }
+            Node::Dir(Dir::Namespaces(pid)) => {
+                for (name, node) in pid::namespace_links(pid) {
+                    entries.push((name.as_bytes().to_vec(), node));
+                }
+            }
             _ => return Err(Errno::ENOTDIR),
         }
         for (index, (name, node)) in entries.iter().enumerate().skip(cookie as usize) {
@@ -386,6 +402,9 @@ impl Inode for ProcInode {
         match self.live()? {
             Node::Link(Link::Pid(pid, link)) => pid::link_target(pid, link).map(Some),
             Node::Link(Link::Fd(pid, fd)) => pid::fd_file(pid, fd),
+            Node::Link(Link::Namespace(pid, index)) => {
+                pid::namespace(pid, index).map(nsfs::file).map(Some)
+            }
             _ => Ok(None),
         }
     }
@@ -396,6 +415,9 @@ impl Inode for ProcInode {
             Node::Link(Link::Mounts) => Ok(b"self/mounts".to_vec()),
             Node::Link(Link::Pid(pid, link)) => pid::readlink(pid, link),
             Node::Link(Link::Fd(pid, fd)) => pid::fd_target(pid, fd),
+            Node::Link(Link::Namespace(pid, index)) => {
+                pid::namespace(pid, index).map(|namespace| nsfs::name(&namespace))
+            }
             _ => Err(Errno::EINVAL),
         }
     }
@@ -412,10 +434,10 @@ struct Opened {
 impl Opened {
     /// Whether the file is a table of mounts, whose changes `poll` tells.
     fn shows_mounts(&self) -> bool {
-        use pid::File::{Mountinfo, Mounts};
+        use pid::File::{Mountinfo, Mounts, Mountstats};
         matches!(
             self.inode.node,
-            Node::File(File::Pid(_, Mounts | Mountinfo))
+            Node::File(File::Pid(_, Mounts | Mountinfo | Mountstats))
         )
     }
 }

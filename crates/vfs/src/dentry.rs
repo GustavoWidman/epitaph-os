@@ -143,6 +143,18 @@ impl Dentry {
         dentry
     }
 
+    /// A file with a name that is in no directory, and that is all it shows
+    /// wherever it is mounted.
+    pub(crate) fn alone(name: &[u8], inode: Arc<dyn Inode>) -> Arc<Dentry> {
+        Dentry::new(name.to_vec(), None, inode)
+    }
+
+    /// The name of one made by [`Dentry::alone`].
+    pub(crate) fn name_alone(&self) -> Option<Vec<u8>> {
+        let link = self.link.lock();
+        (link.parent.is_none() && !link.name.is_empty()).then(|| link.name.clone())
+    }
+
     pub(crate) fn inode(&self) -> &Arc<dyn Inode> {
         &self.inode
     }

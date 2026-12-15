@@ -163,7 +163,7 @@ fn mounts_hold_back_programs_and_devices() {
     world.mkdir("/mnt").unwrap();
     let at = world.lookup("/mnt").unwrap();
     let flags = MountFlags::NOEXEC | MountFlags::NODEV;
-    world.vfs.mount(&at, world.tmpfs(2), flags).unwrap();
+    world.mounts.mount(&at, world.tmpfs(2), flags).unwrap();
     world.write_file("/mnt/tool", b"program");
     world.write_file("/tool", b"program");
     let program = |path: &[u8], cred: &Cred| {
@@ -184,7 +184,10 @@ fn mounts_hold_back_programs_and_devices() {
     assert_eq!(program(b"/mnt/tool", &user(1000)), Err(Errno::EACCES));
     assert_eq!(program(b"/mnt", &user(1000)), Err(Errno::EACCES));
     let root = world.lookup("/mnt").unwrap();
-    root.set_mount_flags(MountFlags::NODEV);
+    world
+        .mounts
+        .set_flags(&root, false, |_| MountFlags::NODEV)
+        .unwrap();
     assert_eq!(program(b"/mnt/tool", &user(1000)), Ok(()));
 
     let null = NULL_DEV;
@@ -201,7 +204,10 @@ fn mounts_hold_back_programs_and_devices() {
         world.open("/mnt/null", RDONLY, 0).err(),
         Some(Errno::EACCES)
     );
-    root.set_mount_flags(MountFlags::default());
+    world
+        .mounts
+        .set_flags(&root, false, |_| MountFlags::default())
+        .unwrap();
     assert!(world.open("/mnt/null", RDONLY, 0).is_ok());
 }
 

@@ -26,9 +26,12 @@ mod initramfs;
 mod inode;
 pub mod inotify;
 mod lock;
+mod mount;
+mod mount_ns;
 mod page;
 mod page_index;
 mod path;
+mod propagation;
 pub mod tmpfs;
 mod vfs;
 mod walk;
@@ -49,9 +52,12 @@ pub use self::inode::{
     RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::lock::{Lock, LockKind, Locks, Span, LAST_BYTE};
+pub use self::mount::MountFlags;
+pub use self::mount_ns::{MountNs, NewMount};
 pub use self::page::{Page, PAGE_SIZE};
 pub use self::page_index::{PageMap, PageSet};
-pub use self::path::{FsContext, MountFlags, Path};
+pub use self::path::{FsContext, Path, PeerGroups};
+pub use self::propagation::Propagation;
 pub use self::vfs::{Caller, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 pub use self::xattr::Xattrs;
 
@@ -99,6 +105,7 @@ pub const MAX_SYMLINKS: u32 = 40;
 const _: () = {
     const fn shareable<T: Send + Sync + ?Sized>() {}
     shareable::<Vfs>();
+    shareable::<MountNs>();
     shareable::<FsContext>();
     shareable::<FdTable>();
     shareable::<OpenFile>();

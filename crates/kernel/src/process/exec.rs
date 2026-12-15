@@ -3,7 +3,7 @@ use core::{cell::Cell, sync::atomic::Ordering};
 
 use abi::{AtFlags, Errno, Signal, AT_FDCWD};
 use cred::{Cred, Executed, FileCaps, UserNs, FILE_CAPS_XATTR};
-use vfs::{Access, Caller, MountFlags, OpenFile, S_ISGID, S_ISUID};
+use vfs::{Access, Caller, OpenFile, S_ISGID, S_ISUID};
 
 use super::{
     current,
@@ -16,6 +16,7 @@ use crate::{
     fs, futex,
     mm::user::{layout::Layout, FileObject, MemoryObject},
     sched::{self, Task},
+    syscall::mount::may_give_privileges,
 };
 
 /// How many `#!` interpreters one `execve` follows, as Linux allows.
@@ -223,7 +224,8 @@ fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Exec
     };
     let location = file.0.path().ok_or(Errno::EACCES)?;
     let privileged = location.inode().privileged();
-    if privileged && !location.mount_flags().contains(MountFlags::NOSUID) {
+    let mounts = &thread.namespaces().mounts;
+    if privileged && may_give_privileges(location, cred, mounts) {
         let meta = location.metadata();
         // Without the group's execute bit, set-group-ID means something else.
         let runs_as_group = S_ISGID | 0o010;
@@ -235,24 +237,31 @@ fn file_credentials(thread: &Thread, cred: &Cred, file: &VfsFile) -> Result<Exec
             .ok()
             .and_then(|data| FileCaps::parse(&data))
             .filter(|caps| caps.holds_in(&cred.user_ns));
-        program.shared_fs = shares_fs(thread);
+        let own = thread.process().pid();
+        program.shared_fs = shares_fs_with(thread, |process| process.pid() != own);
     }
     cred.exec(&program)
 }
 
-/// Whether another process shares `thread`'s root and working directory.
-fn shares_fs(thread: &Thread) -> bool {
+/// Whether another thread, of any process, shares `thread`'s root and
+/// working directory.
+pub fn shares_fs(thread: &Thread) -> bool {
+    shares_fs_with(thread, |_| true)
+}
+
+/// The same for the threads of the processes `which` picks.
+fn shares_fs_with(thread: &Thread, which: impl Fn(&Process) -> bool) -> bool {
     let fs = thread.fs();
     let mut shared = false;
     super::for_each(|process| {
-        if process.pid() == thread.process().pid() {
+        if !which(process) {
             return;
         }
         shared |= process.with_threads(|threads| {
             threads
                 .iter()
                 .filter_map(|task| task.user())
-                .any(|other| other.uses_fs(&fs))
+                .any(|other| !core::ptr::eq(other, thread) && other.uses_fs(&fs))
         });
     });
     shared

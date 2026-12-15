@@ -1,30 +1,26 @@
 //! The tables of mounts: `/proc/<pid>/mounts` and `/proc/<pid>/mountinfo`.
 
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{
-    fmt::Write,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::fmt::Write;
 
 use spin::Once;
-use vfs::{MountFlags, Path, PollEvents, PollHead};
+use vfs::{MountFlags, MountNs, Path, PollEvents, PollHead};
 
-use crate::{fs, poll::Head};
+use crate::{poll::Head, process::current};
 
-/// How often the mounts changed, and who waits to hear of it.
-static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// Who waits to hear that the mounts of some namespace changed.
 static HEAD: Once<Arc<Head>> = Once::new();
 
 /// Tells who polls the tables that the mounts changed.
 pub fn changed() {
-    CHANGES.fetch_add(1, Ordering::Relaxed);
     if let Some(head) = HEAD.get() {
         head.notify(PollEvents::PRI | PollEvents::ERR);
     }
 }
 
+/// How often the mounts the caller sees changed.
 pub(super) fn changes() -> u64 {
-    CHANGES.load(Ordering::Relaxed)
+    current().thread().namespaces().mounts.changes()
 }
 
 pub(super) fn head() -> Arc<dyn PollHead> {
@@ -32,9 +28,9 @@ pub(super) fn head() -> Arc<dyn PollHead> {
 }
 
 /// `/proc/<pid>/mounts`, as seen from `root`.
-pub(super) fn table(root: &Path) -> String {
+pub(super) fn table(mounts: &MountNs, root: &Path) -> String {
     let mut out = String::new();
-    for (mount, at) in seen_from(root) {
+    for (mount, at) in seen_from(mounts, root) {
         let mode = if mount.read_only() { "ro" } else { "rw" };
         let _ = writeln!(
             out,
@@ -49,16 +45,30 @@ pub(super) fn table(root: &Path) -> String {
     out
 }
 
-/// `/proc/<pid>/mountinfo`, as seen from `root`. No mount has optional
-/// fields, which tell of propagation.
-pub(super) fn info(root: &Path) -> String {
+/// `/proc/<pid>/mountstats`, as seen from `root`.
+pub(super) fn stats(mounts: &MountNs, root: &Path) -> String {
+    let mut out = String::new();
+    for (mount, at) in seen_from(mounts, root) {
+        let _ = writeln!(
+            out,
+            "device {} mounted on {} with fstype {}",
+            source(&mount),
+            escape(&at),
+            mount.filesystem_name(),
+        );
+    }
+    out
+}
+
+/// `/proc/<pid>/mountinfo`, as seen from `root`.
+pub(super) fn info(mounts: &MountNs, root: &Path) -> String {
     let mode = |read_only| if read_only { "ro" } else { "rw" };
     let mut out = String::new();
-    for (mount, at) in seen_from(root) {
+    for (mount, at) in seen_from(mounts, root) {
         let dev = mount.filesystem().dev();
         let _ = writeln!(
             out,
-            "{} {} {}:{} {} {} {}{} - {} {} {}{}",
+            "{} {} {}:{} {} {} {}{}{} - {} {} {}{}",
             mount.mount_id(),
             mount.parent_mount_id(),
             dev.major,
@@ -67,6 +77,7 @@ pub(super) fn info(root: &Path) -> String {
             escape(&at),
             mode(mount.mount_flags().contains(MountFlags::RDONLY)),
             held(&mount),
+            shared(&mount, root),
             mount.filesystem_name(),
             source(&mount),
             mode(mount.filesystem().read_only()),
@@ -78,8 +89,8 @@ pub(super) fn info(root: &Path) -> String {
 
 /// The root of every mount with the name it has from `root`. One outside
 /// it, such as the initramfs after `switch_root`, is left out.
-fn seen_from(root: &Path) -> Vec<(Path, Vec<u8>)> {
-    fs::vfs()
+fn seen_from(mounts: &MountNs, root: &Path) -> Vec<(Path, Vec<u8>)> {
+    mounts
         .mount_roots()
         .into_iter()
         .map(|mount| {
@@ -103,13 +114,38 @@ fn held(mount: &Path) -> String {
         (MountFlags::NOSUID, ",nosuid"),
         (MountFlags::NODEV, ",nodev"),
         (MountFlags::NOEXEC, ",noexec"),
+        (MountFlags::NOATIME, ",noatime"),
+        (MountFlags::NODIRATIME, ",nodiratime"),
+        (MountFlags::RELATIME, ",relatime"),
+        (MountFlags::NOSYMFOLLOW, ",nosymfollow"),
     ];
-    let mut out: String = flags
+    flags
         .iter()
         .filter(|(flag, _)| mount.mount_flags().contains(*flag))
         .map(|&(_, option)| option)
-        .collect();
-    out.push_str(",relatime");
+        .collect()
+}
+
+/// The optional fields, which tell how the mount takes part in the changes
+/// of others, each after a space.
+fn shared(mount: &Path, root: &Path) -> String {
+    let groups = mount.peer_groups(root);
+    let mut out = String::new();
+    if let Some(group) = groups.shared {
+        let _ = write!(out, " shared:{group}");
+    }
+    if let Some(master) = groups.master {
+        let _ = write!(out, " master:{master}");
+    }
+    if let Some(from) = groups
+        .seen_master
+        .filter(|_| groups.seen_master != groups.master)
+    {
+        let _ = write!(out, " propagate_from:{from}");
+    }
+    if groups.unbindable {
+        out.push_str(" unbindable");
+    }
     out
 }
 

@@ -65,6 +65,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
                 resources.mm.take(),
                 resources.files.take(),
                 resources.fs.take(),
+                resources.namespaces.take(),
             );
             (released, resources.undo.take())
         };

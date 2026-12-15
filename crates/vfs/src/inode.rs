@@ -123,6 +123,24 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    /// Of an empty file that is the kernel's own, with no times.
+    pub fn kept_by_kernel(ino: u64, file_type: FileType, perm: u32) -> Metadata {
+        Metadata {
+            ino,
+            file_type,
+            perm,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: Dev::default(),
+            size: 0,
+            blocks: 0,
+            atime: Timespec::default(),
+            mtime: Timespec::default(),
+            ctime: Timespec::default(),
+        }
+    }
+
     pub const fn mode(&self) -> u32 {
         self.file_type.mode_bits() | self.perm
     }
@@ -242,6 +260,13 @@ pub trait Inode: Any + Send + Sync {
     /// keeps something for each opening, such as who may do what through
     /// it; `None` for one that keeps its data in the inode.
     fn open(&self, _cred: &Cred) -> Option<Arc<dyn FileOps>> {
+        None
+    }
+
+    /// For a file that stands for a mount namespace, so that a mount of it
+    /// keeps that one and the mounts in it: the namespace's
+    /// [`serial`](crate::MountNs::serial).
+    fn pins_mounts(&self) -> Option<u64> {
         None
     }
 

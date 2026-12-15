@@ -14,6 +14,7 @@ use crate::{
     ipc::Namespace,
     kprintln,
     mm::paging::MapError,
+    namespace::Namespaces,
     percpu::CpuSet,
     sched::{self, Task},
 };
@@ -44,7 +45,8 @@ pub fn start_init() {
             return;
         }
     }
-    match orphan(&number, files, fs_context, run_init) {
+    let namespaces = Namespaces::initial(vfs.mounts().clone());
+    match orphan(&number, files, fs_context, namespaces, run_init) {
         Ok((process, task)) => {
             process.publish();
             process.threads.lock().push(task.clone());
@@ -61,6 +63,7 @@ pub(crate) fn orphan(
     number: &pid::NewPid,
     files: Arc<FdTable>,
     fs: Arc<FsContext>,
+    namespaces: Arc<Namespaces>,
     body: fn(),
 ) -> Result<(Arc<Process>, Arc<Task>), MapError> {
     let pid = number.get();
@@ -84,7 +87,7 @@ pub(crate) fn orphan(
         process.clone(),
         process.cred(),
         Counted::thread(0),
-        Resources::new(None, files, fs),
+        Resources::new(None, files, fs, namespaces),
         ThreadSignals::new(0, NO_ALTSTACK),
         CurrentArch::new_user_context(),
     );

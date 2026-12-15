@@ -12,7 +12,7 @@ fn mounted() -> World {
     world.write_file("/top", b"top");
     let at = world.lookup("/mnt").unwrap();
     world
-        .vfs
+        .mounts
         .mount(&at, world.tmpfs(2), MountFlags::default())
         .unwrap();
     world.mkdir("/mnt/sub").unwrap();
@@ -63,7 +63,7 @@ fn stacked_mounts_show_the_newest() {
     let world = mounted();
     let at = world.lookup("/mnt").unwrap();
     world
-        .vfs
+        .mounts
         .mount(&at, world.tmpfs(3), MountFlags::default())
         .unwrap();
     assert_eq!(world.stat("/mnt/sub").err(), Some(Errno::ENOENT));
@@ -191,7 +191,7 @@ fn mounting_needs_a_directory() {
     let f = world.lookup("/f").unwrap();
     assert_eq!(
         world
-            .vfs
+            .mounts
             .mount(&f, world.tmpfs(2), MountFlags::default())
             .err(),
         Some(Errno::ENOTDIR)
@@ -212,7 +212,7 @@ fn mounting_needs_a_directory() {
 fn bind(world: &World, from: &str, to: &str, recursive: bool) -> vfs::Result<()> {
     let from = world.lookup(from)?;
     let to = world.lookup(to)?;
-    world.vfs.bind(&from, &to, recursive)
+    world.mounts.bind(&from, &to, recursive)
 }
 
 #[test]
@@ -244,7 +244,7 @@ fn a_bind_mount_outlives_the_mount_it_shows() {
     world.mkdir("/at").unwrap();
     bind(&world, "/mnt/sub", "/at", false).unwrap();
     let mnt = world.lookup("/mnt").unwrap();
-    world.vfs.unmount(mnt, false).unwrap();
+    world.mounts.unmount(mnt, false).unwrap();
     assert_eq!(world.stat("/mnt/sub").err(), Some(Errno::ENOENT));
     assert_eq!(world.read_file("/at/file").unwrap(), b"in the mount");
 }
@@ -255,7 +255,10 @@ fn a_read_only_bind_mount_leaves_its_source_alone() {
     world.mkdir("/at").unwrap();
     bind(&world, "/mnt/sub", "/at", false).unwrap();
     let at = world.lookup("/at").unwrap();
-    at.set_mount_flags(MountFlags::RDONLY);
+    world
+        .mounts
+        .set_flags(&at, false, |_| MountFlags::RDONLY)
+        .unwrap();
     assert_eq!(world.open("/at/file", WRONLY, 0).err(), Some(Errno::EROFS));
     assert_eq!(world.mkdir("/at/dir"), Err(Errno::EROFS));
     assert_eq!(world.unlink("/at/file"), Err(Errno::EROFS));
@@ -286,7 +289,7 @@ fn a_recursive_bind_copies_the_mounts_under_its_source() {
     for (name, dev) in [("/mnt/sub/deep", 3), ("/mnt/beside", 4)] {
         let at = world.lookup(name).unwrap();
         world
-            .vfs
+            .mounts
             .mount(&at, world.tmpfs(dev), MountFlags::default())
             .unwrap();
     }
@@ -294,20 +297,20 @@ fn a_recursive_bind_copies_the_mounts_under_its_source() {
     bind(&world, "/mnt/sub", "/at", false).unwrap();
     assert_eq!(dev("/at/deep"), dev("/mnt/sub"));
     let at = world.lookup("/at").unwrap();
-    world.vfs.unmount(at, false).unwrap();
+    world.mounts.unmount(at, false).unwrap();
 
-    let before = world.vfs.mount_roots().len();
+    let before = world.mounts.mount_roots().len();
     bind(&world, "/mnt/sub", "/at", true).unwrap();
     assert_eq!(dev("/at/deep"), dev("/mnt/sub/deep"));
     // `/mnt/beside` is not under the source.
-    assert_eq!(world.vfs.mount_roots().len(), before + 2);
+    assert_eq!(world.mounts.mount_roots().len(), before + 2);
     let at = world.lookup("/at").unwrap();
     assert_eq!(
         world.lookup("/at/deep").unwrap().parent_mount_id(),
         at.mount_id()
     );
-    world.vfs.unmount(at, true).unwrap();
-    assert_eq!(world.vfs.mount_roots().len(), before);
+    world.mounts.unmount(at, true).unwrap();
+    assert_eq!(world.mounts.mount_roots().len(), before);
     assert_eq!(dev("/mnt/sub/deep"), Dev::new(0, 3).encode());
 }
 

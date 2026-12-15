@@ -182,7 +182,7 @@ fn a_mount_root_lists_itself_as_dotdot() {
     world.mkdir("/mnt").unwrap();
     let at = world.lookup("/mnt").unwrap();
     world
-        .vfs
+        .mounts
         .mount(&at, world.tmpfs(2), MountFlags::default())
         .unwrap();
     let file = world.file(world.open("/mnt", RDONLY, 0).unwrap());

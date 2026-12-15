@@ -1,0 +1,473 @@
+//! Mount namespaces: what a copy has, and how mounts pass between mounts
+//! that share them.
+
+mod common;
+
+use std::sync::Arc;
+
+use abi::{AtFlags, AT_FDCWD};
+use common::*;
+use cred::{NsKind, UserNs};
+use vfs::{Caller, Errno, FsContext, MountFlags, MountNs, Path, Propagation, Result};
+
+/// A process in a mount namespace.
+struct Seat<'a> {
+    world: &'a World,
+    mounts: Arc<MountNs>,
+    fs: FsContext,
+}
+
+impl<'a> Seat<'a> {
+    fn first(world: &'a World) -> Seat<'a> {
+        Seat {
+            world,
+            mounts: world.mounts.clone(),
+            fs: FsContext::new(world.vfs.root()),
+        }
+    }
+
+    /// The process after `unshare`, with `owner` to own what it gets.
+    fn unshare(&self, owner: UserNs) -> Seat<'a> {
+        let fs = self.fs.fork();
+        let counted = owner.count(NsKind::Mount, 0).unwrap();
+        let mounts = self.mounts.copy(owner, 2, counted, &fs);
+        Seat {
+            world: self.world,
+            mounts,
+            fs,
+        }
+    }
+
+    fn at(&self, path: &str) -> Path {
+        let caller = Caller {
+            fs: &self.fs,
+            ..self.world.caller()
+        };
+        let path = path.as_bytes();
+        let found = self
+            .world
+            .vfs
+            .lookup(&caller, AT_FDCWD, path, AtFlags::empty());
+        found.unwrap()
+    }
+
+    /// The minor number of the filesystem at `path`, which says which one
+    /// is mounted there.
+    fn shows(&self, path: &str) -> u32 {
+        self.at(path).statx().stx_dev_minor
+    }
+
+    fn mount(&self, path: &str, minor: u32) -> Result<()> {
+        let tmpfs = self.world.tmpfs(minor);
+        for name in ["a", "b", "sub"] {
+            let root = self.world.vfs.detached(tmpfs.clone());
+            let node = vfs::NewNode {
+                kind: vfs::NodeKind::Directory,
+                perm: 0o755,
+                uid: 0,
+                gid: 0,
+            };
+            root.inode().create(name.as_bytes(), node).unwrap();
+        }
+        self.mounts
+            .mount(&self.at(path), tmpfs, MountFlags::default())
+    }
+
+    fn bind(&self, from: &str, to: &str) -> Result<()> {
+        self.mounts.bind(&self.at(from), &self.at(to), true)
+    }
+
+    fn unmount(&self, path: &str) -> Result<()> {
+        self.mounts.unmount(self.at(path), true)
+    }
+
+    fn set(&self, path: &str, to: Propagation) {
+        self.mounts
+            .set_propagation(&self.at(path), to, true)
+            .unwrap();
+    }
+
+    fn groups(&self, path: &str) -> (Option<u32>, Option<u32>) {
+        let groups = self.at(path).peer_groups(&self.fs.root());
+        (groups.shared, groups.master)
+    }
+}
+
+/// A root with the directories the tests mount on.
+fn world() -> World {
+    let world = World::new();
+    for name in ["/a", "/b", "/c", "/sub"] {
+        world.mkdir(name).unwrap();
+    }
+    world
+}
+
+/// A user namespace that root made.
+fn lesser() -> UserNs {
+    cred::Cred::root().enter_new_user_ns(9).unwrap().user_ns
+}
+
+#[test]
+fn a_private_copy_goes_its_own_way() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.fs.chdir(&world.cred, first.at("/a/sub")).unwrap();
+    let second = first.unshare(UserNs::INITIAL);
+    assert_eq!(second.shows("/a"), 2);
+    assert_ne!(second.at("/a").mount_id(), first.at("/a").mount_id());
+    // The working directory went over to the copy.
+    assert_eq!(second.at(".").mount_id(), second.at("/a").mount_id());
+    assert_eq!(second.fs.getcwd().unwrap(), b"/a/sub");
+
+    second.mount("/b", 3).unwrap();
+    first.mount("/c", 4).unwrap();
+    assert_eq!((first.shows("/b"), second.shows("/c")), (1, 1));
+    first.unmount("/a").unwrap();
+    assert_eq!(second.shows("/a"), 2);
+    // Each changes its own tree only.
+    let theirs = second.at("/b");
+    assert_eq!(
+        first.mounts.unmount(theirs.clone(), true),
+        Err(Errno::EINVAL)
+    );
+    let here = first.at("/b");
+    assert_eq!(first.mounts.bind(&theirs, &here, true), Err(Errno::EINVAL));
+    assert_eq!(first.mounts.move_mount(&theirs, &here), Err(Errno::EINVAL));
+}
+
+#[test]
+fn shared_mounts_pass_both_ways_and_slaves_one_way() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.set("/", Propagation::Shared);
+    let peer = first.unshare(UserNs::INITIAL);
+    let slave = first.unshare(UserNs::INITIAL);
+    slave.set("/", Propagation::Slave);
+    let group = first.groups("/").0;
+    assert_eq!(peer.groups("/"), (group, None));
+    assert_eq!(slave.groups("/"), (None, group));
+
+    peer.mount("/a", 2).unwrap();
+    assert_eq!((first.shows("/a"), slave.shows("/a")), (2, 2));
+    assert_eq!(first.groups("/a"), peer.groups("/a"));
+    assert_eq!(slave.groups("/a"), (None, peer.groups("/a").0));
+    slave.mount("/b", 3).unwrap();
+    assert_eq!((first.shows("/b"), peer.shows("/b")), (1, 1));
+    // What goes from one goes from those that hear of it.
+    first.unmount("/a").unwrap();
+    assert_eq!((peer.shows("/a"), slave.shows("/a")), (1, 1));
+    // A private one hears nothing.
+    slave.set("/", Propagation::Private);
+    first.mount("/a", 4).unwrap();
+    assert_eq!((peer.shows("/a"), slave.shows("/a")), (4, 1));
+}
+
+#[test]
+fn a_shared_slave_passes_on_what_it_hears() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.set("/", Propagation::Shared);
+    let middle = first.unshare(UserNs::INITIAL);
+    middle.set("/", Propagation::Slave);
+    middle.set("/", Propagation::Shared);
+    let last = middle.unshare(UserNs::INITIAL);
+    let below = middle.unshare(UserNs::INITIAL);
+    below.set("/", Propagation::Slave);
+    first.mount("/a", 2).unwrap();
+    for seat in [&middle, &last, &below] {
+        assert_eq!(seat.shows("/a"), 2);
+    }
+    assert_eq!(middle.groups("/a"), last.groups("/a"));
+    assert_eq!(middle.groups("/a").1, first.groups("/a").0);
+    assert_eq!(below.groups("/a"), (None, middle.groups("/a").0));
+    last.mount("/b", 3).unwrap();
+    assert_eq!(
+        (first.shows("/b"), middle.shows("/b"), below.shows("/b")),
+        (1, 3, 3)
+    );
+}
+
+#[test]
+fn a_group_left_by_all_hands_its_slaves_to_its_master() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.set("/", Propagation::Shared);
+    let middle = first.unshare(UserNs::INITIAL);
+    middle.set("/", Propagation::Slave);
+    middle.set("/", Propagation::Shared);
+    let last = middle.unshare(UserNs::INITIAL);
+    last.set("/", Propagation::Slave);
+    drop(middle);
+    assert_eq!(last.groups("/"), (None, first.groups("/").0));
+    first.mount("/a", 2).unwrap();
+    assert_eq!(last.shows("/a"), 2);
+    first.set("/", Propagation::Private);
+    assert_eq!(last.groups("/"), (None, None));
+}
+
+#[test]
+fn a_mount_passes_only_to_mounts_that_show_its_place() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.set("/a", Propagation::Shared);
+    first.bind("/a/sub", "/b").unwrap();
+    first.mount("/a/a", 3).unwrap();
+    assert_eq!(first.shows("/b"), 2);
+    first.bind("/a", "/c").unwrap();
+    assert_eq!(first.shows("/c/a"), 3);
+    first.mount("/c/b", 4).unwrap();
+    assert_eq!(first.shows("/a/b"), 4);
+    first.unmount("/a/b").unwrap();
+    assert_eq!(first.shows("/c/b"), 2);
+}
+
+#[test]
+fn what_passes_to_a_covered_place_comes_under_the_cover() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.set("/", Propagation::Shared);
+    let slave = first.unshare(UserNs::INITIAL);
+    slave.set("/", Propagation::Slave);
+    slave.mount("/a", 2).unwrap();
+    first.mount("/a", 3).unwrap();
+    assert_eq!(slave.shows("/a"), 2);
+    assert_eq!(slave.mounts.mount_roots().len(), 4);
+    // Its going leaves the cover where it was.
+    first.unmount("/a").unwrap();
+    assert_eq!(slave.shows("/a"), 2);
+    assert_eq!(slave.mounts.mount_roots().len(), 3);
+    slave.unmount("/a").unwrap();
+    assert_eq!(slave.shows("/a"), 1);
+}
+
+#[test]
+fn an_unmount_spares_an_echo_with_a_mount_of_its_own() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.set("/", Propagation::Shared);
+    let slave = first.unshare(UserNs::INITIAL);
+    slave.set("/", Propagation::Slave);
+    first.mount("/a", 2).unwrap();
+    slave.mount("/a/sub", 3).unwrap();
+    first.unmount("/a").unwrap();
+    assert_eq!((slave.shows("/a"), slave.shows("/a/sub")), (2, 3));
+}
+
+#[test]
+fn unbindable_mounts_stay_out_of_binds_and_shared_places() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.mount("/a/sub", 3).unwrap();
+    first.set("/a/sub", Propagation::Unbindable);
+    assert_eq!(first.bind("/a/sub", "/b"), Err(Errno::EINVAL));
+    first.bind("/a", "/b").unwrap();
+    assert_eq!(first.shows("/b/sub"), 2);
+    // A namespace's copy has them all the same.
+    let second = first.unshare(UserNs::INITIAL);
+    assert_eq!(second.shows("/a/sub"), 3);
+    assert!(
+        second
+            .at("/a/sub")
+            .peer_groups(&second.fs.root())
+            .unbindable
+    );
+
+    first.mount("/c", 4).unwrap();
+    first.set("/c", Propagation::Shared);
+    let moved = first.mounts.move_mount(&first.at("/a"), &first.at("/c/a"));
+    assert_eq!(moved, Err(Errno::EINVAL));
+}
+
+#[test]
+fn a_mount_moves_to_a_shared_place_and_not_from_one() {
+    let world = world();
+    let first = Seat::first(&world);
+    let second = first.unshare(UserNs::INITIAL);
+    second.mount("/a", 2).unwrap();
+    second.mount("/b", 3).unwrap();
+    second.set("/b", Propagation::Shared);
+    let third = second.unshare(UserNs::INITIAL);
+    let moved = |from: &str, to: &str| second.mounts.move_mount(&second.at(from), &second.at(to));
+    moved("/a", "/b/sub").unwrap();
+    assert_eq!((second.shows("/a"), second.shows("/b/sub")), (1, 2));
+    assert_eq!(third.shows("/b/sub"), 2);
+    assert_eq!(second.groups("/b/sub"), third.groups("/b/sub"));
+    assert_eq!(moved("/b/sub", "/a"), Err(Errno::EINVAL));
+    assert_eq!(moved("/b", "/b/a"), Err(Errno::ELOOP));
+    moved("/b", "/a").unwrap();
+    assert_eq!((second.shows("/a"), second.shows("/a/sub")), (3, 2));
+}
+
+#[test]
+fn a_lesser_namespace_keeps_what_its_mounts_cover_and_forbid() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.set("/", Propagation::Shared);
+    first.mount("/a", 2).unwrap();
+    first.mount("/a/sub", 3).unwrap();
+    let only_read = |_| MountFlags::RDONLY | MountFlags::RELATIME;
+    first
+        .mounts
+        .set_flags(&first.at("/a"), false, only_read)
+        .unwrap();
+
+    let lesser = first.unshare(lesser());
+    let mounts = &lesser.mounts;
+    assert_eq!(lesser.groups("/a"), (None, first.groups("/a").0));
+    assert_eq!(lesser.unmount("/a"), Err(Errno::EINVAL));
+    assert_eq!(lesser.unmount("/a/sub"), Err(Errno::EINVAL));
+    let (a, b) = (lesser.at("/a"), lesser.at("/b"));
+    assert_eq!(mounts.move_mount(&a, &b), Err(Errno::EINVAL));
+    // Alone it would show what is under `/a/sub`.
+    assert_eq!(mounts.bind(&a, &b, false), Err(Errno::EINVAL));
+    mounts.bind(&a, &b, true).unwrap();
+    assert_eq!(lesser.unmount("/b/sub"), Err(Errno::EINVAL));
+    // It may forbid more and allow nothing.
+    let set = |path: &str, flags| mounts.set_flags(&lesser.at(path), false, |_| flags);
+    let relatime = MountFlags::RELATIME;
+    for path in ["/a", "/b"] {
+        assert_eq!(set(path, relatime), Err(Errno::EPERM));
+        assert_eq!(
+            set(path, MountFlags::RDONLY | MountFlags::NOATIME),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(
+            set(path, MountFlags::RDONLY | MountFlags::NODEV | relatime),
+            Ok(())
+        );
+    }
+    // What it mounted or bound itself goes, with all that is on it.
+    lesser.unmount("/b").unwrap();
+    lesser.mount("/b", 4).unwrap();
+    lesser.unmount("/b").unwrap();
+
+    // What comes later is as locked, but for its top.
+    first.mount("/c", 5).unwrap();
+    assert_eq!(lesser.shows("/c"), 5);
+    lesser.unmount("/c").unwrap();
+    assert_eq!(first.shows("/c"), 5);
+}
+
+#[test]
+fn what_is_covered_stays_so_out_of_the_tree() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.mount("/a/sub", 3).unwrap();
+    let lesser = first.unshare(lesser());
+    lesser
+        .mounts
+        .bind(&lesser.at("/a"), &lesser.at("/b"), true)
+        .unwrap();
+    lesser.fs.chdir(&world.cred, lesser.at("/b")).unwrap();
+    lesser.unmount("/b").unwrap();
+    assert_eq!(lesser.shows("sub"), 3);
+    assert_eq!(lesser.shows("sub/.."), 3);
+}
+
+#[test]
+fn pivot_root_swaps_the_root_with_a_mount() {
+    let world = world();
+    let first = Seat::first(&world);
+    let seat = first.unshare(UserNs::INITIAL);
+    let pivot = |new: &str, old: &str| {
+        let (root, new, old) = (seat.fs.root(), seat.at(new), seat.at(old));
+        seat.mounts.pivot_root(&root, &new, &old)?;
+        seat.fs.replace(&root, &new);
+        Ok(())
+    };
+    seat.mount("/a", 2).unwrap();
+    seat.fs.enter(seat.at("/a"));
+    seat.mount("/a", 3).unwrap();
+    assert_eq!(pivot("/b", "/b"), Err(Errno::EBUSY));
+    assert_eq!(pivot("/a", "/b"), Err(Errno::EBUSY));
+    assert_eq!(pivot("/a/sub", "/a/a"), Err(Errno::EINVAL));
+    seat.mount("/b", 4).unwrap();
+    assert_eq!(pivot("/a", "/b"), Err(Errno::EINVAL));
+    seat.set("/", Propagation::Shared);
+    assert_eq!(pivot("/a", "/a/sub"), Err(Errno::EINVAL));
+    seat.set("/", Propagation::Private);
+    pivot("/a", "/a/sub").unwrap();
+    assert_eq!((seat.shows("/"), seat.shows("/sub")), (3, 2));
+    assert_eq!(seat.shows("/sub/b"), 4);
+    assert_eq!(seat.fs.getcwd().unwrap(), b"/");
+    seat.unmount("/sub").unwrap();
+    assert_eq!(seat.shows("/sub"), 3);
+
+    // The old root over the new one, as container runtimes do it.
+    seat.mount("/b", 5).unwrap();
+    seat.fs.chdir(&world.cred, seat.at("/b")).unwrap();
+    pivot(".", ".").unwrap();
+    assert_eq!((seat.shows("/"), seat.shows("/.")), (5, 5));
+    seat.unmount(".").unwrap();
+    assert_eq!((seat.shows("/"), seat.shows("/.")), (5, 5));
+}
+
+#[test]
+fn a_tree_apart_moves_in() {
+    let world = world();
+    let first = Seat::first(&world);
+    first.mount("/a", 2).unwrap();
+    first.mount("/a/sub", 3).unwrap();
+    let (copy, apart) = first.mounts.copy_apart(&first.at("/a"), true).unwrap();
+    assert_eq!(first.shows("/b"), 1);
+    first.mounts.move_mount(&copy, &first.at("/b")).unwrap();
+    assert_eq!((first.shows("/b"), first.shows("/b/sub")), (2, 3));
+    drop((copy, apart));
+    assert_eq!(first.shows("/b/sub"), 3);
+
+    let (root, apart) = first.mounts.mount_apart(world.tmpfs(7), MountFlags::RDONLY);
+    first.mounts.move_mount(&root, &first.at("/c")).unwrap();
+    assert_eq!(first.shows("/c"), 7);
+    // It is in a tree now, and not in the one it was made in.
+    drop(apart);
+    first.mounts.move_mount(&root, &first.at("/sub")).unwrap();
+    assert_eq!((first.shows("/c"), first.shows("/sub")), (1, 7));
+    // One that goes nowhere is gone with who holds it.
+    let (root, apart) = first
+        .mounts
+        .mount_apart(world.tmpfs(8), MountFlags::default());
+    drop(apart);
+    let moved = first.mounts.move_mount(&root, &first.at("/c"));
+    assert_eq!(moved, Err(Errno::EINVAL));
+}
+
+#[test]
+fn a_mount_point_of_another_namespace_is_free_to_go() {
+    let world = world();
+    let first = Seat::first(&world);
+    let second = first.unshare(UserNs::INITIAL);
+    second.mount("/a", 2).unwrap();
+    let inside = second.at("/a");
+    assert_eq!(second.mounts.mount_roots().len(), 3);
+    world.rmdir("/a").unwrap();
+    assert_eq!(second.mounts.mount_roots().len(), 2);
+    assert!(inside.namespace().is_none());
+    second.mount("/b", 3).unwrap();
+    world.mkdir("/a").unwrap();
+    world.rename("/a", "/b", 0).unwrap();
+    assert_eq!(second.mounts.mount_roots().len(), 2);
+}
+
+#[test]
+fn a_whole_filesystem_is_shown_unless_something_covers_it_for_good() {
+    let world = world();
+    let first = Seat::first(&world);
+    let flags = MountFlags::RELATIME;
+    let shown = |seat: &Seat| seat.mounts.shows_all_of("tmpfs", flags);
+    first
+        .mounts
+        .set_flags(&first.at("/"), false, |_| flags)
+        .unwrap();
+    assert!(shown(&first.unshare(lesser())));
+    // Over an empty directory there is nothing to hide.
+    first.mount("/a", 2).unwrap();
+    world.write_file("/b/file", b"secret");
+    first.mounts.unmount(first.at("/a"), true).unwrap();
+    first.bind("/a", "/b").unwrap();
+    assert!(shown(&first));
+    assert!(!shown(&first.unshare(lesser())));
+}

@@ -2,17 +2,17 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
-use cred::{Capability, Cred};
-use spin::RwLock;
+use cred::{Capability, Cred, UserNs};
 
 use crate::dentry::Dentry;
 use crate::file::{AccessMode, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
 use crate::inotify;
-use crate::path::{Mount, MountFlags, Mounted, Path};
+use crate::mount::{cover, Mount, MountFlags, Mounted};
+use crate::mount_ns::{unmount_from, MountNs};
+use crate::path::Path;
 use crate::walk::{Last, Parent, Walk};
 use crate::{
     Access, Dev, Errno, FdTable, FileSystem, FileType, FsContext, NewNode, NodeKind, RenameMode,
@@ -31,10 +31,9 @@ pub struct Caller<'a> {
     pub cred: &'a Cred,
 }
 
-/// The mount table and the kernel's special-file provider.
+/// The initial mount namespace and the kernel's special-file provider.
 pub struct Vfs {
-    mounts: RwLock<Vec<Arc<Mount>>>,
-    next_mount_id: AtomicU64,
+    mounts: Arc<MountNs>,
     special: Arc<dyn SpecialFiles>,
     /// Serializes the calls that remove or move names, so a name cannot
     /// change between its lookup and the change, and no rename can race
@@ -43,209 +42,23 @@ pub struct Vfs {
 }
 
 impl Vfs {
+    /// A tree with `root` alone.
     pub fn new(root: Arc<dyn FileSystem>, special: Arc<dyn SpecialFiles>) -> Vfs {
-        let mount = Arc::new(Mount {
-            id: 1,
-            root: Dentry::root(root.root()),
-            fs: Mounted::new(root),
-            mountpoint: RwLock::new(None),
-            detached: false,
-            flags: AtomicU32::new(0),
-        });
         Vfs {
-            mounts: RwLock::new(alloc::vec![mount]),
-            next_mount_id: AtomicU64::new(2),
+            mounts: MountNs::initial(root),
             special,
             namespace: SleepyMutex::new(()),
         }
     }
 
+    /// The mount namespace the first process starts in.
+    pub fn mounts(&self) -> &Arc<MountNs> {
+        &self.mounts
+    }
+
     /// The root of the root filesystem, for the first [`FsContext`].
     pub fn root(&self) -> Path {
-        let mount = self.mounts.read()[0].clone();
-        Path {
-            dentry: mount.root.clone(),
-            mount,
-        }
-    }
-
-    /// Attaches `fs` on the directory `at`, over whatever is mounted there.
-    pub fn mount(&self, at: &Path, fs: Arc<dyn FileSystem>, flags: MountFlags) -> Result<()> {
-        if !at.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
-        let mount = Arc::new(Mount {
-            id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
-            root: Dentry::root(fs.root()),
-            fs: Mounted::new(fs),
-            mountpoint: RwLock::new(Some(at.clone())),
-            detached: false,
-            flags: AtomicU32::new(flags.0),
-        });
-        self.attach(alloc::vec![mount]);
-        Ok(())
-    }
-
-    /// Puts `new` in the table, on the mount points they have.
-    fn attach(&self, new: Vec<Arc<Mount>>) {
-        let mut mounts = self.mounts.write();
-        for mount in new {
-            if let Some(at) = mount.mountpoint() {
-                at.dentry.count_mount(true);
-            }
-            mounts.push(mount);
-        }
-    }
-
-    /// `MS_BIND`: shows the file or directory `from` at `to` as well, over
-    /// whatever is mounted there. The new mount starts with what the one
-    /// `from` is seen through does not let files do. With `recursive`
-    /// (`MS_REC`) the mounts under `from` show under `to` too. Fails with
-    /// `ENOTDIR` if one is a directory and the other is not.
-    pub fn bind(&self, from: &Path, to: &Path, recursive: bool) -> Result<()> {
-        if from.is_dir() != to.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
-        if from.is_unlinked() || to.is_unlinked() {
-            return Err(Errno::ENOENT);
-        }
-        let copy = |mount: &Arc<Mount>, root: &Arc<Dentry>, at: Path| {
-            Arc::new(Mount {
-                id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
-                fs: mount.fs.clone(),
-                root: root.clone(),
-                mountpoint: RwLock::new(Some(at)),
-                detached: false,
-                flags: AtomicU32::new(mount.flags.load(Ordering::Relaxed)),
-            })
-        };
-        // The copies by what they are of, so that a mount on a copied one
-        // finds the copy to sit on. A mount comes after those it sits on,
-        // but for one moved, so the table is gone over until nothing is
-        // added.
-        let mut copies = alloc::vec![(
-            from.mount.clone(),
-            copy(&from.mount, &from.dentry, to.clone())
-        )];
-        let mut left = match recursive {
-            true => self.mounts.read().clone(),
-            false => Vec::new(),
-        };
-        loop {
-            let before = left.len();
-            left.retain(|mount| {
-                let Some(at) = mount.mountpoint() else {
-                    return false;
-                };
-                let Some((_, below)) = copies.iter().find(|(of, _)| Arc::ptr_eq(of, &at.mount))
-                else {
-                    return true;
-                };
-                if Arc::ptr_eq(&at.mount, &from.mount) && !at.dentry.is_within(&from.dentry) {
-                    return true;
-                }
-                let at = Path {
-                    mount: below.clone(),
-                    dentry: at.dentry,
-                };
-                copies.push((mount.clone(), copy(mount, &mount.root, at)));
-                false
-            });
-            if left.len() == before {
-                break;
-            }
-        }
-        self.attach(copies.into_iter().map(|(_, copy)| copy).collect());
-        Ok(())
-    }
-
-    /// `MS_MOVE`: attaches the mount whose root is `from` on the directory
-    /// `to` instead, on top of whatever is mounted there. Fails with
-    /// `EINVAL` if `from` is not the root of a mount, or is the root of the
-    /// tree, and with `ELOOP` if `to` lies inside the mount it moves.
-    pub fn move_mount(&self, from: &Path, to: &Path) -> Result<()> {
-        if !to.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
-        if !from.is_mount_root() || from.mount.mountpoint().is_none() {
-            return Err(Errno::EINVAL);
-        }
-        let mut at = to.clone();
-        while let Some(below) = at.mount.mountpoint() {
-            if Arc::ptr_eq(&at.mount, &from.mount) {
-                return Err(Errno::ELOOP);
-            }
-            at = below;
-        }
-        if Arc::ptr_eq(&at.mount, &from.mount) {
-            return Err(Errno::ELOOP);
-        }
-        let mut mounts = self.mounts.write();
-        let below = from.mount.mountpoint.write().replace(to.clone());
-        // The moved mount goes on top of the mounts already on `to`.
-        if let Some(index) = mounts
-            .iter()
-            .position(|mount| Arc::ptr_eq(mount, &from.mount))
-        {
-            let mount = mounts.remove(index);
-            mounts.push(mount);
-            if let Some(below) = below {
-                below.dentry.count_mount(false);
-            }
-            to.dentry.count_mount(true);
-        }
-        Ok(())
-    }
-
-    /// `umount2`: takes the mount whose root is `at` out of the tree.
-    /// Fails with `EINVAL` if `at` is no mount's root or is the root of
-    /// the tree, and with `EBUSY` while something else is mounted inside
-    /// it or anything but `at` holds a place in it, such as an open file
-    /// or a working directory. With `detach` (`MNT_DETACH`) it goes out of
-    /// the tree at once, with the mounts inside it, and the filesystem
-    /// learns it is unmounted once the last place in it goes.
-    pub fn unmount(&self, at: Path, detach: bool) -> Result<()> {
-        if !at.is_mount_root() || at.mount.mountpoint().is_none() {
-            return Err(Errno::EINVAL);
-        }
-        let mut mounts = self.mounts.write();
-        let inside = |mount: &Arc<Mount>, outer: &Arc<Mount>| {
-            let mut below = mount.mountpoint();
-            while let Some(path) = below {
-                if Arc::ptr_eq(&path.mount, outer) {
-                    return true;
-                }
-                below = path.mount.mountpoint();
-            }
-            false
-        };
-        let nested: Vec<Arc<Mount>> = mounts
-            .iter()
-            .filter(|mount| inside(mount, &at.mount))
-            .cloned()
-            .collect();
-        if !detach {
-            // The table and `at` hold the mount; anything more is a user.
-            if !nested.is_empty() || Arc::strong_count(&at.mount) > 2 {
-                return Err(Errno::EBUSY);
-            }
-        }
-        mounts.retain(|mount| {
-            let gone =
-                Arc::ptr_eq(mount, &at.mount) || nested.iter().any(|gone| Arc::ptr_eq(gone, mount));
-            if gone {
-                if let Some(below) = mount.mountpoint() {
-                    below.dentry.count_mount(false);
-                }
-            }
-            !gone
-        });
-        drop(mounts);
-        drop(nested);
-        drop(at);
-        // Kept dentries would hold the filesystem's inodes on.
-        crate::dentry::forget_kept();
-        Ok(())
+        self.mounts.root()
     }
 
     /// Lets go of the directory dentries kept for walks, for
@@ -257,61 +70,21 @@ impl Vfs {
     /// The root of `fs` mounted nowhere in the tree, for files the kernel
     /// makes without a name, such as those of `memfd_create`.
     pub fn detached(&self, fs: Arc<dyn FileSystem>) -> Path {
-        let mount = Arc::new(Mount {
-            id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
-            root: Dentry::root(fs.root()),
-            fs: Mounted::new(fs),
-            mountpoint: RwLock::new(None),
-            detached: true,
-            flags: AtomicU32::new((MountFlags::NOSUID | MountFlags::NODEV).0),
-        });
-        Path {
-            dentry: mount.root.clone(),
-            mount,
-        }
+        let root = Dentry::root(fs.root());
+        let flags = MountFlags::NOSUID | MountFlags::NODEV;
+        Mount::new(Mounted::new(fs, UserNs::INITIAL), root, flags, true).root_path()
     }
 
-    /// The root of every mount, in the order they were made.
-    pub fn mount_roots(&self) -> Vec<Path> {
-        self.mounts
-            .read()
-            .iter()
-            .map(|mount| Path {
-                dentry: mount.root.clone(),
-                mount: mount.clone(),
-            })
-            .collect()
+    /// A root of every mount of every namespace.
+    pub fn every_mount(&self) -> Vec<Path> {
+        crate::mount_ns::every_mount()
     }
 
-    /// The location after descending through every mount stacked on `path`.
-    pub(crate) fn cover(&self, mut path: Path) -> Path {
-        loop {
-            if !path.dentry.may_be_mountpoint() {
-                return path;
-            }
-            let covering = self
-                .mounts
-                .read()
-                .iter()
-                .rev()
-                .find(|mount| mount.is_on(&path))
-                .cloned();
-            match covering {
-                Some(mount) => {
-                    path = Path {
-                        dentry: mount.root.clone(),
-                        mount,
-                    }
-                }
-                None => return path,
-            }
-        }
-    }
-
-    /// Whether something is mounted on the file at `path`, whichever mount
-    /// it was seen through.
+    /// Whether something is mounted on the file at `path` in the namespace
+    /// it is seen in, whichever mount it is seen through.
     fn is_mountpoint(&self, path: &Path) -> bool {
         path.dentry.may_be_mountpoint()
+            && path.mount.ns().is_some_and(|ns| ns.mounts_on(&path.dentry))
     }
 
     /// Where a relative `path` starts: the working directory for `AT_FDCWD`,
@@ -337,7 +110,7 @@ impl Vfs {
     }
 
     fn walk<'a>(&'a self, caller: &Caller<'a>) -> Walk<'a> {
-        Walk::new(self, caller.cred, caller.fs.root())
+        Walk::new(caller.cred, caller.fs.root())
     }
 
     fn parent(&self, caller: &Caller, dirfd: i32, path: &[u8]) -> Result<Parent> {
@@ -404,7 +177,7 @@ impl Vfs {
             return Err(Errno::EISDIR);
         }
         let device = matches!(meta.file_type, FileType::CharDevice | FileType::BlockDevice);
-        if device && target.mount_flags().contains(MountFlags::NODEV) {
+        if device && !target.opens_devices() {
             return Err(Errno::EACCES);
         }
         if !created {
@@ -434,7 +207,7 @@ impl Vfs {
             FileType::Fifo => {
                 let ops = self.special.open_fifo(&target, flags)?;
                 // A pipe without a name stays without one.
-                let path = Some(target).filter(|target| !target.mount.detached);
+                let path = Some(target).filter(|target| !target.mount.internal);
                 OpenFile::open_ops(path, access, ops, flags)
             }
             FileType::BlockDevice => {
@@ -471,7 +244,7 @@ impl Vfs {
             }
         }
         match at.dentry.parent() {
-            Some(dentry) => self.cover(Path {
+            Some(dentry) => cover(Path {
                 mount: at.mount,
                 dentry,
             }),
@@ -483,7 +256,7 @@ impl Vfs {
     /// the kernel: no permission is asked and no symlink followed.
     pub fn entry(&self, dir: &Path, name: &[u8]) -> Result<Path> {
         let dentry = dir.dentry.lookup(name)?;
-        Ok(self.cover(Path {
+        Ok(cover(Path {
             mount: dir.mount.clone(),
             dentry,
         }))
@@ -790,6 +563,7 @@ impl Vfs {
             inotify::inode(&**child.inode(), WatchMask::IN_ATTRIB);
         }
         parent.dir.dentry.detach(&child.dentry);
+        unmount_from(&child);
         let event = WatchMask::IN_DELETE | inotify::kind(child.file_type());
         // The watches on a file nobody has open end before the directory's
         // hear that its name is gone.
@@ -926,6 +700,7 @@ impl Vfs {
             (target, _) => {
                 if let Some(target) = target {
                     new.dir.dentry.detach(&target.dentry);
+                    unmount_from(target);
                 }
                 new.dir.dentry.adopt(&source.dentry, new_name);
                 tell_move(&source, from, to, target.as_ref());

@@ -15,7 +15,9 @@ mod ipc;
 mod kcmp;
 mod link;
 mod mm;
+pub(crate) mod mount;
 mod mqueue;
+mod namespace;
 mod net;
 mod numa;
 mod pidfd;
@@ -129,12 +131,22 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::syncfs => attr::syncfs(fd(a0)),
         Sysno::sync_file_range => attr::sync_file_range(fd(a0), a1 as i64, a2 as i64, a3 as u32),
         Sysno::fallocate => attr::fallocate(fd(a0), a1 as u32, a2 as i64, a3 as i64),
-        Sysno::umount2 => attr::umount2(a0, a1 as u32),
+        Sysno::umount2 => mount::umount2(a0, a1 as u32),
         Sysno::statfs => attr::statfs(a0, a1),
         Sysno::fstatfs => attr::fstatfs(fd(a0), a1),
         Sysno::readahead => attr::readahead(fd(a0), a1 as i64, a2),
         Sysno::fadvise64 => attr::fadvise64(fd(a0), a1 as i64, a2 as i64, a3 as u32),
-        Sysno::mount => attr::mount(a0, a1, a2, a3, a4),
+        Sysno::mount => mount::mount(a0, a1, a2, a3, a4),
+        Sysno::pivot_root => mount::pivot_root(a0, a1),
+        Sysno::open_tree => mount::open_tree(a0 as i32, a1, a2 as u32),
+        Sysno::move_mount => mount::move_mount(a0 as i32, a1, a2 as i32, a3, a4 as u32),
+        Sysno::fsopen => mount::fsopen(a0, a1 as u32),
+        Sysno::fsconfig => mount::fsconfig(a0 as i32, a1 as u32, a2, a3, a4 as i32),
+        Sysno::fsmount => mount::fsmount(a0 as i32, a1 as u32, a2),
+        Sysno::fspick => mount::fspick(a0 as i32, a1, a2 as u32),
+        Sysno::mount_setattr => mount::mount_setattr(a0 as i32, a1, a2 as u32, a3, a4),
+        Sysno::unshare => namespace::unshare(a0),
+        Sysno::setns => namespace::setns(a0 as i32, a1),
         Sysno::brk => mm::brk(a0),
         Sysno::mmap => mm::mmap(a0, a1, a2 as u32, a3 as u32, fd(a4), a5),
         Sysno::munmap => mm::munmap(a0, a1),
