@@ -37,6 +37,7 @@ pub(super) const TESTS: &[Test] = &[
     ("held_packets_bounded", held_packets_bounded),
     ("advert_flood", advert_flood),
     ("advert_forever", advert_forever),
+    ("advert_renews_route", advert_renews_route),
     ("martian_sources", martian_sources),
     ("config_on_every_cpu", config_on_every_cpu),
 ];
@@ -412,6 +413,27 @@ fn advert_forever() -> TestResult {
     forget_adverts()?;
     check(present, "a prefix valid forever is not on the link")?;
     check(withdrawn, "a withdrawn prefix is still on the link")
+}
+
+/// An advertisement that only makes a route last longer takes effect.
+fn advert_renews_route() -> TestResult {
+    forget_adverts()?;
+    let index = interface().0.index;
+    let prefix = Ipv6Addr::new(0x2001, 0xdb8, 0xfffe, 0, 0, 0, 0, 0);
+    let ends = || {
+        let config = config::config();
+        let mut routes = config.timed_routes.iter();
+        routes
+            .find(|(route, _)| route.oif == index && route.dst.addr() == prefix)
+            .and_then(|&(_, at)| at)
+    };
+    receive(&advert_frame(1, prefix, 100, false));
+    let first = ends();
+    receive(&advert_frame(1, prefix, 1000, false));
+    let second = ends();
+    forget_adverts()?;
+    check(first.is_some(), "the advertised route does not end")?;
+    check(second > first, "the route ends when it did before")
 }
 
 /// Datagrams that claim to come from this host or from a group are
