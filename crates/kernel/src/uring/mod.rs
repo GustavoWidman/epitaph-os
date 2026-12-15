@@ -186,6 +186,9 @@ pub struct Ring {
     /// submit.
     issuer: IrqSpinLock<Weak<Task>>,
     poller: Option<Arc<Poller>>,
+    /// Whom its requests are made as if not as the thread that submits them:
+    /// that may be the poller of another ring.
+    cred: Option<Arc<Cred>>,
     is_closed: AtomicBool,
     _room: Room,
 }

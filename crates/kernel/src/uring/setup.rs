@@ -103,7 +103,12 @@ impl Ring {
             true => Arc::downgrade(&sched::current()),
             false => Weak::new(),
         };
-        let poller = poller_for(params)?;
+        let (poller, cred) = match poller_for(params)? {
+            None => (None, None),
+            Some((poller, true)) => (Some(poller), None),
+            // What made the poller may have been allowed more.
+            Some((poller, false)) => (Some(poller), Some(current().thread().cred())),
+        };
         let ring = Arc::new(Ring {
             layout,
             rings,
@@ -133,6 +138,7 @@ impl Ring {
             personalities: IrqSpinLock::new(BTreeMap::new()),
             issuer: IrqSpinLock::new(issuer),
             poller,
+            cred,
             is_closed: AtomicBool::new(false),
             _room: room,
         });
@@ -147,9 +153,9 @@ impl Ring {
     }
 }
 
-/// The poller that a ring made with `params` has, and whether the ring that
-/// it names is one.
-fn poller_for(params: &Params) -> Result<Option<Arc<Poller>>> {
+/// The poller that a ring made with `params` has, and whether that was made
+/// for it rather than for the ring that they name.
+fn poller_for(params: &Params) -> Result<Option<(Arc<Poller>, bool)>> {
     let has = |flag: u32| params.flags & flag != 0;
     let other = match has(IORING_SETUP_ATTACH_WQ) {
         false => None,
@@ -164,7 +170,7 @@ fn poller_for(params: &Params) -> Result<Option<Arc<Poller>>> {
     }
     if let Some(other) = other {
         if let Some(poller) = poller::of(&other)? {
-            return Ok(Some(poller));
+            return Ok(Some((poller, false)));
         }
     }
     let cpus = match has(IORING_SETUP_SQ_AFF) {
@@ -177,7 +183,7 @@ fn poller_for(params: &Params) -> Result<Option<Arc<Poller>>> {
             CpuSet(1 << cpu)
         }
     };
-    Poller::start(cpus).map(Some)
+    Ok(Some((Poller::start(cpus)?, true)))
 }
 
 /// The memory of the ring that `file` is, at `offset`, to be mapped; `None` if
