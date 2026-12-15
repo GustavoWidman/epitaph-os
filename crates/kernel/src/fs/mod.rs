@@ -186,7 +186,7 @@ fn next_dev() -> Dev {
 /// swaps. `ENODEV` for a type the kernel does not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
-        b"tmpfs" => Tmpfs::new(next_dev(), Arc::new(WallClock), 0o1777),
+        b"tmpfs" => Tmpfs::mounted(next_dev(), Arc::new(WallClock), options)?,
         b"ramfs" => Tmpfs::named("ramfs", next_dev(), Arc::new(WallClock), 0o755),
         b"sysfs" => sysfs::SysFs::new(),
         b"devpts" => devpts::DevPts::new(next_dev(), options)?,

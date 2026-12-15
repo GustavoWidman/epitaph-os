@@ -5,11 +5,12 @@ use std::fmt::Display;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 
 use cases::fail;
 use cases::identity::expect;
 use cases::net::poll_one;
-use cases::raw::{at, call, text, Sys, EPERM, EROFS};
+use cases::raw::{at, call, text, Sys, EINVAL, EPERM, EROFS};
 
 const MS_RDONLY: u64 = 1;
 const MS_NOEXEC: u64 = 8;
@@ -33,8 +34,19 @@ fn path(name: &str) -> String {
 }
 
 fn mount(source: &str, target: &str, kind: &str, flags: u64) -> Result<u64, i32> {
+    mount_with(source, target, kind, flags, "")
+}
+
+fn mount_with(
+    source: &str,
+    target: &str,
+    kind: &str,
+    flags: u64,
+    options: &str,
+) -> Result<u64, i32> {
     let (source, target, kind) = (text(source), text(target), text(kind));
-    let args = [at(&source), at(&target), at(&kind), flags, 0];
+    let options = text(options);
+    let args = [at(&source), at(&target), at(&kind), flags, at(&options)];
     call(Sys::mount, args)
 }
 
@@ -162,6 +174,35 @@ fn watched() {
     }
 }
 
+/// A tmpfs gives its root the owner and the permissions its options say.
+fn owned() {
+    let place = path("shown");
+    let root = || {
+        let found = must(fs::metadata(&place), "stat");
+        (found.mode() & 0o7777, found.uid(), found.gid())
+    };
+    must(mount("tmpfs", &place, "tmpfs", 0), "a tmpfs");
+    expect(root(), (0o1777, 0, 0), "the root without options");
+    unmount(&place);
+    let options = "mode=0750,uid=12,gid=34,size=1m";
+    must(
+        mount_with("tmpfs", &place, "tmpfs", 0, options),
+        "a tmpfs with options",
+    );
+    expect(root(), (0o750, 12, 34), "the root with options");
+    let shown = must(fs::read_to_string("/proc/mounts"), "/proc/mounts");
+    let line = shown.lines().find(|line| line.contains(&place));
+    let has = |part: &str| line.is_some_and(|line| line.contains(part));
+    if !has("mode=750,uid=12,gid=34") {
+        fail(format!("/proc/mounts shows {line:?}"));
+    }
+    unmount(&place);
+    let wrong = mount_with("tmpfs", &place, "tmpfs", 0, "mode=rwx");
+    expect(wrong, Err(EINVAL), "a mode that is none");
+    let unknown = mount_with("tmpfs", &place, "tmpfs", 0, "colour=red");
+    expect(unknown, Err(EINVAL), "an option tmpfs does not have");
+}
+
 fn main() {
     cases::identity::isolated(|| {
         cases::identity::become_user(1000, 1000, &[]);
@@ -183,6 +224,7 @@ fn main() {
     trees();
     moved_away();
     watched();
+    owned();
     unmount(HERE);
     let _ = fs::remove_dir(HERE);
 }
