@@ -1,7 +1,5 @@
 use abi::{Errno, KernelSigaction, SigaltStack, Siginfo};
 
-use crate::mm::user::AddressSpace;
-
 /// A signal about to be handled: what the signal frame records and where
 /// it goes.
 pub struct SignalDelivery {
@@ -14,6 +12,9 @@ pub struct SignalDelivery {
     /// The top of the alternate signal stack when the frame goes there;
     /// `None` puts it below the interrupted stack pointer.
     pub stack_top: Option<u64>,
+    /// The kernel's own `rt_sigreturn` for the handler to return to, if the
+    /// address space has one.
+    pub sigreturn: Option<u64>,
 }
 
 /// What `rt_sigreturn` found in a signal frame besides the registers.
@@ -58,20 +59,16 @@ pub trait User {
     fn set_context_tls(context: &mut Self::UserContext, tls: u64);
 
     /// Builds the process personality's signal frame for `delivery` on the
-    /// user stack in `space`, saving `frame` and the running task's FPU and
-    /// SIMD registers, and points `frame` at the handler.
+    /// user stack, saving `frame` and the running task's FPU and SIMD
+    /// registers, and points `frame` at the handler.
     fn push_signal_frame(
         frame: &mut Self::TrapFrame,
-        space: &mut AddressSpace,
         delivery: &SignalDelivery,
     ) -> Result<(), Errno>;
 
     /// `rt_sigreturn`: restores `frame` and the FPU and SIMD registers from
     /// the signal frame at the user stack pointer.
-    fn pop_signal_frame(
-        frame: &mut Self::TrapFrame,
-        space: &mut AddressSpace,
-    ) -> Result<SignalReturn, Errno>;
+    fn pop_signal_frame(frame: &mut Self::TrapFrame) -> Result<SignalReturn, Errno>;
 
     /// Restores `frame` and drops to user mode, with this stack empty above
     /// the frame.
