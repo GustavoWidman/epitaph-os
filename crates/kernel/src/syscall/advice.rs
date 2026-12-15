@@ -70,6 +70,15 @@ pub fn madvise(address: u64, len: u64, advice: u32) -> Result {
     advise(&current().thread().mm(), address, len, advice).map(|()| 0)
 }
 
+/// Whether `advice` changes nothing that a program can tell by reading its
+/// memory.
+pub(super) fn is_harmless(advice: u32) -> bool {
+    matches!(
+        Madvise(advice),
+        Madvise::MADV_COLD | Madvise::MADV_PAGEOUT | Madvise::MADV_WILLNEED
+    )
+}
+
 pub(super) fn advise(mm: &Mm, address: u64, len: u64, advice: u32) -> Result<()> {
     let request = Request::decode(advice)?;
     if !address.is_multiple_of(PAGE) {

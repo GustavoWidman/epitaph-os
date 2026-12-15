@@ -17,6 +17,7 @@ mod net;
 mod pidfd;
 mod poll;
 mod process;
+mod remote;
 mod sched;
 mod seccomp;
 mod signal;
@@ -29,7 +30,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use abi::{syscall_return, Errno, Personality, Syscall, Sysno};
 use vfs::Caller;
 
-use self::attr::XattrTarget;
+use self::{attr::XattrTarget, remote::Direction};
 
 use crate::{
     arch::{TrapFrame, UserFrame},
@@ -132,6 +133,13 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::munmap => mm::munmap(a0, a1),
         Sysno::mprotect => mm::mprotect(a0, a1, a2 as u32),
         Sysno::madvise => advice::madvise(a0, a1, a2 as u32),
+        Sysno::process_madvise => remote::process_madvise(fd(a0), a1, a2, a3 as u32, a4 as u32),
+        Sysno::process_vm_readv => {
+            remote::process_vm(a0 as i32, (a1, a2), (a3, a4), a5, Direction::Read)
+        }
+        Sysno::process_vm_writev => {
+            remote::process_vm(a0 as i32, (a1, a2), (a3, a4), a5, Direction::Write)
+        }
         Sysno::pkey_mprotect => mm::pkey_mprotect(a0, a1, a2 as u32, a3 as i32),
         Sysno::pkey_alloc => mm::pkey_alloc(a0, a1),
         Sysno::pkey_free => Err(Errno::EINVAL),

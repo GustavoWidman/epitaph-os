@@ -135,6 +135,12 @@ pub fn pidfd_getfd(fd: i32, theirs: i32, flags: u32) -> Result {
     Ok(current().thread().files().insert(file, true)? as u64)
 }
 
+/// The process that the pidfd `fd` names.
+pub(super) fn process_of(fd: i32) -> Result<Arc<Process>> {
+    let (_, target) = target(fd)?;
+    target.process().cloned()
+}
+
 /// The process `waitid` waits for through the pidfd `fd`, and whether the
 /// descriptor is nonblocking.
 pub(super) fn waited(fd: i32) -> Result<(Arc<Process>, bool)> {
