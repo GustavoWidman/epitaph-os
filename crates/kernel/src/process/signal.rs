@@ -397,12 +397,12 @@ fn generate(
     Ok(())
 }
 
-/// Makes the thread of `task` look at its signals and interrupts its wait.
+/// Makes the thread of `task` look at its signals, whether it waits or runs.
 fn wake(task: &Arc<Task>) {
     task.user()
         .expect("a process's tasks are user tasks")
         .notify();
-    sched::wake(task);
+    sched::interrupt(task);
 }
 
 fn wake_all(process: &Process) {
