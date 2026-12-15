@@ -69,6 +69,16 @@
         # What the store image's disk holds, likewise: nix, and what its
         # tests build with.
         storePrograms = storePaths (p: [ p.nix p.bash p.coreutils ]);
+        # What the apps image's disk holds, likewise.
+        appPrograms = storePaths (p: with p; [
+          bash
+          coreutils
+          git
+          jdk25_headless
+          nodejs
+          postgresql
+          valkey
+        ]);
         # A derivation the hello image's nix builds, from sources and a
         # compiler `cargo xtask` substitutes.
         helloDerivation = system:
@@ -117,6 +127,8 @@
           export EPITAPH_NIX_AARCH64="${nixPrograms "aarch64-linux"}"
           export EPITAPH_STORE_X86_64="${storePrograms "x86_64-linux"}"
           export EPITAPH_STORE_AARCH64="${storePrograms "aarch64-linux"}"
+          export EPITAPH_APPS_X86_64="${appPrograms "x86_64-linux"}"
+          export EPITAPH_APPS_AARCH64="${appPrograms "aarch64-linux"}"
           export EPITAPH_HELLO_X86_64="${helloDerivation "x86_64-linux"}"
           export EPITAPH_HELLO_AARCH64="${helloDerivation "aarch64-linux"}"
           export EPITAPH_LINUX_X86_64="${linuxKernel.x86_64}/bzImage"

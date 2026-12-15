@@ -83,6 +83,14 @@ impl Target {
         }
     }
 
+    /// The variable naming the programs of the apps image.
+    pub(crate) fn apps_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_APPS_X86_64",
+            Self::Aarch64 => "EPITAPH_APPS_AARCH64",
+        }
+    }
+
     /// The variable naming the derivation the hello image builds.
     pub(crate) fn hello_env(self) -> &'static str {
         match self {

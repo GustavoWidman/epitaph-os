@@ -12,6 +12,7 @@ nix develop -c cargo xtask test crash pressure         # power cuts and memory p
 nix develop -c cargo xtask test net --kernel linux     # the network card boot on Linux
 nix develop -c cargo xtask test fsbench --release      # ext4 write timings, only on request
 nix develop -c cargo xtask test fsbench --release --disk nvme
+nix develop -c cargo xtask test apps --release         # databases and language runtimes, only on request
 nix develop -c cargo xtask test services nixos         # the service manager, and NixOS under it
 nix develop -c cargo xtask test nixos nixos-systemd --release  # time to nginx listening, next to systemd
 nix develop -c cargo xtask test user --cpus 1          # only the boots with one CPU
@@ -35,7 +36,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::random_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
-The `fsbench`, `hello` and `nixos-systemd` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
+The `fsbench`, `hello`, `apps` and `nixos-systemd` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 ## What runs
 
@@ -57,6 +58,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | `crash::<writer>-<checker>::<workload>-<n>` | Epitaph, Linux | 4 | Two boots of one disk with a power cut between them; see [crash tests](#crash-tests). |
 | `store` | Epitaph, Linux | 4 | An ext4 root with nix, bash and coreutils from nixpkgs in its store, and the scripts of `userspace/tests/store`, which have nix evaluate, build, substitute and collect garbage. The machine has 2 GiB. |
 | `hello` | Epitaph, Linux | 4 | The store boot's disk with the compiler, the source and the nixpkgs derivation of GNU hello, which nix builds. Only on request. |
+| `apps` | Epitaph, Linux | 4 | An ext4 root with git, node, a JDK, PostgreSQL and Valkey from nixpkgs, and the scripts of `userspace/tests/apps`, which put each to work. The machine has 2 GiB. Only on request. |
 | `fsbench` | Epitaph, Linux | 4 | The disk boot running the timings of `userspace/tests/fsbench`. Only on request. |
 | `services` | Epitaph, Linux | 4 | An initramfs whose `/init` is Epitaph's service manager, with the units of `userspace/tests/services/units`. One of them runs the scripts of `userspace/tests/services`, then the manager stops everything and powers off. |
 | `nixos` | Epitaph, Linux | 4 | The NixOS system of `nixos/` on an ext4 disk, under Epitaph's service manager; see [nixos.md](nixos.md). A service of it runs the scripts of `userspace/tests/nixos` once the system is up. The machine has 2 GiB. |
@@ -220,6 +222,12 @@ The dev shell names the store paths in `EPITAPH_STORE_X86_64` and `EPITAPH_STORE
 `cargo xtask test hello --release` has nix build GNU hello from the derivation nixpkgs has for it: the stdenv unpacks the source, patches and runs `configure`, compiles, links, runs the package's own tests and installs, in some thousands of processes. `hello::build` passes when the program greets and the store path hashes to what the binary cache has for it, so every byte that the kernel moved on the way was right. It prints the time as `bench hello_build`. The boot takes two to four minutes, so it runs only when a filter names it.
 
 `EPITAPH_HELLO_X86_64` and `EPITAPH_HELLO_AARCH64` name the derivations, which entering the dev shell instantiates. Building the disk, `build/<arch>/hello.img`, fetches what they are built from out of the binary cache.
+
+### An apps test
+
+A shell script `userspace/tests/apps/<name>.sh` is the test `apps::<name>`: a program that people run on servers, doing what it is for. It starts with `. /libexec/apps/setup.sh`, which sets `PATH` and `HOME` and gives `fail`, `until_ <command>`, which waits until a command succeeds, and `bench <name> <command>`, which prints its time. `cargo xtask test apps --release --kernel both` compares the two kernels. `apps::java` has eight threads make garbage under each of four collectors, which lean on `madvise`, guard pages and `membarrier`; `apps::node` serves and fetches over HTTP; `apps::valkey` and `apps::postgres` kill a server under load and look for what it had committed once it is back; `apps::git` commits, packs, checks and clones a repository.
+
+The dev shell names the store paths in `EPITAPH_APPS_X86_64` and `EPITAPH_APPS_AARCH64`. With their closure they come to more than a gigabyte, so the disk, `build/<arch>/apps.img`, is built only when a filter names one of these tests.
 
 ### A service manager test
 
