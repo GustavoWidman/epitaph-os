@@ -10,8 +10,8 @@ const MAX_COUNT: usize = 128;
 const MAX_BYTES: usize = 128 << 10;
 
 /// The attributes of one inode, in the `user.`, `trusted.` and `security.`
-/// namespaces; any other, such as an access control list, is refused with
-/// `EOPNOTSUPP`. The methods return what those of [`Inode`](crate::Inode)
+/// namespaces, and its access control lists, which nothing here follows; any
+/// other is refused with `EOPNOTSUPP`. The methods return what those of [`Inode`](crate::Inode)
 /// do.
 #[derive(Debug, Default)]
 pub struct Xattrs(BTreeMap<Vec<u8>, Vec<u8>>);
@@ -67,7 +67,8 @@ impl Xattrs {
 
 fn check_namespace(name: &[u8]) -> Result<()> {
     let namespaces: [&[u8]; 3] = [b"user.", b"trusted.", b"security."];
-    if namespaces.iter().any(|prefix| name.starts_with(prefix)) {
+    let lists: [&[u8]; 2] = [b"system.posix_acl_access", b"system.posix_acl_default"];
+    if namespaces.iter().any(|prefix| name.starts_with(prefix)) || lists.contains(&name) {
         Ok(())
     } else {
         Err(Errno::EOPNOTSUPP)

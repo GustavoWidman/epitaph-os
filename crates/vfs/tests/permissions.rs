@@ -250,7 +250,7 @@ fn extended_attributes_stay_bounded() {
     inode.setxattr(b"trusted.b", b"2", 0).unwrap();
     assert_eq!(inode.listxattr().unwrap(), b"trusted.b\0user.a\0");
     assert_eq!(
-        inode.setxattr(b"system.posix_acl_access", b"", 0),
+        inode.setxattr(b"system.other", b"", 0),
         Err(Errno::EOPNOTSUPP)
     );
     for i in 0..126 {
