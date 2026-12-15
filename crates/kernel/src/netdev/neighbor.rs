@@ -22,7 +22,7 @@ use core::{
 };
 
 use net::{
-    neighbor::{Action, Cache, Config as CacheConfig, Key, Neighbor, Resolve, Update},
+    neighbor::{Action, Cache, Config as CacheConfig, Key, Neighbor, Resolve, State, Update},
     wire::ethernet::Mac,
     Packet,
 };
@@ -241,6 +241,11 @@ pub fn update(
     released
 }
 
+/// The MAC of neighbor `addr` on interface `index` of `net`, if it is known.
+pub fn known(net: &Net, index: u32, addr: IpAddr) -> Option<Mac> {
+    entry(net, index, addr)?.mac
+}
+
 /// Forgets every neighbor of interface `index` of `net`.
 pub fn flush(net: &Net, index: u32) {
     let Some(neighbors) = net.neighbors.get() else {
@@ -277,6 +282,42 @@ pub fn remove(net: &Net, index: u32, addr: IpAddr) -> bool {
     let removed = neighbors.shards[shard_of(key)].lock().cache.remove(key);
     neighbors.changed();
     removed
+}
+
+/// Makes neighbor `addr` on `interface` what an administrator says it is,
+/// and sends what waited for that.
+pub fn set(interface: &Interface, addr: IpAddr, mac: Mac, state: State) {
+    let key = Key {
+        ifindex: interface.index,
+        addr,
+    };
+    let index = shard_of(key);
+    let neighbors = interface.net.neighbors();
+    let waiting = {
+        let mut shard = neighbors.shards[index].lock();
+        let (waiting, _) = shard.cache.set(inet::now(), key, mac, state);
+        rearm(&interface.net, index, &mut shard);
+        waiting
+    };
+    neighbors.changed();
+    for (mac, packet) in waiting {
+        super::ethernet::send(interface, mac, packet);
+    }
+}
+
+/// Asks neighbor `addr` on `interface` for its MAC.
+pub fn probe(interface: &Interface, addr: IpAddr) {
+    super::ethernet::solicit(interface, addr, None);
+}
+
+/// Neighbor `addr` of interface `index` of `net`, if it is known of.
+pub fn entry(net: &Net, index: u32, addr: IpAddr) -> Option<Neighbor> {
+    let key = Key {
+        ifindex: index,
+        addr,
+    };
+    let shard = net.neighbors().shards[shard_of(key)].lock();
+    shard.cache.get(key)
 }
 
 /// Every neighbor in `net`, by interface and address.
@@ -333,10 +374,12 @@ impl Expiry for ShardTimer {
                 }
                 Action::Failed { key, held } => {
                     neighbors.changed();
-                    if let Some(link) = config.link(key.ifindex) {
-                        for _ in held {
+                    let link = config.link(key.ifindex);
+                    for packet in held {
+                        if let Some(link) = link {
                             link.interface.count(Count::SendDropped);
                         }
+                        inet::forward::no_neighbor(net, &config, packet);
                     }
                 }
             }

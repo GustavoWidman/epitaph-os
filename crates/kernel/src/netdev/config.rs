@@ -20,7 +20,11 @@ use core::{
 
 use abi::Errno;
 use net::{
-    route::{self, protocol, scope, table, Insert, Kind as RouteKind, Prefix, Route, Selector},
+    conf::{Shared, Values4, Values6, Whose, V4, V6},
+    route::{
+        self, protocol, rtax, scope, table, Flow, Found, Insert, Kind as RouteKind, NoRoute,
+        Prefix, Route, Rule, Selector,
+    },
     slaac,
     wire::{ethernet::Mac, ndp::RouterAdvert},
 };
@@ -74,6 +78,13 @@ pub struct Link {
     pub promiscuity: u32,
     pub all_multicast: u32,
     pub unicast: u32,
+    /// The index of the bridge it is a port of, zero for none.
+    pub master: u32,
+    /// The number programs tell many links by, `ip link set group`.
+    pub group: u32,
+    /// Its settings under `net.ipv4.conf` and `net.ipv6.conf`.
+    pub conf4: Values4,
+    pub conf6: Values6,
 }
 
 /// What a packet socket asks a link to receive.
@@ -91,6 +102,7 @@ impl PartialEq for Link {
     fn eq(&self, other: &Link) -> bool {
         Arc::ptr_eq(&self.interface, &other.interface)
             && (self.flags, self.mtu) == (other.flags, other.mtu)
+            && (self.master, self.group) == (other.master, other.group)
     }
 }
 
@@ -106,6 +118,10 @@ impl Link {
             promiscuity: 0,
             all_multicast: 0,
             unicast: 0,
+            master: 0,
+            group: 0,
+            conf4: Shared::<Values4>::default().of_new(),
+            conf6: Shared::<Values6>::default().of_new(),
         }
     }
 
@@ -146,6 +162,8 @@ pub struct Address {
     pub ifindex: u32,
     pub addr: IpAddr,
     pub prefix_len: u8,
+    /// The other end of a point-to-point link, which the prefix is then of.
+    pub peer: Option<IpAddr>,
     /// The IPv4 broadcast address.
     pub broadcast: Option<Ipv4Addr>,
     /// The IPv4 label, the interface's name or an alias of it.
@@ -156,6 +174,8 @@ pub struct Address {
     pub flags: u32,
     /// One of [`address_protocol`].
     pub protocol: u8,
+    /// `IFA_RT_PRIORITY`: the metric of the prefix route, zero for the usual.
+    pub metric: u32,
     /// When the address ends, and when it is deprecated; `None` for an
     /// address that lasts.
     pub valid_until: Option<net::Instant>,
@@ -169,11 +189,13 @@ impl Address {
             ifindex,
             addr,
             prefix_len,
+            peer: None,
             broadcast: None,
             label,
             scope: scope_of(addr),
             flags: address_flags::PERMANENT,
             protocol: 0,
+            metric: 0,
             valid_until: None,
             preferred_until: None,
         }
@@ -189,7 +211,8 @@ impl Address {
     }
 
     pub fn prefix(&self) -> Prefix {
-        Prefix::masked(self.addr, self.prefix_len).expect("a valid prefix length")
+        let addr = self.peer.unwrap_or(self.addr);
+        Prefix::masked(addr, self.prefix_len).expect("a valid prefix length")
     }
 
     /// Whether `other` is this address: an interface has an IPv4 address
@@ -197,7 +220,7 @@ impl Address {
     fn same(&self, other: &Address) -> bool {
         self.ifindex == other.ifindex
             && self.addr == other.addr
-            && (self.addr.is_ipv6() || self.prefix_len == other.prefix_len)
+            && (self.addr.is_ipv6() || self.prefix() == other.prefix())
     }
 }
 
@@ -237,6 +260,9 @@ pub enum Change {
     DelAddress(Address),
     NewRoute(Route),
     DelRoute(Route),
+    /// A routing rule, of IPv6 or not.
+    NewRule(bool, Rule),
+    DelRule(bool, Rule),
 }
 
 /// The netlink request that made a change.
@@ -273,18 +299,37 @@ pub struct Config {
     /// primary address of each subnet, then the secondary ones, in the
     /// order added.
     pub addresses: Vec<Address>,
-    pub routes: route::Table,
+    pub routes: route::Tables,
     /// Routes a router advertised, and when they end.
     pub timed_routes: Vec<(Route, Option<net::Instant>)>,
+    /// The neighbors this machine answers for, by interface.
+    pub proxies: Vec<(u32, IpAddr)>,
+    /// The settings of all interfaces and of new ones.
+    pub conf4: Shared<Values4>,
+    pub conf6: Shared<Values6>,
 }
 
 /// Where packets to a destination go, as the route says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Path {
-    pub route: Route,
+    pub kind: RouteKind,
+    /// The interface they leave by: `lo` for this machine.
+    pub oif: u32,
+    pub gateway: Option<IpAddr>,
+    /// The source address the route prefers.
+    pub prefsrc: Option<IpAddr>,
+    /// The route's MTU, or its link's.
     pub mtu: usize,
+    /// The largest segment to tell a TCP peer of, zero for what the MTU
+    /// allows.
+    pub advmss: usize,
+}
+
+impl Path {
     /// The destination is this machine: the packets never leave it.
-    pub local: bool,
+    pub fn is_local(&self) -> bool {
+        self.kind == RouteKind::Local
+    }
 }
 
 impl Config {
@@ -354,66 +399,61 @@ impl Config {
             .unwrap_or(*address)
     }
 
-    /// The route for packets to `dst`, through `oif` when not zero. The
-    /// limited broadcast address goes out as broadcast through the route
-    /// that covers it, as on Linux.
-    pub fn route(&self, dst: IpAddr, oif: u32) -> Option<Route> {
-        let mut route = *self.routes.lookup(dst, (oif != 0).then_some(oif))?;
-        if dst == IpAddr::V4(Ipv4Addr::BROADCAST) {
-            route.kind = RouteKind::Broadcast;
-            route.gateway = None;
-        }
-        Some(route)
-    }
-
     /// Whether `addr` is this machine's: the local table says so.
     pub fn is_local(&self, addr: IpAddr) -> bool {
-        self.routes
-            .lookup(addr, None)
-            .is_some_and(|route| route.kind == RouteKind::Local)
+        self.routes.local(addr, None) == Some(RouteKind::Local)
     }
 
-    /// Where packets to `dst` go: the route, the MTU of its link, and
-    /// whether they stay on this machine.
-    pub fn path(&self, dst: IpAddr, oif: u32) -> Option<Path> {
-        let route = self.route(dst, oif)?;
-        let local = route.kind == RouteKind::Local;
-        let link = self.link(if local { LOOPBACK } else { route.oif });
-        if !link.is_some_and(Link::is_up) {
-            return None;
-        }
-        if !matches!(
-            route.kind,
-            RouteKind::Local | RouteKind::Unicast | RouteKind::Broadcast | RouteKind::Multicast
-        ) {
-            return None;
-        }
-        Some(Path {
-            route,
-            mtu: link.map_or(super::ETHERNET_MTU, |link| link.mtu),
-            local,
+    /// The route `flow` takes. Of several hops, one whose link is up.
+    pub fn find(&self, flow: &Flow) -> Result<Found<'_>, NoRoute> {
+        self.routes
+            .lookup(flow, |oif| self.link(oif).is_some_and(Link::is_up))
+    }
+
+    /// Where the packets of `flow` go. The limited broadcast address goes
+    /// out as broadcast through the route that covers it, as on Linux.
+    #[inline]
+    pub fn path(&self, flow: &Flow) -> Result<Path, NoRoute> {
+        let Found { route, hop } = self.find(flow)?;
+        let (kind, gateway) = if flow.dst == IpAddr::V4(Ipv4Addr::BROADCAST) {
+            (RouteKind::Broadcast, None)
+        } else {
+            (route.kind, hop.gateway)
+        };
+        let oif = match kind {
+            RouteKind::Local => LOOPBACK,
+            RouteKind::Unicast | RouteKind::Broadcast | RouteKind::Multicast => hop.oif,
+            _ => return Err(NoRoute::Network),
+        };
+        let link = self.link(oif).filter(|link| link.is_up());
+        let link = link.ok_or(NoRoute::Network)?;
+        let metrics = route.metrics();
+        Ok(Path {
+            kind,
+            oif,
+            gateway,
+            prefsrc: route.prefsrc,
+            mtu: match metrics[rtax::MTU] {
+                0 => link.mtu,
+                mtu => link.mtu.min(mtu as usize),
+            },
+            advmss: metrics[rtax::ADVMSS] as usize,
         })
     }
 
-    /// The source address for packets to `dst`: the route's preferred
-    /// source, else an address of the route's interface, of the scope
+    /// The source address for packets to `dst` along `path`: the route's
+    /// preferred source, else an address of its interface, of the scope
     /// `dst` needs.
-    pub fn source_for(&self, dst: IpAddr, oif: u32) -> Option<IpAddr> {
-        self.source_along(&self.path(dst, oif)?, dst)
-    }
-
-    /// The source address for packets to `dst` along `path`.
     pub fn source_along(&self, path: &Path, dst: IpAddr) -> Option<IpAddr> {
-        if let Some(source) = path.route.prefsrc {
+        if let Some(source) = path.prefsrc {
             return Some(source);
         }
-        if let (true, IpAddr::V6(v6)) = (path.local, dst) {
+        if let (true, IpAddr::V6(v6)) = (path.is_local(), dst) {
             if !v6.is_multicast() {
                 return Some(dst);
             }
         }
-        let index = if path.local { LOOPBACK } else { path.route.oif };
-        self.select_source(index, dst)
+        self.select_source(path.oif, dst)
     }
 
     /// An address of interface `index` to send to `dst` from, of the same
@@ -501,10 +541,13 @@ impl Draft {
             .ok_or(Errno::ENODEV)
     }
 
-    pub fn add_link(&mut self, link: Link) {
+    pub fn add_link(&mut self, mut link: Link) {
+        link.conf4 = self.config.conf4.of_new();
+        link.conf6 = self.config.conf6.of_new();
         let index = link.index();
         self.config.links.push(link);
         self.config.links.sort_by_key(Link::index);
+        self.resolve_rules();
         self.changes.push(Change::Link(index));
     }
 
@@ -536,9 +579,12 @@ impl Draft {
         for address in addresses {
             self.withdraw(&address);
         }
+        self.config.routes.forget_hops(index);
         self.drop_routes(|route| route.oif == index);
         let at = self.config.links.iter().position(|l| l.index() == index);
         let last = self.config.links.remove(at.ok_or(Errno::ENODEV)?);
+        self.config.proxies.retain(|&(on, _)| on != index);
+        self.resolve_rules();
         self.changes.retain(|change| *change != Change::Link(index));
         self.changes.push(Change::DelLink(last));
         self.effects.push(Effect::ForgetNeighbors(index));
@@ -572,6 +618,56 @@ impl Draft {
         for address in self.config.addresses.iter_mut().filter(own) {
             address.label = name;
         }
+        self.resolve_rules();
+        Ok(())
+    }
+
+    /// Finds the interfaces that rules name again.
+    fn resolve_rules(&mut self) {
+        let links = &self.config.links;
+        for v6 in [false, true] {
+            let rules = self.config.routes.rules_mut(v6);
+            if rules.names_interfaces() {
+                rules.resolve(|name| {
+                    let named = |link: &&Link| link.interface.name.padded() == *name;
+                    links.iter().find(named).map_or(0, Link::index)
+                });
+            }
+        }
+    }
+
+    /// Adds a routing rule.
+    pub fn add_rule(&mut self, v6: bool, rule: Rule) {
+        self.config.routes.rules_mut(v6).add(rule.clone());
+        self.changes.push(Change::NewRule(v6, rule));
+    }
+
+    /// Removes the first routing rule `matches` picks.
+    pub fn delete_rule(
+        &mut self,
+        v6: bool,
+        matches: impl FnMut(&Rule) -> bool,
+    ) -> Result<(), Errno> {
+        let rule = self.config.routes.rules_mut(v6).remove(matches);
+        self.changes
+            .push(Change::DelRule(v6, rule.ok_or(Errno::ENOENT)?));
+        Ok(())
+    }
+
+    /// Answers for neighbor `addr` on link `index`.
+    pub fn add_proxy(&mut self, index: u32, addr: IpAddr) -> Result<(), Errno> {
+        self.link_mut(index)?;
+        if !self.config.proxies.contains(&(index, addr)) {
+            self.config.proxies.push((index, addr));
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn remove_proxy(&mut self, index: u32, addr: IpAddr) -> Result<(), Errno> {
+        let at = self.config.proxies.iter().position(|p| *p == (index, addr));
+        self.config.proxies.remove(at.ok_or(Errno::ENOENT)?);
+        self.dirty = true;
         Ok(())
     }
 
@@ -638,38 +734,116 @@ impl Draft {
                     address.protocol = address_protocol::LOOPBACK;
                     self.insert_address(address);
                 }
-                let mut address =
-                    Address::permanent(index, interface.name, IpAddr::V6(Ipv6Addr::LOCALHOST), 128);
-                address.protocol = address_protocol::LOOPBACK;
-                self.insert_address(address);
             }
-            Kind::Ethernet => {
-                let link_local = IpAddr::V6(slaac::link_local(interface.mac));
-                let mut address = Address::permanent(index, interface.name, link_local, 64);
-                address.protocol = address_protocol::LINK_LOCAL;
-                self.insert_address(address);
-                self.add_kernel_route(Route {
-                    table: table::LOCAL,
-                    dst: Prefix::new(IpAddr::V6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0)), 8)
-                        .expect("a prefix"),
-                    kind: RouteKind::Multicast,
-                    gateway: None,
-                    oif: index,
-                    prefsrc: None,
-                    metric: V6_PREFIX_METRIC,
-                    protocol: protocol::KERNEL,
-                    scope: scope::UNIVERSE,
+            Kind::Ethernet => {}
+        }
+        self.start_v6(link);
+        self.add_routes_of(link);
+    }
+
+    /// Gives `link`, which is up, the IPv6 addresses every interface has,
+    /// unless it has no IPv6 at all.
+    fn start_v6(&mut self, link: &Link) {
+        let index = link.index();
+        let interface = &link.interface;
+        if link.conf6.disabled() {
+            return;
+        }
+        if interface.kind == Kind::Loopback {
+            let localhost = IpAddr::V6(Ipv6Addr::LOCALHOST);
+            let mut address = Address::permanent(index, interface.name, localhost, 128);
+            address.protocol = address_protocol::LOOPBACK;
+            self.insert_address(address);
+            return;
+        }
+        if link.conf6.get(V6::AddrGenMode) == 0 {
+            let link_local = IpAddr::V6(slaac::link_local(interface.mac));
+            let mut address = Address::permanent(index, interface.name, link_local, 64);
+            address.protocol = address_protocol::LINK_LOCAL;
+            self.insert_address(address);
+        }
+        let groups = IpAddr::V6(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0));
+        let groups = Prefix::new(groups, 8).expect("a prefix");
+        self.add_kernel_route(Route {
+            oif: index,
+            metric: V6_PREFIX_METRIC,
+            ..Route::new(table::LOCAL, groups, RouteKind::Multicast)
+        });
+        interface
+            .solicitations
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+        interface
+            .advertised
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+        self.effects.push(Effect::SolicitRouters(interface.clone()));
+    }
+
+    /// Takes every IPv6 address of link `index` away.
+    fn drop_v6_addresses(&mut self, index: u32) {
+        let mut removed = Vec::new();
+        self.config.addresses.retain(|address| {
+            let keep = address.ifindex != index || address.addr.is_ipv4();
+            if !keep {
+                removed.push(*address);
+            }
+            keep
+        });
+        self.changes
+            .extend(removed.into_iter().map(Change::DelAddress));
+    }
+
+    /// Writes a setting of `net.ipv4.conf`.
+    pub fn configure_v4(&mut self, whose: Whose, setting: V4, value: i32) -> Result<(), Errno> {
+        if let Whose::Interface(index) = whose {
+            self.link_mut(index)?;
+        }
+        let links = self.config.links.iter_mut();
+        let links = links.map(|link| (link.interface.index, &mut link.conf4));
+        self.config.conf4.write(whose, setting, value, links);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Writes a setting of `net.ipv6.conf`. An interface loses its IPv6
+    /// addresses and routes with `disable_ipv6`, and gets those every
+    /// interface has back without; a router forgets the routers it heard.
+    pub fn configure_v6(&mut self, whose: Whose, setting: V6, value: i32) -> Result<(), Errno> {
+        if setting == V6::AddrGenMode && !(0..=1).contains(&value) {
+            return Err(Errno::EINVAL);
+        }
+        if let Whose::Interface(index) = whose {
+            self.link_mut(index)?;
+        }
+        let before = self.config.links.clone();
+        let links = self.config.links.iter_mut();
+        let links = links.map(|link| (link.interface.index, &mut link.conf6));
+        self.config.conf6.write(whose, setting, value, links);
+        self.dirty = true;
+        for old in before {
+            let index = old.index();
+            let link = self.link_mut(index)?.clone();
+            match (old.conf6.disabled(), link.conf6.disabled()) {
+                (false, true) => {
+                    self.drop_v6_addresses(index);
+                    self.drop_routes(|route| route.dst.addr().is_ipv6() && route.passes(index));
+                }
+                (true, false) if link.is_up() => {
+                    self.start_v6(&link);
+                    self.add_routes_of(&link);
+                }
+                _ => {}
+            }
+            if old.conf6.hears_routers() && !link.conf6.hears_routers() {
+                self.drop_routes(|route| {
+                    route.protocol == protocol::RA && route.oif == index && route.dst.is_empty()
                 });
-                interface
-                    .solicitations
-                    .store(0, core::sync::atomic::Ordering::Relaxed);
-                interface
-                    .advertised
-                    .store(false, core::sync::atomic::Ordering::Relaxed);
-                self.effects.push(Effect::SolicitRouters(interface.clone()));
             }
         }
-        let addresses: Vec<Address> = self.config.addresses_of(index).copied().collect();
+        Ok(())
+    }
+
+    fn add_routes_of(&mut self, link: &Link) {
+        let addresses: Vec<Address> = self.config.addresses_of(link.index()).copied().collect();
         for address in addresses {
             self.add_address_routes(link, &address);
         }
@@ -718,14 +892,7 @@ impl Draft {
 
     /// Drops every route `gone` picks.
     fn drop_routes(&mut self, gone: impl Fn(&Route) -> bool) {
-        let mut dropped = Vec::new();
-        self.config.routes.retain(|route| {
-            let gone = gone(route);
-            if gone {
-                dropped.push(*route);
-            }
-            !gone
-        });
+        let dropped = self.config.routes.remove_where(&gone);
         self.config.timed_routes.retain(|(route, _)| !gone(route));
         self.changes
             .extend(dropped.into_iter().map(Change::DelRoute));
@@ -735,20 +902,17 @@ impl Draft {
     /// routes: they still name this machine.
     fn bring_down(&mut self, link: &Link) {
         let index = link.index();
+        let up: Vec<u32> = (self.config.links.iter())
+            .filter(|link| link.is_up() && link.index() != index)
+            .map(Link::index)
+            .collect();
         self.drop_routes(|route| {
             let own = route.kind == RouteKind::Local && route.dst.addr().is_ipv4();
-            route.oif == index && !own
+            // A route with another way stays while that way is open.
+            let others = route.several().iter().any(|hop| up.contains(&hop.oif));
+            route.passes(index) && !own && !others
         });
-        let mut removed = Vec::new();
-        self.config.addresses.retain(|address| {
-            let keep = address.ifindex != index || address.addr.is_ipv4();
-            if !keep {
-                removed.push(*address);
-            }
-            keep
-        });
-        self.changes
-            .extend(removed.into_iter().map(Change::DelAddress));
+        self.drop_v6_addresses(index);
         self.effects.push(Effect::ForgetNeighbors(index));
     }
 
@@ -773,6 +937,9 @@ impl Draft {
             .link(address.ifindex)
             .ok_or(Errno::ENODEV)?
             .clone();
+        if address.addr.is_ipv6() && link.conf6.disabled() {
+            return Err(Errno::EACCES);
+        }
         if self.config.addresses.iter().any(|a| a.same(&address)) {
             return Err(Errno::EEXIST);
         }
@@ -876,21 +1043,21 @@ impl Draft {
 
     /// Adds `route` as `RTM_NEWROUTE` with `flags` would.
     pub fn add_route(&mut self, route: Route, flags: Insert) -> Result<(), Errno> {
-        self.config
+        let inserted = self
+            .config
             .routes
             .insert(route, flags)
             .map_err(|err| match err {
                 route::Error::Exists => Errno::EEXIST,
                 route::Error::NotFound => Errno::ENOENT,
+                route::Error::Full => Errno::ENOSPC,
             })?;
-        self.changes.push(Change::NewRoute(route));
+        self.changes.extend(inserted.map(Change::NewRoute));
         Ok(())
     }
 
     fn add_kernel_route(&mut self, route: Route) {
-        if self.config.routes.insert(route, Insert::ADD).is_ok() {
-            self.changes.push(Change::NewRoute(route));
-        }
+        let _ = self.add_route(route, Insert::ADD);
     }
 
     /// Deletes the first route `selector` matches: `ESRCH` if none does.
@@ -903,7 +1070,7 @@ impl Draft {
         self.config
             .timed_routes
             .retain(|(timed, _)| *timed != route);
-        self.changes.push(Change::DelRoute(route));
+        self.changes.push(Change::DelRoute(route.clone()));
         Ok(route)
     }
 
@@ -921,21 +1088,24 @@ impl Draft {
         let Some(link) = self.config.link(index).cloned() else {
             return;
         };
-        if !link.is_up() {
+        if !link.is_up() || !link.conf6.hears_routers() {
             return;
         }
+        let on = |setting| link.conf6.get(setting) != 0;
+        let any = Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("a prefix");
         let default = Route {
-            table: table::MAIN,
-            dst: Prefix::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0).expect("a prefix"),
-            kind: RouteKind::Unicast,
             gateway: Some(IpAddr::V6(router)),
             oif: index,
-            prefsrc: None,
             metric: V6_ROUTER_METRIC,
             protocol: protocol::RA,
-            scope: scope::UNIVERSE,
+            ..Route::new(table::MAIN, any, RouteKind::Unicast)
         };
-        self.set_timed_route(default, u32::from(advert.lifetime), now);
+        if on(V6::AcceptRaDefrtr) {
+            self.set_timed_route(default, u32::from(advert.lifetime), now);
+        }
+        if !on(V6::AcceptRaPinfo) {
+            return;
+        }
         for prefix in &advert.prefixes {
             let addr = IpAddr::V6(prefix.prefix);
             if prefix.prefix.is_multicast() || scope_of(addr) == scope::LINK || prefix.len > 128 {
@@ -947,22 +1117,17 @@ impl Draft {
             let valid = until(now, prefix.valid);
             if prefix.on_link {
                 let route = Route {
-                    table: table::MAIN,
-                    dst,
-                    kind: RouteKind::Unicast,
-                    gateway: None,
                     oif: index,
-                    prefsrc: None,
                     metric: V6_PREFIX_METRIC,
-                    protocol: protocol::KERNEL,
-                    scope: scope::UNIVERSE,
+                    ..Route::new(table::MAIN, dst, RouteKind::Unicast)
                 };
                 self.set_timed_route(route, prefix.valid, now);
                 if prefix.valid == 0 {
                     continue;
                 }
             }
-            let Some(formed) = slaac::from_prefix(prefix, link.interface.mac) else {
+            let formed = slaac::from_prefix(prefix, link.interface.mac);
+            let Some(formed) = formed.filter(|_| on(V6::Autoconf)) else {
                 continue;
             };
             let formed = IpAddr::V6(formed);
@@ -994,21 +1159,27 @@ impl Draft {
                     continue;
                 }
                 let address = Address {
-                    ifindex: index,
-                    addr: formed,
-                    prefix_len: prefix.len,
-                    broadcast: None,
-                    label: link.interface.name,
-                    scope: scope_of(formed),
                     flags: 0,
                     protocol: address_protocol::ROUTER,
                     valid_until: valid,
                     preferred_until: preferred,
+                    ..Address::permanent(index, link.interface.name, formed, prefix.len)
                 };
                 let address = self.insert_address(address);
                 self.add_address_routes(&link, &address);
             }
         }
+    }
+
+    /// Ends `route`, which is in the table, `after` as many seconds.
+    pub fn set_route_end(&mut self, route: Route, after: Option<u32>, now: net::Instant) {
+        self.config
+            .timed_routes
+            .retain(|(timed, _)| *timed != route);
+        if let Some(seconds) = after {
+            self.config.timed_routes.push((route, until(now, seconds)));
+        }
+        self.dirty = true;
     }
 
     /// Puts an advertised `route` in the table for `seconds` from `now`, for
@@ -1022,7 +1193,7 @@ impl Draft {
         self.config
             .timed_routes
             .retain(|(timed, _)| !selector.matches(timed));
-        let present = self.config.routes.iter().any(|r| selector.matches(r));
+        let present = !self.config.routes.list(|r| selector.matches(r)).is_empty();
         if seconds == 0 {
             if present {
                 let _ = self.delete_route(&selector);
@@ -1034,7 +1205,7 @@ impl Draft {
             if learned.filter(|(r, _)| r.oif == route.oif).count() >= MAX_ADVERTISED_ROUTES {
                 return;
             }
-            self.add_kernel_route(route);
+            self.add_kernel_route(route.clone());
         }
         self.config.timed_routes.push((route, until(now, seconds)));
         self.dirty = true;
@@ -1067,7 +1238,7 @@ impl Draft {
             .timed_routes
             .iter()
             .filter(|(_, until)| until.is_some_and(|until| until <= now))
-            .map(|&(route, _)| route)
+            .map(|(route, _)| route.clone())
             .collect();
         for route in ended {
             self.set_timed_route(route, 0, now);
@@ -1118,15 +1289,9 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
     let prefix_route = address.flags & address_flags::NOPREFIXROUTE == 0
         && address.protocol != address_protocol::ROUTER;
     let base = Route {
-        table: table::LOCAL,
-        dst: host(address.addr),
-        kind: RouteKind::Local,
-        gateway: None,
         oif: link.index(),
-        prefsrc: None,
-        metric: 0,
-        protocol: protocol::KERNEL,
         scope: scope::HOST,
+        ..Route::new(table::LOCAL, host(address.addr), RouteKind::Local)
     };
     match address.addr {
         IpAddr::V4(_) => {
@@ -1134,7 +1299,7 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
                 prefsrc: Some(config.primary_of(address).addr),
                 ..base
             };
-            let mut routes = vec![base];
+            let mut routes = vec![base.clone()];
             if !up {
                 return routes;
             }
@@ -1142,18 +1307,20 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
                 dst: host(IpAddr::V4(addr)),
                 kind: RouteKind::Broadcast,
                 scope: scope::LINK,
-                ..base
+                ..base.clone()
             };
             let own = address.broadcast.filter(|b| *b != Ipv4Addr::BROADCAST);
             routes.extend(own.map(broadcast));
             // 0.0.0.0/8 is no subnet, and a host address is its own.
             let zero = matches!(prefix.addr(), IpAddr::V4(v4) if v4.octets()[0] == 0);
             let subnet = !zero && address.flags & address_flags::SECONDARY == 0;
-            if subnet && prefix_route && address.prefix_len < 32 {
+            let metric = address.metric;
+            if subnet && prefix_route && prefix != host(address.addr) {
                 routes.push(if loopback {
                     Route {
                         dst: prefix,
-                        ..base
+                        metric,
+                        ..base.clone()
                     }
                 } else {
                     Route {
@@ -1161,7 +1328,8 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
                         dst: prefix,
                         kind: RouteKind::Unicast,
                         scope: scope::LINK,
-                        ..base
+                        metric,
+                        ..base.clone()
                     }
                 });
             }
@@ -1177,16 +1345,23 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
                 scope: scope::UNIVERSE,
                 ..base
             };
-            let mut routes = vec![base];
-            if prefix_route {
-                routes.push(Route {
-                    table: table::MAIN,
-                    dst: prefix,
-                    kind: RouteKind::Unicast,
-                    metric: V6_PREFIX_METRIC,
-                    ..base
-                });
-            }
+            let mut routes = vec![base.clone()];
+            let own = Prefix::masked(address.addr, address.prefix_len).filter(|_| prefix_route);
+            let metric = match address.metric {
+                0 => V6_PREFIX_METRIC,
+                metric => metric,
+            };
+            routes.extend(
+                own.into_iter()
+                    .chain(address.peer.map(host))
+                    .map(|dst| Route {
+                        table: table::MAIN,
+                        dst,
+                        kind: RouteKind::Unicast,
+                        metric,
+                        ..base.clone()
+                    }),
+            );
             routes
         }
     }
@@ -1201,14 +1376,19 @@ pub struct Current {
 }
 
 impl Net {
-    /// Publishes the first configuration, with `lo` down.
-    pub(super) fn start(&self, lo: Link) {
-        let config = Config {
+    /// Publishes the first configuration, with `lo` down. It has the IPv4
+    /// settings of the first namespace, and the IPv6 ones every first one
+    /// starts with, as on Linux.
+    pub(super) fn start(&self, mut lo: Link) {
+        let first = Net::INITIAL.config();
+        let mut config = Config {
             generation: 1,
-            links: vec![lo],
             last_index: LOOPBACK,
+            conf4: first.conf4,
             ..Config::default()
         };
+        lo.conf4 = config.conf4.of_new();
+        config.links.push(lo);
         self.config.published.lock().publish(config);
     }
 
@@ -1232,16 +1412,19 @@ impl Net {
 
     /// Changes the configuration through `edit`, which builds the next one
     /// from the current one. When it fails, nothing changes.
-    pub fn change<T>(&self, edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T, Errno> {
+    pub fn change<T, E: From<Errno>>(
+        &self,
+        edit: impl FnOnce(&mut Draft) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.change_from(None, edit)
     }
 
     /// [`Net::change`] for the netlink request `origin`.
-    pub fn change_from<T>(
+    pub fn change_from<T, E: From<Errno>>(
         &self,
         origin: Option<Origin>,
-        edit: impl FnOnce(&mut Draft) -> Result<T, Errno>,
-    ) -> Result<T, Errno> {
+        edit: impl FnOnce(&mut Draft) -> Result<T, E>,
+    ) -> Result<T, E> {
         let (result, effects, deadline) = {
             let mut published = self.config.published.lock();
             let current = published.current().ok_or(Errno::ENODEV)?;
@@ -1257,6 +1440,16 @@ impl Net {
             }
             draft.config.generation += 1;
             let deadline = draft.config.next_deadline();
+            let routes = |change: &Change| {
+                use Change::*;
+                matches!(
+                    change,
+                    NewRoute(_) | DelRoute(_) | NewRule(..) | DelRule(..)
+                )
+            };
+            if draft.changes.iter().any(routes) {
+                inet::routes_changed(self);
+            }
             published.publish(draft.config);
             if let Some(config) = published.current() {
                 announce(self, config, &draft.changes, origin);
@@ -1329,7 +1522,7 @@ impl Expiry for Expiration {
         }
         let _ = self.0.change(|draft| {
             draft.expire(inet::now());
-            Ok(())
+            Ok::<_, Errno>(())
         });
     }
 }

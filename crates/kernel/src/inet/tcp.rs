@@ -23,8 +23,8 @@ use core::{
 
 use abi::{Errno, Ioctl};
 use net::{
-    ip::Datagram,
-    tcp::{self, Config, Connection, Events, Segment, State as TcpState},
+    ip::{self, Datagram},
+    tcp::{self, Config, Connection, Events, Segment, Seq, State as TcpState},
     wire::tcp::Flags,
     Bytes,
 };
@@ -158,6 +158,7 @@ impl Options {
     fn config(&self, path: Path) -> Config {
         Config {
             mtu: path.mtu,
+            advmss: path.advmss,
             send_buffer: self.common.send_buffer.unwrap_or(tcp::DEFAULT_SEND_BUFFER),
             receive_buffer: self
                 .common
@@ -226,8 +227,10 @@ impl State {
     /// What sends the connection's packets.
     fn sender(&self) -> Sender {
         Sender {
-            device: self.options.common.device,
             local: self.local_path,
+            device: self.options.common.device,
+            mark: self.options.common.mark,
+            uid: self.options.common.uid,
         }
     }
 }
@@ -433,7 +436,9 @@ impl TcpSocket {
             },
             Phase::Idle => {}
         }
-        let path = super::path(&self.net, remote.ip(), state.options.common.device)?;
+        let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
+        let flow = state.options.common.flow(ip::TCP, bound, remote);
+        let path = super::path(&self.net, flow)?;
         state.local_path = path.local;
         let tables = &self.net.inet;
         if let Some(key) = state.hashed.take() {
@@ -906,6 +911,7 @@ impl TcpSocket {
             if let Phase::Connected(connection) = &mut state.phase {
                 let config = options.config(Path {
                     mtu: connection.config.mtu,
+                    advmss: connection.config.advmss,
                     local: sender.local,
                     broadcast: false,
                     source: None,
@@ -1205,7 +1211,8 @@ impl TcpSocket {
             if listen.queue.len() > listen.backlog || listen.half_open >= MAX_HALF_OPEN {
                 return;
             }
-            let Ok(path) = super::path(&self.net, remote.ip(), options.common.device) else {
+            let flow = options.common.flow(ip::TCP, local, remote);
+            let Ok(path) = super::path(&self.net, flow) else {
                 return;
             };
             listen.half_open += 1;
@@ -1419,6 +1426,57 @@ impl Arrived<'_> {
         let range = self.datagram.upper..self.datagram.end;
         filter.keep_datagram(self.net, self.datagram, range, self.index)
     }
+}
+
+/// Hands an ICMP error about the segment a connection of `net` sent to it.
+fn told(
+    key: Key,
+    out: &mut Queue,
+    tell: impl FnOnce(&mut Connection, &mut super::From) -> Events,
+) -> bool {
+    let Some(socket) = out.net.inet.connections.find(key) else {
+        return false;
+    };
+    let after = {
+        let mut state = socket.state.lock();
+        let sender = state.sender();
+        let Phase::Connected(connection) = &mut state.phase else {
+            return false;
+        };
+        let events = tell(connection, &mut out.from(sender));
+        socket.arm(&mut state);
+        socket.after(&mut state, events)
+    };
+    socket.finish(after);
+    true
+}
+
+/// The segment at `sequence` from `local` to `remote` did not get there.
+pub fn failed(key: Key, sequence: u32, error: Errno, out: &mut Queue) {
+    let error = match error {
+        Errno::ECONNREFUSED | Errno::ENOPROTOOPT => tcp::Error::Refused,
+        Errno::ENETUNREACH => tcp::Error::NoRoute,
+        Errno::EACCES => tcp::Error::Forbidden,
+        _ => tcp::Error::NoHost,
+    };
+    told(key, out, |connection, _| {
+        connection.unreachable(Seq(sequence), error)
+    });
+}
+
+/// The segment at `sequence` is too big for a path that takes `mtu` bytes.
+/// Whether the connection can have sent it.
+pub fn too_big(key: Key, sequence: u32, mtu: usize, out: &mut Queue) -> bool {
+    let mut sent = false;
+    told(key, out, |connection, out| {
+        let seq = Seq(sequence);
+        sent = connection.has_sent(seq);
+        if connection.path_mtu(seq, mtu) {
+            connection.output(now(), out);
+        }
+        Events::NONE
+    });
+    sent
 }
 
 /// A segment arriving for TCP on interface `index`.

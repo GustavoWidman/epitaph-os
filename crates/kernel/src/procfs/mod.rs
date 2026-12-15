@@ -6,6 +6,7 @@
 //! `/proc/self` is a link whose target is the caller's pid. An opening of a
 //! file reads one text of it from the start to the end, see [`Text`].
 
+mod conf;
 mod memory;
 pub mod mounts;
 mod pid;
@@ -31,6 +32,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ::cgroup::number;
 use abi::{Errno, Timespec};
 use cred::{Capability, NsKind};
+use net::conf::Whose;
 use vfs::{
     inotify::Identity, Access, Cred, Dev, DirEntry, FileOps, FileSystem, FileType, Inode, Metadata,
     NewNode, OpenFile, Path, PollEvents, PollHead, Result, SetAttr,
@@ -107,6 +109,9 @@ enum Dir {
     Namespaces(Pid),
     /// What the process sees of the network.
     Net(Pid),
+    /// `/proc/sys/net/ipv4/conf` and the one of IPv6, and what is in it.
+    Confs(conf::Family),
+    Conf(conf::Family, Whose),
 }
 
 /// What a write to a control file does with the bytes written.
@@ -147,6 +152,8 @@ enum File {
     /// The file at this place in [`system::NET`].
     Net(Pid, usize),
     FdInfo(Pid, i32),
+    /// The setting at this place among those of its family.
+    Conf(conf::Family, Whose, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +190,7 @@ enum Entry {
     NetSetting(fn(&Net) -> String, NetControl),
     Limit(NsKind),
     Dir(&'static Table),
+    Confs(conf::Family),
 }
 
 impl Table {
@@ -217,6 +225,7 @@ impl Table {
                 ino: (self.id << 8) | (index as u64 + 1),
             }),
             Entry::Dir(table) => Node::Dir(Dir::Table(table)),
+            Entry::Confs(family) => Node::Dir(Dir::Confs(family)),
         }
     }
 }
@@ -293,6 +302,9 @@ impl Node {
                 | File::Limit { ino, .. }
                 | File::NetSetting { ino, .. },
             ) => ino,
+            Node::Dir(Dir::Confs(family)) => conf::ino(family, None, 0),
+            Node::Dir(Dir::Conf(family, whose)) => conf::ino(family, Some(whose), 0),
+            Node::File(File::Conf(family, whose, at)) => conf::ino(family, Some(whose), at + 1),
             Node::Dir(Dir::Pid(pid)) => pid_ino(pid, 1),
             Node::Dir(Dir::Fds(pid)) => pid_ino(pid, 2),
             Node::Dir(Dir::FdInfos(pid)) => pid_ino(pid, 3),
@@ -313,7 +325,12 @@ impl Node {
     fn writable(self) -> bool {
         match self {
             Node::File(File::System { write, .. }) => write.is_some(),
-            Node::File(File::Trigger { .. } | File::Limit { .. } | File::NetSetting { .. }) => true,
+            Node::File(
+                File::Trigger { .. }
+                | File::Limit { .. }
+                | File::NetSetting { .. }
+                | File::Conf(..),
+            ) => true,
             Node::File(File::Pid(_, file)) => pid::writable(file),
             _ => false,
         }
@@ -328,6 +345,7 @@ impl Node {
                 Ok(format!("{limit}\n").into_bytes())
             }
             Node::File(File::NetSetting { text, .. }) => Ok(text(&Net::current()).into_bytes()),
+            Node::File(File::Conf(family, whose, at)) => conf::read(family, whose, at),
             Node::File(File::Net(pid, index)) => {
                 let (net, text) = (pid::net(pid)?, system::NET[index].1);
                 Ok(text(&net).into_bytes())
@@ -404,7 +422,9 @@ impl Inode for ProcInode {
                 self.process.as_ref().is_some_and(|it| it.ptr_eq(&caller))
             }
             Node::File(File::Limit { .. }) => process::cred().capable_here(Capability::SysResource),
-            Node::File(File::NetSetting { .. }) => Net::current().allows(Capability::NetAdmin),
+            Node::File(File::NetSetting { .. } | File::Conf(..)) => {
+                Net::current().allows(Capability::NetAdmin)
+            }
             _ => false,
         }
     }
@@ -415,9 +435,13 @@ impl Inode for ProcInode {
     /// there is none of that name.
     fn withholds(&self, access: Access) -> bool {
         match self.node {
-            Node::Dir(Dir::Table(_)) => !access.contains(Access::EXEC),
+            Node::Dir(Dir::Table(_) | Dir::Confs(_) | Dir::Conf(..)) => {
+                !access.contains(Access::EXEC)
+            }
             Node::File(File::System { .. } | File::Trigger { .. }) => process::cred().euid != 0,
-            Node::File(File::Limit { .. } | File::NetSetting { .. }) => !self.grants(access),
+            Node::File(File::Limit { .. } | File::NetSetting { .. } | File::Conf(..)) => {
+                !self.grants(access)
+            }
             _ => false,
         }
     }
@@ -491,6 +515,10 @@ impl Inode for ProcInode {
                 }
             },
             Node::Dir(Dir::Table(table)) => table_entry(table, name)?,
+            Node::Dir(Dir::Confs(family)) => Node::Dir(Dir::Conf(family, conf::find(name)?)),
+            Node::Dir(Dir::Conf(family, whose)) => {
+                Node::File(File::Conf(family, whose, family.setting(name)?))
+            }
             Node::Dir(Dir::Pid(pid)) => pid::lookup(pid, Scope::Process, name)?,
             Node::Dir(Dir::Thread(tid)) => pid::lookup(tid, Scope::Thread, name)?,
             Node::Dir(Dir::Tasks(pid)) => {
@@ -560,6 +588,16 @@ impl Inode for ProcInode {
                 }
             }
             Node::Dir(Dir::Table(table)) => entries.extend(table_entries(table)),
+            Node::Dir(Dir::Confs(family)) => {
+                let named = |(name, whose)| (name, Node::Dir(Dir::Conf(family, whose)));
+                entries.extend(conf::all().into_iter().map(named));
+            }
+            Node::Dir(Dir::Conf(family, whose)) => {
+                for (at, name) in family.settings().enumerate() {
+                    let node = Node::File(File::Conf(family, whose, at));
+                    entries.push((name.as_bytes().to_vec(), node));
+                }
+            }
             Node::Dir(Dir::Pid(pid)) => entries.extend(pid::entries(pid, Scope::Process)),
             Node::Dir(Dir::Thread(tid)) => entries.extend(pid::entries(tid, Scope::Thread)),
             Node::Dir(Dir::Tasks(pid)) => {
@@ -694,6 +732,7 @@ impl FileOps for Opened {
             })
             | Node::File(File::Trigger { write, .. }) => write(buf)?,
             Node::File(File::NetSetting { write, .. }) => write(&Net::current(), buf)?,
+            Node::File(File::Conf(family, whose, at)) => conf::write(family, whose, at, buf)?,
             Node::File(File::Limit { kind, .. }) => {
                 let limit = number::int(number::trimmed(buf)?)?;
                 let limit = u32::try_from(limit).map_err(|_| Errno::EINVAL)?;

@@ -39,8 +39,10 @@ pub const MIN_RECEIVE_BUFFER: usize = 2304;
 /// What a connection lets a program change.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// The MTU of the link the connection runs over.
+    /// The largest packet the path to the peer takes.
     pub mtu: usize,
+    /// The MSS to offer to the peer, zero for what `mtu` allows.
+    pub advmss: usize,
     pub send_buffer: usize,
     pub receive_buffer: usize,
     /// `TCP_NODELAY`: no Nagle.
@@ -70,6 +72,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             mtu: 1500,
+            advmss: 0,
             send_buffer: DEFAULT_SEND_BUFFER,
             receive_buffer: DEFAULT_RECEIVE_BUFFER,
             nodelay: false,
@@ -135,6 +138,12 @@ pub enum Error {
     Reset,
     /// Retransmissions or keepalive probes went unanswered: `ETIMEDOUT`.
     TimedOut,
+    /// A router knows no way to the peer: `ENETUNREACH`, or the peer is not
+    /// where it should be: `EHOSTUNREACH`.
+    NoRoute,
+    NoHost,
+    /// A router forbids it: `EACCES`.
+    Forbidden,
 }
 
 /// What a call changed that the socket's waiters may care about.
@@ -261,6 +270,7 @@ pub fn reset_for(
             src: local.ip(),
             dst: remote.ip(),
             ttl: 64,
+            dont_fragment: true,
             tos: 0,
             offload,
         },

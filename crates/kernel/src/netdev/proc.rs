@@ -1,6 +1,5 @@
 //! The text of the `/proc/net` files about interfaces, routes and
-//! neighbors, in Linux's formats, and of the forwarding switches in
-//! `/proc/sys/net`, which read 0: Epitaph forwards nothing.
+//! neighbors, in Linux's formats.
 
 use alloc::string::String;
 use core::{
@@ -89,13 +88,11 @@ pub fn route(net: &Net) -> String {
         &mut out,
         "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT",
     );
-    for route in config.routes.iter() {
+    for route in config.routes.list(|route| route.table == table::MAIN) {
         let IpAddr::V4(dst) = route.dst.addr() else {
             continue;
         };
-        if route.table != table::MAIN
-            || matches!(route.kind, RouteKind::Broadcast | RouteKind::Multicast)
-        {
+        if matches!(route.kind, RouteKind::Broadcast | RouteKind::Multicast) {
             continue;
         }
         let gateway = match route.gateway {
@@ -204,7 +201,7 @@ pub fn if_inet6(net: &Net) -> String {
 pub fn ipv6_route(net: &Net) -> String {
     let config = net.config();
     let mut out = String::new();
-    for route in config.routes.iter() {
+    for route in config.routes.list(|route| route.dst.addr().is_ipv6()) {
         let IpAddr::V6(dst) = route.dst.addr() else {
             continue;
         };
@@ -224,7 +221,7 @@ pub fn ipv6_route(net: &Net) -> String {
                 flags |= RTF_ADDRCONF | RTF_DEFAULT;
             }
         }
-        let ends = |&(timed, until): &(Route, Option<_>)| timed == *route && until.is_some();
+        let ends = |(timed, until): &(Route, Option<_>)| timed == route && until.is_some();
         if config.timed_routes.iter().any(ends) {
             flags |= RTF_EXPIRES;
         }
@@ -246,10 +243,4 @@ pub fn ipv6_route(net: &Net) -> String {
         );
     }
     out
-}
-
-/// `/proc/sys/net/ipv4/ip_forward` and
-/// `/proc/sys/net/ipv6/conf/all/forwarding`.
-pub fn forwarding() -> String {
-    String::from("0\n")
 }

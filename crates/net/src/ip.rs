@@ -9,6 +9,7 @@ use core::{
 use crate::{
     bytes::{Checksum, Packet, Payload, View, HEAD},
     checksum::Sum,
+    route::Flow,
     wire::{be16, icmp, ipv4, ipv6, protocol, tcp, udp, Malformed, Result},
 };
 
@@ -73,7 +74,52 @@ pub fn parse(packet: Packet) -> Result<Datagram> {
     }
 }
 
+/// The part of the type of service that chooses a route: the rest marks
+/// congestion.
+const DSCP: u8 = 0xfc;
+
+/// What the route of `packet`, which this machine built, depends on.
+pub fn flow(packet: &Packet) -> Option<Flow> {
+    let front = packet.front();
+    let mut flow;
+    let upper;
+    if front.first()? >> 4 == 4 {
+        let header = ipv4::Header::parse_unchecked(front, packet.len()).ok()?;
+        flow = Flow::to(header.dst.into());
+        flow.src = Some(header.src.into());
+        flow.tos = header.tos & DSCP;
+        flow.protocol = header.protocol;
+        upper = (!header.is_fragment()).then_some(header.header_len);
+    } else {
+        let header = ipv6::Header::parse(front, packet.len()).ok()?;
+        flow = Flow::to(header.dst.into());
+        flow.src = Some(header.src.into());
+        flow.tos = header.traffic_class & DSCP;
+        flow.protocol = header.protocol;
+        upper = (!header.fragmented).then_some(header.upper_offset);
+    }
+    if let Some(upper) = upper {
+        flow.read_ports(&front[upper.min(front.len())..]);
+    }
+    Some(flow)
+}
+
 impl Datagram {
+    /// What its route depends on, as it came by interface `iif`.
+    pub fn flow(&self, iif: u32) -> Flow {
+        let mut flow = Flow {
+            src: Some(self.src),
+            iif,
+            tos: self.tos & DSCP,
+            protocol: self.protocol,
+            ..Flow::to(self.dst)
+        };
+        if !self.fragment {
+            flow.read_ports(self.upper_front());
+        }
+        flow
+    }
+
     /// The upper-layer bytes in the packet's front, header first.
     pub fn upper_front(&self) -> &[u8] {
         let front = self.packet.front();
@@ -158,6 +204,8 @@ pub struct Route {
     pub dst: IpAddr,
     pub ttl: u8,
     pub tos: u8,
+    /// Whether no router may cut an IPv4 packet.
+    pub dont_fragment: bool,
     /// Whether the checksum of a TCP or UDP header is left out, as
     /// [`Checksum::Missing`].
     pub offload: bool,
@@ -200,7 +248,7 @@ pub fn build(
             header_len: ipv4::HEADER,
             total_len: ipv4::HEADER + upper_len,
             id: 0,
-            dont_fragment: true,
+            dont_fragment: route.dont_fragment,
             more_fragments: false,
             fragment_offset: 0,
             ttl: route.ttl,
@@ -228,6 +276,32 @@ pub fn build(
         Checksum::Unchecked
     };
     Packet::new(&head[..ip_len + upper.len()], payload, checksum)
+}
+
+/// The length of `packet` on the wire: of a super-segment, that of each of
+/// its segments.
+#[inline]
+pub fn packet_size(packet: &Packet) -> usize {
+    let Some(mss) = packet.gso else {
+        return packet.len();
+    };
+    let front = packet.front();
+    let upper = match front.first() {
+        Some(first) if first >> 4 == 4 => usize::from(first & 0xf) * 4,
+        _ => ipv6::HEADER,
+    };
+    let tcp = front
+        .get(upper + 12)
+        .map_or(0, |byte| usize::from(byte >> 4) * 4);
+    (upper + tcp + usize::from(mss)).min(packet.len())
+}
+
+/// Whether a router, or this machine, may cut `packet`: an IPv4 one that
+/// does not forbid it.
+pub fn may_fragment(packet: &Packet) -> bool {
+    let front = packet.front();
+    let header = ipv4::Header::parse_unchecked(front, packet.len());
+    header.is_ok_and(|header| !header.dont_fragment)
 }
 
 /// Takes one from the time to live, or hop limit, of a packet that parsed
@@ -314,6 +388,7 @@ mod tests {
             dst: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             ttl: 64,
             tos: 0,
+            dont_fragment: true,
             offload,
         }
     }

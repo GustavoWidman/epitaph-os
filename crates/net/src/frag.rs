@@ -345,6 +345,7 @@ mod tests {
             dst: Ipv4Addr::new(10, 0, 0, 2).into(),
             ttl: 9,
             tos: 4,
+            dont_fragment: true,
             offload: false,
         };
         let body = data(5000);
@@ -363,6 +364,7 @@ mod tests {
         }
         let missing = ip::build(
             &ip::Route {
+                dont_fragment: true,
                 offload: true,
                 ..route
             },

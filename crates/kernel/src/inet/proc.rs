@@ -169,34 +169,23 @@ pub fn set_port_start(net: &Net, text: &[u8]) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Two group ids of the initial user namespace.
-pub struct Pingers(u32, u32);
-
-/// Nobody.
-impl Default for Pingers {
-    fn default() -> Pingers {
-        Pingers(1, 0)
-    }
+/// `/proc/sys/net/ipv4/ping_group_range`, in the caller's groups.
+pub fn ping_range(net: &Net) -> String {
+    let names = process::user_ns();
+    let (first, last) = net.inet.settings.ping_range();
+    alloc::format!("{}\t{}\n", names.shown_gid(first), names.shown_gid(last))
 }
 
-/// `/proc/sys/net/ipv4/ping_group_range`.
-pub fn pingers(net: &Net) -> String {
-    let Pingers(first, last) = *net.inet.pingers.lock();
-    let ns = process::user_ns();
-    let (first, last) = (ns.shown_gid(first), ns.shown_gid(last));
-    alloc::format!("{first}\t{last}\n")
-}
-
-/// Writing `/proc/sys/net/ipv4/ping_group_range`: the first group and the
-/// last, by their names in the caller's user namespace.
-pub fn set_pingers(net: &Net, text: &[u8]) -> Result<(), Errno> {
+/// Writing it: the first group and the last, or a last one below the first
+/// for nobody.
+pub fn set_ping_range(net: &Net, text: &[u8]) -> Result<(), Errno> {
     let [first, last] = numbers(text)?;
-    let ns = process::user_ns();
-    let global = |gid| ns.global_gid(gid).ok_or(Errno::EINVAL);
-    let range = Pingers(global(first)?, global(last)?);
-    *net.inet.pingers.lock() = match first > last || range.0 > range.1 {
-        true => Pingers::default(),
-        false => range,
-    };
+    let names = process::user_ns();
+    let group = |gid| names.global_gid(gid).ok_or(Errno::EINVAL);
+    let groups = (group(first)?, group(last)?);
+    match last < first || groups.1 < groups.0 {
+        true => net.inet.settings.set_ping_range(1, 0),
+        false => net.inet.settings.set_ping_range(groups.0, groups.1),
+    }
     Ok(())
 }

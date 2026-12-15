@@ -1,5 +1,5 @@
 //! Netlink messages as `NETLINK_ROUTE` uses them: the header, the fixed
-//! bodies of links, addresses, routes and neighbors, and attributes.
+//! bodies of links, addresses, routes, rules and neighbors, and attributes.
 //!
 //! [`messages`] and [`attributes`] walk untrusted bytes. Every length is
 //! checked against what is left, and a walk ends at the first one that does
@@ -39,6 +39,9 @@ pub mod kind {
     pub const NEW_NEIGHBOR: u16 = 28;
     pub const DEL_NEIGHBOR: u16 = 29;
     pub const GET_NEIGHBOR: u16 = 30;
+    pub const NEW_RULE: u16 = 32;
+    pub const DEL_RULE: u16 = 33;
+    pub const GET_RULE: u16 = 34;
     /// `RTM_MAX`: the last type `NETLINK_ROUTE` gives a meaning.
     pub const MAX: u16 = 123;
 }
@@ -58,6 +61,10 @@ pub mod flags {
     pub const APPEND: u16 = 0x800;
     /// Of an acknowledgment: the request is not all there.
     pub const CAPPED: u16 = 0x100;
+    /// The acknowledgment has attributes.
+    pub const ACK_TLVS: u16 = 0x200;
+    /// The dump has only what its request asked for.
+    pub const DUMP_FILTERED: u16 = 0x20;
 }
 
 /// Attributes of a link.
@@ -69,6 +76,7 @@ pub mod ifla {
     pub const LINK: u16 = 5;
     pub const QDISC: u16 = 6;
     pub const STATS: u16 = 7;
+    pub const MASTER: u16 = 10;
     pub const TXQLEN: u16 = 13;
     pub const OPERSTATE: u16 = 16;
     pub const LINKMODE: u16 = 17;
@@ -124,7 +132,35 @@ pub mod rta {
     pub const PREF: u16 = 20;
     pub const ENCAP: u16 = 22;
     pub const EXPIRES: u16 = 23;
+    pub const UID: u16 = 25;
+    pub const MARK: u16 = 16;
+    pub const IP_PROTO: u16 = 27;
+    pub const SPORT: u16 = 28;
+    pub const DPORT: u16 = 29;
     pub const NH_ID: u16 = 30;
+}
+
+/// `FRA_*`, the attributes of rules.
+pub mod fra {
+    pub const DST: u16 = 1;
+    pub const SRC: u16 = 2;
+    pub const IIFNAME: u16 = 3;
+    pub const GOTO: u16 = 4;
+    pub const PRIORITY: u16 = 6;
+    pub const FWMARK: u16 = 10;
+    pub const FLOW: u16 = 11;
+    pub const TUN_ID: u16 = 12;
+    pub const SUPPRESS_IFGROUP: u16 = 13;
+    pub const SUPPRESS_PREFIXLEN: u16 = 14;
+    pub const TABLE: u16 = 15;
+    pub const FWMASK: u16 = 16;
+    pub const OIFNAME: u16 = 17;
+    pub const L3MDEV: u16 = 19;
+    pub const UID_RANGE: u16 = 20;
+    pub const PROTOCOL: u16 = 21;
+    pub const IP_PROTO: u16 = 22;
+    pub const SPORT_RANGE: u16 = 23;
+    pub const DPORT_RANGE: u16 = 24;
 }
 
 /// Attributes of a neighbor.
@@ -134,15 +170,19 @@ pub mod nda {
     pub const CACHEINFO: u16 = 3;
     pub const PROBES: u16 = 4;
     pub const IFINDEX: u16 = 8;
+    pub const MASTER: u16 = 9;
 }
 
 /// Multicast groups, `RTNLGRP_*`.
 pub mod group {
     pub const LINK: u32 = 1;
+    pub const NEIGHBOR: u32 = 3;
     pub const IPV4_ADDRESS: u32 = 5;
     pub const IPV4_ROUTE: u32 = 7;
+    pub const IPV4_RULE: u32 = 8;
     pub const IPV6_ADDRESS: u32 = 9;
     pub const IPV6_ROUTE: u32 = 11;
+    pub const IPV6_RULE: u32 = 19;
     /// `RTNLGRP_MAX`.
     pub const MAX: u32 = 38;
 }
@@ -275,6 +315,32 @@ impl<'a> Attributes<'a> {
         Ok(self.array(kind)?.map(u32::from_ne_bytes))
     }
 
+    pub fn u8(&self, kind: u16) -> Result<Option<u8>> {
+        Ok(self.array::<1>(kind)?.map(|[byte]| byte))
+    }
+
+    pub fn u16(&self, kind: u16) -> Result<Option<u16>> {
+        Ok(self.array(kind)?.map(u16::from_ne_bytes))
+    }
+
+    /// The address of a `struct rtvia`.
+    pub fn via(&self, kind: u16) -> Result<Option<IpAddr>> {
+        let Some(bytes) = self.get(kind) else {
+            return Ok(None);
+        };
+        let (family, address) = bytes.split_first_chunk().ok_or(Error::Truncated)?;
+        Ok(Some(match (u16::from_ne_bytes(*family), address.len()) {
+            (2, 4) => IpAddr::from(<[u8; 4]>::try_from(address).expect("4 bytes")),
+            (10, 16) => IpAddr::from(<[u8; 16]>::try_from(address).expect("16 bytes")),
+            _ => return Err(Error::Truncated),
+        }))
+    }
+
+    /// The attributes in an attribute.
+    pub fn nested(&self, kind: u16) -> Option<Attributes<'a>> {
+        self.get(kind).map(Attributes::new)
+    }
+
     /// Attribute `kind` as an IPv6 address if `v6`, else an IPv4 one.
     pub fn ip(&self, kind: u16, v6: bool) -> Result<Option<IpAddr>> {
         Ok(if v6 {
@@ -400,6 +466,71 @@ impl Body for RouteBody {
     }
 }
 
+/// `struct fib_rule_hdr`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleBody {
+    pub family: u8,
+    pub dst_len: u8,
+    pub src_len: u8,
+    pub tos: u8,
+    pub table: u8,
+    pub action: u8,
+    pub flags: u32,
+}
+
+impl Body for RuleBody {
+    const LEN: usize = 12;
+
+    fn parse(bytes: &[u8]) -> RuleBody {
+        RuleBody {
+            family: bytes[0],
+            dst_len: bytes[1],
+            src_len: bytes[2],
+            tos: bytes[3],
+            table: bytes[4],
+            action: bytes[7],
+            flags: word(bytes, 8),
+        }
+    }
+
+    fn emit(&self, out: &mut Vec<u8>) {
+        out.extend([self.family, self.dst_len, self.src_len, self.tos]);
+        out.extend([self.table, 0, 0, self.action]);
+        out.extend(self.flags.to_ne_bytes());
+    }
+}
+
+/// One of the hops of `RTA_MULTIPATH`, `struct rtnexthop`.
+pub struct NextHop<'a> {
+    pub flags: u8,
+    /// Its weight less one.
+    pub hops: u8,
+    pub index: i32,
+    pub attributes: Attributes<'a>,
+}
+
+/// The length of a `struct rtnexthop`.
+const NEXT_HOP: usize = 8;
+
+/// The hops of an `RTA_MULTIPATH`: `None` when they are broken or none.
+pub fn next_hops(mut bytes: &[u8]) -> Option<Vec<NextHop<'_>>> {
+    let mut hops = Vec::new();
+    while bytes.len() >= NEXT_HOP {
+        let length = usize::from(half(bytes, 0));
+        if length < NEXT_HOP || length > bytes.len() {
+            return None;
+        }
+        hops.push(NextHop {
+            flags: bytes[2],
+            hops: bytes[3],
+            index: word(bytes, 4) as i32,
+            attributes: Attributes::new(&bytes[NEXT_HOP..length]),
+        });
+        bytes = &bytes[align(length).min(bytes.len())..];
+    }
+    (!hops.is_empty() && bytes.is_empty()).then_some(hops)
+}
+
 /// `struct ndmsg`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NeighborBody {
@@ -470,12 +601,24 @@ impl Writer {
 
     /// Adds an acknowledgment of `request` to port `header.port` with
     /// `error`, zero for success. One of a failure quotes the whole request
-    /// unless `capped`.
-    pub fn acknowledge(&mut self, port: u32, request: &Message, error: i32, capped: bool) {
+    /// unless `capped`. `why` says more to a person who reads it.
+    pub fn acknowledge(
+        &mut self,
+        port: u32,
+        request: &Message,
+        error: i32,
+        why: Option<&str>,
+        capped: bool,
+    ) {
+        const MESSAGE: u16 = 1;
         let quote = error != 0 && !capped;
+        let mut flags = if quote { 0 } else { flags::CAPPED };
+        if why.is_some() {
+            flags |= flags::ACK_TLVS;
+        }
         let header = Header {
             kind: kind::ERROR,
-            flags: if quote { 0 } else { flags::CAPPED },
+            flags,
             seq: request.header.seq,
             port,
         };
@@ -483,6 +626,10 @@ impl Writer {
             bytes.extend((-error).to_ne_bytes());
             let length = if quote { request.whole.len() } else { HEADER };
             bytes.extend_from_slice(&request.whole[..length]);
+            bytes.resize(align(bytes.len()), 0);
+            if let Some(why) = why {
+                AttributeWriter(bytes).string(MESSAGE, why.as_bytes());
+            }
         });
     }
 
@@ -532,6 +679,10 @@ impl AttributeWriter<'_> {
         self.bytes(kind, &[value]);
     }
 
+    pub fn u16(&mut self, kind: u16, value: u16) {
+        self.bytes(kind, &value.to_ne_bytes());
+    }
+
     pub fn u32(&mut self, kind: u16, value: u32) {
         self.bytes(kind, &value.to_ne_bytes());
     }
@@ -547,6 +698,38 @@ impl AttributeWriter<'_> {
             IpAddr::V4(v4) => self.bytes(kind, &v4.octets()),
             IpAddr::V6(v6) => self.bytes(kind, &v6.octets()),
         }
+    }
+
+    /// A `struct rtvia`: an address with its family before it.
+    pub fn via(&mut self, kind: u16, value: IpAddr) {
+        let (family, v4, v6);
+        let octets: &[u8] = match value {
+            IpAddr::V4(addr) => {
+                (family, v4) = (2u16, addr.octets());
+                &v4
+            }
+            IpAddr::V6(addr) => {
+                (family, v6) = (10u16, addr.octets());
+                &v6
+            }
+        };
+        self.bytes(kind, &[&family.to_ne_bytes(), octets].concat());
+    }
+
+    /// One more hop of `RTA_MULTIPATH`, with the attributes `fill` gives it.
+    pub fn next_hop(
+        &mut self,
+        flags: u8,
+        hops: u8,
+        index: u32,
+        fill: impl FnOnce(&mut AttributeWriter),
+    ) {
+        let start = self.0.len();
+        self.0.extend([0, 0, flags, hops]);
+        self.0.extend(index.to_ne_bytes());
+        fill(&mut AttributeWriter(self.0));
+        let length = (self.0.len() - start) as u16;
+        self.0[start..start + 2].copy_from_slice(&length.to_ne_bytes());
     }
 
     /// Attributes in an attribute.
@@ -681,7 +864,7 @@ mod tests {
         let request = messages(&bytes).next().unwrap();
         let ack = |error, capped| {
             let mut writer = Writer::new(usize::MAX);
-            writer.acknowledge(42, &request, error, capped);
+            writer.acknowledge(42, &request, error, None, capped);
             writer.into_bytes()
         };
         for (error, capped, quoted) in [

@@ -226,6 +226,7 @@ mod tests {
             dst: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
             ttl: 64,
             tos: 0,
+            dont_fragment: true,
             offload: true,
         };
         let v6 = Route {

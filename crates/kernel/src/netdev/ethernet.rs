@@ -22,10 +22,11 @@ use core::{
 
 use net::{
     bytes::Checksum,
+    conf::{V4, V6},
     gso,
     ip::Datagram,
     neighbor::Update,
-    route::{scope, Kind as RouteKind, Route},
+    route::{scope, Flow, Found, Kind as RouteKind},
     vnet,
     wire::{
         arp,
@@ -36,7 +37,7 @@ use net::{
 };
 
 use super::{
-    config::{self, scope_of, Link},
+    config::{self, scope_of, Link, Path},
     neighbor,
     packet::{self, PacketSocket},
     Count, Direction, Frame, Interface, Kind, Port,
@@ -103,11 +104,13 @@ fn input(config: &config::Config, link: &Link, header: &Header, packet: Packet) 
         return;
     }
     match header.ethertype {
+        ethertype::IPV6 if link.conf6.disabled() => interface.count(Count::ReceiveDropped),
         ethertype::IPV4 | ethertype::IPV6 => {
-            inet::receive(&interface.net, config, packet, interface.index);
+            let host = direction == Direction::Host;
+            inet::receive(&interface.net, config, packet, link, host);
         }
         ethertype::ARP if interface.kind == Kind::Ethernet => {
-            arp_input(interface, config, packet.front());
+            arp_input(link, config, packet.front());
         }
         _ => {}
     }
@@ -135,19 +138,19 @@ pub fn send_frame(
     }
 }
 
-/// Sends `packet` to `dst` over Ethernet `link`, as `route` says.
-pub fn output(link: &Link, route: &Route, dst: IpAddr, packet: Packet) {
+/// Sends `packet` to `dst` over Ethernet `link`, as `path` says.
+pub fn output(link: &Link, path: &Path, dst: IpAddr, packet: Packet) {
     let interface = &link.interface;
     if packet.gso.is_none() && packet.len() > link.mtu {
         interface.count(Count::SendError);
         return;
     }
     let mac = match dst {
-        _ if route.kind == RouteKind::Broadcast => Mac::BROADCAST,
+        _ if path.kind == RouteKind::Broadcast => Mac::BROADCAST,
         IpAddr::V4(v4) if v4.is_multicast() => Mac::ipv4_multicast(v4),
         IpAddr::V6(v6) if v6.is_multicast() => Mac::ipv6_multicast(v6),
         _ => {
-            let next_hop = route.gateway.unwrap_or(dst);
+            let next_hop = path.gateway.unwrap_or(dst);
             match neighbor::resolve(interface, next_hop, packet) {
                 Some((mac, packet)) => return send(interface, mac, packet),
                 None => return,
@@ -228,7 +231,8 @@ fn send_arp(interface: &Interface, dst: Mac, message: &arp::Message) {
     transmit(interface, Frame { header, packet }, None);
 }
 
-fn arp_input(interface: &Interface, config: &config::Config, body: &[u8]) {
+fn arp_input(link: &Link, config: &config::Config, body: &[u8]) {
+    let interface = &link.interface;
     let Ok(message) = arp::Message::parse(body) else {
         interface.count(Count::ReceiveError);
         return;
@@ -236,13 +240,19 @@ fn arp_input(interface: &Interface, config: &config::Config, body: &[u8]) {
     if message.sender_mac == interface.mac {
         return;
     }
-    let ours = |ip: Ipv4Addr| config.address(interface.index, IpAddr::V4(ip)).is_some();
     // Another station claiming one of this host's addresses is not
     // believed.
-    if ours(message.sender_ip) {
+    if config.is_local(IpAddr::V4(message.sender_ip)) {
         return;
     }
-    let for_us = ours(message.target_ip);
+    let target = IpAddr::V4(message.target_ip);
+    let here = config.address(interface.index, target).is_some();
+    // The addresses of other interfaces are this machine's too, unless the
+    // administrator has each answer for its own.
+    let for_us = here
+        || config.is_local(target)
+            && !message.target_ip.is_loopback()
+            && !config.conf4.on(&link.conf4, V4::ArpIgnore);
     if !message.sender_ip.is_unspecified() {
         let update = match (message.operation, for_us) {
             (arp::Operation::Request, true) => Update::SOLICITATION,
@@ -255,10 +265,31 @@ fn arp_input(interface: &Interface, config: &config::Config, body: &[u8]) {
             send(interface, mac, packet);
         }
     }
-    if message.operation == arp::Operation::Request && for_us {
+    if message.operation != arp::Operation::Request {
+        return;
+    }
+    if for_us || answers_for(config, link, message.sender_ip, message.target_ip) {
         let reply = arp::Message::reply_to(&message, interface.mac);
         send_arp(interface, message.sender_mac, &reply);
     }
+}
+
+/// Whether a router answers for `target` as if it were its own: it is asked
+/// to for that one, or for all that it reaches by other interfaces.
+fn answers_for(config: &config::Config, link: &Link, sender: Ipv4Addr, target: Ipv4Addr) -> bool {
+    if !link.conf4.forwards() {
+        return false;
+    }
+    let flow = Flow {
+        src: Some(sender.into()),
+        iif: link.index(),
+        ..Flow::to(target.into())
+    };
+    let elsewhere =
+        |found: Found| found.route.kind == RouteKind::Unicast && found.hop.oif != link.index();
+    config.find(&flow).is_ok_and(elsewhere)
+        && (config.conf4.on(&link.conf4, V4::ProxyArp)
+            || config.proxies.contains(&(link.index(), target.into())))
 }
 
 /// Announces `addr` on `interface` with a gratuitous ARP, as Linux does
@@ -304,7 +335,13 @@ pub fn solicit_routers(interface: Arc<Interface>) {
         return;
     }
     let config = interface.net.config();
-    if !config.link(interface.index).is_some_and(Link::is_up) {
+    let listens = |link: &Link| {
+        link.is_up()
+            && link.conf6.hears_routers()
+            && link.conf6.get(V6::RouterSolicitations) != 0
+            && !link.conf6.disabled()
+    };
+    if !config.link(interface.index).is_some_and(listens) {
         return;
     }
     let link_local = config
@@ -367,7 +404,8 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
     };
     match message {
         Message::NeighborSolicitation { target, source } => {
-            if config.address(index, IpAddr::V6(target)).is_none() {
+            let own = config.address(index, IpAddr::V6(target)).is_some();
+            if !own && !proxied(&config, link, target) {
                 return;
             }
             if let (false, Some(mac)) = (src.is_unspecified(), source) {
@@ -380,9 +418,9 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
             }
             let advert = Message::NeighborAdvertisement {
                 flags: AdvertFlags {
-                    router: false,
+                    router: link.conf6.get(V6::Forwarding) != 0,
                     solicited: !src.is_unspecified(),
-                    override_: true,
+                    override_: own,
                 },
                 target,
                 target_mac: Some(interface.mac),
@@ -422,7 +460,7 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
             ));
         }
         Message::RouterAdvertisement(advert) => {
-            if scope_of(IpAddr::V6(src)) != scope::LINK {
+            if scope_of(IpAddr::V6(src)) != scope::LINK || !link.conf6.hears_routers() {
                 return;
             }
             interface.advertised.store(true, Ordering::Relaxed);
@@ -443,18 +481,30 @@ pub fn ndp_input(net: &Net, index: u32, datagram: &Datagram) {
             let now = inet::now();
             let _ = net.change(|draft| {
                 draft.router_advert(index, src, &advert, now);
-                Ok(())
+                Ok::<_, abi::Errno>(())
             });
         }
         Message::RouterSolicitation { .. } => {}
     }
 }
 
+/// Whether a router answers on `link` for the neighbor `target`.
+fn proxied(config: &config::Config, link: &Link, target: Ipv6Addr) -> bool {
+    config.conf6.all.get(V6::Forwarding) != 0
+        && (link.conf6.get(V6::ProxyNdp) != 0 || config.conf6.all.get(V6::ProxyNdp) != 0)
+        && config.proxies.contains(&(link.index(), target.into()))
+}
+
 /// Whether `addr` is a link-scoped IPv6 multicast group this host is in:
-/// all nodes, or the solicited-node group of one of its addresses.
+/// all nodes, all routers when it is one, or the solicited-node group of an
+/// address it has or answers for.
 pub fn joined(config: &config::Config, index: u32, addr: Ipv6Addr) -> bool {
+    let forwards = |link: &Link| link.conf6.get(V6::Forwarding) != 0;
     addr == ndp::ALL_NODES
+        || addr == ndp::ALL_ROUTERS && config.link(index).is_some_and(forwards)
         || config
             .addresses_of(index)
-            .any(|a| matches!(a.addr, IpAddr::V6(v6) if ndp::solicited_node(v6) == addr))
+            .map(|a| a.addr)
+            .chain(config.proxies.iter().filter(|p| p.0 == index).map(|p| p.1))
+            .any(|a| matches!(a, IpAddr::V6(v6) if ndp::solicited_node(v6) == addr))
 }

@@ -240,7 +240,9 @@ impl UdpSocket {
             return Ok(());
         };
         let remote = destination(remote);
-        let source = super::source_for(&self.net, remote.ip(), state.options.device)?;
+        let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
+        let flow = state.options.flow(ip::UDP, bound, remote);
+        let source = super::path(&self.net, flow)?.source()?;
         if state.local.is_none() {
             let any = SocketAddr::new(self.family.any(), 0);
             self.take_port(&mut state, any)?;
@@ -281,13 +283,17 @@ impl UdpSocket {
             if length > max_payload(dst.ip()) {
                 return Err(Errno::EMSGSIZE);
             }
-            let path = super::path(&self.net, dst.ip(), state.options.device)?;
+            let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
+            let flow = state.options.flow(ip::UDP, bound, dst);
+            let path = super::path(&self.net, flow)?;
             sender = state.options.sender(&path);
             if path.broadcast && !state.options.broadcast {
                 return Err(Errno::EACCES);
             }
+            // An IPv4 datagram that the path does not take whole is cut.
             let ip_header = if dst.is_ipv4() { 20 } else { 40 };
-            if !path.local && ip_header + udp::HEADER + length > path.mtu {
+            let whole = path.local || ip_header + udp::HEADER + length <= path.mtu;
+            if !whole && dst.is_ipv6() {
                 return Err(Errno::EMSGSIZE);
             }
             let source = path.source()?;
@@ -306,6 +312,7 @@ impl UdpSocket {
                 dst: dst.ip(),
                 ttl: state.options.ttl,
                 tos: state.options.tos,
+                dont_fragment: whole,
                 offload: true,
             };
             src_port = local.port();
@@ -510,18 +517,18 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let ports = &out.net.inet.udp;
     match ports.lookup(header.dst_port, datagram.dst, from, |_| true) {
         Some(socket) => socket.deliver(datagram, index, Message { from, data }),
-        None => super::icmp::unreachable(datagram, super::icmp::Unreachable::Port, out),
+        None => super::icmp::error(datagram, net::icmp::Error::Port, index, out),
     }
 }
 
-/// An ICMP error says a datagram from `local` of `net` to `remote` was
-/// refused.
-pub fn refused(net: &Net, local: SocketAddr, remote: SocketAddr) {
+/// An ICMP error says a datagram from `local` of `net` to `remote` did not
+/// get there.
+pub fn failed(net: &Net, local: SocketAddr, remote: SocketAddr, error: Errno) {
     let connected = |entry: &Entry<UdpSocket>| entry.remote.is_some();
     let ports = &net.inet.udp;
     let socket = ports.lookup(local.port(), local.ip(), remote, connected);
     if let Some(socket) = socket {
-        socket.error(Errno::ECONNREFUSED);
+        socket.error(error);
     }
 }
 

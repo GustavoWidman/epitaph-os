@@ -156,7 +156,10 @@ impl Connection {
         ts_offset: u32,
         now: Instant,
     ) -> Connection {
-        let adv_mss = advertised_mss(remote, config.mtu);
+        let adv_mss = match config.advmss {
+            0 => advertised_mss(remote, config.mtu),
+            mss => mss,
+        };
         Connection {
             config,
             local,
@@ -183,7 +186,7 @@ impl Connection {
             receive: ReceiveQueue::default(),
             fin_received: false,
             fin_ahead: None,
-            mss: default_mss(remote).min(adv_mss),
+            mss: default_mss(remote).min(advertised_mss(remote, config.mtu)),
             adv_mss,
             rcv_mss: default_mss(remote),
             timestamps: false,
@@ -291,6 +294,42 @@ impl Connection {
         self.mss
     }
 
+    /// Whether the byte at `seq` is on its way, so that an error about it can
+    /// be true.
+    pub fn has_sent(&self, seq: Seq) -> bool {
+        self.snd_una <= seq && seq < self.snd_max
+    }
+
+    /// Hears from a router that the path takes packets of `mtu` bytes at
+    /// most, about the segment at `seq`: cuts the data into smaller segments
+    /// from the first that is not acknowledged on, which the next output
+    /// sends again. That says nothing of congestion, so the window stays.
+    pub fn path_mtu(&mut self, seq: Seq, mtu: usize) -> bool {
+        if !self.state.synchronized() || !self.has_sent(seq) || mtu >= self.config.mtu {
+            return false;
+        }
+        self.config.mtu = mtu;
+        let overhead = if self.timestamps { TIMESTAMP_LEN } else { 0 };
+        let mss = advertised_mss(self.remote, mtu).saturating_sub(overhead);
+        if mss >= self.mss {
+            return false;
+        }
+        self.mss = mss.max(1);
+        self.snd_nxt = self.snd_una;
+        self.rexmit_hint = self.snd_una;
+        self.rtt_sample = None;
+        true
+    }
+
+    /// Hears that the SYN at `seq` did not get there: a connection that is
+    /// being made ends with `error`, as on Linux.
+    pub fn unreachable(&mut self, seq: Seq, error: Error) -> Events {
+        if self.state != State::SynSent || seq != self.iss {
+            return Events::NONE;
+        }
+        self.finish(Some(error))
+    }
+
     /// Takes the peer's SYN options.
     fn negotiate(&mut self, options: &Options) {
         let peer_mss = options
@@ -306,8 +345,9 @@ impl Connection {
             self.ts_recent = value;
         }
         let overhead = if self.timestamps { TIMESTAMP_LEN } else { 0 };
-        self.mss = peer_mss.min(self.adv_mss) - overhead;
-        self.rcv_mss = self.mss;
+        let mss = |most: usize| peer_mss.min(most).saturating_sub(overhead).max(1);
+        self.mss = mss(advertised_mss(self.remote, self.config.mtu));
+        self.rcv_mss = mss(self.adv_mss);
         self.cwnd = INITIAL_WINDOW * self.mss;
     }
 
@@ -1077,6 +1117,7 @@ impl Connection {
             dst: self.remote.ip(),
             ttl: self.config.ttl,
             tos: self.config.tos,
+            dont_fragment: true,
             offload: self.config.offload,
         }
     }
