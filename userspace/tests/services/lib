@@ -24,3 +24,42 @@ until_() {
 is() {
     [ "$(systemctl show -P ActiveState "$1")" = "$2" ]
 }
+
+# as_service <settings> <script>: what the script prints, in one line, when a
+# service with those settings runs it, and how the service ended if it failed.
+# The settings begin in `[Service]` and may open other sections. The script
+# has the functions of this file.
+as_service() {
+    printf '%s\n' '[Unit]' 'StartLimitIntervalSec=0' '[Service]' 'Type=oneshot' \
+        'ExecStart=/bin/sh /run/script' \
+        'StandardOutput=truncate:/run/said' "$1" > /run/systemd/system/try.service
+    printf '. /usr/lib/epitaph/lib\n%s\n' "$2" > /run/script
+    : > /run/said
+    systemctl daemon-reload
+    systemctl start try.service 2> /dev/null ||
+        echo "status $(systemctl show -P ExecMainStatus try.service)" >> /run/said
+    echo $(cat /run/said)
+    systemctl stop try.service
+}
+
+# writes <directory>...: those of them it can make a file in.
+writes() {
+    for directory; do
+        (: > "$directory/.written") 2> /dev/null || continue
+        rm "$directory/.written"
+        echo "$directory"
+    done
+}
+
+# runs <directory>...: those it can run a program from that it put there.
+runs() {
+    for directory; do
+        cp /bin/busybox "$directory/true" 2> /dev/null || continue
+        (exec "$directory/true") 2> /dev/null && echo "$directory"
+        rm "$directory/true"
+    done
+}
+
+probe() {
+    /usr/lib/epitaph/probe "$@"
+}

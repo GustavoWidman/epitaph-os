@@ -159,7 +159,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 let init = build_init(target)?;
                 if services {
                     let dir = userspace_dir().join("services");
-                    let mut programs = programs(&["runner", "peer"]);
+                    let mut programs = programs(&["runner", "peer", "probe"]);
                     programs.push(("lib".to_string(), dir.join("lib")));
                     build_services_initramfs(
                         target,

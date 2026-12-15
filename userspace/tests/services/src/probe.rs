@@ -1,0 +1,210 @@
+//! Says what the kernel lets a service do. `probe <what>...` tries each, and
+//! prints `ok` or the name of the error it got:
+//!
+//! - `socket:<family>` makes a socket of that number.
+//! - `unshare:<bits>` enters new namespaces of those `CLONE_NEW*` bits,
+//!   `clone:<bits>` has a child begin in them, both in hexadecimal, and
+//!   `setns` enters the network namespace it is in.
+//! - `mmap` and `mprotect` ask for memory to write and to run, at once and
+//!   one after the other.
+//! - `realtime` asks for a real-time policy, `personality` for another
+//!   execution domain, `clock` sets the clock to what it is, `module` loads
+//!   none, `log` reads the kernel's log, `hostname` sets the host's name to
+//!   `probe`, and `setuid:<path>` gives a file that bit.
+//! - `leave` makes an object of every kind of IPC and leaves it there.
+//!
+//! These print a value: `scheduler` the policy and priority, `reset` whether
+//! children fall back to the normal one, `cpus` those it may run on as bits,
+//! `slack` the timer slack in nanoseconds, `securebits` the bits, and `ipc`
+//! how many shared memories, semaphore sets and message queues there are.
+
+use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
+use std::io;
+use std::process::ExitCode;
+use std::ptr::null_mut;
+
+extern "C" {
+    fn clock_gettime(clock: c_int, time: *mut [i64; 2]) -> c_int;
+    fn clock_settime(clock: c_int, time: *const [i64; 2]) -> c_int;
+    fn chmod(path: *const c_char, mode: u32) -> c_int;
+    fn klogctl(action: c_int, buffer: *mut c_char, length: c_int) -> c_int;
+    fn mmap(
+        at: *mut c_void,
+        length: usize,
+        protection: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: i64,
+    ) -> *mut c_void;
+    fn mprotect(at: *mut c_void, length: usize, protection: c_int) -> c_int;
+    fn personality(persona: c_ulong) -> c_int;
+    fn prctl(option: c_int, ...) -> c_int;
+    fn sched_getaffinity(pid: c_int, size: usize, mask: *mut u64) -> c_int;
+    fn setns(fd: c_int, kind: c_int) -> c_int;
+    fn sethostname(name: *const c_char, length: usize) -> c_int;
+    fn shmget(key: c_int, size: usize, flags: c_int) -> c_int;
+    fn semget(key: c_int, count: c_int, flags: c_int) -> c_int;
+    fn msgget(key: c_int, flags: c_int) -> c_int;
+    fn socket(family: c_int, kind: c_int, protocol: c_int) -> c_int;
+    fn syscall(number: c_long, ...) -> c_long;
+    fn unshare(flags: c_int) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn _exit(status: c_int) -> !;
+}
+
+#[cfg(target_arch = "x86_64")]
+mod numbers {
+    pub const CLONE: i64 = 56;
+    pub const INIT_MODULE: i64 = 175;
+    pub const SCHED_SETSCHEDULER: i64 = 144;
+    pub const SCHED_GETSCHEDULER: i64 = 145;
+    pub const SCHED_GETPARAM: i64 = 143;
+}
+#[cfg(target_arch = "aarch64")]
+mod numbers {
+    pub const CLONE: i64 = 220;
+    pub const INIT_MODULE: i64 = 105;
+    pub const SCHED_SETSCHEDULER: i64 = 119;
+    pub const SCHED_GETSCHEDULER: i64 = 120;
+    pub const SCHED_GETPARAM: i64 = 121;
+}
+
+const PAGE: usize = 4096;
+const PR_GET_SECUREBITS: c_int = 27;
+const PR_GET_TIMERSLACK: c_int = 30;
+const RESET_ON_FORK: i64 = 0x4000_0000;
+
+fn check(result: i64) -> io::Result<i64> {
+    match result {
+        -1 => Err(io::Error::last_os_error()),
+        result => Ok(result),
+    }
+}
+
+/// Anonymous memory with `protection`.
+fn memory(protection: c_int) -> io::Result<*mut c_void> {
+    const PRIVATE_ANONYMOUS: c_int = 0x22;
+    // SAFETY: the kernel chooses a place that nothing uses.
+    let at = unsafe { mmap(null_mut(), PAGE, protection, PRIVATE_ANONYMOUS, -1, 0) };
+    check(at as i64).map(|_| at)
+}
+
+/// A child that starts with `flags` and ends at once.
+fn child(flags: u64) -> io::Result<i64> {
+    const SIGCHLD: u64 = 17;
+    // SAFETY: the child shares no memory and uses none before it ends.
+    let pid = check(unsafe { syscall(numbers::CLONE, flags | SIGCHLD, 0u64, 0u64, 0u64, 0u64) })?;
+    if pid == 0 {
+        unsafe { _exit(0) };
+    }
+    // SAFETY: no status is asked for.
+    check(unsafe { waitpid(pid as c_int, null_mut(), 0) }.into())
+}
+
+fn values(what: &str) -> Option<String> {
+    // SAFETY: what the calls write to outlives them.
+    let value = unsafe {
+        match what {
+            "scheduler" => {
+                let policy = syscall(numbers::SCHED_GETSCHEDULER, 0) & !RESET_ON_FORK;
+                let mut priority: c_int = -1;
+                syscall(numbers::SCHED_GETPARAM, 0, &raw mut priority);
+                format!("{policy} {priority}")
+            }
+            "reset" => {
+                let reset = syscall(numbers::SCHED_GETSCHEDULER, 0) & RESET_ON_FORK != 0;
+                reset.to_string()
+            }
+            "cpus" => {
+                let mut mask = 0u64;
+                sched_getaffinity(0, 8, &mut mask);
+                format!("{mask:b}")
+            }
+            "slack" => prctl(PR_GET_TIMERSLACK).to_string(),
+            "securebits" => format!("{:#x}", prctl(PR_GET_SECUREBITS)),
+            "ipc" => {
+                let count = |kind: &str| {
+                    let table = std::fs::read_to_string(format!("/proc/sysvipc/{kind}"));
+                    table.unwrap_or_default().lines().skip(1).count()
+                };
+                format!("{} {} {}", count("shm"), count("sem"), count("msg"))
+            }
+            _ => return None,
+        }
+    };
+    Some(value)
+}
+
+fn attempt(what: &str) -> io::Result<i64> {
+    const READ_WRITE: c_int = 3;
+    const READ_EXEC: c_int = 5;
+    const READ_WRITE_EXEC: c_int = 7;
+    let (what, value) = what.split_once(':').unwrap_or((what, ""));
+    let decimal = value.parse::<c_int>().unwrap_or(-1);
+    let bits = u64::from_str_radix(value, 16).unwrap_or(0);
+    // SAFETY: the pointers are to what outlives each call.
+    unsafe {
+        check(match what {
+            "socket" => socket(decimal, 2, 0).into(),
+            "unshare" => unshare(bits as c_int).into(),
+            "clone" => child(bits)?,
+            "setns" => {
+                let own = std::fs::File::open("/proc/self/ns/net")?;
+                setns(std::os::fd::AsRawFd::as_raw_fd(&own), 0).into()
+            }
+            "mmap" => memory(READ_WRITE_EXEC)? as i64,
+            "mprotect" => mprotect(memory(READ_WRITE)?, PAGE, READ_EXEC).into(),
+            "realtime" => {
+                let priority: c_int = 1;
+                syscall(numbers::SCHED_SETSCHEDULER, 0, 1, &raw const priority)
+            }
+            // ADDR_NO_RANDOMIZE.
+            "personality" => personality(0x4_0000).into(),
+            "clock" => {
+                let mut now = [0; 2];
+                clock_gettime(0, &mut now);
+                clock_settime(0, &now).into()
+            }
+            "module" => syscall(numbers::INIT_MODULE, 0u64, 0u64, 0u64),
+            "log" => {
+                let mut text = [0; 256];
+                klogctl(3, text.as_mut_ptr(), 256).into()
+            }
+            "hostname" => sethostname(c"probe".as_ptr(), 5).into(),
+            "setuid" => {
+                let path = CString::new(value)?;
+                chmod(path.as_ptr(), 0o4755).into()
+            }
+            "leave" => {
+                const CREATE: c_int = 0o1600;
+                let key = std::process::id() as c_int;
+                check(shmget(key, PAGE, CREATE).into())?;
+                check(semget(key, 1, CREATE).into())?;
+                check(msgget(key, CREATE).into())?;
+                std::fs::write("/dev/shm/left", "")?;
+                0
+            }
+            _ => return Err(io::Error::other("no such probe")),
+        })
+    }
+}
+
+fn main() -> ExitCode {
+    let mut answers = Vec::new();
+    for what in std::env::args().skip(1) {
+        answers.push(values(&what).unwrap_or_else(|| match attempt(&what) {
+            Ok(_) => "ok".to_string(),
+            Err(error) => match error.raw_os_error() {
+                Some(1) => "EPERM".to_string(),
+                Some(12) => "ENOMEM".to_string(),
+                Some(13) => "EACCES".to_string(),
+                Some(22) => "EINVAL".to_string(),
+                Some(38) => "ENOSYS".to_string(),
+                Some(97) => "EAFNOSUPPORT".to_string(),
+                _ => error.to_string(),
+            },
+        }));
+    }
+    println!("{}", answers.join(" "));
+    ExitCode::SUCCESS
+}
