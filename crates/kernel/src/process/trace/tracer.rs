@@ -74,7 +74,8 @@ pub fn attach(target: &Arc<Task>, seizes: Option<TraceOptions>) -> Result<(), Er
         signal::wake(target);
         let trace = thread.trace();
         let turned = || {
-            !trap_is_due(thread)
+            trace.is_standing()
+                || !trap_is_due(thread)
                 || trace.state.lock().end != End::Alive
                 || matches!(process.life(), Life::Exiting(_))
                 || signal::is_ending(current.process())
