@@ -99,9 +99,14 @@ impl Current {
     /// Reads the parameters, and the counter while they are in force.
     #[inline(always)]
     fn read(&self) -> (Params, u64) {
+        self.read_at(CurrentArch::clock_ticks)
+    }
+
+    #[inline(always)]
+    fn read_at(&self, counter: impl Fn() -> u64) -> (Params, u64) {
         loop {
             let seq = self.seq.load(Ordering::Acquire);
-            let ticks = CurrentArch::clock_ticks();
+            let ticks = counter();
             // Each load keeps the second one of the sequence after it.
             let params = Params {
                 base_ticks: self.base_ticks.load(Ordering::Acquire),
@@ -178,9 +183,20 @@ pub fn raw() -> Duration {
     Duration::from_nanos(ticks_to_nanos(ticks))
 }
 
+/// When something happens to a file, since the Unix epoch. It is read more
+/// cheaply than [`realtime`], and may be some nanoseconds early.
+pub fn timestamp() -> Duration {
+    let (params, ticks) = CURRENT.read_at(CurrentArch::timing);
+    wall_time(&params, ticks)
+}
+
 /// Time since the Unix epoch (CLOCK_REALTIME).
 pub fn realtime() -> Duration {
     let (params, ticks) = CURRENT.read();
+    wall_time(&params, ticks)
+}
+
+fn wall_time(params: &Params, ticks: u64) -> Duration {
     Duration::from_nanos((params.scaled(ticks) >> 32) as u64 + params.wall_offset)
 }
 
