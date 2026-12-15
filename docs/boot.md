@@ -14,6 +14,8 @@ The image layout is:
 - `/loader/loader.conf`
 - `/loader/entries/epitaph.conf`
 
+An `options` line in `epitaph.conf` is the kernel's command line, which `/proc/cmdline` shows. The kernel takes nothing from it. `/init` of the disk boot's initramfs reads `root=` in it, which names the root partition as a device (`/dev/sda1`), by the GUID of its GPT entry (`PARTUUID=`), or by the UUID or label of its filesystem (`UUID=`, `LABEL=`).
+
 ## Loader handoff
 
 The loader reads `/EFI/epitaph/kernel-<arch>.elf`, copies its `PT_LOAD` segments into one physically contiguous allocation, and builds fresh four-level page tables:
@@ -30,7 +32,7 @@ The loader tags its own allocations with OS-loader memory types so the kernel ca
 | --- | --- |
 | `0x8000_0000` | Kernel image |
 | `0x8000_0001` | Page tables built by the loader |
-| `0x8000_0002` | `BootInfo` and the final memory map |
+| `0x8000_0002` | `BootInfo`, the command line and the final memory map |
 | `0x8000_0003` | The initramfs, read from `/EFI/epitaph/initramfs-<arch>.cpio` |
 
 A missing initramfs leaves `initrd_phys` and `initrd_len` zero. The kernel reads the archive through the direct map and can hand its frames to the allocator once nothing reads it.
