@@ -1,0 +1,188 @@
+//! Bind mounts, what holds for one mount only, and the tables of mounts in
+//! `/proc`.
+
+use std::fmt::Display;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
+
+use cases::fail;
+use cases::identity::expect;
+use cases::net::poll_one;
+use cases::raw::{at, call, text, Sys, EPERM, EROFS};
+
+const MS_RDONLY: u64 = 1;
+const MS_NOEXEC: u64 = 8;
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 4096;
+const MS_REC: u64 = 16384;
+const MS_PRIVATE: u64 = 1 << 18;
+const MNT_DETACH: u64 = 2;
+const POLLIN: i16 = 1;
+const POLLPRI: i16 = 2;
+const POLLERR: i16 = 8;
+
+const HERE: &str = "/tmp/mounts";
+
+fn must<T>(result: Result<T, impl Display>, what: &str) -> T {
+    result.unwrap_or_else(|err| fail(format!("{what} failed: {err}")))
+}
+
+fn path(name: &str) -> String {
+    format!("{HERE}/{name}")
+}
+
+fn mount(source: &str, target: &str, kind: &str, flags: u64) -> Result<u64, i32> {
+    let (source, target, kind) = (text(source), text(target), text(kind));
+    let args = [at(&source), at(&target), at(&kind), flags, 0];
+    call(Sys::mount, args)
+}
+
+fn bind(from: &str, to: &str, flags: u64) {
+    must(mount(from, to, "", MS_BIND | flags), "a bind mount");
+}
+
+fn unmount(target: &str) {
+    let path = text(target);
+    must(call(Sys::umount2, [at(&path), MNT_DETACH]), "umount");
+}
+
+fn read(name: &str) -> String {
+    must(fs::read_to_string(path(name)), name)
+}
+
+/// The fields of `/proc/self/mountinfo` for the mount on `name`: its id, its
+/// parent's, the part of the filesystem it shows and its options.
+fn info(name: &str) -> Option<(u64, u64, String, String)> {
+    let table = must(fs::read_to_string("/proc/self/mountinfo"), "mountinfo");
+    let line = table
+        .lines()
+        .rfind(|line| line.split(' ').nth(4) == Some(&path(name)))?;
+    let fields: Vec<&str> = line.split(' ').collect();
+    let number = |index: usize| must(fields[index].parse(), "a mount id");
+    Some((number(0), number(1), fields[3].into(), fields[5].into()))
+}
+
+fn writes(name: &str) -> Result<(), i32> {
+    fs::write(path(name), "written").map_err(|err| err.raw_os_error().unwrap_or(0))
+}
+
+fn directories() {
+    bind(&path("tree/sub"), &path("shown"), 0);
+    expect(read("shown/file"), "in sub".into(), "a bound file");
+    expect(writes("shown/new"), Ok(()), "a write through it");
+    expect(read("tree/sub/new"), "written".into(), "its source");
+    let (_, _, part, _) = must(info("shown").ok_or("none"), "its mountinfo");
+    expect(part, "/tree/sub".into(), "the part a bind mount shows");
+
+    // Only the bind mount becomes read-only.
+    let flags = MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOEXEC;
+    must(mount("", &path("shown"), "", flags), "a read-only remount");
+    expect(writes("shown/new"), Err(EROFS), "a read-only bind mount");
+    let removed = fs::remove_file(path("shown/new")).map_err(|err| err.raw_os_error());
+    expect(removed, Err(Some(EROFS)), "a removal there");
+    expect(writes("tree/sub/new"), Ok(()), "its source still");
+    let (_, _, _, options) = must(info("shown").ok_or("none"), "its mountinfo");
+    let held = options.starts_with("ro,") && options.contains(",noexec");
+    expect(held, true, "its options");
+    unmount(&path("shown"));
+    expect(info("shown"), None, "the table without it");
+    expect(read("tree/sub/file"), "in sub".into(), "the source after");
+}
+
+fn files() {
+    must(fs::write(path("plain"), "covered"), "a file");
+    let wrong = mount(&path("tree"), &path("plain"), "", MS_BIND);
+    expect(wrong, Err(20), "a directory on a file");
+    bind(&path("tree/sub/file"), &path("plain"), 0);
+    expect(read("plain"), "in sub".into(), "a file on a file");
+    let busy = fs::remove_file(path("plain")).map_err(|err| err.kind());
+    expect(busy, Err(ErrorKind::ResourceBusy), "the removal of a mount");
+    unmount(&path("plain"));
+    expect(read("plain"), "covered".into(), "the file under it");
+}
+
+fn trees() {
+    must(
+        mount("tmpfs", &path("tree/inner"), "tmpfs", 0),
+        "a mount in it",
+    );
+    must(fs::write(path("tree/inner/deep"), "deep"), "a file in it");
+    bind(&path("tree"), &path("shown"), 0);
+    let alone = fs::exists(path("shown/inner/deep")).map_err(|err| err.kind());
+    expect(alone, Ok(false), "what is mounted in a bound tree");
+    unmount(&path("shown"));
+
+    bind(&path("tree"), &path("shown"), MS_REC);
+    expect(read("shown/inner/deep"), "deep".into(), "a recursive bind");
+    let (id, _, _, _) = must(info("shown").ok_or("none"), "its mountinfo");
+    let (_, parent, _, _) = must(info("shown/inner").ok_or("none"), "the copy's");
+    expect(parent, id, "the parent of the copy");
+    unmount(&path("shown"));
+    expect(
+        read("tree/inner/deep"),
+        "deep".into(),
+        "the mount it copied",
+    );
+    unmount(&path("tree/inner"));
+}
+
+/// A directory open in a bind mount that moves out of what it shows.
+fn moved_away() {
+    must(fs::create_dir(path("tree/sub/walker")), "mkdir");
+    bind(&path("tree/sub"), &path("shown"), 0);
+    let inside = must(fs::File::open(path("shown/walker")), "open");
+    must(
+        fs::rename(path("tree/sub/walker"), path("tree/walker")),
+        "rename",
+    );
+    let link = format!("/proc/self/fd/{}", inside.as_raw_fd());
+    let name = must(fs::read_link(link), "its name");
+    let outside = !name.starts_with(path("shown"));
+    expect(outside, true, "that it has no name in the mount");
+    must(fs::remove_dir(path("tree/walker")), "rmdir");
+    drop(inside);
+    unmount(&path("shown"));
+}
+
+/// A reader of either table hears of a change once.
+fn watched() {
+    for table in ["mountinfo", "mounts"] {
+        let file = must(fs::File::open(format!("/proc/self/{table}")), table);
+        let ask = || must(poll_one(&file, POLLIN | POLLPRI, 0), "poll");
+        expect(ask(), POLLIN, "a table that did not change");
+        must(
+            mount("tmpfs", &path("shown"), "tmpfs", 0),
+            "a mount to notice",
+        );
+        expect(ask(), POLLIN | POLLPRI | POLLERR, "a table that changed");
+        expect(ask(), POLLIN, "the same change again");
+        unmount(&path("shown"));
+        expect(ask(), POLLIN | POLLPRI | POLLERR, "the table after umount");
+    }
+}
+
+fn main() {
+    cases::identity::isolated(|| {
+        cases::identity::become_user(1000, 1000, &[]);
+        let refused = mount("/tmp", "/tmp", "", MS_BIND);
+        expect(refused, Err(EPERM), "a user's mount");
+    });
+    must(fs::create_dir_all(HERE), "mkdir");
+    must(mount("tmpfs", HERE, "tmpfs", 0), "a place for the test");
+    must(
+        mount("", HERE, "", MS_PRIVATE | MS_REC),
+        "a private subtree",
+    );
+    for name in ["tree/sub", "tree/inner", "shown"] {
+        must(fs::create_dir_all(path(name)), "mkdir");
+    }
+    must(fs::write(path("tree/sub/file"), "in sub"), "a file");
+    directories();
+    files();
+    trees();
+    moved_away();
+    watched();
+    unmount(HERE);
+    let _ = fs::remove_dir(HERE);
+}

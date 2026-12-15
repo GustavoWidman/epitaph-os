@@ -11,7 +11,7 @@ use spin::RwLock;
 use crate::dentry::Dentry;
 use crate::file::{AccessMode, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
-use crate::path::{Mount, MountFlags, Path};
+use crate::path::{Mount, MountFlags, Mounted, Path};
 use crate::walk::{Last, Parent, Walk};
 use crate::{
     Access, Dev, Errno, FdTable, FileSystem, FileType, FsContext, NewNode, NodeKind, RenameMode,
@@ -46,7 +46,7 @@ impl Vfs {
         let mount = Arc::new(Mount {
             id: 1,
             root: Dentry::root(root.root()),
-            fs: root,
+            fs: Mounted::new(root),
             mountpoint: RwLock::new(None),
             detached: false,
             flags: AtomicU32::new(0),
@@ -76,14 +76,85 @@ impl Vfs {
         let mount = Arc::new(Mount {
             id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
             root: Dentry::root(fs.root()),
-            fs,
+            fs: Mounted::new(fs),
             mountpoint: RwLock::new(Some(at.clone())),
             detached: false,
             flags: AtomicU32::new(flags.0),
         });
+        self.attach(alloc::vec![mount]);
+        Ok(())
+    }
+
+    /// Puts `new` in the table, on the mount points they have.
+    fn attach(&self, new: Vec<Arc<Mount>>) {
         let mut mounts = self.mounts.write();
-        at.dentry.count_mount(true);
-        mounts.push(mount);
+        for mount in new {
+            if let Some(at) = mount.mountpoint() {
+                at.dentry.count_mount(true);
+            }
+            mounts.push(mount);
+        }
+    }
+
+    /// `MS_BIND`: shows the file or directory `from` at `to` as well, over
+    /// whatever is mounted there. The new mount starts with what the one
+    /// `from` is seen through does not let files do. With `recursive`
+    /// (`MS_REC`) the mounts under `from` show under `to` too. Fails with
+    /// `ENOTDIR` if one is a directory and the other is not.
+    pub fn bind(&self, from: &Path, to: &Path, recursive: bool) -> Result<()> {
+        if from.is_dir() != to.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        if from.is_unlinked() || to.is_unlinked() {
+            return Err(Errno::ENOENT);
+        }
+        let copy = |mount: &Arc<Mount>, root: &Arc<Dentry>, at: Path| {
+            Arc::new(Mount {
+                id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
+                fs: mount.fs.clone(),
+                root: root.clone(),
+                mountpoint: RwLock::new(Some(at)),
+                detached: false,
+                flags: AtomicU32::new(mount.flags.load(Ordering::Relaxed)),
+            })
+        };
+        // The copies by what they are of, so that a mount on a copied one
+        // finds the copy to sit on. A mount comes after those it sits on,
+        // but for one moved, so the table is gone over until nothing is
+        // added.
+        let mut copies = alloc::vec![(
+            from.mount.clone(),
+            copy(&from.mount, &from.dentry, to.clone())
+        )];
+        let mut left = match recursive {
+            true => self.mounts.read().clone(),
+            false => Vec::new(),
+        };
+        loop {
+            let before = left.len();
+            left.retain(|mount| {
+                let Some(at) = mount.mountpoint() else {
+                    return false;
+                };
+                let Some((_, below)) = copies.iter().find(|(of, _)| Arc::ptr_eq(of, &at.mount))
+                else {
+                    return true;
+                };
+                if Arc::ptr_eq(&at.mount, &from.mount) && !at.dentry.is_within(&from.dentry) {
+                    return true;
+                }
+                let at = Path {
+                    mount: below.clone(),
+                    dentry: at.dentry,
+                };
+                copies.push((mount.clone(), copy(mount, &mount.root, at)));
+                false
+            });
+            if left.len() == before {
+                break;
+            }
+        }
+        self.attach(copies.into_iter().map(|(_, copy)| copy).collect());
         Ok(())
     }
 
@@ -188,7 +259,7 @@ impl Vfs {
         let mount = Arc::new(Mount {
             id: self.next_mount_id.fetch_add(1, Ordering::Relaxed),
             root: Dentry::root(fs.root()),
-            fs,
+            fs: Mounted::new(fs),
             mountpoint: RwLock::new(None),
             detached: true,
             flags: AtomicU32::new((MountFlags::NOSUID | MountFlags::NODEV).0),
@@ -236,8 +307,10 @@ impl Vfs {
         }
     }
 
+    /// Whether something is mounted on the file at `path`, whichever mount
+    /// it was seen through.
     fn is_mountpoint(&self, path: &Path) -> bool {
-        path.dentry.may_be_mountpoint() && self.mounts.read().iter().any(|mount| mount.is_on(path))
+        path.dentry.may_be_mountpoint()
     }
 
     /// Where a relative `path` starts: the working directory for `AT_FDCWD`,
@@ -396,11 +469,13 @@ impl Vfs {
                 None => return at,
             }
         }
-        let dentry = at.dentry.parent().expect("a non-root dentry has a parent");
-        self.cover(Path {
-            mount: at.mount,
-            dentry,
-        })
+        match at.dentry.parent() {
+            Some(dentry) => self.cover(Path {
+                mount: at.mount,
+                dentry,
+            }),
+            None => at,
+        }
     }
 
     /// Entry `name` of the directory `dir`, and what is mounted on it. For

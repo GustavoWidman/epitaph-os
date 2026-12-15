@@ -207,3 +207,122 @@ fn mounting_needs_a_directory() {
         .unwrap();
     assert!(!lstat.is_dir());
 }
+
+/// Binds `from` at `to` in `world`.
+fn bind(world: &World, from: &str, to: &str, recursive: bool) -> vfs::Result<()> {
+    let from = world.lookup(from)?;
+    let to = world.lookup(to)?;
+    world.vfs.bind(&from, &to, recursive)
+}
+
+#[test]
+fn a_bind_mount_shows_a_directory_at_two_places() {
+    let world = mounted();
+    world.mkdir("/at").unwrap();
+    bind(&world, "/mnt/sub", "/at", false).unwrap();
+    assert_eq!(world.read_file("/at/file").unwrap(), b"in the mount");
+    world.write_file("/at/new", b"through the bind");
+    assert_eq!(
+        world.read_file("/mnt/sub/new").unwrap(),
+        b"through the bind"
+    );
+    assert_eq!(world.read_file("/at/../top").unwrap(), b"top");
+    let at = world.lookup("/at").unwrap();
+    assert_eq!(at.mounted_part(), b"/sub");
+    assert_eq!(at.name_from(&world.fs.root()), b"/at");
+    assert_eq!(at.parent_mount_id(), world.lookup("/").unwrap().mount_id());
+    // A name crosses neither way, though both are one filesystem.
+    assert_eq!(
+        world.rename("/at/new", "/mnt/sub/newer", 0),
+        Err(Errno::EXDEV)
+    );
+}
+
+#[test]
+fn a_bind_mount_outlives_the_mount_it_shows() {
+    let world = mounted();
+    world.mkdir("/at").unwrap();
+    bind(&world, "/mnt/sub", "/at", false).unwrap();
+    let mnt = world.lookup("/mnt").unwrap();
+    world.vfs.unmount(mnt, false).unwrap();
+    assert_eq!(world.stat("/mnt/sub").err(), Some(Errno::ENOENT));
+    assert_eq!(world.read_file("/at/file").unwrap(), b"in the mount");
+}
+
+#[test]
+fn a_read_only_bind_mount_leaves_its_source_alone() {
+    let world = mounted();
+    world.mkdir("/at").unwrap();
+    bind(&world, "/mnt/sub", "/at", false).unwrap();
+    let at = world.lookup("/at").unwrap();
+    at.set_mount_flags(MountFlags::RDONLY);
+    assert_eq!(world.open("/at/file", WRONLY, 0).err(), Some(Errno::EROFS));
+    assert_eq!(world.mkdir("/at/dir"), Err(Errno::EROFS));
+    assert_eq!(world.unlink("/at/file"), Err(Errno::EROFS));
+    assert!(world.open("/mnt/sub/file", WRONLY, 0).is_ok());
+}
+
+#[test]
+fn binding_matches_files_with_files() {
+    let world = mounted();
+    assert_eq!(bind(&world, "/mnt/sub", "/top", false), Err(Errno::ENOTDIR));
+    assert_eq!(bind(&world, "/top", "/mnt/sub", false), Err(Errno::ENOTDIR));
+    bind(&world, "/mnt/sub/file", "/top", false).unwrap();
+    assert_eq!(world.read_file("/top").unwrap(), b"in the mount");
+    assert_eq!(world.unlink("/top"), Err(Errno::EBUSY));
+    // The mount point is busy through every mount that shows it.
+    world.mkdir("/all").unwrap();
+    bind(&world, "/", "/all", false).unwrap();
+    assert_eq!(world.read_file("/all/top").unwrap(), b"top");
+    assert_eq!(world.unlink("/all/top"), Err(Errno::EBUSY));
+}
+
+#[test]
+fn a_recursive_bind_copies_the_mounts_under_its_source() {
+    let world = mounted();
+    for name in ["/mnt/sub/deep", "/mnt/beside", "/at"] {
+        world.mkdir(name).unwrap();
+    }
+    for (name, dev) in [("/mnt/sub/deep", 3), ("/mnt/beside", 4)] {
+        let at = world.lookup(name).unwrap();
+        world
+            .vfs
+            .mount(&at, world.tmpfs(dev), MountFlags::default())
+            .unwrap();
+    }
+    let dev = |path: &str| world.stat(path).unwrap().dev;
+    bind(&world, "/mnt/sub", "/at", false).unwrap();
+    assert_eq!(dev("/at/deep"), dev("/mnt/sub"));
+    let at = world.lookup("/at").unwrap();
+    world.vfs.unmount(at, false).unwrap();
+
+    let before = world.vfs.mount_roots().len();
+    bind(&world, "/mnt/sub", "/at", true).unwrap();
+    assert_eq!(dev("/at/deep"), dev("/mnt/sub/deep"));
+    // `/mnt/beside` is not under the source.
+    assert_eq!(world.vfs.mount_roots().len(), before + 2);
+    let at = world.lookup("/at").unwrap();
+    assert_eq!(
+        world.lookup("/at/deep").unwrap().parent_mount_id(),
+        at.mount_id()
+    );
+    world.vfs.unmount(at, true).unwrap();
+    assert_eq!(world.vfs.mount_roots().len(), before);
+    assert_eq!(dev("/mnt/sub/deep"), Dev::new(0, 3).encode());
+}
+
+#[test]
+fn a_directory_moved_out_of_a_bind_mount_has_no_name_there() {
+    let world = mounted();
+    world.mkdir("/mnt/sub/walker").unwrap();
+    world.mkdir("/at").unwrap();
+    bind(&world, "/mnt/sub", "/at", false).unwrap();
+    world.chdir("/at/walker").unwrap();
+    world.rename("/mnt/sub/walker", "/mnt/walker", 0).unwrap();
+    assert_eq!(world.fs.getcwd().unwrap(), b"(unreachable)/walker");
+    // `..` stops at the root of the filesystem.
+    assert_eq!(
+        world.stat("../..").unwrap().ino,
+        world.stat("/mnt").unwrap().ino
+    );
+}
