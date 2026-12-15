@@ -10,7 +10,9 @@ mod memory;
 pub mod mounts;
 mod pid;
 mod system;
+mod view;
 
+use self::view::View;
 pub use self::{
     mounts::changed as mounts_changed,
     system::{RELEASE, VERSION},
@@ -41,12 +43,14 @@ use crate::{
 /// One mount of procfs. It shows the processes of a pid namespace, by the
 /// numbers they have there; the rest is the same in every mount.
 pub struct ProcFs {
-    view: PidNs,
+    view: Arc<View>,
 }
 
 impl ProcFs {
-    pub fn new(view: PidNs) -> Arc<ProcFs> {
-        Arc::new(ProcFs { view })
+    /// `EINVAL` for an option procfs does not have.
+    pub fn new(namespace: PidNs, options: &[u8]) -> Result<Arc<ProcFs>> {
+        let view = Arc::new(View::new(namespace, options)?);
+        Ok(Arc::new(ProcFs { view }))
     }
 }
 
@@ -60,11 +64,19 @@ impl FileSystem for ProcFs {
     }
 
     fn dev(&self) -> Dev {
-        self.view.proc_dev()
+        self.view.dev
     }
 
     fn name(&self) -> &'static str {
         "proc"
+    }
+
+    fn options(&self) -> String {
+        self.view.text()
+    }
+
+    fn reconfigure(&self, options: &[u8], cred: &Cred) -> Result<()> {
+        self.view.reconfigure(options, cred)
     }
 }
 
@@ -194,11 +206,22 @@ struct ProcInode {
     /// The process of a node under `/proc/<pid>`. The node shows nothing
     /// once it is reaped, even if another process gets its pid.
     process: Option<Weak<Process>>,
-    /// The pid namespace of the mount.
-    view: PidNs,
+    view: Arc<View>,
 }
 
 impl ProcInode {
+    /// Whether the caller may enter the node, if it is the directory of a
+    /// process.
+    fn check_entry(&self) -> Result<()> {
+        match (self.node, &self.process) {
+            (Node::Dir(Dir::Pid(_)), Some(process)) => {
+                let process = process.upgrade().ok_or(Errno::ESRCH)?;
+                self.view.check(&process)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The node, or `ESRCH` once the process it belongs to is gone.
     fn live(&self) -> Result<Node> {
         match &self.process {
@@ -366,6 +389,7 @@ impl Inode for ProcInode {
 
     /// What a process keeps from others is not opened for them at all.
     fn check_open(&self, access: Access) -> Result<()> {
+        self.check_entry()?;
         match self.live()? {
             Node::File(File::Pid(pid, file)) => pid::check_open(pid, file, access),
             Node::File(File::FdInfo(pid, _)) => pid::check_fdinfo(pid),
@@ -398,17 +422,24 @@ impl Inode for ProcInode {
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>> {
         let mut process = self.process.clone();
-        let node = match self.live().map_err(|_| Errno::ENOENT)? {
+        let node = self.live().map_err(|_| Errno::ENOENT)?;
+        self.check_entry()?;
+        let node = match node {
             Node::Dir(Dir::Root) => match name {
                 b"self" => Node::Link(Link::SelfDir),
-                b"mounts" => Node::Link(Link::Mounts),
-                b"net" => Node::Link(Link::Net),
+                b"mounts" if !self.view.only_processes() => Node::Link(Link::Mounts),
+                b"net" if !self.view.only_processes() => Node::Link(Link::Net),
                 _ => {
-                    match parse_pid(name).and_then(|number| process::find(self.view.id(number)?)) {
+                    let number = |number| process::find(self.view.namespace.id(number)?);
+                    match parse_pid(name).and_then(number) {
                         Some(found) => {
+                            if !self.view.shows(&found) {
+                                return Err(Errno::ENOENT);
+                            }
                             process = Some(Arc::downgrade(&found));
                             Node::Dir(Dir::Pid(found.pid()))
                         }
+                        None if self.view.only_processes() => return Err(Errno::ENOENT),
                         None => table_entry(&system::ROOT, name)?,
                     }
                 }
@@ -457,16 +488,20 @@ impl Inode for ProcInode {
         match self.live().map_err(|_| Errno::ENOENT)? {
             Node::Dir(Dir::Root) => {
                 entries.push((b"self".to_vec(), Node::Link(Link::SelfDir)));
-                entries.push((b"mounts".to_vec(), Node::Link(Link::Mounts)));
-                entries.push((b"net".to_vec(), Node::Link(Link::Net)));
-                entries.extend(table_entries(&system::ROOT));
-                process::for_each(|process| {
-                    let number = process.identity().shown(&self.view);
-                    if number != 0 {
+                if !self.view.only_processes() {
+                    entries.push((b"mounts".to_vec(), Node::Link(Link::Mounts)));
+                    entries.push((b"net".to_vec(), Node::Link(Link::Net)));
+                    entries.extend(table_entries(&system::ROOT));
+                }
+                let mut processes = Vec::new();
+                process::for_each(|process| processes.push(process.clone()));
+                for process in processes {
+                    let number = process.identity().shown(&self.view.namespace);
+                    if number != 0 && self.view.shows(&process) {
                         let directory = Node::Dir(Dir::Pid(process.pid()));
                         entries.push((format!("{number}").into_bytes(), directory));
                     }
-                });
+                }
             }
             Node::Dir(Dir::Table(table)) => entries.extend(table_entries(table)),
             Node::Dir(Dir::Pid(pid)) => entries.extend(pid::entries(pid)),
@@ -523,10 +558,12 @@ impl Inode for ProcInode {
 
     fn readlink(&self) -> Result<Vec<u8>> {
         match self.live()? {
-            Node::Link(Link::SelfDir) => match current().process().identity().shown(&self.view) {
-                0 => Err(Errno::ENOENT),
-                number => Ok(format!("{number}").into_bytes()),
-            },
+            Node::Link(Link::SelfDir) => {
+                match current().process().identity().shown(&self.view.namespace) {
+                    0 => Err(Errno::ENOENT),
+                    number => Ok(format!("{number}").into_bytes()),
+                }
+            }
             Node::Link(Link::Mounts) => Ok(b"self/mounts".to_vec()),
             Node::Link(Link::Net) => Ok(b"self/net".to_vec()),
             Node::Link(Link::Pid(pid, link)) => pid::readlink(pid, link),
@@ -573,8 +610,9 @@ impl FileOps for Opened {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        self.text
-            .read_at(offset, buf, || self.inode.live()?.text(&self.inode.view))
+        self.text.read_at(offset, buf, || {
+            self.inode.live()?.text(&self.inode.view.namespace)
+        })
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
