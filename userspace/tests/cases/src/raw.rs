@@ -271,5 +271,6 @@ pub const EOVERFLOW: i32 = 75;
 pub const EUSERS: i32 = 87;
 pub const EMSGSIZE: i32 = 90;
 pub const EOPNOTSUPP: i32 = 95;
+pub const EADDRNOTAVAIL: i32 = 99;
 pub const ETIMEDOUT: i32 = 110;
 pub const ECANCELED: i32 = 125;
