@@ -26,6 +26,14 @@ pub fn micros_per(rounds: u32, mut round: impl FnMut()) -> f64 {
     start.elapsed().as_secs_f64() * 1e6 / f64::from(rounds)
 }
 
+/// [`micros_per`], the least of four, for the round nothing disturbed.
+pub fn least_micros_per(rounds: u32, mut round: impl FnMut()) -> f64 {
+    const TIMES: usize = 4;
+    (0..TIMES)
+        .map(|_| micros_per(rounds, &mut round))
+        .fold(f64::INFINITY, f64::min)
+}
+
 pub fn mib_per_second(bytes: usize, elapsed: Duration) -> f64 {
     bytes as f64 / (1 << 20) as f64 / elapsed.as_secs_f64()
 }
