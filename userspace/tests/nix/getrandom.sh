@@ -1,6 +1,7 @@
 # glibc's getrandom, through which python3 reads random bytes, takes them
 # from the vDSO: it goes on working where a seccomp filter refuses the system
-# call, in every thread that got its key before, and a child gets others.
+# call to a thread that has its key, two threads never get the same bytes, and
+# neither do a process and its child.
 PATH=/nix/profile/bin:/bin
 exec python3 - <<'PROGRAM'
 import ctypes, os, struct, sys, threading
