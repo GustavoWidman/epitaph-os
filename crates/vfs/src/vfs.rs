@@ -4,18 +4,19 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use abi::{AtFlags, OpenFlags, AT_FDCWD};
+use abi::{AtFlags, OpenFlags, WatchMask, AT_FDCWD};
 use cred::{Capability, Cred};
 use spin::RwLock;
 
 use crate::dentry::Dentry;
 use crate::file::{AccessMode, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
+use crate::inotify;
 use crate::path::{Mount, MountFlags, Mounted, Path};
 use crate::walk::{Last, Parent, Walk};
 use crate::{
     Access, Dev, Errno, FdTable, FileSystem, FileType, FsContext, NewNode, NodeKind, RenameMode,
-    Result, SetAttr, SleepyMutex, TimeSet, PATH_MAX, S_ISGID,
+    Result, SleepyMutex, PATH_MAX, S_ISGID,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -421,22 +422,15 @@ impl Vfs {
             return Err(Errno::EPERM);
         }
         let file = match meta.file_type {
-            FileType::Regular => {
-                if truncate && !created {
-                    target.shed_privileges(caller.cred)?;
-                    target.inode().setattr(&SetAttr {
-                        size: Some(0),
-                        mtime: Some(TimeSet::Now),
-                        ..SetAttr::default()
-                    })?;
-                }
-                match target.inode().open(caller.cred) {
-                    Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags),
-                    None => OpenFile::open_inode(target, access, flags),
-                }
-            }
+            FileType::Regular => match target.inode().open(caller.cred) {
+                Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags),
+                None => OpenFile::open_inode(target, access, flags),
+            },
             FileType::Directory => OpenFile::open_inode(target, access, flags),
-            FileType::CharDevice => return self.open_device(target, flags),
+            FileType::CharDevice => {
+                let ops = self.special.open_char_device(&target, meta.rdev, flags)?;
+                OpenFile::open_ops(Some(target), access, ops, flags)
+            }
             FileType::Fifo => {
                 let ops = self.special.open_fifo(&target, flags)?;
                 // A pipe without a name stays without one.
@@ -449,6 +443,10 @@ impl Vfs {
             }
             FileType::Socket | FileType::Symlink => return Err(Errno::ENXIO),
         };
+        file.opened();
+        if truncate && !created && meta.file_type == FileType::Regular {
+            file.empty(caller.cred)?;
+        }
         Ok(Arc::new(file))
     }
 
@@ -512,6 +510,7 @@ impl Vfs {
         }
         target.access(caller.cred, Access::EXEC)?;
         let file = OpenFile::open_inode(target, AccessMode::Read, OpenFlags::O_RDONLY);
+        file.opened();
         Ok(Arc::new(file))
     }
 
@@ -622,6 +621,11 @@ impl Vfs {
                 gid,
             },
         )?;
+        let is_dir = match kind {
+            NodeKind::Directory => WatchMask::IN_ISDIR,
+            _ => WatchMask::empty(),
+        };
+        inotify::entry(&**dir.inode(), WatchMask::IN_CREATE | is_dir, name);
         Ok(Path {
             mount: dir.mount.clone(),
             dentry: dir.dentry.instantiate(name, inode),
@@ -740,6 +744,8 @@ impl Vfs {
         let _namespace = self.namespace.lock();
         dir.inode().link(&name, old.inode())?;
         dir.dentry.instantiate(&name, old.inode().clone());
+        inotify::inode(&**old.inode(), WatchMask::IN_ATTRIB);
+        inotify::entry(&**dir.inode(), WatchMask::IN_CREATE, &name);
         Ok(())
     }
 
@@ -781,8 +787,14 @@ impl Vfs {
             parent.dir.inode().rmdir(&name)?;
         } else {
             parent.dir.inode().unlink(&name)?;
+            inotify::inode(&**child.inode(), WatchMask::IN_ATTRIB);
         }
         parent.dir.dentry.detach(&child.dentry);
+        let event = WatchMask::IN_DELETE | inotify::kind(child.file_type());
+        // The watches on a file nobody has open end before the directory's
+        // hear that its name is gone.
+        drop(child);
+        inotify::entry(&**parent.dir.inode(), event, &name);
         Ok(())
     }
 
@@ -903,18 +915,42 @@ impl Vfs {
         old.dir
             .inode()
             .rename(old_name, new.dir.inode(), new_name, mode)?;
-        match (target, mode) {
+        let (from, to) = ((&old.dir, &old_name[..]), (&new.dir, &new_name[..]));
+        match (&target, mode) {
             (Some(target), RenameMode::Exchange) => {
                 new.dir.dentry.adopt(&source.dentry, new_name);
                 old.dir.dentry.adopt(&target.dentry, old_name);
+                tell_move(&source, from, to, None);
+                tell_move(target, to, from, None);
             }
             (target, _) => {
                 if let Some(target) = target {
                     new.dir.dentry.detach(&target.dentry);
                 }
                 new.dir.dentry.adopt(&source.dentry, new_name);
+                tell_move(&source, from, to, target.as_ref());
             }
         }
         Ok(())
     }
+}
+
+/// Tells the [`inotify`] watches that `moved` went from one entry of a
+/// directory to another, where it took the place of `replaced`.
+fn tell_move(moved: &Path, from: (&Path, &[u8]), to: (&Path, &[u8]), replaced: Option<&Path>) {
+    let moves = WatchMask::IN_MOVED_FROM | WatchMask::IN_MOVED_TO;
+    if inotify::wanted(moves) {
+        let cookie = inotify::cookie();
+        let kind = inotify::kind(moved.file_type());
+        for ((dir, name), event) in [
+            (from, WatchMask::IN_MOVED_FROM),
+            (to, WatchMask::IN_MOVED_TO),
+        ] {
+            inotify::tell(dir.inode().identity(), event | kind, cookie, name, false);
+        }
+    }
+    if let Some(replaced) = replaced {
+        replaced.dentry.tell_itself(WatchMask::IN_ATTRIB);
+    }
+    inotify::inode(&**moved.inode(), WatchMask::IN_MOVE_SELF);
 }

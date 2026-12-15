@@ -22,9 +22,11 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use abi::WatchMask;
 use spin::Mutex;
 
 use crate::inode::same_inode;
+use crate::inotify;
 use crate::{FileType, Inode, Result};
 
 pub(crate) struct Dentry {
@@ -196,6 +198,36 @@ impl Dentry {
         dentry
     }
 
+    /// Tells the watches on the file and on its directory that `event`
+    /// happened to it through this name.
+    #[inline]
+    pub(crate) fn tell(&self, event: WatchMask) {
+        if inotify::wanted(event) {
+            self.tell_directory(event);
+            self.tell_itself(event);
+        }
+    }
+
+    /// [`Dentry::tell`] for the watches on the directory alone.
+    fn tell_directory(&self, event: WatchMask) {
+        let named = {
+            let link = self.link.lock();
+            let directory = link.parent.as_ref().map(|parent| parent.inode.identity());
+            directory
+                .filter(|&directory| inotify::near(directory))
+                .map(|directory| (directory, link.name.clone()))
+        };
+        if let Some((directory, name)) = named {
+            let event = event | inotify::kind(self.file_type);
+            inotify::tell(directory, event, 0, &name, self.is_unlinked());
+        }
+    }
+
+    /// [`Dentry::tell`] for the watches on the file alone.
+    pub(crate) fn tell_itself(&self, event: WatchMask) {
+        inotify::inode(&*self.inode, event | inotify::kind(self.file_type));
+    }
+
     /// Marks `child` as no longer in the tree after its entry was removed.
     pub(crate) fn detach(&self, child: &Arc<Dentry>) {
         child.unlinked.store(true, Ordering::Relaxed);
@@ -260,5 +292,6 @@ impl Drop for Dentry {
                 children.remove(&link.name);
             }
         }
+        inotify::released(&*self.inode);
     }
 }

@@ -1,0 +1,625 @@
+//! What `inotify` watches and hears.
+//!
+//! A [`Mark`] is one watch: an inode, which it keeps alive, and the
+//! instance that hears what happens to it. The operations of the VFS tell
+//! of what they did once it is done, through the functions here: an event
+//! of a file reaches the watches on it and, with its name, those on its
+//! directory.
+//!
+//! Nearly every operation happens where nobody watches, so telling starts
+//! with one load of [`WANTED`], the events any watch wants. Only an event
+//! among them looks at who it concerns, and takes [`REGISTRY`]'s lock only
+//! when a watch is on an inode like it.
+//!
+//! Lock order: the registry's lock comes before an instance's. Neither is
+//! held while an inode is let go of or a reader woken.
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use abi::{InotifyEvent, Pod, WatchMask};
+use spin::Mutex;
+
+use crate::{Dev, Errno, FileSystem, FileType, Inode, Path, Result};
+
+/// The limits under `/proc/sys/fs/inotify`.
+pub struct Limits {
+    /// How many events an instance made from here on holds for its reader
+    /// before it drops more.
+    pub queued_events: AtomicU32,
+    /// How many instances each user may have.
+    pub user_instances: AtomicU32,
+    /// How many watches each user may have.
+    pub user_watches: AtomicU32,
+}
+
+pub static LIMITS: Limits = Limits {
+    queued_events: AtomicU32::new(16384),
+    user_instances: AtomicU32::new(128),
+    user_watches: AtomicU32::new(8192),
+};
+
+/// What names an object of a filesystem for as long as a watch holds its
+/// inode: see [`Inode::identity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Identity(pub u64, pub u64);
+
+impl Identity {
+    /// The identity of an inode the filesystem hands out for its object
+    /// each time: where it is.
+    pub fn of_address<T: ?Sized>(inode: *const T) -> Identity {
+        Identity(inode.cast::<()>() as u64, 0)
+    }
+
+    /// The counter of [`NEAR`] for it.
+    fn slot(self) -> &'static AtomicU32 {
+        let mixed = (self.0 ^ self.1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &NEAR[(mixed >> 56) as usize]
+    }
+}
+
+/// What the watch keeps of the mask it was made with: the events it wants,
+/// and how.
+const KEPT: WatchMask =
+    WatchMask(WatchMask::IN_ALL_EVENTS.0 | WatchMask::IN_EXCL_UNLINK.0 | WatchMask::IN_ONESHOT.0);
+
+/// The events any watch wants. Every watch wants `IN_IGNORED`, so it is
+/// there whenever there is a watch at all.
+static WANTED: AtomicU32 = AtomicU32::new(0);
+
+/// How many watches are on the inodes of each slot.
+static NEAR: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+/// What the two halves of a rename share.
+static COOKIE: AtomicU32 = AtomicU32::new(0);
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    marks: BTreeMap::new(),
+    wanted: [0; 32],
+    users: BTreeMap::new(),
+});
+
+struct Registry {
+    marks: BTreeMap<Identity, Vec<Mark>>,
+    /// How many marks want the event of each bit of [`WANTED`].
+    wanted: [u32; 32],
+    users: BTreeMap<u32, User>,
+}
+
+#[derive(Default)]
+struct User {
+    instances: u32,
+    watches: u32,
+}
+
+/// One watch.
+struct Mark {
+    queue: Arc<Queue>,
+    wd: i32,
+    /// [`KEPT`] bits.
+    mask: WatchMask,
+    inode: Arc<dyn Inode>,
+    /// The address of the filesystem the inode was reached in.
+    filesystem: usize,
+    dev: Dev,
+}
+
+/// What the instance and its watches share.
+struct Queue {
+    state: Mutex<State>,
+    /// The user whose limits count the instance and its watches.
+    user: u32,
+    /// Tells the kernel that there is something to read.
+    ready: Box<dyn Fn() + Send + Sync>,
+}
+
+struct State {
+    events: VecDeque<Event>,
+    /// What every event takes in a reader's buffer.
+    bytes: usize,
+    limit: usize,
+    /// Whether the event that says some were left out is there.
+    overflowed: bool,
+    /// The last watch descriptor given out. None is ever given out again.
+    last: i32,
+    watches: BTreeMap<i32, Identity>,
+}
+
+struct Event {
+    wd: i32,
+    mask: WatchMask,
+    cookie: u32,
+    name: Vec<u8>,
+}
+
+impl Event {
+    fn len(&self) -> usize {
+        size_of::<InotifyEvent>() + InotifyEvent::padded_len(self.name.len())
+    }
+}
+
+impl State {
+    /// Queues `event` unless it says what the last one there does. The
+    /// first one too many is left out for one that says so, and those
+    /// after it are left out alone.
+    fn push(&mut self, event: Event) {
+        let event = if self.events.len() < self.limit {
+            let same = |last: &Event| {
+                last.wd == event.wd && last.mask == event.mask && last.name == event.name
+            };
+            if self.events.back().is_some_and(same) {
+                return;
+            }
+            event
+        } else if core::mem::replace(&mut self.overflowed, true) {
+            return;
+        } else {
+            Event {
+                wd: -1,
+                mask: WatchMask::IN_Q_OVERFLOW,
+                cookie: 0,
+                name: Vec::new(),
+            }
+        };
+        self.bytes += event.len();
+        self.events.push_back(event);
+    }
+}
+
+/// What is left to do once the registry's lock is open: wake the readers
+/// and let go of the marks, whose inodes may go away with them.
+#[derive(Default)]
+struct After {
+    heard: Vec<Arc<Queue>>,
+    gone: Vec<Mark>,
+}
+
+impl After {
+    fn heard(&mut self, queue: &Arc<Queue>) {
+        if !self.heard.iter().any(|other| Arc::ptr_eq(other, queue)) {
+            self.heard.push(queue.clone());
+        }
+    }
+}
+
+fn with<R>(change: impl FnOnce(&mut Registry, &mut After) -> R) -> R {
+    let mut after = After::default();
+    let result = change(&mut REGISTRY.lock(), &mut after);
+    for queue in &after.heard {
+        (queue.ready)();
+    }
+    result
+}
+
+/// One event on its way to the watches on an inode.
+struct Telling<'a> {
+    /// One event, and `IN_ISDIR` if it is of a directory.
+    mask: WatchMask,
+    cookie: u32,
+    /// The entry it happened to, for the watches on its directory.
+    name: &'a [u8],
+    /// Whether it happened through a name that the directory no longer
+    /// has.
+    unlinked: bool,
+}
+
+impl Registry {
+    /// Counts `mask`, and the inode if it is for a new mark or one that
+    /// goes, into or out of the fast checks.
+    fn count(&mut self, mask: WatchMask, add: bool) {
+        for (bit, count) in self.wanted.iter_mut().enumerate() {
+            if mask.0 & 1 << bit == 0 {
+                continue;
+            }
+            if add {
+                *count += 1;
+            } else {
+                *count -= 1;
+            }
+            match *count {
+                0 => WANTED.fetch_and(!(1 << bit), Ordering::Relaxed),
+                _ => WANTED.fetch_or(1 << bit, Ordering::Relaxed),
+            };
+        }
+    }
+
+    fn user(&mut self, user: u32) -> &mut User {
+        self.users.entry(user).or_default()
+    }
+
+    /// Forgets a user who has nothing left.
+    fn tidy(&mut self, user: u32) {
+        let left = self.user(user);
+        if left.instances == 0 && left.watches == 0 {
+            self.users.remove(&user);
+        }
+    }
+
+    fn insert(&mut self, identity: Identity, mark: Mark) {
+        self.count(mark.mask | WatchMask::IN_IGNORED, true);
+        identity.slot().fetch_add(1, Ordering::Relaxed);
+        self.user(mark.queue.user).watches += 1;
+        mark.queue.state.lock().watches.insert(mark.wd, identity);
+        self.marks.entry(identity).or_default().push(mark);
+    }
+
+    /// Takes the mark at `index` of those on `identity` away. With `tell`
+    /// its instance hears that the watch is no more.
+    fn remove(&mut self, identity: Identity, index: usize, tell: bool, after: &mut After) {
+        let marks = self.marks.get_mut(&identity).expect("marks to take from");
+        let mark = marks.remove(index);
+        if marks.is_empty() {
+            self.marks.remove(&identity);
+        }
+        self.count(mark.mask | WatchMask::IN_IGNORED, false);
+        identity.slot().fetch_sub(1, Ordering::Relaxed);
+        self.user(mark.queue.user).watches -= 1;
+        self.tidy(mark.queue.user);
+        mark.queue.state.lock().watches.remove(&mark.wd);
+        if tell {
+            mark.tell(WatchMask::IN_IGNORED, 0, &[], after);
+        }
+        after.gone.push(mark);
+    }
+
+    fn tell(&mut self, identity: Identity, telling: &Telling<'_>, after: &mut After) {
+        let mut index = 0;
+        while let Some(mark) = self.marks.get(&identity).and_then(|marks| marks.get(index)) {
+            let past = telling.unlinked && mark.mask.contains(WatchMask::IN_EXCL_UNLINK);
+            if mark
+                .mask
+                .intersects(telling.mask & WatchMask::IN_ALL_EVENTS)
+                && !past
+            {
+                mark.tell(telling.mask, telling.cookie, telling.name, after);
+                if mark.mask.contains(WatchMask::IN_ONESHOT) {
+                    self.remove(identity, index, true, after);
+                    continue;
+                }
+            }
+            index += 1;
+        }
+    }
+
+    /// Takes the marks on `identity` that are `among` those to go away,
+    /// after telling each of `last` if it wants that.
+    fn end(
+        &mut self,
+        identity: Identity,
+        last: WatchMask,
+        among: impl Fn(&Mark) -> bool,
+        after: &mut After,
+    ) {
+        while let Some((index, mark)) = self
+            .marks
+            .get(&identity)
+            .and_then(|marks| marks.iter().enumerate().find(|(_, mark)| among(mark)))
+        {
+            // Nobody asks for the end of a filesystem and everybody hears
+            // of it.
+            let wanted = mark.mask | WatchMask::IN_UNMOUNT;
+            if wanted.intersects(last & !WatchMask::IN_ISDIR) {
+                mark.tell(last, 0, &[], after);
+            }
+            self.remove(identity, index, true, after);
+        }
+    }
+}
+
+impl Mark {
+    fn tell(&self, mask: WatchMask, cookie: u32, name: &[u8], after: &mut After) {
+        self.queue.state.lock().push(Event {
+            wd: self.wd,
+            mask,
+            cookie,
+            name: name.to_vec(),
+        });
+        after.heard(&self.queue);
+    }
+}
+
+/// Whether any watch wants one of `events`: all that an event costs where
+/// nobody watches.
+#[inline]
+pub(crate) fn wanted(events: WatchMask) -> bool {
+    WANTED.load(Ordering::Relaxed) & events.0 != 0
+}
+
+/// Whether a watch may be on the inode: it is on one of its slot.
+pub(crate) fn near(identity: Identity) -> bool {
+    identity.slot().load(Ordering::Relaxed) != 0
+}
+
+/// `IN_ISDIR` for a directory.
+pub(crate) fn kind(file_type: FileType) -> WatchMask {
+    match file_type {
+        FileType::Directory => WatchMask::IN_ISDIR,
+        _ => WatchMask::empty(),
+    }
+}
+
+/// `event` happened to `inode`, whatever name it was reached by.
+pub fn inode(inode: &dyn Inode, event: WatchMask) {
+    if wanted(event) {
+        tell(inode.identity(), event, 0, &[], false);
+    }
+}
+
+/// `event` happened to entry `name` of the directory `dir`, such as that it
+/// came or went. `event` has `IN_ISDIR` if the entry is a directory.
+pub fn entry(dir: &dyn Inode, event: WatchMask, name: &[u8]) {
+    if wanted(event & !WatchMask::IN_ISDIR) {
+        tell(dir.identity(), event, 0, name, false);
+    }
+}
+
+pub(crate) fn tell(identity: Identity, mask: WatchMask, cookie: u32, name: &[u8], unlinked: bool) {
+    if !near(identity) {
+        return;
+    }
+    let telling = Telling {
+        mask,
+        cookie,
+        name,
+        unlinked,
+    };
+    with(|registry, after| registry.tell(identity, &telling, after));
+}
+
+/// The cookie of a rename.
+pub(crate) fn cookie() -> u32 {
+    COOKIE.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+/// `inode`, which no name is left of, may be out of use: ends the watches
+/// on it if it is. Called whenever a dentry goes.
+#[inline]
+pub(crate) fn released(inode: &dyn Inode) {
+    if wanted(WatchMask::IN_IGNORED) {
+        end_unnamed(inode);
+    }
+}
+
+#[cold]
+fn end_unnamed(inode: &dyn Inode) {
+    let identity = inode.identity();
+    if near(identity) && inode.metadata().nlink == 0 {
+        with(|registry, after| registry.end(identity, WatchMask::IN_DELETE_SELF, |_| true, after));
+    }
+}
+
+/// A filesystem took the last name of `inode` away by itself, with no
+/// lookup of it: ends the watches on it unless something still has it
+/// open, whose end will.
+pub fn forgotten(inode: Arc<dyn Inode>) {
+    let identity = inode.identity();
+    if !wanted(WatchMask::IN_IGNORED) || !near(identity) {
+        return;
+    }
+    with(|registry, after| {
+        let marks = registry.marks.get(&identity).map_or(0, Vec::len);
+        // The caller's reference, and one for each mark.
+        if Arc::strong_count(&inode) == 1 + marks {
+            registry.end(identity, WatchMask::IN_DELETE_SELF, |_| true, after);
+        }
+    });
+}
+
+/// `filesystem` is mounted nowhere any more: ends the watches on what is in
+/// it.
+pub(crate) fn unmounted(filesystem: &Arc<dyn FileSystem>) {
+    if !wanted(WatchMask::IN_IGNORED) {
+        return;
+    }
+    let address = address(filesystem);
+    with(|registry, after| {
+        let inside = |mark: &Mark| mark.filesystem == address;
+        let ending: Vec<(Identity, FileType)> = registry
+            .marks
+            .iter()
+            .filter(|(_, marks)| marks.iter().any(inside))
+            .map(|(&identity, marks)| (identity, marks[0].inode.metadata().file_type))
+            .collect();
+        for (identity, file_type) in ending {
+            let last = WatchMask::IN_UNMOUNT | kind(file_type);
+            registry.end(identity, last, inside, after);
+        }
+    });
+}
+
+fn address(filesystem: &Arc<dyn FileSystem>) -> usize {
+    Arc::as_ptr(filesystem).cast::<()>() as usize
+}
+
+/// An inotify instance: the watches a program set and the events they
+/// heard that it has yet to read.
+pub struct Instance {
+    queue: Arc<Queue>,
+}
+
+impl Instance {
+    /// An instance of `user`, which calls `ready` whenever it has something
+    /// new to read. `EMFILE` if the user has too many.
+    pub fn new(user: u32, ready: impl Fn() + Send + Sync + 'static) -> Result<Instance> {
+        with(|registry, _| {
+            let limit = LIMITS.user_instances.load(Ordering::Relaxed);
+            let count = registry.user(user);
+            if count.instances >= limit {
+                registry.tidy(user);
+                return Err(Errno::EMFILE);
+            }
+            count.instances += 1;
+            Ok(())
+        })?;
+        Ok(Instance {
+            queue: Arc::new(Queue {
+                state: Mutex::new(State {
+                    events: VecDeque::new(),
+                    bytes: 0,
+                    overflowed: false,
+                    limit: LIMITS.queued_events.load(Ordering::Relaxed) as usize,
+                    last: 0,
+                    watches: BTreeMap::new(),
+                }),
+                user,
+                ready: Box::new(ready),
+            }),
+        })
+    }
+
+    /// Watches the file at `path` for the events in `mask`, or changes what
+    /// the watch already on it wants. Returns its descriptor. Fails with
+    /// `ENOSPC` if the user has too many, and with `EEXIST` if
+    /// `IN_MASK_CREATE` asks for a new one and there is one.
+    pub fn watch(&self, path: &Path, mask: WatchMask) -> Result<i32> {
+        let identity = path.inode().identity();
+        let wanted = mask & KEPT;
+        with(|registry, _| {
+            let marks = registry.marks.entry(identity).or_default();
+            let mine = |mark: &&mut Mark| Arc::ptr_eq(&mark.queue, &self.queue);
+            if let Some(mark) = marks.iter_mut().find(mine) {
+                if mask.contains(WatchMask::IN_MASK_CREATE) {
+                    return Err(Errno::EEXIST);
+                }
+                let old = mark.mask;
+                mark.mask = match mask.contains(WatchMask::IN_MASK_ADD) {
+                    true => old | wanted,
+                    false => wanted,
+                };
+                let (new, wd) = (mark.mask, mark.wd);
+                registry.count(new, true);
+                registry.count(old, false);
+                return Ok(wd);
+            }
+            if marks.is_empty() {
+                registry.marks.remove(&identity);
+            }
+            let limit = LIMITS.user_watches.load(Ordering::Relaxed);
+            if registry.user(self.queue.user).watches >= limit {
+                return Err(Errno::ENOSPC);
+            }
+            let wd = {
+                let mut state = self.queue.state.lock();
+                state.last = state.last.checked_add(1).ok_or(Errno::ENOSPC)?;
+                state.last
+            };
+            let filesystem = path.filesystem();
+            let mark = Mark {
+                queue: self.queue.clone(),
+                wd,
+                mask: wanted,
+                inode: path.inode().clone(),
+                filesystem: address(filesystem),
+                dev: filesystem.dev(),
+            };
+            registry.insert(identity, mark);
+            Ok(wd)
+        })
+    }
+
+    /// Ends the watch `wd`; `EINVAL` if there is none.
+    pub fn unwatch(&self, wd: i32) -> Result<()> {
+        with(|registry, after| {
+            let identity = self.queue.state.lock().watches.get(&wd).copied();
+            let identity = identity.ok_or(Errno::EINVAL)?;
+            let index = registry.index(identity, &self.queue);
+            registry.remove(identity, index, true, after);
+            Ok(())
+        })
+    }
+
+    /// Moves events into `buf` until it is full or there are no more, and
+    /// returns their size; `None` when there are none, and `EINVAL` if
+    /// `buf` is too small for the next.
+    pub fn read(&self, buf: &mut [u8]) -> Option<Result<usize>> {
+        let mut state = self.queue.state.lock();
+        let mut filled = 0;
+        while let Some(event) = state.events.front() {
+            let len = event.len();
+            let Some(record) = buf.get_mut(filled..filled + len) else {
+                break;
+            };
+            let (head, name) = record.split_at_mut(size_of::<InotifyEvent>());
+            let values = InotifyEvent {
+                wd: event.wd,
+                mask: event.mask.0,
+                cookie: event.cookie,
+                len: name.len() as u32,
+            };
+            head.copy_from_slice(values.as_bytes());
+            name.fill(0);
+            name[..event.name.len()].copy_from_slice(&event.name);
+            filled += len;
+            if event.mask == WatchMask::IN_Q_OVERFLOW {
+                state.overflowed = false;
+            }
+            state.bytes -= len;
+            state.events.pop_front();
+        }
+        match filled {
+            0 if state.events.is_empty() => None,
+            0 => Some(Err(Errno::EINVAL)),
+            filled => Some(Ok(filled)),
+        }
+    }
+
+    /// The size of every event there is to read.
+    pub fn pending(&self) -> usize {
+        self.queue.state.lock().bytes
+    }
+
+    /// What `/proc/<pid>/fdinfo` shows: a line for each watch, the newest
+    /// first.
+    pub fn fdinfo(&self) -> String {
+        let marks: Vec<(i32, WatchMask, Dev, Arc<dyn Inode>)> = with(|registry, _| {
+            let state = self.queue.state.lock();
+            let newest_first = state.watches.iter().rev();
+            newest_first
+                .map(|(&wd, &identity)| {
+                    let mark = &registry.marks[&identity][registry.index(identity, &self.queue)];
+                    (wd, mark.mask, mark.dev, mark.inode.clone())
+                })
+                .collect()
+        });
+        let mut text = String::new();
+        for (wd, mask, dev, inode) in marks {
+            let ino = inode.metadata().ino;
+            let dev = u64::from(dev.major) << 20 | u64::from(dev.minor);
+            text += &format!(
+                "inotify wd:{wd:x} ino:{ino:x} sdev:{dev:x} mask:{:x} ignored_mask:0 \n",
+                mask.0
+            );
+        }
+        text
+    }
+}
+
+impl Registry {
+    /// Which of the marks on `identity` is the one of `queue`, which has
+    /// one there.
+    fn index(&self, identity: Identity, queue: &Arc<Queue>) -> usize {
+        self.marks[&identity]
+            .iter()
+            .position(|mark| Arc::ptr_eq(&mark.queue, queue))
+            .expect("a watch has its mark")
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        with(|registry, after| {
+            let watches = core::mem::take(&mut self.queue.state.lock().watches);
+            for identity in watches.into_values() {
+                let index = registry.index(identity, &self.queue);
+                registry.remove(identity, index, false, after);
+            }
+            registry.user(self.queue.user).instances -= 1;
+            registry.tidy(self.queue.user);
+        });
+    }
+}
