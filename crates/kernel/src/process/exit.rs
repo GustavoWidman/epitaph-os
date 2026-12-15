@@ -240,6 +240,8 @@ pub(super) fn forget_thread(process: &Arc<Process>, tid: Pid) {
             _ => None,
         }
     };
+    // One that runs a new program waits for this.
+    process.thread_exited.wake_all();
     if let Some(status) = complete {
         become_zombie(process, status);
     }

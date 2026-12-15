@@ -366,11 +366,9 @@ fn shares_fs_with(thread: &Thread, which: impl Fn(&Process) -> bool) -> bool {
 }
 
 /// Ends every other thread of `process` and waits until they are gone, so
-/// the new image starts with the caller alone.
+/// the new image starts with the caller alone. That takes the tracer of one
+/// to collect it, unless the process is killed.
 fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) {
-    if process.with_threads(|threads| threads.len()) == 1 {
-        return;
-    }
     process.with_threads(|threads| {
         for task in threads.iter().filter(|task| !Arc::ptr_eq(task, caller)) {
             if let Some(thread) = task.user() {
@@ -379,9 +377,13 @@ fn end_other_threads(process: &Arc<Process>, caller: &Arc<Task>) {
         }
     });
     signal::wake_others(process, caller);
+    let alone = || {
+        process.with_threads(|threads| threads.len()) == 1
+            && (!process.has_lingering_threads() || signal::is_ending(process))
+    };
     process
         .thread_exited
-        .wait_until(|| (process.with_threads(|threads| threads.len()) == 1).then_some(()));
+        .wait_until(|| alone().then_some(()));
 }
 
 /// An open file `exec` reads its image from.
