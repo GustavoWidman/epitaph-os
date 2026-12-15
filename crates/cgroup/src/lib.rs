@@ -14,6 +14,7 @@ extern crate alloc;
 
 mod control;
 pub mod cpu;
+pub mod devices;
 mod file;
 pub mod memory;
 pub mod number;
@@ -120,6 +121,7 @@ struct Group<T> {
     cpu: cpu::Settings,
     memory: memory::Memory,
     pids: Pids,
+    filters: devices::Filters,
 }
 
 impl<T> Group<T> {
@@ -173,6 +175,7 @@ impl<T: Clone> Tree<T> {
             cpu: cpu::Settings::DEFAULT,
             memory: memory::Memory::new(),
             pids: Pids::new(0),
+            filters: devices::Filters::default(),
         };
         self.groups.insert(id, group);
         id
