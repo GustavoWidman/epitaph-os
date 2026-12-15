@@ -27,6 +27,16 @@ fn main() {
     );
     must(fs::write(count, before), count);
 
+    let program = "/proc/sys/kernel/modprobe";
+    let before = must(fs::read_to_string(program), program);
+    must(fs::write(program, "/bin/true\n"), program);
+    expect(
+        fs::read_to_string(program).ok(),
+        Some("/bin/true\n".into()),
+        program,
+    );
+    must(fs::write(program, before), program);
+
     let adjust = "/proc/self/oom_score_adj";
     expect(
         fs::read_to_string(adjust).ok(),

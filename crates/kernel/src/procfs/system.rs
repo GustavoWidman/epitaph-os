@@ -17,7 +17,9 @@ use crate::{
     fs::{self, devpts},
     inet, locks, mm, netdev, percpu,
     process::{self, pid::PID_MAX},
-    random, sched, time, uts,
+    random, sched,
+    sync::IrqSpinLock,
+    time, uts,
 };
 
 /// The release `uname` reports.
@@ -151,6 +153,7 @@ static SYS_KERNEL: Table = Table {
             "hostname",
             Entry::Control(|| uts::HOST.line(), |text| uts::HOST.set_line(text)),
         ),
+        ("modprobe", Entry::Control(modprobe, set_modprobe)),
         ("ngroups_max", Entry::File(|| line(65536))),
         ("osrelease", Entry::File(|| text(RELEASE))),
         ("ostype", Entry::File(|| text("Linux"))),
@@ -206,6 +209,24 @@ fn drop_caches(text: &[u8]) -> vfs::Result<()> {
         }
         _ => Err(abi::Errno::EINVAL),
     }
+}
+
+/// `/proc/sys/kernel/modprobe`: the program that loads modules, as it was
+/// last set. The kernel has no modules and never runs it.
+static MODPROBE: IrqSpinLock<Option<String>> = IrqSpinLock::new(None);
+
+fn modprobe() -> String {
+    let path = MODPROBE.lock().clone();
+    text(path.as_deref().unwrap_or("/sbin/modprobe"))
+}
+
+fn set_modprobe(text: &[u8]) -> vfs::Result<()> {
+    /// `KMOD_PATH_LEN`.
+    const LONGEST: usize = 256;
+    let path = core::str::from_utf8(text).map_err(|_| abi::Errno::EINVAL)?;
+    let path: String = path.trim_end().chars().take(LONGEST - 1).collect();
+    *MODPROBE.lock() = Some(path);
+    Ok(())
 }
 
 /// `/proc/sys/vm/max_map_count`: how many mappings a process may have.
