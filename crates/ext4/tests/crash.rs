@@ -6,10 +6,10 @@
 
 mod rw;
 
-use ext4::{Filesystem, NodeKind};
+use ext4::{Error, Filesystem, NodeKind};
 use rw::churn::{churn, Rng};
 use rw::cut::cut_everywhere;
-use rw::{e2fsck_replay, ext4_image, Mem, Rig};
+use rw::{e2fsck_replay, ext4_image, Mem, Node, Rig};
 
 const MIB: u64 = 1 << 20;
 
@@ -80,4 +80,59 @@ fn a_cut_frees_unlinked_inodes_still_open() {
     };
     let (clean, again) = rw::fsck(&fixed);
     assert!(clean, "{text}\n{again}");
+}
+
+/// Of files that no directory names a cut leaves nothing, and of one that
+/// got its name in a commit, that file whole.
+#[test]
+fn a_cut_frees_files_without_a_name() {
+    let base = ext4_image(16 * MIB, &[]);
+    let mut rig = Rig::mount(base);
+    let data = rw::pattern(5, 200_000);
+    let files = [(); 3].map(|()| {
+        let now = rig.now();
+        let inode = rig.fs.create_unnamed(2, 0o600, 0, 0, now).unwrap();
+        assert_eq!(inode.links, 0);
+        rig.model.nodes.insert(inode.ino, Node::File(Vec::new()));
+        rig.write(inode.ino, 0, &data).unwrap();
+        inode.ino
+    });
+    rig.fs.commit().unwrap();
+    let without = rig.dev.bytes();
+    let now = rig.now();
+    let named = rig.fs.link(2, b"named", files[1], now).unwrap();
+    assert_eq!(named.links, 1);
+    rig.fs.commit().unwrap();
+    let with = rig.dev.bytes();
+
+    for (image, left) in [(without, None), (with, Some(files[1]))] {
+        let dev = Mem::new(image);
+        let mut fs = Filesystem::mount(dev.clone(), rw::at(1_800_000_000)).unwrap();
+        for ino in files {
+            assert_eq!(fs.inode(ino).is_ok(), left == Some(ino), "inode {ino}");
+        }
+        let root = fs.root().unwrap();
+        let entry = fs.lookup(&root, b"named").unwrap();
+        assert_eq!(entry.map(|entry| entry.ino), left);
+        if let Some(ino) = left {
+            let mut read = vec![0; data.len()];
+            let inode = fs.inode(ino).unwrap();
+            assert_eq!(fs.read(&inode, 0, &mut read).unwrap(), data.len());
+            assert!(read == data, "the file lost its contents");
+        }
+        fs.unmount().unwrap();
+        rw::assert_clean(&dev.bytes());
+    }
+}
+
+/// A name goes to a file that was unlinked only while it is an orphan.
+#[test]
+fn a_freed_inode_takes_no_name() {
+    let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
+    let now = rig.now();
+    let inode = rig.fs.create_unnamed(2, 0o600, 0, 0, now).unwrap();
+    rig.fs.release(inode.ino, now).unwrap();
+    let linked = rig.fs.link(2, b"late", inode.ino, now);
+    assert!(matches!(linked, Err(Error::NotFound)), "{linked:?}");
+    rig.finish();
 }

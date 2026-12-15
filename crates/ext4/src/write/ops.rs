@@ -147,14 +147,38 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(())
     }
 
+    /// Creates a regular file that no directory names, near `dir`, and
+    /// returns it. It is on the orphan list, until [`Filesystem::link`]
+    /// gives it a name or [`Filesystem::release`] frees it.
+    pub fn create_unnamed(
+        &mut self,
+        dir: u32,
+        perm: u16,
+        uid: u32,
+        gid: u32,
+        now: Time,
+    ) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        self.directory(dir)?;
+        let ino = self.alloc_inode(dir, false)?;
+        self.fresh_inode(ino, FileType::Regular, perm, uid, gid, now)?;
+        self.orphan(ino)?;
+        self.load(ino)
+    }
+
     /// Adds entry `name` of directory `dir` for inode `ino`, which is not
-    /// a directory.
+    /// a directory, and takes it off the orphan list if it has no other
+    /// name. `NotFound` for one with no names that is not on the list.
     pub fn link(&mut self, dir: u32, name: &[u8], ino: u32, now: Time) -> Result<Inode, Error> {
         self.state()?;
         self.stamp(now)?;
         Self::check_name(name)?;
         let mut parent = self.directory(dir)?;
-        let mut inode = self.read_inode(ino, false)?;
+        let mut inode = self.load(ino)?;
+        if inode.links == 0 && !self.state()?.orphans.contains(&ino) {
+            return Err(Error::NotFound);
+        }
         if inode.file_type() == FileType::Directory {
             return Err(Error::IsDir);
         }
@@ -169,6 +193,10 @@ impl<S: BlockSource> Filesystem<S> {
         parent.mtime = now;
         parent.ctime = now;
         self.write_inode(&parent)?;
+        if inode.links == 0 {
+            self.unorphan(ino)?;
+            inode.dtime = 0;
+        }
         inode.links += 1;
         inode.ctime = now;
         self.write_inode(&inode)?;

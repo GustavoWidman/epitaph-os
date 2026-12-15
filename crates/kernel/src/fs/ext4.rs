@@ -45,7 +45,7 @@
 //! each file's pages and the device's.
 //!
 //! An inode whose last link goes while it is open moves to the orphan
-//! list; the flusher frees it once nothing holds it, and a mount after a
+//! list, and a file of `O_TMPFILE` is on it until it gets a name; the flusher frees it once nothing holds it, and a mount after a
 //! crash frees what the list holds.
 
 use alloc::{
@@ -312,7 +312,8 @@ struct Shared {
     /// used, so a write that would not find room at writeback fails at
     /// once with `ENOSPC`.
     reserved: AtomicU64,
-    /// The inodes on the orphan list: unlinked while something held them.
+    /// The inodes on the orphan list: unlinked while something held them, or
+    /// not named yet.
     orphans: SpinLock<BTreeSet<u32>>,
     /// Wakes the flusher before its interval ends.
     kick: AtomicBool,
@@ -1538,6 +1539,9 @@ struct Node {
     /// A truncate to nothing cut contents, and no writer closed the file
     /// since.
     emptied: AtomicBool,
+    /// A name may be given to it though it has none, as to a new file of
+    /// `O_TMPFILE`.
+    linkable: AtomicBool,
     /// Whether the file has file capabilities, one of `FILE_CAPS_*`:
     /// every write asks. Changes and answers both hold the filesystem's
     /// lock.
@@ -1591,6 +1595,7 @@ impl Node {
             landings: SpinLock::new(Vec::new()),
             writable_maps: AtomicUsize::new(0),
             emptied: AtomicBool::new(false),
+            linkable: AtomicBool::new(false),
             file_caps: AtomicU8::new(FILE_CAPS_UNKNOWN),
             me: me.clone(),
         });
@@ -3172,6 +3177,24 @@ impl Inode for Node {
         Ok(child)
     }
 
+    fn unnamed(&self, node: NewNode<'_>, linkable: bool) -> vfs::Result<Arc<dyn Inode>> {
+        self.dir()?;
+        self.shared.writable()?;
+        self.shared.room_for_names()?;
+        let file = {
+            let mut fs = self.shared.fs.write();
+            let raw = fs
+                .create_unnamed(self.ino, node.perm as u16, node.uid, node.gid, now())
+                .map_err(report)?;
+            let file = Node::insert(&self.shared, &fs, raw);
+            file.linkable.store(linkable, Ordering::Relaxed);
+            self.shared.orphans.lock().insert(file.ino);
+            file
+        };
+        self.shared.after_change();
+        Ok(file)
+    }
+
     fn link(&self, name: &[u8], inode: &Arc<dyn Inode>) -> vfs::Result<()> {
         self.dir()?;
         self.shared.writable()?;
@@ -3179,8 +3202,16 @@ impl Inode for Node {
         self.shared.room_for_names()?;
         {
             let mut fs = self.shared.fs.write();
+            let first = target.raw.lock().links == 0;
+            if first && !target.linkable.load(Ordering::Relaxed) {
+                return Err(Errno::ENOENT);
+            }
             let raw = fs.link(self.ino, name, target.ino, now()).map_err(report)?;
             target.changed(&fs, raw, false);
+            if first {
+                target.linkable.store(false, Ordering::Relaxed);
+                self.shared.orphans.lock().remove(&target.ino);
+            }
             self.shared.refresh(&fs, self.ino);
         }
         self.names.lock().insert(name.to_vec(), Some(target.ino));
