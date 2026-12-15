@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::ops::{BitAnd, BitOr};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{Dirent64, OpenFlags, Pod, Stat, Statx, WatchMask};
 use spin::{Mutex, Once};
@@ -315,8 +315,6 @@ pub struct OpenFile {
     io: Io,
     flags: AtomicU32,
     offset: SleepyMutex<u64>,
-    /// The count of [`Inode::changes`] that `poll` last told of.
-    seen: AtomicU64,
     /// What the kernel keeps with the description, once it needs to.
     attachment: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     /// What hears of the description going away: `epoll` interests in it.
@@ -331,10 +329,7 @@ impl OpenFile {
     }
 
     pub(crate) fn open_inode(path: Path, access: AccessMode, flags: OpenFlags) -> OpenFile {
-        let seen = path.inode().changes().map_or(0, |(count, _)| count);
-        let mut file = OpenFile::new(Some(path), Io::Inode(access), flags);
-        *file.seen.get_mut() = seen;
-        file
+        OpenFile::new(Some(path), Io::Inode(access), flags)
     }
 
     pub(crate) fn open_ops(
@@ -373,7 +368,6 @@ impl OpenFile {
             io,
             flags: AtomicU32::new(flags.0 & !OPEN_ONLY),
             offset: SleepyMutex::new(0),
-            seen: AtomicU64::new(0),
             attachment: Mutex::new(None),
             release_hooks: Mutex::new(Vec::new()),
             unlock: Once::new(),
@@ -398,10 +392,7 @@ impl OpenFile {
     /// Where the file announces readiness changes; `None` for a file that
     /// is always ready.
     pub fn poll_head(&self) -> Option<Arc<dyn PollHead>> {
-        match (&self.io, &self.path) {
-            (Io::Inode(_), Some(path)) => Some(path.inode().changes()?.1),
-            _ => self.ops()?.poll_head(),
-        }
+        self.ops()?.poll_head()
     }
 
     /// What the kernel keeps with the description: what `make` returned the
@@ -1002,14 +993,7 @@ impl OpenFile {
         match &self.io {
             Io::Path => PollEvents::NVAL,
             Io::Inode(_) => {
-                let always =
-                    PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM;
-                match self.path.as_ref().and_then(|path| path.inode().changes()) {
-                    Some((count, _)) if self.seen.swap(count, Ordering::Relaxed) != count => {
-                        always | PollEvents::PRI | PollEvents::ERR
-                    }
-                    _ => always,
-                }
+                PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
             }
             Io::Ops(_, ops) => ops.poll(self),
         }

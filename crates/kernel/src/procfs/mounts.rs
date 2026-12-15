@@ -23,10 +23,12 @@ pub fn changed() {
     }
 }
 
-/// What [`vfs::Inode::changes`] says of both tables.
-pub(super) fn changes() -> (u64, Arc<dyn PollHead>) {
-    let head = HEAD.call_once(|| Arc::new(Head::new())).clone();
-    (CHANGES.load(Ordering::Relaxed), head)
+pub(super) fn changes() -> u64 {
+    CHANGES.load(Ordering::Relaxed)
+}
+
+pub(super) fn head() -> Arc<dyn PollHead> {
+    HEAD.call_once(|| Arc::new(Head::new())).clone()
 }
 
 /// `/proc/<pid>/mounts`, as seen from `root`.
