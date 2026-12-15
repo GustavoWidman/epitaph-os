@@ -6,6 +6,7 @@ members = [
   "crates/bpf",
   "crates/cgroup",
   "crates/clock",
+  "crates/coredump",
   "crates/cpio",
   "crates/cred",
   "crates/ext4",
@@ -42,6 +43,7 @@ backtrace = { path = "crates/backtrace" }
 bpf = { path = "crates/bpf" }
 cgroup = { path = "crates/cgroup" }
 clock = { path = "crates/clock" }
+coredump = { path = "crates/coredump" }
 cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
 epitaph-boot = { path = "crates/boot" }
