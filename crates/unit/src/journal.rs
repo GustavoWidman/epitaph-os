@@ -23,7 +23,29 @@ pub struct Entry {
     pub unit: Option<Rc<str>>,
     pub identifier: Option<Rc<str>>,
     pub pid: Option<Pid>,
+    pub transport: Transport,
     pub message: String,
+}
+
+/// The way an entry came, as `_TRANSPORT` names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transport {
+    Kernel,
+    Syslog,
+    #[default]
+    Journal,
+    Stdout,
+}
+
+impl Transport {
+    fn name(self) -> &'static str {
+        match self {
+            Transport::Kernel => "kernel",
+            Transport::Syslog => "syslog",
+            Transport::Journal => "journal",
+            Transport::Stdout => "stdout",
+        }
+    }
 }
 
 impl Entry {
@@ -35,8 +57,27 @@ impl Entry {
             unit,
             identifier: Some("systemd".into()),
             pid: Some(1),
+            transport: Transport::Journal,
             message,
         }
+    }
+
+    /// Takes the sender's name off the front of the message, and its process
+    /// if it is there: `name[123]: text`.
+    fn take_tag(&mut self) {
+        let Some((tag, text)) = self.message.split_once(':') else {
+            return;
+        };
+        let (name, pid) = match tag.split_once('[') {
+            Some((name, pid)) => (name, pid.strip_suffix(']').and_then(|pid| pid.parse().ok())),
+            None => (tag, None),
+        };
+        if name.is_empty() || tag.contains(char::is_whitespace) {
+            return;
+        }
+        self.identifier = Some(name.into());
+        self.pid = pid;
+        self.message = text.strip_prefix(' ').unwrap_or(text).to_string();
     }
 
     fn cost(&self) -> usize {
@@ -185,6 +226,8 @@ pub struct Filter {
     pub units: Vec<String>,
     pub identifiers: Vec<String>,
     pub priorities: Option<(u8, u8)>,
+    /// Only what came from the kernel's log.
+    pub kernel: bool,
 }
 
 impl Filter {
@@ -197,6 +240,7 @@ impl Filter {
                     .identifier
                     .as_deref()
                     .is_some_and(|name| self.identifiers.iter().any(|want| want == name)))
+            && (!self.kernel || entry.transport == Transport::Kernel)
             && self
                 .priorities
                 .is_none_or(|(low, high)| (low..=high).contains(&entry.priority))
@@ -365,6 +409,7 @@ fn json(entry: &Entry, hostname: &str, boot_id: &str, out: &mut String) {
         ("__MONOTONIC_TIMESTAMP", Some(&monotonic)),
         ("_BOOT_ID", Some(boot_id)),
         ("_HOSTNAME", Some(hostname)),
+        ("_TRANSPORT", Some(entry.transport.name())),
         ("PRIORITY", Some(&priority)),
         ("_SYSTEMD_UNIT", entry.unit.as_deref()),
         ("SYSLOG_IDENTIFIER", entry.identifier.as_deref()),
@@ -429,21 +474,61 @@ pub fn syslog(datagram: &[u8]) -> Entry {
         unit: None,
         identifier: None,
         pid: None,
+        transport: Transport::Syslog,
         message: rest.to_string(),
     };
-    // The name ends at a `[` or at the colon, and has no space in it.
-    if let Some((tag, message)) = rest.split_once(':') {
-        let (name, pid) = match tag.split_once('[') {
-            Some((name, pid)) => (name, pid.strip_suffix(']').and_then(|pid| pid.parse().ok())),
-            None => (tag, None),
-        };
-        if !name.is_empty() && !tag.contains(char::is_whitespace) {
-            entry.identifier = Some(name.into());
-            entry.pid = pid;
-            entry.message = message.strip_prefix(' ').unwrap_or(message).to_string();
-        }
-    }
+    entry.take_tag();
     entry
+}
+
+/// Reads a message of the kernel's log, as `/dev/kmsg` gives it:
+/// `6,339,5140900,-;text`, with bytes of the text as `\x0a`. Lines about the
+/// device it is from follow. Returns its number, too, and the entry's clock
+/// has only the time since boot. `None` if it is malformed.
+pub fn kernel(message: &[u8]) -> Option<(u64, Entry)> {
+    let text = String::from_utf8_lossy(message);
+    let (head, text) = text.split_once(';')?;
+    let mut fields = head.split(',');
+    let priority: u16 = fields.next()?.parse().ok()?;
+    let number = fields.next()?.parse().ok()?;
+    let monotonic = fields.next()?.parse().ok()?;
+    let is_kernels = priority >> 3 == 0;
+    let mut entry = Entry {
+        clock: Clock {
+            monotonic,
+            realtime: 0,
+        },
+        priority: (priority & 7) as u8,
+        unit: None,
+        identifier: is_kernels.then(|| "kernel".into()),
+        pid: None,
+        transport: Transport::Kernel,
+        message: unescape(text.split('\n').next()?),
+    };
+    if !is_kernels {
+        entry.take_tag();
+    }
+    Some((number, entry))
+}
+
+/// Text with the bytes that `\x0a` and the like stand for.
+fn unescape(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [byte, after @ ..] = rest {
+        let escaped = || {
+            let (digits, after) = after.strip_prefix(b"x")?.split_first_chunk::<2>()?;
+            let digits = std::str::from_utf8(digits).ok()?;
+            Some((u8::from_str_radix(digits, 16).ok()?, after))
+        };
+        let (byte, after) = match byte {
+            b'\\' => escaped().unwrap_or((b'\\', after)),
+            _ => (*byte, after),
+        };
+        bytes.push(byte);
+        rest = after;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Takes `Jan  2 03:04:05 ` off the front.
@@ -471,6 +556,7 @@ pub fn native(datagram: &[u8], trusted: bool) -> Option<Entry> {
         unit: None,
         identifier: None,
         pid: None,
+        transport: Transport::Journal,
         message: String::new(),
     };
     let mut found = false;
