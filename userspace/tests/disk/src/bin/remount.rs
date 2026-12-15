@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use cases::identity::{expect, must};
 use cases::raw::{at, call, text, Sys};
@@ -20,6 +21,9 @@ const PATH: &str = "/remount-removed";
 /// come and go before each.
 const ROUNDS: usize = 10;
 const FILES: usize = 20;
+/// How often more to ask for that, a millisecond apart: on Linux a lookup
+/// under way holds a removed file for the moment it takes.
+const TRIES: usize = 100;
 
 fn remount(flags: u64) -> Result<(), i32> {
     let (root, none) = (text("/"), text("none"));
@@ -130,7 +134,14 @@ fn looked_up_meanwhile(free: u64) {
 /// Makes the root read-only, counts its free inodes, and makes it writable
 /// again.
 fn left_nothing(free: u64, after: &str) {
-    let done = remount(MS_RDONLY);
+    let mut done = remount(MS_RDONLY);
+    for _ in 0..TRIES {
+        if done != Err(EBUSY) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+        done = remount(MS_RDONLY);
+    }
     let left = free_inodes();
     must(remount(0), "a root to write again");
     must(done, &format!("a read-only root after {after}"));
