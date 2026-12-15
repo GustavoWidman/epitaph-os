@@ -41,7 +41,13 @@ pub enum Class {
     Bounded,
     /// May wait for anything.
     Unbounded,
+    /// Ends as soon as the disk has done its part, and its thread waits for
+    /// that before it ends. Jobs of the other classes can hold up those
+    /// behind them for good, so it shares no worker with them.
+    Awaited,
 }
+
+const CLASSES: usize = 3;
 
 /// Whom a job is done as.
 #[derive(Clone)]
@@ -93,10 +99,10 @@ struct Running {
 
 #[derive(Default)]
 struct State {
-    waiting: [VecDeque<Item>; 2],
+    waiting: [VecDeque<Item>; CLASSES],
     running: Vec<Running>,
-    workers: [u32; 2],
-    idle: [u32; 2],
+    workers: [u32; CLASSES],
+    idle: [u32; CLASSES],
     /// The process ends: no job is taken.
     closed: bool,
 }
@@ -117,11 +123,11 @@ impl State {
 
 pub struct Workers {
     state: IrqSpinLock<State>,
-    limits: [AtomicU32; 2],
+    limits: [AtomicU32; CLASSES],
     /// The CPUs its workers may run on.
     cpus: AtomicU64,
     /// Idle workers of each class.
-    come: [WaitQueue; 2],
+    come: [WaitQueue; CLASSES],
     /// Whoever waits for jobs or workers to be done.
     gone: WaitQueue,
 }
@@ -142,9 +148,9 @@ impl Workers {
         let cpus = percpu::online().iter().count() as u32;
         Workers {
             state: IrqSpinLock::new(State::default()),
-            limits: [AtomicU32::new(4 * cpus), AtomicU32::new(UNBOUNDED_LIMIT)],
+            limits: [4 * cpus, UNBOUNDED_LIMIT, 4 * cpus].map(AtomicU32::new),
             cpus: AtomicU64::new(CpuSet::ALL.0),
-            come: [WaitQueue::new(), WaitQueue::new()],
+            come: [const { WaitQueue::new() }; CLASSES],
             gone: WaitQueue::new(),
         }
     }
@@ -225,7 +231,7 @@ impl Workers {
             come.wake_all();
         }
         self.gone
-            .wait_until(|| (self.state.lock().workers == [0; 2]).then_some(()));
+            .wait_until(|| (self.state.lock().workers == [0; CLASSES]).then_some(()));
     }
 
     fn give_up(&self, waiting: impl Fn(&Item) -> bool, running: impl Fn(&Running) -> bool) {
@@ -249,8 +255,8 @@ impl Workers {
         over.into_iter().for_each(|item| item.job.withdrawn());
     }
 
-    /// The most workers of each class at once, which `limits` replaces where
-    /// it is not 0.
+    /// The most workers for bounded and for unbounded jobs at once, which
+    /// `limits` replaces where it is not 0.
     pub fn set_limits(&self, limits: [u32; 2]) -> [u32; 2] {
         let mut old = [0; 2];
         for (at, limit) in limits.into_iter().enumerate() {

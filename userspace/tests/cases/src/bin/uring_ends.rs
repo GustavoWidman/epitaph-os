@@ -1,6 +1,7 @@
 //! What becomes of requests when their ring is closed, their thread or
 //! process ends, the program is replaced or forks, on every CPU at once.
 
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -8,9 +9,10 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use cases::aio::{Context, Iocb, FSYNC};
 use cases::identity::{expect, must};
 use cases::net::{PollFd, POLLERR};
-use cases::raw::{call, Sys, EINTR};
+use cases::raw::{self, call, Sys, EINTR};
 use cases::sys;
 use cases::uring::{enter, setup, sqe, Op, Ring, Sqe, Time};
 
@@ -99,6 +101,41 @@ fn exits() {
         drop(reader);
         expect(is_abandoned(&writer), true, "its request is gone");
     }
+}
+
+/// Nor can requests that keep every worker busy for good hold up what AIO is
+/// to finish first.
+fn behind_workers() {
+    let path = "/tmp/uring-ends-fifo";
+    let name = CString::new(path).expect("no zero in it");
+    let fifo = [raw::CWD, raw::at(&name), 0o010644, 0];
+    must(call(Sys::mknodat, fifo), "mkfifo");
+    for kills in [false, true] {
+        let child = sys::spawn(|| {
+            let ring = Ring::new(64);
+            let open = Sqe::new(Op::OPENAT, 1).fd(-100).at(raw::at(&name), 0);
+            ring.start(&[open.with(sqe::ASYNC); 64]);
+            std::thread::sleep(Duration::from_millis(20));
+            let file = must(File::create("/tmp/uring-ends-synced"), "create");
+            let context = Context::new(8);
+            let sync = &mut [Iocb::new(FSYNC, file.as_raw_fd(), 1)];
+            expect(context.submit(sync), Ok(1), "fsync");
+            if kills {
+                std::process::abort();
+            }
+            std::mem::forget(ring);
+            3
+        });
+        let status = sys::wait(child);
+        let ended = (sys::exit_code(status), sys::term_signal(status));
+        let want = if kills {
+            (None, Some(6))
+        } else {
+            (Some(3), None)
+        };
+        expect(ended, want, "it ends");
+    }
+    must(std::fs::remove_file(path), "remove");
 }
 
 /// So does one that becomes another program.
@@ -238,6 +275,7 @@ fn main() {
     closed();
     threads();
     exits();
+    behind_workers();
     execs();
     forks();
     closed_while_waiting();

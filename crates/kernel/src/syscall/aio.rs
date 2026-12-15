@@ -397,7 +397,7 @@ impl Handed {
         )))));
         let current = current();
         let workers = current.process().workers();
-        workers.hand_in(Class::Bounded, Identity::own(), job);
+        workers.hand_in(Class::Awaited, Identity::own(), job);
     }
 }
 
