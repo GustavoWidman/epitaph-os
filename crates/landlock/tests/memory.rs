@@ -5,11 +5,14 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
 
 use abi::Errno;
 use common::*;
-use landlock::{Domain, Handled, Net, Object, Ruleset, MAX_LAYERS};
+use landlock::{Anchor, Domain, Handled, Net, Object, Ruleset, MAX_LAYERS};
 
 const BIND: Net = Net::LANDLOCK_ACCESS_NET_BIND_TCP;
 
@@ -141,4 +144,27 @@ fn no_memory_is_an_error() {
         let allows = domain.allows_port(BIND, port);
         assert_eq!(allows, has[usize::from(port)], "port {port}");
     }
+}
+
+#[test]
+fn a_file_that_is_gone_has_no_rule() {
+    struct Mounted(AtomicBool);
+    impl Anchor for Mounted {
+        fn stands(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+    let mounted = Arc::new(Mounted(AtomicBool::new(true)));
+    let mut rules = both(free);
+    rules
+        .allow_beneath(file(1), true, mounted.clone(), READ | WRITE)
+        .unwrap();
+    let domain = Domain::enter(None, &rules).unwrap();
+    assert_eq!(domain.allowed(READ, [file(1)]), READ);
+    mounted.0.store(false, Ordering::Relaxed);
+    assert_eq!(domain.allowed(READ, [file(1)]), READ & !READ);
+    // Another file that goes by the name has a rule of its own.
+    rules.allow_beneath(file(1), true, pin(), READ).unwrap();
+    let domain = Domain::enter(None, &rules).unwrap();
+    assert_eq!(domain.allowed(READ | WRITE, [file(1)]), READ);
 }

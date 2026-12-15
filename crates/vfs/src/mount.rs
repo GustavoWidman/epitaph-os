@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cred::UserNs;
 use spin::{Mutex, RwLock};
 
+use crate::confine::Ruled;
 use crate::dentry::Dentry;
 use crate::inotify;
 use crate::mount_ns::{MountNs, NewMount};
@@ -90,6 +91,8 @@ pub(crate) struct Mounted {
     source: Option<Vec<u8>>,
     /// Whether nothing changes through any mount of it.
     read_only: AtomicBool,
+    /// What Landlock has rules for.
+    pub(crate) ruled: Arc<Ruled>,
 }
 
 impl Mounted {
@@ -99,6 +102,7 @@ impl Mounted {
             owner: with.owner,
             source: with.source,
             read_only: AtomicBool::new(with.read_only),
+            ruled: Arc::default(),
         })
     }
 
@@ -131,6 +135,7 @@ impl Deref for Mounted {
 
 impl Drop for Mounted {
     fn drop(&mut self) {
+        self.ruled.unmounted();
         // A filesystem that the kernel keeps for itself is still there.
         if Arc::strong_count(&self.fs) == 1 {
             inotify::unmounted(&self.fs);

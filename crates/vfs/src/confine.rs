@@ -4,10 +4,14 @@
 //! through every mount and name. It looks at a file and at the directories
 //! from there to the root of the tree, out of every mount on the way.
 
-use alloc::sync::Arc;
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 
 use cred::Cred;
-use landlock::{Domain, Fs, Moved, Object, Pin, Refer};
+use landlock::{Anchor, Domain, Fs, Moved, Object, Pin, Refer};
+use spin::Mutex;
 
 use crate::inotify::Identity;
 use crate::path::Path;
@@ -38,6 +42,52 @@ pub(crate) fn making(file_type: FileType) -> Fs {
 fn object(inode: &dyn Inode) -> Object {
     let Identity(object, part) = inode.identity();
     Object(object, part)
+}
+
+/// The inodes that rules on a filesystem are about, by numbers of their own.
+/// They stay, and with them what the rules know them by, until the rules go
+/// or the filesystem is unmounted.
+#[derive(Default)]
+pub(crate) struct Ruled(Mutex<BTreeMap<u64, Arc<dyn Inode>>>);
+
+impl Ruled {
+    fn keep(self: &Arc<Self>, inode: &Arc<dyn Inode>) -> Rooted {
+        let mut inodes = self.0.lock();
+        let number = inodes.last_key_value().map_or(0, |(last, _)| last + 1);
+        inodes.insert(number, inode.clone());
+        Rooted {
+            filesystem: self.clone(),
+            number,
+            inode: Arc::downgrade(inode),
+        }
+    }
+
+    pub(crate) fn unmounted(&self) {
+        let inodes = core::mem::take(&mut *self.0.lock());
+        drop(inodes);
+    }
+}
+
+/// What a rule has of its file.
+struct Rooted {
+    filesystem: Arc<Ruled>,
+    number: u64,
+    /// Keeps the address of the inode from becoming that of another after the
+    /// inode is gone.
+    inode: Weak<dyn Inode>,
+}
+
+impl Anchor for Rooted {
+    fn stands(&self) -> bool {
+        self.inode.strong_count() > 0
+    }
+}
+
+impl Drop for Rooted {
+    fn drop(&mut self) {
+        let inode = self.filesystem.0.lock().remove(&self.number);
+        drop(inode);
+    }
 }
 
 /// A file and the directories it is in, one after the other.
@@ -191,9 +241,11 @@ impl Path {
         }
     }
 
-    /// What a rule on the file names it by, and what keeps it.
+    /// What a rule on the file names it by, and what keeps it for as long as
+    /// its filesystem is mounted.
     pub fn object(&self) -> (Object, Pin) {
-        (object(&**self.inode()), self.inode().clone())
+        let inode = self.inode();
+        (object(&**inode), Arc::new(self.mount.fs.ruled.keep(inode)))
     }
 
     /// Whether a rule may be on the file: not on one that the kernel keeps
