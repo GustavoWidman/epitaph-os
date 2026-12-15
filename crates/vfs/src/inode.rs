@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use abi::{Seals, Timespec};
 
-use crate::{Access, Errno, Page, Path, Result};
+use crate::{Access, Cred, Errno, FileOps, Page, Path, Result};
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -219,6 +219,13 @@ pub trait Inode: Any + Send + Sync {
     /// whatever `readlink` says. `None` for a link that is a name.
     fn target(&self) -> Result<Option<Path>> {
         Ok(None)
+    }
+
+    /// What reads and writes a regular file that `cred` opens, for one that
+    /// keeps something for each opening, such as who may do what through
+    /// it; `None` for one that keeps its data in the inode.
+    fn open(&self, _cred: &Cred) -> Option<Arc<dyn FileOps>> {
+        None
     }
 
     /// Whether running the file may give privileges: it is set-user-ID or
