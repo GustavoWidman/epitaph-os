@@ -24,7 +24,7 @@ use crate::{
     process::{self, current, signal::Restart},
     signalfd::SignalFd,
     time::Instant,
-    timerfd::{Setting, TimerClock, TimerFd},
+    timerfd::{Base, Setting, TimerClock, TimerFd},
     uaccess,
 };
 
@@ -242,8 +242,13 @@ pub fn timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> Result {
         value: duration(spec.it_value)?,
         interval: duration(spec.it_interval)?,
     };
-    let absolute = flags & EventFlags::TFD_TIMER_ABSTIME.0 != 0;
-    let previous = timer.set(setting, absolute);
+    let flag = |flag: EventFlags| flags & flag.0 != 0;
+    let from = match flag(EventFlags::TFD_TIMER_ABSTIME) {
+        false => Base::Now,
+        true if flag(EventFlags::TFD_TIMER_CANCEL_ON_SET) => Base::StartUntilSet,
+        true => Base::Start,
+    };
+    let previous = timer.set(setting, from);
     if old != 0 {
         write_setting(old, previous)?;
     }

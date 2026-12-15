@@ -1,18 +1,23 @@
 // The data page: the sequence counter, odd while the kernel writes, then
-// the TSC value at boot, nanoseconds per tick in 32.32 fixed point, the
-// realtime clock at boot in nanoseconds, and the generation of random keys,
-// 0 before the kernel has one.
+// a counter value, nanoseconds per tick since then in 32.32 fixed point,
+// what the monotonic clock read then, and how far the realtime clock is
+// ahead of it, in nanoseconds; then the first two for the counter at boot
+// and its own rate, which is all CLOCK_MONOTONIC_RAW knows; and the
+// generation of random keys, 0 before the kernel has one.
 .set VVAR_SEQ, 0
 .set VVAR_BASE_TICKS, 8
 .set VVAR_NANOS_PER_TICK, 16
-.set VVAR_REALTIME, 24
-.set VVAR_RANDOM, 32
+.set VVAR_BASE_NANOS, 24
+.set VVAR_REALTIME, 32
+.set VVAR_RAW, 32                           // from VVAR_BASE_TICKS
+.set VVAR_RANDOM, 56
+.set CLOCK_MONOTONIC_RAW, 4
 // CLOCK_REALTIME, MONOTONIC, MONOTONIC_RAW, REALTIME_COARSE,
 // MONOTONIC_COARSE and BOOTTIME.
 .set SERVED_CLOCKS, 0xf3
 
-// rax: nanoseconds on the monotonic clock; rcx: the realtime clock at
-// boot. Clobbers rdx, r8 and r9.
+// rax: nanoseconds on the monotonic clock; rcx: how far the realtime clock
+// is ahead. Clobbers rdx, r8 and r9.
 .macro monotonic
     lea r8, [rip + vdso_image_start - 4096]
 1:
@@ -30,6 +35,7 @@
 2:
     mul qword ptr [r8 + VVAR_NANOS_PER_TICK]
     shrd rax, rdx, 32
+    add rax, qword ptr [r8 + VVAR_BASE_NANOS]
     mov rcx, qword ptr [r8 + VVAR_REALTIME]
     cmp r9d, dword ptr [r8 + VVAR_SEQ]
     je 4f
@@ -37,6 +43,21 @@
     pause
     jmp 1b
 4:
+.endm
+
+// rax: nanoseconds since boot by the counter alone. Nothing it reads
+// changes. Clobbers rcx, rdx and r8.
+.macro raw
+    lea r8, [rip + vdso_image_start - 4096]
+    rdtscp
+    shl rdx, 32
+    or rax, rdx
+    sub rax, qword ptr [r8 + VVAR_BASE_TICKS + VVAR_RAW]
+    jae 2f
+    xor eax, eax
+2:
+    mul qword ptr [r8 + VVAR_NANOS_PER_TICK + VVAR_RAW]
+    shrd rax, rdx, 32
 .endm
 
 // rax: seconds, rdx: nanoseconds of the nanoseconds in rax. Clobbers rcx.
@@ -53,6 +74,8 @@ vdso_clock_gettime:
     mov eax, SERVED_CLOCKS
     bt eax, edi
     jnc 9f
+    cmp edi, CLOCK_MONOTONIC_RAW
+    je 7f
     monotonic
     test edi, edi
     je 5f
@@ -60,6 +83,9 @@ vdso_clock_gettime:
     jne 6f
 5:
     add rax, rcx
+    jmp 6f
+7:
+    raw
 6:
     split
     mov qword ptr [rsi], rax
@@ -73,6 +99,8 @@ vdso_clock_gettime:
 
     .balign 16
 vdso_gettimeofday:
+    test rsi, rsi                           // the kernel has the time zone
+    jnz 9f
     test rdi, rdi
     je 5f
     monotonic
@@ -85,11 +113,11 @@ vdso_gettimeofday:
     div rcx
     mov qword ptr [rdi + 8], rax
 5:
-    test rsi, rsi
-    je 6f
-    mov qword ptr [rsi], 0
-6:
     xor eax, eax
+    ret
+9:
+    mov eax, 96                             // gettimeofday
+    syscall
     ret
 
     .balign 16

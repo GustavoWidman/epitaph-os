@@ -1,12 +1,18 @@
-//! Monotonic time since boot and the wall clock.
+//! Monotonic time since boot and the wall clock, from the CPU's counter.
+//! What steers and sets them is in [`wall`].
+
+pub mod wall;
 
 use core::{
     ops::Add,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
-use crate::arch::{CurrentArch, Platform};
+use crate::{
+    arch::{CurrentArch, Platform},
+    vdso,
+};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// The clock ticks in a second, the unit of `clock_t`.
@@ -43,71 +49,159 @@ impl Add<Duration> for Instant {
     }
 }
 
-static BASE_TICKS: AtomicU64 = AtomicU64::new(0);
-/// Nanoseconds per tick in 32.32 fixed point.
-static NANOS_PER_TICK: AtomicU64 = AtomicU64::new(0);
-static REALTIME_AT_BOOT: AtomicU64 = AtomicU64::new(0);
+/// What turns the counter into time. `now` and `realtime` compute from
+/// these alone, and the vDSO does too.
+#[derive(Clone, Copy, Debug)]
+pub struct Params {
+    /// The counter when the monotonic clock read `base_nanos`.
+    pub base_ticks: u64,
+    pub base_nanos: u64,
+    /// Nanoseconds per tick since then, in 32.32 fixed point.
+    pub nanos_per_tick: u64,
+    /// What the wall clock is ahead of the monotonic one, in nanoseconds.
+    pub wall_offset: u64,
+}
+
+impl Params {
+    /// The monotonic clock when the counter reads `ticks`, in 32.32 fixed
+    /// point.
+    fn scaled(&self, ticks: u64) -> u128 {
+        let ticks = ticks.saturating_sub(self.base_ticks);
+        (u128::from(self.base_nanos) << 32) + u128::from(ticks) * u128::from(self.nanos_per_tick)
+    }
+}
+
+/// The [`Params`] in force.
+#[repr(C, align(64))]
+struct Current {
+    /// Odd while the rest changes.
+    seq: AtomicU32,
+    base_ticks: AtomicU64,
+    base_nanos: AtomicU64,
+    nanos_per_tick: AtomicU64,
+    wall_offset: AtomicU64,
+}
+
+static CURRENT: Current = Current {
+    seq: AtomicU32::new(0),
+    base_ticks: AtomicU64::new(0),
+    base_nanos: AtomicU64::new(0),
+    nanos_per_tick: AtomicU64::new(0),
+    wall_offset: AtomicU64::new(0),
+};
+
+/// The counter at boot, and the nanoseconds per tick that the counter
+/// claims to have: `CLOCK_MONOTONIC_RAW`, which nothing steers.
+static BOOT_TICKS: AtomicU64 = AtomicU64::new(0);
+static NOMINAL: AtomicU64 = AtomicU64::new(0);
+
+impl Current {
+    /// Reads the parameters, and the counter while they are in force.
+    #[inline(always)]
+    fn read(&self) -> (Params, u64) {
+        loop {
+            let seq = self.seq.load(Ordering::Acquire);
+            let ticks = CurrentArch::clock_ticks();
+            // Each load keeps the second one of the sequence after it.
+            let params = Params {
+                base_ticks: self.base_ticks.load(Ordering::Acquire),
+                base_nanos: self.base_nanos.load(Ordering::Acquire),
+                nanos_per_tick: self.nanos_per_tick.load(Ordering::Acquire),
+                wall_offset: self.wall_offset.load(Ordering::Acquire),
+            };
+            if seq & 1 == 0 && self.seq.load(Ordering::Relaxed) == seq {
+                return (params, ticks);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Puts `params` in force, in the vDSO too. There is one caller at a
+    /// time, with interrupts off, as an interrupt reads the clock.
+    fn write(&self, params: Params) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        // Each store comes after that one.
+        self.base_ticks.store(params.base_ticks, Ordering::Release);
+        self.base_nanos.store(params.base_nanos, Ordering::Release);
+        let rate = params.nanos_per_tick;
+        self.nanos_per_tick.store(rate, Ordering::Release);
+        self.wall_offset
+            .store(params.wall_offset, Ordering::Release);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        vdso::update(params);
+    }
+}
 
 /// Starts the monotonic clock and reads the wall clock once. Runs after
 /// `Platform::init_platform` has calibrated the tick rate.
 pub fn init() {
     let hz = CurrentArch::clock_hz();
-    NANOS_PER_TICK.store(
-        ((u128::from(NANOS_PER_SECOND) << 32) / u128::from(hz)) as u64,
-        Ordering::Relaxed,
-    );
-    BASE_TICKS.store(CurrentArch::clock_ticks(), Ordering::Relaxed);
-    REALTIME_AT_BOOT.store(
-        CurrentArch::rtc_unix_seconds() * NANOS_PER_SECOND,
-        Ordering::Relaxed,
-    );
+    let nominal = ((u128::from(NANOS_PER_SECOND) << 32) / u128::from(hz)) as u64;
+    let boot = CurrentArch::clock_ticks();
+    NOMINAL.store(nominal, Ordering::Relaxed);
+    BOOT_TICKS.store(boot, Ordering::Relaxed);
+    CURRENT.write(Params {
+        base_ticks: boot,
+        base_nanos: 0,
+        nanos_per_tick: nominal,
+        wall_offset: CurrentArch::rtc_unix_seconds() * NANOS_PER_SECOND,
+    });
 }
 
-/// What turns the clock counter into time: the counter at boot,
-/// nanoseconds per tick in 32.32 fixed point, and the realtime clock at
-/// boot in nanoseconds. `now` and `realtime` compute from these alone, and
-/// the vDSO does too.
-pub fn params() -> (u64, u64, u64) {
-    (
-        BASE_TICKS.load(Ordering::Relaxed),
-        NANOS_PER_TICK.load(Ordering::Relaxed),
-        REALTIME_AT_BOOT.load(Ordering::Relaxed),
-    )
+/// The parameters in force.
+pub fn params() -> Params {
+    CURRENT.read().0
+}
+
+/// The counter at boot and its nominal nanoseconds per tick.
+pub fn raw_params() -> (u64, u64) {
+    let boot = BOOT_TICKS.load(Ordering::Relaxed);
+    (boot, NOMINAL.load(Ordering::Relaxed))
 }
 
 /// Whether the clock has started; `now` stands still before.
 pub fn runs() -> bool {
-    NANOS_PER_TICK.load(Ordering::Relaxed) != 0
+    NOMINAL.load(Ordering::Relaxed) != 0
 }
 
+#[inline]
 pub fn now() -> Instant {
-    let ticks = CurrentArch::clock_ticks().saturating_sub(BASE_TICKS.load(Ordering::Relaxed));
-    let nanos = (u128::from(ticks) * u128::from(NANOS_PER_TICK.load(Ordering::Relaxed))) >> 32;
-    Instant(nanos as u64)
+    let (params, ticks) = CURRENT.read();
+    Instant((params.scaled(ticks) >> 32) as u64)
+}
+
+/// Time since boot by the counter alone (CLOCK_MONOTONIC_RAW).
+pub fn raw() -> Duration {
+    let (boot, _) = raw_params();
+    let ticks = CurrentArch::clock_ticks().saturating_sub(boot);
+    Duration::from_nanos(ticks_to_nanos(ticks))
 }
 
 /// Time since the Unix epoch (CLOCK_REALTIME).
 pub fn realtime() -> Duration {
-    Duration::from_nanos(REALTIME_AT_BOOT.load(Ordering::Relaxed) + now().as_nanos())
+    let (params, ticks) = CURRENT.read();
+    Duration::from_nanos((params.scaled(ticks) >> 32) as u64 + params.wall_offset)
 }
 
-/// When the wall clock reads `wall`, or the start of the monotonic clock if
-/// that was before.
+/// When the wall clock reads `wall` unless it is set before, or the start
+/// of the monotonic clock if that was earlier.
 pub fn instant_of(wall: Duration) -> Instant {
     let nanos = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX);
-    Instant(nanos.saturating_sub(REALTIME_AT_BOOT.load(Ordering::Relaxed)))
+    Instant(nanos.saturating_sub(params().wall_offset))
 }
 
 /// How long `ticks` clock ticks last, in nanoseconds.
 pub fn ticks_to_nanos(ticks: u64) -> u64 {
-    ((u128::from(ticks) * u128::from(NANOS_PER_TICK.load(Ordering::Relaxed))) >> 32) as u64
+    ((u128::from(ticks) * u128::from(NOMINAL.load(Ordering::Relaxed))) >> 32) as u64
 }
 
 /// The first clock counter value at which `now` reads `instant` or later.
 pub fn ticks_at(instant: Instant) -> u64 {
-    let nanos_per_tick = u128::from(NANOS_PER_TICK.load(Ordering::Relaxed));
-    let ticks = (u128::from(instant.as_nanos()) << 32).div_ceil(nanos_per_tick);
-    BASE_TICKS.load(Ordering::Relaxed) + ticks as u64
+    let params = params();
+    let nanos = instant.as_nanos().saturating_sub(params.base_nanos);
+    let ticks = (u128::from(nanos) << 32).div_ceil(u128::from(params.nanos_per_tick));
+    params.base_ticks.saturating_add(ticks as u64)
 }
 
 /// `nanos` in ticks of `USER_HZ`.

@@ -16,13 +16,12 @@ use crate::{
     process::signal::Restart,
     sched::timer::{self, Expiry, TimerKey},
     sync::IrqSpinLock,
-    time::{self, Instant},
+    time::{self, wall, Instant},
 };
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
 
-/// The clock a timer's absolute times are on. Both run at the same rate,
-/// since nothing changes the wall clock once it is read at boot.
+/// The clock a timer's absolute times are on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerClock {
     Realtime,
@@ -31,13 +30,15 @@ pub enum TimerClock {
     Monotonic,
 }
 
-impl TimerClock {
-    fn now(self) -> Duration {
-        match self {
-            TimerClock::Realtime => time::realtime(),
-            TimerClock::Monotonic => Duration::from_nanos(time::now().as_nanos()),
-        }
-    }
+/// What a timer setting counts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Base {
+    Now,
+    /// The start of the timer's clock.
+    Start,
+    /// That too, and the timer fails its reader with `ECANCELED` once the
+    /// wall clock is set.
+    StartUntilSet,
 }
 
 /// A timer setting, as `timerfd_settime` takes and `timerfd_gettime`
@@ -63,6 +64,11 @@ struct State {
     expirations: u64,
     interval: Duration,
     armed: Option<TimerKey>,
+    /// When the next expiry is, if it is a time on the wall clock.
+    wall: Option<Duration>,
+    /// To be canceled when that clock is set, and whether it was.
+    cancels: bool,
+    canceled: bool,
 }
 
 impl TimerFd {
@@ -90,8 +96,12 @@ impl TimerFd {
     }
 
     /// Arms the timer, or disarms it for a zero value, and returns the old
-    /// setting. An `absolute` value is a time on the timer's clock.
-    pub fn set(&self, new: Setting, absolute: bool) -> Setting {
+    /// setting.
+    pub fn set(&self, new: Setting, from: Base) -> Setting {
+        let walled = self.clock == TimerClock::Realtime && from != Base::Now;
+        if walled {
+            wall::watch(&self.me.upgrade().expect("its file is open"));
+        }
         let mut state = self.state.lock();
         let old = TimerFd::setting(&state);
         if let Some(key) = state.armed.take() {
@@ -99,13 +109,19 @@ impl TimerFd {
         }
         state.expirations = 0;
         state.interval = new.interval;
+        state.wall = None;
+        state.cancels = walled && from == Base::StartUntilSet;
+        state.canceled = false;
         if new.value != Duration::ZERO {
-            let delay = if absolute {
-                new.value.saturating_sub(self.clock.now())
-            } else {
-                new.value
+            let at = match from {
+                Base::Now => time::now() + new.value,
+                _ if walled => {
+                    state.wall = Some(new.value);
+                    time::instant_of(new.value)
+                }
+                _ => Instant::from_nanos(0) + new.value,
             };
-            state.armed = Some(self.arm(time::now() + delay));
+            state.armed = Some(self.arm(at));
         }
         old
     }
@@ -115,15 +131,37 @@ impl TimerFd {
         timer::arm(deadline, me)
     }
 
-    fn take(&self) -> Option<u64> {
+    /// The expiries since the last call, or `ECANCELED`.
+    fn take(&self) -> Option<vfs::Result<u64>> {
         let mut state = self.state.lock();
-        match state.expirations {
-            0 => None,
-            count => {
-                state.expirations = 0;
-                Some(count)
-            }
+        let count = core::mem::take(&mut state.expirations);
+        if core::mem::take(&mut state.canceled) {
+            return Some(Err(Errno::ECANCELED));
         }
+        (count != 0).then_some(Ok(count))
+    }
+}
+
+impl wall::Watcher for TimerFd {
+    fn clock_set(self: Arc<Self>) {
+        {
+            let mut state = self.state.lock();
+            if let (Some(wall), Some(key)) = (state.wall, state.armed) {
+                timer::cancel(key);
+                state.armed = Some(self.arm(time::instant_of(wall)));
+            }
+            if !state.cancels {
+                return;
+            }
+            state.canceled = true;
+        }
+        self.head.notify(READABLE);
+    }
+}
+
+impl Drop for TimerFd {
+    fn drop(&mut self) {
+        wall::unwatch(self);
     }
 }
 
@@ -143,8 +181,9 @@ impl Expiry for TimerFd {
                 }
                 Some(missed) => {
                     state.expirations += 1 + missed;
-                    let next = key.deadline() + Duration::from_nanos((1 + missed) * interval);
-                    state.armed = Some(self.arm(next));
+                    let passed = Duration::from_nanos((1 + missed) * interval);
+                    state.wall = state.wall.map(|wall| wall.saturating_add(passed));
+                    state.armed = Some(self.arm(key.deadline() + passed));
                 }
             }
         }
@@ -156,12 +195,12 @@ impl FileOps for TimerFd {
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         let out = buf.get_mut(..8).ok_or(Errno::EINVAL)?;
         let count = match self.take() {
-            Some(count) => count,
+            Some(count) => count?,
             None if file.nonblocking() => return Err(Errno::EAGAIN),
             None => self
                 .head
                 .wait(READABLE, None, Restart::Sys, || self.take())?
-                .expect("an untimed wait ends with a value"),
+                .expect("an untimed wait ends with a value")?,
         };
         out.copy_from_slice(&count.to_ne_bytes());
         Ok(8)
@@ -172,7 +211,8 @@ impl FileOps for TimerFd {
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
-        if self.state.lock().expirations > 0 {
+        let state = self.state.lock();
+        if state.expirations > 0 || state.canceled {
             READABLE
         } else {
             PollEvents(0)

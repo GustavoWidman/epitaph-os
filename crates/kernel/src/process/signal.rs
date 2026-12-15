@@ -23,7 +23,10 @@ use crate::{
     kprintln,
     mm::VirtAddr,
     sched::{self, Task, WaitQueue},
-    time::Instant,
+    time::{
+        wall::{self, Deadline},
+        Instant,
+    },
 };
 
 pub const SIG_DFL: u64 = 0;
@@ -642,8 +645,8 @@ pub fn wait<T>(
 }
 
 /// Sleeps until `deadline`, or until a signal interrupts the sleep.
-pub fn sleep(deadline: Instant, restart: Restart) -> Result<(), Errno> {
-    if sched::sleep_until_woken(Some(deadline), pending) {
+pub fn sleep(deadline: Deadline, restart: Restart) -> Result<(), Errno> {
+    if wall::sleep_until_woken(deadline, pending) {
         Err(interrupted(restart))
     } else {
         Ok(())

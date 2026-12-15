@@ -32,7 +32,7 @@ use crate::{
     poll::Head,
     process::{capable, current, signal, Counted, Process, Restart, QUEUE_BYTES, RLIMIT_MSGQUEUE},
     sync::IrqSpinLock,
-    time::Instant,
+    time::wall::Deadline,
 };
 
 const READABLE: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0);
@@ -354,7 +354,7 @@ impl Queue {
     }
 
     /// `mq_timedsend` on `file`.
-    pub fn send(&self, file: &OpenFile, letter: Letter, deadline: Option<Instant>) -> Result<()> {
+    pub fn send(&self, file: &OpenFile, letter: Letter, deadline: Deadline) -> Result<()> {
         let Err(letter) = self.put(letter) else {
             return Ok(());
         };
@@ -362,7 +362,7 @@ impl Queue {
             return Err(Errno::EAGAIN);
         }
         let mut letter = Some(letter);
-        let sent = self.head.wait(WRITABLE, deadline, Restart::Sys, || {
+        let sent = self.head.wait_until(WRITABLE, deadline, Restart::Sys, || {
             let back = self.put(letter.take()?).err();
             letter = back;
             letter.is_none().then_some(())
@@ -371,7 +371,7 @@ impl Queue {
     }
 
     /// `mq_timedreceive` on `file`.
-    pub fn receive(&self, file: &OpenFile, deadline: Option<Instant>) -> Result<Letter> {
+    pub fn receive(&self, file: &OpenFile, deadline: Deadline) -> Result<Letter> {
         let letter = loop {
             {
                 let mut state = self.state.lock();
@@ -383,7 +383,7 @@ impl Queue {
                 }
                 state.queue.start_waiting();
             }
-            let waited = self.head.wait(READABLE, deadline, Restart::Sys, || {
+            let waited = self.head.wait_until(READABLE, deadline, Restart::Sys, || {
                 (!self.state.lock().queue.is_empty()).then_some(())
             });
             if let Some(letter) = self.state.lock().queue.stop_waiting() {

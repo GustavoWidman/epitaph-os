@@ -16,7 +16,11 @@ use crate::{
     process::signal::{self, Restart},
     sched::{self, Task},
     sync::IrqSpinLock,
-    time::{self, Instant},
+    time::{
+        self,
+        wall::{self, Deadline},
+        Instant,
+    },
 };
 
 /// What every watcher hears whether or not it asked.
@@ -61,6 +65,17 @@ impl Head {
         restart: Restart,
         ready: impl FnMut() -> Option<T>,
     ) -> Result<Option<T>, Errno> {
+        self.wait_as(events, deadline.into(), Some(restart), ready)
+    }
+
+    /// [`Self::wait`] for any deadline.
+    pub fn wait_until<T>(
+        &self,
+        events: PollEvents,
+        deadline: Deadline,
+        restart: Restart,
+        ready: impl FnMut() -> Option<T>,
+    ) -> Result<Option<T>, Errno> {
         self.wait_as(events, deadline, Some(restart), ready)
     }
 
@@ -71,14 +86,14 @@ impl Head {
         deadline: Option<Instant>,
         ready: impl FnMut() -> Option<T>,
     ) -> Option<T> {
-        self.wait_as(events, deadline, None, ready)
+        self.wait_as(events, deadline.into(), None, ready)
             .expect("only a signal fails a wait")
     }
 
     fn wait_as<T>(
         &self,
         events: PollEvents,
-        deadline: Option<Instant>,
+        deadline: Deadline,
         restart: Option<Restart>,
         mut ready: impl FnMut() -> Option<T>,
     ) -> Result<Option<T>, Errno> {
@@ -87,7 +102,7 @@ impl Head {
         }
         let watcher: Arc<dyn Watcher> = sched::current();
         self.watch(watcher.clone(), events);
-        let result = block(deadline, restart, ready);
+        let result = block_until(deadline, restart, ready);
         self.unwatch(&watcher);
         result
     }
@@ -126,6 +141,15 @@ impl Watcher for Task {
 pub fn block<T>(
     deadline: Option<Instant>,
     restart: Option<Restart>,
+    ready: impl FnMut() -> Option<T>,
+) -> Result<Option<T>, Errno> {
+    block_until(deadline.into(), restart, ready)
+}
+
+/// [`block`] for any deadline.
+pub fn block_until<T>(
+    deadline: Deadline,
+    restart: Option<Restart>,
     mut ready: impl FnMut() -> Option<T>,
 ) -> Result<Option<T>, Errno> {
     let task = sched::current();
@@ -136,12 +160,12 @@ pub fn block<T>(
         if let Some(value) = ready() {
             return Ok(Some(value));
         }
-        if deadline.is_some_and(|deadline| time::now() >= deadline) {
+        if deadline.instant().is_some_and(|at| time::now() >= at) {
             return Ok(None);
         }
         if let Some(restart) = restart.filter(|_| interrupted()) {
             return Err(signal::interrupted(restart));
         }
-        sched::sleep_until_woken(deadline, || task.is_woken() || interrupted());
+        wall::sleep_until_woken(deadline, || task.is_woken() || interrupted());
     }
 }

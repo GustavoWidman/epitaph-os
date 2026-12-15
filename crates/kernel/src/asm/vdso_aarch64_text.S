@@ -1,18 +1,23 @@
 // The data page: the sequence counter, odd while the kernel writes, then
-// the counter value at boot, nanoseconds per tick in 32.32 fixed point,
-// the realtime clock at boot in nanoseconds, and the generation of random
-// keys, 0 before the kernel has one.
+// a counter value, nanoseconds per tick since then in 32.32 fixed point,
+// what the monotonic clock read then, and how far the realtime clock is
+// ahead of it, in nanoseconds; then the first two for the counter at boot
+// and its own rate, which is all CLOCK_MONOTONIC_RAW knows; and the
+// generation of random keys, 0 before the kernel has one.
 .set VVAR_SEQ, 0
 .set VVAR_BASE_TICKS, 8
 .set VVAR_NANOS_PER_TICK, 16
-.set VVAR_REALTIME, 24
-.set VVAR_RANDOM, 32
+.set VVAR_BASE_NANOS, 24
+.set VVAR_REALTIME, 32
+.set VVAR_RAW, 32                           // from VVAR_BASE_TICKS
+.set VVAR_RANDOM, 56
+.set CLOCK_MONOTONIC_RAW, 4
 // CLOCK_REALTIME, MONOTONIC, MONOTONIC_RAW, REALTIME_COARSE,
 // MONOTONIC_COARSE and BOOTTIME.
 .set SERVED_CLOCKS, 0xf3
 
-// x9: nanoseconds on the monotonic clock; x10: the realtime clock at
-// boot. Clobbers x11 to x15.
+// x9: nanoseconds on the monotonic clock; x10: how far the realtime clock is
+// ahead. Clobbers x11 to x15.
 .macro monotonic
     adr x15, vdso_image_start - 4096
 1:
@@ -27,11 +32,26 @@
     mul x14, x12, x13
     umulh x12, x12, x13
     extr x9, x12, x14, #32
-    ldr x10, [x15, #VVAR_REALTIME]
+    ldp x13, x10, [x15, #VVAR_BASE_NANOS]
+    add x9, x9, x13
     dmb ishld
     ldr w13, [x15, #VVAR_SEQ]
     cmp w11, w13
     b.ne 1b
+.endm
+
+// x9: nanoseconds since boot by the counter alone. Nothing it reads
+// changes. Clobbers x12 to x15.
+.macro raw
+    adr x15, vdso_image_start - 4096
+    isb
+    mrs x12, cntvct_el0
+    ldp x13, x14, [x15, #VVAR_BASE_TICKS + VVAR_RAW]
+    subs x12, x12, x13
+    csel x12, xzr, x12, lo
+    mul x13, x12, x14
+    umulh x12, x12, x14
+    extr x9, x12, x13, #32
 .endm
 
 // x12: seconds and x13: nanoseconds of the nanoseconds in x9. Clobbers x11.
@@ -49,12 +69,17 @@ vdso_clock_gettime:
     mov w9, #SERVED_CLOCKS
     lsr w9, w9, w0
     tbz w9, #0, 9f
+    cmp w0, #CLOCK_MONOTONIC_RAW
+    b.eq 7f
     monotonic
     cbz w0, 5f
     cmp w0, #5
     b.ne 6f
 5:
     add x9, x9, x10
+    b 6f
+7:
+    raw
 6:
     split
     stp x12, x13, [x1]
@@ -67,6 +92,7 @@ vdso_clock_gettime:
 
     .balign 16
 vdso_gettimeofday:
+    cbnz x1, 9f                             // the kernel has the time zone
     cbz x0, 5f
     monotonic
     add x9, x9, x10
@@ -75,10 +101,11 @@ vdso_gettimeofday:
     udiv x13, x13, x11
     stp x12, x13, [x0]
 5:
-    cbz x1, 6f
-    str xzr, [x1]
-6:
     mov x0, #0
+    ret
+9:
+    mov x8, #169                            // gettimeofday
+    svc #0
     ret
 
     .balign 16

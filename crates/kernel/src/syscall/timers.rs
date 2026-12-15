@@ -28,6 +28,7 @@ const CLOCK_MONOTONIC_COARSE: i32 = 6;
 const CLOCK_BOOTTIME: i32 = 7;
 const CLOCK_REALTIME_ALARM: i32 = 8;
 const CLOCK_BOOTTIME_ALARM: i32 = 9;
+const CLOCK_TAI: i32 = 11;
 
 const SIGEV_SIGNAL: i32 = 0;
 const SIGEV_NONE: i32 = 1;
@@ -42,6 +43,7 @@ fn clock(id: i32) -> Result<Clock> {
     match id {
         CLOCK_REALTIME => Ok(Clock::Realtime),
         CLOCK_MONOTONIC | CLOCK_BOOTTIME => Ok(Clock::Monotonic),
+        CLOCK_TAI => Ok(Clock::Atomic),
         CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => {
             process::require(Capability::WakeAlarm)?;
             Ok(match id {

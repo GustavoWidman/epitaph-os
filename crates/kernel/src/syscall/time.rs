@@ -1,17 +1,27 @@
 //! Clocks and sleeping.
 
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
+};
 
-use abi::{Errno, Timespec, Timeval};
+use abi::{timex::Timex, Errno, Timespec, Timeval};
+use clock::Steering;
+use cred::Capability;
 
 use super::Result;
 use crate::{
     process::{
+        self,
         cputime::CpuClock,
         current,
         signal::{self, Restart},
     },
-    time::{self, Instant},
+    time::{
+        self,
+        wall::{self, Deadline},
+        Instant,
+    },
     uaccess,
 };
 
@@ -21,33 +31,44 @@ const CLOCK_MONOTONIC_RAW: i32 = 4;
 const CLOCK_REALTIME_COARSE: i32 = 5;
 const CLOCK_MONOTONIC_COARSE: i32 = 6;
 const CLOCK_BOOTTIME: i32 = 7;
+const CLOCK_TAI: i32 = 11;
 const TIMER_ABSTIME: u32 = 1;
 
-/// The clocks a program can read: the wall clock, or time since boot, which
-/// never pauses because nothing suspends.
+/// The clocks of time that a program can read. Time since boot never pauses,
+/// because nothing suspends.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Clock {
+enum Clock {
     Realtime,
     Monotonic,
+    /// The counter without what steers the others.
+    Raw,
+    Atomic,
 }
 
 impl Clock {
-    pub(super) fn from_id(id: i32) -> Result<Clock> {
+    fn from_id(id: i32) -> Option<Clock> {
         match id {
-            CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Ok(Clock::Realtime),
-            CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
-                Ok(Clock::Monotonic)
-            }
-            _ => Err(Errno::EINVAL),
+            CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Some(Clock::Realtime),
+            CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => Some(Clock::Monotonic),
+            CLOCK_MONOTONIC_RAW => Some(Clock::Raw),
+            CLOCK_TAI => Some(Clock::Atomic),
+            _ => None,
         }
     }
 
-    pub(super) fn now(self) -> Duration {
+    fn now(self) -> Duration {
         match self {
             Clock::Realtime => time::realtime(),
             Clock::Monotonic => Duration::from_nanos(time::now().as_nanos()),
+            Clock::Raw => time::raw(),
+            Clock::Atomic => wall::atomic_time(),
         }
     }
+}
+
+/// When the monotonic clock reads `time`.
+pub(super) fn monotonic(time: Duration) -> Instant {
+    Instant::from_nanos(u64::try_from(time.as_nanos()).unwrap_or(u64::MAX))
 }
 
 pub(super) fn timespec(duration: Duration) -> Timespec {
@@ -72,8 +93,8 @@ pub(super) fn duration(spec: Timespec) -> Result<Duration> {
 
 pub fn clock_gettime(id: i32, buf: u64) -> Result {
     let now = match Clock::from_id(id) {
-        Ok(clock) => clock.now(),
-        Err(_) => CpuClock::from_id(id)?.now(),
+        Some(clock) => clock.now(),
+        None => CpuClock::from_id(id)?.now(),
     };
     uaccess::write(buf, &timespec(now))?;
     Ok(0)
@@ -84,8 +105,8 @@ pub fn clock_gettime(id: i32, buf: u64) -> Result {
 /// clocks that count ticks.
 pub fn clock_getres(id: i32, buf: u64) -> Result {
     let resolution = match Clock::from_id(id) {
-        Ok(_) => Duration::from_nanos(1),
-        Err(_) => CpuClock::from_id(id)?.resolution(),
+        Some(_) => Duration::from_nanos(1),
+        None => CpuClock::from_id(id)?.resolution(),
     };
     if buf != 0 {
         uaccess::write(buf, &timespec(resolution))?;
@@ -112,10 +133,93 @@ pub fn gettimeofday(tv: u64, tz: u64) -> Result {
         uaccess::write(tv, &value)?;
     }
     if tz != 0 {
-        // `struct timezone`: minutes west of UTC and the DST type, both 0.
-        uaccess::write(tz, &0u64)?;
+        uaccess::write(tz, &TIMEZONE.load(Ordering::Relaxed))?;
     }
     Ok(0)
+}
+
+/// `clock_settime`: only the wall clock can be set. As on Linux, nobody has
+/// the permission to set the CPU clock of a process named by its id.
+pub fn clock_settime(id: i32, address: u64) -> Result {
+    if id != CLOCK_REALTIME {
+        if id < 0 {
+            CpuClock::from_id(id)?;
+            return Err(Errno::EPERM);
+        }
+        return Err(Errno::EINVAL);
+    }
+    let wall = read_duration(address)?;
+    if !wall::is_settable(wall) {
+        return Err(Errno::EINVAL);
+    }
+    process::require(Capability::SysTime)?;
+    wall::set(wall)?;
+    Ok(0)
+}
+
+/// `struct timezone`, as one word: minutes west of UTC and a type of
+/// daylight saving time, which the kernel only keeps.
+static TIMEZONE: AtomicU64 = AtomicU64::new(0);
+/// Whether the wall clock may still turn out to show local time, which the
+/// first `settimeofday` decides.
+static MAY_BE_LOCAL: AtomicBool = AtomicBool::new(true);
+
+pub fn settimeofday(tv: u64, tz: u64) -> Result {
+    const MOST_WEST: i32 = 15 * 60;
+    let wall = match tv {
+        0 => None,
+        tv => {
+            let value: Timeval = uaccess::read(tv)?;
+            if !(0..=1_000_000).contains(&value.tv_usec) || value.tv_sec < 0 {
+                return Err(Errno::EINVAL);
+            }
+            let wall = Duration::from_secs(value.tv_sec as u64);
+            Some(wall + Duration::from_micros(value.tv_usec as u64))
+        }
+    };
+    let zone: Option<u64> = match tz {
+        0 => None,
+        tz => Some(uaccess::read(tz)?),
+    };
+    if wall.is_some_and(|wall| !wall::is_settable(wall)) {
+        return Err(Errno::EINVAL);
+    }
+    process::require(Capability::SysTime)?;
+    if let Some(zone) = zone {
+        let west = zone as i32;
+        if !(-MOST_WEST..=MOST_WEST).contains(&west) {
+            return Err(Errno::EINVAL);
+        }
+        TIMEZONE.store(zone, Ordering::Relaxed);
+        // The hardware clock was in local time if only the zone is told.
+        let first = MAY_BE_LOCAL.swap(false, Ordering::Relaxed);
+        if first && wall.is_none() && west != 0 {
+            wall::step(i128::from(west) * 60 * 1_000_000_000)?;
+        }
+    }
+    if let Some(wall) = wall {
+        wall::set(wall)?;
+    }
+    Ok(0)
+}
+
+pub fn adjtimex(address: u64) -> Result {
+    let mut request: Timex = uaccess::read(address)?;
+    Steering::check(&request, process::capable(Capability::SysTime))?;
+    let stands = wall::adjust(&mut request)?;
+    uaccess::write(address, &request)?;
+    Ok(stands as u64)
+}
+
+/// `clock_adjtime`: `adjtimex` for the one clock that takes it.
+pub fn clock_adjtime(id: i32, address: u64) -> Result {
+    if id != CLOCK_REALTIME {
+        if Clock::from_id(id).is_none() {
+            CpuClock::from_id(id)?;
+        }
+        return Err(Errno::EOPNOTSUPP);
+    }
+    adjtimex(address)
 }
 
 pub fn nanosleep(request: u64, remaining: u64) -> Result {
@@ -124,13 +228,22 @@ pub fn nanosleep(request: u64, remaining: u64) -> Result {
 }
 
 pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Result {
-    let clock = Clock::from_id(id)?;
+    let clock = match id {
+        CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {
+            return Err(Errno::EOPNOTSUPP)
+        }
+        id => Clock::from_id(id).ok_or(Errno::EINVAL)?,
+    };
     let request = read_duration(request)?;
     if flags & TIMER_ABSTIME == 0 {
         return sleep(time::now() + request, remaining);
     }
+    let deadline = match clock {
+        Clock::Realtime => Deadline::Wall(request),
+        Clock::Atomic => Deadline::Wall(request.saturating_sub(wall::atomic_offset())),
+        Clock::Monotonic | Clock::Raw => Deadline::At(monotonic(request)),
+    };
     // An absolute sleep restarts as it was, with the same end.
-    let deadline = time::now() + request.saturating_sub(clock.now());
     signal::sleep(deadline, Restart::NoHandler)?;
     Ok(0)
 }
@@ -139,7 +252,7 @@ pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Res
 /// `EINTR` and the time left in `remaining`; one without, such as a stop
 /// and continue, resumes it through `restart_syscall` with the same end.
 fn sleep(deadline: Instant, remaining: u64) -> Result {
-    match signal::sleep(deadline, Restart::Sleep(deadline)) {
+    match signal::sleep(Deadline::At(deadline), Restart::Sleep(deadline)) {
         Ok(()) => Ok(0),
         Err(errno) => {
             if remaining != 0 {
@@ -157,7 +270,7 @@ pub fn restart_syscall() -> Result {
     let Some(deadline) = current().thread().take_restart_deadline() else {
         return Err(Errno::EINTR);
     };
-    signal::sleep(deadline, Restart::Sleep(deadline))?;
+    signal::sleep(Deadline::At(deadline), Restart::Sleep(deadline))?;
     Ok(0)
 }
 

@@ -42,7 +42,7 @@ use crate::{
         Task,
     },
     sync::IrqSpinLock,
-    time::{self, Instant},
+    time::{self, wall, Instant},
 };
 
 /// Tells one signal of a timer from every other.
@@ -52,6 +52,8 @@ pub type Shot = NonZeroU64;
 #[derive(Clone)]
 pub enum Clock {
     Realtime,
+    /// International atomic time, which is a fixed time ahead of that.
+    Atomic,
     /// The clocks of the time since boot, which agree because nothing
     /// suspends.
     Monotonic,
@@ -62,6 +64,7 @@ impl Clock {
     fn now(&self) -> u64 {
         match self {
             Clock::Realtime => time::realtime().as_nanos() as u64,
+            Clock::Atomic => wall::atomic_time().as_nanos() as u64,
             Clock::Monotonic => time::now().as_nanos(),
             Clock::Cpu(clock) => clock.now().as_nanos() as u64,
         }
@@ -139,6 +142,9 @@ impl PosixTimer {
     /// Sets the timer and returns the old setting. An `absolute` value is a
     /// time on its clock.
     fn set(self: &Arc<Self>, new: Setting, absolute: bool) -> Result<Setting, Errno> {
+        if absolute && matches!(self.clock, Clock::Realtime | Clock::Atomic) {
+            wall::watch(self);
+        }
         let (old, stale, due) = {
             let mut state = self.state.lock();
             if state.deleted {
@@ -147,7 +153,7 @@ impl PosixTimer {
             let old = self.setting(&mut state);
             let stale = self.stop(&mut state);
             state.base = match (&self.clock, absolute) {
-                (Clock::Realtime, false) => Clock::Monotonic,
+                (Clock::Realtime | Clock::Atomic, false) => Clock::Monotonic,
                 (clock, _) => clock.clone(),
             };
             let start = match absolute {
@@ -189,6 +195,10 @@ impl PosixTimer {
         let at = match &state.base {
             Clock::Monotonic => Instant::from_nanos(due),
             Clock::Realtime => time::instant_of(Duration::from_nanos(due)),
+            Clock::Atomic => {
+                let due = Duration::from_nanos(due);
+                time::instant_of(due.saturating_sub(wall::atomic_offset()))
+            }
             Clock::Cpu(clock) => {
                 if clock.now().as_nanos() >= u128::from(due) {
                     return true;
@@ -359,6 +369,23 @@ impl Expiry for PosixTimer {
         if let Some(due) = due {
             self.run_out(due);
         }
+    }
+}
+
+impl wall::Watcher for PosixTimer {
+    fn clock_set(self: Arc<Self>) {
+        let mut state = self.state.lock();
+        let walled = matches!(state.base, Clock::Realtime | Clock::Atomic);
+        if let (true, Armed::Time(_)) = (walled, &state.armed) {
+            self.disarm(&mut state);
+            self.arm(&mut state);
+        }
+    }
+}
+
+impl Drop for PosixTimer {
+    fn drop(&mut self) {
+        wall::unwatch(self);
     }
 }
 
