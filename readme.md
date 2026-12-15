@@ -62,7 +62,7 @@ behind that sit the pieces a linux program expects to find:
 - **nix**, the one from nixpkgs, evaluates, builds, pulls from a binary cache, serves ordinary users
   through `nix-daemon` and collects its garbage on an ext4 root. it builds gnu hello from source, bit
   for bit what cache.nixos.org has. its sandbox has to wait for namespaces.
-- **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, pipes and unix
+- **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, posix timers, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
 - **tcp/ip** over loopback and virtio-net cards: tcp, udp, icmp and raw sockets for ipv4 and
   ipv6, with arp, neighbor discovery, slaac and a routing table, and no lock shared by every
@@ -239,6 +239,7 @@ add each kind of test.
 │   ├── boot/          # what the loader hands the kernel
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
+│   ├── clock/         # the arithmetic of timers: periods, overruns and the time left
 │   ├── cgroup/        # the tree of control groups and linux's rules for it
 │   ├── bpf/           # the checker and interpreter of classic bpf programs
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
