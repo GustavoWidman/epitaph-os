@@ -317,10 +317,15 @@ impl Init {
         for (token, events) in ready {
             self.ready(token, events);
         }
+        self.catch_up();
+        self.serve_readers();
+    }
+
+    /// Deals with everything that has happened.
+    fn catch_up(&mut self) {
         while let Some(event) = self.events.pop_front() {
             self.handle(event);
         }
-        self.serve_readers();
     }
 
     /// Hands an event to the manager and performs what it asks for, with the
@@ -675,10 +680,12 @@ impl Init {
             }
             Call::ResetFailed(units) => {
                 self.events.push_back(Event::ResetFailed(units));
+                self.catch_up();
                 client.answer(&Reply::default());
             }
             Call::DaemonReload => {
                 self.reload();
+                self.catch_up();
                 client.answer(&Reply::default());
             }
             Call::System(action) => {
