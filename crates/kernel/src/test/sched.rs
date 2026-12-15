@@ -113,6 +113,8 @@ fn cpu_time_split() -> TestResult {
 
 const MOVED: usize = 6;
 const MOVES: u64 = 12_000;
+/// The shortest and the longest sleep of a thread that moves others.
+const NAP: (Duration, Duration) = (Duration::from_micros(50), Duration::from_millis(1));
 
 /// Gives `task` a policy and a priority.
 fn set_policy(task: &Arc<Task>, policy: Policy, priority: u8) {
@@ -179,6 +181,7 @@ fn moves_between_groups() -> TestResult {
             (tasks.clone(), places.clone(), outer.clone(), inner.clone());
         movers.spawn(move || {
             set_policy(&sched::current(), Policy::Fifo, 99);
+            let mut woke = time::now();
             for step in 0..MOVES {
                 let at = (step * (mover + 3)) as usize;
                 let task = &tasks[at % MOVED];
@@ -201,7 +204,12 @@ fn moves_between_groups() -> TestResult {
                     let shares = 10 + step as u32;
                     outer.configure(Settings { shares, limit });
                     inner.configure(Settings { shares, limit });
-                    sched::sleep(Duration::from_micros(50));
+                    // The moved threads run while both movers sleep. On one
+                    // CPU that takes a sleep longer than what the other
+                    // mover does between two of its own.
+                    let busy = time::now().saturating_duration_since(woke);
+                    sched::sleep((busy * 2).clamp(NAP.0, NAP.1));
+                    woke = time::now();
                 }
             }
             Ok(())
@@ -225,10 +233,8 @@ fn moves_between_groups() -> TestResult {
         counts == ((0, 0), (0, 0)),
         "a group counts tasks it has not",
     )?;
-    check(
-        inside > 0 && inside <= all,
-        "the groups have more than the threads ran",
-    )
+    check(inside > 0, "no thread ran in a group")?;
+    check(inside <= all, "the groups have more than the threads ran")
 }
 
 fn ping_pong() -> TestResult {
