@@ -7,12 +7,14 @@
 //! file itself, or an `epoll` interest. A task watches with itself, so a
 //! wait allocates nothing once its head has room for it.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use abi::Errno;
 use vfs::{same_watcher, PollEvents, PollHead, Watcher};
 
 use crate::{
+    percpu,
     process::signal::{self, Restart},
     sched::{self, Task},
     sync::IrqSpinLock,
@@ -25,6 +27,11 @@ use crate::{
 
 /// What every watcher hears whether or not it asked.
 pub const ALWAYS: PollEvents = PollEvents(PollEvents::ERR.0 | PollEvents::HUP.0);
+
+/// Says that a ring made the announcement, perhaps through an eventfd or an
+/// `epoll`. A request of a ring that hears of it and goes on waiting would
+/// call its own ring again and again.
+pub const BY_RING: PollEvents = PollEvents(1 << 27);
 
 struct Entry {
     watcher: Arc<dyn Watcher>,
@@ -46,12 +53,32 @@ impl Head {
     /// `events` may have become ready: wakes the watchers that asked about
     /// any of them. Call it after the change, outside the file's own lock.
     pub fn notify(&self, events: PollEvents) {
-        let watchers = self.watchers.lock();
-        for entry in watchers.iter() {
-            if entry.events.intersects(events) {
-                entry.watcher.clone().wake(events);
+        {
+            let watchers = self.watchers.lock();
+            // Interrupts stay masked while the lock is held, so the CPU and
+            // the depth are the caller's.
+            let depth = &percpu::this().echoes.depth;
+            depth.store(depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            for entry in watchers.iter() {
+                if entry.events.intersects(events) {
+                    entry.watcher.clone().wake(events);
+                }
             }
+            depth.store(depth.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
         }
+        Echoes::settle();
+    }
+
+    /// `notify` for a head that a watcher may announce as it is woken: an
+    /// eventfd or a ring that another ring watches. What watches what may
+    /// then go round in a circle, so that in a watcher this is put off until
+    /// the CPU holds no head.
+    pub fn echo(self: &Arc<Self>, events: PollEvents) {
+        let echoes = &percpu::this().echoes;
+        if echoes.depth.load(Ordering::Relaxed) == 0 {
+            return self.notify(events);
+        }
+        echoes.put_off(self, events);
     }
 
     /// Blocks the calling user thread until `ready` returns a value, and
@@ -109,6 +136,61 @@ impl Head {
         let result = block_until(deadline, restart, ready);
         self.unwatch(&watcher);
         result
+    }
+}
+
+/// The announcements that a CPU puts off while it makes another.
+pub struct Echoes {
+    /// How many heads the CPU is calling the watchers of, one inside another.
+    depth: AtomicU32,
+    waiting: AtomicU32,
+    /// Further up the stack, the CPU makes those that wait.
+    is_settling: AtomicBool,
+    queue: IrqSpinLock<VecDeque<(Arc<Head>, PollEvents)>>,
+}
+
+impl Echoes {
+    pub(crate) const fn new() -> Echoes {
+        Echoes {
+            depth: AtomicU32::new(0),
+            waiting: AtomicU32::new(0),
+            is_settling: AtomicBool::new(false),
+            queue: IrqSpinLock::new(VecDeque::new()),
+        }
+    }
+
+    fn put_off(&self, head: &Arc<Head>, events: PollEvents) {
+        let mut queue = self.queue.lock();
+        let same = queue.iter_mut().find(|(other, _)| Arc::ptr_eq(other, head));
+        match same {
+            Some((_, others)) => *others = *others | events,
+            None => queue.push_back((head.clone(), events)),
+        }
+        self.waiting.store(queue.len() as u32, Ordering::Relaxed);
+    }
+
+    fn next(&self) -> Option<(Arc<Head>, PollEvents)> {
+        let mut queue = self.queue.lock();
+        let next = queue.pop_front();
+        self.waiting.store(queue.len() as u32, Ordering::Relaxed);
+        next
+    }
+
+    /// Makes the announcements that the calling CPU has put off, unless it
+    /// still holds a head.
+    fn settle() {
+        let echoes = &percpu::this().echoes;
+        // Looks again at the end: an interrupt may have put one off after the
+        // last was made.
+        while echoes.waiting.load(Ordering::Relaxed) > 0
+            && echoes.depth.load(Ordering::Relaxed) == 0
+            && !echoes.is_settling.swap(true, Ordering::Relaxed)
+        {
+            while let Some((head, events)) = echoes.next() {
+                head.notify(events);
+            }
+            echoes.is_settling.store(false, Ordering::Relaxed);
+        }
     }
 }
 

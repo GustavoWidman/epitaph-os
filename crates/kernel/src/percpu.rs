@@ -22,6 +22,7 @@ use crate::{
         stack::{KernelStack, TASK_STACK_PAGES},
         tlb,
     },
+    poll::Echoes,
     profile::CpuProfile,
     random,
     sched::{CpuSched, Task},
@@ -67,6 +68,7 @@ pub struct PerCpu {
     /// The pages in use that this CPU had, less those it gave back.
     pub(crate) pages: memory::Pages,
     pub(crate) profile: CpuProfile,
+    pub(crate) echoes: Echoes,
     /// Serves this CPU's requests for random bytes.
     pub(crate) random: IrqSpinLock<Generator>,
     /// When this CPU's interrupts came; touched only by this CPU with
@@ -136,6 +138,7 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         stock: Stock::new(),
         pages: memory::Pages::new(),
         profile: CpuProfile::new(),
+        echoes: Echoes::new(),
         random: IrqSpinLock::new(Generator::new()),
         timing: random::Timing::new(),
         interrupt_stack: KernelStack::new(TASK_STACK_PAGES)
