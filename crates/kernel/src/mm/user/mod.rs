@@ -95,6 +95,12 @@ pub struct Missing {
 }
 
 impl Missing {
+    /// Whether the page is in memory and a store is what it is not ready
+    /// for.
+    pub fn is_write(&self) -> bool {
+        self.write
+    }
+
     /// Reads the page in, or readies it for stores, sleeping if it must.
     /// Never called under a lock.
     pub fn resolve(&self) -> Result<(), Fault> {

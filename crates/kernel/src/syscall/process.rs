@@ -11,13 +11,13 @@ use abi::{
 use super::{cred, pidfd, read_path, seccomp, Result, ARG_MAX};
 use crate::{
     arch::{CurrentArch, TrapFrame, User},
-    mm::USER_END,
+    mm::{PAGE_SIZE, USER_END},
     power,
     process::{
-        self, alarm::Setting, cputime::CpuTimer, current, signal, CloneArgs, Event, ExitStatus,
-        Group, Pid, Process, Selector, WaitOptions, RLIMIT_COUNT, RLIMIT_NOFILE,
+        self, alarm::Setting, cputime::CpuTimer, current, signal, CloneArgs, Event, Events,
+        ExitStatus, Group, Pid, Process, Selector, Usage, WaitOptions, RLIMIT_COUNT, RLIMIT_NOFILE,
     },
-    sched::{self, Split},
+    sched,
     terminal::job,
     time::user_hz_ticks,
     uaccess,
@@ -203,7 +203,7 @@ pub fn wait4(pid: Pid, status: u64, options: u32, rusage: u64) -> Result {
         uaccess::write(status, &wait_status(waited.event))?;
     }
     if rusage != 0 {
-        uaccess::write(rusage, &usage(waited.cpu_time))?;
+        uaccess::write(rusage, &rusage_of(waited.usage))?;
     }
     Ok(waited.pid as u64)
 }
@@ -262,7 +262,7 @@ pub fn waitid(id_type: u32, id: Pid, info: u64, options: u32, rusage: u64) -> Re
         uaccess::write(info, &siginfo)?;
     }
     if let Some(waited) = waited.filter(|_| rusage != 0) {
-        uaccess::write(rusage, &usage(waited.cpu_time))?;
+        uaccess::write(rusage, &rusage_of(waited.usage))?;
     }
     Ok(0)
 }
@@ -278,25 +278,30 @@ fn timeval(time: Duration) -> Timeval {
     }
 }
 
-/// `struct rusage` of something that spent `time`. Nothing else is counted,
-/// and reads as zero.
-fn usage(time: Split) -> Rusage {
+/// `struct rusage` of `usage`. What Epitaph does not count reads as zero.
+fn rusage_of(usage: Usage) -> Rusage {
+    let Events { faults, switches } = usage.events;
     Rusage {
-        ru_utime: timeval(Duration::from_nanos(time.user)),
-        ru_stime: timeval(Duration::from_nanos(time.system)),
+        ru_utime: timeval(Duration::from_nanos(usage.time.user)),
+        ru_stime: timeval(Duration::from_nanos(usage.time.system)),
+        ru_maxrss: (usage.most_resident * (PAGE_SIZE as u64 / 1024)) as i64,
+        ru_minflt: faults.minor as i64,
+        ru_majflt: faults.major as i64,
+        ru_nvcsw: switches.voluntary as i64,
+        ru_nivcsw: switches.involuntary as i64,
         ..Rusage::zeroed()
     }
 }
 
 pub fn getrusage(who: i32, buf: u64) -> Result {
     let current = current();
-    let time = match who {
-        RUSAGE_SELF => current.process().cpu_time(),
-        RUSAGE_CHILDREN => current.process().children_cpu_time(),
-        RUSAGE_THREAD => current.thread().cpu_time(current.task()),
+    let usage = match who {
+        RUSAGE_SELF => current.process().usage(),
+        RUSAGE_CHILDREN => current.process().children_usage(),
+        RUSAGE_THREAD => current.thread().usage(current.task()),
         _ => return Err(Errno::EINVAL),
     };
-    uaccess::write(buf, &usage(time))?;
+    uaccess::write(buf, &rusage_of(usage))?;
     Ok(0)
 }
 
@@ -307,7 +312,7 @@ pub fn times(buf: u64) -> Result {
         let current = current();
         let (own, children) = (
             current.process().cpu_time(),
-            current.process().children_cpu_time(),
+            current.process().children_usage().time,
         );
         let times = [own.user, own.system, children.user, children.system];
         uaccess::write(buf, &times.map(user_hz_ticks))?;

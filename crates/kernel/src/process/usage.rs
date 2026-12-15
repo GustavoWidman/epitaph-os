@@ -1,0 +1,131 @@
+//! What processes and threads used, which `getrusage`, `wait4` and
+//! `/proc/<pid>` tell.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use super::{Mm, Process, Thread};
+use crate::sched::{Split, Switches, Task};
+
+/// What a process, or several, used.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub time: Split,
+    pub events: Events,
+    /// The most pages that one of the processes ever had in memory.
+    pub most_resident: u64,
+}
+
+impl Usage {
+    /// Adds what another process used.
+    pub(super) fn add(&mut self, other: Usage) {
+        self.time.add(other.time);
+        self.events.add(other.events);
+        self.most_resident = self.most_resident.max(other.most_resident);
+    }
+}
+
+/// What happened to a thread, or to several.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Events {
+    pub faults: Faults,
+    pub switches: Switches,
+}
+
+impl Events {
+    pub(super) fn add(&mut self, other: Events) {
+        self.faults.minor += other.faults.minor;
+        self.faults.major += other.faults.major;
+        self.switches.voluntary += other.switches.voluntary;
+        self.switches.involuntary += other.switches.involuntary;
+    }
+}
+
+/// Page faults that got their page.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Faults {
+    pub minor: u64,
+    /// Those that had to wait for a page to be read.
+    pub major: u64,
+}
+
+/// The faults of a thread, which nobody else counts.
+pub(super) struct FaultCounter {
+    minor: AtomicU64,
+    major: AtomicU64,
+}
+
+impl FaultCounter {
+    pub const fn new() -> FaultCounter {
+        FaultCounter {
+            minor: AtomicU64::new(0),
+            major: AtomicU64::new(0),
+        }
+    }
+
+    pub fn count(&self, major: bool) {
+        let counter = match major {
+            true => &self.major,
+            false => &self.minor,
+        };
+        counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Faults {
+        Faults {
+            minor: self.minor.load(Ordering::Relaxed),
+            major: self.major.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// What happened to the thread that is `task`.
+pub fn events_of(task: &Task) -> Events {
+    Events {
+        faults: task
+            .user()
+            .map(|thread| thread.faults.get())
+            .unwrap_or_default(),
+        switches: task.switches(),
+    }
+}
+
+impl Process {
+    /// What the process used, without its children.
+    pub fn usage(&self) -> Usage {
+        let (events, mm) = self.with_threads(|threads| {
+            let mut sum = self.account.ended_events();
+            threads.iter().for_each(|task| sum.add(events_of(task)));
+            let mut users = threads.iter().filter_map(|task| task.user());
+            (sum, users.find_map(Thread::live_mm))
+        });
+        let resident = mm.map_or(0, |mm| mm.with(|space| space.most_resident()));
+        Usage {
+            time: self.cpu_time(),
+            events,
+            most_resident: resident.max(self.account.most_resident()),
+        }
+    }
+
+    pub(super) fn usage_with_children(&self) -> Usage {
+        let mut usage = self.usage();
+        usage.add(self.children_usage());
+        usage
+    }
+
+    /// Notes how large `mm` got, which a thread of the process lets go of.
+    pub(super) fn leave_memory(&self, mm: &Mm) {
+        let resident = mm.with(|space| space.most_resident());
+        self.account.note_resident(resident);
+    }
+}
+
+impl Thread {
+    /// What the thread used, which is the one of `task`.
+    pub fn usage(&self, task: &Task) -> Usage {
+        Usage {
+            time: self.cpu_time(task),
+            events: events_of(task),
+            most_resident: self.process().usage().most_resident,
+        }
+    }
+}

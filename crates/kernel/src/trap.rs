@@ -36,9 +36,10 @@ pub(crate) fn user_page_fault(frame: &mut TrapFrame, address: u64, access: Acces
         if !memory::before_fault() {
             return return_to_user(frame);
         }
-        let mm = process::current().thread().mm();
+        let current = process::current();
+        let thread = current.thread();
         profile::measure(Work::PAGE_FAULT, || {
-            mm.with_faults(|space| space.handle_fault(VirtAddr::new(address), access))
+            thread.mm().fault(thread, VirtAddr::new(address), access)
         })
     } else {
         Err(Fault::Unmapped)

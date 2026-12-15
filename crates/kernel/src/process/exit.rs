@@ -64,6 +64,9 @@ pub fn exit_thread(status: ExitStatus) -> ! {
             )
         };
         user::deactivate();
+        if let Some(mm) = &mm {
+            process.leave_memory(mm);
+        }
         drop((released, mm));
 
         let last = process.remove_thread(current.task(), thread);

@@ -24,6 +24,7 @@ pub(crate) mod membership;
 pub mod pid;
 pub mod seccomp;
 pub mod signal;
+mod usage;
 mod wait;
 
 use alloc::{
@@ -58,13 +59,16 @@ pub use self::membership::Membership;
 use self::seccomp::Seccomp;
 use self::signal::Pending;
 pub use self::signal::Restart;
+use self::usage::FaultCounter;
+pub use self::usage::{Events, Usage};
 pub use self::wait::{wait, Event, Selector, WaitOptions, Waited};
 use crate::{
     arch::UserContext,
     cgroup::memory::{self, Preference},
     mm::{
         tlb::{self, Root, Scope},
-        user::{self, AddressSpace, Missing},
+        user::{self, Access, AddressSpace, Fault, Missing},
+        VirtAddr,
     },
     poll::Head,
     profile::{self, Work},
@@ -544,7 +548,13 @@ impl Mm {
     /// lock dropped and runs `f` again. `f` must not block, and must be
     /// safe to run again from the start. A page that cannot be read leaves
     /// `f`'s result as it was.
-    pub fn with_faults<R>(&self, mut f: impl FnMut(&mut AddressSpace) -> R) -> R {
+    pub fn with_faults<R>(&self, f: impl FnMut(&mut AddressSpace) -> R) -> R {
+        self.with_reads(f).0
+    }
+
+    /// [`Mm::with_faults`], which also says whether a page was read.
+    fn with_reads<R>(&self, mut f: impl FnMut(&mut AddressSpace) -> R) -> (R, bool) {
+        let mut has_read = false;
         loop {
             let (result, missing) = {
                 let mut space = self.space.lock();
@@ -553,10 +563,23 @@ impl Mm {
             };
             let read = |missing: &Missing| profile::measure(Work::PAGE_READ, || missing.resolve());
             match missing {
-                Some(missing) if read(&missing).is_ok() => memory::fault_read(),
-                _ => return result,
+                Some(missing) if read(&missing).is_ok() => {
+                    has_read |= !missing.is_write();
+                    memory::fault_read();
+                }
+                _ => return (result, has_read),
             }
         }
+    }
+
+    /// Resolves the fault of `thread`, the caller, at `address`, and counts
+    /// it.
+    pub fn fault(&self, thread: &Thread, address: VirtAddr, access: Access) -> Result<(), Fault> {
+        let (resolved, read) = self.with_reads(|space| space.handle_fault(address, access));
+        if resolved.is_ok() {
+            thread.faults.count(read);
+        }
+        resolved
     }
 
     fn activate(&self) {
@@ -729,6 +752,7 @@ pub struct Thread {
     end: IrqSpinLock<Option<Arc<ThreadEnd>>>,
     /// The CPU time the thread was last said to have spent.
     shown_time: IrqSpinLock<Split>,
+    faults: FaultCounter,
     /// The thread's name, `PR_SET_NAME` and `/proc/<pid>/comm`: up to 15
     /// bytes and a NUL.
     comm: IrqSpinLock<[u8; COMM_LEN]>,
@@ -775,6 +799,7 @@ impl Thread {
             policy: AtomicU64::new(0),
             end: IrqSpinLock::new(None),
             shown_time: IrqSpinLock::new(Split::default()),
+            faults: FaultCounter::new(),
             comm: IrqSpinLock::new([0; COMM_LEN]),
             context: UnsafeCell::new(context),
         }

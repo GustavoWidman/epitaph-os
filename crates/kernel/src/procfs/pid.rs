@@ -331,7 +331,7 @@ fn stat(pid: Pid) -> Result<String> {
             Err(_) => (0..0, 0..0),
         };
         let exit_signal = Signal::SIGCHLD.0;
-        let (own, children) = (process.cpu_time(), process.children_cpu_time());
+        let (own, children) = (process.usage(), process.children_usage());
         let (terminal, foreground) = match job::of(process) {
             Some(terminal) => {
                 let (dev, foreground) = terminal.dev_and_foreground();
@@ -340,15 +340,19 @@ fn stat(pid: Pid) -> Result<String> {
             None => (0, -1),
         };
         let mut out = format!(
-            "{pid} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 {} {} {} {} {} {nice} {threads} 0 0 {} {resident}",
+            "{pid} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 {} {} {} {} {} {} {} {} {} {nice} {threads} 0 0 {} {resident}",
             state(process).0,
             process.ppid(),
             group.pgid,
             group.sid,
-            user_hz_ticks(own.user),
-            user_hz_ticks(own.system),
-            user_hz_ticks(children.user),
-            user_hz_ticks(children.system),
+            own.events.faults.minor,
+            children.events.faults.minor,
+            own.events.faults.major,
+            children.events.faults.major,
+            user_hz_ticks(own.time.user),
+            user_hz_ticks(own.time.system),
+            user_hz_ticks(children.time.user),
+            user_hz_ticks(children.time.system),
             20 + nice,
             sizes.mapped * PAGE_SIZE as u64,
         );
@@ -366,6 +370,7 @@ fn stat(pid: Pid) -> Result<String> {
 }
 
 fn status(pid: Pid) -> Result<String> {
+    let switches = leader(&*process(pid)?)?.switches();
     with_thread(pid, |process, thread| {
         let cred = thread.cred();
         let group = process.group();
@@ -429,8 +434,8 @@ fn status(pid: Pid) -> Result<String> {
              Cpus_allowed_list:\t0\n\
              Mems_allowed:\t1\n\
              Mems_allowed_list:\t0\n\
-             voluntary_ctxt_switches:\t0\n\
-             nonvoluntary_ctxt_switches:\t0\n",
+             voluntary_ctxt_switches:\t{}\n\
+             nonvoluntary_ctxt_switches:\t{}\n",
             String::from_utf8_lossy(&thread.comm()),
             state(process).1,
             process.ppid(),
@@ -452,6 +457,8 @@ fn status(pid: Pid) -> Result<String> {
             u8::from(thread.no_new_privs()),
             thread.seccomp_mode() as u8,
             thread.seccomp_filter_count(),
+            switches.voluntary,
+            switches.involuntary,
         ))
     })
 }

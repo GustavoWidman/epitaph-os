@@ -45,6 +45,14 @@ pub enum State {
     Dead,
 }
 
+/// How often a task, or several, left a CPU to wait for something, and how
+/// often to make room for another.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Switches {
+    pub voluntary: u64,
+    pub involuntary: u64,
+}
+
 /// One schedulable thread: a kernel thread, or the kernel side of a user
 /// thread. The top of every kernel stack is kept for the `TrapFrame` an
 /// entry from user space saves there.
@@ -74,6 +82,10 @@ pub struct Task {
     /// change; see `poll::block`.
     woken: AtomicBool,
     pub(super) time: Counter,
+    /// How often the task left its CPU because it had to wait, and because
+    /// it was another's turn. Only the CPU that runs the task counts.
+    waits: AtomicU64,
+    turns: AtomicU64,
     /// A tick found the task running since it last blocked. Changes under
     /// the lock of the CPU the task is on.
     pub(super) busy: AtomicBool,
@@ -123,6 +135,8 @@ impl Task {
             kernel_stack: IrqSpinLock::new(Some(stack)),
             woken: AtomicBool::new(false),
             time: Counter::new(),
+            waits: AtomicU64::new(0),
+            turns: AtomicU64::new(0),
             busy: AtomicBool::new(false),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
@@ -147,6 +161,8 @@ impl Task {
             kernel_stack: IrqSpinLock::new(None),
             woken: AtomicBool::new(false),
             time: Counter::new(),
+            waits: AtomicU64::new(0),
+            turns: AtomicU64::new(0),
             busy: AtomicBool::new(false),
             place: IrqSpinLock::new(None),
             placed: AtomicBool::new(false),
@@ -219,6 +235,22 @@ impl Task {
     /// it.
     pub(super) fn set_state_fenced(&self, state: State) {
         self.state.swap(state as u8, Ordering::SeqCst);
+    }
+
+    /// Counts a switch away from the task, which `waits` or not.
+    pub(super) fn count_switch(&self, waits: bool) {
+        let counter = match waits {
+            true => &self.waits,
+            false => &self.turns,
+        };
+        counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    pub fn switches(&self) -> Switches {
+        Switches {
+            voluntary: self.waits.load(Ordering::Relaxed),
+            involuntary: self.turns.load(Ordering::Relaxed),
+        }
     }
 
     pub fn kernel_stack_top(&self) -> usize {

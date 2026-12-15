@@ -34,7 +34,7 @@ use core::{
 
 pub use cputime::{cpu_times, Sample, Split, TICK};
 pub use group::{set_place, Group, Place, Throttling};
-pub use task::{State, Task, TaskId};
+pub use task::{State, Switches, Task, TaskId};
 pub use wait::WaitQueue;
 
 use ::cgroup::cpu::RunQueue;
@@ -651,6 +651,7 @@ fn schedule() {
         CurrentArch::cpu().restore_interrupts(interrupts);
         return;
     }
+    prev.count_switch(prev_state != State::Running);
     sched.previous = Some(prev.clone());
     drop(sched);
     if waiting {
