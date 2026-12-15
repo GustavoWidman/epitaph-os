@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/abi",
+  "crates/backtrace",
   "crates/boot",
   "crates/bpf",
   "crates/cpio",
@@ -24,6 +25,7 @@ version = "0.50.0"
 
 [workspace.dependencies]
 abi = { path = "crates/abi" }
+backtrace = { path = "crates/backtrace" }
 bpf = { path = "crates/bpf" }
 cpio = { path = "crates/cpio" }
 cred = { path = "crates/cred" }
