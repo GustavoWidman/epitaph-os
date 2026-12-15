@@ -8,7 +8,7 @@ use core::{
     time::Duration,
 };
 
-use abi::{socket::*, Errno, Iovec, Mmsghdr, Msghdr, SocketOption, Timeval};
+use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption, Timeval};
 use cred::Capability;
 use net::{tcp::Info, Bytes};
 use vfs::OpenFile;
@@ -35,8 +35,6 @@ const SOCKADDR_IN6_SHORT: usize = 24;
 const SOCKADDR_STORAGE: u32 = 128;
 /// The most bytes a call gathers from user memory at a time.
 const CHUNK: usize = 1 << 20;
-/// `UIO_MAXIOV`, also the most messages `sendmmsg` and `recvmmsg` take.
-const MAX_MESSAGES: u32 = 1024;
 /// Ports below this one take root, as Linux's
 /// `ip_unprivileged_port_start` has it.
 const PRIVILEGED_PORTS: u16 = 1024;
@@ -174,13 +172,6 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
         raw_type & SOCK_NONBLOCK != 0,
         raw_type & SOCK_CLOEXEC != 0,
     )
-}
-
-/// The internet socket behind `fd`, if it is one.
-pub fn socket_of(fd: i32) -> Option<(Arc<OpenFile>, Socket)> {
-    let file = current().thread().files().get(fd).ok()?;
-    let socket = Socket::of(&file)?;
-    Some((file, socket))
 }
 
 /// What an address argument names.
@@ -1067,7 +1058,7 @@ fn total(vectors: &[Iovec]) -> usize {
     })
 }
 
-fn send_message(file: &OpenFile, socket: &Socket, header: &Msghdr, raw_flags: u32) -> Result {
+pub fn send_message(file: &OpenFile, socket: &Socket, header: &Msghdr, raw_flags: u32) -> Result {
     let source = Source::Vectors(message_vectors(header)?);
     send(
         file,
@@ -1077,35 +1068,6 @@ fn send_message(file: &OpenFile, socket: &Socket, header: &Msghdr, raw_flags: u3
         header.msg_namelen,
         flags(raw_flags)?,
     )
-}
-
-pub fn sendmsg(file: &OpenFile, socket: Socket, message: u64, raw_flags: u32) -> Result {
-    let header: Msghdr = uaccess::read(message)?;
-    send_message(file, &socket, &header, raw_flags)
-}
-
-pub fn sendmmsg(
-    file: &OpenFile,
-    socket: Socket,
-    messages: u64,
-    count: u32,
-    raw_flags: u32,
-) -> Result {
-    let mut sent = 0;
-    for index in 0..count.min(MAX_MESSAGES) {
-        let at = messages + u64::from(index) * size_of::<Mmsghdr>() as u64;
-        let result = uaccess::read::<Mmsghdr>(at)
-            .and_then(|entry| send_message(file, &socket, &entry.msg_hdr, raw_flags));
-        match result {
-            Ok(length) => {
-                uaccess::write(at + size_of::<Msghdr>() as u64, &(length as u32))?;
-                sent += 1;
-            }
-            Err(err) if sent == 0 => return Err(err),
-            Err(_) => break,
-        }
-    }
-    Ok(sent)
 }
 
 /// Where a received message's bytes go: one buffer or a message's
@@ -1230,7 +1192,13 @@ pub fn recvfrom(
 
 /// Receives one message into the vectors and name `header` names, and
 /// updates `header` for the caller to write back.
-fn receive_message(file: &OpenFile, socket: &Socket, header: &mut Msghdr, flags: Flags) -> Result {
+pub fn receive_message(
+    file: &OpenFile,
+    socket: &Socket,
+    header: &mut Msghdr,
+    raw_flags: u32,
+) -> Result {
+    let flags = flags(raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
     let vectors = message_vectors(header)?;
     let mut sink = Sink::new(vectors, stream && flags.trunc);
@@ -1253,52 +1221,4 @@ fn receive_message(file: &OpenFile, socket: &Socket, header: &mut Msghdr, flags:
     header.msg_controllen = 0;
     header.msg_flags = out_flags;
     Ok(if flags.trunc { got.length } else { got.copied } as u64)
-}
-
-pub fn recvmsg(file: &OpenFile, socket: Socket, message: u64, raw_flags: u32) -> Result {
-    let mut header: Msghdr = uaccess::read(message)?;
-    let length = receive_message(file, &socket, &mut header, flags(raw_flags)?)?;
-    uaccess::write(message, &header)?;
-    Ok(length)
-}
-
-/// `recvmmsg`. With `MSG_WAITFORONE`, only the first message is waited
-/// for. The timeout is checked between messages, as on Linux.
-pub fn recvmmsg(
-    file: &OpenFile,
-    socket: Socket,
-    messages: u64,
-    count: u32,
-    raw_flags: u32,
-    timeout: u64,
-) -> Result {
-    let deadline = match timeout {
-        0 => None,
-        address => Some(super::time::deadline_after(super::time::read_duration(
-            address,
-        )?)),
-    };
-    let mut flags = flags(raw_flags)?;
-    let mut received = 0;
-    for index in 0..count.min(MAX_MESSAGES) {
-        let at = messages + u64::from(index) * size_of::<Mmsghdr>() as u64;
-        let result = uaccess::read::<Mmsghdr>(at).and_then(|mut entry| {
-            let length = receive_message(file, &socket, &mut entry.msg_hdr, flags)?;
-            entry.msg_len = length as u32;
-            uaccess::write(at, &entry)?;
-            Ok(())
-        });
-        match result {
-            Ok(()) => received += 1,
-            Err(err) if received == 0 => return Err(err),
-            Err(_) => break,
-        }
-        if raw_flags & MSG_WAITFORONE != 0 {
-            flags.dont_wait = true;
-        }
-        if deadline.is_some_and(|deadline| crate::time::now() >= deadline) {
-            break;
-        }
-    }
-    Ok(received)
 }
