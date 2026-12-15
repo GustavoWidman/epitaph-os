@@ -29,7 +29,9 @@ numbers! {
     capset 126 91
     chroot 161 51
     clone 56 220
+    clone3 435 435
     execve 59 221
+    exit 60 93
     faccessat2 439 439
     fchmodat 268 53
     fchownat 260 54
@@ -41,7 +43,11 @@ numbers! {
     getresgid 120 150
     getresuid 118 148
     gettid 186 178
+    getsockopt 55 209
     getxattr 191 8
+    inotify_add_watch 254 27
+    inotify_init1 294 26
+    inotify_rm_watch 255 28
     ioctl 16 29
     kill 62 129
     linkat 265 37
@@ -51,6 +57,10 @@ numbers! {
     mknodat 259 33
     mount 165 40
     openat 257 56
+    pidfd_getfd 438 438
+    pidfd_open 434 434
+    pidfd_send_signal 424 424
+    ppoll 271 73
     prctl 157 167
     prlimit64 302 261
     reboot 169 142
@@ -81,6 +91,7 @@ numbers! {
     unlinkat 263 35
     utimensat 280 88
     vhangup 153 58
+    waitid 247 95
 }
 
 /// Makes the call and returns its result, or its error number.

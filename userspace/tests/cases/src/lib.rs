@@ -8,6 +8,7 @@ pub mod netlink;
 pub mod packet;
 pub mod pty;
 pub mod raw;
+pub mod supervise;
 
 /// Ends the test as failed, with `message` as the last line of its output so
 /// that it becomes the reason the runner reports.
