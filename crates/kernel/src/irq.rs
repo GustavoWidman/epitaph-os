@@ -62,9 +62,15 @@ pub(crate) fn on_interrupt_stack<F: FnMut()>(mut handle: F) {
         let handle = unsafe { &mut *(handle as *mut F) };
         handle();
     }
+    let handle = ptr::from_mut(&mut handle).addr();
     let top = percpu::this().interrupt_stack.top();
     // SAFETY: the stack is the calling CPU's. Interrupts are masked, so no
     // other is served on it, and serving one switches no task: it sets
     // `need_resched` at most.
-    unsafe { CurrentArch::call_on_stack(top, enter::<F>, ptr::from_mut(&mut handle).addr()) };
+    unsafe {
+        // The last word leads to the interrupted stack, for whoever reads
+        // the CPU's calls from outside. The stack stays 16-byte aligned.
+        ptr::with_exposed_provenance_mut::<usize>(top - 8).write_volatile(handle);
+        CurrentArch::call_on_stack(top - 16, enter::<F>, handle);
+    }
 }
