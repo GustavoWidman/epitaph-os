@@ -253,6 +253,8 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::sched_getparam => sched::sched_getparam(a0 as i32, a1),
         Sysno::sched_get_priority_max => sched::sched_get_priority_max(a0 as u32),
         Sysno::sched_get_priority_min => sched::sched_get_priority_min(a0 as u32),
+        Sysno::getpriority => sched::getpriority(a0 as u32, a1 as i32),
+        Sysno::setpriority => sched::setpriority(a0 as u32, a1 as i32, a2 as i32),
         Sysno::getcpu => sched::getcpu(a0, a1),
         Sysno::time => time::time(a0),
         Sysno::close_range => fs::close_range(a0 as u32, a1 as u32, a2 as u32),

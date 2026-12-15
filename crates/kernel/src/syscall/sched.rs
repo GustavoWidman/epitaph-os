@@ -1,13 +1,14 @@
 //! Scheduling policy and CPU placement.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 
 use abi::Errno;
+use cred::Capability;
 
 use super::{process::process_or_self, signal::find_thread, Result};
 use crate::{
     percpu::{self, CpuSet},
-    process::{self, current, Pid},
+    process::{self, current, Pid, Process, RLIMIT_NICE},
     sched::{self, Task},
     uaccess,
 };
@@ -92,6 +93,79 @@ pub fn sched_get_priority_min(policy: u32) -> Result {
         SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => Ok(0),
         _ => Err(Errno::EINVAL),
     }
+}
+
+const PRIO_PROCESS: u32 = 0;
+const PRIO_PGRP: u32 = 1;
+const PRIO_USER: u32 = 2;
+
+/// The threads `getpriority` and `setpriority` are about: one, or those of
+/// a process group or a user. The caller's for a `who` of 0.
+fn threads(which: u32, who: i32) -> Result<Vec<Arc<Task>>> {
+    let mut found = Vec::new();
+    let mut add = |process: &Arc<Process>| {
+        process.with_threads(|threads| found.extend(threads.iter().cloned()));
+    };
+    match which {
+        PRIO_PROCESS => found.push(thread(who)?),
+        PRIO_PGRP => {
+            let pgid = match who {
+                0 => current().process().group().pgid,
+                pgid => pgid,
+            };
+            process::for_each(|process| {
+                if process.group().pgid == pgid {
+                    add(process);
+                }
+            });
+        }
+        PRIO_USER => {
+            let uid = match who {
+                0 => process::cred().uid,
+                uid => uid as u32,
+            };
+            process::for_each(|process| {
+                if process.cred().uid == uid {
+                    add(process);
+                }
+            });
+        }
+        _ => return Err(Errno::EINVAL),
+    }
+    match found.is_empty() {
+        true => Err(Errno::ESRCH),
+        false => Ok(found),
+    }
+}
+
+/// The nice value of the least nice thread, from 20, so that no answer is
+/// an error.
+pub fn getpriority(which: u32, who: i32) -> Result {
+    let nice = threads(which, who)?.iter().map(|task| task.nice()).min();
+    Ok((20 - nice.unwrap_or(0)) as u64)
+}
+
+/// Sets the nice value of every thread the caller may. Being less nice than
+/// before takes `CAP_SYS_NICE` or an `RLIMIT_NICE` that allows it.
+pub fn setpriority(which: u32, who: i32, nice: i32) -> Result {
+    let nice = nice.clamp(-20, 19);
+    let cred = process::cred();
+    let limit = current().process().rlimit(RLIMIT_NICE).rlim_cur;
+    let allowed = (20 - nice) as u64 <= limit || cred.capable(Capability::SysNice);
+    let mut result = Ok(0);
+    for task in threads(which, who)? {
+        let Some(target) = task.user() else {
+            continue;
+        };
+        if !cred.may_schedule(&target.cred()) {
+            result = Err(Errno::EPERM);
+        } else if nice < task.nice() && !allowed {
+            result = Err(Errno::EACCES);
+        } else {
+            task.set_nice(nice);
+        }
+    }
+    result
 }
 
 /// The CPU the caller runs on, on NUMA node 0.

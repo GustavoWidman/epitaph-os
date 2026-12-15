@@ -389,7 +389,10 @@ fn state(process: &Process) -> (char, &'static str) {
 fn stat(pid: Pid) -> Result<String> {
     with_thread(pid, |process, thread| {
         let group = process.group();
-        let threads = process.with_threads(|threads| threads.len());
+        let (threads, nice) = process.with_threads(|threads| {
+            let nice = threads.first().map_or(0, |task| task.nice());
+            (threads.len(), nice)
+        });
         let comm = String::from_utf8_lossy(&thread.comm()).into_owned();
         let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
         let (size, resident) = memory_pages(&mm);
@@ -407,11 +410,12 @@ fn stat(pid: Pid) -> Result<String> {
             None => (0, -1),
         };
         let mut out = format!(
-            "{pid} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {} {resident}",
+            "{pid} ({comm}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 0 0 0 0 {} {nice} {threads} 0 0 {} {resident}",
             state(process).0,
             process.ppid(),
             group.pgid,
             group.sid,
+            20 + nice,
             size * PAGE_SIZE as u64,
         );
         let _ = writeln!(

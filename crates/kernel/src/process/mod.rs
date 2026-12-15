@@ -49,7 +49,7 @@ pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
 use self::limits::Counted;
 pub use self::limits::{
-    file_size_room, limits_file_size, RLIMIT_COUNT, RLIMIT_NOFILE, RLIM_INFINITY,
+    file_size_room, limits_file_size, RLIMIT_COUNT, RLIMIT_NICE, RLIMIT_NOFILE, RLIM_INFINITY,
 };
 pub use self::membership::Membership;
 use self::seccomp::Seccomp;
