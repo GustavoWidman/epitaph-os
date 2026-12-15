@@ -1,0 +1,718 @@
+//! Submission: from the entries that a program writes to requests that are
+//! over or wait.
+//!
+//! An entry is copied before anything looks at it, and so is whatever it
+//! points to that says what to do, so the program may use both again as soon
+//! as the submission returns.
+
+use alloc::{collections::VecDeque, sync::Arc};
+use core::{cell::Cell, sync::atomic::Ordering, time::Duration};
+
+use abi::{uring::*, Errno, Pod, Timespec};
+use cred::Cred;
+use uring::{
+    entry::{self, Rules},
+    setup::{at, submitted},
+};
+use vfs::{FdTable, PollEvents};
+
+use super::{
+    completion::Completion,
+    ops::{self, Action, Context, Flow, Outcome, Stage},
+    request::{Ended, Name},
+    resources::FileRef,
+    Result, Ring, RingFile,
+};
+use crate::{
+    namespace::Clock,
+    process::{
+        acting_as, current,
+        signal::Restart,
+        work::{self, By, Work},
+    },
+    sched::{self, Task},
+    sync::IrqSpinLock,
+    syscall::{poll::with_sigmask, time::deadline_after},
+    time::Instant,
+    uaccess,
+};
+
+/// How many entries are copied at a time.
+const BATCH: usize = 8;
+
+/// How far the kernel is with the submission queue.
+#[derive(Default)]
+pub(super) struct Submissions {
+    /// The index of the next entry to take.
+    head: u32,
+    /// What the program sees of it: the entries before it are done with.
+    shown: u32,
+    /// Threads that are submitting.
+    busy: u32,
+}
+
+impl Submissions {
+    /// The index of the next entry to take.
+    pub fn head(&self) -> u32 {
+        self.head
+    }
+}
+
+/// Some entries, copied.
+struct Batch {
+    entries: [Sqe; BATCH],
+    count: usize,
+    /// Where the next one is.
+    end: u32,
+    /// One of them was nowhere in the queue.
+    is_cut: bool,
+}
+
+/// What an entry asks for.
+pub(super) struct Entry {
+    pub name: Name,
+    fd: i32,
+    needs_file: bool,
+    pub cred: Option<Arc<Cred>>,
+    /// An error is how it ends, whatever came of those before it.
+    pub action: Result<Action>,
+}
+
+/// Entries that are linked, as far as they were read.
+#[derive(Default)]
+struct Chain {
+    links: VecDeque<Entry>,
+    has_failed: bool,
+    drains: bool,
+    /// One in the middle is to come after all others, and so is what follows
+    /// the chain.
+    drains_next: bool,
+}
+
+/// A request, with those linked to it, that waits for others to be over.
+struct Deferred {
+    entry: Entry,
+    rest: VecDeque<Entry>,
+    owner: Arc<Task>,
+    drains: bool,
+}
+
+/// The requests that wait because of `IOSQE_IO_DRAIN`.
+#[derive(Default)]
+pub(super) struct Drain {
+    queue: VecDeque<Deferred>,
+    /// The last request made had to come after all others, and those after
+    /// it have to wait for it.
+    has_barrier: bool,
+    /// Somebody is making them.
+    is_under_way: bool,
+    /// The next chain is to wait as well.
+    next: bool,
+    /// Requests whose success nobody is told of cannot be waited for.
+    pub is_impossible: bool,
+}
+
+pub fn io_uring_enter(
+    fd: i32,
+    wanted: u32,
+    least: u32,
+    flags: u32,
+    argument: u64,
+    size: u64,
+) -> Result {
+    const KNOWN: u32 = IORING_ENTER_GETEVENTS
+        | IORING_ENTER_SQ_WAKEUP
+        | IORING_ENTER_SQ_WAIT
+        | IORING_ENTER_EXT_ARG
+        | IORING_ENTER_REGISTERED_RING
+        | IORING_ENTER_ABS_TIMER
+        | IORING_ENTER_NO_IOWAIT;
+    if flags & !KNOWN != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let (_file, ring) = find(fd, flags & IORING_ENTER_REGISTERED_RING != 0)?;
+    if !ring.is_enabled.load(Ordering::Acquire) {
+        return Err(Errno::EBADFD);
+    }
+    let submitted = match &ring.poller {
+        Some(poller) => {
+            ring.make_up();
+            if poller.is_gone() {
+                return Err(Errno::EOWNERDEAD);
+            }
+            if flags & IORING_ENTER_SQ_WAKEUP != 0 {
+                poller.wake();
+            }
+            if flags & IORING_ENTER_SQ_WAIT != 0 {
+                ring.wait_for_room()?;
+            }
+            wanted
+        }
+        None if wanted > 0 => {
+            ring.enter()?;
+            let submitted = ring.submit(wanted)?;
+            if submitted != wanted {
+                return Ok(submitted.into());
+            }
+            submitted
+        }
+        None => 0,
+    };
+    if flags & IORING_ENTER_GETEVENTS == 0 {
+        return Ok(submitted.into());
+    }
+    match ring.get_events(least, flags, argument, size) {
+        Err(err) if submitted == 0 => Err(err),
+        _ => Ok(submitted.into()),
+    }
+}
+
+/// The ring that `fd` is, or that the calling thread registered as `fd`.
+pub(super) fn find(fd: i32, is_registered: bool) -> Result<(Arc<vfs::OpenFile>, Arc<Ring>)> {
+    let current = current();
+    let file = match is_registered {
+        true => {
+            let registered = current.thread().rings.registered.lock();
+            let slot = registered.get(fd as u32 as usize);
+            slot.cloned().flatten().ok_or(Errno::EBADF)?
+        }
+        false => current.thread().files().get(fd)?,
+    };
+    let ring = RingFile::of(&file).ok_or(Errno::EOPNOTSUPP)?;
+    Ok((file, ring))
+}
+
+impl Ring {
+    /// The calling thread is about to submit: `EEXIST` if only another may.
+    fn enter(self: &Arc<Self>) -> Result<()> {
+        if self.has(IORING_SETUP_SINGLE_ISSUER) && !self.is_issuer() {
+            return Err(Errno::EEXIST);
+        }
+        current().thread().rings.remember(self);
+        Ok(())
+    }
+
+    fn get_events(&self, least: u32, flags: u32, argument: u64, size: u64) -> Result {
+        if self.has(IORING_SETUP_DEFER_TASKRUN) && !self.is_issuer() {
+            return Err(Errno::EEXIST);
+        }
+        let argument = match flags & IORING_ENTER_EXT_ARG {
+            0 => GeteventsArg {
+                sigmask: argument,
+                sigmask_sz: size as u32,
+                ..GeteventsArg::zeroed()
+            },
+            _ if size != size_of::<GeteventsArg>() as u64 => return Err(Errno::EINVAL),
+            _ => uaccess::read(argument)?,
+        };
+        let deadline = match argument.ts {
+            0 => None,
+            address => {
+                let time: Timespec = uaccess::read(address)?;
+                // A time before the clock's start is one that has passed.
+                let nanos = time.tv_sec.saturating_mul(1_000_000_000);
+                let nanos = nanos.saturating_add(time.tv_nsec).max(0);
+                let time = Duration::from_nanos(nanos as u64);
+                Some(match flags & IORING_ENTER_ABS_TIMER {
+                    0 => deadline_after(time),
+                    _ => Clock::Monotonic.instant(time),
+                })
+            }
+        };
+        with_sigmask(argument.sigmask, argument.sigmask_sz.into(), || {
+            self.wait_twice(least, argument.min_wait_usec, deadline)
+                .map(|()| 0)
+        })
+    }
+
+    /// Waits for `least` results, or after `min_wait` microseconds, however
+    /// soon `deadline` is, for one.
+    fn wait_twice(&self, least: u32, min_wait: u32, deadline: Option<Instant>) -> Result<()> {
+        if min_wait == 0 || least == 0 {
+            return self.wait(least, deadline);
+        }
+        let first = deadline_after(Duration::from_micros(min_wait.into()));
+        match self.wait(least, Some(first)) {
+            Err(Errno::ETIME) => self.wait(1, deadline),
+            result => result,
+        }
+    }
+
+    /// How many entries the program may add to the submission queue.
+    pub(super) fn room_to_submit(&self) -> u32 {
+        let shown = self.submissions.lock().shown;
+        self.layout.sq_entries - self.entries_from(shown)
+    }
+
+    /// How many entries nobody has taken.
+    pub(super) fn to_submit(&self) -> u32 {
+        let head = self.submissions.lock().head;
+        self.entries_from(head)
+    }
+
+    fn entries_from(&self, head: u32) -> u32 {
+        let tail = self.rings.word(at::SQ_TAIL).load(Ordering::Acquire);
+        submitted(head, tail, self.layout.sq_entries)
+    }
+
+    fn wait_for_room(&self) -> Result<()> {
+        self.is_watched.store(true, Ordering::SeqCst);
+        work::through(|| {
+            self.head.wait(PollEvents::OUT, None, Restart::Never, || {
+                let is_gone = self.poller.as_ref().is_none_or(|poller| poller.is_gone());
+                (self.room_to_submit() > 0 || is_gone).then_some(())
+            })
+        })?;
+        Ok(())
+    }
+
+    /// Copies the next entries, up to `most`.
+    fn take(&self, most: u32) -> Batch {
+        let mut state = self.submissions.lock();
+        let mut batch = Batch {
+            entries: [Sqe::zeroed(); BATCH],
+            count: 0,
+            end: state.head,
+            is_cut: false,
+        };
+        let tail = self.rings.word(at::SQ_TAIL).load(Ordering::Acquire);
+        let there = submitted(state.head, tail, self.layout.sq_entries);
+        for _ in 0..there.min(most).min(BATCH as u32) {
+            let at = match self.layout.slot(batch.end) {
+                Some(slot) => self.rings.word(slot).load(Ordering::Relaxed),
+                None => batch.end & (self.layout.sq_entries - 1),
+            };
+            batch.end = batch.end.wrapping_add(1);
+            if at >= self.layout.sq_entries {
+                let dropped = self.rings.word(at::SQ_DROPPED);
+                dropped.fetch_add(1, Ordering::Relaxed);
+                batch.is_cut = true;
+                break;
+            }
+            batch.entries[batch.count] = self.sqes.read(self.layout.sqe(at));
+            batch.count += 1;
+        }
+        state.head = batch.end;
+        batch
+    }
+
+    /// Leaves the last `left` entries of `batch` to be submitted another time.
+    /// Reports whether they can be: not if somebody took more since.
+    fn give_back(&self, batch: &Batch, left: u32) -> bool {
+        let mut state = self.submissions.lock();
+        let can = left == 0 || state.head == batch.end && state.busy == 1;
+        if can {
+            state.head = state.head.wrapping_sub(left);
+        }
+        can
+    }
+
+    /// The calling thread is done submitting: shows the program how far that
+    /// went, unless others are at it.
+    fn show_head(&self) {
+        let mut state = self.submissions.lock();
+        state.busy -= 1;
+        if state.busy == 0 {
+            state.shown = state.head;
+            let head = self.rings.word(at::SQ_HEAD);
+            head.store(state.shown, Ordering::Release);
+        }
+    }
+
+    /// Submits the next `wanted` entries, or as many as there are, and
+    /// returns how many that was. One that asks for what cannot be ends the
+    /// submission, unless the ring is to go on.
+    pub(super) fn submit(self: &Arc<Self>, wanted: u32) -> Result<u32> {
+        self.check_backlog()?;
+        self.submissions.lock().busy += 1;
+        let files = current().thread().files();
+        let mut chain = Chain::default();
+        let mut submitted = 0;
+        while submitted < wanted {
+            let batch = self.take(wanted - submitted);
+            let mut stops = batch.count < BATCH || batch.is_cut;
+            for (at, sqe) in batch.entries[..batch.count].iter().enumerate() {
+                submitted += 1;
+                if self.submit_one(&files, &mut chain, sqe) || self.has(IORING_SETUP_SUBMIT_ALL) {
+                    continue;
+                }
+                let left = (batch.count - at - 1) as u32 + u32::from(batch.is_cut);
+                if self.give_back(&batch, left) {
+                    stops = true;
+                    break;
+                }
+            }
+            if stops {
+                break;
+            }
+        }
+        // One whose end is missing ends here.
+        self.dispatch(chain);
+        self.show_head();
+        self.announce(false);
+        Ok(submitted)
+    }
+
+    /// Submits `sqe`, or adds it to `chain`. `false` if it asks for what
+    /// cannot be, unless others are linked to it: they end with it.
+    fn submit_one(self: &Arc<Self>, files: &FdTable, chain: &mut Chain, sqe: &Sqe) -> bool {
+        let links = sqe.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK) != 0;
+        let mut drains = false;
+        let mut entry = self.read(chain, sqe, &mut drains);
+        let is_whole = entry.action.is_ok();
+        if chain.links.is_empty() && !links && !drains && is_whole && !self.is_draining() {
+            match self.begin(files, &mut entry) {
+                Ok(outcome) => _ = self.finish(&entry.name, outcome),
+                Err((file, flow)) => self.keep(entry, file, (VecDeque::new(), None), flow),
+            }
+            return true;
+        }
+        chain.drains_next |= drains && !chain.links.is_empty();
+        chain.drains |= drains;
+        chain.has_failed |= !is_whole;
+        chain.links.push_back(entry);
+        if !links {
+            self.dispatch(core::mem::take(chain));
+        }
+        is_whole || links
+    }
+
+    fn is_draining(&self) -> bool {
+        self.is_draining.load(Ordering::Acquire)
+    }
+
+    /// Makes an [`Entry`] of `sqe`.
+    fn read(self: &Arc<Self>, chain: &Chain, sqe: &Sqe, drains: &mut bool) -> Entry {
+        let mut name = Name {
+            user_data: sqe.user_data,
+            op: Op::NOP,
+            flags: sqe.flags,
+        };
+        let fd = sqe.fd;
+        match self.prepare(chain, sqe, &mut name, drains) {
+            Ok((needs_file, cred)) => Entry {
+                action: ops::read(self, name.op, sqe),
+                name,
+                fd,
+                needs_file,
+                cred,
+            },
+            Err(err) => Entry {
+                action: Err(err),
+                name,
+                fd,
+                needs_file: false,
+                cred: None,
+            },
+        }
+    }
+
+    /// Checks what every entry says, and returns whether it needs a file and
+    /// whom it is made as.
+    fn prepare(
+        &self,
+        chain: &Chain,
+        sqe: &Sqe,
+        name: &mut Name,
+        drains: &mut bool,
+    ) -> Result<(bool, Option<Arc<Cred>>)> {
+        let (op, rules) = self.check(sqe, drains)?;
+        name.op = op;
+        let cred = self.personality(sqe.personality)?;
+        if op == Op::LINK_TIMEOUT {
+            // It limits the request before it, which another may limit no
+            // more.
+            let before = chain.links.back().ok_or(Errno::EINVAL)?;
+            if before.name.op == Op::LINK_TIMEOUT {
+                return Err(Errno::EINVAL);
+            }
+        }
+        Ok((rules.needs_file, cred))
+    }
+
+    fn check(&self, sqe: &Sqe, drains: &mut bool) -> Result<(Op, Rules)> {
+        let rules = entry::check(sqe, self.has(IORING_SETUP_IOPOLL))?;
+        if self.is_restricted.load(Ordering::Acquire) {
+            let limits = self.limits.lock();
+            if !limits.as_ref().is_some_and(|limits| limits.allows(sqe)) {
+                return Err(Errno::EACCES);
+            }
+        }
+        if sqe.flags & (IOSQE_CQE_SKIP_SUCCESS | IOSQE_IO_DRAIN) != 0 {
+            let mut drain = self.drain.lock();
+            drain.is_impossible |= sqe.flags & IOSQE_CQE_SKIP_SUCCESS != 0;
+            if sqe.flags & IOSQE_IO_DRAIN != 0 {
+                if drain.is_impossible {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                *drains = true;
+            }
+        }
+        Ok(rules)
+    }
+
+    fn personality(&self, id: u16) -> Result<Option<Arc<Cred>>> {
+        match id {
+            0 => Ok(None),
+            id => {
+                let cred = self.personalities.lock().get(&id).cloned();
+                cred.map(Some).ok_or(Errno::EINVAL)
+            }
+        }
+    }
+
+    /// Makes the requests of a whole chain, or has them wait for those
+    /// before it.
+    fn dispatch(self: &Arc<Self>, chain: Chain) {
+        let Chain {
+            mut links,
+            has_failed,
+            mut drains,
+            drains_next,
+        } = chain;
+        let Some(entry) = links.pop_front() else {
+            return;
+        };
+        if has_failed {
+            return self.fail(entry, links);
+        }
+        if drains || self.is_draining() {
+            {
+                let mut drain = self.drain.lock();
+                drains |= core::mem::replace(&mut drain.next, drains_next);
+                drain.queue.push_back(Deferred {
+                    entry,
+                    rest: links,
+                    owner: sched::current(),
+                    drains,
+                });
+                self.is_draining.store(true, Ordering::Release);
+            }
+            return self.make_deferred();
+        }
+        self.issue(entry, links);
+    }
+
+    /// Makes a request, and those linked after it as each is over, until one
+    /// has to wait.
+    pub(super) fn issue(self: &Arc<Self>, entry: Entry, rest: VecDeque<Entry>) {
+        let files = current().thread().files();
+        let mut next = Some((entry, rest));
+        while let Some((mut entry, mut rest)) = next {
+            let guard = match rest.front() {
+                Some(after) if after.name.op == Op::LINK_TIMEOUT => rest.pop_front(),
+                _ => None,
+            };
+            let ended = match self.begin(&files, &mut entry) {
+                Ok(outcome) => self.finish(&entry.name, outcome),
+                Err((file, flow)) => return self.keep(entry, file, (rest, guard), flow),
+            };
+            if let Some(guard) = guard {
+                self.end_unmade(guard, ended.is_silent);
+            }
+            next = self.follow(ended, rest);
+        }
+    }
+
+    /// Tries to make `entry` at once, with the `files` of the calling thread,
+    /// and returns its file and what it needs if that cannot be.
+    fn begin(
+        self: &Arc<Self>,
+        files: &FdTable,
+        entry: &mut Entry,
+    ) -> core::result::Result<Outcome, (Option<FileRef>, Flow)> {
+        let Entry {
+            name,
+            fd,
+            needs_file,
+            cred,
+            action,
+        } = entry;
+        let action = match action {
+            Ok(action) => action,
+            Err(err) => return Ok(Outcome::error(*err)),
+        };
+        let file = match *needs_file {
+            false => None,
+            true => match self.file_among(files, *fd, name.has(IOSQE_FIXED_FILE)) {
+                Ok(file) if file.is_path_only() => return Ok(Outcome::error(Errno::EBADF)),
+                Ok(file) => Some(file),
+                Err(err) => return Ok(Outcome::error(err)),
+            },
+        };
+        if name.has(IOSQE_ASYNC) {
+            if let Some(class) = action.class(file.as_ref()) {
+                return Err((file, Flow::Worker(class)));
+            }
+        }
+        let context = Context {
+            ring: self,
+            name,
+            file: file.as_ref(),
+            stage: Stage::First,
+            is_echo: false,
+            has_posted: Cell::new(false),
+        };
+        let flow = acting_as(cred.as_ref(), || sched::attempt(|| action.run(&context)));
+        match flow {
+            Flow::Done(outcome) => Ok(outcome),
+            flow => Err((file, flow)),
+        }
+    }
+
+    /// Ends a request that is not made after all.
+    fn end_unmade(&self, entry: Entry, is_silent: bool) {
+        // A timeout that had nothing to limit has not failed.
+        let is_idle = entry.name.op == Op::LINK_TIMEOUT && entry.action.is_ok();
+        if is_silent || is_idle && entry.name.has(IOSQE_CQE_SKIP_SUCCESS) {
+            return;
+        }
+        let error = entry.action.err().unwrap_or(Errno::ECANCELED);
+        self.post(Completion {
+            user_data: entry.name.user_data,
+            res: -(error as i32),
+            flags: 0,
+        });
+    }
+
+    /// The next request to make after one that `ended`, out of those linked
+    /// to it, which all end if that broke the link.
+    pub(super) fn follow(
+        &self,
+        ended: Ended,
+        mut rest: VecDeque<Entry>,
+    ) -> Option<(Entry, VecDeque<Entry>)> {
+        if ended.breaks {
+            for entry in rest {
+                self.end_unmade(entry, ended.is_silent);
+            }
+            return None;
+        }
+        let entry = rest.pop_front()?;
+        Some((entry, rest))
+    }
+
+    /// Ends a chain that cannot be made.
+    pub(super) fn fail(&self, entry: Entry, rest: VecDeque<Entry>) {
+        let is_silent = entry.name.has(IOSQE_CQE_SKIP_SUCCESS);
+        self.end_unmade(entry, false);
+        for entry in rest {
+            self.end_unmade(entry, is_silent);
+        }
+    }
+
+    /// Counts requests that are not over.
+    pub(super) fn hold(&self, count: u32) {
+        self.unfinished.fetch_add(count, Ordering::AcqRel);
+    }
+
+    pub(super) fn let_go(self: &Arc<Self>, count: u32) {
+        let before = self.unfinished.fetch_sub(count, Ordering::AcqRel);
+        if before == count && self.is_draining() {
+            self.make_deferred();
+        }
+    }
+
+    /// Makes those of the deferred requests that need not wait any more.
+    fn make_deferred(self: &Arc<Self>) {
+        {
+            let mut drain = self.drain.lock();
+            if drain.is_under_way {
+                // Whoever is at it looks again before it stops.
+                return;
+            }
+            drain.is_under_way = true;
+        }
+        while let Some(Deferred {
+            entry, rest, owner, ..
+        }) = self.next_deferred()
+        {
+            match Arc::ptr_eq(&owner, &sched::current()) {
+                true => self.issue(entry, rest),
+                false => self.defer_to(&owner, entry, rest),
+            }
+            self.unfinished.fetch_sub(1, Ordering::AcqRel);
+            self.announce(false);
+        }
+    }
+
+    /// Takes the next of the deferred requests, and holds the ring for it, or
+    /// stops making them.
+    fn next_deferred(&self) -> Option<Deferred> {
+        let mut drain = self.drain.lock();
+        let is_idle = self.unfinished.load(Ordering::Acquire) == 0;
+        let drains = drain.queue.front().is_some_and(|next| next.drains);
+        let next = match is_idle || !drains && !drain.has_barrier {
+            true => drain.queue.pop_front(),
+            false => None,
+        };
+        match &next {
+            Some(next) => {
+                drain.has_barrier = next.drains;
+                self.hold(1);
+            }
+            None => {
+                drain.is_under_way = false;
+                if drain.queue.is_empty() && (is_idle || !drain.has_barrier) {
+                    drain.has_barrier = false;
+                    self.is_draining.store(false, Ordering::Release);
+                }
+            }
+        }
+        next
+    }
+
+    /// Ends the deferred requests whose thread `is_meant`.
+    pub(super) fn fail_deferred(self: &Arc<Self>, is_meant: impl Fn(&Arc<Task>) -> bool) {
+        let failed: VecDeque<Deferred> = {
+            let mut drain = self.drain.lock();
+            let (failed, stay): (VecDeque<_>, VecDeque<_>) = core::mem::take(&mut drain.queue)
+                .into_iter()
+                .partition(|deferred| is_meant(&deferred.owner));
+            drain.queue = stay;
+            failed
+        };
+        for Deferred { entry, rest, .. } in failed {
+            self.fail(entry, rest);
+        }
+        self.announce(true);
+    }
+
+    /// Has `owner` make `entry` and what is linked to it.
+    pub(super) fn defer_to(
+        self: &Arc<Self>,
+        owner: &Arc<Task>,
+        entry: Entry,
+        rest: VecDeque<Entry>,
+    ) {
+        let count = 1 + rest.len() as u32;
+        self.hold(count);
+        let next = Arc::new(Next {
+            ring: self.clone(),
+            links: IrqSpinLock::new(Some((entry, rest))),
+            count,
+        });
+        self.leave(owner, next, false, None);
+    }
+}
+
+/// Requests whose turn came on another thread than theirs.
+struct Next {
+    ring: Arc<Ring>,
+    links: IrqSpinLock<Option<(Entry, VecDeque<Entry>)>>,
+    count: u32,
+}
+
+impl Work for Next {
+    fn run(self: Arc<Self>, by: By) {
+        let links = self.links.lock().take();
+        if let Some((entry, rest)) = links {
+            match by {
+                By::Owner => self.ring.issue(entry, rest),
+                By::Kernel => self.ring.fail(entry, rest),
+            }
+        }
+        self.ring.announce(true);
+        self.ring.let_go(self.count);
+    }
+}

@@ -13,7 +13,7 @@ use super::{
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
     work, ExitStatus, Life, Process,
 };
-use crate::{futex, log, mm::user, sched, terminal::job};
+use crate::{futex, log, mm::user, sched, terminal::job, uring};
 
 /// `exit_group`: ends every thread of the calling process. The process
 /// ends with `status` unless it is already ending with another.
@@ -37,8 +37,9 @@ pub fn exit_group(status: ExitStatus) -> ! {
 /// process, with the group's exit status if it has one and `status`
 /// otherwise, leaving a zombie for the parent.
 pub fn exit_thread(status: ExitStatus) -> ! {
+    uring::leave(false);
     work::finish();
-    end_jobs();
+    end_helpers();
     {
         let current = current();
         let thread = current.thread();
@@ -105,17 +106,26 @@ pub fn exit_thread(status: ExitStatus) -> ! {
     sched::exit()
 }
 
-/// Ends what workers do for the calling thread, and the workers with the
-/// last thread, while there is an address space and files to end it with.
-fn end_jobs() {
+/// Ends what workers do for the calling thread, and with the last thread to
+/// go every kernel thread of the process, while there is an address space and
+/// files to end it with.
+fn end_helpers() {
     let current = current();
     let process = current.process();
-    let Some(workers) = process.workers.get() else {
-        return;
-    };
-    workers.abandon(current.task());
-    if process.with_threads(|threads| threads.len()) == 1 {
-        workers.close();
+    let is_leaving = &current.thread().is_leaving;
+    let is_last = process.with_threads(|threads| {
+        is_leaving.store(true, Ordering::Relaxed);
+        let mut threads = threads.iter().filter_map(|task| task.user());
+        threads.all(|thread| thread.is_leaving.load(Ordering::Relaxed))
+    });
+    if let Some(workers) = process.workers.get() {
+        workers.abandon(current.task());
+        if is_last {
+            workers.close();
+        }
+    }
+    if is_last {
+        uring::stop_pollers(process);
     }
 }
 

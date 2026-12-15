@@ -493,7 +493,8 @@ impl TcpSocket {
         Ok(())
     }
 
-    fn wait_connected(&self) -> Result<(), Errno> {
+    /// Waits until a connection that was begun is there or has failed.
+    pub fn wait_connected(&self) -> Result<(), Errno> {
         let check = || -> Option<Result<(), Errno>> {
             let mut state = self.state.lock();
             let Phase::Connected(connection) = &mut state.phase else {

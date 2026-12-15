@@ -15,6 +15,7 @@ use crate::{
         VirtAddr, PAGE_SIZE,
     },
     process::{current, may_lock_more},
+    uring,
 };
 
 pub fn brk(address: u64) -> Result {
@@ -173,6 +174,14 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
             && !access.writable())
     {
         return Err(Errno::EACCES);
+    }
+    if let Some(object) = uring::map(&file, offset)? {
+        if sharing != Sharing::Shared {
+            return Err(Errno::EINVAL);
+        }
+        let name = VmaName::Path(file.anonymous_name().into());
+        let first_page = 0;
+        return map(Backing::Object { object, first_page }, name);
     }
     let location = file.path().ok_or(Errno::ENODEV)?;
     if location.file_type() != FileType::Regular {
