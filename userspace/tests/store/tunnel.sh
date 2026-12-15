@@ -29,12 +29,22 @@ tunnel() {
 tunnel near 1 far 2
 tunnel far 2 near 1
 
+# wireguard-go opens its port once it hears that its interface is up. What
+# comes before is lost, and asked again after the ping below has given up.
+for name in $all; do
+    for i in $(seq 50); do
+        port=$(ip netns exec $name ss -Huln4 sport = 51820 | tr -s ' ' | cut -d ' ' -f 4)
+        [ -z "$port" ] || break
+        sleep 0.1
+    done
+    is "ss" "$port" 0.0.0.0:51820
+done
+
 ip netns exec near ping -c 1 -W 5 10.80.0.2 > /dev/null || fail "no answer through the tunnel"
 ip netns exec near wg show wg-near latest-handshakes | grep -q "$(cat $dir/far.pub)" \
     || fail "no handshake: $(ip netns exec near wg)"
 ip -n near -d link show wg-near | grep -q "tun type tun " \
     || fail "details: $(ip -n near -d link show wg-near)"
-is "ss" "$(ip netns exec near ss -Huln4 sport = 51820 | tr -s ' ' | cut -d ' ' -f 4)" 0.0.0.0:51820
 
 stream near far 10.80.0.2 store_tunnel
 stream near far 10.80.0.2 store_tunnel_back --reverse
