@@ -1,4 +1,20 @@
-use crate::mm::{paging::PageFlags, PhysAddr, VirtAddr};
+use crate::mm::{paging::PageFlags, PhysAddr};
+
+/// The TLB entries a flush is for.
+#[derive(Clone, Copy)]
+pub enum Entries {
+    /// Those of the kernel half, which are global.
+    Kernel,
+    /// Those that carry this tag.
+    User(u16),
+}
+
+/// The CPUs a flush reaches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    ThisCpu,
+    EveryCpu,
+}
 
 /// The per-architecture page-table entry encoding. Both architectures use
 /// four levels of 512 eight-byte entries over 4 KiB pages, so the walker in
@@ -15,15 +31,19 @@ pub trait Paging {
     /// The root that translates kernel addresses on the boot CPU.
     fn active_kernel_root() -> PhysAddr;
 
-    /// Whether `flush_page` and `flush_all` reach every CPU by
-    /// themselves; otherwise they act on this CPU only.
+    /// Whether a flush can reach every CPU by itself. Where it cannot, each
+    /// CPU flushes for itself, and user entries only while it translates
+    /// through their root.
     const FLUSH_BROADCASTS: bool;
+
+    /// How many tags user entries can carry, 0 among them, on every CPU.
+    fn user_tags() -> usize;
 
     /// Orders new entries before any access that may walk them.
     fn publish_entries();
-    fn flush_page(virt: VirtAddr);
-    /// Drops every non-global translation.
-    fn flush_all();
+    /// Drops the translations of the pages at the addresses `pages`.
+    fn flush_pages(entries: Entries, pages: &[u64], reach: Reach);
+    fn flush_all(entries: Entries, reach: Reach);
 
     /// Leaves the kernel half fully populated at the root level and the user
     /// half empty, dropping the loader's identity map.
@@ -37,6 +57,7 @@ pub trait Paging {
     fn init_user_root(root: PhysAddr);
 
     /// Makes `root` translate user addresses on this CPU, or, with `None`,
-    /// leaves no user address mapped.
-    fn switch_user_root(root: Option<PhysAddr>);
+    /// leaves no user address mapped. Its entries carry `tag`. Unless `keep`
+    /// is set, whatever the TLB already holds under the tag goes.
+    fn switch_user_root(root: Option<PhysAddr>, tag: u16, keep: bool);
 }

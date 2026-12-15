@@ -5,17 +5,28 @@
 //! switches to a kernel thread keeps the root it had (the kernel thread
 //! never touches user addresses), so switching back to the same address
 //! space costs nothing; it stays a target of that root's shootdowns
-//! meanwhile. A change in a user root flushes every CPU whose recorded
-//! root it is; a change in the kernel half flushes every CPU.
+//! meanwhile.
+//!
+//! The entries of an address space carry its tag, so a CPU keeps them while
+//! it runs another one. A root knows on which CPUs they are current: there,
+//! whatever the TLB holds under the tag is still true. A CPU that enters a
+//! root whose entries are not current drops what it has under the tag
+//! first, which also clears out the last address space that had the tag. An
+//! address space beyond the last tag shares tag 0, under which nothing
+//! stays current.
 //!
 //! On `x86_64` a flush reaches another CPU through an IPI: the sender
 //! leaves a request in a slot of the target's block, one slot per sender,
 //! interrupts it, and waits until every target has flushed. While it
 //! waits, and while any CPU spins on a lock, it serves requests sent to
 //! itself, so two CPUs that shoot at each other, or a target spinning on a
-//! lock the sender holds, cannot deadlock. On `aarch64` the TLB maintenance
-//! instructions broadcast to every CPU, so only leaving a root that is
-//! about to be freed needs a request.
+//! lock the sender holds, cannot deadlock. Only the CPUs that translate
+//! through a user root get a request for it. On the others its entries stop
+//! being current.
+//!
+//! On `aarch64` the TLB maintenance instructions can broadcast to every CPU,
+//! so only leaving a root that is about to be freed needs a request. They
+//! stay on this CPU when no other has current entries.
 
 use alloc::vec::Vec;
 use core::{
@@ -26,9 +37,10 @@ use core::{
 
 use super::{frame, paging::kernel_root, PhysAddr, VirtAddr};
 use crate::{
-    arch::{CurrentArch, Paging},
+    arch::{Arch, Cpu, CurrentArch, Entries, Paging, Reach},
     percpu::{self, MAX_CPUS},
     smp,
+    sync::IrqSpinLock,
 };
 
 /// Pages one flush names one by one; more flush the whole TLB.
@@ -36,13 +48,104 @@ const BATCH_PAGES: usize = 16;
 /// Frames a batch holds back before it flushes early to free them.
 const BATCH_FRAMES: usize = 512;
 
+/// The most tags any CPU has.
+const MAX_TAGS: usize = 1 << 16;
+
+/// The tags of the address spaces that exist. Tag 0 belongs to none.
+static TAGS: IrqSpinLock<Tags> = IrqSpinLock::new(Tags {
+    used: [0; MAX_TAGS / 64],
+    next: 0,
+});
+
+struct Tags {
+    used: [u64; MAX_TAGS / 64],
+    /// The word of `used` the next search starts at.
+    next: usize,
+}
+
+impl Tags {
+    /// A tag that no address space has, or 0 when every tag is taken.
+    fn take(&mut self) -> u16 {
+        self.used[0] |= 1;
+        let words = CurrentArch::user_tags().div_ceil(64);
+        for step in 0..words {
+            let word = (self.next + step) % words;
+            let bit = self.used[word].trailing_ones() as usize;
+            let tag = word * 64 + bit;
+            if bit < 64 && tag < CurrentArch::user_tags() {
+                self.used[word] |= 1 << bit;
+                self.next = word;
+                return tag as u16;
+            }
+        }
+        0
+    }
+
+    fn give_back(&mut self, tag: u16) {
+        if tag != 0 {
+            self.used[tag as usize / 64] &= !(1 << (tag % 64));
+        }
+    }
+}
+
+/// A table root and what the TLBs hold of it.
+pub struct Root {
+    table: PhysAddr,
+    /// What its entries carry in the TLBs, for a user root.
+    tag: u16,
+    /// Bit `n` is set while whatever CPU `n` holds under the tag is true.
+    current: AtomicU64,
+}
+
+impl Root {
+    /// The root whose top table is `table`, which must stay until
+    /// [`Root::release`] returns.
+    pub fn new(table: PhysAddr) -> Self {
+        Self {
+            table,
+            tag: TAGS.lock().take(),
+            current: AtomicU64::new(0),
+        }
+    }
+
+    pub fn table(&self) -> PhysAddr {
+        self.table
+    }
+
+    /// Makes this CPU translate user addresses through this root.
+    pub fn activate(&self) {
+        let interrupts = CurrentArch::cpu().disable_interrupts();
+        let cpu = percpu::this();
+        if cpu.tlb.active_root.load(Ordering::Relaxed) != self.table.as_u64() {
+            // A shootdown that does not see this record has made the entries
+            // stale before the next line looks.
+            cpu.tlb
+                .active_root
+                .store(self.table.as_u64(), Ordering::SeqCst);
+            let me = 1 << cpu.id;
+            let current = self.current.fetch_or(me, Ordering::SeqCst) & me != 0;
+            fence(Ordering::SeqCst);
+            let keep = current && self.tag != 0;
+            CurrentArch::switch_user_root(Some(self.table), self.tag, keep);
+        }
+        CurrentArch::cpu().restore_interrupts(interrupts);
+    }
+
+    /// Makes every CPU that translates through this root leave it, so its
+    /// tables can be freed, and gives its tag back.
+    pub fn release(&self) {
+        shoot(Scope::User(self), Pages::All, true);
+        TAGS.lock().give_back(self.tag);
+    }
+}
+
 /// One CPU's shootdown state.
 pub struct CpuTlb {
     /// The user root this CPU translates through, or 0 for none.
     active_root: AtomicU64,
     /// Bit `n` is set while CPU `n` has a request in `slots[n]`.
     pending: AtomicU64,
-    slots: [AtomicPtr<Request>; MAX_CPUS],
+    slots: [AtomicPtr<Request<'static>>; MAX_CPUS],
 }
 
 impl CpuTlb {
@@ -61,11 +164,39 @@ impl CpuTlb {
             root => Some(PhysAddr::new(root)),
         }
     }
+
+    fn translates_through(&self, root: &Root) -> bool {
+        self.active_root.load(Ordering::SeqCst) == root.table.as_u64()
+    }
 }
 
 impl Default for CpuTlb {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Whose translations changed.
+#[derive(Clone, Copy)]
+pub enum Scope<'a> {
+    /// The kernel half, which every CPU translates through.
+    Kernel,
+    User(&'a Root),
+}
+
+impl Scope<'_> {
+    pub fn table(self) -> PhysAddr {
+        match self {
+            Self::Kernel => kernel_root(),
+            Self::User(root) => root.table,
+        }
+    }
+
+    fn entries(self) -> Entries {
+        match self {
+            Self::Kernel => Entries::Kernel,
+            Self::User(root) => Entries::User(root.tag),
+        }
     }
 }
 
@@ -75,50 +206,49 @@ enum Pages {
     All,
 }
 
+impl Pages {
+    const NONE: Self = Self::Some([0; BATCH_PAGES], 0);
+
+    fn flush(&self, entries: Entries, reach: Reach) {
+        match self {
+            Self::Some(pages, count) => CurrentArch::flush_pages(entries, &pages[..*count], reach),
+            Self::All => CurrentArch::flush_all(entries, reach),
+        }
+    }
+}
+
 /// A shootdown on its sender's stack, which outlives every target's use of
 /// it: the sender returns only once `remaining` is zero.
-struct Request {
-    /// The user root whose translations changed, or the kernel root.
-    root: u64,
+struct Request<'a> {
+    scope: Scope<'a>,
     pages: Pages,
-    /// Leave `root` instead of flushing it, because it is about to be freed.
+    /// Leave the root instead of flushing it, because it is about to be
+    /// freed.
     leave: bool,
     remaining: AtomicUsize,
 }
 
-/// Makes this CPU translate user addresses through `root`, recording it
-/// first, so that a shootdown that does not see the record comes before
-/// the switch and changes nothing the switch keeps.
-pub fn activate(root: PhysAddr) {
-    let tlb = &percpu::this().tlb;
-    if tlb.active_root.load(Ordering::Relaxed) == root.as_u64() {
-        return;
-    }
-    tlb.active_root.store(root.as_u64(), Ordering::SeqCst);
-    fence(Ordering::SeqCst);
-    CurrentArch::switch_user_root(Some(root));
-}
-
 /// Leaves no user address mapped on this CPU.
 pub fn deactivate() {
-    let tlb = &percpu::this().tlb;
-    tlb.active_root.store(0, Ordering::SeqCst);
-    CurrentArch::switch_user_root(None);
+    let interrupts = CurrentArch::cpu().disable_interrupts();
+    percpu::this().tlb.active_root.store(0, Ordering::SeqCst);
+    CurrentArch::switch_user_root(None, 0, false);
+    CurrentArch::cpu().restore_interrupts(interrupts);
 }
 
-/// Changed translations in one address space, flushed together, and the
-/// frames to free once they are.
-pub struct Batch {
-    root: PhysAddr,
+/// Changed translations of one scope, flushed together, and the frames to
+/// free once they are.
+pub struct Batch<'a> {
+    scope: Scope<'a>,
     pages: Pages,
     frames: Vec<PhysAddr>,
 }
 
-impl Batch {
-    pub fn new(root: PhysAddr) -> Self {
+impl<'a> Batch<'a> {
+    pub fn new(scope: Scope<'a>) -> Self {
         Self {
-            root,
-            pages: Pages::Some([0; BATCH_PAGES], 0),
+            scope,
+            pages: Pages::NONE,
             frames: Vec::new(),
         }
     }
@@ -146,9 +276,9 @@ impl Batch {
     /// Flushes the changed translations from every CPU that may hold them,
     /// then frees the frames held back.
     pub fn flush(&mut self) {
-        let pages = core::mem::replace(&mut self.pages, Pages::Some([0; BATCH_PAGES], 0));
+        let pages = core::mem::replace(&mut self.pages, Pages::NONE);
         if !matches!(pages, Pages::Some(_, 0)) {
-            shoot(self.root, pages, false);
+            shoot(self.scope, pages, false);
         }
         for frame in self.frames.drain(..) {
             frame::put_frames(frame);
@@ -156,53 +286,77 @@ impl Batch {
     }
 }
 
-impl Drop for Batch {
+impl Drop for Batch<'_> {
     fn drop(&mut self) {
         self.flush();
     }
 }
 
-/// Flushes `virt` in `root` from every CPU that may hold it.
-pub fn flush_page(root: PhysAddr, virt: VirtAddr) {
-    let mut batch = Batch::new(root);
+/// Flushes `virt` from every CPU that may hold it.
+pub fn flush_page(scope: Scope, virt: VirtAddr) {
+    let mut batch = Batch::new(scope);
     batch.page(virt);
     batch.flush();
 }
 
-/// Makes every CPU that translates through `root` leave it, so its tables
-/// can be freed.
-pub fn release_root(root: PhysAddr) {
-    shoot(root, Pages::All, true);
+/// Drops what this CPU holds of `virt`, whose new entry grants more than the
+/// old one. Another CPU that still uses the old entry faults, and then
+/// comes here too.
+pub fn flush_grant(root: &Root, virt: VirtAddr) {
+    CurrentArch::flush_pages(Entries::User(root.tag), &[virt.as_u64()], Reach::ThisCpu);
 }
 
-/// Every CPU besides this one that may hold translations of `root`.
-fn targets(root: u64) -> u64 {
-    let me = percpu::this().id;
-    let kernel = root == kernel_root().as_u64();
-    let mut targets = 0;
-    for cpu in percpu::all() {
-        if cpu.id != me && (kernel || cpu.tlb.active_root.load(Ordering::SeqCst) == root) {
-            targets |= 1 << cpu.id;
-        }
+/// Every other CPU that has to carry out a request for `scope`. Those that
+/// do not translate through a user root lose their claim that its entries
+/// are current.
+fn targets(scope: Scope) -> u64 {
+    let others = percpu::online().0 & !(1 << percpu::this().id);
+    let Scope::User(root) = scope else {
+        return others;
+    };
+    let translating = || {
+        percpu::CpuSet(others)
+            .iter()
+            .filter(|&cpu| percpu::get(cpu).is_some_and(|cpu| cpu.tlb.translates_through(root)))
+            .fold(0, |cpus, cpu| cpus | 1 << cpu)
+    };
+    let active = translating();
+    let stale = root.current.load(Ordering::SeqCst) & others & !active;
+    if stale == 0 {
+        return active;
     }
-    targets
+    // One of them may have entered the root since, and found its entries
+    // current.
+    root.current.fetch_and(!stale, Ordering::SeqCst);
+    active | translating()
 }
 
-fn shoot(root: PhysAddr, pages: Pages, leave: bool) {
+fn shoot(scope: Scope, pages: Pages, leave: bool) {
+    // The entries changed before this. A CPU that enters the root later than
+    // what follows looks sees them.
+    fence(Ordering::SeqCst);
+    if CurrentArch::FLUSH_BROADCASTS && !leave {
+        let reach = match scope {
+            Scope::User(root)
+                if root.current.load(Ordering::SeqCst) & !(1 << percpu::this().id) == 0 =>
+            {
+                Reach::ThisCpu
+            }
+            _ => Reach::EveryCpu,
+        };
+        return pages.flush(scope.entries(), reach);
+    }
     let request = Request {
-        root: root.as_u64(),
+        scope,
         pages,
         leave,
         remaining: AtomicUsize::new(0),
     };
     handle(&request);
-    if !percpu::ready() || (CurrentArch::FLUSH_BROADCASTS && !leave) {
+    if !percpu::ready() {
         return;
     }
-    // The entries changed before this; a CPU that records `root` after
-    // this load switches to it afterwards and sees them.
-    fence(Ordering::SeqCst);
-    let targets = targets(root.as_u64());
+    let targets = targets(scope);
     if targets == 0 {
         return;
     }
@@ -210,7 +364,7 @@ fn shoot(root: PhysAddr, pages: Pages, leave: bool) {
     request
         .remaining
         .store(targets.count_ones() as usize, Ordering::Relaxed);
-    let pointer = &request as *const Request as *mut Request;
+    let pointer = (&raw const request).cast::<Request<'static>>().cast_mut();
     for cpu in percpu::CpuSet(targets).iter().filter_map(percpu::get) {
         cpu.tlb.slots[me].store(pointer, Ordering::Relaxed);
         cpu.tlb.pending.fetch_or(1 << me, Ordering::Release);
@@ -241,28 +395,19 @@ pub fn poll() {
 
 /// Carries out `request` on this CPU.
 fn handle(request: &Request) {
-    let active = if percpu::ready() {
-        percpu::this().tlb.active_root.load(Ordering::Relaxed)
-    } else {
-        0
-    };
-    if request.leave {
-        if active == request.root {
-            deactivate();
-        }
-        return;
-    }
-    // A CPU that switched away from the root has dropped its entries.
-    let kernel = request.root == kernel_root().as_u64();
-    if !kernel && active != request.root && !CurrentArch::FLUSH_BROADCASTS {
-        return;
-    }
-    match request.pages {
-        Pages::Some(pages, count) => {
-            for &page in &pages[..count] {
-                CurrentArch::flush_page(VirtAddr::new(page));
+    if let Scope::User(root) = request.scope {
+        let cpu = percpu::this();
+        let active = cpu.tlb.translates_through(root);
+        if request.leave {
+            if active {
+                deactivate();
             }
+            return;
         }
-        Pages::All => CurrentArch::flush_all(),
+        if !active {
+            root.current.fetch_and(!(1 << cpu.id), Ordering::SeqCst);
+            return;
+        }
     }
+    request.pages.flush(request.scope.entries(), Reach::ThisCpu);
 }

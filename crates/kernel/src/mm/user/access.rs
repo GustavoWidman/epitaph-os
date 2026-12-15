@@ -131,7 +131,7 @@ impl AddressSpace {
         access: Access,
         check_protection: bool,
     ) -> Result<PhysAddr, Errno> {
-        if let Some((frame, flags)) = paging::query(self.root, page) {
+        if let Some((frame, flags)) = paging::query(self.root.table(), page) {
             let allowed = flags.contains(PageFlags::USER) || !check_protection;
             if allowed && (access != Access::Write || flags.contains(PageFlags::WRITE)) {
                 return Ok(frame);

@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use super::{
     frame,
     paging::{self, kernel_root, MapError, PageFlags},
-    tlb::Batch,
+    tlb::{Batch, Scope},
     VirtAddr, PAGE_SIZE,
 };
 use crate::sync::IrqSpinLock;
@@ -80,7 +80,7 @@ impl Drop for KernelStack {
 /// Unmaps `pages` pages from `bottom`, flushes them from every CPU and
 /// frees their frames.
 fn unmap(bottom: VirtAddr, pages: usize) {
-    let mut batch = Batch::new(kernel_root());
+    let mut batch = Batch::new(Scope::Kernel);
     for page in 0..pages {
         let virt = VirtAddr::new(bottom.as_u64() + (page * PAGE_SIZE) as u64);
         let frame = paging::unmap(kernel_root(), virt).expect("kernel stack page went missing");

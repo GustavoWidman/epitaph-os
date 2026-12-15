@@ -15,7 +15,9 @@ use core::{
 };
 
 use super::{
-    frame, tlb, PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE, USER_END,
+    frame,
+    tlb::{self, Scope},
+    PhysAddr, VirtAddr, KERNEL_DYNAMIC_END, KERNEL_DYNAMIC_START, PAGE_SIZE, USER_END,
 };
 use crate::{
     arch::{CurrentArch, Paging},
@@ -178,7 +180,8 @@ pub fn query(root: PhysAddr, virt: VirtAddr) -> Option<(PhysAddr, PageFlags)> {
 /// Changes the access rights of the page at `virt`, keeping its frame. A
 /// change that takes a right away needs a flush, which the caller does; a
 /// CPU that still uses the old rights after one that grants more faults,
-/// finds the new entry and goes on, so only this CPU flushes then.
+/// finds the new entry and goes on, so only this CPU flushes then, with
+/// [`tlb::flush_grant`].
 pub fn protect(root: PhysAddr, virt: VirtAddr, flags: PageFlags) -> Result<(), UnmapError> {
     let entry = leaf(root, virt)?;
     *entry = CurrentArch::leaf_entry(CurrentArch::entry_address(*entry), flags);
@@ -191,15 +194,15 @@ pub fn protect(root: PhysAddr, virt: VirtAddr, flags: PageFlags) -> Result<(), U
 /// which keeps another CPU from reading the old frame after the caller
 /// writes the new one.
 pub fn remap(
-    root: PhysAddr,
+    scope: Scope,
     virt: VirtAddr,
     frame: PhysAddr,
     flags: PageFlags,
 ) -> Result<PhysAddr, UnmapError> {
-    let entry = leaf(root, virt)?;
+    let entry = leaf(scope.table(), virt)?;
     let old = CurrentArch::entry_address(*entry);
     *entry = 0;
-    tlb::flush_page(root, virt);
+    tlb::flush_page(scope, virt);
     *entry = CurrentArch::leaf_entry(frame, flags);
     CurrentArch::publish_entries();
     Ok(old)

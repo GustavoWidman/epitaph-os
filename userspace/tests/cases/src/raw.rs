@@ -57,6 +57,7 @@ numbers! {
     mknodat 259 33
     mmap 9 222
     mount 165 40
+    mprotect 10 226
     munmap 11 215
     openat 257 56
     pidfd_getfd 438 438

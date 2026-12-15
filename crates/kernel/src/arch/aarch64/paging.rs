@@ -5,10 +5,10 @@ use core::{
 
 use super::Aarch64;
 use crate::{
-    arch::contract::paging::Paging,
+    arch::contract::paging::{Entries, Paging, Reach},
     mm::{
         paging::{allocate_table, release_boot_tables, PageFlags},
-        PhysAddr, VirtAddr,
+        PhysAddr,
     },
 };
 
@@ -24,6 +24,11 @@ const NOT_GLOBAL: u64 = 1 << 11;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
+
+/// `TCR_EL1.AS`: `TTBR0_EL1` holds a tag of 16 bits and not 8.
+const TCR_WIDE_TAGS: u64 = 1 << 36;
+/// Where a tag goes in `TTBR0_EL1` and in what a TLB instruction takes.
+const TAG_SHIFT: u64 = 48;
 
 /// The table `TTBR0_EL1` holds while no user address space is active.
 static EMPTY_USER_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -85,29 +90,62 @@ impl Paging for Aarch64 {
         unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
     }
 
-    fn flush_all() {
-        unsafe {
-            asm!(
-                "dsb ishst",
-                "tlbi vmalle1is",
-                "dsb ish",
-                "isb",
-                options(nostack, preserves_flags)
-            )
-        };
+    fn user_tags() -> usize {
+        match read_tcr() & TCR_WIDE_TAGS {
+            0 => 1 << 8,
+            _ => 1 << 16,
+        }
     }
 
-    fn flush_page(virt: VirtAddr) {
-        unsafe {
-            asm!(
-                "dsb ishst",
-                "tlbi vaae1is, {}",
-                "dsb ish",
-                "isb",
-                in(reg) (virt.as_u64() >> 12) & ((1 << 44) - 1),
-                options(nostack, preserves_flags)
-            );
+    /// Only last-level entries ever change while a CPU may walk their table,
+    /// so the tables above them stay cached.
+    fn flush_pages(entries: Entries, pages: &[u64], reach: Reach) {
+        let tag = match entries {
+            Entries::Kernel => 0,
+            Entries::User(tag) => u64::from(tag) << TAG_SHIFT,
+        };
+        before_flush(reach);
+        for page in pages {
+            let page = tag | (page >> 12) & ((1 << 44) - 1);
+            // SAFETY: dropping a translation is always sound.
+            unsafe {
+                match (entries, reach) {
+                    (Entries::Kernel, _) => {
+                        asm!("tlbi vaale1is, {}", in(reg) page, options(nostack, preserves_flags));
+                    }
+                    (Entries::User(_), Reach::EveryCpu) => {
+                        asm!("tlbi vale1is, {}", in(reg) page, options(nostack, preserves_flags));
+                    }
+                    (Entries::User(_), Reach::ThisCpu) => {
+                        asm!("tlbi vale1, {}", in(reg) page, options(nostack, preserves_flags));
+                    }
+                }
+            }
         }
+        after_flush(reach);
+    }
+
+    fn flush_all(entries: Entries, reach: Reach) {
+        before_flush(reach);
+        // SAFETY: dropping translations is always sound.
+        unsafe {
+            match (entries, reach) {
+                (Entries::Kernel, _) => {
+                    asm!("tlbi vmalle1is", options(nostack, preserves_flags));
+                }
+                (Entries::User(tag), Reach::EveryCpu) => asm!(
+                    "tlbi aside1is, {}",
+                    in(reg) u64::from(tag) << TAG_SHIFT,
+                    options(nostack, preserves_flags)
+                ),
+                (Entries::User(tag), Reach::ThisCpu) => asm!(
+                    "tlbi aside1, {}",
+                    in(reg) u64::from(tag) << TAG_SHIFT,
+                    options(nostack, preserves_flags)
+                ),
+            }
+        }
+        after_flush(reach);
     }
 
     fn init_kernel_address_space() {
@@ -117,14 +155,29 @@ impl Paging for Aarch64 {
         unsafe {
             asm!("mrs {}, ttbr0_el1", out(reg) identity, options(nomem, nostack, preserves_flags))
         };
+        let features: u64;
+        unsafe {
+            asm!(
+                "mrs {}, id_aa64mmfr0_el1",
+                out(reg) features,
+                options(nomem, nostack, preserves_flags)
+            )
+        };
+        let wide_tags = if (features >> 4) & 0xf == 2 {
+            TCR_WIDE_TAGS
+        } else {
+            0
+        };
         unsafe {
             asm!(
                 "msr ttbr0_el1, {}",
+                "msr tcr_el1, {}",
                 "isb",
                 "tlbi vmalle1is",
                 "dsb ish",
                 "isb",
                 in(reg) empty.as_u64(),
+                in(reg) read_tcr() | wide_tags,
                 options(nostack, preserves_flags)
             );
         }
@@ -153,21 +206,47 @@ impl Paging for Aarch64 {
 
     fn init_user_root(_root: PhysAddr) {}
 
-    /// Every user entry is non-global under ASID 0, so dropping that ASID's
-    /// entries forgets the previous address space and keeps the kernel's.
-    fn switch_user_root(root: Option<PhysAddr>) {
+    /// The flush comes after the switch, so that nothing walks the previous
+    /// root under the same tag once the tag is clean.
+    fn switch_user_root(root: Option<PhysAddr>, tag: u16, keep: bool) {
         let root = root.map_or(EMPTY_USER_ROOT.load(Ordering::Relaxed), PhysAddr::as_u64);
         unsafe {
             asm!(
                 "dsb ishst",
                 "msr ttbr0_el1, {}",
                 "isb",
-                "tlbi aside1, xzr",
-                "dsb nsh",
-                "isb",
-                in(reg) root,
+                in(reg) root | u64::from(tag) << TAG_SHIFT,
                 options(nostack, preserves_flags)
             );
         }
+        if !keep {
+            Self::flush_all(Entries::User(tag), Reach::ThisCpu);
+        }
     }
+}
+
+/// Lets the table walkers the flush is for see the entries written so far.
+fn before_flush(reach: Reach) {
+    unsafe {
+        match reach {
+            Reach::ThisCpu => asm!("dsb nshst", options(nostack, preserves_flags)),
+            Reach::EveryCpu => asm!("dsb ishst", options(nostack, preserves_flags)),
+        }
+    }
+}
+
+/// Waits until no CPU the flush is for uses what it dropped.
+fn after_flush(reach: Reach) {
+    unsafe {
+        match reach {
+            Reach::ThisCpu => asm!("dsb nsh", "isb", options(nostack, preserves_flags)),
+            Reach::EveryCpu => asm!("dsb ish", "isb", options(nostack, preserves_flags)),
+        }
+    }
+}
+
+fn read_tcr() -> u64 {
+    let value: u64;
+    unsafe { asm!("mrs {}, tcr_el1", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
 }
