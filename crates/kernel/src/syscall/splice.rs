@@ -13,7 +13,7 @@ use abi::{Errno, OpenFlags};
 use vfs::{FileType, OpenFile, Whence};
 
 use super::{
-    rw::{write_room, writing, MAX_COUNT},
+    rw::{from_vectors, iovecs, to_vectors, total, write_room, writing, MAX_COUNT},
     Result,
 };
 use crate::{cgroup::memory, pipe, process::current, uaccess};
@@ -293,6 +293,53 @@ pub fn tee(fd_in: i32, fd_out: i32, len: u64, flags: u32) -> Result {
         return Ok(0);
     }
     Ok(output.write(&buf[..read])? as u64)
+}
+
+/// `vmsplice`: moves bytes between a pipe and the caller's memory, by
+/// copying them whatever the flags would let it do instead. It waits only for
+/// the first of them.
+pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
+    if flags & !(SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let file = file(fd)?;
+    let access = file.access().ok_or(Errno::EBADF)?;
+    let vectors = iovecs(iov, count)?;
+    let len = total(&vectors) as usize;
+    if len == 0 {
+        return Ok(0);
+    }
+    if !pipe::is_pipe(&file) {
+        return Err(Errno::EBADF);
+    }
+    let nonblocking = flags & SPLICE_F_NONBLOCK != 0;
+    let mut buf = vec![0u8; len.min(CHUNK)];
+    let mut done = 0;
+    let mut source = from_vectors(&vectors);
+    let mut sink = to_vectors(&vectors);
+    let mut step = |left: usize, nonblocking: bool| -> Result<usize> {
+        let want = left.min(buf.len());
+        if access.writable() {
+            let want = want.min(pipe::room(&file, nonblocking)?);
+            return match source(&mut buf[..want]) {
+                0 => Err(Errno::EFAULT),
+                read => file.write(&buf[..read]),
+            };
+        }
+        let read = pipe::peek(&file, &mut buf[..want], nonblocking)?;
+        let taken = sink(&buf[..read])?;
+        pipe::consume(&file, taken);
+        Ok(taken)
+    };
+    while done < len {
+        match step(len - done, nonblocking || done > 0) {
+            Ok(0) => break,
+            Ok(moved) => done += moved,
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok(done as u64)
 }
 
 pub fn sendfile(out_fd: i32, in_fd: i32, offset: u64, count: u64) -> Result {
