@@ -31,7 +31,7 @@ pub trait FileOps: Send + Sync + Any {
         len: usize,
         sink: &mut dyn FnMut(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
-        let mut buf = alloc::vec![0u8; len];
+        let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
         let read = self.read(file, &mut buf)?;
         if read == 0 {
             return Ok(0);
@@ -516,7 +516,7 @@ impl OpenFile {
                 ops.read_to(self, len, sink)
             }
             _ => {
-                let mut buf = alloc::vec![0u8; len];
+                let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
                 let read = self.read(&mut buf)?;
                 if read == 0 {
                     return Ok(0);
@@ -540,7 +540,7 @@ impl OpenFile {
             }
             return inode.read_to(offset as u64, len, sink);
         }
-        let mut buf = alloc::vec![0u8; len];
+        let mut buf = alloc::vec![0u8; len.min(crate::BOUNCE_MAX)];
         let read = self.pread(&mut buf, offset)?;
         if read == 0 {
             return Ok(0);

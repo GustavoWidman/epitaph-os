@@ -141,6 +141,33 @@ fn send_file() {
     if sent != LEN as isize || std::fs::read("/tmp/splice-dst").ok() != Some(pattern()) {
         fail(format!("sendfile between files sent {sent}"));
     }
+    // A file with no pages of its own, asked for far more than it holds,
+    // as busybox cat asks.
+    let proc = std::fs::File::open("/proc/meminfo").unwrap_or_else(|err| fail(err));
+    let copy = std::fs::File::create("/tmp/splice-meminfo").unwrap_or_else(|err| fail(err));
+    let mut total = 0;
+    loop {
+        // SAFETY: plain call.
+        let sent = must(
+            unsafe {
+                sendfile(
+                    copy.as_raw_fd(),
+                    proc.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    1 << 30,
+                )
+            },
+            "sendfile from /proc/meminfo",
+        );
+        if sent == 0 {
+            break;
+        }
+        total += sent;
+    }
+    let copied = std::fs::read("/tmp/splice-meminfo").unwrap_or_else(|err| fail(err));
+    if total == 0 || copied.len() != total as usize || !copied.starts_with(b"MemTotal:") {
+        fail(format!("sendfile of /proc/meminfo copied {total} bytes"));
+    }
     // SAFETY: closes descriptors this test owns.
     unsafe {
         close(r);
