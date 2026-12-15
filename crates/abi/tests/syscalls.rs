@@ -1,8 +1,8 @@
 mod common;
 
 use abi::{
-    syscall_return, AtFlags, CloneFlags, Errno, OpenFlags, Personality, Signal, Syscall, Sysno,
-    AT_FDCWD, EM_AARCH64, EM_X86_64,
+    i386_number, syscall_return, AtFlags, CloneFlags, Errno, OpenFlags, Personality, Signal,
+    Syscall, Sysno, AT_FDCWD, EM_AARCH64, EM_X86_64,
 };
 use common::{defines, read_header, CheckFile};
 
@@ -230,4 +230,16 @@ fn elf_machines_map_to_personalities() {
         file.check();
     }
     assert_eq!(Personality::from_elf_machine(3), None);
+}
+
+#[test]
+fn i386_numbers_are_the_headers() {
+    let text = read_header(X86_64, "asm/unistd_32.h");
+    let table = defines(&text, |name| name.starts_with("__NR_"));
+    assert!(table.len() > 400, "the table looks truncated");
+    for (name, value) in table {
+        let name = &name["__NR_".len()..];
+        assert_eq!(i386_number(name), value.parse().ok(), "{name}");
+    }
+    assert_eq!(i386_number("nonsense"), None);
 }

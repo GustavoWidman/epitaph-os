@@ -4,6 +4,7 @@ mod errno;
 mod sysno;
 
 pub(crate) mod aarch64;
+pub(crate) mod i386;
 pub(crate) mod x86_64;
 
 pub use self::errno::Errno;

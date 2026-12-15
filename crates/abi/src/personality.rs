@@ -1,9 +1,18 @@
-use crate::generated::{aarch64, x86_64, Sysno};
+use crate::generated::{aarch64, i386, x86_64, Sysno};
 
 /// ELF `e_machine` of `x86_64` binaries.
 pub const EM_X86_64: u16 = 62;
 /// ELF `e_machine` of `aarch64` binaries.
 pub const EM_AARCH64: u16 = 183;
+
+/// The number 32-bit x86 programs know a call by. No personality runs them;
+/// what filters the calls of an x86-64 Linux has to name theirs too.
+pub fn i386_number(name: &str) -> Option<u32> {
+    let place = i386::NUMBERS
+        .binary_search_by(|(known, _)| (*known).cmp(name))
+        .ok()?;
+    Some(i386::NUMBERS[place].1.into())
+}
 
 /// A user ABI: the syscall table, flag encodings, and structure layouts one
 /// kind of Linux binary expects.

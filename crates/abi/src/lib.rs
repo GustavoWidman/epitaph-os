@@ -31,7 +31,7 @@ pub use self::consts::{
     Seals, SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
 pub use self::generated::{Errno, Sysno};
-pub use self::personality::{Personality, EM_AARCH64, EM_X86_64};
+pub use self::personality::{i386_number, Personality, EM_AARCH64, EM_X86_64};
 pub use self::pod::Pod;
 pub use self::syscall::{syscall_return, Syscall};
 pub use self::types::{

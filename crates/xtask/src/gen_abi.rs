@@ -56,6 +56,7 @@ pub(crate) fn gen_abi() -> Result<(), String> {
         .iter()
         .map(|include| parse_syscalls(&read(&include.join("asm/unistd_64.h"))?))
         .collect::<Result<Vec<SyscallTable>, String>>()?;
+    let i386 = parse_syscalls(&read(&includes[0].join("asm/unistd_32.h"))?)?;
     let errnos = parse_errnos(&includes[0])?;
 
     let names: Vec<&str> = tables
@@ -81,6 +82,7 @@ pub(crate) fn gen_abi() -> Result<(), String> {
         let path = out.join(format!("{}.rs", arch.module));
         write(&path, &header, &render_table(&names, table))?;
     }
+    write(&out.join("i386.rs"), &header, &render_numbers(&i386))?;
     Ok(())
 }
 
@@ -173,7 +175,7 @@ fn parse_errnos(include: &Path) -> Result<Errnos, String> {
 }
 
 fn render_mod() -> String {
-    "mod errno;\nmod sysno;\n\npub(crate) mod aarch64;\npub(crate) mod x86_64;\n\n\
+    "mod errno;\nmod sysno;\n\npub(crate) mod aarch64;\npub(crate) mod i386;\npub(crate) mod x86_64;\n\n\
      pub use self::errno::Errno;\npub use self::sysno::Sysno;\n"
         .to_owned()
 }
@@ -248,6 +250,25 @@ fn render_table(names: &[&str], table: &SyscallTable) -> String {
                 let _ = writeln!(out, "    None,");
             }
         }
+    }
+    out.push_str("];\n");
+    out
+}
+
+/// The calls by name, for an architecture whose calls are only named.
+fn render_numbers(table: &SyscallTable) -> String {
+    let numbers: BTreeMap<&str, u32> = table
+        .iter()
+        .map(|(number, name)| (name.as_str(), *number))
+        .collect();
+    let mut out = String::from("/// Each call and its raw number, by name.\n");
+    let _ = writeln!(
+        out,
+        "pub(crate) const NUMBERS: [(&str, u16); {}] = [",
+        numbers.len()
+    );
+    for (name, number) in numbers {
+        let _ = writeln!(out, "    (\"{name}\", {number}),");
     }
     out.push_str("];\n");
     out
