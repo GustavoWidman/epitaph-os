@@ -8,7 +8,11 @@ use crate::{
     sched,
 };
 
-const NAP: Duration = Duration::from_micros(100);
+/// Long enough for its length to vary as much as that of a longer one. Where
+/// a clock tick is 42 ns, the commonest difference between one nap and the
+/// next comes up once in nine times at 25 µs and at 50 µs, and twice as often
+/// at 10 µs.
+const NAP: Duration = Duration::from_micros(25);
 /// How many naps that differ count for one bit.
 const PER_BIT: u32 = 2;
 

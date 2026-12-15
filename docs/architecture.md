@@ -138,7 +138,7 @@ The pool is a BLAKE2s hash of everything mixed in. A seed is taken from it toget
 | `RDSEED` or `RDRAND`, `RNDRRS` or `RNDR` | all 256 bits |
 | A virtio entropy device | 8 bits a byte |
 | The time of each interrupt, which its CPU stirs into two words of its own and gives to the pool every 64 interrupts, or at most once a second when the pool is seeded | 1 bit for 64 interrupts |
-| How late sleeps of 100 µs end, on a machine whose pool is still unseeded when it starts its tasks | 1 bit for two that differ |
+| How late sleeps of 25 µs end, on a machine whose pool is still unseeded when it starts its tasks | 1 bit for two that differ |
 | `RNDADDENTROPY` and `RNDADDTOENTCNT` with `CAP_SYS_ADMIN` | what the caller says |
 
 No source is ever handed out as it is. The kernel reads the CPU's feature register once, at boot, since that read traps to the hypervisor in a virtual machine.
