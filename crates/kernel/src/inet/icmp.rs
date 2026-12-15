@@ -33,7 +33,7 @@ use super::{
     filter::Filter,
     settings,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
-    Common, Family, Queue, Sender,
+    Arrival, Asked, Common, Family, Queue, Sender,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -141,7 +141,7 @@ pub fn too_big(quoted: &Quoted, mtu: usize, out: &mut Queue) {
         ip::UDP => {
             let ports = &net.inet.udp;
             ports
-                .lookup(local.port(), local.ip(), remote, |_| true)
+                .lookup(local.port(), local.ip(), remote, None, |_| true)
                 .is_some()
         }
         protocol => !net.inet.raw.of(family_of(quoted.dst), protocol).is_empty(),
@@ -483,6 +483,7 @@ impl RawSocket {
             }
             let mut message = Message {
                 from: SocketAddr::new(datagram.src, 0),
+                arrival: Arrival::of(datagram, index),
                 data: data.clone(),
             };
             message.data.truncate(keep);
@@ -512,18 +513,23 @@ impl RawSocket {
     /// Sends `data` to `to`, or to the connected peer: an ICMP message
     /// from its header on, whose checksum the stack fills in, a whole IPv4
     /// datagram for `IPPROTO_RAW`, or the payload of a datagram of the
-    /// socket's protocol.
-    pub fn send(&self, data: &[u8], to: Option<SocketAddr>) -> Result<usize, Errno> {
+    /// socket's protocol; as `asked`.
+    pub fn send(&self, data: &[u8], to: Option<SocketAddr>, asked: &Asked) -> Result<usize, Errno> {
         let (local, dst, options) = {
             let state = self.state.lock();
             let dst = match to {
                 Some(to) => super::destination(to).ip(),
                 None => state.remote.ok_or(Errno::EDESTADDRREQ)?,
             };
-            (state.local, dst, state.options)
+            let source = asked.source.filter(|source| !source.is_unspecified());
+            let options = asked.over(state.options);
+            (source.or(state.local), dst, options)
         };
         if dst.is_ipv6() != (self.family == Family::V6) {
             return Err(Errno::EINVAL);
+        }
+        if let Some(source) = local.filter(|_| asked.source.is_some() || options.freebind) {
+            options.check_source(&self.net, source)?;
         }
         if self.protocol == RAW_PROTOCOL && self.family == Family::V4 {
             return self.send_whole(data, options);
@@ -642,6 +648,7 @@ impl RawSocket {
         let copied = copy_out(&message.data, max, sink)?;
         Ok(Received {
             from: Some(message.from),
+            arrival: Some(message.arrival),
             copied,
             length: message.data.len(),
         })
@@ -706,7 +713,7 @@ impl FileOps for RawSocket {
     }
 
     fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        self.send(buf, None)
+        self.send(buf, None, &Asked::default())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {

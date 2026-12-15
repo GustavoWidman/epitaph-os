@@ -574,7 +574,7 @@ pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer>
             .array(kind)
             .map(|port| port.map_or(0, u16::from_be_bytes))
     };
-    let flow = Flow {
+    let mut flow = Flow {
         src,
         oif,
         mark,
@@ -586,6 +586,7 @@ pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer>
         iif: if iif != 0 { iif } else { LOOPBACK },
         ..Flow::to(dst)
     };
+    inet::spread(net, &mut flow);
     let config = net.config();
     if oif != 0 {
         config.link(oif).ok_or(Errno::ENODEV)?;
@@ -594,7 +595,7 @@ pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer>
         arriving(&config, &flow)?
     } else {
         if src.is_some_and(|src| !v6 && !config.is_local(src)) {
-            return Err(Errno::EINVAL.into());
+            return Err(Errno::ENETUNREACH.into());
         }
         config.path(&flow).map_err(inet::unroutable)?
     };

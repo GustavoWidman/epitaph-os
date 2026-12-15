@@ -354,6 +354,7 @@ impl TcpSocket {
             reuseport: state.options.common.reuseport,
             listening,
             uid: state.options.common.uid,
+            device: state.options.common.device,
             remote,
             socket: self.me.clone(),
         }
@@ -897,6 +898,17 @@ impl TcpSocket {
 
     pub fn options(&self) -> Options {
         self.state.lock().options
+    }
+
+    /// `SO_BINDTODEVICE`
+    pub fn bind_device(&self, device: u32) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        state.options.common.device = device;
+        let Some(local) = state.local else {
+            return Ok(());
+        };
+        let ports = &self.net.inet.tcp;
+        ports.update(local.port(), self, |entry| entry.device = device)
     }
 
     /// Changes the options and hands the ones a connection uses to it.
@@ -1506,7 +1518,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     if syn {
         let listening = |entry: &Entry<TcpSocket>| entry.listening;
         let ports = &net.inet.tcp;
-        let listener = ports.lookup(local.port(), local.ip(), remote, listening);
+        let listener = ports.lookup(local.port(), local.ip(), remote, Some(index), listening);
         if let Some(listener) = listener {
             listener.syn(&segment, arrived, local, remote, out);
             return;

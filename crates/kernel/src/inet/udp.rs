@@ -21,7 +21,7 @@ use net::{
 };
 use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
-use super::{destination, filter::Filter, ports::Entry, Common, Family, Queue};
+use super::{destination, filter::Filter, ports::Entry, Arrival, Asked, Common, Family, Queue};
 use crate::{
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
@@ -54,6 +54,7 @@ const WRITABLE: PollEvents = PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0
 /// A received datagram.
 pub struct Message {
     pub from: SocketAddr,
+    pub arrival: Arrival,
     pub data: Payload,
 }
 
@@ -79,8 +80,8 @@ impl Inbox {
     pub fn take(&mut self, peek: bool) -> Option<Message> {
         if peek {
             return self.messages.front().map(|message| Message {
-                from: message.from,
                 data: message.data.clone(),
+                ..*message
             });
         }
         let message = self.messages.pop_front()?;
@@ -109,6 +110,7 @@ impl Inbox {
 #[derive(Clone, Copy, Debug)]
 pub struct Received {
     pub from: Option<SocketAddr>,
+    pub arrival: Option<Arrival>,
     /// The bytes handed to the sink.
     pub copied: usize,
     /// The datagram's whole length.
@@ -206,6 +208,7 @@ impl UdpSocket {
             reuseport: state.options.reuseport,
             listening: false,
             uid: state.options.uid,
+            device: state.options.device,
             remote: state.remote,
             socket: self.me.clone(),
         }
@@ -259,8 +262,20 @@ impl UdpSocket {
         ports.update(local.port(), self, |entry| entry.remote = Some(remote))
     }
 
-    /// Sends one datagram of `data` to `to`, or to the connected peer.
-    pub fn send(&self, data: Bytes, to: Option<SocketAddr>) -> Result<usize, Errno> {
+    /// `SO_BINDTODEVICE`
+    pub fn bind_device(&self, device: u32) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        state.options.device = device;
+        let Some(local) = state.local else {
+            return Ok(());
+        };
+        let ports = &self.net.inet.udp;
+        ports.update(local.port(), self, |entry| entry.device = device)
+    }
+
+    /// Sends one datagram of `data` to `to`, or to the connected peer, as
+    /// `asked`.
+    pub fn send(&self, data: Bytes, to: Option<SocketAddr>, asked: &Asked) -> Result<usize, Errno> {
         let length = data.len();
         let route;
         let sender;
@@ -283,11 +298,18 @@ impl UdpSocket {
             if length > max_payload(dst.ip()) {
                 return Err(Errno::EMSGSIZE);
             }
-            let bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
-            let flow = state.options.flow(ip::UDP, bound, dst);
+            let options = asked.over(state.options);
+            let mut bound = state.local.unwrap_or(SocketAddr::new(self.family.any(), 0));
+            if let Some(source) = asked.source.filter(|ip| !ip.is_unspecified()) {
+                bound.set_ip(source);
+            }
+            if asked.source.is_some() || options.freebind {
+                options.check_source(&self.net, bound.ip())?;
+            }
+            let flow = options.flow(ip::UDP, bound, dst);
             let path = super::path(&self.net, flow)?;
-            sender = state.options.sender(&path);
-            if path.broadcast && !state.options.broadcast {
+            sender = options.sender(&path);
+            if path.broadcast && !options.broadcast {
                 return Err(Errno::EACCES);
             }
             // An IPv4 datagram that the path does not take whole is cut.
@@ -302,7 +324,7 @@ impl UdpSocket {
                 self.take_port(&mut state, any)?;
             }
             let local = state.local.expect("bound");
-            let src = match local.ip() {
+            let src = match bound.ip() {
                 ip if !ip.is_unspecified() && ip.is_ipv4() == dst.is_ipv4() => ip,
                 ip if !ip.is_unspecified() => return Err(Errno::ENETUNREACH),
                 _ => source,
@@ -310,8 +332,8 @@ impl UdpSocket {
             route = Route {
                 src,
                 dst: dst.ip(),
-                ttl: state.options.ttl,
-                tos: state.options.tos,
+                ttl: options.ttl,
+                tos: options.tos,
                 dont_fragment: whole,
                 offload: true,
             };
@@ -364,6 +386,7 @@ impl UdpSocket {
         let Some(message) = message else {
             return Ok(Received {
                 from: None,
+                arrival: None,
                 copied: 0,
                 length: 0,
             });
@@ -371,6 +394,7 @@ impl UdpSocket {
         let copied = copy_out(&message.data, max, sink)?;
         Ok(Received {
             from: Some(message.from),
+            arrival: Some(message.arrival),
             copied,
             length: message.data.len(),
         })
@@ -515,8 +539,15 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     }
     let from = SocketAddr::new(datagram.src, header.src_port);
     let ports = &out.net.inet.udp;
-    match ports.lookup(header.dst_port, datagram.dst, from, |_| true) {
-        Some(socket) => socket.deliver(datagram, index, Message { from, data }),
+    match ports.lookup(header.dst_port, datagram.dst, from, Some(index), |_| true) {
+        Some(socket) => {
+            let message = Message {
+                from,
+                arrival: Arrival::of(datagram, index),
+                data,
+            };
+            socket.deliver(datagram, index, message);
+        }
         None => super::icmp::error(datagram, net::icmp::Error::Port, index, out),
     }
 }
@@ -526,7 +557,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
 pub fn failed(net: &Net, local: SocketAddr, remote: SocketAddr, error: Errno) {
     let connected = |entry: &Entry<UdpSocket>| entry.remote.is_some();
     let ports = &net.inet.udp;
-    let socket = ports.lookup(local.port(), local.ip(), remote, connected);
+    let socket = ports.lookup(local.port(), local.ip(), remote, None, connected);
     if let Some(socket) = socket {
         socket.error(error);
     }
@@ -560,7 +591,7 @@ impl FileOps for UdpSocket {
     }
 
     fn write(&self, _file: &OpenFile, buf: &[u8]) -> vfs::Result<usize> {
-        self.send(Bytes::copy_from(buf), None)
+        self.send(Bytes::copy_from(buf), None, &Asked::default())
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {

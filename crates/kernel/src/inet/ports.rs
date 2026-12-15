@@ -80,6 +80,8 @@ pub struct Entry<S> {
     pub reuseport: bool,
     pub listening: bool,
     pub uid: u32,
+    /// The only interface the socket takes traffic from, or zero.
+    pub device: u32,
     /// The peer of a connected socket.
     pub remote: Option<SocketAddr>,
     pub socket: Weak<S>,
@@ -110,7 +112,8 @@ impl<S> Entry<S> {
     /// Whether `self`, being bound, may not share the port with `held`,
     /// as Linux's `inet_bind_conflict` rules.
     fn conflicts(&self, held: &Entry<S>) -> bool {
-        if !self.overlaps(held) {
+        let apart = self.device != 0 && held.device != 0 && self.device != held.device;
+        if apart || !self.overlaps(held) {
             return false;
         }
         if self.reuseaddr && held.reuseaddr && !held.listening && !self.listening {
@@ -242,13 +245,15 @@ impl<S> Ports<S> {
     }
 
     /// The socket on `port` that takes traffic from `src` to `dst` best,
-    /// among the entries `eligible` accepts. Sockets that share the port
+    /// among the entries `eligible` accepts. Traffic that came in by
+    /// `index` goes past the sockets bound to another interface. Sockets that share the port
     /// through `SO_REUSEPORT` take turns by a hash of the addresses.
     pub fn lookup(
         &self,
         port: u16,
         dst: IpAddr,
         src: SocketAddr,
+        index: Option<u32>,
         eligible: impl Fn(&Entry<S>) -> bool,
     ) -> Option<Arc<S>> {
         let shard = self.shard(port).lock();
@@ -261,8 +266,13 @@ impl<S> Ports<S> {
             let mut score = held.takes(dst)?;
             match held.remote {
                 Some(remote) if remote != src => return None,
-                Some(_) => score += 4,
+                Some(_) => score += 8,
                 None => {}
+            }
+            match index {
+                _ if held.device == 0 => {}
+                Some(index) if held.device != index => return None,
+                _ => score += 4,
             }
             Some(score)
         };

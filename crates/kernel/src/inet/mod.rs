@@ -124,6 +124,77 @@ pub struct Common {
     /// that is not this machine's.
     pub freebind: bool,
     pub transparent: bool,
+    /// What a receive tells of each datagram through control messages.
+    pub tells: Tells,
+}
+
+/// A set of the things a receive can tell of a datagram besides its bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tells(u8);
+
+impl Tells {
+    /// `IP_PKTINFO`: where the datagram was sent and where it came in.
+    pub const INFO: Tells = Tells(1);
+    /// `IP_RECVTTL`
+    pub const TTL: Tells = Tells(1 << 1);
+    /// `IP_RECVTOS`
+    pub const TOS: Tells = Tells(1 << 2);
+    /// `IPV6_RECVPKTINFO`
+    pub const INFO6: Tells = Tells(1 << 3);
+    /// `IPV6_RECVHOPLIMIT`
+    pub const HOP_LIMIT: Tells = Tells(1 << 4);
+    /// `IPV6_RECVTCLASS`
+    pub const CLASS: Tells = Tells(1 << 5);
+
+    pub fn has(self, one: Tells) -> bool {
+        self.0 & one.0 != 0
+    }
+
+    pub fn set(&mut self, one: Tells, on: bool) {
+        self.0 = if on { self.0 | one.0 } else { self.0 & !one.0 };
+    }
+}
+
+/// What the IP header and the arrival of a datagram say of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Arrival {
+    pub to: IpAddr,
+    pub index: u32,
+    pub ttl: u8,
+    pub tos: u8,
+}
+
+impl Arrival {
+    pub fn of(datagram: &Datagram, index: u32) -> Arrival {
+        Arrival {
+            to: datagram.dst,
+            index,
+            ttl: datagram.ttl,
+            tos: datagram.tos,
+        }
+    }
+}
+
+/// What control messages ask of one datagram in place of what its socket
+/// has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Asked {
+    pub source: Option<IpAddr>,
+    pub device: Option<u32>,
+    pub ttl: Option<u8>,
+    pub tos: Option<u8>,
+    pub mark: Option<u32>,
+}
+
+impl Asked {
+    /// The options of the datagram, from those of its socket.
+    pub fn over(&self, mut options: Common) -> Common {
+        options.device = self.device.unwrap_or(options.device);
+        options.ttl = self.ttl.unwrap_or(options.ttl);
+        options.tos = self.tos.unwrap_or(options.tos);
+        options.mark = self.mark.unwrap_or(options.mark);
+        options
+    }
 }
 
 impl Default for Common {
@@ -146,6 +217,7 @@ impl Default for Common {
             mark: 0,
             freebind: false,
             transparent: false,
+            tells: Tells::default(),
         }
     }
 }
@@ -181,6 +253,20 @@ impl Common {
     /// this machine's, or any if the program asked for that.
     pub fn bindable(&self, net: &Net, address: IpAddr) -> bool {
         address.is_unspecified() || self.freebind || self.transparent || net.is_local(address)
+    }
+
+    /// Checks `source`, which the program chose for what it sends: one of
+    /// this machine's addresses, unless the socket may send as anybody.
+    /// `IP_FREEBIND` alone lets an IPv4 socket only receive.
+    fn check_source(&self, net: &Net, source: IpAddr) -> Result<(), Errno> {
+        let anybody = self.transparent || (self.freebind && source.is_ipv6());
+        if anybody || source.is_unspecified() || net.is_local(source) {
+            return Ok(());
+        }
+        Err(match source {
+            IpAddr::V4(_) => Errno::ENETUNREACH,
+            IpAddr::V6(_) => Errno::EINVAL,
+        })
     }
 }
 
@@ -311,7 +397,7 @@ pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
 }
 
 /// Sets what chooses among the hops of a route for `flow`.
-fn spread(net: &Net, flow: &mut Flow) {
+pub fn spread(net: &Net, flow: &mut Flow) {
     let by_ports = net.inet.settings.hashes_ports(flow.dst.is_ipv6());
     flow.spread(secret(), by_ports);
 }

@@ -266,7 +266,7 @@ impl AnySocket {
         raw_flags: u32,
     ) -> Result {
         match self {
-            AnySocket::Inet(socket) => inet::send(file, socket, &source, to, raw_flags),
+            AnySocket::Inet(socket) => inet::send(file, socket, &source, to, control, raw_flags),
             AnySocket::Link(socket) => link::send(socket, &source, to, raw_flags),
             AnySocket::Unix(socket) => {
                 let to = to.map(|name| address_in(name)).transpose()?;

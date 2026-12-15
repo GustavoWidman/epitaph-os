@@ -15,6 +15,7 @@ use net::{tcp::Info, Bytes};
 use vfs::OpenFile;
 
 use super::{
+    control,
     event::open,
     filter,
     net::{Name, OptionRoom},
@@ -27,7 +28,7 @@ use crate::{
         icmp::RawSocket,
         tcp::{self, Data, TcpSocket},
         udp::{self, UdpSocket},
-        Common, Family, Socket,
+        Arrival, Asked, Common, Family, Socket, Tells,
     },
     namespace::Net,
     process::{capable, cred},
@@ -42,11 +43,11 @@ const SOCKADDR_IN6_SHORT: usize = 24;
 /// The most bytes a call gathers from user memory at a time.
 const CHUNK: usize = 1 << 20;
 
-const IPPROTO_IP: u32 = 0;
+pub(super) const IPPROTO_IP: u32 = 0;
 const IPPROTO_ICMP: u32 = 1;
 const IPPROTO_TCP: u32 = 6;
-const IPPROTO_UDP: u32 = 17;
-const IPPROTO_IPV6: u32 = 41;
+pub(super) const IPPROTO_UDP: u32 = 17;
+pub(super) const IPPROTO_IPV6: u32 = 41;
 const IPPROTO_ICMPV6: u32 = 58;
 const SOL_RAW: u32 = 255;
 
@@ -60,6 +61,7 @@ const SO_RCVTIMEO: u32 = 20;
 const SO_SNDTIMEO: u32 = 21;
 const SO_BINDTODEVICE: u32 = 25;
 const SO_TIMESTAMP: u32 = 29;
+pub(super) const SO_MARK: u32 = 36;
 
 const TCP_NODELAY: u32 = 1;
 const TCP_MAXSEG: u32 = 2;
@@ -78,16 +80,17 @@ const TCP_USER_TIMEOUT: u32 = 18;
 const TCP_FASTOPEN: u32 = 23;
 const TCP_NOTSENT_LOWAT: u32 = 25;
 
-const IP_TOS: u32 = 1;
-const IP_TTL: u32 = 2;
+pub(super) const IP_TOS: u32 = 1;
+pub(super) const IP_TTL: u32 = 2;
 const IP_HDRINCL: u32 = 3;
-const IP_PKTINFO: u32 = 8;
+pub(super) const IP_PKTINFO: u32 = 8;
 const IP_MTU_DISCOVER: u32 = 10;
 const IP_RECVERR: u32 = 11;
 const IP_RECVTTL: u32 = 12;
 const IP_RECVTOS: u32 = 13;
 const IP_MTU: u32 = 14;
 const IP_FREEBIND: u32 = 15;
+const IP_TRANSPARENT: u32 = 19;
 const IP_BIND_ADDRESS_NO_PORT: u32 = 24;
 const IP_MULTICAST_IF: u32 = 32;
 const IP_MULTICAST_TTL: u32 = 33;
@@ -106,9 +109,13 @@ const IPV6_MTU: u32 = 24;
 const IPV6_RECVERR: u32 = 25;
 const IPV6_V6ONLY: u32 = 26;
 const IPV6_RECVPKTINFO: u32 = 49;
+pub(super) const IPV6_PKTINFO: u32 = 50;
 const IPV6_RECVHOPLIMIT: u32 = 51;
+pub(super) const IPV6_HOPLIMIT: u32 = 52;
 const IPV6_RECVTCLASS: u32 = 66;
-const IPV6_TCLASS: u32 = 67;
+pub(super) const IPV6_TCLASS: u32 = 67;
+const IPV6_TRANSPARENT: u32 = 75;
+const IPV6_FREEBIND: u32 = 78;
 
 /// `ICMP_FILTER` at `SOL_RAW` and `ICMP6_FILTER` at `IPPROTO_ICMPV6`.
 const ICMP_FILTER: u32 = 1;
@@ -572,6 +579,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             SO_SNDTIMEO => timeval(options.send_timeout),
             SO_PRIORITY | SO_TIMESTAMP => int(0),
             SO_BINDTODEVICE => bound_device(&socket),
+            SO_MARK => int(options.mark as i32 as i64),
             name => match SocketOption(name) {
                 SocketOption::SO_TYPE => int(kind(&socket).into()),
                 SocketOption::SO_DOMAIN => int(socket.family().raw().into()),
@@ -628,14 +636,12 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IP_TOS => int(options.tos.into()),
             IP_TTL => int(options.ttl.into()),
             IP_MTU => path_mtu(&socket)?,
-            IP_MTU_DISCOVER
-            | IP_RECVERR
-            | IP_RECVTTL
-            | IP_RECVTOS
-            | IP_PKTINFO
-            | IP_FREEBIND
-            | IP_HDRINCL
-            | IP_BIND_ADDRESS_NO_PORT => int(0),
+            IP_PKTINFO | IP_RECVTTL | IP_RECVTOS => {
+                int(options.tells.has(told_by(level, name)).into())
+            }
+            IP_FREEBIND => int(options.freebind.into()),
+            IP_TRANSPARENT => int(options.transparent.into()),
+            IP_MTU_DISCOVER | IP_RECVERR | IP_HDRINCL | IP_BIND_ADDRESS_NO_PORT => int(0),
             IP_MULTICAST_TTL | IP_MULTICAST_LOOP => int(1),
             _ => return Err(Errno::ENOPROTOOPT),
         },
@@ -645,8 +651,12 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_TCLASS => int(options.tos.into()),
             IPV6_MTU => path_mtu(&socket)?,
             IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP => int(1),
-            IPV6_MTU_DISCOVER | IPV6_RECVERR | IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT
-            | IPV6_RECVTCLASS | IPV6_MULTICAST_IF => int(0),
+            IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
+                int(options.tells.has(told_by(level, name)).into())
+            }
+            IPV6_FREEBIND => int(options.freebind.into()),
+            IPV6_TRANSPARENT => int(options.transparent.into()),
+            IPV6_MTU_DISCOVER | IPV6_RECVERR | IPV6_MULTICAST_IF => int(0),
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V6 => {
@@ -719,7 +729,36 @@ fn tcp_info(info: &Info) -> Vec<u8> {
     out
 }
 
-/// Reads an `int` option, which Linux takes from a shorter value too.
+/// What the option `name` of `level` has a receive tell.
+fn told_by(level: u32, name: u32) -> Tells {
+    match (level, name) {
+        (IPPROTO_IP, IP_PKTINFO) => Tells::INFO,
+        (IPPROTO_IP, IP_RECVTTL) => Tells::TTL,
+        (IPPROTO_IP, _) => Tells::TOS,
+        (_, IPV6_RECVPKTINFO) => Tells::INFO6,
+        (_, IPV6_RECVHOPLIMIT) => Tells::HOP_LIMIT,
+        _ => Tells::CLASS,
+    }
+}
+
+/// Checks that the caller may send packets with a mark or as another
+/// machine in `net`.
+pub(super) fn may_mark(net: &Net) -> Result<()> {
+    if net.allows(Capability::NetAdmin) || net.allows(Capability::NetRaw) {
+        return Ok(());
+    }
+    Err(Errno::EPERM)
+}
+
+/// `IP_TRANSPARENT`
+fn set_transparent(socket: &Socket, on: bool) -> Result<()> {
+    if on {
+        may_mark(socket.net())?;
+    }
+    set_common(socket, |options| options.transparent = on);
+    Ok(())
+}
+
 /// `SO_PRIORITY`, which changes nothing here. Priorities above those of
 /// interactive programs are for who administers the network.
 pub(super) fn set_priority(net: &Net, value: u64, length: u32) -> Result<()> {
@@ -733,6 +772,7 @@ pub(super) fn set_priority(net: &Net, value: u64, length: u32) -> Result<()> {
     Ok(())
 }
 
+/// Reads an `int` option, which Linux takes from a shorter value too.
 pub(super) fn read_int(value: u64, length: u32) -> Result<i32> {
     match length {
         0 => Err(Errno::EINVAL),
@@ -810,7 +850,16 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 if bound != 0 && bound != device && !socket.net().allows(Capability::NetRaw) {
                     return Err(Errno::EPERM);
                 }
-                set_common(&socket, |options| options.device = device);
+                match &socket {
+                    Socket::Tcp(socket) => socket.bind_device(device)?,
+                    Socket::Udp(socket) => socket.bind_device(device)?,
+                    Socket::Raw(socket) => socket.set_options(|options| options.device = device),
+                }
+            }
+            SO_MARK => {
+                let mark = read_int(value, length)? as u32;
+                may_mark(socket.net())?;
+                set_common(&socket, |options| options.mark = mark);
             }
             name => match SocketOption(name) {
                 SocketOption::SO_SNDBUFFORCE | SocketOption::SO_RCVBUFFORCE
@@ -923,12 +972,21 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     };
                     set_common(&socket, |options| options.ttl = ttl);
                 }
+                IP_PKTINFO | IP_RECVTTL | IP_RECVTOS => {
+                    let on = flag()?;
+                    let tells = told_by(level, name);
+                    set_common(&socket, |options| options.tells.set(tells, on));
+                }
+                IP_FREEBIND => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.freebind = on);
+                }
+                IP_TRANSPARENT => {
+                    let on = flag()?;
+                    set_transparent(&socket, on)?;
+                }
                 IP_MTU_DISCOVER
                 | IP_RECVERR
-                | IP_RECVTTL
-                | IP_RECVTOS
-                | IP_PKTINFO
-                | IP_FREEBIND
                 | IP_HDRINCL
                 | IP_BIND_ADDRESS_NO_PORT
                 | IP_MULTICAST_TTL
@@ -961,8 +1019,20 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 set_common(&socket, |options| options.tos = class);
             }
             IPV6_MULTICAST_IF | IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP | IPV6_JOIN_GROUP
-            | IPV6_LEAVE_GROUP | IPV6_MTU_DISCOVER | IPV6_RECVERR | IPV6_RECVPKTINFO
-            | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {}
+            | IPV6_LEAVE_GROUP | IPV6_MTU_DISCOVER | IPV6_RECVERR => {}
+            IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
+                let on = flag()?;
+                let tells = told_by(level, name);
+                set_common(&socket, |options| options.tells.set(tells, on));
+            }
+            IPV6_FREEBIND => {
+                let on = flag()?;
+                set_common(&socket, |options| options.freebind = on);
+            }
+            IPV6_TRANSPARENT => {
+                let on = flag()?;
+                set_transparent(&socket, on)?;
+            }
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.family == Family::V6 => {
@@ -1058,17 +1128,22 @@ impl Source<'_> {
     }
 }
 
-/// Sends what `source` holds, to `to` when given.
+/// Sends what `source` holds, to `to` when given, as the control data `asks`.
 pub fn send(
     file: &OpenFile,
     socket: &Socket,
     source: &Source,
     to: Option<&Name>,
+    asks: super::net::Control,
     raw_flags: u32,
 ) -> Result {
     let flags = flags(raw_flags)?;
     let nonblocking = file.nonblocking();
     let total = source.len();
+    let asked = match socket {
+        Socket::Tcp(_) => Asked::default(),
+        _ => control::asked(socket.net(), socket.family(), asks)?,
+    };
     let to = match to {
         None => None,
         Some(_) if matches!(socket, Socket::Tcp(_)) => None,
@@ -1105,13 +1180,13 @@ pub fn send(
                 return Err(Errno::EMSGSIZE);
             }
             let data = Bytes::from_vec(source.gather(0, total)?);
-            udp.send(data, to)
+            udp.send(data, to, &asked)
         }
         Socket::Raw(raw) => {
             if total > CHUNK {
                 return Err(Errno::EMSGSIZE);
             }
-            raw.send(&source.gather(0, total)?, to)
+            raw.send(&source.gather(0, total)?, to, &asked)
         }
     };
     if result == Err(Errno::EPIPE) && !flags.no_signal {
@@ -1182,12 +1257,13 @@ impl Sink<'_> {
     }
 }
 
-/// What a receive got: the bytes, the whole message's length, and its
-/// sender.
+/// What a receive got: the bytes, the whole message's length, its sender
+/// and how it came.
 struct Got {
     copied: usize,
     length: usize,
     from: Option<SocketAddr>,
+    arrival: Option<Arrival>,
 }
 
 fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> Result<Got> {
@@ -1198,6 +1274,7 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
         copied: received.copied,
         length: received.length,
         from: received.from,
+        arrival: received.arrival,
     };
     let datagram_flags = udp::RecvFlags {
         peek: flags.peek,
@@ -1215,6 +1292,7 @@ fn receive(file: &OpenFile, socket: &Socket, sink: &mut Sink, flags: Flags) -> R
                 copied,
                 length: copied,
                 from: tcp.peer_address().ok(),
+                arrival: None,
             }
         }
         Socket::Udp(udp) => datagram(udp.recv(room, datagram_flags, nonblocking, &mut put)?),
@@ -1275,7 +1353,10 @@ pub fn receive_message(
             None => header.msg_namelen = 0,
         }
     }
-    header.msg_controllen = 0;
     header.msg_flags = out_flags;
+    let told = got.arrival.map_or(Vec::new(), |arrival| {
+        control::told(socket.net(), &common(socket), &arrival)
+    });
+    control::write(header, &told)?;
     Ok(if flags.trunc { got.length } else { got.copied } as u64)
 }

@@ -4,11 +4,12 @@
 
 use alloc::{sync::Arc, vec};
 
-use abi::{socket::*, Cmsghdr, Errno, Iovec, Msghdr, Pod, SocketOption};
+use abi::{socket::*, Errno, Iovec, Msghdr, SocketOption};
 use cred::Capability;
 use vfs::OpenFile;
 
 use super::{
+    control,
     event::open,
     filter,
     inet::{buffer_size, int, read_int, read_timeval, set_priority, timeval, Sink, Source},
@@ -259,39 +260,6 @@ pub fn receive_message(
         uaccess::copy_to_user(header.msg_name, &got.from[..copied])?;
         header.msg_namelen = got.from.len() as u32;
     }
-    write_control(header, &got)?;
+    control::write(header, &got.control)?;
     Ok(length)
-}
-
-/// Writes the control messages of `got`, each cut to the room left as
-/// Linux's `put_cmsg` does.
-fn write_control(header: &mut Msghdr, got: &Received) -> Result<()> {
-    const HEADER: usize = size_of::<Cmsghdr>();
-    let room = match header.msg_control {
-        0 => 0,
-        _ => header.msg_controllen as usize,
-    };
-    let mut at = 0;
-    for control in &got.control {
-        let left = room - at;
-        let mut length = HEADER + control.data.len();
-        if left < length {
-            header.msg_flags |= MSG_CTRUNC;
-            if left < HEADER {
-                break;
-            }
-            length = left;
-        }
-        let head = Cmsghdr {
-            cmsg_len: length as u64,
-            cmsg_level: control.level as i32,
-            cmsg_type: control.kind as i32,
-        };
-        let to = header.msg_control + at as u64;
-        uaccess::copy_to_user(to, head.as_bytes())?;
-        uaccess::copy_to_user(to + HEADER as u64, &control.data[..length - HEADER])?;
-        at = (at + length.next_multiple_of(8)).min(room);
-    }
-    header.msg_controllen = at as u64;
-    Ok(())
 }

@@ -7,6 +7,7 @@ mod aio;
 pub(crate) mod attr;
 mod barrier;
 mod bpf;
+mod control;
 mod cred;
 pub(crate) mod direct;
 pub(crate) mod event;
