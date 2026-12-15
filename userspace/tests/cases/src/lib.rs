@@ -8,6 +8,7 @@ pub mod groups;
 pub mod identity;
 pub mod ipc;
 pub mod memory;
+pub mod namespaces;
 pub mod netlink;
 pub mod packet;
 pub mod pty;
