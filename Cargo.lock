@@ -382,6 +382,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "keys"
+version = "0.75.0"
+dependencies = [
+ "abi",
+ "cred",
+ "random",
+ "spin",
+]
+
+[[package]]
 name = "klog"
 version = "0.75.0"
 

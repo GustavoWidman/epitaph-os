@@ -5,7 +5,7 @@
 //! namespace, where an id without a mapping cannot be named and shows as
 //! [`OVERFLOW_ID`].
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 
 use abi::Errno;
 use spin::{Mutex, Once};
@@ -76,6 +76,27 @@ fn give_back(ns: &UserNs, kind: NsKind, mut uid: u32, until: Option<&UserNs>) {
     }
 }
 
+/// A user namespace that something has to do with and does not keep.
+#[derive(Clone)]
+pub struct WeakUserNs(Option<Weak<Nested>>);
+
+impl WeakUserNs {
+    /// Whether it is `ns`.
+    pub fn is(&self, ns: &UserNs) -> bool {
+        match (&self.0, &ns.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => core::ptr::eq(a.as_ptr(), Arc::as_ptr(b)),
+            _ => false,
+        }
+    }
+
+    /// Whether anything keeps it.
+    pub fn is_alive(&self) -> bool {
+        let kept = self.0.as_ref().map(|nested| nested.strong_count() != 0);
+        kept.unwrap_or(true)
+    }
+}
+
 impl PartialEq for UserNs {
     fn eq(&self, other: &UserNs) -> bool {
         match (&self.0, &other.0) {
@@ -100,6 +121,10 @@ impl UserNs {
     #[inline]
     pub fn is_initial(&self) -> bool {
         self.0.is_none()
+    }
+
+    pub fn downgrade(&self) -> WeakUserNs {
+        WeakUserNs(self.0.as_ref().map(Arc::downgrade))
     }
 
     pub fn parent(&self) -> Option<&UserNs> {
