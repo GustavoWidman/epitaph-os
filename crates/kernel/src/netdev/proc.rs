@@ -13,7 +13,8 @@ use net::{
     route::{protocol, table, Kind as RouteKind, Route},
 };
 
-use super::{config, config::Config, interfaces, mac_text, neighbor};
+use super::{config::Config, mac_text, neighbor};
+use crate::namespace::Net;
 
 /// Linux pads each line of `/proc/net/route` to this width.
 const ROUTE_LINE: usize = 127;
@@ -31,12 +32,13 @@ const RTF_LOCAL: u32 = 0x8000_0000;
 const ATF_COM: u32 = 0x2;
 
 /// `/proc/net/dev`: every interface's counters.
-pub fn dev() -> String {
+pub fn dev(net: &Net) -> String {
     let mut out = String::from(
         "Inter-|   Receive                                                |  Transmit\n \
          face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
     );
-    for interface in interfaces() {
+    for link in &net.config().links {
+        let interface = &link.interface;
         let stats = interface.stats();
         let _ = writeln!(
             out,
@@ -77,8 +79,8 @@ fn device(config: &Config, route: &Route) -> String {
 
 /// `/proc/net/route`: the IPv4 routes of the main table but broadcast and
 /// multicast ones.
-pub fn route() -> String {
-    let config = config::config();
+pub fn route(net: &Net) -> String {
+    let config = net.config();
     let mut out = String::new();
     let line = |out: &mut String, text: &str| {
         let _ = writeln!(out, "{text:<ROUTE_LINE$}");
@@ -128,12 +130,12 @@ pub fn route() -> String {
 }
 
 /// `/proc/net/arp`: the IPv4 neighbors.
-pub fn arp() -> String {
-    let config = config::config();
+pub fn arp(net: &Net) -> String {
+    let config = net.config();
     let mut out = String::from(
         "IP address       HW type     Flags       HW address            Mask     Device\n",
     );
-    for neighbor in neighbor::entries() {
+    for neighbor in neighbor::entries(net) {
         let IpAddr::V4(addr) = neighbor.key.addr else {
             continue;
         };
@@ -167,8 +169,8 @@ fn hex6(out: &mut String, addr: Ipv6Addr) {
 }
 
 /// `/proc/net/if_inet6`: the IPv6 addresses.
-pub fn if_inet6() -> String {
-    let config = config::config();
+pub fn if_inet6(net: &Net) -> String {
+    let config = net.config();
     let mut out = String::new();
     for address in &config.addresses {
         let IpAddr::V6(addr) = address.addr else {
@@ -199,8 +201,8 @@ pub fn if_inet6() -> String {
 }
 
 /// `/proc/net/ipv6_route`: the IPv6 routes of every table.
-pub fn ipv6_route() -> String {
-    let config = config::config();
+pub fn ipv6_route(net: &Net) -> String {
+    let config = net.config();
     let mut out = String::new();
     for route in config.routes.iter() {
         let IpAddr::V6(dst) = route.dst.addr() else {

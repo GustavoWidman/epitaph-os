@@ -8,8 +8,7 @@ use core::{
 
 use abi::Errno;
 
-use super::{ports, tcp, udp};
-use crate::process;
+use crate::{namespace::Net, process};
 
 /// What one line of `/proc/net/tcp` or `/proc/net/udp` shows.
 pub struct SocketLine {
@@ -86,57 +85,57 @@ fn table(lines: impl Iterator<Item = SocketLine>, v6: bool, udp: bool) -> String
     out
 }
 
-fn tcp_lines() -> impl Iterator<Item = SocketLine> {
-    let listeners = tcp::PORTS
+fn tcp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
+    let listeners = net
+        .inet
+        .tcp
         .sockets()
         .into_iter()
         .filter(|socket| socket.listening());
     // A listener is in the port table alone; a connection, accepted ones
     // too, is in the connection table.
-    let sockets: Vec<_> = listeners.chain(tcp::connections()).collect();
+    let sockets: Vec<_> = listeners.chain(net.inet.connections.all()).collect();
     sockets.into_iter().map(|socket| socket.proc_entry())
 }
 
-fn udp_lines() -> impl Iterator<Item = SocketLine> {
-    udp::PORTS
-        .sockets()
-        .into_iter()
-        .map(|socket| socket.proc_entry())
+fn udp_lines(net: &Net) -> impl Iterator<Item = SocketLine> {
+    let sockets = net.inet.udp.sockets();
+    sockets.into_iter().map(|socket| socket.proc_entry())
 }
 
 /// `/proc/net/tcp`.
-pub fn tcp4() -> String {
-    table(tcp_lines(), false, false)
+pub fn tcp4(net: &Net) -> String {
+    table(tcp_lines(net), false, false)
 }
 
 /// `/proc/net/tcp6`.
-pub fn tcp6() -> String {
-    table(tcp_lines(), true, false)
+pub fn tcp6(net: &Net) -> String {
+    table(tcp_lines(net), true, false)
 }
 
 /// `/proc/net/udp`.
-pub fn udp4() -> String {
-    table(udp_lines(), false, true)
+pub fn udp4(net: &Net) -> String {
+    table(udp_lines(net), false, true)
 }
 
 /// `/proc/net/udp6`.
-pub fn udp6() -> String {
-    table(udp_lines(), true, true)
+pub fn udp6(net: &Net) -> String {
+    table(udp_lines(net), true, true)
 }
 
 /// `/proc/sys/net/ipv4/ip_local_port_range`.
-pub fn port_range() -> String {
-    let (low, high) = ports::range();
+pub fn port_range(net: &Net) -> String {
+    let (low, high) = net.inet.range.get();
     alloc::format!("{low}\t{high}\n")
 }
 
 /// Writing `/proc/sys/net/ipv4/ip_local_port_range`: two ports, the
 /// lower first.
-pub fn set_port_range(text: &[u8]) -> Result<(), Errno> {
+pub fn set_port_range(net: &Net, text: &[u8]) -> Result<(), Errno> {
     let text = core::str::from_utf8(text).map_err(|_| Errno::EINVAL)?;
     let mut fields = text.split_whitespace().map(str::parse::<u16>);
     match (fields.next(), fields.next(), fields.next()) {
-        (Some(Ok(low)), Some(Ok(high)), None) => ports::set_range(low, high),
+        (Some(Ok(low)), Some(Ok(high)), None) => net.inet.range.set(low, high),
         _ => Err(Errno::EINVAL),
     }
 }

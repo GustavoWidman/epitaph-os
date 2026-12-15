@@ -15,6 +15,7 @@ use vfs::{Access, Dev, OpenFile};
 use super::{event::install, fs::iovecs, inet, link, with_caller, Result};
 use crate::{
     fs::vfs,
+    namespace::Net,
     pidfd::{self, PidFd},
     process::{self, current},
     uaccess,
@@ -106,7 +107,8 @@ pub fn socket(domain: u32, raw_type: u32, protocol: u32) -> Result {
     }
     check_family(domain, protocol)?;
     let (kind, nonblocking, cloexec) = kind_and_flags(raw_type)?;
-    install(Socket::new(kind), nonblocking, cloexec)
+    let socket = Socket::new(kind, Net::current());
+    install(socket, nonblocking, cloexec)
 }
 
 pub fn socketpair(domain: u32, raw_type: u32, protocol: u32, fds: u64) -> Result {
@@ -175,10 +177,10 @@ fn write_address(address: u64, length: u64, name: &Address) -> Result<()> {
     uaccess::write(length, &(whole as u32))
 }
 
-/// The socket bound at `address`; connecting to a path takes write
+/// The socket bound at `address` for `from`; connecting to a path takes write
 /// permission on its socket inode.
-fn find(address: &Address) -> Result<Arc<Socket>> {
-    unix::find(address, |path| {
+fn find(from: &Socket, address: &Address) -> Result<Arc<Socket>> {
+    unix::find(from, address, |path| {
         with_caller(|caller| {
             let node = vfs().lookup(caller, AT_FDCWD, path, AtFlags::empty())?;
             node.access(caller.cred, Access::WRITE)?;
@@ -222,7 +224,7 @@ pub fn connect(fd: i32, address: u64, length: u32) -> Result {
         (file, AnySocket::Unix(socket)) => (file, socket),
     };
     let name = read_address(address, length)?;
-    let target = find(&name)?;
+    let target = find(&socket, &name)?;
     socket.connect(target, file.nonblocking())?;
     Ok(0)
 }
@@ -423,7 +425,7 @@ fn send(
 ) -> Result {
     let flags = flags(raw_flags)?;
     let target = match to {
-        Some(address) if socket.kind() == Kind::Datagram => Some(find(address)?),
+        Some(address) if socket.kind() == Kind::Datagram => Some(find(socket, address)?),
         Some(_) => return Err(Errno::EISCONN),
         None => None,
     };

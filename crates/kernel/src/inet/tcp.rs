@@ -9,6 +9,7 @@
 //! is let go.
 
 use alloc::{
+    boxed::Box,
     collections::VecDeque,
     format,
     sync::{Arc, Weak},
@@ -30,13 +31,12 @@ use net::{
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
-    errno,
-    filter::Filter,
-    flow_hash, initial_sequence, next_inode, now,
-    ports::{Entry, Ports},
-    Common, Family, Path, Queue,
+    errno, filter::Filter, flow_hash, initial_sequence, next_inode, now, ports::Entry, Common,
+    Family, Path, Queue,
 };
 use crate::{
+    namespace::{Net, NetNs},
+    netdev::ioctl,
     poll::Head,
     process::signal::Restart,
     sched::timer::{self, Expiry, TimerKey},
@@ -55,61 +55,67 @@ const COPY_LIMIT: usize = 4096;
 /// The most slices one receive takes under the lock at a time.
 const PIECES: usize = 16;
 
-pub static PORTS: Ports<TcpSocket> = Ports::new();
-
 type Key = (SocketAddr, SocketAddr);
 type Bucket = IrqSpinLock<Vec<(Key, Arc<TcpSocket>)>>;
 const BUCKETS: usize = 256;
 
-/// Connections by their addresses, local first.
-static CONNECTIONS: [Bucket; BUCKETS] = [const { IrqSpinLock::new(Vec::new()) }; BUCKETS];
+/// The connections of a network namespace by their addresses, local first.
+pub struct Connections(Box<[Bucket]>);
 
-fn bucket(key: Key) -> &'static Bucket {
-    &CONNECTIONS[flow_hash(key.0, key.1, 3) as usize % BUCKETS]
-}
-
-fn find(key: Key) -> Option<Arc<TcpSocket>> {
-    bucket(key)
-        .lock()
-        .iter()
-        .find(|(held, _)| *held == key)
-        .map(|(_, socket)| socket.clone())
-}
-
-/// Puts `socket` in the table under `key`. A connection in `TIME_WAIT`
-/// long enough under the same key gives its place up, as Linux's
-/// `tcp_tw_reuse` lets it on loopback, and comes back for the caller to
-/// finish once it holds no lock.
-fn hash(key: Key, socket: Arc<TcpSocket>) -> Result<Option<Arc<TcpSocket>>, Errno> {
-    let mut bucket = bucket(key).lock();
-    let Some(index) = bucket.iter().position(|(held, _)| *held == key) else {
-        bucket.push((key, socket));
-        return Ok(None);
-    };
-    if !bucket[index].1.recyclable() {
-        return Err(Errno::EADDRNOTAVAIL);
+impl Default for Connections {
+    fn default() -> Connections {
+        Connections((0..BUCKETS).map(|_| IrqSpinLock::default()).collect())
     }
-    Ok(Some(core::mem::replace(&mut bucket[index].1, socket)))
+}
+
+impl Connections {
+    fn bucket(&self, key: Key) -> &Bucket {
+        &self.0[flow_hash(key.0, key.1, 3) as usize % BUCKETS]
+    }
+
+    fn find(&self, key: Key) -> Option<Arc<TcpSocket>> {
+        self.bucket(key)
+            .lock()
+            .iter()
+            .find(|(held, _)| *held == key)
+            .map(|(_, socket)| socket.clone())
+    }
+
+    /// Puts `socket` in the table under `key`. A connection in `TIME_WAIT`
+    /// long enough under the same key gives its place up, as Linux's
+    /// `tcp_tw_reuse` lets it on loopback, and comes back for the caller to
+    /// finish once it holds no lock.
+    fn add(&self, key: Key, socket: Arc<TcpSocket>) -> Result<Option<Arc<TcpSocket>>, Errno> {
+        let mut bucket = self.bucket(key).lock();
+        let Some(index) = bucket.iter().position(|(held, _)| *held == key) else {
+            bucket.push((key, socket));
+            return Ok(None);
+        };
+        if !bucket[index].1.recyclable() {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
+        Ok(Some(core::mem::replace(&mut bucket[index].1, socket)))
+    }
+
+    fn remove(&self, key: Key, socket: *const TcpSocket) {
+        self.bucket(key)
+            .lock()
+            .retain(|(held, held_socket)| !(*held == key && Arc::as_ptr(held_socket) == socket));
+    }
+
+    /// Every connection, for `/proc/net/tcp`.
+    pub fn all(&self) -> Vec<Arc<TcpSocket>> {
+        let mut all = Vec::new();
+        for bucket in self.0.iter() {
+            all.extend(bucket.lock().iter().map(|(_, socket)| socket.clone()));
+        }
+        all
+    }
 }
 
 /// How long a connection waits in `TIME_WAIT` before a new connection
 /// may take its addresses, as Linux's `tcp_tw_reuse` has it.
 const RECYCLE_AFTER: Duration = Duration::from_secs(1);
-
-fn unhash(key: Key, socket: *const TcpSocket) {
-    bucket(key)
-        .lock()
-        .retain(|(held, held_socket)| !(*held == key && Arc::as_ptr(held_socket) == socket));
-}
-
-/// Every connection, for `/proc/net/tcp`.
-pub fn connections() -> Vec<Arc<TcpSocket>> {
-    let mut all = Vec::new();
-    for bucket in &CONNECTIONS {
-        all.extend(bucket.lock().iter().map(|(_, socket)| socket.clone()));
-    }
-    all
-}
 
 /// The TCP options of a socket besides the common ones.
 #[derive(Clone, Copy, Debug)]
@@ -207,6 +213,8 @@ struct State {
     parent: Option<Weak<TcpSocket>>,
     /// The program's last descriptor is gone.
     released: bool,
+    /// The network namespace's, while a program has the socket.
+    hold: Option<NetNs>,
     /// A listener's is also that of the connections it accepts.
     filter: Filter,
 }
@@ -214,6 +222,7 @@ struct State {
 pub struct TcpSocket {
     me: Weak<TcpSocket>,
     pub family: Family,
+    pub net: Net,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     /// When the connection, closed by the program, entered `TIME_WAIT`,
@@ -269,16 +278,19 @@ struct After {
 }
 
 impl TcpSocket {
-    pub fn new(family: Family, uid: u32) -> Arc<TcpSocket> {
+    pub fn new(family: Family, uid: u32, net: NetNs) -> Arc<TcpSocket> {
         let mut options = Options::default();
         options.common.uid = uid;
-        TcpSocket::with(family, Phase::Idle, options)
+        let socket = TcpSocket::with(family, &net, Phase::Idle, options);
+        socket.state.lock().hold = Some(net);
+        socket
     }
 
-    fn with(family: Family, phase: Phase, options: Options) -> Arc<TcpSocket> {
+    fn with(family: Family, net: &Net, phase: Phase, options: Options) -> Arc<TcpSocket> {
         Arc::new_cyclic(|me| TcpSocket {
             me: me.clone(),
             family,
+            net: net.clone(),
             state: IrqSpinLock::new(State {
                 phase,
                 local: None,
@@ -290,6 +302,7 @@ impl TcpSocket {
                 timer: None,
                 parent: None,
                 released: false,
+                hold: None,
                 filter: Filter::default(),
             }),
             head: Arc::new(Head::new()),
@@ -334,8 +347,14 @@ impl TcpSocket {
         if state.local.is_some() || !matches!(state.phase, Phase::Idle) {
             return Err(Errno::EINVAL);
         }
-        let entry = self.entry(&state, addr, false, None);
-        let port = PORTS.bind(entry, None)?;
+        self.take_port(&mut state, addr)
+    }
+
+    /// Takes a port for `addr`, an ephemeral one for port 0.
+    fn take_port(&self, state: &mut State, addr: SocketAddr) -> Result<(), Errno> {
+        let tables = &self.net.inet;
+        let entry = self.entry(state, addr, false, None);
+        let port = tables.tcp.bind(entry, &tables.range, None)?;
         state.local = Some(SocketAddr::new(addr.ip(), port));
         state.bound = true;
         Ok(())
@@ -352,14 +371,11 @@ impl TcpSocket {
             Phase::Idle => {}
         }
         if !state.bound {
-            let addr = SocketAddr::new(self.family.any(), 0);
-            let entry = self.entry(&state, addr, false, None);
-            let port = PORTS.bind(entry, None)?;
-            state.local = Some(SocketAddr::new(addr.ip(), port));
-            state.bound = true;
+            self.take_port(&mut state, SocketAddr::new(self.family.any(), 0))?;
         }
         let local = state.local.expect("bound");
-        PORTS.update(local.port(), self, |entry| entry.listening = true)?;
+        let ports = &self.net.inet.tcp;
+        ports.update(local.port(), self, |entry| entry.listening = true)?;
         state.phase = Phase::Listening(Listen {
             backlog,
             queue: VecDeque::new(),
@@ -371,7 +387,7 @@ impl TcpSocket {
     /// `connect` to `remote`, an address of the socket's own family after
     /// unmapping; `ENETUNREACH` without a route to it.
     pub fn connect(&self, remote: SocketAddr, nonblocking: bool) -> Result<(), Errno> {
-        let mut out = Queue::new();
+        let mut out = Queue::new(&self.net);
         let mut recycled = None;
         let result = self.start_connect(remote, &mut recycled, &mut out);
         if let Some(old) = recycled {
@@ -404,9 +420,10 @@ impl TcpSocket {
             },
             Phase::Idle => {}
         }
-        let path = super::path(remote.ip(), device)?;
+        let path = super::path(&self.net, remote.ip(), device)?;
+        let tables = &self.net.inet;
         if let Some(key) = state.hashed.take() {
-            unhash(key, self);
+            tables.connections.remove(key, self);
         }
         let src = match state.local {
             Some(local) if !local.ip().is_unspecified() => {
@@ -432,8 +449,9 @@ impl TcpSocket {
                 };
                 let entry = self.entry(&state, SocketAddr::new(src, 0), false, Some(remote));
                 // Linux reports running out of ports to connect from so.
-                let port = PORTS
-                    .bind(entry, Some(&shares))
+                let port = tables
+                    .tcp
+                    .bind(entry, &tables.range, Some(&shares))
                     .map_err(|_| Errno::EADDRNOTAVAIL)?;
                 state.bound = true;
                 port
@@ -441,11 +459,11 @@ impl TcpSocket {
         };
         let local = SocketAddr::new(src, port);
         let key = (local, remote);
-        match hash(key, self.this()) {
+        match tables.connections.add(key, self.this()) {
             Ok(old) => *recycled = old,
             Err(err) => {
                 if automatic {
-                    PORTS.remove(port, self);
+                    tables.tcp.remove(port, self);
                     state.bound = false;
                 }
                 return Err(err);
@@ -457,7 +475,8 @@ impl TcpSocket {
                 .map_or(local, |bound| SocketAddr::new(bound.ip(), port)),
         );
         state.hashed = Some(key);
-        PORTS.update(port, self, |entry| entry.remote = Some(remote))?;
+        let ports = &tables.tcp;
+        ports.update(port, self, |entry| entry.remote = Some(remote))?;
         let iss = initial_sequence(local, remote);
         let ts_offset = flow_hash(local, remote, 4) as u32;
         let mut connection = Connection::connect(
@@ -512,7 +531,11 @@ impl TcpSocket {
                     .ok_or(Errno::EAGAIN)??
             }
         };
-        child.state.lock().released = false;
+        {
+            let mut state = child.state.lock();
+            state.released = false;
+            state.hold = Some(self.net.hold());
+        }
         Ok(child)
     }
 
@@ -552,7 +575,7 @@ impl TcpSocket {
         let deadline = self.timeout(true);
         let mut sent = 0;
         loop {
-            let mut out = Queue::new();
+            let mut out = Queue::new(&self.net);
             let step = {
                 let mut state = self.state.lock();
                 let step = self.queue_some(&mut state, &source, sent, total, flags.more, &mut out);
@@ -653,7 +676,7 @@ impl TcpSocket {
         let deadline = self.timeout(false);
         let mut copied = 0;
         loop {
-            let mut out = Queue::new();
+            let mut out = Queue::new(&self.net);
             let mut pieces: [Bytes; PIECES] = Default::default();
             let taken = {
                 let mut state = self.state.lock();
@@ -774,7 +797,7 @@ impl TcpSocket {
         if how > SHUT_RDWR {
             return Err(Errno::EINVAL);
         }
-        let mut out = Queue::new();
+        let mut out = Queue::new(&self.net);
         let mut children = VecDeque::new();
         let result = {
             let mut state = self.state.lock();
@@ -786,7 +809,8 @@ impl TcpSocket {
                         children = core::mem::take(&mut listen.queue);
                         state.phase = Phase::Idle;
                         let port = state.local.map_or(0, |local| local.port());
-                        let _ = PORTS.update(port, self, |entry| entry.listening = false);
+                        let ports = &self.net.inet.tcp;
+                        let _ = ports.update(port, self, |entry| entry.listening = false);
                     }
                     Ok(())
                 }
@@ -857,7 +881,7 @@ impl TcpSocket {
 
     /// Changes the options and hands the ones a connection uses to it.
     pub fn set_options(&self, change: impl FnOnce(&mut Options)) {
-        let mut out = Queue::new();
+        let mut out = Queue::new(&self.net);
         {
             let mut state = self.state.lock();
             let device = state.options.common.device;
@@ -1040,12 +1064,12 @@ impl TcpSocket {
     /// Leaves the tables once the connection is over.
     fn forget(&self, state: &mut State) {
         if let Some(key) = state.hashed.take() {
-            unhash(key, self);
+            self.net.inet.connections.remove(key, self);
         }
         if state.bound && state.released {
             state.bound = false;
             if let Some(local) = state.local {
-                PORTS.remove(local.port(), self);
+                self.net.inet.tcp.remove(local.port(), self);
             }
         }
         if let Some(key) = state.timer.take() {
@@ -1092,8 +1116,8 @@ impl TcpSocket {
 
     /// Resets the connection, as closing a listener does to the ones it
     /// had not handed out.
-    fn abort(&self) {
-        let mut out = Queue::new();
+    pub(super) fn abort(&self) {
+        let mut out = Queue::new(&self.net);
         let after = {
             let mut state = self.state.lock();
             let device = state.options.common.device;
@@ -1168,7 +1192,7 @@ impl TcpSocket {
             if listen.queue.len() > listen.backlog || listen.half_open >= MAX_HALF_OPEN {
                 return;
             }
-            let Ok(path) = super::path(remote.ip(), device) else {
+            let Ok(path) = super::path(&self.net, remote.ip(), device) else {
                 return;
             };
             listen.half_open += 1;
@@ -1183,7 +1207,8 @@ impl TcpSocket {
                 ts_offset,
                 now(),
             );
-            let child = TcpSocket::with(self.family, Phase::Connected(connection), options);
+            let phase = Phase::Connected(connection);
+            let child = TcpSocket::with(self.family, &self.net, phase, options);
             (child, filter)
         };
         {
@@ -1195,7 +1220,8 @@ impl TcpSocket {
             child_state.parent = Some(self.me.clone());
             child_state.filter = filter;
         }
-        let hashed = hash((local, remote), child.clone());
+        let tables = &self.net.inet;
+        let hashed = tables.connections.add((local, remote), child.clone());
         if let Ok(Some(old)) = &hashed {
             old.abort();
         }
@@ -1207,7 +1233,8 @@ impl TcpSocket {
         }
         {
             let state = child.state.lock();
-            PORTS.add(child.entry(&state, local, false, Some(remote)));
+            let entry = child.entry(&state, local, false, Some(remote));
+            tables.tcp.add(entry);
         }
         let mut state = child.state.lock();
         let device = state.options.common.device;
@@ -1219,12 +1246,14 @@ impl TcpSocket {
 
     /// The last descriptor closed, or an accepted connection dropped.
     pub fn release(&self) {
-        let mut out = Queue::new();
+        let mut out = Queue::new(&self.net);
         let mut children = VecDeque::new();
+        let hold;
         let after = {
             let mut state = self.state.lock();
             let device = state.options.common.device;
             state.released = true;
+            hold = state.hold.take();
             let linger_reset = state.options.common.linger == Some(0);
             match &mut state.phase {
                 Phase::Idle => {
@@ -1259,6 +1288,7 @@ impl TcpSocket {
         for child in children {
             child.abort();
         }
+        drop(hold);
     }
 
     /// A line of `/proc/net/tcp`: the addresses, state, queues, timer and
@@ -1342,7 +1372,7 @@ pub struct RecvFlags {
 
 impl Expiry for TcpSocket {
     fn expire(self: Arc<Self>, key: TimerKey) {
-        let mut out = Queue::new();
+        let mut out = Queue::new(&self.net);
         let after = {
             let mut state = self.state.lock();
             let device = state.options.common.device;
@@ -1364,6 +1394,7 @@ impl Expiry for TcpSocket {
 /// The datagram that brought a segment, and the interface it came by.
 #[derive(Clone, Copy)]
 struct Arrived<'a> {
+    net: &'a Net,
     datagram: &'a Datagram,
     index: u32,
 }
@@ -1372,7 +1403,7 @@ impl Arrived<'_> {
     /// How much of the segment `filter` keeps, its header included.
     fn kept(&self, filter: &Filter) -> usize {
         let range = self.datagram.upper..self.datagram.end;
-        filter.keep_datagram(self.datagram, range, self.index)
+        filter.keep_datagram(self.net, self.datagram, range, self.index)
     }
 }
 
@@ -1381,26 +1412,33 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let Ok(mut segment) = Segment::parse(datagram) else {
         return;
     };
-    let arrived = Arrived { datagram, index };
+    let net = out.net;
+    let arrived = Arrived {
+        net,
+        datagram,
+        index,
+    };
     let local = SocketAddr::new(datagram.dst, segment.header.dst_port);
     let remote = SocketAddr::new(datagram.src, segment.header.src_port);
     if remote.port() == 0 {
         return;
     }
     let syn = segment.has(Flags::SYN) && !segment.has(Flags::ACK) && !segment.has(Flags::RST);
-    if let Some(socket) = find((local, remote)) {
+    if let Some(socket) = net.inet.connections.find((local, remote)) {
         if socket.segment(&mut segment, arrived, syn, out) {
             return;
         }
     }
     if syn {
-        let listener = PORTS.lookup(local.port(), local.ip(), remote, |entry| entry.listening);
+        let listening = |entry: &Entry<TcpSocket>| entry.listening;
+        let ports = &net.inet.tcp;
+        let listener = ports.lookup(local.port(), local.ip(), remote, listening);
         if let Some(listener) = listener {
             listener.syn(&segment, arrived, local, remote, out);
             return;
         }
     }
-    let trusted = super::is_local(remote.ip());
+    let trusted = net.is_local(remote.ip());
     if let Some(reset) = tcp::reset_for(&segment, local, remote, trusted) {
         use net::tcp::Output;
         out.send(reset);
@@ -1449,7 +1487,7 @@ impl FileOps for TcpSocket {
                 uaccess::write(arg, &(self.readable_bytes() as i32))?;
                 Ok(0)
             }
-            _ => crate::netdev::ioctl::ioctl(cmd, arg, crate::netdev::ioctl::Scope::Inet),
+            _ => ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Inet),
         }
     }
 

@@ -22,6 +22,7 @@ use spin::Once;
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
     mm,
+    namespace::Net,
     netdev::{
         self, config, ethernet as link, flags, neighbor, Address, Device, Frame, Interface,
         Offloads, ETHERNET_MTU,
@@ -82,13 +83,15 @@ fn interface() -> &'static (Arc<Interface>, Arc<Wire>) {
         let interface = netdev::add_ethernet(wire.clone(), MAC, ETHERNET_MTU, ETHERNET_MTU);
         interface.set_carrier(true);
         let index = interface.index;
-        config::change(|draft| {
-            draft.set_flags(index, flags::UP)?;
-            let mut address = Address::permanent(index, interface.name, IpAddr::V4(ADDRESS), 16);
-            address.broadcast = Some(Ipv4Addr::new(10, 9, 255, 255));
-            draft.add_address(address)
-        })
-        .expect("the test interface comes up");
+        Net::INITIAL
+            .change(|draft| {
+                draft.set_flags(index, flags::UP)?;
+                let mut address =
+                    Address::permanent(index, interface.name, IpAddr::V4(ADDRESS), 16);
+                address.broadcast = Some(Ipv4Addr::new(10, 9, 255, 255));
+                draft.add_address(address)
+            })
+            .expect("the test interface comes up");
         (interface, wire)
     })
 }
@@ -154,7 +157,7 @@ fn truncated_frames() -> TestResult {
         "no truncated frame was counted as an error",
     )?;
     check(
-        neighbor::entries()
+        neighbor::entries(&Net::INITIAL)
             .iter()
             .any(|n| n.key.addr == IpAddr::V4(PEER) && n.mac == Some(PEER_MAC)),
         "the whole ARP request taught nothing",
@@ -201,7 +204,7 @@ fn malformed_headers() -> TestResult {
 /// capacity, and memory within a bound.
 fn arp_flood() -> TestResult {
     let (interface, wire) = interface();
-    neighbor::flush(interface.index);
+    neighbor::flush(&Net::INITIAL, interface.index);
     let baseline = mm::settled_stats().free_bytes;
     let replies = wire.replies.load(Ordering::Relaxed);
     let senders = 40_000u32;
@@ -217,7 +220,7 @@ fn arp_flood() -> TestResult {
         ]);
         receive(&arp_frame(&arp::Message::request(mac, sender, ADDRESS)));
     }
-    let (entries, _, _) = neighbor::held();
+    let (entries, _, _) = neighbor::held(&Net::INITIAL);
     check(entries <= 1024, "the neighbor cache grew past its capacity")?;
     check(entries > 0, "the flood taught the cache nothing")?;
     check(
@@ -229,7 +232,7 @@ fn arp_flood() -> TestResult {
         low + MEMORY_SLACK >= baseline,
         "a full neighbor cache took more memory than it should",
     )?;
-    neighbor::flush(interface.index);
+    neighbor::flush(&Net::INITIAL, interface.index);
     Ok(())
 }
 
@@ -280,7 +283,7 @@ fn absurd_arp() -> TestResult {
         wire.replies.load(Ordering::Relaxed) == replies,
         "absurd ARP was answered",
     )?;
-    let entries = neighbor::entries();
+    let entries = neighbor::entries(&Net::INITIAL);
     let learned = |addr: Ipv4Addr| entries.iter().any(|n| n.key.addr == IpAddr::V4(addr));
     check(
         !learned(ADDRESS),
@@ -291,7 +294,7 @@ fn absurd_arp() -> TestResult {
         "a sender MAC no station owns was learned",
     )?;
     check(
-        config::config().is_local(IpAddr::V4(ADDRESS)),
+        Net::INITIAL.config().is_local(IpAddr::V4(ADDRESS)),
         "a claim took the address away",
     )
 }
@@ -300,7 +303,7 @@ fn absurd_arp() -> TestResult {
 /// bound however many neighbors there are.
 fn held_packets_bounded() -> TestResult {
     let (interface, _) = interface();
-    neighbor::flush(interface.index);
+    neighbor::flush(&Net::INITIAL, interface.index);
     let body = Bytes::from_vec(vec![0x5a; 1400]);
     for n in 0..4_000u32 {
         let target = IpAddr::V4(Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 9, 64, 0)) + n));
@@ -309,8 +312,8 @@ fn held_packets_bounded() -> TestResult {
             neighbor::resolve(interface, target, packet.clone());
         }
     }
-    let (entries, packets, bytes) = neighbor::held();
-    neighbor::flush(interface.index);
+    let (entries, packets, bytes) = neighbor::held(&Net::INITIAL);
+    neighbor::flush(&Net::INITIAL, interface.index);
     check(entries <= 1024, "the neighbor cache grew past its capacity")?;
     check(packets > 0, "nothing waited for a neighbor")?;
     check(
@@ -354,7 +357,7 @@ fn advert_frame(router: u16, prefix: Ipv6Addr, valid: u32, autonomous: bool) -> 
 /// routes.
 fn learned() -> (usize, usize) {
     let index = interface().0.index;
-    let config = config::config();
+    let config = Net::INITIAL.config();
     let addresses = config
         .addresses_of(index)
         .filter(|a| a.valid_until.is_some())
@@ -367,7 +370,8 @@ fn learned() -> (usize, usize) {
 fn forget_adverts() -> TestResult {
     let index = interface().0.index;
     for wanted in [0, flags::UP] {
-        config::change(|draft| draft.set_flags(index, wanted))
+        Net::INITIAL
+            .change(|draft| draft.set_flags(index, wanted))
             .map_err(|_| "the test interface does not change state")?;
     }
     check(
@@ -403,7 +407,9 @@ fn advert_forever() -> TestResult {
     let index = interface().0.index;
     let prefix = Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 0);
     let on_link = || {
-        let found = config::config().route(IpAddr::V6(Ipv6Addr::from(u128::from(prefix) | 7)), 0);
+        let found = Net::INITIAL
+            .config()
+            .route(IpAddr::V6(Ipv6Addr::from(u128::from(prefix) | 7)), 0);
         found.is_some_and(|r| r.oif == index && r.gateway.is_none())
     };
     receive(&advert_frame(1, prefix, u32::MAX, false));
@@ -421,7 +427,7 @@ fn advert_renews_route() -> TestResult {
     let index = interface().0.index;
     let prefix = Ipv6Addr::new(0x2001, 0xdb8, 0xfffe, 0, 0, 0, 0, 0);
     let ends = || {
-        let config = config::config();
+        let config = Net::INITIAL.config();
         let mut routes = config.timed_routes.iter();
         routes
             .find(|(route, _)| route.oif == index && route.dst.addr() == prefix)
@@ -485,18 +491,20 @@ fn config_on_every_cpu() -> TestResult {
     let probe = IpAddr::V4(Ipv4Addr::new(10, 77, 1, 1));
     for present in [true, false] {
         if present {
-            config::change(|draft| draft.add_route(route, Insert::ADD))
+            Net::INITIAL
+                .change(|draft| draft.add_route(route, Insert::ADD))
                 .map_err(|_| "adding a route failed")?;
         } else {
-            config::change(|draft| draft.delete_route(&Selector::new(table::MAIN, dst)))
+            Net::INITIAL
+                .change(|draft| draft.delete_route(&Selector::new(table::MAIN, dst)))
                 .map_err(|_| "deleting the route failed")?;
         }
-        let generation = config::config().generation;
+        let generation = Net::INITIAL.config().generation;
         let join = Join::new();
         let online = percpu::online();
         for cpu in online.iter() {
             join.spawn_on(CpuSet(1 << cpu), move || {
-                let seen = config::config();
+                let seen = Net::INITIAL.config();
                 check(seen.generation >= generation, "a CPU reads an old snapshot")?;
                 let routed = seen
                     .route(probe, 0)

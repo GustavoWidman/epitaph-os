@@ -30,7 +30,14 @@ use super::{
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
     Common, Family, Queue, DEFAULT_TTL,
 };
-use crate::{poll::Head, process::signal::Restart, sync::IrqSpinLock, uaccess};
+use crate::{
+    namespace::{Net, NetNs},
+    netdev::ioctl,
+    poll::Head,
+    process::signal::Restart,
+    sync::IrqSpinLock,
+    uaccess,
+};
 
 /// What an unreachable error says nothing took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +78,7 @@ fn leading_bytes(datagram: &Datagram, max: usize) -> Vec<u8> {
 /// broadcast or multicast address.
 pub fn unreachable(datagram: &Datagram, what: Unreachable, out: &mut Queue) {
     let v6 = datagram.dst.is_ipv6();
-    if !super::is_local(datagram.dst) {
+    if !out.net.is_local(datagram.dst) {
         return;
     }
     if datagram.protocol == ip::ICMP || datagram.protocol == ip::ICMPV6 {
@@ -139,7 +146,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let Ok((header, payload)) = datagram.icmp() else {
         return;
     };
-    deliver_icmp(datagram, header, index);
+    deliver_icmp(out.net, datagram, header, index);
     if v6
         && matches!(
             header.kind,
@@ -149,10 +156,10 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
                 | ndp::NEIGHBOR_ADVERTISEMENT
         )
     {
-        crate::netdev::ethernet::ndp_input(index, datagram);
+        crate::netdev::ethernet::ndp_input(out.net, index, datagram);
         return;
     }
-    if !super::is_local(datagram.dst) {
+    if !out.net.is_local(datagram.dst) {
         return;
     }
     let echo = if v6 {
@@ -189,7 +196,7 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     if refused {
         let quoted = payload.to_vec();
         if let Some((local, remote)) = quoted_udp(&quoted, v6) {
-            super::udp::refused(local, remote);
+            super::udp::refused(out.net, local, remote);
         }
     }
 }
@@ -233,26 +240,45 @@ fn quoted_udp(quoted: &[u8], v6: bool) -> Option<(SocketAddr, SocketAddr)> {
     ))
 }
 
-/// Every raw socket, few and off the TCP and UDP paths, and how many
-/// there are, so that a datagram of another protocol looks only when one
-/// is open.
-static RAW: IrqSpinLock<Vec<Weak<RawSocket>>> = IrqSpinLock::new(Vec::new());
-static RAW_OPEN: AtomicUsize = AtomicUsize::new(0);
+/// Every raw socket of a network namespace, few and off the TCP and UDP
+/// paths, and how many there are, so that a datagram of another protocol
+/// looks only when one is open.
+#[derive(Default)]
+pub struct RawSockets {
+    all: IrqSpinLock<Vec<Weak<RawSocket>>>,
+    open: AtomicUsize,
+}
+
+impl RawSockets {
+    fn add(&self, socket: &Arc<RawSocket>) {
+        let mut all = self.all.lock();
+        all.retain(|socket| socket.strong_count() > 0);
+        all.push(Arc::downgrade(socket));
+        self.open.store(all.len(), Ordering::Relaxed);
+    }
+
+    fn remove(&self, socket: &RawSocket) {
+        let mut all = self.all.lock();
+        all.retain(|held| held.strong_count() > 0 && !core::ptr::eq(held.as_ptr(), socket));
+        self.open.store(all.len(), Ordering::Relaxed);
+    }
+
+    fn of(&self, family: Family, protocol: u8) -> Vec<Arc<RawSocket>> {
+        if self.open.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        self.all
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|socket| socket.family == family && socket.protocol == protocol)
+            .collect()
+    }
+}
 
 /// `IPPROTO_RAW`: a socket that sends whole IPv4 datagrams and receives
 /// nothing.
 pub const RAW_PROTOCOL: u8 = 255;
-
-fn raw_sockets(family: Family, protocol: u8) -> Vec<Arc<RawSocket>> {
-    if RAW_OPEN.load(Ordering::Relaxed) == 0 {
-        return Vec::new();
-    }
-    RAW.lock()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(|socket| socket.family == family && socket.protocol == protocol)
-        .collect()
-}
 
 fn family_of(address: IpAddr) -> Family {
     if address.is_ipv6() {
@@ -263,11 +289,11 @@ fn family_of(address: IpAddr) -> Family {
 }
 
 /// Hands a datagram of `protocol`, neither ICMP nor a transport the stack
-/// has, to the raw sockets of that protocol; reports whether there was
-/// one.
-pub fn deliver_raw(datagram: &Datagram, protocol: u8, index: u32) -> bool {
+/// has, to the raw sockets of that protocol in `net`; reports whether there
+/// was one.
+pub fn deliver_raw(net: &Net, datagram: &Datagram, protocol: u8, index: u32) -> bool {
     let family = family_of(datagram.dst);
-    let sockets = raw_sockets(family, protocol);
+    let sockets = net.inet.raw.of(family, protocol);
     if sockets.is_empty() {
         return false;
     }
@@ -290,9 +316,9 @@ fn raw_data(datagram: &Datagram, family: Family) -> Payload {
     }
 }
 
-fn deliver_icmp(datagram: &Datagram, header: Header, index: u32) {
+fn deliver_icmp(net: &Net, datagram: &Datagram, header: Header, index: u32) {
     let family = family_of(datagram.dst);
-    let sockets = raw_sockets(family, datagram.protocol);
+    let sockets = net.inet.raw.of(family, datagram.protocol);
     if sockets.is_empty() {
         return;
     }
@@ -319,16 +345,18 @@ struct State {
 pub struct RawSocket {
     pub family: Family,
     pub protocol: u8,
+    pub net: NetNs,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     ino: u64,
 }
 
 impl RawSocket {
-    pub fn new(family: Family, protocol: u8, uid: u32) -> Arc<RawSocket> {
+    pub fn new(family: Family, protocol: u8, uid: u32, net: NetNs) -> Arc<RawSocket> {
         let socket = Arc::new(RawSocket {
             family,
             protocol,
+            net,
             state: IrqSpinLock::new(State {
                 local: None,
                 remote: None,
@@ -344,10 +372,7 @@ impl RawSocket {
             head: Arc::new(Head::new()),
             ino: next_inode(),
         });
-        let mut raw = RAW.lock();
-        raw.retain(|socket| socket.strong_count() > 0);
-        raw.push(Arc::downgrade(&socket));
-        RAW_OPEN.store(raw.len(), Ordering::Relaxed);
+        socket.net.inet.raw.add(&socket);
         socket
     }
 
@@ -374,7 +399,7 @@ impl RawSocket {
             };
             let keep = state
                 .filter
-                .keep_datagram(datagram, start..datagram.end, index);
+                .keep_datagram(&self.net, datagram, start..datagram.end, index);
             if keep == 0 {
                 return;
             }
@@ -399,7 +424,7 @@ impl RawSocket {
         let mut state = self.state.lock();
         let remote = remote.map(|remote| super::destination(remote).ip());
         if let Some(remote) = remote {
-            super::path(remote, state.options.device)?;
+            super::path(&self.net, remote, state.options.device)?;
         }
         state.remote = remote;
         Ok(())
@@ -424,7 +449,7 @@ impl RawSocket {
         if self.protocol == RAW_PROTOCOL && self.family == Family::V4 {
             return self.send_whole(data, options);
         }
-        let path = super::path(dst, options.device)?;
+        let path = super::path(&self.net, dst, options.device)?;
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
@@ -446,7 +471,7 @@ impl RawSocket {
             tos: options.tos,
             trusted: false,
         };
-        let mut out = Queue::new();
+        let mut out = Queue::new(&self.net);
         if self.is_icmp() {
             if data.len() < icmp::HEADER {
                 // Too short to carry the checksum the stack fills in.
@@ -478,7 +503,7 @@ impl RawSocket {
         }
         let mut head = data[..header_len.min(net::bytes::HEAD)].to_vec();
         let dst = Ipv4Addr::new(head[16], head[17], head[18], head[19]);
-        let path = super::path(IpAddr::V4(dst), options.device)?;
+        let path = super::path(&self.net, IpAddr::V4(dst), options.device)?;
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
@@ -497,7 +522,7 @@ impl RawSocket {
         head[10..12].copy_from_slice(&sum.to_be_bytes());
         let rest = Payload::from_bytes(Bytes::copy_from(&data[head.len()..]));
         let packet = Packet::new(&head, rest, false);
-        let mut out = Queue::new();
+        let mut out = Queue::new(&self.net);
         out.send_via(packet, options.device);
         out.flush();
         Ok(data.len())
@@ -618,7 +643,7 @@ impl FileOps for RawSocket {
                 uaccess::write(arg, &(next as i32))?;
                 Ok(0)
             }
-            _ => crate::netdev::ioctl::ioctl(cmd, arg, crate::netdev::ioctl::Scope::Inet),
+            _ => ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Inet),
         }
     }
 
@@ -627,9 +652,7 @@ impl FileOps for RawSocket {
     }
 
     fn release(&self, _file: &OpenFile) {
-        let mut raw = RAW.lock();
-        raw.retain(|socket| socket.strong_count() > 0 && !core::ptr::eq(socket.as_ptr(), self));
-        RAW_OPEN.store(raw.len(), Ordering::Relaxed);
+        self.net.inet.raw.remove(self);
     }
 
     fn name(&self) -> Vec<u8> {

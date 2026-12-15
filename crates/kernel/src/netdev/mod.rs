@@ -25,7 +25,7 @@ pub mod proc;
 pub mod socket;
 pub mod virtio_net;
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
     fmt,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -36,11 +36,11 @@ use net::{
     Packet,
 };
 
-pub use config::{config, Address, Change, Config, Link};
+pub use config::{Address, Change, Config, Link};
 
 use crate::{
+    namespace::Net,
     percpu::{self, MAX_CPUS},
-    sync::IrqSpinLock,
 };
 
 /// `lo`'s index, as on Linux.
@@ -224,6 +224,8 @@ pub enum Count {
 
 /// A link: what never changes about it, and its counters.
 pub struct Interface {
+    /// The network namespace it is in.
+    pub net: Net,
     pub index: u32,
     pub name: Name,
     pub kind: Kind,
@@ -241,8 +243,9 @@ pub struct Interface {
 }
 
 impl Interface {
-    fn new(index: u32, name: Name, kind: Kind, mac: Mac, max_mtu: usize) -> Interface {
+    fn new(net: &Net, index: u32, name: Name, kind: Kind, mac: Mac, max_mtu: usize) -> Interface {
         Interface {
+            net: net.clone(),
             index,
             name,
             kind,
@@ -267,7 +270,7 @@ impl Interface {
     /// The card found its link or lost it.
     pub fn set_carrier(&self, up: bool) {
         if self.carrier.swap(up, Ordering::Relaxed) != up {
-            config::carrier_changed(self.index);
+            self.net.carrier_changed(self.index);
         }
     }
 
@@ -318,24 +321,32 @@ impl fmt::Debug for Interface {
     }
 }
 
-/// Every interface, for registering the next. The packet path reads the
-/// configuration's links instead.
-static INTERFACES: IrqSpinLock<Vec<Arc<Interface>>> = IrqSpinLock::new(Vec::new());
-
-/// Adds `lo`, up with 127.0.0.1/8 and ::1. Linux leaves `lo` down until
-/// asked; Epitaph's has always been up, and programs rely on that.
+/// Adds the first `lo`, up with 127.0.0.1/8 and ::1. Linux leaves `lo` down
+/// until asked; Epitaph's has always been up, and programs rely on that.
 pub fn init() {
+    let net = &Net::INITIAL;
+    add_loopback(net);
+    let _ = net.change(|draft| draft.set_flags(LOOPBACK, flags::UP));
+}
+
+/// Adds the `lo` of a new network namespace, down.
+pub fn add_loopback(net: &Net) {
     let name = Name::new(b"lo").expect("a short name");
     let lo = Arc::new(Interface::new(
+        net,
         LOOPBACK,
         name,
         Kind::Loopback,
         Mac::ZERO,
         LOOPBACK_MTU,
     ));
-    INTERFACES.lock().push(lo.clone());
-    config::init(Link::new(lo, LOOPBACK_MTU));
-    let _ = config::change(|draft| draft.set_flags(LOOPBACK, flags::UP));
+    net.start(Link::new(lo, LOOPBACK_MTU));
+}
+
+/// Takes away the interfaces of `net`, whose last hold went.
+pub fn end(net: &Net) {
+    net.stop();
+    neighbor::end(net);
 }
 
 /// Adds an Ethernet interface for `device`, named `eth0`, `eth1` and on in
@@ -347,39 +358,20 @@ pub fn add_ethernet(
     mtu: usize,
     max_mtu: usize,
 ) -> Arc<Interface> {
-    let interface = {
-        let mut interfaces = INTERFACES.lock();
-        let index = interfaces.iter().map(|i| i.index).max().unwrap_or(0) + 1;
-        let cards = interfaces
-            .iter()
-            .filter(|i| i.kind == Kind::Ethernet)
-            .count();
-        let name = alloc::format!("eth{cards}");
-        let mut interface = Interface::new(
-            index,
-            Name::new(name.as_bytes()).expect("a short name"),
-            Kind::Ethernet,
-            mac,
-            max_mtu,
-        );
+    let net = &Net::INITIAL;
+    let added = net.change(|draft| {
+        let links = &draft.config().links;
+        let index = links.last().map_or(0, Link::index) + 1;
+        let cards = links.iter().filter(|l| l.interface.kind == Kind::Ethernet);
+        let name = alloc::format!("eth{}", cards.count());
+        let name = Name::new(name.as_bytes()).expect("a short name");
+        let mut interface = Interface::new(net, index, name, Kind::Ethernet, mac, max_mtu);
         interface.device = Some(device);
         let interface = Arc::new(interface);
-        interfaces.push(interface.clone());
-        interface
-    };
-    let link = Link::new(interface.clone(), mtu.clamp(MIN_MTU, max_mtu));
-    let _ = config::change(|draft| {
-        draft.add_link(link);
-        Ok(())
+        draft.add_link(Link::new(interface.clone(), mtu.clamp(MIN_MTU, max_mtu)));
+        Ok(interface)
     });
-    interface
-}
-
-/// Every interface, in index order.
-pub fn interfaces() -> Vec<Arc<Interface>> {
-    let mut all = INTERFACES.lock().clone();
-    all.sort_by_key(|interface| interface.index);
-    all
+    added.expect("the first namespace takes interfaces")
 }
 
 /// The MAC address in Linux's text form.

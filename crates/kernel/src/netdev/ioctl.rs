@@ -17,7 +17,7 @@ use super::{
     config::{self, Address, Config, Link},
     flags, Kind, Name, NAME_SIZE,
 };
-use crate::{process::require, uaccess};
+use crate::{namespace::Net, uaccess};
 
 const SIOCADDRT: u32 = 0x890b;
 const SIOCDELRT: u32 = 0x890c;
@@ -87,8 +87,9 @@ pub fn is_interface_call(cmd: u32) -> bool {
     )
 }
 
-/// An interface call on a socket of `scope`; `ENOTTY` for any other call.
-pub fn ioctl(cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
+/// An interface call on a socket of `scope` in `net`; `ENOTTY` for any other
+/// call.
+pub fn ioctl(net: &Net, cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
     let ipv4 = matches!(
         cmd,
         SIOCADDRT
@@ -105,13 +106,13 @@ pub fn ioctl(cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
         return Err(Errno::ENOTTY);
     }
     match cmd {
-        SIOCGIFCONF => return list(arg),
-        SIOCADDRT | SIOCDELRT => return route(cmd, arg),
+        SIOCGIFCONF => return list(net, arg),
+        SIOCADDRT | SIOCDELRT => return route(net, cmd, arg),
         _ => {}
     }
     let mut request = [0u8; IFREQ];
     uaccess::copy_from_user(arg, &mut request)?;
-    let config = config::config();
+    let config = net.config();
     if cmd == SIOCGIFNAME {
         let index = i32::from_ne_bytes(word(&request));
         let link = u32::try_from(index)
@@ -136,19 +137,19 @@ pub fn ioctl(cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
             value[..2].copy_from_slice(&(link.all_flags() as u16).to_ne_bytes());
         }
         SIOCSIFFLAGS => {
-            require(Capability::NetAdmin)?;
+            net.require(Capability::NetAdmin)?;
             let wanted = u32::from(u16::from_ne_bytes([value[0], value[1]]));
             let flags = (wanted & flags::SETTABLE) | (link.flags & !flags::SETTABLE);
-            config::change(|draft| draft.set_flags(index, flags))?;
+            net.change(|draft| draft.set_flags(index, flags))?;
             return Ok(0);
         }
         SIOCGIFINDEX => value[..4].copy_from_slice(&(index as i32).to_ne_bytes()),
         SIOCGIFMTU => value[..4].copy_from_slice(&(link.mtu as i32).to_ne_bytes()),
         SIOCSIFMTU => {
-            require(Capability::NetAdmin)?;
+            net.require(Capability::NetAdmin)?;
             let mtu = i32::from_ne_bytes(word(&request));
             let mtu = usize::try_from(mtu).map_err(|_| Errno::EINVAL)?;
-            config::change(|draft| draft.set_mtu(index, mtu))?;
+            net.change(|draft| draft.set_mtu(index, mtu))?;
             return Ok(0);
         }
         SIOCGIFMETRIC => value[..4].fill(0),
@@ -176,9 +177,9 @@ pub fn ioctl(cmd: u32, arg: u64, scope: Scope) -> Result<u64, Errno> {
             write_sockaddr_in(value, shown);
         }
         _ => {
-            require(Capability::NetAdmin)?;
+            net.require(Capability::NetAdmin)?;
             let addr = sockaddr_in(value)?.ok_or(Errno::EINVAL)?;
-            set_address(cmd, &link, label, addr)?;
+            set_address(net, cmd, &link, label, addr)?;
             return Ok(0);
         }
     }
@@ -250,9 +251,15 @@ fn mask_len(mask: Ipv4Addr) -> Option<u8> {
 
 /// `SIOCSIFADDR`, `SIOCSIFNETMASK` and `SIOCSIFBRDADDR`, with the side
 /// effects of Linux's `devinet_ioctl`.
-fn set_address(cmd: u32, link: &Link, label: Name, value: Ipv4Addr) -> Result<(), Errno> {
+fn set_address(
+    net: &Net,
+    cmd: u32,
+    link: &Link,
+    label: Name,
+    value: Ipv4Addr,
+) -> Result<(), Errno> {
     let index = link.index();
-    config::change(|draft| {
+    net.change(|draft| {
         let existing = labelled(draft.config(), index, label, None);
         let next = match (cmd, existing) {
             (SIOCSIFADDR, existing) => {
@@ -300,10 +307,10 @@ fn set_address(cmd: u32, link: &Link, label: Name, value: Ipv4Addr) -> Result<()
 
 /// `SIOCGIFCONF`: an entry for each IPv4 address, named by its label; with
 /// no buffer, the length the list needs.
-fn list(arg: u64) -> Result<u64, Errno> {
+fn list(net: &Net, arg: u64) -> Result<u64, Errno> {
     let length: i32 = uaccess::read(arg)?;
     let buffer: u64 = uaccess::read(arg + 8)?;
-    let config = config::config();
+    let config = net.config();
     let entries: Vec<[u8; IFREQ]> = config
         .addresses
         .iter()
@@ -343,8 +350,8 @@ fn rt_address(bytes: &[u8]) -> Result<Ipv4Addr, Errno> {
 
 /// `SIOCADDRT` and `SIOCDELRT` with a `struct rtentry`, as Linux's
 /// `ip_rt_ioctl` takes them: a route of the main table, `proto boot`.
-fn route(cmd: u32, arg: u64) -> Result<u64, Errno> {
-    require(Capability::NetAdmin)?;
+fn route(net: &Net, cmd: u32, arg: u64) -> Result<u64, Errno> {
+    net.require(Capability::NetAdmin)?;
     let mut entry = [0u8; RTENTRY];
     uaccess::copy_from_user(arg, &mut entry)?;
     let flags = u16::from_ne_bytes([entry[56], entry[57]]);
@@ -361,7 +368,7 @@ fn route(cmd: u32, arg: u64) -> Result<u64, Errno> {
     let metric = u16::from_ne_bytes([entry[80], entry[81]]);
     let metric = u32::from(metric).saturating_sub(1);
     let device = u64::from_ne_bytes(entry[88..96].try_into().expect("8 bytes"));
-    let config = config::config();
+    let config = net.config();
     let (oif, prefsrc) = if device != 0 {
         let mut name = [0u8; NAME_SIZE - 1];
         uaccess::copy_from_user(device, &mut name)?;
@@ -394,7 +401,7 @@ fn route(cmd: u32, arg: u64) -> Result<u64, Errno> {
         selector.oif = (oif != 0).then_some(oif);
         selector.gateway = gateway;
         selector.metric = (metric != 0).then_some(metric);
-        config::change(|draft| draft.delete_route(&selector))?;
+        net.change(|draft| draft.delete_route(&selector))?;
         return Ok(0);
     }
     if flags & RTF_GATEWAY != 0 && gateway.is_none() {
@@ -444,6 +451,6 @@ fn route(cmd: u32, arg: u64) -> Result<u64, Errno> {
         replace: false,
         append: false,
     };
-    config::change(|draft| draft.add_route(route, insert))?;
+    net.change(|draft| draft.add_route(route, insert))?;
     Ok(0)
 }

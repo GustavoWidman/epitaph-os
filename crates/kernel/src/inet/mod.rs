@@ -45,6 +45,7 @@ use spin::Once;
 use vfs::{AnonymousInode, Dev, OpenFile};
 
 use crate::{
+    namespace::Net,
     netdev::{self, Config, Count, Direction, Kind, LOOPBACK},
     percpu::{self, MAX_CPUS},
     random,
@@ -129,6 +130,25 @@ impl Default for Common {
     }
 }
 
+/// What a network namespace has of the sockets and between them.
+#[derive(Default)]
+pub struct Tables {
+    /// The TCP sockets by their ports, and the connections.
+    pub tcp: ports::Ports<tcp::TcpSocket>,
+    pub connections: tcp::Connections,
+    pub udp: ports::Ports<udp::UdpSocket>,
+    pub raw: icmp::RawSockets,
+    pub range: ports::Range,
+    reassembler: IrqSpinLock<Reassembler>,
+}
+
+/// Resets what closed sockets left in `net`, whose last hold went.
+pub fn end(net: &Net) {
+    for connection in net.inet.connections.all() {
+        connection.abort();
+    }
+}
+
 /// The stack's clock.
 pub fn now() -> net::Instant {
     net::Instant(crate::time::now().as_nanos())
@@ -137,11 +157,6 @@ pub fn now() -> net::Instant {
 /// The kernel's instant for one of the stack's.
 pub fn kernel_instant(at: net::Instant) -> crate::time::Instant {
     crate::time::Instant::from_nanos(at.nanos())
-}
-
-/// Whether `address` is one of this machine's.
-pub fn is_local(address: IpAddr) -> bool {
-    netdev::config().is_local(address)
 }
 
 /// Where packets to a destination go.
@@ -170,8 +185,8 @@ impl Path {
 
 /// Where packets to `dst` go, through interface `device` unless zero;
 /// `ENETUNREACH` without a route.
-pub fn path(dst: IpAddr, device: u32) -> Result<Path, Errno> {
-    let config = netdev::config();
+pub fn path(net: &Net, dst: IpAddr, device: u32) -> Result<Path, Errno> {
+    let config = net.config();
     let path = config.path(dst, device).ok_or(Errno::ENETUNREACH)?;
     let offloads = (!path.local)
         .then(|| config.link(path.route.oif))
@@ -204,8 +219,8 @@ const SOFTWARE_SEGMENT_LIMIT: usize = 0;
 
 /// The source address for traffic to `dst` through `device` unless zero:
 /// `ENETUNREACH` without a route.
-pub fn source_for(dst: IpAddr, device: u32) -> Result<IpAddr, Errno> {
-    netdev::config()
+pub fn source_for(net: &Net, dst: IpAddr, device: u32) -> Result<IpAddr, Errno> {
+    net.config()
         .source_for(dst, device)
         .ok_or(Errno::ENETUNREACH)
 }
@@ -226,8 +241,8 @@ pub fn destination(dst: SocketAddr) -> SocketAddr {
 
 /// Whether an address may be bound: the wildcard or one of this
 /// machine's.
-pub fn bindable(address: IpAddr) -> bool {
-    address.is_unspecified() || is_local(address)
+pub fn bindable(net: &Net, address: IpAddr) -> bool {
+    address.is_unspecified() || net.is_local(address)
 }
 
 /// A secret for sequence numbers and port choices, chosen at first use.
@@ -273,13 +288,16 @@ const SPARE_ROOM: usize = 64;
 
 /// Packets a call sends, delivered by [`Queue::flush`] once the call holds
 /// no socket lock, each with the interface its socket is bound to.
-pub struct Queue {
+pub struct Queue<'a> {
+    /// Where they are sent and arrive.
+    pub net: &'a Net,
     packets: VecDeque<(Packet, u32)>,
 }
 
-impl Queue {
-    pub fn new() -> Queue {
+impl<'a> Queue<'a> {
+    pub fn new(net: &'a Net) -> Queue<'a> {
         Queue {
+            net,
             packets: core::mem::take(&mut *SPARE[percpu::this().id].lock()),
         }
     }
@@ -291,7 +309,7 @@ impl Queue {
 
     /// The queue as the output of a connection whose socket is bound to
     /// interface `device`, zero for none.
-    pub fn via(&mut self, device: u32) -> Via<'_> {
+    pub fn via(&mut self, device: u32) -> Via<'_, 'a> {
         Via {
             queue: self,
             device,
@@ -303,7 +321,7 @@ impl Queue {
     pub fn flush(mut self) {
         let mut config = None;
         while let Some((packet, device)) = self.packets.pop_front() {
-            let config = config.get_or_insert_with(netdev::config);
+            let config = config.get_or_insert_with(|| self.net.config());
             output(config, packet, device, &mut self);
         }
         if self.packets.capacity() <= SPARE_ROOM {
@@ -315,25 +333,19 @@ impl Queue {
     }
 }
 
-impl Default for Queue {
-    fn default() -> Queue {
-        Queue::new()
-    }
-}
-
-impl net::tcp::Output for Queue {
+impl net::tcp::Output for Queue<'_> {
     fn send(&mut self, packet: Packet) {
         self.send_via(packet, 0);
     }
 }
 
 /// A [`Queue`] whose packets go through one interface.
-pub struct Via<'a> {
-    queue: &'a mut Queue,
+pub struct Via<'a, 'net> {
+    queue: &'a mut Queue<'net>,
     device: u32,
 }
 
-impl net::tcp::Output for Via<'_> {
+impl net::tcp::Output for Via<'_, '_> {
     fn send(&mut self, packet: Packet) {
         self.queue.send_via(packet, self.device);
     }
@@ -395,7 +407,7 @@ fn loopback(config: &Config, packet: Packet, out: &mut Queue) {
     let length = packet.len();
     lo.interface.count(Count::Sent(length));
     lo.interface.count(Count::Received(length));
-    if netdev::packet::watched() {
+    if out.net.packets.watched() {
         let header = Header {
             dst: Mac::ZERO,
             src: Mac::ZERO,
@@ -410,13 +422,11 @@ fn loopback(config: &Config, packet: Packet, out: &mut Queue) {
 
 /// A packet an interface received, delivered to the sockets it is for,
 /// with what they answer sent along.
-pub fn receive(config: &Config, packet: Packet, interface: u32) {
-    let mut out = Queue::new();
+pub fn receive(net: &Net, config: &Config, packet: Packet, interface: u32) {
+    let mut out = Queue::new(net);
     input(config, packet, interface, &mut out);
     out.flush();
 }
-
-static REASSEMBLER: IrqSpinLock<Reassembler> = IrqSpinLock::new(Reassembler::new());
 
 /// A packet arriving on interface `index`. IP forwarding is off, so a
 /// packet for another machine is dropped; broadcast and multicast reach
@@ -430,7 +440,9 @@ fn input(config: &Config, packet: Packet, index: u32, out: &mut Queue) {
     let datagram = match ip::parse(packet) {
         Ok(Parsed::Datagram(datagram)) => datagram,
         Ok(Parsed::Fragment(header, packet)) => {
-            let whole = REASSEMBLER.lock().insert(now(), header, &packet);
+            let mut reassembler = out.net.inet.reassembler.lock();
+            let whole = reassembler.insert(now(), header, &packet);
+            drop(reassembler);
             if let Ok(Some(whole)) = whole {
                 input(config, whole, index, out);
             }
@@ -484,7 +496,7 @@ fn dispatch(datagram: &Datagram, index: u32, out: &mut Queue) {
         ip::UDP => udp::input(datagram, index, out),
         ip::ICMP | ip::ICMPV6 => icmp::input(datagram, index, out),
         protocol => {
-            if !icmp::deliver_raw(datagram, protocol, index) {
+            if !icmp::deliver_raw(out.net, datagram, protocol, index) {
                 icmp::unreachable(datagram, icmp::Unreachable::Protocol, out);
             }
         }
@@ -507,6 +519,14 @@ impl Socket {
             return Some(Socket::Udp(socket));
         }
         file.ops_as::<icmp::RawSocket>().map(Socket::Raw)
+    }
+
+    pub fn net(&self) -> &Net {
+        match self {
+            Socket::Tcp(socket) => &socket.net,
+            Socket::Udp(socket) => &socket.net,
+            Socket::Raw(socket) => &socket.net,
+        }
     }
 
     pub fn family(&self) -> Family {

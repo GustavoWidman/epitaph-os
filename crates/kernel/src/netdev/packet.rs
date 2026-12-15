@@ -28,7 +28,7 @@ use net::{
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
 use super::{
-    config::{self, Change, Config, Link, Membership},
+    config::{Change, Config, Link, Membership},
     ethernet as link_layer, ioctl,
     socket::{self, Control, LinkSocket, Received, Settings, OVERHEAD, READABLE, WRITABLE},
     Direction, Interface, Kind,
@@ -38,8 +38,8 @@ use crate::{
         filter::{Filter, Seen},
         next_inode, socket_inode,
     },
+    namespace::{Net, NetNs},
     poll::Head,
-    process::require,
     sync::{IrqSpinLock, Mutex, Published},
     uaccess,
 };
@@ -113,28 +113,33 @@ impl Hook {
     }
 }
 
-/// The hook of every open socket.
-static HOOKS: Published<Vec<Hook>> = Published::new();
-/// How many of them are active.
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-
-fn change_hooks<T>(change: impl FnOnce(&mut Vec<Hook>) -> T) -> T {
-    let mut published = HOOKS.lock();
-    let mut hooks = published
-        .current()
-        .map(|hooks| Vec::clone(hooks))
-        .unwrap_or_default();
-    let result = change(&mut hooks);
-    let active = hooks.iter().filter(|hook| hook.active()).count();
-    published.publish(hooks);
-    ACTIVE.store(active, Ordering::Relaxed);
-    result
+/// The hook of every open socket of a network namespace.
+#[derive(Default)]
+pub struct Hooks {
+    published: Published<Vec<Hook>>,
+    /// How many of them are active.
+    active: AtomicUsize,
 }
 
-/// Whether a socket is bound that may take a frame.
-#[inline]
-pub fn watched() -> bool {
-    ACTIVE.load(Ordering::Relaxed) != 0
+impl Hooks {
+    fn change<T>(&self, change: impl FnOnce(&mut Vec<Hook>) -> T) -> T {
+        let mut published = self.published.lock();
+        let mut hooks = published
+            .current()
+            .map(|hooks| Vec::clone(hooks))
+            .unwrap_or_default();
+        let result = change(&mut hooks);
+        let active = hooks.iter().filter(|hook| hook.active()).count();
+        published.publish(hooks);
+        self.active.store(active, Ordering::Relaxed);
+        result
+    }
+
+    /// Whether a socket is bound that may take a frame.
+    #[inline]
+    pub fn watched(&self) -> bool {
+        self.active.load(Ordering::Relaxed) != 0
+    }
 }
 
 /// Every frame an interface receives or sends passes here, with its
@@ -142,7 +147,7 @@ pub fn watched() -> bool {
 /// the packet path, in interrupt context, so it does not block.
 #[inline]
 pub fn tap(interface: &Interface, header: &Header, packet: &Packet, direction: Direction) {
-    if watched() {
+    if interface.net.packets.watched() {
         deliver(interface, header, packet, direction, None);
     }
 }
@@ -166,7 +171,7 @@ fn deliver(
     direction: Direction,
     sender: Option<&PacketSocket>,
 ) {
-    let Some(hooks) = HOOKS.get() else {
+    let Some(hooks) = interface.net.packets.published.get() else {
         return;
     };
     let protocol = protocol_of(header, packet);
@@ -292,9 +297,9 @@ impl Member {
         }
     }
 
-    fn ask(&self, more: bool) -> Result<(), Errno> {
+    fn ask(&self, net: &Net, more: bool) -> Result<(), Errno> {
         match self.membership() {
-            Some(membership) => config::change(|draft| draft.ask(self.ifindex, membership, more)),
+            Some(membership) => net.change(|draft| draft.ask(self.ifindex, membership, more)),
             None => Ok(()),
         }
     }
@@ -313,6 +318,7 @@ struct State {
 }
 
 pub struct PacketSocket {
+    net: NetNs,
     /// `SOCK_RAW`: frames come and go with their link header.
     raw: bool,
     state: IrqSpinLock<State>,
@@ -324,15 +330,17 @@ pub struct PacketSocket {
 
 impl PacketSocket {
     /// A socket of `kind` for `protocol`, in host order, on every
-    /// interface.
+    /// interface of the caller's network namespace.
     pub fn new(kind: u32, protocol: u16) -> Result<Arc<PacketSocket>, Errno> {
-        require(Capability::NetRaw)?;
+        let net = Net::current();
+        net.require(Capability::NetRaw)?;
         let raw = match kind {
             SOCK_RAW => true,
             SOCK_DGRAM => false,
             _ => return Err(Errno::ESOCKTNOSUPPORT),
         };
         let socket = Arc::new(PacketSocket {
+            net,
             raw,
             state: IrqSpinLock::new(State::default()),
             members: Mutex::new(Vec::new()),
@@ -347,7 +355,7 @@ impl PacketSocket {
             ignore_outgoing: false,
             filter: Filter::default(),
         };
-        change_hooks(|hooks| hooks.push(hook));
+        socket.net.packets.change(|hooks| hooks.push(hook));
         Ok(socket)
     }
 
@@ -357,14 +365,15 @@ impl PacketSocket {
 
     /// The socket's hook; `None` once it is closed.
     fn hook(&self) -> Option<Hook> {
-        HOOKS.get()?.iter().find(|hook| self.is(hook)).cloned()
+        let hooks = self.net.packets.published.get()?;
+        hooks.iter().find(|hook| self.is(hook)).cloned()
     }
 
     fn change_hook<T>(
         &self,
         change: impl FnOnce(&mut Hook) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
-        change_hooks(|hooks| {
+        self.net.packets.change(|hooks| {
             let hook = hooks.iter_mut().find(|hook| self.is(hook));
             change(hook.ok_or(Errno::EBADF)?)
         })
@@ -373,9 +382,10 @@ impl PacketSocket {
     /// Takes the socket off every interface and gives back what it asked
     /// them for.
     pub fn close(&self) {
-        change_hooks(|hooks| hooks.retain(|hook| !self.is(hook)));
+        let hooks = &self.net.packets;
+        hooks.change(|hooks| hooks.retain(|hook| !self.is(hook)));
         for (member, _) in core::mem::take(&mut *self.members.lock()) {
-            let _ = member.ask(false);
+            let _ = member.ask(&self.net, false);
         }
     }
 
@@ -443,20 +453,20 @@ impl PacketSocket {
                 members[at].1 = members[at].1.checked_add(1).ok_or(Errno::EOVERFLOW)?;
             }
             (true, None) => {
-                let config = config::config();
+                let config = self.net.config();
                 config.link(member.ifindex).ok_or(Errno::ENODEV)?;
                 let len = usize::from(len);
                 let addressed = matches!(kind, PACKET_MR_MULTICAST | PACKET_MR_UNICAST);
                 if len > MAC_LEN || (addressed && len != MAC_LEN) {
                     return Err(Errno::EINVAL);
                 }
-                member.ask(true)?;
+                member.ask(&self.net, true)?;
                 members.push((member, 1));
             }
             (false, Some(at)) if members[at].1 > 1 => members[at].1 -= 1,
             (false, Some(at)) => {
                 members.remove(at);
-                member.ask(false)?;
+                member.ask(&self.net, false)?;
             }
             // Linux does not say that there was nothing to drop.
             (false, None) => {}
@@ -467,7 +477,7 @@ impl PacketSocket {
 
 /// Takes sockets off a link that went down, which tells them, and puts them
 /// back on one that came up. It runs under the configuration's writer lock.
-pub(super) fn links_changed(config: &Config, changes: &[Change]) {
+pub(super) fn links_changed(net: &Net, config: &Config, changes: &[Change]) {
     let changed = |hook: &Hook| {
         if !changes.contains(&Change::Link(hook.ifindex)) {
             return false;
@@ -477,10 +487,11 @@ pub(super) fn links_changed(config: &Config, changes: &[Change]) {
             false => hook.active(),
         }
     };
-    if !HOOKS.get().is_some_and(|hooks| hooks.iter().any(changed)) {
+    let hooks = net.packets.published.get();
+    if !hooks.is_some_and(|hooks| hooks.iter().any(changed)) {
         return;
     }
-    let down = change_hooks(|hooks| {
+    let down = net.packets.change(|hooks| {
         let mut down = Vec::new();
         for hook in hooks.iter_mut().filter(|hook| changed(hook)) {
             hook.running = !hook.running;
@@ -496,6 +507,10 @@ pub(super) fn links_changed(config: &Config, changes: &[Change]) {
 }
 
 impl LinkSocket for PacketSocket {
+    fn net(&self) -> &Net {
+        &self.net
+    }
+
     fn domain(&self) -> u32 {
         AF_PACKET
     }
@@ -545,7 +560,7 @@ impl LinkSocket for PacketSocket {
         let down = self.change_hook(|hook| {
             // Read under the hooks' lock: a link going down takes it after
             // it shows in the configuration, and finds this hook.
-            let config = config::config();
+            let config = self.net.config();
             let up = match ifindex {
                 0 => true,
                 index => config.link(index).ok_or(Errno::ENODEV)?.is_up(),
@@ -577,7 +592,7 @@ impl LinkSocket for PacketSocket {
         let (protocol, ifindex) = self
             .hook()
             .map_or((0, 0), |hook| (hook.protocol, hook.ifindex));
-        let config = config::config();
+        let config = self.net.config();
         let Some(link) = config.link(ifindex) else {
             return address(protocol, None, 0, Mac::ZERO)[..ADDRESS_AT].to_vec();
         };
@@ -612,7 +627,7 @@ impl LinkSocket for PacketSocket {
                 )
             }
         };
-        let config = config::config();
+        let config = self.net.config();
         let link = config.link(ifindex).ok_or(Errno::ENXIO)?;
         if !link.is_up() {
             return Err(Errno::ENETDOWN);
@@ -771,7 +786,7 @@ impl FileOps for PacketSocket {
             }
             // `SIOCOUTQ`: a frame sent is gone at once.
             Ioctl::TIOCOUTQ => 0,
-            _ => return ioctl::ioctl(cmd, arg, ioctl::Scope::Inet),
+            _ => return ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Inet),
         };
         uaccess::write(arg, &(value as i32))?;
         Ok(0)

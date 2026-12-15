@@ -7,6 +7,7 @@
 //! capability over its owner.
 
 mod cgroup;
+mod net;
 mod origin;
 mod pid;
 mod time;
@@ -21,6 +22,7 @@ use vfs::{FsContext, MountNs, Path};
 
 pub use self::{
     cgroup::CgroupNs,
+    net::{Net, NetNs},
     origin::Origin,
     pid::{Identity, PidNs},
     time::{Clock, TimeNs},
@@ -37,6 +39,7 @@ pub struct Namespaces {
     pub uts: Arc<UtsNs>,
     pub ipc: Arc<ipc::Namespace>,
     pub cgroup: Arc<CgroupNs>,
+    pub net: NetNs,
     pub time: Arc<TimeNs>,
     /// The one its children go into, and it with the next program it runs.
     pub time_for_children: Arc<TimeNs>,
@@ -132,6 +135,7 @@ impl Namespaces {
             uts: UtsNs::initial(),
             ipc: ipc::Namespace::initial(),
             cgroup: CgroupNs::initial(),
+            net: NetNs::INITIAL,
             time_for_children: time.clone(),
             time,
         })

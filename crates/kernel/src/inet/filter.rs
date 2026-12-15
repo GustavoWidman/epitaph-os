@@ -8,8 +8,10 @@ use abi::Errno;
 use bpf::{Ancillary, Data, Program, Size};
 use net::{ip::Datagram, View};
 
-use super::is_local;
-use crate::netdev::{ethernet::ethertype_of, Direction, LOOPBACK};
+use crate::{
+    namespace::Net,
+    netdev::{ethernet::ethertype_of, Direction, LOOPBACK},
+};
 
 /// A socket's filter, and whether `SO_LOCK_FILTER` keeps it.
 #[derive(Clone, Default)]
@@ -54,18 +56,30 @@ impl Filter {
     }
 
     /// `keep` for the bytes in `range` of a `datagram` that arrived on
-    /// interface `index`.
+    /// interface `index` of `net`.
     #[inline]
-    pub fn keep_datagram(&self, datagram: &Datagram, range: Range<usize>, index: u32) -> usize {
+    pub fn keep_datagram(
+        &self,
+        net: &Net,
+        datagram: &Datagram,
+        range: Range<usize>,
+        index: u32,
+    ) -> usize {
         match self.program {
-            Some(_) => self.judge_datagram(datagram, range, index),
+            Some(_) => self.judge_datagram(net, datagram, range, index),
             None => usize::MAX,
         }
     }
 
     #[cold]
-    fn judge_datagram(&self, datagram: &Datagram, range: Range<usize>, index: u32) -> usize {
-        let kind = if index == LOOPBACK || is_local(datagram.dst) {
+    fn judge_datagram(
+        &self,
+        net: &Net,
+        datagram: &Datagram,
+        range: Range<usize>,
+        index: u32,
+    ) -> usize {
+        let kind = if index == LOOPBACK || net.is_local(datagram.dst) {
             Direction::Host
         } else if datagram.dst.is_multicast() {
             Direction::Multicast

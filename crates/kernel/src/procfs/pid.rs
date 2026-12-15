@@ -15,7 +15,7 @@ use super::{
 use crate::{
     cgroup,
     mm::{VirtAddr, PAGE_SIZE},
-    namespace::{self, Namespace, PidNs, TimeNs},
+    namespace::{self, Namespace, NetNs, PidNs, TimeNs},
     pipe,
     process::{self, capable, current, Life, Mm, Pid, Process, Thread},
     sched::{State, Task},
@@ -58,7 +58,7 @@ pub(super) enum Link {
 }
 
 /// The entries of `/proc/<pid>`, in name order.
-fn names(pid: Pid) -> [(&'static str, Node); 26] {
+fn names(pid: Pid) -> [(&'static str, Node); 27] {
     [
         ("cgroup", Node::File(ProcFile::Pid(pid, File::Cgroup))),
         ("cmdline", Node::File(ProcFile::Pid(pid, File::Cmdline))),
@@ -76,6 +76,7 @@ fn names(pid: Pid) -> [(&'static str, Node); 26] {
             "mountstats",
             Node::File(ProcFile::Pid(pid, File::Mountstats)),
         ),
+        ("net", Node::Dir(Dir::Net(pid))),
         ("ns", Node::Dir(Dir::Namespaces(pid))),
         ("oom_score", Node::File(ProcFile::Pid(pid, File::OomScore))),
         (
@@ -131,6 +132,11 @@ fn with_thread<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> R
     let task = leader(&process)?;
     let thread = task.user().ok_or(Errno::ENOENT)?;
     f(&process, thread)
+}
+
+/// The network namespace of the process.
+pub(super) fn net(pid: Pid) -> Result<NetNs> {
+    with_thread(pid, |_, thread| Ok(thread.namespaces().net.clone()))
 }
 
 /// [`with_thread`], for what a process shows only to who may look into

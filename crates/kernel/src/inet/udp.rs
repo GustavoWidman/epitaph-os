@@ -21,16 +21,15 @@ use net::{
 };
 use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
 
-use super::{
-    destination,
-    filter::Filter,
-    next_inode,
-    ports::{Entry, Ports},
-    Common, Family, Queue,
+use super::{destination, filter::Filter, next_inode, ports::Entry, Common, Family, Queue};
+use crate::{
+    namespace::{Net, NetNs},
+    netdev::ioctl,
+    poll::Head,
+    process::signal::Restart,
+    sync::IrqSpinLock,
+    uaccess,
 };
-use crate::{poll::Head, process::signal::Restart, sync::IrqSpinLock, uaccess};
-
-pub static PORTS: Ports<UdpSocket> = Ports::new();
 
 /// Linux's `rmem_default` and `wmem_default`, the buffers a datagram
 /// socket has until `SO_RCVBUF` or `SO_SNDBUF` changes them.
@@ -165,16 +164,18 @@ struct State {
 pub struct UdpSocket {
     me: Weak<UdpSocket>,
     pub family: Family,
+    pub net: NetNs,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
     ino: u64,
 }
 
 impl UdpSocket {
-    pub fn new(family: Family, uid: u32) -> Arc<UdpSocket> {
+    pub fn new(family: Family, uid: u32, net: NetNs) -> Arc<UdpSocket> {
         Arc::new_cyclic(|me| UdpSocket {
             me: me.clone(),
             family,
+            net,
             state: IrqSpinLock::new(State {
                 local: None,
                 remote: None,
@@ -211,7 +212,9 @@ impl UdpSocket {
 
     /// Takes a port for `addr`, an ephemeral one for port 0.
     fn take_port(&self, state: &mut State, addr: SocketAddr) -> Result<(), Errno> {
-        let port = PORTS.bind(self.entry(state, addr), None)?;
+        let tables = &self.net.inet;
+        let entry = self.entry(state, addr);
+        let port = tables.udp.bind(entry, &tables.range, None)?;
         state.local = Some(SocketAddr::new(addr.ip(), port));
         Ok(())
     }
@@ -230,12 +233,13 @@ impl UdpSocket {
         let Some(remote) = remote else {
             state.remote = None;
             if let Some(local) = state.local {
-                let _ = PORTS.update(local.port(), self, |entry| entry.remote = None);
+                let ports = &self.net.inet.udp;
+                let _ = ports.update(local.port(), self, |entry| entry.remote = None);
             }
             return Ok(());
         };
         let remote = destination(remote);
-        let source = super::source_for(remote.ip(), state.options.device)?;
+        let source = super::source_for(&self.net, remote.ip(), state.options.device)?;
         if state.local.is_none() {
             let any = SocketAddr::new(self.family.any(), 0);
             self.take_port(&mut state, any)?;
@@ -248,7 +252,8 @@ impl UdpSocket {
         }
         state.remote = Some(remote);
         state.error = None;
-        PORTS.update(local.port(), self, |entry| entry.remote = Some(remote))
+        let ports = &self.net.inet.udp;
+        ports.update(local.port(), self, |entry| entry.remote = Some(remote))
     }
 
     /// Sends one datagram of `data` to `to`, or to the connected peer.
@@ -276,7 +281,7 @@ impl UdpSocket {
                 return Err(Errno::EMSGSIZE);
             }
             device = state.options.device;
-            let path = super::path(dst.ip(), device)?;
+            let path = super::path(&self.net, dst.ip(), device)?;
             if path.broadcast && !state.options.broadcast {
                 return Err(Errno::EACCES);
             }
@@ -314,7 +319,7 @@ impl UdpSocket {
         }
         .emit(&mut header);
         let packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
-        let mut out = Queue::new();
+        let mut out = Queue::new(&self.net);
         out.send_via(packet, device);
         out.flush();
         Ok(length)
@@ -376,7 +381,7 @@ impl UdpSocket {
             let limit = limit(&state.options);
             let keep = state
                 .filter
-                .keep_datagram(datagram, datagram.upper..end, index);
+                .keep_datagram(&self.net, datagram, datagram.upper..end, index);
             message.data.truncate(keep.saturating_sub(udp::HEADER));
             let queued = keep != 0 && !state.read_shut && state.inbox.push(message, limit);
             if !queued {
@@ -467,7 +472,7 @@ impl UdpSocket {
     fn release(&self) {
         let state = self.state.lock();
         if let Some(local) = state.local {
-            PORTS.remove(local.port(), self);
+            self.net.inet.udp.remove(local.port(), self);
         }
     }
 
@@ -501,17 +506,19 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
         return;
     }
     let from = SocketAddr::new(datagram.src, header.src_port);
-    match PORTS.lookup(header.dst_port, datagram.dst, from, |_| true) {
+    let ports = &out.net.inet.udp;
+    match ports.lookup(header.dst_port, datagram.dst, from, |_| true) {
         Some(socket) => socket.deliver(datagram, index, Message { from, data }),
         None => super::icmp::unreachable(datagram, super::icmp::Unreachable::Port, out),
     }
 }
 
-/// An ICMP error says a datagram from `local` to `remote` was refused.
-pub fn refused(local: SocketAddr, remote: SocketAddr) {
-    let socket = PORTS.lookup(local.port(), local.ip(), remote, |entry| {
-        entry.remote.is_some()
-    });
+/// An ICMP error says a datagram from `local` of `net` to `remote` was
+/// refused.
+pub fn refused(net: &Net, local: SocketAddr, remote: SocketAddr) {
+    let connected = |entry: &Entry<UdpSocket>| entry.remote.is_some();
+    let ports = &net.inet.udp;
+    let socket = ports.lookup(local.port(), local.ip(), remote, connected);
     if let Some(socket) = socket {
         socket.error(Errno::ECONNREFUSED);
     }
@@ -559,7 +566,7 @@ impl FileOps for UdpSocket {
                 uaccess::write(arg, &(next as i32))?;
                 Ok(0)
             }
-            _ => crate::netdev::ioctl::ioctl(cmd, arg, crate::netdev::ioctl::Scope::Inet),
+            _ => ioctl::ioctl(&self.net, cmd, arg, ioctl::Scope::Inet),
         }
     }
 
