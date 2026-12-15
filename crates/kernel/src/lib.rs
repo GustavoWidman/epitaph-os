@@ -150,6 +150,11 @@ fn probe_devices() {
             block::nvme::probe(function);
         }
     }
+    for function in pci::functions() {
+        if netdev::virtio_net::matches(&function) {
+            netdev::virtio_net::probe(function);
+        }
+    }
 }
 
 pub fn panic(info: &PanicInfo<'_>) -> ! {

@@ -172,6 +172,15 @@ impl Transport {
         Ok(accepted)
     }
 
+    /// Has configuration changes interrupt through MSI-X entry `vector`.
+    pub fn set_config_vector(&self, vector: u16) -> Result<(), &'static str> {
+        self.write16(CONFIG_MSIX_VECTOR, vector);
+        if self.read16(CONFIG_MSIX_VECTOR) != vector {
+            return Err("the device refused the configuration's MSI-X vector");
+        }
+        Ok(())
+    }
+
     pub fn queue_count(&self) -> u16 {
         self.read16(NUM_QUEUES)
     }
