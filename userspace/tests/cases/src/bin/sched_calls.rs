@@ -10,6 +10,8 @@ use cases::sched::{policy, priority, set, BATCH, FIFO, IDLE, OTHER, RESET_ON_FOR
 
 const RLIMIT_NICE: u64 = 13;
 const RLIMIT_RTPRIO: u64 = 14;
+const PR_SET_TIMERSLACK: u64 = 29;
+const PR_GET_TIMERSLACK: u64 = 30;
 const NOBODY_THERE: i32 = 1 << 22;
 
 const FLAG_RESET: u64 = 0x01;
@@ -279,6 +281,30 @@ fn inheritance() {
     });
 }
 
+/// What a thread allows its timers to be late, which children begin with.
+fn timer_slack() {
+    let get = || call(Sys::prctl, [PR_GET_TIMERSLACK]);
+    let set_slack = |slack| must(call(Sys::prctl, [PR_SET_TIMERSLACK, slack]), "the slack");
+    expect(get(), Ok(50_000), "the slack to start with");
+    set_slack(70_000);
+    expect(get(), Ok(70_000), "the slack that was set");
+    isolated(|| {
+        expect(get(), Ok(70_000), "a child's");
+        set_slack(1);
+        set_slack(0);
+        expect(get(), Ok(70_000), "the one it began with");
+    });
+    set_slack(0);
+    expect(get(), Ok(50_000), "the first again");
+    set_slack(70_000);
+    must(set(0, FIFO, 1), "sched_setscheduler");
+    expect(get(), Ok(0), "that of a real-time thread");
+    set_slack(70_000);
+    expect(get(), Ok(0), "what it cannot set");
+    must(set(0, OTHER, 0), "sched_setscheduler");
+    expect(get(), Ok(50_000), "that of an ordinary one again");
+}
+
 fn rights() {
     isolated(|| {
         become_user(1234, 1234, &[]);
@@ -383,6 +409,7 @@ fn main() {
         turns,
         attributes,
         inheritance,
+        timer_slack,
         rights,
         io_priorities,
     ];

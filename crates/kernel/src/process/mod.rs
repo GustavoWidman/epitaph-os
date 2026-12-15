@@ -25,6 +25,7 @@ pub(crate) mod membership;
 pub mod pid;
 pub mod seccomp;
 pub mod signal;
+mod slack;
 pub mod timers;
 mod usage;
 mod wait;
@@ -63,6 +64,7 @@ pub use self::membership::Membership;
 use self::seccomp::Seccomp;
 use self::signal::Pending;
 pub use self::signal::Restart;
+use self::slack::TimerSlack;
 use self::timers::Timers;
 use self::usage::FaultCounter;
 pub use self::usage::{Events, Usage};
@@ -919,6 +921,7 @@ pub struct Thread {
     vfork: IrqSpinLock<Option<Arc<Completion>>>,
     /// What `set_mempolicy` set, as `syscall::numa` packs it.
     pub policy: AtomicU64,
+    pub timer_slack: TimerSlack,
     /// Made when a pidfd first names the thread.
     end: IrqSpinLock<Option<Arc<ThreadEnd>>>,
     /// The CPU time the thread was last said to have spent.
@@ -968,6 +971,7 @@ impl Thread {
             robust_list: AtomicU64::new(0),
             vfork: IrqSpinLock::new(None),
             policy: AtomicU64::new(0),
+            timer_slack: TimerSlack::new(),
             end: IrqSpinLock::new(None),
             shown_time: IrqSpinLock::new(Split::default()),
             faults: FaultCounter::new(),
