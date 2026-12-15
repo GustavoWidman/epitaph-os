@@ -37,7 +37,9 @@ impl Init {
                 }
             }
             Action::Release { name, directories } => self.release(&name, &directories),
-            Action::Listen { unit, name, socket } => {
+            Action::Listen {
+                unit, name, socket, ..
+            } => {
                 let result = match sockets::listen(name.as_str(), &socket) {
                     Ok(open) => {
                         let tokens = Vec::new();

@@ -358,6 +358,7 @@ impl Service {
                 self.fd_store_max = number(value, 0, i32::MAX)? as u32;
             }
             "NonBlocking" => self.non_blocking = flag(value)?,
+            "RootDirectoryStartOnly" => self.exec.sandbox.root_start_only = flag(value)?,
             "PermissionsStartOnly" => {
                 if flag(value)? {
                     return Ok(Outcome::NotApplied);
@@ -402,6 +403,10 @@ impl Service {
                     "more than one ExecStart=, which only Type=oneshot allows".to_string(),
                 );
             }
+        }
+        if self.kind == Type::Forking && self.exec.sandbox.private_pids {
+            // The main process would not be the first of the namespace.
+            return Some("Type=forking with PrivatePIDs=".to_string());
         }
         if self.kind == Type::Oneshot
             && matches!(self.restart, Restart::Always | Restart::OnSuccess)

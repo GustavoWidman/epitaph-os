@@ -6,6 +6,7 @@
 
 pub mod exec;
 pub mod resources;
+pub mod sandbox;
 pub mod service;
 pub mod socket;
 pub mod trigger;
@@ -41,6 +42,8 @@ pub enum Dep {
     Triggers,
     PropagatesReloadTo,
     PropagatesStopTo,
+    /// Is its own inverse.
+    JoinsNamespaceOf,
 
     RequiredBy,
     RequisiteOf,
@@ -57,7 +60,7 @@ pub enum Dep {
 }
 
 impl Dep {
-    pub const ALL: [Dep; 26] = [
+    pub const ALL: [Dep; 27] = [
         Dep::Requires,
         Dep::Requisite,
         Dep::Wants,
@@ -72,6 +75,7 @@ impl Dep {
         Dep::Triggers,
         Dep::PropagatesReloadTo,
         Dep::PropagatesStopTo,
+        Dep::JoinsNamespaceOf,
         Dep::RequiredBy,
         Dep::RequisiteOf,
         Dep::WantedBy,
@@ -102,6 +106,7 @@ impl Dep {
             Dep::Triggers => Dep::TriggeredBy,
             Dep::PropagatesReloadTo => Dep::ReloadPropagatedFrom,
             Dep::PropagatesStopTo => Dep::StopPropagatedFrom,
+            Dep::JoinsNamespaceOf => Dep::JoinsNamespaceOf,
             Dep::RequiredBy => Dep::Requires,
             Dep::RequisiteOf => Dep::Requisite,
             Dep::WantedBy => Dep::Wants,
@@ -135,6 +140,7 @@ impl Dep {
             Dep::Triggers => "Triggers",
             Dep::PropagatesReloadTo => "PropagatesReloadTo",
             Dep::PropagatesStopTo => "PropagatesStopTo",
+            Dep::JoinsNamespaceOf => "JoinsNamespaceOf",
             Dep::RequiredBy => "RequiredBy",
             Dep::RequisiteOf => "RequisiteOf",
             Dep::WantedBy => "WantedBy",
@@ -159,7 +165,7 @@ impl Dep {
             "BindTo" => return Some(Dep::BindsTo),
             // The inverses with no setting of their own are what `[Install]`
             // makes links for.
-            _ if Dep::ALL[14..].iter().any(|dep| dep.as_str() == key) => return None,
+            _ if Dep::ALL[15..].iter().any(|dep| dep.as_str() == key) => return None,
             "Triggers" => return None,
             _ => {}
         }
@@ -384,7 +390,7 @@ pub(crate) enum Outcome {
 /// The settings that decide whose rights a service runs with. A value of
 /// theirs that cannot be read keeps the unit from loading, where any other
 /// setting's is skipped.
-const FAIL_CLOSED: [&str; 9] = [
+const FAIL_CLOSED: [&str; 10] = [
     "User",
     "Group",
     "SupplementaryGroups",
@@ -392,6 +398,7 @@ const FAIL_CLOSED: [&str; 9] = [
     "CapabilityBoundingSet",
     "AmbientCapabilities",
     "NoNewPrivileges",
+    "RootDirectory",
     "SystemCallErrorNumber",
     "SystemCallFilter",
 ];
@@ -646,7 +653,6 @@ impl Unit {
             | "DebugInvocation"
             | "FailureActionExitStatus"
             | "JobTimeoutRebootArgument"
-            | "JoinsNamespaceOf"
             | "OnSuccessJobMode"
             | "RebootArgument"
             | "SuccessActionExitStatus" => return Ok(Outcome::NotApplied),
@@ -709,13 +715,32 @@ impl Unit {
         if self.load != Load::Loaded {
             return;
         }
-        match &mut self.body {
-            Body::Service(service) => service.exec.settle_streams(),
-            Body::Socket(socket) => socket.exec.settle_streams(),
-            _ => {}
+        let var = |path: &String| path == "/var" || path.starts_with("/var/");
+        let var_mounted = self.requires_mounts_for.iter().any(var)
+            || self.wants_mounts_for.iter().any(var)
+            || self
+                .deps(Dep::After)
+                .iter()
+                .any(|name| name.as_str() == "var.mount");
+        let exec = match &mut self.body {
+            Body::Service(service) => Some(&mut service.exec),
+            Body::Socket(socket) => Some(&mut socket.exec),
+            _ => None,
+        };
+        if let Some(exec) = exec {
+            exec.settle_streams();
+            exec.settle_scheduling();
+            exec.settle_sandbox(self.default_dependencies, var_mounted);
         }
+        let is_service = matches!(self.body, Body::Service(_));
+        let contradiction = match &self.body {
+            Body::Service(service) => service.exec.contradiction(is_service),
+            Body::Socket(socket) => socket.exec.contradiction(is_service),
+            _ => None,
+        };
         let name = &self.name;
         let problem = match &mut self.body {
+            _ if contradiction.is_some() => contradiction,
             Body::Service(service) => service.check(self.success_action),
             Body::Socket(socket) => socket.check(),
             Body::Timer(timer) => timer.check(),

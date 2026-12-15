@@ -384,7 +384,7 @@ fn system() -> World {
         (
             "web.service",
             "[Unit]\nDescription=The Web\nWants=side.service\n\
-             [Service]\nType=notify\nExecStart=/daemon -x\nPrivateTmp=yes\n",
+             [Service]\nType=notify\nExecStart=/daemon -x\nPrivateBPF=yes\n",
         ),
         ("side.service", "[Service]\nExecStart=/daemon\n"),
         ("bad.service", "[Service]\nType=oneshot\nExecStart=/false\n"),
@@ -496,7 +496,7 @@ fn status_tells_what_a_unit_is_doing() {
                   Active: active (running) since {since}; 1min 30s ago\n   \
                 Main PID: 100 (daemon)\n     \
                   Status: \"serving\"\n\
-             Not applied: PrivateTmp\n      \
+             Not applied: PrivateBPF\n      \
                    Tasks: 3 (limit: 4915)\n     \
                   Memory: 5.0M (peak: 6.1M)\n        \
                      CPU: 1s 234ms\n     \

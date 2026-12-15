@@ -128,6 +128,10 @@ pub struct Spawn {
     pub notify: bool,
     /// Report [`Event::Executed`] once its program runs.
     pub report_exec: bool,
+    /// Whether it runs in `RootDirectory=`.
+    pub rooted: bool,
+    /// The units whose private namespaces and directories it may share.
+    pub joins: Vec<Name>,
 }
 
 /// Which of a unit's processes a signal is for.
@@ -173,6 +177,8 @@ pub enum Action {
         unit: UnitId,
         name: Name,
         socket: Box<Socket>,
+        /// As [`Spawn::joins`].
+        joins: Vec<Name>,
     },
     /// Report [`Event::Ready`] when a listening socket of the unit is
     /// readable, until told to stop.
@@ -1317,7 +1323,24 @@ impl<F: Files> Manager<F> {
             non_blocking: with.non_blocking,
             notify: with.notify,
             report_exec: with.report_exec,
+            rooted: with.rooted,
+            joins: self.joins(unit),
         })));
+    }
+
+    /// The units `unit` is tied to with `JoinsNamespaceOf=`, over others too.
+    fn joins(&self, unit: UnitId) -> Vec<Name> {
+        let mut tied = vec![unit];
+        let mut next = 0;
+        while next < tied.len() {
+            for &other in self.edges(tied[next], Dep::JoinsNamespaceOf) {
+                if !tied.contains(&other) {
+                    tied.push(other);
+                }
+            }
+            next += 1;
+        }
+        tied[1..].iter().map(|&unit| self.name(unit)).collect()
     }
 
     fn spawned(&mut self, unit: UnitId, role: Role, pid: Result<Pid, String>) {
@@ -1341,12 +1364,13 @@ impl<F: Files> Manager<F> {
             Preserve::Yes => true,
             Preserve::Restart => restarting,
         };
-        let runtime = &exec.directories[0].names;
+        let runtime = &exec.directories[0].list;
         let directories = match keep {
             true => Vec::new(),
             false => runtime
                 .iter()
-                .map(|(name, _)| (DirectoryKind::Runtime, name.clone()))
+                .flat_map(|directory| directory.links.iter().chain([&directory.path]))
+                .map(|path| (DirectoryKind::Runtime, path.clone()))
                 .collect(),
         };
         let name = self.name(unit);
@@ -1365,7 +1389,6 @@ impl Unit {
 }
 
 /// What a process gets beyond its unit's settings.
-#[derive(Default)]
 struct SpawnWith {
     environment: Vec<(String, String)>,
     sockets: Vec<Name>,
@@ -1373,6 +1396,21 @@ struct SpawnWith {
     non_blocking: bool,
     notify: bool,
     report_exec: bool,
+    rooted: bool,
+}
+
+impl Default for SpawnWith {
+    fn default() -> SpawnWith {
+        SpawnWith {
+            environment: Vec::new(),
+            sockets: Vec::new(),
+            connection: None,
+            non_blocking: false,
+            notify: false,
+            report_exec: false,
+            rooted: true,
+        }
+    }
 }
 
 /// How often the manager starts or stops a unit for the sake of others.

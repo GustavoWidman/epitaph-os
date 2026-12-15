@@ -77,6 +77,20 @@ pub fn span(text: &str) -> Option<Usec> {
     Some(total)
 }
 
+/// A time span in nanoseconds, which a bare number counts.
+pub fn nanoseconds(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let bare = text
+        .strip_suffix("nsec")
+        .or(text.strip_suffix("ns"))
+        .unwrap_or(text)
+        .trim_end();
+    match bare.parse() {
+        Ok(number) => Some(number),
+        Err(_) => span(text)?.checked_mul(1000),
+    }
+}
+
 /// A span as systemd prints it: `1min 30s`, `500ms`, `infinity`.
 pub fn format_span(span: Usec) -> String {
     if span == INFINITY {
