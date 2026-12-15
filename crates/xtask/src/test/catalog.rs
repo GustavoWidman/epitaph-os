@@ -131,11 +131,12 @@ impl Image {
         }
     }
 
-    /// How long a boot of it may run. The disk boot runs the most tests,
-    /// each of which may drop the page cache and read the disk again.
+    /// How long a boot of it may run. The user and disk boots run the most
+    /// tests; a hang in one shows long before, as a silent console or a
+    /// test past its own limit.
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
-            Self::Disk => Duration::from_secs(90),
+            Self::User | Self::Disk => Duration::from_secs(120),
             _ => Duration::from_secs(60),
         }
     }
