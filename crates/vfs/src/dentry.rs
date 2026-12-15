@@ -25,10 +25,13 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::inode::same_inode;
-use crate::{Inode, Result};
+use crate::{FileType, Inode, Result};
 
 pub(crate) struct Dentry {
     inode: Arc<dyn Inode>,
+    /// The inode's type, which never changes: a walk asks for it at every
+    /// component.
+    file_type: FileType,
     link: Mutex<Link>,
     children: Mutex<BTreeMap<Vec<u8>, Weak<Dentry>>>,
     unlinked: AtomicBool,
@@ -101,6 +104,7 @@ impl Dentry {
 
     fn new(name: Vec<u8>, parent: Option<Arc<Dentry>>, inode: Arc<dyn Inode>) -> Arc<Dentry> {
         Arc::new(Dentry {
+            file_type: inode.metadata().file_type,
             inode,
             link: Mutex::new(Link { name, parent }),
             children: Mutex::new(BTreeMap::new()),
@@ -120,6 +124,10 @@ impl Dentry {
 
     pub(crate) fn inode(&self) -> &Arc<dyn Inode> {
         &self.inode
+    }
+
+    pub(crate) fn file_type(&self) -> FileType {
+        self.file_type
     }
 
     pub(crate) fn parent(&self) -> Option<Arc<Dentry>> {

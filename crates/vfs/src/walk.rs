@@ -148,11 +148,10 @@ impl<'a> Walk<'a> {
     /// `..` (which stops at the process root and climbs out of mounts), or a
     /// name (which descends into whatever is mounted on it).
     pub(crate) fn step(&self, dir: &Path, component: &[u8]) -> Result<Path> {
-        let meta = dir.metadata();
-        if !meta.is_dir() {
+        if !dir.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        self.cred.check(&meta, Access::EXEC)?;
+        self.cred.check(&dir.metadata(), Access::EXEC)?;
         if dir.mount.fs.keeps_dentries() {
             crate::dentry::keep(&dir.dentry);
         }
