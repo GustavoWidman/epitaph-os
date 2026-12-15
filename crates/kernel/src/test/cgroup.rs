@@ -293,23 +293,30 @@ fn races() -> TestResult {
             Ok(())
         })?;
     }
-    let disturb = |body: fn(&World, &[Still], Id, Id) -> TestResult| {
-        let (world, parents, over) = (world.clone(), parents.clone(), over.clone());
+    let disturb = |body: fn(&World, Id, Id) -> TestResult| {
+        let (world, over) = (world.clone(), over.clone());
         others.spawn(move || {
             while !over.load(Ordering::Acquire) {
-                body(&world, &parents, a, b)?;
+                body(&world, a, b)?;
                 crate::sched::yield_now();
             }
             Ok(())
         })
     };
-    disturb(|_, parents, a, b| {
+    disturb(|_, a, b| {
         for id in [b, a] {
-            parents.iter().for_each(|parent| parent.move_to(id));
+            with_tree(|tree| {
+                // Those that are exiting too.
+                process::for_each(|process| {
+                    if [a, b].contains(&process.membership().group()) {
+                        process.move_to(tree, id);
+                    }
+                });
+            });
         }
         Ok(())
     })?;
-    disturb(|world, _, _, b| {
+    disturb(|world, _, b| {
         for text in [&b"1"[..], b"0"] {
             with_tree(|tree| tree.write(b, File::Freeze, text).map(drop))
                 .map_err(|_| "a group does not freeze")?;
@@ -318,7 +325,7 @@ fn races() -> TestResult {
         }
         Ok(())
     })?;
-    disturb(|world, _, _, _| {
+    disturb(|world, _, _| {
         let instance = Instance::new(0, || {}).map_err(|_| "no instance")?;
         for path in ["/a", "/b", "/a/cgroup.events"] {
             instance
