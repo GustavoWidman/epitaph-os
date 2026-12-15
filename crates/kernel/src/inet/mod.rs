@@ -130,6 +130,34 @@ pub struct Common {
     pub transparent: bool,
     /// What a receive tells of each datagram through control messages.
     pub tells: Tells,
+    pub discover: Discover,
+}
+
+/// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`, in the order of their values:
+/// how a socket other than one of TCP minds the MTU of a path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Discover {
+    /// Whoever has to may cut what it sends.
+    Dont,
+    /// Only this machine cuts, and only what is too big for the path.
+    #[default]
+    Want,
+    /// Nobody cuts: a send of more than the path takes fails.
+    Do,
+    /// Likewise, but what routers said of the path does not count.
+    Probe,
+    /// Nobody here cuts, others may, and what routers said does not count.
+    Interface,
+    /// Whoever has to may cut, and what routers said does not count.
+    Omit,
+}
+
+impl Discover {
+    pub fn from_raw(raw: i32) -> Option<Discover> {
+        use Discover::*;
+        let all = [Dont, Want, Do, Probe, Interface, Omit];
+        all.get(usize::try_from(raw).ok()?).copied()
+    }
 }
 
 /// A set of the things a receive can tell of a datagram besides its bytes.
@@ -166,6 +194,8 @@ pub struct Arrival {
     pub index: u32,
     pub ttl: u8,
     pub tos: u8,
+    /// The length of each datagram, if it is several that came as one.
+    pub segment: Option<u16>,
 }
 
 impl Arrival {
@@ -175,6 +205,7 @@ impl Arrival {
             index,
             ttl: datagram.ttl,
             tos: datagram.tos,
+            segment: None,
         }
     }
 }
@@ -188,6 +219,8 @@ pub struct Asked {
     pub ttl: Option<u8>,
     pub tos: Option<u8>,
     pub mark: Option<u32>,
+    /// `UDP_SEGMENT`
+    pub segment: Option<u16>,
 }
 
 impl Asked {
@@ -222,6 +255,7 @@ impl Default for Common {
             freebind: false,
             transparent: false,
             tells: Tells::default(),
+            discover: Discover::default(),
         }
     }
 }
@@ -234,7 +268,32 @@ impl Common {
             mark: self.mark,
             uid: self.uid,
             local: path.local,
+            own_mtu: self.discover >= Discover::Probe,
         }
+    }
+
+    /// The largest packet the socket takes to go along `path` whole.
+    pub fn mtu(&self, path: &Path) -> usize {
+        match self.discover >= Discover::Probe {
+            true => path.own_mtu,
+            false => path.mtu,
+        }
+    }
+
+    /// Whether routers must not cut a packet of `size` bytes to `dst`: an
+    /// error if it would have to be cut here and may not be.
+    pub fn forbids_cutting(&self, path: &Path, dst: IpAddr, size: usize) -> Result<bool, Errno> {
+        use Discover::*;
+        let whole = path.local || size <= self.mtu(path);
+        let cuts = dst.is_ipv4() && matches!(self.discover, Dont | Want | Omit);
+        if !whole && !cuts {
+            return Err(Errno::EMSGSIZE);
+        }
+        Ok(match self.discover {
+            Do | Probe => true,
+            Want => whole,
+            Dont | Interface | Omit => false,
+        })
     }
 
     /// What the route of a packet of `protocol` from `src`, or from whatever
@@ -347,6 +406,8 @@ pub fn kernel_instant(at: net::Instant) -> crate::time::Instant {
 pub struct Path {
     /// The largest packet that gets there, as far as is known.
     pub mtu: usize,
+    /// The largest that the route and its link take, whatever routers said.
+    pub own_mtu: usize,
     /// The MSS to offer to a TCP peer, zero for what the MTU allows.
     pub advmss: usize,
     /// The packets stay on this machine.
@@ -394,6 +455,7 @@ pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
     };
     Ok(Path {
         mtu,
+        own_mtu: path.mtu,
         advmss,
         local: path.is_local(),
         broadcast: path.kind == RouteKind::Broadcast,
@@ -478,6 +540,8 @@ pub struct Sender {
     /// The packet was built for this machine, so it takes no route: should
     /// the address have gone since, the input path drops it.
     pub local: bool,
+    /// What routers said of the path's MTU does not count.
+    pub own_mtu: bool,
 }
 
 /// Packets a call sends, delivered by [`Queue::flush`] once the call holds
@@ -613,7 +677,7 @@ fn output(config: &Config, packet: Packet, sender: Sender, out: &mut Queue) {
     if path.kind == RouteKind::Unicast {
         if let Some(learned) = out.net.inet.learned.get(dst) {
             path.gateway = learned.gateway.or(path.gateway);
-            if learned.mtu != 0 {
+            if learned.mtu != 0 && !sender.own_mtu {
                 path.mtu = path.mtu.min(learned.mtu);
             }
         }

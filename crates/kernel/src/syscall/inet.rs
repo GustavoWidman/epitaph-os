@@ -28,7 +28,7 @@ use crate::{
         icmp::RawSocket,
         tcp::{self, Data, TcpSocket},
         udp::{self, UdpSocket},
-        Arrival, Asked, Common, Family, Socket, Tells,
+        Arrival, Asked, Common, Discover, Family, Socket, Tells,
     },
     namespace::Net,
     process::{capable, cred},
@@ -79,6 +79,9 @@ const TCP_CONGESTION: u32 = 13;
 const TCP_USER_TIMEOUT: u32 = 18;
 const TCP_FASTOPEN: u32 = 23;
 const TCP_NOTSENT_LOWAT: u32 = 25;
+
+pub(super) const UDP_SEGMENT: u32 = 103;
+pub(super) const UDP_GRO: u32 = 104;
 
 pub(super) const IP_TOS: u32 = 1;
 pub(super) const IP_TTL: u32 = 2;
@@ -645,6 +648,11 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
+        (IPPROTO_UDP, Socket::Udp(udp)) => match name {
+            UDP_SEGMENT => int(udp.segment().into()),
+            UDP_GRO => int(udp.takes_batches().into()),
+            _ => return Err(Errno::ENOPROTOOPT),
+        },
         (IPPROTO_IP, _) => match name {
             IP_TOS => int(options.tos.into()),
             IP_TTL => int(options.ttl.into()),
@@ -654,7 +662,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             }
             IP_FREEBIND => int(options.freebind.into()),
             IP_TRANSPARENT => int(options.transparent.into()),
-            IP_MTU_DISCOVER | IP_RECVERR | IP_HDRINCL | IP_BIND_ADDRESS_NO_PORT => int(0),
+            IP_MTU_DISCOVER => int(options.discover as i64),
+            IP_RECVERR | IP_HDRINCL | IP_BIND_ADDRESS_NO_PORT => int(0),
             IP_MULTICAST_TTL | IP_MULTICAST_LOOP => int(1),
             _ => return Err(Errno::ENOPROTOOPT),
         },
@@ -669,7 +678,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             }
             IPV6_FREEBIND => int(options.freebind.into()),
             IPV6_TRANSPARENT => int(options.transparent.into()),
-            IPV6_MTU_DISCOVER | IPV6_RECVERR | IPV6_MULTICAST_IF => int(0),
+            IPV6_MTU_DISCOVER => int(options.discover as i64),
+            IPV6_RECVERR | IPV6_MULTICAST_IF => int(0),
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V6) => raw
@@ -715,6 +725,13 @@ fn set_transparent(socket: &Socket, on: bool) -> Result<()> {
         may_mark(socket.net())?;
     }
     set_common(socket, |options| options.transparent = on);
+    Ok(())
+}
+
+/// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`.
+fn set_discover(socket: &Socket, value: u64, length: u32) -> Result<()> {
+    let discover = Discover::from_raw(read_int(value, length)?).ok_or(Errno::EINVAL)?;
+    set_common(socket, |options| options.discover = discover);
     Ok(())
 }
 
@@ -916,6 +933,14 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
+        (IPPROTO_UDP, Socket::Udp(udp)) => match name {
+            UDP_SEGMENT => {
+                let segment = read_int(value, length)?;
+                udp.set_segment(u16::try_from(segment).map_err(|_| Errno::EINVAL)?);
+            }
+            UDP_GRO => udp.take_batches(flag()?),
+            _ => return Err(Errno::ENOPROTOOPT),
+        },
         (IPPROTO_IP, _) => {
             let number = || read_int(value, length);
             match name {
@@ -944,8 +969,8 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     let on = flag()?;
                     set_transparent(&socket, on)?;
                 }
-                IP_MTU_DISCOVER
-                | IP_RECVERR
+                IP_MTU_DISCOVER => set_discover(&socket, value, length)?,
+                IP_RECVERR
                 | IP_HDRINCL
                 | IP_BIND_ADDRESS_NO_PORT
                 | IP_MULTICAST_TTL
@@ -978,7 +1003,8 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 set_common(&socket, |options| options.tos = class);
             }
             IPV6_MULTICAST_IF | IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP | IPV6_JOIN_GROUP
-            | IPV6_LEAVE_GROUP | IPV6_MTU_DISCOVER | IPV6_RECVERR => {}
+            | IPV6_LEAVE_GROUP | IPV6_RECVERR => {}
+            IPV6_MTU_DISCOVER => set_discover(&socket, value, length)?,
             IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
                 let on = flag()?;
                 let tells = told_by(level, name);

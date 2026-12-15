@@ -274,6 +274,7 @@ fn setup(function: Function) -> Result<(), &'static str> {
             checksum,
             tso4: checksum && has(F_HOST_TSO4),
             tso6: checksum && has(F_HOST_TSO6),
+            uso: false,
         },
         indirect: has(virtio_pci::F_INDIRECT_DESC),
         buffer_size,

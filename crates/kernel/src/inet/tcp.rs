@@ -231,6 +231,7 @@ impl State {
             device: self.options.common.device,
             mark: self.options.common.mark,
             uid: self.options.common.uid,
+            own_mtu: false,
         }
     }
 }
@@ -923,6 +924,7 @@ impl TcpSocket {
             let options = state.options;
             if let Phase::Connected(connection) = &mut state.phase {
                 let config = options.config(Path {
+                    own_mtu: connection.config.mtu,
                     mtu: connection.config.mtu,
                     advmss: connection.config.advmss,
                     local: sender.local,

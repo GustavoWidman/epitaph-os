@@ -276,9 +276,10 @@ pub struct Packet {
     head_len: usize,
     pub payload: Payload,
     pub checksum: Checksum,
-    /// A TCP super-segment's MSS: the output path splits the packet into
-    /// segments of this many payload bytes, by device segmentation offload
-    /// or `gso::segment`.
+    /// A super-segment's MSS, or the length of each of the datagrams that a
+    /// UDP packet carries: the output path splits the packet into segments
+    /// of this many payload bytes, by device segmentation offload or
+    /// `gso::segment`.
     pub gso: Option<u16>,
 }
 

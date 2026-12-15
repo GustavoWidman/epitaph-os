@@ -15,6 +15,7 @@ use core::net::{IpAddr, SocketAddr};
 
 use abi::{Errno, Ioctl};
 use net::{
+    gso,
     ip::{self, Datagram, Route},
     wire::{udp, Malformed},
     Bytes, Payload,
@@ -165,6 +166,11 @@ struct State {
     write_shut: bool,
     drops: u64,
     filter: Filter,
+    /// `UDP_SEGMENT`: what a send has is cut into datagrams of this length,
+    /// zero to send it as one.
+    segment: u16,
+    /// `UDP_GRO`: a receive may give several datagrams of one length.
+    batches: bool,
 }
 
 pub struct UdpSocket {
@@ -195,6 +201,8 @@ impl UdpSocket {
                 write_shut: false,
                 drops: 0,
                 filter: Filter::default(),
+                segment: 0,
+                batches: false,
             }),
             head: Arc::new(Head::new()),
             inode: socket_inode(),
@@ -276,12 +284,32 @@ impl UdpSocket {
         ports.update(local.port(), self, |entry| entry.device = device)
     }
 
-    /// Sends one datagram of `data` to `to`, or to the connected peer, as
-    /// `asked`.
+    /// `UDP_SEGMENT`
+    pub fn segment(&self) -> u16 {
+        self.state.lock().segment
+    }
+
+    pub fn set_segment(&self, segment: u16) {
+        self.state.lock().segment = segment;
+    }
+
+    /// `UDP_GRO`
+    pub fn takes_batches(&self) -> bool {
+        self.state.lock().batches
+    }
+
+    pub fn take_batches(&self, batches: bool) {
+        self.state.lock().batches = batches;
+    }
+
+    /// Sends `data` to `to`, or to the connected peer, as `asked`: as one
+    /// datagram, or as several in one packet that is cut as late as it can
+    /// be.
     pub fn send(&self, data: Bytes, to: Option<SocketAddr>, asked: &Asked) -> Result<usize, Errno> {
         let length = data.len();
         let route;
         let sender;
+        let segment;
         let (src_port, dst_port);
         {
             let mut state = self.state.lock();
@@ -315,12 +343,17 @@ impl UdpSocket {
             if path.broadcast && !options.broadcast {
                 return Err(Errno::EACCES);
             }
-            // An IPv4 datagram that the path does not take whole is cut.
             let ip_header = if dst.is_ipv4() { 20 } else { 40 };
-            let whole = path.local || ip_header + udp::HEADER + length <= path.mtu;
-            if !whole && dst.is_ipv6() {
+            let size = usize::from(asked.segment.unwrap_or(state.segment));
+            segment = (size != 0 && length > size).then_some(size);
+            let largest = ip_header + udp::HEADER + segment.unwrap_or(length);
+            if size != 0 && largest > options.mtu(&path) {
                 return Err(Errno::EMSGSIZE);
             }
+            if segment.is_some_and(|size| length.div_ceil(size) > gso::MOST_DATAGRAMS) {
+                return Err(Errno::EINVAL);
+            }
+            let dont_fragment = options.forbids_cutting(&path, dst.ip(), largest)?;
             let source = path.source()?;
             if state.local.is_none() {
                 let any = SocketAddr::new(self.family.any(), 0);
@@ -337,7 +370,7 @@ impl UdpSocket {
                 dst: dst.ip(),
                 ttl: options.ttl,
                 tos: options.tos,
-                dont_fragment: whole,
+                dont_fragment,
                 offload: true,
             };
             src_port = local.port();
@@ -351,7 +384,8 @@ impl UdpSocket {
             checksum: 0,
         }
         .emit(&mut header);
-        let packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
+        let mut packet = ip::build(&route, ip::UDP, &header, 6, Payload::from_bytes(data));
+        packet.gso = segment.map(|size| size as u16);
         let mut out = Queue::new(&self.net);
         out.net.inet.stats.count(route.dst.is_ipv6(), Stat::UdpOut);
         out.send_from(packet, sender);
@@ -579,12 +613,26 @@ pub fn input(datagram: &Datagram, index: u32, out: &mut Queue) {
     let ports = &out.net.inet.udp;
     match ports.lookup(header.dst_port, datagram.dst, from, Some(index), |_| true) {
         Some(socket) => {
-            let message = Message {
+            let segment = datagram.packet.gso;
+            let mut message = Message {
                 from,
                 arrival: Arrival::of(datagram, index),
                 data,
             };
-            socket.deliver(datagram, index, message);
+            match segment {
+                Some(size) if !socket.takes_batches() => {
+                    let segments = gso::segment(&datagram.packet, size.into());
+                    for packet in segments.unwrap_or_default() {
+                        let Ok(one) = ip::parse(packet) else { return };
+                        let Ok((_, data)) = one.udp() else { return };
+                        socket.deliver(&one, index, Message { data, ..message });
+                    }
+                }
+                _ => {
+                    message.arrival.segment = segment;
+                    socket.deliver(datagram, index, message);
+                }
+            }
         }
         None => {
             stats.count(v6, Stat::UdpNoPorts);

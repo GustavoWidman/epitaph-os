@@ -21,6 +21,8 @@ pub const DATA_VALID: u8 = 2;
 pub const GSO_NONE: u8 = 0;
 pub const GSO_TCPV4: u8 = 1;
 pub const GSO_TCPV6: u8 = 4;
+/// Datagrams of UDP over either.
+pub const GSO_UDP_L4: u8 = 5;
 /// The super-segment has CWR set, to keep on its first segment.
 pub const GSO_ECN: u8 = 0x80;
 
@@ -81,20 +83,20 @@ impl Header {
         let headers = Headers::parse(packet);
         if gso != GSO_NONE {
             let headers = headers?;
-            let v6 = match gso {
-                GSO_TCPV4 => false,
-                GSO_TCPV6 => true,
-                _ => return Err(Malformed::BadField),
+            let data = packet.len() - headers.end;
+            let size = usize::from(self.gso_size);
+            let tcp = headers.protocol == protocol::TCP;
+            let right = match gso {
+                GSO_TCPV4 => tcp && headers.dst.is_ipv4(),
+                GSO_TCPV6 => tcp && headers.dst.is_ipv6(),
+                GSO_UDP_L4 => !tcp && data <= size * gso::MOST_DATAGRAMS,
+                _ => false,
             };
-            if headers.protocol != protocol::TCP
-                || headers.dst.is_ipv6() != v6
-                || self.gso_size == 0
-                || headers.end > crate::bytes::HEAD
-            {
+            if !right || size == 0 || headers.end > crate::bytes::HEAD {
                 return Err(Malformed::BadField);
             }
             packet.checksum = Checksum::Missing;
-            if packet.len() - headers.end > usize::from(self.gso_size) {
+            if data > size {
                 packet.gso = Some(self.gso_size);
             }
             return Ok(());
@@ -138,11 +140,13 @@ impl Header {
             ..Header::default()
         };
         if let Some(mss) = packet.gso {
+            let udp = gso::is_udp(packet);
             header.gso_type = match packet.front()[0] >> 4 {
+                _ if udp => GSO_UDP_L4,
                 4 => GSO_TCPV4,
                 _ => GSO_TCPV6,
             };
-            if packet.front()[offload.csum_start + 13] & 0x80 != 0 {
+            if !udp && packet.front()[offload.csum_start + 13] & 0x80 != 0 {
                 header.gso_type |= GSO_ECN;
             }
             header.hdr_len = (link + offload.header_len) as u16;
@@ -159,7 +163,7 @@ mod tests {
         ip::{self, Route},
         Bytes, Payload,
     };
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
 
     const LINK: usize = 14;
 
@@ -182,6 +186,40 @@ mod tests {
         };
         let payload = Payload::from_bytes(Bytes::from_vec(data));
         ip::build(&route, ip::TCP, &header, 16, payload)
+    }
+
+    #[test]
+    fn datagrams_survive_the_trip() {
+        let route = Route {
+            src: "10.0.0.1".parse().unwrap(),
+            dst: "10.0.0.2".parse().unwrap(),
+            ttl: 64,
+            tos: 0,
+            dont_fragment: true,
+            offload: true,
+        };
+        let payload = Payload::from_bytes(Bytes::from_vec(vec![3; 2500]));
+        let udp = [0, 1, 0, 2, 0x09, 0xcc, 0, 0];
+        let mut packet = ip::build(&route, ip::UDP, &udp, 6, payload);
+        packet.gso = Some(1000);
+        let header = Header::describe(LINK, &mut packet).unwrap();
+        assert_eq!(header.gso_type, GSO_UDP_L4);
+        assert_eq!(usize::from(header.hdr_len), LINK + 28);
+        let mut arrived = Packet::from_wire(Bytes::from_vec(packet.to_wire()));
+        header.apply(LINK, &mut arrived).unwrap();
+        assert_eq!(arrived.gso, Some(1000));
+        // TCP's type, and more datagrams than a packet has.
+        let tcp = Header {
+            gso_type: GSO_TCPV4,
+            ..header
+        };
+        let many = Header {
+            gso_size: 19,
+            ..header
+        };
+        for bad in [tcp, many] {
+            assert!(bad.apply(LINK, &mut arrived.clone()).is_err());
+        }
     }
 
     #[test]

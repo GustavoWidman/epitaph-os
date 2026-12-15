@@ -8,8 +8,8 @@ use abi::{socket::*, Cmsghdr, Errno, Msghdr, Pod, SocketOption};
 
 use super::{
     inet::{
-        IPPROTO_IP, IPPROTO_IPV6, IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_TCLASS, IP_PKTINFO, IP_TOS,
-        IP_TTL, SO_MARK,
+        IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_TCLASS,
+        IP_PKTINFO, IP_TOS, IP_TTL, SO_MARK, UDP_GRO, UDP_SEGMENT,
     },
     Result,
 };
@@ -91,7 +91,11 @@ pub(super) fn asked(net: &Net, family: Family, given: super::net::Control) -> Re
             }
             (IPPROTO_IPV6, IPV6_HOPLIMIT) if family == Family::V6 => asked.ttl = byte(-1)?,
             (IPPROTO_IPV6, IPV6_TCLASS) if family == Family::V6 => asked.tos = byte(-1)?,
-            (IPPROTO_IP | IPPROTO_IPV6 | super::inet::IPPROTO_UDP, _) => return Err(Errno::EINVAL),
+            (IPPROTO_UDP, UDP_SEGMENT) => {
+                let bytes = data.try_into().map_err(|_| Errno::EINVAL)?;
+                asked.segment = Some(u16::from_ne_bytes(bytes));
+            }
+            (IPPROTO_IP | IPPROTO_IPV6 | IPPROTO_UDP, _) => return Err(Errno::EINVAL),
             // Other levels are for other kinds of sockets.
             _ => {}
         }
@@ -113,10 +117,14 @@ fn index(data: &[u8]) -> Option<u32> {
 pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Control> {
     let tells = options.tells;
     let mut told = Vec::new();
-    if tells == Tells::default() {
+    if tells == Tells::default() && arrival.segment.is_none() {
         return told;
     }
     let mut tell = |level, kind, data| told.push(Control { level, kind, data });
+    if let Some(segment) = arrival.segment {
+        let segment = i32::from(segment).to_ne_bytes();
+        tell(IPPROTO_UDP, UDP_GRO, segment.to_vec());
+    }
     let number = |value: u8| i32::from(value).to_ne_bytes().to_vec();
     if let IpAddr::V4(to) = arrival.to {
         if tells.has(Tells::INFO) {
