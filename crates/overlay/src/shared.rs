@@ -402,6 +402,12 @@ pub fn keep(dir: &Arc<Node>, name: &[u8]) {
     }
 }
 
+/// Has every directory of every overlay forget its names: the files of the
+/// layers that nobody else holds may go then.
+pub fn forget_names() {
+    forget(|_| true);
+}
+
 /// Has the directories `wanted` picks forget their names.
 pub fn forget(wanted: impl Fn(&Node) -> bool) {
     let mut gone = Vec::new();

@@ -821,6 +821,7 @@ fn reclaim(short: Short, pages: u64, spared: u64, busy: bool) -> u64 {
     let more = || short.files() > spared;
     let mut taken = unused();
     if taken == 0 && account.is_none() {
+        crate::fs::forget_names();
         taken = ext4::forget_unused(want) as u64;
     }
     if taken == 0 && more() && ext4::unmap_of(account, want) > 0 {

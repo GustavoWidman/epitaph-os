@@ -259,10 +259,17 @@ pub fn has_type(name: &[u8]) -> bool {
     name == b"ext4" || TYPES.iter().any(|known| known.as_bytes() == name)
 }
 
+/// Lets go of what walks keep of the names they looked up, which holds the
+/// inodes of files nobody uses.
+pub fn forget_names() {
+    vfs().forget_dentries();
+    overlay::forget_names();
+}
+
 /// Drops the cached pages no one maps or reads, of every mounted
 /// filesystem and every block device, as `/proc/sys/vm/drop_caches` asks.
 pub fn drop_caches() {
-    vfs().forget_dentries();
+    forget_names();
     for root in vfs().every_mount() {
         root.filesystem().drop_caches();
     }
