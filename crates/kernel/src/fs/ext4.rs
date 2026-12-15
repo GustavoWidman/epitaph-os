@@ -77,7 +77,9 @@ use crate::{
         Batch, BlockDevice, Completion, Op, Segment, SECTOR_SIZE,
     },
     cgroup::memory::Account,
-    kprintln, process, sched,
+    kprintln,
+    mm::Row,
+    process, sched,
     sync::{Mutex, MutexGuard, RwLock, SpinLock},
     time,
 };
@@ -1601,6 +1603,7 @@ impl Node {
         let file_blocks = self.size().div_ceil(block_size);
         // The last mapping found: logical start, physical start, length.
         let mut run: Option<(u64, Option<u64>, u64)> = None;
+        let mut row = Row::default();
         for index in range.clone() {
             if !matches!(self.pages.get(index), Lookup::Absent) {
                 continue;
@@ -1616,7 +1619,7 @@ impl Node {
                 continue;
             }
             // The disk fills the page but for holes, zeroed below.
-            let page = Arc::new(Page::uninit()?);
+            let page = Arc::new(row.page(index, range.end)?);
             if !self.pages.begin(index, &page, &done) {
                 continue;
             }
@@ -2170,6 +2173,7 @@ impl Inode for Node {
         // reader never sees a page this write has not reached.
         let mut pages = Vec::with_capacity((last + 1 - first) as usize);
         let mut written = 0;
+        let mut row = Row::default();
         let result = (|| {
             for index in first..=last {
                 let start = index * PAGE;
@@ -2179,7 +2183,7 @@ impl Inode for Node {
                 if want == PAGE_SIZE && matches!(self.pages.get(index), Lookup::Absent) {
                     // A page the write covers whole is filled before it
                     // enters the cache, with no zeroes first.
-                    let fresh = Arc::new(Page::uninit()?);
+                    let fresh = Arc::new(row.page(index, last + 1)?);
                     // SAFETY: no one else sees the new page yet.
                     let bytes =
                         unsafe { core::slice::from_raw_parts_mut(fresh.as_ptr(), PAGE_SIZE) };

@@ -1,17 +1,20 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 
+use vfs::Page;
+
 use super::{check, Test, TestResult};
 use crate::mm::{
     self,
     frame::{self, FrameState},
     paging::{self, PageFlags},
-    PhysAddr, VirtAddr, PAGE_SIZE,
+    PhysAddr, Row, VirtAddr, PAGE_SIZE,
 };
 
 pub(super) const TESTS: &[Test] = &[
     ("memory_routines", memory_routines),
     ("heap_churn", heap_churn),
     ("frame_blocks", frame_blocks),
+    ("pages_in_rows", pages_in_rows),
     ("map_round_trip", map_round_trip),
     ("returns_memory", returns_memory),
 ];
@@ -70,6 +73,7 @@ fn returns_memory() -> TestResult {
 
     heap_churn()?;
     frame_blocks()?;
+    pages_in_rows()?;
     map_round_trip()?;
 
     if mm::settled_stats().free_bytes != baseline {
@@ -204,6 +208,50 @@ fn frame_blocks() -> TestResult {
             )?;
             frame::put_frames(block);
         }
+    }
+    Ok(())
+}
+
+/// A file's pages lie next to each other from the first index that starts a
+/// row, and each is a block of its own.
+fn pages_in_rows() -> TestResult {
+    let mut row = Row::default();
+    let mut pages = Vec::new();
+    // The last row has pages to spare.
+    for index in 3..60 {
+        pages.push(row.page(index, 70).map_err(|_| "no page")?);
+    }
+    let frame = |page: &Page| PhysAddr::from_direct(page.as_ptr() as u64);
+    for (index, pair) in (3..).zip(pages.windows(2)) {
+        // Neither of the two is in a row, or each is in another.
+        if index < 16 || index % 16 == 15 {
+            continue;
+        }
+        check(
+            frame(&pair[0]).as_u64() + PAGE_SIZE as u64 == frame(&pair[1]).as_u64(),
+            "two pages of a row are apart",
+        )?;
+    }
+    for (number, page) in pages.iter().enumerate() {
+        let info = frame::page_info(frame(page));
+        check(
+            info.state() == FrameState::Allocated && info.order() == 0 && info.refcount() == 1,
+            "a page is not a block of its own",
+        )?;
+        // SAFETY: the page is the test's.
+        unsafe { page.as_ptr().write_bytes(number as u8, PAGE_SIZE) };
+    }
+    // Every other one goes first, so that none goes with its neighbour.
+    let mut left = Vec::new();
+    for (number, page) in pages.into_iter().enumerate() {
+        if number % 2 == 0 {
+            left.push((number, page));
+        }
+    }
+    for (number, page) in &left {
+        // SAFETY: as above.
+        let byte = unsafe { page.as_ptr().add(PAGE_SIZE - 1).read() };
+        check(byte == *number as u8, "two pages overlap")?;
     }
     Ok(())
 }

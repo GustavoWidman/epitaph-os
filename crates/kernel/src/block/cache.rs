@@ -15,7 +15,7 @@ use super::{
     pages::{Lookup, Pages},
     Batch, BlockDevice, Segment, SECTOR_SIZE,
 };
-use crate::mm::PhysAddr;
+use crate::mm::{PhysAddr, Row};
 
 const SHARDS: usize = 32;
 /// Pages read after a missing page, when they are missing too.
@@ -82,12 +82,13 @@ impl Cache {
     fn load(&self, device: &BlockDevice, index: u64, end: u64) -> Result<(), Errno> {
         let mut batch = Batch::new(device);
         let done = batch.completion();
+        let mut row = Row::default();
         for next in index..end {
             let sector = next * SECTORS_PER_PAGE;
             let sectors = SECTORS_PER_PAGE.min(device.sectors - sector);
             // The disk fills the page but past the device's end.
             let page = match sectors {
-                SECTORS_PER_PAGE => Page::uninit()?,
+                SECTORS_PER_PAGE => row.page(next, end)?,
                 _ => Page::new()?,
             };
             let page = Arc::new(page);

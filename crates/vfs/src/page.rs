@@ -47,6 +47,16 @@ impl Page {
         Ok(Page { ptr })
     }
 
+    /// The page at `ptr`, with the bytes it holds.
+    ///
+    /// # Safety
+    ///
+    /// The global allocator can free `ptr` with the layout of a page, and
+    /// nobody else does.
+    pub unsafe fn from_raw(ptr: NonNull<u8>) -> Page {
+        Page { ptr }
+    }
+
     /// The address of the first byte.
     pub fn as_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
@@ -92,7 +102,8 @@ impl Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
-        // SAFETY: `ptr` came from `alloc_zeroed` with the same layout.
+        // SAFETY: `ptr` came from the global allocator with the same layout,
+        // or from a caller of `from_raw` that vouched for it.
         unsafe { dealloc(self.ptr.as_ptr(), LAYOUT) }
     }
 }
