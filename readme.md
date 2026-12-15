@@ -61,7 +61,9 @@ behind that sit the pieces a linux program expects to find:
   which reads the unit files nixos generated for systemd. the same pid 1 boots the same disk on linux.
 - **nix**, the one from nixpkgs, evaluates, builds, pulls from a binary cache, serves ordinary users
   through `nix-daemon` and collects its garbage on an ext4 root. it builds gnu hello from source, bit
-  for bit what cache.nixos.org has. its sandbox has to wait for namespaces.
+  for bit what cache.nixos.org has. its sandbox hides the machine from a build.
+- **namespaces**: mount, user, pid, network, uts, ipc, cgroup and time, with propagation, id maps and
+  `veth` pairs. `unshare`, `bubblewrap`, `iproute2` and a rootless `runc` container run unmodified.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, posix timers, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
 - **tcp/ip** over loopback and virtio-net cards: tcp, udp, icmp and raw sockets for ipv4 and
@@ -212,18 +214,20 @@ add each kind of test.
 
 - **the network has only met qemu's.** qemu's user network offers one queue and no checksum or
   segmentation offload, so the driver's code for those has never seen a device. there is no
-  firewall, no network namespaces and no duplicate address detection, the kernel won't forward a
-  packet, and a datagram larger than the mtu gets `EMSGSIZE` instead of fragments.
+  firewall and no duplicate address detection, the kernel won't forward a packet, so a container
+  reaches the machine and no further, and a datagram larger than the mtu gets `EMSGSIZE` instead
+  of fragments.
 - **ext4 writes need 4 KiB blocks.** a filesystem with smaller blocks mounts read-only, and
   quota, `meta_bg`, encryption, verity and casefold are refused. the journal runs in ordered mode
   only.
 - **a binary runs only on its own architecture.** both personalities are compiled into every
   kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
   instructions yet.
-- **services run without their sandbox.** there are no namespaces, so `PrivateTmp`,
-  `ProtectSystem` and friends are named in `systemctl status` as not applied. users, capabilities and
-  system call filters do apply, and a service that can't get them doesn't start. there is no d-bus and
-  no logind either. ext4 acls are refused rather than enforced.
+- **services run without their sandbox.** the kernel has the namespaces and the service manager
+  doesn't use them yet, so `PrivateTmp`, `ProtectSystem` and friends are named in `systemctl status`
+  as not applied. users, capabilities and system call filters do apply, and a service that can't get
+  them doesn't start. there is no d-bus and no logind either. ext4 acls are refused rather than
+  enforced.
 - **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
   `virt` machine uses, and no real hardware has booted it.
 - **the console shell has no job control.** the serial console is nobody's controlling terminal
@@ -240,6 +244,7 @@ add each kind of test.
 │   ├── abi/           # the linux abi as personalities, tables generated from the headers
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
 │   ├── clock/         # the arithmetic of timers, and how ntp steers the clock
+│   ├── pids/          # the numbers of processes in nested pid namespaces
 │   ├── cgroup/        # the tree of control groups and linux's rules for it
 │   ├── bpf/           # the checker and interpreter of classic bpf programs
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
