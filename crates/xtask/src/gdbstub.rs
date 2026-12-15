@@ -1,41 +1,74 @@
+//! QEMU's gdbstub, over a Unix socket of the machine's own, and the client
+//! that looks into the machine through it.
+
+use std::env;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::utils::path_as_str;
+
+/// The most bytes one packet reads or writes: QEMU's packets hold 4 KiB, in
+/// two digits a byte.
+pub(crate) const MAX_MEMORY: usize = 1024;
+
+/// Where a machine's gdbstub listens. The socket goes with this.
+pub(crate) struct GdbSocket(PathBuf);
+
+impl GdbSocket {
+    /// A socket no other machine uses. It lies in the temporary directory,
+    /// since a build directory's path may be longer than a socket's may be.
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(env::temp_dir().join(format!("epitaph-{}-{number}.gdb", process::id())))
+    }
+
+    /// The arguments that have QEMU listen on it, with the machine running.
+    pub(crate) fn args(&self) -> Result<[String; 2], String> {
+        let path = path_as_str(&self.0)?;
+        Ok(["-gdb".into(), format!("unix:{path},server=on,wait=off")])
+    }
+}
+
+impl Drop for GdbSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// A connection to a gdbstub. QEMU stops the machine when it is made.
 pub(crate) struct GdbClient {
-    stream: TcpStream,
+    stream: UnixStream,
 }
 
 impl GdbClient {
-    pub(crate) fn connect(addr: SocketAddr, timeout: Duration) -> Result<Self, String> {
+    pub(crate) fn connect(socket: &GdbSocket, timeout: Duration) -> Result<Self, String> {
         let deadline = Instant::now() + timeout;
-        loop {
-            match TcpStream::connect(addr) {
-                Ok(stream) => {
-                    stream
-                        .set_nodelay(true)
-                        .map_err(|err| format!("failed to configure gdbstub socket: {err}"))?;
-                    stream
-                        .set_read_timeout(Some(Duration::from_millis(200)))
-                        .map_err(|err| {
-                            format!("failed to configure gdbstub read timeout: {err}")
-                        })?;
-                    stream
-                        .set_write_timeout(Some(Duration::from_millis(200)))
-                        .map_err(|err| {
-                            format!("failed to configure gdbstub write timeout: {err}")
-                        })?;
-                    return Ok(Self { stream });
+        let stream = loop {
+            match UnixStream::connect(&socket.0) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                Err(err) => {
+                    return Err(format!(
+                        "failed to connect to gdbstub at {}: {err}",
+                        socket.0.display()
+                    ))
                 }
-                Err(err) if Instant::now() < deadline => {
-                    let _ = err;
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(err) => return Err(format!("failed to connect to gdbstub at {addr}: {err}")),
             }
-        }
+        };
+        let limit = Some(Duration::from_millis(200));
+        stream
+            .set_read_timeout(limit)
+            .and_then(|()| stream.set_write_timeout(limit))
+            .map_err(|err| format!("failed to configure gdbstub socket: {err}"))?;
+        Ok(Self { stream })
     }
 
     pub(crate) fn interrupt(&mut self) -> Result<String, String> {
@@ -52,11 +85,6 @@ impl GdbClient {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn write_byte(&mut self, address: u64, value: u8) -> Result<(), String> {
-        self.write_memory(address, &[value])
-    }
-
     pub(crate) fn write_memory(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
         let mut body = String::new();
         write!(&mut body, "M{address:x},{:x}:", bytes.len())
@@ -71,6 +99,68 @@ impl GdbClient {
         } else {
             Err(format!("gdbstub memory write failed: {reply}"))
         }
+    }
+
+    /// Reads up to [`MAX_MEMORY`] bytes at `address` as the selected CPU
+    /// translates it. `None` where nothing is mapped.
+    pub(crate) fn read_memory(
+        &mut self,
+        address: u64,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let reply = self.send_packet(&format!("m{address:x},{len:x}"))?;
+        if reply.starts_with('E') {
+            return Ok(None);
+        }
+        parse_hex(&reply).map(Some)
+    }
+
+    /// The machine's CPUs, as [`GdbClient::select`] takes them.
+    pub(crate) fn cpus(&mut self) -> Result<Vec<String>, String> {
+        let mut cpus = Vec::new();
+        let mut reply = self.send_packet("qfThreadInfo")?;
+        while let Some(listed) = reply.strip_prefix('m') {
+            cpus.extend(listed.split(',').map(str::to_string));
+            reply = self.send_packet("qsThreadInfo")?;
+        }
+        Ok(cpus)
+    }
+
+    /// Has later packets read the registers and translations of `cpu`.
+    pub(crate) fn select(&mut self, cpu: &str) -> Result<(), String> {
+        match self.send_packet(&format!("Hg{cpu}"))?.as_str() {
+            "OK" => Ok(()),
+            reply => Err(format!("gdbstub has no CPU {cpu}: {reply}")),
+        }
+    }
+
+    /// The selected CPU's registers, in the order gdb numbers them.
+    pub(crate) fn registers(&mut self) -> Result<Vec<u8>, String> {
+        let reply = self.send_packet("g")?;
+        parse_hex(&reply)
+    }
+
+    /// Runs a command of QEMU's monitor and returns what it prints.
+    pub(crate) fn monitor(&mut self, command: &str) -> Result<String, String> {
+        let mut body = String::from("qRcmd,");
+        for byte in command.bytes() {
+            let _ = write!(body, "{byte:02x}");
+        }
+        let mut printed = Vec::new();
+        let mut reply = self.send_packet(&body)?;
+        while let Some(piece) = reply.strip_prefix('O').filter(|_| reply != "OK") {
+            printed.extend(parse_hex(piece)?);
+            reply = self.read_packet()?;
+        }
+        match reply.as_str() {
+            "OK" => Ok(String::from_utf8_lossy(&printed).into_owned()),
+            _ => Err(format!("QEMU refused the command {command:?}: {reply}")),
+        }
+    }
+
+    /// Lets the machine run on without a debugger.
+    pub(crate) fn detach(mut self) -> Result<(), String> {
+        self.send_packet("D").map(drop)
     }
 
     pub(crate) fn continue_exec(&mut self) -> Result<(), String> {
@@ -189,6 +279,14 @@ impl GdbClient {
 
 fn is_stop_reply(reply: &str) -> bool {
     reply.starts_with('T') || reply.starts_with('S')
+}
+
+fn parse_hex(digits: &str) -> Result<Vec<u8>, String> {
+    let (pairs, rest) = digits.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err("gdbstub sent half a byte".to_string());
+    }
+    pairs.iter().copied().map(parse_hex_byte).collect()
 }
 
 fn parse_hex_byte(bytes: [u8; 2]) -> Result<u8, String> {

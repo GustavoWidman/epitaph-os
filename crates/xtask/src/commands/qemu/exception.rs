@@ -1,5 +1,4 @@
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -13,7 +12,7 @@ use super::output::{
     wait_for_serial_contains,
 };
 use crate::elf::resolve_kernel_symbol;
-use crate::gdbstub::GdbClient;
+use crate::gdbstub::{GdbClient, GdbSocket};
 use crate::platform::{ExceptionKind, Target};
 
 /// Boots the `probe` kernel in `image`, patches a faulting instruction in
@@ -98,7 +97,7 @@ fn test_qemu_gdbstub_exception(
     runtime_image: &Path,
     output: &mut String,
 ) -> Result<(), String> {
-    let gdbstub_addr = reserve_local_addr()?;
+    let gdb = GdbSocket::new();
     let mut command = qemu_command(
         case.target,
         firmware_vars,
@@ -107,11 +106,8 @@ fn test_qemu_gdbstub_exception(
         DEFAULT_MEMORY,
         case.cpus,
     )?;
-    command.args(HEADLESS).args([
-        "-no-shutdown",
-        "-gdb",
-        &format!("tcp:127.0.0.1:{}", gdbstub_addr.port()),
-    ]);
+    command.args(HEADLESS).arg("-no-shutdown");
+    command.args(gdb.args()?);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = command.spawn().map_err(|err| {
@@ -149,7 +145,7 @@ fn test_qemu_gdbstub_exception(
         )?;
 
         let patch_point = resolve_patch_point(kernel)?;
-        let mut client = GdbClient::connect(gdbstub_addr, Duration::from_secs(5))?;
+        let mut client = GdbClient::connect(&gdb, Duration::from_secs(5))?;
         let stop_reply = client.interrupt()?;
         if !stop_reply.starts_with('T') && !stop_reply.starts_with('S') {
             return Err(format!(
@@ -181,14 +177,4 @@ fn resolve_patch_point(kernel: &Path) -> Result<u64, String> {
     let bytes =
         fs::read(kernel).map_err(|err| format!("failed to read {}: {err}", kernel.display()))?;
     resolve_kernel_symbol(&bytes, "gdbstub_exception_patch_point")
-}
-
-fn reserve_local_addr() -> Result<SocketAddr, String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|err| format!("failed to reserve local gdbstub port: {err}"))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|err| format!("failed to read reserved gdbstub port: {err}"))?;
-    drop(listener);
-    Ok(addr)
 }
