@@ -195,12 +195,17 @@ impl Cred {
         }
     }
 
-    /// Whether the caller may signal a process with credentials `target`.
+    /// Whether the caller may signal a thread with credentials `target`.
     pub fn may_signal(&self, target: &Cred) -> bool {
+        self.may_signal_within(target) && self.reaches(target, Scope::LANDLOCK_SCOPE_SIGNAL)
+    }
+
+    /// [`Cred::may_signal`] for a thread in a process of the caller's, from
+    /// which no Landlock domain keeps it.
+    pub fn may_signal_within(&self, target: &Cred) -> bool {
         let theirs = [target.uid, target.suid];
         let same_user = theirs.iter().any(|&id| id == self.euid || id == self.uid);
-        (same_user || self.capable_in(&target.user_ns, Capability::Kill))
-            && self.reaches(target, Scope::LANDLOCK_SCOPE_SIGNAL)
+        same_user || self.capable_in(&target.user_ns, Capability::Kill)
     }
 
     /// Whether the caller may read and set the resource limits of a
