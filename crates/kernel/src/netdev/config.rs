@@ -43,6 +43,13 @@ pub mod address_flags {
     pub const NOPREFIXROUTE: u32 = 0x200;
 }
 
+/// Who made an address, `IFA_PROTO`; zero for an administrator.
+pub mod address_protocol {
+    pub const LOOPBACK: u8 = 1;
+    pub const ROUTER: u8 = 2;
+    pub const LINK_LOCAL: u8 = 3;
+}
+
 /// The metric of the IPv6 prefix routes the kernel adds, and of a default
 /// route a router advertises, as Linux has them.
 pub const V6_PREFIX_METRIC: u32 = 256;
@@ -61,9 +68,45 @@ pub struct Link {
     /// `IFF_ALLMULTI`.
     pub flags: u32,
     pub mtu: usize,
+    /// How many ask for every frame on the link, for every multicast
+    /// frame, and for the frames of another unicast address: packet
+    /// sockets, and the administrator's `IFF_PROMISC` and `IFF_ALLMULTI`.
+    pub promiscuity: u32,
+    pub all_multicast: u32,
+    pub unicast: u32,
+}
+
+/// What a packet socket asks a link to receive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    Promiscuous,
+    AllMulticast,
+    /// The frames of another unicast address, which a card here receives
+    /// by receiving every frame.
+    Unicast,
 }
 
 impl Link {
+    /// A link that is down and that nobody asked anything of.
+    pub fn new(interface: Arc<Interface>, mtu: usize) -> Link {
+        Link {
+            interface,
+            flags: 0,
+            mtu,
+            promiscuity: 0,
+            all_multicast: 0,
+            unicast: 0,
+        }
+    }
+
+    fn members(&mut self, membership: Membership) -> &mut u32 {
+        match membership {
+            Membership::Promiscuous => &mut self.promiscuity,
+            Membership::AllMulticast => &mut self.all_multicast,
+            Membership::Unicast => &mut self.unicast,
+        }
+    }
+
     pub fn is_up(&self) -> bool {
         self.flags & flags::UP != 0
     }
@@ -101,6 +144,8 @@ pub struct Address {
     pub scope: u8,
     /// `IFA_F_*`.
     pub flags: u32,
+    /// One of [`address_protocol`].
+    pub protocol: u8,
     /// When the address ends, and when it is deprecated; `None` for an
     /// address that lasts.
     pub valid_until: Option<net::Instant>,
@@ -118,6 +163,7 @@ impl Address {
             label,
             scope: scope_of(addr),
             flags: address_flags::PERMANENT,
+            protocol: 0,
             valid_until: None,
             preferred_until: None,
         }
@@ -375,8 +421,8 @@ enum Effect {
     SolicitRouters(Arc<Interface>),
     /// An interface went down: forget its neighbors.
     ForgetNeighbors(u32),
-    /// Tell a card which frames to receive, after the flags changed.
-    ReceiveMode(Arc<Interface>, u32),
+    /// Who asks for which frames changed: tell the card.
+    ReceiveMode(Arc<Interface>),
 }
 
 /// The next configuration, as a change builds it.
@@ -412,19 +458,23 @@ impl Draft {
     /// Sets the flags an administrator sets on link `index`; bringing it
     /// up or down adds or flushes its routes.
     pub fn set_flags(&mut self, index: u32, wanted: u32) -> Result<(), Errno> {
-        let link = self.link_mut(index)?;
-        let before = link.flags;
-        link.flags = wanted & flags::SETTABLE;
-        let after = link.flags;
-        let link = link.clone();
+        let before = self.link_mut(index)?.flags;
+        let after = wanted & flags::SETTABLE;
         if before == after {
             return Ok(());
         }
-        self.changes.push(Change::Link(index));
-        if (before ^ after) & (flags::PROMISC | flags::ALLMULTI) != 0 {
-            self.effects
-                .push(Effect::ReceiveMode(link.interface.clone(), after));
+        for (flag, membership) in [
+            (flags::PROMISC, Membership::Promiscuous),
+            (flags::ALLMULTI, Membership::AllMulticast),
+        ] {
+            if (before ^ after) & flag != 0 {
+                self.ask(index, membership, after & flag != 0)?;
+            }
         }
+        let link = self.link_mut(index)?;
+        link.flags = after;
+        let link = link.clone();
+        self.change_link(index);
         match (before & flags::UP != 0, after & flags::UP != 0) {
             (false, true) => self.bring_up(&link),
             (true, false) => self.bring_down(&link),
@@ -446,15 +496,18 @@ impl Draft {
                         8,
                     );
                     address.broadcast = Some(Ipv4Addr::new(127, 255, 255, 255));
+                    address.protocol = address_protocol::LOOPBACK;
                     self.insert_address(address);
                 }
-                let address =
+                let mut address =
                     Address::permanent(index, interface.name, IpAddr::V6(Ipv6Addr::LOCALHOST), 128);
+                address.protocol = address_protocol::LOOPBACK;
                 self.insert_address(address);
             }
             Kind::Ethernet => {
                 let link_local = IpAddr::V6(slaac::link_local(interface.mac));
-                let address = Address::permanent(index, interface.name, link_local, 64);
+                let mut address = Address::permanent(index, interface.name, link_local, 64);
+                address.protocol = address_protocol::LINK_LOCAL;
                 self.insert_address(address);
                 self.add_kernel_route(Route {
                     table: table::LOCAL,
@@ -480,6 +533,34 @@ impl Draft {
         let addresses: Vec<Address> = self.config.addresses_of(index).copied().collect();
         for address in addresses {
             self.add_address_routes(link, &address);
+        }
+    }
+
+    /// Counts one more or one less asking link `index` for the frames of
+    /// `membership`.
+    pub fn ask(&mut self, index: u32, membership: Membership, more: bool) -> Result<(), Errno> {
+        let link = self.link_mut(index)?;
+        let count = link.members(membership);
+        *count = if more {
+            count.checked_add(1).ok_or(Errno::EOVERFLOW)?
+        } else {
+            count.saturating_sub(1)
+        };
+        let interface = link.interface.clone();
+        self.effects.push(Effect::ReceiveMode(interface));
+        // Linux announces no change of the addresses a card receives.
+        match membership {
+            Membership::Unicast => self.dirty = true,
+            _ => self.change_link(index),
+        }
+        Ok(())
+    }
+
+    /// Notes that link `index` changed, once however much of it did.
+    fn change_link(&mut self, index: u32) {
+        let change = Change::Link(index);
+        if !self.changes.contains(&change) {
+            self.changes.push(change);
         }
     }
 
@@ -540,7 +621,7 @@ impl Draft {
         }
         if link.mtu != mtu {
             link.mtu = mtu;
-            self.changes.push(Change::Link(index));
+            self.change_link(index);
         }
         Ok(())
     }
@@ -780,8 +861,8 @@ impl Draft {
                     broadcast: None,
                     label: link.interface.name,
                     scope: scope_of(formed),
-                    // The prefix route is the advertisement's, or none.
-                    flags: address_flags::NOPREFIXROUTE,
+                    flags: 0,
+                    protocol: address_protocol::ROUTER,
                     valid_until: valid,
                     preferred_until: preferred,
                 };
@@ -893,7 +974,10 @@ fn address_routes(config: &Config, link: &Link, address: &Address) -> Vec<Route>
         Prefix::new(addr, len).expect("a host prefix")
     };
     let prefix = address.prefix();
-    let prefix_route = address.flags & address_flags::NOPREFIXROUTE == 0;
+    // An advertised address has the prefix route the advertisement put on
+    // the link, if any.
+    let prefix_route = address.flags & address_flags::NOPREFIXROUTE == 0
+        && address.protocol != address_protocol::ROUTER;
     let base = Route {
         table: table::LOCAL,
         dst: host(address.addr),
@@ -1018,17 +1102,27 @@ pub fn change<T>(edit: impl FnOnce(&mut Draft) -> Result<T, Errno>) -> Result<T,
             Effect::Announce(interface, addr) => super::ethernet::announce(&interface, addr),
             Effect::SolicitRouters(interface) => super::ethernet::solicit_routers(interface),
             Effect::ForgetNeighbors(index) => super::neighbor::flush(index),
-            Effect::ReceiveMode(interface, wanted) => {
-                if let Some(device) = interface.device() {
-                    device.set_receive_mode(
-                        wanted & flags::PROMISC != 0,
-                        wanted & flags::ALLMULTI != 0,
-                    );
-                }
-            }
+            Effect::ReceiveMode(interface) => set_receive_mode(&interface),
         }
     }
     Ok(result)
+}
+
+/// Tells `interface`'s card which frames its link is asked for. Two calls
+/// that change that may come here in either order: each tells the card what
+/// the configuration says by then, so the last leaves it right.
+fn set_receive_mode(interface: &Interface) {
+    static TELLING: IrqSpinLock<()> = IrqSpinLock::new(());
+    let Some(device) = interface.device() else {
+        return;
+    };
+    let _telling = TELLING.lock();
+    if let Some(link) = config().link(interface.index) {
+        device.set_receive_mode(
+            link.promiscuity > 0 || link.unicast > 0,
+            link.all_multicast > 0,
+        );
+    }
 }
 
 /// The timer that ends advertised addresses and routes.
