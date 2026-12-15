@@ -70,7 +70,9 @@ impl Drop for Claims {
 pub struct Overlay {
     shared: Arc<Shared>,
     root: Arc<Node>,
-    asked: Asked,
+    /// What [`FileSystem::options`] gives. The mounts that the layers were
+    /// named through are not kept, so that they can be unmounted.
+    options: String,
     /// The number `statfs` reports, if the overlay has one of its own.
     uuid: Option<[u8; 16]>,
     depth: u32,
@@ -214,10 +216,11 @@ impl Overlay {
 
         let shared = Arc::new(shared);
         let root = root_of(&shared);
+        let options = options::show(&asked, &shared.config, shared.numbers == Numbers::Same);
         Ok(Arc::new(Overlay {
             shared,
             root,
-            asked,
+            options,
             uuid,
             depth,
             _claims: claims,
@@ -301,8 +304,7 @@ impl FileSystem for Overlay {
     }
 
     fn options(&self) -> String {
-        let same_fs = self.shared.numbers == Numbers::Same;
-        options::show(&self.asked, &self.shared.config, same_fs)
+        self.options.clone()
     }
 
     fn unmounted(&self) {
