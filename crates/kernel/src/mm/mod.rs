@@ -6,6 +6,7 @@ pub mod frame;
 mod heap;
 pub mod paging;
 mod row;
+mod scattered;
 pub mod stack;
 pub mod tlb;
 pub mod user;
@@ -20,7 +21,12 @@ pub const PAGE_SIZE: usize = 4096;
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
 pub const PHYS_OFFSET: u64 = epitaph_boot::PHYS_OFFSET;
 pub const KERNEL_DYNAMIC_START: u64 = 0xffff_c000_0000_0000;
-pub const KERNEL_DYNAMIC_END: u64 = 0xffff_e000_0000_0000;
+pub const KERNEL_DYNAMIC_END: u64 = SCATTERED_START;
+/// The kernel's large buffers made of single frames. One entry of the root
+/// table covers them and the dynamic region, which every address space on
+/// `x86_64` has a copy of.
+pub const SCATTERED_START: u64 = 0xffff_c040_0000_0000;
+pub const SCATTERED_END: u64 = SCATTERED_START + (32 << 30);
 pub const KERNEL_IMAGE_BASE: u64 = 0xffff_ffff_8000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,11 +55,45 @@ impl PhysAddr {
     }
 
     /// The physical address of the byte at `virt` in the direct map, where
-    /// the heap and the frame allocator hand out memory.
+    /// the frame allocator hands out memory, and the heap for anything of up
+    /// to a page.
     pub fn from_direct(virt: u64) -> Self {
-        debug_assert!((PHYS_OFFSET..KERNEL_DYNAMIC_START).contains(&virt));
+        assert!((PHYS_OFFSET..KERNEL_DYNAMIC_START).contains(&virt));
         Self(virt - PHYS_OFFSET)
     }
+}
+
+/// Whether memory of the heap is in pieces, so that a device cannot reach
+/// all of it from one address.
+#[inline]
+pub fn is_scattered(bytes: &[u8]) -> bool {
+    scattered::contains(bytes.as_ptr() as u64)
+}
+
+/// The physical memory behind `bytes`, which are on the heap: each piece's
+/// address and length, in order.
+pub fn physical_runs(bytes: &[u8]) -> impl Iterator<Item = (PhysAddr, usize)> + '_ {
+    let start = bytes.as_ptr() as u64;
+    let scattered = is_scattered(bytes);
+    let mut done = 0;
+    core::iter::from_fn(move || {
+        let left = bytes.len() - done;
+        let at = start + done as u64;
+        if left == 0 {
+            return None;
+        }
+        let (phys, len) = match scattered {
+            false => (PhysAddr::from_direct(at), left),
+            true => {
+                let within = at as usize % PAGE_SIZE;
+                let phys = paging::translate(paging::kernel_root(), VirtAddr::new(at))
+                    .expect("a buffer is mapped as long as it lives");
+                (phys, left.min(PAGE_SIZE - within))
+            }
+        };
+        done += len;
+        Some((phys, len))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

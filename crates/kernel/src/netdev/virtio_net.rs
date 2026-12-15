@@ -43,7 +43,7 @@ use virtio::{fill_indirect, Descriptor, Segment};
 use super::{Count, Device, Frame, Offloads, Port, ETHERNET_MTU, MIN_MTU};
 use crate::{
     irq::{self, Handler},
-    kprintln,
+    kprintln, mm,
     pci::Function,
     percpu::{self, CpuSet},
     random,
@@ -153,6 +153,8 @@ struct TxSlot {
     header: [u8; NET_HEADER + ethernet::HEADER],
     frame: Frame,
     table: [Descriptor; TX_SEGMENTS],
+    /// Stands in for `table` when the frame's data is in more pieces.
+    long_table: Vec<Descriptor>,
 }
 
 struct Tx {
@@ -383,11 +385,23 @@ impl Net {
         }
     }
 
-    /// Gives the device a fresh buffer for every free descriptor.
-    fn refill(&self, rx: &mut Rx) {
+    /// A buffer for the device to receive into; `None` without memory for
+    /// one in a single piece.
+    fn receive_buffer(&self) -> Option<Vec<u8>> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(self.buffer_size).ok()?;
+        buffer.resize(self.buffer_size, 0);
+        (!mm::is_scattered(&buffer)).then_some(buffer)
+    }
+
+    /// Gives the device a fresh buffer for every free descriptor, as far as
+    /// there is memory. Returns whether the device has any.
+    fn refill(&self, rx: &mut Rx) -> bool {
         let mut added = false;
         while rx.queue.ring.free() > 0 {
-            let buffer = vec![0u8; self.buffer_size];
+            let Some(buffer) = self.receive_buffer() else {
+                break;
+            };
             let segment = Segment {
                 addr: bus_address(buffer.as_ptr()),
                 len: buffer.len() as u32,
@@ -402,6 +416,7 @@ impl Net {
         if added {
             rx.queue.kick();
         }
+        added || rx.buffers.iter().any(Option::is_some)
     }
 
     /// Takes one used receive buffer of `len` bytes: a whole frame, the
@@ -481,7 +496,11 @@ impl Net {
                     self.take(&mut rx, head, len, &mut frames);
                     taken += 1;
                 }
-                self.refill(&mut rx);
+                // Without a buffer there no interrupt would come.
+                let receives = self.refill(&mut rx);
+                if taken == 0 && !receives {
+                    return true;
+                }
                 if taken == 0 && !rx.queue.ring.enable_interrupts() {
                     if poller {
                         pair.polling.store(false, Ordering::Release);
@@ -625,6 +644,7 @@ impl Net {
             header: [0; NET_HEADER + ethernet::HEADER],
             frame,
             table: [Descriptor::default(); TX_SEGMENTS],
+            long_table: Vec::new(),
         });
         if !self.offload(&mut slot) {
             return None;
@@ -642,6 +662,13 @@ impl Net {
             len: 0,
             device_writes: false,
         }; TX_SEGMENTS];
+        let payload = slot.frame.packet.payload.pieces();
+        if payload
+            .iter()
+            .any(|piece| mm::is_scattered(piece.as_slice()))
+        {
+            return self.add_scattered(tx, slot);
+        }
         let mut count = 0;
         let mut push = |addr: *const u8, len: usize| {
             if len > 0 {
@@ -666,6 +693,41 @@ impl Net {
                 .add_indirect(bus_address(slot.table.as_ptr()), len)
         } else {
             tx.queue.ring.add(&segments[..count])
+        };
+        match head {
+            Some(head) => {
+                tx.inflight[usize::from(head)] = Some(slot);
+                Ok(())
+            }
+            None => Err(slot),
+        }
+    }
+
+    /// [`Net::add`] for a frame whose data the device cannot reach in one
+    /// piece for each slice.
+    #[cold]
+    fn add_scattered(&self, tx: &mut Tx, mut slot: Box<TxSlot>) -> Result<(), Box<TxSlot>> {
+        let packet = &slot.frame.packet;
+        let headers = [&slot.header[..], packet.head()];
+        let payload = packet.payload.pieces().iter().map(|piece| piece.as_slice());
+        let segments: Vec<Segment> = headers
+            .into_iter()
+            .chain(payload)
+            .flat_map(mm::physical_runs)
+            .map(|(addr, len)| Segment {
+                addr: addr.as_u64(),
+                len: len as u32,
+                device_writes: false,
+            })
+            .collect();
+        let head = if self.indirect {
+            slot.long_table = vec![Descriptor::default(); segments.len()];
+            let len = fill_indirect(&mut slot.long_table, &segments);
+            tx.queue
+                .ring
+                .add_indirect(bus_address(slot.long_table.as_ptr()), len)
+        } else {
+            tx.queue.ring.add(&segments)
         };
         match head {
             Some(head) => {

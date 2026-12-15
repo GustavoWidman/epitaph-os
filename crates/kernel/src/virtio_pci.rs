@@ -317,7 +317,8 @@ impl Queue {
 }
 
 /// The bus address of a buffer in the direct map, which is its physical
-/// address: the machines the kernel runs on have no IOMMU in the way.
+/// address: the machines the kernel runs on have no IOMMU in the way. One of
+/// more than a page may be in pieces, see [`crate::mm::physical_runs`].
 pub fn bus_address<T>(pointer: *const T) -> u64 {
     PhysAddr::from_direct(pointer as u64).as_u64()
 }
