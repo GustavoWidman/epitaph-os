@@ -35,6 +35,7 @@ numbers! {
     fchownat 260 54
     fcntl 72 25
     getgroups 115 158
+    getitimer 36 102
     getpid 39 172
     getppid 110 173
     getresgid 120 150
@@ -62,6 +63,7 @@ numbers! {
     setfsuid 122 151
     setgid 106 144
     setgroups 116 159
+    setitimer 38 103
     sethostname 170 161
     setregid 114 143
     setresgid 119 149

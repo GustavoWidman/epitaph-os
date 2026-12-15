@@ -7,6 +7,7 @@ use core::sync::atomic::Ordering;
 use abi::{SigactionFlags, Signal};
 
 use super::{
+    alarm::Setting,
     current, release,
     signal::{self, CLD_DUMPED, CLD_EXITED, CLD_KILLED, SIG_IGN},
     ExitStatus, Life, Process,
@@ -91,6 +92,8 @@ fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     if process.pid == 1 {
         kprintln!("Epitaph init exited status={status}");
     }
+    // The timer holds the process until it is taken back.
+    process.set_alarm(Setting::default());
     let children: Vec<Arc<Process>> = core::mem::take(&mut process.family.lock().children);
     job::process_ends(process, &children);
     for child in &children {
