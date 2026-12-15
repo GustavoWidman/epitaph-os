@@ -144,6 +144,10 @@ On `aarch64` the GICv3 delivers INTID 27 for the virtual timer, SGI 0 for the re
 
 A device that signals interrupts by message, a PCI function with MSI-X, asks `irq::allocate_msi` for one message per target CPU. On `x86_64` each message is a local APIC vector, written to `0xfee00000` with the target's APIC ID in bits 12 to 19. On `aarch64` each is an LPI from 8192 up, translated by the GIC ITS that the MADT names: the kernel gives every redistributor a property and a pending table, maps the function's requester ID as the ITS DeviceID with room for 64 events, maps each event to the LPI and the target CPU's collection, and the device writes the event number to `GITS_TRANSLATER`. Either way the interrupt runs its handler on the CPU it targets, from one table of 256 handlers set once before the device learns the message.
 
+### The kernel's log
+
+What the kernel prints goes to the serial port and, with a level and the time, into a ring of 128 KiB, the `klog` crate's, which drops its oldest lines as a whole. `syslog` reads and clears it for `CAP_SYSLOG` and sets which levels the serial port shows. A message may come from where the kernel can wake no task, so a read that waits for one looks every 100 ms. There is no `/dev/kmsg`; `dmesg` falls back to the call.
+
 ## Randomness
 
 Random bytes come from one pool and a generator per CPU, after the design of Linux's `drivers/char/random.c`. The `random` crate holds the parts that know nothing of the kernel: ChaCha20 on as many blocks at once as the vector registers hold (six on `aarch64`, three on `x86_64`), BLAKE2s, the pool and the generator.
@@ -168,7 +172,6 @@ A generator keeps the rest of one ChaCha20 pass. The pass's first 32 bytes are t
 `getrandom` and `/dev/random` wait until the pool is seeded, or fail with `EAGAIN` for a caller that does not want to wait; `GRND_INSECURE` and `/dev/urandom` never wait. Everything in the kernel that needs random bytes takes them from the same generators: `AT_RANDOM`, the places of mappings, the secret behind TCP's sequence numbers and ports, MAC addresses and UUIDs.
 
 The vDSO's `getrandom` makes bytes in user mode, from the same ChaCha20 assembly. The caller gives each thread an opaque state, whose size and mapping flags the function tells when asked; the mapping is `MAP_DROPPABLE`, so a forked child finds its states empty and takes new keys. A state holds a key, the rest of a pass, and the generation it was made under. The kernel writes its own generation to the vDSO's data page, and a state of another generation first asks the system call for a new key. Until the pool is seeded, every call is the system call. So is one from a signal handler that interrupted the function in its own thread and finds the state in use.
-
 ## Looking into a hung machine
 
 A break on the serial line followed within 5 seconds by `t` has the kernel list what every task is doing, from the serial port's interrupt handler, so it answers while no task gets to run. Any other key after a break prints the keys there are; what is typed without a break goes to the terminal. The list is one line for each CPU, with its running task and the length of its queue, and one for each task: its process and name, whether it runs, is queued or is blocked, on which CPU, and for a task that is off its CPU the return addresses on its stack. It ends with `Epitaph tasks end`. The report tries each lock it needs for 100 ms and says which ones stayed held instead of waiting for them.
