@@ -157,16 +157,17 @@ pub(super) fn count_cached(delta: isize) {
 /// Empties every CPU's caches into the shared allocators, so that free
 /// memory reads what the caches hold as free and slab pages whose objects
 /// all came back are freed. Other CPUs empty theirs from the reschedule
-/// IPI; this waits for them.
+/// IPI; this waits for them. It allocates nothing, since an object of its
+/// own would keep a slab page in use while the caller counts.
 pub fn drain_all() {
     let me = percpu::this().id;
-    let others: alloc::vec::Vec<_> = percpu::all().filter(|cpu| cpu.id != me).collect();
-    for cpu in &others {
+    let others = || percpu::all().filter(|cpu| cpu.id != me);
+    for cpu in others() {
         cpu.caches.drain.store(true, Ordering::Release);
         smp::kick(cpu);
     }
     drain();
-    for cpu in &others {
+    for cpu in others() {
         while cpu.caches.drain.load(Ordering::Acquire) {
             tlb::poll();
             spin_loop();
