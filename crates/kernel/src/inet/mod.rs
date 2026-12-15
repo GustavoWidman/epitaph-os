@@ -422,10 +422,21 @@ fn input(config: &Config, packet: Packet, index: u32, out: &mut Queue) {
         }
         Err(_) => return dropped(),
     };
-    // Loopback addresses never come off a wire, as on Linux, which takes
-    // them for martians.
-    if index != LOOPBACK && (ip::is_loopback(datagram.dst) || ip::is_loopback(datagram.src)) {
-        return dropped();
+    // Loopback addresses never come off a wire, nor does a packet from one
+    // of this host's addresses or from a group: Linux takes them for
+    // martians.
+    if index != LOOPBACK {
+        let group = match datagram.src {
+            IpAddr::V4(v4) => v4.is_broadcast() || v4.is_multicast(),
+            IpAddr::V6(v6) => v6.is_multicast(),
+        };
+        if group
+            || ip::is_loopback(datagram.dst)
+            || ip::is_loopback(datagram.src)
+            || config.is_local(datagram.src)
+        {
+            return dropped();
+        }
     }
     if !config.is_local(datagram.dst) {
         let group = match datagram.dst {
