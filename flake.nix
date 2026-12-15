@@ -52,7 +52,7 @@
           let p = nixpkgs.legacyPackages.${system};
           in builtins.concatStringsSep " "
             (map (pkg: builtins.unsafeDiscardStringContext (toString pkg))
-              [ p.bash p.coreutils p.python3 ]);
+              [ p.bash p.coreutils p.python3 p.openssh ]);
         linuxKernel = {
           x86_64 = nixpkgs.legacyPackages.x86_64-linux.linuxPackages_latest.kernel;
           aarch64 = nixpkgs.legacyPackages.aarch64-linux.linuxPackages_latest.kernel;

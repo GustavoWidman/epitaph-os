@@ -1,2 +1,5 @@
 root:x:0:
 tty:x:5:
+sshd:x:74:
+user:x:1000:
+nobody:x:65534:
