@@ -487,6 +487,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ptrace"
+version = "0.73.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
