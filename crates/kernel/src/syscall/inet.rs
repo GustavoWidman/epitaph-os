@@ -340,15 +340,14 @@ pub fn listen(socket: Socket, backlog: i32) -> Result {
     Ok(0)
 }
 
-/// The peer a socket may reach: one a route leads to, through the device
-/// the socket is bound to if it is, the wildcard meaning this machine.
-fn reachable(socket: &Socket, address: SocketAddr) -> Result<SocketAddr> {
+/// The peer `address` names to a socket, the wildcard meaning this machine.
+/// Whether a route leads there is for the socket to find out, once, when
+/// it connects or sends.
+fn peer(socket: &Socket, address: SocketAddr) -> Result<SocketAddr> {
     if socket.family() == Family::V6 && address.is_ipv4() && v6only(socket) {
         return Err(Errno::ENETUNREACH);
     }
-    let address = inet::destination(address);
-    inet::path(address.ip(), common(socket).device)?;
-    Ok(address)
+    Ok(inet::destination(address))
 }
 
 /// The MTU of the route to a connected socket's peer, for `IP_MTU`.
@@ -381,7 +380,7 @@ pub fn connect(file: &OpenFile, socket: Socket, address: u64, length: u32) -> Re
     let datagram = !matches!(socket, Socket::Tcp(_));
     let target = read_address(socket.family(), address, length, datagram)?;
     let address = match target {
-        Target::Address(address) => Some(reachable(&socket, address)?),
+        Target::Address(address) => Some(peer(&socket, address)?),
         Target::Unspecified => None,
     };
     match (socket, address) {
@@ -981,7 +980,7 @@ fn send(
         0 => None,
         _ if matches!(socket, Socket::Tcp(_)) => None,
         to => match read_address(socket.family(), to, to_length, true)? {
-            Target::Address(address) => Some(reachable(socket, address)?),
+            Target::Address(address) => Some(peer(socket, address)?),
             Target::Unspecified => return Err(Errno::EAFNOSUPPORT),
         },
     };

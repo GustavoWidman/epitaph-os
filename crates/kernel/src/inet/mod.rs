@@ -152,6 +152,16 @@ pub struct Path {
     /// The most payload a TCP packet may carry, past one segment, for the
     /// output path or the card to segment.
     pub segment_limit: usize,
+    /// The address to send from, unless the socket has its own.
+    source: Option<IpAddr>,
+}
+
+impl Path {
+    /// The address to send from: `ENETUNREACH` when the interface has
+    /// none.
+    pub fn source(&self) -> Result<IpAddr, Errno> {
+        self.source.ok_or(Errno::ENETUNREACH)
+    }
 }
 
 /// Where packets to `dst` go, through interface `device` unless zero;
@@ -175,6 +185,7 @@ pub fn path(dst: IpAddr, device: u32) -> Result<Path, Errno> {
         local: path.local,
         broadcast: path.route.kind == RouteKind::Broadcast,
         segment_limit,
+        source: config.source_along(&path, dst),
     })
 }
 
@@ -341,8 +352,13 @@ fn packet_destination(packet: &Packet) -> Option<IpAddr> {
 }
 
 /// Sends `packet` along its route: back in through `lo` when it is for
-/// this machine, else out its interface.
+/// this machine, else out its interface. A trusted packet was built for
+/// this machine, so it takes no route: should the address have gone since,
+/// the input path drops it.
 fn output(config: &Config, packet: Packet, device: u32, out: &mut Queue) {
+    if packet.trusted {
+        return loopback(config, packet, out);
+    }
     let Some(dst) = packet_destination(&packet) else {
         return;
     };
@@ -357,9 +373,6 @@ fn output(config: &Config, packet: Packet, device: u32, out: &mut Queue) {
             };
             match link.interface.kind {
                 Kind::Loopback => loopback(config, packet, out),
-                // A packet built without checksums was meant to stay on
-                // this machine, and the route changed since.
-                Kind::Ethernet if packet.trusted => link.interface.count(Count::SendError),
                 Kind::Ethernet => netdev::ethernet::output(link, &route, dst, packet),
             }
         }
@@ -414,8 +427,7 @@ fn input(config: &Config, packet: Packet, index: u32, out: &mut Queue) {
     if index != LOOPBACK && (ip::is_loopback(datagram.dst) || ip::is_loopback(datagram.src)) {
         return dropped();
     }
-    let local = config.is_local(datagram.dst);
-    if !local {
+    if !config.is_local(datagram.dst) {
         let group = match datagram.dst {
             IpAddr::V4(v4) => {
                 v4.is_broadcast()

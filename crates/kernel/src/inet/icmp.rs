@@ -381,7 +381,12 @@ impl RawSocket {
     }
 
     pub fn connect(&self, remote: Option<SocketAddr>) -> Result<(), Errno> {
-        self.state.lock().remote = remote.map(|remote| super::destination(remote).ip());
+        let mut state = self.state.lock();
+        let remote = remote.map(|remote| super::destination(remote).ip());
+        if let Some(remote) = remote {
+            super::path(remote, state.options.device)?;
+        }
+        state.remote = remote;
         Ok(())
     }
 
@@ -410,7 +415,7 @@ impl RawSocket {
         }
         let src = match local {
             Some(local) => local,
-            None => super::source_for(dst, options.device)?,
+            None => path.source()?,
         };
         let header_len = if dst.is_ipv6() { 40 } else { 20 };
         if data.len() > 65_535 - 40 {
@@ -466,7 +471,7 @@ impl RawSocket {
             return Err(Errno::EMSGSIZE);
         }
         if head[12..16] == [0; 4] {
-            let IpAddr::V4(src) = super::source_for(IpAddr::V4(dst), options.device)? else {
+            let IpAddr::V4(src) = path.source()? else {
                 return Err(invalid());
             };
             head[12..16].copy_from_slice(&src.octets());

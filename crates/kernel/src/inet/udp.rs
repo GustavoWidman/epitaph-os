@@ -280,7 +280,7 @@ impl UdpSocket {
             if !path.local && ip_header + udp::HEADER + length > path.mtu {
                 return Err(Errno::EMSGSIZE);
             }
-            let source = super::source_for(dst.ip(), device)?;
+            let source = path.source()?;
             if state.local.is_none() {
                 let any = SocketAddr::new(self.family.any(), 0);
                 self.take_port(&mut state, any)?;

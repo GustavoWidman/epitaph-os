@@ -256,7 +256,11 @@ impl Config {
     /// source, else an address of the route's interface, of the scope
     /// `dst` needs.
     pub fn source_for(&self, dst: IpAddr, oif: u32) -> Option<IpAddr> {
-        let path = self.path(dst, oif)?;
+        self.source_along(&self.path(dst, oif)?, dst)
+    }
+
+    /// The source address for packets to `dst` along `path`.
+    pub fn source_along(&self, path: &Path, dst: IpAddr) -> Option<IpAddr> {
         if let Some(source) = path.route.prefsrc {
             return Some(source);
         }
