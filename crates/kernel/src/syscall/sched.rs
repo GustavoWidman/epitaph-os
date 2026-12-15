@@ -48,7 +48,7 @@ pub fn sched_setaffinity(tid: Pid, len: u64, mask: u64) -> Result {
     uaccess::copy_from_user(mask, &mut bytes[..read])?;
     let task = thread(tid)?;
     let target = task.user().ok_or(Errno::ESRCH)?;
-    if !process::cred().may_schedule(&target.cred()) {
+    if !process::cred().may_schedule(&target.own_cred()) {
         return Err(Errno::EPERM);
     }
     let cpus = CpuSet(u64::from_le_bytes(bytes)).intersect(percpu::online());
@@ -65,7 +65,7 @@ fn rights(target: &Task) -> Result<Rights> {
     let cred = process::cred();
     let limit = |resource| user.process().rlimit(resource).rlim_cur;
     Ok(Rights {
-        owner: cred.may_schedule(&user.cred()),
+        owner: cred.may_schedule(&user.own_cred()),
         capable: cred.capable(Capability::SysNice),
         nice_limit: limit(RLIMIT_NICE),
         priority_limit: limit(RLIMIT_RTPRIO),
@@ -293,7 +293,7 @@ pub fn ioprio_set(which: u32, who: i32, priority: u32) -> Result {
         return Err(Errno::EPERM);
     }
     for task in io_threads(which, who)? {
-        let uid = task.user().ok_or(Errno::ESRCH)?.cred().uid;
+        let uid = task.user().ok_or(Errno::ESRCH)?.own_cred().uid;
         if ![cred.uid, cred.euid].contains(&uid) && !cred.capable(Capability::SysNice) {
             return Err(Errno::EPERM);
         }

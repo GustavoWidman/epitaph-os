@@ -211,7 +211,7 @@ pub fn capget(header: u64, data: u64) -> Result {
         cred()
     } else {
         let (_, task) = find_thread(None, pid)?;
-        task.user().ok_or(Errno::ESRCH)?.cred()
+        task.user().ok_or(Errno::ESRCH)?.own_cred()
     };
     let sets = [cred.effective, cred.permitted, cred.inheritable];
     let mut bytes = Vec::new();

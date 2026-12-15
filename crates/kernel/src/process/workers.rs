@@ -9,14 +9,15 @@
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
 use cred::Cred;
+use spin::Once;
 use vfs::{FdTable, FsContext};
 
-use super::{current, Mm, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK};
+use super::{current, work, Mm, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK};
 use crate::{
     arch::{CurrentArch, User},
     cgroup,
@@ -275,34 +276,14 @@ impl Workers {
     }
 
     fn add_worker(&self, class: Class) -> bool {
-        let current = current();
-        let process = current.process().clone();
-        let thread = Thread::new(
-            process.pid(),
-            process.clone(),
-            current.thread().cred(),
-            None,
-            Resources::default(),
-            ThreadSignals::new(u64::MAX, NO_ALTSTACK),
-            CurrentArch::new_user_context(),
-        );
-        thread.set_comm(alloc::format!("iou-wrk-{}", process.pid()).as_bytes());
+        let process = current().process().clone();
+        let name = alloc::format!("iou-wrk-{}", process.pid());
         let cpus = CpuSet(self.cpus.load(Ordering::Relaxed));
-        let body = {
+        let serve = {
             let process = process.clone();
-            move || {
-                process.workers().serve(class);
-                drop(process);
-                end();
-            }
+            move || process.workers().serve(class)
         };
-        let Ok(task) = sched::new_user_task("worker", thread, cpus, body) else {
-            return false;
-        };
-        let group = process.membership().group();
-        cgroup::with_tree(|tree| sched::set_place(&task, cgroup::place(tree, group)));
-        sched::wake(&task);
-        true
+        start_thread(&process, &name, cpus, serve).is_some()
     }
 
     /// What a worker does with its life.
@@ -363,6 +344,86 @@ fn interrupt(worker: &Arc<Task>) {
     let thread = worker.user().expect("a worker has a user side");
     thread.exit_requested.store(true, Ordering::Release);
     sched::interrupt(worker);
+}
+
+/// Starts a kernel thread of the calling thread's process, `process`, which
+/// ends after `body`.
+fn start_thread(
+    process: &Arc<Process>,
+    name: &str,
+    cpus: CpuSet,
+    body: impl FnOnce() + Send + 'static,
+) -> Option<Arc<Task>> {
+    let thread = Thread::new(
+        process.pid(),
+        process.clone(),
+        current().thread().cred(),
+        None,
+        Resources::default(),
+        ThreadSignals::new(u64::MAX, NO_ALTSTACK),
+        CurrentArch::new_user_context(),
+    );
+    thread.set_comm(name.as_bytes());
+    let body = move || {
+        body();
+        end();
+    };
+    let task = sched::new_user_task("worker", thread, cpus, body).ok()?;
+    let group = process.membership().group();
+    cgroup::with_tree(|tree| sched::set_place(&task, cgroup::place(tree, group)));
+    sched::wake(&task);
+    Some(task)
+}
+
+/// A kernel thread of a process that does one thing as one identity for as
+/// long as it is there.
+pub struct Helper {
+    task: Once<Arc<Task>>,
+    is_gone: AtomicBool,
+    gone: WaitQueue,
+}
+
+impl Helper {
+    /// Starts one for the calling thread's process, which runs `body` on
+    /// `cpus` as `identity`. Whoever ends the process has to join it first.
+    pub fn start(
+        name: &str,
+        cpus: CpuSet,
+        identity: Identity,
+        body: impl FnOnce() + Send + 'static,
+    ) -> Option<Arc<Helper>> {
+        let helper = Arc::new(Helper {
+            task: Once::new(),
+            is_gone: AtomicBool::new(false),
+            gone: WaitQueue::new(),
+        });
+        let serve = {
+            let helper = helper.clone();
+            move || {
+                let me = current();
+                me.thread().adopt(&identity);
+                drop(identity);
+                body();
+                work::finish();
+                me.thread().shed();
+                helper.is_gone.store(true, Ordering::Release);
+                helper.gone.wake_all();
+            }
+        };
+        let task = start_thread(current().process(), name, cpus, serve)?;
+        helper.task.call_once(|| task);
+        Some(helper)
+    }
+
+    pub fn task(&self) -> &Arc<Task> {
+        self.task.get().expect("set as it starts")
+    }
+
+    /// Waits until it has let go of what its identity is.
+    pub fn join(&self) {
+        self.gone
+            .wait_until(|| self.is_gone.load(Ordering::Acquire).then_some(()));
+    }
 }
 
 /// Ends the calling worker.
