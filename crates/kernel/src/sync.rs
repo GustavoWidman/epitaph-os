@@ -171,10 +171,11 @@ impl<T> SpinLock<T> {
 
     /// Takes the lock if it is free.
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
+        // A guard made for a lock that another holds would free it.
         self.locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
-            .then_some(SpinLockGuard { lock: self })
+            .then(|| SpinLockGuard { lock: self })
     }
 }
 
