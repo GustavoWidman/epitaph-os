@@ -7,7 +7,7 @@ use super::{
     build,
     recv::ReceiveQueue,
     send::{Scoreboard, SendQueue},
-    Config, Error, Events, Info, Output, Segment, Seq, State,
+    Config, Error, Events, Info, Output, Segment, Seq, State, Timer,
 };
 use crate::{
     bytes::{Bytes, Payload},
@@ -540,6 +540,20 @@ impl Connection {
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// The timer that runs, how often it went off without an answer, and how
+    /// long it has left.
+    pub fn timer(&self, now: Instant) -> Option<(Timer, u32, Duration)> {
+        let time_wait = self.close_at.filter(|_| self.state == State::TimeWait);
+        [
+            (Timer::Retransmit, self.retries, self.rto_at),
+            (Timer::Probe, self.persist_probes, self.persist_at),
+            (Timer::TimeWait, 0, time_wait),
+            (Timer::Keepalive, self.keepalive_probes, self.keepalive_at),
+        ]
+        .into_iter()
+        .find_map(|(timer, tries, at)| Some((timer, tries, at?.since(now))))
     }
 
     fn rto(&self) -> Duration {

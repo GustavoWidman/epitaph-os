@@ -30,6 +30,7 @@ pub mod bridge;
 pub mod bytes;
 pub mod checksum;
 pub mod conf;
+pub mod diag;
 pub mod exception;
 pub mod frag;
 pub mod gso;
