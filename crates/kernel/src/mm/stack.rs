@@ -16,8 +16,9 @@ use super::{
 };
 use crate::sync::IrqSpinLock;
 
-/// The size of every task's kernel stack, in pages.
-pub const TASK_STACK_PAGES: usize = 8;
+/// The size of every task's kernel stack, in pages: 32 KiB, and twice that
+/// in an unoptimized build, whose frames run several times larger.
+pub const TASK_STACK_PAGES: usize = if cfg!(debug_assertions) { 16 } else { 8 };
 /// Freed task stacks kept mapped for reuse.
 const CACHED_STACKS: usize = 4;
 
