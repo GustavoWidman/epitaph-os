@@ -99,11 +99,9 @@ fn threads() {
     expect(pidfd_kill(pidfd, 0), Ok(0), "signal 0 to a thread");
     drop(stop);
     let _ = thread.join();
-    expect(
-        poll(pidfd, ENDED, PATIENCE),
-        ENDED | POLLHUP,
-        "an ended thread",
-    );
+    // It has ended before it is gone.
+    expect(poll(pidfd, 0, PATIENCE), POLLHUP, "a thread that is gone");
+    expect(ready(pidfd, ENDED), ENDED | POLLHUP, "an ended thread");
     expect(
         pidfd_kill(pidfd, 0),
         Err(ESRCH),

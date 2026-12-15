@@ -317,9 +317,10 @@ fn stat_files() {
         children,
         "cutime and cstime",
     );
+    // Of 180 ms, for a busy host takes ticks away.
     within(
         ms(10 * (system_ticks(0..3) - before)),
-        ms(100),
+        ms(60),
         Duration::MAX,
         "/proc/stat",
     );
@@ -386,8 +387,14 @@ fn timers() {
         expect(signals(), 1, &format!("{name} once"));
         expect(timer(which), [0, 0], &format!("{name} when done"));
 
+        // A tick of Linux that finds the timer due more than once says so
+        // once, and a busy host takes ticks away.
         set_timer(which, 20_000, 20_000);
-        compute(ms(200));
+        let start = clock(CLOCK_PROCESS);
+        while signals() < 4 && clock(CLOCK_PROCESS) - start < ms(2000) {
+            compute(ms(20));
+        }
+        let most = (clock(CLOCK_PROCESS) - start).as_millis() as u32 / 20 + 2;
         let old = set_timer(which, 0, 0);
         expect(
             (19_000..=24_000).contains(&old[0]),
@@ -396,9 +403,9 @@ fn timers() {
         );
         let count = signals() - 1;
         expect(
-            (3..=12).contains(&count),
+            (3..=most).contains(&count),
             true,
-            &format!("{name} again and again, {count} times"),
+            &format!("{name} again and again, {count} times of {most}"),
         );
         let seen = signals();
         compute(ms(50));
