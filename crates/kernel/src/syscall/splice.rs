@@ -12,7 +12,7 @@ use alloc::{sync::Arc, vec};
 use abi::{Errno, OpenFlags};
 use vfs::{FileType, OpenFile, Whence};
 
-use super::Result;
+use super::{fs::writing, Result};
 use crate::{pipe, process::current, uaccess};
 
 /// The most one call moves, Linux's `MAX_RW_COUNT`.
@@ -148,6 +148,13 @@ fn copy(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Res
     Ok(done)
 }
 
+/// [`copy`] to what may be a program, whose privileges do not outlive a
+/// change of its contents.
+fn copy_to(input: &mut End, output: &mut End, len: usize, nonblocking: bool) -> Result<usize> {
+    let file = output.file;
+    writing(file, || copy(input, output, len, nonblocking))
+}
+
 /// Copies from a file that is not a pipe: the output writes each piece
 /// straight from the file's pages, with no buffer between them, and
 /// `/dev/null` takes them without a copy at all.
@@ -227,7 +234,7 @@ pub fn splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len: u64, flag
     let nonblocking = flags & SPLICE_F_NONBLOCK != 0
         || (in_pipe && input.nonblocking())
         || (out_pipe && output.nonblocking());
-    let moved = copy(
+    let moved = copy_to(
         &mut End {
             file: &input,
             pipe: in_pipe,
@@ -291,7 +298,7 @@ pub fn sendfile(out_fd: i32, in_fd: i32, offset: u64, count: u64) -> Result {
     }
     let mut in_offset = Offset::read(offset)?;
     let out_pipe = pipe::is_pipe(&output);
-    let moved = copy(
+    let moved = copy_to(
         &mut End {
             file: &input,
             pipe: in_pipe,
@@ -353,7 +360,7 @@ pub fn copy_file_range(
             return Err(Errno::EINVAL);
         }
     }
-    let moved = copy(
+    let moved = copy_to(
         &mut End {
             file: &input,
             pipe: false,

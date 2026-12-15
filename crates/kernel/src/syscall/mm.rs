@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 
 use abi::{Errno, MapFlags, ProtFlags};
-use vfs::FileType;
+use vfs::{FileType, MountFlags};
 
 use super::Result;
 use crate::{
@@ -72,6 +72,10 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
     let location = file.path().ok_or(Errno::ENODEV)?;
     if location.file_type() != FileType::Regular {
         return Err(Errno::ENODEV);
+    }
+    if protection.contains(Protection::EXEC) && location.mount_flags().contains(MountFlags::NOEXEC)
+    {
+        return Err(Errno::EPERM);
     }
     let mut object = FileObject::new(location.clone(), access.writable()).ok_or(Errno::ENODEV)?;
     if sharing == Sharing::Shared {

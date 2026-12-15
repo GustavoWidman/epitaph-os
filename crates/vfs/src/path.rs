@@ -151,7 +151,8 @@ impl Path {
         }
     }
 
-    pub(crate) fn is_mount_root(&self) -> bool {
+    /// Whether a filesystem is mounted with its root here.
+    pub fn is_mount_root(&self) -> bool {
         Arc::ptr_eq(&self.dentry, &self.mount.root)
     }
 

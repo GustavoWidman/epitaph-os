@@ -55,15 +55,17 @@ use alloc::{
 };
 use core::{
     ops::{Deref, Range},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     time::Duration,
 };
 
 use abi::{Errno, Timespec};
+use cred::FILE_CAPS_XATTR;
 use ext4::{BlockSource, Error, Filesystem, Options};
 use vfs::{
     Dev, DirEntry, FileSystem, FileType, FsStats, Inode, Metadata, NewNode, Page, PageSet,
-    RenameMode, SetAttr, TimeSet, WriteAt, PAGE_SIZE, XATTR_CREATE, XATTR_REPLACE,
+    RenameMode, SetAttr, TimeSet, WriteAt, PAGE_SIZE, S_ISGID, S_ISUID, XATTR_CREATE,
+    XATTR_REPLACE,
 };
 
 use crate::{
@@ -95,6 +97,10 @@ const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
 const NAME_CHANGE_BLOCKS: u64 = 8;
 /// The largest file a 4 KiB-block filesystem addresses: 2^32 blocks.
 const MAX_FILE: u64 = PAGE << 32;
+/// What [`Node`] knows about a file's capabilities.
+const FILE_CAPS_UNKNOWN: u8 = 0;
+const FILE_CAPS_NONE: u8 = 1;
+const FILE_CAPS_SOME: u8 = 2;
 const FALLOC_FL_KEEP_SIZE: u32 = 0x1;
 const FALLOC_FL_PUNCH_HOLE: u32 = 0x2;
 const FALLOC_FL_ZERO_RANGE: u32 = 0x10;
@@ -1214,6 +1220,10 @@ struct Node {
     /// A truncate to nothing cut contents, and no writer closed the file
     /// since.
     emptied: AtomicBool,
+    /// Whether the file has file capabilities, one of `FILE_CAPS_*`:
+    /// every write asks. Changes and answers both hold the filesystem's
+    /// lock.
+    file_caps: AtomicU8,
     me: Weak<Node>,
 }
 
@@ -1256,6 +1266,7 @@ impl Node {
             io: Mutex::new(()),
             writable_maps: AtomicUsize::new(0),
             emptied: AtomicBool::new(false),
+            file_caps: AtomicU8::new(FILE_CAPS_UNKNOWN),
             me: me.clone(),
         });
         nodes.insert(ino, node.clone());
@@ -2644,6 +2655,24 @@ impl Inode for Node {
         self.shared.fs.read().read_link(&raw).map_err(report)
     }
 
+    fn privileged(&self) -> bool {
+        if self.raw.lock().perm() & (S_ISUID | S_ISGID) != 0 {
+            return true;
+        }
+        match self.file_caps.load(Ordering::Acquire) {
+            FILE_CAPS_UNKNOWN => {
+                let fs = self.shared.fs.read();
+                let raw = self.raw();
+                let xattrs = fs.xattrs(&raw).unwrap_or_default();
+                let has = xattrs.iter().any(|xattr| xattr.name == FILE_CAPS_XATTR);
+                let known = if has { FILE_CAPS_SOME } else { FILE_CAPS_NONE };
+                self.file_caps.store(known, Ordering::Release);
+                has
+            }
+            known => known == FILE_CAPS_SOME,
+        }
+    }
+
     fn getxattr(&self, name: &[u8]) -> vfs::Result<Vec<u8>> {
         let raw = self.raw();
         let xattrs = self.shared.fs.read().xattrs(&raw).map_err(report)?;
@@ -2675,6 +2704,7 @@ impl Inode for Node {
         };
         {
             let mut fs = self.shared.fs.write();
+            self.file_caps.store(FILE_CAPS_UNKNOWN, Ordering::Release);
             match fs.set_xattr(self.ino, name, value, how, now()) {
                 Ok(()) => {}
                 Err(Error::NotFound) => return Err(Errno::ENODATA),
@@ -2691,6 +2721,7 @@ impl Inode for Node {
         self.shared.writable()?;
         {
             let mut fs = self.shared.fs.write();
+            self.file_caps.store(FILE_CAPS_UNKNOWN, Ordering::Release);
             match fs.remove_xattr(self.ino, name, now()) {
                 Ok(()) => {}
                 Err(Error::NotFound) => return Err(Errno::ENODATA),
