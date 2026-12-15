@@ -187,6 +187,46 @@ impl AnySocket {
         Ok(server)
     }
 
+    /// Writes the name it is bound to.
+    pub fn name(self, address: u64, length: u64) -> Result {
+        match self {
+            AnySocket::Inet(socket) => inet::getsockname(socket, address, length),
+            AnySocket::Link(socket) => link::getsockname(&socket, address, length),
+            AnySocket::Unix(socket) => {
+                write_address(address, length, &socket.address())?;
+                Ok(0)
+            }
+        }
+    }
+
+    /// Writes the name of the socket it is connected to.
+    pub fn peer_name(self, address: u64, length: u64) -> Result {
+        match self {
+            AnySocket::Inet(socket) => inet::getpeername(socket, address, length),
+            AnySocket::Link(socket) => link::getpeername(&socket, address, length),
+            AnySocket::Unix(socket) => {
+                write_address(address, length, &socket.peer_address()?)?;
+                Ok(0)
+            }
+        }
+    }
+
+    pub fn option(self, level: u32, name: u32, room: OptionRoom) -> Result {
+        match self {
+            AnySocket::Inet(socket) => inet::getsockopt(socket, level, name, room),
+            AnySocket::Link(socket) => link::getsockopt(&socket, level, name, room),
+            AnySocket::Unix(socket) => unix_option(&socket, level, name, room),
+        }
+    }
+
+    pub fn set_option(self, level: u32, name: u32, value: u64, length: u32) -> Result {
+        match self {
+            AnySocket::Inet(socket) => inet::setsockopt(socket, level, name, value, length),
+            AnySocket::Link(socket) => link::setsockopt(&socket, level, name, value, length),
+            AnySocket::Unix(socket) => set_unix_option(&socket, level, name, value, length),
+        }
+    }
+
     pub fn shutdown(self, how: u32) -> Result {
         let socket = match self {
             AnySocket::Inet(socket) => return inet::shutdown(socket, how),
@@ -430,54 +470,86 @@ pub fn accept4(fd: i32, address: u64, length: u64, flags: u32) -> Result {
 }
 
 pub fn getsockname(fd: i32, address: u64, length: u64) -> Result {
-    let socket = match socket_of(fd)? {
-        (_, AnySocket::Inet(socket)) => return inet::getsockname(socket, address, length),
-        (_, AnySocket::Link(socket)) => return link::getsockname(&socket, address, length),
-        (_, AnySocket::Unix(socket)) => socket,
-    };
-    write_address(address, length, &socket.address())?;
-    Ok(0)
+    socket_of(fd)?.1.name(address, length)
 }
 
 pub fn getpeername(fd: i32, address: u64, length: u64) -> Result {
-    let socket = match socket_of(fd)? {
-        (_, AnySocket::Inet(socket)) => return inet::getpeername(socket, address, length),
-        (_, AnySocket::Link(socket)) => return link::getpeername(&socket, address, length),
-        (_, AnySocket::Unix(socket)) => socket,
-    };
-    write_address(address, length, &socket.peer_address()?)?;
-    Ok(0)
+    socket_of(fd)?.1.peer_name(address, length)
 }
 
 pub fn shutdown(fd: i32, how: u32) -> Result {
     socket_of(fd)?.1.shutdown(how)
 }
 
-/// Writes an option value cut to the length at `length`, and its whole
-/// length back.
-fn write_option(value: u64, length: u64, bytes: &[u8]) -> Result {
-    let room: i32 = uaccess::read(length)?;
-    if room < 0 {
-        return Err(Errno::EINVAL);
+/// Where the value of an option goes.
+#[derive(Clone, Copy)]
+pub struct OptionRoom {
+    pub address: u64,
+    pub length: OptionLength,
+}
+
+/// How many bytes there are for it.
+#[derive(Clone, Copy)]
+pub enum OptionLength {
+    /// As an `int` at this address says, where the length of the value goes
+    /// in turn.
+    At(u64),
+    /// So many, and the caller returns the length of the value.
+    Given(u32),
+}
+
+impl OptionRoom {
+    pub fn bytes(self) -> Result<usize> {
+        let length = match self.length {
+            OptionLength::At(address) => uaccess::read(address)?,
+            OptionLength::Given(length) => length as i32,
+        };
+        usize::try_from(length).map_err(|_| Errno::EINVAL)
     }
-    let copied = bytes.len().min(room as usize);
-    uaccess::copy_to_user(value, &bytes[..copied])?;
-    uaccess::write(length, &(copied as u32))?;
-    Ok(0)
+
+    /// Writes `value`, cut to what there is room for, and says that it has
+    /// `length` bytes.
+    pub fn write(self, value: &[u8], length: usize) -> Result {
+        uaccess::copy_to_user(self.address, value)?;
+        match self.length {
+            OptionLength::At(address) => {
+                uaccess::write(address, &(length as u32))?;
+                Ok(0)
+            }
+            OptionLength::Given(_) => Ok(length as u64),
+        }
+    }
+
+    /// Writes a name, of which a program may ask for less than there is but
+    /// not for more.
+    pub fn name(self, name: &[u8]) -> Result {
+        let length = self.bytes()?;
+        self.write(name.get(..length).ok_or(Errno::EINVAL)?, length)
+    }
+
+    /// Writes as much of `value` as there is room for.
+    pub fn fill(self, value: &[u8]) -> Result {
+        let copied = value.len().min(self.bytes()?);
+        self.write(&value[..copied], copied)
+    }
 }
 
 pub fn getsockopt(fd: i32, level: u32, name: u32, value: u64, length: u64) -> Result {
-    let socket = match socket_of(fd)? {
-        (_, AnySocket::Inet(socket)) => {
-            return inet::getsockopt(socket, level, name, value, length)
-        }
-        (_, AnySocket::Link(socket)) => {
-            return link::getsockopt(&socket, level, name, value, length)
-        }
-        (_, AnySocket::Unix(socket)) => socket,
+    let room = OptionRoom {
+        address: value,
+        length: OptionLength::At(length),
     };
+    socket_of(fd)?.1.option(level, name, room)
+}
+
+fn unix_option(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Result {
     if level != SocketOption::SOL_SOCKET.0 {
         return Err(Errno::EOPNOTSUPP);
+    }
+    if SocketOption(name) == SocketOption::SO_PEERNAME {
+        let mut bytes = [0u8; SOCKADDR_UN];
+        let length = address_bytes(&socket.peer_address()?, &mut bytes);
+        return room.name(&bytes[..length]);
     }
     let int = |v: usize| (v as i32).to_ne_bytes().to_vec();
     let (send, receive) = socket.buffers();
@@ -493,7 +565,7 @@ pub fn getsockopt(fd: i32, level: u32, name: u32, value: u64, length: u64) -> Re
         SocketOption::SO_PEERPIDFD => {
             let process = socket.peer_process().ok_or(Errno::ENODATA)?;
             let fd = pidfd::install(PidFd::of_process(process), OpenFlags::empty())?;
-            return write_option(value, length, &fd.to_ne_bytes()).inspect_err(|_| {
+            return room.fill(&fd.to_ne_bytes()).inspect_err(|_| {
                 let _ = current().thread().files().close(fd);
             });
         }
@@ -519,19 +591,14 @@ pub fn getsockopt(fd: i32, level: u32, name: u32, value: u64, length: u64) -> Re
         SocketOption::SO_LINGER => vec![0; 8],
         _ => return Err(Errno::ENOPROTOOPT),
     };
-    write_option(value, length, &bytes)
+    room.fill(&bytes)
 }
 
 pub fn setsockopt(fd: i32, level: u32, name: u32, value: u64, length: u32) -> Result {
-    let socket = match socket_of(fd)? {
-        (_, AnySocket::Inet(socket)) => {
-            return inet::setsockopt(socket, level, name, value, length)
-        }
-        (_, AnySocket::Link(socket)) => {
-            return link::setsockopt(&socket, level, name, value, length)
-        }
-        (_, AnySocket::Unix(socket)) => socket,
-    };
+    socket_of(fd)?.1.set_option(level, name, value, length)
+}
+
+fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u32) -> Result {
     if level != SocketOption::SOL_SOCKET.0 {
         return Err(Errno::EOPNOTSUPP);
     }

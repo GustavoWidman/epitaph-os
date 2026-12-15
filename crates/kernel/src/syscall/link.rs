@@ -11,10 +11,8 @@ use vfs::OpenFile;
 use super::{
     event::open,
     filter,
-    inet::{
-        buffer_size, int, read_int, read_timeval, set_priority, timeval, write_option, Sink, Source,
-    },
-    net::Name,
+    inet::{buffer_size, int, read_int, read_timeval, set_priority, timeval, Sink, Source},
+    net::{Name, OptionRoom},
     Result,
 };
 use crate::{
@@ -98,17 +96,14 @@ pub fn getpeername(socket: &Socket, address: u64, length: u64) -> Result {
     Ok(0)
 }
 
-pub fn getsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u64) -> Result {
+pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> Result {
     if level != SocketOption::SOL_SOCKET.0 {
-        let room: i32 = uaccess::read(length)?;
-        let room = usize::try_from(room).map_err(|_| Errno::EINVAL)?;
-        let (bytes, reported) = socket.option(level, name, room)?;
-        uaccess::copy_to_user(value, &bytes[..bytes.len().min(room)])?;
-        uaccess::write(length, &(reported as u32))?;
-        return Ok(0);
+        let most = room.bytes()?;
+        let (bytes, reported) = socket.option(level, name, most)?;
+        return room.write(&bytes[..bytes.len().min(most)], reported);
     }
     if let Some(bytes) = filter::option(name, || socket.filter()) {
-        return write_option(value, length, &bytes);
+        return room.fill(&bytes);
     }
     let settings = socket.settings();
     let bytes = match name {
@@ -135,7 +130,7 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u6
             _ => return Err(Errno::ENOPROTOOPT),
         },
     };
-    write_option(value, length, &bytes)
+    room.fill(&bytes)
 }
 
 pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u32) -> Result {
