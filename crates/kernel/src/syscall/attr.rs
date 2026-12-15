@@ -252,7 +252,12 @@ pub fn fallocate(fd: i32, mode: u32, offset: i64, len: i64) -> Result {
     })?;
     location.tell(WatchMask::IN_MODIFY);
     if mode.intersects(FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_ZERO_RANGE) {
-        unmap_truncated(location);
+        // Whole pages left the file. The rest of it was zeroed in place.
+        let page = PAGE_SIZE as u64;
+        let pages = (offset as u64).div_ceil(page)..(offset + len) as u64 / page;
+        process::for_each_mm(|mm| {
+            mm.with(|space| space.file_punched(location.inode(), pages.clone()))
+        });
     }
     Ok(0)
 }
@@ -355,17 +360,63 @@ pub fn fstatfs(fd: i32, buf: u64) -> Result {
     Ok(0)
 }
 
-/// `fadvise64`: advice about a file's access pattern, which changes nothing
-/// for files that live in memory. A pipe fails as on Linux.
-pub fn fadvise64(fd: i32, advice: u32) -> Result {
+const POSIX_FADV_WILLNEED: u32 = 3;
+const POSIX_FADV_NOREUSE: u32 = 5;
+
+/// `fadvise64`: advice about the use of a file's range, of which only that
+/// it will be needed soon changes anything. A pipe fails as on Linux.
+pub fn fadvise64(fd: i32, offset: i64, len: i64, advice: u32) -> Result {
     let file = file(fd)?;
-    if file.path().is_none() {
+    let Some(location) = file.path() else {
+        return Err(Errno::ESPIPE);
+    };
+    if location.file_type() == FileType::Fifo {
         return Err(Errno::ESPIPE);
     }
-    if advice > 5 {
+    if len < 0 || advice > POSIX_FADV_NOREUSE {
         return Err(Errno::EINVAL);
     }
+    if advice == POSIX_FADV_WILLNEED {
+        // No length means to the end.
+        let len = if len == 0 { i64::MAX } else { len };
+        will_need(location, offset.max(0) as u64, len as u64);
+    }
     Ok(0)
+}
+
+/// `readahead`: starts to read a range of a file into memory.
+pub fn readahead(fd: i32, offset: i64, count: u64) -> Result {
+    let file = file(fd)?;
+    if !file.access().is_some_and(|access| access.readable()) {
+        return Err(Errno::EBADF);
+    }
+    let location = file.path().ok_or(Errno::EINVAL)?;
+    if !matches!(
+        location.file_type(),
+        FileType::Regular | FileType::BlockDevice
+    ) {
+        return Err(Errno::EINVAL);
+    }
+    will_need(location, offset.max(0) as u64, count);
+    Ok(0)
+}
+
+/// The most pages one call reads ahead of their use, as many as Linux
+/// would have on their way at once for a fast disk.
+const MAX_AHEAD: u64 = (2 << 20) / PAGE_SIZE as u64;
+
+fn will_need(location: &Path, offset: u64, len: u64) {
+    if location.file_type() != FileType::Regular {
+        return;
+    }
+    let page = PAGE_SIZE as u64;
+    let file_pages = location.metadata().size.div_ceil(page);
+    let start = offset / page;
+    let end = offset.saturating_add(len).div_ceil(page).min(file_pages);
+    if start < end {
+        let inode = location.inode();
+        inode.will_need(start..end.min(start + MAX_AHEAD));
+    }
 }
 
 const MS_RDONLY: u64 = 1;

@@ -13,7 +13,7 @@ use super::{
     membership::Birthplace,
     pid,
     signal::{self, SI_KERNEL},
-    Birth, Completion, Life, Mm, Pid, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK,
+    Birth, Completion, Life, Pid, Process, Resources, Thread, ThreadSignals, NO_ALTSTACK,
 };
 use crate::{
     arch::{CurrentArch, TrapFrame, User, UserFrame},
@@ -126,8 +126,7 @@ pub fn clone(frame: &TrapFrame, args: CloneArgs) -> Result<Pid, Errno> {
     let mm = if args.has(CloneFlags::CLONE_VM) {
         mm
     } else {
-        let space = mm.with(|space| space.fork())?;
-        Mm::new(space)
+        mm.fork()?
     };
     let files = thread.files();
     let files = if args.has(CloneFlags::CLONE_FILES) {

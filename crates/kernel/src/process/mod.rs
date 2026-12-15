@@ -51,8 +51,8 @@ pub use self::exit::{exit_group, exit_thread};
 pub use self::init::start_init;
 use self::limits::Counted;
 pub use self::limits::{
-    file_size_room, limits_file_size, RLIMIT_COUNT, RLIMIT_CPU, RLIMIT_NICE, RLIMIT_NOFILE,
-    RLIM_INFINITY,
+    file_size_room, limits_file_size, RLIMIT_COUNT, RLIMIT_CPU, RLIMIT_MEMLOCK, RLIMIT_NICE,
+    RLIMIT_NOFILE, RLIM_INFINITY,
 };
 pub use self::membership::Membership;
 use self::seccomp::Seccomp;
@@ -510,6 +510,11 @@ impl Mm {
             root: space.root().clone(),
             space: IrqSpinLock::new(space),
         })
+    }
+
+    /// What a child of `fork` starts with.
+    pub fn fork(&self) -> Result<Arc<Mm>, abi::Errno> {
+        Ok(Mm::new(self.with(|space| space.fork())?))
     }
 
     /// Runs `f` on the address space. `f` must not block.

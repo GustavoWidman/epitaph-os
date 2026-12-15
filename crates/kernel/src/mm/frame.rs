@@ -44,7 +44,7 @@ pub struct PageInfo {
     state: AtomicU8,
     order: AtomicU8,
     /// The next free block. While the block is allocated, what
-    /// `cgroup::memory` charges it to, or 0.
+    /// `cgroup::memory` notes of it, or 0.
     next: AtomicU32,
     prev: AtomicU32,
 }
@@ -84,15 +84,17 @@ impl PageInfo {
         assert!(previous != 0, "reference to a frame nobody owns");
     }
 
-    /// What the allocated block is charged to, or 0.
-    pub fn charge(&self) -> u32 {
+    /// What `cgroup::memory` noted of the allocated block, or 0.
+    #[inline]
+    pub fn note(&self) -> u32 {
         self.next.load(Ordering::Relaxed)
     }
 
-    /// Notes what the block is charged to, for whoever has the only
-    /// reference to it.
-    pub fn set_charge(&self, charge: u32) {
-        self.next.store(charge, Ordering::Relaxed);
+    /// Notes what the block holds and whom it is charged to, for whoever
+    /// has the only reference to it.
+    #[inline]
+    pub fn set_note(&self, note: u32) {
+        self.next.store(note, Ordering::Relaxed);
     }
 
     fn set(&self, state: FrameState, order: usize) {
@@ -344,9 +346,12 @@ pub(super) fn free_cached(pfn: usize) {
 /// is a single frame, and whoever it was charged to has it no more.
 fn release(pfn: usize, order: usize) {
     let info = page_info(PhysAddr::from_pfn(pfn));
-    if info.charge() != 0 {
-        memory::uncharge(info.charge());
-        info.set_charge(0);
+    let note = info.note();
+    if note != 0 {
+        if memory::is_charge(note) {
+            memory::uncharge(note);
+        }
+        info.set_note(0);
     }
     if order == 0 {
         let cached = cache::with_frames(|frames| {
@@ -450,7 +455,7 @@ impl FreeLists {
         }
         let info = self.info(pfn).unwrap();
         info.set(FrameState::Allocated, order);
-        info.set_charge(0);
+        info.set_note(0);
         info.refcount.store(1, Ordering::Release);
         self.free_pages -= 1 << order;
         Some(pfn)

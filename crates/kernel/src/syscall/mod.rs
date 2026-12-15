@@ -2,6 +2,7 @@
 //! into a canonical `Sysno` and arguments; each call has one handler, on
 //! canonical types, in the module for its area.
 
+mod advice;
 mod attr;
 mod cred;
 mod event;
@@ -122,13 +123,20 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::umount2 => attr::umount2(a0, a1 as u32),
         Sysno::statfs => attr::statfs(a0, a1),
         Sysno::fstatfs => attr::fstatfs(fd(a0), a1),
-        Sysno::fadvise64 => attr::fadvise64(fd(a0), a3 as u32),
+        Sysno::readahead => attr::readahead(fd(a0), a1 as i64, a2),
+        Sysno::fadvise64 => attr::fadvise64(fd(a0), a1 as i64, a2 as i64, a3 as u32),
         Sysno::mount => attr::mount(a0, a1, a2, a3, a4),
         Sysno::brk => mm::brk(a0),
         Sysno::mmap => mm::mmap(a0, a1, a2 as u32, a3 as u32, fd(a4), a5),
         Sysno::munmap => mm::munmap(a0, a1),
         Sysno::mprotect => mm::mprotect(a0, a1, a2 as u32),
-        Sysno::madvise => mm::madvise(a0, a1, a2 as u32),
+        Sysno::madvise => advice::madvise(a0, a1, a2 as u32),
+        Sysno::mincore => advice::mincore(a0, a1, a2),
+        Sysno::mlock => advice::mlock(a0, a1, 0),
+        Sysno::mlock2 => advice::mlock(a0, a1, a2 as u32),
+        Sysno::munlock => advice::munlock(a0, a1),
+        Sysno::mlockall => advice::mlockall(a0 as u32),
+        Sysno::munlockall => advice::munlockall(),
         Sysno::mremap => mm::mremap(a0, a1, a2, a3 as u32, a4),
         Sysno::msync => mm::msync(a0, a1, a2 as u32),
         Sysno::uname => system::uname(personality, a0),

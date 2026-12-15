@@ -6,20 +6,24 @@
 //! write; a shared mapping maps it writable, so its writes are the file's
 //! contents.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::ops::Range;
 
-use abi::Errno;
+use abi::{Errno, FallocFlags};
+use cgroup::memory::Kind;
 use vfs::{Inode, OpenFile, Page, PageSet, Path};
 
 use super::{
-    object::{shared_ref, zero_page},
-    page_flags, AddressSpace, Backing, Fault, MemoryObject, Sharing,
+    object::{is_guard, shared_ref, zero_page},
+    page_flags, AddressSpace, Backing, Fault, MemoryObject, Sharing, Traits,
 };
-use crate::mm::{
-    paging::{self, PageFlags},
-    tlb::{Batch, Scope},
-    PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
+use crate::{
+    cgroup::memory,
+    mm::{
+        paging::{self, PageFlags},
+        tlb::{Batch, Scope},
+        PhysAddr, VirtAddr, PAGE_SIZE, PHYS_OFFSET,
+    },
 };
 
 /// The pages of one file, as a mapping sees them.
@@ -125,6 +129,17 @@ impl MemoryObject for FileObject {
         }
     }
 
+    fn punch(&self, range: Range<u64>) -> Result<(), Errno> {
+        let page = PAGE_SIZE as u64;
+        let len = (range.end - range.start).saturating_mul(page);
+        let mode = FallocFlags::FALLOC_FL_PUNCH_HOLE | FallocFlags::FALLOC_FL_KEEP_SIZE;
+        self.inode().fallocate(mode, range.start * page, len)
+    }
+
+    fn will_need(&self, range: Range<u64>) {
+        self.inode().will_need(range);
+    }
+
     fn file(&self) -> Option<&Path> {
         Some(self.path())
     }
@@ -144,25 +159,57 @@ impl AddressSpace {
     /// of it, private copies included, so that touching one faults again
     /// and finds the file's end: `SIGBUS`, as after a truncate on Linux.
     pub fn file_truncated(&mut self, inode: &Arc<dyn Inode>, pages: u64) {
-        let mut ranges = Vec::new();
+        self.forget(|object| is_of(object, inode), pages..u64::MAX, true);
+    }
+
+    /// Unmaps the pages of `range` that the mappings of `object`, or of the
+    /// same file, map. Private copies stay: the object never had them.
+    pub fn punched(&mut self, object: &Arc<dyn MemoryObject>, range: Range<u64>) {
+        match object.file() {
+            Some(file) => self.file_punched(file.inode(), range),
+            None => self.forget(
+                |other| core::ptr::addr_eq(Arc::as_ptr(object), Arc::as_ptr(other)),
+                range,
+                false,
+            ),
+        }
+    }
+
+    /// Unmaps the pages of `range` of the file `inode`, which it does not
+    /// have any more, but no private copies.
+    pub fn file_punched(&mut self, inode: &Arc<dyn Inode>, range: Range<u64>) {
+        self.forget(|object| is_of(object, inode), range, false);
+    }
+
+    /// Unmaps the pages of `range` of the objects that `wanted` picks, and,
+    /// with `copies`, the private copies made of them.
+    fn forget(
+        &mut self,
+        wanted: impl Fn(&Arc<dyn MemoryObject>) -> bool,
+        range: Range<u64>,
+        copies: bool,
+    ) {
+        let mut batch = Batch::new(Scope::User(self.root()));
         for vma in self.vmas() {
             let Backing::Object { object, first_page } = &vma.backing else {
                 continue;
             };
-            if !object
-                .file()
-                .is_some_and(|file| same_inode(file.inode(), inode))
-            {
+            let at = |index: u64| {
+                let page = index.saturating_sub(*first_page).min(vma.pages());
+                VirtAddr::new(vma.start.as_u64() + page * PAGE_SIZE as u64)
+            };
+            let (start, end) = (at(range.start), at(range.end));
+            if start >= end || !wanted(object) {
                 continue;
             }
-            let vma_pages = (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
-            let cut = pages.saturating_sub(*first_page).min(vma_pages);
-            if cut < vma_pages {
-                ranges.push((vma.start.as_u64() + cut * PAGE_SIZE as u64, vma.end));
-            }
-        }
-        for (start, end) in ranges {
-            super::release_pages(self.root(), VirtAddr::new(start), end);
+            paging::leaves(self.root().table(), start, end, |leaf| {
+                let frame = leaf.frame();
+                let copy = memory::kind_of(frame) == Some(Kind::Private) || is_guard(frame);
+                if copies || !copy {
+                    batch.page(leaf.virt);
+                    batch.release(leaf.unmap());
+                }
+            });
         }
     }
 }
@@ -177,11 +224,7 @@ impl AddressSpace {
             let Backing::Object { object, first_page } = &vma.backing else {
                 continue;
             };
-            if vma.sharing != Sharing::Shared
-                || !object
-                    .file()
-                    .is_some_and(|file| same_inode(file.inode(), inode))
-            {
+            if vma.sharing != Sharing::Shared || !is_of(object, inode) {
                 continue;
             }
             let pages = (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
@@ -199,6 +242,19 @@ impl AddressSpace {
         }
     }
 
+    /// Adds the pages of the file `inode` that `mlock` keeps in memory here
+    /// to `pages`.
+    pub fn locked_of(&self, inode: &Arc<dyn Inode>, pages: &mut PageSet) {
+        for vma in self.vmas() {
+            let Backing::Object { object, first_page } = &vma.backing else {
+                continue;
+            };
+            if vma.traits.contains(Traits::LOCKED) && is_of(object, inode) {
+                pages.insert(*first_page..first_page + vma.pages());
+            }
+        }
+    }
+
     /// Unmaps `pages` of the file `inode`, which are in order, wherever
     /// they are mapped and nobody may store to them. The next access maps
     /// them again.
@@ -209,10 +265,7 @@ impl AddressSpace {
             let Backing::Object { object, first_page } = &vma.backing else {
                 continue;
             };
-            if !object
-                .file()
-                .is_some_and(|file| same_inode(file.inode(), inode))
-            {
+            if !is_of(object, inode) {
                 continue;
             }
             let end = first_page + (vma.end.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
@@ -233,6 +286,13 @@ impl AddressSpace {
             }
         }
     }
+}
+
+/// Whether `object` is the pages of the file `inode`.
+fn is_of(object: &Arc<dyn MemoryObject>, inode: &Arc<dyn Inode>) -> bool {
+    object
+        .file()
+        .is_some_and(|file| same_inode(file.inode(), inode))
 }
 
 fn same_inode(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool {

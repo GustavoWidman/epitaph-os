@@ -3,9 +3,9 @@ mod common;
 use std::collections::BTreeSet;
 
 use abi::{
-    aarch64, x86_64, Advice, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl,
-    EpollFlags, Errno, EventFlags, FcntlCmd, FlockOp, FlushQueue, InputFlags, Ioctl, LocalFlags,
-    LockType, MapFlags, MemfdFlags, OpenFlags, OutputFlags, Personality, ProtFlags, Seals,
+    aarch64, x86_64, AtFlags, AuxType, CloneFlags, ControlChar, ControlFlags, EpollCtl, EpollFlags,
+    Errno, EventFlags, FcntlCmd, FlockOp, FlushQueue, InputFlags, Ioctl, LocalFlags, LockType,
+    Madvise, MapFlags, MemfdFlags, OpenFlags, OutputFlags, Personality, ProtFlags, Seals,
     SigactionFlags, Signal, SocketOption, WatchFlags, WatchMask, AT_FDCWD,
 };
 use common::{defines, read_header, CheckFile};
@@ -162,7 +162,7 @@ fn shared_constants_match_both_headers() {
         check_group(&mut file, personality, AtFlags::ALL, |v| v.0.into());
         check_group(&mut file, personality, ProtFlags::ALL, |v| v.0.into());
         check_group(&mut file, personality, MapFlags::ALL, |v| v.0.into());
-        check_group(&mut file, personality, Advice::ALL, |v| v.0.into());
+        check_group(&mut file, personality, Madvise::ALL, |v| v.0.into());
         check_group(&mut file, personality, CloneFlags::ALL, |v| v.0 as i64);
         check_group(&mut file, personality, Signal::ALL, |v| v.0.into());
         check_group(&mut file, personality, SigactionFlags::ALL, |v| v.0 as i64);

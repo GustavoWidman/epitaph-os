@@ -5,6 +5,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use abi::Errno;
 use cgroup::memory::Kind;
 
 use super::Fault;
@@ -61,6 +62,16 @@ pub trait MemoryObject: Send + Sync {
         Ok(())
     }
 
+    /// Takes the pages of `range` out, which read as zeroes afterwards, and
+    /// gives their memory back. May sleep. The caller unmaps them.
+    fn punch(&self, _range: Range<u64>) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Starts to bring the pages of `range` into memory, without waiting
+    /// for them.
+    fn will_need(&self, _range: Range<u64>) {}
+
     /// The file whose pages these are.
     fn file(&self) -> Option<&vfs::Path> {
         None
@@ -106,6 +117,23 @@ impl MemoryObject for SharedAnonymous {
         };
         Ok(shared_ref(frame))
     }
+
+    fn frames_in(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, PhysAddr)) {
+        for (&index, &frame) in self.frames.lock().range(range) {
+            visit(index, frame);
+        }
+    }
+
+    fn punch(&self, range: Range<u64>) -> Result<(), Errno> {
+        let mut frames = self.frames.lock();
+        let mut cut = frames.split_off(&range.start);
+        frames.append(&mut cut.split_off(&range.end));
+        drop(frames);
+        for frame in cut.into_values() {
+            frame::put_frames(frame);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for SharedAnonymous {
@@ -121,13 +149,27 @@ impl Drop for SharedAnonymous {
 /// alone and a write always copies it.
 static ZERO_PAGE: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn init_zero_page() {
-    let frame = frame::alloc_zeroed_frames(0).expect("no memory for the zero page");
-    ZERO_PAGE.store(frame.as_u64(), Ordering::Relaxed);
+/// The frame that stands at an address `MADV_GUARD_INSTALL` guards, mapped
+/// for the kernel only. No access gets through to it.
+static GUARD_PAGE: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn init_special_pages() {
+    for page in [&ZERO_PAGE, &GUARD_PAGE] {
+        let frame = frame::alloc_zeroed_frames(0).expect("no memory for a page at boot");
+        page.store(frame.as_u64(), Ordering::Relaxed);
+    }
 }
 
 pub(super) fn zero_page() -> PhysAddr {
     PhysAddr::new(ZERO_PAGE.load(Ordering::Relaxed))
+}
+
+pub(super) fn guard_page() -> PhysAddr {
+    PhysAddr::new(GUARD_PAGE.load(Ordering::Relaxed))
+}
+
+pub(super) fn is_guard(frame: PhysAddr) -> bool {
+    frame == guard_page()
 }
 
 /// Takes a reference to `frame` and returns it.
