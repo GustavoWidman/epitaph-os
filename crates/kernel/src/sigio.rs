@@ -32,11 +32,28 @@ pub enum Owner {
     Group(Pid),
 }
 
+/// The thread that chose the owner, and its process, whose threads no
+/// Landlock domain keeps from each other.
+#[derive(Clone)]
+struct By {
+    cred: Arc<Cred>,
+    process: Weak<Process>,
+}
+
+impl By {
+    fn may_signal(&self, process: &Arc<Process>) -> bool {
+        match core::ptr::eq(self.process.as_ptr(), &**process) {
+            true => self.cred.may_signal_within(&process.cred()),
+            false => self.cred.may_signal(&process.cred()),
+        }
+    }
+}
+
 /// What an open file keeps for its signals.
 struct Notice {
     /// The owner, and who made it the owner: a signal goes only where they
     /// may send one.
-    owner: IrqSpinLock<(Owner, Option<Arc<Cred>>)>,
+    owner: IrqSpinLock<(Owner, Option<By>)>,
     /// The head the notice watches while the file is asynchronous.
     watched: IrqSpinLock<Option<Arc<dyn PollHead>>>,
 }
@@ -62,7 +79,7 @@ impl Watcher for Notice {
             return;
         };
         let send = |process: &Arc<Process>| {
-            if by.may_signal(&process.cred()) {
+            if by.may_signal(process) {
                 let _ = signal::send_process(process, signal::info(Signal::SIGIO, SI_KERNEL));
             }
         };
@@ -96,7 +113,11 @@ pub fn owner(file: &OpenFile) -> Owner {
 
 /// `F_SETOWN`: makes `owner` hear of `file`, in the name of the caller.
 pub fn set_owner(file: &OpenFile, owner: Owner) {
-    *Notice::of(file).owner.lock() = (owner, Some(process::cred()));
+    let by = By {
+        cred: process::cred(),
+        process: Arc::downgrade(process::current().process()),
+    };
+    *Notice::of(file).owner.lock() = (owner, Some(by));
 }
 
 /// Turns the signals of `file` on or off, with the `O_ASYNC` flag that
