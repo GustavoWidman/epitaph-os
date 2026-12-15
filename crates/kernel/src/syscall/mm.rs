@@ -101,10 +101,13 @@ pub fn mmap(address: u64, len: u64, prot: u32, flags: u32, fd: i32, offset: u64)
         return Err(Errno::ENOMEM);
     }
     let at = VirtAddr::new(address);
+    let low = cfg!(target_arch = "x86_64") && flags.contains(MapFlags::MAP_32BIT);
     let placement = if flags.contains(MapFlags::MAP_FIXED_NOREPLACE) {
         Placement::FixedNoReplace(at)
     } else if flags.contains(MapFlags::MAP_FIXED) {
         Placement::Fixed(at)
+    } else if low {
+        Placement::Low(at)
     } else if address != 0 {
         Placement::Hint(at)
     } else {

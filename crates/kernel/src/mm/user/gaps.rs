@@ -1,6 +1,11 @@
 //! Where user addresses are free.
 
+use core::ops::Range;
+
 use super::{AddressSpace, MMAP_MIN};
+
+/// Where `MAP_32BIT` finds room, the second GiB.
+pub(super) const LOW: Range<u64> = 1 << 30..2 << 30;
 
 /// What the last searches found out, so that the next one need not pass
 /// every mapping from the top again. A search goes wrong about nothing when
@@ -65,6 +70,19 @@ impl AddressSpace {
             ..self.gaps
         };
         Some(start)
+    }
+
+    /// The start of `len` free bytes at the top of the highest range in the
+    /// second GiB that has them.
+    pub(super) fn find_low_gap(&self, len: u64) -> Option<u64> {
+        let mut top = LOW.end;
+        for vma in self.vmas.range(..top).rev().map(|(_, vma)| vma) {
+            if top.saturating_sub(vma.end.as_u64()) >= len {
+                break;
+            }
+            top = vma.needs_from();
+        }
+        top.checked_sub(len).filter(|start| LOW.contains(start))
     }
 
     /// Takes note that a mapping gave back addresses from `start` to `end`.
