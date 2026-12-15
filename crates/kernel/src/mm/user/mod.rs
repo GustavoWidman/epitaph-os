@@ -5,6 +5,7 @@ mod access;
 mod advice;
 mod fault;
 mod file;
+mod gaps;
 mod object;
 mod usage;
 mod vma;
@@ -27,6 +28,7 @@ pub use self::{
     vma::{Backing, Protection, Sharing, Traits, Vma, VmaName},
 };
 use self::{
+    gaps::Gaps,
     object::{is_guard, shared_ref},
     usage::Counts,
 };
@@ -84,6 +86,7 @@ pub struct AddressSpace {
     /// holds no lock: see [`Fault::Missing`].
     missing: Option<Missing>,
     counts: Counts,
+    gaps: Gaps,
 }
 
 /// A page a fault could not map without sleeping: one to read into
@@ -135,6 +138,7 @@ impl AddressSpace {
             image: Image::default(),
             missing: None,
             counts: Counts::default(),
+            gaps: Gaps::new(),
         })
     }
 
@@ -255,10 +259,10 @@ impl AddressSpace {
                 let hint = page_floor(addr.as_u64());
                 match checked_range(VirtAddr::new(hint), len) {
                     Ok(start) if !self.overlaps(start, start + len) => start,
-                    _ => self.find_gap(len, MMAP_BASE).ok_or(Errno::ENOMEM)?,
+                    _ => self.find_gap(len).ok_or(Errno::ENOMEM)?,
                 }
             }
-            Placement::Anywhere => self.find_gap(len, MMAP_BASE).ok_or(Errno::ENOMEM)?,
+            Placement::Anywhere => self.find_gap(len).ok_or(Errno::ENOMEM)?,
         };
         if self.vmas.len() > MAP_COUNT.load(Ordering::Relaxed) {
             return Err(Errno::ENOMEM);
@@ -464,6 +468,7 @@ impl AddressSpace {
         child.vdso = self.vdso;
         child.sigreturn = self.sigreturn;
         child.image = self.image.clone();
+        child.gaps = self.gaps;
         let (root, child_root) = (self.root.table(), child.root.table());
         let mut result = Ok(());
         let mut table: Option<LeafTable> = None;
@@ -613,7 +618,7 @@ impl AddressSpace {
                 self.remove_range(target, target + new_len);
                 Some(target)
             }
-            _ => self.find_gap(new_len, MMAP_BASE),
+            _ => self.find_gap(new_len),
         };
         let Some(target) = target else {
             self.vmas.insert(start, moved);
@@ -646,6 +651,7 @@ impl AddressSpace {
         moved.start = VirtAddr::new(target);
         moved.end = VirtAddr::new(target + new_len);
         self.vmas.insert(target, moved);
+        self.note_free(start, end);
         self.join(target, target + new_len);
         if failed {
             return Err(Errno::ENOMEM);
@@ -658,20 +664,6 @@ impl AddressSpace {
             .range(..end)
             .next_back()
             .is_some_and(|(_, vma)| vma.end.as_u64() > start)
-    }
-
-    /// The highest page-aligned `len` bytes below `limit` that no mapping
-    /// touches.
-    fn find_gap(&self, len: u64, limit: u64) -> Option<u64> {
-        let mut top = limit;
-        for vma in self.vmas.range(..limit).rev().map(|(_, vma)| vma) {
-            let end = vma.end.as_u64();
-            if end <= top && top - end >= len {
-                return Some(top - len);
-            }
-            top = top.min(vma.start.as_u64());
-        }
-        top.checked_sub(len).filter(|&start| start >= MMAP_MIN)
     }
 
     /// Cuts the mapping that contains `addr` in two at `addr`.
@@ -720,11 +712,15 @@ impl AddressSpace {
         self.split_at(start);
         self.split_at(end);
         let starts: Vec<u64> = self.vmas.range(start..end).map(|(&key, _)| key).collect();
+        if starts.is_empty() {
+            return;
+        }
         for key in starts {
             let vma = self.vmas.remove(&key).expect("listed mapping");
             self.counts.shrink(vma.pages());
             self.unmap_where(vma.start, vma.end, |_| true);
         }
+        self.note_free(start, end);
     }
 
     /// Unmaps the pages from `start` to `end` whose frame `wanted` picks,
