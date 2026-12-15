@@ -1,4 +1,5 @@
-//! Interrupts that devices raise by writing a message: MSI-X.
+//! Interrupts that devices raise by writing a message, MSI-X, and the stack
+//! every interrupt is served on.
 //!
 //! The architecture turns each message into an interrupt number of its own,
 //! a local APIC vector or a GIC LPI, and names it by a slot in one table of
@@ -6,10 +7,14 @@
 //! message, and is read without a lock when the interrupt arrives.
 
 use alloc::{boxed::Box, vec::Vec};
+use core::ptr;
 
 use spin::Once;
 
-use crate::arch::{CurrentArch, Platform};
+use crate::{
+    arch::{Context, CurrentArch, Platform},
+    percpu,
+};
 
 pub type Handler = Box<dyn Fn() + Send + Sync>;
 
@@ -45,4 +50,21 @@ pub fn dispatch(slot: usize) {
     if let Some(handler) = HANDLERS.get(slot).and_then(Once::get) {
         handler();
     }
+}
+
+/// Runs `handle`, which serves one interrupt, on the CPU's interrupt stack.
+/// A received packet goes all the way to its socket there and what answers
+/// it is sent, as are the segments of a TCP timer, which is more than a
+/// task deep in a system call has room for on its own stack.
+pub(crate) fn on_interrupt_stack<F: FnMut()>(mut handle: F) {
+    extern "C" fn enter<F: FnMut()>(handle: usize) {
+        // SAFETY: `on_interrupt_stack` holds it until this returns.
+        let handle = unsafe { &mut *(handle as *mut F) };
+        handle();
+    }
+    let top = percpu::this().interrupt_stack.top();
+    // SAFETY: the stack is the calling CPU's. Interrupts are masked, so no
+    // other is served on it, and serving one switches no task: it sets
+    // `need_resched` at most.
+    unsafe { CurrentArch::call_on_stack(top, enter::<F>, ptr::from_mut(&mut handle).addr()) };
 }

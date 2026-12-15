@@ -67,4 +67,18 @@ impl Context for X86_64 {
     unsafe fn switch(save: *mut usize, next: usize) {
         unsafe { x86_64_switch_context(save, next) };
     }
+
+    unsafe fn call_on_stack(stack_top: usize, entry: extern "C" fn(usize), arg: usize) {
+        unsafe {
+            asm!(
+                "xchg rsp, r12",
+                "call {entry}",
+                "mov rsp, r12",
+                entry = in(reg) entry,
+                inout("r12") stack_top => _,
+                inout("rdi") arg => _,
+                clobber_abi("C"),
+            )
+        };
+    }
 }

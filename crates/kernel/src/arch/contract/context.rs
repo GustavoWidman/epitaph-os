@@ -42,4 +42,13 @@ pub trait Context {
     /// `next` came from `initial_frame` or a `switch` save, and nothing else
     /// runs on either stack meanwhile.
     unsafe fn switch(save: *mut usize, next: usize);
+
+    /// Calls `entry(arg)` on the stack that ends at `stack_top`, and comes
+    /// back to the current one.
+    ///
+    /// # Safety
+    ///
+    /// `stack_top` is the 16-byte aligned top of a mapped stack that nothing
+    /// uses, and the task does not switch before `entry` returns.
+    unsafe fn call_on_stack(stack_top: usize, entry: extern "C" fn(usize), arg: usize);
 }

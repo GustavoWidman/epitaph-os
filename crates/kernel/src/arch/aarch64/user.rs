@@ -265,6 +265,6 @@ fn is_page_fault(esr: u64) -> bool {
 
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_el0_irq_entry(frame: &mut TrapFrame) {
-    super::gic::handle_irq();
+    crate::irq::on_interrupt_stack(super::gic::handle_irq);
     crate::trap::return_to_user(frame);
 }

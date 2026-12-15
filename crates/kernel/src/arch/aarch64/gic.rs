@@ -225,7 +225,7 @@ fn write8(address: usize, value: u8) {
 
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_irq_entry() {
-    handle_irq();
+    crate::irq::on_interrupt_stack(handle_irq);
 }
 
 /// Acknowledges, handles and ends one pending interrupt.

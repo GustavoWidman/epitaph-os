@@ -12,10 +12,13 @@ use core::{
 
 use super::{check, sched::Join, Test, TestResult};
 use crate::{
+    arch::{Arch, Cpu, CurrentArch},
+    irq,
     mm::{
         frame,
         paging::{self, PageFlags},
-        tlb, VirtAddr,
+        stack::TASK_STACK_PAGES,
+        tlb, VirtAddr, PAGE_SIZE,
     },
     percpu::{self, CpuSet},
     sched, smp,
@@ -36,6 +39,7 @@ pub(super) const TESTS: &[Test] = &[
     ("locked_counter", locked_counter),
     ("tlb_shootdown", tlb_shootdown),
     ("work_stealing", work_stealing),
+    ("interrupt_stack", interrupt_stack),
 ];
 
 fn only(cpu: usize) -> CpuSet {
@@ -203,5 +207,25 @@ fn work_stealing() -> TestResult {
     check(
         stolen && ran_on.load(Ordering::Acquire) != me,
         "a queued task stayed on a busy CPU while others were idle",
+    )
+}
+
+/// An interrupt is served on the CPU's interrupt stack, with nearly all of
+/// it free, and the interrupted code goes on with its own.
+fn interrupt_stack() -> TestResult {
+    let mut ran_at = 0;
+    let before = time::now();
+    let enabled = CurrentArch::cpu().disable_interrupts();
+    irq::on_interrupt_stack(|| {
+        let here = 0u8;
+        ran_at = ptr::from_ref(&here).addr();
+    });
+    let top = percpu::this().interrupt_stack.top();
+    CurrentArch::cpu().restore_interrupts(enabled);
+    check(time::now() >= before, "the caller's locals changed")?;
+    let room = TASK_STACK_PAGES * PAGE_SIZE;
+    check(
+        ran_at < top && ran_at > top - room / 8,
+        "an interrupt was served away from the top of its stack",
     )
 }

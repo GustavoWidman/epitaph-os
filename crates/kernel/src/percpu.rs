@@ -13,7 +13,11 @@ use core::{
 
 use crate::{
     arch::{Context, CurrentArch},
-    mm::{self, tlb},
+    mm::{
+        self,
+        stack::{KernelStack, TASK_STACK_PAGES},
+        tlb,
+    },
     sched::{CpuSched, Task},
     sync::IrqSpinLock,
 };
@@ -50,6 +54,8 @@ pub struct PerCpu {
     /// Nanoseconds spent running tasks and idling, for `/proc/stat`.
     pub busy_nanos: AtomicU64,
     pub idle_nanos: AtomicU64,
+    /// What interrupts are served on.
+    pub(crate) interrupt_stack: KernelStack,
     pub(crate) arch: <CurrentArch as Context>::CpuLocal,
 }
 
@@ -109,6 +115,8 @@ pub fn create(id: usize, hardware_id: u64) -> &'static PerCpu {
         caches: mm::CpuCaches::new(),
         busy_nanos: AtomicU64::new(0),
         idle_nanos: AtomicU64::new(0),
+        interrupt_stack: KernelStack::new(TASK_STACK_PAGES)
+            .expect("no memory for an interrupt stack"),
         arch: CurrentArch::new_cpu_local(),
     }));
     cpu.this = cpu;

@@ -55,4 +55,20 @@ impl Context for Aarch64 {
     unsafe fn switch(save: *mut usize, next: usize) {
         unsafe { aarch64_switch_context(save, next) };
     }
+
+    unsafe fn call_on_stack(stack_top: usize, entry: extern "C" fn(usize), arg: usize) {
+        unsafe {
+            asm!(
+                "mov x9, sp",
+                "mov sp, x20",
+                "mov x20, x9",
+                "blr x10",
+                "mov sp, x20",
+                inout("x20") stack_top => _,
+                inout("x10") entry => _,
+                inout("x0") arg => _,
+                clobber_abi("C"),
+            )
+        };
+    }
 }
