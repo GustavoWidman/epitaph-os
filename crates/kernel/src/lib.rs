@@ -151,7 +151,9 @@ fn finish_boot() {
 #[cfg(any(feature = "ktest", not(feature = "probe")))]
 fn probe_devices() {
     for function in pci::functions() {
-        if block::virtio_blk::matches(&function) {
+        if random::virtio_rng::matches(&function) {
+            random::virtio_rng::probe(function);
+        } else if block::virtio_blk::matches(&function) {
             block::virtio_blk::probe(function);
         } else if block::virtio_scsi::matches(&function) {
             block::virtio_scsi::probe(function);

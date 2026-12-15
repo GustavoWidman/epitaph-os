@@ -14,6 +14,7 @@
 mod interrupt;
 mod jitter;
 mod schedule;
+pub mod virtio_rng;
 
 use core::{
     slice,
@@ -88,6 +89,22 @@ pub fn mix(bytes: &[u8]) {
     }
 }
 
+/// Makes the pool worth nothing again, and returns the generation to give
+/// [`restore_generation`].
+#[cfg(feature = "ktest")]
+pub(crate) fn forget_seed() -> u64 {
+    BITS.store(0, Ordering::Release);
+    GENERATION.swap(0, Ordering::AcqRel)
+}
+
+/// Goes on counting after `generation`, so that none comes twice.
+#[cfg(feature = "ktest")]
+pub(crate) fn restore_generation(generation: u64) {
+    BITS.store(NEEDED, Ordering::Release);
+    GENERATION.fetch_max(generation, Ordering::AcqRel);
+    reseed();
+}
+
 /// Counts `bits` of what was mixed in as unknown to everyone. Bytes are
 /// good from the moment there are [`NEEDED`].
 pub fn credit(bits: u32) {
@@ -96,6 +113,10 @@ pub fn credit(bits: u32) {
     let had = had.expect("the sum is always taken");
     if had < NEEDED && had.saturating_add(bits) >= NEEDED {
         reseed();
+        kprintln!(
+            "Epitaph random seeded ms={}",
+            time::now().as_nanos() / 1_000_000
+        );
         seeded_head().notify(PollEvents::IN | PollEvents::RDNORM);
     }
 }
