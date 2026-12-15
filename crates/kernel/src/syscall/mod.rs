@@ -261,6 +261,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::futex_waitv => futex::futex_waitv(a0, a1 as u32, a2 as u32, a3, a4 as i32),
         Sysno::clock_gettime => time::clock_gettime(a0 as i32, a1),
         Sysno::clock_getres => time::clock_getres(a0 as i32, a1),
+        Sysno::vmsplice => splice::vmsplice(fd(a0), a1, a2, a3 as u32),
         Sysno::gettimeofday => time::gettimeofday(a0, a1),
         Sysno::nanosleep => time::nanosleep(a0, a1),
         Sysno::clock_nanosleep => time::clock_nanosleep(a0 as i32, a1 as u32, a2, a3),
