@@ -1,0 +1,813 @@
+//! The service manager: an event loop that performs what
+//! [`unit::manager::Manager`] asks for and tells it what comes of it.
+
+mod cgroups;
+mod checks;
+mod child;
+mod client;
+mod log;
+mod paths;
+mod perform;
+mod processes;
+mod programs;
+mod setup;
+mod shutdown;
+mod sockets;
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::Path;
+use std::time::SystemTime;
+
+use unit::config::exec::{DirectoryKind, Stream as Output};
+use unit::config::{Condition, EmergencyAction, JobMode};
+use unit::journal::Journal;
+use unit::journalctl::Reading;
+use unit::load::{Loader, SEARCH_PATH};
+use unit::manager::{
+    Action, Event, Manager, Mounted, Notification, Pid, Request, Spawn, Task, UnitId, Whom,
+};
+use unit::name::Name;
+use unit::specifier::Host;
+use unit::systemctl::{self, Call, Reply};
+use unit::value::Usec;
+use unit::words::Environment;
+
+use self::cgroups::Cgroups;
+use self::checks::{unmet, Checks};
+use self::client::{Client, State};
+use self::log::{Endpoints, Log, Stream};
+use self::paths::{unescape, Paths};
+use self::processes::{command_line, program};
+use self::programs::Programs;
+use self::setup::Disk;
+use crate::sys::{self, Epoll};
+use crate::wire;
+
+const NOTIFY: &str = "/run/systemd/notify";
+const STAMPS: &str = "/var/lib/systemd/timers";
+const CONNECTIONS_MAX: usize = 128;
+
+/// What a descriptor in the event loop is for.
+enum Source {
+    Signals(OwnedFd),
+    Notify(OwnedFd),
+    /// New processes say here why they cannot become their program.
+    Complaints(OwnedFd),
+    Syslog(OwnedFd),
+    Native(OwnedFd),
+    Streams(OwnedFd),
+    Stream(Box<Stream>),
+    Control(OwnedFd),
+    Client(Box<Client>),
+    /// A descriptor of a socket unit, which [`Init::sockets`] owns.
+    Socket(UnitId),
+    /// Closed once the process runs its program.
+    Executed {
+        unit: UnitId,
+        pid: Pid,
+        pipe: OwnedFd,
+    },
+    /// `cgroup.events` of a unit, which [`Cgroups`] owns.
+    Group(UnitId),
+    Paths(UnitId, Box<Paths>),
+    Mounts(File),
+}
+
+impl Source {
+    /// Where it goes among the events of one wait: what a process said goes
+    /// before its end, and its end before that of its unit.
+    fn rank(&self) -> u8 {
+        match self {
+            Source::Executed { .. } => 0,
+            Source::Complaints(_) | Source::Stream(_) | Source::Notify(_) => 1,
+            Source::Signals(_) => 2,
+            Source::Group(_) => 4,
+            _ => 3,
+        }
+    }
+}
+
+/// The descriptors of a socket unit.
+#[derive(Default)]
+struct Listening {
+    open: Vec<(OwnedFd, String)>,
+    /// Their places in the event loop while they are watched.
+    tokens: Vec<u64>,
+}
+
+struct Init {
+    manager: Manager<Disk>,
+    host: Host,
+    first_boot: bool,
+    command_line: String,
+    epoll: Epoll,
+    sources: HashMap<u64, Source>,
+    last_token: u64,
+    /// What happened and the manager has not heard of yet.
+    events: VecDeque<Event>,
+    children: HashMap<Pid, UnitId>,
+    cgroups: Cgroups,
+    /// Where each group is in the event loop.
+    groups: HashMap<Name, u64>,
+    programs: Programs,
+    environment: Environment,
+    complain: OwnedFd,
+    sockets: HashMap<Name, Listening>,
+    connections: HashMap<u64, OwnedFd>,
+    last_connection: u64,
+    /// What services stored with `FDSTORE=1`.
+    stored: HashMap<Name, Vec<(OwnedFd, String)>>,
+    paths: HashMap<UnitId, u64>,
+    log: Log,
+    end: Option<EmergencyAction>,
+}
+
+/// Runs the system until it is switched off.
+pub fn run() -> ! {
+    std::panic::set_hook(Box::new(|info| {
+        // The kernel panics when this process ends, so it stays.
+        let text = format!("<0>the service manager failed: {info}\n");
+        let _ = fs::write("/dev/kmsg", &text);
+        let _ = fs::write("/dev/console", &text);
+        loop {
+            // SAFETY: no pointers.
+            unsafe { libc::pause() };
+        }
+    }));
+    let mut init = match Init::start() {
+        Ok(init) => init,
+        Err(error) => panic!("{error}"),
+    };
+    loop {
+        init.turn();
+        if let Some(action) = init.end {
+            shutdown::end(action, &mut init.log);
+        }
+    }
+}
+
+impl Init {
+    fn start() -> io::Result<Init> {
+        // SAFETY: no pointers.
+        unsafe {
+            libc::setsid();
+            libc::umask(0o022);
+        }
+        let mut problems = setup::mount_kernel_filesystems();
+        std::env::set_current_dir("/")?;
+        // What a child inherits is /dev/null, or it has not set it up.
+        let null = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")?;
+        for fd in 0..3 {
+            // SAFETY: the standard descriptors have no owner.
+            sys::check(unsafe { libc::dup2(null.as_raw_fd(), fd) })?;
+        }
+        if let Err(error) = setup::start_loopback() {
+            problems.push(format!("cannot start the loopback device: {error}"));
+        }
+        for directory in ["/run/systemd/system", "/run/systemd/ask-password", STAMPS] {
+            let _ = child::make_directories(directory);
+        }
+        // Says that a manager with systemd's interfaces runs this system.
+        let (host, first_boot) = setup::host();
+        problems.extend(setup::generate());
+        let command_line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let environments = setup::environments();
+        for (name, value) in &environments.manager {
+            std::env::set_var(name, value);
+        }
+
+        let paths = SEARCH_PATH.map(str::to_string).to_vec();
+        let loader = Loader::new(Disk, host.clone(), paths);
+        let seed = u64::from_str_radix(host.boot_id.get(..16).unwrap_or("0"), 16).unwrap_or(0);
+        let (complaints, complain) = sys::socket_pair(libc::SOCK_DGRAM)?;
+        let mut init = Init {
+            manager: Manager::new(loader, sys::clock(), seed),
+            log: Log::new(host.hostname.clone(), host.boot_id.clone(), &command_line),
+            host,
+            first_boot,
+            command_line,
+            epoll: Epoll::new()?,
+            sources: HashMap::new(),
+            last_token: 0,
+            events: VecDeque::new(),
+            children: HashMap::new(),
+            cgroups: Cgroups::default(),
+            groups: HashMap::new(),
+            programs: Programs::new(environments.manager),
+            environment: environments.services,
+            complain,
+            sockets: HashMap::new(),
+            connections: HashMap::new(),
+            last_connection: 0,
+            stored: HashMap::new(),
+            paths: HashMap::new(),
+            end: None,
+        };
+        init.open_sources(complaints)?;
+        let kernel = &init.host.kernel_release;
+        let started = format!("the service manager runs on Linux {kernel}");
+        init.log.say(None, 6, started);
+        for problem in problems {
+            init.log.say(None, 4, problem);
+        }
+
+        let wanted = init
+            .command_line
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix("systemd.unit="))
+            .filter_map(Name::parse)
+            .next_back();
+        init.events.push_back(Event::Mounts(mounts()));
+        init.events.push_back(Event::Request {
+            client: None,
+            request: Request::Start,
+            units: vec![wanted.unwrap_or_else(|| Name::new("default.target"))],
+            mode: JobMode::Replace,
+        });
+        Ok(init)
+    }
+
+    fn open_sources(&mut self, complaints: OwnedFd) -> io::Result<()> {
+        let signals = [
+            libc::SIGCHLD,
+            libc::SIGTERM,
+            libc::SIGINT,
+            libc::SIGHUP,
+            libc::SIGPWR,
+            libc::SIGRTMIN() + 3,
+            libc::SIGRTMIN() + 4,
+            libc::SIGRTMIN() + 5,
+        ];
+        self.add(Source::Signals(sys::signal_descriptor(&signals)?))?;
+        self.add(Source::Complaints(complaints))?;
+        let notify = sockets::unix(NOTIFY, libc::SOCK_DGRAM)?;
+        fs::set_permissions(NOTIFY, PermissionsExt::from_mode(0o777))?;
+        sys::set_option(&notify, libc::SOL_SOCKET, libc::SO_PASSCRED, 1)?;
+        self.add(Source::Notify(notify))?;
+        let endpoints = Endpoints::open()?;
+        self.log.syslog_token = self.add(Source::Syslog(endpoints.syslog))?;
+        self.add(Source::Native(endpoints.native))?;
+        self.add(Source::Streams(endpoints.streams))?;
+        let control = sockets::unix(wire::SOCKET, libc::SOCK_STREAM)?;
+        fs::set_permissions(wire::SOCKET, PermissionsExt::from_mode(0o666))?;
+        // SAFETY: no pointers.
+        sys::check(unsafe { libc::listen(control.as_raw_fd(), 16) })?;
+        self.add(Source::Control(control))?;
+        if let Ok(mounts) = File::open("/proc/self/mountinfo") {
+            // Where the table cannot be waited on it is read when asked for.
+            let _ = self.add(Source::Mounts(mounts));
+        }
+        Ok(())
+    }
+
+    /// Puts a source into the event loop and returns its token.
+    fn add(&mut self, source: Source) -> io::Result<u64> {
+        self.last_token += 1;
+        let token = self.last_token;
+        let (fd, events): (&dyn AsRawFd, i32) = match &source {
+            Source::Signals(fd)
+            | Source::Notify(fd)
+            | Source::Complaints(fd)
+            | Source::Syslog(fd)
+            | Source::Native(fd)
+            | Source::Streams(fd)
+            | Source::Control(fd)
+            | Source::Executed { pipe: fd, .. } => (fd, libc::EPOLLIN),
+            Source::Stream(stream) => (&stream.socket, libc::EPOLLIN),
+            Source::Client(client) => (&client.socket, libc::EPOLLIN),
+            Source::Paths(_, paths) => (paths.descriptor(), libc::EPOLLIN),
+            Source::Mounts(file) => (file, libc::EPOLLPRI),
+            // Their owners add them.
+            Source::Socket(_) | Source::Group(_) => {
+                self.sources.insert(token, source);
+                return Ok(token);
+            }
+        };
+        self.epoll.add(&fd.as_raw_fd(), events, token)?;
+        self.sources.insert(token, source);
+        Ok(token)
+    }
+
+    /// Waits for something to happen and deals with it.
+    fn turn(&mut self) {
+        let timeout = match (self.events.is_empty(), self.manager.deadline()) {
+            (false, _) => 0,
+            (true, None) => -1,
+            (true, Some(at)) => {
+                let left = at.saturating_sub(sys::clock().monotonic);
+                i32::try_from(left.div_ceil(1000)).unwrap_or(i32::MAX)
+            }
+        };
+        let mut ready = self.epoll.wait(timeout);
+        ready.sort_by_key(|(token, _)| self.sources.get(token).map_or(u8::MAX, Source::rank));
+        // What is due does not wait for everybody else to fall silent.
+        let due = self.manager.deadline();
+        if ready.is_empty() && self.events.is_empty()
+            || due.is_some_and(|due| due <= sys::clock().monotonic)
+        {
+            self.events.push_back(Event::Tick);
+        }
+        for (token, events) in ready {
+            self.ready(token, events);
+        }
+        while let Some(event) = self.events.pop_front() {
+            self.handle(event);
+        }
+        self.serve_readers();
+    }
+
+    /// Hands an event to the manager and performs what it asks for, with the
+    /// answers going back before anything else.
+    fn handle(&mut self, event: Event) {
+        let asked = match &event {
+            Event::Request { client, .. } => *client,
+            _ => None,
+        };
+        let mut actions = VecDeque::from(self.manager.handle(sys::clock(), event));
+        while let Some(action) = actions.pop_front() {
+            if let Some(answer) = self.perform(action) {
+                actions.extend(self.manager.handle(sys::clock(), answer));
+            }
+        }
+        if let Some(token) = asked {
+            self.planned(token);
+        }
+    }
+
+    /// Answers a client that does not wait for the jobs it asked for.
+    fn planned(&mut self, token: u64) {
+        if let Some(Source::Client(client)) = self.sources.get_mut(&token) {
+            if let State::Waiting { wait: false, .. } = client.state {
+                client.finish();
+                self.write_again(token);
+            }
+        }
+    }
+
+    // What happens.
+
+    fn ready(&mut self, token: u64, events: u32) {
+        // It is out of the map while it is looked at, and goes back if more
+        // can come of it.
+        let Some(mut source) = self.sources.remove(&token) else {
+            return;
+        };
+        let mut keep = true;
+        match &mut source {
+            Source::Signals(fd) => {
+                for signal in sys::read_signals(fd) {
+                    self.signalled(signal);
+                }
+            }
+            Source::Notify(fd) => while self.read_notification(fd) {},
+            Source::Complaints(fd) => self.read_complaints(fd),
+            Source::Syslog(fd) | Source::Native(fd) => {
+                let Init {
+                    log,
+                    children,
+                    manager,
+                    ..
+                } = self;
+                let unit_of = |pid| unit_behind(children, manager, pid);
+                for _ in 0..64 {
+                    let any = match token == log.syslog_token {
+                        true => log.read_syslog(fd, &unit_of),
+                        false => log.read_native(fd, &unit_of),
+                    };
+                    if !any {
+                        break;
+                    }
+                }
+            }
+            Source::Streams(fd) => {
+                if let Ok(socket) = sys::accept(fd, libc::SOCK_NONBLOCK) {
+                    let _ = sys::set_option(&socket, libc::SOL_SOCKET, libc::SO_PASSCRED, 1);
+                    let sender = sys::peer(&socket).ok();
+                    let unit_of = |pid| unit_behind(&self.children, &self.manager, pid);
+                    let stream = Stream::connected(socket, sender, &unit_of);
+                    self.add_or_say(Source::Stream(Box::new(stream)));
+                }
+            }
+            Source::Stream(stream) => keep = stream.read(&mut self.log),
+            Source::Control(fd) => {
+                while let Ok(socket) = sys::accept(fd, libc::SOCK_NONBLOCK) {
+                    if self.clients().count() >= CONNECTIONS_MAX {
+                        continue;
+                    }
+                    if let Ok(client) = Client::new(socket) {
+                        self.add_or_say(Source::Client(Box::new(client)));
+                    }
+                }
+            }
+            Source::Client(client) => {
+                let has = |event: i32| events & event as u32 != 0;
+                keep = match has(libc::EPOLLIN) {
+                    true => self.read_client(token, client),
+                    false => !has(libc::EPOLLERR | libc::EPOLLHUP),
+                };
+                keep = keep && self.write_client(token, client);
+            }
+            Source::Socket(unit) => {
+                // The manager stops the watch or accepts the connection.
+                let unit = *unit;
+                self.sources.insert(token, source);
+                return self.events.push_back(Event::Ready { unit });
+            }
+            Source::Executed { unit, pid, pipe } => {
+                keep = false;
+                let failed = sys::receive_byte(pipe);
+                if !failed {
+                    let (unit, pid) = (*unit, *pid);
+                    self.events.push_back(Event::Executed { unit, pid });
+                }
+            }
+            Source::Group(unit) => {
+                let unit = *unit;
+                // The last process may have ended just now.
+                self.reap();
+                if self.cgroups.is_empty(self.manager.name_of(unit)) {
+                    self.events.push_back(Event::Empty { unit });
+                }
+            }
+            Source::Paths(unit, paths) => {
+                let changed = paths.read();
+                self.events.push_back(Event::PathChanged {
+                    unit: *unit,
+                    holds: paths.holds(),
+                    changed,
+                });
+            }
+            Source::Mounts(_) => self.events.push_back(Event::Mounts(mounts())),
+        }
+        if keep {
+            self.sources.insert(token, source);
+        }
+    }
+
+    fn add_or_say(&mut self, source: Source) -> Option<u64> {
+        match self.add(source) {
+            Ok(token) => Some(token),
+            Err(error) => {
+                let text = format!("cannot watch a descriptor: {error}");
+                self.log.say(None, 3, text);
+                None
+            }
+        }
+    }
+
+    fn signalled(&mut self, signal: i32) {
+        let (unit, mode) = match signal {
+            libc::SIGCHLD => return self.reap(),
+            libc::SIGHUP => return self.reload(),
+            // What containers and Ctrl-Alt-Del ask for, as systemd has it.
+            libc::SIGINT => ("reboot.target", JobMode::ReplaceIrreversibly),
+            libc::SIGTERM => return,
+            signal if signal == libc::SIGPWR => ("sigpwr.target", JobMode::Replace),
+            signal if signal == libc::SIGRTMIN() + 3 => {
+                ("halt.target", JobMode::ReplaceIrreversibly)
+            }
+            signal if signal == libc::SIGRTMIN() + 4 => {
+                ("poweroff.target", JobMode::ReplaceIrreversibly)
+            }
+            _ => ("reboot.target", JobMode::ReplaceIrreversibly),
+        };
+        self.start_unit(unit, mode);
+    }
+
+    fn start_unit(&mut self, unit: &str, mode: JobMode) {
+        self.events.push_back(Event::Request {
+            client: None,
+            request: Request::Start,
+            units: vec![Name::new(unit)],
+            mode,
+        });
+    }
+
+    fn reload(&mut self) {
+        for problem in setup::generate() {
+            self.log.say(None, 4, problem);
+        }
+        self.events.push_back(Event::DaemonReload);
+    }
+
+    /// Takes in every child that has ended, after what it said before.
+    fn reap(&mut self) {
+        while let Some((pid, exit)) = sys::reap() {
+            let Some(unit) = self.children.get(&pid).copied() else {
+                // An orphan: its unit's group tells when it was the last.
+                continue;
+            };
+            self.hear(pid);
+            self.children.remove(&pid);
+            self.events.push_back(Event::Exited { unit, pid, exit });
+        }
+    }
+
+    /// Reads what a process that has ended left behind: that it ran its
+    /// program, its output and its notifications.
+    fn hear(&mut self, pid: Pid) {
+        let of_process = |source: &Source| match source {
+            Source::Executed { pid: child, .. } => *child == pid,
+            Source::Stream(stream) => stream.pid == Some(pid),
+            Source::Notify(_) | Source::Complaints(_) => true,
+            _ => false,
+        };
+        let mut tokens: Vec<u64> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| of_process(source))
+            .map(|(token, _)| *token)
+            .collect();
+        tokens.sort_unstable();
+        for token in tokens {
+            self.ready(token, libc::EPOLLIN as u32);
+        }
+    }
+
+    fn read_complaints(&mut self, fd: &OwnedFd) {
+        let mut buffer = [0; 4096];
+        while let Ok(message) = sys::receive(fd, &mut buffer) {
+            let text = String::from_utf8_lossy(&buffer[..message.length]).into_owned();
+            if let Some((unit, problem)) = text.split_once('\n') {
+                let unit = Name::parse(unit);
+                self.log.say(unit.as_ref(), 3, format!("cannot {problem}"));
+            }
+        }
+    }
+
+    /// Takes one message of `sd_notify(3)`. Returns whether there was one.
+    fn read_notification(&mut self, fd: &OwnedFd) -> bool {
+        let mut buffer = [0; 4096];
+        let Ok(message) = sys::receive(fd, &mut buffer) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&buffer[..message.length]).into_owned();
+        let Some(pid) = message.sender.map(|sender| sender.pid) else {
+            return true;
+        };
+        let name = unit_behind(&self.children, &self.manager, pid);
+        let unit = name.as_ref().and_then(|name| self.manager.find(name));
+        let (Some(unit), Some(name)) = (unit, name) else {
+            return true;
+        };
+        self.store(unit, &name, &text, message.descriptors);
+        self.events.push_back(Event::Notified {
+            unit,
+            pid,
+            message: Notification::parse(&text),
+        });
+        // `sd_notify_barrier` waits for its descriptor to close, which it does
+        // here, once all before it is taken in.
+        true
+    }
+
+    /// Keeps the descriptors of a message with `FDSTORE=1`, or drops those
+    /// that `FDSTOREREMOVE=1` names.
+    fn store(&mut self, unit: UnitId, name: &Name, text: &str, descriptors: Vec<OwnedFd>) {
+        let has = |line: &str| text.lines().any(|held| held == line);
+        let label = text.lines().find_map(|line| line.strip_prefix("FDNAME="));
+        let label = label.unwrap_or("stored");
+        if has("FDSTOREREMOVE=1") {
+            if let Some(stored) = self.stored.get_mut(name) {
+                stored.retain(|(_, held)| held != label);
+            }
+        } else if has("FDSTORE=1") {
+            let most = match &self.manager.config(unit).body {
+                unit::config::Body::Service(service) => service.fd_store_max as usize,
+                _ => 0,
+            };
+            let stored = self.stored.entry(name.clone()).or_default();
+            for descriptor in descriptors {
+                if stored.len() < most {
+                    stored.push((descriptor, label.to_string()));
+                }
+            }
+        }
+    }
+
+    // The tools.
+
+    fn clients(&mut self) -> impl Iterator<Item = (u64, &mut Client)> {
+        self.sources
+            .iter_mut()
+            .filter_map(|(token, source)| match source {
+                Source::Client(client) => Some((*token, &mut **client)),
+                _ => None,
+            })
+    }
+
+    /// Reads a client's request and begins to answer it. Returns whether the
+    /// client is still there.
+    fn read_client(&mut self, token: u64, client: &mut Client) -> bool {
+        match client.read() {
+            Ok(Some(arguments)) => self.serve(token, client, &arguments),
+            Ok(None) => {}
+            Err(()) => return false,
+        }
+        true
+    }
+
+    fn serve(&mut self, token: u64, client: &mut Client, arguments: &[String]) {
+        let (tool, arguments) = match arguments {
+            [tool, arguments @ ..] => (tool.as_str(), arguments),
+            [] => ("", arguments),
+        };
+        if tool == "journalctl" {
+            match Reading::parse(arguments) {
+                Err(problem) => client.answer(&Reply::refused(problem)),
+                Ok(None) => client.answer(&Reply::default()),
+                // Services log what only root should see.
+                Ok(Some(_)) if !client.is_root => {
+                    client.answer(&Reply::refused("Only root may read the journal."));
+                }
+                Ok(Some(reading)) => {
+                    let next = reading.start(&self.log.journal);
+                    client.state = State::Reading { reading, next };
+                }
+            }
+            return;
+        }
+        let call = match systemctl::parse(arguments) {
+            Ok(call) => call,
+            Err(problem) => return client.answer(&Reply::refused(problem)),
+        };
+        if call.changes_state() && !client.is_root {
+            return client.answer(&Reply::refused("Access denied: only root may do this."));
+        }
+        match call {
+            Call::Query(query) => {
+                let reply = query.answer(
+                    &mut self.manager,
+                    &Machine {
+                        stored: &self.stored,
+                        cgroups: &self.cgroups,
+                        log: &self.log,
+                    },
+                );
+                client.answer(&reply);
+            }
+            Call::Jobs {
+                request,
+                units,
+                mode,
+                wait,
+                quiet,
+            } => {
+                client.state = State::Waiting {
+                    problems: Vec::new(),
+                    results: Vec::new(),
+                    wait,
+                    quiet,
+                };
+                self.events.push_back(Event::Request {
+                    client: Some(token),
+                    request,
+                    units,
+                    mode,
+                });
+            }
+            Call::ResetFailed(units) => {
+                self.events.push_back(Event::ResetFailed(units));
+                client.answer(&Reply::default());
+            }
+            Call::DaemonReload => {
+                self.reload();
+                client.answer(&Reply::default());
+            }
+            Call::System(action) => {
+                self.end = Some(action);
+                client.answer(&Reply::default());
+            }
+        }
+    }
+
+    /// Writes what there is for a client. Returns whether it stays.
+    fn write_client(&mut self, token: u64, client: &mut Client) -> bool {
+        match client.write(&self.log) {
+            Ok(more) => {
+                let out = if more { libc::EPOLLOUT } else { 0 };
+                let events = libc::EPOLLIN | out;
+                self.epoll.modify(&client.socket, events, token).is_ok()
+            }
+            Err(()) => false,
+        }
+    }
+
+    /// Gives those who follow the journal what is new in it.
+    fn serve_readers(&mut self) {
+        let end = self.log.journal.range().end;
+        let behind: Vec<u64> = self
+            .clients()
+            .filter(|(_, client)| match client.state {
+                State::Reading { next, .. } => next < end && !client.is_blocked(),
+                _ => false,
+            })
+            .map(|(token, _)| token)
+            .collect();
+        for token in behind {
+            self.write_again(token);
+        }
+    }
+
+    fn write_again(&mut self, token: u64) {
+        if let Some(Source::Client(mut client)) = self.sources.remove(&token) {
+            if self.write_client(token, &mut client) {
+                self.sources.insert(token, Source::Client(client));
+            }
+        }
+    }
+
+    /// Tells a client about its jobs: what cannot be done, and what has
+    /// ended.
+    fn tell(
+        &mut self,
+        token: u64,
+        news: impl FnOnce(&mut Vec<String>, &mut Vec<(Name, unit::manager::JobResult)>),
+    ) {
+        let over = !self.manager.is_waiting(token);
+        let Some(Source::Client(client)) = self.sources.get_mut(&token) else {
+            return;
+        };
+        if let State::Waiting {
+            problems, results, ..
+        } = &mut client.state
+        {
+            news(problems, results);
+            if over {
+                client.finish();
+                self.write_again(token);
+            }
+        }
+    }
+}
+
+/// The unit a process belongs to: that of its group, or the one that started
+/// it if the group is gone.
+fn unit_behind(children: &HashMap<Pid, UnitId>, manager: &Manager<Disk>, pid: Pid) -> Option<Name> {
+    let known = || Some(manager.name_of(*children.get(&pid)?).clone());
+    let owned = || Some(manager.name_of(manager.owner(pid)?).clone());
+    cgroups::unit_of(pid).or_else(known).or_else(owned)
+}
+
+/// What `systemctl` shows beyond what the manager knows.
+struct Machine<'a> {
+    stored: &'a HashMap<Name, Vec<(OwnedFd, String)>>,
+    cgroups: &'a Cgroups,
+    log: &'a Log,
+}
+
+impl systemctl::System for Machine<'_> {
+    fn processes(&self, unit: &Name) -> Vec<(Pid, String)> {
+        let pids = self.cgroups.processes(unit).into_iter();
+        pids.filter_map(|pid| Some((pid, command_line(pid)?)))
+            .collect()
+    }
+
+    fn program(&self, pid: Pid) -> Option<String> {
+        program(pid)
+    }
+
+    fn stored(&self, unit: &Name) -> usize {
+        self.stored.get(unit).map_or(0, Vec::len)
+    }
+
+    fn journal(&self) -> &Journal {
+        &self.log.journal
+    }
+
+    fn boot_id(&self) -> &str {
+        &self.log.boot_id
+    }
+
+    fn hostname(&self) -> &str {
+        &self.log.hostname
+    }
+}
+
+/// The kernel's table of mounts.
+fn mounts() -> Vec<Mounted> {
+    let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    table
+        .lines()
+        .filter_map(|line| {
+            // `id parent major:minor root place options tags... - type source
+            // options`
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let mut mount = mount.split(' ').skip(4);
+            let mut filesystem = filesystem.split(' ');
+            Some(Mounted {
+                place: unescape(mount.next()?),
+                options: mount.next()?.to_string(),
+                kind: filesystem.next()?.to_string(),
+                what: unescape(filesystem.next()?),
+            })
+        })
+        .collect()
+}

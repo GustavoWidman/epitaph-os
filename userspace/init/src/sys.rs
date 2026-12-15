@@ -1,0 +1,423 @@
+//! The system calls the program makes, with errors as `io::Error`.
+
+use std::ffi::{CStr, CString};
+use std::io;
+use std::mem::{self, MaybeUninit};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+use unit::manager::{Clock, Pid};
+use unit::value::{Exit, Usec, SEC};
+
+/// Turns the `-1` of a failed call into the error it set.
+pub fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+    match result {
+        -1 => Err(io::Error::last_os_error()),
+        result => Ok(result),
+    }
+}
+
+/// Takes the descriptor a call returned.
+pub fn owned(result: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: a descriptor the kernel has just returned has no other owner.
+    check(result).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Makes a call again for as long as a signal interrupts it.
+pub fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// `text` for the kernel; what follows a NUL in it is lost.
+pub fn c_string(text: &str) -> CString {
+    let end = text.find('\0').unwrap_or(text.len());
+    CString::new(&text[..end]).expect("no NUL before its first")
+}
+
+pub fn clock() -> Clock {
+    let read = |id| {
+        let mut time = MaybeUninit::<libc::timespec>::zeroed();
+        // SAFETY: the kernel fills in `time`, and zeroes are a valid one.
+        let time = unsafe {
+            libc::clock_gettime(id, time.as_mut_ptr());
+            time.assume_init()
+        };
+        time.tv_sec as Usec * SEC + time.tv_nsec as Usec / 1000
+    };
+    Clock {
+        monotonic: read(libc::CLOCK_MONOTONIC),
+        realtime: read(libc::CLOCK_REALTIME),
+    }
+}
+
+pub struct Epoll(OwnedFd);
+
+impl Epoll {
+    pub fn new() -> io::Result<Epoll> {
+        // SAFETY: no pointers.
+        owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }).map(Epoll)
+    }
+
+    fn control(&self, operation: i32, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
+        let mut event = libc::epoll_event { events, u64: token };
+        // SAFETY: `event` outlives the call.
+        check(unsafe { libc::epoll_ctl(self.0.as_raw_fd(), operation, fd, &mut event) }).map(drop)
+    }
+
+    pub fn add(&self, fd: &impl AsRawFd, events: i32, token: u64) -> io::Result<()> {
+        self.control(libc::EPOLL_CTL_ADD, fd.as_raw_fd(), events as u32, token)
+    }
+
+    pub fn modify(&self, fd: &impl AsRawFd, events: i32, token: u64) -> io::Result<()> {
+        self.control(libc::EPOLL_CTL_MOD, fd.as_raw_fd(), events as u32, token)
+    }
+
+    pub fn remove(&self, fd: &impl AsRawFd) {
+        // It fails only for a descriptor that is not there.
+        let _ = self.control(libc::EPOLL_CTL_DEL, fd.as_raw_fd(), 0, 0);
+    }
+
+    /// Waits for events, or until `timeout` milliseconds have passed if it is
+    /// not negative. Gives `(token, events)`.
+    pub fn wait(&self, timeout: i32) -> Vec<(u64, u32)> {
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        // SAFETY: the kernel writes at most as many events as there is room
+        // for.
+        let count = unsafe {
+            libc::epoll_wait(
+                self.0.as_raw_fd(),
+                events.as_mut_ptr(),
+                events.len() as i32,
+                timeout,
+            )
+        };
+        events[..usize::try_from(count).unwrap_or(0)]
+            .iter()
+            .map(|event| (event.u64, event.events))
+            .collect()
+    }
+}
+
+fn signal_set(signals: &[i32]) -> libc::sigset_t {
+    let mut set = MaybeUninit::<libc::sigset_t>::zeroed();
+    // SAFETY: `sigemptyset` makes `set` valid, and adding keeps it so.
+    unsafe {
+        libc::sigemptyset(set.as_mut_ptr());
+        for signal in signals {
+            libc::sigaddset(set.as_mut_ptr(), *signal);
+        }
+        set.assume_init()
+    }
+}
+
+/// Blocks `signals` and returns a descriptor that reads them.
+pub fn signal_descriptor(signals: &[i32]) -> io::Result<OwnedFd> {
+    let set = signal_set(signals);
+    let flags = libc::SFD_CLOEXEC | libc::SFD_NONBLOCK;
+    // SAFETY: `set` outlives the calls.
+    unsafe {
+        check(libc::sigprocmask(
+            libc::SIG_BLOCK,
+            &set,
+            std::ptr::null_mut(),
+        ))?;
+        owned(libc::signalfd(-1, &set, flags))
+    }
+}
+
+/// Gives every signal its default handling and unblocks all, as a program
+/// expects them to be.
+pub fn reset_signals(ignore_pipe: bool) {
+    for signal in 1..=64 {
+        let ignored = ignore_pipe && signal == libc::SIGPIPE;
+        let action = if ignored {
+            libc::SIG_IGN
+        } else {
+            libc::SIG_DFL
+        };
+        // SAFETY: neither action runs code. Signals that cannot be set, such
+        // as SIGKILL, have the default already.
+        unsafe { libc::signal(signal, action) };
+    }
+    let none = signal_set(&[]);
+    // SAFETY: `none` outlives the call.
+    unsafe { libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()) };
+}
+
+/// The signals waiting on a descriptor of [`signal_descriptor`].
+pub fn read_signals(fd: &OwnedFd) -> Vec<i32> {
+    let mut signals = Vec::new();
+    let mut info = MaybeUninit::<libc::signalfd_siginfo>::zeroed();
+    let size = mem::size_of::<libc::signalfd_siginfo>();
+    // SAFETY: the kernel writes no more than `size` bytes, and a `siginfo`
+    // holds only numbers.
+    while unsafe { libc::read(fd.as_raw_fd(), info.as_mut_ptr().cast(), size) } == size as isize {
+        signals.push(unsafe { info.assume_init() }.ssi_signo as i32);
+    }
+    signals
+}
+
+/// A child that has ended, if there is one.
+pub fn reap() -> Option<(Pid, Exit)> {
+    let mut status = 0;
+    // SAFETY: `status` outlives the call.
+    let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+    (pid > 0).then(|| (pid, exit_of(status)))
+}
+
+fn exit_of(status: i32) -> Exit {
+    match libc::WIFSIGNALED(status) {
+        true => Exit::Signal {
+            signal: libc::WTERMSIG(status),
+            core: libc::WCOREDUMP(status),
+        },
+        false => Exit::Status(libc::WEXITSTATUS(status)),
+    }
+}
+
+pub fn kill(pid: Pid, signal: i32) -> io::Result<()> {
+    // SAFETY: no pointers.
+    check(unsafe { libc::kill(pid, signal) }).map(drop)
+}
+
+pub fn mount(
+    what: &str,
+    place: &str,
+    kind: &str,
+    flags: libc::c_ulong,
+    data: &str,
+) -> io::Result<()> {
+    let [what, place, kind, data] = [what, place, kind, data].map(c_string);
+    // SAFETY: the strings outlive the call.
+    check(unsafe {
+        libc::mount(
+            what.as_ptr(),
+            place.as_ptr(),
+            kind.as_ptr(),
+            flags,
+            data.as_ptr().cast(),
+        )
+    })
+    .map(drop)
+}
+
+pub fn unmount(place: &str, flags: i32) -> io::Result<()> {
+    let place = c_string(place);
+    // SAFETY: `place` outlives the call.
+    check(unsafe { libc::umount2(place.as_ptr(), flags) }).map(drop)
+}
+
+/// Two connected Unix sockets, closed on exec.
+pub fn socket_pair(kind: i32) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut pair = [-1; 2];
+    // SAFETY: the kernel writes two descriptors, which nobody else owns.
+    unsafe {
+        check(libc::socketpair(
+            libc::AF_UNIX,
+            kind | libc::SOCK_CLOEXEC,
+            0,
+            pair.as_mut_ptr(),
+        ))?;
+        Ok((OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])))
+    }
+}
+
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut pair = [-1; 2];
+    // SAFETY: as above.
+    unsafe {
+        check(libc::pipe2(pair.as_mut_ptr(), libc::O_CLOEXEC))?;
+        Ok((OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])))
+    }
+}
+
+/// Whether a byte comes out of a pipe before its end.
+pub fn receive_byte(pipe: &OwnedFd) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: the kernel writes at most the one byte.
+    unsafe { libc::read(pipe.as_raw_fd(), (&raw mut byte).cast(), 1) == 1 }
+}
+
+pub fn set_option(fd: &impl AsRawFd, level: i32, option: i32, value: i32) -> io::Result<()> {
+    // SAFETY: `value` outlives the call, and its size is the one given.
+    check(unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            level,
+            option,
+            (&raw const value).cast(),
+            mem::size_of::<i32>() as libc::socklen_t,
+        )
+    })
+    .map(drop)
+}
+
+pub fn set_non_blocking(fd: RawFd, on: bool) -> io::Result<()> {
+    // SAFETY: no pointers.
+    let flags = check(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
+    let wanted = match on {
+        true => flags | libc::O_NONBLOCK,
+        false => flags & !libc::O_NONBLOCK,
+    };
+    // SAFETY: as above.
+    check(unsafe { libc::fcntl(fd, libc::F_SETFL, wanted) }).map(drop)
+}
+
+/// Who sent a message, as the kernel says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sender {
+    pub pid: Pid,
+    pub uid: u32,
+}
+
+pub struct Message {
+    pub length: usize,
+    pub sender: Option<Sender>,
+    pub descriptors: Vec<OwnedFd>,
+}
+
+/// Room for the credentials and the descriptors of a message.
+const CONTROL: usize = 1280;
+
+#[repr(C, align(8))]
+struct Control([u8; CONTROL]);
+
+/// Receives a message without waiting. The socket has `SO_PASSCRED` set for
+/// the sender to be known.
+pub fn receive(socket: &impl AsRawFd, buffer: &mut [u8]) -> io::Result<Message> {
+    let mut control = Control([0; CONTROL]);
+    let mut part = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    // SAFETY: zeroes are a valid `msghdr`.
+    let mut header: libc::msghdr = unsafe { mem::zeroed() };
+    header.msg_iov = &mut part;
+    header.msg_iovlen = 1;
+    header.msg_control = control.0.as_mut_ptr().cast();
+    header.msg_controllen = CONTROL as _;
+    let flags = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
+    // SAFETY: the header points at buffers of the sizes it gives.
+    let length = retry(|| {
+        let length = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut header, flags) };
+        usize::try_from(length).map_err(|_| io::Error::last_os_error())
+    })?;
+    let mut message = Message {
+        length,
+        sender: None,
+        descriptors: Vec::new(),
+    };
+    // SAFETY: the kernel wrote the control messages, and the macros stay
+    // within the length it gave. Descriptors among them are new and ours.
+    unsafe {
+        let mut next = libc::CMSG_FIRSTHDR(&header);
+        while !next.is_null() {
+            let data = libc::CMSG_DATA(next);
+            match ((*next).cmsg_level, (*next).cmsg_type) {
+                (libc::SOL_SOCKET, libc::SCM_CREDENTIALS) => {
+                    let sender = data.cast::<libc::ucred>().read_unaligned();
+                    message.sender = Some(Sender {
+                        pid: sender.pid,
+                        uid: sender.uid,
+                    });
+                }
+                (libc::SOL_SOCKET, libc::SCM_RIGHTS) => {
+                    let bytes = (*next).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    for index in 0..bytes / mem::size_of::<RawFd>() {
+                        let fd = data.cast::<RawFd>().add(index).read_unaligned();
+                        message.descriptors.push(OwnedFd::from_raw_fd(fd));
+                    }
+                }
+                _ => {}
+            }
+            next = libc::CMSG_NXTHDR(&header, next);
+        }
+    }
+    Ok(message)
+}
+
+/// Who is at the other end of a connection.
+pub fn peer(socket: &impl AsRawFd) -> io::Result<Sender> {
+    let mut sender = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut size = mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the kernel writes at most `size` bytes of a structure of
+    // numbers.
+    check(unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut sender).cast(),
+            &mut size,
+        )
+    })?;
+    Ok(Sender {
+        pid: sender.pid,
+        uid: sender.uid,
+    })
+}
+
+/// Accepts a connection that does not block, if one is there.
+pub fn accept(socket: &impl AsRawFd, flags: i32) -> io::Result<OwnedFd> {
+    retry(|| {
+        // SAFETY: no address is asked for.
+        owned(unsafe {
+            libc::accept4(
+                socket.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                flags | libc::SOCK_CLOEXEC,
+            )
+        })
+    })
+}
+
+/// The shell pattern's matches in the filesystem, sorted.
+pub fn glob(pattern: &str) -> Vec<String> {
+    let pattern = c_string(pattern);
+    let mut found = MaybeUninit::<libc::glob_t>::zeroed();
+    // SAFETY: `glob` fills in `found`, whose paths are C strings until
+    // `globfree`.
+    unsafe {
+        let result = libc::glob(pattern.as_ptr(), 0, None, found.as_mut_ptr());
+        let mut found = found.assume_init();
+        let count = if result == 0 { found.gl_pathc } else { 0 };
+        let paths = (0..count)
+            .map(|index| {
+                let path = CStr::from_ptr(*found.gl_pathv.add(index));
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        libc::globfree(&mut found);
+        paths
+    }
+}
+
+/// Writes all of `text` to a descriptor, or as much as it takes.
+pub fn write_all(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let written = retry(|| {
+            // SAFETY: the pointer and length are those of `bytes`.
+            let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+            usize::try_from(count).map_err(|_| io::Error::last_os_error())
+        })?;
+        bytes = &bytes[written..];
+    }
+    Ok(())
+}
+
+pub fn hostname() -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: the length is that of `name`, whose last byte stays NUL.
+    unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+    let end = name.iter().position(|byte| *byte == 0).unwrap_or(0);
+    String::from_utf8_lossy(&name[..end]).into_owned()
+}

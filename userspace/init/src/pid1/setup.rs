@@ -1,0 +1,274 @@
+//! What has to be there before the first unit: the kernel's filesystems, the
+//! host's identity, and the units that are made rather than read.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+
+use unit::file;
+use unit::generate::{self, Generated};
+use unit::load::Files;
+use unit::specifier::Host;
+use unit::words::{self, Environment};
+
+use super::child::make_directories;
+use super::paths::is_mount_point;
+use crate::sys;
+
+/// Mounts what the kernel offers, unless it is there already.
+pub fn mount_kernel_filesystems() -> Vec<String> {
+    use libc::{MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_STRICTATIME};
+    let safe = MS_NOSUID | MS_NOEXEC | MS_NODEV;
+    let mounts = [
+        ("proc", "/proc", safe, ""),
+        ("sysfs", "/sys", safe, ""),
+        ("devtmpfs", "/dev", MS_NOSUID | MS_STRICTATIME, "mode=0755"),
+        (
+            "tmpfs",
+            "/run",
+            MS_NOSUID | MS_NODEV | MS_STRICTATIME,
+            "mode=0755",
+        ),
+        (
+            "tmpfs",
+            "/dev/shm",
+            MS_NOSUID | MS_NODEV | MS_STRICTATIME,
+            "mode=01777",
+        ),
+        (
+            "devpts",
+            "/dev/pts",
+            MS_NOSUID | MS_NOEXEC,
+            "mode=0620,gid=5,ptmxmode=0666",
+        ),
+        (
+            "cgroup2",
+            super::cgroups::ROOT,
+            safe,
+            "nsdelegate,memory_recursiveprot",
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (kind, place, flags, options) in mounts {
+        if is_mount_point(place) {
+            continue;
+        }
+        let _ = make_directories(place);
+        let mounted = sys::mount(kind, place, kind, flags, options)
+            // An older kernel may not know every option.
+            .or_else(|_| sys::mount(kind, place, kind, flags, ""));
+        if let Err(error) = mounted {
+            problems.push(format!("cannot mount {kind} on {place}: {error}"));
+        }
+    }
+    problems
+}
+
+/// Brings the loopback device up, which nothing else does.
+pub fn start_loopback() -> io::Result<()> {
+    // SAFETY: zeroes are a valid request, which outlives the calls.
+    unsafe {
+        let socket = sys::owned(libc::socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            0,
+        ))?;
+        use std::os::fd::AsRawFd;
+        let mut request: libc::ifreq = std::mem::zeroed();
+        for (to, from) in request.ifr_name.iter_mut().zip(b"lo") {
+            *to = *from as libc::c_char;
+        }
+        sys::check(libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCGIFFLAGS as _,
+            &mut request,
+        ))?;
+        request.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as i16;
+        sys::check(libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCSIFFLAGS as _,
+            &request,
+        ))
+        .map(drop)
+    }
+}
+
+fn read_line(path: &str) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.trim().to_string()
+}
+
+/// `KEY=value` lines, with a shell's quotes.
+fn variables(path: &str) -> Vec<(String, String)> {
+    words::environment_file(&fs::read_to_string(path).unwrap_or_default())
+}
+
+/// An ID of 128 bits in hexadecimal digits, as the kernel makes them.
+fn random_id() -> String {
+    read_line("/proc/sys/kernel/random/uuid").replace('-', "")
+}
+
+/// Who this host is. The second value is whether it had no machine ID, as
+/// when it boots for the first time.
+pub fn host() -> (Host, bool) {
+    let name = read_line("/etc/hostname");
+    if !name.is_empty() {
+        // SAFETY: the pointer and length are those of `name`.
+        unsafe { libc::sethostname(name.as_ptr().cast(), name.len() as _) };
+    }
+    let mut machine_id = read_line("/etc/machine-id");
+    let first_boot = machine_id.len() != 32;
+    if first_boot {
+        machine_id = random_id();
+        // On a read-only `/etc` it lasts for this boot.
+        let _ = fs::write("/etc/machine-id", format!("{machine_id}\n"));
+    }
+    let machine = variables("/etc/machine-info");
+    let pretty = machine.iter().find(|(key, _)| key == "PRETTY_HOSTNAME");
+    let hostname = sys::hostname();
+    let host = Host {
+        architecture: match std::env::consts::ARCH {
+            "x86_64" => "x86-64",
+            "aarch64" => "arm64",
+            other => other,
+        }
+        .to_string(),
+        boot_id: read_line("/proc/sys/kernel/random/boot_id").replace('-', ""),
+        machine_id,
+        pretty_hostname: pretty.map_or(hostname.clone(), |(_, name)| name.clone()),
+        hostname,
+        kernel_release: read_line("/proc/sys/kernel/osrelease"),
+        os_release: variables("/etc/os-release"),
+    };
+    (host, first_boot)
+}
+
+/// The environments of `system.conf`: the manager's own, and what every
+/// service starts from.
+pub struct Environments {
+    pub manager: Environment,
+    pub services: Environment,
+}
+
+pub fn environments() -> Environments {
+    let text = fs::read_to_string("/etc/systemd/system.conf").unwrap_or_default();
+    let (assignments, _) = file::parse(&text);
+    let read = |key: &str| -> Environment {
+        assignments
+            .iter()
+            .filter(|setting| setting.section == "Manager" && setting.key == key)
+            .flat_map(|setting| words::split(&setting.value).unwrap_or_default())
+            .filter_map(|word| {
+                let (name, value) = words::variable(&word)?;
+                Some((name.to_string(), value.to_string()))
+            })
+            .collect()
+    };
+    let mut services: Environment = BTreeMap::new();
+    services.insert(
+        "PATH".to_string(),
+        "/run/current-system/sw/bin:/usr/bin:/usr/sbin:/bin:/sbin".to_string(),
+    );
+    services.extend(
+        variables("/etc/locale.conf")
+            .into_iter()
+            .filter(|(name, _)| name == "LANG" || name.starts_with("LC_")),
+    );
+    services.extend(read("DefaultEnvironment"));
+    Environments {
+        manager: read("ManagerEnvironment"),
+        services,
+    }
+}
+
+const EARLY: &str = "/run/systemd/generator.early";
+const GENERATED: &str = "/run/systemd/generator";
+
+/// The units for what the manager does itself: it is the journal.
+const JOURNAL: &str = "\
+[Unit]
+Description=Journal, kept by the service manager
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStop=:true
+";
+
+const REPLACED: [&str; 7] = [
+    "systemd-journald.socket",
+    "systemd-journald-dev-log.socket",
+    "systemd-journald-audit.socket",
+    "systemd-journalctl.socket",
+    "systemd-journal-flush.service",
+    "systemd-journal-catalog-update.service",
+    "systemd-journald-varlink@.socket",
+];
+
+/// Writes the units that come from `/etc/fstab`, from the consoles and from
+/// the manager itself. Returns what was wrong in them.
+pub fn generate() -> Vec<String> {
+    for directory in [EARLY, GENERATED] {
+        let _ = fs::remove_dir_all(directory);
+    }
+    let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
+    let consoles = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
+    let (mut units, mut problems) = generate::fstab(&fstab);
+    units.extend(generate::getty(&consoles));
+    let write = |directory: &str, name: &str, text: &str| -> io::Result<()> {
+        let path = format!("{directory}/{name}");
+        if let Some(parent) = Path::new(&path).parent().and_then(Path::to_str) {
+            make_directories(parent)?;
+        }
+        fs::File::create(path)?.write_all(text.as_bytes())
+    };
+    for unit in units {
+        let result = match &unit {
+            Generated::File { path, text } => write(GENERATED, path, text),
+            Generated::Link { path, target } => {
+                let path = format!("{GENERATED}/{path}");
+                let parent = Path::new(&path).parent().and_then(Path::to_str);
+                parent
+                    .map_or(Ok(()), make_directories)
+                    .and_then(|()| std::os::unix::fs::symlink(target, &path))
+            }
+        };
+        if let Err(error) = result {
+            problems.push(format!("cannot write {unit:?}: {error}"));
+        }
+    }
+    let replaced = write(EARLY, "systemd-journald.service", JOURNAL).and_then(|()| {
+        REPLACED
+            .iter()
+            .try_for_each(|unit| std::os::unix::fs::symlink("/dev/null", format!("{EARLY}/{unit}")))
+    });
+    if let Err(error) = replaced {
+        problems.push(format!("cannot write units to {EARLY}: {error}"));
+    }
+    problems
+}
+
+/// The unit files where they are.
+pub struct Disk;
+
+impl Files for Disk {
+    fn read(&self, path: &str) -> Option<String> {
+        let bytes = fs::read(path).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn list(&self, path: &str) -> Vec<String> {
+        let entries = fs::read_dir(path).into_iter().flatten().flatten();
+        entries
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn link(&self, path: &str) -> Option<String> {
+        let target = fs::read_link(path).ok()?;
+        Some(target.to_string_lossy().into_owned())
+    }
+}

@@ -1,0 +1,178 @@
+//! The tools that talk to the manager, each over a connection of its own.
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+
+use unit::journalctl::Reading;
+use unit::manager::JobResult;
+use unit::name::Name;
+use unit::systemctl::{self, Reply};
+
+use super::log::Log;
+use crate::sys;
+use crate::wire::{self, END, ERR, OUT};
+
+/// How much of an answer is made before its reader takes some.
+const AHEAD: usize = 64 * 1024;
+
+pub struct Client {
+    pub socket: OwnedFd,
+    pub is_root: bool,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    pub state: State,
+}
+
+pub enum State {
+    /// The request has not arrived in full.
+    Asking,
+    /// Its jobs have not all ended.
+    Waiting {
+        problems: Vec<String>,
+        results: Vec<(Name, JobResult)>,
+        /// It hears of their end, and not only that they are planned.
+        wait: bool,
+        quiet: bool,
+    },
+    /// It reads the journal. `next` is the number of the entry to print next.
+    Reading { reading: Reading, next: u64 },
+    /// All of the answer is made.
+    Answered,
+}
+
+impl Client {
+    pub fn new(socket: OwnedFd) -> io::Result<Client> {
+        let is_root = sys::peer(&socket)?.uid == 0;
+        Ok(Client {
+            socket,
+            is_root,
+            input: Vec::new(),
+            output: Vec::new(),
+            state: State::Asking,
+        })
+    }
+
+    /// Reads what has arrived. Gives the request once it is whole, and an
+    /// error when the client is gone or makes no sense.
+    pub fn read(&mut self) -> Result<Option<Vec<String>>, ()> {
+        let mut buffer = [0; 4096];
+        loop {
+            match sys::receive(&self.socket, &mut buffer) {
+                Ok(message) if message.length == 0 => return Err(()),
+                Ok(message) => self.input.extend(&buffer[..message.length]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => return Err(()),
+            }
+            if self.input.len() > wire::REQUEST_MAX + 4 {
+                return Err(());
+            }
+        }
+        match self.state {
+            State::Asking => wire::parse_request(&self.input),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether it has not taken all that was made for it.
+    pub fn is_blocked(&self) -> bool {
+        !self.output.is_empty()
+    }
+
+    pub fn answer(&mut self, reply: &Reply) {
+        for (kind, text) in [(OUT, &reply.out), (ERR, &reply.err)] {
+            if !text.is_empty() {
+                wire::frame(kind, text.as_bytes(), &mut self.output);
+            }
+        }
+        wire::frame(END, &reply.status.to_le_bytes(), &mut self.output);
+        self.state = State::Answered;
+    }
+
+    /// Answers a request whose jobs have ended.
+    pub fn finish(&mut self) {
+        if let State::Waiting {
+            problems,
+            results,
+            quiet,
+            ..
+        } = &self.state
+        {
+            let reply = systemctl::finished(problems, results, *quiet);
+            self.answer(&reply);
+        }
+    }
+
+    /// Makes more of the answer of a client that reads the journal.
+    fn print(&mut self, log: &Log) {
+        let State::Reading { reading, next } = &mut self.state else {
+            return;
+        };
+        let journal = &log.journal;
+        let range = journal.range();
+        *next = (*next).max(range.start);
+        let mut text = String::new();
+        let mut print = |number: u64| {
+            let entry = journal.get(number);
+            if let Some(entry) = entry.filter(|entry| reading.filter.admits(entry)) {
+                let (hostname, boot_id) = (&log.hostname, &log.boot_id);
+                reading.output.print(entry, hostname, boot_id, &mut text);
+            }
+            text.len()
+        };
+        let mut done = !reading.follow;
+        if reading.reverse {
+            // All at once: what comes first is what changes.
+            for number in (*next..range.end).rev() {
+                print(number);
+            }
+        } else {
+            while *next < range.end {
+                let length = print(*next);
+                *next += 1;
+                if length >= AHEAD {
+                    done = false;
+                    break;
+                }
+            }
+        }
+        if !text.is_empty() {
+            wire::frame(OUT, text.as_bytes(), &mut self.output);
+        }
+        if done {
+            self.answer(&Reply::default());
+        }
+    }
+
+    /// Writes as much of the answer as the client takes. Returns whether some
+    /// is left to write, and an error when it is over.
+    pub fn write(&mut self, log: &Log) -> Result<bool, ()> {
+        loop {
+            if self.output.is_empty() {
+                self.print(log);
+            }
+            if self.output.is_empty() {
+                return match self.state {
+                    State::Answered => Err(()),
+                    _ => Ok(false),
+                };
+            }
+            // SAFETY: the pointer and length are those of `output`.
+            let count = unsafe {
+                libc::send(
+                    self.socket.as_raw_fd(),
+                    self.output.as_ptr().cast(),
+                    self.output.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            match usize::try_from(count) {
+                Ok(count) => drop(self.output.drain(..count)),
+                Err(_) => match io::Error::last_os_error().kind() {
+                    io::ErrorKind::WouldBlock => return Ok(true),
+                    io::ErrorKind::Interrupted => {}
+                    _ => return Err(()),
+                },
+            }
+        }
+    }
+}

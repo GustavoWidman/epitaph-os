@@ -1,0 +1,655 @@
+//! `systemd-tmpfiles`: makes, adjusts, cleans and removes what `tmpfiles.d`
+//! says.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{
+    chown, symlink, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use unit::specifier::Host;
+use unit::tmpfiles::{self, device, path_matches, Item, Kind, Scope, DIRECTORIES};
+use unit::words;
+
+use crate::held::{self, Held};
+use crate::sys::{self, c_string, check};
+use crate::users;
+
+/// Systemd's statuses for a configuration with mistakes, and for something
+/// that could not be made.
+const MISTAKES: i32 = 65;
+const NOT_MADE: i32 = 73;
+
+#[derive(Default)]
+struct Request {
+    create: bool,
+    clean: bool,
+    remove: bool,
+    /// Forgive what the kernel does not let it do.
+    graceful: bool,
+    scope: Scope,
+    files: Vec<String>,
+}
+
+pub fn run(name: &str, arguments: &[String]) -> i32 {
+    let request = match parse(arguments) {
+        Ok(request) => request,
+        Err(problem) => {
+            eprintln!("{name}: {problem}");
+            return 1;
+        }
+    };
+    let (items, problems) = tmpfiles::parse(&read(&request.files), &host());
+    let mut status = 0;
+    for problem in &problems {
+        eprintln!("<4>{problem}");
+        // A path that two files make is no mistake of either.
+        if !problem.ends_with("already configured") {
+            status = MISTAKES;
+        }
+    }
+    let items: Vec<Item> = items
+        .into_iter()
+        .filter(|item| request.scope.admits(item))
+        .collect();
+    let mut run = Run {
+        items: &items,
+        users: HashMap::new(),
+        groups: HashMap::new(),
+        unsupported: 0,
+    };
+    for (wanted, step) in [
+        (request.remove, Step::Remove),
+        (request.clean, Step::Clean),
+        (request.create, Step::Create),
+    ] {
+        if !wanted {
+            continue;
+        }
+        for item in &items {
+            let result = match step {
+                Step::Remove => run.remove(item),
+                Step::Clean => run.clean(item),
+                Step::Create => run.create(item),
+            };
+            if let Err(error) = result {
+                let forgiven = item.may_fail
+                    || request.graceful && error.kind() == io::ErrorKind::Unsupported
+                    || error.raw_os_error() == Some(libc::EROFS);
+                let level = if forgiven { 6 } else { 3 };
+                eprintln!("<{level}>{}: {error}", item.path);
+                if !forgiven {
+                    status = NOT_MADE;
+                }
+            }
+        }
+    }
+    if run.unsupported > 0 {
+        let count = run.unsupported;
+        eprintln!("<6>not applied: {count} lines that set attributes or access control lists");
+    }
+    status
+}
+
+fn parse(arguments: &[String]) -> Result<Request, String> {
+    let mut request = Request::default();
+    for argument in arguments {
+        match argument.split_once('=') {
+            Some(("--prefix", path)) => request.scope.prefixes.push(path.to_string()),
+            Some(("--exclude-prefix", path)) => request.scope.excluded.push(path.to_string()),
+            _ => match argument.as_str() {
+                "--create" => request.create = true,
+                "--clean" => request.clean = true,
+                "--remove" => request.remove = true,
+                "--boot" => request.scope.boot = true,
+                "--graceful" => request.graceful = true,
+                "--no-pager" => {}
+                option if option.starts_with('-') => {
+                    return Err(format!("unrecognized option '{option}'"));
+                }
+                file => request.files.push(file.to_string()),
+            },
+        }
+    }
+    match request.create || request.clean || request.remove {
+        true => Ok(request),
+        false => Err("give one of --create, --clean and --remove".to_string()),
+    }
+}
+
+/// The configuration: the files named, or all there are, where a file takes
+/// the place of those of the same name in later directories.
+fn read(named: &[String]) -> Vec<(String, String)> {
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    if named.is_empty() {
+        for directory in DIRECTORIES {
+            for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".conf") {
+                    files
+                        .entry(name)
+                        .or_insert_with(|| entry.path().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    for name in named {
+        let path = match name.contains('/') {
+            true => Some(name.clone()),
+            false => DIRECTORIES
+                .iter()
+                .map(|directory| format!("{directory}/{name}"))
+                .find(|path| Path::new(path).exists()),
+        };
+        files.insert(name.clone(), path.unwrap_or_else(|| name.clone()));
+    }
+    files
+        .into_values()
+        .filter_map(|path| match fs::read_to_string(&path) {
+            Ok(text) => Some((path, text)),
+            Err(error) => {
+                eprintln!("<3>{path}: {error}");
+                None
+            }
+        })
+        .collect()
+}
+
+fn host() -> Host {
+    let line = |path: &str| {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        text.trim().to_string()
+    };
+    let release = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    Host {
+        boot_id: line("/proc/sys/kernel/random/boot_id").replace('-', ""),
+        machine_id: line("/etc/machine-id"),
+        hostname: sys::hostname(),
+        kernel_release: line("/proc/sys/kernel/osrelease"),
+        os_release: words::environment_file(&release),
+        ..Host::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Remove,
+    Clean,
+    Create,
+}
+
+struct Run<'a> {
+    items: &'a [Item],
+    users: HashMap<String, u32>,
+    groups: HashMap<String, u32>,
+    unsupported: usize,
+}
+
+fn problem(text: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, text)
+}
+
+/// Where an item is, inside a directory that is held, so that its path leads
+/// there whatever the users on the way to it do.
+struct Place {
+    path: PathBuf,
+    _above: Held,
+}
+
+impl Place {
+    /// Finds the directory `path` is in, or makes it with `make`.
+    fn find(path: &str, make: bool) -> io::Result<Place> {
+        let path = Path::new(path);
+        let above = path.parent().unwrap_or(Path::new("/"));
+        let above = held::reach(above, make.then_some(0o755))?;
+        Ok(Place {
+            // `/` itself is in no directory.
+            path: path
+                .file_name()
+                .map_or(PathBuf::from("/"), |name| above.path().join(name)),
+            _above: above,
+        })
+    }
+}
+
+impl Run<'_> {
+    fn matches(&self, item: &Item) -> Vec<String> {
+        match item.kind.globs() {
+            true => sys::glob(&item.path),
+            false => vec![item.path.clone()],
+        }
+    }
+
+    /// Does something about each file that matches an item.
+    fn each(
+        &mut self,
+        item: &Item,
+        mut act: impl FnMut(&mut Self, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for path in self.matches(item) {
+            act(self, &Place::find(&path, false)?.path)?;
+        }
+        Ok(())
+    }
+
+    // Making.
+
+    fn create(&mut self, item: &Item) -> io::Result<()> {
+        let path = item.path.as_str();
+        match item.kind {
+            Kind::File => {
+                let place = Place::find(path, true)?;
+                let path = &place.path;
+                let new = self.make_way(item, path, |kind| kind.is_file())?;
+                if new || item.force {
+                    let contents = match (&item.argument, item.credential) {
+                        (Some(id), true) => match credential(id) {
+                            Some(contents) => contents,
+                            // Made only for a credential that there is.
+                            None => return Ok(()),
+                        },
+                        (argument, _) => argument.clone().unwrap_or_default().into_bytes(),
+                    };
+                    let mode = item.mode.map_or(0o644, |mode| mode.bits);
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(mode)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(path)?;
+                    file.write_all(&contents)?;
+                }
+                self.adjust(item, path, new, 0o644)
+            }
+            Kind::Write => self.each(item, |_, path| {
+                let found = fs::symlink_metadata(path)?;
+                // It may be reached through a link of root's.
+                let follow = found.is_symlink() && found.uid() == 0;
+                let mut file = OpenOptions::new()
+                    .append(item.force)
+                    .write(true)
+                    .custom_flags(if follow { 0 } else { libc::O_NOFOLLOW })
+                    .open(path)?;
+                let text = item.argument.as_deref().unwrap_or_default();
+                file.write_all(text.as_bytes())
+            }),
+            Kind::Directory | Kind::EmptiedDirectory => {
+                let place = Place::find(path, true)?;
+                let path = &place.path;
+                let new = self.make_way(item, path, |kind| kind.is_dir())?;
+                if new {
+                    fs::DirBuilder::new().mode(0o755).create(path)?;
+                }
+                self.adjust(item, path, new, 0o755)
+            }
+            Kind::ExistingDirectory => self.each(item, |run, path| match path.is_dir() {
+                true => run.adjust(item, path, false, 0o755),
+                false => Ok(()),
+            }),
+            Kind::Pipe => {
+                let place = Place::find(path, true)?;
+                let path = &place.path;
+                let new = self.make_way(item, path, |kind| kind.is_fifo())?;
+                if new {
+                    let name = c_string(&path.to_string_lossy());
+                    // SAFETY: `name` outlives the call.
+                    check(unsafe { libc::mkfifo(name.as_ptr(), 0o644) })?;
+                }
+                self.adjust(item, path, new, 0o644)
+            }
+            Kind::Device { block } => {
+                let place = Place::find(path, true)?;
+                let path = &place.path;
+                let new = self.make_way(item, path, |kind| match block {
+                    true => kind.is_block_device(),
+                    false => kind.is_char_device(),
+                })?;
+                if new {
+                    let numbers = item.argument.as_deref().and_then(device);
+                    let (major, minor) = numbers.unwrap_or_default();
+                    let kind = if block { libc::S_IFBLK } else { libc::S_IFCHR };
+                    let name = c_string(&path.to_string_lossy());
+                    // SAFETY: `name` outlives the call.
+                    check(unsafe {
+                        libc::mknod(name.as_ptr(), kind | 0o600, libc::makedev(major, minor))
+                    })?;
+                }
+                self.adjust(item, path, new, 0o644)
+            }
+            Kind::Link => {
+                // Without a target it is where the system came with it.
+                let factory = format!("/usr/share/factory{path}");
+                let target = item.argument.as_deref().unwrap_or(&factory);
+                let above = Path::new(path).parent().unwrap_or(Path::new("/"));
+                if item.if_target && !above.join(target).exists() {
+                    return Ok(());
+                }
+                let place = Place::find(path, true)?;
+                let path = &place.path;
+                if fs::read_link(path).is_ok_and(|held| held == Path::new(target)) {
+                    return Ok(());
+                }
+                if fs::symlink_metadata(path).is_ok() {
+                    if !item.force {
+                        return Ok(());
+                    }
+                    remove_tree(path)?;
+                }
+                symlink(target, path)
+            }
+            Kind::Copy => {
+                let factory = format!("/usr/share/factory{path}");
+                let source = item.argument.as_deref().unwrap_or(&factory);
+                if !Path::new(source).exists() {
+                    return Ok(());
+                }
+                let place = Place::find(path, true)?;
+                let path = &place.path;
+                if path.exists() && !item.force {
+                    return Ok(());
+                }
+                copy(Path::new(source), path)?;
+                match item.mode {
+                    Some(mode) => self.adjust(item, path, true, mode.bits),
+                    None => Ok(()),
+                }
+            }
+            Kind::Adjust => self.each(item, |run, path| run.adjust(item, path, false, 0)),
+            Kind::AdjustTree => self.each(item, |run, path| run.adjust_tree(item, path)),
+            Kind::Unsupported => {
+                self.unsupported += 1;
+                Ok(())
+            }
+            Kind::Exclude | Kind::ExcludeAlone | Kind::Remove | Kind::RemoveTree => Ok(()),
+        }
+    }
+
+    /// Looks at what is at the path of an item. Returns whether it is free.
+    /// Something of another type stays, as an error, unless it is to be
+    /// replaced.
+    fn make_way(
+        &self,
+        item: &Item,
+        path: &Path,
+        fits: impl Fn(&fs::FileType) -> bool,
+    ) -> io::Result<bool> {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+            Ok(found) if fits(&found.file_type()) => Ok(false),
+            // A directory may be reached through a link.
+            Ok(found) if found.is_symlink() && !item.replace => {
+                let through = fs::metadata(path)?;
+                match fits(&through.file_type()) {
+                    true => Ok(false),
+                    false => Err(problem("something else is there".to_string())),
+                }
+            }
+            Ok(_) if item.replace => remove_tree(path).map(|()| true),
+            Ok(_) => Err(problem("something else is there".to_string())),
+        }
+    }
+
+    /// Sets mode and owner as the item has them. `usual` is the mode of what
+    /// is new, if the item has none.
+    fn adjust(&mut self, item: &Item, path: &Path, new: bool, usual: u32) -> io::Result<()> {
+        let held = Held::open(path)?;
+        let found = held.metadata()?;
+        if found.is_symlink() {
+            return Ok(());
+        }
+        // A user may have given somebody else's file a name here.
+        if !found.is_dir() && found.nlink() > 1 && !links_are_protected() {
+            return Err(problem("the file has other names".to_string()));
+        }
+        let user = match item.user.as_ref().filter(|owner| new || !owner.if_new) {
+            Some(owner) => {
+                let find = |name: &str| users::user(name).map(|user| user.uid);
+                Some(look_up(&mut self.users, &owner.name, find, "user")?)
+            }
+            None => new.then_some(0),
+        };
+        let group = match item.group.as_ref().filter(|owner| new || !owner.if_new) {
+            Some(owner) => Some(look_up(
+                &mut self.groups,
+                &owner.name,
+                users::group,
+                "group",
+            )?),
+            None => new.then_some(0),
+        };
+        let bits = found.mode() & 0o7777;
+        let mode = match item.mode.filter(|mode| new || !mode.if_new) {
+            Some(mode) if mode.masked => masked(mode.bits, bits, found.is_dir()),
+            Some(mode) => mode.bits,
+            None if new => usual,
+            None => bits,
+        };
+        let moves = user.is_some_and(|uid| uid != found.uid())
+            || group.is_some_and(|gid| gid != found.gid());
+        if moves {
+            chown(held.path(), user, group)?;
+        }
+        // A new owner loses the special bits.
+        if mode != bits || moves {
+            fs::set_permissions(held.path(), Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
+
+    fn adjust_tree(&mut self, item: &Item, path: &Path) -> io::Result<()> {
+        self.adjust(item, path, false, 0)?;
+        let held = Held::open(path)?;
+        if held.metadata()?.is_dir() {
+            for path in held.entries()? {
+                self.adjust_tree(item, &path)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Removing.
+
+    fn remove(&mut self, item: &Item) -> io::Result<()> {
+        let gone = |error: &io::Error| {
+            error.kind() == io::ErrorKind::NotFound
+                || error.kind() == io::ErrorKind::DirectoryNotEmpty
+        };
+        let act: fn(&Path) -> io::Result<()> = match item.kind {
+            Kind::Remove => remove_one,
+            Kind::RemoveTree => remove_tree,
+            Kind::EmptiedDirectory => |path| {
+                let entries = Held::open(path)?.entries()?;
+                entries.iter().try_for_each(|path| remove_tree(path))
+            },
+            _ => return Ok(()),
+        };
+        for path in self.matches(item) {
+            match Place::find(&path, false).and_then(|place| act(&place.path)) {
+                Err(error) if !gone(&error) => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn clean(&mut self, item: &Item) -> io::Result<()> {
+        let Some(age) = item.age else {
+            return Ok(());
+        };
+        let before = SystemTime::now() - Duration::from_micros(age);
+        for path in self.matches(item) {
+            let place = match Place::find(&path, false) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                place => place?,
+            };
+            let Ok(held) = Held::open(&place.path) else {
+                continue;
+            };
+            let found = held.metadata()?;
+            if found.is_dir() {
+                let files = !item.keep_first_level;
+                self.clean_directory(&held, &path, found.dev(), before, files)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes what is older than `before` from a directory, which goes by the
+    /// name of `name`. Returns whether nothing is left.
+    fn clean_directory(
+        &self,
+        directory: &Held,
+        name: &str,
+        device: u64,
+        before: SystemTime,
+        files: bool,
+    ) -> io::Result<bool> {
+        let mut empty = true;
+        for path in directory.entries()? {
+            // Somebody else may have removed it.
+            let Ok(held) = Held::open(&path) else {
+                continue;
+            };
+            let found = held.metadata()?;
+            let last = path.file_name().unwrap_or_default().to_string_lossy();
+            let name = format!("{}/{last}", name.trim_end_matches('/'));
+            // What another item is about is its business.
+            let claimed = self.items.iter().find(|item| {
+                path_matches(&item.path, &name)
+                    && !matches!(
+                        item.kind,
+                        Kind::Adjust | Kind::AdjustTree | Kind::Unsupported
+                    )
+            });
+            let keeps = found.dev() != device || found.is_dir() && is_locked(&held);
+            if keeps || claimed.is_some_and(|item| item.kind != Kind::ExcludeAlone) {
+                empty = false;
+                continue;
+            }
+            let old = |time: i64| {
+                let time = SystemTime::UNIX_EPOCH + Duration::from_secs(time.max(0) as u64);
+                time < before
+            };
+            if found.is_dir() {
+                // What cannot be looked into stays, and the rest is cleaned.
+                let cleaned = self.clean_directory(&held, &name, device, before, true);
+                let emptied = cleaned.unwrap_or(false);
+                let removable = emptied && claimed.is_none() && old(found.mtime());
+                if !(removable && fs::remove_dir(&path).is_ok()) {
+                    empty = false;
+                }
+                continue;
+            }
+            // What a program may still wait at stays, and so does root's
+            // sticky file.
+            let kind = found.file_type();
+            let special = kind.is_socket() || kind.is_char_device() || kind.is_block_device();
+            let times = [found.atime(), found.mtime(), found.ctime()];
+            let goes = files
+                && claimed.is_none()
+                && !special
+                && found.mode() & 0o1000 == 0
+                && times.into_iter().all(old);
+            if !(goes && fs::remove_file(&path).is_ok()) {
+                empty = false;
+            }
+        }
+        Ok(empty)
+    }
+}
+
+/// Whether somebody holds a lock on a directory, as those who use it do to
+/// keep it from being cleaned.
+fn is_locked(directory: &Held) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(directory) = File::open(directory.path()) else {
+        return false;
+    };
+    // SAFETY: no pointers. Closing the descriptor lets go of the lock.
+    let result = unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    check(result).is_err()
+}
+
+fn look_up(
+    known: &mut HashMap<String, u32>,
+    name: &str,
+    find: impl Fn(&str) -> Option<u32>,
+    what: &str,
+) -> io::Result<u32> {
+    if let Some(id) = known.get(name) {
+        return Ok(*id);
+    }
+    let id = find(name).ok_or_else(|| problem(format!("there is no {what} {name}")))?;
+    known.insert(name.to_string(), id);
+    Ok(id)
+}
+
+/// `~`: the bits of a mode that make sense for what is there.
+fn masked(mode: u32, held: u32, is_directory: bool) -> u32 {
+    let mut mode = mode;
+    if held & 0o111 == 0 {
+        mode &= !0o111;
+    }
+    if held & 0o222 == 0 {
+        mode &= !0o222;
+    }
+    if held & 0o444 == 0 {
+        mode &= !0o444;
+    }
+    if !is_directory {
+        mode &= !0o7000;
+    }
+    mode
+}
+
+/// Whether the kernel lets users link only to files they may write.
+fn links_are_protected() -> bool {
+    fs::read_to_string("/proc/sys/fs/protected_hardlinks").is_ok_and(|text| text.trim() == "1")
+}
+
+/// Removes a file or an empty directory.
+fn remove_one(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path)?.is_dir() {
+        true => fs::remove_dir(path),
+        false => fs::remove_file(path),
+    }
+}
+
+fn remove_tree(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path)?.is_dir() {
+        true => fs::remove_dir_all(path),
+        false => fs::remove_file(path),
+    }
+}
+
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    let found = fs::symlink_metadata(from)?;
+    if found.is_symlink() {
+        return symlink(fs::read_link(from)?, to);
+    }
+    if !found.is_dir() {
+        return fs::copy(from, to).map(drop);
+    }
+    match fs::DirBuilder::new().mode(found.mode() & 0o7777).create(to) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        copy(&entry.path(), &to.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// A credential given to this service or to the system.
+fn credential(id: &str) -> Option<Vec<u8>> {
+    std::env::var("CREDENTIALS_DIRECTORY")
+        .into_iter()
+        .chain(["/run/credentials/@system".to_string()])
+        .find_map(|place| fs::read(Path::new(&place).join(id)).ok())
+}

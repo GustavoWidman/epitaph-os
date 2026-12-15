@@ -1,0 +1,92 @@
+//! Finding the program of a command, among them the ones this binary is.
+
+use std::fs;
+use std::io;
+
+use unit::words::Environment;
+
+use crate::sys::{self, c_string};
+use crate::tools;
+
+/// Where the system keeps its systemd package.
+const PACKAGE: &str = "/run/current-system/systemd";
+
+pub struct Programs {
+    /// This binary.
+    own: String,
+    /// The systemd package's place in the store.
+    package: Option<String>,
+    environment: Environment,
+}
+
+impl Programs {
+    /// `environment` is the manager's, whose `PATH` bare names are looked up
+    /// in.
+    pub fn new(environment: Environment) -> Programs {
+        let path = |path: &str| {
+            let path = fs::canonicalize(path).ok()?;
+            Some(path.to_string_lossy().into_owned())
+        };
+        Programs {
+            own: path("/proc/self/exe").unwrap_or_else(|| "/proc/self/exe".to_string()),
+            package: path(PACKAGE),
+            environment,
+        }
+    }
+
+    pub fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    /// The file to run for `program`, a path or a bare name. `first` is where
+    /// to look a name up before anywhere else.
+    ///
+    /// A tool of systemd's that this binary is too talks to the manager in
+    /// another way, so a unit that names systemd's gets this one.
+    pub fn find(&self, program: &str, first: &[String]) -> io::Result<String> {
+        let (directory, name) = program.rsplit_once('/').unwrap_or(("", program));
+        let systemds = directory.is_empty()
+            || directory.starts_with(PACKAGE)
+            || self
+                .package
+                .as_ref()
+                .is_some_and(|package| directory.starts_with(package.as_str()));
+        if systemds && tools::find(name).is_some() {
+            return Ok(self.own.clone());
+        }
+        if !directory.is_empty() || program.is_empty() {
+            return Ok(program.to_string());
+        }
+        let path = self.environment.get("PATH").map_or("", String::as_str);
+        let usual = [
+            "/run/current-system/systemd/bin",
+            "/run/current-system/systemd/lib/systemd",
+            "/run/current-system/sw/bin",
+            "/usr/bin",
+            "/usr/sbin",
+            "/bin",
+            "/sbin",
+        ];
+        first
+            .iter()
+            .map(String::as_str)
+            .chain(path.split(':'))
+            .chain(usual)
+            .filter(|directory| !directory.is_empty())
+            .map(|directory| format!("{directory}/{name}"))
+            .find(|path| is_executable(path))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("there is no program {name}"),
+                )
+            })
+    }
+}
+
+pub fn is_executable(path: &str) -> bool {
+    let is_file = fs::metadata(path).is_ok_and(|found| found.is_file());
+    let path = c_string(path);
+    // SAFETY: `path` outlives the call.
+    is_file && sys::check(unsafe { libc::access(path.as_ptr(), libc::X_OK) }).is_ok()
+}
