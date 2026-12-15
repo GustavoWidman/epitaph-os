@@ -314,9 +314,109 @@ impl Packet {
     }
 }
 
+/// A run of bytes that lies in a few pieces, read without gathering them:
+/// a link header, then a packet's head and the slices of its payload.
+#[derive(Clone, Copy, Default)]
+pub struct View<'a> {
+    pieces: [&'a [u8]; PIECES + 2],
+    count: usize,
+    len: usize,
+}
+
+impl<'a> View<'a> {
+    /// `header`, then the bytes of `packet`.
+    pub fn new(header: &'a [u8], packet: &'a Packet) -> View<'a> {
+        let mut view = View::from(header);
+        view.push(packet.head());
+        for piece in packet.payload.pieces() {
+            view.push(piece.as_slice());
+        }
+        view
+    }
+
+    fn push(&mut self, piece: &'a [u8]) {
+        if !piece.is_empty() {
+            self.pieces[self.count] = piece;
+            self.count += 1;
+            self.len += piece.len();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The `width` bytes at `offset`, at most four, as a big-endian number;
+    /// `None` when they pass the end.
+    pub fn load(&self, offset: usize, width: usize) -> Option<u32> {
+        if offset.checked_add(width)? > self.len {
+            return None;
+        }
+        let (mut skip, mut left, mut value) = (offset, width, 0);
+        for piece in &self.pieces[..self.count] {
+            if skip >= piece.len() {
+                skip -= piece.len();
+                continue;
+            }
+            let take = left.min(piece.len() - skip);
+            for &byte in &piece[skip..skip + take] {
+                value = value << 8 | u32::from(byte);
+            }
+            left -= take;
+            skip = 0;
+            if left == 0 {
+                break;
+            }
+        }
+        Some(value)
+    }
+
+    /// A copy of the first `count` bytes, or of all when there are fewer.
+    pub fn copy(&self, count: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(count.min(self.len));
+        for piece in &self.pieces[..self.count] {
+            let take = piece.len().min(count - out.len());
+            out.extend_from_slice(&piece[..take]);
+        }
+        out
+    }
+}
+
+impl<'a> From<&'a [u8]> for View<'a> {
+    fn from(bytes: &'a [u8]) -> View<'a> {
+        let mut view = View::default();
+        view.push(bytes);
+        view
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_reads_across_pieces() {
+        let mut payload = Payload::new();
+        payload.push(Bytes::copy_from(&[4]));
+        payload.push(Bytes::copy_from(&[5, 6, 7]));
+        let packet = Packet::new(&[2, 3], payload, false);
+        let view = View::new(&[0, 1], &packet);
+        assert_eq!(view.len(), 8);
+        assert_eq!(view.load(0, 2), Some(0x0001));
+        assert_eq!(view.load(1, 4), Some(0x0102_0304));
+        assert_eq!(view.load(3, 4), Some(0x0304_0506));
+        assert_eq!(view.load(7, 1), Some(7));
+        assert_eq!(view.load(7, 2), None);
+        assert_eq!(view.load(8, 1), None);
+        assert_eq!(view.load(usize::MAX, 4), None);
+        assert_eq!(view.copy(5), [0, 1, 2, 3, 4]);
+        assert_eq!(view.copy(100), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(View::default().load(0, 1), None);
+    }
 
     #[test]
     fn append_only_to_an_unshared_tail() {
