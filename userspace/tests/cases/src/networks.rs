@@ -1,0 +1,267 @@
+//! Networks of machines, each a network namespace, joined by pairs of
+//! `veth` interfaces and set up through netlink.
+
+use std::fs::{self, File};
+use std::net::IpAddr;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::fail;
+use crate::identity::expect;
+use crate::namespaces::{must, unshare, CLONE_NEWNET};
+use crate::net::{if_index, AF_INET, AF_INET6, AF_UNSPEC, IFF_RUNNING, IFF_UP};
+use crate::netlink::{self, *};
+use crate::raw::{call, Sys};
+
+const IFA_FLAGS: u16 = 8;
+/// An address that is usable at once.
+const IFA_F_NODAD: u32 = 0x2;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_NET_NS_FD: u16 = 28;
+const INFO_KIND: u16 = 1;
+const INFO_DATA: u16 = 2;
+const VETH_PEER: u16 = 1;
+const RT_SCOPE_NOWHERE: u8 = 255;
+pub const RTA_GATEWAY: u16 = 5;
+pub const RTA_PRIORITY: u16 = 6;
+
+/// What adds something that must not be there.
+pub const CREATE: u16 = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+
+/// Attributes one after another, as a nested one holds them.
+pub fn nest(attributes: &[(u16, &[u8])]) -> Vec<u8> {
+    let request = Request::new(0, 0, 0, &[]);
+    with(request, attributes).0[16..].to_vec()
+}
+
+/// `request` with `attributes`.
+pub fn with(request: Request, attributes: &[(u16, &[u8])]) -> Request {
+    attributes
+        .iter()
+        .fold(request, |request, (kind, value)| request.attr(*kind, value))
+}
+
+/// The bytes of an address, and its family.
+pub fn octets(address: IpAddr) -> (u8, Vec<u8>) {
+    match address {
+        IpAddr::V4(v4) => (AF_INET as u8, v4.octets().to_vec()),
+        IpAddr::V6(v6) => (AF_INET6 as u8, v6.octets().to_vec()),
+    }
+}
+
+fn parse(text: &str) -> IpAddr {
+    let address = text.parse();
+    address.unwrap_or_else(|_| fail(format!("{text:?} is no address")))
+}
+
+/// The address and the length of `text`, as `10.0.0.1/24` or `default`
+/// write it.
+pub fn prefix(text: &str) -> (IpAddr, u8) {
+    let text = match text {
+        "default" => "0.0.0.0/0",
+        "default6" => "::/0",
+        text => text,
+    };
+    match text.split_once('/') {
+        Some((address, length)) => (parse(address), length.parse().unwrap()),
+        None => {
+            let address = parse(text);
+            (address, if address.is_ipv4() { 32 } else { 128 })
+        }
+    }
+}
+
+/// `struct ifinfomsg` of interface `index`, 0 for none, with those of its
+/// flags in `mask` set to `flags`.
+pub fn link_body(index: i32, flags: u32, mask: u32) -> [u8; 16] {
+    let mut fixed = ifinfomsg(AF_UNSPEC as u8);
+    fixed[4..8].copy_from_slice(&index.to_ne_bytes());
+    fixed[8..12].copy_from_slice(&flags.to_ne_bytes());
+    fixed[12..].copy_from_slice(&mask.to_ne_bytes());
+    fixed
+}
+
+/// A machine with its own interfaces, addresses, routes and settings.
+pub struct Machine {
+    namespace: File,
+    /// A netlink socket in it.
+    pub netlink: OwnedFd,
+}
+
+impl Default for Machine {
+    fn default() -> Machine {
+        Machine::new()
+    }
+}
+
+/// Only the first thread of a test makes machines and goes onto them.
+impl Machine {
+    /// A machine with nothing but `lo`, which is up.
+    pub fn new() -> Machine {
+        let before = Machine::entered();
+        must(unshare(CLONE_NEWNET), "unshare");
+        let machine = Machine {
+            namespace: Machine::entered(),
+            netlink: netlink::open(0),
+        };
+        machine.raise("lo");
+        // Nobody else has the addresses: do not spend seconds on asking.
+        for setting in ["accept_dad", "dad_transmits"] {
+            must(
+                fs::write(format!("/proc/sys/net/ipv6/conf/default/{setting}"), "0"),
+                setting,
+            );
+        }
+        must(machine.leave(&before), "setns");
+        machine
+    }
+
+    fn entered() -> File {
+        let path = "/proc/self/ns/net";
+        must(File::open(path), path)
+    }
+
+    fn leave(&self, to: &File) -> Result<u64, i32> {
+        call(Sys::setns, [to.as_raw_fd() as u64, CLONE_NEWNET])
+    }
+
+    /// Runs `body` on the machine. The sockets it opens stay there.
+    pub fn on<T>(&self, body: impl FnOnce() -> T) -> T {
+        let before = Machine::entered();
+        must(self.leave(&self.namespace), "setns");
+        let result = body();
+        must(self.leave(&before), "setns");
+        result
+    }
+
+    pub fn fd(&self) -> u32 {
+        self.namespace.as_raw_fd() as u32
+    }
+
+    pub fn index(&self, name: &str) -> i32 {
+        self.on(|| if_index(name))
+    }
+
+    /// Asks for what `kind` does to `fixed` and `attributes`, and returns the
+    /// error.
+    pub fn ask(&self, kind: u16, flags: u16, fixed: &[u8], attributes: &[(u16, &[u8])]) -> i32 {
+        let request = with(Request::new(kind, flags | NLM_F_ACK, 9, fixed), attributes);
+        ask(&self.netlink, request, kind, 9)
+    }
+
+    pub fn raise(&self, name: &str) {
+        let body = link_body(self.index(name), IFF_UP, IFF_UP);
+        expect(self.ask(RTM_NEWLINK, 0, &body, &[]), 0, "an interface up");
+    }
+
+    pub fn lower(&self, name: &str) {
+        let body = link_body(self.index(name), 0, IFF_UP);
+        expect(self.ask(RTM_NEWLINK, 0, &body, &[]), 0, "an interface down");
+    }
+
+    /// Joins interface `name` here with `other_name` on `other`, both new and
+    /// up.
+    pub fn join(&self, name: &str, other: &Machine, other_name: &str) {
+        let there = other.fd().to_ne_bytes();
+        let end = [
+            (IFLA_IFNAME, other_name.as_bytes()),
+            (IFLA_NET_NS_FD, &there),
+        ];
+        // Linux takes up to a second to notice that a link came up unless the
+        // indexes of its ends differ.
+        static NEXT: AtomicI32 = AtomicI32::new(100);
+        let index = NEXT.fetch_add(2, Ordering::Relaxed);
+        let end = [&link_body(index + 1, 0, 0)[..], &nest(&end)].concat();
+        let data = nest(&[(VETH_PEER, &end)]);
+        let info = nest(&[(INFO_KIND, b"veth"), (INFO_DATA, &data)]);
+        let attributes = [(IFLA_IFNAME, name.as_bytes()), (IFLA_LINKINFO, &info)];
+        let code = self.ask(RTM_NEWLINK, CREATE, &link_body(index, 0, 0), &attributes);
+        expect(code, 0, "a pair of interfaces");
+        self.raise(name);
+        other.raise(other_name);
+        eventually("a link", || self.runs(name) && other.runs(other_name));
+    }
+
+    /// Whether interface `name` is up and its link is.
+    pub fn runs(&self, name: &str) -> bool {
+        let link = link_of(&self.netlink, self.index(name), 8);
+        let flags = u32::from_ne_bytes(link.body[8..12].try_into().unwrap());
+        flags & IFF_RUNNING != 0
+    }
+
+    pub fn mtu(&self, name: &str, mtu: u32) {
+        let body = link_body(self.index(name), 0, 0);
+        let code = self.ask(RTM_NEWLINK, 0, &body, &[(IFLA_MTU, &mtu.to_ne_bytes())]);
+        expect(code, 0, "an MTU");
+    }
+
+    /// Gives interface `name` an address such as `10.0.0.1/24`.
+    pub fn address(&self, name: &str, address: &str) {
+        let (address, length) = prefix(address);
+        let (family, bytes) = octets(address);
+        let body = ifaddrmsg(family, length, 0, self.index(name));
+        let flags = IFA_F_NODAD.to_ne_bytes();
+        let attributes = [
+            (IFA_LOCAL, &bytes[..]),
+            (IFA_ADDRESS, &bytes),
+            (IFA_FLAGS, &flags),
+        ];
+        let code = self.ask(RTM_NEWADDR, CREATE, &body, &attributes);
+        expect(code, 0, "an address");
+    }
+
+    /// Asks for a route of `kind` to `to`, `default` or `default6`, in the
+    /// main table, with the gateway `via` unless it is empty.
+    pub fn try_route(&self, kind: u8, to: &str, via: &str, more: &[(u16, &[u8])]) -> i32 {
+        let (address, length) = prefix(to);
+        let (family, bytes) = octets(address);
+        let mut body = rtmsg(family, length);
+        body[6] = 0;
+        body[7] = kind;
+        let gateway = (!via.is_empty()).then(|| octets(parse(via)).1);
+        let mut attributes = vec![(RTA_DST, &bytes[..])];
+        attributes.extend(gateway.as_ref().map(|via| (RTA_GATEWAY, &via[..])));
+        attributes.extend(more);
+        self.ask(RTM_NEWROUTE, CREATE, &body, &attributes)
+    }
+
+    /// Adds a route to `to` by the gateway `via`.
+    pub fn route(&self, to: &str, via: &str) {
+        expect(self.try_route(RTN_UNICAST, to, via, &[]), 0, "a route");
+    }
+
+    /// Deletes the route to `to` in the main table.
+    pub fn forget(&self, to: &str) -> i32 {
+        let (address, length) = prefix(to);
+        let (family, bytes) = octets(address);
+        let mut body = rtmsg(family, length);
+        body[6] = RT_SCOPE_NOWHERE;
+        body[7] = 0;
+        self.ask(RTM_DELROUTE, 0, &body, &[(RTA_DST, &bytes)])
+    }
+
+    /// Writes `value` to `/proc/sys/net/<setting>`.
+    pub fn set(&self, setting: &str, value: impl ToString) {
+        let path = format!("/proc/sys/net/{setting}");
+        must(self.on(|| fs::write(&path, value.to_string())), &path);
+    }
+
+    /// What `/proc/sys/net/<setting>` reads.
+    pub fn get(&self, setting: &str) -> String {
+        let path = format!("/proc/sys/net/{setting}");
+        let text = must(self.on(|| fs::read_to_string(&path)), &path);
+        text.trim().into()
+    }
+}
+
+/// Waits until `done`, for a few seconds at most.
+pub fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        if Instant::now() > until {
+            fail(format!("{what}: not in time"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
