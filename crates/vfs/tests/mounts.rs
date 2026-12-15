@@ -113,6 +113,9 @@ fn a_working_directory_outside_the_root_is_unreachable() {
     let jail = world.lookup("/jail").unwrap();
     world.fs.chroot(&world.cred, jail).unwrap();
     assert_eq!(world.fs.getcwd().unwrap(), b"(unreachable)/out");
+    let (out, root) = (world.fs.cwd(), world.fs.root());
+    assert_eq!(out.name_from(&root), b"/out");
+    assert_eq!(out.name_within(&root), None);
 }
 
 #[test]

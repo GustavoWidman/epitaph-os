@@ -286,12 +286,24 @@ impl Path {
     }
 
     /// The absolute name of this location as a task whose root is `root`
-    /// sees it, the way `getcwd` and `/proc/self/fd` print it. A location
-    /// outside `root` gets the `(unreachable)` prefix Linux gives it.
+    /// sees it, the way `/proc/self/fd` prints it. For a location outside
+    /// `root`, such as one in another mount namespace, it is the name from
+    /// the topmost mount over it.
     pub fn name_from(&self, root: &Path) -> Vec<u8> {
+        self.name_and_reach(root).0
+    }
+
+    /// The name of this location from `root`; `None` outside it.
+    pub fn name_within(&self, root: &Path) -> Option<Vec<u8>> {
+        let (name, reachable) = self.name_and_reach(root);
+        reachable.then_some(name)
+    }
+
+    /// [`Self::name_from`], and whether the location is within `root`.
+    fn name_and_reach(&self, root: &Path) -> (Vec<u8>, bool) {
         if self.mount.internal {
             if let Some(name) = self.dentry.name_alone() {
-                return name;
+                return (name, true);
             }
         }
         let mut components = Vec::new();
@@ -322,11 +334,7 @@ impl Path {
             components.push(at.dentry.name());
             at.dentry = parent;
         }
-        let name = join(&components);
-        if reachable {
-            return name;
-        }
-        [b"(unreachable)", name.as_slice()].concat()
+        (join(&components), reachable)
     }
 
     /// The `st_dev` of the file.
@@ -668,12 +676,16 @@ impl FsContext {
         }
     }
 
-    /// `getcwd`: `ENOENT` once the working directory was removed.
+    /// `getcwd`: `ENOENT` once the working directory was removed. One
+    /// outside the root gets the `(unreachable)` prefix Linux gives it.
     pub fn getcwd(&self) -> Result<Vec<u8>> {
         let FsInner { root, cwd, .. } = self.inner.lock().clone();
         if cwd.is_unlinked() {
             return Err(Errno::ENOENT);
         }
-        Ok(cwd.name_from(&root))
+        Ok(match cwd.name_and_reach(&root) {
+            (name, true) => name,
+            (name, false) => [b"(unreachable)", name.as_slice()].concat(),
+        })
     }
 }

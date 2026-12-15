@@ -297,14 +297,7 @@ fn describe(mount: &Path, ns: &MountNs, root: &Path, asked: u64) -> (Statmount, 
     };
     out.fs_type = texts.put(FS_TYPE, || mount.filesystem_name().into());
     out.mnt_root = texts.put(MNT_ROOT, || tables::shown_part(mount));
-    out.mnt_point = texts.put(MNT_POINT, || {
-        let at = mount.name_from(root);
-        if at.starts_with(b"/") {
-            at
-        } else {
-            Vec::new()
-        }
-    });
+    out.mnt_point = texts.put(MNT_POINT, || mount.name_within(root).unwrap_or_default());
     out.mnt_opts = texts.put(MNT_OPTS, || options().into());
     out.opt_array = texts.put(OPT_ARRAY, || options().replace(',', "\0").into());
     out.opt_sec_array = texts.put(OPT_SEC_ARRAY, Vec::new);
