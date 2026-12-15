@@ -192,7 +192,12 @@ impl<T: Clone> Tree<T> {
                 self.set_freeze(id, freeze);
                 return Ok(Effect::Freeze);
             }
-            File::Kill if int(text)? == 1 => return Ok(Effect::Kill),
+            File::Kill if int(text)? == 1 => {
+                for id in self.downward(id) {
+                    self.group_mut(id).kills += 1;
+                }
+                return Ok(Effect::Kill);
+            }
             File::Kill => return Err(Errno::ERANGE),
             File::MaxDepth => self.group_mut(id).max_depth = limit()?,
             File::MaxDescendants => self.group_mut(id).max_descendants = limit()?,

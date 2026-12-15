@@ -301,9 +301,9 @@ fn a_removed_group_stays_while_something_is_counted_in_it() {
     assert_eq!(tree.remove(ROOT, b"a"), Err(Errno::EBUSY));
     assert_eq!(tree.remove(ROOT, b"c"), Err(Errno::ENOENT));
     tree.leave(b, ONE);
-    tree.start(b).unwrap();
+    let start = tree.start(b).unwrap();
     assert_eq!(tree.remove(a, b"b"), Err(Errno::EBUSY));
-    tree.started(b);
+    assert!(!tree.started(start));
     tree.remove(a, b"b").unwrap();
     assert!(tree.is_removed(b));
     assert_eq!(tree.path(b), b"/a/b (deleted)");
