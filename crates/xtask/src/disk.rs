@@ -10,25 +10,26 @@
 //! `disk` the bytes of the disk and of its partition. MD5 is the fastest
 //! hash busybox has, about a second for the 100 MiB fixture under TCG.
 //!
-//! `mke2fs -d` copies the staged files and their modes; `debugfs` then sets
-//! what an unprivileged host cannot stage or `mke2fs` does not keep (an
-//! owner, an mtime with nanoseconds, `user.*` extended attributes) and
-//! `e2fsck -D` indexes the large directory.
+//! `mke2fs -d` takes the files from an archive; `debugfs` then sets what the
+//! archive does not hold (an owner, an mtime with nanoseconds, `user.*`
+//! extended attributes) and `e2fsck -D` indexes the large directory.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Write as _;
+use std::io::{BufWriter, Write as _};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::thread;
 use std::time::Duration;
 
 use regex::Regex;
 
 use crate::image::{write_gpt, Partition};
-use crate::initramfs::write_test_root;
+use crate::initramfs::test_root;
 use crate::nix_store::Store;
 use crate::platform::Target;
+use crate::tree::{read, write_archive, Node, Tree};
 use crate::utils::{build_dir, path_as_str, run_command};
 
 const MIB: u64 = 1024 * 1024;
@@ -56,6 +57,10 @@ const FEATURES: &str = "metadata_csum,64bit,extents,huge_file,dir_index,inline_d
 const INLINE_DUMP: usize = 60;
 /// The inode flag of a file that keeps its data in the inode.
 const INLINE_DATA: u32 = 0x1000_0000;
+/// The inode flag of a file whose block array holds extents, and the first
+/// words of one that holds none: the magic number, and room for four.
+const EXTENTS: u32 = 0x8_0000;
+const EMPTY_EXTENTS: [u64; 2] = [0xf30a, 4];
 
 /// The words of `/fixtures/random`: the `index`th little-endian `u64` of the
 /// file is `splitmix64(RANDOM_SEED + index)`. `userspace/tests/disk` computes
@@ -120,60 +125,27 @@ pub(crate) fn build_disk(
     store: &Store,
 ) -> Result<PathBuf, String> {
     let image = disk_image_path(target);
-    let root = build_dir(target).join("disk-root");
-    remove_tree(&root)?;
-    write_test_root(target, "disk", runner, tests, Some(store), &root)?;
-    write_fixtures(&root)?;
-    write_closure_archive(&root.join("fixtures").join(CLOSURE_ARCHIVE), store)?;
-    let libexec = root.join("libexec");
-    fs::create_dir(&libexec)
-        .map_err(|err| format!("failed to create {}: {err}", libexec.display()))?;
+    let mut tree = test_root(target, "disk", runner, tests, store)?;
+    add_fixtures(&mut tree);
+    tree.insert(
+        format!("fixtures/{CLOSURE_ARCHIVE}"),
+        Node::file(0o644, closure_archive(store)?),
+    );
+    tree.insert("libexec".into(), Node::directory(0o755));
     for (name, file) in programs {
-        let to = libexec.join(name);
-        if let Some(dir) = to.parent() {
-            fs::create_dir_all(dir)
-                .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+        if let Some((dir, _)) = name.rsplit_once('/') {
+            tree.insert(format!("libexec/{dir}"), Node::directory(0o755));
         }
-        fs::copy(file, &to).map_err(|err| {
-            format!(
-                "failed to copy {} to {}: {err}",
-                file.display(),
-                to.display()
-            )
-        })?;
+        tree.insert(format!("libexec/{name}"), Node::file(0o755, read(file)?));
     }
-
-    let (files, bytes) = measure(&root)?;
-    let fs_bytes = (bytes + bytes / 4 + ROOM).next_multiple_of(MIB);
-    let disk_bytes = GPT_BYTES + fs_bytes + GPT_BYTES;
-    let records = root.join("etc").join("fixtures");
-    fs::create_dir(&records)
-        .map_err(|err| format!("failed to create {}: {err}", records.display()))?;
-    write_file(
-        &records.join("disk"),
-        format!("{disk_bytes} {fs_bytes}\n").as_bytes(),
-    )?;
-    write_file(&records.join("md5"), &hashes(&root)?)?;
-
-    let _ = fs::remove_file(&image);
-    File::create(&image)
-        .and_then(|file| file.set_len(disk_bytes))
-        .map_err(|err| format!("failed to create {}: {err}", image.display()))?;
-    write_table(&image, 512)?;
-    let fs = format!("{}?offset={GPT_BYTES}", path_as_str(&image)?);
-    run_command(
-        Command::new("mke2fs")
-            .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
-            .args(["-O", FEATURES, "-U", ROOT_UUID, "-L", ROOT_LABEL])
-            .args(["-N", &(files + files / 4 + SPARE_INODES).to_string()])
-            .args(["-E", &format!("offset={GPT_BYTES},root_owner=0:0")])
-            .arg("-d")
-            .arg(&root)
-            .arg(&image)
-            .arg(format!("{}k", fs_bytes / 1024)),
-        &format!("make the ext4 filesystem of {}", image.display()),
-    )?;
-    remove_tree(&root)?;
+    let size = Size::of(&tree, ROOM);
+    tree.insert("etc/fixtures".into(), Node::directory(0o755));
+    let disk = format!("{} {}\n", size.disk_bytes(), size.fs_bytes);
+    tree.insert("etc/fixtures/disk".into(), Node::file(0o644, disk));
+    let hashes = hashes(&tree)?;
+    tree.insert("etc/fixtures/md5".into(), Node::file(0o644, hashes));
+    let fs = write_disk(&image, &tree, &size)?;
+    drop(tree);
 
     debugfs(&fs, true, &edits())?;
     e2fsck(&fs, "-fyD", &[0, 1])?;
@@ -196,6 +168,117 @@ pub(crate) fn build_disk(
     let _ = fs::remove_file(&staged);
     e2fsck(&fs, "-fn", &[0])?;
     Ok(image)
+}
+
+/// How large a filesystem is to be.
+struct Size {
+    inodes: u64,
+    fs_bytes: u64,
+}
+
+impl Size {
+    /// Enough for `tree`, with `room` bytes and [`SPARE_INODES`] left.
+    fn of(tree: &Tree, room: u64) -> Self {
+        let files = tree.len() as u64;
+        let bytes: u64 = tree
+            .values()
+            .map(|node| match node {
+                Node::File { data, .. } => data.len() as u64,
+                _ => BLOCK_SIZE,
+            })
+            .map(|len| len.next_multiple_of(BLOCK_SIZE))
+            .sum();
+        Self {
+            inodes: files + files / 4 + SPARE_INODES,
+            fs_bytes: (bytes + bytes / 4 + room).next_multiple_of(MIB),
+        }
+    }
+
+    fn disk_bytes(&self) -> u64 {
+        GPT_BYTES + self.fs_bytes + GPT_BYTES
+    }
+}
+
+/// Makes the disk at `image`, a GPT whose one partition holds an ext4
+/// filesystem with `tree` in it, and returns that filesystem as e2fsprogs
+/// takes it.
+fn write_disk(image: &Path, tree: &Tree, size: &Size) -> Result<String, String> {
+    let _ = fs::remove_file(image);
+    File::create(image)
+        .and_then(|file| file.set_len(size.disk_bytes()))
+        .map_err(|err| format!("failed to create {}: {err}", image.display()))?;
+    write_table(image, 512)?;
+    let inodes = size.inodes.to_string();
+    make_filesystem(
+        image,
+        GPT_BYTES,
+        size.fs_bytes,
+        tree,
+        &["-U", ROOT_UUID, "-L", ROOT_LABEL, "-N", &inodes],
+    )
+}
+
+/// Makes an ext4 filesystem with `tree` in it, in the `bytes` bytes of the
+/// file `image` from `offset` on, with `options` for `mke2fs`, and returns it
+/// as e2fsprogs takes it.
+fn make_filesystem(
+    image: &Path,
+    offset: u64,
+    bytes: u64,
+    tree: &Tree,
+    options: &[&str],
+) -> Result<String, String> {
+    let archive = image.with_extension("cpio");
+    File::create(&archive)
+        .and_then(|file| write_archive(tree, BufWriter::new(file)))
+        .map_err(|err| format!("failed to write {}: {err}", archive.display()))?;
+    run_command(
+        Command::new("mke2fs")
+            .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
+            .args(["-O", FEATURES])
+            .args(options)
+            .args(["-E", &format!("offset={offset},root_owner=0:0"), "-d"])
+            .arg(&archive)
+            .arg(image)
+            .arg(format!("{}k", bytes / 1024)),
+        &format!("make the ext4 filesystem of {}", image.display()),
+    )?;
+    fs::remove_file(&archive)
+        .map_err(|err| format!("failed to remove {}: {err}", archive.display()))?;
+    let fs = format!("{}?offset={offset}", path_as_str(image)?);
+    debugfs(&fs, true, &lost_tails(tree))?;
+    Ok(fs)
+}
+
+/// What `debugfs` is to mend after `mke2fs` 1.47.3 filled a filesystem with
+/// `inline_data` from `tree`. It leaves out the blocks of zeros a file ends
+/// in without counting them in the file's size, and keeps a file of nothing
+/// else in the inode, where more than [`INLINE_DUMP`] bytes do not fit: such
+/// a file becomes one hole.
+fn lost_tails(tree: &Tree) -> String {
+    let block = BLOCK_SIZE as usize;
+    let mut commands = String::new();
+    for (path, node) in tree {
+        let Node::File { data, .. } = node else {
+            continue;
+        };
+        let is_zeros = |data: &[u8]| data.iter().all(|&byte| byte == 0);
+        if data.is_empty() || !is_zeros(&data[(data.len() - 1) / block * block..]) {
+            continue;
+        }
+        let mut set = |field: &str, value: u64| {
+            let _ = writeln!(commands, "set_inode_field \"/{path}\" {field} {value:#x}");
+        };
+        set("size", data.len() as u64);
+        if data.len() > INLINE_DUMP && is_zeros(data) {
+            set("flags", u64::from(EXTENTS));
+            for (at, word) in EMPTY_EXTENTS.into_iter().enumerate() {
+                set(&format!("block[{at}]"), word);
+            }
+            let _ = writeln!(commands, "ea_rm \"/{path}\" system.data");
+        }
+    }
+    commands
 }
 
 /// Writes the GPT of the disk at `image`, in logical blocks of `block`
@@ -238,28 +321,15 @@ pub(crate) fn spare_faults_path(target: Target) -> PathBuf {
 /// Builds the spare disk and its faults.
 pub(crate) fn build_spare(target: Target) -> Result<(), String> {
     let image = spare_image_path(target);
-    let root = build_dir(target).join("spare-root");
-    remove_tree(&root)?;
-    fs::create_dir_all(&root)
-        .map_err(|err| format!("failed to create {}: {err}", root.display()))?;
     let content = pattern((BAD_FILE_BLOCKS * BLOCK_SIZE) as usize);
-    for name in ["bad-read", "bad-write"] {
-        write_file(&root.join(name), &content)?;
-    }
+    let tree: Tree = ["bad-read", "bad-write"]
+        .map(|name| (name.to_string(), Node::file(0o644, content.clone())))
+        .into();
     let _ = fs::remove_file(&image);
-    run_command(
-        Command::new("mke2fs")
-            .args(["-q", "-F", "-t", "ext4", "-b", &BLOCK_SIZE.to_string()])
-            .args(["-O", FEATURES, "-L", "spare", "-E", "root_owner=0:0", "-d"])
-            .arg(&root)
-            .arg(&image)
-            .arg(format!("{}k", SPARE_BYTES / 1024)),
-        &format!("make the ext4 filesystem of {}", image.display()),
-    )?;
-    remove_tree(&root)?;
+    let fs = make_filesystem(&image, 0, SPARE_BYTES, &tree, &["-L", "spare"])?;
     let mut faults = String::new();
     for (name, event) in [("bad-read", "read_aio"), ("bad-write", "write_aio")] {
-        let blocks = debugfs(path_as_str(&image)?, false, &format!("blocks /{name}\n"))?;
+        let blocks = debugfs(&fs, false, &format!("blocks /{name}\n"))?;
         let block: u64 = blocks
             .split_whitespace()
             .filter_map(|block| block.parse().ok())
@@ -536,9 +606,9 @@ fn count_files(dir: &Path) -> Result<usize, String> {
     Ok(count)
 }
 
-/// Writes to `archive` a tarball of the store closure of the coreutils
-/// program, with fixed owners and times so that each build is the same.
-fn write_closure_archive(archive: &Path, store: &Store) -> Result<(), String> {
+/// A tarball of the store closure of the coreutils program, with fixed owners
+/// and times so that each build is the same.
+fn closure_archive(store: &Store) -> Result<Vec<u8>, String> {
     let program = store
         .programs
         .iter()
@@ -560,76 +630,78 @@ fn write_closure_archive(archive: &Path, store: &Store) -> Result<(), String> {
         .lines()
         .map(|path| path.trim_start_matches('/').to_string())
         .collect();
-    run_command(
-        Command::new("tar")
-            .args(["--create", "--file"])
-            .arg(archive)
-            .args(["--sort=name", "--owner=0", "--group=0", "--numeric-owner"])
-            .args(["--mtime=@1", "--format=gnu", "--directory=/"])
-            .args(&members),
-        &format!("archive the closure of {}", program.display()),
-    )
+    let output = Command::new("tar")
+        .args(["--create", "--file=-", "--sort=name"])
+        .args(["--owner=0", "--group=0", "--numeric-owner"])
+        .args(["--mtime=@1", "--format=gnu", "--directory=/"])
+        .args(&members)
+        .output()
+        .map_err(|err| format!("failed to start tar: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "tar of the closure of {} failed with {}: {}",
+            program.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
 }
 
-fn write_fixtures(root: &Path) -> Result<(), String> {
-    let fixtures = root.join("fixtures");
-    for dir in ["", "dir", "files", "links", "xattr", "xattr/dir", "stat"] {
-        let dir = fixtures.join(dir);
-        fs::create_dir_all(&dir)
-            .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+fn add_fixtures(tree: &mut Tree) {
+    for dir in [
+        "",
+        "/dir",
+        "/files",
+        "/links",
+        "/xattr",
+        "/xattr/dir",
+        "/stat",
+    ] {
+        tree.insert(format!("fixtures{dir}"), Node::directory(0o755));
     }
+    let mut add = |path: &str, node| tree.insert(format!("fixtures/{path}"), node);
 
     let random: Vec<u8> = (0..RANDOM_BYTES / 8)
         .flat_map(|index| splitmix64(RANDOM_SEED.wrapping_add(index)).to_le_bytes())
         .collect();
-    write_file(&fixtures.join("random"), &random)?;
+    add("random", Node::file(0o644, random));
 
-    // Only the islands are written: the rest stays a hole in the staged
-    // file, and `mke2fs` keeps a block of zeros a hole too.
-    let path = fixtures.join("sparse");
-    let sparse = File::create(&path)
-        .and_then(|file| file.set_len(SPARSE_BYTES).map(|()| file))
-        .map_err(|err| format!("failed to create {}: {err}", path.display()))?;
+    // `mke2fs` makes a block of zeros a hole.
+    let mut sparse = vec![0; SPARSE_BYTES as usize];
     for (offset, length, byte) in ISLANDS {
-        sparse
-            .write_all_at(&vec![byte; length as usize], offset)
-            .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+        sparse[offset as usize..][..length as usize].fill(byte);
     }
+    add("sparse", Node::file(0o644, sparse));
 
     for n in 0..DIR_ENTRIES {
         let name = format!("entry-{n}");
-        write_file(&fixtures.join("dir").join(&name), name.as_bytes())?;
+        add(&format!("dir/{name}"), Node::file(0o644, name));
     }
 
     // Sizes that `inline_data` keeps in the inode, in the inode and an
     // extended attribute, and in a block.
-    let files = fixtures.join("files");
-    write_file(&files.join("empty"), b"")?;
-    write_file(&files.join("small"), b"hello, ext4\n")?;
-    write_file(&files.join("inline"), &pattern(100))?;
-    write_file(&files.join("block"), &pattern(5000))?;
+    add("files/empty", Node::file(0o644, []));
+    add("files/small", Node::file(0o644, b"hello, ext4\n"));
+    add("files/inline", Node::file(0o644, pattern(100)));
+    add("files/block", Node::file(0o644, pattern(5000)));
 
     // A chain from `hop-9` to an absolute target, a relative link, and links
     // whose targets are too long for the inode: `medium` keeps its target as
     // inline data, `slow` in a block.
-    let links = fixtures.join("links");
-    symlink("/fixtures/files/small", &links.join("hop-0"))?;
+    add("links/hop-0", Node::symlink("/fixtures/files/small"));
     for hop in 1..HOPS {
-        symlink(
-            &format!("hop-{}", hop - 1),
-            &links.join(format!("hop-{hop}")),
-        )?;
+        let target = format!("hop-{}", hop - 1);
+        add(&format!("links/hop-{hop}"), Node::symlink(target));
     }
-    symlink("../files/small", &links.join("relative"))?;
-    symlink(&padded_target(100), &links.join("medium"))?;
-    symlink(&padded_target(300), &links.join("slow"))?;
+    add("links/relative", Node::symlink("../files/small"));
+    add("links/medium", Node::symlink(padded_target(100)));
+    add("links/slow", Node::symlink(padded_target(300)));
 
-    write_file(&fixtures.join("xattr").join("file"), b"xattr\n")?;
-    symlink("file", &fixtures.join("xattr").join("link"))?;
+    add("xattr/file", Node::file(0o644, b"xattr\n"));
+    add("xattr/link", Node::symlink("file"));
 
-    let known = fixtures.join("stat").join("known");
-    write_file(&known, b"known\n")?;
-    set_mode(&known, KNOWN_MODE)
+    add("stat/known", Node::file(KNOWN_MODE, b"known\n"));
 }
 
 /// What `debugfs` sets after `mke2fs`: the owner and mtime of the known
@@ -705,25 +777,20 @@ fn splitmix64(seed: u64) -> u64 {
 }
 
 /// `hash path` of each hashed fixture, with absolute guest paths.
-fn hashes(root: &Path) -> Result<Vec<u8>, String> {
-    let output = Command::new("md5sum")
-        .current_dir(root)
-        .args(HASHED)
-        .output()
-        .map_err(|err| format!("failed to start md5sum: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "md5sum failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+fn hashes(tree: &Tree) -> Result<String, String> {
+    let mut lines = String::new();
+    for path in HASHED {
+        let Some(Node::File { data, .. }) = tree.get(path) else {
+            return Err(format!("/{path} is no fixture"));
+        };
+        let output = run_with_input(&mut Command::new("md5sum"), data)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let hash = text.split_whitespace().next();
+        let hash = hash.filter(|_| output.status.success());
+        let hash = hash.ok_or_else(|| format!("md5sum failed with {}", output.status))?;
+        let _ = writeln!(lines, "{hash} /{path}");
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Ok(text
-        .lines()
-        .map(|line| line.replacen("  ", " /", 1) + "\n")
-        .collect::<String>()
-        .into_bytes())
+    Ok(lines)
 }
 
 /// The fields `debugfs` shows of one inode.
@@ -835,22 +902,7 @@ fn debugfs(fs: &str, write: bool, commands: &str) -> Result<String, String> {
     if write {
         command.arg("-w");
     }
-    let mut child = command
-        .args(["-f", "-", fs])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("failed to start debugfs: {err}"))?;
-    child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(commands.as_bytes())
-        .map_err(|err| format!("failed to send debugfs its commands: {err}"))?;
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("failed to wait for debugfs: {err}"))?;
+    let output = run_with_input(command.args(["-f", "-", fs]), commands.as_bytes())?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let errors: Vec<&str> = stderr
         .lines()
@@ -869,6 +921,28 @@ fn debugfs(fs: &str, write: bool, commands: &str) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs `command` with `input` on its stdin and collects what it prints.
+fn run_with_input(command: &mut Command, input: &[u8]) -> Result<Output, String> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to start {name}: {err}"))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    // From a thread of its own: a child that prints as it reads would fill
+    // its pipe and wait.
+    let (sent, output) = thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output();
+        (writer.join().expect("the writer does not panic"), output)
+    });
+    let output = output.map_err(|err| format!("failed to wait for {name}: {err}"))?;
+    sent.map_err(|err| format!("failed to write to {name}: {err}"))?;
+    Ok(output)
 }
 
 /// Runs `e2fsck` with `flags` on `fs`, which passes if it exits with one of
@@ -898,63 +972,53 @@ fn e2fsck(fs: &str, flags: &str, statuses: &[i32]) -> Result<(), String> {
     ))
 }
 
-/// The entries under `dir` and the bytes their contents take in whole
-/// blocks, holes included.
-fn measure(dir: &Path) -> Result<(u64, u64), String> {
-    let (mut files, mut bytes) = (0, 0);
-    for entry in
-        fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?
-    {
-        let path = entry
-            .map_err(|err| format!("failed to list {}: {err}", dir.display()))?
-            .path();
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
-        files += 1;
-        bytes += metadata.len().next_multiple_of(BLOCK_SIZE);
-        if metadata.is_dir() {
-            let (more_files, more_bytes) = measure(&path)?;
-            files += more_files;
-            bytes += more_bytes;
-        }
-    }
-    Ok((files, bytes))
-}
-
-/// Removes `dir`, whose staged store directories may be read-only.
-fn remove_tree(dir: &Path) -> Result<(), String> {
-    fn open_up(dir: &Path) -> Result<(), String> {
-        set_mode(dir, 0o700)?;
-        for entry in
-            fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?
-        {
-            let path = entry
-                .map_err(|err| format!("failed to list {}: {err}", dir.display()))?
-                .path();
-            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-                open_up(&path)?;
-            }
-        }
-        Ok(())
-    }
-    if fs::symlink_metadata(dir).is_err() {
-        return Ok(());
-    }
-    open_up(dir)?;
-    fs::remove_dir_all(dir).map_err(|err| format!("failed to remove {}: {err}", dir.display()))
-}
-
 fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
     fs::write(path, data).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
-fn symlink(target: &str, path: &Path) -> Result<(), String> {
-    std::os::unix::fs::symlink(target, path)
-        .map_err(|err| format!("failed to link {} to {target}: {err}", path.display()))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|err| format!("failed to set the mode of {}: {err}", path.display()))
+    #[test]
+    fn a_filesystem_holds_what_its_tree_does() {
+        let block = BLOCK_SIZE as usize;
+        let files = [
+            ("empty", vec![]),
+            ("inline", pattern(60)),
+            ("zeros", vec![0; 100]),
+            ("all-zeros", vec![0; 2 * block]),
+            ("zero-tail", [pattern(block), vec![0; 8]].concat()),
+            ("long-zero-tail", [pattern(10), vec![0; 3 * block]].concat()),
+            ("a name with spaces", [pattern(1), vec![0; block]].concat()),
+            ("case", pattern(5000)),
+            ("CASE", pattern(5001)),
+        ];
+        let tree: Tree = files
+            .iter()
+            .map(|(name, data)| (name.to_string(), Node::file(0o640, data.clone())))
+            .collect();
+        let dir = std::env::temp_dir().join(format!("epitaph-disk-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("fs.img");
+        let fs = make_filesystem(&image, 0, 16 * MIB, &tree, &[]).unwrap();
+        e2fsck(&fs, "-fn", &[0]).unwrap();
+        for (name, data) in &files {
+            let got = Command::new("debugfs")
+                .args(["-R", &format!("cat \"/{name}\""), &fs])
+                .output()
+                .unwrap();
+            let stat = stat(&fs, &format!("\"/{name}\"")).unwrap();
+            assert_eq!(stat.size, data.len() as u64, "the size of /{name}");
+            // debugfs prints a file that its inode holds with the block
+            // array's zeros after it.
+            let mut got = got.stdout;
+            got.truncate(data.len().max(INLINE_DUMP));
+            let mut want = data.clone();
+            want.resize(got.len().max(data.len()), 0);
+            assert!(got == want, "/{name} differs");
+            assert_eq!((stat.mode, stat.uid, stat.gid), (0o100640, 0, 0), "/{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

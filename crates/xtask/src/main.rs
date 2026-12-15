@@ -9,6 +9,7 @@ mod linux_modules;
 mod nix_store;
 mod platform;
 mod test;
+mod tree;
 mod utils;
 
 use clap::Parser;

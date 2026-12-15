@@ -3,26 +3,22 @@
 //! `userspace/rootfs/` on top. The test initramfs adds the test runner as
 //! `/init`, the userspace tests under `/tests` and the name of their suite in
 //! `/etc/test-suite`; the nix image's adds a nix store under `/nix/store`,
-//! with the programs' commands linked from `/nix/profile/bin`. The disk boot
-//! keeps the test files on its disk instead, written out as a directory tree
-//! for `mke2fs`, and boots an initramfs whose `/init` mounts that disk and
-//! switches to it.
-//!
-//! Every entry has uid and gid 0, mtime 0 and an inode number given by its
-//! position in path order, so the archive depends only on its inputs.
+//! with the programs' commands linked from `/nix/profile/bin`. The boots from
+//! a disk keep the test files there instead, and boot an initramfs whose
+//! `/init` mounts that disk and switches to it.
 
-use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cpio::{Device, Entry, FileType, Writer};
+use cpio::Device;
 
 use crate::commands::scaled;
 use crate::nix_store::Store;
 use crate::platform::Target;
+use crate::tree::{add_store_path, link_target, read, read_dir, write_archive, Node, Tree};
 use crate::utils::{build_dir, required_env, workspace_root};
 
 const SKELETON: [(&str, u32); 8] = [
@@ -42,17 +38,6 @@ const APPLET_DIRS: [&str; 2] = ["bin", "sbin"];
 
 /// Linux opens it for the first process before any devtmpfs is mounted.
 const CONSOLE: Device = Device { major: 5, minor: 1 };
-
-enum Node {
-    Directory { permissions: u32 },
-    File { permissions: u32, data: Vec<u8> },
-    Symlink { target: String },
-    CharDevice { permissions: u32, device: Device },
-}
-
-/// Archive path, relative to the root, to node. Path order puts every
-/// directory before its contents.
-type Tree = BTreeMap<String, Node>;
 
 pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
     let archive = archive(
@@ -84,20 +69,17 @@ pub(crate) fn build_test_initramfs(
     write(target, test_initramfs_path(target, suite), archive)
 }
 
-/// Writes the files of the test initramfs of `suite` as a directory tree
-/// under `dir`, which must not exist. `/dev` is left empty: an unprivileged
-/// host cannot make device nodes, and the guest mounts devtmpfs there.
-pub(crate) fn write_test_root(
+/// The files of a disk that boots straight into the test suite `suite`:
+/// what [`build_test_initramfs`] puts in its initramfs.
+pub(crate) fn test_root(
     target: Target,
     suite: &str,
     runner: &Path,
     tests: &[(String, PathBuf)],
-    store: Option<&Store>,
-    dir: &Path,
-) -> Result<(), String> {
-    let extra = test_files(suite, runner, tests, store)?;
-    let tree = tree(&required_env(target.busybox_env())?, &overlay_dir(), extra)?;
-    write_dir(&tree, dir)
+    store: &Store,
+) -> Result<Tree, String> {
+    let extra = test_files(suite, runner, tests, Some(store))?;
+    tree(&required_env(target.busybox_env())?, &overlay_dir(), extra)
 }
 
 /// The initramfs of the disk boot: busybox and the `/init` of
@@ -112,15 +94,12 @@ pub(crate) fn build_disk_initramfs(
 ) -> Result<PathBuf, String> {
     let mut extra = Tree::new();
     for dir in ["newroot", "lib", "lib/modules"] {
-        extra.insert(dir.to_string(), Node::Directory { permissions: 0o755 });
+        extra.insert(dir.to_string(), Node::directory(0o755));
     }
     for (file, data) in modules {
         extra.insert(
             format!("lib/modules/{file}"),
-            Node::File {
-                permissions: 0o644,
-                data: data.clone(),
-            },
+            Node::file(0o644, data.clone()),
         );
     }
     let overlay = workspace_root().join("userspace").join("disk-initramfs");
@@ -136,45 +115,27 @@ fn test_files(
     store: Option<&Store>,
 ) -> Result<Tree, String> {
     let mut extra = Tree::new();
-    extra.insert(
-        "init".to_string(),
-        Node::File {
-            permissions: 0o755,
-            data: read(runner)?,
-        },
-    );
+    extra.insert("init".to_string(), Node::file(0o755, read(runner)?));
     extra.insert(
         "etc/test-suite".to_string(),
-        Node::File {
-            permissions: 0o644,
-            data: format!("{suite}\n").into_bytes(),
-        },
+        Node::file(0o644, format!("{suite}\n").into_bytes()),
     );
     extra.insert(
         "etc/test-deadline-ms".to_string(),
-        Node::File {
-            permissions: 0o644,
-            data: format!("{}\n", scaled(TEST_DEADLINE).as_millis()).into_bytes(),
-        },
+        Node::file(
+            0o644,
+            format!("{}\n", scaled(TEST_DEADLINE).as_millis()).into_bytes(),
+        ),
     );
     if shared_host() {
         extra.insert(
             "etc/test-shared-host".to_string(),
-            Node::File {
-                permissions: 0o644,
-                data: Vec::new(),
-            },
+            Node::file(0o644, Vec::new()),
         );
     }
-    extra.insert("tests".to_string(), Node::Directory { permissions: 0o755 });
+    extra.insert("tests".to_string(), Node::directory(0o755));
     for (name, file) in tests {
-        extra.insert(
-            format!("tests/{name}"),
-            Node::File {
-                permissions: 0o755,
-                data: read(file)?,
-            },
-        );
+        extra.insert(format!("tests/{name}"), Node::file(0o755, read(file)?));
     }
     if let Some(store) = store {
         add_store(&mut extra, store)?;
@@ -206,7 +167,7 @@ fn overlay_dir() -> PathBuf {
 
 fn archive(busybox_root: &Path, overlay: &Path, extra: Tree) -> Result<Vec<u8>, String> {
     let tree = tree(busybox_root, overlay, extra)?;
-    write_archive(&tree).map_err(|err| format!("failed to encode initramfs: {err}"))
+    write_archive(&tree, Vec::new()).map_err(|err| format!("failed to encode initramfs: {err}"))
 }
 
 fn tree(busybox_root: &Path, overlay: &Path, extra: Tree) -> Result<Tree, String> {
@@ -246,16 +207,11 @@ fn add_busybox(tree: &mut Tree, root: &Path) -> Result<(), String> {
             continue;
         };
         if metadata.is_symlink() {
-            tree.insert(
-                dir.to_string(),
-                Node::Symlink {
-                    target: link_target(&source)?,
-                },
-            );
+            tree.insert(dir.to_string(), Node::symlink(link_target(&source)?));
             continue;
         }
         tree.entry(dir.to_string())
-            .or_insert(Node::Directory { permissions: 0o755 });
+            .or_insert(Node::directory(0o755));
         let target = if dir == "bin" {
             "busybox"
         } else {
@@ -267,12 +223,7 @@ fn add_busybox(tree: &mut Tree, root: &Path) -> Result<(), String> {
                 && is_symlink(&applet_path)?
                 && canonical(&applet_path)? == binary
             {
-                tree.insert(
-                    format!("{dir}/{applet}"),
-                    Node::Symlink {
-                        target: target.to_string(),
-                    },
-                );
+                tree.insert(format!("{dir}/{applet}"), Node::symlink(target.to_string()));
             }
         }
     }
@@ -286,15 +237,9 @@ fn add_overlay(tree: &mut Tree, dir: &Path, prefix: &str) -> Result<(), String> 
         let metadata = fs::symlink_metadata(&source)
             .map_err(|err| format!("failed to stat {}: {err}", source.display()))?;
         if metadata.is_symlink() {
-            tree.insert(
-                path,
-                Node::Symlink {
-                    target: link_target(&source)?,
-                },
-            );
+            tree.insert(path, Node::symlink(link_target(&source)?));
         } else if metadata.is_dir() {
-            tree.entry(path.clone())
-                .or_insert(Node::Directory { permissions: 0o755 });
+            tree.entry(path.clone()).or_insert(Node::directory(0o755));
             add_overlay(tree, &source, &format!("{path}/"))?;
         } else {
             let permissions = if is_executable(&metadata) {
@@ -302,13 +247,7 @@ fn add_overlay(tree: &mut Tree, dir: &Path, prefix: &str) -> Result<(), String> 
             } else {
                 0o644
             };
-            tree.insert(
-                path,
-                Node::File {
-                    permissions,
-                    data: read(&source)?,
-                },
-            );
+            tree.insert(path, Node::file(permissions, read(&source)?));
         }
     }
     Ok(())
@@ -318,7 +257,7 @@ fn add_overlay(tree: &mut Tree, dir: &Path, prefix: &str) -> Result<(), String> 
 /// included, and links each command of its programs from `/nix/profile/bin`.
 fn add_store(tree: &mut Tree, store: &Store) -> Result<(), String> {
     for dir in ["nix", "nix/store", "nix/profile", "nix/profile/bin"] {
-        tree.insert(dir.to_string(), Node::Directory { permissions: 0o755 });
+        tree.insert(dir.to_string(), Node::directory(0o755));
     }
     for path in &store.closure {
         let name = path
@@ -327,7 +266,7 @@ fn add_store(tree: &mut Tree, store: &Store) -> Result<(), String> {
             .and_then(Path::to_str)
             .filter(|name| name.starts_with("nix/store/"))
             .ok_or_else(|| format!("not a store path: {}", path.display()))?;
-        add_verbatim(tree, path, name)?;
+        add_store_path(tree, path, name)?;
     }
     for program in &store.programs {
         let bin = program.join("bin");
@@ -337,39 +276,8 @@ fn add_store(tree: &mut Tree, store: &Store) -> Result<(), String> {
                 .to_str()
                 .ok_or_else(|| format!("path is not UTF-8: {}", target.display()))?;
             tree.entry(format!("nix/profile/bin/{command}"))
-                .or_insert(Node::Symlink {
-                    target: target.to_string(),
-                });
+                .or_insert(Node::symlink(target.to_string()));
         }
-    }
-    Ok(())
-}
-
-/// Adds `source` at archive path `path`, with its own modes and links.
-fn add_verbatim(tree: &mut Tree, source: &Path, path: &str) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(source)
-        .map_err(|err| format!("failed to stat {}: {err}", source.display()))?;
-    let permissions = permissions(&metadata);
-    if metadata.is_symlink() {
-        tree.insert(
-            path.to_string(),
-            Node::Symlink {
-                target: link_target(source)?,
-            },
-        );
-    } else if metadata.is_dir() {
-        tree.insert(path.to_string(), Node::Directory { permissions });
-        for name in read_dir(source)? {
-            add_verbatim(tree, &source.join(&name), &format!("{path}/{name}"))?;
-        }
-    } else {
-        tree.insert(
-            path.to_string(),
-            Node::File {
-                permissions,
-                data: read(source)?,
-            },
-        );
     }
     Ok(())
 }
@@ -387,103 +295,6 @@ fn check_parents(tree: &Tree) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes `tree` under `root`, leaving out device nodes. Directory modes are
-/// set last, deepest first, so that a read-only directory is filled before it
-/// closes.
-fn write_dir(tree: &Tree, root: &Path) -> Result<(), String> {
-    fs::create_dir(root).map_err(|err| format!("failed to create {}: {err}", root.display()))?;
-    for (path, node) in tree {
-        let path = root.join(path);
-        let written = match node {
-            Node::Directory { .. } => fs::create_dir(&path),
-            Node::File { permissions, data } => {
-                fs::write(&path, data).and_then(|()| set_mode(&path, *permissions))
-            }
-            Node::Symlink { target } => symlink(target, &path),
-            Node::CharDevice { .. } => Ok(()),
-        };
-        written.map_err(|err| format!("failed to write {}: {err}", path.display()))?;
-    }
-    for (path, node) in tree.iter().rev() {
-        if let Node::Directory { permissions } = node {
-            let path = root.join(path);
-            set_mode(&path, *permissions)
-                .map_err(|err| format!("failed to set the mode of {}: {err}", path.display()))?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, permissions: u32) -> std::io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(permissions))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_: &Path, _: u32) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn symlink(target: &str, path: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, path)
-}
-
-#[cfg(not(unix))]
-fn symlink(_: &str, _: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::other("symbolic links need a Unix host"))
-}
-
-fn write_archive(tree: &Tree) -> std::io::Result<Vec<u8>> {
-    let mut writer = Writer::new(Vec::new());
-    for (ino, (path, node)) in (1..).zip(tree) {
-        let (file_type, permissions, nlink, data) = match node {
-            Node::Directory { permissions } => (FileType::Directory, *permissions, 2, &[][..]),
-            Node::File { permissions, data } => (FileType::Regular, *permissions, 1, &data[..]),
-            Node::Symlink { target } => (FileType::Symlink, 0o777, 1, target.as_bytes()),
-            Node::CharDevice { permissions, .. } => {
-                (FileType::CharDevice, *permissions, 1, &[][..])
-            }
-        };
-        let rdev = match node {
-            Node::CharDevice { device, .. } => *device,
-            _ => Device::default(),
-        };
-        writer.append(&Entry {
-            name: path.as_bytes(),
-            file_type,
-            permissions,
-            ino,
-            uid: 0,
-            gid: 0,
-            nlink,
-            mtime: 0,
-            dev: Device::default(),
-            rdev,
-            data,
-        })?;
-    }
-    writer.finish()
-}
-
-fn read(path: &Path) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))
-}
-
-fn read_dir(dir: &Path) -> Result<Vec<String>, String> {
-    let entries =
-        fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?;
-    entries
-        .map(|entry| {
-            let entry = entry.map_err(|err| format!("failed to list {}: {err}", dir.display()))?;
-            entry
-                .file_name()
-                .into_string()
-                .map_err(|name| format!("file name is not UTF-8: {name:?}"))
-        })
-        .collect()
-}
-
 fn is_symlink(path: &Path) -> Result<bool, String> {
     fs::symlink_metadata(path)
         .map(|metadata| metadata.is_symlink())
@@ -492,15 +303,6 @@ fn is_symlink(path: &Path) -> Result<bool, String> {
 
 fn canonical(path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(|err| format!("failed to resolve {}: {err}", path.display()))
-}
-
-fn link_target(path: &Path) -> Result<String, String> {
-    let target = fs::read_link(path)
-        .map_err(|err| format!("failed to read link {}: {err}", path.display()))?;
-    target
-        .into_os_string()
-        .into_string()
-        .map_err(|target| format!("link target is not UTF-8: {target:?}"))
 }
 
 #[cfg(unix)]
@@ -513,24 +315,10 @@ fn is_executable(_: &fs::Metadata) -> bool {
     false
 }
 
-#[cfg(unix)]
-fn permissions(metadata: &fs::Metadata) -> u32 {
-    metadata.permissions().mode() & 0o7777
-}
-
-#[cfg(not(unix))]
-fn permissions(metadata: &fs::Metadata) -> u32 {
-    if metadata.is_dir() {
-        0o555
-    } else {
-        0o444
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cpio::Reader;
+    use cpio::{Entry, FileType, Reader};
 
     const EM_X86_64: u16 = 62;
     const EM_AARCH64: u16 = 183;
