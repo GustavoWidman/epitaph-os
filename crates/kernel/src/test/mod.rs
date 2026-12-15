@@ -5,6 +5,7 @@
 //! A panic or a fatal exception fails the running test, aborts the suite and
 //! powers off too. The console test waits for input and comes last.
 
+mod cgroup;
 mod console;
 mod disks;
 mod exec;
@@ -35,6 +36,7 @@ const SUITES: &[(&str, &[Test])] = &[
     ("file_map", file_map::TESTS),
     ("exec", exec::TESTS),
     ("process", process::TESTS),
+    ("cgroup", cgroup::TESTS),
     ("sched", sched::TESTS),
     ("smp", smp::TESTS),
     ("storage", storage::TESTS),
