@@ -110,8 +110,21 @@ fn read_cpu(client: &mut GdbClient, text: &Text) -> Result<Cpu, String> {
     })
 }
 
-/// The words from `sp` up to where the stack's mapping ends.
+/// The words of the stack `sp` points into, then those of the one it
+/// interrupted: the last word of a CPU's interrupt stack points there.
 fn read_stack(client: &mut GdbClient, sp: u64) -> Result<Vec<u64>, String> {
+    let mut words = read_mapped(client, sp)?;
+    let end = (sp & !7) + size_of_val(&words[..]) as u64;
+    if let Some(&interrupted) = words.last() {
+        if interrupted >= KERNEL_HALF && !(sp..end).contains(&interrupted) {
+            words.extend(read_mapped(client, interrupted)?);
+        }
+    }
+    Ok(words)
+}
+
+/// The words from `sp` up to where the stack's mapping ends.
+fn read_mapped(client: &mut GdbClient, sp: u64) -> Result<Vec<u64>, String> {
     let mut words = Vec::new();
     let start = sp & !7;
     let mut at = start;
