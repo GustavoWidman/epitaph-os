@@ -928,7 +928,7 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
         }
         let mask = thread.with_signals(|signals| signals.mask);
         let Some(Taken {
-            info,
+            mut info,
             for_all,
             continues,
         }) = take(thread, mask)
@@ -936,9 +936,11 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             break;
         };
         let taken = signal_of(&info);
-        let Some(info) = trace::signal_stop(current.task(), frame, &mut restart, info) else {
+        if thread.trace().is_attached()
+            && !trace::signal_stop(current.task(), frame, &mut restart, &mut info)
+        {
             continue;
-        };
+        }
         let signal = signal_of(&info);
         if signal != taken && mask & bit(signal) != 0 {
             // The tracer's choice waits until the thread lets it through.
