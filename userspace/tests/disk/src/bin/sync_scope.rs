@@ -5,12 +5,16 @@
 //! the kernel starts on its own can land inside a count, so each count
 //! gets a few tries. The other way around, `fdatasync` flushes the disk's
 //! cache after a direct overwrite that left nothing to write, and `fsync`
-//! commits a mode changed before the caches were dropped. The files stay under `/written/scope` with a manifest
-//! xtask checks on the host.
+//! commits a mode changed before the caches were dropped. A file truncated
+//! to nothing and rewritten goes to the disk once closed, with no `fsync`.
+//! The files stay under `/written/scope` with a manifest xtask checks on
+//! the host.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use cases::fail;
 use disk::device::{self, Aligned, O_DIRECT};
@@ -20,6 +24,12 @@ const ROOT: &str = "/written/scope";
 const TRIES: usize = 3;
 /// The dirty data of the other file: 8192 sectors.
 const OTHER: usize = 4 << 20;
+/// The data of a file rewritten in place of itself: 512 sectors.
+const REWRITTEN: usize = 256 << 10;
+/// How long a closed file may take to reach the disk: less than half the 5
+/// seconds between periodic writebacks, so those cannot pass two rounds in
+/// a row.
+const SOON: Duration = Duration::from_secs(2);
 
 extern "C" {
     fn sync();
@@ -145,6 +155,34 @@ fn forgotten(model: &mut Model, rng: &mut Rng) {
     }
 }
 
+/// A file truncated to nothing, rewritten and closed reaches the disk soon
+/// after, so a crash seldom finds it empty: many programs replace a file
+/// that way without an `fsync`.
+fn rewritten(model: &mut Model, rng: &mut Rng) {
+    let disk = device::of(ROOT);
+    let path = format!("{ROOT}/rewritten");
+    write_new(model, path.clone(), rng.bytes(REWRITTEN));
+    for round in 0..TRIES {
+        // SAFETY: a plain call.
+        unsafe { sync() };
+        let before = device::counters(disk).write_sectors;
+        write_new(model, path.clone(), rng.bytes(REWRITTEN));
+        let closed = Instant::now();
+        loop {
+            let sectors = device::counters(disk).write_sectors - before;
+            if sectors >= REWRITTEN as u64 / 512 {
+                break;
+            }
+            if closed.elapsed() > SOON {
+                fail(format!(
+                    "round {round}: {sectors} sectors written {SOON:?} after a rewritten file closed"
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 fn main() {
     let mut rng = Rng(0x0073_636f_7065);
     let mut model = Model::new();
@@ -153,5 +191,6 @@ fn main() {
     overwrite(&mut model, &mut rng);
     direct_overwrite(&mut model, &mut rng);
     forgotten(&mut model, &mut rng);
+    rewritten(&mut model, &mut rng);
     finish(&model, ROOT);
 }
