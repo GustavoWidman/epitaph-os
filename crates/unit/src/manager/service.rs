@@ -386,6 +386,7 @@ impl<F: Files> Manager<F> {
             Role::Main if connection.is_none() => self.sockets_for(unit),
             _ => Vec::new(),
         };
+        let rooted = !exec.sandbox.root_start_only || state.phase == Phase::Start;
         let non_blocking = self.service(unit).non_blocking;
         self.spawn(
             unit,
@@ -399,6 +400,7 @@ impl<F: Files> Manager<F> {
                 non_blocking,
                 notify,
                 report_exec,
+                rooted,
             },
         );
     }

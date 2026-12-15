@@ -1,6 +1,7 @@
 //! The execution environment of a unit's processes: the settings
 //! `systemd.exec(5)` describes.
 
+use super::sandbox::Sandbox;
 use super::{asks_nothing, flag, list, number, span, Outcome, Scope};
 use crate::value::{self, Usec, INFINITY, SEC};
 use crate::{seccomp, words};
@@ -40,7 +41,7 @@ impl Default for LogRate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Privileges {
     Unit,
-    /// `!`: without the unit's user, groups and capabilities.
+    /// `!`: without taking on the unit's user and groups.
     NoUser,
     /// `+`: without any of it.
     Full,
@@ -205,17 +206,44 @@ impl DirectoryKind {
     }
 }
 
+/// An entry of `StateDirectory=` and its siblings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Directory {
+    /// Below the root of its kind.
+    pub path: String,
+    /// Links to it, below the same root.
+    pub links: Vec<String>,
+    pub read_only: bool,
+    /// Another entry of the list holds it.
+    pub nested: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Directories {
-    /// Each directory under the kind's root, and the links to it.
-    pub names: Vec<(String, Vec<String>)>,
+    pub list: Vec<Directory>,
     pub mode: u32,
+}
+
+impl Directories {
+    /// Puts every directory behind those that hold it.
+    pub(super) fn settle(&mut self) {
+        self.list
+            .sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+        for at in 1..self.list.len() {
+            let (before, rest) = self.list.split_at_mut(at);
+            let path = &rest[0].path;
+            rest[0].nested = before.iter().any(|holder| {
+                path.strip_prefix(&holder.path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            });
+        }
+    }
 }
 
 impl Default for Directories {
     fn default() -> Self {
         Directories {
-            names: Vec::new(),
+            list: Vec::new(),
             mode: 0o755,
         }
     }
@@ -271,6 +299,9 @@ pub struct Limit {
     pub soft: u64,
     pub hard: u64,
 }
+
+/// More CPUs than a set of them can name.
+const CPUS: u32 = 8192;
 
 const CAPABILITIES: [&str; 41] = [
     "CAP_CHOWN",
@@ -420,6 +451,42 @@ pub struct Exec {
     pub slice: Option<String>,
     pub io_class: Option<i32>,
     pub io_priority: i32,
+    pub scheduling: Option<Scheduling>,
+    /// What the process forks gets neither its policy nor a negative
+    /// niceness.
+    pub scheduling_reset: bool,
+    /// The CPUs it may run on, if not all.
+    pub affinity: Vec<u32>,
+    /// In nanoseconds.
+    pub timer_slack: Option<u64>,
+    pub sandbox: Sandbox,
+}
+
+/// `CPUSchedulingPolicy=` and `CPUSchedulingPriority=`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scheduling {
+    /// `SCHED_*`.
+    pub policy: u32,
+    pub priority: u32,
+}
+
+const POLICIES: [(&str, u32); 6] = [
+    ("other", 0),
+    ("fifo", 1),
+    ("rr", 2),
+    ("batch", 3),
+    ("idle", 5),
+    ("ext", 7),
+];
+
+impl Scheduling {
+    /// Moves the priority into the range of the policy.
+    fn settle(&mut self) {
+        self.priority = match self.policy {
+            1 | 2 => self.priority.clamp(1, 99),
+            _ => 0,
+        };
+    }
 }
 
 impl Default for Exec {
@@ -464,86 +531,46 @@ impl Default for Exec {
             slice: None,
             io_class: None,
             io_priority: 4,
+            scheduling: None,
+            scheduling_reset: false,
+            affinity: Vec::new(),
+            timer_slack: None,
+            sandbox: Sandbox::default(),
         }
     }
 }
 
-/// The settings that confine a process with namespaces or filters the
-/// manager does not set up. The service runs
-/// without them, as it does on a Linux without namespaces.
+/// The settings that need something the manager or the system lacks: images,
+/// BPF, NUMA, PAM or a login record. The service runs without them.
 pub const NOT_APPLIED: &[&str] = &[
-    "CPUAffinity",
-    "CPUSchedulingPolicy",
-    "CPUSchedulingPriority",
-    "CPUSchedulingResetOnFork",
     "ConfigurationDirectoryQuota",
     "CoredumpFilter",
-    "ExecPaths",
-    "IPCNamespacePath",
-    "InaccessiblePaths",
-    "KeyringMode",
-    "LockPersonality",
     "LogExtraFields",
     "LogFilterPatterns",
-    "MemoryDenyWriteExecute",
-    "MountFlags",
     "NUMAPolicy",
-    "NoExecPaths",
     "PAMName",
     "PrivateBPF",
-    "PrivateDevices",
-    "PrivateIPC",
-    "PrivateMounts",
-    "PrivateNetwork",
-    "PrivatePIDs",
-    "PrivateTmp",
-    "PrivateUsers",
-    "ProcSubset",
-    "ProtectClock",
-    "ProtectControlGroups",
-    "ProtectHome",
-    "ProtectHostname",
-    "ProtectKernelLogs",
-    "ProtectKernelModules",
-    "ProtectKernelTunables",
-    "ProtectProc",
-    "ProtectSystem",
-    "ReadOnlyPaths",
-    "ReadWritePaths",
-    "RemoveIPC",
-    "RestrictAddressFamilies",
     "RestrictFileSystems",
-    "RestrictNamespaces",
-    "RestrictRealtime",
-    "RestrictSUIDSGID",
-    "SecureBits",
     "SystemCallLog",
     "TTYColumns",
     "TTYRows",
     "TTYVTDisallocate",
-    "TimerSlackNSec",
-    "UserNamespacePath",
     "UtmpIdentifier",
     "UtmpMode",
 ];
 
-/// The settings that change what files, networks or identities a process
-/// sees. Running without them would run a different service, so the unit
-/// does not load.
+/// The settings that change what files or identities a process sees, and need
+/// what the manager or the system lacks. Running without them would run a
+/// different service, so the unit does not load.
 const REFUSED: &[&str] = &[
     "AppArmorProfile",
-    "BindPaths",
-    "BindReadOnlyPaths",
     "ExtensionDirectories",
     "ExtensionImages",
     "ImportCredentialEncrypted",
     "LoadCredentialEncrypted",
     "LogNamespace",
     "MountImages",
-    "NetworkNamespacePath",
     "Personality",
-    "RootDirectory",
-    "RootDirectoryStartOnly",
     "RootEphemeral",
     "RootHash",
     "RootImage",
@@ -551,7 +578,6 @@ const REFUSED: &[&str] = &[
     "SELinuxContext",
     "SetCredentialEncrypted",
     "SmackProcessLabel",
-    "TemporaryFileSystem",
 ];
 
 impl Exec {
@@ -564,6 +590,13 @@ impl Exec {
         let inherits = matches!(self.stdin, Stream::Tty | Stream::Socket | Stream::Named(_));
         if self.stdout == Stream::Inherit && !inherits {
             self.stdout = Stream::Journal;
+        }
+    }
+
+    /// Settles the priority once the policy it is for is known.
+    pub(super) fn settle_scheduling(&mut self) {
+        if let Some(scheduling) = &mut self.scheduling {
+            scheduling.settle();
         }
     }
 
@@ -661,6 +694,47 @@ impl Exec {
             "UMask" => self.umask = value::mode(value).ok_or("not a file mode")?,
             "Nice" => self.nice = Some(number(value, -20, 19)?),
             "OOMScoreAdjust" => self.oom_score_adjust = Some(number(value, -1000, 1000)?),
+            "CPUSchedulingPolicy" => {
+                self.scheduling = match value {
+                    "" => None,
+                    _ => {
+                        let known = POLICIES.iter().find(|(name, _)| *name == value);
+                        let mut scheduling = self.scheduling.unwrap_or_default();
+                        scheduling.policy = known.ok_or("not a scheduling policy")?.1;
+                        Some(scheduling)
+                    }
+                };
+            }
+            "CPUSchedulingPriority" => {
+                let priority = number(value, 0, 99)? as u32;
+                self.scheduling.get_or_insert_default().priority = priority;
+            }
+            "CPUSchedulingResetOnFork" => self.scheduling_reset = flag(value)?,
+            "CPUAffinity" => {
+                if value == "numa" {
+                    return Ok(Outcome::NotApplied);
+                }
+                if value.is_empty() {
+                    self.affinity.clear();
+                }
+                let words = value.split(|c: char| c == ',' || c.is_whitespace());
+                for word in words.filter(|word| !word.is_empty()) {
+                    let (low, high) = word.split_once('-').unwrap_or((word, word));
+                    let cpu = |text: &str| text.parse().ok().filter(|cpu: &u32| *cpu < CPUS);
+                    match (cpu(low), cpu(high)) {
+                        (Some(low), Some(high)) if low <= high => self.affinity.extend(low..=high),
+                        _ => return Err(format!("not a range of CPUs: {word}")),
+                    }
+                }
+                self.affinity.sort_unstable();
+                self.affinity.dedup();
+            }
+            "TimerSlackNSec" => {
+                self.timer_slack = match value {
+                    "" => None,
+                    _ => Some(value::nanoseconds(value).ok_or("not a time span")?),
+                };
+            }
             "IOSchedulingClass" => {
                 self.io_class = Some(match value {
                     "0" | "none" => 0,
@@ -748,7 +822,7 @@ impl Exec {
             }
             "IgnoreSIGPIPE" => self.ignore_sigpipe = flag(value)?,
             "Slice" => self.slice = Some(scope.expand(value)?),
-            _ => return Ok(Outcome::Unknown),
+            _ => return self.sandbox.set(key, value, scope),
         }
         Ok(Outcome::Applied)
     }
@@ -791,22 +865,41 @@ impl Exec {
         value: &str,
         scope: &Scope<'_>,
     ) -> Result<Outcome, String> {
-        let names = &mut self.directories[index].names;
+        let list = &mut self.directories[index].list;
         if value.is_empty() {
-            names.clear();
+            list.clear();
         }
         for word in words::split(value).map_err(|error| error.to_string())? {
             let word = scope.expand(&word)?;
             let mut parts = word.split(':');
             let path = parts.next().unwrap_or_default().to_string();
-            let link = parts.next().map(str::to_string).into_iter().collect();
-            let safe = !path.is_empty()
-                && !path.starts_with('/')
-                && path.split('/').all(|part| !matches!(part, "" | "." | ".."));
-            if !safe {
-                return Err(format!("not a relative path: {path}"));
+            let link = parts.next().filter(|link| !link.is_empty());
+            let read_only = match parts.next() {
+                None | Some("") => false,
+                Some("ro") => true,
+                Some(flags) => return Err(format!("no such flag: {flags}")),
+            };
+            let safe = |path: &str| path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+            if !safe(&path) || link.is_some_and(|link| !safe(link)) {
+                return Err(format!("not a relative path: {word}"));
             }
-            names.push((path, link));
+            // It is where those of dynamic users are.
+            if path.split('/').next() == Some("private") {
+                return Err("private is not the unit's to use".to_string());
+            }
+            let links = link.map(str::to_string);
+            match list.iter_mut().find(|known| known.path == path) {
+                Some(known) => {
+                    known.links.extend(links);
+                    known.read_only |= read_only;
+                }
+                None => list.push(Directory {
+                    path,
+                    links: links.into_iter().collect(),
+                    read_only,
+                    nested: false,
+                }),
+            }
         }
         Ok(Outcome::Applied)
     }

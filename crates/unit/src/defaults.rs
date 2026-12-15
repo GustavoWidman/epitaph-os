@@ -2,6 +2,7 @@
 //! those `DefaultDependencies=yes` adds.
 
 use crate::config::exec::{DirectoryKind, Exec};
+use crate::config::sandbox::PrivateTmp;
 use crate::config::socket::Listen;
 use crate::config::{Body, Dep, Unit};
 use crate::name::{ancestors, escape, Kind, Name};
@@ -41,6 +42,7 @@ impl Unit {
     /// Adds the implicit dependencies. `exists` says whether a unit has a
     /// file, which decides the mounts a path needs.
     pub fn add_defaults(&mut self, exists: &dyn Fn(&Name) -> bool) {
+        self.settle_private_tmp(exists);
         let mut paths = std::mem::take(&mut self.requires_mounts_for);
         let defaults = self.default_dependencies;
         match self.body.clone() {
@@ -50,6 +52,7 @@ impl Unit {
                     self.add_dep(Dep::After, socket);
                 }
                 paths.extend(exec_paths(&service.exec));
+                self.add_exec(&service.exec);
                 self.add_slice();
                 if defaults {
                     self.after_sysinit();
@@ -62,6 +65,8 @@ impl Unit {
                     self.add_dep(Dep::Before, service);
                 }
                 paths.extend(socket.listen.iter().filter_map(Listen::path).map(parent));
+                paths.extend(exec_paths(&socket.exec));
+                self.add_exec(&socket.exec);
                 self.add_slice();
                 if defaults {
                     self.after_sysinit();
@@ -114,6 +119,61 @@ impl Unit {
         }
         for path in std::mem::take(&mut self.wants_mounts_for) {
             self.add_mounts(&path, Dep::Wants, exists);
+        }
+    }
+
+    /// Gives a unit that may start before `/tmp` is mounted a private `/tmp`
+    /// that does not need it.
+    fn settle_private_tmp(&mut self, exists: &dyn Fn(&Name) -> bool) {
+        let mount = Name::new("tmp.mount");
+        let below = |path: &String| path == "/tmp" || path.starts_with("/tmp/");
+        let waits = self.default_dependencies
+            || self.requires_mounts_for.iter().any(below)
+            || self.wants_mounts_for.iter().any(below)
+            || self.deps(Dep::After).contains(&mount);
+        let sandbox = match &mut self.body {
+            Body::Service(service) => &mut service.exec.sandbox,
+            Body::Socket(socket) => &mut socket.exec.sandbox,
+            _ => return,
+        };
+        let connected = sandbox.private_tmp == PrivateTmp::Connected;
+        if connected && !waits && !sandbox.has_root() && exists(&mount) {
+            sandbox.private_tmp = PrivateTmp::Disconnected;
+        }
+    }
+
+    /// What the execution environment has to wait for without failing when it
+    /// is not there.
+    fn add_exec(&mut self, exec: &Exec) {
+        let sandbox = &exec.sandbox;
+        let wants = &mut self.wants_mounts_for;
+        if let Some(directory) = &exec.working_directory {
+            if directory.optional && directory.path.starts_with('/') {
+                wants.push(directory.path.clone());
+            }
+        }
+        wants.extend(sandbox.root_directory.clone());
+        let connected = [
+            (sandbox.private_tmp, "/tmp"),
+            (sandbox.private_var_tmp, "/var/tmp"),
+        ]
+        .map(|(kind, path)| (kind == PrivateTmp::Connected).then_some(path));
+        wants.extend(connected.into_iter().flatten().map(str::to_string));
+        if sandbox.private_var_tmp == PrivateTmp::Disconnected && !sandbox.has_root() {
+            wants.push("/var".to_string());
+        }
+        if connected.iter().any(Option::is_some) {
+            self.add_dep(Dep::After, Name::new("systemd-tmpfiles-setup.service"));
+        }
+        let writes =
+            DirectoryKind::ALL
+                .into_iter()
+                .zip(&exec.directories)
+                .any(|(kind, directories)| {
+                    kind.root().starts_with("/var/") && !directories.list.is_empty()
+                });
+        if writes {
+            self.add_dep(Dep::After, Name::new("systemd-remount-fs.service"));
         }
     }
 
@@ -267,8 +327,8 @@ fn exec_paths(exec: &Exec) -> Vec<String> {
         }
     }
     for (kind, directories) in DirectoryKind::ALL.into_iter().zip(&exec.directories) {
-        for (name, _) in &directories.names {
-            paths.push(format!("{}/{name}", kind.root()));
+        for directory in &directories.list {
+            paths.push(format!("{}/{}", kind.root(), directory.path));
         }
     }
     paths

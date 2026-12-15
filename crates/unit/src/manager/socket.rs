@@ -160,6 +160,7 @@ impl<F: Files> Manager<F> {
                     unit,
                     name: self.name(unit),
                     socket: Box::new(self.socket(unit).clone()),
+                    joins: self.joins(unit),
                 };
                 self.actions.push(action);
             }

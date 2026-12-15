@@ -406,7 +406,7 @@ fn settings_of_the_execution_environment() {
         .as_ref()
         .is_some_and(|it| it.optional && it.path == "/srv"));
     let runtime = &exec.directories[DirectoryKind::Runtime as usize];
-    assert_eq!((runtime.mode, runtime.names.len()), (0o750, 2));
+    assert_eq!((runtime.mode, runtime.list.len()), (0o750, 2));
     assert_eq!(exec.stdin, Stream::Tty);
     assert_eq!(exec.stderr, Stream::Null);
     assert!(exec.no_new_privileges);
@@ -447,19 +447,22 @@ fn what_cannot_be_confined_is_not_run() {
         "SystemCallFilter=@nope",
         "SystemCallFilter=~mount:ENOPE",
         "SystemCallErrorNumber=ENOPE",
-        "RootDirectory=/x",
-        "BindPaths=/a:/b",
-        "TemporaryFileSystem=/x",
+        "RootDirectory=x",
+        "RootImage=/x",
+        "PrivateUsers=managed",
+        "PrivateUsers=yes\nUserNamespacePath=/x",
+        "DynamicUser=yes\nWorkingDirectory=~",
+        "Type=forking\nPrivatePIDs=yes",
     ] {
         refused(settings);
     }
     // Asking for nothing is no reason not to.
-    accepted("RootDirectory=\nBindPaths=\nAppArmorProfile=");
+    accepted("RootDirectory=\nRootImage=\nAppArmorProfile=");
 }
 
 #[test]
 fn what_is_unknown_or_has_no_effect_is_said() {
-    let unit = parse("Nonsense=1\nNice=loud\nPrivateTmp=yes\nIOWeight=50\nProtectHome=no");
+    let unit = parse("Nonsense=1\nNice=loud\nPrivateBPF=yes\nIOWeight=50\nUtmpMode=");
     assert_eq!(unit.load, Load::Loaded);
     let kinds: Vec<(&str, NoticeKind)> = unit
         .notices
@@ -471,11 +474,11 @@ fn what_is_unknown_or_has_no_effect_is_said() {
         [
             ("Nonsense", NoticeKind::Unknown),
             ("Nice", NoticeKind::Invalid),
-            ("PrivateTmp", NoticeKind::NotApplied),
+            ("PrivateBPF", NoticeKind::NotApplied),
             ("IOWeight", NoticeKind::NotApplied),
         ]
     );
-    assert_eq!(unit.not_applied(), ["IOWeight", "PrivateTmp"]);
+    assert_eq!(unit.not_applied(), ["IOWeight", "PrivateBPF"]);
     assert_eq!(unit.notices[0].line, 3);
     let tree = Tree::units(&[(
         "a.service",

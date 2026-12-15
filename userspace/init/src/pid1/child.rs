@@ -665,17 +665,17 @@ fn directories(
     environment: &mut Environment,
 ) -> Result<(), Failure> {
     for (kind, directories) in DirectoryKind::ALL.into_iter().zip(&exec.directories) {
-        if directories.names.is_empty() {
+        if directories.list.is_empty() {
             continue;
         }
         // SAFETY: no pointers. The modes below are exact.
         let umask = unsafe { libc::umask(0o022) };
         let mut paths = Vec::new();
-        for (name, links) in &directories.names {
-            let path = format!("{}/{name}", kind.root());
+        for wanted in &directories.list {
+            let path = format!("{}/{}", kind.root(), wanted.path);
             directory(&path, directories.mode, kind, uid, gid)
                 .step(kind.exit_status(), || format!("make {path}"))?;
-            for link in links {
+            for link in &wanted.links {
                 let link = format!("{}/{link}", kind.root());
                 let made = match symlink(&path, &link) {
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
