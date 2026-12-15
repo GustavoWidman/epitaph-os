@@ -1407,8 +1407,8 @@ impl Node {
 
     /// Reserves a block for each page of `range` whose block is a hole and
     /// has none reserved yet, or fails with `ENOSPC`; writeback gives
-    /// them blocks.
-    fn delay(&self, range: Range<u64>) -> Result<(), Errno> {
+    /// them blocks. Returns the pages it reserved for.
+    fn delay(&self, range: Range<u64>) -> Result<Vec<u64>, Errno> {
         let raw = self.raw();
         let fs = self.shared.fs.read();
         let mut holes = Vec::new();
@@ -1422,13 +1422,23 @@ impl Node {
             index += len;
         }
         if holes.is_empty() {
-            return Ok(());
+            return Ok(holes);
         }
         let mut delayed = self.delayed.lock();
         holes.retain(|index| !delayed.contains(index));
         self.shared.reserve(&fs, holes.len() as u64)?;
-        delayed.extend(holes);
-        Ok(())
+        delayed.extend(holes.iter().copied());
+        Ok(holes)
+    }
+
+    /// Gives back the reservations of `indexes`, delayed pages that no
+    /// write dirtied.
+    fn forget_reserved(&self, indexes: impl Iterator<Item = u64>) {
+        let gone = {
+            let mut delayed = self.delayed.lock();
+            indexes.filter(|index| delayed.remove(index)).count()
+        };
+        self.shared.unreserve(gone as u64);
     }
 
     /// Zeroes file bytes `start..end`, which lie in one page, in the page
@@ -1634,6 +1644,18 @@ impl Inode for Node {
     }
 
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> vfs::Result<(usize, u64)> {
+        self.write_from(at, buf.len(), &mut |done, dst| {
+            dst.copy_from_slice(&buf[done..done + dst.len()]);
+            Ok(dst.len())
+        })
+    }
+
+    fn write_from(
+        &self,
+        at: WriteAt,
+        len: usize,
+        fill: &mut dyn FnMut(usize, &mut [u8]) -> vfs::Result<usize>,
+    ) -> vfs::Result<(usize, u64)> {
         self.data()?;
         self.shared.writable()?;
         self.shared.throttle(self);
@@ -1642,52 +1664,91 @@ impl Inode for Node {
             WriteAt::Offset(offset) => offset,
             WriteAt::End => self.size(),
         };
-        if buf.is_empty() {
+        if len == 0 {
             return Ok((0, offset));
         }
         let end = offset
-            .checked_add(buf.len() as u64)
+            .checked_add(len as u64)
             .filter(|&end| end <= MAX_FILE)
             .ok_or(Errno::EFBIG)?;
         self.uninline()?;
         let old_size = self.size();
         let (first, last) = (offset / PAGE, (end - 1) / PAGE);
-        self.delay(first..last + 1)?;
+        let delayed = self.delay(first..last + 1)?;
         // The pages are held until they are dirty, so reclaim cannot drop
         // them in between, and filled before the size covers them, so a
         // reader never sees a page this write has not reached.
         let mut pages = Vec::with_capacity((last + 1 - first) as usize);
-        for index in first..=last {
-            let start = index * PAGE;
-            let from = offset.max(start);
-            let to = end.min(start + PAGE);
-            let bytes = &buf[(from - offset) as usize..(to - offset) as usize];
-            if let Ok(whole) = bytes.try_into() {
-                if let Some(page) = self.pages.insert_filled(index, whole)? {
+        let mut written = 0;
+        let result = (|| {
+            for index in first..=last {
+                let start = index * PAGE;
+                let from = offset.max(start);
+                let to = end.min(start + PAGE);
+                let (at, want) = ((from - offset) as usize, (to - from) as usize);
+                if want == PAGE_SIZE && matches!(self.pages.get(index), Lookup::Absent) {
+                    // A page the write covers whole is filled before it
+                    // enters the cache, with no zeroes first.
+                    let fresh = Arc::new(Page::uninit()?);
+                    // SAFETY: no one else sees the new page yet.
+                    let bytes =
+                        unsafe { core::slice::from_raw_parts_mut(fresh.as_ptr(), PAGE_SIZE) };
+                    if fill(at, bytes)? < PAGE_SIZE {
+                        return Ok(());
+                    }
+                    let page = if self.pages.insert(index, fresh.clone()) {
+                        fresh
+                    } else {
+                        let cached = self.pages.get_or_zero(index)?;
+                        // SAFETY: both pages are whole and alive; readers
+                        // of the cached one see the old bytes or the new.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                fresh.as_ptr(),
+                                cached.as_ptr(),
+                                PAGE_SIZE,
+                            )
+                        };
+                        cached
+                    };
                     pages.push(page);
+                    written = at + want;
                     continue;
                 }
+                let page = if want == PAGE_SIZE || start >= old_size {
+                    self.pages.get_or_zero(index)?
+                } else {
+                    self.page(index, index..last + 1)?
+                };
+                // SAFETY: the range lies inside the page, which the Arc keeps
+                // alive. Readers see the old bytes or the new.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        page.as_ptr().add((from - start) as usize),
+                        want,
+                    )
+                };
+                let filled = fill(at, bytes)?.min(want);
+                pages.push(page);
+                written = at + filled;
+                if filled < want {
+                    return Ok(());
+                }
             }
-            let page = if bytes.len() == PAGE_SIZE || start >= old_size {
-                self.pages.get_or_zero(index)?
-            } else {
-                self.page(index, index..last + 1)?
-            };
-            // SAFETY: the range lies inside the page, which the Arc keeps
-            // alive. Readers see the old bytes or the new.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    page.as_ptr().add((from - start) as usize),
-                    bytes.len(),
-                );
-            }
-            pages.push(page);
+            Ok(())
+        })();
+        let end = offset + written as u64;
+        // Pages past what the write reached keep no reservation it made.
+        let reached = end.div_ceil(PAGE);
+        self.forget_reserved(delayed.into_iter().filter(|&index| index >= reached));
+        if written == 0 {
+            result?;
+            return Err(Errno::EFAULT);
         }
         *self.mtime.lock() = Some(now());
-        self.mark_dirty(first..last + 1);
+        self.mark_dirty(first..reached);
         self.size.fetch_max(end, Ordering::AcqRel);
-        Ok((buf.len(), end))
+        Ok((written, end))
     }
 
     fn with_page(

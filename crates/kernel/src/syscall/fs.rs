@@ -69,8 +69,39 @@ fn write_all(
     Ok(done)
 }
 
+/// A source for [`OpenFile::write_from`] that copies from the user buffer
+/// at `buf`, up to the first byte it cannot read.
+fn from_user(buf: u64) -> impl FnMut(usize, &mut [u8]) -> vfs::Result<usize> {
+    move |done, dst| Ok(uaccess::copy_from_user_partial(buf + done as u64, dst))
+}
+
+/// Writes like [`write_all`] into a file that takes its bytes straight
+/// from the user buffer; `None`, having written nothing, for one that
+/// takes a buffer.
+fn write_all_from(file: &OpenFile, buf: u64, count: u64) -> Option<Result> {
+    let mut done = 0u64;
+    while done < count {
+        let len = ((count - done) as usize).min(IO_CHUNK);
+        match file.write_from(len, &mut from_user(buf + done))? {
+            Ok(written) => {
+                done += written as u64;
+                if written < len {
+                    break;
+                }
+            }
+            Err(err) if done == 0 => return Some(Err(err)),
+            Err(_) => break,
+        }
+    }
+    Some(Ok(done))
+}
+
 pub fn write(fd: i32, buf: u64, count: u64) -> Result {
-    write_all(&*file(fd)?, buf, count, |file, data| file.write(data))
+    let file = file(fd)?;
+    if let Some(written) = write_all_from(&file, buf, count) {
+        return written;
+    }
+    write_all(&file, buf, count, |file, data| file.write(data))
 }
 
 pub(super) fn iovecs(iov: u64, count: u64) -> Result<Vec<Iovec>> {
@@ -128,6 +159,10 @@ pub fn pread64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
 
 pub fn pwrite64(fd: i32, buf: u64, count: u64, offset: i64) -> Result {
     let file = file(fd)?;
+    let len = count.min(IO_CHUNK as u64) as usize;
+    if let Some(written) = file.pwrite_from(len, offset, &mut from_user(buf)) {
+        return Ok(written? as u64);
+    }
     let data = uaccess::read_vec(buf, count.min(IO_CHUNK as u64) as usize)?;
     Ok(file.pwrite(&data, offset)? as u64)
 }
