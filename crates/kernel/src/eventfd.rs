@@ -41,10 +41,11 @@ impl EventFd {
     }
 
     /// Adds 1 to the count, which stays at its highest once it is there. May
-    /// be called from an interrupt handler.
-    pub fn signal(&self) {
+    /// be called from an interrupt handler. `by` is `poll::BY_RING` if a ring
+    /// does.
+    pub fn signal(&self, by: PollEvents) {
         self.add(1);
-        self.head.notify(READABLE);
+        self.head.echo(READABLE | by);
     }
 
     fn add(&self, value: u64) -> bool {

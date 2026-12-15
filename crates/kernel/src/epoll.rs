@@ -25,7 +25,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use abi::{EpollEvent, EpollFlags, Errno};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead, Watcher};
 
-use crate::{poll::Head, sync::IrqSpinLock};
+use crate::{
+    poll::{Head, BY_RING},
+    sync::IrqSpinLock,
+};
 
 /// Flags that change how an interest reports rather than what it waits for.
 const PRIVATE: u32 = EpollFlags::EPOLLWAKEUP.0
@@ -118,7 +121,7 @@ impl Watcher for Interest {
             }
             self.enqueue(&mut state);
         }
-        epoll.head.notify(READY);
+        epoll.head.notify(READY | events & BY_RING);
     }
 
     fn released(self: Arc<Self>) {

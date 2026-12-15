@@ -238,7 +238,7 @@ impl Context {
             state.under_way -= 1;
         }
         if let Some(signal) = signal {
-            signal.signal();
+            signal.signal(PollEvents(0));
         }
         self.head.notify(PollEvents::IN);
     }
