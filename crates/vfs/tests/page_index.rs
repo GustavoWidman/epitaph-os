@@ -2,6 +2,7 @@
 //! in for, over ranges that cross their nodes' edges.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use vfs::{PageMap, PageSet};
 
@@ -43,21 +44,26 @@ fn a_set_holds_what_was_inserted() {
     }
 }
 
+/// The runs of `set` inside `range`, as their starts and ends.
+fn runs(set: &PageSet, range: Range<u64>) -> Vec<(u64, u64)> {
+    set.runs(range).map(|run| (run.start, run.end)).collect()
+}
+
 #[test]
 fn runs_join_across_words_and_stop_at_the_range() {
+    let far = 1 << 40;
     let mut set = PageSet::new();
     set.insert(60..200);
     set.insert(201..202);
-    set.insert(1 << 40..(1 << 40) + 3);
-    let runs = |range| set.runs(range).collect::<Vec<_>>();
+    set.insert(far..far + 3);
     assert_eq!(
-        runs(0..u64::MAX),
-        [60..200, 201..202, 1 << 40..(1 << 40) + 3]
+        runs(&set, 0..u64::MAX),
+        [(60, 200), (201, 202), (far, far + 3)]
     );
-    assert_eq!(runs(64..128), [64..128]);
-    assert_eq!(runs(199..202), [199..200, 201..202]);
-    assert_eq!(runs(200..201), []);
-    assert_eq!(runs(5..5), []);
+    assert_eq!(runs(&set, 64..128), [(64, 128)]);
+    assert_eq!(runs(&set, 199..202), [(199, 200), (201, 202)]);
+    assert_eq!(runs(&set, 200..201), []);
+    assert_eq!(runs(&set, 5..5), []);
 }
 
 #[test]
@@ -78,7 +84,7 @@ fn a_union_counts_shared_pages_once() {
     other.insert(60..130);
     one.union(&other);
     assert_eq!(one.len(), 130);
-    assert_eq!(one.runs(0..u64::MAX).collect::<Vec<_>>(), [0..130]);
+    assert_eq!(runs(&one, 0..u64::MAX), [(0, 130)]);
 }
 
 #[test]
