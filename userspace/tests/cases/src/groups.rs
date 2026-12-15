@@ -1,0 +1,166 @@
+//! Control groups, for the tests that put processes in them.
+
+use std::fmt::Display;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+
+use super::identity::must;
+use super::raw::{at, call, text, Sys, EBUSY};
+use super::supervise::{close, poll, until, PATIENCE, POLLPRI};
+use super::{fail, sys};
+
+const ROOT: &str = "/sys/fs/cgroup";
+
+/// A group that the test made. Dropping it ends what is in it and removes
+/// it.
+pub struct Group {
+    path: String,
+}
+
+impl Group {
+    /// The root, where a process is that nobody put elsewhere.
+    pub fn root() -> Group {
+        if !fs::exists(format!("{ROOT}/cgroup.procs")).unwrap_or(false) {
+            let (kind, target) = (text("cgroup2"), text(ROOT));
+            let args = [at(&kind), at(&target), at(&kind), 0, 0];
+            must(call(Sys::mount, args), "mount cgroup2");
+        }
+        Group { path: ROOT.into() }
+    }
+
+    /// A new group at the top, with the controllers `controllers`, such as
+    /// `+pids`.
+    pub fn new(name: &str, controllers: &str) -> Group {
+        let root = Group::root();
+        if !controllers.is_empty() {
+            root.set("cgroup.subtree_control", controllers);
+        }
+        root.below(name)
+    }
+
+    pub fn below(&self, name: &str) -> Group {
+        let path = format!("{}/{name}", self.path);
+        fs::create_dir(&path).unwrap_or_else(|err| fail(format!("mkdir {path}: {err}")));
+        Group { path }
+    }
+
+    /// Where `file` of the group is; the group itself for none.
+    pub fn at(&self, file: &str) -> String {
+        match file {
+            "" => self.path.clone(),
+            _ => format!("{}/{file}", self.path),
+        }
+    }
+
+    /// What `/proc/<pid>/cgroup` says of a process in the group.
+    pub fn line(&self) -> String {
+        match self.path.strip_prefix(ROOT) {
+            Some("") | None => "0::/\n".into(),
+            Some(path) => format!("0::{path}\n"),
+        }
+    }
+
+    pub fn try_read(&self, file: &str) -> Result<String, i32> {
+        let mut text = String::new();
+        fs::File::open(self.at(file))
+            .and_then(|mut file| file.read_to_string(&mut text))
+            .map_err(|err| err.raw_os_error().unwrap_or(0))?;
+        Ok(text)
+    }
+
+    pub fn read(&self, file: &str) -> String {
+        must(self.try_read(file), &format!("read {}", self.at(file)))
+    }
+
+    /// The number after `key` in `file`, or the only one in it.
+    pub fn number(&self, file: &str, key: &str) -> u64 {
+        let text = self.read(file);
+        text.lines()
+            .find_map(|line| line.strip_prefix(key)?.trim().parse().ok())
+            .unwrap_or_else(|| fail(format!("no {key:?} in {}: {text:?}", self.at(file))))
+    }
+
+    /// Writes `value` with one call.
+    pub fn write(&self, file: &str, value: impl Display) -> Result<(), i32> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(self.at(file))
+            .and_then(|mut file| file.write_all(value.to_string().as_bytes()))
+            .map_err(|err| err.raw_os_error().unwrap_or(0))
+    }
+
+    pub fn set(&self, file: &str, value: impl Display) {
+        let what = format!("write {value} to {}", self.at(file));
+        must(self.write(file, value), &what);
+    }
+
+    /// The processes in the group, in order.
+    pub fn processes(&self) -> Vec<sys::Pid> {
+        let text = self.read("cgroup.procs");
+        let mut pids: Vec<sys::Pid> = text.lines().filter_map(|pid| pid.parse().ok()).collect();
+        pids.sort();
+        pids
+    }
+
+    pub fn open(&self) -> fs::File {
+        fs::File::open(&self.path).unwrap_or_else(|err| fail(format!("{}: {err}", self.path)))
+    }
+
+    /// Waits, with `POLLPRI` and no look in between, until `cgroup.events`
+    /// says `value` of `key`.
+    pub fn until_event(&self, key: &str, value: u64) {
+        let path = self.at("cgroup.events");
+        let file = fs::File::open(&path).unwrap_or_else(|err| fail(format!("{path}: {err}")));
+        loop {
+            let mut text = String::new();
+            let mut reader = &file;
+            let read =
+                std::io::Seek::rewind(&mut reader).and_then(|()| reader.read_to_string(&mut text));
+            if let Err(err) = read {
+                fail(format!("read {path}: {err}"));
+            }
+            if text.lines().any(|line| line == format!("{key} {value}")) {
+                return;
+            }
+            if poll(file.as_raw_fd(), POLLPRI, PATIENCE) & POLLPRI == 0 {
+                fail(format!(
+                    "no notice that {path} says {key} {value}, after {text:?}"
+                ));
+            }
+        }
+    }
+
+    /// Removes the group, whose last process may still be on its way out.
+    pub fn remove(&self) {
+        let removed = || match fs::remove_dir(&self.path) {
+            Ok(()) => true,
+            Err(err) if err.raw_os_error() == Some(EBUSY) => false,
+            Err(err) => fail(format!("rmdir {}: {err}", self.path)),
+        };
+        until(&format!("rmdir {}", self.path), removed);
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if self.path != ROOT && fs::exists(&self.path).unwrap_or(false) {
+            let _ = self.write("cgroup.kill", 1);
+            self.remove();
+        }
+    }
+}
+
+/// A child that is in `group` before it runs `child`.
+pub fn spawn_in(group: &Group, child: impl FnOnce() -> i32) -> sys::Pid {
+    let (read, write) = sys::pipe_pair();
+    let pid = sys::spawn(|| {
+        close(write);
+        let _ = sys::read_to_end(read);
+        child()
+    });
+    close(read);
+    group.set("cgroup.procs", pid);
+    close(write);
+    pid
+}

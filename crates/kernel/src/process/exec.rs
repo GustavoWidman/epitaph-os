@@ -42,14 +42,9 @@ pub fn execve(
     let thread = current.thread();
     let process = thread.process();
     end_other_threads(process, current.task());
-    // Under the lock of the search that opens a pidfd for a thread id, so
-    // that none comes to name the id the thread gives up.
-    process.with_threads(|_| {
-        if thread.tid() != process.pid() {
-            thread.tid.store(process.pid(), Ordering::Relaxed);
-            thread.finish_end();
-        }
-    });
+    if thread.tid() != process.pid() {
+        process.inherit_pid(thread);
+    }
 
     let old = thread.cred();
     let gained = old.changes_identity(&cred);

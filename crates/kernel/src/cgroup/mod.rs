@@ -1,0 +1,217 @@
+//! Control groups, cgroup v2: one hierarchy of groups of processes, which
+//! programs shape through the files of [`files`].
+//!
+//! The `cgroup` crate keeps the hierarchy and its rules. Each process keeps
+//! the number of its group ([`Membership`](crate::process::Membership)), and
+//! what is done to a group finds its members among all processes. A process
+//! that nobody put in a group is in the root, which counts nothing, so its
+//! forks and exits never come here.
+//!
+//! The hierarchy's lock comes before that of the process table and those of
+//! the threads of processes. No file is told of a change under it.
+
+pub mod files;
+
+use alloc::{string::String, sync::Arc, vec::Vec};
+use core::fmt::Write;
+
+use abi::{Errno, Signal};
+use cgroup::{Controllers, Effect, File, Start};
+use cred::Cred;
+use spin::Once;
+use vfs::{Access, OpenFile};
+
+use self::files::Dir;
+use crate::{
+    process::{
+        self,
+        signal::{self, SI_KERNEL},
+        Pid, Process,
+    },
+    sync::IrqSpinLock,
+};
+
+pub use cgroup::{Id, Members, ROOT};
+
+type Tree = cgroup::Tree<Arc<Dir>>;
+
+static TREE: Once<IrqSpinLock<Tree>> = Once::new();
+
+/// Runs `f` on the hierarchy, and then tells those who wait on the files
+/// that `f` changed.
+pub fn with_tree<R>(f: impl FnOnce(&mut Tree) -> R) -> R {
+    let tree = TREE.call_once(|| {
+        let root = Dir::new(ROOT, 0o555, 0, 0);
+        IrqSpinLock::new(Tree::new(root, Controllers::PIDS))
+    });
+    let (result, changed) = {
+        let mut tree = tree.lock();
+        let result = f(&mut tree);
+        (result, tree.take_changed())
+    };
+    for (dir, file) in changed {
+        dir.changed(file);
+    }
+    result
+}
+
+/// What `/proc/<pid>/cgroup` shows of `process`.
+pub fn path_of(process: &Process) -> Vec<u8> {
+    match process.membership().group() {
+        ROOT => b"/".to_vec(),
+        _ => with_tree(|tree| tree.path(process.membership().group())),
+    }
+}
+
+/// What `/proc/cgroups` shows: each controller, the hierarchy it is in and
+/// how many groups that has.
+pub fn controllers() -> String {
+    let (count, available) = with_tree(|tree| (tree.count(), tree.controllers(ROOT)));
+    let mut text = String::from("#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
+    for name in available.names() {
+        let _ = writeln!(text, "{name}\t0\t{count}\t1");
+    }
+    text
+}
+
+/// Every process in group `id` or below it. Call it with the hierarchy, so
+/// that none moves meanwhile.
+fn processes_within(tree: &Tree, id: Id) -> Vec<Arc<Process>> {
+    let mut found = Vec::new();
+    process::for_each(|process| {
+        let group = process.membership().group();
+        if group == id || group != ROOT && tree.is_within(group, id) {
+            found.push(process.clone());
+        }
+    });
+    found
+}
+
+/// The ids in `cgroup.procs`, or in `cgroup.threads`, of group `id`.
+fn members(id: Id, threads: bool) -> String {
+    let mut text = String::new();
+    process::for_each(|process| {
+        if process.membership().group() != id {
+            return;
+        }
+        process.with_threads(|tasks| {
+            if threads {
+                for thread in tasks.iter().filter_map(|task| task.user()) {
+                    let _ = writeln!(text, "{}", thread.tid());
+                }
+            } else if !tasks.is_empty() {
+                let _ = writeln!(text, "{}", process.pid());
+            }
+        });
+    });
+    text
+}
+
+/// What `file` of group `id` says.
+fn read(id: Id, file: File) -> Result<String, Errno> {
+    let text = with_tree(|tree| tree.read(id, file))?;
+    Ok(text.unwrap_or_else(|| members(id, file == File::Threads)))
+}
+
+/// Writes `data` to `file` of group `id`, which whoever has `cred` opened.
+fn write(id: Id, file: File, data: &[u8], cred: &Cred) -> Result<(), Errno> {
+    if matches!(file, File::Procs | File::Threads) {
+        return attach(id, data, cred, file == File::Threads);
+    }
+    let (effect, within) = with_tree(|tree| {
+        let effect = tree.write(id, file, data)?;
+        let mut within = Vec::new();
+        match effect {
+            Effect::Nothing => {}
+            Effect::Freeze => {
+                within = processes_within(tree, id);
+                within.retain(|process| process.membership().freeze(tree));
+            }
+            Effect::Kill => {
+                within = processes_within(tree, id);
+                within.retain(|process| process.membership().condemn(process.pid()));
+            }
+            Effect::Enabled(controllers) => {
+                for (_, child) in tree.children(id) {
+                    child.enabled(controllers);
+                }
+            }
+        }
+        Ok::<_, Errno>((effect, within))
+    })?;
+    for process in within {
+        if effect == Effect::Kill {
+            let _ = signal::send_process(&process, signal::info(Signal::SIGKILL, SI_KERNEL));
+        } else {
+            process.regroup();
+        }
+    }
+    Ok(())
+}
+
+/// Moves the process that `data` names, or one of its threads, to group
+/// `id`. Whoever opened the file, with `cred`, must be one who may move
+/// processes between the two groups: who may write the `cgroup.procs` of
+/// the nearest group above both.
+fn attach(id: Id, data: &[u8], cred: &Cred, thread: bool) -> Result<(), Errno> {
+    let process = with_tree(|tree| {
+        if tree.is_removed(id) {
+            return Err(Errno::ENODEV);
+        }
+        let process = named(cgroup::member(data)?)?;
+        let from = process.membership().group();
+        check_move(tree, from, id, cred)?;
+        // Threads of one process are in one group.
+        if thread && from != id {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        process.move_to(tree, id);
+        Ok(process)
+    })?;
+    process.regroup();
+    Ok(())
+}
+
+/// The process of thread `tid`, or the caller's for 0.
+fn named(tid: Pid) -> Result<Arc<Process>, Errno> {
+    if tid == 0 {
+        return Ok(process::current().process().clone());
+    }
+    process::find(tid)
+        .or_else(|| process::find_thread_end(tid).map(|(process, _)| process))
+        .ok_or(Errno::ESRCH)
+}
+
+/// Whether whoever has `cred` may put a process of group `from` in group
+/// `to`, and whether that may have any.
+fn check_move(tree: &Tree, from: Id, to: Id, cred: &Cred) -> Result<(), Errno> {
+    let above = tree.handle(tree.common(from, to));
+    above.permits_move(cred)?;
+    tree.check_host(to)
+}
+
+/// Makes sure that the caller may start a process in the group whose
+/// directory `file` has open, as `CLONE_INTO_CGROUP` asks, and keeps that
+/// group until [`cgroup::Tree::started`]. The caller is in group `from`;
+/// a new `thread` of it cannot be elsewhere.
+pub fn start_into(
+    tree: &mut Tree,
+    file: &OpenFile,
+    from: Id,
+    thread: bool,
+    cred: &Cred,
+) -> Result<Start, Errno> {
+    let dir = file.path().and_then(Dir::of).ok_or(Errno::EBADF)?;
+    if tree.is_removed(dir.id()) {
+        return Err(Errno::ENOENT);
+    }
+    dir.permits_move(cred)?;
+    check_move(tree, from, dir.id(), cred)?;
+    if thread && from != dir.id() {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    tree.start(dir.id())
+}
+
+/// The right that moving processes takes of a group's `cgroup.procs`.
+const MOVE: Access = Access::WRITE;

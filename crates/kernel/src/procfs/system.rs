@@ -9,7 +9,7 @@ use abi::Timespec;
 
 use super::{Entry, Table};
 use crate::{
-    block,
+    block, cgroup,
     fs::{self, devpts},
     inet, locks, mm, netdev, percpu,
     process::{self, pid::PID_MAX},
@@ -23,6 +23,7 @@ pub const VERSION: &str = "#1 SMP Epitaph";
 pub(super) static ROOT: Table = Table {
     id: 1,
     entries: &[
+        ("cgroups", Entry::File(cgroup::controllers)),
         ("cmdline", Entry::File(cmdline)),
         ("cpuinfo", Entry::File(cpuinfo)),
         ("diskstats", Entry::File(diskstats)),
@@ -293,7 +294,12 @@ fn cmdline() -> String {
 }
 
 fn filesystems() -> String {
-    String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tdevpts\nnodev\tramfs\nnodev\tsysfs\n\text4\n")
+    const NAMES: [&str; 7] = [
+        "tmpfs", "devtmpfs", "proc", "devpts", "ramfs", "sysfs", "cgroup2",
+    ];
+    let mut out: String = NAMES.map(|name| format!("nodev\t{name}\n")).concat();
+    out.push_str("\text4\n");
+    out
 }
 
 /// Every block device and its size in KiB.

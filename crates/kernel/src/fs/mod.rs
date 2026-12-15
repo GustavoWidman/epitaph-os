@@ -16,7 +16,7 @@ use vfs::{
     Inode, MountFlags, NewNode, NodeKind, Path, Vfs,
 };
 
-use crate::{block, dev, initrd, kprintln, procfs, sysfs, time};
+use crate::{block, cgroup, dev, initrd, kprintln, procfs, sysfs, time};
 
 static VFS: Once<Vfs> = Once::new();
 /// The one devtmpfs, which every `mount` of `devtmpfs` attaches again.
@@ -181,8 +181,8 @@ fn next_dev() -> Dev {
 }
 
 /// A filesystem of type `name` for `mount`: a new tmpfs, devpts or procfs,
-/// or the one devtmpfs or sysfs. A ramfs is a tmpfs, as nothing swaps.
-/// `ENODEV` for a type the kernel does not have.
+/// or the one devtmpfs, sysfs or cgroup2. A ramfs is a tmpfs, as nothing
+/// swaps. `ENODEV` for a type the kernel does not have.
 pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
     Ok(match name {
         b"tmpfs" => Tmpfs::new(next_dev(), Arc::new(WallClock), 0o1777),
@@ -190,6 +190,7 @@ pub fn filesystem(name: &[u8], options: &[u8]) -> vfs::Result<Arc<dyn FileSystem
         b"sysfs" => sysfs::SysFs::new(),
         b"devpts" => devpts::DevPts::new(next_dev(), options)?,
         b"proc" => procfs::ProcFs::new(),
+        b"cgroup2" => cgroup::files::filesystem(next_dev, options)?,
         b"devtmpfs" => DEVFS.get().ok_or(Errno::ENODEV)?.clone(),
         _ => return Err(Errno::ENODEV),
     })

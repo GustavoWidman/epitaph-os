@@ -405,7 +405,7 @@ fn wake(task: &Arc<Task>) {
     sched::interrupt(task);
 }
 
-fn wake_all(process: &Process) {
+pub(super) fn wake_all(process: &Process) {
     process.with_threads(|threads| threads.iter().for_each(wake));
 }
 
@@ -468,7 +468,7 @@ fn notify_parent_of_stop(child: &Process, code: i32, signal: Signal) {
 }
 
 /// Whether the calling thread has something that must interrupt a wait:
-/// a signal it does not block, a stop, or an exit.
+/// a signal it does not block, a stop, a freeze, or an exit.
 pub fn pending() -> bool {
     let current = current();
     let thread = current.thread();
@@ -479,7 +479,7 @@ pub fn pending() -> bool {
         return true;
     }
     let process = thread.process();
-    if !matches!(process.life(), Life::Running) {
+    if !matches!(process.life(), Life::Running) || process.membership().freezing() {
         return true;
     }
     let (mask, own) = thread.with_signals(|signals| (signals.mask, signals.pending.set()));
@@ -576,10 +576,22 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
         match process.life() {
             Life::Exiting(status) => return Outcome::ExitThread(status),
             Life::Stopped(_) => {
-                wait_while_stopped(process);
+                wait_while_stopped(thread);
                 continue;
             }
             Life::Running | Life::Zombie(_) => {}
+        }
+        if process.membership().freezing() {
+            // Signals wait for the thaw, but for one that ends the process
+            // and takes no time to.
+            if let Some(signal) = deadly(thread) {
+                return Outcome::ExitGroup(super::ExitStatus::Killed {
+                    signal,
+                    core: false,
+                });
+            }
+            wait_while_frozen(thread);
+            continue;
         }
         let mask = thread.with_signals(|signals| signals.mask);
         let taken = thread
@@ -593,7 +605,7 @@ fn take_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) -> Outcome 
             Action::Ignore => {}
             Action::Stop => {
                 if signal == Signal::SIGSTOP || !orphaned(process.group().pgid) {
-                    stop(process, current.task(), signal);
+                    stop(thread, current.task(), signal);
                 }
             }
             Action::Terminate { core } => {
@@ -774,7 +786,8 @@ pub fn valid_altstack(stack: SigaltStack) -> Option<SigaltStack> {
 }
 
 /// Stops the process with `signal` and sleeps until it continues.
-fn stop(process: &Arc<Process>, caller: &Arc<Task>, signal: Signal) {
+fn stop(thread: &Thread, caller: &Arc<Task>, signal: Signal) {
+    let process = thread.process();
     {
         let mut state = process.state.lock();
         if state.life != Life::Running {
@@ -785,13 +798,43 @@ fn stop(process: &Arc<Process>, caller: &Arc<Task>, signal: Signal) {
     }
     wake_others(process, caller);
     notify_parent_of_stop(process, CLD_STOPPED, signal);
-    wait_while_stopped(process);
+    wait_while_stopped(thread);
 }
 
-fn wait_while_stopped(process: &Process) {
-    process
-        .resumed
-        .wait_until(|| (!matches!(process.life(), Life::Stopped(_))).then_some(()));
+fn wait_while_stopped(thread: &Thread) {
+    let process = thread.process();
+    let resumed = || (!matches!(process.life(), Life::Stopped(_))).then_some(());
+    thread.while_resting(|| process.resumed.wait_until(resumed));
+}
+
+/// Waits for the thaw of the thread's control group, or for the end.
+fn wait_while_frozen(thread: &Thread) {
+    let process = thread.process();
+    let goes_on = || {
+        let ends = thread
+            .exit_requested
+            .load(core::sync::atomic::Ordering::Acquire)
+            || process.life() != Life::Running
+            || deadly(thread).is_some();
+        (ends || !process.membership().freezing()).then_some(())
+    };
+    thread.while_resting(|| process.resumed.wait_until(goes_on));
+}
+
+/// The pending signal that ends the process the moment `thread`, which is
+/// the caller, takes it: one without a handler, and without a core dump to
+/// write first.
+fn deadly(thread: &Thread) -> Option<Signal> {
+    let (mask, own) = thread.with_signals(|signals| (signals.mask, signals.pending.set()));
+    let set = (own | thread.process().pending.lock().set()) & !mask;
+    if set == 0 {
+        return None;
+    }
+    let handlers = thread.process().signal_handlers();
+    (1..=NSIG as u32).map(Signal).find(|&signal| {
+        set & bit(signal) != 0
+            && matches!(action(&handlers, signal), Action::Terminate { core: false })
+    })
 }
 
 /// Whether process group `pgid` is orphaned: no member has a parent in

@@ -3,6 +3,7 @@
 use std::fmt::Display;
 
 pub mod bench;
+pub mod groups;
 pub mod identity;
 pub mod netlink;
 pub mod packet;

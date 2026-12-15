@@ -1,5 +1,6 @@
 #!/bin/sh
 mount -t proc proc /proc
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
 ln -s /proc/self/fd /dev/fd
