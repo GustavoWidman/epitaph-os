@@ -6,4 +6,6 @@ grep -q '^proc /proc proc ' /proc/mounts || { echo "/proc/mounts does not list /
 grep -q 'nodev	proc$' /proc/filesystems || { echo "/proc/filesystems does not list proc" >&2; exit 1; }
 [ "$(cat /proc/sys/kernel/ostype)" = Linux ] || { echo "/proc/sys/kernel/ostype is not Linux" >&2; exit 1; }
 [ "$(cat /proc/sys/kernel/osrelease)" = "$(uname -r)" ] || { echo "/proc/sys/kernel/osrelease differs from uname -r" >&2; exit 1; }
+twice=$(find /proc/sys -exec stat -c %i {} + | sort | uniq -d)
+[ -z "$twice" ] || { echo "two files under /proc/sys have inode $twice" >&2; exit 1; }
 ls /proc | grep -qx 1 || { echo "ls /proc does not list pid 1" >&2; exit 1; }

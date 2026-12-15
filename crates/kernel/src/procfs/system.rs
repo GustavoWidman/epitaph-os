@@ -116,7 +116,7 @@ static SYS_FS: Table = Table {
 };
 
 static SYS_FS_INOTIFY: Table = Table {
-    id: 11,
+    id: 13,
     entries: &[
         (
             "max_queued_events",
@@ -167,7 +167,7 @@ static SYS_KERNEL: Table = Table {
 };
 
 static SYS_KERNEL_PTY: Table = Table {
-    id: 10,
+    id: 14,
     entries: &[
         ("max", Entry::File(|| line(devpts::MAX.into()))),
         ("nr", Entry::File(|| line(devpts::count().into()))),
