@@ -1,0 +1,117 @@
+//! [`PageSet`] and [`PageMap`] against the standard containers they stand
+//! in for, over ranges that cross their nodes' edges.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use vfs::{PageMap, PageSet};
+
+/// Small deterministic pseudo-random numbers (xorshift).
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit
+    }
+}
+
+fn pages(set: &PageSet) -> Vec<u64> {
+    set.runs(0..u64::MAX).flatten().collect()
+}
+
+#[test]
+fn a_set_holds_what_was_inserted() {
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let (mut set, mut model) = (PageSet::new(), BTreeSet::new());
+    for _ in 0..4000 {
+        let start = random.below(400);
+        let range = start..start + random.below(150);
+        if random.below(2) == 0 {
+            let added = range.clone().filter(|&index| model.insert(index)).count();
+            assert_eq!(set.insert(range), added);
+        } else {
+            let removed = range.clone().filter(|index| model.remove(index)).count();
+            assert_eq!(set.remove(range), removed);
+        }
+        assert_eq!(set.len(), model.len());
+        assert_eq!(set.is_empty(), model.is_empty());
+        assert!(pages(&set).iter().eq(&model));
+        let index = random.below(600);
+        assert_eq!(set.contains(index), model.contains(&index));
+    }
+}
+
+#[test]
+fn runs_join_across_words_and_stop_at_the_range() {
+    let mut set = PageSet::new();
+    set.insert(60..200);
+    set.insert(201..202);
+    set.insert(1 << 40..(1 << 40) + 3);
+    let runs = |range| set.runs(range).collect::<Vec<_>>();
+    assert_eq!(
+        runs(0..u64::MAX),
+        [60..200, 201..202, 1 << 40..(1 << 40) + 3]
+    );
+    assert_eq!(runs(64..128), [64..128]);
+    assert_eq!(runs(199..202), [199..200, 201..202]);
+    assert_eq!(runs(200..201), []);
+    assert_eq!(runs(5..5), []);
+}
+
+#[test]
+fn a_set_empties_over_an_open_range() {
+    let mut set = PageSet::new();
+    set.insert(3..5);
+    set.insert(1 << 40..(1 << 40) + 100);
+    assert_eq!(set.remove(4..u64::MAX), 101);
+    assert_eq!(pages(&set), [3]);
+    assert_eq!(set.remove(0..u64::MAX), 1);
+    assert_eq!(set, PageSet::new());
+}
+
+#[test]
+fn a_union_counts_shared_pages_once() {
+    let (mut one, mut other) = (PageSet::new(), PageSet::new());
+    one.insert(0..70);
+    other.insert(60..130);
+    one.union(&other);
+    assert_eq!(one.len(), 130);
+    assert_eq!(one.runs(0..u64::MAX).collect::<Vec<_>>(), [0..130]);
+}
+
+#[test]
+fn a_map_holds_what_was_inserted() {
+    let mut random = Random(0x2545_f491_4f6c_dd1d);
+    let (mut map, mut model) = (PageMap::new(), BTreeMap::new());
+    for round in 0..20_000 {
+        let index = random.below(300);
+        match random.below(8) {
+            0..=4 => {
+                let vacant = !model.contains_key(&index);
+                model.entry(index).or_insert(round);
+                assert_eq!(map.insert(index, round), vacant);
+            }
+            5 | 6 => assert_eq!(map.remove(index), model.remove(&index)),
+            _ => {
+                let range = index..index + random.below(60);
+                let keep = |index: u64| index % 3 == round % 3;
+                model.retain(|index, _| !range.contains(index) || keep(*index));
+                map.retain(range, |index, _| keep(index));
+            }
+        }
+        assert_eq!(map.get(index), model.get(&index));
+        assert_eq!(map.get_mut(index), model.get_mut(&index));
+        assert_eq!(map.len(), model.len());
+        let range = index..index + random.below(60);
+        assert!(map
+            .range(range.clone())
+            .eq(model.range(range).map(|(&index, value)| (index, value))));
+    }
+    assert!(map
+        .range(0..u64::MAX)
+        .eq(model.iter().map(|(&index, value)| (index, value))));
+    map.retain(0..u64::MAX, |_, _| false);
+    assert!(map.is_empty());
+}

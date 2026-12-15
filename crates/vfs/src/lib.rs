@@ -21,6 +21,7 @@ mod file;
 mod initramfs;
 mod inode;
 mod page;
+mod page_index;
 mod path;
 pub mod tmpfs;
 mod vfs;
@@ -40,6 +41,7 @@ pub use self::inode::{
     RenameMode, SetAttr, TimeSet, WriteAt, S_ISGID, S_ISUID, S_ISVTX, XATTR_CREATE, XATTR_REPLACE,
 };
 pub use self::page::{Page, PAGE_SIZE};
+pub use self::page_index::{PageMap, PageSet};
 pub use self::path::{FsContext, Path};
 pub use self::vfs::{Caller, Vfs, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 

@@ -1,0 +1,259 @@
+//! Containers keyed by a page's index in a file: a set of pages and a map
+//! from pages to values, both made for runs of neighbouring pages.
+//!
+//! A file is written and read in runs, so both keep neighbours together: a
+//! tree node stands for 64 pages of a set and 16 of a map, and walking a run
+//! searches the tree once per node instead of once per page.
+
+use alloc::{boxed::Box, collections::BTreeMap};
+use core::ops::Range;
+
+const WORD: u64 = u64::BITS as u64;
+
+/// A set of page indexes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageSet {
+    /// One bit per page, 64 pages to a word; no word is zero.
+    words: BTreeMap<u64, u64>,
+    len: usize,
+}
+
+impl PageSet {
+    pub const fn new() -> PageSet {
+        PageSet {
+            words: BTreeMap::new(),
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn contains(&self, index: u64) -> bool {
+        self.words
+            .get(&(index / WORD))
+            .is_some_and(|word| word >> (index % WORD) & 1 == 1)
+    }
+
+    /// Adds the pages of `range`; returns how many were not in the set.
+    pub fn insert(&mut self, range: Range<u64>) -> usize {
+        let mut added = 0;
+        let mut at = range.start;
+        while at < range.end {
+            let (key, mask, next) = word_part(at, range.end);
+            let word = self.words.entry(key).or_insert(0);
+            added += (mask & !*word).count_ones() as usize;
+            *word |= mask;
+            at = next;
+        }
+        self.len += added;
+        added
+    }
+
+    /// Takes the pages of `range` out; returns how many were in the set.
+    /// Allocates nothing.
+    pub fn remove(&mut self, range: Range<u64>) -> usize {
+        let mut removed = 0;
+        let mut at = range.start;
+        while at < range.end {
+            // The next word the set has, so an open-ended range is cheap.
+            let Some((&key, _)) = self.words.range(at / WORD..).next() else {
+                break;
+            };
+            at = at.max(key * WORD);
+            if at >= range.end {
+                break;
+            }
+            let (key, mask, next) = word_part(at, range.end);
+            if let Some(word) = self.words.get_mut(&key) {
+                removed += (mask & *word).count_ones() as usize;
+                *word &= !mask;
+                if *word == 0 {
+                    self.words.remove(&key);
+                }
+            }
+            at = next;
+        }
+        self.len -= removed;
+        removed
+    }
+
+    /// Adds every page of `other`.
+    pub fn union(&mut self, other: &PageSet) {
+        for (&key, &bits) in &other.words {
+            let word = self.words.entry(key).or_insert(0);
+            self.len += (bits & !*word).count_ones() as usize;
+            *word |= bits;
+        }
+    }
+
+    /// The runs of consecutive pages of the set inside `range`, in order.
+    pub fn runs(&self, range: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+        let mut at = range.start;
+        core::iter::from_fn(move || {
+            let start = self.first(at).filter(|&start| start < range.end)?;
+            let end = self.first_absent(start).min(range.end);
+            at = end;
+            Some(start..end)
+        })
+    }
+
+    /// The first page of the set at `from` or after it.
+    fn first(&self, from: u64) -> Option<u64> {
+        let key = from / WORD;
+        self.words.range(key..).find_map(|(&at, &word)| {
+            let bits = match at == key {
+                true => word & (u64::MAX << (from % WORD)),
+                false => word,
+            };
+            (bits != 0).then(|| at * WORD + u64::from(bits.trailing_zeros()))
+        })
+    }
+
+    /// The first page at `from` or after it that is not in the set.
+    fn first_absent(&self, from: u64) -> u64 {
+        let mut key = from / WORD;
+        let mut skip = from % WORD;
+        for (&at, &word) in self.words.range(key..) {
+            let free = !word & (u64::MAX << skip);
+            if at != key {
+                break;
+            }
+            if free != 0 {
+                return key * WORD + u64::from(free.trailing_zeros());
+            }
+            key += 1;
+            skip = 0;
+        }
+        key * WORD + skip
+    }
+}
+
+/// The word `at` falls in, its bits from `at` up to `end`, and where the
+/// next word starts.
+fn word_part(at: u64, end: u64) -> (u64, u64, u64) {
+    let key = at / WORD;
+    let next = ((key + 1) * WORD).min(end);
+    let count = next - at;
+    let mask = (u64::MAX >> (WORD - count)) << (at % WORD);
+    (key, mask, next)
+}
+
+/// How many pages one node of a [`PageMap`] stands for.
+const CHUNK: usize = 16;
+
+type Chunk<T> = [Option<T>; CHUNK];
+
+/// A map from page indexes to values.
+#[derive(Debug)]
+pub struct PageMap<T> {
+    /// No chunk is empty.
+    chunks: BTreeMap<u64, Box<Chunk<T>>>,
+    len: usize,
+}
+
+impl<T> Default for PageMap<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The chunk `index` falls in, and its place there.
+fn place(index: u64) -> (u64, usize) {
+    (index / CHUNK as u64, (index % CHUNK as u64) as usize)
+}
+
+impl<T> PageMap<T> {
+    pub const fn new() -> PageMap<T> {
+        PageMap {
+            chunks: BTreeMap::new(),
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(&self, index: u64) -> Option<&T> {
+        let (key, at) = place(index);
+        self.chunks.get(&key)?[at].as_ref()
+    }
+
+    pub fn get_mut(&mut self, index: u64) -> Option<&mut T> {
+        let (key, at) = place(index);
+        self.chunks.get_mut(&key)?[at].as_mut()
+    }
+
+    /// Puts `value` at `index` unless a value is there; returns whether it
+    /// did.
+    pub fn insert(&mut self, index: u64, value: T) -> bool {
+        let (key, at) = place(index);
+        let chunk = self
+            .chunks
+            .entry(key)
+            .or_insert_with(|| Box::new([const { None }; CHUNK]));
+        if chunk[at].is_some() {
+            return false;
+        }
+        chunk[at] = Some(value);
+        self.len += 1;
+        true
+    }
+
+    /// Takes the value at `index` out. Allocates nothing.
+    pub fn remove(&mut self, index: u64) -> Option<T> {
+        let (key, at) = place(index);
+        let chunk = self.chunks.get_mut(&key)?;
+        let value = chunk[at].take()?;
+        if chunk.iter().all(Option::is_none) {
+            self.chunks.remove(&key);
+        }
+        self.len -= 1;
+        Some(value)
+    }
+
+    /// The values at the indexes of `range`, in order.
+    pub fn range(&self, range: Range<u64>) -> impl Iterator<Item = (u64, &T)> {
+        let chunks = range.start / CHUNK as u64..range.end.div_ceil(CHUNK as u64);
+        let chunks = chunks.start..chunks.end.max(chunks.start);
+        self.chunks
+            .range(chunks)
+            .flat_map(|(&key, chunk)| (key * CHUNK as u64..).zip(chunk.iter()))
+            .filter(move |(index, _)| range.contains(index))
+            .filter_map(|(index, slot)| Some((index, slot.as_ref()?)))
+    }
+
+    /// Drops the values at the indexes of `range` that `keep` refuses.
+    pub fn retain(&mut self, range: Range<u64>, mut keep: impl FnMut(u64, &mut T) -> bool) {
+        let mut next = range.start / CHUNK as u64;
+        while let Some((&key, chunk)) = self.chunks.range_mut(next..).next() {
+            let first = key * CHUNK as u64;
+            if first >= range.end {
+                break;
+            }
+            for (index, slot) in (first..).zip(chunk.iter_mut()) {
+                if !range.contains(&index) {
+                    continue;
+                }
+                if slot.as_mut().is_some_and(|value| !keep(index, value)) {
+                    *slot = None;
+                    self.len -= 1;
+                }
+            }
+            if chunk.iter().all(Option::is_none) {
+                self.chunks.remove(&key);
+            }
+            next = key + 1;
+        }
+    }
+}

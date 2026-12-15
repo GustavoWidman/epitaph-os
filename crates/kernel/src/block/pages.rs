@@ -10,14 +10,14 @@
 //! last passed it is spared once, and a page nobody else holds or maps is
 //! dropped.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::{
     ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use abi::Errno;
-use vfs::Page;
+use vfs::{Page, PageMap};
 
 use super::{cache::page_address, Completion};
 use crate::{
@@ -40,7 +40,7 @@ pub enum Lookup {
 }
 
 pub struct Pages {
-    slots: IrqSpinLock<BTreeMap<u64, Slot>>,
+    slots: IrqSpinLock<PageMap<Slot>>,
     /// Where reclaim's sweep goes on from.
     hand: AtomicU64,
 }
@@ -54,7 +54,7 @@ impl Default for Pages {
 impl Pages {
     pub const fn new() -> Pages {
         Pages {
-            slots: IrqSpinLock::new(BTreeMap::new()),
+            slots: IrqSpinLock::new(PageMap::new()),
             hand: AtomicU64::new(0),
         }
     }
@@ -88,7 +88,7 @@ impl Pages {
     /// Hands `visit` every ready page in `range`, in order, under the lock.
     pub fn each_ready(&self, range: Range<u64>, visit: &mut dyn FnMut(u64, &Page)) {
         let slots = self.slots.lock();
-        for (&index, slot) in slots.range(range) {
+        for (index, slot) in slots.range(range) {
             match slot {
                 Slot::Ready(page, _) => visit(index, page),
                 Slot::Loading(page, done) if done.succeeded() => visit(index, page),
@@ -100,23 +100,14 @@ impl Pages {
     /// Claims the empty slot at `index` for `page`, which `done` reads;
     /// `false` if the slot is taken.
     pub fn begin(&self, index: u64, page: &Arc<Page>, done: &Arc<Completion>) -> bool {
-        let mut slots = self.slots.lock();
-        if slots.contains_key(&index) {
-            return false;
-        }
-        slots.insert(index, Slot::Loading(page.clone(), done.clone()));
-        true
+        let slot = Slot::Loading(page.clone(), done.clone());
+        self.slots.lock().insert(index, slot)
     }
 
     /// Puts `page`, which needs no read, in the empty slot at `index`;
     /// `false` if the slot is taken.
     pub fn insert(&self, index: u64, page: Arc<Page>) -> bool {
-        let mut slots = self.slots.lock();
-        if slots.contains_key(&index) {
-            return false;
-        }
-        slots.insert(index, Slot::Ready(page, true));
-        true
+        self.slots.lock().insert(index, Slot::Ready(page, true))
     }
 
     /// Whether the cache holds any page of `range`, ready or being read.
@@ -146,9 +137,9 @@ impl Pages {
     /// Gives up a slot [`Pages::begin`] claimed but no read stands behind.
     pub fn abandon(&self, index: u64, done: &Arc<Completion>) {
         let mut slots = self.slots.lock();
-        if let Some(Slot::Loading(_, loading)) = slots.get(&index) {
+        if let Some(Slot::Loading(_, loading)) = slots.get(index) {
             if Arc::ptr_eq(loading, done) {
-                slots.remove(&index);
+                slots.remove(index);
             }
         }
     }
@@ -168,7 +159,7 @@ impl Pages {
     /// Drops the ready pages no one else holds, and returns how many.
     pub fn drop_unused(&self) -> usize {
         let mut dropped = 0;
-        self.slots.lock().retain(|_, slot| {
+        self.slots.lock().retain(0..u64::MAX, |_, slot| {
             let unused = match slot {
                 Slot::Ready(page, _) => Arc::strong_count(page) == 1,
                 // A page read ahead that no one asked for: once its read
@@ -183,15 +174,9 @@ impl Pages {
 
     /// Drops the ready pages in `range`, so the next read goes to the disk.
     pub fn forget(&self, range: Range<u64>) {
-        let mut slots = self.slots.lock();
-        let ready: Vec<u64> = slots
-            .range(range)
-            .filter(|(_, slot)| matches!(slot, Slot::Ready(..)))
-            .map(|(&index, _)| index)
-            .collect();
-        for index in ready {
-            slots.remove(&index);
-        }
+        self.slots
+            .lock()
+            .retain(range, |_, slot| matches!(slot, Slot::Loading(..)));
     }
 
     /// Drops every page in `range`, ready or being read, whoever else
@@ -206,10 +191,7 @@ impl Pages {
                     _ => None,
                 });
                 if loading.is_none() {
-                    let doomed: Vec<u64> = slots.range(range.clone()).map(|(&i, _)| i).collect();
-                    for index in doomed {
-                        slots.remove(&index);
-                    }
+                    slots.retain(range, |_, _| false);
                     return;
                 }
                 loading
@@ -239,22 +221,22 @@ impl Pages {
         while dropped < want && visits > 0 {
             visits -= 1;
             let Some(index) = slots
-                .range(cursor..)
+                .range(cursor..u64::MAX)
                 .next()
-                .or_else(|| slots.iter().next())
-                .map(|(&index, _)| index)
+                .or_else(|| slots.range(0..u64::MAX).next())
+                .map(|(index, _)| index)
             else {
                 break;
             };
             cursor = index + 1;
-            let Some(Slot::Ready(page, used)) = slots.get_mut(&index) else {
+            let Some(Slot::Ready(page, used)) = slots.get_mut(index) else {
                 continue;
             };
             if core::mem::take(used) {
                 continue;
             }
             if Arc::strong_count(page) == 1 && !mapped(page) && !keep(index) {
-                slots.remove(&index);
+                slots.remove(index);
                 dropped += 1;
             }
         }
@@ -273,21 +255,22 @@ impl Pages {
 
 /// The slot at `index` once a finished read in it has settled: ready, or
 /// gone if the read failed.
-fn settled(slots: &mut BTreeMap<u64, Slot>, index: u64) -> Option<&mut Slot> {
-    if let Some(Slot::Loading(page, done)) = slots.get(&index) {
+fn settled(slots: &mut PageMap<Slot>, index: u64) -> Option<&mut Slot> {
+    let failed = match slots.get_mut(index)? {
+        Slot::Loading(_, done) => done.is_done() && !done.succeeded(),
+        Slot::Ready(..) => false,
+    };
+    if failed {
+        slots.remove(index);
+        return None;
+    }
+    let slot = slots.get_mut(index)?;
+    if let Slot::Loading(page, done) = slot {
         if done.is_done() {
-            match done.succeeded() {
-                true => {
-                    let page = page.clone();
-                    slots.insert(index, Slot::Ready(page, true));
-                }
-                false => {
-                    slots.remove(&index);
-                }
-            }
+            *slot = Slot::Ready(page.clone(), true);
         }
     }
-    slots.get_mut(&index)
+    Some(slot)
 }
 
 /// Whether a user mapping holds the frame of `page` besides the cache.
