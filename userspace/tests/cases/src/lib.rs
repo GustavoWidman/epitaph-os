@@ -16,6 +16,7 @@ pub mod landlock;
 pub mod memory;
 pub mod namespaces;
 pub mod netlink;
+pub mod overlays;
 pub mod packet;
 pub mod pty;
 pub mod raw;

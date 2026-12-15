@@ -103,6 +103,7 @@ numbers! {
     landlock_add_rule 445 445
     landlock_create_ruleset 444 444
     landlock_restrict_self 446 446
+    lgetxattr 192 9
     linkat 265 37
     listen 50 201
     listmount 458 458
@@ -305,6 +306,7 @@ pub const ESPIPE: i32 = 29;
 pub const EROFS: i32 = 30;
 pub const ERANGE: i32 = 34;
 pub const ENOSYS: i32 = 38;
+pub const ENOTEMPTY: i32 = 39;
 pub const ELOOP: i32 = 40;
 pub const ENOMSG: i32 = 42;
 pub const EIDRM: i32 = 43;

@@ -14,8 +14,8 @@ use crate::utils::{path_as_str, required_env};
 /// of virtio, the drivers of every disk a test boots from and ext4; and for
 /// the network boot, which boots the same initramfs, the virtio network
 /// driver and the packet sockets DHCP uses; and for the store boot the
-/// pairs of interfaces containers use.
-pub(crate) const DISK: [&str; 9] = [
+/// pairs of interfaces and the overlays containers use.
+pub(crate) const DISK: [&str; 10] = [
     "virtio_pci",
     "virtio_blk",
     "virtio_scsi",
@@ -25,10 +25,11 @@ pub(crate) const DISK: [&str; 9] = [
     "virtio_net",
     "af_packet",
     "veth",
+    "overlay",
 ];
 /// What the user boot loads: the packet sockets and the pairs of interfaces
-/// its tests open.
-pub(crate) const USER: [&str; 2] = ["af_packet", "veth"];
+/// its tests open, and the overlays they mount.
+pub(crate) const USER: [&str; 3] = ["af_packet", "veth", "overlay"];
 
 /// Fetches the modules of the Linux kernel of `target` and returns those
 /// that load `wanted`, decompressed, as `(file name, contents)`, named so
