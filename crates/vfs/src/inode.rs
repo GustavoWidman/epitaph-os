@@ -207,6 +207,13 @@ pub trait Inode: Any + Send + Sync {
         false
     }
 
+    /// Asked of the calling thread when it opens the file, after the
+    /// permission checks, for a file that keeps more to itself than its
+    /// permission bits say.
+    fn check_open(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether running the file may give privileges: it is set-user-ID or
     /// set-group-ID, or has file capabilities. Asked at every write.
     fn privileged(&self) -> bool {

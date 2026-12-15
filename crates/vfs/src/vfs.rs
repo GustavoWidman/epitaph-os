@@ -342,6 +342,7 @@ impl Vfs {
                 wanted = wanted | Access::WRITE;
             }
             target.access(caller.cred, wanted)?;
+            target.inode().check_open()?;
         }
         if flags.contains(OpenFlags::O_NOATIME) && !meta.owned_by(caller.cred) {
             return Err(Errno::EPERM);

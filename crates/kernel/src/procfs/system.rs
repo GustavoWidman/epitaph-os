@@ -12,13 +12,12 @@ use super::{Entry, Table};
 use crate::{
     block, fs, inet, mm, percpu,
     process::{self, current},
-    random, sched, time,
+    random, sched, time, uts,
 };
 
 /// The release `uname` reports.
 pub const RELEASE: &str = "6.18.0-epitaph";
 pub const VERSION: &str = "#1 SMP Epitaph";
-pub const HOSTNAME: &str = "epitaph";
 
 pub(super) static ROOT: Table = Table {
     id: 1,
@@ -83,8 +82,14 @@ static SYS_KERNEL: Table = Table {
     id: 4,
     entries: &[
         ("cap_last_cap", Entry::File(|| line(40))),
-        ("domainname", Entry::File(|| text("(none)"))),
-        ("hostname", Entry::File(|| text(HOSTNAME))),
+        (
+            "domainname",
+            Entry::Control(|| uts::DOMAIN.line(), |text| uts::DOMAIN.set_line(text)),
+        ),
+        (
+            "hostname",
+            Entry::Control(|| uts::HOST.line(), |text| uts::HOST.set_line(text)),
+        ),
         ("ngroups_max", Entry::File(|| line(65536))),
         ("osrelease", Entry::File(|| text(RELEASE))),
         ("ostype", Entry::File(|| text("Linux"))),

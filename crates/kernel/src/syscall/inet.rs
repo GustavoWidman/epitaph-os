@@ -682,6 +682,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 }
             }
             name => match SocketOption(name) {
+                SocketOption::SO_SNDBUFFORCE | SocketOption::SO_RCVBUFFORCE
+                    if !capable(Capability::NetAdmin) =>
+                {
+                    return Err(Errno::EPERM);
+                }
                 SocketOption::SO_SNDBUF | SocketOption::SO_SNDBUFFORCE => {
                     let force = SocketOption(name) == SocketOption::SO_SNDBUFFORCE;
                     let size = buffer_size(read_int(value, length)?, force, 4608);

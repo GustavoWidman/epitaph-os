@@ -4,6 +4,7 @@ use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::fmt::Write;
 
 use abi::{Errno, Signal};
+use cred::Capability;
 use vfs::{FdTable, Result};
 
 use super::{Dir, File as ProcFile, Link as ProcLink, Node};
@@ -12,7 +13,7 @@ use crate::{
         user::{Backing, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
     },
-    process::{self, current, Life, Mm, Pid, Process, Thread},
+    process::{self, capable, current, Life, Mm, Pid, Process, Thread},
     sched::Task,
 };
 
@@ -86,6 +87,30 @@ fn with_thread<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> R
     f(&process, thread)
 }
 
+/// [`with_thread`], for what a process shows only to who may look into
+/// it. The rest of the system asks again at every use, as the process may
+/// have become someone else's since.
+fn inspect<R>(pid: Pid, f: impl FnOnce(&Process, &Thread) -> Result<R>) -> Result<R> {
+    with_thread(pid, |process, thread| {
+        process.check_inspect()?;
+        f(process, thread)
+    })
+}
+
+/// Whether the caller may open `file` of process `pid`. One that measures
+/// the whole system may read every memory map.
+pub(super) fn check_open(pid: Pid, file: File) -> Result<()> {
+    match file {
+        File::Environ | File::Maps
+            if capable(Capability::Perfmon) || capable(Capability::SysAdmin) =>
+        {
+            Ok(())
+        }
+        File::Environ | File::Maps => process(pid)?.check_inspect(),
+        _ => Ok(()),
+    }
+}
+
 fn mm(pid: Pid) -> Result<Arc<Mm>> {
     with_thread(pid, |_, thread| thread.live_mm().ok_or(Errno::ENOENT))
 }
@@ -101,7 +126,7 @@ fn caller_root() -> vfs::Path {
 
 pub(super) fn readlink(pid: Pid, link: Link) -> Result<Vec<u8>> {
     let root = caller_root();
-    let target = with_thread(pid, |_, thread| {
+    let target = inspect(pid, |_, thread| {
         match link {
             Link::Cwd => thread.live_fs().map(|fs| fs.cwd()),
             Link::Root => thread.live_fs().map(|fs| fs.root()),
@@ -123,7 +148,8 @@ fn path_name(path: &vfs::Path, root: &vfs::Path) -> Vec<u8> {
 }
 
 pub(super) fn fd_target(pid: Pid, fd: i32) -> Result<Vec<u8>> {
-    let file = files(pid)?.get(fd).map_err(|_| Errno::ENOENT)?;
+    let files = inspect(pid, |_, thread| thread.live_files().ok_or(Errno::ENOENT))?;
+    let file = files.get(fd).map_err(|_| Errno::ENOENT)?;
     Ok(match file.path() {
         Some(path) => path_name(path, &caller_root()),
         None => file.anonymous_name(),
@@ -137,6 +163,7 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             Ok(user_bytes(&mm, |image| image.args.clone()))
         }
         File::Environ => {
+            check_open(pid, file)?;
             let mm = mm(pid)?;
             Ok(user_bytes(&mm, |image| image.env.clone()))
         }
@@ -145,7 +172,9 @@ pub(super) fn read(pid: Pid, file: File) -> Result<Vec<u8>> {
             comm.push(b'\n');
             Ok(comm)
         }),
-        File::Maps => maps(pid).map(String::into_bytes),
+        File::Maps => check_open(pid, file)
+            .and_then(|()| maps(pid))
+            .map(String::into_bytes),
         File::Stat => stat(pid).map(String::into_bytes),
         File::Statm => {
             let (size, resident) = memory_pages(&*mm(pid)?);
@@ -268,7 +297,11 @@ fn stat(pid: Pid) -> Result<String> {
         let comm = String::from_utf8_lossy(&thread.comm()).into_owned();
         let mm = thread.live_mm().ok_or(Errno::ENOENT)?;
         let (size, resident) = memory_pages(&mm);
-        let (args, env) = mm.with(|space| (space.image().args.clone(), space.image().env.clone()));
+        // Where a process keeps things is not for everyone to know.
+        let (args, env) = match process.check_inspect() {
+            Ok(()) => mm.with(|space| (space.image().args.clone(), space.image().env.clone())),
+            Err(_) => (0..0, 0..0),
+        };
         let exit_signal = Signal::SIGCHLD.0;
         let mut out = format!(
             "{pid} ({comm}) {} {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {} {resident}",

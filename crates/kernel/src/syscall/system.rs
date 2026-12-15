@@ -2,8 +2,13 @@
 
 use abi::{Errno, Personality, Pod, Sysinfo, Utsname};
 
+use ::cred::Capability;
+
 use super::Result;
-use crate::{mm, process, procfs, random, time, uaccess};
+use crate::{
+    mm, process, procfs, random, time, uaccess,
+    uts::{self, Name},
+};
 
 const GRND_NONBLOCK: u32 = 1;
 const GRND_RANDOM: u32 = 2;
@@ -24,13 +29,24 @@ pub fn uname(personality: Personality, buf: u64) -> Result {
     };
     let name = Utsname {
         sysname: field(b"Linux"),
-        nodename: field(procfs::HOSTNAME.as_bytes()),
+        nodename: field(&uts::HOST.get()),
         release: field(procfs::RELEASE.as_bytes()),
         version: field(procfs::VERSION.as_bytes()),
         machine: field(machine),
-        domainname: field(b"(none)"),
+        domainname: field(&uts::DOMAIN.get()),
     };
     uaccess::write(buf, &name)?;
+    Ok(0)
+}
+
+/// `sethostname` and `setdomainname`, with `CAP_SYS_ADMIN`.
+pub fn set_name(name: &Name, text: u64, len: i32) -> Result {
+    process::require(Capability::SysAdmin)?;
+    let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
+    if len > uts::NAME_MAX {
+        return Err(Errno::EINVAL);
+    }
+    name.set(&uaccess::read_vec(text, len)?)?;
     Ok(0)
 }
 
