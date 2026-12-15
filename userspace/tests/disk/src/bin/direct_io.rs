@@ -1,11 +1,12 @@
 //! `O_DIRECT` on the ext4 root: reads and writes of whole sectors go
 //! between the disk and the caller's memory, agree with the page cache both
 //! ways, and fail with `EINVAL` when the buffer, the offset or the length
-//! is not aligned to the disk's sector. The files stay under
+//! is not aligned to the disk's sector. Appends through several `O_APPEND`
+//! descriptors at once all land. The files stay under
 //! `/written/direct` with a manifest xtask checks on the host.
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 use cases::fail;
@@ -15,6 +16,8 @@ use disk::written::{finish, must, write_new, Model, Rng, PAGE};
 const ROOT: &str = "/written/direct";
 const SECTOR: usize = 512;
 const EINVAL: i32 = 22;
+/// The sectors each thread appends.
+const APPENDS: usize = 64;
 
 fn open_direct(path: &str) -> File {
     must(
@@ -214,6 +217,46 @@ fn reaches_disk(model: &mut Model, rng: &mut Rng) {
     model.insert(path, bytes.to_vec());
 }
 
+/// Threads append sectors at once, each through its own descriptor: no
+/// append lands on another.
+fn appends(model: &mut Model) {
+    let path = format!("{ROOT}/appended");
+    must(File::create(&path), "creating the file to append to");
+    let append = |byte: u8| {
+        let mut file = must(
+            OpenOptions::new()
+                .append(true)
+                .custom_flags(O_DIRECT)
+                .open(&path),
+            "opening to append with O_DIRECT",
+        );
+        let sector = Aligned::from(&[byte; SECTOR]);
+        for _ in 0..APPENDS {
+            must(file.write_all(&sector), "a direct append");
+        }
+    };
+    let threads = b'a'..=b'h';
+    std::thread::scope(|scope| {
+        for byte in threads.clone() {
+            scope.spawn(move || append(byte));
+        }
+    });
+    let data = must(fs::read(&path), "reading the appended file");
+    for byte in threads {
+        let found = data
+            .chunks(SECTOR)
+            .filter(|sector| sector.iter().all(|&b| b == byte))
+            .count();
+        if found != APPENDS {
+            fail(format!(
+                "{found} of the {APPENDS} sectors thread {} appended are there",
+                byte as char
+            ));
+        }
+    }
+    model.insert(path, data);
+}
+
 fn main() {
     let mut rng = Rng(0x6469_7265_6374);
     let mut model = Model::new();
@@ -221,5 +264,6 @@ fn main() {
     misaligned(&mut model, &mut rng);
     coherent(&mut model, &mut rng);
     reaches_disk(&mut model, &mut rng);
+    appends(&mut model);
     finish(&model, ROOT);
 }
