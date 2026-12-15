@@ -12,6 +12,8 @@ use std::os::unix::fs::{
     chown, symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use abi::Personality;
 use unit::config::exec::{
@@ -509,10 +511,40 @@ fn data(data: &[u8]) -> io::Result<OwnedFd> {
     Ok(file.into())
 }
 
+/// How long a terminal gets to send what was written to it.
+const DRAIN: Duration = Duration::from_secs(1);
+
+/// Waits until a terminal has sent what was written to it, or for [`DRAIN`]
+/// if its other end holds it back.
+fn drain(terminal: &OwnedFd) {
+    let fd = terminal.as_raw_fd();
+    let deadline = Instant::now() + DRAIN;
+    loop {
+        let mut left: libc::c_int = 0;
+        // SAFETY: `left` outlives the call.
+        if unsafe { libc::ioctl(fd, libc::TIOCOUTQ as _, &mut left) } != 0 {
+            return;
+        }
+        if left == 0 {
+            // The line may still be sending the last bytes it took.
+            // SAFETY: no pointers.
+            unsafe { libc::tcdrain(fd) };
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Ends what others do with a terminal: they read its end, and the session
-/// that has it loses it. Descriptors from before are of no use after.
+/// that has it loses it. Descriptors from before are of no use after. The
+/// kernel drops what the terminal has yet to send, which may be the last
+/// words of a service on the console, so those go out first.
 fn hang_up(terminal: &OwnedFd) {
     const TIOCVHANGUP: libc::c_ulong = 0x5437;
+    drain(terminal);
     // SAFETY: no pointers.
     unsafe { libc::ioctl(terminal.as_raw_fd(), TIOCVHANGUP as _) };
 }
