@@ -5,8 +5,7 @@
 //! `brctl`.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::UdpSocket;
 use std::time::Duration;
 
 use cases::identity::expect;
@@ -275,22 +274,7 @@ fn streams() {
         expect(second.enslave(port, "br"), 0, "a port");
     }
     eventually("the second bridge", || second.runs("br"));
-    const LENGTH: usize = 8 << 20;
-    let listener = last.on(|| TcpListener::bind("10.1.0.50:80"));
-    let listener = must(listener, "a listener");
-    let reader = std::thread::spawn(move || {
-        let (mut stream, _) = must(listener.accept(), "a connection");
-        let mut bytes = Vec::new();
-        must(stream.read_to_end(&mut bytes), "a stream");
-        let right = |(at, byte): (usize, &u8)| *byte == (at / 7) as u8;
-        bytes.len() == LENGTH && bytes.iter().enumerate().all(right)
-    });
-    let stream = network.hosts[0].on(|| TcpStream::connect("10.1.0.50:80"));
-    let mut stream = must(stream, "a connection");
-    let bytes: Vec<u8> = (0..LENGTH).map(|at| (at / 7) as u8).collect();
-    must(stream.write_all(&bytes), "a stream");
-    drop(stream);
-    expect(reader.join().unwrap(), true, "what came through");
+    network.hosts[0].streams(&last, "10.1.0.50", 8 << 20);
 }
 
 /// What can be set for a port, and what an administrator puts in the table.
