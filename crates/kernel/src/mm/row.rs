@@ -1,0 +1,51 @@
+//! Pages for a file that lie next to each other in memory, so that a request
+//! to the disk for many of them takes few pieces.
+
+use core::ptr::NonNull;
+
+use abi::Errno;
+use vfs::Page;
+
+use super::{frame, PhysAddr, PAGE_SIZE};
+
+/// A row is `2^ORDER` pages, 64 KiB.
+const ORDER: usize = 4;
+const PAGES: u64 = 1 << ORDER;
+
+/// Where the pages that a file gets one after the other come from.
+#[derive(Default)]
+pub struct Row {
+    /// The next page of a row taken for the file, and how many are left.
+    rest: Option<(PhysAddr, u64)>,
+}
+
+impl Row {
+    /// A page for `index` of a file that gets those up to `end` next, which
+    /// holds whatever its memory last held.
+    pub fn page(&mut self, index: u64, end: u64) -> Result<Page, Errno> {
+        if self.rest.is_none() && index.is_multiple_of(PAGES) && end - index >= PAGES {
+            self.rest = frame::alloc_row(ORDER).map(|first| (first, PAGES));
+        }
+        let Some((frame, left)) = self.rest else {
+            return Page::uninit();
+        };
+        let next = PhysAddr::new(frame.as_u64() + PAGE_SIZE as u64);
+        self.rest = (left > 1).then_some((next, left - 1));
+        let bytes = NonNull::new(frame.to_virt().as_ptr()).expect("a frame is in the direct map");
+        // SAFETY: each frame of a row is a block of its own with one
+        // reference, as the heap hands out for a page, and this one is given
+        // away only here.
+        Ok(unsafe { Page::from_raw(bytes) })
+    }
+}
+
+impl Drop for Row {
+    fn drop(&mut self) {
+        let Some((first, left)) = self.rest else {
+            return;
+        };
+        for page in 0..left {
+            frame::put_frames(PhysAddr::from_pfn(first.pfn() + page as usize));
+        }
+    }
+}

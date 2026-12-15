@@ -5,11 +5,13 @@ mod cache;
 pub mod frame;
 mod heap;
 pub mod paging;
+mod row;
 pub mod stack;
 pub mod tlb;
 pub mod user;
 
 pub use cache::{drain_if_asked, CpuCaches};
+pub use row::Row;
 
 use epitaph_boot::{BootInfo, EfiMemoryDescriptor};
 

@@ -337,6 +337,13 @@ fn take_cached(frames: &mut cache::Stack<u32, { cache::FRAMES }>) -> Option<u32>
     Some(pfn)
 }
 
+/// Allocates `2^order` contiguous frames, aligned to their size, that are a
+/// block each: every one has a reference of its own and is freed on its own.
+/// Fails rather than reclaim, as single frames do as well.
+pub(super) fn alloc_row(order: usize) -> Option<PhysAddr> {
+    FRAMES.lock().allocate_row(order).map(PhysAddr::from_pfn)
+}
+
 /// Gives a frame from a CPU's cache back to the free lists.
 pub(super) fn free_cached(pfn: usize) {
     FRAMES.lock().free(pfn, 0);
@@ -459,6 +466,18 @@ impl FreeLists {
         info.refcount.store(1, Ordering::Release);
         self.free_pages -= 1 << order;
         Some(pfn)
+    }
+
+    /// Like `allocate`, with every frame a block of its own.
+    fn allocate_row(&mut self, order: usize) -> Option<usize> {
+        let first = self.allocate(order)?;
+        for pfn in first..first + (1 << order) {
+            let info = self.info(pfn).unwrap();
+            info.set(FrameState::Allocated, 0);
+            info.set_note(0);
+            info.refcount.store(1, Ordering::Release);
+        }
+        Some(first)
     }
 
     fn free(&mut self, pfn: usize, order: usize) {
