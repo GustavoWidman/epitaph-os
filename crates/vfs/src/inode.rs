@@ -253,6 +253,25 @@ pub trait DirectIo: Send {
     fn finish(self: Box<Self>, sink: &mut dyn FnMut(&[u8]) -> Result<usize>) -> Result<usize>;
 }
 
+/// What a filesystem calls one of its files, whatever names it has: `struct
+/// file_handle`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handle {
+    /// `FILEID_*`, which says what the bytes are.
+    pub kind: i32,
+    pub bytes: Vec<u8>,
+}
+
+/// How much of a range of a file is in memory, in pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cached {
+    pub pages: u64,
+    /// Changed since they were written back last.
+    pub dirty: u64,
+    /// On their way to the disk.
+    pub writing: u64,
+}
+
 /// When a page that a read found missing will be in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arrival {
@@ -547,6 +566,26 @@ pub trait Inode: Any + Send + Sync {
     /// waiting for them.
     fn will_need(&self, _range: Range<u64>) {}
 
+    /// Drops the pages of `range` that nobody uses and the disk has.
+    fn wont_need(&self, _range: Range<u64>) {}
+
+    /// How much of `range` is in memory.
+    fn cached(&self, range: Range<u64>) -> Result<Cached> {
+        let mut cached = Cached::default();
+        self.with_pages(range, &mut |_, _| cached.pages += 1)?;
+        Ok(cached)
+    }
+
+    /// What [`FileSystem::by_handle`] finds the file by, if it can.
+    fn handle(&self) -> Option<Handle> {
+        None
+    }
+
+    /// The directory that this one is in, which is this one for a root.
+    fn above(&self) -> Result<Arc<dyn Inode>> {
+        Err(Errno::ESTALE)
+    }
+
     fn lookup(&self, _name: &[u8]) -> Result<Arc<dyn Inode>> {
         Err(Errno::ENOTDIR)
     }
@@ -651,6 +690,11 @@ pub trait FileSystem: Send + Sync {
     /// and removing or renaming names fail with `EROFS`.
     fn read_only(&self) -> bool {
         false
+    }
+
+    /// The file that gave `handle`; `ESTALE` if it is gone.
+    fn by_handle(&self, _handle: &Handle) -> Result<Arc<dyn Inode>> {
+        Err(Errno::EOPNOTSUPP)
     }
 
     /// The counts `statfs` reports, for a filesystem that keeps its own;

@@ -18,8 +18,8 @@ use crate::mount_ns::{MountNs, NewMount};
 use crate::path::Path;
 use crate::walk::{Last, Parent, Walk};
 use crate::{
-    Access, Dev, Errno, FdTable, FileSystem, FileType, FsContext, NewNode, NodeKind, RenameMode,
-    Result, SleepyMutex, PATH_MAX, S_ISGID,
+    Access, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle, Inode, NewNode, NodeKind,
+    RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -32,6 +32,18 @@ pub struct Caller<'a> {
     pub fs: &'a FsContext,
     pub files: &'a FdTable,
     pub cred: &'a Cred,
+}
+
+/// The name of the entry of `dir` that is inode `ino`.
+fn entry_of(dir: &Arc<dyn Inode>, ino: u64) -> Result<Vec<u8>> {
+    let mut found = None;
+    dir.readdir(0, &mut |entry| {
+        if entry.ino == ino {
+            found = Some(entry.name.to_vec());
+        }
+        found.is_none()
+    })?;
+    found.ok_or(Errno::ESTALE)
 }
 
 /// The initial mount namespace and the kernel's special-file provider.
@@ -183,6 +195,26 @@ impl Vfs {
             let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
             (walk.resolve(start, path, follow)?, false)
         };
+        self.open_found(caller, target, created, flags)
+    }
+
+    /// Opens the file at `target`, which needs no name.
+    pub fn open_at(
+        &self,
+        caller: &Caller,
+        target: Path,
+        flags: OpenFlags,
+    ) -> Result<Arc<OpenFile>> {
+        self.open_found(caller, target, false, flags)
+    }
+
+    fn open_found(
+        &self,
+        caller: &Caller,
+        target: Path,
+        created: bool,
+        flags: OpenFlags,
+    ) -> Result<Arc<OpenFile>> {
         let meta = target.metadata();
         if flags.contains(OpenFlags::O_DIRECTORY) && !meta.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -294,6 +326,39 @@ impl Vfs {
             mount: dir.mount.clone(),
             dentry,
         }))
+    }
+
+    /// The file of the mount `on` is in that gave `handle`. A directory is
+    /// found with its name, under whose directory the filesystem says it is;
+    /// any other file has none, as it may have several.
+    pub fn by_handle(&self, on: &Path, handle: &Handle) -> Result<Path> {
+        let root = &on.mount.root;
+        let found = on.filesystem().by_handle(handle)?;
+        if found.metadata().file_type != FileType::Directory {
+            let root = Path {
+                mount: on.mount.clone(),
+                dentry: root.clone(),
+            };
+            return Ok(root.unnamed(b"", found));
+        }
+        let mut below = Vec::new();
+        let mut at = found;
+        while !same_inode(root.inode(), &at) {
+            let above = at.above()?;
+            if same_inode(&above, &at) {
+                return Err(Errno::ESTALE);
+            }
+            below.push(core::mem::replace(&mut at, above));
+        }
+        let mut dentry = root.clone();
+        while let Some(inode) = below.pop() {
+            let name = entry_of(dentry.inode(), inode.metadata().ino)?;
+            dentry = dentry.lookup(&name)?;
+        }
+        Ok(Path {
+            mount: on.mount.clone(),
+            dentry,
+        })
     }
 
     /// Opens the program `path` names for `execve`, which needs execute

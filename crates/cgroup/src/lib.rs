@@ -231,6 +231,17 @@ impl<T: Clone> Tree<T> {
         self.live(id).is_err()
     }
 
+    /// The handle of group `id`, unless it is gone.
+    pub fn find(&self, id: Id) -> Option<T> {
+        Some(self.live(id).ok()?.handle.clone())
+    }
+
+    /// The group above `id`, which is itself for the root, unless `id` is
+    /// gone.
+    pub fn above(&self, id: Id) -> Option<Id> {
+        Some(self.live(id).ok()?.parent.unwrap_or(id))
+    }
+
     pub fn child(&self, id: Id, name: &[u8]) -> Option<T> {
         let child = *self.live(id).ok()?.children.get(name)?;
         Some(self.handle(child))

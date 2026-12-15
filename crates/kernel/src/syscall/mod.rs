@@ -10,6 +10,7 @@ mod event;
 mod filter;
 mod fs;
 mod futex;
+mod handle;
 mod inet;
 mod ipc;
 mod kcmp;
@@ -98,6 +99,10 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::preadv2 => rw::preadv2(fd(a0), a1, a2, a3 as i64, a5 as u32),
         Sysno::pwritev2 => rw::pwritev2(fd(a0), a1, a2, a3 as i64, a5 as u32),
         Sysno::openat => fs::openat(personality, fd(a0), a1, a2 as u32, a3 as u32),
+        Sysno::name_to_handle_at => {
+            handle::name_to_handle_at(fd(a0), a1, a2, a3, abi::AtFlags(a4 as u32))
+        }
+        Sysno::open_by_handle_at => handle::open_by_handle_at(personality, fd(a0), a1, a2 as u32),
         Sysno::openat2 => fs::openat2(personality, fd(a0), a1, a2, a3),
         Sysno::close => fs::close(fd(a0)),
         Sysno::lseek => fs::lseek(fd(a0), a1 as i64, a2 as u32),
@@ -143,6 +148,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::statfs => attr::statfs(a0, a1),
         Sysno::fstatfs => attr::fstatfs(fd(a0), a1),
         Sysno::readahead => attr::readahead(fd(a0), a1 as i64, a2),
+        Sysno::cachestat => attr::cachestat(fd(a0), a1, a2, a3 as u32),
         Sysno::fadvise64 => attr::fadvise64(fd(a0), a1 as i64, a2 as i64, a3 as u32),
         Sysno::mount => mount::mount(a0, a1, a2, a3, a4),
         Sysno::pivot_root => mount::pivot_root(a0, a1),
@@ -251,6 +257,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::pipe2 => fs::pipe2(personality, a0, a1 as u32),
         Sysno::memfd_create => fs::memfd_create(a0, a1 as u32),
         Sysno::splice => splice::splice(fd(a0), a1, fd(a2), a3, a4, a5 as u32),
+        Sysno::vmsplice => splice::vmsplice(fd(a0), a1, a2, a3 as u32),
         Sysno::tee => splice::tee(fd(a0), fd(a1), a2, a3 as u32),
         Sysno::sendfile => splice::sendfile(fd(a0), fd(a1), a2, a3),
         Sysno::copy_file_range => splice::copy_file_range(fd(a0), a1, fd(a2), a3, a4, a5 as u32),
@@ -261,7 +268,6 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::futex_waitv => futex::futex_waitv(a0, a1 as u32, a2 as u32, a3, a4 as i32),
         Sysno::clock_gettime => time::clock_gettime(a0 as i32, a1),
         Sysno::clock_getres => time::clock_getres(a0 as i32, a1),
-        Sysno::vmsplice => splice::vmsplice(fd(a0), a1, a2, a3 as u32),
         Sysno::gettimeofday => time::gettimeofday(a0, a1),
         Sysno::nanosleep => time::nanosleep(a0, a1),
         Sysno::clock_nanosleep => time::clock_nanosleep(a0 as i32, a1 as u32, a2, a3),

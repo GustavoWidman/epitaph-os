@@ -3,9 +3,14 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use abi::{AtFlags, Errno, FallocFlags, Statfs, Timespec, WatchMask, AT_FDCWD};
+use abi::{
+    AtFlags, Cachestat, CachestatRange, Errno, FallocFlags, Pod, Statfs, Timespec, WatchMask,
+    AT_FDCWD,
+};
 use cred::{Capability, FileCaps, IdKind, FILE_CAPS_XATTR};
-use vfs::{Access, Caller, Dev, FileType, FsStats, OpenFile, Path, TimeSet, S_ISVTX};
+use vfs::{
+    Access, Cached, Caller, Dev, FileType, FsStats, OpenFile, Path, TimeSet, S_ISVTX,
+};
 
 use super::{read_path, with_caller, Result};
 use crate::{
@@ -353,6 +358,7 @@ pub fn fstatfs(fd: i32, buf: u64) -> Result {
 }
 
 const POSIX_FADV_WILLNEED: u32 = 3;
+const POSIX_FADV_DONTNEED: u32 = 4;
 const POSIX_FADV_NOREUSE: u32 = 5;
 
 /// `fadvise64`: advice about the use of a file's range, of which only that
@@ -373,6 +379,58 @@ pub fn fadvise64(fd: i32, offset: i64, len: i64, advice: u32) -> Result {
         let len = if len == 0 { i64::MAX } else { len };
         will_need(location, offset.max(0) as u64, len as u64);
     }
+    if advice == POSIX_FADV_DONTNEED && location.file_type() == FileType::Regular {
+        // A page that is only partly in the range may still be needed, but
+        // not past the end of the file.
+        let page = PAGE_SIZE as u64;
+        let start = offset.max(0) as u64;
+        let end = match start.checked_add(len as u64) {
+            Some(end) if len > 0 && end < location.metadata().size => end / page,
+            _ => u64::MAX,
+        };
+        if start.div_ceil(page) < end {
+            location.inode().wont_need(start.div_ceil(page)..end);
+        }
+    }
+    Ok(0)
+}
+
+/// `cachestat`: how much of a range of a file is in memory, which only those
+/// who could change the file may learn.
+pub fn cachestat(fd: i32, range: u64, out: u64, flags: u32) -> Result {
+    let file = file(fd)?;
+    let range: CachestatRange = uaccess::read(range)?;
+    let location = match file.path() {
+        Some(location) if file.access().is_some() => location,
+        _ => return Err(Errno::EBADF),
+    };
+    let meta = location.metadata();
+    let cred = process::cred();
+    let permitted = file.access().is_some_and(|access| access.writable())
+        || meta.owned_by(&cred)
+        || location.access(&cred, Access::WRITE).is_ok();
+    if !permitted {
+        return Err(Errno::EPERM);
+    }
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let page = PAGE_SIZE as u64;
+    let end = match range.len {
+        0 => u64::MAX,
+        len => range.off.saturating_add(len).div_ceil(page),
+    };
+    let cached = match meta.file_type {
+        FileType::Regular => location.inode().cached(range.off / page..end)?,
+        _ => Cached::default(),
+    };
+    let stat = Cachestat {
+        nr_cache: cached.pages,
+        nr_dirty: cached.dirty,
+        nr_writeback: cached.writing,
+        ..Cachestat::zeroed()
+    };
+    uaccess::write(out, &stat)?;
     Ok(0)
 }
 
