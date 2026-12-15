@@ -56,6 +56,8 @@ behind that sit the pieces a linux program expects to find:
   `mmap` and `execve` share, so mapping a library or starting a program maps cache pages instead
   of copying them. blocks are picked only when a flusher or an `fsync` writes the data back, and
   `O_DIRECT` skips the cache.
+- **nixos**: a configuration with openssh and nginx boots off an ext4 disk under epitaph's own pid 1,
+  which reads the unit files nixos generated for systemd. the same pid 1 boots the same disk on linux.
 - **nix**, the one from nixpkgs, evaluates, builds, pulls from a binary cache, serves ordinary users
   through `nix-daemon` and collects its garbage on an ext4 root. it builds gnu hello from source, bit
   for bit what cache.nixos.org has. its sandbox has to wait for namespaces.
@@ -114,6 +116,9 @@ cargo xtask flash x86_64 /tmp/epitaph.img
 
 # every test, both architectures, epitaph and linux
 cargo xtask test
+
+# nixos with sshd and nginx, on both kernels
+cargo xtask test nixos
 ```
 
 a session on the default image looks like this:
@@ -160,13 +165,14 @@ the `nix` image adds the glibc bash, coreutils, python3 and openssh closure, and
 puts that closure on an ext4 partition of a virtio disk, switches root into it read-write, and has
 `e2fsck` look at what's left once the machine is off. the `scsi` and `nvme` boots do it again on
 those disks, beside one with sectors that fail on purpose. the `store` boot gives nix a disk of its
-own and has it build things. the `net` boot has a virtio network card, leases an address over dhcp,
-fetches files from the host and serves the host one through a forwarded port. the crash tests pull
-the plug on qemu mid-write, on either kernel, and boot the other one to check that every fsync'd
-file is still there. console scripts in
-`tests/console` type into the serial console and wait for regexes. every userspace test, and every
-console script not marked `kernel epitaph`, also runs on the nixpkgs `linuxPackages_latest` kernel,
-so a test that fails on linux is a broken test, not an epitaph bug.
+own and has it build things. the `services` boot puts epitaph's service manager through its units,
+and the `nixos` boot has it run a whole nixos. the `net` boot has a virtio network card, leases an
+address over dhcp, fetches files from the host and serves the host one through a forwarded port. the
+crash tests pull the plug on qemu mid-write, on either kernel, and boot the other one to check that
+every fsync'd file is still there. console scripts in `tests/console` type into the serial console
+and wait for regexes. every userspace test, and every console script not marked `kernel epitaph`,
+also runs on the nixpkgs `linuxPackages_latest` kernel, so a test that fails on linux is a broken
+test, not an epitaph bug.
 
 ```text
 running 2 boots, 2 at a time
@@ -200,8 +206,10 @@ add each kind of test.
 - **a binary runs only on its own architecture.** both personalities are compiled into every
   kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
   instructions yet.
-- **nobody logs in on their own.** users and their limits work, but nothing starts `sshd` or a
-  `login` at boot, and the console shell is root. ext4 acls are refused rather than enforced.
+- **services run without their sandbox.** there are no namespaces, so `PrivateTmp`,
+  `ProtectSystem` and friends are named in `systemctl status` as not applied. users, capabilities and
+  system call filters do apply, and a service that can't get them doesn't start. there is no d-bus and
+  no logind either. ext4 acls are refused rather than enforced.
 - **it has only met qemu.** the pl011, pl031 and gic addresses on aarch64 are the ones qemu's
   `virt` machine uses, and no real hardware has booted it.
 - **the console shell has no job control.** the serial console is nobody's controlling terminal
@@ -228,17 +236,20 @@ add each kind of test.
 │   ├── nvme/          # nvme queue pairs, commands and identify data
 │   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links
 │   ├── cpio/          # the initramfs format
+│   ├── unit/          # systemd's unit files and the state machine that runs them, without i/o
 │   └── xtask/         # images, qemu, the test runner and the abi generator
 ├── userspace/
 │   ├── rootfs/        # files laid over busybox in the default image, /init among them
 │   ├── disk-initramfs/ # the init that mounts the disk and switches root
-│   └── tests/         # the userspace tests, their runner, and the nix, disk and store suites
+│   ├── init/          # the service manager, pid 1 of a nixos system, and its systemctl
+│   └── tests/         # the userspace tests, their runner, and the suites of the other images
+├── nixos/             # the nixos system the tests boot, and how any host evaluates one
 ├── tests/
 │   ├── console/       # console scripts
 │   └── expected-failures
 ├── loader/            # systemd-boot configuration
 ├── targets/           # custom target specs, kept for reference
-└── docs/              # architecture, boot, testing and the roadmap
+└── docs/              # architecture, boot, nixos, testing and the roadmap
 ```
 
 ## hacking on it
