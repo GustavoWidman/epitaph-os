@@ -59,9 +59,10 @@ fn crash_and_check(
         .map_err(|err| format!("failed to create {}: {err}", work_dir.display()))?;
     let image = copy_disk(boot.target, work_dir)?;
     let run = format!(
-        "crash /libexec/crash {} {}\n",
+        "crash /libexec/crash {} {} {}\n",
         crash.seed,
-        crash.workload.as_str()
+        crash.workload.as_str(),
+        crash.writer.as_str()
     );
     disk::set_etc(&image, work_dir, &[("test-run", run.as_bytes())])?;
     if crash.workload == Workload::Journal {

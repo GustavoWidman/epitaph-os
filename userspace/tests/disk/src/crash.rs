@@ -17,7 +17,8 @@
 //! and that the replayed filesystem takes changes.
 //!
 //! The hash is the 64-bit FNV-1a of the contents in hex; the first
-//! argument seeds what it writes.
+//! argument seeds what it writes, and the third names the kernel it runs
+//! on, `epitaph` or `linux`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -35,6 +36,8 @@ const DIRS: usize = 4;
 const JOURNAL_DIRS: usize = 32;
 const O_DSYNC: i32 = 0o10000;
 const O_SYNC: i32 = 0o4010000;
+/// More than a file can keep in an inode of the test disk.
+const INLINE: usize = 256;
 /// How long it writes before it stops on its own.
 const WRITING: Duration = Duration::from_secs(8);
 
@@ -86,7 +89,7 @@ fn parent(path: &str) -> &str {
     &path[..path.rfind('/').expect("an absolute path")]
 }
 
-fn write(rng: &mut Rng, console: &mut File, workload: &str) {
+fn write(rng: &mut Rng, console: &mut File, workload: &str, kernel: &str) {
     for d in 0..DIRS {
         must(
             fs::create_dir_all(format!("{ROOT}/d{d}")),
@@ -112,7 +115,7 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str) {
     sync_dir("/");
     say(console, "crash: ready");
     match workload {
-        "mixed" => mixed(rng, console),
+        "mixed" => mixed(rng, console, kernel == "linux"),
         "journal" => journal(rng, console),
         "datasync" => datasync(rng, console),
         other => cases::fail(format!("no crash workload {other}")),
@@ -120,7 +123,11 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str) {
     say(console, "crash: done");
 }
 
-fn mixed(rng: &mut Rng, console: &mut File) {
+/// With `linux`, no file small enough for its inode grows by `truncate`.
+/// Linux then moves the contents to a block that it logs as metadata, and
+/// never revokes that copy: a checkpoint or a replay puts it over whatever
+/// was synced to the block later, in this file or in the block's next one.
+fn mixed(rng: &mut Rng, console: &mut File, linux: bool) {
     let synced = |console: &mut File, path: &str, data: &[u8]| {
         let file = must(File::open(path), "opening a written file");
         must(file.sync_all(), &format!("fsync of {path}"));
@@ -216,6 +223,9 @@ fn mixed(rng: &mut Rng, console: &mut File) {
                 let pick = rng.below(loose.len());
                 let file = &mut loose[pick];
                 let len = rng.below(file.data.len() + 10_000);
+                if linux && file.data.len() <= INLINE && len > file.data.len() {
+                    continue;
+                }
                 let handle = must(OpenOptions::new().write(true).open(&file.path), "opening");
                 must(handle.set_len(len as u64), "truncating");
                 file.data.resize(len, 0);
@@ -392,10 +402,16 @@ fn main() {
         .and_then(|seed| seed.parse().ok())
         .unwrap_or(1);
     let workload = std::env::args().nth(2).unwrap_or_else(|| "mixed".into());
+    let kernel = std::env::args().nth(3).unwrap_or_else(|| "epitaph".into());
     let mut console = console();
     if fs::metadata(format!("{ROOT}/started")).is_ok() {
         check(&mut console);
     } else {
-        write(&mut Rng(0x6372_6173_6800 + seed), &mut console, &workload);
+        write(
+            &mut Rng(0x6372_6173_6800 + seed),
+            &mut console,
+            &workload,
+            &kernel,
+        );
     }
 }
