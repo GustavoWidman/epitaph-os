@@ -143,6 +143,10 @@ pub fn setns(fd: i32, kinds: u64) -> Result {
                 may_enter(&cred, &ns.origin.owner)?;
                 new.cgroup = ns;
             }
+            Namespace::Net(ns) => {
+                may_enter(&cred, &ns.origin.owner)?;
+                new.net = ns;
+            }
             Namespace::Time(ns) => {
                 // What its other threads read would jump.
                 if !process::is_alone() {
