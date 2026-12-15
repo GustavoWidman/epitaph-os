@@ -29,8 +29,8 @@ const CLOCK_READS: u32 = 20_000;
 const NULL_CALLS: u32 = 5000;
 const OPENS: u32 = 1000;
 /// The short calls are timed this often, for the round nothing disturbed.
-const ROUNDS: usize = 10;
-const PTY_BYTES: usize = 4 << 20;
+const ROUNDS: usize = 4;
+const PTY_BYTES: usize = 2 << 20;
 const PTY_CHUNK: usize = 4 << 10;
 const RLIMIT_NOFILE: c_int = 7;
 
