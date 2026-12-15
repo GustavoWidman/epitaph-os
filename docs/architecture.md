@@ -97,7 +97,7 @@ Each CPU records the user root it has loaded. A kernel thread keeps whatever use
 
 ## Time and interrupts
 
-The monotonic clock counts nanoseconds from the TSC on `x86_64` and from `CNTVCT_EL0` on `aarch64`. The kernel measures the TSC against PIT channel 2 at boot. Each new CPU and the boot CPU then take turns reading their clocks for 2000 rounds; the most one read behind a value the other had already read is printed as `clock_skew_ns` in the CPU's line. The kernel relies on the firmware for synchronized counters and does not correct them. The wall clock is the monotonic clock plus a base that the kernel reads once from the CMOS RTC or the PL031.
+The monotonic clock counts nanoseconds from the TSC on `x86_64` and from `CNTVCT_EL0` on `aarch64`. The kernel and the vDSO read either in order with the loads before it, with `rdtscp` and with an `isb`, so a CPU that saw another's time never reads an earlier one. The kernel measures the TSC against PIT channel 2 at boot. Each new CPU and the boot CPU then take turns reading their clocks for 2000 rounds; the most one read behind a value the other had already read is printed as `clock_skew_ns` in the CPU's line. The kernel relies on the firmware for synchronized counters and does not correct them. The wall clock is the monotonic clock plus a base that the kernel reads once from the CMOS RTC or the PL031.
 
 Each CPU has one one-shot timer: the local APIC timer on `x86_64` and the EL1 virtual timer on `aarch64`. It fires at the earliest of the next sleeper's deadline, the next kernel timer, and the end of the current slice, and the slice counts only while another task waits to run. A CPU with nothing to wait for has no timer interrupt.
 

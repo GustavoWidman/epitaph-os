@@ -80,12 +80,15 @@ impl<T> IrqSpinLock<T> {
     /// report on a kernel that may hang. One CPU runs before the clock
     /// does, and a lock held then is its own.
     pub fn lock_patiently(&self) -> Option<IrqSpinLockGuard<'_, T>> {
+        if !time::runs() {
+            return self.try_lock();
+        }
         let deadline = time::now() + PATIENCE;
         loop {
             if let Some(guard) = self.try_lock() {
                 return Some(guard);
             }
-            if !time::runs() || time::now() >= deadline {
+            if time::now() >= deadline {
                 return None;
             }
             if percpu::ready() {
