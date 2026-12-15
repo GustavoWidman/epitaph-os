@@ -1,10 +1,12 @@
 //! Ids, credentials, limits, and the life of a process.
 
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::sync::atomic::Ordering;
+use core::{sync::atomic::Ordering, time::Duration};
 
 use ::cred::Capability;
-use abi::{CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal};
+use abi::{
+    CloneArgs as UserCloneArgs, CloneFlags, Errno, Pod, Rlimit, Rusage, Siginfo, Signal, Timeval,
+};
 
 use super::{cred, read_path, seccomp, Result, ARG_MAX};
 use crate::{
@@ -12,8 +14,8 @@ use crate::{
     mm::USER_END,
     power,
     process::{
-        self, current, signal, CloneArgs, Event, ExitStatus, Group, Pid, Process, Selector,
-        WaitOptions, RLIMIT_COUNT, RLIMIT_NOFILE,
+        self, alarm::Setting, current, signal, CloneArgs, Event, ExitStatus, Group, Pid, Process,
+        Selector, WaitOptions, RLIMIT_COUNT, RLIMIT_NOFILE,
     },
     sched,
     terminal::job,
@@ -260,6 +262,82 @@ pub fn times(buf: u64) -> Result {
         uaccess::write(buf, &[0u64; 4])?;
     }
     Ok(crate::time::now().as_nanos() / (1_000_000_000 / USER_HZ))
+}
+
+const ITIMER_REAL: i32 = 0;
+
+/// `struct itimerval`: the interval, then the value.
+type Itimerval = [Timeval; 2];
+
+fn duration(time: Timeval) -> core::result::Result<Duration, Errno> {
+    if time.tv_sec < 0 || !(0..1_000_000).contains(&time.tv_usec) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(Duration::new(
+        time.tv_sec as u64,
+        time.tv_usec as u32 * 1000,
+    ))
+}
+
+fn itimerval(setting: Setting) -> Itimerval {
+    [setting.interval, setting.value].map(|time| Timeval {
+        tv_sec: time.as_secs() as i64,
+        tv_usec: time.subsec_micros().into(),
+    })
+}
+
+/// `getitimer`. The timers that run on the CPU time of a process are
+/// `EINVAL`, because the kernel keeps none.
+pub fn getitimer(which: i32, value: u64) -> Result {
+    if which != ITIMER_REAL {
+        return Err(Errno::EINVAL);
+    }
+    write_itimerval(value, current().process().alarm())
+}
+
+fn write_itimerval(address: u64, setting: Setting) -> Result {
+    for (index, time) in itimerval(setting).iter().enumerate() {
+        uaccess::write(
+            address.wrapping_add((index * size_of::<Timeval>()) as u64),
+            time,
+        )?;
+    }
+    Ok(0)
+}
+
+/// `setitimer`, for `ITIMER_REAL` as [`getitimer`].
+pub fn setitimer(which: i32, new: u64, old: u64) -> Result {
+    if which != ITIMER_REAL {
+        return Err(Errno::EINVAL);
+    }
+    let read = |index: u64| match new {
+        0 => Ok(Duration::ZERO),
+        new => duration(uaccess::read(
+            new.wrapping_add(index * size_of::<Timeval>() as u64),
+        )?),
+    };
+    let new = Setting {
+        interval: read(0)?,
+        value: read(1)?,
+    };
+    let was = current().process().set_alarm(new);
+    match old {
+        0 => Ok(0),
+        old => write_itimerval(old, was),
+    }
+}
+
+/// `alarm`: the seconds that were left of the alarm before, rounded, but
+/// never to none.
+pub fn alarm(seconds: u32) -> Result {
+    let was = current().process().set_alarm(Setting {
+        value: Duration::from_secs(seconds.into()),
+        interval: Duration::ZERO,
+    });
+    if was.value == Duration::ZERO {
+        return Ok(0);
+    }
+    Ok((was.value + Duration::from_millis(500)).as_secs().max(1))
 }
 
 const REBOOT_MAGIC1: u32 = 0xfee1_dead;

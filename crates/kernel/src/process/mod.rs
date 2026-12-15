@@ -12,6 +12,7 @@
 //! `user()` is the calling thread, and its `process()` the caller's
 //! process.
 
+pub mod alarm;
 mod clone;
 mod cred;
 mod exec;
@@ -37,6 +38,7 @@ use ::cred::Cred;
 use abi::{KernelSigaction, Personality, Pod, Rlimit, SigaltStack, Signal};
 use vfs::{FdTable, FsContext};
 
+use self::alarm::Alarm;
 pub use self::clone::{clone, CloneArgs};
 pub use self::cred::{capable, change_cred, cred, require};
 pub use self::exec::execve;
@@ -248,6 +250,7 @@ pub struct Process {
     signal_head: Arc<Head>,
     /// What `prctl` sets.
     pub controls: Controls,
+    alarm: Alarm,
     /// The terminal that controls the process.
     pub controlling: IrqSpinLock<Controlling>,
 }
@@ -297,6 +300,7 @@ impl Process {
             thread_exited: WaitQueue::new(),
             signal_head: Arc::new(Head::new()),
             controls: Controls::default(),
+            alarm: Alarm::default(),
             controlling: IrqSpinLock::new(Controlling::default()),
         });
         PROCESSES
