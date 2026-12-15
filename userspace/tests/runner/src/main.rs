@@ -91,6 +91,15 @@ fn main() {
         );
     }
     try_mount(c"proc", c"/proc", c"proc");
+    // The names for a process's own descriptors, which an init makes.
+    for (name, target) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        let _ = std::os::unix::fs::symlink(target, format!("/dev/{name}"));
+    }
 
     let (mut console, console_fd): (Box<dyn Write>, Option<RawFd>) =
         match OpenOptions::new().write(true).open("/dev/console") {
