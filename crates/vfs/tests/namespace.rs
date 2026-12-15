@@ -77,7 +77,7 @@ fn rename_noreplace_and_exchange() {
         Err(Errno::EINVAL)
     );
     assert_eq!(
-        world.rename("/x", "/y", RENAME_WHITEOUT),
+        world.rename("/x", "/d", RENAME_WHITEOUT | RENAME_EXCHANGE),
         Err(Errno::EINVAL)
     );
 
@@ -87,6 +87,27 @@ fn rename_noreplace_and_exchange() {
 
     world.rename("/d", "/z", RENAME_NOREPLACE).unwrap();
     assert_eq!(world.read_file("/z").unwrap(), b"x");
+}
+
+#[test]
+fn rename_leaves_a_whiteout() {
+    let world = World::new();
+    world.write_file("/x", b"x");
+    world.write_file("/y", b"y");
+    let spare = RENAME_WHITEOUT | RENAME_NOREPLACE;
+    assert_eq!(world.rename("/x", "/y", spare), Err(Errno::EEXIST));
+    world.rename("/x", "/y", RENAME_WHITEOUT).unwrap();
+    assert_eq!(world.read_file("/y").unwrap(), b"x");
+    let left = world.stat("/x").unwrap();
+    assert_eq!((left.mode, left.rdev, left.nlink), (0o020000, 0, 1));
+    // It is a file like others.
+    world.unlink("/x").unwrap();
+    world.mkdir("/d").unwrap();
+    world.mkdir("/e").unwrap();
+    world.rename("/d", "/e/d", spare).unwrap();
+    assert_eq!(world.stat("/").unwrap().nlink, 3);
+    assert_eq!(world.stat("/e").unwrap().nlink, 3);
+    assert_eq!(world.stat("/d").unwrap().mode, 0o020000);
 }
 
 #[test]

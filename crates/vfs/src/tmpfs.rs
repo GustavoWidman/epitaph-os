@@ -27,7 +27,7 @@ use self::{options::Asked, pages::Pages, room::Room};
 use crate::{
     Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats, Host, Inode, Metadata, NewNode,
     NodeKind, Page, RenameMode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt, Xattrs, NAME_MAX,
-    PAGE_SIZE, S_ISGID, S_ISUID,
+    PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
 };
 
 mod options;
@@ -791,6 +791,26 @@ impl Inode for Node {
         }
     }
 
+    fn next_data(&self, from: u64) -> Result<Option<Range<u64>>> {
+        let state = self.state.lock();
+        let Body::Regular(data) = &state.body else {
+            return Err(Errno::EINVAL);
+        };
+        if from >= data.size {
+            return Ok(None);
+        }
+        const PAGE: u64 = PAGE_SIZE as u64;
+        let mut pages = data.pages.range(from / PAGE..data.size.div_ceil(PAGE));
+        let Some((first, _)) = pages.next() else {
+            return Ok(None);
+        };
+        let mut end = first + 1;
+        while pages.next().is_some_and(|(index, _)| index == end) {
+            end += 1;
+        }
+        Ok(Some(from.max(first * PAGE)..(end * PAGE).min(data.size)))
+    }
+
     fn write_at(&self, at: WriteAt, buf: &[u8]) -> Result<(usize, u64)> {
         self.write_from(at, buf.len(), &mut |done, dst| {
             dst.copy_from_slice(&buf[done..done + dst.len()]);
@@ -1104,7 +1124,7 @@ impl Inode for Node {
             Err(err) => return Err(err),
         };
         match (&target, mode) {
-            (Some(_), RenameMode::NoReplace) => return Err(Errno::EEXIST),
+            (Some(_), mode) if mode.spares_target() => return Err(Errno::EEXIST),
             (None, RenameMode::Exchange) => return Err(Errno::ENOENT),
             (Some(target), _) if Arc::ptr_eq(target, &source) => return Ok(()),
             _ => {}
@@ -1149,9 +1169,20 @@ impl Inode for Node {
                 _ => {}
             }
         }
+        let whiteout = match mode {
+            RenameMode::Whiteout { uid, gid, .. } => {
+                let body = Body::Device(WHITEOUT_DEV);
+                let node = Node::new(&self.fs, FileType::CharDevice, body, 0, uid, gid)?;
+                Some(node)
+            }
+            _ => None,
+        };
         // Insert before removing, so the new name never stops existing.
         new_dir.with_dir(|dir| dir.insert(new_name, source.clone()))?;
-        self.with_dir(|dir| dir.remove(old_name))?;
+        self.with_dir(|dir| match whiteout {
+            Some(whiteout) => dir.insert(old_name, whiteout),
+            None => drop(dir.remove(old_name)),
+        })?;
         if let Some(target) = &target {
             target.loses_name();
             target.link_changed(|nlink| if target_dir { 0 } else { nlink - 1 }, now);
