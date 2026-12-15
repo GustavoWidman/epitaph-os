@@ -31,7 +31,8 @@ fn runs(file: &File) -> Vec<(u64, u64)> {
     runs
 }
 
-fn holes(path: &str) {
+/// Checks the holes of a new file at `path`.
+pub fn holes(path: &str) {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
