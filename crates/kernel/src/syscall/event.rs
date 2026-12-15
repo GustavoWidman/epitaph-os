@@ -35,6 +35,10 @@ pub(super) fn open(ops: Arc<dyn FileOps>, nonblocking: bool) -> Result<Arc<OpenF
     if nonblocking {
         flags |= OpenFlags::O_NONBLOCK;
     }
+    if let Some(inode) = ops.owned() {
+        let cred = process::cred();
+        inode.set_owner(cred.fsuid, cred.fsgid);
+    }
     OpenFile::anonymous(ops, flags)
 }
 

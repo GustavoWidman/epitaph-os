@@ -26,7 +26,6 @@ pub mod udp;
 use alloc::{collections::VecDeque, sync::Arc};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -42,7 +41,7 @@ use net::{
     Packet,
 };
 use spin::Once;
-use vfs::{AnonymousInode, Dev, OpenFile};
+use vfs::OpenFile;
 
 use crate::{
     namespace::Net,
@@ -548,24 +547,5 @@ pub fn errno(error: net::tcp::Error) -> Errno {
         net::tcp::Error::Refused => Errno::ECONNREFUSED,
         net::tcp::Error::Reset => Errno::ECONNRESET,
         net::tcp::Error::TimedOut => Errno::ETIMEDOUT,
-    }
-}
-
-/// A new socket's inode number, which `/proc/net` and `/proc/<pid>/fd`
-/// show. Numbered in order, as nothing about a socket's memory may leak.
-pub fn next_inode() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// The inode `fstat` shows for a socket: a socket file on the anonymous
-/// device sockets share, as on Linux.
-pub fn socket_inode(ino: u64) -> AnonymousInode {
-    const S_IFSOCK: u32 = 0o140000;
-    AnonymousInode {
-        mode: S_IFSOCK | 0o777,
-        dev: Dev::new(0, 8),
-        ino,
-        ..AnonymousInode::ANON
     }
 }

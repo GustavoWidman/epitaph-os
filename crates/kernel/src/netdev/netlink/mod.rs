@@ -31,7 +31,7 @@ use net::{
     netlink::{flags, group, kind, messages, Message, Writer},
     Bytes,
 };
-use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
+use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
     config::{Change, Config, Origin},
@@ -39,7 +39,8 @@ use super::{
     socket::{self, Control, LinkSocket, Received, Settings, OVERHEAD, READABLE, WRITABLE},
 };
 use crate::{
-    inet::{filter::Filter, next_inode, socket_inode},
+    fs::nameless::socket_inode,
+    inet::filter::Filter,
     namespace::{Net, NetNs},
     poll::Head,
     process::{self, current},
@@ -193,7 +194,7 @@ pub struct NetlinkSocket {
     opener: Arc<Cred>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
-    ino: u64,
+    inode: OwnedInode,
 }
 
 /// Every open socket of a network namespace. Its lock also keeps two sockets
@@ -271,7 +272,7 @@ impl NetlinkSocket {
             net,
             state: IrqSpinLock::new(State::default()),
             head: Arc::new(Head::new()),
-            ino: next_inode(),
+            inode: socket_inode(),
         });
         socket.net.netlink.lock().push(socket.clone());
         Ok(socket)
@@ -655,10 +656,10 @@ impl FileOps for NetlinkSocket {
     }
 
     fn name(&self) -> Vec<u8> {
-        format!("socket:[{}]", self.ino).into_bytes()
+        format!("socket:[{}]", self.inode.ino).into_bytes()
     }
 
-    fn inode(&self) -> AnonymousInode {
-        socket_inode(self.ino)
+    fn owned(&self) -> Option<&OwnedInode> {
+        Some(&self.inode)
     }
 }

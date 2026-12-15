@@ -25,7 +25,7 @@ use net::{
     wire::ethernet::{self, ethertype, Header, Mac},
     Bytes, Packet, View,
 };
-use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
+use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
     config::{Change, Config, Link, Membership},
@@ -34,10 +34,8 @@ use super::{
     Direction, Interface, Kind,
 };
 use crate::{
-    inet::{
-        filter::{Filter, Seen},
-        next_inode, socket_inode,
-    },
+    fs::nameless::socket_inode,
+    inet::filter::{Filter, Seen},
     namespace::{Net, NetNs},
     poll::Head,
     sync::{IrqSpinLock, Mutex, Published},
@@ -325,7 +323,7 @@ pub struct PacketSocket {
     /// What the socket asked its links to receive, until it closes.
     members: Mutex<Vec<(Member, u32)>>,
     head: Arc<Head>,
-    ino: u64,
+    inode: OwnedInode,
 }
 
 impl PacketSocket {
@@ -345,7 +343,7 @@ impl PacketSocket {
             state: IrqSpinLock::new(State::default()),
             members: Mutex::new(Vec::new()),
             head: Arc::new(Head::new()),
-            ino: next_inode(),
+            inode: socket_inode(),
         });
         let hook = Hook {
             socket: socket.clone(),
@@ -806,10 +804,10 @@ impl FileOps for PacketSocket {
     }
 
     fn name(&self) -> Vec<u8> {
-        format!("socket:[{}]", self.ino).into_bytes()
+        format!("socket:[{}]", self.inode.ino).into_bytes()
     }
 
-    fn inode(&self) -> AnonymousInode {
-        socket_inode(self.ino)
+    fn owned(&self) -> Option<&OwnedInode> {
+        Some(&self.inode)
     }
 }

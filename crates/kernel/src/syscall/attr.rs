@@ -12,9 +12,8 @@ use vfs::{Access, Cached, Caller, Dev, FileType, FsStats, OpenFile, Path, TimeSe
 
 use super::{read_path, with_caller, Result};
 use crate::{
-    fs::vfs,
+    fs::{nameless, vfs},
     mm::PAGE_SIZE,
-    pipe,
     process::{self, current},
     uaccess,
 };
@@ -26,23 +25,26 @@ fn file(fd: i32) -> Result<Arc<OpenFile>> {
     current().thread().files().get(fd)
 }
 
-/// The location of the file open as `fd`, that of a pipe without a name too.
-/// `EBADF` for another file without one.
+/// The location of the file open as `fd`, that of a pipe or a socket without
+/// a name too. `EOPNOTSUPP` for another file without one, whose attributes
+/// are nobody's to change.
 fn location(fd: i32) -> Result<Path> {
     let file = file(fd)?;
     if file.is_path_only() {
         return Err(Errno::EBADF);
     }
     let named = file.path().cloned();
-    named.or_else(|| pipe::nameless(&file)).ok_or(Errno::EBADF)
+    let location = named.or_else(|| nameless::location(&file));
+    location.ok_or(Errno::EOPNOTSUPP)
 }
 
 /// The location `path` names from `dirfd`, or `dirfd` itself for an empty
 /// path under `AT_EMPTY_PATH`.
 fn lookup(caller: &Caller, dirfd: i32, path: &[u8], flags: AtFlags) -> Result<Path> {
     if path.is_empty() && flags.contains(AtFlags::AT_EMPTY_PATH) {
-        if let Some(pipe) = file(dirfd).ok().and_then(|file| pipe::nameless(&file)) {
-            return Ok(pipe);
+        let open = file(dirfd).ok();
+        if let Some(location) = open.and_then(|file| nameless::location(&file)) {
+            return Ok(location);
         }
     }
     vfs().lookup(caller, dirfd, path, flags)
@@ -326,6 +328,7 @@ const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
 const MQUEUE_MAGIC: i64 = 0x1980_0202;
 const PIPEFS_MAGIC: i64 = 0x5049_5045;
+const SOCKFS_MAGIC: i64 = 0x534f_434b;
 const ST_RDONLY: i64 = 1;
 const ST_VALID: i64 = 0x20;
 
@@ -369,6 +372,7 @@ pub(super) fn magic_of(location: &Path) -> i64 {
         (None, "devpts") => DEVPTS_SUPER_MAGIC,
         (None, "mqueue") => MQUEUE_MAGIC,
         (None, "pipefs") => PIPEFS_MAGIC,
+        (None, "sockfs") => SOCKFS_MAGIC,
         (None, _) => 0,
     }
 }

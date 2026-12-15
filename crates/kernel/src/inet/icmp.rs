@@ -22,15 +22,15 @@ use net::{
     },
     Bytes, Packet, Payload,
 };
-use vfs::{AnonymousInode, FileOps, OpenFile, PollEvents, PollHead};
+use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
     filter::Filter,
-    next_inode,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
     Common, Family, Queue, DEFAULT_TTL,
 };
 use crate::{
+    fs::nameless::socket_inode,
     namespace::{Net, NetNs},
     netdev::ioctl,
     poll::Head,
@@ -348,7 +348,7 @@ pub struct RawSocket {
     pub net: NetNs,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
-    ino: u64,
+    inode: OwnedInode,
 }
 
 impl RawSocket {
@@ -370,7 +370,7 @@ impl RawSocket {
                 error: None,
             }),
             head: Arc::new(Head::new()),
-            ino: next_inode(),
+            inode: socket_inode(),
         });
         socket.net.inet.raw.add(&socket);
         socket
@@ -656,11 +656,11 @@ impl FileOps for RawSocket {
     }
 
     fn name(&self) -> Vec<u8> {
-        format!("socket:[{}]", self.ino).into_bytes()
+        format!("socket:[{}]", self.inode.ino).into_bytes()
     }
 
-    fn inode(&self) -> AnonymousInode {
-        super::socket_inode(self.ino)
+    fn owned(&self) -> Option<&OwnedInode> {
+        Some(&self.inode)
     }
 }
 

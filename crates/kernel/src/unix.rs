@@ -32,9 +32,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use abi::{Errno, Ioctl, Signal, Ucred};
 use cred::Capability;
 use landlock::{Domain, Scope};
-use vfs::{AnonymousInode, Dev, FileOps, OpenFile, Path, PollEvents, PollHead};
+use vfs::{FileOps, OpenFile, OwnedInode, Path, PollEvents, PollHead};
 
 use crate::{
+    fs::nameless::socket_inode,
     namespace::{Identity, Net, NetNs},
     netdev::ioctl,
     poll::Head,
@@ -272,6 +273,7 @@ pub struct Socket {
     domain: Option<Domain>,
     state: IrqSpinLock<State>,
     head: Arc<Head>,
+    inode: OwnedInode,
 }
 
 /// What a sender attaches to its bytes.
@@ -369,6 +371,7 @@ impl Socket {
                 closed: false,
             }),
             head: Arc::new(Head::new()),
+            inode: socket_inode(),
         })
     }
 
@@ -428,6 +431,11 @@ impl Socket {
                 return name;
             }
         }
+    }
+
+    /// The permissions its file gets from `bind`, before the umask.
+    pub fn perm(&self) -> u32 {
+        self.inode.perm()
     }
 
     pub fn kind(&self) -> Kind {
@@ -1208,16 +1216,6 @@ pub(crate) fn raise_sigpipe() {
     let _ = signal::send_thread(current.task(), info);
 }
 
-/// The device of every socket's inode, an anonymous one as on Linux.
-const SOCKET_DEV: Dev = Dev::new(0, 8);
-const S_IFSOCK: u32 = 0o140000;
-
-impl Socket {
-    fn ino(&self) -> u64 {
-        self as *const Socket as u64 / 64
-    }
-}
-
 impl FileOps for Socket {
     fn read(&self, file: &OpenFile, buf: &mut [u8]) -> vfs::Result<usize> {
         if buf.is_empty() {
@@ -1260,15 +1258,10 @@ impl FileOps for Socket {
     }
 
     fn name(&self) -> Vec<u8> {
-        format!("socket:[{}]", self.ino()).into_bytes()
+        format!("socket:[{}]", self.inode.ino).into_bytes()
     }
 
-    fn inode(&self) -> AnonymousInode {
-        AnonymousInode {
-            mode: S_IFSOCK | 0o777,
-            dev: SOCKET_DEV,
-            ino: self.ino(),
-            ..AnonymousInode::ANON
-        }
+    fn owned(&self) -> Option<&OwnedInode> {
+        Some(&self.inode)
     }
 }
