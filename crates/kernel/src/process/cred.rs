@@ -36,7 +36,10 @@ impl Slot {
         let mut cred = self.cred.lock();
         self.nested
             .store(!new.user_ns.is_initial(), Ordering::Relaxed);
-        *cred = new;
+        let old = core::mem::replace(&mut *cred, new);
+        drop(cred);
+        // What they held may take a while to let go.
+        drop(old);
     }
 
     #[inline]
