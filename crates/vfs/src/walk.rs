@@ -153,6 +153,9 @@ impl<'a> Walk<'a> {
             return Err(Errno::ENOTDIR);
         }
         self.cred.check(&meta, Access::EXEC)?;
+        if dir.mount.fs.keeps_dentries() {
+            crate::dentry::keep(&dir.dentry);
+        }
         match component {
             b"." => Ok(dir.clone()),
             b".." => Ok(self.up(dir)),

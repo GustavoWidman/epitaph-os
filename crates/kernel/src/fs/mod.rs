@@ -139,6 +139,7 @@ pub fn filesystem(name: &[u8]) -> vfs::Result<Arc<dyn FileSystem>> {
 /// Drops the cached pages no one maps or reads, of every mounted
 /// filesystem and every block device, as `/proc/sys/vm/drop_caches` asks.
 pub fn drop_caches() {
+    vfs().forget_dentries();
     for root in vfs().mount_roots() {
         root.filesystem().drop_caches();
     }

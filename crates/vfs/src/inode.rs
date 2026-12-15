@@ -479,6 +479,13 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// Whether walks keep the dentries of its directories alive between
+    /// them, which pays for a filesystem whose inodes outlive their
+    /// dentries anyway, as a disk filesystem's cached inodes do.
+    fn keeps_dentries(&self) -> bool {
+        false
+    }
+
     /// Drops the cached file pages no one maps or reads, as
     /// `/proc/sys/vm/drop_caches` asks; returns how many. A filesystem
     /// whose pages are its only copy of the data keeps them.
