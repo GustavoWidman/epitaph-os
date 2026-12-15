@@ -10,6 +10,7 @@
 //! The hierarchy's lock comes before that of the process table and those of
 //! the threads of processes. No file is told of a change under it.
 
+mod devices;
 pub mod files;
 pub mod memory;
 
@@ -36,7 +37,8 @@ use crate::{
     sync::IrqSpinLock,
 };
 
-pub use cgroup::{Id, Members, ROOT};
+pub use self::devices::{change_filters, permit_device};
+pub use cgroup::{devices::Filter, Id, Members, ROOT};
 
 type Tree = cgroup::Tree<Arc<Dir>>;
 

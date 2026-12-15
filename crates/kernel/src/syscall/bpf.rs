@@ -1,0 +1,405 @@
+//! `bpf`, for the programs that limit the devices of control groups. There
+//! are no maps and no programs of another type, and asking for one fails
+//! with `EINVAL`, as on a Linux that was built without.
+
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, sync::Weak, vec::Vec};
+
+use ::bpf::device::{Instruction, Program, Refused, MAX_INSTRUCTIONS};
+use ::cgroup::devices::Sharing;
+use abi::{Errno, OpenFlags};
+use cred::Capability;
+use vfs::{FileOps, OpenFile, PollEvents};
+
+use super::Result;
+use crate::{
+    cgroup::{self, Filter},
+    process::{self, current},
+    sync::SpinLock,
+    time, uaccess,
+};
+
+const PROG_LOAD: u32 = 5;
+const PROG_ATTACH: u32 = 8;
+const PROG_DETACH: u32 = 9;
+const PROG_GET_NEXT_ID: u32 = 11;
+const PROG_GET_FD_BY_ID: u32 = 13;
+const OBJ_GET_INFO_BY_FD: u32 = 15;
+const PROG_QUERY: u32 = 16;
+
+/// `BPF_PROG_TYPE_CGROUP_DEVICE` and what attaches one, `BPF_CGROUP_DEVICE`.
+const DEVICE_PROGRAM: u32 = 15;
+const TO_DEVICES: u32 = 6;
+
+/// `BPF_F_REPLACE`.
+const REPLACE: u32 = 4;
+/// `BPF_F_QUERY_EFFECTIVE`.
+const EFFECTIVE: u32 = 1;
+/// `BPF_F_STRICT_ALIGNMENT` and `BPF_F_ANY_ALIGNMENT`, about loads that no
+/// such program can have.
+const ALIGNMENT: u32 = 3;
+
+/// The size of `union bpf_attr`, in words.
+const WORDS: usize = 42;
+/// The size of `struct bpf_prog_info`, in words.
+const INFO_WORDS: usize = 58;
+/// The largest size of either that a newer program may pass.
+const MAX_SIZE: usize = 4096;
+
+/// The programs there are, by number.
+static LOADED: SpinLock<Loaded> = SpinLock::new(Loaded {
+    programs: BTreeMap::new(),
+    last: 0,
+});
+
+struct Loaded {
+    programs: BTreeMap<u32, Weak<Filter>>,
+    last: u32,
+}
+
+/// `union bpf_attr` or `struct bpf_prog_info`, at `address`.
+struct Fields<const N: usize> {
+    words: [u32; N],
+    address: u64,
+    size: usize,
+}
+
+impl<const N: usize> Fields<N> {
+    /// Reads `size` bytes, or fewer when there are no more fields. `E2BIG`
+    /// if something is set in one that the kernel does not know.
+    fn read(address: u64, size: u32) -> Result<Fields<N>> {
+        let size = size as usize;
+        if size > MAX_SIZE {
+            return Err(Errno::E2BIG);
+        }
+        let known = size.min(N * 4);
+        if uaccess::read_vec(address + known as u64, size - known)?
+            .iter()
+            .any(|&byte| byte != 0)
+        {
+            return Err(Errno::E2BIG);
+        }
+        let mut bytes = uaccess::read_vec(address, known)?;
+        bytes.resize(N * 4, 0);
+        let mut words = [0; N];
+        for (word, bytes) in words.iter_mut().zip(bytes.as_chunks().0) {
+            *word = u32::from_ne_bytes(*bytes);
+        }
+        Ok(Fields {
+            words,
+            address,
+            size: known,
+        })
+    }
+
+    /// The field at byte `at`.
+    fn word(&self, at: usize) -> u32 {
+        self.words[at / 4]
+    }
+
+    fn long(&self, at: usize) -> u64 {
+        u64::from(self.word(at)) | u64::from(self.word(at + 4)) << 32
+    }
+
+    /// `EINVAL` if a field from byte `end` on is set.
+    fn end_at(&self, end: usize) -> Result<()> {
+        match self.words[end / 4..].iter().all(|&word| word == 0) {
+            true => Ok(()),
+            false => Err(Errno::EINVAL),
+        }
+    }
+
+    /// Sets the field at byte `at` in the caller's memory, if that has it.
+    fn put(&self, at: usize, value: u32) -> Result<()> {
+        match at + 4 <= self.size {
+            true => uaccess::write(self.address + at as u64, &value),
+            false => Ok(()),
+        }
+    }
+}
+
+type Attributes = Fields<WORDS>;
+
+/// The descriptor of a loaded program.
+struct ProgramFile(Arc<Filter>);
+
+impl FileOps for ProgramFile {
+    fn read(&self, _file: &OpenFile, _buf: &mut [u8]) -> vfs::Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn write(&self, _file: &OpenFile, _buf: &[u8]) -> vfs::Result<usize> {
+        Err(Errno::EINVAL)
+    }
+
+    fn poll(&self, _file: &OpenFile) -> PollEvents {
+        PollEvents::IN | PollEvents::OUT | PollEvents::RDNORM | PollEvents::WRNORM
+    }
+
+    fn name(&self) -> Vec<u8> {
+        b"anon_inode:bpf-prog".to_vec()
+    }
+
+    fn fdinfo(&self) -> String {
+        format!(
+            "prog_type:\t{DEVICE_PROGRAM}\nprog_jited:\t0\nprog_id:\t{}\n",
+            self.0.id
+        )
+    }
+}
+
+pub fn bpf(command: u32, attributes: u64, size: u32) -> Result {
+    let attributes = Attributes::read(attributes, size)?;
+    match command {
+        PROG_LOAD => load(&attributes),
+        PROG_ATTACH => attach(&attributes),
+        PROG_DETACH => detach(&attributes),
+        PROG_QUERY => query(&attributes),
+        PROG_GET_NEXT_ID => next_id(&attributes),
+        PROG_GET_FD_BY_ID => by_id(&attributes),
+        OBJ_GET_INFO_BY_FD => info(&attributes),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+/// Whether the caller has `capability` or the one that held all of them.
+fn capable(capability: Capability) -> bool {
+    process::capable(capability) || process::capable(Capability::SysAdmin)
+}
+
+fn load(attributes: &Attributes) -> Result {
+    let (kind, count) = (attributes.word(0), attributes.word(4) as usize);
+    if attributes.word(44) & !ALIGNMENT != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if !capable(Capability::Bpf) {
+        return Err(Errno::EPERM);
+    }
+    if count == 0 || count > MAX_INSTRUCTIONS {
+        return Err(Errno::E2BIG);
+    }
+    if !capable(Capability::NetAdmin) {
+        return Err(Errno::EPERM);
+    }
+    // Past the type to attach it as, which does not matter for these, there
+    // are only descriptions of the program's source, and its maps.
+    if kind != DEVICE_PROGRAM || attributes.word(64) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    attributes.end_at(72)?;
+    let bytes = uaccess::read_vec(attributes.long(8), count * Instruction::SIZE)?;
+    let (chunks, _) = bytes.as_chunks();
+    let instructions = chunks.iter().copied().map(Instruction::decode).collect();
+    uaccess::read::<u8>(attributes.long(16))?;
+    let name = name(attributes)?;
+    let program = Program::check(instructions).map_err(|refused| {
+        let told = tell(attributes, &format!("{refused:?}\n"));
+        told.err().unwrap_or(match refused {
+            Refused::Length => Errno::E2BIG,
+            Refused::Unset(_) | Refused::Load(_) => Errno::EACCES,
+            _ => Errno::EINVAL,
+        })
+    })?;
+    let filter = {
+        let uid = process::cred().uid;
+        let mut loaded = LOADED.lock();
+        loaded
+            .programs
+            .retain(|_, filter| filter.strong_count() > 0);
+        let id = loop {
+            loaded.last = loaded.last % (i32::MAX as u32) + 1;
+            if !loaded.programs.contains_key(&loaded.last) {
+                break loaded.last;
+            }
+        };
+        let filter = Arc::new(Filter {
+            id,
+            program,
+            name,
+            uid,
+            loaded: time::now().as_nanos(),
+        });
+        loaded.programs.insert(id, Arc::downgrade(&filter));
+        filter
+    };
+    descriptor(filter)
+}
+
+/// The name that a program is loaded with: letters, digits, `_` and `.`.
+fn name(attributes: &Attributes) -> Result<[u8; 16]> {
+    let mut name = [0; 16];
+    for (at, four) in name.as_chunks_mut().0.iter_mut().enumerate() {
+        *four = attributes.word(48 + at * 4).to_ne_bytes();
+    }
+    let end = name.iter().position(|&byte| byte == 0);
+    let (text, _) = name.split_at(end.ok_or(Errno::EINVAL)?);
+    let fits = |byte: &u8| byte.is_ascii_alphanumeric() || b"_.".contains(byte);
+    match text.iter().all(fits) {
+        true => Ok(name),
+        false => Err(Errno::EINVAL),
+    }
+}
+
+/// Writes why a program is refused to the log that its loader asks for.
+fn tell(attributes: &Attributes, text: &str) -> Result<()> {
+    let (level, size) = (attributes.word(24), attributes.word(28) as usize);
+    if level == 0 || size == 0 {
+        return Ok(());
+    }
+    let length = text.len().min(size - 1);
+    let buffer = attributes.long(32);
+    uaccess::copy_to_user(buffer, &text.as_bytes()[..length])?;
+    uaccess::copy_to_user(buffer + length as u64, &[0])?;
+    match length == text.len() {
+        true => Ok(()),
+        false => Err(Errno::ENOSPC),
+    }
+}
+
+/// A new descriptor of `filter`, which `execve` closes.
+fn descriptor(filter: Arc<Filter>) -> Result {
+    let file = OpenFile::anonymous(Arc::new(ProgramFile(filter)), OpenFlags::O_RDWR)?;
+    let fd = current().thread().files().insert(file, true)?;
+    Ok(fd as u64)
+}
+
+fn file(fd: u32) -> Result<Arc<OpenFile>> {
+    current().thread().files().get(fd as i32)
+}
+
+/// The program that `fd` is of; `EINVAL` if it is something else.
+fn program(fd: u32) -> Result<Arc<Filter>> {
+    let file = file(fd)?.ops_as::<ProgramFile>().ok_or(Errno::EINVAL)?;
+    Ok(file.0.clone())
+}
+
+fn attach(attributes: &Attributes) -> Result {
+    let (kind, flags) = (attributes.word(8), attributes.word(12));
+    attributes.end_at(32)?;
+    if kind != TO_DEVICES || attributes.word(20) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let sharing = Sharing::from_flags(flags & !REPLACE)?;
+    let filter = program(attributes.word(4))?;
+    let group = file(attributes.word(0))?;
+    cgroup::change_filters(group.path(), |_, _| Ok(()))?;
+    let old = match flags & REPLACE != 0 {
+        true if sharing != Sharing::Several => return Err(Errno::EINVAL),
+        true => Some(program(attributes.word(16))?),
+        false => None,
+    };
+    cgroup::change_filters(group.path(), |tree, id| {
+        tree.attach_filter(id, filter, old.as_ref(), sharing, attributes.long(24))
+    })?;
+    Ok(0)
+}
+
+fn detach(attributes: &Attributes) -> Result {
+    attributes.end_at(32)?;
+    if attributes.word(8) != TO_DEVICES || attributes.word(12) != 0 || attributes.word(20) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let group = file(attributes.word(0))?;
+    let filter = program(attributes.word(4)).ok();
+    cgroup::change_filters(group.path(), |tree, id| {
+        tree.detach_filter(id, filter.as_ref(), attributes.long(24))
+    })?;
+    Ok(0)
+}
+
+fn query(attributes: &Attributes) -> Result {
+    if !capable(Capability::NetAdmin) {
+        return Err(Errno::EPERM);
+    }
+    attributes.end_at(64)?;
+    let (flags, room) = (attributes.word(8), attributes.word(24) as usize);
+    let effective = flags & EFFECTIVE != 0;
+    let each = attributes.long(32);
+    if flags & !EFFECTIVE != 0 || attributes.word(4) != TO_DEVICES || effective && each != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let group = file(attributes.word(0))?;
+    let (filters, flags, revision) = cgroup::change_filters(group.path(), |tree, id| {
+        let own = tree.filters(id)?;
+        Ok(match effective {
+            true => (tree.effective_filters(id), 0, 0),
+            false => (own.filters, own.sharing.flags(), own.revision),
+        })
+    })?;
+    attributes.put(12, flags)?;
+    attributes.put(24, filters.len() as u32)?;
+    attributes.put(56, revision as u32)?;
+    attributes.put(60, (revision >> 32) as u32)?;
+    let ids = attributes.long(16);
+    if room == 0 || ids == 0 {
+        return Ok(0);
+    }
+    for (at, filter) in filters.iter().take(room).enumerate() {
+        uaccess::write(ids + at as u64 * 4, &filter.id)?;
+        if each != 0 {
+            uaccess::write(each + at as u64 * 4, &flags)?;
+        }
+    }
+    match filters.len() > room {
+        true => Err(Errno::ENOSPC),
+        false => Ok(0),
+    }
+}
+
+fn next_id(attributes: &Attributes) -> Result {
+    attributes.end_at(8)?;
+    process::require(Capability::SysAdmin)?;
+    let from = attributes.word(0).checked_add(1).ok_or(Errno::EINVAL)?;
+    let next = {
+        let loaded = LOADED.lock();
+        let mut after = loaded.programs.range(from..);
+        after
+            .find(|(_, filter)| filter.strong_count() > 0)
+            .map(|(&id, _)| id)
+    };
+    attributes.put(4, next.ok_or(Errno::ENOENT)?)?;
+    Ok(0)
+}
+
+fn by_id(attributes: &Attributes) -> Result {
+    attributes.end_at(4)?;
+    process::require(Capability::SysAdmin)?;
+    let filter = {
+        let loaded = LOADED.lock();
+        let filter = loaded.programs.get(&attributes.word(0));
+        filter.and_then(Weak::upgrade)
+    };
+    descriptor(filter.ok_or(Errno::ENOENT)?)
+}
+
+/// `BPF_OBJ_GET_INFO_BY_FD` of a program. Its tag, a hash of it, is zero.
+fn info(attributes: &Attributes) -> Result {
+    attributes.end_at(16)?;
+    let filter = program(attributes.word(0))?;
+    let asked = Fields::<INFO_WORDS>::read(attributes.long(8), attributes.word(4))?;
+    let mut words = asked.words;
+    let mut set = |at: usize, value: u32| words[at / 4] = value;
+    // How much there is of what it has not: machine code and its symbols,
+    // maps, descriptions of its functions and lines, and tags of its parts.
+    for count in [16, 20, 52, 104, 108, 144, 148, 168, 180] {
+        set(count, 0);
+    }
+    set(0, DEVICE_PROGRAM);
+    set(4, filter.id);
+    set(40, filter.loaded as u32);
+    set(44, (filter.loaded >> 32) as u32);
+    set(48, process::cred().user_ns.shown_uid(filter.uid));
+    for (at, four) in filter.name.as_chunks().0.iter().enumerate() {
+        set(64 + at * 4, u32::from_ne_bytes(*four));
+    }
+    let instructions = filter.program.instructions();
+    if capable(Capability::Bpf) {
+        let (room, to) = (asked.word(20) as usize, asked.long(32));
+        let bytes: Vec<u8> = instructions.iter().flat_map(|one| one.encode()).collect();
+        set(20, bytes.len() as u32);
+        uaccess::copy_to_user(to, &bytes[..bytes.len().min(room)])?;
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    uaccess::copy_to_user(asked.address, &bytes[..asked.size])?;
+    attributes.put(4, asked.size as u32)?;
+    Ok(0)
+}

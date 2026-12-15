@@ -29,6 +29,7 @@ numbers! {
     adjtimex 159 171
     arch_prctl 158 -1
     bind 49 200
+    bpf 321 280
     brk 12 214
     cachestat 451 451
     capget 125 90

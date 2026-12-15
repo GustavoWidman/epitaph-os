@@ -16,8 +16,8 @@ use crate::inode::holder_of;
 use crate::inotify;
 use crate::path::{Path, STATX_BASIC_STATS};
 use crate::{
-    Cred, Dev, DirectIo, Errno, FileType, Inode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt,
-    PAGE_SIZE,
+    Access, Cred, Dev, DirectIo, Errno, FileType, Inode, Result, SetAttr, SleepyMutex, TimeSet,
+    WriteAt, PAGE_SIZE,
 };
 
 /// What the kernel implements for a file whose data does not live in an
@@ -202,6 +202,13 @@ pub fn same_watcher(a: &Arc<dyn Watcher>, b: &Arc<dyn Watcher>) -> bool {
     core::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
+/// What is done with the node of a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceUse {
+    Make,
+    Open(Access),
+}
+
 /// How the VFS reaches the kernel's [`FileOps`] when a path opens a special
 /// file.
 pub trait SpecialFiles: Send + Sync {
@@ -217,6 +224,12 @@ pub trait SpecialFiles: Send + Sync {
     /// Opens the block device `rdev`; `ENXIO` if no disk has it.
     fn open_block_device(&self, _rdev: Dev, _flags: OpenFlags) -> Result<Arc<dyn FileOps>> {
         Err(Errno::ENXIO)
+    }
+
+    /// Fails with `EPERM` if the caller may not do `what` with a device,
+    /// whatever the mode of its node says.
+    fn permit_device(&self, _kind: FileType, _rdev: Dev, _what: DeviceUse) -> Result<()> {
+        Ok(())
     }
 
     /// Opens the FIFO at `fifo`: one end of the pipe object the kernel keeps

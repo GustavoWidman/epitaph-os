@@ -310,7 +310,8 @@ pub fn faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> Result {
             location.access(caller.cred, access)
         } else {
             location.access(&caller.cred.for_access(), access)
-        }
+        }?;
+        vfs().permit_device(&location.metadata(), access)
     })?;
     Ok(0)
 }

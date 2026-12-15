@@ -11,7 +11,7 @@ use landlock::Fs;
 
 use crate::confine::{making, removing, Move};
 use crate::dentry::Dentry;
-use crate::file::{AccessMode, OpenFile, SpecialFiles};
+use crate::file::{AccessMode, DeviceUse, OpenFile, SpecialFiles};
 use crate::inode::same_inode;
 use crate::inotify;
 use crate::mount::{cover, Mount, MountFlags, Mounted};
@@ -19,8 +19,7 @@ use crate::mount_ns::{MountNs, NewMount};
 use crate::path::Path;
 use crate::walk::{Last, Parent, Walk};
 use crate::{
-    Access, Change, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle, Inode, NewNode, NodeKind,
-    RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID,
+    Access, Change, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID, WHITEOUT_DEV,
 };
 
 pub const RENAME_NOREPLACE: u32 = 1;
@@ -245,6 +244,7 @@ impl Vfs {
                 wanted = wanted | Access::WRITE;
             }
             target.access(caller.cred, wanted)?;
+            self.permit_device(&meta, wanted)?;
             target.inode().check_open(wanted)?;
             if wanted.contains(Access::WRITE) && meta.file_type == FileType::Regular {
                 let change = match truncate {
@@ -322,6 +322,19 @@ impl Vfs {
         let file = OpenFile::open_inode(file, access, flags)?.with_rights(rights);
         file.opened();
         Ok(opened(file, caller))
+    }
+
+    /// Whether the caller may have `access` to the file that `meta` is of as
+    /// far as it is a device: `EPERM` if not.
+    pub fn permit_device(&self, meta: &Metadata, access: Access) -> Result<()> {
+        match meta.file_type {
+            FileType::CharDevice if meta.rdev == WHITEOUT_DEV => Ok(()),
+            kind @ (FileType::CharDevice | FileType::BlockDevice) => {
+                let what = DeviceUse::Open(access);
+                self.special.permit_device(kind, meta.rdev, what)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Opens the character device at `target`, which the kernel found for
@@ -507,8 +520,14 @@ impl Vfs {
         match kind {
             // A whiteout stands for no device.
             NodeKind::CharDevice(Dev { major: 0, minor: 0 }) => {}
-            NodeKind::CharDevice(_) | NodeKind::BlockDevice(_) => {
+            NodeKind::CharDevice(dev) | NodeKind::BlockDevice(dev) => {
+                let file_type = match kind {
+                    NodeKind::BlockDevice(_) => FileType::BlockDevice,
+                    _ => FileType::CharDevice,
+                };
                 caller.cred.require(Capability::Mknod)?;
+                self.special
+                    .permit_device(file_type, dev, DeviceUse::Make)?;
             }
             _ => {}
         }

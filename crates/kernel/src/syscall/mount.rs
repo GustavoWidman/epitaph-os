@@ -7,8 +7,8 @@ use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
 use cred::{Capability, Cred, UserNs};
 use overlay::options::{Asked, Value};
 use vfs::{
-    FileOps, FileSystem, FileType, MountFlags, MountNs, NewMount, OpenFile, Path, PollEvents,
-    Propagation, SleepyMutex,
+    Access, FileOps, FileSystem, FileType, MountFlags, MountNs, NewMount, OpenFile, Path,
+    PollEvents, Propagation, SleepyMutex,
 };
 
 use super::{read_path, with_caller, Result};
@@ -268,6 +268,11 @@ fn filesystem(
     if meta.file_type != FileType::BlockDevice {
         return Err(Errno::ENOTBLK);
     }
+    let access = match read_only {
+        true => Access::READ,
+        false => Access::READ | Access::WRITE,
+    };
+    fs::vfs().permit_device(&meta, access)?;
     let device = crate::block::device(meta.rdev).ok_or(Errno::ENXIO)?;
     let name = String::from_utf8_lossy(source).into_owned();
     Ok(fs::ext4::mount(device, name, read_only)?)
