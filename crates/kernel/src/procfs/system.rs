@@ -1,6 +1,6 @@
 //! The files about the whole system: `/proc/meminfo`, `/proc/cpuinfo`,
-//! `/proc/stat`, `/proc/mounts`, `/proc/diskstats`, and the `/proc/sys`
-//! tree.
+//! `/proc/stat`, `/proc/mounts`, `/proc/cmdline`, `/proc/partitions`,
+//! `/proc/diskstats`, and the `/proc/sys` tree.
 
 use alloc::{format, string::String};
 use core::fmt::Write;
@@ -24,6 +24,7 @@ pub const VERSION: &str = "#1 SMP Epitaph";
 pub(super) static ROOT: Table = Table {
     id: 1,
     entries: &[
+        ("cmdline", Entry::File(cmdline)),
         ("cpuinfo", Entry::File(cpuinfo)),
         ("diskstats", Entry::File(diskstats)),
         ("filesystems", Entry::File(filesystems)),
@@ -31,6 +32,7 @@ pub(super) static ROOT: Table = Table {
         ("meminfo", Entry::File(meminfo)),
         ("mounts", Entry::File(mounts)),
         ("net", Entry::Dir(&NET)),
+        ("partitions", Entry::File(partitions)),
         ("stat", Entry::File(stat)),
         ("sys", Entry::Dir(&SYS)),
         ("uptime", Entry::File(uptime)),
@@ -245,6 +247,10 @@ fn version() -> String {
     format!("Linux version {RELEASE} (epitaph) {VERSION}\n")
 }
 
+fn cmdline() -> String {
+    format!("{}\n", String::from_utf8_lossy(crate::cmdline::get()))
+}
+
 fn filesystems() -> String {
     String::from("nodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tdevpts\n\text4\n")
 }
@@ -279,6 +285,22 @@ fn mounts() -> String {
             source.as_deref().unwrap_or(name),
             String::from_utf8_lossy(&at),
             mount.filesystem().options()
+        );
+    }
+    out
+}
+
+/// Every block device and its size in KiB.
+fn partitions() -> String {
+    let mut out = String::from("major minor  #blocks  name\n\n");
+    for device in block::devices() {
+        let _ = writeln!(
+            out,
+            "{:4}  {:7} {:10} {}",
+            device.dev.major,
+            device.dev.minor,
+            device.bytes() / 1024,
+            device.name,
         );
     }
     out

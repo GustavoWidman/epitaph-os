@@ -5,14 +5,14 @@
 pub mod devpts;
 pub mod ext4;
 
-use alloc::sync::Arc;
+use alloc::{format, string::String, sync::Arc};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::{AtFlags, Errno, Seals, Timespec, AT_FDCWD};
 use spin::Once;
 use vfs::{
     tmpfs::Tmpfs, unpack_initramfs, Caller, Clock, Cred, Dev, FdTable, FileSystem, FsContext,
-    MountFlags, NewNode, NodeKind, Path, Vfs,
+    Inode, MountFlags, NewNode, NodeKind, Path, Vfs,
 };
 
 use crate::{block, dev, initrd, kprintln, procfs, time};
@@ -111,6 +111,7 @@ fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
             },
         )?;
     }
+    link_partitions(&root)?;
     let cred = Cred::root();
     let files = FdTable::new(0);
     let fs = FsContext::new(vfs.root());
@@ -121,6 +122,59 @@ fn mount_devfs(vfs: &Vfs, clock: Arc<dyn Clock>) -> vfs::Result<()> {
     };
     let at = vfs.lookup(&caller, AT_FDCWD, b"/dev", AtFlags::empty())?;
     vfs.mount(&at, devfs, MountFlags::default())
+}
+
+fn make(
+    dir: &Arc<dyn Inode>,
+    name: &str,
+    kind: NodeKind<'_>,
+    perm: u32,
+) -> vfs::Result<Arc<dyn Inode>> {
+    let node = NewNode {
+        kind,
+        perm,
+        uid: 0,
+        gid: 0,
+    };
+    dir.create(name.as_bytes(), node)
+}
+
+/// Links each partition's GUID to it under `disk/by-partuuid`, as udev
+/// does. The first partition with a GUID keeps it.
+fn link_partitions(devfs: &Arc<dyn Inode>) -> vfs::Result<()> {
+    let disk = make(devfs, "disk", NodeKind::Directory, 0o755)?;
+    let by_guid = make(&disk, "by-partuuid", NodeKind::Directory, 0o755)?;
+    for device in block::devices() {
+        let Some(guid) = device.partition_guid else {
+            continue;
+        };
+        let target = format!("../../{}", device.name);
+        let target = target.as_bytes();
+        match make(
+            &by_guid,
+            &guid_name(&guid),
+            NodeKind::Symlink { target },
+            0o777,
+        ) {
+            Ok(_) | Err(Errno::EEXIST) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// A GUID in its text form, whose first three fields GPT holds low byte
+/// first.
+fn guid_name(guid: &[u8; 16]) -> String {
+    const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut name = String::new();
+    for (at, &from) in ORDER.iter().enumerate() {
+        if matches!(at, 4 | 6 | 8 | 10) {
+            name.push('-');
+        }
+        name += &format!("{:02x}", guid[from]);
+    }
+    name
 }
 
 /// The device number of a filesystem without a disk.

@@ -7,6 +7,7 @@ extern crate std;
 pub mod acpi;
 pub mod arch;
 pub mod block;
+pub mod cmdline;
 pub mod console;
 pub mod dev;
 pub mod epoll;
@@ -73,6 +74,7 @@ pub unsafe extern "C" fn kernel_main(boot_info: *const BootInfo) -> ! {
         });
     }
     initrd::init(boot_info);
+    cmdline::init(boot_info);
     CurrentArch::serial().init();
     CurrentArch::init_kernel_address_space();
 

@@ -1,6 +1,6 @@
 #![no_std]
 
-pub const BOOT_INFO_VERSION: u32 = 3;
+pub const BOOT_INFO_VERSION: u32 = 4;
 
 /// Virtual address of physical address 0 in the direct map.
 pub const PHYS_OFFSET: u64 = 0xffff_8000_0000_0000;
@@ -50,6 +50,9 @@ pub struct BootInfo {
     /// The initramfs archive, or zero for both when there is none.
     pub initrd_phys: u64,
     pub initrd_len: u64,
+    /// The command line, in ASCII. It lies in `MEMORY_TYPE_BOOT_DATA`.
+    pub cmdline_phys: u64,
+    pub cmdline_len: u64,
 }
 
 #[repr(C)]
