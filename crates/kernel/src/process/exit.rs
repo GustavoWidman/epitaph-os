@@ -147,7 +147,8 @@ impl Process {
     }
 }
 
-/// The last thread of `process` has gone: hands its children on, gives its terminal up if it led a session, and tells the parent.
+/// The last thread of `process` has gone: hands its children on, gives its
+/// terminal up if it led a session, and tells the parent.
 fn become_zombie(process: &Arc<Process>, status: ExitStatus) {
     if process.pid == 1 {
         kprintln!("Epitaph init exited status={status}");
@@ -242,8 +243,7 @@ fn child_info(child: &Process, signal: Signal, status: ExitStatus) -> abi::Sigin
 
 /// Gives the `orphans` of `process` a new parent, the nearest process above
 /// it in its pid namespace that takes orphans or else the first one there,
-/// and tells that one of those that have
-/// already ended.
+/// and tells that one of those that have already ended.
 fn adopt(process: &Process, orphans: Vec<Arc<Process>>) {
     let ns = process.pid_ns();
     let Some(init) = ns.reaper().or_else(|| super::find(1)) else {
