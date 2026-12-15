@@ -1,0 +1,177 @@
+//! What of an address space is in memory, for the files in `/proc/<pid>`
+//! and for picking what to end when memory runs out.
+
+use core::ops::AddAssign;
+
+use cgroup::memory::Kind;
+
+use super::{
+    object::{is_guard, zero_page},
+    AddressSpace, Backing, Traits, Vma,
+};
+use crate::{
+    cgroup::memory,
+    mm::{frame, paging, PhysAddr, PAGE_SIZE},
+};
+
+/// How many pages are in memory, by what they hold.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Resident {
+    pub anonymous: u64,
+    pub file: u64,
+    /// Shared memory, and files that are only in memory.
+    pub shared: u64,
+}
+
+impl Resident {
+    pub fn total(&self) -> u64 {
+        self.anonymous + self.file + self.shared
+    }
+}
+
+/// Pages in memory that mappings map. A page that nobody else has is
+/// private, and the others are shared.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub shared_clean: u64,
+    pub shared_dirty: u64,
+    pub private_clean: u64,
+    pub private_dirty: u64,
+    pub anonymous: Share,
+    pub file: Share,
+    /// Shared memory, and files that are only in memory.
+    pub shared: Share,
+    pub dirty: Share,
+    /// What `mlock` keeps in memory.
+    pub locked: Share,
+}
+
+/// Pages, and what they come to when each is divided among the mappings
+/// that have it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Share {
+    pub pages: u64,
+    /// In bytes, times `PART`.
+    parts: u64,
+}
+
+/// The fraction of a byte that [`Share`] counts in.
+const PART: u64 = 1 << 12;
+
+impl Share {
+    pub fn kib(&self) -> u64 {
+        self.parts / PART / 1024
+    }
+
+    fn add(&mut self, mappings: u64) {
+        self.pages += 1;
+        self.parts += PAGE_SIZE as u64 * PART / mappings;
+    }
+}
+
+impl AddAssign for Share {
+    fn add_assign(&mut self, other: Share) {
+        self.pages += other.pages;
+        self.parts += other.parts;
+    }
+}
+
+impl AddAssign for Usage {
+    fn add_assign(&mut self, other: Usage) {
+        self.shared_clean += other.shared_clean;
+        self.shared_dirty += other.shared_dirty;
+        self.private_clean += other.private_clean;
+        self.private_dirty += other.private_dirty;
+        self.anonymous += other.anonymous;
+        self.file += other.file;
+        self.shared += other.shared;
+        self.dirty += other.dirty;
+        self.locked += other.locked;
+    }
+}
+
+impl Usage {
+    /// Every page.
+    pub fn resident(&self) -> Share {
+        let mut all = self.anonymous;
+        all += self.file;
+        all += self.shared;
+        all
+    }
+}
+
+impl AddressSpace {
+    /// How many pages are mapped, whoever else has them.
+    pub fn resident(&self) -> Resident {
+        let mut pages = Resident::default();
+        for vma in self.vmas() {
+            paging::leaves(self.root().table(), vma.start, vma.end, |leaf| {
+                let frame = leaf.frame();
+                if is_memory(frame) {
+                    *match memory::kind_of(frame) {
+                        Some(Kind::Private) => &mut pages.anonymous,
+                        Some(Kind::Shared) => &mut pages.shared,
+                        Some(Kind::File) | None => &mut pages.file,
+                    } += 1;
+                }
+            });
+        }
+        pages
+    }
+
+    /// How many pages the tables take that translate user addresses.
+    pub fn table_pages(&self) -> u64 {
+        paging::user_tables(self.root().table())
+    }
+
+    /// What of `vma`, one of the mappings here, is in memory.
+    pub fn usage(&self, vma: &Vma) -> Usage {
+        let mut usage = Usage::default();
+        paging::leaves(self.root().table(), vma.start, vma.end, |leaf| {
+            let frame = leaf.frame();
+            if !is_memory(frame) {
+                return;
+            }
+            let kind = memory::kind_of(frame);
+            let owners = u64::from(frame::page_info(frame).refcount());
+            // One owner of a page of an object is the object.
+            let mappings = match kind {
+                Some(Kind::Private) => owners,
+                _ => owners.saturating_sub(1),
+            }
+            .max(1);
+            let dirty = match (&vma.backing, kind) {
+                (_, Some(Kind::Private | Kind::Shared)) => true,
+                (_, None) | (Backing::Anonymous, _) => false,
+                (Backing::Object { object, first_page }, _) => {
+                    let page = (leaf.virt.as_u64() - vma.start.as_u64()) / PAGE_SIZE as u64;
+                    object.tracks_writes() && object.page_writable(first_page + page)
+                }
+            };
+            *match (mappings > 1, dirty) {
+                (true, false) => &mut usage.shared_clean,
+                (true, true) => &mut usage.shared_dirty,
+                (false, false) => &mut usage.private_clean,
+                (false, true) => &mut usage.private_dirty,
+            } += 1;
+            match kind {
+                Some(Kind::Private) => usage.anonymous.add(mappings),
+                Some(Kind::Shared) => usage.shared.add(mappings),
+                Some(Kind::File) | None => usage.file.add(mappings),
+            }
+            if dirty {
+                usage.dirty.add(mappings);
+            }
+            if vma.traits.contains(Traits::LOCKED) {
+                usage.locked.add(mappings);
+            }
+        });
+        usage
+    }
+}
+
+/// Whether a mapped frame is memory that the mapping takes up, and not one
+/// that stands for a page which has none.
+fn is_memory(frame: PhysAddr) -> bool {
+    frame != zero_page() && !is_guard(frame)
+}

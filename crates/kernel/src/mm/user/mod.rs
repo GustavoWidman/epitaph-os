@@ -6,6 +6,7 @@ mod advice;
 mod fault;
 mod file;
 mod object;
+mod usage;
 mod vma;
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
@@ -23,6 +24,7 @@ pub use self::{
     fault::{Access, Fault},
     file::FileObject,
     object::{KernelPages, MemoryObject, SharedAnonymous},
+    usage::{Resident, Share, Usage},
     vma::{Backing, Protection, Sharing, Traits, Vma, VmaName},
 };
 use super::{

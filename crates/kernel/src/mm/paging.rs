@@ -285,6 +285,29 @@ pub fn new_user_root() -> Option<PhysAddr> {
     Some(root)
 }
 
+/// How many tables, with the root, translate the user half of `root`.
+pub fn user_tables(root: PhysAddr) -> u64 {
+    let below = |entry: u64| match CurrentArch::is_present(entry) && CurrentArch::is_table(entry) {
+        true => tables_under(CurrentArch::entry_address(entry), LEVELS - 1),
+        false => 0,
+    };
+    1 + (0..USER_ROOT_SLOTS)
+        .map(|slot| below(table(root)[slot]))
+        .sum::<u64>()
+}
+
+/// The table in `frame`, and those it leads to.
+fn tables_under(frame: PhysAddr, level: usize) -> u64 {
+    if level == 1 {
+        return 1;
+    }
+    let lower = table(frame)
+        .iter()
+        .filter(|&&entry| CurrentArch::is_present(entry) && CurrentArch::is_table(entry))
+        .map(|&entry| tables_under(CurrentArch::entry_address(entry), level - 1));
+    1 + lower.sum::<u64>()
+}
+
 /// Frees a user root and every table of its user half. The frames those
 /// tables map are the caller's to release first.
 pub fn free_user_root(root: PhysAddr) {

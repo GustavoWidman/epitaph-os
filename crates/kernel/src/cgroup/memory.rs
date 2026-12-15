@@ -32,7 +32,7 @@ use super::with_tree;
 use crate::{
     fs::ext4,
     kprintln,
-    mm::{frame, user::AddressSpace, PhysAddr, PAGE_SIZE},
+    mm::{frame, PhysAddr, PAGE_SIZE},
     percpu,
     process::{
         self,
@@ -729,7 +729,7 @@ impl Preference {
 fn badness(process: &Process, total: u64) -> Option<i64> {
     let preference = process.oom.get();
     let mm = memory_of(process).filter(|_| preference != SPARED)?;
-    let pages = mm.with(|space| space.resident()) as i64;
+    let pages = mm.with(|space| space.resident().total()) as i64;
     Some(pages + i64::from(preference) * total as i64 / 1000)
 }
 
@@ -790,8 +790,8 @@ fn end_one(account: &Account) -> Room {
     let mm = memory_of(victim);
     let kib = mm
         .as_ref()
-        .map_or(0, |mm| mm.with(|space| space.resident()))
-        * PAGE_SIZE
+        .map_or(0, |mm| mm.with(|space| space.resident().total()))
+        * PAGE_SIZE as u64
         / 1024;
     kprintln!(
         "Epitaph memory: {} is at its limit, ending process {} with {kib} KiB",
@@ -828,15 +828,4 @@ fn end(process: &Arc<Process>) {
 
 fn kill(process: &Arc<Process>) {
     let _ = signal::send_process(process, signal::info(Signal::SIGKILL, SI_KERNEL));
-}
-
-impl AddressSpace {
-    /// How many pages are mapped, whoever else has them.
-    pub fn resident(&self) -> usize {
-        let mut pages = 0;
-        for vma in self.vmas() {
-            crate::mm::paging::leaves(self.root().table(), vma.start, vma.end, |_| pages += 1);
-        }
-        pages
-    }
 }

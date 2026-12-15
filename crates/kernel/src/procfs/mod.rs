@@ -6,6 +6,7 @@
 //! `/proc/self` is a link whose target is the caller's pid. An opening of a
 //! file reads one text of it from the start to the end, see [`Text`].
 
+mod memory;
 mod mounts;
 mod pid;
 mod system;
