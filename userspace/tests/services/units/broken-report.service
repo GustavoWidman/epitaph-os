@@ -1,0 +1,7 @@
+[Unit]
+Description=Runs because another unit failed
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=:true

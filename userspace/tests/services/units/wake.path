@@ -1,0 +1,5 @@
+[Unit]
+Description=Waits for a file
+
+[Path]
+PathExists=/run/wake

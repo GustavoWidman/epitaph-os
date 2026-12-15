@@ -1,0 +1,6 @@
+[Unit]
+Description=Runs when its timer says
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "echo tick >> /run/ticks"

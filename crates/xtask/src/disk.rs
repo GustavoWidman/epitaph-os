@@ -33,7 +33,7 @@ use crate::platform::Target;
 use crate::tree::{read, write_archive, Node, Tree};
 use crate::utils::{build_dir, path_as_str, run_command};
 
-const MIB: u64 = 1024 * 1024;
+pub(crate) const MIB: u64 = 1024 * 1024;
 /// Where the partition starts, and the room after it for the backup GPT.
 const GPT_BYTES: u64 = MIB;
 const BLOCK_SIZE: u64 = 4096;
@@ -211,14 +211,14 @@ fn add_programs(tree: &mut Tree, programs: &[(String, PathBuf)]) -> Result<(), S
 }
 
 /// How large a filesystem is to be.
-struct Size {
+pub(crate) struct Size {
     inodes: u64,
     fs_bytes: u64,
 }
 
 impl Size {
     /// Enough for `tree`, with `room` bytes and [`SPARE_INODES`] left.
-    fn of(tree: &Tree, room: u64) -> Self {
+    pub(crate) fn of(tree: &Tree, room: u64) -> Self {
         let files = tree.len() as u64;
         let bytes: u64 = tree
             .values()
@@ -242,7 +242,7 @@ impl Size {
 /// Makes the disk at `image`, a GPT whose one partition holds an ext4
 /// filesystem with `tree` in it, and returns that filesystem as e2fsprogs
 /// takes it.
-fn write_disk(image: &Path, tree: &Tree, size: &Size) -> Result<String, String> {
+pub(crate) fn write_disk(image: &Path, tree: &Tree, size: &Size) -> Result<String, String> {
     let _ = fs::remove_file(image);
     File::create(image)
         .and_then(|file| file.set_len(size.disk_bytes()))

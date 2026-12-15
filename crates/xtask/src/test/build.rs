@@ -7,14 +7,18 @@ use std::process::Command;
 use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
 use crate::commands::build::{build_kernel, build_loader};
 use crate::commands::image::assemble;
-use crate::disk::{build_disk, build_spare, build_store_disk, write_file};
+use crate::disk::{
+    build_disk, build_spare, build_store_disk, disk_image_path, store_image_path, write_file,
+};
 use crate::initramfs::{
-    build_disk_initramfs, build_initramfs, build_test_initramfs, test_initramfs_path,
+    build_disk_initramfs, build_initramfs, build_services_initramfs, build_test_initramfs,
+    test_initramfs_path,
 };
 use crate::linux_modules;
 use crate::nix_store;
+use crate::nixos::{self, Manager};
 use crate::platform::Target;
-use crate::utils::{build_dir, run_command};
+use crate::utils::{build_dir, run_command, workspace_root};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelBuild {
@@ -47,6 +51,7 @@ enum Initramfs {
     User,
     Nix,
     Disk,
+    Services,
 }
 
 fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
@@ -54,6 +59,7 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
         BootKind::Image(Image::Ktest) => (KernelBuild::Ktest, Initramfs::Default),
         BootKind::Image(Image::User) => (KernelBuild::Default, Initramfs::User),
         BootKind::Image(Image::Nix) => (KernelBuild::Default, Initramfs::Nix),
+        BootKind::Image(Image::Services) => (KernelBuild::Default, Initramfs::Services),
         BootKind::Image(
             Image::Disk
             | Image::Scsi
@@ -62,7 +68,9 @@ fn parts(kind: BootKind) -> (KernelBuild, Initramfs) {
             | Image::Net
             | Image::Bench
             | Image::Store
-            | Image::Hello,
+            | Image::Hello
+            | Image::Nixos
+            | Image::NixosSystemd,
         )
         | BootKind::Crash(_) => (KernelBuild::Default, Initramfs::Disk),
         BootKind::Image(Image::Default) => (KernelBuild::Default, Initramfs::Default),
@@ -87,6 +95,7 @@ pub(crate) fn initramfs_path(target: Target, kernel: Kernel, kind: BootKind) -> 
         (Initramfs::User, Kernel::Linux) => test_initramfs_path(target, "user-linux"),
         (Initramfs::User, Kernel::Epitaph) => test_initramfs_path(target, "user"),
         (Initramfs::Nix, _) => test_initramfs_path(target, "nix"),
+        (Initramfs::Services, _) => test_initramfs_path(target, "services"),
         (Initramfs::Disk, Kernel::Linux) => test_initramfs_path(target, "disk-linux"),
         (Initramfs::Disk, Kernel::Epitaph) => test_initramfs_path(target, "disk"),
     }
@@ -99,6 +108,7 @@ pub(crate) fn image_path(target: Target, kind: BootKind) -> PathBuf {
         Initramfs::User => "user",
         Initramfs::Nix => "nix",
         Initramfs::Disk => "disk",
+        Initramfs::Services => "services",
     };
     test_dir(target).join(format!("{}-{initramfs}.img", kernel.as_str()))
 }
@@ -118,22 +128,56 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     && kernel.is_none_or(|kernel| boot.kernels().contains(&kernel))
             })
         };
-        let is =
-            |image| move |boot: &&Boot| matches!(boot.kind, BootKind::Image(it) if it == image);
-        let (store, hello) = (
-            boots.iter().any(is(Image::Store)),
-            boots.iter().any(is(Image::Hello)),
-        );
-        let (user, nix, disk) = (
+        let uses = |disk: PathBuf| {
+            boots.iter().any(|boot| match boot.kind {
+                BootKind::Image(image) => image.disk_path(target).as_ref() == Some(&disk),
+                BootKind::Crash(_) => disk == disk_image_path(target),
+                BootKind::Exception(_) => false,
+            })
+        };
+        let managers: Vec<Manager> = [Manager::Epitaph, Manager::Systemd]
+            .into_iter()
+            .filter(|&manager| uses(nixos::disk_path(target, manager)))
+            .collect();
+        let (user, nix, disk, store, hello, services) = (
             needs(Initramfs::User, None),
             needs(Initramfs::Nix, None),
-            boots
-                .iter()
-                .any(|boot| boot.uses_disk() && !is(Image::Store)(boot) && !is(Image::Hello)(boot)),
+            uses(disk_image_path(target)),
+            uses(store_image_path(target, "store")),
+            uses(store_image_path(target, "hello")),
+            needs(Initramfs::Services, None),
         );
-        if user || nix || disk || store || hello {
+        if user || nix || disk || store || hello || services || !managers.is_empty() {
             let binaries = build_userspace(target)?;
             let runner = binaries.join("runner");
+            let programs = |names: &[&str]| -> Vec<(String, PathBuf)> {
+                let file = |name: &&str| (name.to_string(), binaries.join(name));
+                names.iter().map(file).collect()
+            };
+            if services || !managers.is_empty() {
+                let init = build_init(target)?;
+                if services {
+                    let dir = userspace_dir().join("services");
+                    let mut programs = programs(&["runner", "peer"]);
+                    programs.push(("lib".to_string(), dir.join("lib")));
+                    build_services_initramfs(
+                        target,
+                        Image::Services.test_deadline(),
+                        &init,
+                        &programs,
+                        &units(&dir.join("units"))?,
+                        &dir.join("fstab"),
+                        &files(&suites.services, &binaries),
+                    )?;
+                }
+                let mut programs = programs(&["runner", "listening"]);
+                programs.push(("init".to_string(), init));
+                let tests = files(&suites.nixos, &binaries);
+                for manager in managers {
+                    let deadline = Image::Nixos.test_deadline();
+                    nixos::build_disk(target, manager, deadline, &programs, &tests)?;
+                }
+            }
             if user {
                 let tests = files(&suites.user, &binaries);
                 if needs(Initramfs::User, Some(Kernel::Linux)) {
@@ -175,11 +219,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
                     )?;
                 }
                 if disk {
-                    let mut programs: Vec<(String, PathBuf)> =
-                        ["crash", "pressure", "fsync_append", "direct_reads"]
-                            .iter()
-                            .map(|name| (name.to_string(), binaries.join(name)))
-                            .collect();
+                    let mut programs =
+                        programs(&["crash", "pressure", "fsync_append", "direct_reads"]);
                     for (image, tests) in [(Image::Net, &suites.net), (Image::Bench, &suites.bench)]
                     {
                         programs.extend(tests.iter().filter_map(|test| match test {
@@ -285,16 +326,35 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, release: bool) -> Result<()
 /// Builds the runner and the test programs, and returns the directory that
 /// holds them.
 fn build_userspace(target: Target) -> Result<PathBuf, String> {
-    let dir = userspace_dir();
+    build_programs(
+        target,
+        &userspace_dir(),
+        "the userspace tests",
+        &["--locked"],
+    )
+}
+
+/// Builds the service manager. Not with `--locked`: its lockfile names the
+/// version of the crates it uses of this workspace, which releases raise.
+fn build_init(target: Target) -> Result<PathBuf, String> {
+    let dir = workspace_root().join("userspace").join("init");
+    Ok(build_programs(target, &dir, "the service manager", &[])?.join("init"))
+}
+
+/// Builds the static programs of the workspace `dir`, and returns the
+/// directory that holds them.
+fn build_programs(
+    target: Target,
+    dir: &Path,
+    what: &str,
+    options: &[&str],
+) -> Result<PathBuf, String> {
     run_command(
-        Command::new("cargo").current_dir(&dir).args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            target.linux_target(),
-        ]),
-        &format!("build the userspace tests for {}", target.as_str()),
+        Command::new("cargo")
+            .current_dir(dir)
+            .args(["build", "--release", "--target", target.linux_target()])
+            .args(options),
+        &format!("build {what} for {}", target.as_str()),
     )?;
     Ok(dir
         .join("target")
@@ -310,6 +370,21 @@ fn files(tests: &[UserTest], binaries: &Path) -> Vec<(String, PathBuf)> {
         .map(|test| match test {
             UserTest::Program(name) => (name.clone(), binaries.join(name)),
             UserTest::Script(name, path) => (format!("{name}.sh"), path.clone()),
+        })
+        .collect()
+}
+
+/// `(name, path)` of every unit file in `dir`.
+fn units(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let failed = |err| format!("failed to list {}: {err}", dir.display());
+    fs::read_dir(dir)
+        .map_err(failed)?
+        .map(|entry| {
+            let entry = entry.map_err(failed)?;
+            Ok((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            ))
         })
         .collect()
 }

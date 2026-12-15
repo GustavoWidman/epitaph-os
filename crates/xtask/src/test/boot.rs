@@ -22,8 +22,7 @@ use crate::commands::{
     spawn_stdout_reader, DiskDevice, Drive, QemuOutput, DEFAULT_MEMORY, HEADLESS,
 };
 use crate::disk::{
-    self, disk_image_path, spare_faults_path, spare_image_path, store_image_path, ROOT_LABEL,
-    ROOT_PARTUUID, ROOT_UUID,
+    self, spare_faults_path, spare_image_path, ROOT_LABEL, ROOT_PARTUUID, ROOT_UUID,
 };
 use crate::gdbstub::GdbSocket;
 use crate::image::set_kernel_options;
@@ -32,9 +31,6 @@ use crate::net::Card;
 /// How long a machine may take to finish printing after a fatal line, and to
 /// list its tasks.
 const GRACE: Duration = Duration::from_secs(3);
-/// How long it may take to power off after its suite ends, with what the
-/// tests left in its caches to write to a disk of a host that may be busy.
-const POWER_OFF: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(20);
 const TAIL_LINES: usize = 15;
 
@@ -104,7 +100,7 @@ fn run_once(boot: &Boot, work_dir: &Path, log: &Path) -> Report {
                     tail: None,
                 },
             };
-            if image.uses_disk() {
+            if image.disk_path(boot.target).is_some() {
                 report.results.extend(check_disk(image, work_dir));
             }
             return report;
@@ -156,8 +152,8 @@ impl Session {
         if image == Image::Ktest {
             disks = null_drive_args();
         }
-        if image.uses_disk() {
-            let disk = copy_disk(boot, work_dir)?;
+        if let Some(disk) = image.disk_path(boot.target) {
+            let disk = copy_disk(boot, &disk, work_dir)?;
             let mut etc = image.etc(&boot.expected);
             etc.push(("logical-block", format!("{}\n", boot.disk.logical_block())));
             if let Some(host) = &host {
@@ -289,6 +285,7 @@ impl Session {
         };
         let limit = scaled(image.boot_timeout());
         let kernel = kernel_path(boot.target, boot.kind);
+        let idle = scaled(image.idle_timeout());
         let mut suite = image.suite().map(Suite::new);
         let mut driver = Driver::new(&boot.scripts, start);
         let mut hooks = Hooks::new(std::mem::take(&mut self.hooks));
@@ -369,7 +366,7 @@ impl Session {
                     break Ok(());
                 }
                 let since = *done_at.get_or_insert(now);
-                if now.duration_since(since) > scaled(POWER_OFF) {
+                if now.duration_since(since) > scaled(image.shutdown_timeout()) {
                     break Err(Stop::Hung(
                         "the machine did not power off after the suite ended".into(),
                     ));
@@ -384,11 +381,11 @@ impl Session {
             let records_due = suite.as_ref().is_some_and(Suite::in_progress);
             if (records_due || !driver.waiting(now))
                 && done_at.is_none()
-                && now.duration_since(last_output) > scaled(image.idle_timeout())
+                && now.duration_since(last_output) > idle
             {
                 break Err(Stop::Hung(format!(
                     "the console was silent for {} s",
-                    scaled(image.idle_timeout()).as_secs()
+                    idle.as_secs()
                 )));
             }
         };
@@ -456,6 +453,9 @@ impl Session {
             }
         }
         results.extend(driver.finish(&why));
+        if image == Image::Services {
+            results.push(check_shutdown(image, &output));
+        }
         let elapsed = start.elapsed();
         let tail = stopped.is_err().then_some(tail);
         results.push(match stopped {
@@ -568,6 +568,20 @@ fn check_disk(image: Image, work_dir: &Path) -> Vec<Raw> {
         .collect()
 }
 
+/// Whether the units of `userspace/tests/services` that say so on the
+/// console as they stop did it in the reverse of the order they started in.
+fn check_shutdown(image: Image, output: &str) -> Raw {
+    let name = image.host_checks()[0].to_string();
+    let said: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("stopped: "))
+        .collect();
+    match said.as_slice() {
+        ["second", "first"] => Raw::pass(name, Duration::ZERO),
+        _ => Raw::fail(name, None, format!("the units that stopped: {said:?}")),
+    }
+}
+
 /// The disk image's file in a boot's work directory.
 const DISK: &str = "disk.img";
 
@@ -595,16 +609,10 @@ pub(super) fn data_drive(image: &Path) -> Drive<'_> {
     }
 }
 
-/// A copy of the disk `boot` needs in `work_dir`, for it alone to write.
-pub(super) fn copy_disk(boot: &Boot, work_dir: &Path) -> Result<PathBuf, String> {
+/// A copy of the disk image `from` in `work_dir`, for `boot` alone to write.
+pub(super) fn copy_disk(boot: &Boot, from: &Path, work_dir: &Path) -> Result<PathBuf, String> {
     let disk = work_dir.join(DISK);
-    let image = match boot.kind {
-        BootKind::Image(image @ (Image::Store | Image::Hello)) => {
-            store_image_path(boot.target, image.as_str())
-        }
-        _ => disk_image_path(boot.target),
-    };
-    copy(&image, &disk)?;
+    copy(from, &disk)?;
     if boot.disk.logical_block() != 512 {
         disk::write_table(&disk, boot.disk.logical_block())?;
     }

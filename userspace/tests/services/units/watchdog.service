@@ -1,0 +1,8 @@
+[Unit]
+Description=Is ready and then silent
+
+[Service]
+Type=notify
+NotifyAccess=all
+WatchdogSec=100ms
+ExecStart=/bin/sh -c "systemd-notify --ready; exec sleep 1000"

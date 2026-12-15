@@ -1,0 +1,7 @@
+[Unit]
+Description=Writes to the log
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "echo plain; echo '<3>grave'; logger -t talker -p user.warning through the socket"

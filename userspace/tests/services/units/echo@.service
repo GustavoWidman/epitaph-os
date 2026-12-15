@@ -1,0 +1,7 @@
+[Unit]
+Description=Answers one connection
+
+[Service]
+ExecStartPre=/bin/sh -c 'echo before > /run/echo; cat'
+ExecStart=/bin/sh -c 'echo "$REMOTE_ADDR" >> /run/echo; exec cat'
+StandardInput=socket

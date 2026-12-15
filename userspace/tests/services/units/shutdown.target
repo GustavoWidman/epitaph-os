@@ -1,0 +1,4 @@
+[Unit]
+Description=System is going down
+DefaultDependencies=no
+RefuseManualStart=yes

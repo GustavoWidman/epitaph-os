@@ -1,0 +1,30 @@
+[Unit]
+Description=Runs as another user within limits
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=user
+SupplementaryGroups=tty
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN
+NoNewPrivileges=yes
+SystemCallFilter=~@mount
+SystemCallErrorNumber=EDOM
+UMask=0077
+LimitNOFILE=100
+Nice=5
+OOMScoreAdjust=100
+RuntimeDirectory=identity
+WorkingDirectory=/tmp
+Environment="WORDS=two words" UNIT=%n
+ExecStart=/bin/sh -c '{ \
+    cat /proc/self/status; \
+    echo "nofile $(ulimit -n)"; \
+    echo "nice $(nice)"; \
+    echo "oom $(cat /proc/self/oom_score_adj)"; \
+    echo "pwd $(pwd)"; \
+    echo "words $WORDS"; \
+    echo "unit $UNIT"; \
+    echo "mount $(mount -t tmpfs tmpfs /tmp 2>&1)"; \
+    } > $RUNTIME_DIRECTORY/seen'

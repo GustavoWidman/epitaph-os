@@ -1,0 +1,6 @@
+[Unit]
+Description=Ends without having been ready
+
+[Service]
+Type=notify
+ExecStart=:true

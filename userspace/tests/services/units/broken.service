@@ -1,0 +1,7 @@
+[Unit]
+Description=Fails
+OnFailure=broken-report.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/false

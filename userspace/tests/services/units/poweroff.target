@@ -1,0 +1,6 @@
+[Unit]
+Description=Power off
+DefaultDependencies=no
+Requires=systemd-poweroff.service
+After=systemd-poweroff.service
+AllowIsolate=yes

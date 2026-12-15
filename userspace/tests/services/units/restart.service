@@ -1,0 +1,9 @@
+[Unit]
+Description=Fails each time it is started
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+ExecStart=/bin/sh -c "echo start >> /run/restarts; exit 3"
+Restart=on-failure
+RestartSec=10ms

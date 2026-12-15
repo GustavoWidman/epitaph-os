@@ -1,0 +1,7 @@
+[Unit]
+Description=Says when it is ready
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/bin/sh -c "sleep 0.1; touch /run/up; systemd-notify --ready --status='up and running'; exec sleep 1000"

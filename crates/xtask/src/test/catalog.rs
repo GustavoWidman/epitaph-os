@@ -8,6 +8,8 @@ use clap::ValueEnum;
 
 use super::expect::{self, Script};
 use crate::commands::{DiskDevice, Machine, DEFAULT_CPUS, DEFAULT_MEMORY};
+use crate::disk::{disk_image_path, store_image_path};
+use crate::nixos::{self, Manager};
 use crate::platform::{Accel, ExceptionKind, Target};
 use crate::utils::workspace_root;
 
@@ -75,12 +77,23 @@ pub(crate) enum Image {
     /// `/init` runs the tests under `userspace/tests/hello`. Only runs when a
     /// filter names it.
     Hello,
+    /// The units of `userspace/tests/services` under Epitaph's service
+    /// manager, which is the `/init` of the image. One of them runs the
+    /// tests beside them.
+    Services,
+    /// The NixOS system of `nixos/` on a disk of its own, booted under
+    /// Epitaph's service manager by the disk image's initramfs. A service
+    /// of it runs the tests under `userspace/tests/nixos`.
+    Nixos,
+    /// The same under systemd, to compare times with. Only runs when a
+    /// filter names it.
+    NixosSystemd,
     /// What a user boots.
     Default,
 }
 
 impl Image {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 15] = [
         Self::Ktest,
         Self::User,
         Self::Nix,
@@ -92,6 +105,9 @@ impl Image {
         Self::Bench,
         Self::Store,
         Self::Hello,
+        Self::Services,
+        Self::Nixos,
+        Self::NixosSystemd,
         Self::Default,
     ];
 
@@ -108,6 +124,9 @@ impl Image {
             Self::Bench => "fsbench",
             Self::Store => "store",
             Self::Hello => "hello",
+            Self::Services => "services",
+            Self::Nixos => Manager::Epitaph.suite(),
+            Self::NixosSystemd => Manager::Systemd.suite(),
             Self::Default => "default",
         }
     }
@@ -130,17 +149,24 @@ impl Image {
             Self::Bench => Some("fsbench"),
             Self::Store => Some("store"),
             Self::Hello => Some("hello"),
+            Self::Services => Some("services"),
+            Self::Nixos | Self::NixosSystemd => Some(self.as_str()),
             Self::Default => None,
         }
     }
 
     /// Whether it runs only when a filter names one of its tests.
     pub(crate) fn on_request(self) -> bool {
-        matches!(self, Self::Bench | Self::Hello)
+        matches!(self, Self::Bench | Self::Hello | Self::NixosSystemd)
     }
 
     fn runs_on(self, kernel: Kernel) -> bool {
-        self != Self::Ktest || kernel == Kernel::Epitaph
+        match self {
+            Self::Ktest => kernel == Kernel::Epitaph,
+            // systemd needs kernel interfaces that only it uses.
+            Self::NixosSystemd => kernel == Kernel::Linux,
+            _ => true,
+        }
     }
 
     /// The CPU counts it boots with on `kernel`. Epitaph also boots its
@@ -164,7 +190,9 @@ impl Image {
             | Self::Net
             | Self::Bench
             | Self::Store
-            | Self::Hello => "2G".to_string(),
+            | Self::Hello
+            | Self::Nixos
+            | Self::NixosSystemd => "2G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
         }
@@ -175,7 +203,9 @@ impl Image {
     /// test past its own limit.
     pub(crate) fn boot_timeout(self) -> Duration {
         match self {
-            Self::User | Self::Disk | Self::Store => Duration::from_secs(120),
+            Self::User | Self::Disk | Self::Store | Self::Nixos | Self::NixosSystemd => {
+                Duration::from_secs(120)
+            }
             Self::Hello => Duration::from_secs(660),
             _ => Duration::from_secs(60),
         }
@@ -191,18 +221,38 @@ impl Image {
         }
     }
 
-    /// How long its console may stay silent while a test runs.
+    /// How long its console may stay silent while a test runs. A NixOS
+    /// system says nothing between its activation and the tests, which start
+    /// last.
     pub(crate) fn idle_timeout(self) -> Duration {
-        self.test_deadline() + Duration::from_secs(5)
+        match self {
+            Self::Nixos | Self::NixosSystemd => Duration::from_secs(90),
+            _ => self.test_deadline() + Duration::from_secs(5),
+        }
     }
 
-    /// Whether it boots from a copy of the data disk.
-    pub(crate) fn uses_disk(self) -> bool {
-        self.has_spare()
-            || matches!(
-                self,
-                Self::Pressure | Self::Net | Self::Bench | Self::Store | Self::Hello
-            )
+    /// How long the machine may take to power off once the suite has ended,
+    /// with what the tests left in its caches to write to a disk of a host
+    /// that may be busy.
+    pub(crate) fn shutdown_timeout(self) -> Duration {
+        match self {
+            // systemd stops every unit of the system first.
+            Self::NixosSystemd => Duration::from_secs(60),
+            _ => Duration::from_secs(20),
+        }
+    }
+
+    /// The disk of `target` that it boots from a copy of.
+    pub(crate) fn disk_path(self, target: Target) -> Option<PathBuf> {
+        match self {
+            Self::Disk | Self::Scsi | Self::Nvme | Self::Pressure | Self::Net | Self::Bench => {
+                Some(disk_image_path(target))
+            }
+            Self::Store | Self::Hello => Some(store_image_path(target, self.as_str())),
+            Self::Nixos => Some(nixos::disk_path(target, Manager::Epitaph)),
+            Self::NixosSystemd => Some(nixos::disk_path(target, Manager::Systemd)),
+            Self::Ktest | Self::User | Self::Nix | Self::Services | Self::Default => None,
+        }
     }
 
     /// Whether the spare disk, with its bad blocks, comes before its data
@@ -222,7 +272,7 @@ impl Image {
     }
 
     /// The results the host adds once the machine is off, from its checks
-    /// of the disk the boot leaves.
+    /// of the disk the boot leaves or of what it printed on its way down.
     pub(crate) fn host_checks(self) -> &'static [&'static str] {
         match self {
             Self::Disk => &["disk::fsck", "disk::written", "disk::metadata"],
@@ -232,6 +282,8 @@ impl Image {
             Self::Bench => &["fsbench::fsck"],
             Self::Store => &["store::fsck"],
             Self::Hello => &["hello::fsck"],
+            Self::Services => &["services::shutdown"],
+            Self::Nixos => &["nixos::fsck"],
             _ => &[],
         }
     }
@@ -430,7 +482,7 @@ impl Boot<'_> {
     /// Whether it boots from a copy of the data disk.
     pub(crate) fn uses_disk(&self) -> bool {
         match self.kind {
-            BootKind::Image(image) => image.uses_disk(),
+            BootKind::Image(image) => image.disk_path(self.target).is_some(),
             BootKind::Exception(_) => false,
             BootKind::Crash(_) => true,
         }
@@ -526,6 +578,10 @@ pub(crate) struct Suites {
     pub(crate) store: Vec<UserTest>,
     /// The scripts of `userspace/tests/hello`.
     pub(crate) hello: Vec<UserTest>,
+    /// The scripts of `userspace/tests/nixos`.
+    pub(crate) nixos: Vec<UserTest>,
+    /// The scripts of `userspace/tests/services`.
+    pub(crate) services: Vec<UserTest>,
 }
 
 impl Suites {
@@ -539,6 +595,8 @@ impl Suites {
             bench: suite(None, &dir.join("fsbench"))?,
             store: suite(None, &dir.join("store"))?,
             hello: suite(None, &dir.join("hello"))?,
+            nixos: suite(None, &dir.join("nixos"))?,
+            services: suite(None, &dir.join("services"))?,
         })
     }
 
@@ -551,6 +609,8 @@ impl Suites {
             Image::Bench => &self.bench,
             Image::Store => &self.store,
             Image::Hello => &self.hello,
+            Image::Services => &self.services,
+            Image::Nixos | Image::NixosSystemd => &self.nixos,
             Image::Ktest | Image::Scsi | Image::Nvme | Image::Pressure | Image::Default => &[],
         }
     }

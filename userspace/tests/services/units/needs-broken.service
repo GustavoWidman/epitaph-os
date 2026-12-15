@@ -1,0 +1,7 @@
+[Unit]
+Description=Requires a unit that fails
+Requires=broken.service
+After=broken.service
+
+[Service]
+ExecStart=/bin/touch /run/needs-broken

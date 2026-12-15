@@ -1,0 +1,9 @@
+[Unit]
+Description=Two sockets of one service
+
+[Socket]
+ListenStream=127.0.0.1:7001
+ListenStream=/run/answer/socket
+SocketMode=0600
+FileDescriptorName=door
+RemoveOnStop=yes

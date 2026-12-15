@@ -1,0 +1,8 @@
+[Unit]
+Description=One of a pair that wait for each other
+After=order-first.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5
+ExecStart=/bin/sh -c "echo left >> /run/order; touch /run/left; until [ -e /run/right ]; do sleep 0.01; done"

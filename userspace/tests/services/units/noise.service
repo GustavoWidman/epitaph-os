@@ -1,0 +1,5 @@
+[Unit]
+Description=Never stops talking
+
+[Service]
+ExecStart=/bin/yes noise

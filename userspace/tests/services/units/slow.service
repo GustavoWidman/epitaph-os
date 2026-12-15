@@ -1,0 +1,7 @@
+[Unit]
+Description=Never starts up
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sleep 1000
+TimeoutStartSec=100ms

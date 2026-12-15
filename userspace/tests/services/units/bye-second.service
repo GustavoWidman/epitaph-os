@@ -1,0 +1,10 @@
+[Unit]
+Description=Starts after the first and stops before it
+After=bye-first.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=:true
+# The first waits for this.
+ExecStop=/bin/sh -c "sleep 0.1; echo stopped: second > /dev/console"

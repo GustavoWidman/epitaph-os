@@ -1,0 +1,7 @@
+[Unit]
+Description=Runs as a user there is not
+
+[Service]
+Type=oneshot
+User=missing
+ExecStart=/bin/touch /run/nobody-there

@@ -8,6 +8,7 @@ mod initramfs;
 mod linux_modules;
 mod net;
 mod nix_store;
+mod nixos;
 mod platform;
 mod test;
 mod tree;
