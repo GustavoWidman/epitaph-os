@@ -252,14 +252,22 @@ add each kind of test.
 │   ├── cred/          # users, groups and capabilities, and linux's rules for changing them
 │   ├── keys/          # keys and keyrings, and who may use them
 │   ├── clock/         # the arithmetic of timers, and how ntp steers the clock
+│   ├── sched/         # which thread runs next, and who may ask to be it
 │   ├── pids/          # the numbers of processes in nested pid namespaces
 │   ├── cgroup/        # the tree of control groups and linux's rules for it
 │   ├── bpf/           # checks and runs classic bpf filters and the programs that limit devices
+│   ├── landlock/      # what a program gives up for itself and its children
+│   ├── ptrace/        # stops, register sets and hardware breakpoints, as a debugger sees them
+│   ├── coredump/      # what a core dump holds and where it goes
+│   ├── backtrace/     # the calls on a stack, found without frame pointers
+│   ├── klog/          # the kernel's log as a ring of bytes
+│   ├── random/        # the random number generator behind getrandom and the vdso
 │   ├── vfs/           # inodes, dentries, mounts, path resolution and tmpfs
 │   ├── overlay/       # several directories shown as one, with linux's layout on disk
 │   ├── tty/           # the linux tty line discipline as a pure state machine
 │   ├── ext4/          # ext4 and its jbd2 journal, tested against e2fsck and linux
 │   ├── ipc/           # system v objects and posix message queues
+│   ├── uring/         # the rings of io_uring, and the order its requests run in
 │   ├── gpt/           # gpt partition tables
 │   ├── virtio/        # virtqueues
 │   ├── scsi/          # scsi disk commands and the answers to them
