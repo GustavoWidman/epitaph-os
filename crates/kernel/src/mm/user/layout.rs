@@ -8,6 +8,8 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use abi::native::translation::START;
+
 use super::page_ceil;
 use crate::{
     mm::{PAGE_SIZE, USER_END},
@@ -42,6 +44,8 @@ const STACK_SPREAD: u64 = 16 << 30;
 const HEAP_SPREAD: u64 = 1 << 30;
 /// How far below the strings at its top the rest of a stack starts at most.
 const STRINGS_SPREAD: u64 = 8192;
+/// How much of the address space is a translator's, if there is one.
+const FOR_TRANSLATOR: u64 = (STACK_TOP + PAGE) - START;
 /// The least and the most that the mappings leave to the stack.
 const LEAST_FOR_STACK: u64 = 128 << 20;
 const MOST_FOR_STACK: u64 = USER_END / 6 * 5;
@@ -57,9 +61,35 @@ pub struct Layout {
     pub program: u64,
     /// What lies between the program and its heap.
     pub before_heap: u64,
+    /// Where the stack and the mappings of a translator go, all of which is
+    /// above [`START`].
+    pub translator: Part,
+    pub has_translator: bool,
+}
+
+/// The places of a translator's own.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    pub stack_top: u64,
+    pub mmap_top: u64,
 }
 
 impl Layout {
+    /// The same for a program that a translator goes above.
+    pub fn below_translator(self) -> Layout {
+        Layout {
+            stack_top: self.stack_top - FOR_TRANSLATOR,
+            mmap_top: self.mmap_top - FOR_TRANSLATOR,
+            has_translator: true,
+            ..self
+        }
+    }
+
+    /// Whether `address` is in the part of the program's translator.
+    pub fn is_of_translator(&self, address: u64) -> bool {
+        self.has_translator && address >= START
+    }
+
     /// The same for every program that may have a stack of `stack_limit`
     /// bytes.
     pub fn fixed(stack_limit: u64) -> Layout {
@@ -100,6 +130,11 @@ impl Layout {
             mmap_top: (under_stack & !(PAGE - 1)) - pages(mappings.min(under_stack / 2)),
             program: PROGRAM + pages(mappings),
             before_heap: pages(HEAP_SPREAD),
+            translator: Part {
+                stack_top: STACK_TOP - pages(STACK_SPREAD),
+                mmap_top: STACK_TOP - 2 * STACK_SPREAD - pages(FOR_TRANSLATOR / 4),
+            },
+            has_translator: false,
             below_strings: random(STRINGS_SPREAD) & !15,
         }
     }

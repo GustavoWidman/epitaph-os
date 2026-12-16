@@ -450,6 +450,6 @@ pub(super) fn read(ring: &Arc<Ring>, op: Op, sqe: &Sqe) -> Result<Action> {
         | Op::PROVIDE_BUFFERS
         | Op::REMOVE_BUFFERS
         | Op::EPOLL_CTL => control::read(ring, op, sqe),
-        _ => files::read(op, sqe),
+        _ => files::read(ring, op, sqe),
     }
 }

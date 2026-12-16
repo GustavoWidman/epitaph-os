@@ -266,6 +266,10 @@ enum Destination {
 pub(super) fn dump(task: &Arc<Task>, frame: &TrapFrame, info: &Siginfo) -> bool {
     let thread = task.user().expect("a user task");
     let process = thread.process();
+    // Nobody here knows the registers of a program that is translated.
+    if thread.is_translated() {
+        return false;
+    }
     let Some(destination) = destination(thread, info) else {
         return false;
     };

@@ -78,6 +78,10 @@ pub trait User {
     /// has calls that tell.
     fn register_features() -> u64;
 
+    /// What a program learns of the CPU from `AT_HWCAP`, `AT_HWCAP2` and
+    /// `AT_HWCAP3`.
+    fn hwcaps() -> [u64; 3];
+
     /// The size of a stack that a signal frame of this CPU fits on, which is
     /// `AT_MINSIGSTKSZ`.
     fn least_signal_stack() -> u64;

@@ -1,7 +1,7 @@
 //! The calls on files and names, which a worker makes if they may have to
 //! wait for the disk.
 
-use abi::{uring::*, AtFlags, Errno, OpenFlags, OpenHow};
+use abi::{uring::*, AtFlags, Errno, OpenFlags, OpenHow, Personality};
 use vfs::Path;
 
 use super::{call, plain, Action, Context, How, Outcome};
@@ -13,7 +13,7 @@ use crate::{
         read_path, splice, UserPath,
     },
     uaccess,
-    uring::{resources::Place, Result},
+    uring::{resources::Place, Result, Ring},
 };
 
 const AWAY: How = How::Away(Class::Bounded);
@@ -21,7 +21,7 @@ const TRY: How = How::Try(Class::Bounded);
 /// `POSIX_FADV_DONTNEED`
 const FADV_DONTNEED: u32 = 4;
 
-pub(super) fn read(op: Op, sqe: &Sqe) -> Result<Action> {
+pub(super) fn read(ring: &Ring, op: Op, sqe: &Sqe) -> Result<Action> {
     let names = matches!(
         op,
         Op::OPENAT
@@ -84,19 +84,11 @@ pub(super) fn read(op: Op, sqe: &Sqe) -> Result<Action> {
             let length = if off != 0 { off } else { len.into() };
             plain(AWAY, move |_| advice::madvise(addr, length, flags))
         }
-        Op::OPENAT => {
-            let personality = current().process().personality();
-            open(
-                fd,
-                addr,
-                Opening::loose(personality, flags, len),
-                file_index,
-            )
-        }
+        Op::OPENAT => open(fd, addr, Opening::loose(ring.abi, flags, len), file_index),
         Op::OPENAT2 => {
-            let personality = current().process().personality();
             let how: OpenHow = Opening::read(off, len.into())?;
-            open(fd, addr, Opening::strict(personality, how)?, file_index)
+            let opening = Opening::strict(ring.abi, how)?;
+            open(fd, addr, opening, file_index)
         }
         Op::CLOSE => close(fd, file_index),
         Op::STATX => {
@@ -152,7 +144,7 @@ pub(super) fn read(op: Op, sqe: &Sqe) -> Result<Action> {
             })
         }
         Op::PIPE if fd != 0 => Err(Errno::EINVAL),
-        Op::PIPE => pipe(addr, flags, file_index),
+        Op::PIPE => pipe(ring.abi, addr, flags, file_index),
         Op::SPLICE | Op::TEE => splice(op, sqe),
         _ => Err(Errno::EINVAL),
     }
@@ -217,9 +209,9 @@ fn close(fd: i32, file_index: u32) -> Result<Action> {
 
 /// `PIPE`, whose ends go to two registered slots in a row if it is to
 /// register them.
-fn pipe(address: u64, flags: u32, file_index: u32) -> Result<Action> {
+fn pipe(abi: Personality, address: u64, flags: u32, file_index: u32) -> Result<Action> {
     let place = Place::from_raw(file_index);
-    let flags = OpenFlags::decode(current().process().personality(), flags);
+    let flags = OpenFlags::decode(abi, flags);
     let closes_on_exec = flags.contains(OpenFlags::O_CLOEXEC);
     if place != Place::Descriptor && closes_on_exec {
         return Err(Errno::EINVAL);

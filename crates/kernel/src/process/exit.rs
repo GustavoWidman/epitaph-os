@@ -55,6 +55,7 @@ pub fn exit_thread(status: ExitStatus) -> ! {
         coredump::park(current.task());
         trace::exit_event(current.task(), status);
         let mm = thread.resources.peek().mm.clone();
+        thread.leave_translator();
         let robust_list = thread.robust_list.swap(0, Ordering::Relaxed);
         if let (Some(mm), true) = (&mm, robust_list != 0) {
             futex::leave_robust(mm, thread.shown_tid() as u32, robust_list);

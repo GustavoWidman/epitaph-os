@@ -1,6 +1,8 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_trap.asm"));
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use super::{
     cpu::{read_msr, write_msr},
     fpu::{self, Area},
@@ -252,6 +254,19 @@ impl user::User for X86_64 {
 
     fn register_features() -> u64 {
         fpu::layout().map_or(X87 | SSE, Layout::features)
+    }
+
+    /// `CPUID.1:EDX`, as on Linux, whose second word has nothing that this
+    /// kernel enables: neither `FSGSBASE` nor `MWAIT` from ring 3.
+    fn hwcaps() -> [u64; 3] {
+        // A hypervisor traps `CPUID`, so it runs once.
+        static FEATURES: AtomicU32 = AtomicU32::new(0);
+        let mut features = FEATURES.load(Ordering::Relaxed);
+        if features == 0 {
+            features = core::arch::x86_64::__cpuid(1).edx;
+            FEATURES.store(features, Ordering::Relaxed);
+        }
+        [features.into(), 0, 0]
     }
 
     fn least_signal_stack() -> u64 {

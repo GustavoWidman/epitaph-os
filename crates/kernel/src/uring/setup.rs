@@ -110,6 +110,7 @@ impl Ring {
             Some((poller, false)) => (Some(poller), Some(current().thread().cred())),
         };
         let ring = Arc::new(Ring {
+            abi: current().thread().personality(),
             layout,
             rings,
             sqes,

@@ -25,7 +25,7 @@ use crate::{
         user::{AddressSpace, Backing, FileObject, Placement, Protection, Sharing, VmaName},
         VirtAddr, PAGE_SIZE,
     },
-    process::{current, Pid},
+    process::{current, translation::within_reach, Pid},
     sched,
     sync::IrqSpinLock,
 };
@@ -348,6 +348,9 @@ pub fn attach(id: i32, how: Attach) -> Result<VirtAddr, Errno> {
         object: Arc::new(object),
         first_page: 0,
     };
+    if let Placement::Fixed(at) | Placement::FixedNoReplace(at) = how.placement {
+        within_reach(at.as_u64(), size)?;
+    }
     let size = usize::try_from(size).map_err(|_| Errno::ENOMEM)?;
     let name = VmaName::Segment(attachment);
     current.thread().mm().with(|space| {

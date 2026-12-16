@@ -65,7 +65,7 @@ impl Operation for Nop {
     }
 }
 
-pub(super) fn read(_ring: &Arc<Ring>, op: Op, sqe: &Sqe) -> Result<Action> {
+pub(super) fn read(ring: &Arc<Ring>, op: Op, sqe: &Sqe) -> Result<Action> {
     let Sqe {
         fd,
         off,
@@ -138,8 +138,7 @@ pub(super) fn read(_ring: &Arc<Ring>, op: Op, sqe: &Sqe) -> Result<Action> {
             })
         }
         _ => {
-            let personality = current().process().personality();
-            let control = event::read_control(personality, len, addr)?;
+            let control = event::read_control(ring.abi, len, addr)?;
             let mut control = Some(control);
             plain(How::Here, move |_| {
                 let files = current().thread().files();

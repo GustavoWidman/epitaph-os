@@ -42,6 +42,7 @@ mod syslog;
 mod system;
 pub(crate) mod time;
 mod timers;
+pub(crate) mod translation;
 
 use alloc::vec::Vec;
 use core::ops::Deref;
@@ -54,6 +55,7 @@ use self::{attr::XattrTarget, remote::Direction};
 
 use crate::{
     arch::{TrapFrame, UserFrame},
+    exec::HOST_PERSONALITY,
     log,
     process::{
         count_read, count_write, current, trace, with_cred, with_files, with_fs, with_thread,
@@ -72,23 +74,36 @@ const ARG_MAX: usize = 32 * 4096;
 /// signal interrupted returns how it restarts, which signal delivery acts
 /// on.
 pub(crate) fn dispatch(frame: &mut TrapFrame) -> Option<Restart> {
-    let (personality, work) =
-        with_thread(|thread| (thread.process().personality(), thread.call_work()));
-    if work != 0 && !enter_slowly(personality, frame) {
-        // A signal may have come while a supervisor was asked.
-        return current().thread().take_restart();
+    let work = with_thread(|thread| thread.call_work());
+    if work != 0 {
+        if work & trace::TRANSLATED != 0 {
+            return translation::dispatch(frame, work);
+        }
+        if !enter_slowly(frame) {
+            // A signal may have come while a supervisor was asked.
+            return current().thread().take_restart();
+        }
     }
     let number = frame.syscall_number();
     let result = if number & abi::native::CALL != 0 && is_native() {
         crate::native::call(number, frame.syscall_args())
     } else {
-        personality
+        HOST_PERSONALITY
             .decode_syscall(number, frame.syscall_args())
-            .and_then(|call| {
-                let work = Work::call(call.sysno);
-                profile::measure(work, || handle(personality, frame, call))
-            })
+            .and_then(|call| measured(call, |call| handle(HOST_PERSONALITY, frame, call)))
     };
+    interruption(frame, result)
+}
+
+#[inline]
+fn measured(call: Syscall, handle: impl FnOnce(Syscall) -> Result) -> Result {
+    profile::measure(Work::call(call.sysno), || handle(call))
+}
+
+/// Has the program see the `result` of its call, and returns how the call
+/// starts over if a signal interrupted it.
+#[inline]
+fn interruption(frame: &mut TrapFrame, result: Result) -> Option<Restart> {
     frame.set_return(syscall_return(result));
     let restart = with_thread(Thread::take_restart);
     restart.filter(|_| result == Err(Errno::EINTR))
@@ -103,9 +118,9 @@ fn is_native() -> bool {
 /// whether there is a call to make after that. When not, `frame` is ready to
 /// go back to the thread, if there is still one to go back to.
 #[cold]
-fn enter_slowly(personality: Personality, frame: &mut TrapFrame) -> bool {
+fn enter_slowly(frame: &mut TrapFrame) -> bool {
     frame.begin_call();
-    trace::enter_call(frame) && seccomp::check(personality, frame) && has_number(frame)
+    trace::enter_call(frame) && seccomp::check(HOST_PERSONALITY, frame) && has_number(frame)
 }
 
 /// Whether a tracer left the thread a call to make.
@@ -297,7 +312,7 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::rt_sigtimedwait => signal::rt_sigtimedwait(a0, a1, a2, a3),
         Sysno::rt_sigreturn => signal::rt_sigreturn(frame),
         Sysno::pause => signal::pause(),
-        Sysno::sigaltstack => signal::sigaltstack(personality, frame, a0, a1),
+        Sysno::sigaltstack => signal::sigaltstack(personality, frame.sp(), a0, a1),
         Sysno::kill => signal::kill(a0 as i32, a1 as u32),
         Sysno::tkill => signal::tkill(a0 as i32, a1 as u32),
         Sysno::tgkill => signal::tgkill(a0 as i32, a1 as i32, a2 as u32),

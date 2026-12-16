@@ -324,7 +324,7 @@ fn call_info(held: &Held) -> CallInfo {
 /// `PTRACE_GET_SYSCALL_INFO`: copies what fits in `size` bytes, and returns
 /// how much there is.
 fn syscall_info(task: &Arc<Task>, size: u64, data: u64) -> Result {
-    let arch = audit_arch(thread_of(task).process().personality());
+    let arch = audit_arch(thread_of(task).personality());
     let (info, len) = trace::with_held(task, |held| {
         let frame = &held.registers.frame;
         Ok(call_info(&held).encode(arch, frame.pc(), frame.sp()))

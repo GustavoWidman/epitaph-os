@@ -27,6 +27,10 @@ fn for_each_mapping(mm: &Mm, mut f: impl FnMut(&AddressSpace, &Vma)) {
     while let Some(at) = next {
         next = mm.with(|space| {
             let vma = space.mapping_from(at)?;
+            // A translator is no part of its program.
+            if space.layout().is_of_translator(vma.start.as_u64()) {
+                return None;
+            }
             f(space, vma);
             Some(vma.end)
         });

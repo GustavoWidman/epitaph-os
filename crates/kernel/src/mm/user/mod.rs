@@ -56,10 +56,13 @@ pub(super) fn init() {
 pub enum Placement {
     /// Below the layout's `mmap_top`, in the highest gap that fits.
     Anywhere,
+    /// The same in the part of the program's translator.
+    ForTranslator,
     /// At the address if the range is free and ends in the first 2 GiB,
     /// otherwise anywhere in the second of them, for `MAP_32BIT`.
     Low(VirtAddr),
-    /// At the address if the range is free, otherwise anywhere.
+    /// At the address if the range is free, otherwise anywhere in the same
+    /// part.
     Hint(VirtAddr),
     /// At the address, replacing whatever was there (`MAP_FIXED`).
     Fixed(VirtAddr),
@@ -296,9 +299,13 @@ impl AddressSpace {
             }
             Placement::Hint(addr) => self
                 .free_at(addr, len)
-                .or_else(|| self.find_gap(len))
+                .or_else(|| match self.layout.is_of_translator(addr.as_u64()) {
+                    true => self.find_gap_above(len),
+                    false => self.find_gap(len),
+                })
                 .ok_or(Errno::ENOMEM)?,
             Placement::Anywhere => self.find_gap(len).ok_or(Errno::ENOMEM)?,
+            Placement::ForTranslator => self.find_gap_above(len).ok_or(Errno::ENOMEM)?,
             Placement::Low(addr) => self
                 .free_at(addr, len)
                 .filter(|start| start + len <= LOW.end)
@@ -725,6 +732,7 @@ impl AddressSpace {
                 self.remove_range(target, target + new_len);
                 Some(target)
             }
+            _ if self.layout.is_of_translator(start) => self.find_gap_above(new_len),
             _ => self.find_gap(new_len),
         };
         let Some(target) = target else {
