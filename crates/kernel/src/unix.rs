@@ -888,10 +888,12 @@ impl Socket {
                     Kind::Datagram => {}
                 }
             }
-            if state.queue.is_empty() {
+            if self.kind != Kind::Stream || state.queue.is_empty() {
                 if let Some(err) = state.error.take() {
                     return Err(err);
                 }
+            }
+            if state.queue.is_empty() {
                 let ended = state.read_shut
                     || (self.kind.connected() && matches!(state.role, Role::Disconnected));
                 if ended {
@@ -1129,7 +1131,7 @@ impl Socket {
 
     /// The peer closed: no more to read once the queue is empty, and
     /// nothing more to write. `reset` makes the next read fail with
-    /// `ECONNRESET` once the queue is empty.
+    /// `ECONNRESET` before queued packets or after queued stream bytes.
     fn disconnected(&self, reset: bool) {
         {
             let mut state = self.state.lock();
