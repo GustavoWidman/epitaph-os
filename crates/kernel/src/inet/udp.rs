@@ -738,6 +738,7 @@ impl UdpSocket {
                 .keep_datagram(&self.net, datagram, datagram.upper..end, index);
             message.data.truncate(keep.saturating_sub(udp::HEADER));
             message.arrival.at = state.options.stamps.now();
+            message.arrival.drops = state.drops as u32;
             let wanted = keep != 0 && !state.read_shut;
             let queued = wanted && state.inbox.push(message, limit);
             if !queued {
@@ -904,7 +905,7 @@ pub fn socket_for(
 }
 
 /// A datagram arriving for UDP.
-pub fn input(datagram: &Datagram, index: u32, group: bool, out: &mut Queue) {
+pub fn input(datagram: &Datagram, index: u32, group: bool, meta: &super::Meta, out: &mut Queue) {
     let (stats, v6) = (&out.net.inet.stats, datagram.dst.is_ipv6());
     let (header, data) = match datagram.udp() {
         Ok(parts) => parts,
@@ -922,7 +923,12 @@ pub fn input(datagram: &Datagram, index: u32, group: bool, out: &mut Queue) {
         let segment = datagram.packet.gso;
         let mut message = Message {
             from,
-            arrival: Arrival::of(datagram, index),
+            arrival: Arrival {
+                port: header.dst_port,
+                mark: meta.mark,
+                priority: meta.priority,
+                ..Arrival::of(datagram, index)
+            },
             data,
         };
         match segment {
