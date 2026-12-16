@@ -1,6 +1,8 @@
-//! Names that one thread looks up or removes while another makes them, and
-//! a directory's parent after the directory moved: what a directory is said
-//! to hold is what it holds, and what it does not hold takes no memory.
+//! Names that one thread looks up or removes while another makes them, a
+//! directory that goes while it gets names, a directory's parent after the
+//! directory moved, and attributes that change while they are read: what a
+//! directory or a file is said to hold is what it holds, and what it does
+//! not hold takes no memory.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
@@ -11,11 +13,13 @@ use std::time::{Duration, Instant};
 use cases::fail;
 use cases::handles::{path_of, Handle};
 use cases::identity::{expect, must};
+use cases::raw::{at, call, text, Sys};
 
 const DIR: &str = "/name-races";
 /// How often each race is run, and how long at most.
 const ROUNDS: u32 = 4000;
 const LONGEST: Duration = Duration::from_millis(400);
+const ENODATA: i32 = 61;
 
 /// Runs all of `jobs` for each round, at the same moment, then `check`.
 fn race(jobs: &[&(dyn Fn(u32) + Sync)], check: impl Fn(u32)) {
@@ -119,6 +123,38 @@ fn into_what_goes() {
     });
 }
 
+/// An attribute is read as it was written, whatever is written meanwhile.
+fn attributes() {
+    let paths = ["a", "b"].map(|file| text(&format!("{DIR}/attributes-{file}")));
+    let name = text("user.value");
+    // Too large for the inode, so that each has a block.
+    let values = [[1u8; 2000], [2u8; 2000]];
+    for path in &paths {
+        must(File::create_new(path.to_str().unwrap()), "create");
+    }
+    let write = |round: u32| {
+        // One file takes the block that the other leaves.
+        let (from, to) = (round as usize % 2, (round as usize + 1) % 2);
+        let remove = [at(&paths[from]), at(&name)];
+        let _ = call(Sys::removexattr, remove);
+        let value = &values[to];
+        let set = [at(&paths[to]), at(&name), value.as_ptr() as u64, 2000, 0];
+        must(call(Sys::setxattr, set), "setxattr");
+    };
+    let read = |round: u32| {
+        for file in [round as usize % 2, (round as usize + 1) % 2] {
+            let mut value = [0u8; 2000];
+            let get = [at(&paths[file]), at(&name), value.as_mut_ptr() as u64, 2000];
+            match call(Sys::getxattr, get) {
+                Ok(2000) if value == values[file] => {}
+                Err(ENODATA) => {}
+                other => fail(format!("the value of {file}: {other:?}, {}", value[0])),
+            }
+        }
+    };
+    race(&[&write, &read, &read, &read], |_| {});
+}
+
 /// A handle finds a directory where it is, not where it was.
 fn moved() {
     let root = must(File::open("/"), "open the root");
@@ -174,5 +210,6 @@ fn main() {
     made_while_looked_up();
     removed_while_made();
     into_what_goes();
+    attributes();
     must(fs::remove_dir_all(DIR), "remove the directory");
 }

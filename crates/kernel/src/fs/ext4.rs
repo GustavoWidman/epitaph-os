@@ -1668,6 +1668,13 @@ impl Node {
         self.raw.lock().clone()
     }
 
+    /// The attributes of the file.
+    fn xattrs(&self) -> Result<Vec<ext4::Xattr>, Errno> {
+        // First, as a change may free the block that the inode names.
+        let fs = self.shared.fs.read();
+        fs.xattrs(&self.raw()).map_err(report)
+    }
+
     /// Holds off the changes to the file. `EAGAIN` for a caller that must
     /// not wait, while somebody makes one.
     fn steady(&self) -> Result<ReadGuard<'_, ()>, Errno> {
@@ -3508,19 +3515,18 @@ impl Inode for Node {
     }
 
     fn readdir(&self, cookie: u64, emit: &mut dyn FnMut(DirEntry<'_>) -> bool) -> vfs::Result<()> {
+        // What the inode says holds only while nothing changes the disk.
+        let fs = self.shared.fs.read();
         let raw = self.raw();
-        self.shared
-            .fs
-            .read()
-            .read_dir(&raw, cookie, &mut |entry| {
-                emit(DirEntry {
-                    ino: u64::from(entry.ino),
-                    file_type: file_type(entry.file_type),
-                    name: entry.name,
-                    next: entry.next,
-                })
+        fs.read_dir(&raw, cookie, &mut |entry| {
+            emit(DirEntry {
+                ino: u64::from(entry.ino),
+                file_type: file_type(entry.file_type),
+                name: entry.name,
+                next: entry.next,
             })
-            .map_err(report)
+        })
+        .map_err(report)
     }
 
     fn readlink(&self) -> vfs::Result<Vec<u8>> {
@@ -3550,8 +3556,7 @@ impl Inode for Node {
     }
 
     fn getxattr(&self, name: &[u8]) -> vfs::Result<Vec<u8>> {
-        let raw = self.raw();
-        let xattrs = self.shared.fs.read().xattrs(&raw).map_err(report)?;
+        let xattrs = self.xattrs()?;
         xattrs
             .into_iter()
             .find(|xattr| xattr.name == name)
@@ -3560,8 +3565,7 @@ impl Inode for Node {
     }
 
     fn listxattr(&self) -> vfs::Result<Vec<u8>> {
-        let raw = self.raw();
-        let xattrs = self.shared.fs.read().xattrs(&raw).map_err(report)?;
+        let xattrs = self.xattrs()?;
         let mut names = Vec::new();
         for xattr in xattrs {
             names.extend_from_slice(&xattr.name);
