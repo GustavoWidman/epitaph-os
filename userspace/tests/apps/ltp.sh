@@ -110,8 +110,8 @@ ioctl_ficlone03 ioctl_ficlonerange01 ioctl_ficlonerange02 ioctl_fiemap01 mmap16
 openat04 statx06 statx10
 # No swap.
 madvise06 madvise09 process_madvise01
-# Time namespace offset out of range.
-clock_gettime03
+# Time namespace offset out of range, which depends on the uptime.
+clock_gettime03 sysinfo03 timerfd04
 # Unprivileged BPF disabled.
 bpf_prog05 bpf_prog06 bpf_prog07
 # VFAT needs the cp437 module.
@@ -124,4 +124,133 @@ open_tree02 preadv03 preadv03_64 preadv203_64 pwritev03 pwritev03_64 readdir01
 readdir21 rename01 rename03 rename04 rename05 rename06 rename08 setxattr01
 statmount02 statmount04 statmount05 statmount06 statmount09 statvfs01 statx08
 statx12 swapon03
+
+# Epitaph on aarch64.
+# Several EPOLLEXCLUSIVE waiters wake on the first edge, then the case times
+# out.
+epoll_wait16
+# No loop device for the filesystem image.
+chmod09 creat09 fanotify20 fchmodat2_01 file_attr01 file_attr05 fsconfig03
+getdents01 ioctl_loop01 ioctl_loop02 ioctl_loop03 ioctl_loop04 ioctl_loop06
+ioctl_loop07 landlock05 landlock06 mount05 mount06 mount07 open12 open14
+openat02 rename15 statx04 swapon04 unlink09 utime01 utime03 utime04 utime05
+# MCAST_JOIN_GROUP returns ENOPROTOOPT.
+accept02
+# Adding a key beyond the byte quota succeeds.
+add_key05
+# BPF_MAP_CREATE returns EINVAL.
+bpf_map01 bpf_prog01 bpf_prog02 bpf_prog03 bpf_prog04
+# No hugetlbfs or usable huge page size.
+cachestat03 futex_wake04 memfd_create03 memfd_create04
+# Opening /proc/sys/net/ipv4/conf/lo/tag returns ENOENT.
+clone09
+# IPV6_ADDRFORM returns ENOPROTOOPT.
+connect02
+# delete_module returns ENOSYS.
+delete_module02
+# execve with empty argv passes argc zero.
+execve06
+# LTP reports fanotify unavailable.
+fanotify02 fanotify04 fanotify07 fanotify08 fanotify11 fanotify12 fanotify25
+# F_SETLEASE returns EINVAL.
+fcntl23 fcntl23_64 fcntl27 fcntl27_64
+# pipe-max-size is read-only and splice to it returns EINVAL.
+fcntl35 fcntl35_64 splice06
+# Opening loop block device 7,3 returns ENXIO.
+fgetxattr02
+# file_setattr is unavailable, ENOSYS.
+file_attr04
+# Shared futex wake and requeue accept inaccessible addresses.
+futex_cmp_requeue03 futex_wake05
+# Priority lookup treats a negative PID as EINVAL instead of ESRCH.
+getpriority02 setpriority02
+# TCGETA and TCSETA return ENOTTY.
+ioctl01 ptem01
+# PROCMAP_QUERY returns ENOTTY.
+ioctl10
+# KCMP_IO returns EINVAL.
+kcmp03
+# Failed key lookup leaves an empty keyring.
+keyctl07
+# KEYCTL_GET_SECURITY without view rights returns EACCES.
+keyctl17
+# lsm_list_modules returns ENOSYS.
+lsm_list_modules01
+# Merge and unmerge advice succeeds without a KSM sysfs entry.
+madvise02
+# MADV_HWPOISON returns EINVAL.
+madvise07
+# Pages locked by a child appear nonresident.
+mincore04
+# Mapping a closed descriptor returns EINVAL.
+mmap08
+# Opening pagemap returns ENOENT.
+mmap12
+# Shared mapping of /dev/zero fails before mprotect.
+mprotect01
+# mq_open at the queue limit returns EACCES.
+mq_open01
+# Moving a sealed mapping returns EFAULT.
+mseal01
+# A mapping can split at the map count limit.
+munmap04
+# Handle lookup gives EOPNOTSUPP before size and pointer checks.
+name_to_handle_at01 name_to_handle_at02 open_by_handle_at01
+open_by_handle_at02
+# AT_HANDLE_CONNECTABLE returns EINVAL.
+name_to_handle_at03
+# perf_event_open is unavailable.
+perf_event_open01
+# personality rejects 0x800000, 0x4000000 and 0x20000 respectively with
+# EINVAL.
+personality01 personality02 uname04
+# No /proc/sys/kernel/ns_last_pid.
+pidfd_send_signal03
+# No /proc/sys/fs/pipe-user-pages-soft.
+pipe15
+# No /proc/sys/fs/protected_hardlinks.
+prot_hsymlinks
+# remap_file_pages returns ENOSYS.
+remap_file_pages01 remap_file_pages02
+# request_key with a forbidden destination returns ENOKEY.
+request_key04
+# Using the nonleader TID returns ESRCH.
+rt_sigqueueinfo01
+# SCHED_DEADLINE returns EINVAL.
+sched_getattr01 sched_setattr01
+# UDP MSG_MORE sends immediately.
+send02
+# Moving a child after exec returns EPERM.
+setpgid03
+# Setting immutable returns ENOTTY before setxattr.
+setxattr03
+# SA_RESETHAND clears SA_SIGINFO.
+sigaction01
+# TCP SIOCATMARK returns ENOTTY.
+sockioctl01
+# A real-time signal exceeds RLIMIT_SIGPENDING.
+tgkill02
+# nr_open is read-only.
+unshare03
+# userfaultfd returns ENOSYS.
+userfaultfd01 userfaultfd02 userfaultfd03 userfaultfd04 userfaultfd05
+userfaultfd06 userfaultfd07
+# F_GETSIG, F_SETSIG and F_NOTIFY return EINVAL.
+fcntl31 fcntl31_64 fcntl38 fcntl38_64 fcntl39 fcntl39_64
+# acct returns ENOSYS.
+acct01 acct02
+# PIDFD_GET_INFO returns ENOTTY.
+ioctl_pidfd02 ioctl_pidfd03 ioctl_pidfd04 ioctl_pidfd05 ioctl_pidfd06
+# KEYCTL_DH_COMPUTE returns EOPNOTSUPP.
+keyctl25 keyctl26 keyctl27 keyctl28
+# MREMAP_DONTUNMAP returns EINVAL.
+mremap07
+# No /proc/sys/kernel/msg_next_id and shm_next_id.
+msgget04 msgget05 shmget05 shmget06
+# PACKET_VERSION and PACKET_VNET_HDR return ENOPROTOOPT.
+sendto03 setsockopt02 setsockopt09
+# SO_NO_CHECK returns ENOPROTOOPT.
+setsockopt05
+# LTP reads a limit from the kernel configuration.
+shmget02
 SKIP
