@@ -2,7 +2,7 @@
 //! RDX holds the upper half of wide products.
 
 use super::{Machine, Op, Place};
-use crate::ir::{Alu, Alu::*, Arithmetic, Atomic};
+use crate::ir::{Alu, Alu::*, Arithmetic, Atomic, Instruction, Value};
 use crate::{registers, Arch};
 use alloc::vec::Vec;
 
@@ -11,7 +11,6 @@ pub(super) struct X86(Vec<u8>, Option<usize>, [Option<u8>; 2]);
 
 impl X86 {
     pub(super) fn new(nodes: &[super::Node]) -> Self {
-        use crate::ir::Value;
         let mut counts = [0usize; 32];
         for node in nodes {
             // Call continuations can re-enter after another unit has
@@ -83,6 +82,115 @@ impl X86 {
                 }),
             _ => None,
         }
+    }
+    // A scalar load can use a pinned base and index even when the
+    // destination still lives in State. RAX and RCX are scratch.
+    fn load(&mut self, bits: u8, dst: u8, base: u8, index: Option<(u8, u8)>, offset: i32) {
+        let (scale, idx) = index.unwrap_or((0, 4));
+        let rex =
+            0x40 | (u8::from(bits == 64) << 3) | (dst >> 3) << 2 | (idx >> 3) << 1 | base >> 3;
+        if rex != 0x40 {
+            self.0.push(rex)
+        }
+        match bits {
+            8 => self.bytes(&[0x0f, 0xb6]),
+            16 => self.bytes(&[0x0f, 0xb7]),
+            32 | 64 => self.0.push(0x8b),
+            _ => unreachable!(),
+        }
+        let mode = if offset == 0 && base & 7 != 5 {
+            0
+        } else if i8::try_from(offset).is_ok() {
+            1
+        } else {
+            2
+        };
+        let sib = index.is_some() || base & 7 == 4;
+        self.0
+            .push(mode << 6 | (dst & 7) << 3 | if sib { 4 } else { base & 7 });
+        if sib {
+            self.0.push(scale << 6 | (idx & 7) << 3 | base & 7)
+        }
+        match mode {
+            1 => self.0.push(offset as u8),
+            2 => self.bytes(&offset.to_le_bytes()),
+            _ => {}
+        }
+    }
+    fn input(&mut self, slot: u8, scratch: u8) -> u8 {
+        let place = Place::State(slot);
+        self.reg(place).unwrap_or_else(|| {
+            self.materialize(scratch, place);
+            scratch
+        })
+    }
+    fn indexed_load(&mut self, i: &Instruction, dst: u8, bits: u8, address: Value) -> bool {
+        use Value::*;
+        let Temp(t) = address else { return false };
+        let address = &i.steps[t];
+        let (Op::Compute(Add), [Reg(base), offset]) = (address.op, address.args) else {
+            return false;
+        };
+        let (index, disp) = match offset {
+            Imm(k) => {
+                let Ok(d) = i32::try_from(k as i64) else {
+                    return false;
+                };
+                (None, d)
+            }
+            Reg(r) => (Some((0, r)), 0),
+            Temp(t) => {
+                let step = &i.steps[t];
+                let (Op::Compute(Shl), [Reg(r), Imm(s @ 1..=3)]) = (step.op, step.args) else {
+                    return false;
+                };
+                (Some((s as u8, r)), 0)
+            }
+        };
+        let b = self.input(base, 0);
+        let x = index.map(|(s, r)| (s, self.input(r, 1)));
+        let target = Place::State(dst);
+        self.load(bits, self.reg(target).unwrap_or(0), b, x, disp);
+        if self.reg(target).is_none() {
+            self.write(target)
+        }
+        true
+    }
+    // IMUL and ADD can both consume a state slot as a memory operand.
+    // Truncation to a W register is implicit in their 32-bit form.
+    fn accumulate(&mut self, i: &Instruction, dst: u8, mut result: usize) -> bool {
+        use Value::*;
+        let mut wide = true;
+        let s = &i.steps[result];
+        if let (Op::Compute(And), [Temp(t), Imm(0xffff_ffff)]) = (s.op, s.args) {
+            result = t;
+            wide = false;
+        }
+        let add = &i.steps[result];
+        let (Op::Compute(Add), [Reg(acc), Temp(t)]) = (add.op, add.args) else {
+            return false;
+        };
+        let mul = &i.steps[t];
+        let (Op::Compute(Mul), [Reg(a), Reg(b)]) = (mul.op, mul.args) else {
+            return false;
+        };
+        self.materialize(0, Place::State(a));
+        for (src, opcode) in [(b, &[0x0f, 0xaf][..]), (acc, &[0x03][..])] {
+            let r = self.reg(Place::State(src));
+            let rex = 0x40 | u8::from(wide) << 3 | r.unwrap_or(0) >> 3;
+            if rex != 0x40 {
+                self.0.push(rex)
+            }
+            self.bytes(opcode);
+            if let Some(r) = r {
+                self.0.push(0xc0 | (r & 7));
+            } else {
+                self.0.push(0x87);
+                self.bytes(&(u32::from(src) * 8).to_le_bytes());
+            }
+        }
+        self.write(Place::State(dst));
+        true
     }
     fn binary(&mut self, opcode: u8, dst: u8, src: u8) {
         self.bytes(&[
@@ -309,7 +417,35 @@ impl Machine for X86 {
             self.write(to)
         }
     }
+    fn instruction(&mut self, i: &Instruction) -> bool {
+        let &[(dst, Value::Temp(t))] = i.writes.as_slice() else {
+            return false;
+        };
+        if dst >= 32
+            || self.1.is_none()
+            || i.steps
+                .iter()
+                .enumerate()
+                .any(|(id, s)| s.live && id != t && !matches!(s.op, Op::Compute(_)))
+        {
+            return false;
+        }
+        match i.steps[t].op {
+            Op::Load(bits) => self.indexed_load(i, dst, bits, i.steps[t].args[0]),
+            Op::Compute(And | Add) => self.accumulate(i, dst, t),
+            _ => false,
+        }
+    }
     fn select(&mut self, op: Op, args: [Place; 2], out: Place, _: crate::Features) -> bool {
+        if let Op::Load(bits) = op {
+            if let Some(a) = self.reg(args[0]) {
+                self.load(bits, self.reg(out).unwrap_or(0), a, None, 0);
+                if self.reg(out).is_none() {
+                    self.write(out)
+                }
+                return true;
+            }
+        }
         let Op::Compute(alu) = op else { return false };
         let [a, b] = args;
         let Some(dst) = self.reg(out) else {

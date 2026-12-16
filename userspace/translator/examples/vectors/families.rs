@@ -42,6 +42,7 @@ fn float(rng: &mut Random, wide: bool) -> u64 {
 pub(super) fn check(count: usize) {
     compare_pairs();
     products();
+    indexed_products();
     let mut rng = Random(SEED ^ 1234);
     let rows = match HOST {
         Arch::X86 => SSE2.len() + 12,
@@ -210,6 +211,28 @@ fn products() {
                 }
                 assert_eq!(actual, expected)
             }
+        }
+    }
+}
+
+fn indexed_products() {
+    let mut rng = Random(SEED ^ 0xac);
+    for i in 0..96u32 {
+        let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+        let d = i % 3 + 1;
+        let n = (rng.next() % 3 + 1) as u32;
+        let a = (rng.next() % 3 + 1) as u32;
+        let m = (rng.next() % 3 + 1) as u32;
+        let wide = (i / 4) & 1;
+        let madd = 0x1b000000 | (wide << 31) | (m << 16) | (a << 10) | (n << 5) | d;
+        let scale = i % 4;
+        let scaled = (i / 8) & 1;
+        let load = 0x386368c0 | (scale << 30) | (scaled << 12) | d;
+        case.before.r[3] = rng.next() % 8;
+        case.bytes = [load, madd].map(u32::to_le_bytes).concat();
+        let actual = case.execute(false);
+        if HOST == Arch::Arm {
+            assert_eq!(actual, case.execute(true))
         }
     }
 }

@@ -70,6 +70,9 @@ trait Machine {
     fn read(&mut self, second: bool, from: Place);
     fn write(&mut self, to: Place);
     fn apply(&mut self, op: Op, features: Features);
+    fn instruction(&mut self, _i: &Instruction) -> bool {
+        false
+    }
     fn select(&mut self, _op: Op, _args: [Place; 2], _out: Place, _features: Features) -> bool {
         false
     }
@@ -156,6 +159,9 @@ fn body<M: Machine>(
             offset: m.code().len(),
             pc: i.pc,
         });
+        if m.instruction(i) {
+            continue;
+        }
         let place = |v| match v {
             Value::Imm(x) => Place::Immediate(x),
             Value::Reg(r) => Place::State(r),
