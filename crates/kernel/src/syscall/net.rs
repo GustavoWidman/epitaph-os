@@ -899,12 +899,12 @@ fn write_control(header: &Msghdr, received: Received, raw_flags: u32) -> Result<
         }
     }
     if !received.rights.is_empty() {
-        let fits = room.saturating_sub(out.len() + size_of::<Cmsghdr>()) / 4;
+        let fits = room.saturating_sub(out.len() + size_of::<Cmsghdr>()) / size_of::<i32>();
         let files = current().thread().files();
         let cloexec = raw_flags & MSG_CMSG_CLOEXEC != 0;
         let mut fds = Vec::new();
         for file in received.rights {
-            if fds.len() == fits {
+            if fds.len() / size_of::<i32>() == fits {
                 cut = true;
                 break;
             }
