@@ -1,10 +1,10 @@
 # The machine the `nixos` boot runs: an ext4 root, the loopback device,
-# OpenSSH and nginx.
+# OpenSSH and nginx behind a firewall.
 { ... }:
 {
   networking.hostName = "epitaph";
   networking.useDHCP = false;
-  networking.firewall.enable = false;
+  networking.firewall.allowedTCPPorts = [ 80 ];
   # There is no name server to note, and Epitaph's tmpfs lacks the access
   # control lists it shares its notes by.
   networking.resolvconf.enable = false;

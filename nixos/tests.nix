@@ -1,7 +1,33 @@
-# What the `nixos` boot adds to the machine it tests: a user to log in as,
-# and the tests, which run once the system is up and then switch it off.
-{ pkgs, ... }:
+# What the `nixos` boot adds to the machine it tests: a user to log in as, a
+# port the firewall keeps closed, and the tests, which run once the system is
+# up and then switch it off.
+{ extendModules, lib, pkgs, ... }:
+let
+  # The same machine with a firewall of nftables, not of iptables.
+  # Checking its rules takes a Linux to run them in.
+  other = extendModules {
+    modules = [
+      {
+        networking.nftables.enable = true;
+        networking.nftables.checkRuleset = false;
+      }
+    ];
+  };
+in
 {
+  services.nginx.virtualHosts.hidden = {
+    listen = [
+      {
+        addr = "0.0.0.0";
+        port = 8081;
+      }
+    ];
+    locations."/".return = ''200 "hidden\n"'';
+  };
+  # The programs that start it, a line each.
+  environment.etc."firewall-nftables".text =
+    lib.concatLines other.config.systemd.services.nftables.serviceConfig.ExecStart;
+
   users.users.visitor = {
     isNormalUser = true;
     uid = 1000;
@@ -16,7 +42,7 @@
       # A target comes after what it wants, unless that says otherwise.
       DefaultDependencies = false;
     };
-    path = [ pkgs.openssh ];
+    path = [ pkgs.nftables pkgs.openssh ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "/usr/lib/epitaph/runner";
