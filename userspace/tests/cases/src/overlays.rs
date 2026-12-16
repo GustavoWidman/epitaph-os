@@ -418,6 +418,25 @@ fn unchanged(layers: &Layers) {
     layers.unmount();
 }
 
+/// A new directory is marked as all there is of it only with options that
+/// forbid to change the layers below between two mounts.
+fn new_directory(layers: &Layers) {
+    let rows = [
+        ("", Err(ENODATA)),
+        (",redirect_dir=on", Ok(b"y".to_vec())),
+        (",index=on", Ok(b"y".to_vec())),
+        (",metacopy=on", Ok(b"y".to_vec())),
+        (",xino=on", Ok(b"y".to_vec())),
+    ];
+    for (at, (options, want)) in rows.into_iter().enumerate() {
+        layers.mount(options);
+        must(fs::create_dir(layers.at(&format!("merged/{at}"))), "mkdir");
+        let mark = attribute(&layers.at(&format!("upper/{at}")), "trusted.overlay.opaque");
+        expect(mark, want, &format!("the mark with {options:?}"));
+        layers.unmount();
+    }
+}
+
 /// The names of a file of a lower layer stay names of one file with
 /// `index=on`.
 fn linked(layers: &Layers) {
@@ -707,13 +726,14 @@ pub fn check(base: &str) {
         std::process::exit(42);
     }
     type Check = (&'static str, fn(&Layers));
-    let checks: [Check; 16] = [
+    let checks: [Check; 17] = [
         ("merged", merged),
         ("copied_up", copied_up),
         ("sparse", sparse),
         ("removed", removed),
         ("renamed", renamed),
         ("unchanged", unchanged),
+        ("new_directory", new_directory),
         ("linked", linked),
         ("without_data", without_data),
         ("mapped", mapped),
