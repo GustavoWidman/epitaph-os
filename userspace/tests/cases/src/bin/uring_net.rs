@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 
 use cases::identity::{expect, must};
 use cases::net::{self, Addr, Iovec, MsgHdr};
-use cases::raw::{EBADF, EINVAL};
+use cases::raw::{EBADF, EINVAL, ESPIPE};
 use cases::uring::{cqe, register, setup, sqe, Cqe, Op, Ring, Sqe, ALLOC};
 
 const ENOTSOCK: i32 = 88;
@@ -164,6 +164,8 @@ fn waits(flags: u32) {
     expect(ring.wait().res, 8 << 20, "a send of 8 MiB");
     let (client, back) = must(reader.join().map_err(|_| "a panic"), "read");
     expect(back == big, true, "what came");
+    let misplaced = Sqe::new(Op::READ, 1).on(&server).into(&mut buf);
+    expect(ring.run(misplaced.off(7)), -ESPIPE, "a place in a socket");
     // The peer goes away.
     ring.start(&[recv(1, &server, &mut buf)]);
     drop(client);

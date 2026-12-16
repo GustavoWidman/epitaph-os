@@ -11,6 +11,7 @@ use crate::{
     process::{capable, workers::Class},
     syscall::{
         direct::Direct,
+        net::AnySocket,
         rw::{self, Manner, Vectors},
     },
     uring::{resources::FileRef, Result},
@@ -42,8 +43,8 @@ impl Transfer {
     }
 
     pub fn read(op: Op, sqe: &Sqe) -> Result<Transfer> {
-        // Integrity data would come with it.
-        if sqe.pad2 != 0 || sqe.addr3 != 0 {
+        // Says what `addr3` points to, such as integrity data.
+        if sqe.pad2 != 0 {
             return Err(Errno::EINVAL);
         }
         uring::check_priority(sqe.ioprio, || {
@@ -85,7 +86,7 @@ impl Transfer {
     }
 
     /// Checks that `file` can do it, and says how.
-    fn manner(&self, context: &Context, file: &OpenFile) -> Result<Manner> {
+    fn manner(&self, context: &Context, file: &Arc<OpenFile>) -> Result<Manner> {
         let access = file.access().ok_or(Errno::EBADF)?;
         let allowed = match self.is_write {
             true => access.writable(),
@@ -99,6 +100,9 @@ impl Transfer {
         match () {
             () if polls && file.direct_alignment().is_none() => Err(Errno::EOPNOTSUPP),
             () if !polls && self.flags & RWF_HIPRI != 0 => Err(Errno::EINVAL),
+            () if !matches!(self.offset, 0 | -1) && AnySocket::of(file).is_ok() => {
+                Err(Errno::ESPIPE)
+            }
             () if self.repeats && (file.has_offsets() || file.poll_head().is_none()) => {
                 Err(Errno::EBADFD)
             }
