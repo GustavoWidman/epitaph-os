@@ -68,6 +68,18 @@ fn values() {
     expect(group.read("cpu.weight").as_str(), "100\n", "cpu.weight");
 }
 
+/// What `group`, whose processes have been waited for, has used: the last of
+/// them may still be on its way off a CPU.
+fn settled(group: &Group) -> Duration {
+    loop {
+        let used = usage(group);
+        thread::sleep(ms(5));
+        if usage(group) == used {
+            return used;
+        }
+    }
+}
+
 /// `cpu.stat` has what processes used that are gone, in the groups above
 /// too, and groups that are.
 fn counted() {
@@ -81,7 +93,7 @@ fn counted() {
             0
         }))
     }));
-    let used = usage(&low);
+    let used = settled(&low);
     expect((ms(119)..ms(600)).contains(&used), true, "usage_usec");
     let part = |key| low.number("cpu.stat", key);
     let both = part("user_usec ") + part("system_usec ");
