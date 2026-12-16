@@ -3213,9 +3213,12 @@ impl Inode for Node {
             });
             self.shared.unreserve(reserved);
             changed?;
-            if change != Change::Fill && !whole.is_empty() {
-                // A reader may have read what was there before the change.
-                self.pages.remove(whole);
+            // A reader may have read what was there before the change. The
+            // page the file ends in stays, as its zeros are yet to be
+            // written.
+            let gone = whole.start..whole.end.min(old_size / PAGE);
+            if change != Change::Fill && !gone.is_empty() {
+                self.pages.remove(gone);
             }
             if !keep_size {
                 self.size.fetch_max(end, Ordering::AcqRel);
