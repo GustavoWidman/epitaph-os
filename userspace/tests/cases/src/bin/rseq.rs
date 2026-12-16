@@ -315,9 +315,11 @@ fn starts_over_after_a_move(cpus: &[usize]) {
     );
 }
 
-/// Two threads for each CPU add to its counter with a plain load and store.
+/// Two threads for each CPU add to its counter with a plain load and store,
+/// for as long as it takes one to be interrupted between them.
 fn counts_exactly(cpus: &[usize]) {
     const TIME: Duration = Duration::from_millis(60);
+    const LIMIT: Duration = Duration::from_secs(5);
     const TURNS: u64 = 2_000;
     let counters = counters();
     let (added, left) = (AtomicU64::new(0), AtomicU64::new(0));
@@ -328,7 +330,11 @@ fn counts_exactly(cpus: &[usize]) {
                 must(area.register(), "rseq of a thread");
                 let section = section(rseq_add_abort);
                 let start = Instant::now();
-                while start.elapsed() < TIME {
+                let goes_on = || match left.load(SeqCst) {
+                    0 => start.elapsed() < LIMIT,
+                    _ => start.elapsed() < TIME,
+                };
+                while goes_on() {
                     let result = match area.add(&section, &counters, TURNS) {
                         true => &added,
                         false => &left,
