@@ -26,8 +26,9 @@ use crate::{
     uaccess,
 };
 
-/// The longest message a call gathers from user memory.
-const MAX_MESSAGE: usize = 1 << 20;
+/// The longest message a call gathers from user memory. One so long takes
+/// `SO_SNDBUFFORCE`, for a ruleset that goes in one piece.
+const MAX_MESSAGE: usize = 128 << 20;
 
 const SO_PRIORITY: u32 = 12;
 const SO_RCVTIMEO: u32 = 20;
