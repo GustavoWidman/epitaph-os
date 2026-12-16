@@ -825,8 +825,7 @@ fn meminfo() -> String {
 /// CPU time in the clock ticks of `/proc/stat`, 100 a second.
 fn stat() -> String {
     let boot = (time::realtime().as_secs()).saturating_sub(Clock::Boottime.now().as_secs());
-    let mut processes = 0;
-    process::for_each(|_| processes += 1);
+    let processes = process::forks();
     let online = percpu::online();
     let times: alloc::vec::Vec<_> = online
         .iter()

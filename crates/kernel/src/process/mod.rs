@@ -54,7 +54,7 @@ use spin::Once;
 use vfs::{FdTable, FsContext, OpenFile, PollEvents, PollHead, Watcher};
 
 use self::alarm::Alarm;
-pub use self::clone::{clone, CloneArgs};
+pub use self::clone::{clone, forks, CloneArgs};
 pub use self::compare::Shared;
 use self::cputime::Account;
 pub use self::cred::{acting_as, capable, change_cred, confine, cred, require, user_ns, with_cred};
