@@ -767,8 +767,29 @@ impl Reader<'_> {
             _ => Reg(RCX),
         };
         let b = self.b;
-        let count = b.low(count, if bits == 64 { 6 } else { 5 });
         let kind = group & 7;
+        if let Operand::Register(reg) = rm {
+            if bits >= 32 && !matches!(kind, 2 | 3) {
+                use crate::ir::{Shift, ShiftKind::*};
+                b.shift.set(Some(Shift {
+                    reg,
+                    bits,
+                    kind: match kind {
+                        0 => RotateLeft,
+                        1 => RotateRight,
+                        4 | 6 => Left,
+                        5 => Right,
+                        7 => SignedRight,
+                        _ => unreachable!(),
+                    },
+                    count: match count {
+                        Imm(n) => Some(n as u8 & (bits - 1)),
+                        _ => None,
+                    },
+                }));
+            }
+        }
+        let count = b.low(count, if bits == 64 { 6 } else { 5 });
         let count = if matches!(kind, 2 | 3) && bits < 32 {
             // The ring includes CF. After masking the shift count, at
             // most two conditional subtractions reduce it modulo 9 or 17.

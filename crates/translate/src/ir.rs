@@ -114,6 +114,26 @@ pub(super) struct Arithmetic {
     pub live: u128,
 }
 
+/// Register shifts keep the encoded count for native selection. The
+/// ordinary IR still specifies flags including the zero-count case.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Shift {
+    pub kind: ShiftKind,
+    pub bits: u8,
+    pub reg: u8,
+    /// None selects the low byte of RCX.
+    pub count: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShiftKind {
+    Left,
+    Right,
+    SignedRight,
+    RotateLeft,
+    RotateRight,
+}
+
 /// A repeated transfer with full-width indices and no segment override.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Repeat {
@@ -123,6 +143,7 @@ pub(super) struct Repeat {
 
 #[derive(Debug)]
 pub(super) struct Instruction {
+    pub shift: Option<Shift>,
     pub repeat: Option<Repeat>,
     pub vector: Option<crate::simd::Vector>,
     pub(super) arithmetic: Option<Arithmetic>,
@@ -134,6 +155,7 @@ pub(super) struct Instruction {
 }
 
 pub(super) struct Builder {
+    pub shift: Cell<Option<Shift>>,
     pub repeat: Cell<Option<Repeat>>,
     pub vector: Cell<Option<crate::simd::Vector>>,
     pub(super) guest: Arch,
@@ -152,6 +174,7 @@ pub(super) fn mask(bits: u8) -> u64 {
 impl Builder {
     pub(super) fn new(guest: Arch) -> Self {
         Self {
+            shift: Cell::new(None),
             repeat: Cell::new(None),
             vector: Cell::new(None),
             guest,
@@ -177,6 +200,7 @@ impl Builder {
             self.write(crate::RESERVATION, Imm(0));
         }
         Instruction {
+            shift: self.shift.get(),
             repeat: self.repeat.get(),
             vector: self.vector.get(),
             pc,

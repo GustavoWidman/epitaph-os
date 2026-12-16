@@ -3,6 +3,7 @@
 
 mod division;
 mod narrow;
+mod shifts;
 mod strings;
 
 use super::{Machine, Op, Place};
@@ -383,10 +384,14 @@ impl Arm {
 
 impl Machine for Arm {
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
-        self.native_flags && (i.vector.is_some() || i.repeat.is_some())
+        self.native_flags && (i.vector.is_some() || i.repeat.is_some() || i.shift.is_some())
     }
     fn instruction(&mut self, i: &crate::ir::Instruction, features: crate::Features) -> bool {
         if self.specialized(i) {
+            if let Some(shift) = i.shift {
+                self.shift_register(shift, i);
+                return true;
+            }
             if let Some(repeat) = i.repeat {
                 self.repeat(repeat, features);
                 return true;

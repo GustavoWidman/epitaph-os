@@ -9,6 +9,7 @@ pub(super) fn check() {
     conditions(&mut rng);
     strings(&mut rng);
     memory_flags(&mut rng);
+    register_shifts(&mut rng);
     bit_strings(&mut rng);
     locked(&mut rng);
     extensions(&mut rng);
@@ -467,6 +468,49 @@ fn memory_flags(rng: &mut Random) {
                 }
                 x.auxiliary = !matches!(group, 1 | 4 | 6 | 8);
                 compare(&x);
+            }
+        }
+    }
+}
+
+/// Variable counts include RCX as the shifted register. Nonzero shifts
+/// leave AF undefined. OF is defined only for counts zero and one.
+fn register_shifts(rng: &mut Random) {
+    for bits in [32u8, 64] {
+        for group in [0, 1, 4, 5, 6, 7] {
+            for immediate in [false, true] {
+                for n in 0..32 {
+                    let mut x = sample(Arch::X86, rng);
+                    let r = rng.next() as u8 & 3;
+                    let count = match n {
+                        0 => 0,
+                        1 => 1,
+                        2 => bits,
+                        3 => bits - 1,
+                        _ => rng.next() as u8,
+                    };
+                    if bits == 64 {
+                        x.bytes.push(0x48);
+                    }
+                    x.bytes
+                        .extend([if immediate { 0xc1 } else { 0xd3 }, 0xc0 | (group << 3) | r]);
+                    if immediate {
+                        x.bytes.push(count);
+                    } else {
+                        x.before.r[1] = (x.before.r[1] & !255) | u64::from(count);
+                    }
+                    let masked = count & (bits - 1);
+                    x.auxiliary = group < 4 || masked == 0;
+                    let mut actual = x.execute(false);
+                    if HOST == Arch::X86 {
+                        let mut expected = x.execute(true);
+                        if masked > 1 {
+                            actual.0.flags[3] = 0;
+                            expected.0.flags[3] = 0;
+                        }
+                        assert_eq!(actual, expected, "{:02x?}", x.bytes);
+                    }
+                }
             }
         }
     }
