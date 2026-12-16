@@ -2,13 +2,12 @@
 //! the wire of a `veth`, up to who stands on an interface, and down to what
 //! one stands on.
 //!
-//! An interface does not call the next one, which would call another, and the
-//! far end of it all an answer back. It queues the frame on its CPU, and who
-//! began to send empties the queue, a hop at a time. So the stack holds the
-//! work of one interface, however many stand on each other. That is the CPU's
-//! interrupt stack, where most frames come from: what a frame sets off at its
-//! socket, an answer among it, is more than a task deep in a system call has
-//! room for.
+//! They go the way on the CPU's interrupt stack, where most frames come from:
+//! what a frame sets off at its socket, an answer among it, is more than a
+//! task deep in a system call has room for. An interface calls the next one
+//! while there is plenty of that stack left. From there on it queues the
+//! frame on its CPU, and who began to send empties the queue, a hop at a
+//! time, so any number of interfaces may stand on each other.
 
 use alloc::{collections::VecDeque, sync::Arc};
 
@@ -21,6 +20,10 @@ use crate::{
 
 /// The most frames a CPU has on the way, Linux's `netdev_max_backlog`.
 const ON_THE_WAY: usize = 1000;
+
+/// The part of the interrupt stack that a frame has to find free to go on at
+/// once: twice what the last hop and the socket after it take.
+const ROOM: usize = 20 << 10;
 
 enum Way {
     /// The interface receives the frame, which is for this machine, whatever
@@ -67,34 +70,29 @@ pub fn send(port: Arc<Port>, frame: Frame) {
     take(Hop { port, frame, way });
 }
 
-/// Runs `first`, which sends something, before the hops that come of it.
-pub fn around(first: impl FnOnce()) {
-    let backlog = &BACKLOG[percpu::this().id];
-    let nested = core::mem::replace(&mut backlog.lock().emptied, true);
-    first();
-    if !nested {
-        empty(backlog);
-    }
-}
-
 #[inline(never)]
 fn take(hop: Hop) {
     let backlog = &BACKLOG[percpu::this().id];
-    {
+    let nested = {
         let mut backlog = backlog.lock();
-        if backlog.hops.len() == ON_THE_WAY {
-            hop.port.count(match hop.way {
-                Way::In { .. } => Count::ReceiveDropped,
-                Way::Out => Count::SendDropped,
-            });
+        let waits = !backlog.hops.is_empty() || !irq::has_room(ROOM);
+        if backlog.emptied && waits {
+            if backlog.hops.len() == ON_THE_WAY {
+                hop.port.count(match hop.way {
+                    Way::In { .. } => Count::ReceiveDropped,
+                    Way::Out => Count::SendDropped,
+                });
+                return;
+            }
+            backlog.hops.push_back(hop);
             return;
         }
-        backlog.hops.push_back(hop);
-        if core::mem::replace(&mut backlog.emptied, true) {
-            return;
-        }
+        core::mem::replace(&mut backlog.emptied, true)
+    };
+    irq::with_room(|| hop.go());
+    if !nested {
+        empty(backlog);
     }
-    empty(backlog);
 }
 
 /// Does what is queued, and what comes of it, for the one that set `emptied`.
@@ -106,12 +104,18 @@ fn empty(backlog: &IrqSpinLock<Backlog>) {
             backlog.emptied = next.is_some();
             next
         };
-        let Some(Hop { port, frame, way }) = next else {
+        let Some(hop) = next else {
             return;
         };
-        irq::with_room(|| match way {
-            Way::In { ours } => ethernet::arrive(&port, frame, ours),
-            Way::Out => above::send_by(&port, frame),
-        });
+        irq::with_room(|| hop.go());
+    }
+}
+
+impl Hop {
+    fn go(self) {
+        match self.way {
+            Way::In { ours } => ethernet::arrive(&self.port, self.frame, ours),
+            Way::Out => above::send_by(&self.port, self.frame),
+        }
     }
 }

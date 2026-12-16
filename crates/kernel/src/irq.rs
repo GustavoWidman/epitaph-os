@@ -71,6 +71,17 @@ pub(crate) fn on_interrupt_stack<F: FnMut()>(from: &Interrupted, mut handle: F) 
     }
 }
 
+/// Whether what [`with_room`] runs finds `bytes` of the stack free.
+pub(crate) fn has_room(bytes: usize) -> bool {
+    let here = 0u8;
+    let here = ptr::from_ref(&here).addr();
+    let enabled = CurrentArch::cpu().disable_interrupts();
+    let stack = &percpu::this().interrupt_stack;
+    let has_room = !stack.holds(here) || stack.holds(here - bytes);
+    CurrentArch::cpu().restore_interrupts(enabled);
+    has_room
+}
+
 /// Runs `work` on the CPU's interrupt stack too, with interrupts masked
 /// meanwhile: it needs more room than a task may have left on its own, and
 /// is as short as what an interrupt does.
