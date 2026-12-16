@@ -15,12 +15,12 @@ impl Arm {
     fn string_step(&mut self, bits: u8) {
         let bytes = u32::from(bits / 8);
         self.raw_memory(true, 2, Place::State(D));
-        self.word(0xd2800003 | bytes << 5); // MOV X3,#bytes
-        self.word(0xcb020063 | (bytes.ilog2() + 1) << 10); // SUB X3,X3,X2,LSL #shift
+        self.mov_zero(3, bytes); // MOV X3,#bytes
+        self.sub_shifted(3, 3, 2, bytes.ilog2() + 1); // SUB X3,X3,X2,LSL #shift
     }
 
     fn advance_index(&mut self, reg: u32) {
-        self.word(0x8b030000 | reg << 5 | reg); // ADD Xr,Xr,X3
+        self.add_shifted(reg, reg, 3, 0); // ADD Xr,Xr,X3
     }
 
     pub(super) fn repeat(&mut self, op: Repeat, features: Features) {
@@ -39,7 +39,7 @@ impl Arm {
         }
         self.advance_index(DI);
         if let Some(empty) = empty {
-            self.word(0xd10004e7); // SUB X7,X7,#1
+            self.sub_immediate(CX, CX, 1); // SUB X7,X7,#1
             let back = self.branch_zero(CX, false);
             self.patch(back, top);
             self.bind(empty);

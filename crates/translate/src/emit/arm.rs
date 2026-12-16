@@ -1,6 +1,7 @@
 //! AAPCS64. X0 is the state pointer. X1 and X2 are the operands.
 //! Keep X18 free on platforms where it belongs to the system.
 
+mod asm;
 mod atomic;
 mod division;
 mod narrow;
@@ -12,6 +13,7 @@ use super::{Machine, Op, Place};
 use crate::ir::{Alu::*, Atomic, Carry};
 use crate::{registers, Arch, FlagSource, ARM_VECTOR_BASE, VECTOR};
 use alloc::vec::Vec;
+use asm::branch;
 
 #[derive(Default)]
 pub(super) struct Arm {
@@ -28,8 +30,6 @@ struct Ordered {
     load: bool,
 }
 
-const DMB_ISH: u32 = 0xd5033bbf;
-
 impl Arm {
     pub(super) fn new(native_flags: bool, flagm: bool) -> Self {
         Self {
@@ -42,22 +42,22 @@ impl Arm {
     // required polarity, so unsigned comparisons map directly to B.cond.
     fn invert_carry(&mut self) {
         if self.flagm {
-            self.word(0xd500401f); // CFINV
+            self.cfinv(); // CFINV
             return;
         }
-        self.word(0xd53b4205); // MRS X5,NZCV
-        self.word(0xd26300a5); // EOR X5,X5,#1<<29
-        self.word(0xd51b4205); // MSR NZCV,X5
+        self.read_nzcv(5); // MRS X5,NZCV
+        self.flip_carry_bit(5, 5); // EOR X5,X5,#1<<29
+        self.write_nzcv(5); // MSR NZCV,X5
     }
 
     fn restore_carry(&mut self) {
         if self.flagm {
-            self.word(0xba0e04a2); // RMIF X5,#28,#2
+            self.rotate_carry_in(5); // RMIF X5,#28,#2
         } else {
-            self.word(0xd35d74a5); // UBFX X5,X5,#29,#1
-            self.word(0xd53b4204); // MRS X4,NZCV
-            self.word(0xb36300a4); // BFI X4,X5,#29,#1
-            self.word(0xd51b4204); // MSR NZCV,X4
+            self.extract(5, 5, 29, 1); // UBFX X5,X5,#29,#1
+            self.read_nzcv(4); // MRS X4,NZCV
+            self.insert_bits(4, 5, 29, 1); // BFI X4,X5,#29,#1
+            self.write_nzcv(4); // MSR NZCV,X4
         }
     }
 
@@ -66,12 +66,12 @@ impl Arm {
             crate::P => {
                 self.mov(d, 27);
                 for shift in [4, 2, 1] {
-                    self.word(0xca400000 | d << 16 | shift << 10 | d << 5 | d);
+                    self.eor_lsr(d, d, d, shift);
                 }
-                self.word(0xd2400000 | d << 5 | d);
-                self.word(0x92400000 | d << 5 | d);
+                self.invert_low_bit(d, d);
+                self.and_low(d, d, 0);
             }
-            crate::A => self.word(0xd3441380 | d), // UBFX Xd,X28,#4,#1
+            crate::A => self.extract(d, 28, 4, 1), // UBFX Xd,X28,#4,#1
             _ => {
                 let cc = match slot {
                     crate::C => 3,
@@ -80,15 +80,15 @@ impl Arm {
                     crate::V => 6,
                     _ => unreachable!(),
                 };
-                self.word(0x9a9f07e0 | (cc ^ 1) << 12 | d);
+                self.conditional_bit(d, cc);
             }
         }
     }
 
     fn set_flag(&mut self, slot: u8, r: u32) {
         match slot {
-            crate::P => self.word(0xd240001b | r << 5), // Parity of !P as a single bit.
-            crate::A => self.word(0xd37cec1c | r << 5), // LSL X28,Xr,#4
+            crate::P => self.invert_low_bit(27, r), // Parity of !P as a single bit.
+            crate::A => self.ubfm(28, r, 60, 59),   // LSL X28,Xr,#4
             _ => {
                 let bit = match slot {
                     crate::C => 29,
@@ -97,15 +97,15 @@ impl Arm {
                     crate::V => 28,
                     _ => unreachable!(),
                 };
-                self.word(0xd53b4205);
+                self.read_nzcv(5);
                 let source = if slot == crate::C {
-                    self.word(0xd2400004 | r << 5);
+                    self.invert_low_bit(4, r);
                     4
                 } else {
                     r
                 };
-                self.word(0xb3400005 | (64 - bit) << 16 | source << 5); // BFI X5,Xs,#bit,#1
-                self.word(0xd51b4205);
+                self.insert_bits(5, source, bit, 1); // BFI X5,Xs,#bit,#1
+                self.write_nzcv(5);
             }
         }
     }
@@ -124,33 +124,7 @@ impl Arm {
             }
         }
     }
-    fn neon(&mut self, v: crate::simd::Vector) {
-        use crate::simd::Packed::*;
-        let reg = |slot: u8| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
-        let size = (v.bits.ilog2() - 3) << 22;
-        let unsigned = |signed: bool| u32::from(!signed) << 29;
-        let opcode = match v.op {
-            Copy | Or => 0x4ea01c00,
-            And => 0x4e201c00,
-            Xor => 0x6e201c00,
-            Bic => 0x4e601c00,
-            Add => 0x4e208400 | size,
-            Sub => 0x6e208400 | size,
-            Mul => 0x4e209c00 | size,
-            Equal => 0x6e208c00 | size,
-            Greater => 0x4e203400 | size,
-            Min => 0x4e206c00 | size | unsigned(v.bits == 16),
-            Max => 0x4e206400 | size | unsigned(v.bits == 16),
-            SaturatingAdd(signed) => 0x4e200c00 | size | unsigned(signed),
-            SaturatingSub(signed) => 0x4e202c00 | size | unsigned(signed),
-            Average => 0x6e201400 | size,
-            Zip(high) => 0x4e003800 | size | (u32::from(high) << 14),
-        };
-        self.word(opcode | reg(v.y) << 16 | reg(v.x) << 5 | reg(v.dst));
-    }
-    fn word(&mut self, w: u32) {
-        self.code.extend_from_slice(&w.to_le_bytes())
-    }
+
     fn memory(&mut self, load: bool, r: u32, place: Place) {
         if let (Some(_), Place::State(slot)) = (self.epilogue, place) {
             if self.native_flags && (crate::C..=crate::A).contains(&slot) {
@@ -171,15 +145,9 @@ impl Arm {
                 return;
             }
             if (VECTOR..VECTOR + 32).contains(&slot) {
-                let lane = u32::from((slot - VECTOR) & 1) << 20;
+                let lane = u32::from((slot - VECTOR) & 1);
                 let v = u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
-                self.word(
-                    lane | if load {
-                        0x4e083c00 | v << 5 | r
-                    } else {
-                        0x4e081c00 | r << 5 | v
-                    },
-                );
+                self.vector_half(load, r, v, lane);
                 return;
             }
         }
@@ -201,200 +169,16 @@ impl Arm {
         self.read(second, place);
         1 + u32::from(second)
     }
-    fn alu(&mut self, alu: crate::ir::Alu, d: u32, a: u32, rhs: Place) {
-        if let Place::Immediate(k) = rhs {
-            let shift = k as u32 & 63;
-            let immediate = match alu {
-                Add | Sub if k == 0 => {
-                    self.mov(d, a);
-                    return;
-                }
-                Add | Sub if k < 4096 || k.wrapping_neg() < 4096 => {
-                    let neg = k >= 4096;
-                    let sub = (alu == Sub) ^ neg;
-                    let imm = if neg { k.wrapping_neg() } else { k };
-                    Some(0x91000000 | (u32::from(sub) << 30) | (imm as u32) << 10)
-                }
-                And if k == u32::MAX as u64 => {
-                    self.word(0x2a0003e0 | a << 16 | d); // MOV Wd,Wa
-                    return;
-                }
-                And if k != 0 && k.wrapping_add(1).is_power_of_two() => {
-                    Some(0xd3400000 | ((k.trailing_ones() - 1) << 10))
-                }
-                Xor if k == u64::MAX => {
-                    self.word(0xaa2003e0 | a << 16 | d); // MVN
-                    return;
-                }
-                Xor if k == 1 => Some(0xd2400000),
-                Shl => Some(0xd3400000 | ((64 - shift) & 63) << 16 | (63 - shift) << 10),
-                Shr => Some(0xd340fc00 | shift << 16),
-                Sar => Some(0x9340fc00 | shift << 16),
-                _ => None,
-            };
-            if let Some(base) = immediate {
-                self.word(base | a << 5 | d);
-                return;
-            }
-        }
-        let base = match alu {
-            Insert { at, bits } => {
-                let b = self.operand(rhs, true);
-                // A dying right input can share the result register.
-                let target = if d == b && d != a { 3 } else { d };
-                self.mov(target, a);
-                self.insert_bits(target, b, at, bits);
-                self.mov(d, target);
-                return;
-            }
-            Ctz => {
-                self.word(0xdac00000 | a << 5 | d); // RBIT
-                self.word(0xdac01000 | d << 5 | d); // CLZ
-                return;
-            }
-            Clz => 0xdac01000,
-            ReverseBytes => 0xdac00c00,
-            Eq | Less => {
-                if self.native_flags {
-                    self.word(0xd53b4205)
-                }
-                if let Place::Immediate(k @ 0..=4095) = rhs {
-                    self.word(0xf100001f | ((k as u32) << 10) | a << 5)
-                } else {
-                    let b = self.operand(rhs, true);
-                    self.word(0xeb00001f | b << 16 | a << 5)
-                }
-                self.word((if alu == Eq { 0x9a9f17e0 } else { 0x9a9f27e0 }) | d);
-                if self.native_flags {
-                    self.word(0xd51b4205)
-                }
-                return;
-            }
-            _ => {
-                let b = self.operand(rhs, true);
-                let op = match alu {
-                    AddShift(shift) => 0x8b000000 | u32::from(shift) << 10,
-                    Add => 0x8b000000,
-                    Sub => 0xcb000000,
-                    And => 0x8a000000,
-                    Or => 0xaa000000,
-                    Xor => 0xca000000,
-                    Mul => 0x9b007c00,
-                    High => 0x9bc07c00,
-                    SignedHigh => 0x9b407c00,
-                    Div => 0x9ac00800,
-                    Shl => 0x9ac02000,
-                    Shr => 0x9ac02400,
-                    Sar => 0x9ac02800,
-                    _ => unreachable!(),
-                };
-                op | b << 16
-            }
-        };
-        self.word(base | a << 5 | d);
-    }
 
-    fn access(
-        &mut self,
-        features: crate::Features,
-        bits: u8,
-        load: bool,
-        addr: u32,
-        data: u32,
-        offset: i16,
-    ) {
-        let size = bits.trailing_zeros() - 3;
-        let operands = size << 30 | addr << 5 | data;
-        let unscaled = operands | (u32::from(load) << 22) | ((offset as u32 & 511) << 12);
-        let plain = if offset == 0 {
-            operands | if load { 0x39400000 } else { 0x39000000 }
-        } else {
-            unscaled | 0x38000000
-        };
-        if (features.rcpc || features.rcpc2) && !features.tso {
-            let ordered = if offset != 0 {
-                debug_assert!(features.rcpc2);
-                unscaled | 0x19000000
-            } else {
-                operands | if load { 0x38bfc000 } else { 0x089ffc00 }
-            };
-            if self.epilogue.is_some() && size != 0 {
-                self.ordered.push(Ordered {
-                    offset: self.code.len(),
-                    load,
-                    plain,
-                });
-                self.word(ordered);
-                return;
-            }
-            // A standalone C function has no signal handler.
-            if size != 0 {
-                self.word(0xf240001f | (size - 1) << 10 | addr << 5);
-                self.word(0x54000061);
-            }
-            self.word(ordered);
-            if size == 0 {
-                return;
-            }
-            self.word(0x14000003);
-        }
-        if !features.tso && !load {
-            self.word(DMB_ISH)
-        }
-        self.word(plain);
-        if !features.tso && load {
-            self.word(DMB_ISH)
-        }
-    }
-    fn push_pair(&mut self, a: u32, b: u32) {
-        self.word(0xa9bf03e0 | b << 10 | a)
-    }
-    fn pop_pair(&mut self, a: u32, b: u32) {
-        self.word(0xa8c103e0 | b << 10 | a)
-    }
-    fn mov_sp(&mut self, dst: u32, src: u32) {
-        self.word(0x91000000 | src << 5 | dst)
-    }
-    fn branch_zero(&mut self, r: u32, zero: bool) -> usize {
-        let at = self.code.len();
-        self.word((if zero { 0xb4000000 } else { 0xb5000000 }) | r);
-        at
-    }
-    fn bind(&mut self, at: usize) {
-        self.patch(at, self.code.len())
-    }
-    fn ret(&mut self, r: u32) {
-        self.word(0xd65f0000 | r << 5)
-    }
-    fn branch_link(&mut self) -> usize {
-        let at = self.code.len();
-        self.word(0x94000000);
-        at
-    }
-    fn mov(&mut self, dst: u32, src: u32) {
-        if dst != src {
-            self.word(0xaa0003e0 | (src << 16) | dst)
-        }
-    }
     fn homes(&mut self, load: bool) {
         for &(slot, r) in registers(Arch::Arm) {
             self.raw_memory(load, r.into(), Place::State(slot))
         }
         // X1 carries the exit token through the shared epilogue.
-        self.word(0x91000002 | ((u32::from(VECTOR) * 8) << 10)); // ADD X2,X0,#v
+        self.add_immediate(2, 0, u32::from(VECTOR) * 8);
         for n in 0..16 {
-            self.word(
-                0x3d800040 | (u32::from(load) << 22) | (n << 10) | (u32::from(ARM_VECTOR_BASE) + n),
-            );
+            self.quad_offset(load, u32::from(ARM_VECTOR_BASE) + n, 2, n);
         }
-    }
-    fn raw_memory(&mut self, load: bool, r: u32, place: Place) {
-        let (base, index) = match place {
-            Place::State(slot) => (0, u32::from(slot)),
-            Place::Stack(n) => (31, (n / 8) as u32),
-            _ => unreachable!(),
-        };
-        self.word(0xf9000000 | (u32::from(load) << 22) | (index << 10) | (base << 5) | r)
     }
 }
 
@@ -445,11 +229,7 @@ impl Machine for Arm {
         &mut self.code
     }
     fn frame(&mut self, size: usize, enter: bool) {
-        if size != 0 {
-            assert!(size < 4096);
-            let base = if enter { 0xd10003ff } else { 0x910003ff };
-            self.word(base | ((size as u32) << 10));
-        }
+        self.assemble_frame(size, enter)
     }
     fn enter(&mut self) {
         for r in (19..=29).step_by(2) {
@@ -487,11 +267,11 @@ impl Machine for Arm {
                 ..site
             });
             if !load {
-                self.word(DMB_ISH)
+                self.barrier()
             }
-            self.word(plain);
+            self.plain_access(plain);
             if load {
-                self.word(DMB_ISH)
+                self.barrier()
             }
             let back = self.jump(false);
             self.patch(back, offset + 4);
@@ -506,8 +286,8 @@ impl Machine for Arm {
         // At 256 outstanding calls forget predictions. The architectural
         // return addresses are independent of these host records.
         self.mov_sp(3, 31);
-        self.word(0xcb030343); // SUB X3,X26,X3
-        self.word(0x36600063); // TBZ X3,#12,room
+        self.sub_shifted(3, 26, 3, 0); // SUB X3,X26,X3
+        self.branch_bit_clear(3, 12, 3); // TBZ X3,#12,room
         self.mov_sp(31, 26);
         self.mov(30, 31);
         self.read(true, Place::Immediate(next));
@@ -517,8 +297,8 @@ impl Machine for Arm {
     fn matched_return(&mut self) {
         let empty = self.branch_zero(30, true);
         self.memory(true, 1, Place::State(crate::PC));
-        self.word(0xf94003e2); // LDR X2,[SP]
-        self.word(0xca020023); // EOR X3,X1,X2
+        self.load_double(2, 31); // LDR X2,[SP]
+        self.logical(Xor, 64, 3, 1, 2); // EOR X3,X1,X2
         let miss = self.branch_zero(3, false);
         self.mov(3, 30);
         self.pop_pair(2, 30);
@@ -533,13 +313,13 @@ impl Machine for Arm {
     }
     fn indirect(&mut self) {
         self.memory(true, 1, Place::State(crate::PC));
-        self.word(0xd3423422); // UBFX X2,X1,#2,#12
-        self.word(0x8b0213a2); // ADD X2,X29,X2,LSL #4
-        self.word(0xa9401043); // LDP X3,X4,[X2]
-        self.word(0xca030023); // EOR X3,X1,X3
+        self.extract(2, 1, 2, 12); // UBFX X2,X1,#2,#12
+        self.add_shifted(2, 29, 2, 4); // ADD X2,X29,X2,LSL #4
+        self.load_pair(3, 4, 2); // LDP X3,X4,[X2]
+        self.logical(Xor, 64, 3, 1, 3); // EOR X3,X1,X3
         let miss = self.branch_zero(3, false);
         let empty = self.branch_zero(4, true);
-        self.word(0xd61f0080); // BR X4
+        self.branch_register(4); // BR X4
         self.bind(empty);
         self.bind(miss);
     }
@@ -605,7 +385,7 @@ impl Machine for Arm {
         }
         let [lhs, rhs] = args;
         let a = self.operand(lhs, false);
-        let wide = if op.bits == 64 { 1 << 31 } else { 0 };
+
         let aux = op.live & (1 << crate::A) != 0;
         let parity = op.live & (1 << crate::P) != 0;
         let preserve = op.carry == Carry::Preserve && op.live & (1 << crate::C) != 0;
@@ -617,7 +397,7 @@ impl Machine for Arm {
         // deferred flag operands, including for a 32-bit test.
         if lhs == rhs && op.op == And && op.dst.is_none() {
             if flags {
-                self.word(wide | 0x7100001f | a << 5)
+                self.compare_zero(op.bits, a)
             } // CMP r,#0
             if parity {
                 self.mov(27, a)
@@ -629,7 +409,7 @@ impl Machine for Arm {
         }
         if lhs == rhs && matches!(op.op, Xor | Sub) && op.carry == Carry::Output {
             if flags {
-                self.word(0xeb1f03ff)
+                self.compare_zeros()
             } // CMP XZR,XZR
             if let Some(r) = op.dst {
                 self.mov(self.reg(Place::State(r)).unwrap(), 31)
@@ -666,28 +446,17 @@ impl Machine for Arm {
             self.operand(rhs, true)
         };
         if aux {
-            self.word(0xca00001c | b << 16 | a << 5)
+            self.logical(Xor, 64, 28, a, b)
         }
         match op.op {
             Add | Sub => {
-                let form = if op.carry == Carry::InputOutput {
-                    // SBC subtracts the complement of C. ADC needs the
-                    // positive polarity of the x86 carry on entry.
-                    if op.op == Add {
-                        self.invert_carry()
-                    }
-                    0x1a000000 | b << 16
-                } else {
-                    match imm {
-                        Some(k) => 0x11000000 | k << 10,
-                        None => 0x0b000000 | b << 16,
-                    }
-                };
+                if op.carry == Carry::InputOutput && op.op == Add {
+                    self.invert_carry()
+                }
                 if preserve && flags {
-                    self.word(0xd53b4205)
-                } // MRS X5,NZCV
-                let status = u32::from(flags || dst == 31) << 29;
-                self.word(wide | form | status | u32::from(op.op == Sub) << 30 | a << 5 | dst);
+                    self.read_nzcv(5)
+                }
+                self.sum(op, dst, a, b, imm, flags);
                 if preserve {
                     if flags {
                         self.restore_carry()
@@ -703,42 +472,37 @@ impl Machine for Arm {
                 // A signed multiply overflows when the discarded half
                 // differs from the sign extension of the retained half.
                 if !flags {
-                    self.word(wide | 0x1b007c00 | b << 16 | a << 5 | dst);
+                    self.multiply(op.bits, dst, a, b);
                     return;
                 }
                 if source == FlagSource::Product {
-                    self.word(0x9b207c04 | b << 16 | a << 5); // SMULL X4,Wa,Wb
+                    self.signed_long_product(4, a, b); // SMULL X4,Wa,Wb
                     if op.dst.is_some() {
-                        self.word(0x2a0403e0 | dst)
+                        self.mov_word(dst, 4)
                     }
                     return;
                 }
-                self.word(0xd53b4205); // MRS X5,NZCV
+                self.read_nzcv(5); // MRS X5,NZCV
                 if op.bits == 32 {
-                    self.word(0x9b207c03 | b << 16 | a << 5); // SMULL X3,Wa,Wb
-                    self.word(0xeb23c07f); // CMP X3,W3,SXTW
-                    self.word(0x2a0303e0 | dst);
+                    self.signed_long_product(3, a, b); // SMULL X3,Wa,Wb
+                    self.compare_sign_extended_word(3, 3); // CMP X3,W3,SXTW
+                    self.mov_word(dst, 3);
                 } else {
-                    self.word(0x9b407c04 | b << 16 | a << 5); // SMULH X4,Xa,Xb
-                    self.word(0x9b007c03 | b << 16 | a << 5);
-                    self.word(0xeb83fc9f); // CMP X4,X3,ASR #63
+                    self.signed_high_product(4, a, b); // SMULH X4,Xa,Xb
+                    self.multiply(64, 3, a, b);
+                    self.compare_sign(4, 3); // CMP X4,X3,ASR #63
                     self.mov(dst, 3)
                 }
                 // C:V is 10 when the product fits and 01 otherwise.
-                self.word(0x1a9f17e4); // CSET W4,EQ
-                self.word(0x11000484); // ADD W4,W4,#1
-                self.word(0xb3640485); // BFI X5,X4,#28,#2
-                self.word(0xd51b4205);
+                self.conditional_bit(4, 0); // CSET W4,EQ
+                self.add_immediate(4, 4, 1); // ADD W4,W4,#1
+                self.insert_bits(5, 4, 28, 2); // BFI X5,X4,#28,#2
+                self.write_nzcv(5);
             }
             And | Or | Xor => {
-                let base = match op.op {
-                    And => 0x0a000000,
-                    Or => 0x2a000000,
-                    _ => 0x4a000000,
-                };
-                self.word(wide | base | b << 16 | a << 5 | dst);
+                self.logical(op.op, op.bits, dst, a, b);
                 if flags {
-                    self.word(wide | 0x7100001f | dst << 5)
+                    self.compare_zero(op.bits, dst)
                 } // CMP result,#0
             }
             _ => unreachable!(),
@@ -747,7 +511,7 @@ impl Machine for Arm {
             self.mov(27, dst)
         }
         if aux {
-            self.word(0xca00039c | dst << 16)
+            self.logical(Xor, 64, 28, 28, dst)
         }
     }
     fn condition(&mut self, code: Option<u8>) -> usize {
@@ -765,46 +529,28 @@ impl Machine for Arm {
             _ => unreachable!(),
         } ^ (code & 1);
         let at = self.code.len();
-        self.word(0x54000000 | u32::from(cc));
+        self.conditional_branch(cc);
         at
     }
     fn jump(&mut self, conditional: bool) -> usize {
-        let at = self.code.len();
-        self.word(if conditional { 0xb5000021 } else { 0x14000001 });
-        at
+        self.assemble_jump(conditional)
     }
     fn patch(&mut self, at: usize, to: usize) {
-        let offset = (to as i64 - at as i64) / 4;
-        let insn = if matches!(self.code[at + 3], 0xb4 | 0xb5 | 0x54) {
-            assert!((-262144..262144).contains(&offset));
-            (u32::from(self.code[at + 3]) << 24)
-                | u32::from(self.code[at] & 31)
-                | ((offset as u32 & 0x7ffff) << 5)
-        } else {
-            assert!((-33554432..33554432).contains(&offset));
-            (u32::from(self.code[at + 3] & 0xfc) << 24) | (offset as u32 & 0x3ffffff)
-        };
-        self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes())
+        self.assemble_patch(at, to)
     }
     fn read(&mut self, second: bool, from: Place) {
         let reg = 1 + u32::from(second);
         match from {
-            Place::Register(r) => self.word(0xaa0003e0 | (u32::from(r) << 16) | reg),
+            Place::Register(r) => self.mov(reg, r.into()),
             Place::Immediate(x) => {
-                for half in 0..4 {
-                    let val = ((x >> (16 * half)) & 0xffff) as u32;
-                    if half == 0 || val != 0 {
-                        let base = if half == 0 { 0xd2800000 } else { 0xf2800000 };
-                        self.word(base | (half << 21) | (val << 5) | reg);
-                    }
-                }
+                self.constant(reg, x);
             }
             _ => self.memory(true, reg, from),
         }
     }
     fn write(&mut self, to: Place) {
         match to {
-            Place::Register(r) => self.word(0xaa0103e0 | u32::from(r)),
+            Place::Register(r) => self.mov(r.into(), 1),
             _ => self.memory(false, 1, to),
         }
     }
@@ -853,29 +599,9 @@ impl Machine for Arm {
     }
     fn apply(&mut self, op: Op, features: crate::Features) {
         match op {
-            Op::SignedFloat(bits) => {
-                self.word(0x9e220020 | (u32::from(bits == 64) << 22)); // SCVTF from X1
-                self.word(if bits == 64 { 0x9e660001 } else { 0x1e260001 });
-            }
-            Op::Float(op, bits) => {
-                use crate::simd::Float::*;
-                let (to, from, precision) = if bits == 64 {
-                    (0x9e670000, 0x9e660001, 1 << 22)
-                } else {
-                    (0x1e270000, 0x1e260001, 0)
-                };
-                self.word(to | 0x20);
-                self.word(to | 0x41);
-                let kind = match op {
-                    Mul => 0,
-                    Div => 1,
-                    Add => 2,
-                    Sub => 3,
-                };
-                self.word(0x1e210800 | precision | (kind << 12));
-                self.word(from)
-            }
-            Op::Fence => self.word(DMB_ISH),
+            Op::SignedFloat(bits) => self.signed_float(bits),
+            Op::Float(op, bits) => self.float_binary(op, bits),
+            Op::Fence => self.barrier(),
             Op::ComparePair(bits) => self.compare_pair(bits),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
             Op::SkipZero(_) | Op::Transfer { .. } => unreachable!(),
@@ -884,13 +610,6 @@ impl Machine for Arm {
             Op::Store(bits, offset) => self.access(features, bits, false, 1, 2, offset),
         }
     }
-}
-
-fn branch(bytes: i64) -> Option<u32> {
-    if bytes % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&bytes) {
-        return None;
-    }
-    Some(0x14000000 | ((bytes / 4) as u32 & 0x3ffffff))
 }
 
 pub(super) fn direct(from: usize, to: Option<usize>) -> Option<Vec<u8>> {

@@ -55,9 +55,9 @@ pub(crate) fn probe(code: &mut Vec<u8>, address: usize) {
     let mut a = Arm::default();
     a.push_pair(1, 2);
     a.read(false, Place::Immediate(address as u64));
-    a.word(0xf9400022); // LDR X2,[X1]
-    a.word(0x91000442); // ADD X2,X2,#1
-    a.word(0xf9000022); // STR X2,[X1]
+    a.load_double(2, 1); // LDR X2,[X1]
+    a.add_immediate(2, 2, 1); // ADD X2,X2,#1
+    a.store_double(2, 1); // STR X2,[X1]
     a.pop_pair(1, 2);
     code.extend(a.code);
 }

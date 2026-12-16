@@ -3,10 +3,7 @@
 //! destination. Preserve the source until carry and overflow are known.
 
 use super::{Arm, Place};
-use crate::ir::{
-    Instruction, Shift,
-    ShiftKind::{self, *},
-};
+use crate::ir::{Instruction, Shift, ShiftKind::*};
 use crate::{A, C, N, P, V, Z};
 
 const CX: u32 = 7;
@@ -16,44 +13,6 @@ const CARRY: u32 = 1;
 const STATUS: u32 = 5;
 
 impl Arm {
-    fn shift_immediate(&mut self, kind: ShiftKind, bits: u8, dst: u32, src: u32, n: u8) {
-        let top = u32::from(bits - 1);
-        let amount = u32::from(n);
-        let inverse = amount.wrapping_neg() & top;
-        let wide = if bits == 64 { 0x80400000 } else { 0 };
-        let op = match kind {
-            Left => 0x53000000 | inverse << 16 | (top - amount) << 10,
-            Right | SignedRight => {
-                let base = if kind == Right {
-                    0x53000000
-                } else {
-                    0x13000000
-                };
-                base | amount << 16 | top << 10
-            }
-            RotateLeft | RotateRight => {
-                let rotate = if kind == RotateLeft { inverse } else { amount };
-                0x13800000 | src << 16 | rotate << 10
-            }
-        };
-        self.word(wide | op | src << 5 | dst);
-    }
-
-    fn shift_variable(&mut self, kind: ShiftKind, bits: u8, dst: u32, src: u32, amount: u32) {
-        let mut count = amount;
-        if kind == RotateLeft {
-            self.word(0x4b0003e0 | amount << 16 | COUNT); // NEG W2,Wm
-            count = COUNT;
-        }
-        let op = match kind {
-            Left => 0x1ac02000,
-            Right => 0x1ac02400,
-            SignedRight => 0x1ac02800,
-            RotateLeft | RotateRight => 0x1ac02c00,
-        };
-        self.word((u32::from(bits == 64) << 31) | op | count << 16 | src << 5 | dst);
-    }
-
     fn shifted_out(&mut self, shift: Shift, src: u32) {
         match shift.kind {
             RotateLeft => self.mov(CARRY, RESULT),
@@ -64,9 +23,9 @@ impl Arm {
                     self.shift_immediate(Right, shift.bits, CARRY, src, bit);
                 } else {
                     if kind == Left {
-                        self.word(0x4b0703e2); // NEG W2,W7
+                        self.neg_word(COUNT, CX); // NEG W2,W7
                     } else {
-                        self.word(0x510004e2); // SUB W2,W7,#1
+                        self.decrement_word(COUNT, CX); // SUB W2,W7,#1
                     }
                     self.shift_variable(Right, shift.bits, CARRY, src, COUNT);
                 }
@@ -75,7 +34,7 @@ impl Arm {
     }
 
     fn insert_status_bit(&mut self, bit: u32, src: u32) {
-        self.word(0xb3400000 | (64 - bit) << 16 | src << 5 | STATUS);
+        self.insert_bits(STATUS, src, bit as u8, 1);
     }
 
     fn shift_status(&mut self, shift: Shift, src: u32, carry: bool, overflow: bool) {
@@ -85,7 +44,7 @@ impl Arm {
         if carry || matches!(shift.kind, Left | RotateLeft | RotateRight) {
             self.shifted_out(shift, src);
         }
-        self.word(0xd53b4205); // MRS X5,NZCV
+        self.read_nzcv(5); // MRS X5,NZCV
         if overflow {
             let top = shift.bits - 1;
             match shift.kind {
@@ -95,7 +54,7 @@ impl Arm {
                     } else {
                         top
                     };
-                    self.word(0xca400022 | RESULT << 16 | u32::from(bit) << 10);
+                    self.eor_lsr(COUNT, CARRY, RESULT, u32::from(bit));
                     // EOR X2,X1,X3,LSR #bit
                 }
                 Right => self.shift_immediate(Right, shift.bits, COUNT, src, top),
@@ -104,10 +63,10 @@ impl Arm {
             self.insert_status_bit(28, COUNT);
         }
         if carry {
-            self.word(0xd2400021); // EOR X1,X1,#1
+            self.invert_low_bit(CARRY, CARRY); // EOR X1,X1,#1
             self.insert_status_bit(29, CARRY);
         }
-        self.word(0xd51b4205); // MSR NZCV,X5
+        self.write_nzcv(5); // MSR NZCV,X5
     }
 
     pub(super) fn shift_register(&mut self, shift: Shift, i: &Instruction) {
@@ -128,18 +87,17 @@ impl Arm {
         }
         let unchanged = shift.count.is_none().then(|| {
             let mask = shift.bits.ilog2() - 1;
-            self.word(0x924000e2 | mask << 10); // AND X2,X7,#(width-1)
+            self.and_low(COUNT, CX, mask); // AND X2,X7,#(width-1)
             self.branch_zero(COUNT, true)
         });
         if live(N) || live(Z) {
-            let wide = u32::from(shift.bits == 64) << 31;
-            self.word(wide | 0x7100007f); // CMP result,#0
+            self.compare_zero(shift.bits, RESULT); // CMP result,#0
         }
         if live(P) {
             self.mov(27, RESULT);
         }
         if live(A) {
-            self.word(0xca03001c | src << 5); // EOR X28,Xsrc,X3
+            self.logical(crate::ir::Alu::Xor, 64, 28, src, RESULT); // EOR X28,Xsrc,X3
         }
         self.shift_status(shift, src, live(C), live(V));
         if let Some(at) = unchanged {
