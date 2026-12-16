@@ -69,8 +69,6 @@ pub mod flag {
     /// Its ACK may be for data that nobody saw.
     pub const UNACKNOWLEDGED: u8 = 0x10;
     pub const MAX_ACK_SET: u8 = 0x20;
-    pub const CHALLENGED: u8 = 0x40;
-    pub const SIMULTANEOUS: u8 = 0x80;
 }
 
 /// What one end sent and may send.
@@ -92,10 +90,11 @@ pub struct End {
 pub struct Tcp {
     pub state: State,
     pub ends: [End; 2],
-    /// The direction, sequence number, acknowledgment and length of the last
-    /// segment: several alike are retransmissions.
+    /// The last segment: several alike are retransmissions.
     last: Last,
     retransmitted: u8,
+    /// Each end began the connection on its own.
+    simultaneous: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,6 +105,34 @@ struct Last {
     ack: u32,
     end: u32,
     window: u16,
+    /// What a SYN says its sender can do.
+    scale: u8,
+    offers: u8,
+}
+
+/// How long a connection may be silent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// As long as its state allows.
+    Usual,
+    /// Less, as one end repeats itself or takes nothing more.
+    Retransmitted,
+    /// Less, as one end has not answered yet.
+    Unacknowledged,
+    /// As long as one that was reset.
+    Reset,
+}
+
+/// What to make of a reset.
+enum Reset {
+    /// It closes the connection, wherever its sequence number is.
+    Closes,
+    /// It closes the connection if it is in the window.
+    InWindow,
+    /// Its receiver may ask its sender to confirm it, and the connection
+    /// stays until then.
+    Doubtful,
+    Invalid,
 }
 
 /// What a segment is to its connection.
@@ -118,9 +145,7 @@ pub enum Seen {
         changed: bool,
         /// Both ends have spoken and one acknowledged the other.
         assured: bool,
-        /// Nothing got an answer for this many transmissions.
-        retransmitted: bool,
-        unacknowledged: bool,
+        wait: Wait,
     },
     /// It belongs to it, but says nothing.
     Ignored,
@@ -186,11 +211,10 @@ fn next(state: State, reply: bool, segment: Segment) -> Move {
         (Segment::Syn, true, _) => Invalid,
 
         (Segment::SynAck, _, SynSentBoth) => To(SynReceived),
-        (Segment::SynAck, false, None | SynSent) => Invalid,
         (Segment::SynAck, false, SynReceived) => To(SynReceived),
-        (Segment::SynAck, true, None) => Invalid,
+        (Segment::SynAck, false, _) | (Segment::SynAck, true, None) => Invalid,
         (Segment::SynAck, true, SynSent) => To(SynReceived),
-        (Segment::SynAck, ..) => Ignore,
+        (Segment::SynAck, true, _) => Ignore,
 
         (Segment::Fin, _, None | SynSent | SynSentBoth) => Invalid,
         (Segment::Fin, _, SynReceived | Established) => To(FinWait),
@@ -262,36 +286,82 @@ impl Tcp {
             first.window = room;
             first.flags = flag::SACK | flag::LIBERAL;
             second.flags = flag::SACK | flag::LIBERAL;
+            tcp.remember(header, len, false);
         }
         Some(tcp)
+    }
+
+    /// How long the connection may be silent after the last segment.
+    pub fn wait(&self, rules: Rules) -> Wait {
+        // Nobody may be there on the other side of one picked up in its
+        // middle.
+        let alone = self.state == State::Established && !self.is_answered();
+        let unacknowledged = |end: &End| end.flags & flag::UNACKNOWLEDGED != 0;
+        if u32::from(self.retransmitted) >= rules.retransmissions {
+            Wait::Retransmitted
+        } else if segment(Flags(self.last.flags)) == Segment::Reset {
+            Wait::Reset
+        } else if alone || self.ends.iter().any(unacknowledged) {
+            Wait::Unacknowledged
+        } else if self.state == State::Established && self.last.window == 0 {
+            Wait::Retransmitted
+        } else {
+            Wait::Usual
+        }
+    }
+
+    /// Whether the other end has said anything.
+    fn is_answered(&self) -> bool {
+        self.ends[1].window != 0
     }
 
     /// Takes a segment with `len` bytes of data.
     pub fn take(&mut self, header: &Header, len: usize, reply: bool, rules: Rules) -> Seen {
         let kind = segment(header.flags);
-        let old = self.state;
-        let mut state = match next(old, reply, kind) {
+        let mut state = match next(self.state, reply, kind) {
             Move::To(state) => state,
             Move::Invalid => return Seen::Invalid,
+            Move::Ignore if kind == Segment::SynAck && self.accepts_anew(header) => {
+                self.begin_anew();
+                State::SynReceived
+            }
             Move::Ignore => {
                 self.remember(header, len, reply);
                 return Seen::Ignored;
             }
         };
-        if state == State::SynSent && matches!(old, State::TimeWait | State::Close) {
-            return Seen::Reopens;
-        }
-        if kind == Segment::Reset && self.stray_reset(header, reply) {
-            if !rules.ignore_invalid_reset {
-                return Seen::Invalid;
+        let old = self.state;
+        match state {
+            State::SynSent if matches!(old, State::TimeWait | State::Close) => {
+                return Seen::Reopens;
             }
-            // The peer may answer with a challenge ACK.
-            state = old;
+            State::SynSentBoth => self.simultaneous = true,
+            State::SynReceived if kind == Segment::Ack && self.simultaneous => {
+                state = State::Established;
+            }
+            // It answers the SYN that came in between, not the last FIN.
+            State::TimeWait
+                if old == State::LastAck && kind == Segment::Ack && reply && self.ignored_syn() =>
+            {
+                self.last = Last::default();
+                return Seen::Ignored;
+            }
+            _ => {}
         }
-        if kind == Segment::Reset && old == State::SynSent && !header.flags.has(Flags::ACK) {
-            return Seen::Invalid;
+        let mut checked = true;
+        if kind == Segment::Reset {
+            match self.judge(header, reply, rules) {
+                Reset::Closes => checked = false,
+                Reset::InWindow => {}
+                Reset::Doubtful => state = old,
+                Reset::Invalid => return Seen::Invalid,
+            }
         }
-        match self.in_window(header, len, reply) {
+        let fits = match checked {
+            true => self.in_window(header, len, reply),
+            false => Ok(()),
+        };
+        match fits {
             Err(seen)
                 if !rules.liberal && self.ends[usize::from(reply)].flags & flag::LIBERAL == 0 =>
             {
@@ -318,25 +388,95 @@ impl Tcp {
             changed: old != state,
             assured: state == State::Established
                 && matches!(old, State::SynReceived | State::Established),
-            retransmitted: u32::from(self.retransmitted) >= rules.retransmissions,
-            unacknowledged: self
-                .ends
-                .iter()
-                .any(|end| end.flags & flag::UNACKNOWLEDGED != 0),
+            wait: self.wait(rules),
         }
     }
 
-    /// Whether a reset carries a sequence number that its sender cannot be
-    /// at: somebody else made it.
-    fn stray_reset(&self, header: &Header, reply: bool) -> bool {
+    /// Whether the last segment was a SYN of the end that began, which was
+    /// let through although it fits nothing that is known.
+    fn ignored_syn(&self) -> bool {
+        !self.last.reply && segment(Flags(self.last.flags)) == Segment::Syn
+    }
+
+    /// Whether a SYN with ACK answers a SYN that was ignored: both ends have
+    /// forgotten the connection that is followed here.
+    fn accepts_anew(&self, header: &Header) -> bool {
+        self.ignored_syn() && header.ack == self.last.end
+    }
+
+    /// Follows the connection that the ignored SYN began.
+    fn begin_anew(&mut self) {
+        self.state = State::SynSent;
+        self.simultaneous = false;
+        self.ends = [
+            End {
+                sent: self.last.end,
+                allowed: self.last.end,
+                window: u32::from(self.last.window).max(1),
+                acknowledged: 0,
+                scale: self.last.scale,
+                flags: self.last.offers,
+            },
+            End {
+                flags: self.ends[1].flags & flag::LIBERAL,
+                ..End::default()
+            },
+        ];
+    }
+
+    /// What to make of a reset, which somebody else may have sent.
+    fn judge(&self, header: &Header, reply: bool, rules: Rules) -> Reset {
+        use State::*;
+        if matches!(self.state, FinWait | CloseWait | LastAck | TimeWait | Close) {
+            // The ends may be past what was seen of them.
+            return Reset::Closes;
+        }
+        let last = segment(Flags(self.last.flags));
         let other = &self.ends[usize::from(!reply)];
-        other.flags & flag::MAX_ACK_SET != 0
-            && self.state as u8 >= State::Established as u8
-            && before(header.seq, other.acknowledged)
+        let established = self.state == Established && self.is_answered();
+        if other.flags & flag::MAX_ACK_SET != 0 && last != Segment::Syn {
+            let expected = other.acknowledged;
+            if header.seq == 0 && !established {
+                return Reset::InWindow;
+            }
+            if before(header.seq, expected) && !rules.ignore_invalid_reset {
+                return Reset::Invalid;
+            }
+            let follows =
+                last == Segment::Ack && self.last.reply == reply && header.seq == self.last.end;
+            return match established && header.seq != expected && !follows {
+                true => Reset::Doubtful,
+                false => Reset::InWindow,
+            };
+        }
+        // It refuses a segment that was ignored, or one that says something
+        // of a connection that its receiver does not know.
+        let refuses = header.ack == self.last.end
+            && match last {
+                Segment::Syn => self.is_answered(),
+                Segment::Ack => !established,
+                _ => false,
+            };
+        let denies = self.state == SynSent
+            && last == Segment::Ack
+            && self.last.reply
+            && header.seq == self.last.ack;
+        if refuses || denies {
+            Reset::Closes
+        } else if self.state == SynSent && reply && !header.flags.has(Flags::ACK) {
+            // The end that sent the SYN takes no such reset either.
+            Reset::Invalid
+        } else {
+            Reset::InWindow
+        }
     }
 
     /// Keeps the segment as the last one; whether it is the same again.
     fn remember(&mut self, header: &Header, len: usize, reply: bool) -> bool {
+        let mut offers = End::default();
+        if header.flags.has(Flags::SYN) {
+            offers.offers(header);
+        }
         let last = Last {
             reply,
             flags: header.flags.0,
@@ -344,6 +484,8 @@ impl Tcp {
             ack: header.ack,
             end: after(header, len),
             window: header.window,
+            scale: offers.scale,
+            offers: offers.flags,
         };
         let same = self.last == last;
         self.last = last;
@@ -672,10 +814,12 @@ mod tests {
         let mut tcp = open();
         for count in 0..5 {
             let seen = tcp.take(&header(ACK, 101, 501, 512), 10, false, RULES);
-            let Seen::Good { retransmitted, .. } = seen else {
-                panic!("{seen:?}");
-            };
-            assert_eq!(retransmitted, count >= 3, "{count}");
+            assert!(matches!(seen, Seen::Good { .. }));
+            assert_eq!(
+                tcp.wait(RULES) == Wait::Retransmitted,
+                count >= 3,
+                "{count}"
+            );
         }
     }
 
@@ -687,8 +831,9 @@ mod tests {
         let mut tcp = open();
         let packet = header(ACK, 101, 501, 512);
         for expected in [false, true] {
-            let seen = tcp.take(&packet, 10, false, settings.rules());
-            assert!(matches!(seen, Seen::Good { retransmitted, .. } if retransmitted == expected));
+            tcp.take(&packet, 10, false, settings.rules());
+            let repeated = tcp.wait(settings.rules()) == Wait::Retransmitted;
+            assert_eq!(repeated, expected);
         }
     }
 
@@ -707,6 +852,92 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_of_another_byte_may_be_forged() {
+        let mut tcp = open();
+        let reset = |seq| header(Flags::RST, seq, 0, 0);
+        assert_eq!(
+            state(tcp.take(&reset(600), 0, true, RULES)),
+            State::Established
+        );
+        assert_eq!(tcp.wait(RULES), Wait::Reset);
+        // Its receiver asks whether it was meant, and the sender says so.
+        let challenge = header(ACK, 101, 501, 512);
+        tcp.take(&challenge, 0, false, RULES);
+        assert_eq!(tcp.wait(RULES), Wait::Unacknowledged);
+        let mut asked = tcp;
+        assert_eq!(state(asked.take(&reset(501), 0, true, RULES)), State::Close);
+        // One right after data that nobody acknowledged is as good.
+        let data = header(ACK, 501, 101, 512);
+        tcp.take(&data, 20, true, RULES);
+        assert_eq!(state(tcp.take(&reset(521), 0, true, RULES)), State::Close);
+    }
+
+    #[test]
+    fn both_ends_begin_anew_in_the_middle() {
+        let mut syn = header(Flags::SYN, 900_000, 0, 1000);
+        syn.options.window_scale = Some(3);
+        let mut tcp = open();
+        assert_eq!(tcp.take(&syn, 0, false, RULES), Seen::Ignored);
+        let mut refused = tcp;
+        let mut answer = header(Flags::SYN | ACK, 70_000_000, 900_001, 2000);
+        answer.options.window_scale = Some(4);
+        assert_eq!(state(tcp.take(&answer, 0, true, RULES)), State::SynReceived);
+        assert_eq!([tcp.ends[0].scale, tcp.ends[1].scale], [3, 4]);
+        let last = header(ACK, 900_001, 70_000_001, 1000);
+        assert_eq!(state(tcp.take(&last, 5, false, RULES)), State::Established);
+
+        let other = header(Flags::RST | ACK, 0, 900_002, 0);
+        assert_eq!(refused.take(&other, 0, true, RULES), Seen::Invalid);
+        let reset = header(Flags::RST | ACK, 0, 900_001, 0);
+        assert_eq!(state(refused.take(&reset, 0, true, RULES)), State::Close);
+    }
+
+    #[test]
+    fn a_syn_meets_a_peer_that_remembers_more() {
+        let syn = header(Flags::SYN, 100, 0, 1000);
+        let mut tcp = Tcp::begin(&syn, 0, RULES).unwrap();
+        let challenge = header(ACK, 5_000_000, 7_000_000, 1000);
+        assert_eq!(tcp.take(&challenge, 0, true, RULES), Seen::Ignored);
+        let reset = header(Flags::RST, 7_000_000, 0, 0);
+        assert_eq!(state(tcp.take(&reset, 0, false, RULES)), State::Close);
+
+        // The answer to a SYN is no answer to the last FIN.
+        let mut tcp = open();
+        tcp.take(&header(Flags::FIN | ACK, 101, 501, 512), 0, false, RULES);
+        tcp.take(&header(Flags::FIN | ACK, 501, 102, 512), 0, true, RULES);
+        assert_eq!(tcp.state, State::LastAck);
+        assert_eq!(tcp.take(&syn, 0, false, RULES), Seen::Ignored);
+        let answer = header(ACK, 502, 102, 512);
+        assert_eq!(tcp.take(&answer, 0, true, RULES), Seen::Ignored);
+        assert_eq!(tcp.state, State::LastAck);
+        assert_eq!(state(tcp.take(&answer, 0, true, RULES)), State::TimeWait);
+    }
+
+    #[test]
+    fn both_ends_send_a_syn() {
+        let mut tcp = Tcp::begin(&header(Flags::SYN, 100, 0, 1000), 0, RULES).unwrap();
+        let other = header(Flags::SYN, 500, 0, 1000);
+        assert_eq!(state(tcp.take(&other, 0, true, RULES)), State::SynSentBoth);
+        let answer = header(Flags::SYN | ACK, 100, 501, 1000);
+        assert_eq!(
+            state(tcp.take(&answer, 0, false, RULES)),
+            State::SynReceived
+        );
+        let done = header(ACK, 501, 101, 1000);
+        assert_eq!(state(tcp.take(&done, 0, true, RULES)), State::Established);
+    }
+
+    #[test]
+    fn a_shut_window_shortens_the_wait() {
+        let mut tcp = open();
+        assert_eq!(tcp.wait(RULES), Wait::Usual);
+        tcp.take(&header(ACK, 501, 101, 0), 0, true, RULES);
+        assert_eq!(tcp.wait(RULES), Wait::Retransmitted);
+        tcp.take(&header(ACK, 501, 101, 9), 0, true, RULES);
+        assert_eq!(tcp.wait(RULES), Wait::Usual);
+    }
+
+    #[test]
     fn one_is_picked_up_in_its_middle() {
         let middle = header(ACK, 7_000, 9_000, 100);
         let strict = Rules {
@@ -715,11 +946,14 @@ mod tests {
         };
         assert_eq!(Tcp::begin(&middle, 5, strict), None);
         let mut tcp = Tcp::begin(&middle, 5, RULES).unwrap();
+        assert_eq!(tcp.wait(RULES), Wait::Unacknowledged);
         let answer = header(ACK, 9_000, 7_005, 60_000);
         assert_eq!(
             state(tcp.take(&answer, 1000, true, RULES)),
             State::Established
         );
+        tcp.take(&header(ACK, 7_005, 10_000, 100), 0, false, RULES);
+        assert_eq!(tcp.wait(RULES), Wait::Usual);
         assert_eq!(
             Tcp::begin(&header(Flags::SYN | ACK, 0, 1, 1), 0, RULES),
             None

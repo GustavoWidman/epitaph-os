@@ -8,7 +8,10 @@ use core::{
 
 use net::wire::protocol;
 
-use super::{tcp, tuple};
+use super::{
+    tcp::{self, Wait},
+    tuple,
+};
 
 /// One number that a file of `/proc/sys/net/netfilter` holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +146,18 @@ impl Settings {
             (protocol::ICMPV6, _) => Setting::Icmpv6,
             _ => Setting::Generic,
         })
+    }
+
+    /// How long a connection of TCP is remembered that is in a state and may
+    /// be silent as `wait` says.
+    pub fn of_tcp(&self, state: tcp::State, wait: Wait) -> Duration {
+        let usual = self.of_state(state);
+        match wait {
+            Wait::Usual => usual,
+            Wait::Retransmitted => usual.min(self.timeout(Setting::TcpMaxRetransmissions)),
+            Wait::Unacknowledged => usual.min(self.timeout(Setting::TcpUnacknowledged)),
+            Wait::Reset => self.timeout(Setting::TcpClose),
+        }
     }
 
     pub fn of_state(&self, state: tcp::State) -> Duration {

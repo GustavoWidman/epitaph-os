@@ -373,18 +373,9 @@ impl Space {
                     state,
                     changed: moved,
                     assured,
-                    retransmitted,
-                    unacknowledged,
+                    wait,
                 } => {
                     changed |= moved;
-                    let mut time = settings.of_state(state);
-                    if retransmitted {
-                        time = time.min(settings.timeout(Setting::TcpMaxRetransmissions));
-                    } else if header.flags.has(net::wire::tcp::Flags::RST) {
-                        time = settings.timeout(Setting::TcpClose);
-                    } else if unacknowledged {
-                        time = time.min(settings.timeout(Setting::TcpUnacknowledged));
-                    }
                     let reset = state == tcp::State::Close && !conn.has(status::SEEN_REPLY);
                     if reset && reply {
                         // Refused: nothing more comes of it.
@@ -394,7 +385,7 @@ impl Space {
                     if assured && (reply || conn.has(status::SEEN_REPLY)) {
                         changed |= conn.mark_status(status::ASSURED);
                     }
-                    conn.keep(now, time);
+                    conn.keep(now, settings.of_tcp(state, wait));
                 }
             }
         } else {
@@ -444,7 +435,8 @@ impl Space {
         let time = match state {
             Some(state) => {
                 *conn.tcp.lock() = state;
-                self.settings.of_state(state.state)
+                let wait = state.wait(self.settings.rules());
+                self.settings.of_tcp(state.state, wait)
             }
             None => self.settings.idle(tuple.protocol, false),
         };
