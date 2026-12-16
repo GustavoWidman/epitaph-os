@@ -28,6 +28,7 @@ use crate::{
 
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
+const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 const CLOCK_MONOTONIC_RAW: i32 = 4;
 const CLOCK_REALTIME_COARSE: i32 = 5;
 const CLOCK_MONOTONIC_COARSE: i32 = 6;
@@ -205,9 +206,10 @@ pub fn nanosleep(request: u64, remaining: u64) -> Result {
 
 pub fn clock_nanosleep(id: i32, flags: u32, request: u64, remaining: u64) -> Result {
     let clock = match id {
-        CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => {
-            return Err(Errno::EOPNOTSUPP)
-        }
+        CLOCK_THREAD_CPUTIME_ID
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_REALTIME_COARSE
+        | CLOCK_MONOTONIC_COARSE => return Err(Errno::EOPNOTSUPP),
         id => clock(id).ok_or(Errno::EINVAL)?,
     };
     let request = read_duration(request)?;
