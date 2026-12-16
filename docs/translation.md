@@ -14,50 +14,27 @@ code and has no runtime dependencies. The decoders follow the
 [Intel SDM, volume 2](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 and [Arm DDI 0602](https://developer.arm.com/documentation/ddi0602/latest/).
 
-Decoding stops at a transfer of control, the end of the input, an unknown
-instruction, 64 instructions or 1024 intermediate operations, whichever
-comes first. The decoder checks both limits between instructions. A
-valid prefix runs before a decode error on the next instruction. A
-block contains relocatable bytes for a C function taking a state
-pointer, a sorted list of guest PCs and host byte offsets, and an exit.
-Direct and conditional exits retain their targets.
-The state holds the chosen next PC. Calls retain the return PC, and
-returns are distinct from other indirect jumps. A supervisor trap saves
-the following PC. Standalone blocks return a checked division token
-with the PC on the instruction. Linked units fetch the divisor before
-touching the dividend.
-Host division runs inline when the quotient fits. A checked exit
-retains the original dividend and guest PC on zero or overflow.
+The decoders produce one list of operations and a set of register
+commits per instruction. A load or store can fault before those commits.
+The [IR](../crates/translate/src/ir.rs) keeps memory effects, floating
+point exceptions and every register that a fault might expose live.
+A backward pass propagates liveness around loops until it stabilizes.
+Emitters can recognize a complete expression, for example a packed
+operation, and use a host instruction in place of the scalar expansion.
+The expansion also works without optional host features.
 
-[The IR](../crates/translate/src/ir.rs) is a sequence of guest instructions.
-Each instruction has an ordered list of operations with two operands each.
-An operand is a constant, an incoming state slot or a temporary defined
-earlier in the instruction. Operations cover integer and scalar floating
-point computation, loads, stores, atomic read-modify-write, fences and an
-early exit for a zero repeat count or failed reservation. Register writes
-commit together after the last possible fault. This makes address
-writeback and overlapping sources and destinations explicit.
+The block API emits one C function over a caller-owned `State`. The
+[unit API](../crates/translate/src/unit.rs) follows direct edges within
+a bounded graph. Fetching an unreadable successor leaves an exit to
+the dispatcher. Only an invalid instruction at the requested entry is
+an immediate error. Internal branches pass control directly between
+instruction bodies. External links enter after the C prologue, with a
+common register assignment and a shared floating-point environment.
+An exit returns zero for lookup or a one-based token for a system
+call, division or x87 operation. Exit tokens belong to the code cache
+generation that issued them.
 
-The builder folds constants. A reverse walk marks live definitions
-in place and discards overwritten results. Allocation reuses scratch
-storage and records temporary locations in one array per block. A [unit](../crates/translate/src/unit.rs)
-follows direct jumps and both successors of conditional branches. It
-stops adding blocks at 16 blocks or after reaching 192 instructions.
-A speculative decode failure leaves an external edge. It cannot report a
-fault until control reaches that address. The liveness pass iterates
-through back edges until the set of live inputs stops changing. All
-slots are live at exits to the runtime and on entry to any operation
-that may fault. An internal branch consumes its predicate directly.
-
-## Register contract
-
-A unit enters through the host C ABI with a pointer to `State` and a
-pointer to 4096 pairs of guest PC and host entry address. Its prologue
-saves the host callee-saved registers and loads the fixed mapping.
-Direct and indirect links enter after the prologue. A common epilogue
-writes the registers back and restores the host caller. The return
-value is zero for a lookup miss or a one-based index into the table of
-traps, checked divisions and x87 operations.
+## Registers and arithmetic
 
 [The register table](../crates/translate/src/lib.rs) uses instruction
 encoding numbers. The same mapping applies inside a unit and at links.
@@ -82,42 +59,33 @@ first four arguments are in R9, RBP, R8 and RBX. X4 and X5 are in
 R11 can cache two additional general registers. The unit records their
 guest numbers for fault recovery and spills them before any external
 jump, return or trap. Internal jumps skip the loads at unit entry.
-A block with a branch back to itself gets priority for these registers.
-Calls can share the unit with a loop. The caller reloads its locals
-after a matched return because the callee can use different slots.
 
-| Guest aarch64 | Host x86_64 |
-| --- | --- |
-| X0, X1, X2, X3 | R9, RBP, R8, RBX |
-| X8, X9, SP | R12, R13, R14 |
+A matched return reloads the caller's locals. Guest and host stacks stay
+separate. The allocator assigns scratch registers within an instruction
+and reserves one spill frame for the block.
 
-For an x86 guest on Arm, NZCV contains SF, ZF, inverted CF and OF at
-unit boundaries. A subtraction sets this carry directly. An addition
-inverts it when carry is live. If the only possible observer is a
-fault, the instruction map can instead record direct carry or the
-full signed 32-bit product in X4. A product outside the signed 32-bit
-range sets both CF and OF. Shifts can keep the original operand in
-X4 until the next flag writer. The fault handler reconstructs status
-from that operand and the immediate or unchanged CL. A masked count of
-zero takes the incoming flags. Alignment stubs inherit the same rule.
-Even parity of the low byte of X27 gives PF. Bit 4 of X28 gives AF. These
-operands let a branch read ZF without calculating parity.
+Arm keeps x86 carry inverted so that subtraction feeds unsigned branches
+directly. The fault site describes any pending flag calculation, including
+parity and auxiliary carry. The reverse backend can fuse a comparison
+with its immediate branch consumer. Other Arm flag values live in State.
 
-For Arm on x86, a conditional branch can read RFLAGS immediately
-after arithmetic. A loop ending in an immediate comparison or
-counter decrement and a branch to its start can defer writing NZCV
-until it exits. The loop
-must have no other flag uses, and all faulting operations must be
-simple loads at the top. The first iteration has a copy of those
-loads with flags in State. The back edge enters another copy with
-the subtraction flags in RFLAGS. On a fault in this copy, the runtime
-recovers C from inverted CF, Z from ZF, N from SF and V from OF.
+An x86 guest sees x86-64-v2, AES, PCLMULQDQ, MOVBE and SHA in CPUID.
+The runtime chooses optional host instructions separately. In particular
+Arm SHA-256 operates on four rounds while the guest consumes two.
+The emitter extracts the intermediate words from the four-round result.
+V7 holds a zero round key across links so Arm can perform SubBytes and
+MixColumns in place before adding the x86 round key.
 
-Other registers have memory homes in `State`. Vector slots contain low
-and high halves in that order. C, Z, N, V, P, A and D are individual
-bits in separate words. C means borrow on x86 subtraction and no borrow
-on Arm subtraction. TLS, the exclusive monitor and pending divisor
-also live in the state. Guest SP is always distinct from host SP.
+For x86 guests, entry saves the host floating-point environment and
+return restores it. An x86 host uses MXCSR directly. Arm uses FPCR for
+rounding and FPSR for cumulative exceptions. It handles input denormals
+and output flushing separately because x86 can enable either one alone.
+The guest status includes accrued exceptions on STMXCSR, FXSAVE, exit
+and fault recovery. The supported mode masks floating-point traps.
+The x87 stack uses software extended precision in logical stack order.
+FXSAVE rotates the tag mask into physical order. Instruction and operand
+pointers and the last x87 opcode are untracked. The x87 transcendental
+instruction set remains incomplete. CPUID does not advertise AVX.
 
 ## Ordering and faults
 
@@ -146,18 +114,6 @@ modify the file. A future kernel entry with inherited mappings or
 threads must start ordered unless it can establish the same invariant.
 The trusted guest must only access its own mappings.
 
-Private loads can use a scaled register index. Register pushes, pops
-and returns can update the guest stack pointer in the transfer itself.
-A forward repeated move can copy 16 bytes at once if both addresses are
-16-byte aligned. Neither access can straddle a page, and no earlier
-store is needed by a later read within the group. Pointers and count
-advance only after the store succeeds. Backward moves, other alignments
-and tails use the element loop.
-
-Arm guest acquire, release and barrier instructions
-use explicit fences. Plain Arm memory operations require no extra fence
-on x86.
-
 Atomic operations use locked x86 instructions or a compare-exchange
 loop, and Arm load-exclusive/store-exclusive loops or LSE instructions.
 The runtime supplies RCpc, RCpc2, FlagM and LSE from the host. FlagM
@@ -185,15 +141,14 @@ handler or asynchronous state reconstruction between commit writes.
 
 ## Process and cache
 
-[The program](../userspace/translator/src/main.rs) installs guest pages
-below 2^47 with MAP_FIXED_NOREPLACE. A guest pointer is a host pointer.
-There are no generated address checks. Conflicts with existing host
-mappings fail allocation. The Arm executable starts 64 GiB below
-2^47. Its [linker script](../userspace/translator/static-arm.ld) places
-an empty dynamic table near the start code so that the reference to
-the weak symbol is within ADRP range. The x86 executable is a static
-PIE. Its startup objects use relocations that cannot reach that high
-fixed address.
+Use trusted guests only. Guest pointers address the runtime's own
+process and guests share its file descriptors. The loader maps below
+2^47 with MAP_FIXED_NOREPLACE, copies the executable segments into
+anonymous pages and creates a guest stack with a Linux auxiliary vector.
+It accepts ET_EXEC and self-relocating ET_DYN images. Overlapping or
+writable executable segments and PT_INTERP are rejected. Instruction
+fetch reads the original file. Executable mmap, dynamic linking and
+self-modifying code are unsupported.
 
 Generated code uses a 128 MiB reservation. On Arm the first candidate
 starts at 2^47. Both hosts can use a second candidate 32 GiB below
@@ -212,22 +167,6 @@ when publishing or patching. If neither range is available or the
 reservation fills, the dispatcher asks the host for fresh anonymous
 pages. A cache flush discards all pointers before reusing any page.
 
-The host loader, stack and allocator still share the low region with
-the guest. The Arm Epitaph user limit is currently 2^47. Reserving
-all runtime mappings above that address requires a higher user limit
-and loader support. The x86 loader would need to place the static PIE,
-stack and allocations in a reserved region at the top.
-
-An 8 MiB stack at the top of the first 112 TiB contains arguments,
-environment, random bytes and a small auxiliary vector. File-backed
-and anonymous data mappings grow down below it and the program break
-grows up from the image. Unmapped holes are not reused. The loader
-accepts ET_EXEC and self-relocating ET_DYN at a fixed 64 MiB bias
-with the program headers in a loadable segment. It rejects overlapping pages, writable executable
-segments and PT_INTERP. The decoder reads the original executable file
-bytes. Dynamic loading, executable mappings and self-modifying code
-are unsupported.
-
 The cache indexes units by guest entry PC. Each miss translates and
 publishes one unit. Known external direct targets
 are patched with a relative jump while the guest is stopped. A target
@@ -245,19 +184,18 @@ index and checks that the fault lies inside its text. This covers both
 pooled pages and independent mappings. At 8192 units the dispatcher
 clears all links, addresses and exit tokens together.
 
-[The supervisor boundary](../userspace/translator/src/calls.rs) reads the
-guest argument registers and uses the two ABI number tables. It
-normalizes open, stat, lstat, access, readlink, poll and pipe into their
-modern counterparts. It permutes file status flags and converts stat
-results to the guest layout. A process_vm_writev to the current process
-lets the kernel validate the destination. The supported calls include
-scalar and vectored I/O, positioned reads and writes, descriptor
-operations, clock_gettime, getrandom, futex, ppoll and process exit.
-The arena owns brk, non-fixed data mmap, munmap and mprotect.
-ARCH_SET_FS changes guest state. Other calls return ENOSYS and print
-the name or unknown number once. Use trusted guest programs only. They
-share the runtime's address space and descriptors. Nested pointers
-such as writev payloads are not isolated.
+The [system call adapter](../userspace/translator/src/calls.rs) maps
+numbers through the two ABI tables, reorders arguments and converts
+layouts such as stat. It implements guest TLS changes in State. Unknown
+calls return ENOSYS. The runtime owns its signal handlers.
+
+## Kernel contracts
+
+The host loader, stack and allocator still share the low region with
+the guest. The Arm Epitaph user limit is currently 2^47. Reserving
+all runtime mappings above that address requires a higher user limit
+and loader support. The x86 loader would need to place the static PIE,
+stack and allocations in a reserved region at the top.
 
 Guest pthreads cannot run here. The two clone ABIs disagree on the TLS
 and child TID argument positions. A child also needs independent host
@@ -270,263 +208,52 @@ actions and masks must leave the runtime's fault handling intact. A
 per-thread memory-ordering mode must be inherited across clone and
 reported to the runtime before code selection.
 
-## Coverage
+## Verification
 
-Both decoders handle common compiler integer arithmetic with flags,
-shifts and rotates, comparisons, branches, calls, returns, multiply,
-divide, bit operations and scalar loads and stores. x86 includes double
-shifts, rotates through carry, partial register writes, SIB, RIP and FS
-addressing, repeated strings, exchanges and a subset of LOCK. Arm
-includes indexing and writeback, pairs,
-conditional selects and compares, single and paired exclusives, CRC32,
-CRC32C and a subset of LSE. CPUID advertises a synthetic vendor, CMOV,
-CMPXCHG16B, POPCNT, long mode and SYSCALL. The Arm auxiliary vector
-advertises CRC32. Both CRC polynomials have a software path.
-MOVBE swaps bytes at the memory operand width. PCLMULQDQ uses PMULL
-or PCLMULQDQ for register operands on supporting hosts, with a scalar
-polynomial product for other cases. The six legacy
-[AES-NI instructions](../crates/translate/src/x86/aes.rs) use field arithmetic
-on eight bytes at once without table lookups. Register forms can use
-AES-NI or the Arm AES extension. Arm adds the key before substitution,
-so the [Arm emitter](../crates/translate/src/emit/arm/asm/aes.rs)
-uses a zero input and the x86 state as the first key, then adds
-the x86 key after the round. The four legacy SSE4.2
-[packed string comparisons](../crates/translate/src/x86/packed_strings.rs)
-use scalar operations for aggregation, validity and mask selection.
-CPUID omits the SSE family while baseline floating-point support is
-incomplete.
+Run `cargo test -p translate` and `cargo xtask test translate` in the
+development shell. The first suite checks decoding, emitted encodings,
+liveness, links and the state before a fault. The boot suite runs
+generated code and complete programs on Linux and Epitaph. Randomized
+blocks execute directly on the matching CPU, through an independent
+block and through linked units. A protected page lets the signal handler
+save the interrupted state and resume the faulting instruction.
 
-Vector support includes moves, integer logic and arithmetic, selected
-saturation and permutation operations, Arm structure transfers, scalar
-and packed floating arithmetic, comparisons, integer conversion and
-truncation. A register-only packed integer operation can lower to one
-NEON instruction on Arm, or two loads, an SSE2 operation and a store
-on x86. The host uses default rounding. The IR chooses NaN results
-and handles the two architectures' different invalid truncation values.
-A scalar operation on pinned XMM registers can use the Arm scalar
-instruction and insert the low lane, preserving the upper bits. A NaN
-result branches to a separate copy of the expression that selects
-the guest payload. If no subsequent instruction or fault can observe
-the incoming flags, FCMP can test the result for NaN. Otherwise
-FCMEQ does the test while preserving NZCV. Ordered and
-unordered comparisons use host floating-point condition codes.
-If neither successor reads the flags before replacing them, an x86
-unsigned branch can use the signed condition for the same pair of
-ordered and unordered outcomes from FCMP.
-Arm FPCR and FPSR can be read and written. Saturating operations update
-QC. The remaining arithmetic does not track all floating-point exceptions
-or honor nondefault FPCR or MXCSR modes.
+The [inventory test](../crates/translate/src/tests/inventory.rs) enumerates
+legacy long-mode opcodes in the independent decoder's MMX, FXSR,
+SSE through SSE4.2, CMOV, CX8, CX16, POPCNT, AES, SHA, PCLMULQDQ and
+MOVBE tables, plus LAHF, SAHF and PAUSE. It checks both emitters and
+compares the generated forms against [the CPU recording](../tests/translate/v2.txt).
+This covers 513 opcode entries and 913 register and memory forms. It
+does not enumerate the entire base integer and x87 instruction sets.
 
-[The x87 stack](../crates/translate/src/x86/x87.rs) holds eight explicit
-64-bit significands with sign and exponent words. A generated load or
-store precedes the dispatcher operation that changes the stack. Narrow
-stores use conversions prepared when the top value or control word
-changes. Integer arithmetic with a 128-bit accumulator preserves all 64
-significand bits through addition, subtraction, multiplication and
-division. A sticky bit records discarded nonzero bits. The control word
-selects rounding direction and a precision of 24, 53 or 64 bits.
+Each row ends with a checksum over four deterministic random cases per
+form. The [boot test](../userspace/translator/examples/vectors/inventory.rs)
+also compares full results against direct execution when the CPU has
+the feature. `vectors inventory record` requires an x86 CPU with the
+optional extensions. The estimate instructions permit different low
+bits on different CPUs. Their error bounds, signed zeros, NaNs and
+exception behavior have separate tests.
 
-MMX operations use the physical x87 registers. The selector maps each
-number to the corresponding logical slot using TOP. Once the guest
-memory operation succeeds, the dispatcher rotates the values into
-physical order, marks the stack full and writes the destination with an
-all-ones sign and exponent word. EMMS marks all eight slots empty.
-Integer lane operations share their implementation with SSE2.
+## Measurement
 
-Missing instructions include x87 transcendental and environment
-operations, FXSAVE, FXRSTOR, parts of SSE through SSE4.2, SHA,
-AVX, AVX2, BMI, F16C and FMA, and parts of Arm base and Advanced SIMD.
-The x87 implementation assumes masked exceptions. Unsupported extended
-encodings, stack faults and exception flags have limited coverage.
-Misaligned locked operations can fault on Arm. A ten-byte x87 store
-can commit the low eight bytes before the upper two fault. Decoder
-tests sample the supported families and cannot rule out every reserved
-encoding. The assembler modules provide named instruction constructors
-and branch fixups. Independent disassembly checks sampled encodings.
+From the development shell run
+`EPITAPH_TRANSLATE_HOST=aarch64 EPITAPH_TRANSLATE_WORK=sqlite tests/translate/bench`.
+The workload variable accepts a space-separated list. The optional
+argument `profile` counts dynamic instructions and prints hot code.
+The argument `compare` includes QEMU user mode and, on Arm, box64 and
+FEX. The x86 host uses emulation here, so compare instructions per
+guest instruction in that direction. Each timed workload validates
+output, takes five samples and subtracts each tool's own median startup.
+Compilation and code publication count toward the total. Ordered mode
+forces shared-memory ordering from process entry.
 
-## Tests
+## Reference results
 
-Run from the checkout root with one machine at a time.
-
-```sh
-export NIX_CONFIG="post-build-hook ="
-taskpolicy -c utility nix develop --builders '' -c cargo test -j4 -p translate -p xtask
-taskpolicy -c utility nix develop --builders '' -c cargo test -j4 --manifest-path userspace/translator/Cargo.toml
-taskpolicy -c utility nix develop --builders '' -c cargo xtask test translate --jobs 1
-EPITAPH_TRANSLATE_CASES=16384 EPITAPH_TIMEOUT_SCALE=20 taskpolicy -c utility nix develop --builders '' -c cargo xtask test translate::cpu --jobs 1
-EPITAPH_TRANSLATE_HOST=aarch64 taskpolicy -c utility nix develop --builders '' -c tests/translate/bench compare
-```
-
-The library tests interpret the IR before and after pruning, including
-faults. They check 2048 operand pairs for add and subtract on both
-architectures, 4096 x86 addressing encodings against iced-x86 and 4096
-Arm immediate arithmetic encodings against yaxpeax-arm. They also
-sample 131072 arbitrary inputs per decoder for acceptance and x86
-length agreement, and 16384 byte strings through both decoders and both
-emitters for bounded translation.
-
-The dedicated boot runs on Linux and Epitaph for each architecture.
-The CPU test runs four processes, each with its own data pages and
-fault handler. They reuse immutable mappings for identical code bytes
-and generate each standalone and linked translation independently.
-
-- `translate::cpu` checks 512 deterministic cases by default. Half have
-  one instruction, the rest two to eight. The generator uses three
-  working registers and a fixed memory base, randomized initial state
-  and 64 bytes of data. It compares the whole state and data area.
-  The host runs its own encodings directly. The tests compare
-  standalone and linked code with randomized integer, floating-point,
-  vector and x87 inputs. On Arm the x86 cases compare both ordering
-  modes, including scaled addresses, overlapping copies and register
-  aliases. [Linked programs](../userspace/translator/examples/vectors/program.rs)
-  include branches, calls, carry consumers and balanced stack operations.
-  A final store crosses a protected page at every split from one to
-  fifteen bytes. The handler checks the writable prefix, records the
-  fault state and enables the second page for retry. The recovered
-  register state must agree with the completed execution.
-- `translate::extensions` checks MOVBE and PCLMULQDQ against independent
-  byte and bit operations, compares floating-point branches including
-  NaNs, verifies loop locals across direct and indirect calls, and
-  faults after shifts to check the saved flags.
-- `translate::aes` compares rounds and key expansion with independent
-  substitution tables and column matrices. It exercises aliases,
-  memory operands, software paths and available host instructions.
-- `translate::packed_strings` checks every seven-bit control setting
-  for each of the four instructions. A slice-based reference handles
-  signed ranges, null termination, explicit lengths and mask expansion.
-  The reference uses the original signed minimum lengths. The x86 CPU
-  check substitutes the equivalent full length for those inputs because
-  QEMU TCG reports an empty prefix for the 64-bit minimum.
-- `translate::programs` compares native and translated output for C,
-  Rust, atomics, file metadata, pipes and floating point on both guest
-  architectures. Rust tests include a core-only program and a
-  standard-library Vec reversal with formatted output. Both use the C
-  entry point. Rust's normal entry point attempts guest signal setup
-  and aborts on ENOSYS.
-- `translate::fault` checks a bad access, illegal instruction bytes and
-  address, a divide error and the terminating signals.
-- `translate::ordering` runs 4096 rounds of message passing, fenced
-  store buffering and contended increments per guest with two host
-  threads executing generated code. It also exercises available host
-  features. These tests cover ordering within generated code independently
-  of guest thread creation.
-
-Runtime tests check direct linking, unlinking, indirect tag collisions,
-cache invalidation, alignment retries, conditional branches and deep
-recursion. A synthetic signal frame checks the PC, deferred flags and
-all pinned registers at a load and its alignment fallback. Library tests
-compare the register table, decode emitted text with independent
-disassemblers and check recovery rules at faults and alignment stubs.
-
-The x86 recording in [tests/translate](../tests/translate/x86_64.txt)
-has 64 provisional cases from Linux under QEMU TCG. Replay regenerates
-the inputs from the versioned seed and checks the recorded results.
-To replace it on a real x86_64 Linux CPU, run the static x86_64 example
-built by the test boot from the checkout root.
-
-```sh
-userspace/translator/target/x86_64-unknown-linux-musl/release/examples/vectors record 4096 > tests/translate/x86_64.txt
-```
-
-## Throughput measurements
-
-[The benchmark](../tests/translate/bench) runs on Linux with one VM at
-a time. Set `EPITAPH_TRANSLATE_HOST` to `aarch64` or `x86_64`. The
-default workload list is `gzip bzip2 sha256sum links dense vm`. Set
-`EPITAPH_TRANSLATE_WORK="sqlite zstd"` for the additional static
-packages. An optional `compare` argument includes QEMU user mode on
-both hosts and box64 and FEX on Arm. Set `EPITAPH_TRANSLATE_WORK=short`
-for small process-level tests, including the unsupported thread case.
-The short mode reports ratios including startup.
-
-The compression and hashing programs take the same deterministic stream
-of three-bit symbols, in units of 64 KiB. gzip, bzip2 and sha256sum are
-applets from the nixpkgs static BusyBox for each architecture. zstd runs
-with one thread. SQLite executes a recursive integer sum in memory, in
-units of 4096 rows. The [C kernels](../tests/translate/work.c) use the
-same source at -O2 with loop and SLP vectorization disabled. One unit of
-`links` follows a shuffled cycle of 65536 indices. `dense` multiplies
-96 by 96 integer matrices. `vm` dispatches through function pointers.
-
-[Additional kernels](../tests/translate/kernel.c) use ordinary -O2 flags.
-`mandelbrot` computes escape times in double precision and `strings`
-copies 64 KiB buffers and measures their lengths. `hello` prints one
-line and reports startup separately. `lua` evaluates a floating-point
-recurrence. `json` parses newline-delimited records with serde_json and
-sums one integer field. `jq` computes the same reduction. `rg` counts
-matching warning lines. Both require the corresponding static packages
-for each architecture. The OpenSSL workloads `aes-ctr` and `sha256` use
-fixed input sizes and check ciphertext or digest bytes. The separate
-`aes` and `sha` commands use OpenSSL speed, which controls its own timer
-and requires guest signal support.
-
-[The driver](../userspace/translator/examples/timing.rs) first measures
-five launches with zero work. The count table in the driver fixes the
-input size per host across runs. A workload without a count doubles or
-scales its input until the native median after startup reaches 300 ms.
-It runs each tool five times on that input and compares every byte of
-output with native. Input generation and comparison are outside the
-timer. Each child has
-a 30-second alarm by default. Set `EPITAPH_TRANSLATE_BENCH_SECONDS`
-when building the timing driver to allow a slower emulator more time
-with the same input. A failure has no ratio. Each row compares
-identical inputs on one host.
-
-For the full set of fixed-count workloads, run the following in the
-development shell. Use one host and one VM at a time.
-
-```sh
-export EPITAPH_TRANSLATE_WORK="hello sqlite zstd sha256sum bzip2 dense gzip links vm mandelbrot strings lua json aes-ctr sha256"
-export EPITAPH_TRANSLATE_HOST=aarch64
-EPITAPH_TRANSLATE_BENCH_SECONDS=75 tests/translate/bench compare
-```
-
-Use `tests/translate/bench profile` for one instrumented execution per
-workload, with output checked against native. This build alone links the
-disassemblers. It splits the selected host code at branches, continuations
-and destinations. Each run increments a private counter without changing
-the incoming flags. Relocation adjusts link sites, recovery offsets and
-alignment branches. The report counts the original instructions, including
-entry, exit and link code, and excludes probes and dispatcher work.
-Per-form totals use the guest PC map, excluding shared entry and link
-stubs. They are sorted by excess host instructions over guest instructions.
-A counted string loop contributes one guest iteration per element and
-one for an empty transfer. Guest PCs that share an offset can have
-indistinguishable entry counts. Code shared between blocks and deferred
-exclusive probes can complicate per-form attribution.
-The three units with the most host work show guest and host assembly
-together. Entry counts include internal jumps to the entry address.
-An alignment retry counts the replacement branch and the executed stub,
-excluding the faulting attempt. Profile runs do not measure throughput.
-
-The Arm VM runs under the Apple hypervisor. Both Linux VMs use four virtual CPUs.
-Native means the Linux binary compiled for that VM's instruction set.
-The application and emulator packages come from the same pinned nixpkgs
-revision as the test image. The static programs include BusyBox 1.37,
-SQLite 3.54.1 and zstd 1.6.0.
-
-### Fixed workloads
-
-The timing columns give elapsed time relative to native for x86_64
-guests on Arm. Each tool subtracts its own median startup. Automatic
-mode uses the private-memory proof above. Ordered mode forces x86
-ordering from entry. Both include compilation and publication. The
-compile column gives milliseconds spent on these during the full
-automatic run, including startup.
-
-The two instruction columns give executed host instructions per
-guest instruction, first for x86_64 guests on Arm in automatic mode
-and then for Arm guests on x86_64. Instruction counts come from
-separate profile runs. The x86_64 host uses QEMU TCG, so its elapsed
-time gives little information about hardware performance.
-
-The first geometric mean ends at `vm`. The second covers all fourteen
-rows with equal weight. The Arm timing ratios use the median of
-three boots for each translator mode and one comparison boot per
-workload for the external tools. Each boot takes five samples.
-The comparison runs split the workload list into three groups to
-bound the duration of each boot. CPU frequency and host load vary.
-Programs can also choose different routines based on CPUID.
+These measurements predate the v2 CPUID leaves. The times are relative
+to native execution on Arm. Translator times are medians across three
+boots. Competitor times use one boot. The last two columns count host
+instructions per guest instruction in each direction. The first mean
+covers SQLite through vm. The second covers all fourteen workloads.
 
 | Work | Count | Compile ms | Automatic | Ordered | QEMU | box64 | FEX | Arm host | x86 host |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -547,21 +274,17 @@ Programs can also choose different routines based on CPUID.
 | Mean of 8 | | | 1.30× | 1.91× | 3.47× | 1.16× | 1.39× | 2.150 | 2.869 |
 | Mean of 14 | | | 1.58× | 2.14× | 4.68× | 1.19× | 1.15× | 2.134 | 3.309 |
 
-All outputs matched the native executable on the same host. The
-one-line startup median was 0.07 ms natively, 0.73 ms in automatic
-mode and 0.62 ms with forced ordering. Only the translator modes
-have repeated boots for each ratio. For example, the automatic
-sha256sum ratio varied from 1.33× to 3.38× across boots.
+## Measurements with x86-64-v2
 
-Automatic mode spends less time than forced ordering on each workload.
-It exceeds 1.5 times the faster of box64 and FEX on SQLite, sha256sum,
-Mandelbrot, strings, AES-CTR and SHA-256. The biggest difference is
-AES-CTR. OpenSSL selects its software path because the translator
-withholds the AES feature bit along with the incomplete SSE family.
+Three Linux boots per workload with hardware virtualization on Arm
+gave the following median ratios. All outputs matched. The optional
+host AES and SHA instructions were enabled. AES-CTR selects the x86
+AES-NI implementation. Scalar floating point spends additional time
+checking for subnormal inputs and outputs.
 
-The Arm pointer-chasing loop on x86_64 uses one indexed load, one
-decrement and one conditional branch. Its base and index can stay
-in local registers even if the loop exit leads to a call. Scalar
-floating-point code remains expensive in both directions. The
-instruction counts exclude work in the dispatcher and do not predict
-the effect of caches, branch prediction or parallel execution.
+| Work | Automatic | Ordered |
+| --- | ---: | ---: |
+| aes-ctr | 0.109× | 0.172× |
+| sha256 | 1.447× | 1.446× |
+| strings | 1.988× | 2.613× |
+| mandelbrot | 6.702× | 6.684× |
