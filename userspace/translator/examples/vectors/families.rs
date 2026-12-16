@@ -4,12 +4,16 @@
 use super::{Arch, Case, Random, HOST, SEED};
 
 const SSE2: &[u8] = &[
-    0x10, 0x11, 0x28, 0x29, 0x54, 0x55, 0x56, 0x57, 0x6f, 0x70, 0x74, 0x75, 0x76, 0x7f, 0xd4, 0xdb,
-    0xdf, 0xeb, 0xef, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+    0x64, 0x65, 0x66, 0xd5, 0xd8, 0xd9, 0xda, 0xdc, 0xdd, 0xde, 0xe0, 0xe3, 0xe4, 0xe5, 0xe8, 0xe9,
+    0xea, 0xec, 0xed, 0xee, 0x10, 0x11, 0x28, 0x29, 0x54, 0x55, 0x56, 0x57, 0x6f, 0x70, 0x74, 0x75,
+    0x76, 0x7f, 0xd4, 0xdb, 0xdf, 0xeb, 0xef, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
 const SIMD: &[u32] = &[
-    0x0e201c00, 0x0ea01c00, 0x2e201c00, 0x0e601c00, 0x0e208400, 0x2e208400, 0x2e208c00, 0x7e202c00,
-    0x7e602c00, 0x7ea02c00, 0x7ee02c00,
+    0x0e203400, 0x0e603400, 0x0ea03400, 0x4ee03400, 0x2e203400, 0x2e603400, 0x2ea03400, 0x6ee03400,
+    0x0e206400, 0x0e606400, 0x0ea06400, 0x2e206400, 0x2e606400, 0x2ea06400, 0x0e206c00, 0x0e606c00,
+    0x0ea06c00, 0x2e206c00, 0x2e606c00, 0x2ea06c00, 0x0e209c00, 0x0e609c00, 0x0ea09c00, 0x0e201c00,
+    0x0ea01c00, 0x2e201c00, 0x0e601c00, 0x0e208400, 0x2e208400, 0x2e208c00, 0x7e202c00, 0x7e602c00,
+    0x7ea02c00, 0x7ee02c00,
 ];
 
 fn float(rng: &mut Random, wide: bool) -> u64 {
@@ -46,93 +50,98 @@ pub(super) fn check(count: usize) {
     indexed_products();
     packed_arithmetic();
     let mut rng = Random(SEED ^ 1234);
-    let rows = match HOST {
-        Arch::X86 => SSE2.len() + 12,
-        Arch::Arm => SIMD.len() + 8,
-    };
-    for index in 0..count.max(rows) {
-        let row = index % rows;
-        let mut case = Case::generate(HOST, &mut rng, 0);
-        case.auxiliary = true;
-        let d = (rng.next() & 7) as u8;
-        let n = (rng.next() & 7) as u8;
-        let m = (rng.next() & 7) as u8;
-        let mut fp = None;
-        let mut scan = false;
-        match HOST {
-            Arch::X86 => {
-                let (prefix, op, rm) = if let Some(&op) = SSE2.get(row) {
-                    (0x66, op, 0xc0 | d << 3 | n)
-                } else if row < SSE2.len() + 8 {
-                    let slot = row - SSE2.len();
-                    fp = Some(slot >= 4);
-                    (
-                        if slot >= 4 { 0xf2 } else { 0xf3 },
-                        [0x58, 0x59, 0x5c, 0x5e][slot % 4],
-                        0xc0 | d << 3 | n,
-                    )
-                } else {
-                    scan = true;
-                    (0xf3, 0xbc | (row & 1) as u8, 0xc0 | (d % 3) << 3 | (n % 3))
-                };
-                case.bytes = vec![prefix, 0x0f, op, rm];
-                if op == 0x70 {
-                    case.bytes.push(rng.next() as u8)
-                }
-                if scan {
-                    case.before.r[n as usize % 3] |= 1 << (rng.next() % 32);
-                }
-            }
-            Arch::Arm => {
-                let op = if let Some(&op) = SIMD.get(row) {
-                    case.before.fpsr = (rng.next() & 1) << 27;
-                    if op & (1 << 28) == 0 {
-                        op | ((rng.next() as u32 & 1) << 30)
+    for arch in [Arch::X86, Arch::Arm] {
+        let rows = match arch {
+            Arch::X86 => SSE2.len() + 12,
+            Arch::Arm => SIMD.len() + 8,
+        };
+        for index in 0..count.max(rows) {
+            let row = index % rows;
+            let mut case = Case::generate(arch, &mut rng, 0);
+            case.auxiliary = true;
+            let d = (rng.next() & 7) as u8;
+            let n = (rng.next() & 7) as u8;
+            let m = (rng.next() & 7) as u8;
+            let mut fp = None;
+            let mut scan = false;
+            match arch {
+                Arch::X86 => {
+                    let (prefix, op, rm) = if let Some(&op) = SSE2.get(row) {
+                        (0x66, op, 0xc0 | d << 3 | n)
+                    } else if row < SSE2.len() + 8 {
+                        let slot = row - SSE2.len();
+                        fp = Some(slot >= 4);
+                        (
+                            if slot >= 4 { 0xf2 } else { 0xf3 },
+                            [0x58, 0x59, 0x5c, 0x5e][slot % 4],
+                            0xc0 | d << 3 | n,
+                        )
                     } else {
-                        op
+                        scan = true;
+                        (0xf3, 0xbc | (row & 1) as u8, 0xc0 | (d % 3) << 3 | (n % 3))
+                    };
+                    case.bytes = vec![prefix, 0x0f, op, rm];
+                    if op == 0x70 {
+                        case.bytes.push(rng.next() as u8)
                     }
-                } else {
-                    let slot = row - SIMD.len();
-                    fp = Some(slot >= 4);
-                    0x1e200800 | ((slot as u32 % 4) << 12) | (u32::from(slot >= 4) << 22)
-                };
-                case.bytes = (op | u32::from(m) << 16 | u32::from(n) << 5 | u32::from(d))
-                    .to_le_bytes()
-                    .to_vec()
+                    if scan {
+                        case.before.r[n as usize % 3] |= 1 << (rng.next() % 32);
+                    }
+                }
+                Arch::Arm => {
+                    let op = if let Some(&op) = SIMD.get(row) {
+                        case.before.fpsr = (rng.next() & 1) << 27;
+                        if op & (1 << 28) == 0 {
+                            op | ((rng.next() as u32 & 1) << 30)
+                        } else {
+                            op
+                        }
+                    } else {
+                        let slot = row - SIMD.len();
+                        fp = Some(slot >= 4);
+                        0x1e200800 | ((slot as u32 % 4) << 12) | (u32::from(slot >= 4) << 22)
+                    };
+                    case.bytes = (op | u32::from(m) << 16 | u32::from(n) << 5 | u32::from(d))
+                        .to_le_bytes()
+                        .to_vec()
+                }
             }
-        }
-        if let Some(wide) = fp {
-            for v in &mut case.before.v[..8] {
-                v[0] = float(&mut rng, wide)
+            if let Some(wide) = fp {
+                for v in &mut case.before.v[..8] {
+                    v[0] = float(&mut rng, wide)
+                }
             }
-        }
-        let (mut actual, data) = case.execute(false);
-        let bytes = case.bytes.clone();
-        // On a BMI1/ABM CPU REP selects a different instruction. Execute
-        // the baseline spelling to obtain BSF/BSR semantics on every CPU.
-        if scan {
-            case.bytes.remove(0);
-        }
-        let (mut expected, reference) = case.execute(true);
-        if scan {
-            expected.pc += 1;
-            // Only ZF is defined. The source above is nonzero so that
-            // the destination has an architectural value.
-            for i in [0, 2, 3, 4, 5] {
-                actual.flags[i] = 0;
-                expected.flags[i] = 0
+            let (mut actual, data) = case.execute(false);
+            if arch != HOST {
+                continue;
             }
+            let bytes = case.bytes.clone();
+            // On a BMI1/ABM CPU REP selects a different instruction. Execute
+            // the baseline spelling to obtain BSF/BSR semantics on every CPU.
+            if scan {
+                case.bytes.remove(0);
+            }
+            let (mut expected, reference) = case.execute(true);
+            if scan {
+                expected.pc += 1;
+                // Only ZF is defined. The source above is nonzero so that
+                // the destination has an architectural value.
+                for i in [0, 2, 3, 4, 5] {
+                    actual.flags[i] = 0;
+                    expected.flags[i] = 0
+                }
+            }
+            // Floating exception status is outside the scalar IR. QC is
+            // checked for every saturating operation.
+            if fp.is_some() {
+                expected.fpsr &= 1 << 27;
+            }
+            assert_eq!(
+                (actual, data),
+                (expected, reference),
+                "family {row} {bytes:02x?}"
+            );
         }
-        // Floating exception status is outside the scalar IR. QC is
-        // checked for every saturating operation.
-        if fp.is_some() {
-            expected.fpsr &= 1 << 27;
-        }
-        assert_eq!(
-            (actual, data),
-            (expected, reference),
-            "family {row} {bytes:02x?}"
-        );
     }
 }
 

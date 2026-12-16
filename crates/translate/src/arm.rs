@@ -664,7 +664,10 @@ fn float_immediate(imm: u32, bits: u8) -> u64 {
 }
 
 fn simd(b: &Builder, i: &Word) -> Option<()> {
-    use crate::{simd::Float, VECTOR};
+    use crate::{
+        simd::{Float, Lane},
+        VECTOR,
+    };
     let w = i.0;
     let (d, n, m) = (i.r(0), i.r(5), i.r(16));
     let (dst, x, y) = (VECTOR + d * 2, VECTOR + n * 2, VECTOR + m * 2);
@@ -786,11 +789,23 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
                     0x0ea01c00 => b.alu(Or, a, c),
                     0x2e201c00 => b.alu(Xor, a, c),
                     0x0e601c00 => b.alu(And, a, b.alu(Xor, c, Imm(u64::MAX))),
+                    _ if matches!(packed & !0x20000000, 0x0e203400 | 0x0e206400 | 0x0e206c00) => {
+                        let signed = !i.bit(29);
+                        let width = 8 << i.field(22, 2);
+                        let how = match packed & !0x20000000 {
+                            0x0e203400 if width != 64 || i.bit(30) => Lane::Greater(signed),
+                            0x0e206400 if width != 64 => Lane::Max(signed),
+                            0x0e206c00 if width != 64 => Lane::Min(signed),
+                            _ => return None,
+                        };
+                        b.lanes(how, width, a, c)
+                    }
                     _ => {
                         let op = match packed {
                             0x0e208400 => Add,
                             0x2e208400 => Sub,
                             0x2e208c00 => Eq,
+                            0x0e209c00 if i.field(22, 2) != 3 => Mul,
                             _ => return None,
                         };
                         let width = 8 << i.field(22, 2);

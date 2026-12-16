@@ -18,6 +18,17 @@ pub(super) enum Float {
     Div,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Lane {
+    Greater(bool),
+    Min(bool),
+    Max(bool),
+    Average,
+    MultiplyHigh(bool),
+    SaturatingAdd(bool),
+    SaturatingSub(bool),
+}
+
 fn infinity(bits: u8) -> u64 {
     if bits == 64 {
         f64::INFINITY.to_bits()
@@ -106,6 +117,61 @@ impl Builder {
                 }
             }
         }
+    }
+
+    /// SSE2 and Advanced SIMD use the same lane order. Restrict
+    /// intermediate results to a half vector only after comparison.
+    pub(super) fn lanes(&self, op: Lane, bits: u8, x: Value, y: Value) -> Value {
+        use Lane::*;
+        let mut result = Imm(0);
+        let max = mask(bits);
+        let sign = 1u64 << (bits - 1);
+        for shift in (0..64).step_by(bits as usize) {
+            let get = |v| self.low(self.alu(Shr, v, Imm(shift)), bits);
+            let (a, b) = (get(x), get(y));
+            let greater = |signed: bool| {
+                let key = |v| {
+                    if signed {
+                        self.alu(Xor, v, Imm(sign))
+                    } else {
+                        v
+                    }
+                };
+                self.alu(Less, key(b), key(a))
+            };
+            let lane = match op {
+                Greater(signed) => self.alu(Sub, Imm(0), greater(signed)),
+                Min(signed) => self.select(greater(signed), b, a),
+                Max(signed) => self.select(greater(signed), a, b),
+                Average => self.alu(Shr, self.alu(Add, self.alu(Add, a, b), Imm(1)), Imm(1)),
+                MultiplyHigh(signed) => {
+                    let extend = |v| if signed { self.signed(v, bits) } else { v };
+                    self.alu(Shr, self.alu(Mul, extend(a), extend(b)), Imm(bits.into()))
+                }
+                SaturatingAdd(signed) | SaturatingSub(signed) => {
+                    let add = matches!(op, SaturatingAdd(_));
+                    // Bias signed operands into the unsigned order. The
+                    // intermediate needs one extra bit at either end.
+                    let biased = |v| {
+                        if signed {
+                            self.alu(Xor, v, Imm(sign))
+                        } else {
+                            v
+                        }
+                    };
+                    let rhs = if signed { self.signed(b, bits) } else { b };
+                    let sum = self.alu(if add { Add } else { Sub }, biased(a), rhs);
+                    let saturated = self.select(
+                        self.bit(sum, 63),
+                        Imm(0),
+                        self.select(self.alu(Less, Imm(max), sum), Imm(max), sum),
+                    );
+                    biased(saturated)
+                }
+            };
+            result = self.alu(Or, result, self.alu(Shl, self.low(lane, bits), Imm(shift)))
+        }
+        result
     }
 
     pub(super) fn packed(&self, op: Alu, bits: u8, x: Value, y: Value) -> Value {

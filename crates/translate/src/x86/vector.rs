@@ -2,7 +2,10 @@
 
 use super::{Operand, Reader};
 use crate::ir::{Alu::*, Value::*};
-use crate::{simd::Float, VECTOR};
+use crate::{
+    simd::{Float, Lane},
+    VECTOR,
+};
 
 impl Reader<'_> {
     pub(super) fn shuffle_words(&mut self) -> Option<()> {
@@ -86,6 +89,44 @@ impl Reader<'_> {
                 0x55 | 0xdf => b.alu(And, b.alu(Xor, Reg(dest), Imm(u64::MAX)), value),
                 0x56 | 0xeb => b.alu(Or, Reg(dest), value),
                 0x57 | 0xef => b.alu(Xor, Reg(dest), value),
+                0x64..=0x66 => b.lanes(Lane::Greater(true), 8 << (op - 0x64), Reg(dest), value),
+                0xd5 => b.packed(Mul, 16, Reg(dest), value),
+                0xd8 | 0xd9 | 0xdc | 0xdd | 0xe8 | 0xe9 | 0xec | 0xed => {
+                    let signed = op & 0x20 != 0;
+                    let how = if op & 4 == 0 {
+                        Lane::SaturatingSub(signed)
+                    } else {
+                        Lane::SaturatingAdd(signed)
+                    };
+                    b.lanes(how, 8 << (op & 1), Reg(dest), value)
+                }
+                0xda | 0xde => b.lanes(
+                    if op == 0xda {
+                        Lane::Min(false)
+                    } else {
+                        Lane::Max(false)
+                    },
+                    8,
+                    Reg(dest),
+                    value,
+                ),
+                0xea | 0xee => b.lanes(
+                    if op == 0xea {
+                        Lane::Min(true)
+                    } else {
+                        Lane::Max(true)
+                    },
+                    16,
+                    Reg(dest),
+                    value,
+                ),
+                0xe0 | 0xe3 => b.lanes(
+                    Lane::Average,
+                    if op == 0xe0 { 8 } else { 16 },
+                    Reg(dest),
+                    value,
+                ),
+                0xe4 | 0xe5 => b.lanes(Lane::MultiplyHigh(op == 0xe5), 16, Reg(dest), value),
                 0x74..=0x76 => b.packed(Eq, 8 << (op - 0x74), Reg(dest), value),
                 0xd4 => b.alu(Add, Reg(dest), value),
                 0xf8..=0xfb => b.packed(Sub, 8 << (op - 0xf8), Reg(dest), value),
