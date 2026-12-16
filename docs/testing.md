@@ -285,6 +285,12 @@ A shell script `userspace/tests/apps/<name>.sh` is the test `apps::<name>`: a pr
 
 The dev shell names the store paths in `EPITAPH_APPS_X86_64` and `EPITAPH_APPS_AARCH64`. With their closure they come to almost two gigabytes, so the disk, `build/<arch>/apps.img`, is built only when a filter names one of these tests.
 
+### Loop disks
+
+`disk::loop` checks the control and disk ioctls, sysfs and uevents. `disk::loop_parts` rereads a partition table and `disk::loop_direct` mixes cached and direct transfers. `disk::loop_mount` makes ext4 filesystems in files on ext4 and tmpfs, mounts another image inside each, and checks them after unmount. `pressure::loop` writes to the inner and outer filesystems together. In the `loop` crash workload the writer reports a file after its inner `fsync`. The next boot replays both journals, checks the reported files and runs `e2fsck` on the unmounted image.
+
+`apps::loop_io` uses fio with libaio and `O_DIRECT` on the disk, with a buffered 128 MiB file on ext4 underneath. Each combination of direction, sequential 128 KiB or random 4 KiB requests and queue depth 1 or 32 runs for two seconds. Run the two guests in turn with `--kernel both --release --jobs 1`. The numbers include the effect of the backing file's warm page cache.
+
 ### Linux Test Project
 
 `apps::ltp` runs the syscall, PTY, watch queue and file locking lists of LTP
@@ -300,7 +306,10 @@ EPITAPH_LTP="statx03 pipeio_1" nix develop -c cargo xtask test apps::ltp --arch 
 clang and the target's glibc. The apps disk carries them as a Nix package.
 `ltp-tests` reads names and arguments from the release lists. It runs four
 cases at a time, each in its own directory and mount, IPC, UTS and PID
-namespaces. After four seconds it kills the namespace's init along with the
+namespaces. Cases that use a loop disk take turns, since two concurrent
+users of `LOOP_CTL_GET_FREE` can get the same number. Their images live on
+the root disk and use ext4 with 4 KiB blocks unless the case specifies
+another size. After four seconds it kills the namespace's init along with the
 test's descendants. A line in the boot log under `build/test-logs` gives
 the name, result, exit status and any diagnostic. Only exit zero passes.
 
