@@ -16,10 +16,11 @@ pub(in crate::uring) struct Poll {
     repeats: bool,
 }
 
-/// The events that `raw` asks for; what `epoll` has beyond them says how it
-/// waits, which a request says otherwise.
+/// The events that `raw` asks for, and those that a request always hears of:
+/// besides the ones of `poll`, that the peer sends no more. What `epoll` has
+/// beyond them says how it waits, which a request says otherwise.
 fn events(raw: u32) -> PollEvents {
-    PollEvents(raw & 0xffff) | ALWAYS
+    PollEvents(raw & 0xffff) | ALWAYS | PollEvents::RDHUP
 }
 
 impl Poll {
@@ -49,8 +50,8 @@ impl Poll {
                 None => Flow::Done(Outcome::error(Errno::EINVAL)),
             };
         }
-        let has_ended = ready.intersects(ALWAYS) || file.poll_head().is_none();
-        if self.repeats && !has_ended && context.post_more(ready.0 as i32, 0) {
+        let goes_on = self.repeats && file.poll_head().is_some();
+        if goes_on && context.post_more(ready.0 as i32, 0) {
             return Flow::Ready(self.events);
         }
         Flow::Done(Outcome::ok(ready.0.into()))
