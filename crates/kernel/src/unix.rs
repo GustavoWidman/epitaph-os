@@ -342,7 +342,7 @@ impl Sender {
     }
 
     /// The calling process, as a message says.
-    fn sending() -> Sender {
+    pub fn sending() -> Sender {
         let cred = process::cred();
         Sender {
             process: current().process().identity().clone(),

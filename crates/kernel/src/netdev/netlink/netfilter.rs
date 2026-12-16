@@ -16,7 +16,7 @@ use net::netlink::{messages, Message};
 use super::{
     broadcast, group_bit,
     request::{Answer, Dump, Refused, Result},
-    NetlinkSocket, Protocol, Rights,
+    NetlinkSocket, Protocol, Queued, Rights,
 };
 use crate::{
     inet::netfilter::{limits, tell, Machine},
@@ -118,14 +118,16 @@ fn announce(net: &Net, events: Vec<(Vec<u8>, bool)>, port: u32) {
     let sockets = net.netlink.lock();
     for (message, echo) in events {
         let port = echo.then_some(port);
-        broadcast(&sockets, Protocol::Netfilter, message, ruleset::GROUP, port);
+        let message = Queued::new(message, ruleset::GROUP);
+        broadcast(&sockets, Protocol::Netfilter, message, port);
     }
 }
 
 /// Sends `message` about a connection to the sockets of `net` in `group`.
 pub fn filter_event(net: &Net, message: Vec<u8>, group: u32) {
     let sockets = net.netlink.lock();
-    broadcast(&sockets, Protocol::Netfilter, message, group, None);
+    let message = Queued::new(message, group);
+    broadcast(&sockets, Protocol::Netfilter, message, None);
 }
 
 /// Takes the tables with a socket that they belong to.

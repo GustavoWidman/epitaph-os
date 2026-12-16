@@ -127,6 +127,17 @@ pub fn wait<T>(
     head: &Head,
     timeout: Option<Duration>,
     nonblocking: bool,
+    take: impl FnMut() -> Option<Result<T, Errno>>,
+) -> Result<T, Errno> {
+    wait_for(head, READABLE, timeout, nonblocking, take)
+}
+
+/// [`wait`], which looks again whenever `head` tells of `events`.
+pub fn wait_for<T>(
+    head: &Head,
+    events: PollEvents,
+    timeout: Option<Duration>,
+    nonblocking: bool,
     mut take: impl FnMut() -> Option<Result<T, Errno>>,
 ) -> Result<T, Errno> {
     if let Some(result) = take() {
@@ -136,7 +147,7 @@ pub fn wait<T>(
         return Err(Errno::EAGAIN);
     }
     let deadline = timeout.map(|timeout| crate::time::now() + timeout);
-    head.wait(READABLE, deadline, Restart::Sys, take)?
+    head.wait(events, deadline, Restart::Sys, take)?
         .ok_or(Errno::EAGAIN)?
 }
 

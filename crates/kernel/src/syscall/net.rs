@@ -268,7 +268,7 @@ impl AnySocket {
     ) -> Result {
         match self {
             AnySocket::Inet(socket) => inet::send(file, socket, &source, to, control, raw_flags),
-            AnySocket::Link(socket) => link::send(socket, &source, to, raw_flags),
+            AnySocket::Link(socket) => link::send(file, socket, &source, to, raw_flags),
             AnySocket::Unix(socket) => {
                 let to = to.map(|name| address_in(name)).transpose()?;
                 let ancillary = read_control(control)?;

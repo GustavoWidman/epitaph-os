@@ -199,7 +199,16 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
 }
 
 /// Sends the bytes of `source`, to `to` when given.
-pub fn send(socket: &Socket, source: &Source, to: Option<&Name>, flags: u32) -> Result {
+pub fn send(
+    file: &OpenFile,
+    socket: &Socket,
+    source: &Source,
+    to: Option<&Name>,
+    mut flags: u32,
+) -> Result {
+    if file.nonblocking() {
+        flags |= MSG_DONTWAIT;
+    }
     let length = source.len();
     let mut read = || {
         if length > MAX_MESSAGE {
