@@ -1,5 +1,5 @@
 [workspace]
-members = ["cases", "debug", "disk", "nixos", "runner", "services"]
+members = ["cases", "debug", "disk", "nixos", "programs", "runner", "services"]
 resolver = "2"
 
 [workspace.package]
@@ -20,3 +20,7 @@ codegen-units = 1
 debug = 2
 opt-level = 0
 strip = false
+
+# Let LLVM optimize different tests in parallel.
+[profile.release.package.programs]
+codegen-units = 64
