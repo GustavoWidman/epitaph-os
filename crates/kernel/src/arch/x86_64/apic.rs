@@ -11,7 +11,10 @@ use core::{
     sync::atomic::{fence, AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
-use super::cpu::{self, outb, read_msr, write_msr};
+use super::{
+    cpu::{self, outb, read_msr, write_msr},
+    kvm,
+};
 use crate::{
     acpi::{IoApic, Madt},
     irq::Msi,
@@ -252,7 +255,7 @@ pub(super) fn handle_irq(vector: u8, user: bool) {
         crate::sched::on_timer_interrupt(user);
     } else if vector == KICK_VECTOR {
         // Acknowledged first: the handler may kick back.
-        write(EOI, 0);
+        acknowledge();
         crate::smp::on_kick();
         return;
     } else if vector == CONSOLE_VECTOR.load(Ordering::Relaxed) {
@@ -260,7 +263,14 @@ pub(super) fn handle_irq(vector: u8, user: bool) {
     } else if MSI_VECTORS.contains(&vector) {
         crate::irq::dispatch(usize::from(vector));
     }
-    write(EOI, 0);
+    acknowledge();
+}
+
+/// Says that this CPU has served the interrupt it was last sent.
+fn acknowledge() {
+    if !kvm::acknowledge() {
+        write(EOI, 0);
+    }
 }
 
 /// A vector for each CPU in `cpus`, as the message that raises it there:
