@@ -246,7 +246,7 @@ pub(super) fn init(
             })
     });
     let mut holes = [array_pfns.clone(), low.clone().unwrap_or(0..0)];
-    holes.sort_by_key(|hole| hole.start);
+    holes.sort_unstable_by_key(|hole| hole.start);
 
     let mut frames = FRAMES.lock();
     frames.pages = pages;

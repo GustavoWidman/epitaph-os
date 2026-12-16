@@ -328,7 +328,7 @@ pub fn entries(net: &Net) -> Vec<Neighbor> {
         .iter()
         .flat_map(|shard| shard.lock().cache.iter().collect::<Vec<_>>())
         .collect();
-    all.sort_by_key(|neighbor| neighbor.key);
+    all.sort_unstable_by_key(|neighbor| neighbor.key);
     all
 }
 

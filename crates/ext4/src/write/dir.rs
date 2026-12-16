@@ -316,7 +316,7 @@ impl<S: BlockSource> Filesystem<S> {
         for entry in &mut entries {
             entry.hash = self.hash(kind, &entry.name);
         }
-        entries.sort_by_key(|entry| entry.hash);
+        entries.sort_unstable_by_key(|entry| entry.hash);
         // Leaves filled to three quarters, so the next names fit.
         let budget = self.leaf_region() * 3 / 4;
         let mut leaves: Vec<Vec<Moved>> = Vec::new();
@@ -440,7 +440,7 @@ impl<S: BlockSource> Filesystem<S> {
             file_type,
             hash,
         });
-        entries.sort_by_key(|entry| entry.hash);
+        entries.sort_unstable_by_key(|entry| entry.hash);
         let total: usize = entries.iter().map(|e| entry_len(e.name.len())).sum();
         let mut split = 0;
         let mut lower = 0;

@@ -242,7 +242,7 @@ impl<S: BlockSource> Filesystem<S> {
             return self.release_xattr_block(inode);
         }
         // Linux finds block entries by a sorted search.
-        attrs.sort_by(|a, b| {
+        attrs.sort_unstable_by(|a, b| {
             (a.index, a.name.len(), &a.name).cmp(&(b.index, b.name.len(), &b.name))
         });
         let bs = self.sb.block_size as usize;

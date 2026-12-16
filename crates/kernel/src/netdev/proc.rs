@@ -366,7 +366,7 @@ fn groups<'a>(config: &'a Config, link: &'a Link) -> impl Iterator<Item = IpAddr
                 v6.push(ndp::solicited_node(addr));
             }
         }
-        v6.sort();
+        v6.sort_unstable();
         v6.dedup();
     }
     v4.into_iter().chain(v6.into_iter().map(IpAddr::V6))
