@@ -231,7 +231,9 @@ impl Reader<'_> {
             self.b.flags(op, x, y, result, bits);
             result
         };
-        if bits >= 32 && (group >= 7 || matches!(dest, Operand::Register(_))) {
+        // Memory destinations retain the original store computation.
+        // Recompute flags only after that store can no longer fault.
+        if group >= 7 || bits >= 32 {
             let dst = match dest {
                 Operand::Register(r) if group < 7 => Some(r),
                 _ => None,

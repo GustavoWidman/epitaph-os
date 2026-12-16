@@ -8,6 +8,7 @@ pub(super) fn check() {
     let mut rng = Random(SEED ^ 0x1743);
     conditions(&mut rng);
     strings(&mut rng);
+    memory_flags(&mut rng);
     bit_strings(&mut rng);
     locked(&mut rng);
     extensions(&mut rng);
@@ -428,6 +429,44 @@ fn strings(rng: &mut Random) {
                         assert_eq!(linked, (native, data));
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Exercise low and high byte inputs, word comparisons, and flag
+/// commits after memory writes. Logic leaves AF undefined.
+fn memory_flags(rng: &mut Random) {
+    for width in [8, 16, 32, 64] {
+        for group in 0..=8 {
+            for n in 0..16 {
+                let mut x = sample(Arch::X86, rng);
+                if width == 16 {
+                    x.bytes.push(0x66)
+                }
+                if width == 64 {
+                    x.bytes.push(0x48)
+                }
+                let reg = rng.next() as u8 & if width == 8 { 7 } else { 3 };
+                let byte = u8::from(width == 8);
+                let offset = (rng.next() % 56) as u8;
+                if n % 2 == 0 {
+                    let op = if group == 8 { 0x85 } else { group * 8 + 1 };
+                    x.bytes.extend([op - byte, 0x46 | (reg << 3), offset]);
+                } else if group == 8 {
+                    x.bytes.extend([0xf7 - byte, 0x46, offset]);
+                    x.bytes
+                        .extend_from_slice(&rng.next().to_le_bytes()[..(width.min(32) / 8)]);
+                } else {
+                    x.bytes.extend([
+                        if width == 8 { 0x80 } else { 0x83 },
+                        0x46 | group << 3,
+                        offset,
+                        rng.next() as u8,
+                    ]);
+                }
+                x.auxiliary = !matches!(group, 1 | 4 | 6 | 8);
+                compare(&x);
             }
         }
     }

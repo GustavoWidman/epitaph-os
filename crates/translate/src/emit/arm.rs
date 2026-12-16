@@ -2,6 +2,7 @@
 //! Keep X18 free on platforms where it belongs to the system.
 
 mod division;
+mod narrow;
 mod strings;
 
 use super::{Machine, Op, Place};
@@ -562,6 +563,9 @@ impl Machine for Arm {
         FlagSource::Inverted
     }
     fn arithmetic(&mut self, op: crate::ir::Arithmetic, args: [Place; 2], source: FlagSource) {
+        if op.bits < 32 {
+            return self.narrow_compare(op, args);
+        }
         let [lhs, rhs] = args;
         let a = self.operand(lhs, false);
         let wide = if op.bits == 64 { 1 << 31 } else { 0 };

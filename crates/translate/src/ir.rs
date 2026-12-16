@@ -102,8 +102,8 @@ pub(super) enum Carry {
     Preserve,
 }
 
-/// A full-width ALU result that can be committed with its flags in one
-/// host operation. Keep the ordinary IR for hosts without that operation.
+/// Operands for host arithmetic and flag selection. Other hosts can
+/// still use the ordinary operations and flag expressions.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Arithmetic {
     pub carry: Carry,
@@ -443,11 +443,11 @@ pub(super) fn native_flags(i: &mut Instruction) {
             return;
         }
         op.dst = op.dst.filter(|d| op.live & (1 << d) != 0);
-        if op.bits == 32 {
+        if op.bits <= 32 {
             for value in &mut op.args {
                 if let Temp(t) = *value {
                     let step = &i.steps[t];
-                    if matches!(step.op, Op::Compute(And)) && step.args[1] == Imm(u32::MAX as u64) {
+                    if matches!(step.op, Op::Compute(And)) && step.args[1] == Imm(mask(op.bits)) {
                         *value = step.args[0];
                     }
                 }
