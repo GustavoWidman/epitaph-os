@@ -125,8 +125,8 @@ pub mod register {
 /// `IORING_FILE_INDEX_ALLOC`, for a slot the kernel picks.
 pub const ALLOC: u32 = u32::MAX;
 
-const OFF_SQ_RING: u64 = 0;
-const OFF_SQES: u64 = 0x1000_0000;
+pub const OFF_SQ_RING: u64 = 0;
+pub const OFF_SQES: u64 = 0x1000_0000;
 /// `PROT_READ | PROT_WRITE`
 const READ_WRITE: u64 = 3;
 /// `MAP_SHARED | MAP_POPULATE`
@@ -647,11 +647,11 @@ impl Params {
         }
     }
 
-    fn sqe_shift(&self) -> u32 {
+    pub fn sqe_shift(&self) -> u32 {
         u32::from(self.flags & setup::SQE128 != 0)
     }
 
-    fn cqe_shift(&self) -> u32 {
+    pub fn cqe_shift(&self) -> u32 {
         u32::from(self.flags & setup::CQE32 != 0)
     }
 }
