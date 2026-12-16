@@ -63,7 +63,9 @@ numbers! {
     fchownat 260 54
     fcntl 72 25
     fgetxattr 193 10
+    fremovexattr 199 16
     fsconfig 431 431
+    fsetxattr 190 7
     fsmount 432 432
     fsopen 430 430
     fspick 433 433
@@ -91,6 +93,7 @@ numbers! {
     gettimeofday 96 169
     getuid 102 174
     getxattr 191 8
+    getxattrat 464 464
     inotify_add_watch 254 27
     inotify_init1 294 26
     inotify_rm_watch 255 28
@@ -117,6 +120,7 @@ numbers! {
     listen 50 201
     listmount 458 458
     listxattr 194 11
+    listxattrat 465 465
     llistxattr 195 12
     lremovexattr 198 15
     lsm_list_modules 461 461
@@ -184,6 +188,7 @@ numbers! {
     recvfrom 45 207
     recvmsg 47 212
     removexattr 197 14
+    removexattrat 466 466
     renameat2 316 276
     request_key 249 218
     rseq 334 293
@@ -192,6 +197,7 @@ numbers! {
     rt_sigprocmask 14 135
     rt_sigqueueinfo 129 138
     rt_sigreturn 15 139
+    setxattrat 463 463
     sigaltstack 131 132
     rt_sigsuspend 130 133
     rt_sigtimedwait 128 137

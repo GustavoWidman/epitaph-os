@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec::Vec};
 
 use abi::{
     AtFlags, Cachestat, CachestatRange, Errno, FallocFlags, Pod, Statfs, Timespec, WatchMask,
-    AT_FDCWD,
+    XattrArgs, AT_FDCWD,
 };
 use cred::{Capability, FileCaps, IdKind, FILE_CAPS_XATTR};
 use vfs::{
@@ -516,10 +516,11 @@ fn will_need(location: &Path, offset: u64, len: u64) {
 }
 
 /// Which file an extended attribute call names: a path, followed or not,
-/// or a descriptor.
+/// a descriptor, or what the calls with `at` in their names take.
 pub enum XattrTarget {
     Path { path: u64, follow: bool },
     Fd(i32),
+    At { dirfd: i32, path: u64, flags: u32 },
 }
 
 impl XattrTarget {
@@ -537,8 +538,34 @@ impl XattrTarget {
                 locate(&path, flags).map(Some)
             }
             XattrTarget::Fd(fd) => Ok(super::fs::opened(fd)?.path().cloned()),
+            XattrTarget::At { dirfd, path, flags } => {
+                let flags = AtFlags(flags);
+                if flags.intersects(!(AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH)) {
+                    return Err(Errno::EINVAL);
+                }
+                let empty = flags.contains(AtFlags::AT_EMPTY_PATH);
+                let path = match path {
+                    0 if empty => Vec::new(),
+                    _ => read_path(path)?,
+                };
+                if empty && path.is_empty() && dirfd >= 0 {
+                    return XattrTarget::Fd(dirfd).resolve();
+                }
+                with_caller(|caller| lookup(caller, dirfd, &path, flags)).map(Some)
+            }
         }
     }
+}
+
+/// The value that `getxattrat` fills and `setxattrat` takes, and its flags.
+fn xattr_args(args: u64, size: u64) -> Result<XattrArgs> {
+    if size < size_of::<XattrArgs>() as u64 {
+        return Err(Errno::EINVAL);
+    }
+    if size > PAGE_SIZE as u64 {
+        return Err(Errno::E2BIG);
+    }
+    uaccess::read_sized(args, size as usize)
 }
 
 /// The location of `path` for the calling thread.
@@ -584,6 +611,14 @@ pub fn getxattr(target: XattrTarget, name: u64, value: u64, size: u64) -> Result
     let location = target.resolve()?;
     let name = xattr_name(name)?;
     read_attribute(location.as_ref(), &name, value, size)
+}
+
+pub fn getxattrat(target: XattrTarget, name: u64, args: u64, size: u64) -> Result {
+    let XattrArgs { value, size, flags } = xattr_args(args, size)?;
+    if flags != 0 {
+        return Err(Errno::EINVAL);
+    }
+    getxattr(target, name, value, size.into())
 }
 
 /// Copies attribute `name` of `location` to the `size` bytes at `value`.
@@ -693,6 +728,11 @@ pub fn setxattr(target: XattrTarget, name: u64, value: u64, size: u64, flags: u3
     let name = xattr_name(name)?;
     let value = xattr_value(value, size, flags)?;
     write_attribute(&location, &name, &value, flags)
+}
+
+pub fn setxattrat(target: XattrTarget, name: u64, args: u64, size: u64) -> Result {
+    let XattrArgs { value, size, flags } = xattr_args(args, size)?;
+    setxattr(target, name, value, size.into(), flags)
 }
 
 /// The value that `setxattr` is given, if `flags` are its own.

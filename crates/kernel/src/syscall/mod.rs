@@ -107,6 +107,11 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
     let [a0, a1, a2, a3, a4, a5] = call.args;
     let fd = |raw: u64| raw as i32;
     let path_xattr = |path: u64, follow: bool| XattrTarget::Path { path, follow };
+    let at_xattr = || XattrTarget::At {
+        dirfd: fd(a0),
+        path: a1,
+        flags: a2 as u32,
+    };
     match call.sysno {
         Sysno::read => count_read(rw::read(fd(a0), a1, a2)),
         Sysno::write => count_write(rw::write(fd(a0), a1, a2)),
@@ -424,6 +429,10 @@ fn handle(personality: Personality, frame: &mut TrapFrame, call: Syscall) -> Res
         Sysno::removexattr => attr::removexattr(path_xattr(a0, true), a1),
         Sysno::lremovexattr => attr::removexattr(path_xattr(a0, false), a1),
         Sysno::fremovexattr => attr::removexattr(XattrTarget::Fd(fd(a0)), a1),
+        Sysno::getxattrat => attr::getxattrat(at_xattr(), a3, a4, a5),
+        Sysno::setxattrat => attr::setxattrat(at_xattr(), a3, a4, a5),
+        Sysno::listxattrat => attr::listxattr(at_xattr(), a3, a4),
+        Sysno::removexattrat => attr::removexattr(at_xattr(), a3),
         sysno => unimplemented(sysno),
     }
 }
