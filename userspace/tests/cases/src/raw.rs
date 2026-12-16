@@ -46,9 +46,11 @@ numbers! {
     clone3 435 435
     close 3 57
     connect 42 203
+    copy_file_range 326 285
     dup3 292 24
     epoll_create1 291 20
     epoll_ctl 233 21
+    epoll_pwait2 441 441
     eventfd2 290 19
     execve 59 221
     execveat 322 281
@@ -162,6 +164,7 @@ numbers! {
     pidfd_getfd 438 438
     pidfd_open 434 434
     pidfd_send_signal 424 424
+    pipe2 293 59
     pivot_root 155 41
     pkey_alloc 330 289
     pkey_free 331 290
@@ -218,6 +221,7 @@ numbers! {
     semget 64 190
     semop 65 193
     semtimedop 220 192
+    sendfile 40 71
     set_mempolicy 238 237
     set_mempolicy_home_node 450 450
     set_robust_list 273 99
@@ -245,6 +249,7 @@ numbers! {
     shmctl 31 195
     shmdt 67 197
     shmget 29 194
+    signalfd4 289 74
     socket 41 198
     socketpair 53 199
     splice 275 76
@@ -253,6 +258,7 @@ numbers! {
     statx 332 291
     symlinkat 266 36
     syslog 103 116
+    tee 276 77
     tgkill 234 131
     timer_create 222 107
     timer_delete 226 111
