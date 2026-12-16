@@ -5,6 +5,7 @@
 ```sh
 nix develop -c cargo xtask test                        # everything, both arches, both kernels
 nix develop -c cargo xtask test ktest --arch aarch64   # kernel tests on one arch
+nix develop -c cargo xtask test rust                  # Rust programs built for Epitaph
 nix develop -c cargo xtask test user --kernel linux    # prove the userspace suite on Linux
 nix develop -c cargo xtask test nix --release          # glibc programs, with timings
 nix develop -c cargo xtask test disk --kernel linux    # the ext4 disk boot on Linux
@@ -38,7 +39,7 @@ nix develop -c cargo xtask test --json build/results.json
 | `--profile` | | Report where each test's time went, one machine at a time unless `--jobs` says otherwise. See [Profiles](#profiles) |
 | `--release` | | Boot kernels without debug assertions and overflow checks, for timings such as `user::bench`, `user::call_bench`, `user::wake_bench`, `user::sched_bench`, `user::share_bench`, `user::random_bench`, `user::map_bench`, `user::net_bench`, `nix::bench`, `nix::bench_http`, `store::bench`, the `disk::bench_*` tests, `services::bench`, `nixos::nginx`, `net::dhcp`, `net::curl`, `net::hostfwd_host` and the `fsbench` boot |
 
-The `fsbench`, `hello`, `apps`, `nixos-systemd` and `server` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
+The `rust`, `fsbench`, `hello`, `apps`, `nixos-systemd` and `server` boots run only when a filter names them. A boot runs only the tests the filters name: xtask writes the filters to the kernel's command line as `tests=mm,net::curl`, and tests that it leaves out as `without=memory_bench`, and the kernel's suite and the userspace runner skip the rest, so one test takes about a second on a native guest. Every test passes in a machine of its own. The boot also runs what the named tests need: the DHCP lease on the `net` boot, and the guest's end of a test the host takes part in. A filter that names a boot (`ktest-smp4`), or only a check the host makes afterwards (`disk::fsck`), runs all of that boot's tests. xtask learns the kernel test names only when the kernel reports them, so a filter that matches no name it knows, such as `mm`, selects the `ktest` boots. A filter that matches nothing is an error. A filter keeps the boots of every CPU count; `--cpus` narrows them.
 
 ## Comparing kernels
 
@@ -66,6 +67,7 @@ Every machine has 4 CPUs, passed to QEMU as `-smp 4`. Epitaph also boots `ktest`
 | --- | --- | --- | --- |
 | `ktest` | Epitaph | 4, 1 | The kernel built with the `ktest` feature. It runs every kernel test, then powers off. The machine has a virtio-scsi and an NVMe disk that read as zeros, and a virtio entropy device. |
 | `user` | Epitaph, Linux | 4; Epitaph also 1 | The test initramfs: `/init` is the test runner, which loads the modules under `/lib/modules`, brings the loopback interface up, runs everything under `/tests`, then powers off. Linux's carries what its kernels may build as modules: packet sockets, the interfaces the tests make, the modules that list sockets and those of nftables. |
+| `rust` | Epitaph, Linux | 4 | An initramfs with [programs built for Epitaph](rust.md) from `userspace/tests/rust`. `rust::runtime` checks the platform, threads and thread-local destructors, clocks, files, spawning a child, its environment and a panic backtrace. `rust::echo` runs a Tokio TCP server with 32 simultaneous clients and a file containing its address. Only on request. |
 | `nix` | Epitaph, Linux | 4 | The test initramfs with a nix store of glibc programs from nixpkgs: bash, coreutils, python3, openssh and curl, the CA certificates, and their runtime closure. Its runner runs the scripts of `userspace/tests/nix`, then powers off. The machine has 2 GiB. |
 | `disk` | Epitaph, Linux | 4 | A data disk with an ext4 root that holds the test runner, the scripts and programs of `userspace/tests/disk`, the nix image's store and fixtures, and an initramfs that mounts it read-write and switches to it. The runner then runs the disk tests, remounts the root read-only and powers off, and xtask checks the disk the boot leaves. The machine has 2 GiB. |
 | `scsi`, `nvme` | Epitaph, Linux | 4 | The disk boot with its disks on virtio-scsi, or on NVMe with 4 KiB logical blocks, running the disk tests that depend on the device. |
@@ -458,6 +460,7 @@ nix develop -c cargo xtask lint    # the format, clippy on every target and feat
 | `unit tests` | `cargo test` of the crates that run on the host |
 | `x86_64 on initramfs`, `x86_64 on disk` | One half each of `cargo xtask test --arch x86_64`, on the runner's CPUs through KVM |
 | `aarch64 on initramfs`, `aarch64 on disk` | The same for `aarch64`, emulated and on Epitaph only |
+| `Rust targets` | The `rust` boot on Epitaph for both architectures. The job builds the toolchain once and runs alongside the other QEMU jobs. |
 | `host tests`, `qemu tests` | Nothing: they pass when the jobs above did, and are what the branch rules ask for |
 
 No job may take more than 15 minutes, which its `timeout-minutes` enforces, and the whole should take about five. `.github/workflows/reference.yml` runs the `aarch64` suite on Linux after a merge that touches the tests.
