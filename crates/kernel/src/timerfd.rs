@@ -18,6 +18,7 @@ use crate::{
     sched::timer::{self, Expiry, TimerKey},
     sync::IrqSpinLock,
     time::{self, wall, Instant},
+    uaccess,
 };
 
 /// What a timer setting counts from.
@@ -135,10 +136,10 @@ impl TimerFd {
         match (late.as_nanos() as u64).checked_div(interval) {
             None => {
                 state.armed = None;
-                state.expirations += 1;
+                state.expirations = state.expirations.wrapping_add(1);
             }
             Some(missed) => {
-                state.expirations += 1 + missed;
+                state.expirations = state.expirations.wrapping_add(1 + missed);
                 let passed = Duration::from_nanos((1 + missed) * interval);
                 state.wall = state.wall.map(|wall| wall.saturating_add(passed));
                 state.armed = Some(self.arm(key.deadline() + passed));
@@ -212,6 +213,27 @@ impl FileOps for TimerFd {
 
     fn write(&self, _file: &OpenFile, _buf: &[u8]) -> vfs::Result<usize> {
         Err(Errno::EINVAL)
+    }
+
+    /// Restores the unread ticks saved at a checkpoint.
+    fn ioctl(&self, _file: &OpenFile, cmd: u32, arg: u64) -> vfs::Result<u64> {
+        const TFD_IOC_SET_TICKS: u32 = 0x4008_5400;
+        if cmd != TFD_IOC_SET_TICKS {
+            return Err(Errno::ENOTTY);
+        }
+        let ticks: u64 = uaccess::read(arg)?;
+        if ticks == 0 {
+            return Err(Errno::EINVAL);
+        }
+        {
+            let mut state = self.state.lock();
+            if core::mem::take(&mut state.canceled) {
+                return Err(Errno::ECANCELED);
+            }
+            state.expirations = ticks;
+        }
+        self.head.notify(PollEvents::IN);
+        Ok(0)
     }
 
     fn poll(&self, _file: &OpenFile) -> PollEvents {
