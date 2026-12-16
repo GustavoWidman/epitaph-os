@@ -3,12 +3,14 @@
 //! periods that passed since it last ran, so a late interrupt loses none.
 
 use alloc::{
+    format,
+    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
 use core::time::Duration;
 
-use abi::Errno;
+use abi::{Errno, EventFlags};
 use vfs::{FileOps, OpenFile, PollEvents, PollHead};
 
 use crate::{
@@ -20,17 +22,6 @@ use crate::{
     time::{self, wall, Instant},
     uaccess,
 };
-
-/// What a timer setting counts from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Base {
-    Now,
-    /// The start of the timer's clock.
-    Start,
-    /// That too, and the timer fails its reader with `ECANCELED` once the
-    /// wall clock is set.
-    StartUntilSet,
-}
 
 /// A timer setting, as `timerfd_settime` takes and `timerfd_gettime`
 /// returns it: the time to the next expiry, zero when disarmed, and the
@@ -45,6 +36,8 @@ pub struct TimerFd {
     me: Weak<TimerFd>,
     /// What its absolute times are on.
     clock: Clock,
+    /// The number passed to timerfd_create, including the alarm variants.
+    clock_id: i32,
     state: IrqSpinLock<State>,
     /// Readers and pollers wait for `IN`.
     head: Arc<Head>,
@@ -54,6 +47,8 @@ pub struct TimerFd {
 struct State {
     /// Expiries since the last read or setting.
     expirations: u64,
+    /// What the last timerfd_settime requested, as fdinfo reports it.
+    flags: u32,
     interval: Duration,
     armed: Option<TimerKey>,
     /// When the next expiry is, if it is a time on the wall clock.
@@ -64,10 +59,11 @@ struct State {
 }
 
 impl TimerFd {
-    pub fn new(clock: Clock) -> Arc<TimerFd> {
+    pub fn new(clock: Clock, clock_id: i32) -> Arc<TimerFd> {
         Arc::new_cyclic(|me| TimerFd {
             me: me.clone(),
             clock,
+            clock_id,
             state: IrqSpinLock::new(State::default()),
             head: Arc::new(Head::new()),
         })
@@ -89,8 +85,9 @@ impl TimerFd {
 
     /// Arms the timer, or disarms it for a zero value, and returns the old
     /// setting.
-    pub fn set(&self, new: Setting, from: Base) -> Setting {
-        let walled = self.clock == Clock::Realtime && from != Base::Now;
+    pub fn set(&self, new: Setting, flags: EventFlags) -> Setting {
+        let absolute = flags.contains(EventFlags::TFD_TIMER_ABSTIME);
+        let walled = self.clock == Clock::Realtime && absolute;
         if walled {
             wall::watch(&self.me.upgrade().expect("its file is open"));
         }
@@ -102,16 +99,17 @@ impl TimerFd {
         state.expirations = 0;
         state.interval = new.interval;
         state.wall = None;
-        state.cancels = walled && from == Base::StartUntilSet;
+        state.flags = flags.0;
+        state.cancels = walled && flags.contains(EventFlags::TFD_TIMER_CANCEL_ON_SET);
         state.canceled = false;
         if new.value != Duration::ZERO {
-            let at = match from {
-                Base::Now => time::now() + new.value,
-                _ if walled => {
-                    state.wall = Some(new.value);
-                    time::instant_of(new.value)
-                }
-                _ => self.clock.instant(new.value),
+            let at = if !absolute {
+                time::now() + new.value
+            } else if walled {
+                state.wall = Some(new.value);
+                time::instant_of(new.value)
+            } else {
+                self.clock.instant(new.value)
             };
             state.armed = Some(self.arm(at));
         }
@@ -254,6 +252,19 @@ impl FileOps for TimerFd {
         if let Some(key) = self.state.lock().armed.take() {
             timer::cancel(key);
         }
+    }
+
+    /// Takes one snapshot of the settings and unread count for fdinfo.
+    fn fdinfo(&self) -> String {
+        let (setting, ticks, flags) = {
+            let state = self.state.lock();
+            (Self::setting(&state), state.expirations, state.flags)
+        };
+        let Setting { value, interval } = setting;
+        format!(
+            "clockid: {}\nticks: {ticks}\nsettime flags: 0{flags:o}\nit_value: ({}, {})\nit_interval: ({}, {})\n",
+            self.clock_id, value.as_secs(), value.subsec_nanos(), interval.as_secs(), interval.subsec_nanos()
+        )
     }
 
     fn name(&self) -> Vec<u8> {

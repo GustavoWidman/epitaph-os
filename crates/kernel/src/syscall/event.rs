@@ -26,7 +26,7 @@ use crate::{
     process::{self, current, signal::Restart, work},
     signalfd::SignalFd,
     time::Instant,
-    timerfd::{Base, Setting, TimerFd},
+    timerfd::{Setting, TimerFd},
     uaccess,
 };
 
@@ -232,14 +232,14 @@ pub fn timerfd_create(clock: i32, flags: u32) -> Result {
     if matches!(clock, CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM) {
         process::require(Capability::WakeAlarm)?;
     }
-    let clock = match clock {
+    let base = match clock {
         CLOCK_REALTIME | CLOCK_REALTIME_ALARM => Clock::Realtime,
         CLOCK_MONOTONIC => Clock::Monotonic,
         CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => Clock::Boottime,
         _ => return Err(Errno::EINVAL),
     };
     let (nonblocking, cloexec) = descriptor_flags(flags, 0)?;
-    install(TimerFd::new(clock), nonblocking, cloexec)
+    install(TimerFd::new(base, clock), nonblocking, cloexec)
 }
 
 fn timerfd(fd: i32) -> Result<Arc<TimerFd>> {
@@ -266,13 +266,7 @@ pub fn timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> Result {
         value: duration(spec.it_value)?,
         interval: duration(spec.it_interval)?,
     };
-    let flag = |flag: EventFlags| flags & flag.0 != 0;
-    let from = match flag(EventFlags::TFD_TIMER_ABSTIME) {
-        false => Base::Now,
-        true if flag(EventFlags::TFD_TIMER_CANCEL_ON_SET) => Base::StartUntilSet,
-        true => Base::Start,
-    };
-    let previous = timer.set(setting, from);
+    let previous = timer.set(setting, EventFlags(flags));
     if old != 0 {
         write_setting(old, previous)?;
     }
