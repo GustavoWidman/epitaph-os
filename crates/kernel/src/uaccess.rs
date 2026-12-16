@@ -7,7 +7,7 @@
 //! the first byte it could not reach.
 
 use alloc::vec::Vec;
-use core::slice;
+use core::{ffi::CStr, slice};
 
 use abi::{Errno, Pod};
 
@@ -261,6 +261,21 @@ pub fn write<T: Pod>(dst: u64, value: &T) -> Result<(), Errno> {
     copy_to_user(dst, value.as_bytes())
 }
 
+/// The length of the string at the start of `bytes`, if it ends there.
+fn string_end(bytes: &[u8]) -> Option<usize> {
+    let string = CStr::from_bytes_until_nul(bytes).ok()?;
+    Some(string.count_bytes())
+}
+
+/// Reads the NUL-terminated string at `src` into `dst` and returns its
+/// length. `None` if it does not fit, or goes on in another page.
+pub fn read_short_string(src: u64, dst: &mut [u8]) -> Result<Option<usize>, Errno> {
+    let page = PAGE_SIZE - src as usize % PAGE_SIZE;
+    let len = dst.len().min(page);
+    copy_from_user(src, &mut dst[..len])?;
+    Ok(string_end(&dst[..len]))
+}
+
 /// The NUL-terminated string at `src`, `ENAMETOOLONG` past `max` bytes.
 /// It reads a piece at a time, never across a page boundary, so it never
 /// reads past the page that holds the NUL.
@@ -274,8 +289,8 @@ pub fn read_c_string(src: u64, max: usize) -> Result<Vec<u8>, Errno> {
             .min(page.len())
             .min(len - string.len());
         copy_from_user(at, &mut page[..chunk])?;
-        if let Some(nul) = page[..chunk].iter().position(|&byte| byte == 0) {
-            string.extend_from_slice(&page[..nul]);
+        if let Some(end) = string_end(&page[..chunk]) {
+            string.extend_from_slice(&page[..end]);
             return Ok(string);
         }
         string.extend_from_slice(&page[..chunk]);

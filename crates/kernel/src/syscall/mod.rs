@@ -43,6 +43,8 @@ mod system;
 pub(crate) mod time;
 mod timers;
 
+use alloc::vec::Vec;
+use core::ops::Deref;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{syscall_return, Errno, Personality, Syscall, Sysno};
@@ -55,7 +57,7 @@ use crate::{
     log,
     process::{count_read, count_write, current, trace, Restart},
     profile::{self, Work},
-    uring,
+    uaccess, uring,
 };
 
 pub(crate) type Result<T = u64> = core::result::Result<T, Errno>;
@@ -468,6 +470,44 @@ fn with_caller<R>(f: impl FnOnce(&Caller) -> R) -> R {
     })
 }
 
-pub(crate) fn read_path(address: u64) -> Result<alloc::vec::Vec<u8>> {
-    crate::uaccess::read_c_string(address, vfs::PATH_MAX)
+/// A path that a call names. A short one, as most are, takes no allocation.
+pub(crate) struct UserPath {
+    short: [u8; 192],
+    /// How much of `short` it is, unless it is in `long`.
+    len: usize,
+    long: Vec<u8>,
+}
+
+impl Deref for UserPath {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self.long.is_empty() {
+            true => &self.short[..self.len],
+            false => &self.long,
+        }
+    }
+}
+
+impl From<UserPath> for Vec<u8> {
+    fn from(path: UserPath) -> Vec<u8> {
+        match path.long.is_empty() {
+            true => path.to_vec(),
+            false => path.long,
+        }
+    }
+}
+
+pub(crate) fn read_path(address: u64) -> Result<UserPath> {
+    let mut path = UserPath {
+        short: [0; 192],
+        len: 0,
+        long: Vec::new(),
+    };
+    match uaccess::read_short_string(address, &mut path.short)? {
+        Some(len) => path.len = len,
+        None => path.long = uaccess::read_c_string(address, vfs::PATH_MAX)?,
+    }
+    Ok(path)
 }

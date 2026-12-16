@@ -161,7 +161,7 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
         let fstype = read_path(fstype)?;
         let source = match source {
             0 => None,
-            source => Some(read_path(source)?),
+            source => Some(read_path(source)?.into()),
         };
         let read_only = flags & MS_RDONLY != 0;
         let new = filesystem(&fstype, source.as_deref(), &options, read_only)?;

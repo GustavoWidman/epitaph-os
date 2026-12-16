@@ -1,8 +1,6 @@
 //! The calls on files and names, which a worker makes if they may have to
 //! wait for the disk.
 
-use alloc::vec::Vec;
-
 use abi::{uring::*, AtFlags, Errno, OpenFlags, OpenHow};
 use vfs::Path;
 
@@ -12,7 +10,7 @@ use crate::{
     syscall::{
         advice, attr,
         fs::{self, How as Opening},
-        read_path, splice,
+        read_path, splice, UserPath,
     },
     uaccess,
     uring::{resources::Place, Result},
@@ -162,7 +160,7 @@ pub(super) fn read(op: Op, sqe: &Sqe) -> Result<Action> {
 
 /// Which file an extended attribute is of: the one at a path, or that of the
 /// request.
-struct Target(Option<Vec<u8>>);
+struct Target(Option<UserPath>);
 
 impl Target {
     fn read(has_path: bool, path: u64) -> Result<Target> {
