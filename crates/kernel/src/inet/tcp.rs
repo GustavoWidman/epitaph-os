@@ -942,6 +942,7 @@ impl TcpSocket {
                     advmss: connection.config.advmss,
                     local: sender.local,
                     broadcast: false,
+                    device: 0,
                     source: None,
                 });
                 connection.config.nodelay = config.nodelay;

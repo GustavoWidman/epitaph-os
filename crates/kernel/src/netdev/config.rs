@@ -446,7 +446,18 @@ impl Config {
     /// out as broadcast through the route that covers it, as on Linux.
     #[inline]
     pub fn path(&self, flow: &Flow) -> Result<Path, NoRoute> {
-        let Found { route, hop } = self.find(flow)?;
+        let own = flow.iif == LOOPBACK && flow.dst.is_ipv4();
+        if own && ip_is_group(flow.dst) {
+            if let Some(oif) = self.link_of_group(flow)? {
+                return self.on_link(flow.dst, oif);
+            }
+        }
+        let Found { route, hop } = match self.find(flow) {
+            Ok(found) => found,
+            // Who names the interface needs no route to send over IPv4.
+            Err(_) if own && flow.oif != 0 => return self.on_link(flow.dst, flow.oif),
+            Err(error) => return Err(error),
+        };
         let (kind, gateway) = if flow.dst == IpAddr::V4(Ipv4Addr::BROADCAST) {
             (RouteKind::Broadcast, None)
         } else {
@@ -470,6 +481,44 @@ impl Config {
                 mtu => link.mtu.min(mtu as usize),
             },
             advmss: metrics[rtax::ADVMSS] as usize,
+        })
+    }
+
+    /// The interface that takes what this machine sends to the IPv4 group or
+    /// the limited broadcast address of `flow`, if no route has a say in it:
+    /// the one with the source address, or the one `flow` names when the
+    /// group is of one link.
+    fn link_of_group(&self, flow: &Flow) -> Result<Option<u32>, NoRoute> {
+        if let (0, Some(src)) = (flow.oif, flow.src) {
+            let address = self.addresses.iter().find(|address| address.addr == src);
+            return match address {
+                Some(address) => Ok(Some(address.ifindex)),
+                None if self.is_local(src) => Ok(Some(LOOPBACK)),
+                None => Err(NoRoute::Network),
+            };
+        }
+        let IpAddr::V4(dst) = flow.dst else {
+            return Ok(None);
+        };
+        let of_link = dst.is_broadcast() || dst.octets()[..3] == [224, 0, 0];
+        Ok((of_link && flow.oif != 0).then_some(flow.oif))
+    }
+
+    /// The path to `dst` straight out of interface `oif`.
+    fn on_link(&self, dst: IpAddr, oif: u32) -> Result<Path, NoRoute> {
+        let link = self.link(oif).filter(|link| link.is_up());
+        let link = link.ok_or(NoRoute::Network)?;
+        Ok(Path {
+            kind: match dst {
+                _ if dst.is_multicast() => RouteKind::Multicast,
+                IpAddr::V4(Ipv4Addr::BROADCAST) => RouteKind::Broadcast,
+                _ => RouteKind::Unicast,
+            },
+            oif,
+            gateway: None,
+            prefsrc: None,
+            mtu: link.mtu,
+            advmss: 0,
         })
     }
 
@@ -512,6 +561,11 @@ impl Config {
         let routes = self.timed_routes.iter().filter_map(|&(_, at)| at);
         addresses.chain(routes).min()
     }
+}
+
+/// Whether `addr` is an IPv4 group or the limited broadcast address.
+fn ip_is_group(addr: IpAddr) -> bool {
+    matches!(addr, IpAddr::V4(v4) if v4.is_multicast() || v4.is_broadcast())
 }
 
 fn ip_is_loopback(addr: IpAddr) -> bool {
