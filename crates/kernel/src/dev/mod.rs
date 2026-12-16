@@ -143,6 +143,10 @@ pub(crate) fn in_pieces(
 pub struct Devices;
 
 impl SpecialFiles for Devices {
+    fn nameless(&self, file: &vfs::OpenFile) -> Option<Path> {
+        crate::fs::nameless::location(file)
+    }
+
     fn open_char_device(
         &self,
         node: &Path,

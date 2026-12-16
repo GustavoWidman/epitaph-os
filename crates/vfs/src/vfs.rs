@@ -247,6 +247,14 @@ impl Vfs {
         let start = match path.first() {
             // The directory is the root of such a path.
             Some(b'/') if rules & RESOLVE_IN_ROOT != 0 => self.start(caller, dirfd, b".", false)?,
+            None if dirfd != AT_FDCWD && flags.contains(OpenFlags::O_EMPTYPATH) => {
+                let file = caller.files.get(dirfd)?;
+                let target = file
+                    .path()
+                    .cloned()
+                    .or_else(|| self.special.nameless(&file));
+                Start::At(target.ok_or(Errno::ENXIO)?)
+            }
             _ => self.start(caller, dirfd, path, flags.contains(OpenFlags::O_EMPTYPATH))?,
         };
         let (mut walk, mut start) = (self.walk(caller), start);

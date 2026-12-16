@@ -329,6 +329,11 @@ pub enum DeviceUse {
 /// How the VFS reaches the kernel's [`FileOps`] when a path opens a special
 /// file.
 pub trait SpecialFiles: Send + Sync {
+    /// The location of a pipe or socket for reopening by descriptor.
+    fn nameless(&self, _file: &OpenFile) -> Option<Path> {
+        None
+    }
+
     /// Opens the character device `rdev` that the node at `node` stands
     /// for; `ENXIO` if no driver has it.
     fn open_char_device(

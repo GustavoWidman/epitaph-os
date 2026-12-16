@@ -174,6 +174,19 @@ fn descriptors(dir: &File) {
     const REGULAR: u64 = 1 << 32;
     const EFTYPE: i32 = 134;
     let d = dir.as_raw_fd() as u64;
+    let (read, write) = cases::sys::pipe_pair();
+    let pipe = open(read as u64, "", [EMPTY, 0, 0]).unwrap();
+    assert_eq!(
+        open(read as u64, "", [EMPTY | REGULAR, 0, 0]).err(),
+        Some(EFTYPE)
+    );
+    cases::supervise::close(read);
+    cases::supervise::close(write);
+    drop(pipe);
+    let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    let fd = socket.as_raw_fd() as u64;
+    assert_eq!(open(fd, "", [EMPTY, 0, 0]).err(), Some(cases::raw::ENXIO));
+    assert!(open(fd, "", [EMPTY | O_PATH, 0, 0]).is_ok());
     cases::identity::isolated(|| {
         const FAIL: u64 = (-10004i64) as u64;
         cases::identity::become_user(1000, 1000, &[]);
