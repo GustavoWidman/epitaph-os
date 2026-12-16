@@ -142,8 +142,8 @@ impl Still {
         let number = pid::allocate().map_err(|_| "no id is free")?;
         let (files, fs) = (world.files.clone(), world.fs.clone());
         let namespaces = Namespaces::initial(world.vfs.mounts().clone());
-        let (process, task) =
-            orphan(&number, files, fs, namespaces, || {}).map_err(|_| "no kernel stack")?;
+        let (process, task) = orphan(&number, files, fs, namespaces, || crate::sched::exit)
+            .map_err(|_| "no kernel stack")?;
         Ok(Still {
             process,
             task,

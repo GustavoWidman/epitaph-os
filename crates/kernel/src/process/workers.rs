@@ -367,6 +367,7 @@ fn start_thread(
     let body = move || {
         body();
         end();
+        sched::exit as sched::Next
     };
     let task = sched::new_user_task("worker", thread, cpus, body).ok()?;
     let group = process.membership().group();

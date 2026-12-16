@@ -224,14 +224,18 @@ pub fn spawn_on(
     spawn_task(name, None, cpus, body)
 }
 
+/// What a task does for the rest of its life once its body has run: enter
+/// user mode, or end. The body could do so itself, but nothing would free
+/// what it holds then.
+pub type Next = fn() -> !;
+
 /// Makes a task with a user side, which starts once it is passed to
-/// `wake`. `body` runs in the kernel on the new task and is expected to
-/// enter user mode.
+/// `wake`. `body` runs in the kernel on the new task.
 pub fn new_user_task(
     name: &'static str,
     thread: Thread,
     cpus: CpuSet,
-    body: impl FnOnce() + Send + 'static,
+    body: impl FnOnce() -> Next + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
     new_task(name, Some(thread), cpus, body)
 }
@@ -242,6 +246,10 @@ fn spawn_task(
     cpus: CpuSet,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
+    let body = move || {
+        body();
+        exit as Next
+    };
     let task = new_task(name, thread, cpus, body)?;
     report::remember(&task);
     wake(&task);
@@ -252,10 +260,10 @@ fn new_task(
     name: &'static str,
     thread: Option<Thread>,
     cpus: CpuSet,
-    body: impl FnOnce() + Send + 'static,
+    body: impl FnOnce() -> Next + Send + 'static,
 ) -> Result<Arc<Task>, MapError> {
     let stack = KernelStack::new(TASK_STACK_PAGES)?;
-    let body: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(body));
+    let body: Box<Box<dyn FnOnce() -> Next + Send>> = Box::new(Box::new(body));
     let task = Arc::new(Task::new(
         name,
         percpu::this().id,
@@ -274,9 +282,9 @@ fn new_task(
 extern "C" fn kernel_thread_entry(body: usize) -> ! {
     finish_switch();
     CurrentArch::cpu().enable_interrupts();
-    let body = unsafe { Box::from_raw(body as *mut Box<dyn FnOnce() + Send>) };
-    body();
-    exit()
+    let body = unsafe { Box::from_raw(body as *mut Box<dyn FnOnce() -> Next + Send>) };
+    let next = body();
+    next()
 }
 
 /// Ends the current kernel thread.

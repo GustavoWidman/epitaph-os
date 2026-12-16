@@ -2,7 +2,8 @@
 //! for it. The free memory `sysinfo` reports must not fall by more than the
 //! threshold across 250 rounds of `/bin/true`, measured after a warm-up that
 //! fills caches. Leaking one 4 KiB page per round loses 1000 KiB, and one
-//! 32 KiB kernel stack per round 7.8 MiB. Free memory on Linux moves by a
+//! 32 KiB kernel stack per round 7.8 MiB. The same goes for 3000 threads
+//! that only start and end, which at 512 bytes each lose 1500 KiB. Free memory on Linux moves by a
 //! few hundred KiB either way over the same rounds. The rounds fit the
 //! runner's 10 s limit under emulation.
 //!
@@ -21,6 +22,7 @@ use cases::fail;
 
 const WARM_UP: usize = 100;
 const ROUNDS: usize = 250;
+const THREADS: usize = 3000;
 const THRESHOLD_KIB: i64 = 768;
 const SETTLE: Duration = Duration::from_secs(1);
 
@@ -63,24 +65,31 @@ fn free_kib() -> i64 {
     (info.freeram * u64::from(info.mem_unit.max(1)) / 1024) as i64
 }
 
-fn rounds(count: usize) {
-    for _ in 0..count {
-        match Command::new("/bin/true").status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => fail(format!("/bin/true ended with {status}")),
-            Err(err) => fail(format!("cannot run /bin/true: {err}")),
-        }
+fn run_program() {
+    match Command::new("/bin/true").status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => fail(format!("/bin/true ended with {status}")),
+        Err(err) => fail(format!("cannot run /bin/true: {err}")),
     }
 }
 
-fn main() {
-    // SAFETY: the mask is one valid word. Children inherit it.
-    unsafe { sched_setaffinity(0, size_of::<u64>(), &1) };
-    rounds(WARM_UP);
+fn run_thread() {
+    if thread::spawn(|| {}).join().is_err() {
+        fail("a thread panicked");
+    }
+}
+
+/// Runs `round` `count` times, which must not use memory up.
+fn keeps(name: &str, count: usize, round: fn()) {
+    for _ in 0..WARM_UP {
+        round();
+    }
     let before = free_kib();
-    rounds(ROUNDS);
-    // Some frees finish after the parent reaps the child, later on a busy
-    // host: give them `SETTLE`. Leaked pages never come back.
+    for _ in 0..count {
+        round();
+    }
+    // Some frees finish after the end of who they are for was seen, later
+    // on a busy host: give them `SETTLE`. Leaked pages never come back.
     let settle = Instant::now();
     let mut lost = before - free_kib();
     while lost > THRESHOLD_KIB && settle.elapsed() < SETTLE {
@@ -93,7 +102,14 @@ fn main() {
     );
     if lost > THRESHOLD_KIB {
         fail(format!(
-            "{ROUNDS} rounds of /bin/true lost {lost} KiB, more than {THRESHOLD_KIB}"
+            "{count} {name} lost {lost} KiB, more than {THRESHOLD_KIB}"
         ));
     }
+}
+
+fn main() {
+    // SAFETY: the mask is one valid word. Children inherit it.
+    unsafe { sched_setaffinity(0, size_of::<u64>(), &1) };
+    keeps("rounds of /bin/true", ROUNDS, run_program);
+    keeps("threads", THREADS, run_thread);
 }
