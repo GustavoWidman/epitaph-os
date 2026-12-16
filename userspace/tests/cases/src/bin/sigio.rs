@@ -52,7 +52,47 @@ fn ok<T>(result: std::io::Result<T>, what: &str) -> T {
     result.unwrap_or_else(|err| fail(format!("{what}: {err}")))
 }
 
+fn chosen_signal() {
+    const F_SETSIG: u64 = 10;
+    const F_GETSIG: u64 = 11;
+    let (read, write) = sys::pipe_pair();
+    let pid = std::process::id();
+    cases::signals::block(&[sys::SIGUSR1, SIGIO]);
+    expect(fcntl(&read, F_GETSIG, 0), Ok(0), "default signal");
+    expect(fcntl(&read, F_SETSIG, 65), Err(EINVAL), "invalid signal");
+    must(fcntl(&read, F_SETSIG, sys::SIGUSR1 as u64), "choose signal");
+    expect(
+        fcntl(&read, F_GETSIG, 0),
+        Ok(sys::SIGUSR1 as u64),
+        "chosen signal",
+    );
+    let thread = [0u32, pid];
+    must(
+        fcntl(&read, F_SETOWN_EX, thread.as_ptr() as u64),
+        "own as a thread",
+    );
+    expect(owner(&read), [0, pid as i32], "thread owner");
+    must(fcntl(&read, F_SETFL, O_ASYNC), "asynchronous pipe");
+    ok(sys::write_all(write, b"a"), "write");
+    let info = cases::signals::take(sys::SIGUSR1);
+    expect(
+        (info.code, info.first, info.value),
+        (1, 0x41, read as u64),
+        "POLL_IN, band and fd",
+    );
+    let mut byte = 0u8;
+    must(
+        call(Sys::read, [read as u64, &raw mut byte as u64, 1]),
+        "drain pipe",
+    );
+    assert!(!cases::signals::pending(sys::SIGUSR1));
+    must(fcntl(&read, F_SETSIG, 0), "reset");
+    ok(sys::write_all(write, b"b"), "write");
+    expect(cases::signals::take(SIGIO).code, 128, "default SIGIO");
+}
+
 fn main() {
+    cases::identity::isolated(chosen_signal);
     sys::set_handler(SIGIO, heard as *const () as usize, 0);
     let me = std::process::id() as i32;
     let (mut near, mut far) = ok(UnixStream::pair(), "socketpair");

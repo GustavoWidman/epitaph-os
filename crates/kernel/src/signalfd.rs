@@ -48,6 +48,13 @@ fn record(info: &Siginfo) -> SignalfdSiginfo {
     out.ssi_errno = info.si_errno;
     out.ssi_code = info.si_code;
     let [first, second, third, fourth, ..] = info._sifields;
+    let of_file = (signal::POLL_IN..=signal::POLL_HUP).contains(&info.si_code)
+        && !signal::has_own_codes(info.si_signo as u32);
+    if of_file || info.si_code == signal::SI_SIGIO {
+        out.ssi_band = first as u32;
+        out.ssi_fd = second as i32;
+        return out;
+    }
     let fault = matches!(info.si_signo, 4 | 5 | 7 | 8 | 11) && info.si_code > 0;
     if fault {
         out.ssi_addr = first;

@@ -40,8 +40,14 @@ pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
-const SI_SIGIO: i32 = -5;
+pub const SI_SIGIO: i32 = -5;
 pub const SI_TKILL: i32 = -6;
+/// Why a signal that `F_SETSIG` chose came, `POLL_MSG` (3) left out.
+pub const POLL_IN: i32 = 1;
+pub const POLL_OUT: i32 = 2;
+pub const POLL_ERR: i32 = 4;
+pub const POLL_PRI: i32 = 5;
+pub const POLL_HUP: i32 = 6;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
 pub const CLD_DUMPED: i32 = 3;
@@ -93,6 +99,21 @@ const QUEUE_LIMIT: usize = 1024;
 /// Whether `number` is a signal number.
 pub fn valid(number: u32) -> bool {
     (1..=NSIG as u32).contains(&number)
+}
+
+/// Whether the positive codes of a signal are its own, as those of
+/// `SIGSEGV` tell kinds of faults, and not the `POLL_*` of a file.
+pub fn has_own_codes(number: u32) -> bool {
+    matches!(
+        Signal(number),
+        Signal::SIGILL
+            | Signal::SIGTRAP
+            | Signal::SIGBUS
+            | Signal::SIGFPE
+            | Signal::SIGSEGV
+            | Signal::SIGCHLD
+            | Signal::SIGSYS
+    )
 }
 
 /// How to restart a system call that a signal interrupted, as Linux's

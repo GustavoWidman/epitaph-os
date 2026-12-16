@@ -6,17 +6,19 @@
 //! goes away.
 
 use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use ::cred::Cred;
-use abi::{Errno, OpenFlags, Signal};
-use vfs::{FileType, OpenFile, PollEvents, PollHead, Watcher};
+use abi::{Errno, OpenFlags, Siginfo, Signal};
+use vfs::{AccessMode, FileType, OpenFile, PollEvents, PollHead, Watcher};
 
 use crate::{
     process::{
         self,
-        signal::{self, SI_KERNEL},
+        signal::{self, POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_PRI, SI_KERNEL},
         Pid, Process,
     },
+    sched::Task,
     sync::IrqSpinLock,
 };
 
@@ -28,6 +30,7 @@ const READY: PollEvents = PollEvents(PollEvents::IN.0 | PollEvents::PRI.0 | Poll
 pub enum Owner {
     #[default]
     Nobody,
+    Thread(Pid, Weak<Task>),
     Process(Pid, Weak<Process>),
     Group(Pid),
 }
@@ -51,6 +54,11 @@ impl By {
 
 /// What an open file keeps for its signals.
 struct Notice {
+    /// The signal `F_SETSIG` chose, which says what happened to which
+    /// descriptor; 0 for a plain `SIGIO`.
+    signal: AtomicU32,
+    /// The descriptor that made the file asynchronous.
+    fd: AtomicI32,
     /// The owner, and who made it the owner: a signal goes only where they
     /// may send one.
     owner: IrqSpinLock<(Owner, Option<By>)>,
@@ -59,10 +67,54 @@ struct Notice {
 }
 
 impl Notice {
+    /// The signal that `events` raise.
+    fn info(&self, events: PollEvents) -> Siginfo {
+        let number = self.signal.load(Ordering::Relaxed);
+        if number == 0 {
+            return signal::info(Signal::SIGIO, SI_KERNEL);
+        }
+        const REASONS: [(PollEvents, i32, PollEvents); 4] = [
+            (
+                PollEvents::IN,
+                POLL_IN,
+                PollEvents(PollEvents::IN.0 | PollEvents::RDNORM.0),
+            ),
+            (
+                PollEvents::OUT,
+                POLL_OUT,
+                PollEvents(PollEvents::OUT.0 | PollEvents::WRNORM.0 | PollEvents::WRBAND.0),
+            ),
+            (
+                PollEvents::PRI,
+                POLL_PRI,
+                PollEvents(PollEvents::PRI.0 | PollEvents::RDBAND.0),
+            ),
+            (
+                PollEvents::HUP,
+                POLL_HUP,
+                PollEvents(PollEvents::HUP.0 | PollEvents::ERR.0),
+            ),
+        ];
+        let (_, reason, band) = REASONS
+            .into_iter()
+            .find(|(event, ..)| events.0 & event.0 != 0)
+            .unwrap_or((PollEvents::ERR, POLL_ERR, PollEvents::ERR));
+        let code = match signal::has_own_codes(number) {
+            true => signal::SI_SIGIO,
+            false => reason,
+        };
+        let mut info = signal::info(Signal(number), code);
+        info._sifields[0] = band.0.into();
+        info._sifields[1] = self.fd.load(Ordering::Relaxed) as u64;
+        info
+    }
+
     /// The notice of `file`, made if it has none.
     fn of(file: &OpenFile) -> Arc<Notice> {
         let notice = file.attachment(|| {
             Arc::new(Notice {
+                signal: AtomicU32::new(0),
+                fd: AtomicI32::new(-1),
                 owner: IrqSpinLock::new((Owner::Nobody, None)),
                 watched: IrqSpinLock::new(None),
             })
@@ -74,17 +126,30 @@ impl Notice {
 }
 
 impl Watcher for Notice {
-    fn wake(self: Arc<Self>, _events: PollEvents) {
+    fn wake(self: Arc<Self>, events: PollEvents) {
         let (owner, Some(by)) = self.owner.lock().clone() else {
             return;
         };
+        let info = self.info(events);
         let send = |process: &Arc<Process>| {
-            if by.may_signal(process) {
+            if by.may_signal(process) && signal::send_process(process, info).is_err() {
                 let _ = signal::send_process(process, signal::info(Signal::SIGIO, SI_KERNEL));
             }
         };
         match owner {
             Owner::Nobody => {}
+            Owner::Thread(_, task) => {
+                if let Some(task) = task.upgrade() {
+                    if let Some(thread) = task.user() {
+                        if by.may_signal(thread.process())
+                            && signal::send_thread(&task, info).is_err()
+                        {
+                            let _ =
+                                signal::send_thread(&task, signal::info(Signal::SIGIO, SI_KERNEL));
+                        }
+                    }
+                }
+            }
             Owner::Process(_, process) => {
                 if let Some(process) = process.upgrade() {
                     send(&process);
@@ -106,6 +171,19 @@ impl Watcher for Notice {
     }
 }
 
+/// The signal of `file` that `F_SETSIG` chose, or 0.
+pub fn signal(file: &OpenFile) -> u32 {
+    Notice::of(file).signal.load(Ordering::Relaxed)
+}
+
+pub fn set_signal(file: &OpenFile, number: u32) -> Result<(), Errno> {
+    if number != 0 && !signal::valid(number) {
+        return Err(Errno::EINVAL);
+    }
+    Notice::of(file).signal.store(number, Ordering::Relaxed);
+    Ok(())
+}
+
 /// The owner of `file`.
 pub fn owner(file: &OpenFile) -> Owner {
     Notice::of(file).owner.lock().0.clone()
@@ -120,9 +198,10 @@ pub fn set_owner(file: &OpenFile, owner: Owner) {
     *Notice::of(file).owner.lock() = (owner, Some(by));
 }
 
-/// Turns the signals of `file` on or off, with the `O_ASYNC` flag that
-/// shows it. `ENOTTY` for a file that has none to send.
-pub fn set_async(file: &OpenFile, on: bool) -> Result<(), Errno> {
+/// Turns the signals of `file`, which the caller has as `fd`, on or off,
+/// with the `O_ASYNC` flag that shows it. `ENOTTY` for a file that has none
+/// to send.
+pub fn set_async(file: &OpenFile, fd: i32, on: bool) -> Result<(), Errno> {
     if on == file.flags().contains(OpenFlags::FASYNC) {
         return Ok(());
     }
@@ -143,8 +222,16 @@ pub fn set_async(file: &OpenFile, on: bool) -> Result<(), Errno> {
     };
     match (on, before) {
         (true, None) => {
+            notice.fd.store(fd, Ordering::Relaxed);
             file.on_release(watcher.clone());
-            head.watch(watcher, READY);
+            // The ends of a pipe share a poll head. Draining it only
+            // interests writers and filling it only interests readers.
+            let events = match (kind, file.access()) {
+                (Some(FileType::Fifo), Some(AccessMode::Read)) => PollEvents::IN,
+                (Some(FileType::Fifo), Some(AccessMode::Write)) => PollEvents::OUT,
+                _ => READY,
+            };
+            head.watch(watcher, events);
         }
         (false, Some(head)) => {
             head.unwatch(&watcher);

@@ -206,8 +206,8 @@ tgkill02
 # userfaultfd returns ENOSYS.
 userfaultfd01 userfaultfd02 userfaultfd03 userfaultfd04 userfaultfd05
 userfaultfd06 userfaultfd07
-# F_GETSIG, F_SETSIG and F_NOTIFY return EINVAL.
-fcntl31 fcntl31_64 fcntl38 fcntl38_64 fcntl39 fcntl39_64
+# F_NOTIFY returns EINVAL.
+fcntl38 fcntl38_64 fcntl39 fcntl39_64
 # acct returns ENOSYS.
 acct01 acct02
 # PIDFD_GET_INFO returns ENOTTY.
