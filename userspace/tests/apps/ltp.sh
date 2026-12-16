@@ -162,8 +162,6 @@ fgetxattr02
 file_attr04
 # Shared futex wake and requeue accept inaccessible addresses.
 futex_cmp_requeue03 futex_wake05
-# Priority lookup treats a negative PID as EINVAL instead of ESRCH.
-getpriority02 setpriority02
 # TCGETA and TCSETA return ENOTTY.
 ioctl01 ptem01
 # PROCMAP_QUERY returns ENOTTY.

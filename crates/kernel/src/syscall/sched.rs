@@ -325,6 +325,7 @@ fn threads(which: u32, who: i32) -> Result<Vec<Arc<Task>>> {
         process.with_threads(|threads| found.extend(threads.iter().cloned()));
     };
     match which {
+        PRIO_PROCESS if who < 0 => return Err(Errno::ESRCH),
         PRIO_PROCESS => found.push(thread(who)?),
         PRIO_PGRP => {
             let pgid = match who {
