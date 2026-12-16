@@ -60,6 +60,8 @@ Status: the calls that PostgreSQL, the JVM, Valkey and a time daemon make beside
 
 Podman runs containers, as root and as a user, on its overlay driver with `crun` and `runc` (`apps::podman`, `store::crun`): overlayfs, ID-mapped mounts, unnamed files, keyrings and the BPF programs that limit devices are there. Its default network works, with containers that reach each other by name, the machine and what lies beyond, and published ports. NixOS's firewall runs on iptables and on nftables (`nixos::firewall`), and `nft`, `iptables` and `conntrack` agree with Linux on what they set and list (`store::filter`).
 
+NixOS boots under systemd itself, with udev naming its disks and network cards (the `nixos-systemd` boot), on both architectures.
+
 ## Performance rules
 
 Speed claims come from one harness. It boots the same nixpkgs binaries in the same virtual machine, once on the nixpkgs Linux kernel and once on Epitaph, with identical CPU count, memory, and devices, and reports both numbers side by side.
