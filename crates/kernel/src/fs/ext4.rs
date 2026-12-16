@@ -2774,6 +2774,28 @@ impl Inode for Node {
         self.dir().is_ok().then_some(&self.known)
     }
 
+    fn accessed(&self) {
+        let now = now();
+        let written = *self.mtime.lock();
+        {
+            let raw = self.raw.lock();
+            if raw.flags & 0x90 != 0 || raw.file_type() != ext4::FileType::Regular {
+                return;
+            }
+            if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime)
+                && now.sec.saturating_sub(raw.atime.sec) < 86400
+            {
+                return;
+            }
+        }
+        let mut fs = self.shared.fs.write();
+        if let Ok(raw) = fs.accessed(self.ino, now) {
+            self.changed(&fs, raw, false);
+            drop(fs);
+            self.shared.after_change();
+        }
+    }
+
     fn statx_fields(&self, mask: u32, stat: &mut abi::Statx) {
         let raw = self.raw.lock();
         stat.stx_attributes_mask |= 0x874;

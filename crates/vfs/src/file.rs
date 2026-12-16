@@ -841,6 +841,14 @@ impl OpenFile {
     /// read `bytes` bytes through the description, if it read any.
     #[inline]
     pub fn accessed(&self, bytes: usize) {
+        if let Some(path) = &self.path {
+            if !self.flags().contains(OpenFlags::O_NOATIME)
+                && !path.mount_flags().contains(crate::MountFlags::NOATIME)
+                && !path.read_only()
+            {
+                path.inode().accessed();
+            }
+        }
         if bytes > 0 {
             self.tell_use(WatchMask::IN_ACCESS);
         }
