@@ -49,6 +49,10 @@ pub struct Features {
     pub rcpc2: bool,
     /// Arm flag manipulation instructions, including CFINV.
     pub flagm: bool,
+    /// Hardware CRC instructions (Castagnoli only on an x86 host).
+    pub crc32: bool,
+    /// Hardware population count on an x86 host.
+    pub popcnt: bool,
 }
 
 /// Where control goes after a block. The state holds the chosen address,

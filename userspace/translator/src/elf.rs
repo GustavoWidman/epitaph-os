@@ -126,14 +126,21 @@ impl<'a> Image<'a> {
             Personality::LinuxX86_64 => 4,
             Personality::LinuxAarch64 => 31,
         };
-        state.r[sp] = stack(arena, args, phdr.ok_or_else(invalid)?, count, pc)?;
+        state.r[sp] = stack(arena, args, phdr.ok_or_else(invalid)?, count, pc, abi)?;
         let image = Self { abi, state, text };
         image.at(pc).ok_or_else(invalid)?;
         Ok(image)
     }
 }
 
-fn stack(arena: &mut Arena, args: &[OsString], phdr: u64, count: u64, pc: u64) -> Result<u64> {
+fn stack(
+    arena: &mut Arena,
+    args: &[OsString],
+    phdr: u64,
+    count: u64,
+    pc: u64,
+    abi: Personality,
+) -> Result<u64> {
     let mut stack = vec![0; STACK_SIZE as usize];
     let mut top = stack.len();
     let mut push = |data: &[u8]| -> Result<u64> {
@@ -156,6 +163,10 @@ fn stack(arena: &mut Arena, args: &[OsString], phdr: u64, count: u64, pc: u64) -
     let mut random = [0; 16];
     crate::memory::entropy(&mut random)?;
     let random = push(&random)?;
+    if abi == Personality::LinuxAarch64 {
+        const HWCAP_CRC32: u64 = 1 << 7;
+        words.extend([Aux::AT_HWCAP.0, HWCAP_CRC32]);
+    }
     for (key, value) in [
         (Aux::AT_PHDR, phdr),
         (Aux::AT_PHENT, HEADER_SIZE),

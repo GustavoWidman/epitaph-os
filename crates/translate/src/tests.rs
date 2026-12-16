@@ -131,6 +131,15 @@ impl Cpu {
                     }
                 }
                 Op::Compute(op) => op.eval(x, y),
+                Op::Population => u64::from(x.count_ones()),
+                Op::Crc { bits, castagnoli } => {
+                    let mut crc = x as u32;
+                    for i in 0..bits {
+                        let bit = (crc ^ (y >> i) as u32) & 1;
+                        crc = (crc >> 1) ^ (bit.wrapping_neg() & ir::polynomial(castagnoli));
+                    }
+                    u64::from(crc)
+                }
                 Op::Load(bits, offset) | Op::Store(bits, offset) => {
                     let x = x.wrapping_add_signed(i64::from(offset));
                     let len = usize::from(bits / 8);
@@ -643,6 +652,7 @@ fn cpuid_uses_the_guest_leaf_and_preserves_flags() {
     assert_eq!(cpu.slots[3], u32::from_le_bytes(*b"Epit") as u64);
     cpu.run(X86, &[0x0f, 0xa2]).unwrap();
     assert_eq!(cpu.slots[2], 1 << 15);
+    assert_eq!(cpu.slots[1], (1 << 13) | (1 << 23));
     assert_eq!(cpu.slots[C as usize], 1);
 }
 

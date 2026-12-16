@@ -236,7 +236,7 @@ impl Case {
     }
 
     /// The wrapper is independent of the translator. Its argument points
-    /// at State.r. Slot four carries the packed flags in and out.
+    /// at State.r. Slots four (x86) and five (Arm) carry the packed flags.
     fn original(&self) -> Vec<u8> {
         let mut code = Vec::new();
         match self.arch {
@@ -279,11 +279,13 @@ impl Case {
                 let status = (std::mem::offset_of!(State, fpsr) as u32 / 8) << 10;
                 code.extend((0xf9400005 | status).to_le_bytes());
                 code.extend(0xd51b4425u32.to_le_bytes()); // MSR FPSR,X5
-                code.extend(0xd51b4204u32.to_le_bytes());
+                code.extend(0xf9401405u32.to_le_bytes()); // LDR X5,[X0,#40]
+                code.extend(0xd51b4205u32.to_le_bytes()); // MSR NZCV,X5
                 code.extend(0xf81f0ffeu32.to_le_bytes()); // STR X30,[SP,#-16]!
                 code.extend(&self.bytes);
                 code.extend(0xf84107feu32.to_le_bytes()); // LDR X30,[SP],#16
-                code.extend(0xd53b4204u32.to_le_bytes());
+                code.extend(0xd53b4205u32.to_le_bytes()); // MRS X5,NZCV
+                code.extend(0xf9001405u32.to_le_bytes()); // STR X5,[X0,#40]
                 code.extend(0xd53b4425u32.to_le_bytes()); // MRS X5,FPSR
                 code.extend((0xf9000005 | status).to_le_bytes());
                 vectors(&mut code, false);
@@ -325,18 +327,23 @@ impl Case {
     }
 
     fn execute(&self, direct: bool) -> (State, [u64; MEMORY]) {
+        self.execute_with(direct, host::features())
+    }
+
+    fn execute_with(&self, direct: bool, features: translate::Features) -> (State, [u64; MEMORY]) {
         let mut state = self.before.clone();
         let len = self.bytes.len() as u64;
+        let packed = if self.arch == Arch::Arm { 5 } else { 4 };
         let code = if direct {
             assert_eq!(self.arch, HOST);
-            state.r[4] = self
+            state.r[packed] = self
                 .flags()
                 .iter()
                 .zip(state.flags)
                 .fold(0, |bits, (i, v)| bits | (v << i));
             self.original()
         } else {
-            let block = translate(self.arch, HOST, host::features(), 0, &self.bytes).unwrap();
+            let block = translate(self.arch, HOST, features, 0, &self.bytes).unwrap();
             assert_eq!(block.exit, Exit::Direct(len), "{:02x?}", self.bytes);
             block.code
         };
@@ -361,9 +368,9 @@ impl Case {
         }
         if direct {
             for (slot, i) in self.flags().iter().enumerate() {
-                state.flags[slot] = (state.r[4] >> i) & 1
+                state.flags[slot] = (state.r[packed] >> i) & 1
             }
-            state.r[4] = self.before.r[4];
+            state.r[packed] = self.before.r[packed];
             state.pc = len;
         }
         if !self.auxiliary {

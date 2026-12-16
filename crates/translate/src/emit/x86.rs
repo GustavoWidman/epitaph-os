@@ -518,8 +518,10 @@ impl Machine for X86 {
         }
         self.register_alu(alu, a, b, dst)
     }
-    fn apply(&mut self, op: Op, _: crate::Features) {
+    fn apply(&mut self, op: Op, features: crate::Features) {
         match op {
+            Op::Population => self.population(features.popcnt),
+            Op::Crc { bits, castagnoli } => self.crc(bits, castagnoli, features.crc32),
             Op::SignedFloat(bits) => self.signed_to_float(bits),
             Op::Float(op, bits) => self.float_binary(op, bits),
             Op::Transfer { load, slot } => self.transfer_vector(slot, load),

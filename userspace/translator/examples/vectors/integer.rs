@@ -18,6 +18,7 @@ pub(super) fn check() {
     arm_data(&mut rng);
     arm_memory(&mut rng);
     partial_registers(&mut rng);
+    counts_and_checksums(&mut rng);
 }
 
 fn compare(case: &Case) {
@@ -641,6 +642,61 @@ fn partial_registers(rng: &mut Random) {
                 _ => x.bytes.extend([0xfe | word, 0xc0 | (n as u8 & 1) << 3 | d]),
             }
             compare(&x);
+        }
+    }
+}
+
+fn counts_and_checksums(rng: &mut Random) {
+    for width in [8u8, 16, 32, 64] {
+        for i in 0..128 {
+            let mut arm = sample(Arch::Arm, rng);
+            let n = 1 + rng.next() as u32 % 4;
+            let m = 1 + rng.next() as u32 % 4;
+            let d = 1 + rng.next() as u32 % 4;
+            let op = 0x1ac04000
+                | u32::from(width == 64) << 31
+                | (width.trailing_zeros() - 3) << 10
+                | (i & 1) << 12
+                | m << 16
+                | n << 5
+                | d;
+            arm.bytes.extend(op.to_le_bytes());
+            let expected = arm.execute_with(false, Default::default());
+            if HOST == Arch::Arm && super::host::features().crc32 {
+                assert_eq!(expected, arm.execute(true), "{op:08x}");
+            }
+            for population in [true, false] {
+                if population && width == 8 {
+                    continue;
+                }
+                let mut x = sample(Arch::X86, rng);
+                let src = rng.next() as u8 & if width == 8 { 7 } else { 3 };
+                let dst = rng.next() as u8 & 3;
+                if width == 16 {
+                    x.bytes.push(0x66);
+                }
+                x.bytes.push(if population { 0xf3 } else { 0xf2 });
+                if width == 64 || (width == 8 && i & 4 != 0 && src < 4) {
+                    x.bytes.push(0x48);
+                }
+                if population {
+                    x.bytes.extend([0x0f, 0xb8]);
+                } else {
+                    x.bytes.extend([0x0f, 0x38, 0xf0 | u8::from(width != 8)]);
+                }
+                if i & 1 == 0 {
+                    if i % 8 == 0 {
+                        x.before.r[usize::from(src & 3)] = 0;
+                    }
+                    x.bytes.push(0xc0 | dst << 3 | src);
+                } else {
+                    x.bytes.extend([0x46 | dst << 3, rng.next() as u8 % 56]);
+                }
+                let expected = x.execute_with(false, Default::default());
+                if HOST == Arch::X86 {
+                    assert_eq!(expected, x.execute(true), "{:02x?}", x.bytes);
+                }
+            }
         }
     }
 }

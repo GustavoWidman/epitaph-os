@@ -294,6 +294,17 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 b.alu(if i.bit(15) { Sub } else { Add }, reg(i.r(10)), product),
             )
         }
+        _ if w & 0x7fe0e000 == 0x1ac04000 => {
+            let width = 8 << i.field(10, 2);
+            if i.bit(31) != (width == 64) {
+                return None;
+            }
+            let op = crate::ir::Op::Crc {
+                bits: width,
+                castagnoli: i.bit(12),
+            };
+            put(b, d, b.step(op, reg(n), reg(m)));
+        }
         _ if w & 0x7fe0f800 == 0x1ac00800 => {
             let x = b.low(reg(n), bits);
             let y = b.low(reg(m), bits);

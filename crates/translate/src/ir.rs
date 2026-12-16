@@ -82,6 +82,12 @@ pub(super) enum Atomic {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Op {
     Atomic(u8, Atomic),
+    /// Accumulate the low bytes of the second operand, least significant first.
+    Crc {
+        bits: u8,
+        castagnoli: bool,
+    },
+    Population,
     /// CMPXCHG8B or CMPXCHG16B, with the width of one half. Commits RDX:RAX and ZF only
     /// after a successful exclusive store, even on a mismatch.
     ComparePair(u8),
@@ -100,6 +106,15 @@ pub(super) enum Op {
     /// Return before touching memory if the first operand is zero.
     /// A failed exclusive store also sets its status register.
     SkipZero(Option<u8>),
+}
+
+/// Reflected polynomials use the same bit order as the hardware operations.
+pub(super) fn polynomial(castagnoli: bool) -> u32 {
+    if castagnoli {
+        0x82f6_3b78
+    } else {
+        0xedb8_8320
+    }
 }
 
 #[derive(Debug)]
@@ -484,7 +499,14 @@ pub(super) fn liveness(block: &mut [Instruction], mut live: u128, prune: bool) -
         let mut fault = false;
         for n in (0..i.steps.len()).rev() {
             let step = &mut i.steps[n];
-            let effect = !matches!(step.op, Op::Compute(_) | Op::Float(..) | Op::SignedFloat(_));
+            let effect = !matches!(
+                step.op,
+                Op::Compute(_)
+                    | Op::Float(..)
+                    | Op::SignedFloat(_)
+                    | Op::Crc { .. }
+                    | Op::Population
+            );
             fault |= effect;
             step.live = effect || needed[n];
             if step.live {

@@ -514,6 +514,7 @@ impl Reader<'_> {
         let features = b.alu(Eq, leaf, Imm(0x8000_0001));
         let vendor = |name| Imm(u32::from_le_bytes(name).into());
         const CX16: u64 = 1 << 13;
+        const POPCNT: u64 = 1 << 23;
         const CMOV: u64 = 1 << 15;
         const LONG_MODE: u64 = 1 << 29;
         const SYSCALL: u64 = 1 << 11;
@@ -540,7 +541,7 @@ impl Reader<'_> {
             b.select(
                 basic,
                 vendor(*b"S   "),
-                b.select(version, Imm(CX16), Imm(0)),
+                b.select(version, Imm(CX16 | POPCNT), Imm(0)),
             ),
         );
     }
@@ -551,6 +552,29 @@ impl Reader<'_> {
         let bits = self.bits();
         match op {
             0xa2 => self.cpuid(),
+            0xb8 if self.repeat == 0xf3 => {
+                let (r, rm) = self.modrm(bits)?;
+                let x = self.get(rm, bits);
+                let count = b.step(crate::ir::Op::Population, x, Imm(0));
+                self.put(Operand::Register(r), bits, count);
+                b.write(Z, b.alu(Eq, x, Imm(0)));
+                for flag in [C, N, P, V, A] {
+                    b.write(flag, Imm(0));
+                }
+            }
+            0x38 if self.repeat == 0xf2 => {
+                let width = match self.byte()? {
+                    0xf0 => 8,
+                    0xf1 => bits,
+                    _ => return None,
+                };
+                let (r, rm) = self.modrm(width)?;
+                let op = crate::ir::Op::Crc {
+                    bits: width,
+                    castagnoli: true,
+                };
+                b.write(r, b.step(op, Reg(r), self.get(rm, width)));
+            }
             0xa4 | 0xa5 | 0xac | 0xad => self.double_shift(op, bits)?,
             0xae if !self.word
                 && self.repeat == 0

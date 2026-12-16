@@ -599,6 +599,8 @@ impl Machine for Arm {
     }
     fn apply(&mut self, op: Op, features: crate::Features) {
         match op {
+            Op::Population => self.population(),
+            Op::Crc { bits, castagnoli } => self.crc(bits, castagnoli, features.crc32),
             Op::SignedFloat(bits) => self.signed_float(bits),
             Op::Float(op, bits) => self.float_binary(op, bits),
             Op::Fence => self.barrier(),

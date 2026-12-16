@@ -645,3 +645,43 @@ mod instrumentation {
 }
 #[cfg(feature = "profile")]
 pub(crate) use instrumentation::*;
+
+impl X86 {
+    pub(super) fn population(&mut self, hardware: bool) {
+        if hardware {
+            self.bytes(&[0xf3, 0x48, 0x0f, 0xb8, 0xc0]);
+            return;
+        }
+        self.bytes(&[0x31, 0xc9]); // XOR ECX,ECX
+        let top = self.0.len();
+        self.bytes(&[0x48, 0xd1, 0xe8, 0x83, 0xd1, 0]); // SHR RAX,1 and ADC ECX,0
+        self.test_accumulator();
+        self.retry_mismatch(top);
+        self.mov(0, 1);
+    }
+
+    pub(super) fn crc(&mut self, bits: u8, castagnoli: bool, hardware: bool) {
+        if hardware && castagnoli {
+            if bits == 16 {
+                self.0.push(0x66);
+            }
+            self.0.push(0xf2);
+            if bits == 64 {
+                self.0.push(0x48);
+            }
+            self.bytes(&[0x0f, 0x38, 0xf0 | u8::from(bits != 8), 0xc1]);
+            return;
+        }
+        let polynomial = crate::ir::polynomial(castagnoli);
+        for n in 0..bits / 8 {
+            if n != 0 {
+                self.bytes(&[0x48, 0xc1, 0xe9, 8]); // SHR RCX,8
+            }
+            self.bytes(&[0x30, 0xc8]); // XOR AL,CL
+            for _ in 0..8 {
+                self.bytes(&[0xd1, 0xe8, 0x73, 5, 0x35]); // SHR EAX,1 and skip XOR if CF is clear
+                self.bytes(&polynomial.to_le_bytes());
+            }
+        }
+    }
+}

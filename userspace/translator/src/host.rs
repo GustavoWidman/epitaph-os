@@ -6,6 +6,7 @@ pub(crate) fn features() -> Features {
     #[cfg(target_arch = "aarch64")]
     {
         Features {
+            crc32: std::arch::is_aarch64_feature_detected!("crc"),
             rcpc: std::arch::is_aarch64_feature_detected!("rcpc"),
             rcpc2: std::arch::is_aarch64_feature_detected!("rcpc2"),
             flagm: std::arch::is_aarch64_feature_detected!("flagm"),
@@ -14,5 +15,11 @@ pub(crate) fn features() -> Features {
         }
     }
     #[cfg(target_arch = "x86_64")]
-    Features::default()
+    {
+        Features {
+            crc32: std::arch::is_x86_feature_detected!("sse4.2"),
+            popcnt: std::arch::is_x86_feature_detected!("popcnt"),
+            ..Features::default()
+        }
+    }
 }

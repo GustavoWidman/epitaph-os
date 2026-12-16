@@ -563,3 +563,33 @@ impl Arm {
         self.word(u32::from(bits == 64) << 31 | 0x1b007c00 | b << 16 | a << 5 | d);
     }
 }
+
+impl Arm {
+    pub(super) fn population(&mut self) {
+        self.word(0x9e670020); // FMOV D0,X1
+        self.word(0x0e205800); // CNT V0.8B,V0.8B
+        self.word(0x0e31b800); // ADDV B0,V0.8B
+        self.word(0x0e013c01); // UMOV W1,V0.B[0]
+    }
+
+    pub(super) fn crc(&mut self, bits: u8, castagnoli: bool, hardware: bool) {
+        if hardware {
+            let size = bits.trailing_zeros() - 3;
+            self.word(
+                0x1ac24021 | u32::from(bits == 64) << 31 | u32::from(castagnoli) << 12 | size << 10,
+            );
+            return;
+        }
+        // Shift a byte at a time, without disturbing guest NZCV.
+        self.constant(4, u64::from(crate::ir::polynomial(castagnoli)));
+        for n in 0..bits / 8 {
+            self.extract(3, 2, u32::from(n) * 8, 8);
+            self.logical(Xor, 32, 1, 1, 3);
+            for _ in 0..8 {
+                self.word(0x13000023); // SBFX W3,W1,#0,#1
+                self.logical(And, 32, 3, 3, 4);
+                self.word(0x4a410461); // EOR W1,W3,W1,LSR #1
+            }
+        }
+    }
+}
