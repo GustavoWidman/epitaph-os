@@ -402,16 +402,19 @@ pub fn sendfile(out_fd: i32, in_fd: i32, offset: u64, count: u64) -> Result {
     if output.flags().contains(OpenFlags::O_APPEND) {
         return Err(Errno::EINVAL);
     }
-    let in_pipe = pipe::is_pipe(&input);
-    if in_pipe && offset != 0 {
-        return Err(Errno::ESPIPE);
+    if pipe::is_pipe(&input) {
+        return Err(if offset == 0 {
+            Errno::EINVAL
+        } else {
+            Errno::ESPIPE
+        });
     }
     let mut in_offset = Offset::read(offset)?;
     let out_pipe = pipe::is_pipe(&output);
     let moved = copy_to(
         &mut End {
             file: &input,
-            pipe: in_pipe,
+            pipe: false,
             offset: value_of(&mut in_offset),
         },
         &mut End {
