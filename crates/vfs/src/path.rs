@@ -85,6 +85,26 @@ impl Path {
         self.dentry.is_unlinked()
     }
 
+    /// The location in a mount of its own, which is in no tree and shows
+    /// nothing that is mounted below it, for a filesystem made of what is
+    /// there.
+    pub fn apart(&self) -> Path {
+        let (fs, root) = (self.mount.fs.clone(), self.dentry.clone());
+        Mount::new(fs, root, self.mount_flags(), true).root_path()
+    }
+
+    /// The inodes of the file and of the directories it is in, from the
+    /// file to the root of its filesystem.
+    pub fn lineage(&self) -> Vec<Arc<dyn Inode>> {
+        let mut inodes = alloc::vec![self.inode().clone()];
+        let mut at = self.dentry.parent();
+        while let Some(dentry) = at {
+            inodes.push(dentry.inode().clone());
+            at = dentry.parent();
+        }
+        inodes
+    }
+
     /// The id `statx` reports in `stx_mnt_id`.
     pub fn mount_id(&self) -> u64 {
         self.mount.id

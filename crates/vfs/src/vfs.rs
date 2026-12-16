@@ -19,7 +19,7 @@ use crate::mount_ns::{MountNs, NewMount};
 use crate::path::Path;
 use crate::walk::{Last, Parent, Walk};
 use crate::{
-    Access, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle, Inode, NewNode, NodeKind,
+    Access, Change, Dev, Errno, FdTable, FileSystem, FileType, FsContext, Handle, Inode, NewNode, NodeKind,
     RenameMode, Result, SleepyMutex, PATH_MAX, S_ISGID,
 };
 
@@ -246,8 +246,12 @@ impl Vfs {
             }
             target.access(caller.cred, wanted)?;
             target.inode().check_open(wanted)?;
-            if wanted.contains(Access::WRITE) {
-                target.inode().ready_change(truncate)?;
+            if wanted.contains(Access::WRITE) && meta.file_type == FileType::Regular {
+                let change = match truncate {
+                    true => Change::Emptied,
+                    false => Change::Data,
+                };
+                target.inode().ready_change(change)?;
             }
         }
         if flags.contains(OpenFlags::O_NOATIME) && !meta.owned_by(caller.cred) {
@@ -419,6 +423,7 @@ impl Vfs {
             return Err(Errno::EACCES);
         }
         target.access(caller.cred, Access::EXEC)?;
+        target.inode().check_open(Access::EXEC)?;
         let rights = target.confine_opening(caller.cred, AccessMode::Read, true)?;
         let file = OpenFile::open_inode(target, AccessMode::Read, OpenFlags::O_RDONLY)?;
         let file = file.with_rights(rights);
@@ -641,7 +646,7 @@ impl Vfs {
         }
         // What fails here fails again below, in the order errors have.
         if !old.is_dir() && dir.access(caller.cred, Access::WRITE | Access::EXEC).is_ok() {
-            old.inode().ready_change(false)?;
+            old.inode().ready_change(Change::Names)?;
         }
         let _namespace = self.namespace.lock();
         // A link to a directory is none, and the root of a mount is one.
@@ -779,7 +784,7 @@ impl Vfs {
         let ready = |from: &Parent, name| {
             let moved = walk.step(&from.dir, name)?;
             self.may_delete(caller.cred, &from.dir, &moved)?;
-            moved.inode().ready_change(false)
+            moved.inode().ready_change(Change::Names)
         };
         let _ = ready(&old, old_name);
         if mode == RenameMode::Exchange {

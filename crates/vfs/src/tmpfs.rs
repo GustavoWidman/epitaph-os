@@ -25,9 +25,9 @@ use spin::Mutex;
 
 use self::{options::Asked, pages::Pages, room::Room};
 use crate::{
-    Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats, Host, Inode, Metadata, NewNode,
-    NodeKind, Page, RenameMode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt, Xattrs, NAME_MAX,
-    PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
+    Dev, DirEntry, Errno, FileSystem, FileType, FileUsage, FsStats, Handle, Host, Inode, Metadata,
+    NewNode, NodeKind, Page, RenameMode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt, Xattrs,
+    NAME_MAX, PAGE_SIZE, S_ISGID, S_ISUID, WHITEOUT_DEV,
 };
 
 mod options;
@@ -66,6 +66,7 @@ struct Options {
 struct Shared {
     name: &'static str,
     dev: Dev,
+    uuid: [u8; 16],
     host: Arc<dyn Host>,
     next_ino: AtomicU64,
     namespace: Mutex<()>,
@@ -139,6 +140,7 @@ impl Tmpfs {
         let shared = Arc::new(Shared {
             name,
             dev,
+            uuid: host.uuid(),
             host,
             next_ino: AtomicU64::new(1),
             namespace: Mutex::new(()),
@@ -208,6 +210,16 @@ impl FileSystem for Tmpfs {
 
     fn name(&self) -> &'static str {
         self.shared.name
+    }
+
+    fn uuid(&self) -> Option<[u8; 16]> {
+        Some(self.shared.uuid)
+    }
+
+    /// Whether or not the file is still there: no other gets its number.
+    fn inode_of(&self, handle: &Handle) -> Option<u64> {
+        let id = handle.bytes.get(4..12).filter(|_| handle.kind == 1)?;
+        Some(u64::from_le_bytes(id.try_into().ok()?))
     }
 
     /// Without a limit the counts of what it limits are 0.
@@ -713,6 +725,12 @@ impl Inode for Node {
             mtime: state.mtime,
             ctime: state.ctime,
         }
+    }
+
+    /// A generation, which is always 0, and the inode number.
+    fn handle(&self) -> Option<Handle> {
+        let bytes = [&[0; 4][..], &self.ino.to_le_bytes()].concat();
+        Some(Handle { kind: 1, bytes })
     }
 
     fn setattr(&self, attr: &SetAttr) -> Result<()> {

@@ -70,6 +70,12 @@ impl Host for Kernel {
         }
     }
 
+    fn uuid(&self) -> [u8; 16] {
+        let mut uuid = [0; 16];
+        crate::random::fill(&mut uuid);
+        uuid
+    }
+
     fn page(&self) -> vfs::Result<Page> {
         cgroup::memory::patiently(Page::uninit)
     }

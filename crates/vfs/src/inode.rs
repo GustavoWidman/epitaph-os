@@ -36,6 +36,11 @@ pub trait Host: Send + Sync {
         u64::MAX
     }
 
+    /// Sixteen bytes that nothing else has, for the number of a filesystem.
+    fn uuid(&self) -> [u8; 16] {
+        [0; 16]
+    }
+
     /// How many pages of memory the machine has.
     fn total_pages(&self) -> u64 {
         u64::MAX
@@ -258,8 +263,8 @@ pub trait DirectIo: Send {
     fn finish(self: Box<Self>, sink: &mut dyn FnMut(&[u8]) -> Result<usize>) -> Result<usize>;
 }
 
-/// What a filesystem calls one of its files, whatever names it has: `struct
-/// file_handle`.
+/// What a filesystem calls one of its files for as long as the file is there,
+/// whatever names it has, and no file after it: `struct file_handle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handle {
     /// `FILEID_*`, which says what the bytes are.
@@ -334,6 +339,17 @@ impl RenameMode {
     }
 }
 
+/// What is about to change of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Its names.
+    Names,
+    /// What is in it, if it is a regular file.
+    Data,
+    /// The same, after all that is in it goes away.
+    Emptied,
+}
+
 /// The device number of a whiteout.
 pub const WHITEOUT_DEV: Dev = Dev::new(0, 0);
 
@@ -391,9 +407,8 @@ pub trait Inode: Any + Send + Sync {
     }
 
     /// Readies the object for a change that may take long to ready, before
-    /// the caller takes any lock for the change. `emptied` says that the
-    /// contents of a regular file go away first.
-    fn ready_change(&self, _emptied: bool) -> Result<()> {
+    /// the caller takes any lock for the change.
+    fn ready_change(&self, _change: Change) -> Result<()> {
         Ok(())
     }
 
@@ -671,7 +686,8 @@ pub trait Inode: Any + Send + Sync {
         None
     }
 
-    /// What [`FileSystem::by_handle`] finds the file by, if it can.
+    /// What the filesystem, which has a [`FileSystem::uuid`], calls the
+    /// object, and what [`FileSystem::by_handle`] finds it by.
     fn handle(&self) -> Option<Handle> {
         None
     }
@@ -796,6 +812,11 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether [`FileSystem::by_handle`] finds files.
+    fn finds_by_handle(&self) -> bool {
+        false
+    }
+
     /// The file that gave `handle`; `ESTALE` if it is gone.
     fn by_handle(&self, _handle: &Handle) -> Result<Arc<dyn Inode>> {
         Err(Errno::EOPNOTSUPP)
@@ -805,6 +826,24 @@ pub trait FileSystem: Send + Sync {
     /// `None` lets the kernel describe it.
     fn stats(&self) -> Option<FsStats> {
         None
+    }
+
+    /// How many filesystems made of the files of others this one is on top
+    /// of, with itself.
+    fn depth(&self) -> u32 {
+        0
+    }
+
+    /// What tells the filesystem from every other, also after it was mounted
+    /// anew, if its files have handles.
+    fn uuid(&self) -> Option<[u8; 16]> {
+        None
+    }
+
+    /// The number of the inode that `handle` names, if it is still there.
+    fn inode_of(&self, handle: &Handle) -> Option<u64> {
+        let inode = self.by_handle(handle).ok()?;
+        Some(inode.metadata().ino)
     }
 
     /// The source `/proc/mounts` shows if who mounted it gave none, such as
