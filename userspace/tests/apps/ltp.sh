@@ -222,8 +222,6 @@ send02
 setpgid03
 # Setting immutable returns ENOTTY before setxattr.
 setxattr03
-# SA_RESETHAND clears SA_SIGINFO.
-sigaction01
 # TCP SIOCATMARK returns ENOTTY.
 sockioctl01
 # A real-time signal exceeds RLIMIT_SIGPENDING.

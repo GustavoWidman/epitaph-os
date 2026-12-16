@@ -50,6 +50,23 @@ fn main() {
     // A signal a thread sends itself is delivered before kill returns.
     check("kill to self", sys::SIGUSR1, sys::SI_USER, me, None);
 
+    let flags = sys::SA_SIGINFO | i32::MIN;
+    sys::set_handler(sys::SIGUSR1, handler as *const () as usize, flags);
+    let action = || {
+        let mut words = [0u64; 4];
+        let args = [sys::SIGUSR1 as u64, 0, words.as_mut_ptr() as u64, 8];
+        cases::identity::must(
+            cases::raw::call(cases::raw::Sys::rt_sigaction, args),
+            "sigaction",
+        );
+        words
+    };
+    let mut expected = action();
+    assert_eq!(expected[1] as i32 & flags, flags);
+    expected[0] = 0;
+    cases::trace::raise(sys::SIGUSR1);
+    assert_eq!(action(), expected);
+
     install(sys::SIGCHLD);
     let child = sys::spawn(|| 7);
     let deadline = Instant::now() + Duration::from_secs(5);
