@@ -334,6 +334,14 @@ fn masquerading_gives_each_client_a_port() {
     assert_eq!(first, (ROUTER.into(), 2000));
     assert_eq!(second.0, IpAddr::from(ROUTER));
     assert_ne!(second.1, 2000);
+    assert_eq!(
+        world
+            .space
+            .statistics
+            .found
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     let answer = back(&world, udp(server(53), second, b"3"));
     assert_eq!(ends(&answer), (server(53), other));
 }
@@ -739,4 +747,23 @@ fn concurrent_quota_resets_count_each_byte_once() {
         first.join().unwrap() + second.join().unwrap() + reset()
     });
     assert_eq!(usize::try_from(total).unwrap(), COUNT * packet.packet.len());
+}
+
+#[test]
+fn only_netlink_insertions_count_as_inserts() {
+    use filter::conntrack::{netlink, settings::Setting, Event};
+    use std::sync::atomic::Ordering::Relaxed;
+    let world = masquerading(family::IPV4);
+    world.space.listen(1 << Event::New.group());
+    fate(&world, 53);
+    assert_eq!(world.space.statistics.insert.load(Relaxed), 0);
+    let (_, bytes) = world.space.events().pop_front().unwrap();
+    let message = net::netlink::messages(&bytes).next().unwrap();
+    let other = World::new();
+    let insert = || netlink::request(&other.space, &common::ASKER, &message, &other.machine);
+    other.space.settings.set(Setting::Max, 0);
+    assert_eq!(insert().err().map(|error| error.errno), Some(Errno::ENOMEM));
+    other.space.settings.set(Setting::Max, 1);
+    assert!(insert().is_ok());
+    assert_eq!(other.space.statistics.insert.load(Relaxed), 1);
 }

@@ -593,6 +593,7 @@ impl Space {
             }
         }
         self.count.fetch_add(1, Relaxed);
+        self.statistics.insert.fetch_add(1, Relaxed);
         self.tell(Event::New, &conn, now);
         true
     }

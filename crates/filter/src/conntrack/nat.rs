@@ -139,8 +139,15 @@ impl Space {
         let Some(reply) = tuple.invert() else {
             return false;
         };
-        self.find(&reply, now)
-            .is_some_and(|(conn, _)| conn.original != own.original)
+        let taken = self
+            .find(&reply, now)
+            .is_some_and(|(conn, _)| conn.original != own.original);
+        if taken {
+            self.statistics
+                .found
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        taken
     }
 
     /// Whether a rule has chosen that end of the packet's connection.
