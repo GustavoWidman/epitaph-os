@@ -160,6 +160,9 @@ pub fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Re
         if flags & !(QUALIFIERS | MS_REC) != 0 {
             return Err(Errno::EINVAL);
         }
+        if fstype == 0 {
+            return Err(Errno::EINVAL);
+        }
         let fstype = read_path(fstype)?;
         let source = match source {
             0 => None,
@@ -265,7 +268,7 @@ fn filesystem(
         b"overlay" => return fs::overlay(Asked::parse(options, &layer)?, &cred),
         _ => return fs::filesystem(kind, options),
     }
-    let source = source.unwrap_or_default();
+    let source = source.ok_or(Errno::EINVAL)?;
     let device = named(AT_FDCWD, source, AtFlags::empty())?;
     let meta = device.metadata();
     if meta.file_type != FileType::BlockDevice {
@@ -569,9 +572,9 @@ impl Setup {
     fn take(&self, key: &[u8], value: Value) -> Result<()> {
         let mut state = self.0.lock();
         let SetupState { phase, taken } = &mut *state;
-        let overlay = match phase {
-            Phase::Make(kind) => kind == b"overlay",
-            Phase::Change(at) => at.filesystem_name() == "overlay",
+        let kind = match phase {
+            Phase::Make(kind) => kind.as_slice(),
+            Phase::Change(at) => at.filesystem_name().as_bytes(),
             Phase::Made(_) | Phase::Failed => return Err(Errno::EBUSY),
         };
         match (key, value) {
@@ -581,19 +584,27 @@ impl Setup {
                 taken.source = Some(source.to_vec());
             }
             (b"source", _) => return Err(Errno::EINVAL),
-            (key, value) if overlay => match phase {
+            (key, value) if kind == b"overlay" => match phase {
                 Phase::Make(_) => taken.overlay.take(key, value, &layer)?,
                 // One that is mounted keeps its options.
                 _ => return Err(Errno::EINVAL),
             },
             (_, Value::File(..)) => return Err(Errno::EINVAL),
             (key, value) => {
-                taken.options.push(b',');
-                taken.options.extend_from_slice(key);
-                if let Value::Text(value) = value {
-                    taken.options.push(b'=');
-                    taken.options.extend_from_slice(value);
+                if key.is_empty() || key.contains(&b'=') || key.contains(&b',') {
+                    return Err(Errno::EINVAL);
                 }
+                let mut option = key.to_vec();
+                if let Value::Text(value) = value {
+                    if value.contains(&b',') {
+                        return Err(Errno::EINVAL);
+                    }
+                    option.push(b'=');
+                    option.extend_from_slice(value);
+                }
+                fs::check_option(kind, &option)?;
+                taken.options.push(b',');
+                taken.options.extend_from_slice(&option);
             }
         }
         Ok(())

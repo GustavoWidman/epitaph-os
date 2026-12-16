@@ -1127,16 +1127,82 @@ fn start(
     Ok(Arc::new(Ext4Fs { shared, root }))
 }
 
-/// Refuses `noacl` with `EINVAL`, as Linux has no such option: access lists
-/// are always followed. Any other option means nothing here.
+/// Checks the syntax of ext4 mount options. The journal and allocation
+/// policies are fixed for the lifetime of the filesystem.
 pub fn check_options(options: &[u8]) -> vfs::Result<()> {
-    match options
-        .split(|&byte| byte == b',')
-        .any(|one| one == b"noacl")
-    {
-        true => Err(Errno::EINVAL),
-        false => Ok(()),
+    let text = core::str::from_utf8(options).map_err(|_| Errno::EINVAL)?;
+    for option in text.split(',').filter(|one| !one.is_empty()) {
+        let valid = match option.split_once('=') {
+            None => matches!(
+                option,
+                "acl"
+                    | "user_xattr"
+                    | "grpid"
+                    | "nogrpid"
+                    | "bsdgroups"
+                    | "sysvgroups"
+                    | "bsddf"
+                    | "minixdf"
+                    | "debug"
+                    | "nouid32"
+                    | "noload"
+                    | "norecovery"
+                    | "journal_checksum"
+                    | "nojournal_checksum"
+                    | "journal_async_commit"
+                    | "barrier"
+                    | "nobarrier"
+                    | "delalloc"
+                    | "nodelalloc"
+                    | "discard"
+                    | "nodiscard"
+                    | "dioread_lock"
+                    | "dioread_nolock"
+                    | "nodioread_nolock"
+                    | "block_validity"
+                    | "noblock_validity"
+                    | "init_itable"
+                    | "noinit_itable"
+                    | "auto_da_alloc"
+                    | "noauto_da_alloc"
+                    | "warn_on_error"
+                    | "nowarn_on_error"
+                    | "i_version"
+                    | "nombcache"
+                    | "no_mbcache"
+                    | "prefetch_block_bitmaps"
+                    | "no_prefetch_block_bitmaps"
+                    | "quota"
+                    | "noquota"
+                    | "usrquota"
+                    | "grpquota"
+                    | "prjquota"
+            ),
+            Some(("errors", value)) => matches!(value, "continue" | "remount-ro" | "panic"),
+            Some(("data", value)) => matches!(value, "ordered" | "writeback" | "journal"),
+            Some(("data_err", value)) => matches!(value, "ignore" | "abort"),
+            Some(("jqfmt", value)) => matches!(value, "vfsold" | "vfsv0" | "vfsv1"),
+            Some((key, value)) => {
+                let Ok(n) = value.parse::<u32>() else {
+                    return Err(Errno::EINVAL);
+                };
+                match key {
+                    "commit" => n <= i32::MAX as u32 / 1000,
+                    "inode_readahead_blks" => n == 0 || n.is_power_of_two() && n <= 1 << 30,
+                    "journal_ioprio" => n <= 7,
+                    "mb_optimize_scan" => n <= 1,
+                    "resuid" | "resgid" => n != u32::MAX,
+                    "sb" | "min_batch_time" | "max_batch_time" | "barrier" | "stripe"
+                    | "auto_da_alloc" | "init_itable" | "max_dir_size_kb" => true,
+                    _ => false,
+                }
+            }
+        };
+        if !valid {
+            return Err(Errno::EINVAL);
+        }
     }
+    Ok(())
 }
 
 impl FileSystem for Ext4Fs {
