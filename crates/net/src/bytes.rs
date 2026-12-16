@@ -191,10 +191,16 @@ impl Packet {
 
     /// A packet as it came off a link: every byte in its payload.
     pub fn from_wire(bytes: Bytes) -> Packet {
+        Packet::from_pieces(Payload::from_bytes(bytes))
+    }
+
+    /// [`Packet::from_wire`] for one that arrived in pieces, the first of
+    /// which has all of its headers.
+    pub fn from_pieces(pieces: Payload) -> Packet {
         Packet {
             head: [0; HEAD],
             head_len: 0,
-            payload: Payload::from_bytes(bytes),
+            payload: pieces,
             checksum: Checksum::Unchecked,
             gso: None,
         }

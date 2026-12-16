@@ -399,6 +399,12 @@ impl Buffer {
         self.bytes.end += count as u32;
     }
 
+    /// Drops the bytes and keeps their room.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bytes.end = self.bytes.start;
+    }
+
     /// The bytes, for others to share.
     #[inline]
     pub fn freeze(self) -> Bytes {

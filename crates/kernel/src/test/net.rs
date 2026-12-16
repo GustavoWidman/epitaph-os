@@ -17,7 +17,7 @@ use net::{
         ethernet::{self, ethertype, Mac},
         ndp,
     },
-    Bytes,
+    Bytes, Payload,
 };
 use spin::Once;
 
@@ -102,7 +102,7 @@ fn interface() -> &'static (Arc<Interface>, Arc<Wire>) {
 fn receive(frame: &[u8]) {
     link::receive(
         &interface().0,
-        Bytes::copy_from(frame),
+        Payload::from_bytes(Bytes::copy_from(frame)),
         &vnet::Header::default(),
     );
 }
@@ -312,7 +312,7 @@ fn held_packets_bounded() -> TestResult {
         let target = IpAddr::V4(Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 9, 64, 0)) + n));
         let packet = net::Packet::new(
             &[0x45; 20],
-            net::Payload::from_bytes(body.clone()),
+            Payload::from_bytes(body.clone()),
             Checksum::Unchecked,
         );
         for _ in 0..4 {
@@ -541,13 +541,21 @@ fn card_in_a_namespace() -> TestResult {
     check(here(&net) && !here(&Net::INITIAL), "it is in both or none")?;
     let dropped = port.stats().rx_dropped;
     let unchecked = vnet::Header::default();
-    link::receive(&port, Bytes::copy_from(&udp_frame()), &unchecked);
+    link::receive(
+        &port,
+        Payload::from_bytes(Bytes::copy_from(&udp_frame())),
+        &unchecked,
+    );
     check(
         port.stats().rx_dropped == dropped + 1,
         "it took a frame while down",
     )?;
     let _ = net.change(|draft| draft.set_flags(moved.index, flags::UP));
-    link::receive(&port, Bytes::copy_from(&solicitation_frame()), &unchecked);
+    link::receive(
+        &port,
+        Payload::from_bytes(Bytes::copy_from(&solicitation_frame())),
+        &unchecked,
+    );
     check(
         port.stats().rx_dropped == dropped + 1,
         "it took no frame while up",

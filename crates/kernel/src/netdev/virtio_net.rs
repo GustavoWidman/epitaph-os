@@ -8,9 +8,9 @@
 //! queue's interrupts off and takes up to [`BUDGET`] frames; when more
 //! wait, a thread pinned to the queue's CPU goes on polling, a budget at a
 //! time, and turns the interrupts back on once the queue is empty. Each
-//! buffer is a heap allocation the frame keeps: a frame in one buffer
-//! reaches the stack without a copy. A frame the card spreads over several
-//! buffers, with `VIRTIO_NET_F_MRG_RXBUF`, is copied into one.
+//! buffer is a heap allocation the frame keeps, so that it reaches the stack
+//! without a copy. Only what fills little of its buffer is copied out of it,
+//! as a socket would otherwise hold much more memory than data.
 //!
 //! Sending takes the calling CPU's queue lock. A frame goes out as the
 //! virtio header and the Ethernet header in one buffer, then the packet's
@@ -22,10 +22,16 @@
 //!
 //! With checksum offload the card finishes TCP and UDP checksums, and with
 //! segmentation offload it cuts TCP super-segments; without, the output
-//! path segments them first. Receive segmentation offload is not taken: a
-//! frame stays within the MTU, so the receive path needs no buffers past
-//! one frame. A checksum the sender left for a card to finish, as another
-//! machine on the same host does, stays missing until the packet leaves.
+//! path segments them first. A checksum the sender left for a card to
+//! finish, as another machine on the same host does, stays missing until the
+//! packet leaves.
+//!
+//! With receive segmentation offload the card delivers the segments of a TCP
+//! stream as one super-segment of up to 64 KiB, as it got them or as it put
+//! them together, and spreads it over several buffers, which takes
+//! `VIRTIO_NET_F_MRG_RXBUF`. The buffers are large while such frames come and
+//! small otherwise. The pieces stay where they are, unless there are more of
+//! them than a packet has room for.
 
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use core::{
@@ -33,11 +39,12 @@ use core::{
     time::Duration,
 };
 
-use buffer::{Buffer, Bytes};
+use buffer::Buffer;
 use net::{
-    bytes::Checksum,
+    bytes::{Checksum, PIECES},
     vnet,
     wire::ethernet::{self, Mac},
+    Payload,
 };
 use spin::Once;
 use virtio::{fill_indirect, Descriptor, Segment};
@@ -60,6 +67,9 @@ const F_CSUM: u64 = 1 << 0;
 const F_GUEST_CSUM: u64 = 1 << 1;
 const F_MTU: u64 = 1 << 3;
 const F_MAC: u64 = 1 << 5;
+const F_GUEST_TSO4: u64 = 1 << 7;
+const F_GUEST_TSO6: u64 = 1 << 8;
+const F_GUEST_ECN: u64 = 1 << 9;
 const F_HOST_TSO4: u64 = 1 << 11;
 const F_HOST_TSO6: u64 = 1 << 12;
 const F_MRG_RXBUF: u64 = 1 << 15;
@@ -67,13 +77,18 @@ const F_STATUS: u64 = 1 << 16;
 const F_CTRL_VQ: u64 = 1 << 17;
 const F_CTRL_RX: u64 = 1 << 18;
 const F_MQ: u64 = 1 << 22;
+/// Frames past the MTU, which it takes a lot of small buffers to receive.
+const LARGE_RECEIVE: u64 = F_GUEST_TSO4 | F_GUEST_TSO6 | F_GUEST_ECN;
 
 /// The features the boot line names, in bit order.
-const FEATURE_NAMES: [(u64, &str); 14] = [
+const FEATURE_NAMES: [(u64, &str); 17] = [
     (F_CSUM, "csum"),
     (F_GUEST_CSUM, "guest_csum"),
     (F_MTU, "mtu"),
     (F_MAC, "mac"),
+    (F_GUEST_TSO4, "guest_tso4"),
+    (F_GUEST_TSO6, "guest_tso6"),
+    (F_GUEST_ECN, "guest_ecn"),
     (F_HOST_TSO4, "host_tso4"),
     (F_HOST_TSO6, "host_tso6"),
     (F_MRG_RXBUF, "mrg_rxbuf"),
@@ -112,8 +127,18 @@ const QUEUE_SIZE: u16 = 256;
 const CTRL_QUEUE_SIZE: u16 = 16;
 /// How many receive buffers the device has until more come at once.
 const FIRST_BUFFERS: u16 = 32;
-/// The bytes of one receive buffer with mergeable buffers.
+/// The bytes of one receive buffer with mergeable buffers, for frames within
+/// the MTU and for longer ones, of which a packet has the longest in pieces.
 const RX_BUFFER: usize = 2048;
+const RX_LARGE: usize = 16 << 10;
+/// The bytes of frames that are on average this long go into large buffers.
+const LARGE_FROM: usize = 4096;
+/// The frames that the average is taken over.
+const AVERAGE_OVER: usize = 64;
+/// The longest IP packet, which a super-segment is as well.
+const LONGEST: usize = 65_535;
+/// A frame that takes less than this part of its buffer is copied out of it.
+const COPIED_PART: usize = 8;
 /// The frames a receive poll takes before it lets others run.
 pub const BUDGET: usize = 64;
 /// The frames that may wait for a full send ring.
@@ -124,12 +149,16 @@ const TX_SEGMENTS: usize = 2 + net::bytes::PIECES;
 /// A VLAN tag's bytes, which a received frame may carry past the MTU.
 const VLAN_TAG: usize = 4;
 
-/// A frame a receive buffer started, waiting for the rest of its buffers.
+/// A frame that some of its buffers came of.
 struct Merge {
-    frame: Buffer,
+    pieces: Payload,
+    /// All of it, if there are more buffers than a packet has pieces.
+    whole: Option<Buffer>,
     /// Buffers still to come.
     left: u16,
     offload: vnet::Header,
+    /// There was no memory for it, or it is longer than it may be.
+    is_lost: bool,
 }
 
 struct Rx {
@@ -139,12 +168,56 @@ struct Rx {
     /// How many of them there are to be: more once a burst took half.
     wanted: u16,
     merge: Option<Merge>,
+    /// How long frames were lately.
+    average: usize,
+    /// Buffers that frames were copied out of.
+    spare: Vec<Buffer>,
+}
+
+impl Merge {
+    /// Adds what `buffer` has behind its first `skip` bytes.
+    fn add(&mut self, rx: &mut Rx, buffer: Buffer, skip: usize) {
+        self.left -= 1;
+        let data = &buffer[skip..];
+        match &mut self.whole {
+            _ if self.is_lost => {}
+            Some(whole) if data.len() <= whole.room() => whole.extend(data),
+            Some(_) => self.is_lost = true,
+            None => {
+                let few = buffer.len() < (buffer.len() + buffer.room()) / COPIED_PART;
+                let copy = few.then(|| Buffer::try_new(data.len())).flatten();
+                let piece = match copy {
+                    Some(mut copy) => {
+                        copy.extend(data);
+                        rx.spare.push(buffer);
+                        copy.freeze()
+                    }
+                    None => {
+                        let mut piece = buffer.freeze();
+                        piece.advance(skip);
+                        piece
+                    }
+                };
+                self.is_lost |= !self.pieces.push(piece);
+            }
+        }
+    }
 }
 
 impl Rx {
     /// How many buffers the device holds.
     fn held(&self) -> u16 {
         self.queue.ring.size() - self.queue.ring.free()
+    }
+
+    /// Counts a frame of `len` bytes in how long they are.
+    fn saw(&mut self, len: usize) {
+        self.average += len;
+        self.average -= self.average / AVERAGE_OVER;
+    }
+
+    fn has_long_frames(&self) -> bool {
+        self.average / AVERAGE_OVER >= LARGE_FROM
     }
 }
 
@@ -195,8 +268,11 @@ struct Net {
     features: u64,
     offloads: Offloads,
     indirect: bool,
-    /// The bytes of each receive buffer.
+    /// The bytes of each receive buffer, unless it is a large one.
     buffer_size: usize,
+    /// The buffers that the longest frame takes, without which the device
+    /// waits for more before it says anything.
+    least_buffers: u16,
     /// The longest frame the card may deliver.
     max_frame: usize,
     pairs: Once<Vec<Pair>>,
@@ -213,6 +289,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         | virtio_pci::F_EVENT_IDX
         | F_CSUM
         | F_GUEST_CSUM
+        | LARGE_RECEIVE
         | F_MTU
         | F_MAC
         | F_HOST_TSO4
@@ -222,7 +299,11 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         | F_CTRL_VQ
         | F_CTRL_RX
         | F_MQ;
-    let features = transport.negotiate(wanted)?;
+    let mut features = transport.negotiate(wanted)?;
+    if features & LARGE_RECEIVE != 0 && features & F_MRG_RXBUF == 0 {
+        // Every buffer would have to have room for the longest frame.
+        features = transport.negotiate(wanted & !LARGE_RECEIVE)?;
+    }
     let has = |bit: u64| features & bit != 0;
     let (mac, status, max_pairs, device_mtu) = transport.config(|c| {
         let mut mac = [0u8; 6];
@@ -249,11 +330,13 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         true => usize::from(device_mtu).max(MIN_MTU),
         false => ETHERNET_MTU,
     };
-    let max_frame = max_mtu + ethernet::HEADER + VLAN_TAG;
+    let longest = if has(LARGE_RECEIVE) { LONGEST } else { max_mtu };
+    let max_frame = longest + ethernet::HEADER + VLAN_TAG;
     let buffer_size = match has(F_MRG_RXBUF) {
         true => RX_BUFFER,
         false => (NET_HEADER + max_frame).max(RX_BUFFER),
     };
+    let least_buffers = (NET_HEADER + max_frame).div_ceil(buffer_size) as u16;
 
     let cpus: Vec<usize> = percpu::online().iter().collect();
     let offered = if has(F_MQ) { max_pairs.max(1) } else { 1 };
@@ -276,6 +359,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
         },
         indirect: has(virtio_pci::F_INDIRECT_DESC),
         buffer_size,
+        least_buffers,
         max_frame,
         pairs: Once::new(),
         ctrl: Once::new(),
@@ -309,9 +393,11 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
             .setup_queue(rx_index + 1, QUEUE_SIZE, rx_index + 1, event_index)?;
         let rx = Rx {
             buffers: (0..rx.ring.size()).map(|_| None).collect(),
-            wanted: FIRST_BUFFERS.min(rx.ring.size()),
+            wanted: FIRST_BUFFERS.max(2 * least_buffers).min(rx.ring.size()),
             queue: rx,
             merge: None,
+            average: 0,
+            spare: Vec::new(),
         };
         let mut tx = Tx {
             inflight: (0..tx.ring.size()).map(|_| None).collect(),
@@ -391,17 +477,23 @@ impl Net {
 
     /// A buffer for the device to receive into; `None` without memory for
     /// one in a single piece.
-    fn receive_buffer(&self) -> Option<Buffer> {
-        let buffer = Buffer::try_new(self.buffer_size)?;
-        (!mm::is_scattered(&buffer)).then_some(buffer)
+    fn receive_buffer(&self, rx: &mut Rx) -> Option<Buffer> {
+        if let Some(mut spare) = rx.spare.pop() {
+            spare.clear();
+            return Some(spare);
+        }
+        let new = |size: usize| Buffer::try_new(size).filter(|buffer| !mm::is_scattered(buffer));
+        let large = rx.has_long_frames().then(|| new(RX_LARGE)).flatten();
+        large.or_else(|| new(self.buffer_size))
     }
 
     /// Gives the device fresh buffers up to the number wanted, as far as
-    /// there is memory. Returns whether the device has any.
+    /// there is memory. Returns whether the device has enough of them for any
+    /// frame.
     fn refill(&self, rx: &mut Rx) -> bool {
         let mut added = false;
         while rx.held() < rx.wanted {
-            let Some(mut buffer) = self.receive_buffer() else {
+            let Some(mut buffer) = self.receive_buffer(rx) else {
                 break;
             };
             let segment = Segment {
@@ -418,12 +510,12 @@ impl Net {
         if added {
             rx.queue.kick();
         }
-        added || rx.buffers.iter().any(Option::is_some)
+        rx.held() >= self.least_buffers
     }
 
     /// Takes one used receive buffer of `len` bytes: a whole frame, the
     /// start of one, or the next part of one.
-    fn take(&self, rx: &mut Rx, head: u16, len: u32, frames: &mut Vec<(Bytes, vnet::Header)>) {
+    fn take(&self, rx: &mut Rx, head: u16, len: u32, frames: &mut Vec<(Payload, vnet::Header)>) {
         let Some(mut buffer) = rx.buffers.get_mut(usize::from(head)).and_then(Option::take) else {
             return self.count(Count::ReceiveError);
         };
@@ -435,56 +527,56 @@ impl Net {
         // SAFETY: the device says that it wrote that many bytes, and it is
         // trusted with all of memory.
         unsafe { buffer.wrote(len) };
-        if let Some(merge) = &mut rx.merge {
-            if buffer.len() > merge.frame.room() {
-                rx.merge = None;
-                return self.count(Count::ReceiveError);
-            }
-            merge.frame.extend(&buffer);
-            merge.left -= 1;
-            if merge.left > 0 {
-                return;
-            }
-            let merge = rx.merge.take().expect("a merge in progress");
-            if merge.frame.len() > self.max_frame {
-                return self.count(Count::ReceiveError);
-            }
-            frames.push((merge.frame.freeze(), merge.offload));
+        let (mut merge, skip) = match rx.merge.take() {
+            Some(merge) => (merge, 0),
+            None => match self.start(&buffer) {
+                Some(merge) => (merge, NET_HEADER),
+                None => return self.count(Count::ReceiveError),
+            },
+        };
+        merge.add(rx, buffer, skip);
+        if merge.left > 0 {
+            rx.merge = Some(merge);
             return;
         }
-        if len < NET_HEADER + ethernet::HEADER {
+        let frame = match merge.whole {
+            Some(whole) => Payload::from_bytes(whole.freeze()),
+            None => merge.pieces,
+        };
+        if merge.is_lost || frame.len() > self.max_frame {
             return self.count(Count::ReceiveError);
+        }
+        rx.saw(frame.len());
+        frames.push((frame, merge.offload));
+    }
+
+    /// What a frame is made of whose first buffer is `buffer`.
+    fn start(&self, buffer: &Buffer) -> Option<Merge> {
+        let header = buffer.first_chunk()?;
+        if buffer.len() < NET_HEADER + ethernet::HEADER {
+            return None;
         }
         // The device checked the transport checksum, or the frame comes
         // from this host with the checksum left for a card to finish.
-        let offload = match buffer.first_chunk() {
-            Some(header) if self.features & F_GUEST_CSUM != 0 => vnet::Header::parse(header),
-            _ => vnet::Header::default(),
+        let offload = match self.features & F_GUEST_CSUM != 0 {
+            true => vnet::Header::parse(header),
+            false => vnet::Header::default(),
         };
-        let buffers = match self.features & F_MRG_RXBUF != 0 {
+        let left = match self.features & F_MRG_RXBUF != 0 {
             true => u16::from_le_bytes([buffer[10], buffer[11]]),
             false => 1,
         };
-        let most = self.max_frame.div_ceil(self.buffer_size - NET_HEADER) + 1;
-        if buffers == 0 || usize::from(buffers) > most {
-            return self.count(Count::ReceiveError);
+        if left == 0 {
+            return None;
         }
-        if buffers > 1 {
-            let mut frame = Buffer::new(usize::from(buffers) * self.buffer_size);
-            frame.extend(&buffer[NET_HEADER..]);
-            rx.merge = Some(Merge {
-                frame,
-                left: buffers - 1,
-                offload,
-            });
-            return;
-        }
-        if len - NET_HEADER > self.max_frame {
-            return self.count(Count::ReceiveError);
-        }
-        let mut frame = buffer.freeze();
-        frame.advance(NET_HEADER);
-        frames.push((frame, offload));
+        let whole = (usize::from(left) > PIECES).then(|| Buffer::try_new(self.max_frame));
+        Some(Merge {
+            pieces: Payload::new(),
+            is_lost: matches!(whole, Some(None)),
+            whole: whole.flatten(),
+            left,
+            offload,
+        })
     }
 
     /// Takes up to `budget` frames off the receive queue of `pair` and
@@ -512,7 +604,7 @@ impl Net {
                 if taken >= usize::from(rx.wanted / 2) {
                     rx.wanted = (rx.wanted * 2).min(rx.queue.ring.size());
                 }
-                // Without a buffer there no interrupt would come.
+                // Without buffers there no interrupt would come.
                 let receives = self.refill(&mut rx);
                 if taken == 0 && !receives {
                     return true;
