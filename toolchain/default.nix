@@ -16,6 +16,10 @@ let
     patch -p1 --fuzz=0 < ${./os.patch}
     # Build the same crates as Rust's distribution, offline from rust-src.
     export RUSTFLAGS='-Zunstable-options -Zforce-unstable-if-unmarked -Cembed-bitcode=yes -Aexplicit_builtin_cfgs_in_flags --cfg target_os="linux"'
+    # The directory of the build is another one each time. With its name in the
+    # crates, what was compiled against one build would not fit the next.
+    commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
+    RUSTFLAGS+=" --remap-path-prefix=''${PWD%/library}=/rustc/$commit"
     # std's build script expects a single OS name.
     cargo -Ztarget-applies-to-host -Zhost-config --config 'host.runner=["env","CARGO_CFG_TARGET_OS=linux"]' \
       build --frozen --release -j "$NIX_BUILD_CORES" -p sysroot --features backtrace \
