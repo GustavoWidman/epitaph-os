@@ -193,7 +193,9 @@ impl Image {
 
     /// The memory of its machine, as QEMU's `-m` takes it. The nix image
     /// holds its store twice while booting: once as the archive and once
-    /// unpacked. The disk image caches what it reads of its disk.
+    /// unpacked. The disk image caches what it reads of its disk. Linux
+    /// gives what it unpacks half of the memory beside the archive, and the
+    /// user tests take some 140 MiB.
     pub(crate) fn memory(self) -> String {
         match self {
             Self::Nix
@@ -208,6 +210,7 @@ impl Image {
             | Self::Debug
             | Self::Nixos
             | Self::NixosSystemd => "2G".to_string(),
+            Self::User => "1G".to_string(),
             Self::Pressure => format!("{PRESSURE_MEMORY_MIB}M"),
             _ => DEFAULT_MEMORY.to_string(),
         }
