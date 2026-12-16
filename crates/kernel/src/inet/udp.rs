@@ -454,7 +454,7 @@ impl UdpSocket {
         let route = Route {
             src: src.ip(),
             dst: dst.ip(),
-            ttl: options.ttl,
+            ttl: options.ttl_to(dst.ip()),
             tos: options.tos,
             dont_fragment,
             offload: true,

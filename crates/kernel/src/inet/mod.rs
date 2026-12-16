@@ -117,6 +117,8 @@ pub struct Common {
     pub send_timeout: Option<Duration>,
     pub tos: u8,
     pub ttl: u8,
+    /// `IP_MULTICAST_TTL` and `IPV6_MULTICAST_HOPS`
+    pub multicast_ttl: u8,
     pub keepalive: bool,
     pub broadcast: bool,
     /// `SO_NO_CHECK`: UDP over IPv4 sends no checksums.
@@ -245,6 +247,7 @@ impl Asked {
     pub fn over(&self, mut options: Common) -> Common {
         options.device = self.device.unwrap_or(options.device);
         options.ttl = self.ttl.unwrap_or(options.ttl);
+        options.multicast_ttl = self.ttl.unwrap_or(options.multicast_ttl);
         options.tos = self.tos.unwrap_or(options.tos);
         options.mark = self.mark.unwrap_or(options.mark);
         options
@@ -263,6 +266,7 @@ impl Default for Common {
             send_timeout: None,
             tos: 0,
             ttl: DEFAULT_TTL,
+            multicast_ttl: 1,
             keepalive: false,
             broadcast: false,
             no_check: false,
@@ -283,11 +287,22 @@ impl Common {
     /// What sends the socket's packets along `path`.
     pub fn sender(&self, path: &Path) -> Sender {
         Sender {
-            device: self.device,
+            device: match self.device {
+                0 => path.device,
+                device => device,
+            },
             mark: self.mark,
             owner: Some(self.owner),
             local: path.local,
             own_mtu: self.discover >= Discover::Probe,
+        }
+    }
+
+    /// How many hops a packet to `dst` may take.
+    pub fn ttl_to(&self, dst: IpAddr) -> u8 {
+        match dst.is_multicast() {
+            true => self.multicast_ttl,
+            false => self.ttl,
         }
     }
 
@@ -435,6 +450,9 @@ pub struct Path {
     pub local: Option<u64>,
     /// The destination is a broadcast address.
     pub broadcast: bool,
+    /// The interface that what goes to a group or to everybody leaves by,
+    /// which the address of its sender may have chosen; zero for the rest.
+    pub device: u32,
     /// The address to send from, unless the socket has its own.
     source: Option<IpAddr>,
 }
@@ -482,6 +500,10 @@ pub fn path(net: &Net, mut flow: Flow) -> Result<Path, Errno> {
         advmss,
         local: path.is_local().then_some(config.generation),
         broadcast: path.kind == RouteKind::Broadcast,
+        device: match path.kind {
+            RouteKind::Broadcast | RouteKind::Multicast => path.oif,
+            _ => 0,
+        },
         source: config.source_along(&path, flow.dst),
     })
 }

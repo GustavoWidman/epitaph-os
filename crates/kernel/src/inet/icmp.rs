@@ -777,7 +777,7 @@ impl RawSocket {
         let route = Route {
             src,
             dst,
-            ttl: options.ttl,
+            ttl: options.ttl_to(dst),
             tos: options.tos,
             dont_fragment: whole,
             offload: false,

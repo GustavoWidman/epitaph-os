@@ -599,20 +599,22 @@ pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer>
         }
         config.path(&flow).map_err(inet::unroutable)?
     };
-    let Found { route, .. } = config.find(&flow).map_err(inet::unroutable)?;
+    // There is none when the interface is all that says where it goes.
+    let route = config.find(&flow).map(|found| found.route);
     let mut writer = Writer::new(usize::MAX);
     let header = with(reply, kind::NEW_ROUTE);
     if body.flags & FIB_MATCH != 0 {
+        let route = route.map_err(inet::unroutable)?;
         message(&mut writer, header, &config, route);
         return Ok(Answer::Reply(writer.into_bytes()));
     }
+    let route = route.ok();
     let source = src
         .filter(|_| iif == 0)
         .or_else(|| config.source_along(&path, dst));
-    let table = if v6 || body.flags & LOOKUP_TABLE != 0 {
-        route.table
-    } else {
-        table::MAIN
+    let table = match route {
+        Some(route) if v6 || body.flags & LOOKUP_TABLE != 0 => route.table,
+        _ => table::MAIN,
     };
     let answer = RouteBody {
         family: body.family,
@@ -620,12 +622,13 @@ pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer>
         src_len: if src.is_some() { width(v6) } else { 0 },
         tos: flow.tos,
         table: table_byte(table),
-        protocol: if v6 { route.protocol } else { 0 },
+        protocol: route.filter(|_| v6).map_or(0, |route| route.protocol),
         scope: scope::UNIVERSE,
         kind: path.kind.rtm(),
         flags: if v6 { 0 } else { CLONED },
     };
-    let timed = config.timed_routes.iter().find(|(timed, _)| timed == route);
+    let mut timed = config.timed_routes.iter();
+    let timed = timed.find(|(timed, _)| Some(timed) == route);
     let ends = timed.and_then(|&(_, at)| at);
     writer.message(header, &answer, |out| {
         out.u32(rta::TABLE, table);
@@ -638,14 +641,16 @@ pub(super) fn get(net: &Net, request: &Message, reply: Header) -> Result<Answer>
             out.ip(rta::PREFSRC, source);
         }
         gateway(out, v6, path.gateway);
-        metrics(out, route.metrics());
+        if let Some(route) = route {
+            metrics(out, route.metrics());
+        }
         if mark != 0 {
             out.u32(rta::MARK, mark);
         }
         if iif != 0 {
             out.u32(rta::IIF, iif);
         }
-        if v6 {
+        if let Some(route) = route.filter(|_| v6) {
             out.u32(rta::PRIORITY, route.metric);
         }
         cacheinfo(out, ends, None);

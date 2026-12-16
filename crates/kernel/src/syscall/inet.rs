@@ -698,7 +698,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IP_TRANSPARENT => int(options.transparent.into()),
             IP_MTU_DISCOVER => int(options.discover as i64),
             IP_RECVERR | IP_HDRINCL | IP_BIND_ADDRESS_NO_PORT => int(0),
-            IP_MULTICAST_TTL | IP_MULTICAST_LOOP => int(1),
+            IP_MULTICAST_TTL => int(options.multicast_ttl.into()),
+            IP_MULTICAST_LOOP => int(1),
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_IPV6, _) if socket.family() == Family::V6 => match name {
@@ -706,7 +707,8 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_UNICAST_HOPS => int(options.ttl.into()),
             IPV6_TCLASS => int(options.tos.into()),
             IPV6_MTU => path_mtu(&socket)?,
-            IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP => int(1),
+            IPV6_MULTICAST_HOPS => int(options.multicast_ttl.into()),
+            IPV6_MULTICAST_LOOP => int(1),
             IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
                 int(options.tells.has(told_by(level, name)).into())
             }
@@ -1003,6 +1005,16 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     };
                     set_common(&socket, |options| options.ttl = ttl);
                 }
+                IP_MULTICAST_TTL => {
+                    if matches!(socket, Socket::Tcp(_)) {
+                        return Err(Errno::EINVAL);
+                    }
+                    let ttl = match number()? {
+                        -1 => 1,
+                        ttl => u8::try_from(ttl).map_err(|_| Errno::EINVAL)?,
+                    };
+                    set_common(&socket, |options| options.multicast_ttl = ttl);
+                }
                 IP_PKTINFO | IP_RECVTTL | IP_RECVTOS => {
                     let on = flag()?;
                     let tells = told_by(level, name);
@@ -1020,7 +1032,6 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 IP_RECVERR
                 | IP_HDRINCL
                 | IP_BIND_ADDRESS_NO_PORT
-                | IP_MULTICAST_TTL
                 | IP_MULTICAST_LOOP
                 | IP_MULTICAST_IF
                 | IP_ADD_MEMBERSHIP
@@ -1049,8 +1060,18 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 let class = if class == -1 { 0 } else { class as u8 };
                 set_common(&socket, |options| options.tos = class);
             }
-            IPV6_MULTICAST_IF | IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP | IPV6_JOIN_GROUP
-            | IPV6_LEAVE_GROUP | IPV6_RECVERR => {}
+            IPV6_MULTICAST_HOPS => {
+                if matches!(socket, Socket::Tcp(_)) {
+                    return Err(Errno::ENOPROTOOPT);
+                }
+                let hops = match read_int(value, length)? {
+                    -1 => 1,
+                    hops => u8::try_from(hops).map_err(|_| Errno::EINVAL)?,
+                };
+                set_common(&socket, |options| options.multicast_ttl = hops);
+            }
+            IPV6_MULTICAST_IF | IPV6_MULTICAST_LOOP | IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP
+            | IPV6_RECVERR => {}
             IPV6_MTU_DISCOVER => set_discover(&socket, value, length)?,
             IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
                 let on = flag()?;
