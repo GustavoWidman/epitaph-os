@@ -69,7 +69,11 @@ behind that sit the pieces a linux program expects to find:
 - **namespaces**: mount, user, pid, network, uts, ipc, cgroup and time, with propagation, id maps,
   id-mapped mounts and `veth` pairs. `unshare`, `bubblewrap` and `iproute2` run unmodified.
 - **containers**: `crun`, `runc` and `podman` from nixpkgs run them, as root and rootless, on the overlay
-  driver, with limits, seccomp profiles, device filters, `exec`, volumes and `podman build`.
+  driver, with limits, seccomp profiles, device filters, `exec`, volumes and `podman build`. podman's
+  default network works too: containers find each other by name, get out through nat and publish ports.
+- **a firewall**: nftables with sets, maps, connection tracking and nat, for each network namespace.
+  `nft`, `iptables` and `conntrack` from nixpkgs run unmodified and list their rules as linux does,
+  and the nixos firewall runs on either backend.
 - **event loops** get `epoll`, `poll`, `select`, `eventfd`, `timerfd`, `signalfd`, posix timers, pipes and unix
   sockets with descriptor passing. python's asyncio runs on them unmodified.
 - **asynchronous i/o** through `io_uring` and linux's older aio. what can finish at once does so in
@@ -225,10 +229,11 @@ add each kind of test.
 
 - **the network has only met qemu's.** qemu's user network offers one queue and no checksum or
   segmentation offload, so the driver's code for those has never seen a device. there is no
-  firewall, no nat and no duplicate address detection, so a container reaches what has a route
-  back to it and no further, and podman wants `--network none` or `host`. bridges don't speak
-  spanning tree, so a loop of them is a loop, and ipv6 datagrams larger than the mtu get
-  `EMSGSIZE` instead of fragments.
+  duplicate address detection. bridges don't speak spanning tree, so a loop of them is a loop,
+  and ipv6 datagrams larger than the mtu get `EMSGSIZE` instead of fragments.
+- **the firewall reads ip and nothing else.** rules for frames on a bridge, arp and single
+  devices are refused, and so are flowtables, ipset and the `recent` match. `docs/architecture.md`
+  has the whole list.
 - **ext4 writes need 4 KiB blocks.** a filesystem with smaller blocks mounts read-only, and
   quota, `meta_bg`, encryption, verity and casefold are refused. the journal runs in ordered mode
   only.
@@ -275,6 +280,7 @@ add each kind of test.
 │   ├── scsi/          # scsi disk commands and the answers to them
 │   ├── nvme/          # nvme queue pairs, commands and identify data
 │   ├── net/           # tcp/ip as pure state machines, tested over simulated lossy links
+│   ├── filter/        # nftables, iptables' extensions, connection tracking and nat
 │   ├── cpio/          # the initramfs format
 │   ├── unit/          # systemd's unit files and the state machine that runs them, without i/o
 │   └── xtask/         # images, qemu, the test runner and the abi generator
