@@ -33,7 +33,8 @@ const DIR: &str = "/tmp/ptrace-storm-cores";
 const TRACER: &str = "storm-tracer";
 const SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
 const CORE_PIPE_LIMIT: &str = "/proc/sys/kernel/core_pipe_limit";
-/// How many processes and threads a family makes in a round.
+/// How many processes and threads a family makes in a round, before those
+/// of the programs it starts.
 const BIRTHS: u64 = 60;
 
 /// How often things happened, all rounds together.
@@ -114,17 +115,25 @@ impl Random {
 
 extern "C" fn handle(_: c_int) {}
 
+/// Starts the program anew, with a share of the births that are left: if
+/// each had as many as the one before it, there would be more and more of
+/// them, and on a slow machine faster than they are put down.
+fn live_anew(random: &mut Random, births: &AtomicU64) {
+    let left = BIRTHS.saturating_sub(births.load(Ordering::Relaxed)) / 4;
+    run(PROGRAM, &format!("live {} {left}", random.next()));
+}
+
 fn nap(random: &mut Random) {
     thread::sleep(Duration::from_micros(random.below(2000)));
 }
 
-fn run(program: &str, argument: &str) -> i32 {
+fn run(program: &str, argument: &str) {
     note(Tally::PROGRAMS);
     let (program, argument) = (text(program), text(argument));
     let argv = [at(&program), at(&argument), 0];
     let envp = [0u64];
     let args = [at(&program), argv.as_ptr() as u64, envp.as_ptr() as u64];
-    call(Sys::execve, args).unwrap_err()
+    let _ = call(Sys::execve, args);
 }
 
 /// What every process and thread here calls itself by way of its user.
@@ -196,13 +205,13 @@ fn live(mut random: Random, births: &'static AtomicU64) -> c_int {
                 const CLONE_VFORK: u64 = 0x4000;
                 let flags = CLONE_VFORK | sys::SIGCHLD as u64;
                 if call(Sys::clone, [flags, 0, 0, 0, 0]) == Ok(0) {
-                    let _ = run(PROGRAM, &format!("live {}", random.next()));
+                    live_anew(&mut random, births);
                     // SAFETY: as above.
                     unsafe { sys::_exit(1) }
                 }
             }
             5 if born() => {
-                let _ = run(PROGRAM, &format!("live {}", random.next()));
+                live_anew(&mut random, births);
             }
             6 => {
                 let signals = [sys::SIGUSR1, SIGSTOP, SIGTSTP, SIGCONT, SIGTRAP, 40];
@@ -616,10 +625,12 @@ fn main() {
         }
         return;
     }
-    if let Some(seed) = arguments.get(1).and_then(|text| text.strip_prefix("live ")) {
+    if let Some(given) = arguments.get(1).and_then(|text| text.strip_prefix("live ")) {
+        let mut given = given.split(' ').map_while(|number| number.parse().ok());
+        let (seed, left) = (given.next().unwrap_or(1), given.next().unwrap_or(0));
         let births: &'static [AtomicU64; 1] = shared();
-        births[0].store(BIRTHS - 10, Ordering::Relaxed);
-        std::process::exit(live(Random(seed.parse().unwrap_or(1) | 1), &births[0]));
+        births[0].store(BIRTHS.saturating_sub(left), Ordering::Relaxed);
+        std::process::exit(live(Random(seed | 1), &births[0]));
     }
     let mut seed = STORM_SEED;
     if seed == 0 {
