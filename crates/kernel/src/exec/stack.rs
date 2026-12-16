@@ -20,11 +20,6 @@ use crate::{
     random, time,
 };
 
-/// The `AT_HWCAP` bits of this CPU, which `/proc/cpuinfo` names too.
-pub fn hwcap() -> u64 {
-    hwcap::hwcap()
-}
-
 /// The free part of a stack that is there before anything needs it.
 const SPARE: u64 = 128 << 10;
 /// More than everything on it takes but for the strings and the pointers to
@@ -77,8 +72,12 @@ pub(super) fn build(
     let random_bytes = stack.push(&random_bytes)?;
 
     let credentials = args.credentials;
+    #[cfg(target_arch = "aarch64")]
+    let [hwcap, hwcap2, hwcap3] = crate::arch::aarch64::features::hwcaps();
+    #[cfg(target_arch = "x86_64")]
+    let (hwcap, hwcap2) = (hwcap::hwcap(), hwcap::hwcap2());
     let mut auxv = Vec::from([
-        (AuxType::AT_HWCAP, hwcap::hwcap()),
+        (AuxType::AT_HWCAP, hwcap),
         (AuxType::AT_PAGESZ, PAGE_SIZE as u64),
         (AuxType::AT_CLKTCK, time::USER_HZ),
         (AuxType::AT_PHDR, program.phdr.as_u64()),
@@ -96,7 +95,9 @@ pub(super) fn build(
         (AuxType::AT_EGID, credentials.egid.into()),
         (AuxType::AT_SECURE, credentials.secure.into()),
         (AuxType::AT_RANDOM, random_bytes),
-        (AuxType::AT_HWCAP2, hwcap::hwcap2()),
+        (AuxType::AT_HWCAP2, hwcap2),
+        #[cfg(target_arch = "aarch64")]
+        (AuxType::AT_HWCAP3, hwcap3),
         (AuxType::AT_EXECFN, execfn),
         (AuxType::AT_PLATFORM, platform),
         (AuxType::AT_RSEQ_FEATURE_SIZE, Rseq::FEATURES as u64),
@@ -186,74 +187,6 @@ mod hwcap {
 
     /// The `HWCAP2` bits name kernel-enabled features, `FSGSBASE` and
     /// `MWAIT` from ring 3, neither of which this kernel enables.
-    pub(super) fn hwcap2() -> u64 {
-        0
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-mod hwcap {
-    use core::arch::asm;
-
-    const FP: u64 = 1 << 0;
-    const ASIMD: u64 = 1 << 1;
-    const AES: u64 = 1 << 3;
-    const PMULL: u64 = 1 << 4;
-    const SHA1: u64 = 1 << 5;
-    const SHA2: u64 = 1 << 6;
-    const CRC32: u64 = 1 << 7;
-    const ATOMICS: u64 = 1 << 8;
-    const FPHP: u64 = 1 << 9;
-    const ASIMDHP: u64 = 1 << 10;
-    /// Programs may read the ID registers.
-    const CPUID: u64 = 1 << 11;
-
-    /// The `HWCAP` bits the ID registers support, as Linux derives them.
-    pub(super) fn hwcap() -> u64 {
-        let (pfr0, isar0): (u64, u64);
-        unsafe {
-            asm!(
-                "mrs {}, id_aa64pfr0_el1",
-                "mrs {}, id_aa64isar0_el1",
-                out(reg) pfr0,
-                out(reg) isar0,
-                options(nomem, nostack, preserves_flags)
-            )
-        };
-        let field = |register: u64, shift: u32| (register >> shift) & 0xf;
-        let mut caps = CPUID;
-        // FP and AdvSIMD read 0xf when absent and 1 when half precision is
-        // there as well.
-        match field(pfr0, 16) {
-            0 => caps |= FP,
-            1 => caps |= FP | FPHP,
-            _ => {}
-        }
-        match field(pfr0, 20) {
-            0 => caps |= ASIMD,
-            1 => caps |= ASIMD | ASIMDHP,
-            _ => {}
-        }
-        match field(isar0, 4) {
-            1 => caps |= AES,
-            2.. => caps |= AES | PMULL,
-            _ => {}
-        }
-        if field(isar0, 8) >= 1 {
-            caps |= SHA1;
-        }
-        if field(isar0, 12) >= 1 {
-            caps |= SHA2;
-        }
-        if field(isar0, 16) >= 1 {
-            caps |= CRC32;
-        }
-        if field(isar0, 20) >= 2 {
-            caps |= ATOMICS;
-        }
-        caps
-    }
-
     pub(super) fn hwcap2() -> u64 {
         0
     }
