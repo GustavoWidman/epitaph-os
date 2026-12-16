@@ -1,5 +1,5 @@
 //! The guest side of xtask's crash tests. On a disk without `/crash` it
-//! writes there until xtask kills the machine, one of four workloads the
+//! writes there until xtask kills the machine, one of five workloads the
 //! second argument names. `mixed` makes new files, overwrites, appends,
 //! truncates, renames and removals, some of them made durable with `fsync`
 //! of the file and its directory, or written through an `O_SYNC` or
@@ -128,6 +128,7 @@ fn write(rng: &mut Rng, console: &mut File, workload: &str, kernel: &str) {
     sync_dir("/");
     say(console, "crash: ready");
     match workload {
+        "loop" => loop_writes(rng, console),
         "mixed" => mixed(rng, console, kernel == "linux"),
         "journal" => journal(rng, console),
         "datasync" => datasync(rng, console),
@@ -555,6 +556,44 @@ fn check(console: &mut File) {
     say(console, "crash: checked");
 }
 
+/// Both boots mount the same file. Only the first makes a filesystem in
+/// it. No sync of the outer filesystem follows the inner file's fsync.
+fn loop_mount() {
+    let run = |tool: &str, args: &[&str]| {
+        let result = std::process::Command::new(format!("/nix/profile/bin/{tool}"))
+            .args(args)
+            .status();
+        if !must(result, tool).success() {
+            cases::fail(format!("{tool} failed"));
+        }
+    };
+    let image = "/crash.img";
+    if !std::path::Path::new(image).exists() {
+        must(fs::create_dir(ROOT), "creating the mount point");
+        run("truncate", &["-s", "128M", image]);
+        run("mkfs.ext4", &["-q", "-F", "-b", "4096", image]);
+        sync_dir("/");
+    }
+    run("mount", &["-t", "ext4", "-o", "loop", image, ROOT]);
+}
+
+/// Writes a page at a time, each to a file whose name is durable already.
+fn loop_writes(rng: &mut Rng, console: &mut File) {
+    let start = Instant::now();
+    for index in 0..16_384 {
+        let path = format!("{ROOT}/f{index}");
+        let file = must(File::create(&path), "creating the file");
+        synced_empty(&path);
+        let data = rng.bytes(PAGE);
+        must(file.write_all_at(&data, 0), "writing the page");
+        must(file.sync_all(), "fsync on the inner filesystem");
+        say_synced(console, &path, &data);
+        if start.elapsed() >= WRITING {
+            break;
+        }
+    }
+}
+
 fn main() {
     let seed = std::env::args()
         .nth(1)
@@ -563,6 +602,9 @@ fn main() {
     let workload = std::env::args().nth(2).unwrap_or_else(|| "mixed".into());
     let kernel = std::env::args().nth(3).unwrap_or_else(|| "epitaph".into());
     let mut console = console();
+    if workload == "loop" {
+        loop_mount();
+    }
     if fs::metadata(format!("{ROOT}/started")).is_ok() {
         check(&mut console);
     } else {

@@ -75,6 +75,14 @@ impl Target {
         }
     }
 
+    /// The programs of the disk tests, including the filesystem tools.
+    pub(crate) fn disk_env(self) -> &'static str {
+        match self {
+            Self::X86_64 => "EPITAPH_DISK_X86_64",
+            Self::Aarch64 => "EPITAPH_DISK_AARCH64",
+        }
+    }
+
     /// The variable that lists what the store image's disk holds.
     pub(crate) fn store_programs_env(self) -> &'static str {
         match self {
