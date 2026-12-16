@@ -53,6 +53,9 @@ pub(crate) struct Card {
     /// The host port on 127.0.0.1 of the DNS server that the guest reaches
     /// at [`DNS_SERVER`] port 53.
     pub(crate) dns: Option<u16>,
+    /// The guest gets its address and reaches nothing: not the host, and not
+    /// the world.
+    pub(crate) isolated: bool,
 }
 
 impl Card {
@@ -62,6 +65,9 @@ impl Card {
     /// more, and no checksum or segmentation offloads either.
     pub(crate) fn args(&self) -> Vec<String> {
         let mut netdev = "user,id=net0".to_string();
+        if self.isolated {
+            netdev.push_str(",restrict=on");
+        }
         if let Some(port) = self.hostfwd {
             let _ = write!(netdev, ",hostfwd=tcp:127.0.0.1:{port}-:{GUEST_PORT}");
         }
