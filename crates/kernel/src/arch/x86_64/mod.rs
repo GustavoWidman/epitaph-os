@@ -11,6 +11,7 @@ mod context;
 mod cpu;
 mod debug;
 mod exception;
+mod fpu;
 mod gdt;
 mod idt;
 mod kvm;

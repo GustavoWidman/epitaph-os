@@ -8,22 +8,18 @@ use abi::{
     x86_64::{self as layout, UserRegs},
     Errno, Pod, Siginfo, Signal,
 };
-use ptrace::x86_64::{
-    checked, from_xsave_image, with_word, word, xsave_image, DebugCause, DebugRegisters, UserWord,
-    FXSAVE_SIZE, XSAVE_SIZE,
+use ptrace::{
+    x86_64::{checked, with_word, word, DebugCause, DebugRegisters, UserWord},
+    xsave::{self, FXSAVE_SIZE, SSE, X87},
 };
 
 use super::{
-    cpu,
-    signal::mxcsr_mask,
+    fpu::{self, Area},
     user::{TrapFrame, RFLAGS_RF},
     X86_64,
 };
 use crate::{
-    arch::contract::{
-        debug::{Debug, Registers, Request, Shape},
-        user::User,
-    },
+    arch::contract::debug::{Debug, Registers, Request, Shape},
     mm::USER_END,
     process::{
         signal::{self, TRAP_BRKPT, TRAP_HWBKPT, TRAP_TRACE},
@@ -31,12 +27,8 @@ use crate::{
     },
 };
 
-/// ECX of CPUID leaf 1.
-const CPUID_XSAVE: u32 = 1 << 26;
 /// DR6 when nothing has happened.
 const DR6_CLEAR: u64 = 0xffff_0ff0;
-/// Where the control word and status of the SSE unit are in an FXSAVE image.
-const MXCSR: usize = 24;
 
 impl Debug for X86_64 {
     type Breakpoints = DebugRegisters;
@@ -82,7 +74,7 @@ impl Debug for X86_64 {
         let size = match note {
             NoteType::NT_PRSTATUS => size_of::<UserRegs>(),
             NoteType::NT_PRFPREG => FXSAVE_SIZE,
-            NoteType::NT_X86_XSTATE if cpu::feature_ecx() & CPUID_XSAVE != 0 => XSAVE_SIZE,
+            NoteType::NT_X86_XSTATE => fpu::layout()?.size(),
             _ => return None,
         };
         Some(Shape { unit: 8, size })
@@ -93,9 +85,10 @@ impl Debug for X86_64 {
         registers: &Registers<X86_64>,
         _breakpoints: &DebugRegisters,
     ) -> Vec<u8> {
-        match note {
-            NoteType::NT_PRFPREG => registers.context.fxsave.to_vec(),
-            NoteType::NT_X86_XSTATE => xsave_image(&registers.context.fxsave).to_vec(),
+        let saved = registers.context.registers.bytes();
+        match (note, fpu::layout()) {
+            (NoteType::NT_PRFPREG, _) => saved[..FXSAVE_SIZE].to_vec(),
+            (NoteType::NT_X86_XSTATE, Some(layout)) => layout.read(saved),
             _ => general(registers).as_bytes().to_vec(),
         }
     }
@@ -106,11 +99,22 @@ impl Debug for X86_64 {
         _breakpoints: &mut DebugRegisters,
         bytes: &[u8],
     ) -> Result<(), Errno> {
-        let fxsave = match note {
-            NoteType::NT_PRFPREG => bytes.try_into().map_err(|_| Errno::EINVAL)?,
-            NoteType::NT_X86_XSTATE => {
-                let image = bytes.try_into().map_err(|_| Errno::EFAULT)?;
-                from_xsave_image(image, &X86_64::new_user_context().fxsave)?
+        match (note, fpu::layout()) {
+            (NoteType::NT_PRFPREG, _) => {
+                if bytes.len() != FXSAVE_SIZE || !xsave::is_mxcsr(bytes, fpu::mxcsr_mask()) {
+                    return Err(Errno::EINVAL);
+                }
+                let saved = registers.context.registers.bytes_mut();
+                saved[..FXSAVE_SIZE].copy_from_slice(bytes);
+                xsave::set_features(saved, xsave::features_of(saved) | X87 | SSE);
+            }
+            (NoteType::NT_X86_XSTATE, Some(layout)) => {
+                if bytes.len() != layout.size() {
+                    return Err(Errno::EFAULT);
+                }
+                let mut fresh = Area::new();
+                layout.write(bytes, fresh.bytes_mut(), fpu::mxcsr_mask())?;
+                registers.context.registers = fresh;
             }
             _ => {
                 let old = general(registers);
@@ -118,14 +122,8 @@ impl Debug for X86_64 {
                 whole[..bytes.len()].copy_from_slice(bytes);
                 let new = UserRegs::read_from(&whole).expect("as many bytes");
                 set_general(registers, &checked(&old, &new, USER_END)?);
-                return Ok(());
             }
-        };
-        let mxcsr = u32::read_from(&fxsave[MXCSR..]).expect("4 bytes");
-        if mxcsr & !mxcsr_mask() != 0 {
-            return Err(Errno::EINVAL);
         }
-        registers.context.fxsave = fxsave;
         Ok(())
     }
 

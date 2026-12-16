@@ -27,6 +27,16 @@ use crate::{
 
 pub(super) const ARCH_SET_FS: u32 = 0x1002;
 pub(super) const ARCH_GET_FS: u32 = 0x1003;
+/// What tells which registers there are, and which of those a program may use
+/// itself or in a virtual machine.
+const ARCH_GET_XCOMP_SUPP: u32 = 0x1021;
+const ARCH_GET_XCOMP_PERM: u32 = 0x1022;
+const ARCH_GET_XCOMP_GUEST_PERM: u32 = 0x1024;
+/// What asks for large ones, of which AMX has the only ones.
+const ARCH_REQ_XCOMP_PERM: u32 = 0x1023;
+const ARCH_REQ_XCOMP_GUEST_PERM: u32 = 0x1025;
+/// `XFEATURE_MAX`: no registers have this number or a larger one.
+const MOST_FEATURES: u64 = 20;
 const ROBUST_LIST_HEAD_SIZE: u64 = size_of::<RobustListHead>() as u64;
 /// The most that the arguments and the environment of `execve` may take,
 /// whatever the limit of the stack.
@@ -100,7 +110,8 @@ pub fn get_robust_list(tid: Pid, head: u64, len: u64) -> Result {
     Ok(0)
 }
 
-/// The `x86_64` TLS calls. An `aarch64` program sets `TPIDR_EL0` itself.
+/// The `x86_64` calls about registers. An `aarch64` program sets its TLS
+/// pointer, `TPIDR_EL0`, itself.
 pub fn arch_prctl(code: u32, address: u64) -> Result {
     match code {
         ARCH_SET_FS if address >= USER_END => Err(Errno::EPERM),
@@ -111,6 +122,13 @@ pub fn arch_prctl(code: u32, address: u64) -> Result {
         ARCH_GET_FS => {
             uaccess::write(address, &CurrentArch::tls())?;
             Ok(0)
+        }
+        ARCH_GET_XCOMP_SUPP | ARCH_GET_XCOMP_PERM | ARCH_GET_XCOMP_GUEST_PERM => {
+            uaccess::write(address, &CurrentArch::register_features())?;
+            Ok(0)
+        }
+        ARCH_REQ_XCOMP_PERM | ARCH_REQ_XCOMP_GUEST_PERM if address < MOST_FEATURES => {
+            Err(Errno::EOPNOTSUPP)
         }
         _ => Err(Errno::EINVAL),
     }

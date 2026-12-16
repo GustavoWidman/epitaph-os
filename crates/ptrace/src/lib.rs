@@ -5,11 +5,14 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
 pub mod aarch64;
 mod restart;
 mod stop;
 mod syscall;
 pub mod x86_64;
+pub mod xsave;
 
 pub use self::restart::RestartCode;
 pub use self::stop::{event_of_clone, CallSide, Stop};

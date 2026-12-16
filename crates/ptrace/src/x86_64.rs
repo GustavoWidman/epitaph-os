@@ -91,58 +91,6 @@ pub fn checked(old: &UserRegs, new: &UserRegs, limit: u64) -> Result<UserRegs, E
     })
 }
 
-/// The size of an FXSAVE image, which `NT_PRFPREG` is.
-pub const FXSAVE_SIZE: usize = 512;
-/// The size of an XSAVE image of the x87 and SSE registers, which
-/// `NT_X86_XSTATE` is for a kernel that gives its programs no more.
-pub const XSAVE_SIZE: usize = 576;
-/// The x87 and SSE bits of `XCR0`.
-const FEATURES: u64 = 0b11;
-/// Where the kernel notes in the image which features it may have.
-const SOFTWARE_FEATURES: usize = 464;
-/// The word of the image's header that says which registers it holds, not
-/// counting those in their first state.
-const XSTATE_BV: usize = 512;
-
-/// The XSAVE image of the registers that `fxsave` holds.
-pub fn xsave_image(fxsave: &[u8; FXSAVE_SIZE]) -> [u8; XSAVE_SIZE] {
-    let mut image = [0; XSAVE_SIZE];
-    image[..FXSAVE_SIZE].copy_from_slice(fxsave);
-    image[SOFTWARE_FEATURES..FXSAVE_SIZE].fill(0);
-    for at in [SOFTWARE_FEATURES, XSTATE_BV] {
-        image[at..at + 8].copy_from_slice(&FEATURES.to_le_bytes());
-    }
-    image
-}
-
-/// The registers an XSAVE image holds. Those it leaves out are as a new
-/// program finds them, in `initial`. `EINVAL` for an image with registers
-/// the kernel has not enabled.
-pub fn from_xsave_image(
-    image: &[u8; XSAVE_SIZE],
-    initial: &[u8; FXSAVE_SIZE],
-) -> Result<[u8; FXSAVE_SIZE], Errno> {
-    let header = &image[XSTATE_BV..];
-    let present = u64::from_le_bytes(header[..8].try_into().expect("8 bytes"));
-    if present & !FEATURES != 0 || header[8..].iter().any(|&byte| byte != 0) {
-        return Err(Errno::EINVAL);
-    }
-    // MXCSR and its mask go with neither part alone.
-    let (control, vectors) = (24..32, 160..416);
-    let mut fxsave = *initial;
-    if present & 1 != 0 {
-        fxsave[..24].copy_from_slice(&image[..24]);
-        fxsave[32..160].copy_from_slice(&image[32..160]);
-    }
-    if present & 2 != 0 {
-        fxsave[vectors.clone()].copy_from_slice(&image[vectors]);
-    }
-    if present != 0 {
-        fxsave[control.clone()].copy_from_slice(&image[control]);
-    }
-    Ok(fxsave)
-}
-
 /// What bits a debugger sees set in DR6 whatever happened.
 const DR6_RESERVED: u64 = 0xffff_0ff0;
 /// What bits a debugger may not set in DR7.
@@ -327,25 +275,6 @@ mod tests {
         assert_eq!(word(&regs, 16), 0x1000);
         let changed = with_word(&regs, 10, 7);
         assert_eq!((changed.rax, changed.rip), (7, 0x1000));
-    }
-
-    #[test]
-    fn xsave_images_read_back() {
-        let mut fxsave = [0; FXSAVE_SIZE];
-        for (at, byte) in fxsave[..SOFTWARE_FEATURES - 48].iter_mut().enumerate() {
-            *byte = at as u8;
-        }
-        let initial = [0; FXSAVE_SIZE];
-        let image = xsave_image(&fxsave);
-        assert_eq!(image[464], 3);
-        assert_eq!(from_xsave_image(&image, &initial), Ok(fxsave));
-        let mut without = image;
-        without[512] = 1;
-        let x87 = from_xsave_image(&without, &initial).unwrap();
-        assert_eq!(x87[32..160], fxsave[32..160]);
-        assert_eq!(x87[160..416], initial[160..416]);
-        without[512] = 4;
-        assert_eq!(from_xsave_image(&without, &initial), Err(Errno::EINVAL));
     }
 
     #[test]

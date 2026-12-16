@@ -44,6 +44,18 @@ pub trait User {
     /// Nothing else touches `context` meanwhile.
     unsafe fn save_user_context(context: *mut Self::UserContext);
 
+    /// [`Self::save_user_context`], but it may leave out what `context` has
+    /// already.
+    ///
+    /// # Safety
+    ///
+    /// As for `save_user_context`. If `context`, or another that was in the
+    /// same memory, is what this CPU last loaded, nothing wrote to it since.
+    unsafe fn update_user_context(context: *mut Self::UserContext) {
+        // SAFETY: the caller's.
+        unsafe { Self::save_user_context(context) }
+    }
+
     /// Loads `context` into the CPU.
     ///
     /// # Safety
@@ -61,6 +73,14 @@ pub trait User {
 
     /// Sets the TLS base `context` restores.
     fn set_context_tls(context: &mut Self::UserContext, tls: u64);
+
+    /// Which registers programs have, as the bits of `XCR0`. Only `x86_64`
+    /// has calls that tell.
+    fn register_features() -> u64;
+
+    /// The size of a stack that a signal frame of this CPU fits on, which is
+    /// `AT_MINSIGSTKSZ`.
+    fn least_signal_stack() -> u64;
 
     /// Builds the process personality's signal frame for `delivery` on the
     /// user stack, saving `frame` and the running task's FPU and SIMD

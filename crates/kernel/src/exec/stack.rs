@@ -12,6 +12,7 @@ use super::{
     ExecArgs,
 };
 use crate::{
+    arch::{contract::user::User, CurrentArch},
     mm::{
         user::{page_ceil, AddressSpace, Backing, Placement, Protection, Sharing, Traits, VmaName},
         VirtAddr, PAGE_SIZE,
@@ -104,12 +105,7 @@ pub(super) fn build(
     if let Some(vdso) = stack.space.vdso() {
         auxv.push((AuxType::AT_SYSINFO_EHDR, vdso.as_u64()));
     }
-    if program.personality == Personality::LinuxAarch64 {
-        auxv.push((
-            AuxType::AT_MINSIGSTKSZ,
-            program.personality.min_sigstksz() as u64,
-        ));
-    }
+    auxv.push((AuxType::AT_MINSIGSTKSZ, CurrentArch::least_signal_stack()));
     auxv.push((AuxType::AT_NULL, 0));
 
     stack.space.image_mut().auxv = auxv
