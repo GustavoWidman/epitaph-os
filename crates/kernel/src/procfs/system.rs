@@ -15,7 +15,7 @@ use cred::{Capability, NsKind, OVERFLOW_ID};
 use filter::conntrack::settings::Setting;
 use vfs::inotify::LIMITS;
 
-use super::{conf, Entry, Table};
+use super::{conf, next_id::NextId, Entry, Table};
 #[cfg(feature = "profile")]
 use crate::profile;
 use crate::{
@@ -474,7 +474,10 @@ static SYS_KERNEL: Table = Table {
         ),
         ("keys", Entry::Dir(&SYS_KERNEL_KEYS)),
         ("modprobe", Entry::Control(modprobe, set_modprobe)),
-        ("msg_next_id", Entry::NextId(ipc::Object::Message)),
+        (
+            "msg_next_id",
+            Entry::NextId(NextId::Ipc(ipc::Object::Message)),
+        ),
         ("msgmax", Entry::Control(ipc::msgmax, ipc::set_msgmax)),
         ("msgmnb", Entry::Control(ipc::msgmnb, ipc::set_msgmnb)),
         ("msgmni", Entry::Control(ipc::msgmni, ipc::set_msgmni)),
@@ -486,6 +489,7 @@ static SYS_KERNEL: Table = Table {
         ("panic", Entry::Control(panic_timeout, set_panic_timeout)),
         // There is nothing that the kernel goes on after.
         ("panic_on_oops", Entry::Control(|| line(1), ignore)),
+        ("ns_last_pid", Entry::NextId(NextId::Pid)),
         ("pid_max", Entry::File(|| line(PID_MAX as u64))),
         ("printk", Entry::Control(printk, set_printk)),
         (
@@ -501,9 +505,15 @@ static SYS_KERNEL: Table = Table {
                 |text| set_limit(&layout::RANDOMIZE, text),
             ),
         ),
-        ("sem_next_id", Entry::NextId(ipc::Object::Semaphore)),
         ("sem", Entry::Control(ipc::sem_limits, ipc::set_sem_limits)),
-        ("shm_next_id", Entry::NextId(ipc::Object::Segment)),
+        (
+            "sem_next_id",
+            Entry::NextId(NextId::Ipc(ipc::Object::Semaphore)),
+        ),
+        (
+            "shm_next_id",
+            Entry::NextId(NextId::Ipc(ipc::Object::Segment)),
+        ),
         ("shmall", Entry::Control(ipc::shmall, ipc::set_shmall)),
         ("shmmax", Entry::Control(ipc::shmmax, ipc::set_shmmax)),
         ("shmmni", Entry::Control(ipc::shmmni, ipc::set_shmmni)),
@@ -841,13 +851,13 @@ fn uptime() -> String {
 }
 
 fn loadavg() -> String {
-    let (mut count, mut highest) = (0, 0);
-    process::for_each(|process| {
-        count += 1;
-        highest = highest.max(process.pid());
-    });
-    let last = process::current().process().pid_ns().last();
-    let last = last.unwrap_or(highest);
+    let mut count = 0;
+    process::for_each(|_| count += 1);
+    let last = process::current()
+        .process()
+        .pid_ns()
+        .last()
+        .unwrap_or_else(process::pid::last);
     format!("0.00 0.00 0.00 1/{count} {last}\n")
 }
 

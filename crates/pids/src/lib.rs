@@ -69,7 +69,7 @@ impl Numbers {
     /// no such or it is not the first one's, `EEXIST` if it is in use.
     pub fn enter(&mut self, id: Pid, wanted: Option<Pid>) -> Result<Pid, Errno> {
         if let Some(wanted) = wanted {
-            let is_first = self.next == REAPER;
+            let is_first = self.ids.is_empty();
             if !(1..MAX).contains(&wanted) || is_first && wanted != REAPER {
                 return Err(Errno::EINVAL);
             }
@@ -150,6 +150,11 @@ impl Numbers {
     /// The number given out last; 0 before the first.
     pub fn last(&self) -> Pid {
         self.next - 1
+    }
+
+    /// Has the next one get the first free number after `last`.
+    pub fn set_last(&mut self, last: Pid) {
+        self.next = last + 1;
     }
 
     /// Gives out no more numbers.

@@ -91,7 +91,7 @@ pub fn msg() -> String {
     text
 }
 
-/// The three independent choices for restoring System V objects.
+/// The kinds of objects, each with numbers of its own.
 #[derive(Clone, Copy)]
 pub enum Object {
     Message,
@@ -100,16 +100,17 @@ pub enum Object {
 }
 
 impl Object {
-    pub fn next_id(self) -> String {
+    /// The number that [`Object::request_id`] chose, until it is used.
+    pub fn next_id(self) -> Option<u32> {
         let ns = Namespace::current();
-        let id = match self {
+        match self {
             Self::Message => ns.msg.next_id(),
             Self::Semaphore => ns.sem.next_id(),
             Self::Segment => ns.shm.next_id(),
-        };
-        format!("{id}\n")
+        }
     }
 
+    /// Asks for the number `id` for the next object of the kind.
     pub fn request_id(self, id: u32) {
         let ns = Namespace::current();
         match self {
@@ -118,13 +119,6 @@ impl Object {
             Self::Segment => ns.shm.request_id(id),
         }
     }
-}
-
-pub fn may_restore() -> bool {
-    let ns = Namespace::current();
-    let cred = process::cred();
-    cred.capable_in(&ns.origin.owner, cred::Capability::CheckpointRestore)
-        || cred.capable_in(&ns.origin.owner, cred::Capability::SysAdmin)
 }
 
 fn show(limit: fn(&Namespace) -> &Limit) -> String {

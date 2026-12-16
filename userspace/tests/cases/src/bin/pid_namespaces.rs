@@ -499,7 +499,33 @@ fn unprivileged() {
     });
 }
 
+fn last_pid() {
+    pair(
+        || {
+            let path = "/proc/sys/kernel/ns_last_pid";
+            let last = || must(fs::read_to_string(path), "ns_last_pid");
+            assert_eq!(last().trim(), "1");
+            for bad in ["-1", "4194305"] {
+                assert_eq!(
+                    fs::write(path, bad).unwrap_err().raw_os_error(),
+                    Some(EINVAL)
+                );
+            }
+            for (number, next) in [(41, 42), (0, 2)] {
+                must(fs::write(path, number.to_string()), "set last pid");
+                assert_eq!(last().trim(), number.to_string());
+                let child = spawn(|| {});
+                expect(child, next, "next free pid");
+                expect(sys::wait(child), 0, "reap");
+                assert_eq!(last().trim(), next.to_string());
+            }
+        },
+        |_| {},
+    );
+}
+
 fn main() {
+    last_pid();
     must(fs::create_dir_all(PROC), "mkdir");
     numbers();
     files();
