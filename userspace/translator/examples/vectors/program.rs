@@ -1,0 +1,214 @@
+//! Long linked programs with a real protection fault at their final
+//! store. The handler snapshots the interrupted registers and lets the
+//! same instruction retry. The native wrapper supplies the reference.
+
+use super::{
+    dispatch::Cache, fault, host, memory, Arch, Case, Exit, Random, State, DATA, HOST, MEMORY,
+    PAGE, SEED,
+};
+use std::{
+    ptr,
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+};
+
+const GUARD: usize = DATA + PAGE;
+const VECTOR_BYTES: usize = 16;
+const SENTINEL: u8 = 0x55;
+const SEGMENTS: usize = 16;
+static SNAPSHOT: AtomicPtr<State> = AtomicPtr::new(ptr::null_mut());
+static PARTIAL: AtomicBool = AtomicBool::new(false);
+static FAULTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn resume(_: i32, _: *const abi::Siginfo, frame: *const fault::Ucontext) {
+    // SAFETY: SA_SIGINFO supplies this frame. The single test thread
+    // owns both pages and the output buffer until execution returns.
+    unsafe {
+        let out = SNAPSHOT.load(Ordering::Acquire);
+        if !out.is_null() && fault::recover(&*frame).is_some() {
+            #[cfg(target_arch = "aarch64")]
+            let state = (*frame).uc_mcontext.regs[0];
+            #[cfg(target_arch = "x86_64")]
+            let state = (*frame).uc_mcontext.rdi;
+            ptr::copy_nonoverlapping(state as *const State, out, 1);
+        }
+        for byte in GUARD - VECTOR_BYTES..GUARD {
+            if (byte as *const u8).read_volatile() != SENTINEL {
+                PARTIAL.store(true, Ordering::Release);
+            }
+        }
+        FAULTED.store(true, Ordering::Release);
+        memory::mprotect(GUARD as *mut _, PAGE, memory::READ | memory::WRITE);
+    }
+}
+
+fn protect(out: *mut State) {
+    fault::install_with(resume).unwrap();
+    FAULTED.store(false, Ordering::Release);
+    PARTIAL.store(false, Ordering::Release);
+    SNAPSHOT.store(out, Ordering::Release);
+    // SAFETY: vectors reserves these two consecutive pages before
+    // running any case. No guest is active during the protection change.
+    unsafe {
+        ptr::write_bytes(
+            (GUARD - VECTOR_BYTES) as *mut u8,
+            SENTINEL,
+            2 * VECTOR_BYTES,
+        );
+        assert_eq!(memory::mprotect(GUARD as *mut _, PAGE, 0), 0);
+    }
+}
+
+fn completed(split: usize, value: [u64; 2]) {
+    SNAPSHOT.store(ptr::null_mut(), Ordering::Release);
+    assert!(FAULTED.load(Ordering::Acquire));
+    assert!(
+        !PARTIAL.load(Ordering::Acquire),
+        "partial store at split {split}"
+    );
+    // SAFETY: The retry completed and both private pages are readable.
+    let actual = unsafe { ((GUARD - split) as *const [u64; 2]).read_unaligned() };
+    assert_eq!(actual, value);
+}
+
+fn x86(c: &mut Case, rng: &mut Random, split: usize) -> usize {
+    c.before.r[4] = (DATA + PAGE / 2) as u64;
+    for _ in 0..SEGMENTS {
+        for _ in 0..12 {
+            let width = [8, 16, 32, 64][rng.next() as usize & 3];
+            c.x86(
+                (rng.next() % 20) as usize,
+                (rng.next() % 3) as u8,
+                (rng.next() % 3) as u8,
+                (rng.next() % MEMORY as u64) as u8,
+                width,
+            );
+        }
+        // ADD; MOV across a fault boundary; Jcc skips INC; CALL a
+        // carry consumer. Both INC and the call must preserve CF.
+        c.bytes.extend([
+            0x48,
+            0x01,
+            0xc8,
+            0x48,
+            0x8b,
+            0x56,
+            8,
+            0x70 | (rng.next() as u8 & 15),
+            2,
+            0xff,
+            0xc2,
+            0xe8,
+            2,
+            0,
+            0,
+            0,
+            0xeb,
+            4,
+            0x48,
+            0x11,
+            0xd0,
+            0xc3,
+            0x48,
+            0x89,
+            0x46,
+            16,
+        ]);
+    }
+    let pc = c.bytes.len();
+    c.bytes.extend([0xf3, 0x0f, 0x7f, 0x86]); // MOVDQU [RSI+disp32],XMM0
+    c.bytes.extend(((PAGE - split) as u32).to_le_bytes());
+    pc
+}
+
+fn arm(c: &mut Case, rng: &mut Random, split: usize) -> usize {
+    c.before.r[30] = 0;
+    for _ in 0..SEGMENTS {
+        for _ in 0..12 {
+            let op = [
+                0xab000000, 0xeb000000, 0xca000000, 0xba000000, 0xfa000000, 0xaa000000,
+            ][rng.next() as usize % 6];
+            let mut reg = || 1 + (rng.next() % 3) as u32;
+            let word = op | reg() << 16 | reg() << 5 | reg();
+            c.bytes.extend(word.to_le_bytes());
+        }
+        // ADDS; LDR; B.cond; ADD; BL; B; ADCS; RET; STR.
+        for word in [
+            0xab020021,
+            0xf94004c3,
+            0x54000040 | (rng.next() as u32 % 14),
+            0x91000463,
+            0x94000002,
+            0x14000003,
+            0xba030021,
+            0xd65f03c0,
+            0xf90008c1,
+        ] {
+            c.bytes.extend(word.to_le_bytes());
+        }
+    }
+    c.bytes.extend(0xaa1f03feu32.to_le_bytes()); // MOV X30,XZR
+    c.bytes
+        .extend((0x910000c2 | ((PAGE - split) as u32) << 10).to_le_bytes()); // ADD X2,X6,#offset
+    let pc = c.bytes.len();
+    c.bytes.extend(0x3d800040u32.to_le_bytes()); // STR Q0,[X2]
+    pc
+}
+
+fn linked(c: &Case, split: usize) -> (State, [u64; MEMORY], State) {
+    let mut cache = Cache::reserved();
+    let mut pending = vec![0];
+    while let Some(pc) = pending.pop() {
+        if pc == c.bytes.len() as u64 || cache.get(pc).is_some() {
+            continue;
+        }
+        let u = translate::unit(c.arch, HOST, host::features(), pc, cache.base(), |at| {
+            c.bytes.get(at as usize..)
+        })
+        .unwrap();
+        pending.extend(u.links.iter().map(|link| link.target));
+        cache.insert(pc, u).unwrap();
+    }
+    assert!(cache.len() > SEGMENTS);
+    let mut data = c.memory;
+    let mut state = c.before.clone();
+    let mut snapshot = State::default();
+    // SAFETY: DATA is the process-private test page and the copies
+    // never overlap the Rust array. Only guest code runs between them.
+    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), DATA as *mut u64, MEMORY) };
+    protect(&mut snapshot);
+    assert_eq!(
+        cache.enter(0, &mut state, &mut memory::Arena::new()),
+        Exit::Indirect
+    );
+    completed(split, c.before.v[0]);
+    // SAFETY: The guest has returned and DATA is still readable.
+    unsafe { ptr::copy_nonoverlapping(DATA as *const u64, data.as_mut_ptr(), MEMORY) };
+    (state, data, snapshot)
+}
+
+pub(super) fn check() {
+    let mut rng = Random(SEED ^ 0xdab5);
+    for split in 1..VECTOR_BYTES {
+        for arch in [Arch::X86, Arch::Arm] {
+            let mut c = Case::generate(arch, &mut rng, 0);
+            c.bytes.clear();
+            let pc = match arch {
+                Arch::X86 => x86(&mut c, &mut rng, split),
+                Arch::Arm => arm(&mut c, &mut rng, split),
+            };
+            c.auxiliary = true;
+            let (state, data, mut snapshot) = linked(&c, split);
+            assert_eq!(state.pc, c.bytes.len() as u64);
+            assert_eq!(snapshot.pc, pc as u64);
+            snapshot.pc = state.pc;
+            assert_eq!(snapshot, state, "{arch:?} split {split}");
+            if arch == HOST {
+                protect(ptr::null_mut());
+                let native = c.execute(true);
+                completed(split, c.before.v[0]);
+                assert_eq!((state, data), native, "{arch:?} split {split}");
+            }
+        }
+    }
+    fault::install().unwrap();
+}

@@ -137,8 +137,9 @@ atomically. An intervening guest store, trap or CLREX clears the
 reservation. This cannot detect another writer changing a value and
 changing it back. It is sufficient only for private guest memory in this
 single-threaded runtime. Misaligned locked x86 operations can fault on
-Arm. A 128-bit transfer uses two accesses and a fault on its second half
-can leave the first store visible. There is no general guarantee of
+Arm. A single Q or XMM move uses one host vector access. Arm pairs and
+structure transfers can issue multiple accesses, leaving an earlier
+store visible on a later fault. There is no general guarantee of
 atomicity for unaligned or split accesses.
 
 At a synchronous fault the host instruction offset identifies the last
@@ -298,6 +299,14 @@ The dedicated boot runs on Linux and Epitaph for each architecture.
   Branch tests rejoin at a common address after conditionally skipping
   a register write. The host executes its own encodings directly.
   Undefined flags are identified in the tables.
+  [Long programs](../userspace/translator/examples/vectors/program.rs)
+  preload linked units for sixteen calls interspersed with random
+  arithmetic, branches, carry consumers and memory accesses. Their final
+  store crosses into a protected page at each split from one to fifteen
+  bytes. The signal handler checks the writable prefix, records the
+  fault state and enables the second page for a retry. The test compares
+  the recovered state with the final registers and checks the matching
+  guest against direct execution, including flags and memory contents.
   These cases do not exhaust all encodings or register assignments.
 - `translate::programs` compares native and translated output for C,
   Rust, atomics, file metadata, pipes and floating point on both guest

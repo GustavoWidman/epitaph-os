@@ -24,6 +24,8 @@ mod integer;
 mod memory;
 #[path = "vectors/ordering.rs"]
 mod ordering;
+#[path = "vectors/program.rs"]
+mod program;
 
 use std::{env, fs, ptr};
 use translate::{translate, Arch, Exit, State};
@@ -278,7 +280,9 @@ impl Case {
                 code.extend((0xf9400005 | status).to_le_bytes());
                 code.extend(0xd51b4425u32.to_le_bytes()); // MSR FPSR,X5
                 code.extend(0xd51b4204u32.to_le_bytes());
+                code.extend(0xf81f0ffeu32.to_le_bytes()); // STR X30,[SP,#-16]!
                 code.extend(&self.bytes);
+                code.extend(0xf84107feu32.to_le_bytes()); // LDR X30,[SP],#16
                 code.extend(0xd53b4204u32.to_le_bytes());
                 code.extend(0xd53b4425u32.to_le_bytes()); // MRS X5,FPSR
                 code.extend((0xf9000005 | status).to_le_bytes());
@@ -412,7 +416,7 @@ fn main() {
     // SAFETY: This is an anonymous page reserved for the whole process.
     // MAP_FIXED_NOREPLACE refuses a collision. Check the address as well.
     assert_eq!(
-        unsafe { mmap(DATA as *mut _, PAGE, 3, 0x100022, -1, 0) as usize },
+        unsafe { mmap(DATA as *mut _, PAGE * 2, 3, 0x100022, -1, 0) as usize },
         DATA
     );
     if !matches!(
@@ -451,6 +455,7 @@ fn main() {
                 families::check(count);
                 integer::check();
                 division::check();
+                program::check();
                 let other = if HOST == Arch::Arm {
                     Arch::X86
                 } else {

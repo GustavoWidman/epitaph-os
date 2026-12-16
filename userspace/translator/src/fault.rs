@@ -9,9 +9,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 #[cfg(target_arch = "aarch64")]
-use abi::aarch64::Ucontext;
+pub(crate) use abi::aarch64::Ucontext;
 #[cfg(target_arch = "x86_64")]
-use abi::x86_64::Ucontext;
+pub(crate) use abi::x86_64::Ucontext;
 
 static ACTIVE: AtomicPtr<Cache> = AtomicPtr::new(ptr::null_mut());
 const SIGBUS: i32 = 7;
@@ -34,6 +34,13 @@ unsafe extern "C" {
 }
 
 pub(crate) fn install() -> Result<()> {
+    install_with(report)
+}
+
+/// Tests can resume a protected transfer after checking its fault frame.
+pub(crate) fn install_with(
+    segv: extern "C" fn(i32, *const Siginfo, *const Ucontext),
+) -> Result<()> {
     let mut action = Action {
         handler: report,
         mask: [0; 16],
@@ -41,6 +48,11 @@ pub(crate) fn install() -> Result<()> {
         restorer: 0,
     };
     for signal in [SIGBUS, SIGSEGV, SIGFPE] {
+        if signal == SIGSEGV {
+            action.handler = segv;
+        } else {
+            action.handler = report;
+        }
         if signal != SIGBUS {
             action.flags |= Flags::SA_RESETHAND.0 as i32;
         }
@@ -60,37 +72,48 @@ pub(crate) fn during(text: &Cache, enter: impl FnOnce() -> usize) -> usize {
     token
 }
 
-extern "C" fn report(sig: i32, _info: *const Siginfo, context: *const Ucontext) {
+/// Restore State from an interrupted unit. The caller must pass the
+/// current thread's live synchronous signal frame.
+pub(crate) unsafe fn recover(context: &Ucontext) -> Option<u64> {
     let active = ACTIVE.load(Ordering::Acquire);
-    if !active.is_null() {
-        // SAFETY: SA_SIGINFO supplies an aligned host context. The only
-        // thread in the runtime is interrupted inside during(), which
-        // borrows the block, including the immutable sites, across entry.
-        let guest = unsafe {
-            #[cfg(target_arch = "x86_64")]
-            let host = (*context).uc_mcontext.rip;
-            #[cfg(target_arch = "aarch64")]
-            let host = (*context).uc_mcontext.pc;
-            #[cfg(target_arch = "aarch64")]
-            if sig == SIGBUS && (*_info).si_code == 1 && (*active).align(host) {
+    #[cfg(target_arch = "x86_64")]
+    let host = context.uc_mcontext.rip;
+    #[cfg(target_arch = "aarch64")]
+    let host = context.uc_mcontext.pc;
+    // SAFETY: during() keeps this cache alive and immutable until the
+    // interrupted call returns. A unit site implies a live State base.
+    unsafe {
+        let (site, unit) = active.as_ref()?.site(host)?;
+        restore(site, unit, context);
+        Some(site.pc)
+    }
+}
+
+extern "C" fn report(sig: i32, _info: *const Siginfo, context: *const Ucontext) {
+    #[cfg(target_arch = "aarch64")]
+    if sig == SIGBUS {
+        let active = ACTIVE.load(Ordering::Acquire);
+        // SAFETY: SA_SIGINFO supplies both pointers, and during() holds
+        // the cache while this single guest thread is interrupted.
+        unsafe {
+            if (*_info).si_code == 1
+                && active
+                    .as_ref()
+                    .is_some_and(|cache| cache.align((*context).uc_mcontext.pc))
+            {
                 return;
             }
-            (*active).site(host)
-        };
-        if let Some((site, unit)) = guest {
-            let pc = site.pc;
-            // SAFETY: A site in generated text owns a live State at the
-            // ABI register. This synchronous handler has exclusive use
-            // of it until the interrupted instruction resumes or dies.
-            unsafe { restore(site, unit, &*context) };
-            let mut message = *b"translator: memory or arithmetic fault at 0x0000000000000000\n";
-            for (index, byte) in message.iter_mut().rev().skip(1).take(16).enumerate() {
-                *byte = b"0123456789abcdef"[((pc >> (4 * index)) & 15) as usize]
-            }
-            // SAFETY: write is async-signal-safe. The buffer lives on
-            // this handler's stack and is fully initialized.
-            unsafe { write(2, message.as_ptr().cast(), message.len()) };
         }
+    }
+    // SAFETY: SA_SIGINFO supplies the live synchronous frame.
+    if let Some(pc) = unsafe { recover(&*context) } {
+        let mut message = *b"translator: memory or arithmetic fault at 0x0000000000000000\n";
+        for (index, byte) in message.iter_mut().rev().skip(1).take(16).enumerate() {
+            *byte = b"0123456789abcdef"[((pc >> (4 * index)) & 15) as usize]
+        }
+        // SAFETY: write is async-signal-safe. The buffer lives on
+        // this handler's stack and is fully initialized.
+        unsafe { write(2, message.as_ptr().cast(), message.len()) };
     }
     if sig == SIGBUS {
         // SAFETY: SIG_DFL is zero. Only SIGBUS can be handled repeatedly.
