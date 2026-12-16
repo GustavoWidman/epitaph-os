@@ -286,6 +286,17 @@ impl Machine for X86 {
             self.sse_environment(enter);
         }
     }
+    fn countdown(&mut self, address: u64, pc: u64) {
+        // Linked x86 hosts keep guest flags in their state slots.
+        const DEC_QWORD_RAX: [u8; 3] = [0x48, 0xff, 0x08];
+        self.read(false, Place::Immediate(address));
+        self.0.extend(DEC_QWORD_RAX);
+        let cold = self.jump_equal(false);
+        self.read(false, Place::Immediate(pc));
+        self.write(Place::State(crate::PC));
+        self.leave(0);
+        self.bind_short(cold);
+    }
     fn enter(&mut self) {
         self.environment(true);
         const SAVED: [u8; 6] = [3, 5, 12, 13, 14, 15];

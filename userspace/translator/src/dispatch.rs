@@ -33,8 +33,16 @@ impl Cache {
     pub(crate) fn len(&self) -> usize {
         self.text.len()
     }
+    pub(crate) fn visits(&self, pc: u64) -> u64 {
+        self.index
+            .get(&pc)
+            .map_or(0, |&i| self.text[i].unit.visits())
+    }
     pub(crate) fn get(&mut self, pc: u64) -> Option<usize> {
         let index = *self.index.get(&pc)?;
+        if self.text[index].unit.promote() {
+            return None;
+        }
         self.lookup[slot(pc)] = [pc, self.text[index].entry() as u64];
         Some(index)
     }
@@ -65,7 +73,20 @@ impl Cache {
     pub(crate) fn insert(&mut self, pc: u64, unit: Unit) -> Result<usize> {
         let index = self.text.len();
         let text = Text::new(unit, &mut self.pool)?;
-        self.index.insert(pc, index);
+        if let Some(old) = self.index.insert(pc, index) {
+            // Incoming direct links and return continuations may still
+            // name old code. Redirect only the old linked entry, before
+            // either unit loads local registers. Keep the old site map
+            // and stop tokens until the generation is discarded.
+            let old = &mut self.text[old];
+            if old.unit.promote() {
+                let link = Link {
+                    offset: old.unit.entry,
+                    target: pc,
+                };
+                old.patch(link, Some(text.entry()))?;
+            }
+        }
         self.stops.extend_from_slice(&text.unit.stops);
         self.by_address.insert(text.start(), index);
         for &edge in &text.unit.links {

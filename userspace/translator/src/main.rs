@@ -16,7 +16,7 @@ use memory::Arena;
 use std::collections::BTreeSet;
 use std::io::{Error, Result};
 use std::time::{Duration, Instant};
-use translate::{unit, Arch, Exit};
+use translate::{tiered_unit, Arch, Exit, Tier};
 
 #[cfg(target_arch = "x86_64")]
 const HOST: Arch = Arch::X86;
@@ -44,6 +44,7 @@ fn main() -> Result<()> {
     #[cfg(feature = "profile")]
     let mut report = profile::Report::default();
     let mut translations = ordering::Translations::fresh(guest, HOST, ordered);
+    let tiered = std::env::var_os("EPITAPH_TRANSLATE_EAGER").is_none();
     let mut seen = BTreeSet::new();
     let profile = std::env::var_os("EPITAPH_TRANSLATE_PROFILE").is_some();
     let compile_only = std::env::var_os("EPITAPH_TRANSLATE_COMPILE_TIME").is_some();
@@ -67,15 +68,25 @@ fn main() -> Result<()> {
                     eprintln!("translator: instruction fetch at {pc:#x}");
                     memory::fault(SIGSEGV)
                 };
-                let block = unit(guest, HOST, features, pc, cache.base(), |p| image.at(p))
-                    .unwrap_or_else(|_| {
-                        let n = bytes.len().min(if guest == Arch::Arm { 4 } else { 15 });
-                        eprintln!(
-                            "translator: illegal instruction at {pc:#x}: {:02x?}",
-                            &bytes[..n]
-                        );
-                        memory::fault(SIGILL)
-                    });
+                let visits = |target| cache.visits(target);
+                let tier = if !tiered {
+                    Tier::Eager
+                } else if visits(pc) == 0 {
+                    Tier::Cold
+                } else {
+                    Tier::Hot(&visits)
+                };
+                let block = tiered_unit(guest, HOST, features, pc, cache.base(), tier, |p| {
+                    image.at(p)
+                })
+                .unwrap_or_else(|_| {
+                    let n = bytes.len().min(if guest == Arch::Arm { 4 } else { 15 });
+                    eprintln!(
+                        "translator: illegal instruction at {pc:#x}: {:02x?}",
+                        &bytes[..n]
+                    );
+                    memory::fault(SIGILL)
+                });
                 #[cfg(feature = "profile")]
                 let block = report.install(pc, block);
                 let text = cache.insert(pc, block)?;

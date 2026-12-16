@@ -136,6 +136,7 @@ trait Machine {
     }
     fn environment(&mut self, enter: bool);
     fn enter(&mut self);
+    fn countdown(&mut self, address: u64, pc: u64);
     fn loop_body(&mut self, _node: &Node, _features: Features, _sites: &mut Vec<Site>) -> bool {
         false
     }
@@ -321,6 +322,7 @@ pub(super) fn unit(
     features: Features,
     base: usize,
     nodes: &[Node],
+    remaining: Option<alloc::boxed::Box<core::cell::Cell<u64>>>,
 ) -> Unit {
     let sse = guest == Arch::X86;
     let native = sse && host == Arch::Arm;
@@ -332,6 +334,7 @@ pub(super) fn unit(
             nodes,
             native,
             guest,
+            remaining,
         ),
         Arch::X86 => graph(
             x86::X86::new(nodes).with_sse(sse),
@@ -340,6 +343,7 @@ pub(super) fn unit(
             nodes,
             native,
             guest,
+            remaining,
         ),
     }
 }
@@ -351,10 +355,14 @@ fn graph<M: Machine>(
     nodes: &[Node],
     native_flags: bool,
     guest: Arch,
+    remaining: Option<alloc::boxed::Box<core::cell::Cell<u64>>>,
 ) -> Unit {
     let mut sites = Vec::new();
     m.enter();
     let entry = m.code().len();
+    if let Some(counter) = &remaining {
+        m.countdown(counter.as_ptr() as u64, nodes[0].pc);
+    }
     m.cache(true);
     let mut labels = Vec::new();
     let mut branches = Vec::new();
@@ -412,6 +420,16 @@ fn graph<M: Machine>(
                     #[cfg(feature = "profile")]
                     layout.repeats.push((sites.len() - 1, m.iterations()));
                 } else {
+                    // Put the more frequent successor on the fallthrough
+                    // path. Predicate-register branches lack an inverse
+                    // condition code, so retain their original polarity.
+                    if let Some(code) = last
+                        .condition
+                        .filter(|_| nodes.get(index + 1).is_some_and(|n| n.pc == taken))
+                    {
+                        branches.push((m.condition(Some(code ^ 1)), first));
+                        continue;
+                    }
                     branches.push((m.condition(last.condition), taken));
                 }
             }
@@ -469,6 +487,7 @@ fn graph<M: Machine>(
     }
     let alignment = m.fallbacks(&mut sites);
     Unit {
+        remaining,
         #[cfg(feature = "profile")]
         layout,
         alignment,

@@ -306,3 +306,79 @@ pub(super) fn shift_faults() {
     }
     fault::install().unwrap();
 }
+
+/// A data-dependent diamond followed by a loop. The final iteration
+/// faults at a load in the join block after promotion. Compare the
+/// interrupted state with the eager graph and the output with the CPU.
+pub(super) fn promotions() {
+    use translate::{tiered_unit, Tier};
+    let mut rng = Random(SEED ^ 0xaf3d);
+    for _ in 0..32 {
+        let mut c = super::integer::sample(Arch::X86, &mut rng);
+        c.before.r[0] = (PAGE / 8 - 128) as u64;
+        c.before.r[1] = 129;
+        c.bytes.extend([
+            0x48, 0x01, 0xc2, // ADD RDX,RAX
+            0xf6, 0xc2, 1, // TEST DL,1
+            0x74, 3, // JZ load
+            0x48, 0x31, 0xda, // XOR RDX,RBX
+            0x48, 0x8b, 0x1c, 0xc6, // MOV RBX,[RSI+8*RAX]
+            0x48, 0xff, 0xc0, // INC RAX
+            0xff, 0xc9, // DEC ECX
+            0x75, 0xea, // JNZ start
+            0xff, 0xe6, // JMP RSI (untranslated)
+        ]);
+        let mut expected = State::default();
+        let sentinel = u64::from_le_bytes([SENTINEL; 8]);
+        protect(&mut expected);
+        let result = c.linked_with(host::features()).0;
+        completed(8, [sentinel; 2]);
+        assert_eq!(expected.pc, 11);
+        let mut snapshot = State::default();
+        let mut cache = Cache::reserved();
+        let mut state = c.before.clone();
+        let mut promoted = false;
+        protect(&mut snapshot);
+        for _ in 0..16 {
+            let pc = state.pc;
+            if pc == DATA as u64 {
+                break;
+            }
+            let index = cache.get(pc).unwrap_or_else(|| {
+                let visits = |target| cache.visits(target);
+                let tier = if visits(pc) == 0 {
+                    Tier::Cold
+                } else {
+                    promoted = true;
+                    Tier::Hot(&visits)
+                };
+                let u = tiered_unit(
+                    Arch::X86,
+                    HOST,
+                    host::features(),
+                    pc,
+                    cache.base(),
+                    tier,
+                    |p| c.bytes.get(p as usize..),
+                )
+                .unwrap();
+                cache.insert(pc, u).unwrap()
+            });
+            assert_eq!(
+                cache.enter(index, &mut state, &mut memory::Arena::new()),
+                Exit::Indirect
+            );
+        }
+        completed(8, [sentinel; 2]);
+        assert!(promoted);
+        assert_eq!(snapshot, expected);
+        assert_eq!(state, result);
+        if HOST == Arch::X86 {
+            c.bytes.truncate(c.bytes.len() - 2);
+            let (mut native, _) = c.execute(true);
+            native.pc = DATA as u64;
+            assert_eq!(state, native);
+        }
+    }
+    fault::install().unwrap();
+}

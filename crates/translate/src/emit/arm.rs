@@ -323,6 +323,18 @@ impl Machine for Arm {
             }
         }
     }
+    fn countdown(&mut self, address: u64, pc: u64) {
+        // SUB and CBNZ preserve the guest flags inherited at a link.
+        self.constant(1, address);
+        self.load_double(2, 1);
+        self.sub_immediate(2, 2, 1);
+        self.store_double(2, 1);
+        let cold = self.branch_zero(2, false);
+        self.constant(1, pc);
+        self.write(Place::State(crate::PC));
+        self.leave(0);
+        self.bind(cold);
+    }
     fn enter(&mut self) {
         self.environment(true);
         for r in (19..=29).step_by(2) {

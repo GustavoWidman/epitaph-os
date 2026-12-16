@@ -17,7 +17,7 @@ mod ir;
 mod simd;
 mod unit;
 mod x86;
-pub use unit::{unit, Link, Unit};
+pub use unit::{tiered_unit, unit, Link, Tier, Unit};
 
 pub use x86::{Division, FloatingStack, X87};
 

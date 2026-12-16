@@ -2,7 +2,30 @@
 //! faults the guest: an unreadable target remains a dispatcher exit.
 
 use crate::{decode, emit, ir, Arch, Block, Exit, Features, Illegal, Instruction, Value, PC};
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
+use core::cell::Cell;
+
+const THRESHOLD: u64 = 32;
+
+/// Cold entries count visits before loading local registers. A promoted
+/// graph follows the most frequently entered successors first.
+#[derive(Clone, Copy)]
+pub enum Tier<'a> {
+    Eager,
+    Cold,
+    Hot(&'a dyn Fn(u64) -> u64),
+}
+
+impl Unit {
+    pub fn visits(&self) -> u64 {
+        self.remaining
+            .as_ref()
+            .map_or(THRESHOLD, |c| THRESHOLD.saturating_sub(c.get()))
+    }
+    pub fn promote(&self) -> bool {
+        self.remaining.as_ref().is_some_and(|c| c.get() == 0)
+    }
+}
 
 const MAX_NODES: usize = 16;
 const BUDGET: usize = 192;
@@ -20,6 +43,9 @@ pub struct Link {
 /// Generated control flow, including every synchronous fault site.
 #[derive(Debug)]
 pub struct Unit {
+    // The address is embedded in code, so the allocation must outlive
+    // all links. Only one guest thread can enter a cache.
+    pub(crate) remaining: Option<Box<Cell<u64>>>,
     /// Code and sites. The exit describes the entry basic block only.
     pub text: Block,
     /// Offset of the entry after the C ABI prologue.
@@ -52,13 +78,19 @@ pub(super) struct Node {
 fn graph<'a>(
     guest: Arch,
     start: u64,
+    tier: Tier<'_>,
     fetch: impl Fn(u64) -> Option<&'a [u8]>,
 ) -> Result<Vec<Node>, Illegal> {
     let mut nodes = Vec::new();
     let mut queue = vec![start];
     let mut count = 0;
     let mut cursor = 0;
-    while cursor < queue.len() && nodes.len() < MAX_NODES && count < BUDGET {
+    let limit = if matches!(tier, Tier::Cold) {
+        1
+    } else {
+        MAX_NODES
+    };
+    while cursor < queue.len() && nodes.len() < limit && count < BUDGET {
         let pc = queue[cursor];
         cursor += 1;
         let Some((mut instructions, exit)) = fetch(pc).and_then(|b| decode(guest, pc, b).ok())
@@ -96,9 +128,24 @@ fn graph<'a>(
                 last.writes.push((PC, cond));
             }
             if !matches!(exit, Exit::Call(_)) {
+                let mut next = cursor;
                 for &target in &targets {
-                    if !queue.contains(&target) {
-                        queue.push(target)
+                    if queue.contains(&target) {
+                        continue;
+                    }
+                    if let Tier::Hot(visits) = tier {
+                        let hits = visits(target);
+                        if hits == 0 {
+                            continue;
+                        }
+                        if next > cursor && hits > visits(queue[cursor]) {
+                            queue.insert(cursor, target);
+                        } else {
+                            queue.insert(next, target);
+                        }
+                        next += 1;
+                    } else if matches!(tier, Tier::Eager) {
+                        queue.push(target);
                     }
                 }
             }
@@ -171,12 +218,27 @@ fn float_branch(block: &mut [Instruction], live: u128) {
 pub fn unit<'a>(
     guest: Arch,
     host: Arch,
-    mut features: Features,
+    features: Features,
     pc: u64,
     base: usize,
     fetch: impl Fn(u64) -> Option<&'a [u8]>,
 ) -> Result<Unit, Illegal> {
-    let mut nodes = graph(guest, pc, fetch)?;
+    tiered_unit(guest, host, features, pc, base, Tier::Eager, fetch)
+}
+
+/// Translate with an entry countdown or a snapshot of successor counts.
+/// When a countdown reaches zero, execution returns before the first
+/// instruction, with the PC identifying the unit to replace.
+pub fn tiered_unit<'a>(
+    guest: Arch,
+    host: Arch,
+    mut features: Features,
+    pc: u64,
+    base: usize,
+    tier: Tier<'_>,
+    fetch: impl Fn(u64) -> Option<&'a [u8]>,
+) -> Result<Unit, Illegal> {
+    let mut nodes = graph(guest, pc, tier, fetch)?;
     let native = guest == Arch::X86 && host == Arch::Arm;
     features.tso |= features.private_memory || guest == Arch::Arm;
     for node in &mut nodes {
@@ -224,7 +286,8 @@ pub fn unit<'a>(
             }
         }
     }
-    Ok(emit::unit(guest, host, features, base, &nodes))
+    let remaining = matches!(tier, Tier::Cold).then(|| Box::new(Cell::new(THRESHOLD)));
+    Ok(emit::unit(guest, host, features, base, &nodes, remaining))
 }
 
 /// Put an independent comparison next to its branch so x86 can
@@ -360,7 +423,7 @@ mod tests {
             let bytes = [0xf10601df, middle, 0x54ffffc1]
                 .map(u32::to_le_bytes)
                 .concat();
-            let mut nodes = graph(Arm, 0, |pc| bytes.get(pc as usize..)).unwrap();
+            let mut nodes = graph(Arm, 0, Tier::Eager, |pc| bytes.get(pc as usize..)).unwrap();
             let insns = &mut nodes[0].instructions;
             schedule_compare(insns);
             assert_eq!(insns[1].pc == 0, moves, "{middle:08x}");
@@ -371,7 +434,7 @@ mod tests {
     fn branch_liveness_crosses_a_back_edge() {
         // CMP EAX,EBX; JNE start; XOR ECX,ECX; SYSCALL
         let bytes = [0x39, 0xd8, 0x75, 0xfc, 0x31, 0xc9, 0x0f, 0x05];
-        let nodes = graph(X86, 0, |p| bytes.get(p as usize..)).unwrap();
+        let nodes = graph(X86, 0, Tier::Eager, |p| bytes.get(p as usize..)).unwrap();
         assert_eq!(nodes.len(), 2);
         let cmp = &nodes[0].instructions[0];
         assert_eq!(cmp.writes.len(), 1);
@@ -470,7 +533,7 @@ mod tests {
     fn a_faulting_successor_observes_all_flags() {
         // CMP EAX,EBX; JNE start; MOV EAX,[RCX]; XOR ECX,ECX
         let bytes = [0x39, 0xd8, 0x75, 0xfc, 0x8b, 0x01, 0x31, 0xc9];
-        let nodes = graph(X86, 0, |p| bytes.get(p as usize..)).unwrap();
+        let nodes = graph(X86, 0, Tier::Eager, |p| bytes.get(p as usize..)).unwrap();
         assert!(nodes[0].instructions[0].writes.iter().any(|w| w.0 == C));
         for host in [Arm, X86] {
             let u = unit(X86, host, Features::default(), 0, 0, |p| {
