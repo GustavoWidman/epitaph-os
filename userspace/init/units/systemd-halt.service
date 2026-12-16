@@ -1,0 +1,10 @@
+[Unit]
+Description=Stops the machine
+DefaultDependencies=no
+Requires=shutdown.target umount.target final.target
+After=shutdown.target umount.target final.target
+SuccessAction=halt-force
+
+[Service]
+Type=oneshot
+ExecStart=:true

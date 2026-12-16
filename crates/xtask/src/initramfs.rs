@@ -50,6 +50,24 @@ pub(crate) fn build_initramfs(target: Target) -> Result<PathBuf, String> {
     write(target, target.initramfs_path(), archive)
 }
 
+/// Adds the service manager `file` as `/init`, its tools, which go before
+/// those of busybox, and the units that every system has.
+fn add_service_manager(tree: &mut Tree, file: &Path) -> Result<(), String> {
+    const UNITS: &str = "usr/lib/systemd/system";
+    tree.insert("init".to_string(), Node::file(0o755, read(file)?));
+    for tool in SERVICE_TOOLS {
+        tree.insert(format!("bin/{tool}"), Node::symlink("/init"));
+    }
+    for dir in ["run", "usr", "usr/lib", "usr/lib/systemd", UNITS] {
+        tree.insert(dir.to_string(), Node::directory(0o755));
+    }
+    let units = workspace_root()
+        .join("userspace")
+        .join("init")
+        .join("units");
+    add_overlay(tree, &units, &format!("{UNITS}/"))
+}
+
 /// The initramfs of the test suite `suite`: its `/init` is `runner`, each
 /// `(name, file)` of `tests` is at `/tests/<name>`, and `store`, if any, is
 /// under `/nix/store`. `/etc/test-deadline-ms` holds `deadline`, the time
@@ -79,9 +97,8 @@ pub(crate) fn build_test_initramfs(
 }
 
 /// The initramfs of the `services` boot. Its `/init` is the service manager,
-/// which also goes by the names of its tools, and `units` are in
-/// `/etc/systemd/system`. `programs` are in `/usr/lib/epitaph`, the runner
-/// among them, and `tests` in `/tests`.
+/// and `units` are in `/etc/systemd/system`. `programs` are in
+/// `/usr/lib/epitaph`, the runner among them, and `tests` in `/tests`.
 pub(crate) fn build_services_initramfs(
     target: Target,
     deadline: Duration,
@@ -95,11 +112,9 @@ pub(crate) fn build_services_initramfs(
     const PROGRAMS: &str = "usr/lib/epitaph";
     const UNITS: &str = "etc/systemd/system";
     let mut extra = test_files(SUITE, deadline, manager, tests, None)?;
-    for dir in ["usr", "usr/lib", PROGRAMS, "etc/systemd", UNITS, "run"] {
+    add_service_manager(&mut extra, manager)?;
+    for dir in [PROGRAMS, "etc/systemd", UNITS] {
         extra.insert(dir.to_string(), Node::directory(0o755));
-    }
-    for tool in SERVICE_TOOLS {
-        extra.insert(format!("bin/{tool}"), Node::symlink("/init"));
     }
     let files = programs
         .iter()
@@ -117,9 +132,12 @@ pub(crate) fn build_services_initramfs(
     write(target, test_initramfs_path(target, SUITE), archive)
 }
 
-/// The tools of the service manager that the `services` boot uses.
-const SERVICE_TOOLS: [&str; 4] = [
+/// The tools that the service manager is as well.
+const SERVICE_TOOLS: [&str; 7] = [
+    "halt",
     "journalctl",
+    "poweroff",
+    "reboot",
     "systemctl",
     "systemd-notify",
     "systemd-tmpfiles",

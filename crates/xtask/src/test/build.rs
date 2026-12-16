@@ -6,7 +6,7 @@ use std::process::Command;
 use std::thread;
 
 use super::catalog::{userspace_dir, Boot, BootKind, Image, Kernel, Suites, UserTest};
-use crate::commands::build::{build_kernel, build_loader, Flavor};
+use crate::commands::build::{build_kernel, build_loader, service_manager, Flavor};
 use crate::commands::image::assemble;
 use crate::disk::{
     build_disk, build_spare, build_store_disk, disk_image_path, store_image_path, write_file,
@@ -19,7 +19,7 @@ use crate::linux_modules::{self, DISK, FILTER, USER, XTABLES};
 use crate::nix_store;
 use crate::nixos::{self, System};
 use crate::platform::Target;
-use crate::utils::{build_dir, copy_file, run_command, run_pair, workspace_root};
+use crate::utils::{build_dir, copy_file, run_command, run_pair};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelBuild {
@@ -410,31 +410,23 @@ fn build_programs(
     options: &[&str],
     manager: bool,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
-    let build = |dir: &Path| {
-        let mut command = Command::new("cargo");
-        command
-            .current_dir(dir)
-            .args(["build", "--release", "--target", target.linux_target()]);
-        command
-    };
-    let binaries = |dir: &Path| {
-        dir.join("target")
-            .join(target.linux_target())
-            .join("release")
-    };
     let tests = userspace_dir();
-    let init = workspace_root().join("userspace").join("init");
-    let mut programs = build(&tests);
-    programs.args(options);
+    let binaries = tests
+        .join("target")
+        .join(target.linux_target())
+        .join("release");
+    let mut programs = Command::new("cargo");
+    programs
+        .current_dir(&tests)
+        .args(["build", "--release", "--target", target.linux_target()])
+        .args(options);
     let tests_action = format!("build the userspace tests for {}", target.as_str());
     if !manager {
         run_command(&mut programs, &tests_action)?;
-        return Ok((binaries(&tests), None));
+        return Ok((binaries, None));
     }
 
-    // The service manager's lockfile names the version of workspace crates,
-    // which releases raise, so only the tests build with `--locked`.
-    let mut service = build(&init);
+    let (mut service, init) = service_manager(target);
     let init_action = format!("build the service manager for {}", target.as_str());
     let jobs = thread::available_parallelism().map_or(1, usize::from);
     if jobs >= PARALLEL_JOBS && std::env::var_os("CARGO_BUILD_JOBS").is_none() {
@@ -449,7 +441,7 @@ fn build_programs(
         run_command(&mut programs, &tests_action)?;
         run_command(&mut service, &init_action)?;
     }
-    Ok((binaries(&tests), Some(binaries(&init).join("init"))))
+    Ok((binaries, Some(init)))
 }
 
 /// `(name in the image, file)` of each of `tests`, whose programs are in

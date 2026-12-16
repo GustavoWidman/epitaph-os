@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::process::Command;
 
 use crate::platform::Target;
@@ -60,6 +61,23 @@ pub(crate) fn build_kernel(
         &mut command,
         &format!("build kernel for {}", target.as_str()),
     )
+}
+
+/// The command that builds the service manager, and the file it makes. Its
+/// lockfile names the version of workspace crates, which releases raise, so it
+/// builds without `--locked`.
+pub(crate) fn service_manager(target: Target) -> (Command, PathBuf) {
+    let dir = workspace_root().join("userspace").join("init");
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(&dir)
+        .args(["build", "--release", "--target", target.linux_target()]);
+    let file = dir
+        .join("target")
+        .join(target.linux_target())
+        .join("release")
+        .join("init");
+    (command, file)
 }
 
 pub(crate) fn build_loader(target: Target) -> Result<(), String> {
