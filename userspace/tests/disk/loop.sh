@@ -68,6 +68,11 @@ refused(errno.EEXIST, ioctl, ctl, ADD, number)
 assert os.stat(path).st_rdev == os.makedev(7, number)
 assert (sys / "dev").read_text() == f"7:{number}\n"
 assert not (sys / "loop").exists()
+ahead = sys / "bdi/read_ahead_kb"
+saved = ahead.read_text()
+ahead.write_text("2048\n")
+assert (sys / "queue/read_ahead_kb").read_text() == "2048\n"
+ahead.write_text(saved)
 disk = os.open(path, os.O_RDWR)
 refused(errno.EBUSY, ioctl, ctl, REMOVE, number)
 for cmd in [CLR_FD, CAPACITY, DIRECT_IO, BLOCK_SIZE]:
