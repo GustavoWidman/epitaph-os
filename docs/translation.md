@@ -72,7 +72,8 @@ with its immediate branch consumer. Other Arm flag values live in State.
 An x86 guest sees x86-64-v2, AES, PCLMULQDQ, MOVBE and SHA in CPUID.
 The runtime chooses optional host instructions separately. In particular
 Arm SHA-256 operates on four rounds while the guest consumes two.
-The emitter extracts the intermediate words from the four-round result.
+The emitter extracts the intermediate words and reuses the final pair
+when a shuffle selects the remaining two inputs and the state matches.
 V7 holds a zero round key across links so Arm can perform SubBytes and
 MixColumns in place before adding the x86 round key.
 
@@ -126,9 +127,10 @@ and copies every segment, stack and heap into private anonymous pages.
 Set `EPITAPH_TRANSLATE_ORDERED=1` to start with ordering.
 
 Arm pairs adjacent private word loads, stores, pushes or pops only
-after a check that all accesses lie in one page. At a page boundary
-each original transfer keeps its own commit and fault PC. Reusing
-a computed address also requires unchanged inputs and scratch storage.
+after a check that all accesses lie in one page. Grouped string copies also
+check direction and overlap. At a page boundary each transfer keeps
+its own commit and fault PC. Reusing an address requires unchanged
+inputs and scratch storage.
 
 Before a file mapping, shared mapping, shared memory attachment or
 thread creation attempt, the dispatcher discards every unit, direct
@@ -298,7 +300,7 @@ measurements. Means are geometric. The eight-workload set ends at VM.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | sqlite | 1536 | 2.390× | 4.167× | 1.56× | 1.75× |
 | zstd | 1280 | 1.643× | 2.752× | 1.21× | 3.20× |
-| sha256sum | 2688 | 1.603× | 1.766× | 0.75× | 0.37× |
+| sha256sum | 2688 | 0.402× | 0.493× | 0.75× | 0.37× |
 | bzip2 | 128 | 1.336× | 1.688× | 1.24× | 1.54× |
 | dense | 1664 | 0.781× | 1.918× | 0.67× | 1.82× |
 | gzip | 130 | 1.029× | 1.266× | 1.29× | 1.29× |
@@ -309,9 +311,9 @@ measurements. Means are geometric. The eight-workload set ends at VM.
 | lua | 32768 | 4.324× | 3.606× | 4.64× | 3.40× |
 | json | 5120 | 2.310× | 3.528× | 2.03× | 2.20× |
 | aes-ctr | 2560 | 0.106× | 0.172× | 0.11× | 0.10× |
-| sha256 | 3712 | 1.434× | 1.456× | 0.96× | 0.51× |
-| Mean of 8 | | 1.323× | 1.881× | 1.16× | 1.39× |
-| Mean of 14 | | 1.325× | 1.764× | 1.19× | 1.15× |
+| sha256 | 3712 | 0.657× | 0.662× | 0.96× | 0.51× |
+| Mean of 8 | | 1.113× | 1.603× | 1.16× | 1.39× |
+| Mean of 14 | | 1.135× | 1.522× | 1.19× | 1.15× |
 
 Individual boots varied substantially. Dense ranged from 0.76× to
 1.72× and Lua from 2.88× to 4.42×. The native Arm Lua 5.5.1 reference
