@@ -82,10 +82,30 @@ rounding and FPSR for cumulative exceptions. It handles input denormals
 and output flushing separately because x86 can enable either one alone.
 The guest status includes accrued exceptions on STMXCSR, FXSAVE, exit
 and fault recovery. The supported mode masks floating-point traps.
+For a run of scalar double additions, subtractions and multiplications,
+the Arm emitter checks the input exponents once. It bounds both
+magnitude and spacing of intermediate results to exclude overflow and
+subnormals even on cancellation. Other inputs use per-operation checks.
+SSE arithmetic on an x86 host retains the CPU's NaN choice. On Arm it
+follows the first-NaN rule in Intel SDM volume 1, table 4-8.
+
 The x87 stack uses software extended precision in logical stack order.
 FXSAVE rotates the tag mask into physical order. Instruction and operand
 pointers and the last x87 opcode are untracked. The x87 transcendental
-instruction set remains incomplete. CPUID does not advertise AVX.
+instruction set remains incomplete.
+
+CPUID keeps v3 disabled. The decoder accepts BMI operations and a subset
+of AVX and AVX2. REP-prefixed bit scans retain the v2 meaning unless
+`Features::guest_bit_counts` selects TZCNT and LZCNT. YMM high halves
+occupy `State.v[16..32]`. A VEX.128 write clears the corresponding upper
+half. The [VEX decoder](../crates/translate/src/x86/avx.rs) reuses SSE
+operations on separate 128-bit lanes and fetches the full source before
+arithmetic. On Arm a register-only run can cache seven upper halves
+in V0 through V6. It writes them back before any possible fault or
+exit. Eight successive VPADDD operations on the same YMM pair take
+20 Arm instructions. Eight isolated operations take 48.
+A 256-bit store needs a fault-safe cross-page implementation.
+F16C, FMA, gathers and other cross-lane operations remain incomplete.
 
 ## Ordering and faults
 
@@ -104,6 +124,11 @@ allows ordinary accesses and grouping of adjacent operations. The
 x86 ELF on Arm with private memory because it has one guest thread
 and copies every segment, stack and heap into private anonymous pages.
 Set `EPITAPH_TRANSLATE_ORDERED=1` to start with ordering.
+
+Arm pairs adjacent private word loads, stores, pushes or pops only
+after a check that all accesses lie in one page. At a page boundary
+each original transfer keeps its own commit and fault PC. Reusing
+a computed address also requires unchanged inputs and scratch storage.
 
 Before a file mapping, shared mapping, shared memory attachment or
 thread creation attempt, the dispatcher discards every unit, direct
@@ -244,6 +269,11 @@ optional extensions. The estimate instructions permit different low
 bits on different CPUs. Their error bounds, signed zeros, NaNs and
 exception behavior have separate tests.
 
+The [AVX recording](../tests/translate/avx.txt) covers 289 supported
+opcode entries and 570 forms. Its 2,280 cases compare full YMM state
+against an AVX2-capable x86 CPU and replay on both hosts. This is a
+partial inventory. It cannot establish v3 completeness.
+
 ## Measurement
 
 From the development shell run
@@ -257,50 +287,40 @@ output, takes five samples and subtracts each tool's own median startup.
 Compilation and code publication count toward the total. Ordered mode
 forces shared-memory ordering from process entry.
 
-## Reference results
+## Results
 
-These measurements predate the v2 CPUID leaves. The times are relative
-to native execution on Arm. Translator times are medians across three
-boots. Competitor times use one boot. The last two columns count host
-instructions per guest instruction in each direction. The first mean
-covers SQLite through vm. The second covers all fourteen workloads.
+Times are ratios to native Arm on Linux. Automatic and ordered columns
+are medians of three boots per workload with v2 enabled. All outputs
+matched. The box64 and FEX columns retain the single-boot reference
+measurements. Means are geometric. The eight-workload set ends at VM.
 
-| Work | Count | Compile ms | Automatic | Ordered | QEMU | box64 | FEX | Arm host | x86 host |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| sqlite | 1536 | 51.4 | 2.39× | 4.04× | 15.53× | 1.56× | 1.75× | 2.573 | 3.768 |
-| zstd | 1280 | 29.0 | 1.52× | 3.06× | 4.36× | 1.21× | 3.20× | 2.325 | 4.241 |
-| sha256sum | 2688 | 6.5 | 1.39× | 1.74× | 1.80× | 0.75× | 0.37× | 1.475 | 2.509 |
-| bzip2 | 128 | 9.4 | 1.33× | 1.67× | 3.82× | 1.24× | 1.54× | 2.283 | 3.521 |
-| dense | 1664 | 1.0 | 0.79× | 1.93× | 3.33× | 0.67× | 1.82× | 1.931 | 1.894 |
-| gzip | 130 | 8.0 | 1.00× | 1.25× | 2.25× | 1.29× | 1.29× | 2.571 | 4.415 |
-| links | 3328 | 0.8 | 1.03× | 1.29× | 1.32× | 1.29× | 1.31× | 1.457 | 1.011 |
-| vm | 1664 | 0.8 | 1.45× | 1.57× | 4.54× | 1.71× | 1.44× | 3.139 | 3.842 |
-| mandelbrot | 49152 | 0.9 | 2.11× | 2.13× | 13.43× | 2.08× | 1.13× | 2.906 | 6.300 |
-| strings | 2304 | 0.9 | 1.95× | 2.61× | 9.20× | 1.57× | 1.16× | 2.001 | 2.909 |
-| lua | 32768 | 22.0 | 3.93× | 4.54× | 41.99× | 4.64× | 3.40× | 2.650 | 4.280 |
-| json | 5120 | 6.1 | 2.34× | 3.73× | 22.97× | 2.03× | 2.20× | 2.377 | 4.119 |
-| aes-ctr | 2560 | 29.0 | 1.73× | 2.27× | 0.52× | 0.11× | 0.10× | 1.656 | 3.915 |
-| sha256 | 3712 | 29.7 | 1.14× | 1.15× | 1.84× | 0.96× | 0.51× | 1.461 | 3.247 |
-| Mean of 8 | | | 1.30× | 1.91× | 3.47× | 1.16× | 1.39× | 2.150 | 2.869 |
-| Mean of 14 | | | 1.58× | 2.14× | 4.68× | 1.19× | 1.15× | 2.134 | 3.309 |
+| Work | Count | Automatic | Ordered | box64 | FEX |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| sqlite | 1536 | 2.390× | 4.167× | 1.56× | 1.75× |
+| zstd | 1280 | 1.643× | 2.752× | 1.21× | 3.20× |
+| sha256sum | 2688 | 1.603× | 1.766× | 0.75× | 0.37× |
+| bzip2 | 128 | 1.336× | 1.688× | 1.24× | 1.54× |
+| dense | 1664 | 0.781× | 1.918× | 0.67× | 1.82× |
+| gzip | 130 | 1.029× | 1.266× | 1.29× | 1.29× |
+| links | 3328 | 0.993× | 1.258× | 1.29× | 1.31× |
+| vm | 1664 | 1.398× | 1.498× | 1.71× | 1.44× |
+| mandelbrot | 49152 | 2.555× | 2.545× | 2.08× | 1.13× |
+| strings | 2304 | 1.412× | 2.222× | 1.57× | 1.16× |
+| lua | 32768 | 4.324× | 3.606× | 4.64× | 3.40× |
+| json | 5120 | 2.310× | 3.528× | 2.03× | 2.20× |
+| aes-ctr | 2560 | 0.106× | 0.172× | 0.11× | 0.10× |
+| sha256 | 3712 | 1.434× | 1.456× | 0.96× | 0.51× |
+| Mean of 8 | | 1.323× | 1.881× | 1.16× | 1.39× |
+| Mean of 14 | | 1.325× | 1.764× | 1.19× | 1.15× |
 
-## Measurements with x86-64-v2
+Individual boots varied substantially. Dense ranged from 0.76× to
+1.72× and Lua from 2.88× to 4.42×. The native Arm Lua 5.5.1 reference
+was cross-compiled with Zig at -O2, which also limits comparability.
+The x86 guest used the packaged static build.
 
-Three Linux boots per workload with hardware virtualization on Arm
-gave the following median ratios. All outputs matched. The optional
-host AES and SHA instructions were enabled. AES-CTR selects the x86
-AES-NI implementation. Scalar floating point spends additional time
-checking for subnormal inputs and outputs.
-
-| Work | Automatic | Ordered |
-| --- | ---: | ---: |
-| aes-ctr | 0.109× | 0.172× |
-| sha256 | 1.447× | 1.446× |
-| strings | 1.988× | 2.613× |
-| mandelbrot | 6.702× | 6.684× |
-
-With entry counters and the combined Arm lookup and indirect call,
-`vm` took 1.413× native time over three boots. It used 2.848 host
-instructions per guest instruction. An indirect call in the hot loop
-used 14 host instructions, including its guest stack write and host
-return prediction.
+On Arm, SQLite used 2.428 host instructions per guest instruction,
+Lua 2.497 and VM 2.848. A register jump took seven instructions and
+an indexed memory jump eight. In the reverse direction VM used 3.504
+x86 instructions per Arm instruction. Its indirect call took 19 and
+its return six. These counts include table checks and the host
+return prediction. The emulated x86 host provides no hardware timing.
