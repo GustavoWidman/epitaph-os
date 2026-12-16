@@ -664,13 +664,13 @@ fn comm(process: &Process, task: Option<&Arc<Task>>) -> Vec<u8> {
     thread.map_or_else(|| process.comm(), Thread::comm)
 }
 
-/// `/proc/<pid>/io`. Nobody counts what went to and from the disks.
+/// `/proc/<pid>/io`. Writes to disk are not counted.
 fn io(events: Events) -> Vec<u8> {
     let io = events.io;
     format!(
         "rchar: {}\nwchar: {}\nsyscr: {}\nsyscw: {}\n\
-         read_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n",
-        io.read, io.written, io.reads, io.writes
+         read_bytes: {}\nwrite_bytes: 0\ncancelled_write_bytes: 0\n",
+        io.read, io.written, io.reads, io.writes, io.disk_read
     )
     .into_bytes()
 }
