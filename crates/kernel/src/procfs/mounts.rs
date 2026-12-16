@@ -1,30 +1,15 @@
 //! The tables of mounts: `/proc/<pid>/mounts` and `/proc/<pid>/mountinfo`.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 
-use spin::Once;
-use vfs::{MountFlags, MountNs, Path, PollEvents, PollHead};
+use vfs::{MountFlags, MountNs, Path};
 
-use crate::{cgroup, namespace::CgroupNs, poll::Head, process::current};
-
-/// Who waits to hear that the mounts of some namespace changed.
-static HEAD: Once<Arc<Head>> = Once::new();
-
-/// Tells who polls the tables that the mounts changed.
-pub fn changed() {
-    if let Some(head) = HEAD.get() {
-        head.notify(PollEvents::PRI | PollEvents::ERR);
-    }
-}
+use crate::{cgroup, namespace::CgroupNs, process::current};
 
 /// How often the mounts the caller sees changed.
 pub(super) fn changes() -> u64 {
     current().thread().namespaces().mounts.changes()
-}
-
-pub(super) fn head() -> Arc<dyn PollHead> {
-    HEAD.call_once(|| Arc::new(Head::new())).clone()
 }
 
 /// `/proc/<pid>/mounts`, as seen from `root`.
