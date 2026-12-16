@@ -80,7 +80,7 @@ const ICMP_TYPES: usize = 64;
 pub struct Stats {
     cpus: Box<[Counters]>,
     /// ICMP messages in and out by version and type, shared by the CPUs.
-    icmp: Box<[[[AtomicU64; ICMP_TYPES]; 2]; 2]>,
+    icmp: Box<[[[AtomicU64; ICMP_TYPES]; 2]]>,
 }
 
 impl Default for Stats {
@@ -93,7 +93,7 @@ impl Default for Stats {
         let types = || core::array::from_fn(|_| [const { AtomicU64::new(0) }; ICMP_TYPES]);
         Stats {
             cpus: (0..MAX_CPUS).map(|_| counters()).collect(),
-            icmp: Box::new([types(), types()]),
+            icmp: (0..2).map(|_| types()).collect(),
         }
     }
 }
