@@ -132,7 +132,7 @@ pub struct Place {
 }
 
 /// What a directory remembers of one of its names.
-enum Known {
+enum Entry {
     Held(Arc<Node>),
     /// The file, for as long as somebody else holds it: a file that is in
     /// use has one node.
@@ -146,7 +146,7 @@ struct Names {
     /// Counts the changes of the directory: what was looked up before one is
     /// not remembered after it.
     version: u64,
-    known: BTreeMap<Box<[u8]>, Known>,
+    entries: BTreeMap<Box<[u8]>, Entry>,
 }
 
 /// A file of an overlay.
@@ -233,12 +233,12 @@ impl Node {
 
     /// The file that entry `name` is, or `None` without one; `Err` with the
     /// version of the names when the layers have to be asked.
-    fn known(&self, name: &[u8]) -> core::result::Result<Option<Arc<Node>>, u64> {
+    fn entry(&self, name: &[u8]) -> core::result::Result<Option<Arc<Node>>, u64> {
         let names = self.names.lock();
-        match names.known.get(name) {
-            Some(Known::Held(node)) => Ok(Some(node.clone())),
-            Some(Known::Absent) => Ok(None),
-            Some(Known::Loose(node)) => node.upgrade().map(Some).ok_or(names.version),
+        match names.entries.get(name) {
+            Some(Entry::Held(node)) => Ok(Some(node.clone())),
+            Some(Entry::Absent) => Ok(None),
+            Some(Entry::Loose(node)) => node.upgrade().map(Some).ok_or(names.version),
             None => Err(names.version),
         }
     }
@@ -247,7 +247,7 @@ impl Node {
     pub fn child(&self, name: &[u8]) -> Result<Option<Arc<Node>>> {
         let this = self.this()?;
         loop {
-            let version = match self.known(name) {
+            let version = match self.entry(name) {
                 Ok(known) => return Ok(known),
                 Err(version) => version,
             };
@@ -274,9 +274,9 @@ impl Node {
     ) -> bool {
         let keeps = self.shared.remembers.load(Ordering::Relaxed);
         let known = match &found {
-            Some(node) if keeps => Some(Known::Held(node.clone())),
-            Some(node) => Some(Known::Loose(Arc::downgrade(node))),
-            None => keeps.then_some(Known::Absent),
+            Some(node) if keeps => Some(Entry::Held(node.clone())),
+            Some(node) => Some(Entry::Loose(Arc::downgrade(node))),
+            None => keeps.then_some(Entry::Absent),
         };
         let place = Place {
             dir: this.clone(),
@@ -288,9 +288,9 @@ impl Node {
                 Some(seen) if seen != names.version => return false,
                 Some(_) => {
                     // Somebody else found it first.
-                    let other = match names.known.get(name) {
-                        Some(Known::Held(_) | Known::Absent) => true,
-                        Some(Known::Loose(node)) => node.strong_count() > 0,
+                    let other = match names.entries.get(name) {
+                        Some(Entry::Held(_) | Entry::Absent) => true,
+                        Some(Entry::Loose(node)) => node.strong_count() > 0,
                         None => false,
                     };
                     if other {
@@ -300,8 +300,8 @@ impl Node {
                 None => names.version += 1,
             }
             match known {
-                Some(known) => names.known.insert(name.into(), known),
-                None => names.known.remove(name),
+                Some(known) => names.entries.insert(name.into(), known),
+                None => names.entries.remove(name),
             }
         };
         drop(old);
@@ -339,13 +339,13 @@ impl Node {
     pub fn forget(&self, name: &[u8]) {
         let old = {
             let mut names = self.names.lock();
-            match names.known.get_mut(name) {
-                Some(known @ Known::Held(_)) => {
-                    let Known::Held(node) = &*known else { return };
-                    let loose = Known::Loose(Arc::downgrade(node));
+            match names.entries.get_mut(name) {
+                Some(known @ Entry::Held(_)) => {
+                    let Entry::Held(node) = &*known else { return };
+                    let loose = Entry::Loose(Arc::downgrade(node));
                     Some(core::mem::replace(known, loose))
                 }
-                Some(Known::Absent) => names.known.remove(name),
+                Some(Entry::Absent) => names.entries.remove(name),
                 _ => None,
             }
         };
@@ -354,16 +354,16 @@ impl Node {
 
     /// Lets go of all entries.
     pub fn forget_all(&self) {
-        let old: Vec<Known> = {
+        let old: Vec<Entry> = {
             let mut names = self.names.lock();
             names
-                .known
-                .retain(|_, known| !matches!(known, Known::Absent));
-            let held = names.known.values_mut().filter_map(|known| {
-                let Known::Held(node) = &*known else {
+                .entries
+                .retain(|_, known| !matches!(known, Entry::Absent));
+            let held = names.entries.values_mut().filter_map(|known| {
+                let Entry::Held(node) = &*known else {
                     return None;
                 };
-                let loose = Known::Loose(Arc::downgrade(node));
+                let loose = Entry::Loose(Arc::downgrade(node));
                 Some(core::mem::replace(known, loose))
             });
             held.collect()
@@ -463,9 +463,9 @@ impl Place {
     /// Has the directory forget `node`, which goes away.
     fn leave(&self, node: *const Node) {
         let mut names = self.dir.names.lock();
-        let known = names.known.get(&self.name);
-        if matches!(known, Some(Known::Loose(known)) if known.as_ptr() == node) {
-            names.known.remove(&self.name);
+        let known = names.entries.get(&self.name);
+        if matches!(known, Some(Entry::Loose(known)) if known.as_ptr() == node) {
+            names.entries.remove(&self.name);
         }
     }
 }
