@@ -446,6 +446,16 @@ impl<S: BlockSource> Filesystem<S> {
         Ok(replaced)
     }
 
+    /// A read changes only the access time.
+    pub fn accessed(&mut self, ino: u32, now: Time) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        inode.atime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
+    }
+
     /// Changes `ino`'s permissions, owner or times, and sets its `ctime`.
     pub fn set_attr(&mut self, ino: u32, attr: Attr, now: Time) -> Result<Inode, Error> {
         self.state()?;

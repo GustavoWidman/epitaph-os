@@ -391,6 +391,10 @@ fn fallocate_punch_and_unwritten_extents() {
     rig.fs.fallocate(ino, 0, 4 * MIB, true, now).unwrap();
     assert_eq!(rig.fs.inode(ino).unwrap().size, 0);
     let inode = rig.fs.inode(ino).unwrap();
+    let read = rig.now();
+    let after = rig.fs.accessed(ino, read).unwrap();
+    assert_eq!(after.atime, read);
+    assert_eq!(after.ctime, inode.ctime);
     let (blocks, unwritten) = rig.fs.allocation(&inode, 0).unwrap();
     assert!(unwritten && blocks.physical.is_some());
     assert_eq!(rig.fs.map(&inode, 0).unwrap().physical, None);
