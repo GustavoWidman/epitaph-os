@@ -367,15 +367,29 @@ impl Case {
             block.code
         };
         let mut data = self.memory;
-        let code = Code::new(&code);
-        // SAFETY: Inputs only address the reserved page. Both wrappers
-        // preserve the ABI, including the stack and direction flag. No
-        // bytes read from a recording ever become code or an address.
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), DATA as *mut u64, MEMORY);
-            code.run(&mut state);
-            ptr::copy_nonoverlapping(DATA as *const u64, data.as_mut_ptr(), MEMORY);
+        // Repeated encodings with different inputs can execute from
+        // the same immutable pages. Generate and compare every byte
+        // before reuse, and bound memory even for large random runs.
+        thread_local! {
+            static FUNCTIONS: std::cell::RefCell<std::collections::HashMap<Vec<u8>, Code>> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
         }
+        FUNCTIONS.with_borrow_mut(|functions| {
+            if functions.len() == 256 {
+                functions.clear();
+            }
+            let mapping = functions
+                .entry(code)
+                .or_insert_with_key(|bytes| Code::new(bytes));
+            // SAFETY: Inputs only address the reserved page. Both wrappers
+            // preserve the ABI, including the stack and direction flag. No
+            // bytes read from a recording ever become code or an address.
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), DATA as *mut u64, MEMORY);
+                mapping.run(&mut state);
+                ptr::copy_nonoverlapping(DATA as *const u64, data.as_mut_ptr(), MEMORY);
+            }
+        });
         if !direct {
             let (linked, output) = self.linked();
             assert_eq!(
@@ -452,6 +466,9 @@ fn main() {
         fault::install().unwrap();
     }
     match args.first().map(String::as_str) {
+        Some("lanes") => families::lanes(),
+        Some("families") => families::check(args[1].parse().unwrap()),
+        Some("integer") => integer::check(),
         Some("extensions") => extensions::check(),
         Some("ordering") => ordering::check(args[1].parse().unwrap()),
         Some("replay") => {
@@ -479,8 +496,11 @@ fn main() {
         mode => {
             let count = args.get(1).map_or(DEFAULT, |n| n.parse().unwrap());
             if mode == Some("check") {
+                families::lanes();
                 families::check(count);
                 integer::check();
+            }
+            if matches!(mode, Some("check" | "blocks")) {
                 division::check();
                 x87::check();
                 program::check();
