@@ -651,7 +651,7 @@ impl Reader<'_> {
         }
         let (g, rm) = self.modrm(bits)?;
         let group = match op {
-            0x00 | 0x01 | 0x28 | 0x29 => op >> 3,
+            0x00 | 0x01 | 0x08 | 0x09 | 0x20 | 0x21 | 0x28 | 0x29 | 0x30 | 0x31 => op >> 3,
             0x80 | 0x81 | 0x83 => g & 7,
             0xfe | 0xff if g & 7 <= 1 => {
                 if g & 1 == 0 {
@@ -680,17 +680,15 @@ impl Reader<'_> {
             _ => self.get(self.register(g, bits), bits),
         };
         let addr = self.addr(rm, true)?;
-        let how = match group {
-            0 => Add,
-            5 => Sub,
+        let (how, kind, source) = match group {
+            0 => (Add, Atomic::Add, arg),
+            1 => (Or, Atomic::Or, arg),
+            4 => (And, Atomic::And, arg),
+            5 => (Sub, Atomic::Add, b.alu(Sub, Imm(0), arg)),
+            6 => (Xor, Atomic::Xor, arg),
             _ => return None,
         };
-        let delta = if how == Add {
-            arg
-        } else {
-            b.alu(Sub, Imm(0), arg)
-        };
-        let old = b.atomic(Atomic::Add, bits, addr, delta);
+        let old = b.atomic(kind, bits, addr, source);
         b.flags(how, old, arg, b.low(b.alu(how, old, arg), bits), bits);
         if op >= 0xfe {
             b.flag(C, |_| Reg(C))

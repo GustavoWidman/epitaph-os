@@ -137,6 +137,12 @@ impl Arm {
         if lse {
             match kind {
                 Atomic::Add => self.word(size | 0x38e20023),
+                Atomic::And => {
+                    self.word(0xaa2203e2); // LDCLR takes the inverse mask
+                    self.word(size | 0x38e21023)
+                }
+                Atomic::Xor => self.word(size | 0x38e22023),
+                Atomic::Or => self.word(size | 0x38e23023),
                 Atomic::Swap => self.word(size | 0x38e28023),
                 Atomic::Compare(r) => {
                     self.memory(true, 3, Place::State(r));
@@ -152,8 +158,14 @@ impl Arm {
             }
             self.word(size | 0x085ffc23); // LDAXR
             let (source, back) = match kind {
-                Atomic::Add => {
-                    self.word(0x8b020065);
+                Atomic::Add | Atomic::And | Atomic::Xor | Atomic::Or => {
+                    self.word(match kind {
+                        Atomic::Add => 0x8b020065,
+                        Atomic::And => 0x8a020065,
+                        Atomic::Or => 0xaa020065,
+                        Atomic::Xor => 0xca020065,
+                        _ => unreachable!(),
+                    });
                     (5, 3)
                 }
                 Atomic::Swap => (2, 2),

@@ -61,6 +61,9 @@ impl Alu {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Atomic {
     Add,
+    Or,
+    And,
+    Xor,
     Swap,
     /// Compare with the low bits of this guest register.
     Compare(u8),

@@ -308,11 +308,19 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         _ if w & 0x3f200c00 == 0x38200000 => {
             let kind = match i.field(12, 4) {
                 0 => Atomic::Add,
+                1 => Atomic::And,
+                2 => Atomic::Xor,
+                3 => Atomic::Or,
                 8 => Atomic::Swap,
                 _ => return None,
             };
             let width = 8 << i.field(30, 2);
-            put(b, d, b.atomic(kind, width, Reg(n), reg(m)))
+            let source = if matches!(kind, Atomic::And) {
+                b.alu(Xor, reg(m), Imm(u64::MAX))
+            } else {
+                reg(m)
+            };
+            put(b, d, b.atomic(kind, width, Reg(n), source))
         }
         _ if w & 0x3fa07c00 == 0x08a07c00 && m != SP => {
             let width = 8 << i.field(30, 2);

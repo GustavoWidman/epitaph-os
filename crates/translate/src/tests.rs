@@ -50,6 +50,9 @@ impl Cpu {
                     let old = u64::from_le_bytes(value);
                     let next = match kind {
                         ir::Atomic::Add => old.wrapping_add(y),
+                        ir::Atomic::And => old & y,
+                        ir::Atomic::Or => old | y,
+                        ir::Atomic::Xor => old ^ y,
                         ir::Atomic::Swap => y,
                         ir::Atomic::Compare(r)
                             if old == self.slots[r as usize] & ir::mask(bits) =>
@@ -429,4 +432,16 @@ fn bit_string_extends_before_its_base() {
     cpu.memory[63] = 128;
     cpu.run(X86, &[0x48, 0x0f, 0xb3, 0x11]).unwrap();
     assert_eq!((cpu.slots[C as usize], cpu.memory[63]), (1, 0))
+}
+
+#[test]
+fn locked_or_zero_is_still_a_memory_access() {
+    let mut cpu = Cpu::new();
+    cpu.slots[4] = 32;
+    cpu.memory[32] = 255;
+    let bytes = [0xf0, 0x83, 0x0c, 0x24, 0];
+    cpu.run(X86, &bytes).unwrap();
+    assert_eq!((cpu.slots[Z as usize], cpu.memory[32]), (0, 255));
+    cpu.slots[4] = 256;
+    assert_eq!(cpu.run(X86, &bytes), Err(0))
 }
