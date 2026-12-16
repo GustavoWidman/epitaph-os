@@ -89,7 +89,15 @@ fn devices() {
     let open = || machine.on(Tunnel::open);
     let file = open();
     let features = file.get(TUNGETFEATURES) as u16;
-    for feature in [IFF_TUN, IFF_TAP, IFF_NO_PI, IFF_VNET_HDR, IFF_MULTI_QUEUE] {
+    const IFF_BACKPRESSURE: u16 = 0x80;
+    for feature in [
+        IFF_TUN,
+        IFF_TAP,
+        IFF_NO_PI,
+        IFF_VNET_HDR,
+        IFF_MULTI_QUEUE,
+        IFF_BACKPRESSURE,
+    ] {
         expect(features & feature, feature, "a feature");
     }
 
@@ -108,6 +116,12 @@ fn devices() {
         expect(refused, Err(EINVAL), "neither TUN nor TAP");
     }
 
+    {
+        let mut queued = open();
+        let flags = IFF_TUN | IFF_NO_PI | IFF_BACKPRESSURE;
+        queued.join("paced", flags).unwrap();
+        assert_eq!(queued.told().unwrap().1, flags);
+    }
     let mut one = open();
     expect(one.join("", IFF_TUN), Ok(()), "a device");
     expect(&one.name[..], "tun0", "its name");

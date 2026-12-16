@@ -743,6 +743,14 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
             let on = int()? != 0;
             socket.set(|settings| settings.passes.rights = on);
         }
+        // SO_RIGHTS_NOTRUNC substitutes a negative errno for a descriptor
+        // a security module refuses at receive time. No module here rejects
+        // individual descriptors. A short control buffer still truncates.
+        SocketOption(85) => {
+            if length != 4 || !matches!(int()?, 0 | 1) {
+                return Err(Errno::EINVAL);
+            }
+        }
         SocketOption::SO_PEEK_OFF => {
             let offset = int()?;
             socket.set(|settings| settings.peek_offset = offset);
