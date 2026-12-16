@@ -78,6 +78,31 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             b.flags(op, x, y, b.low(b.alu(op, x, y), bits), bits);
             condition_flags(b, &i, cond)
         }
+        _ if matches!(w & 0xbfe0fc00, 0x0e003c00 | 0x0e001c00) => {
+            let imm = i.field(16, 5);
+            let size = imm.trailing_zeros();
+            if size > 3 {
+                return None;
+            }
+            let width = 8 << size;
+            let bit = (imm >> (size + 1)) * u32::from(width);
+            let at = Imm(u64::from(bit % 64));
+            let half = (bit / 64) as u8;
+            if i.bit(13) {
+                if (width == 64) != i.bit(30) {
+                    return None;
+                }
+                let lane = Reg(crate::VECTOR + 2 * n + half);
+                put(b, d, b.low(b.alu(Shr, lane, at), width))
+            } else {
+                if !i.bit(30) {
+                    return None;
+                }
+                let dst = crate::VECTOR + 2 * d + half;
+                let kept = b.alu(And, Reg(dst), Imm(!(mask(width) << (bit % 64))));
+                b.write(dst, b.alu(Or, kept, b.alu(Shl, b.low(reg(n), width), at)))
+            }
+        }
         _ if w & 0xbfe0fc00 == 0x0e000c00 => {
             let size = i.field(16, 5).trailing_zeros();
             if size > 3 || (size == 3 && !i.bit(30)) {
@@ -733,6 +758,23 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0x7fbffc00 == 0x1e260000 && i.bit(31) == i.bit(22) => put(b, d, a),
         _ if w & 0x7fbffc00 == 0x1e270000 && i.bit(31) == i.bit(22) => scalar(reg(n)),
         _ if w & 0x9ff80c00 == 0x0f000400 => modified_immediate(b, i, dst)?,
+        _ if w & 0xbf20bc00 == 0x0e003800 => {
+            let bits = 8 << i.field(22, 2);
+            let high = u8::from(i.bit(14));
+            if bits == 64 && !i.bit(30) {
+                return None;
+            }
+            let part = |base| {
+                if i.bit(30) {
+                    Reg(base + high)
+                } else {
+                    b.alu(Shr, Reg(base), Imm(32 * u64::from(high)))
+                }
+            };
+            let halves = b.interleave(bits, part(x), part(y));
+            b.write(dst, halves[0]);
+            b.write(dst + 1, if i.bit(30) { halves[1] } else { Imm(0) })
+        }
         _ if w & 0xbf3ffc00 == 0x0e200800 => {
             // REV64 reverses the lane order within each 64-bit half.
             let size = i.field(22, 2);

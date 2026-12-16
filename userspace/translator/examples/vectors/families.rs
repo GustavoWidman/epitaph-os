@@ -4,11 +4,13 @@
 use super::{Arch, Case, Random, HOST, SEED};
 
 const SSE2: &[u8] = &[
-    0x64, 0x65, 0x66, 0xd5, 0xd8, 0xd9, 0xda, 0xdc, 0xdd, 0xde, 0xe0, 0xe3, 0xe4, 0xe5, 0xe8, 0xe9,
-    0xea, 0xec, 0xed, 0xee, 0x10, 0x11, 0x28, 0x29, 0x54, 0x55, 0x56, 0x57, 0x6f, 0x70, 0x74, 0x75,
-    0x76, 0x7f, 0xd4, 0xdb, 0xdf, 0xeb, 0xef, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+    0x60, 0x61, 0x62, 0x68, 0x69, 0x6a, 0x6c, 0x6d, 0x64, 0x65, 0x66, 0xd5, 0xd8, 0xd9, 0xda, 0xdc,
+    0xdd, 0xde, 0xe0, 0xe3, 0xe4, 0xe5, 0xe8, 0xe9, 0xea, 0xec, 0xed, 0xee, 0x10, 0x11, 0x28, 0x29,
+    0x54, 0x55, 0x56, 0x57, 0x6f, 0x70, 0x74, 0x75, 0x76, 0x7f, 0xd4, 0xdb, 0xdf, 0xeb, 0xef, 0xf8,
+    0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
 const SIMD: &[u32] = &[
+    0x0e003800, 0x0e403800, 0x0e803800, 0x4ec03800, 0x0e007800, 0x0e407800, 0x0e807800, 0x4ec07800,
     0x0e203400, 0x0e603400, 0x0ea03400, 0x4ee03400, 0x2e203400, 0x2e603400, 0x2ea03400, 0x6ee03400,
     0x0e206400, 0x0e606400, 0x0ea06400, 0x2e206400, 0x2e606400, 0x2ea06400, 0x0e206c00, 0x0e606c00,
     0x0ea06c00, 0x2e206c00, 0x2e606c00, 0x2ea06c00, 0x0e209c00, 0x0e609c00, 0x0ea09c00, 0x0e201c00,
@@ -44,6 +46,7 @@ fn float(rng: &mut Random, wide: bool) -> u64 {
 }
 
 pub(super) fn check(count: usize) {
+    move_lanes();
     compare_pairs();
     products();
     carry_chains();
@@ -327,6 +330,48 @@ fn carry_chains() {
             }
             let actual = case.execute(false);
             if HOST == Arch::X86 {
+                assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes)
+            }
+        }
+    }
+}
+
+fn move_lanes() {
+    let mut rng = Random(SEED ^ 0x50);
+    for arch in [Arch::Arm, Arch::X86] {
+        for i in 0..128u32 {
+            let mut case = Case::generate(arch, &mut rng, 0);
+            case.bytes.clear();
+            let v = (rng.next() & 7) as u32;
+            let r = i % 3 + 1;
+            match arch {
+                Arch::Arm => {
+                    let size = i % 4;
+                    let index = (rng.next() as u32) % (16 >> size);
+                    let imm = ((index * 2 + 1) << size) << 16;
+                    let word = if i & 4 == 0 {
+                        0x0e003c00 | u32::from(size == 3) << 30 | imm | v << 5 | r
+                    } else {
+                        0x4e001c00 | imm | r << 5 | v
+                    };
+                    case.bytes.extend(word.to_le_bytes());
+                }
+                Arch::X86 => {
+                    let op = [0x12, 0x13, 0x16, 0x17][i as usize % 4];
+                    let reg = i & 4 != 0 && op & 1 == 0;
+                    if i & 8 != 0 && !reg {
+                        case.bytes.push(0x66)
+                    }
+                    let rm = if reg {
+                        0xc0 | (rng.next() as u8 & 7)
+                    } else {
+                        6
+                    };
+                    case.bytes.extend([0x0f, op, (v as u8) << 3 | rm]);
+                }
+            }
+            let actual = case.execute(false);
+            if arch == HOST {
                 assert_eq!(actual, case.execute(true), "{:02x?}", case.bytes)
             }
         }

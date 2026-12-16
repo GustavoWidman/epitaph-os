@@ -568,6 +568,7 @@ impl Reader<'_> {
                     return None;
                 }
             }
+            0x12 | 0x13 | 0x16 | 0x17 if self.repeat == 0 => self.move_half(op)?,
             0x10 | 0x11 if self.repeat != 0 => self.scalar(op)?,
             0x58 | 0x59 | 0x5c | 0x5e if self.repeat == 0 => self.vector(op)?,
             0x2e | 0x2f | 0x58 | 0x59 | 0x5c | 0x5e => self.scalar(op)?,
@@ -578,7 +579,10 @@ impl Reader<'_> {
             | 0x28
             | 0x29
             | 0x54..=0x57
+            | 0x60..=0x62
             | 0x64..=0x66
+            | 0x68..=0x6a
+            | 0x6c..=0x6d
             | 0x6f
             | 0xd5
             | 0xd8..=0xda

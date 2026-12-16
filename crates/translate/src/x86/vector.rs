@@ -38,6 +38,21 @@ impl Reader<'_> {
         Some(())
     }
 
+    pub(super) fn move_half(&mut self, op: u8) -> Option<()> {
+        let (r, rm) = self.modrm(64)?;
+        let high = (op >> 2) & 1;
+        let slot = VECTOR + 2 * r + high;
+        match rm {
+            Operand::Register(n) if !self.word && op & 1 == 0 => {
+                self.b.write(slot, Reg(VECTOR + 2 * n + (high ^ 1)))
+            }
+            Operand::Memory(..) if op & 1 == 0 => self.b.write(slot, self.get(rm, 64)),
+            Operand::Memory(..) => self.put(rm, 64, Reg(slot)),
+            _ => return None,
+        }
+        Some(())
+    }
+
     pub(super) fn vector(&mut self, op: u8) -> Option<()> {
         let b = self.b;
         let aligned = match op {
@@ -56,6 +71,24 @@ impl Reader<'_> {
                 a
             }
         });
+        if matches!(op,0x60..=0x62|0x68..=0x6a|0x6c|0x6d) {
+            let high = u8::from(matches!(op, 0x68..=0x6a | 0x6d));
+            let bits = if op >= 0x6c { 64 } else { 8 << (op & 3) };
+            let a = Reg(base + high);
+            let other = match rm {
+                Operand::Register(n) => Reg(VECTOR + 2 * n + high),
+                _ => {
+                    // A full-width memory source can fault in either half.
+                    let addr = addr?;
+                    let pair = [b.load(addr, 64), b.load(b.alu(Add, addr, Imm(8)), 64)];
+                    pair[usize::from(high)]
+                }
+            };
+            let halves = b.interleave(bits, a, other);
+            b.write(base, halves[0]);
+            b.write(base + 1, halves[1]);
+            return Some(());
+        }
         for half in 0..2 {
             let dest = base + half;
             let operand = match (rm, addr) {

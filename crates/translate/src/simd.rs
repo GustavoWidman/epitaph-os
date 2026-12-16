@@ -174,6 +174,19 @@ impl Builder {
         result
     }
 
+    pub(super) fn interleave(&self, bits: u8, x: Value, y: Value) -> [Value; 2] {
+        let mut halves = [Imm(0); 2];
+        for n in 0..64 / bits {
+            for (source, v) in [(0, x), (1, y)] {
+                let shift = (2 * n + source) * bits;
+                let part = &mut halves[usize::from(shift / 64)];
+                let lane = self.low(self.alu(Shr, v, Imm(u64::from(n * bits))), bits);
+                *part = self.alu(Or, *part, self.alu(Shl, lane, Imm(u64::from(shift % 64))));
+            }
+        }
+        halves
+    }
+
     pub(super) fn packed(&self, op: Alu, bits: u8, x: Value, y: Value) -> Value {
         let mut result = Imm(0);
         for at in (0..64).step_by(bits as usize) {
