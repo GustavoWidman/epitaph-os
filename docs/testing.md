@@ -206,6 +206,8 @@ Programs share what they check with through the `cases` library. `cases::supervi
 
 Tests of `io_uring` and AIO make the calls themselves, through `cases::uring` and `cases::aio`, which map the rings and fill in the entries but hide nothing. `user::uring_setup` is about sizes, flags and waiting, `uring_files`, `uring_net`, `uring_buffers`, `uring_poll`, `uring_links` and `uring_wait` about the operations, `uring_register` about what a ring keeps, `uring_sqpoll` about rings with a polling thread, and `uring_ends` about rings, threads and programs that go away with requests under way. `user::uring_bench` prints what a request costs alone and in batches of 32, next to the same calls made one by one. The index arithmetic, the checks of entries, restrictions, buffer rings and slots are the host's to test, `cargo test -p uring`.
 
+Tests of `ptrace` hold their tracees through `cases::trace`, and tests of core dumps read the files with `cases::corefile`. `user::ptrace_storm` has tracers and tracees do as they like for a second, and looks for what is left of them. It writes its seed and what happened to the console, so both are in the log of the boot. `STORM_SEED` in the program starts it from a seed again, though with several CPUs not everything comes in the same order, and `STORM_SECONDS` makes it go on for longer than CI has time for, within the deadline of a test.
+
 ### A nix test
 
 A shell script `userspace/tests/nix/<name>.sh` is the test `nix::<name>`, run by busybox `sh` like any userspace script, in the `nix` boot. The programs' commands are linked from `/nix/profile/bin`, so a script starts with `PATH=/nix/profile/bin:/bin`.
