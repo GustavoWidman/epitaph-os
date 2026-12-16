@@ -79,9 +79,15 @@ fn together(path: &str, prefix: &str, report: &mut impl FnMut(&str, f64, &str)) 
         must(fs::write(path, "data"), path);
     }
     let stat = |of: usize| {
-        must(fs::metadata(&own[of]), &own[of]);
+        let path = &own[of];
+        move || {
+            must(fs::metadata(path), path);
+        }
     };
-    let open = |of: usize| drop(must(File::open(&own[of]), &own[of]));
+    let open = |of: usize| {
+        let path = &own[of];
+        move || drop(must(File::open(path), path))
+    };
     let mut report = |name: &str, nanos: f64| report(&format!("{prefix}{name}"), nanos, "ns");
     report("walk_threads", by_threads(cpus, stat));
     report("open_threads", by_threads(cpus, open));
@@ -89,13 +95,13 @@ fn together(path: &str, prefix: &str, report: &mut impl FnMut(&str, f64, &str)) 
     report("open_processes", by_processes(cpus, open));
 }
 
-/// Nanoseconds that one of `count` threads takes for a round of its own
-/// while the others do theirs.
-fn by_threads(count: usize, round: impl Fn(usize) + Sync) -> f64 {
-    let round = &round;
+/// Nanoseconds that one of `count` threads takes for a round of its own,
+/// which `make` gives it for its number, while the others do theirs.
+pub fn by_threads<R: FnMut()>(count: usize, make: impl Fn(usize) -> R + Sync) -> f64 {
+    let make = &make;
     std::thread::scope(|scope| {
         let threads: Vec<_> = (0..count)
-            .map(|of| scope.spawn(move || nanos_for_a_while(|| round(of))))
+            .map(|of| scope.spawn(move || nanos_for_a_while(make(of))))
             .collect();
         let each = threads
             .into_iter()
@@ -105,12 +111,12 @@ fn by_threads(count: usize, round: impl Fn(usize) + Sync) -> f64 {
 }
 
 /// [`by_threads`], with a process each.
-fn by_processes(count: usize, round: impl Fn(usize)) -> f64 {
+pub fn by_processes<R: FnMut()>(count: usize, make: impl Fn(usize) -> R) -> f64 {
     let (mut from, to) = must(io::pipe(), "pipe");
     let children: Vec<_> = (0..count)
         .map(|of| {
             sys::spawn(|| {
-                let nanos = nanos_for_a_while(|| round(of));
+                let nanos = nanos_for_a_while(make(of));
                 i32::from((&to).write_all(&nanos.to_le_bytes()).is_err())
             })
         })
@@ -127,7 +133,7 @@ fn by_processes(count: usize, round: impl Fn(usize)) -> f64 {
 
 /// Nanoseconds per `round`, over and over for long enough that whoever
 /// starts at about the same time does so next to it.
-fn nanos_for_a_while(mut round: impl FnMut()) -> f64 {
+pub fn nanos_for_a_while(mut round: impl FnMut()) -> f64 {
     const WHILE: Duration = Duration::from_millis(60);
     let (start, mut rounds) = (Instant::now(), 0_u32);
     loop {
