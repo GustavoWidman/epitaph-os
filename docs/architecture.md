@@ -80,6 +80,22 @@ Each CPU keeps a cache of up to 64 free single frames and, for each slab size cl
 
 `/proc/meminfo` names what the machine's memory is used for. `AnonPages`, `Shmem` and `Cached` are the pages that control groups account for, `Buffers` the cached pages of disks, which hold what a filesystem keeps besides the contents of files, `Slab` the heap's small objects with the room between them, `VmallocUsed` its larger buffers, and `KernelStack` and `PageTables` what they say. Each CPU counts what it takes and gives back, and the file adds that up. What is missing to `MemTotal` is little: buffers that devices were given at boot and pages on their way to a file. The kernel's image and the `PageInfo` array are not part of `MemTotal`. `SReclaimable` is zero, as the heap does not tell inodes and names from the rest.
 
+On `aarch64` with four CPUs and 512 MiB, an optimized kernel with a shell and nothing else uses about 10 MiB. `console::memory_idle` prints what the second half of this is made of:
+
+| What | KiB |
+| --- | --- |
+| The kernel's image: 3800 of code, 200 of data and 370 that start as zeros | 4400 |
+| `PageInfo`, 16 bytes for each page of memory | 2000 |
+| The files of the initramfs, in a tmpfs | 1700 |
+| Slabs of the heap, a quarter of them for nodes and names of that tmpfs | 750 |
+| Kernel stacks: 32 for each CPU's interrupts and 20 for each thread, the idle ones too | 370 |
+| Page tables | 190 |
+| Larger buffers of the heap: per-CPU blocks, hash tables and counters of the network | 200 |
+| Memory of programs | 110 |
+| Device rings, network buffers and what nothing counts | 400 |
+
+NixOS adds the pages of files, some 70 MiB, with 4 MiB of slabs for their inodes and indexes and 6 MiB of disk blocks, and 7 MiB of programs' memory.
+
 Memory never runs out for the kernel because a program took all of it. The machine counts as short of memory with less than a sixty-fourth of it free, at least 4 MiB and at most 64 MiB. Programs cannot have the last half of that, nor files, pipes and sockets the last quarter. Whoever takes a frame while the machine is short has to make room before it returns to user mode, or between the pages that a system call copies, in the steps by which a control group keeps its limit, but over all that there is: file pages that nobody maps, inodes that nobody uses, mapped file pages, dirty ones, and then a process, the one whose memory and `oom_score_adj` add up to the most. The last 64 MiB of file pages stay, or a sixty-fourth of memory if that is less, as they are mostly the code that runs. Only one process ends at a time, and the next one has to wait until the memory of the last is free. A fault that finds no page waits meanwhile and happens again, and a read or a write of a file waits for up to a second. The kernel prints which process it ended and how much memory it had; process 1 and those with an `oom_score_adj` of -1000 are safe.
 
 ## Kernel code and floating point
