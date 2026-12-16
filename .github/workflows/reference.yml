@@ -42,7 +42,7 @@ jobs:
           cache: aarch64-${{ matrix.root }}
       - name: Boot every test on Linux
         env:
-          EPITAPH_TIMEOUT_SCALE: "4"
+          EPITAPH_TIMEOUT_SCALE: "10"
           EPITAPH_SHARED_HOST: "1"
         run: >-
           cargo xtask test --arch aarch64 --root ${{ matrix.root }}

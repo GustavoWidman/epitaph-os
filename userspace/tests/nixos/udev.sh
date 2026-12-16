@@ -1,6 +1,6 @@
 # udev has gone through every device the kernel told it of, failed at none,
 # and has named the disk of the root and the network card.
-udevadm wait --settle --timeout=8 /dev/disk/by-label/epitaph-root \
+udevadm wait --settle --timeout=30 /dev/disk/by-label/epitaph-root \
     || { echo "udev has not named the disk of the root"; exit 1; }
 journalctl -u systemd-udevd --no-pager | grep 'Failed to' && exit 1
 

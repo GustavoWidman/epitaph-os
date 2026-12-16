@@ -5,6 +5,11 @@
 # done, as many measure time.
 set -eu
 here=$(dirname "$(readlink -f "$0")")
+# A test that takes longer hangs, unless QEMU makes up the CPUs.
+limit=15
+if grep -qw emulated /proc/cmdline; then
+    limit=60
+fi
 
 # one <results> <test>: status 77 is a test that has nothing to do here.
 one() {
@@ -12,7 +17,7 @@ one() {
     cd "$dir"
     # Some run it, by a path from where they are.
     ln -s "$here/exec-target.t" .
-    timeout -s KILL 15 "$here/$2.t" > "$1/$2.log" 2>&1 < /dev/null || status=$?
+    timeout -s KILL "$limit" "$here/$2.t" > "$1/$2.log" 2>&1 < /dev/null || status=$?
     cd /
     rm -rf "$dir"
     case $status in
