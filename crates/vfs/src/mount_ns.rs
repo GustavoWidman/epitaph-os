@@ -181,16 +181,19 @@ impl MountNs {
         with: NewMount,
     ) -> Arc<MountNs> {
         let ns = MountNs::new(&self.family, inode, owner, Some(counted));
+        self.over_nullfs(&ns, alloc::vec![new_mount(fs, with)]);
+        ns
+    }
+
+    fn over_nullfs(&self, ns: &Arc<MountNs>, mut tree: Tree) {
         let bottom = new_mount(Arc::new(Nothing), MountFlags::RDONLY.into());
-        let root = new_mount(fs, with);
-        root.put(bottom.root_path());
-        root.lock(self.root().mount.is_locked());
-        let tree = alloc::vec![bottom, root];
+        tree[0].put(bottom.root_path());
+        tree[0].lock(self.root().mount.is_locked());
+        tree.insert(0, bottom);
         if ns.owner != self.owner {
             lock_tree(&tree);
         }
         ns.settle(tree);
-        ns
     }
 
     /// The namespace with `serial`, of all that came from the first one.
@@ -426,8 +429,22 @@ impl MountNs {
         }
         let copy = match recursive {
             true => {
-                let skip = Unbindable::Skip;
+                let skip = if matches!(how, Copied::Slave) {
+                    Unbindable::Copy
+                } else {
+                    Unbindable::Skip
+                };
                 propagation::copy_tree(&from.mount, &from.dentry, how, skip)
+            }
+            false
+                if matches!(how, Copied::Slave)
+                    && from.mount.children().iter().any(|child| {
+                        child
+                            .mountpoint()
+                            .is_some_and(|at| at.dentry.is_within(&from.dentry))
+                    }) =>
+            {
+                return Err(Errno::EINVAL)
             }
             false if has_locked_under(from) => return Err(Errno::EINVAL),
             false => alloc::vec![from.mount.copy(&from.dentry, how)],
@@ -679,7 +696,7 @@ impl MountNs {
     /// `open_tree` with `OPEN_TREE_CLONE`: a copy of what `from` shows, as a
     /// tree that only the namespace returned holds.
     pub fn copy_apart(&self, from: &Path, recursive: bool) -> Result<(Path, Arc<MountNs>)> {
-        self.copy_with(from, recursive, None)
+        self.copy_with(from, recursive, self.apart(), None)
     }
 
     /// A clone for open_tree_attr that clears or replaces the inherited
@@ -690,18 +707,37 @@ impl MountNs {
         recursive: bool,
         cred: &Cred,
     ) -> Result<(Path, Arc<MountNs>)> {
-        self.copy_with(from, recursive, Some(cred))
+        self.copy_with(from, recursive, self.apart(), Some(cred))
+    }
+
+    /// OPEN_TREE_NAMESPACE copies a directory over the bottom of a new
+    /// namespace. An owner with less authority must keep every child mount.
+    pub fn copy_namespace(
+        &self,
+        owner: UserNs,
+        inode: u32,
+        counted: NsCount,
+        from: &Path,
+        recursive: bool,
+    ) -> Result<Arc<MountNs>> {
+        if !from.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        let ns = MountNs::new(&self.family, inode, owner, Some(counted));
+        Ok(self.copy_with(from, recursive, ns, None)?.1)
     }
 
     fn copy_with(
         &self,
         from: &Path,
         recursive: bool,
+        ns: Arc<MountNs>,
         reset: Option<&Cred>,
     ) -> Result<(Path, Arc<MountNs>)> {
-        let ns = self.apart();
         let _tree = TREE.lock();
-        let how = if reset.is_some() {
+        let how = if ns.owner != self.owner {
+            Copied::Slave
+        } else if reset.is_some() {
             Copied::Unmapped
         } else {
             Copied::Alike
@@ -713,7 +749,11 @@ impl MountNs {
             }
         }
         let root = copy[0].root_path();
-        ns.settle(copy);
+        if ns.anonymous {
+            ns.settle(copy);
+        } else {
+            self.over_nullfs(&ns, copy);
+        }
         Ok((root, ns))
     }
 
