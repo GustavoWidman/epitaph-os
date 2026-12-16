@@ -3,8 +3,9 @@
 //! on the same CPU.
 
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use cases::cputime::clock;
 use cases::identity::{become_user, expect, isolated, must};
 use cases::raw::{call, Sys, EACCES, EINVAL, EPERM, ESRCH};
 use cases::{cpu, fail, sys};
@@ -12,6 +13,7 @@ use cases::{cpu, fail, sys};
 const PRIO_PROCESS: u64 = 0;
 const PRIO_PGRP: u64 = 1;
 const PRIO_USER: u64 = 2;
+const CLOCK_MONOTONIC: i32 = 1;
 
 fn set(which: u64, who: i32, nice: i32) -> Result<u64, i32> {
     call(Sys::setpriority, [which, who as u64, nice as u64])
@@ -35,10 +37,11 @@ fn shown(pid: &str) -> (i32, i32) {
 }
 
 /// How many rounds of work a child with each nice value gets done while
-/// both run on one CPU.
+/// both run on one CPU. They stop at the same time, as the nicer one may
+/// not get to run for long after the start.
 fn share(nices: [i32; 2]) -> [u64; 2] {
     let one = cpu::usable()[0];
-    // Both read the end of this once they are ready and the parent lets go.
+    // Tells each of them when to stop, once both are ready.
     let (gate, gatekeeper) = sys::pipe_pair();
     let (ready, tell) = sys::pipe_pair();
     let children = nices.map(|nice| {
@@ -51,10 +54,13 @@ fn share(nices: [i32; 2]) -> [u64; 2] {
                 sys::close(gatekeeper);
                 sys::close(tell);
             }
-            let _ = sys::read_to_end(gate);
+            let mut end = [0u8; 8];
+            // SAFETY: the buffer has room for what is asked for.
+            let got = unsafe { sys::read(gate, end.as_mut_ptr().cast(), end.len()) };
+            expect(got, 8, "reading when to stop");
+            let end = Duration::from_nanos(u64::from_ne_bytes(end));
             let mut rounds = 0u64;
-            let begin = Instant::now();
-            while begin.elapsed() < Duration::from_millis(500) {
+            while clock(CLOCK_MONOTONIC) < end {
                 cpu::spin(1 << 10);
                 rounds += 1;
             }
@@ -68,6 +74,9 @@ fn share(nices: [i32; 2]) -> [u64; 2] {
     // SAFETY: the parent has no other use of its copies of the ends.
     unsafe { sys::close(tell) };
     let _ = sys::read_to_end(ready);
+    let end = clock(CLOCK_MONOTONIC) + Duration::from_millis(500);
+    let end = (end.as_nanos() as u64).to_ne_bytes();
+    must(sys::write_all(gatekeeper, &[end, end].concat()), "a start");
     // SAFETY: as above.
     unsafe { sys::close(gatekeeper) };
     children.map(|read| {
