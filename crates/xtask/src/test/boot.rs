@@ -230,9 +230,16 @@ impl Session {
         // Some of what QEMU emulates does not work, which a test may want to
         // know.
         let emulated = (boot.accel == Accel::Tcg).then(|| "emulated".to_string());
+        // The headless serial console is a pipe. Tell systemd it cannot
+        // answer terminal queries. An interactive boot has its own TERM.
+        let terminal = matches!(
+            boot.kind,
+            BootKind::Image(Image::NixosSystemd | Image::Server)
+        )
+        .then(|| "systemd.tty.term.console=dumb".to_string());
         let more = boot.variant.options.clone();
         let options = root.into_iter().chain(tests).chain(without);
-        let options = options.chain(emulated).chain(more);
+        let options = options.chain(emulated).chain(terminal).chain(more);
         let options: Vec<String> = options.collect();
         let options = options.join(" ");
         let mut command = match kernel {
