@@ -30,7 +30,7 @@ use super::{
 use crate::{
     fs::nameless::socket_inode,
     namespace::{Net, NetNs},
-    netdev::ioctl,
+    netdev::{ioctl, socket::Control},
     poll::Head,
     process::{signal::Restart, with_cred},
     sync::IrqSpinLock,
@@ -175,6 +175,11 @@ struct Outgoing {
     data: Bytes,
 }
 
+/// A software transmit timestamp waiting on the error queue.
+pub struct Sent {
+    pub data: Vec<u8>,
+    pub control: [Control; 2],
+}
 struct State {
     /// The bound address, in its own family: an IPv6 socket bound to an
     /// IPv4-mapped address holds the IPv4 one.
@@ -199,6 +204,9 @@ struct State {
     cork: bool,
     /// The datagram that the sends so far have left to be added to.
     pending: Option<Outgoing>,
+    sent: VecDeque<Sent>,
+    sent_bytes: usize,
+    next_id: u32,
 }
 
 pub struct UdpSocket {
@@ -256,6 +264,9 @@ impl UdpSocket {
                 batches: false,
                 cork: false,
                 pending: None,
+                sent: VecDeque::new(),
+                sent_bytes: 0,
+                next_id: 0,
             }),
             head: Arc::new(Head::new()),
             inode: socket_inode(),
@@ -549,8 +560,74 @@ impl UdpSocket {
         packet.gso = segment.map(|size| size as u16);
         let mut out = Queue::new(&self.net);
         out.net.inet.stats.count(route.dst.is_ipv6(), Stat::UdpOut);
+        let sent = options.stamps.transmit().then(|| {
+            let data = if options.stamps.only_time() {
+                Vec::new()
+            } else {
+                let mut ethernet = [0u8; 14];
+                ethernet[12..].copy_from_slice(
+                    &if dst.is_ipv4() { 0x0800u16 } else { 0x86ddu16 }.to_be_bytes(),
+                );
+                let header = if path.local.is_some() {
+                    &ethernet[..]
+                } else {
+                    &[]
+                };
+                net::View::new(header, &packet).copy(usize::MAX)
+            };
+            (data, crate::time::realtime())
+        });
         out.send_from(packet, sender);
-        out.send()
+        out.send()?;
+        if let Some((data, at)) = sent {
+            self.sent(data, at, options.stamps);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn sent(&self, data: Vec<u8>, at: core::time::Duration, stamps: crate::stamp::Stamps) {
+        let Some(stamp) = stamps.software(Some(at)) else {
+            return;
+        };
+        // sock_extended_err, followed by an unspecified offender address.
+        let (level, kind, addr) = match self.family {
+            Family::V4 => (0, 11, 16),
+            Family::V6 => (41, 25, 28),
+        };
+        let mut error = alloc::vec![0;16+addr];
+        error[..4].copy_from_slice(&(Errno::ENOMSG as u32).to_ne_bytes());
+        error[4] = 4; // SO_EE_ORIGIN_TIMESTAMPING
+        let mut state = self.state.lock();
+        if stamps.id() {
+            error[12..16].copy_from_slice(&state.next_id.to_ne_bytes());
+            state.next_id = state.next_id.wrapping_add(1);
+        }
+        let cost = data.len() + OVERHEAD;
+        if state.sent_bytes + state.inbox.bytes + cost > limit(&state.options) {
+            return;
+        }
+        state.sent_bytes += cost;
+        state.sent.push_back(Sent {
+            data,
+            control: [
+                stamp,
+                Control {
+                    level,
+                    kind,
+                    data: error,
+                },
+            ],
+        });
+        drop(state);
+        self.head.notify(PollEvents::ERR);
+    }
+
+    pub fn recv_error(&self) -> Result<Sent, Errno> {
+        let mut state = self.state.lock();
+        let sent = state.sent.pop_front().ok_or(Errno::EAGAIN)?;
+        state.sent_bytes -= sent.data.len() + OVERHEAD;
+        Ok(sent)
     }
 
     /// Receives one datagram, handing up to `max` bytes of it to `sink`.
@@ -694,7 +771,11 @@ impl UdpSocket {
     pub fn set_options(&self, change: impl FnOnce(&mut Common)) {
         let mut state = self.state.lock();
         state.local_path = None;
+        let id = state.options.stamps.id();
         change(&mut state.options);
+        if !id && state.options.stamps.id() {
+            state.next_id = 0;
+        }
     }
 
     pub fn take_error(&self) -> Option<Errno> {
@@ -713,7 +794,7 @@ impl UdpSocket {
         if state.read_shut && state.write_shut {
             ready = ready | PollEvents::HUP;
         }
-        if state.error.is_some() {
+        if state.error.is_some() || !state.sent.is_empty() {
             ready = ready | PollEvents::ERR;
         }
         ready | WRITABLE

@@ -15,6 +15,9 @@ const SO_TIMESTAMPNS_NEW: u32 = 64;
 
 const TIMESTAMPING: u32 = 37;
 const TIMESTAMPING_NEW: u32 = 65;
+const TX_SOFTWARE: u32 = 2;
+const OPT_ID: u32 = 128;
+const OPT_TSONLY: u32 = 2048;
 const RX_SOFTWARE: u32 = 8;
 const SOFTWARE: u32 = 16;
 
@@ -48,12 +51,17 @@ impl Stamps {
         matches!(name, TIMESTAMPING | TIMESTAMPING_NEW)
     }
 
-    pub fn request(name: u32, flags: i32) -> Result<Self, Errno> {
+    pub fn request(name: u32, flags: i32, udp: bool) -> Result<Self, Errno> {
         let flags = flags as u32;
         if flags >= 1 << 19 {
             return Err(Errno::EINVAL);
         }
-        if flags & !(SOFTWARE | RX_SOFTWARE) != 0 {
+        let tx = if udp {
+            TX_SOFTWARE | OPT_ID | OPT_TSONLY
+        } else {
+            0
+        };
+        if flags & !(SOFTWARE | RX_SOFTWARE | tx) != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
         Ok(Self {
@@ -66,6 +74,16 @@ impl Stamps {
     pub fn configure(&mut self, request: Self) {
         self.flags = request.flags;
         self.new = request.new;
+    }
+
+    pub fn transmit(self) -> bool {
+        self.flags & (TX_SOFTWARE | SOFTWARE) == TX_SOFTWARE | SOFTWARE
+    }
+    pub fn id(self) -> bool {
+        self.flags & OPT_ID != 0
+    }
+    pub fn only_time(self) -> bool {
+        self.flags & OPT_TSONLY != 0
     }
 
     pub fn flags(self) -> [u8; 8] {

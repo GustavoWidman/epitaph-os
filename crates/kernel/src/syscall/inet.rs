@@ -1004,7 +1004,11 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 set_common(&socket, |options| options.txtime = Some(flags));
             }
             name if Stamps::timestamping(name) => {
-                let request = Stamps::request(name, read_int(value, length)?)?;
+                let request = Stamps::request(
+                    name,
+                    read_int(value, length)?,
+                    matches!(socket, Socket::Udp(_)),
+                )?;
                 set_common(&socket, |options| options.stamps.configure(request));
             }
             name if Stamps::have(name) => {
@@ -1595,6 +1599,21 @@ pub fn recvfrom(
     address: u64,
     address_length: u64,
 ) -> Result {
+    if let Socket::Udp(udp) = socket {
+        if raw_flags & MSG_ERRQUEUE != 0 {
+            let sent = udp.recv_error()?;
+            let copied = sent.data.len().min(length as usize);
+            uaccess::copy_to_user(buf, &sent.data[..copied])?;
+            if address != 0 {
+                super::net::put_address(address, address_length, &[])?;
+            }
+            return Ok(if raw_flags & MSG_TRUNC != 0 {
+                sent.data.len()
+            } else {
+                copied
+            } as u64);
+        }
+    }
     let flags = flags(socket, raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
     let vectors = &[Iovec {
@@ -1622,6 +1641,23 @@ pub fn receive_message(
     header: &mut Msghdr,
     raw_flags: u32,
 ) -> Result {
+    if let Socket::Udp(udp) = socket {
+        if raw_flags & MSG_ERRQUEUE != 0 {
+            let sent = udp.recv_error()?;
+            let copied = Sink::new(vectors, false).put(&sent.data)?;
+            header.msg_namelen = 0;
+            header.msg_flags = MSG_ERRQUEUE;
+            if copied < sent.data.len() {
+                header.msg_flags |= MSG_TRUNC;
+            }
+            control::write(header, &sent.control)?;
+            return Ok(if raw_flags & MSG_TRUNC != 0 {
+                sent.data.len()
+            } else {
+                copied
+            } as u64);
+        }
+    }
     let flags = flags(socket, raw_flags)?;
     let stream = matches!(socket, Socket::Tcp(_));
     let mut sink = Sink::new(vectors, stream && flags.trunc);

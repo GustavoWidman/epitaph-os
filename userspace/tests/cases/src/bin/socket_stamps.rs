@@ -26,6 +26,8 @@ fn main() {
     assert_eq!(us, [ns[0], ns[1] / 1000]);
     for name in [37, 65] {
         set_int(&fd, SOL_SOCKET, name, 24).unwrap();
+        // Linux enables software receive timestamps from a work queue.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(get_opt::<[i32; 2]>(&fd, SOL_SOCKET, name).unwrap(), [24, 0]);
         send();
         let mut data = [0u8; 1];
