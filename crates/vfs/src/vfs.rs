@@ -284,7 +284,8 @@ impl Vfs {
             }
             FileType::Socket | FileType::Symlink => return Err(Errno::ENXIO),
         };
-        let file = file.with_rights(rights);
+        let mut file = file.with_rights(rights);
+        file.created = created;
         file.opened();
         if empties {
             file.empty(caller.cred)?;
