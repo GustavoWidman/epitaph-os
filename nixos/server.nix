@@ -14,6 +14,15 @@
   networking.dhcpcd.denyInterfaces = [ "veth*" ];
   services.dbus.implementation = "broker";
 
+  services.redis = {
+    package = pkgs.valkey;
+    servers.cache = {
+      enable = true;
+      appendOnly = true;
+      appendFsync = "always";
+    };
+  };
+
   services.postgresql = {
     enable = true;
     ensureDatabases = [ "app" ];
