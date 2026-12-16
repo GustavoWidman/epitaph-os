@@ -394,8 +394,19 @@ pub fn statfs(path: u64, buf: u64) -> Result {
 
 pub fn fstatfs(fd: i32, buf: u64) -> Result {
     let file = file(fd)?;
-    let location = file.path().ok_or(Errno::ENOSYS)?;
-    uaccess::write(buf, &statfs_of(location))?;
+    let location = file.path().cloned().or_else(|| nameless::location(&file));
+    let stats = match location {
+        Some(path) => statfs_of(&path),
+        None => Statfs {
+            f_type: 0x0904_1934, // ANON_INODE_FS_MAGIC
+            f_bsize: PAGE_SIZE as i64,
+            f_frsize: PAGE_SIZE as i64,
+            f_namelen: vfs::NAME_MAX as i64,
+            f_flags: ST_VALID,
+            ..Statfs::zeroed()
+        },
+    };
+    uaccess::write(buf, &stats)?;
     Ok(0)
 }
 
