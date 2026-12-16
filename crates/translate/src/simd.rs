@@ -1,0 +1,113 @@
+//! Scalar arithmetic uses the host's default round-to-nearest mode.
+//! Keep the guest's NaN choice explicit. For a comparison, order the
+//! bit patterns as integers after folding the two zeros together.
+
+use crate::ir::{
+    mask,
+    Alu::{self, *},
+    Builder, Op,
+    Value::{self, *},
+};
+use crate::{Arch, A, C, N, P, V, Z};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Float {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+fn infinity(bits: u8) -> u64 {
+    if bits == 64 {
+        f64::INFINITY.to_bits()
+    } else {
+        f32::INFINITY.to_bits().into()
+    }
+}
+
+impl Builder {
+    fn nan(&self, x: Value, bits: u8) -> Value {
+        self.alu(Less, Imm(infinity(bits)), self.low(x, bits - 1))
+    }
+
+    pub(super) fn float(&self, how: Float, bits: u8, x: Value, y: Value) -> Value {
+        let raw = self.step(Op::Float(how, bits), x, y);
+        let quiet = if bits == 64 { 1 << 51 } else { 1 << 22 };
+        let sign = if self.guest == Arch::X86 {
+            1 << (bits - 1)
+        } else {
+            0
+        };
+        let invalid = Imm(sign | infinity(bits) | quiet);
+        let exceptional = self.select(self.nan(y, bits), self.alu(Or, y, Imm(quiet)), invalid);
+        let mut nan = self.select(self.nan(x, bits), self.alu(Or, x, Imm(quiet)), exceptional);
+        if self.guest == Arch::Arm {
+            // Arm gives a signaling NaN precedence over a quiet one.
+            let signaling = |v| {
+                self.alu(
+                    And,
+                    self.nan(v, bits),
+                    self.alu(Eq, self.alu(And, v, Imm(quiet)), Imm(0)),
+                )
+            };
+            nan = self.select(
+                self.alu(And, signaling(y), self.invert(signaling(x))),
+                exceptional,
+                nan,
+            )
+        }
+        self.select(self.nan(raw, bits), nan, raw)
+    }
+
+    pub(super) fn compare_float(&self, bits: u8, x: Value, y: Value) {
+        let key = |v| {
+            let magnitude = self.low(v, bits - 1);
+            let sign = Imm(1 << (bits - 1));
+            self.select(
+                self.bit(v, bits - 1),
+                self.alu(Sub, sign, magnitude),
+                self.alu(Add, sign, magnitude),
+            )
+        };
+        let unordered = self.alu(Or, self.nan(x, bits), self.nan(y, bits));
+        let (left, right) = (key(x), key(y));
+        let less = self.alu(And, self.invert(unordered), self.alu(Less, left, right));
+        let equal = self.alu(And, self.invert(unordered), self.alu(Eq, left, right));
+        match self.guest {
+            Arch::Arm => {
+                self.write(N, less);
+                self.write(Z, equal);
+                self.write(C, self.invert(less));
+                self.write(V, unordered)
+            }
+            Arch::X86 => {
+                self.write(C, self.alu(Or, less, unordered));
+                self.write(P, unordered);
+                self.write(Z, self.alu(Or, equal, unordered));
+                for flag in [N, V, A] {
+                    self.write(flag, Imm(0))
+                }
+            }
+        }
+    }
+
+    pub(super) fn packed(&self, op: Alu, bits: u8, x: Value, y: Value) -> Value {
+        let mut result = Imm(0);
+        for at in (0..64).step_by(bits as usize) {
+            let lane = |v| self.low(self.alu(Shr, v, Imm(at)), bits);
+            let v = self.alu(op, lane(x), lane(y));
+            let v = if op == Eq {
+                self.alu(Sub, Imm(0), v)
+            } else {
+                v
+            };
+            result = self.alu(
+                Or,
+                result,
+                self.alu(Shl, self.alu(And, v, Imm(mask(bits))), Imm(at)),
+            )
+        }
+        result
+    }
+}

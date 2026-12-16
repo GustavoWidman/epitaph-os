@@ -1,6 +1,8 @@
 //! Long mode, AMD64 APM volume 3, chapter 1 and appendix A. Keep
 //! RIP-relative addresses unevaluated until the immediate has been read.
 
+mod vector;
+
 use crate::ir::{
     mask,
     Alu::*,
@@ -433,9 +435,23 @@ impl Reader<'_> {
                     return None;
                 }
             }
-            0x10 | 0x11 | 0x28 | 0x29 | 0x54..=0x57 | 0x6f | 0x7f | 0xdb | 0xdf | 0xeb | 0xef => {
-                self.vector(op)?
-            }
+            0x10 | 0x11 if self.repeat != 0 => self.scalar(op)?,
+            0x2e | 0x2f | 0x58 | 0x59 | 0x5c | 0x5e => self.scalar(op)?,
+            0x6e | 0x7e | 0xd6 => self.move_lane(op)?,
+            0x10
+            | 0x11
+            | 0x28
+            | 0x29
+            | 0x54..=0x57
+            | 0x6f
+            | 0x7f
+            | 0xdb
+            | 0xdf
+            | 0xeb
+            | 0xef
+            | 0x74..=0x76
+            | 0xd4
+            | 0xf8..=0xfe => self.vector(op)?,
             0x40..=0x4f => {
                 let (r, rm) = self.modrm(bits)?;
                 let result = b.select(b.condition(op & 15), self.get(rm, bits), Reg(r));
@@ -588,55 +604,6 @@ impl Reader<'_> {
             b.write(V, b.select(zero, Reg(V), overflow))
         }
         self.put(rm, bits, result);
-        Some(())
-    }
-
-    fn vector(&mut self, op: u8) -> Option<()> {
-        let b = self.b;
-        let aligned = match op {
-            0x10 | 0x11 if self.repeat == 0 => false,
-            0x28 | 0x29 | 0x54..=0x57 if self.repeat == 0 => true,
-            0x6f | 0x7f if self.repeat == 0xf3 && !self.word => false,
-            0x6f | 0x7f | 0xdb | 0xdf | 0xeb | 0xef if self.word && self.repeat == 0 => true,
-            _ => return None,
-        };
-        let (r, rm) = self.modrm(64)?;
-        let base = crate::VECTOR + 2 * r;
-        let addr = self.addr(rm, true).map(|a| {
-            if aligned {
-                b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0))
-            } else {
-                a
-            }
-        });
-        for half in 0..2 {
-            let dest = base + half;
-            let operand = match (rm, addr) {
-                (Operand::Register(reg), _) => Operand::Register(crate::VECTOR + 2 * reg + half),
-                (_, Some(a)) => Operand::Memory(b.alu(Add, a, Imm(u64::from(half) * 8)), false),
-                _ => return None,
-            };
-            if matches!(op, 0x11 | 0x29 | 0x7f) {
-                match operand {
-                    Operand::Memory(a, _) => b.store(a, 64, Reg(dest)),
-                    Operand::Register(n) => b.write(n, Reg(dest)),
-                    _ => unreachable!(),
-                }
-                continue;
-            }
-            let value = match operand {
-                Operand::Memory(a, _) => b.load(a, 64),
-                _ => self.get(operand, 64),
-            };
-            let v = match op {
-                0x54 | 0xdb => b.alu(And, Reg(dest), value),
-                0x55 | 0xdf => b.alu(And, b.alu(Xor, Reg(dest), Imm(u64::MAX)), value),
-                0x56 | 0xeb => b.alu(Or, Reg(dest), value),
-                0x57 | 0xef => b.alu(Xor, Reg(dest), value),
-                _ => value,
-            };
-            b.write(dest, v)
-        }
         Some(())
     }
 }

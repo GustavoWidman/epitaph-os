@@ -11,6 +11,7 @@ extern crate alloc;
 mod arm;
 mod emit;
 mod ir;
+mod simd;
 mod x86;
 
 #[cfg(test)]

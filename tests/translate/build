@@ -11,6 +11,7 @@ for arch in aarch64 x86_64; do
     target=$arch-unknown-linux-musl
     lib=$root/lib/rustlib/$target/lib/self-contained
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c answer.c -o "$out/c-$arch.o"
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -ffp-contract=off -c float.c -o "$out/float-$arch.o"
     rustc --edition 2021 --target "$target" --emit obj -C panic=abort -C opt-level=2 answer.rs -o "$out/rust-$arch.o"
     set --
     if [ "$arch" = aarch64 ]; then set -- -march=armv8-a+lse; fi
@@ -21,7 +22,7 @@ for arch in aarch64 x86_64; do
         "$EPITAPH_CLANG" --target="$target" "$@" -c fault.S -o "$out/$fault-$arch.o"
         "$link" -flavor gnu -static -Ttext=0x400000 "$out/$fault-$arch.o" -o "$out/$fault-$arch"
     done
-    names="c rust atomic"
+    names="c rust atomic float"
     if [ -n "${EPITAPH_TRANSLATE_BENCH:-}" ]; then
         set --
         if [ "$arch" = aarch64 ]; then set -- -march=armv8-a+lse; fi

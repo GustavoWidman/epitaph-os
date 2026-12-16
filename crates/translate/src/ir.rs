@@ -73,6 +73,7 @@ pub(super) enum Atomic {
 pub(super) enum Op {
     Atomic(u8, Atomic),
     Fence,
+    Float(crate::simd::Float, u8),
     Compute(Alu),
     Load(u8),
     Store(u8),
@@ -325,7 +326,7 @@ pub(super) fn prune(block: &mut [Instruction]) {
         let mut fault = false;
         for n in (0..i.steps.len()).rev() {
             let step = &mut i.steps[n];
-            let effect = !matches!(step.op, Op::Compute(_));
+            let effect = !matches!(step.op, Op::Compute(_) | Op::Float(..));
             fault |= effect;
             step.live = effect || needed[n];
             if step.live {

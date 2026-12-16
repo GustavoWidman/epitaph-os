@@ -72,6 +72,20 @@ impl Machine for X86 {
     }
     fn apply(&mut self, op: Op, _: crate::Features, frame: usize) {
         match op {
+            Op::Float(op, bits) => {
+                use crate::simd::Float::*;
+                let rex = if bits == 64 { 0x48 } else { 0x40 };
+                self.bytes(&[0x66, rex, 0x0f, 0x6e, 0xc0]);
+                self.bytes(&[0x66, rex, 0x0f, 0x6e, 0xc9]);
+                let opcode = match op {
+                    Add => 0x58,
+                    Sub => 0x5c,
+                    Mul => 0x59,
+                    Div => 0x5e,
+                };
+                self.bytes(&[if bits == 64 { 0xf2 } else { 0xf3 }, 0x0f, opcode, 0xc1]);
+                self.bytes(&[0x66, rex, 0x0f, 0x7e, 0xc0])
+            }
             Op::Fence => self.bytes(&[0x0f, 0xae, 0xf0]),
             Op::Atomic(bits, kind) => self.atomic(kind, bits),
             Op::SkipZero(status) => {

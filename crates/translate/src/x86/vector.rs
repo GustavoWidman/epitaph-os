@@ -1,0 +1,154 @@
+//! Legacy SSE2 moves, scalar operations and integer lanes.
+
+use super::{Operand, Reader};
+use crate::ir::{Alu::*, Value::*};
+use crate::{simd::Float, VECTOR};
+
+impl Reader<'_> {
+    pub(super) fn vector(&mut self, op: u8) -> Option<()> {
+        let b = self.b;
+        let aligned = match op {
+            0x10 | 0x11 if self.repeat == 0 => false,
+            0x28 | 0x29 | 0x54..=0x57 if self.repeat == 0 => true,
+            0x6f | 0x7f if self.repeat == 0xf3 && !self.word => false,
+            _ if self.word && self.repeat == 0 => true,
+            _ => return None,
+        };
+        let (r, rm) = self.modrm(64)?;
+        let base = crate::VECTOR + 2 * r;
+        let addr = self.addr(rm, true).map(|a| {
+            if aligned {
+                b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0))
+            } else {
+                a
+            }
+        });
+        for half in 0..2 {
+            let dest = base + half;
+            let operand = match (rm, addr) {
+                (Operand::Register(reg), _) => Operand::Register(crate::VECTOR + 2 * reg + half),
+                (_, Some(a)) => Operand::Memory(b.alu(Add, a, Imm(u64::from(half) * 8)), false),
+                _ => return None,
+            };
+            if matches!(op, 0x11 | 0x29 | 0x7f) {
+                match operand {
+                    Operand::Memory(a, _) => b.store(a, 64, Reg(dest)),
+                    Operand::Register(n) => b.write(n, Reg(dest)),
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            let value = match operand {
+                Operand::Memory(a, _) => b.load(a, 64),
+                _ => self.get(operand, 64),
+            };
+            let v = match op {
+                0x54 | 0xdb => b.alu(And, Reg(dest), value),
+                0x55 | 0xdf => b.alu(And, b.alu(Xor, Reg(dest), Imm(u64::MAX)), value),
+                0x56 | 0xeb => b.alu(Or, Reg(dest), value),
+                0x57 | 0xef => b.alu(Xor, Reg(dest), value),
+                0x74..=0x76 => b.packed(Eq, 8 << (op - 0x74), Reg(dest), value),
+                0xd4 => b.alu(Add, Reg(dest), value),
+                0xf8..=0xfb => b.packed(Sub, 8 << (op - 0xf8), Reg(dest), value),
+                0xfc..=0xfe => b.packed(Add, 8 << (op - 0xfc), Reg(dest), value),
+                _ => value,
+            };
+            b.write(dest, v)
+        }
+        Some(())
+    }
+    pub(super) fn move_lane(&mut self, op: u8) -> Option<()> {
+        let b = self.b;
+        let (r, rm) = self.modrm(64)?;
+        let dst = VECTOR + 2 * r;
+        if self.repeat == 0xf3 && op == 0x7e && !self.word {
+            let source = match rm {
+                Operand::Register(reg) => Reg(VECTOR + reg * 2),
+                _ => self.get(rm, 64),
+            };
+            b.write(dst, source);
+            b.write(dst + 1, Imm(0));
+            return Some(());
+        }
+        if !self.word || self.repeat != 0 {
+            return None;
+        }
+        let bits = if self.rex & 8 != 0 { 64 } else { 32 };
+        match op {
+            0x6e => {
+                b.write(dst, self.get(rm, bits));
+                b.write(dst + 1, Imm(0))
+            }
+            0x7e => self.put(rm, bits, Reg(dst)),
+            0xd6 => match rm {
+                Operand::Register(n) => {
+                    b.write(VECTOR + 2 * n, Reg(dst));
+                    b.write(VECTOR + 2 * n + 1, Imm(0))
+                }
+                _ => self.put(rm, 64, Reg(dst)),
+            },
+            _ => return None,
+        }
+        Some(())
+    }
+
+    pub(super) fn scalar(&mut self, op: u8) -> Option<()> {
+        let b = self.b;
+        let bits = match (op, self.word, self.repeat) {
+            (0x2e | 0x2f, true, 0) => 64,
+            (0x2e | 0x2f, false, 0) => 32,
+            (0x2e | 0x2f, _, _) => return None,
+            (_, false, 0xf2) => 64,
+            (_, false, 0xf3) => 32,
+            _ => return None,
+        };
+        let (r, rm) = self.modrm(64)?;
+        let dst = VECTOR + 2 * r;
+        let value = b.low(Reg(dst), bits);
+        let write = |slot, v| {
+            self.put(
+                Operand::Register(slot),
+                64,
+                if bits == 32 {
+                    b.alu(
+                        Or,
+                        b.alu(And, Reg(slot), Imm(0xffffffff00000000)),
+                        b.low(v, 32),
+                    )
+                } else {
+                    v
+                },
+            )
+        };
+        if op == 0x11 {
+            match rm {
+                Operand::Register(reg) => write(VECTOR + 2 * reg, value),
+                _ => self.put(rm, bits, value),
+            }
+            return Some(());
+        }
+        let source = match rm {
+            Operand::Register(reg) => b.low(Reg(VECTOR + reg * 2), bits),
+            _ => self.get(rm, bits),
+        };
+        match op {
+            0x10 if matches!(rm, Operand::Memory(..)) => {
+                b.write(dst, source);
+                b.write(dst + 1, Imm(0))
+            }
+            0x10 => write(dst, source),
+            0x2e | 0x2f => b.compare_float(bits, value, source),
+            _ => {
+                let op = match op {
+                    0x58 => Float::Add,
+                    0x59 => Float::Mul,
+                    0x5c => Float::Sub,
+                    0x5e => Float::Div,
+                    _ => return None,
+                };
+                write(dst, b.float(op, bits, value, source))
+            }
+        }
+        Some(())
+    }
+}

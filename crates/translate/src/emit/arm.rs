@@ -70,6 +70,24 @@ impl Machine for Arm {
     }
     fn apply(&mut self, op: Op, features: crate::Features, frame: usize) {
         match op {
+            Op::Float(op, bits) => {
+                use crate::simd::Float::*;
+                let (to, from, precision) = if bits == 64 {
+                    (0x9e670000, 0x9e660001, 1 << 22)
+                } else {
+                    (0x1e270000, 0x1e260001, 0)
+                };
+                self.word(to | 0x20);
+                self.word(to | 0x41);
+                let kind = match op {
+                    Mul => 0,
+                    Div => 1,
+                    Add => 2,
+                    Sub => 3,
+                };
+                self.word(0x1e210800 | precision | (kind << 12));
+                self.word(from)
+            }
             Op::Fence => self.word(DMB_ISH),
             Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
             Op::SkipZero(status) => {

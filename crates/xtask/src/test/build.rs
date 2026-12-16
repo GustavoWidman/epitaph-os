@@ -269,6 +269,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     "rust-x86_64",
                     "atomic-x86_64",
                     "atomic-aarch64",
+                    "float-x86_64",
+                    "float-aarch64",
                     "fault-aarch64",
                     "fault-x86_64",
                     "illegal-aarch64",

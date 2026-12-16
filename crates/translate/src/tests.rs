@@ -64,6 +64,29 @@ impl Cpu {
                     bytes.copy_from_slice(&next.to_le_bytes()[..len]);
                     old
                 }
+                Op::Float(op, bits) => {
+                    use crate::simd::Float::*;
+                    if bits == 64 {
+                        let (a, b) = (f64::from_bits(x), f64::from_bits(y));
+                        match op {
+                            Add => a + b,
+                            Sub => a - b,
+                            Mul => a * b,
+                            Div => a / b,
+                        }
+                        .to_bits()
+                    } else {
+                        let (a, b) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
+                        match op {
+                            Add => a + b,
+                            Sub => a - b,
+                            Mul => a * b,
+                            Div => a / b,
+                        }
+                        .to_bits()
+                        .into()
+                    }
+                }
                 Op::Compute(op) => op.eval(x, y),
                 Op::Load(bits) | Op::Store(bits) => {
                     let len = usize::from(bits / 8);
@@ -458,4 +481,62 @@ fn fault_map_skips_eliminated_instructions() {
     .unwrap();
     assert_eq!(block.guest_pc(block.sites[0].offset), Some(0x8002));
     assert_eq!(block.guest_pc(block.code.len()), None)
+}
+
+#[test]
+fn scalar_float_moves_keep_the_right_lanes() {
+    let mut cpu = Cpu::new();
+    let first = VECTOR as usize;
+    cpu.slots[first] = (99 << 32) | u64::from(1.25f32.to_bits());
+    cpu.slots[first + 1] = 87;
+    cpu.slots[first + 2] = u64::from(2.5f32.to_bits());
+    cpu.run(X86, &[0xf3, 0x0f, 0x58, 0xc1]).unwrap();
+    assert_eq!(cpu.slots[first], (99 << 32) | u64::from(3.75f32.to_bits()));
+    assert_eq!(cpu.slots[first + 1], 87);
+    cpu.run(Arm, &0x1e210800u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[first], u64::from(9.375f32.to_bits()));
+    assert_eq!(cpu.slots[first + 1], 0)
+}
+
+#[test]
+fn ordered_zeros_and_unordered_nans() {
+    let mut cpu = Cpu::new();
+    let first = VECTOR as usize;
+    cpu.slots[first] = (-0.0f64).to_bits();
+    cpu.run(X86, &[0x66, 15, 0x2e, 0xc1]).unwrap();
+    assert_eq!(&cpu.slots[C as usize..=P as usize], &[0, 1, 0, 0, 0]);
+    cpu.run(Arm, &0x1e611800u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[first], 0x7ff8000000000000);
+    cpu.run(Arm, &0x1e612000u32.to_le_bytes()).unwrap();
+    assert_eq!(&cpu.slots[C as usize..=V as usize], &[1, 0, 0, 1]);
+    cpu.run(X86, &[0x66, 15, 0x2e, 0xc1]).unwrap();
+    assert_eq!(&cpu.slots[C as usize..=P as usize], &[1, 1, 0, 0, 1]);
+}
+
+#[test]
+fn packed_bytes_do_not_carry_into_the_next_lane() {
+    let mut cpu = Cpu::new();
+    let first = VECTOR as usize;
+    cpu.slots[first..first + 2].fill(u64::MAX);
+    cpu.slots[first + 2..first + 4].fill(0x0101010101010101);
+    cpu.run(X86, &[0x66, 15, 0xfc, 0xc1]).unwrap();
+    assert_eq!(&cpu.slots[first..first + 2], &[0, 0]);
+    cpu.run(Arm, &0x6e218400u32.to_le_bytes()).unwrap();
+    assert_eq!(&cpu.slots[first..first + 2], &[u64::MAX; 2])
+}
+
+#[test]
+fn arm_immediate_float_and_conditional_compare() {
+    let mut cpu = Cpu::new();
+    let first = VECTOR as usize;
+    for (word, bits) in [
+        (0x1e601000u32, 2f64.to_bits()),
+        (0x1e2c1000, u64::from(0.5f32.to_bits())),
+    ] {
+        cpu.run(Arm, &word.to_le_bytes()).unwrap();
+        assert_eq!(cpu.slots[first], bits)
+    }
+    cpu.slots[Z as usize] = 0;
+    cpu.run(Arm, &0x1e20042au32.to_le_bytes()).unwrap();
+    assert_eq!(&cpu.slots[C as usize..=V as usize], &[1, 0, 1, 0])
 }
