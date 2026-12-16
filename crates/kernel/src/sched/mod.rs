@@ -697,6 +697,7 @@ fn schedule() {
 fn switch(yields: bool) {
     let interrupts = CurrentArch::cpu().disable_interrupts();
     let cpu = percpu::this();
+    cpu.doorbells.release();
     let mut sched = cpu.sched.lock();
     cpu.need_resched.store(false, Ordering::Relaxed);
     cpu.starved.store(false, Ordering::Relaxed);

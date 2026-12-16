@@ -291,12 +291,23 @@ impl SplitQueue {
         unsafe { &*self.used.as_ptr().add(offset).cast::<UsedElement>() }
     }
 
-    /// Makes the chains added since the last call visible to the device,
-    /// and says whether the device asked to be notified of them.
-    pub fn publish(&mut self) -> bool {
+    /// Makes what was added visible to the device, for it to find if it looks.
+    /// [`SplitQueue::publish`] later says whether to tell it.
+    pub fn expose(&mut self) {
         // The descriptors and ring entries must be visible before the index.
         self.available_field(1)
             .store(self.avail_idx, Ordering::Release);
+    }
+
+    /// How many chains were added since the last [`SplitQueue::publish`].
+    pub fn unpublished(&self) -> u16 {
+        self.avail_idx.wrapping_sub(self.notified_idx)
+    }
+
+    /// Makes the chains added since the last call visible to the device,
+    /// and says whether the device asked to be notified of them.
+    pub fn publish(&mut self) -> bool {
+        self.expose();
         // And the index before the device's wish is read: the device checks
         // in the other order.
         fence(Ordering::SeqCst);
