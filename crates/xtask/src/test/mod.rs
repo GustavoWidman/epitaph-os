@@ -50,7 +50,8 @@ pub(crate) struct Options {
     /// QEMU instances at once; the number of CPUs by default.
     #[arg(long)]
     jobs: Option<usize>,
-    /// Run only the boots whose machine has this many CPUs.
+    /// Run only the boots whose machine has this many CPUs, and give that
+    /// many to a boot that runs only on request.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     cpus: Option<u32>,
     /// Run only the boots whose root filesystem is one of these. Each boot is
@@ -147,7 +148,12 @@ pub(crate) fn run(options: Options) -> Result<(), String> {
     let suites = catalog::Suites::load()?;
     let expected_failures = ExpectedFailures::load()?;
     let mut all = catalog::boots(&targets, &kernels, &scripts, &suites);
-    all.retain(|boot| options.cpus.is_none_or(|cpus| boot.cpus == cpus));
+    if let Some(cpus) = options.cpus {
+        all.iter_mut()
+            .filter(|boot| matches!(boot.kind, BootKind::Image(image) if image.on_request()))
+            .for_each(|boot| boot.cpus = cpus);
+        all.retain(|boot| boot.cpus == cpus);
+    }
     all.retain(|boot| options.root.is_none_or(|root| Root::of(boot) == root));
     if let Some(disk) = options.disk {
         all.retain(|boot| boot.disk == DiskDevice::VirtioBlk && boot.uses_disk());
