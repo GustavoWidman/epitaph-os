@@ -1,6 +1,6 @@
 # NixOS
 
-A NixOS configuration boots on Epitaph, and on Linux, under Epitaph's own service manager. The manager reads the unit files NixOS generated. NixOS itself is not patched: the manager goes in through the options `boot.systemdExecutable` and `systemd.package`.
+A NixOS configuration boots on Epitaph, and on Linux, under systemd or under Epitaph's own service manager. The manager reads the unit files NixOS generated. NixOS itself is not patched: the manager goes in through the options `boot.systemdExecutable` and `systemd.package`, and a configuration that does not set them runs the systemd of nixpkgs.
 
 ## The configuration
 
@@ -42,11 +42,11 @@ The disk carries no kernel. Epitaph starts from its EFI system partition and Lin
 
 ```sh
 nix develop -c cargo xtask test nixos                       # Epitaph and Linux, both arches
-nix develop -c cargo xtask test nixos nixos-systemd --release  # with systemd on Linux beside them
+nix develop -c cargo xtask test nixos nixos-systemd --release  # with systemd beside it
 nix build .#nixos-aarch64                                   # the system alone
 ```
 
-`nixos::nginx` prints `bench nixos_nginx_listening`, the time from the start of the kernel until nginx takes connections, which the `listening` service of the configuration notes. The `nixos-systemd` boot runs the same configuration and tests on Linux under systemd and runs only when a filter names it.
+`nixos::nginx` prints `bench nixos_nginx_listening`, the time from the start of the kernel until nginx takes connections, which the `listening` service of the configuration notes. The `nixos-systemd` boot runs the same configuration and tests under systemd, on both kernels, and runs only when a filter names it.
 
 Best and median of three runs with release kernels, one machine at a time with 4 CPUs under QEMU's emulator on an Apple M6:
 
