@@ -25,7 +25,7 @@ use crate::{
 
 /// `EPERM` unless the caller could trace `thread`.
 pub(super) fn check_trace(process: &Arc<Process>, thread: &Thread) -> Result<()> {
-    match access::may_attach(process, &thread.cred(), access::Ids::Filesystem) {
+    match access::may_attach(process, &thread.own_cred(), access::Ids::Filesystem) {
         true => Ok(()),
         false => Err(Errno::EPERM),
     }
