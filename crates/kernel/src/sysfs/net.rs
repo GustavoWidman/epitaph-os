@@ -71,6 +71,16 @@ const OWN: &[File<Link>] = &[
         true => Ok(format!("{}\n", u8::from(link.interface.carrier()))),
         false => Err(Errno::EINVAL),
     }),
+    File::text("carrier_changes", |link| {
+        let (up, down) = link.interface.carrier_changes();
+        Ok(format!("{}\n", up.wrapping_add(down)))
+    }),
+    File::text("carrier_down_count", |link| {
+        Ok(format!("{}\n", link.interface.carrier_changes().1))
+    }),
+    File::text("carrier_up_count", |link| {
+        Ok(format!("{}\n", link.interface.carrier_changes().0))
+    }),
     File::fixed("dev_id", "0x0\n"),
     File::fixed("dev_port", "0\n"),
     File::text("dormant", |link| match link.is_up() {

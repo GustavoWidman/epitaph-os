@@ -231,6 +231,17 @@ fn queues() {
     let two = &["rx-0", "rx-1", "tx-0", "tx-1"];
     let first = open();
     check(one);
+    let changes = || {
+        ["carrier_changes", "carrier_up_count", "carrier_down_count"].map(|name| {
+            let file = path("class/net/queues0").join(name);
+            must(read(&file).trim().parse::<u32>(), name)
+        })
+    };
+    let [total, up, down] = changes();
+    for value in [0, 0, 1] {
+        must(first.set(cases::tunnel::TUNSETCARRIER, value), "carrier");
+    }
+    expect(changes(), [total + 2, up + 1, down + 1], "carrier changes");
     let second = open();
     check(two);
     must(second.queue(IFF_DETACH_QUEUE), "detach");

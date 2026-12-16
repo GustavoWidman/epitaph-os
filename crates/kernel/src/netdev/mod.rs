@@ -340,6 +340,8 @@ pub struct Port {
     place: Published<Place>,
     /// The device sees a link: `IFF_LOWER_UP`.
     carrier: AtomicBool,
+    carrier_up: AtomicU32,
+    carrier_down: AtomicU32,
     /// What stands on the interface, and whether anything does.
     above: Published<Above>,
     topped: AtomicBool,
@@ -404,6 +406,8 @@ impl Port {
             device,
             place: Published::new(),
             carrier: AtomicBool::new(kind == Kind::Loopback),
+            carrier_up: AtomicU32::new(0),
+            carrier_down: AtomicU32::new(0),
             above: Published::new(),
             topped: AtomicBool::new(false),
             counters: (0..MAX_CPUS).map(|_| Counters::default()).collect(),
@@ -456,6 +460,14 @@ impl Port {
         })
     }
 
+    /// How often the device has found and lost its link.
+    pub fn carrier_changes(&self) -> (u32, u32) {
+        (
+            self.carrier_up.load(Ordering::Relaxed),
+            self.carrier_down.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn carrier(&self) -> bool {
         self.carrier.load(Ordering::Relaxed)
     }
@@ -472,6 +484,12 @@ impl Port {
     fn change_carrier(&self, up: bool) -> bool {
         let new = self.carrier.swap(up, Ordering::Relaxed) != up;
         if new {
+            let count = if up {
+                &self.carrier_up
+            } else {
+                &self.carrier_down
+            };
+            count.fetch_add(1, Ordering::Relaxed);
             self.announce();
         }
         new
