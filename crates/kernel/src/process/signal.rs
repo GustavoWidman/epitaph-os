@@ -65,7 +65,7 @@ pub const TRAP_BRKPT: i32 = 1;
 pub const TRAP_TRACE: i32 = 2;
 pub const TRAP_HWBKPT: i32 = 4;
 
-const SS_ONSTACK: i32 = 1;
+pub const SS_ONSTACK: i32 = 1;
 const SS_AUTODISARM: i32 = 1 << 31;
 
 /// Signal `signal`'s bit in a set.

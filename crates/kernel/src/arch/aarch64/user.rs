@@ -251,6 +251,14 @@ impl user::User for Aarch64 {
         context.tls = tls;
     }
 
+    fn register_features() -> u64 {
+        0
+    }
+
+    fn least_signal_stack() -> u64 {
+        abi::Personality::LinuxAarch64.min_sigstksz() as u64
+    }
+
     fn push_signal_frame(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(), Errno> {
         super::signal::push(frame, delivery)
     }

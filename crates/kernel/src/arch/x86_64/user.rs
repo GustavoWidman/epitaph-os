@@ -1,15 +1,17 @@
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("../../asm/x86_64_trap.asm"));
 
-use core::arch::asm;
-
 use super::{
     cpu::{read_msr, write_msr},
+    fpu::{self, Area},
     gdt::{KERNEL_CODE_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR},
     X86_64,
 };
 use abi::Errno;
-use ptrace::{CallSide, RestartCode};
+use ptrace::{
+    xsave::{Layout, SSE, X87},
+    CallSide, RestartCode,
+};
 
 use crate::{
     arch::{contract::user, SignalDelivery, SignalReturn},
@@ -31,17 +33,6 @@ const RFLAGS_IOPL: u64 = 3 << 12;
 const RFLAGS_NT: u64 = 1 << 14;
 pub(super) const RFLAGS_RF: u64 = 1 << 16;
 const RFLAGS_AC: u64 = 1 << 18;
-
-const CR0_MP: u64 = 1 << 1;
-const CR0_EM: u64 = 1 << 2;
-const CR0_TS: u64 = 1 << 3;
-const CR4_OSFXSR: u64 = 1 << 9;
-const CR4_OSXMMEXCPT: u64 = 1 << 10;
-
-/// The x87 control word and MXCSR a new program starts with: every
-/// exception masked, round to nearest.
-const FCW_DEFAULT: u16 = 0x037f;
-const MXCSR_DEFAULT: u32 = 0x1f80;
 
 unsafe extern "C" {
     fn x86_64_syscall_entry();
@@ -204,12 +195,9 @@ impl user::TrapFrame for TrapFrame {
     }
 }
 
-/// The FXSAVE image of the x87, MMX and SSE registers, and `FS_BASE`.
-/// The kernel never enables XSAVE, so no program sees AVX and this is all
-/// the vector state there is.
-#[repr(C, align(16))]
+/// The registers that only programs use, and `FS_BASE`.
 pub struct UserContext {
-    pub(super) fxsave: [u8; 512],
+    pub(super) registers: Area,
     pub(super) tls: u64,
 }
 
@@ -218,24 +206,32 @@ impl user::User for X86_64 {
     type UserContext = UserContext;
 
     fn new_user_context() -> UserContext {
-        let mut fxsave = [0u8; 512];
-        fxsave[0..2].copy_from_slice(&FCW_DEFAULT.to_le_bytes());
-        fxsave[24..28].copy_from_slice(&MXCSR_DEFAULT.to_le_bytes());
-        UserContext { fxsave, tls: 0 }
+        UserContext {
+            registers: Area::new(),
+            tls: 0,
+        }
     }
 
     unsafe fn save_user_context(context: *mut UserContext) {
-        unsafe {
-            asm!("fxsave64 [{}]", in(reg) &raw mut (*context).fxsave, options(nostack, preserves_flags));
-            (*context).tls = read_msr(IA32_FS_BASE);
-        }
+        // SAFETY: nothing else touches it.
+        let context = unsafe { &mut *context };
+        context.registers.save();
+        context.tls = read_msr(IA32_FS_BASE);
+    }
+
+    unsafe fn update_user_context(context: *mut UserContext) {
+        // SAFETY: nothing else touches it.
+        let context = unsafe { &mut *context };
+        // SAFETY: the caller's.
+        unsafe { context.registers.update() };
+        context.tls = read_msr(IA32_FS_BASE);
     }
 
     unsafe fn restore_user_context(context: *const UserContext) {
-        unsafe {
-            asm!("fxrstor64 [{}]", in(reg) &raw const (*context).fxsave, options(readonly, nostack, preserves_flags));
-            write_msr(IA32_FS_BASE, (*context).tls);
-        }
+        // SAFETY: nothing writes it meanwhile.
+        let context = unsafe { &*context };
+        context.registers.load();
+        write_msr(IA32_FS_BASE, context.tls);
     }
 
     fn tls() -> u64 {
@@ -254,6 +250,14 @@ impl user::User for X86_64 {
         context.tls = tls;
     }
 
+    fn register_features() -> u64 {
+        fpu::layout().map_or(X87 | SSE, Layout::features)
+    }
+
+    fn least_signal_stack() -> u64 {
+        super::signal::least_stack()
+    }
+
     fn push_signal_frame(frame: &mut TrapFrame, delivery: &SignalDelivery) -> Result<(), Errno> {
         super::signal::push(frame, delivery)
     }
@@ -267,19 +271,10 @@ impl user::User for X86_64 {
     }
 }
 
-/// Turns on SSE for user code and the `syscall` instruction. Runs on each
-/// CPU.
+/// Turns on what user code uses of the CPU, and the `syscall` instruction. Runs
+/// on each CPU.
 pub(super) fn init_cpu() {
-    unsafe {
-        let mut cr0: u64;
-        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        cr0 = (cr0 | CR0_MP) & !(CR0_EM | CR0_TS);
-        asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
-        let mut cr4: u64;
-        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
-        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
-    }
+    fpu::init_cpu();
     super::uaccess::init_cpu();
     write_msr(IA32_EFER, read_msr(IA32_EFER) | EFER_SCE);
     // `syscall` loads CS from STAR[47:32] and SS from that plus 8; `sysret`

@@ -834,7 +834,9 @@ fn kick_idle_cpu(cpus: CpuSet) {
 /// or TLS registers, so they can change before the stack does.
 fn switch_user_state(prev: &Task, next: &Task) {
     if let Some(thread) = prev.user() {
-        unsafe { CurrentArch::save_user_context(thread.context()) };
+        // SAFETY: only this function touches the context of a thread, and its
+        // memory is of no other until the thread is gone.
+        unsafe { CurrentArch::update_user_context(thread.context()) };
         if thread.trace().disarm() {
             // It puts its breakpoints back on its way to user mode.
             thread.notify();

@@ -304,9 +304,8 @@ fn static_busybox(busybox: &[u8]) -> TestResult {
         "AT_HWCAP or AT_HWCAP2 is missing",
     )?;
     check(
-        aux(AuxType::AT_MINSIGSTKSZ).is_some()
-            == (HOST_PERSONALITY == abi::Personality::LinuxAarch64),
-        "AT_MINSIGSTKSZ is missing on aarch64 or present on x86_64",
+        aux(AuxType::AT_MINSIGSTKSZ).is_some_and(|size| size >= 1024),
+        "AT_MINSIGSTKSZ is missing or too small",
     )?;
     let random = aux(AuxType::AT_RANDOM).ok_or("no AT_RANDOM")?;
     check(
