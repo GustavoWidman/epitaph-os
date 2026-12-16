@@ -6,3 +6,6 @@ linux * disk::inline_grow
 # Linux 7.0 on aarch64 leaves a thread in its restartable section when a signal
 # comes: the way into the kernel does not note that user code was interrupted.
 linux aarch64 user::rseq
+# Linux opens a file below an overlay with O_TRUNC, and thus empties it, before
+# it asks Landlock whether the file in the overlay may be cut.
+linux * user::overlay_confined
