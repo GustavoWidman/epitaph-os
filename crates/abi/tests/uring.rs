@@ -35,6 +35,52 @@ fn values_match_the_headers() {
 }
 
 #[test]
+fn query_layouts_match_the_headers() {
+    use uring::{QueryHeader, QueryOpcodes};
+    check(&["linux/io_uring/query.h"], |file| {
+        layout!(
+            file,
+            "struct io_uring_query_hdr",
+            QueryHeader {
+                next_entry,
+                query_data,
+                query_op,
+                size,
+                result
+            }
+        );
+        let ty = "struct io_uring_query_opcode";
+        file.size(ty, size_of::<QueryOpcodes>(), align_of::<QueryOpcodes>());
+        for (name, offset) in [
+            (
+                "nr_request_opcodes",
+                core::mem::offset_of!(QueryOpcodes, requests),
+            ),
+            (
+                "nr_register_opcodes",
+                core::mem::offset_of!(QueryOpcodes, registrations),
+            ),
+            (
+                "feature_flags",
+                core::mem::offset_of!(QueryOpcodes, features),
+            ),
+            (
+                "ring_setup_flags",
+                core::mem::offset_of!(QueryOpcodes, setup),
+            ),
+            ("enter_flags", core::mem::offset_of!(QueryOpcodes, enter)),
+            ("sqe_flags", core::mem::offset_of!(QueryOpcodes, sqe)),
+            (
+                "nr_query_opcodes",
+                core::mem::offset_of!(QueryOpcodes, queries),
+            ),
+        ] {
+            file.offset(ty, name, offset);
+        }
+    });
+}
+
+#[test]
 fn ring_layouts_match_the_headers() {
     use uring::*;
     check(&["linux/io_uring.h"], |file| {

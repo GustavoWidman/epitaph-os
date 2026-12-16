@@ -745,7 +745,7 @@ fn set_unix_option(socket: &Socket, level: u32, name: u32, value: u64, length: u
         // SO_RIGHTS_NOTRUNC substitutes a negative errno for a descriptor
         // a security module refuses at receive time. No module here rejects
         // individual descriptors. A short control buffer still truncates.
-        SocketOption(85) => {
+        SocketOption::SO_RIGHTS_NOTRUNC => {
             if length != 4 || !matches!(int()?, 0 | 1) {
                 return Err(Errno::EINVAL);
             }
