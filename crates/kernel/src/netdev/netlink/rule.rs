@@ -35,6 +35,18 @@ const TABLE_COMPAT: u8 = 252;
 const LOOKUP: u8 = 1;
 const GOTO: u8 = 2;
 
+/// What a rule may select by that these do not.
+const UNSUPPORTED: [u16; 8] = [
+    fra::L3MDEV,
+    fra::TUN_ID,
+    fra::DSCP,
+    fra::FLOWLABEL,
+    fra::FLOWLABEL_MASK,
+    fra::SPORT_MASK,
+    fra::DPORT_MASK,
+    fra::DSCP_MASK,
+];
+
 pub(super) fn message(
     writer: &mut Writer,
     header: Header,
@@ -204,12 +216,16 @@ impl Request {
     fn parse(net: &Net, message: &Message) -> Result<Request> {
         let (body, attributes) = parse::<RuleBody>(message)?;
         let v6 = is_v6(body.family)?;
-        unsupported(
-            &attributes,
-            &[fra::L3MDEV, fra::TUN_ID, fra::SUPPRESS_IFGROUP, fra::FLOW],
-        )?;
+        unsupported(&attributes, &UNSUPPORTED)?;
         let config = net.config();
         let word = |kind| attributes.u32(kind);
+        // No realm and no group, which a program may say too. IPv6 has no
+        // realms.
+        let realms = word(fra::FLOW)?.filter(|&realms| realms != 0 && !v6);
+        let group = word(fra::SUPPRESS_IFGROUP)?.filter(|&group| group != u32::MAX);
+        if realms.is_some() || group.is_some() {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
         // The rest of the byte is for congestion marks.
         if body.tos & 0x3 != 0 {
             let why = "Invalid dsfield (tos): ECN bits must be 0";
