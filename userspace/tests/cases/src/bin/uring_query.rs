@@ -47,9 +47,8 @@ fn queries() {
     first.op = u32::MAX;
     assert_eq!(ring.register(QUERY, ptr, 0), Ok(0));
     assert_eq!((first.result, first.size), (-EOPNOTSUPP, 0));
-    first.op = 0;
     first.size = 4097;
-    assert_eq!(ring.register(QUERY, ptr, 0), Err(E2BIG));
+    assert_eq!(ring.register(QUERY, &raw mut first as u64, 0), Err(E2BIG));
 }
 
 fn main() {
