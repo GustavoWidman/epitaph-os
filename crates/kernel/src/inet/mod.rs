@@ -776,7 +776,7 @@ fn count_transmit(net: &Net, dst: IpAddr, broadcast: bool, len: usize) {
 
 /// Counts an interface's own packet, such as a neighbor solicitation.
 pub fn count_output(net: &Net, packet: &Packet) {
-    count_request(net, packet);
+    count_request(net, packet, false);
     if let Some(dst) = packet_destination(packet) {
         count_transmit(net, dst, false, packet.len());
     }
@@ -784,11 +784,16 @@ pub fn count_output(net: &Net, packet: &Packet) {
 
 /// Counts a packet this machine made.
 #[inline]
-fn count_request(net: &Net, packet: &Packet) {
+fn count_request(net: &Net, packet: &Packet, local: bool) {
     let stats = &net.inet.stats;
     let front = packet.front();
     let v6 = front.first().is_some_and(|byte| byte >> 4 == 6);
-    stats.count(v6, Stat::OutRequests);
+    if local {
+        stats.count(v6, Stat::LocalOutput);
+        stats.add(v6, Stat::OutOctets, packet.len());
+    } else {
+        stats.count(v6, Stat::OutRequests);
+    }
     let (protocol, icmp) = if v6 { (6, ip::ICMPV6) } else { (9, ip::ICMP) };
     if front.get(protocol) == Some(&icmp) {
         let upper = match front[0] {
@@ -813,11 +818,11 @@ fn output(
     let filtered = out.is_filtered_leaving();
     // What is said for this machine needs no route, but passes hooks by.
     if let Some(generation) = sender.local.filter(|_| !filtered) {
-        count_output(out.net, &packet);
+        count_request(out.net, &packet, true);
         loopback(config, packet, generation == config.generation, meta, out);
         return true;
     }
-    count_request(out.net, &packet);
+    count_request(out.net, &packet, false);
     let Some(dst) = packet_destination(&packet) else {
         return true;
     };
@@ -1056,12 +1061,12 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
     let stats = &out.net.inet.stats;
     let first = packet.front().first().copied().unwrap_or_default();
     let v6 = first >> 4 == 6;
-    stats.count(v6, Stat::InReceives);
     stats.add(v6, Stat::InOctets, packet.len());
     let mut datagram = match ip::parse(packet) {
         Ok(datagram) => datagram,
         Err(error) => {
             use net::wire::Malformed;
+            stats.count(v6, Stat::InReceives);
             if error == Malformed::Checksum {
                 stats.count(v6, Stat::InCsumErrors);
             }

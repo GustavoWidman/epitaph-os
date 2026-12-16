@@ -42,6 +42,8 @@ pub enum Stat {
     InUnknownProtocols,
     /// Packets for this machine, of which TCP's are in `TcpIn` alone.
     InDelivers,
+    /// Unfiltered local output makes a request and a transmission together.
+    LocalOutput,
     OutRequests,
     OutOctets,
     OutForwarded,
@@ -159,9 +161,20 @@ impl Stats {
             Stat::InDelivers => sum(v6, Stat::TcpIn).wrapping_add(packets),
             Stat::TcpIn => sum(!v6, stat).wrapping_add(all()),
             Stat::TcpOut => all(),
-            Stat::InReceives | Stat::OutRequests | Stat::OutTransmits | Stat::InNoECTPkts => {
-                packets
+            // Every packet that parsed belongs to exactly one ECN class.
+            // Count only failures separately on the receive path.
+            Stat::InReceives => [
+                Stat::InNoECTPkts,
+                Stat::InECT1Pkts,
+                Stat::InECT0Pkts,
+                Stat::InCEPkts,
+            ]
+            .into_iter()
+            .fold(packets, |n, class| n.wrapping_add(sum(v6, class))),
+            Stat::OutRequests | Stat::OutTransmits => {
+                packets.wrapping_add(sum(v6, Stat::LocalOutput))
             }
+            Stat::InNoECTPkts => packets,
             Stat::InOctets | Stat::OutOctets => sum(v6, Stat::StraightOctets),
             _ => 0,
         };
