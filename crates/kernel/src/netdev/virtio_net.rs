@@ -110,6 +110,8 @@ const CTRL_TIMEOUT: Duration = Duration::from_secs(1);
 /// The most entries a data queue gets, and the control queue.
 const QUEUE_SIZE: u16 = 256;
 const CTRL_QUEUE_SIZE: u16 = 16;
+/// How many receive buffers the device has until more come at once.
+const FIRST_BUFFERS: u16 = 32;
 /// The bytes of one receive buffer with mergeable buffers.
 const RX_BUFFER: usize = 2048;
 /// The frames a receive poll takes before it lets others run.
@@ -134,7 +136,16 @@ struct Rx {
     queue: Queue,
     /// The buffer of each descriptor chain the device holds, by head.
     buffers: Vec<Option<Vec<u8>>>,
+    /// How many of them there are to be: more once a burst took half.
+    wanted: u16,
     merge: Option<Merge>,
+}
+
+impl Rx {
+    /// How many buffers the device holds.
+    fn held(&self) -> u16 {
+        self.queue.ring.size() - self.queue.ring.free()
+    }
 }
 
 /// One frame the device reads, kept at a fixed address until it is done.
@@ -298,6 +309,7 @@ pub fn probe(on: &Arc<device::Device>, function: Function) -> Result<(), &'stati
             .setup_queue(rx_index + 1, QUEUE_SIZE, rx_index + 1, event_index)?;
         let rx = Rx {
             buffers: (0..rx.ring.size()).map(|_| None).collect(),
+            wanted: FIRST_BUFFERS.min(rx.ring.size()),
             queue: rx,
             merge: None,
         };
@@ -386,11 +398,11 @@ impl Net {
         (!mm::is_scattered(&buffer)).then_some(buffer)
     }
 
-    /// Gives the device a fresh buffer for every free descriptor, as far as
+    /// Gives the device fresh buffers up to the number wanted, as far as
     /// there is memory. Returns whether the device has any.
     fn refill(&self, rx: &mut Rx) -> bool {
         let mut added = false;
-        while rx.queue.ring.free() > 0 {
+        while rx.held() < rx.wanted {
             let Some(buffer) = self.receive_buffer() else {
                 break;
             };
@@ -489,6 +501,9 @@ impl Net {
                     };
                     self.take(&mut rx, head, len, &mut frames);
                     taken += 1;
+                }
+                if taken >= usize::from(rx.wanted / 2) {
+                    rx.wanted = (rx.wanted * 2).min(rx.queue.ring.size());
                 }
                 // Without a buffer there no interrupt would come.
                 let receives = self.refill(&mut rx);
