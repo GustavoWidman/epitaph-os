@@ -50,7 +50,7 @@ pub(super) fn install(ops: Arc<dyn FileOps>, nonblocking: bool, cloexec: bool) -
 }
 
 fn epoll(fd: i32) -> Result<(Arc<OpenFile>, Arc<Epoll>)> {
-    let file = current().thread().files().get(fd)?;
+    let file = super::fs::opened(fd)?;
     let epoll = file.ops_as::<Epoll>().ok_or(Errno::EINVAL)?;
     Ok((file, epoll))
 }
@@ -64,7 +64,7 @@ pub fn epoll_create1(flags: u32) -> Result {
 
 pub fn epoll_ctl(personality: Personality, epfd: i32, op: u32, fd: i32, event: u64) -> Result {
     let (me, epoll) = epoll(epfd)?;
-    let file = current().thread().files().get(fd)?;
+    let file = super::fs::opened(fd)?;
     epoll.control(&me, fd, &file, read_control(personality, op, event)?)?;
     Ok(0)
 }

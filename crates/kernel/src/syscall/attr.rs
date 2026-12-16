@@ -29,10 +29,7 @@ fn file(fd: i32) -> Result<Arc<OpenFile>> {
 /// a name too. `EOPNOTSUPP` for another file without one, whose attributes
 /// are nobody's to change.
 fn location(fd: i32) -> Result<Path> {
-    let file = file(fd)?;
-    if file.is_path_only() {
-        return Err(Errno::EBADF);
-    }
+    let file = super::fs::opened(fd)?;
     let named = file.path().cloned();
     let location = named.or_else(|| nameless::location(&file));
     location.ok_or(Errno::EOPNOTSUPP)
@@ -537,7 +534,7 @@ impl XattrTarget {
                 };
                 locate(&path, flags).map(Some)
             }
-            XattrTarget::Fd(fd) => Ok(file(fd)?.path().cloned()),
+            XattrTarget::Fd(fd) => Ok(super::fs::opened(fd)?.path().cloned()),
         }
     }
 }

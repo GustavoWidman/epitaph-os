@@ -25,6 +25,7 @@ macro_rules! numbers {
 }
 
 numbers! {
+    accept4 288 242
     add_key 248 217
     adjtimex 159 171
     arch_prctl 158 -1
@@ -46,6 +47,8 @@ numbers! {
     close 3 57
     connect 42 203
     dup3 292 24
+    epoll_create1 291 20
+    epoll_ctl 233 21
     execve 59 221
     execveat 322 281
     exit 60 93
@@ -58,6 +61,7 @@ numbers! {
     fchown 93 55
     fchownat 260 54
     fcntl 72 25
+    fgetxattr 193 10
     fsconfig 431 431
     fsmount 432 432
     fsopen 430 430
