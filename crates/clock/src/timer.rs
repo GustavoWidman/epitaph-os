@@ -60,19 +60,27 @@ impl Timer {
     /// since it sent it, and runs on to the next period. `None` when it has
     /// no signal under way.
     pub fn take(&mut self, now: u64) -> Option<i32> {
+        // The first time is the signal's own.
+        let overrun = self.resume(now)?.saturating_sub(1);
+        self.overrun = overrun.min(i32::MAX as u64) as i32;
+        Some(self.overrun)
+    }
+
+    /// Has a timer that ran out run on to the next period after `now`, and
+    /// returns how often it ran out, with the time it stood still from. That
+    /// is never, and the same time comes again, if its clock went back.
+    /// `None` when it has not run out.
+    pub fn resume(&mut self, now: u64) -> Option<u64> {
         if self.phase != Phase::Due {
             return None;
         }
         if self.interval == 0 {
             self.phase = Phase::Off;
-            return Some(0);
+            return Some(1);
         }
         self.forward(now);
         self.phase = Phase::Running;
-        // The first period is the signal's own.
-        let overrun = core::mem::take(&mut self.passed).saturating_sub(1);
-        self.overrun = overrun.min(i32::MAX as u64) as i32;
-        Some(self.overrun)
+        Some(core::mem::take(&mut self.passed))
     }
 
     /// How often the timer ran out between the signal last taken and when
@@ -167,6 +175,18 @@ mod tests {
         assert_eq!(timer.left(260), (40, 50));
         assert_eq!(timer.take(270), Some(3));
         assert_eq!(timer.due(), Some(300));
+    }
+
+    #[test]
+    fn a_clock_that_went_back_brings_the_time_again() {
+        let mut timer = running(100, 50);
+        timer.expire();
+        assert_eq!(timer.resume(40), Some(0));
+        assert_eq!(timer.due(), Some(100));
+        assert_eq!(timer.resume(40), None, "it runs");
+        timer.expire();
+        assert_eq!(timer.resume(210), Some(3));
+        assert_eq!(timer.due(), Some(250));
     }
 
     #[test]
