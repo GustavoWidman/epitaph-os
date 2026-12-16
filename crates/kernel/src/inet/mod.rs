@@ -1059,6 +1059,9 @@ fn reassemble(fragment: Datagram, link: &Link, out: &mut Queue) -> Option<Datagr
 
 fn dispatch(datagram: &Datagram, index: u32, out: &mut Queue) {
     let v6 = datagram.dst.is_ipv6();
+    if matches!(datagram.protocol, ip::TCP | ip::UDP) && out.net.inet.raw.has_taps() {
+        icmp::deliver_raw(out.net, datagram, datagram.protocol, index);
+    }
     if datagram.protocol == ip::TCP {
         return tcp::input(datagram, index, out);
     }

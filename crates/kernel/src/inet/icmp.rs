@@ -346,13 +346,14 @@ fn redirected(net: &Net, from: IpAddr, index: u32, dst: IpAddr, gateway: Ipv4Add
     }
 }
 
-/// Every raw socket of a network namespace, few and off the TCP and UDP
-/// paths, and how many there are, so that a datagram of another protocol
-/// looks only when one is open.
+/// Every raw socket of a network namespace, which are few, and how many
+/// there are, so that a datagram looks only when one is open.
 #[derive(Default)]
 pub struct RawSockets {
     all: IrqSpinLock<Vec<Weak<RawSocket>>>,
     open: AtomicUsize,
+    /// Those that see the datagrams of TCP or UDP too.
+    taps: AtomicUsize,
     /// Where the search for a free ident starts.
     hint: AtomicU16,
 }
@@ -363,12 +364,21 @@ impl RawSockets {
         all.retain(|socket| socket.strong_count() > 0);
         all.push(Arc::downgrade(socket));
         self.open.store(all.len(), Ordering::Relaxed);
+        self.taps
+            .fetch_add(socket.is_tap().into(), Ordering::Relaxed);
     }
 
     fn remove(&self, socket: &RawSocket) {
         let mut all = self.all.lock();
         all.retain(|held| held.strong_count() > 0 && !core::ptr::eq(held.as_ptr(), socket));
         self.open.store(all.len(), Ordering::Relaxed);
+        self.taps
+            .fetch_sub(socket.is_tap().into(), Ordering::Relaxed);
+    }
+
+    /// Whether a socket sees the datagrams of TCP or UDP.
+    pub fn has_taps(&self) -> bool {
+        self.taps.load(Ordering::Relaxed) > 0
     }
 
     fn of(&self, family: Family, protocol: u8) -> Vec<Arc<RawSocket>> {
@@ -472,9 +482,8 @@ fn family_of(address: IpAddr) -> Family {
     }
 }
 
-/// Hands a datagram of `protocol`, neither ICMP nor a transport the stack
-/// has, to the raw sockets of that protocol in `net`; reports whether there
-/// was one.
+/// Hands a datagram of `protocol`, which is not ICMP, to the raw sockets of
+/// that protocol in `net`; reports whether it was for one.
 pub fn deliver_raw(net: &Net, datagram: &Datagram, protocol: u8, index: u32) -> bool {
     let family = family_of(datagram.dst);
     let sockets = net.inet.raw.of(family, protocol);
@@ -482,10 +491,11 @@ pub fn deliver_raw(net: &Net, datagram: &Datagram, protocol: u8, index: u32) -> 
         return false;
     }
     let data = raw_data(datagram, family);
+    let mut wanted = false;
     for socket in &sockets {
-        socket.deliver(datagram, None, &data, index);
+        wanted |= socket.deliver(datagram, None, &data, index);
     }
-    true
+    wanted
 }
 
 /// What a raw socket reads of a datagram: an IPv4 one with its IP header,
@@ -627,7 +637,20 @@ impl RawSocket {
         self.protocol == ip::ICMP || self.protocol == ip::ICMPV6
     }
 
-    fn deliver(&self, datagram: &Datagram, header: Option<Header>, data: &Payload, index: u32) {
+    /// Whether it is a raw socket for what goes to the ports of TCP or UDP.
+    fn is_tap(&self) -> bool {
+        [ip::TCP, ip::UDP].contains(&self.protocol)
+    }
+
+    /// A datagram of its protocol, which arrived on interface `index`;
+    /// reports whether it is for this socket.
+    fn deliver(
+        &self,
+        datagram: &Datagram,
+        header: Option<Header>,
+        data: &Payload,
+        index: u32,
+    ) -> bool {
         let queued = {
             let mut state = self.state.lock();
             let blocked = header.is_some_and(|header| {
@@ -638,8 +661,8 @@ impl RawSocket {
             // A ping socket takes the replies to its requests from anybody.
             let mismatch = state.local.is_some_and(|local| local != datagram.dst)
                 || (!self.ping && state.remote.is_some_and(|remote| remote != datagram.src));
-            if blocked || elsewhere || mismatch {
-                return;
+            if elsewhere || mismatch {
+                return false;
             }
             let limit = state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
             // The same bytes as `raw_data` gives.
@@ -650,8 +673,8 @@ impl RawSocket {
             let keep = state
                 .filter
                 .keep_datagram(&self.net, datagram, start..datagram.end, index);
-            if keep == 0 {
-                return;
+            if blocked || keep == 0 {
+                return true;
             }
             let mut message = Message {
                 from: SocketAddr::new(datagram.src, 0),
@@ -664,6 +687,7 @@ impl RawSocket {
         if queued {
             self.head.notify(PollEvents::IN | PollEvents::RDNORM);
         }
+        true
     }
 
     pub fn bind(&self, addr: SocketAddr) -> Result<(), Errno> {
