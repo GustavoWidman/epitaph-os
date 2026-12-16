@@ -281,6 +281,16 @@ impl State {
         }
     }
 
+    /// Whether nothing is left to read of a connection that failed.
+    fn has_only_failed(&self) -> bool {
+        match &self.phase {
+            Phase::Connected(connection) => {
+                connection.readable() == 0 && connection.error().is_some()
+            }
+            _ => false,
+        }
+    }
+
     fn room(&self) -> usize {
         let room = self.options.common.receive_buffer;
         room.unwrap_or(tcp::DEFAULT_RECEIVE_BUFFER)
@@ -946,6 +956,10 @@ impl TcpSocket {
             let mut pieces: [Bytes; PIECES] = Default::default();
             let (taken, waiting) = {
                 let mut state = self.look();
+                if copied > 0 && state.has_only_failed() {
+                    // The next call says so.
+                    return Ok(copied);
+                }
                 let mut waiting = None;
                 let taken = self.take(
                     &mut state,
