@@ -35,10 +35,15 @@ const KMSG: Dev = Dev::new(1, 11);
 const TTY: Dev = Dev::new(5, 0);
 const TUN: Dev = Dev::new(10, 200);
 
-pub const NODES: [Node; 10] = [
+pub const NODES: [Node; 11] = [
     Node {
         name: b"console",
         dev: console::DEV,
+        perm: 0o600,
+    },
+    Node {
+        name: console::NAMES.terminal.as_bytes(),
+        dev: console::SERIAL,
         perm: 0o600,
     },
     Node {
@@ -138,6 +143,7 @@ impl SpecialFiles for Devices {
             }
             TUN => Arc::new(TunFile::open()),
             console::DEV => Arc::new(console::open()),
+            console::SERIAL => Arc::new(console::open_serial(flags)?),
             pty::PTMX => Arc::new(pty::open_master(node)?),
             Dev {
                 major: pty::MAJOR, ..

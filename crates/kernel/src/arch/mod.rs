@@ -11,7 +11,7 @@ pub use contract::{
     debug::{Debug, Request as TraceRequest, Shape},
     paging::{Entries, Paging, Reach},
     platform::Platform,
-    serial::{Input, Serial},
+    serial::{Input, Names as SerialNames, Serial},
     user::{SignalDelivery, SignalReturn, TrapFrame as UserFrame, User},
     Arch,
 };

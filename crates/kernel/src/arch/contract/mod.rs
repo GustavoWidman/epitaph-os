@@ -35,6 +35,8 @@ pub trait Arch:
     + user::User
     + debug::Debug
 {
+    const SERIAL: serial::Names = <Self::Serial as serial::Serial>::NAMES;
+
     fn cpu() -> Self::Cpu {
         <Self as HasCpu>::cpu()
     }
