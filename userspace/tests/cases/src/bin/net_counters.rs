@@ -1,7 +1,7 @@
 //! What `/proc/net` tells of a network namespace: the counters of the
 //! standard MIBs go up by what is sent, forwarded, refused and lost, and
 //! the lists of routes by address, of groups and of sockets have what there
-//! is.
+//! is. Netlink tells the counts of a link by themselves.
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use cases::identity::expect;
 use cases::net::*;
+use cases::netlink::{self, Request};
 use cases::networks::*;
+use cases::raw::{EINVAL, ENODEV};
 
 fn main() {
     let [here, router, there] = [Machine::new(), Machine::new(), Machine::new()];
@@ -43,6 +45,7 @@ fn main() {
     connections(&here, &there);
     lost(&here);
     lists(&here);
+    links(&here);
 }
 
 fn read(machine: &Machine, name: &str) -> String {
@@ -275,4 +278,49 @@ fn lists(here: &Machine) {
     drop(raw);
     let _listener = here.on(|| must(TcpListener::bind("[::]:0"), "listen"));
     expect(number("sockstat6", "TCP6:", "inuse"), 1, "IPv6 sockets");
+}
+
+/// `RTM_GETSTATS`: the counts of one link, or of each.
+fn links(here: &Machine) {
+    const RTM_NEWSTATS: u16 = 92;
+    const RTM_GETSTATS: u16 = 94;
+    const NLM_F_DUMP: u16 = 0x300;
+    const IFLA_STATS64: u16 = 23;
+    const IFLA_STATS_LINK_64: u16 = 1;
+    let fd = here.on(|| netlink::open(0));
+    let body = |index: i32, filter: u32| {
+        let mut body = [0u8; 12];
+        body[4..8].copy_from_slice(&index.to_ne_bytes());
+        body[8..].copy_from_slice(&filter.to_ne_bytes());
+        body
+    };
+    let index = here.index("a");
+    Request::new(RTM_GETSTATS, 0, 1, &body(index, 1)).send(&fd);
+    let [told] = &netlink::receive(&fd)[..] else {
+        panic!("the counts of a link come in one message");
+    };
+    expect(told.kind, RTM_NEWSTATS, "the answer");
+    expect(&told.body[4..12], &body(index, 1)[4..], "whose counts");
+    let counts = told.attr(12, IFLA_STATS_LINK_64).expect("the counts");
+    let known = here.link("a").attr(16, IFLA_STATS64).expect("the link's");
+    // A newer kernel has more of them.
+    expect(&counts[..184], &known[..184], "the counts");
+    let sent = u64::from_ne_bytes(counts[8..16].try_into().unwrap());
+    assert!(sent > 0, "nothing was sent");
+
+    for (index, filter, want, what) in [
+        (0, 1, EINVAL, "counts of no link"),
+        (9999, 1, ENODEV, "counts of a link that is not there"),
+        (index, 0, EINVAL, "no counts of a link"),
+    ] {
+        let code = here.ask(RTM_GETSTATS, 0, &body(index, filter), &[]);
+        expect(code, -want, what);
+    }
+
+    let all = Request::new(RTM_GETSTATS, NLM_F_DUMP, 2, &body(0, 1));
+    let all = netlink::dump(&fd, all, RTM_NEWSTATS, 2);
+    expect(all.len(), here.names().len(), "links with counts");
+    assert!(all
+        .iter()
+        .all(|one| one.attr(12, IFLA_STATS_LINK_64).is_some()));
 }

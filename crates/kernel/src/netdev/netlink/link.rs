@@ -1,7 +1,7 @@
 //! The requests about links: reading, changing, making, moving and deleting
 //! them.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 
 use abi::{
     socket::{AF_INET6, AF_UNSPEC},
@@ -10,8 +10,8 @@ use abi::{
 use net::{
     conf::{Whose, V6},
     netlink::{
-        flags as nlm, ifla, info as info_kind, kind, AttributeWriter, Attributes, Body, Header,
-        LinkBody, Message, Writer,
+        flags as nlm, ifla, info as info_kind, kind, Attributes, Body, Header, LinkBody, Message,
+        Writer,
     },
     wire::ethernet::Mac,
 };
@@ -19,7 +19,7 @@ use net::{
 use super::{
     info,
     request::{check_filter, parse, parse_filter, refuse, unsupported, with, Answer, Dump, Result},
-    Rights,
+    stats, Rights,
 };
 use crate::{
     fs::nsfs::NsFile,
@@ -220,7 +220,7 @@ pub(super) fn message(writer: &mut Writer, header: Header, link: &Link, change: 
             }
         }
         info::describe(out, interface);
-        stats(out, link);
+        stats::describe(out, link);
         out.nested(ifla::AF_SPEC, |out| {
             out.nested(AF_INET6 as u16, |out| {
                 let ready = if link.is_up() { INET6_READY } else { 0 };
@@ -230,27 +230,6 @@ pub(super) fn message(writer: &mut Writer, header: Header, link: &Link, change: 
             });
         });
     })
-}
-
-/// `struct rtnl_link_stats64`, and the same in 32 bits.
-fn stats(out: &mut AttributeWriter, link: &Link) {
-    let stats = link.interface.stats();
-    let mut counts = [0u64; 25];
-    counts[..9].copy_from_slice(&[
-        stats.rx_packets,
-        stats.tx_packets,
-        stats.rx_bytes,
-        stats.tx_bytes,
-        stats.rx_errors,
-        stats.tx_errors,
-        stats.rx_dropped,
-        stats.tx_dropped,
-        stats.rx_multicast,
-    ]);
-    let bytes: Vec<u8> = counts.iter().flat_map(|c| c.to_ne_bytes()).collect();
-    out.bytes(ifla::STATS64, &bytes);
-    let words: Vec<u32> = counts[..24].iter().map(|&c| c as u32).collect();
-    out.words(ifla::STATS, &words);
 }
 
 pub(super) fn dump(net: &Net, strict: bool, request: &Message, mut header: Header) -> Result<Dump> {
