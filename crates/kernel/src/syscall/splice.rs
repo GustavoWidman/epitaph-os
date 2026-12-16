@@ -415,6 +415,11 @@ pub fn vmsplice(fd: i32, iov: u64, count: u64, flags: u32) -> Result {
             Err(_) => break,
         }
     }
+    if access.writable() {
+        file.modified(done);
+    } else {
+        file.accessed(done);
+    }
     Ok(done as u64)
 }
 
