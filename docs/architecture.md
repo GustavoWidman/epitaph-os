@@ -80,19 +80,19 @@ Each CPU keeps a cache of up to 64 free single frames and, for each slab size cl
 
 `/proc/meminfo` names what the machine's memory is used for. `AnonPages`, `Shmem` and `Cached` are the pages that control groups account for, `Buffers` the cached pages of disks, which hold what a filesystem keeps besides the contents of files, `Slab` the heap's small objects with the room between them, `VmallocUsed` its larger buffers, and `KernelStack` and `PageTables` what they say. Each CPU counts what it takes and gives back, and the file adds that up. What is missing to `MemTotal` is little: buffers that devices were given at boot and pages on their way to a file. The kernel's image and the `PageInfo` array are not part of `MemTotal`. `SReclaimable` is zero, as the heap does not tell inodes and names from the rest.
 
-On `aarch64` with four CPUs and 512 MiB, an optimized kernel with a shell and nothing else uses about 10 MiB. `console::memory_idle` prints what the second half of this is made of:
+On `aarch64` with four CPUs and 512 MiB, an optimized kernel with a shell and nothing else uses about 13 MiB. `console::memory_idle` prints what the second half of this is made of:
 
 | What | KiB |
 | --- | --- |
-| The kernel's image: 3800 of code, 200 of data and 370 that start as zeros | 4400 |
+| The kernel's image: 4640 of code, 220 of data and 240 that start as zeros | 5100 |
 | `PageInfo`, 16 bytes for each page of memory | 2000 |
-| The files of the initramfs, in a tmpfs | 1700 |
-| Slabs of the heap, a quarter of them for nodes and names of that tmpfs | 750 |
+| The files of the initramfs, in a tmpfs, half of it the service manager | 3250 |
+| Slabs of the heap, a fifth of them for nodes and names of that tmpfs | 1000 |
 | Kernel stacks: 32 for each CPU's interrupts and 20 for each thread, the idle ones too | 370 |
 | Page tables | 190 |
-| Larger buffers of the heap: per-CPU blocks, hash tables and counters of the network | 200 |
-| Memory of programs | 110 |
-| Device rings, network buffers and what nothing counts | 400 |
+| Larger buffers of the heap: per-CPU blocks, hash tables, device rings and counters of the network | 720 |
+| Memory of programs, the service manager and the shell | 230 |
+| What nothing counts | 50 |
 
 NixOS adds the pages of files, some 70 MiB, with 4 MiB of slabs for their inodes and indexes and 6 MiB of disk blocks, and 7 MiB of programs' memory.
 
@@ -584,6 +584,8 @@ A bridge is a `net::bridge::Switch`, the ports and settings that every frame rea
 ## The service manager
 
 `userspace/init` is a static musl program that runs as PID 1 on Epitaph and on Linux, and reads systemd's unit files. By the name it is started under it is also `systemctl`, `journalctl`, `poweroff`, `reboot`, `halt`, `systemd-notify` and `systemd-tmpfiles`. systemd's documentation decides what a setting means.
+
+An image that is not NixOS has the standard targets from `userspace/init/units` under `/usr/lib/systemd/system`. The images that boot into a shell, the initramfs of `cargo xtask run` and the disk of its `--with`, add the units of `userspace/console`: `console.service` is the shell, whose end powers the machine off, `dhcp.service` leases the address of `eth0`, `sshd.socket` starts an `sshd` for each connection where the image has a host key, and `nix-registration.service` tells nix of the paths the disk came with.
 
 Everything it decides is in the `unit` crate, which does no I/O. The crate parses unit files with their quoting, specifiers, prefixes and time spans, finds a unit's files along the search path with its drop-ins, templates, aliases and masks, and makes mounts and gettys out of `/etc/fstab` and the kernel's consoles. Its `Manager` is a state machine: it takes one event, such as a request, an exit or a deadline, and returns the actions that follow, such as a process to start or to kill. A request becomes a transaction of jobs, which fails whole, or drops jobs nobody requires, when jobs conflict or their order has a cycle. Jobs with no order between them run at the same time. Host tests drive it through a simulated world with a clock of its own, and a property test gives it random sets of units, failures and requests and checks that every request gets its answer and that no job is ever left waiting with no deadline.
 
