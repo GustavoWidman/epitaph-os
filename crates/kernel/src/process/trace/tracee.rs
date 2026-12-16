@@ -183,8 +183,9 @@ pub(in crate::process) fn signal_stop(
     let Some(next) = signal_number(answer.signal) else {
         return false;
     };
-    if next == signal {
-        *info = answer.info.unwrap_or(*info);
+    // The tracer may have made this one up.
+    *info = answer.info.unwrap_or(*info);
+    if info.si_signo == next.0 as i32 {
         return true;
     }
     let tracer = tracer.as_ref().and_then(|tracer| tracer.user());
