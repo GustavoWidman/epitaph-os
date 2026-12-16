@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use core::{
     cell::UnsafeCell,
     hint::spin_loop,
@@ -6,6 +6,8 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
+
+use spin::Once;
 
 use crate::{
     arch::{Arch, Cpu, CurrentArch},
@@ -140,6 +142,182 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
+    }
+}
+
+/// An [`IrqSpinLock`] that CPUs may also hold together, to look at the value
+/// without changing it. Each has a part of the lock to itself then, which says
+/// that it holds it and where it notes what is to be done to the value, so
+/// that none waits for a cache line of another. Who takes the lock alone looks
+/// at every part.
+///
+/// Most values have one CPU at a time that wants them, so the parts are made
+/// once CPUs waited for each other a few times.
+pub struct SplitLock<T, P> {
+    locked: AtomicBool,
+    /// How often a CPU found the lock taken, until it was split.
+    waits: AtomicU32,
+    parts: Once<Box<[Part<P>]>>,
+    value: UnsafeCell<T>,
+}
+
+#[repr(align(128))]
+#[derive(Default)]
+struct Part<P> {
+    held: AtomicBool,
+    note: P,
+}
+
+/// How often CPUs wait for a [`SplitLock`] before it is split.
+const WAITS: u32 = 16;
+
+// SAFETY: a guard serializes the changes of the value, and every other look
+// at it is by a shared reference.
+unsafe impl<T: Send + Sync, P: Send + Sync> Sync for SplitLock<T, P> {}
+
+impl<T, P: Default> SplitLock<T, P> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            waits: AtomicU32::new(0),
+            parts: Once::new(),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// Takes the lock alone.
+    #[inline]
+    pub fn lock(&self) -> SplitLockGuard<'_, T, P> {
+        let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
+        let mut waited = false;
+        // Sequentially consistent, as every step of a CPU that shares the
+        // lock: either that sees it taken, or this sees that CPU's part.
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            waited = true;
+            spin_while(&self.locked);
+        }
+        match self.parts.get() {
+            Some(parts) => parts.iter().for_each(|part| {
+                while part.held.load(Ordering::SeqCst) {
+                    relax();
+                }
+            }),
+            None if waited => self.wait_again(),
+            None => {}
+        }
+        SplitLockGuard {
+            lock: self,
+            interrupts_enabled,
+        }
+    }
+
+    /// Notes that a CPU waited for the lock, which it holds by now, and splits
+    /// it once that happened often.
+    #[cold]
+    fn wait_again(&self) {
+        if self.waits.fetch_add(1, Ordering::Relaxed) == WAITS {
+            let cpus = percpu::online().iter().max().map_or(1, |last| last + 1);
+            let parts = || (0..cpus).map(|_| Part::default()).collect();
+            self.parts.call_once(parts);
+        }
+    }
+
+    /// Takes the lock together with others that share it, unless it is not
+    /// split yet.
+    #[inline]
+    pub fn share(&self) -> Option<SharedGuard<'_, T, P>> {
+        let parts = self.parts.get()?;
+        let interrupts_enabled = CurrentArch::cpu().disable_interrupts();
+        let Some(part) = parts.get(percpu::this().id) else {
+            CurrentArch::cpu().restore_interrupts(interrupts_enabled);
+            return None;
+        };
+        loop {
+            part.held.store(true, Ordering::SeqCst);
+            if !self.locked.load(Ordering::SeqCst) {
+                return Some(SharedGuard {
+                    lock: self,
+                    part,
+                    interrupts_enabled,
+                });
+            }
+            part.held.store(false, Ordering::Release);
+            spin_while(&self.locked);
+        }
+    }
+}
+
+/// A [`SplitLock`] held alone.
+pub struct SplitLockGuard<'a, T, P> {
+    lock: &'a SplitLock<T, P>,
+    interrupts_enabled: bool,
+}
+
+impl<'a, T, P> SplitLockGuard<'a, T, P> {
+    /// What CPUs noted while they shared the lock.
+    #[inline]
+    pub fn notes(&self) -> impl Iterator<Item = &'a P> {
+        let parts = self.lock.parts.get();
+        parts.into_iter().flatten().map(|part| &part.note)
+    }
+}
+
+impl<T, P> Deref for SplitLockGuard<'_, T, P> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: the lock is held.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T, P> DerefMut for SplitLockGuard<'_, T, P> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the lock is held, and nobody shares it.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T, P> Drop for SplitLockGuard<'_, T, P> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+        CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
+    }
+}
+
+/// A [`SplitLock`] held together with others.
+pub struct SharedGuard<'a, T, P> {
+    lock: &'a SplitLock<T, P>,
+    part: &'a Part<P>,
+    interrupts_enabled: bool,
+}
+
+impl<T, P> SharedGuard<'_, T, P> {
+    /// Where this CPU alone notes something for who takes the lock alone.
+    pub fn note(&self) -> &P {
+        &self.part.note
+    }
+}
+
+impl<T, P> Deref for SharedGuard<'_, T, P> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: nobody has the lock alone while a CPU's part is held.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T, P> Drop for SharedGuard<'_, T, P> {
+    #[inline]
+    fn drop(&mut self) {
+        self.part.held.store(false, Ordering::Release);
         CurrentArch::cpu().restore_interrupts(self.interrupts_enabled);
     }
 }

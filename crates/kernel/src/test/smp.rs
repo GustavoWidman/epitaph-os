@@ -25,7 +25,7 @@ use crate::{
     percpu::{self, CpuSet},
     profile::Interrupted,
     sched, smp,
-    sync::{IrqSpinLock, Own, SpinLock},
+    sync::{IrqSpinLock, Own, SpinLock, SplitLock},
     time,
 };
 
@@ -41,6 +41,7 @@ pub(super) const TESTS: &[Test] = &[
     ("every_cpu_up", every_cpu_up),
     ("failed_try", failed_try),
     ("locked_counter", locked_counter),
+    ("split_lock", split_lock),
     ("tlb_shootdown", tlb_shootdown),
     ("barrier_waits", barrier_waits),
     ("own_value", own_value),
@@ -112,6 +113,70 @@ fn locked_counter() -> TestResult {
     check(
         total == threads as u64 * INCREMENTS,
         "increments under the lock were lost",
+    )
+}
+
+/// CPUs that share a lock never see what one that has it alone is in the
+/// middle of, and it finds what each of them noted.
+fn split_lock() -> TestResult {
+    const ALONE_EVERY: u64 = 16;
+    let lock = Arc::new(SplitLock::<(u64, u64), AtomicU64>::new((0, 0)));
+    check(lock.share().is_none(), "a lock nobody waited for is split")?;
+    let online = percpu::online();
+    let join = Join::new();
+    // CPUs get in each other's way until the lock is split.
+    for cpu in online.iter().filter(|_| online.len() > 1) {
+        let lock = lock.clone();
+        join.spawn_on(only(cpu), move || {
+            let is_split = spin_until(|| {
+                let held = lock.lock();
+                (0..100).for_each(|_| spin_loop());
+                drop(held);
+                lock.share().is_some()
+            });
+            check(is_split, "CPUs waited and the lock was not split")
+        })?;
+    }
+    if online.len() > 1 {
+        join.wait(online.len())?;
+    }
+
+    let join = Join::new();
+    for cpu in online.iter() {
+        let lock = lock.clone();
+        join.spawn_on(only(cpu), move || {
+            for round in 1..=INCREMENTS {
+                if let (Some(shared), true) = (lock.share(), round % ALONE_EVERY != 0) {
+                    // SAFETY: both are initialized and aligned.
+                    let first = unsafe { ptr::read_volatile(&shared.0) };
+                    let second = unsafe { ptr::read_volatile(&shared.1) };
+                    check(first == second, "a change was seen half done")?;
+                    // Only this CPU adds to its note.
+                    let noted = shared.note().load(Ordering::Relaxed);
+                    shared.note().store(noted + 1, Ordering::Relaxed);
+                    continue;
+                }
+                let mut alone = lock.lock();
+                let noted: u64 = alone
+                    .notes()
+                    .map(|note| note.swap(0, Ordering::Relaxed))
+                    .sum();
+                let next = alone.0 + noted + 1;
+                // SAFETY: as above.
+                unsafe { ptr::write_volatile(&mut alone.0, next) };
+                (0..10).for_each(|_| spin_loop());
+                // SAFETY: as above.
+                unsafe { ptr::write_volatile(&mut alone.1, next) };
+            }
+            Ok(())
+        })?;
+    }
+    join.wait(online.len())?;
+    let alone = lock.lock();
+    let left: u64 = alone.notes().map(|note| note.load(Ordering::Relaxed)).sum();
+    check(
+        alone.0 + left == online.len() as u64 * INCREMENTS,
+        "what CPUs noted or counted was lost",
     )
 }
 
