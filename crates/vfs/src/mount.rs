@@ -244,6 +244,8 @@ pub(crate) struct Mount {
     /// Came from a more privileged namespace together with the mount below,
     /// and so may not show what it covers.
     locked: AtomicBool,
+    /// Marked by MNT_EXPIRE and not visited since.
+    pub(crate) expiring: AtomicBool,
     /// The user namespace whose ids own the files, if it is an ID-mapped
     /// mount. It stays once it is there.
     owners: Once<UserNs>,
@@ -286,6 +288,7 @@ impl Mount {
             usage: Usage::new(flags),
             kept_flags: AtomicU32::new(0),
             locked: AtomicBool::new(false),
+            expiring: AtomicBool::new(false),
             owners: Once::new(),
             place: RwLock::default(),
             above: RwLock::default(),

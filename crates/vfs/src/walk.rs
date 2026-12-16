@@ -100,6 +100,7 @@ pub(crate) struct Walk<'a> {
     root: OnceCell<Path>,
     rules: u64,
     links: u32,
+    unmounting: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -110,6 +111,7 @@ impl<'a> Walk<'a> {
             root: OnceCell::new(),
             rules: 0,
             links: 0,
+            unmounting: false,
         }
     }
 
@@ -120,6 +122,12 @@ impl<'a> Walk<'a> {
         if self.is_scoped() {
             self.root = OnceCell::from(start.clone());
         }
+        self
+    }
+
+    /// Looking up the target of umount does not clear its expiry mark.
+    pub(crate) fn unmounting(mut self) -> Self {
+        self.unmounting = true;
         self
     }
 
@@ -136,6 +144,11 @@ impl<'a> Walk<'a> {
     fn cross(&self, from: &Path, to: Path) -> Result<Path> {
         if self.rules & RESOLVE_NO_XDEV != 0 && !Arc::ptr_eq(&from.mount, &to.mount) {
             return Err(Errno::EXDEV);
+        }
+        if !self.unmounting && !Arc::ptr_eq(&from.mount, &to.mount) {
+            to.mount
+                .expiring
+                .store(false, core::sync::atomic::Ordering::Relaxed);
         }
         Ok(to)
     }
