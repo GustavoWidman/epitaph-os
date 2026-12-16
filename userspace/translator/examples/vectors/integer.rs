@@ -21,6 +21,7 @@ pub(super) fn check() {
     counts_and_checksums(&mut rng);
     exclusive_pairs(&mut rng);
     narrow_immediates(&mut rng);
+    sse4(&mut rng);
 }
 
 fn compare(case: &Case) {
@@ -831,6 +832,66 @@ fn narrow_immediates(rng: &mut Random) {
                     .extend_from_slice(&mask.to_le_bytes()[..usize::from(bits / 8)]);
                 x.auxiliary = matches!(group, 5 | 7);
                 compare(&x);
+            }
+        }
+    }
+}
+
+/// The two legacy three-byte maps use the same vector operand fields.
+/// Extract and insert can also address a general register. Include
+/// implicit XMM0 aliases, ties and PTEST inputs with only one bit set.
+fn sse4(rng: &mut Random) {
+    for (map, ops) in [
+        (
+            0x38,
+            &[
+                0x10, 0x14, 0x15, 0x17, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x28, 0x29, 0x2a, 0x2b,
+                0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
+                0x3f, 0x40, 0x41,
+            ][..],
+        ),
+        (
+            0x3a,
+            &[
+                0x0c, 0x0d, 0x0e, 0x14, 0x15, 0x16, 0x17, 0x20, 0x21, 0x22, 0x42,
+            ][..],
+        ),
+    ] {
+        for &op in ops {
+            for i in 0..48 {
+                let mut c = sample(Arch::X86, rng);
+                let general = map == 0x3a && matches!(op, 0x14..=0x17 | 0x20 | 0x22);
+                let d = if i % 7 == 0 { 0 } else { rng.next() as u8 & 7 };
+                let r = if general {
+                    rng.next() as u8 & 3
+                } else if i % 4 == 0 {
+                    d
+                } else {
+                    rng.next() as u8 & 7
+                };
+                c.bytes.push(0x66);
+                if map == 0x3a && matches!(op, 0x16 | 0x22) && i & 1 != 0 {
+                    c.bytes.push(0x48);
+                }
+                c.bytes.extend([0x0f, map, op]);
+                if i % 3 == 1 || op == 0x2a {
+                    let offset = rng.next() as u8 & 48;
+                    if i & 1 == 0 {
+                        c.bytes.extend([0x44 | d << 3, 0x26, offset]);
+                    } else {
+                        c.bytes.extend([0x46 | d << 3, offset]);
+                    }
+                } else {
+                    c.bytes.push(0xc0 | d << 3 | r);
+                }
+                if map == 0x3a {
+                    c.bytes.push(if i < 8 { i } else { rng.next() as u8 });
+                } else if op == 0x17 && i % 2 == 0 {
+                    c.before.v[r as usize] = [1 << (rng.next() % 64), 0];
+                } else if op == 0x41 && i % 2 == 0 {
+                    c.before.v[r as usize] = [0x0001_0000_0001_0001; 2];
+                }
+                compare(&c);
             }
         }
     }

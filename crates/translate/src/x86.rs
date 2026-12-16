@@ -3,6 +3,7 @@
 
 mod division;
 mod repeat;
+mod sse4;
 mod ssse3;
 mod vector;
 mod x87;

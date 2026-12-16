@@ -10,6 +10,7 @@ impl Reader<'_> {
         let op = self.byte()?;
         match (map, op) {
             (0x38, 0..=0x0b | 0x1c..=0x1e) | (0x3a, 0x0f) => {}
+            _ if self.word => return self.sse4(map, op),
             _ => return None,
         }
         let (dst, source) = self.modrm(64)?;
