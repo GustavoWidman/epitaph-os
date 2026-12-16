@@ -738,9 +738,9 @@ impl OpenFile {
     }
 
     /// The file's metadata, as `statx` on the descriptor shows it.
-    pub fn statx(&self) -> Statx {
+    pub fn statx(&self, mask: u32) -> Statx {
         match (&self.path, &self.io) {
-            (Some(path), _) => path.statx(),
+            (Some(path), _) => path.statx(mask),
             (None, Io::Ops(_, ops)) => ops.inode().statx(),
             (None, _) => AnonymousInode::ANON.statx(),
         }

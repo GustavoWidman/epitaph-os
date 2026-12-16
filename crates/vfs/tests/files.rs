@@ -563,7 +563,7 @@ fn stat_and_statx_describe_the_file() {
     assert_eq!((stat.size, stat.nlink, stat.uid, stat.gid), (12, 1, 0, 0));
     assert_eq!((stat.blksize, stat.blocks), (4096, 8));
     assert_eq!(stat.dev, vfs::Dev::new(0, 1).encode());
-    let statx = path.statx();
+    let statx = path.statx(0);
     assert_eq!(statx.stx_mask & 0x7ff, 0x7ff);
     assert_eq!(statx.stx_mode as u32, stat.mode);
     assert_eq!(statx.stx_ino, stat.ino);
@@ -610,7 +610,7 @@ fn files_without_a_path_stat_as_their_inode() {
     assert_eq!((stat.mode, stat.ino, stat.nlink), (0o010600, 7, 1));
     assert_eq!((stat.uid, stat.gid), (3, 4));
     assert_eq!(stat.dev, vfs::Dev::new(0, 14).encode());
-    let statx = fifo.statx();
+    let statx = fifo.statx(0);
     assert_eq!((statx.stx_mode, statx.stx_ino), (0o010600, 7));
     assert_eq!((statx.stx_dev_major, statx.stx_dev_minor), (0, 14));
 }

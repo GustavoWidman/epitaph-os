@@ -379,6 +379,9 @@ pub const WHITEOUT_DEV: Dev = Dev::new(0, 0);
 pub trait Inode: Any + Send + Sync {
     fn metadata(&self) -> Metadata;
 
+    /// Filesystem-specific fields of a statx result.
+    fn statx_fields(&self, _mask: u32, _stat: &mut abi::Statx) {}
+
     /// The `st_dev` of the object, if it is not that of its filesystem.
     fn dev(&self) -> Option<Dev> {
         None

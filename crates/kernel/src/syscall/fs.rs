@@ -230,8 +230,8 @@ pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf:
         return Err(Errno::EINVAL);
     }
     let mut statx = match descriptor_itself(dirfd, path, flags)? {
-        Some(file) => file.statx(),
-        None => with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))?.statx(),
+        Some(file) => file.statx(mask),
+        None => with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))?.statx(mask),
     };
     let names = process::user_ns();
     statx.stx_uid = names.shown_uid(statx.stx_uid);

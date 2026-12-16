@@ -2708,6 +2708,27 @@ impl Inode for Node {
         self.dir().is_ok().then_some(&self.known)
     }
 
+    fn statx_fields(&self, mask: u32, stat: &mut abi::Statx) {
+        let raw = self.raw.lock();
+        stat.stx_attributes_mask |= 0x874;
+        stat.stx_attributes |= u64::from(raw.flags & 0x874);
+        if mask & 0x800 != 0 {
+            if let Some(birth) = raw.crtime {
+                let time = timespec(birth);
+                stat.stx_mask |= 0x800;
+                stat.stx_btime.tv_sec = time.tv_sec;
+                stat.stx_btime.tv_nsec = time.tv_nsec as u32;
+            }
+        }
+        if mask & 0x2000 != 0 && raw.file_type() == ext4::FileType::Regular {
+            stat.stx_mask |= 0x2000;
+            if !raw.is_inline() {
+                stat.stx_dio_mem_align = SECTOR_SIZE as u32;
+                stat.stx_dio_offset_align = self.shared.device.disk.logical();
+            }
+        }
+    }
+
     fn metadata(&self) -> Metadata {
         let mtime = *self.mtime.lock();
         // Blocks promised to pages count as the file's, as on Linux.
