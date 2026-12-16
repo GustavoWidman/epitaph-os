@@ -265,7 +265,11 @@ fn robust() {
     expect_success(waiter, "one that waits for the holder");
     left("the futexes of a process that was killed");
 
-    // So does a thread, and a program that becomes another.
+    // So does a thread, and a program that becomes another. What the process
+    // left looks like what the thread is going to leave.
+    for futex in futexes {
+        futex.store(0, SeqCst);
+    }
     let thread = thread::spawn(move || {
         hold();
         // The C library would set its own list free first.
