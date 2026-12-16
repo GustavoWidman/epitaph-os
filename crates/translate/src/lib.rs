@@ -33,6 +33,8 @@ pub enum Arch {
 pub struct Features {
     /// Ordinary loads and stores already have x86 ordering on this Arm thread.
     pub tso: bool,
+    /// Armv8.1 large system extensions for atomic read-modify-write.
+    pub lse: bool,
 }
 
 /// Where control goes after a block. The state holds the chosen address,
@@ -135,6 +137,7 @@ pub fn translate(
         host,
         Features {
             tso: features.tso || guest == Arch::Arm,
+            ..features
         },
         &instructions,
         exit,

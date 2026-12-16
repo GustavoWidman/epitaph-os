@@ -12,7 +12,10 @@ for arch in aarch64 x86_64; do
     lib=$root/lib/rustlib/$target/lib/self-contained
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c answer.c -o "$out/c-$arch.o"
     rustc --edition 2021 --target "$target" --emit obj -C panic=abort -C opt-level=2 answer.rs -o "$out/rust-$arch.o"
-    for name in c rust; do
+    set --
+    if [ "$arch" = aarch64 ]; then set -- -march=armv8-a+lse; fi
+    "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c atomic.c -o "$out/atomic-$arch.o"
+    for name in c rust atomic; do
         "$link" -flavor gnu -static "$lib/crt1.o" "$lib/crti.o" "$out/$name-$arch.o" \
             "$lib/libc.a" "$lib/crtn.o" -o "$out/$name-$arch"
     done

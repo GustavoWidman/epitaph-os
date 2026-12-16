@@ -37,6 +37,26 @@ impl Cpu {
                     return Some(());
                 }
                 Op::SkipZero => 0,
+                Op::Fence => 0,
+                Op::Atomic(bits, kind) => {
+                    let len = usize::from(bits / 8);
+                    let bytes = self.memory.get_mut(x as usize..)?.get_mut(..len)?;
+                    let mut value = [0; 8];
+                    value[..len].copy_from_slice(bytes);
+                    let old = u64::from_le_bytes(value);
+                    let next = match kind {
+                        ir::Atomic::Add => old.wrapping_add(y),
+                        ir::Atomic::Swap => y,
+                        ir::Atomic::Compare(r)
+                            if old == self.slots[r as usize] & ir::mask(bits) =>
+                        {
+                            y
+                        }
+                        ir::Atomic::Compare(_) => old,
+                    };
+                    bytes.copy_from_slice(&next.to_le_bytes()[..len]);
+                    old
+                }
                 Op::Compute(op) => op.eval(x, y),
                 Op::Load(bits) | Op::Store(bits) => {
                     let len = usize::from(bits / 8);
@@ -232,7 +252,17 @@ fn every_pair_stops_before_illegal() {
 fn memory_order_is_a_host_input() {
     let code = [0x8b, 0, 0x89, 0x01];
     for tso in [false, true] {
-        let block = translate(X86, Arm, Features { tso }, 0, &code).unwrap();
+        let block = translate(
+            X86,
+            Arm,
+            Features {
+                tso,
+                ..Features::default()
+            },
+            0,
+            &code,
+        )
+        .unwrap();
         let count = block
             .code
             .as_chunks::<4>()
@@ -317,4 +347,51 @@ fn carry_in_breaks_ties() {
     cpu.slots[1] = 8;
     cpu.run(X86, &[0x48, 0x19, 0xc8]).unwrap();
     assert_eq!((cpu.slots[0], cpu.slots[C as usize]), (u64::MAX, 1))
+}
+
+#[test]
+fn locked_add_and_compare() {
+    let mut cpu = Cpu::new();
+    cpu.slots[1] = 32;
+    cpu.slots[2] = 11;
+    cpu.memory[32] = 9;
+    // LOCK XADD [RCX],EDX
+    cpu.run(X86, &[0xf0, 0x0f, 0xc1, 0x11]).unwrap();
+    assert_eq!((cpu.memory[32], cpu.slots[2]), (20, 9));
+    for (new, success) in [(20, 0), (9, 1)] {
+        // LOCK CMPXCHG [RCX],EDX
+        cpu.run(X86, &[0xf0, 0x0f, 0xb1, 0x11]).unwrap();
+        assert_eq!(
+            (cpu.memory[32], cpu.slots[0], cpu.slots[Z as usize]),
+            (new, 20, success)
+        )
+    }
+    assert!(decode(X86, 0, &[0xf0, 0x01, 0xd1]).is_err());
+}
+
+#[test]
+fn arm_lse_is_optional_on_the_host() {
+    let mut cpu = Cpu::new();
+    cpu.slots[1] = 32;
+    cpu.slots[2] = 5;
+    cpu.memory[32] = 17;
+    let bytes = 0xf8e20023u32.to_le_bytes();
+    cpu.run(Arm, &bytes).unwrap();
+    assert_eq!((cpu.memory[32], cpu.slots[3]), (22, 17));
+    for lse in [true, false] {
+        let block = translate(
+            Arm,
+            Arm,
+            Features {
+                lse,
+                ..Features::default()
+            },
+            0,
+            &bytes,
+        )
+        .unwrap();
+        let words = block.code.as_chunks::<4>().0;
+        assert_eq!(words.contains(&0xf8e20023u32.to_le_bytes()), lse);
+        assert_eq!(words.contains(&0xc85ffc23u32.to_le_bytes()), !lse)
+    }
 }

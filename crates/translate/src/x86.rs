@@ -4,7 +4,7 @@
 use crate::ir::{
     mask,
     Alu::*,
-    Builder,
+    Atomic, Builder,
     Value::{self, *},
 };
 use crate::{Exit, A, C, D, N, P, TLS, V, Z};
@@ -34,6 +34,7 @@ struct Reader<'a> {
     fs: bool,
     short_addr: bool,
     repeat: u8,
+    lock: bool,
 }
 
 pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
@@ -47,6 +48,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         fs: false,
         short_addr: false,
         repeat: 0,
+        lock: false,
     };
     let op = loop {
         let byte = r.byte()?;
@@ -55,6 +57,7 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 r.rex = byte;
                 continue;
             }
+            0xf0 => r.lock = true,
             0x66 => r.word = true,
             0x67 => r.short_addr = true,
             0x64 => r.fs = true,
@@ -64,7 +67,11 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         }
         r.rex = 0;
     };
-    r.instruction(op)?;
+    if r.lock {
+        r.locked(op)?
+    } else {
+        r.instruction(op)?
+    }
     Some(r.pos)
 }
 
@@ -270,7 +277,18 @@ impl Reader<'_> {
                 let reg = self.register(r, bits);
                 match op {
                     0x84 | 0x85 => self.arithmetic(8, rm, self.get(reg, bits), bits)?,
-                    0x86 | 0x87 => return None,
+                    0x86 | 0x87 => {
+                        if let Some(addr) = self.addr(rm, true) {
+                            let old = b.atomic(Atomic::Swap, bits, addr, self.get(reg, bits));
+                            self.put(reg, bits, old)
+                        } else {
+                            if bits == 8 {
+                                return None;
+                            }
+                            self.put(rm, bits, self.get(reg, bits));
+                            self.put(reg, bits, self.get(rm, bits))
+                        }
+                    }
                     0x88 | 0x89 => self.put(rm, bits, self.get(reg, bits)),
                     _ => self.put(reg, bits, self.get(rm, bits)),
                 }
@@ -393,6 +411,13 @@ impl Reader<'_> {
         let op = self.byte()?;
         let bits = self.bits();
         match op {
+            0xae if !self.word
+                && self.repeat == 0
+                && matches!(self.byte()?, 0xe8 | 0xf0 | 0xf8) =>
+            {
+                b.fence()
+            }
+            0xb0 | 0xb1 | 0xc0 | 0xc1 => self.exchange(op)?,
             0x05 => {
                 let mut flags = Imm(0x202);
                 for (slot, bit) in [(C, 0), (P, 2), (A, 4), (Z, 6), (N, 7), (D, 10), (V, 11)] {
@@ -610,6 +635,92 @@ impl Reader<'_> {
                 _ => value,
             };
             b.write(dest, v)
+        }
+        Some(())
+    }
+}
+
+impl Reader<'_> {
+    fn locked(&mut self, op: u8) -> Option<()> {
+        let b = self.b;
+        let bits = if op & 1 != 0 { self.bits() } else { 8 };
+        if op == 0x0f {
+            let ext = self.byte()?;
+            return self.exchange(ext);
+        }
+        let (g, rm) = self.modrm(bits)?;
+        let group = match op {
+            0x00 | 0x01 | 0x28 | 0x29 => op >> 3,
+            0x80 | 0x81 | 0x83 => g & 7,
+            0xfe | 0xff if g & 7 <= 1 => {
+                if g & 1 == 0 {
+                    0
+                } else {
+                    5
+                }
+            }
+            0x86 | 0x87 => {
+                let addr = self.addr(rm, true)?;
+                let reg = self.register(g, bits);
+                self.put(
+                    reg,
+                    bits,
+                    b.atomic(Atomic::Swap, bits, addr, self.get(reg, bits)),
+                );
+                return Some(());
+            }
+            _ => return None,
+        };
+        let arg = match op {
+            0x80 | 0x81 | 0x83 => {
+                Imm(self.signed(if op == 0x83 { 8 } else { bits.min(32) })? & mask(bits))
+            }
+            0xfe | 0xff => Imm(1),
+            _ => self.get(self.register(g, bits), bits),
+        };
+        let addr = self.addr(rm, true)?;
+        let how = match group {
+            0 => Add,
+            5 => Sub,
+            _ => return None,
+        };
+        let delta = if how == Add {
+            arg
+        } else {
+            b.alu(Sub, Imm(0), arg)
+        };
+        let old = b.atomic(Atomic::Add, bits, addr, delta);
+        b.flags(how, old, arg, b.low(b.alu(how, old, arg), bits), bits);
+        if op >= 0xfe {
+            b.flag(C, |_| Reg(C))
+        }
+        Some(())
+    }
+    fn exchange(&mut self, op: u8) -> Option<()> {
+        let b = self.b;
+        let bits = if op & 1 != 0 { self.bits() } else { 8 };
+        let (r, rm) = self.modrm(bits)?;
+        let addr = self.addr(rm, true)?;
+        let reg = self.register(r, bits);
+        let value = self.get(reg, bits);
+        match op {
+            0xb0 | 0xb1 => {
+                let acc = b.low(Reg(RAX), bits);
+                let old = b.atomic(Atomic::Compare(RAX), bits, addr, value);
+                let difference = b.low(b.alu(Sub, acc, old), bits);
+                b.flags(Sub, acc, old, difference, bits);
+                if bits == 32 {
+                    b.write(RAX, b.select(b.alu(Eq, difference, Imm(0)), Reg(RAX), old))
+                } else {
+                    self.put(Operand::Register(RAX), bits, old)
+                }
+            }
+            0xc0 | 0xc1 => {
+                let old = b.atomic(Atomic::Add, bits, addr, value);
+                b.flags(Add, old, value, b.low(b.alu(Add, old, value), bits), bits);
+                self.put(reg, bits, old)
+            }
+            _ => return None,
         }
         Some(())
     }

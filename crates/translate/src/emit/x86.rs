@@ -2,7 +2,7 @@
 //! RDX checks addresses and holds the upper half of wide products.
 
 use super::{Machine, Op, Place};
-use crate::ir::Alu::*;
+use crate::ir::{Alu::*, Atomic};
 use alloc::vec::Vec;
 
 #[derive(Default)]
@@ -70,8 +70,10 @@ impl Machine for X86 {
             _ => self.memory(0x89, 0, to),
         }
     }
-    fn apply(&mut self, op: Op, _: bool, frame: usize) {
+    fn apply(&mut self, op: Op, _: crate::Features, frame: usize) {
         match op {
+            Op::Fence => self.bytes(&[0x0f, 0xae, 0xf0]),
+            Op::Atomic(bits, kind) => self.atomic(kind, bits),
             Op::SkipZero => {
                 // TEST RAX,RAX; JNZ past the PC write and epilogue.
                 let skip = 8 + if frame == 0 { 0 } else { 7 };
@@ -125,6 +127,39 @@ impl Machine for X86 {
                     _ => unreachable!(),
                 })
             }
+        }
+    }
+}
+
+impl X86 {
+    fn atomic(&mut self, kind: Atomic, bits: u8) {
+        self.address();
+        if let Atomic::Compare(r) = kind {
+            self.bytes(&[0x48, 0x89, 0xc2]); // MOV RDX,RAX
+            self.memory(0x8b, 0, Place::State(r));
+        }
+        if !matches!(kind, Atomic::Swap) {
+            self.0.push(0xf0)
+        }
+        match bits {
+            16 => self.0.push(0x66),
+            64 => self.0.push(0x48),
+            _ => {}
+        }
+        let wide = u8::from(bits != 8);
+        match kind {
+            Atomic::Add => self.bytes(&[0x0f, 0xc0 | wide, 0x08]),
+            Atomic::Swap => self.bytes(&[0x86 | wide, 0x08]),
+            Atomic::Compare(_) => self.bytes(&[0x0f, 0xb0 | wide, 0x0a]),
+        }
+        if !matches!(kind, Atomic::Compare(_)) {
+            self.bytes(&[0x48, 0x89, 0xc8])
+        }
+        match bits {
+            8 => self.bytes(&[0x0f, 0xb6, 0xc0]),
+            16 => self.bytes(&[0x0f, 0xb7, 0xc0]),
+            32 => self.bytes(&[0x89, 0xc0]),
+            _ => {}
         }
     }
 }

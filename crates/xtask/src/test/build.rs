@@ -261,7 +261,14 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     "x86_64.txt".to_string(),
                     workspace_root().join("tests/translate/x86_64.txt"),
                 ));
-                for name in ["c-aarch64", "c-x86_64", "rust-aarch64", "rust-x86_64"] {
+                for name in [
+                    "c-aarch64",
+                    "c-x86_64",
+                    "rust-aarch64",
+                    "rust-x86_64",
+                    "atomic-x86_64",
+                    "atomic-aarch64",
+                ] {
                     programs.push((name.to_string(), guests.join(name)));
                 }
                 crate::initramfs::build_translation_initramfs(

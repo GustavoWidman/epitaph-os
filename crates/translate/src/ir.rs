@@ -59,7 +59,17 @@ impl Alu {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(super) enum Atomic {
+    Add,
+    Swap,
+    /// Compare with the low bits of this guest register.
+    Compare(u8),
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Op {
+    Atomic(u8, Atomic),
+    Fence,
     Compute(Alu),
     Load(u8),
     Store(u8),
@@ -142,6 +152,12 @@ impl Builder {
     pub(super) fn select(&self, cond: Value, yes: Value, no: Value) -> Value {
         let m = self.alu(Sub, Imm(0), cond);
         self.alu(Xor, no, self.alu(And, m, self.alu(Xor, yes, no)))
+    }
+    pub(super) fn fence(&self) {
+        self.step(Op::Fence, Imm(0), Imm(0));
+    }
+    pub(super) fn atomic(&self, op: Atomic, bits: u8, address: Value, source: Value) -> Value {
+        self.step(Op::Atomic(bits, op), address, source)
     }
     pub(super) fn load(&self, addr: Value, bits: u8) -> Value {
         self.step(Op::Load(bits), addr, Imm(0))

@@ -4,7 +4,7 @@
 use crate::ir::{
     mask,
     Alu::{self, *},
-    Builder,
+    Atomic, Builder,
     Value::{self, *},
 };
 use crate::{Exit, TLS};
@@ -265,6 +265,31 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
                 _ => return None,
             };
             put(b, d, value)
+        }
+        _ if w & 0xfffff0ff == 0xd50330bf || w & 0xfffff0ff == 0xd503309f => b.fence(),
+        _ if w & 0x3fbffc00 == 0x089ffc00 => {
+            let width = 8 << i.field(30, 2);
+            if i.bit(22) {
+                put(b, d, b.load(Reg(n), width));
+                b.fence()
+            } else {
+                b.fence();
+                b.store(Reg(n), width, reg(d));
+                b.fence()
+            }
+        }
+        _ if w & 0x3f200c00 == 0x38200000 => {
+            let kind = match i.field(12, 4) {
+                0 => Atomic::Add,
+                8 => Atomic::Swap,
+                _ => return None,
+            };
+            let width = 8 << i.field(30, 2);
+            put(b, d, b.atomic(kind, width, Reg(n), reg(m)))
+        }
+        _ if w & 0x3fa07c00 == 0x08a07c00 && m != SP => {
+            let width = 8 << i.field(30, 2);
+            put(b, m, b.atomic(Atomic::Compare(m), width, Reg(n), reg(d)))
         }
         _ if w & 0x3a000000 == 0x28000000 => pair(b, &i)?,
         _ if w & 0x3a000000 == 0x38000000 => single(b, &i)?,

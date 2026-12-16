@@ -2,7 +2,7 @@
 //! Keep X18 free on platforms where it belongs to the system.
 
 use super::{Machine, Op, Place};
-use crate::ir::Alu::*;
+use crate::ir::{Alu::*, Atomic};
 use alloc::vec::Vec;
 
 #[derive(Default)]
@@ -32,7 +32,7 @@ impl Arm {
 }
 
 impl Machine for Arm {
-    const REGS: &'static [u8] = &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+    const REGS: &'static [u8] = &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
     fn code(&mut self) -> &mut Vec<u8> {
         &mut self.0
     }
@@ -68,8 +68,10 @@ impl Machine for Arm {
             _ => self.memory(false, 1, to),
         }
     }
-    fn apply(&mut self, op: Op, ordered: bool, frame: usize) {
+    fn apply(&mut self, op: Op, features: crate::Features, frame: usize) {
         match op {
+            Op::Fence => self.word(DMB_ISH),
+            Op::Atomic(bits, kind) => self.atomic(kind, bits, features.lse),
             Op::SkipZero => {
                 // CBNZ X1 skips the PC write and the short epilogue.
                 let words = 3 + u32::from(frame != 0);
@@ -108,14 +110,61 @@ impl Machine for Arm {
                 self.address();
                 let size = bits.trailing_zeros() - 3;
                 let load = matches!(op, Op::Load(_));
-                if ordered && !load {
+                if !features.tso && !load {
                     self.word(DMB_ISH)
                 }
                 self.word((size << 30) | if load { 0x39400021 } else { 0x39000022 });
-                if ordered && load {
+                if !features.tso && load {
                     self.word(DMB_ISH)
                 }
             }
         }
+    }
+}
+
+impl Arm {
+    /// The address is X1 and the new value X2. X3 receives the old
+    /// value. Both paths include the full ordering of a locked operation.
+    fn atomic(&mut self, kind: Atomic, bits: u8, lse: bool) {
+        self.address();
+        let size = (bits.trailing_zeros() - 3) << 30;
+        self.word(DMB_ISH);
+        if lse {
+            match kind {
+                Atomic::Add => self.word(size | 0x38e20023),
+                Atomic::Swap => self.word(size | 0x38e28023),
+                Atomic::Compare(r) => {
+                    self.memory(true, 3, Place::State(r));
+                    self.word(size | 0x08e3fc22)
+                }
+            }
+        } else {
+            if let Atomic::Compare(r) = kind {
+                self.memory(true, 5, Place::State(r));
+                if bits != 64 {
+                    self.word(0xd34000a5 | (u32::from(bits - 1) << 10))
+                }
+            }
+            self.word(size | 0x085ffc23); // LDAXR
+            let (source, back) = match kind {
+                Atomic::Add => {
+                    self.word(0x8b020065);
+                    (5, 3)
+                }
+                Atomic::Swap => (2, 2),
+                Atomic::Compare(_) => {
+                    self.word(0xeb05007f); // CMP X3,X5
+                    self.word(0x54000061); // B.NE to CLREX
+                    (2, 4)
+                }
+            };
+            self.word(size | 0x0804fc20 | source); // STLXR W4,Xs,[X1]
+            self.word(0x35000004 | ((0x80000 - back) << 5)); // CBNZ W4,LDAXR
+            if matches!(kind, Atomic::Compare(_)) {
+                self.word(0xd5033f5f)
+            }
+        }
+        self.word(0xaa0303e1); // MOV X1,X3
+        self.word(DMB_ISH);
     }
 }
