@@ -182,6 +182,99 @@ fn nice_values_share_a_cpu() {
     shared(&ran, &[1024, 15]);
 }
 
+/// Adds `task` next to `other`, which runs, and reports whether it goes
+/// first.
+fn comes_before(queue: &mut Queue, task: &Arc<Task>, other: &Task) -> bool {
+    add(queue, task.clone());
+    queue.goes_before((task.group.as_ref(), task), (other.group.as_ref(), other))
+}
+
+#[test]
+fn whoever_had_less_than_its_part_goes_first() {
+    let mut queue = Queue::new(0);
+    let hog = Arc::new(busy(None, 0));
+    add(&mut queue, hog.clone());
+    queue.pop(0).unwrap();
+    queue.charge(None, &hog, 50 * MS);
+    let naps = Arc::new(busy(None, 1));
+    for _ in 0..20 {
+        // It slept while the other ran.
+        assert!(comes_before(&mut queue, &naps, &hog));
+        queue.push(None, hog.clone());
+        assert_eq!(queue.pop(0).unwrap().number, 1);
+        queue.charge(None, &naps, MS);
+        queue.leave(None, &naps);
+        assert_eq!(queue.pop(0).unwrap().number, 0);
+        queue.charge(None, &hog, MS);
+    }
+    // Once it had more, sleeping for a moment does not help.
+    assert!(comes_before(&mut queue, &naps, &hog));
+    queue.push(None, hog.clone());
+    queue.pop(0).unwrap();
+    queue.charge(None, &naps, 5 * MS);
+    queue.leave(None, &naps);
+    queue.pop(0).unwrap();
+    queue.charge(None, &hog, 2 * MS);
+    assert!(!comes_before(&mut queue, &naps, &hog));
+    queue.charge(None, &hog, 3 * MS);
+    assert!(queue.goes_before((None, &naps), (None, &hog)));
+}
+
+#[test]
+fn groups_decide_who_goes_first_between_their_tasks() {
+    let (a, b) = (group(2, None, 100), group(3, None, 100));
+    let low = group(4, Some(&a), 100);
+    let mut queue = Queue::new(0);
+    let hog = Arc::new(busy(Some(&low), 0));
+    let other = Arc::new(busy(Some(&a), 1));
+    for task in [&hog, &other] {
+        add(&mut queue, task.clone());
+        queue.remove(task.group.as_ref(), |_| true).unwrap();
+        queue.join(task.group.as_ref(), task);
+    }
+    queue.charge(Some(&low), &hog, 10 * MS);
+    // One of `a` had nothing yet, and neither had `b`.
+    assert!(queue.goes_before((Some(&a), &other), (Some(&low), &hog)));
+    let fresh = Arc::new(busy(Some(&b), 2));
+    assert!(comes_before(&mut queue, &fresh, &hog));
+    queue.charge(Some(&b), &fresh, 11 * MS);
+    assert!(!queue.goes_before((Some(&b), &fresh), (Some(&low), &hog)));
+    assert!(queue.goes_before((Some(&low), &hog), (Some(&b), &fresh)));
+}
+
+#[test]
+fn a_task_takes_its_lead_to_another_queue() {
+    let mut queues = [Queue::new(0), Queue::new(1)];
+    let (first, second) = (Arc::new(busy(None, 0)), Arc::new(busy(None, 1)));
+    add(&mut queues[0], first.clone());
+    add(&mut queues[0], second.clone());
+    queues[0].pop(0).unwrap();
+    queues[0].charge(None, &first, 7 * MS);
+    queues[0].leave(None, &first);
+    let hog = Arc::new(busy(None, 2));
+    add(&mut queues[1], hog.clone());
+    queues[1].pop(0).unwrap();
+    queues[1].charge(None, &hog, 100 * MS);
+    assert!(!comes_before(&mut queues[1], &first, &hog));
+    queues[1].charge(None, &hog, 7 * MS);
+    assert!(queues[1].goes_before((None, &first), (None, &hog)));
+    // Half the weight makes the lead twice as long.
+    let first = queues[1].remove(None, |task| task.number == 0).unwrap();
+    queues[0].join(None, &first);
+    queues[0].charge(None, &first, 4 * MS);
+    queues[0].leave(None, &first);
+    first.standing.reweigh(1024, 512);
+    queues[0].join(None, &first);
+    queues[0].push(None, first);
+    assert_eq!(queues[0].pop(0).unwrap().number, 1);
+    queues[0].charge(None, &second, 7 * MS);
+    queues[0].push(None, second.clone());
+    assert_eq!(queues[0].pop(0).unwrap().number, 1);
+    queues[0].charge(None, &second, 2 * MS);
+    queues[0].push(None, second);
+    assert_eq!(queues[0].pop(0).unwrap().number, 0);
+}
+
 #[test]
 fn giving_a_turn_lets_the_others_run() {
     let a = group(2, None, 100);
