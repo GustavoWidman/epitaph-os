@@ -1,7 +1,8 @@
 # The console shows the messages that are worse than its level, and the log
 # has them all.
 boot default
-expect # $
+# A message of the kernel may follow the first prompt.
+expect ^[/~] # 
 send cd /proc/sys/kernel; levels=$(cat printk); echo 4 > printk
 expect # $
 send echo "<4>hidden $((6*7))" > /dev/kmsg
