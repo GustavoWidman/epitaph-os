@@ -618,3 +618,13 @@ fn an_error_keeps_both_checksums() {
         }
     }
 }
+
+#[test]
+fn an_expired_connection_releases_its_port() {
+    let world = masquerading(family::IPV4);
+    out(&world, udp(client(2000), server(53), b"1"));
+    world.machine.wait(Duration::from_secs(31));
+    let other = (ip("10.0.0.6"), 2000);
+    let second = out(&world, udp(other, server(53), b"2"));
+    assert_eq!(ends(&second).0, (ROUTER.into(), 2000));
+}

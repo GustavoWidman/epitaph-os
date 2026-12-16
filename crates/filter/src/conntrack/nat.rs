@@ -135,16 +135,12 @@ fn address_mut(tuple: &mut Tuple, end: End) -> &mut Address {
 impl Space {
     /// Whether another connection has packets that the answers to `tuple`
     /// would be taken for.
-    fn is_taken(&self, tuple: &Tuple, own: &Conn) -> bool {
+    fn is_taken(&self, tuple: &Tuple, own: &Conn, now: net::Instant) -> bool {
         let Some(reply) = tuple.invert() else {
             return false;
         };
-        let hash = self.hash(&reply);
-        self.part(hash).is_some_and(|(_, part)| {
-            part.lock()
-                .get(hash, |entry| entry.conn.tuple(entry.reply) == &reply)
-                .is_some_and(|entry| entry.conn.id != own.id)
-        })
+        self.find(&reply, now)
+            .is_some_and(|(conn, _)| conn.original != own.original)
     }
 
     /// Whether a rule has chosen that end of the packet's connection.
@@ -194,7 +190,7 @@ impl Space {
         let stays = end == End::Source && !range.has(flag::ANY_RANDOM | flag::OFFSET);
         let mut source = tuple;
         if stays && range.has_address(source.src) {
-            if range.has_port(&source, end) && !self.is_taken(&source, conn) {
+            if range.has_port(&source, end) && !self.is_taken(&source, conn, host.now()) {
                 return Some(tuple);
             }
         } else if range.has(flag::ADDRESSES) {
@@ -206,11 +202,11 @@ impl Space {
                 let one = range.ports.0 == range.ports.1;
                 if !range.has(flag::OFFSET)
                     && range.has_port(&tuple, end)
-                    && (one || !self.is_taken(&tuple, conn))
+                    && (one || !self.is_taken(&tuple, conn, host.now()))
                 {
                     return Some(tuple);
                 }
-            } else if !self.is_taken(&tuple, conn) {
+            } else if !self.is_taken(&tuple, conn, host.now()) {
                 return Some(tuple);
             }
         }
@@ -293,7 +289,7 @@ impl Space {
             for step in 0..tries {
                 let offset = start.wrapping_add(step) % count;
                 *port_mut(tuple, end) = ports.0 + offset as u16;
-                if !self.is_taken(tuple, conn) {
+                if !self.is_taken(tuple, conn, host.now()) {
                     return;
                 }
             }
