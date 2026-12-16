@@ -6,11 +6,11 @@ use abi::{loop_device::LO_FLAGS_DIRECT_IO, Errno, FallocFlags};
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 use vfs::{Result, WriteAt};
 
-use super::{Backing, Loop};
+use super::{Backing, Loop, MAX_SECTORS};
 use crate::{
     block::{cache, Bounce, Op, Piece, Request, SECTOR_SIZE},
     sched::{self, WaitQueue},
-    sync::{IrqSpinLock, Mutex},
+    sync::{IrqSpinLock, Mutex, MutexGuard},
 };
 
 /// The file and memory stay alive even for reads that nobody waits for.
@@ -51,14 +51,20 @@ impl Queue {
     }
 
     fn run(&self) {
-        while let Some(work) = self.ready.wait_until(|| {
+        let mut work = VecDeque::new();
+        while self.ready.wait_until(|| {
             let mut pending = self.pending.lock();
             if pending.stop {
-                return Some(None);
+                return Some(false);
             }
-            pending.waiting.pop_front().map(Some)
+            if pending.waiting.is_empty() {
+                return None;
+            }
+            core::mem::swap(&mut work, &mut pending.waiting);
+            Some(true)
         }) {
-            work.perform();
+            Work::perform(work.make_contiguous());
+            work.clear();
             let idle = {
                 let mut pending = self.pending.lock();
                 pending.active = !pending.waiting.is_empty();
@@ -121,10 +127,21 @@ impl Loop {
 struct Cursor<'a> {
     pieces: &'a [Piece],
     within: usize,
-    buffer: Option<&'a mut Bounce>,
+    buffer: Option<MutexGuard<'a, Bounce>>,
+    /// Other batches in the same run of sectors.
+    rest: &'a [Work],
 }
 
-impl Cursor<'_> {
+impl<'a> Cursor<'a> {
+    fn new(work: &'a [Work]) -> Self {
+        Self {
+            pieces: &[],
+            within: 0,
+            buffer: None,
+            rest: work,
+        }
+    }
+
     fn copy(
         &mut self,
         len: usize,
@@ -132,6 +149,12 @@ impl Cursor<'_> {
     ) -> Result<usize> {
         let mut done = 0;
         while done < len {
+            if self.pieces.is_empty() {
+                let (batch, rest) = self.rest.split_first().ok_or(Errno::EIO)?;
+                self.rest = rest;
+                self.pieces = &batch.pieces;
+                self.buffer = batch.buffer.as_ref().map(|buffer| buffer.lock());
+            }
             let piece = self.pieces.first().ok_or(Errno::EIO)?;
             let n = (piece.len - self.within).min(len - done);
             if piece.page.is_none() && self.buffer.is_none() {
@@ -178,28 +201,57 @@ impl Cursor<'_> {
 }
 
 impl Work {
-    fn perform(self) {
-        let mut guard = self.buffer.as_ref().map(|buffer| buffer.lock());
-        let mut cursor = Cursor {
-            pieces: &self.pieces,
-            within: 0,
-            buffer: guard.as_deref_mut(),
-        };
-        let mut ok = true;
-        for request in self.requests {
-            // A short or failed transfer leaves the cursor in this request.
-            // Every request in a batch shares one completion.
-            ok = ok && self.backing.transfer(&request, &mut cursor).is_ok();
-            request.done.complete(ok);
+    /// Consecutive one-request batches can share one call into the file.
+    /// A flush, a gap or a change of direction always ends a run.
+    fn perform(mut waiting: &[Self]) {
+        while let Some((first, rest)) = waiting.split_first() {
+            let requests = &first.requests;
+            let start = &requests[0];
+            let mut sectors = start.sectors;
+            let mut count = 1;
+            if requests.len() == 1 && matches!(start.op, Op::Read | Op::Write) {
+                for batch in rest {
+                    let [next] = batch.requests.as_slice() else {
+                        break;
+                    };
+                    if next.op != start.op
+                        || next.sector != start.sector + sectors
+                        || sectors + next.sectors > MAX_SECTORS
+                    {
+                        break;
+                    }
+                    count += 1;
+                    sectors += next.sectors;
+                }
+            }
+            // A change drains the worker, so the whole run has one binding.
+            let (group, tail) = waiting.split_at(count);
+            let mut cursor = Cursor::new(group);
+            let backing = &first.backing;
+            let mut ok = backing.transfer(start, sectors, &mut cursor).is_ok();
+            for request in &requests[1..] {
+                ok = ok
+                    && backing
+                        .transfer(request, request.sectors, &mut cursor)
+                        .is_ok();
+            }
+            drop(cursor);
+            for batch in group {
+                for request in &batch.requests {
+                    request.done.complete(ok);
+                }
+            }
+            waiting = tail;
         }
     }
 }
 
 impl Backing {
-    fn transfer(&self, request: &Request, cursor: &mut Cursor<'_>) -> Result<()> {
+    fn transfer(&self, request: &Request, sectors: u64, cursor: &mut Cursor<'_>) -> Result<()> {
         let offset = self.info.lo_offset + request.sector * SECTOR_SIZE;
-        let len = (request.sectors * SECTOR_SIZE) as usize;
-        let direct = self.info.lo_flags & LO_FLAGS_DIRECT_IO != 0;
+        let len = (sectors * SECTOR_SIZE) as usize;
+        let direct =
+            self.info.lo_flags & LO_FLAGS_DIRECT_IO != 0 && self.inode.direct_alignment().is_some();
         let inode = &self.inode;
         match request.op {
             Op::Flush => self.flush(),
@@ -227,6 +279,20 @@ impl Backing {
                 Ok(())
             }
             Op::Write => {
+                if direct && self.block.is_none() && cursor.pieces.is_empty() {
+                    // The file may ask for the bytes before it finds out a
+                    // hole or a cached page needs its synchronous path.
+                    let rest = cursor.rest;
+                    if let Some(started) = inode
+                        .start_direct_write(offset, len, &mut |dst| cursor.take(dst).map(|_| ()))?
+                    {
+                        return match started.finish(&mut |_| Ok(0))? {
+                            n if n == len => Ok(()),
+                            _ => Err(Errno::EIO),
+                        };
+                    }
+                    *cursor = Cursor::new(rest);
+                }
                 let at = WriteAt::Offset(offset);
                 let written = if self.block.is_some() || direct {
                     let mut bytes = vec![0; len];

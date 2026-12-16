@@ -253,6 +253,14 @@ impl Backing {
     fn alignment(&self) -> Option<u64> {
         match &self.block {
             Some(block) => Some(block.device.disk.logical().into()),
+            // tmpfs keeps the file in memory. Its pages are the storage.
+            None if self
+                .file
+                .path()
+                .is_some_and(|p| p.filesystem_name() == "tmpfs") =>
+            {
+                Some(SECTOR_SIZE)
+            }
             None => self.inode.direct_alignment(),
         }
     }
