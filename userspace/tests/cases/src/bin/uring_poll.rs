@@ -182,6 +182,15 @@ fn cancels(flags: u32) {
     let p = poll(3, &reader, IN);
 
     expect(ring.run(cancel(1, 0)), -ENOENT, "nothing to cancel");
+    let vague = Sqe {
+        len: 22,
+        ..cancel(1, 0)
+    };
+    expect(
+        ring.run(vague),
+        -ENOENT,
+        "an operation it is not to look at",
+    );
     ring.start(&[a, c]);
     ring.start(&[cancel(1, 0)]);
     let seen = ring.results(2);

@@ -319,6 +319,14 @@ fn timeouts() {
             "two times",
         ),
         (
+            Sqe {
+                addr3: 1,
+                ..timeout(1, &short, 0, 0)
+            },
+            EINVAL,
+            "a field it has no use for",
+        ),
+        (
             timeout(1, &Time { sec: -1, nsec: 0 }, 0, 0),
             EINVAL,
             "no time",

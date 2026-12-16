@@ -42,9 +42,6 @@ impl Ring {
     /// cancellation say, and returns how many that were if it is to be more
     /// than the first.
     pub(super) fn cancel_meant(&self, flags: u32, user_data: u64, op: u32, fd: i32) -> Result {
-        if flags & IORING_ASYNC_CANCEL_OP == 0 && op != 0 {
-            return Err(Errno::EINVAL);
-        }
         // Held while its address stands for it.
         let mut held = None;
         let target = Target::new(flags, user_data, op as u8, |is_fixed| {

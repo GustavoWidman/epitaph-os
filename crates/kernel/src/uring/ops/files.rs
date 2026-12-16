@@ -153,6 +153,7 @@ pub(super) fn read(op: Op, sqe: &Sqe) -> Result<Action> {
                 attr::write_attribute(&location, &name, &value, flags)
             })
         }
+        Op::PIPE if fd != 0 => Err(Errno::EINVAL),
         Op::PIPE => pipe(addr, flags, file_index),
         Op::SPLICE | Op::TEE => splice(op, sqe),
         _ => Err(Errno::EINVAL),
