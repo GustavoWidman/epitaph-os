@@ -199,7 +199,7 @@ The tests run in order on the init thread of one boot. A failing test does not s
 
 ### A userspace test
 
-Userspace tests run under any Linux-compatible kernel. They live in the `userspace/tests` workspace, and xtask builds them for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, linked statically by `rust-lld`.
+Userspace tests run under any Linux-compatible kernel. They live in the `userspace/tests` workspace, and xtask builds them for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, linked statically by `rust-lld`. xtask builds the runner and only the packages the selected images use. A disk boot needs the `cases` library through the `disk` package, but only the `user` boot needs all the programs in `cases/src/bin`.
 
 A shell script is `userspace/tests/scripts/<name>.sh`, run by busybox `sh`:
 
