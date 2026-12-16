@@ -4,9 +4,10 @@
 mod common;
 
 use abi::{AtFlags, Errno, OpenFlags, AT_FDCWD};
-use common::{at, getxattr, mkdirs, mount, setxattr, unmount, write_at, World};
+use common::{acl, at, getxattr, mkdirs, mount, setxattr, unmount, write_at, World};
+use common::{ACCESS_ACL, DEFAULT_ACL};
 use cred::{Cred, IdKind, UserNs};
-use vfs::{Dev, FileSystem, SetAttr, WHITEOUT_DEV};
+use vfs::{Access, Dev, FileSystem, SetAttr, WHITEOUT_DEV};
 
 const LAYERS: &str = "lowerdir=/a:/b,upperdir=/u,workdir=/w";
 const OPAQUE: &str = "trusted.overlay.opaque";
@@ -95,8 +96,8 @@ fn a_change_copies_the_file_with_all_it_has() {
     file.chown(&world.cred, Some(7), Some(8)).unwrap();
     file.chmod(&world.cred, 0o4750).unwrap();
     setxattr(&world, "/b/d/e/f", "user.note", b"kept").unwrap();
-    setxattr(&world, "/b/d/e/f", "system.posix_acl_access", b"list").unwrap();
-    setxattr(&world, "/b/d/e", "system.posix_acl_default", b"list").unwrap();
+    setxattr(&world, "/b/d/e/f", ACCESS_ACL, &acl(0o740, 9, 5)).unwrap();
+    setxattr(&world, "/b/d/e", DEFAULT_ACL, &acl(0o700, 9, 7)).unwrap();
     world.clock.advance(100);
     mount(&world, "/m", LAYERS).unwrap();
     let (dir, before) = (world.stat("/m/d").unwrap(), world.stat("/m/d/e/f").unwrap());
@@ -110,15 +111,18 @@ fn a_change_copies_the_file_with_all_it_has() {
     assert_eq!(world.stat("/m/d").unwrap().mtime, dir.mtime);
     assert_eq!(world.read_file("/u/d/e/f").unwrap(), b"0123456789");
     assert_eq!(getxattr(&world, "/u/d/e/f", "user.note").unwrap(), b"kept");
-    for (path, list) in [("f", "access"), ("", "default")] {
-        let name = format!("system.posix_acl_{list}");
-        assert_eq!(
-            getxattr(&world, &format!("/u/d/e/{path}"), &name).unwrap(),
-            b"list"
-        );
+    // The mask follows the mode.
+    let lists = [
+        ("/u/d/e/f", ACCESS_ACL, acl(0o640, 9, 4)),
+        ("/u/d/e", DEFAULT_ACL, acl(0o700, 9, 7)),
+    ];
+    for (path, name, list) in lists {
+        assert_eq!(getxattr(&world, path, name), Ok(list));
     }
     // The layer below is what it was.
     assert_eq!(world.stat("/b/d/e/f").unwrap().mode, 0o104750);
+    let below = getxattr(&world, "/b/d/e/f", ACCESS_ACL);
+    assert_eq!(below, Ok(acl(0o740, 9, 5)));
     assert_eq!(
         getxattr(&world, "/u/d", "trusted.overlay.impure").unwrap(),
         b"y"
@@ -645,6 +649,91 @@ fn layers_and_the_overlay_may_have_other_owners() {
         .vfs
         .mkdirat(&world.caller(), AT_FDCWD, b"/up/u/x", 0o755);
     assert_eq!(anyone, Err(Errno::EOVERFLOW));
+}
+
+/// Whether user `id` may read `path`.
+fn reads(world: &World, path: &str, id: u32) -> Result<(), Errno> {
+    at(world, path).access(&Cred::user(id, id), Access::READ)
+}
+
+#[test]
+fn lists_belong_to_the_file_the_overlay_shows() {
+    let world = world();
+    mkdirs(&world, &["/b/d"]);
+    world.write_file("/b/d/f", b"data");
+    world.write_file("/b/d/g", b"data");
+    at(&world, "/b/d/f").chmod(&world.cred, 0o600).unwrap();
+    setxattr(&world, "/b/d", DEFAULT_ACL, &acl(0o700, 8, 7)).unwrap();
+    mount(&world, "/m", LAYERS).unwrap();
+    assert_eq!(reads(&world, "/m/d/f", 9), Err(Errno::EACCES));
+    setxattr(&world, "/m/d/f", ACCESS_ACL, &acl(0o600, 9, 4)).unwrap();
+    assert_eq!(reads(&world, "/m/d/f", 9), Ok(()));
+    assert_eq!(getxattr(&world, "/b/d/f", ACCESS_ACL), Err(Errno::ENODATA));
+    // What is made in a directory gets its default list, also where a
+    // whiteout was.
+    for name in ["/m/d/new", "/m/d/g"] {
+        let _ = world.unlink(name);
+        world.write_file(name, b"");
+        assert_eq!(getxattr(&world, name, ACCESS_ACL), Ok(acl(0o600, 8, 4)));
+        assert_eq!(world.stat(name).unwrap().mode, 0o100640);
+    }
+    unmount(&world, "/m");
+    mount(&world, "/m", "lowerdir=/u:/b").unwrap();
+    assert_eq!(reads(&world, "/m/d/f", 9), Ok(()));
+    assert_eq!(reads(&world, "/m/d/f", 10), Err(Errno::EACCES));
+    unmount(&world, "/m");
+
+    // To remove what a lower file does not have copies nothing.
+    mount(&world, "/m", "lowerdir=/b,upperdir=/u,workdir=/w").unwrap();
+    world.write_file("/b/plain", b"data");
+    let removed = setxattr(&world, "/m/plain", ACCESS_ACL, b"");
+    assert_eq!(removed, Err(Errno::ENODATA));
+    assert!(world.lookup("/u/plain").is_err());
+    assert_eq!(setxattr(&world, "/m/d/f", ACCESS_ACL, b""), Ok(()));
+    assert_eq!(setxattr(&world, "/m/d/f", ACCESS_ACL, b""), Ok(()));
+}
+
+#[test]
+fn a_layer_without_lists_takes_no_file_with_one() {
+    let world = world();
+    mkdirs(&world, &["/ram", "/b/d"]);
+    world.write_file("/b/d/f", b"data");
+    world.write_file("/b/d/plain", b"data");
+    setxattr(&world, "/b/d/f", ACCESS_ACL, &acl(0o600, 9, 4)).unwrap();
+    let ramfs = vfs::tmpfs::Tmpfs::ramfs(Dev::new(0, 77), world.clock.clone(), &world.cred);
+    let place = at(&world, "/ram");
+    let flags = vfs::MountFlags::default();
+    world.mounts.mount(&place, ramfs, flags).unwrap();
+    mkdirs(&world, &["/ram/u", "/ram/w"]);
+    mount(&world, "/m", "lowerdir=/b,upperdir=/ram/u,workdir=/ram/w").unwrap();
+    let changed = at(&world, "/m/d/f").chmod(&world.cred, 0o600);
+    assert_eq!(changed, Err(Errno::EOPNOTSUPP));
+    assert_eq!(at(&world, "/m/d/plain").chmod(&world.cred, 0o600), Ok(()));
+    let set = setxattr(&world, "/m/d/plain", ACCESS_ACL, &acl(0o600, 9, 4));
+    assert_eq!(set, Err(Errno::EOPNOTSUPP));
+    assert_eq!(reads(&world, "/m/d/f", 9), Ok(()));
+}
+
+#[test]
+fn lists_have_the_owners_of_the_layer_and_the_overlay() {
+    let world = world();
+    mkdirs(&world, &["/b/d"]);
+    world.write_file("/b/d/f", b"data");
+    world.write_file("/b/d/g", b"data");
+    setxattr(&world, "/b/d/f", ACCESS_ACL, &acl(0o600, 9, 4)).unwrap();
+    setxattr(&world, "/b/d/g", ACCESS_ACL, &acl(0o600, 5000, 4)).unwrap();
+    give(&world, "/b", &owners(10_000));
+    mount(&world, "/m", LAYERS).unwrap();
+    let list = |path: &str| getxattr(&world, path, ACCESS_ACL);
+    assert_eq!(list("/m/d/f"), Ok(acl(0o600, 10_009, 4)));
+    assert_eq!(list("/m/d/g"), Ok(acl(0o600, u32::MAX, 4)));
+    assert_eq!(reads(&world, "/m/d/f", 10_009), Ok(()));
+    assert_eq!(reads(&world, "/m/d/f", 9), Err(Errno::EACCES));
+    let copy = |path: &str| at(&world, path).chmod(&world.cred, 0o660);
+    assert_eq!(copy("/m/d/f"), Ok(()));
+    assert_eq!(list("/u/d/f"), Ok(acl(0o600, 10_009, 6)));
+    // Who the list names has no name in the layer above.
+    assert_eq!(copy("/m/d/g"), Err(Errno::EINVAL));
 }
 
 #[test]

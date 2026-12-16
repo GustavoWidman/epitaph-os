@@ -11,9 +11,9 @@ use core::{any::Any, ops::Range, sync::atomic::Ordering};
 use abi::FallocFlags;
 use spin::{Mutex, RwLock};
 use vfs::{
-    ahead::Nearby, Access, Arrival, Cached, Change, Dev, DirEntry, DirectIo, Errno, FileType,
-    FileUsage, Inode, Metadata, NewNode, Page, RenameMode, Result, SetAttr, SleepyMutex, Watcher,
-    WriteAt,
+    ahead::Nearby, Access, Acl, AclKind, Arrival, Cached, Change, Dev, DirEntry, DirectIo, Errno,
+    FileType, FileUsage, Inode, Metadata, NewNode, Page, RenameMode, Result, SetAttr, SleepyMutex,
+    Watcher, WriteAt, S_ISGID,
 };
 
 use crate::{
@@ -538,7 +538,7 @@ impl Inode for Node {
             true => Access::READ,
             false => access,
         };
-        real.metadata().permits(mounter, wanted)
+        real.permits(mounter, wanted)
     }
 
     fn ready_change(&self, change: Change) -> Result<()> {
@@ -739,6 +739,28 @@ impl Inode for Node {
 
     fn readlink(&self) -> Result<Vec<u8>> {
         self.body().top().inode.readlink()
+    }
+
+    fn acl(&self, kind: AclKind) -> Result<Option<Arc<Acl>>> {
+        self.body().top().acl(kind)
+    }
+
+    fn set_acl(&self, kind: AclKind, acl: Option<Arc<Acl>>, keeps_group_id: bool) -> Result<()> {
+        // Not every filesystem does it where a list goes away.
+        let perm = self.metadata().perm;
+        if kind == AclKind::Access && !keeps_group_id && perm & S_ISGID != 0 {
+            self.setattr(&SetAttr {
+                perm: Some(perm & !S_ISGID),
+                ..SetAttr::default()
+            })?;
+        }
+        // Nothing is copied to remove what is not there.
+        let body = self.body();
+        if acl.is_none() && body.upper.is_none() && body.top().acl(kind)?.is_none() {
+            return Err(Errno::ENODATA);
+        }
+        let upper = self.raise(Want::Attributes)?;
+        upper.set_acl(kind, acl, keeps_group_id)
     }
 
     fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {

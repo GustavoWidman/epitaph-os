@@ -130,7 +130,7 @@ impl Shared {
         }
         if self.prefix == Prefix::User {
             if let Some(mounter) = self.mounter() {
-                real.metadata().permits(mounter, Access::READ).ok()?;
+                real.permits(mounter, Access::READ).ok()?;
             }
         }
         real.inode.getxattr(&mark.name(self.prefix)).ok()

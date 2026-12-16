@@ -9,12 +9,12 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
 use std::process::Command;
 
+use crate::access_lists::{self, ACCESS};
 use crate::fail;
 use crate::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW};
 use crate::namespaces::{inside, umount};
 use crate::raw::{
-    at, call, text, Sys, CWD, EEXIST, EISDIR, ENODATA, ENOENT, ENOTDIR, ENOTEMPTY, EOPNOTSUPP,
-    EXDEV,
+    at, call, text, Sys, CWD, EEXIST, EISDIR, ENODATA, ENOENT, ENOTDIR, ENOTEMPTY, EXDEV,
 };
 use crate::watches::{shown, Inotify, IN_ALL_EVENTS};
 
@@ -670,33 +670,13 @@ fn numbered(layers: &Layers) {
 
 /// The list of who may use a file is copied with it, and followed.
 fn access_lists(layers: &Layers) {
-    const ACCESS: &str = "system.posix_acl_access";
     layers.put("low1/file", "low");
     // The owner reads and writes, user 1000 reads, all others nothing.
-    let entry = |tag: u16, may: u16, id: u32| {
-        [
-            &tag.to_le_bytes()[..],
-            &may.to_le_bytes(),
-            &id.to_le_bytes(),
-        ]
-        .concat()
-    };
-    const NONE: u32 = u32::MAX;
-    let entries = [
-        (1, 6, NONE),
-        (2, 4, 1000),
-        (4, 0, NONE),
-        (16, 4, NONE),
-        (32, 0, NONE),
-    ];
-    let mut list = 2u32.to_le_bytes().to_vec();
-    for (tag, may, id) in entries {
-        list.extend(entry(tag, may, id));
-    }
-    match set_attribute(&layers.at("low1/file"), ACCESS, &list) {
-        Err(EOPNOTSUPP) => return,
-        done => must(done, "the list"),
-    };
+    let list = access_lists::list(0o600, &[(2, 4, 1000)], 4);
+    must(
+        set_attribute(&layers.at("low1/file"), ACCESS, &list),
+        "the list",
+    );
     layers.mount("");
     let merged = layers.at("merged/file");
     let check = |what: &str| {

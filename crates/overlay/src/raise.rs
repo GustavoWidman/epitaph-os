@@ -9,8 +9,8 @@
 use alloc::vec::Vec;
 
 use vfs::{
-    Acls, Errno, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode, Result, SetAttr,
-    TimeSet, WriteAt,
+    AclKind, Acls, Errno, FileType, Inode, Metadata, NewNode, NodeKind, RenameMode, Result,
+    SetAttr, TimeSet, WriteAt,
 };
 
 use crate::{
@@ -347,7 +347,8 @@ fn copy_data(from: &dyn Inode, to: &dyn Inode, size: u64) -> Result<()> {
     Ok(())
 }
 
-/// Copies the extended attributes of `from`, but for those of the overlay.
+/// Copies the extended attributes of `from`, but for those of the overlay,
+/// and its access control lists.
 fn copy_attributes(shared: &Shared, from: &Real, to: &Real) -> Result<()> {
     let names = match from.inode.listxattr() {
         Err(Errno::EOPNOTSUPP) => return Ok(()),
@@ -359,6 +360,10 @@ fn copy_attributes(shared: &Shared, from: &Real, to: &Real) -> Result<()> {
     {
         let hidden = name.starts_with(b"trusted.") && !shared.trusted;
         if hidden || shared.prefix.seen(name) == Seen::Hidden {
+            continue;
+        }
+        if let Some(kind) = AclKind::of_xattr(name) {
+            to.set_acl(kind, from.acl(kind)?, true)?;
             continue;
         }
         let value = from.inode.getxattr(name)?;
@@ -373,5 +378,5 @@ fn copy_attributes(shared: &Shared, from: &Real, to: &Real) -> Result<()> {
 /// Whether attribute `name` says what a file or its user may do, so that a
 /// copy without it is another file.
 fn decides_access(name: &[u8]) -> bool {
-    name.starts_with(b"security.") || name.starts_with(b"system.posix_acl_")
+    name.starts_with(b"security.")
 }

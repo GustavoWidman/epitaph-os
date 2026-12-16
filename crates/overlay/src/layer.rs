@@ -4,7 +4,10 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicBool;
 
 use cred::{Cred, IdKind};
-use vfs::{Access, Errno, FileType, Inode, Metadata, NewNode, Path, Result, SetAttr, WHITEOUT_DEV};
+use vfs::{
+    Access, Acl, AclKind, Acls, Errno, FileType, Inode, Metadata, NewNode, Path, Result, SetAttr,
+    WHITEOUT_DEV,
+};
 
 /// One directory of those an overlay shows as one.
 pub struct Layer {
@@ -47,11 +50,61 @@ impl Real {
         self.layer.root.shown(self.inode.metadata())
     }
 
+    /// Whether `cred` may use the file in the ways `access` says.
+    pub fn permits(&self, cred: &Cred, access: Access) -> Result<()> {
+        let root = &self.layer.root;
+        root.permits(&*self.inode, &self.metadata(), cred, access)
+    }
+
     /// `node` as it is made in this layer, if it is to be whose it says in
     /// the overlay.
     pub fn owned<'a>(&self, node: NewNode<'a>) -> Result<NewNode<'a>> {
-        let (uid, gid) = self.layer.root.stored(node.uid, node.gid)?;
-        Ok(NewNode { uid, gid, ..node })
+        let root = &self.layer.root;
+        let (uid, gid) = root.stored(node.uid, node.gid)?;
+        let acls = node.acls.renamed(|kind, id| root.stored_id(kind, id));
+        let acls = acls.ok_or(Errno::EINVAL)?;
+        if acls != Acls::default() && !root.filesystem().keeps_acls() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok(NewNode {
+            uid,
+            gid,
+            acls,
+            ..node
+        })
+    }
+
+    /// The access control list of `kind`, with the owners its users and
+    /// groups have in the overlay.
+    pub fn acl(&self, kind: AclKind) -> Result<Option<Arc<Acl>>> {
+        let root = &self.layer.root;
+        let acl = self.inode.acl(kind)?;
+        if root.owners().is_none() {
+            return Ok(acl);
+        }
+        // Who has no name there is nobody.
+        let shown = |kind, id| Some(root.shown_id(kind, id).unwrap_or(u32::MAX));
+        Ok(acl.and_then(|acl| acl.renamed(shown)).map(Arc::new))
+    }
+
+    /// Gives the file a list with the owners of the overlay, as
+    /// [`Inode::set_acl`] says.
+    pub fn set_acl(
+        &self,
+        kind: AclKind,
+        acl: Option<Arc<Acl>>,
+        keeps_group_id: bool,
+    ) -> Result<()> {
+        let root = &self.layer.root;
+        if !root.filesystem().keeps_acls() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let stored = |acl: Arc<Acl>| {
+            let acl = acl.renamed(|kind, id| root.stored_id(kind, id));
+            acl.map(Arc::new).ok_or(Errno::EINVAL)
+        };
+        let acl = acl.map(stored).transpose()?;
+        self.inode.set_acl(kind, acl, keeps_group_id)
     }
 
     /// Changes attributes of the file; the owners are those in the overlay.
@@ -84,7 +137,7 @@ impl Real {
             return Err(Errno::EACCES);
         }
         if let Some(mounter) = mounter {
-            self.metadata().permits(mounter, Access::EXEC)?;
+            self.permits(mounter, Access::EXEC)?;
         }
         match self.inode.lookup(name) {
             Ok(inode) => Ok(Some(self.at(inode))),
@@ -96,7 +149,7 @@ impl Real {
     /// The entries of the directory.
     pub fn list(&self, mounter: Option<&Cred>) -> Result<Vec<Listed>> {
         if let Some(mounter) = mounter {
-            self.metadata().permits(mounter, Access::READ)?;
+            self.permits(mounter, Access::READ)?;
         }
         let mut all = Vec::new();
         self.inode.readdir(0, &mut |entry| {
