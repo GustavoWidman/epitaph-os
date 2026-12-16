@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cases::corefile::*;
 use cases::filter::{add_filter, no_new_privs, only, KILL_PROCESS, KILL_THREAD};
@@ -16,7 +16,7 @@ use cases::identity::{become_user, expect, must};
 use cases::memory::{Region, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW};
 use cases::raw::{self, call, Sys};
 use cases::supervise::until;
-use cases::trace::{own_tid, Registers, SigInfo};
+use cases::trace::{kill, own_tid, Registers, SigInfo};
 use cases::{fail, sys};
 
 const USES_PID: &str = "/proc/sys/kernel/core_uses_pid";
@@ -584,6 +584,37 @@ fn memory() {
     let _ = fs::remove_file(path);
 }
 
+/// Far more memory than there is, set aside and barely used. The search for
+/// what there is of it keeps nobody else from running, and ends by `SIGKILL`
+/// if it has not come to its end.
+fn huge() {
+    const TIB: usize = 1 << 40;
+    const MAP_NORESERVE: c_int = 0x4000;
+    const FLAGS: c_int = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+    let _ = fs::remove_file(CORE);
+    let pid = sys::spawn(|| {
+        limit(UNLIMITED);
+        for _ in 0..4 {
+            let region = Region::map(16 * TIB / PAGE, PROT_RW, FLAGS, -1);
+            let region = must(region, "setting memory aside");
+            region.set(region.pages - 1, 1);
+            std::mem::forget(region);
+        }
+        end_by(SIGABRT)
+    });
+    until("the core dump begins", || there(CORE));
+    thread::sleep(Duration::from_millis(20));
+    must(kill(pid, sys::SIGKILL), "SIGKILL");
+    let mut status = 0;
+    until("the process ends", || {
+        // SAFETY: the status is a local.
+        unsafe { sys::waitpid(pid, &raw mut status, sys::WNOHANG) == pid }
+    });
+    if status != sys::SIGKILL && status != SIGABRT | DUMPED {
+        fail(format!("a core dump of much memory: status {status:#x}"));
+    }
+}
+
 /// One dump for a process of which several threads crash at once, some of
 /// them while others start.
 fn together() {
@@ -623,6 +654,7 @@ fn main() {
     guarded();
     notes();
     memory();
+    huge();
     together();
     expect(
         call(Sys::prctl, [PR_SET_DUMPABLE, 2, 0, 0, 0]),

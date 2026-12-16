@@ -338,6 +338,30 @@ fn walk(
     }
 }
 
+/// The first page of `range` that the table in `table_frame` maps, which is
+/// as in [`walk`]. It only looks where there are tables.
+fn first_in(table_frame: PhysAddr, level: usize, base: u64, range: &Range<u64>) -> Option<u64> {
+    let span = span(level);
+    let first = range.start.saturating_sub(base) / span;
+    let end = range.end.saturating_sub(base).div_ceil(span);
+    (first..end.min(ENTRIES_PER_TABLE as u64)).find_map(|slot| {
+        let low = base + slot * span;
+        let entry = table(table_frame)[slot as usize];
+        if !CurrentArch::is_present(entry) {
+            None
+        } else if level > 1 && CurrentArch::is_table(entry) {
+            first_in(CurrentArch::entry_address(entry), level - 1, low, range)
+        } else {
+            Some(low)
+        }
+    })
+}
+
+/// The first page of `range` that is mapped under `root`.
+pub fn first_leaf(root: PhysAddr, range: Range<u64>) -> Option<VirtAddr> {
+    first_in(root, LEVELS, 0, &range).map(VirtAddr::new)
+}
+
 /// A new root for a user address space: an empty user half and the shared
 /// kernel half.
 pub fn new_user_root() -> Option<PhysAddr> {
