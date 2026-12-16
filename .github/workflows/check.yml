@@ -136,10 +136,18 @@ jobs:
         with:
           cache: rust
       - name: Boot programs built for Epitaph
+        timeout-minutes: 11
         env:
           EPITAPH_TIMEOUT_SCALE: "4"
           EPITAPH_SHARED_HOST: "1"
         run: cargo xtask test rust --kernel epitaph --jobs 2
+      - name: Keep the boot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-rust
+          path: build/test-logs/
+          if-no-files-found: ignore
       - uses: ./.github/actions/save
         with:
           cache: rust
