@@ -37,6 +37,8 @@ pub struct Numbers {
     names: BTreeMap<Pid, Name>,
     ids: BTreeMap<Pid, Pid>,
     next: Pid,
+    /// Whether the first process has come to be.
+    started: bool,
     closed: bool,
 }
 
@@ -59,18 +61,19 @@ impl Numbers {
             names: BTreeMap::new(),
             ids: BTreeMap::new(),
             next: REAPER,
+            started: false,
             closed: false,
         }
     }
 
     /// Gives `id`, which has none, a number and holds it once: `wanted`, or
     /// the next free one. `ENOMEM` when the namespace is closed, `EAGAIN`
-    /// without a free number. For a number asked for, `EINVAL` if there is
-    /// no such or it is not the first one's, `EEXIST` if it is in use.
+    /// without a free number, and `EINVAL` for any but the first before that
+    /// has come to be. For a number asked for, also `EINVAL` if there is no
+    /// such, and `EEXIST` if it is in use.
     pub fn enter(&mut self, id: Pid, wanted: Option<Pid>) -> Result<Pid, Errno> {
         if let Some(wanted) = wanted {
-            let is_first = self.ids.is_empty();
-            if !(1..MAX).contains(&wanted) || is_first && wanted != REAPER {
+            if !(1..MAX).contains(&wanted) || !self.started && wanted != REAPER {
                 return Err(Errno::EINVAL);
             }
             if self.ids.contains_key(&wanted) {
@@ -84,6 +87,9 @@ impl Numbers {
             Some(wanted) => wanted,
             None => self.free()?,
         };
+        if !self.started && number != REAPER {
+            return Err(Errno::EINVAL);
+        }
         if number == self.next {
             self.next += 1;
         }
@@ -108,6 +114,11 @@ impl Numbers {
             .or_else(|| from(FIRST_REUSED))
             .ok_or(Errno::EAGAIN)?;
         Ok(self.next)
+    }
+
+    /// The first process has come to be, and others may follow.
+    pub fn start(&mut self) {
+        self.started = true;
     }
 
     /// Holds the number of `id`, if it has one.

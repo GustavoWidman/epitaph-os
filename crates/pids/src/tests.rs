@@ -4,6 +4,7 @@ fn with(ids: impl IntoIterator<Item = Pid>) -> Numbers {
     let mut numbers = Numbers::new();
     for id in ids {
         numbers.enter(id, None).unwrap();
+        numbers.start();
     }
     numbers
 }
@@ -76,7 +77,9 @@ fn the_first_is_the_reaper() {
 
 #[test]
 fn a_first_process_that_never_came_to_be_leaves_its_number() {
-    let mut numbers = with([40]);
+    let mut numbers = Numbers::new();
+    assert_eq!(numbers.enter(40, None), Ok(REAPER));
+    assert_eq!(numbers.enter(41, None), Err(Errno::EINVAL));
     numbers.let_go(40);
     assert_eq!(numbers.last(), 0);
     assert_eq!(numbers.enter(41, None), Ok(REAPER));

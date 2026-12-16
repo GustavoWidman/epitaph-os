@@ -234,18 +234,13 @@ impl PidNs {
         self.0.as_ref()?.reaper.lock().upgrade()
     }
 
+    /// Makes `process` the one that takes the orphans. From then on others
+    /// may enter.
     pub fn set_reaper(&self, process: &Arc<Process>) {
         if let Some(ns) = &self.0 {
             *ns.reaper.lock() = Arc::downgrade(process);
+            ns.numbers.lock().start();
         }
-    }
-
-    /// Whether a process has been in it, so that it can be entered.
-    pub fn is_started(&self) -> bool {
-        self.0.as_ref().is_none_or(|ns| {
-            let numbers = ns.numbers.lock();
-            numbers.is_closed() || numbers.id(REAPER).is_some()
-        })
     }
 
     /// Lets nobody in any more, as its reaper ends.

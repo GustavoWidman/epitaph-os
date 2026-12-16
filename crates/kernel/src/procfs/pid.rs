@@ -362,7 +362,7 @@ pub(super) fn namespace(pid: Pid, index: usize) -> Result<Namespace> {
     let thread = task.as_ref().and_then(|task| task.user());
     let cred = thread.map_or_else(|| process.cred(), Thread::own_cred);
     let left = match thread.and_then(Thread::live_namespaces) {
-        Some(namespaces) => namespaces.link(index, &process, &cred),
+        Some(namespaces) => Some(namespaces.link(index, &process, &cred)),
         None => namespace::link_of_ended(index, &process, &cred),
     };
     left.ok_or(Errno::ENOENT)

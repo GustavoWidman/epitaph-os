@@ -69,9 +69,9 @@ fn numbers() {
         must(unshare(CLONE_NEWPID), "unshare");
         expect(own(Sys::getpid), before, "the pid of who made one");
         expect(&namespace("self", "pid"), &namespaces, "its namespace");
-        let none = fs::read_link("/proc/self/ns/pid_for_children");
-        let none = none.err().and_then(|err| err.raw_os_error());
-        expect(none, Some(ENOENT), "the next one without a process");
+        let next = namespace("self", "pid_for_children");
+        expect(next.starts_with("pid:["), true, "one without a process");
+        expect(next == namespaces, false, "the same as before");
         expect(unshare(CLONE_NEWPID), Err(EINVAL), "a second one");
         let thread = [0x1_0000 | 0x800 | CLONE_VM, 0, 0, 0, 0];
         expect(call(Sys::clone, thread), Err(EINVAL), "a thread");
