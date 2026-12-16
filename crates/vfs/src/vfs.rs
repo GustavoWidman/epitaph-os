@@ -249,30 +249,29 @@ impl Vfs {
             return Err(Errno::EPERM);
         }
         let rights = target.confine_opening(caller.cred, access, false)?;
-        let writer = target.start_writing(access)?;
         let file = match meta.file_type {
             FileType::Regular => match target.inode().open(caller.cred)? {
-                Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags),
-                None => OpenFile::open_inode(target, access, flags),
+                Some(ops) => OpenFile::open_ops(Some(target), access, ops, flags)?,
+                None => OpenFile::open_inode(target, access, flags)?,
             },
-            FileType::Directory => OpenFile::open_inode(target, access, flags),
+            FileType::Directory => OpenFile::open_inode(target, access, flags)?,
             FileType::CharDevice => {
                 let ops = self.special.open_char_device(&target, meta.rdev, flags)?;
-                OpenFile::open_ops(Some(target), access, ops, flags)
+                OpenFile::open_ops(Some(target), access, ops, flags)?
             }
             FileType::Fifo => {
                 let ops = self.special.open_fifo(&target, flags)?;
                 // A pipe without a name stays without one.
                 let path = Some(target).filter(|target| !target.mount.internal);
-                OpenFile::open_ops(path, access, ops, flags)
+                OpenFile::open_ops(path, access, ops, flags)?
             }
             FileType::BlockDevice => {
                 let ops = self.special.open_block_device(meta.rdev, flags)?;
-                OpenFile::open_ops(Some(target), access, ops, flags)
+                OpenFile::open_ops(Some(target), access, ops, flags)?
             }
             FileType::Socket | FileType::Symlink => return Err(Errno::ENXIO),
         };
-        let file = file.with_rights(rights).with_writer(writer);
+        let file = file.with_rights(rights);
         file.opened();
         if truncate && !created && meta.file_type == FileType::Regular {
             if !file.has_rights(Fs::LANDLOCK_ACCESS_FS_TRUNCATE) {
@@ -296,7 +295,7 @@ impl Vfs {
         let rights = target.confine_opening(cred, access, false)?;
         let rdev = target.metadata().rdev;
         let ops = self.special.open_char_device(&target, rdev, flags)?;
-        let file = OpenFile::open_ops(Some(target), access, ops, flags);
+        let file = OpenFile::open_ops(Some(target), access, ops, flags)?;
         Ok(Arc::new(file.with_rights(rights)))
     }
 
@@ -383,7 +382,7 @@ impl Vfs {
         }
         target.access(caller.cred, Access::EXEC)?;
         let rights = target.confine_opening(caller.cred, AccessMode::Read, true)?;
-        let file = OpenFile::open_inode(target, AccessMode::Read, OpenFlags::O_RDONLY);
+        let file = OpenFile::open_inode(target, AccessMode::Read, OpenFlags::O_RDONLY)?;
         let file = file.with_rights(rights);
         file.opened();
         Ok(Arc::new(file))

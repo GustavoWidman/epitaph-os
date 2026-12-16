@@ -13,7 +13,6 @@ use landlock::Fs;
 use spin::{Mutex, Once};
 
 use crate::inotify;
-use crate::mount::Writer;
 use crate::path::{Path, STATX_BASIC_STATS};
 use crate::{
     Cred, Dev, DirectIo, Errno, FileType, Inode, Result, SetAttr, SleepyMutex, TimeSet, WriteAt,
@@ -322,6 +321,15 @@ enum Io {
     Ops(AccessMode, Arc<dyn FileOps>),
 }
 
+impl Io {
+    fn access(&self) -> Option<AccessMode> {
+        match *self {
+            Io::Path => None,
+            Io::Inode(access) | Io::Ops(access, _) => Some(access),
+        }
+    }
+}
+
 /// The status flags `F_SETFL` may change.
 const SETFL_MASK: u32 = OpenFlags::O_APPEND.0
     | OpenFlags::O_NONBLOCK.0
@@ -353,8 +361,8 @@ pub struct OpenFile {
     /// What the Landlock domain of the thread that opened the file left it,
     /// of what is asked at each use.
     rights: Fs,
-    /// Keeps the filesystem from becoming read-only.
-    writer: Option<Writer>,
+    /// Whether it counts as one that writes the file.
+    writes: bool,
 }
 
 /// Where a write with `flags` goes: to the end with `O_APPEND`, otherwise to
@@ -401,8 +409,8 @@ impl OpenFile {
         OpenFile::new(Some(path), Io::Path, flags)
     }
 
-    pub(crate) fn open_inode(path: Path, access: AccessMode, flags: OpenFlags) -> OpenFile {
-        OpenFile::new(Some(path), Io::Inode(access), flags)
+    pub(crate) fn open_inode(path: Path, access: AccessMode, flags: OpenFlags) -> Result<OpenFile> {
+        OpenFile::counted(Some(path), Io::Inode(access), flags)
     }
 
     pub(crate) fn open_ops(
@@ -410,20 +418,23 @@ impl OpenFile {
         access: AccessMode,
         ops: Arc<dyn FileOps>,
         flags: OpenFlags,
-    ) -> OpenFile {
-        OpenFile::new(path, Io::Ops(access, ops), flags)
+    ) -> Result<OpenFile> {
+        OpenFile::counted(path, Io::Ops(access, ops), flags)
     }
 
     /// A description of the regular file at `path`, which the kernel made
-    /// itself rather than through a name, such as a `memfd`.
+    /// itself rather than through a name, such as a `memfd`. It does not
+    /// count as one that writes the file, which may run meanwhile.
     pub fn regular(path: Path, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         if path.file_type() != FileType::Regular {
             return Err(Errno::EINVAL);
         }
         let access = AccessMode::from_flags(flags)?;
-        let writer = path.start_writing(access)?;
-        let file = OpenFile::open_inode(path, access, flags);
-        Ok(Arc::new(file.with_writer(writer)))
+        Ok(Arc::new(OpenFile::new(
+            Some(path),
+            Io::Inode(access),
+            flags,
+        )))
     }
 
     /// A description of a file the kernel found or made itself, which reads
@@ -432,10 +443,9 @@ impl OpenFile {
     pub fn of_kernel(path: Path, cred: &Cred, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         let access = AccessMode::from_flags(flags)?;
         let rights = path.confine_opening(cred, access, false)?;
-        let writer = path.start_writing(access)?;
         let ops = path.inode().open(cred)?.ok_or(Errno::EINVAL)?;
-        let file = OpenFile::open_ops(Some(path), access, ops, flags);
-        Ok(Arc::new(file.with_rights(rights).with_writer(writer)))
+        let file = OpenFile::open_ops(Some(path), access, ops, flags)?;
+        Ok(Arc::new(file.with_rights(rights)))
     }
 
     /// A description of `path` that only names it, and that keeps `with`
@@ -449,12 +459,25 @@ impl OpenFile {
     /// A description with no name, such as either end of a `pipe`.
     pub fn anonymous(ops: Arc<dyn FileOps>, flags: OpenFlags) -> Result<Arc<OpenFile>> {
         let access = AccessMode::from_flags(flags)?;
-        let file = OpenFile::open_ops(None, access, ops, flags);
+        let file = OpenFile::open_ops(None, access, ops, flags)?;
         // Flags that only matter to the opening of a path may mean
         // something else here, as `O_EXCL` does to a pidfd.
         file.flags
             .store(flags.0 & !OpenFlags::O_CLOEXEC.0, Ordering::Relaxed);
         Ok(Arc::new(file))
+    }
+
+    /// The description, which counts as one that writes the file if it may.
+    /// What is written to a device or a pipe does not go to the file.
+    fn counted(path: Option<Path>, io: Io, flags: OpenFlags) -> Result<OpenFile> {
+        let written = path.as_ref().filter(|path| {
+            let writable = io.access().is_some_and(AccessMode::writable);
+            writable && path.file_type() == FileType::Regular
+        });
+        let writes = written.map(Path::start_writing).transpose()?.is_some();
+        let mut file = OpenFile::new(path, io, flags);
+        file.writes = writes;
+        Ok(file)
     }
 
     fn new(path: Option<Path>, io: Io, flags: OpenFlags) -> OpenFile {
@@ -467,18 +490,13 @@ impl OpenFile {
             release_hooks: Mutex::new(Vec::new()),
             unlock: Once::new(),
             rights: !Fs(0),
-            writer: None,
+            writes: false,
         }
     }
 
     /// The description with no more than `rights`.
     pub(crate) fn with_rights(mut self, rights: Fs) -> OpenFile {
         self.rights = rights;
-        self
-    }
-
-    pub(crate) fn with_writer(mut self, writer: Option<Writer>) -> OpenFile {
-        self.writer = writer;
         self
     }
 
@@ -594,10 +612,7 @@ impl OpenFile {
 
     /// `None` for `O_PATH`.
     pub fn access(&self) -> Option<AccessMode> {
-        match self.io {
-            Io::Path => None,
-            Io::Inode(access) | Io::Ops(access, _) => Some(access),
-        }
+        self.io.access()
     }
 
     pub fn is_path_only(&self) -> bool {
@@ -632,11 +647,13 @@ impl OpenFile {
     /// `O_TRUNC`: empties the regular file, just opened for `cred`.
     pub(crate) fn empty(&self, cred: &Cred) -> Result<()> {
         let path = self.path.as_ref().ok_or(Errno::EBADF)?;
-        path.shed_privileges(cred)?;
-        path.change(&SetAttr {
-            size: Some(0),
-            mtime: Some(TimeSet::Now),
-            ..SetAttr::default()
+        path.while_writing(|| {
+            path.shed_privileges(cred)?;
+            path.change(&SetAttr {
+                size: Some(0),
+                mtime: Some(TimeSet::Now),
+                ..SetAttr::default()
+            })
         })
     }
 
@@ -1202,6 +1219,9 @@ impl Drop for OpenFile {
             (Io::Ops(_, ops), _) => ops.release(self),
             (Io::Inode(access), Some(path)) if access.writable() => path.inode().writer_closed(),
             _ => {}
+        }
+        if let Some(path) = self.path.as_ref().filter(|_| self.writes) {
+            path.stop_writing();
         }
     }
 }
