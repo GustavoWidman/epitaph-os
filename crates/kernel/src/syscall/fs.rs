@@ -221,6 +221,10 @@ pub(crate) fn statx_flags(flags: u32) -> Result<AtFlags> {
 
 /// [`statx`] of a path out of user memory.
 pub(crate) fn stat_path(dirfd: i32, path: &[u8], flags: AtFlags, mask: u32, buf: u64) -> Result {
+    const RESERVED: u32 = 1 << 31;
+    if mask & RESERVED != 0 {
+        return Err(Errno::EINVAL);
+    }
     let mut statx = match descriptor_itself(dirfd, path, flags)? {
         Some(file) => file.statx(),
         None => with_caller(|caller| vfs().lookup(caller, dirfd, path, flags))?.statx(),
