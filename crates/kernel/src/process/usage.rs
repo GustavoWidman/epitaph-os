@@ -40,6 +40,7 @@ impl Events {
         self.faults.major += other.faults.major;
         self.switches.voluntary += other.switches.voluntary;
         self.switches.involuntary += other.switches.involuntary;
+        self.io.disk_read += other.io.disk_read;
         self.io.read += other.io.read;
         self.io.written += other.io.written;
         self.io.reads += other.io.reads;
@@ -50,6 +51,8 @@ impl Events {
 /// What went through the calls that read and write files.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Io {
+    /// Bytes requested from block devices, including reads ahead.
+    pub disk_read: u64,
     /// The bytes that calls read, from whatever file.
     pub read: u64,
     pub written: u64,
@@ -60,6 +63,7 @@ pub struct Io {
 
 /// [`Io`] of a thread, which nobody else counts.
 pub(super) struct IoCounter {
+    disk_read: AtomicU64,
     read: AtomicU64,
     written: AtomicU64,
     reads: AtomicU64,
@@ -69,6 +73,7 @@ pub(super) struct IoCounter {
 impl IoCounter {
     pub const fn new() -> IoCounter {
         IoCounter {
+            disk_read: AtomicU64::new(0),
             read: AtomicU64::new(0),
             written: AtomicU64::new(0),
             reads: AtomicU64::new(0),
@@ -78,12 +83,22 @@ impl IoCounter {
 
     fn get(&self) -> Io {
         Io {
+            disk_read: self.disk_read.load(Ordering::Relaxed),
             read: self.read.load(Ordering::Relaxed),
             written: self.written.load(Ordering::Relaxed),
             reads: self.reads.load(Ordering::Relaxed),
             writes: self.writes.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Charges disk reads to the thread submitting the batch.
+pub fn count_disk_read(bytes: u64) {
+    sched::with_current(|task| {
+        if let Some(thread) = task.user() {
+            thread.io.disk_read.fetch_add(bytes, Ordering::Relaxed);
+        }
+    });
 }
 
 /// Counts a call of the calling thread and the bytes it moved.

@@ -705,11 +705,18 @@ impl<'a> Batch<'a> {
     fn send(mut self, buffer: Option<Arc<Mutex<Bounce>>>) -> Arc<Completion> {
         let requests = core::mem::take(&mut self.requests);
         let whole = self.device.is_whole();
+        let mut read = 0;
         for request in &requests {
+            if request.op == Op::Read {
+                read += request.sectors;
+            }
             self.device.disk.stats.count(request.op, request.sectors);
             if !whole {
                 self.device.stats.count(request.op, request.sectors);
             }
+        }
+        if read != 0 {
+            crate::process::count_disk_read(read * SECTOR_SIZE);
         }
         if !requests.is_empty() {
             match &self.device.disk.driver {
