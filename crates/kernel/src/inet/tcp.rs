@@ -173,6 +173,7 @@ impl Options {
         Config {
             mtu: path.mtu,
             advmss: path.advmss,
+            max_segment: (self.max_segment != 0).then_some(self.max_segment as usize),
             send_buffer: self.common.send_buffer.unwrap_or(tcp::DEFAULT_SEND_BUFFER),
             receive_buffer: self
                 .common
@@ -185,6 +186,8 @@ impl Options {
             keep_interval: self.keep_interval,
             keep_count: self.keep_count,
             syn_retries: self.syn_count,
+            user_timeout: Duration::from_millis(self.user_timeout.into()),
+            quick_ack: self.quickack,
             ttl: self.common.ttl,
             tos: self.common.tos,
             offload: true,
@@ -231,6 +234,8 @@ struct State {
     /// A writer found no room: the next room made is announced.
     no_space: bool,
     timer: Option<TimerKey>,
+    /// A passive open waiting for its first data before it goes to accept.
+    defer_until: Option<net::Instant>,
     /// The listener of a connection not accepted yet.
     parent: Option<Weak<TcpSocket>>,
     /// The program's last descriptor is gone.
@@ -416,6 +421,7 @@ impl TcpSocket {
                 read_shut: false,
                 no_space: false,
                 timer: None,
+                defer_until: None,
                 parent: None,
                 released: false,
                 hold: None,
@@ -1390,6 +1396,15 @@ impl TcpSocket {
 
     /// Changes the options and hands the ones a connection uses to it.
     pub fn set_options(&self, change: impl FnOnce(&mut Options)) {
+        self.update_options(change, false);
+    }
+
+    /// Repeated TCP_QUICKACK requests rearm the next acknowledgment.
+    pub fn quick_ack(&self, on: bool) {
+        self.update_options(|options| options.quickack = on, true);
+    }
+
+    fn update_options(&self, change: impl FnOnce(&mut Options), quick_ack: bool) {
         let mut out = Queue::new(&self.net);
         {
             let mut state = self.state.lock();
@@ -1409,6 +1424,10 @@ impl TcpSocket {
                     source: None,
                 });
                 connection.config.nodelay = config.nodelay;
+                connection.config.user_timeout = config.user_timeout;
+                if quick_ack {
+                    connection.quick_ack(options.quickack);
+                }
                 connection.config.cork = config.cork;
                 connection.config.keepalive = config.keepalive;
                 connection.config.keep_idle = config.keep_idle;
@@ -1542,7 +1561,12 @@ impl TcpSocket {
         let Phase::Connected(connection) = &state.phase else {
             return;
         };
-        let Some(deadline) = connection.deadline() else {
+        let Some(deadline) = connection
+            .deadline()
+            .into_iter()
+            .chain(state.defer_until)
+            .min()
+        else {
             return;
         };
         let deadline = super::kernel_instant(deadline);
@@ -1581,6 +1605,21 @@ impl TcpSocket {
             if state.local_path.is_some() && state.pair.is_none() {
                 self.join(state);
             }
+            if state.parent.is_some()
+                && state.options.defer_accept != 0
+                && !events.has(Events::READABLE)
+            {
+                state.defer_until =
+                    Some(now() + Duration::from_secs(state.options.defer_accept.into()));
+                self.arm(state);
+            }
+        }
+        let ready = match state.defer_until {
+            Some(until) => events.has(Events::READABLE) || now() >= until,
+            None => events.has(Events::ESTABLISHED),
+        };
+        if ready && !events.has(Events::CLOSED) {
+            state.defer_until = None;
             if let Some(parent) = state.parent.take() {
                 self.net.inet.stats.count(false, Stat::TcpPassiveOpens);
                 after.to_parent = parent.upgrade();
@@ -1588,6 +1627,7 @@ impl TcpSocket {
             }
         }
         if events.has(Events::CLOSED) {
+            state.defer_until = None;
             if let Phase::Connected(connection) = &state.phase {
                 let stat = match connection.ended() {
                     TcpState::SynSent | TcpState::SynReceived => Some(Stat::TcpAttemptFails),
@@ -1772,7 +1812,9 @@ impl TcpSocket {
         state.parent = Some(self.me.clone());
         state.filter = filter;
         state.local_path = path.local;
-        if path.local.is_some() && arrived.index == LOOPBACK {
+        // A deferred listener needs an input event on the child's first
+        // data. Direct local delivery wakes only the child.
+        if options.defer_accept == 0 && path.local.is_some() && arrived.index == LOOPBACK {
             let (pair, end) = Pair::new(child.as_end(&state), begins);
             state.pair = Some(end);
             *child.offer.lock() = Some(pair);
@@ -2011,8 +2053,9 @@ impl Expiry for TcpSocket {
                 return;
             };
             let events = connection.on_timer(now(), &mut out.from(sender));
+            let after = self.after(&mut state, events);
             self.arm(&mut state);
-            self.after(&mut state, events)
+            after
         };
         out.flush();
         self.finish(after);

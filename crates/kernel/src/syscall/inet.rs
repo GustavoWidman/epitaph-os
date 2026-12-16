@@ -785,7 +785,12 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 TCP_DEFER_ACCEPT => int(options.defer_accept.into()),
                 TCP_USER_TIMEOUT => int(options.user_timeout.into()),
                 TCP_QUICKACK => int(options.quickack.into()),
-                TCP_MAXSEG => int(tcp.info().snd_mss.max(536).into()),
+                TCP_MAXSEG => int(match tcp.info().snd_mss {
+                    0 if options.max_segment != 0 => options.max_segment,
+                    0 => 536,
+                    mss => mss,
+                }
+                .into()),
                 TCP_LINGER2 => int(60),
                 TCP_WINDOW_CLAMP | TCP_FASTOPEN => int(0),
                 TCP_NOTSENT_LOWAT => int(options.notsent_lowat.into()),
@@ -1210,7 +1215,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     }
                     tcp.set_options(|options| options.user_timeout = number as u32);
                 }
-                TCP_QUICKACK => tcp.set_options(|options| options.quickack = number != 0),
+                TCP_QUICKACK => tcp.quick_ack(number != 0),
                 TCP_MAXSEG => {
                     if number != 0 && !(88..=32767).contains(&number) {
                         return Err(Errno::EINVAL);
