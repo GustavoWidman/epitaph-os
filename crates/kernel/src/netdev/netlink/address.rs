@@ -95,6 +95,53 @@ pub(super) fn dump(
     }))
 }
 
+pub(super) fn multicast(
+    net: &Net,
+    strict: bool,
+    family: u8,
+    request: &Message,
+    mut header: Header,
+) -> Result<Dump> {
+    let (body, attributes) = parse_filter::<AddressBody>(request, strict)?;
+    check_filter(&attributes, &[], strict)?;
+    let config = net.config();
+    let only = if strict { body.index } else { 0 };
+    if only != 0 {
+        config.link(only).ok_or(Errno::ENODEV)?;
+        header.flags |= nlm::DUMP_FILTERED;
+    }
+    let mut groups = Vec::new();
+    for link in &config.links {
+        if only != 0 && only != link.index() {
+            continue;
+        }
+        for (group, users) in crate::netdev::proc::groups(net, &config, link) {
+            if lists(family, group) {
+                groups.push((link.index(), group, users));
+            }
+        }
+    }
+    Ok(Dump::new(
+        header,
+        groups,
+        |writer, header, &(index, group, users)| {
+            let body = AddressBody {
+                family: family_of(group),
+                prefix_len: width(group.is_ipv6()),
+                flags: 128,
+                scope: crate::netdev::config::scope_of(group),
+                index,
+            };
+            writer.message(with(header, kind::NEW_MULTICAST), &body, |out| {
+                out.ip(ifa::MULTICAST, group);
+                out.u32(ifa::MC_USERS, users as u32);
+                out.u32(ifa::FLAGS, 128);
+                out.words(ifa::CACHEINFO, &[u32::MAX, u32::MAX, 0, 0]);
+            })
+        },
+    ))
+}
+
 /// The lifetimes of an `IFA_CACHEINFO`: when the address is deprecated and
 /// when it ends, `EINVAL` for one that has ended or is preferred for longer
 /// than it is valid.

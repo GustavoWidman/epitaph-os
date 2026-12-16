@@ -286,6 +286,7 @@ fn dump(net: &Net, strict: bool, family: u8, request: &Message, header: Header) 
         kind::GET_NEIGHBOR if bridges => bridge::dump_stations(net, strict, request, header),
         kind::GET_LINK => link::dump(net, strict, request, header),
         kind::GET_ADDRESS => address::dump(net, strict, family, request, header),
+        kind::GET_MULTICAST => address::multicast(net, strict, family, request, header),
         kind::GET_ROUTE => route::dump(net, strict, family, request, header),
         kind::GET_NEIGHBOR => neighbor::dump(net, strict, family, request, header),
         kind::GET_RULE => rule::dump(net, strict, family, request, header),

@@ -2,6 +2,9 @@
 //! `sockaddr_in` and `sockaddr_in6`, messages and options between user
 //! memory and the sockets of `inet`.
 
+mod multicast;
+use multicast::{IP_MSFILTER, MCAST_JOIN_GROUP, MCAST_MSFILTER};
+
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
@@ -104,6 +107,8 @@ const IP_MULTICAST_TTL: u32 = 33;
 const IP_MULTICAST_LOOP: u32 = 34;
 const IP_ADD_MEMBERSHIP: u32 = 35;
 const IP_DROP_MEMBERSHIP: u32 = 36;
+const IP_MULTICAST_ALL: u32 = 49;
+const IPV6_MULTICAST_ALL: u32 = 29;
 
 const IPV6_UNICAST_HOPS: u32 = 16;
 const IPV6_MULTICAST_IF: u32 = 17;
@@ -283,7 +288,15 @@ impl Argument {
                 self.holds(SOCKADDR_IN6_SHORT)?;
                 let octets: [u8; 16] = self.bytes[8..24].try_into().expect("16 bytes");
                 let ip = net::ip::unmap(IpAddr::V6(Ipv6Addr::from(octets)));
-                Ok(Target::Address(SocketAddr::new(ip, self.port())))
+                let mut address = SocketAddr::new(ip, self.port());
+                if ip.is_multicast() && self.length >= SOCKADDR_IN6 {
+                    if let SocketAddr::V6(addr) = &mut address {
+                        addr.set_scope_id(u32::from_ne_bytes(
+                            self.bytes[24..28].try_into().expect("scope"),
+                        ));
+                    }
+                }
+                Ok(Target::Address(address))
             }
             (Family::V6, _) => {
                 self.holds(SOCKADDR_IN6_SHORT)?;
@@ -342,7 +355,9 @@ fn check_bind(socket: &Socket, address: SocketAddr) -> Result<()> {
             return Err(Errno::EINVAL);
         }
     }
-    if !common(socket).bindable(socket.net(), address.ip()) {
+    if !common(socket).bindable(socket.net(), address.ip())
+        && (!address.ip().is_multicast() || matches!(socket, Socket::Tcp(_)))
+    {
         return Err(Errno::EADDRNOTAVAIL);
     }
     let port = !matches!(socket, Socket::Raw(_));
@@ -777,8 +792,11 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IP_TRANSPARENT => int(options.transparent.into()),
             IP_MTU_DISCOVER => int(options.discover as i64),
             IP_RECVERR | IP_HDRINCL | IP_BIND_ADDRESS_NO_PORT => int(0),
-            IP_MULTICAST_TTL => int(options.multicast_ttl.into()),
-            IP_MULTICAST_LOOP => int(1),
+            IP_MULTICAST_TTL => int(options.multicast.hops.into()),
+            IP_MULTICAST_IF => options.multicast_address.octets().to_vec(),
+            IP_MULTICAST_LOOP => int(options.multicast.looping.into()),
+            IP_MULTICAST_ALL => int(options.multicast.all.into()),
+            IP_MSFILTER | MCAST_MSFILTER => return multicast::get(&socket, false, name, room),
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_IPV6, _) if socket.family() == Family::V6 => match name {
@@ -786,15 +804,18 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_UNICAST_HOPS => int(options.ttl.into()),
             IPV6_TCLASS => int(options.tos.into()),
             IPV6_MTU => path_mtu(&socket)?,
-            IPV6_MULTICAST_HOPS => int(options.multicast_ttl.into()),
-            IPV6_MULTICAST_LOOP => int(1),
+            IPV6_MULTICAST_HOPS => int(options.multicast6.hops.into()),
+            IPV6_MULTICAST_IF => int(options.multicast6.index.into()),
+            IPV6_MULTICAST_LOOP => int(options.multicast6.looping.into()),
+            IPV6_MULTICAST_ALL => int(options.multicast6.all.into()),
+            MCAST_MSFILTER => return multicast::get(&socket, true, name, room),
             IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
                 int(options.tells.has(told_by(level, name)).into())
             }
             IPV6_FREEBIND => int(options.freebind.into()),
             IPV6_TRANSPARENT => int(options.transparent.into()),
             IPV6_MTU_DISCOVER => int(options.discover as i64),
-            IPV6_RECVERR | IPV6_MULTICAST_IF => int(0),
+            IPV6_RECVERR => int(0),
             _ => return Err(Errno::ENOPROTOOPT),
         },
         (IPPROTO_ICMPV6, Socket::Raw(raw)) if name == ICMP_FILTER && raw.filters(Family::V6) => raw
@@ -1121,7 +1142,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                         -1 => 1,
                         ttl => u8::try_from(ttl).map_err(|_| Errno::EINVAL)?,
                     };
-                    set_common(&socket, |options| options.multicast_ttl = ttl);
+                    set_common(&socket, |options| options.multicast.hops = ttl);
                 }
                 IP_PKTINFO | IP_RECVTTL | IP_RECVTOS => {
                     let on = flag()?;
@@ -1137,13 +1158,22 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     set_transparent(&socket, on)?;
                 }
                 IP_MTU_DISCOVER => set_discover(&socket, value, length)?,
-                IP_RECVERR
-                | IP_HDRINCL
-                | IP_BIND_ADDRESS_NO_PORT
-                | IP_MULTICAST_LOOP
-                | IP_MULTICAST_IF
-                | IP_ADD_MEMBERSHIP
-                | IP_DROP_MEMBERSHIP => {}
+                IP_MULTICAST_LOOP => {
+                    let on = flag()?;
+                    set_common(&socket, |options| options.multicast.looping = on);
+                }
+                IP_MULTICAST_ALL => {
+                    let value = number()?;
+                    if !(0..=1).contains(&value) {
+                        return Err(Errno::EINVAL);
+                    }
+                    set_common(&socket, |options| options.multicast.all = value != 0);
+                }
+                IP_MULTICAST_IF => multicast::outgoing(&socket, false, value, length)?,
+                IP_ADD_MEMBERSHIP..=MCAST_MSFILTER => {
+                    multicast::membership(&socket, false, name, value, length)?
+                }
+                IP_RECVERR | IP_HDRINCL | IP_BIND_ADDRESS_NO_PORT => {}
                 _ => return Err(Errno::ENOPROTOOPT),
             }
         }
@@ -1172,14 +1202,36 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 if matches!(socket, Socket::Tcp(_)) {
                     return Err(Errno::ENOPROTOOPT);
                 }
+                if length < 4 {
+                    return Err(Errno::EINVAL);
+                }
                 let hops = match read_int(value, length)? {
                     -1 => 1,
                     hops => u8::try_from(hops).map_err(|_| Errno::EINVAL)?,
                 };
-                set_common(&socket, |options| options.multicast_ttl = hops);
+                set_common(&socket, |options| options.multicast6.hops = hops);
             }
-            IPV6_MULTICAST_IF | IPV6_MULTICAST_LOOP | IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP
-            | IPV6_RECVERR => {}
+            IPV6_MULTICAST_IF => multicast::outgoing(&socket, true, value, length)?,
+            IPV6_MULTICAST_LOOP | IPV6_MULTICAST_ALL => {
+                if length < 4 {
+                    return Err(Errno::EINVAL);
+                }
+                let n = read_int(value, length)?;
+                if name == IPV6_MULTICAST_LOOP && !(0..=1).contains(&n) {
+                    return Err(Errno::EINVAL);
+                }
+                set_common(&socket, |options| {
+                    if name == IPV6_MULTICAST_LOOP {
+                        options.multicast6.looping = n != 0;
+                    } else {
+                        options.multicast6.all = n != 0;
+                    }
+                });
+            }
+            IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP | MCAST_JOIN_GROUP..=MCAST_MSFILTER => {
+                multicast::membership(&socket, true, name, value, length)?
+            }
+            IPV6_RECVERR => {}
             IPV6_MTU_DISCOVER => set_discover(&socket, value, length)?,
             IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
                 let on = flag()?;

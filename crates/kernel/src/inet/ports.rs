@@ -346,6 +346,22 @@ impl<S> Ports<S> {
         None
     }
 
+    /// Broadcast and multicast go to every match. Release the shard
+    /// before visiting any socket, as a bind takes these in reverse order.
+    pub fn recipients(&self, port: u16, dst: IpAddr, src: SocketAddr, index: u32) -> Vec<Arc<S>> {
+        self.shard(port)
+            .lock()
+            .iter()
+            .filter(|entry| {
+                entry.port == port
+                    && entry.takes(dst).is_some()
+                    && (entry.device == 0 || entry.device == index)
+                    && entry.remote.is_none_or(|peer| peer == src)
+            })
+            .filter_map(|entry| entry.socket.upgrade())
+            .collect()
+    }
+
     /// Every socket in the table, for `/proc/net`.
     pub fn sockets(&self) -> Vec<Arc<S>> {
         let mut sockets = Vec::new();

@@ -661,7 +661,17 @@ impl RawSocket {
             // A ping socket takes the replies to its requests from anybody.
             let mismatch = state.local.is_some_and(|local| local != datagram.dst)
                 || (!self.ping && state.remote.is_some_and(|remote| remote != datagram.src));
-            if elsewhere || mismatch {
+            if elsewhere
+                || mismatch
+                || (datagram.dst.is_multicast()
+                    && !self.net.inet.groups.accepts(
+                        self.inode.ino,
+                        index,
+                        datagram.dst,
+                        datagram.src,
+                        state.options.group_options(datagram.dst).all,
+                    ))
+            {
                 return false;
             }
             let limit = state.options.receive_buffer.unwrap_or(DEFAULT_BUFFER);
@@ -761,11 +771,12 @@ impl RawSocket {
         if self.protocol == RAW_PROTOCOL && self.family == Family::V4 {
             return self.send_whole(data, options);
         }
-        let path = super::path(&self.net, self.flow(&options, local, dst))?;
+        let flow = self.flow(&options, local, dst);
+        let path = super::path(&self.net, flow)?;
         if path.broadcast && !options.broadcast {
             return Err(Errno::EACCES);
         }
-        let src = match local {
+        let src = match flow.src {
             Some(local) => local,
             None => path.source()?,
         };
@@ -1021,6 +1032,7 @@ impl FileOps for RawSocket {
     }
 
     fn release(&self, _file: &OpenFile) {
+        self.net.inet.groups.close(self.inode.ino);
         self.net.inet.raw.remove(self);
     }
 

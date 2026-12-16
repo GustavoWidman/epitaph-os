@@ -9,6 +9,9 @@ use core::{
 use net::icmp::Rates;
 
 pub struct Settings {
+    pub igmp_max_memberships: AtomicI32,
+    pub igmp_max_msf: AtomicI32,
+    pub mld_max_msf: AtomicI32,
     /// `icmp_ratelimit` and `icmp_ratemask`, `icmp.ratelimit` of IPv6, and
     /// `icmp_msgs_per_sec` and `icmp_msgs_burst`.
     pub icmp_rate: AtomicI32,
@@ -33,6 +36,9 @@ impl Default for Settings {
     fn default() -> Settings {
         let rates = Rates::default();
         Settings {
+            igmp_max_memberships: AtomicI32::new(20),
+            igmp_max_msf: AtomicI32::new(10),
+            mld_max_msf: AtomicI32::new(64),
             icmp_rate: AtomicI32::new(rates.v4),
             icmp_mask: AtomicI32::new(rates.v4_mask),
             icmp6_rate: AtomicI32::new(rates.v6),

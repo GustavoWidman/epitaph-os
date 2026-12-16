@@ -427,6 +427,8 @@ impl UdpSocket {
             }
             let local = state.local.expect("bound");
             let src = match bound.ip() {
+                _ if dst.ip().is_multicast() => flow.src.unwrap_or(source),
+                ip if ip.is_multicast() => source,
                 ip if !ip.is_unspecified() && ip.is_ipv4() == dst.is_ipv4() => ip,
                 ip if !ip.is_unspecified() => return Err(Errno::ENETUNREACH),
                 _ => source,
@@ -668,6 +670,7 @@ impl UdpSocket {
     }
 
     fn release(&self) {
+        self.net.inet.groups.close(self.inode.ino);
         let state = self.state.lock();
         if let Some(local) = state.local {
             self.net.inet.udp.remove(local.port(), self);
@@ -747,34 +750,55 @@ pub fn input(datagram: &Datagram, index: u32, group: bool, out: &mut Queue) {
     };
     let from = SocketAddr::new(datagram.src, header.src_port);
     let ports = &out.net.inet.udp;
-    match ports.lookup(header.dst_port, datagram.dst, from, Some(index), |_| true) {
-        Some(socket) => {
-            let segment = datagram.packet.gso;
-            let mut message = Message {
-                from,
-                arrival: Arrival::of(datagram, index),
-                data,
-            };
-            match segment {
-                Some(size) if !socket.takes_batches() => {
-                    let segments = gso::segment(&datagram.packet, size.into());
-                    for packet in segments.unwrap_or_default() {
-                        let Ok(one) = ip::parse(packet) else { return };
-                        let Ok((_, data)) = one.udp() else { return };
-                        socket.deliver(&one, index, Message { data, ..message });
-                    }
-                }
-                _ => {
-                    message.arrival.segment = segment;
-                    socket.deliver(datagram, index, message);
+    let deliver = |socket: &UdpSocket, data| {
+        let segment = datagram.packet.gso;
+        let mut message = Message {
+            from,
+            arrival: Arrival::of(datagram, index),
+            data,
+        };
+        match segment {
+            Some(size) if !socket.takes_batches() => {
+                let segments = gso::segment(&datagram.packet, size.into());
+                for packet in segments.unwrap_or_default() {
+                    let Ok(one) = ip::parse(packet) else { return };
+                    let Ok((_, data)) = one.udp() else { return };
+                    socket.deliver(&one, index, Message { data, ..message });
                 }
             }
+            _ => {
+                message.arrival.segment = segment;
+                socket.deliver(datagram, index, message);
+            }
         }
-        None if group => stats.count(v6, Stat::UdpIgnoredMulti),
-        None => {
-            stats.count(v6, Stat::UdpNoPorts);
-            super::icmp::error(datagram, net::icmp::Error::Port, index, out);
+    };
+    if group {
+        let mut found = false;
+        for socket in ports.recipients(header.dst_port, datagram.dst, from, index) {
+            if datagram.dst.is_multicast()
+                && !out.net.inet.groups.accepts(
+                    socket.inode.ino,
+                    index,
+                    datagram.dst,
+                    datagram.src,
+                    socket.options().group_options(datagram.dst).all,
+                )
+            {
+                continue;
+            }
+            found = true;
+            deliver(&socket, data.clone());
         }
+        if !found {
+            stats.count(v6, Stat::UdpIgnoredMulti);
+        }
+    } else if let Some(socket) =
+        ports.lookup(header.dst_port, datagram.dst, from, Some(index), |_| true)
+    {
+        deliver(&socket, data);
+    } else {
+        stats.count(v6, Stat::UdpNoPorts);
+        super::icmp::error(datagram, net::icmp::Error::Port, index, out);
     }
 }
 

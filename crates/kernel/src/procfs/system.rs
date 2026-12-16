@@ -123,7 +123,7 @@ static SYS_USER: Table = Table {
 type NetFile = (&'static str, fn(&Net) -> String);
 
 /// The files of `/proc/<pid>/net`.
-pub(super) static NET: [NetFile; 30] = [
+pub(super) static NET: [NetFile; 32] = [
     ("arp", netdev::proc::arp),
     ("dev", netdev::proc::dev),
     ("dev_mcast", netdev::proc::dev_mcast),
@@ -135,6 +135,8 @@ pub(super) static NET: [NetFile; 30] = [
     ("igmp", netdev::proc::igmp),
     ("igmp6", netdev::proc::igmp6),
     ("ipv6_route", netdev::proc::ipv6_route),
+    ("mcfilter", netdev::proc::mcfilter),
+    ("mcfilter6", netdev::proc::mcfilter6),
     ("netlink", netdev::netlink::proc),
     ("netstat", inet::mib::netstat),
     ("nf_conntrack", netfilter::proc_connections),
@@ -379,6 +381,11 @@ static SYS_NET_IPV4: Table = Table {
         ("icmp_msgs_per_sec", net_number!(icmp_per_second, (0..))),
         ("icmp_ratelimit", net_number!(icmp_rate, (0..))),
         ("icmp_ratemask", net_number!(icmp_mask, (i32::MIN..))),
+        (
+            "igmp_max_memberships",
+            net_number!(igmp_max_memberships, (0..)),
+        ),
+        ("igmp_max_msf", net_number!(igmp_max_msf, (0..))),
         ("ip_default_ttl", net_number!(ttl, (1..=255))),
         (
             "ip_forward",
@@ -412,6 +419,7 @@ static SYS_NET_IPV6: Table = Table {
             net_number!(hash_policy6, (0..=1)),
         ),
         ("icmp", Entry::Dir(&SYS_NET_IPV6_ICMP)),
+        ("mld_max_msf", net_number!(mld_max_msf, (0..))),
     ],
 };
 

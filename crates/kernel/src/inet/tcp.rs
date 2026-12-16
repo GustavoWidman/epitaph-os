@@ -310,6 +310,7 @@ impl State {
             transmit: self.options.common.transmit,
             owner: Some(self.options.common.owner),
             own_mtu: false,
+            ..Sender::default()
         }
     }
 }
