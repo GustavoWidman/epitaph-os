@@ -1,0 +1,180 @@
+//! `NETLINK_NETFILTER`: the ruleset of `nf_tables`, the connections of
+//! `ctnetlink` and what there is of iptables' extensions. The messages are
+//! the `filter` crate's; here they find the namespace they are about, and
+//! what changed is published and told.
+
+use alloc::vec::Vec;
+
+use abi::Errno;
+use filter::{
+    compat, conntrack,
+    ruleset::{self, run_batch, Ruleset},
+    wire,
+};
+use net::netlink::{messages, Message};
+
+use super::{
+    broadcast, group_bit,
+    request::{Answer, Dump, Refused, Result},
+    NetlinkSocket, Protocol, Rights,
+};
+use crate::{
+    inet::netfilter::{limits, tell, Machine},
+    namespace::Net,
+    process::current,
+};
+
+/// `NFNLGRP_MAX`
+pub(super) const LAST_GROUP: u32 = 9;
+
+impl From<wire::Refused> for Refused {
+    fn from(refused: wire::Refused) -> Refused {
+        Refused {
+            errno: refused.errno,
+            why: refused.why,
+            offset: None,
+        }
+    }
+}
+
+fn asker(port: u32) -> wire::Asker {
+    let task = current();
+    wire::Asker {
+        port,
+        pid: task.process().identity().own() as u32,
+        name: task.thread().padded_comm(),
+    }
+}
+
+/// The groups that the sockets of `net` are in.
+fn groups(net: &Net) -> u64 {
+    let sockets = net.netlink.lock();
+    sockets
+        .iter()
+        .filter(|socket| socket.protocol == Protocol::Netfilter)
+        .fold(0, |groups, socket| groups | socket.state.lock().groups)
+}
+
+/// Says to the connections who listens, as the sockets of `net` changed.
+pub(super) fn groups_changed(net: &Net) {
+    // Bit `n - 1` is for group `n`, and the events have bit `n`.
+    let groups = (groups(net) << 1) as u32;
+    net.netfilter.space.listen(groups);
+}
+
+impl NetlinkSocket {
+    /// Runs the messages in `data`, all at once if they are a batch.
+    pub(super) fn filter_requests(&self, port: u32, rights: &Rights, data: &[u8]) {
+        let Some(first) = messages(data).next() else {
+            return;
+        };
+        if !rights.over(&self.net) {
+            return self.acknowledge(port, &first, Err(Errno::EPERM.into()));
+        }
+        match ruleset::is_batch(data) {
+            true => self.batch(port, data),
+            false => self.requests_of(port, rights, data),
+        }
+        tell(&self.net);
+    }
+
+    fn batch(&self, port: u32, data: &[u8]) {
+        let net = &*self.net;
+        let filter = &net.netfilter;
+        let listening = groups(net) & group_bit(ruleset::GROUP) != 0;
+        let acks = {
+            let _writer = filter.writer();
+            let config = net.config();
+            let machine = Machine::of(net, &config);
+            let old = filter.ruleset();
+            let outcome = run_batch(&old, data, &asker(port), &machine, limits(net), listening);
+            if let Some(ruleset) = outcome.ruleset {
+                filter.publish(net, ruleset);
+            }
+            announce(net, outcome.events, port);
+            outcome.acks
+        };
+        for ack in acks {
+            let Some(message) = messages(&data[ack.at..ack.at + ack.length]).next() else {
+                continue;
+            };
+            let result = match ack.error {
+                None => Ok(()),
+                Some(errno) => Err(Refused {
+                    errno,
+                    why: ack.why,
+                    offset: ack.offset,
+                }),
+            };
+            self.acknowledge(port, &message, result);
+        }
+    }
+}
+
+fn announce(net: &Net, events: Vec<(Vec<u8>, bool)>, port: u32) {
+    if events.is_empty() {
+        return;
+    }
+    let sockets = net.netlink.lock();
+    for (message, echo) in events {
+        let port = echo.then_some(port);
+        broadcast(&sockets, Protocol::Netfilter, message, ruleset::GROUP, port);
+    }
+}
+
+/// Sends `message` about a connection to the sockets of `net` in `group`.
+pub fn filter_event(net: &Net, message: Vec<u8>, group: u32) {
+    let sockets = net.netlink.lock();
+    broadcast(&sockets, Protocol::Netfilter, message, group, None);
+}
+
+/// Takes the tables with a socket that they belong to.
+pub(super) fn closed(net: &Net, port: u32) {
+    groups_changed(net);
+    let filter = &net.netfilter;
+    if port == 0 || !filter.ruleset().has_owner(port) {
+        return;
+    }
+    let listening = groups(net) & group_bit(ruleset::GROUP) != 0;
+    let _writer = filter.writer();
+    let config = net.config();
+    let machine = Machine::of(net, &config);
+    let (ruleset, events): (Ruleset, _) = filter.ruleset().without_owner(port, &machine, listening);
+    filter.publish(net, ruleset);
+    announce(net, events, port);
+}
+
+/// Answers one message that is in no batch.
+pub(super) fn request(net: &Net, port: u32, message: &Message) -> Result<Answer> {
+    /// `NFNL_SUBSYS_CTNETLINK_EXP`
+    const EXPECTATIONS: u8 = conntrack::netlink::EXPECTATIONS;
+    let filter = &net.netfilter;
+    let asker = &asker(port);
+    let answer = match (message.header.kind >> 8) as u8 {
+        ruleset::SUBSYSTEM => ruleset::request(&filter.ruleset(), asker, message),
+        conntrack::netlink::SUBSYSTEM | EXPECTATIONS => {
+            let config = net.config();
+            let machine = Machine::of(net, &config);
+            let answer = conntrack::netlink::request(&filter.space, asker, message, &machine);
+            if filter.space.count() != 0 {
+                filter.sweep(net);
+            }
+            answer
+        }
+        compat::SUBSYSTEM => compat::request(asker, message),
+        _ => Err(Errno::EINVAL.into()),
+    };
+    let blamed = |refused: wire::Refused| Refused {
+        offset: refused.offset(message.whole),
+        ..refused.into()
+    };
+    Ok(match answer.map_err(blamed)? {
+        wire::Answer::Done => Answer::Done,
+        wire::Answer::Reply(data) => Answer::Reply(data),
+        wire::Answer::Dump(header, items) => {
+            Answer::Dump(Dump::new(header, items, |writer, header, item| {
+                item(writer, header)
+            }))
+        }
+    })
+}

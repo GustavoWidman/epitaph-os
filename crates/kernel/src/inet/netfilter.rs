@@ -1,0 +1,557 @@
+//! The packet filter of a network namespace: its ruleset and connections,
+//! and the places on a packet's way where it goes through them.
+//!
+//! What rules say and what connections are is the `filter` crate's. Here
+//! packets are handed to it at the hooks, with what it asks of the kernel
+//! around it, and netlink's batches of changes are published.
+//!
+//! A mask says which hooks have anything to do, and is all that a packet
+//! reads where there are no rules. The ruleset itself is an immutable
+//! snapshot that a queue takes once for all its packets. Those who change it
+//! take a lock that sleeps, work on a copy and publish that.
+
+use alloc::{format, string::String, sync::Arc};
+use core::{
+    net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
+};
+
+use abi::Errno;
+use filter::{
+    conntrack::{settings::Setting, tuple, Event, Space},
+    context::{
+        self, Context, Device, Hook, Meta, Query, Reject, Route as Answer, Socket as Found, State,
+    },
+    hooks::Outcome,
+    lock,
+    ruleset::{Limits, Ruleset},
+};
+use klog::Level;
+use net::{
+    bytes::Packet,
+    icmp::Error,
+    ip::{self, Datagram},
+    route::Flow,
+    tcp::{reset_for, Segment},
+    wire::{
+        ethernet::{ethertype, Header, TAG},
+        tcp::Flags,
+    },
+};
+
+use super::{icmp, now, spread, tcp, udp, Queue, Sender};
+use crate::{
+    arch::{Arch, Cpu, CurrentArch},
+    log,
+    namespace::Net,
+    netdev::{netlink, Config, Link, LOOPBACK},
+    percpu, random,
+    sched::{
+        self,
+        timer::{self, Expiry, TimerKey},
+    },
+    sync::{self, Mutex, MutexGuard, Published},
+    time,
+};
+
+/// What the rules of `net` may take: a namespace that anybody may make has
+/// less.
+pub fn limits(net: &Net) -> Limits {
+    let memory = match net.origin.owner.is_initial() {
+        true => 1 << 30,
+        false => 64 << 20,
+    };
+    Limits { memory }
+}
+
+/// How often a part of what timed out is taken away.
+const SWEEP: Duration = Duration::from_secs(1);
+/// The hooks of a packet that leaves this machine, of either family.
+const LEAVING: u32 = {
+    let hooks = Hook::Output.bit() | Hook::Postrouting.bit();
+    hooks | hooks << V6_HOOKS
+};
+/// Where the hooks of IPv6 start in the mask.
+const V6_HOOKS: u32 = 8;
+
+/// The ruleset as a CPU has it, so that no two count the same references.
+pub type Rules = Arc<Arc<Ruleset>>;
+
+/// The filter of a network namespace.
+#[derive(Default)]
+pub struct Netfilter {
+    /// Which hooks do something, as [`filter::hooks::Hooks::active`] says.
+    active: AtomicU32,
+    published: Published<Arc<Ruleset>>,
+    /// Held by who changes the ruleset.
+    writer: Mutex<()>,
+    pub space: Space,
+    /// The timer that takes away what timed out runs.
+    sweeping: AtomicBool,
+    /// The namespace went.
+    ended: AtomicBool,
+}
+
+impl Netfilter {
+    /// The ruleset there is.
+    pub fn ruleset(&self) -> Arc<Ruleset> {
+        match self.published.get() {
+            Some(ruleset) => Arc::clone(&ruleset),
+            None => Arc::new(Ruleset::new()),
+        }
+    }
+
+    /// Keeps others from changing the ruleset.
+    pub fn writer(&self) -> MutexGuard<'_, ()> {
+        self.writer.lock()
+    }
+
+    /// Makes `ruleset` the one that packets go through.
+    pub fn publish(&self, net: &Net, ruleset: Ruleset) {
+        let hooks = &ruleset.hooks;
+        let active = hooks.active();
+        if hooks.tracks() {
+            self.space.open(&Machine::of(net, &net.config()));
+        }
+        if hooks.accounts() {
+            self.space.settings.set(Setting::Accounting, 1);
+        }
+        self.published.lock().publish(Arc::new(ruleset));
+        self.active.store(active, Ordering::Release);
+        if active != 0 {
+            self.sweep(net);
+        }
+    }
+
+    /// Starts the timer that takes away what timed out.
+    pub fn sweep(&self, net: &Net) {
+        if self.ended.load(Ordering::Relaxed) || self.sweeping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let sweep = Arc::new(Sweep {
+            net: net.clone(),
+            turn: AtomicU32::new(0),
+        });
+        timer::arm(time::now() + SWEEP, sweep);
+    }
+
+    /// Takes the rules and the connections away, once nobody is in the
+    /// namespace.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::Relaxed);
+        self.active.store(0, Ordering::Relaxed);
+        // Much may go with the last rules, and not under a lock.
+        let last = self.published.get();
+        if last.is_some() {
+            self.published.lock().publish(Arc::new(Ruleset::new()));
+        }
+        drop(last);
+        self.space.listen(0);
+        self.space.forget(now(), |_| true);
+    }
+}
+
+/// The timer of a namespace's filter.
+struct Sweep {
+    net: Net,
+    turn: AtomicU32,
+}
+
+impl Expiry for Sweep {
+    fn expire(self: Arc<Self>, _: TimerKey) {
+        let filter = &self.net.netfilter;
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+        filter.space.sweep(now(), turn as usize);
+        filter.ruleset().sweep(now());
+        tell(&self.net);
+        let is_idle = || filter.active.load(Ordering::Relaxed) == 0 && filter.space.count() == 0;
+        if !is_idle() && !filter.ended.load(Ordering::Relaxed) {
+            timer::arm(time::now() + SWEEP, self);
+            return;
+        }
+        // Rules that came since the look above found the timer running.
+        filter.sweeping.swap(false, Ordering::AcqRel);
+        if !is_idle() {
+            filter.sweep(&self.net);
+        }
+    }
+}
+
+/// Tells who listens what became of connections.
+pub fn tell(net: &Net) {
+    let space = &net.netfilter.space;
+    if !space.has_events() {
+        return;
+    }
+    for (event, message) in space.events() {
+        netlink::filter_event(net, message, Event::group(event));
+    }
+}
+
+/// Forgets the connections that go out with an address which an interface
+/// no longer has.
+pub fn addresses_changed(net: &Net) {
+    let space = &net.netfilter.space;
+    if space.count() == 0 {
+        return;
+    }
+    let config = net.config();
+    space.forget(now(), |conn| {
+        let index = conn.masquerade.load(Ordering::Relaxed);
+        if index == 0 {
+            return false;
+        }
+        let address = tuple::ip(conn.reply.dst, conn.reply.v6);
+        let link = config.link(index).filter(|link| link.is_up());
+        link.is_none() || config.address(index, address).is_none()
+    });
+    tell(net);
+}
+
+/// `/proc/net/nf_conntrack`
+pub fn proc_connections(net: &Net) -> String {
+    net.netfilter.space.list(now())
+}
+
+/// `/proc/sys/net/netfilter/nf_conntrack_count`
+pub fn proc_count(net: &Net) -> String {
+    format!("{}\n", net.netfilter.space.count())
+}
+
+/// `/proc/sys/net/netfilter/nf_conntrack_buckets`
+pub fn proc_buckets(net: &Net) -> String {
+    format!("{}\n", net.netfilter.space.buckets())
+}
+
+/// Refuses to change what is only for reading.
+pub fn set_fixed(_: &Net, _: &[u8]) -> Result<(), Errno> {
+    Err(Errno::EPERM)
+}
+
+/// A file of `/proc/sys/net/netfilter`.
+pub fn proc_setting(net: &Net, setting: Setting) -> String {
+    format!("{}\n", net.netfilter.space.settings.get(setting))
+}
+
+pub fn set_setting(net: &Net, setting: Setting, value: i32) -> Result<(), Errno> {
+    let value = u32::try_from(value).map_err(|_| Errno::EINVAL)?;
+    if value > setting.most() {
+        return Err(Errno::EINVAL);
+    }
+    // How much memory connections take is the host's to say.
+    if setting == Setting::Max && *net != Net::INITIAL {
+        return Err(Errno::EPERM);
+    }
+    net.netfilter.space.settings.set(setting, value);
+    Ok(())
+}
+
+/// Says how the filter's locks work here, once the CPUs are up.
+pub fn init() {
+    lock::set_host(lock::Host {
+        mask: || CurrentArch::cpu().disable_interrupts(),
+        restore: |enabled| CurrentArch::cpu().restore_interrupts(enabled),
+        relax: sync::relax,
+        cpu: || percpu::this().id,
+        cpus: percpu::all().count(),
+        now: || now().nanos(),
+    });
+}
+
+impl Device for Link {
+    fn index(&self) -> u32 {
+        Link::index(self)
+    }
+
+    fn name(&self) -> [u8; 16] {
+        self.interface.name.padded()
+    }
+
+    fn kind(&self) -> u16 {
+        self.interface.kind.hardware_type()
+    }
+
+    fn group(&self) -> u32 {
+        self.group
+    }
+
+    fn driver(&self) -> &'static str {
+        self.interface.what().name().unwrap_or_default()
+    }
+}
+
+/// What rules ask of the kernel.
+pub struct Machine<'a> {
+    net: &'a Net,
+    config: &'a Config,
+}
+
+impl<'a> Machine<'a> {
+    pub fn of(net: &'a Net, config: &'a Config) -> Machine<'a> {
+        Machine { net, config }
+    }
+}
+
+impl context::Host for Machine<'_> {
+    fn now(&self) -> net::Instant {
+        now()
+    }
+
+    fn breathe(&self) {
+        sched::reschedule_if_needed();
+    }
+
+    fn clock(&self) -> u64 {
+        time::realtime().as_nanos() as u64
+    }
+
+    fn random(&self) -> u32 {
+        let mut bytes = [0; 4];
+        random::fill(&mut bytes);
+        u32::from_ne_bytes(bytes)
+    }
+
+    fn cpu(&self) -> u32 {
+        percpu::this().id as u32
+    }
+
+    fn route(&self, query: &Query) -> Option<Answer> {
+        let iif = match query.iif {
+            0 => LOOPBACK,
+            iif => iif,
+        };
+        let flow = Flow {
+            src: query.src.filter(|src| !src.is_unspecified()),
+            iif,
+            oif: query.oif,
+            mark: query.mark,
+            tos: query.tos,
+            ..Flow::to(query.dst)
+        };
+        let path = self.config.path(&flow).ok()?;
+        Some(Answer {
+            kind: path.kind.rtm(),
+            oif: path.oif,
+            mtu: path.mtu as u32,
+        })
+    }
+
+    fn address_kind(&self, address: IpAddr, device: Option<u32>) -> u8 {
+        use net::route::Kind::*;
+        if address.is_multicast() {
+            return Multicast.rtm();
+        }
+        if let Some(kind) = self.config.routes.local(address, device) {
+            return kind.rtm();
+        }
+        match address {
+            IpAddr::V4(v4) if v4.is_broadcast() || v4.is_unspecified() => Broadcast.rtm(),
+            _ => Unicast.rtm(),
+        }
+    }
+
+    fn source(&self, device: u32, dst: IpAddr) -> Option<IpAddr> {
+        let flow = Flow {
+            oif: device,
+            ..Flow::to(dst)
+        };
+        let path = self.config.path(&flow).ok();
+        let along = path.and_then(|path| self.config.source_along(&path, dst));
+        along.or_else(|| self.config.select_source(device, dst))
+    }
+
+    fn device_name(&self, device: u32) -> [u8; 16] {
+        let link = self.config.link(device);
+        link.map_or([0; 16], |link| link.interface.name.padded())
+    }
+
+    fn socket(&self, datagram: &Datagram, device: u32) -> Option<Found> {
+        let front = datagram.upper_front();
+        let port = |at: usize| u16::from_be_bytes([front[at], front[at + 1]]);
+        if front.len() < 4 {
+            return None;
+        }
+        let remote = SocketAddr::new(datagram.src, port(0));
+        let local = SocketAddr::new(datagram.dst, port(2));
+        let (options, bound) = match datagram.protocol {
+            ip::TCP => tcp::socket_for(self.net, local, remote, device)?,
+            ip::UDP => udp::socket_for(self.net, local, remote, device)?,
+            _ => return None,
+        };
+        Some(Found {
+            transparent: options.transparent,
+            mark: options.mark,
+            wildcard: bound.is_none_or(|address| address.is_unspecified()),
+        })
+    }
+
+    fn log(&self, level: u8, line: &[u8]) {
+        // As on Linux, what other namespaces say is not for the host's log.
+        if *self.net != Net::INITIAL {
+            return;
+        }
+        let level = Level::from_number(level.into()).unwrap_or(Level::Warning);
+        let text = core::str::from_utf8(line).unwrap_or("netfilter: unreadable prefix");
+        log::say(level, format_args!("{text}"));
+    }
+}
+
+/// Where a packet is when it goes through a hook.
+#[derive(Clone, Copy)]
+pub struct Crossing<'a> {
+    pub hook: Hook,
+    /// The links it came by and leaves by, as far as the hook knows them.
+    pub iif: Option<&'a Link>,
+    pub oif: Option<&'a Link>,
+    /// The header of the frame it came in.
+    pub ethernet: Option<&'a Header>,
+    /// The user and group of the socket it comes from.
+    pub owner: Option<(u32, u32)>,
+}
+
+impl<'a> Crossing<'a> {
+    pub fn arriving(hook: Hook, link: &'a Link, ethernet: Option<&'a Header>) -> Crossing<'a> {
+        Crossing {
+            hook,
+            iif: Some(link),
+            oif: None,
+            ethernet,
+            owner: None,
+        }
+    }
+}
+
+/// What becomes of a packet after a hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Passage {
+    On,
+    /// On, by another route than it had.
+    Elsewhere,
+    Stopped,
+}
+
+impl Queue<'_> {
+    /// Whether a packet has anything to go through in `hook`.
+    #[inline]
+    pub fn is_filtered(&self, hook: Hook, v6: bool) -> bool {
+        let bit = hook.bit() << if v6 { V6_HOOKS } else { 0 };
+        self.net.netfilter.active.load(Ordering::Acquire) & bit != 0
+    }
+
+    /// Whether one that leaves has.
+    #[inline]
+    pub fn is_filtered_leaving(&self) -> bool {
+        self.net.netfilter.active.load(Ordering::Acquire) & LEAVING != 0
+    }
+
+    /// The rules as they were when the first packet of the queue came to a
+    /// hook.
+    fn take_rules(&mut self) -> Option<Rules> {
+        let rules = self.rules.take();
+        rules.or_else(|| self.net.netfilter.published.get())
+    }
+
+    /// Whether fragments have to be put together before the first hook.
+    pub fn is_tracked(&mut self) -> bool {
+        self.rules = self.take_rules();
+        let rules = self.rules.as_ref();
+        rules.is_some_and(|rules| rules.hooks.tracks())
+    }
+
+    /// Takes `datagram` through a hook, and answers its sender if a rule
+    /// rejects it.
+    pub fn pass(
+        &mut self,
+        config: &Config,
+        crossing: Crossing,
+        datagram: &mut Datagram,
+        meta: &mut Meta,
+    ) -> Passage {
+        let Some(rules) = self.take_rules() else {
+            return Passage::On;
+        };
+        let mut bytes = [0; 14 + TAG];
+        let ethernet = crossing.ethernet.map(|header| {
+            header.emit(&mut bytes);
+            &bytes[..header.len()]
+        });
+        let machine = Machine::of(self.net, config);
+        let mut context = Context {
+            hook: crossing.hook,
+            ethertype: match datagram.dst {
+                IpAddr::V4(_) => ethertype::IPV4,
+                IpAddr::V6(_) => ethertype::IPV6,
+            },
+            datagram,
+            ethernet,
+            iif: crossing.iif.map(|link| link as &dyn Device),
+            oif: crossing.oif.map(|link| link as &dyn Device),
+            meta,
+            owner: crossing.owner,
+            host: &machine,
+            space: &self.net.netfilter.space,
+            reject: None,
+        };
+        let outcome = rules.hooks.run(&mut context);
+        self.rules = Some(rules);
+        match outcome {
+            Outcome::Accept => Passage::On,
+            Outcome::Reroute => Passage::Elsewhere,
+            Outcome::Drop => Passage::Stopped,
+            Outcome::Reject(reject) => {
+                let index = crossing.iif.map_or(0, Link::index);
+                self.reject(datagram, reject, index, meta);
+                Passage::Stopped
+            }
+        }
+    }
+
+    /// Tells the sender of `datagram` that it got no further. The answer is
+    /// part of the packet's connection, so that its addresses are translated
+    /// back.
+    fn reject(&mut self, datagram: &Datagram, reject: Reject, index: u32, meta: &Meta) {
+        let answer = match reject {
+            Reject::Reset => reset(datagram).map(|packet| (packet, Sender::default())),
+            Reject::Icmp { kind, code } => {
+                let error = Error::Filtered { kind, code };
+                icmp::complaint(self.net, datagram, error, index)
+            }
+        };
+        let Some((packet, sender)) = answer else {
+            return;
+        };
+        let mut track = meta.track.clone();
+        if track.conn.is_some() {
+            track.state = State::Related;
+            track.reply = !track.reply;
+        }
+        let meta = Meta {
+            track,
+            ..Meta::default()
+        };
+        self.answers.push((packet, sender, meta));
+    }
+
+    /// The flow of a packet of this machine that takes another route than
+    /// the one it had.
+    pub fn flow_again(&self, datagram: &Datagram, meta: &Meta, sender: &Sender) -> Flow {
+        let mut flow = datagram.flow(LOOPBACK);
+        flow.mark = meta.mark;
+        flow.uid = sender.owner.map_or(0, |owner| owner.uid);
+        flow.oif = sender.device;
+        spread(self.net, &mut flow);
+        flow
+    }
+}
+
+/// The reset that answers a segment of TCP.
+fn reset(datagram: &Datagram) -> Option<Packet> {
+    let segment = Segment::parse(datagram).ok()?;
+    if segment.has(Flags::RST) {
+        return None;
+    }
+    let local = SocketAddr::new(datagram.dst, segment.header.dst_port);
+    let remote = SocketAddr::new(datagram.src, segment.header.src_port);
+    reset_for(&segment, local, remote, true)
+}

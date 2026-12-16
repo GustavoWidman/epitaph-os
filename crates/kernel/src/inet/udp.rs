@@ -24,7 +24,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
     destination, diag::Shown, filter::Filter, ports::Entry, stats::Stat, Arrival, Asked, Common,
-    Family, Queue,
+    Family, Owner, Queue,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -183,7 +183,7 @@ pub struct UdpSocket {
 }
 
 impl UdpSocket {
-    pub fn new(family: Family, uid: u32, net: NetNs) -> Arc<UdpSocket> {
+    pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<UdpSocket> {
         Arc::new_cyclic(|me| UdpSocket {
             me: me.clone(),
             family,
@@ -192,7 +192,7 @@ impl UdpSocket {
                 local: None,
                 remote: None,
                 options: Common {
-                    uid,
+                    owner,
                     ..Common::default()
                 },
                 inbox: Inbox::default(),
@@ -218,7 +218,7 @@ impl UdpSocket {
             reuseaddr: state.options.reuseaddr,
             reuseport: state.options.reuseport,
             listening: false,
-            uid: state.options.uid,
+            uid: state.options.owner.uid,
             device: state.options.device,
             remote: state.remote,
             socket: self.me.clone(),
@@ -389,7 +389,7 @@ impl UdpSocket {
         let mut out = Queue::new(&self.net);
         out.net.inet.stats.count(route.dst.is_ipv6(), Stat::UdpOut);
         out.send_from(packet, sender);
-        out.flush();
+        out.send()?;
         Ok(length)
     }
 
@@ -589,11 +589,25 @@ impl UdpSocket {
             state: if state.remote.is_some() { 1 } else { 7 },
             send_queue: 0,
             receive_queue: state.inbox.queued() as u32,
-            uid: state.options.uid,
+            uid: state.options.owner.uid,
             inode: self.inode.ino,
             v6: self.family == Family::V6,
         }
     }
+}
+
+/// The options and the own address of the socket that a datagram from
+/// `remote` to `local` on interface `index` is for.
+pub fn socket_for(
+    net: &Net,
+    local: SocketAddr,
+    remote: SocketAddr,
+    index: u32,
+) -> Option<(Common, Option<IpAddr>)> {
+    let ports = &net.inet.udp;
+    let socket = ports.lookup(local.port(), local.ip(), remote, Some(index), |_| true)?;
+    let state = socket.state.lock();
+    Some((state.options, state.local.map(|local| local.ip())))
 }
 
 /// A datagram arriving for UDP.

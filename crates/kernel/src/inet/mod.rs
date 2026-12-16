@@ -18,14 +18,15 @@
 //!
 //! A packet an interface received takes a route as well, which says whether
 //! it is for this machine or for another, to which [`forward`] sends it on
-//! by the same queue. The points on the way where Linux asks netfilter are
-//! named after its hooks.
+//! by the same queue. On its way it passes the hooks of [`netfilter`], where
+//! rules may stop it or change it.
 
 pub mod diag;
 pub mod filter;
 pub mod forward;
 pub mod icmp;
 pub mod mib;
+pub mod netfilter;
 pub mod ports;
 pub mod proc;
 pub mod settings;
@@ -40,6 +41,7 @@ use core::{
     time::Duration,
 };
 
+use ::filter::context::{Hook, Meta};
 use abi::Errno;
 use net::{
     bytes::Checksum,
@@ -56,6 +58,8 @@ use net::{
 };
 use spin::Once;
 use vfs::OpenFile;
+
+use netfilter::{Crossing, Passage};
 
 use self::stats::Stat;
 use crate::{
@@ -116,9 +120,7 @@ pub struct Common {
     pub broadcast: bool,
     /// `SO_LINGER`: on, and its timeout in seconds.
     pub linger: Option<u32>,
-    /// The effective user that made the socket, who alone may share its
-    /// port through `SO_REUSEPORT`.
-    pub uid: u32,
+    pub owner: Owner,
     /// `SO_BINDTODEVICE`: the interface the socket sends through, zero
     /// for any.
     pub device: u32,
@@ -131,6 +133,14 @@ pub struct Common {
     /// What a receive tells of each datagram through control messages.
     pub tells: Tells,
     pub discover: Discover,
+}
+
+/// The effective user and group that made a socket. The user alone may share
+/// its port through `SO_REUSEPORT`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`, in the order of their values:
@@ -249,7 +259,7 @@ impl Default for Common {
             keepalive: false,
             broadcast: false,
             linger: None,
-            uid: 0,
+            owner: Owner::default(),
             device: 0,
             mark: 0,
             freebind: false,
@@ -266,7 +276,7 @@ impl Common {
         Sender {
             device: self.device,
             mark: self.mark,
-            uid: self.uid,
+            owner: Some(self.owner),
             local: path.local,
             own_mtu: self.discover >= Discover::Probe,
         }
@@ -303,7 +313,7 @@ impl Common {
             src: Some(src.ip()).filter(|src| !src.is_unspecified()),
             oif: self.device,
             mark: self.mark,
-            uid: self.uid,
+            uid: self.owner.uid,
             tos: self.tos,
             protocol,
             sport: src.port(),
@@ -389,6 +399,7 @@ pub fn end(net: &Net) {
     for connection in net.inet.connections.all() {
         connection.abort();
     }
+    net.netfilter.end();
 }
 
 /// The stack's clock.
@@ -539,7 +550,8 @@ pub struct Sender {
     /// The interface its socket is bound to, zero for none.
     pub device: u32,
     pub mark: u32,
-    pub uid: u32,
+    /// Who made its socket, if it is one's.
+    pub owner: Option<Owner>,
     /// The packet was built for this machine, as the configuration of this
     /// generation had it, so it takes no route. Under another the input path
     /// looks whether the address is still there.
@@ -554,6 +566,11 @@ pub struct Queue<'a> {
     /// Where they are sent and arrive.
     pub net: &'a Net,
     packets: VecDeque<(Packet, Sender)>,
+    /// What rules answer packets with that they reject, each with what it
+    /// has of the connection it is about.
+    answers: Vec<(Packet, Sender, Meta)>,
+    /// The rules that packets go through, once one came to a hook.
+    rules: Option<netfilter::Rules>,
 }
 
 impl<'a> Queue<'a> {
@@ -561,6 +578,8 @@ impl<'a> Queue<'a> {
         Queue {
             net,
             packets: core::mem::take(&mut *SPARE[percpu::this().id].lock()),
+            answers: Vec::new(),
+            rules: None,
         }
     }
 
@@ -578,11 +597,35 @@ impl<'a> Queue<'a> {
 
     /// Delivers every packet along its route, and every packet that
     /// delivering them sends, in order.
-    pub fn flush(mut self) {
+    pub fn flush(self) {
+        let _ = self.send();
+    }
+
+    /// [`Queue::flush`], which fails with `EPERM` when a rule keeps one of
+    /// the packets from leaving that were there at first.
+    pub fn send(mut self) -> Result<(), Errno> {
         let mut config = None;
-        while let Some((packet, sender)) = self.packets.pop_front() {
+        let mut own = self.packets.len();
+        let mut result = Ok(());
+        loop {
+            while let Some((packet, sender, mut meta)) = self.answers.pop() {
+                let config = config.get_or_insert_with(|| self.net.config());
+                output(config, packet, sender, &mut meta, &mut self);
+            }
+            let Some((packet, sender)) = self.packets.pop_front() else {
+                break;
+            };
             let config = config.get_or_insert_with(|| self.net.config());
-            output(config, packet, sender, &mut self);
+            let left = output(config, packet, sender, &mut Meta::default(), &mut self);
+            if own > 0 {
+                own -= 1;
+                if !left {
+                    result = Err(Errno::EPERM);
+                }
+            }
+        }
+        if self.rules.is_some() {
+            netfilter::tell(self.net);
         }
         if self.packets.capacity() <= SPARE_ROOM {
             let mut spare = SPARE[percpu::this().id].lock();
@@ -590,6 +633,7 @@ impl<'a> Queue<'a> {
                 *spare = core::mem::take(&mut self.packets);
             }
         }
+        result
     }
 }
 
@@ -653,45 +697,123 @@ pub fn count_output(net: &Net, packet: &Packet) {
 }
 
 /// Sends `packet`, which this machine made, along its route: back in through
-/// `lo` when it is for this machine, else out its interface.
+/// `lo` when it is for this machine, else out its interface. False when a
+/// rule keeps it.
 #[inline]
-fn output(config: &Config, packet: Packet, sender: Sender, out: &mut Queue) {
+fn output(
+    config: &Config,
+    packet: Packet,
+    sender: Sender,
+    meta: &mut Meta,
+    out: &mut Queue,
+) -> bool {
     count_output(out.net, &packet);
-    // The short way past the places of the hooks below: what is said for this
-    // machine needs no route.
-    if let Some(generation) = sender.local {
-        return loopback(config, packet, generation == config.generation, out);
+    let filtered = out.is_filtered_leaving();
+    // What is said for this machine needs no route, but passes hooks by.
+    if let Some(generation) = sender.local.filter(|_| !filtered) {
+        loopback(config, packet, generation == config.generation, meta, out);
+        return true;
     }
     let Some(dst) = packet_destination(&packet) else {
-        return;
+        return true;
     };
     let v6 = dst.is_ipv6();
     let mut flow = Flow::to(dst);
     if !config.routes.by_destination(dst.is_ipv6()) {
         let Some(whole) = ip::flow(&packet) else {
-            return;
+            return true;
         };
         flow = whole;
         flow.mark = sender.mark;
-        flow.uid = sender.uid;
+        flow.uid = sender.owner.map_or(0, |owner| owner.uid);
         spread(out.net, &mut flow);
     }
     flow.oif = sender.device;
-    let Ok(mut path) = config.path(&flow) else {
-        return out.net.inet.stats.count(v6, Stat::OutNoRoutes);
+    let Some(path) = path_out(config, &flow, sender, out) else {
+        out.net.inet.stats.count(v6, Stat::OutNoRoutes);
+        return true;
     };
+    if filtered {
+        return output_filtered(config, packet, sender, path, meta, out);
+    }
+    leave_whole(config, &path, dst, packet, meta, out);
+    true
+}
+
+/// Where a packet of this machine goes, with what routers said of the way.
+#[inline]
+fn path_out(config: &Config, flow: &Flow, sender: Sender, out: &Queue) -> Option<config::Path> {
+    let mut path = config.path(flow).ok()?;
     if path.kind == RouteKind::Unicast {
-        if let Some(learned) = out.net.inet.learned.get(dst) {
+        if let Some(learned) = out.net.inet.learned.get(flow.dst) {
             path.gateway = learned.gateway.or(path.gateway);
             if learned.mtu != 0 && !sender.own_mtu {
                 path.mtu = path.mtu.min(learned.mtu);
             }
         }
     }
-    // NF_INET_LOCAL_OUT: a packet of this machine with its route. One that
-    // is changed here takes another route.
-    if let Some(packet) = leave(config, &path, dst, packet, out) {
-        // The path shrank since the sender chose the size.
+    Some(path)
+}
+
+/// [`output`] through the hooks, for a packet that has a route. One that
+/// rules change may take another.
+fn output_filtered(
+    config: &Config,
+    packet: Packet,
+    sender: Sender,
+    mut path: config::Path,
+    meta: &mut Meta,
+    out: &mut Queue,
+) -> bool {
+    let Ok(mut datagram) = ip::parse(packet) else {
+        return true;
+    };
+    let v6 = datagram.dst.is_ipv6();
+    meta.mark = sender.mark;
+    let mut crossing = Crossing {
+        hook: Hook::Output,
+        iif: None,
+        oif: config.link(path.oif),
+        ethernet: None,
+        owner: sender.owner.map(|owner| (owner.uid, owner.gid)),
+    };
+    if out.is_filtered(Hook::Output, v6) {
+        match out.pass(config, crossing, &mut datagram, meta) {
+            Passage::On => {}
+            Passage::Stopped => return false,
+            Passage::Elsewhere => {
+                let flow = out.flow_again(&datagram, meta, &sender);
+                let Some(other) = path_out(config, &flow, sender, out) else {
+                    out.net.inet.stats.count(v6, Stat::OutNoRoutes);
+                    return false;
+                };
+                path = other;
+                crossing.oif = config.link(path.oif);
+            }
+        }
+    }
+    if out.is_filtered(Hook::Postrouting, v6) {
+        crossing.hook = Hook::Postrouting;
+        if out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped {
+            return false;
+        }
+    }
+    leave_whole(config, &path, datagram.dst, datagram.packet, meta, out);
+    true
+}
+
+/// [`leave`] for a packet of this machine, whose sender hears of it when the
+/// path shrank since it chose the size.
+#[inline]
+fn leave_whole(
+    config: &Config,
+    path: &config::Path,
+    dst: IpAddr,
+    packet: Packet,
+    meta: &mut Meta,
+    out: &mut Queue,
+) {
+    if let Some(packet) = leave(config, path, dst, packet, meta, out) {
         let quoted = net::icmp::Quoted::parse(packet.front());
         if let Some(quoted) = quoted {
             icmp::too_big(&quoted, path.mtu, out);
@@ -707,13 +829,12 @@ fn leave(
     path: &config::Path,
     dst: IpAddr,
     packet: Packet,
+    meta: &mut Meta,
     out: &mut Queue,
 ) -> Option<Packet> {
-    // NF_INET_POST_ROUTING: a packet about to go out, over whatever
-    // interface.
     let link = config.link(path.oif)?;
     if link.interface.kind == Kind::Loopback {
-        loopback(config, packet, path.is_local(), out);
+        loopback(config, packet, path.is_local(), meta, out);
         return None;
     }
     if ip::packet_size(&packet) <= path.mtu {
@@ -754,9 +875,9 @@ fn fragments(mut packet: Packet, mtu: usize) -> Vec<Packet> {
 
 /// Hands `packet` back to the input path through `lo`, which counts it as
 /// sent and received. A packet whose route is known to be `local` needs no
-/// other.
+/// other, and what the filter knows of it stays with it.
 #[inline]
-fn loopback(config: &Config, packet: Packet, local: bool, out: &mut Queue) {
+fn loopback(config: &Config, packet: Packet, local: bool, meta: &mut Meta, out: &mut Queue) {
     let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_up()) else {
         return;
     };
@@ -768,31 +889,55 @@ fn loopback(config: &Config, packet: Packet, local: bool, out: &mut Queue) {
             netdev::packet::tap(&lo.interface, &header, &packet, direction);
         }
     }
-    let kind = local.then_some(RouteKind::Local);
-    input(config, packet, lo, true, kind, out);
+    let entrance = Entrance {
+        link: lo,
+        ethernet: None,
+        host: true,
+        kind: local.then_some(RouteKind::Local),
+    };
+    input(config, packet, entrance, meta, out);
 }
 
-/// A packet that arrived on `link`, delivered to the sockets it is for or
-/// sent on, with what they answer sent along. `host` unless its frame was
-/// for a group of stations.
-pub fn receive(net: &Net, config: &Config, packet: Packet, link: &Link, host: bool) {
-    let mut out = Queue::new(net);
-    input(config, packet, link, host, None, &mut out);
-    out.flush();
+/// How a packet comes in.
+pub struct Entrance<'a> {
+    link: &'a Link,
+    /// The header of its frame, unless it came over `lo`.
+    ethernet: Option<&'a Header>,
+    /// Its frame was for this station, not for a group of them.
+    host: bool,
+    /// The kind of its route, if it has one already.
+    kind: Option<RouteKind>,
 }
 
-/// A packet arriving on `link`: for this machine, for a group, which reaches
-/// UDP and ICMP only, or for another machine. `kind` is that of its route if
-/// it has one already.
-#[inline]
-fn input(
+/// A packet that arrived on `link` in a frame with `header`, delivered to the
+/// sockets it is for or sent on, with what they answer sent along. `host`
+/// unless its frame was for a group of stations.
+pub fn receive(
+    net: &Net,
     config: &Config,
     packet: Packet,
     link: &Link,
+    header: &Header,
     host: bool,
-    kind: Option<RouteKind>,
-    out: &mut Queue,
 ) {
+    let mut out = Queue::new(net);
+    let entrance = Entrance {
+        link,
+        ethernet: Some(header),
+        host,
+        kind: None,
+    };
+    input(config, packet, entrance, &mut Meta::default(), &mut out);
+    out.flush();
+}
+
+/// A packet arriving: for this machine, for a group, which reaches UDP and
+/// ICMP only, or for another machine.
+#[inline]
+fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, out: &mut Queue) {
+    let Entrance {
+        link, host, kind, ..
+    } = entrance;
     let index = link.index();
     let dropped = || link.interface.count(Count::ReceiveDropped);
     let stats = &out.net.inet.stats;
@@ -800,11 +945,21 @@ fn input(
     let v6 = first >> 4 == 6;
     stats.count(v6, Stat::InReceives);
     stats.add(v6, Stat::InOctets, packet.len());
-    let Ok(datagram) = ip::parse(packet) else {
+    let Ok(mut datagram) = ip::parse(packet) else {
         stats.count(v6, Stat::InHeaderErrors);
         return dropped();
     };
-    // NF_INET_PRE_ROUTING: every packet that arrives, before its route.
+    let mut kind = kind;
+    if out.is_filtered(Hook::Prerouting, v6) {
+        let dst = datagram.dst;
+        match arrive(config, datagram, &entrance, meta, out) {
+            Some(passed) => datagram = passed,
+            None => return,
+        }
+        if datagram.dst != dst {
+            kind = None;
+        }
+    }
     if index != LOOPBACK && forward::is_martian(config, link, &datagram) {
         return dropped();
     }
@@ -819,6 +974,7 @@ fn input(
     };
     if kind.is_none() && !config.routes.by_destination(v6) {
         flow = datagram.flow(index);
+        flow.mark = meta.mark;
         spread(out.net, &mut flow);
     }
     let kind = match kind {
@@ -832,7 +988,7 @@ fn input(
     };
     match kind {
         RouteKind::Local | RouteKind::Broadcast => {}
-        _ if host => return forward::forward(config, link, datagram, &flow, out),
+        _ if host => return forward::forward(config, &entrance, datagram, &flow, meta, out),
         _ => return dropped(),
     }
     if index != LOOPBACK && !group && !forward::valid_source(config, link, &flow, None) {
@@ -841,26 +997,63 @@ fn input(
     if kind != RouteKind::Local && !matches!(datagram.protocol, ip::UDP | ip::ICMP | ip::ICMPV6) {
         return dropped();
     }
-    // NF_INET_LOCAL_IN: a packet for this machine, after it was put together.
-    if !datagram.fragment {
-        return dispatch(&datagram, index, out);
+    if datagram.fragment {
+        match reassemble(datagram, link, out) {
+            Some(whole) => datagram = whole,
+            None => return,
+        }
     }
+    if out.is_filtered(Hook::Input, v6) {
+        let crossing = Crossing::arriving(Hook::Input, link, entrance.ethernet);
+        if out.pass(config, crossing, &mut datagram, meta) == Passage::Stopped {
+            return;
+        }
+    }
+    dispatch(&datagram, index, out);
+}
+
+/// Takes a packet through the first hook. One whose connection matters has to
+/// be whole for that, so that a fragment waits for the others.
+fn arrive(
+    config: &Config,
+    mut datagram: Datagram,
+    entrance: &Entrance,
+    meta: &mut Meta,
+    out: &mut Queue,
+) -> Option<Datagram> {
+    if datagram.fragment && datagram.dst.is_ipv4() && out.is_tracked() {
+        datagram = reassemble(datagram, entrance.link, out)?;
+    }
+    let crossing = Crossing::arriving(Hook::Prerouting, entrance.link, entrance.ethernet);
+    match out.pass(config, crossing, &mut datagram, meta) {
+        Passage::Stopped => None,
+        Passage::On | Passage::Elsewhere => Some(datagram),
+    }
+}
+
+/// The datagram that a fragment which came over `link` is the last missing
+/// part of.
+#[cold]
+fn reassemble(fragment: Datagram, link: &Link, out: &mut Queue) -> Option<Datagram> {
+    let v6 = fragment.dst.is_ipv6();
+    let stats = &out.net.inet.stats;
     stats.count(v6, Stat::ReassemblyNeeded);
-    if v6 {
+    let failed = || {
         stats.count(v6, Stat::ReassemblyFailed);
-        return dropped();
+        link.interface.count(Count::ReceiveDropped);
+        None
+    };
+    if v6 {
+        return failed();
     }
-    let whole = out.net.inet.reassembler.lock().insert(now(), &datagram);
+    let whole = out.net.inet.reassembler.lock().insert(now(), &fragment);
     match whole.map(|whole| whole.map(ip::parse)) {
         Ok(Some(Ok(whole))) => {
             stats.count(v6, Stat::Reassembled);
-            dispatch(&whole, index, out);
+            Some(whole)
         }
-        Ok(None) => {}
-        Ok(Some(Err(_))) | Err(_) => {
-            stats.count(v6, Stat::ReassemblyFailed);
-            dropped();
-        }
+        Ok(None) => None,
+        Ok(Some(Err(_))) | Err(_) => failed(),
     }
 }
 

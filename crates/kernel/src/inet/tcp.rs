@@ -16,7 +16,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -32,7 +32,7 @@ use vfs::{FileOps, OpenFile, OwnedInode, PollEvents, PollHead};
 
 use super::{
     diag::Shown, errno, filter::Filter, flow_hash, initial_sequence, now, ports::Entry,
-    stats::Stat, Common, Family, Path, Queue, Sender, SEGMENT_LIMIT,
+    stats::Stat, Common, Family, Owner, Path, Queue, Sender, SEGMENT_LIMIT,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -234,7 +234,7 @@ impl State {
             local: self.local_path,
             device: self.options.common.device,
             mark: self.options.common.mark,
-            uid: self.options.common.uid,
+            owner: Some(self.options.common.owner),
             own_mtu: false,
         }
     }
@@ -299,9 +299,9 @@ struct After {
 }
 
 impl TcpSocket {
-    pub fn new(family: Family, uid: u32, net: NetNs) -> Arc<TcpSocket> {
+    pub fn new(family: Family, owner: Owner, net: NetNs) -> Arc<TcpSocket> {
         let mut options = Options::default();
-        options.common.uid = uid;
+        options.common.owner = owner;
         let socket = TcpSocket::with(family, &net, options);
         socket.state.lock().hold = Some(net);
         socket
@@ -358,7 +358,7 @@ impl TcpSocket {
             reuseaddr: state.options.common.reuseaddr,
             reuseport: state.options.common.reuseport,
             listening,
-            uid: state.options.common.uid,
+            uid: state.options.common.owner.uid,
             device: state.options.common.device,
             remote,
             socket: self.me.clone(),
@@ -1421,7 +1421,7 @@ impl TcpSocket {
             state: linux_state,
             send_queue,
             receive_queue,
-            uid: state.options.common.uid,
+            uid: state.options.common.owner.uid,
             inode: if state.released { 0 } else { self.inode.ino },
             v6: self.family == Family::V6,
         }
@@ -1546,6 +1546,26 @@ pub fn too_big(key: Key, sequence: u32, mtu: usize, out: &mut Queue) -> bool {
         Events::NONE
     });
     sent
+}
+
+/// The options and the own address of the socket that a segment from
+/// `remote` to `local` on interface `index` is for.
+pub fn socket_for(
+    net: &Net,
+    local: SocketAddr,
+    remote: SocketAddr,
+    index: u32,
+) -> Option<(Common, Option<IpAddr>)> {
+    let listening = |entry: &Entry<TcpSocket>| entry.listening;
+    let lookup = || {
+        let ports = &net.inet.tcp;
+        ports.lookup(local.port(), local.ip(), remote, Some(index), listening)
+    };
+    let connection = net.inet.connections.find((local, remote));
+    let socket = connection.or_else(lookup)?;
+    let state = socket.state.lock();
+    let own = state.local.map(|local| local.ip());
+    Some((state.options.common, own))
 }
 
 /// A segment arriving for TCP on interface `index`.

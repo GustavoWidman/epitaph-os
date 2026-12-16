@@ -1572,7 +1572,7 @@ impl Net {
         origin: Option<Origin>,
         edit: impl FnOnce(&mut Draft) -> Result<T, E>,
     ) -> Result<T, E> {
-        let (result, effects, deadline) = {
+        let (result, effects, deadline, addresses) = {
             let mut published = self.config.published.lock();
             let current = published.current().ok_or(Errno::ENODEV)?;
             let mut draft = Draft {
@@ -1597,14 +1597,22 @@ impl Net {
             if draft.changes.iter().any(routes) {
                 inet::routes_changed(self);
             }
+            let addresses = |change: &Change| {
+                use Change::*;
+                matches!(change, Link(_) | DelLink(_) | DelAddress(_))
+            };
+            let addresses = draft.changes.iter().any(addresses);
             published.publish(draft.config);
             if let Some(config) = published.current() {
                 announce(self, config, &draft.changes, origin);
             }
-            (result, draft.effects, deadline)
+            (result, draft.effects, deadline, addresses)
         };
         if let Some(deadline) = deadline {
             self.arm_expiry(deadline);
+        }
+        if addresses {
+            inet::netfilter::addresses_changed(self);
         }
         for effect in effects {
             match effect {

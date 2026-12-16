@@ -37,7 +37,7 @@ use super::{
     settings,
     stats::Stat,
     udp::{copy_out, Inbox, Message, Received, RecvFlags, DEFAULT_BUFFER},
-    Arrival, Asked, Common, Family, Queue, Sender,
+    Arrival, Asked, Common, Family, Owner, Queue, Sender,
 };
 use crate::{
     fs::nameless::socket_inode,
@@ -71,29 +71,35 @@ fn leading_bytes(datagram: &Datagram, max: usize) -> Vec<u8> {
 /// what went to a broadcast or multicast address.
 #[cold]
 pub fn error(datagram: &Datagram, error: Error, index: u32, out: &mut Queue) {
-    let net = out.net;
+    if let Some((packet, sender)) = complaint(out.net, datagram, error, index) {
+        out.send_from(packet, sender);
+    }
+}
+
+/// The packet that does, unless none is to go.
+pub fn complaint(
+    net: &Net,
+    datagram: &Datagram,
+    error: Error,
+    index: u32,
+) -> Option<(Packet, Sender)> {
     let config = net.config();
     let (src, dst) = (datagram.src, datagram.dst);
     let here = config.routes.local(dst, None);
     if !net::icmp::may_answer(datagram) || here == Some(RouteKind::Broadcast) {
-        return;
+        return None;
     }
     let link_local = scope_of(src) == scope::LINK;
     let flow = Flow {
         oif: if link_local { index } else { 0 },
         ..Flow::to(src)
     };
-    let Ok(path) = config.path(&flow) else {
-        return;
-    };
+    let path = config.path(&flow).ok()?;
     let from = match here {
         Some(RouteKind::Local) => Some(dst),
         _ => config.source_along(&path, src),
     };
-    let Some((packet, kind)) = from.and_then(|from| net::icmp::message(datagram, error, from))
-    else {
-        return;
-    };
+    let (packet, kind) = net::icmp::message(datagram, error, from?)?;
     let rates = net.inet.settings.rates();
     if !path.is_local() && net::icmp::limited(&rates, src.is_ipv6(), kind, error) {
         let rate = if src.is_ipv6() { rates.v6 } else { rates.v4 };
@@ -101,18 +107,20 @@ pub fn error(datagram: &Datagram, error: Error, index: u32, out: &mut Queue) {
         let redirect = matches!(error, Error::Redirect(_));
         let stats = &net.inet.stats;
         if !limiter.allow_any(super::now(), &rates) {
-            return stats.count(src.is_ipv6(), Stat::IcmpOutLimitedGlobally);
+            stats.count(src.is_ipv6(), Stat::IcmpOutLimitedGlobally);
+            return None;
         }
         let hash = super::peer_hash(src);
         if !redirect && !limiter.allow(super::now(), hash, settings::spacing(rate)) {
-            return stats.count(src.is_ipv6(), Stat::IcmpOutLimitedByHost);
+            stats.count(src.is_ipv6(), Stat::IcmpOutLimitedByHost);
+            return None;
         }
     }
     let sender = Sender {
         device: flow.oif,
         ..Sender::default()
     };
-    out.send_from(packet, sender);
+    Some((packet, sender))
 }
 
 /// A router or a host says that the datagram of `quoted`, one of this
@@ -541,20 +549,20 @@ pub struct RawSocket {
 }
 
 impl RawSocket {
-    pub fn new(family: Family, protocol: u8, uid: u32, net: NetNs) -> Arc<RawSocket> {
-        RawSocket::of(family, protocol, false, uid, net)
+    pub fn new(family: Family, protocol: u8, owner: Owner, net: NetNs) -> Arc<RawSocket> {
+        RawSocket::of(family, protocol, false, owner, net)
     }
 
     /// A socket for echo requests and their replies.
-    pub fn new_ping(family: Family, uid: u32, net: NetNs) -> Arc<RawSocket> {
+    pub fn new_ping(family: Family, owner: Owner, net: NetNs) -> Arc<RawSocket> {
         let protocol = match family {
             Family::V4 => ip::ICMP,
             Family::V6 => ip::ICMPV6,
         };
-        RawSocket::of(family, protocol, true, uid, net)
+        RawSocket::of(family, protocol, true, owner, net)
     }
 
-    fn of(family: Family, protocol: u8, ping: bool, uid: u32, net: NetNs) -> Arc<RawSocket> {
+    fn of(family: Family, protocol: u8, ping: bool, owner: Owner, net: NetNs) -> Arc<RawSocket> {
         let socket = Arc::new(RawSocket {
             family,
             protocol,
@@ -566,7 +574,7 @@ impl RawSocket {
                 bound: false,
                 remote: None,
                 options: Common {
-                    uid,
+                    owner,
                     // As Linux makes ICMP's datagram sockets.
                     reuseaddr: ping,
                     ..Common::default()
@@ -767,7 +775,7 @@ impl RawSocket {
             let packet = plain(&route, self.protocol, Bytes::copy_from(data));
             out.send_from(packet, sender);
         }
-        out.flush();
+        out.send()?;
         Ok(data.len())
     }
 
@@ -809,7 +817,7 @@ impl RawSocket {
         let packet = Packet::new(&head, rest, Checksum::Unchecked);
         let mut out = Queue::new(&self.net);
         out.send_from(packet, options.sender(&path));
-        out.flush();
+        out.send()?;
         Ok(data.len())
     }
 
@@ -892,7 +900,7 @@ impl RawSocket {
             state: if state.remote.is_some() { 1 } else { 7 },
             send_queue: 0,
             receive_queue: state.inbox.queued() as u32,
-            uid: state.options.uid,
+            uid: state.options.owner.uid,
             inode: self.inode.ino,
             v6: self.family == Family::V6,
         }

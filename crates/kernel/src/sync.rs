@@ -22,11 +22,16 @@ const PATIENCE: Duration = Duration::from_millis(100);
 #[cold]
 fn spin_while(locked: &AtomicBool) {
     while locked.load(Ordering::Relaxed) {
-        if percpu::ready() {
-            tlb::poll();
-        }
-        spin_loop();
+        relax();
     }
+}
+
+/// What a CPU does while it waits for another one to let go of a lock.
+pub fn relax() {
+    if percpu::ready() {
+        tlb::poll();
+    }
+    spin_loop();
 }
 
 /// A spinlock that masks interrupts on the local CPU while held, so an
@@ -288,6 +293,12 @@ pub struct Mutex<T> {
 unsafe impl<T: Send> Sync for Mutex<T> {}
 // SAFETY: as above.
 unsafe impl<T: Send> Send for Mutex<T> {}
+
+impl<T: Default> Default for Mutex<T> {
+    fn default() -> Self {
+        Mutex::new(T::default())
+    }
+}
 
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {

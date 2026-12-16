@@ -126,7 +126,7 @@ fn input(config: &config::Config, link: &Link, frame: Frame, ours: bool) {
         ethertype::IPV6 if link.conf6.disabled() => interface.count(Count::ReceiveDropped),
         ethertype::IPV4 | ethertype::IPV6 => {
             let host = direction == Direction::Host;
-            inet::receive(&interface.net, config, packet, link, host);
+            inet::receive(&interface.net, config, packet, link, &header, host);
         }
         ethertype::ARP if interface.kind == Kind::Ethernet => {
             arp_input(link, config, packet.front());
