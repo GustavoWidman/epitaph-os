@@ -158,6 +158,14 @@ impl Node {
 
     /// Removes entry `name`, a directory if `is_dir`.
     pub fn remove_child(&self, name: &[u8], is_dir: bool) -> Result<()> {
+        if is_dir {
+            // One that stays is no reason to copy where it is.
+            let _changes = self.shared.changes.lock();
+            let child = self.child(name)?.ok_or(Errno::ENOENT)?;
+            if !child.is_empty()? {
+                return Err(Errno::ENOTEMPTY);
+            }
+        }
         let dir = self.raise(Want::Attributes)?;
         loop {
             let child = {
@@ -229,11 +237,36 @@ impl Node {
 
     /// Whether the file can go elsewhere: a directory that is merged would
     /// leave behind what is below, unless it says where that is.
-    fn can_move(&self) -> bool {
+    pub(crate) fn can_move(&self) -> bool {
         let body = self.body();
         self.shared.config.redirect == Redirect::On
             || self.file_type != FileType::Directory
             || body.upper.is_some() && body.lower.is_empty()
+    }
+
+    /// The entry that is to move, and the one there is where it goes. The
+    /// caller holds [`Shared::changes`].
+    fn to_move(
+        &self,
+        old_name: &[u8],
+        new_dir: &Arc<Node>,
+        new_name: &[u8],
+        mode: RenameMode,
+    ) -> Result<(Arc<Node>, Option<Arc<Node>>)> {
+        let exchange = mode == RenameMode::Exchange;
+        let old = self.child(old_name)?.ok_or(Errno::ENOENT)?;
+        let new = new_dir.child(new_name)?;
+        if mode.spares_target() && new.is_some() {
+            return Err(Errno::EEXIST);
+        }
+        if exchange && new.is_none() {
+            return Err(Errno::ENOENT);
+        }
+        let moves_too = new.as_ref().filter(|_| exchange);
+        if !old.can_move() || moves_too.is_some_and(|new| !new.can_move()) {
+            return Err(Errno::EXDEV);
+        }
+        Ok((old, new))
     }
 
     pub fn move_child(
@@ -247,23 +280,18 @@ impl Node {
             return Err(Errno::EINVAL);
         }
         let exchange = mode == RenameMode::Exchange;
+        let found = || self.to_move(old_name, new_dir, new_name, mode);
+        {
+            // Nothing is copied for a move that cannot be.
+            let _changes = self.shared.changes.lock();
+            found()?;
+        }
         self.raise(Want::Attributes)?;
         new_dir.raise(Want::Attributes)?;
         loop {
             let missing = {
                 let _changes = self.shared.changes.lock();
-                let old = self.child(old_name)?.ok_or(Errno::ENOENT)?;
-                let new = new_dir.child(new_name)?;
-                if mode.spares_target() && new.is_some() {
-                    return Err(Errno::EEXIST);
-                }
-                if exchange && new.is_none() {
-                    return Err(Errno::ENOENT);
-                }
-                let stays = new.as_ref().filter(|_| exchange);
-                if !old.can_move() || stays.is_some_and(|new| !new.can_move()) {
-                    return Err(Errno::EXDEV);
-                }
+                let (old, new) = found()?;
                 let wants = |node: &Arc<Node>| node.body().upper.is_none();
                 let target = new.clone().filter(|new| match exchange {
                     true => wants(new),

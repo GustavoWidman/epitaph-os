@@ -12,7 +12,10 @@ use std::process::Command;
 use crate::fail;
 use crate::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW};
 use crate::namespaces::{inside, umount};
-use crate::raw::{at, call, text, Sys, CWD, EEXIST, ENODATA, ENOTEMPTY, EOPNOTSUPP, EXDEV};
+use crate::raw::{
+    at, call, text, Sys, CWD, EEXIST, EISDIR, ENODATA, ENOENT, ENOTDIR, ENOTEMPTY, EOPNOTSUPP,
+    EXDEV,
+};
 use crate::watches::{shown, Inotify, IN_ALL_EVENTS};
 
 const RENAME_NOREPLACE: u64 = 1;
@@ -388,6 +391,33 @@ fn renamed(layers: &Layers) {
     layers.unmount();
 }
 
+/// What a change that fails or does nothing leaves in the upper layer:
+/// nothing.
+fn unchanged(layers: &Layers) {
+    layers.put("low1/dir/file", "file");
+    layers.put("low1/dir/other", "other");
+    layers.put("low1/dir/below/leaf", "leaf");
+    layers.mount("");
+    let merged = |name: &str| layers.at(&format!("merged/dir/{name}"));
+    let rows = [
+        ("file", "file", 0, None),
+        ("file", "other", RENAME_NOREPLACE, Some(EEXIST)),
+        ("file", "below", 0, Some(EISDIR)),
+        ("below", "file", 0, Some(ENOTDIR)),
+        ("below", "new", 0, Some(EXDEV)),
+        ("missing", "new", 0, Some(ENOENT)),
+    ];
+    for (from, to, flags, want) in rows {
+        let what = format!("rename of {from} to {to} with {flags}");
+        expect(rename(&merged(from), &merged(to), flags).err(), want, &what);
+        expect(names(&layers.at("upper")), vec![], &what);
+    }
+    let refused = error(fs::remove_dir(merged("below")));
+    expect(refused, Some(ENOTEMPTY), "rmdir");
+    expect(names(&layers.at("upper")), vec![], "what rmdir leaves");
+    layers.unmount();
+}
+
 /// The names of a file of a lower layer stay names of one file with
 /// `index=on`.
 fn linked(layers: &Layers) {
@@ -677,12 +707,13 @@ pub fn check(base: &str) {
         std::process::exit(42);
     }
     type Check = (&'static str, fn(&Layers));
-    let checks: [Check; 15] = [
+    let checks: [Check; 16] = [
         ("merged", merged),
         ("copied_up", copied_up),
         ("sparse", sparse),
         ("removed", removed),
         ("renamed", renamed),
+        ("unchanged", unchanged),
         ("linked", linked),
         ("without_data", without_data),
         ("mapped", mapped),

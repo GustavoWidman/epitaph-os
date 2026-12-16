@@ -542,6 +542,9 @@ impl Inode for Node {
     }
 
     fn ready_change(&self, change: Change) -> Result<()> {
+        if change == Change::Names && !self.can_move() {
+            return Err(Errno::EXDEV);
+        }
         let want = match change {
             Change::Names => Want::Attributes,
             Change::Data => Want::Data,
