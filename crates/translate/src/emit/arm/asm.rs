@@ -49,18 +49,21 @@ impl Arm {
         self.patch(back, path.resume);
     }
     pub(super) fn neon(&mut self, v: crate::simd::Vector) {
-        use crate::simd::Packed::*;
         let reg = |slot: u8| u32::from(ARM_VECTOR_BASE + (slot - VECTOR) / 2);
+        self.neon_registers(v, reg(v.dst), reg(v.x), reg(v.y));
+    }
+    pub(super) fn neon_registers(&mut self, v: crate::simd::Vector, dst: u32, x: u32, y: u32) {
+        use crate::simd::Packed::*;
         let size = (v.bits.ilog2() - 3) << 22;
         let unsigned = |signed: bool| u32::from(!signed) << 29;
         let opcode = match v.op {
-            Sha(op) => return self.sha(reg(v.dst), reg(v.y), op),
-            Aes(op) => return self.aes(reg(v.dst), reg(v.y), op),
+            Sha(op) => return self.sha(dst, y, op),
+            Aes(op) => return self.aes(dst, y, op),
             Carryless(control) => {
                 const PMULL: u32 = 0x0ee0e000;
                 const PMULL2: u32 = PMULL | 1 << 30;
                 const EXT_EIGHT: u32 = 0x6e004000;
-                let (mut x, mut y) = (reg(v.x), reg(v.y));
+                let (mut x, mut y) = (x, y);
                 let opcode = match control {
                     0 => PMULL,
                     0x11 => PMULL2,
@@ -73,7 +76,7 @@ impl Arm {
                         PMULL
                     }
                 };
-                return self.word(opcode | y << 16 | x << 5 | reg(v.dst));
+                return self.word(opcode | y << 16 | x << 5 | dst);
             }
             Copy | Or => 0x4ea01c00,
             And => 0x4e201c00,
@@ -91,7 +94,7 @@ impl Arm {
             Average => 0x6e201400 | size,
             Zip(high) => 0x4e003800 | size | (u32::from(high) << 14),
         };
-        self.word(opcode | reg(v.y) << 16 | reg(v.x) << 5 | reg(v.dst));
+        self.word(opcode | y << 16 | x << 5 | dst);
     }
     pub(super) fn push_pair(&mut self, a: u32, b: u32) {
         self.word(0xa9bf03e0 | b << 10 | a)

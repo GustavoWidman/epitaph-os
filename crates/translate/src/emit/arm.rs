@@ -12,6 +12,7 @@ mod pairs;
 mod shifts;
 mod stack;
 mod strings;
+mod upper;
 mod vector;
 
 use super::{Machine, Op, Place};
@@ -204,6 +205,14 @@ impl Arm {
 }
 
 impl Machine for Arm {
+    fn wide_run(
+        &mut self,
+        insns: &[crate::ir::Instruction],
+        flags: FlagSource,
+        sites: &mut Vec<crate::Site>,
+    ) -> usize {
+        self.upper_run(insns, flags, sites)
+    }
     fn guarded_prefix(
         &mut self,
         insns: &[crate::ir::Instruction],
@@ -235,7 +244,8 @@ impl Machine for Arm {
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
         matches!(i.arm, Some(crate::ir::ArmForm::StorePair { .. }))
             || self.native_flags
-                && (i.stack.is_some()
+                && (i.wide.is_some()
+                    || i.stack.is_some()
                     || i.selection.is_some()
                     || i.comparison.is_some()
                     || i.vector.is_some()

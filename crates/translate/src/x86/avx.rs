@@ -4,6 +4,7 @@
 //! to a fault on the upper half of a memory operand.
 
 use super::*;
+use crate::simd::{Packed, Vector};
 use crate::{
     ir::{Instruction, Op},
     VECTOR,
@@ -72,6 +73,17 @@ impl Reader<'_> {
         match rm {
             Operand::Register(n) => {
                 let (to, from) = if load { (r, n) } else { (n, r) };
+                let source = VECTOR + 2 * from;
+                self.b.wide.set(Some((
+                    Vector {
+                        dst: VECTOR + 2 * to,
+                        x: source,
+                        y: source,
+                        bits: 8,
+                        op: Packed::Copy,
+                    },
+                    v.long,
+                )));
                 self.b.write_vector(to, false, pair(from, false));
                 self.b.write_vector(
                     to,
@@ -178,6 +190,20 @@ impl Reader<'_> {
             };
         }
         let lane = v.expression(self.b, immediate)?;
+        if let (Some(mut vector), Operand::Register(y)) = (lane.vector, rm) {
+            // The AES, SHA and polynomial emitters have implicit
+            // operands or scratch requirements of their own.
+            if !matches!(
+                vector.op,
+                Packed::Aes(_) | Packed::Sha(_) | Packed::Carryless(_)
+            ) {
+                let input = |slot| VECTOR + 2 * if slot == VECTOR { v.input } else { y };
+                vector.dst = VECTOR + 2 * dst;
+                vector.x = input(vector.x);
+                vector.y = input(vector.y);
+                self.b.wide.set(Some((vector, v.long)));
+            }
+        }
         for high in [false, true] {
             let value = if high && !v.long {
                 [Imm(0); 2]

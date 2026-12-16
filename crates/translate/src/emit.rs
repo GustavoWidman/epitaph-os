@@ -141,6 +141,14 @@ trait Machine {
     fn environment(&mut self, enter: bool);
     fn enter(&mut self);
     fn countdown(&mut self, address: u64, pc: u64);
+    fn wide_run(
+        &mut self,
+        _insns: &[Instruction],
+        _flags: FlagSource,
+        _sites: &mut Vec<Site>,
+    ) -> usize {
+        0
+    }
     fn guarded_prefix(
         &mut self,
         _insns: &[Instruction],
@@ -237,7 +245,19 @@ fn body<M: Machine>(
     let mut flags = FlagSource::Inverted;
     let mut address = reuse::Address::default();
     let temp = m.address_temp();
+    let mut emitted = 0;
     for (index, (i, range)) in insns.iter().zip(ranges).enumerate() {
+        if index < emitted {
+            continue;
+        }
+        if i.wide.is_some() {
+            let count = m.wide_run(&insns[index..], flags, sites);
+            if count > 0 {
+                emitted = index + count;
+                address = reuse::Address::default();
+                continue;
+            }
+        }
         let map = &mut maps[range];
         sites.push(Site {
             flags,

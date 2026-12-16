@@ -12,6 +12,7 @@ pub(super) fn check() {
     super::program::promotions();
     super::program::indirect_links();
     super::program::upper_fault();
+    wide_runs(&mut Random(SEED ^ 0x2f0));
     super::program::stack_runs();
     addresses(&mut Random(SEED ^ 0xc5e));
     jump_targets(&mut Random(SEED ^ 0x3a9));
@@ -359,5 +360,35 @@ fn immediate_comparisons(rng: &mut Random) {
         #[cfg(target_arch = "x86_64")]
         assert_eq!(reference, c.execute(true));
         assert_eq!(c.linked_with(super::host::features()), reference);
+    }
+}
+
+/// Run past the upper-lane register budget with aliases, alternating
+/// VEX lengths, and destinations that are reused after eviction.
+fn wide_runs(rng: &mut Random) {
+    for _ in 0..128 {
+        let mut c = sample(Arch::X86, rng);
+        let mut expected = c.before.clone();
+        for _ in 0..24 {
+            let (d, x, y) = (
+                (rng.next() & 15) as usize,
+                (rng.next() & 15) as usize,
+                (rng.next() & 15) as usize,
+            );
+            let p = 0xe1 ^ ((d as u8 & 8) << 4) ^ ((y as u8 & 8) << 2);
+            let long = rng.next() & 3 != 0;
+            let q = (!x as u8 & 15) << 3 | (u8::from(long) << 2) | 1;
+            c.bytes
+                .extend([0xc4, p, q, 0xd4, 0xc0 | (d as u8 & 7) << 3 | (y as u8 & 7)]);
+            for h in [0, 16] {
+                expected.v[d + h] = if h == 0 || long {
+                    std::array::from_fn(|i| expected.v[x + h][i].wrapping_add(expected.v[y + h][i]))
+                } else {
+                    [0; 2]
+                };
+            }
+        }
+        expected.pc = c.bytes.len() as u64;
+        assert_eq!(c.execute(false), (expected, c.memory));
     }
 }
