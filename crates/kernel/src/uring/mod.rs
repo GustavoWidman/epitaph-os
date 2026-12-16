@@ -408,7 +408,8 @@ impl Attached {
 
 /// The calling thread ends, or with `execs` runs another program: its
 /// requests that could hold a ring open for good end, and all of them in the
-/// second case.
+/// second case. Nobody is left to ask a ring that only it submitted to for
+/// the results of the others.
 pub fn leave(execs: bool) {
     let current = current();
     let attached = &current.thread().rings;
@@ -416,16 +417,16 @@ pub fn leave(execs: bool) {
     drop(registered);
     let rings = core::mem::take(&mut *attached.rings.lock());
     for ring in rings.iter().filter_map(Weak::upgrade) {
-        if ring.is_issuer() {
-            ring.stop_deferring();
-        }
         let is_own = |owner: &Arc<Task>| Arc::ptr_eq(owner, current.task());
         if execs {
             ring.fail_deferred(is_own);
         }
-        ring.cancel_everything(|request| {
+        let ends_some = ring.cancel_everything(|request| {
             is_own(request.owner()) && (execs || request.is_on_ring())
         });
+        if ring.is_issuer() && (execs || ends_some) {
+            ring.stop_deferring();
+        }
     }
     if execs {
         poller::stop_all(current.process());

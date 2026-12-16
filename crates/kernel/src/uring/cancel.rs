@@ -31,11 +31,14 @@ impl Ring {
         found.cloned().collect()
     }
 
-    /// Ends every request that `is_meant` and can be.
-    pub(super) fn cancel_everything(&self, is_meant: impl Fn(&Request) -> bool) {
-        for request in self.find_all(None, is_meant) {
+    /// Ends every request that `is_meant` and can be. Returns whether there
+    /// was one.
+    pub(super) fn cancel_everything(&self, is_meant: impl Fn(&Request) -> bool) -> bool {
+        let meant = self.find_all(None, is_meant);
+        for request in &meant {
             let _ = request.cancel();
         }
+        !meant.is_empty()
     }
 
     /// Cancels what the arguments of an `ASYNC_CANCEL` or of a synchronous
