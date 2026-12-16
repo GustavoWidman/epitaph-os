@@ -57,7 +57,7 @@ use alloc::{
 };
 use core::{
     ops::{Deref, Range},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -1420,7 +1420,7 @@ impl DirectIo for Direct {
                 return Err(Errno::EIO);
             }
         }
-        *self.node.mtime.lock() = Some(now());
+        self.node.modified();
         self.node.listed();
         Ok(self.len)
     }
@@ -1540,6 +1540,9 @@ struct Node {
     /// A modification time not yet in the transaction: writes set it in
     /// memory and writeback stores it, as Linux keeps the inode dirty.
     mtime: SpinLock<Option<ext4::Time>>,
+    /// The second until which reads leave the access time as it is, or 0
+    /// for one that has to look. Whatever changes the inode resets it.
+    read_until: AtomicI64,
     pages: Pages,
     unsaved: SpinLock<Unsaved>,
     /// A writeback lost data: the next `fsync` fails.
@@ -1643,6 +1646,7 @@ impl Node {
             size: AtomicU64::new(raw.size),
             raw: SpinLock::new(raw),
             mtime: SpinLock::new(None),
+            read_until: AtomicI64::new(0),
             pages: Pages::of_file(),
             unsaved: SpinLock::new(Unsaved::default()),
             failed: AtomicBool::new(false),
@@ -1960,8 +1964,16 @@ impl Node {
             self.data_changed.store(sequence, Ordering::Release);
         }
         *self.raw.lock() = raw;
+        self.read_until.store(0, Ordering::Relaxed);
     }
 
+    /// Records that the file's data changed, for the writeback to store.
+    fn modified(&self) {
+        *self.mtime.lock() = Some(now());
+        self.read_until.store(0, Ordering::Relaxed);
+    }
+
+    /// The largest file the filesystem addresses: 2^32 blocks.
     fn max_file(&self) -> u64 {
         self.shared.block_size << 32
     }
@@ -2863,26 +2875,42 @@ impl Inode for Node {
         Ok(())
     }
 
+    fn awaits_access(&self) -> bool {
+        now().sec >= self.read_until.load(Ordering::Relaxed)
+    }
+
+    /// Follows the `relatime` rule: the time moves when the file changed
+    /// since, or after a day.
     fn accessed(&self) {
+        const DAY: i64 = 86400;
         let now = now();
-        let written = *self.mtime.lock();
         {
+            // A change comes before both locks, or resets the answer.
+            let written = self.mtime.lock();
             let raw = self.raw.lock();
-            if raw.flags & (vfs::flags::IMMUTABLE | vfs::flags::NOATIME) != 0
+            let until = if raw.flags & (vfs::flags::IMMUTABLE | vfs::flags::NOATIME) != 0
                 || raw.file_type() != ext4::FileType::Regular
             {
-                return;
-            }
-            if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime)
-                && now.sec.saturating_sub(raw.atime.sec) < 86400
-            {
+                i64::MAX
+            } else if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime) {
+                raw.atime.sec.saturating_add(DAY)
+            } else {
+                0
+            };
+            self.read_until.store(until, Ordering::Relaxed);
+            if now.sec < until {
                 return;
             }
         }
-        let mut fs = self.shared.fs.write();
-        if let Ok(raw) = fs.accessed(self.ino, now) {
+        {
+            let mut fs = self.shared.fs.write();
+            let Ok(raw) = fs.accessed(self.ino, now) else {
+                return;
+            };
             self.changed(&fs, raw, false);
-            drop(fs);
+        }
+        // Whoever changes something next does it for one that cannot wait.
+        if sched::may_wait() {
             self.shared.after_change();
         }
     }
@@ -3170,7 +3198,7 @@ impl Inode for Node {
         }
         // The size first: a writeback leaves out dirty pages past it.
         self.size.fetch_max(end, Ordering::AcqRel);
-        *self.mtime.lock() = Some(now());
+        self.modified();
         self.mark_dirty(offset / bs..reached);
         Ok((written, end))
     }
@@ -3464,7 +3492,7 @@ impl Inode for Node {
         let page = self.page(index, index..index + 1)?;
         let blocks = self.page_blocks(index);
         self.delay(blocks.clone())?;
-        *self.mtime.lock() = Some(now());
+        self.modified();
         self.mark_dirty(blocks);
         drop(page);
         Ok(())

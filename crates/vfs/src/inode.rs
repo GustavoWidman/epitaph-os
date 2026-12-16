@@ -393,7 +393,13 @@ pub trait Inode: Any + Send + Sync {
         Err(Errno::EOPNOTSUPP)
     }
 
-    /// Records a read through a mount that updates access times.
+    /// Whether [`Inode::accessed`] may have something to do. Every read asks,
+    /// so the answer has to be cheap.
+    fn awaits_access(&self) -> bool {
+        false
+    }
+
+    /// Records a read through a mount that keeps access times.
     fn accessed(&self) {}
 
     /// Adds to a `statx` result what only the filesystem knows, with the
