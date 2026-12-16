@@ -193,8 +193,6 @@ open_by_handle_at02
 name_to_handle_at03
 # perf_event_open is unavailable.
 perf_event_open01
-# No /proc/sys/kernel/ns_last_pid.
-pidfd_send_signal03
 # No /proc/sys/fs/pipe-user-pages-soft.
 pipe15
 # No /proc/sys/fs/protected_hardlinks.

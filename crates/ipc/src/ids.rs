@@ -28,6 +28,7 @@ pub struct Ids<T> {
     entries: BTreeMap<u32, Entry<T>>,
     /// The place to try first for the next object.
     next: u32,
+    /// The id that the next object is to have.
     requested: Option<u32>,
     last: Option<u32>,
     sequence: u32,
@@ -60,10 +61,13 @@ impl<T> Ids<T> {
         }
     }
 
-    pub fn next_id(&self) -> i32 {
-        self.requested.map_or(-1, |id| id as i32)
+    /// The id that [`Ids::request_id`] chose, until it is used.
+    pub fn next_id(&self) -> Option<u32> {
+        self.requested
     }
 
+    /// Has the next object get `id`, or if another is in its place the next
+    /// free one of the same sequence.
     pub fn request_id(&mut self, id: u32) {
         self.requested = Some(id);
     }
@@ -120,7 +124,6 @@ impl<T> Ids<T> {
         if count >= limit.min(1 << INDEX_BITS) {
             return Err(Errno::ENOSPC);
         }
-        // Restoring an object leaves the ordinary allocation cursor alone.
         if let Some(id) = self.requested.take() {
             let sequence = id >> INDEX_BITS;
             let index = (id & INDEX_MASK..=INDEX_MASK)

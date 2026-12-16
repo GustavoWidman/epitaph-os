@@ -123,14 +123,18 @@ pub(crate) fn claim(pid: Pid) -> Result<NewPid, Errno> {
     Ok(NewPid(pid))
 }
 
+pub(crate) fn last() -> Pid {
+    NUMBERS.lock().next - 1
+}
+
 /// Makes the next id `pid`, or the first free one after it, and returns
 /// what it was.
-#[cfg(feature = "ktest")]
 pub(crate) fn set_next(pid: Pid) -> Pid {
     let mut numbers = NUMBERS.lock();
     let old = numbers.next;
     numbers.next = pid;
-    numbers.find_free();
+    // Recheck for collisions on allocation, so a read sees the value written.
+    numbers.free_until = pid;
     old
 }
 

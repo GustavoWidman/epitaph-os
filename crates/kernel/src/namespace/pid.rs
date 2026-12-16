@@ -170,6 +170,14 @@ impl PidNs {
         self.0.as_ref().map(|ns| ns.numbers.lock().last())
     }
 
+    /// Has the next process get the first free number after `last`.
+    pub fn set_last(&self, last: Pid) {
+        match &self.0 {
+            None => drop(crate::process::pid::set_next(last + 1)),
+            Some(ns) => ns.numbers.lock().set_last(last),
+        }
+    }
+
     /// Gives `pid`, which is new, its numbers here and above, held once.
     /// `wanted` has those asked for, from this namespace up, each of which
     /// takes `CAP_CHECKPOINT_RESTORE` there.
@@ -234,7 +242,10 @@ impl PidNs {
 
     /// Whether a process has been in it, so that it can be entered.
     pub fn is_started(&self) -> bool {
-        self.last().is_none_or(|last| last >= REAPER)
+        self.0.as_ref().is_none_or(|ns| {
+            let numbers = ns.numbers.lock();
+            numbers.is_closed() || numbers.id(REAPER).is_some()
+        })
     }
 
     /// Lets nobody in any more, as its reaper ends.

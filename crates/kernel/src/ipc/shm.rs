@@ -151,7 +151,7 @@ pub struct Attach {
 }
 
 impl Segments {
-    pub(super) fn next_id(&self) -> i32 {
+    pub(super) fn next_id(&self) -> Option<u32> {
         self.table.lock().ids.next_id()
     }
 

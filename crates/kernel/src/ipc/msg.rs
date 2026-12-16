@@ -93,7 +93,7 @@ impl Shared {
 }
 
 impl Queues {
-    pub(super) fn next_id(&self) -> i32 {
+    pub(super) fn next_id(&self) -> Option<u32> {
         self.table.lock().next_id()
     }
 
