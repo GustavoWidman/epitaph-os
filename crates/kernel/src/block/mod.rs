@@ -26,7 +26,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use abi::Errno;
 use vfs::{Dev, Page, PollEvents, Watcher};
 
-use crate::{kprintln, log, mm::PAGE_SIZE, sched::WaitQueue, sync::IrqSpinLock};
+use crate::{
+    device::{self, Device, What},
+    kprintln, log,
+    mm::PAGE_SIZE,
+    sched::WaitQueue,
+    sync::IrqSpinLock,
+};
 
 pub use cache::Cache;
 pub use file::BlockFile;
@@ -193,6 +199,34 @@ pub struct Disk {
     pub driver: Arc<dyn Driver>,
     /// Every request sent to the disk, through any of its devices.
     pub stats: IoStats,
+    /// Tells the disk from every other that was there before, given by
+    /// [`add_disk`].
+    pub sequence: u64,
+    /// A name that no other disk in the world has, if it says one.
+    pub wwid: Option<String>,
+}
+
+/// What the GPT of a disk says of a partition besides where it is.
+pub struct Partition {
+    pub number: u32,
+    pub label: String,
+    /// Its own GUID, as the entry holds it.
+    pub guid: [u8; 16],
+}
+
+impl Partition {
+    /// The GUID as text: an entry has its first three fields low byte first.
+    pub fn uuid(&self) -> String {
+        const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut text = String::new();
+        for (at, &from) in ORDER.iter().enumerate() {
+            if matches!(at, 4 | 6 | 8 | 10) {
+                text.push('-');
+            }
+            text += &format!("{:02x}", self.guid[from]);
+        }
+        text
+    }
 }
 
 /// A whole disk or one of its partitions: what a device node opens and a
@@ -204,8 +238,8 @@ pub struct BlockDevice {
     /// Where it starts on the disk, and its length, in sectors.
     pub start: u64,
     pub sectors: u64,
-    /// The partition's own GUID, as its GPT entry holds it.
-    pub partition_guid: Option<[u8; 16]>,
+    /// What the table says of it, for a partition.
+    pub partition: Option<Partition>,
     pub cache: Cache,
     /// The requests sent through this device; a whole disk's are the
     /// disk's.
@@ -223,7 +257,7 @@ impl BlockDevice {
     }
 
     fn is_whole(&self) -> bool {
-        self.name == self.disk.name
+        self.partition.is_none()
     }
 
     pub fn bytes(&self) -> u64 {
@@ -558,6 +592,8 @@ static DEVICES: IrqSpinLock<BTreeMap<Dev, Arc<BlockDevice>>> = IrqSpinLock::new(
 static VIRTIO_DISKS: AtomicU32 = AtomicU32::new(0);
 static SCSI_DISKS: AtomicU32 = AtomicU32::new(0);
 static EXTENDED_MINORS: AtomicU32 = AtomicU32::new(0);
+/// The sequence number last given to a disk.
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The numbers of a disk and its partitions.
 enum Numbers {
@@ -629,11 +665,13 @@ fn partition_name(disk: &str, number: u32) -> String {
     }
 }
 
-/// Makes `disk` and the partitions of its GPT available as block devices,
-/// named as Linux names disks of its `kind`, in the order they arrive.
-pub fn add_disk(kind: Kind, mut disk: Disk) {
+/// Makes `disk`, which is on the device `on`, and the partitions of its GPT
+/// available as block devices, named as Linux names disks of its `kind`, in
+/// the order they arrive.
+pub fn add_disk(on: &Arc<Device>, kind: Kind, mut disk: Disk) {
     let (name, numbers) = kind.identity();
     disk.name = name;
+    disk.sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let disk = Arc::new(disk);
     let whole = Arc::new(BlockDevice {
         disk: disk.clone(),
@@ -641,7 +679,7 @@ pub fn add_disk(kind: Kind, mut disk: Disk) {
         dev: numbers.of(0),
         start: 0,
         sectors: disk.sectors,
-        partition_guid: None,
+        partition: None,
         cache: Cache::new(),
         stats: IoStats::new(),
     });
@@ -657,10 +695,13 @@ pub fn add_disk(kind: Kind, mut disk: Disk) {
         disk.features.write_zeroes,
     );
     let partitions = partitions(&whole, &numbers);
-    let mut devices = DEVICES.lock();
-    devices.insert(whole.dev, whole);
+    let add = |on: &Arc<Device>, device: Arc<BlockDevice>| {
+        DEVICES.lock().insert(device.dev, device.clone());
+        device::add(Some(on), device.name.clone(), What::Block(device))
+    };
+    let on = add(on, whole);
     for partition in partitions {
-        devices.insert(partition.dev, partition);
+        add(&on, partition);
     }
 }
 
@@ -699,7 +740,13 @@ fn partitions(whole: &Arc<BlockDevice>, numbers: &Numbers) -> Vec<Arc<BlockDevic
                 dev: numbers.of(partition.number),
                 start: partition.first_lba * per_sector,
                 sectors: partition.sectors() * per_sector,
-                partition_guid: Some(partition.unique_guid),
+                partition: Some(Partition {
+                    number: partition.number,
+                    label: char::decode_utf16(partition.name)
+                        .map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
+                        .collect(),
+                    guid: partition.unique_guid,
+                }),
                 cache: Cache::new(),
                 stats: IoStats::new(),
             })

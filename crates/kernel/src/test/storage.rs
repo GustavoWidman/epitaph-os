@@ -264,6 +264,8 @@ fn ram_device_with(
         },
         driver: ram.clone(),
         stats: Default::default(),
+        sequence: 0,
+        wwid: None,
     };
     change(&mut disk);
     let device = Arc::new(BlockDevice {
@@ -272,7 +274,7 @@ fn ram_device_with(
         dev: Dev::new(254, 240),
         start: 0,
         sectors,
-        partition_guid: None,
+        partition: None,
         cache: Cache::new(),
         stats: Default::default(),
     });

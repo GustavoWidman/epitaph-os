@@ -12,16 +12,13 @@ use virtio::Segment;
 
 use super::{credit, mix, seeded};
 use crate::{
+    device::Device,
     irq::{self, Handler},
-    log,
     pci::Function,
     percpu,
     sync::IrqSpinLock,
     virtio_pci::{self, bus_address, Queue, Transport},
 };
-
-const DEVICE_LEGACY: u16 = 0x1005;
-const DEVICE_MODERN: u16 = 0x1044;
 
 /// One buffer is enough: a seed and as much again.
 const BUFFER: usize = 64;
@@ -41,22 +38,12 @@ struct Requests {
     out: bool,
 }
 
-/// Whether `function` is a virtio entropy device.
-pub fn matches(function: &Function) -> bool {
-    function.vendor == virtio_pci::VENDOR
-        && matches!(function.device, DEVICE_LEGACY | DEVICE_MODERN)
-}
-
 /// Brings up the device `function` and asks it for a first seed.
-pub fn probe(function: Function) {
-    let address = function.address;
-    match setup(function) {
-        Ok(device) => {
-            DEVICE.call_once(|| device);
-            refresh();
-        }
-        Err(err) => log!(Warning, "Epitaph virtio-rng {address}: {err}"),
-    }
+pub fn probe(_: &Arc<Device>, function: Function) -> Result<(), &'static str> {
+    let device = setup(function)?;
+    DEVICE.call_once(|| device);
+    refresh();
+    Ok(())
 }
 
 fn setup(function: Function) -> Result<Arc<Rng>, &'static str> {

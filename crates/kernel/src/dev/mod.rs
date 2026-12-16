@@ -24,6 +24,8 @@ pub struct Node {
     pub name: &'static [u8],
     pub dev: Dev,
     pub perm: u32,
+    /// What `/sys/class` has it under.
+    pub class: &'static str,
 }
 
 const NULL: Dev = Dev::new(1, 3);
@@ -35,61 +37,72 @@ const KMSG: Dev = Dev::new(1, 11);
 const TTY: Dev = Dev::new(5, 0);
 const TUN: Dev = Dev::new(10, 200);
 
-pub const NODES: [Node; 11] = [
+pub static NODES: [Node; 11] = [
     Node {
         name: b"console",
         dev: console::DEV,
         perm: 0o600,
+        class: "tty",
     },
     Node {
         name: console::NAMES.terminal.as_bytes(),
         dev: console::SERIAL,
         perm: 0o600,
+        class: "tty",
     },
     Node {
         name: b"tty",
         dev: TTY,
         perm: 0o666,
+        class: "tty",
     },
     Node {
         name: b"ptmx",
         dev: pty::PTMX,
         perm: 0o666,
+        class: "tty",
     },
     Node {
         name: b"null",
         dev: NULL,
         perm: 0o666,
+        class: "mem",
     },
     Node {
         name: b"zero",
         dev: ZERO,
         perm: 0o666,
+        class: "mem",
     },
     Node {
         name: b"full",
         dev: FULL,
         perm: 0o666,
+        class: "mem",
     },
     Node {
         name: b"random",
         dev: RANDOM,
         perm: 0o666,
+        class: "mem",
     },
     Node {
         name: b"urandom",
         dev: URANDOM,
         perm: 0o666,
+        class: "mem",
     },
     Node {
         name: b"kmsg",
         dev: KMSG,
         perm: 0o644,
+        class: "mem",
     },
     Node {
         name: b"net/tun",
         dev: TUN,
         perm: 0o666,
+        class: "misc",
     },
 ];
 

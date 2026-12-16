@@ -14,16 +14,13 @@ use virtio::{fill_indirect, Descriptor, Segment as Buffer};
 
 use super::{Disk, Driver, Features, Kind, Limits, Op, Request};
 use crate::{
+    device::Device,
     irq::{self, Handler},
-    log,
     pci::Function,
     percpu,
     sync::IrqSpinLock,
     virtio_pci::{self, bus_address, Queue, Transport},
 };
-
-const DEVICE_LEGACY: u16 = 0x1001;
-const DEVICE_MODERN: u16 = 0x1042;
 
 const F_SIZE_MAX: u64 = 1 << 1;
 const F_SEG_MAX: u64 = 1 << 2;
@@ -62,12 +59,6 @@ const QUEUE_SIZE: u16 = 256;
 const MAX_SEGMENTS: usize = 128;
 /// The largest read or write, in sectors: 512 KiB.
 const MAX_SECTORS: u64 = 1024;
-
-/// Whether `function` is a virtio block device.
-pub fn matches(function: &Function) -> bool {
-    function.vendor == virtio_pci::VENDOR
-        && matches!(function.device, DEVICE_LEGACY | DEVICE_MODERN)
-}
 
 #[repr(C)]
 struct Header {
@@ -108,14 +99,7 @@ struct Blk {
 }
 
 /// Brings up the virtio block device `function` and adds its disk.
-pub fn probe(function: Function) {
-    let address = function.address;
-    if let Err(err) = setup(function) {
-        log!(Error, "Epitaph virtio-blk {address}: {err}");
-    }
-}
-
-fn setup(function: Function) -> Result<(), &'static str> {
+pub fn probe(device: &Arc<Device>, function: Function) -> Result<(), &'static str> {
     let transport = Transport::new(function)?;
     let wanted = virtio_pci::F_VERSION_1
         | virtio_pci::F_INDIRECT_DESC
@@ -229,8 +213,10 @@ fn setup(function: Function) -> Result<(), &'static str> {
         },
         driver: blk,
         stats: Default::default(),
+        sequence: 0,
+        wwid: None,
     };
-    super::add_disk(Kind::Virtio, disk);
+    super::add_disk(device, Kind::Virtio, disk);
     Ok(())
 }
 
