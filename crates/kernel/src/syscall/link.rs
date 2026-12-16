@@ -111,7 +111,7 @@ pub fn getsockopt(socket: &Socket, level: u32, name: u32, room: OptionRoom) -> R
     let bytes = match name {
         SO_RCVTIMEO => timeval(settings.receive_timeout),
         SO_SNDTIMEO => timeval(settings.send_timeout),
-        SO_PRIORITY => int(0),
+        SO_PRIORITY => int(settings.priority.into()),
         name if Stamps::timestamping(name) => settings.stamps.flags().to_vec(),
         name if Stamps::have(name) => int(settings.stamps.is_on(name).into()),
         name => match SocketOption(name) {
@@ -158,7 +158,8 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
             socket.set_settings(&mut |settings| settings.send_timeout = timeout);
         }
         SO_PRIORITY => {
-            set_priority(socket.net(), value, length)?;
+            let priority = set_priority(socket.net(), value, length)?;
+            socket.set_settings(&mut |settings| settings.priority = priority);
         }
         name if Stamps::timestamping(name) => {
             let request = Stamps::request(name, read_int(value, length)?, false)?;
@@ -189,17 +190,6 @@ pub fn setsockopt(socket: &Socket, level: u32, name: u32, value: u64, length: u3
                 let on = read_int(value, length)? != 0;
                 socket.set_settings(&mut |settings| settings.pass_cred = on);
             }
-            SocketOption::SO_REUSEADDR
-            | SocketOption::SO_REUSEPORT
-            | SocketOption::SO_KEEPALIVE
-            | SocketOption::SO_BROADCAST
-            | SocketOption::SO_DONTROUTE
-            | SocketOption::SO_OOBINLINE
-            | SocketOption::SO_RCVLOWAT
-            | SocketOption::SO_SNDLOWAT => {
-                read_int(value, length)?;
-            }
-            SocketOption::SO_LINGER if length >= 8 => {}
             _ => return Err(Errno::ENOPROTOOPT),
         },
     }
