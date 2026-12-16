@@ -364,20 +364,26 @@ With `--keep` the journal of the machine stays on `build/test-runs/<boot>/`, and
 
 #### Comparing the node exporter
 
-Compare the sample names in the two copies of `/tmp/metrics` that `server::metrics` saves, dropping comments, labels and values. A four-CPU aarch64 boot with Linux 7.3.9 gave 265 distinct `node_` names and Epitaph gave 204. The 43 names outside `node_` matched. Three names occurred only on Epitaph, for UDP-Lite socket counts and input errors. The 64 names present only on Linux came from these sources.
+Run `server::metrics` on both kernels. To compare the two copies of `/tmp/metrics`, drop comments, labels and values and count each sample name once.
+
+```sh
+awk -F'[ {]' '/^[a-zA-Z_:]/ { print $1 }' /tmp/metrics | sort -u
+```
+
+On four aarch64 CPUs, Linux 7.3.9 gave 264 distinct `node_` names and Epitaph gave 245. All 43 names outside `node_` matched. No name occurred only on Epitaph. The 19 names present only on Linux came from these sources.
 
 | Metric prefix | Names | What the exporter lacks on Epitaph |
 | --- | ---: | --- |
-| `node_memory_` | 25 | Fields in `/proc/meminfo` including the anonymous and file breakdown of active and inactive pages, mapped and locked pages, huge pages, writeback and compressed swap |
-| `node_vmstat_` | 7 | `/proc/vmstat` counts of faults, paging, swap and OOM kills |
-| `node_pressure_` | 6 | Stall times in `/proc/pressure/{cpu,io,irq,memory}` |
-| `node_schedstat_` | 3 | Per-CPU running time, waiting time and timeslices in `/proc/schedstat` |
-| `node_kernel_hung_tasks_total` | 1 | The hung task detector's count in `/proc/sys/kernel/hung_task_detect_count` |
-| `node_softnet_` | 7 | Per-CPU receive processing and backlog statistics in `/proc/net/softnet_stat` |
-| `node_nf_conntrack_stat_` | 8 | Per-CPU connection tracking events in `/proc/net/stat/nf_conntrack`. The entry count and limit are available separately. |
-| `node_netstat_TcpExt_` | 7 | SYN cookies, out-of-order queuing, receive drops, SYN retransmissions and timeouts. `/proc/net/netstat` reports only listen overflows and drops for TCP. |
+| `node_memory_` | 9 | `Active`, `Inactive`, the anonymous and file parts of both, `Mapped`, `Mlocked` and `Unevictable`. These need page activity, map and lock counts for individual frames. |
+| `node_pressure_` | 6 | CPU, I/O, IRQ and memory stall times from `/proc/pressure` |
+| `node_schedstat_` | 3 | Per-CPU running time, waiting time and timeslices from `/proc/schedstat` |
+| `node_kernel_hung_tasks_total` | 1 | Hung task detections from `/proc/sys/kernel/hung_task_detect_count` |
 
-Some samples have names but no measurements. In `/proc/stat` the interrupt and context switch counts are fixed at zero and the running and blocked task counts at one and zero. All three load averages are zero. In `/proc/meminfo`, `Active`, `Inactive` and `SReclaimable` are zero, and `Committed_AS` is the amount of physical memory in use. In `/proc/diskstats`, merges, times and requests in flight are zero even on a busy disk.
+The comparison checks names. To check values, `user::vmstat` reserves memory and touches it, `user::cgroup_memory` provokes an OOM kill and the `diskstats` tests keep direct reads in flight on virtio-blk, SCSI and NVMe. `disk::write_bytes` dirties a file and cancels the write by truncation. `user::interrupts` checks timer and network activity. `user::ip_counters` sends IPv4 and IPv6 datagrams, `user::connections` forces a NAT collision, `user::socket_memory` queues and releases unread datagrams and `user::socket_filters` loses a SYN and checks the retransmission and timeout counts.
+
+`Committed_AS` adds up the private mappings that can be written to, except for those with `MAP_NORESERVE`, and the shared pages that exist. Linux also counts mappings that could be written to before and shared ones that nobody touched yet. `Percpu` covers each CPU's fixed block, also part of `VmallocUsed`. The heap has no separately reclaimable class. There is no swap, huge page pool, SYN cookie generation or TCP receive memory reservation, so those events stay at zero. The load averages, context switches and running and blocked task counts still need scheduler accounting.
+
+In the four-CPU `apps` boot, `htop`, `btop --force-utf`, `vmstat`, `iostat -x`, `sar -A 1 1`, `ss -s`, `nstat -az`, `free`, `numastat -m`, `lsof -p 1`, `iotop -b -n 1`, `pidstat -dru` and `atop -P CPU,DSK,MEM,NET 1 1` ran on both kernels. The interactive programs ran in a pseudoterminal. `iotop` can read the bytes in each thread's TASKSTATS record, but delay accounting is unavailable. Two commands worked only on Linux. `slabtop -o` needs per-cache object counts in `/proc/slabinfo`, and plain `numastat` needs the allocation counters in `/sys/devices/system/node/node0/numastat`.
 
 ### A disk test
 
