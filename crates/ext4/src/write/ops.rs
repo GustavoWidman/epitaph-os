@@ -98,6 +98,9 @@ impl<S: BlockSource> Filesystem<S> {
         }
         let ino = self.alloc_inode(dir, is_dir)?;
         let mut inode = self.fresh_inode(ino, file_type, node.perm, node.uid, node.gid, now)?;
+        if matches!(file_type, FileType::Regular | FileType::Directory) {
+            inode.flags |= parent.flags & 0xc4;
+        }
         self.start_with(&mut inode, node.xattrs, now)?;
         inode.links = 1;
         match node.kind {
@@ -189,10 +192,11 @@ impl<S: BlockSource> Filesystem<S> {
         if node.kind != NodeKind::Regular {
             return Err(Error::Invalid);
         }
-        self.directory(dir)?;
+        let parent = self.directory(dir)?;
         let ino = self.alloc_inode(dir, false)?;
         let mut inode =
             self.fresh_inode(ino, FileType::Regular, node.perm, node.uid, node.gid, now)?;
+        inode.flags |= parent.flags & 0xc4;
         self.start_with(&mut inode, node.xattrs, now)?;
         self.write_inode(&inode)?;
         self.orphan(ino)?;
@@ -444,6 +448,18 @@ impl<S: BlockSource> Filesystem<S> {
             self.write_inode(&to)?;
         }
         Ok(replaced)
+    }
+
+    /// Updates the user flags without changing the block map or directory format.
+    pub fn set_flags(&mut self, ino: u32, flags: u32, now: Time) -> Result<Inode, Error> {
+        self.state()?;
+        self.stamp(now)?;
+        let mut inode = self.load(ino)?;
+        const CHANGEABLE: u32 = 0xf4;
+        inode.flags = (inode.flags & !CHANGEABLE) | (flags & CHANGEABLE);
+        inode.ctime = now;
+        self.write_inode(&inode)?;
+        Ok(inode)
     }
 
     /// A read changes only the access time.
