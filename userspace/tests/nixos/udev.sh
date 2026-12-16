@@ -1,0 +1,26 @@
+# udev has gone through every device the kernel told it of, failed at none,
+# and has named the disk of the root and the network card.
+udevadm wait --settle --timeout=8 /dev/disk/by-label/epitaph-root \
+    || { echo "udev has not named the disk of the root"; exit 1; }
+journalctl -u systemd-udevd --no-pager | grep 'Failed to' && exit 1
+
+root=$(stat -c '%Hd:%Ld' /)
+for by in label/epitaph-root uuid partuuid path diskseq; do
+    for link in /dev/disk/by-$by /dev/disk/by-$by/*; do
+        [ -b "$link" ] && [ "$(stat -Lc '%Hr:%Lr' "$link")" = "$root" ] && continue 2
+    done
+    echo "nothing in /dev/disk/by-$by is the device $root"
+    ls -lR /dev/disk
+    exit 1
+done
+
+for card in /sys/class/net/*/device; do
+    name=$(basename "$(dirname "$card")")
+    udevadm info --query=property --path="/sys/class/net/$name" > /tmp/said
+    for line in "ID_NET_NAME_PATH=$name" ID_NET_DRIVER=virtio_net ID_BUS=pci; do
+        grep -qx "$line" /tmp/said || { cat /tmp/said; echo "no line $line"; exit 1; }
+    done
+done
+
+# One more event, asked for by writing to the disk's `uevent`.
+udevadm trigger --settle --action=change --name-match=/dev/disk/by-label/epitaph-root
