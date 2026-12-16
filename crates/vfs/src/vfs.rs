@@ -841,14 +841,18 @@ impl Vfs {
         }
         let walk = self.walk(caller);
         // What fails here fails again below, in the order errors have.
-        let ready = |from: &Parent, name| {
+        let ready = |from: &Parent, name, to: &Parent, new_name| {
             let moved = walk.step(&from.dir, name)?;
+            let there = walk.step(&to.dir, new_name);
+            if there.is_ok_and(|there| stays(&moved, &there, mode)) {
+                return Ok(());
+            }
             self.may_delete(caller.cred, &from.dir, &moved)?;
             moved.inode().ready_change(Change::Names)
         };
-        let _ = ready(&old, old_name);
+        let _ = ready(&old, old_name, &new, new_name);
         if mode == RenameMode::Exchange {
-            let _ = ready(&new, new_name);
+            let _ = ready(&new, new_name, &old, old_name);
         }
         let _namespace = self.namespace.lock();
         let source = walk.step(&old.dir, old_name)?;
@@ -1007,6 +1011,14 @@ fn new_node<'a>(
         uid,
         gid: stored_gid,
     })
+}
+
+/// Whether a rename in this `mode` leaves `moved` where it is, as `there` has
+/// the name it would get: it is spared, the same file, or of another kind.
+fn stays(moved: &Path, there: &Path, mode: RenameMode) -> bool {
+    mode.spares_target()
+        || same_inode(moved.inode(), there.inode())
+        || mode != RenameMode::Exchange && moved.is_dir() != there.is_dir()
 }
 
 /// Tells the [`inotify`] watches that `moved` went from one entry of a
