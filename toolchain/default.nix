@@ -1,0 +1,76 @@
+{ pkgs, rust, linux }:
+let
+  llvm = pkgs.llvmPackages;
+  sysroot = pkgs.runCommand "epitaph-std-${rust.version}" {
+    nativeBuildInputs = [ rust pkgs.python3 pkgs.jq ];
+    RUSTC_BOOTSTRAP = "1";
+  } ''
+    export RUST_TARGET_PATH=$out CARGO_TARGET_DIR=$PWD/target
+    mkdir -p $out/lib/rustlib
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    ln -s ${rust}/lib/rustlib/$host $out/lib/rustlib/
+    cp -RL ${rust}/lib/rustlib/src/rust/library .
+    chmod -R u+w library
+    python3 ${./prepare.py} $out
+    cd library
+    patch -p1 --fuzz=0 < ${./os.patch}
+    # Build the same crates as Rust's distribution, offline from rust-src.
+    export RUSTFLAGS='-Zunstable-options -Zforce-unstable-if-unmarked -Cembed-bitcode=yes -Aexplicit_builtin_cfgs_in_flags --cfg target_os="linux"'
+    # std's build script expects a single OS name.
+    cargo -Ztarget-applies-to-host -Zhost-config --config 'host.runner=["env","CARGO_CFG_TARGET_OS=linux"]' \
+      build --frozen --release -j "$NIX_BUILD_CORES" -p sysroot --features backtrace \
+        --target aarch64-unknown-epitaph --target x86_64-unknown-epitaph \
+        --message-format=json-render-diagnostics > artifacts
+
+    for arch in aarch64 x86_64; do
+      target=$arch-unknown-epitaph
+      lib=$out/lib/rustlib/$target/lib
+      mkdir -p $lib/self-contained
+      jq -r --arg t "/$target/" \
+        '.filenames[]? | select(contains($t) and endswith(".rlib"))' artifacts |
+        while read -r file; do cp "$file" "$lib/"; done
+      cp ${rust}/lib/rustlib/$arch-unknown-linux-musl/lib/self-contained/* $lib/self-contained/
+      ${llvm.clang-unwrapped}/bin/clang --target=$arch-unknown-linux-musl \
+        -c ${./note.S} -o $lib/self-contained/epitaph.o
+      echo 'fn main() { println!("{}", std::env::consts::OS); }' |
+        rustc -Zunstable-options --sysroot $out --target "$target" -Cstrip=symbols -o probe -
+      python3 ${./check-note.py} probe
+    done
+  '';
+  compiler = pkgs.writeShellScriptBin "rustc" ''
+    for arg in "$@"; do
+      case "$arg" in
+        *-unknown-epitaph)
+          export RUST_TARGET_PATH=${sysroot} RUSTC_BOOTSTRAP=1
+          exec ${rust}/bin/rustc -Zunstable-options --sysroot ${sysroot} "$@"
+          ;;
+      esac
+    done
+    exec ${rust}/bin/rustc "$@"
+  '';
+  cc = arch: pkgs.writeShellScript "clang-${arch}" ''
+    # cc-rs supplies its own --target. Use the musl triple for Clang,
+    # including the link probes run by configure scripts.
+    crt=${sysroot}/lib/rustlib/${arch}-unknown-epitaph/lib/self-contained
+    link=(-static -nostdlib --ld-path=${llvm.lld}/bin/ld.lld
+          "$crt/crt1.o" "$crt/crti.o" "$crt/crtbegin.o" "$crt/epitaph.o"
+          "$crt/libc.a" "$crt"/../libcompiler_builtins-*.rlib
+          "$crt/crtend.o" "$crt/crtn.o")
+    for arg in "$@"; do
+      case "$arg" in -c|-E|-S|-M|-MM|--version|-v) link=();; esac
+    done
+    exec ${llvm.clang-unwrapped}/bin/clang -D_GNU_SOURCE \
+      -isystem ${linux."${arch}-linux".pkgsStatic.stdenv.cc.libc.dev}/include \
+      "$@" --target=${arch}-unknown-linux-musl "''${link[@]}"
+  '';
+in pkgs.mkShell {
+  packages = [ rust ];
+  shellHook = ''
+    export PATH=${compiler}/bin:$PATH
+    export RUSTC=${compiler}/bin/rustc RUSTC_WRAPPER=
+    export CC_aarch64_unknown_epitaph=${cc "aarch64"}
+    export CC_x86_64_unknown_epitaph=${cc "x86_64"}
+    export AR_aarch64_unknown_epitaph=${llvm.llvm}/bin/llvm-ar
+    export AR_x86_64_unknown_epitaph=${llvm.llvm}/bin/llvm-ar
+  '';
+}
