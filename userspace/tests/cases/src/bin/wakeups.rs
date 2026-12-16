@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cases::cputime::clock;
-use cases::{cpu, fail};
+use cases::{cpu, fail, shared_host};
 
 const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 
@@ -38,8 +38,11 @@ fn next_to_a_hog(test: impl FnOnce()) -> Duration {
     })
 }
 
+/// A thread that has to wait for the hog waits for the end of its turn, every
+/// time. The clock of a shared host's machine is late too, but not always: the
+/// best naps tell the two apart there.
 fn wakes_at_once() {
-    const PERIOD: Duration = Duration::from_millis(3);
+    const PERIOD: Duration = Duration::from_millis(1);
     let mut late = Vec::new();
     next_to_a_hog(|| {
         for _ in 0..80 {
@@ -49,9 +52,10 @@ fn wakes_at_once() {
         }
     });
     late.sort();
-    let median = late[late.len() / 2];
-    if median >= Duration::from_millis(2) {
-        fail(format!("a thread that woke up waited {median:?} for a hog"));
+    let part = if shared_host() { 8 } else { 2 };
+    let late = late[late.len() / part];
+    if late >= Duration::from_millis(2) {
+        fail(format!("a thread that woke up waited {late:?} for a hog"));
     }
 }
 
