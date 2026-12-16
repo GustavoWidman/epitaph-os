@@ -1268,15 +1268,9 @@ impl<'a> Batch<'a> {
         }
         let names = &self.table(table).set_names;
         // Most often the number after all those that there are.
-        let near = names.len().saturating_sub(64);
-        for number in (0..64).chain(near..=names.len()) {
-            let digits = format!("{number}");
-            let name = [&name[..at], digits.as_bytes(), &name[at + 2..]].concat();
-            if !names.contains_key(&name[..]) {
-                return Ok(name.into());
-            }
-        }
-        for number in 0..=names.len() {
+        let first = names.len().min(64);
+        let near = names.len().saturating_sub(64).max(first);
+        for number in (0..first).chain(near..=names.len()).chain(first..near) {
             let digits = format!("{number}");
             let name = [&name[..at], digits.as_bytes(), &name[at + 2..]].concat();
             if !names.contains_key(&name[..]) {

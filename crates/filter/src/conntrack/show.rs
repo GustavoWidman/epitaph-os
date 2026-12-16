@@ -12,7 +12,7 @@ use net::{wire::protocol, Instant};
 use super::netlink::seconds;
 use super::{
     settings::Setting,
-    status, tcp,
+    status,
     tuple::{self, Tuple},
     Conn, Space,
 };
@@ -38,7 +38,7 @@ fn line(out: &mut String, conn: &Conn, now: Instant, counted: bool) -> core::fmt
     write!(out, "{family:<8} {number} {:<8} {proto} ", name(proto))?;
     write!(out, "{} ", seconds(conn.left(now)))?;
     if proto == protocol::TCP {
-        write!(out, "{} ", state_name(conn.tcp.lock().state))?;
+        write!(out, "{} ", conn.tcp.lock().state.name())?;
     }
     for reply in [false, true] {
         ends(out, conn.tuple(reply))?;
@@ -102,21 +102,5 @@ fn name(proto: u8) -> &'static str {
         tuple::UDP_LITE => "udplite",
         tuple::GRE => "gre",
         _ => "unknown",
-    }
-}
-
-fn state_name(state: tcp::State) -> &'static str {
-    use tcp::State::*;
-    match state {
-        None => "NONE",
-        SynSent => "SYN_SENT",
-        SynReceived => "SYN_RECV",
-        Established => "ESTABLISHED",
-        FinWait => "FIN_WAIT",
-        CloseWait => "CLOSE_WAIT",
-        LastAck => "LAST_ACK",
-        TimeWait => "TIME_WAIT",
-        Close => "CLOSE",
-        SynSentBoth => "SYN_SENT2",
     }
 }
