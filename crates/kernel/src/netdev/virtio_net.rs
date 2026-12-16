@@ -33,11 +33,11 @@ use core::{
     time::Duration,
 };
 
+use buffer::{Buffer, Bytes};
 use net::{
     bytes::Checksum,
     vnet,
     wire::ethernet::{self, Mac},
-    Bytes,
 };
 use spin::Once;
 use virtio::{fill_indirect, Descriptor, Segment};
@@ -126,7 +126,7 @@ const VLAN_TAG: usize = 4;
 
 /// A frame a receive buffer started, waiting for the rest of its buffers.
 struct Merge {
-    frame: Vec<u8>,
+    frame: Buffer,
     /// Buffers still to come.
     left: u16,
     offload: vnet::Header,
@@ -135,7 +135,7 @@ struct Merge {
 struct Rx {
     queue: Queue,
     /// The buffer of each descriptor chain the device holds, by head.
-    buffers: Vec<Option<Vec<u8>>>,
+    buffers: Vec<Option<Buffer>>,
     /// How many of them there are to be: more once a burst took half.
     wanted: u16,
     merge: Option<Merge>,
@@ -391,10 +391,8 @@ impl Net {
 
     /// A buffer for the device to receive into; `None` without memory for
     /// one in a single piece.
-    fn receive_buffer(&self) -> Option<Vec<u8>> {
-        let mut buffer = Vec::new();
-        buffer.try_reserve_exact(self.buffer_size).ok()?;
-        buffer.resize(self.buffer_size, 0);
+    fn receive_buffer(&self) -> Option<Buffer> {
+        let buffer = Buffer::try_new(self.buffer_size)?;
         (!mm::is_scattered(&buffer)).then_some(buffer)
     }
 
@@ -403,12 +401,12 @@ impl Net {
     fn refill(&self, rx: &mut Rx) -> bool {
         let mut added = false;
         while rx.held() < rx.wanted {
-            let Some(buffer) = self.receive_buffer() else {
+            let Some(mut buffer) = self.receive_buffer() else {
                 break;
             };
             let segment = Segment {
-                addr: bus_address(buffer.as_ptr()),
-                len: buffer.len() as u32,
+                addr: bus_address(buffer.end()),
+                len: buffer.room() as u32,
                 device_writes: true,
             };
             let Some(head) = rx.queue.ring.add(&[segment]) else {
@@ -430,12 +428,19 @@ impl Net {
             return self.count(Count::ReceiveError);
         };
         let len = len as usize;
-        if len > buffer.len() {
+        if len > buffer.room() {
             rx.merge = None;
             return self.count(Count::ReceiveError);
         }
+        // SAFETY: the device says that it wrote that many bytes, and it is
+        // trusted with all of memory.
+        unsafe { buffer.wrote(len) };
         if let Some(merge) = &mut rx.merge {
-            merge.frame.extend_from_slice(&buffer[..len]);
+            if buffer.len() > merge.frame.room() {
+                rx.merge = None;
+                return self.count(Count::ReceiveError);
+            }
+            merge.frame.extend(&buffer);
             merge.left -= 1;
             if merge.left > 0 {
                 return;
@@ -444,7 +449,7 @@ impl Net {
             if merge.frame.len() > self.max_frame {
                 return self.count(Count::ReceiveError);
             }
-            frames.push((Bytes::from_vec(merge.frame), merge.offload));
+            frames.push((merge.frame.freeze(), merge.offload));
             return;
         }
         if len < NET_HEADER + ethernet::HEADER {
@@ -465,8 +470,8 @@ impl Net {
             return self.count(Count::ReceiveError);
         }
         if buffers > 1 {
-            let mut frame = Vec::with_capacity(usize::from(buffers) * self.buffer_size);
-            frame.extend_from_slice(&buffer[NET_HEADER..len]);
+            let mut frame = Buffer::new(usize::from(buffers) * self.buffer_size);
+            frame.extend(&buffer[NET_HEADER..]);
             rx.merge = Some(Merge {
                 frame,
                 left: buffers - 1,
@@ -477,8 +482,9 @@ impl Net {
         if len - NET_HEADER > self.max_frame {
             return self.count(Count::ReceiveError);
         }
-        buffer.truncate(len);
-        frames.push((Bytes::from_vec(buffer).slice(NET_HEADER..len), offload));
+        let mut frame = buffer.freeze();
+        frame.advance(NET_HEADER);
+        frames.push((frame, offload));
     }
 
     /// Takes up to `budget` frames off the receive queue of `pair` and
