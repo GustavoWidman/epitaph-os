@@ -274,9 +274,9 @@ add each kind of test.
 - **the firewall reads ip and nothing else.** rules for frames on a bridge, arp and single
   devices are refused, and so are flowtables, ipset and the `recent` match. `docs/architecture.md`
   has the whole list.
-- **ext4 writes need 4 KiB blocks.** a filesystem with smaller blocks mounts read-only, and
-  quota, `meta_bg`, encryption, verity and casefold are refused. the journal runs in ordered mode
-  only.
+- **ext4 runs its journal in ordered mode only.** it reads and writes 1, 2 and 4 KiB blocks
+  on disks whose logical sectors fit them. quota, `meta_bg`, encryption, verity and casefold
+  are refused.
 - **a binary runs only on its own architecture.** both personalities are compiled into every
   kernel, but an aarch64 elf on x86_64 gets `ENOEXEC`, since nothing translates the
   instructions yet.
