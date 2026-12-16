@@ -76,10 +76,10 @@ impl Cache {
         self.text.iter().any(|t| t.align(host))
     }
 
-    pub(crate) fn guest_pc(&self, host: u64) -> Option<(u64, bool)> {
+    pub(crate) fn guest_pc(&self, host: u64) -> Option<(u64, &Unit)> {
         self.text
             .iter()
-            .find_map(|t| t.guest_pc(host).map(|pc| (pc, t.unit.native_flags)))
+            .find_map(|t| t.guest_pc(host).map(|pc| (pc, &t.unit)))
     }
 
     pub(crate) fn enter(&self, index: usize, state: &mut State, arena: &mut Arena) -> Exit {
@@ -168,7 +168,12 @@ mod tests {
         assert_eq!(text.unit.alignment.len(), 2);
         for (&(offset, _), pc) in text.unit.alignment.iter().zip([0, 3]) {
             let host = text.entry() + offset - text.unit.entry;
-            assert_eq!(cache.guest_pc(host as u64), Some((pc, true)));
+            assert_eq!(
+                cache
+                    .guest_pc(host as u64)
+                    .map(|(pc, u)| (pc, u.native_flags)),
+                Some((pc, true))
+            );
             assert!(cache.align(host as u64));
         }
         let mut buffer = [0u8; 9];

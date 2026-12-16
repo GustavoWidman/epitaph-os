@@ -32,6 +32,9 @@ pub struct Unit {
     /// The Arm signal frame holds inverted x86 carry in PSTATE and
     /// parity and auxiliary operands in X27 and X28.
     pub native_flags: bool,
+    /// Additional guest slots cached in R10 and R11 inside this unit.
+    /// Their identities can change only at external links.
+    pub locals: [Option<u8>; 2],
     /// Trap and division exits in the order of their return tokens.
     pub stops: Vec<Exit>,
 }
@@ -180,6 +183,24 @@ mod tests {
         assert_eq!(cmp.writes.len(), 1);
         assert_eq!(cmp.writes[0].0, Z);
         assert_eq!(nodes[0].targets, [4, 0]);
+    }
+
+    #[test]
+    fn unit_locals_never_alias_fixed_registers() {
+        // ADD X4,X4,X5; ADD X5,X4,X5; ADD X0,X0,X4; SVC #0.
+        let bytes = [0x8b050084u32, 0x8b050085, 0x8b040000, 0xd4000001]
+            .map(u32::to_le_bytes)
+            .concat();
+        let u = unit(Arm, X86, Features::default(), 0, 0, |pc| {
+            bytes.get(pc as usize..)
+        })
+        .unwrap();
+        assert!(u.locals.contains(&Some(4)));
+        for &(g, h) in crate::registers(X86) {
+            assert!(!u.locals.contains(&Some(g)));
+            assert!(!matches!(h, 10 | 11));
+        }
+        assert!(u.entry < u.text.sites[0].offset);
     }
 
     #[test]

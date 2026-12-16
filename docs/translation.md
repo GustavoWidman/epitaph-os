@@ -66,10 +66,14 @@ X8, X16, X14 and X15.
 | R8, R9, R10, R11 | X14, X15, X16, X17 |
 | R12, R13, R14, R15 | X19, X20, X21, X22 |
 
-On x86_64, RDI holds the state pointer, R15 the base of the host return records (with the lookup pointer at offset zero) and RSP
-the host stack. The Arm Linux system call number X8 is in R12. The
+On x86_64, RDI holds the state pointer and RSP the host stack. R15
+points to the base of the host return records with the lookup pointer
+at offset zero. The Arm Linux system call number X8 is in R12. The
 first four arguments are in R9, RBP, R8 and RBX. X4 and X5 are in
-`State.r[4]` and `State.r[5]`.
+`State.r[4]` and `State.r[5]` at a system call. Inside a unit R10 and
+R11 can cache two additional general registers. The unit records their
+guest numbers for fault recovery and spills them before any external
+jump, return or trap. Internal jumps skip the loads at unit entry.
 
 | Guest aarch64 | Host x86_64 |
 | --- | --- |

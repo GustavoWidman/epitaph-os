@@ -7,18 +7,80 @@ use crate::{registers, Arch};
 use alloc::vec::Vec;
 
 #[derive(Default)]
-pub(super) struct X86(Vec<u8>, Option<usize>);
+pub(super) struct X86(Vec<u8>, Option<usize>, [Option<u8>; 2]);
 
 impl X86 {
+    pub(super) fn new(nodes: &[super::Node]) -> Self {
+        use crate::ir::Value;
+        let mut counts = [0usize; 32];
+        for node in nodes {
+            // Call continuations can re-enter after another unit has
+            // reused the locals. Wide arithmetic needs RDX and atomics
+            // also need RSI, which normally hold the temporaries.
+            if matches!(node.exit, crate::Exit::Call(_)) {
+                return Self::default();
+            }
+            for i in &node.instructions {
+                let mut read = |v| {
+                    if let Value::Reg(r @ 0..=31) = v {
+                        counts[r as usize] += 1
+                    }
+                };
+                for s in i.steps.iter().filter(|s| s.live) {
+                    if matches!(
+                        s.op,
+                        Op::Atomic(..) | Op::ComparePair | Op::Compute(High | SignedHigh | Div)
+                    ) {
+                        return Self::default();
+                    }
+                    for v in s.args {
+                        read(v)
+                    }
+                }
+                for &(r, v) in &i.writes {
+                    read(Value::Reg(r));
+                    read(v)
+                }
+                if let Some(op) = i.arithmetic.filter(|a| a.live != 0) {
+                    for v in op.args {
+                        read(v)
+                    }
+                    if let Some(r) = op.dst {
+                        read(Value::Reg(r))
+                    }
+                }
+            }
+        }
+        for &(slot, _) in registers(Arch::X86) {
+            counts[slot as usize] = 0;
+        }
+        let mut x = Self::default();
+        for slot in &mut x.2 {
+            let (r, &score) = counts.iter().enumerate().max_by_key(|&(_, n)| n).unwrap();
+            if score < 4 {
+                break;
+            }
+            *slot = Some(r as u8);
+            counts[r] = 0;
+        }
+        x
+    }
     fn bytes(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes)
     }
     fn reg(&self, from: Place) -> Option<u8> {
         match from {
             Place::Register(r) => Some(r),
-            Place::State(g) if self.1.is_some() => {
-                registers(Arch::X86).iter().find(|p| p.0 == g).map(|p| p.1)
-            }
+            Place::State(g) if self.1.is_some() => registers(Arch::X86)
+                .iter()
+                .find(|p| p.0 == g)
+                .map(|p| p.1)
+                .or_else(|| {
+                    self.2
+                        .iter()
+                        .position(|r| *r == Some(g))
+                        .map(|i| 10 + i as u8)
+                }),
             _ => None,
         }
     }
@@ -81,8 +143,24 @@ impl X86 {
     }
 }
 impl Machine for X86 {
+    fn cache(&mut self, load: bool) {
+        for (n, r) in self.2.into_iter().enumerate() {
+            if let Some(r) = r {
+                self.raw_memory(
+                    if load { 0x8b } else { 0x89 },
+                    10 + n as u8,
+                    Place::State(r),
+                );
+            }
+        }
+    }
+    fn locals(&self) -> [Option<u8>; 2] {
+        self.2
+    }
     fn temps(&self) -> &'static [u8] {
-        if self.1.is_some() {
+        if self.2[0].is_some() {
+            &[2, 6]
+        } else if self.1.is_some() {
             &[10, 11]
         } else {
             &[8, 9, 10, 11]

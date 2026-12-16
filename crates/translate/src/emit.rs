@@ -88,6 +88,10 @@ trait Machine {
     fn jump(&mut self, conditional: bool) -> usize;
     fn patch(&mut self, at: usize, to: usize);
     fn enter(&mut self);
+    fn cache(&mut self, _load: bool) {}
+    fn locals(&self) -> [Option<u8>; 2] {
+        [None; 2]
+    }
     fn indirect(&mut self);
     fn call(&mut self, next: u64) -> usize;
     fn matched_return(&mut self);
@@ -171,6 +175,7 @@ fn body<M: Machine>(
                     m.write(Place::State(r));
                 }
                 m.frame(size, false);
+                m.cache(false);
                 m.leave(0);
                 let next = m.code().len();
                 m.patch(skip, next);
@@ -207,7 +212,7 @@ pub(super) fn unit(
 ) -> Unit {
     match host {
         Arch::Arm => graph(arm::Arm::new(native), features, base, nodes, native),
-        Arch::X86 => graph(x86::X86::default(), features, base, nodes, native),
+        Arch::X86 => graph(x86::X86::new(nodes), features, base, nodes, native),
     }
 }
 
@@ -221,6 +226,7 @@ fn graph<M: Machine>(
     let mut sites = Vec::new();
     m.enter();
     let entry = m.code().len();
+    m.cache(true);
     let mut labels = Vec::new();
     let mut branches = Vec::new();
     let mut links = Vec::new();
@@ -256,6 +262,7 @@ fn graph<M: Machine>(
                 branches.push((m.jump(false), first));
             }
         } else {
+            m.cache(false);
             let token = match node.exit {
                 Exit::Trap | Exit::Divide(_) => {
                     stops.push(node.exit);
@@ -278,6 +285,7 @@ fn graph<M: Machine>(
         } else {
             let offset = m.code().len();
             m.patch(at, offset);
+            m.cache(false);
             links.push(Link {
                 offset: m.jump(false),
                 target,
@@ -291,6 +299,7 @@ fn graph<M: Machine>(
     Unit {
         alignment,
         native_flags,
+        locals: m.locals(),
         text: Block {
             code: core::mem::take(m.code()),
             sites,
