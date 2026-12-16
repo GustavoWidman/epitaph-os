@@ -21,7 +21,49 @@ const SOL_SOCKET: u64 = 1;
 const SO_PEERPIDFD: u64 = 77;
 const SI_QUEUE: i32 = -1;
 
+fn information() {
+    const EXIT: u64 = 8;
+    const SUPPORTED: u64 = 32;
+    let (child, hold) = held(37);
+    let fd = open(child);
+    let ask = |size, address| {
+        call(
+            Sys::ioctl,
+            [fd as u64, 0xc000_ff0bu64 | (size << 16), address],
+        )
+    };
+    let mut info = [0u64; 11];
+    let ptr = info.as_mut_ptr() as u64;
+    expect(ask(80u64, 0), Err(EINVAL), "null information");
+    expect(ask(56u64, ptr), Err(ENOTTY), "short information");
+    info[0] = EXIT | SUPPORTED | (1 << 60);
+    info[10] = 42;
+    expect(ask(88u64, ptr), Ok(0), "extended information");
+    assert_eq!(info[0], 7 | SUPPORTED);
+    assert_ne!(info[1], 0);
+    assert_eq!(info[2], child as u64 * 0x1_0000_0001);
+    assert_eq!(info[3], u64::from(std::process::id()));
+    assert_eq!(&info[4..8], &[0; 4]);
+    assert_eq!(info[9] & 47, 47);
+    assert_eq!(info[10], 0);
+    close(hold);
+    expect(poll(fd, POLLIN, PATIENCE), POLLIN, "zombie");
+    info[0] = EXIT;
+    expect(ask(64u64, ptr), Ok(0), "first ABI version");
+    assert_eq!(info[0] & EXIT, 0);
+    assert_eq!(info[7] >> 32, 0);
+    sys::wait(child);
+    info[0] = 0;
+    expect(ask(80u64, ptr), Err(ESRCH), "reaped without exit request");
+    info[0] = EXIT;
+    expect(ask(80u64, ptr), Ok(0), "exit after reap");
+    assert_eq!(info[0], 4 | EXIT);
+    assert_eq!(info[7] >> 32, 37 << 8);
+    close(fd);
+}
+
 fn main() {
+    information();
     exits();
     isolated(process_signals);
     threads();

@@ -196,6 +196,30 @@ pod! {
 }
 
 pod! {
+    /// The version of `struct pidfd_info` with a supported mask.
+    pub struct PidfdInfo {
+        pub mask: u64,
+        pub cgroupid: u64,
+        pub pid: u32,
+        pub tgid: u32,
+        pub ppid: u32,
+        pub ruid: u32,
+        pub rgid: u32,
+        pub euid: u32,
+        pub egid: u32,
+        pub suid: u32,
+        pub sgid: u32,
+        pub fsuid: u32,
+        pub fsgid: u32,
+        pub exit_code: u32,
+        pub coredump_mask: u32,
+        pub coredump_signal: u32,
+        pub supported_mask: u64,
+    }
+    size = 80;
+}
+
+pod! {
     /// The older terminal settings passed to `TCGETA`.
     pub struct Termio {
         pub flags: [u16; 4],

@@ -63,6 +63,10 @@ const KERNFS: i32 = 0xfe;
 /// it can have.
 const INO_STRIDE: u64 = 64;
 
+pub fn inode_number(group: Id) -> u64 {
+    group * INO_STRIDE
+}
+
 struct Filesystem {
     dev: Dev,
     root: Arc<Dir>,
@@ -293,7 +297,7 @@ impl Inode for Dir {
     fn handle(&self) -> Option<Handle> {
         Some(Handle {
             kind: KERNFS,
-            bytes: (self.id * INO_STRIDE).to_ne_bytes().to_vec(),
+            bytes: inode_number(self.id).to_ne_bytes().to_vec(),
         })
     }
 
@@ -303,7 +307,7 @@ impl Inode for Dir {
     }
 
     fn metadata(&self) -> Metadata {
-        let ino = self.id * INO_STRIDE;
+        let ino = inode_number(self.id);
         Metadata {
             nlink: 2 + self.children.load(Ordering::Relaxed),
             ..self
@@ -417,7 +421,7 @@ impl Inode for Dir {
         for (id, name) in children {
             let next = INO_STRIDE + id;
             let entry = DirEntry {
-                ino: id * INO_STRIDE,
+                ino: inode_number(id),
                 file_type: FileType::Directory,
                 name: &name,
                 next,
@@ -460,7 +464,7 @@ struct Node {
 
 impl Node {
     fn ino(&self) -> u64 {
-        self.group * INO_STRIDE + self.file as u64 + 1
+        inode_number(self.group) + self.file as u64 + 1
     }
 }
 

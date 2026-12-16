@@ -210,8 +210,8 @@ userfaultfd06 userfaultfd07
 fcntl38 fcntl38_64 fcntl39 fcntl39_64
 # acct returns ENOSYS.
 acct01 acct02
-# PIDFD_GET_INFO returns ENOTTY.
-ioctl_pidfd02 ioctl_pidfd03 ioctl_pidfd04 ioctl_pidfd05 ioctl_pidfd06
+# PIDFD_GET_INFO returns EREMOTE as in Linux 7.0. LTP expects ESRCH before 6.18.14.
+ioctl_pidfd06
 # KEYCTL_DH_COMPUTE returns EOPNOTSUPP.
 keyctl25 keyctl26 keyctl27 keyctl28
 # MREMAP_DONTUNMAP returns EINVAL.
