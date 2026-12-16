@@ -434,8 +434,10 @@ fn checked_division_preserves_inputs_until_the_quotient_fits() {
             unreachable!()
         };
         let i = cache.insert(0, u).unwrap();
-        let mut state = State::default();
-        state.flags = [1, 0, 1, 1, 0, 1, 0];
+        let mut state = State {
+            flags: [1, 0, 1, 1, 0, 1, 0],
+            ..State::default()
+        };
         state.r[..3].copy_from_slice(&[lo, divisor, hi]);
         let mut expected = state.clone();
         expected.divisor = divisor;

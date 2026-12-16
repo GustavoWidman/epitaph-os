@@ -304,11 +304,22 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                                 Command::new("cargo")
                                     .current_dir(&dir)
                                     .env("RUSTFLAGS", "-C relocation-model=static")
-                                    .args(["build", "--release", "--target", triple,
-                                        "--example", "json", "--features", "serde_json"]),
+                                    .args([
+                                        "build",
+                                        "--release",
+                                        "--target",
+                                        triple,
+                                        "--example",
+                                        "json",
+                                        "--features",
+                                        "serde_json",
+                                    ]),
                                 "build the JSON parser",
                             )?;
-                            let json = dir.join("target").join(triple).join("release/examples/json");
+                            let json = dir
+                                .join("target")
+                                .join(triple)
+                                .join("release/examples/json");
                             programs.push((format!("json-{}", arch.as_str()), json));
                         }
                         let names: std::collections::BTreeSet<_> = request
