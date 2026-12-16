@@ -616,17 +616,13 @@ impl Request {
         }
     }
 
-    /// Goes on with a request that [`Request::seize`] took and the caller
-    /// changed.
+    /// Has a request go on that [`Request::seize`] took and the caller
+    /// changed. Its thread does so later, also if that is the caller, which is
+    /// amid another request and acts with the credentials of that one.
     pub(super) fn resume(self: &Arc<Self>, mut body: Body) {
         self.unwatch(&mut body);
-        match Arc::ptr_eq(&sched::current(), &self.owner) {
-            true => self.go_on(body, None),
-            false => {
-                *self.body.lock() = Some(body);
-                self.clone().leave();
-            }
-        }
+        *self.body.lock() = Some(body);
+        self.clone().leave();
     }
 }
 
