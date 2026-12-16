@@ -379,6 +379,15 @@ pub const WHITEOUT_DEV: Dev = Dev::new(0, 0);
 pub trait Inode: Any + Send + Sync {
     fn metadata(&self) -> Metadata;
 
+    /// The flags visible to FS_IOC_GETFLAGS, if the inode supports them.
+    fn file_flags(&self) -> Option<u32> {
+        None
+    }
+
+    fn set_file_flags(&self, _flags: u32) -> Result<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
     /// Records a read through a mount that updates access times.
     fn accessed(&self) {}
 

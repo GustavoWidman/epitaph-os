@@ -2777,12 +2777,42 @@ impl Inode for Node {
         self.dir().is_ok().then_some(&self.known)
     }
 
+    fn file_flags(&self) -> Option<u32> {
+        let raw = self.raw.lock();
+        matches!(
+            raw.file_type(),
+            ext4::FileType::Regular | ext4::FileType::Directory
+        )
+        .then_some(raw.flags & 0x1008_1fff)
+    }
+
+    fn set_file_flags(&self, flags: u32) -> vfs::Result<()> {
+        self.shared.writable()?;
+        let _io = self.alone();
+        let mut fs = self.shared.fs.write();
+        let old = self.raw.lock().flags;
+        let changeable = vfs::flags::COMMON | vfs::flags::COMPRESSED;
+        if flags & !changeable & !old != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if old & flags & vfs::flags::IMMUTABLE != 0 && (old ^ flags) & changeable != 0 {
+            return Err(Errno::EPERM);
+        }
+        let raw = fs.set_flags(self.ino, flags, now()).map_err(report)?;
+        self.changed(&fs, raw, false);
+        drop(fs);
+        self.shared.after_change();
+        Ok(())
+    }
+
     fn accessed(&self) {
         let now = now();
         let written = *self.mtime.lock();
         {
             let raw = self.raw.lock();
-            if raw.flags & 0x90 != 0 || raw.file_type() != ext4::FileType::Regular {
+            if raw.flags & (vfs::flags::IMMUTABLE | vfs::flags::NOATIME) != 0
+                || raw.file_type() != ext4::FileType::Regular
+            {
                 return;
             }
             if raw.atime > written.unwrap_or(raw.mtime).max(raw.ctime)
@@ -2856,6 +2886,9 @@ impl Inode for Node {
 
     fn setattr(&self, attr: &SetAttr) -> vfs::Result<()> {
         self.shared.writable()?;
+        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
+            return Err(Errno::EPERM);
+        }
         let rights = self.known().filter(|_| attr.changes_rights());
         let _rights = rights.map(Known::changing_rights);
         let now = now();
@@ -2967,6 +3000,9 @@ impl Inode for Node {
         len: usize,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> vfs::Result<usize>,
     ) -> vfs::Result<(usize, u64)> {
+        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
+            return Err(Errno::EPERM);
+        }
         self.data()?;
         self.shared.writable()?;
         if !sched::may_wait() && (self.raw.lock().is_inline() || self.shared.throttles()) {
@@ -3122,6 +3158,9 @@ impl Inode for Node {
         len: usize,
         fill: &mut dyn FnMut(&mut [u8]) -> vfs::Result<()>,
     ) -> vfs::Result<Option<Box<dyn DirectIo>>> {
+        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
+            return Err(Errno::EPERM);
+        }
         self.data()?;
         self.shared.writable()?;
         let Some(end) = offset.checked_add(len as u64) else {
@@ -3166,6 +3205,9 @@ impl Inode for Node {
     /// whole pages, or that meets pages the cache holds, goes through the
     /// cache and is written back before it returns.
     fn write_direct(&self, at: WriteAt, buf: &[u8]) -> vfs::Result<(usize, u64)> {
+        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
+            return Err(Errno::EPERM);
+        }
         self.data()?;
         self.shared.writable()?;
         if let WriteAt::Offset(offset) = at {
@@ -3345,6 +3387,9 @@ impl Inode for Node {
     }
 
     fn page_mkwrite(&self, index: u64) -> vfs::Result<()> {
+        if self.raw.lock().flags & vfs::flags::IMMUTABLE != 0 {
+            return Err(Errno::EPERM);
+        }
         self.data()?;
         self.shared.writable()?;
         self.shared.throttle(self);

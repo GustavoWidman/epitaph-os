@@ -163,6 +163,9 @@ impl Path {
         if stored && access.contains(Access::WRITE) && self.read_only() {
             return Err(Errno::EROFS);
         }
+        if access.contains(Access::WRITE) && self.has_flag(crate::flags::IMMUTABLE) {
+            return Err(Errno::EPERM);
+        }
         if access.contains(Access::WRITE) && (meta.lacks_owner() || self.inode().withholds(access))
         {
             return Err(Errno::EACCES);

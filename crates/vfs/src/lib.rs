@@ -25,6 +25,7 @@ mod cpus;
 mod dentry;
 mod fdtable;
 mod file;
+pub mod flags;
 mod hold;
 mod idmap;
 mod initramfs;

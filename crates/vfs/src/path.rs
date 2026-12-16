@@ -416,6 +416,9 @@ impl Path {
 
     /// Changes attributes of the file, and tells of it.
     pub(crate) fn change(&self, attr: &SetAttr) -> Result<()> {
+        if attr.size.is_none() && self.has_flag(crate::flags::PROTECTED) {
+            return Err(Errno::EPERM);
+        }
         self.inode().setattr(attr)?;
         if let Some(event) = event_of(attr) {
             self.tell(event);
@@ -539,6 +542,9 @@ impl Path {
     /// Sets the size of a regular file.
     pub(crate) fn resize(&self, size: i64) -> Result<()> {
         let size = u64::try_from(size).map_err(|_| Errno::EINVAL)?;
+        if self.has_flag(crate::flags::APPEND) {
+            return Err(Errno::EPERM);
+        }
         self.change(&SetAttr {
             size: Some(size),
             ..SetAttr::default()
