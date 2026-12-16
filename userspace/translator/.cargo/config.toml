@@ -6,4 +6,7 @@ linker = "rust-lld"
 
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
-rustflags = ["-C", "link-arg=--image-base=0xc0000000"]
+rustflags = [
+    "-C", "link-arg=--image-base=0x7ff000000000",
+    "-C", "link-arg=-Tstatic-arm.ld",
+]

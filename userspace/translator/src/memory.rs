@@ -6,6 +6,7 @@ use abi::Sysno;
 use std::ffi::{c_int, c_long, c_void};
 use std::io::{Error, Result};
 use std::ptr;
+use std::rc::Rc;
 use translate::{State, Unit, LIMIT};
 
 pub(crate) const PAGE: u64 = 4096;
@@ -241,22 +242,96 @@ impl Drop for Arena {
     }
 }
 
+// Any pair of instructions in this reservation is in range of B or BL.
+// Page boundaries keep a patch from making a neighboring unit writable.
+const CODE_SIZE: u64 = 128 << 20;
+const HIGH_CODE: u64 = LIMIT - (32 << 30);
+
+struct Reservation(u64);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        release(self.0, CODE_SIZE)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CodePool {
+    region: Option<Rc<Reservation>>,
+    used: u64,
+}
+
+impl CodePool {
+    pub(crate) fn reserve() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        let candidates = &[LIMIT, HIGH_CODE];
+        #[cfg(target_arch = "x86_64")]
+        let candidates = &[HIGH_CODE];
+        let region = candidates
+            .iter()
+            .copied()
+            .find(|&base| reserve(base, CODE_SIZE, 0).is_ok())
+            .map(|base| Rc::new(Reservation(base)));
+        Self { region, used: 0 }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if let Some(region) = &self.region {
+            // All stale entries must be gone before pages can be reused.
+            assert_eq!(Rc::strong_count(region), 1);
+        }
+        self.used = 0;
+    }
+
+    fn pages(&mut self, len: usize) -> Result<Option<(u64, Rc<Reservation>)>> {
+        let Some(region) = &self.region else {
+            return Ok(None);
+        };
+        // The Linux runtime and test kernels use 4 KiB pages. Native
+        // Apple Silicon tests need independent 16 KiB protection units.
+        let page = if cfg!(target_os = "macos") {
+            16384
+        } else {
+            PAGE
+        };
+        let len = (len as u64).next_multiple_of(page);
+        if len > CODE_SIZE - self.used {
+            return Ok(None);
+        }
+        let start = region.0 + self.used;
+        protect(start, len, READ | WRITE)?;
+        self.used += len;
+        Ok(Some((start, Rc::clone(region))))
+    }
+}
+
 /// Published text has no writable alias. Only the dispatcher patches it.
 pub(crate) struct Text {
     addr: *mut c_void,
     len: usize,
     pub(crate) unit: Unit,
+    region: Option<Rc<Reservation>>,
 }
 impl Text {
-    pub(crate) fn new(unit: Unit) -> Result<Self> {
+    pub(crate) fn new(unit: Unit, pool: &mut CodePool) -> Result<Self> {
         let len = unit.text.code.len();
-        // SAFETY: Anonymous, non-fixed allocation. The exclusive mapping
-        // is writable for len bytes until mprotect below.
-        let addr = unsafe { mmap(ptr::null_mut(), len, READ | WRITE, PRIVATE | ANON, -1, 0) };
-        if addr == FAILED {
-            return Err(Error::last_os_error());
-        }
-        let text = Self { addr, len, unit };
+        let (addr, region) = if let Some((start, reservation)) = pool.pages(len)? {
+            (start as *mut c_void, Some(reservation))
+        } else {
+            // SAFETY: If the reservation is unavailable or full, only
+            // a fresh non-fixed allocation can be used for this unit.
+            let addr = unsafe { mmap(ptr::null_mut(), len, READ | WRITE, PRIVATE | ANON, -1, 0) };
+            if addr == FAILED {
+                return Err(Error::last_os_error());
+            }
+            (addr, None)
+        };
+        let text = Self {
+            addr,
+            len,
+            unit,
+            region,
+        };
         // SAFETY: Distinct allocations of the same length.
         unsafe { ptr::copy_nonoverlapping(text.unit.text.code.as_ptr(), addr.cast(), len) };
         #[cfg(target_arch = "aarch64")]
@@ -333,8 +408,9 @@ impl Text {
 }
 impl Drop for Text {
     fn drop(&mut self) {
-        // SAFETY: The block has returned and no entry point escapes.
-        unsafe { munmap(self.addr, self.len) };
+        if self.region.is_none() {
+            release(self.addr as u64, self.len as u64)
+        }
     }
 }
 

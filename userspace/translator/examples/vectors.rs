@@ -289,27 +289,31 @@ impl Case {
     }
 
     fn linked(&self) -> (State, [u64; MEMORY]) {
-        let mut cache = dispatch::Cache::default();
-        let unit = translate::unit(self.arch, HOST, host::features(), 0, cache.base(), |pc| {
-            self.bytes.get(pc as usize..)
+        thread_local! {
+            static CACHE:std::cell::RefCell<dispatch::Cache>=std::cell::RefCell::new(dispatch::Cache::reserved());
+        }
+        CACHE.with_borrow_mut(|cache| {
+            let unit = translate::unit(self.arch, HOST, host::features(), 0, cache.base(), |pc| {
+                self.bytes.get(pc as usize..)
+            })
+            .unwrap();
+            let mut linked = self.before.clone();
+            let mut output = self.memory;
+            let index = cache.insert(0, unit).unwrap();
+            assert_eq!(cache.len(), 1);
+            // SAFETY: DATA is the private test page. No Rust references to
+            // it survive entry and only the test thread uses this page.
+            unsafe { ptr::copy_nonoverlapping(output.as_ptr(), DATA as *mut u64, MEMORY) };
+            assert_eq!(
+                cache.enter(index, &mut linked, &mut memory::Arena::new()),
+                Exit::Indirect
+            );
+            // SAFETY: The unit has returned and the page remains readable.
+            unsafe { ptr::copy_nonoverlapping(DATA as *const u64, output.as_mut_ptr(), MEMORY) };
+            cache.flush();
+            assert_eq!(cache.get(0), None);
+            (linked, output)
         })
-        .unwrap();
-        let mut linked = self.before.clone();
-        let mut output = self.memory;
-        let index = cache.insert(0, unit).unwrap();
-        assert_eq!(cache.len(), 1);
-        // SAFETY: DATA is the private test page. No Rust references to
-        // it survive entry and only the test thread uses this page.
-        unsafe { ptr::copy_nonoverlapping(output.as_ptr(), DATA as *mut u64, MEMORY) };
-        assert_eq!(
-            cache.enter(index, &mut linked, &mut memory::Arena::new()),
-            Exit::Indirect
-        );
-        // SAFETY: The unit has returned and the page remains readable.
-        unsafe { ptr::copy_nonoverlapping(DATA as *const u64, output.as_mut_ptr(), MEMORY) };
-        cache.flush();
-        assert_eq!(cache.get(0), None);
-        (linked, output)
     }
 
     fn execute(&self, direct: bool) -> (State, [u64; MEMORY]) {

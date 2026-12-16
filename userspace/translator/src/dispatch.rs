@@ -1,4 +1,4 @@
-use crate::memory::{Arena, Text};
+use crate::memory::{Arena, CodePool, Text};
 use std::collections::HashMap;
 use std::io::Result;
 use translate::{Exit, Link, State, Unit};
@@ -14,9 +14,16 @@ pub(crate) struct Cache {
     text: Vec<Text>,
     waiting: HashMap<u64, Vec<(usize, Link)>>,
     stops: Vec<Exit>,
+    pool: CodePool,
 }
 
 impl Cache {
+    pub(crate) fn reserved() -> Self {
+        Self {
+            pool: CodePool::reserve(),
+            ..Self::default()
+        }
+    }
     pub(crate) fn len(&self) -> usize {
         self.text.len()
     }
@@ -37,13 +44,14 @@ impl Cache {
         self.waiting.clear();
         self.stops.clear();
         self.text.clear();
+        self.pool.clear();
     }
 
     pub(crate) fn insert(&mut self, pc: u64, unit: Unit) -> Result<usize> {
         let index = self.text.len();
         self.index.insert(pc, index);
         self.stops.extend_from_slice(&unit.stops);
-        let text = Text::new(unit)?;
+        let text = Text::new(unit, &mut self.pool)?;
         for &edge in &text.unit.links {
             self.waiting
                 .entry(edge.target)
@@ -98,6 +106,26 @@ mod tests {
     use super::*;
     use crate::HOST;
     use translate::{unit, Arch, Features};
+
+    #[test]
+    fn reuse_code_pages_after_flush() {
+        let mut cache = Cache::reserved();
+        let mut arena = Arena::new();
+        for value in [0x11223344u32, 0x98765432] {
+            let mut bytes = vec![0xb8];
+            bytes.extend(value.to_le_bytes());
+            bytes.extend([0x0f, 0x05]);
+            let u = unit(Arch::X86, HOST, Features::default(), 0, cache.base(), |p| {
+                bytes.get(p as usize..)
+            })
+            .unwrap();
+            let index = cache.insert(0, u).unwrap();
+            let mut state = State::default();
+            assert_eq!(cache.enter(index, &mut state, &mut arena), Exit::Trap);
+            assert_eq!(state.r[0], u64::from(value));
+            cache.flush();
+        }
+    }
 
     #[test]
     fn link_unlink_and_flush() {

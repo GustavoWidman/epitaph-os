@@ -38,7 +38,7 @@ fn main() -> Result<()> {
         Personality::LinuxAarch64 => Arch::Arm,
     };
     let features = host::features();
-    let mut cache = dispatch::Cache::default();
+    let mut cache = dispatch::Cache::reserved();
     let mut seen = BTreeSet::new();
     let profile = std::env::var_os("EPITAPH_TRANSLATE_PROFILE").is_some();
     let compile_only = std::env::var_os("EPITAPH_TRANSLATE_COMPILE_TIME").is_some();
