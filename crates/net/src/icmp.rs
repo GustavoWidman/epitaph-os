@@ -311,6 +311,8 @@ pub struct Quoted {
     /// The first eight bytes after its IP header: ports, and the sequence
     /// number of TCP.
     pub upper: [u8; 8],
+    /// Offset of any quoted payload past the eight transport bytes.
+    pub payload_at: usize,
 }
 
 impl Quoted {
@@ -336,6 +338,7 @@ impl Quoted {
             dst,
             protocol,
             upper,
+            payload_at: at + 8,
         })
     }
 
