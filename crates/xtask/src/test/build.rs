@@ -13,7 +13,7 @@ use crate::disk::{
 };
 use crate::initramfs::{
     build_disk_initramfs, build_initramfs, build_services_initramfs, build_test_initramfs,
-    test_initramfs_path,
+    test_initramfs_path, TestFile,
 };
 use crate::linux_modules::{self, DISK, FILTER, USER, XTABLES};
 use crate::nix_store;
@@ -176,20 +176,25 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
             || services
             || !systems.is_empty()
         {
-            let mut options = vec!["--locked", "-p", "runner"];
-            for (needed, package) in [
-                (user, "cases"),
-                (disk, "disk"),
-                (debug, "debug"),
-                (services, "services"),
-                (!systems.is_empty(), "nixos"),
-            ] {
-                if needed {
-                    options.extend(["-p", package]);
-                }
+            let mut bins = vec!["runner"];
+            if user {
+                bins.push("programs");
+                bins.extend(standalone(&suites.user));
             }
-            let (binaries, init) =
-                build_programs(target, &options, services || !systems.is_empty())?;
+            if disk {
+                bins.extend(DISK_PROGRAMS);
+                bins.extend(standalone(&suites.disk));
+            }
+            if debug {
+                bins.push("target");
+            }
+            if services {
+                bins.extend(["peer", "probe"]);
+            }
+            if !systems.is_empty() {
+                bins.push("listening");
+            }
+            let (binaries, init) = build_programs(target, &bins, services || !systems.is_empty())?;
             let runner = binaries.join("runner");
             let programs = |names: &[&str]| -> Vec<(String, PathBuf)> {
                 let file = |name: &&str| (name.to_string(), binaries.join(name));
@@ -275,20 +280,14 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     )?;
                 }
                 if disk {
-                    let mut programs = programs(&[
-                        "crash",
-                        "pressure",
-                        "out_of_memory",
-                        "fsync_append",
-                        "direct_reads",
-                    ]);
+                    let mut programs = programs(&DISK_PROGRAMS);
                     for (image, tests) in [(Image::Net, &suites.net), (Image::Bench, &suites.bench)]
                     {
                         programs.extend(tests.iter().filter_map(|test| match test {
                             UserTest::Script(name, path) => {
                                 Some((format!("{}/{name}.sh", image.as_str()), path.clone()))
                             }
-                            UserTest::Program(_) => None,
+                            UserTest::Program(_) | UserTest::Applet(_) => None,
                         }));
                     }
                     build_disk(
@@ -454,11 +453,28 @@ fn liburing_tests(target: Target) -> Result<PathBuf, String> {
 /// giving one to the service manager, whose release build has one codegen unit.
 const PARALLEL_JOBS: usize = 4;
 
+const DISK_PROGRAMS: [&str; 5] = [
+    "crash",
+    "pressure",
+    "out_of_memory",
+    "fsync_append",
+    "direct_reads",
+];
+
+/// Cargo also discovers the sources of the applets as binary targets.
+/// Only ask for those that need to be linked separately.
+fn standalone(tests: &[UserTest]) -> impl Iterator<Item = &str> {
+    tests.iter().filter_map(|test| match test {
+        UserTest::Program(name) => Some(name.as_str()),
+        _ => None,
+    })
+}
+
 /// Builds the test programs and, when needed, the service manager. Returns
 /// the directory of the programs and the path of the manager.
 fn build_programs(
     target: Target,
-    options: &[&str],
+    bins: &[&str],
     manager: bool,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     let tests = userspace_dir();
@@ -470,7 +486,10 @@ fn build_programs(
     programs
         .current_dir(&tests)
         .args(["build", "--release", "--target", target.linux_target()])
-        .args(options);
+        .args(["--locked", "--workspace"]);
+    for bin in bins {
+        programs.args(["--bin", bin]);
+    }
     let tests_action = format!("build the userspace tests for {}", target.as_str());
     if !manager {
         run_command(&mut programs, &tests_action)?;
@@ -495,14 +514,14 @@ fn build_programs(
     Ok((binaries, Some(init)))
 }
 
-/// `(name in the image, file)` of each of `tests`, whose programs are in
-/// `binaries`.
-fn files(tests: &[UserTest], binaries: &Path) -> Vec<(String, PathBuf)> {
+/// The files of `tests` in the image, whose programs are in `binaries`.
+fn files(tests: &[UserTest], binaries: &Path) -> Vec<TestFile> {
     tests
         .iter()
         .map(|test| match test {
-            UserTest::Program(name) => (name.clone(), binaries.join(name)),
-            UserTest::Script(name, path) => (format!("{name}.sh"), path.clone()),
+            UserTest::Program(name) => TestFile::File(name.clone(), binaries.join(name)),
+            UserTest::Applet(name) => TestFile::Applet(name.clone(), binaries.join("programs")),
+            UserTest::Script(name, path) => TestFile::File(format!("{name}.sh"), path.clone()),
         })
         .collect()
 }

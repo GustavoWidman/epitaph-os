@@ -27,7 +27,7 @@ use std::time::Duration;
 use regex::Regex;
 
 use crate::image::{write_gpt, Partition};
-use crate::initramfs::{packages_root, test_root};
+use crate::initramfs::{packages_root, test_root, TestFile};
 use crate::nix_store::{closure, registration, Store};
 use crate::platform::Target;
 use crate::tree::{read, write_archive, Node, Tree};
@@ -127,7 +127,7 @@ pub(crate) fn build_disk(
     target: Target,
     deadline: Duration,
     runner: &Path,
-    tests: &[(String, PathBuf)],
+    tests: &[TestFile],
     programs: &[(String, PathBuf)],
     store: &Store,
 ) -> Result<PathBuf, String> {
@@ -209,7 +209,7 @@ pub(crate) fn build_store_disk(
     suite: &str,
     deadline: Duration,
     runner: &Path,
-    tests: &[(String, PathBuf)],
+    tests: &[TestFile],
     programs: &[(String, PathBuf)],
     store: &Store,
 ) -> Result<PathBuf, String> {

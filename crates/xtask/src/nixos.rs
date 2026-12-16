@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::disk::{write_disk, Size, MIB};
-use crate::initramfs::add_tests;
+use crate::initramfs::{add_tests, TestFile};
 use crate::nix_store::{self, closure};
 use crate::platform::Target;
 use crate::tree::{add_store_path, read, Node, Tree};
@@ -85,7 +85,7 @@ pub(crate) fn build_disk(
     system: System,
     deadline: Duration,
     programs: &[(String, PathBuf)],
-    tests: &[(String, PathBuf)],
+    tests: &[TestFile],
 ) -> Result<(), String> {
     // Its packages come from the binary cache and the rest is put together
     // here, so no builder is asked for.

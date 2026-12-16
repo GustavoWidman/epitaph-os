@@ -13,6 +13,9 @@ use crate::nixos::{self, System};
 use crate::platform::{Accel, ExceptionKind, Target};
 use crate::utils::workspace_root;
 
+#[path = "../../../../userspace/tests/programs/standalone.rs"]
+mod standalone;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ValueEnum)]
 pub(crate) enum Kernel {
     Linux,
@@ -642,6 +645,8 @@ pub(crate) enum UserTest {
     /// `<crate>/src/bin/<name>.rs` of a crate of the `userspace/tests`
     /// workspace.
     Program(String),
+    /// A program linked into the shared test executable.
+    Applet(String),
     /// `<name>.sh`, run by busybox `sh`.
     Script(String, PathBuf),
 }
@@ -649,7 +654,7 @@ pub(crate) enum UserTest {
 impl UserTest {
     pub(crate) fn name(&self) -> &str {
         match self {
-            Self::Program(name) | Self::Script(name, _) => name,
+            Self::Program(name) | Self::Applet(name) | Self::Script(name, _) => name,
         }
     }
 }
@@ -692,10 +697,13 @@ impl Suites {
     pub(crate) fn load() -> Result<Self, String> {
         let dir = userspace_dir();
         Ok(Self {
-            user: suite(Some(&dir.join("cases/src/bin")), &dir.join("scripts"))?,
-            rust: suite(Some(&dir.join("rust/src/bin")), &dir.join("rust"))?,
+            user: suite(
+                Some((&dir.join("cases/src/bin"), true)),
+                &dir.join("scripts"),
+            )?,
+            rust: suite(Some((&dir.join("rust/src/bin"), false)), &dir.join("rust"))?,
             nix: suite(None, &dir.join("nix"))?,
-            disk: suite(Some(&dir.join("disk/src/bin")), &dir.join("disk"))?,
+            disk: suite(Some((&dir.join("disk/src/bin"), false)), &dir.join("disk"))?,
             net: suite(None, &dir.join("net"))?,
             bench: suite(None, &dir.join("fsbench"))?,
             store: suite(None, &dir.join("store"))?,
@@ -728,21 +736,26 @@ impl Suites {
     }
 }
 
-/// The programs `<name>.rs` in `programs` and the scripts `<name>.sh` in
-/// `scripts`, by name.
-fn suite(programs: Option<&Path>, scripts: &Path) -> Result<Vec<UserTest>, String> {
-    let mut tests: Vec<UserTest> = match programs {
-        Some(dir) => files(dir, "rs")?,
-        None => Vec::new(),
+/// The Rust programs in `programs` (with or without a shared executable)
+/// and the scripts in `scripts`, by name.
+fn suite(programs: Option<(&Path, bool)>, scripts: &Path) -> Result<Vec<UserTest>, String> {
+    let mut tests = Vec::new();
+    if let Some((dir, multicall)) = programs {
+        for (name, path) in files(dir, "rs")? {
+            if multicall {
+                let source = fs::read_to_string(&path)
+                    .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+                if !standalone::required(&source) {
+                    tests.push(UserTest::Applet(name));
+                    continue;
+                }
+            }
+            tests.push(UserTest::Program(name));
+        }
     }
-    .into_iter()
-    .map(|(name, _)| UserTest::Program(name))
-    .chain(
-        files(scripts, "sh")?
-            .into_iter()
-            .map(|(name, path)| UserTest::Script(name, path)),
-    )
-    .collect();
+    for (name, path) in files(scripts, "sh")? {
+        tests.push(UserTest::Script(name, path));
+    }
     tests.sort_by(|a, b| a.name().cmp(b.name()));
     if let Some(pair) = tests
         .windows(2)
