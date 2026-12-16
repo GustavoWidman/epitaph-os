@@ -17,3 +17,5 @@ epitaph * user::pipe_packets
 epitaph * user::pipe_slots
 # Epitaph copies the data at vmsplice instead of holding the source pages.
 epitaph * user::vmsplice_pages
+# Epitaph has no network busy polling on epoll files.
+epitaph * user::epoll_params
