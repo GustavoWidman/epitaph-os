@@ -30,7 +30,7 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "craft")]
 pub mod craft;
@@ -258,7 +258,7 @@ pub struct Filesystem<S: BlockSource> {
     verified: Verified,
 }
 
-/// Slots of [`Verified`], which take 256 KiB: enough for the directories of
+/// Slots of [`Verified`], which take 128 KiB: enough for the directories of
 /// a system's packages, or of an overlay with many layers.
 const VERIFIED_SLOTS: usize = 1 << 15;
 
@@ -267,23 +267,33 @@ const VERIFIED_SLOTS: usize = 1 << 15;
 /// a block found here skips the check, any other is checked again. Only
 /// this filesystem writes its blocks, each with its checksum, so a block
 /// that passed stays good until it is freed.
-pub(crate) struct Verified(alloc::boxed::Box<[AtomicU64]>);
+///
+/// A slot holds 0, or which of the blocks that share it passed, counted from
+/// 1. The few blocks of a huge filesystem whose count does not fit are
+/// checked each time.
+pub(crate) struct Verified(alloc::boxed::Box<[AtomicU32]>);
 
 impl Verified {
     fn new() -> Self {
-        Self((0..VERIFIED_SLOTS).map(|_| AtomicU64::new(0)).collect())
+        Self((0..VERIFIED_SLOTS).map(|_| AtomicU32::new(0)).collect())
     }
 
-    fn slot(&self, block: u64) -> &AtomicU64 {
-        &self.0[block as usize % VERIFIED_SLOTS]
+    /// The slot of `block`, and what it holds once `block` passed.
+    fn slot(&self, block: u64) -> (&AtomicU32, Option<u32>) {
+        let count = block / VERIFIED_SLOTS as u64 + 1;
+        let slot = &self.0[block as usize % VERIFIED_SLOTS];
+        (slot, count.try_into().ok())
     }
 
     fn contains(&self, block: u64) -> bool {
-        self.slot(block).load(Ordering::Relaxed) == block + 1
+        let (slot, count) = self.slot(block);
+        Some(slot.load(Ordering::Relaxed)) == count
     }
 
     fn insert(&self, block: u64) {
-        self.slot(block).store(block + 1, Ordering::Relaxed);
+        if let (slot, Some(count)) = self.slot(block) {
+            slot.store(count, Ordering::Relaxed);
+        }
     }
 
     /// Forgets blocks `start..start + len`, which were freed.
@@ -291,18 +301,20 @@ impl Verified {
         let end = start.saturating_add(len);
         if len < VERIFIED_SLOTS as u64 {
             for block in start..end {
-                let _ = self.slot(block).compare_exchange(
-                    block + 1,
-                    0,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
+                if let (slot, Some(count)) = self.slot(block) {
+                    let order = Ordering::Relaxed;
+                    let _ = slot.compare_exchange(count, 0, order, order);
+                }
             }
             return;
         }
-        for slot in self.0.iter() {
+        for (at, slot) in self.0.iter().enumerate() {
             let held = slot.load(Ordering::Relaxed);
-            if (start + 1..=end).contains(&held) {
+            let Some(count) = held.checked_sub(1) else {
+                continue;
+            };
+            let block = u64::from(count) * VERIFIED_SLOTS as u64 + at as u64;
+            if (start..end).contains(&block) {
                 let _ = slot.compare_exchange(held, 0, Ordering::Relaxed, Ordering::Relaxed);
             }
         }
@@ -532,4 +544,35 @@ pub(crate) fn set16(bytes: &mut [u8], at: usize, value: u16) {
 
 pub(crate) fn set32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Verified, VERIFIED_SLOTS};
+
+    #[test]
+    fn verified_blocks() {
+        let slots = VERIFIED_SLOTS as u64;
+        let verified = Verified::new();
+        let blocks = [0, 7, slots + 1, 5 * slots - 1];
+        for block in blocks {
+            assert!(!verified.contains(block));
+            verified.insert(block);
+            assert!(verified.contains(block));
+            assert!(!verified.contains(block + slots));
+        }
+        // One that shares the slot of another takes it.
+        verified.insert(slots + 7);
+        assert!(verified.contains(slots + 7) && !verified.contains(7));
+        // Few blocks are looked up, and more than there are slots are found.
+        verified.forget(slots, 8);
+        assert!(!verified.contains(slots + 1) && !verified.contains(slots + 7));
+        assert!(verified.contains(0) && verified.contains(5 * slots - 1));
+        verified.forget(1, 5 * slots - 1);
+        assert!(verified.contains(0) && !verified.contains(5 * slots - 1));
+        // A block whose count is too large is never held.
+        let far = slots << 32;
+        verified.insert(far);
+        assert!(!verified.contains(far) && verified.contains(0));
+    }
 }
