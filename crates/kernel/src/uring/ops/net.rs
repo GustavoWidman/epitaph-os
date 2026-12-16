@@ -195,7 +195,7 @@ impl Send {
         };
         let exchange = &mut self.exchange;
         if context.stage == Stage::First && exchange.has(IORING_RECVSEND_POLL_FIRST) {
-            return Flow::Ready(WRITABLE);
+            return exchange.wait(WRITABLE);
         }
         loop {
             if let Err(err) = exchange.prepare(context) {
@@ -304,7 +304,7 @@ impl Receive {
             Err(err) => return Flow::Done(Outcome::error(err)),
         };
         if context.stage == Stage::First && self.exchange.has(IORING_RECVSEND_POLL_FIRST) {
-            return Flow::Ready(READABLE);
+            return self.exchange.wait(READABLE);
         }
         let repeats = self.exchange.has(IORING_RECV_MULTISHOT);
         let mut left = self.turn;
