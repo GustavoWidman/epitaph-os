@@ -205,6 +205,11 @@ impl Builder {
         // destination must never influence the result.
         let x = if matches!(how, Float::Sqrt) { y } else { x };
         let raw = self.step(Op::Float(how, bits), x, y);
+        // An x86 host executes the guest arithmetic with the same
+        // operands and MXCSR. Preserve that CPU's NaN selection.
+        if self.native_sse {
+            return raw;
+        }
         let quiet = if bits == 64 { 1 << 51 } else { 1 << 22 };
         let sign = if self.guest == Arch::X86 {
             1 << (bits - 1)
@@ -214,9 +219,10 @@ impl Builder {
         let invalid = Imm(sign | infinity(bits) | quiet);
         let exceptional = self.select(self.nan(y, bits), self.alu(Or, y, Imm(quiet)), invalid);
         let mut nan = self.select(self.nan(x, bits), self.alu(Or, x, Imm(quiet)), exceptional);
-        {
-            // Arm prioritizes signaling NaNs. The x86 reference CPU
-            // prioritizes the quiet NaN when the pair has one of each.
+        // Intel SDM volume 1, table 4-8. SSE selects its first NaN,
+        // quieting it even if the other source is already quiet.
+        // Arm prioritizes signaling NaNs.
+        if self.guest == Arch::Arm {
             let signaling = |v| {
                 self.alu(
                     And,
@@ -224,14 +230,7 @@ impl Builder {
                     self.alu(Eq, self.alu(And, v, Imm(quiet)), Imm(0)),
                 )
             };
-            let prefer_y = match self.guest {
-                Arch::Arm => self.alu(And, signaling(y), self.invert(signaling(x))),
-                Arch::X86 => self.alu(
-                    And,
-                    signaling(x),
-                    self.alu(And, self.nan(y, bits), self.invert(signaling(y))),
-                ),
-            };
+            let prefer_y = self.alu(And, signaling(y), self.invert(signaling(x)));
             nan = self.select(prefer_y, exceptional, nan)
         }
         self.select(self.nan(raw, bits), nan, raw)

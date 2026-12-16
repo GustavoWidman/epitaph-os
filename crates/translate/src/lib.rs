@@ -326,7 +326,7 @@ pub fn translate(
     pc: u64,
     bytes: &[u8],
 ) -> Result<Block, Illegal> {
-    let (mut instructions, exit) = decode(guest, pc, bytes)?;
+    let (mut instructions, exit) = decode_for(guest, host, pc, bytes)?;
     ir::prune(&mut instructions);
     Ok(emit::block(
         guest,
@@ -340,11 +340,22 @@ pub fn translate(
     ))
 }
 
-fn decode(guest: Arch, mut pc: u64, mut bytes: &[u8]) -> Result<(Vec<Instruction>, Exit), Illegal> {
+#[cfg(test)]
+fn decode(guest: Arch, pc: u64, bytes: &[u8]) -> Result<(Vec<Instruction>, Exit), Illegal> {
+    decode_for(guest, Arch::Arm, pc, bytes)
+}
+
+fn decode_for(
+    guest: Arch,
+    host: Arch,
+    mut pc: u64,
+    mut bytes: &[u8],
+) -> Result<(Vec<Instruction>, Exit), Illegal> {
     let mut instructions = Vec::new();
     let mut steps = 0;
     for _ in 0..MAX_BLOCK {
-        let b = Builder::new(guest);
+        let mut b = Builder::new(guest);
+        b.native_sse = guest == Arch::X86 && host == Arch::X86;
         let decoded = match guest {
             Arch::Arm => arm::read(&b, pc, bytes),
             Arch::X86 => x86::read(&b, pc, bytes),

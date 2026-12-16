@@ -1,7 +1,7 @@
 //! A bounded graph of direct successors. A speculative fetch never
 //! faults the guest: an unreadable target remains a dispatcher exit.
 
-use crate::{decode, emit, ir, Arch, Block, Exit, Features, Illegal, Instruction, Value, PC};
+use crate::{decode_for, emit, ir, Arch, Block, Exit, Features, Illegal, Instruction, Value, PC};
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::cell::Cell;
 
@@ -77,6 +77,7 @@ pub(super) struct Node {
 
 fn graph<'a>(
     guest: Arch,
+    host: Arch,
     start: u64,
     tier: Tier<'_>,
     fetch: impl Fn(u64) -> Option<&'a [u8]>,
@@ -93,7 +94,8 @@ fn graph<'a>(
     while cursor < queue.len() && nodes.len() < limit && count < BUDGET {
         let pc = queue[cursor];
         cursor += 1;
-        let Some((mut instructions, exit)) = fetch(pc).and_then(|b| decode(guest, pc, b).ok())
+        let Some((mut instructions, exit)) =
+            fetch(pc).and_then(|b| decode_for(guest, host, pc, b).ok())
         else {
             if pc == start {
                 return Err(Illegal { pc });
@@ -238,7 +240,7 @@ pub fn tiered_unit<'a>(
     tier: Tier<'_>,
     fetch: impl Fn(u64) -> Option<&'a [u8]>,
 ) -> Result<Unit, Illegal> {
-    let mut nodes = graph(guest, pc, tier, fetch)?;
+    let mut nodes = graph(guest, host, pc, tier, fetch)?;
     let native = guest == Arch::X86 && host == Arch::Arm;
     features.tso |= features.private_memory || guest == Arch::Arm;
     for node in &mut nodes {
@@ -423,7 +425,7 @@ mod tests {
             let bytes = [0xf10601df, middle, 0x54ffffc1]
                 .map(u32::to_le_bytes)
                 .concat();
-            let mut nodes = graph(Arm, 0, Tier::Eager, |pc| bytes.get(pc as usize..)).unwrap();
+            let mut nodes = graph(Arm, X86, 0, Tier::Eager, |pc| bytes.get(pc as usize..)).unwrap();
             let insns = &mut nodes[0].instructions;
             schedule_compare(insns);
             assert_eq!(insns[1].pc == 0, moves, "{middle:08x}");
@@ -434,7 +436,7 @@ mod tests {
     fn branch_liveness_crosses_a_back_edge() {
         // CMP EAX,EBX; JNE start; XOR ECX,ECX; SYSCALL
         let bytes = [0x39, 0xd8, 0x75, 0xfc, 0x31, 0xc9, 0x0f, 0x05];
-        let nodes = graph(X86, 0, Tier::Eager, |p| bytes.get(p as usize..)).unwrap();
+        let nodes = graph(X86, Arm, 0, Tier::Eager, |p| bytes.get(p as usize..)).unwrap();
         assert_eq!(nodes.len(), 2);
         let cmp = &nodes[0].instructions[0];
         assert_eq!(cmp.writes.len(), 1);
@@ -533,7 +535,7 @@ mod tests {
     fn a_faulting_successor_observes_all_flags() {
         // CMP EAX,EBX; JNE start; MOV EAX,[RCX]; XOR ECX,ECX
         let bytes = [0x39, 0xd8, 0x75, 0xfc, 0x8b, 0x01, 0x31, 0xc9];
-        let nodes = graph(X86, 0, Tier::Eager, |p| bytes.get(p as usize..)).unwrap();
+        let nodes = graph(X86, Arm, 0, Tier::Eager, |p| bytes.get(p as usize..)).unwrap();
         assert!(nodes[0].instructions[0].writes.iter().any(|w| w.0 == C));
         for host in [Arm, X86] {
             let u = unit(X86, host, Features::default(), 0, 0, |p| {
