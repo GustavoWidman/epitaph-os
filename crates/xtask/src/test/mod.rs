@@ -72,6 +72,10 @@ pub(crate) struct Options {
     /// time went.
     #[arg(long)]
     profile: bool,
+    /// Leave the disks of the boots in `build/test-runs`, for a look at what
+    /// the machines wrote.
+    #[arg(long)]
+    keep: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -273,7 +277,9 @@ impl Runner<'_> {
                     let log = self.logs.join(format!("{}{suffix}.log", boot.id()));
                     let run = self.runs.join(boot.id());
                     let report = boot::run(boot, &run, &log);
-                    let _ = fs::remove_dir_all(run);
+                    if !self.options.keep {
+                        let _ = fs::remove_dir_all(run);
+                    }
                     let taken = self
                         .options
                         .profile
