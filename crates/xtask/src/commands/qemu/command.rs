@@ -411,9 +411,11 @@ pub(crate) fn linux_command(
     disks: &[String],
 ) -> Result<Command, String> {
     let kernel = required_env(machine.target.linux_kernel_env())?;
+    // Apple's CPUs have streaming vectors and no others, where gdb fails to
+    // read a program's vector registers and shows none of its frames.
     let console = match machine.target {
         Target::X86_64 => "ttyS0",
-        Target::Aarch64 => "ttyAMA0",
+        Target::Aarch64 => "ttyAMA0 arm64.nosme",
     };
     let mut command = machine.command();
     command.args([
