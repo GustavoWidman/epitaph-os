@@ -22,6 +22,7 @@ const RBP: u8 = 5;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
 const R11: u8 = 11;
+const STATUS: [(u8, u8); 5] = [(C, 0), (P, 2), (A, 4), (Z, 6), (N, 7)];
 
 #[derive(Clone, Copy, Debug)]
 enum Operand {
@@ -304,6 +305,18 @@ impl Reader<'_> {
                 self.put(Register(r), width, self.addr(rm, false)?)
             }
             0x90 if self.rex & 1 == 0 => {}
+            0x90..=0x97 => {
+                let r = self.ext(op);
+                self.put(Register(RAX), width, Reg(r));
+                self.put(Register(r), width, Reg(RAX));
+            }
+            0x9c if !self.word => self.push(self.packed_flags()),
+            0x9e => {
+                for (slot, bit) in STATUS {
+                    b.write(slot, b.bit(Reg(RAX), bit + 8));
+                }
+            }
+            0x9f => self.put(Operand::High(RAX), 8, self.packed_flags()),
             0x98 => self.put(Register(RAX), width, b.signed(Reg(RAX), width / 2)),
             0x99 => self.put(
                 Register(RDX),
@@ -338,6 +351,23 @@ impl Reader<'_> {
                 b.write(RBP, b.load(Reg(RBP), 64));
                 b.write(RSP, b.alu(Add, Reg(RBP), Imm(8)))
             }
+            0xe0..=0xe3 => {
+                let disp = self.signed(8)?;
+                let count_bits = if self.short_addr { 32 } else { 64 };
+                let take = if op == 0xe3 {
+                    b.alu(Eq, b.low(Reg(RCX), count_bits), Imm(0))
+                } else {
+                    let count = b.low(b.alu(Sub, Reg(RCX), Imm(1)), count_bits);
+                    b.write(RCX, count);
+                    let more = b.invert(b.alu(Eq, count, Imm(0)));
+                    match op {
+                        0xe0 => b.alu(And, more, b.invert(Reg(Z))),
+                        0xe1 => b.alu(And, more, Reg(Z)),
+                        _ => more,
+                    }
+                };
+                b.branch(take, self.next().wrapping_add(disp), self.next())
+            }
             0xe8 | 0xe9 | 0xeb => {
                 let disp = self.signed(if op == 0xeb { 8 } else { 32 })?;
                 self.jump(Imm(self.next().wrapping_add(disp)), op == 0xe8)
@@ -371,6 +401,8 @@ impl Reader<'_> {
                     _ => return None,
                 }
             }
+            0xf5 => b.write(C, b.invert(Reg(C))),
+            0xf8 | 0xf9 => b.write(C, Imm((op & 1).into())),
             0xfc | 0xfd => b.write(D, Imm((op & 1).into())),
             0xfe | 0xff => {
                 let (g, rm) = self.modrm(bits)?;
@@ -423,6 +455,17 @@ impl Reader<'_> {
         }
     }
 
+    fn packed_flags(&self) -> Value {
+        // Bit one is fixed. User mode runs with interrupts enabled.
+        let mut flags = Imm(0x202);
+        for (slot, bit) in STATUS.into_iter().chain([(D, 10), (V, 11)]) {
+            flags = self
+                .b
+                .alu(Or, flags, self.b.alu(Shl, Reg(slot), Imm(bit.into())))
+        }
+        flags
+    }
+
     fn cpuid(&self) {
         // Describe the guest independently of the host. Partial support
         // for SSE2 does not suffice to advertise the whole extension.
@@ -471,11 +514,7 @@ impl Reader<'_> {
             }
             0xb0 | 0xb1 | 0xc0 | 0xc1 => self.exchange(op)?,
             0x05 => {
-                let mut flags = Imm(0x202);
-                for (slot, bit) in [(C, 0), (P, 2), (A, 4), (Z, 6), (N, 7), (D, 10), (V, 11)] {
-                    flags = b.alu(Or, flags, b.alu(Shl, Reg(slot), Imm(bit)))
-                }
-                b.write(R11, flags);
+                b.write(R11, self.packed_flags());
                 b.write(RCX, Imm(self.next()));
                 b.exit.set(Some(Exit::Trap))
             }

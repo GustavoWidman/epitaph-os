@@ -91,6 +91,24 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             b.write(lo + 1, if i.bit(30) { value } else { Imm(0) })
         }
         SVC => b.exit.set(Some(Exit::Trap)),
+        _ if w & 0xffdfffe0 == 0xd51b4200 => {
+            let mut packed = Imm(0);
+            for (flag, shift) in [
+                (crate::N, 31),
+                (crate::Z, 30),
+                (crate::C, 29),
+                (crate::V, 28),
+            ] {
+                if i.bit(21) {
+                    packed = b.alu(Or, packed, b.alu(Shl, Reg(flag), Imm(shift.into())))
+                } else {
+                    b.write(flag, b.bit(reg(d), shift))
+                }
+            }
+            if i.bit(21) {
+                put(b, d, packed)
+            }
+        }
         _ if w & 0xffffffe0 == 0xd53bd040 => put(b, d, Reg(TLS)),
         _ if w & 0xffffffe0 == 0xd51bd040 => b.write(TLS, reg(d)),
         _ if w & 0x7c000000 == 0x14000000 => {
@@ -160,6 +178,20 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         }
         _ if w & 0x1f800000 == 0x11000000 || w & 0x1f000000 == 0x0b000000 => add_sub(b, &i)?,
         _ if w & 0x1f800000 == 0x12000000 || w & 0x1f000000 == 0x0a000000 => logical(b, &i)?,
+        _ if w & 0x7fa00000 == 0x13800000 => {
+            let count = i.field(10, 6) as u8;
+            if count >= bits || i.bit(22) != i.bit(31) {
+                return None;
+            }
+            let low = b.low(reg(m), bits);
+            let value = if count == 0 {
+                low
+            } else {
+                let high = b.alu(Shl, reg(n), Imm((bits - count).into()));
+                b.low(b.alu(Or, high, b.alu(Shr, low, Imm(count.into()))), bits)
+            };
+            put(b, d, value)
+        }
         _ if w & 0x1f800000 == 0x13000000 => bitfield(b, &i)?,
         _ if w & 0x1fe0fc00 == 0x1a000000 => {
             let op = if i.bit(30) { Sub } else { Add };
@@ -212,6 +244,12 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         _ if w & 0x7ffffc00 == 0x5ac01000 => {
             let zeros = b.alu(Clz, b.low(reg(n), bits), Imm(0));
             put(b, d, b.alu(Sub, zeros, Imm((64 - bits).into())))
+        }
+        _ if w & 0x7ffffc00 == 0x5ac00400 => {
+            let even = Imm(0x00ff00ff00ff00ff);
+            let left = b.alu(Shl, b.alu(And, reg(n), even), Imm(8));
+            let right = b.alu(And, b.alu(Shr, reg(n), Imm(8)), even);
+            put(b, d, b.low(b.alu(Or, left, right), bits))
         }
         _ if w & 0x7ffffc00 == 0x5ac00000
             || w & 0x7ffffc00 == 0x5ac00800
@@ -503,7 +541,9 @@ fn pair(b: &Builder, i: &Word) -> Option<()> {
     let load = i.bit(22);
     let vector = i.bit(26);
     let mode = i.field(23, 2);
+    let signed_pair = !vector && i.field(30, 2) == 1;
     let scale = match (vector, i.field(30, 2)) {
+        (false, 1) if load && mode != 0 => 2,
         (false, 0) => 2,
         (false, 2) => 3,
         (true, v @ 0..=2) => v + 2,
@@ -520,15 +560,14 @@ fn pair(b: &Builder, i: &Word) -> Option<()> {
         }
         b.write(n, updated)
     }
-    transfer(b, addr, r, 8 << scale, load, vector);
-    transfer(
-        b,
-        b.alu(Add, addr, Imm(1 << scale)),
-        t,
-        8 << scale,
-        load,
-        vector,
-    );
+    let second = b.alu(Add, addr, Imm(1 << scale));
+    for (address, register) in [(addr, r), (second, t)] {
+        if signed_pair {
+            put(b, register, b.signed(b.load(address, 32), 32))
+        } else {
+            transfer(b, address, register, 8 << scale, load, vector)
+        }
+    }
     Some(())
 }
 

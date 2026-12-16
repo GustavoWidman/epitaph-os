@@ -704,3 +704,36 @@ fn rcpc_orders_aligned_accesses_and_keeps_the_unaligned_fallback() {
         assert_eq!(words.contains(&0xd5033bbfu32.to_le_bytes()), size != 0);
     }
 }
+
+#[test]
+fn flag_transfers_and_counted_branches() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = 0x9100;
+    cpu.slots[1] = 2;
+    // SAHF, CMC, LAHF, LOOPNE -5
+    assert_eq!(
+        cpu.run(X86, &[0x9e, 0xf5, 0x9f, 0xe0, 0xfb]),
+        Ok(Exit::Branch(0, 5))
+    );
+    assert_eq!(&cpu.slots[..2], &[0x9200, 1]);
+    assert_eq!(cpu.slots[PC as usize], 0);
+    cpu.slots[2] = 0xbfff_ffff;
+    cpu.run(Arm, &[2, 0x42, 0x1b, 0xd5, 3, 0x42, 0x3b, 0xd5])
+        .unwrap();
+    assert_eq!(cpu.slots[3], 0xb000_0000);
+}
+
+#[test]
+fn arm_extract_and_signed_pair() {
+    let mut cpu = Cpu::new();
+    cpu.slots[1] = 0x11223344;
+    cpu.slots[2] = 0xfedcba98_76543210;
+    cpu.run(Arm, &0x13823420u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[0], (0x11223344_76543210u64 >> 13) as u32 as u64);
+    cpu.run(Arm, &0xdac00420u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[0], 0x22114433);
+    cpu.slots[2] = 32;
+    cpu.memory[32..40].copy_from_slice(&0x00000001_80000000u64.to_le_bytes());
+    cpu.run(Arm, &0x68c10440u32.to_le_bytes()).unwrap();
+    assert_eq!(&cpu.slots[..3], &[0xffff_ffff_8000_0000, 1, 40]);
+}
