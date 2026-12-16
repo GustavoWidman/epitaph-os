@@ -2,6 +2,8 @@
 
 A program that is made for Epitaph may make calls that Linux does not have. They do what the Linux calls for the same job cannot do without more work, and there is one only where a real program gets measurably faster with it than with the best that Linux offers, `io_uring` included.
 
+The calls for a [translator](translators.md) of the other architecture's programs are the exception: they do what no Linux call does.
+
 Such a program makes Linux calls as well. Its C library and its other dependencies need not know about any of this.
 
 The calls are not settled. `abi::native::REVISION` goes up with every change that a program could notice, and a kernel has one revision only.

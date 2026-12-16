@@ -23,7 +23,7 @@ Each process carries its personality. A syscall arrives as raw registers, the pe
 
 A process of either personality may also make [calls of Epitaph's own](native.md) if its program carries a note that asks for them. Their numbers have a bit that no Linux call has. They work with the registers as they are, as their structures are the same on both architectures.
 
-Both personalities compile into every kernel. A process whose personality uses a different instruction set than the host CPU needs a binary translator, which does not exist yet. `execve` returns `ENOEXEC` for such a binary until it does. The translator will feed decoded syscalls into the same dispatcher, so it adds no second syscall implementation.
+Both personalities compile into every kernel. A process whose personality uses a different instruction set than the host CPU needs a binary translator, a [program that the system installs](translators.md), and `execve` returns `ENOEXEC` without one. The translator makes the program's calls with the program's numbers, which go through the same dispatcher with the program's personality, so there is no second implementation of any call.
 
 ## Virtual memory layout
 
