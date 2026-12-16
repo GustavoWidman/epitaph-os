@@ -8,7 +8,7 @@ mod rw;
 
 use ext4::{Error, Filesystem, NodeKind};
 use rw::churn::{churn, Rng};
-use rw::cut::cut_everywhere;
+use rw::cut::{cut_at, cut_everywhere};
 use rw::{e2fsck_replay, ext4_image, Mem, Node, Rig};
 
 const MIB: u64 = 1 << 20;
@@ -80,6 +80,50 @@ fn a_cut_frees_unlinked_inodes_still_open() {
     };
     let (clean, again) = rw::fsck(&fixed);
     assert!(clean, "{text}\n{again}");
+}
+
+/// The disk keeps what is in freed blocks until the transaction that freed
+/// them is durable: a cut before that brings the directories back whole.
+#[test]
+fn a_cut_finds_what_was_not_freed_yet() {
+    let base = ext4_image(16 * MIB, &[]);
+    let mut rig = Rig::mount(base.clone());
+    let names: Vec<Vec<u8>> = (0..8).map(|n| format!("dir{n}").into_bytes()).collect();
+    for name in &names {
+        rig.create(2, name, NodeKind::Directory).unwrap();
+    }
+    rig.commit();
+    // The directories' blocks are in their places, not in the log.
+    rig.fs.checkpoint().unwrap();
+    let before = rig.dev.events.borrow().len();
+    for name in &names {
+        rig.rmdir(2, name).unwrap();
+    }
+    rig.commit();
+    let after = rig.dev.events.borrow().len();
+    let mut rng = Rng(5);
+    for upto in before..=after {
+        cut_at(&base, &rig, upto, &mut rng);
+    }
+}
+
+/// What is written while a commit is on its way keeps clear of the blocks
+/// that the commit frees, which the disk is about to discard.
+#[test]
+fn a_commit_discards_nothing_written_since() {
+    let mut rig = Rig::mount(ext4_image(16 * MIB, &[]));
+    let data = rw::pattern(7, 4 * MIB as usize);
+    let old = rig.create(2, b"old", NodeKind::Regular).unwrap();
+    rig.write(old, 0, &data).unwrap();
+    rig.commit();
+    rig.unlink(2, b"old").unwrap();
+    let commit = rig.fs.prepare_commit().unwrap().unwrap();
+    let new = rig.create(2, b"new", NodeKind::Regular).unwrap();
+    rig.write(new, 0, &data).unwrap();
+    let written = commit.write(&rig.dev);
+    rig.fs.finish_commit(commit, written).unwrap();
+    rig.check_live();
+    rig.finish();
 }
 
 /// Of files that no directory names a cut leaves nothing, and of one that

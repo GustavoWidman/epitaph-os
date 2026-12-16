@@ -32,6 +32,9 @@ pub struct Commit {
     /// The transaction's sequence, `None` without a journal.
     sequence: Option<u32>,
     writes: Ordered,
+    /// The blocks it freed, start and length, which stay out of the
+    /// allocator until it is finished.
+    freed: Vec<(u64, u64)>,
 }
 
 /// A checkpoint on its way to the disk, from
@@ -73,11 +76,16 @@ impl Commit {
     /// Writes the transaction to the log, with the journal superblock when
     /// the log was empty, flushes, writes its commit block and flushes;
     /// without a journal, writes its blocks to their places and flushes.
-    /// Once it returns `Ok`, the transaction survives a crash. It needs
-    /// nothing of the filesystem, so a caller runs it without the lock it
-    /// guards the filesystem with.
+    /// Once it returns `Ok`, the transaction survives a crash, and the
+    /// device has discarded the blocks it freed. It needs nothing of the
+    /// filesystem, so a caller runs it without the lock it guards the
+    /// filesystem with.
     pub fn write<D: BlockDevice>(&self, device: &D) -> Result<(), Error> {
-        self.writes.write(device)
+        self.writes.write(device)?;
+        if !self.freed.is_empty() {
+            device.discard(&self.freed);
+        }
+        Ok(())
     }
 }
 
@@ -197,9 +205,11 @@ impl<S: BlockDevice> Filesystem<S> {
                 .map(|(&block, bytes)| (block * bs, bytes.clone()))
                 .collect();
             state.committed = blocks;
+            let freed = core::mem::take(&mut state.freed);
+            let runs = freed.iter().collect();
             state.in_flight = Some(InFlight::Commit {
                 sequence: None,
-                freed: core::mem::take(&mut state.freed),
+                freed,
             });
             return Ok(Commit {
                 sequence: None,
@@ -207,6 +217,7 @@ impl<S: BlockDevice> Filesystem<S> {
                     blocks: writes,
                     seal: None,
                 },
+                freed: runs,
             });
         };
         let count = state.txn.blocks.len();
@@ -224,9 +235,11 @@ impl<S: BlockDevice> Filesystem<S> {
         let journal = state.journal.as_mut().ok_or(Error::Invalid)?;
         let logged = journal.log(&blocks, &revokes, now)?;
         state.committed.extend(blocks);
+        let freed = core::mem::take(&mut state.freed);
+        let runs = freed.iter().collect();
         state.in_flight = Some(InFlight::Commit {
             sequence: Some(logged.sequence),
-            freed: core::mem::take(&mut state.freed),
+            freed,
         });
         Ok(Commit {
             sequence: Some(logged.sequence),
@@ -234,15 +247,16 @@ impl<S: BlockDevice> Filesystem<S> {
                 blocks: logged.blocks,
                 seal: Some(logged.commit),
             },
+            freed: runs,
         })
     }
 
     /// Takes back `commit` with what [`Commit::write`] returned. On `Ok`
     /// the transaction counts as committed and the blocks it freed go back
     /// to the allocator: they leave the committed blocks, so no checkpoint
-    /// writes an old copy over what they hold next, and the device may
-    /// discard them. On `Err` the filesystem is failed, as
-    /// [`Filesystem::commit`] leaves it, and the error comes back.
+    /// writes an old copy over what they hold next. On `Err` the filesystem
+    /// is failed, as [`Filesystem::commit`] leaves it, and the error comes
+    /// back.
     pub fn finish_commit(
         &mut self,
         commit: Commit,
@@ -274,7 +288,6 @@ impl<S: BlockDevice> Filesystem<S> {
             for block in copies {
                 state.committed.remove(&block);
             }
-            self.source.discard(start, len);
         }
         Ok(())
     }

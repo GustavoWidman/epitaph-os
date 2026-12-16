@@ -47,7 +47,7 @@ impl BlockFile {
         self.device.cache.forget(pages.clone());
         let result = self
             .device
-            .erase(op, start / SECTOR_SIZE, len / SECTOR_SIZE);
+            .erase(op, [(start / SECTOR_SIZE, len / SECTOR_SIZE)]);
         self.device.cache.forget(pages);
         result
     }
