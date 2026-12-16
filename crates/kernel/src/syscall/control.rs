@@ -127,6 +127,20 @@ pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Contro
         return told;
     }
     let mut tell = |level, kind, data| told.push(Control { level, kind, data });
+    let socket = SocketOption::SOL_SOCKET.0;
+    if tells.has(Tells::DROPS) && arrival.drops != 0 {
+        tell(socket, 40, arrival.drops.to_ne_bytes().to_vec());
+    }
+    if tells.has(Tells::MARK) {
+        tell(socket, SO_MARK, arrival.mark.to_ne_bytes().to_vec());
+    }
+    if tells.has(Tells::PRIORITY) {
+        tell(
+            socket,
+            super::inet::SO_PRIORITY,
+            arrival.priority.to_ne_bytes().to_vec(),
+        );
+    }
     if let Some(segment) = arrival.segment {
         let segment = i32::from(segment).to_ne_bytes();
         tell(IPPROTO_UDP, UDP_GRO, segment.to_vec());
@@ -158,6 +172,26 @@ pub(super) fn told(net: &Net, options: &Common, arrival: &Arrival) -> Vec<Contro
         if tells.has(Tells::CLASS) {
             tell(IPPROTO_IPV6, IPV6_TCLASS, number(arrival.tos));
         }
+    }
+    let (want, level, kind, family) = if arrival.to.is_ipv4() {
+        (
+            Tells::DESTINATION,
+            IPPROTO_IP,
+            super::inet::IP_ORIGDSTADDR,
+            Family::V4,
+        )
+    } else {
+        (
+            Tells::DESTINATION6,
+            IPPROTO_IPV6,
+            super::inet::IPV6_ORIGDSTADDR,
+            Family::V6,
+        )
+    };
+    if tells.has(want) {
+        let (address, len) =
+            super::inet::encode(family, core::net::SocketAddr::new(arrival.to, arrival.port));
+        tell(level, kind, address[..len].to_vec());
     }
     told
 }

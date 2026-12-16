@@ -196,7 +196,7 @@ impl Discover {
 
 /// A set of the things a receive can tell of a datagram besides its bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tells(u8);
+pub struct Tells(u16);
 
 impl Tells {
     /// `IP_PKTINFO`: where the datagram was sent and where it came in.
@@ -211,6 +211,11 @@ impl Tells {
     pub const HOP_LIMIT: Tells = Tells(1 << 4);
     /// `IPV6_RECVTCLASS`
     pub const CLASS: Tells = Tells(1 << 5);
+    pub const DESTINATION: Tells = Tells(1 << 6);
+    pub const DESTINATION6: Tells = Tells(1 << 7);
+    pub const MARK: Tells = Tells(1 << 8);
+    pub const PRIORITY: Tells = Tells(1 << 9);
+    pub const DROPS: Tells = Tells(1 << 10);
 
     pub fn has(self, one: Tells) -> bool {
         self.0 & one.0 != 0
@@ -224,6 +229,10 @@ impl Tells {
 /// What the IP header and the arrival of a datagram say of it.
 #[derive(Clone, Copy, Debug)]
 pub struct Arrival {
+    pub port: u16,
+    pub priority: u32,
+    pub mark: u32,
+    pub drops: u32,
     pub to: IpAddr,
     pub index: u32,
     pub ttl: u8,
@@ -237,6 +246,10 @@ pub struct Arrival {
 impl Arrival {
     pub fn of(datagram: &Datagram, index: u32) -> Arrival {
         Arrival {
+            port: 0,
+            priority: 0,
+            mark: 0,
+            drops: 0,
             to: datagram.dst,
             index,
             ttl: datagram.ttl,
@@ -923,6 +936,8 @@ fn output(
     meta: &mut Meta,
     out: &mut Queue,
 ) -> bool {
+    meta.mark = sender.mark;
+    meta.priority = sender.transmit.priority;
     let filtered = out.is_filtered_leaving();
     // What is said for this machine needs no route, but passes hooks by.
     if let Some(generation) = sender.local.filter(|_| !filtered) {
@@ -992,8 +1007,6 @@ fn output_filtered(
         return true;
     };
     let v6 = datagram.dst.is_ipv6();
-    meta.mark = sender.mark;
-    meta.priority = sender.transmit.priority;
     let mut crossing = Crossing {
         hook: Hook::Output,
         iif: None,
@@ -1062,7 +1075,17 @@ fn leave_whole(
                     kind: None,
                 };
                 irq::with_room(|| {
-                    input(config, packet.clone(), entrance, &mut Meta::default(), out)
+                    input(
+                        config,
+                        packet.clone(),
+                        entrance,
+                        &mut Meta {
+                            mark: meta.mark,
+                            priority: meta.priority,
+                            ..Meta::default()
+                        },
+                        out,
+                    )
                 });
             }
         }
@@ -1381,7 +1404,7 @@ fn input(config: &Config, packet: Packet, entrance: Entrance, meta: &mut Meta, o
             return;
         }
     }
-    dispatch(&datagram, index, kind == RouteKind::Broadcast, out);
+    dispatch(&datagram, index, kind == RouteKind::Broadcast, meta, out);
 }
 
 /// Takes a packet through the first hook. One whose connection matters has to
@@ -1429,7 +1452,7 @@ fn reassemble(fragment: Datagram, link: &Link, out: &mut Queue) -> Option<Datagr
     }
 }
 
-fn dispatch(datagram: &Datagram, index: u32, group: bool, out: &mut Queue) {
+fn dispatch(datagram: &Datagram, index: u32, group: bool, meta: &Meta, out: &mut Queue) {
     let v6 = datagram.dst.is_ipv6();
     if matches!(datagram.protocol, ip::TCP | ip::UDP) && out.net.inet.raw.has_taps() {
         icmp::deliver_raw(out.net, datagram, datagram.protocol, index);
@@ -1439,7 +1462,7 @@ fn dispatch(datagram: &Datagram, index: u32, group: bool, out: &mut Queue) {
     }
     out.net.inet.stats.count(v6, Stat::InDelivers);
     match datagram.protocol {
-        ip::UDP => udp::input(datagram, index, group, out),
+        ip::UDP => udp::input(datagram, index, group, meta, out),
         2 if !v6 => {
             multicast::reports::input(out.net, index, datagram);
             icmp::deliver_raw(out.net, datagram, 2, index);

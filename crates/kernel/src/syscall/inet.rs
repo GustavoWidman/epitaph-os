@@ -94,6 +94,11 @@ pub(super) const UDP_GRO: u32 = 104;
 pub(super) const IP_TOS: u32 = 1;
 pub(super) const IP_TTL: u32 = 2;
 const IP_HDRINCL: u32 = 3;
+pub(super) const IP_ORIGDSTADDR: u32 = 20;
+pub(super) const IPV6_ORIGDSTADDR: u32 = 74;
+const SO_RXQ_OVFL: u32 = 40;
+const SO_RCVMARK: u32 = 75;
+const SO_RCVPRIORITY: u32 = 82;
 const IP_UNICAST_IF: u32 = 50;
 const IP_LOCAL_PORT_RANGE: u32 = 51;
 const IPV6_UNICAST_IF: u32 = 76;
@@ -326,7 +331,7 @@ impl Argument {
 
 /// Encodes `address` as the socket's family names addresses: an IPv6
 /// socket shows an IPv4 address mapped.
-fn encode(family: Family, address: SocketAddr) -> ([u8; SOCKADDR_IN6], usize) {
+pub(super) fn encode(family: Family, address: SocketAddr) -> ([u8; SOCKADDR_IN6], usize) {
     let mut bytes = [0u8; SOCKADDR_IN6];
     bytes[2..4].copy_from_slice(&address.port().to_be_bytes());
     match (family, address.ip()) {
@@ -721,6 +726,9 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
                 options.txtime.unwrap_or(0).to_ne_bytes(),
             ]
             .concat(),
+            SO_RXQ_OVFL | SO_RCVMARK | SO_RCVPRIORITY if matches!(socket, Socket::Udp(_)) => {
+                int(options.tells.has(told_by(level, name)).into())
+            }
             name if Stamps::timestamping(name) => options.stamps.flags().to_vec(),
             name if Stamps::have(name) => int(options.stamps.is_on(name).into()),
             SO_BINDTODEVICE => bound_device(&socket),
@@ -798,7 +806,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IP_TOS => int(options.tos.into()),
             IP_TTL => int(options.ttl.into()),
             IP_MTU => path_mtu(&socket)?,
-            IP_PKTINFO | IP_RECVTTL | IP_RECVTOS => {
+            IP_PKTINFO | IP_RECVTTL | IP_RECVTOS | IP_ORIGDSTADDR => {
                 int(options.tells.has(told_by(level, name)).into())
             }
             IP_FREEBIND => int(options.freebind.into()),
@@ -835,7 +843,7 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
             IPV6_MULTICAST_LOOP => int(options.multicast6.looping.into()),
             IPV6_MULTICAST_ALL => int(options.multicast6.all.into()),
             MCAST_MSFILTER => return multicast::get(&socket, true, name, room),
-            IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
+            IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS | IPV6_ORIGDSTADDR => {
                 int(options.tells.has(told_by(level, name)).into())
             }
             IPV6_FREEBIND => int(options.freebind.into()),
@@ -876,6 +884,11 @@ pub fn getsockopt(socket: Socket, level: u32, name: u32, room: OptionRoom) -> Re
 /// What the option `name` of `level` has a receive tell.
 fn told_by(level: u32, name: u32) -> Tells {
     match (level, name) {
+        (1, SO_RXQ_OVFL) => Tells::DROPS,
+        (1, SO_RCVMARK) => Tells::MARK,
+        (1, SO_RCVPRIORITY) => Tells::PRIORITY,
+        (IPPROTO_IP, IP_ORIGDSTADDR) => Tells::DESTINATION,
+        (IPPROTO_IPV6, IPV6_ORIGDSTADDR) => Tells::DESTINATION6,
         (IPPROTO_IP, IP_PKTINFO) => Tells::INFO,
         (IPPROTO_IP, IP_RECVTTL) => Tells::TTL,
         (IPPROTO_IP, _) => Tells::TOS,
@@ -1037,6 +1050,12 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     return Err(Errno::EINVAL);
                 }
                 set_common(&socket, |options| options.txtime = Some(flags));
+            }
+            SO_RXQ_OVFL | SO_RCVMARK | SO_RCVPRIORITY if matches!(socket, Socket::Udp(_)) => {
+                let on = flag()?;
+                set_common(&socket, |options| {
+                    options.tells.set(told_by(level, name), on)
+                });
             }
             name if Stamps::timestamping(name) => {
                 let request = Stamps::request(
@@ -1250,7 +1269,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                     };
                     set_common(&socket, |options| options.multicast.hops = ttl);
                 }
-                IP_PKTINFO | IP_RECVTTL | IP_RECVTOS => {
+                IP_PKTINFO | IP_RECVTTL | IP_RECVTOS | IP_ORIGDSTADDR => {
                     let on = flag()?;
                     let tells = told_by(level, name);
                     set_common(&socket, |options| options.tells.set(tells, on));
@@ -1363,7 +1382,7 @@ pub fn setsockopt(socket: Socket, level: u32, name: u32, value: u64, length: u32
                 _ => return Err(Errno::ENOPROTOOPT),
             },
             IPV6_MTU_DISCOVER => set_discover(&socket, value, length)?,
-            IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS => {
+            IPV6_RECVPKTINFO | IPV6_RECVHOPLIMIT | IPV6_RECVTCLASS | IPV6_ORIGDSTADDR => {
                 let on = flag()?;
                 let tells = told_by(level, name);
                 set_common(&socket, |options| options.tells.set(tells, on));
