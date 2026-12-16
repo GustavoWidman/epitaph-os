@@ -691,3 +691,56 @@ impl X86 {
         self.bytes(&[0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0]); // SETNE AL, MOVZX EAX,AL
     }
 }
+
+impl X86 {
+    /// BT r/m64,imm8 leaves the selected bit in carry.
+    pub(super) fn test_bit(&mut self, slot: u8, bit: u8) {
+        if let Some(r) = self.reg(Place::State(slot)) {
+            self.bytes(&[0x48 | r >> 3, 0x0f, 0xba, 0xe0 | (r & 7)]);
+        } else {
+            self.bytes(&[0x48, 0x0f, 0xba, 0xa7]);
+            self.bytes(&(u32::from(slot) * 8).to_le_bytes());
+        }
+        self.0.push(bit);
+    }
+
+    pub(super) fn flag_literal(&mut self, slot: u8, bit: u8) {
+        self.bytes(&[0xc6, 0x87]);
+        self.bytes(&(u32::from(slot) * 8).to_le_bytes());
+        self.0.push(bit);
+    }
+
+    /// MOVK updates one 16-bit field. Rotate a pinned register to put
+    /// the selected halfword in the low position for MOV r16,imm16.
+    pub(super) fn insert_word(&mut self, slot: u8, bits: u8, shift: u8, value: u16) {
+        if let Some(r) = self.reg(Place::State(slot)) {
+            if shift != 0 {
+                self.width_prefix(bits, 0, r);
+                self.bytes(&[0xc1, 0xc8 | (r & 7), shift]);
+            }
+            self.0.push(0x66);
+            if r >= 8 {
+                self.0.push(0x41);
+            }
+            self.0.push(0xb8 | (r & 7));
+            self.bytes(&value.to_le_bytes());
+            if shift != 0 {
+                self.width_prefix(bits, 0, r);
+                self.bytes(&[0xc1, 0xc0 | (r & 7), shift]);
+            } else if bits == 32 {
+                self.width_prefix(32, r, r);
+                self.bytes(&[0x89, 0xc0 | (r & 7) << 3 | (r & 7)]);
+            }
+        } else {
+            let base = u32::from(slot) * 8;
+            self.bytes(&[0x66, 0xc7, 0x87]);
+            self.bytes(&(base + u32::from(shift / 8)).to_le_bytes());
+            self.bytes(&value.to_le_bytes());
+            if bits == 32 {
+                self.bytes(&[0xc7, 0x87]);
+                self.bytes(&(base + 4).to_le_bytes());
+                self.bytes(&[0; 4]);
+            }
+        }
+    }
+}

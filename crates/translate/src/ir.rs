@@ -197,8 +197,35 @@ pub(super) enum Stack {
     Return(u32),
 }
 
+/// AArch64 forms that can directly update register homes or test an
+/// operand on x86. The ordinary operations define their dependencies.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ArmForm {
+    Test {
+        reg: u8,
+        bits: u8,
+        bit: Option<u8>,
+        nonzero: bool,
+    },
+    Keep {
+        reg: u8,
+        bits: u8,
+        shift: u8,
+        value: u16,
+    },
+    Compare {
+        lhs: u8,
+        rhs: Value,
+        bits: u8,
+        op: Alu,
+        cond: u8,
+        fallback: u8,
+    },
+}
+
 #[derive(Debug)]
 pub(super) struct Instruction {
+    pub arm: Option<ArmForm>,
     pub stack: Option<Stack>,
     pub shifted: Option<Shifted>,
     pub shift: Option<Shift>,
@@ -215,6 +242,7 @@ pub(super) struct Instruction {
 }
 
 pub(super) struct Builder {
+    pub arm: Cell<Option<ArmForm>>,
     pub stack: Cell<Option<Stack>>,
     pub shifted: Cell<Option<Shifted>>,
     pub shift: Cell<Option<Shift>>,
@@ -238,6 +266,7 @@ pub(super) fn mask(bits: u8) -> u64 {
 impl Builder {
     pub(super) fn new(guest: Arch) -> Self {
         Self {
+            arm: Cell::new(None),
             stack: Cell::new(None),
             shifted: Cell::new(None),
             shift: Cell::new(None),
@@ -272,6 +301,7 @@ impl Builder {
             self.write(crate::RESERVATION, Imm(0));
         }
         Instruction {
+            arm: self.arm.get(),
             stack: self.stack.get(),
             shifted: self.shifted.get(),
             shift: self.shift.get(),

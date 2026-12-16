@@ -225,6 +225,42 @@ fn extensions(rng: &mut Random) {
 }
 
 fn arm_data(rng: &mut Random) {
+    for i in 0..256u32 {
+        let mut a = sample(Arch::Arm, rng);
+        let r = 1 + rng.next() as u32 % 4;
+        let wide = i & 1;
+        let half = rng.next() as u32 % (2 + 2 * wide);
+        let word = 0x72800000 | wide << 31 | half << 21 | (rng.next() as u32 & 65535) << 5 | r;
+        a.bytes = word.to_le_bytes().to_vec();
+        compare(&a);
+        let mut branch = 0x34000040 | wide << 31 | ((i >> 1) & 1) << 24 | r;
+        if i & 4 != 0 {
+            branch |= 1 << 25 | ((i >> 3) & 31) << 19;
+        } else if i & 8 == 0 {
+            a.before.r[r as usize] = if wide == 0 { 1 << 32 } else { 0 };
+        }
+        a.bytes = [branch, 0xd2800023]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let result = a.linked();
+        if HOST == Arch::Arm {
+            assert_eq!(result, a.execute(true), "{branch:08x}");
+        }
+        let src = a.before.r[r as usize];
+        let set = if i & 4 != 0 {
+            (src >> (32 * wide + (i >> 3))) & 1 != 0
+        } else if wide != 0 {
+            src != 0
+        } else {
+            src as u32 != 0
+        };
+        if set != (i & 2 != 0) {
+            a.before.r[3] = 1;
+        }
+        a.before.pc = 8;
+        assert_eq!(result, (a.before, a.memory));
+    }
     for op in [
         0x5ac00000u32,
         0x5ac00400,

@@ -3,6 +3,7 @@
 
 mod asm;
 mod atomic;
+mod forms;
 use asm::{LOAD, STORE};
 mod division;
 mod shifted;
@@ -454,12 +455,17 @@ impl Machine for X86 {
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
         self.1.is_some()
-            && (i.comparison.is_some_and(|c| c.guest == Arch::Arm)
+            && (i.arm.is_some()
+                || i.comparison.is_some_and(|c| c.guest == Arch::Arm)
                 || i.vector.is_some()
                 || (i.shifted.is_some() && i.arithmetic.is_none_or(|a| a.live != 0)))
     }
     fn instruction(&mut self, i: &Instruction, _: crate::Features) -> bool {
         if self.specialized(i) {
+            if let Some(form) = i.arm {
+                self.arm_form(form, i);
+                return true;
+            }
             if let Some(c) = i.comparison {
                 if !i.writes.is_empty() {
                     self.compare_scalar(c)

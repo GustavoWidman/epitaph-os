@@ -176,6 +176,17 @@ pub fn unit<'a>(
             }
             previous = i.arithmetic.map(|a| a.op);
             ir::native_flags(i);
+            if !native {
+                if let Some(ir::ArmForm::Test { bit, nonzero, .. }) = i.arm {
+                    // BT sets CF to the selected bit. CMP with zero sets
+                    // ZF for a zero input. Flip the low bit for JNC/JNZ.
+                    i.condition = Some(if bit.is_some() {
+                        2 + u8::from(!nonzero)
+                    } else {
+                        4 + u8::from(nonzero)
+                    });
+                }
+            }
             if native {
                 emit::addresses(i, features)
             }

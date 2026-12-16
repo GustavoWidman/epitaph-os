@@ -7,7 +7,7 @@ use vector::{simd, structures};
 use crate::ir::{
     mask,
     Alu::{self, *},
-    Atomic, Builder,
+    ArmForm, Atomic, Builder,
     Value::{self, *},
 };
 use crate::{Exit, TLS};
@@ -82,7 +82,18 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             } else {
                 b.low(reg(m), bits)
             };
-            let cond = b.condition(i.field(12, 4) as u8);
+            let code = i.field(12, 4) as u8;
+            if code < 8 && n != SP {
+                b.arm.set(Some(ArmForm::Compare {
+                    lhs: n,
+                    rhs: if i.bit(11) { Imm(m.into()) } else { reg(m) },
+                    bits,
+                    op,
+                    cond: code,
+                    fallback: (w & 15) as u8,
+                }));
+            }
+            let cond = b.condition(code);
             b.flags(op, x, y, b.low(b.alu(op, x, y), bits), bits);
             condition_flags(b, &i, cond)
         }
@@ -213,6 +224,14 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             b.branch(b.condition(code), pc.wrapping_add(i.offset(5, 19, 2)), next)
         }
         _ if w & 0x7e000000 == 0x34000000 || w & 0x7e000000 == 0x36000000 => {
+            if d != SP {
+                b.arm.set(Some(ArmForm::Test {
+                    reg: d,
+                    bits,
+                    bit: i.bit(25).then_some(i.r(19) | ((w >> 26) as u8 & 32)),
+                    nonzero: i.bit(24),
+                }));
+            }
             let (value, width) = if i.bit(25) {
                 (b.bit(reg(d), i.r(19) | ((w >> 26) as u8 & 32)), 14)
             } else {
@@ -243,7 +262,15 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
             let v = match i.field(29, 2) {
                 0 => Imm(!imm),
                 2 => Imm(imm),
-                3 => b.alu(Or, b.alu(And, reg(d), Imm(!(0xffff << shift))), Imm(imm)),
+                3 => {
+                    b.arm.set(Some(ArmForm::Keep {
+                        reg: d,
+                        bits,
+                        shift: shift as u8,
+                        value: i.field(5, 16) as u16,
+                    }));
+                    b.alu(Or, b.alu(And, reg(d), Imm(!(0xffff << shift))), Imm(imm))
+                }
                 _ => return None,
             };
             put(b, d, b.low(v, bits))
