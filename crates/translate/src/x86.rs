@@ -550,6 +550,7 @@ impl Reader<'_> {
         let bits = self.bits();
         match op {
             0xa2 => self.cpuid(),
+            0xa4 | 0xa5 | 0xac | 0xad => self.double_shift(op, bits)?,
             0xae if !self.word
                 && self.repeat == 0
                 && matches!(self.byte()?, 0xe8 | 0xf0 | 0xf8) =>
@@ -715,6 +716,41 @@ impl Reader<'_> {
         }
     }
 
+    fn double_shift(&mut self, op: u8, bits: u8) -> Option<()> {
+        let (r, rm) = self.modrm(bits)?;
+        let b = self.b;
+        let count = if op & 1 == 0 {
+            Imm(self.byte()?.into())
+        } else {
+            Reg(RCX)
+        };
+        let n = b.low(count, if bits == 64 { 6 } else { 5 });
+        let zero = b.alu(Eq, n, Imm(0));
+        let rest = b.alu(Sub, Imm(bits.into()), n);
+        let x = self.get(rm, bits);
+        let y = b.low(Reg(r), bits);
+        let (left, right, carry) = if op & 8 == 0 {
+            (b.alu(Shl, x, n), b.alu(Shr, y, rest), b.alu(Shr, x, rest))
+        } else {
+            (
+                b.alu(Shl, y, rest),
+                b.alu(Shr, x, n),
+                b.alu(Shr, x, b.alu(Sub, n, Imm(1))),
+            )
+        };
+        let result = b.select(zero, x, b.low(b.alu(Or, left, right), bits));
+        b.flags(And, x, Imm(0), result, bits);
+        for flag in [N, Z, P, A] {
+            b.flag(flag, |v| b.select(zero, Reg(flag), v));
+        }
+        b.flag(C, |_| b.select(zero, Reg(C), b.low(carry, 1)));
+        b.flag(V, |_| {
+            b.select(zero, Reg(V), b.bit(b.alu(Xor, x, result), bits - 1))
+        });
+        self.put(rm, bits, result);
+        Some(())
+    }
+
     fn shift(&mut self, op: u8, bits: u8) -> Option<()> {
         let (group, rm) = self.modrm(bits)?;
         let count = match op {
@@ -724,11 +760,29 @@ impl Reader<'_> {
         };
         let b = self.b;
         let count = b.low(count, if bits == 64 { 6 } else { 5 });
+        let kind = group & 7;
+        let count = if matches!(kind, 2 | 3) && bits < 32 {
+            // The ring includes CF. After masking the shift count, at
+            // most two conditional subtractions reduce it modulo 9 or 17.
+            let reduce = |n, step: u8| {
+                b.select(
+                    b.alu(Less, n, Imm(step.into())),
+                    n,
+                    b.alu(Sub, n, Imm(step.into())),
+                )
+            };
+            if bits == 8 {
+                reduce(reduce(count, 18), 9)
+            } else {
+                reduce(count, 17)
+            }
+        } else {
+            count
+        };
         let zero = b.alu(Eq, count, Imm(0));
         let x = self.get(rm, bits);
         let sign = b.bit(x, bits - 1);
         let remaining = b.alu(Sub, Imm(bits.into()), count);
-        let kind = group & 7;
         let (result, carry, overflow) = match kind {
             0 | 1 => {
                 let n = b.alu(And, count, Imm((bits - 1).into()));
@@ -739,6 +793,32 @@ impl Reader<'_> {
                 let carry = if kind == 0 { b.bit(v, 0) } else { msb };
                 let high = if kind == 0 { carry } else { b.bit(v, bits - 2) };
                 (v, carry, b.alu(Xor, msb, high))
+            }
+            2 | 3 => {
+                let minus_one = b.alu(Sub, count, Imm(1));
+                let (direction, incoming, outgoing) = if kind == 2 {
+                    (Shl, minus_one, remaining)
+                } else {
+                    (Shr, remaining, minus_one)
+                };
+                // Split the wraparound into two shifts so a count of one
+                // never needs a host shift by the full register width.
+                let other = if kind == 2 { Shr } else { Shl };
+                let wrap = b.alu(other, b.alu(other, x, Imm(1)), remaining);
+                let shifted = b.alu(direction, x, count);
+                let cf = b.alu(Shl, Reg(C), incoming);
+                let result = b.low(b.alu(Or, shifted, b.alu(Or, cf, wrap)), bits);
+                let carry = b.low(b.alu(Shr, x, outgoing), 1);
+                let second = if kind == 2 {
+                    carry
+                } else {
+                    b.bit(result, bits - 2)
+                };
+                (
+                    b.select(zero, x, result),
+                    carry,
+                    b.alu(Xor, b.bit(result, bits - 1), second),
+                )
             }
             4 | 6 => {
                 let v = b.low(b.alu(Shl, x, count), bits);

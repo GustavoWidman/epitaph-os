@@ -64,6 +64,8 @@ pub(super) fn check(count: usize) {
     compare_pairs();
     products();
     carry_chains();
+    double_shifts();
+    carry_rotates();
     indexed_products();
     load_loop();
     packed_arithmetic();
@@ -820,5 +822,103 @@ fn load_loop() {
         state.r[2] = case.memory[7] >> 32;
         state.flags[..4].copy_from_slice(&[1, 1, 0, 0]);
         assert_eq!(actual, (state, case.memory));
+    }
+}
+
+fn double_shifts() {
+    let mut rng = Random(SEED ^ 0xa4);
+    for op in [0xa4, 0xa5, 0xac, 0xad] {
+        for bits in [16, 32, 64] {
+            for i in 0..24 {
+                let mut case = Case::generate(Arch::X86, &mut rng, 0);
+                case.auxiliary = true;
+                case.bytes.clear();
+                match bits {
+                    16 => case.bytes.push(0x66),
+                    64 => case.bytes.push(0x48),
+                    _ => {}
+                }
+                // Counts above 16 are undefined on word operands.
+                let n = match i % 6 {
+                    0 => 0,
+                    1 => 1,
+                    2 => bits - 1,
+                    3 if bits == 16 => 16,
+                    _ => rng.next() as u8 % bits,
+                };
+                let count = n | (rng.next() as u8 & if bits == 64 { 0xc0 } else { 0xe0 });
+                let r = rng.next() as u8 % 3;
+                let mem = i >= 12;
+                let dest = if mem { 0x46 } else { 0xc0 | (i % 3) };
+                case.bytes.extend([0x0f, op, dest | (r << 3)]);
+                if mem {
+                    case.bytes.push((rng.next() % 57) as u8)
+                }
+                if op & 1 == 0 {
+                    case.bytes.push(count)
+                } else {
+                    case.before.r[1] = (case.before.r[1] & !255) | u64::from(count)
+                }
+                let mut actual = case.execute(false);
+                if HOST == Arch::X86 {
+                    let mut expected = case.execute(true);
+                    // AF is undefined on a shift. OF is defined only for
+                    // count one. A zero count preserves all flags.
+                    if n != 0 {
+                        actual.0.flags[5] = 0;
+                        expected.0.flags[5] = 0;
+                    }
+                    if n > 1 {
+                        actual.0.flags[3] = 0;
+                        expected.0.flags[3] = 0;
+                    }
+                    assert_eq!(actual, expected, "{:02x?} n={n}", case.bytes);
+                }
+            }
+        }
+    }
+}
+
+fn carry_rotates() {
+    let mut rng = Random(SEED ^ 0x1c1);
+    for width in [8, 16, 32, 64] {
+        for group in [2, 3] {
+            for i in 0..48 {
+                let mut case = Case::generate(Arch::X86, &mut rng, 0);
+                case.auxiliary = true;
+                case.bytes.clear();
+                match width {
+                    16 => case.bytes.push(0x66),
+                    64 => case.bytes.push(0x48),
+                    _ => {}
+                }
+                let op = [0xc0, 0xd0, 0xd2][i % 3] + u8::from(width != 8);
+                let rm = if i >= 24 {
+                    0x46
+                } else {
+                    0xc0 | (rng.next() as u8 & if width == 8 { 7 } else { 3 })
+                };
+                case.bytes.extend([op, rm | (group << 3)]);
+                if i >= 24 {
+                    case.bytes.push((rng.next() % 57) as u8)
+                }
+                let mut count = [0, 1, width, width + 1, 2, 31, 63, rng.next() as u8][i / 3 % 8];
+                match op & !1 {
+                    0xc0 => case.bytes.push(count),
+                    0xd0 => count = 1,
+                    _ => case.before.r[1] = (case.before.r[1] & !255) | u64::from(count),
+                }
+                let mut actual = case.execute(false);
+                if HOST == Arch::X86 {
+                    let mut expected = case.execute(true);
+                    // OF is undefined for masked counts above one.
+                    if count & (if width == 64 { 63 } else { 31 }) > 1 {
+                        expected.0.flags[3] = 0;
+                        actual.0.flags[3] = 0;
+                    }
+                    assert_eq!(actual, expected, "{:02x?} count={count}", case.bytes);
+                }
+            }
+        }
     }
 }
