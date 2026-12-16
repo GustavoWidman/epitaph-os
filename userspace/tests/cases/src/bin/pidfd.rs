@@ -23,6 +23,7 @@ const SI_QUEUE: i32 = -1;
 
 fn main() {
     exits();
+    isolated(process_signals);
     threads();
     reuse();
     waiting();
@@ -82,6 +83,36 @@ fn exits() {
     expect(pidfd_open(child, 1), Err(EINVAL), "an unknown flag");
     expect(pidfd_open(0, 0), Err(EINVAL), "pid 0");
     expect(pidfd_open(-1, 0), Err(EINVAL), "pid -1");
+}
+
+fn process_signals() {
+    cases::signals::block(&[sys::SIGUSR1]);
+    let (say, hear) = mpsc::channel();
+    let (stop, stopped) = mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let _ = say.send(must(call(Sys::gettid, []), "gettid"));
+        let _ = stopped.recv();
+    });
+    let tid = must(hear.recv(), "thread id");
+    let mut info = [0i32; 32];
+    info[2] = SI_QUEUE;
+    info[6] = 123;
+    let signal = sys::SIGUSR1 as u64;
+    let args = [tid, signal, info.as_ptr() as u64];
+    expect(call(Sys::rt_sigqueueinfo, args), Ok(0), "queue to a thread");
+    expect(
+        cases::signals::take(sys::SIGUSR1).value,
+        123,
+        "queued for the process",
+    );
+    expect(call(Sys::kill, [tid, signal]), Ok(0), "kill a thread");
+    expect(
+        cases::signals::take(sys::SIGUSR1).code,
+        sys::SI_USER,
+        "kill to the process",
+    );
+    drop(stop);
+    thread.join().unwrap();
 }
 
 fn threads() {

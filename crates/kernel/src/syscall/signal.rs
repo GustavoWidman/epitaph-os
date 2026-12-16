@@ -225,13 +225,21 @@ pub(super) fn sent_by_caller(signal: Signal, code: i32) -> Siginfo {
     signal::info_from(signal, code, process.pid(), process.cred().uid)
 }
 
+/// A positive id in a process-directed send may name any of its threads.
+fn recipient(number: Pid) -> Result<Arc<Process>> {
+    let id = process::named(number).ok_or(Errno::ESRCH)?;
+    process::find(id)
+        .or_else(|| process::find_thread_end(id).map(|(process, _)| process))
+        .ok_or(Errno::ESRCH)
+}
+
 pub fn kill(pid: Pid, number: u32) -> Result {
     let signal = signal_number(number)?;
     let info: Option<Message> = signal.map(|signal| sent_by_caller(signal, SI_USER).into());
     let check_only = Signal(0);
     match pid {
         pid if pid > 0 => {
-            let target = process::find_here(pid).ok_or(Errno::ESRCH)?;
+            let target = recipient(pid)?;
             if !signal::may_signal(&target, signal.unwrap_or(check_only)) {
                 return Err(Errno::EPERM);
             }
@@ -318,7 +326,7 @@ fn queued_info(tgid: Pid, number: u32, address: u64) -> Result<Message> {
 pub fn rt_sigqueueinfo(tgid: Pid, number: u32, info: u64) -> Result {
     let signal = signal_number(number)?;
     let info = queued_info(tgid, number, info)?;
-    let target = process::find_here(tgid).ok_or(Errno::ESRCH)?;
+    let target = recipient(tgid)?;
     if !signal::may_signal(&target, signal.unwrap_or(Signal(0))) {
         return Err(Errno::EPERM);
     }
