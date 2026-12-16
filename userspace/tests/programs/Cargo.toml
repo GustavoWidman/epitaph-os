@@ -6,5 +6,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+abi = { path = "../../../crates/abi" }
 cases = { path = "../cases" }
 epitaph = { path = "../../epitaph" }

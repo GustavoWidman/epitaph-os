@@ -5,7 +5,7 @@ mod standalone;
 use std::env;
 use std::fmt::Write;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     let dir = "../cases/src/bin";
@@ -20,6 +20,9 @@ fn main() {
     let mut modules = String::new();
     let mut arms = String::new();
     for (i, path) in paths.iter().enumerate() {
+        if path.is_dir() {
+            copy_modules(path, &out.join(path.file_name().unwrap()));
+        }
         if path.extension().is_none_or(|ext| ext != "rs") {
             continue;
         }
@@ -51,4 +54,14 @@ fn main() {
     )
     .unwrap();
     fs::write(out.join("dispatch.generated.rs"), modules).unwrap();
+}
+
+/// Puts the modules of a test, which are in a directory of its name, beside
+/// the copy of the test.
+fn copy_modules(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for module in fs::read_dir(from).unwrap() {
+        let module = module.unwrap();
+        fs::copy(module.path(), to.join(module.file_name())).unwrap();
+    }
 }

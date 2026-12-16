@@ -10,6 +10,7 @@ version = "0.104.0"
 name = "cases"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "epitaph",
 ]
 
@@ -39,6 +40,7 @@ version = "0.1.0"
 name = "programs"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "cases",
  "epitaph",
 ]
