@@ -29,6 +29,8 @@ const NO_ID: u32 = u32::MAX;
 
 const XATTR_CREATE: u64 = 1;
 const XATTR_REPLACE: u64 = 2;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_EACCESS: u64 = 0x200;
 
 type Entry = (u16, u16, u32);
@@ -682,6 +684,110 @@ fn of_a_mount(dir: &str) {
     expect(new, Ok(named(7, 8)), "the list of a new file");
 }
 
+/// The calls that take a directory and a path, and those that take a
+/// descriptor.
+fn other_calls(dir: &str) {
+    let path = format!("{dir}/file");
+    file(&path, 0o600);
+    let link = format!("{dir}/link");
+    must(symlink("file", &link), "a link");
+    let acl = list(0o600, &[(NAMED_USER, 4, 5)], 4);
+    let dirfd = must(File::open(dir), dir);
+    let open_file = must(File::open(&path), &path);
+    let (dirfd, fd) = (dirfd.as_raw_fd() as u64, open_file.as_raw_fd() as u64);
+    let name = text(ACCESS);
+    let args = |value: u64, len: usize, flags: u32| [value, len as u64 | u64::from(flags) << 32];
+    let setting = args(acl.as_ptr() as u64, acl.len(), 0);
+    let set_at = |fd: u64, path: &str, flags: u64, args: &[u64], size: u64| {
+        let path = text(path);
+        let args = args.as_ptr() as u64;
+        call(
+            Sys::setxattrat,
+            [fd, at(&path), flags, at(&name), args, size],
+        )
+    };
+    let get_at = |fd: u64, path: &str, flags: u64, more: u32| {
+        let path = text(path);
+        let mut room = [0u8; 256];
+        let args = args(room.as_mut_ptr() as u64, room.len(), more);
+        let args = [fd, at(&path), flags, at(&name), args.as_ptr() as u64, 16];
+        let len = call(Sys::getxattrat, args)?;
+        Ok(room[..len as usize].to_vec())
+    };
+    let remove_at = |fd: u64, path: &str, flags: u64| {
+        let path = text(path);
+        call(Sys::removexattrat, [fd, at(&path), flags, at(&name)])
+    };
+    expect(set_at(dirfd, "file", 0, &setting, 16), Ok(0), "setxattrat");
+    expect(get_at(dirfd, "file", 0, 0).as_ref(), Ok(&acl), "getxattrat");
+    expect(
+        get_at(dirfd, "link", 0, 0).as_ref(),
+        Ok(&acl),
+        "through a link",
+    );
+    let nofollow = get_at(dirfd, "link", AT_SYMLINK_NOFOLLOW, 0);
+    expect(nofollow, Err(EOPNOTSUPP), "of a link");
+    let by_fd = get_at(fd, "", AT_EMPTY_PATH, 0);
+    expect(by_fd.as_ref(), Ok(&acl), "of a descriptor");
+    expect(get_at(fd, "", 0, 0), Err(ENOENT), "without a path");
+    expect(get_at(dirfd, "file", 1, 0), Err(EINVAL), "an unknown flag");
+    expect(
+        get_at(dirfd, "file", 0, 1),
+        Err(EINVAL),
+        "flags to read with",
+    );
+    let longer = [setting[0], setting[1], 0];
+    expect(
+        set_at(dirfd, "file", 0, &longer, 24),
+        Ok(0),
+        "more arguments",
+    );
+    let unknown = [setting[0], setting[1], 1];
+    expect(
+        set_at(dirfd, "file", 0, &unknown, 24),
+        Err(E2BIG),
+        "unknown ones",
+    );
+    expect(
+        set_at(dirfd, "file", 0, &setting, 8),
+        Err(EINVAL),
+        "too few",
+    );
+    let mut names = [0u8; 256];
+    let empty = text("");
+    let room = [names.as_mut_ptr() as u64, names.len() as u64];
+    let args = [fd, at(&empty), AT_EMPTY_PATH, room[0], room[1]];
+    let len = must(call(Sys::listxattrat, args), "listxattrat") as usize;
+    let listed = names[..len].split(|&byte| byte == 0);
+    expect(
+        listed.clone().any(|one| one == ACCESS.as_bytes()),
+        true,
+        "the names",
+    );
+    expect(remove_at(dirfd, "file", 0), Ok(0), "removexattrat");
+    expect(
+        get_at(dirfd, "file", 0, 0),
+        Err(ENODATA),
+        "a list that went",
+    );
+
+    let (value, len) = (acl.as_ptr() as u64, acl.len() as u64);
+    expect(
+        call(Sys::fsetxattr, [fd, at(&name), value, len, 0]),
+        Ok(0),
+        "fsetxattr",
+    );
+    let mut room = vec![0u8; 256];
+    let args = [fd, at(&name), room.as_mut_ptr() as u64, 256];
+    let len = must(call(Sys::fgetxattr, args), "fgetxattr");
+    expect(&room[..len as usize], &acl[..], "its value");
+    expect(
+        call(Sys::fremovexattr, [fd, at(&name)]),
+        Ok(0),
+        "fremovexattr",
+    );
+}
+
 /// Checks the lists of files in a new directory of `base`. The program calls
 /// this first, as one of the checks runs it.
 pub fn check(base: &str) {
@@ -692,7 +798,7 @@ pub fn check(base: &str) {
     }
     umask(0o022);
     type Check = fn(&str);
-    let checks: [(&str, Check); 8] = [
+    let checks: [(&str, Check); 9] = [
         ("values", values),
         ("owners_only", owners_only),
         ("followed", followed),
@@ -701,6 +807,7 @@ pub fn check(base: &str) {
         ("inherited", inherited),
         ("of_a_namespace", of_a_namespace),
         ("of_a_mount", of_a_mount),
+        ("other_calls", other_calls),
     ];
     for (name, check) in checks {
         println!("{name}");

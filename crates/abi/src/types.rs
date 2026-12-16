@@ -165,6 +165,16 @@ pod! {
 }
 
 pod! {
+    /// `struct xattr_args`, the argument of `getxattrat` and `setxattrat`.
+    pub struct XattrArgs {
+        pub value: u64,
+        pub size: u32,
+        pub flags: u32,
+    }
+    size = 16;
+}
+
+pod! {
     /// `struct file_handle` of `name_to_handle_at`, before the handle's
     /// bytes.
     pub struct FileHandle {
