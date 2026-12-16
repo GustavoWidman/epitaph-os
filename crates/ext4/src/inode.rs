@@ -17,12 +17,54 @@ pub(crate) const BLOCK_AT: usize = 0x28;
 pub(crate) const CHECKSUM_LO_AT: usize = 0x7C;
 pub(crate) const CHECKSUM_HI_AT: usize = 0x82;
 
-pub(crate) const INDEX_FL: u32 = 0x1000;
+const SECRM_FL: u32 = 0x1;
+const UNRM_FL: u32 = 0x2;
+const COMPR_FL: u32 = 0x4;
+const SYNC_FL: u32 = 0x8;
+const IMMUTABLE_FL: u32 = 0x10;
+const APPEND_FL: u32 = 0x20;
+const NODUMP_FL: u32 = 0x40;
+const NOATIME_FL: u32 = 0x80;
+const NOCOMPR_FL: u32 = 0x400;
 pub(crate) const ENCRYPT_FL: u32 = 0x800;
+pub(crate) const INDEX_FL: u32 = 0x1000;
+const JOURNAL_DATA_FL: u32 = 0x4000;
+const NOTAIL_FL: u32 = 0x8000;
+const DIRSYNC_FL: u32 = 0x1_0000;
 pub(crate) const HUGE_FILE_FL: u32 = 0x40000;
 pub(crate) const EXTENTS_FL: u32 = 0x80000;
+const DAX_FL: u32 = 0x200_0000;
 pub(crate) const INLINE_DATA_FL: u32 = 0x1000_0000;
+const PROJINHERIT_FL: u32 = 0x2000_0000;
 pub(crate) const CASEFOLD_FL: u32 = 0x4000_0000;
+
+/// The flags that programs may see: all but those ext4 marks its own inodes
+/// and sizes with.
+pub const VISIBLE_FLAGS: u32 = 0x725b_dfff;
+/// Those of them that [`Filesystem::set_flags`](crate::Filesystem::set_flags)
+/// changes.
+pub const CHANGEABLE_FLAGS: u32 = COMPR_FL | IMMUTABLE_FL | APPEND_FL | NODUMP_FL | NOATIME_FL;
+
+/// The flags that a new inode of `file_type` gets from its directory, which
+/// has `flags`.
+pub(crate) fn inherited_flags(file_type: FileType, flags: u32) -> u32 {
+    const OF_ANY: u32 = NODUMP_FL | NOATIME_FL;
+    const OF_FILES: u32 = OF_ANY
+        | SECRM_FL
+        | UNRM_FL
+        | COMPR_FL
+        | SYNC_FL
+        | NOCOMPR_FL
+        | JOURNAL_DATA_FL
+        | NOTAIL_FL
+        | DAX_FL;
+    flags
+        & match file_type {
+            FileType::Directory => OF_FILES | DIRSYNC_FL | PROJINHERIT_FL,
+            FileType::Regular => OF_FILES,
+            _ => OF_ANY,
+        }
+}
 
 /// A timestamp: seconds since the epoch and nanoseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
