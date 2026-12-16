@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use net::tcp::{Config, Error, Events, Seq, State};
-use sim::{pattern, v4, v6, Faults, Key, Net};
+use sim::{pattern, v4, v6, Faults, Key, Net, Rng};
 
 const SERVER_PORT: u16 = 80;
 const CLIENT_PORT: u16 = 40000;
@@ -919,4 +919,87 @@ fn bulk_at_loopback_sizes() {
     let took = net.now.since(start);
     assert!(took < Duration::from_millis(1), "took {took:?}");
     assert_eq!(net.a.conn(client).info(net.now).total_retrans, 0);
+}
+
+/// Two ends on one machine hand each other data without segments whenever
+/// everything before it arrived, and go back to segments at any time. The
+/// streams stay whole, and both ends agree on what went by.
+#[test]
+fn data_handed_over_between_segments() {
+    const LENGTH: usize = 3 << 20;
+    const STEP: Duration = Duration::from_millis(1);
+    let faults = Faults {
+        loss: 0.01,
+        duplicate: 0.01,
+        jitter: Duration::from_micros(300),
+        ..Faults::default()
+    };
+    let config = Config {
+        segment_limit: 64 << 10,
+        ..config()
+    };
+    for seed in 80..90 {
+        let mut net = Net::new(v4(1), v4(2), config, faults, seed);
+        net.delay = Duration::from_micros(100);
+        let mut rng = Rng::new(seed + 1000);
+        let (client, server) = handshake(&mut net);
+        let sent = [pattern(LENGTH, seed), pattern(LENGTH, seed + 100)];
+        let (mut written, mut got) = ([0; 2], [Vec::new(), Vec::new()]);
+        let (mut handed, mut goes_straight) = (0, false);
+        for _ in 0..200_000 {
+            if rng.chance(0.01) {
+                goes_straight = !goes_straight;
+            }
+            for (index, a) in [true, false].into_iter().enumerate() {
+                let (from, to) = if a {
+                    (client, server)
+                } else {
+                    (server, client)
+                };
+                let now = net.now;
+                let rest = &sent[index][written[index]..];
+                let piece = &rest[..rest.len().min(1 + rng.below(30_000) as usize)];
+                let unread = net.host(!a).conn(to).readable();
+                let room = config.receive_buffer.saturating_sub(unread);
+                let is_up_to_date = net.host(a).conn(from).is_up_to_date();
+                if goes_straight && is_up_to_date && room > 0 && !piece.is_empty() {
+                    net.host(a).conn(from).handed_over(now, piece.len());
+                    let bytes = net::Bytes::copy_from(piece);
+                    net.host(!a).conn(to).take_over(now, bytes);
+                    written[index] += piece.len();
+                    handed += 1;
+                } else if !goes_straight && rng.chance(0.2) {
+                    if is_up_to_date {
+                        net.host(a).conn(from).saw_window(room);
+                        net.host(!a).conn(to).show_window();
+                    }
+                    net.act(a, |host, now, out| {
+                        written[index] += host.conn(from).write(piece, false);
+                        host.conn(from).output(now, out);
+                    });
+                }
+                if rng.chance(0.2) {
+                    net.act(!a, |host, now, out| {
+                        host.read(now, to, &mut got[index], out)
+                    });
+                }
+            }
+            let end = net.now + STEP;
+            net.run(STEP, |_| false);
+            net.now = net.now.max(end);
+            if got.iter().all(|got| got.len() == LENGTH) {
+                break;
+            }
+        }
+        assert!(got == sent, "{written:?} written");
+        assert!(handed > 20, "{handed} pieces handed over");
+        net.run(Duration::from_secs(5), |_| false);
+        let now = net.now;
+        for (a, key) in [(true, client), (false, server)] {
+            let info = net.host(a).conn(key).info(now);
+            assert_eq!((info.unacked, info.send_queue), (0, 0));
+            assert_eq!(info.bytes_acked, LENGTH as u64);
+            assert_eq!(info.bytes_received, LENGTH as u64);
+        }
+    }
 }

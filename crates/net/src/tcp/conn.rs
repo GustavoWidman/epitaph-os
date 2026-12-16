@@ -127,6 +127,9 @@ pub struct Connection {
     quick_acks: u32,
     /// The program closed the socket: it reads nothing more.
     orphaned: bool,
+    /// The last data came through [`Connection::take_over`], from a peer that
+    /// sees by itself how much room there is.
+    is_seen: bool,
 
     stats: Stats,
 }
@@ -221,6 +224,7 @@ impl Connection {
             unacked_segments: 0,
             quick_acks: QUICK_ACKS,
             orphaned: false,
+            is_seen: false,
             stats: Stats {
                 last_data_sent: now,
                 last_data_received: now,
@@ -431,6 +435,10 @@ impl Connection {
         }
         let advertised = self.rcv_adv.since(self.rcv_nxt);
         let possible = self.window_space();
+        if self.is_seen {
+            self.rcv_adv = self.rcv_nxt + possible.max(advertised);
+            return;
+        }
         let threshold = (self.config.receive_buffer / 2)
             .min(2 * self.rcv_mss)
             .max(1);
@@ -523,6 +531,86 @@ impl Connection {
     /// `TIME_WAIT`, past anything it sent.
     pub fn next_iss(&self) -> Seq {
         self.snd_max + 65535 + 2
+    }
+
+    // Data that goes to a peer on the same machine without segments. Both
+    // ends count it as if it had been sent and acknowledged, so that segments
+    // may go before it and after it.
+
+    /// The first sequence number of this end and of the other.
+    pub fn begins(&self) -> (Seq, Seq) {
+        (self.iss, self.irs)
+    }
+
+    /// Where the data written ends.
+    pub fn written_to(&self) -> Seq {
+        self.snd_end
+    }
+
+    /// Where the data read ends.
+    pub fn read_to(&self) -> Seq {
+        self.rcv_nxt - usize::from(self.fin_received) - self.receive.ready()
+    }
+
+    /// Whether the peer has everything that was written, so that what the
+    /// program writes next may be handed over.
+    pub fn is_up_to_date(&self) -> bool {
+        self.can_send()
+            && !self.config.cork
+            && self.snd_una == self.snd_end
+            && self.snd_max == self.snd_end
+    }
+
+    /// `length` bytes that the program wrote went to the peer.
+    pub fn handed_over(&mut self, now: Instant, length: usize) {
+        self.snd_end = self.snd_end + length;
+        self.snd_una = self.snd_end;
+        self.snd_nxt = self.snd_end;
+        self.snd_max = self.snd_end;
+        self.snd_wl2 = self.snd_end;
+        self.rexmit_hint = self.snd_end;
+        let segments = length.div_ceil(self.mss).max(1) as u32;
+        self.stats.segs_out += segments;
+        self.stats.data_segs_out += segments;
+        self.stats.bytes_sent += length as u64;
+        self.stats.bytes_acked += length as u64;
+        self.stats.last_data_sent = now;
+        self.stats.last_ack_received = now;
+    }
+
+    /// The peer has room for `window` bytes, which no segment said.
+    pub fn saw_window(&mut self, window: usize) {
+        self.snd_wnd = window;
+        self.max_snd_wnd = self.max_snd_wnd.max(window);
+    }
+
+    /// The peer goes by segments again and may know of less room than there
+    /// is: the next one says how much.
+    pub fn show_window(&mut self) {
+        if self.is_seen {
+            self.is_seen = false;
+            self.ack_now = true;
+        }
+    }
+
+    /// Takes in the next bytes of the peer, which handed them over.
+    pub fn take_over(&mut self, now: Instant, bytes: Bytes) {
+        let length = bytes.len();
+        self.receive.push(bytes);
+        self.rcv_nxt = self.rcv_nxt + length;
+        self.rcv_adv = self.rcv_adv.max(self.rcv_nxt + self.window_space());
+        self.snd_wl1 = self.rcv_nxt;
+        self.is_seen = true;
+        self.last_heard = now;
+        self.keepalive_probes = 0;
+        if self.config.keepalive {
+            self.rearm_keepalive(now);
+        }
+        let segments = length.div_ceil(self.mss).max(1) as u32;
+        self.stats.segs_in += segments;
+        self.stats.data_segs_in += segments;
+        self.stats.bytes_received += length as u64;
+        self.stats.last_data_received = now;
     }
 
     // Timers.
@@ -1069,6 +1157,7 @@ impl Connection {
                 return self.abort(out);
             }
             let length = payload.len();
+            self.is_seen = false;
             self.stats.data_segs_in += 1;
             self.stats.last_data_received = now;
             self.rcv_mss = self.rcv_mss.max(length.min(self.adv_mss));
