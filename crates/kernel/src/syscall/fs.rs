@@ -382,6 +382,14 @@ fn control(files: &FdTable, personality: Personality, fd: i32, cmd: u32, arg: u6
         FcntlCmd::F_SETFL => {
             let file = files.get(fd)?;
             let flags = OpenFlags::decode(personality, arg as u32);
+            if !flags.contains(OpenFlags::O_APPEND)
+                && file.access().is_some_and(|access| access.writable())
+                && file
+                    .path()
+                    .is_some_and(|path| path.has_flag(vfs::flags::APPEND))
+            {
+                return Err(Errno::EPERM);
+            }
             let hides = flags.contains(OpenFlags::O_NOATIME)
                 && !file.flags().contains(OpenFlags::O_NOATIME);
             if let (true, Some(location)) = (hides, file.path()) {
@@ -549,6 +557,19 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
     match Ioctl(cmd) {
         Ioctl::FIOCLEX => with_files(|files| files.set_cloexec(fd, true)).map(|()| 0),
         Ioctl::FIONCLEX => with_files(|files| files.set_cloexec(fd, false)).map(|()| 0),
+        Ioctl::FS_IOC_GETFLAGS | Ioctl::FS_IOC_SETFLAGS => {
+            if file.is_path_only() {
+                return Err(Errno::EBADF);
+            }
+            let path = file.path().ok_or(Errno::ENOTTY)?;
+            let flags = path.inode().file_flags().ok_or(Errno::ENOTTY)?;
+            if Ioctl(cmd) == Ioctl::FS_IOC_GETFLAGS {
+                uaccess::write(arg, &flags)?;
+            } else {
+                path.set_file_flags(&process::cred(), uaccess::read(arg)?)?;
+            }
+            Ok(0)
+        }
         Ioctl::FICLONE | Ioctl::FICLONERANGE => {
             let source = if Ioctl(cmd) == Ioctl::FICLONERANGE {
                 uaccess::read::<[u64; 4]>(arg)?[0]
