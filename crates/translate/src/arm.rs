@@ -1023,6 +1023,32 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
             b.write(dst, b.low(result, width));
             b.write(dst + 1, Imm(0))
         }
+        _ if matches!(
+            w & 0xbf3ffc00,
+            0x0e209800 | 0x0e208800 | 0x2e208800 | 0x2e209800 | 0x0e20a800
+        ) =>
+        {
+            let width = 8 << i.field(22, 2);
+            if width == 64 && !i.bit(30) {
+                return None;
+            }
+            for half in 0..2 {
+                let source = Reg(x + half);
+                let value = if half == 1 && !i.bit(30) {
+                    Imm(0)
+                } else {
+                    let greater = |v, t| b.lanes(Lane::Greater(true), width, v, t);
+                    match w & 0xbf3ffc00 {
+                        0x0e209800 => b.packed(Eq, width, source, Imm(0)),
+                        0x0e208800 => greater(source, Imm(0)),
+                        0x2e208800 => b.alu(Xor, greater(Imm(0), source), Imm(u64::MAX)),
+                        0x2e209800 => b.alu(Xor, greater(source, Imm(0)), Imm(u64::MAX)),
+                        _ => greater(Imm(0), source),
+                    }
+                };
+                b.write(dst + half, value)
+            }
+        }
         _ if w & 0xbf3ffc00 == 0x2e204800 => {
             let width = 8 << i.field(22, 2);
             if width == 64 {

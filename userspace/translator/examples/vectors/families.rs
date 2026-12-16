@@ -54,7 +54,9 @@ pub(super) fn check(count: usize) {
     permute();
     table_lookup();
     lane_widths();
+    rotates();
     reductions();
+    compare_zero();
     int_float();
     move_lanes();
     structures();
@@ -703,6 +705,46 @@ fn reductions() {
                 word |= size << 22
                     | u32::from(size == 3 || i & 4 != 0) << 30
                     | (rng.next() as u32 & 7) << 16;
+            }
+            case.bytes = word.to_le_bytes().to_vec();
+            let actual = case.execute(false);
+            if HOST == Arch::Arm {
+                assert_eq!(actual, case.execute(true), "{word:08x}")
+            }
+        }
+    }
+}
+
+fn rotates() {
+    let mut rng = Random(SEED ^ 0x47);
+    for i in 0..128u32 {
+        let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+        let wide = i & 1;
+        let count = i / 2 & (31 | wide << 5);
+        // EXTR W1,W2,W2,#n aliases an immediate rotate.
+        let word = 0x13820041 | wide << 31 | wide << 22 | count << 10;
+        case.bytes = word.to_le_bytes().to_vec();
+        let actual = case.execute(false);
+        if HOST == Arch::Arm {
+            assert_eq!(actual, case.execute(true), "{word:08x}")
+        }
+    }
+}
+
+fn compare_zero() {
+    let mut rng = Random(SEED ^ 0x98);
+    for op in [0x0e209800, 0x0e208800, 0x2e208800, 0x2e209800, 0x0e20a800] {
+        for i in 0..16u32 {
+            let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+            let size = i % 4;
+            let n = (rng.next() as u32) & 7;
+            let word = op
+                | size << 22
+                | u32::from(size == 3 || i & 4 != 0) << 30
+                | n << 5
+                | (rng.next() as u32 & 7);
+            if i & 8 != 0 {
+                case.before.v[n as usize][0] = 0
             }
             case.bytes = word.to_le_bytes().to_vec();
             let actual = case.execute(false);
