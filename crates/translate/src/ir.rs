@@ -22,6 +22,11 @@ pub(super) enum Alu {
     Or,
     Xor,
     Mul,
+    High,
+    SignedHigh,
+    Div,
+    Clz,
+    ReverseBytes,
     Shl,
     Shr,
     Sar,
@@ -39,6 +44,11 @@ impl Alu {
             Or => a | b,
             Xor => a ^ b,
             Mul => a.wrapping_mul(b),
+            High => ((u128::from(a) * u128::from(b)) >> 64) as u64,
+            SignedHigh => ((i128::from(a as i64) * i128::from(b as i64)) >> 64) as u64,
+            Div => a.checked_div(b).unwrap_or(0),
+            Clz => a.leading_zeros().into(),
+            ReverseBytes => a.swap_bytes(),
             Shl => a.wrapping_shl(b as u32),
             Shr => a.wrapping_shr(b as u32),
             Sar => (a as i64).wrapping_shr(b as u32) as u64,
@@ -188,6 +198,37 @@ impl Builder {
             base
         }
     }
+    /// The sign of the operands still decides overflow with a carry
+    /// input. If the unsigned comparison ties, the extra bit decides.
+    pub(super) fn with_carry(&self, op: Alu, x: Value, y: Value, bits: u8, flags: bool) -> Value {
+        let complement = op == Sub && self.guest == Arch::Arm;
+        let input = if complement {
+            self.invert(Reg(C))
+        } else {
+            Reg(C)
+        };
+        let result = self.low(self.alu(op, self.alu(op, x, y), input), bits);
+        if flags {
+            self.flags(op, x, y, result, bits);
+            let tie = self.alu(Eq, x, if op == Sub { y } else { result });
+            self.flag(C, |v| self.select(tie, Reg(C), v));
+        }
+        result
+    }
+
+    pub(super) fn reverse_bits(&self, mut x: Value) -> Value {
+        for (distance, mask) in [
+            (1, 0x5555555555555555),
+            (2, 0x3333333333333333),
+            (4, 0x0f0f0f0f0f0f0f0f),
+        ] {
+            let l = self.alu(Shl, self.alu(And, x, Imm(mask)), Imm(distance));
+            let r = self.alu(And, self.alu(Shr, x, Imm(distance)), Imm(mask));
+            x = self.alu(Or, l, r)
+        }
+        self.alu(ReverseBytes, x, Imm(0))
+    }
+
     pub(super) fn flags(&self, op: Alu, x: Value, y: Value, result: Value, bits: u8) {
         self.write(Z, self.alu(Eq, result, Imm(0)));
         self.write(N, self.bit(result, bits - 1));

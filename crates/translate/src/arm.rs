@@ -168,6 +168,74 @@ pub(super) fn read(b: &Builder, pc: u64, bytes: &[u8]) -> Option<usize> {
         _ if w & 0x1f800000 == 0x11000000 || w & 0x1f000000 == 0x0b000000 => add_sub(b, &i)?,
         _ if w & 0x1f800000 == 0x12000000 || w & 0x1f000000 == 0x0a000000 => logical(b, &i)?,
         _ if w & 0x1f800000 == 0x13000000 => bitfield(b, &i)?,
+        _ if w & 0x1fe0fc00 == 0x1a000000 => {
+            let op = if i.bit(30) { Sub } else { Add };
+            put(
+                b,
+                d,
+                b.with_carry(
+                    op,
+                    b.low(reg(n), bits),
+                    b.low(reg(m), bits),
+                    bits,
+                    i.bit(29),
+                ),
+            )
+        }
+        _ if w & 0xff60fc00 == 0x9b407c00 => put(
+            b,
+            d,
+            b.alu(if i.bit(23) { High } else { SignedHigh }, reg(n), reg(m)),
+        ),
+        _ if w & 0xff600000 == 0x9b200000 => {
+            let widen = |v| {
+                if i.bit(23) {
+                    b.low(v, 32)
+                } else {
+                    b.signed(v, 32)
+                }
+            };
+            let product = b.alu(Mul, widen(reg(n)), widen(reg(m)));
+            put(
+                b,
+                d,
+                b.alu(if i.bit(15) { Sub } else { Add }, reg(i.r(10)), product),
+            )
+        }
+        _ if w & 0x7fe0f800 == 0x1ac00800 => {
+            let x = b.low(reg(n), bits);
+            let y = b.low(reg(m), bits);
+            let value = if i.bit(10) {
+                let absolute =
+                    |v| b.select(b.bit(v, bits - 1), b.low(b.alu(Sub, Imm(0), v), bits), v);
+                let q = b.alu(Div, absolute(x), absolute(y));
+                let negative = b.bit(b.alu(Xor, x, y), bits - 1);
+                b.select(negative, b.alu(Sub, Imm(0), q), q)
+            } else {
+                b.alu(Div, x, y)
+            };
+            put(b, d, b.low(value, bits))
+        }
+        _ if w & 0x7ffffc00 == 0x5ac01000 => {
+            let zeros = b.alu(Clz, b.low(reg(n), bits), Imm(0));
+            put(b, d, b.alu(Sub, zeros, Imm((64 - bits).into())))
+        }
+        _ if w & 0x7ffffc00 == 0x5ac00000
+            || w & 0x7ffffc00 == 0x5ac00800
+            || w & 0xfffffc00 == 0xdac00c00 =>
+        {
+            let value = if i.field(10, 2) == 0 {
+                b.reverse_bits(reg(n))
+            } else {
+                b.alu(ReverseBytes, reg(n), Imm(0))
+            };
+            let value = if bits == 64 && i.field(10, 2) == 2 {
+                shifted(b, value, 3, Imm(32), 64)
+            } else {
+                b.alu(Shr, value, Imm((64 - bits).into()))
+            };
+            put(b, d, value)
+        }
         _ if w & 0x7fe00000 == 0x1b000000 => {
             let product = b.alu(Mul, reg(n), reg(m));
             let result = b.alu(if i.bit(15) { Sub } else { Add }, reg(i.r(10)), product);

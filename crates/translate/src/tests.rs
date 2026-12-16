@@ -270,3 +270,51 @@ fn shifts_preserve_flags_for_a_masked_zero_count() {
     assert_eq!(cpu.slots[0], u64::MAX);
     assert_eq!(&cpu.slots[C as usize..=A as usize], &[1; 6])
 }
+
+#[test]
+fn high_half_and_overflow() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = u64::MAX;
+    cpu.slots[1] = 2;
+    cpu.run(X86, &[0x48, 0xf7, 0xe1]).unwrap();
+    assert_eq!(
+        (cpu.slots[2], cpu.slots[0], cpu.slots[V as usize]),
+        (1, u64::MAX - 1, 1)
+    );
+    cpu.run(X86, &[0x48, 0xf7, 0xe9]).unwrap();
+    assert_eq!(
+        (cpu.slots[2], cpu.slots[0], cpu.slots[C as usize]),
+        (u64::MAX, u64::MAX - 3, 0)
+    );
+    cpu.run(Arm, &0x9bc17c02u32.to_le_bytes()).unwrap();
+    assert_eq!(cpu.slots[2], 1);
+}
+
+#[test]
+fn arm_division_is_total() {
+    for (x, y, expected) in [
+        (7, 0, 0),
+        (i64::MIN, -1, i64::MIN),
+        (-19, 4, -4),
+        (10, -3, -3),
+    ] {
+        let mut cpu = Cpu::new();
+        cpu.slots[1] = x as u64;
+        cpu.slots[2] = y as u64;
+        cpu.run(Arm, &0x9ac20c21u32.to_le_bytes()).unwrap();
+        assert_eq!(cpu.slots[1], expected as u64)
+    }
+}
+
+#[test]
+fn carry_in_breaks_ties() {
+    let mut cpu = Cpu::new();
+    cpu.slots[0] = 8;
+    cpu.slots[1] = u64::MAX;
+    cpu.slots[C as usize] = 1;
+    cpu.run(X86, &[0x48, 0x11, 0xc8]).unwrap();
+    assert_eq!((cpu.slots[0], cpu.slots[C as usize]), (8, 1));
+    cpu.slots[1] = 8;
+    cpu.run(X86, &[0x48, 0x19, 0xc8]).unwrap();
+    assert_eq!((cpu.slots[0], cpu.slots[C as usize]), (u64::MAX, 1))
+}

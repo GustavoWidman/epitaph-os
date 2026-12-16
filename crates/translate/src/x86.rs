@@ -199,16 +199,21 @@ impl Reader<'_> {
     }
     fn arithmetic(&self, group: u8, dest: Operand, y: Value, bits: u8) -> Option<()> {
         let op = match group {
-            0 => Add,
+            0 | 2 => Add,
             1 => Or,
             4 | 8 => And,
-            5 | 7 => Sub,
+            3 | 5 | 7 => Sub,
             6 => Xor,
             _ => return None,
         };
         let x = self.get(dest, bits);
-        let result = self.b.low(self.b.alu(op, x, y), bits);
-        self.b.flags(op, x, y, result, bits);
+        let result = if matches!(group, 2 | 3) {
+            self.b.with_carry(op, x, y, bits, true)
+        } else {
+            let result = self.b.low(self.b.alu(op, x, y), bits);
+            self.b.flags(op, x, y, result, bits);
+            result
+        };
         if group < 7 {
             self.put(dest, bits, result)
         }
@@ -248,6 +253,11 @@ impl Reader<'_> {
             0x68 | 0x6a if !self.word => {
                 let value = self.signed(if op == 0x68 { 32 } else { 8 })?;
                 self.push(Imm(value))
+            }
+            0x69 | 0x6b => {
+                let (r, rm) = self.modrm(width)?;
+                let imm = self.signed(if op == 0x6b { 8 } else { width.min(32) })?;
+                self.multiply(width, self.get(rm, width), Imm(imm), true, Some(r))
             }
             0x70..=0x7f => self.branch(op, 8)?,
             0x80 | 0x81 | 0x83 => {
@@ -322,6 +332,7 @@ impl Reader<'_> {
                         b.flags(Sub, Imm(0), x, result, bits);
                         self.put(rm, bits, result)
                     }
+                    4 | 5 => self.multiply(bits, Reg(RAX), self.get(rm, bits), g & 1 != 0, None),
                     _ => return None,
                 }
             }
@@ -343,6 +354,40 @@ impl Reader<'_> {
         }
         Some(())
     }
+    fn multiply(&self, bits: u8, x: Value, y: Value, signed: bool, destination: Option<u8>) {
+        let b = self.b;
+        let widen = |v| {
+            if signed {
+                b.signed(v, bits)
+            } else {
+                b.low(v, bits)
+            }
+        };
+        let (a, c) = (widen(x), widen(y));
+        let product = b.alu(Mul, a, c);
+        let hi = if bits == 64 {
+            b.alu(if signed { SignedHigh } else { High }, a, c)
+        } else {
+            b.low(b.alu(Shr, product, Imm(bits.into())), bits)
+        };
+        let expected = if signed {
+            b.low(b.alu(Sar, b.signed(product, bits), Imm(63)), bits)
+        } else {
+            Imm(0)
+        };
+        let overflow = b.invert(b.alu(Eq, hi, expected));
+        b.write(C, overflow);
+        b.write(V, overflow);
+        match destination {
+            Some(r) => self.put(Operand::Register(r), bits, product),
+            None if bits == 8 => self.put(Operand::Register(RAX), 16, product),
+            None => {
+                self.put(Operand::Register(RAX), bits, product);
+                self.put(Operand::Register(RDX), bits, hi)
+            }
+        }
+    }
+
     fn escape(&mut self) -> Option<()> {
         let b = self.b;
         let op = self.byte()?;
@@ -375,6 +420,27 @@ impl Reader<'_> {
             0x90..=0x9f => {
                 let (_, rm) = self.modrm(8)?;
                 self.put(rm, 8, b.condition(op & 15))
+            }
+            0xaf => {
+                let (r, rm) = self.modrm(bits)?;
+                self.multiply(bits, Reg(r), self.get(rm, bits), true, Some(r))
+            }
+            0xbc | 0xbd if self.repeat == 0 => {
+                let (r, rm) = self.modrm(bits)?;
+                let x = self.get(rm, bits);
+                let zero = b.alu(Eq, x, Imm(0));
+                let index = if op == 0xbc {
+                    b.alu(Clz, b.reverse_bits(x), Imm(0))
+                } else {
+                    b.alu(Sub, Imm(63), b.alu(Clz, x, Imm(0)))
+                };
+                b.write(Z, zero);
+                self.put(Operand::Register(r), bits, b.select(zero, Reg(r), index))
+            }
+            0xc8..=0xcf if bits != 16 => {
+                let r = self.ext(op);
+                let full = b.alu(ReverseBytes, Reg(r), Imm(0));
+                b.write(r, b.alu(Shr, full, Imm((64 - bits).into())))
             }
             0xb6 | 0xb7 | 0xbe | 0xbf => {
                 let source = if op & 1 == 0 { 8 } else { 16 };
