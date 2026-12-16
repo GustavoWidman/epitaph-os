@@ -450,6 +450,7 @@ pub fn softnet(_: &Net) -> String {
     let mut out = String::new();
     for cpu in crate::percpu::all() {
         let [processed, dropped, squeezed, queued] = cpu.backlog.counts();
+        let processed = processed.wrapping_add(crate::irq::count::local_packets(cpu.id));
         let _ = writeln!(out,
             "{processed:08x} {dropped:08x} {squeezed:08x} {0:08x} {0:08x} {0:08x} {0:08x} {0:08x} {0:08x} {0:08x} {0:08x} {queued:08x} {1:08x} {queued:08x} {0:08x}",
             0, cpu.id);

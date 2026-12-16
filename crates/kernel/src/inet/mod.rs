@@ -790,7 +790,7 @@ fn count_request(net: &Net, packet: &Packet, local: bool) {
     let v6 = front.first().is_some_and(|byte| byte >> 4 == 6);
     if local {
         stats.count(v6, Stat::LocalOutput);
-        stats.add(v6, Stat::OutOctets, packet.len());
+        stats.add(v6, Stat::LocalOctets, packet.len());
     } else {
         stats.count(v6, Stat::OutRequests);
     }
@@ -818,8 +818,14 @@ fn output(
     let filtered = out.is_filtered_leaving();
     // What is said for this machine needs no route, but passes hooks by.
     if let Some(generation) = sender.local.filter(|_| !filtered) {
-        count_request(out.net, &packet, true);
-        loopback(config, packet, generation == config.generation, meta, out);
+        loopback(
+            config,
+            packet,
+            generation == config.generation,
+            true,
+            meta,
+            out,
+        );
         return true;
     }
     count_request(out.net, &packet, false);
@@ -949,7 +955,7 @@ fn leave(
         packet.len(),
     );
     if link.interface.kind == Kind::Loopback {
-        loopback(config, packet, path.is_local(), meta, out);
+        loopback(config, packet, path.is_local(), false, meta, out);
         return None;
     }
     if ip::packet_size(&packet) <= path.mtu {
@@ -992,12 +998,25 @@ fn fragments(mut packet: Packet, mtu: usize) -> Vec<Packet> {
 /// sent and received. A packet whose route is known to be `local` needs no
 /// other, and what the filter knows of it stays with it.
 #[inline]
-fn loopback(config: &Config, packet: Packet, local: bool, meta: &mut Meta, out: &mut Queue) {
+fn loopback(
+    config: &Config,
+    packet: Packet,
+    local: bool,
+    direct: bool,
+    meta: &mut Meta,
+    out: &mut Queue,
+) {
     let Some(lo) = config.link(LOOPBACK).filter(|link| link.is_up()) else {
         return;
     };
-    crate::irq::count::receive();
-    lo.interface.count(Count::Received(packet.len()));
+    if direct {
+        // One record supplies both the interface and IP output totals.
+        count_request(out.net, &packet, true);
+        crate::irq::count::local();
+    } else {
+        crate::irq::count::receive();
+        lo.interface.count(Count::Received(packet.len()));
+    }
     if out.net.packets.watched() {
         let kind = netdev::ethernet::ethertype_of(&packet);
         let header = Header::new(Mac::ZERO, Mac::ZERO, kind);

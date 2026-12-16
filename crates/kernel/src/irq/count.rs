@@ -18,12 +18,14 @@ const SOFT: [&str; 10] = [
 struct Counts {
     hard: [AtomicU64; HARD],
     receive: AtomicU64,
+    local: AtomicU64,
 }
 
 static COUNTS: [Counts; MAX_CPUS] = [const {
     Counts {
         hard: [const { AtomicU64::new(0) }; HARD],
         receive: AtomicU64::new(0),
+        local: AtomicU64::new(0),
     }
 }; MAX_CPUS];
 
@@ -49,6 +51,15 @@ pub fn receive() {
     COUNTS[percpu::this().id].receive.fetch_add(1, Relaxed);
 }
 
+/// A direct loopback delivery is one receive pass and one processed packet.
+pub fn local() {
+    COUNTS[percpu::this().id].local.fetch_add(1, Relaxed);
+}
+
+pub fn local_packets(cpu: usize) -> u32 {
+    COUNTS[cpu].local.load(Relaxed) as u32
+}
+
 impl Counts {
     fn hard(&self, i: usize) -> u64 {
         self.hard[i].load(Relaxed)
@@ -59,7 +70,7 @@ impl Counts {
     fn soft(&self, i: usize) -> u64 {
         match i {
             1 => self.hard(0),
-            3 => self.receive.load(Relaxed),
+            3 => self.receive.load(Relaxed) + self.local.load(Relaxed),
             _ => 0,
         }
     }
