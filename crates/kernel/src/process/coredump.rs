@@ -754,8 +754,10 @@ fn extent(space: &AddressSpace, vma: &Vma, filter: Filter) -> Extent {
         true => Extent::Whole,
         false => Extent::Nothing,
     };
+    let written = space.usage(vma).anonymous.pages > 0;
     let file = match &vma.backing {
         Backing::Object { object, .. } => object.file(),
+        Backing::Anonymous if !written => return Extent::Nothing,
         Backing::Anonymous => return whole(Memory::AnonymousPrivate),
     };
     if vma.sharing == Sharing::Shared {
@@ -766,7 +768,6 @@ fn extent(space: &AddressSpace, vma: &Vma, filter: Filter) -> Extent {
             false => Memory::AnonymousShared,
         });
     }
-    let written = space.usage(vma).anonymous.pages > 0;
     if written && filter.wants(Memory::AnonymousPrivate) || filter.wants(Memory::FilePrivate) {
         return Extent::Whole;
     }

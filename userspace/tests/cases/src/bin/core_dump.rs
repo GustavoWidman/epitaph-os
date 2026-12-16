@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cases::corefile::*;
 use cases::filter::{add_filter, no_new_privs, only, KILL_PROCESS, KILL_THREAD};
 use cases::identity::{become_user, expect, must};
-use cases::memory::{Region, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW};
+use cases::memory::{Region, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PAGE, PROT_READ, PROT_RW};
 use cases::raw::{self, call, Sys};
 use cases::supervise::until;
 use cases::trace::{own_tid, Registers, SigInfo};
@@ -458,6 +458,9 @@ fn files(note: &cases::corefile::Note) {
 fn memory() {
     let private = Region::anonymous(8, MAP_PRIVATE);
     let left_out = Region::anonymous(4, MAP_PRIVATE);
+    // A mapping of its own, which joins with no other.
+    let untouched = Region::map(4, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1);
+    let untouched = must(untouched, "mmap");
     let shared = Region::anonymous(4, MAP_SHARED);
     let path = "/tmp/core-dump-file";
     fs::write(path, vec![7u8; 4 * PAGE]).unwrap();
@@ -520,6 +523,12 @@ fn memory() {
         core.segment(start(&left_out)).in_memory,
         whole(&left_out),
         "its size",
+    );
+    let segment = core.segment(start(&untouched));
+    expect(
+        (segment.in_file, segment.in_memory),
+        (0, whole(&untouched)),
+        "memory that nobody touched",
     );
     expect(in_file(&core, &shared), whole(&shared), "shared memory");
     let page = core.memory(shared.page(3) as u64, 1).map(|bytes| bytes[0]);
