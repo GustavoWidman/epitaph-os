@@ -69,7 +69,8 @@ pub fn row(name: &str, id: i32) -> Option<Vec<u64>> {
     let text = fs::read_to_string(&path).unwrap_or_else(|err| fail(format!("{path}: {err}")));
     let columns = text.lines().next().unwrap_or_default();
     let mut rows = text.lines().skip(1).map(|line| {
-        if line.len() != columns.len() {
+        // A process number of six digits is wider than its column.
+        if line.len() < columns.len() {
             fail(format!("{path} has no straight columns:\n{text}"));
         }
         let fields = line.split_whitespace().enumerate();
