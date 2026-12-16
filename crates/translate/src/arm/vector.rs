@@ -128,6 +128,18 @@ pub(super) fn simd(b: &Builder, i: &Word) -> Option<()> {
         _ if w & 0x7fbefc00 == 0x1e380000 => {
             put(b, d, b.truncate_float(bits, a, i.bits(), i.bit(16)))
         }
+        _ if w & 0x7fbe0000 == 0x1e020000 => {
+            let fractional = 64 - i.field(10, 6);
+            if fractional > u32::from(i.bits()) {
+                return None;
+            }
+            // The smallest possible nonzero magnitude is 2^-64. Both
+            // formats can scale this entire range exactly after rounding.
+            let (bias, fraction) = if bits == 64 { (1023, 52) } else { (127, 23) };
+            let factor = u64::from(bias - fractional) << fraction;
+            let value = b.int_float(bits, reg(n), i.bits(), i.bit(16));
+            scalar(b.step(crate::ir::Op::Float(Float::Mul, bits), value, Imm(factor)))
+        }
         _ if w & 0x7fbefc00 == 0x1e220000 => scalar(b.int_float(bits, reg(n), i.bits(), i.bit(16))),
         _ if w & 0xffa01fe0 == 0x1e201000 => scalar(Imm(float_immediate(i.field(13, 8), bits))),
         _ if w & 0xffa00c00 == 0x1e200400 => {

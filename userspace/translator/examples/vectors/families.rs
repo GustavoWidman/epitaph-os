@@ -58,6 +58,7 @@ pub(super) fn check(count: usize) {
     reductions();
     compare_zero();
     int_float();
+    fixed_float();
     compare_float();
     move_lanes();
     packed_reductions();
@@ -963,6 +964,33 @@ fn compare_float() {
                 // represented in the guest floating-point status here.
                 expected.fpsr &= 1 << 27;
                 assert_eq!(actual, (expected, memory), "{:02x?}", case.bytes);
+            }
+        }
+    }
+}
+
+fn fixed_float() {
+    let mut rng = Random(SEED ^ 0xf1ced);
+    for width in [32, 64] {
+        for fractional in 1..=width {
+            for variant in 0..4u32 {
+                let mut case = Case::generate(Arch::Arm, &mut rng, 0);
+                let n = 1 + rng.next() as u32 % 3;
+                let dst = rng.next() as u32 & 7;
+                let word = 0x1e020000
+                    | (u32::from(width == 64) << 31)
+                    | (variant & 1) << 22
+                    | (variant >> 1) << 16
+                    | (64 - fractional) << 10
+                    | n << 5
+                    | dst;
+                case.bytes = word.to_le_bytes().to_vec();
+                let actual = case.execute(false);
+                if HOST == Arch::Arm {
+                    let (mut expected, memory) = case.execute(true);
+                    expected.fpsr &= 1 << 27;
+                    assert_eq!(actual, (expected, memory), "{word:08x}");
+                }
             }
         }
     }
