@@ -226,8 +226,6 @@ ioctl_pidfd02 ioctl_pidfd03 ioctl_pidfd04 ioctl_pidfd05 ioctl_pidfd06
 keyctl25 keyctl26 keyctl27 keyctl28
 # MREMAP_DONTUNMAP returns EINVAL.
 mremap07
-# No /proc/sys/kernel/msg_next_id and shm_next_id.
-msgget04 msgget05 shmget05 shmget06
 # PACKET_VERSION and PACKET_VNET_HDR return ENOPROTOOPT.
 sendto03 setsockopt02 setsockopt09
 # SO_NO_CHECK returns ENOPROTOOPT.

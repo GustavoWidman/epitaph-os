@@ -218,7 +218,40 @@ fn processes() {
     });
 }
 
+fn chosen_ids() {
+    inside(CLONE_NEWIPC, || {
+        for (kind, create) in [
+            ("msg", messages as fn(u64, u64) -> _),
+            ("sem", semaphore),
+            ("shm", segment),
+        ] {
+            let path = format!("/proc/sys/kernel/{kind}_next_id");
+            let read = || must(fs::read_to_string(&path), "read next id");
+            assert_eq!(read().trim(), "-1");
+            for bad in ["-1", "2147483648"] {
+                assert_eq!(
+                    fs::write(&path, bad).unwrap_err().raw_os_error(),
+                    Some(EINVAL)
+                );
+            }
+            for id in [65545, 65546] {
+                must(fs::write(&path, "65545"), "choose id");
+                inside(CLONE_NEWIPC, || assert_eq!(read().trim(), "-1"));
+                assert_eq!(read().trim(), "65545");
+                expect(
+                    create(0, 0o600),
+                    Ok(id),
+                    "first free id at or above the choice",
+                );
+                assert_eq!(read().trim(), "-1");
+            }
+            expect(create(0, 0o600), Ok(0), "normal allocation is independent");
+        }
+    });
+}
+
 fn main() {
+    chosen_ids();
     must(fs::create_dir_all(HERE), "mkdir");
     objects();
     leaving();

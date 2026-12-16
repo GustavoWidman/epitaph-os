@@ -474,6 +474,7 @@ static SYS_KERNEL: Table = Table {
         ),
         ("keys", Entry::Dir(&SYS_KERNEL_KEYS)),
         ("modprobe", Entry::Control(modprobe, set_modprobe)),
+        ("msg_next_id", Entry::NextId(ipc::Object::Message)),
         ("msgmax", Entry::Control(ipc::msgmax, ipc::set_msgmax)),
         ("msgmnb", Entry::Control(ipc::msgmnb, ipc::set_msgmnb)),
         ("msgmni", Entry::Control(ipc::msgmni, ipc::set_msgmni)),
@@ -500,7 +501,9 @@ static SYS_KERNEL: Table = Table {
                 |text| set_limit(&layout::RANDOMIZE, text),
             ),
         ),
+        ("sem_next_id", Entry::NextId(ipc::Object::Semaphore)),
         ("sem", Entry::Control(ipc::sem_limits, ipc::set_sem_limits)),
+        ("shm_next_id", Entry::NextId(ipc::Object::Segment)),
         ("shmall", Entry::Control(ipc::shmall, ipc::set_shmall)),
         ("shmmax", Entry::Control(ipc::shmmax, ipc::set_shmmax)),
         ("shmmni", Entry::Control(ipc::shmmni, ipc::set_shmmni)),
@@ -722,7 +725,7 @@ fn set_within(limit: &AtomicU32, range: RangeInclusive<u32>, text: &[u8]) -> vfs
 }
 
 /// The number in `text`, which Linux keeps in an `int` that is not negative.
-fn number(text: &[u8]) -> vfs::Result<u32> {
+pub(super) fn number(text: &[u8]) -> vfs::Result<u32> {
     let number = core::str::from_utf8(text).ok().map(str::trim);
     let number = number.and_then(|number| number.parse::<u32>().ok());
     let number = number.filter(|&number| number <= i32::MAX as u32);

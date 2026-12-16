@@ -138,6 +138,14 @@ pub enum Query {
 }
 
 impl Sets {
+    pub(super) fn next_id(&self) -> i32 {
+        self.table.lock().ids.next_id()
+    }
+
+    pub(super) fn request_id(&self, id: u32) {
+        self.table.lock().ids.request_id(id);
+    }
+
     pub(super) const fn new(owner: UserNs) -> Sets {
         Sets {
             table: IrqSpinLock::new(Table {
