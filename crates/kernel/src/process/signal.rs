@@ -617,6 +617,13 @@ pub(super) fn wake(task: &Arc<Task>) {
     sched::interrupt(task);
 }
 
+/// Has the thread of `task` end on its way back to user mode.
+pub(super) fn end_thread(task: &Arc<Task>) {
+    let thread = task.user().expect("a process's tasks are user tasks");
+    thread.exit_requested.store(true, Ordering::Release);
+    wake(task);
+}
+
 pub(super) fn wake_all(process: &Process) {
     process.with_threads(|threads| threads.iter().for_each(wake));
 }
