@@ -14,6 +14,8 @@ mod ir;
 mod simd;
 mod x86;
 
+pub use x86::Division;
+
 #[cfg(test)]
 mod tests;
 
@@ -54,6 +56,8 @@ pub enum Exit {
     Return,
     /// Enter the supervisor.
     Trap,
+    /// Complete a double-width x86 division or report a divide error.
+    Divide(Division),
 }
 
 /// The first host byte of an instruction. At a memory access, all guest
@@ -109,6 +113,8 @@ pub struct State {
     /// Local exclusive monitor. The first word holds an address and
     /// width tag, zero when clear. The second holds the loaded value.
     pub exclusive: [u64; 2],
+    /// Operand captured before a [Division] exit.
+    pub divisor: u64,
 }
 
 const PC: u8 = 32;
@@ -123,8 +129,9 @@ const D: u8 = A + 1;
 const VECTOR: u8 = D + 1;
 const RESERVATION: u8 = VECTOR + 64;
 const EXPECTED: u8 = RESERVATION + 1;
+const DIVISOR: u8 = EXPECTED + 1;
 const SLOTS: usize = size_of::<State>() / size_of::<u64>();
-const _: () = assert!(SLOTS == EXPECTED as usize + 1);
+const _: () = assert!(SLOTS == DIVISOR as usize + 1);
 
 /// Guest memory lies below this address. The runtime keeps the first and
 /// last pages inaccessible, including for straddling accesses.

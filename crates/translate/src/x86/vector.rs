@@ -5,6 +5,36 @@ use crate::ir::{Alu::*, Value::*};
 use crate::{simd::Float, VECTOR};
 
 impl Reader<'_> {
+    pub(super) fn shuffle_words(&mut self) -> Option<()> {
+        let b = self.b;
+        let (r, rm) = self.modrm(64)?;
+        let control = self.byte()?;
+        let input = match rm {
+            Operand::Register(n) => [Reg(VECTOR + n * 2), Reg(VECTOR + n * 2 + 1)],
+            _ => {
+                let a = self.addr(rm, true)?;
+                let addr = b.select(b.alu(Eq, b.low(a, 4), Imm(0)), a, Imm(0));
+                [b.load(addr, 64), b.load(b.alu(Add, addr, Imm(8)), 64)]
+            }
+        };
+        let lane = |n| {
+            let select = (control >> (n * 2)) & 3u8;
+            b.low(
+                b.alu(
+                    Shr,
+                    input[usize::from(select / 2)],
+                    Imm(u64::from(select % 2) * 32),
+                ),
+                32,
+            )
+        };
+        for half in 0..2 {
+            let value = b.alu(Or, lane(half * 2), b.alu(Shl, lane(half * 2 + 1), Imm(32)));
+            b.write(VECTOR + 2 * r + half, value);
+        }
+        Some(())
+    }
+
     pub(super) fn vector(&mut self, op: u8) -> Option<()> {
         let b = self.b;
         let aligned = match op {

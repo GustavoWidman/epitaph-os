@@ -638,21 +638,52 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
         }
         _ if w & 0x7fbffc00 == 0x1e260000 && i.bit(31) == i.bit(22) => put(b, d, a),
         _ if w & 0x7fbffc00 == 0x1e270000 && i.bit(31) == i.bit(22) => scalar(reg(n)),
-        _ if w & 0xbff8fc00 == 0x0f00e400 || w & 0xfff8fc00 == 0x6f00e400 => {
-            let byte = (i.field(16, 3) << 5) | i.field(5, 5);
-            let mut value = 0u64;
-            for j in 0..8 {
-                let lane = if !i.bit(29) {
-                    byte
-                } else if byte & (1 << j) != 0 {
-                    255
-                } else {
-                    0
-                };
-                value |= u64::from(lane) << (j * 8)
+        _ if w & 0x9ff80c00 == 0x0f000400 => modified_immediate(b, i, dst)?,
+        _ if w & 0xbf3ffc00 == 0x0e200800 => {
+            // REV64 reverses the lane order within each 64-bit half.
+            let size = i.field(22, 2);
+            if size == 3 {
+                return None;
             }
-            b.write(dst, Imm(value));
-            b.write(dst + 1, Imm(if i.bit(30) { value } else { 0 }))
+            for half in 0..2 {
+                let mut v = Reg(x + half);
+                for stride in size..3 {
+                    let shift = 8 << stride;
+                    let low = u64::MAX / ((1u64 << shift) + 1);
+                    let even = b.alu(Shl, b.alu(And, v, Imm(low)), Imm(shift));
+                    let odd = b.alu(And, b.alu(Shr, v, Imm(shift)), Imm(low));
+                    v = b.alu(Or, even, odd)
+                }
+                b.write(dst + half, if half == 1 && !i.bit(30) { Imm(0) } else { v })
+            }
+        }
+        _ if w & 0xbfe08400 == 0x2e000000 => {
+            let index = i.field(11, 4);
+            let q = i.bit(30);
+            if !q && index >= 8 {
+                return None;
+            }
+            let parts = if q {
+                [x, x + 1, y, y + 1]
+            } else {
+                [x, y, 0, 0]
+            };
+            let shift = u64::from(index % 8) * 8;
+            for half in 0..2 {
+                let n = (index / 8) as usize + half;
+                let value = if !q && half == 1 {
+                    Imm(0)
+                } else if shift == 0 {
+                    Reg(parts[n])
+                } else {
+                    b.alu(
+                        Or,
+                        b.alu(Shr, Reg(parts[n]), Imm(shift)),
+                        b.alu(Shl, Reg(parts[n + 1]), Imm(64 - shift)),
+                    )
+                };
+                b.write(dst + half as u8, value)
+            }
         }
         _ => {
             let logic = w & 0xbfe0fc00;
@@ -688,6 +719,48 @@ fn simd(b: &Builder, i: &Word) -> Option<()> {
                 )
             }
         }
+    }
+    Some(())
+}
+
+/// AdvSIMDExpandImm. Even modes move a literal, odd modes below 12
+/// combine it with the old vector. The last four modes encode masks
+/// and floating-point constants.
+fn modified_immediate(b: &Builder, i: &Word, dst: u8) -> Option<()> {
+    let mode = i.field(12, 4);
+    let inv = i.bit(29);
+    let byte = (i.field(16, 3) << 5) | i.field(5, 5);
+    let repeat = |x: u64, width| x * (u64::MAX / mask(width));
+    let shifted = |n| u64::from(byte) << n;
+    let mut value = match mode {
+        0..=7 => repeat(shifted(8 * (mode / 2)), 32),
+        8..=11 => repeat(shifted(8 * ((mode - 8) / 2)), 16),
+        12 => repeat(shifted(8) | 255, 32),
+        13 => repeat(shifted(16) | 65535, 32),
+        14 if !inv => repeat(byte.into(), 8),
+        14 => (0..8).fold(0u64, |v, n| {
+            if byte & (1 << n) == 0 {
+                v
+            } else {
+                v | (255u64 << (8 * n))
+            }
+        }),
+        15 if !inv => repeat(float_immediate(byte, 32), 32),
+        15 if i.bit(30) => float_immediate(byte, 64),
+        _ => return None,
+    };
+    if inv && mode < 14 {
+        value = !value
+    }
+    for half in 0..2 {
+        let result = if half == 1 && !i.bit(30) {
+            Imm(0)
+        } else if mode < 12 && mode & 1 != 0 {
+            b.alu(if inv { And } else { Or }, Reg(dst + half), Imm(value))
+        } else {
+            Imm(value)
+        };
+        b.write(dst + half, result)
     }
     Some(())
 }

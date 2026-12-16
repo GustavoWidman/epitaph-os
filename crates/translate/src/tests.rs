@@ -540,3 +540,97 @@ fn arm_immediate_float_and_conditional_compare() {
     cpu.run(Arm, &0x1e20042au32.to_le_bytes()).unwrap();
     assert_eq!(&cpu.slots[C as usize..=V as usize], &[1, 0, 1, 0])
 }
+
+#[test]
+fn wide_division_checks_the_quotient_before_writing_either_register() {
+    let divide = |bytes: &[u8], ax, dx, divisor| {
+        let mut cpu = Cpu::new();
+        cpu.slots[..3].copy_from_slice(&[ax, divisor, dx]);
+        let Exit::Divide(op) = cpu.run(X86, bytes).unwrap() else {
+            panic!()
+        };
+        let mut state = State {
+            divisor: cpu.slots[DIVISOR as usize],
+            ..State::default()
+        };
+        state.r[..3].copy_from_slice(&cpu.slots[..3]);
+        let before = state.clone();
+        op.complete(&mut state).map_or_else(
+            || {
+                assert_eq!(state, before);
+                None
+            },
+            |()| {
+                assert_eq!(state.pc, bytes.len() as u64);
+                Some((state.r[0], state.r[2]))
+            },
+        )
+    };
+    // idiv cl, div cx, idiv ecx, div rcx and idiv rcx respectively.
+    assert_eq!(
+        divide(&[0xf6, 0xf9], 0x1234_fff9, 8, 3),
+        Some((0x1234_fffe, 8))
+    );
+    assert_eq!(
+        divide(&[0x66, 0xf7, 0xf1], 0x10002, 0x20001, 5),
+        Some((0x13333, 0x20003))
+    );
+    assert_eq!(
+        divide(&[0xf7, 0xf9], u64::MAX - 8, u64::MAX, 2),
+        Some((0xffff_fffc, 0xffff_ffff))
+    );
+    assert_eq!(divide(&[0x48, 0xf7, 0xf1], 0, 1, 2), Some((1 << 63, 0)));
+    assert_eq!(divide(&[0x48, 0xf7, 0xf9], 0, 1 << 63, u64::MAX), None);
+    assert_eq!(divide(&[0xf6, 0xf9], 128, 0, 1), None);
+    assert_eq!(divide(&[0xf6, 0xf1], 256, 0, 1), None);
+    assert_eq!(divide(&[0xf6, 0xf1], 0, 0, 0), None);
+}
+
+#[test]
+fn cpuid_uses_the_guest_leaf_and_preserves_flags() {
+    let mut cpu = Cpu::new();
+    cpu.slots[C as usize] = 1;
+    cpu.slots[0] = 1 << 32;
+    cpu.run(X86, &[0x0f, 0xa2]).unwrap();
+    assert_eq!(cpu.slots[0], 1);
+    assert_eq!(cpu.slots[3], u32::from_le_bytes(*b"Epit") as u64);
+    cpu.run(X86, &[0x0f, 0xa2]).unwrap();
+    assert_eq!(cpu.slots[2], 1 << 15);
+    assert_eq!(cpu.slots[C as usize], 1);
+}
+
+#[test]
+fn reverse_four_words_in_place() {
+    for (arch, code) in [
+        (Arm, &[0x00, 0x08, 0xa0, 0x4e, 0x00, 0x40, 0x00, 0x6e][..]),
+        (X86, &[0x66, 0x0f, 0x70, 0xc0, 0x1b][..]),
+    ] {
+        let mut cpu = Cpu::new();
+        let at = VECTOR as usize;
+        cpu.slots[at..at + 2].copy_from_slice(&[0x200000001, 0x400000003]);
+        cpu.run(arch, code).unwrap();
+        assert_eq!(&cpu.slots[at..at + 2], &[0x300000004, 0x100000002]);
+    }
+}
+
+#[test]
+fn arbitrary_input_is_bounded() {
+    let mut seed = 0x1234_5678_9012_3456;
+    for _ in 0..16384 {
+        let mut bytes = [0; 16];
+        for byte in &mut bytes {
+            *byte = random(&mut seed) as u8;
+        }
+        for guest in [Arm, X86] {
+            let Ok((mut insns, exit)) = decode(guest, u64::MAX - 3, &bytes) else {
+                continue;
+            };
+            ir::prune(&mut insns);
+            for host in [Arm, X86] {
+                let block = emit::block(host, Features::default(), &insns, exit);
+                assert!(!block.code.is_empty());
+                assert_eq!(block.sites.len(), insns.len());
+            }
+        }
+    }
+}

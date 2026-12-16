@@ -2,7 +2,9 @@
 .globl _start
 _start:
     nop
-#ifdef ILLEGAL
+#ifdef DIVIDE
+    div %rax
+#elif defined(ILLEGAL)
 #ifdef __aarch64__
     .inst 0
 #else

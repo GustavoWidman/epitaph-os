@@ -19,6 +19,7 @@ const HOST: Arch = Arch::X86;
 const HOST: Arch = Arch::Arm;
 const MAX_BLOCKS: usize = 8192;
 const SIGILL: i32 = 4;
+const SIGFPE: i32 = 8;
 const SIGSEGV: i32 = 11;
 
 fn main() -> Result<()> {
@@ -80,7 +81,12 @@ fn main() -> Result<()> {
         } else {
             text.enter(&mut image.state, &mut arena);
         }
-        if text.block.exit == Exit::Trap {
+        if let Exit::Divide(division) = text.block.exit {
+            if division.complete(&mut image.state).is_none() {
+                eprintln!("translator: divide error at {:#x}", image.state.pc);
+                memory::fault(SIGFPE)
+            }
+        } else if text.block.exit == Exit::Trap {
             if profile {
                 let nr = image.state.r[if guest == Arch::Arm { 8 } else { 0 }];
                 if matches!(

@@ -1,7 +1,10 @@
 //! Long mode, AMD64 APM volume 3, chapter 1 and appendix A. Keep
 //! RIP-relative addresses unevaluated until the immediate has been read.
 
+mod division;
 mod vector;
+
+pub use division::Division;
 
 use crate::ir::{
     mask,
@@ -13,6 +16,7 @@ use crate::{Exit, A, C, D, N, P, TLS, V, Z};
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
+const RBX: u8 = 3;
 const RSP: u8 = 4;
 const RBP: u8 = 5;
 const RSI: u8 = 6;
@@ -353,6 +357,17 @@ impl Reader<'_> {
                         self.put(rm, bits, result)
                     }
                     4 | 5 => self.multiply(bits, Reg(RAX), self.get(rm, bits), g & 1 != 0, None),
+                    6 | 7 => {
+                        b.write(crate::DIVISOR, self.get(rm, bits));
+                        b.jump(
+                            Imm(self.pc),
+                            Exit::Divide(Division {
+                                bits,
+                                signed: g & 1 != 0,
+                                next: self.next(),
+                            }),
+                        );
+                    }
                     _ => return None,
                 }
             }
@@ -408,11 +423,46 @@ impl Reader<'_> {
         }
     }
 
+    fn cpuid(&self) {
+        // Describe the guest independently of the host. Partial support
+        // for SSE2 does not suffice to advertise the whole extension.
+        let b = self.b;
+        let leaf = b.low(Reg(RAX), 32);
+        let basic = b.alu(Eq, leaf, Imm(0));
+        let version = b.alu(Eq, leaf, Imm(1));
+        let extended = b.alu(Eq, leaf, Imm(0x8000_0000));
+        let features = b.alu(Eq, leaf, Imm(0x8000_0001));
+        let vendor = |name| Imm(u32::from_le_bytes(name).into());
+        const CMOV: u64 = 1 << 15;
+        const LONG_MODE: u64 = 1 << 29;
+        const SYSCALL: u64 = 1 << 11;
+        b.fence();
+        b.write(
+            RAX,
+            b.select(basic, Imm(1), b.select(extended, Imm(0x8000_0001), Imm(0))),
+        );
+        b.write(RBX, b.select(basic, vendor(*b"Epit"), Imm(0)));
+        b.write(
+            RDX,
+            b.select(
+                basic,
+                vendor(*b"aphO"),
+                b.select(
+                    version,
+                    Imm(CMOV),
+                    b.select(features, Imm(LONG_MODE | SYSCALL), Imm(0)),
+                ),
+            ),
+        );
+        b.write(RCX, b.select(basic, vendor(*b"S   "), Imm(0)));
+    }
+
     fn escape(&mut self) -> Option<()> {
         let b = self.b;
         let op = self.byte()?;
         let bits = self.bits();
         match op {
+            0xa2 => self.cpuid(),
             0xae if !self.word
                 && self.repeat == 0
                 && matches!(self.byte()?, 0xe8 | 0xf0 | 0xf8) =>
@@ -437,6 +487,7 @@ impl Reader<'_> {
             }
             0x10 | 0x11 if self.repeat != 0 => self.scalar(op)?,
             0x2e | 0x2f | 0x58 | 0x59 | 0x5c | 0x5e => self.scalar(op)?,
+            0x70 if self.word && self.repeat == 0 => self.shuffle_words()?,
             0x6e | 0x7e | 0xd6 => self.move_lane(op)?,
             0x10
             | 0x11

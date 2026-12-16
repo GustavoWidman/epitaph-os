@@ -7,6 +7,8 @@ int main(int argc, char **argv) {
     unsigned long n = 0;
     for (const char *p = argv[1]; *p; ++p)
         n = n * 10 + (*p - '0');
+    volatile unsigned long divisor = argc + 11;
+    n = (n / divisor) ^ ((n % divisor) << 32);
     char text[17];
     text[16] = '\n';
     for (int i = 15; i >= 0; --i) {

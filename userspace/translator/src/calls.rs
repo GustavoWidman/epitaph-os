@@ -37,11 +37,12 @@ pub(crate) fn handle(abi: Personality, s: &mut State, arena: &mut Arena, seen: &
         Some(op @ (mmap | munmap | brk | mprotect)) => arena.mapping(op, args),
         Some(
             op @ (read | write | writev | exit | exit_group | clock_gettime | getrandom | futex
-            | set_tid_address | getpid | gettid | sched_yield | close),
+            | ppoll | set_tid_address | getpid | gettid | sched_yield | close),
         ) => {
             let valid = match op {
                 read | write => inside(b, c),
                 writev => inside(b, c.saturating_mul(16)),
+                ppoll => inside(a, b.saturating_mul(8)) && inside(c, 16) && inside(args[3], 8),
                 getrandom => inside(a, b),
                 clock_gettime => inside(b, 16),
                 set_tid_address => inside(a, 4),

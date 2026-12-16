@@ -13,12 +13,16 @@ for arch in aarch64 x86_64; do
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -c answer.c -o "$out/c-$arch.o"
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 -ffp-contract=off -c float.c -o "$out/float-$arch.o"
     rustc --edition 2021 --target "$target" --emit obj -C panic=abort -C opt-level=2 answer.rs -o "$out/rust-$arch.o"
+    rustc --edition 2021 --target "$target" -C linker="$link" -C relocation-model=static -C panic=abort -C opt-level=2 std.rs -o "$out/std-$arch"
     set --
     if [ "$arch" = aarch64 ]; then set -- -march=armv8-a+lse; fi
     "$EPITAPH_CLANG" --target="$target" -ffreestanding -O2 "$@" -c atomic.c -o "$out/atomic-$arch.o"
-    for fault in fault illegal; do
+    faults="fault illegal"
+    if [ "$arch" = x86_64 ]; then faults="$faults divide"; fi
+    for fault in $faults; do
         set --
         if [ "$fault" = illegal ]; then set -- -DILLEGAL; fi
+        if [ "$fault" = divide ]; then set -- -DDIVIDE; fi
         "$EPITAPH_CLANG" --target="$target" "$@" -c fault.S -o "$out/$fault-$arch.o"
         "$link" -flavor gnu -static -Ttext=0x400000 "$out/$fault-$arch.o" -o "$out/$fault-$arch"
     done

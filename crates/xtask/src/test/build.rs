@@ -265,6 +265,8 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                 for name in [
                     "c-aarch64",
                     "c-x86_64",
+                    "std-aarch64",
+                    "std-x86_64",
                     "rust-aarch64",
                     "rust-x86_64",
                     "atomic-x86_64",
@@ -272,6 +274,7 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     "float-x86_64",
                     "float-aarch64",
                     "fault-aarch64",
+                    "divide-x86_64",
                     "fault-x86_64",
                     "illegal-aarch64",
                     "illegal-x86_64",

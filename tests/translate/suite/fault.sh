@@ -15,3 +15,7 @@ for arch in x86_64 aarch64; do
     test "$status" = 132
     grep -F "illegal instruction at 0x40000$offset: [$bytes" /tmp/fault
 done
+status=0
+translator /bin/divide-x86_64 2>/tmp/fault || status=$?
+test "$status" = 136
+grep 'divide error at 0x400001' /tmp/fault
