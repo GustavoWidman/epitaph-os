@@ -190,6 +190,9 @@ impl Reader<'_> {
     }
     fn jump(&self, target: Value, call: bool) {
         let exit = if call {
+            if matches!(target, Imm(_)) {
+                self.b.stack.set(Some(crate::ir::Stack::Call(self.next())));
+            }
             self.push(Imm(self.next()));
             Exit::Call(self.next())
         } else if let Imm(address) = target {
@@ -357,6 +360,9 @@ impl Reader<'_> {
             }
             0xc2 | 0xc3 if !self.word => {
                 let pop = if op == 0xc2 { self.imm(16)? } else { 0 };
+                if pop + 8 < 4096 {
+                    b.stack.set(Some(crate::ir::Stack::Return(8 + pop as u32)));
+                }
                 b.jump(b.load(Reg(RSP), 64), Exit::Return);
                 b.write(RSP, b.alu(Add, Reg(RSP), Imm(8 + pop)))
             }

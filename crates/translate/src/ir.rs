@@ -189,8 +189,17 @@ pub(super) struct Repeat {
     pub copy: bool,
 }
 
+/// A direct x86 call pushes its continuation. A return reads the
+/// destination before advancing the stack by the encoded byte count.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Stack {
+    Call(u64),
+    Return(u32),
+}
+
 #[derive(Debug)]
 pub(super) struct Instruction {
+    pub stack: Option<Stack>,
     pub shifted: Option<Shifted>,
     pub shift: Option<Shift>,
     pub repeat: Option<Repeat>,
@@ -206,6 +215,7 @@ pub(super) struct Instruction {
 }
 
 pub(super) struct Builder {
+    pub stack: Cell<Option<Stack>>,
     pub shifted: Cell<Option<Shifted>>,
     pub shift: Cell<Option<Shift>>,
     pub repeat: Cell<Option<Repeat>>,
@@ -228,6 +238,7 @@ pub(super) fn mask(bits: u8) -> u64 {
 impl Builder {
     pub(super) fn new(guest: Arch) -> Self {
         Self {
+            stack: Cell::new(None),
             shifted: Cell::new(None),
             shift: Cell::new(None),
             repeat: Cell::new(None),
@@ -261,6 +272,7 @@ impl Builder {
             self.write(crate::RESERVATION, Imm(0));
         }
         Instruction {
+            stack: self.stack.get(),
             shifted: self.shifted.get(),
             shift: self.shift.get(),
             repeat: self.repeat.get(),

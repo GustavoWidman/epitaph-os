@@ -20,6 +20,7 @@ pub(super) struct Arm {
     code: Vec<u8>,
     epilogue: Option<usize>,
     ordered: Vec<Ordered>,
+    stack: Option<crate::ir::Stack>,
     native_flags: bool,
     flagm: bool,
 }
@@ -188,13 +189,38 @@ impl Machine for Arm {
     }
     fn specialized(&self, i: &crate::ir::Instruction) -> bool {
         self.native_flags
-            && (i.comparison.is_some()
+            && (i.stack.is_some()
+                || i.comparison.is_some()
                 || i.vector.is_some()
                 || i.repeat.is_some()
                 || i.shift.is_some())
     }
     fn instruction(&mut self, i: &crate::ir::Instruction, features: crate::Features) -> bool {
         if self.specialized(i) {
+            if let Some(stack) = i.stack {
+                const SP: u32 = 10;
+                match stack {
+                    crate::ir::Stack::Call(pc) => {
+                        // X2 supplies both the architectural stack store
+                        // and the host prediction record. Commit RSP last.
+                        self.constant(2, pc);
+                        if features.tso || features.rcpc2 {
+                            self.access(features, 64, false, SP, 2, -8);
+                            self.sub_immediate(SP, SP, 8);
+                        } else {
+                            self.sub_immediate(3, SP, 8);
+                            self.access(features, 64, false, 3, 2, 0);
+                            self.mov(SP, 3);
+                        }
+                    }
+                    crate::ir::Stack::Return(delta) => {
+                        self.access(features, 64, true, SP, 1, 0);
+                        self.add_immediate(SP, SP, delta);
+                    }
+                }
+                self.stack = Some(stack);
+                return true;
+            }
             if let Some(c) = i.comparison {
                 if !i.writes.is_empty() {
                     self.compare_scalar(c)
@@ -290,13 +316,18 @@ impl Machine for Arm {
         self.branch_bit_clear(3, 12, 3); // TBZ X3,#12,room
         self.mov_sp(31, 26);
         self.mov(30, 31);
-        self.read(true, Place::Immediate(next));
+        if !matches!(self.stack.take(), Some(crate::ir::Stack::Call(_))) {
+            self.read(true, Place::Immediate(next));
+        }
         self.push_pair(2, 30);
         self.branch_link()
     }
     fn matched_return(&mut self) {
+        let ready = matches!(self.stack.take(), Some(crate::ir::Stack::Return(_)));
         let empty = self.branch_zero(30, true);
-        self.memory(true, 1, Place::State(crate::PC));
+        if !ready {
+            self.memory(true, 1, Place::State(crate::PC));
+        }
         self.load_double(2, 31); // LDR X2,[SP]
         self.logical(Xor, 64, 3, 1, 2); // EOR X3,X1,X2
         let miss = self.branch_zero(3, false);
@@ -307,6 +338,9 @@ impl Machine for Arm {
         self.mov_sp(31, 26);
         self.mov(30, 31);
         self.bind(empty);
+        if ready {
+            self.memory(false, 1, Place::State(crate::PC));
+        }
     }
     fn divide(&mut self, div: crate::Division) -> Vec<usize> {
         self.integer_division(div)
