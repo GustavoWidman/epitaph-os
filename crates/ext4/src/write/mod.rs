@@ -36,7 +36,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::crc::crc32c;
-use crate::journal::Journal;
+use crate::journal::{Block, Journal};
 use crate::superblock::{self, INCOMPAT_RECOVER};
 use crate::{le16, le32, set16, set32, BlockDevice, BlockSource, Error, Filesystem, Options};
 use crate::{Time, Xattr};
@@ -128,7 +128,7 @@ pub struct Run {
 /// with the commit's writes.
 #[derive(Default)]
 pub(crate) struct Txn {
-    blocks: BTreeMap<u64, Arc<[u8]>>,
+    blocks: BTreeMap<u64, Block>,
 }
 
 /// A commit or checkpoint taken out of the filesystem and not yet handed
@@ -150,7 +150,7 @@ pub(crate) struct State {
     /// The latest committed contents of blocks not yet in their places:
     /// those of transactions in the log, and without a journal those of the
     /// commit being written.
-    committed: BTreeMap<u64, Arc<[u8]>>,
+    committed: BTreeMap<u64, Block>,
     /// Blocks the running transaction freed.
     freed: Runs,
     in_flight: Option<InFlight>,
@@ -217,13 +217,15 @@ impl<S: BlockSource> Filesystem<S> {
             alloc::collections::btree_map::Entry::Vacant(entry) => {
                 let bytes = match state.committed.get(&block) {
                     Some(committed) => committed.clone(),
-                    None => Arc::from(&crate::read_exact(&self.source, block << shift, len)?[..]),
+                    None => {
+                        Arc::new(crate::read_exact(&self.source, block << shift, len)?.to_vec())
+                    }
                 };
                 entry.insert(bytes)
             }
         };
         // A block shared with the committed ones is copied here.
-        Ok(Arc::make_mut(bytes))
+        Ok(&mut Arc::make_mut(bytes)[..])
     }
 
     /// Block `block` in the transaction, zeroed, for a block that held
@@ -237,9 +239,9 @@ impl<S: BlockSource> Filesystem<S> {
         state
             .txn
             .blocks
-            .insert(block, Arc::from(alloc::vec![0u8; len]));
+            .insert(block, Arc::new(alloc::vec![0u8; len]));
         let bytes = state.txn.blocks.get_mut(&block).expect("just inserted");
-        Ok(Arc::make_mut(bytes))
+        Ok(&mut Arc::make_mut(bytes)[..])
     }
 
     /// The superblock's 1024 bytes, in the transaction.

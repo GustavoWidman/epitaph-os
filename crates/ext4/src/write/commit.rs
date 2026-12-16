@@ -8,12 +8,11 @@
 //! and last steps only. [`Filesystem::commit`] and
 //! [`Filesystem::checkpoint`] run all three in a row.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::{InFlight, State};
 use crate::crc::crc32c;
-use crate::journal::BlockWrite;
+use crate::journal::{Block, BlockWrite};
 use crate::superblock::{self, INCOMPAT_RECOVER};
 use crate::{le32, set32, BlockDevice, BlockSource, Error, Filesystem};
 
@@ -229,7 +228,7 @@ impl<S: BlockDevice> Filesystem<S> {
         }
         let state = self.state()?;
         let revokes = state.revokes();
-        let blocks: Vec<(u64, Arc<[u8]>)> =
+        let blocks: Vec<(u64, Block)> =
             core::mem::take(&mut state.txn.blocks).into_iter().collect();
         let now = (state.now.sec, state.now.nsec);
         let journal = state.journal.as_mut().ok_or(Error::Invalid)?;

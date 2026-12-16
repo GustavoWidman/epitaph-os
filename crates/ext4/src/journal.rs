@@ -557,9 +557,14 @@ impl<S: BlockDevice> Filesystem<S> {
     }
 }
 
+/// The bytes of a block, shared between the transaction, the committed blocks
+/// and the writes. They lie apart from the counts of the `Arc`, as both
+/// together would take more than a page.
+pub(crate) type Block = Arc<Vec<u8>>;
+
 /// A write of one whole block: its byte offset on the device and its bytes,
 /// shared so that a write made without the filesystem's lock can hold them.
-pub(crate) type BlockWrite = (u64, Arc<[u8]>);
+pub(crate) type BlockWrite = (u64, Block);
 
 /// One transaction laid out in the log: the blocks to write and flush
 /// before the commit block, which hold the journal superblock too when the
@@ -585,7 +590,7 @@ impl Journal {
     /// first.
     pub(crate) fn log(
         &mut self,
-        blocks: &[(u64, Arc<[u8]>)],
+        blocks: &[(u64, Block)],
         revokes: &[u64],
         now: (i64, u32),
     ) -> Result<Logged, Error> {
@@ -638,7 +643,7 @@ impl Journal {
             for (index, (target, contents)) in chunk.iter().enumerate() {
                 let target = *target;
                 let mut flags = 0;
-                let copy: Arc<[u8]> = if be32(contents, 0) == MAGIC {
+                let copy: Block = if be32(contents, 0) == MAGIC {
                     let mut escaped = contents.to_vec();
                     put32(&mut escaped, 0, 0);
                     flags |= FLAG_ESCAPE;
