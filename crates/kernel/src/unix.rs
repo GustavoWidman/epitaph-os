@@ -710,6 +710,9 @@ impl Socket {
         let result = match self.kind {
             Kind::Stream => self.send_stream(data, ancillary, nonblocking),
             Kind::SeqPacket => {
+                if let Some(error) = self.take_error() {
+                    return Err(error);
+                }
                 let peer = self.connected_peer()?;
                 self.send_message(&peer, data, ancillary, nonblocking)
             }
