@@ -10,7 +10,8 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
+use core::ops::Range;
 
 /// A command descriptor block, padded with zeros to the longest one used.
 pub type Cdb = [u8; 16];
@@ -183,6 +184,31 @@ fn u64_at(data: &[u8], at: usize) -> Option<u64> {
 /// access block device whose logical unit is connected.
 pub fn is_disk(inquiry: &[u8]) -> bool {
     inquiry.first() == Some(&0)
+}
+
+/// What the inquiry data of a unit calls it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub vendor: String,
+    pub model: String,
+    pub revision: String,
+}
+
+/// The names in `inquiry`, each as long as its field, with spaces at its end.
+pub fn identity(inquiry: &[u8]) -> Identity {
+    let text = |field: Range<usize>| {
+        let bytes = inquiry.get(field).unwrap_or(&[]).iter();
+        let shown = |&byte: &u8| match byte {
+            b' '..=b'~' => char::from(byte),
+            _ => ' ',
+        };
+        bytes.map(shown).collect()
+    };
+    Identity {
+        vendor: text(8..16),
+        model: text(16..32),
+        revision: text(32..36),
+    }
 }
 
 /// The logical units `REPORT LUNS` data lists, as the flat numbers a
