@@ -60,8 +60,12 @@ struct Memory {
     hidden: u64,
 }
 
-fn reaches(file: &File, memory: &Memory) {
+/// What anyone reaches who may look into the process, and what only who
+/// traces it does.
+fn reaches(file: &File, memory: &Memory, traces: bool) {
+    let forced = |len| if traces { Ok(len) } else { Err(EIO) };
     let page = PAGE as u64;
+    expect(write(file, b"abcd", memory.private), Ok(4), "write it all");
     expect(read(file, 4, memory.private), Ok(b"abcd".to_vec()), "read");
     expect(write(file, b"xy", memory.private + 1), Ok(2), "write");
     let at = memory.private;
@@ -69,11 +73,12 @@ fn reaches(file: &File, memory: &Memory) {
     // Over what the process may only read, as its own copy.
     expect(
         write(file, b"brk", memory.readable),
-        Ok(3),
+        forced(3),
         "a read-only page",
     );
+    let found = if traces { b"brk\0" } else { b"\0\0\0\0" };
     let readable = read(file, 4, memory.readable);
-    expect(readable, Ok(b"brk\0".to_vec()), "a read-only page");
+    expect(readable, Ok(found.to_vec()), "a read-only page");
     // Not what others see as well.
     let shared = write(file, b"brk", memory.shared);
     expect(shared, Err(EIO), "a read-only page shared with others");
@@ -83,9 +88,13 @@ fn reaches(file: &File, memory: &Memory) {
         "a shared page",
     );
     // Without any right to it, it still opens up.
-    expect(write(file, b"hid", memory.hidden), Ok(3), "a closed page");
+    expect(
+        write(file, b"hid", memory.hidden),
+        forced(3),
+        "a closed page",
+    );
     let hidden = read(file, 3, memory.hidden);
-    expect(hidden, Ok(b"hid".to_vec()), "a closed page");
+    expect(hidden.map(|data| data.len()), forced(3), "a closed page");
 
     // Up to the end of what there is, and nothing from where nothing is.
     let end = memory.private + 2 * page;
@@ -283,7 +292,19 @@ fn main() {
     });
     until("the child sleeps", || state_of(pid) == 'S');
     let file = open(pid);
-    reaches(&file, &memory);
+    expect(
+        read(&file, 4, memory.private),
+        Ok(b"abcd".to_vec()),
+        "a child's",
+    );
+    reaches(&file, &memory, false);
+    must(ptrace(SEIZE, pid, 0, 0), "seize the child");
+    reaches(&file, &memory, true);
+    must(ptrace(INTERRUPT, pid, 0, 0), "interrupt the child");
+    next(pid);
+    must(ptrace(DETACH, pid, 0, 0), "let the child go");
+    let refused = write(&file, b"brk", memory.readable);
+    expect(refused, Err(EIO), "a child let go");
     // SAFETY: as above.
     let own = unsafe { std::slice::from_raw_parts(memory.private as *const u8, 4) };
     expect(own, b"abcd", "the memory of the parent");

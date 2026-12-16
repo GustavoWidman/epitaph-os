@@ -120,14 +120,14 @@ fn held(task: &Arc<Task>, request: TraceRequest, address: u64, data: u64) -> Res
         TraceRequest::PTRACE_PEEKTEXT | TraceRequest::PTRACE_PEEKDATA => {
             let mut word = [0; 8];
             let mm = thread_of(task).live_mm().ok_or(Errno::EIO)?;
-            if memory::peek(&mm, address, &mut word) != word.len() {
+            if memory::peek(&mm, address, &mut word, false) != word.len() {
                 return Err(Errno::EIO);
             }
             uaccess::copy_to_user(data, &word)?;
         }
         TraceRequest::PTRACE_POKETEXT | TraceRequest::PTRACE_POKEDATA => {
             let mm = thread_of(task).live_mm().ok_or(Errno::EIO)?;
-            if memory::poke(&mm, address, &data.to_ne_bytes()) != 8 {
+            if memory::poke(&mm, address, &data.to_ne_bytes(), false) != 8 {
                 return Err(Errno::EIO);
             }
         }

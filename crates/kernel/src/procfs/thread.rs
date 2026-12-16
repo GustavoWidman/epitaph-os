@@ -13,12 +13,13 @@ use abi::{Errno, Rlimit};
 use cred::Capability;
 use vfs::{FileOps, OpenFile, PollEvents, Result};
 
+use super::pid::with_thread;
 use crate::{
     arch::UserFrame,
     calls,
     process::{
-        trace::{access, memory},
-        Mm, Process, Thread, RLIMIT_COUNT, RLIM_INFINITY,
+        trace::{self, access, memory},
+        Mm, Pid, Process, Thread, RLIMIT_COUNT, RLIM_INFINITY,
     },
     sched::{self, report, Task},
 };
@@ -145,13 +146,26 @@ pub(super) fn state(process: &Process, task: Option<&Arc<Task>>) -> (char, &'sta
 }
 
 /// An opening of `/proc/<pid>/mem`: the memory that the process had then.
-/// Once nobody uses that any more, it is an empty file.
-pub(super) struct Memory(Weak<Mm>);
+/// Once nobody uses that any more, it is an empty file. Its protection holds
+/// for everyone but who traces the thread.
+pub(super) struct Memory {
+    mm: Weak<Mm>,
+    pid: Pid,
+}
 
 impl Memory {
-    pub(super) fn of(thread: &Thread) -> Memory {
+    pub(super) fn of(pid: Pid, thread: &Thread) -> Memory {
         let mm = thread.live_mm();
-        Memory(mm.as_ref().map_or_else(Weak::new, Arc::downgrade))
+        let mm = mm.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        Memory { mm, pid }
+    }
+
+    fn is_protected(&self, mm: &Arc<Mm>) -> bool {
+        let traces = with_thread(self.pid, |_, thread| {
+            let has_it = thread.live_mm().is_some_and(|own| Arc::ptr_eq(&own, mm));
+            Ok(has_it && trace::is_traced_by_caller(thread))
+        });
+        !matches!(traces, Ok(true))
     }
 }
 
@@ -182,15 +196,21 @@ impl FileOps for Memory {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        match self.0.upgrade() {
-            Some(mm) => reached(memory::peek(&mm, offset, buf), buf.len()),
+        match self.mm.upgrade() {
+            Some(mm) => {
+                let read = memory::peek(&mm, offset, buf, self.is_protected(&mm));
+                reached(read, buf.len())
+            }
             None => Ok(0),
         }
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
-        match self.0.upgrade() {
-            Some(mm) => reached(memory::poke(&mm, offset, buf), buf.len()),
+        match self.mm.upgrade() {
+            Some(mm) => {
+                let written = memory::poke(&mm, offset, buf, self.is_protected(&mm));
+                reached(written, buf.len())
+            }
             None => Ok(0),
         }
     }
