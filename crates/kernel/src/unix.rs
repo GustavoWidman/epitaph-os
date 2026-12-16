@@ -269,7 +269,7 @@ impl State {
     /// more. `ECONNREFUSED` of a socket that does not listen.
     fn pending(&mut self) -> Result<Option<&mut VecDeque<Arc<Socket>>>, Errno> {
         match &mut self.role {
-            Role::Listening { backlog, pending } if !self.closed => {
+            Role::Listening { backlog, pending } if !self.closed && !self.read_shut => {
                 Ok((pending.len() <= *backlog).then_some(pending))
             }
             _ => Err(Errno::ECONNREFUSED),
@@ -671,27 +671,22 @@ impl Socket {
         };
         let peer = {
             let mut state = self.state.lock();
+            state.read_shut |= read;
+            state.write_shut |= write;
             match &state.role {
-                Role::Connected(peer) => {
-                    let peer = peer.clone();
-                    state.read_shut |= read;
-                    state.write_shut |= write;
-                    peer
-                }
-                _ => {
-                    state.read_shut |= read;
-                    state.write_shut |= write;
-                    return Ok(());
-                }
+                Role::Connected(peer) => Some(peer.clone()),
+                _ => None,
             }
         };
-        if self.kind.connected() {
-            let mut state = peer.state.lock();
-            state.read_shut |= write;
-            state.write_shut |= read;
+        if let Some(peer) = peer.filter(|_| self.kind.connected()) {
+            {
+                let mut state = peer.state.lock();
+                state.read_shut |= write;
+                state.write_shut |= read;
+            }
+            peer.head.notify(HANGUP);
         }
         self.head.notify(HANGUP);
-        peer.head.notify(HANGUP);
         Ok(())
     }
 
