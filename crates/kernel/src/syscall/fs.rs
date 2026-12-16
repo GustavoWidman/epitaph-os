@@ -549,6 +549,29 @@ pub fn ioctl(fd: i32, cmd: u32, arg: u64) -> Result {
     match Ioctl(cmd) {
         Ioctl::FIOCLEX => with_files(|files| files.set_cloexec(fd, true)).map(|()| 0),
         Ioctl::FIONCLEX => with_files(|files| files.set_cloexec(fd, false)).map(|()| 0),
+        Ioctl::FICLONE | Ioctl::FICLONERANGE => {
+            let source = if Ioctl(cmd) == Ioctl::FICLONERANGE {
+                uaccess::read::<[u64; 4]>(arg)?[0]
+            } else {
+                arg
+            };
+            let input = opened(source as i32)?;
+            if input.stat().dev != file.stat().dev {
+                return Err(Errno::EXDEV);
+            }
+            super::splice::check_copy(&input, &file)?;
+            Err(Errno::EOPNOTSUPP)
+        }
+        Ioctl::FS_IOC_FIEMAP => Err(Errno::EOPNOTSUPP),
+        Ioctl::FIONREAD
+            if file
+                .path()
+                .is_some_and(|path| path.file_type() == FileType::Regular) =>
+        {
+            let bytes = file.stat().size.wrapping_sub(file.position() as i64);
+            uaccess::write(arg, &(bytes as i32))?;
+            Ok(0)
+        }
         Ioctl::FIONBIO => {
             let on: i32 = uaccess::read(arg)?;
             let mut flags = file.flags();
