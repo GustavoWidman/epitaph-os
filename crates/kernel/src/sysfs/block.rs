@@ -1,7 +1,6 @@
 //! What a disk and a partition have in their directories.
 
 use alloc::{format, string::String};
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::{
     loop_device::{LO_FLAGS_AUTOCLEAR, LO_FLAGS_DIRECT_IO, LO_FLAGS_PARTSCAN},
@@ -33,10 +32,13 @@ const LOOP: &[File<crate::block::loop_device::Loop>] = &[
 const OWN: &[File<BlockDevice>] = &[
     File::fixed("alignment_offset", "0\n"),
     File::fixed("discard_alignment", "0\n"),
-    File::fixed("inflight", "       0        0\n"),
+    File::text("inflight", |device| {
+        let [reads, writes] = device.stats().inflight();
+        Ok(format!("{reads:8} {writes:8}\n"))
+    }),
     File::text("ro", |device| line(device.read_only().into())),
     File::text("size", |device| line(device.sectors())),
-    File::text("stat", |device| Ok(requests(device))),
+    File::text("stat", |device| Ok(device.stats().line())),
 ];
 
 const PARTITION: &[File<BlockDevice>] = &[
@@ -159,28 +161,6 @@ fn discard_max(disk: &Disk) -> u64 {
 /// The largest request, in KiB.
 fn largest(disk: &Disk) -> u64 {
     disk.limits.max_sectors * SECTOR_SIZE / 1024
-}
-
-/// The requests sent, of reads, writes and discards how many, how many were
-/// merged, their sectors and the time they took, and of flushes how many
-/// and the time. Nothing here counts the zeros.
-fn requests(device: &BlockDevice) -> String {
-    let stats = device.stats();
-    let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-    let [reads, read_sectors] = [&stats.reads, &stats.read_sectors].map(count);
-    let [writes, write_sectors] = [&stats.writes, &stats.write_sectors].map(count);
-    let [discards, discarded] = [&stats.discards, &stats.discard_sectors].map(count);
-    let flushes = count(&stats.flushes);
-    let busy = if device.partition.is_none() {
-        device.disk.busy_ms()
-    } else {
-        0
-    };
-    format!(
-        "{reads:8} {0:8} {read_sectors:8} {0:8} {writes:8} {0:8} {write_sectors:8} {0:8} \
-         {0:8} {busy:8} {0:8} {discards:8} {0:8} {discarded:8} {0:8} {flushes:8} {0:8}\n",
-        0
-    )
 }
 
 /// Calls `then` with the files about `device` that only a disk or a

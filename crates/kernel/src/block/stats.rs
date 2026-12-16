@@ -1,0 +1,146 @@
+//! Request accounting shared by the hardware queues and loop workers.
+
+use alloc::{string::String, sync::Arc};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+use super::{BlockDevice, Completion, Op};
+use crate::time;
+
+const NS_PER_MS: u64 = 1_000_000;
+
+#[derive(Default)]
+struct Operations {
+    completed: AtomicU64,
+    merged: AtomicU64,
+    sectors: AtomicU64,
+    nanos: AtomicU64,
+}
+
+#[derive(Default)]
+pub struct IoStats {
+    reads: Operations,
+    writes: Operations,
+    discards: Operations,
+    flushes: Operations,
+    pending: [AtomicU64; 2],
+    stamp: AtomicU64,
+    busy: AtomicU64,
+}
+
+impl IoStats {
+    fn operations(&self, op: Op) -> &Operations {
+        match op {
+            Op::Read => &self.reads,
+            Op::Write | Op::WriteZeroes => &self.writes,
+            Op::Discard => &self.discards,
+            Op::Flush => &self.flushes,
+        }
+    }
+
+    pub fn inflight(&self) -> [u64; 2] {
+        self.pending.each_ref().map(|n| n.load(Relaxed))
+    }
+
+    /// Charge each interval only once, even when several queues complete
+    /// requests together. The first submission after an idle gap skips it.
+    fn advance(&self, now: u64) {
+        let last = self.stamp.fetch_max(now, Relaxed);
+        if last < now && self.inflight() != [0, 0] {
+            self.busy.fetch_add(now - last, Relaxed);
+        }
+    }
+
+    /// Linux's 17 fields, in 512-byte sectors and milliseconds. Weighted
+    /// time includes every completed request's full duration.
+    pub fn line(&self) -> String {
+        self.advance(time::now().as_nanos());
+        let [reads, writes] = self.inflight();
+        let busy = self.busy.load(Relaxed) / NS_PER_MS;
+        let ops = [&self.reads, &self.writes, &self.discards, &self.flushes];
+        let durations = ops.map(|op| op.nanos.load(Relaxed));
+        let weighted = durations.into_iter().fold(0u64, u64::wrapping_add) / NS_PER_MS;
+        let mut line = String::new();
+        for (i, op) in ops.into_iter().enumerate() {
+            if i == 2 {
+                let _ = write!(line, "{:8} {busy:8} {weighted:8} ", reads + writes);
+            }
+            let _ = write!(line, "{:8} ", op.completed.load(Relaxed));
+            if i != 3 {
+                let _ = write!(
+                    line,
+                    "{:8} {:8} ",
+                    op.merged.load(Relaxed),
+                    op.sectors.load(Relaxed)
+                );
+            }
+            let _ = write!(line, "{:8}", durations[i] / NS_PER_MS);
+            line.push(if i == 3 { '\n' } else { ' ' });
+        }
+        line
+    }
+}
+
+/// One request's share of a batch. It travels with the command through
+/// retries, including when a driver converts it to another command type.
+pub(super) struct Ticket {
+    batch: Arc<Completion>,
+    disk: Arc<IoStats>,
+    partition: Option<Arc<IoStats>>,
+    op: Op,
+    pub(super) merges: u64,
+    start: u64,
+    sectors: u64,
+}
+
+impl Ticket {
+    pub(super) fn new(batch: Arc<Completion>, device: &BlockDevice, op: Op) -> Self {
+        Self {
+            batch,
+            disk: device.disk.stats.clone(),
+            partition: (!device.is_whole() && op != Op::Flush).then(|| device.stats.clone()),
+            op,
+            merges: 0,
+            start: 0,
+            sectors: 0,
+        }
+    }
+
+    fn accounts(&self) -> impl Iterator<Item = &IoStats> {
+        core::iter::once(self.disk.as_ref()).chain(self.partition.as_deref())
+    }
+
+    fn pending<'a>(&self, stats: &'a IoStats) -> &'a AtomicU64 {
+        &stats.pending[usize::from(self.op != Op::Read)]
+    }
+
+    pub(super) fn submit(&mut self, sectors: u64) {
+        self.start = time::now().as_nanos();
+        self.sectors = sectors;
+        for stats in self.accounts() {
+            stats.advance(self.start);
+            self.pending(stats).fetch_add(1, Relaxed);
+            if self.merges != 0 {
+                stats
+                    .operations(self.op)
+                    .merged
+                    .fetch_add(self.merges, Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn complete(&self, ok: bool) {
+        let end = time::now().as_nanos();
+        for stats in self.accounts() {
+            stats.advance(end);
+            let ops = stats.operations(self.op);
+            ops.nanos.fetch_add(end.saturating_sub(self.start), Relaxed);
+            ops.completed.fetch_add(1, Relaxed);
+            ops.sectors.fetch_add(self.sectors, Relaxed);
+            self.pending(stats).fetch_sub(1, Relaxed);
+        }
+        self.batch.complete(ok);
+    }
+}

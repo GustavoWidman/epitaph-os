@@ -423,11 +423,12 @@ pub(crate) const SHUTDOWN_TEST: &str = "services::shutdown";
 
 /// The files of the disk suite that depend on the disk's device, which the
 /// boots on other devices run too.
-const DEVICE_TESTS: [&str; 9] = [
+const DEVICE_TESTS: [&str; 10] = [
     "block_device.sh",
     "block_ioctls",
     "direct_io",
     "disk_errors.sh",
+    "diskstats",
     "hashes.sh",
     "mount.sh",
     "sync_scope",

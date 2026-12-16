@@ -997,27 +997,16 @@ fn partitions() -> String {
 }
 
 /// Every block device's requests, in Linux's 17 columns after the name.
-/// Merges, times and requests in flight are not kept, and read 0.
 fn diskstats() -> String {
     let mut out = String::new();
     for device in block::devices() {
-        let stats = device.stats();
-        let count = |counter: &core::sync::atomic::AtomicU64| {
-            counter.load(core::sync::atomic::Ordering::Relaxed)
-        };
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "{:4} {:7} {} {} 0 {} 0 {} 0 {} 0 0 0 0 {} 0 {} 0 {} 0",
+            "{:4} {:7} {} {}",
             device.dev.major,
             device.dev.minor,
             device.name,
-            count(&stats.reads),
-            count(&stats.read_sectors),
-            count(&stats.writes),
-            count(&stats.write_sectors),
-            count(&stats.discards),
-            count(&stats.discard_sectors),
-            count(&stats.flushes),
+            device.stats().line()
         );
     }
     out
