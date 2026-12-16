@@ -44,9 +44,13 @@ impl Add<Duration> for Instant {
     type Output = Instant;
 
     fn add(self, duration: Duration) -> Instant {
-        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        Instant(self.0.saturating_add(nanos))
+        Instant(self.0.saturating_add(nanos(duration)))
     }
+}
+
+/// `duration` in nanoseconds, or the most there are.
+pub fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// What turns the counter into time. `now` and `realtime` compute from
@@ -203,8 +207,7 @@ fn wall_time(params: &Params, ticks: u64) -> Duration {
 /// When the wall clock reads `wall` unless it is set before, or the start
 /// of the monotonic clock if that was earlier.
 pub fn instant_of(wall: Duration) -> Instant {
-    let nanos = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX);
-    Instant(nanos.saturating_sub(params().wall_offset))
+    Instant(nanos(wall).saturating_sub(params().wall_offset))
 }
 
 /// How long `ticks` clock ticks last, in nanoseconds.
