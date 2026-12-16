@@ -1137,26 +1137,14 @@ fn run_handler(
 
 /// `rt_sigreturn`: restores the registers, mask and alternate stack the
 /// signal frame at the user stack pointer saved, and returns the restored
-/// return register. A frame that cannot be read ends the process with
-/// `SIGSEGV`.
+/// return register. A frame that the CPU would not take raises `SIGSEGV`.
 pub fn sigreturn(frame: &mut TrapFrame) -> u64 {
-    match restore_frame(frame) {
-        Ok(value) => value,
-        Err(()) => die(frame, info(Signal::SIGSEGV, SI_KERNEL)),
-    }
-}
-
-fn restore_frame(frame: &mut TrapFrame) -> Result<u64, ()> {
+    let Ok(saved) = CurrentArch::pop_signal_frame(frame) else {
+        force(info(Signal::SIGSEGV, SI_KERNEL));
+        return 0;
+    };
     let current = current();
     let thread = current.thread();
-    let Ok(saved) = CurrentArch::pop_signal_frame(frame) else {
-        kprintln!(
-            "Epitaph process killed pid={} signal=SIGSEGV ip={:#x}: bad signal frame",
-            current.process().pid(),
-            frame.pc()
-        );
-        return Err(());
-    };
     let sp = frame.sp();
     thread.with_signals(|signals| {
         signals.mask = saved.mask & !UNBLOCKABLE;
@@ -1165,7 +1153,7 @@ fn restore_frame(frame: &mut TrapFrame) -> Result<u64, ()> {
         }
     });
     mask_changed(thread);
-    Ok(frame.return_value())
+    frame.return_value()
 }
 
 /// The setting `sigaltstack` stores for `stack`, or `None` if it would
