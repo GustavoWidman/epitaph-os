@@ -36,11 +36,13 @@ impl Work<'_> {
             let mut input = File::create(INPUT).unwrap();
             let mut seed = 12345u32;
             let mut buf = [0u8; 65536];
-            for byte in &mut buf {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                *byte = (seed >> 29) as u8;
-            }
             for _ in 0..self.count {
+                // Repeated identical blocks make suffix sorting unusually
+                // expensive. Keep the stream continuous across writes.
+                for byte in &mut buf {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *byte = (seed >> 29) as u8;
+                }
                 input.write_all(&buf).unwrap()
             }
         }
