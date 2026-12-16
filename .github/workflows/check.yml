@@ -42,7 +42,7 @@ jobs:
           cache: lint
       - name: Require lockfiles that match the manifests
         run: |
-          for workspace in . userspace/init userspace/tests; do
+          for workspace in . userspace/init userspace/tests userspace/tests/rust; do
             cargo metadata --locked --format-version 1 --manifest-path $workspace/Cargo.toml > /dev/null
           done
       - name: Format and lints
@@ -124,6 +124,26 @@ jobs:
         with:
           cache: ${{ matrix.arch }}-${{ matrix.root }}
 
+  # Build both standard libraries once, alongside the other boots.
+  rust:
+    name: Rust targets
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          cache: rust
+      - name: Boot programs built for Epitaph
+        env:
+          EPITAPH_TIMEOUT_SCALE: "4"
+          EPITAPH_SHARED_HOST: "1"
+        run: cargo xtask test rust --kernel epitaph --jobs 2
+      - uses: ./.github/actions/save
+        with:
+          cache: rust
+
   # The checks the branch rules ask for, whatever jobs there are. Without
   # `always()` a failed job would skip them, and a skipped check counts as
   # passed.
@@ -139,10 +159,10 @@ jobs:
 
   qemu:
     name: qemu tests
-    needs: boot
+    needs: [boot, rust]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - shell: bash
-        run: test '${{ needs.boot.result }}' = success
+        run: test '${{ needs.boot.result }} ${{ needs.rust.result }}' = 'success success'
