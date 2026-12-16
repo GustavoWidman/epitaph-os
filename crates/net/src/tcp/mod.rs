@@ -44,6 +44,8 @@ pub struct Config {
     pub mtu: usize,
     /// The MSS to offer to the peer, zero for what `mtu` allows.
     pub advmss: usize,
+    /// TCP_MAXSEG limits both the advertised and the peer's MSS.
+    pub max_segment: Option<usize>,
     pub send_buffer: usize,
     pub receive_buffer: usize,
     /// `TCP_NODELAY`: no Nagle.
@@ -57,6 +59,9 @@ pub struct Config {
     /// Retransmissions of a SYN before connecting fails, Linux's
     /// `tcp_syn_retries`.
     pub syn_retries: u32,
+    /// How long data may go unacknowledged without progress, zero for the retransmission limit.
+    pub user_timeout: Duration,
+    pub quick_ack: bool,
     pub ttl: u8,
     pub tos: u8,
     /// The packets never leave the machine, so checksums are skipped.
@@ -74,6 +79,7 @@ impl Default for Config {
         Config {
             mtu: 1500,
             advmss: 0,
+            max_segment: None,
             send_buffer: DEFAULT_SEND_BUFFER,
             receive_buffer: DEFAULT_RECEIVE_BUFFER,
             nodelay: false,
@@ -83,6 +89,8 @@ impl Default for Config {
             keep_interval: Duration::from_secs(75),
             keep_count: 9,
             syn_retries: 6,
+            user_timeout: Duration::ZERO,
+            quick_ack: true,
             ttl: 64,
             tos: 0,
             offload: false,

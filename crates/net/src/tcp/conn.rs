@@ -117,6 +117,7 @@ pub struct Connection {
     retries: u32,
 
     rto_at: Option<Instant>,
+    unacked_since: Option<Instant>,
     ack_at: Option<Instant>,
     persist_at: Option<Instant>,
     keepalive_at: Option<Instant>,
@@ -173,7 +174,8 @@ impl Connection {
         let adv_mss = match config.advmss {
             0 => advertised_mss(remote, config.mtu),
             mss => mss,
-        };
+        }
+        .min(config.max_segment.unwrap_or(usize::MAX));
         Connection {
             config,
             local,
@@ -224,6 +226,7 @@ impl Connection {
             backoff: 0,
             retries: 0,
             rto_at: None,
+            unacked_since: None,
             ack_at: None,
             persist_at: None,
             keepalive_at: None,
@@ -235,7 +238,7 @@ impl Connection {
             last_heard: now,
             ack_now: false,
             unacked_segments: 0,
-            quick_acks: QUICK_ACKS,
+            quick_acks: if config.quick_ack { QUICK_ACKS } else { 0 },
             orphaned: false,
             is_seen: false,
             stats: Stats {
@@ -370,6 +373,7 @@ impl Connection {
             self.ts_recent = value;
         }
         let overhead = if self.timestamps { TIMESTAMP_LEN } else { 0 };
+        let peer_mss = peer_mss.min(self.config.max_segment.unwrap_or(usize::MAX));
         let mss = |most: usize| peer_mss.min(most).saturating_sub(overhead).max(1);
         self.mss = mss(advertised_mss(self.remote, self.config.mtu));
         self.rcv_mss = mss(self.adv_mss);
@@ -559,6 +563,7 @@ impl Connection {
             self.error = error;
         }
         self.rto_at = None;
+        self.unacked_since = None;
         self.ack_at = None;
         self.persist_at = None;
         self.keepalive_at = None;
@@ -679,12 +684,27 @@ impl Connection {
         self.stats.last_data_received = now;
     }
 
+    /// TCP_QUICKACK can request an immediate answer to pending data.
+    pub fn quick_ack(&mut self, on: bool) {
+        self.quick_acks = u32::from(on);
+        if on && self.ack_at.is_some() {
+            self.ack_now = true;
+        }
+    }
+
     // Timers.
+    fn user_deadline(&self) -> Option<Instant> {
+        if self.config.user_timeout.is_zero() {
+            return None;
+        }
+        self.unacked_since.map(|at| at + self.config.user_timeout)
+    }
 
     /// When [`Connection::on_timer`] wants to run next.
     pub fn deadline(&self) -> Option<Instant> {
         [
             self.rto_at,
+            self.user_deadline(),
             self.ack_at,
             self.persist_at,
             self.keepalive_at,
@@ -735,6 +755,9 @@ impl Connection {
 
     pub fn on_timer(&mut self, now: Instant, out: &mut impl Output) -> Events {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        if due(self.user_deadline()) {
+            return self.finish(Some(Error::TimedOut));
+        }
         if due(self.close_at) {
             return self.finish(None);
         }
@@ -1140,6 +1163,7 @@ impl Connection {
                 self.cwnd = self.cwnd.min(self.config.send_buffer.max(self.mss) * 2);
             }
         }
+        self.unacked_since = (self.snd_una < self.snd_max.min(self.snd_end)).then_some(now);
         self.rto_at = (self.snd_una != self.snd_max).then(|| now + self.rto());
         let mut events = Events::NONE;
         if data_acked > 0 {
@@ -1483,6 +1507,9 @@ impl Connection {
         }
         if end > self.snd_max {
             self.snd_max = end;
+        }
+        if length > 0 {
+            self.unacked_since.get_or_insert(now);
         }
         if end > seq && self.rto_at.is_none() {
             self.rto_at = Some(now + self.rto());

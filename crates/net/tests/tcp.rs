@@ -705,6 +705,25 @@ fn two_full_ends_do_not_answer_each_other_for_ever() {
 }
 
 #[test]
+fn user_timeout_bounds_unacknowledged_data() {
+    let mut net = Net::new(v4(1), v4(2), config(), Faults::default(), 82);
+    let (client, _server) = handshake(&mut net);
+    let limit = Duration::from_millis(600);
+    net.a.conn(client).config.user_timeout = limit;
+    net.cut = true;
+    let sent = net.now;
+    net.act(true, |host, now, out| {
+        host.conn(client).write(b"lost", false);
+        host.conn(client).output(now, out);
+    });
+    net.run(Duration::from_secs(5), |net| {
+        net.a.conn(client).error().is_some()
+    });
+    assert_eq!(net.a.conn(client).error(), Some(Error::TimedOut));
+    assert_eq!(net.now.since(sent), limit);
+}
+
+#[test]
 fn keepalive_gives_up_on_a_silent_peer() {
     let mut net = Net::new(v4(1), v4(2), config(), Faults::default(), 81);
     let (client, _server) = handshake(&mut net);
