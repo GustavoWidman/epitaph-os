@@ -23,6 +23,20 @@
     };
   };
 
+  services.caddy = {
+    enable = true;
+    configFile = pkgs.writeText "Caddyfile" ''
+      {
+        auto_https disable_redirects
+        skip_install_trust
+      }
+      https://localhost:8443 {
+        tls internal
+        reverse_proxy 127.0.0.1:8081
+      }
+    '';
+  };
+
   services.postgresql = {
     enable = true;
     ensureDatabases = [ "app" ];
