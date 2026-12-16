@@ -1166,6 +1166,7 @@ fn take_stream(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
         let carried = !message.rights.is_empty();
         if peek {
             if carried {
+                rights = message.rights.clone();
                 break;
             }
             index += 1;
@@ -1206,7 +1207,7 @@ fn take_message(state: &mut State, buf: &mut [u8], peek: bool) -> Received {
     );
     let stamp = state.stamps.told(message.at);
     let rights = if peek {
-        Vec::new()
+        message.rights.clone()
     } else {
         let message = state.queue.pop_front().expect("the queue is not empty");
         state.queued -= message.charge();
