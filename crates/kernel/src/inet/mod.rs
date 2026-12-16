@@ -63,6 +63,7 @@ use netfilter::{Crossing, Passage};
 
 use self::stats::Stat;
 use crate::{
+    irq,
     namespace::Net,
     netdev::{self, config, Config, Count, Direction, Kind, Link, LOOPBACK},
     percpu::{self, MAX_CPUS},
@@ -926,7 +927,9 @@ fn loopback(config: &Config, packet: Packet, local: bool, meta: &mut Meta, out: 
         host: true,
         kind: local.then_some(RouteKind::Local),
     };
-    input(config, packet, entrance, meta, out);
+    // What comes of a packet at its socket would stand on top of the call
+    // that sent it.
+    irq::with_room(|| input(config, packet, entrance, meta, out));
 }
 
 /// How a packet comes in.
