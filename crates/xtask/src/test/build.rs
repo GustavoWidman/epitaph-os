@@ -298,6 +298,19 @@ pub(crate) fn build(boots: &[Boot], suites: &Suites, flavor: Flavor) -> Result<(
                     fs::write(&work, &request).map_err(|e| e.to_string())?;
                     programs.push(("workloads".into(), work));
                     for arch in [Target::X86_64, Target::Aarch64] {
+                        if request.split_whitespace().any(|w| w == "json") {
+                            let triple = arch.linux_target();
+                            run_command(
+                                Command::new("cargo")
+                                    .current_dir(&dir)
+                                    .env("RUSTFLAGS", "-C relocation-model=static")
+                                    .args(["build", "--release", "--target", triple,
+                                        "--example", "json", "--features", "serde_json"]),
+                                "build the JSON parser",
+                            )?;
+                            let json = dir.join("target").join(triple).join("release/examples/json");
+                            programs.push((format!("json-{}", arch.as_str()), json));
+                        }
                         let names: std::collections::BTreeSet<_> = request
                             .split_whitespace()
                             .filter_map(|name| match name {

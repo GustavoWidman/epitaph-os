@@ -33,7 +33,7 @@ impl Work<'_> {
     }
     fn binary(&self) -> &str {
         match self.name {
-            "zstd" | "xz" | "sqlite" | "lua" | "jq" | "rg" => self.name,
+            "zstd" | "xz" | "sqlite" | "lua" | "jq" | "json" | "rg" => self.name,
             "aes" | "sha" | "aes-ctr" | "sha256" => "openssl",
             "hello" | "mandelbrot" | "strings" => "kernel",
             _ if self.applet() => "busybox",
@@ -41,9 +41,9 @@ impl Work<'_> {
         }
     }
     fn input(&self) {
-        if matches!(self.name, "jq" | "rg") {
+        if matches!(self.name, "jq" | "json" | "rg") {
             let mut input = File::create(INPUT).unwrap();
-            let lines = if self.name == "jq" {
+            let lines = if self.name != "rg" {
                 r#"{"value":17,"tag":"blue"}
 {"value":29,"tag":"red"}
 "#
@@ -103,6 +103,9 @@ impl Work<'_> {
                     "local x=0.375; for i=1,{} do for j=1,4096 do x=(1-x)*x*3.75 end end print(string.format('%.12g',x))",
                     self.count
                 )).stdin(Stdio::null());
+            }
+            "json" => {
+                cmd.stdin(File::open(INPUT).unwrap());
             }
             "jq" => {
                 cmd.args(["-n", "reduce inputs as $row (0; . + $row.value)"])
@@ -246,6 +249,7 @@ impl Work<'_> {
 /// Counts are for Arm hardware and an x86 VM under TCG, respectively.
 fn fixed_count(name: &str) -> Option<usize> {
     let (arm, x86) = match name {
+        "json" => (5120, 174),
         "lua" => (32768, 896),
         "aes-ctr" => (2560, 640),
         "sha256" => (3712, 768),
